@@ -1,5 +1,6 @@
 //! The S-expression data type and its canonical printer.
 
+use crate::reader::is_valid_symbol;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,7 +43,10 @@ pub fn format_float(x: f64) -> String {
 impl fmt::Display for Sexpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Sexpr::Symbol(s) => f.write_str(s),
+            Sexpr::Symbol(s) => {
+                debug_assert!(is_valid_symbol(s), "symbol {s:?} cannot be read back");
+                f.write_str(s)
+            }
             Sexpr::Int(n) => write!(f, "{n}"),
             Sexpr::Float(x) => f.write_str(&format_float(*x)),
             Sexpr::Str(s) => {

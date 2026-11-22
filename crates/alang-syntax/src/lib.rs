@@ -11,4 +11,4 @@ mod sexpr;
 pub use sexpr::Sexpr;
 mod reader;
 
-pub use reader::read_all;
+pub use reader::{is_valid_symbol, read_all};

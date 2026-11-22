@@ -5,7 +5,11 @@ use crate::sexpr::{CHAR_NAMES, Sexpr};
 
 /// Reads every top-level form in `src`.
 pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
-    let mut r = Reader { src, pos: 0 };
+    let mut r = Reader {
+        src,
+        pos: 0,
+        depth: 0,
+    };
     let mut out = Vec::new();
     loop {
         r.skip_ws();
@@ -18,6 +22,21 @@ pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
 
 fn is_delim(c: char) -> bool {
     c.is_whitespace() || matches!(c, '(' | ')' | '"' | ';')
+}
+
+/// Maximum list nesting depth the reader accepts.
+pub const MAX_DEPTH: usize = 256;
+
+/// True when the token starts like a number: a digit, or `-` followed by a digit.
+fn starts_numeric(tok: &str) -> bool {
+    tok.strip_prefix('-')
+        .unwrap_or(tok)
+        .starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// True exactly when `read_all(s)` yields `[Sexpr::Symbol(s)]`.
+pub fn is_valid_symbol(s: &str) -> bool {
+    !s.is_empty() && !s.contains(is_delim) && !s.starts_with('#') && !starts_numeric(s)
 }
 
 fn looks_like_int(s: &str) -> bool {
@@ -43,6 +62,7 @@ fn looks_like_float(s: &str) -> bool {
 struct Reader<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl Reader<'_> {
@@ -84,6 +104,12 @@ impl Reader<'_> {
         match self.peek() {
             None => Err(self.err("parse.unexpected_eof", "expected an expression", start)),
             Some('(') => {
+                if self.depth >= MAX_DEPTH {
+                    return Err(self
+                        .err("parse.too_deep", "expression is nested too deeply", start)
+                        .hint(format!("maximum nesting depth is {MAX_DEPTH}")));
+                }
+                self.depth += 1;
                 self.bump();
                 let mut items = Vec::new();
                 loop {
@@ -94,6 +120,7 @@ impl Reader<'_> {
                         }
                         Some(')') => {
                             self.bump();
+                            self.depth -= 1;
                             return Ok(Sexpr::List(items));
                         }
                         Some(_) => items.push(self.read()?),
@@ -116,6 +143,9 @@ impl Reader<'_> {
                 None => return Err(self.err("parse.unexpected_eof", "unterminated string", start)),
                 Some('"') => return Ok(Sexpr::Str(s)),
                 Some('\\') => match self.bump() {
+                    None => {
+                        return Err(self.err("parse.unexpected_eof", "unterminated string", start));
+                    }
                     Some('n') => s.push('\n'),
                     Some('t') => s.push('\t'),
                     Some('r') => s.push('\r'),
@@ -134,12 +164,18 @@ impl Reader<'_> {
 
     fn read_char(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
         self.bump(); // '#'
-        if self.bump() != Some('\\') {
-            return Err(self.err(
-                "parse.bad_literal",
-                "`#` must start a character literal like #\\a",
-                start,
-            ));
+        match self.bump() {
+            Some('\\') => {}
+            None => {
+                return Err(self.err("parse.unexpected_eof", "unterminated `#` literal", start));
+            }
+            Some(_) => {
+                return Err(self.err(
+                    "parse.bad_literal",
+                    "`#` must start a character literal like #\\a",
+                    start,
+                ));
+            }
         }
         let Some(first) = self.bump() else {
             return Err(self.err(
@@ -185,10 +221,10 @@ impl Reader<'_> {
             self.bump();
         }
         let tok = &self.src[start..self.pos];
-        let digits = tok.strip_prefix('-').unwrap_or(tok);
-        if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+        if !starts_numeric(tok) {
             return Ok(Sexpr::Symbol(tok.to_string()));
         }
+        let digits = tok.strip_prefix('-').unwrap_or(tok);
         if looks_like_int(digits) {
             tok.parse().map(Sexpr::Int).map_err(|_| {
                 self.err(
@@ -287,5 +323,32 @@ mod tests {
         assert_eq!(code("1.0e999"), "parse.bad_literal");
         assert_eq!(code("1abc"), "parse.bad_literal");
         assert_eq!(code("-1a"), "parse.bad_literal");
+        assert_eq!(code("\"abc\\"), "parse.unexpected_eof");
+        assert_eq!(code("#"), "parse.unexpected_eof");
+    }
+
+    #[test]
+    fn nesting_depth_is_limited() {
+        let deep = |n: usize| format!("{}{}", "(".repeat(n), ")".repeat(n));
+        assert!(read_all(&deep(200)).is_ok());
+        let d = read_all(&deep(300)).unwrap_err();
+        assert_eq!(d.code, "parse.too_deep");
+        assert_eq!(d.offset, Some(MAX_DEPTH));
+        assert_eq!(code(&"(".repeat(20000)), "parse.too_deep");
+    }
+
+    #[test]
+    fn symbol_validity() {
+        for ok in [
+            "a", "+", "-", "-x", "eq?", "a.b", "a#b", "λ", "a\\b", "x:y", "a|b", "->",
+        ] {
+            assert!(is_valid_symbol(ok), "{ok:?} should be valid");
+            assert_eq!(read_all(ok).unwrap(), vec![Sexpr::Symbol(ok.to_string())]);
+        }
+        for bad in [
+            "", "a b", "1", "-1", "1a", "a;b", "#t", "#", "\"a", "a(b", "a)b", "a\"b", "a\nb",
+        ] {
+            assert!(!is_valid_symbol(bad), "{bad:?} should be invalid");
+        }
     }
 }

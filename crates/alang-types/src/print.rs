@@ -6,11 +6,19 @@ use alang_syntax::Type as SType;
 
 use crate::ty::{Scheme, TvId, Tvs, Ty, letter_name};
 
-/// Assigns stable letters to unbound variables. One `Namer` per printed message, so that related
-/// types (expected and actual, say) use the same names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Var(TvId),
+    Skolem(u32),
+    Gen(u32),
+}
+
+/// Assigns names to variables, skolems and scheme parameters. One `Namer` per printed message, so
+/// that related types (expected and actual, say) use the same names. A name is never handed out
+/// twice, so distinct things always print differently.
 #[derive(Debug, Default)]
 pub struct Namer {
-    names: HashMap<TvId, String>,
+    names: HashMap<Key, String>,
     used: HashSet<String>,
 }
 
@@ -19,13 +27,27 @@ impl Namer {
         Self::default()
     }
 
-    /// Marks `name` as taken (skolem and scheme-variable names).
-    pub fn reserve(&mut self, name: &str) {
-        self.used.insert(name.to_string());
+    /// `wanted` if it is free, otherwise `wanted{k}` for the smallest free k >= 1.
+    fn claim(&mut self, key: Key, wanted: &str) -> String {
+        if let Some(n) = self.names.get(&key) {
+            return n.clone();
+        }
+        let name = if self.used.contains(wanted) {
+            (1..)
+                .map(|k| format!("{wanted}{k}"))
+                .find(|n| !self.used.contains(n))
+                .expect("infinitely many names")
+        } else {
+            wanted.to_string()
+        };
+        self.used.insert(name.clone());
+        self.names.insert(key, name.clone());
+        name
     }
 
     fn var_name(&mut self, v: TvId) -> String {
-        if let Some(n) = self.names.get(&v) {
+        let key = Key::Var(v);
+        if let Some(n) = self.names.get(&key) {
             return n.clone();
         }
         let name = (0..)
@@ -33,7 +55,7 @@ impl Namer {
             .find(|n| !self.used.contains(n))
             .expect("infinitely many names");
         self.used.insert(name.clone());
-        self.names.insert(v, name.clone());
+        self.names.insert(key, name.clone());
         name
     }
 }
@@ -46,32 +68,43 @@ pub fn type_text(t: &SType) -> String {
 impl Tvs {
     pub fn to_surface(&self, t: &Ty, namer: &mut Namer) -> SType {
         let t = self.zonk(t);
-        reserve_skolems(&t, namer);
-        surface_of(&t, namer, &[])
+        name_skolems(&t, namer);
+        surface_of(&t, namer)
+    }
+
+    /// Like `to_surface`, for a type that mentions `Gen(i)` (a constructor field, say): `Gen(i)`
+    /// is printed as `params[i]`.
+    pub fn to_surface_with_params(&self, t: &Ty, params: &[String], namer: &mut Namer) -> SType {
+        for (i, p) in params.iter().enumerate() {
+            namer.claim(Key::Gen(i as u32), p);
+        }
+        self.to_surface(t, namer)
     }
 
     /// Texts of two types printed with shared variable names, for expected/actual pairs.
     pub fn show_pair(&self, a: &Ty, b: &Ty) -> (String, String) {
         let (a, b) = (self.zonk(a), self.zonk(b));
         let mut namer = Namer::new();
-        reserve_skolems(&a, &mut namer);
-        reserve_skolems(&b, &mut namer);
+        name_skolems(&a, &mut namer);
+        name_skolems(&b, &mut namer);
         (
-            type_text(&surface_of(&a, &mut namer, &[])),
-            type_text(&surface_of(&b, &mut namer, &[])),
+            type_text(&surface_of(&a, &mut namer)),
+            type_text(&surface_of(&b, &mut namer)),
         )
     }
 }
 
 impl Scheme {
     pub fn to_surface(&self) -> SType {
-        let names: Vec<String> = self.vars.iter().map(|v| v.name.clone()).collect();
         let mut namer = Namer::new();
-        for n in &names {
-            namer.reserve(n);
-        }
-        reserve_skolems(&self.ty, &mut namer);
-        let body = surface_of(&self.ty, &mut namer, &names);
+        let names: Vec<String> = self
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(i, v)| namer.claim(Key::Gen(i as u32), &v.name))
+            .collect();
+        name_skolems(&self.ty, &mut namer);
+        let body = surface_of(&self.ty, &mut namer);
         if names.is_empty() {
             body
         } else {
@@ -80,36 +113,42 @@ impl Scheme {
     }
 }
 
-fn reserve_skolems(t: &Ty, namer: &mut Namer) {
+/// Names every skolem in `t` before any variable is named, so skolems keep their own names.
+fn name_skolems(t: &Ty, namer: &mut Namer) {
     match t {
-        Ty::Skolem(_, n) => namer.reserve(n),
-        Ty::Con(_, xs) => xs.iter().for_each(|x| reserve_skolems(x, namer)),
+        Ty::Skolem(id, n) => {
+            namer.claim(Key::Skolem(*id), n);
+        }
+        Ty::Con(_, xs) => xs.iter().for_each(|x| name_skolems(x, namer)),
         Ty::Fun(a, r) => {
-            reserve_skolems(a, namer);
-            reserve_skolems(r, namer);
+            name_skolems(a, namer);
+            name_skolems(r, namer);
         }
         Ty::Var(_) | Ty::Gen(_) => {}
     }
 }
 
-/// `t` must be zonked. `gen_names[i]` names `Gen(i)`.
-fn surface_of(t: &Ty, namer: &mut Namer, gen_names: &[String]) -> SType {
+/// `t` must be zonked, with skolems and `Gen`s already named.
+fn surface_of(t: &Ty, namer: &mut Namer) -> SType {
     match t {
         Ty::Var(v) => SType::Var(namer.var_name(*v)),
-        Ty::Skolem(_, n) => SType::Var(n.clone()),
-        Ty::Gen(i) => SType::Var(gen_names[*i as usize].clone()),
-        Ty::Con(n, xs) => SType::Con(
-            n.clone(),
-            xs.iter().map(|x| surface_of(x, namer, gen_names)).collect(),
+        Ty::Skolem(id, n) => SType::Var(namer.claim(Key::Skolem(*id), n)),
+        Ty::Gen(i) => SType::Var(
+            namer
+                .names
+                .get(&Key::Gen(*i))
+                .unwrap_or_else(|| panic!("Gen({i}) has no name; use to_surface_with_params"))
+                .clone(),
         ),
+        Ty::Con(n, xs) => SType::Con(n.clone(), xs.iter().map(|x| surface_of(x, namer)).collect()),
         Ty::Fun(..) => {
             let mut args = Vec::new();
             let mut cur = t;
             while let Ty::Fun(a, r) = cur {
-                args.push(surface_of(a, namer, gen_names));
+                args.push(surface_of(a, namer));
                 cur = r;
             }
-            SType::Fun(args, Box::new(surface_of(cur, namer, gen_names)))
+            SType::Fun(args, Box::new(surface_of(cur, namer)))
         }
     }
 }

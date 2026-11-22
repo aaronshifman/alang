@@ -76,3 +76,51 @@ fn schemes_print_with_forall() {
     assert_eq!(type_text(&s.to_surface()), "(forall (a) (-> a a Bool))");
     assert_eq!(type_text(&Scheme::mono(Ty::int()).to_surface()), "Int");
 }
+
+#[test]
+fn skolem_and_quantified_names_never_collide() {
+    let mut tvs = Tvs::new();
+    let sk = tvs.fresh_skolem("a");
+    let s = Scheme {
+        vars: vec![SchemeVar {
+            name: "a".into(),
+            first_order: false,
+        }],
+        ty: Ty::fun(Ty::Gen(0), Ty::fun(sk, Ty::int())),
+    };
+    let t = s.to_surface();
+    let text = type_text(&t);
+    assert_eq!(text, "(forall (a) (-> a a1 Int))");
+    assert_eq!(alang_syntax::parse_type(&text).unwrap(), t);
+}
+
+#[test]
+fn shared_namer_never_reuses_a_name() {
+    let mut tvs = Tvs::new();
+    let v = tvs.fresh(1);
+    let sk = tvs.fresh_skolem("a");
+    let mut namer = Namer::new();
+    let first = type_text(&tvs.to_surface(&v, &mut namer));
+    let second = type_text(&tvs.to_surface(&sk, &mut namer));
+    assert_eq!(first, "a");
+    assert_eq!(second, "a1");
+}
+
+#[test]
+fn distinct_skolems_with_one_name_print_differently() {
+    let mut tvs = Tvs::new();
+    let s1 = tvs.fresh_skolem("a");
+    let s2 = tvs.fresh_skolem("a");
+    assert_eq!(
+        show(&tvs, &Ty::fun(s1.clone(), Ty::fun(s2, s1))),
+        "(-> a a1 a)"
+    );
+}
+
+#[test]
+fn to_surface_with_params_names_gen() {
+    let tvs = Tvs::new();
+    let field = list(Ty::Gen(0));
+    let t = tvs.to_surface_with_params(&field, &["elem".to_string()], &mut Namer::new());
+    assert_eq!(type_text(&t), "(List elem)");
+}

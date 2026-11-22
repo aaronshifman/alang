@@ -10,6 +10,7 @@ mod core;
 mod data;
 mod env;
 mod errors;
+mod exhaust;
 mod finalize;
 mod infer;
 mod print;

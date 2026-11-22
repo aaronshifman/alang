@@ -1,0 +1,267 @@
+//! Exhaustiveness and redundancy of `match` arms: Maranget's usefulness algorithm.
+
+use alang_syntax::{AstPath, Diagnostic, Lit, Pattern};
+
+use crate::core::CPat;
+use crate::env::Env;
+use crate::ty::{Ty, subst_gen};
+
+/// A pattern reduced to what matters for coverage.
+#[derive(Debug, Clone)]
+enum P {
+    Wild,
+    Ctor(usize, Vec<P>),
+    Lit(Lit),
+}
+
+#[derive(Debug, Clone)]
+enum Head {
+    Ctor(usize, usize),
+    Lit(Lit),
+}
+
+/// A value shape not matched by any arm.
+#[derive(Debug, Clone)]
+enum Wit {
+    Wild,
+    Ctor(String, Vec<Wit>),
+    Lit(Lit),
+}
+
+type Row = Vec<P>;
+
+/// Checks one `match`: each arm must be useful after the arms before it (`type.redundant_arm`),
+/// and together they must cover every value (`type.non_exhaustive`). `scrut_ty` must be zonked.
+pub(crate) fn check_match(
+    env: &Env,
+    scrut_ty: &Ty,
+    pats: &[CPat],
+    path: &AstPath,
+) -> Result<(), Diagnostic> {
+    let tys = vec![scrut_ty.clone()];
+    let mut rows: Vec<Row> = Vec::new();
+    for (i, p) in pats.iter().enumerate() {
+        let q = vec![simplify(p)];
+        if !useful(env, &rows, &q, &tys) {
+            return Err(Diagnostic::new(
+                "type.redundant_arm",
+                "this arm can never match: earlier arms already cover it",
+            )
+            .at_path(&path.arm(i)));
+        }
+        rows.push(q);
+    }
+    if let Some(w) = missing(env, &rows, &tys) {
+        let text = wit_pattern(&w[0]).to_sexpr().to_string();
+        return Err(Diagnostic::new(
+            "type.non_exhaustive",
+            format!("this match does not cover {text}"),
+        )
+        .at_path(path)
+        .hint(format!("add an arm for {text}, or a final `_` arm")));
+    }
+    Ok(())
+}
+
+fn simplify(p: &CPat) -> P {
+    match p {
+        CPat::Wild | CPat::Bind(_) => P::Wild,
+        CPat::Lit(l) => P::Lit(l.clone()),
+        CPat::Ctor { index, fields, .. } => P::Ctor(*index, fields.iter().map(simplify).collect()),
+    }
+}
+
+fn wit_pattern(w: &Wit) -> Pattern {
+    match w {
+        Wit::Wild => Pattern::Wild,
+        Wit::Lit(l) => Pattern::Lit(l.clone()),
+        Wit::Ctor(n, ws) => Pattern::Ctor(n.clone(), ws.iter().map(wit_pattern).collect()),
+    }
+}
+
+/// Field types of constructor `index` of the data type `ty`.
+fn ctor_fields(env: &Env, ty: &Ty, index: usize) -> Vec<Ty> {
+    match ty {
+        Ty::Con(n, args) => env
+            .data(n)
+            .map(|d| {
+                d.ctors[index]
+                    .fields
+                    .iter()
+                    .map(|f| subst_gen(f, args))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => vec![],
+    }
+}
+
+fn ctor_name(env: &Env, ty: &Ty, index: usize) -> String {
+    match ty {
+        Ty::Con(n, _) => env
+            .data(n)
+            .map(|d| d.ctors[index].name.clone())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Every head of `ty`, if its value set is finite and non-empty.
+fn all_heads(env: &Env, ty: &Ty) -> Option<Vec<Head>> {
+    match ty {
+        Ty::Con(n, _) => {
+            if let Some(d) = env.data(n) {
+                if d.ctors.is_empty() {
+                    return None;
+                }
+                return Some(
+                    d.ctors
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| Head::Ctor(i, c.fields.len()))
+                        .collect(),
+                );
+            }
+            match n.as_str() {
+                "Bool" => Some(vec![
+                    Head::Lit(Lit::Bool(true)),
+                    Head::Lit(Lit::Bool(false)),
+                ]),
+                "Unit" => Some(vec![Head::Lit(Lit::Unit)]),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn head_present(rows: &[Row], h: &Head) -> bool {
+    rows.iter().any(|r| match (&r[0], h) {
+        (P::Ctor(i, _), Head::Ctor(j, _)) => i == j,
+        (P::Lit(a), Head::Lit(b)) => a == b,
+        _ => false,
+    })
+}
+
+/// All heads of `ty`, if every one of them appears in the first column.
+fn complete_heads(env: &Env, rows: &[Row], ty: &Ty) -> Option<Vec<Head>> {
+    let heads = all_heads(env, ty)?;
+    heads.iter().all(|h| head_present(rows, h)).then_some(heads)
+}
+
+fn specialize(rows: &[Row], h: &Head) -> Vec<Row> {
+    rows.iter()
+        .filter_map(|r| {
+            let rest = &r[1..];
+            match (&r[0], h) {
+                (P::Ctor(i, fields), Head::Ctor(j, _)) if i == j => {
+                    Some(fields.iter().cloned().chain(rest.iter().cloned()).collect())
+                }
+                (P::Lit(a), Head::Lit(b)) if a == b => Some(rest.to_vec()),
+                (P::Wild, Head::Ctor(_, arity)) => Some(
+                    std::iter::repeat_n(P::Wild, *arity)
+                        .chain(rest.iter().cloned())
+                        .collect(),
+                ),
+                (P::Wild, Head::Lit(_)) => Some(rest.to_vec()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn default_rows(rows: &[Row]) -> Vec<Row> {
+    rows.iter()
+        .filter(|r| matches!(r[0], P::Wild))
+        .map(|r| r[1..].to_vec())
+        .collect()
+}
+
+/// Column types after specializing the first column by `h`.
+fn specialized_tys(env: &Env, tys: &[Ty], h: &Head) -> Vec<Ty> {
+    let mut out = match h {
+        Head::Ctor(i, _) => ctor_fields(env, &tys[0], *i),
+        Head::Lit(_) => vec![],
+    };
+    out.extend_from_slice(&tys[1..]);
+    out
+}
+
+/// Whether some value matches `q` but no row of `rows`.
+fn useful(env: &Env, rows: &[Row], q: &[P], tys: &[Ty]) -> bool {
+    if q.is_empty() {
+        return rows.is_empty();
+    }
+    let head = match &q[0] {
+        P::Ctor(i, fields) => Some((Head::Ctor(*i, fields.len()), fields.clone())),
+        P::Lit(l) => Some((Head::Lit(l.clone()), vec![])),
+        P::Wild => None,
+    };
+    match head {
+        Some((h, fields)) => {
+            let q2: Vec<P> = fields.into_iter().chain(q[1..].iter().cloned()).collect();
+            useful(
+                env,
+                &specialize(rows, &h),
+                &q2,
+                &specialized_tys(env, tys, &h),
+            )
+        }
+        None => match complete_heads(env, rows, &tys[0]) {
+            Some(heads) => heads.iter().any(|h| {
+                let arity = match h {
+                    Head::Ctor(_, a) => *a,
+                    Head::Lit(_) => 0,
+                };
+                let q2: Vec<P> = std::iter::repeat_n(P::Wild, arity)
+                    .chain(q[1..].iter().cloned())
+                    .collect();
+                useful(
+                    env,
+                    &specialize(rows, h),
+                    &q2,
+                    &specialized_tys(env, tys, h),
+                )
+            }),
+            None => useful(env, &default_rows(rows), &q[1..], &tys[1..]),
+        },
+    }
+}
+
+/// A list of values, one per column, that no row matches; `None` if the rows are exhaustive.
+fn missing(env: &Env, rows: &[Row], tys: &[Ty]) -> Option<Vec<Wit>> {
+    if tys.is_empty() {
+        return rows.is_empty().then(Vec::new);
+    }
+    if let Some(heads) = complete_heads(env, rows, &tys[0]) {
+        for h in &heads {
+            if let Some(mut w) = missing(env, &specialize(rows, h), &specialized_tys(env, tys, h)) {
+                let first = match h {
+                    Head::Ctor(i, arity) => {
+                        let rest = w.split_off(*arity);
+                        let fields = std::mem::replace(&mut w, rest);
+                        Wit::Ctor(ctor_name(env, &tys[0], *i), fields)
+                    }
+                    Head::Lit(l) => Wit::Lit(l.clone()),
+                };
+                w.insert(0, first);
+                return Some(w);
+            }
+        }
+        return None;
+    }
+    let mut w = missing(env, &default_rows(rows), &tys[1..])?;
+    let any_head = rows.iter().any(|r| !matches!(r[0], P::Wild));
+    let first = match all_heads(env, &tys[0]) {
+        Some(heads) if any_head => match heads.into_iter().find(|h| !head_present(rows, h)) {
+            Some(Head::Ctor(i, arity)) => {
+                Wit::Ctor(ctor_name(env, &tys[0], i), vec![Wit::Wild; arity])
+            }
+            Some(Head::Lit(l)) => Wit::Lit(l),
+            None => Wit::Wild,
+        },
+        _ => Wit::Wild,
+    };
+    w.insert(0, first);
+    Some(w)
+}

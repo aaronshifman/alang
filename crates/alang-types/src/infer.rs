@@ -469,6 +469,9 @@ impl<'e> Checker<'e> {
             self.locals.truncate(mark);
             out.push(r?);
         }
+        let pats: Vec<CPat> = out.iter().map(|a| a.pat.clone()).collect();
+        let zonked = self.tvs.zonk(&st);
+        crate::exhaust::check_match(self.env, &zonked, &pats, path)?;
         Ok((
             Core::Match {
                 scrut: Box::new(sc),

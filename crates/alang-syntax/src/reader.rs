@@ -1,0 +1,291 @@
+//! Text → `Sexpr`. Reader errors carry a byte offset into the source.
+
+use crate::diag::Diagnostic;
+use crate::sexpr::{CHAR_NAMES, Sexpr};
+
+/// Reads every top-level form in `src`.
+pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
+    let mut r = Reader { src, pos: 0 };
+    let mut out = Vec::new();
+    loop {
+        r.skip_ws();
+        if r.peek().is_none() {
+            return Ok(out);
+        }
+        out.push(r.read()?);
+    }
+}
+
+fn is_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '(' | ')' | '"' | ';')
+}
+
+fn looks_like_int(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `DIGITS.DIGITS` with an optional `e[+-]DIGITS` exponent.
+fn looks_like_float(s: &str) -> bool {
+    let (mant, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let Some((whole, frac)) = mant.split_once('.') else {
+        return false;
+    };
+    let exp_ok = match exp {
+        None => true,
+        Some(e) => looks_like_int(e.strip_prefix(['+', '-']).unwrap_or(e)),
+    };
+    looks_like_int(whole) && looks_like_int(frac) && exp_ok
+}
+
+struct Reader<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl Reader<'_> {
+    fn peek(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn err(&self, code: &str, msg: impl Into<String>, at: usize) -> Diagnostic {
+        Diagnostic::new(code, msg).at_offset(at)
+    }
+
+    fn skip_ws(&mut self) {
+        loop {
+            match self.peek() {
+                Some(c) if c.is_whitespace() => {
+                    self.bump();
+                }
+                Some(';') => {
+                    while let Some(c) = self.bump() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn read(&mut self) -> Result<Sexpr, Diagnostic> {
+        self.skip_ws();
+        let start = self.pos;
+        match self.peek() {
+            None => Err(self.err("parse.unexpected_eof", "expected an expression", start)),
+            Some('(') => {
+                self.bump();
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws();
+                    match self.peek() {
+                        None => {
+                            return Err(self.err("parse.unexpected_eof", "unclosed '('", start));
+                        }
+                        Some(')') => {
+                            self.bump();
+                            return Ok(Sexpr::List(items));
+                        }
+                        Some(_) => items.push(self.read()?),
+                    }
+                }
+            }
+            Some(')') => Err(self.err("parse.unbalanced", "unexpected ')'", start)),
+            Some('"') => self.read_string(start),
+            Some('#') => self.read_char(start),
+            Some(_) => self.read_atom(start),
+        }
+    }
+
+    fn read_string(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
+        self.bump(); // opening quote
+        let mut s = String::new();
+        loop {
+            let at = self.pos;
+            match self.bump() {
+                None => return Err(self.err("parse.unexpected_eof", "unterminated string", start)),
+                Some('"') => return Ok(Sexpr::Str(s)),
+                Some('\\') => match self.bump() {
+                    Some('n') => s.push('\n'),
+                    Some('t') => s.push('\t'),
+                    Some('r') => s.push('\r'),
+                    Some('"') => s.push('"'),
+                    Some('\\') => s.push('\\'),
+                    _ => {
+                        return Err(self
+                            .err("parse.bad_escape", "unknown escape sequence", at)
+                            .hint(r#"valid escapes: \n \t \r \" \\"#));
+                    }
+                },
+                Some(c) => s.push(c),
+            }
+        }
+    }
+
+    fn read_char(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
+        self.bump(); // '#'
+        if self.bump() != Some('\\') {
+            return Err(self.err(
+                "parse.bad_literal",
+                "`#` must start a character literal like #\\a",
+                start,
+            ));
+        }
+        let Some(first) = self.bump() else {
+            return Err(self.err(
+                "parse.unexpected_eof",
+                "unterminated character literal",
+                start,
+            ));
+        };
+        let mut c = first;
+        if first.is_alphabetic() {
+            let mut word = String::from(first);
+            while let Some(n) = self.peek().filter(|n| n.is_alphabetic()) {
+                word.push(n);
+                self.bump();
+            }
+            if word.chars().count() > 1 {
+                c = CHAR_NAMES
+                    .iter()
+                    .find(|(name, _)| *name == word)
+                    .map(|(_, ch)| *ch)
+                    .ok_or_else(|| {
+                        self.err(
+                            "parse.bad_char",
+                            format!("unknown character name `{word}`"),
+                            start,
+                        )
+                        .hint("named characters: space newline tab return")
+                    })?;
+            }
+        }
+        match self.peek() {
+            Some(n) if !is_delim(n) => Err(self.err(
+                "parse.bad_char",
+                "character literal must be followed by a delimiter",
+                start,
+            )),
+            _ => Ok(Sexpr::Char(c)),
+        }
+    }
+
+    fn read_atom(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
+        while self.peek().is_some_and(|c| !is_delim(c)) {
+            self.bump();
+        }
+        let tok = &self.src[start..self.pos];
+        let digits = tok.strip_prefix('-').unwrap_or(tok);
+        if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+            return Ok(Sexpr::Symbol(tok.to_string()));
+        }
+        if looks_like_int(digits) {
+            tok.parse().map(Sexpr::Int).map_err(|_| {
+                self.err(
+                    "parse.bad_literal",
+                    format!("integer literal `{tok}` is out of range"),
+                    start,
+                )
+            })
+        } else if looks_like_float(digits) {
+            match tok.parse::<f64>() {
+                Ok(x) if x.is_finite() => Ok(Sexpr::Float(x)),
+                _ => Err(self.err(
+                    "parse.bad_literal",
+                    format!("bad float literal `{tok}`"),
+                    start,
+                )),
+            }
+        } else {
+            Err(self
+                .err(
+                    "parse.bad_literal",
+                    format!("`{tok}` is not a valid number"),
+                    start,
+                )
+                .hint("symbols may not start with a digit"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code(src: &str) -> String {
+        read_all(src).unwrap_err().code
+    }
+
+    #[test]
+    fn reads_nested_lists_and_atoms() {
+        let forms = read_all("(a (b -12) \"s\" 1.5 #\\x) ; trailing comment\n sym").unwrap();
+        assert_eq!(
+            forms,
+            vec![
+                Sexpr::List(vec![
+                    Sexpr::sym("a"),
+                    Sexpr::List(vec![Sexpr::sym("b"), Sexpr::Int(-12)]),
+                    Sexpr::Str("s".into()),
+                    Sexpr::Float(1.5),
+                    Sexpr::Char('x'),
+                ]),
+                Sexpr::sym("sym"),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_named_chars_and_escapes() {
+        let forms = read_all(r#"(#\space #\newline #\( "a\"b\\c\n" 1.0e100)"#).unwrap();
+        assert_eq!(
+            forms,
+            vec![Sexpr::List(vec![
+                Sexpr::Char(' '),
+                Sexpr::Char('\n'),
+                Sexpr::Char('('),
+                Sexpr::Str("a\"b\\c\n".into()),
+                Sexpr::Float(1e100),
+            ])]
+        );
+    }
+
+    #[test]
+    fn minus_without_digit_is_a_symbol() {
+        assert_eq!(
+            read_all("(- -x)").unwrap(),
+            vec![Sexpr::List(vec![Sexpr::sym("-"), Sexpr::sym("-x")])]
+        );
+    }
+
+    #[test]
+    fn empty_input_reads_nothing() {
+        assert_eq!(read_all("  ; only a comment\n").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn reports_errors_with_codes_and_offsets() {
+        let d = read_all("  (a b").unwrap_err();
+        assert_eq!(d.code, "parse.unexpected_eof");
+        assert_eq!(d.offset, Some(2));
+        assert_eq!(code(")"), "parse.unbalanced");
+        assert_eq!(code("\"abc"), "parse.unexpected_eof");
+        assert_eq!(code("\"\\q\""), "parse.bad_escape");
+        assert_eq!(code("#\\bogus"), "parse.bad_char");
+        assert_eq!(code("#\\a1"), "parse.bad_char");
+        assert_eq!(code("#t"), "parse.bad_literal");
+        assert_eq!(code("99999999999999999999"), "parse.bad_literal");
+        assert_eq!(code("1.0e999"), "parse.bad_literal");
+        assert_eq!(code("1abc"), "parse.bad_literal");
+        assert_eq!(code("-1a"), "parse.bad_literal");
+    }
+}

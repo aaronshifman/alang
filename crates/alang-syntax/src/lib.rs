@@ -9,3 +9,6 @@ pub use path::AstPath;
 mod sexpr;
 
 pub use sexpr::Sexpr;
+mod reader;
+
+pub use reader::read_all;

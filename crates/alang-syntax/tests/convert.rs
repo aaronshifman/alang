@@ -307,3 +307,17 @@ fn malformed_gadt_ctor_is_bad_ctor() {
         );
     }
 }
+
+#[test]
+fn let_allows_underscore_binder() {
+    assert_eq!(
+        ex("(let ((_ (print 1))) 2)").unwrap(),
+        Expr::Let(
+            vec![(
+                "_".to_string(),
+                Expr::App(Box::new(var("print")), vec![int(1)])
+            )],
+            Box::new(int(2))
+        )
+    );
+}

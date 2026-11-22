@@ -228,7 +228,7 @@ fn let_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
         let bpath = path.indexed("bind", i);
         let pair = match b {
             Sexpr::List(pair) => match pair.as_slice() {
-                [Sexpr::Symbol(n), e] if is_var_name(n) => Some((n, e)),
+                [Sexpr::Symbol(n), e] if is_var_name(n) || n == "_" => Some((n, e)),
                 _ => None,
             },
             _ => None,

@@ -1,0 +1,84 @@
+//! Built-in functions: their names and types, written as alang type text.
+//! Their runtime implementations come with lowering (plan 5) and the runtime (plan 6).
+
+use std::collections::BTreeMap;
+
+use alang_syntax::{AstPath, parse_type};
+
+use crate::annot::annotation_scheme;
+use crate::env::Env;
+use crate::ty::Scheme;
+
+pub const BUILTINS: &[(&str, &str)] = &[
+    // Int arithmetic and comparison.
+    ("+", "(-> Int Int Int)"),
+    ("-", "(-> Int Int Int)"),
+    ("*", "(-> Int Int Int)"),
+    ("/", "(-> Int Int Int)"),
+    ("%", "(-> Int Int Int)"),
+    ("<", "(-> Int Int Bool)"),
+    ("<=", "(-> Int Int Bool)"),
+    (">", "(-> Int Int Bool)"),
+    (">=", "(-> Int Int Bool)"),
+    // Float arithmetic and conversion.
+    ("+.", "(-> Float Float Float)"),
+    ("-.", "(-> Float Float Float)"),
+    ("*.", "(-> Float Float Float)"),
+    ("/.", "(-> Float Float Float)"),
+    ("int->float", "(-> Int Float)"),
+    ("float->int", "(-> Float Int)"),
+    // Booleans.
+    ("not", "(-> Bool Bool)"),
+    // Structural operations (first-order types only).
+    ("eq", "(forall (a) (-> a a Bool))"),
+    ("compare", "(forall (a) (-> a a Int))"),
+    ("hash", "(forall (a) (-> a Int))"),
+    ("show", "(forall (a) (-> a String))"),
+    // Strings and characters.
+    ("string-append", "(-> String String String)"),
+    ("string-length", "(-> String Int)"),
+    ("string-char-at", "(-> String Int Char)"),
+    ("substring", "(-> String Int Int String)"),
+    ("char->int", "(-> Char Int)"),
+    ("int->char", "(-> Int Char)"),
+    ("char->string", "(-> Char String)"),
+    // Mutable arrays.
+    ("array-new", "(forall (a) (-> Int a (Array a)))"),
+    ("array-length", "(forall (a) (-> (Array a) Int))"),
+    ("array-get", "(forall (a) (-> (Array a) Int a))"),
+    ("array-set!", "(forall (a) (-> (Array a) Int a Unit))"),
+    ("array-push!", "(forall (a) (-> (Array a) a Unit))"),
+    // Mutable references.
+    ("ref", "(forall (a) (-> a (Ref a)))"),
+    ("ref-get", "(forall (a) (-> (Ref a) a))"),
+    ("ref-set!", "(forall (a) (-> (Ref a) a Unit))"),
+    // IO and process control.
+    ("print", "(-> String Unit)"),
+    ("read-file", "(-> String String)"),
+    ("args", "(-> Unit (Array String))"),
+    ("exit", "(forall (a) (-> Int a))"),
+    ("panic", "(forall (a) (-> String a))"),
+];
+
+/// Built-ins whose type variables carry the first-order constraint.
+pub const STRUCTURAL: &[&str] = &["eq", "compare", "hash", "show"];
+
+/// Parses the table. `env` must already contain the built-in types. Panics on a malformed entry:
+/// the table is a compile-time constant, and the tests check every entry.
+pub fn builtin_schemes(env: &Env) -> BTreeMap<String, Scheme> {
+    BUILTINS
+        .iter()
+        .map(|(name, src)| {
+            let t = parse_type(src)
+                .unwrap_or_else(|e| panic!("builtin `{name}` has a malformed type: {e:?}"));
+            let mut s = annotation_scheme(env, &t, &AstPath::root(*name))
+                .unwrap_or_else(|e| panic!("builtin `{name}` has an invalid type: {e:?}"));
+            if STRUCTURAL.contains(name) {
+                for v in &mut s.vars {
+                    v.first_order = true;
+                }
+            }
+            (name.to_string(), s)
+        })
+        .collect()
+}

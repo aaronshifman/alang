@@ -62,18 +62,20 @@ pub struct Env {
 }
 
 impl Env {
-    /// Built-in types (and, from Task 6, built-in functions); no user definitions.
+    /// Built-in types and functions; no user definitions.
     pub fn new() -> Env {
         let types = BUILTIN_TYPES
             .iter()
             .map(|(n, arity)| (n.to_string(), TypeInfo::Builtin { arity: *arity }))
             .collect();
-        Env {
+        let mut env = Env {
             types,
             ctors: BTreeMap::new(),
             builtins: BTreeMap::new(),
             globals: BTreeMap::new(),
-        }
+        };
+        env.builtins = crate::builtins::builtin_schemes(&env);
+        env
     }
 
     pub fn data(&self, name: &str) -> Option<&DataInfo> {

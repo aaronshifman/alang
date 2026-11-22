@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod annot;
+mod builtins;
 mod data;
 mod env;
 mod print;
@@ -13,6 +14,7 @@ mod ty;
 mod unify;
 
 pub use annot::{annotation_scheme, convert_type};
+pub use builtins::{BUILTINS, STRUCTURAL, builtin_schemes};
 pub use data::check_data_batch;
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo};
 pub use print::{Namer, type_text};

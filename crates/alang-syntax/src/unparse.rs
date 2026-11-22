@@ -1,0 +1,137 @@
+//! Surface AST → `Sexpr`. Together with `Sexpr`'s `Display` this is the canonical printer.
+
+use std::iter::once;
+
+use crate::ast::*;
+use crate::sexpr::Sexpr;
+
+fn sym(s: &str) -> Sexpr {
+    Sexpr::Symbol(s.to_string())
+}
+
+fn head_and(head: Sexpr, rest: impl IntoIterator<Item = Sexpr>) -> Sexpr {
+    Sexpr::List(once(head).chain(rest).collect())
+}
+
+impl Lit {
+    pub fn to_sexpr(&self) -> Sexpr {
+        match self {
+            Lit::Int(n) => Sexpr::Int(*n),
+            Lit::Float(x) => Sexpr::Float(*x),
+            Lit::Str(s) => Sexpr::Str(s.clone()),
+            Lit::Char(c) => Sexpr::Char(*c),
+            Lit::Bool(b) => sym(if *b { "true" } else { "false" }),
+            Lit::Unit => sym("unit"),
+        }
+    }
+}
+
+impl Type {
+    pub fn to_sexpr(&self) -> Sexpr {
+        match self {
+            Type::Var(n) => sym(n),
+            Type::Con(n, args) if args.is_empty() => sym(n),
+            Type::Con(n, args) => head_and(sym(n), args.iter().map(Type::to_sexpr)),
+            Type::Fun(args, res) => head_and(
+                sym("->"),
+                args.iter().map(Type::to_sexpr).chain(once(res.to_sexpr())),
+            ),
+            Type::Forall(vs, body) => Sexpr::List(vec![
+                sym("forall"),
+                Sexpr::List(vs.iter().map(|v| sym(v)).collect()),
+                body.to_sexpr(),
+            ]),
+        }
+    }
+}
+
+impl Pattern {
+    pub fn to_sexpr(&self) -> Sexpr {
+        match self {
+            Pattern::Wild => sym("_"),
+            Pattern::Var(n) => sym(n),
+            Pattern::Lit(l) => l.to_sexpr(),
+            Pattern::Ctor(n, ps) => head_and(sym(n), ps.iter().map(Pattern::to_sexpr)),
+        }
+    }
+}
+
+impl Expr {
+    pub fn to_sexpr(&self) -> Sexpr {
+        match self {
+            Expr::Lit(l) => l.to_sexpr(),
+            Expr::Var(n) => sym(n),
+            Expr::Ctor(n, args) => head_and(sym(n), args.iter().map(Expr::to_sexpr)),
+            Expr::App(f, args) => head_and(f.to_sexpr(), args.iter().map(Expr::to_sexpr)),
+            Expr::Fn(ps, body) => Sexpr::List(vec![
+                sym("fn"),
+                Sexpr::List(ps.iter().map(|p| sym(p)).collect()),
+                body.to_sexpr(),
+            ]),
+            Expr::Let(binds, body) => Sexpr::List(vec![
+                sym("let"),
+                Sexpr::List(
+                    binds
+                        .iter()
+                        .map(|(n, e)| Sexpr::List(vec![sym(n), e.to_sexpr()]))
+                        .collect(),
+                ),
+                body.to_sexpr(),
+            ]),
+            Expr::If(c, t, e) => {
+                Sexpr::List(vec![sym("if"), c.to_sexpr(), t.to_sexpr(), e.to_sexpr()])
+            }
+            Expr::Match(s, arms) => head_and(
+                sym("match"),
+                once(s.to_sexpr()).chain(
+                    arms.iter()
+                        .map(|a| Sexpr::List(vec![a.pat.to_sexpr(), a.rhs.to_sexpr()])),
+                ),
+            ),
+            Expr::The(t, e) => Sexpr::List(vec![sym("the"), t.to_sexpr(), e.to_sexpr()]),
+            Expr::Quote(e) => Sexpr::List(vec![sym("quote"), e.to_sexpr()]),
+            Expr::Splice(e) => Sexpr::List(vec![sym("splice"), e.to_sexpr()]),
+        }
+    }
+}
+
+impl TopLevel {
+    pub fn to_sexpr(&self) -> Sexpr {
+        match self {
+            TopLevel::Def(d) => {
+                let mut v = vec![sym("def"), sym(&d.name)];
+                if let Some(t) = &d.ann {
+                    v.push(sym(":"));
+                    v.push(t.to_sexpr());
+                }
+                v.push(d.body.to_sexpr());
+                Sexpr::List(v)
+            }
+            TopLevel::Data(d) => {
+                let head = if d.params.is_empty() {
+                    sym(&d.name)
+                } else {
+                    head_and(sym(&d.name), d.params.iter().map(|p| sym(p)))
+                };
+                let ctors = d.ctors.iter().map(|c| match c {
+                    CtorDecl::Plain { name, fields } => {
+                        head_and(sym(name), fields.iter().map(Type::to_sexpr))
+                    }
+                    CtorDecl::Gadt { name, sig } => {
+                        Sexpr::List(vec![sym(name), sym(":"), sig.to_sexpr()])
+                    }
+                });
+                head_and(sym("data"), once(head).chain(ctors))
+            }
+        }
+    }
+}
+
+/// Canonical program text: one form per line.
+pub fn print_program(forms: &[TopLevel]) -> String {
+    forms
+        .iter()
+        .map(|f| f.to_sexpr().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}

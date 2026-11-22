@@ -5,5 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod ty;
+mod unify;
 
 pub use ty::{Scheme, SchemeVar, TvId, Tvs, Ty, letter_name, subst_gen};
+pub use unify::{ConInfo, UnifyError};

@@ -1,0 +1,179 @@
+use alang_types::*;
+
+/// Every constructor is first-order except `Box`.
+struct Info;
+
+impl ConInfo for Info {
+    fn con_first_order(&self, name: &str) -> bool {
+        name != "Box"
+    }
+}
+
+fn list(t: Ty) -> Ty {
+    Ty::app("List", vec![t])
+}
+
+fn var_id(t: &Ty) -> TvId {
+    match t {
+        Ty::Var(v) => *v,
+        _ => panic!("expected a variable"),
+    }
+}
+
+#[test]
+fn binds_variables() {
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh(1);
+    let b = tvs.fresh(1);
+    tvs.unify(
+        &Info,
+        &Ty::fun(a.clone(), Ty::bool()),
+        &Ty::fun(Ty::int(), b.clone()),
+    )
+    .unwrap();
+    assert_eq!(tvs.zonk(&a), Ty::int());
+    assert_eq!(tvs.zonk(&b), Ty::bool());
+}
+
+#[test]
+fn variable_chains_zonk_fully() {
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh(1);
+    let b = tvs.fresh(1);
+    tvs.unify(&Info, &a, &b).unwrap();
+    tvs.unify(&Info, &b, &list(Ty::int())).unwrap();
+    assert_eq!(tvs.zonk(&a), list(Ty::int()));
+}
+
+#[test]
+fn reports_the_innermost_mismatch() {
+    let mut tvs = Tvs::new();
+    assert_eq!(
+        tvs.unify(&Info, &list(Ty::int()), &list(Ty::bool())),
+        Err(UnifyError::Mismatch(Ty::int(), Ty::bool()))
+    );
+    assert_eq!(
+        tvs.unify(&Info, &Ty::int(), &Ty::fun(Ty::int(), Ty::int())),
+        Err(UnifyError::Mismatch(
+            Ty::int(),
+            Ty::fun(Ty::int(), Ty::int())
+        ))
+    );
+    assert!(matches!(
+        tvs.unify(
+            &Info,
+            &Ty::app("Pair", vec![Ty::int()]),
+            &Ty::app("Pair", vec![])
+        ),
+        Err(UnifyError::Mismatch(..))
+    ));
+}
+
+#[test]
+fn occurs_check() {
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh(1);
+    assert!(matches!(
+        tvs.unify(&Info, &a, &list(a.clone())),
+        Err(UnifyError::Occurs(..))
+    ));
+    // Unifying a variable with itself is fine.
+    tvs.unify(&Info, &a, &a).unwrap();
+}
+
+#[test]
+fn skolems_only_equal_themselves() {
+    let mut tvs = Tvs::new();
+    let s = tvs.fresh_skolem("a");
+    let t = tvs.fresh_skolem("a");
+    tvs.unify(&Info, &s, &s).unwrap();
+    assert!(matches!(
+        tvs.unify(&Info, &s, &Ty::int()),
+        Err(UnifyError::Mismatch(..))
+    ));
+    assert!(matches!(
+        tvs.unify(&Info, &s, &t),
+        Err(UnifyError::Mismatch(..))
+    ));
+    // But a variable can be bound to a skolem.
+    let v = tvs.fresh(1);
+    tvs.unify(&Info, &v, &s).unwrap();
+    assert_eq!(tvs.zonk(&v), s);
+}
+
+#[test]
+fn first_order_variables_reject_functions() {
+    let mut tvs = Tvs::new();
+    let x = tvs.fresh_with(1, true);
+    let f = Ty::fun(Ty::int(), Ty::int());
+    assert_eq!(tvs.unify(&Info, &x, &f), Err(UnifyError::NotFirstOrder(f)));
+}
+
+#[test]
+fn first_order_propagates_into_arguments_and_variables() {
+    let mut tvs = Tvs::new();
+    let x = tvs.fresh_with(1, true);
+    let y = tvs.fresh(1);
+    tvs.unify(&Info, &x, &list(y.clone())).unwrap();
+    assert!(tvs.var_first_order(var_id(&y)));
+    assert!(matches!(
+        tvs.unify(&Info, &y, &Ty::fun(Ty::int(), Ty::int())),
+        Err(UnifyError::NotFirstOrder(..))
+    ));
+}
+
+#[test]
+fn first_order_rejects_non_first_order_constructors() {
+    let mut tvs = Tvs::new();
+    let x = tvs.fresh_with(1, true);
+    assert!(matches!(
+        tvs.unify(&Info, &x, &Ty::con("Box")),
+        Err(UnifyError::NotFirstOrder(..))
+    ));
+}
+
+#[test]
+fn first_order_marks_skolems() {
+    let mut tvs = Tvs::new();
+    let s = tvs.fresh_skolem("a");
+    let x = tvs.fresh_with(1, true);
+    tvs.unify(&Info, &x, &s).unwrap();
+    let Ty::Skolem(id, _) = s else { unreachable!() };
+    assert!(tvs.skolem_first_order(id));
+}
+
+#[test]
+fn binding_lowers_levels() {
+    let mut tvs = Tvs::new();
+    let outer = tvs.fresh(1);
+    let inner = tvs.fresh(3);
+    tvs.unify(&Info, &outer, &list(inner.clone())).unwrap();
+    assert_eq!(tvs.level(var_id(&inner)), 1);
+}
+
+#[test]
+fn generalize_quantifies_only_deeper_variables() {
+    let mut tvs = Tvs::new();
+    let outer = tvs.fresh(1);
+    let inner = tvs.fresh_with(2, true);
+    let t = Ty::fun(inner.clone(), Ty::fun(outer.clone(), inner.clone()));
+    let s = tvs.generalize(&t, 1);
+    assert_eq!(
+        s.vars,
+        vec![SchemeVar {
+            name: "a".into(),
+            first_order: true
+        }]
+    );
+    assert_eq!(s.ty, Ty::fun(Ty::Gen(0), Ty::fun(outer, Ty::Gen(0))));
+}
+
+#[test]
+fn generalize_sees_through_bindings() {
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh(2);
+    let b = tvs.fresh(2);
+    tvs.unify(&Info, &a, &list(b.clone())).unwrap();
+    let s = tvs.generalize(&Ty::fun(a, b), 1);
+    assert_eq!(s.ty, Ty::fun(list(Ty::Gen(0)), Ty::Gen(0)));
+}

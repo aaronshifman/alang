@@ -58,12 +58,9 @@ pub fn type_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
                 let args = args
                     .iter()
                     .enumerate()
-                    .map(|(i, a)| type_from(a, &path.indexed("arg", i)))
+                    .map(|(i, a)| type_from(a, &path.arg(i)))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Type::Fun(
-                    args,
-                    Box::new(type_from(res, &path.child("result"))?),
-                ))
+                Ok(Type::Fun(args, Box::new(type_from(res, &path.result())?)))
             }
             [Sexpr::Symbol(h), rest @ ..] if h == "forall" => {
                 let shape = "(forall (a ...) TYPE)";
@@ -77,19 +74,19 @@ pub fn type_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
                 for (i, v) in vars.iter().enumerate() {
                     match v {
                         Sexpr::Symbol(n) if is_type_var(n) => names.push(n.clone()),
-                        _ => return Err(bad_type_var(v, &path.indexed("var", i))),
+                        _ => return Err(bad_type_var(v, &path.var(i))),
                     }
                 }
                 Ok(Type::Forall(
                     names,
-                    Box::new(type_from(body, &path.child("body"))?),
+                    Box::new(type_from(body, &path.body())?),
                 ))
             }
             [Sexpr::Symbol(h), args @ ..] if is_ctor_name(h) && !args.is_empty() => {
                 let args = args
                     .iter()
                     .enumerate()
-                    .map(|(i, a)| type_from(a, &path.indexed("arg", i)))
+                    .map(|(i, a)| type_from(a, &path.arg(i)))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Type::Con(h.clone(), args))
             }
@@ -172,14 +169,14 @@ fn list_expr(items: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
 
 fn quote_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
     match rest {
-        [e] => Ok(Expr::Quote(bx(expr_from(e, &path.child("quoted"))?))),
+        [e] => Ok(Expr::Quote(bx(expr_from(e, &path.quoted())?))),
         _ => Err(bad_form("quote", "(quote EXPR)", path)),
     }
 }
 
 fn splice_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
     match rest {
-        [e] => Ok(Expr::Splice(bx(expr_from(e, &path.child("spliced"))?))),
+        [e] => Ok(Expr::Splice(bx(expr_from(e, &path.spliced())?))),
         _ => Err(bad_form("splice", "(splice EXPR)", path)),
     }
 }
@@ -190,7 +187,7 @@ fn ctor_from(name: &str, args: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnos
 
 fn app_from(head: &Sexpr, args: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
     Ok(Expr::App(
-        bx(expr_from(head, &path.child("head"))?),
+        bx(expr_from(head, &path.head())?),
         args_from(args, path)?,
     ))
 }
@@ -205,9 +202,9 @@ fn empty_list(path: &AstPath) -> Diagnostic {
 fn if_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
     match rest {
         [c, t, e] => Ok(Expr::If(
-            bx(expr_from(c, &path.child("cond"))?),
-            bx(expr_from(t, &path.child("then"))?),
-            bx(expr_from(e, &path.child("else"))?),
+            bx(expr_from(c, &path.cond())?),
+            bx(expr_from(t, &path.then_branch())?),
+            bx(expr_from(e, &path.else_branch())?),
         )),
         _ => Err(bad_form("if", "(if COND THEN ELSE)", path)),
     }
@@ -216,8 +213,8 @@ fn if_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
 fn the_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
     match rest {
         [t, e] => Ok(Expr::The(
-            type_from(t, &path.child("ann"))?,
-            bx(expr_from(e, &path.child("expr"))?),
+            type_from(t, &path.ann())?,
+            bx(expr_from(e, &path.expr())?),
         )),
         _ => Err(bad_form("the", "(the TYPE EXPR)", path)),
     }
@@ -228,7 +225,7 @@ fn args_from(args: &[Sexpr], path: &AstPath) -> Result<Vec<Expr>, Diagnostic> {
     // and this sits on the recursion path for nested applications.
     let mut out = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
-        out.push(expr_from(a, &path.indexed("arg", i))?);
+        out.push(expr_from(a, &path.arg(i))?);
     }
     Ok(out)
 }
@@ -244,16 +241,13 @@ fn fn_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
             _ => {
                 return Err(
                     Diagnostic::new("parse.bad_param", "expected a parameter name")
-                        .at_path(&path.indexed("param", i))
+                        .at_path(&path.param(i))
                         .actual(p.to_string()),
                 );
             }
         }
     }
-    Ok(Expr::Fn(
-        names,
-        bx(expr_from(body, &path.child("fn-body"))?),
-    ))
+    Ok(Expr::Fn(names, bx(expr_from(body, &path.fn_body())?)))
 }
 
 fn let_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
@@ -266,7 +260,7 @@ fn let_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
     }
     let mut out = Vec::new();
     for (i, b) in binds.iter().enumerate() {
-        let bpath = path.indexed("bind", i);
+        let bpath = path.bind(i);
         let pair = match b {
             Sexpr::List(pair) => match pair.as_slice() {
                 [Sexpr::Symbol(n), e] if is_var_name(n) || n == "_" => Some((n, e)),
@@ -279,10 +273,7 @@ fn let_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
         };
         out.push((n.clone(), expr_from(e, &bpath)?));
     }
-    Ok(Expr::Let(
-        out,
-        bx(expr_from(body, &path.child("let-body"))?),
-    ))
+    Ok(Expr::Let(out, bx(expr_from(body, &path.let_body())?)))
 }
 
 fn match_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
@@ -293,10 +284,10 @@ fn match_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
     if arms.is_empty() {
         return Err(bad_form("match", shape, path));
     }
-    let scrut = expr_from(scrut, &path.child("scrutinee"))?;
+    let scrut = expr_from(scrut, &path.scrutinee())?;
     let mut out = Vec::new();
     for (i, a) in arms.iter().enumerate() {
-        let apath = path.indexed("arm", i);
+        let apath = path.arm(i);
         let Sexpr::List(pair) = a else {
             return Err(bad_form("match", shape, &apath));
         };
@@ -304,8 +295,8 @@ fn match_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
             return Err(bad_form("match", shape, &apath));
         };
         out.push(Arm {
-            pat: pattern_from(p, &apath.child("pat"))?,
-            rhs: expr_from(r, &apath.child("rhs"))?,
+            pat: pattern_from(p, &apath.pat())?,
+            rhs: expr_from(r, &apath.rhs())?,
         });
     }
     Ok(Expr::Match(bx(scrut), out))
@@ -340,7 +331,7 @@ pub fn pattern_from(s: &Sexpr, path: &AstPath) -> Result<Pattern, Diagnostic> {
                 let fields = fields
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| pattern_from(f, &path.indexed("field", i)))
+                    .map(|(i, f)| pattern_from(f, &path.field(i)))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Pattern::Ctor(h.clone(), fields))
             }
@@ -416,13 +407,13 @@ pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
                     Ok(TopLevel::Def(DefDecl {
                         name: name.clone(),
                         ann: None,
-                        body: expr_from(body, &path.child("body"))?,
+                        body: expr_from(body, &path.body())?,
                     }))
                 }
                 [Sexpr::Symbol(colon), ty, body] if colon == ":" => Ok(TopLevel::Def(DefDecl {
                     name: name.clone(),
-                    ann: Some(type_from(ty, &path.child("type"))?),
-                    body: expr_from(body, &path.child("body"))?,
+                    ann: Some(type_from(ty, &path.ty())?),
+                    body: expr_from(body, &path.body())?,
                 })),
                 _ => Err(bad_form("def", "(def NAME [: TYPE] EXPR)", &path)),
             }
@@ -443,10 +434,7 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
                     match p {
                         Sexpr::Symbol(v) if is_type_var(v) => params.push(v.clone()),
                         _ => {
-                            return Err(bad_type_var(
-                                p,
-                                &AstPath::root(n.clone()).indexed("param", i),
-                            ));
+                            return Err(bad_type_var(p, &AstPath::root(n.clone()).param(i)));
                         }
                     }
                 }
@@ -459,7 +447,7 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
     let path = AstPath::root(name.clone());
     let mut out = Vec::new();
     for (i, c) in ctors.iter().enumerate() {
-        let cpath = path.indexed("ctor", i);
+        let cpath = path.ctor(i);
         let bad_ctor = || {
             Diagnostic::new("parse.bad_ctor", "expected a constructor declaration")
                 .at_path(&cpath)
@@ -473,7 +461,7 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
             [Sexpr::Symbol(cn), Sexpr::Symbol(colon), sig] if is_ctor_name(cn) && colon == ":" => {
                 out.push(CtorDecl::Gadt {
                     name: cn.clone(),
-                    sig: type_from(sig, &cpath.child("sig"))?,
+                    sig: type_from(sig, &cpath.sig())?,
                 });
             }
             [Sexpr::Symbol(cn), Sexpr::Symbol(colon), ..] if is_ctor_name(cn) && colon == ":" => {
@@ -483,7 +471,7 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
                 let fields = fields
                     .iter()
                     .enumerate()
-                    .map(|(j, f)| type_from(f, &cpath.indexed("field", j)))
+                    .map(|(j, f)| type_from(f, &cpath.field(j)))
                     .collect::<Result<Vec<_>, _>>()?;
                 out.push(CtorDecl::Plain {
                     name: cn.clone(),

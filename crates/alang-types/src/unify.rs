@@ -23,6 +23,9 @@ impl Tvs {
         let a = self.resolve(a);
         let b = self.resolve(b);
         match (&a, &b) {
+            (Ty::Gen(_), _) | (_, Ty::Gen(_)) => {
+                panic!("Gen reached unification; instantiate with subst_gen first")
+            }
             (Ty::Var(x), Ty::Var(y)) if x == y => Ok(()),
             (Ty::Var(x), _) => self.bind(info, *x, &b),
             (_, Ty::Var(y)) => self.bind(info, *y, &a),
@@ -59,7 +62,8 @@ impl Tvs {
             Ty::Var(w) => w == v,
             Ty::Con(_, xs) => xs.iter().any(|x| self.occurs(v, x)),
             Ty::Fun(a, r) => self.occurs(v, &a) || self.occurs(v, &r),
-            Ty::Skolem(..) | Ty::Gen(_) => false,
+            Ty::Skolem(..) => false,
+            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
     }
 
@@ -81,7 +85,8 @@ impl Tvs {
                 self.lower_levels(&a, level);
                 self.lower_levels(&r, level);
             }
-            Ty::Skolem(..) | Ty::Gen(_) => {}
+            Ty::Skolem(..) => {}
+            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
     }
 

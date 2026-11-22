@@ -207,7 +207,8 @@ impl Tvs {
                 self.free_vars(&a, out);
                 self.free_vars(&r, out);
             }
-            Ty::Skolem(..) | Ty::Gen(_) => {}
+            Ty::Skolem(..) => {}
+            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
     }
 

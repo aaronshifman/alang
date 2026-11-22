@@ -177,3 +177,11 @@ fn generalize_sees_through_bindings() {
     let s = tvs.generalize(&Ty::fun(a, b), 1);
     assert_eq!(s.ty, Ty::fun(list(Ty::Gen(0)), Ty::Gen(0)));
 }
+
+#[test]
+#[should_panic(expected = "Gen reached unification")]
+fn gen_never_reaches_unification() {
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh(1);
+    let _ = tvs.unify(&Info, &a, &Ty::Gen(0));
+}

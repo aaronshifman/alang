@@ -1,12 +1,19 @@
 //! Entry points: standalone expressions and batches of top-level forms.
 
-use alang_syntax::{AstPath, Diagnostic, Expr};
+use std::collections::{BTreeSet, HashSet};
+
+use alang_syntax::{AstPath, DataDecl, DefDecl, Diagnostic, Expr, Pattern, TopLevel};
+
+use crate::annot::annotation_scheme;
+use crate::data::check_data_batch;
+use crate::errors::not_first_order;
+use crate::print::{Namer, type_text};
 
 use crate::core::Core;
 use crate::env::Env;
 use crate::finalize::Finalizer;
-use crate::infer::Checker;
-use crate::ty::{Scheme, SchemeVar, Ty};
+use crate::infer::{Checker, Owner, TvRef, is_value};
+use crate::ty::{Scheme, SchemeVar, Ty, subst_gen};
 
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
 /// else can refer to it, so this is sound even when it is not a syntactic value.
@@ -35,4 +42,458 @@ pub fn check_expr(env: &Env, e: &Expr) -> Result<(Core, Scheme), Vec<Diagnostic>
             ty,
         },
     ))
+}
+
+/// A checked top-level definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckedDef {
+    pub name: String,
+    pub scheme: Scheme,
+    /// Definition-wide type parameters, referred to as `Gen(i)` in `body`. The first
+    /// `scheme.vars.len()` are the scheme's; the rest belong to generalized inner `let`s.
+    pub tyvars: Vec<SchemeVar>,
+    pub body: Core,
+}
+
+/// The result of checking a batch: the environment extended with its data types and
+/// definitions, and the definitions in source order.
+#[derive(Debug, Clone)]
+pub struct Checked {
+    pub env: Env,
+    pub defs: Vec<CheckedDef>,
+}
+
+struct Pending {
+    order: usize,
+    name: String,
+    core: Core,
+    ty: Ty,
+    top: Vec<Ty>,
+}
+
+/// Checks a batch of top-level forms against `env`. All or nothing: on any error, every
+/// diagnostic is returned and nothing is added.
+pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagnostic>> {
+    let mut env = env.clone();
+    let datas: Vec<DataDecl> = forms
+        .iter()
+        .filter_map(|f| match f {
+            TopLevel::Data(d) => Some(d.clone()),
+            TopLevel::Def(_) => None,
+        })
+        .collect();
+    let mut errs = check_data_batch(&mut env, &datas);
+
+    // Definition names.
+    let mut seen = HashSet::new();
+    let mut defs: Vec<(usize, &DefDecl)> = Vec::new();
+    for (order, d) in forms
+        .iter()
+        .filter_map(|f| match f {
+            TopLevel::Def(d) => Some(d),
+            TopLevel::Data(_) => None,
+        })
+        .enumerate()
+    {
+        let path = AstPath::root(d.name.clone());
+        if env.builtins.contains_key(&d.name) {
+            errs.push(
+                Diagnostic::new(
+                    "resolve.builtin_name",
+                    format!("`{}` is a built-in", d.name),
+                )
+                .at_path(&path)
+                .hint("built-ins cannot be redefined; choose another name"),
+            );
+        } else if env.globals.contains_key(&d.name) || !seen.insert(d.name.clone()) {
+            errs.push(
+                Diagnostic::new(
+                    "resolve.duplicate_def",
+                    format!("`{}` is already defined", d.name),
+                )
+                .at_path(&path),
+            );
+        } else {
+            defs.push((order, d));
+        }
+    }
+
+    let env = env;
+    let mut ck = Checker::new(&env);
+    let mut failed: HashSet<String> = HashSet::new();
+    let mut pending: Vec<Pending> = Vec::new();
+
+    // Annotations.
+    let mut annotated: Vec<(usize, &DefDecl, Scheme)> = Vec::new();
+    let mut inferred: Vec<(usize, &DefDecl)> = Vec::new();
+    for &(order, d) in &defs {
+        let Some(t) = &d.ann else {
+            inferred.push((order, d));
+            continue;
+        };
+        let tpath = AstPath::root(d.name.clone()).ty();
+        match annotation_scheme(&env, t, &tpath) {
+            Ok(s) if !s.vars.is_empty() && !is_value(&d.body) => {
+                errs.push(value_restriction_annotated(&d.name, &tpath));
+                fail(&mut ck, &mut failed, &d.name);
+            }
+            Ok(s) => {
+                ck.batch.insert(d.name.clone(), s.clone());
+                annotated.push((order, d, s));
+            }
+            Err(e) => {
+                errs.push(e);
+                fail(&mut ck, &mut failed, &d.name);
+            }
+        }
+    }
+
+    // Unannotated definitions, one strongly connected component at a time.
+    let names: Vec<&str> = inferred.iter().map(|(_, d)| d.name.as_str()).collect();
+    let deps: Vec<Vec<usize>> = inferred
+        .iter()
+        .map(|(_, d)| {
+            let mut out = BTreeSet::new();
+            free_globals(&d.body, &mut Vec::new(), &mut out);
+            out.iter()
+                .filter_map(|n| names.iter().position(|m| m == n))
+                .collect()
+        })
+        .collect();
+    for scc in sccs(&deps) {
+        let members: Vec<(usize, &DefDecl)> = scc.iter().map(|&i| inferred[i]).collect();
+        ck.level = 1;
+        let vars: Vec<Ty> = members.iter().map(|_| ck.tvs.fresh(1)).collect();
+        for ((_, d), v) in members.iter().zip(&vars) {
+            ck.batch.insert(d.name.clone(), Scheme::mono(v.clone()));
+        }
+        let mut cores = Vec::new();
+        let mut scc_failed = false;
+        for ((_, d), v) in members.iter().zip(&vars) {
+            ck.current_def = d.name.clone();
+            match ck.synth(&d.body, Some(v), &AstPath::root(d.name.clone()).body()) {
+                Ok((c, _)) => cores.push(c),
+                Err(e) => {
+                    errs.push(e);
+                    scc_failed = true;
+                }
+            }
+        }
+        ck.level = 0;
+        if scc_failed {
+            for (_, d) in &members {
+                fail(&mut ck, &mut failed, &d.name);
+            }
+            continue;
+        }
+        let all_values = members.iter().all(|(_, d)| is_value(&d.body));
+        for (((order, d), v), core) in members.iter().zip(&vars).zip(cores) {
+            if all_values {
+                let q = ck.tvs.quantifiable(v, 0);
+                let scheme = ck.tvs.close_over(v, &q);
+                let top: Vec<Ty> = q.into_iter().map(Ty::Var).collect();
+                ck.record_owners(Owner::Global(d.name.clone()), &top);
+                ck.batch.insert(d.name.clone(), scheme);
+                pending.push(Pending {
+                    order: *order,
+                    name: d.name.clone(),
+                    core,
+                    ty: v.clone(),
+                    top,
+                });
+            } else {
+                let mut fv = Vec::new();
+                ck.tvs.free_vars(v, &mut fv);
+                if !fv.is_empty() {
+                    errs.push(value_restriction(&ck, &d.name, v));
+                    fail(&mut ck, &mut failed, &d.name);
+                    continue;
+                }
+                let t = ck.tvs.zonk(v);
+                ck.batch.insert(d.name.clone(), Scheme::mono(t.clone()));
+                pending.push(Pending {
+                    order: *order,
+                    name: d.name.clone(),
+                    core,
+                    ty: t,
+                    top: vec![],
+                });
+            }
+        }
+    }
+
+    // Annotated definitions, against their skolemized annotations.
+    for (order, d, s) in &annotated {
+        ck.level = 1;
+        ck.current_def = d.name.clone();
+        let skolems: Vec<Ty> = s
+            .vars
+            .iter()
+            .map(|v| ck.tvs.fresh_skolem(&v.name))
+            .collect();
+        let ty = subst_gen(&s.ty, &skolems);
+        ck.scoped_tyvars = s
+            .vars
+            .iter()
+            .map(|v| v.name.clone())
+            .zip(skolems.iter().cloned())
+            .collect();
+        ck.record_owners(Owner::Global(d.name.clone()), &skolems);
+        let r = ck.synth(&d.body, Some(&ty), &AstPath::root(d.name.clone()).body());
+        ck.scoped_tyvars.clear();
+        ck.level = 0;
+        match r {
+            Ok((core, _)) => pending.push(Pending {
+                order: *order,
+                name: d.name.clone(),
+                core,
+                ty,
+                top: skolems,
+            }),
+            Err(e) => {
+                errs.push(e);
+                failed.insert(d.name.clone());
+            }
+        }
+    }
+
+    // First-order fixpoint: flag instantiations, then pull the flags back into the schemes.
+    loop {
+        for u in ck.uses.clone() {
+            let flags = scheme_flags(&ck, &u.owner);
+            for (i, fo) in flags.iter().enumerate() {
+                if *fo {
+                    // An error here means a violation, which the final pass reports.
+                    let _ = ck.tvs.require_first_order(&env, &u.inst[i]);
+                }
+            }
+        }
+        let mut changed = false;
+        for (r, (owner, i)) in ck.owners.clone() {
+            let fo = match r {
+                TvRef::Var(v) => ck.tvs.var_first_order(v),
+                TvRef::Skolem(s) => ck.tvs.skolem_first_order(s),
+            };
+            if fo {
+                let s = scheme_mut(&mut ck, &owner);
+                if !s.vars[i as usize].first_order {
+                    s.vars[i as usize].first_order = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for u in &ck.uses {
+        if failed.contains(&u.def) {
+            continue;
+        }
+        for (i, fo) in scheme_flags(&ck, &u.owner).iter().enumerate() {
+            if *fo && let Some(bad) = ck.tvs.first_order_violation(&env, &u.inst[i]) {
+                errs.push(not_first_order(&ck.tvs, &bad, &u.path));
+            }
+        }
+    }
+
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+
+    // Finalize, in source order.
+    pending.sort_by_key(|p| p.order);
+    let mut out_env = env.clone();
+    let mut checked = Vec::new();
+    for p in pending {
+        let vars = ck.batch[&p.name].vars.clone();
+        let top: Vec<(Ty, SchemeVar)> = p.top.iter().cloned().zip(vars.iter().cloned()).collect();
+        let fin = Finalizer::new(&ck.tvs, &ck.local_schemes, &top);
+        let scheme = Scheme {
+            vars,
+            ty: fin.ty(&p.ty),
+        };
+        let (body, tyvars) = fin.finish(p.core);
+        out_env.globals.insert(p.name.clone(), scheme.clone());
+        checked.push(CheckedDef {
+            name: p.name,
+            scheme,
+            tyvars,
+            body,
+        });
+    }
+    Ok(Checked {
+        env: out_env,
+        defs: checked,
+    })
+}
+
+/// Marks a definition as failed and gives it the scheme `(forall (a) a)`, so that its uses
+/// type-check without cascading errors.
+fn fail(ck: &mut Checker, failed: &mut HashSet<String>, name: &str) {
+    failed.insert(name.to_string());
+    ck.batch.insert(
+        name.to_string(),
+        Scheme {
+            vars: vec![SchemeVar {
+                name: "a".into(),
+                first_order: false,
+            }],
+            ty: Ty::Gen(0),
+        },
+    );
+}
+
+fn scheme_flags(ck: &Checker, owner: &Owner) -> Vec<bool> {
+    let s = match owner {
+        Owner::Global(n) => &ck.batch[n],
+        Owner::Local(id) => &ck.local_schemes[*id as usize],
+    };
+    s.vars.iter().map(|v| v.first_order).collect()
+}
+
+fn scheme_mut<'a>(ck: &'a mut Checker, owner: &Owner) -> &'a mut Scheme {
+    match owner {
+        Owner::Global(n) => ck.batch.get_mut(n).expect("owner is a batch definition"),
+        Owner::Local(id) => &mut ck.local_schemes[*id as usize],
+    }
+}
+
+fn value_restriction(ck: &Checker, name: &str, ty: &Ty) -> Diagnostic {
+    let ts = type_text(&ck.tvs.to_surface(ty, &mut Namer::new()));
+    Diagnostic::new(
+        "type.value_restriction",
+        format!(
+            "`{name}` has type {ts}, which has undetermined type variables, but its body is not \
+             a value, so it cannot be generalized"
+        ),
+    )
+    .at_path(&AstPath::root(name.to_string()))
+    .actual(ts)
+    .hint("annotate it with a concrete type, or make it a function")
+}
+
+fn value_restriction_annotated(name: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "type.value_restriction",
+        format!("`{name}` is annotated with a polymorphic type, but its body is not a value"),
+    )
+    .at_path(path)
+    .hint("use a concrete type, or make it a function")
+}
+
+/// Names referenced by `e` that are not bound inside it.
+fn free_globals(e: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Lit(_) => {}
+        Expr::Var(n) => {
+            if !bound.contains(n) {
+                out.insert(n.clone());
+            }
+        }
+        Expr::Ctor(_, args) => args.iter().for_each(|a| free_globals(a, bound, out)),
+        Expr::App(f, args) => {
+            free_globals(f, bound, out);
+            args.iter().for_each(|a| free_globals(a, bound, out));
+        }
+        Expr::Fn(ps, b) => {
+            let mark = bound.len();
+            bound.extend(ps.iter().cloned());
+            free_globals(b, bound, out);
+            bound.truncate(mark);
+        }
+        Expr::Let(binds, b) => {
+            let mark = bound.len();
+            for (n, v) in binds {
+                free_globals(v, bound, out);
+                bound.push(n.clone());
+            }
+            free_globals(b, bound, out);
+            bound.truncate(mark);
+        }
+        Expr::If(a, b, c) => {
+            free_globals(a, bound, out);
+            free_globals(b, bound, out);
+            free_globals(c, bound, out);
+        }
+        Expr::Match(s, arms) => {
+            free_globals(s, bound, out);
+            for arm in arms {
+                let mark = bound.len();
+                pattern_vars(&arm.pat, bound);
+                free_globals(&arm.rhs, bound, out);
+                bound.truncate(mark);
+            }
+        }
+        Expr::The(_, e) | Expr::Quote(e) | Expr::Splice(e) => free_globals(e, bound, out),
+    }
+}
+
+fn pattern_vars(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Var(n) => out.push(n.clone()),
+        Pattern::Ctor(_, ps) => ps.iter().for_each(|p| pattern_vars(p, out)),
+        Pattern::Wild | Pattern::Lit(_) => {}
+    }
+}
+
+/// Tarjan's algorithm. `deps[i]` lists what `i` depends on. Components come out dependencies
+/// first, each sorted.
+fn sccs(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct St<'a> {
+        deps: &'a [Vec<usize>],
+        index: Vec<Option<usize>>,
+        low: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        next: usize,
+        out: Vec<Vec<usize>>,
+    }
+    fn visit(s: &mut St, v: usize) {
+        s.index[v] = Some(s.next);
+        s.low[v] = s.next;
+        s.next += 1;
+        s.stack.push(v);
+        s.on_stack[v] = true;
+        let deps = s.deps;
+        for &w in &deps[v] {
+            match s.index[w] {
+                None => {
+                    visit(s, w);
+                    s.low[v] = s.low[v].min(s.low[w]);
+                }
+                Some(iw) if s.on_stack[w] => s.low[v] = s.low[v].min(iw),
+                Some(_) => {}
+            }
+        }
+        if Some(s.low[v]) == s.index[v] {
+            let mut comp = Vec::new();
+            loop {
+                let w = s.stack.pop().expect("v is on the stack");
+                s.on_stack[w] = false;
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            comp.sort();
+            s.out.push(comp);
+        }
+    }
+    let n = deps.len();
+    let mut s = St {
+        deps,
+        index: vec![None; n],
+        low: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        next: 0,
+        out: Vec::new(),
+    };
+    for v in 0..n {
+        if s.index[v].is_none() {
+            visit(&mut s, v);
+        }
+    }
+    s.out
 }

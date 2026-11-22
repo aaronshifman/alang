@@ -36,7 +36,6 @@ pub(crate) fn tv_ref(t: &Ty) -> TvRef {
 /// A use of a polymorphic binding from the current batch. Its instantiation is re-checked once
 /// first-order flags are final.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // read by the first-order fixpoint in program checking (Task 5)
 pub(crate) struct Use {
     /// The definition the use occurs in.
     pub def: String,

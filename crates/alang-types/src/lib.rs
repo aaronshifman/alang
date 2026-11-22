@@ -25,7 +25,7 @@ pub use core::{CPat, Core, CoreArm, LocalId};
 pub use data::check_data_batch;
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo};
 pub use print::{Namer, type_text};
-pub use program::check_expr;
+pub use program::{Checked, CheckedDef, check_expr, check_program};
 pub use suggest::suggest;
 pub use ty::{Scheme, SchemeVar, TvId, Tvs, Ty, letter_name, subst_gen};
 pub use unify::{ConInfo, UnifyError};

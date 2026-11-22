@@ -6,6 +6,7 @@
 
 mod annot;
 mod builtins;
+mod core;
 mod data;
 mod env;
 mod print;
@@ -15,6 +16,7 @@ mod unify;
 
 pub use annot::{annotation_scheme, convert_type};
 pub use builtins::{BUILTINS, STRUCTURAL, builtin_schemes};
+pub use core::{CPat, Core, CoreArm, LocalId};
 pub use data::check_data_batch;
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo};
 pub use print::{Namer, type_text};

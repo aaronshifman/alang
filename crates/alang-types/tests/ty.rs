@@ -75,3 +75,59 @@ fn letter_names() {
     assert_eq!(letter_name(26), "a1");
     assert_eq!(letter_name(53), "b2");
 }
+
+struct AllFo;
+
+impl ConInfo for AllFo {
+    fn con_first_order(&self, _: &str) -> bool {
+        true
+    }
+}
+
+#[test]
+fn quantifiable_lists_deeper_unbound_variables_in_order() {
+    let mut tvs = Tvs::new();
+    let outer = tvs.fresh(0);
+    let a = tvs.fresh(1);
+    let b = tvs.fresh(1);
+    let t = Ty::fun(b.clone(), Ty::fun(outer, Ty::fun(a.clone(), b.clone())));
+    let ids: Vec<TvId> = [b, a]
+        .iter()
+        .map(|t| match t {
+            Ty::Var(v) => *v,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(tvs.quantifiable(&t, 0), ids);
+}
+
+#[test]
+fn close_over_quantifies_exactly_the_given_variables() {
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh_with(1, true);
+    let b = tvs.fresh(1);
+    tvs.unify(&AllFo, &b, &Ty::int()).unwrap();
+    let Ty::Var(av) = a else { unreachable!() };
+    let s = tvs.close_over(&Ty::fun(a, b), &[av]);
+    assert_eq!(s.ty, Ty::fun(Ty::Gen(0), Ty::int()));
+    assert_eq!(
+        s.vars,
+        vec![SchemeVar {
+            name: "a".into(),
+            first_order: true
+        }]
+    );
+}
+
+#[test]
+fn core_values_compare_structurally() {
+    let c = Core::Lam {
+        param: 0,
+        param_ty: Ty::Gen(0),
+        body: Box::new(Core::Local {
+            id: 0,
+            inst: vec![],
+        }),
+    };
+    assert_eq!(c.clone(), c);
+}

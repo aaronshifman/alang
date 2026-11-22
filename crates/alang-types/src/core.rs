@@ -1,0 +1,77 @@
+//! Typed Core: the checked, name-resolved form of a definition.
+//!
+//! Types in Core are informational (the structural built-ins work on runtime tags, spec §5.3).
+//! After checking, they refer to the definition's type parameters as `Gen(i)`, indexing
+//! `CheckedDef::tyvars`.
+
+use alang_syntax::Lit;
+
+use crate::ty::Ty;
+
+/// Identifies a local binder (parameter, pattern variable or `let`) within one checking session.
+pub type LocalId = u32;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Core {
+    Lit(Lit),
+    /// `inst`: the instantiation of the local's scheme (empty unless it is a generalized `let`).
+    Local {
+        id: LocalId,
+        inst: Vec<Ty>,
+    },
+    Global {
+        name: String,
+        inst: Vec<Ty>,
+    },
+    Builtin {
+        name: String,
+        inst: Vec<Ty>,
+    },
+    /// A saturated constructor application. `index` is the constructor's runtime tag.
+    Ctor {
+        name: String,
+        type_name: String,
+        index: usize,
+        inst: Vec<Ty>,
+        args: Vec<Core>,
+    },
+    App(Box<Core>, Box<Core>),
+    Lam {
+        param: LocalId,
+        param_ty: Ty,
+        body: Box<Core>,
+    },
+    /// `tparams`: the binding's own type parameters when it is generalized, in the order of its
+    /// scheme's variables; uses of `id` instantiate them.
+    Let {
+        id: LocalId,
+        tparams: Vec<Ty>,
+        value: Box<Core>,
+        body: Box<Core>,
+    },
+    If(Box<Core>, Box<Core>, Box<Core>),
+    Match {
+        scrut: Box<Core>,
+        scrut_ty: Ty,
+        arms: Vec<CoreArm>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoreArm {
+    pub pat: CPat,
+    pub body: Core,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CPat {
+    Wild,
+    Bind(LocalId),
+    Lit(Lit),
+    Ctor {
+        name: String,
+        type_name: String,
+        index: usize,
+        fields: Vec<CPat>,
+    },
+}

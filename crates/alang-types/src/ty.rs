@@ -212,14 +212,17 @@ impl Tvs {
         }
     }
 
-    /// Quantifies the unbound variables of `t` created deeper than `level`. They are named a, b, ...
-    /// in order of first occurrence and keep their first-order flags.
-    pub fn generalize(&self, t: &Ty, level: u32) -> Scheme {
-        let t = self.zonk(t);
+    /// Unbound variables of `t` created deeper than `level`, in order of first occurrence.
+    pub fn quantifiable(&self, t: &Ty, level: u32) -> Vec<TvId> {
         let mut fv = Vec::new();
-        self.free_vars(&t, &mut fv);
-        let quantified: Vec<TvId> = fv.into_iter().filter(|v| self.level(*v) > level).collect();
-        let vars = quantified
+        self.free_vars(t, &mut fv);
+        fv.into_iter().filter(|v| self.level(*v) > level).collect()
+    }
+
+    /// Quantifies exactly `vars` (named a, b, ... in order, keeping their first-order flags).
+    pub fn close_over(&self, t: &Ty, vars: &[TvId]) -> Scheme {
+        let t = self.zonk(t);
+        let scheme_vars = vars
             .iter()
             .enumerate()
             .map(|(i, v)| SchemeVar {
@@ -228,9 +231,15 @@ impl Tvs {
             })
             .collect();
         Scheme {
-            vars,
-            ty: replace_vars(&t, &quantified),
+            vars: scheme_vars,
+            ty: replace_vars(&t, vars),
         }
+    }
+
+    /// Quantifies the unbound variables of `t` created deeper than `level`.
+    pub fn generalize(&self, t: &Ty, level: u32) -> Scheme {
+        let q = self.quantifiable(t, level);
+        self.close_over(t, &q)
     }
 }
 

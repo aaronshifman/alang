@@ -1,0 +1,17 @@
+; Algebraic data types, recursion, higher-order functions.
+(data (List a) (Nil) (Cons a (List a)))
+(data (Option a) (None) (Some a))
+;=> length : (forall (a) (-> (List a) Int))
+(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))
+;=> map : (forall (a b) (-> (-> a b) (List a) (List b)))
+(def map (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons (f x) (map f r))))))
+;=> head : (forall (a) (-> (List a) (Option a)))
+(def head (fn (xs) (match xs ((Nil) (None)) ((Cons x _) (Some x)))))
+;=> sum : (-> (List Int) Int)
+(def sum (fn (xs) (match xs ((Nil) 0) ((Cons x r) (+ x (sum r))))))
+;=> nums : (List Int)
+(def nums (Cons 1 (Cons 2 (Nil))))
+;=> total : Int
+(def total (sum (map (fn (n) (* n n)) nums)))
+;=> append : (forall (a) (-> (List a) (List a) (List a)))
+(def append (fn (xs ys) (match xs ((Nil) ys) ((Cons x r) (Cons x (append r ys))))))

@@ -1,0 +1,12 @@
+; Matches that are exhaustive without a catch-all arm.
+(data (List a) (Nil) (Cons a (List a)))
+(data (Option a) (None) (Some a))
+(data (Pair a b) (Pair a b))
+;=> both : (-> (Pair Bool Bool) Int)
+(def both (fn (p) (match p ((Pair true true) 3) ((Pair true false) 2) ((Pair false _) 0))))
+;=> zip-first : (forall (a b) (-> (Pair (Option a) (List b)) Int))
+(def zip-first (fn (p) (match p ((Pair (None) _) 0) ((Pair (Some _) (Nil)) 1) ((Pair (Some _) (Cons _ _)) 2))))
+;=> unit-case : (-> Unit Int)
+(def unit-case (fn (u) (match u (unit 1))))
+;=> digits : (-> Int String)
+(def digits (fn (n) (match n (0 "zero") (1 "one") (_ "many"))))

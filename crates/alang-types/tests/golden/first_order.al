@@ -1,0 +1,11 @@
+; The first-order constraint is inferred, never written, and flows through annotations.
+;=> same : (forall (a) (-> a a Bool)) first-order(a)
+(def same : (forall (a) (-> a a Bool)) (fn (x y) (eq x y)))
+;=> wrap : (forall (a) (-> a Bool)) first-order(a)
+(def wrap (fn (z) (same z z)))
+;=> eqs : (forall (a) (-> a a Bool)) first-order(a)
+(def eqs (fn (x y) (eq x y)))
+;=> label : (forall (a) (-> a String)) first-order(a)
+(def label (fn (x) (string-append "value: " (show x))))
+;=> plain : (forall (a) (-> a a))
+(def plain (fn (x) x))

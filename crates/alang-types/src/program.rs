@@ -269,16 +269,18 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
             }
         }
         let mut changed = false;
-        for (r, (owner, i)) in ck.owners.clone() {
+        for (r, owners) in ck.owners.clone() {
             let fo = match r {
                 TvRef::Var(v) => ck.tvs.var_first_order(v),
                 TvRef::Skolem(s) => ck.tvs.skolem_first_order(s),
             };
             if fo {
-                let s = scheme_mut(&mut ck, &owner);
-                if !s.vars[i as usize].first_order {
-                    s.vars[i as usize].first_order = true;
-                    changed = true;
+                for (owner, i) in owners {
+                    let s = scheme_mut(&mut ck, &owner);
+                    if !s.vars[i as usize].first_order {
+                        s.vars[i as usize].first_order = true;
+                        changed = true;
+                    }
                 }
             }
         }

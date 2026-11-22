@@ -194,3 +194,28 @@ fn data_only_programs_extend_the_environment() {
     assert!(checked.defs.is_empty());
     assert!(checked.env.ctor("Cons").is_some());
 }
+
+const SCC_FO: &str = "(def same : (forall (a) (-> a a Bool)) (fn (x y) (eq x y)))\n\
+    (def f (fn (x) (g x)))\n\
+    (def g (fn (y) (if (same y y) y (f y))))\n";
+
+#[test]
+fn first_order_reaches_every_member_of_an_scc() {
+    assert_eq!(
+        errors(&format!("{SCC_FO}(def bad (fn (u) (f (fn (z) (+ z 1)))))")),
+        pairs(&[("type.not_first_order", "bad/body/fn-body/head")])
+    );
+    let first = run(&Env::new(), SCC_FO).unwrap();
+    for d in &first.defs {
+        assert!(d.scheme.vars[0].first_order, "{}", d.name);
+    }
+    assert_eq!(
+        run(&first.env, "(def bad2 (f (fn (z) z)))")
+            .err()
+            .unwrap()
+            .iter()
+            .map(|(c, _)| c.as_str())
+            .collect::<Vec<_>>(),
+        vec!["type.not_first_order"]
+    );
+}

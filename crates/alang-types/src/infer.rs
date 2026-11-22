@@ -61,7 +61,7 @@ pub(crate) struct Checker<'e> {
     /// Schemes of the current batch's definitions.
     pub batch: HashMap<String, Scheme>,
     /// Quantified variables and skolems → (owner, index in the owner's scheme).
-    pub owners: HashMap<TvRef, (Owner, u32)>,
+    pub owners: HashMap<TvRef, Vec<(Owner, u32)>>,
     pub uses: Vec<Use>,
     /// Type variables usable in `the`: the enclosing definition annotation's skolems.
     pub scoped_tyvars: Vec<(String, Ty)>,
@@ -128,7 +128,10 @@ impl<'e> Checker<'e> {
     /// Records the owner of each type parameter of a generalized binding.
     pub fn record_owners(&mut self, owner: Owner, tparams: &[Ty]) {
         for (i, t) in tparams.iter().enumerate() {
-            self.owners.insert(tv_ref(t), (owner.clone(), i as u32));
+            self.owners
+                .entry(tv_ref(t))
+                .or_default()
+                .push((owner.clone(), i as u32));
         }
     }
 

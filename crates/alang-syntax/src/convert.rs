@@ -3,6 +3,7 @@
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::path::AstPath;
+use crate::reader::read_all;
 use crate::sexpr::Sexpr;
 
 /// Reserved words: never usable as variable names.
@@ -308,4 +309,136 @@ pub fn pattern_from(s: &Sexpr, path: &AstPath) -> Result<Pattern, Diagnostic> {
                 .actual(s.to_string())),
         },
     }
+}
+
+/// Parses a whole program, reporting every malformed top-level form (not just the first).
+pub fn parse_program(src: &str) -> Result<Vec<TopLevel>, Vec<Diagnostic>> {
+    let forms = read_all(src).map_err(|d| vec![d])?;
+    let mut out = Vec::new();
+    let mut errs = Vec::new();
+    for (i, f) in forms.iter().enumerate() {
+        match toplevel_from(f, i) {
+            Ok(t) => out.push(t),
+            Err(e) => errs.push(e),
+        }
+    }
+    if errs.is_empty() { Ok(out) } else { Err(errs) }
+}
+
+/// Parses exactly one expression (used by `eval`/`typeof`); paths are rooted at `expr`.
+pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
+    let forms = read_all(src)?;
+    match forms.as_slice() {
+        [e] => expr_from(e, &AstPath::root("expr")),
+        _ => Err(Diagnostic::new(
+            "parse.expected_one_expr",
+            format!("expected exactly one expression, found {}", forms.len()),
+        )),
+    }
+}
+
+pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
+    let form_path = AstPath::root(format!("form[{index}]"));
+    let bad_top = || {
+        Diagnostic::new("parse.bad_toplevel", "expected a top-level form")
+            .at_path(&form_path)
+            .expected("(def NAME [: TYPE] EXPR) or (data HEAD CTOR ...)")
+            .actual(s.to_string())
+    };
+    let Sexpr::List(items) = s else {
+        return Err(bad_top());
+    };
+    match items.as_slice() {
+        [Sexpr::Symbol(k), Sexpr::Symbol(name), rest @ ..] if k == "def" => {
+            if !is_var_name(name) {
+                return Err(Diagnostic::new(
+                    "parse.bad_name",
+                    format!("`{name}` is not a valid definition name"),
+                )
+                .at_path(&form_path)
+                .hint("definition names may not start with an uppercase letter or be keywords"));
+            }
+            let path = AstPath::root(name.clone());
+            match rest {
+                [body] => Ok(TopLevel::Def(DefDecl {
+                    name: name.clone(),
+                    ann: None,
+                    body: expr_from(body, &path.child("body"))?,
+                })),
+                [Sexpr::Symbol(colon), ty, body] if colon == ":" => Ok(TopLevel::Def(DefDecl {
+                    name: name.clone(),
+                    ann: Some(type_from(ty, &path.child("type"))?),
+                    body: expr_from(body, &path.child("body"))?,
+                })),
+                _ => Err(bad_form("def", "(def NAME [: TYPE] EXPR)", &path)),
+            }
+        }
+        [Sexpr::Symbol(k), head, ctors @ ..] if k == "data" => data_from(head, ctors, &form_path),
+        _ => Err(bad_top()),
+    }
+}
+
+fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLevel, Diagnostic> {
+    let shape = "(data NAME CTOR ...) or (data (NAME a ...) CTOR ...)";
+    let (name, params) = match head {
+        Sexpr::Symbol(n) if is_ctor_name(n) => (n.clone(), vec![]),
+        Sexpr::List(items) => match items.as_slice() {
+            [Sexpr::Symbol(n), ps @ ..] if is_ctor_name(n) && !ps.is_empty() => {
+                let mut params = Vec::new();
+                for (i, p) in ps.iter().enumerate() {
+                    match p {
+                        Sexpr::Symbol(v) if is_type_var(v) => params.push(v.clone()),
+                        _ => {
+                            return Err(bad_type_var(
+                                p,
+                                &AstPath::root(n.clone()).indexed("param", i),
+                            ));
+                        }
+                    }
+                }
+                (n.clone(), params)
+            }
+            _ => return Err(bad_form("data", shape, form_path)),
+        },
+        _ => return Err(bad_form("data", shape, form_path)),
+    };
+    let path = AstPath::root(name.clone());
+    let mut out = Vec::new();
+    for (i, c) in ctors.iter().enumerate() {
+        let cpath = path.indexed("ctor", i);
+        let bad_ctor = || {
+            Diagnostic::new("parse.bad_ctor", "expected a constructor declaration")
+                .at_path(&cpath)
+                .expected("(Ctor FIELD ...) or (Ctor : TYPE)")
+                .actual(c.to_string())
+        };
+        let Sexpr::List(parts) = c else {
+            return Err(bad_ctor());
+        };
+        match parts.as_slice() {
+            [Sexpr::Symbol(cn), Sexpr::Symbol(colon), sig] if is_ctor_name(cn) && colon == ":" => {
+                out.push(CtorDecl::Gadt {
+                    name: cn.clone(),
+                    sig: type_from(sig, &cpath.child("sig"))?,
+                });
+            }
+            [Sexpr::Symbol(cn), fields @ ..] if is_ctor_name(cn) => {
+                let fields = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(j, f)| type_from(f, &cpath.indexed("field", j)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.push(CtorDecl::Plain {
+                    name: cn.clone(),
+                    fields,
+                });
+            }
+            _ => return Err(bad_ctor()),
+        }
+    }
+    Ok(TopLevel::Data(DataDecl {
+        name,
+        params,
+        ctors: out,
+    }))
 }

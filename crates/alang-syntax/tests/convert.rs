@@ -180,3 +180,103 @@ fn expression_errors_have_codes_and_paths() {
 fn bare_constructor_error_suggests_fix() {
     assert_eq!(ex("Nil").unwrap_err().hint.as_deref(), Some("write (Nil)"));
 }
+
+#[test]
+fn converts_toplevel_forms() {
+    let forms = parse_program(
+        "(data (List a) (Nil) (Cons a (List a)))\n\
+         (data Color (Red) (Green))\n\
+         (def id : (forall (a) (-> a a)) (fn (x) x))\n\
+         (def one 1)",
+    )
+    .unwrap();
+    assert_eq!(
+        forms[0],
+        TopLevel::Data(DataDecl {
+            name: "List".into(),
+            params: vec!["a".into()],
+            ctors: vec![
+                CtorDecl::Plain {
+                    name: "Nil".into(),
+                    fields: vec![]
+                },
+                CtorDecl::Plain {
+                    name: "Cons".into(),
+                    fields: vec![tvar("a"), Type::Con("List".into(), vec![tvar("a")])],
+                },
+            ],
+        })
+    );
+    assert_eq!(forms[1].name(), "Color");
+    let TopLevel::Def(id) = &forms[2] else {
+        panic!("expected a def")
+    };
+    assert!(matches!(id.ann, Some(Type::Forall(..))));
+    assert_eq!(
+        forms[3],
+        TopLevel::Def(DefDecl {
+            name: "one".into(),
+            ann: None,
+            body: int(1)
+        })
+    );
+}
+
+#[test]
+fn converts_gadt_constructors() {
+    let forms = parse_program("(data (Expr t) (Lit : (-> Int (Expr Int))))").unwrap();
+    let TopLevel::Data(d) = &forms[0] else {
+        panic!("expected data")
+    };
+    assert_eq!(
+        d.ctors,
+        vec![CtorDecl::Gadt {
+            name: "Lit".into(),
+            sig: Type::Fun(
+                vec![con("Int")],
+                Box::new(Type::Con("Expr".into(), vec![con("Int")]))
+            ),
+        }]
+    );
+}
+
+#[test]
+fn collects_all_toplevel_errors() {
+    let errs = parse_program(
+        "(def a Nil)\n(def b (None))\n(foo)\n(data (List A) (Nil))\n(def Bad 1)\n(data T (lower))",
+    )
+    .unwrap_err();
+    let got: Vec<(&str, Option<&str>)> = errs
+        .iter()
+        .map(|d| (d.code.as_str(), d.path.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("parse.bare_constructor", Some("a/body")),
+            ("parse.bad_toplevel", Some("form[2]")),
+            ("parse.bad_type_var", Some("List/param[0]")),
+            ("parse.bad_name", Some("form[4]")),
+            ("parse.bad_ctor", Some("T/ctor[0]")),
+        ]
+    );
+}
+
+#[test]
+fn reader_errors_surface_from_parse_program() {
+    let errs = parse_program("(def a").unwrap_err();
+    assert_eq!(errs[0].code, "parse.unexpected_eof");
+}
+
+#[test]
+fn parse_expr_requires_exactly_one_form() {
+    assert_eq!(
+        parse_expr("(f 1)").unwrap(),
+        Expr::App(Box::new(var("f")), vec![int(1)])
+    );
+    assert_eq!(
+        parse_expr("1 2").unwrap_err().code,
+        "parse.expected_one_expr"
+    );
+    assert_eq!(parse_expr("Nil").unwrap_err().path.as_deref(), Some("expr"));
+}

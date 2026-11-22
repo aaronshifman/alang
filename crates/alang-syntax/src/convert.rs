@@ -24,7 +24,7 @@ pub fn is_var_name(s: &str) -> bool {
     !is_ctor_name(s) && !KEYWORDS.contains(&s)
 }
 
-fn is_type_var(s: &str) -> bool {
+pub fn is_type_var(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_lowercase()) && !KEYWORDS.contains(&s)
 }
 
@@ -333,6 +333,17 @@ pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
         _ => Err(Diagnostic::new(
             "parse.expected_one_expr",
             format!("expected exactly one expression, found {}", forms.len()),
+        )),
+    }
+}
+
+pub fn parse_type(src: &str) -> Result<Type, Diagnostic> {
+    let forms = read_all(src)?;
+    match forms.as_slice() {
+        [t] => type_from(t, &AstPath::root("type")),
+        _ => Err(Diagnostic::new(
+            "parse.expected_one_type",
+            format!("expected exactly one type, found {}", forms.len()),
         )),
     }
 }

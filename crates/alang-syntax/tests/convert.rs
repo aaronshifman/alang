@@ -321,3 +321,27 @@ fn let_allows_underscore_binder() {
         )
     );
 }
+
+#[test]
+fn parse_type_requires_exactly_one_form() {
+    assert_eq!(
+        parse_type("(-> Int a)").unwrap(),
+        Type::Fun(vec![con("Int")], Box::new(tvar("a")))
+    );
+    assert_eq!(
+        parse_type("Int Int").unwrap_err().code,
+        "parse.expected_one_type"
+    );
+    assert_eq!(parse_type("").unwrap_err().code, "parse.expected_one_type");
+    let d = parse_type("(Int").unwrap_err();
+    assert_eq!(d.code, "parse.unexpected_eof");
+    let d = parse_type("(forall () Int)").unwrap_err();
+    assert_eq!(d.path.as_deref().map(|p| p.starts_with("type")), Some(true));
+}
+
+#[test]
+fn is_type_var_is_public() {
+    assert!(is_type_var("a"));
+    assert!(!is_type_var("A"));
+    assert!(!is_type_var("fn"));
+}

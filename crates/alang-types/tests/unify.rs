@@ -207,3 +207,76 @@ fn nested_violation_reports_the_function_subterm() {
     let t = list(list(f.clone()));
     assert_eq!(tvs.unify(&Info, &x, &t), Err(UnifyError::NotFirstOrder(f)));
 }
+
+#[test]
+fn var_var_first_order_propagates_in_both_orientations() {
+    let mut tvs = Tvs::new();
+    let x = tvs.fresh_with(1, true);
+    let y = tvs.fresh(1);
+    tvs.unify(&Info, &x, &y).unwrap();
+    assert!(tvs.var_first_order(var_id(&y)));
+
+    let x = tvs.fresh_with(1, true);
+    let y = tvs.fresh(1);
+    tvs.unify(&Info, &y, &x).unwrap();
+    // `y` is now an alias; whatever it resolves to is first-order.
+    assert!(tvs.var_first_order(var_id(&tvs.resolve(&y))));
+    assert!(matches!(
+        tvs.unify(&Info, &y, &Ty::fun(Ty::int(), Ty::int())),
+        Err(UnifyError::NotFirstOrder(..))
+    ));
+}
+
+#[test]
+fn var_var_levels_lower_in_both_orientations() {
+    for flip in [false, true] {
+        let mut tvs = Tvs::new();
+        let outer = tvs.fresh(1);
+        let inner = tvs.fresh(3);
+        if flip {
+            tvs.unify(&Info, &inner, &outer).unwrap();
+        } else {
+            tvs.unify(&Info, &outer, &inner).unwrap();
+        }
+        let t = Ty::fun(outer.clone(), inner.clone());
+        assert_eq!(tvs.level(var_id(&tvs.resolve(&inner))), 1, "flip={flip}");
+        let s = tvs.generalize(&t, 1);
+        assert!(s.vars.is_empty(), "flip={flip}");
+    }
+}
+
+#[test]
+fn occurs_check_sees_through_binding_chains() {
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh(1);
+    let b = tvs.fresh(1);
+    let c = tvs.fresh(1);
+    tvs.unify(&Info, &a, &list(b.clone())).unwrap();
+    tvs.unify(&Info, &b, &c).unwrap();
+    assert!(matches!(
+        tvs.unify(&Info, &c, &a),
+        Err(UnifyError::Occurs(..))
+    ));
+}
+
+#[test]
+fn lowering_goes_through_bound_intermediate_variables() {
+    let mut tvs = Tvs::new();
+    let outer = tvs.fresh(1);
+    let m = tvs.fresh(5);
+    let n = tvs.fresh(5);
+    tvs.unify(&Info, &m, &list(n.clone())).unwrap();
+    tvs.unify(&Info, &outer, &m).unwrap();
+    assert_eq!(tvs.level(var_id(&n)), 1);
+}
+
+#[test]
+fn first_order_propagates_behind_bound_variables() {
+    let mut tvs = Tvs::new();
+    let x = tvs.fresh_with(1, true);
+    let y = tvs.fresh(1);
+    let z = tvs.fresh(1);
+    tvs.unify(&Info, &y, &list(z.clone())).unwrap();
+    tvs.unify(&Info, &x, &y).unwrap();
+    assert!(tvs.var_first_order(var_id(&z)));
+}

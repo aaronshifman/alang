@@ -4,10 +4,16 @@
 // See alang-syntax: diagnostics are returned by value on purpose.
 #![allow(clippy::result_large_err)]
 
+mod annot;
+mod env;
 mod print;
+mod suggest;
 mod ty;
 mod unify;
 
+pub use annot::{annotation_scheme, convert_type};
+pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo};
 pub use print::{Namer, type_text};
+pub use suggest::suggest;
 pub use ty::{Scheme, SchemeVar, TvId, Tvs, Ty, letter_name, subst_gen};
 pub use unify::{ConInfo, UnifyError};

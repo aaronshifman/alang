@@ -1,5 +1,9 @@
 //! Surface syntax for alang: canonical S-expressions, the surface AST, and structured diagnostics.
 
+// Diagnostics are built only on the error path and are returned by value on purpose: every phase
+// uses `Result<_, Diagnostic>`, and boxing them would add noise without a measurable benefit.
+#![allow(clippy::result_large_err)]
+
 mod diag;
 mod path;
 

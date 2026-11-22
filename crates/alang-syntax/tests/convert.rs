@@ -1,3 +1,6 @@
+// Test helpers return `Diagnostic` by value, same as the library (see the allow in src/lib.rs).
+#![allow(clippy::result_large_err)]
+
 use alang_syntax::*;
 
 fn ty(src: &str) -> Result<Type, Diagnostic> {

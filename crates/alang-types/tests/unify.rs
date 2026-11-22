@@ -185,3 +185,25 @@ fn gen_never_reaches_unification() {
     let a = tvs.fresh(1);
     let _ = tvs.unify(&Info, &a, &Ty::Gen(0));
 }
+
+#[test]
+fn failed_first_order_bind_mutates_nothing() {
+    let mut tvs = Tvs::new();
+    let x = tvs.fresh_with(1, true);
+    let y = tvs.fresh(3);
+    let f = Ty::fun(Ty::int(), Ty::int());
+    let r = tvs.unify(&Info, &x, &Ty::app("Pair", vec![y.clone(), f.clone()]));
+    assert_eq!(r, Err(UnifyError::NotFirstOrder(f)));
+    assert!(!tvs.var_first_order(var_id(&y)));
+    assert_eq!(tvs.level(var_id(&y)), 3);
+    assert_eq!(tvs.zonk(&x), x);
+}
+
+#[test]
+fn nested_violation_reports_the_function_subterm() {
+    let mut tvs = Tvs::new();
+    let x = tvs.fresh_with(1, true);
+    let f = Ty::fun(Ty::int(), Ty::bool());
+    let t = list(list(f.clone()));
+    assert_eq!(tvs.unify(&Info, &x, &t), Err(UnifyError::NotFirstOrder(f)));
+}

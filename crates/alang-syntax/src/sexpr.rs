@@ -1,0 +1,109 @@
+//! The S-expression data type and its canonical printer.
+
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sexpr {
+    Symbol(String),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Char(char),
+    List(Vec<Sexpr>),
+}
+
+/// Characters written with a multi-letter name: `#\space`.
+pub(crate) const CHAR_NAMES: &[(&str, char)] = &[
+    ("space", ' '),
+    ("newline", '\n'),
+    ("tab", '\t'),
+    ("return", '\r'),
+];
+
+impl Sexpr {
+    pub fn sym(s: &str) -> Sexpr {
+        Sexpr::Symbol(s.to_string())
+    }
+}
+
+/// Shortest round-tripping decimal form, always containing a `.` so the reader sees a float.
+pub fn format_float(x: f64) -> String {
+    assert!(x.is_finite(), "non-finite float literal");
+    let s = format!("{x:?}");
+    if s.contains('.') {
+        s
+    } else if let Some(i) = s.find('e') {
+        format!("{}.0{}", &s[..i], &s[i..])
+    } else {
+        format!("{s}.0")
+    }
+}
+
+impl fmt::Display for Sexpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Sexpr::Symbol(s) => f.write_str(s),
+            Sexpr::Int(n) => write!(f, "{n}"),
+            Sexpr::Float(x) => f.write_str(&format_float(*x)),
+            Sexpr::Str(s) => {
+                f.write_str("\"")?;
+                for c in s.chars() {
+                    match c {
+                        '"' => f.write_str("\\\"")?,
+                        '\\' => f.write_str("\\\\")?,
+                        '\n' => f.write_str("\\n")?,
+                        '\t' => f.write_str("\\t")?,
+                        '\r' => f.write_str("\\r")?,
+                        c => write!(f, "{c}")?,
+                    }
+                }
+                f.write_str("\"")
+            }
+            Sexpr::Char(c) => match CHAR_NAMES.iter().find(|(_, ch)| ch == c) {
+                Some((name, _)) => write!(f, "#\\{name}"),
+                None => write!(f, "#\\{c}"),
+            },
+            Sexpr::List(items) => {
+                f.write_str("(")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prints_canonically() {
+        let e = Sexpr::List(vec![
+            Sexpr::sym("def"),
+            Sexpr::Int(-3),
+            Sexpr::Float(1e100),
+            Sexpr::Float(2.0),
+            Sexpr::Str("a\"b\n".into()),
+            Sexpr::Char(' '),
+            Sexpr::Char('x'),
+            Sexpr::List(vec![]),
+        ]);
+        assert_eq!(
+            e.to_string(),
+            r#"(def -3 1.0e100 2.0 "a\"b\n" #\space #\x ())"#
+        );
+    }
+
+    #[test]
+    fn floats_always_contain_a_dot() {
+        assert_eq!(format_float(1e-7), "1.0e-7");
+        assert_eq!(format_float(1.5e-7), "1.5e-7");
+        assert_eq!(format_float(-0.0), "-0.0");
+        assert_eq!(format_float(0.1), "0.1");
+    }
+}

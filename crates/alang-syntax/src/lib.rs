@@ -5,3 +5,7 @@ mod path;
 
 pub use diag::Diagnostic;
 pub use path::AstPath;
+
+mod sexpr;
+
+pub use sexpr::Sexpr;

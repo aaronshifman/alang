@@ -219,3 +219,21 @@ fn first_order_reaches_every_member_of_an_scc() {
         vec!["type.not_first_order"]
     );
 }
+
+#[test]
+fn failed_dependencies_do_not_cascade() {
+    assert_eq!(
+        errors("(def bad (+ 1 true))\n(def user (bad 1))"),
+        pairs(&[("type.mismatch", "bad/body/arg[1]")])
+    );
+    let e = errors("(def bad : Foo 1)\n(def user (bad 1))");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].0.contains("unknown"), "{e:?}");
+    assert_eq!(
+        errors(
+            "(def h : (forall (a) (-> a a Bool)) (fn (x y) (if (eq x y) (+ 1 true) true)))\n\
+             (def u (h (fn (z) z) (fn (z) z)))"
+        ),
+        pairs(&[("type.mismatch", "h/body/fn-body/then/arg[1]")])
+    );
+}

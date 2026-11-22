@@ -205,7 +205,11 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
                 let mut fv = Vec::new();
                 ck.tvs.free_vars(v, &mut fv);
                 if !fv.is_empty() {
-                    errs.push(value_restriction(&ck, &d.name, v));
+                    let mut used = BTreeSet::new();
+                    free_globals(&d.body, &mut Vec::new(), &mut used);
+                    if !used.iter().any(|n| failed.contains(n)) {
+                        errs.push(value_restriction(&ck, &d.name, v));
+                    }
                     fail(&mut ck, &mut failed, &d.name);
                     continue;
                 }
@@ -289,7 +293,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         }
     }
     for u in &ck.uses {
-        if failed.contains(&u.def) {
+        if failed.contains(&u.def) || matches!(&u.owner, Owner::Global(n) if failed.contains(n)) {
             continue;
         }
         for (i, fo) in scheme_flags(&ck, &u.owner).iter().enumerate() {

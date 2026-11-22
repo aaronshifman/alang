@@ -1,0 +1,9 @@
+//! Type checking for alang: Hindley–Milner inference with let-polymorphism, algebraic data types,
+//! and the built-in first-order constraint used by the structural built-ins.
+
+// See alang-syntax: diagnostics are returned by value on purpose.
+#![allow(clippy::result_large_err)]
+
+mod ty;
+
+pub use ty::{Scheme, SchemeVar, TvId, Tvs, Ty, letter_name, subst_gen};

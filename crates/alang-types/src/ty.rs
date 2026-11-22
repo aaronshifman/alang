@@ -1,0 +1,250 @@
+//! Types used during inference, and the store that owns unification variables and skolems.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TvId(pub u32);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Ty {
+    /// A unification variable; its binding lives in `Tvs`.
+    Var(TvId),
+    /// A rigid type variable from an annotation's `forall`. The name is what the user wrote and is
+    /// used only for printing; identity is the id.
+    Skolem(u32, String),
+    /// The i-th quantified variable of a `Scheme`. Never appears outside a scheme body.
+    Gen(u32),
+    Con(String, Vec<Ty>),
+    /// Functions are curried: one argument, one result.
+    Fun(Box<Ty>, Box<Ty>),
+}
+
+impl Ty {
+    pub fn con(name: &str) -> Ty {
+        Ty::Con(name.to_string(), vec![])
+    }
+
+    pub fn app(name: &str, args: Vec<Ty>) -> Ty {
+        Ty::Con(name.to_string(), args)
+    }
+
+    pub fn fun(arg: Ty, res: Ty) -> Ty {
+        Ty::Fun(Box::new(arg), Box::new(res))
+    }
+
+    /// `(-> a b c)` as `a -> (b -> c)`. With no arguments this is just `res`.
+    pub fn fun_n(args: Vec<Ty>, res: Ty) -> Ty {
+        args.into_iter().rev().fold(res, |acc, a| Ty::fun(a, acc))
+    }
+
+    pub fn int() -> Ty {
+        Ty::con("Int")
+    }
+
+    pub fn float() -> Ty {
+        Ty::con("Float")
+    }
+
+    pub fn bool() -> Ty {
+        Ty::con("Bool")
+    }
+
+    pub fn char() -> Ty {
+        Ty::con("Char")
+    }
+
+    pub fn string() -> Ty {
+        Ty::con("String")
+    }
+
+    pub fn unit() -> Ty {
+        Ty::con("Unit")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemeVar {
+    /// Name used when printing the scheme.
+    pub name: String,
+    /// Instantiations of this variable must be first-order types.
+    pub first_order: bool,
+}
+
+/// A type quantified over `vars`; the body refers to them as `Gen(i)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scheme {
+    pub vars: Vec<SchemeVar>,
+    pub ty: Ty,
+}
+
+impl Scheme {
+    pub fn mono(ty: Ty) -> Scheme {
+        Scheme { vars: vec![], ty }
+    }
+}
+
+/// Printable names for generated type variables: a..z, then a1..z1, a2...
+pub fn letter_name(i: usize) -> String {
+    let c = (b'a' + (i % 26) as u8) as char;
+    if i < 26 {
+        c.to_string()
+    } else {
+        format!("{c}{}", i / 26)
+    }
+}
+
+/// Replaces `Gen(i)` with `args[i]`.
+pub fn subst_gen(t: &Ty, args: &[Ty]) -> Ty {
+    match t {
+        Ty::Gen(i) => args[*i as usize].clone(),
+        Ty::Con(n, xs) => Ty::Con(n.clone(), xs.iter().map(|x| subst_gen(x, args)).collect()),
+        Ty::Fun(a, r) => Ty::fun(subst_gen(a, args), subst_gen(r, args)),
+        Ty::Var(_) | Ty::Skolem(..) => t.clone(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VarSlot {
+    pub(crate) binding: Option<Ty>,
+    /// Let-nesting level at which the variable was created (lowered by unification).
+    pub(crate) level: u32,
+    pub(crate) first_order: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SkolemSlot {
+    pub(crate) first_order: bool,
+}
+
+/// Owns every unification variable and skolem of one checking session.
+#[derive(Debug, Default)]
+pub struct Tvs {
+    pub(crate) vars: Vec<VarSlot>,
+    pub(crate) skolems: Vec<SkolemSlot>,
+}
+
+impl Tvs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn fresh(&mut self, level: u32) -> Ty {
+        self.fresh_with(level, false)
+    }
+
+    pub fn fresh_with(&mut self, level: u32, first_order: bool) -> Ty {
+        let id = TvId(self.vars.len() as u32);
+        self.vars.push(VarSlot {
+            binding: None,
+            level,
+            first_order,
+        });
+        Ty::Var(id)
+    }
+
+    pub fn fresh_skolem(&mut self, name: &str) -> Ty {
+        let id = self.skolems.len() as u32;
+        self.skolems.push(SkolemSlot { first_order: false });
+        Ty::Skolem(id, name.to_string())
+    }
+
+    pub fn level(&self, v: TvId) -> u32 {
+        self.vars[v.0 as usize].level
+    }
+
+    pub fn var_first_order(&self, v: TvId) -> bool {
+        self.vars[v.0 as usize].first_order
+    }
+
+    pub fn skolem_first_order(&self, id: u32) -> bool {
+        self.skolems[id as usize].first_order
+    }
+
+    /// Follows variable bindings at the top of `t` only.
+    pub fn resolve(&self, t: &Ty) -> Ty {
+        let mut cur = t;
+        while let Ty::Var(v) = cur {
+            match &self.vars[v.0 as usize].binding {
+                Some(b) => cur = b,
+                None => break,
+            }
+        }
+        cur.clone()
+    }
+
+    /// Substitutes all bound variables, recursively.
+    pub fn zonk(&self, t: &Ty) -> Ty {
+        match self.resolve(t) {
+            Ty::Con(n, xs) => Ty::Con(n, xs.iter().map(|x| self.zonk(x)).collect()),
+            Ty::Fun(a, r) => Ty::fun(self.zonk(&a), self.zonk(&r)),
+            other => other,
+        }
+    }
+
+    /// Instantiates a scheme with fresh variables at `level`. Also returns the instantiation, one
+    /// type per scheme variable; typed Core records it.
+    pub fn instantiate(&mut self, s: &Scheme, level: u32) -> (Ty, Vec<Ty>) {
+        let inst: Vec<Ty> = s
+            .vars
+            .iter()
+            .map(|v| self.fresh_with(level, v.first_order))
+            .collect();
+        (subst_gen(&s.ty, &inst), inst)
+    }
+
+    /// Unbound variables of `t`, in order of first occurrence.
+    pub fn free_vars(&self, t: &Ty, out: &mut Vec<TvId>) {
+        match self.resolve(t) {
+            Ty::Var(v) => {
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+            Ty::Con(_, xs) => {
+                for x in &xs {
+                    self.free_vars(x, out);
+                }
+            }
+            Ty::Fun(a, r) => {
+                self.free_vars(&a, out);
+                self.free_vars(&r, out);
+            }
+            Ty::Skolem(..) | Ty::Gen(_) => {}
+        }
+    }
+
+    /// Quantifies the unbound variables of `t` created deeper than `level`. They are named a, b, ...
+    /// in order of first occurrence and keep their first-order flags.
+    pub fn generalize(&self, t: &Ty, level: u32) -> Scheme {
+        let t = self.zonk(t);
+        let mut fv = Vec::new();
+        self.free_vars(&t, &mut fv);
+        let quantified: Vec<TvId> = fv.into_iter().filter(|v| self.level(*v) > level).collect();
+        let vars = quantified
+            .iter()
+            .enumerate()
+            .map(|(i, v)| SchemeVar {
+                name: letter_name(i),
+                first_order: self.var_first_order(*v),
+            })
+            .collect();
+        Scheme {
+            vars,
+            ty: replace_vars(&t, &quantified),
+        }
+    }
+}
+
+/// Replaces each variable in `quantified` with `Gen(its index)`. `t` must already be zonked.
+fn replace_vars(t: &Ty, quantified: &[TvId]) -> Ty {
+    match t {
+        Ty::Var(v) => match quantified.iter().position(|q| q == v) {
+            Some(i) => Ty::Gen(i as u32),
+            None => t.clone(),
+        },
+        Ty::Con(n, xs) => Ty::Con(
+            n.clone(),
+            xs.iter().map(|x| replace_vars(x, quantified)).collect(),
+        ),
+        Ty::Fun(a, r) => Ty::fun(replace_vars(a, quantified), replace_vars(r, quantified)),
+        Ty::Skolem(..) | Ty::Gen(_) => t.clone(),
+    }
+}

@@ -17,4 +17,6 @@ mod ast;
 mod convert;
 
 pub use ast::*;
-pub use convert::{INT_MAX, INT_MIN, KEYWORDS, is_ctor_name, is_var_name, type_from};
+pub use convert::{
+    INT_MAX, INT_MIN, KEYWORDS, expr_from, is_ctor_name, is_var_name, pattern_from, type_from,
+};

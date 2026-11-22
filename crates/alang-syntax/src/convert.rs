@@ -96,3 +96,216 @@ pub fn type_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
         _ => Err(bad()),
     }
 }
+
+fn check_int(n: i64, path: &AstPath) -> Result<i64, Diagnostic> {
+    if (INT_MIN..=INT_MAX).contains(&n) {
+        Ok(n)
+    } else {
+        Err(Diagnostic::new(
+            "parse.int_out_of_range",
+            format!("{n} does not fit in a 63-bit Int"),
+        )
+        .at_path(path)
+        .expected(format!("{INT_MIN}..={INT_MAX}")))
+    }
+}
+
+fn bare_ctor(n: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.bare_constructor",
+        format!("constructor `{n}` must be applied"),
+    )
+    .at_path(path)
+    .hint(format!("write ({n})"))
+}
+
+fn bx(e: Expr) -> Box<Expr> {
+    Box::new(e)
+}
+
+pub fn expr_from(s: &Sexpr, path: &AstPath) -> Result<Expr, Diagnostic> {
+    match s {
+        Sexpr::Int(n) => Ok(Expr::Lit(Lit::Int(check_int(*n, path)?))),
+        Sexpr::Float(x) => Ok(Expr::Lit(Lit::Float(*x))),
+        Sexpr::Str(v) => Ok(Expr::Lit(Lit::Str(v.clone()))),
+        Sexpr::Char(c) => Ok(Expr::Lit(Lit::Char(*c))),
+        Sexpr::Symbol(n) => match n.as_str() {
+            "true" => Ok(Expr::Lit(Lit::Bool(true))),
+            "false" => Ok(Expr::Lit(Lit::Bool(false))),
+            "unit" => Ok(Expr::Lit(Lit::Unit)),
+            _ if is_ctor_name(n) => Err(bare_ctor(n, path)),
+            _ if is_var_name(n) => Ok(Expr::Var(n.clone())),
+            _ => Err(Diagnostic::new(
+                "parse.reserved_word",
+                format!("`{n}` is a keyword and cannot be used as a value"),
+            )
+            .at_path(path)),
+        },
+        Sexpr::List(items) => match items.as_slice() {
+            [] => Err(
+                Diagnostic::new("parse.empty_list", "() is not an expression")
+                    .at_path(path)
+                    .hint("use `unit` for the unit value"),
+            ),
+            [Sexpr::Symbol(h), rest @ ..] if h == "fn" => fn_from(rest, path),
+            [Sexpr::Symbol(h), rest @ ..] if h == "let" => let_from(rest, path),
+            [Sexpr::Symbol(h), rest @ ..] if h == "match" => match_from(rest, path),
+            [Sexpr::Symbol(h), rest @ ..] if h == "if" => match rest {
+                [c, t, e] => Ok(Expr::If(
+                    bx(expr_from(c, &path.child("cond"))?),
+                    bx(expr_from(t, &path.child("then"))?),
+                    bx(expr_from(e, &path.child("else"))?),
+                )),
+                _ => Err(bad_form("if", "(if COND THEN ELSE)", path)),
+            },
+            [Sexpr::Symbol(h), rest @ ..] if h == "the" => match rest {
+                [t, e] => Ok(Expr::The(
+                    type_from(t, &path.child("ann"))?,
+                    bx(expr_from(e, &path.child("expr"))?),
+                )),
+                _ => Err(bad_form("the", "(the TYPE EXPR)", path)),
+            },
+            [Sexpr::Symbol(h), rest @ ..] if h == "quote" => match rest {
+                [e] => Ok(Expr::Quote(bx(expr_from(e, &path.child("quoted"))?))),
+                _ => Err(bad_form("quote", "(quote EXPR)", path)),
+            },
+            [Sexpr::Symbol(h), rest @ ..] if h == "splice" => match rest {
+                [e] => Ok(Expr::Splice(bx(expr_from(e, &path.child("spliced"))?))),
+                _ => Err(bad_form("splice", "(splice EXPR)", path)),
+            },
+            [Sexpr::Symbol(h), rest @ ..] if is_ctor_name(h) => {
+                Ok(Expr::Ctor(h.clone(), args_from(rest, path)?))
+            }
+            [head, rest @ ..] => Ok(Expr::App(
+                bx(expr_from(head, &path.child("head"))?),
+                args_from(rest, path)?,
+            )),
+        },
+    }
+}
+
+fn args_from(args: &[Sexpr], path: &AstPath) -> Result<Vec<Expr>, Diagnostic> {
+    args.iter()
+        .enumerate()
+        .map(|(i, a)| expr_from(a, &path.indexed("arg", i)))
+        .collect()
+}
+
+fn fn_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    let [Sexpr::List(params), body] = rest else {
+        return Err(bad_form("fn", "(fn (PARAM ...) BODY)", path));
+    };
+    let mut names = Vec::new();
+    for (i, p) in params.iter().enumerate() {
+        match p {
+            Sexpr::Symbol(n) if is_var_name(n) || n == "_" => names.push(n.clone()),
+            _ => {
+                return Err(
+                    Diagnostic::new("parse.bad_param", "expected a parameter name")
+                        .at_path(&path.indexed("param", i))
+                        .actual(p.to_string()),
+                );
+            }
+        }
+    }
+    Ok(Expr::Fn(
+        names,
+        bx(expr_from(body, &path.child("fn-body"))?),
+    ))
+}
+
+fn let_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    let shape = "(let ((NAME EXPR) ...) BODY)";
+    let [Sexpr::List(binds), body] = rest else {
+        return Err(bad_form("let", shape, path));
+    };
+    if binds.is_empty() {
+        return Err(bad_form("let", shape, path));
+    }
+    let mut out = Vec::new();
+    for (i, b) in binds.iter().enumerate() {
+        let bpath = path.indexed("bind", i);
+        let pair = match b {
+            Sexpr::List(pair) => match pair.as_slice() {
+                [Sexpr::Symbol(n), e] if is_var_name(n) => Some((n, e)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((n, e)) = pair else {
+            return Err(bad_form("let", shape, &bpath));
+        };
+        out.push((n.clone(), expr_from(e, &bpath)?));
+    }
+    Ok(Expr::Let(
+        out,
+        bx(expr_from(body, &path.child("let-body"))?),
+    ))
+}
+
+fn match_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    let shape = "(match EXPR (PATTERN EXPR) ...)";
+    let [scrut, arms @ ..] = rest else {
+        return Err(bad_form("match", shape, path));
+    };
+    if arms.is_empty() {
+        return Err(bad_form("match", shape, path));
+    }
+    let scrut = expr_from(scrut, &path.child("scrutinee"))?;
+    let mut out = Vec::new();
+    for (i, a) in arms.iter().enumerate() {
+        let apath = path.indexed("arm", i);
+        let Sexpr::List(pair) = a else {
+            return Err(bad_form("match", shape, &apath));
+        };
+        let [p, r] = pair.as_slice() else {
+            return Err(bad_form("match", shape, &apath));
+        };
+        out.push(Arm {
+            pat: pattern_from(p, &apath.child("pat"))?,
+            rhs: expr_from(r, &apath.child("rhs"))?,
+        });
+    }
+    Ok(Expr::Match(bx(scrut), out))
+}
+
+pub fn pattern_from(s: &Sexpr, path: &AstPath) -> Result<Pattern, Diagnostic> {
+    match s {
+        Sexpr::Symbol(n) => match n.as_str() {
+            "_" => Ok(Pattern::Wild),
+            "true" => Ok(Pattern::Lit(Lit::Bool(true))),
+            "false" => Ok(Pattern::Lit(Lit::Bool(false))),
+            "unit" => Ok(Pattern::Lit(Lit::Unit)),
+            _ if is_ctor_name(n) => Err(bare_ctor(n, path)),
+            _ if is_var_name(n) => Ok(Pattern::Var(n.clone())),
+            _ => Err(Diagnostic::new(
+                "parse.reserved_word",
+                format!("`{n}` is a keyword and cannot be bound"),
+            )
+            .at_path(path)),
+        },
+        Sexpr::Int(n) => Ok(Pattern::Lit(Lit::Int(check_int(*n, path)?))),
+        Sexpr::Str(v) => Ok(Pattern::Lit(Lit::Str(v.clone()))),
+        Sexpr::Char(c) => Ok(Pattern::Lit(Lit::Char(*c))),
+        Sexpr::Float(_) => Err(Diagnostic::new(
+            "parse.float_pattern",
+            "float literals cannot be matched",
+        )
+        .at_path(path)
+        .hint("compare floats with `compare` instead")),
+        Sexpr::List(items) => match items.as_slice() {
+            [Sexpr::Symbol(h), fields @ ..] if is_ctor_name(h) => {
+                let fields = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| pattern_from(f, &path.indexed("field", i)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Pattern::Ctor(h.clone(), fields))
+            }
+            _ => Err(Diagnostic::new("parse.bad_pattern", "expected a pattern")
+                .at_path(path)
+                .expected("_, a variable, a literal, or (Ctor PATTERN ...)")
+                .actual(s.to_string())),
+        },
+    }
+}

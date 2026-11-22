@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 
-use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type as SType};
+use alang_syntax::{Arm, AstPath, Diagnostic, Expr, Lit, Pattern, Type as SType};
 
 use crate::annot::convert_type;
-use crate::core::{Core, LocalId};
+use crate::core::{CPat, Core, CoreArm, LocalId};
 use crate::env::Env;
 use crate::errors::{ctor_arity, duplicate_binding, unify_error, unknown_name};
 use crate::print::{Namer, type_text};
@@ -452,12 +452,100 @@ impl<'e> Checker<'e> {
 
     fn match_expr(
         &mut self,
-        _scrut: &Expr,
-        _arms: &[alang_syntax::Arm],
-        _expected: Option<&Ty>,
+        scrut: &Expr,
+        arms: &[Arm],
+        expected: Option<&Ty>,
         path: &AstPath,
     ) -> Result<(Core, Ty), Diagnostic> {
-        // Replaced in Task 3.
-        Err(Diagnostic::new("type.unsupported", "match is not supported yet").at_path(path))
+        let (sc, st) = self.synth(scrut, None, &path.scrutinee())?;
+        let result = match expected {
+            Some(t) => t.clone(),
+            None => self.tvs.fresh(self.level),
+        };
+        let mut out = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            let mark = self.locals.len();
+            let r = self.arm(arm, &st, &result, &path.arm(i));
+            self.locals.truncate(mark);
+            out.push(r?);
+        }
+        Ok((
+            Core::Match {
+                scrut: Box::new(sc),
+                scrut_ty: st,
+                arms: out,
+            },
+            result,
+        ))
+    }
+
+    fn arm(
+        &mut self,
+        arm: &Arm,
+        scrut_ty: &Ty,
+        result: &Ty,
+        path: &AstPath,
+    ) -> Result<CoreArm, Diagnostic> {
+        let mut bound = Vec::new();
+        let pat = self.pattern(&arm.pat, scrut_ty, &path.pat(), &mut bound)?;
+        let body = self.synth(&arm.rhs, Some(result), &path.rhs())?.0;
+        Ok(CoreArm { pat, body })
+    }
+
+    /// Checks `p` against `expected`, binding its variables (monomorphically) as locals.
+    fn pattern(
+        &mut self,
+        p: &Pattern,
+        expected: &Ty,
+        path: &AstPath,
+        bound: &mut Vec<String>,
+    ) -> Result<CPat, Diagnostic> {
+        match p {
+            Pattern::Wild => Ok(CPat::Wild),
+            Pattern::Var(n) => {
+                if bound.contains(n) {
+                    return Err(duplicate_binding(n, path));
+                }
+                bound.push(n.clone());
+                Ok(CPat::Bind(
+                    self.new_local(n, Scheme::mono(expected.clone())),
+                ))
+            }
+            Pattern::Lit(l) => {
+                self.unify_at(expected, &lit_ty(l), path)?;
+                Ok(CPat::Lit(l.clone()))
+            }
+            Pattern::Ctor(name, fields) => {
+                let env = self.env;
+                let Some(info) = env.ctor(name) else {
+                    return Err(unknown_name(
+                        "resolve.unknown_ctor",
+                        "constructor",
+                        name,
+                        env.ctors.keys().map(String::as_str),
+                        path,
+                    ));
+                };
+                if info.fields.len() != fields.len() {
+                    return Err(ctor_arity(name, info.fields.len(), fields.len(), path));
+                }
+                let (_, inst) = self.tvs.instantiate(&info.scheme, self.level);
+                self.unify_at(
+                    expected,
+                    &Ty::Con(info.type_name.clone(), inst.clone()),
+                    path,
+                )?;
+                let mut out = Vec::new();
+                for (i, (fp, ft)) in fields.iter().zip(&info.fields).enumerate() {
+                    out.push(self.pattern(fp, &subst_gen(ft, &inst), &path.field(i), bound)?);
+                }
+                Ok(CPat::Ctor {
+                    name: name.clone(),
+                    type_name: info.type_name.clone(),
+                    index: info.index,
+                    fields: out,
+                })
+            }
+        }
     }
 }

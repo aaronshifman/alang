@@ -60,3 +60,17 @@ fn normalizes_formatting_and_drops_comments() {
                      (def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))";
     assert_eq!(print_program(&parse_program(messy).unwrap()), canonical);
 }
+
+#[test]
+fn deeply_nested_literal_round_trips() {
+    // ~1000 levels of nesting, just under the reader limit. Debug-build frames are several KB per
+    // level per phase, which exceeds the default 2 MB test-thread stack, so run on a bigger one.
+    let n = 999;
+    let src = format!("(def xs {}(Nil){})", "(Cons 1 ".repeat(n), ")".repeat(n));
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || assert_round_trips(&src))
+        .unwrap()
+        .join()
+        .unwrap();
+}

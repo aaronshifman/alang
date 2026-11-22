@@ -26,7 +26,7 @@ fn is_delim(c: char) -> bool {
 }
 
 /// Maximum list nesting depth the reader accepts.
-pub const MAX_DEPTH: usize = 256;
+pub const MAX_DEPTH: usize = 1024;
 
 /// True when the token starts like a number: a digit, or `-` followed by a digit.
 fn starts_numeric(tok: &str) -> bool {
@@ -332,11 +332,19 @@ mod tests {
     #[test]
     fn nesting_depth_is_limited() {
         let deep = |n: usize| format!("{}{}", "(".repeat(n), ")".repeat(n));
-        assert!(read_all(&deep(200)).is_ok());
-        let d = read_all(&deep(300)).unwrap_err();
-        assert_eq!(d.code, "parse.too_deep");
-        assert_eq!(d.offset, Some(MAX_DEPTH));
-        assert_eq!(code(&"(".repeat(20000)), "parse.too_deep");
+        // Debug-build reader frames are large; use a bigger stack than the default test thread.
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(move || {
+                assert!(read_all(&deep(1000)).is_ok());
+                let d = read_all(&deep(1100)).unwrap_err();
+                assert_eq!(d.code, "parse.too_deep");
+                assert_eq!(d.offset, Some(MAX_DEPTH));
+                assert_eq!(code(&"(".repeat(20000)), "parse.too_deep");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub fn is_type_var(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_lowercase()) && !KEYWORDS.contains(&s)
 }
 
+#[inline(never)]
 fn bad_form(form: &str, shape: &str, path: &AstPath) -> Diagnostic {
     Diagnostic::new("parse.bad_form", format!("malformed `{form}`"))
         .at_path(path)
@@ -124,72 +125,112 @@ fn bx(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
 
+// `expr_from` is on the recursion path for every nested expression. Debug-build frames are large
+// (every `Diagnostic` temporary gets its own slot), so the leaf cases and each special form live in
+// separate functions; that keeps the recursive frames small enough for deeply nested literals.
 pub fn expr_from(s: &Sexpr, path: &AstPath) -> Result<Expr, Diagnostic> {
     match s {
         Sexpr::Int(n) => Ok(Expr::Lit(Lit::Int(check_int(*n, path)?))),
         Sexpr::Float(x) => Ok(Expr::Lit(Lit::Float(*x))),
         Sexpr::Str(v) => Ok(Expr::Lit(Lit::Str(v.clone()))),
         Sexpr::Char(c) => Ok(Expr::Lit(Lit::Char(*c))),
-        Sexpr::Symbol(n) => match n.as_str() {
-            "true" => Ok(Expr::Lit(Lit::Bool(true))),
-            "false" => Ok(Expr::Lit(Lit::Bool(false))),
-            "unit" => Ok(Expr::Lit(Lit::Unit)),
-            _ if is_ctor_name(n) => Err(bare_ctor(n, path)),
-            _ if is_var_name(n) => Ok(Expr::Var(n.clone())),
-            _ => Err(Diagnostic::new(
-                "parse.reserved_word",
-                format!("`{n}` is a keyword and cannot be used as a value"),
-            )
-            .at_path(path)),
-        },
-        Sexpr::List(items) => match items.as_slice() {
-            [] => Err(
-                Diagnostic::new("parse.empty_list", "() is not an expression")
-                    .at_path(path)
-                    .hint("use `unit` for the unit value"),
-            ),
-            [Sexpr::Symbol(h), rest @ ..] if h == "fn" => fn_from(rest, path),
-            [Sexpr::Symbol(h), rest @ ..] if h == "let" => let_from(rest, path),
-            [Sexpr::Symbol(h), rest @ ..] if h == "match" => match_from(rest, path),
-            [Sexpr::Symbol(h), rest @ ..] if h == "if" => match rest {
-                [c, t, e] => Ok(Expr::If(
-                    bx(expr_from(c, &path.child("cond"))?),
-                    bx(expr_from(t, &path.child("then"))?),
-                    bx(expr_from(e, &path.child("else"))?),
-                )),
-                _ => Err(bad_form("if", "(if COND THEN ELSE)", path)),
-            },
-            [Sexpr::Symbol(h), rest @ ..] if h == "the" => match rest {
-                [t, e] => Ok(Expr::The(
-                    type_from(t, &path.child("ann"))?,
-                    bx(expr_from(e, &path.child("expr"))?),
-                )),
-                _ => Err(bad_form("the", "(the TYPE EXPR)", path)),
-            },
-            [Sexpr::Symbol(h), rest @ ..] if h == "quote" => match rest {
-                [e] => Ok(Expr::Quote(bx(expr_from(e, &path.child("quoted"))?))),
-                _ => Err(bad_form("quote", "(quote EXPR)", path)),
-            },
-            [Sexpr::Symbol(h), rest @ ..] if h == "splice" => match rest {
-                [e] => Ok(Expr::Splice(bx(expr_from(e, &path.child("spliced"))?))),
-                _ => Err(bad_form("splice", "(splice EXPR)", path)),
-            },
-            [Sexpr::Symbol(h), rest @ ..] if is_ctor_name(h) => {
-                Ok(Expr::Ctor(h.clone(), args_from(rest, path)?))
-            }
-            [head, rest @ ..] => Ok(Expr::App(
-                bx(expr_from(head, &path.child("head"))?),
-                args_from(rest, path)?,
-            )),
-        },
+        Sexpr::Symbol(n) => symbol_expr(n, path),
+        Sexpr::List(items) => list_expr(items, path),
+    }
+}
+
+#[inline(never)]
+fn symbol_expr(n: &str, path: &AstPath) -> Result<Expr, Diagnostic> {
+    match n {
+        "true" => Ok(Expr::Lit(Lit::Bool(true))),
+        "false" => Ok(Expr::Lit(Lit::Bool(false))),
+        "unit" => Ok(Expr::Lit(Lit::Unit)),
+        _ if is_ctor_name(n) => Err(bare_ctor(n, path)),
+        _ if is_var_name(n) => Ok(Expr::Var(n.to_string())),
+        _ => Err(Diagnostic::new(
+            "parse.reserved_word",
+            format!("`{n}` is a keyword and cannot be used as a value"),
+        )
+        .at_path(path)),
+    }
+}
+
+fn list_expr(items: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    match items {
+        [] => Err(empty_list(path)),
+        [Sexpr::Symbol(h), rest @ ..] if h == "fn" => fn_from(rest, path),
+        [Sexpr::Symbol(h), rest @ ..] if h == "let" => let_from(rest, path),
+        [Sexpr::Symbol(h), rest @ ..] if h == "match" => match_from(rest, path),
+        [Sexpr::Symbol(h), rest @ ..] if h == "if" => if_from(rest, path),
+        [Sexpr::Symbol(h), rest @ ..] if h == "the" => the_from(rest, path),
+        [Sexpr::Symbol(h), rest @ ..] if h == "quote" => quote_from(rest, path),
+        [Sexpr::Symbol(h), rest @ ..] if h == "splice" => splice_from(rest, path),
+        [Sexpr::Symbol(h), rest @ ..] if is_ctor_name(h) => ctor_from(h, rest, path),
+        [head, rest @ ..] => app_from(head, rest, path),
+    }
+}
+
+fn quote_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    match rest {
+        [e] => Ok(Expr::Quote(bx(expr_from(e, &path.child("quoted"))?))),
+        _ => Err(bad_form("quote", "(quote EXPR)", path)),
+    }
+}
+
+fn splice_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    match rest {
+        [e] => Ok(Expr::Splice(bx(expr_from(e, &path.child("spliced"))?))),
+        _ => Err(bad_form("splice", "(splice EXPR)", path)),
+    }
+}
+
+fn ctor_from(name: &str, args: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    Ok(Expr::Ctor(name.to_string(), args_from(args, path)?))
+}
+
+fn app_from(head: &Sexpr, args: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    Ok(Expr::App(
+        bx(expr_from(head, &path.child("head"))?),
+        args_from(args, path)?,
+    ))
+}
+
+#[inline(never)]
+fn empty_list(path: &AstPath) -> Diagnostic {
+    Diagnostic::new("parse.empty_list", "() is not an expression")
+        .at_path(path)
+        .hint("use `unit` for the unit value")
+}
+
+fn if_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    match rest {
+        [c, t, e] => Ok(Expr::If(
+            bx(expr_from(c, &path.child("cond"))?),
+            bx(expr_from(t, &path.child("then"))?),
+            bx(expr_from(e, &path.child("else"))?),
+        )),
+        _ => Err(bad_form("if", "(if COND THEN ELSE)", path)),
+    }
+}
+
+fn the_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+    match rest {
+        [t, e] => Ok(Expr::The(
+            type_from(t, &path.child("ann"))?,
+            bx(expr_from(e, &path.child("expr"))?),
+        )),
+        _ => Err(bad_form("the", "(the TYPE EXPR)", path)),
     }
 }
 
 fn args_from(args: &[Sexpr], path: &AstPath) -> Result<Vec<Expr>, Diagnostic> {
-    args.iter()
-        .enumerate()
-        .map(|(i, a)| expr_from(a, &path.indexed("arg", i)))
-        .collect()
+    // An explicit loop (not `map().collect()`): iterator adapter frames are large in debug builds
+    // and this sits on the recursion path for nested applications.
+    let mut out = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        out.push(expr_from(a, &path.indexed("arg", i))?);
+    }
+    Ok(out)
 }
 
 fn fn_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {

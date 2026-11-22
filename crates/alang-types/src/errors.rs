@@ -1,0 +1,88 @@
+//! Diagnostics shared by inference and program checking.
+
+use alang_syntax::{AstPath, Diagnostic};
+
+use crate::print::{Namer, type_text};
+use crate::suggest::suggest;
+use crate::ty::{Tvs, Ty};
+use crate::unify::UnifyError;
+
+/// Turns a failed `unify(expected, actual)` into a diagnostic at `path`.
+pub(crate) fn unify_error(
+    tvs: &Tvs,
+    expected: &Ty,
+    actual: &Ty,
+    err: UnifyError,
+    path: &AstPath,
+) -> Diagnostic {
+    match err {
+        UnifyError::Mismatch(x, y) => {
+            let (e, a) = tvs.show_pair(expected, actual);
+            let (xs, ys) = tvs.show_pair(&x, &y);
+            let msg = if xs == e && ys == a {
+                format!("expected {e}, found {a}")
+            } else {
+                format!("expected {e}, found {a} ({xs} is not {ys})")
+            };
+            Diagnostic::new("type.mismatch", msg)
+                .at_path(path)
+                .expected(e)
+                .actual(a)
+        }
+        UnifyError::Occurs(..) => {
+            let (e, a) = tvs.show_pair(expected, actual);
+            Diagnostic::new(
+                "type.infinite_type",
+                format!("{e} and {a} cannot be equal: that would be an infinite type"),
+            )
+            .at_path(path)
+            .expected(e)
+            .actual(a)
+        }
+        UnifyError::NotFirstOrder(t) => not_first_order(tvs, &t, path),
+    }
+}
+
+pub(crate) fn not_first_order(tvs: &Tvs, t: &Ty, path: &AstPath) -> Diagnostic {
+    let ts = type_text(&tvs.to_surface(t, &mut Namer::new()));
+    Diagnostic::new(
+        "type.not_first_order",
+        format!("{ts} contains a function, but a first-order type is required here"),
+    )
+    .at_path(path)
+    .actual(ts)
+    .hint("eq, compare, hash and show only work on types without functions")
+}
+
+pub(crate) fn unknown_name<'a>(
+    code: &str,
+    what: &str,
+    name: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+    path: &AstPath,
+) -> Diagnostic {
+    let d = Diagnostic::new(code, format!("unknown {what} `{name}`")).at_path(path);
+    match suggest(name, candidates) {
+        Some(s) => d.hint(format!("did you mean `{s}`?")),
+        None => d,
+    }
+}
+
+pub(crate) fn duplicate_binding(name: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "resolve.duplicate_binding",
+        format!("`{name}` is bound twice"),
+    )
+    .at_path(path)
+}
+
+pub(crate) fn ctor_arity(name: &str, expected: usize, actual: usize, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "type.ctor_arity",
+        format!("`{name}` takes {expected} field(s), got {actual}"),
+    )
+    .at_path(path)
+    .expected(expected.to_string())
+    .actual(actual.to_string())
+    .hint("constructors must be applied to all their fields; use (fn ...) for partial application")
+}

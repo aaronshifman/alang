@@ -1,0 +1,215 @@
+#![allow(clippy::result_large_err)]
+
+use alang_syntax::{DataDecl, Lit, TopLevel, parse_expr, parse_program};
+use alang_types::*;
+
+const DATA: &str = "(data (List a) (Nil) (Cons a (List a)))\n(data (Option a) (None) (Some a))";
+
+fn env() -> Env {
+    let decls: Vec<DataDecl> = parse_program(DATA)
+        .unwrap()
+        .into_iter()
+        .map(|t| match t {
+            TopLevel::Data(d) => d,
+            TopLevel::Def(_) => unreachable!(),
+        })
+        .collect();
+    let mut env = Env::new();
+    assert!(check_data_batch(&mut env, &decls).is_empty());
+    env
+}
+
+fn check(src: &str) -> (Core, Scheme) {
+    check_expr(&env(), &parse_expr(src).unwrap()).unwrap_or_else(|d| panic!("{src}: {d:?}"))
+}
+
+fn ty(src: &str) -> String {
+    type_text(&check(src).1.to_surface())
+}
+
+fn err(src: &str) -> (String, String) {
+    let ds = check_expr(&env(), &parse_expr(src).unwrap()).expect_err(src);
+    (ds[0].code.clone(), ds[0].path.clone().unwrap_or_default())
+}
+
+#[test]
+fn literals() {
+    for (src, t) in [
+        ("1", "Int"),
+        ("2.5", "Float"),
+        ("\"s\"", "String"),
+        ("#\\a", "Char"),
+        ("true", "Bool"),
+        ("unit", "Unit"),
+    ] {
+        assert_eq!(ty(src), t, "{src}");
+    }
+}
+
+#[test]
+fn application_is_curried() {
+    assert_eq!(ty("(+ 1 2)"), "Int");
+    assert_eq!(ty("(+ 1)"), "(-> Int Int)");
+    assert_eq!(ty("+"), "(-> Int Int Int)");
+    assert_eq!(ty("((fn (x) (fn (y) (+ x y))) 1 2)"), "Int");
+}
+
+#[test]
+fn functions_generalize() {
+    assert_eq!(ty("(fn (x) x)"), "(forall (a) (-> a a))");
+    assert_eq!(ty("(fn (x y) x)"), "(forall (a b) (-> a b a))");
+    assert_eq!(ty("(fn (f x) (f (f x)))"), "(forall (a) (-> (-> a a) a a))");
+}
+
+#[test]
+fn zero_argument_functions_take_unit() {
+    assert_eq!(ty("(fn () 1)"), "(-> Unit Int)");
+    assert_eq!(ty("((fn () 1))"), "Int");
+}
+
+#[test]
+fn if_the_and_constructors() {
+    assert_eq!(ty("(if true 1 2)"), "Int");
+    assert_eq!(ty("(the Int 1)"), "Int");
+    assert_eq!(ty("(Cons 1 (Nil))"), "(List Int)");
+    assert_eq!(ty("(Nil)"), "(forall (a) (List a))");
+    assert_eq!(ty("(Some (Some true))"), "(Option (Option Bool))");
+}
+
+#[test]
+fn let_polymorphism_and_the_value_restriction() {
+    assert_eq!(ty("(let ((id (fn (x) x))) (if (id true) (id 1) 2))"), "Int");
+    assert_eq!(
+        ty("(let ((n (Nil))) (let ((a (Cons 1 n))) (Cons true n)))"),
+        "(List Bool)"
+    );
+    // `(ref (Nil))` is not a value, so `r` stays monomorphic.
+    assert_eq!(
+        err(
+            "(let ((r (ref (Nil)))) (if true (ref-set! r (Cons 1 (Nil))) (ref-set! r (Cons true (Nil)))))"
+        ),
+        ("type.mismatch".into(), "expr/let-body/else/arg[1]".into())
+    );
+    // `_` binders sequence effects.
+    assert_eq!(ty("(let ((_ (print \"hi\"))) 1)"), "Int");
+}
+
+#[test]
+fn structural_builtins_record_first_order() {
+    let (_, s) = check("(fn (x y) (eq x y))");
+    assert_eq!(type_text(&s.to_surface()), "(forall (a) (-> a a Bool))");
+    assert!(s.vars[0].first_order);
+    let (_, s) = check("(fn (x) x)");
+    assert!(!s.vars[0].first_order);
+}
+
+#[test]
+fn inference_errors_have_codes_and_paths() {
+    let cases = [
+        ("(+ 1 true)", "type.mismatch", "expr/arg[1]"),
+        ("(if 1 2 3)", "type.mismatch", "expr/cond"),
+        ("(if true 1 \"s\")", "type.mismatch", "expr/else"),
+        ("(1 2)", "type.not_a_function", "expr/arg[0]"),
+        ("(+ 1 2 3)", "type.not_a_function", "expr/arg[2]"),
+        ("y", "resolve.unknown_var", "expr"),
+        ("(Cons 1)", "type.ctor_arity", "expr"),
+        ("(Conss 1 (Nil))", "resolve.unknown_ctor", "expr"),
+        ("(fn (x x) x)", "resolve.duplicate_binding", "expr/param[1]"),
+        (
+            "(fn (x) (x x))",
+            "type.infinite_type",
+            "expr/fn-body/arg[0]",
+        ),
+        (
+            "(eq (fn (x) x) (fn (x) x))",
+            "type.not_first_order",
+            "expr/arg[0]",
+        ),
+        ("(the (forall (a) a) 1)", "type.higher_rank", "expr/ann"),
+        ("(the a 1)", "type.unbound_type_var", "expr/ann"),
+        ("(quote 1)", "type.unsupported", "expr"),
+    ];
+    for (src, code, path) in cases {
+        assert_eq!(err(src), (code.to_string(), path.to_string()), "{src}");
+    }
+}
+
+#[test]
+fn diagnostics_carry_expected_actual_and_hints() {
+    let ds = check_expr(&env(), &parse_expr("(+ 1 true)").unwrap()).unwrap_err();
+    assert_eq!(ds[0].expected.as_deref(), Some("Int"));
+    assert_eq!(ds[0].actual.as_deref(), Some("Bool"));
+    let ds = check_expr(&env(), &parse_expr("(fn (lenght) lengt)").unwrap()).unwrap_err();
+    assert_eq!(ds[0].hint.as_deref(), Some("did you mean `lenght`?"));
+    let ds = check_expr(&env(), &parse_expr("(Conss 1 (Nil))").unwrap()).unwrap_err();
+    assert_eq!(ds[0].hint.as_deref(), Some("did you mean `Cons`?"));
+}
+
+#[test]
+fn core_shapes() {
+    assert_eq!(
+        check("(+ 1 2)").0,
+        Core::App(
+            Box::new(Core::App(
+                Box::new(Core::Builtin {
+                    name: "+".into(),
+                    inst: vec![]
+                }),
+                Box::new(Core::Lit(Lit::Int(1)))
+            )),
+            Box::new(Core::Lit(Lit::Int(2)))
+        )
+    );
+    assert_eq!(
+        check("(fn (x) x)").0,
+        Core::Lam {
+            param: 0,
+            param_ty: Ty::Gen(0),
+            body: Box::new(Core::Local {
+                id: 0,
+                inst: vec![]
+            })
+        }
+    );
+    assert_eq!(
+        check("(let ((id (fn (x) x))) (id 1))").0,
+        Core::Let {
+            id: 1,
+            tparams: vec![Ty::Gen(0)],
+            value: Box::new(Core::Lam {
+                param: 0,
+                param_ty: Ty::Gen(0),
+                body: Box::new(Core::Local {
+                    id: 0,
+                    inst: vec![]
+                })
+            }),
+            body: Box::new(Core::App(
+                Box::new(Core::Local {
+                    id: 1,
+                    inst: vec![Ty::int()]
+                }),
+                Box::new(Core::Lit(Lit::Int(1)))
+            )),
+        }
+    );
+    assert_eq!(
+        check("(Cons 1 (Nil))").0,
+        Core::Ctor {
+            name: "Cons".into(),
+            type_name: "List".into(),
+            index: 1,
+            inst: vec![Ty::int()],
+            args: vec![
+                Core::Lit(Lit::Int(1)),
+                Core::Ctor {
+                    name: "Nil".into(),
+                    type_name: "List".into(),
+                    index: 0,
+                    inst: vec![Ty::int()],
+                    args: vec![]
+                },
+            ],
+        }
+    );
+}

@@ -1,0 +1,463 @@
+//! Bidirectional inference of expressions into typed Core.
+
+use std::collections::HashMap;
+
+use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type as SType};
+
+use crate::annot::convert_type;
+use crate::core::{Core, LocalId};
+use crate::env::Env;
+use crate::errors::{ctor_arity, duplicate_binding, unify_error, unknown_name};
+use crate::print::{Namer, type_text};
+use crate::ty::{Scheme, TvId, Tvs, Ty, subst_gen};
+
+/// The binding a quantified type variable belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Owner {
+    Global(String),
+    Local(LocalId),
+}
+
+/// A quantified unification variable or an annotation skolem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TvRef {
+    Var(TvId),
+    Skolem(u32),
+}
+
+pub(crate) fn tv_ref(t: &Ty) -> TvRef {
+    match t {
+        Ty::Var(v) => TvRef::Var(*v),
+        Ty::Skolem(id, _) => TvRef::Skolem(*id),
+        other => panic!("not a type parameter: {other:?}"),
+    }
+}
+
+/// A use of a polymorphic binding from the current batch. Its instantiation is re-checked once
+/// first-order flags are final.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // read by the first-order fixpoint in program checking (Task 5)
+pub(crate) struct Use {
+    /// The definition the use occurs in.
+    pub def: String,
+    pub owner: Owner,
+    pub inst: Vec<Ty>,
+    pub path: AstPath,
+}
+
+struct LocalBinding {
+    name: String,
+    id: LocalId,
+}
+
+pub(crate) struct Checker<'e> {
+    pub env: &'e Env,
+    pub tvs: Tvs,
+    pub level: u32,
+    /// The definition currently being checked (recorded on `Use`s).
+    pub current_def: String,
+    locals: Vec<LocalBinding>,
+    /// The scheme of every local, indexed by `LocalId`.
+    pub local_schemes: Vec<Scheme>,
+    /// Schemes of the current batch's definitions.
+    pub batch: HashMap<String, Scheme>,
+    /// Quantified variables and skolems → (owner, index in the owner's scheme).
+    pub owners: HashMap<TvRef, (Owner, u32)>,
+    pub uses: Vec<Use>,
+    /// Type variables usable in `the`: the enclosing definition annotation's skolems.
+    pub scoped_tyvars: Vec<(String, Ty)>,
+}
+
+pub(crate) fn lit_ty(l: &Lit) -> Ty {
+    match l {
+        Lit::Int(_) => Ty::int(),
+        Lit::Float(_) => Ty::float(),
+        Lit::Str(_) => Ty::string(),
+        Lit::Char(_) => Ty::char(),
+        Lit::Bool(_) => Ty::bool(),
+        Lit::Unit => Ty::unit(),
+    }
+}
+
+/// Syntactic values: the expressions whose types may be generalized (the value restriction).
+pub(crate) fn is_value(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(_) | Expr::Var(_) | Expr::Fn(..) => true,
+        Expr::Ctor(_, args) => args.iter().all(is_value),
+        Expr::The(_, e) => is_value(e),
+        _ => false,
+    }
+}
+
+impl<'e> Checker<'e> {
+    pub fn new(env: &'e Env) -> Self {
+        Checker {
+            env,
+            tvs: Tvs::new(),
+            level: 0,
+            current_def: String::new(),
+            locals: Vec::new(),
+            local_schemes: Vec::new(),
+            batch: HashMap::new(),
+            owners: HashMap::new(),
+            uses: Vec::new(),
+            scoped_tyvars: Vec::new(),
+        }
+    }
+
+    fn new_local(&mut self, name: &str, scheme: Scheme) -> LocalId {
+        let id = self.local_schemes.len() as LocalId;
+        self.local_schemes.push(scheme);
+        self.locals.push(LocalBinding {
+            name: name.to_string(),
+            id,
+        });
+        id
+    }
+
+    pub fn unify_at(
+        &mut self,
+        expected: &Ty,
+        actual: &Ty,
+        path: &AstPath,
+    ) -> Result<(), Diagnostic> {
+        self.tvs
+            .unify(self.env, expected, actual)
+            .map_err(|e| unify_error(&self.tvs, expected, actual, e, path))
+    }
+
+    /// Records the owner of each type parameter of a generalized binding.
+    pub fn record_owners(&mut self, owner: Owner, tparams: &[Ty]) {
+        for (i, t) in tparams.iter().enumerate() {
+            self.owners.insert(tv_ref(t), (owner.clone(), i as u32));
+        }
+    }
+
+    fn record_use(&mut self, owner: Owner, inst: &[Ty], path: &AstPath) {
+        if !inst.is_empty() {
+            self.uses.push(Use {
+                def: self.current_def.clone(),
+                owner,
+                inst: inst.to_vec(),
+                path: path.clone(),
+            });
+        }
+    }
+
+    fn lookup(&mut self, name: &str, path: &AstPath) -> Result<(Core, Ty), Diagnostic> {
+        let env = self.env;
+        if let Some(id) = self
+            .locals
+            .iter()
+            .rev()
+            .find(|b| b.name == name)
+            .map(|b| b.id)
+        {
+            let scheme = self.local_schemes[id as usize].clone();
+            let (ty, inst) = self.tvs.instantiate(&scheme, self.level);
+            self.record_use(Owner::Local(id), &inst, path);
+            return Ok((Core::Local { id, inst }, ty));
+        }
+        if let Some(scheme) = self.batch.get(name).cloned() {
+            let (ty, inst) = self.tvs.instantiate(&scheme, self.level);
+            self.record_use(Owner::Global(name.to_string()), &inst, path);
+            return Ok((
+                Core::Global {
+                    name: name.to_string(),
+                    inst,
+                },
+                ty,
+            ));
+        }
+        if let Some(scheme) = env.globals.get(name) {
+            let (ty, inst) = self.tvs.instantiate(scheme, self.level);
+            return Ok((
+                Core::Global {
+                    name: name.to_string(),
+                    inst,
+                },
+                ty,
+            ));
+        }
+        if let Some(scheme) = env.builtins.get(name) {
+            let (ty, inst) = self.tvs.instantiate(scheme, self.level);
+            return Ok((
+                Core::Builtin {
+                    name: name.to_string(),
+                    inst,
+                },
+                ty,
+            ));
+        }
+        let candidates: Vec<&str> = self
+            .locals
+            .iter()
+            .map(|b| b.name.as_str())
+            .chain(self.batch.keys().map(String::as_str))
+            .chain(env.globals.keys().map(String::as_str))
+            .chain(env.builtins.keys().map(String::as_str))
+            .collect();
+        Err(unknown_name(
+            "resolve.unknown_var",
+            "variable",
+            name,
+            candidates,
+            path,
+        ))
+    }
+
+    /// Infers `e` (`expected` = None) or checks it against `expected`. Returns the Core and the
+    /// expression's type, which in checking mode has been unified with `expected`.
+    pub fn synth(
+        &mut self,
+        e: &Expr,
+        expected: Option<&Ty>,
+        path: &AstPath,
+    ) -> Result<(Core, Ty), Diagnostic> {
+        match e {
+            Expr::Lit(l) => self.done(Core::Lit(l.clone()), lit_ty(l), expected, path),
+            Expr::Var(n) => {
+                let (c, t) = self.lookup(n, path)?;
+                self.done(c, t, expected, path)
+            }
+            Expr::Ctor(n, args) => {
+                let (c, t) = self.ctor_app(n, args, path)?;
+                self.done(c, t, expected, path)
+            }
+            Expr::App(f, args) => {
+                let (c, t) = self.app(f, args, path)?;
+                self.done(c, t, expected, path)
+            }
+            Expr::Fn(params, body) => self.lambda(params, body, expected, path),
+            Expr::Let(binds, body) => {
+                let mark = self.locals.len();
+                let r = self.let_expr(binds, body, expected, path);
+                self.locals.truncate(mark);
+                r
+            }
+            Expr::If(c, t, el) => {
+                let cc = self.synth(c, Some(&Ty::bool()), &path.cond())?.0;
+                let (tc, tt) = self.synth(t, expected, &path.then_branch())?;
+                let ec = self.synth(el, Some(&tt), &path.else_branch())?.0;
+                Ok((Core::If(Box::new(cc), Box::new(tc), Box::new(ec)), tt))
+            }
+            Expr::Match(s, arms) => self.match_expr(s, arms, expected, path),
+            Expr::The(t, inner) => {
+                let ty = self.annotation(t, &path.ann())?;
+                let c = self.synth(inner, Some(&ty), &path.expr())?.0;
+                self.done(c, ty, expected, path)
+            }
+            Expr::Quote(_) | Expr::Splice(_) => Err(Diagnostic::new(
+                "type.unsupported",
+                "quote and splice are not supported yet",
+            )
+            .at_path(path)),
+        }
+    }
+
+    fn done(
+        &mut self,
+        c: Core,
+        actual: Ty,
+        expected: Option<&Ty>,
+        path: &AstPath,
+    ) -> Result<(Core, Ty), Diagnostic> {
+        if let Some(exp) = expected {
+            self.unify_at(exp, &actual, path)?;
+        }
+        Ok((c, actual))
+    }
+
+    fn annotation(&mut self, t: &SType, path: &AstPath) -> Result<Ty, Diagnostic> {
+        let scoped = self.scoped_tyvars.clone();
+        let lookup = |n: &str| {
+            scoped
+                .iter()
+                .rev()
+                .find(|(m, _)| m == n)
+                .map(|(_, t)| t.clone())
+        };
+        convert_type(self.env, t, &lookup, path)
+    }
+
+    fn app(&mut self, f: &Expr, args: &[Expr], path: &AstPath) -> Result<(Core, Ty), Diagnostic> {
+        let (mut core, mut fty) = self.synth(f, None, &path.head())?;
+        let unit = [Expr::Lit(Lit::Unit)];
+        let zero_args = args.is_empty();
+        let args: &[Expr] = if zero_args { &unit } else { args };
+        for (i, a) in args.iter().enumerate() {
+            let apath = if zero_args { path.clone() } else { path.arg(i) };
+            let (param, res) = self.split_fun(&fty, &apath)?;
+            let ac = self.synth(a, Some(&param), &apath)?.0;
+            core = Core::App(Box::new(core), Box::new(ac));
+            fty = res;
+        }
+        Ok((core, fty))
+    }
+
+    /// `t` as a function type, turning an unbound variable into one if needed.
+    fn split_fun(&mut self, t: &Ty, path: &AstPath) -> Result<(Ty, Ty), Diagnostic> {
+        match self.tvs.resolve(t) {
+            Ty::Fun(a, r) => Ok((*a, *r)),
+            Ty::Var(_) => {
+                let a = self.tvs.fresh(self.level);
+                let r = self.tvs.fresh(self.level);
+                self.unify_at(&Ty::fun(a.clone(), r.clone()), t, path)?;
+                Ok((a, r))
+            }
+            other => {
+                let ts = type_text(&self.tvs.to_surface(&other, &mut Namer::new()));
+                Err(Diagnostic::new(
+                    "type.not_a_function",
+                    format!("this is an extra argument: the function's result has type {ts}, which is not a function"),
+                )
+                .at_path(path)
+                .actual(ts))
+            }
+        }
+    }
+
+    fn lambda(
+        &mut self,
+        params: &[String],
+        body: &Expr,
+        expected: Option<&Ty>,
+        path: &AstPath,
+    ) -> Result<(Core, Ty), Diagnostic> {
+        let unit_param = ["_".to_string()];
+        let zero_args = params.is_empty();
+        let params: &[String] = if zero_args { &unit_param } else { params };
+        for (i, p) in params.iter().enumerate() {
+            if p != "_" && params[..i].contains(p) {
+                return Err(duplicate_binding(p, &path.param(i)));
+            }
+        }
+        let param_tys: Vec<Ty> = params
+            .iter()
+            .map(|_| {
+                if zero_args {
+                    Ty::unit()
+                } else {
+                    self.tvs.fresh(self.level)
+                }
+            })
+            .collect();
+        let ret = self.tvs.fresh(self.level);
+        let fty = Ty::fun_n(param_tys.clone(), ret.clone());
+        if let Some(exp) = expected {
+            self.unify_at(exp, &fty, path)?;
+        }
+        let mark = self.locals.len();
+        let ids: Vec<LocalId> = params
+            .iter()
+            .zip(&param_tys)
+            .map(|(p, t)| self.new_local(p, Scheme::mono(t.clone())))
+            .collect();
+        let r = self.synth(body, Some(&ret), &path.fn_body());
+        self.locals.truncate(mark);
+        let body_core = r?.0;
+        let core = ids
+            .iter()
+            .zip(&param_tys)
+            .rev()
+            .fold(body_core, |acc, (id, t)| Core::Lam {
+                param: *id,
+                param_ty: t.clone(),
+                body: Box::new(acc),
+            });
+        Ok((core, fty))
+    }
+
+    /// The caller truncates `locals` afterwards.
+    fn let_expr(
+        &mut self,
+        binds: &[(String, Expr)],
+        body: &Expr,
+        expected: Option<&Ty>,
+        path: &AstPath,
+    ) -> Result<(Core, Ty), Diagnostic> {
+        let mut bound = Vec::new();
+        for (i, (name, value)) in binds.iter().enumerate() {
+            let (vc, scheme, tparams) = self.binding(value, &path.bind(i))?;
+            let id = self.new_local(name, scheme);
+            self.record_owners(Owner::Local(id), &tparams);
+            bound.push((id, tparams, vc));
+        }
+        let (bc, bt) = self.synth(body, expected, &path.let_body())?;
+        let core = bound
+            .into_iter()
+            .rev()
+            .fold(bc, |acc, (id, tparams, vc)| Core::Let {
+                id,
+                tparams,
+                value: Box::new(vc),
+                body: Box::new(acc),
+            });
+        Ok((core, bt))
+    }
+
+    /// Infers a `let`-bound value one level deeper, and generalizes it if it is a syntactic value.
+    /// Returns its Core, its scheme and its type parameters (as `Ty::Var`s).
+    fn binding(
+        &mut self,
+        value: &Expr,
+        path: &AstPath,
+    ) -> Result<(Core, Scheme, Vec<Ty>), Diagnostic> {
+        self.level += 1;
+        let r = self.synth(value, None, path);
+        self.level -= 1;
+        let (vc, vt) = r?;
+        if !is_value(value) {
+            return Ok((vc, Scheme::mono(vt), vec![]));
+        }
+        let q = self.tvs.quantifiable(&vt, self.level);
+        let scheme = self.tvs.close_over(&vt, &q);
+        Ok((vc, scheme, q.into_iter().map(Ty::Var).collect()))
+    }
+
+    fn ctor_app(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        path: &AstPath,
+    ) -> Result<(Core, Ty), Diagnostic> {
+        let env = self.env;
+        let Some(info) = env.ctor(name) else {
+            return Err(unknown_name(
+                "resolve.unknown_ctor",
+                "constructor",
+                name,
+                env.ctors.keys().map(String::as_str),
+                path,
+            ));
+        };
+        if info.fields.len() != args.len() {
+            return Err(ctor_arity(name, info.fields.len(), args.len(), path));
+        }
+        let (_, inst) = self.tvs.instantiate(&info.scheme, self.level);
+        let mut cargs = Vec::new();
+        for (i, (a, f)) in args.iter().zip(&info.fields).enumerate() {
+            cargs.push(self.synth(a, Some(&subst_gen(f, &inst)), &path.arg(i))?.0);
+        }
+        let ty = Ty::Con(info.type_name.clone(), inst.clone());
+        let core = Core::Ctor {
+            name: name.to_string(),
+            type_name: info.type_name.clone(),
+            index: info.index,
+            inst,
+            args: cargs,
+        };
+        Ok((core, ty))
+    }
+
+    fn match_expr(
+        &mut self,
+        _scrut: &Expr,
+        _arms: &[alang_syntax::Arm],
+        _expected: Option<&Ty>,
+        path: &AstPath,
+    ) -> Result<(Core, Ty), Diagnostic> {
+        // Replaced in Task 3.
+        Err(Diagnostic::new("type.unsupported", "match is not supported yet").at_path(path))
+    }
+}

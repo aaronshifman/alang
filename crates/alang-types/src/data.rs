@@ -12,6 +12,9 @@ use crate::unify::ConInfo;
 /// Checks a batch of possibly mutually recursive declarations and adds them to `env`, returning
 /// every error found. A declaration that has errors is still registered (minus its bad
 /// constructors), so later references to it don't cascade into "unknown type" errors.
+///
+/// Mutates `env` even when it returns errors; a caller that needs all-or-nothing behavior must
+/// check against a clone of `env`.
 pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
     let mut errs = Vec::new();
 

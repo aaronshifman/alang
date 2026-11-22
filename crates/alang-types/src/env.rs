@@ -9,7 +9,9 @@ use crate::unify::ConInfo;
 pub struct CtorInfo {
     pub name: String,
     pub type_name: String,
-    /// Position among the type's constructors (its runtime tag).
+    /// Position among the type's constructors (its runtime tag). Indexes are compacted when a
+    /// constructor with errors is skipped, so never derive source paths from `index`, and never
+    /// store a declaration that had errors.
     pub index: usize,
     /// Field types; `Gen(i)` is the data type's i-th parameter.
     pub fields: Vec<Ty>,

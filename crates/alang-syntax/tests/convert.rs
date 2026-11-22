@@ -280,3 +280,27 @@ fn parse_expr_requires_exactly_one_form() {
     );
     assert_eq!(parse_expr("Nil").unwrap_err().path.as_deref(), Some("expr"));
 }
+
+#[test]
+fn malformed_def_annotation_is_bad_form_at_name() {
+    for src in ["(def x :)", "(def x : Int)"] {
+        let d = &parse_program(src).unwrap_err()[0];
+        assert_eq!(
+            (d.code.as_str(), d.path.as_deref()),
+            ("parse.bad_form", Some("x")),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn malformed_gadt_ctor_is_bad_ctor() {
+    for src in ["(data T (Lit :))", "(data T (Lit : A B))"] {
+        let d = &parse_program(src).unwrap_err()[0];
+        assert_eq!(
+            (d.code.as_str(), d.path.as_deref()),
+            ("parse.bad_ctor", Some("T/ctor[0]")),
+            "{src}"
+        );
+    }
+}

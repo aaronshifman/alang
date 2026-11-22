@@ -360,11 +360,13 @@ pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
             }
             let path = AstPath::root(name.clone());
             match rest {
-                [body] => Ok(TopLevel::Def(DefDecl {
-                    name: name.clone(),
-                    ann: None,
-                    body: expr_from(body, &path.child("body"))?,
-                })),
+                [body] if !matches!(body, Sexpr::Symbol(s) if s == ":") => {
+                    Ok(TopLevel::Def(DefDecl {
+                        name: name.clone(),
+                        ann: None,
+                        body: expr_from(body, &path.child("body"))?,
+                    }))
+                }
                 [Sexpr::Symbol(colon), ty, body] if colon == ":" => Ok(TopLevel::Def(DefDecl {
                     name: name.clone(),
                     ann: Some(type_from(ty, &path.child("type"))?),
@@ -421,6 +423,9 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
                     name: cn.clone(),
                     sig: type_from(sig, &cpath.child("sig"))?,
                 });
+            }
+            [Sexpr::Symbol(cn), Sexpr::Symbol(colon), ..] if is_ctor_name(cn) && colon == ":" => {
+                return Err(bad_ctor());
             }
             [Sexpr::Symbol(cn), fields @ ..] if is_ctor_name(cn) => {
                 let fields = fields

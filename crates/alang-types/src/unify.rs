@@ -76,7 +76,7 @@ impl Tvs {
     }
 
     /// Variables in `t` may not stay deeper than `level` once `t` is reachable from it.
-    fn lower_levels(&mut self, t: &Ty, level: u32) {
+    pub(crate) fn lower_levels(&mut self, t: &Ty, level: u32) {
         match self.resolve(t) {
             Ty::Var(w) => {
                 let slot = &mut self.vars[w.0 as usize];

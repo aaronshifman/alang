@@ -213,3 +213,21 @@ fn core_shapes() {
         }
     );
 }
+
+#[test]
+fn non_generalized_let_bindings_do_not_leak_levels() {
+    assert_eq!(
+        err(
+            "(let ((r (ref (Nil))) (s r)) (let ((_ (ref-set! s (Cons 1 (Nil))))) (the (List String) (ref-get s))))"
+        ),
+        ("type.mismatch".into(), "expr/let-body/let-body/expr".into())
+    );
+    assert_eq!(
+        err("(let ((p ((fn (x) x) (fn (y) y))) (q p)) (let ((_ (q 1))) (q true)))").0,
+        "type.mismatch"
+    );
+    assert_eq!(
+        err("(fn (x) (let ((y x)) (let ((_ (+ y 1))) (not y))))").0,
+        "type.mismatch"
+    );
+}

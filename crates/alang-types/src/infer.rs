@@ -407,6 +407,8 @@ impl<'e> Checker<'e> {
         self.level -= 1;
         let (vc, vt) = r?;
         if !is_value(value) {
+            let level = self.level;
+            self.tvs.lower_levels(&vt, level);
             return Ok((vc, Scheme::mono(vt), vec![]));
         }
         let q = self.tvs.quantifiable(&vt, self.level);

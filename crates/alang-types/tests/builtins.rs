@@ -48,3 +48,11 @@ fn only_structural_builtins_are_first_order() {
     );
     assert_eq!(builtin_type("show"), "(forall (a) (-> a String))");
 }
+
+#[test]
+fn println_and_float_comparisons_exist() {
+    assert_eq!(builtin_type("println"), "(-> String Unit)");
+    for op in ["<.", "<=.", ">.", ">=."] {
+        assert_eq!(builtin_type(op), "(-> Float Float Bool)", "{op}");
+    }
+}

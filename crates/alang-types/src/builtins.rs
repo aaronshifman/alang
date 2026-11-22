@@ -25,6 +25,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("-.", "(-> Float Float Float)"),
     ("*.", "(-> Float Float Float)"),
     ("/.", "(-> Float Float Float)"),
+    ("<.", "(-> Float Float Bool)"),
+    ("<=.", "(-> Float Float Bool)"),
+    (">.", "(-> Float Float Bool)"),
+    (">=.", "(-> Float Float Bool)"),
     ("int->float", "(-> Int Float)"),
     ("float->int", "(-> Float Int)"),
     // Booleans.
@@ -34,7 +38,8 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("compare", "(forall (a) (-> a a Int))"),
     ("hash", "(forall (a) (-> a Int))"),
     ("show", "(forall (a) (-> a String))"),
-    // Strings and characters.
+    // Strings and characters. Indices are byte offsets into the UTF-8 encoding; `string-char-at`
+    // and `substring` fault on a non-boundary offset.
     ("string-append", "(-> String String String)"),
     ("string-length", "(-> String Int)"),
     ("string-char-at", "(-> String Int Char)"),
@@ -53,7 +58,9 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("ref-get", "(forall (a) (-> (Ref a) a))"),
     ("ref-set!", "(forall (a) (-> (Ref a) a Unit))"),
     // IO and process control.
+    // `print` writes the string as-is, no newline; `println` appends a trailing newline.
     ("print", "(-> String Unit)"),
+    ("println", "(-> String Unit)"),
     ("read-file", "(-> String String)"),
     ("args", "(-> Unit (Array String))"),
     ("exit", "(forall (a) (-> Int a))"),

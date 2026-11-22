@@ -1,5 +1,6 @@
 //! Text → `Sexpr`. Reader errors carry a byte offset into the source.
 
+use crate::convert::{INT_MAX, INT_MIN};
 use crate::diag::Diagnostic;
 use crate::sexpr::{CHAR_NAMES, Sexpr};
 
@@ -228,10 +229,11 @@ impl Reader<'_> {
         if looks_like_int(digits) {
             tok.parse().map(Sexpr::Int).map_err(|_| {
                 self.err(
-                    "parse.bad_literal",
-                    format!("integer literal `{tok}` is out of range"),
+                    "parse.int_out_of_range",
+                    format!("integer literal `{tok}` does not fit in a 63-bit Int"),
                     start,
                 )
+                .expected(format!("{INT_MIN}..={INT_MAX}"))
             })
         } else if looks_like_float(digits) {
             match tok.parse::<f64>() {
@@ -319,7 +321,7 @@ mod tests {
         assert_eq!(code("#\\bogus"), "parse.bad_char");
         assert_eq!(code("#\\a1"), "parse.bad_char");
         assert_eq!(code("#t"), "parse.bad_literal");
-        assert_eq!(code("99999999999999999999"), "parse.bad_literal");
+        assert_eq!(code("99999999999999999999"), "parse.int_out_of_range");
         assert_eq!(code("1.0e999"), "parse.bad_literal");
         assert_eq!(code("1abc"), "parse.bad_literal");
         assert_eq!(code("-1a"), "parse.bad_literal");

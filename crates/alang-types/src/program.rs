@@ -17,7 +17,7 @@ use crate::ty::{Scheme, SchemeVar, Ty, subst_gen};
 
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
 /// else can refer to it, so this is sound even when it is not a syntactic value.
-pub fn check_expr(env: &Env, e: &Expr) -> Result<(Core, Scheme), Vec<Diagnostic>> {
+pub fn check_expr(env: &Env, e: &Expr) -> Result<CheckedDef, Vec<Diagnostic>> {
     let mut ck = Checker::new(env);
     ck.current_def = "expr".to_string();
     ck.level = 1;
@@ -34,14 +34,16 @@ pub fn check_expr(env: &Env, e: &Expr) -> Result<(Core, Scheme), Vec<Diagnostic>
         .collect();
     let fin = Finalizer::new(&ck.tvs, &ck.local_schemes, &top);
     let ty = fin.ty(&ty);
-    let (core, _) = fin.finish(core);
-    Ok((
-        core,
-        Scheme {
+    let (body, tyvars) = fin.finish(core);
+    Ok(CheckedDef {
+        name: "expr".to_string(),
+        scheme: Scheme {
             vars: scheme.vars,
             ty,
         },
-    ))
+        tyvars,
+        body,
+    })
 }
 
 /// A checked top-level definition.

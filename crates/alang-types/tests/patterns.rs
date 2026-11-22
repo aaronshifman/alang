@@ -22,9 +22,9 @@ fn env() -> Env {
 }
 
 fn ty(src: &str) -> String {
-    let (_, s) =
+    let d =
         check_expr(&env(), &parse_expr(src).unwrap()).unwrap_or_else(|d| panic!("{src}: {d:?}"));
-    type_text(&s.to_surface())
+    type_text(&d.scheme.to_surface())
 }
 
 fn err(src: &str) -> (String, String) {
@@ -106,11 +106,12 @@ fn pattern_errors_have_codes_and_paths() {
 
 #[test]
 fn match_core_shape() {
-    let (core, _) = check_expr(
+    let core = check_expr(
         &env(),
         &parse_expr("(fn (o) (match o ((Some n) n) (_ 0)))").unwrap(),
     )
-    .unwrap();
+    .unwrap()
+    .body;
     let opt_int = Ty::app("Option", vec![Ty::int()]);
     assert_eq!(
         core,

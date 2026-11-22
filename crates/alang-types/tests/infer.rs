@@ -20,7 +20,9 @@ fn env() -> Env {
 }
 
 fn check(src: &str) -> (Core, Scheme) {
-    check_expr(&env(), &parse_expr(src).unwrap()).unwrap_or_else(|d| panic!("{src}: {d:?}"))
+    let d =
+        check_expr(&env(), &parse_expr(src).unwrap()).unwrap_or_else(|d| panic!("{src}: {d:?}"));
+    (d.body, d.scheme)
 }
 
 fn ty(src: &str) -> String {
@@ -230,4 +232,16 @@ fn non_generalized_let_bindings_do_not_leak_levels() {
         err("(fn (x) (let ((y x)) (let ((_ (+ y 1))) (not y))))").0,
         "type.mismatch"
     );
+}
+
+#[test]
+fn check_expr_exposes_definition_wide_tyvars() {
+    let d = check_expr(
+        &env(),
+        &parse_expr("(let ((id (fn (x) x))) (id 1))").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(d.name, "expr");
+    assert!(d.scheme.vars.is_empty());
+    assert_eq!(d.tyvars.len(), 1);
 }

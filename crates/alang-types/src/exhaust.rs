@@ -32,6 +32,9 @@ type Row = Vec<P>;
 
 /// Checks one `match`: each arm must be useful after the arms before it (`type.redundant_arm`),
 /// and together they must cover every value (`type.non_exhaustive`). `scrut_ty` must be zonked.
+///
+/// Precondition: every column holding a constructor or literal pattern has a concrete, zonked
+/// type (a `Ty::Con`), which pattern typing guarantees by unifying the pattern with its column.
 pub(crate) fn check_match(
     env: &Env,
     scrut_ty: &Ty,
@@ -81,6 +84,10 @@ fn wit_pattern(w: &Wit) -> Pattern {
 
 /// Field types of constructor `index` of the data type `ty`.
 fn ctor_fields(env: &Env, ty: &Ty, index: usize) -> Vec<Ty> {
+    debug_assert!(
+        matches!(ty, Ty::Con(..)),
+        "constructor pattern on a non-data type"
+    );
     match ty {
         Ty::Con(n, args) => env
             .data(n)
@@ -238,6 +245,7 @@ fn missing(env: &Env, rows: &[Row], tys: &[Ty]) -> Option<Vec<Wit>> {
             if let Some(mut w) = missing(env, &specialize(rows, h), &specialized_tys(env, tys, h)) {
                 let first = match h {
                     Head::Ctor(i, arity) => {
+                        debug_assert!(w.len() >= *arity);
                         let rest = w.split_off(*arity);
                         let fields = std::mem::replace(&mut w, rest);
                         Wit::Ctor(ctor_name(env, &tys[0], *i), fields)

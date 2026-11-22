@@ -311,7 +311,7 @@ impl<'e> Checker<'e> {
                 let ts = type_text(&self.tvs.to_surface(&other, &mut Namer::new()));
                 Err(Diagnostic::new(
                     "type.not_a_function",
-                    format!("this is an extra argument: the function's result has type {ts}, which is not a function"),
+                    format!("this has type {ts}, which is not a function, so it cannot be applied to an argument"),
                 )
                 .at_path(path)
                 .actual(ts))

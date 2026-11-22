@@ -56,6 +56,7 @@ fn missing_cases_report_a_witness() {
         ("(fn (b) (match b (true 1)))", "false"),
         ("(fn (n) (match n (0 1) (1 2)))", "_"),
         ("(fn (s) (match s (\"a\" 1)))", "_"),
+        ("(fn (c) (match c (#\\a 0)))", "_"),
         (
             "(fn (p) (match p ((Pair (None) _) 0) ((Pair _ (Nil)) 1)))",
             "(Pair (Some _) (Cons _ _))",
@@ -77,6 +78,7 @@ fn missing_cases_report_a_witness() {
 #[test]
 fn redundant_arms_are_errors() {
     let cases = [
+        ("(fn (u) (match u (unit 0) (_ 1)))", "expr/fn-body/arm[1]"),
         (
             "(fn (xs) (match xs (_ 0) ((Nil) 1)))",
             "expr/fn-body/arm[1]",

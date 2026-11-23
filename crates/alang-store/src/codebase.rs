@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use alang_syntax::{
-    AstPath, Diagnostic, TopLevel, is_ctor_name, is_valid_symbol, is_var_name, parse_program,
+    AstPath, Diagnostic, TopLevel, Type as SType, is_ctor_name, is_valid_symbol, is_var_name,
+    parse_program, parse_type,
 };
-use alang_types::{BUILTIN_TYPES, Checked, Env, check_program, type_text};
+use alang_types::{BUILTIN_TYPES, Checked, Env, Tvs, Ty, check_program, convert_type, type_text};
 use rusqlite::Connection;
 
 use crate::batch::{HashError, HashedBatch, hash_batch};
@@ -78,6 +79,22 @@ pub(crate) fn kind_of(f: &TopLevel) -> Kind {
     match f {
         TopLevel::Data(_) => Kind::Data,
         TopLevel::Def(_) => Kind::Term,
+    }
+}
+
+fn type_vars(t: &SType, out: &mut Vec<String>) {
+    match t {
+        SType::Var(v) => {
+            if !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+        SType::Con(_, args) => args.iter().for_each(|a| type_vars(a, out)),
+        SType::Fun(args, r) => {
+            args.iter().for_each(|a| type_vars(a, out));
+            type_vars(r, out);
+        }
+        SType::Forall(_, b) => type_vars(b, out),
     }
 }
 
@@ -846,6 +863,38 @@ impl Codebase {
 
     pub fn history(&self, name: &str) -> Result<Vec<LogEntry>, Diagnostic> {
         log(&self.conn, name)
+    }
+
+    /// Current definitions whose type can be instantiated to `pattern`, one item per matching
+    /// name, sorted by name. The pattern's type variables are rigid.
+    pub fn find(&self, pattern: &str) -> Res<Vec<Item>> {
+        let pat = parse_type(pattern).map_err(one)?;
+        let view = load_view(&self.conn, &[]).map_err(one)?;
+        let mut vars = Vec::new();
+        type_vars(&pat, &mut vars);
+        let path = AstPath::root("pattern");
+        let convert = |tvs: &mut Tvs| -> Result<Ty, Diagnostic> {
+            let skolems: Vec<(String, Ty)> = vars
+                .iter()
+                .map(|v| (v.clone(), tvs.fresh_skolem(v)))
+                .collect();
+            let lookup = |n: &str| skolems.iter().find(|(v, _)| v == n).map(|(_, t)| t.clone());
+            convert_type(&view.env, &pat, &lookup, &path)
+        };
+        convert(&mut Tvs::new()).map_err(one)?;
+        let mut out = Vec::new();
+        for (name, m) in names(&self.conn, Kind::Term).map_err(one)? {
+            let Some(scheme) = view.env.globals.get(&name) else {
+                continue;
+            };
+            let mut tvs = Tvs::new();
+            let pat_ty = convert(&mut tvs).map_err(one)?;
+            let (inst, _) = tvs.instantiate(scheme, 1);
+            if tvs.unify(&view.env, &inst, &pat_ty).is_ok() {
+                out.push(self.item(&view, m, Kind::Term, Some(name)).map_err(one)?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn todo(&self) -> Result<Vec<TodoItem>, Diagnostic> {

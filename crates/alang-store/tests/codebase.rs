@@ -602,3 +602,21 @@ fn renaming_a_name_in_todo_moves_its_entry() {
     c.update("h", "(def h (string-append f \"!\"))").unwrap();
     assert!(c.todo().unwrap().is_empty());
 }
+
+#[test]
+fn find_searches_by_type() {
+    let mut c = cb();
+    c.define(&format!(
+        "{LIST}\n{LENGTH}\n(def inc (fn (n) (+ n 1)))\n\
+         (def map (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons (f x) (map f r))))))"
+    ))
+    .unwrap();
+    let names =
+        |p: &str| -> Vec<String> { c.find(p).unwrap().into_iter().map(|i| i.name).collect() };
+    assert_eq!(names("(-> (List a) Int)"), ["length"]);
+    assert_eq!(names("(-> (List Int) Int)"), ["length"]);
+    assert_eq!(names("(-> Int Int)"), ["inc"]);
+    assert!(names("(-> a a)").is_empty());
+    assert_eq!(names("(-> (-> Int Bool) (List Int) (List Bool))"), ["map"]);
+    assert_eq!(code(c.find("(-> Strng Int)")), "resolve.unknown_type");
+}

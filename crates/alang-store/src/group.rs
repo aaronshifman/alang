@@ -105,6 +105,10 @@ fn renumber_ty(t: &mut HTy, idx: &[u32]) {
 /// Term groups contain no in-group *type* references (data types are hashed first), so only
 /// `TermRef::Local` is renumbered.
 fn renumber_core(c: &mut HCore, idx: &[u32]) {
+    debug_assert!(
+        no_local_tys(c),
+        "term groups must not contain TyRef::Local (data types are hashed before terms)"
+    );
     match c {
         HCore::Ref {
             target: TermRef::Local(i),
@@ -131,6 +135,40 @@ fn renumber_core(c: &mut HCore, idx: &[u32]) {
         HCore::Match { scrut, arms, .. } => {
             renumber_core(scrut, idx);
             arms.iter_mut().for_each(|(_, b)| renumber_core(b, idx));
+        }
+    }
+}
+
+fn ty_has_local(t: &HTy) -> bool {
+    match t {
+        HTy::Gen(_) => false,
+        HTy::Con(r, args) => matches!(r, TyRef::Local(_)) || args.iter().any(ty_has_local),
+        HTy::Fun(a, r) => ty_has_local(a) || ty_has_local(r),
+    }
+}
+
+fn pat_has_local(p: &HPat) -> bool {
+    match p {
+        HPat::Wild | HPat::Bind | HPat::Lit(_) => false,
+        HPat::Ctor { ty, fields, .. } => {
+            matches!(ty, TyRef::Local(_)) || fields.iter().any(pat_has_local)
+        }
+    }
+}
+
+/// Checks only this node's own types and patterns; `renumber_core` visits every node.
+fn no_local_tys(c: &HCore) -> bool {
+    let tys_ok = |ts: &[HTy]| !ts.iter().any(ty_has_local);
+    match c {
+        HCore::Lit(_) | HCore::If(..) | HCore::App(..) | HCore::Quote(_) | HCore::Splice(_) => true,
+        HCore::Var { inst, .. } | HCore::Ref { inst, .. } | HCore::Builtin { inst, .. } => {
+            tys_ok(inst)
+        }
+        HCore::Ctor { ty, inst, .. } => !matches!(ty, TyRef::Local(_)) && tys_ok(inst),
+        HCore::Lam { param_ty, .. } => !ty_has_local(param_ty),
+        HCore::Let { .. } => true,
+        HCore::Match { scrut_ty, arms, .. } => {
+            !ty_has_local(scrut_ty) && !arms.iter().any(|(p, _)| pat_has_local(p))
         }
     }
 }

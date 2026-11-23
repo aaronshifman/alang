@@ -230,3 +230,43 @@ fn inconsistent_forms_and_checked_are_errors() {
         HashError::Inconsistent("Foo".into())
     );
 }
+
+#[test]
+fn equal_shape_groups_hash_deterministically() {
+    // Every member has the same shape (`(fn (x) (CALLEE x))`), so the canonical order falls back
+    // to input position. Hashing the same source twice therefore gives the same result.
+    //
+    // Documented limitation: renaming the members of such a group (or reordering them in the
+    // source) *may* change the group hash, because members whose shapes tie are ordered by name.
+    let src = "(def f (fn (x) (g x)))\n(def g (fn (x) (h x)))\n(def h (fn (x) (f x)))";
+    let a = hash(src);
+    let b = hash(src);
+    assert_eq!(a.term_groups.len(), 1);
+    assert_eq!(a.term_groups[0].members.len(), 3);
+    assert_eq!(a.term_groups[0].hash, b.term_groups[0].hash);
+    for n in ["f", "g", "h"] {
+        assert_eq!(term(&a, n), term(&b, n));
+    }
+}
+
+#[test]
+fn de_bruijn_indices_distinguish_nested_pattern_variables() {
+    let pair = "(data (Pair a b) (MkPair a b))\n";
+    let with = |body: &str| {
+        hash(&format!(
+            "{pair}(def f (fn (p) (match p ((MkPair x (MkPair y z)) {body}))))"
+        ))
+    };
+    let (x, y, z) = (with("x"), with("y"), with("z"));
+    assert_ne!(term(&x, "f"), term(&z, "f"));
+    assert_ne!(term(&x, "f"), term(&y, "f"));
+    assert_ne!(term(&y, "f"), term(&z, "f"));
+}
+
+#[test]
+fn de_bruijn_indices_distinguish_shadowed_lets() {
+    // Inner body is the shadowing `x` (index 0) versus the outer binding (index 1, renamed).
+    let shadowed = hash("(def f (let ((x 1)) (let ((x (+ x 1))) x)))");
+    let outer = hash("(def f (let ((x 1)) (let ((y (+ x 1))) x)))");
+    assert_ne!(term(&shadowed, "f"), term(&outer, "f"));
+}

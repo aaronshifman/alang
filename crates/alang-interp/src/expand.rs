@@ -1,0 +1,427 @@
+//! Expanding top-level splices (Plan 6 spec, "6b design"): `(def x (splice e))` runs `e` in the
+//! interpreter, re-checks the code it generates against `x`'s type, and substitutes it for `x`'s
+//! body. `eval` and `build` both prepare their programs here.
+
+use std::collections::{HashMap, HashSet};
+
+use alang_lower::{Collected, LowerError, LowerOptions, Program, collect, lower_collected};
+use alang_store::{Codebase, EvalContext, HCore, HDef, Hash, TermRef};
+use alang_syntax::{AstPath, DefDecl, Diagnostic, Lit, TopLevel};
+use alang_types::check_program;
+
+use crate::budget::Config;
+use crate::code::{CodeTerm, source, to_expr};
+use crate::eval::fault_diagnostic;
+use crate::heap::Obj;
+use crate::machine::{CapturedIo, Outcome, run};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Eval,
+    Build,
+}
+
+impl Phase {
+    fn code(self, what: &str) -> String {
+        match self {
+            Phase::Eval => format!("eval.{what}"),
+            Phase::Build => format!("build.{what}"),
+        }
+    }
+}
+
+type Key = (Hash, u32);
+
+/// Collects everything `entry` reaches, expands every top-level splice definition (running it in
+/// the interpreter and re-checking the code it generates), and lowers the result. `Phase::Build`
+/// forbids quotes that survive to runtime and uses `build.*` codes.
+pub fn prepare(
+    cb: &Codebase,
+    cx: &EvalContext,
+    entry: &HDef,
+    phase: Phase,
+    config: &Config,
+) -> Result<Program, Vec<Diagnostic>> {
+    let mut ex = Expander {
+        cb,
+        cx,
+        phase,
+        config,
+        done: HashMap::new(),
+        active: Vec::new(),
+    };
+    let mut col = collect(cb, entry).map_err(|d| vec![d])?;
+    ex.resolve(&mut col, entry, true)?;
+    let opts = LowerOptions {
+        allow_quote: phase == Phase::Eval,
+    };
+    let prog = lower_collected(&col, entry, opts).map_err(|e| vec![lower_diagnostic(phase, e)])?;
+    prog.validate()
+        .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
+    Ok(prog)
+}
+
+struct Expander<'a> {
+    cb: &'a Codebase,
+    cx: &'a EvalContext,
+    phase: Phase,
+    config: &'a Config,
+    /// Expanded splice definitions.
+    done: HashMap<Key, HDef>,
+    /// The splice definitions being expanded, outermost first.
+    active: Vec<Key>,
+}
+
+fn is_splice(d: &HDef) -> bool {
+    matches!(d.body, HCore::Splice(_))
+}
+
+impl Expander<'_> {
+    /// Expands the splice definitions in `col` that must be: all of them when `all` (the program
+    /// lowers every member), otherwise those that `entry` reaches at stage 0 (it runs them). A
+    /// splice definition reached only from quoted code is merely named by it; its body is
+    /// replaced by a placeholder that is never run.
+    fn resolve(
+        &mut self,
+        col: &mut Collected,
+        entry: &HDef,
+        all: bool,
+    ) -> Result<(), Vec<Diagnostic>> {
+        loop {
+            self.substitute(col)?;
+            let next = if all {
+                col.terms
+                    .iter()
+                    .find(|(_, m)| is_splice(&m.def))
+                    .map(|(k, _)| *k)
+            } else {
+                stage0_splice(col, entry)
+            };
+            let Some(key) = next else { break };
+            self.expand(col, key)?;
+        }
+        if !all {
+            for m in col.terms.values_mut() {
+                if is_splice(&m.def) {
+                    m.def.body = HCore::Lit(Lit::Unit);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts every already expanded definition into `col`, along with what it reaches.
+    fn substitute(&self, col: &mut Collected) -> Result<(), Vec<Diagnostic>> {
+        loop {
+            let pending: Vec<Key> = col
+                .terms
+                .iter()
+                .filter(|(k, m)| is_splice(&m.def) && self.done.contains_key(k))
+                .map(|(k, _)| *k)
+                .collect();
+            if pending.is_empty() {
+                return Ok(());
+            }
+            for k in pending {
+                let def = self.done[&k].clone();
+                let more = collect(self.cb, &def).map_err(|d| vec![d])?;
+                col.terms.get_mut(&k).expect("pending is in col").def = def;
+                absorb(col, more);
+            }
+        }
+    }
+
+    /// Expands the splice definition at `key` (a member of `col`) and records it in `done`.
+    fn expand(&mut self, col: &Collected, key: Key) -> Result<(), Vec<Diagnostic>> {
+        let m = &col.terms[&key];
+        let name = m.name.clone();
+        if let Some(pos) = self.active.iter().position(|k| *k == key) {
+            let chain: Vec<String> = self.active[pos..]
+                .iter()
+                .map(|k| self.name(col, *k))
+                .collect();
+            let mut msg = format!("expanding `{}` needs ", chain[0]);
+            for n in &chain[1..] {
+                msg.push_str(&format!("`{n}`, which needs "));
+            }
+            msg.push_str(&format!("`{}` itself", chain[0]));
+            return Err(vec![
+                Diagnostic::new(self.phase.code("splice_cycle"), msg).at_path(&AstPath::root(name)),
+            ]);
+        }
+        let HCore::Splice(e) = &m.def.body else {
+            unreachable!("only splice definitions are expanded")
+        };
+        let entry = HDef {
+            scheme: m.def.scheme.clone(),
+            tyvars: m.def.tyvars.clone(),
+            body: globalize(e, key.0),
+        };
+        self.active.push(key);
+        let r = self.run_splice(&name, &entry);
+        self.active.pop();
+        let (term, prog) = r?;
+        let def = recheck(self.cx, self.phase, &name, &term, &prog).map_err(|d| vec![d])?;
+        self.done.insert(key, def);
+        Ok(())
+    }
+
+    fn name(&self, col: &Collected, k: Key) -> String {
+        col.terms
+            .get(&k)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| k.0.short())
+    }
+
+    /// Runs a splice expression; its value is the generated code.
+    fn run_splice(
+        &mut self,
+        name: &str,
+        entry: &HDef,
+    ) -> Result<(CodeTerm, Program), Vec<Diagnostic>> {
+        let mut col = collect(self.cb, entry).map_err(|d| vec![d])?;
+        self.resolve(&mut col, entry, false)?;
+        let prog = lower_collected(&col, entry, LowerOptions { allow_quote: true })
+            .map_err(|e| vec![lower_diagnostic(self.phase, e)])?;
+        prog.validate()
+            .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
+        let blame = |d: Diagnostic| vec![d.at_path(&AstPath::root(name))];
+        let mut io = CapturedIo::default();
+        let (r, mut heap) = run(&prog, &mut io, self.config);
+        let w = match r {
+            Ok(Outcome::Value(w)) => w,
+            Ok(Outcome::Exited(n)) => {
+                return Err(blame(Diagnostic::new(
+                    self.phase.code("splice_exited"),
+                    format!("running the splice of `{name}` called `exit` with {n}"),
+                )));
+            }
+            Err(f) => return Err(blame(fault_diagnostic(&f, &io.stdout))),
+        };
+        let term = match heap.get(w) {
+            Some(Obj::Code(t)) => (**t).clone(),
+            _ => {
+                return Err(vec![Diagnostic::new(
+                    "internal",
+                    format!("the splice of `{name}` did not produce code"),
+                )]);
+            }
+        };
+        heap.dec(w)
+            .map_err(|f| blame(fault_diagnostic(&f, &io.stdout)))?;
+        if self.config.check_leaks && heap.live() != 0 {
+            return Err(vec![
+                Diagnostic::new(
+                    "internal",
+                    format!(
+                        "{} objects are still alive after running the splice of `{name}`",
+                        heap.live()
+                    ),
+                )
+                .hint("a reference-counting bug, or a cycle through a Ref or Array"),
+            ]);
+        }
+        Ok((term, prog))
+    }
+}
+
+/// The first unexpanded splice definition that `entry` reaches at stage 0 (outside quotes, or in
+/// a splice inside one), through the stage-0 code of the definitions it reaches.
+fn stage0_splice(col: &Collected, entry: &HDef) -> Option<Key> {
+    let mut seen: HashSet<Key> = HashSet::new();
+    let mut todo: Vec<Key> = Vec::new();
+    stage0_refs(&entry.body, None, 0, &mut todo);
+    while let Some(k) = todo.pop() {
+        if !seen.insert(k) {
+            continue;
+        }
+        let Some(m) = col.terms.get(&k) else { continue };
+        if is_splice(&m.def) {
+            return Some(k);
+        }
+        stage0_refs(&m.def.body, Some(k.0), 0, &mut todo);
+    }
+    None
+}
+
+/// The definitions `e` refers to at stage 0. `level` is the current quote depth.
+fn stage0_refs(e: &HCore, group: Option<Hash>, level: u32, out: &mut Vec<Key>) {
+    let go = |e: &HCore, out: &mut Vec<Key>| stage0_refs(e, group, level, out);
+    match e {
+        HCore::Ref { target, .. } => {
+            if level == 0 {
+                match target {
+                    TermRef::Def { group, index } => out.push((*group, *index)),
+                    TermRef::Local(i) => {
+                        if let Some(g) = group {
+                            out.push((g, *i));
+                        }
+                    }
+                }
+            }
+        }
+        HCore::Ctor { args, .. } => args.iter().for_each(|a| go(a, out)),
+        HCore::App(f, a) => {
+            go(f, out);
+            go(a, out);
+        }
+        HCore::Lam { body, .. } => go(body, out),
+        HCore::Let { value, body, .. } => {
+            go(value, out);
+            go(body, out);
+        }
+        HCore::If(a, b, c) => {
+            go(a, out);
+            go(b, out);
+            go(c, out);
+        }
+        HCore::Match { scrut, arms, .. } => {
+            go(scrut, out);
+            for (_, b) in arms {
+                go(b, out);
+            }
+        }
+        HCore::Quote(b) => stage0_refs(b, group, level + 1, out),
+        HCore::Splice(b) => stage0_refs(b, group, level.saturating_sub(1), out),
+        HCore::Lit(_) | HCore::Var { .. } | HCore::Builtin { .. } => {}
+    }
+}
+
+/// `e` (from group `group`) with its group-local references made global: the splice expression
+/// runs as a standalone entry, outside any group.
+fn globalize(e: &HCore, group: Hash) -> HCore {
+    let go = |e: &HCore| globalize(e, group);
+    match e {
+        HCore::Ref {
+            target: TermRef::Local(i),
+            inst,
+        } => HCore::Ref {
+            target: TermRef::Def { group, index: *i },
+            inst: inst.clone(),
+        },
+        HCore::Ref { .. } | HCore::Lit(_) | HCore::Var { .. } | HCore::Builtin { .. } => e.clone(),
+        HCore::Ctor {
+            ty,
+            index,
+            inst,
+            args,
+        } => HCore::Ctor {
+            ty: ty.clone(),
+            index: *index,
+            inst: inst.clone(),
+            args: args.iter().map(go).collect(),
+        },
+        HCore::App(f, a) => HCore::App(Box::new(go(f)), Box::new(go(a))),
+        HCore::Lam { param_ty, body } => HCore::Lam {
+            param_ty: param_ty.clone(),
+            body: Box::new(go(body)),
+        },
+        HCore::Let {
+            tparams,
+            value,
+            body,
+        } => HCore::Let {
+            tparams: tparams.clone(),
+            value: Box::new(go(value)),
+            body: Box::new(go(body)),
+        },
+        HCore::If(a, b, c) => HCore::If(Box::new(go(a)), Box::new(go(b)), Box::new(go(c))),
+        HCore::Match {
+            scrut,
+            scrut_ty,
+            arms,
+        } => HCore::Match {
+            scrut: Box::new(go(scrut)),
+            scrut_ty: scrut_ty.clone(),
+            arms: arms.iter().map(|(p, b)| (p.clone(), go(b))).collect(),
+        },
+        HCore::Quote(b) => HCore::Quote(Box::new(go(b))),
+        HCore::Splice(b) => HCore::Splice(Box::new(go(b))),
+    }
+}
+
+/// Merges `from` into `into`, keeping existing entries (which may already be expanded).
+fn absorb(into: &mut Collected, from: Collected) {
+    for (k, m) in from.terms {
+        into.terms.entry(k).or_insert(m);
+    }
+    for (k, d) in from.data {
+        into.data.entry(k).or_insert(d);
+    }
+}
+
+/// Checks generated code as a fresh definition `{name}%splice` with `name`'s type, and converts
+/// it. References to `name` itself resolve to its member, which lowering maps to the expansion.
+fn recheck(
+    cx: &EvalContext,
+    phase: Phase,
+    name: &str,
+    term: &CodeTerm,
+    prog: &Program,
+) -> Result<HDef, Diagnostic> {
+    let scheme = cx.env().globals.get(name).ok_or_else(|| {
+        Diagnostic::new(
+            "internal",
+            format!("`{name}` has no type in the current namespace"),
+        )
+    })?;
+    let decl = DefDecl {
+        name: format!("{name}%splice"),
+        ann: Some(scheme.to_surface()),
+        body: to_expr(term, prog),
+    };
+    let checked = check_program(cx.env(), &[TopLevel::Def(decl)]).map_err(|ds| {
+        let message = ds
+            .first()
+            .map(|d| d.message.clone())
+            .unwrap_or_else(|| "the generated code does not type-check".into());
+        Diagnostic::new(phase.code("splice_ill_typed"), message)
+            .at_path(&AstPath::root(name))
+            .hint(format!("generated code: {}", source(term, prog)))
+    })?;
+    cx.convert(&checked.defs[0])
+}
+
+fn lower_diagnostic(phase: Phase, e: LowerError) -> Diagnostic {
+    match e {
+        LowerError::Unsupported { what, def } => Diagnostic::new(
+            phase.code("unsupported"),
+            format!("`{what}` cannot be lowered (in `{def}`)"),
+        )
+        .at_path(&AstPath::root(def)),
+        LowerError::QuoteAtRuntime { def } => Diagnostic::new(
+            phase.code("quote_at_runtime"),
+            format!("`{def}` builds quoted code at runtime; quotes may only run inside a splice"),
+        )
+        .at_path(&AstPath::root(def)),
+        LowerError::Source(d) => d,
+        LowerError::Internal(m) => Diagnostic::new("internal", m),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alang_lower::lower;
+    use alang_types::check_expr;
+
+    #[test]
+    fn ill_typed_generated_code_is_reported_with_its_source() {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define("(def x : Int 1)").unwrap();
+        let cx = cb.eval_context().unwrap();
+        let checked = check_expr(cx.env(), &alang_syntax::parse_expr("x").unwrap()).unwrap();
+        let prog = lower(&cb, &cx.convert(&checked).unwrap()).unwrap();
+        let term = CodeTerm::Lit(Lit::Str("no".into()));
+        let d = recheck(&cx, Phase::Eval, "x", &term, &prog).unwrap_err();
+        assert_eq!(d.code, "eval.splice_ill_typed");
+        assert_eq!(d.path.as_deref(), Some("x"));
+        assert!(
+            d.hint
+                .as_deref()
+                .unwrap()
+                .contains("generated code: \"no\""),
+            "{d:?}"
+        );
+    }
+}

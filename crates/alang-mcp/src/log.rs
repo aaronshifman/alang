@@ -1,0 +1,41 @@
+//! The interaction log: one JSON line per tool call, next to the codebase file.
+
+use std::io::Write;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use crate::worker::Reply;
+
+/// The log's file name, in the codebase file's directory.
+pub const FILE: &str = "interactions.jsonl";
+
+/// Appends one JSON line per tool call to `<dir>/interactions.jsonl`. Logging failures are
+/// ignored (the agent's request must not fail because the log could not be written).
+pub fn record(dir: &Path, tool: &str, input: &Value, reply: &Reply, millis: u128) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let (result, errors) = match reply {
+        Ok(v) => (v.clone(), Vec::new()),
+        Err(ds) => (Value::Null, ds.iter().map(|d| d.code.clone()).collect()),
+    };
+    let line = json!({
+        "ts": ts as u64,
+        "tool": tool,
+        "input": input,
+        "result": result,
+        "errors": errors,
+        "duration_ms": millis as u64,
+    });
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(FILE))
+    else {
+        return;
+    };
+    let _ = writeln!(f, "{line}");
+}

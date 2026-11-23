@@ -1,0 +1,324 @@
+//! The tools, as pure functions from parameters to JSON. Each runs on the worker with the
+//! codebase in hand; `dispatch` maps a tool name and raw JSON input to one of them, and logs the
+//! call.
+
+use std::time::{Duration, Instant};
+
+use alang_interp::{Config, EvalOutcome, eval_with};
+use alang_store::{Item, Kind, LogEntry, MemberRef, Moved, TodoItem};
+use alang_syntax::{Diagnostic, parse_expr};
+use alang_types::{check_expr, type_text};
+use rmcp::schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::worker::{Reply, State};
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DefineParams {
+    /// One or more top-level forms (`(data …)` and `(def …)`), all new names. They may refer
+    /// to each other and to anything already defined. Use `update` to change an existing name.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct UpdateParams {
+    /// The current name of the data type or definition to replace.
+    pub name: String,
+    /// Exactly one form, `(data …)` or `(def …)`, that defines `name`. Dependents are re-checked
+    /// against it; those that no longer check, or whose type changes, go to the todo list.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct EvalParams {
+    /// An expression to type-check and run against the current definitions, e.g. `(length xs)`.
+    pub expr: String,
+    /// The most interpreter steps to run before failing with `eval.budget_exceeded`
+    /// (default 10000000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u64>,
+    /// The most wall-clock milliseconds to run before failing with `eval.timeout`
+    /// (default 5000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct TypeofParams {
+    /// An expression to type-check against the current definitions. It is not run.
+    pub expr: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct NameParams {
+    /// The data type or definition to look up: a current name (`length`), the display name of
+    /// an old or unnamed version (`length#1a2b3c4d`, a hash prefix), a full 64-digit hex hash
+    /// (member 0 of its group), or `HASH:N` for member N of a group.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct FindParams {
+    /// A type, e.g. `(-> (List a) Int)`. Returns the current definitions whose type can be
+    /// instantiated to it. Type variables in the pattern match any type the definition allows.
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct LsParams {
+    /// Only list names starting with this prefix. Omit it to list every current name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct HistoryParams {
+    /// A name, current or former. Returns every change to what that name pointed at, oldest
+    /// first.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct RenameParams {
+    /// The current name. A name starting with an uppercase letter is a data type; anything else
+    /// is a definition.
+    pub old: String,
+    /// The new name, of the same kind as `old` (capitalised for a data type, not for a
+    /// definition). Hashes don't change; sources that mention `old` are rewritten.
+    pub new: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct TodoParams {}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct BuildParams {
+    /// The current definition to compile as the program's entry point. Its type must be
+    /// `(-> Unit Unit)`.
+    pub main: String,
+    /// Where to write the executable. A relative path is resolved against the codebase file's
+    /// directory.
+    pub output: String,
+}
+
+fn one(d: Diagnostic) -> Vec<Diagnostic> {
+    vec![d]
+}
+
+/// A member as `HASH` (member 0) or `HASH:N`: the forms the lookup tools accept.
+fn member_ref(m: &MemberRef) -> String {
+    if m.idx == 0 {
+        m.hash.to_string()
+    } else {
+        format!("{}:{}", m.hash, m.idx)
+    }
+}
+
+fn item_json(i: &Item) -> Value {
+    json!({
+        "kind": i.kind.as_str(),
+        "name": i.name,
+        "hash": i.hash.to_string(),
+        "index": i.idx,
+        "type": i.type_text,
+    })
+}
+
+fn items_json(items: &[Item]) -> Value {
+    json!({ "items": items.iter().map(item_json).collect::<Vec<_>>() })
+}
+
+fn moved_json(m: &Moved) -> Value {
+    json!({
+        "kind": m.kind.as_str(),
+        "name": m.name,
+        "old": m.old.as_ref().map(member_ref),
+        "new": member_ref(&m.new),
+    })
+}
+
+fn todo_json(t: &TodoItem) -> Value {
+    json!({ "kind": t.kind.as_str(), "name": t.name, "reason": t.reason })
+}
+
+fn log_json(e: &LogEntry) -> Value {
+    json!({
+        "kind": e.kind.as_str(),
+        "name": e.name,
+        "old": e.old.as_ref().map(member_ref),
+        "new": e.new.as_ref().map(member_ref),
+        "cause": e.cause,
+    })
+}
+
+pub fn define(st: &mut State, p: DefineParams) -> Reply {
+    let d = st.cb.define(&p.source)?;
+    st.cache.clear();
+    Ok(items_json(&d.items))
+}
+
+pub fn update(st: &mut State, p: UpdateParams) -> Reply {
+    let u = st.cb.update(&p.name, &p.source)?;
+    st.cache.clear();
+    Ok(json!({
+        "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
+        "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
+    }))
+}
+
+pub fn eval(st: &mut State, p: EvalParams) -> Reply {
+    let mut config = Config::default();
+    if let Some(n) = p.max_steps {
+        config.max_steps = n;
+    }
+    if let Some(ms) = p.timeout_ms {
+        config.timeout = Duration::from_millis(ms);
+    }
+    let e = eval_with(&st.cb, &p.expr, &config, &mut st.cache, None)?;
+    let mut out = json!({ "type": e.type_text, "stdout": e.stdout });
+    match e.outcome {
+        EvalOutcome::Value(v) => out["value"] = json!(v),
+        EvalOutcome::Exited(n) => out["exit_code"] = json!(n),
+    }
+    Ok(out)
+}
+
+pub fn type_of(st: &mut State, p: TypeofParams) -> Reply {
+    let e = parse_expr(&p.expr).map_err(one)?;
+    let cx = st.cb.eval_context().map_err(one)?;
+    let checked = check_expr(cx.env(), &e)?;
+    Ok(json!({ "type": type_text(&checked.scheme.to_surface()) }))
+}
+
+pub fn view(st: &mut State, p: NameParams) -> Reply {
+    let v = st.cb.view(&p.name).map_err(one)?;
+    Ok(json!({ "item": item_json(&v.item), "source": v.source }))
+}
+
+pub fn dependents(st: &mut State, p: NameParams) -> Reply {
+    Ok(items_json(&st.cb.dependents(&p.name).map_err(one)?))
+}
+
+pub fn dependencies(st: &mut State, p: NameParams) -> Reply {
+    Ok(items_json(&st.cb.dependencies(&p.name).map_err(one)?))
+}
+
+pub fn find(st: &mut State, p: FindParams) -> Reply {
+    Ok(items_json(&st.cb.find(&p.pattern)?))
+}
+
+pub fn ls(st: &mut State, p: LsParams) -> Reply {
+    Ok(items_json(
+        &st.cb.ls(p.prefix.as_deref().unwrap_or("")).map_err(one)?,
+    ))
+}
+
+pub fn history(st: &mut State, p: HistoryParams) -> Reply {
+    let entries = st.cb.history(&p.name).map_err(one)?;
+    Ok(json!({ "entries": entries.iter().map(log_json).collect::<Vec<_>>() }))
+}
+
+pub fn rename(st: &mut State, p: RenameParams) -> Reply {
+    let kind = if p.old.starts_with(|c: char| c.is_ascii_uppercase()) {
+        Kind::Data
+    } else {
+        Kind::Term
+    };
+    st.cb.rename(kind, &p.old, &p.new)?;
+    st.cache.clear();
+    Ok(json!({}))
+}
+
+pub fn todo(st: &mut State, _p: TodoParams) -> Reply {
+    let items = st.cb.todo().map_err(one)?;
+    Ok(json!({ "items": items.iter().map(todo_json).collect::<Vec<_>>() }))
+}
+
+pub fn build(st: &mut State, p: BuildParams) -> Reply {
+    let out = st.dir.join(&p.output);
+    let out = std::path::absolute(&out).map_err(|e| {
+        one(Diagnostic::new(
+            "internal",
+            format!("cannot resolve `{}`: {e}", out.display()),
+        ))
+    })?;
+    let built = alang_llvm::build_with(&st.cb, &p.main, &out, &mut st.cache)?;
+    Ok(json!({ "binary": built.binary.to_string_lossy() }))
+}
+
+/// Every tool's name, in the order the server lists them.
+pub const TOOLS: &[&str] = &[
+    "define",
+    "update",
+    "eval",
+    "typeof",
+    "view",
+    "dependents",
+    "dependencies",
+    "find",
+    "ls",
+    "history",
+    "rename",
+    "todo",
+    "build",
+];
+
+fn run<P: DeserializeOwned>(
+    st: &mut State,
+    tool: &str,
+    input: &Value,
+    f: fn(&mut State, P) -> Reply,
+) -> Reply {
+    // A tool called with no arguments gets an empty object.
+    let input = match input {
+        Value::Null => json!({}),
+        v => v.clone(),
+    };
+    let p = serde_json::from_value(input).map_err(|e| {
+        one(Diagnostic::new(
+            "mcp.bad_params",
+            format!("bad parameters for `{tool}`: {e}"),
+        ))
+    })?;
+    f(st, p)
+}
+
+/// Runs the tool `tool` on `input`, and records the call in the interaction log.
+pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
+    let start = Instant::now();
+    let reply = match tool {
+        "define" => run(st, tool, &input, define),
+        "update" => run(st, tool, &input, update),
+        "eval" => run(st, tool, &input, eval),
+        "typeof" => run(st, tool, &input, type_of),
+        "view" => run(st, tool, &input, view),
+        "dependents" => run(st, tool, &input, dependents),
+        "dependencies" => run(st, tool, &input, dependencies),
+        "find" => run(st, tool, &input, find),
+        "ls" => run(st, tool, &input, ls),
+        "history" => run(st, tool, &input, history),
+        "rename" => run(st, tool, &input, rename),
+        "todo" => run(st, tool, &input, todo),
+        "build" => run(st, tool, &input, build),
+        _ => Err(one(Diagnostic::new(
+            "mcp.unknown_tool",
+            format!("there is no tool `{tool}`"),
+        )
+        .hint(format!("the tools are: {}", TOOLS.join(", "))))),
+    };
+    crate::log::record(&st.dir, tool, &input, &reply, start.elapsed().as_millis());
+    reply
+}

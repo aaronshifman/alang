@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! The alang codebase store: content-addressed definitions (spec §4).
 
 mod batch;

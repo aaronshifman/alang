@@ -68,13 +68,16 @@ CREATE TABLE IF NOT EXISTS members (
   hash BLOB NOT NULL, idx INTEGER NOT NULL, kind TEXT NOT NULL, display_name TEXT NOT NULL,
   source TEXT NOT NULL, first_order INTEGER NOT NULL, PRIMARY KEY (hash, idx));
 CREATE TABLE IF NOT EXISTS names (
-  kind TEXT NOT NULL, name TEXT NOT NULL, hash BLOB NOT NULL, idx INTEGER NOT NULL, PRIMARY KEY (kind, name));
+  kind TEXT NOT NULL, name TEXT NOT NULL, hash BLOB NOT NULL, idx INTEGER NOT NULL, source TEXT NOT NULL,
+  PRIMARY KEY (kind, name));
 CREATE TABLE IF NOT EXISTS name_log (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL,
   old_hash BLOB, old_idx INTEGER, new_hash BLOB, new_idx INTEGER, cause TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS deps (
   from_hash BLOB NOT NULL, from_idx INTEGER NOT NULL, to_hash BLOB NOT NULL, to_idx INTEGER NOT NULL,
   PRIMARY KEY (from_hash, from_idx, to_hash, to_idx));
+CREATE INDEX IF NOT EXISTS deps_to ON deps(to_hash, to_idx);
+CREATE INDEX IF NOT EXISTS names_target ON names(kind, hash, idx);
 CREATE TABLE IF NOT EXISTS todo (kind TEXT NOT NULL, name TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (kind, name));
 ";
 
@@ -95,7 +98,10 @@ fn opt_ref(h: Option<Vec<u8>>, i: Option<u32>) -> DbResult<Option<MemberRef>> {
             hash: hash_of(h)?,
             idx: i,
         })),
-        _ => Ok(None),
+        (None, None) => Ok(None),
+        _ => Err(internal(
+            "a log row has a hash without an index, or the reverse",
+        )),
     }
 }
 
@@ -167,15 +173,15 @@ pub(crate) fn set_name(
     conn: &Connection,
     kind: Kind,
     name: &str,
-    target: Option<MemberRef>,
+    target: Option<(MemberRef, &str)>,
     cause: &str,
 ) -> DbResult<()> {
     let old = get_name(conn, kind, name)?;
     match target {
         Some(t) => conn.execute(
-            "INSERT INTO names (kind, name, hash, idx) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(kind, name) DO UPDATE SET hash = excluded.hash, idx = excluded.idx",
-            params![kind.as_str(), name, &t.hash.0[..], t.idx],
+            "INSERT INTO names (kind, name, hash, idx, source) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(kind, name) DO UPDATE SET hash = excluded.hash, idx = excluded.idx, source = excluded.source",
+            params![kind.as_str(), name, &t.0.hash.0[..], t.0.idx, t.1],
         ),
         None => conn.execute(
             "DELETE FROM names WHERE kind = ?1 AND name = ?2",
@@ -190,12 +196,45 @@ pub(crate) fn set_name(
             name,
             old.map(|m| m.hash.0.to_vec()),
             old.map(|m| m.idx),
-            target.map(|m| m.hash.0.to_vec()),
-            target.map(|m| m.idx),
+            target.map(|(m, _)| m.hash.0.to_vec()),
+            target.map(|(m, _)| m.idx),
             cause
         ],
     )
     .map_err(internal)?;
+    Ok(())
+}
+
+/// The canonical source of the form bound under `name`.
+pub(crate) fn name_source(conn: &Connection, kind: Kind, name: &str) -> DbResult<Option<String>> {
+    conn.query_row(
+        "SELECT source FROM names WHERE kind = ?1 AND name = ?2",
+        params![kind.as_str(), name],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(internal)
+}
+
+/// Rewrites a binding's source without re-pointing it (no log row).
+pub(crate) fn set_name_source(
+    conn: &Connection,
+    kind: Kind,
+    name: &str,
+    source: &str,
+) -> DbResult<()> {
+    let n = conn
+        .execute(
+            "UPDATE names SET source = ?3 WHERE kind = ?1 AND name = ?2",
+            params![kind.as_str(), name, source],
+        )
+        .map_err(internal)?;
+    if n == 0 {
+        return Err(internal(format!(
+            "no {} named `{name}` to rewrite",
+            kind.as_str()
+        )));
+    }
     Ok(())
 }
 
@@ -273,15 +312,6 @@ pub(crate) fn member(conn: &Connection, m: MemberRef) -> DbResult<Option<MemberR
         })
     })
     .transpose()
-}
-
-pub(crate) fn set_source(conn: &Connection, m: MemberRef, source: &str) -> DbResult<()> {
-    conn.execute(
-        "UPDATE members SET source = ?3 WHERE hash = ?1 AND idx = ?2",
-        params![&m.hash.0[..], m.idx, source],
-    )
-    .map_err(internal)?;
-    Ok(())
 }
 
 pub(crate) fn insert_dep(conn: &Connection, from: MemberRef, to: MemberRef) -> DbResult<()> {
@@ -410,8 +440,8 @@ mod tests {
     fn names_are_set_moved_deleted_and_logged() {
         let c = conn();
         assert_eq!(get_name(&c, Kind::Term, "f").unwrap(), None);
-        set_name(&c, Kind::Term, "f", Some(m(1, 0)), "define").unwrap();
-        set_name(&c, Kind::Term, "f", Some(m(2, 1)), "update").unwrap();
+        set_name(&c, Kind::Term, "f", Some((m(1, 0), "(def f 1)")), "define").unwrap();
+        set_name(&c, Kind::Term, "f", Some((m(2, 1), "(def f 2)")), "update").unwrap();
         assert_eq!(get_name(&c, Kind::Term, "f").unwrap(), Some(m(2, 1)));
         assert_eq!(
             get_name(&c, Kind::Data, "f").unwrap(),
@@ -445,8 +475,6 @@ mod tests {
         };
         insert_member(&c, m(1, 0), &row).unwrap();
         assert_eq!(member(&c, m(1, 0)).unwrap(), Some(row));
-        set_source(&c, m(1, 0), "(def g 1)").unwrap();
-        assert_eq!(member(&c, m(1, 0)).unwrap().unwrap().source, "(def g 1)");
         insert_dep(&c, m(1, 0), m(2, 0)).unwrap();
         insert_dep(&c, m(1, 0), m(2, 0)).unwrap();
         assert_eq!(dependencies(&c, m(1, 0)).unwrap(), vec![m(2, 0)]);
@@ -459,9 +487,9 @@ mod tests {
         );
         clear_todo(&c, Kind::Term, "g").unwrap();
         assert!(todos(&c).unwrap().is_empty());
-        set_name(&c, Kind::Term, "a", Some(m(1, 0)), "define").unwrap();
-        set_name(&c, Kind::Term, "b", Some(m(1, 1)), "define").unwrap();
-        set_name(&c, Kind::Term, "z", Some(m(3, 0)), "define").unwrap();
+        set_name(&c, Kind::Term, "b", Some((m(1, 1), "(def b 1)")), "define").unwrap();
+        set_name(&c, Kind::Term, "a", Some((m(1, 0), "(def a 1)")), "define").unwrap();
+        set_name(&c, Kind::Term, "z", Some((m(3, 0), "(def z 1)")), "define").unwrap();
         let in_group: Vec<String> = names_pointing_to(&c, Kind::Term, &Hash([1; 32]))
             .unwrap()
             .into_iter()
@@ -469,5 +497,37 @@ mod tests {
             .collect();
         assert_eq!(in_group, ["a", "b"]);
         assert_eq!(names(&c, Kind::Term).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn aliases_keep_their_own_source() {
+        let c = conn();
+        set_name(&c, Kind::Term, "f", Some((m(1, 0), "(def f 1)")), "define").unwrap();
+        set_name(&c, Kind::Term, "g", Some((m(1, 0), "(def g 1)")), "define").unwrap();
+        assert_eq!(
+            name_source(&c, Kind::Term, "f").unwrap().as_deref(),
+            Some("(def f 1)")
+        );
+        assert_eq!(
+            name_source(&c, Kind::Term, "g").unwrap().as_deref(),
+            Some("(def g 1)")
+        );
+        set_name_source(&c, Kind::Term, "f", "(def k 1)").unwrap();
+        assert_eq!(
+            name_source(&c, Kind::Term, "f").unwrap().as_deref(),
+            Some("(def k 1)")
+        );
+        assert_eq!(
+            name_source(&c, Kind::Term, "g").unwrap().as_deref(),
+            Some("(def g 1)")
+        );
+        assert_eq!(get_name(&c, Kind::Term, "f").unwrap(), Some(m(1, 0)));
+        assert_eq!(
+            log(&c, "f").unwrap().len(),
+            1,
+            "no log row for a source rewrite"
+        );
+        assert!(set_name_source(&c, Kind::Term, "nope", "x").is_err());
+        assert_eq!(name_source(&c, Kind::Term, "nope").unwrap(), None);
     }
 }

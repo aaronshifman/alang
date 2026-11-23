@@ -205,3 +205,17 @@ fn constructor_less_data_types_are_distinguished_by_name() {
         data(&hash("(data (B a) (MkA a))"), "B")
     );
 }
+
+#[test]
+fn quantifier_order_does_not_affect_hashes() {
+    assert_eq!(
+        term(
+            &hash("(def k : (forall (a b) (-> a b a)) (fn (x y) x))"),
+            "k"
+        ),
+        term(
+            &hash("(def k : (forall (b a) (-> a b a)) (fn (x y) x))"),
+            "k"
+        )
+    );
+}

@@ -72,6 +72,11 @@ fn annotation_errors_have_codes_and_paths() {
             "type.unbound_type_var",
             "f/type/body/result",
         ),
+        (
+            "(forall (a z) (-> a a))",
+            "type.unused_type_var",
+            "f/type/var[1]",
+        ),
         ("(Ref Int Int)", "type.kind_mismatch", "f/type"),
         ("(Array Array)", "type.kind_mismatch", "f/type/arg[0]"),
     ];
@@ -97,4 +102,21 @@ fn suggest_respects_distance_and_length() {
     assert_eq!(suggest("lenght", ["length", "list"]), Some("length"));
     assert_eq!(suggest("x", ["y"]), None);
     assert_eq!(suggest("abc", ["xyz"]), None);
+}
+
+#[test]
+fn quantifiers_are_normalized_to_first_occurrence_order() {
+    assert_eq!(
+        text("(forall (b a) (-> a b a))"),
+        "(forall (a b) (-> a b a))"
+    );
+    let s = scheme("(forall (b a) (-> a b a))").unwrap();
+    assert_eq!(s.ty, Ty::fun(Ty::Gen(0), Ty::fun(Ty::Gen(1), Ty::Gen(0))));
+    assert_eq!(
+        s.vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let d = scheme("(forall (a z) (-> a a))").unwrap_err();
+    assert_eq!(d.hint.as_deref(), Some("remove it from the forall"));
+    assert!(d.message.contains("`z` is declared but never used"));
 }

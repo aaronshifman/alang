@@ -79,6 +79,8 @@ pub fn convert_type(
 /// First-order flags start false; inference sets them.
 pub fn annotation_scheme(env: &Env, t: &SType, path: &AstPath) -> Result<Scheme, Diagnostic> {
     let mut names: Vec<String> = Vec::new();
+    // Where each variable was declared (the `forall`'s path and its position in that list).
+    let mut decls: Vec<(AstPath, usize)> = Vec::new();
     let mut body = t;
     let mut body_path = path.clone();
     while let SType::Forall(vs, inner) = body {
@@ -91,20 +93,70 @@ pub fn annotation_scheme(env: &Env, t: &SType, path: &AstPath) -> Result<Scheme,
                 .at_path(&body_path.var(i)));
             }
             names.push(v.clone());
+            decls.push((body_path.clone(), i));
         }
         body = inner;
         body_path = body_path.body();
     }
     let lookup = |n: &str| names.iter().position(|m| m == n).map(|i| Ty::Gen(i as u32));
     let ty = convert_type(env, body, &lookup, &body_path)?;
+    // Normalize: the scheme's variables are exactly those used, in first-occurrence order, so
+    // quantifier order and spelling never affect a definition's identity.
+    let mut order: Vec<u32> = Vec::new();
+    first_occurrences(&ty, &mut order);
+    if let Some(unused) = (0..names.len()).find(|i| !order.contains(&(*i as u32))) {
+        let (p, i) = &decls[unused];
+        return Err(Diagnostic::new(
+            "type.unused_type_var",
+            format!(
+                "type variable `{}` is declared but never used",
+                names[unused]
+            ),
+        )
+        .at_path(&p.var(*i))
+        .hint("remove it from the forall"));
+    }
+    let mut renumber = vec![0u32; names.len()];
+    for (new, old) in order.iter().enumerate() {
+        renumber[*old as usize] = new as u32;
+    }
     Ok(Scheme {
-        vars: names
-            .into_iter()
-            .map(|name| SchemeVar {
-                name,
+        vars: order
+            .iter()
+            .map(|old| SchemeVar {
+                name: names[*old as usize].clone(),
                 first_order: false,
             })
             .collect(),
-        ty,
+        ty: renumber_gens(&ty, &renumber),
     })
+}
+
+/// `Gen` indices in order of first occurrence (same traversal as `Tvs::free_vars`).
+fn first_occurrences(t: &Ty, out: &mut Vec<u32>) {
+    match t {
+        Ty::Gen(i) => {
+            if !out.contains(i) {
+                out.push(*i);
+            }
+        }
+        Ty::Con(_, args) => args.iter().for_each(|a| first_occurrences(a, out)),
+        Ty::Fun(a, r) => {
+            first_occurrences(a, out);
+            first_occurrences(r, out);
+        }
+        Ty::Var(_) | Ty::Skolem(..) => {}
+    }
+}
+
+fn renumber_gens(t: &Ty, map: &[u32]) -> Ty {
+    match t {
+        Ty::Gen(i) => Ty::Gen(map[*i as usize]),
+        Ty::Con(n, args) => Ty::Con(
+            n.clone(),
+            args.iter().map(|a| renumber_gens(a, map)).collect(),
+        ),
+        Ty::Fun(a, r) => Ty::fun(renumber_gens(a, map), renumber_gens(r, map)),
+        Ty::Var(_) | Ty::Skolem(..) => t.clone(),
+    }
 }

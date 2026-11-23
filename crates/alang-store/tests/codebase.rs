@@ -536,3 +536,69 @@ fn renaming_rewrites_names_in_todo() {
     assert!(c.todo().unwrap().is_empty());
     assert_eq!(dependency_names(&c, "g"), ["k"]);
 }
+
+#[test]
+fn match_pattern_binders_capture_renamed_terms() {
+    let mut c = cb();
+    c.define(&format!(
+        "{LIST}\n(def one 1)\n(def m (fn (xs) (match xs ((Nil) one) ((Cons x _) (+ x one)))))"
+    ))
+    .unwrap();
+    assert_eq!(
+        code(c.rename(Kind::Term, "one", "x")),
+        "store.rename_capture"
+    );
+    assert!(c.view("one").is_ok());
+
+    let mut c = cb();
+    c.define("(def one 1)\n(def inc (fn (x) (+ x 1)))\n(def two (+ one 1))")
+        .unwrap();
+    c.rename(Kind::Term, "one", "x").unwrap();
+    assert_eq!(c.view("inc").unwrap().source, "(def inc (fn (x) (+ x 1)))");
+    assert_eq!(c.view("two").unwrap().source, "(def two (+ x 1))");
+}
+
+#[test]
+fn a_rename_refused_partway_changes_nothing() {
+    let mut c = cb();
+    // `a` is rewritten before `z` (name order), and `z` captures.
+    c.define("(def one 1)\n(def a (+ one 1))\n(def z (fn (x) (+ x one)))")
+        .unwrap();
+    let snapshot = |c: &Codebase| {
+        let items = c.ls("").unwrap();
+        let sources: Vec<String> = items
+            .iter()
+            .map(|i| c.view(&i.name).unwrap().source)
+            .collect();
+        let history: Vec<_> = ["one", "a", "z", "x"]
+            .iter()
+            .map(|n| c.history(n).unwrap())
+            .collect();
+        (items, sources, history, c.todo().unwrap())
+    };
+    let before = snapshot(&c);
+    assert_eq!(
+        code(c.rename(Kind::Term, "one", "x")),
+        "store.rename_capture"
+    );
+    assert_eq!(snapshot(&c), before);
+    assert_eq!(c.view("a").unwrap().source, "(def a (+ one 1))");
+}
+
+#[test]
+fn renaming_a_name_in_todo_moves_its_entry() {
+    let mut c = cb();
+    c.define("(def f 1)\n(def g (+ f 1))").unwrap();
+    c.update("f", "(def f \"s\")").unwrap();
+    let reason = c.todo().unwrap()[0].reason.clone();
+    c.rename(Kind::Term, "g", "h").unwrap();
+    let todo = c.todo().unwrap();
+    assert_eq!(todo.len(), 1);
+    assert_eq!(
+        (todo[0].name.as_str(), todo[0].reason.as_str()),
+        ("h", reason.as_str())
+    );
+    assert_eq!(c.view("h").unwrap().source, "(def h (+ f 1))");
+    c.update("h", "(def h (string-append f \"!\"))").unwrap();
+    assert!(c.todo().unwrap().is_empty());
+}

@@ -47,13 +47,13 @@ fn emits_functions_calls_joins_and_tables() {
     ))
     .unwrap();
     for needle in [
-        "define internal fastcc i64 @f",
-        "tail call fastcc i64 @f",
+        "define internal tailcc i64 @f",
+        "tail call tailcc i64 @f",
         "phi i64",
         "call i64 @rt_ctor_tag(",
         "call i64 @rt_p_add(",
         "call i64 @rt_str_lit(",
-        "define internal fastcc i64 @global0()",
+        "define internal tailcc i64 @global0()",
         "@alang_ctor_names = constant [2 x ptr]",
         "@alang_global_count = constant i64 1",
         "define i64 @alang_entry()",
@@ -68,7 +68,7 @@ fn closures_go_through_the_function_pointer() {
     let ll = emit(&program("", "((fn (x) (fn (y) x)) 1 2)")).unwrap();
     assert!(ll.contains("call ptr @rt_closure_fn("));
     assert!(ll.contains("call i64 @rt_alloc_closure("));
-    assert!(ll.contains("tail call fastcc i64 %"));
+    assert!(ll.contains("tail call tailcc i64 %"));
 }
 
 /// When clang is available, every emitted module must at least compile to an object file.

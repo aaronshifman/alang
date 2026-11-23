@@ -1,4 +1,4 @@
-//! Low IR → one textual LLVM IR module. Every function is `fastcc i64` over `i64` words; block
+//! Low IR → one textual LLVM IR module. Every function is `tailcc i64` over `i64` words; block
 //! parameters become phis; primitives, reference counting and allocation are runtime calls
 //! (runtime.c). See the Plan 6 design for the ABI.
 
@@ -103,7 +103,7 @@ impl Emitter {
         }
         let _ = writeln!(
             self.out,
-            "define internal fastcc i64 @f{id}({}) {{",
+            "define internal tailcc i64 @f{id}({}) {{",
             Self::args(&f.params)
         );
         let mut incoming: HashMap<BlockId, Vec<(usize, &[Var])>> = HashMap::new();
@@ -203,7 +203,7 @@ impl Emitter {
                 );
             }
             Op::Call { fun, args } => {
-                let _ = writeln!(o, "  %v{v} = call fastcc i64 @f{fun}({})", Self::args(args));
+                let _ = writeln!(o, "  %v{v} = call tailcc i64 @f{fun}({})", Self::args(args));
             }
             Op::CallClosure { clo, arg } => {
                 let fp = self.t();
@@ -213,7 +213,7 @@ impl Emitter {
                 );
                 let _ = writeln!(
                     o,
-                    "  %v{v} = call fastcc i64 {fp}(i64 %v{clo}, i64 %v{arg})"
+                    "  %v{v} = call tailcc i64 {fp}(i64 %v{clo}, i64 %v{arg})"
                 );
             }
             Op::MakeClosure { fun, captured } => {
@@ -233,7 +233,7 @@ impl Emitter {
                 }
             }
             Op::Global(g) => {
-                let _ = writeln!(o, "  %v{v} = call fastcc i64 @global{g}()");
+                let _ = writeln!(o, "  %v{v} = call tailcc i64 @global{g}()");
             }
             Op::Prim { prim, args } => {
                 let a = Self::args(args);
@@ -259,7 +259,7 @@ impl Emitter {
                 let r = self.t();
                 let _ = writeln!(
                     self.out,
-                    "  {r} = tail call fastcc i64 @f{fun}({})\n  ret i64 {r}",
+                    "  {r} = tail call tailcc i64 @f{fun}({})\n  ret i64 {r}",
                     Self::args(args)
                 );
             }
@@ -271,7 +271,7 @@ impl Emitter {
                 );
                 let _ = writeln!(
                     self.out,
-                    "  {r} = tail call fastcc i64 {fp}(i64 %v{clo}, i64 %v{arg})\n  ret i64 {r}"
+                    "  {r} = tail call tailcc i64 {fp}(i64 %v{clo}, i64 %v{arg})\n  ret i64 {r}"
                 );
             }
             Term::SwitchTag {
@@ -332,11 +332,11 @@ impl Emitter {
             self.out,
             "@g{i} = internal global i64 0\n@gs{i} = internal global i8 0\n\
              @gn{i} = private unnamed_addr constant [{n} x i8] c\"{name}\\00\"\n\
-             define internal fastcc i64 @global{i}() {{\n\
+             define internal tailcc i64 @global{i}() {{\n\
              entry:\n  %s = load i8, ptr @gs{i}\n  switch i8 %s, label %init [ i8 2, label %done i8 1, label %cyc ]\n\
              done:\n  %v = load i64, ptr @g{i}\n  call void @rt_inc(i64 %v)\n  ret i64 %v\n\
              cyc:\n  call void @rt_fault_cyclic(i32 {init}, ptr @gn{i})\n  unreachable\n\
-             init:\n  store i8 1, ptr @gs{i}\n  %r = call fastcc i64 @f{init}()\n  store i64 %r, ptr @g{i}\n\
+             init:\n  store i8 1, ptr @gs{i}\n  %r = call tailcc i64 @f{init}()\n  store i64 %r, ptr @g{i}\n\
              \x20 store i8 2, ptr @gs{i}\n  call void @rt_inc(i64 %r)\n  ret i64 %r\n}}\n",
             n = g.name.len() + 1,
             name = c_string(g.name.as_bytes()),
@@ -417,7 +417,7 @@ impl Emitter {
         m.push_str(&std::mem::take(&mut self.out));
         let _ = writeln!(
             m,
-            "define i64 @alang_entry() {{\n  %r = call fastcc i64 @f{}()\n  ret i64 %r\n}}\n",
+            "define i64 @alang_entry() {{\n  %r = call tailcc i64 @f{}()\n  ret i64 %r\n}}\n",
             p.entry
         );
         m.push_str(DECLS);

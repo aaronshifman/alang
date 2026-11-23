@@ -114,3 +114,20 @@ fn main_must_be_unit_to_unit() {
         "{ds:?}"
     );
 }
+
+/// 100M rounds of mutual recursion: `ping` (10 parameters) tail-calls the closure `k`, whose
+/// target is only known at run time (`rt_closure_fn` is opaque to LLVM), and `pong` (1 parameter)
+/// tail-calls `ping`. Neither can be folded into a loop, so without real tail calls this overflows
+/// even the 1 GiB stack (at least two 16-byte frames per round: 3.2 GB).
+#[test]
+fn deep_mutual_tail_calls_through_closures() {
+    if !have_clang() {
+        return;
+    }
+    let src = "(def ping (fn (n k a b c d e f g h) (if (<= n 0) (+ a h) (k n))))\n\
+               (def pong (fn (n) (ping (- n 1) pong 1 2 3 4 5 6 7 8)))\n\
+               (def main (fn () (if (< (pong 100000000) 10) (println \"ok\") (println \"bad\"))))";
+    let t = std::time::Instant::now();
+    assert_eq!(run(src, &[]), ("ok\n".into(), String::new(), 0));
+    eprintln!("deep_mutual_tail_calls_through_closures: {:?}", t.elapsed());
+}

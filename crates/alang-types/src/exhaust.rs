@@ -4,7 +4,7 @@ use alang_syntax::{AstPath, Diagnostic, Lit, Pattern};
 
 use crate::core::CPat;
 use crate::env::Env;
-use crate::ty::{Ty, subst_gen};
+use crate::ty::{TvId, Ty, subst_gen};
 
 /// A pattern reduced to what matters for coverage.
 #[derive(Debug, Clone)]
@@ -82,24 +82,57 @@ fn wit_pattern(w: &Wit) -> Pattern {
     }
 }
 
-/// Field types of constructor `index` of the data type `ty`.
-fn ctor_fields(env: &Env, ty: &Ty, index: usize) -> Vec<Ty> {
-    debug_assert!(
-        matches!(ty, Ty::Con(..)),
-        "constructor pattern on a non-data type"
-    );
-    match ty {
-        Ty::Con(n, args) => env
-            .data(n)
-            .map(|d| {
-                d.ctors[index]
-                    .fields
-                    .iter()
-                    .map(|f| subst_gen(f, args))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => vec![],
+/// A column type the analysis knows nothing about (an unmatched existential): never complete.
+fn unknown() -> Ty {
+    Ty::Var(TvId(u32::MAX))
+}
+
+/// Field types of constructor `index` for a column of type `ty`, or `None` if that constructor
+/// cannot produce a value of `ty` (a GADT constructor whose result type does not match).
+/// Variables and skolems in `ty` match anything. Precondition: `ty` is zonked.
+fn ctor_fields(env: &Env, ty: &Ty, index: usize) -> Option<Vec<Ty>> {
+    let Ty::Con(n, args) = ty else {
+        return None;
+    };
+    let ci = env.data(n)?.ctors.get(index)?;
+    let mut sub: Vec<Option<Ty>> = vec![None; ci.scheme.vars.len()];
+    for (p, t) in ci.result.iter().zip(args) {
+        if !match_ty(p, t, &mut sub) {
+            return None;
+        }
+    }
+    let inst: Vec<Ty> = sub.into_iter().map(|s| s.unwrap_or_else(unknown)).collect();
+    Some(ci.fields.iter().map(|f| subst_gen(f, &inst)).collect())
+}
+
+/// Matches a constructor's result argument `p` (over `Gen`) against a column type argument `t`.
+fn match_ty(p: &Ty, t: &Ty, sub: &mut [Option<Ty>]) -> bool {
+    match (p, t) {
+        (Ty::Gen(i), _) => match &sub[*i as usize] {
+            Some(bound) => compatible(bound, t),
+            None => {
+                sub[*i as usize] = Some(t.clone());
+                true
+            }
+        },
+        (_, Ty::Var(_) | Ty::Skolem(..)) => true,
+        (Ty::Con(n, ps), Ty::Con(m, ts)) => {
+            n == m && ps.len() == ts.len() && ps.iter().zip(ts).all(|(p, t)| match_ty(p, t, sub))
+        }
+        (Ty::Fun(a, r), Ty::Fun(b, s)) => match_ty(a, b, sub) && match_ty(r, s, sub),
+        _ => false,
+    }
+}
+
+/// Whether two column types could be equal, treating variables and skolems as unknown.
+fn compatible(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Var(_) | Ty::Skolem(..), _) | (_, Ty::Var(_) | Ty::Skolem(..)) => true,
+        (Ty::Con(n, xs), Ty::Con(m, ys)) => {
+            n == m && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| compatible(x, y))
+        }
+        (Ty::Fun(a1, r1), Ty::Fun(a2, r2)) => compatible(a1, a2) && compatible(r1, r2),
+        _ => false,
     }
 }
 
@@ -118,16 +151,14 @@ fn all_heads(env: &Env, ty: &Ty) -> Option<Vec<Head>> {
     match ty {
         Ty::Con(n, _) => {
             if let Some(d) = env.data(n) {
-                if d.ctors.is_empty() {
-                    return None;
-                }
-                return Some(
-                    d.ctors
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| Head::Ctor(i, c.fields.len()))
-                        .collect(),
-                );
+                let heads: Vec<Head> = d
+                    .ctors
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| ctor_fields(env, ty, *i).is_some())
+                    .map(|(i, c)| Head::Ctor(i, c.fields.len()))
+                    .collect();
+                return (!heads.is_empty()).then_some(heads);
             }
             match n.as_str() {
                 "Bool" => Some(vec![
@@ -187,7 +218,9 @@ fn default_rows(rows: &[Row]) -> Vec<Row> {
 /// Column types after specializing the first column by `h`.
 fn specialized_tys(env: &Env, tys: &[Ty], h: &Head) -> Vec<Ty> {
     let mut out = match h {
-        Head::Ctor(i, _) => ctor_fields(env, &tys[0], *i),
+        Head::Ctor(i, arity) => {
+            ctor_fields(env, &tys[0], *i).unwrap_or_else(|| vec![unknown(); *arity])
+        }
         Head::Lit(_) => vec![],
     };
     out.extend_from_slice(&tys[1..]);

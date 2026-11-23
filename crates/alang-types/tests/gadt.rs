@@ -13,7 +13,9 @@ const EVAL: &str = "(def eval : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((
 const SHOWABLE: &str =
     "(data Showable (MkShowable : (forall (a) (-> a (-> a String) Showable))))\n";
 
-fn run(src: &str) -> Result<Vec<(String, String)>, Vec<(String, String)>> {
+type Pairs = Vec<(String, String)>;
+
+fn run(src: &str) -> Result<Pairs, Pairs> {
     match check_program(&Env::new(), &parse_program(src).unwrap()) {
         Ok(c) => Ok(c
             .defs
@@ -121,5 +123,83 @@ fn equations_from_one_definition_do_not_leak_into_the_next() {
             ("id-expr", "(forall (t) (-> (Expr t) (Expr t)))"),
             ("use", "(Expr Bool)"),
         ]))
+    );
+}
+
+#[test]
+fn impossible_constructors_are_not_required() {
+    assert_eq!(
+        run(&format!(
+            "{EXPR}{EVAL}(def ei : (-> (Expr Int) Int) (fn (e) (match e ((Lit n) n) \
+             ((Add x y) (+ (ei x) (ei y))) ((If c a b) (if (eval c) (ei a) (ei b))))))"
+        )),
+        Ok(pairs(&[
+            ("eval", "(forall (t) (-> (Expr t) t))"),
+            ("ei", "(-> (Expr Int) Int)")
+        ]))
+    );
+}
+
+#[test]
+fn possible_constructors_are_still_required() {
+    let src = format!(
+        "{EXPR}(def ei : (-> (Expr Int) Int) (fn (e) (match e ((Add x y) 0) ((If c a b) 0))))"
+    );
+    assert_eq!(
+        run(&src),
+        Err(pairs(&[("type.non_exhaustive", "ei/body/fn-body")]))
+    );
+    let ds = check_program(&Env::new(), &parse_program(&src).unwrap()).unwrap_err();
+    assert!(ds[0].message.contains("(Lit _)"), "{}", ds[0].message);
+    let src = format!(
+        "{EXPR}(def ev : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((Add _ _) 0) ((If _ a _) (ev a)))))"
+    );
+    let ds = check_program(&Env::new(), &parse_program(&src).unwrap()).unwrap_err();
+    assert_eq!(ds[0].code, "type.non_exhaustive");
+    assert!(ds[0].message.contains("(BoolE _)"), "{}", ds[0].message);
+}
+
+#[test]
+fn a_catch_all_after_every_possible_constructor_is_redundant() {
+    assert_eq!(
+        run(&format!(
+            "{EXPR}(def ei : (-> (Expr Int) Int) (fn (e) (match e ((Lit n) n) ((Add _ _) 0) ((If _ _ _) 0) (_ 1))))"
+        )),
+        Err(pairs(&[("type.redundant_arm", "ei/body/fn-body/arm[3]")]))
+    );
+}
+
+#[test]
+fn writing_an_impossible_constructor_is_a_type_error() {
+    assert_eq!(
+        run(&format!(
+            "{EXPR}(def ei : (-> (Expr Int) Int) (fn (e) (match e ((BoolE b) 0) (_ 1))))"
+        )),
+        Err(pairs(&[("type.mismatch", "ei/body/fn-body/arm[0]/pat")]))
+    );
+}
+
+#[test]
+fn existentials_can_be_used_inside_their_arm() {
+    // Lives in Task 4: before it, exhaustiveness cannot compute an existential constructor's fields.
+    assert_eq!(
+        run(&format!(
+            "{SHOWABLE}(def describe (fn (s) (match s ((MkShowable x f) (f x)))))\n\
+             (def things (MkShowable 42 (fn (n) (show n))))"
+        )),
+        Ok(pairs(&[
+            ("describe", "(-> Showable String)"),
+            ("things", "Showable")
+        ]))
+    );
+}
+
+#[test]
+fn existential_columns_are_never_complete() {
+    assert_eq!(
+        run(&format!(
+            "{SHOWABLE}(def k (fn (s) (match s ((MkShowable _ _) 1))))"
+        )),
+        Ok(pairs(&[("k", "(-> Showable Int)")]))
     );
 }

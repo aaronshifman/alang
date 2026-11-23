@@ -1,0 +1,292 @@
+//! The `alang` command.
+//!
+//! ```text
+//! alang serve  --codebase <file>
+//! alang define --codebase <file> <source-file>
+//! alang eval   --codebase <file> '<expr>'
+//! alang build  --codebase <file> --main <name> -o <out>
+//! ```
+//!
+//! Diagnostics go to stderr as one JSON object per line. Exit status: 0 on success, 1 on
+//! diagnostics, 2 on a usage error, 101 on an `eval.*` fault, and `n` (or 255 when `n` is
+//! outside 0–255) when the evaluated program calls `exit n`.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use alang_interp::{Config, EvalOutcome, ProcessIo, eval_with};
+use alang_mcp::{Reply, Worker};
+use alang_store::Kind;
+use alang_syntax::Diagnostic;
+use serde_json::json;
+
+const USAGE: &str = "usage:
+  alang serve  --codebase <file>
+  alang define --codebase <file> <source-file>
+  alang eval   --codebase <file> '<expr>'
+  alang build  --codebase <file> --main <name> -o <out>";
+
+/// The exit status for diagnostics that are not faults.
+const ERROR: u8 = 1;
+/// The exit status for a usage error.
+const USAGE_ERROR: u8 = 2;
+/// The exit status for a runtime fault (`eval.*`).
+const FAULT: u8 = 101;
+
+#[derive(Debug, Default)]
+struct Args {
+    codebase: Option<PathBuf>,
+    main: Option<String>,
+    out: Option<PathBuf>,
+    positional: Vec<String>,
+}
+
+fn usage(msg: &str) -> ExitCode {
+    eprintln!("alang: {msg}");
+    eprintln!("{USAGE}");
+    ExitCode::from(USAGE_ERROR)
+}
+
+/// Parses the arguments after the subcommand. Flags may come in any order; `--` ends them.
+fn parse(rest: &[String]) -> Result<Args, String> {
+    let mut a = Args::default();
+    let mut it = rest.iter();
+    let mut flags = true;
+    while let Some(arg) = it.next() {
+        let mut value = |flag: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("`{flag}` needs a value"))
+        };
+        match arg.as_str() {
+            "--" if flags => flags = false,
+            "--codebase" if flags => a.codebase = Some(value(arg)?.into()),
+            "--main" if flags => a.main = Some(value(arg)?),
+            "-o" if flags => a.out = Some(value(arg)?.into()),
+            s if flags && s.starts_with("--") => return Err(format!("unknown flag `{s}`")),
+            _ => a.positional.push(arg.clone()),
+        }
+    }
+    Ok(a)
+}
+
+fn print_diagnostics(ds: &[Diagnostic]) {
+    let mut err = std::io::stderr().lock();
+    for d in ds {
+        let line = serde_json::to_string(d).unwrap_or_else(|_| {
+            json!({ "code": "internal", "message": "cannot serialise a diagnostic" }).to_string()
+        });
+        let _ = writeln!(err, "{line}");
+    }
+}
+
+/// Prints `ds` and returns the status for them: 101 if any is a fault, else 1.
+fn fail(ds: &[Diagnostic]) -> ExitCode {
+    print_diagnostics(ds);
+    if ds.iter().any(|d| d.code.starts_with("eval.")) {
+        ExitCode::from(FAULT)
+    } else {
+        ExitCode::from(ERROR)
+    }
+}
+
+fn open(codebase: PathBuf) -> Result<Worker, ExitCode> {
+    Worker::open(codebase).map_err(|d| fail(&[d]))
+}
+
+fn absolute(p: &std::path::Path) -> Result<PathBuf, ExitCode> {
+    std::path::absolute(p).map_err(|e| {
+        fail(&[Diagnostic::new(
+            "internal",
+            format!("cannot resolve `{}`: {e}", p.display()),
+        )])
+    })
+}
+
+/// The status for `exit n`.
+fn exit_status(n: i64) -> u8 {
+    u8::try_from(n).unwrap_or(255)
+}
+
+fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
+    let source = std::fs::read_to_string(file).map_err(|e| {
+        fail(&[Diagnostic::new(
+            "cli.read",
+            format!("cannot read `{file}`: {e}"),
+        )])
+    })?;
+    let w = open(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let d = st.cb.define(&source)?;
+        st.cache.clear();
+        let lines: Vec<String> = d
+            .items
+            .iter()
+            .map(|i| match i.kind {
+                Kind::Data => i.type_text.clone(),
+                Kind::Term => format!("{} : {}", i.name, i.type_text),
+            })
+            .collect();
+        Ok(json!(lines))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    for line in v.as_array().into_iter().flatten() {
+        println!("{}", line.as_str().unwrap_or_default());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
+    let w = open(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let mut io = ProcessIo { args: Vec::new() };
+        let e = eval_with(
+            &st.cb,
+            &expr,
+            &Config::default(),
+            &mut st.cache,
+            Some(&mut io),
+        )?;
+        let mut out = json!({ "type": e.type_text, "splice_stdout": e.stdout });
+        match e.outcome {
+            EvalOutcome::Value(v) => out["value"] = json!(v),
+            EvalOutcome::Exited(n) => out["exit_code"] = json!(n),
+        }
+        Ok(out)
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    // What splices printed while expanding (the program's own output has already gone to
+    // stdout).
+    if let Some(s) = v["splice_stdout"].as_str() {
+        print!("{s}");
+    }
+    if let Some(n) = v["exit_code"].as_i64() {
+        let _ = std::io::stdout().flush();
+        return Ok(ExitCode::from(exit_status(n)));
+    }
+    println!(
+        "{} : {}",
+        v["value"].as_str().unwrap_or_default(),
+        v["type"].as_str().unwrap_or_default()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn build(codebase: PathBuf, main: String, out: PathBuf) -> Result<ExitCode, ExitCode> {
+    let out = absolute(&out)?;
+    let w = open(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let built = alang_llvm::build_with(&st.cb, &main, &out, &mut st.cache)?;
+        Ok(json!(built.binary.to_string_lossy()))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    println!("{}", v.as_str().unwrap_or_default());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn serve(codebase: PathBuf) -> Result<ExitCode, ExitCode> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            fail(&[Diagnostic::new(
+                "internal",
+                format!("cannot start the runtime: {e}"),
+            )])
+        })?;
+    rt.block_on(alang_mcp::serve(codebase)).map_err(|e| {
+        fail(&[Diagnostic::new(
+            "internal",
+            format!("the server stopped: {e}"),
+        )])
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
+    let Some((cmd, rest)) = argv.split_first() else {
+        return Err(usage("missing a command"));
+    };
+    let a = parse(rest).map_err(|m| usage(&m))?;
+    let Some(codebase) = a.codebase.clone() else {
+        return Err(usage("missing `--codebase <file>`"));
+    };
+    let no_extra = |a: &Args, n: usize| {
+        if a.positional.len() == n {
+            Ok(())
+        } else {
+            Err(usage(&format!(
+                "`{cmd}` takes {n} argument(s), got {}",
+                a.positional.len()
+            )))
+        }
+    };
+    let only_codebase = |a: &Args| {
+        if a.main.is_some() || a.out.is_some() {
+            Err(usage(&format!("`{cmd}` takes no `--main` or `-o`")))
+        } else {
+            Ok(())
+        }
+    };
+    match cmd.as_str() {
+        "serve" => {
+            no_extra(&a, 0)?;
+            only_codebase(&a)?;
+            serve(codebase)
+        }
+        "define" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            define(codebase, &a.positional[0])
+        }
+        "eval" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            eval(codebase, a.positional[0].clone())
+        }
+        "build" => {
+            no_extra(&a, 0)?;
+            let Some(main) = a.main else {
+                return Err(usage("`build` needs `--main <name>`"));
+            };
+            let Some(out) = a.out else {
+                return Err(usage("`build` needs `-o <out>`"));
+            };
+            build(codebase, main, out)
+        }
+        other => Err(usage(&format!("unknown command `{other}`"))),
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    run(&argv).unwrap_or_else(|code| code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_statuses_saturate() {
+        assert_eq!(exit_status(0), 0);
+        assert_eq!(exit_status(7), 7);
+        assert_eq!(exit_status(255), 255);
+        assert_eq!(exit_status(256), 255);
+        assert_eq!(exit_status(-1), 255);
+    }
+
+    #[test]
+    fn flags_in_any_order() {
+        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = parse(&s(&["-o", "out", "--main", "main", "--codebase", "c.db"])).unwrap();
+        assert_eq!(a.codebase, Some(PathBuf::from("c.db")));
+        assert_eq!(a.main.as_deref(), Some("main"));
+        assert_eq!(a.out, Some(PathBuf::from("out")));
+        assert!(parse(&s(&["--bogus"])).is_err());
+        assert!(parse(&s(&["--codebase"])).is_err());
+        let a = parse(&s(&["--codebase", "c", "--", "--x"])).unwrap();
+        assert_eq!(a.positional, vec!["--x".to_string()]);
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "alang-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "alang"
+path = "src/main.rs"
+
+[dependencies]
+alang-interp = { path = "../alang-interp" }
+alang-llvm = { path = "../alang-llvm" }
+alang-mcp = { path = "../alang-mcp" }
+alang-store = { path = "../alang-store" }
+alang-syntax = { path = "../alang-syntax" }
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+alang-llvm = { path = "../alang-llvm" }
+serde_json = { workspace = true }

@@ -15,6 +15,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "alang-cli"
+version = "0.1.0"
+dependencies = [
+ "alang-interp",
+ "alang-llvm",
+ "alang-mcp",
+ "alang-store",
+ "alang-syntax",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "alang-interp"
 version = "0.1.0"
 dependencies = [

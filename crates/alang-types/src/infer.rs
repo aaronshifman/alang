@@ -10,6 +10,7 @@ use crate::env::Env;
 use crate::errors::{ctor_arity, duplicate_binding, unify_error, unknown_name};
 use crate::print::{Namer, type_text};
 use crate::ty::{Scheme, TvId, Tvs, Ty, subst_gen};
+use crate::unify::UnifyError;
 
 /// The binding a quantified type variable belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -664,9 +665,25 @@ impl<'e> Checker<'e> {
                     info.result.iter().map(|r| subst_gen(r, &inst)).collect(),
                 );
                 if refines {
-                    self.tvs
-                        .unify_refining(self.env, expected, &result_ty, level)
-                        .map_err(|e| unify_error(&self.tvs, expected, &result_ty, e, path))?;
+                    // Refinement happens only through the constructor's own type arguments. A
+                    // refining pattern on a value of unknown (skolem) type, or of another type,
+                    // would be a type-case, so it is an ordinary mismatch. An unbound variable is
+                    // refined as a whole, which hits the floor (`gadt_needs_annotation`).
+                    let r = match self.tvs.resolve(expected) {
+                        Ty::Con(n, _) if n == info.type_name => {
+                            // Same head: unification proceeds pairwise over the arguments.
+                            self.tvs
+                                .unify_refining(self.env, expected, &result_ty, level)
+                        }
+                        Ty::Var(_) => self
+                            .tvs
+                            .unify_refining(self.env, expected, &result_ty, level),
+                        other => Err(UnifyError::Mismatch(
+                            self.tvs.zonk(&other),
+                            self.tvs.zonk(&result_ty),
+                        )),
+                    };
+                    r.map_err(|e| unify_error(&self.tvs, expected, &result_ty, e, path))?;
                 } else {
                     self.unify_at(expected, &result_ty, path)?;
                 }

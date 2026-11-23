@@ -332,3 +332,49 @@ fn gadt_needs_annotation_hint_mentions_the() {
     let hint = ds[0].hint.clone().unwrap_or_default();
     assert!(hint.contains("(the TYPE (match ...))"), "{hint}");
 }
+
+const G: &str = "(data (G t) (GZ : (G Int)) (GO : (G Bool)))\n";
+
+#[test]
+fn refining_patterns_cannot_type_case_on_an_unknown_type() {
+    assert_eq!(
+        run(&format!(
+            "{G}(data (Opt a) (None) (Some a))\n\
+             (def coerce : (forall (a) (-> a (G Int) a)) (fn (x d) (match x ((GZ) d) (_ x))))\n\
+             (def oops : (Opt Int) (coerce (None) (GZ)))"
+        )),
+        Err(pairs(&[(
+            "type.mismatch",
+            "coerce/body/fn-body/arm[0]/pat"
+        )]))
+    );
+}
+
+#[test]
+fn nested_refining_patterns_cannot_refine_an_arm_skolem() {
+    assert_eq!(
+        run(&format!(
+            "{LIST}{G}(data (T t) (TL : (forall (a) (-> a (T (List a))))))\n\
+             (def f : (forall (t) (-> (T t) t)) (fn (e) (match e ((TL (GZ)) (Cons (GZ) (Nil))) \
+             ((TL x) (Cons x (Nil))))))"
+        )),
+        Err(pairs(&[(
+            "type.mismatch",
+            "f/body/fn-body/arm[0]/pat/field[0]"
+        )]))
+    );
+}
+
+#[test]
+fn refining_patterns_cannot_refine_an_existential() {
+    assert_eq!(
+        run(&format!(
+            "{G}(data Any (MkAny : (forall (a) (-> a Any))))\n\
+             (def h : (-> Any Int) (fn (v) (match v ((MkAny (GZ)) 1) (_ 0))))"
+        )),
+        Err(pairs(&[(
+            "type.mismatch",
+            "h/body/fn-body/arm[0]/pat/field[0]"
+        )]))
+    );
+}

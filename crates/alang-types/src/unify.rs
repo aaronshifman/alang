@@ -48,6 +48,13 @@ impl Tvs {
             (Ty::Var(x), _) => self.bind(info, *x, &b),
             (_, Ty::Var(y)) => self.bind(info, *y, &a),
             (Ty::Skolem(i, _), Ty::Skolem(j, _)) if i == j => Ok(()),
+            // Bind the deeper skolem, so that a pattern's skolems point at annotation skolems
+            // (and first-order requirements on the latter reach them through `bind_skolem`).
+            (Ty::Skolem(i, _), Ty::Skolem(j, _))
+                if self.refining && self.skolem_level(*i) < self.skolem_level(*j) =>
+            {
+                self.bind_skolem(info, *j, &a)
+            }
             (Ty::Skolem(i, _), _) if self.refining => self.bind_skolem(info, *i, &b),
             (_, Ty::Skolem(j, _)) if self.refining => self.bind_skolem(info, *j, &a),
             (Ty::Con(n, xs), Ty::Con(m, ys)) if n == m && xs.len() == ys.len() => {
@@ -100,13 +107,14 @@ impl Tvs {
         if self.skolem_occurs(id, t) {
             return Err(UnifyError::SkolemOccurs(self.zonk(t)));
         }
-        if self.skolems[id as usize].first_order
-            && let Some(bad) = self.first_order_violation(info, t)
-        {
-            return Err(UnifyError::NotFirstOrder(bad));
-        }
+        // A first-order skolem stands for a type its callers must make first-order, so in force
+        // of the equation that is a fact about `t`: skolems in it (even a pattern's) are
+        // first-order too. Only functions and non-first-order constructors contradict it.
         if self.skolems[id as usize].first_order {
-            self.flag_first_order(t);
+            if let Some(bad) = self.structural_violation(info, t) {
+                return Err(UnifyError::NotFirstOrder(bad));
+            }
+            self.force_first_order(t);
         }
         self.skolems[id as usize].binding = Some(t.clone());
         self.eq_log.push(id);
@@ -209,7 +217,8 @@ impl Tvs {
         match self.resolve(t) {
             Ty::Var(_) => None,
             Ty::Skolem(id, n) => {
-                (!self.skolems[id as usize].flaggable).then_some(Ty::Skolem(id, n))
+                let slot = &self.skolems[id as usize];
+                (!slot.flaggable && !slot.first_order).then_some(Ty::Skolem(id, n))
             }
             Ty::Fun(..) => Some(self.zonk(t)),
             Ty::Con(n, xs) => {
@@ -217,6 +226,47 @@ impl Tvs {
                     return Some(self.zonk(t));
                 }
                 xs.iter().find_map(|x| self.first_order_violation(info, x))
+            }
+            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
+        }
+    }
+
+    /// Like `first_order_violation`, but every skolem is fine: only functions and constructors
+    /// that are not first-order are violations.
+    fn structural_violation(&self, info: &dyn ConInfo, t: &Ty) -> Option<Ty> {
+        match self.resolve(t) {
+            Ty::Var(_) | Ty::Skolem(..) => None,
+            Ty::Fun(..) => Some(self.zonk(t)),
+            Ty::Con(n, xs) => {
+                if !info.con_first_order(&n) {
+                    return Some(self.zonk(t));
+                }
+                xs.iter().find_map(|x| self.structural_violation(info, x))
+            }
+            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
+        }
+    }
+
+    /// Flags every unbound variable and skolem in `t`, including pattern skolems: `t` is known to
+    /// be first-order. Only call after `structural_violation` passed.
+    fn force_first_order(&mut self, t: &Ty) {
+        match self.resolve(t) {
+            Ty::Var(w) => self.vars[w.0 as usize].first_order = true,
+            Ty::Skolem(id, _) => {
+                let slot = &mut self.skolems[id as usize];
+                if !slot.first_order {
+                    slot.first_order = true;
+                    // An annotation skolem's flag is a requirement on callers and may stay; a
+                    // pattern skolem's is a fact that holds only under the current equations.
+                    if !slot.flaggable {
+                        self.forced_log.push(id);
+                    }
+                }
+            }
+            Ty::Con(_, xs) => xs.iter().for_each(|x| self.force_first_order(x)),
+            Ty::Fun(a, r) => {
+                self.force_first_order(&a);
+                self.force_first_order(&r);
             }
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }

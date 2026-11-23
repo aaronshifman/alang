@@ -130,6 +130,9 @@ pub struct Tvs {
     pub(crate) skolems: Vec<SkolemSlot>,
     /// Skolems bound by local equations, in binding order; undone by `restore_local`.
     pub(crate) eq_log: Vec<u32>,
+    /// Pattern skolems made first-order by an equation on a first-order skolem, in order; the
+    /// flag is a fact only while the equation holds, so `restore_local` clears it again.
+    pub(crate) forced_log: Vec<u32>,
     /// While set, unbound variables of a lower level may not be bound (a GADT refinement is in force).
     pub(crate) floor: Option<u32>,
     /// Inside `unify_refining`: unbound skolems may be bound, as local equations.
@@ -140,6 +143,7 @@ pub struct Tvs {
 #[derive(Debug, Clone, Copy)]
 pub struct LocalMark {
     log: usize,
+    forced: usize,
     floor: Option<u32>,
 }
 
@@ -220,6 +224,7 @@ impl Tvs {
     pub fn local_mark(&self) -> LocalMark {
         LocalMark {
             log: self.eq_log.len(),
+            forced: self.forced_log.len(),
             floor: self.floor,
         }
     }
@@ -229,6 +234,13 @@ impl Tvs {
         while self.eq_log.len() > m.log {
             let id = self.eq_log.pop().expect("the log is longer than the mark");
             self.skolems[id as usize].binding = None;
+        }
+        while self.forced_log.len() > m.forced {
+            let id = self
+                .forced_log
+                .pop()
+                .expect("the log is longer than the mark");
+            self.skolems[id as usize].first_order = false;
         }
         self.floor = m.floor;
     }

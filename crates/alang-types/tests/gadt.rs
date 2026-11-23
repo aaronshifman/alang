@@ -400,3 +400,60 @@ fn equations_on_a_patterns_own_skolems_keep_the_match_result_bindable() {
         Ok(pairs(&[("k", "(-> (Ex (Pr Int Int)) Int)")]))
     );
 }
+
+fn checked(src: &str) -> Checked {
+    check_program(&Env::new(), &parse_program(src).unwrap()).unwrap_or_else(|ds| panic!("{ds:?}"))
+}
+
+#[test]
+fn first_order_requirements_flow_through_equality_proofs() {
+    let c = checked(
+        "(data (Eq a b) (Refl : (forall (x) (Eq x x))))\n\
+         (def same : (forall (a b) (-> (Eq a b) a b Bool)) (fn (p x y) (match p ((Refl) (eq x y)))))",
+    );
+    let s = &c.defs[0].scheme;
+    assert_eq!(
+        type_text(&s.to_surface()),
+        "(forall (a b) (-> (Eq a b) a b Bool))"
+    );
+    assert!(s.vars[0].first_order, "{s:?}");
+}
+
+const PR_EX: &str =
+    "(data (Pr a b) (P a b))\n(data (Ex t) (Pa : (forall (a b) (-> a b (Ex (Pr a b))))))\n";
+
+#[test]
+fn first_order_requirements_before_a_match_flow_into_its_skolems() {
+    // `eq v v` flags `t` first-order before the arm learns `t := (Pr a b)`.
+    let c = checked(&format!(
+        "{PR_EX}(def h : (forall (t) (-> (Ex t) t Bool)) (fn (e v) \
+         (if (eq v v) (match e ((Pa x y) (eq x x))) false)))"
+    ));
+    assert_eq!(
+        type_text(&c.defs[0].scheme.to_surface()),
+        "(forall (t) (-> (Ex t) t Bool))"
+    );
+    // The same with the requirement after the match.
+    checked(&format!(
+        "{PR_EX}(def h : (forall (t) (-> (Ex t) t Bool)) (fn (e v) \
+         (if (match e ((Pa x y) true)) (eq v v) false)))"
+    ));
+}
+
+#[test]
+fn forced_first_order_flags_end_with_their_equation() {
+    // Inside the `(R)` arm, `t := (Pr a Int)` with `t` first-order makes the existential `a`
+    // first-order. After that arm `q` may be `Other`, so `a` may be a function again.
+    assert_eq!(
+        run(&format!(
+            "{PR_EX}(data (Q a b) (R : (forall (x) (Q x (Pr x Int)))) (Other : (forall (a b) (Q a b))))\n\
+             (data (S t) (MkS : (forall (a t) (-> a (Q a t) (S t)))))\n\
+             (def bad : (forall (t) (-> (S t) t Bool)) (fn (s v) (if (eq v v) \
+             (match s ((MkS x q) (let ((k (the Int (match q ((R) 0) (_ 1))))) (eq x x)))) false)))"
+        )),
+        Err(pairs(&[(
+            "type.not_first_order",
+            "bad/body/fn-body/then/arm[0]/rhs/let-body/arg[0]"
+        )]))
+    );
+}

@@ -450,3 +450,32 @@ fn equations_on_first_order_skolems_propagate_the_flag() {
         Err(UnifyError::NotFirstOrder(f.clone()))
     );
 }
+
+#[test]
+fn refining_binds_the_deeper_skolem_to_the_shallower() {
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh_skolem("a");
+    let x = tvs.fresh_skolem_at("x", 2);
+    tvs.unify_refining(&Info, &a, &x, 2).unwrap();
+    assert_eq!(tvs.resolve(&x), a);
+    assert_eq!(tvs.resolve(&a), a);
+}
+
+#[test]
+fn equations_on_first_order_skolems_make_pattern_skolems_first_order() {
+    let mut tvs = Tvs::new();
+    let t = tvs.fresh_skolem("t");
+    tvs.require_first_order(&Info, &t).unwrap();
+    let sa = tvs.fresh_skolem_at("a", 2);
+    let mark = tvs.local_mark();
+    tvs.unify_refining(&Info, &t, &list(sa.clone()), 2).unwrap();
+    tvs.require_first_order(&Info, &sa).unwrap();
+    tvs.restore_local(mark);
+    // A function type is still rejected.
+    let u = tvs.fresh_skolem("u");
+    tvs.require_first_order(&Info, &u).unwrap();
+    assert!(matches!(
+        tvs.unify_refining(&Info, &u, &Ty::fun(Ty::int(), Ty::int()), 2),
+        Err(UnifyError::NotFirstOrder(_))
+    ));
+}

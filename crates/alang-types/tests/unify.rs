@@ -385,3 +385,35 @@ fn local_equations_cannot_be_infinite() {
         Err(UnifyError::SkolemOccurs(_))
     ));
 }
+
+#[test]
+fn unbound_pattern_skolems_cannot_be_first_order() {
+    let mut tvs = Tvs::new();
+    let ex = tvs.fresh_skolem_at("a", 2);
+    assert_eq!(
+        tvs.require_first_order(&Info, &list(ex.clone())),
+        Err(UnifyError::NotFirstOrder(ex.clone()))
+    );
+    let v = tvs.fresh_with(2, true);
+    assert_eq!(
+        tvs.unify(&Info, &v, &ex),
+        Err(UnifyError::NotFirstOrder(ex.clone()))
+    );
+    // Annotation skolems can still take the flag.
+    let t = tvs.fresh_skolem("t");
+    tvs.require_first_order(&Info, &t).unwrap();
+    assert!(tvs.skolem_first_order(match t {
+        Ty::Skolem(id, _) => id,
+        _ => unreachable!(),
+    }));
+}
+
+#[test]
+fn bound_pattern_skolems_are_first_order_through_their_equation() {
+    let mut tvs = Tvs::new();
+    let ex = tvs.fresh_skolem_at("a", 2);
+    let mark = tvs.local_mark();
+    tvs.unify_refining(&Info, &ex, &Ty::int(), 2).unwrap();
+    tvs.require_first_order(&Info, &ex).unwrap();
+    tvs.restore_local(mark);
+}

@@ -112,6 +112,10 @@ pub(crate) struct VarSlot {
 #[derive(Debug, Clone)]
 pub(crate) struct SkolemSlot {
     pub(crate) first_order: bool,
+    /// Whether the first-order flag may be set. True for annotation skolems, whose flag flows into
+    /// the definition's scheme; false for skolems introduced by patterns, which stand for a type
+    /// chosen elsewhere and so can never be required to be first-order.
+    pub(crate) flaggable: bool,
     /// Let-level of the scope that introduced the skolem. A variable of a shallower level may not
     /// be bound to a type containing it (the escape check).
     pub(crate) level: u32,
@@ -158,16 +162,23 @@ impl Tvs {
         Ty::Var(id)
     }
 
-    /// A skolem for an annotation's type variable (level 0: it can never escape).
+    /// A skolem for an annotation's type variable (level 0: it can never escape). It may be
+    /// flagged first-order; the flag flows into the definition's scheme.
     pub fn fresh_skolem(&mut self, name: &str) -> Ty {
-        self.fresh_skolem_at(name, 0)
+        self.push_skolem(name, 0, true)
     }
 
-    /// A skolem introduced at `level`, e.g. an existential type unpacked by a match arm.
+    /// A skolem introduced at `level` by a pattern, e.g. an existential type unpacked by a match
+    /// arm. It is never first-order (unless an equation binds it to a first-order type).
     pub fn fresh_skolem_at(&mut self, name: &str, level: u32) -> Ty {
+        self.push_skolem(name, level, false)
+    }
+
+    fn push_skolem(&mut self, name: &str, level: u32, flaggable: bool) -> Ty {
         let id = self.skolems.len() as u32;
         self.skolems.push(SkolemSlot {
             first_order: false,
+            flaggable,
             level,
             binding: None,
         });

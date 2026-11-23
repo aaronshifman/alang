@@ -286,3 +286,25 @@ fn nested_matches_on_refined_components_check() {
         Ok(pairs(&[("g", "(forall (t) (-> (Expr t) Int))")]))
     );
 }
+
+#[test]
+fn existential_types_are_not_first_order() {
+    assert_eq!(
+        run(&format!(
+            "{SHOWABLE}(def bad (fn (s) (match s ((MkShowable x f) (show x)))))"
+        )),
+        Err(pairs(&[(
+            "type.not_first_order",
+            "bad/body/fn-body/arm[0]/rhs/arg[0]"
+        )]))
+    );
+    assert_eq!(
+        run(&format!(
+            "{SHOWABLE}(def bad2 : (-> Showable Bool) (fn (s) (match s ((MkShowable x _) (eq x x)))))"
+        )),
+        Err(pairs(&[(
+            "type.not_first_order",
+            "bad2/body/fn-body/arm[0]/rhs/arg[0]"
+        )]))
+    );
+}

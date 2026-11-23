@@ -182,10 +182,14 @@ impl Tvs {
     }
 
     /// The first subterm of `t` (zonked) that cannot be first-order, if any. Pure: unbound
-    /// variables and skolems are fine, since they can still become first-order.
+    /// variables and annotation skolems are fine, since they can still become first-order. An
+    /// unbound skolem introduced by a pattern cannot, so it is a violation.
     pub fn first_order_violation(&self, info: &dyn ConInfo, t: &Ty) -> Option<Ty> {
         match self.resolve(t) {
-            Ty::Var(_) | Ty::Skolem(..) => None,
+            Ty::Var(_) => None,
+            Ty::Skolem(id, n) => {
+                (!self.skolems[id as usize].flaggable).then_some(Ty::Skolem(id, n))
+            }
             Ty::Fun(..) => Some(self.zonk(t)),
             Ty::Con(n, xs) => {
                 if !info.con_first_order(&n) {
@@ -197,11 +201,17 @@ impl Tvs {
         }
     }
 
-    /// Flags every unbound variable and skolem in `t`. Only call after the check passed.
+    /// Flags every unbound variable and (flaggable) skolem in `t`. Only call after the check
+    /// passed.
     fn flag_first_order(&mut self, t: &Ty) {
         match self.resolve(t) {
             Ty::Var(w) => self.vars[w.0 as usize].first_order = true,
-            Ty::Skolem(id, _) => self.skolems[id as usize].first_order = true,
+            Ty::Skolem(id, _) => {
+                let slot = &mut self.skolems[id as usize];
+                if slot.flaggable {
+                    slot.first_order = true;
+                }
+            }
             Ty::Con(_, xs) => xs.iter().for_each(|x| self.flag_first_order(x)),
             Ty::Fun(a, r) => {
                 self.flag_first_order(&a);

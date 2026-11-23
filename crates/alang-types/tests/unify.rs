@@ -434,3 +434,19 @@ fn bindings_under_equations_keep_the_equation_applied_type() {
         Err(UnifyError::NotFirstOrder(Ty::fun(Ty::int(), Ty::int())))
     );
 }
+
+#[test]
+fn equations_on_first_order_skolems_propagate_the_flag() {
+    let mut tvs = Tvs::new();
+    let t = tvs.fresh_skolem("t");
+    tvs.require_first_order(&Info, &t).unwrap();
+    let alpha = tvs.fresh(2);
+    tvs.unify_refining(&Info, &t, &list(alpha.clone()), 2)
+        .unwrap();
+    assert!(tvs.var_first_order(var_id(&alpha)));
+    let f = Ty::fun(Ty::int(), Ty::int());
+    assert_eq!(
+        tvs.unify(&Info, &alpha, &f),
+        Err(UnifyError::NotFirstOrder(f.clone()))
+    );
+}

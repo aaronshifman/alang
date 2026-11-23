@@ -105,6 +105,9 @@ impl Tvs {
         {
             return Err(UnifyError::NotFirstOrder(bad));
         }
+        if self.skolems[id as usize].first_order {
+            self.flag_first_order(t);
+        }
         self.skolems[id as usize].binding = Some(t.clone());
         self.eq_log.push(id);
         Ok(())

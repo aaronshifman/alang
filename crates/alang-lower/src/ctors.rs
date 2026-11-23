@@ -1,0 +1,57 @@
+//! The program-wide constructor table.
+
+use std::collections::{BTreeMap, HashMap};
+
+use alang_store::{HData, Hash, TyRef};
+
+use crate::LowerError;
+use crate::ir::{CtorId, CtorInfo};
+
+/// Ids are assigned in (group hash, member, constructor index) order, so within one type they
+/// follow declaration order. `compare` therefore orders constructors by declaration.
+pub struct Ctors {
+    pub infos: Vec<CtorInfo>,
+    types: HashMap<(Hash, u32), Vec<CtorId>>,
+}
+
+impl Ctors {
+    pub fn new(data: &BTreeMap<Hash, Vec<HData>>) -> Ctors {
+        let mut infos = Vec::new();
+        let mut types = HashMap::new();
+        for (h, group) in data {
+            for (i, d) in group.iter().enumerate() {
+                let mut ids = Vec::new();
+                for k in &d.ctors {
+                    ids.push(infos.len() as CtorId);
+                    infos.push(CtorInfo {
+                        ty: (*h, i as u32),
+                        name: k.name.clone(),
+                        arity: k.fields.len() as u32,
+                    });
+                }
+                types.insert((*h, i as u32), ids);
+            }
+        }
+        Ctors { infos, types }
+    }
+
+    /// The ids of every constructor of `ty`, in declaration order.
+    pub fn of_type(&self, ty: &TyRef) -> Result<&[CtorId], LowerError> {
+        let TyRef::Data { group, index } = ty else {
+            return Err(LowerError::Internal(format!(
+                "a constructor of the non-data type {ty:?}"
+            )));
+        };
+        self.types
+            .get(&(*group, *index))
+            .map(Vec::as_slice)
+            .ok_or_else(|| LowerError::Internal("a data type was not collected".into()))
+    }
+
+    pub fn id(&self, ty: &TyRef, index: u32) -> Result<CtorId, LowerError> {
+        self.of_type(ty)?
+            .get(index as usize)
+            .copied()
+            .ok_or_else(|| LowerError::Internal(format!("constructor {index} is out of range")))
+    }
+}

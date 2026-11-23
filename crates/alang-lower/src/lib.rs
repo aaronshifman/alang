@@ -1,10 +1,14 @@
 #![allow(clippy::result_large_err)]
 //! Lowering: the stored hashed IR → Low IR (design doc, "Low IR" and "Passes").
 
+mod collect;
+mod ctors;
 mod ir;
 mod prims;
 mod validate;
 
+pub use collect::{Collected, Member, Source, collect};
+pub use ctors::Ctors;
 pub use ir::*;
 pub use prims::PRIMS;
 

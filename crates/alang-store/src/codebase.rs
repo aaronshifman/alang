@@ -866,9 +866,15 @@ impl Codebase {
     }
 
     /// Current definitions whose type can be instantiated to `pattern`, one item per matching
-    /// name, sorted by name. The pattern's type variables are rigid.
+    /// name, sorted by name. Leading `forall`s on the pattern are ignored, so a printed type can
+    /// be used as a pattern; a nested `forall` is an error. The pattern's type variables are
+    /// rigid, but they can be flagged first-order, as annotation variables are, so `(-> a String)`
+    /// matches a definition that needs a first-order `a`. Built-ins are not searched.
     pub fn find(&self, pattern: &str) -> Res<Vec<Item>> {
-        let pat = parse_type(pattern).map_err(one)?;
+        let mut pat = parse_type(pattern).map_err(one)?;
+        while let SType::Forall(_, body) = pat {
+            pat = *body;
+        }
         let view = load_view(&self.conn, &[]).map_err(one)?;
         let mut vars = Vec::new();
         type_vars(&pat, &mut vars);

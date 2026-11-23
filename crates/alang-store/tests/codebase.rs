@@ -620,3 +620,58 @@ fn find_searches_by_type() {
     assert_eq!(names("(-> (-> Int Bool) (List Int) (List Bool))"), ["map"]);
     assert_eq!(code(c.find("(-> Strng Int)")), "resolve.unknown_type");
 }
+
+#[test]
+fn find_accepts_top_level_forall() {
+    let mut c = cb();
+    c.define(&format!("{LIST}\n{LENGTH}")).unwrap();
+    let names =
+        |p: &str| -> Vec<String> { c.find(p).unwrap().into_iter().map(|i| i.name).collect() };
+    assert_eq!(names("(forall (a) (-> (List a) Int))"), ["length"]);
+    assert_eq!(
+        names("(forall (a) (-> (List a) Int))"),
+        names("(-> (List a) Int)")
+    );
+    assert_eq!(
+        code(c.find("(-> (forall (a) (List a)) Int)")),
+        "type.higher_rank"
+    );
+}
+
+#[test]
+fn find_reports_every_alias_and_respects_first_order() {
+    let mut c = cb();
+    c.define("(def f 1)\n(def id (fn (x) x))\n(def sh (fn (x) (show x)))")
+        .unwrap();
+    c.define("(def g 1)").unwrap();
+    let names =
+        |p: &str| -> Vec<String> { c.find(p).unwrap().into_iter().map(|i| i.name).collect() };
+    assert_eq!(names("Int"), ["f", "g"]);
+    assert_eq!(names("(-> a a)"), ["id"]);
+    assert!(names("(-> (-> Int Int) String)").is_empty());
+    assert_eq!(names("(-> Int String)"), ["sh"]);
+    assert_eq!(names("(-> a String)"), ["sh"]);
+}
+
+#[test]
+fn find_matches_old_types_by_their_hash_names() {
+    let mut c = cb();
+    c.define(
+        "(data Color (Red) (Green))\n\
+         (def name-of (fn (c) (match c ((Red) \"r\") ((Green) \"g\"))))",
+    )
+    .unwrap();
+    c.update("Color", "(data Color (Red) (Green) (Blue))")
+        .unwrap();
+    let t = c.view("name-of").unwrap().item.type_text;
+    let old = t
+        .strip_prefix("(-> ")
+        .and_then(|r| r.strip_suffix(" String)"))
+        .unwrap()
+        .to_string();
+    assert!(old.starts_with("Color#"), "{old}");
+    let names =
+        |p: &str| -> Vec<String> { c.find(p).unwrap().into_iter().map(|i| i.name).collect() };
+    assert_eq!(names(&format!("(-> {old} String)")), ["name-of"]);
+    assert!(names("(-> Color String)").is_empty());
+}

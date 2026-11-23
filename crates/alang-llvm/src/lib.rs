@@ -6,7 +6,7 @@ mod emit;
 
 use std::path::{Path, PathBuf};
 
-use alang_lower::{LowerError, lower};
+use alang_interp::{Config, Phase, prepare};
 use alang_store::Codebase;
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
 use alang_types::{check_expr, type_text};
@@ -50,26 +50,7 @@ pub fn build(cb: &Codebase, main: &str, out: &Path) -> Result<Built, Vec<Diagnos
     );
     let checked = check_expr(cx.env(), &call)?;
     let def = cx.convert(&checked).map_err(|d| vec![d])?;
-    let prog = lower(cb, &def).map_err(|e| {
-        vec![match e {
-            LowerError::Unsupported { what, def } => Diagnostic::new(
-                "build.unsupported",
-                format!("`{what}` is not supported by the native backend yet (in `{def}`)"),
-            )
-            .at_path(&AstPath::root(def)),
-            LowerError::QuoteAtRuntime { def } => Diagnostic::new(
-                "build.quote_at_runtime",
-                format!(
-                    "`{def}` builds quoted code at runtime; quotes may only run inside a splice"
-                ),
-            )
-            .at_path(&AstPath::root(def)),
-            LowerError::Source(d) => d,
-            LowerError::Internal(m) => Diagnostic::new("internal", m),
-        }]
-    })?;
-    prog.validate()
-        .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
+    let prog = prepare(cb, &cx, &def, Phase::Build, &Config::default())?;
     let ll = emit(&prog).map_err(|m| vec![Diagnostic::new("internal", m)])?;
     compile(&ll, out).map_err(|d| vec![d])?;
     Ok(Built {

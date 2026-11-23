@@ -42,5 +42,5 @@ fn corpus() {
         assert_eq!(e.stdout, expected, "{}", path.display());
         ran += 1;
     }
-    assert_eq!(ran, 9);
+    assert_eq!(ran, 10);
 }

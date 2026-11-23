@@ -401,3 +401,13 @@ fn closed_stdout_is_ignored() {
     let status = child.wait().unwrap();
     assert_eq!((status.code(), err.as_str()), (Some(0), ""));
 }
+
+#[test]
+fn quotes_at_runtime_are_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def main (fn () (println (show (quote 1)))))")
+        .unwrap();
+    let d = scratch();
+    let ds = build(&c, "main", &d.join("p")).unwrap_err();
+    assert_eq!(ds[0].code, "build.quote_at_runtime");
+}

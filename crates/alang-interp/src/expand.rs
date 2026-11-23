@@ -77,8 +77,9 @@ fn is_splice(d: &HDef) -> bool {
 }
 
 impl Expander<'_> {
-    /// Expands the splice definitions in `col` that must be: all of them when `all` (the program
-    /// lowers every member), otherwise those that `entry` reaches at stage 0 (it runs them). A
+    /// Expands the splice definitions in `col` that must be: when `all`, every one the program
+    /// still reaches once the expanded ones are substituted (unreachable members are dropped,
+    /// so code used only by splices is not lowered), otherwise those that `entry` reaches at stage 0 (it runs them). A
     /// splice definition reached only from quoted code is merely named by it; its body is
     /// replaced by a placeholder that is never run.
     fn resolve(
@@ -89,6 +90,9 @@ impl Expander<'_> {
     ) -> Result<(), Vec<Diagnostic>> {
         loop {
             self.substitute(col)?;
+            if all {
+                prune(col, entry);
+            }
             let next = if all {
                 col.terms
                     .iter()
@@ -283,6 +287,62 @@ fn stage0_refs(e: &HCore, group: Option<Hash>, level: u32, out: &mut Vec<Key>) {
         }
         HCore::Quote(b) => stage0_refs(b, group, level + 1, out),
         HCore::Splice(b) => stage0_refs(b, group, level.saturating_sub(1), out),
+        HCore::Lit(_) | HCore::Var { .. } | HCore::Builtin { .. } => {}
+    }
+}
+
+/// Drops the members of `col` that `entry` no longer reaches (at any stage: quoted code names
+/// definitions too). Expanding a splice replaces its body, so what only the splice expression
+/// used, such as a code generator, is left behind.
+fn prune(col: &mut Collected, entry: &HDef) {
+    let mut seen: HashSet<Key> = HashSet::new();
+    let mut todo: Vec<Key> = Vec::new();
+    refs(&entry.body, None, &mut todo);
+    while let Some(k) = todo.pop() {
+        if !seen.insert(k) {
+            continue;
+        }
+        if let Some(m) = col.terms.get(&k) {
+            refs(&m.def.body, Some(k.0), &mut todo);
+        }
+    }
+    col.terms.retain(|k, _| seen.contains(k));
+}
+
+/// The definitions `e` refers to, at any stage.
+fn refs(e: &HCore, group: Option<Hash>, out: &mut Vec<Key>) {
+    let go = |e: &HCore, out: &mut Vec<Key>| refs(e, group, out);
+    match e {
+        HCore::Ref { target, .. } => match target {
+            TermRef::Def { group, index } => out.push((*group, *index)),
+            TermRef::Local(i) => {
+                if let Some(g) = group {
+                    out.push((g, *i));
+                }
+            }
+        },
+        HCore::Ctor { args, .. } => args.iter().for_each(|a| go(a, out)),
+        HCore::App(f, a) => {
+            go(f, out);
+            go(a, out);
+        }
+        HCore::Lam { body, .. } => go(body, out),
+        HCore::Let { value, body, .. } => {
+            go(value, out);
+            go(body, out);
+        }
+        HCore::If(a, b, c) => {
+            go(a, out);
+            go(b, out);
+            go(c, out);
+        }
+        HCore::Match { scrut, arms, .. } => {
+            go(scrut, out);
+            for (_, b) in arms {
+                go(b, out);
+            }
+        }
+        HCore::Quote(b) | HCore::Splice(b) => go(b, out),
         HCore::Lit(_) | HCore::Var { .. } | HCore::Builtin { .. } => {}
     }
 }

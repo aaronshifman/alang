@@ -147,6 +147,14 @@ impl<'p> Machine<'p, '_> {
         }
         loop {
             match self.step() {
+                Ok(Some(Outcome::Value(w))) => {
+                    // A normal end: release the globals.
+                    if let Err(mut f) = self.release_globals() {
+                        self.locate(&mut f);
+                        return Err(f);
+                    }
+                    return Ok(Outcome::Value(w));
+                }
                 Ok(Some(o)) => return Ok(o),
                 Ok(None) => {}
                 Err(mut f) => {
@@ -155,6 +163,15 @@ impl<'p> Machine<'p, '_> {
                 }
             }
         }
+    }
+
+    fn release_globals(&mut self) -> Result<(), Fault> {
+        for g in std::mem::take(&mut self.globals) {
+            if let GState::Done(w) = g {
+                self.heap.dec(w)?;
+            }
+        }
+        Ok(())
     }
 
     /// Blames the innermost frame whose function belongs to a definition, or `expr`.
@@ -226,8 +243,16 @@ impl<'p> Machine<'p, '_> {
             self.frame().pc += 1;
             return match &b.stmts[pc] {
                 Stmt::Let(dst, op) => self.op(*dst, op),
-                // Reference counting is switched on in Task 4.
-                Stmt::Inc(_) | Stmt::Dec(_) => Ok(None),
+                Stmt::Inc(v) => {
+                    let w = self.get(*v);
+                    self.heap.inc(w)?;
+                    Ok(None)
+                }
+                Stmt::Dec(v) => {
+                    let w = self.get(*v);
+                    self.heap.dec(w)?;
+                    Ok(None)
+                }
             };
         }
         self.term(&b.term)
@@ -240,17 +265,22 @@ impl<'p> Machine<'p, '_> {
                 let fields = self.gets(fields);
                 self.heap.alloc(Obj::Ctor { tag: *ctor, fields })
             }
-            Op::Field { obj, index } => match self.heap.get(self.get(*obj)) {
-                Some(
-                    Obj::Ctor { fields, .. }
-                    | Obj::Closure {
-                        captured: fields, ..
-                    },
-                ) => *fields
-                    .get(*index as usize)
-                    .ok_or_else(|| Fault::internal("a field out of range"))?,
-                _ => return Err(Fault::internal("a field of a value without fields")),
-            },
+            Op::Field { obj, index } => {
+                let w = match self.heap.get(self.get(*obj)) {
+                    Some(
+                        Obj::Ctor { fields, .. }
+                        | Obj::Closure {
+                            captured: fields, ..
+                        },
+                    ) => *fields
+                        .get(*index as usize)
+                        .ok_or_else(|| Fault::internal("a field out of range"))?,
+                    _ => return Err(Fault::internal("a field of a value without fields")),
+                };
+                // The result is owned.
+                self.heap.inc(w)?;
+                w
+            }
             Op::Call { fun, args } => {
                 let args = self.gets(args);
                 self.push(*fun, &args, Ret::Var(dst))?;
@@ -270,7 +300,10 @@ impl<'p> Machine<'p, '_> {
                 })
             }
             Op::Global(g) => match self.globals[*g as usize] {
-                GState::Done(w) => w,
+                GState::Done(w) => {
+                    self.heap.inc(w)?;
+                    w
+                }
                 GState::Running => {
                     return Err(Fault::new(
                         "eval.cyclic_init",
@@ -389,7 +422,9 @@ impl<'p> Machine<'p, '_> {
                 Ok(None)
             }
             Ret::Global(g, d) => {
+                // The global keeps `v`'s reference; the caller's variable gets a new one.
                 self.globals[g as usize] = GState::Done(v);
+                self.heap.inc(v)?;
                 self.set(d, v);
                 Ok(None)
             }
@@ -605,19 +640,28 @@ impl<'p> Machine<'p, '_> {
                 if n > self.max_alloc {
                     return Err(out_of_memory("an array", n, self.max_alloc));
                 }
+                // The array stores its element `n` times.
+                for _ in 0..n {
+                    self.heap.inc(a[1])?;
+                }
                 self.heap.alloc(Obj::Array(vec![a[1]; n]))
             }
             ArrayLength => Word::int(self.array(a[0])?.len() as i64),
             ArrayGet => {
                 let i = self.int(a[1])?;
                 let xs = self.array(a[0])?;
-                xs[index(xs.len(), i)?]
+                let w = xs[index(xs.len(), i)?];
+                self.heap.inc(w)?;
+                w
             }
             ArraySet => {
                 let i = self.int(a[1])?;
                 let xs = self.array_mut(a[0])?;
                 let k = index(xs.len(), i)?;
-                xs[k] = a[2];
+                let old = std::mem::replace(&mut xs[k], a[2]);
+                // Inc before dec, so that storing a value over itself never frees it.
+                self.heap.inc(a[2])?;
+                self.heap.dec(old)?;
                 Word::UNIT
             }
             ArrayPush => {
@@ -627,20 +671,30 @@ impl<'p> Machine<'p, '_> {
                     return Err(out_of_memory("an array", xs.len() + 1, max));
                 }
                 xs.push(a[1]);
+                self.heap.inc(a[1])?;
                 Word::UNIT
             }
-            RefNew => self.heap.alloc(Obj::Ref(a[0])),
-            RefGet => match self.heap.get(a[0]) {
-                Some(Obj::Ref(x)) => *x,
-                _ => return Err(Fault::internal("expected a Ref")),
-            },
-            RefSet => match self.heap.get_mut(a[0]) {
-                Some(Obj::Ref(x)) => {
-                    *x = a[1];
-                    Word::UNIT
-                }
-                _ => return Err(Fault::internal("expected a Ref")),
-            },
+            RefNew => {
+                self.heap.inc(a[0])?;
+                self.heap.alloc(Obj::Ref(a[0]))
+            }
+            RefGet => {
+                let w = match self.heap.get(a[0]) {
+                    Some(Obj::Ref(x)) => *x,
+                    _ => return Err(Fault::internal("expected a Ref")),
+                };
+                self.heap.inc(w)?;
+                w
+            }
+            RefSet => {
+                let old = match self.heap.get_mut(a[0]) {
+                    Some(Obj::Ref(x)) => std::mem::replace(x, a[1]),
+                    _ => return Err(Fault::internal("expected a Ref")),
+                };
+                self.heap.inc(a[1])?;
+                self.heap.dec(old)?;
+                Word::UNIT
+            }
             Print | Println => {
                 let mut s = self.str(a[0])?.to_string();
                 if p == Println {

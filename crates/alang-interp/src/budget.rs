@@ -12,6 +12,9 @@ pub struct Config {
     pub max_alloc: usize,
     /// The most frames the stack may hold.
     pub max_depth: usize,
+    /// After a normal return, fail with `internal` if objects other than those in Ref/Array
+    /// cycles remain. Tests turn this on.
+    pub check_leaks: bool,
 }
 
 impl Default for Config {
@@ -21,6 +24,7 @@ impl Default for Config {
             timeout: Duration::from_secs(5),
             max_alloc: 100_000_000,
             max_depth: 1_000_000,
+            check_leaks: false,
         }
     }
 }

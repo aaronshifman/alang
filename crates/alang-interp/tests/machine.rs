@@ -20,9 +20,14 @@ fn run_with(defs: &str, expr: &str, cfg: &Config) -> (Result<String, Fault>, Str
     let p = lower(&c, &h).unwrap();
     p.validate().unwrap();
     let mut io = CapturedIo::default();
-    let (r, heap) = run(&p, &mut io, cfg);
+    let (r, mut heap) = run(&p, &mut io, cfg);
     let r = r.and_then(|o| match o {
-        Outcome::Value(w) => structural::show(&heap, &p.ctors, w, &mut Budget::new(cfg)),
+        Outcome::Value(w) => {
+            let s = structural::show(&heap, &p.ctors, w, &mut Budget::new(cfg))?;
+            heap.dec(w)?;
+            assert_eq!(heap.live(), 0, "{expr}: objects leaked");
+            Ok(s)
+        }
         Outcome::Exited(n) => Ok(format!("exit {n}")),
     });
     (r, io.stdout)
@@ -294,4 +299,41 @@ fn float_primitives() {
     assert_eq!(val("", "(>. 1.5 1.5)"), "false");
     assert_eq!(val("", "(>=. 1.5 1.5)"), "true");
     assert_eq!(val("", "(>=. 1.0 1.5)"), "false");
+}
+
+#[test]
+fn memory_is_reclaimed() {
+    let defs = "(data (List a) (Nil) (Cons a (List a)))\n\
+        (def build (fn (n acc) (if (<= n 0) acc (build (- n 1) (Cons (show n) acc)))))\n\
+        (def len (fn (xs) (match xs ((Nil) 0) ((Cons _ t) (+ 1 (len t))))))\n\
+        (def r (ref \"start\"))";
+    // A long list of strings is built, measured and dropped.
+    assert_eq!(val(defs, "(len (build 200000 (Nil)))"), "200000");
+    // Stored values are counted, and replaced ones are released.
+    assert_eq!(
+        val(
+            defs,
+            "(let ((a (array-new 3 \"x\")) (u (array-set! a 1 \"y\")) (w (array-push! a \"z\"))) (array-get a 1))"
+        ),
+        "\"y\""
+    );
+    assert_eq!(
+        val(defs, "(let ((u (ref-set! r \"next\"))) (ref-get r))"),
+        "\"next\""
+    );
+    // Partial applications, closures capturing closures, and unused match binders.
+    assert_eq!(
+        val(
+            defs,
+            "(let ((f (fn (s t) (string-append s t))) (g (f \"a\"))) (g \"b\"))"
+        ),
+        "\"ab\""
+    );
+    assert_eq!(
+        val(
+            defs,
+            "(match (Cons \"a\" (Cons \"b\" (Nil))) ((Cons x (Cons _ _)) x) (_ \"none\"))"
+        ),
+        "\"a\""
+    );
 }

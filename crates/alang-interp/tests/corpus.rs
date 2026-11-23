@@ -28,6 +28,7 @@ fn corpus() {
         let cfg = Config {
             max_steps: 100_000_000,
             timeout: Duration::from_secs(60),
+            check_leaks: true,
             ..Config::default()
         };
         let e = eval(&c, "(main)", &cfg).unwrap_or_else(|ds| panic!("{}: {ds:#?}", path.display()));

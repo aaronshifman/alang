@@ -34,12 +34,24 @@ pub fn eval(cb: &Codebase, src: &str, config: &Config) -> Result<Evaluated, Vec<
     prog.validate()
         .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
     let mut io = CapturedIo::default();
-    let (r, heap) = run(&prog, &mut io, config);
+    let (r, mut heap) = run(&prog, &mut io, config);
     let outcome = match r {
-        Ok(Outcome::Value(w)) => EvalOutcome::Value(
-            show(&heap, &prog.ctors, w, &mut Budget::new(config))
-                .map_err(|f| vec![fault_diagnostic(&f, &io.stdout)])?,
-        ),
+        Ok(Outcome::Value(w)) => {
+            let s = show(&heap, &prog.ctors, w, &mut Budget::new(config))
+                .map_err(|f| vec![fault_diagnostic(&f, &io.stdout)])?;
+            heap.dec(w)
+                .map_err(|f| vec![fault_diagnostic(&f, &io.stdout)])?;
+            if config.check_leaks && heap.live() != 0 {
+                return Err(vec![
+                    Diagnostic::new(
+                        "internal",
+                        format!("{} objects are still alive after evaluation", heap.live()),
+                    )
+                    .hint("a reference-counting bug, or a cycle through a Ref or Array"),
+                ]);
+            }
+            EvalOutcome::Value(s)
+        }
         Ok(Outcome::Exited(n)) => EvalOutcome::Exited(n),
         Err(f) => return Err(vec![fault_diagnostic(&f, &io.stdout)]),
     };

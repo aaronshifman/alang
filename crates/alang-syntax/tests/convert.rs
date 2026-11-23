@@ -345,3 +345,73 @@ fn is_type_var_is_public() {
     assert!(!is_type_var("A"));
     assert!(!is_type_var("fn"));
 }
+
+fn let_of(n: usize) -> String {
+    let binds: String = (0..n).map(|i| format!("(a{i} {i})")).collect();
+    format!("(def big (let ({binds}) a0))")
+}
+
+fn first_code(src: &str) -> String {
+    parse_program(src).unwrap_err()[0].code.clone()
+}
+
+/// A `let` with N bindings desugars to N nested lets, so a wide one is as deep as a deeply
+/// nested one, and is rejected like one.
+#[test]
+fn wide_lets_fns_and_applications_count_as_nesting() {
+    assert_eq!(first_code(&let_of(4100)), "parse.too_deep");
+    let d = &parse_program(&let_of(4100)).unwrap_err()[0];
+    assert!(d.message.contains("desugared"), "{d:?}");
+    assert!(d.hint.as_deref().unwrap().contains("1024"), "{d:?}");
+    let params: String = (0..4100).map(|i| format!("p{i} ")).collect();
+    assert_eq!(
+        first_code(&format!("(def f (fn ({params}) 1))")),
+        "parse.too_deep"
+    );
+    let args: String = (0..4100).map(|i| format!("{i} ")).collect();
+    assert_eq!(first_code(&format!("(def f (g {args}))")), "parse.too_deep");
+    // Nesting adds up across forms: 600 nested `fn`s of two parameters each.
+    let nested = format!("{}1{}", "(fn (a b) ".repeat(600), ")".repeat(600));
+    assert_eq!(first_code(&format!("(def f {nested})")), "parse.too_deep");
+}
+
+/// A huge `let` is rejected quickly, without converting (or recursing into) all of it.
+#[test]
+fn huge_lets_are_rejected_quickly() {
+    let src = let_of(250_000);
+    let start = std::time::Instant::now();
+    assert_eq!(first_code(&src), "parse.too_deep");
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+#[test]
+fn normal_programs_are_within_the_limits() {
+    parse_program(&let_of(500)).unwrap();
+    let params: String = (0..500).map(|i| format!("p{i} ")).collect();
+    parse_program(&format!("(def f (fn ({params}) 1))")).unwrap();
+    let nested = format!("{}1{}", "(fn (a b) ".repeat(300), ")".repeat(300));
+    parse_program(&format!("(def f {nested})")).unwrap();
+}
+
+fn match_of(n: usize) -> String {
+    let arms: String = (0..n).map(|i| format!("({i} {i})")).collect();
+    format!("(def m (fn (x) (match x {arms})))")
+}
+
+fn data_of(n: usize) -> String {
+    let ctors: String = (0..n).map(|i| format!("(C{i})")).collect();
+    format!("(data Big {ctors})")
+}
+
+#[test]
+fn matches_and_data_types_have_a_maximum_width() {
+    parse_program(&match_of(1024)).unwrap();
+    let d = &parse_program(&match_of(1025)).unwrap_err()[0];
+    assert_eq!(d.code, "parse.too_large");
+    assert!(d.message.contains("1025 arms"), "{d:?}");
+    assert!(d.hint.as_deref().unwrap().contains("1024"), "{d:?}");
+    parse_program(&data_of(1024)).unwrap();
+    let d = &parse_program(&data_of(1025)).unwrap_err()[0];
+    assert_eq!(d.code, "parse.too_large");
+    assert!(d.message.contains("1025 constructors"), "{d:?}");
+}

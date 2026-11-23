@@ -815,3 +815,119 @@ fn old_versions_can_be_looked_up_by_display_name_or_hash() {
         "store.not_found"
     );
 }
+
+/// Runs `f` on its own thread and fails if it takes longer than `secs` seconds.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(secs))
+        .expect("did not finish in time")
+}
+
+/// The shared setup of the stale-cycle repros. Afterwards, with members numbered in order:
+/// - `y` is y3 = `(+ g 0)`, which uses g1;
+/// - `g` is g1 = `(+ y z)`, in todo, and uses y1 and z1;
+/// - `z` is z2 = `"s"`.
+///
+/// So y3 -> g1 -> y1 is not a cycle of hashes, but `g`'s re-check against the current `y` would
+/// make the new g use y3, which uses g1, g's own previous version.
+fn stale_cycle() -> Codebase {
+    let mut c = cb();
+    c.define("(def y 1)\n(def z 7)\n(def g (+ y z))").unwrap();
+    let u = c.update("y", "(def y \"s\")").unwrap();
+    assert_eq!(u.todo.len(), 1, "g breaks");
+    let u = c.update("y", "(def y (+ g 0))").unwrap();
+    assert_eq!(moved_names(&u), ["y"]);
+    let u = c.update("z", "(def z \"s\")").unwrap();
+    assert_eq!(moved_names(&u), ["z"]);
+    c
+}
+
+/// Reverting z to `(def z 7)` makes z1 current again, so g (in todo, using z1) is re-checked: the
+/// new g would be `(+ y3 z1)`, and y3 uses g1, g's current version. Moving g would close a cycle
+/// through stale versions (g2 -> y3 -> g1), so g stays on g1 and its todo reason says why. Before
+/// the fix this looped forever: g -> g2, y -> y4, g -> g3, ...
+#[test]
+fn a_revert_does_not_close_a_cycle_through_old_versions() {
+    let (u, c) = within(20, || {
+        let mut c = stale_cycle();
+        let g = c.view("g").unwrap().item.hash;
+        let y = c.view("y").unwrap().item.hash;
+        let u = c.update("z", "(def z 7)").unwrap();
+        assert_eq!(c.view("g").unwrap().item.hash, g, "g did not move");
+        assert_eq!(c.view("y").unwrap().item.hash, y, "y did not move");
+        (u, c)
+    });
+    assert_eq!(moved_names(&u), ["z"]);
+    assert_eq!(u.todo.len(), 1, "{:?}", u.todo);
+    assert_eq!(u.todo[0].name, "g");
+    assert_eq!(
+        u.todo[0].reason,
+        "updating it would make it depend on its own previous version (a cycle through `y`)"
+    );
+    let todo = c.todo().unwrap();
+    assert_eq!(todo.len(), 1);
+    assert_eq!(todo[0].reason, u.todo[0].reason);
+    assert_eq!(c.history("g").unwrap().len(), 1);
+    assert_eq!(c.history("y").unwrap().len(), 3);
+}
+
+/// Updating z to a new value instead: no member uses z2, so nothing is re-checked; g stays in
+/// todo on g1 with the reason it got when z became a string, and y stays on y3.
+#[test]
+fn an_update_after_a_stale_cycle_terminates() {
+    let (u, c) = within(20, || {
+        let mut c = stale_cycle();
+        let g = c.view("g").unwrap().item.hash;
+        let y = c.view("y").unwrap().item.hash;
+        let u = c.update("z", "(def z 8)").unwrap();
+        assert_eq!(c.view("g").unwrap().item.hash, g, "g did not move");
+        assert_eq!(c.view("y").unwrap().item.hash, y, "y did not move");
+        (u, c)
+    });
+    assert_eq!(moved_names(&u), ["z"]);
+    assert!(u.todo.is_empty(), "{:?}", u.todo);
+    let todo = c.todo().unwrap();
+    assert_eq!(todo.len(), 1);
+    assert_eq!(todo[0].name, "g");
+    assert!(todo[0].reason.starts_with("type."), "{}", todo[0].reason);
+}
+
+/// Source nesting is bounded by the parser, but inferred types are not: `deep` applies a 64-deep
+/// `box64` 65 times, so its type nests `Box` 4,160 deep, past what the decoder reads back. Such a
+/// group must never be stored, or every later load of the codebase would fail.
+#[test]
+fn groups_the_decoder_would_reject_are_not_stored() {
+    std::thread::Builder::new()
+        .stack_size(512 << 20)
+        .spawn(|| {
+            let mut c = cb();
+            let boxes = format!("{}x{}", "(Box ".repeat(64), ")".repeat(64));
+            c.define(&format!(
+                "(data (Box a) (Box a))\n(def box64 (fn (x) {boxes}))"
+            ))
+            .unwrap();
+            let before = c.ls("").unwrap();
+            let calls = format!("{}x{}", "(box64 ".repeat(65), ")".repeat(65));
+            let ds = c
+                .define(&format!("(def deep (fn (x) {calls}))"))
+                .unwrap_err();
+            assert_eq!(ds[0].code, "store.too_deep", "{ds:?}");
+            assert_eq!(c.ls("").unwrap(), before);
+            c.env().unwrap();
+            // The same goes for an update.
+            c.define("(def shallow (fn (x) x))").unwrap();
+            let before = c.ls("").unwrap();
+            let ds = c
+                .update("shallow", &format!("(def shallow (fn (x) {calls}))"))
+                .unwrap_err();
+            assert_eq!(ds[0].code, "store.too_deep", "{ds:?}");
+            assert_eq!(c.ls("").unwrap(), before);
+            assert_eq!(c.history("shallow").unwrap().len(), 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

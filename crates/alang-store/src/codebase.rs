@@ -13,6 +13,7 @@ use rusqlite::Connection;
 use crate::batch::{HashError, HashedBatch, hash_batch};
 use crate::context::EvalContext;
 use crate::db::*;
+use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
@@ -186,8 +187,47 @@ pub(crate) fn prepare(conn: &Connection, forms: Vec<TopLevel>) -> Res<Prepared> 
     })
 }
 
+/// Fails with `store.too_deep` (or `internal`, for any other decoding failure) unless every
+/// group in `p` that is not stored yet decodes, so nothing that cannot be loaded back is ever
+/// stored. Source nesting is bounded by the parser, but inferred types are not.
+fn check_decodes(conn: &Connection, p: &Prepared) -> DbResult<()> {
+    let mut errs = Vec::new();
+    for g in &p.batch.data_groups {
+        if group(conn, &g.hash)?.is_none() {
+            errs.extend(decode_data_group(&g.bytes).err());
+        }
+    }
+    for g in &p.batch.term_groups {
+        if group(conn, &g.hash)?.is_none() {
+            errs.extend(decode_term_group(&g.bytes).err());
+        }
+    }
+    if let Some(e) = errs.into_iter().next() {
+        if e.0 == "nesting too deep" {
+            let names: Vec<&str> = p.forms.iter().map(|f| f.name()).collect();
+            let root = names.first().copied().unwrap_or("");
+            return Err(Diagnostic::new(
+                "store.too_deep",
+                format!(
+                    "{} would be nested too deeply to store (types included)",
+                    names
+                        .iter()
+                        .map(|n| format!("`{n}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+            .at_path(&AstPath::root(root))
+            .hint("its inferred type or body nests past the store's limit; split it up or annotate a smaller type"));
+        }
+        return Err(internal(format!("a new group does not decode: {}", e.0)));
+    }
+    Ok(())
+}
+
 /// Stores a prepared batch's groups, members and dependencies (names are bound separately).
 pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
+    check_decodes(conn, p)?;
     for g in &p.batch.data_groups {
         insert_group(conn, Kind::Data, &g.hash, &g.bytes)?;
     }
@@ -407,6 +447,93 @@ fn add_todo(
     Ok(())
 }
 
+/// The members `p`'s groups refer to outside themselves.
+fn batch_refs(p: &Prepared) -> Vec<MemberRef> {
+    let mut out = Vec::new();
+    for g in &p.batch.data_groups {
+        for m in &g.members {
+            out.extend(data_refs(m, g.hash));
+        }
+    }
+    for g in &p.batch.term_groups {
+        for m in &g.members {
+            out.extend(term_refs(m, g.hash));
+        }
+    }
+    let own: HashSet<Hash> = p
+        .batch
+        .data_groups
+        .iter()
+        .map(|g| g.hash)
+        .chain(p.batch.term_groups.iter().map(|g| g.hash))
+        .collect();
+    out.retain(|m| !own.contains(&m.hash));
+    out
+}
+
+/// When the new version `p` of a group whose current members are `old` would depend, through the
+/// stored dependencies of its references, on one of those `old` members, the name it would
+/// depend on them through: its current name, or `Name#hash` for an old version. Such a move would
+/// close a cycle through stale versions that the hash graph cannot see, so propagation must not
+/// make it.
+fn stale_cycle(conn: &Connection, p: &Prepared, old: &[MemberRef]) -> DbResult<Option<String>> {
+    let mut seen = HashSet::new();
+    for start in batch_refs(p) {
+        let mut stack = vec![start];
+        let mut hit = false;
+        while let Some(m) = stack.pop() {
+            if old.contains(&m) {
+                hit = true;
+                break;
+            }
+            if seen.insert(m) {
+                stack.extend(dependencies(conn, m)?);
+            }
+        }
+        if hit {
+            let Some(row) = member(conn, start)? else {
+                return Ok(Some(unnamed(conn, start)?));
+            };
+            let name = names_pointing_to(conn, row.kind, &start.hash)?
+                .into_iter()
+                .find(|(_, r)| *r == start)
+                .map(|(n, _)| n);
+            return Ok(Some(match name {
+                Some(n) => n,
+                None => unnamed(conn, start)?,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The most group moves one propagation may make before it is taken to be looping.
+fn move_cap(conn: &Connection) -> DbResult<usize> {
+    let n = names(conn, Kind::Data)?.len() + names(conn, Kind::Term)?.len();
+    Ok(10 * n + 100)
+}
+
+fn update_cycle(counts: &HashMap<(Kind, String), usize>) -> Diagnostic {
+    let mut most: Vec<(&(Kind, String), &usize)> = counts.iter().collect();
+    most.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.1.cmp(&b.0.1)));
+    let names: Vec<String> = most
+        .iter()
+        .take(5)
+        .map(|((_, n), c)| match c {
+            1 => format!("`{n}` (once)"),
+            c => format!("`{n}` ({c} times)"),
+        })
+        .collect();
+    Diagnostic::new(
+        "store.update_cycle",
+        format!(
+            "the update kept moving the same names and was stopped: {}",
+            names.join(", ")
+        ),
+    )
+    .hint("nothing was changed; these names likely depend on each other through old versions, so update them first")
+}
+
 /// Re-checks the current dependents of every moved member, one dependent group at a time, until
 /// nothing more moves. A group is re-checked every time one of its dependencies moves, so the
 /// outcome does not depend on the order of the re-checks. This terminates because the current
@@ -415,7 +542,18 @@ fn add_todo(
 /// Groups in todo that use a moved member's *new* version are re-checked too: when an update is
 /// reverted, the dependents it broke point at the version that is current again, and leave todo
 /// if they check.
-fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>) -> DbResult<()> {
+///
+/// A group whose new version would depend on its own current version (through old versions of
+/// other names, which the hash graph does not see as a cycle) is not moved but goes to todo. As
+/// a backstop, more than `cap` group moves fail with `store.update_cycle`.
+fn propagate(
+    conn: &Connection,
+    moved: &mut Vec<Moved>,
+    todo: &mut Vec<TodoItem>,
+    cap: usize,
+) -> DbResult<()> {
+    let mut moves = 0usize;
+    let mut counts: HashMap<(Kind, String), usize> = HashMap::new();
     let mut map: HashMap<MemberRef, MemberRef> = moved
         .iter()
         .filter_map(|m| m.old.filter(|o| *o != m.new).map(|o| (o, m.new)))
@@ -456,6 +594,14 @@ fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>
                     add_todo(conn, todo, kind, &group_names, &describe(&ds))?;
                 }
                 Ok(p) => {
+                    let old: Vec<MemberRef> = group_names.iter().map(|(_, m)| *m).collect();
+                    if let Some(through) = stale_cycle(conn, &p, &old)? {
+                        let reason = format!(
+                            "updating it would make it depend on its own previous version (a cycle through `{through}`)"
+                        );
+                        add_todo(conn, todo, kind, &group_names, &reason)?;
+                        continue;
+                    }
                     let mut pending = map.clone();
                     for (n, old_m) in &group_names {
                         pending.insert(*old_m, p.new_ref(kind, n));
@@ -471,7 +617,14 @@ fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>
                         todo.retain(|t| {
                             !(t.kind == kind && group_names.iter().any(|(n, _)| *n == t.name))
                         });
+                        if !bound.is_empty() {
+                            moves += 1;
+                            if moves > cap {
+                                return Err(update_cycle(&counts));
+                            }
+                        }
                         for mv in bound {
+                            *counts.entry((mv.kind, mv.name.clone())).or_default() += 1;
                             if let Some(o) = mv.old.filter(|o| *o != mv.new) {
                                 map.insert(o, mv.new);
                                 work.push_back((o, false));
@@ -660,6 +813,11 @@ impl Codebase {
     /// reaches the replaced member only through an alias (and is in todo, still pointing at an
     /// old version) can be absorbed and make the update fail. Workaround: fix that name first.
     pub fn update(&mut self, name: &str, source: &str) -> Res<Updated> {
+        self.update_capped(name, source, None)
+    }
+
+    /// `update`, with at most `cap` group moves in propagation (`move_cap` when `None`).
+    fn update_capped(&mut self, name: &str, source: &str, cap: Option<usize>) -> Res<Updated> {
         let forms = parse_program(source)?;
         check_binders(&forms)?;
         let form = match forms.as_slice() {
@@ -712,7 +870,11 @@ impl Codebase {
         store(&tx, &p).map_err(one)?;
         let mut moved = bind(&tx, &p, "update").map_err(one)?;
         let mut todo = Vec::new();
-        propagate(&tx, &mut moved, &mut todo).map_err(one)?;
+        let cap = match cap {
+            Some(c) => c,
+            None => move_cap(&tx).map_err(one)?,
+        };
+        propagate(&tx, &mut moved, &mut todo, cap).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(Updated {
             moved: merge_moves(moved),
@@ -1067,5 +1229,29 @@ impl Codebase {
             .into_iter()
             .map(|(kind, name, reason)| TodoItem { kind, name, reason })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Past the cap on group moves, an update fails with `store.update_cycle`, names the names
+    /// that moved most, and changes nothing.
+    #[test]
+    fn too_many_moves_fail_and_roll_back() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(def a 1)\n(def b (+ a 1))\n(def c (+ b 1))\n(def d (+ c 1))")
+            .unwrap();
+        let before = c.ls("").unwrap();
+        let ds = c.update_capped("a", "(def a 2)", Some(2)).unwrap_err();
+        assert_eq!(ds[0].code, "store.update_cycle");
+        assert!(ds[0].message.contains("`b` (once)"), "{}", ds[0].message);
+        assert_eq!(c.ls("").unwrap(), before);
+        assert_eq!(c.history("a").unwrap().len(), 1);
+        assert!(c.todo().unwrap().is_empty());
+        // The real cap leaves room for this.
+        let u = c.update_capped("a", "(def a 2)", None).unwrap();
+        assert_eq!(u.moved.len(), 4);
     }
 }

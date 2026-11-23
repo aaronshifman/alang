@@ -3,7 +3,7 @@
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::path::AstPath;
-use crate::reader::read_all;
+use crate::reader::{MAX_DEPTH, read_all};
 use crate::sexpr::Sexpr;
 
 /// Reserved words: never usable as variable names.
@@ -122,17 +122,53 @@ fn bx(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
 
-// `expr_from` is on the recursion path for every nested expression. Debug-build frames are large
+/// The most arms one `match`, or constructors one `data`, may have.
+pub const MAX_WIDTH: usize = 1024;
+
+#[inline(never)]
+fn too_deep(path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.too_deep",
+        "expression is nested too deeply once desugared",
+    )
+    .at_path(path)
+    .hint(format!(
+        "each binding of a `let`, parameter of a `fn` and argument of an application nests one \
+         level; the maximum is {MAX_DEPTH}. Split it into smaller definitions"
+    ))
+}
+
+#[inline(never)]
+fn too_large(what: String, path: &AstPath) -> Diagnostic {
+    Diagnostic::new("parse.too_large", what)
+        .at_path(path)
+        .hint(format!(
+            "the maximum is {MAX_WIDTH}; split it into smaller pieces"
+        ))
+}
+
+/// Converts an expression. Its desugared nesting depth is bounded by [`MAX_DEPTH`]: a `let`
+/// with N bindings, a `fn` with N parameters and an application to N arguments each desugar to N
+/// nested nodes, so they count N levels, not one.
+pub fn expr_from(s: &Sexpr, path: &AstPath) -> Result<Expr, Diagnostic> {
+    expr_at(s, path, 0)
+}
+
+// `expr_at` is on the recursion path for every nested expression. Debug-build frames are large
 // (every `Diagnostic` temporary gets its own slot), so the leaf cases and each special form live in
 // separate functions; that keeps the recursive frames small enough for deeply nested literals.
-pub fn expr_from(s: &Sexpr, path: &AstPath) -> Result<Expr, Diagnostic> {
+// `d` is the desugared depth of `s`.
+fn expr_at(s: &Sexpr, path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    if d > MAX_DEPTH {
+        return Err(too_deep(path));
+    }
     match s {
         Sexpr::Int(n) => Ok(Expr::Lit(Lit::Int(check_int(*n, path)?))),
         Sexpr::Float(x) => Ok(Expr::Lit(Lit::Float(*x))),
         Sexpr::Str(v) => Ok(Expr::Lit(Lit::Str(v.clone()))),
         Sexpr::Char(c) => Ok(Expr::Lit(Lit::Char(*c))),
         Sexpr::Symbol(n) => symbol_expr(n, path),
-        Sexpr::List(items) => list_expr(items, path),
+        Sexpr::List(items) => list_expr(items, path, d),
     }
 }
 
@@ -152,44 +188,54 @@ fn symbol_expr(n: &str, path: &AstPath) -> Result<Expr, Diagnostic> {
     }
 }
 
-fn list_expr(items: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+fn list_expr(items: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     match items {
         [] => Err(empty_list(path)),
-        [Sexpr::Symbol(h), rest @ ..] if h == "fn" => fn_from(rest, path),
-        [Sexpr::Symbol(h), rest @ ..] if h == "let" => let_from(rest, path),
-        [Sexpr::Symbol(h), rest @ ..] if h == "match" => match_from(rest, path),
-        [Sexpr::Symbol(h), rest @ ..] if h == "if" => if_from(rest, path),
-        [Sexpr::Symbol(h), rest @ ..] if h == "the" => the_from(rest, path),
-        [Sexpr::Symbol(h), rest @ ..] if h == "quote" => quote_from(rest, path),
-        [Sexpr::Symbol(h), rest @ ..] if h == "splice" => splice_from(rest, path),
-        [Sexpr::Symbol(h), rest @ ..] if is_ctor_name(h) => ctor_from(h, rest, path),
-        [head, rest @ ..] => app_from(head, rest, path),
+        [Sexpr::Symbol(h), rest @ ..] if h == "fn" => fn_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "let" => let_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "match" => match_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "if" => if_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "the" => the_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "quote" => quote_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "splice" => splice_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if is_ctor_name(h) => ctor_from(h, rest, path, d),
+        [head, rest @ ..] => app_from(head, rest, path, d),
     }
 }
 
-fn quote_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+fn quote_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     match rest {
-        [e] => Ok(Expr::Quote(bx(expr_from(e, &path.quoted())?))),
+        [e] => Ok(Expr::Quote(bx(expr_at(e, &path.quoted(), d + 1)?))),
         _ => Err(bad_form("quote", "(quote EXPR)", path)),
     }
 }
 
-fn splice_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+fn splice_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     match rest {
-        [e] => Ok(Expr::Splice(bx(expr_from(e, &path.spliced())?))),
+        [e] => Ok(Expr::Splice(bx(expr_at(e, &path.spliced(), d + 1)?))),
         _ => Err(bad_form("splice", "(splice EXPR)", path)),
     }
 }
 
-fn ctor_from(name: &str, args: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
-    Ok(Expr::Ctor(name.to_string(), args_from(args, path)?))
+fn ctor_from(name: &str, args: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    let mut out = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        out.push(expr_at(a, &path.arg(i), d + 1)?);
+    }
+    Ok(Expr::Ctor(name.to_string(), out))
 }
 
-fn app_from(head: &Sexpr, args: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
-    Ok(Expr::App(
-        bx(expr_from(head, &path.head())?),
-        args_from(args, path)?,
-    ))
+/// `(f a1 ... aN)` desugars to N nested applications: `aN` is one level down, `a1` and `f` are
+/// N levels down.
+fn app_from(head: &Sexpr, args: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    let n = args.len().max(1);
+    // An explicit loop (not `map().collect()`): iterator adapter frames are large in debug builds
+    // and this sits on the recursion path for nested applications.
+    let mut out = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        out.push(expr_at(a, &path.arg(i), d + n - i)?);
+    }
+    Ok(Expr::App(bx(expr_at(head, &path.head(), d + n)?), out))
 }
 
 #[inline(never)]
@@ -199,38 +245,29 @@ fn empty_list(path: &AstPath) -> Diagnostic {
         .hint("use `unit` for the unit value")
 }
 
-fn if_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+fn if_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     match rest {
         [c, t, e] => Ok(Expr::If(
-            bx(expr_from(c, &path.cond())?),
-            bx(expr_from(t, &path.then_branch())?),
-            bx(expr_from(e, &path.else_branch())?),
+            bx(expr_at(c, &path.cond(), d + 1)?),
+            bx(expr_at(t, &path.then_branch(), d + 1)?),
+            bx(expr_at(e, &path.else_branch(), d + 1)?),
         )),
         _ => Err(bad_form("if", "(if COND THEN ELSE)", path)),
     }
 }
 
-fn the_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+fn the_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     match rest {
         [t, e] => Ok(Expr::The(
             type_from(t, &path.ann())?,
-            bx(expr_from(e, &path.expr())?),
+            bx(expr_at(e, &path.expr(), d + 1)?),
         )),
         _ => Err(bad_form("the", "(the TYPE EXPR)", path)),
     }
 }
 
-fn args_from(args: &[Sexpr], path: &AstPath) -> Result<Vec<Expr>, Diagnostic> {
-    // An explicit loop (not `map().collect()`): iterator adapter frames are large in debug builds
-    // and this sits on the recursion path for nested applications.
-    let mut out = Vec::with_capacity(args.len());
-    for (i, a) in args.iter().enumerate() {
-        out.push(expr_from(a, &path.arg(i))?);
-    }
-    Ok(out)
-}
-
-fn fn_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+/// `(fn (p1 ... pN) body)` desugars to N nested lambdas.
+fn fn_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     let [Sexpr::List(params), body] = rest else {
         return Err(bad_form("fn", "(fn (PARAM ...) BODY)", path));
     };
@@ -247,10 +284,13 @@ fn fn_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
             }
         }
     }
-    Ok(Expr::Fn(names, bx(expr_from(body, &path.fn_body())?)))
+    let depth = d + names.len().max(1);
+    Ok(Expr::Fn(names, bx(expr_at(body, &path.fn_body(), depth)?)))
 }
 
-fn let_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+/// `(let ((n1 e1) ... (nN eN)) body)` desugars to N nested lets: `ei` is i levels down and the
+/// body N levels down.
+fn let_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     let shape = "(let ((NAME EXPR) ...) BODY)";
     let [Sexpr::List(binds), body] = rest else {
         return Err(bad_form("let", shape, path));
@@ -271,12 +311,15 @@ fn let_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
         let Some((n, e)) = pair else {
             return Err(bad_form("let", shape, &bpath));
         };
-        out.push((n.clone(), expr_from(e, &bpath)?));
+        out.push((n.clone(), expr_at(e, &bpath, d + 1 + i)?));
     }
-    Ok(Expr::Let(out, bx(expr_from(body, &path.let_body())?)))
+    Ok(Expr::Let(
+        out,
+        bx(expr_at(body, &path.let_body(), d + binds.len())?),
+    ))
 }
 
-fn match_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
+fn match_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     let shape = "(match EXPR (PATTERN EXPR) ...)";
     let [scrut, arms @ ..] = rest else {
         return Err(bad_form("match", shape, path));
@@ -284,7 +327,13 @@ fn match_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
     if arms.is_empty() {
         return Err(bad_form("match", shape, path));
     }
-    let scrut = expr_from(scrut, &path.scrutinee())?;
+    if arms.len() > MAX_WIDTH {
+        return Err(too_large(
+            format!("this `match` has {} arms", arms.len()),
+            path,
+        ));
+    }
+    let scrut = expr_at(scrut, &path.scrutinee(), d + 1)?;
     let mut out = Vec::new();
     for (i, a) in arms.iter().enumerate() {
         let apath = path.arm(i);
@@ -296,7 +345,7 @@ fn match_from(rest: &[Sexpr], path: &AstPath) -> Result<Expr, Diagnostic> {
         };
         out.push(Arm {
             pat: pattern_from(p, &apath.pat())?,
-            rhs: expr_from(r, &apath.rhs())?,
+            rhs: expr_at(r, &apath.rhs(), d + 1)?,
         });
     }
     Ok(Expr::Match(bx(scrut), out))
@@ -445,6 +494,12 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
         _ => return Err(bad_form("data", shape, form_path)),
     };
     let path = AstPath::root(name.clone());
+    if ctors.len() > MAX_WIDTH {
+        return Err(too_large(
+            format!("`{name}` has {} constructors", ctors.len()),
+            &path,
+        ));
+    }
     let mut out = Vec::new();
     for (i, c) in ctors.iter().enumerate() {
         let cpath = path.ctor(i);

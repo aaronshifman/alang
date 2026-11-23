@@ -153,7 +153,17 @@ impl Tvs {
         self.floor = Some(prev.map_or(floor, |p| p.max(floor)));
         let r = self.unify(info, a, b);
         self.refining = false;
-        if self.eq_log.len() == before {
+        // Keep the floor only if an equation constrains a skolem from outside this pattern (an
+        // annotation skolem, or one from an enclosing arm: level below `floor`). Equations on
+        // the pattern's own fresh skolems (e.g. `a := Int` from a concrete scrutinee) say
+        // nothing about outer types, so outer variables may still be bound. That is sound
+        // because, while those equations are in force, `bind` stores zonked types (so an outer
+        // variable never captures the skolem itself) and the escape check resolves through
+        // equations (so an unbound own skolem still cannot escape).
+        let outer_equation = self.eq_log[before..]
+            .iter()
+            .any(|id| self.skolems[*id as usize].level < floor);
+        if !outer_equation {
             self.floor = prev;
         }
         r

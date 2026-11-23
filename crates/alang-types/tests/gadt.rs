@@ -378,3 +378,25 @@ fn refining_patterns_cannot_refine_an_existential() {
         )]))
     );
 }
+
+#[test]
+fn equations_on_a_patterns_own_skolems_keep_outer_variables_bindable() {
+    assert_eq!(
+        run(&format!(
+            "{LIST}(data (T t) (TL : (forall (a) (-> a (T (List a))))))\n\
+             (def g : (-> (T (List Int)) Int) (fn (e) (let ((r (match e ((TL x) x)))) (+ r 1))))"
+        )),
+        Ok(pairs(&[("g", "(-> (T (List Int)) Int)")]))
+    );
+}
+
+#[test]
+fn equations_on_a_patterns_own_skolems_keep_the_match_result_bindable() {
+    assert_eq!(
+        run(
+            "(data (Pr a b) (P a b))\n(data (Ex t) (Pa : (forall (a b) (-> a b (Ex (Pr a b))))))\n\
+             (def k (fn (e) (match (the (Ex (Pr Int Int)) e) ((Pa x y) x))))"
+        ),
+        Ok(pairs(&[("k", "(-> (Ex (Pr Int Int)) Int)")]))
+    );
+}

@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use alang_syntax::{
-    AstPath, Diagnostic, TopLevel, Type as SType, is_ctor_name, is_valid_symbol, is_var_name,
-    parse_program, parse_type,
+    AstPath, CtorDecl, Diagnostic, TopLevel, Type as SType, is_ctor_name, is_valid_symbol,
+    is_var_name, parse_program, parse_type,
 };
 use alang_types::{BUILTIN_TYPES, Checked, Env, Tvs, Ty, check_program, convert_type, type_text};
 use rusqlite::Connection;
@@ -248,7 +248,7 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
 ///
 /// A name that already points at its new member with the same source is a no-op: its todo entry
 /// is still cleared, but nothing is logged and no `Moved` is reported for it. Propagation
-/// (Task 4) relies on this to tell real moves from re-checks that changed nothing.
+/// relies on this to tell real moves from re-checks that changed nothing.
 pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec<Moved>> {
     let mut out = Vec::new();
     let all = p
@@ -274,6 +274,33 @@ pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec
         });
     }
     Ok(out)
+}
+
+/// Rejects binder names containing `#`, which is reserved for the `Name#hash` display names of
+/// old versions.
+fn check_binders(forms: &[TopLevel]) -> Res<()> {
+    let mut errs = Vec::new();
+    for f in forms {
+        let mut names = vec![f.name()];
+        if let TopLevel::Data(d) = f {
+            names.extend(d.ctors.iter().map(|c| match c {
+                CtorDecl::Plain { name, .. } | CtorDecl::Gadt { name, .. } => name.as_str(),
+            }));
+        }
+        for n in names.into_iter().filter(|n| n.contains('#')) {
+            errs.push(hash_in_name(n, f.name()));
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+fn hash_in_name(name: &str, root: &str) -> Diagnostic {
+    Diagnostic::new(
+        "store.invalid_name",
+        format!("`{name}` may not contain `#`"),
+    )
+    .at_path(&AstPath::root(root))
+    .hint("`#` is reserved for old versions, which are shown as `Name#hash`")
 }
 
 fn not_found(conn: &Connection, name: &str) -> Diagnostic {
@@ -403,7 +430,12 @@ fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>
                 .map(|(n, _)| stored_form(conn, kind, n))
                 .collect::<DbResult<Vec<_>>>()?;
             match prepare(conn, forms) {
-                Err(ds) => add_todo(conn, todo, kind, &group_names, &describe(&ds))?,
+                Err(ds) => {
+                    if let Some(d) = ds.iter().find(|d| d.code == "internal") {
+                        return Err(d.clone());
+                    }
+                    add_todo(conn, todo, kind, &group_names, &describe(&ds))?;
+                }
                 Ok(p) => {
                     let mut pending = map.clone();
                     for (n, old_m) in &group_names {
@@ -545,7 +577,7 @@ fn renamed_form(
                     "renaming `{old}` to `{new}` would be captured by a local `{new}` in `{binding}`"
                 ),
             )
-            .at_path(&AstPath::root(old))
+            .at_path(&AstPath::root(binding))
             .hint("choose a name that is not used as a local there")
         }),
         Kind::Data => Ok(rename_type(form, old, new)),
@@ -569,6 +601,7 @@ impl Codebase {
     /// already named.
     pub fn define(&mut self, source: &str) -> Res<Defined> {
         let forms = parse_program(source)?;
+        check_binders(&forms)?;
         let mut errs = Vec::new();
         for f in &forms {
             if get_name(&self.conn, kind_of(f), f.name())
@@ -597,7 +630,8 @@ impl Codebase {
     }
 
     /// Replaces `name` with the single form in `source`, then re-checks everything that depends
-    /// on it (see the plan's design decisions).
+    /// on it. A dependent whose re-check fails goes to todo; one whose type is unchanged is
+    /// re-bound silently; one whose type changes goes to todo too.
     ///
     /// If the new form would close a cycle, the current names on that cycle are re-checked with
     /// it as one mutually recursive group ("absorbed"); if any of them fails, the update fails.
@@ -607,6 +641,7 @@ impl Codebase {
     /// old version) can be absorbed and make the update fail. Workaround: fix that name first.
     pub fn update(&mut self, name: &str, source: &str) -> Res<Updated> {
         let forms = parse_program(source)?;
+        check_binders(&forms)?;
         let form = match forms.as_slice() {
             [f] => f.clone(),
             _ => {
@@ -675,6 +710,9 @@ impl Codebase {
                 Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
                 Kind::Data => is_ctor_name(new) && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new),
             };
+        if new.contains('#') {
+            return Err(one(hash_in_name(new, old)));
+        }
         if !valid {
             return Err(one(
                 Diagnostic::new(
@@ -690,7 +728,18 @@ impl Codebase {
         }
         let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
         let Some(m) = get_name(&tx, kind, old).map_err(one)? else {
-            return Err(one(not_found(&tx, old)));
+            let mut d = not_found(&tx, old);
+            let other = match kind {
+                Kind::Term => Kind::Data,
+                Kind::Data => Kind::Term,
+            };
+            if get_name(&tx, other, old).map_err(one)?.is_some() {
+                d = d.hint(match kind {
+                    Kind::Term => format!("`{old}` is a data type, not a definition"),
+                    Kind::Data => format!("`{old}` is a definition, not a data type"),
+                });
+            }
+            return Err(one(d));
         };
         if get_name(&tx, kind, new).map_err(one)?.is_some() {
             return Err(one(Diagnostic::new(

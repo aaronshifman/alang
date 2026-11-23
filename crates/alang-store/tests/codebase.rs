@@ -489,10 +489,9 @@ fn rename_errors() {
     let mut c = cb();
     c.define("(def one 1)\n(def two (fn (x) (+ one x)))")
         .unwrap();
-    assert_eq!(
-        code(c.rename(Kind::Term, "one", "x")),
-        "store.rename_capture"
-    );
+    let e = c.rename(Kind::Term, "one", "x").unwrap_err();
+    assert_eq!(e[0].code, "store.rename_capture");
+    assert_eq!(e[0].path.as_deref(), Some("two"));
     assert!(c.view("one").is_ok(), "a refused rename changes nothing");
     assert_eq!(
         code(c.rename(Kind::Term, "one", "Uno")),
@@ -674,4 +673,58 @@ fn find_matches_old_types_by_their_hash_names() {
         |p: &str| -> Vec<String> { c.find(p).unwrap().into_iter().map(|i| i.name).collect() };
     assert_eq!(names(&format!("(-> {old} String)")), ["name-of"]);
     assert!(names("(-> Color String)").is_empty());
+}
+
+#[test]
+fn rename_rejects_the_display_name_separator() {
+    let mut c = cb();
+    c.define(
+        "(data Color (Red) (Green))\n\
+         (def name-of (fn (c) (match c ((Red) \"r\") ((Green) \"g\"))))",
+    )
+    .unwrap();
+    c.update("Color", "(data Color (Red) (Green) (Blue))")
+        .unwrap();
+    let e = c.rename(Kind::Data, "Color", "Color#205ecb3f").unwrap_err();
+    assert_eq!(e[0].code, "store.invalid_name");
+    assert!(e[0].hint.as_deref().unwrap().contains('#'));
+    assert!(c.view("Color").is_ok());
+}
+
+#[test]
+fn define_and_update_reject_hash_in_binders() {
+    let mut c = cb();
+    let r = c.define("(def a#b 1)");
+    assert_eq!(code(r), "store.invalid_name");
+    assert_eq!(code(c.define("(data C#x (A))")), "store.invalid_name");
+    assert_eq!(code(c.define("(data C (A#x))")), "store.invalid_name");
+    assert_eq!(code(c.define("(data C (A#x : C))")), "store.invalid_name");
+    c.define("(def a 1)").unwrap();
+    assert_eq!(code(c.update("a#b", "(def a#b 2)")), "store.invalid_name");
+    assert_eq!(
+        code(c.update("a", "(def a 2)\n(def b#c 1)")),
+        "store.invalid_name"
+    );
+    assert_eq!(
+        code(c.define("(def a#b 1)\n(def a 1)")),
+        "store.invalid_name"
+    );
+}
+
+#[test]
+fn rename_with_the_wrong_kind_says_so() {
+    let mut c = cb();
+    c.define("(data Color (Red))\n(def one 1)").unwrap();
+    let e = c.rename(Kind::Term, "Color", "colour").unwrap_err();
+    assert_eq!(e[0].code, "store.not_found");
+    assert_eq!(
+        e[0].hint.as_deref(),
+        Some("`Color` is a data type, not a definition")
+    );
+    let e = c.rename(Kind::Data, "one", "Uno").unwrap_err();
+    assert_eq!(e[0].code, "store.not_found");
+    assert_eq!(
+        e[0].hint.as_deref(),
+        Some("`one` is a definition, not a data type")
+    );
 }

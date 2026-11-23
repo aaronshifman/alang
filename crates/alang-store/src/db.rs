@@ -448,7 +448,7 @@ mod tests {
             None,
             "namespaces are separate"
         );
-        set_name(&c, Kind::Term, "f", None, "rename").unwrap();
+        set_name(&c, Kind::Term, "f", None, "rename to g").unwrap();
         assert_eq!(get_name(&c, Kind::Term, "f").unwrap(), None);
         let log = log(&c, "f").unwrap();
         assert_eq!(log.len(), 3);

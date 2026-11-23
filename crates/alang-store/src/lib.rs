@@ -11,6 +11,7 @@ mod group;
 mod hash;
 mod hir;
 mod refs;
+mod rename;
 mod view;
 
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};

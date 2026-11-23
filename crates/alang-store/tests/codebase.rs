@@ -448,3 +448,91 @@ fn absorbed_failures_explain_the_recheck() {
         "{d:?}"
     );
 }
+
+#[test]
+fn renaming_a_definition_rewrites_its_users() {
+    let mut c = cb();
+    c.define("(def one 1)\n(def two (+ one 1))").unwrap();
+    let h = c.view("one").unwrap().item.hash;
+    c.rename(Kind::Term, "one", "uno").unwrap();
+    assert_eq!(code(c.view("one").map_err(|d| vec![d])), "store.not_found");
+    assert_eq!(c.view("uno").unwrap().item.hash, h, "renaming keeps hashes");
+    assert_eq!(c.view("two").unwrap().source, "(def two (+ uno 1))");
+    let u = c.update("uno", "(def uno 7)").unwrap();
+    assert_eq!(moved_names(&u), ["two", "uno"]);
+}
+
+#[test]
+fn renaming_a_type_rewrites_annotations() {
+    let mut c = cb();
+    c.define(&format!(
+        "{LIST}\n(def lens : (forall (a) (-> (List a) Int)) (fn (xs) 0))"
+    ))
+    .unwrap();
+    c.rename(Kind::Data, "List", "Seq").unwrap();
+    assert_eq!(
+        c.view("lens").unwrap().item.type_text,
+        "(forall (a) (-> (Seq a) Int))"
+    );
+    assert_eq!(
+        c.view("lens").unwrap().source,
+        "(def lens : (forall (a) (-> (Seq a) Int)) (fn (xs) 0))"
+    );
+    assert_eq!(
+        c.view("Seq").unwrap().source,
+        "(data (Seq a) (Nil) (Cons a (Seq a)))"
+    );
+}
+
+#[test]
+fn rename_errors() {
+    let mut c = cb();
+    c.define("(def one 1)\n(def two (fn (x) (+ one x)))")
+        .unwrap();
+    assert_eq!(
+        code(c.rename(Kind::Term, "one", "x")),
+        "store.rename_capture"
+    );
+    assert!(c.view("one").is_ok(), "a refused rename changes nothing");
+    assert_eq!(
+        code(c.rename(Kind::Term, "one", "Uno")),
+        "store.invalid_name"
+    );
+    assert_eq!(code(c.rename(Kind::Term, "one", "+")), "store.invalid_name");
+    assert_eq!(
+        code(c.rename(Kind::Term, "one", "two")),
+        "store.name_exists"
+    );
+    assert_eq!(code(c.rename(Kind::Term, "zero", "nil")), "store.not_found");
+}
+
+#[test]
+fn renaming_one_alias_leaves_the_others_alone() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.define("(def g 1)").unwrap();
+    c.rename(Kind::Term, "f", "k").unwrap();
+    assert_eq!(c.view("g").unwrap().source, "(def g 1)");
+    assert_eq!(c.view("k").unwrap().source, "(def k 1)");
+    let h = c.history("k").unwrap();
+    assert_eq!(h.last().unwrap().cause, "rename from f");
+    assert_eq!(c.history("f").unwrap().last().unwrap().cause, "rename to k");
+}
+
+#[test]
+fn renaming_rewrites_names_in_todo() {
+    let mut c = cb();
+    c.define("(def f 1)\n(def g (+ f 1))").unwrap();
+    let u = c.update("f", "(def f \"s\")").unwrap();
+    assert_eq!(u.todo.len(), 1);
+    c.rename(Kind::Term, "f", "k").unwrap();
+    assert_eq!(c.view("g").unwrap().source, "(def g (+ k 1))");
+    let src = c.view("g").unwrap().source;
+    let u = c.update("k", "(def k 2)").unwrap();
+    assert_eq!(moved_names(&u), ["k"]);
+    assert_eq!(c.todo().unwrap().len(), 1);
+    assert_eq!(c.todo().unwrap()[0].name, "g");
+    c.update("g", &src).unwrap();
+    assert!(c.todo().unwrap().is_empty());
+    assert_eq!(dependency_names(&c, "g"), ["k"]);
+}

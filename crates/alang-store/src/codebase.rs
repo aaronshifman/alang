@@ -3,14 +3,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use alang_syntax::{AstPath, Diagnostic, TopLevel, parse_program};
-use alang_types::{Checked, Env, check_program, type_text};
+use alang_syntax::{
+    AstPath, Diagnostic, TopLevel, is_ctor_name, is_valid_symbol, is_var_name, parse_program,
+};
+use alang_types::{BUILTIN_TYPES, Checked, Env, check_program, type_text};
 use rusqlite::Connection;
 
 use crate::batch::{HashError, HashedBatch, hash_batch};
 use crate::db::*;
 use crate::hash::Hash;
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
+use crate::rename::{rename_term, rename_type};
 use crate::suggest_name;
 use crate::view::{View, load_data_group, load_term_group, load_view, unnamed};
 
@@ -508,6 +511,30 @@ fn merge_moves(moved: Vec<Moved>) -> Vec<Moved> {
     out
 }
 
+/// `form` with `kind`'s name `old` renamed to `new`, or `store.rename_capture` naming `binding`
+/// if a local binder there would capture `new`.
+fn renamed_form(
+    form: &TopLevel,
+    kind: Kind,
+    old: &str,
+    new: &str,
+    binding: &str,
+) -> Result<TopLevel, Diagnostic> {
+    match kind {
+        Kind::Term => rename_term(form, old, new).ok_or_else(|| {
+            Diagnostic::new(
+                "store.rename_capture",
+                format!(
+                    "renaming `{old}` to `{new}` would be captured by a local `{new}` in `{binding}`"
+                ),
+            )
+            .at_path(&AstPath::root(old))
+            .hint("choose a name that is not used as a local there")
+        }),
+        Kind::Data => Ok(rename_type(form, old, new)),
+    }
+}
+
 impl Codebase {
     pub fn open(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
         let conn = Connection::open(path).map_err(internal)?;
@@ -619,6 +646,78 @@ impl Codebase {
             moved: merge_moves(moved),
             todo,
         })
+    }
+
+    /// Renames a data type or definition. Hashes don't change. The renamed binding's own source
+    /// is rewritten (its binder and any self-reference), and so is every current binding whose
+    /// source mentions `old` free, so later re-checks still resolve. Other aliases of the renamed
+    /// member keep their sources.
+    pub fn rename(&mut self, kind: Kind, old: &str, new: &str) -> Res<()> {
+        let valid = is_valid_symbol(new)
+            && match kind {
+                Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
+                Kind::Data => is_ctor_name(new) && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new),
+            };
+        if !valid {
+            return Err(one(
+                Diagnostic::new(
+                    "store.invalid_name",
+                    format!("`{new}` is not a valid {} name", kind.as_str()),
+                )
+                .at_path(&AstPath::root(old))
+                .hint(match kind {
+                    Kind::Term => "definition names start with a lowercase letter or symbol and may not be built-ins",
+                    Kind::Data => "type names start with an uppercase letter and may not be built-in types",
+                }),
+            ));
+        }
+        let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
+        let Some(m) = get_name(&tx, kind, old).map_err(one)? else {
+            return Err(one(not_found(&tx, old)));
+        };
+        if get_name(&tx, kind, new).map_err(one)?.is_some() {
+            return Err(one(Diagnostic::new(
+                "store.name_exists",
+                format!("`{new}` is already defined"),
+            )
+            .at_path(&AstPath::root(new))));
+        }
+        let own = stored_form(&tx, kind, old).map_err(one)?;
+        let own = renamed_form(&own, kind, old, new, old).map_err(one)?;
+        set_name(&tx, kind, old, None, &format!("rename to {new}")).map_err(one)?;
+        set_name(
+            &tx,
+            kind,
+            new,
+            Some((m, &own.to_sexpr().to_string())),
+            &format!("rename from {old}"),
+        )
+        .map_err(one)?;
+        rename_todo(&tx, kind, old, new).map_err(one)?;
+        // Every other current binding whose source mentions `old` free: terms can only be
+        // mentioned by terms; data types by both.
+        let scopes: &[Kind] = match kind {
+            Kind::Term => &[Kind::Term],
+            Kind::Data => &[Kind::Data, Kind::Term],
+        };
+        for &k in scopes {
+            for (n, _) in names(&tx, k).map_err(one)? {
+                if k == kind && n == new {
+                    continue;
+                }
+                let form = stored_form(&tx, k, &n).map_err(one)?;
+                let src = form.to_sexpr().to_string();
+                let renamed = renamed_form(&form, kind, old, new, &n)
+                    .map_err(one)?
+                    .to_sexpr()
+                    .to_string();
+                if renamed != src {
+                    set_name_source(&tx, k, &n, &renamed).map_err(one)?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| one(internal(e)))?;
+        Ok(())
     }
 
     /// The checker environment of the current namespace (for evaluating expressions).

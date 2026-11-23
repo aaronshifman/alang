@@ -126,4 +126,30 @@ fn aliases_keep_their_own_source() {
     assert_eq!(f.source, "(def f 1)");
     assert_eq!(g.source, "(def g 1)");
     assert_eq!(f.item.hash, g.item.hash);
+    assert_eq!(c.view("g").unwrap().item.name, "g");
+}
+
+#[test]
+fn dependencies_list_every_alias_of_a_member() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.define("(def g 1)").unwrap();
+    c.define("(def h (+ g 1))").unwrap();
+    let deps: Vec<String> = c
+        .dependencies("h")
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    assert_eq!(deps, ["f", "g"]);
+}
+
+#[test]
+fn first_order_survives_across_defines() {
+    let mut c = cb();
+    c.define("(data Fun (Wrap (-> Int Int)))").unwrap();
+    assert_eq!(
+        code(c.define("(def bad (eq (Wrap (fn (x) x)) (Wrap (fn (x) x))))")),
+        "type.not_first_order"
+    );
 }

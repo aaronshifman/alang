@@ -11,7 +11,7 @@ use crate::db::*;
 use crate::hash::Hash;
 use crate::refs::{data_refs, term_refs};
 use crate::suggest_name;
-use crate::view::{View, load_view, unnamed};
+use crate::view::{View, load_data_group, load_view, unnamed};
 
 pub struct Codebase {
     conn: Connection,
@@ -116,7 +116,7 @@ impl Prepared {
             .iter()
             .find(|f| f.name() == name)
             .map(|f| f.to_sexpr().to_string())
-            .unwrap_or_default()
+            .expect("source_of: the batch has a form defining this name")
     }
 
     fn items(&self) -> Vec<Item> {
@@ -221,6 +221,10 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
 }
 
 /// Points every name the batch defines at its new member, clearing its todo entry.
+///
+/// A name that already points at its new member with the same source is a no-op: its todo entry
+/// is still cleared, but nothing is logged and no `Moved` is reported for it. Propagation
+/// (Task 4) relies on this to tell real moves from re-checks that changed nothing.
 pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec<Moved>> {
     let mut out = Vec::new();
     let all = p
@@ -232,8 +236,12 @@ pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec
     for (kind, (name, h, i)) in all {
         let new = MemberRef { hash: *h, idx: *i };
         let old = get_name(conn, kind, name)?;
-        set_name(conn, kind, name, Some((new, &p.source_of(name))), cause)?;
+        let source = p.source_of(name);
         clear_todo(conn, kind, name)?;
+        if old == Some(new) && name_source(conn, kind, name)?.as_deref() == Some(source.as_str()) {
+            continue;
+        }
+        set_name(conn, kind, name, Some((new, &source)), cause)?;
         out.push(Moved {
             kind,
             name: name.clone(),
@@ -312,39 +320,75 @@ impl Codebase {
         Err(not_found(&self.conn, name))
     }
 
-    /// Describes a member: its current name (or `Name#hash`) and its type.
-    fn item(&self, view: &View, m: MemberRef) -> Result<Item, Diagnostic> {
-        let row = member(&self.conn, m)?.ok_or_else(|| internal("missing member row"))?;
-        let current = names_pointing_to(&self.conn, row.kind, &m.hash)?
-            .into_iter()
-            .find(|(_, r)| *r == m)
-            .map(|(n, _)| n);
-        let name = match &current {
-            Some(n) => n.clone(),
+    /// Describes member `m` under `name` (a current name bound to it), or under its
+    /// `Name#hash` display name when `name` is `None`.
+    fn item(
+        &self,
+        view: &View,
+        m: MemberRef,
+        kind: Kind,
+        name: Option<String>,
+    ) -> Result<Item, Diagnostic> {
+        let current = name.is_some();
+        let name = match name {
+            Some(n) => n,
             None => unnamed(&self.conn, m)?,
         };
-        let type_text = match row.kind {
-            Kind::Term => current
-                .as_ref()
-                .and_then(|n| view.env.globals.get(n))
+        let type_text = match kind {
+            Kind::Term => view
+                .env
+                .globals
+                .get(&name)
+                .filter(|_| current)
                 .map(|s| type_text(&s.to_surface()))
                 .unwrap_or_default(),
             Kind::Data => {
-                let n = view
-                    .data_names
-                    .get(&m)
-                    .cloned()
-                    .unwrap_or_else(|| name.clone());
-                data_head(&n, view.env.data(&n).map_or(0, |d| d.params.len()))
+                let arity = match view.data_names.get(&m).and_then(|n| view.env.data(n)) {
+                    Some(d) => d.params.len(),
+                    None => {
+                        load_data_group(&self.conn, m.hash)?
+                            .get(m.idx as usize)
+                            .ok_or_else(|| internal("member index out of range"))?
+                            .params as usize
+                    }
+                };
+                data_head(&name, arity)
             }
         };
         Ok(Item {
-            kind: row.kind,
+            kind,
             name,
             hash: m.hash,
             idx: m.idx,
             type_text,
         })
+    }
+
+    /// One item per current name bound to `m`, or its `Name#hash` display when it has none.
+    fn items_of(&self, view: &View, m: MemberRef) -> Result<Vec<Item>, Diagnostic> {
+        let row = member(&self.conn, m)?.ok_or_else(|| internal("missing member row"))?;
+        let current: Vec<String> = names_pointing_to(&self.conn, row.kind, &m.hash)?
+            .into_iter()
+            .filter(|(_, r)| *r == m)
+            .map(|(n, _)| n)
+            .collect();
+        if current.is_empty() {
+            return Ok(vec![self.item(view, m, row.kind, None)?]);
+        }
+        current
+            .into_iter()
+            .map(|n| self.item(view, m, row.kind, Some(n)))
+            .collect()
+    }
+
+    /// Items for every member in `ms`, sorted by name.
+    fn items_sorted(&self, view: &View, ms: Vec<MemberRef>) -> Result<Vec<Item>, Diagnostic> {
+        let mut out = Vec::new();
+        for m in ms {
+            out.extend(self.items_of(view, m)?);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
     }
 
     pub fn view(&self, name: &str) -> Result<Viewed, Diagnostic> {
@@ -353,7 +397,7 @@ impl Codebase {
         let source =
             name_source(&self.conn, kind, name)?.ok_or_else(|| internal("missing name source"))?;
         Ok(Viewed {
-            item: self.item(&view, m)?,
+            item: self.item(&view, m, kind, Some(name.to_string()))?,
             source,
         })
     }
@@ -365,9 +409,7 @@ impl Codebase {
         for kind in [Kind::Data, Kind::Term] {
             for (n, m) in names(&self.conn, kind)? {
                 if n.starts_with(prefix) {
-                    let mut item = self.item(&view, m)?;
-                    item.name = n;
-                    out.push(item);
+                    out.push(self.item(&view, m, kind, Some(n))?);
                 }
             }
         }
@@ -378,19 +420,13 @@ impl Codebase {
     pub fn dependents(&self, name: &str) -> Result<Vec<Item>, Diagnostic> {
         let (_, m) = self.lookup(name)?;
         let view = load_view(&self.conn, &[])?;
-        dependents(&self.conn, m)?
-            .into_iter()
-            .map(|d| self.item(&view, d))
-            .collect()
+        self.items_sorted(&view, dependents(&self.conn, m)?)
     }
 
     pub fn dependencies(&self, name: &str) -> Result<Vec<Item>, Diagnostic> {
         let (_, m) = self.lookup(name)?;
         let view = load_view(&self.conn, &[])?;
-        dependencies(&self.conn, m)?
-            .into_iter()
-            .map(|d| self.item(&view, d))
-            .collect()
+        self.items_sorted(&view, dependencies(&self.conn, m)?)
     }
 
     pub fn history(&self, name: &str) -> Result<Vec<LogEntry>, Diagnostic> {

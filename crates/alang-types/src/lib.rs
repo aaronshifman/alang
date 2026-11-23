@@ -27,5 +27,5 @@ pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo};
 pub use print::{Namer, type_text};
 pub use program::{Checked, CheckedDef, check_expr, check_program};
 pub use suggest::suggest;
-pub use ty::{Scheme, SchemeVar, TvId, Tvs, Ty, letter_name, subst_gen};
+pub use ty::{LocalMark, Scheme, SchemeVar, TvId, Tvs, Ty, letter_name, subst_gen};
 pub use unify::{ConInfo, UnifyError};

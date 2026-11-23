@@ -112,6 +112,11 @@ pub(crate) struct VarSlot {
 #[derive(Debug, Clone)]
 pub(crate) struct SkolemSlot {
     pub(crate) first_order: bool,
+    /// Let-level of the scope that introduced the skolem. A variable of a shallower level may not
+    /// be bound to a type containing it (the escape check).
+    pub(crate) level: u32,
+    /// A local type equation (from a GADT match arm) currently in force.
+    pub(crate) binding: Option<Ty>,
 }
 
 /// Owns every unification variable and skolem of one checking session.
@@ -119,6 +124,19 @@ pub(crate) struct SkolemSlot {
 pub struct Tvs {
     pub(crate) vars: Vec<VarSlot>,
     pub(crate) skolems: Vec<SkolemSlot>,
+    /// Skolems bound by local equations, in binding order; undone by `restore_local`.
+    pub(crate) eq_log: Vec<u32>,
+    /// While set, unbound variables of a lower level may not be bound (a GADT refinement is in force).
+    pub(crate) floor: Option<u32>,
+    /// Inside `unify_refining`: unbound skolems may be bound, as local equations.
+    pub(crate) refining: bool,
+}
+
+/// Refinement state saved when a match arm starts and restored when it ends.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalMark {
+    log: usize,
+    floor: Option<u32>,
 }
 
 impl Tvs {
@@ -140,10 +158,24 @@ impl Tvs {
         Ty::Var(id)
     }
 
+    /// A skolem for an annotation's type variable (level 0: it can never escape).
     pub fn fresh_skolem(&mut self, name: &str) -> Ty {
+        self.fresh_skolem_at(name, 0)
+    }
+
+    /// A skolem introduced at `level`, e.g. an existential type unpacked by a match arm.
+    pub fn fresh_skolem_at(&mut self, name: &str, level: u32) -> Ty {
         let id = self.skolems.len() as u32;
-        self.skolems.push(SkolemSlot { first_order: false });
+        self.skolems.push(SkolemSlot {
+            first_order: false,
+            level,
+            binding: None,
+        });
         Ty::Skolem(id, name.to_string())
+    }
+
+    pub fn skolem_level(&self, id: u32) -> u32 {
+        self.skolems[id as usize].level
     }
 
     pub fn level(&self, v: TvId) -> u32 {
@@ -158,16 +190,36 @@ impl Tvs {
         self.skolems[id as usize].first_order
     }
 
-    /// Follows variable bindings at the top of `t` only.
+    /// Follows variable bindings and local skolem equations at the top of `t` only.
     pub fn resolve(&self, t: &Ty) -> Ty {
         let mut cur = t;
-        while let Ty::Var(v) = cur {
-            match &self.vars[v.0 as usize].binding {
+        loop {
+            let next = match cur {
+                Ty::Var(v) => self.vars[v.0 as usize].binding.as_ref(),
+                Ty::Skolem(id, _) => self.skolems[*id as usize].binding.as_ref(),
+                _ => None,
+            };
+            match next {
                 Some(b) => cur = b,
-                None => break,
+                None => return cur.clone(),
             }
         }
-        cur.clone()
+    }
+
+    pub fn local_mark(&self) -> LocalMark {
+        LocalMark {
+            log: self.eq_log.len(),
+            floor: self.floor,
+        }
+    }
+
+    /// Undoes the local equations added since `m`, and restores the floor.
+    pub fn restore_local(&mut self, m: LocalMark) {
+        while self.eq_log.len() > m.log {
+            let id = self.eq_log.pop().expect("the log is longer than the mark");
+            self.skolems[id as usize].binding = None;
+        }
+        self.floor = m.floor;
     }
 
     /// Substitutes all bound variables, recursively.

@@ -29,7 +29,7 @@ pub(crate) fn unify_error(
                 .expected(e)
                 .actual(a)
         }
-        UnifyError::Occurs(..) => {
+        UnifyError::Occurs(..) | UnifyError::SkolemOccurs(_) => {
             let (e, a) = tvs.show_pair(expected, actual);
             Diagnostic::new(
                 "type.infinite_type",
@@ -40,6 +40,23 @@ pub(crate) fn unify_error(
             .actual(a)
         }
         UnifyError::NotFirstOrder(t) => not_first_order(tvs, &t, path),
+        UnifyError::NeedsAnnotation => Diagnostic::new(
+            "type.gadt_needs_annotation",
+            "this match refines types through a GADT constructor, so the types involved must be \
+             known from an annotation",
+        )
+        .at_path(path)
+        .hint("annotate the enclosing definition, e.g. (def f : (forall (t) (-> (Expr t) t)) ...)"),
+        UnifyError::Escape(s) => {
+            let ts = type_text(&tvs.to_surface(&s, &mut Namer::new()));
+            Diagnostic::new(
+                "type.skolem_escape",
+                format!("the existential type {ts}, unpacked by a constructor pattern, would escape its match arm"),
+            )
+            .at_path(path)
+            .actual(ts)
+            .hint("an existential type can only be used inside the arm that unpacks it")
+        }
     }
 }
 

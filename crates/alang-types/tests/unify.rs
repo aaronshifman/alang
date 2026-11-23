@@ -280,3 +280,108 @@ fn first_order_propagates_behind_bound_variables() {
     tvs.unify(&Info, &x, &y).unwrap();
     assert!(tvs.var_first_order(var_id(&z)));
 }
+
+#[test]
+fn var_var_binds_the_deeper_variable() {
+    let mut tvs = Tvs::new();
+    let outer = tvs.fresh(1);
+    let inner = tvs.fresh(3);
+    tvs.unify(&Info, &outer, &inner).unwrap();
+    assert_eq!(tvs.resolve(&inner), outer);
+    assert_eq!(tvs.resolve(&outer), outer);
+}
+
+#[test]
+fn refining_binds_skolems_as_local_equations_until_restored() {
+    let mut tvs = Tvs::new();
+    let t = tvs.fresh_skolem("t");
+    let mark = tvs.local_mark();
+    tvs.unify_refining(
+        &Info,
+        &Ty::app("E", vec![t.clone()]),
+        &Ty::app("E", vec![Ty::int()]),
+        2,
+    )
+    .unwrap();
+    assert_eq!(tvs.zonk(&t), Ty::int());
+    // While the equation is in force, ordinary unification sees it.
+    tvs.unify(&Info, &t, &Ty::int()).unwrap();
+    tvs.restore_local(mark);
+    assert_eq!(tvs.zonk(&t), t);
+    assert!(matches!(
+        tvs.unify(&Info, &t, &Ty::int()),
+        Err(UnifyError::Mismatch(..))
+    ));
+}
+
+#[test]
+fn equations_forbid_binding_outer_variables() {
+    let mut tvs = Tvs::new();
+    let t = tvs.fresh_skolem("t");
+    let outer = tvs.fresh(1);
+    let mark = tvs.local_mark();
+    tvs.unify_refining(&Info, &t, &Ty::int(), 2).unwrap();
+    assert_eq!(
+        tvs.unify(&Info, &outer, &Ty::int()),
+        Err(UnifyError::NeedsAnnotation)
+    );
+    let inner = tvs.fresh(2);
+    tvs.unify(&Info, &inner, &Ty::int()).unwrap();
+    tvs.restore_local(mark);
+    tvs.unify(&Info, &outer, &Ty::int()).unwrap();
+}
+
+#[test]
+fn refining_an_outer_variable_needs_an_annotation() {
+    let mut tvs = Tvs::new();
+    let outer = tvs.fresh(1);
+    assert_eq!(
+        tvs.unify_refining(
+            &Info,
+            &Ty::app("E", vec![outer.clone()]),
+            &Ty::app("E", vec![Ty::int()]),
+            2
+        ),
+        Err(UnifyError::NeedsAnnotation)
+    );
+    // The failed refinement added no equation, so the floor is lifted again.
+    tvs.unify(&Info, &outer, &Ty::int()).unwrap();
+}
+
+#[test]
+fn refining_without_equations_lifts_the_floor() {
+    let mut tvs = Tvs::new();
+    let outer = tvs.fresh(1);
+    let inner = tvs.fresh(2);
+    tvs.unify_refining(
+        &Info,
+        &Ty::app("E", vec![outer.clone()]),
+        &Ty::app("E", vec![inner]),
+        2,
+    )
+    .unwrap();
+    tvs.unify(&Info, &outer, &Ty::int()).unwrap();
+}
+
+#[test]
+fn existential_skolems_cannot_escape() {
+    let mut tvs = Tvs::new();
+    let outer = tvs.fresh(1);
+    let ex = tvs.fresh_skolem_at("a", 2);
+    assert!(matches!(
+        tvs.unify(&Info, &outer, &list(ex.clone())),
+        Err(UnifyError::Escape(_))
+    ));
+    let inner = tvs.fresh(2);
+    tvs.unify(&Info, &inner, &ex).unwrap();
+}
+
+#[test]
+fn local_equations_cannot_be_infinite() {
+    let mut tvs = Tvs::new();
+    let t = tvs.fresh_skolem("t");
+    assert!(matches!(
+        tvs.unify_refining(&Info, &t, &list(t.clone()), 1),
+        Err(UnifyError::SkolemOccurs(_))
+    ));
+}

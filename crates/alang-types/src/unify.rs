@@ -17,6 +17,13 @@ pub enum UnifyError {
     /// A first-order type was required, but this subterm (zonked) is not first-order: either a
     /// function type or a constructor that is not first-order.
     NotFirstOrder(Ty),
+    /// A local type equation would make a skolem contain itself (zonked type).
+    SkolemOccurs(Ty),
+    /// A variable from outside a GADT match arm would be bound while the arm's type equations are
+    /// in force (or by the refinement itself).
+    NeedsAnnotation,
+    /// A skolem (an existential type) would escape the match arm that introduced it.
+    Escape(Ty),
 }
 
 impl Tvs {
@@ -30,9 +37,19 @@ impl Tvs {
                 panic!("Gen reached unification; instantiate with subst_gen first")
             }
             (Ty::Var(x), Ty::Var(y)) if x == y => Ok(()),
+            (Ty::Var(x), Ty::Var(y)) => {
+                // Bind the deeper variable, so that outer variables stay unbound when possible.
+                if self.level(*x) >= self.level(*y) {
+                    self.bind(info, *x, &b)
+                } else {
+                    self.bind(info, *y, &a)
+                }
+            }
             (Ty::Var(x), _) => self.bind(info, *x, &b),
             (_, Ty::Var(y)) => self.bind(info, *y, &a),
             (Ty::Skolem(i, _), Ty::Skolem(j, _)) if i == j => Ok(()),
+            (Ty::Skolem(i, _), _) if self.refining => self.bind_skolem(info, *i, &b),
+            (_, Ty::Skolem(j, _)) if self.refining => self.bind_skolem(info, *j, &a),
             (Ty::Con(n, xs), Ty::Con(m, ys)) if n == m && xs.len() == ys.len() => {
                 for (x, y) in xs.iter().zip(ys) {
                     self.unify(info, x, y)?;
@@ -51,18 +68,84 @@ impl Tvs {
         if self.occurs(v, t) {
             return Err(UnifyError::Occurs(v, self.zonk(t)));
         }
+        let level = self.vars[v.0 as usize].level;
+        if self.floor.is_some_and(|f| level < f) {
+            return Err(UnifyError::NeedsAnnotation);
+        }
+        if let Some(s) = self.escaping_skolem(t, level) {
+            return Err(UnifyError::Escape(s));
+        }
         if self.vars[v.0 as usize].first_order
             && let Some(bad) = self.first_order_violation(info, t)
         {
             return Err(UnifyError::NotFirstOrder(bad));
         }
-        let level = self.vars[v.0 as usize].level;
         self.lower_levels(t, level);
         if self.vars[v.0 as usize].first_order {
             self.flag_first_order(t);
         }
         self.vars[v.0 as usize].binding = Some(t.clone());
         Ok(())
+    }
+
+    fn bind_skolem(&mut self, info: &dyn ConInfo, id: u32, t: &Ty) -> Result<(), UnifyError> {
+        if self.skolem_occurs(id, t) {
+            return Err(UnifyError::SkolemOccurs(self.zonk(t)));
+        }
+        if self.skolems[id as usize].first_order
+            && let Some(bad) = self.first_order_violation(info, t)
+        {
+            return Err(UnifyError::NotFirstOrder(bad));
+        }
+        self.skolems[id as usize].binding = Some(t.clone());
+        self.eq_log.push(id);
+        Ok(())
+    }
+
+    fn skolem_occurs(&self, id: u32, t: &Ty) -> bool {
+        match self.resolve(t) {
+            Ty::Skolem(j, _) => j == id,
+            Ty::Con(_, xs) => xs.iter().any(|x| self.skolem_occurs(id, x)),
+            Ty::Fun(a, r) => self.skolem_occurs(id, &a) || self.skolem_occurs(id, &r),
+            Ty::Var(_) | Ty::Gen(_) => false,
+        }
+    }
+
+    /// A skolem in `t` introduced deeper than `level`, if any.
+    fn escaping_skolem(&self, t: &Ty, level: u32) -> Option<Ty> {
+        match self.resolve(t) {
+            Ty::Skolem(id, n) => {
+                (self.skolems[id as usize].level > level).then_some(Ty::Skolem(id, n))
+            }
+            Ty::Con(_, xs) => xs.iter().find_map(|x| self.escaping_skolem(x, level)),
+            Ty::Fun(a, r) => self
+                .escaping_skolem(&a, level)
+                .or_else(|| self.escaping_skolem(&r, level)),
+            Ty::Var(_) | Ty::Gen(_) => None,
+        }
+    }
+
+    /// Unifies a GADT constructor's result type with the scrutinee type. Unbound skolems may be
+    /// bound (local equations, undone by `restore_local`), and variables of a level below `floor`
+    /// may not be bound. If an equation was added, the floor stays in force until `restore_local`;
+    /// otherwise it is lifted again.
+    pub fn unify_refining(
+        &mut self,
+        info: &dyn ConInfo,
+        a: &Ty,
+        b: &Ty,
+        floor: u32,
+    ) -> Result<(), UnifyError> {
+        let before = self.eq_log.len();
+        let prev = self.floor;
+        self.refining = true;
+        self.floor = Some(prev.map_or(floor, |p| p.max(floor)));
+        let r = self.unify(info, a, b);
+        self.refining = false;
+        if self.eq_log.len() == before {
+            self.floor = prev;
+        }
+        r
     }
 
     fn occurs(&self, v: TvId, t: &Ty) -> bool {

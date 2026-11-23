@@ -482,3 +482,17 @@ fn history_of_an_unknown_name_is_not_found() {
             .is_empty()
     );
 }
+
+#[test]
+fn large_inputs_are_truncated_in_the_log() {
+    let f = fx();
+    let big = format!("(def big \"{}\")", "x".repeat(2 << 20));
+    assert_eq!(f.err("define", json!({ "source": big })), "mcp.too_large");
+    let line = std::fs::read_to_string(f.dir.join("interactions.jsonl")).unwrap();
+    assert!(line.len() < 1000, "{} bytes", line.len());
+    let v: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+    assert!(v["input"]["truncated"].as_u64().unwrap() > 2 << 20, "{v}");
+    // Small inputs are logged whole.
+    f.ok("eval", json!({"expr": "1"}));
+    assert_eq!(f.log_lines().last().unwrap()["input"], json!({"expr": "1"}));
+}

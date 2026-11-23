@@ -40,7 +40,8 @@ impl Program {
                 return Err(format!("block {i} branches to missing block {t}"));
             }
         }
-        let dom = dominators(&succ);
+        let reach = reachable(&succ);
+        let dom = dominators(&succ, &reach);
         // Where each variable is defined: (block, position). Function parameters sit at
         // (0, 0); statement `i` of a block defines at position `i + 1`.
         let mut def: Vec<Option<(usize, usize)>> = vec![None; f.vars as usize];
@@ -79,13 +80,17 @@ impl Program {
                 }
             };
             for (si, (_, op)) in b.stmts.iter().enumerate() {
-                for u in op.uses() {
-                    visible(u, si)?;
+                if reach[bi] {
+                    for u in op.uses() {
+                        visible(u, si)?;
+                    }
                 }
                 self.check_op(op)?;
             }
-            for u in b.term.uses() {
-                visible(u, b.stmts.len())?;
+            if reach[bi] {
+                for u in b.term.uses() {
+                    visible(u, b.stmts.len())?;
+                }
             }
             self.check_term(f, &b.term)?;
         }
@@ -124,13 +129,27 @@ impl Program {
                     ))
                 }
             }
-            Term::SwitchTag { arms, .. } => arms.iter().try_for_each(|(c, _)| {
-                if (*c as usize) < self.ctors.len() {
-                    Ok(())
-                } else {
-                    Err(format!("constructor {c} is out of range"))
+            Term::SwitchTag { arms, default, .. } => {
+                let mut seen = HashSet::new();
+                for (c, _) in arms {
+                    if (*c as usize) >= self.ctors.len() {
+                        return Err(format!("constructor {c} is out of range"));
+                    }
+                    if !seen.insert(*c) {
+                        return Err(format!("duplicate switch arm for constructor {c}"));
+                    }
                 }
-            }),
+                no_params(f, arms.iter().map(|a| a.1).chain(*default))
+            }
+            Term::SwitchInt { arms, default, .. } => {
+                let mut seen = HashSet::new();
+                for (k, _) in arms {
+                    if !seen.insert(*k) {
+                        return Err(format!("duplicate switch arm for key {k}"));
+                    }
+                }
+                no_params(f, arms.iter().map(|a| a.1).chain([*default]))
+            }
             _ => Ok(()),
         }
     }
@@ -167,12 +186,43 @@ impl Program {
     }
 }
 
+/// Switch targets take no parameters, since nothing passes them values.
+fn no_params(f: &Fun, targets: impl Iterator<Item = BlockId>) -> Result<(), String> {
+    for t in targets {
+        if !f.blocks[t as usize].params.is_empty() {
+            return Err(format!(
+                "a switch targets block {t}, which takes parameters"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The blocks reachable from block 0.
+fn reachable(succ: &[Vec<BlockId>]) -> Vec<bool> {
+    let mut seen = vec![false; succ.len()];
+    let mut stack = vec![0usize];
+    seen[0] = true;
+    while let Some(b) = stack.pop() {
+        for t in &succ[b] {
+            if !seen[*t as usize] {
+                seen[*t as usize] = true;
+                stack.push(*t as usize);
+            }
+        }
+    }
+    seen
+}
+
 /// `dom[b]`: the blocks that dominate `b` (including `b`). Block 0 is the entry, and an
-/// unreachable block is dominated only by itself.
-fn dominators(succ: &[Vec<BlockId>]) -> Vec<HashSet<usize>> {
+/// unreachable block is dominated only by itself. Unreachable predecessors are ignored.
+fn dominators(succ: &[Vec<BlockId>], reach: &[bool]) -> Vec<HashSet<usize>> {
     let n = succ.len();
     let mut preds = vec![Vec::new(); n];
     for (b, s) in succ.iter().enumerate() {
+        if !reach[b] {
+            continue;
+        }
         for t in s {
             preds[*t as usize].push(b);
         }
@@ -331,8 +381,8 @@ mod tests {
             ],
             1,
         );
-        // Block 1 is unreachable, so nothing dominates it, and it may not use variable 0.
-        assert!(p.validate().is_err());
+        // Block 1 is unreachable and never runs, so its uses are not checked.
+        assert!(p.validate().is_ok());
         let p = prog(
             vec![block(
                 vec![],
@@ -342,5 +392,94 @@ mod tests {
             1,
         );
         assert!(p.validate().unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn rejects_switch_targets_with_params() {
+        let p = prog(
+            vec![
+                block(
+                    vec![],
+                    vec![(0, Op::Const(Const::Int(0)))],
+                    Term::SwitchInt {
+                        scrut: 0,
+                        arms: vec![],
+                        default: 1,
+                    },
+                ),
+                block(vec![1], vec![], Term::Ret(1)),
+            ],
+            2,
+        );
+        let e = p.validate().unwrap_err();
+        assert!(e.contains("block 1"), "{e}");
+    }
+
+    #[test]
+    fn rejects_duplicate_switch_keys() {
+        let int = |arms| {
+            prog(
+                vec![
+                    block(
+                        vec![],
+                        vec![(0, Op::Const(Const::Int(0)))],
+                        Term::SwitchInt {
+                            scrut: 0,
+                            arms,
+                            default: 1,
+                        },
+                    ),
+                    block(vec![], vec![], Term::Ret(0)),
+                ],
+                1,
+            )
+        };
+        assert!(int(vec![(1, 1), (2, 1)]).validate().is_ok());
+        assert!(
+            int(vec![(1, 1), (1, 1)])
+                .validate()
+                .unwrap_err()
+                .contains("duplicate")
+        );
+        let mut p = int(vec![]);
+        p.ctors = vec![CtorInfo {
+            ty: (alang_store::Hash([0; 32]), 0),
+            name: "A".into(),
+            arity: 0,
+        }];
+        p.funs[0].blocks[0].term = Term::SwitchTag {
+            scrut: 0,
+            arms: vec![(0, 1), (0, 1)],
+            default: None,
+        };
+        assert!(p.validate().unwrap_err().contains("duplicate"));
+    }
+
+    #[test]
+    fn unreachable_predecessors_do_not_shrink_dominators() {
+        // Block 2 is unreachable and jumps to block 1; block 1 still sees block 0's variable.
+        let p = prog(
+            vec![
+                block(
+                    vec![],
+                    vec![(0, Op::Const(Const::Int(1)))],
+                    Term::Jump {
+                        target: 1,
+                        args: vec![],
+                    },
+                ),
+                block(vec![], vec![], Term::Ret(0)),
+                block(
+                    vec![],
+                    vec![],
+                    Term::Jump {
+                        target: 1,
+                        args: vec![],
+                    },
+                ),
+            ],
+            1,
+        );
+        p.validate().unwrap();
     }
 }

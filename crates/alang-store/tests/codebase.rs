@@ -308,13 +308,16 @@ fn diamonds_end_on_the_newest_versions() {
             "(def a 1)\n(def b (+ a {k}))\n(def c (+ a b))\n(def d (+ c 1))"
         ))
         .unwrap();
+        let old_c = c.view("c").unwrap().item.hash;
         let u = c.update("a", "(def a 5)").unwrap();
-        twice |= u.moved.iter().filter(|m| m.name == "c").count() > 1;
+        twice |= c.history("c").unwrap().len() > 2;
+        let mc: Vec<&Moved> = u.moved.iter().filter(|m| m.name == "c").collect();
+        assert_eq!(mc.len(), 1, "{k}: one moved entry per name");
+        assert_eq!(mc[0].old.map(|o| o.hash), Some(old_c), "{k}");
+        assert_eq!(mc[0].new.hash, c.view("c").unwrap().item.hash, "{k}");
         assert!(u.todo.is_empty(), "{k}: {:?}", u.todo);
         assert!(c.todo().unwrap().is_empty());
-        let mut names = moved_names(&u);
-        names.dedup();
-        assert_eq!(names, ["a", "b", "c", "d"], "{k}");
+        assert_eq!(moved_names(&u), ["a", "b", "c", "d"], "{k}");
         assert_eq!(
             dependency_names(&c, "c"),
             ["a", "b"],
@@ -342,13 +345,78 @@ fn members_that_move_twice_do_not_change_their_users_types() {
         .unwrap();
         let u = c.update("A", "(data A (A1) (A2))").unwrap();
         assert!(u.todo.is_empty(), "{k}: {:?}", u.todo);
-        twice |= u.moved.iter().filter(|m| m.name == "C").count() > 1;
-        let mut names = moved_names(&u);
-        names.dedup();
-        assert_eq!(names, ["A", "B", "C", "D", "use-c"], "{k}");
+        twice |= c.history("C").unwrap().len() > 2;
+        assert_eq!(moved_names(&u), ["A", "B", "C", "D", "use-c"], "{k}");
         assert_eq!(dependency_names(&c, "C"), ["A", "B"], "{k}");
         assert_eq!(dependency_names(&c, "use-c"), ["C"], "{k}");
         assert_eq!(dependency_names(&c, "D"), ["C"], "{k}");
     }
     assert!(twice, "some variant re-checks C before B");
+}
+
+/// An update that makes f use g, where g already uses f, closes a cycle: g is absorbed into one
+/// recursive group with the new f.
+#[test]
+fn updates_that_close_a_cycle_absorb_it() {
+    let mut c = cb();
+    c.define("(def f 1)\n(def g (+ f 1))").unwrap();
+    let u = c.update("f", "(def f (if (eq g 0) 1 2))").unwrap();
+    assert_eq!(moved_names(&u), ["f", "g"]);
+    assert!(u.todo.is_empty());
+    assert!(c.todo().unwrap().is_empty());
+    let (f, g) = (c.view("f").unwrap(), c.view("g").unwrap());
+    assert_eq!(f.item.hash, g.item.hash, "one group");
+    assert_eq!(g.source, "(def g (+ f 1))");
+}
+
+#[test]
+fn a_cycle_whose_absorbed_forms_fail_changes_nothing() {
+    let mut c = cb();
+    c.define("(def f 1)\n(def g (+ f 1))").unwrap();
+    let before = c.ls("").unwrap();
+    assert_eq!(
+        code(c.update("f", "(def f (if (eq g 0) \"a\" \"b\"))")),
+        "type.mismatch"
+    );
+    assert_eq!(c.ls("").unwrap(), before);
+    assert!(c.todo().unwrap().is_empty());
+    assert_eq!(c.history("f").unwrap().len(), 1);
+    assert_eq!(c.history("g").unwrap().len(), 1);
+}
+
+/// If c is re-checked before mk, it fails (the new A1 against mk's old A); it must be re-checked
+/// again once mk moves, and so must not stay in todo.
+#[test]
+fn rechecks_are_repeated_when_more_dependencies_move() {
+    for k in 0..8 {
+        let mut c = cb();
+        c.define(&format!(
+            "(data A (A1))\n(def mk (fn (n) (A1)))\n\
+             (def c (fn (y) (if (eq y {k}) (A1) (mk y))))"
+        ))
+        .unwrap();
+        let u = c.update("A", "(data A (A1) (A2))").unwrap();
+        assert!(u.todo.is_empty(), "{k}: {:?}", u.todo);
+        assert!(c.todo().unwrap().is_empty(), "{k}");
+        assert_eq!(dependency_names(&c, "c"), ["A", "mk"], "{k}");
+    }
+}
+
+/// x uses the untouched alias g and k; if x is re-checked before k moves it is a no-op, and it
+/// must be re-checked again once k moves.
+#[test]
+fn dependents_are_not_left_on_stale_versions() {
+    for j in 1..10 {
+        let mut c = cb();
+        c.define("(def f 1)").unwrap();
+        c.define("(def g 1)").unwrap();
+        c.define(&format!("(def k (+ f {j}))\n(def x (+ g k))"))
+            .unwrap();
+        let u = c.update("f", "(def f 2)").unwrap();
+        assert!(u.todo.is_empty(), "{j}: {:?}", u.todo);
+        assert!(c.todo().unwrap().is_empty(), "{j}");
+        let deps = dependency_names(&c, "x");
+        assert!(deps.iter().all(|d| !d.contains('#')), "{j}: {deps:?}");
+        assert_eq!(deps, ["g", "k"], "{j}");
+    }
 }

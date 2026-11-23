@@ -274,6 +274,23 @@ fn stored_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<TopLevel> 
         .ok_or_else(|| internal("empty stored source"))
 }
 
+/// `map` with every target followed through the map to its final version (a member can move more
+/// than once in one update). The number of steps is bounded, so a cycle cannot loop forever.
+fn resolve(map: &HashMap<MemberRef, MemberRef>) -> HashMap<MemberRef, MemberRef> {
+    map.iter()
+        .map(|(k, v)| {
+            let mut t = *v;
+            for _ in 0..map.len() {
+                match map.get(&t) {
+                    Some(n) if *n != t => t = *n,
+                    _ => break,
+                }
+            }
+            (*k, t)
+        })
+        .collect()
+}
+
 /// Whether `name`'s new version in `p` has the same type (or data definition) as its old
 /// version, once old references are mapped to new ones.
 fn same_type(
@@ -284,6 +301,7 @@ fn same_type(
     old: MemberRef,
     map: &HashMap<MemberRef, MemberRef>,
 ) -> DbResult<bool> {
+    let map = &resolve(map);
     let new = p.new_ref(kind, name);
     Ok(match kind {
         Kind::Data => {
@@ -317,6 +335,7 @@ fn describe(ds: &[Diagnostic]) -> String {
         .unwrap_or_else(|| "it no longer checks".into())
 }
 
+/// Records `reason` for every name in `names`, replacing any earlier entry for the same name.
 fn add_todo(
     conn: &Connection,
     todo: &mut Vec<TodoItem>,
@@ -326,6 +345,7 @@ fn add_todo(
 ) -> DbResult<()> {
     for (n, _) in names {
         set_todo(conn, kind, n, reason)?;
+        todo.retain(|t| !(t.kind == kind && &t.name == n));
         todo.push(TodoItem {
             kind,
             name: n.clone(),
@@ -336,14 +356,15 @@ fn add_todo(
 }
 
 /// Re-checks the current dependents of every moved member, one dependent group at a time, until
-/// nothing more moves.
+/// nothing more moves. A group is re-checked every time one of its dependencies moves, so the
+/// outcome does not depend on the order of the re-checks. This terminates because the current
+/// names form an acyclic graph of groups (`update` absorbs any cycle it would close).
 fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>) -> DbResult<()> {
     let mut map: HashMap<MemberRef, MemberRef> = moved
         .iter()
         .filter_map(|m| m.old.filter(|o| *o != m.new).map(|o| (o, m.new)))
         .collect();
     let mut work: VecDeque<MemberRef> = map.keys().copied().collect();
-    let mut visited: HashSet<Hash> = HashSet::new();
     while let Some(old) = work.pop_front() {
         for dep in dependents(conn, old)? {
             let Some(row) = member(conn, dep)? else {
@@ -351,7 +372,7 @@ fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>
             };
             let kind = row.kind;
             let group_names = names_pointing_to(conn, kind, &dep.hash)?;
-            if group_names.is_empty() || !visited.insert(dep.hash) {
+            if group_names.is_empty() {
                 continue;
             }
             let forms = group_names
@@ -371,7 +392,12 @@ fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>
                     }
                     if unchanged {
                         store(conn, &p)?;
-                        for mv in bind(conn, &p, "propagate")? {
+                        // `bind` clears the todo rows of every name it binds.
+                        let bound = bind(conn, &p, "propagate")?;
+                        todo.retain(|t| {
+                            !(t.kind == kind && group_names.iter().any(|(n, _)| *n == t.name))
+                        });
+                        for mv in bound {
                             if let Some(o) = mv.old.filter(|o| *o != mv.new) {
                                 map.insert(o, mv.new);
                                 work.push_back(o);
@@ -379,19 +405,82 @@ fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>
                             moved.push(mv);
                         }
                     } else {
-                        add_todo(
-                            conn,
-                            todo,
-                            kind,
-                            &group_names,
-                            "its type would change with the new definitions",
-                        )?;
+                        let reason = match kind {
+                            Kind::Data => "its definition would change with the new definitions",
+                            Kind::Term => "its type would change with the new definitions",
+                        };
+                        add_todo(conn, todo, kind, &group_names, reason)?;
                     }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Current names that lie on a cycle through the batch `p` would close: names whose members are
+/// reachable from the batch's new members and also depend on a member the batch replaces. Names
+/// already in the batch are left out.
+fn absorbed(conn: &Connection, kind: Kind, p: &Prepared) -> DbResult<Vec<String>> {
+    let mut replaced = Vec::new();
+    for f in &p.forms {
+        if let Some(m) = get_name(conn, kind_of(f), f.name())? {
+            replaced.push(m);
+        }
+    }
+    let mut stack: Vec<MemberRef> = Vec::new();
+    for g in &p.batch.data_groups {
+        for m in &g.members {
+            stack.extend(data_refs(m, g.hash));
+        }
+    }
+    for g in &p.batch.term_groups {
+        for m in &g.members {
+            stack.extend(term_refs(m, g.hash));
+        }
+    }
+    let mut reachable = HashSet::new();
+    while let Some(m) = stack.pop() {
+        if reachable.insert(m) {
+            stack.extend(dependencies(conn, m)?);
+        }
+    }
+    for r in &replaced {
+        stack.extend(dependents(conn, *r)?);
+    }
+    let mut users = HashSet::new();
+    while let Some(m) = stack.pop() {
+        if users.insert(m) {
+            stack.extend(dependents(conn, m)?);
+        }
+    }
+    let mut out = Vec::new();
+    for m in reachable.intersection(&users) {
+        for (n, _) in names_pointing_to(conn, kind, &m.hash)? {
+            if !p.forms.iter().any(|f| f.name() == n) && !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// One entry per name, from its first old member to its last new one; names that ended where
+/// they started are dropped.
+fn merge_moves(moved: Vec<Moved>) -> Vec<Moved> {
+    let mut out: Vec<Moved> = Vec::new();
+    for m in moved {
+        match out
+            .iter_mut()
+            .find(|o| o.kind == m.kind && o.name == m.name)
+        {
+            Some(o) => o.new = m.new,
+            None => out.push(m),
+        }
+    }
+    out.retain(|m| m.old != Some(m.new));
+    out
 }
 
 impl Codebase {
@@ -474,13 +563,27 @@ impl Codebase {
                 forms.push(stored_form(&tx, kind, &sibling).map_err(one)?);
             }
         }
-        let p = prepare(&tx, forms)?;
+        // Names on a cycle the new form would close are absorbed into the batch, so the checker
+        // groups them with it; repeat until the batch stops growing.
+        let p = loop {
+            let p = prepare(&tx, forms.clone())?;
+            let extra = absorbed(&tx, kind, &p).map_err(one)?;
+            if extra.is_empty() {
+                break p;
+            }
+            for n in extra {
+                forms.push(stored_form(&tx, kind, &n).map_err(one)?);
+            }
+        };
         store(&tx, &p).map_err(one)?;
         let mut moved = bind(&tx, &p, "update").map_err(one)?;
         let mut todo = Vec::new();
         propagate(&tx, &mut moved, &mut todo).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
-        Ok(Updated { moved, todo })
+        Ok(Updated {
+            moved: merge_moves(moved),
+            todo,
+        })
     }
 
     /// The checker environment of the current namespace (for evaluating expressions).

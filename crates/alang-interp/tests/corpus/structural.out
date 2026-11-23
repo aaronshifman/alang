@@ -1,0 +1,10 @@
+true
+false
+-1
+1
+-1
+1
+true
+true
+-1
+(Node (Leaf) 1 (Node (Leaf) 2 (Leaf)))

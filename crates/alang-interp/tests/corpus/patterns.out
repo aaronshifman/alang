@@ -1,0 +1,11 @@
+empty
+just zero
+one
+two or more, starting 3
+2
+zero
+nonzero
+true
+(Pair "x" 1)
+not both
+(Cons 1 (Cons 2 (Nil)))

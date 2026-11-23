@@ -1,0 +1,6 @@
+(def count-down (fn (n acc) (if (<= n 0) acc (count-down (- n 1) (+ acc 1)))))
+(def sum-to (fn (n) (if (<= n 0) 0 (+ n (sum-to (- n 1))))))
+(def main (fn ()
+  (let ((a (println (show (count-down 1000000 0))))
+        (b (println (show (sum-to 100000)))))
+    unit)))

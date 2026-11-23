@@ -197,3 +197,12 @@ fn existential_constructors() {
     let (env, _) = check(EXPR);
     assert_eq!(env.ctor("If").unwrap().existentials(), vec![false]);
 }
+
+#[test]
+fn repeated_result_variables_refine_and_permutations_do_not() {
+    let (env, errs) =
+        check("(data (Pa x y) (P : (forall (a) (Pa a a))) (Q : (forall (a b) (Pa b a))))");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(env.ctor("P").unwrap().refines());
+    assert!(!env.ctor("Q").unwrap().refines());
+}

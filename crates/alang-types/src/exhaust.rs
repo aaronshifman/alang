@@ -33,6 +33,11 @@ type Row = Vec<P>;
 /// Checks one `match`: each arm must be useful after the arms before it (`type.redundant_arm`),
 /// and together they must cover every value (`type.non_exhaustive`). `scrut_ty` must be zonked.
 ///
+/// Known v1 limitation (GADTs): whether a constructor is possible is decided per constructor,
+/// from its column's type alone. No equations are tracked across columns, or between repeated
+/// variables of a result type. So a reported missing pattern may itself be impossible to write
+/// (pattern typing would reject it); in that case the user has to add a `_` arm.
+///
 /// Precondition: every column holding a constructor or literal pattern has a concrete, zonked
 /// type (a `Ty::Con`), which pattern typing guarantees by unifying the pattern with its column.
 pub(crate) fn check_match(
@@ -83,6 +88,7 @@ fn wit_pattern(w: &Wit) -> Pattern {
 }
 
 /// A column type the analysis knows nothing about (an unmatched existential): never complete.
+/// It is a placeholder local to this module: it must never reach `Tvs`, which has no slot for it.
 fn unknown() -> Ty {
     Ty::Var(TvId(u32::MAX))
 }

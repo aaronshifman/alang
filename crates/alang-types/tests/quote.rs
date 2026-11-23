@@ -149,3 +149,35 @@ fn quote_checks_against_an_expected_code_type() {
         "(Code (-> (Expr Int) Int))"
     );
 }
+
+#[test]
+fn stage_mismatch_messages_say_which_way_the_binding_crosses() {
+    let outer =
+        &check_expr(&Env::new(), &parse_expr("(fn (x) (quote x))").unwrap()).unwrap_err()[0];
+    assert_eq!(outer.code, "type.stage_mismatch");
+    assert_eq!(
+        outer.message,
+        "`x` is bound outside this quote, so it cannot be used inside it"
+    );
+    let inner = &check_expr(
+        &Env::new(),
+        &parse_expr("(quote (fn (x) (splice x)))").unwrap(),
+    )
+    .unwrap_err()[0];
+    assert_eq!(
+        (inner.code.as_str(), inner.path.as_deref()),
+        ("type.stage_mismatch", Some("expr/quoted/fn-body/spliced"))
+    );
+    assert_eq!(
+        inner.message,
+        "`x` is bound inside the quote, so it cannot be used by a splice, which runs when the \
+         quote is built"
+    );
+}
+
+#[test]
+fn splice_outside_quote_hint_mentions_annotated_definitions() {
+    let d = &check_expr(&Env::new(), &parse_expr("(splice 1)").unwrap()).unwrap_err()[0];
+    let hint = d.hint.clone().unwrap_or_default();
+    assert!(hint.contains("(def x : TYPE (splice ...))"), "{hint}");
+}

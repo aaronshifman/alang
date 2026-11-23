@@ -46,7 +46,10 @@ pub(crate) fn unify_error(
              known from an annotation",
         )
         .at_path(path)
-        .hint("annotate the enclosing definition, e.g. (def f : (forall (t) (-> (Expr t) t)) ...)"),
+        .hint(
+            "annotate the enclosing definition, e.g. (def f : (forall (t) (-> (Expr t) t)) ...), \
+             or the match itself, with (the TYPE (match ...))",
+        ),
         UnifyError::Escape(s) => {
             let ts = type_text(&tvs.to_surface(&s, &mut Namer::new()));
             Diagnostic::new(

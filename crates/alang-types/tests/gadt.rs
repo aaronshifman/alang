@@ -324,3 +324,11 @@ fn deferred_first_order_checks_see_equations_from_closed_arms() {
         )]))
     );
 }
+
+#[test]
+fn gadt_needs_annotation_hint_mentions_the() {
+    let src = format!("{EXPR}(def ev (fn (e) (match e ((Lit n) n) (_ 0))))");
+    let ds = check_program(&Env::new(), &parse_program(&src).unwrap()).unwrap_err();
+    let hint = ds[0].hint.clone().unwrap_or_default();
+    assert!(hint.contains("(the TYPE (match ...))"), "{hint}");
+}

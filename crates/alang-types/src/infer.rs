@@ -167,13 +167,24 @@ impl<'e> Checker<'e> {
             .find(|b| b.name == name)
             .map(|b| (b.id, b.stage))
         {
-            if stage != self.stage {
+            if stage < self.stage {
                 return Err(Diagnostic::new(
                     "type.stage_mismatch",
                     format!("`{name}` is bound outside this quote, so it cannot be used inside it"),
                 )
                 .at_path(path)
                 .hint("use it inside (splice ...) as Code, or pass it in as a (Code ...) value"));
+            }
+            if stage > self.stage {
+                return Err(Diagnostic::new(
+                    "type.stage_mismatch",
+                    format!(
+                        "`{name}` is bound inside the quote, so it cannot be used by a splice, \
+                         which runs when the quote is built"
+                    ),
+                )
+                .at_path(path)
+                .hint("use it in the quoted code outside the splice, or compute the value the splice needs before the quote"));
             }
             let scheme = self.local_schemes[id as usize].clone();
             let (ty, inst) = self.tvs.instantiate(&scheme, self.level);
@@ -301,7 +312,7 @@ impl<'e> Checker<'e> {
                             "splice is only allowed inside quote, or as a definition's entire body",
                         )
                         .at_path(path)
-                        .hint("wrap the surrounding code in (quote ...), or make (splice ...) the whole definition body"));
+                        .hint("wrap the surrounding code in (quote ...), or make (splice ...) the whole definition body, e.g. (def x : TYPE (splice ...))"));
                     }
                     let c = self.synth(inner, Some(&code), &path.spliced())?.0;
                     return self.done(Core::Splice(Box::new(c)), t, expected, path);

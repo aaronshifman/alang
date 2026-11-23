@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use alang_store::{HCore, HDef, Hash, TermRef};
+use alang_store::{HCore, HDef, Hash, TermRef, TyRef};
 use alang_syntax::Lit;
 
 use crate::LowerError;
@@ -13,11 +13,26 @@ use crate::ctors::Ctors;
 use crate::free::free_vars;
 use crate::ir::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowerOptions {
+    /// Whether `quote` may be lowered (false when building a native binary).
+    pub allow_quote: bool,
+}
+
 /// Lowers `entry` (an expression converted by `EvalContext::convert`) and everything it reaches.
 /// The program's entry function takes no arguments and returns the expression's value.
 pub fn lower(src: &dyn Source, entry: &HDef) -> Result<Program, LowerError> {
     let collected = collect(src, entry).map_err(LowerError::Source)?;
-    let mut l = Lowerer::new(&collected);
+    lower_collected(&collected, entry, LowerOptions { allow_quote: true })
+}
+
+/// Lowers an already collected (and, for staging, expanded) program.
+pub fn lower_collected(
+    collected: &Collected,
+    entry: &HDef,
+    opts: LowerOptions,
+) -> Result<Program, LowerError> {
+    let mut l = Lowerer::new(collected, opts);
     l.declare();
     l.define_all()?;
     let cx = DefCtx {
@@ -66,6 +81,9 @@ pub(crate) struct DefCtx {
 
 pub(crate) struct Lowerer<'a> {
     c: &'a Collected,
+    opts: LowerOptions,
+    /// What quoted code names, without duplicates.
+    code_refs: Vec<CodeRef>,
     pub(crate) ctors: Ctors,
     funs: Vec<Option<Fun>>,
     globals: Vec<Global>,
@@ -140,9 +158,11 @@ pub(crate) fn branch_cont(fb: &mut FnBuilder, cont: Cont) -> (Cont, Option<(Bloc
 }
 
 impl<'a> Lowerer<'a> {
-    fn new(c: &'a Collected) -> Self {
+    fn new(c: &'a Collected, opts: LowerOptions) -> Self {
         Lowerer {
             c,
+            opts,
+            code_refs: Vec::new(),
             ctors: Ctors::new(&c.data),
             funs: Vec::new(),
             globals: Vec::new(),
@@ -233,6 +253,7 @@ impl<'a> Lowerer<'a> {
             ctors: self.ctors.infos,
             funs,
             globals: self.globals,
+            code_refs: self.code_refs,
             entry,
         })
     }
@@ -324,10 +345,17 @@ impl<'a> Lowerer<'a> {
                 }))
             }
             HCore::Match { scrut, arms, .. } => self.match_expr(fb, cx, scope, scrut, arms, cont),
-            HCore::Quote(_) => Err(LowerError::Unsupported {
-                what: "quote",
-                def: cx.name.clone(),
-            }),
+            HCore::Quote(b) => {
+                if !self.opts.allow_quote {
+                    return Err(LowerError::QuoteAtRuntime {
+                        def: cx.name.clone(),
+                    });
+                }
+                let v = self.quote(fb, cx, scope, b)?;
+                Ok(deliver(fb, v, cont))
+            }
+            // Expansion replaces every top-level splice before lowering; meeting one here means
+            // the definition was not expanded.
             HCore::Splice(_) => Err(LowerError::Unsupported {
                 what: "splice",
                 def: cx.name.clone(),
@@ -335,8 +363,9 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn known_of(&self, cx: &DefCtx, t: &TermRef) -> Result<Known, LowerError> {
-        let key = match t {
+    /// The `(group, index)` a term reference names.
+    fn term_key(cx: &DefCtx, t: &TermRef) -> Result<(Hash, u32), LowerError> {
+        Ok(match t {
             TermRef::Def { group, index } => (*group, *index),
             TermRef::Local(i) => (
                 cx.group.ok_or_else(|| {
@@ -344,7 +373,73 @@ impl<'a> Lowerer<'a> {
                 })?,
                 *i,
             ),
+        })
+    }
+
+    pub(crate) fn lookup_var(&self, scope: &[Var], index: u32) -> Result<Var, LowerError> {
+        lookup(scope, index)
+    }
+
+    /// The `code_refs` index of `r`, adding it if it is new.
+    fn code_ref(&mut self, r: CodeRef) -> u32 {
+        let k = match self.code_refs.iter().position(|x| *x == r) {
+            Some(k) => k,
+            None => {
+                self.code_refs.push(r);
+                self.code_refs.len() - 1
+            }
         };
+        k as u32
+    }
+
+    /// A code reference to the definition `t` names.
+    pub(crate) fn term_code_ref(&mut self, cx: &DefCtx, t: &TermRef) -> Result<u32, LowerError> {
+        let def = Self::term_key(cx, t)?;
+        let name = self
+            .c
+            .terms
+            .get(&def)
+            .ok_or_else(|| {
+                LowerError::Internal(format!(
+                    "definition {}/{} was not collected",
+                    def.0.short(),
+                    def.1
+                ))
+            })?
+            .name
+            .clone();
+        Ok(self.code_ref(CodeRef::Term { def, name }))
+    }
+
+    /// A code reference to constructor `index` of `ty`.
+    pub(crate) fn ctor_code_ref(&mut self, ty: &TyRef, index: u32) -> Result<u32, LowerError> {
+        let TyRef::Data {
+            group,
+            index: member,
+        } = ty
+        else {
+            return Err(LowerError::Internal(format!(
+                "a constructor of the non-data type {ty:?}"
+            )));
+        };
+        let name = self
+            .c
+            .data
+            .get(group)
+            .and_then(|g| g.get(*member as usize))
+            .and_then(|d| d.ctors.get(index as usize))
+            .ok_or_else(|| LowerError::Internal("a quoted constructor was not collected".into()))?
+            .name
+            .clone();
+        Ok(self.code_ref(CodeRef::Ctor {
+            ty: (*group, *member),
+            index,
+            name,
+        }))
+    }
+
+    fn known_of(&self, cx: &DefCtx, t: &TermRef) -> Result<Known, LowerError> {
+        let key = Self::term_key(cx, t)?;
         self.known.get(&key).copied().ok_or_else(|| {
             LowerError::Internal(format!(
                 "definition {}/{} was not collected",

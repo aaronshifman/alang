@@ -57,6 +57,13 @@ pub fn build(cb: &Codebase, main: &str, out: &Path) -> Result<Built, Vec<Diagnos
                 format!("`{what}` is not supported by the native backend yet (in `{def}`)"),
             )
             .at_path(&AstPath::root(def)),
+            LowerError::QuoteAtRuntime { def } => Diagnostic::new(
+                "build.quote_at_runtime",
+                format!(
+                    "`{def}` builds quoted code at runtime; quotes may only run inside a splice"
+                ),
+            )
+            .at_path(&AstPath::root(def)),
             LowerError::Source(d) => d,
             LowerError::Internal(m) => Diagnostic::new("internal", m),
         }]

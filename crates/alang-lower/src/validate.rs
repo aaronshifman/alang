@@ -140,6 +140,15 @@ impl Program {
                 prim.arity(),
                 args.len()
             )),
+            Op::Code { op, args } if !op.arity(args.len()) => {
+                Err(format!("{op:?} cannot take {} arguments", args.len()))
+            }
+            Op::Code { op, .. } => match op.code_ref() {
+                Some(k) if k as usize >= self.code_refs.len() => {
+                    Err(format!("code reference {k} is out of range"))
+                }
+                _ => Ok(()),
+            },
             _ => Ok(()),
         }
     }
@@ -312,6 +321,7 @@ mod tests {
                 origin: None,
             }],
             globals: vec![],
+            code_refs: vec![],
             entry: 0,
         }
     }

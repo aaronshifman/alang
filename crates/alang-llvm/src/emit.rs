@@ -241,6 +241,7 @@ impl Emitter {
             Op::Global(g) => {
                 let _ = writeln!(o, "  %v{v} = call tailcc i64 @global{g}(i32 {fid})");
             }
+            Op::Code { .. } => return Err("quoted code cannot run in a native binary".into()),
             Op::Prim { prim, args } => {
                 let a = Self::args(args);
                 let sep = if a.is_empty() { "" } else { ", " };

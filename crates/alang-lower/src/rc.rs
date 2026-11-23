@@ -20,7 +20,9 @@ fn consumed(op: &Op) -> Vec<Var> {
         | Op::Call { args: xs, .. }
         | Op::MakeClosure { captured: xs, .. } => xs.clone(),
         Op::CallClosure { clo, arg } => vec![*clo, *arg],
-        Op::Const(_) | Op::Field { .. } | Op::Global(_) | Op::Prim { .. } => vec![],
+        Op::Const(_) | Op::Field { .. } | Op::Global(_) | Op::Prim { .. } | Op::Code { .. } => {
+            vec![]
+        }
     }
 }
 
@@ -28,7 +30,7 @@ fn consumed(op: &Op) -> Vec<Var> {
 fn borrowed(op: &Op) -> Set {
     match op {
         Op::Field { obj, .. } => [*obj].into(),
-        Op::Prim { args, .. } => args.iter().copied().collect(),
+        Op::Prim { args, .. } | Op::Code { args, .. } => args.iter().copied().collect(),
         _ => Set::new(),
     }
 }

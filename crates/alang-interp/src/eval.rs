@@ -70,6 +70,11 @@ fn lower_diagnostic(e: LowerError) -> Diagnostic {
         )
         .at_path(&AstPath::root(def))
         .hint("staged code runs at build time"),
+        LowerError::QuoteAtRuntime { def } => Diagnostic::new(
+            "build.quote_at_runtime",
+            format!("`{def}` builds quoted code at runtime; quotes may only run inside a splice"),
+        )
+        .at_path(&AstPath::root(def)),
         LowerError::Source(d) => d,
         LowerError::Internal(m) => Diagnostic::new("internal", m),
     }

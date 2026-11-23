@@ -327,6 +327,7 @@ impl<'p> Machine<'p, '_> {
                     return Ok(None);
                 }
             },
+            Op::Code { .. } => return Err(Fault::internal("code values arrive in Task 2")),
             Op::Prim { prim, args } => {
                 let args = self.gets(args);
                 match self.prim(*prim, &args)? {

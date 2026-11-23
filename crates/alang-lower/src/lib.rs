@@ -9,13 +9,14 @@ mod ir;
 mod lower;
 mod matchc;
 mod prims;
+mod quote;
 mod rc;
 mod validate;
 
 pub use collect::{Collected, Member, Source, collect};
 pub use ctors::Ctors;
 pub use ir::*;
-pub use lower::lower;
+pub use lower::{LowerOptions, lower, lower_collected};
 pub use prims::PRIMS;
 
 use alang_syntax::Diagnostic;
@@ -23,8 +24,10 @@ use alang_syntax::Diagnostic;
 /// Why a program could not be lowered.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LowerError {
-    /// `quote` or `splice`, which only the build plan evaluates.
+    /// A construct lowering cannot handle: a nested quotation, or an unexpanded `splice`.
     Unsupported { what: &'static str, def: String },
+    /// A `quote` that would run in a native binary (outside any splice).
+    QuoteAtRuntime { def: String },
     /// Loading a group from the codebase failed.
     Source(Diagnostic),
     /// A lowering invariant failed (a compiler bug, or corrupt input).

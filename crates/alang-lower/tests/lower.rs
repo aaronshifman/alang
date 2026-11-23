@@ -159,12 +159,9 @@ fn ifs_in_value_position_join() {
 }
 
 #[test]
-fn quote_is_unsupported() {
-    let (c, h) = setup("", "(quote 1)");
-    assert!(matches!(
-        lower(&c, &h),
-        Err(LowerError::Unsupported { what: "quote", .. })
-    ));
+fn quote_lowers() {
+    let p = lowered("", "(quote 1)");
+    assert_eq!(code_ops(&p), [CodeOp::Lit]);
 }
 
 const PATS: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
@@ -220,4 +217,72 @@ fn matches_in_value_position_join() {
             .iter()
             .any(|b| b.params.len() == 1)
     );
+}
+
+fn code_ops(p: &Program) -> Vec<CodeOp> {
+    p.funs
+        .iter()
+        .flat_map(|f| f.blocks.iter().flat_map(|b| b.stmts.iter()))
+        .filter_map(|s| match s {
+            Stmt::Let(_, Op::Code { op, .. }) => Some(op.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn quotes_build_code() {
+    let p = lowered("(def inc (fn (x) (+ x 1)))", "(quote (fn (y) (inc y)))");
+    let ops = code_ops(&p);
+    for want in [CodeOp::Fresh, CodeOp::Var, CodeOp::App, CodeOp::Lam] {
+        assert!(ops.contains(&want), "{want:?} missing from {ops:?}");
+    }
+    assert!(matches!(&p.code_refs[..], [CodeRef::Term { name, .. }] if name == "inc"));
+}
+
+#[test]
+fn splices_inside_quotes_are_stage_zero_code() {
+    let p = lowered(
+        "(def two (quote 2))",
+        "(quote (+ (splice two) (splice two)))",
+    );
+    // The splices read the CAF `two` (a Global) and become children of the App codes.
+    assert!(p.funs.iter().any(|f| f.blocks.iter().any(|b| {
+        b.stmts
+            .iter()
+            .any(|s| matches!(s, Stmt::Let(_, Op::Global(_))))
+    })));
+    assert!(code_ops(&p).contains(&CodeOp::Builtin("+".into())));
+}
+
+#[test]
+fn open_code_and_patterns() {
+    let defs = "(data (List a) (Nil) (Cons a (List a)))\n\
+                (def head-or (fn (d) (quote (fn (xs) (match xs ((Cons h _) h) ((Nil) (splice d)))))))";
+    let p = lowered(defs, "(head-or (quote 0))");
+    let ops = code_ops(&p);
+    assert!(ops.iter().any(|o| matches!(o, CodeOp::PCtor(_))));
+    assert!(
+        ops.contains(&CodeOp::PBind)
+            && ops.contains(&CodeOp::PWild)
+            && ops.contains(&CodeOp::Match)
+    );
+}
+
+#[test]
+fn nested_quotes_and_runtime_quotes_are_refused() {
+    let (c, h) = setup("", "(quote (quote 1))");
+    assert!(matches!(
+        lower(&c, &h),
+        Err(LowerError::Unsupported {
+            what: "nested quotation",
+            ..
+        })
+    ));
+    let (c, h) = setup("", "(quote 1)");
+    let col = collect(&c, &h).unwrap();
+    assert!(matches!(
+        lower_collected(&col, &h, LowerOptions { allow_quote: false }),
+        Err(LowerError::QuoteAtRuntime { .. })
+    ));
 }

@@ -20,7 +20,8 @@
 //! - **Borrowing uses** leave the reference with the variable:
 //!   - `Field`'s `obj`;
 //!   - every argument of `Prim`;
-//!   - the scrutinee of a switch.
+//!   - the scrutinee of a switch;
+//!   - every argument of `Code` (interpreter-only).
 //! - **No op both borrows and consumes the same variable.**
 //! - **Results are always owned:**
 //!   - `Call`, `CallClosure`, `Alloc` and `MakeClosure` return a fresh reference.
@@ -151,6 +152,84 @@ pub enum Op {
         prim: Prim,
         args: Vec<Var>,
     },
+    /// Builds a Code value (quoted code); interpreter-only.
+    Code {
+        op: CodeOp,
+        args: Vec<Var>,
+    },
+}
+
+/// What a code reference names. `name` resolves in the environment the code was quoted under
+/// (a current name, or `Name#hash` for an old version).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodeRef {
+    Term {
+        def: (Hash, u32),
+        name: String,
+    },
+    Ctor {
+        ty: (Hash, u32),
+        index: u32,
+        name: String,
+    },
+}
+
+/// Operations that build Code values (quoted code), interpreter-only. Every operation borrows its
+/// arguments and returns a new Code value, except `Fresh`, which returns an Int id.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodeOp {
+    /// A fresh binder id (an Int).
+    Fresh,
+    /// `[id]`: a variable.
+    Var,
+    /// `[value]`: a literal (Int, Char, Bool, Unit, String or Float value).
+    Lit,
+    /// A definition: index into `Program::code_refs`.
+    Ref(u32),
+    /// A builtin, by name.
+    Builtin(String),
+    /// `[args…]`: a constructor (`code_refs` index) applied to `n` codes.
+    Ctor(u32),
+    /// `[f, a]`
+    App,
+    /// `[id, body]`
+    Lam,
+    /// `[id, value, body]`
+    Let,
+    /// `[c, t, e]`
+    If,
+    /// `[scrut, pat₀, body₀, pat₁, body₁, …]`
+    Match,
+    PWild,
+    /// `[id]`
+    PBind,
+    /// `[value]`
+    PLit,
+    /// `[sub-patterns…]`: a constructor pattern (`code_refs` index).
+    PCtor(u32),
+}
+
+impl CodeOp {
+    /// Whether the operation takes `args` arguments. Constructor arities are checked against
+    /// the constructor table by the interpreter.
+    pub fn arity(&self, args: usize) -> bool {
+        match self {
+            CodeOp::Fresh | CodeOp::PWild | CodeOp::Ref(_) | CodeOp::Builtin(_) => args == 0,
+            CodeOp::Var | CodeOp::Lit | CodeOp::PBind | CodeOp::PLit => args == 1,
+            CodeOp::App | CodeOp::Lam => args == 2,
+            CodeOp::Let | CodeOp::If => args == 3,
+            CodeOp::Match => args >= 3 && args % 2 == 1,
+            CodeOp::Ctor(_) | CodeOp::PCtor(_) => true,
+        }
+    }
+
+    /// The `code_refs` index this operation names, if any.
+    pub fn code_ref(&self) -> Option<u32> {
+        match self {
+            CodeOp::Ref(k) | CodeOp::Ctor(k) | CodeOp::PCtor(k) => Some(*k),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,6 +332,8 @@ pub struct Program {
     pub ctors: Vec<CtorInfo>,
     pub funs: Vec<Fun>,
     pub globals: Vec<Global>,
+    /// What `CodeOp::Ref`, `Ctor` and `PCtor` name.
+    pub code_refs: Vec<CodeRef>,
     /// Takes no parameters; returns the program's value.
     pub entry: FunId,
 }
@@ -265,7 +346,8 @@ impl Op {
             Op::Alloc { fields: xs, .. }
             | Op::Call { args: xs, .. }
             | Op::MakeClosure { captured: xs, .. }
-            | Op::Prim { args: xs, .. } => xs.clone(),
+            | Op::Prim { args: xs, .. }
+            | Op::Code { args: xs, .. } => xs.clone(),
             Op::Field { obj, .. } => vec![*obj],
             Op::CallClosure { clo, arg } => vec![*clo, *arg],
         }

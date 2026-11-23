@@ -45,8 +45,9 @@ fn errors_are_diagnostics() {
     assert!(d.message.contains("`boom`"), "{}", d.message);
     assert!(d.hint.as_deref().unwrap_or("").contains("before"), "{d:?}");
     assert_eq!(
+        // Code values are not executed yet: the interpreter reports an internal fault.
         eval(&c, "(quote 1)", &Config::default()).unwrap_err()[0].code,
-        "eval.unsupported"
+        "internal"
     );
     assert_eq!(
         eval(&c, "(boom", &Config::default()).unwrap_err()[0].code,

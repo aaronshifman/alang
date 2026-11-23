@@ -41,3 +41,124 @@ fn collects_what_the_entry_reaches() {
         .collect();
     assert_eq!(names, [("Nil", 0), ("Cons", 2)]);
 }
+
+fn lowered(defs: &str, expr: &str) -> Program {
+    let (c, h) = setup(defs, expr);
+    let p = lower(&c, &h).unwrap();
+    p.validate().unwrap_or_else(|e| panic!("{e}\n{p:#?}"));
+    p
+}
+
+fn fun<'p>(p: &'p Program, name: &str) -> (FunId, &'p Fun) {
+    let i = p
+        .funs
+        .iter()
+        .position(|f| f.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "no function `{name}` in {:?}",
+                p.funs.iter().map(|f| &f.name).collect::<Vec<_>>()
+            )
+        });
+    (i as FunId, &p.funs[i])
+}
+
+fn ops(f: &Fun) -> Vec<&Op> {
+    f.blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter().map(|s| &s.1))
+        .collect()
+}
+
+const ADD: &str = "(def add (fn (a b) (+ a b)))\n(def id (fn (x) x))";
+
+#[test]
+fn saturated_calls_to_known_functions_are_direct() {
+    let p = lowered(ADD, "(add 1 2)");
+    let (add, f) = fun(&p, "add");
+    assert_eq!(f.params.len(), 2);
+    assert!(ops(f).iter().any(|o| matches!(
+        o,
+        Op::Prim {
+            prim: Prim::Add,
+            ..
+        }
+    )));
+    let entry = &p.funs[p.entry as usize];
+    assert!(
+        matches!(&entry.blocks[0].term, Term::TailCall { fun, args } if *fun == add && args.len() == 2)
+    );
+}
+
+#[test]
+fn partial_application_uses_curry_wrappers() {
+    let p = lowered(ADD, "(add 1)");
+    let (w, f) = fun(&p, "add/curry1");
+    assert_eq!(f.params.len(), 2);
+    let entry = &p.funs[p.entry as usize];
+    assert!(ops(entry).iter().any(
+        |o| matches!(o, Op::MakeClosure { fun, captured } if *fun == w && captured.len() == 1)
+    ));
+    // Builtins used as values get the same wrappers.
+    let p = lowered("", "+");
+    fun(&p, "+/curry0");
+    fun(&p, "+/curry1");
+}
+
+#[test]
+fn over_application_calls_the_result() {
+    let p = lowered(ADD, "(id add 1 2)");
+    let entry = &p.funs[p.entry as usize];
+    let os = ops(entry);
+    assert!(os.iter().any(|o| matches!(o, Op::Call { .. })));
+    assert!(os.iter().any(|o| matches!(o, Op::CallClosure { .. })));
+    assert!(matches!(
+        entry.blocks.last().unwrap().term,
+        Term::TailCallClosure { .. }
+    ));
+}
+
+#[test]
+fn cafs_are_globals() {
+    let p = lowered("(def two (+ 1 1))", "two");
+    assert_eq!(p.globals.len(), 1);
+    assert_eq!(p.globals[0].name, "two");
+    assert!(p.funs[p.globals[0].init as usize].params.is_empty());
+    assert!(
+        ops(&p.funs[p.entry as usize])
+            .iter()
+            .any(|o| matches!(o, Op::Global(0)))
+    );
+}
+
+#[test]
+fn closures_capture_their_free_variables() {
+    let p = lowered("", "(fn (a b) (fn (c) (+ a b)))");
+    let mut caps: Vec<usize> = p
+        .funs
+        .iter()
+        .flat_map(ops)
+        .filter_map(|o| match o {
+            Op::MakeClosure { captured, .. } => Some(captured.len()),
+            _ => None,
+        })
+        .collect();
+    caps.sort();
+    assert_eq!(caps, [0, 1, 2]);
+}
+
+#[test]
+fn ifs_in_value_position_join() {
+    let p = lowered("", "(+ 1 (if true 2 3))");
+    let entry = &p.funs[p.entry as usize];
+    assert!(entry.blocks.iter().any(|b| b.params.len() == 1));
+}
+
+#[test]
+fn quote_is_unsupported() {
+    let (c, h) = setup("", "(quote 1)");
+    assert!(matches!(
+        lower(&c, &h),
+        Err(LowerError::Unsupported { what: "quote", .. })
+    ));
+}

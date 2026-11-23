@@ -411,14 +411,22 @@ fn add_todo(
 /// nothing more moves. A group is re-checked every time one of its dependencies moves, so the
 /// outcome does not depend on the order of the re-checks. This terminates because the current
 /// names form an acyclic graph of groups (`update` absorbs any cycle it would close).
+///
+/// Groups in todo that use a moved member's *new* version are re-checked too: when an update is
+/// reverted, the dependents it broke point at the version that is current again, and leave todo
+/// if they check.
 fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>) -> DbResult<()> {
     let mut map: HashMap<MemberRef, MemberRef> = moved
         .iter()
         .filter_map(|m| m.old.filter(|o| *o != m.new).map(|o| (o, m.new)))
         .collect();
-    let mut work: VecDeque<MemberRef> = map.keys().copied().collect();
-    while let Some(old) = work.pop_front() {
-        for dep in dependents(conn, old)? {
+    // (member, whether only its dependents in todo are re-checked)
+    let mut work: VecDeque<(MemberRef, bool)> = map
+        .iter()
+        .flat_map(|(o, n)| [(*o, false), (*n, true)])
+        .collect();
+    while let Some((changed, todo_only)) = work.pop_front() {
+        for dep in dependents(conn, changed)? {
             let Some(row) = member(conn, dep)? else {
                 continue;
             };
@@ -426,6 +434,15 @@ fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>
             let group_names = names_pointing_to(conn, kind, &dep.hash)?;
             if group_names.is_empty() {
                 continue;
+            }
+            if todo_only {
+                let mut any = false;
+                for (n, _) in &group_names {
+                    any |= in_todo(conn, kind, n)?;
+                }
+                if !any {
+                    continue;
+                }
             }
             let forms = group_names
                 .iter()
@@ -457,7 +474,8 @@ fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>
                         for mv in bound {
                             if let Some(o) = mv.old.filter(|o| *o != mv.new) {
                                 map.insert(o, mv.new);
-                                work.push_back(o);
+                                work.push_back((o, false));
+                                work.push_back((mv.new, true));
                             }
                             moved.push(mv);
                         }

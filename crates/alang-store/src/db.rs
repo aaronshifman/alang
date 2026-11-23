@@ -389,6 +389,15 @@ pub(crate) fn clear_todo(conn: &Connection, kind: Kind, name: &str) -> DbResult<
     Ok(())
 }
 
+pub(crate) fn in_todo(conn: &Connection, kind: Kind, name: &str) -> DbResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM todo WHERE kind = ?1 AND name = ?2)",
+        params![kind.as_str(), name],
+        |r| r.get::<_, bool>(0),
+    )
+    .map_err(internal)
+}
+
 pub(crate) fn rename_todo(conn: &Connection, kind: Kind, old: &str, new: &str) -> DbResult<()> {
     conn.execute(
         "UPDATE todo SET name = ?3 WHERE kind = ?1 AND name = ?2",

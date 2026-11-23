@@ -197,6 +197,45 @@ fn dependents_that_no_longer_check_go_to_todo() {
     assert!(c.todo().unwrap().is_empty());
 }
 
+/// Reverting an update makes the dependents it broke current again: they still point at the
+/// version that is back, so they check and leave todo without moving.
+#[test]
+fn reverting_an_update_clears_the_todo_it_made() {
+    let mut c = cb();
+    c.define("(def one 1)\n(def two (+ one 1))\n(def three (+ two 1))")
+        .unwrap();
+    let old_two = c.view("two").unwrap().item.hash;
+    let u = c.update("one", "(def one \"s\")").unwrap();
+    assert_eq!(u.todo.len(), 1);
+    assert_eq!(c.todo().unwrap().len(), 1);
+    let u = c.update("one", "(def one 1)").unwrap();
+    assert_eq!(moved_names(&u), ["one"]);
+    assert!(u.todo.is_empty(), "{:?}", u.todo);
+    assert!(c.todo().unwrap().is_empty());
+    assert_eq!(c.view("two").unwrap().item.hash, old_two);
+    assert_eq!(c.history("two").unwrap().len(), 1, "two never moved");
+}
+
+/// A dependent in todo for another reason stays there (with a fresh reason) when one of its
+/// dependencies is reverted.
+#[test]
+fn a_revert_leaves_other_breakage_in_todo() {
+    let mut c = cb();
+    c.define("(def one 1)\n(def uno 1)\n(def two (+ one uno))")
+        .unwrap();
+    c.update("one", "(def one \"s\")").unwrap();
+    c.update("uno", "(def uno \"s\")").unwrap();
+    let u = c.update("one", "(def one 1)").unwrap();
+    assert_eq!(u.todo.len(), 1);
+    assert_eq!(u.todo[0].name, "two");
+    assert!(
+        u.todo[0].reason.starts_with("type.mismatch"),
+        "{}",
+        u.todo[0].reason
+    );
+    assert_eq!(c.todo().unwrap().len(), 1);
+}
+
 #[test]
 fn data_updates_recheck_their_users() {
     let mut c = cb();

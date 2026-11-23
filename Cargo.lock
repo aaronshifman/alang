@@ -15,6 +15,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "alang-lower"
+version = "0.1.0"
+dependencies = [
+ "alang-store",
+ "alang-syntax",
+ "alang-types",
+]
+
+[[package]]
 name = "alang-store"
 version = "0.1.0"
 dependencies = [

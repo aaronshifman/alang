@@ -1,0 +1,11 @@
+[package]
+name = "alang-lower"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+alang-syntax = { path = "../alang-syntax" }
+alang-store = { path = "../alang-store" }
+
+[dev-dependencies]
+alang-types = { path = "../alang-types" }

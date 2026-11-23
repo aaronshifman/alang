@@ -1,0 +1,98 @@
+//! The builtins as primitive operations.
+
+use crate::ir::Prim;
+
+/// Every builtin: its name, its primitive, and how many arguments it takes.
+pub const PRIMS: &[(&str, Prim, usize)] = &[
+    ("+", Prim::Add, 2),
+    ("-", Prim::Sub, 2),
+    ("*", Prim::Mul, 2),
+    ("/", Prim::Div, 2),
+    ("%", Prim::Rem, 2),
+    ("<", Prim::Lt, 2),
+    ("<=", Prim::Le, 2),
+    (">", Prim::Gt, 2),
+    (">=", Prim::Ge, 2),
+    ("+.", Prim::FAdd, 2),
+    ("-.", Prim::FSub, 2),
+    ("*.", Prim::FMul, 2),
+    ("/.", Prim::FDiv, 2),
+    ("<.", Prim::FLt, 2),
+    ("<=.", Prim::FLe, 2),
+    (">.", Prim::FGt, 2),
+    (">=.", Prim::FGe, 2),
+    ("int->float", Prim::IntToFloat, 1),
+    ("float->int", Prim::FloatToInt, 1),
+    ("not", Prim::Not, 1),
+    ("eq", Prim::Eq, 2),
+    ("compare", Prim::Compare, 2),
+    ("hash", Prim::Hash, 1),
+    ("show", Prim::Show, 1),
+    ("string-append", Prim::StringAppend, 2),
+    ("string-length", Prim::StringLength, 1),
+    ("string-char-at", Prim::StringCharAt, 2),
+    ("substring", Prim::Substring, 3),
+    ("char->int", Prim::CharToInt, 1),
+    ("int->char", Prim::IntToChar, 1),
+    ("char->string", Prim::CharToString, 1),
+    ("array-new", Prim::ArrayNew, 2),
+    ("array-length", Prim::ArrayLength, 1),
+    ("array-get", Prim::ArrayGet, 2),
+    ("array-set!", Prim::ArraySet, 3),
+    ("array-push!", Prim::ArrayPush, 2),
+    ("ref", Prim::RefNew, 1),
+    ("ref-get", Prim::RefGet, 1),
+    ("ref-set!", Prim::RefSet, 2),
+    ("print", Prim::Print, 1),
+    ("println", Prim::Println, 1),
+    ("read-file", Prim::ReadFile, 1),
+    ("args", Prim::Args, 1),
+    ("exit", Prim::Exit, 1),
+    ("panic", Prim::Panic, 1),
+];
+
+impl Prim {
+    pub fn of(name: &str) -> Option<Prim> {
+        PRIMS.iter().find(|p| p.0 == name).map(|p| p.1)
+    }
+
+    pub fn arity(self) -> usize {
+        PRIMS
+            .iter()
+            .find(|p| p.1 == self)
+            .map(|p| p.2)
+            .expect("every primitive is in PRIMS")
+    }
+
+    pub fn name(self) -> &'static str {
+        PRIMS
+            .iter()
+            .find(|p| p.1 == self)
+            .map(|p| p.0)
+            .expect("every primitive is in PRIMS")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alang_syntax::{Type, parse_type};
+
+    /// Every builtin the checker knows is a primitive whose arity is its number of parameters.
+    #[test]
+    fn every_builtin_is_a_primitive() {
+        for (name, ty) in alang_types::BUILTINS {
+            let p = Prim::of(name).unwrap_or_else(|| panic!("builtin `{name}` has no primitive"));
+            let mut t = parse_type(ty).unwrap();
+            while let Type::Forall(_, b) = t {
+                t = *b;
+            }
+            let params = match t {
+                Type::Fun(ps, _) => ps.len(),
+                _ => 0,
+            };
+            assert_eq!(p.arity(), params, "arity of `{name}`");
+        }
+        assert_eq!(PRIMS.len(), alang_types::BUILTINS.len());
+    }
+}

@@ -37,6 +37,7 @@ fn big() -> Config {
     Config {
         max_steps: 100_000_000,
         timeout: Duration::from_secs(60),
+        no_reuse: true,
         ..Config::default()
     }
 }

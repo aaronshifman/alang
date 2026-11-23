@@ -40,6 +40,12 @@ impl Program {
                 return Err(format!("block {i} branches to missing block {t}"));
             }
         }
+        if let Some(i) = succ.iter().position(|s| s.contains(&0)) {
+            return Err(format!("block {i} branches to the entry block 0"));
+        }
+        if !f.blocks[0].params.is_empty() {
+            return Err("the entry block 0 takes parameters".into());
+        }
         let reach = reachable(&succ);
         let dom = dominators(&succ, &reach);
         // Where each variable is defined: (block, position). Function parameters sit at
@@ -343,6 +349,31 @@ mod tests {
             ],
             4,
         )
+    }
+
+    #[test]
+    fn rejects_a_branch_to_block_zero() {
+        let mut p = diamond(2);
+        p.funs[0].blocks[1].term = Term::Jump {
+            target: 0,
+            args: vec![],
+        };
+        let e = p.validate().unwrap_err();
+        assert!(e.contains("entry block 0"), "{e}");
+        let mut p = diamond(2);
+        p.funs[0].blocks[0].term = Term::SwitchInt {
+            scrut: 0,
+            arms: vec![(1, 0)],
+            default: 2,
+        };
+        assert!(p.validate().unwrap_err().contains("entry block 0"));
+    }
+
+    #[test]
+    fn rejects_parameters_on_block_zero() {
+        let p = prog(vec![block(vec![0], vec![], Term::Ret(0))], 1);
+        let e = p.validate().unwrap_err();
+        assert!(e.contains("takes parameters"), "{e}");
     }
 
     #[test]

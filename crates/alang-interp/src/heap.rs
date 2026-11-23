@@ -19,6 +19,8 @@ pub struct Heap {
     objs: Vec<Option<(u32, Obj)>>,
     free: Vec<usize>,
     live: usize,
+    /// Test-only: never reuse a freed slot.
+    no_reuse: bool,
 }
 
 impl Obj {
@@ -35,6 +37,15 @@ impl Obj {
 impl Heap {
     pub fn new() -> Heap {
         Heap::default()
+    }
+
+    /// A heap that never hands out a freed slot again, so a use after free is a deterministic
+    /// `internal` fault rather than an alias of a reused object. For tests.
+    pub fn with_no_reuse() -> Heap {
+        Heap {
+            no_reuse: true,
+            ..Heap::default()
+        }
     }
 
     /// A new object holding one reference.
@@ -78,11 +89,23 @@ impl Heap {
         }
     }
 
+    /// Adds a reference. The count saturates at `u32::MAX`, which makes the object immortal.
     pub fn inc(&mut self, w: Word) -> Result<(), Fault> {
+        self.inc_by(w, 1)
+    }
+
+    /// Adds `n` references at once, saturating like `inc`.
+    pub fn inc_by(&mut self, w: Word, n: u32) -> Result<(), Fault> {
         if let Some(o) = self.slot(w)? {
-            o.0 += 1;
+            o.0 = o.0.saturating_add(n);
         }
         Ok(())
+    }
+
+    /// Test-only: sets an object's reference count.
+    #[cfg(test)]
+    fn set_count(&mut self, w: Word, n: u32) {
+        self.slot(w).unwrap().unwrap().0 = n;
     }
 
     /// Drops a reference. Objects whose count reaches zero are freed, and so are their
@@ -91,13 +114,18 @@ impl Heap {
         let mut work = vec![w];
         while let Some(w) = work.pop() {
             let Some(o) = self.slot(w)? else { continue };
+            if o.0 == u32::MAX {
+                continue; // immortal
+            }
             o.0 -= 1;
             if o.0 == 0 {
                 let Decoded::Ptr(i) = w.decode() else {
                     unreachable!("slot() returned an object")
                 };
                 let (_, obj) = self.objs[i].take().expect("the slot was live");
-                self.free.push(i);
+                if !self.no_reuse {
+                    self.free.push(i);
+                }
                 self.live -= 1;
                 work.extend_from_slice(obj.children());
             }
@@ -141,6 +169,40 @@ mod tests {
         let again = h.alloc(Obj::Float(1.0));
         assert_eq!(h.live(), 1);
         assert!(again == s || again == c, "freed slots are reused");
+    }
+
+    #[test]
+    fn no_reuse_never_hands_out_a_freed_slot() {
+        let mut h = Heap::with_no_reuse();
+        let a = h.alloc(Obj::Float(1.0));
+        h.dec(a).unwrap();
+        assert!(h.get(a).is_none());
+        let b = h.alloc(Obj::Float(2.0));
+        assert_ne!(a, b);
+        assert!(h.get(a).is_none(), "the freed slot stays dead");
+        assert_eq!(h.inc(a).unwrap_err().code, "internal");
+    }
+
+    #[test]
+    fn counts_saturate_and_become_immortal() {
+        let mut h = Heap::new();
+        let a = h.alloc(Obj::Float(1.0));
+        h.set_count(a, u32::MAX - 1);
+        h.inc(a).unwrap();
+        h.inc(a).unwrap();
+        h.inc_by(a, 5).unwrap();
+        for _ in 0..10 {
+            h.dec(a).unwrap();
+        }
+        assert_eq!(h.live(), 1, "a saturated object is never freed");
+        let b = h.alloc(Obj::Float(2.0));
+        h.inc_by(b, 3).unwrap();
+        h.dec(b).unwrap();
+        h.dec(b).unwrap();
+        h.dec(b).unwrap();
+        assert_eq!(h.live(), 2);
+        h.dec(b).unwrap();
+        assert_eq!(h.live(), 1);
     }
 
     #[test]

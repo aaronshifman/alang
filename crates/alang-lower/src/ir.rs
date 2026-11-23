@@ -21,7 +21,9 @@
 //!   - `Field`'s `obj`;
 //!   - every argument of `Prim`;
 //!   - the scrutinee of a switch.
+//! - **No op both borrows and consumes the same variable.**
 //! - **Results are always owned:**
+//!   - `Call`, `CallClosure`, `Alloc` and `MakeClosure` return a fresh reference.
 //!   - `Field` returns a new reference: the runtime increments the field.
 //!   - `Global` returns a new reference, and the global keeps its own.
 //!   - `Const` of `Str`/`Float` allocates a fresh object.
@@ -33,13 +35,15 @@
 //!   - `array-set!`, `array-push!`, `ref` and `ref-set!` each store their value.
 //!
 //!   `array-set!` and `ref-set!` decrement the value they replace.
+//! - **Reference count.** It is a `u32`. `inc` saturates at `u32::MAX`, which makes the object
+//!   immortal: once saturated, `dec` never lowers it, so the object is never freed.
 //! - **`inc x` / `dec x`.** They act only on pointers; they are no-ops on immediates. `dec` to
 //!   zero frees the object, then decrements its children: ctor fields, array elements, Ref
 //!   contents, closure captures. Freeing is iterative, never recursive.
 //! - **CAFs:**
 //!   - When an initializer returns `v`, the global keeps `v`'s reference and the caller's
 //!     variable gets `inc v`.
-//!   - Globals are released, by a `dec`, when the program ends normally.
+//!   - Globals are released, by a `dec`, when the program ends normally, in any order.
 //! - **After a normal return** of a value `w` from the entry, and after `dec w` and releasing the
 //!   globals, the heap is empty, unless the program created a cycle through a `Ref` or `Array`,
 //!   which is a documented v1 leak.

@@ -70,7 +70,11 @@ pub enum Outcome {
 pub fn run(prog: &Program, io: &mut dyn Io, config: &Config) -> (Result<Outcome, Fault>, Heap) {
     let mut m = Machine {
         prog,
-        heap: Heap::new(),
+        heap: if config.no_reuse {
+            Heap::with_no_reuse()
+        } else {
+            Heap::new()
+        },
         globals: vec![GState::Uninit; prog.globals.len()],
         frames: Vec::new(),
         budget: Budget::new(config),
@@ -641,9 +645,8 @@ impl<'p> Machine<'p, '_> {
                     return Err(out_of_memory("an array", n, self.max_alloc));
                 }
                 // The array stores its element `n` times.
-                for _ in 0..n {
-                    self.heap.inc(a[1])?;
-                }
+                let count = u32::try_from(n).unwrap_or(u32::MAX);
+                self.heap.inc_by(a[1], count)?;
                 self.heap.alloc(Obj::Array(vec![a[1]; n]))
             }
             ArrayLength => Word::int(self.array(a[0])?.len() as i64),

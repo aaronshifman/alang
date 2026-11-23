@@ -141,6 +141,10 @@ pub(crate) fn insert_fun(f: &mut Fun) {
             let Stmt::Let(v, op) = st else {
                 panic!("rc::insert runs once, on statements without inc/dec");
             };
+            debug_assert!(
+                consumed(op).iter().all(|c| !borrowed(op).contains(c)),
+                "an op both borrows and consumes a variable"
+            );
             if !l.contains(v) {
                 rev.push(Stmt::Dec(*v));
             }

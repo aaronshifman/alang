@@ -15,6 +15,9 @@ pub struct Config {
     /// After a normal return, fail with `internal` if objects other than those in Ref/Array
     /// cycles remain. Tests turn this on.
     pub check_leaks: bool,
+    /// Never hand out a freed heap slot again, so a use after free hits a dead slot and fails
+    /// deterministically with `internal` instead of aliasing a reused object. Tests turn this on.
+    pub no_reuse: bool,
 }
 
 impl Default for Config {
@@ -25,6 +28,7 @@ impl Default for Config {
             max_alloc: 100_000_000,
             max_depth: 1_000_000,
             check_leaks: false,
+            no_reuse: false,
         }
     }
 }

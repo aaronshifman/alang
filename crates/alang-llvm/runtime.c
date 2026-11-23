@@ -1,6 +1,9 @@
 /* runtime.c: the alang native runtime.
  * Words, objects and reference counting follow the ownership contract in
  * alang-lower/src/ir.rs; every primitive mirrors alang-interp (machine.rs, structural.rs). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* POSIX declarations under -std=c11 on glibc; ignored elsewhere */
+#endif
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -46,6 +49,13 @@ typedef struct { Hdr h; void *fn; W c[]; } Clo;
 #define MAX_ALLOC 100000000LL
 
 /* ---- tables the compiler emits -------------------------------------------------------- */
+/* ALANG_FMT_TEST builds the runtime without a program (tests/native.rs drives `fmt_float`):
+ * the tables are empty and `main` is left out. */
+#ifdef ALANG_FMT_TEST
+static const char *const alang_ctor_names[1];
+static const int64_t alang_fun_count = 0;
+static const char *const alang_fun_defs[1];
+#else
 extern const char *const alang_ctor_names[];
 extern const int32_t alang_ctor_arity[];
 extern const int64_t alang_ctor_count;
@@ -55,6 +65,7 @@ extern W *const alang_global_vals[];
 extern uint8_t *const alang_global_states[];
 extern const int64_t alang_global_count;
 extern W alang_entry(void);
+#endif
 
 /* ---- faults --------------------------------------------------------------------------- */
 static const char *def_of(int32_t fid) {
@@ -253,6 +264,7 @@ W rt_p_exit(int32_t fid, W n) {
 /* ---- process -------------------------------------------------------------------------- */
 static int g_argc;
 static char **g_argv;
+#ifndef ALANG_FMT_TEST
 
 static void on_overflow(int sig) {
     (void)sig;
@@ -302,6 +314,7 @@ int main(int argc, char **argv) {
     pthread_join(t, NULL);
     return 0;
 }
+#endif
 
 /* ---- floats --------------------------------------------------------------------------- */
 static double want_float(int32_t fid, W w) {
@@ -630,44 +643,183 @@ W rt_p_hash(int32_t fid, W w0) {
     return mk_int(((int64_t)(fnv << 1)) >> 1);
 }
 
-/* Rust's `{:?}` for f64 (shortest round-trip digits; exponent form when 0 < |x| < 1e-4 or
- * |x| >= 1e16), plus alang's rule that a float always contains a '.'. */
+/* ---- float formatting: a port of Rust's flt2dec ----------------------------------------
+ * `format_shortest` below is core::num::flt2dec::strategy::dragon::format_shortest (Steele &
+ * White / Dragon4): the shortest digits that read back as x, the closest such digits to the
+ * exact value, and round-half-up on an exact tie. Grisu, which Rust tries first, yields the same
+ * digits whenever it succeeds, so this matches `{:?}` digit for digit. */
+#define BIG_LIMBS 40 /* 1280 bits, as Rust's Big32x40 */
+typedef struct { int n; uint32_t d[BIG_LIMBS]; } Big; /* little-endian limbs, d[n..] are 0 */
+
+static void big_from_u64(Big *x, uint64_t v) {
+    memset(x, 0, sizeof *x);
+    x->d[0] = (uint32_t)v;
+    x->d[1] = (uint32_t)(v >> 32);
+    x->n = x->d[1] ? 2 : x->d[0] ? 1 : 0;
+}
+static void big_mul_small(Big *x, uint32_t m) {
+    uint64_t carry = 0;
+    for (int i = 0; i < x->n; i++) {
+        uint64_t v = (uint64_t)x->d[i] * m + carry;
+        x->d[i] = (uint32_t)v;
+        carry = v >> 32;
+    }
+    if (carry) x->d[x->n++] = (uint32_t)carry;
+}
+static void big_mul_pow2(Big *x, int bits) {
+    int limbs = bits / 32, b = bits % 32;
+    if (x->n == 0) return;
+    for (int i = x->n - 1; i >= 0; i--) x->d[i + limbs] = x->d[i];
+    for (int i = 0; i < limbs; i++) x->d[i] = 0;
+    x->n += limbs;
+    if (b) {
+        uint32_t over = x->d[x->n - 1] >> (32 - b);
+        for (int i = x->n - 1; i > limbs; i--) x->d[i] = (x->d[i] << b) | (x->d[i - 1] >> (32 - b));
+        x->d[limbs] <<= b;
+        if (over) x->d[x->n++] = over;
+    }
+}
+static void big_mul_pow10(Big *x, int k) {
+    for (; k >= 9; k -= 9) big_mul_small(x, 1000000000u);
+    static const uint32_t p10[9] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000};
+    if (k) big_mul_small(x, p10[k]);
+}
+static void big_add(Big *x, const Big *y) {
+    int n = x->n > y->n ? x->n : y->n;
+    uint64_t carry = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t v = (uint64_t)x->d[i] + y->d[i] + carry;
+        x->d[i] = (uint32_t)v;
+        carry = v >> 32;
+    }
+    x->n = n;
+    if (carry) x->d[x->n++] = 1;
+}
+static void big_sub(Big *x, const Big *y) { /* requires x >= y */
+    int64_t borrow = 0;
+    for (int i = 0; i < x->n; i++) {
+        int64_t v = (int64_t)x->d[i] - (i < y->n ? y->d[i] : 0) - borrow;
+        borrow = v < 0;
+        x->d[i] = (uint32_t)(v + (borrow << 32));
+    }
+    while (x->n > 0 && x->d[x->n - 1] == 0) x->n--;
+}
+static int big_cmp(const Big *x, const Big *y) {
+    if (x->n != y->n) return x->n < y->n ? -1 : 1;
+    for (int i = x->n - 1; i >= 0; i--)
+        if (x->d[i] != y->d[i]) return x->d[i] < y->d[i] ? -1 : 1;
+    return 0;
+}
+/* `a.cmp(b) < rounding` in Rust: a <= b when the interval is inclusive, else a < b. */
+static int big_below(const Big *a, const Big *b, int inclusive) {
+    int c = big_cmp(a, b);
+    return inclusive ? c <= 0 : c < 0;
+}
+
+/* The digits (written to buf, returned count) and the exponent k with x = 0.d1d2... * 10^k for a
+ * finite x != 0, as Rust's decoder + dragon::format_shortest compute them. */
+static int format_shortest(double x, char *buf, int *k_out) {
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    int be = (int)((bits >> 52) & 0x7FF);
+    uint64_t frac = bits & ((1ULL << 52) - 1);
+    /* flt2dec::decoder::decode: v = mant * 2^exp; low = (mant - minus) * 2^exp; high = (mant + plus) * 2^exp. */
+    uint64_t mant, minus = 1, plus = 1;
+    int exp, inclusive;
+    if (be == 0) { mant = frac << 1; exp = -1075; inclusive = (mant & 1) == 0; } /* f64::integer_decode of a subnormal */
+    else {
+        uint64_t m = frac | (1ULL << 52);
+        exp = be - 1075;
+        inclusive = (m & 1) == 0;
+        if (frac == 0) { mant = m << 2; plus = 2; exp -= 2; } /* the gap below a power of two is half */
+        else { mant = m << 1; exp -= 1; }
+    }
+    /* estimate_scaling_factor: 10^(k-1) < high <= 10^(k+1). */
+    int nbits = 64 - __builtin_clzll(mant + plus - 1);
+    int k = (int)(((int64_t)(nbits + exp) * 1292913986LL) >> 32);
+    Big bm, bminus, bplus, scale, t;
+    big_from_u64(&bm, mant);
+    big_from_u64(&bminus, minus);
+    big_from_u64(&bplus, plus);
+    big_from_u64(&scale, 1);
+    if (exp < 0) big_mul_pow2(&scale, -exp);
+    else { big_mul_pow2(&bm, exp); big_mul_pow2(&bminus, exp); big_mul_pow2(&bplus, exp); }
+    if (k >= 0) big_mul_pow10(&scale, k);
+    else { big_mul_pow10(&bm, -k); big_mul_pow10(&bminus, -k); big_mul_pow10(&bplus, -k); }
+    t = bm;
+    big_add(&t, &bplus);
+    if (big_below(&scale, &t, inclusive)) k++;
+    else { big_mul_small(&bm, 10); big_mul_small(&bminus, 10); big_mul_small(&bplus, 10); }
+    Big s2 = scale, s4 = scale, s8 = scale;
+    big_mul_pow2(&s2, 1);
+    big_mul_pow2(&s4, 2);
+    big_mul_pow2(&s8, 3);
+    int i = 0, down, up;
+    for (;;) {
+        int d = 0;
+        if (big_cmp(&bm, &s8) >= 0) { big_sub(&bm, &s8); d += 8; }
+        if (big_cmp(&bm, &s4) >= 0) { big_sub(&bm, &s4); d += 4; }
+        if (big_cmp(&bm, &s2) >= 0) { big_sub(&bm, &s2); d += 2; }
+        if (big_cmp(&bm, &scale) >= 0) { big_sub(&bm, &scale); d += 1; }
+        buf[i++] = (char)('0' + d);
+        down = big_below(&bm, &bminus, inclusive);
+        t = bm;
+        big_add(&t, &bplus);
+        up = big_below(&scale, &t, inclusive);
+        if (down || up) break;
+        big_mul_small(&bm, 10);
+        big_mul_small(&bminus, 10);
+        big_mul_small(&bplus, 10);
+    }
+    /* Round up when only `up` holds, or both hold and the rest is at least half (2*mant >= scale). */
+    t = bm;
+    big_mul_pow2(&t, 1);
+    if (up && (!down || big_cmp(&t, &scale) >= 0)) {
+        int j = i - 1;
+        while (j >= 0 && buf[j] == '9') j--;
+        if (j >= 0) {
+            buf[j]++;
+            for (int m = j + 1; m < i; m++) buf[m] = '0';
+        } else { /* 99..9 becomes 100..0 with one more digit and a larger exponent */
+            buf[0] = '1';
+            for (int m = 1; m < i; m++) buf[m] = '0';
+            buf[i++] = '0';
+            k++;
+        }
+    }
+    *k_out = k;
+    return i;
+}
+
+/* Rust's `{:?}` for f64 (decimal when 1e-4 <= |x| < 1e16, otherwise exponent form), plus alang's
+ * rule that a float always contains a '.'. `out` needs 32 bytes. */
 static void fmt_float(double x, char *out) {
     if (isnan(x)) { strcpy(out, "nan"); return; }
     if (isinf(x)) { strcpy(out, x > 0 ? "inf" : "-inf"); return; }
     if (x == 0) { strcpy(out, signbit(x) ? "-0.0" : "0.0"); return; }
-    char e[48];
-    for (int p = 0; p <= 16; p++) {
-        snprintf(e, sizeof e, "%.*e", p, x);
-        if (strtod(e, NULL) == x) break;
-    }
-    const char *s = e;
+    char dig[32];
+    int k, nd = format_shortest(x, dig, &k);
     char *o = out;
-    if (*s == '-') { *o++ = '-'; s++; }
-    char dig[24];
-    int nd = 0;
-    for (; *s && *s != 'e'; s++) if (*s != '.') dig[nd++] = *s;
-    int ex = atoi(s + 1);
-    while (nd > 1 && dig[nd - 1] == '0') nd--;
+    if (signbit(x)) *o++ = '-';
     double ax = fabs(x);
-    if (ax >= 1e-4 && ax < 1e16) {
-        if (ex >= 0) {
-            for (int i = 0; i <= ex; i++) *o++ = i < nd ? dig[i] : '0';
-            *o++ = '.';
-            if (nd > ex + 1) for (int i = ex + 1; i < nd; i++) *o++ = dig[i];
-            else *o++ = '0';
-        } else {
+    if (ax >= 1e-4 && ax < 1e16) { /* flt2dec::digits_to_dec_str with frac_digits = 1 */
+        if (k <= 0) {
             *o++ = '0'; *o++ = '.';
-            for (int i = 0; i < -ex - 1; i++) *o++ = '0';
+            for (int i = 0; i < -k; i++) *o++ = '0';
             for (int i = 0; i < nd; i++) *o++ = dig[i];
+        } else if (k < nd) {
+            for (int i = 0; i < nd; i++) { if (i == k) *o++ = '.'; *o++ = dig[i]; }
+        } else {
+            for (int i = 0; i < k; i++) *o++ = i < nd ? dig[i] : '0';
+            *o++ = '.'; *o++ = '0';
         }
         *o = 0;
-    } else {
+    } else { /* flt2dec::digits_to_exp_str, then the '.' */
         *o++ = dig[0];
         *o++ = '.';
         if (nd > 1) for (int i = 1; i < nd; i++) *o++ = dig[i];
         else *o++ = '0';
-        snprintf(o, 8, "e%d", ex);
+        snprintf(o, 8, "e%d", k - 1);
     }
 }
 

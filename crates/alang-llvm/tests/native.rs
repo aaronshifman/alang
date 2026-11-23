@@ -162,3 +162,117 @@ fn every_primitive() {
         "2\n"
     );
 }
+
+/// A C driver around the runtime's `fmt_float`: reads one hex bit pattern per line, prints the
+/// formatted double per line.
+const FMT_DRIVER: &str = r#"#include "runtime.c"
+int main(void) {
+    char line[64], out[64];
+    static char obuf[1 << 20];
+    setvbuf(stdout, obuf, _IOFBF, sizeof obuf);
+    while (fgets(line, sizeof line, stdin)) {
+        uint64_t b = strtoull(line, NULL, 16);
+        double x;
+        memcpy(&x, &b, sizeof x);
+        fmt_float(x, out);
+        fputs(out, stdout);
+        fputc('\n', stdout);
+    }
+    return 0;
+}
+"#;
+
+/// The runtime's `fmt_float` agrees with `Sexpr::Float(x).to_string()` (Rust's `{:?}` plus the
+/// `.0` rule) on every power of two ±3 ulps, a million random bit patterns and known hard cases.
+#[test]
+#[allow(clippy::excessive_precision)] // the literals are the reviewer's, digit for digit
+fn fmt_float_matches_rust_on_a_million_doubles() {
+    if !have_clang() {
+        return;
+    }
+    let mut bits: Vec<u64> = [
+        2f64.powi(-24),
+        2f64.powi(-25),
+        1658206780088562.25,
+        2.9802322387695312e-8,
+        5.684341886080802e-14,
+        5.960464477539063e-8,
+        0.1,
+        0.30000000000000004,
+        1e16,
+        9007199254740993.0,
+        1e-4,
+        9.999999999999999e-5,
+        1e23,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::EPSILON,
+    ]
+    .iter()
+    .map(|x| x.to_bits())
+    .collect();
+    // Every power of two, normal (biased exponent e, zero fraction) and subnormal (1 << k), ±3 ulps.
+    let powers = (0..2047u64)
+        .map(|e| e << 52)
+        .chain((0..52).map(|k| 1u64 << k));
+    for p in powers {
+        for d in -3i64..=3 {
+            if let Some(b) = p.checked_add_signed(d) {
+                bits.push(b);
+            }
+        }
+    }
+    let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..1_000_000 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        bits.push(s);
+    }
+    let n = bits.len();
+    bits.extend(bits.clone().into_iter().map(|b| b ^ (1 << 63)));
+    bits.retain(|b| f64::from_bits(*b).is_finite());
+    assert!(bits.len() >= 1_000_000, "{n}");
+
+    let dir = scratch();
+    std::fs::write(dir.join("driver.c"), FMT_DRIVER).unwrap();
+    let input: String = bits.iter().map(|b| format!("{b:016x}\n")).collect();
+    std::fs::write(dir.join("in.txt"), input).unwrap();
+    let o = Command::new(find_clang().unwrap())
+        .args(["-O2", "-std=c11", "-DALANG_FMT_TEST", "-I"])
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .arg(dir.join("driver.c"))
+        .arg("-o")
+        .arg(dir.join("fmt"))
+        .args(["-lm", "-lpthread"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new(dir.join("fmt"))
+        .stdin(std::fs::File::open(dir.join("in.txt")).unwrap())
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let out = String::from_utf8(o.stdout).unwrap();
+    let got: Vec<&str> = out.lines().collect();
+    assert_eq!(got.len(), bits.len());
+    let mismatches: Vec<String> = bits
+        .iter()
+        .zip(&got)
+        .filter_map(|(b, g)| {
+            let want = alang_syntax::Sexpr::Float(f64::from_bits(*b)).to_string();
+            (want != *g).then(|| format!("{b:016x}: rust {want}, runtime {g}"))
+        })
+        .collect();
+    eprintln!(
+        "fmt_float: {} doubles compared, {} mismatches",
+        bits.len(),
+        mismatches.len()
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches, e.g.\n{}",
+        mismatches.len(),
+        mismatches[..mismatches.len().min(20)].join("\n")
+    );
+}

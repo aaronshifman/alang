@@ -16,7 +16,7 @@ impl Hash {
     }
 
     pub fn from_hex(s: &str) -> Option<Hash> {
-        if s.len() != 64 {
+        if s.len() != 64 || !s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
         }
         let mut out = [0u8; 32];
@@ -62,5 +62,15 @@ mod tests {
         assert_eq!(format!("{a:?}"), format!("#{}", &hex[..8]));
         assert_eq!(Hash::from_hex("xyz"), None);
         assert_eq!(Hash::from_hex(&"0".repeat(63)), None);
+        // Only canonical (lowercase, digit-only) hex is accepted.
+        let plus = format!("+1{}", "0".repeat(62));
+        assert_eq!(plus.len(), 64);
+        assert_eq!(Hash::from_hex(&plus), None);
+        let plus_inside = format!("00{}+f{}", "0".repeat(10), "0".repeat(50));
+        assert_eq!(plus_inside.len(), 64);
+        assert_eq!(Hash::from_hex(&plus_inside), None);
+        let upper = hex.to_uppercase();
+        assert_ne!(upper, hex, "this hash has a hex letter");
+        assert_eq!(Hash::from_hex(&upper), None);
     }
 }

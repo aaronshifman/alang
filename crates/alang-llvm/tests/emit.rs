@@ -2,7 +2,7 @@
 
 use alang_interp::Word;
 use alang_llvm::*;
-use alang_lower::{Const, Program, lower};
+use alang_lower::{Const, Op, Program, Stmt, lower};
 use alang_store::Codebase;
 use alang_syntax::parse_expr;
 use alang_types::check_expr;
@@ -53,7 +53,9 @@ fn emits_functions_calls_joins_and_tables() {
         "call i64 @rt_ctor_tag(",
         "call i64 @rt_p_add(",
         "call i64 @rt_str_lit(",
-        "define internal tailcc i64 @global0()",
+        "define internal tailcc i64 @global0(i32 %fid)",
+        "call tailcc i64 @global0(i32 ",
+        "call void @rt_fault_cyclic(i32 %fid, ptr @gn0)",
         "@alang_ctor_names = constant [2 x ptr]",
         "@alang_global_count = constant i64 1",
         "define i64 @alang_entry()",
@@ -74,7 +76,7 @@ fn closures_go_through_the_function_pointer() {
 /// When clang is available, every emitted module must at least compile to an object file.
 #[test]
 fn emitted_ir_is_accepted_by_clang() {
-    let Some(clang) = which_clang() else {
+    let Some(clang) = find_clang() else {
         eprintln!("warning: clang not found; skipping");
         return;
     };
@@ -108,8 +110,22 @@ fn emitted_ir_is_accepted_by_clang() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn which_clang() -> Option<std::path::PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join("clang"))
-        .find(|p| p.is_file())
+/// A constructor's arity is stored in 16 bits: more fields is an emit error, not a truncation.
+#[test]
+fn alloc_arity_must_fit_16_bits() {
+    let with_fields = |n: usize| {
+        let mut p = program("", "1");
+        let f = &mut p.funs[p.entry as usize];
+        f.blocks[0].stmts.push(Stmt::Let(
+            f.vars,
+            Op::Alloc {
+                ctor: 0,
+                fields: vec![0; n],
+            },
+        ));
+        emit(&p)
+    };
+    assert!(with_fields(65535).is_ok());
+    let e = with_fields(65536).unwrap_err();
+    assert!(e.contains("65536 fields"), "{e}");
 }

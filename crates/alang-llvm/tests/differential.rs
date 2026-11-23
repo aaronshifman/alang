@@ -215,3 +215,23 @@ fn args_reach_the_program() {
     );
     assert_eq!(native(&c, &["x", "y"]).0, "xy\n");
 }
+
+/// A cyclic global faults in the code that referenced it, as in the interpreter.
+#[test]
+fn cyclic_init_blames_the_referencing_definition() {
+    if !have_clang() {
+        return;
+    }
+    let c = codebase("(def a (+ b 1))\n(def b (+ a 1))\n(def main (fn () (let ((x a)) unit)))");
+    let ds = eval(&c, "(main unit)", &Config::default()).unwrap_err();
+    assert_eq!(ds[0].code, "eval.cyclic_init");
+    let blamed = ds[0].path.clone().unwrap();
+    let (_, err, status) = native(&c, &[]);
+    assert_eq!(status, 101);
+    assert!(
+        err.starts_with(&format!(
+            "error[eval.cyclic_init]: `a` needs its own value while computing it (in `{blamed}`)"
+        )),
+        "{blamed}: {err}"
+    );
+}

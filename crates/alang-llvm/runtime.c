@@ -67,23 +67,64 @@ extern const int64_t alang_global_count;
 extern W alang_entry(void);
 #endif
 
+/* ---- program output ------------------------------------------------------------------- */
+/* Program output goes through this buffer, not stdio, and reaches fd 1 with write(2), which is
+ * async-signal-safe: the stack-overflow handler can flush it before _exit. Write errors (a closed
+ * pipe, a full disk) are ignored, as in the interpreter; SIGPIPE is ignored in main. */
+static char obuf[1 << 16];
+static volatile size_t olen; /* bytes of obuf to write; set after they are copied in */
+static int out_tty;          /* stdout is a terminal: flush after every print */
+
+static void write_all(int fd, const char *b, size_t n) {
+    while (n > 0) {
+        ssize_t r = write(fd, b, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return;
+        b += r;
+        n -= (size_t)r;
+    }
+}
+static void out_flush(void) {
+    size_t n = olen;
+    olen = 0;
+    write_all(1, obuf, n);
+}
+static void out_write(const char *b, size_t n) {
+    if (olen + n > sizeof obuf) out_flush();
+    if (n >= sizeof obuf) { write_all(1, b, n); return; }
+    memcpy(obuf + olen, b, n);
+    olen += n;
+}
+
 /* ---- faults --------------------------------------------------------------------------- */
+/* A fault prints `error[code]: message (in `def`)` and exits 101. The code always matches the
+ * interpreter's. The blamed definition is best-effort: it is the definition of the function the
+ * fault happened in (or `expr` for the entry, its lambdas and primitives' curry wrappers, and for
+ * faults outside any function such as a failed allocation while freeing), which is usually but not
+ * always the frame the interpreter reports. */
 static const char *def_of(int32_t fid) {
     const char *d = (fid >= 0 && fid < alang_fun_count) ? alang_fun_defs[fid] : "";
     return *d ? d : "expr";
 }
+static void fault_head(const char *code) {
+    out_flush();
+    fprintf(stderr, "error[%s]: ", code);
+}
+__attribute__((noreturn)) static void fault_tail(int32_t fid) {
+    fprintf(stderr, " (in `%s`)\n", def_of(fid));
+    exit(101);
+}
 
 __attribute__((noreturn, format(printf, 3, 4)))
 void rt_fault(int32_t fid, const char *code, const char *fmt, ...) {
-    fflush(stdout);
-    fprintf(stderr, "error[%s]: ", code);
+    fault_head(code);
     va_list ap;
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
-    fprintf(stderr, " (in `%s`)\n", def_of(fid));
-    exit(101);
+    fault_tail(fid);
 }
+#define OOM(fid) rt_fault((fid), "eval.out_of_memory", "the runtime ran out of memory")
 #define INTERNAL(fid, msg) rt_fault((fid), "internal", "%s", (msg))
 
 __attribute__((noreturn)) void rt_unreachable(int32_t fid) {
@@ -125,7 +166,7 @@ static void dpush(W w) {
     if (dsp == dcap) {
         dcap = dcap ? dcap * 2 : 1024;
         dstack = realloc(dstack, dcap * sizeof(W));
-        if (!dstack) abort();
+        if (!dstack) OOM(-1);
     }
     dstack[dsp++] = w;
 }
@@ -198,8 +239,8 @@ int64_t rt_ctor_tag(int32_t fid, W w) {
 int64_t rt_payload(W w) { return IS_INT(w) ? int_of(w) : (int64_t)imm_payload(w); }
 
 /* ---- strings and floats --------------------------------------------------------------- */
+/* Not limited by MAX_ALLOC: like the interpreter, only string-append, array-new and array-push are. */
 static W mk_str(int32_t fid, const char *b, int64_t n) {
-    if (n > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "a string of %lld is larger than the limit of %lld", (long long)n, MAX_ALLOC);
     Str *s = obj_new(fid, T_STR, 0, sizeof(Str) + (size_t)n + 1);
     s->len = n;
     memcpy(s->b, b, (size_t)n);
@@ -247,18 +288,24 @@ W rt_p_not(int32_t fid, W a) { (void)fid; return mk_bool(!imm_payload(a)); }
 
 W rt_p_print(int32_t fid, W s) {
     Str *x = want_str(fid, s);
-    fwrite(x->b, 1, (size_t)x->len, stdout);
+    out_write(x->b, (size_t)x->len);
+    if (out_tty) out_flush();
     return UNIT;
 }
 W rt_p_println(int32_t fid, W s) {
-    rt_p_print(fid, s);
-    fputc('\n', stdout);
+    Str *x = want_str(fid, s);
+    out_write(x->b, (size_t)x->len);
+    out_write("\n", 1);
+    if (out_tty) out_flush();
     return UNIT;
 }
+/* The process status for `(exit n)`: n when it fits a status byte (0..=255), otherwise 255. A
+ * status is only 8 bits, so passing n through would make `(exit 256)` look like success. */
+static int exit_status(int64_t n) { return n >= 0 && n <= 255 ? (int)n : 255; }
 W rt_p_exit(int32_t fid, W n) {
     int64_t code = want_int(fid, n);
-    fflush(stdout);
-    exit((int)code);
+    out_flush();
+    exit(exit_status(code));
 }
 
 /* ---- process -------------------------------------------------------------------------- */
@@ -269,7 +316,8 @@ static char **g_argv;
 static void on_overflow(int sig) {
     (void)sig;
     static const char m[] = "error[eval.stack_overflow]: the call stack overflowed\n";
-    (void)!write(2, m, sizeof m - 1);
+    out_flush();
+    write_all(2, m, sizeof m - 1);
     _exit(101);
 }
 
@@ -280,7 +328,7 @@ static void *run_main(void *arg) {
     sigaltstack(&ss, NULL); /* per thread: the overflowing thread needs it */
     W r = alang_entry();
     rt_dec(r);
-    fflush(stdout);
+    out_flush();
     const char *chk = getenv("ALANG_CHECK_LEAKS");
     if (chk && strcmp(chk, "1") == 0) {
         for (int64_t i = 0; i < alang_global_count; i++)
@@ -296,7 +344,8 @@ static void *run_main(void *arg) {
 int main(int argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
-    setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+    out_tty = isatty(1);
+    signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_overflow;
@@ -502,6 +551,7 @@ W rt_p_read_file(int32_t fid, W p) {
     Str *path = want_str(fid, p);
     if ((int64_t)strlen(path->b) != path->len)
         rt_fault(fid, "eval.io", "cannot read `%s`: file name contained an unexpected NUL byte", path->b);
+    out_flush(); /* output so far is visible before a read that may block (a fifo, a terminal) */
     FILE *f = fopen(path->b, "rb");
     if (!f) {
         int e = errno;
@@ -509,13 +559,16 @@ W rt_p_read_file(int32_t fid, W p) {
     }
     char *buf = NULL;
     size_t len = 0, cap = 0, n;
-    char chunk[65536];
-    while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) {
-        if (len + n > cap) { cap = (len + n) * 2; buf = realloc(buf, cap); if (!buf) abort(); }
+    enum { CHUNK = 65536 };
+    char *chunk = malloc(CHUNK);
+    if (!chunk) OOM(fid);
+    while ((n = fread(chunk, 1, CHUNK, f)) > 0) {
+        if (len + n > cap) { cap = (len + n) * 2; buf = realloc(buf, cap); if (!buf) OOM(fid); }
         memcpy(buf + len, chunk, n);
         len += n;
     }
     int e = ferror(f) ? errno : 0;
+    free(chunk);
     fclose(f);
     if (e) rt_fault(fid, "eval.io", "cannot read `%s`: %s (os error %d)", path->b, strerror(e), e);
     if (!valid_utf8((const unsigned char *)(buf ? buf : ""), len))
@@ -531,14 +584,20 @@ W rt_p_args(int32_t fid, W u) {
     for (int64_t i = 0; i < n; i++) AS(Arr, a)->buf[i] = mk_str(fid, g_argv[i + 1], (int64_t)strlen(g_argv[i + 1]));
     return a;
 }
-W rt_p_panic(int32_t fid, W s) { rt_fault(fid, "eval.panic", "%s", want_str(fid, s)->b); }
+/* The message is written by length: an embedded NUL must not cut it short. */
+W rt_p_panic(int32_t fid, W s) {
+    Str *m = want_str(fid, s);
+    fault_head("eval.panic");
+    fwrite(m->b, 1, (size_t)m->len, stderr);
+    fault_tail(fid);
+}
 
 /* ---- structural walks (mirror alang-interp/src/structural.rs) ------------------------- */
 typedef struct { W a, b; int64_t la, lb; int len; } CItem;
 static CItem *cst;
 static size_t csp, ccap;
-static void cpush(CItem it) {
-    if (csp == ccap) { ccap = ccap ? ccap * 2 : 1024; cst = realloc(cst, ccap * sizeof(CItem)); if (!cst) abort(); }
+static void cpush(int32_t fid, CItem it) {
+    if (csp == ccap) { ccap = ccap ? ccap * 2 : 1024; cst = realloc(cst, ccap * sizeof(CItem)); if (!cst) OOM(fid); }
     cst[csp++] = it;
 }
 static int ctor_parts(W w, uint32_t *tag, W **f, int64_t *n) {
@@ -558,7 +617,7 @@ static int64_t total_key(double x) {
 #define SIGN(x, y) ((x) < (y) ? -1 : (x) > (y) ? 1 : 0)
 static int compare_words(int32_t fid, W a0, W b0) {
     size_t base = csp;
-    cpush((CItem){a0, b0, 0, 0, 0});
+    cpush(fid, (CItem){a0, b0, 0, 0, 0});
     while (csp > base) {
         CItem it = cst[--csp];
         int o;
@@ -569,7 +628,7 @@ static int compare_words(int32_t fid, W a0, W b0) {
         if (IS_INT(a) && IS_INT(b)) o = SIGN(int_of(a), int_of(b));
         else if (ctor_parts(a, &ta, &fa, &na) && ctor_parts(b, &tb, &fb, &nb)) {
             if (ta != tb) o = SIGN(ta, tb);
-            else { for (int64_t i = na - 1; i >= 0; i--) cpush((CItem){fa[i], fb[i], 0, 0, 0}); o = 0; }
+            else { for (int64_t i = na - 1; i >= 0; i--) cpush(fid, (CItem){fa[i], fb[i], 0, 0, 0}); o = 0; }
         } else if (!IS_PTR(a) && !IS_PTR(b)) o = SIGN(imm_payload(a), imm_payload(b)); /* Char, Bool, Unit */
         else if (IS_PTR(a) && IS_PTR(b) && HDR(a)->tag == HDR(b)->tag) {
             switch (HDR(a)->tag) {
@@ -583,13 +642,13 @@ static int compare_words(int32_t fid, W a0, W b0) {
             case T_FLOAT: o = SIGN(total_key(AS(Flt, a)->x), total_key(AS(Flt, b)->x)); break;
             case T_ARRAY: {
                 Arr *x = AS(Arr, a), *y = AS(Arr, b);
-                cpush((CItem){0, 0, x->len, y->len, 1});
+                cpush(fid, (CItem){0, 0, x->len, y->len, 1});
                 int64_t m = x->len < y->len ? x->len : y->len;
-                for (int64_t i = m - 1; i >= 0; i--) cpush((CItem){x->buf[i], y->buf[i], 0, 0, 0});
+                for (int64_t i = m - 1; i >= 0; i--) cpush(fid, (CItem){x->buf[i], y->buf[i], 0, 0, 0});
                 o = 0;
                 break;
             }
-            case T_REF: cpush((CItem){AS(RefO, a)->v, AS(RefO, b)->v, 0, 0, 0}); o = 0; break;
+            case T_REF: cpush(fid, (CItem){AS(RefO, a)->v, AS(RefO, b)->v, 0, 0, 0}); o = 0; break;
             default: INTERNAL(fid, "compare reached values it cannot compare");
             }
         } else INTERNAL(fid, "compare reached values it cannot compare");
@@ -614,7 +673,7 @@ W rt_p_hash(int32_t fid, W w0) {
     fnv = 0xcbf29ce484222325ULL;
     W *st = NULL;
     size_t sp = 0, cap = 0;
-#define HPUSH(x) do { if (sp == cap) { cap = cap ? cap * 2 : 256; st = realloc(st, cap * sizeof(W)); if (!st) abort(); } st[sp++] = (x); } while (0)
+#define HPUSH(x) do { if (sp == cap) { cap = cap ? cap * 2 : 256; st = realloc(st, cap * sizeof(W)); if (!st) OOM(fid); } st[sp++] = (x); } while (0)
     HPUSH(w0);
     while (sp) {
         W w = st[--sp];
@@ -823,9 +882,9 @@ static void fmt_float(double x, char *out) {
     }
 }
 
-typedef struct { char *b; size_t n, cap; } Buf;
+typedef struct { char *b; size_t n, cap; int32_t fid; } Buf;
 static void put(Buf *b, const char *s, size_t n) {
-    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->b = realloc(b->b, b->cap); if (!b->b) abort(); }
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->b = realloc(b->b, b->cap); if (!b->b) OOM(b->fid); }
     memcpy(b->b + b->n, s, n);
     b->n += n;
 }
@@ -854,10 +913,10 @@ static void show_str(Buf *b, Str *s) {
 }
 typedef struct { W w; const char *text; } SItem;
 W rt_p_show(int32_t fid, W w0) {
-    Buf out = {0};
+    Buf out = {.fid = fid};
     SItem *st = NULL;
     size_t sp = 0, cap = 0;
-#define SPUSH(x, t) do { if (sp == cap) { cap = cap ? cap * 2 : 256; st = realloc(st, cap * sizeof(SItem)); if (!st) abort(); } st[sp++] = (SItem){(x), (t)}; } while (0)
+#define SPUSH(x, t) do { if (sp == cap) { cap = cap ? cap * 2 : 256; st = realloc(st, cap * sizeof(SItem)); if (!st) OOM(fid); } st[sp++] = (SItem){(x), (t)}; } while (0)
     SPUSH(w0, NULL);
     while (sp) {
         SItem it = st[--sp];

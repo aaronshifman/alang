@@ -98,9 +98,6 @@ impl Emitter {
     }
 
     fn fun(&mut self, id: FunId, f: &Fun) -> Result<(), String> {
-        if f.params.len() > u16::MAX as usize {
-            return Err(format!("`{}` has too many parameters", f.name));
-        }
         let _ = writeln!(
             self.out,
             "define internal tailcc i64 @f{id}({}) {{",
@@ -184,6 +181,14 @@ impl Emitter {
                 (None, _) => unreachable!("const_word covers immediates"),
             },
             Op::Alloc { ctor, fields } => {
+                // The runtime stores a constructor's arity in 16 bits.
+                if fields.len() > u16::MAX as usize {
+                    return Err(format!(
+                        "a constructor with {} fields exceeds the runtime's limit of {}",
+                        fields.len(),
+                        u16::MAX
+                    ));
+                }
                 let _ = writeln!(
                     o,
                     "  %v{v} = call i64 @rt_alloc_ctor(i32 {fid}, i32 {ctor}, i64 {})",
@@ -232,8 +237,9 @@ impl Emitter {
                     );
                 }
             }
+            // The accessor takes the caller's id: a cyclic initialization blames the referencing code.
             Op::Global(g) => {
-                let _ = writeln!(o, "  %v{v} = call tailcc i64 @global{g}()");
+                let _ = writeln!(o, "  %v{v} = call tailcc i64 @global{g}(i32 {fid})");
             }
             Op::Prim { prim, args } => {
                 let a = Self::args(args);
@@ -326,16 +332,18 @@ impl Emitter {
         false
     }
 
+    /// `@global{i}(i32 %fid)` returns the global's value, computing it on first use; `%fid` is
+    /// the caller, blamed for `eval.cyclic_init`.
     fn global(&mut self, i: usize, g: &Global) {
         let init = g.init;
         let _ = writeln!(
             self.out,
             "@g{i} = internal global i64 0\n@gs{i} = internal global i8 0\n\
              @gn{i} = private unnamed_addr constant [{n} x i8] c\"{name}\\00\"\n\
-             define internal tailcc i64 @global{i}() {{\n\
+             define internal tailcc i64 @global{i}(i32 %fid) {{\n\
              entry:\n  %s = load i8, ptr @gs{i}\n  switch i8 %s, label %init [ i8 2, label %done i8 1, label %cyc ]\n\
              done:\n  %v = load i64, ptr @g{i}\n  call void @rt_inc(i64 %v)\n  ret i64 %v\n\
-             cyc:\n  call void @rt_fault_cyclic(i32 {init}, ptr @gn{i})\n  unreachable\n\
+             cyc:\n  call void @rt_fault_cyclic(i32 %fid, ptr @gn{i})\n  unreachable\n\
              init:\n  store i8 1, ptr @gs{i}\n  %r = call tailcc i64 @f{init}()\n  store i64 %r, ptr @g{i}\n\
              \x20 store i8 2, ptr @gs{i}\n  call void @rt_inc(i64 %r)\n  ret i64 %r\n}}\n",
             n = g.name.len() + 1,

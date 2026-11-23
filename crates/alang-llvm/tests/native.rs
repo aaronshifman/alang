@@ -1,7 +1,9 @@
 #![allow(clippy::result_large_err)]
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alang_llvm::*;
@@ -17,22 +19,45 @@ pub fn have_clang() -> bool {
     ok
 }
 
-pub fn scratch() -> PathBuf {
+/// A fresh temporary directory, removed when dropped.
+pub struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn scratch() -> Scratch {
     let d = std::env::temp_dir().join(format!(
         "alang-native-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Scratch(d)
+}
+
+/// Builds `main` from `src` into `dir`; the binary's path.
+fn build_in(dir: &Path, src: &str) -> PathBuf {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(src).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let out = dir.join("prog");
+    build(&c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    out
 }
 
 /// Builds `main` from `src`, runs it with leak checks: (stdout, stderr, exit status).
 pub fn run(src: &str, args: &[&str]) -> (String, String, i32) {
-    let mut c = Codebase::open_in_memory().unwrap();
-    c.define(src).unwrap_or_else(|ds| panic!("{ds:#?}"));
-    let out = scratch().join("prog");
-    build(&c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let dir = scratch();
+    let out = build_in(&dir, src);
     let o = Command::new(&out)
         .args(args)
         .env("ALANG_CHECK_LEAKS", "1")
@@ -106,9 +131,10 @@ fn data_closures_and_cafs() {
 fn main_must_be_unit_to_unit() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define("(def main (fn (x) (+ x 1)))").unwrap();
-    let ds = build(&c, "main", &scratch().join("p")).unwrap_err();
+    let dir = scratch();
+    let ds = build(&c, "main", &dir.join("p")).unwrap_err();
     assert_eq!(ds[0].code, "build.main_type");
-    let ds = build(&c, "nope", &scratch().join("p")).unwrap_err();
+    let ds = build(&c, "nope", &dir.join("p")).unwrap_err();
     assert!(
         ds[0].code.starts_with("resolve.") || ds[0].code == "store.not_found",
         "{ds:?}"
@@ -275,4 +301,103 @@ fn fmt_float_matches_rust_on_a_million_doubles() {
         mismatches.len(),
         mismatches[..mismatches.len().min(20)].join("\n")
     );
+}
+
+#[test]
+fn scratch_dirs_are_removed() {
+    let d = scratch();
+    let p = d.to_path_buf();
+    std::fs::write(p.join("f"), "x").unwrap();
+    drop(d);
+    assert!(!p.exists());
+}
+
+/// Output printed before a stack overflow reaches stdout although the process ends in a signal handler.
+#[test]
+fn output_survives_stack_overflow() {
+    if !have_clang() {
+        return;
+    }
+    let (out, err, code) = run(
+        "(def f (fn (n) (+ 1 (f n))))\n\
+         (def main (fn () (let ((u (println \"before\")) (x (f 0))) unit)))",
+        &[],
+    );
+    assert_eq!((out.as_str(), code), ("before\n", 101));
+    assert!(err.starts_with("error[eval.stack_overflow]"), "{err}");
+}
+
+/// `exit n` exits with n when it fits a status byte, otherwise 255.
+#[test]
+fn exit_statuses() {
+    if !have_clang() {
+        return;
+    }
+    for (n, status) in [("0", 0), ("7", 7), ("255", 255), ("256", 255), ("-1", 255)] {
+        let src = format!("(def main (fn () (let ((u (print \"x\"))) (exit {n}))))");
+        assert_eq!(
+            run(&src, &[]),
+            ("x".into(), String::new(), status),
+            "exit {n}"
+        );
+    }
+}
+
+/// `panic` prints its whole message, NUL bytes included.
+#[test]
+fn panic_message_keeps_nul_bytes() {
+    if !have_clang() {
+        return;
+    }
+    let (_, err, code) = run(
+        "(def main (fn () (panic (string-append \"a\" (string-append (char->string (int->char 0)) \"b\")))))",
+        &[],
+    );
+    assert_eq!(code, 101);
+    assert!(
+        err.starts_with("error[eval.panic]: a\0b (in `main`)"),
+        "{err:?}"
+    );
+}
+
+/// Only string-append, array-new and array-push enforce the allocation limit: `show` of a string
+/// at the limit makes a longer one.
+#[test]
+fn show_is_not_limited() {
+    if !have_clang() {
+        return;
+    }
+    let src = "(def rep (fn (s n) (if (<= n 0) \"\" (if (eq (% n 2) 0) \
+                 (let ((h (rep s (/ n 2)))) (string-append h h)) (string-append s (rep s (- n 1)))))))\n\
+               (def main (fn () (println (show (string-length (show (rep \"a\" 100000000)))))))";
+    assert_eq!(run(src, &[]), ("100000002\n".into(), String::new(), 0));
+}
+
+/// A closed stdout neither kills the program (SIGPIPE) nor makes it fail: write errors are ignored.
+#[test]
+fn closed_stdout_is_ignored() {
+    if !have_clang() {
+        return;
+    }
+    let dir = scratch();
+    let prog = build_in(
+        &dir,
+        "(def loop (fn (n) (if (<= n 0) unit (let ((u (println \"spam spam spam spam\"))) (loop (- n 1))))))\n\
+         (def main (fn () (loop 100000)))",
+    );
+    let mut child = Command::new(&prog)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!((status.code(), err.as_str()), (Some(0), ""));
 }

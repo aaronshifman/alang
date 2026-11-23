@@ -18,6 +18,8 @@ pub struct State {
     pub cache: Expansions,
     /// The codebase file's directory (for the interaction log and relative build outputs).
     pub dir: PathBuf,
+    /// The codebase file, as given (a build must not overwrite it).
+    pub path: PathBuf,
 }
 
 type Job = Box<dyn FnOnce(&mut State) -> Reply + Send>;
@@ -28,6 +30,14 @@ pub struct Worker {
 }
 
 const STACK: usize = 256 << 20;
+
+/// A panic payload's message, when it has one.
+pub(crate) fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "a panic".into())
+}
 
 fn internal(msg: impl Into<String>) -> Vec<Diagnostic> {
     vec![Diagnostic::new("internal", msg)]
@@ -50,6 +60,7 @@ impl Worker {
                             cb,
                             cache: Expansions::default(),
                             dir,
+                            path: path.clone(),
                         }
                     }
                     Err(d) => {
@@ -58,14 +69,12 @@ impl Worker {
                     }
                 };
                 for (job, reply) in rx {
+                    // `dispatch` catches a tool's panic itself (so that it is logged); this
+                    // catches the rest.
                     let r = catch_unwind(AssertUnwindSafe(|| job(&mut st))).unwrap_or_else(|p| {
-                        let msg = p
-                            .downcast_ref::<String>()
-                            .cloned()
-                            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-                            .unwrap_or_else(|| "a panic".into());
                         Err(internal(format!(
-                            "the server recovered from a crash: {msg}"
+                            "the server recovered from a crash: {}",
+                            panic_message(&*p)
                         )))
                     });
                     let _ = reply.send(r);

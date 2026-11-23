@@ -5,6 +5,7 @@
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> '<expr>'
 //! alang build  --codebase <file> --main <name> -o <out>
+//! alang --help
 //! ```
 //!
 //! Diagnostics go to stderr as one JSON object per line. Exit status: 0 on success, 1 on
@@ -25,7 +26,11 @@ const USAGE: &str = "usage:
   alang serve  --codebase <file>
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> '<expr>'
-  alang build  --codebase <file> --main <name> -o <out>";
+  alang build  --codebase <file> --main <name> -o <out>
+  alang --help
+
+`--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
+`eval` and `build` need an existing one.";
 
 /// The exit status for diagnostics that are not faults.
 const ERROR: u8 = 1;
@@ -40,6 +45,8 @@ struct Args {
     main: Option<String>,
     out: Option<PathBuf>,
     positional: Vec<String>,
+    /// `-h` or `--help` was given.
+    help: bool,
 }
 
 fn usage(msg: &str) -> ExitCode {
@@ -61,7 +68,11 @@ fn parse(rest: &[String]) -> Result<Args, String> {
         };
         match arg.as_str() {
             "--" if flags => flags = false,
+            "-h" | "--help" if flags => a.help = true,
             "--codebase" if flags => a.codebase = Some(value(arg)?.into()),
+            s if flags && s.starts_with("--codebase=") => {
+                a.codebase = Some(s["--codebase=".len()..].into())
+            }
             "--main" if flags => a.main = Some(value(arg)?),
             "-o" if flags => a.out = Some(value(arg)?.into()),
             s if flags && s.starts_with("--") => return Err(format!("unknown flag `{s}`")),
@@ -93,6 +104,20 @@ fn fail(ds: &[Diagnostic]) -> ExitCode {
 
 fn open(codebase: PathBuf) -> Result<Worker, ExitCode> {
     Worker::open(codebase).map_err(|d| fail(&[d]))
+}
+
+/// Opens an existing codebase: `eval` and `build` never create one.
+fn open_existing(codebase: PathBuf) -> Result<Worker, ExitCode> {
+    if !codebase.is_file() {
+        return Err(fail(&[Diagnostic::new(
+            "cli.no_codebase",
+            format!("there is no codebase file at `{}`", codebase.display()),
+        )
+        .hint(
+            "create one with `alang define --codebase <file> <source-file>`",
+        )]));
+    }
+    open(codebase)
 }
 
 fn absolute(p: &std::path::Path) -> Result<PathBuf, ExitCode> {
@@ -138,7 +163,7 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
 }
 
 fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
-    let w = open(codebase)?;
+    let w = open_existing(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
         let mut io = ProcessIo { args: Vec::new() };
         let e = eval_with(
@@ -148,7 +173,8 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
             &mut st.cache,
             Some(&mut io),
         )?;
-        let mut out = json!({ "type": e.type_text, "splice_stdout": e.stdout });
+        // Splice output and the program's own have both gone to stdout, in that order.
+        let mut out = json!({ "type": e.type_text });
         match e.outcome {
             EvalOutcome::Value(v) => out["value"] = json!(v),
             EvalOutcome::Exited(n) => out["exit_code"] = json!(n),
@@ -156,11 +182,6 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
         Ok(out)
     });
     let v = r.map_err(|ds| fail(&ds))?;
-    // What splices printed while expanding (the program's own output has already gone to
-    // stdout).
-    if let Some(s) = v["splice_stdout"].as_str() {
-        print!("{s}");
-    }
     if let Some(n) = v["exit_code"].as_i64() {
         let _ = std::io::stdout().flush();
         return Ok(ExitCode::from(exit_status(n)));
@@ -175,8 +196,9 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
 
 fn build(codebase: PathBuf, main: String, out: PathBuf) -> Result<ExitCode, ExitCode> {
     let out = absolute(&out)?;
-    let w = open(codebase)?;
+    let w = open_existing(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
+        alang_mcp::tools::check_output(&st.path, &out)?;
         let built = alang_llvm::build_with(&st.cb, &main, &out, &mut st.cache)?;
         Ok(json!(built.binary.to_string_lossy()))
     });
@@ -208,7 +230,15 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     let Some((cmd, rest)) = argv.split_first() else {
         return Err(usage("missing a command"));
     };
+    if matches!(cmd.as_str(), "-h" | "--help") {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let a = parse(rest).map_err(|m| usage(&m))?;
+    if a.help {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let Some(codebase) = a.codebase.clone() else {
         return Err(usage("missing `--codebase <file>`"));
     };
@@ -288,5 +318,10 @@ mod tests {
         assert!(parse(&s(&["--codebase"])).is_err());
         let a = parse(&s(&["--codebase", "c", "--", "--x"])).unwrap();
         assert_eq!(a.positional, vec!["--x".to_string()]);
+        let a = parse(&s(&["--codebase=c.db", "x"])).unwrap();
+        assert_eq!(a.codebase, Some(PathBuf::from("c.db")));
+        assert_eq!(a.positional, vec!["x".to_string()]);
+        assert!(parse(&s(&["-h"])).unwrap().help);
+        assert!(!parse(&s(&["--", "-h"])).unwrap().help);
     }
 }

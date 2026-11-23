@@ -30,11 +30,26 @@ pub struct Heap {
     objs: Vec<Option<(u32, Obj)>>,
     free: Vec<usize>,
     live: usize,
+    /// The approximate size of the live objects, in words (see [`Obj::words`]).
+    words: usize,
     /// Test-only: never reuse a freed slot.
     no_reuse: bool,
 }
 
 impl Obj {
+    /// This object's approximate size in words: a header, plus its fields or elements, or its
+    /// bytes / 8 for a string.
+    pub fn words(&self) -> usize {
+        1 + match self {
+            Obj::Ctor { fields: ws, .. } | Obj::Array(ws) | Obj::Closure { captured: ws, .. } => {
+                ws.len()
+            }
+            Obj::Str(s) => s.len().div_ceil(8),
+            Obj::Float(_) | Obj::Ref(_) => 1,
+            Obj::Code(_) => 3,
+        }
+    }
+
     /// The words this object holds references to.
     fn children(&self) -> &[Word] {
         match self {
@@ -62,6 +77,7 @@ impl Heap {
     /// A new object holding one reference.
     pub fn alloc(&mut self, obj: Obj) -> Word {
         self.live += 1;
+        self.words += obj.words();
         match self.free.pop() {
             Some(i) => {
                 self.objs[i] = Some((1, obj));
@@ -138,10 +154,21 @@ impl Heap {
                     self.free.push(i);
                 }
                 self.live -= 1;
+                self.words = self.words.saturating_sub(obj.words());
                 work.extend_from_slice(obj.children());
             }
         }
         Ok(())
+    }
+
+    /// Records that a live object grew by `n` words in place (an `array-push!`).
+    pub fn grew(&mut self, n: usize) {
+        self.words += n;
+    }
+
+    /// The approximate size of the live objects, in words.
+    pub fn words(&self) -> usize {
+        self.words
     }
 
     /// The number of objects alive.
@@ -180,6 +207,23 @@ mod tests {
         let again = h.alloc(Obj::Float(1.0));
         assert_eq!(h.live(), 1);
         assert!(again == s || again == c, "freed slots are reused");
+    }
+
+    #[test]
+    fn words_track_live_objects() {
+        let mut h = Heap::new();
+        let s = h.alloc(Obj::Str("x".repeat(80)));
+        assert_eq!(h.words(), 11);
+        let a = h.alloc(Obj::Array(vec![s, Word::int(1)]));
+        assert_eq!(h.words(), 14);
+        if let Some(Obj::Array(xs)) = h.get_mut(a) {
+            xs.push(Word::int(2));
+        }
+        h.grew(1);
+        assert_eq!(h.words(), 15);
+        // Freeing the array releases its grown size, and its last reference to the string.
+        h.dec(a).unwrap();
+        assert_eq!(h.words(), 0);
     }
 
     #[test]

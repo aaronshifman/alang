@@ -2,6 +2,8 @@
 //! codebase in hand; `dispatch` maps a tool name and raw JSON input to one of them, and logs the
 //! call.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use alang_interp::{Config, EvalOutcome, eval_with};
@@ -118,6 +120,24 @@ fn one(d: Diagnostic) -> Vec<Diagnostic> {
     vec![d]
 }
 
+/// The most bytes of source `define`, `update`, `eval` and `typeof` accept.
+pub const MAX_SOURCE: usize = 1 << 20;
+
+/// Refuses source longer than [`MAX_SOURCE`] with `mcp.too_large`.
+fn bounded(what: &str, src: &str) -> Result<(), Vec<Diagnostic>> {
+    if src.len() > MAX_SOURCE {
+        return Err(one(Diagnostic::new(
+            "mcp.too_large",
+            format!(
+                "`{what}` is {} bytes, more than the limit of {MAX_SOURCE}",
+                src.len()
+            ),
+        )
+        .hint("split the source into smaller calls")));
+    }
+    Ok(())
+}
+
 /// A member as `HASH` (member 0) or `HASH:N`: the forms the lookup tools accept.
 fn member_ref(m: &MemberRef) -> String {
     if m.idx == 0 {
@@ -165,12 +185,14 @@ fn log_json(e: &LogEntry) -> Value {
 }
 
 pub fn define(st: &mut State, p: DefineParams) -> Reply {
+    bounded("source", &p.source)?;
     let d = st.cb.define(&p.source)?;
     st.cache.clear();
     Ok(items_json(&d.items))
 }
 
 pub fn update(st: &mut State, p: UpdateParams) -> Reply {
+    bounded("source", &p.source)?;
     let u = st.cb.update(&p.name, &p.source)?;
     st.cache.clear();
     Ok(json!({
@@ -180,6 +202,7 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
 }
 
 pub fn eval(st: &mut State, p: EvalParams) -> Reply {
+    bounded("expr", &p.expr)?;
     let mut config = Config::default();
     if let Some(n) = p.max_steps {
         config.max_steps = n;
@@ -197,6 +220,7 @@ pub fn eval(st: &mut State, p: EvalParams) -> Reply {
 }
 
 pub fn type_of(st: &mut State, p: TypeofParams) -> Reply {
+    bounded("expr", &p.expr)?;
     let e = parse_expr(&p.expr).map_err(one)?;
     let cx = st.cb.eval_context().map_err(one)?;
     let checked = check_expr(cx.env(), &e)?;
@@ -228,6 +252,14 @@ pub fn ls(st: &mut State, p: LsParams) -> Reply {
 
 pub fn history(st: &mut State, p: HistoryParams) -> Reply {
     let entries = st.cb.history(&p.name).map_err(one)?;
+    if entries.is_empty() {
+        // Never bound and not a current name or hash: say so, with a suggestion.
+        if let Err(d) = st.cb.view(&p.name)
+            && d.code == "store.not_found"
+        {
+            return Err(one(d));
+        }
+    }
     Ok(json!({ "entries": entries.iter().map(log_json).collect::<Vec<_>>() }))
 }
 
@@ -247,7 +279,64 @@ pub fn todo(st: &mut State, _p: TodoParams) -> Reply {
     Ok(json!({ "items": items.iter().map(todo_json).collect::<Vec<_>>() }))
 }
 
+/// `path`, made absolute and canonical as far as it exists: the whole path if it exists, else
+/// its canonical parent joined with its file name.
+fn canonical(path: &Path) -> PathBuf {
+    if let Ok(c) = path.canonicalize() {
+        return c;
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (abs.parent(), abs.file_name()) {
+        (Some(dir), Some(name)) => dir
+            .canonicalize()
+            .map(|d| d.join(name))
+            .unwrap_or_else(|_| abs.clone()),
+        _ => abs,
+    }
+}
+
+/// Checks that `output` (as given, relative to the current directory) is somewhere a build may
+/// write: not empty, not an existing directory, and not the codebase file at `codebase`, its
+/// SQLite `-wal`, `-shm` or `-journal` files, or the interaction log next to it. Fails with
+/// `build.bad_output`.
+pub fn check_output(codebase: &Path, output: &Path) -> Result<(), Vec<Diagnostic>> {
+    let bad = |why: &str| {
+        Err(one(Diagnostic::new(
+            "build.bad_output",
+            format!(
+                "cannot write the executable to `{}`: {why}",
+                output.display()
+            ),
+        )
+        .hint("choose a new file name for the executable")))
+    };
+    if output.as_os_str().is_empty() {
+        return bad("the path is empty");
+    }
+    if output.is_dir() {
+        return bad("it is a directory");
+    }
+    let out = canonical(output);
+    let db = canonical(codebase);
+    let mut protected = vec![db.clone()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = db.clone().into_os_string();
+        s.push(suffix);
+        protected.push(PathBuf::from(s));
+    }
+    if let Some(dir) = db.parent() {
+        protected.push(dir.join(crate::log::FILE));
+    }
+    if protected.contains(&out) {
+        return bad("that file belongs to the codebase");
+    }
+    Ok(())
+}
+
 pub fn build(st: &mut State, p: BuildParams) -> Reply {
+    if p.output.is_empty() {
+        check_output(&st.path, Path::new(""))?;
+    }
     let out = st.dir.join(&p.output);
     let out = std::path::absolute(&out).map_err(|e| {
         one(Diagnostic::new(
@@ -255,6 +344,7 @@ pub fn build(st: &mut State, p: BuildParams) -> Reply {
             format!("cannot resolve `{}`: {e}", out.display()),
         ))
     })?;
+    check_output(&st.path, &out)?;
     let built = alang_llvm::build_with(&st.cb, &p.main, &out, &mut st.cache)?;
     Ok(json!({ "binary": built.binary.to_string_lossy() }))
 }
@@ -296,10 +386,33 @@ fn run<P: DeserializeOwned>(
     f(st, p)
 }
 
-/// Runs the tool `tool` on `input`, and records the call in the interaction log.
+/// Runs the tool `tool` on `input`, and records the call in the interaction log. A panic in the
+/// tool becomes an `internal` error, which is logged like any other.
 pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
     let start = Instant::now();
-    let reply = match tool {
+    let reply = catch_unwind(AssertUnwindSafe(|| call(st, tool, &input))).unwrap_or_else(|p| {
+        // The expansion cache may be half-updated.
+        st.cache.clear();
+        Err(one(Diagnostic::new(
+            "internal",
+            format!(
+                "the server recovered from a crash: {}",
+                crate::worker::panic_message(&*p)
+            ),
+        )))
+    });
+    crate::log::record(&st.dir, tool, &input, &reply, start.elapsed().as_millis());
+    reply
+}
+
+#[cfg(test)]
+fn panics(_st: &mut State, _p: TodoParams) -> Reply {
+    panic!("a test panic")
+}
+
+fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
+    let input = input.clone();
+    match tool {
         "define" => run(st, tool, &input, define),
         "update" => run(st, tool, &input, update),
         "eval" => run(st, tool, &input, eval),
@@ -313,12 +426,38 @@ pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
         "rename" => run(st, tool, &input, rename),
         "todo" => run(st, tool, &input, todo),
         "build" => run(st, tool, &input, build),
+        #[cfg(test)]
+        "__panic" => run(st, tool, &input, panics),
         _ => Err(one(Diagnostic::new(
             "mcp.unknown_tool",
             format!("there is no tool `{tool}`"),
         )
         .hint(format!("the tools are: {}", TOOLS.join(", "))))),
-    };
-    crate::log::record(&st.dir, tool, &input, &reply, start.elapsed().as_millis());
-    reply
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::Worker;
+
+    #[test]
+    fn a_panicking_tool_is_logged() {
+        let dir = std::env::temp_dir().join(format!("alang-mcp-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = Worker::open(dir.join("code.db")).unwrap();
+        let r = w.call_blocking(|st| dispatch(st, "__panic", json!({})));
+        let ds = r.unwrap_err();
+        assert_eq!(ds[0].code, "internal");
+        assert!(ds[0].message.contains("a test panic"), "{}", ds[0].message);
+        let log = std::fs::read_to_string(dir.join(crate::log::FILE)).unwrap();
+        let line: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(line["tool"], "__panic");
+        assert_eq!(line["errors"], json!(["internal"]));
+        // The worker carries on.
+        let r = w.call_blocking(|st| dispatch(st, "todo", json!({})));
+        assert_eq!(r.unwrap(), json!({"items": []}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -157,3 +157,87 @@ fn usage_errors_are_status_2() {
         assert_eq!(stdout(&o), "");
     }
 }
+
+#[test]
+fn help_prints_usage_and_succeeds() {
+    for flag in ["--help", "-h"] {
+        let o = alang(&[flag]);
+        assert_eq!(o.status.code(), Some(0), "{flag}");
+        assert!(stdout(&o).contains("usage:"), "{flag}");
+        assert_eq!(stderr(&o), "");
+    }
+    let o = alang(&["eval", "--help"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stdout(&o).contains("usage:"));
+}
+
+#[test]
+fn eval_and_build_need_an_existing_codebase() {
+    let dir = temp_dir("no-codebase");
+    let db = dir.join("missing.db");
+    let db_s = db.to_string_lossy().into_owned();
+    let flag = format!("--codebase={db_s}");
+    for args in [
+        vec!["eval", "--codebase", &db_s, "1"],
+        vec!["eval", &flag, "1"],
+        vec!["build", "--codebase", &db_s, "--main", "main", "-o", "out"],
+    ] {
+        let o = alang(&args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        let v: serde_json::Value =
+            serde_json::from_str(stderr(&o).lines().next().unwrap()).unwrap();
+        assert_eq!(v["code"], "cli.no_codebase", "{args:?}");
+        assert!(!db.exists(), "{args:?} created the codebase");
+    }
+    // `define` creates one, and `--codebase=` works for it too.
+    let src = dir.join("one.alang");
+    std::fs::write(&src, "(def one 1)").unwrap();
+    let o = alang(&["define", &flag, src.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert!(db.exists());
+    let o = alang(&["eval", &flag, "(+ one 1)"]);
+    assert_eq!(stdout(&o), "2 : Int\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn splice_output_comes_before_the_program_output() {
+    let dir = temp_dir("splice-order");
+    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let src = dir.join("k.alang");
+    std::fs::write(
+        &src,
+        "(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))",
+    )
+    .unwrap();
+    let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let o = alang(&[
+        "eval",
+        "--codebase",
+        &db,
+        "(let ((u (println \"main\"))) k)",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert_eq!(stdout(&o), "gen\nmain\n1 : Int\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_refuses_to_overwrite_the_codebase() {
+    let (dir, db) = gadt_codebase("build-clobber");
+    for out in [
+        db.clone(),
+        format!("{db}-wal"),
+        dir.to_string_lossy().into_owned(),
+    ] {
+        let o = alang(&["build", "--codebase", &db, "--main", "main", "-o", &out]);
+        assert_eq!(o.status.code(), Some(1), "{out}");
+        let v: serde_json::Value =
+            serde_json::from_str(stderr(&o).lines().next().unwrap()).unwrap();
+        assert_eq!(v["code"], "build.bad_output", "{out}");
+    }
+    let o = alang(&["eval", "--codebase", &db, "(eval (Lit 1))"]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}

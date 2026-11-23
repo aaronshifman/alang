@@ -4,10 +4,17 @@
 
 use std::path::PathBuf;
 
+use std::sync::Arc;
+
 use rmcp::{
-    ErrorData as McpError, ServerHandler, ServiceExt,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+    handler::server::{common::schema_for_input, router::tool::ToolRouter, tool::ToolCallContext},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        JsonObject, ServerCapabilities, ServerConfig,
+    },
+    schemars::JsonSchema,
+    service::RequestContext,
     tool, tool_handler, tool_router,
 };
 use serde_json::{Value, json};
@@ -36,7 +43,7 @@ Expressions:
 Types: Int (63-bit) Float Bool Char String Unit (Array a) (Ref a) (Code a), your data types like (List a),
   functions (-> A B R), and prenex (forall (a b) T). There are no type classes.
 Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c inside a quote; a def whose
-  whole body is (splice e) is expanded at build time:
+  whole body is (splice e) is expanded before it runs, at eval time and at build time:
   (def two (quote 2))
   (def four (splice (quote (+ (splice two) (splice two)))))      ; four evaluates to 4
 Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->float float->int not;
@@ -49,13 +56,23 @@ A program's entry point has type (-> Unit Unit):
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
   2. `eval` expressions against them, e.g. (length (Cons 1 (Nil))) or (ev (IsZero (Lit 0))); `typeof` checks without running.
+     eval's limits: 10000000 steps and 5 s by default (`max_steps`, `timeout_ms`), a heap of about 50000000 words,
+     and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
   3. `update` a name with a new form. Dependents are re-checked; the ones that break go to `todo`.
   4. `build` a definition of type (-> Unit Unit) into a native executable.
   Explore with `ls`, `view`, `find` (by type), `dependents`, `dependencies`, `history`; `rename` renames.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
   Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, eval.*, build.*, mcp.*, internal).
-  Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
+  Paths locate the error in the definition's syntax tree. A failed call changes nothing.
+Calls are processed one at a time; pipelined requests may run in any order, so wait for each reply before the next."#;
+
+/// The note on ordering that ends every tool's description.
+macro_rules! one_at_a_time {
+    () => {
+        " Calls are processed one at a time; pipelined requests may run in any order, so wait for each reply before sending the next."
+    };
+}
 
 #[derive(Clone)]
 pub struct AlangServer {
@@ -79,8 +96,11 @@ fn reply(r: Reply) -> CallToolResult {
     }
 }
 
-fn input<T: serde::Serialize>(p: Parameters<T>) -> Value {
-    serde_json::to_value(p.0).unwrap_or(Value::Null)
+/// The published input schema for a tool whose arguments are `T`. Tools take their arguments
+/// as a raw JSON object, so that `dispatch` (not rmcp) parses them: bad arguments then come back
+/// as `mcp.bad_params` in the usual body, and are logged.
+fn schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
+    schema_for_input::<T>().unwrap_or_else(|e| panic!("bad input schema: {e}"))
 }
 
 #[tool_router(router = tool_router)]
@@ -92,121 +112,139 @@ impl AlangServer {
         }
     }
 
-    async fn run(&self, tool: &'static str, input: Value) -> Result<CallToolResult, McpError> {
+    async fn run(&self, tool: &str, args: JsonObject) -> Result<CallToolResult, McpError> {
+        let tool = tool.to_string();
+        let input = Value::Object(args);
         Ok(reply(
             self.worker
-                .call(move |st| tools::dispatch(st, tool, input))
+                .call(move |st| tools::dispatch(st, &tool, input))
                 .await,
         ))
     }
 
     #[tool(
-        description = "Add new data types and definitions: one or more top-level forms, `(data …)` or `(def …)`, all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Result: {\"items\": [{\"kind\": \"data\"|\"term\", \"name\", \"hash\", \"index\", \"type\"}]}."
+        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)` or `(def …)`, all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Result: {\"items\": [{\"kind\": \"data\"|\"term\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::DefineParams>()
     )]
-    async fn define(&self, p: Parameters<tools::DefineParams>) -> Result<CallToolResult, McpError> {
-        self.run("define", input(p)).await
+    async fn define(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("define", args).await
     }
 
     #[tool(
-        description = "Replace an existing data type or definition by name with one new form. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes, go on the todo list. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}]}."
+        description = concat!("Replace an existing data type or definition by name with one new form. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes, go on the todo list. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::UpdateParams>()
     )]
-    async fn update(&self, p: Parameters<tools::UpdateParams>) -> Result<CallToolResult, McpError> {
-        self.run("update", input(p)).await
+    async fn update(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("update", args).await
     }
 
     #[tool(
-        description = "Type-check and run an expression against the current definitions, in the interpreter, with step and time budgets. Result: {\"value\": printed value, \"type\", \"stdout\"}, or {\"exit_code\", \"type\", \"stdout\"} if it called `exit`. A runtime fault is an `eval.*` error."
+        description = concat!("Type-check and run an expression against the current definitions, in the interpreter, with budgets: 10000000 steps and 5 s by default, a heap of about 50000000 words, and 1 MiB of captured output (the rest is dropped, with a marker). Result: {\"value\": printed value, \"type\", \"stdout\"}, or {\"exit_code\", \"type\", \"stdout\"} if it called `exit`. `stdout` holds what splices printed, then what the program printed; splice output appears only when a splice actually runs, since expansions are cached until the next change to the codebase. A runtime fault is an `eval.*` error.", one_at_a_time!()),
+        input_schema = schema::<tools::EvalParams>()
     )]
-    async fn eval(&self, p: Parameters<tools::EvalParams>) -> Result<CallToolResult, McpError> {
-        self.run("eval", input(p)).await
+    async fn eval(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("eval", args).await
     }
 
     #[tool(
         name = "typeof",
-        description = "Type-check an expression against the current definitions without running it. Result: {\"type\"}, e.g. {\"type\": \"(forall (a) (-> a a))\"}."
+        description = concat!("Type-check an expression against the current definitions without running it. Result: {\"type\"}, e.g. {\"type\": \"(forall (a) (-> a a))\"}.", one_at_a_time!()),
+        input_schema = schema::<tools::TypeofParams>()
     )]
-    async fn type_of(
-        &self,
-        p: Parameters<tools::TypeofParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run("typeof", input(p)).await
+    async fn type_of(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("typeof", args).await
     }
 
     #[tool(
-        description = "Show a data type or definition: its canonical source and its item. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\"}, \"source\"}."
+        description = concat!("Show a data type or definition: its canonical source and its item. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\"}, \"source\"}.", one_at_a_time!()),
+        input_schema = schema::<tools::NameParams>()
     )]
-    async fn view(&self, p: Parameters<tools::NameParams>) -> Result<CallToolResult, McpError> {
-        self.run("view", input(p)).await
+    async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("view", args).await
     }
 
     #[tool(
-        description = "List the current data types and definitions that refer directly to the given one. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}."
+        description = concat!("List the current data types and definitions that refer directly to the given one. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::NameParams>()
     )]
-    async fn dependents(
-        &self,
-        p: Parameters<tools::NameParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run("dependents", input(p)).await
+    async fn dependents(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("dependents", args).await
     }
 
     #[tool(
-        description = "List the data types and definitions the given one refers to directly. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}."
+        description = concat!("List the data types and definitions the given one refers to directly. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::NameParams>()
     )]
-    async fn dependencies(
-        &self,
-        p: Parameters<tools::NameParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run("dependencies", input(p)).await
+    async fn dependencies(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("dependencies", args).await
     }
 
     #[tool(
-        description = "Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}."
+        description = concat!("Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::FindParams>()
     )]
-    async fn find(&self, p: Parameters<tools::FindParams>) -> Result<CallToolResult, McpError> {
-        self.run("find", input(p)).await
+    async fn find(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("find", args).await
     }
 
     #[tool(
-        description = "List the current names (data types and definitions) with their types, optionally only those starting with a prefix. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}."
+        description = concat!("List the current names (data types and definitions) with their types, optionally only those starting with a prefix. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::LsParams>()
     )]
-    async fn ls(&self, p: Parameters<tools::LsParams>) -> Result<CallToolResult, McpError> {
-        self.run("ls", input(p)).await
+    async fn ls(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("ls", args).await
     }
 
     #[tool(
-        description = "Show every change to what a name pointed at (define, update, rename), oldest first. Old versions can be viewed by the hashes shown. Result: {\"entries\": [{\"kind\", \"name\", \"old\", \"new\", \"cause\"}]}."
+        description = concat!("Show every change to what a name pointed at (define, update, rename), oldest first. Old versions can be viewed by the hashes shown. A name that was never bound is `store.not_found`. Result: {\"entries\": [{\"kind\", \"name\", \"old\", \"new\", \"cause\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::HistoryParams>()
     )]
-    async fn history(
-        &self,
-        p: Parameters<tools::HistoryParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run("history", input(p)).await
+    async fn history(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("history", args).await
     }
 
     #[tool(
-        description = "Rename a data type (capitalised name) or definition (lowercase name). Hashes do not change; stored sources that mention the old name are rewritten. Result: {}."
+        description = concat!("Rename a data type (capitalised name) or definition (lowercase name). Hashes do not change; stored sources that mention the old name are rewritten. Result: {}.", one_at_a_time!()),
+        input_schema = schema::<tools::RenameParams>()
     )]
-    async fn rename(&self, p: Parameters<tools::RenameParams>) -> Result<CallToolResult, McpError> {
-        self.run("rename", input(p)).await
+    async fn rename(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("rename", args).await
     }
 
     #[tool(
-        description = "List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. Fix each with `update`. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}."
+        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. Fix each with `update`. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::TodoParams>()
     )]
-    async fn todo(&self) -> Result<CallToolResult, McpError> {
-        self.run("todo", json!({})).await
+    async fn todo(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("todo", args).await
     }
 
     #[tool(
-        description = "Compile a definition of type (-> Unit Unit) and everything it uses into a native executable. Top-level splices are expanded first; a `quote` reachable at runtime is a `build.*` error. Result: {\"binary\": absolute path}."
+        description = concat!("Compile a definition of type (-> Unit Unit) and everything it uses into a native executable. Top-level splices are expanded first; a `quote` reachable at runtime is a `build.*` error. The output may not be a directory, the codebase file or its siblings, or the interaction log (`build.bad_output`). Result: {\"binary\": absolute path}.", one_at_a_time!()),
+        input_schema = schema::<tools::BuildParams>()
     )]
-    async fn build(&self, p: Parameters<tools::BuildParams>) -> Result<CallToolResult, McpError> {
-        self.run("build", input(p)).await
+    async fn build(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("build", args).await
     }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AlangServer {
+    /// Known tools go through the router; an unknown name goes to `dispatch` too, so that it is
+    /// answered with `mcp.unknown_tool` in the usual body, and logged.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if self.tool_router.has_route(&request.name) {
+            let tcc = ToolCallContext::new(self, request, context);
+            return self.tool_router.call(tcc).await;
+        }
+        let args = request.arguments.unwrap_or_default();
+        Ok(self.run(&request.name, args).await?.into())
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("alang", env!("CARGO_PKG_VERSION")))

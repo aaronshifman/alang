@@ -12,6 +12,12 @@ pub struct Config {
     pub max_alloc: usize,
     /// The most frames the stack may hold.
     pub max_depth: usize,
+    /// The most words the heap's live objects may hold, approximately (fields, elements,
+    /// string bytes / 8, plus a header word each). Past it, evaluation fails with
+    /// `eval.out_of_memory`.
+    pub max_heap_words: usize,
+    /// The most bytes of output captured; the rest is dropped and counted in a marker.
+    pub max_stdout: usize,
     /// After a normal return, fail with `internal` if objects other than those in Ref/Array
     /// cycles remain. Tests turn this on.
     pub check_leaks: bool,
@@ -27,6 +33,8 @@ impl Default for Config {
             timeout: Duration::from_secs(5),
             max_alloc: 100_000_000,
             max_depth: 1_000_000,
+            max_heap_words: 50_000_000,
+            max_stdout: 1 << 20,
             check_leaks: false,
             no_reuse: false,
         }

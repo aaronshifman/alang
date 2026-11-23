@@ -113,3 +113,42 @@ fn leak_checks_pass_and_cycles_are_reported() {
     assert_eq!(eval(&c, cyc, &strict).unwrap_err()[0].code, "internal");
     assert!(eval(&c, cyc, &Config::default()).is_ok());
 }
+
+#[test]
+fn allocating_past_the_heap_limit_faults() {
+    let c = cb("(data (List a) (Nil) (Cons a (List a)))
+(def build (fn (n acc) (if (eq n 0) acc (build (- n 1) (Cons n acc)))))");
+    let small = Config {
+        max_heap_words: 10_000,
+        ..Config::default()
+    };
+    // A list of 1000 cells fits; one of 100000 does not.
+    let e = eval(&c, "(let ((l (build 1000 (Nil)))) 0)", &small).unwrap();
+    assert_eq!(e.outcome, EvalOutcome::Value("0".into()));
+    let d = &eval(&c, "(let ((l (build 100000 (Nil)))) 0)", &small).unwrap_err()[0];
+    assert_eq!(d.code, "eval.out_of_memory", "{d:?}");
+    // Strings count by their bytes, and a big array is refused before it is made.
+    let d = &eval(&c, "(array-new 1000000 0)", &small).unwrap_err()[0];
+    assert_eq!(d.code, "eval.out_of_memory", "{d:?}");
+    let c2 = cb("(def dbl (fn (s n) (if (eq n 0) s (dbl (string-append s s) (- n 1)))))");
+    let d = &eval(&c2, "(string-length (dbl \"x\" 20))", &small).unwrap_err()[0];
+    assert_eq!(d.code, "eval.out_of_memory", "{d:?}");
+    // The default limit stops the review's example long before it exhausts the machine.
+    let e = eval(&c2, "(string-length (dbl \"x\" 10))", &Config::default()).unwrap();
+    assert_eq!(e.outcome, EvalOutcome::Value("1024".into()));
+}
+
+#[test]
+fn large_output_is_truncated_with_a_marker() {
+    let c = cb("(def rep (fn (s n) (if (eq n 0) unit (let ((u (print s))) (rep s (- n 1))))))");
+    let config = Config {
+        max_stdout: 1000,
+        ..Config::default()
+    };
+    let e = eval(&c, "(rep \"0123456789\" 250)", &config).unwrap();
+    let (kept, marker) = e.stdout.split_at(1000);
+    assert_eq!(kept, "0123456789".repeat(100));
+    assert_eq!(marker, "\n…[output truncated: 1500 more bytes]");
+    assert_eq!(Config::default().max_stdout, 1 << 20);
+    assert_eq!(Config::default().max_heap_words, 50_000_000);
+}

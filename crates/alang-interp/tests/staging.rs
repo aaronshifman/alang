@@ -128,7 +128,7 @@ fn a_shared_expansion_cache_runs_each_splice_once() {
 }
 
 #[test]
-fn eval_with_an_io_sends_only_the_program_output_there() {
+fn eval_with_an_io_sends_splice_output_then_the_program_output_there() {
     let c = cb("(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))");
     let mut io = CapturedIo::default();
     let r = eval_with(
@@ -139,7 +139,7 @@ fn eval_with_an_io_sends_only_the_program_output_there() {
         Some(&mut io),
     )
     .unwrap();
-    assert_eq!(r.stdout, "gen\n");
-    assert_eq!(io.stdout, "main\n");
+    assert_eq!(r.stdout, "");
+    assert_eq!(io.stdout, "gen\nmain\n");
     assert_eq!(r.outcome, EvalOutcome::Value("1".into()));
 }

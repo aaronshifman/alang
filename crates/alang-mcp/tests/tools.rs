@@ -382,3 +382,103 @@ fn parameter_docs_become_schema_descriptions() {
     }
     assert_eq!(s["required"], json!(["expr"]));
 }
+
+#[test]
+fn oversized_source_is_refused() {
+    let f = fx();
+    let big = format!("(def big \"{}\")", "x".repeat(1 << 20));
+    assert_eq!(f.err("define", json!({ "source": big })), "mcp.too_large");
+    f.ok("define", json!({"source": "(def one 1)"}));
+    assert_eq!(
+        f.err("update", json!({ "name": "one", "source": big })),
+        "mcp.too_large"
+    );
+    let expr = format!("\"{}\"", "x".repeat(1 << 20));
+    assert_eq!(f.err("eval", json!({ "expr": expr })), "mcp.too_large");
+    assert_eq!(f.err("typeof", json!({ "expr": expr })), "mcp.too_large");
+    // Just under the cap is fine.
+    let expr = format!("(string-length \"{}\")", "x".repeat((1 << 20) - 100));
+    assert_eq!(f.ok("eval", json!({ "expr": expr }))["value"], "1048476");
+}
+
+#[test]
+fn large_results_are_truncated_in_the_log() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def rep (fn (s n) (if (eq n 0) unit (let ((u (print s))) (rep s (- n 1))))))"}),
+    );
+    // 2 MiB of output: the reply keeps 1 MiB and a marker; the log keeps only the size.
+    let r = f.ok("eval", json!({"expr": "(rep \"0123456789abcdef\" 131072)"}));
+    let out = r["stdout"].as_str().unwrap();
+    assert!(
+        out.ends_with("\n…[output truncated: 1048576 more bytes]"),
+        "{}",
+        &out[out.len() - 60..]
+    );
+    assert_eq!(
+        out.len(),
+        (1 << 20) + "\n…[output truncated: 1048576 more bytes]".len()
+    );
+    let text = std::fs::read_to_string(f.dir.join("interactions.jsonl")).unwrap();
+    let line = text.lines().last().unwrap();
+    assert!(line.len() < 1000, "{} bytes", line.len());
+    let v: Value = serde_json::from_str(line).unwrap();
+    let len = v["result"]["truncated"].as_u64().unwrap();
+    assert!(len > 64 * 1024, "{v}");
+    // Small results are logged whole.
+    f.ok("eval", json!({"expr": "1"}));
+    assert_eq!(f.log_lines().last().unwrap()["result"]["value"], "1");
+}
+
+#[test]
+fn build_refuses_outputs_that_would_clobber_the_codebase() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def main (fn () (println \"hi\")))"}),
+    );
+    std::fs::create_dir_all(f.dir.join("sub")).unwrap();
+    let abs_db = f.dir.join("code.db").to_string_lossy().into_owned();
+    for out in [
+        "",
+        "code.db",
+        "./code.db",
+        "sub/../code.db",
+        abs_db.as_str(),
+        "code.db-wal",
+        "code.db-shm",
+        "code.db-journal",
+        "interactions.jsonl",
+        "sub",
+        ".",
+    ] {
+        assert_eq!(
+            f.err("build", json!({"main": "main", "output": out})),
+            "build.bad_output",
+            "{out:?}"
+        );
+    }
+    // The codebase still works.
+    assert_eq!(f.ok("eval", json!({"expr": "(+ 1 1)"}))["value"], "2");
+}
+
+#[test]
+fn history_of_an_unknown_name_is_not_found() {
+    let f = fx();
+    assert_eq!(
+        f.err("history", json!({"name": "nothing"})),
+        "store.not_found"
+    );
+    f.ok("define", json!({"source": "(def one 1)"}));
+    let h = f.ok("history", json!({"name": "one"}));
+    assert_eq!(h["entries"].as_array().unwrap().len(), 1);
+    f.ok("rename", json!({"old": "one", "new": "uno"}));
+    // A former name still has its history.
+    assert!(
+        !f.ok("history", json!({"name": "one"}))["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}

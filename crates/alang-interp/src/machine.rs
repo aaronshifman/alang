@@ -22,15 +22,68 @@ pub trait Io {
     fn read_file(&mut self, path: &str) -> Result<String, String>;
 }
 
-/// IO for `eval`: output is captured, there are no arguments, and files are read from disk.
-#[derive(Debug, Default)]
+/// IO for `eval`: output is captured (up to a limit), there are no arguments, and files are
+/// read from disk.
+#[derive(Debug)]
 pub struct CapturedIo {
+    /// The output kept so far: at most `limit` bytes.
     pub stdout: String,
+    limit: usize,
+    /// The bytes printed past the limit and dropped.
+    dropped: usize,
+}
+
+impl Default for CapturedIo {
+    /// Keeps up to the default `Config::max_stdout`.
+    fn default() -> Self {
+        CapturedIo::with_limit(crate::budget::Config::default().max_stdout)
+    }
+}
+
+impl CapturedIo {
+    /// Keeps the first `limit` bytes of output, and counts the rest.
+    pub fn with_limit(limit: usize) -> CapturedIo {
+        CapturedIo {
+            stdout: String::new(),
+            limit,
+            dropped: 0,
+        }
+    }
+
+    /// The bytes dropped past the limit.
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// The output kept, followed by `\n…[output truncated: N more bytes]` if any was dropped.
+    pub fn into_text(self) -> String {
+        let mut s = self.stdout;
+        if self.dropped > 0 {
+            s.push_str(&format!(
+                "\n…[output truncated: {} more bytes]",
+                self.dropped
+            ));
+        }
+        s
+    }
 }
 
 impl Io for CapturedIo {
     fn print(&mut self, s: &str) {
-        self.stdout.push_str(s);
+        let room = self.limit.saturating_sub(self.stdout.len());
+        if s.len() <= room && self.dropped == 0 {
+            self.stdout.push_str(s);
+            return;
+        }
+        let mut keep = room.min(s.len());
+        while !s.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        if self.dropped > 0 {
+            keep = 0;
+        }
+        self.stdout.push_str(&s[..keep]);
+        self.dropped += s.len() - keep;
     }
 
     fn args(&self) -> Vec<String> {
@@ -89,6 +142,7 @@ pub fn run(
         frames: Vec::new(),
         budget,
         max_alloc: config.max_alloc,
+        max_heap_words: config.max_heap_words,
         max_depth: config.max_depth,
         io,
         next_id: 1,
@@ -134,6 +188,8 @@ struct Machine<'p, 'io, 'b> {
     frames: Vec<Frame>,
     budget: &'b mut Budget,
     max_alloc: usize,
+    /// The most words the heap may hold (approximately; see `Heap::words`).
+    max_heap_words: usize,
     max_depth: usize,
     io: &'io mut dyn Io,
     /// The next binder id `CodeOp::Fresh` hands out.
@@ -144,6 +200,13 @@ fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
     Fault::new(
         "eval.out_of_memory",
         format!("{what} of {n} is larger than the limit of {max}"),
+    )
+}
+
+fn heap_full(words: usize, max: usize) -> Fault {
+    Fault::new(
+        "eval.out_of_memory",
+        format!("the heap would hold about {words} words, more than the limit of {max}"),
     )
 }
 
@@ -173,7 +236,13 @@ impl<'p> Machine<'p, '_, '_> {
                     return Ok(Outcome::Value(w));
                 }
                 Ok(Some(o)) => return Ok(o),
-                Ok(None) => {}
+                Ok(None) => {
+                    if self.heap.words() > self.max_heap_words {
+                        let mut f = heap_full(self.heap.words(), self.max_heap_words);
+                        self.locate(&mut f);
+                        return Err(f);
+                    }
+                }
                 Err(mut f) => {
                     self.locate(&mut f);
                     return Err(f);
@@ -620,6 +689,16 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
+    /// Fails with `eval.out_of_memory` if `words` more would take the heap past its limit, so
+    /// that a large string or array is refused before it is made.
+    fn reserve(&self, words: usize) -> Result<(), Fault> {
+        let total = self.heap.words().saturating_add(words);
+        if total > self.max_heap_words {
+            return Err(heap_full(total, self.max_heap_words));
+        }
+        Ok(())
+    }
+
     fn string(&mut self, s: String) -> Word {
         self.heap.alloc(Obj::Str(s))
     }
@@ -698,6 +777,7 @@ impl<'p> Machine<'p, '_, '_> {
                 if n > self.max_alloc {
                     return Err(out_of_memory("a string", n, self.max_alloc));
                 }
+                self.reserve(n.div_ceil(8))?;
                 let s = format!("{x}{y}");
                 self.string(s)
             }
@@ -767,6 +847,7 @@ impl<'p> Machine<'p, '_, '_> {
                 if n > self.max_alloc {
                     return Err(out_of_memory("an array", n, self.max_alloc));
                 }
+                self.reserve(n)?;
                 // The array stores its element `n` times.
                 let count = u32::try_from(n).unwrap_or(u32::MAX);
                 self.heap.inc_by(a[1], count)?;
@@ -797,6 +878,7 @@ impl<'p> Machine<'p, '_, '_> {
                     return Err(out_of_memory("an array", xs.len() + 1, max));
                 }
                 xs.push(a[1]);
+                self.heap.grew(1);
                 self.heap.inc(a[1])?;
                 Word::UNIT
             }

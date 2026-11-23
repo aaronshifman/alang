@@ -222,3 +222,72 @@ async fn the_instructions_examples_work() {
     assert_eq!(d["code"], *shown("type.mismatch"));
     assert_eq!(d["path"], *shown("length/body/fn-body/arm[1]/rhs"));
 }
+
+fn log_lines(dir: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("interactions.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// Bad parameters come back in the usual body, not as a JSON-RPC error, and are logged.
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_parameters_are_a_normal_error_and_logged() {
+    let f = fx().await;
+    let (body, is_error) = f.call("eval", json!({"exprx": "1"})).await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["ok"], Value::Null);
+    assert_eq!(body["errors"][0]["code"], "mcp.bad_params", "{body}");
+    let (body, is_error) = f.call("define", json!({"source": 7})).await;
+    assert!(is_error);
+    assert_eq!(body["errors"][0]["code"], "mcp.bad_params", "{body}");
+    let lines = log_lines(&f.dir);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["tool"], "eval");
+    assert_eq!(lines[0]["input"], json!({"exprx": "1"}));
+    assert_eq!(lines[0]["errors"], json!(["mcp.bad_params"]));
+    assert_eq!(lines[1]["tool"], "define");
+}
+
+/// An unknown tool is answered and logged like any other call.
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_tools_are_a_normal_error_and_logged() {
+    let f = fx().await;
+    let (body, is_error) = f.call("frobnicate", json!({})).await;
+    assert!(is_error);
+    assert_eq!(body["errors"][0]["code"], "mcp.unknown_tool", "{body}");
+    let lines = log_lines(&f.dir);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["tool"], "frobnicate");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schemas_still_come_from_the_parameter_types() {
+    let f = fx().await;
+    let listed = f.client.list_all_tools().await.unwrap();
+    let eval = listed.iter().find(|t| t.name == "eval").unwrap();
+    let props = eval.input_schema.get("properties").unwrap();
+    for field in ["expr", "max_steps", "timeout_ms"] {
+        assert!(props.get(field).is_some(), "{field}");
+    }
+    assert_eq!(eval.input_schema.get("required"), Some(&json!(["expr"])));
+    let build = listed.iter().find(|t| t.name == "build").unwrap();
+    assert!(build.input_schema["properties"].get("output").is_some());
+    let todo = listed.iter().find(|t| t.name == "todo").unwrap();
+    assert_eq!(todo.input_schema["type"], "object");
+}
+
+#[test]
+fn the_instructions_state_the_limits_and_the_call_order() {
+    for s in [
+        "10000000 steps",
+        "5 s",
+        "heap",
+        "1 MiB",
+        "at eval time and at build time",
+        "one at a time",
+    ] {
+        assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+}

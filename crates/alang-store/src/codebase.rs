@@ -11,8 +11,10 @@ use alang_types::{BUILTIN_TYPES, Checked, Env, Tvs, Ty, check_program, convert_t
 use rusqlite::Connection;
 
 use crate::batch::{HashError, HashedBatch, hash_batch};
+use crate::context::EvalContext;
 use crate::db::*;
 use crate::hash::Hash;
+use crate::hir::{HData, HDef};
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_term, rename_type};
 use crate::suggest_name;
@@ -789,6 +791,33 @@ impl Codebase {
     /// The checker environment of the current namespace (for evaluating expressions).
     pub fn env(&self) -> Result<Env, Diagnostic> {
         Ok(load_view(&self.conn, &[])?.env)
+    }
+
+    /// The data types of a stored group, verified against its hash.
+    pub fn data_group(&self, hash: &Hash) -> Result<Vec<HData>, Diagnostic> {
+        Ok(load_data_group(&self.conn, *hash)?)
+    }
+
+    /// The definitions of a stored group, verified against its hash.
+    pub fn term_group(&self, hash: &Hash) -> Result<Vec<HDef>, Diagnostic> {
+        Ok(load_term_group(&self.conn, *hash)?)
+    }
+
+    /// A definition member's current name, or `Name#hash` when it has none.
+    pub fn term_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic> {
+        let m = MemberRef { hash: *hash, idx };
+        if let Some((n, _)) = names_pointing_to(&self.conn, Kind::Term, hash)?
+            .into_iter()
+            .find(|(_, r)| *r == m)
+        {
+            return Ok(n);
+        }
+        Ok(unnamed(&self.conn, m)?)
+    }
+
+    /// The environment and resolver for evaluating expressions, from one load of the namespace.
+    pub fn eval_context(&self) -> Result<EvalContext, Diagnostic> {
+        Ok(EvalContext::new(load_view(&self.conn, &[])?))
     }
 
     fn lookup(&self, name: &str) -> Result<(Kind, MemberRef), Diagnostic> {

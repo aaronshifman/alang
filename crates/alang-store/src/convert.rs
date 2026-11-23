@@ -1,5 +1,4 @@
 //! alang-types' checked forms → the hashed IR: names to references, locals to de Bruijn indices.
-#![allow(dead_code)] // Used by batch.rs (Task 6).
 
 use std::collections::HashMap;
 

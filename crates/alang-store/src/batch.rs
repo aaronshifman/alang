@@ -1,6 +1,14 @@
 //! Hashing a whole checked batch.
 
+use std::collections::{BTreeSet, HashMap};
+
+use alang_syntax::TopLevel;
+use alang_types::{Checked, Core, Ty};
+
+use crate::convert::Ctx;
+use crate::group::{HashedGroup, hash_data_group, hash_term_group};
 use crate::hash::Hash;
+use crate::hir::{HData, HDef};
 
 /// Where names from outside the batch live: `(group, index)` of a data type or definition.
 pub trait Resolve {
@@ -27,4 +35,237 @@ pub enum HashError {
     Unresolved { kind: &'static str, name: String },
     /// A type variable or skolem in finalized Core (a checker bug).
     Unfinalized,
+}
+
+/// A hashed batch: its groups in dependency order, and where each name it defines lives.
+#[derive(Debug, Clone)]
+pub struct HashedBatch {
+    pub data_groups: Vec<HashedGroup<HData>>,
+    pub term_groups: Vec<HashedGroup<HDef>>,
+    /// `(name, group, index)` for each data type the batch defines, in source order.
+    pub data_names: Vec<(String, Hash, u32)>,
+    /// `(name, group, index)` for each definition the batch defines, in source order.
+    pub term_names: Vec<(String, Hash, u32)>,
+}
+
+/// Hashes a checked batch. `forms` are the batch's top-level forms (for the order of its data
+/// declarations). Names the batch uses without defining are looked up in `external`.
+pub fn hash_batch(
+    checked: &Checked,
+    forms: &[TopLevel],
+    external: &dyn Resolve,
+) -> Result<HashedBatch, HashError> {
+    let data_names: Vec<String> = forms
+        .iter()
+        .filter_map(|f| match f {
+            TopLevel::Data(d) => Some(d.name.clone()),
+            TopLevel::Def(_) => None,
+        })
+        .collect();
+    let mut data_map: HashMap<String, (Hash, u32)> = HashMap::new();
+    let term_map_empty: HashMap<String, (Hash, u32)> = HashMap::new();
+    let mut data_groups = Vec::new();
+
+    // Data types, one strongly connected component at a time.
+    let data_deps: Vec<Vec<usize>> = data_names
+        .iter()
+        .map(|n| {
+            let mut refs = BTreeSet::new();
+            if let Some(d) = checked.env.data(n) {
+                for c in &d.ctors {
+                    c.fields
+                        .iter()
+                        .chain(&c.result)
+                        .for_each(|t| type_names(t, &mut refs));
+                }
+            }
+            refs.iter()
+                .filter_map(|r| data_names.iter().position(|m| m == r))
+                .collect()
+        })
+        .collect();
+    for comp in sccs(&data_deps) {
+        let mut names: Vec<String> = comp.iter().map(|&i| data_names[i].clone()).collect();
+        names.sort();
+        let members = {
+            let ctx = Ctx {
+                data_local: &names,
+                term_local: &[],
+                data: &data_map,
+                terms: &term_map_empty,
+                external,
+            };
+            names
+                .iter()
+                .map(|n| {
+                    ctx.data(
+                        checked
+                            .env
+                            .data(n)
+                            .expect("batch data types are in the checked env"),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let (group, idx) = hash_data_group(members);
+        for (n, i) in names.iter().zip(idx) {
+            data_map.insert(n.clone(), (group.hash, i));
+        }
+        data_groups.push(group);
+    }
+
+    // Definitions, likewise.
+    let term_names: Vec<String> = checked.defs.iter().map(|d| d.name.clone()).collect();
+    let term_deps: Vec<Vec<usize>> = checked
+        .defs
+        .iter()
+        .map(|d| {
+            let mut refs = BTreeSet::new();
+            global_names(&d.body, &mut refs);
+            refs.iter()
+                .filter_map(|r| term_names.iter().position(|m| m == r))
+                .collect()
+        })
+        .collect();
+    let mut term_map: HashMap<String, (Hash, u32)> = HashMap::new();
+    let mut term_groups = Vec::new();
+    for comp in sccs(&term_deps) {
+        let mut members_idx = comp.clone();
+        members_idx.sort_by(|a, b| term_names[*a].cmp(&term_names[*b]));
+        let names: Vec<String> = members_idx.iter().map(|&i| term_names[i].clone()).collect();
+        let members = {
+            let ctx = Ctx {
+                data_local: &[],
+                term_local: &names,
+                data: &data_map,
+                terms: &term_map,
+                external,
+            };
+            members_idx
+                .iter()
+                .map(|&i| ctx.def(&checked.defs[i]))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let (group, idx) = hash_term_group(members);
+        for (n, i) in names.iter().zip(idx) {
+            term_map.insert(n.clone(), (group.hash, i));
+        }
+        term_groups.push(group);
+    }
+
+    Ok(HashedBatch {
+        data_names: data_names
+            .iter()
+            .map(|n| (n.clone(), data_map[n].0, data_map[n].1))
+            .collect(),
+        term_names: term_names
+            .iter()
+            .map(|n| (n.clone(), term_map[n].0, term_map[n].1))
+            .collect(),
+        data_groups,
+        term_groups,
+    })
+}
+
+fn type_names(t: &Ty, out: &mut BTreeSet<String>) {
+    match t {
+        Ty::Con(n, args) => {
+            out.insert(n.clone());
+            args.iter().for_each(|a| type_names(a, out));
+        }
+        Ty::Fun(a, r) => {
+            type_names(a, out);
+            type_names(r, out);
+        }
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => {}
+    }
+}
+
+fn global_names(c: &Core, out: &mut BTreeSet<String>) {
+    match c {
+        Core::Global { name, .. } => {
+            out.insert(name.clone());
+        }
+        Core::Lit(_) | Core::Local { .. } | Core::Builtin { .. } => {}
+        Core::Ctor { args, .. } => args.iter().for_each(|a| global_names(a, out)),
+        Core::App(a, b) => {
+            global_names(a, out);
+            global_names(b, out);
+        }
+        Core::Lam { body, .. } | Core::Quote(body) | Core::Splice(body) => global_names(body, out),
+        Core::Let { value, body, .. } => {
+            global_names(value, out);
+            global_names(body, out);
+        }
+        Core::If(a, b, c) => {
+            global_names(a, out);
+            global_names(b, out);
+            global_names(c, out);
+        }
+        Core::Match { scrut, arms, .. } => {
+            global_names(scrut, out);
+            arms.iter().for_each(|a| global_names(&a.body, out));
+        }
+    }
+}
+
+/// Tarjan's algorithm: `deps[i]` lists what `i` depends on. Components come out dependencies
+/// first.
+fn sccs(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct St<'a> {
+        deps: &'a [Vec<usize>],
+        index: Vec<Option<usize>>,
+        low: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        next: usize,
+        out: Vec<Vec<usize>>,
+    }
+    fn visit(s: &mut St<'_>, v: usize) {
+        s.index[v] = Some(s.next);
+        s.low[v] = s.next;
+        s.next += 1;
+        s.stack.push(v);
+        s.on_stack[v] = true;
+        let deps = s.deps;
+        for &w in &deps[v] {
+            match s.index[w] {
+                None => {
+                    visit(s, w);
+                    s.low[v] = s.low[v].min(s.low[w]);
+                }
+                Some(iw) if s.on_stack[w] => s.low[v] = s.low[v].min(iw),
+                Some(_) => {}
+            }
+        }
+        if Some(s.low[v]) == s.index[v] {
+            let mut comp = Vec::new();
+            loop {
+                let w = s.stack.pop().expect("v is on the stack");
+                s.on_stack[w] = false;
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            comp.sort();
+            s.out.push(comp);
+        }
+    }
+    let n = deps.len();
+    let mut s = St {
+        deps,
+        index: vec![None; n],
+        low: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        next: 0,
+        out: Vec::new(),
+    };
+    for v in 0..n {
+        if s.index[v].is_none() {
+            visit(&mut s, v);
+        }
+    }
+    s.out
 }

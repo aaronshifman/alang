@@ -457,3 +457,15 @@ fn forced_first_order_flags_end_with_their_equation() {
         )]))
     );
 }
+
+#[test]
+fn non_first_order_pattern_skolems_are_explained() {
+    let src = format!("{SHOWABLE}(def bad (fn (s) (match s ((MkShowable x f) (show x)))))");
+    let ds = check_program(&Env::new(), &parse_program(&src).unwrap()).unwrap_err();
+    assert_eq!(ds[0].code, "type.not_first_order");
+    assert_eq!(
+        ds[0].message,
+        "`a` is a type chosen where this value was constructed, so it may contain functions, \
+         but a first-order type is required here"
+    );
+}

@@ -65,13 +65,20 @@ pub(crate) fn unify_error(
 
 pub(crate) fn not_first_order(tvs: &Tvs, t: &Ty, path: &AstPath) -> Diagnostic {
     let ts = type_text(&tvs.to_surface(t, &mut Namer::new()));
-    Diagnostic::new(
-        "type.not_first_order",
-        format!("{ts} contains a function, but a first-order type is required here"),
-    )
-    .at_path(path)
-    .actual(ts)
-    .hint("eq, compare, hash and show only work on types without functions")
+    // A skolem is only ever a violation when it was introduced by a pattern: a constructor's
+    // type variable, which the value's creator chose.
+    let msg = if matches!(t, Ty::Skolem(..)) {
+        format!(
+            "`{ts}` is a type chosen where this value was constructed, so it may contain \
+             functions, but a first-order type is required here"
+        )
+    } else {
+        format!("{ts} contains a function, but a first-order type is required here")
+    };
+    Diagnostic::new("type.not_first_order", msg)
+        .at_path(path)
+        .actual(ts)
+        .hint("eq, compare, hash and show only work on types without functions")
 }
 
 pub(crate) fn unknown_name<'a>(

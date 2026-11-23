@@ -11,9 +11,13 @@ pub struct DecodeError(pub String);
 
 type R<T> = Result<T, DecodeError>;
 
+/// Maximum nesting of types, patterns and expressions; deeper input is rejected, not recursed into.
+const MAX_DEPTH: u32 = 4096;
+
 struct Dec<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: u32,
 }
 
 impl<'a> Dec<'a> {
@@ -83,6 +87,17 @@ impl<'a> Dec<'a> {
         })
     }
 
+    /// Runs `f` one nesting level deeper, failing past `MAX_DEPTH`.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        if self.depth >= MAX_DEPTH {
+            return Err(DecodeError("nesting too deep".into()));
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
+
     fn ty_ref(&mut self) -> R<TyRef> {
         Ok(match self.u8()? {
             0 => TyRef::Builtin(self.str()?),
@@ -107,6 +122,10 @@ impl<'a> Dec<'a> {
     }
 
     fn ty(&mut self) -> R<HTy> {
+        self.nested(Self::ty_inner)
+    }
+
+    fn ty_inner(&mut self) -> R<HTy> {
         Ok(match self.u8()? {
             0 => HTy::Gen(self.u32()?),
             1 => HTy::Con(self.ty_ref()?, self.many(Self::ty)?),
@@ -116,6 +135,10 @@ impl<'a> Dec<'a> {
     }
 
     fn pat(&mut self) -> R<HPat> {
+        self.nested(Self::pat_inner)
+    }
+
+    fn pat_inner(&mut self) -> R<HPat> {
         Ok(match self.u8()? {
             0 => HPat::Wild,
             1 => HPat::Bind,
@@ -130,6 +153,10 @@ impl<'a> Dec<'a> {
     }
 
     fn core(&mut self) -> R<HCore> {
+        self.nested(Self::core_inner)
+    }
+
+    fn core_inner(&mut self) -> R<HCore> {
         let b = |d: &mut Self| d.core().map(Box::new);
         Ok(match self.u8()? {
             0 => HCore::Lit(self.lit()?),
@@ -231,14 +258,22 @@ fn bad_tag(what: &str, t: u8) -> DecodeError {
 }
 
 pub fn decode_data_group(bytes: &[u8]) -> Result<Vec<HData>, DecodeError> {
-    let mut d = Dec { bytes, pos: 0 };
+    let mut d = Dec {
+        bytes,
+        pos: 0,
+        depth: 0,
+    };
     d.domain(DATA_DOMAIN)?;
     let v = d.many(Dec::data)?;
     d.finish(v)
 }
 
 pub fn decode_term_group(bytes: &[u8]) -> Result<Vec<HDef>, DecodeError> {
-    let mut d = Dec { bytes, pos: 0 };
+    let mut d = Dec {
+        bytes,
+        pos: 0,
+        depth: 0,
+    };
     d.domain(TERM_DOMAIN)?;
     let v = d.many(Dec::def)?;
     d.finish(v)

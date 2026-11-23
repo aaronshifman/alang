@@ -146,5 +146,46 @@ fn decoding_rejects_bad_input() {
     bytes.push(0);
     assert!(decode_term_group(&bytes).is_err());
     bytes.truncate(bytes.len() - 3);
-    assert!(decode_term_group(&bytes).is_err());
+    on_big_stack(move || assert!(decode_term_group(&bytes).is_err()));
+}
+
+/// Unoptimized decoder frames are ~2 KiB per nesting level, so the default 2 MiB test-thread
+/// stack cannot hold `MAX_DEPTH` levels; give the decoder room like a real caller would.
+fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn deeply_nested_input_is_an_error_not_a_stack_overflow() {
+    let mut header = encode_term_group(&[]);
+    header.truncate(header.len() - 4); // drop the member count
+    let mut bytes = header;
+    bytes.extend(1u32.to_le_bytes()); // one member
+    bytes.extend(0u32.to_le_bytes()); // first_order: empty
+    bytes.extend(std::iter::repeat_n(0x02u8, 100_000)); // Fun, Fun, ...
+    bytes.extend([0xffu8; 16]); // garbage
+    on_big_stack(move || assert!(decode_term_group(&bytes).is_err()));
+}
+
+#[test]
+fn legitimately_deep_values_round_trip() {
+    let mut ty = HTy::Gen(0);
+    for _ in 0..1000 {
+        ty = HTy::Fun(Box::new(HTy::Gen(0)), Box::new(ty));
+    }
+    let d = HDef {
+        scheme: HScheme {
+            first_order: vec![false],
+            ty,
+        },
+        tyvars: vec![],
+        body: HCore::Lit(Lit::Unit),
+    };
+    let bytes = encode_term_group(std::slice::from_ref(&d));
+    on_big_stack(move || assert_eq!(decode_term_group(&bytes).unwrap(), vec![d]));
 }

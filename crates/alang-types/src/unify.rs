@@ -84,7 +84,15 @@ impl Tvs {
         if self.vars[v.0 as usize].first_order {
             self.flag_first_order(t);
         }
-        self.vars[v.0 as usize].binding = Some(t.clone());
+        // Under local equations, store the equation-applied type: the binding outlives the
+        // equations (which `restore_local` undoes), and checks deferred past the arm must still
+        // see what the type was while they held.
+        let t = if self.eq_log.is_empty() {
+            t.clone()
+        } else {
+            self.zonk(t)
+        };
+        self.vars[v.0 as usize].binding = Some(t);
         Ok(())
     }
 

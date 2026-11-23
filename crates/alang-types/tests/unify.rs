@@ -417,3 +417,20 @@ fn bound_pattern_skolems_are_first_order_through_their_equation() {
     tvs.require_first_order(&Info, &ex).unwrap();
     tvs.restore_local(mark);
 }
+
+#[test]
+fn bindings_under_equations_keep_the_equation_applied_type() {
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh_skolem("a");
+    let mark = tvs.local_mark();
+    tvs.unify_refining(&Info, &a, &Ty::fun(Ty::int(), Ty::int()), 2)
+        .unwrap();
+    let v = tvs.fresh(2);
+    tvs.unify(&Info, &v, &list(a.clone())).unwrap();
+    tvs.restore_local(mark);
+    // A deferred check, after the arm: `v` is still `(List (-> Int Int))`.
+    assert_eq!(
+        tvs.require_first_order(&Info, &v),
+        Err(UnifyError::NotFirstOrder(Ty::fun(Ty::int(), Ty::int())))
+    );
+}

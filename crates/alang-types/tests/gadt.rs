@@ -308,3 +308,19 @@ fn existential_types_are_not_first_order() {
         )]))
     );
 }
+
+#[test]
+fn deferred_first_order_checks_see_equations_from_closed_arms() {
+    assert_eq!(
+        run(&format!(
+            "{LIST}(data (E t) (FnE : (E (-> Int Int))))\n\
+             (data (Ex u) (MkEx : (forall (a) (-> (List a) (E a) (Ex Int)))))\n\
+             (def cmp : (forall (a) (-> a a Bool)) (fn (x y) (eq x y)))\n\
+             (def bad : (-> (Ex Int) Bool) (fn (s) (match s ((MkEx x e) (match e ((FnE) (cmp x x)))))))"
+        )),
+        Err(pairs(&[(
+            "type.not_first_order",
+            "bad/body/fn-body/arm[0]/rhs/arm[0]/rhs/head"
+        )]))
+    );
+}

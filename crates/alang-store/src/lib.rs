@@ -9,6 +9,7 @@ mod encode;
 mod group;
 mod hash;
 mod hir;
+mod refs;
 
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};
 pub use db::{Kind, LogEntry, MemberRef};

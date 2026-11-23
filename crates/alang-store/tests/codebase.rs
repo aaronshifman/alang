@@ -153,3 +153,202 @@ fn first_order_survives_across_defines() {
         "type.not_first_order"
     );
 }
+
+fn moved_names(u: &Updated) -> Vec<String> {
+    let mut v: Vec<String> = u.moved.iter().map(|m| m.name.clone()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn updates_with_the_same_type_propagate() {
+    let mut c = cb();
+    c.define("(def one 1)\n(def two (+ one 1))").unwrap();
+    let old_two = c.view("two").unwrap().item.hash;
+    let u = c.update("one", "(def one 5)").unwrap();
+    assert_eq!(moved_names(&u), ["one", "two"]);
+    assert!(u.todo.is_empty());
+    assert_ne!(c.view("two").unwrap().item.hash, old_two);
+    assert_eq!(c.history("one").unwrap().len(), 2);
+}
+
+#[test]
+fn dependents_that_no_longer_check_go_to_todo() {
+    let mut c = cb();
+    c.define("(def one 1)\n(def two (+ one 1))").unwrap();
+    let old_two = c.view("two").unwrap().item.hash;
+    let u = c.update("one", "(def one \"s\")").unwrap();
+    assert_eq!(moved_names(&u), ["one"]);
+    assert_eq!(u.todo.len(), 1);
+    assert_eq!(u.todo[0].name, "two");
+    assert!(
+        u.todo[0].reason.starts_with("type.mismatch"),
+        "{}",
+        u.todo[0].reason
+    );
+    assert_eq!(
+        c.view("two").unwrap().item.hash,
+        old_two,
+        "two keeps the old version"
+    );
+    assert_eq!(c.todo().unwrap().len(), 1);
+    c.update("two", "(def two (string-append one \"!\"))")
+        .unwrap();
+    assert!(c.todo().unwrap().is_empty());
+}
+
+#[test]
+fn data_updates_recheck_their_users() {
+    let mut c = cb();
+    c.define(
+        "(data Color (Red) (Green))\n\
+         (def name-of (fn (c) (match c ((Red) \"r\") ((Green) \"g\"))))\n\
+         (def red (Red))",
+    )
+    .unwrap();
+    let u = c
+        .update("Color", "(data Color (Red) (Green) (Blue))")
+        .unwrap();
+    assert_eq!(moved_names(&u), ["Color", "red"]);
+    assert_eq!(u.todo.len(), 1);
+    assert_eq!(u.todo[0].name, "name-of");
+    assert!(
+        u.todo[0].reason.starts_with("type.non_exhaustive"),
+        "{}",
+        u.todo[0].reason
+    );
+    // name-of still refers to the old Color, now shown by hash.
+    let t = c.view("name-of").unwrap().item.type_text;
+    assert!(
+        t.starts_with("(-> Color#") && t.ends_with(" String)"),
+        "{t}"
+    );
+}
+
+#[test]
+fn updating_one_member_of_a_recursive_group_rechecks_the_group() {
+    let mut c = cb();
+    c.define(
+        "(def even? (fn (n) (if (eq n 0) true (odd? (- n 1)))))\n\
+         (def odd? (fn (n) (if (eq n 0) false (even? (- n 1)))))",
+    )
+    .unwrap();
+    let old = c.view("even?").unwrap().item.hash;
+    let u = c
+        .update(
+            "even?",
+            "(def even? (fn (n) (if (eq n 0) true (if (eq n 1) false (odd? (- n 1))))))",
+        )
+        .unwrap();
+    assert_eq!(moved_names(&u), ["even?", "odd?"]);
+    let e = c.view("even?").unwrap().item.hash;
+    assert_ne!(e, old);
+    assert_eq!(e, c.view("odd?").unwrap().item.hash, "still one group");
+}
+
+#[test]
+fn update_errors() {
+    let mut c = cb();
+    c.define("(def one 1)").unwrap();
+    assert_eq!(
+        code(c.update("one", "(def one 1)\n(def two 2)")),
+        "store.update_one_form"
+    );
+    assert_eq!(
+        code(c.update("one", "(def uno 1)")),
+        "store.update_mismatch"
+    );
+    assert_eq!(code(c.update("zero", "(def zero 0)")), "store.not_found");
+    assert_eq!(
+        code(c.update("one", "(def one (+ 1 true))")),
+        "type.mismatch"
+    );
+    assert_eq!(
+        c.history("one").unwrap().len(),
+        1,
+        "a failed update changes nothing"
+    );
+}
+
+#[test]
+fn updating_one_alias_leaves_the_others_alone() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.define("(def g 1)").unwrap();
+    c.define("(def h (+ g 1))").unwrap();
+    let old = c.view("g").unwrap().item.hash;
+    let old_h = c.view("h").unwrap().item.hash;
+    let u = c.update("f", "(def f 2)").unwrap();
+    assert_eq!(moved_names(&u), ["f"]);
+    assert!(u.todo.is_empty());
+    assert_ne!(c.view("f").unwrap().item.hash, old);
+    let g = c.view("g").unwrap();
+    assert_eq!((g.item.hash, g.source.as_str()), (old, "(def g 1)"));
+    assert_eq!(c.view("h").unwrap().item.hash, old_h);
+    assert_eq!(c.history("g").unwrap().len(), 1);
+    assert_eq!(c.history("h").unwrap().len(), 1);
+}
+
+fn dependency_names(c: &Codebase, name: &str) -> Vec<String> {
+    c.dependencies(name)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect()
+}
+
+/// a moves; b and c use a, and c also uses b. Whichever of b and c is re-checked first, c must
+/// end up on the new b. Several variants vary the hashes, and so the order of the re-checks.
+#[test]
+fn diamonds_end_on_the_newest_versions() {
+    let mut twice = false;
+    for k in 0..6 {
+        let mut c = cb();
+        c.define(&format!(
+            "(def a 1)\n(def b (+ a {k}))\n(def c (+ a b))\n(def d (+ c 1))"
+        ))
+        .unwrap();
+        let u = c.update("a", "(def a 5)").unwrap();
+        twice |= u.moved.iter().filter(|m| m.name == "c").count() > 1;
+        assert!(u.todo.is_empty(), "{k}: {:?}", u.todo);
+        assert!(c.todo().unwrap().is_empty());
+        let mut names = moved_names(&u);
+        names.dedup();
+        assert_eq!(names, ["a", "b", "c", "d"], "{k}");
+        assert_eq!(
+            dependency_names(&c, "c"),
+            ["a", "b"],
+            "{k}: c uses the new a and b"
+        );
+        assert_eq!(dependency_names(&c, "d"), ["c"], "{k}: d uses the newest c");
+    }
+    assert!(twice, "some variant re-checks c before b");
+}
+
+/// The same diamond with data types, so that a dependent's *type* mentions a member that moves
+/// twice (C: old -> mid -> new). That must not be mistaken for a type change.
+#[test]
+fn members_that_move_twice_do_not_change_their_users_types() {
+    let mut twice = false;
+    for k in 0..8 {
+        let ints = " Int".repeat(k);
+        let mut c = cb();
+        c.define(&format!(
+            "(data A (A1))\n(data B (B1 A))\n(data C (C1 A B{ints}))\n\
+             (def use-c (fn (x) (match x ((C1 _ _{}) 0))))\n\
+             (data D (D1 C))",
+            " _".repeat(k)
+        ))
+        .unwrap();
+        let u = c.update("A", "(data A (A1) (A2))").unwrap();
+        assert!(u.todo.is_empty(), "{k}: {:?}", u.todo);
+        twice |= u.moved.iter().filter(|m| m.name == "C").count() > 1;
+        let mut names = moved_names(&u);
+        names.dedup();
+        assert_eq!(names, ["A", "B", "C", "D", "use-c"], "{k}");
+        assert_eq!(dependency_names(&c, "C"), ["A", "B"], "{k}");
+        assert_eq!(dependency_names(&c, "use-c"), ["C"], "{k}");
+        assert_eq!(dependency_names(&c, "D"), ["C"], "{k}");
+    }
+    assert!(twice, "some variant re-checks C before B");
+}

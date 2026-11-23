@@ -1,5 +1,6 @@
 //! The codebase: a SQLite file of content-addressed definitions with a mutable namespace.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use alang_syntax::{AstPath, Diagnostic, TopLevel, parse_program};
@@ -9,9 +10,9 @@ use rusqlite::Connection;
 use crate::batch::{HashError, HashedBatch, hash_batch};
 use crate::db::*;
 use crate::hash::Hash;
-use crate::refs::{data_refs, term_refs};
+use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::suggest_name;
-use crate::view::{View, load_data_group, load_view, unnamed};
+use crate::view::{View, load_data_group, load_term_group, load_view, unnamed};
 
 pub struct Codebase {
     conn: Connection,
@@ -261,6 +262,138 @@ fn not_found(conn: &Connection, name: &str) -> Diagnostic {
     }
 }
 
+/// The stored form currently bound to `(kind, name)`, parsed from that name's own source.
+fn stored_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<TopLevel> {
+    let src = name_source(conn, kind, name)?
+        .ok_or_else(|| internal(format!("`{name}` has no source")))?;
+    let forms = parse_program(&src)
+        .map_err(|ds| internal(format!("stored source does not parse: {ds:?}")))?;
+    forms
+        .into_iter()
+        .next()
+        .ok_or_else(|| internal("empty stored source"))
+}
+
+/// Whether `name`'s new version in `p` has the same type (or data definition) as its old
+/// version, once old references are mapped to new ones.
+fn same_type(
+    conn: &Connection,
+    p: &Prepared,
+    kind: Kind,
+    name: &str,
+    old: MemberRef,
+    map: &HashMap<MemberRef, MemberRef>,
+) -> DbResult<bool> {
+    let new = p.new_ref(kind, name);
+    Ok(match kind {
+        Kind::Data => {
+            let o = load_data_group(conn, old.hash)?;
+            let g = p
+                .batch
+                .data_groups
+                .iter()
+                .find(|g| g.hash == new.hash)
+                .expect("group is in the batch");
+            normalize_data(&o[old.idx as usize], old.hash, map)
+                == normalize_data(&g.members[new.idx as usize], new.hash, map)
+        }
+        Kind::Term => {
+            let o = load_term_group(conn, old.hash)?;
+            let g = p
+                .batch
+                .term_groups
+                .iter()
+                .find(|g| g.hash == new.hash)
+                .expect("group is in the batch");
+            normalize_scheme(&o[old.idx as usize].scheme, old.hash, map)
+                == normalize_scheme(&g.members[new.idx as usize].scheme, new.hash, map)
+        }
+    })
+}
+
+fn describe(ds: &[Diagnostic]) -> String {
+    ds.first()
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .unwrap_or_else(|| "it no longer checks".into())
+}
+
+fn add_todo(
+    conn: &Connection,
+    todo: &mut Vec<TodoItem>,
+    kind: Kind,
+    names: &[(String, MemberRef)],
+    reason: &str,
+) -> DbResult<()> {
+    for (n, _) in names {
+        set_todo(conn, kind, n, reason)?;
+        todo.push(TodoItem {
+            kind,
+            name: n.clone(),
+            reason: reason.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Re-checks the current dependents of every moved member, one dependent group at a time, until
+/// nothing more moves.
+fn propagate(conn: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>) -> DbResult<()> {
+    let mut map: HashMap<MemberRef, MemberRef> = moved
+        .iter()
+        .filter_map(|m| m.old.filter(|o| *o != m.new).map(|o| (o, m.new)))
+        .collect();
+    let mut work: VecDeque<MemberRef> = map.keys().copied().collect();
+    let mut visited: HashSet<Hash> = HashSet::new();
+    while let Some(old) = work.pop_front() {
+        for dep in dependents(conn, old)? {
+            let Some(row) = member(conn, dep)? else {
+                continue;
+            };
+            let kind = row.kind;
+            let group_names = names_pointing_to(conn, kind, &dep.hash)?;
+            if group_names.is_empty() || !visited.insert(dep.hash) {
+                continue;
+            }
+            let forms = group_names
+                .iter()
+                .map(|(n, _)| stored_form(conn, kind, n))
+                .collect::<DbResult<Vec<_>>>()?;
+            match prepare(conn, forms) {
+                Err(ds) => add_todo(conn, todo, kind, &group_names, &describe(&ds))?,
+                Ok(p) => {
+                    let mut pending = map.clone();
+                    for (n, old_m) in &group_names {
+                        pending.insert(*old_m, p.new_ref(kind, n));
+                    }
+                    let mut unchanged = true;
+                    for (n, old_m) in &group_names {
+                        unchanged &= same_type(conn, &p, kind, n, *old_m, &pending)?;
+                    }
+                    if unchanged {
+                        store(conn, &p)?;
+                        for mv in bind(conn, &p, "propagate")? {
+                            if let Some(o) = mv.old.filter(|o| *o != mv.new) {
+                                map.insert(o, mv.new);
+                                work.push_back(o);
+                            }
+                            moved.push(mv);
+                        }
+                    } else {
+                        add_todo(
+                            conn,
+                            todo,
+                            kind,
+                            &group_names,
+                            "its type would change with the new definitions",
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Codebase {
     pub fn open(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
         let conn = Connection::open(path).map_err(internal)?;
@@ -303,6 +436,51 @@ impl Codebase {
         bind(&tx, &p, "define").map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(Defined { items: p.items() })
+    }
+
+    /// Replaces `name` with the single form in `source`, then re-checks everything that depends
+    /// on it (see the plan's design decisions).
+    pub fn update(&mut self, name: &str, source: &str) -> Res<Updated> {
+        let forms = parse_program(source)?;
+        let form = match forms.as_slice() {
+            [f] => f.clone(),
+            _ => {
+                return Err(one(Diagnostic::new(
+                    "store.update_one_form",
+                    "update takes exactly one data type or definition",
+                )
+                .at_path(&AstPath::root(name))));
+            }
+        };
+        if form.name() != name {
+            return Err(one(Diagnostic::new(
+                "store.update_mismatch",
+                format!("the source defines `{}`, not `{name}`", form.name()),
+            )
+            .at_path(&AstPath::root(name))));
+        }
+        let kind = kind_of(&form);
+        let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
+        let Some(old) = get_name(&tx, kind, name).map_err(one)? else {
+            return Err(one(
+                not_found(&tx, name).hint("use define to add a new name")
+            ));
+        };
+        // Mutually recursive siblings are re-checked with the new form; aliases of the updated
+        // member (same idx) are not siblings and stay where they are.
+        let mut forms = vec![form];
+        for (sibling, m) in names_pointing_to(&tx, kind, &old.hash).map_err(one)? {
+            if m.idx != old.idx {
+                forms.push(stored_form(&tx, kind, &sibling).map_err(one)?);
+            }
+        }
+        let p = prepare(&tx, forms)?;
+        store(&tx, &p).map_err(one)?;
+        let mut moved = bind(&tx, &p, "update").map_err(one)?;
+        let mut todo = Vec::new();
+        propagate(&tx, &mut moved, &mut todo).map_err(one)?;
+        tx.commit().map_err(|e| one(internal(e)))?;
+        Ok(Updated { moved, todo })
     }
 
     /// The checker environment of the current namespace (for evaluating expressions).

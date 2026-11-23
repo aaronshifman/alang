@@ -173,6 +173,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         let mut scc_failed = false;
         for ((_, d), v) in members.iter().zip(&vars) {
             ck.current_def = d.name.clone();
+            ck.top_splice = true;
             match ck.synth(&d.body, Some(v), &AstPath::root(d.name.clone()).body()) {
                 Ok((c, _)) => cores.push(c),
                 Err(e) => {
@@ -245,6 +246,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
             .zip(skolems.iter().cloned())
             .collect();
         ck.record_owners(Owner::Global(d.name.clone()), &skolems);
+        ck.top_splice = true;
         let r = ck.synth(&d.body, Some(&ty), &AstPath::root(d.name.clone()).body());
         ck.scoped_tyvars.clear();
         ck.level = 0;

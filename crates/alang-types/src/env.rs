@@ -87,6 +87,7 @@ pub const BUILTIN_TYPES: &[(&str, usize)] = &[
     ("Unit", 0),
     ("Array", 1),
     ("Ref", 1),
+    ("Code", 1),
 ];
 
 #[derive(Debug, Clone)]

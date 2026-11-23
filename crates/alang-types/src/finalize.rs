@@ -111,6 +111,8 @@ impl<'a> Finalizer<'a> {
                     body: Box::new(self.core(*body)),
                 }
             }
+            Core::Quote(e) => Core::Quote(Box::new(self.core(*e))),
+            Core::Splice(e) => Core::Splice(Box::new(self.core(*e))),
             Core::If(a, b, c) => Core::If(
                 Box::new(self.core(*a)),
                 Box::new(self.core(*b)),

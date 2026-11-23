@@ -129,7 +129,7 @@ fn inference_errors_have_codes_and_paths() {
         ),
         ("(the (forall (a) a) 1)", "type.higher_rank", "expr/ann"),
         ("(the a 1)", "type.unbound_type_var", "expr/ann"),
-        ("(quote 1)", "type.unsupported", "expr"),
+        ("(splice 1)", "type.splice_outside_quote", "expr"),
     ];
     for (src, code, path) in cases {
         assert_eq!(err(src), (code.to_string(), path.to_string()), "{src}");

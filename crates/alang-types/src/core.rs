@@ -57,6 +57,10 @@ pub enum Core {
         scrut_ty: Ty,
         arms: Vec<CoreArm>,
     },
+    /// `(quote e)`: the quoted expression, checked one stage up.
+    Quote(Box<Core>),
+    /// `(splice e)`: inside a quote, or as a definition's entire body (evaluated at build time).
+    Splice(Box<Core>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

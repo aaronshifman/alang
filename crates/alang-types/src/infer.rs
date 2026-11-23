@@ -47,6 +47,7 @@ pub(crate) struct Use {
 struct LocalBinding {
     name: String,
     id: LocalId,
+    stage: u32,
 }
 
 pub(crate) struct Checker<'e> {
@@ -65,6 +66,11 @@ pub(crate) struct Checker<'e> {
     pub uses: Vec<Use>,
     /// Type variables usable in `the`: the enclosing definition annotation's skolems.
     pub scoped_tyvars: Vec<(String, Ty)>,
+    /// The current quotation stage: `quote` adds one, `splice` subtracts one.
+    pub stage: u32,
+    /// Set by `check_program` just before checking a definition body: a `splice` at stage 0 is
+    /// allowed only as that whole body. Consumed by the first `synth` call.
+    pub top_splice: bool,
 }
 
 pub(crate) fn lit_ty(l: &Lit) -> Ty {
@@ -81,7 +87,7 @@ pub(crate) fn lit_ty(l: &Lit) -> Ty {
 /// Syntactic values: the expressions whose types may be generalized (the value restriction).
 pub(crate) fn is_value(e: &Expr) -> bool {
     match e {
-        Expr::Lit(_) | Expr::Var(_) | Expr::Fn(..) => true,
+        Expr::Lit(_) | Expr::Var(_) | Expr::Fn(..) | Expr::Quote(_) => true,
         Expr::Ctor(_, args) => args.iter().all(is_value),
         Expr::The(_, e) => is_value(e),
         _ => false,
@@ -101,6 +107,8 @@ impl<'e> Checker<'e> {
             owners: HashMap::new(),
             uses: Vec::new(),
             scoped_tyvars: Vec::new(),
+            stage: 0,
+            top_splice: false,
         }
     }
 
@@ -110,6 +118,7 @@ impl<'e> Checker<'e> {
         self.locals.push(LocalBinding {
             name: name.to_string(),
             id,
+            stage: self.stage,
         });
         id
     }
@@ -148,13 +157,21 @@ impl<'e> Checker<'e> {
 
     fn lookup(&mut self, name: &str, path: &AstPath) -> Result<(Core, Ty), Diagnostic> {
         let env = self.env;
-        if let Some(id) = self
+        if let Some((id, stage)) = self
             .locals
             .iter()
             .rev()
             .find(|b| b.name == name)
-            .map(|b| b.id)
+            .map(|b| (b.id, b.stage))
         {
+            if stage != self.stage {
+                return Err(Diagnostic::new(
+                    "type.stage_mismatch",
+                    format!("`{name}` is bound outside this quote, so it cannot be used inside it"),
+                )
+                .at_path(path)
+                .hint("use it inside (splice ...) as Code, or pass it in as a (Code ...) value"));
+            }
             let scheme = self.local_schemes[id as usize].clone();
             let (ty, inst) = self.tvs.instantiate(&scheme, self.level);
             self.record_use(Owner::Local(id), &inst, path);
@@ -216,6 +233,7 @@ impl<'e> Checker<'e> {
         expected: Option<&Ty>,
         path: &AstPath,
     ) -> Result<(Core, Ty), Diagnostic> {
+        let top_splice = std::mem::take(&mut self.top_splice);
         match e {
             Expr::Lit(l) => self.done(Core::Lit(l.clone()), lit_ty(l), expected, path),
             Expr::Var(n) => {
@@ -249,11 +267,39 @@ impl<'e> Checker<'e> {
                 let c = self.synth(inner, Some(&ty), &path.expr())?.0;
                 self.done(c, ty, expected, path)
             }
-            Expr::Quote(_) | Expr::Splice(_) => Err(Diagnostic::new(
-                "type.unsupported",
-                "quote and splice are not supported yet",
-            )
-            .at_path(path)),
+            Expr::Quote(inner) => {
+                self.stage += 1;
+                let r = self.synth(inner, None, &path.quoted());
+                self.stage -= 1;
+                let (c, t) = r?;
+                self.done(
+                    Core::Quote(Box::new(c)),
+                    Ty::app("Code", vec![t]),
+                    expected,
+                    path,
+                )
+            }
+            Expr::Splice(inner) => {
+                let t = self.tvs.fresh(self.level);
+                let code = Ty::app("Code", vec![t.clone()]);
+                if self.stage == 0 {
+                    if !top_splice {
+                        return Err(Diagnostic::new(
+                            "type.splice_outside_quote",
+                            "splice is only allowed inside quote, or as a definition's entire body",
+                        )
+                        .at_path(path)
+                        .hint("wrap the surrounding code in (quote ...), or make (splice ...) the whole definition body"));
+                    }
+                    let c = self.synth(inner, Some(&code), &path.spliced())?.0;
+                    return self.done(Core::Splice(Box::new(c)), t, expected, path);
+                }
+                self.stage -= 1;
+                let r = self.synth(inner, Some(&code), &path.spliced());
+                self.stage += 1;
+                let c = r?.0;
+                self.done(Core::Splice(Box::new(c)), t, expected, path)
+            }
         }
     }
 

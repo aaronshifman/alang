@@ -7,6 +7,7 @@ mod ctors;
 mod free;
 mod ir;
 mod lower;
+mod matchc;
 mod prims;
 mod validate;
 

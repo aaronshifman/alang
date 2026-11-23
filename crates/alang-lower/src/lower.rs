@@ -511,19 +511,4 @@ impl<'a> Lowerer<'a> {
         self.funs[id as usize] = Some(inner.finish()?);
         Ok(fb.emit(Op::MakeClosure { fun: id, captured }))
     }
-
-    /// Replaced by Task 5's decision trees.
-    fn match_expr(
-        &mut self,
-        _fb: &mut FnBuilder,
-        _cx: &DefCtx,
-        _scope: &mut Vec<Var>,
-        _scrut: &HCore,
-        _arms: &[(alang_store::HPat, HCore)],
-        _cont: Cont,
-    ) -> Result<Option<Var>, LowerError> {
-        Err(LowerError::Internal(
-            "match compilation is added in Task 5".into(),
-        ))
-    }
 }

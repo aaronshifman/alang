@@ -162,3 +162,58 @@ fn quote_is_unsupported() {
         Err(LowerError::Unsupported { what: "quote", .. })
     ));
 }
+
+const PATS: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
+    (def describe (fn (xs) (match xs ((Nil) \"empty\") ((Cons 0 (Nil)) \"zero\") \
+       ((Cons x (Cons y _)) (show (+ x y))) ((Cons _ (Nil)) \"one\"))))\n\
+    (def greet (fn (s) (match s (\"hi\" 1) (\"bye\" 2) (_ 0))))\n\
+    (def digit (fn (n) (match n (0 \"zero\") (1 \"one\") (_ \"many\"))))";
+
+const GADT: &str = "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))) \
+    (Add : (-> (Expr Int) (Expr Int) (Expr Int))) \
+    (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a)))))\n\
+    (def eval : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((BoolE b) b) \
+    ((Add x y) (+ (eval x) (eval y))) ((If c a b) (if (eval c) (eval a) (eval b))))))";
+
+#[test]
+fn matches_compile_to_valid_decision_trees() {
+    let p = lowered(
+        PATS,
+        "(Cons (describe (Nil)) (Cons (show (greet \"hi\")) (Cons (digit 3) (Nil))))",
+    );
+    let (_, d) = fun(&p, "describe");
+    assert!(
+        d.blocks
+            .iter()
+            .any(|b| matches!(b.term, Term::SwitchTag { .. }))
+    );
+    let (_, g) = fun(&p, "greet");
+    assert!(
+        ops(g)
+            .iter()
+            .any(|o| matches!(o, Op::Prim { prim: Prim::Eq, .. }))
+    );
+    let (_, n) = fun(&p, "digit");
+    assert!(
+        n.blocks
+            .iter()
+            .any(|b| matches!(&b.term, Term::SwitchInt { arms, .. } if arms.len() == 2))
+    );
+}
+
+#[test]
+fn gadt_matches_compile() {
+    let p = lowered(GADT, "(eval (Add (Lit 1) (Lit 2)))");
+    fun(&p, "eval");
+}
+
+#[test]
+fn matches_in_value_position_join() {
+    let p = lowered(PATS, "(+ 1 (match (Nil) ((Nil) 1) ((Cons x _) x)))");
+    assert!(
+        p.funs[p.entry as usize]
+            .blocks
+            .iter()
+            .any(|b| b.params.len() == 1)
+    );
+}

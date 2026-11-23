@@ -1,0 +1,385 @@
+//! The structural builtins. `eq`, `compare`, `hash` and `show` walk self-describing values with
+//! explicit stacks: no Rust recursion, and every node visited costs one budget step.
+
+use std::cmp::Ordering;
+
+use alang_lower::CtorInfo;
+use alang_syntax::Sexpr;
+
+use crate::budget::{Budget, Fault};
+use crate::heap::{Heap, Obj};
+use crate::value::{Decoded, Word};
+
+/// A constructor value's id and fields, whether it is an immediate or on the heap.
+fn ctor_parts(h: &Heap, w: Word) -> Option<(u32, &[Word])> {
+    match w.decode() {
+        Decoded::Ctor(id) => Some((id, &[])),
+        Decoded::Ptr(_) => match h.get(w) {
+            Some(Obj::Ctor { tag, fields }) => Some((*tag, fields)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn eq(h: &Heap, a: Word, b: Word, budget: &mut Budget) -> Result<bool, Fault> {
+    // total_cmp is Equal exactly when the bits are equal, so this is `eq` by `to_bits` on floats.
+    Ok(compare(h, a, b, budget)? == Ordering::Equal)
+}
+
+pub fn compare(h: &Heap, a: Word, b: Word, budget: &mut Budget) -> Result<Ordering, Fault> {
+    enum Item {
+        Pair(Word, Word),
+        /// Arrays whose elements compared equal: the shorter is less.
+        Len(usize, usize),
+    }
+    let mut stack = vec![Item::Pair(a, b)];
+    while let Some(item) = stack.pop() {
+        budget.charge()?;
+        let (a, b) = match item {
+            Item::Len(x, y) => match x.cmp(&y) {
+                Ordering::Equal => continue,
+                o => return Ok(o),
+            },
+            Item::Pair(a, b) => (a, b),
+        };
+        if a == b {
+            continue;
+        }
+        let o = match (a.decode(), b.decode()) {
+            (Decoded::Int(x), Decoded::Int(y)) => x.cmp(&y),
+            (Decoded::Char(x), Decoded::Char(y)) => x.cmp(&y),
+            (Decoded::Bool(x), Decoded::Bool(y)) => x.cmp(&y),
+            (Decoded::Unit, Decoded::Unit) => Ordering::Equal,
+            _ => {
+                if let (Some((ta, fa)), Some((tb, fb))) = (ctor_parts(h, a), ctor_parts(h, b)) {
+                    if ta != tb {
+                        ta.cmp(&tb)
+                    } else {
+                        for (x, y) in fa.iter().zip(fb).rev() {
+                            stack.push(Item::Pair(*x, *y));
+                        }
+                        Ordering::Equal
+                    }
+                } else {
+                    match (h.get(a), h.get(b)) {
+                        (Some(Obj::Str(x)), Some(Obj::Str(y))) => x.as_bytes().cmp(y.as_bytes()),
+                        (Some(Obj::Float(x)), Some(Obj::Float(y))) => x.total_cmp(y),
+                        (Some(Obj::Array(x)), Some(Obj::Array(y))) => {
+                            stack.push(Item::Len(x.len(), y.len()));
+                            for (p, q) in x.iter().zip(y).rev() {
+                                stack.push(Item::Pair(*p, *q));
+                            }
+                            Ordering::Equal
+                        }
+                        (Some(Obj::Ref(x)), Some(Obj::Ref(y))) => {
+                            stack.push(Item::Pair(*x, *y));
+                            Ordering::Equal
+                        }
+                        _ => {
+                            return Err(Fault::internal(
+                                "compare reached values it cannot compare",
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+        if o != Ordering::Equal {
+            return Ok(o);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+/// FNV-1a over a tagged pre-order walk, truncated to 63 bits.
+pub fn hash(h: &Heap, w: Word, budget: &mut Budget) -> Result<i64, Fault> {
+    struct Fnv(u64);
+    impl Fnv {
+        fn bytes(&mut self, bs: &[u8]) {
+            for b in bs {
+                self.0 ^= *b as u64;
+                self.0 = self.0.wrapping_mul(0x100000001b3);
+            }
+        }
+        fn word(&mut self, x: u64) {
+            self.bytes(&x.to_le_bytes());
+        }
+    }
+    let mut f = Fnv(0xcbf29ce484222325);
+    let mut stack = vec![w];
+    while let Some(w) = stack.pop() {
+        budget.charge()?;
+        match w.decode() {
+            Decoded::Int(n) => {
+                f.word(1);
+                f.word(n as u64);
+            }
+            Decoded::Char(c) => {
+                f.word(2);
+                f.word(c as u64);
+            }
+            Decoded::Bool(b) => {
+                f.word(3);
+                f.word(b as u64);
+            }
+            Decoded::Unit => f.word(4),
+            Decoded::Ctor(id) => {
+                f.word(5);
+                f.word(id as u64);
+                f.word(0);
+            }
+            Decoded::Ptr(_) => match h.get(w) {
+                Some(Obj::Ctor { tag, fields }) => {
+                    f.word(5);
+                    f.word(*tag as u64);
+                    f.word(fields.len() as u64);
+                    stack.extend(fields.iter().rev());
+                }
+                Some(Obj::Str(s)) => {
+                    f.word(6);
+                    f.word(s.len() as u64);
+                    f.bytes(s.as_bytes());
+                }
+                Some(Obj::Float(x)) => {
+                    f.word(7);
+                    f.word(x.to_bits());
+                }
+                Some(Obj::Array(xs)) => {
+                    f.word(8);
+                    f.word(xs.len() as u64);
+                    stack.extend(xs.iter().rev());
+                }
+                Some(Obj::Ref(x)) => {
+                    f.word(9);
+                    stack.push(*x);
+                }
+                _ => return Err(Fault::internal("hash reached a value it cannot hash")),
+            },
+        }
+    }
+    Ok(((f.0 << 1) as i64) >> 1)
+}
+
+fn float_text(x: f64) -> String {
+    if x.is_nan() {
+        "nan".into()
+    } else if x.is_infinite() {
+        if x > 0.0 { "inf".into() } else { "-inf".into() }
+    } else {
+        Sexpr::Float(x).to_string()
+    }
+}
+
+/// Canonical alang syntax for a value; closures print as `<function>`.
+pub fn show(h: &Heap, ctors: &[CtorInfo], w: Word, budget: &mut Budget) -> Result<String, Fault> {
+    enum Item {
+        Val(Word),
+        Text(&'static str),
+    }
+    /// Pushes ` item` for each item, then `close`, so they print in order.
+    fn open(stack: &mut Vec<Item>, items: &[Word], close: &'static str) {
+        stack.push(Item::Text(close));
+        for w in items.iter().rev() {
+            stack.push(Item::Val(*w));
+            stack.push(Item::Text(" "));
+        }
+    }
+    let name = |id: u32| -> Result<&str, Fault> {
+        ctors
+            .get(id as usize)
+            .map(|c| c.name.as_str())
+            .ok_or_else(|| Fault::internal(format!("unknown constructor {id}")))
+    };
+    let mut out = String::new();
+    let mut stack = vec![Item::Val(w)];
+    while let Some(item) = stack.pop() {
+        budget.charge()?;
+        let w = match item {
+            Item::Text(t) => {
+                out.push_str(t);
+                continue;
+            }
+            Item::Val(w) => w,
+        };
+        match w.decode() {
+            Decoded::Int(n) => out.push_str(&n.to_string()),
+            Decoded::Char(c) => out.push_str(&Sexpr::Char(c).to_string()),
+            Decoded::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            Decoded::Unit => out.push_str("unit"),
+            Decoded::Ctor(id) => {
+                out.push('(');
+                out.push_str(name(id)?);
+                out.push(')');
+            }
+            Decoded::Ptr(_) => match h.get(w) {
+                Some(Obj::Ctor { tag, fields }) => {
+                    out.push('(');
+                    out.push_str(name(*tag)?);
+                    open(&mut stack, fields, ")");
+                }
+                Some(Obj::Str(s)) => out.push_str(&Sexpr::Str(s.clone()).to_string()),
+                Some(Obj::Float(x)) => out.push_str(&float_text(*x)),
+                Some(Obj::Array(xs)) => {
+                    out.push_str("(array");
+                    open(&mut stack, xs, ")");
+                }
+                Some(Obj::Ref(x)) => {
+                    out.push_str("(ref");
+                    open(&mut stack, &[*x], ")");
+                }
+                Some(Obj::Closure { .. }) => out.push_str("<function>"),
+                None => return Err(Fault::internal("show reached a dangling pointer")),
+            },
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::Config;
+    use alang_lower::CtorInfo;
+    use alang_store::Hash;
+    use std::cmp::Ordering;
+
+    fn ctors() -> Vec<CtorInfo> {
+        let ty = (Hash([0; 32]), 0);
+        vec![
+            CtorInfo {
+                ty,
+                name: "Nil".into(),
+                arity: 0,
+            },
+            CtorInfo {
+                ty,
+                name: "Cons".into(),
+                arity: 2,
+            },
+        ]
+    }
+
+    fn list(h: &mut Heap, xs: &[i64]) -> Word {
+        let mut l = Word::ctor(0);
+        for x in xs.iter().rev() {
+            l = h.alloc(Obj::Ctor {
+                tag: 1,
+                fields: vec![Word::int(*x), l],
+            });
+        }
+        l
+    }
+
+    fn budget() -> Budget {
+        Budget::new(&Config::default())
+    }
+
+    #[test]
+    fn show_prints_canonical_syntax() {
+        let mut h = Heap::new();
+        let l = list(&mut h, &[1, -2]);
+        assert_eq!(
+            show(&h, &ctors(), l, &mut budget()).unwrap(),
+            "(Cons 1 (Cons -2 (Nil)))"
+        );
+        let s = h.alloc(Obj::Str("a\"b\n".into()));
+        let f = h.alloc(Obj::Float(2.0));
+        let a = h.alloc(Obj::Array(vec![
+            s,
+            f,
+            Word::char(' '),
+            Word::bool(false),
+            Word::UNIT,
+        ]));
+        assert_eq!(
+            show(&h, &ctors(), a, &mut budget()).unwrap(),
+            r#"(array "a\"b\n" 2.0 #\space false unit)"#
+        );
+        let r = h.alloc(Obj::Ref(Word::int(5)));
+        assert_eq!(show(&h, &ctors(), r, &mut budget()).unwrap(), "(ref 5)");
+        let e = h.alloc(Obj::Array(vec![]));
+        assert_eq!(show(&h, &ctors(), e, &mut budget()).unwrap(), "(array)");
+        let c = h.alloc(Obj::Closure {
+            fun: 0,
+            captured: vec![],
+        });
+        assert_eq!(show(&h, &ctors(), c, &mut budget()).unwrap(), "<function>");
+        let inf = h.alloc(Obj::Float(f64::INFINITY));
+        assert_eq!(show(&h, &ctors(), inf, &mut budget()).unwrap(), "inf");
+    }
+
+    #[test]
+    fn compare_orders_structurally() {
+        let mut h = Heap::new();
+        let a = list(&mut h, &[1, 2]);
+        let b = list(&mut h, &[1, 2]);
+        let c = list(&mut h, &[1, 3]);
+        assert_eq!(compare(&h, a, b, &mut budget()).unwrap(), Ordering::Equal);
+        assert_eq!(compare(&h, a, c, &mut budget()).unwrap(), Ordering::Less);
+        assert_eq!(
+            compare(&h, Word::ctor(0), a, &mut budget()).unwrap(),
+            Ordering::Less
+        );
+        let s1 = h.alloc(Obj::Str("abc".into()));
+        let s2 = h.alloc(Obj::Str("abd".into()));
+        assert_eq!(
+            compare(&h, s2, s1, &mut budget()).unwrap(),
+            Ordering::Greater
+        );
+        let x = h.alloc(Obj::Array(vec![Word::int(5)]));
+        let y = h.alloc(Obj::Array(vec![Word::int(5), Word::int(0)]));
+        assert_eq!(compare(&h, x, y, &mut budget()).unwrap(), Ordering::Less);
+        let z = h.alloc(Obj::Float(0.0));
+        let nz = h.alloc(Obj::Float(-0.0));
+        assert!(!eq(&h, z, nz, &mut budget()).unwrap());
+        assert!(eq(&h, a, b, &mut budget()).unwrap());
+    }
+
+    #[test]
+    fn equal_values_hash_equally() {
+        let mut h = Heap::new();
+        let a = list(&mut h, &[1, 2]);
+        let b = list(&mut h, &[1, 2]);
+        let c = list(&mut h, &[2, 1]);
+        assert_eq!(
+            hash(&h, a, &mut budget()).unwrap(),
+            hash(&h, b, &mut budget()).unwrap()
+        );
+        assert_ne!(
+            hash(&h, a, &mut budget()).unwrap(),
+            hash(&h, c, &mut budget()).unwrap()
+        );
+    }
+
+    #[test]
+    fn deep_values_do_not_overflow_the_stack() {
+        let mut h = Heap::new();
+        let xs: Vec<i64> = (0..200_000).collect();
+        let a = list(&mut h, &xs);
+        let b = list(&mut h, &xs);
+        let mut big = Budget::new(&Config {
+            max_steps: u64::MAX,
+            ..Config::default()
+        });
+        assert!(eq(&h, a, b, &mut big).unwrap());
+        assert!(show(&h, &ctors(), a, &mut big).unwrap().len() > 200_000);
+    }
+
+    #[test]
+    fn walks_charge_the_budget() {
+        let mut h = Heap::new();
+        let r = h.alloc(Obj::Ref(Word::UNIT));
+        if let Some(Obj::Ref(x)) = h.get_mut(r) {
+            *x = r; // a cycle through a Ref
+        }
+        let mut small = Budget::new(&Config {
+            max_steps: 1000,
+            ..Config::default()
+        });
+        assert_eq!(
+            show(&h, &ctors(), r, &mut small).unwrap_err().code,
+            "eval.budget_exceeded"
+        );
+    }
+}

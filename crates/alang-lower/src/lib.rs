@@ -9,6 +9,7 @@ mod ir;
 mod lower;
 mod matchc;
 mod prims;
+mod rc;
 mod validate;
 
 pub use collect::{Collected, Member, Source, collect};

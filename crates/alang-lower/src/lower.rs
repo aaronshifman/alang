@@ -28,7 +28,9 @@ pub fn lower(src: &dyn Source, entry: &HDef) -> Result<Program, LowerError> {
     let f = l.body_fun(&cx, &entry.body)?;
     let id = l.reserve();
     l.funs[id as usize] = Some(f);
-    l.finish(id)
+    let mut p = l.finish(id)?;
+    crate::rc::insert(&mut p);
+    Ok(p)
 }
 
 #[derive(Clone, Copy)]

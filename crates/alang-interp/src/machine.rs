@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use alang_lower::{BlockId, Const, FunId, GlobalId, Op, Prim, Program, Term, Var};
+use alang_lower::{BlockId, Const, FunId, GlobalId, Op, Prim, Program, Stmt, Term, Var};
 use alang_syntax::{INT_MAX, INT_MIN};
 
 use crate::budget::{Budget, Config, Fault};
@@ -224,8 +224,11 @@ impl<'p> Machine<'p, '_> {
         let b = &prog.funs[fun as usize].blocks[block as usize];
         if pc < b.stmts.len() {
             self.frame().pc += 1;
-            let (dst, op) = &b.stmts[pc];
-            return self.op(*dst, op);
+            return match &b.stmts[pc] {
+                Stmt::Let(dst, op) => self.op(*dst, op),
+                // Reference counting is switched on in Task 4.
+                Stmt::Inc(_) | Stmt::Dec(_) => Ok(None),
+            };
         }
         self.term(&b.term)
     }

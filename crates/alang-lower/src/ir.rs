@@ -1,5 +1,49 @@
 //! Low IR: first-order functions over values, in ANF, as a control-flow graph whose blocks take
 //! parameters (join points; they become phis in LLVM).
+//!
+//! # The ownership contract
+//!
+//! Plan 6's `runtime.c` and LLVM emitter must follow this contract exactly.
+//!
+//! - Every variable holds **one reference** when it is defined:
+//!   - `Let` results;
+//!   - function parameters;
+//!   - block parameters.
+//! - **Consuming uses** take that reference over:
+//!   - every field of `Alloc`;
+//!   - every argument of `Call`;
+//!   - both `clo` and `arg` of `CallClosure` (the callee receives them as its parameters 0 and 1);
+//!   - every captured variable of `MakeClosure`;
+//!   - `Ret x`;
+//!   - every argument of `TailCall`, and `clo` and `arg` of `TailCallClosure`;
+//!   - every argument of `Jump`.
+//! - **Borrowing uses** leave the reference with the variable:
+//!   - `Field`'s `obj`;
+//!   - every argument of `Prim`;
+//!   - the scrutinee of a switch.
+//! - **Results are always owned:**
+//!   - `Field` returns a new reference: the runtime increments the field.
+//!   - `Global` returns a new reference, and the global keeps its own.
+//!   - `Const` of `Str`/`Float` allocates a fresh object.
+//!   - A primitive returns either a fresh object or an incremented existing one. That covers
+//!     `array-get`, `ref-get`, `args` and `read-file`, which return values they read from
+//!     elsewhere.
+//! - **Primitives that store a borrowed value increment it,** because the store takes a reference:
+//!   - `array-new` stores its element `n` times;
+//!   - `array-set!`, `array-push!`, `ref` and `ref-set!` each store their value.
+//!
+//!   `array-set!` and `ref-set!` decrement the value they replace.
+//! - **`inc x` / `dec x`.** They act only on pointers; they are no-ops on immediates. `dec` to
+//!   zero frees the object, then decrements its children: ctor fields, array elements, Ref
+//!   contents, closure captures. Freeing is iterative, never recursive.
+//! - **CAFs:**
+//!   - When an initializer returns `v`, the global keeps `v`'s reference and the caller's
+//!     variable gets `inc v`.
+//!   - Globals are released, by a `dec`, when the program ends normally.
+//! - **After a normal return** of a value `w` from the entry, and after `dec w` and releasing the
+//!   globals, the heap is empty, unless the program created a cycle through a `Ref` or `Array`,
+//!   which is a documented v1 leak.
+//! - **No leak check after `exit` or a fault.** Frames are abandoned, so nothing is checked.
 
 use alang_store::Hash;
 
@@ -136,9 +180,36 @@ pub enum Term {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Let(Var, Op),
+    /// Adds a reference (no-op on immediates).
+    Inc(Var),
+    /// Drops a reference, freeing the object when none remain (no-op on immediates).
+    Dec(Var),
+}
+
+impl Stmt {
+    /// The variables this statement reads.
+    pub fn uses(&self) -> Vec<Var> {
+        match self {
+            Stmt::Let(_, op) => op.uses(),
+            Stmt::Inc(v) | Stmt::Dec(v) => vec![*v],
+        }
+    }
+
+    /// The variable this statement defines.
+    pub fn def(&self) -> Option<Var> {
+        match self {
+            Stmt::Let(v, _) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub params: Vec<Var>,
-    pub stmts: Vec<(Var, Op)>,
+    pub stmts: Vec<Stmt>,
     pub term: Term,
 }
 

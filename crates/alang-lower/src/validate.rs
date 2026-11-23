@@ -62,8 +62,10 @@ impl Program {
             for p in &b.params {
                 define(*p, (bi, 0))?;
             }
-            for (si, (v, _)) in b.stmts.iter().enumerate() {
-                define(*v, (bi, si + 1))?;
+            for (si, s) in b.stmts.iter().enumerate() {
+                if let Some(v) = s.def() {
+                    define(v, (bi, si + 1))?;
+                }
             }
         }
         for (bi, b) in f.blocks.iter().enumerate() {
@@ -79,13 +81,15 @@ impl Program {
                     )),
                 }
             };
-            for (si, (_, op)) in b.stmts.iter().enumerate() {
+            for (si, s) in b.stmts.iter().enumerate() {
                 if reach[bi] {
-                    for u in op.uses() {
+                    for u in s.uses() {
                         visible(u, si)?;
                     }
                 }
-                self.check_op(op)?;
+                if let Stmt::Let(_, op) = s {
+                    self.check_op(op)?;
+                }
             }
             if reach[bi] {
                 for u in b.term.uses() {
@@ -93,6 +97,25 @@ impl Program {
                 }
             }
             self.check_term(f, &b.term)?;
+        }
+        // The RC pass relies on every switch target having exactly one predecessor.
+        let mut incoming = vec![0usize; n];
+        for b in &f.blocks {
+            for t in b.term.successors() {
+                incoming[t as usize] += 1;
+            }
+        }
+        for b in &f.blocks {
+            if let Term::SwitchTag { .. } | Term::SwitchInt { .. } = b.term {
+                for t in b.term.successors() {
+                    if incoming[t as usize] != 1 {
+                        return Err(format!(
+                            "block {t} is a switch target with {} incoming edges",
+                            incoming[t as usize]
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -266,7 +289,7 @@ mod tests {
     fn block(params: Vec<Var>, stmts: Vec<(Var, Op)>, term: Term) -> Block {
         Block {
             params,
-            stmts,
+            stmts: stmts.into_iter().map(|(v, op)| Stmt::Let(v, op)).collect(),
             term,
         }
     }
@@ -417,6 +440,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_switch_targets_with_several_predecessors() {
+        let p = prog(
+            vec![
+                block(
+                    vec![],
+                    vec![(0, Op::Const(Const::Int(0)))],
+                    Term::SwitchInt {
+                        scrut: 0,
+                        arms: vec![(1, 1)],
+                        default: 1,
+                    },
+                ),
+                block(vec![], vec![], Term::Ret(0)),
+            ],
+            1,
+        );
+        let e = p.validate().unwrap_err();
+        assert!(e.contains("incoming edges"), "{e}");
+    }
+
+    #[test]
     fn rejects_duplicate_switch_keys() {
         let int = |arms| {
             prog(
@@ -431,11 +475,12 @@ mod tests {
                         },
                     ),
                     block(vec![], vec![], Term::Ret(0)),
+                    block(vec![], vec![], Term::Ret(0)),
                 ],
                 1,
             )
         };
-        assert!(int(vec![(1, 1), (2, 1)]).validate().is_ok());
+        assert!(int(vec![(1, 2)]).validate().is_ok());
         assert!(
             int(vec![(1, 1), (1, 1)])
                 .validate()

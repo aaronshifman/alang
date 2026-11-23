@@ -69,7 +69,7 @@ impl FnBuilder {
             "emitting into a terminated block"
         );
         let v = self.fresh();
-        self.blocks[self.cur as usize].stmts.push((v, op));
+        self.blocks[self.cur as usize].stmts.push(Stmt::Let(v, op));
         v
     }
 

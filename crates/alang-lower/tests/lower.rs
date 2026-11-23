@@ -66,7 +66,11 @@ fn fun<'p>(p: &'p Program, name: &str) -> (FunId, &'p Fun) {
 fn ops(f: &Fun) -> Vec<&Op> {
     f.blocks
         .iter()
-        .flat_map(|b| b.stmts.iter().map(|s| &s.1))
+        .flat_map(|b| b.stmts.iter())
+        .filter_map(|s| match s {
+            Stmt::Let(_, op) => Some(op),
+            _ => None,
+        })
         .collect()
 }
 

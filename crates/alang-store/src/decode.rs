@@ -1,0 +1,240 @@
+//! Decoding of `encode.rs`'s format. Trailing bytes, unknown tags and truncation are errors.
+
+use alang_syntax::Lit;
+
+use crate::encode::{DATA_DOMAIN, TERM_DOMAIN};
+use crate::hash::Hash;
+use crate::hir::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeError(pub String);
+
+type R<T> = Result<T, DecodeError>;
+
+struct Dec<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Dec<'a> {
+    fn take(&mut self, n: usize) -> R<&'a [u8]> {
+        let end = self.pos.checked_add(n).filter(|e| *e <= self.bytes.len());
+        let Some(end) = end else {
+            return Err(DecodeError(format!("truncated at byte {}", self.pos)));
+        };
+        let s = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> R<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> R<u32> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
+    }
+
+    fn u64(&mut self) -> R<u64> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
+    }
+
+    fn len(&mut self) -> R<usize> {
+        Ok(self.u32()? as usize)
+    }
+
+    fn str(&mut self) -> R<String> {
+        let n = self.len()?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| DecodeError("invalid UTF-8".into()))
+    }
+
+    fn bool(&mut self) -> R<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            t => Err(bad_tag("bool", t)),
+        }
+    }
+
+    fn hash(&mut self) -> R<Hash> {
+        Ok(Hash(self.take(32)?.try_into().expect("32 bytes")))
+    }
+
+    fn many<T>(&mut self, f: impl Fn(&mut Self) -> R<T>) -> R<Vec<T>> {
+        let n = self.len()?;
+        (0..n).map(|_| f(self)).collect()
+    }
+
+    fn lit(&mut self) -> R<Lit> {
+        Ok(match self.u8()? {
+            0 => Lit::Int(self.u64()? as i64),
+            1 => Lit::Float(f64::from_bits(self.u64()?)),
+            2 => Lit::Str(self.str()?),
+            3 => Lit::Char(
+                char::from_u32(self.u32()?).ok_or_else(|| DecodeError("invalid char".into()))?,
+            ),
+            4 => Lit::Bool(self.bool()?),
+            5 => Lit::Unit,
+            t => return Err(bad_tag("literal", t)),
+        })
+    }
+
+    fn ty_ref(&mut self) -> R<TyRef> {
+        Ok(match self.u8()? {
+            0 => TyRef::Builtin(self.str()?),
+            1 => TyRef::Data {
+                group: self.hash()?,
+                index: self.u32()?,
+            },
+            2 => TyRef::Local(self.u32()?),
+            t => return Err(bad_tag("type reference", t)),
+        })
+    }
+
+    fn term_ref(&mut self) -> R<TermRef> {
+        Ok(match self.u8()? {
+            0 => TermRef::Def {
+                group: self.hash()?,
+                index: self.u32()?,
+            },
+            1 => TermRef::Local(self.u32()?),
+            t => return Err(bad_tag("term reference", t)),
+        })
+    }
+
+    fn ty(&mut self) -> R<HTy> {
+        Ok(match self.u8()? {
+            0 => HTy::Gen(self.u32()?),
+            1 => HTy::Con(self.ty_ref()?, self.many(Self::ty)?),
+            2 => HTy::Fun(Box::new(self.ty()?), Box::new(self.ty()?)),
+            t => return Err(bad_tag("type", t)),
+        })
+    }
+
+    fn pat(&mut self) -> R<HPat> {
+        Ok(match self.u8()? {
+            0 => HPat::Wild,
+            1 => HPat::Bind,
+            2 => HPat::Lit(self.lit()?),
+            3 => HPat::Ctor {
+                ty: self.ty_ref()?,
+                index: self.u32()?,
+                fields: self.many(Self::pat)?,
+            },
+            t => return Err(bad_tag("pattern", t)),
+        })
+    }
+
+    fn core(&mut self) -> R<HCore> {
+        let b = |d: &mut Self| d.core().map(Box::new);
+        Ok(match self.u8()? {
+            0 => HCore::Lit(self.lit()?),
+            1 => HCore::Var {
+                index: self.u32()?,
+                inst: self.many(Self::ty)?,
+            },
+            2 => HCore::Ref {
+                target: self.term_ref()?,
+                inst: self.many(Self::ty)?,
+            },
+            3 => HCore::Builtin {
+                name: self.str()?,
+                inst: self.many(Self::ty)?,
+            },
+            4 => HCore::Ctor {
+                ty: self.ty_ref()?,
+                index: self.u32()?,
+                inst: self.many(Self::ty)?,
+                args: self.many(Self::core)?,
+            },
+            5 => HCore::App(b(self)?, b(self)?),
+            6 => HCore::Lam {
+                param_ty: self.ty()?,
+                body: b(self)?,
+            },
+            7 => HCore::Let {
+                tparams: self.many(Self::u32)?,
+                value: b(self)?,
+                body: b(self)?,
+            },
+            8 => HCore::If(b(self)?, b(self)?, b(self)?),
+            9 => HCore::Match {
+                scrut: b(self)?,
+                scrut_ty: self.ty()?,
+                arms: self.many(|d| Ok((d.pat()?, d.core()?)))?,
+            },
+            10 => HCore::Quote(b(self)?),
+            11 => HCore::Splice(b(self)?),
+            t => return Err(bad_tag("expression", t)),
+        })
+    }
+
+    fn data(&mut self) -> R<HData> {
+        Ok(HData {
+            params: self.u32()?,
+            ctors: self.many(|d| {
+                Ok(HCtor {
+                    name: d.str()?,
+                    vars: d.u32()?,
+                    fields: d.many(Self::ty)?,
+                    result: d.many(Self::ty)?,
+                })
+            })?,
+        })
+    }
+
+    fn def(&mut self) -> R<HDef> {
+        Ok(HDef {
+            scheme: HScheme {
+                first_order: self.many(Self::bool)?,
+                ty: self.ty()?,
+            },
+            tyvars: self.many(Self::bool)?,
+            body: self.core()?,
+        })
+    }
+
+    fn domain(&mut self, expected: &str) -> R<()> {
+        let got = self.str()?;
+        if got == expected {
+            Ok(())
+        } else {
+            Err(DecodeError(format!(
+                "expected domain {expected}, found {got}"
+            )))
+        }
+    }
+
+    fn finish<T>(self, v: T) -> R<T> {
+        if self.pos == self.bytes.len() {
+            Ok(v)
+        } else {
+            Err(DecodeError(format!(
+                "{} trailing bytes",
+                self.bytes.len() - self.pos
+            )))
+        }
+    }
+}
+
+fn bad_tag(what: &str, t: u8) -> DecodeError {
+    DecodeError(format!("unknown {what} tag {t}"))
+}
+
+pub fn decode_data_group(bytes: &[u8]) -> Result<Vec<HData>, DecodeError> {
+    let mut d = Dec { bytes, pos: 0 };
+    d.domain(DATA_DOMAIN)?;
+    let v = d.many(Dec::data)?;
+    d.finish(v)
+}
+
+pub fn decode_term_group(bytes: &[u8]) -> Result<Vec<HDef>, DecodeError> {
+    let mut d = Dec { bytes, pos: 0 };
+    d.domain(TERM_DOMAIN)?;
+    let v = d.many(Dec::def)?;
+    d.finish(v)
+}

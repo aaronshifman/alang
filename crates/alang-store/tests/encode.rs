@@ -67,3 +67,82 @@ fn placeholder_mode_hides_local_indices() {
     );
     assert_eq!(encode_data_shape(&refer(0)), encode_data_shape(&refer(1)));
 }
+
+fn sample_data() -> HData {
+    HData {
+        params: 1,
+        ctors: vec![
+            HCtor {
+                name: "Nil".into(),
+                vars: 1,
+                fields: vec![],
+                result: vec![HTy::Gen(0)],
+            },
+            HCtor {
+                name: "Cons".into(),
+                vars: 1,
+                fields: vec![HTy::Gen(0), HTy::Con(TyRef::Local(0), vec![HTy::Gen(0)])],
+                result: vec![HTy::Gen(0)],
+            },
+        ],
+    }
+}
+
+#[test]
+fn decoding_inverts_encoding() {
+    let data = vec![sample_data()];
+    assert_eq!(decode_data_group(&encode_data_group(&data)).unwrap(), data);
+    let group = Hash::of(b"g");
+    let def = HDef {
+        scheme: HScheme {
+            first_order: vec![],
+            ty: HTy::Con(TyRef::Data { group, index: 0 }, vec![]),
+        },
+        tyvars: vec![false, true],
+        body: HCore::Let {
+            tparams: vec![1],
+            value: Box::new(HCore::Match {
+                scrut: Box::new(HCore::Lit(Lit::Str("s".into()))),
+                scrut_ty: HTy::Con(TyRef::Builtin("String".into()), vec![]),
+                arms: vec![
+                    (HPat::Lit(Lit::Str("a".into())), HCore::Lit(Lit::Char('λ'))),
+                    (
+                        HPat::Ctor {
+                            ty: TyRef::Data { group, index: 2 },
+                            index: 1,
+                            fields: vec![HPat::Bind, HPat::Wild],
+                        },
+                        HCore::Var {
+                            index: 0,
+                            inst: vec![],
+                        },
+                    ),
+                ],
+            }),
+            body: Box::new(HCore::If(
+                Box::new(HCore::Lit(Lit::Bool(true))),
+                Box::new(HCore::Quote(Box::new(HCore::Lit(Lit::Int(-7))))),
+                Box::new(HCore::Splice(Box::new(HCore::Ref {
+                    target: TermRef::Local(1),
+                    inst: vec![],
+                }))),
+            )),
+        },
+    };
+    let terms = vec![sample_def(), def];
+    assert_eq!(
+        decode_term_group(&encode_term_group(&terms)).unwrap(),
+        terms
+    );
+}
+
+#[test]
+fn decoding_rejects_bad_input() {
+    assert!(decode_term_group(b"").is_err());
+    assert!(decode_data_group(&encode_term_group(&[sample_def()])).is_err());
+    let mut bytes = encode_term_group(&[sample_def()]);
+    bytes.push(0);
+    assert!(decode_term_group(&bytes).is_err());
+    bytes.truncate(bytes.len() - 3);
+    assert!(decode_term_group(&bytes).is_err());
+}

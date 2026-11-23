@@ -2,6 +2,7 @@
 //! The alang codebase store: content-addressed definitions (spec §4).
 
 mod batch;
+mod codebase;
 mod convert;
 mod db;
 mod decode;
@@ -10,11 +11,22 @@ mod group;
 mod hash;
 mod hir;
 mod refs;
+mod view;
 
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};
+pub use codebase::{Codebase, Defined, Item, Moved, TodoItem, Updated, Viewed};
 pub use db::{Kind, LogEntry, MemberRef};
 pub use decode::{DecodeError, decode_data_group, decode_term_group};
 pub use encode::{encode_data_group, encode_data_shape, encode_term_group, encode_term_shape};
 pub use group::{HashedGroup, hash_data_group, hash_term_group};
 pub use hash::Hash;
 pub use hir::*;
+
+/// The closest current name to `name`, for "did you mean" hints.
+pub(crate) fn suggest_name(conn: &rusqlite::Connection, name: &str) -> Option<String> {
+    let mut all: Vec<String> = Vec::new();
+    for kind in [db::Kind::Data, db::Kind::Term] {
+        all.extend(db::names(conn, kind).ok()?.into_iter().map(|(n, _)| n));
+    }
+    alang_types::suggest(name, all.iter().map(String::as_str)).map(str::to_string)
+}

@@ -1,0 +1,9 @@
+[package]
+name = "alang-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+alang-syntax = { path = "../alang-syntax" }
+alang-types = { path = "../alang-types" }
+blake3 = "1"

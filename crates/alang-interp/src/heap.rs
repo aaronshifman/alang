@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::budget::Fault;
-use crate::code::CodeTerm;
+use crate::code::Code;
 use crate::value::{Decoded, Word};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,7 +21,7 @@ pub enum Obj {
         captured: Vec<Word>,
     },
     /// Quoted code: a leaf for reference counting (`Rc` shares its subterms).
-    Code(Rc<CodeTerm>),
+    Code(Rc<Code>),
 }
 
 #[derive(Debug, Default)]

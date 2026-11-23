@@ -6,7 +6,7 @@ mod emit;
 
 use std::path::{Path, PathBuf};
 
-use alang_interp::{Config, Phase, prepare};
+use alang_interp::{Budget, CapturedIo, Config, Phase, prepare};
 use alang_store::Codebase;
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
 use alang_types::{check_expr, type_text};
@@ -21,6 +21,9 @@ pub struct Built {
 }
 
 /// Compiles the current definition `main : (-> Unit Unit)` to the executable `out`.
+///
+/// Splices run at build time under one default budget; what they print is discarded (the
+/// binary's output is only what `main` prints when it runs).
 pub fn build(cb: &Codebase, main: &str, out: &Path) -> Result<Built, Vec<Diagnostic>> {
     let cx = cb.eval_context().map_err(|d| vec![d])?;
     let m = check_expr(cx.env(), &Expr::Var(main.to_string()))?;
@@ -50,7 +53,18 @@ pub fn build(cb: &Codebase, main: &str, out: &Path) -> Result<Built, Vec<Diagnos
     );
     let checked = check_expr(cx.env(), &call)?;
     let def = cx.convert(&checked).map_err(|d| vec![d])?;
-    let prog = prepare(cb, &cx, &def, Phase::Build, &Config::default())?;
+    let config = Config::default();
+    let mut budget = Budget::new(&config);
+    let mut splice_output = CapturedIo::default();
+    let prog = prepare(
+        cb,
+        &cx,
+        &def,
+        Phase::Build,
+        &config,
+        &mut budget,
+        &mut splice_output,
+    )?;
     let ll = emit(&prog).map_err(|m| vec![Diagnostic::new("internal", m)])?;
     compile(&ll, out).map_err(|d| vec![d])?;
     Ok(Built {

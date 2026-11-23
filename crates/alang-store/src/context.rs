@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 
 use alang_syntax::Diagnostic;
-use alang_types::{CheckedDef, Env};
+use alang_types::{CheckedDef, Env, Scheme};
 
 use crate::batch::Resolve;
 use crate::convert::Ctx;
 use crate::db::internal;
+use crate::hash::Hash;
 use crate::hir::HDef;
-use crate::view::View;
+use crate::view::{View, def_scheme};
 
 /// The current namespace, loaded once. An expression checked against `env()` and converted with
 /// `convert` sees every name exactly as the checker did.
@@ -43,5 +44,12 @@ impl EvalContext {
         };
         ctx.def(d)
             .map_err(|e| internal(format!("cannot convert the expression: {e:?}")))
+    }
+
+    /// The scheme of `def`, a member of term group `group` (current or an old version), as the
+    /// checker sees it in `env()`: data types under their current names, or `Name#hash` for old
+    /// versions still in the view. `None` if it mentions a data type the view does not contain.
+    pub fn scheme_of(&self, def: &HDef, group: Hash) -> Option<Scheme> {
+        def_scheme(def, group, &self.view.data_names).ok()
     }
 }

@@ -15,7 +15,7 @@ mod sexpr;
 pub use sexpr::Sexpr;
 mod reader;
 
-pub use reader::{is_valid_symbol, read_all};
+pub use reader::{MAX_DEPTH, is_valid_symbol, read_all};
 
 mod ast;
 mod convert;

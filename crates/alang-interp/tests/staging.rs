@@ -61,3 +61,53 @@ fn splice_errors() {
         ("eval.panic", Some("boom"))
     );
 }
+
+/// About 2.5 times what running one of the splices below takes (about 11,000 steps).
+const MAX_STEPS: u64 = 27_500;
+
+#[test]
+fn old_versions_of_splice_definitions_recheck_against_their_own_type() {
+    let mut c = cb("(def s : Int (splice (quote 1)))\n(def u (fn (x) (+ s x)))");
+    c.update("s", "(def s : String (splice (quote \"a\")))")
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+    // `u` still uses the old `s`, whose splice is re-checked against its own type, `Int`.
+    assert_eq!(run(&c, "(u 1)").unwrap(), "2");
+}
+
+#[test]
+fn lowering_errors_in_a_splice_are_blamed_on_its_definition() {
+    let c = cb("(def a : Int (splice (let ((u (quote (quote 1)))) (quote 0))))");
+    let d = &run(&c, "a").unwrap_err()[0];
+    assert_eq!(
+        (d.code.as_str(), d.path.as_deref()),
+        ("eval.unsupported", Some("a"))
+    );
+}
+
+#[test]
+fn splices_share_one_budget() {
+    // The spin counts differ so that the four definitions are four members, not one.
+    let c = cb("(def spin (fn (n) (if (eq n 0) 0 (spin (- n 1)))))\n\
+                (def k1 : Int (splice (let ((u (spin 1000))) (quote 1))))\n\
+                (def k2 : Int (splice (let ((u (spin 1001))) (quote 1))))\n\
+                (def k3 : Int (splice (let ((u (spin 1002))) (quote 1))))\n\
+                (def k4 : Int (splice (let ((u (spin 1003))) (quote 1))))");
+    let config = Config {
+        max_steps: MAX_STEPS,
+        ..Config::default()
+    };
+    // One splice alone fits easily.
+    assert!(eval(&c, "k1", &config).is_ok());
+    let ds = eval(&c, "(+ k1 (+ k2 (+ k3 k4)))", &config).unwrap_err();
+    assert_eq!(ds[0].code, "eval.budget_exceeded", "{ds:#?}");
+}
+
+#[test]
+fn splice_output_comes_before_the_program_output() {
+    let c = cb("(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))");
+    let r = eval(&c, "k", &Config::default()).unwrap();
+    assert_eq!(r.stdout, "gen\n");
+    assert_eq!(r.outcome, EvalOutcome::Value("1".into()));
+    let r = eval(&c, "(let ((u (println \"main\"))) k)", &Config::default()).unwrap();
+    assert_eq!(r.stdout, "gen\nmain\n");
+}

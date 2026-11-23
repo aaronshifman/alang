@@ -7,10 +7,10 @@ use std::collections::{HashMap, HashSet};
 use alang_lower::{Collected, LowerError, LowerOptions, Program, collect, lower_collected};
 use alang_store::{Codebase, EvalContext, HCore, HDef, Hash, TermRef};
 use alang_syntax::{AstPath, DefDecl, Diagnostic, Lit, TopLevel};
-use alang_types::check_program;
+use alang_types::{Scheme, check_program};
 
-use crate::budget::Config;
-use crate::code::{CodeTerm, source, to_expr};
+use crate::budget::{Budget, Config, Fault};
+use crate::code::{Code, source, to_expr};
 use crate::eval::fault_diagnostic;
 use crate::heap::Obj;
 use crate::machine::{CapturedIo, Outcome, run};
@@ -35,18 +35,25 @@ type Key = (Hash, u32);
 /// Collects everything `entry` reaches, expands every top-level splice definition (running it in
 /// the interpreter and re-checking the code it generates), and lowers the result. `Phase::Build`
 /// forbids quotes that survive to runtime and uses `build.*` codes.
+///
+/// Every splice run, and printing the code it generates, draws from the one `budget`, so the
+/// caller can run the program itself on what remains. What the splices print goes to `io`.
 pub fn prepare(
     cb: &Codebase,
     cx: &EvalContext,
     entry: &HDef,
     phase: Phase,
     config: &Config,
+    budget: &mut Budget,
+    io: &mut CapturedIo,
 ) -> Result<Program, Vec<Diagnostic>> {
     let mut ex = Expander {
         cb,
         cx,
         phase,
         config,
+        budget,
+        io,
         done: HashMap::new(),
         active: Vec::new(),
     };
@@ -66,6 +73,10 @@ struct Expander<'a> {
     cx: &'a EvalContext,
     phase: Phase,
     config: &'a Config,
+    /// Shared by every splice run.
+    budget: &'a mut Budget,
+    /// Where the splices' output goes.
+    io: &'a mut CapturedIo,
     /// Expanded splice definitions.
     done: HashMap<Key, HDef>,
     /// The splice definitions being expanded, outermost first.
@@ -156,6 +167,7 @@ impl Expander<'_> {
         let HCore::Splice(e) = &m.def.body else {
             unreachable!("only splice definitions are expanded")
         };
+        let scheme = self.cx.scheme_of(&m.def, key.0);
         let entry = HDef {
             scheme: m.def.scheme.clone(),
             tyvars: m.def.tyvars.clone(),
@@ -165,7 +177,28 @@ impl Expander<'_> {
         let r = self.run_splice(&name, &entry);
         self.active.pop();
         let (term, prog) = r?;
-        let def = recheck(self.cx, self.phase, &name, &term, &prog).map_err(|d| vec![d])?;
+        let Some(scheme) = scheme else {
+            return Err(vec![
+                Diagnostic::new(
+                    self.phase.code("splice_ill_typed"),
+                    format!(
+                        "this version of `{name}` cannot be re-checked: its type mentions a data \
+                         type that is no longer in the namespace"
+                    ),
+                )
+                .at_path(&AstPath::root(name)),
+            ]);
+        };
+        let def = recheck(
+            self.cx,
+            self.phase,
+            &name,
+            &scheme,
+            &term,
+            &prog,
+            self.budget,
+        )
+        .map_err(|d| vec![d])?;
         self.done.insert(key, def);
         Ok(())
     }
@@ -178,20 +211,16 @@ impl Expander<'_> {
     }
 
     /// Runs a splice expression; its value is the generated code.
-    fn run_splice(
-        &mut self,
-        name: &str,
-        entry: &HDef,
-    ) -> Result<(CodeTerm, Program), Vec<Diagnostic>> {
+    fn run_splice(&mut self, name: &str, entry: &HDef) -> Result<(Code, Program), Vec<Diagnostic>> {
+        let blame = |d: Diagnostic| vec![d.at_path(&AstPath::root(name))];
         let mut col = collect(self.cb, entry).map_err(|d| vec![d])?;
         self.resolve(&mut col, entry, false)?;
         let prog = lower_collected(&col, entry, LowerOptions { allow_quote: true })
-            .map_err(|e| vec![lower_diagnostic(self.phase, e)])?;
+            .map_err(|e| blame(lower_diagnostic(self.phase, e)))?;
         prog.validate()
             .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
-        let blame = |d: Diagnostic| vec![d.at_path(&AstPath::root(name))];
-        let mut io = CapturedIo::default();
-        let (r, mut heap) = run(&prog, &mut io, self.config);
+        let io = &mut *self.io;
+        let (r, mut heap) = run(&prog, io, self.config, self.budget);
         let w = match r {
             Ok(Outcome::Value(w)) => w,
             Ok(Outcome::Exited(n)) => {
@@ -410,35 +439,38 @@ fn absorb(into: &mut Collected, from: Collected) {
     }
 }
 
-/// Checks generated code as a fresh definition `{name}%splice` with `name`'s type, and converts
-/// it. References to `name` itself resolve to its member, which lowering maps to the expansion.
+/// Checks generated code as a fresh definition `{name}%splice` with type `scheme` (the spliced
+/// member's own, which may be an old version's), and converts it. References to `name` itself
+/// resolve to its member, which lowering maps to the expansion. Printing the code draws from
+/// `budget`.
 fn recheck(
     cx: &EvalContext,
     phase: Phase,
     name: &str,
-    term: &CodeTerm,
+    scheme: &Scheme,
+    term: &Code,
     prog: &Program,
+    budget: &mut Budget,
 ) -> Result<HDef, Diagnostic> {
-    let scheme = cx.env().globals.get(name).ok_or_else(|| {
-        Diagnostic::new(
-            "internal",
-            format!("`{name}` has no type in the current namespace"),
-        )
-    })?;
+    let blame = |f: Fault| fault_diagnostic(&f, "").at_path(&AstPath::root(name));
     let decl = DefDecl {
         name: format!("{name}%splice"),
         ann: Some(scheme.to_surface()),
-        body: to_expr(term, prog),
+        body: to_expr(term, prog, budget).map_err(blame)?,
     };
-    let checked = check_program(cx.env(), &[TopLevel::Def(decl)]).map_err(|ds| {
-        let message = ds
-            .first()
-            .map(|d| d.message.clone())
-            .unwrap_or_else(|| "the generated code does not type-check".into());
-        Diagnostic::new(phase.code("splice_ill_typed"), message)
-            .at_path(&AstPath::root(name))
-            .hint(format!("generated code: {}", source(term, prog)))
-    })?;
+    let checked = match check_program(cx.env(), &[TopLevel::Def(decl)]) {
+        Ok(c) => c,
+        Err(ds) => {
+            let message = ds
+                .first()
+                .map(|d| d.message.clone())
+                .unwrap_or_else(|| "the generated code does not type-check".into());
+            let src = source(term, prog, budget).map_err(blame)?;
+            return Err(Diagnostic::new(phase.code("splice_ill_typed"), message)
+                .at_path(&AstPath::root(name))
+                .hint(format!("generated code: {src}")));
+        }
+    };
     cx.convert(&checked.defs[0])
 }
 
@@ -462,6 +494,7 @@ fn lower_diagnostic(phase: Phase, e: LowerError) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code::CodeTerm;
     use alang_lower::lower;
     use alang_types::check_expr;
 
@@ -472,8 +505,10 @@ mod tests {
         let cx = cb.eval_context().unwrap();
         let checked = check_expr(cx.env(), &alang_syntax::parse_expr("x").unwrap()).unwrap();
         let prog = lower(&cb, &cx.convert(&checked).unwrap()).unwrap();
-        let term = CodeTerm::Lit(Lit::Str("no".into()));
-        let d = recheck(&cx, Phase::Eval, "x", &term, &prog).unwrap_err();
+        let term = Code::new(CodeTerm::Lit(Lit::Str("no".into()))).unwrap();
+        let scheme = cx.env().globals["x"].clone();
+        let mut budget = Budget::new(&Config::default());
+        let d = recheck(&cx, Phase::Eval, "x", &scheme, &term, &prog, &mut budget).unwrap_err();
         assert_eq!(d.code, "eval.splice_ill_typed");
         assert_eq!(d.path.as_deref(), Some("x"));
         assert!(

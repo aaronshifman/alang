@@ -88,3 +88,46 @@ fn constructors_patterns_and_lets() {
         "(quote (match (C 1 (N)) ((C v%%1 _) (let ((v%%2 v%%1) (v%%3 2)) (+ v%%2 v%%3))) ((N) v%1)))"
     );
 }
+
+fn err(c: &Codebase, e: &str) -> alang_syntax::Diagnostic {
+    eval(c, e, &Config::default()).unwrap_err().remove(0)
+}
+
+#[test]
+fn deep_code_is_refused_not_a_crash() {
+    // Runs on the normal test thread: every recursive consumer of code is bounded by its depth.
+    let c = cb("(def gen (fn (n) (if (eq n 0) (quote 0) (quote (+ 1 (splice (gen (- n 1))))))))");
+    assert_eq!(err(&c, "(show (gen 5000))").code, "eval.code_too_deep");
+    assert!(val(&c, "(gen 100)").starts_with("(quote (+ 1 (+ 1 "));
+}
+
+#[test]
+fn printing_shared_code_is_charged_to_the_budget() {
+    // Each level shares its subterm twice, so the printed code doubles in size per level.
+    let c =
+        cb("(def dbl (fn (n c) (if (eq n 0) c (dbl (- n 1) (quote (+ (splice c) (splice c)))))))");
+    let start = std::time::Instant::now();
+    let d = err(&c, "(eq (dbl 24 (quote 1)) (dbl 24 (quote 1)))");
+    assert!(
+        d.code == "eval.budget_exceeded" || d.code == "eval.timeout",
+        "{d:?}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn extruded_variables_print_as_free() {
+    // `x` escapes its binder through a Ref; next to a copy of that binder it is still free.
+    let c = cb("");
+    let v = val(
+        &c,
+        "(let ((r (ref (quote 0)))
+               (k (quote (fn (x) (splice (let ((u (ref-set! r (quote x)))) (quote x)))))))
+           (quote ((splice k) (splice (ref-get r)))))",
+    );
+    assert!(v.starts_with("(quote ((fn (v%1) v%1) v%free"), "{v}");
+}

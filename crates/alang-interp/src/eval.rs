@@ -30,12 +30,15 @@ pub fn eval(cb: &Codebase, src: &str, config: &Config) -> Result<Evaluated, Vec<
     let checked = check_expr(cx.env(), &e)?;
     let type_text = type_text(&checked.scheme.to_surface());
     let def = cx.convert(&checked).map_err(|d| vec![d])?;
-    let prog = prepare(cb, &cx, &def, Phase::Eval, config)?;
+    // One budget for everything: expanding splices, running the program and showing its value.
+    // Splice output comes first in `stdout`.
+    let mut budget = Budget::new(config);
     let mut io = CapturedIo::default();
-    let (r, mut heap) = run(&prog, &mut io, config);
+    let prog = prepare(cb, &cx, &def, Phase::Eval, config, &mut budget, &mut io)?;
+    let (r, mut heap) = run(&prog, &mut io, config, &mut budget);
     let outcome = match r {
         Ok(Outcome::Value(w)) => {
-            let s = show(&heap, &prog, w, &mut Budget::new(config))
+            let s = show(&heap, &prog, w, &mut budget)
                 .map_err(|f| vec![fault_diagnostic(&f, &io.stdout)])?;
             heap.dec(w)
                 .map_err(|f| vec![fault_diagnostic(&f, &io.stdout)])?;

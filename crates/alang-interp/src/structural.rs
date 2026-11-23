@@ -85,7 +85,7 @@ pub fn compare(
                         }
                         // Alpha-equivalent code prints identically.
                         (Some(Obj::Code(x)), Some(Obj::Code(y))) => {
-                            code::source(x, prog).cmp(&code::source(y, prog))
+                            code::source(x, prog, budget)?.cmp(&code::source(y, prog, budget)?)
                         }
                         _ => {
                             return Err(Fault::internal(
@@ -166,7 +166,7 @@ pub fn hash(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<i6
                     stack.push(*x);
                 }
                 Some(Obj::Code(t)) => {
-                    let s = code::source(t, prog);
+                    let s = code::source(t, prog, budget)?;
                     f.word(10);
                     f.word(s.len() as u64);
                     f.bytes(s.as_bytes());
@@ -248,7 +248,7 @@ pub fn show(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<St
                 Some(Obj::Closure { .. }) => out.push_str("<function>"),
                 Some(Obj::Code(t)) => {
                     out.push_str("(quote ");
-                    out.push_str(&code::source(t, prog));
+                    out.push_str(&code::source(t, prog, budget)?);
                     out.push(')');
                 }
                 None => return Err(Fault::internal("show reached a dangling pointer")),

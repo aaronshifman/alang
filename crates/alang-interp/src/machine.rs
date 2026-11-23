@@ -10,7 +10,7 @@ use alang_lower::{
 use alang_syntax::{INT_MAX, INT_MIN, Lit};
 
 use crate::budget::{Budget, Config, Fault};
-use crate::code::CodeTerm;
+use crate::code::{Code, CodeTerm};
 use crate::heap::{Heap, Obj};
 use crate::structural;
 use crate::value::{Decoded, Word};
@@ -70,8 +70,14 @@ pub enum Outcome {
     Exited(i64),
 }
 
-/// Runs `prog`'s entry. Returns the outcome (or fault) and the heap its values live in.
-pub fn run(prog: &Program, io: &mut dyn Io, config: &Config) -> (Result<Outcome, Fault>, Heap) {
+/// Runs `prog`'s entry, drawing steps and time from `budget` (which may be shared with other
+/// runs). Returns the outcome (or fault) and the heap its values live in.
+pub fn run(
+    prog: &Program,
+    io: &mut dyn Io,
+    config: &Config,
+    budget: &mut Budget,
+) -> (Result<Outcome, Fault>, Heap) {
     let mut m = Machine {
         prog,
         heap: if config.no_reuse {
@@ -81,7 +87,7 @@ pub fn run(prog: &Program, io: &mut dyn Io, config: &Config) -> (Result<Outcome,
         },
         globals: vec![GState::Uninit; prog.globals.len()],
         frames: Vec::new(),
-        budget: Budget::new(config),
+        budget,
         max_alloc: config.max_alloc,
         max_depth: config.max_depth,
         io,
@@ -121,12 +127,12 @@ enum PrimResult {
     Exit(i64),
 }
 
-struct Machine<'p, 'io> {
+struct Machine<'p, 'io, 'b> {
     prog: &'p Program,
     heap: Heap,
     globals: Vec<GState>,
     frames: Vec<Frame>,
-    budget: Budget,
+    budget: &'b mut Budget,
     max_alloc: usize,
     max_depth: usize,
     io: &'io mut dyn Io,
@@ -150,7 +156,7 @@ fn index(len: usize, i: i64) -> Result<usize, Fault> {
     })
 }
 
-impl<'p> Machine<'p, '_> {
+impl<'p> Machine<'p, '_, '_> {
     fn run(&mut self) -> Result<Outcome, Fault> {
         if let Err(mut f) = self.push(self.prog.entry, &[], Ret::Root) {
             self.locate(&mut f);
@@ -518,17 +524,17 @@ impl<'p> Machine<'p, '_> {
                 CodeTerm::PCtor(*k, self.codes(a)?)
             }
         };
-        Ok(self.heap.alloc(Obj::Code(Rc::new(t))))
+        Ok(self.heap.alloc(Obj::Code(Rc::new(Code::new(t)?))))
     }
 
-    fn code_of(&self, w: Word) -> Result<Rc<CodeTerm>, Fault> {
+    fn code_of(&self, w: Word) -> Result<Rc<Code>, Fault> {
         match self.heap.get(w) {
             Some(Obj::Code(t)) => Ok(t.clone()),
             _ => Err(Fault::internal("expected a Code value")),
         }
     }
 
-    fn codes(&self, ws: &[Word]) -> Result<Vec<Rc<CodeTerm>>, Fault> {
+    fn codes(&self, ws: &[Word]) -> Result<Vec<Rc<Code>>, Fault> {
         ws.iter().map(|w| self.code_of(*w)).collect()
     }
 
@@ -672,23 +678,18 @@ impl<'p> Machine<'p, '_> {
                 self.prog,
                 a[0],
                 a[1],
-                &mut self.budget,
+                self.budget,
             )?),
             Compare => Word::int(
-                match structural::compare(&self.heap, self.prog, a[0], a[1], &mut self.budget)? {
+                match structural::compare(&self.heap, self.prog, a[0], a[1], self.budget)? {
                     std::cmp::Ordering::Less => -1,
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
                 },
             ),
-            Hash => Word::int(structural::hash(
-                &self.heap,
-                self.prog,
-                a[0],
-                &mut self.budget,
-            )?),
+            Hash => Word::int(structural::hash(&self.heap, self.prog, a[0], self.budget)?),
             Show => {
-                let s = structural::show(&self.heap, self.prog, a[0], &mut self.budget)?;
+                let s = structural::show(&self.heap, self.prog, a[0], self.budget)?;
                 self.string(s)
             }
             StringAppend => {

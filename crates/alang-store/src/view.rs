@@ -178,29 +178,37 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     }
     for (n, m) in &cur_terms {
         let def = &term_groups[&m.hash][m.idx as usize];
-        let vars = def
-            .scheme
-            .first_order
-            .iter()
-            .enumerate()
-            .map(|(i, fo)| SchemeVar {
-                name: letter_name(i),
-                first_order: *fo,
-            })
-            .collect();
-        env.globals.insert(
-            n.clone(),
-            Scheme {
-                vars,
-                ty: to_ty(&def.scheme.ty, m.hash, &data_names)?,
-            },
-        );
+        env.globals
+            .insert(n.clone(), def_scheme(def, m.hash, &data_names)?);
     }
     Ok(View {
         env,
         data: data_names.iter().map(|(m, n)| (n.clone(), *m)).collect(),
         terms: cur_terms.into_iter().collect(),
         data_names,
+    })
+}
+
+/// The scheme of `def` (a member of term group `group`), with type variables named `a`, `b`, …
+/// and data types named as in the view. Fails if it mentions a data type outside the view.
+pub(crate) fn def_scheme(
+    def: &HDef,
+    group: Hash,
+    names: &HashMap<MemberRef, String>,
+) -> DbResult<Scheme> {
+    let vars = def
+        .scheme
+        .first_order
+        .iter()
+        .enumerate()
+        .map(|(i, fo)| SchemeVar {
+            name: letter_name(i),
+            first_order: *fo,
+        })
+        .collect();
+    Ok(Scheme {
+        vars,
+        ty: to_ty(&def.scheme.ty, group, names)?,
     })
 }
 

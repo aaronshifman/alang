@@ -7,3 +7,4 @@ edition.workspace = true
 alang-syntax = { path = "../alang-syntax" }
 alang-types = { path = "../alang-types" }
 blake3 = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }

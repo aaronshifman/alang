@@ -1,0 +1,473 @@
+//! The SQLite schema and low-level row access. Every function takes a `&Connection`; a
+//! `Transaction` dereferences to one.
+
+use alang_syntax::Diagnostic;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::hash::Hash;
+
+pub(crate) type DbResult<T> = Result<T, Diagnostic>;
+
+pub(crate) fn internal(e: impl std::fmt::Display) -> Diagnostic {
+    Diagnostic::new("internal", format!("codebase error: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    Data,
+    Term,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Data => "data",
+            Kind::Term => "term",
+        }
+    }
+
+    fn parse(s: &str) -> DbResult<Kind> {
+        match s {
+            "data" => Ok(Kind::Data),
+            "term" => Ok(Kind::Term),
+            _ => Err(internal(format!("unknown kind `{s}`"))),
+        }
+    }
+}
+
+/// A member of a stored group: the `idx`-th data type or definition of group `hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MemberRef {
+    pub hash: Hash,
+    pub idx: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MemberRow {
+    pub kind: Kind,
+    /// The name it was defined under (for `Name#hash` display once unnamed).
+    pub display_name: String,
+    /// Canonical source of its defining form; re-checked on updates.
+    pub source: String,
+    /// For data types: whether the type is first-order.
+    pub first_order: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub kind: Kind,
+    pub name: String,
+    pub old: Option<MemberRef>,
+    pub new: Option<MemberRef>,
+    pub cause: String,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS groups (hash BLOB PRIMARY KEY, kind TEXT NOT NULL, bytes BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS members (
+  hash BLOB NOT NULL, idx INTEGER NOT NULL, kind TEXT NOT NULL, display_name TEXT NOT NULL,
+  source TEXT NOT NULL, first_order INTEGER NOT NULL, PRIMARY KEY (hash, idx));
+CREATE TABLE IF NOT EXISTS names (
+  kind TEXT NOT NULL, name TEXT NOT NULL, hash BLOB NOT NULL, idx INTEGER NOT NULL, PRIMARY KEY (kind, name));
+CREATE TABLE IF NOT EXISTS name_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL,
+  old_hash BLOB, old_idx INTEGER, new_hash BLOB, new_idx INTEGER, cause TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deps (
+  from_hash BLOB NOT NULL, from_idx INTEGER NOT NULL, to_hash BLOB NOT NULL, to_idx INTEGER NOT NULL,
+  PRIMARY KEY (from_hash, from_idx, to_hash, to_idx));
+CREATE TABLE IF NOT EXISTS todo (kind TEXT NOT NULL, name TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (kind, name));
+";
+
+pub(crate) fn init(conn: &Connection) -> DbResult<()> {
+    conn.execute_batch(SCHEMA).map_err(internal)
+}
+
+fn hash_of(bytes: Vec<u8>) -> DbResult<Hash> {
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| internal("a hash column is not 32 bytes"))?;
+    Ok(Hash(arr))
+}
+
+fn opt_ref(h: Option<Vec<u8>>, i: Option<u32>) -> DbResult<Option<MemberRef>> {
+    match (h, i) {
+        (Some(h), Some(i)) => Ok(Some(MemberRef {
+            hash: hash_of(h)?,
+            idx: i,
+        })),
+        _ => Ok(None),
+    }
+}
+
+fn refs(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> DbResult<Vec<MemberRef>> {
+    let mut stmt = conn.prepare(sql).map_err(internal)?;
+    let rows = stmt
+        .query_map(p, |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?)))
+        .map_err(internal)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (h, i) = row.map_err(internal)?;
+        out.push(MemberRef {
+            hash: hash_of(h)?,
+            idx: i,
+        });
+    }
+    Ok(out)
+}
+
+fn named(
+    conn: &Connection,
+    sql: &str,
+    p: impl rusqlite::Params,
+) -> DbResult<Vec<(String, MemberRef)>> {
+    let mut stmt = conn.prepare(sql).map_err(internal)?;
+    let rows = stmt
+        .query_map(p, |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        })
+        .map_err(internal)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (n, h, i) = row.map_err(internal)?;
+        out.push((
+            n,
+            MemberRef {
+                hash: hash_of(h)?,
+                idx: i,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+pub(crate) fn get_name(conn: &Connection, kind: Kind, name: &str) -> DbResult<Option<MemberRef>> {
+    let row = conn
+        .query_row(
+            "SELECT hash, idx FROM names WHERE kind = ?1 AND name = ?2",
+            params![kind.as_str(), name],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    row.map(|(h, i)| {
+        Ok(MemberRef {
+            hash: hash_of(h)?,
+            idx: i,
+        })
+    })
+    .transpose()
+}
+
+/// Points `name` at `target` (or removes it), logging the change.
+pub(crate) fn set_name(
+    conn: &Connection,
+    kind: Kind,
+    name: &str,
+    target: Option<MemberRef>,
+    cause: &str,
+) -> DbResult<()> {
+    let old = get_name(conn, kind, name)?;
+    match target {
+        Some(t) => conn.execute(
+            "INSERT INTO names (kind, name, hash, idx) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, name) DO UPDATE SET hash = excluded.hash, idx = excluded.idx",
+            params![kind.as_str(), name, &t.hash.0[..], t.idx],
+        ),
+        None => conn.execute(
+            "DELETE FROM names WHERE kind = ?1 AND name = ?2",
+            params![kind.as_str(), name],
+        ),
+    }
+    .map_err(internal)?;
+    conn.execute(
+        "INSERT INTO name_log (kind, name, old_hash, old_idx, new_hash, new_idx, cause) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            kind.as_str(),
+            name,
+            old.map(|m| m.hash.0.to_vec()),
+            old.map(|m| m.idx),
+            target.map(|m| m.hash.0.to_vec()),
+            target.map(|m| m.idx),
+            cause
+        ],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub(crate) fn names(conn: &Connection, kind: Kind) -> DbResult<Vec<(String, MemberRef)>> {
+    named(
+        conn,
+        "SELECT name, hash, idx FROM names WHERE kind = ?1 ORDER BY name",
+        params![kind.as_str()],
+    )
+}
+
+/// Current names of `kind` that point into group `hash`.
+pub(crate) fn names_pointing_to(
+    conn: &Connection,
+    kind: Kind,
+    hash: &Hash,
+) -> DbResult<Vec<(String, MemberRef)>> {
+    named(
+        conn,
+        "SELECT name, hash, idx FROM names WHERE kind = ?1 AND hash = ?2 ORDER BY name",
+        params![kind.as_str(), &hash.0[..]],
+    )
+}
+
+pub(crate) fn insert_group(
+    conn: &Connection,
+    kind: Kind,
+    hash: &Hash,
+    bytes: &[u8],
+) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO groups (hash, kind, bytes) VALUES (?1, ?2, ?3)",
+        params![&hash.0[..], kind.as_str(), bytes],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub(crate) fn group(conn: &Connection, hash: &Hash) -> DbResult<Option<(Kind, Vec<u8>)>> {
+    let row = conn
+        .query_row(
+            "SELECT kind, bytes FROM groups WHERE hash = ?1",
+            params![&hash.0[..]],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    row.map(|(k, b)| Ok((Kind::parse(&k)?, b))).transpose()
+}
+
+pub(crate) fn insert_member(conn: &Connection, m: MemberRef, row: &MemberRow) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO members (hash, idx, kind, display_name, source, first_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![&m.hash.0[..], m.idx, row.kind.as_str(), row.display_name, row.source, row.first_order],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub(crate) fn member(conn: &Connection, m: MemberRef) -> DbResult<Option<MemberRow>> {
+    let row = conn
+        .query_row(
+            "SELECT kind, display_name, source, first_order FROM members WHERE hash = ?1 AND idx = ?2",
+            params![&m.hash.0[..], m.idx],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    row.map(|(k, display_name, source, first_order)| {
+        Ok(MemberRow {
+            kind: Kind::parse(&k)?,
+            display_name,
+            source,
+            first_order,
+        })
+    })
+    .transpose()
+}
+
+pub(crate) fn set_source(conn: &Connection, m: MemberRef, source: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE members SET source = ?3 WHERE hash = ?1 AND idx = ?2",
+        params![&m.hash.0[..], m.idx, source],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub(crate) fn insert_dep(conn: &Connection, from: MemberRef, to: MemberRef) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO deps (from_hash, from_idx, to_hash, to_idx) VALUES (?1, ?2, ?3, ?4)",
+        params![&from.hash.0[..], from.idx, &to.hash.0[..], to.idx],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub(crate) fn dependents(conn: &Connection, to: MemberRef) -> DbResult<Vec<MemberRef>> {
+    refs(
+        conn,
+        "SELECT from_hash, from_idx FROM deps WHERE to_hash = ?1 AND to_idx = ?2 ORDER BY from_hash, from_idx",
+        params![&to.hash.0[..], to.idx],
+    )
+}
+
+pub(crate) fn dependencies(conn: &Connection, from: MemberRef) -> DbResult<Vec<MemberRef>> {
+    refs(
+        conn,
+        "SELECT to_hash, to_idx FROM deps WHERE from_hash = ?1 AND from_idx = ?2 ORDER BY to_hash, to_idx",
+        params![&from.hash.0[..], from.idx],
+    )
+}
+
+pub(crate) fn set_todo(conn: &Connection, kind: Kind, name: &str, reason: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO todo (kind, name, reason) VALUES (?1, ?2, ?3)
+         ON CONFLICT(kind, name) DO UPDATE SET reason = excluded.reason",
+        params![kind.as_str(), name, reason],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub(crate) fn clear_todo(conn: &Connection, kind: Kind, name: &str) -> DbResult<()> {
+    conn.execute(
+        "DELETE FROM todo WHERE kind = ?1 AND name = ?2",
+        params![kind.as_str(), name],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub(crate) fn rename_todo(conn: &Connection, kind: Kind, old: &str, new: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE todo SET name = ?3 WHERE kind = ?1 AND name = ?2",
+        params![kind.as_str(), old, new],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub(crate) fn todos(conn: &Connection) -> DbResult<Vec<(Kind, String, String)>> {
+    let mut stmt = conn
+        .prepare("SELECT kind, name, reason FROM todo ORDER BY kind, name")
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(internal)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (k, n, r) = row.map_err(internal)?;
+        out.push((Kind::parse(&k)?, n, r));
+    }
+    Ok(out)
+}
+
+pub(crate) fn log(conn: &Connection, name: &str) -> DbResult<Vec<LogEntry>> {
+    let mut stmt = conn
+        .prepare("SELECT kind, name, old_hash, old_idx, new_hash, new_idx, cause FROM name_log WHERE name = ?1 ORDER BY seq")
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![name], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, Option<u32>>(3)?,
+                r.get::<_, Option<Vec<u8>>>(4)?,
+                r.get::<_, Option<u32>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(internal)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (k, name, oh, oi, nh, ni, cause) = row.map_err(internal)?;
+        out.push(LogEntry {
+            kind: Kind::parse(&k)?,
+            name,
+            old: opt_ref(oh, oi)?,
+            new: opt_ref(nh, ni)?,
+            cause,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        c
+    }
+
+    fn m(b: u8, idx: u32) -> MemberRef {
+        MemberRef {
+            hash: Hash([b; 32]),
+            idx,
+        }
+    }
+
+    #[test]
+    fn names_are_set_moved_deleted_and_logged() {
+        let c = conn();
+        assert_eq!(get_name(&c, Kind::Term, "f").unwrap(), None);
+        set_name(&c, Kind::Term, "f", Some(m(1, 0)), "define").unwrap();
+        set_name(&c, Kind::Term, "f", Some(m(2, 1)), "update").unwrap();
+        assert_eq!(get_name(&c, Kind::Term, "f").unwrap(), Some(m(2, 1)));
+        assert_eq!(
+            get_name(&c, Kind::Data, "f").unwrap(),
+            None,
+            "namespaces are separate"
+        );
+        set_name(&c, Kind::Term, "f", None, "rename").unwrap();
+        assert_eq!(get_name(&c, Kind::Term, "f").unwrap(), None);
+        let log = log(&c, "f").unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(
+            (log[1].old, log[1].new, log[1].cause.as_str()),
+            (Some(m(1, 0)), Some(m(2, 1)), "update")
+        );
+        assert_eq!((log[2].old, log[2].new), (Some(m(2, 1)), None));
+    }
+
+    #[test]
+    fn members_groups_deps_and_todos() {
+        let c = conn();
+        insert_group(&c, Kind::Term, &Hash([1; 32]), b"bytes").unwrap();
+        assert_eq!(
+            group(&c, &Hash([1; 32])).unwrap(),
+            Some((Kind::Term, b"bytes".to_vec()))
+        );
+        let row = MemberRow {
+            kind: Kind::Term,
+            display_name: "f".into(),
+            source: "(def f 1)".into(),
+            first_order: false,
+        };
+        insert_member(&c, m(1, 0), &row).unwrap();
+        assert_eq!(member(&c, m(1, 0)).unwrap(), Some(row));
+        set_source(&c, m(1, 0), "(def g 1)").unwrap();
+        assert_eq!(member(&c, m(1, 0)).unwrap().unwrap().source, "(def g 1)");
+        insert_dep(&c, m(1, 0), m(2, 0)).unwrap();
+        insert_dep(&c, m(1, 0), m(2, 0)).unwrap();
+        assert_eq!(dependencies(&c, m(1, 0)).unwrap(), vec![m(2, 0)]);
+        assert_eq!(dependents(&c, m(2, 0)).unwrap(), vec![m(1, 0)]);
+        set_todo(&c, Kind::Term, "f", "broken").unwrap();
+        rename_todo(&c, Kind::Term, "f", "g").unwrap();
+        assert_eq!(
+            todos(&c).unwrap(),
+            vec![(Kind::Term, "g".to_string(), "broken".to_string())]
+        );
+        clear_todo(&c, Kind::Term, "g").unwrap();
+        assert!(todos(&c).unwrap().is_empty());
+        set_name(&c, Kind::Term, "a", Some(m(1, 0)), "define").unwrap();
+        set_name(&c, Kind::Term, "b", Some(m(1, 1)), "define").unwrap();
+        set_name(&c, Kind::Term, "z", Some(m(3, 0)), "define").unwrap();
+        let in_group: Vec<String> = names_pointing_to(&c, Kind::Term, &Hash([1; 32]))
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(in_group, ["a", "b"]);
+        assert_eq!(names(&c, Kind::Term).unwrap().len(), 3);
+    }
+}

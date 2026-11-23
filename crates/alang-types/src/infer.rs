@@ -496,6 +496,21 @@ impl<'e> Checker<'e> {
         result: &Ty,
         path: &AstPath,
     ) -> Result<CoreArm, Diagnostic> {
+        let mark = self.tvs.local_mark();
+        self.level += 1;
+        let r = self.arm_inner(arm, scrut_ty, result, path);
+        self.level -= 1;
+        self.tvs.restore_local(mark);
+        r
+    }
+
+    fn arm_inner(
+        &mut self,
+        arm: &Arm,
+        scrut_ty: &Ty,
+        result: &Ty,
+        path: &AstPath,
+    ) -> Result<CoreArm, Diagnostic> {
         let mut bound = Vec::new();
         let pat = self.pattern(&arm.pat, scrut_ty, &path.pat(), &mut bound)?;
         let body = self.synth(&arm.rhs, Some(result), &path.rhs())?.0;
@@ -539,15 +554,32 @@ impl<'e> Checker<'e> {
                 if info.fields.len() != fields.len() {
                     return Err(ctor_arity(name, info.fields.len(), fields.len(), path));
                 }
-                let (_, inst) = self.tvs.instantiate(&info.scheme, self.level);
-                self.unify_at(
-                    expected,
-                    &Ty::Con(
-                        info.type_name.clone(),
-                        info.result.iter().map(|r| subst_gen(r, &inst)).collect(),
-                    ),
-                    path,
-                )?;
+                let level = self.level;
+                let existential = info.existentials();
+                let inst: Vec<Ty> = info
+                    .scheme
+                    .vars
+                    .iter()
+                    .zip(&existential)
+                    .map(|(v, ex)| {
+                        if *ex {
+                            self.tvs.fresh_skolem_at(&v.name, level)
+                        } else {
+                            self.tvs.fresh_with(level, v.first_order)
+                        }
+                    })
+                    .collect();
+                let result_ty = Ty::Con(
+                    info.type_name.clone(),
+                    info.result.iter().map(|r| subst_gen(r, &inst)).collect(),
+                );
+                if info.refines() {
+                    self.tvs
+                        .unify_refining(self.env, expected, &result_ty, level)
+                        .map_err(|e| unify_error(&self.tvs, expected, &result_ty, e, path))?;
+                } else {
+                    self.unify_at(expected, &result_ty, path)?;
+                }
                 let mut out = Vec::new();
                 for (i, (fp, ft)) in fields.iter().zip(&info.fields).enumerate() {
                     out.push(self.pattern(fp, &subst_gen(ft, &inst), &path.field(i), bound)?);

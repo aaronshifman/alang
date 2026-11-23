@@ -795,12 +795,12 @@ impl Codebase {
 
     /// The data types of a stored group, verified against its hash.
     pub fn data_group(&self, hash: &Hash) -> Result<Vec<HData>, Diagnostic> {
-        Ok(load_data_group(&self.conn, *hash)?)
+        load_data_group(&self.conn, *hash)
     }
 
     /// The definitions of a stored group, verified against its hash.
     pub fn term_group(&self, hash: &Hash) -> Result<Vec<HDef>, Diagnostic> {
-        Ok(load_term_group(&self.conn, *hash)?)
+        load_term_group(&self.conn, *hash)
     }
 
     /// A definition member's current name, or `Name#hash` when it has none.
@@ -812,7 +812,7 @@ impl Codebase {
         {
             return Ok(n);
         }
-        Ok(unnamed(&self.conn, m)?)
+        unnamed(&self.conn, m)
     }
 
     /// The environment and resolver for evaluating expressions, from one load of the namespace.

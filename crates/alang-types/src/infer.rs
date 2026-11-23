@@ -601,6 +601,10 @@ impl<'e> Checker<'e> {
                     return Err(ctor_arity(name, info.fields.len(), fields.len(), path));
                 }
                 let level = self.level;
+                // A refining constructor binds all its variables rigidly: under an equation such
+                // as `t := List a`, the arm must not be able to choose `a`. Unifying with a
+                // concrete scrutinee binds these skolems as local equations instead.
+                let refines = info.refines();
                 let existential = info.existentials();
                 let inst: Vec<Ty> = info
                     .scheme
@@ -608,7 +612,7 @@ impl<'e> Checker<'e> {
                     .iter()
                     .zip(&existential)
                     .map(|(v, ex)| {
-                        if *ex {
+                        if refines || *ex {
                             self.tvs.fresh_skolem_at(&v.name, level)
                         } else {
                             self.tvs.fresh_with(level, v.first_order)
@@ -619,7 +623,7 @@ impl<'e> Checker<'e> {
                     info.type_name.clone(),
                     info.result.iter().map(|r| subst_gen(r, &inst)).collect(),
                 );
-                if info.refines() {
+                if refines {
                     self.tvs
                         .unify_refining(self.env, expected, &result_ty, level)
                         .map_err(|e| unify_error(&self.tvs, expected, &result_ty, e, path))?;

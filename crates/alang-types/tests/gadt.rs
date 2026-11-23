@@ -203,3 +203,86 @@ fn existential_columns_are_never_complete() {
         Ok(pairs(&[("k", "(-> Showable Int)")]))
     );
 }
+
+const LIST: &str = "(data (List a) (Nil) (Cons a (List a)))\n";
+
+const PAIR_EXPR: &str = "(data (Pr a b) (P a b))\n\
+                         (data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))) \
+                         (Add : (-> (Expr Int) (Expr Int) (Expr Int))) \
+                         (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a)))) \
+                         (Pair : (forall (a b) (-> (Expr a) (Expr b) (Expr (Pr a b))))))\n";
+
+fn pair_eval(pair_arm: &str) -> String {
+    format!(
+        "{PAIR_EXPR}(def eval : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((BoolE b) b) \
+         ((Add x y) (+ (eval x) (eval y))) ((If c a b) (if (eval c) (eval a) (eval b))) {pair_arm})))"
+    )
+}
+
+#[test]
+fn refining_constructor_variables_are_rigid_in_the_arm() {
+    // Under `t := List a`, the arm cannot choose `a := Int`.
+    assert_eq!(
+        run(&format!(
+            "{LIST}(data (E t) (ListE : (forall (a) (E (List a)))))\n\
+             (def f : (forall (t) (-> (E t) t)) (fn (e) (match e ((ListE) (Cons 1 (Nil))))))"
+        )),
+        Err(pairs(&[("type.mismatch", "f/body/fn-body/arm[0]/rhs")]))
+    );
+}
+
+#[test]
+fn refining_constructor_fields_are_rigid_in_the_arm() {
+    // Under `t := Box x`, the field `v : x` is not an Int.
+    assert_eq!(
+        run(
+            "(data (Box a) (B a))\n(data (G t) (MkG : (forall (x) (-> x (G (Box x))))))\n\
+             (def f : (forall (t) (-> (G t) Int)) (fn (g) (match g ((MkG v) (+ v 1)))))"
+        ),
+        Err(pairs(&[(
+            "type.mismatch",
+            "f/body/fn-body/arm[0]/rhs/arg[0]"
+        )]))
+    );
+}
+
+#[test]
+fn refined_pair_components_are_rigid_in_the_arm() {
+    assert_eq!(
+        run(&pair_eval("((Pair a b) (P (+ (eval a) 1) (eval b)))")),
+        Err(pairs(&[(
+            "type.mismatch",
+            "eval/body/fn-body/arm[4]/rhs/arg[0]/arg[0]"
+        )]))
+    );
+}
+
+#[test]
+fn refining_constructor_variables_take_equations_from_concrete_scrutinees() {
+    assert_eq!(
+        run(&format!(
+            "{LIST}(data (E t) (ListE : (forall (a) (E (List a)))))\n\
+             (def f : (-> (E (List Int)) (List Int)) (fn (e) (match e ((ListE) (Cons 1 (Nil))))))"
+        )),
+        Ok(pairs(&[("f", "(-> (E (List Int)) (List Int))")]))
+    );
+}
+
+#[test]
+fn the_pair_evaluator_checks() {
+    assert_eq!(
+        run(&pair_eval("((Pair a b) (P (eval a) (eval b)))")),
+        Ok(pairs(&[("eval", "(forall (t) (-> (Expr t) t))")]))
+    );
+}
+
+#[test]
+fn nested_matches_on_refined_components_check() {
+    assert_eq!(
+        run(&format!(
+            "{PAIR_EXPR}(def g : (forall (t) (-> (Expr t) Int)) (fn (e) (match e \
+             ((Pair x y) (match x ((Lit n) n) (_ 0))) (_ 0))))"
+        )),
+        Ok(pairs(&[("g", "(forall (t) (-> (Expr t) Int))")]))
+    );
+}

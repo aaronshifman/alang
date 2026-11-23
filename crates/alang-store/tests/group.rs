@@ -4,6 +4,7 @@ use alang_store::*;
 fn member(name: &str, refers: u32) -> HData {
     HData {
         params: 0,
+        tag: None,
         ctors: vec![HCtor {
             name: name.into(),
             vars: 0,

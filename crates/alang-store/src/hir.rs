@@ -51,6 +51,9 @@ pub struct HCtor {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HData {
     pub params: u32,
+    /// The type's name, recorded only when it has no constructors; otherwise nothing
+    /// distinguishes empty types.
+    pub tag: Option<String>,
     pub ctors: Vec<HCtor>,
 }
 

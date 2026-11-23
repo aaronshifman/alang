@@ -256,6 +256,13 @@ impl Enc {
 
     pub fn data(&mut self, d: &HData) {
         self.u32(d.params);
+        match &d.tag {
+            None => self.u8(0),
+            Some(t) => {
+                self.u8(1);
+                self.str(t);
+            }
+        }
         self.len(d.ctors.len());
         for c in &d.ctors {
             self.str(&c.name);

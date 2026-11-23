@@ -54,6 +54,7 @@ fn floats_are_encoded_by_bits() {
 fn placeholder_mode_hides_local_indices() {
     let refer = |i: u32| HData {
         params: 0,
+        tag: None,
         ctors: vec![HCtor {
             name: "C".into(),
             vars: 0,
@@ -71,6 +72,7 @@ fn placeholder_mode_hides_local_indices() {
 fn sample_data() -> HData {
     HData {
         params: 1,
+        tag: None,
         ctors: vec![
             HCtor {
                 name: "Nil".into(),

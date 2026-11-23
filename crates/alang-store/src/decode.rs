@@ -176,6 +176,11 @@ impl<'a> Dec<'a> {
     fn data(&mut self) -> R<HData> {
         Ok(HData {
             params: self.u32()?,
+            tag: match self.u8()? {
+                0 => None,
+                1 => Some(self.str()?),
+                t => return Err(bad_tag("data tag", t)),
+            },
             ctors: self.many(|d| {
                 Ok(HCtor {
                     name: d.str()?,

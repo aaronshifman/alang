@@ -85,6 +85,7 @@ impl Ctx<'_> {
             .collect::<R<Vec<_>>>()?;
         Ok(HData {
             params: d.params.len() as u32,
+            tag: d.ctors.is_empty().then(|| d.name.clone()),
             ctors,
         })
     }

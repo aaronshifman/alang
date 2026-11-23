@@ -188,3 +188,20 @@ fn mutually_recursive_data_types_form_one_group() {
     let c = hash("(data Forest (FNil) (FCons Tree Forest))\n(data Tree (Node Int Forest))");
     assert_eq!(data(&b, "Tree"), data(&c, "Tree"));
 }
+
+#[test]
+fn constructor_less_data_types_are_distinguished_by_name() {
+    assert_ne!(
+        data(&hash("(data Meters)"), "Meters"),
+        data(&hash("(data Feet)"), "Feet")
+    );
+    assert_ne!(
+        data(&hash("(data (P a))"), "P"),
+        data(&hash("(data (Q a))"), "Q")
+    );
+    // Types with constructors still ignore their name.
+    assert_eq!(
+        data(&hash("(data (A a) (MkA a))"), "A"),
+        data(&hash("(data (B a) (MkA a))"), "B")
+    );
+}

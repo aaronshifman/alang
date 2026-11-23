@@ -3,10 +3,11 @@
 
 use std::cmp::Ordering;
 
-use alang_lower::CtorInfo;
+use alang_lower::Program;
 use alang_syntax::Sexpr;
 
 use crate::budget::{Budget, Fault};
+use crate::code;
 use crate::heap::{Heap, Obj};
 use crate::value::{Decoded, Word};
 
@@ -22,12 +23,18 @@ fn ctor_parts(h: &Heap, w: Word) -> Option<(u32, &[Word])> {
     }
 }
 
-pub fn eq(h: &Heap, a: Word, b: Word, budget: &mut Budget) -> Result<bool, Fault> {
+pub fn eq(h: &Heap, prog: &Program, a: Word, b: Word, budget: &mut Budget) -> Result<bool, Fault> {
     // total_cmp is Equal exactly when the bits are equal, so this is `eq` by `to_bits` on floats.
-    Ok(compare(h, a, b, budget)? == Ordering::Equal)
+    Ok(compare(h, prog, a, b, budget)? == Ordering::Equal)
 }
 
-pub fn compare(h: &Heap, a: Word, b: Word, budget: &mut Budget) -> Result<Ordering, Fault> {
+pub fn compare(
+    h: &Heap,
+    prog: &Program,
+    a: Word,
+    b: Word,
+    budget: &mut Budget,
+) -> Result<Ordering, Fault> {
     enum Item {
         Pair(Word, Word),
         /// Arrays whose elements compared equal: the shorter is less.
@@ -76,6 +83,10 @@ pub fn compare(h: &Heap, a: Word, b: Word, budget: &mut Budget) -> Result<Orderi
                             stack.push(Item::Pair(*x, *y));
                             Ordering::Equal
                         }
+                        // Alpha-equivalent code prints identically.
+                        (Some(Obj::Code(x)), Some(Obj::Code(y))) => {
+                            code::source(x, prog).cmp(&code::source(y, prog))
+                        }
                         _ => {
                             return Err(Fault::internal(
                                 "compare reached values it cannot compare",
@@ -93,7 +104,7 @@ pub fn compare(h: &Heap, a: Word, b: Word, budget: &mut Budget) -> Result<Orderi
 }
 
 /// FNV-1a over a tagged pre-order walk, truncated to 63 bits.
-pub fn hash(h: &Heap, w: Word, budget: &mut Budget) -> Result<i64, Fault> {
+pub fn hash(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<i64, Fault> {
     struct Fnv(u64);
     impl Fnv {
         fn bytes(&mut self, bs: &[u8]) {
@@ -154,6 +165,12 @@ pub fn hash(h: &Heap, w: Word, budget: &mut Budget) -> Result<i64, Fault> {
                     f.word(9);
                     stack.push(*x);
                 }
+                Some(Obj::Code(t)) => {
+                    let s = code::source(t, prog);
+                    f.word(10);
+                    f.word(s.len() as u64);
+                    f.bytes(s.as_bytes());
+                }
                 _ => return Err(Fault::internal("hash reached a value it cannot hash")),
             },
         }
@@ -172,7 +189,7 @@ fn float_text(x: f64) -> String {
 }
 
 /// Canonical alang syntax for a value; closures print as `<function>`.
-pub fn show(h: &Heap, ctors: &[CtorInfo], w: Word, budget: &mut Budget) -> Result<String, Fault> {
+pub fn show(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<String, Fault> {
     enum Item {
         Val(Word),
         Text(&'static str),
@@ -186,7 +203,7 @@ pub fn show(h: &Heap, ctors: &[CtorInfo], w: Word, budget: &mut Budget) -> Resul
         }
     }
     let name = |id: u32| -> Result<&str, Fault> {
-        ctors
+        prog.ctors
             .get(id as usize)
             .map(|c| c.name.as_str())
             .ok_or_else(|| Fault::internal(format!("unknown constructor {id}")))
@@ -229,6 +246,11 @@ pub fn show(h: &Heap, ctors: &[CtorInfo], w: Word, budget: &mut Budget) -> Resul
                     open(&mut stack, &[*x], ")");
                 }
                 Some(Obj::Closure { .. }) => out.push_str("<function>"),
+                Some(Obj::Code(t)) => {
+                    out.push_str("(quote ");
+                    out.push_str(&code::source(t, prog));
+                    out.push(')');
+                }
                 None => return Err(Fault::internal("show reached a dangling pointer")),
             },
         }
@@ -244,9 +266,9 @@ mod tests {
     use alang_store::Hash;
     use std::cmp::Ordering;
 
-    fn ctors() -> Vec<CtorInfo> {
+    fn prog() -> Program {
         let ty = (Hash([0; 32]), 0);
-        vec![
+        let ctors = vec![
             CtorInfo {
                 ty,
                 name: "Nil".into(),
@@ -257,7 +279,14 @@ mod tests {
                 name: "Cons".into(),
                 arity: 2,
             },
-        ]
+        ];
+        Program {
+            ctors,
+            funs: vec![],
+            globals: vec![],
+            code_refs: vec![],
+            entry: 0,
+        }
     }
 
     fn list(h: &mut Heap, xs: &[i64]) -> Word {
@@ -280,7 +309,7 @@ mod tests {
         let mut h = Heap::new();
         let l = list(&mut h, &[1, -2]);
         assert_eq!(
-            show(&h, &ctors(), l, &mut budget()).unwrap(),
+            show(&h, &prog(), l, &mut budget()).unwrap(),
             "(Cons 1 (Cons -2 (Nil)))"
         );
         let s = h.alloc(Obj::Str("a\"b\n".into()));
@@ -293,20 +322,20 @@ mod tests {
             Word::UNIT,
         ]));
         assert_eq!(
-            show(&h, &ctors(), a, &mut budget()).unwrap(),
+            show(&h, &prog(), a, &mut budget()).unwrap(),
             r#"(array "a\"b\n" 2.0 #\space false unit)"#
         );
         let r = h.alloc(Obj::Ref(Word::int(5)));
-        assert_eq!(show(&h, &ctors(), r, &mut budget()).unwrap(), "(ref 5)");
+        assert_eq!(show(&h, &prog(), r, &mut budget()).unwrap(), "(ref 5)");
         let e = h.alloc(Obj::Array(vec![]));
-        assert_eq!(show(&h, &ctors(), e, &mut budget()).unwrap(), "(array)");
+        assert_eq!(show(&h, &prog(), e, &mut budget()).unwrap(), "(array)");
         let c = h.alloc(Obj::Closure {
             fun: 0,
             captured: vec![],
         });
-        assert_eq!(show(&h, &ctors(), c, &mut budget()).unwrap(), "<function>");
+        assert_eq!(show(&h, &prog(), c, &mut budget()).unwrap(), "<function>");
         let inf = h.alloc(Obj::Float(f64::INFINITY));
-        assert_eq!(show(&h, &ctors(), inf, &mut budget()).unwrap(), "inf");
+        assert_eq!(show(&h, &prog(), inf, &mut budget()).unwrap(), "inf");
     }
 
     #[test]
@@ -315,25 +344,34 @@ mod tests {
         let a = list(&mut h, &[1, 2]);
         let b = list(&mut h, &[1, 2]);
         let c = list(&mut h, &[1, 3]);
-        assert_eq!(compare(&h, a, b, &mut budget()).unwrap(), Ordering::Equal);
-        assert_eq!(compare(&h, a, c, &mut budget()).unwrap(), Ordering::Less);
         assert_eq!(
-            compare(&h, Word::ctor(0), a, &mut budget()).unwrap(),
+            compare(&h, &prog(), a, b, &mut budget()).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare(&h, &prog(), a, c, &mut budget()).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare(&h, &prog(), Word::ctor(0), a, &mut budget()).unwrap(),
             Ordering::Less
         );
         let s1 = h.alloc(Obj::Str("abc".into()));
         let s2 = h.alloc(Obj::Str("abd".into()));
         assert_eq!(
-            compare(&h, s2, s1, &mut budget()).unwrap(),
+            compare(&h, &prog(), s2, s1, &mut budget()).unwrap(),
             Ordering::Greater
         );
         let x = h.alloc(Obj::Array(vec![Word::int(5)]));
         let y = h.alloc(Obj::Array(vec![Word::int(5), Word::int(0)]));
-        assert_eq!(compare(&h, x, y, &mut budget()).unwrap(), Ordering::Less);
+        assert_eq!(
+            compare(&h, &prog(), x, y, &mut budget()).unwrap(),
+            Ordering::Less
+        );
         let z = h.alloc(Obj::Float(0.0));
         let nz = h.alloc(Obj::Float(-0.0));
-        assert!(!eq(&h, z, nz, &mut budget()).unwrap());
-        assert!(eq(&h, a, b, &mut budget()).unwrap());
+        assert!(!eq(&h, &prog(), z, nz, &mut budget()).unwrap());
+        assert!(eq(&h, &prog(), a, b, &mut budget()).unwrap());
     }
 
     #[test]
@@ -343,12 +381,12 @@ mod tests {
         let b = list(&mut h, &[1, 2]);
         let c = list(&mut h, &[2, 1]);
         assert_eq!(
-            hash(&h, a, &mut budget()).unwrap(),
-            hash(&h, b, &mut budget()).unwrap()
+            hash(&h, &prog(), a, &mut budget()).unwrap(),
+            hash(&h, &prog(), b, &mut budget()).unwrap()
         );
         assert_ne!(
-            hash(&h, a, &mut budget()).unwrap(),
-            hash(&h, c, &mut budget()).unwrap()
+            hash(&h, &prog(), a, &mut budget()).unwrap(),
+            hash(&h, &prog(), c, &mut budget()).unwrap()
         );
     }
 
@@ -362,8 +400,8 @@ mod tests {
             max_steps: u64::MAX,
             ..Config::default()
         });
-        assert!(eq(&h, a, b, &mut big).unwrap());
-        assert!(show(&h, &ctors(), a, &mut big).unwrap().len() > 200_000);
+        assert!(eq(&h, &prog(), a, b, &mut big).unwrap());
+        assert!(show(&h, &prog(), a, &mut big).unwrap().len() > 200_000);
     }
 
     #[test]
@@ -378,7 +416,7 @@ mod tests {
             ..Config::default()
         });
         assert_eq!(
-            show(&h, &ctors(), r, &mut small).unwrap_err().code,
+            show(&h, &prog(), r, &mut small).unwrap_err().code,
             "eval.budget_exceeded"
         );
     }

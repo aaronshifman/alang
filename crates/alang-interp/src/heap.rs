@@ -1,16 +1,27 @@
 //! The explicit heap: reference-counted objects (the ownership contract is in `alang_lower::ir`).
 
+use std::rc::Rc;
+
 use crate::budget::Fault;
+use crate::code::CodeTerm;
 use crate::value::{Decoded, Word};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Obj {
-    Ctor { tag: u32, fields: Vec<Word> },
+    Ctor {
+        tag: u32,
+        fields: Vec<Word>,
+    },
     Str(String),
     Float(f64),
     Array(Vec<Word>),
     Ref(Word),
-    Closure { fun: u32, captured: Vec<Word> },
+    Closure {
+        fun: u32,
+        captured: Vec<Word>,
+    },
+    /// Quoted code: a leaf for reference counting (`Rc` shares its subterms).
+    Code(Rc<CodeTerm>),
 }
 
 #[derive(Debug, Default)]
@@ -29,7 +40,7 @@ impl Obj {
         match self {
             Obj::Ctor { fields: ws, .. } | Obj::Array(ws) | Obj::Closure { captured: ws, .. } => ws,
             Obj::Ref(w) => std::slice::from_ref(w),
-            Obj::Str(_) | Obj::Float(_) => &[],
+            Obj::Str(_) | Obj::Float(_) | Obj::Code(_) => &[],
         }
     }
 }

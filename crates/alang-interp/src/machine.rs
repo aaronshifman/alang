@@ -2,11 +2,15 @@
 //! call; `tail-call` replaces the current frame.
 
 use std::io::Write;
+use std::rc::Rc;
 
-use alang_lower::{BlockId, Const, FunId, GlobalId, Op, Prim, Program, Stmt, Term, Var};
-use alang_syntax::{INT_MAX, INT_MIN};
+use alang_lower::{
+    BlockId, CodeOp, CodeRef, Const, FunId, GlobalId, Op, Prim, Program, Stmt, Term, Var,
+};
+use alang_syntax::{INT_MAX, INT_MIN, Lit};
 
 use crate::budget::{Budget, Config, Fault};
+use crate::code::CodeTerm;
 use crate::heap::{Heap, Obj};
 use crate::structural;
 use crate::value::{Decoded, Word};
@@ -81,6 +85,7 @@ pub fn run(prog: &Program, io: &mut dyn Io, config: &Config) -> (Result<Outcome,
         max_alloc: config.max_alloc,
         max_depth: config.max_depth,
         io,
+        next_id: 1,
     };
     let r = m.run();
     (r, m.heap)
@@ -125,6 +130,8 @@ struct Machine<'p, 'io> {
     max_alloc: usize,
     max_depth: usize,
     io: &'io mut dyn Io,
+    /// The next binder id `CodeOp::Fresh` hands out.
+    next_id: i64,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -327,7 +334,7 @@ impl<'p> Machine<'p, '_> {
                     return Ok(None);
                 }
             },
-            Op::Code { .. } => return Err(Fault::internal("code values arrive in Task 2")),
+            Op::Code { op, args } => self.code(op, &self.gets(args))?,
             Op::Prim { prim, args } => {
                 let args = self.gets(args);
                 match self.prim(*prim, &args)? {
@@ -469,6 +476,109 @@ impl<'p> Machine<'p, '_> {
         }
     }
 
+    /// Executes a code-building operation. Arguments are borrowed; the result is owned.
+    fn code(&mut self, op: &CodeOp, a: &[Word]) -> Result<Word, Fault> {
+        let t = match op {
+            CodeOp::Fresh => {
+                let id = self.next_id;
+                self.next_id += 1;
+                return Ok(Word::int(id));
+            }
+            CodeOp::Var => CodeTerm::Var(self.int(a[0])?),
+            CodeOp::Lit => CodeTerm::Lit(self.lit(a[0])?),
+            CodeOp::Ref(k) => {
+                self.code_ref(*k, false)?;
+                CodeTerm::Ref(*k)
+            }
+            CodeOp::Builtin(n) => CodeTerm::Builtin(n.clone()),
+            CodeOp::Ctor(k) => {
+                self.ctor_ref(*k, a.len())?;
+                CodeTerm::Ctor(*k, self.codes(a)?)
+            }
+            CodeOp::App => CodeTerm::App(self.code_of(a[0])?, self.code_of(a[1])?),
+            CodeOp::Lam => CodeTerm::Lam(self.int(a[0])?, self.code_of(a[1])?),
+            CodeOp::Let => CodeTerm::Let(self.int(a[0])?, self.code_of(a[1])?, self.code_of(a[2])?),
+            CodeOp::If => CodeTerm::If(
+                self.code_of(a[0])?,
+                self.code_of(a[1])?,
+                self.code_of(a[2])?,
+            ),
+            CodeOp::Match => {
+                let arms = a[1..]
+                    .chunks(2)
+                    .map(|pb| Ok((self.code_of(pb[0])?, self.code_of(pb[1])?)))
+                    .collect::<Result<_, Fault>>()?;
+                CodeTerm::Match(self.code_of(a[0])?, arms)
+            }
+            CodeOp::PWild => CodeTerm::PWild,
+            CodeOp::PBind => CodeTerm::PBind(self.int(a[0])?),
+            CodeOp::PLit => CodeTerm::PLit(self.lit(a[0])?),
+            CodeOp::PCtor(k) => {
+                self.ctor_ref(*k, a.len())?;
+                CodeTerm::PCtor(*k, self.codes(a)?)
+            }
+        };
+        Ok(self.heap.alloc(Obj::Code(Rc::new(t))))
+    }
+
+    fn code_of(&self, w: Word) -> Result<Rc<CodeTerm>, Fault> {
+        match self.heap.get(w) {
+            Some(Obj::Code(t)) => Ok(t.clone()),
+            _ => Err(Fault::internal("expected a Code value")),
+        }
+    }
+
+    fn codes(&self, ws: &[Word]) -> Result<Vec<Rc<CodeTerm>>, Fault> {
+        ws.iter().map(|w| self.code_of(*w)).collect()
+    }
+
+    /// A literal value as syntax.
+    fn lit(&self, w: Word) -> Result<Lit, Fault> {
+        Ok(match w.decode() {
+            Decoded::Int(n) => Lit::Int(n),
+            Decoded::Char(c) => Lit::Char(c),
+            Decoded::Bool(b) => Lit::Bool(b),
+            Decoded::Unit => Lit::Unit,
+            Decoded::Ptr(_) => match self.heap.get(w) {
+                Some(Obj::Str(s)) => Lit::Str(s.clone()),
+                Some(Obj::Float(x)) => Lit::Float(*x),
+                _ => return Err(Fault::internal("a literal that is not a literal value")),
+            },
+            Decoded::Ctor(_) => {
+                return Err(Fault::internal("a literal that is not a literal value"));
+            }
+        })
+    }
+
+    /// The code reference `k`, which must name a constructor if `ctor`, or a term otherwise.
+    fn code_ref(&self, k: u32, ctor: bool) -> Result<&'p CodeRef, Fault> {
+        let prog: &'p Program = self.prog;
+        match prog.code_refs.get(k as usize) {
+            Some(r) if matches!(r, CodeRef::Ctor { .. }) == ctor => Ok(r),
+            _ => Err(Fault::internal(format!("a bad code reference {k}"))),
+        }
+    }
+
+    /// Checks that constructor reference `k` takes `n` arguments.
+    fn ctor_ref(&self, k: u32, n: usize) -> Result<(), Fault> {
+        let CodeRef::Ctor { ty, index, .. } = self.code_ref(k, true)? else {
+            unreachable!("code_ref checked the kind")
+        };
+        let arity = self
+            .prog
+            .ctors
+            .iter()
+            .filter(|c| c.ty == *ty)
+            .nth(*index as usize)
+            .map(|c| c.arity as usize);
+        match arity {
+            Some(a) if a == n => Ok(()),
+            _ => Err(Fault::internal(format!(
+                "quoted constructor {k} applied to {n} codes"
+            ))),
+        }
+    }
+
     fn char(&self, w: Word) -> Result<char, Fault> {
         match w.decode() {
             Decoded::Char(c) => Ok(c),
@@ -557,17 +667,28 @@ impl<'p> Machine<'p, '_> {
                 Word::int((x.trunc() as i64).clamp(INT_MIN, INT_MAX))
             }
             Not => Word::bool(!self.bool(a[0])?),
-            Eq => Word::bool(structural::eq(&self.heap, a[0], a[1], &mut self.budget)?),
+            Eq => Word::bool(structural::eq(
+                &self.heap,
+                self.prog,
+                a[0],
+                a[1],
+                &mut self.budget,
+            )?),
             Compare => Word::int(
-                match structural::compare(&self.heap, a[0], a[1], &mut self.budget)? {
+                match structural::compare(&self.heap, self.prog, a[0], a[1], &mut self.budget)? {
                     std::cmp::Ordering::Less => -1,
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
                 },
             ),
-            Hash => Word::int(structural::hash(&self.heap, a[0], &mut self.budget)?),
+            Hash => Word::int(structural::hash(
+                &self.heap,
+                self.prog,
+                a[0],
+                &mut self.budget,
+            )?),
             Show => {
-                let s = structural::show(&self.heap, &self.prog.ctors, a[0], &mut self.budget)?;
+                let s = structural::show(&self.heap, self.prog, a[0], &mut self.budget)?;
                 self.string(s)
             }
             StringAppend => {

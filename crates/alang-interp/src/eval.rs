@@ -37,7 +37,7 @@ pub fn eval(cb: &Codebase, src: &str, config: &Config) -> Result<Evaluated, Vec<
     let (r, mut heap) = run(&prog, &mut io, config);
     let outcome = match r {
         Ok(Outcome::Value(w)) => {
-            let s = show(&heap, &prog.ctors, w, &mut Budget::new(config))
+            let s = show(&heap, &prog, w, &mut Budget::new(config))
                 .map_err(|f| vec![fault_diagnostic(&f, &io.stdout)])?;
             heap.dec(w)
                 .map_err(|f| vec![fault_diagnostic(&f, &io.stdout)])?;

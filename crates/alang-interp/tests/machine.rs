@@ -23,7 +23,7 @@ fn run_with(defs: &str, expr: &str, cfg: &Config) -> (Result<String, Fault>, Str
     let (r, mut heap) = run(&p, &mut io, cfg);
     let r = r.and_then(|o| match o {
         Outcome::Value(w) => {
-            let s = structural::show(&heap, &p.ctors, w, &mut Budget::new(cfg))?;
+            let s = structural::show(&heap, &p, w, &mut Budget::new(cfg))?;
             heap.dec(w)?;
             assert_eq!(heap.live(), 0, "{expr}: objects leaked");
             Ok(s)

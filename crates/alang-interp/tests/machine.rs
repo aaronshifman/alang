@@ -1,0 +1,210 @@
+#![allow(clippy::result_large_err)]
+
+use std::time::Duration;
+
+use alang_interp::*;
+use alang_lower::lower;
+use alang_store::Codebase;
+use alang_syntax::parse_expr;
+use alang_types::check_expr;
+
+/// Runs `expr` against `defs`: its shown value (or `exit N`) or the fault, and the stdout.
+fn run_with(defs: &str, expr: &str, cfg: &Config) -> (Result<String, Fault>, String) {
+    let mut c = Codebase::open_in_memory().unwrap();
+    if !defs.is_empty() {
+        c.define(defs).unwrap();
+    }
+    let cx = c.eval_context().unwrap();
+    let d = check_expr(cx.env(), &parse_expr(expr).unwrap()).unwrap();
+    let h = cx.convert(&d).unwrap();
+    let p = lower(&c, &h).unwrap();
+    p.validate().unwrap();
+    let mut io = CapturedIo::default();
+    let (r, heap) = run(&p, &mut io, cfg);
+    let r = r.and_then(|o| match o {
+        Outcome::Value(w) => structural::show(&heap, &p.ctors, w, &mut Budget::new(cfg)),
+        Outcome::Exited(n) => Ok(format!("exit {n}")),
+    });
+    (r, io.stdout)
+}
+
+fn big() -> Config {
+    Config {
+        max_steps: 100_000_000,
+        timeout: Duration::from_secs(60),
+    }
+}
+
+fn val(defs: &str, expr: &str) -> String {
+    run_with(defs, expr, &big())
+        .0
+        .unwrap_or_else(|f| panic!("{expr}: {f:?}"))
+}
+
+fn fault(defs: &str, expr: &str) -> Fault {
+    run_with(defs, expr, &big()).0.unwrap_err()
+}
+
+const ADD3: &str = "(def add3 (fn (a b c) (+ a (+ b c))))\n(def id (fn (x) x))";
+const LIST: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
+    (def len (fn (xs) (match xs ((Nil) 0) ((Cons _ t) (+ 1 (len t))))))\n\
+    (def map (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x t) (Cons (f x) (map f t))))))";
+
+#[test]
+fn arithmetic_wraps_at_63_bits() {
+    assert_eq!(val("", "(+ 1 2)"), "3");
+    assert_eq!(val("", "(* 4611686018427387903 2)"), "-2");
+    assert_eq!(val("", "(/ -7 2)"), "-3");
+    assert_eq!(val("", "(% -7 2)"), "-1");
+    assert_eq!(val("", "(float->int -2.5)"), "-2");
+}
+
+#[test]
+fn currying_in_every_shape() {
+    assert_eq!(val(ADD3, "(add3 1 2 3)"), "6");
+    assert_eq!(val(ADD3, "((add3 1) 2 3)"), "6");
+    assert_eq!(val(ADD3, "(((add3 1) 2) 3)"), "6");
+    assert_eq!(val(ADD3, "(let ((f (add3 1 2))) (f 4))"), "7");
+    assert_eq!(val(ADD3, "(id add3 1 2 3)"), "6");
+    assert_eq!(val("", "((fn (f) (f 1 2)) +)"), "3");
+}
+
+#[test]
+fn closures_and_lets() {
+    assert_eq!(val("", "(let ((k (fn (x) (fn (y) x)))) ((k 1) 2))"), "1");
+    assert_eq!(val("", "(let ((x 1) (y (+ x 1))) (+ x y))"), "3");
+    assert_eq!(val("", "(if (< 1 2) \"yes\" \"no\")"), "\"yes\"");
+}
+
+#[test]
+fn matches_and_data() {
+    assert_eq!(val(LIST, "(len (Cons 1 (Cons 2 (Nil))))"), "2");
+    assert_eq!(
+        val(LIST, "(map (fn (x) (* x 10)) (Cons 1 (Cons 2 (Nil))))"),
+        "(Cons 10 (Cons 20 (Nil)))"
+    );
+    assert_eq!(val("", "(match \"bye\" (\"hi\" 1) (\"bye\" 2) (_ 0))"), "2");
+    assert_eq!(val("", "(match #\\e (#\\a 1) (#\\e 2) (_ 0))"), "2");
+    assert_eq!(val("", "(match (eq 2.5 0.0) (true 1) (false 2))"), "2");
+}
+
+#[test]
+fn gadt_eval_runs() {
+    let gadt = "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))) \
+        (Add : (-> (Expr Int) (Expr Int) (Expr Int))) \
+        (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a)))))\n\
+        (def eval : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((BoolE b) b) \
+        ((Add x y) (+ (eval x) (eval y))) ((If c a b) (if (eval c) (eval a) (eval b))))))";
+    assert_eq!(
+        val(
+            gadt,
+            "(eval (If (BoolE true) (Add (Lit 40) (Lit 2)) (Lit 0)))"
+        ),
+        "42"
+    );
+}
+
+#[test]
+fn cafs_are_computed_once() {
+    let defs = "(def r (ref 0))\n(def bump (fn () (let ((u (ref-set! r (+ (ref-get r) 1)))) (ref-get r))))";
+    assert_eq!(
+        val(defs, "(let ((a (bump)) (b (bump))) (+ (* a 10) b))"),
+        "12"
+    );
+}
+
+#[test]
+fn deep_recursion_uses_no_rust_stack() {
+    let defs = "(def down (fn (n acc) (if (<= n 0) acc (down (- n 1) (+ acc 1)))))\n\
+                (def sum (fn (n) (if (<= n 0) 0 (+ n (sum (- n 1))))))";
+    assert_eq!(val(defs, "(down 1000000 0)"), "1000000");
+    assert_eq!(val(defs, "(sum 100000)"), "5000050000");
+}
+
+#[test]
+fn io_is_captured() {
+    let (r, out) = run_with("", "(let ((u (print \"a\"))) (println \"b\"))", &big());
+    assert_eq!((r.unwrap(), out.as_str()), ("unit".to_string(), "ab\n"));
+    assert_eq!(val("", "(array-length (args unit))"), "0");
+    assert_eq!(val("", "(exit 3)"), "exit 3");
+}
+
+#[test]
+fn faults_name_their_definition() {
+    let f = fault("(def boom (fn (x) (/ x 0)))", "(boom 1)");
+    assert_eq!((f.code, f.fun.as_str()), ("eval.div_by_zero", "boom"));
+    assert!(f.origin.is_some());
+    assert_eq!(fault("", "(panic \"no\")").message, "no");
+    assert_eq!(fault("", "(panic \"no\")").code, "eval.panic");
+    assert_eq!(
+        fault("", "(array-get (array-new 1 0) 5)").code,
+        "eval.index_out_of_bounds"
+    );
+    assert_eq!(
+        fault("", "(array-new -1 0)").code,
+        "eval.index_out_of_bounds"
+    );
+    assert_eq!(
+        fault("", "(string-char-at \"é\" 1)").code,
+        "eval.string_index"
+    );
+    assert_eq!(
+        fault("", "(substring \"abc\" 2 1)").code,
+        "eval.string_index"
+    );
+    assert_eq!(fault("", "(int->char -1)").code, "eval.invalid_char");
+    assert_eq!(
+        fault("", "(read-file \"/nonexistent/alang\")").code,
+        "eval.io"
+    );
+    assert_eq!(
+        fault("(def a (+ b 1))\n(def b (+ a 1))", "a").code,
+        "eval.cyclic_init"
+    );
+}
+
+#[test]
+fn budgets_and_timeouts() {
+    let spin = "(def spin (fn (n) (spin n)))";
+    let small = Config {
+        max_steps: 1000,
+        timeout: Duration::from_secs(60),
+    };
+    assert_eq!(
+        run_with(spin, "(spin 0)", &small).0.unwrap_err().code,
+        "eval.budget_exceeded"
+    );
+    let quick = Config {
+        max_steps: u64::MAX,
+        timeout: Duration::from_millis(20),
+    };
+    assert_eq!(
+        run_with(spin, "(spin 0)", &quick).0.unwrap_err().code,
+        "eval.timeout"
+    );
+}
+
+#[test]
+fn primitives() {
+    assert_eq!(val("", "(show (/. 7.0 2.0))"), "\"3.5\"");
+    assert_eq!(val("", "(string-length \"héllo\")"), "6");
+    assert_eq!(val("", "(string-char-at \"abc\" 1)"), "#\\b");
+    assert_eq!(val("", "(substring \"hello world\" 6 11)"), "\"world\"");
+    assert_eq!(val("", "(char->string (int->char 97))"), "\"a\"");
+    assert_eq!(
+        val(
+            "",
+            "(let ((a (array-new 2 0)) (u (array-set! a 1 5)) (w (array-push! a 7))) a)"
+        ),
+        "(array 0 5 7)"
+    );
+    assert_eq!(
+        val("", "(let ((r (ref 1)) (u (ref-set! r 2))) (ref-get r))"),
+        "2"
+    );
+    assert_eq!(val("", "(compare \"abc\" \"abd\")"), "-1");
+    assert_eq!(val("", "(eq (hash \"x\") (hash \"x\"))"), "true");
+    assert_eq!(val("", "(not (<. 1.5 2.5))"), "false");
+    assert_eq!(val("", "(int->float 2)"), "2.0");
+    assert_eq!(val("", "(fn (x) x)"), "<function>");
+}

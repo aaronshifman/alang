@@ -1,0 +1,637 @@
+//! The machine: an explicit frame stack over Low IR. An alang call is a frame push, not a Rust
+//! call; `tail-call` replaces the current frame.
+
+use std::io::Write;
+
+use alang_lower::{BlockId, Const, FunId, GlobalId, Op, Prim, Program, Term, Var};
+use alang_syntax::{INT_MAX, INT_MIN};
+
+use crate::budget::{Budget, Config, Fault};
+use crate::heap::{Heap, Obj};
+use crate::structural;
+use crate::value::{Decoded, Word};
+
+/// Where a program's IO goes.
+pub trait Io {
+    fn print(&mut self, s: &str);
+    fn args(&self) -> Vec<String>;
+    fn read_file(&mut self, path: &str) -> Result<String, String>;
+}
+
+/// IO for `eval`: output is captured, there are no arguments, and files are read from disk.
+#[derive(Debug, Default)]
+pub struct CapturedIo {
+    pub stdout: String,
+}
+
+impl Io for CapturedIo {
+    fn print(&mut self, s: &str) {
+        self.stdout.push_str(s);
+    }
+
+    fn args(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        std::fs::read_to_string(path).map_err(|e| e.to_string())
+    }
+}
+
+/// IO for running a program for real.
+#[derive(Debug, Default)]
+pub struct ProcessIo {
+    pub args: Vec<String>,
+}
+
+impl Io for ProcessIo {
+    fn print(&mut self, s: &str) {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(s.as_bytes());
+        let _ = out.flush();
+    }
+
+    fn args(&self) -> Vec<String> {
+        self.args.clone()
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        std::fs::read_to_string(path).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Outcome {
+    Value(Word),
+    Exited(i64),
+}
+
+/// Runs `prog`'s entry. Returns the outcome (or fault) and the heap its values live in.
+pub fn run(prog: &Program, io: &mut dyn Io, config: &Config) -> (Result<Outcome, Fault>, Heap) {
+    let mut m = Machine {
+        prog,
+        heap: Heap::new(),
+        globals: vec![GState::Uninit; prog.globals.len()],
+        frames: Vec::new(),
+        budget: Budget::new(config),
+        io,
+    };
+    let r = m.run();
+    (r, m.heap)
+}
+
+#[derive(Clone, Copy)]
+enum GState {
+    Uninit,
+    Running,
+    Done(Word),
+}
+
+#[derive(Clone, Copy)]
+enum Ret {
+    /// The entry: its value is the outcome.
+    Root,
+    /// Into this variable of the caller.
+    Var(Var),
+    /// A CAF's initializer: cache the value, and also put it in the caller's variable.
+    Global(GlobalId, Var),
+}
+
+struct Frame {
+    fun: FunId,
+    block: BlockId,
+    pc: usize,
+    locals: Vec<Word>,
+    ret: Ret,
+}
+
+enum PrimResult {
+    Value(Word),
+    Exit(i64),
+}
+
+struct Machine<'p, 'io> {
+    prog: &'p Program,
+    heap: Heap,
+    globals: Vec<GState>,
+    frames: Vec<Frame>,
+    budget: Budget,
+    io: &'io mut dyn Io,
+}
+
+fn index(len: usize, i: i64) -> Result<usize, Fault> {
+    usize::try_from(i).ok().filter(|i| *i < len).ok_or_else(|| {
+        Fault::new(
+            "eval.index_out_of_bounds",
+            format!("index {i} is out of bounds for length {len}"),
+        )
+    })
+}
+
+impl<'p> Machine<'p, '_> {
+    fn run(&mut self) -> Result<Outcome, Fault> {
+        self.push(self.prog.entry, &[], Ret::Root);
+        loop {
+            match self.step() {
+                Ok(Some(o)) => return Ok(o),
+                Ok(None) => {}
+                Err(mut f) => {
+                    self.locate(&mut f);
+                    return Err(f);
+                }
+            }
+        }
+    }
+
+    /// Blames the innermost frame whose function belongs to a definition.
+    fn locate(&self, f: &mut Fault) {
+        let funs = &self.prog.funs;
+        if let Some(fr) = self
+            .frames
+            .iter()
+            .rev()
+            .find(|fr| funs[fr.fun as usize].origin.is_some())
+        {
+            f.origin = funs[fr.fun as usize].origin;
+            f.fun = funs[fr.fun as usize].name.clone();
+        } else if let Some(fr) = self.frames.last() {
+            f.fun = funs[fr.fun as usize].name.clone();
+        }
+    }
+
+    fn push(&mut self, fun: FunId, args: &[Word], ret: Ret) {
+        let f = &self.prog.funs[fun as usize];
+        let mut locals = vec![Word::UNIT; f.vars as usize];
+        for (p, a) in f.params.iter().zip(args) {
+            locals[*p as usize] = *a;
+        }
+        self.frames.push(Frame {
+            fun,
+            block: 0,
+            pc: 0,
+            locals,
+            ret,
+        });
+    }
+
+    fn frame(&mut self) -> &mut Frame {
+        self.frames.last_mut().expect("a frame is running")
+    }
+
+    fn get(&self, v: Var) -> Word {
+        self.frames.last().expect("a frame is running").locals[v as usize]
+    }
+
+    fn gets(&self, vs: &[Var]) -> Vec<Word> {
+        vs.iter().map(|v| self.get(*v)).collect()
+    }
+
+    fn set(&mut self, v: Var, w: Word) {
+        self.frame().locals[v as usize] = w;
+    }
+
+    fn step(&mut self) -> Result<Option<Outcome>, Fault> {
+        self.budget.charge()?;
+        let prog: &'p Program = self.prog;
+        let (fun, block, pc) = {
+            let fr = self.frame();
+            (fr.fun, fr.block, fr.pc)
+        };
+        let b = &prog.funs[fun as usize].blocks[block as usize];
+        if pc < b.stmts.len() {
+            self.frame().pc += 1;
+            let (dst, op) = &b.stmts[pc];
+            return self.op(*dst, op);
+        }
+        self.term(&b.term)
+    }
+
+    fn op(&mut self, dst: Var, op: &'p Op) -> Result<Option<Outcome>, Fault> {
+        let v = match op {
+            Op::Const(c) => self.constant(c),
+            Op::Alloc { ctor, fields } => {
+                let fields = self.gets(fields);
+                self.heap.alloc(Obj::Ctor { tag: *ctor, fields })
+            }
+            Op::Field { obj, index } => match self.heap.get(self.get(*obj)) {
+                Some(
+                    Obj::Ctor { fields, .. }
+                    | Obj::Closure {
+                        captured: fields, ..
+                    },
+                ) => *fields
+                    .get(*index as usize)
+                    .ok_or_else(|| Fault::internal("a field out of range"))?,
+                _ => return Err(Fault::internal("a field of a value without fields")),
+            },
+            Op::Call { fun, args } => {
+                let args = self.gets(args);
+                self.push(*fun, &args, Ret::Var(dst));
+                return Ok(None);
+            }
+            Op::CallClosure { clo, arg } => {
+                let (c, a) = (self.get(*clo), self.get(*arg));
+                let f = self.closure_fun(c)?;
+                self.push(f, &[c, a], Ret::Var(dst));
+                return Ok(None);
+            }
+            Op::MakeClosure { fun, captured } => {
+                let captured = self.gets(captured);
+                self.heap.alloc(Obj::Closure {
+                    fun: *fun,
+                    captured,
+                })
+            }
+            Op::Global(g) => match self.globals[*g as usize] {
+                GState::Done(w) => w,
+                GState::Running => {
+                    return Err(Fault::new(
+                        "eval.cyclic_init",
+                        format!(
+                            "`{}` needs its own value while computing it",
+                            self.prog.globals[*g as usize].name
+                        ),
+                    ));
+                }
+                GState::Uninit => {
+                    self.globals[*g as usize] = GState::Running;
+                    self.push(
+                        self.prog.globals[*g as usize].init,
+                        &[],
+                        Ret::Global(*g, dst),
+                    );
+                    return Ok(None);
+                }
+            },
+            Op::Prim { prim, args } => {
+                let args = self.gets(args);
+                match self.prim(*prim, &args)? {
+                    PrimResult::Value(w) => w,
+                    PrimResult::Exit(n) => return Ok(Some(Outcome::Exited(n))),
+                }
+            }
+        };
+        self.set(dst, v);
+        Ok(None)
+    }
+
+    fn term(&mut self, t: &'p Term) -> Result<Option<Outcome>, Fault> {
+        match t {
+            Term::Ret(x) => {
+                let v = self.get(*x);
+                self.ret(v)
+            }
+            Term::TailCall { fun, args } => {
+                let args = self.gets(args);
+                let ret = self.frames.pop().expect("a frame is running").ret;
+                self.push(*fun, &args, ret);
+                Ok(None)
+            }
+            Term::TailCallClosure { clo, arg } => {
+                let (c, a) = (self.get(*clo), self.get(*arg));
+                let f = self.closure_fun(c)?;
+                let ret = self.frames.pop().expect("a frame is running").ret;
+                self.push(f, &[c, a], ret);
+                Ok(None)
+            }
+            Term::SwitchTag {
+                scrut,
+                arms,
+                default,
+            } => {
+                let w = self.get(*scrut);
+                let tag = match w.decode() {
+                    Decoded::Ctor(id) => id,
+                    _ => match self.heap.get(w) {
+                        Some(Obj::Ctor { tag, .. }) => *tag,
+                        _ => return Err(Fault::internal("switch-tag on a non-constructor")),
+                    },
+                };
+                let target = arms
+                    .iter()
+                    .find(|a| a.0 == tag)
+                    .map(|a| a.1)
+                    .or(*default)
+                    .ok_or_else(|| Fault::internal("no branch for a constructor"))?;
+                self.goto(target, &[]);
+                Ok(None)
+            }
+            Term::SwitchInt {
+                scrut,
+                arms,
+                default,
+            } => {
+                let n = match self.get(*scrut).decode() {
+                    Decoded::Int(n) => n,
+                    Decoded::Char(c) => c as i64,
+                    Decoded::Bool(b) => b as i64,
+                    _ => return Err(Fault::internal("switch-int on a non-integer")),
+                };
+                let target = arms.iter().find(|a| a.0 == n).map_or(*default, |a| a.1);
+                self.goto(target, &[]);
+                Ok(None)
+            }
+            Term::Jump { target, args } => {
+                let args = self.gets(args);
+                self.goto(*target, &args);
+                Ok(None)
+            }
+            Term::Unreachable => Err(Fault::internal(
+                "reached code the type checker proved unreachable",
+            )),
+        }
+    }
+
+    fn goto(&mut self, b: BlockId, args: &[Word]) {
+        let prog = self.prog;
+        let fr = self.frame();
+        let params = &prog.funs[fr.fun as usize].blocks[b as usize].params;
+        for (p, a) in params.iter().zip(args) {
+            fr.locals[*p as usize] = *a;
+        }
+        fr.block = b;
+        fr.pc = 0;
+    }
+
+    fn ret(&mut self, v: Word) -> Result<Option<Outcome>, Fault> {
+        let fr = self.frames.pop().expect("a frame is running");
+        match fr.ret {
+            Ret::Root => Ok(Some(Outcome::Value(v))),
+            Ret::Var(d) => {
+                self.set(d, v);
+                Ok(None)
+            }
+            Ret::Global(g, d) => {
+                self.globals[g as usize] = GState::Done(v);
+                self.set(d, v);
+                Ok(None)
+            }
+        }
+    }
+
+    fn closure_fun(&self, c: Word) -> Result<FunId, Fault> {
+        match self.heap.get(c) {
+            Some(Obj::Closure { fun, .. }) => Ok(*fun),
+            _ => Err(Fault::internal("calling a non-closure")),
+        }
+    }
+
+    fn constant(&mut self, c: &Const) -> Word {
+        match c {
+            Const::Int(n) => Word::int(*n),
+            Const::Char(c) => Word::char(*c),
+            Const::Bool(b) => Word::bool(*b),
+            Const::Unit => Word::UNIT,
+            Const::Ctor(id) => Word::ctor(*id),
+            Const::Str(s) => self.heap.alloc(Obj::Str(s.clone())),
+            Const::Float(x) => self.heap.alloc(Obj::Float(*x)),
+        }
+    }
+
+    fn int(&self, w: Word) -> Result<i64, Fault> {
+        match w.decode() {
+            Decoded::Int(n) => Ok(n),
+            _ => Err(Fault::internal("expected an Int")),
+        }
+    }
+
+    fn bool(&self, w: Word) -> Result<bool, Fault> {
+        match w.decode() {
+            Decoded::Bool(b) => Ok(b),
+            _ => Err(Fault::internal("expected a Bool")),
+        }
+    }
+
+    fn char(&self, w: Word) -> Result<char, Fault> {
+        match w.decode() {
+            Decoded::Char(c) => Ok(c),
+            _ => Err(Fault::internal("expected a Char")),
+        }
+    }
+
+    fn float(&self, w: Word) -> Result<f64, Fault> {
+        match self.heap.get(w) {
+            Some(Obj::Float(x)) => Ok(*x),
+            _ => Err(Fault::internal("expected a Float")),
+        }
+    }
+
+    fn str(&self, w: Word) -> Result<&str, Fault> {
+        match self.heap.get(w) {
+            Some(Obj::Str(s)) => Ok(s),
+            _ => Err(Fault::internal("expected a String")),
+        }
+    }
+
+    fn array(&self, w: Word) -> Result<&Vec<Word>, Fault> {
+        match self.heap.get(w) {
+            Some(Obj::Array(xs)) => Ok(xs),
+            _ => Err(Fault::internal("expected an Array")),
+        }
+    }
+
+    fn array_mut(&mut self, w: Word) -> Result<&mut Vec<Word>, Fault> {
+        match self.heap.get_mut(w) {
+            Some(Obj::Array(xs)) => Ok(xs),
+            _ => Err(Fault::internal("expected an Array")),
+        }
+    }
+
+    fn string(&mut self, s: String) -> Word {
+        self.heap.alloc(Obj::Str(s))
+    }
+
+    fn float_word(&mut self, x: f64) -> Word {
+        self.heap.alloc(Obj::Float(x))
+    }
+
+    fn prim(&mut self, p: Prim, a: &[Word]) -> Result<PrimResult, Fault> {
+        use Prim::*;
+        let v = match p {
+            Add | Sub | Mul | Div | Rem | Lt | Le | Gt | Ge => {
+                let (x, y) = (self.int(a[0])?, self.int(a[1])?);
+                match p {
+                    Add => Word::int(x.wrapping_add(y)),
+                    Sub => Word::int(x.wrapping_sub(y)),
+                    Mul => Word::int(x.wrapping_mul(y)),
+                    Div | Rem if y == 0 => {
+                        return Err(Fault::new("eval.div_by_zero", "division by zero"));
+                    }
+                    // On 63-bit values, `wrapping_div` can't overflow i64; the result wraps when encoded.
+                    Div => Word::int(x.wrapping_div(y)),
+                    Rem => Word::int(x.wrapping_rem(y)),
+                    Lt => Word::bool(x < y),
+                    Le => Word::bool(x <= y),
+                    Gt => Word::bool(x > y),
+                    _ => Word::bool(x >= y),
+                }
+            }
+            FAdd | FSub | FMul | FDiv | FLt | FLe | FGt | FGe => {
+                let (x, y) = (self.float(a[0])?, self.float(a[1])?);
+                match p {
+                    FAdd => self.float_word(x + y),
+                    FSub => self.float_word(x - y),
+                    FMul => self.float_word(x * y),
+                    FDiv => self.float_word(x / y),
+                    FLt => Word::bool(x < y),
+                    FLe => Word::bool(x <= y),
+                    FGt => Word::bool(x > y),
+                    _ => Word::bool(x >= y),
+                }
+            }
+            IntToFloat => {
+                let n = self.int(a[0])?;
+                self.float_word(n as f64)
+            }
+            FloatToInt => {
+                let x = self.float(a[0])?;
+                Word::int(if x.is_nan() {
+                    0
+                } else {
+                    x.trunc().clamp(INT_MIN as f64, INT_MAX as f64) as i64
+                })
+            }
+            Not => Word::bool(!self.bool(a[0])?),
+            Eq => Word::bool(structural::eq(&self.heap, a[0], a[1], &mut self.budget)?),
+            Compare => Word::int(
+                match structural::compare(&self.heap, a[0], a[1], &mut self.budget)? {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                },
+            ),
+            Hash => Word::int(structural::hash(&self.heap, a[0], &mut self.budget)?),
+            Show => {
+                let s = structural::show(&self.heap, &self.prog.ctors, a[0], &mut self.budget)?;
+                self.string(s)
+            }
+            StringAppend => {
+                let s = format!("{}{}", self.str(a[0])?, self.str(a[1])?);
+                self.string(s)
+            }
+            StringLength => Word::int(self.str(a[0])?.len() as i64),
+            StringCharAt => {
+                let i = self.int(a[1])?;
+                let s = self.str(a[0])?;
+                let c = usize::try_from(i)
+                    .ok()
+                    .filter(|i| s.is_char_boundary(*i))
+                    .and_then(|i| s[i..].chars().next())
+                    .ok_or_else(|| {
+                        Fault::new(
+                            "eval.string_index",
+                            format!(
+                                "{i} is not the start of a character in a string of {} bytes",
+                                s.len()
+                            ),
+                        )
+                    })?;
+                Word::char(c)
+            }
+            Substring => {
+                let (i, j) = (self.int(a[1])?, self.int(a[2])?);
+                let s = self.str(a[0])?;
+                let ok = |k: i64| usize::try_from(k).ok().filter(|k| s.is_char_boundary(*k));
+                let sub = match (ok(i), ok(j)) {
+                    (Some(i), Some(j)) if i <= j => s[i..j].to_string(),
+                    _ => {
+                        return Err(Fault::new(
+                            "eval.string_index",
+                            format!(
+                                "{i}..{j} is not a range of characters in a string of {} bytes",
+                                s.len()
+                            ),
+                        ));
+                    }
+                };
+                self.string(sub)
+            }
+            CharToInt => Word::int(self.char(a[0])? as i64),
+            IntToChar => {
+                let n = self.int(a[0])?;
+                let c = u32::try_from(n)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| {
+                        Fault::new(
+                            "eval.invalid_char",
+                            format!("{n} is not a Unicode scalar value"),
+                        )
+                    })?;
+                Word::char(c)
+            }
+            CharToString => {
+                let c = self.char(a[0])?;
+                self.string(c.to_string())
+            }
+            ArrayNew => {
+                let n = self.int(a[0])?;
+                let n = usize::try_from(n).map_err(|_| {
+                    Fault::new(
+                        "eval.index_out_of_bounds",
+                        format!("cannot make an array of length {n}"),
+                    )
+                })?;
+                self.heap.alloc(Obj::Array(vec![a[1]; n]))
+            }
+            ArrayLength => Word::int(self.array(a[0])?.len() as i64),
+            ArrayGet => {
+                let i = self.int(a[1])?;
+                let xs = self.array(a[0])?;
+                xs[index(xs.len(), i)?]
+            }
+            ArraySet => {
+                let i = self.int(a[1])?;
+                let xs = self.array_mut(a[0])?;
+                let k = index(xs.len(), i)?;
+                xs[k] = a[2];
+                Word::UNIT
+            }
+            ArrayPush => {
+                self.array_mut(a[0])?.push(a[1]);
+                Word::UNIT
+            }
+            RefNew => self.heap.alloc(Obj::Ref(a[0])),
+            RefGet => match self.heap.get(a[0]) {
+                Some(Obj::Ref(x)) => *x,
+                _ => return Err(Fault::internal("expected a Ref")),
+            },
+            RefSet => match self.heap.get_mut(a[0]) {
+                Some(Obj::Ref(x)) => {
+                    *x = a[1];
+                    Word::UNIT
+                }
+                _ => return Err(Fault::internal("expected a Ref")),
+            },
+            Print | Println => {
+                let mut s = self.str(a[0])?.to_string();
+                if p == Println {
+                    s.push('\n');
+                }
+                self.io.print(&s);
+                Word::UNIT
+            }
+            ReadFile => {
+                let path = self.str(a[0])?.to_string();
+                match self.io.read_file(&path) {
+                    Ok(s) => self.string(s),
+                    Err(e) => {
+                        return Err(Fault::new("eval.io", format!("cannot read `{path}`: {e}")));
+                    }
+                }
+            }
+            Args => {
+                let ws: Vec<Word> = self
+                    .io
+                    .args()
+                    .into_iter()
+                    .map(|s| self.heap.alloc(Obj::Str(s)))
+                    .collect();
+                self.heap.alloc(Obj::Array(ws))
+            }
+            Exit => return Ok(PrimResult::Exit(self.int(a[0])?)),
+            Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
+        };
+        Ok(PrimResult::Value(v))
+    }
+}

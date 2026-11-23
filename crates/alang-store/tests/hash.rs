@@ -219,3 +219,14 @@ fn quantifier_order_does_not_affect_hashes() {
         )
     );
 }
+
+#[test]
+fn inconsistent_forms_and_checked_are_errors() {
+    let forms = parse_program("(data Foo (MkFoo))").unwrap();
+    let other = parse_program("(def x 1)").unwrap();
+    let checked = check_program(&Env::new(), &other).unwrap();
+    assert_eq!(
+        hash_batch(&checked, &forms, &NoExternal).unwrap_err(),
+        HashError::Inconsistent("Foo".into())
+    );
+}

@@ -35,6 +35,8 @@ pub enum HashError {
     Unresolved { kind: &'static str, name: String },
     /// A type variable or skolem in finalized Core (a checker bug).
     Unfinalized,
+    /// `forms` and `checked` disagree: `forms` names something `checked` does not contain.
+    Inconsistent(String),
 }
 
 /// A hashed batch: its groups in dependency order, and where each name it defines lives.
@@ -98,12 +100,11 @@ pub fn hash_batch(
             names
                 .iter()
                 .map(|n| {
-                    ctx.data(
-                        checked
-                            .env
-                            .data(n)
-                            .expect("batch data types are in the checked env"),
-                    )
+                    let info = checked
+                        .env
+                        .data(n)
+                        .ok_or_else(|| HashError::Inconsistent(n.clone()))?;
+                    ctx.data(info)
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };

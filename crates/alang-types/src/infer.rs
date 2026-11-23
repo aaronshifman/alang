@@ -71,6 +71,8 @@ pub(crate) struct Checker<'e> {
     /// Set by `check_program` just before checking a definition body: a `splice` at stage 0 is
     /// allowed only as that whole body. Consumed by the first `synth` call.
     pub top_splice: bool,
+    /// The stage of each enclosing match arm whose pattern added local type equations.
+    pub refined_stages: Vec<u32>,
 }
 
 pub(crate) fn lit_ty(l: &Lit) -> Ty {
@@ -109,6 +111,7 @@ impl<'e> Checker<'e> {
             scoped_tyvars: Vec::new(),
             stage: 0,
             top_splice: false,
+            refined_stages: Vec::new(),
         }
     }
 
@@ -293,6 +296,17 @@ impl<'e> Checker<'e> {
                     }
                     let c = self.synth(inner, Some(&code), &path.spliced())?.0;
                     return self.done(Core::Splice(Box::new(c)), t, expected, path);
+                }
+                // Equations from an arm at this stage or later hold only when the quoted code
+                // runs, but the splice runs when the quote is built.
+                if self.refined_stages.iter().any(|s| *s >= self.stage) {
+                    return Err(Diagnostic::new(
+                        "type.splice_under_refinement",
+                        "this splice runs when the quote is built, but it is inside a match arm \
+                         whose type refinements only hold when the quoted code runs",
+                    )
+                    .at_path(path)
+                    .hint("move the splice outside the match, or bind its result to a variable before the quote"));
                 }
                 self.stage -= 1;
                 let r = self.synth(inner, Some(&code), &path.spliced());
@@ -543,9 +557,11 @@ impl<'e> Checker<'e> {
         path: &AstPath,
     ) -> Result<CoreArm, Diagnostic> {
         let mark = self.tvs.local_mark();
+        let stages = self.refined_stages.len();
         self.level += 1;
         let r = self.arm_inner(arm, scrut_ty, result, path);
         self.level -= 1;
+        self.refined_stages.truncate(stages);
         self.tvs.restore_local(mark);
         r
     }
@@ -558,7 +574,11 @@ impl<'e> Checker<'e> {
         path: &AstPath,
     ) -> Result<CoreArm, Diagnostic> {
         let mut bound = Vec::new();
+        let equations = self.tvs.eq_log.len();
         let pat = self.pattern(&arm.pat, scrut_ty, &path.pat(), &mut bound)?;
+        if self.tvs.eq_log.len() > equations {
+            self.refined_stages.push(self.stage);
+        }
         let body = self.synth(&arm.rhs, Some(result), &path.rhs())?.0;
         Ok(CoreArm { pat, body })
     }

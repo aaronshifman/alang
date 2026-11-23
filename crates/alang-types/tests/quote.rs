@@ -84,3 +84,47 @@ fn splices_elsewhere_at_top_level_are_errors() {
         ("type.splice_outside_quote", Some("bad/body/arg[1]"))
     );
 }
+
+const LIT_BOOL: &str =
+    "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))))\n";
+
+fn program_errs(src: &str) -> Vec<(String, String)> {
+    check_program(&Env::new(), &parse_program(src).unwrap())
+        .unwrap_err()
+        .into_iter()
+        .map(|d| (d.code, d.path.unwrap_or_default()))
+        .collect()
+}
+
+#[test]
+fn splices_cannot_use_refinements_from_a_later_stage() {
+    // `t := Int` holds only when the quoted code runs, but the splice runs when it is built.
+    assert_eq!(
+        program_errs(&format!(
+            "{LIT_BOOL}(def bad : (forall (t) (-> t (Code (-> (Expr t) Int)))) (fn (x) (quote \
+             (the (-> (Expr t) Int) (fn (e) (match e ((Lit n) (splice (let ((y (+ x 1))) (quote n)))) \
+             ((BoolE b) 0)))))))"
+        )),
+        [(
+            "type.splice_under_refinement".to_string(),
+            "bad/body/fn-body/quoted/expr/fn-body/arm[0]/rhs".to_string()
+        )]
+    );
+}
+
+#[test]
+fn splices_can_use_refinements_from_their_own_stage() {
+    let checked = check_program(
+        &Env::new(),
+        &parse_program(&format!(
+            "{LIT_BOOL}(def ok : (forall (t) (-> (Expr t) t (Code Int))) (fn (e x) (match e \
+             ((Lit n) (quote (splice (if (eq (+ x 1) 0) (quote 1) (quote 2))))) ((BoolE b) (quote 0)))))"
+        ))
+        .unwrap(),
+    )
+    .unwrap_or_else(|ds| panic!("{ds:?}"));
+    assert_eq!(
+        type_text(&checked.defs[0].scheme.to_surface()),
+        "(forall (t) (-> (Expr t) t (Code Int)))"
+    );
+}

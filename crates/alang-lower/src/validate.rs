@@ -276,6 +276,7 @@ mod tests {
             ctors: vec![],
             funs: vec![Fun {
                 name: "f".into(),
+                def: "f".into(),
                 params: vec![],
                 blocks,
                 vars,

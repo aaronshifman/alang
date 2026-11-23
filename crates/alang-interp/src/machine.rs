@@ -74,6 +74,8 @@ pub fn run(prog: &Program, io: &mut dyn Io, config: &Config) -> (Result<Outcome,
         globals: vec![GState::Uninit; prog.globals.len()],
         frames: Vec::new(),
         budget: Budget::new(config),
+        max_alloc: config.max_alloc,
+        max_depth: config.max_depth,
         io,
     };
     let r = m.run();
@@ -116,7 +118,16 @@ struct Machine<'p, 'io> {
     globals: Vec<GState>,
     frames: Vec<Frame>,
     budget: Budget,
+    max_alloc: usize,
+    max_depth: usize,
     io: &'io mut dyn Io,
+}
+
+fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
+    Fault::new(
+        "eval.out_of_memory",
+        format!("{what} of {n} is larger than the limit of {max}"),
+    )
 }
 
 fn index(len: usize, i: i64) -> Result<usize, Fault> {
@@ -130,7 +141,10 @@ fn index(len: usize, i: i64) -> Result<usize, Fault> {
 
 impl<'p> Machine<'p, '_> {
     fn run(&mut self) -> Result<Outcome, Fault> {
-        self.push(self.prog.entry, &[], Ret::Root);
+        if let Err(mut f) = self.push(self.prog.entry, &[], Ret::Root) {
+            self.locate(&mut f);
+            return Err(f);
+        }
         loop {
             match self.step() {
                 Ok(Some(o)) => return Ok(o),
@@ -143,23 +157,32 @@ impl<'p> Machine<'p, '_> {
         }
     }
 
-    /// Blames the innermost frame whose function belongs to a definition.
+    /// Blames the innermost frame whose function belongs to a definition, or `expr`.
     fn locate(&self, f: &mut Fault) {
         let funs = &self.prog.funs;
+        f.def = "expr".into();
         if let Some(fr) = self
             .frames
             .iter()
             .rev()
             .find(|fr| funs[fr.fun as usize].origin.is_some())
         {
-            f.origin = funs[fr.fun as usize].origin;
-            f.fun = funs[fr.fun as usize].name.clone();
+            let fun = &funs[fr.fun as usize];
+            f.origin = fun.origin;
+            f.fun = fun.name.clone();
+            f.def = fun.def.clone();
         } else if let Some(fr) = self.frames.last() {
             f.fun = funs[fr.fun as usize].name.clone();
         }
     }
 
-    fn push(&mut self, fun: FunId, args: &[Word], ret: Ret) {
+    fn push(&mut self, fun: FunId, args: &[Word], ret: Ret) -> Result<(), Fault> {
+        if self.frames.len() >= self.max_depth {
+            return Err(Fault::new(
+                "eval.stack_overflow",
+                format!("the call stack is deeper than {} frames", self.max_depth),
+            ));
+        }
         let f = &self.prog.funs[fun as usize];
         let mut locals = vec![Word::UNIT; f.vars as usize];
         for (p, a) in f.params.iter().zip(args) {
@@ -172,6 +195,7 @@ impl<'p> Machine<'p, '_> {
             locals,
             ret,
         });
+        Ok(())
     }
 
     fn frame(&mut self) -> &mut Frame {
@@ -226,13 +250,13 @@ impl<'p> Machine<'p, '_> {
             },
             Op::Call { fun, args } => {
                 let args = self.gets(args);
-                self.push(*fun, &args, Ret::Var(dst));
+                self.push(*fun, &args, Ret::Var(dst))?;
                 return Ok(None);
             }
             Op::CallClosure { clo, arg } => {
                 let (c, a) = (self.get(*clo), self.get(*arg));
                 let f = self.closure_fun(c)?;
-                self.push(f, &[c, a], Ret::Var(dst));
+                self.push(f, &[c, a], Ret::Var(dst))?;
                 return Ok(None);
             }
             Op::MakeClosure { fun, captured } => {
@@ -259,7 +283,7 @@ impl<'p> Machine<'p, '_> {
                         self.prog.globals[*g as usize].init,
                         &[],
                         Ret::Global(*g, dst),
-                    );
+                    )?;
                     return Ok(None);
                 }
             },
@@ -284,14 +308,14 @@ impl<'p> Machine<'p, '_> {
             Term::TailCall { fun, args } => {
                 let args = self.gets(args);
                 let ret = self.frames.pop().expect("a frame is running").ret;
-                self.push(*fun, &args, ret);
+                self.push(*fun, &args, ret)?;
                 Ok(None)
             }
             Term::TailCallClosure { clo, arg } => {
                 let (c, a) = (self.get(*clo), self.get(*arg));
                 let f = self.closure_fun(c)?;
                 let ret = self.frames.pop().expect("a frame is running").ret;
-                self.push(f, &[c, a], ret);
+                self.push(f, &[c, a], ret)?;
                 Ok(None)
             }
             Term::SwitchTag {
@@ -485,11 +509,9 @@ impl<'p> Machine<'p, '_> {
             }
             FloatToInt => {
                 let x = self.float(a[0])?;
-                Word::int(if x.is_nan() {
-                    0
-                } else {
-                    x.trunc().clamp(INT_MIN as f64, INT_MAX as f64) as i64
-                })
+                // `as` saturates and maps NaN to 0; clamp to the 63-bit range in integers, since
+                // `INT_MAX as f64` rounds up to 2^62.
+                Word::int((x.trunc() as i64).clamp(INT_MIN, INT_MAX))
             }
             Not => Word::bool(!self.bool(a[0])?),
             Eq => Word::bool(structural::eq(&self.heap, a[0], a[1], &mut self.budget)?),
@@ -506,7 +528,12 @@ impl<'p> Machine<'p, '_> {
                 self.string(s)
             }
             StringAppend => {
-                let s = format!("{}{}", self.str(a[0])?, self.str(a[1])?);
+                let (x, y) = (self.str(a[0])?, self.str(a[1])?);
+                let n = x.len().saturating_add(y.len());
+                if n > self.max_alloc {
+                    return Err(out_of_memory("a string", n, self.max_alloc));
+                }
+                let s = format!("{x}{y}");
                 self.string(s)
             }
             StringLength => Word::int(self.str(a[0])?.len() as i64),
@@ -572,6 +599,9 @@ impl<'p> Machine<'p, '_> {
                         format!("cannot make an array of length {n}"),
                     )
                 })?;
+                if n > self.max_alloc {
+                    return Err(out_of_memory("an array", n, self.max_alloc));
+                }
                 self.heap.alloc(Obj::Array(vec![a[1]; n]))
             }
             ArrayLength => Word::int(self.array(a[0])?.len() as i64),
@@ -588,7 +618,12 @@ impl<'p> Machine<'p, '_> {
                 Word::UNIT
             }
             ArrayPush => {
-                self.array_mut(a[0])?.push(a[1]);
+                let max = self.max_alloc;
+                let xs = self.array_mut(a[0])?;
+                if xs.len() >= max {
+                    return Err(out_of_memory("an array", xs.len() + 1, max));
+                }
+                xs.push(a[1]);
                 Word::UNIT
             }
             RefNew => self.heap.alloc(Obj::Ref(a[0])),

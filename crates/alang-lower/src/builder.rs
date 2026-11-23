@@ -7,6 +7,7 @@ use crate::ir::*;
 
 pub(crate) struct FnBuilder {
     name: String,
+    def: String,
     origin: Option<(Hash, u32)>,
     params: Vec<Var>,
     vars: u32,
@@ -16,9 +17,10 @@ pub(crate) struct FnBuilder {
 }
 
 impl FnBuilder {
-    pub fn new(name: &str, origin: Option<(Hash, u32)>) -> Self {
+    pub fn new(name: &str, def: &str, origin: Option<(Hash, u32)>) -> Self {
         FnBuilder {
             name: name.to_string(),
+            def: def.to_string(),
             origin,
             params: Vec::new(),
             vars: 0,
@@ -87,6 +89,7 @@ impl FnBuilder {
         }
         Ok(Fun {
             name: self.name,
+            def: self.def,
             params: self.params,
             blocks: self.blocks,
             vars: self.vars,

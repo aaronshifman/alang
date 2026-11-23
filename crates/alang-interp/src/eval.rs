@@ -63,22 +63,26 @@ fn lower_diagnostic(e: LowerError) -> Diagnostic {
     }
 }
 
+/// At most this many bytes of output go in a fault's hint: the last ones.
+const HINT_OUTPUT: usize = 2000;
+
 fn fault_diagnostic(f: &Fault, stdout: &str) -> Diagnostic {
-    // `len/fn2` and `add/curry1` belong to `len` and `add`.
-    let def = f
-        .fun
-        .split('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("expr");
+    let def = if f.def.is_empty() { "expr" } else { &f.def };
     let message = match f.origin {
         Some((h, _)) => format!("{} (in `{def}`, #{})", f.message, h.short()),
         None => f.message.clone(),
     };
     let d = Diagnostic::new(f.code, message).at_path(&AstPath::root(def));
     if stdout.is_empty() {
-        d
-    } else {
-        d.hint(format!("output before the fault:\n{stdout}"))
+        return d;
     }
+    let mut start = stdout.len().saturating_sub(HINT_OUTPUT);
+    while !stdout.is_char_boundary(start) {
+        start += 1;
+    }
+    let ellipsis = if start > 0 { "…" } else { "" };
+    d.hint(format!(
+        "output before the fault:\n{ellipsis}{}",
+        &stdout[start..]
+    ))
 }

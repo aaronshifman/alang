@@ -188,7 +188,7 @@ impl<'a> Lowerer<'a> {
             };
             match self.known[&(*h, *i)] {
                 Known::Fun { id, arity } => {
-                    let mut fb = FnBuilder::new(&m.name, cx.origin);
+                    let mut fb = FnBuilder::new(&m.name, &cx.name, cx.origin);
                     let mut scope = Vec::new();
                     let mut body = &m.def.body;
                     for _ in 0..arity {
@@ -213,7 +213,7 @@ impl<'a> Lowerer<'a> {
 
     /// A function without parameters that returns `body`'s value.
     fn body_fun(&mut self, cx: &DefCtx, body: &HCore) -> Result<Fun, LowerError> {
-        let mut fb = FnBuilder::new(&cx.name, cx.origin);
+        let mut fb = FnBuilder::new(&cx.name, &cx.name, cx.origin);
         self.expr(&mut fb, cx, &mut Vec::new(), body, Cont::Tail)?;
         fb.finish()
     }
@@ -439,11 +439,15 @@ impl<'a> Lowerer<'a> {
         }
         let id = self.reserve();
         self.wrappers.insert((callee, k), id);
-        let (name, origin, arity) = match callee {
-            Callee::Fun(f) => self.sigs[&f].clone(),
-            Callee::Prim(p) => (p.name().to_string(), None, p.arity()),
+        // A definition's wrappers belong to it; a primitive's belong to no definition.
+        let (name, def, origin, arity) = match callee {
+            Callee::Fun(f) => {
+                let (name, origin, arity) = self.sigs[&f].clone();
+                (name.clone(), name, origin, arity)
+            }
+            Callee::Prim(p) => (p.name().to_string(), String::new(), None, p.arity()),
         };
-        let mut fb = FnBuilder::new(&format!("{name}/curry{k}"), origin);
+        let mut fb = FnBuilder::new(&format!("{name}/curry{k}"), &def, origin);
         let env = fb.param();
         let x = fb.param();
         let mut args: Vec<Var> = (0..k)
@@ -494,7 +498,11 @@ impl<'a> Lowerer<'a> {
             .collect::<Result<_, _>>()?;
         self.lambdas += 1;
         let id = self.reserve();
-        let mut inner = FnBuilder::new(&format!("{}/fn{}", cx.name, self.lambdas), cx.origin);
+        let mut inner = FnBuilder::new(
+            &format!("{}/fn{}", cx.name, self.lambdas),
+            &cx.name,
+            cx.origin,
+        );
         let env = inner.param();
         let x = inner.param();
         // A scope in which each captured index resolves to the closure field holding it.

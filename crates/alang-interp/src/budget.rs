@@ -8,6 +8,10 @@ use alang_store::Hash;
 pub struct Config {
     pub max_steps: u64,
     pub timeout: Duration,
+    /// The most elements an array (or bytes a string built by `string-append`) may hold.
+    pub max_alloc: usize,
+    /// The most frames the stack may hold.
+    pub max_depth: usize,
 }
 
 impl Default for Config {
@@ -15,11 +19,13 @@ impl Default for Config {
         Config {
             max_steps: 10_000_000,
             timeout: Duration::from_secs(5),
+            max_alloc: 100_000_000,
+            max_depth: 1_000_000,
         }
     }
 }
 
-/// A runtime fault. The machine fills in `origin` and `fun` from the faulting frame.
+/// A runtime fault. The machine fills in `origin`, `fun` and `def` from the faulting frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fault {
     pub code: &'static str,
@@ -28,6 +34,8 @@ pub struct Fault {
     pub origin: Option<(Hash, u32)>,
     /// The Low IR function that was running (e.g. `len` or `len/fn2`).
     pub fun: String,
+    /// The definition to blame by name: `expr` when no definition is running.
+    pub def: String,
 }
 
 impl Fault {
@@ -37,6 +45,7 @@ impl Fault {
             message: message.into(),
             origin: None,
             fun: String::new(),
+            def: String::new(),
         }
     }
 

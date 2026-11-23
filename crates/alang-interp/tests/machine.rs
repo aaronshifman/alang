@@ -32,6 +32,7 @@ fn big() -> Config {
     Config {
         max_steps: 100_000_000,
         timeout: Duration::from_secs(60),
+        ..Config::default()
     }
 }
 
@@ -169,6 +170,7 @@ fn budgets_and_timeouts() {
     let small = Config {
         max_steps: 1000,
         timeout: Duration::from_secs(60),
+        ..Config::default()
     };
     assert_eq!(
         run_with(spin, "(spin 0)", &small).0.unwrap_err().code,
@@ -177,6 +179,7 @@ fn budgets_and_timeouts() {
     let quick = Config {
         max_steps: u64::MAX,
         timeout: Duration::from_millis(20),
+        ..Config::default()
     };
     assert_eq!(
         run_with(spin, "(spin 0)", &quick).0.unwrap_err().code,
@@ -207,4 +210,88 @@ fn primitives() {
     assert_eq!(val("", "(not (<. 1.5 2.5))"), "false");
     assert_eq!(val("", "(int->float 2)"), "2.0");
     assert_eq!(val("", "(fn (x) x)"), "<function>");
+}
+
+#[test]
+fn float_to_int_saturates() {
+    assert_eq!(val("", "(float->int (/. 1.0 0.0))"), "4611686018427387903");
+    assert_eq!(
+        val("", "(float->int (/. -1.0 0.0))"),
+        "-4611686018427387904"
+    );
+    assert_eq!(val("", "(float->int (/. 0.0 0.0))"), "0");
+    assert_eq!(
+        val("", "(float->int 4611686018427387904.0)"),
+        "4611686018427387903"
+    );
+    assert_eq!(val("", "(float->int -2.5)"), "-2");
+}
+
+#[test]
+fn allocation_is_capped() {
+    assert_eq!(
+        fault("", "(array-new 4611686018427387903 0)").code,
+        "eval.out_of_memory"
+    );
+    let small = Config {
+        max_alloc: 4,
+        ..big()
+    };
+    let push = "(let ((a (array-new 4 0))) (array-push! a 1))";
+    assert_eq!(
+        run_with("", push, &small).0.unwrap_err().code,
+        "eval.out_of_memory"
+    );
+    assert_eq!(
+        run_with("", "(array-length (array-new 4 0))", &small)
+            .0
+            .unwrap(),
+        "4"
+    );
+    assert_eq!(
+        run_with("", "(string-append \"abc\" \"de\")", &small)
+            .0
+            .unwrap_err()
+            .code,
+        "eval.out_of_memory"
+    );
+    assert_eq!(
+        run_with("", "(string-append \"ab\" \"cd\")", &small)
+            .0
+            .unwrap(),
+        "\"abcd\""
+    );
+}
+
+#[test]
+fn frame_depth_is_capped() {
+    let shallow = Config {
+        max_depth: 1000,
+        ..big()
+    };
+    let f = run_with("(def f (fn (n) (+ 1 (f n))))", "(f 0)", &shallow)
+        .0
+        .unwrap_err();
+    assert_eq!(f.code, "eval.stack_overflow");
+    assert!(f.message.contains("1000"), "{}", f.message);
+}
+
+#[test]
+fn fault_blame_uses_the_definition() {
+    let f = fault("(def a/b (fn (x) (/ x 0)))", "(a/b 1)");
+    assert_eq!(f.def, "a/b");
+    let f = fault("", "((fn (g) (g 1 0)) %)");
+    assert_eq!((f.code, f.def.as_str()), ("eval.div_by_zero", "expr"));
+}
+
+#[test]
+fn float_primitives() {
+    assert_eq!(val("", "(+. 1.5 2.25)"), "3.75");
+    assert_eq!(val("", "(-. 1.5 2.25)"), "-0.75");
+    assert_eq!(val("", "(<=. 1.5 1.5)"), "true");
+    assert_eq!(val("", "(<=. 2.5 1.5)"), "false");
+    assert_eq!(val("", "(>. 2.5 1.5)"), "true");
+    assert_eq!(val("", "(>. 1.5 1.5)"), "false");
+    assert_eq!(val("", "(>=. 1.5 1.5)"), "true");
+    assert_eq!(val("", "(>=. 1.0 1.5)"), "false");
 }

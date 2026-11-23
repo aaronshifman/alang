@@ -146,6 +146,9 @@ pub struct Block {
 pub struct Fun {
     /// A definition's name, or a derived name such as `len/fn2` or `add/curry1`.
     pub name: String,
+    /// The definition this function belongs to: `expr` for the entry and its lambdas, and empty
+    /// for a primitive's curry wrappers.
+    pub def: String,
     pub params: Vec<Var>,
     /// Block 0 is the entry.
     pub blocks: Vec<Block>,

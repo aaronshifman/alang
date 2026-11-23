@@ -1,0 +1,13 @@
+[package]
+name = "alang-llvm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+alang-lower = { path = "../alang-lower" }
+alang-store = { path = "../alang-store" }
+alang-syntax = { path = "../alang-syntax" }
+alang-types = { path = "../alang-types" }
+
+[dev-dependencies]
+alang-interp = { path = "../alang-interp" }

@@ -1,0 +1,461 @@
+//! Low IR → one textual LLVM IR module. Every function is `fastcc i64` over `i64` words; block
+//! parameters become phis; primitives, reference counting and allocation are runtime calls
+//! (runtime.c). See the Plan 6 design for the ABI.
+
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use alang_lower::{BlockId, Const, Fun, FunId, Global, Op, Prim, Program, Stmt, Term, Var};
+
+/// Heap tags from here up are the runtime's own object kinds; constructor ids stay below.
+pub const FIRST_RESERVED_TAG: usize = 0xFFF0;
+
+fn int_word(n: i64) -> i64 {
+    (((n as u64) << 1) | 1) as i64
+}
+
+fn imm_word(kind: u64, payload: u64) -> i64 {
+    ((payload << 5) | (kind << 2) | 0b10) as i64
+}
+
+/// The word of an immediate constant (`None` for strings and floats, which allocate).
+pub fn const_word(c: &Const) -> Option<i64> {
+    Some(match c {
+        Const::Int(n) => int_word(*n),
+        Const::Char(c) => imm_word(0, *c as u64),
+        Const::Bool(b) => imm_word(1, *b as u64),
+        Const::Unit => imm_word(2, 0),
+        Const::Ctor(id) => imm_word(3, *id as u64),
+        Const::Str(_) | Const::Float(_) => return None,
+    })
+}
+
+/// `StringAppend` → `rt_p_string_append`.
+fn prim_symbol(p: Prim) -> String {
+    let mut s = String::from("rt_p_");
+    for (i, ch) in format!("{p:?}").chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                s.push('_');
+            }
+            s.push(ch.to_ascii_lowercase());
+        } else {
+            s.push(ch);
+        }
+    }
+    s
+}
+
+/// An LLVM `c"..."` body for raw bytes.
+fn c_string(bytes: &[u8]) -> String {
+    let mut s = String::new();
+    for b in bytes {
+        if b.is_ascii_graphic() && *b != b'"' && *b != b'\\' || *b == b' ' {
+            s.push(*b as char);
+        } else {
+            let _ = write!(s, "\\{b:02X}");
+        }
+    }
+    s
+}
+
+pub fn emit(p: &Program) -> Result<String, String> {
+    if p.ctors.len() >= FIRST_RESERVED_TAG {
+        return Err(format!(
+            "{} constructors exceed the runtime's tag space",
+            p.ctors.len()
+        ));
+    }
+    let mut e = Emitter::default();
+    for (i, f) in p.funs.iter().enumerate() {
+        e.fun(i as FunId, f)?;
+    }
+    for (i, g) in p.globals.iter().enumerate() {
+        e.global(i, g);
+    }
+    Ok(e.finish(p))
+}
+
+#[derive(Default)]
+struct Emitter {
+    out: String,
+    /// String constants, emitted as `@s{i}`.
+    strings: Vec<Vec<u8>>,
+    tmp: usize,
+}
+
+impl Emitter {
+    fn t(&mut self) -> String {
+        self.tmp += 1;
+        format!("%t{}", self.tmp)
+    }
+
+    fn args(vs: &[Var]) -> String {
+        vs.iter()
+            .map(|v| format!("i64 %v{v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn fun(&mut self, id: FunId, f: &Fun) -> Result<(), String> {
+        if f.params.len() > u16::MAX as usize {
+            return Err(format!("`{}` has too many parameters", f.name));
+        }
+        let _ = writeln!(
+            self.out,
+            "define internal fastcc i64 @f{id}({}) {{",
+            Self::args(&f.params)
+        );
+        let mut incoming: HashMap<BlockId, Vec<(usize, &[Var])>> = HashMap::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if let Term::Jump { target, args } = &b.term {
+                incoming.entry(*target).or_default().push((bi, args));
+            }
+        }
+        let mut unreachable = false;
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let _ = writeln!(self.out, "b{bi}:");
+            for (k, param) in b.params.iter().enumerate() {
+                match incoming.get(&(bi as BlockId)) {
+                    Some(ins) => {
+                        let ins: Vec<String> = ins
+                            .iter()
+                            .map(|(pred, args)| format!("[ %v{}, %b{pred} ]", args[k]))
+                            .collect();
+                        let _ = writeln!(self.out, "  %v{param} = phi i64 {}", ins.join(", "));
+                    }
+                    // A block nothing jumps to: its parameters are never read.
+                    None => {
+                        let _ = writeln!(self.out, "  %v{param} = add i64 0, 0");
+                    }
+                }
+            }
+            for st in &b.stmts {
+                self.stmt(id, st)?;
+            }
+            unreachable |= self.term(id, &b.term);
+        }
+        if unreachable {
+            let _ = writeln!(
+                self.out,
+                "unr:\n  call void @rt_unreachable(i32 {id})\n  unreachable"
+            );
+        }
+        let _ = writeln!(self.out, "}}\n");
+        Ok(())
+    }
+
+    fn stmt(&mut self, fid: FunId, st: &Stmt) -> Result<(), String> {
+        match st {
+            Stmt::Inc(v) => {
+                let _ = writeln!(self.out, "  call void @rt_inc(i64 %v{v})");
+            }
+            Stmt::Dec(v) => {
+                let _ = writeln!(self.out, "  call void @rt_dec(i64 %v{v})");
+            }
+            Stmt::Let(v, op) => self.op(fid, *v, op)?,
+        }
+        Ok(())
+    }
+
+    fn op(&mut self, fid: FunId, v: Var, op: &Op) -> Result<(), String> {
+        let o = &mut String::new();
+        match op {
+            Op::Const(c) => match (const_word(c), c) {
+                (Some(w), _) => {
+                    let _ = writeln!(o, "  %v{v} = add i64 0, {w}");
+                }
+                (None, Const::Str(s)) => {
+                    self.strings.push(s.as_bytes().to_vec());
+                    let k = self.strings.len() - 1;
+                    let _ = writeln!(
+                        o,
+                        "  %v{v} = call i64 @rt_str_lit(i32 {fid}, ptr @s{k}, i64 {})",
+                        s.len()
+                    );
+                }
+                (None, Const::Float(x)) => {
+                    let _ = writeln!(
+                        o,
+                        "  %v{v} = call i64 @rt_float(i32 {fid}, double 0x{:016X})",
+                        x.to_bits()
+                    );
+                }
+                (None, _) => unreachable!("const_word covers immediates"),
+            },
+            Op::Alloc { ctor, fields } => {
+                let _ = writeln!(
+                    o,
+                    "  %v{v} = call i64 @rt_alloc_ctor(i32 {fid}, i32 {ctor}, i64 {})",
+                    fields.len()
+                );
+                for (i, f) in fields.iter().enumerate() {
+                    let _ = writeln!(
+                        o,
+                        "  call void @rt_init_field(i64 %v{v}, i64 {i}, i64 %v{f})"
+                    );
+                }
+            }
+            Op::Field { obj, index } => {
+                let _ = writeln!(
+                    o,
+                    "  %v{v} = call i64 @rt_field(i32 {fid}, i64 %v{obj}, i64 {index})"
+                );
+            }
+            Op::Call { fun, args } => {
+                let _ = writeln!(o, "  %v{v} = call fastcc i64 @f{fun}({})", Self::args(args));
+            }
+            Op::CallClosure { clo, arg } => {
+                let fp = self.t();
+                let _ = writeln!(
+                    o,
+                    "  {fp} = call ptr @rt_closure_fn(i32 {fid}, i64 %v{clo})"
+                );
+                let _ = writeln!(
+                    o,
+                    "  %v{v} = call fastcc i64 {fp}(i64 %v{clo}, i64 %v{arg})"
+                );
+            }
+            Op::MakeClosure { fun, captured } => {
+                if captured.len() > u16::MAX as usize {
+                    return Err("a closure captures too many variables".into());
+                }
+                let _ = writeln!(
+                    o,
+                    "  %v{v} = call i64 @rt_alloc_closure(i32 {fid}, ptr @f{fun}, i64 {})",
+                    captured.len()
+                );
+                for (i, c) in captured.iter().enumerate() {
+                    let _ = writeln!(
+                        o,
+                        "  call void @rt_init_capture(i64 %v{v}, i64 {i}, i64 %v{c})"
+                    );
+                }
+            }
+            Op::Global(g) => {
+                let _ = writeln!(o, "  %v{v} = call fastcc i64 @global{g}()");
+            }
+            Op::Prim { prim, args } => {
+                let a = Self::args(args);
+                let sep = if a.is_empty() { "" } else { ", " };
+                let _ = writeln!(
+                    o,
+                    "  %v{v} = call i64 @{}(i32 {fid}{sep}{a})",
+                    prim_symbol(*prim)
+                );
+            }
+        }
+        self.out.push_str(o);
+        Ok(())
+    }
+
+    /// Emits a terminator; returns whether it needs the shared `unr` block.
+    fn term(&mut self, fid: FunId, t: &Term) -> bool {
+        match t {
+            Term::Ret(x) => {
+                let _ = writeln!(self.out, "  ret i64 %v{x}");
+            }
+            Term::TailCall { fun, args } => {
+                let r = self.t();
+                let _ = writeln!(
+                    self.out,
+                    "  {r} = tail call fastcc i64 @f{fun}({})\n  ret i64 {r}",
+                    Self::args(args)
+                );
+            }
+            Term::TailCallClosure { clo, arg } => {
+                let (fp, r) = (self.t(), self.t());
+                let _ = writeln!(
+                    self.out,
+                    "  {fp} = call ptr @rt_closure_fn(i32 {fid}, i64 %v{clo})"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {r} = tail call fastcc i64 {fp}(i64 %v{clo}, i64 %v{arg})\n  ret i64 {r}"
+                );
+            }
+            Term::SwitchTag {
+                scrut,
+                arms,
+                default,
+            } => {
+                let tg = self.t();
+                let _ = writeln!(
+                    self.out,
+                    "  {tg} = call i64 @rt_ctor_tag(i32 {fid}, i64 %v{scrut})"
+                );
+                let d = default.map_or("unr".to_string(), |b| format!("b{b}"));
+                let arms: Vec<String> = arms
+                    .iter()
+                    .map(|(id, b)| format!("i64 {id}, label %b{b}"))
+                    .collect();
+                let _ = writeln!(
+                    self.out,
+                    "  switch i64 {tg}, label %{d} [ {} ]",
+                    arms.join(" ")
+                );
+                return default.is_none();
+            }
+            Term::SwitchInt {
+                scrut,
+                arms,
+                default,
+            } => {
+                let p = self.t();
+                let _ = writeln!(self.out, "  {p} = call i64 @rt_payload(i64 %v{scrut})");
+                let arms: Vec<String> = arms
+                    .iter()
+                    .map(|(n, b)| format!("i64 {n}, label %b{b}"))
+                    .collect();
+                let _ = writeln!(
+                    self.out,
+                    "  switch i64 {p}, label %b{default} [ {} ]",
+                    arms.join(" ")
+                );
+            }
+            Term::Jump { target, .. } => {
+                let _ = writeln!(self.out, "  br label %b{target}");
+            }
+            Term::Unreachable => {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @rt_unreachable(i32 {fid})\n  unreachable"
+                );
+            }
+        }
+        false
+    }
+
+    fn global(&mut self, i: usize, g: &Global) {
+        let init = g.init;
+        let _ = writeln!(
+            self.out,
+            "@g{i} = internal global i64 0\n@gs{i} = internal global i8 0\n\
+             @gn{i} = private unnamed_addr constant [{n} x i8] c\"{name}\\00\"\n\
+             define internal fastcc i64 @global{i}() {{\n\
+             entry:\n  %s = load i8, ptr @gs{i}\n  switch i8 %s, label %init [ i8 2, label %done i8 1, label %cyc ]\n\
+             done:\n  %v = load i64, ptr @g{i}\n  call void @rt_inc(i64 %v)\n  ret i64 %v\n\
+             cyc:\n  call void @rt_fault_cyclic(i32 {init}, ptr @gn{i})\n  unreachable\n\
+             init:\n  store i8 1, ptr @gs{i}\n  %r = call fastcc i64 @f{init}()\n  store i64 %r, ptr @g{i}\n\
+             \x20 store i8 2, ptr @gs{i}\n  call void @rt_inc(i64 %r)\n  ret i64 %r\n}}\n",
+            n = g.name.len() + 1,
+            name = c_string(g.name.as_bytes()),
+        );
+    }
+
+    fn finish(mut self, p: &Program) -> String {
+        let mut m = String::from("; alang native module\n\n");
+        for (k, s) in self.strings.iter().enumerate() {
+            let _ = writeln!(
+                m,
+                "@s{k} = private unnamed_addr constant [{} x i8] c\"{}\"",
+                s.len(),
+                c_string(s)
+            );
+        }
+        let table = |m: &mut String, name: &str, prefix: &str, items: Vec<String>| {
+            for (i, it) in items.iter().enumerate() {
+                let _ = writeln!(
+                    m,
+                    "@{prefix}{i} = private unnamed_addr constant [{} x i8] c\"{}\\00\"",
+                    it.len() + 1,
+                    c_string(it.as_bytes())
+                );
+            }
+            let refs: Vec<String> = (0..items.len())
+                .map(|i| format!("ptr @{prefix}{i}"))
+                .collect();
+            let _ = writeln!(
+                m,
+                "@{name} = constant [{} x ptr] {}",
+                items.len(),
+                init(&refs)
+            );
+        };
+        table(
+            &mut m,
+            "alang_ctor_names",
+            "cn",
+            p.ctors.iter().map(|c| c.name.clone()).collect(),
+        );
+        let ar: Vec<String> = p.ctors.iter().map(|c| format!("i32 {}", c.arity)).collect();
+        let _ = writeln!(
+            m,
+            "@alang_ctor_arity = constant [{} x i32] {}",
+            ar.len(),
+            init(&ar)
+        );
+        let _ = writeln!(m, "@alang_ctor_count = constant i64 {}", p.ctors.len());
+        table(
+            &mut m,
+            "alang_fun_defs",
+            "fd",
+            p.funs.iter().map(|f| f.def.clone()).collect(),
+        );
+        let _ = writeln!(m, "@alang_fun_count = constant i64 {}", p.funs.len());
+        let gv: Vec<String> = (0..p.globals.len()).map(|i| format!("ptr @g{i}")).collect();
+        let gs: Vec<String> = (0..p.globals.len())
+            .map(|i| format!("ptr @gs{i}"))
+            .collect();
+        let _ = writeln!(
+            m,
+            "@alang_global_vals = constant [{} x ptr] {}",
+            gv.len(),
+            init(&gv)
+        );
+        let _ = writeln!(
+            m,
+            "@alang_global_states = constant [{} x ptr] {}",
+            gs.len(),
+            init(&gs)
+        );
+        let _ = writeln!(
+            m,
+            "@alang_global_count = constant i64 {}\n",
+            p.globals.len()
+        );
+        m.push_str(&std::mem::take(&mut self.out));
+        let _ = writeln!(
+            m,
+            "define i64 @alang_entry() {{\n  %r = call fastcc i64 @f{}()\n  ret i64 %r\n}}\n",
+            p.entry
+        );
+        m.push_str(DECLS);
+        for (_, prim, n) in alang_lower::PRIMS {
+            let params: Vec<&str> = std::iter::repeat_n("i64", *n).collect();
+            let sep = if *n == 0 { "" } else { ", " };
+            let _ = writeln!(
+                m,
+                "declare i64 @{}(i32{sep}{})",
+                prim_symbol(*prim),
+                params.join(", ")
+            );
+        }
+        m
+    }
+}
+
+/// An array initializer; LLVM spells an empty one `zeroinitializer`.
+fn init(items: &[String]) -> String {
+    if items.is_empty() {
+        "zeroinitializer".into()
+    } else {
+        format!("[{}]", items.join(", "))
+    }
+}
+
+const DECLS: &str = "declare void @rt_inc(i64)
+declare void @rt_dec(i64)
+declare i64 @rt_str_lit(i32, ptr, i64)
+declare i64 @rt_float(i32, double)
+declare i64 @rt_alloc_ctor(i32, i32, i64)
+declare void @rt_init_field(i64, i64, i64)
+declare i64 @rt_field(i32, i64, i64)
+declare i64 @rt_alloc_closure(i32, ptr, i64)
+declare void @rt_init_capture(i64, i64, i64)
+declare ptr @rt_closure_fn(i32, i64)
+declare i64 @rt_ctor_tag(i32, i64)
+declare i64 @rt_payload(i64)
+declare void @rt_unreachable(i32) noreturn
+declare void @rt_fault_cyclic(i32, ptr) noreturn
+";

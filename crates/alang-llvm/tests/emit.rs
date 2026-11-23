@@ -1,0 +1,115 @@
+#![allow(clippy::result_large_err)]
+
+use alang_interp::Word;
+use alang_llvm::*;
+use alang_lower::{Const, Program, lower};
+use alang_store::Codebase;
+use alang_syntax::parse_expr;
+use alang_types::check_expr;
+
+fn program(defs: &str, expr: &str) -> Program {
+    let mut c = Codebase::open_in_memory().unwrap();
+    if !defs.is_empty() {
+        c.define(defs).unwrap();
+    }
+    let cx = c.eval_context().unwrap();
+    let d = check_expr(cx.env(), &parse_expr(expr).unwrap()).unwrap();
+    let p = lower(&c, &cx.convert(&d).unwrap()).unwrap();
+    p.validate().unwrap();
+    p
+}
+
+#[test]
+fn constants_use_the_interpreters_encoding() {
+    assert_eq!(const_word(&Const::Int(-5)), Some(Word::int(-5).0 as i64));
+    assert_eq!(
+        const_word(&Const::Char('é')),
+        Some(Word::char('é').0 as i64)
+    );
+    assert_eq!(
+        const_word(&Const::Bool(true)),
+        Some(Word::bool(true).0 as i64)
+    );
+    assert_eq!(const_word(&Const::Unit), Some(Word::UNIT.0 as i64));
+    assert_eq!(const_word(&Const::Ctor(7)), Some(Word::ctor(7).0 as i64));
+    assert_eq!(const_word(&Const::Str("s".into())), None);
+}
+
+#[test]
+fn emits_functions_calls_joins_and_tables() {
+    let defs = "(data (List a) (Nil) (Cons a (List a)))\n\
+        (def len (fn (xs) (match xs ((Nil) 0) ((Cons _ t) (+ 1 (len t))))))\n\
+        (def loop (fn (n) (if (<= n 0) \"done\" (loop (- n 1)))))\n\
+        (def two (+ 1 1))";
+    let ll = emit(&program(
+        defs,
+        "(+ two (+ (len (Cons 1 (Nil))) (if (eq (loop 3) \"x\") 1 2)))",
+    ))
+    .unwrap();
+    for needle in [
+        "define internal fastcc i64 @f",
+        "tail call fastcc i64 @f",
+        "phi i64",
+        "call i64 @rt_ctor_tag(",
+        "call i64 @rt_p_add(",
+        "call i64 @rt_str_lit(",
+        "define internal fastcc i64 @global0()",
+        "@alang_ctor_names = constant [2 x ptr]",
+        "@alang_global_count = constant i64 1",
+        "define i64 @alang_entry()",
+        "c\"Cons\\00\"",
+    ] {
+        assert!(ll.contains(needle), "missing {needle:?} in\n{ll}");
+    }
+}
+
+#[test]
+fn closures_go_through_the_function_pointer() {
+    let ll = emit(&program("", "((fn (x) (fn (y) x)) 1 2)")).unwrap();
+    assert!(ll.contains("call ptr @rt_closure_fn("));
+    assert!(ll.contains("call i64 @rt_alloc_closure("));
+    assert!(ll.contains("tail call fastcc i64 %"));
+}
+
+/// When clang is available, every emitted module must at least compile to an object file.
+#[test]
+fn emitted_ir_is_accepted_by_clang() {
+    let Some(clang) = which_clang() else {
+        eprintln!("warning: clang not found; skipping");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("alang-emit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        ("", "(+ 1 2)"),
+        (
+            "(data (List a) (Nil) (Cons a (List a)))\n(def len (fn (xs) (match xs ((Nil) 0) ((Cons _ t) (+ 1 (len t))))))",
+            "(len (Cons \"a\" (Nil)))",
+        ),
+        ("", "(match \"hi\" (\"hi\" 1.5) (_ 2.5))"),
+        ("(def add (fn (a b) (+ a b)))", "(let ((f (add 1))) (f 2))"),
+        ("(def r (ref 0))", "(ref-get r)"),
+    ];
+    for (i, (defs, expr)) in cases.iter().enumerate() {
+        let path = dir.join(format!("m{i}.ll"));
+        std::fs::write(&path, emit(&program(defs, expr)).unwrap()).unwrap();
+        let o = std::process::Command::new(&clang)
+            .args(["-c", "-x", "ir", "-o"])
+            .arg(dir.join(format!("m{i}.o")))
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{expr}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn which_clang() -> Option<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join("clang"))
+        .find(|p| p.is_file())
+}

@@ -25,6 +25,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "alang-llvm"
+version = "0.1.0"
+dependencies = [
+ "alang-interp",
+ "alang-lower",
+ "alang-store",
+ "alang-syntax",
+ "alang-types",
+]
+
+[[package]]
 name = "alang-lower"
 version = "0.1.0"
 dependencies = [

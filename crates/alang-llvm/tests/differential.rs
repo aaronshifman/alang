@@ -1,0 +1,213 @@
+#![allow(clippy::result_large_err)]
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use alang_interp::{Config, EvalOutcome, eval};
+use alang_llvm::*;
+use alang_store::Codebase;
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+fn have_clang() -> bool {
+    let ok = find_clang().is_some();
+    if !ok {
+        eprintln!("warning: clang not found; skipping differential tests");
+    }
+    ok
+}
+
+fn interp_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../alang-interp")
+}
+
+/// Builds and runs `main` from the interpreter crate's directory (for relative fixture paths).
+fn native(c: &Codebase, args: &[&str]) -> (String, String, i32) {
+    let d = std::env::temp_dir().join(format!(
+        "alang-diff-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    let out = d.join("prog");
+    build(c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let o = Command::new(&out)
+        .args(args)
+        .current_dir(interp_dir())
+        .env("ALANG_CHECK_LEAKS", "1")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+        o.status.code().unwrap_or(-1),
+    )
+}
+
+fn codebase(src: &str) -> Codebase {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(src).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    c
+}
+
+/// Every interpreter corpus program prints the same thing natively, exits 0 and leaks nothing.
+#[test]
+fn corpus_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let dir = interp_dir().join("tests/corpus");
+    let mut ran = 0;
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    paths.sort();
+    for p in paths
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "alang"))
+    {
+        let c = codebase(&std::fs::read_to_string(&p).unwrap());
+        let expected = std::fs::read_to_string(p.with_extension("out")).unwrap();
+        let (out, err, code) = native(&c, &[]);
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (expected.as_str(), "", 0),
+            "{}",
+            p.display()
+        );
+        ran += 1;
+    }
+    assert_eq!(ran, 9);
+}
+
+/// Each fault has the same code in both backends.
+#[test]
+fn faults_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let cases = [
+        (
+            "(def main (fn () (let ((x (/ 1 0))) unit)))",
+            "eval.div_by_zero",
+        ),
+        (
+            "(def main (fn () (let ((x (% 1 0))) unit)))",
+            "eval.div_by_zero",
+        ),
+        (
+            "(def main (fn () (let ((x (array-get (array-new 1 0) 5))) unit)))",
+            "eval.index_out_of_bounds",
+        ),
+        (
+            "(def main (fn () (let ((x (array-new -1 0))) unit)))",
+            "eval.index_out_of_bounds",
+        ),
+        (
+            "(def main (fn () (let ((x (string-char-at \"é\" 1))) unit)))",
+            "eval.string_index",
+        ),
+        (
+            "(def main (fn () (let ((x (substring \"abc\" 2 1))) unit)))",
+            "eval.string_index",
+        ),
+        (
+            "(def main (fn () (let ((x (int->char -1))) unit)))",
+            "eval.invalid_char",
+        ),
+        ("(def main (fn () (panic \"boom\")))", "eval.panic"),
+        (
+            "(def main (fn () (let ((x (read-file \"/nonexistent/alang\"))) unit)))",
+            "eval.io",
+        ),
+        (
+            "(def a (+ b 1))\n(def b (+ a 1))\n(def main (fn () (let ((x a)) unit)))",
+            "eval.cyclic_init",
+        ),
+        (
+            "(def main (fn () (let ((x (array-new 4611686018427387903 0))) unit)))",
+            "eval.out_of_memory",
+        ),
+        (
+            "(def f (fn (n) (+ 1 (f n))))\n(def main (fn () (let ((x (f 0))) unit)))",
+            "eval.stack_overflow",
+        ),
+    ];
+    for (src, code) in cases {
+        let c = codebase(src);
+        let ds = eval(&c, "(main unit)", &Config::default()).unwrap_err();
+        assert_eq!(ds[0].code, code, "interpreter: {src}");
+        let (_, err, status) = native(&c, &[]);
+        assert_eq!(status, 101, "{src}: {err}");
+        assert!(err.starts_with(&format!("error[{code}]")), "{src}: {err}");
+    }
+}
+
+/// `show` on floats matches the interpreter (Rust's `{:?}` plus the `.0` rule) byte for byte.
+#[test]
+fn float_formatting_matches() {
+    if !have_clang() {
+        return;
+    }
+    let xs = [
+        "0.0",
+        "-0.0",
+        "1.0",
+        "-2.5",
+        "0.1",
+        "0.30000000000000004",
+        "123.456",
+        "1.0e15",
+        "1.0e16",
+        "1.5e16",
+        "0.0001",
+        "0.00001",
+        "9.9e-5",
+        "1.0e-7",
+        "1.5e-7",
+        "5.0e-324",
+        "1.7976931348623157e308",
+        "3.141592653589793",
+        "100.0",
+        "1.0e21",
+        "123456789.125",
+        "2.2250738585072014e-308",
+    ];
+    let body: Vec<String> = xs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| format!("(u{i} (println (show {x})))"))
+        .collect();
+    let src = format!("(def main (fn () (let ({}) unit)))", body.join(" "));
+    let c = codebase(&src);
+    let interp = eval(&c, "(main unit)", &Config::default()).unwrap();
+    assert_eq!(interp.outcome, EvalOutcome::Value("unit".into()));
+    let (out, err, code) = native(&c, &[]);
+    assert_eq!((out, err, code), (interp.stdout, String::new(), 0));
+}
+
+/// Tail calls run in constant stack: 50M iterations would overflow even the 1 GiB stack.
+#[test]
+fn tail_calls_are_real() {
+    if !have_clang() {
+        return;
+    }
+    let c = codebase(
+        "(def spin (fn (n) (if (<= n 0) \"done\" (spin (- n 1)))))\n(def main (fn () (println (spin 50000000))))",
+    );
+    assert_eq!(native(&c, &[]), ("done\n".into(), String::new(), 0));
+}
+
+#[test]
+fn args_reach_the_program() {
+    if !have_clang() {
+        return;
+    }
+    let c = codebase(
+        "(def main (fn () (let ((a (args unit))) (println (string-append (array-get a 0) (array-get a 1))))))",
+    );
+    assert_eq!(native(&c, &["x", "y"]).0, "xy\n");
+}

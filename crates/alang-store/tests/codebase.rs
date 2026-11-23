@@ -420,3 +420,31 @@ fn dependents_are_not_left_on_stale_versions() {
         assert_eq!(deps, ["g", "k"], "{j}");
     }
 }
+
+/// s and f are aliases, so g (in todo after s changes) still reaches f's member through s. Making
+/// f use g absorbs g, which no longer checks; the error says why g was re-checked.
+#[test]
+fn absorbed_failures_explain_the_recheck() {
+    let mut c = cb();
+    c.define("(def s 1)").unwrap();
+    c.define("(def f 1)").unwrap();
+    c.define("(def g (+ f s))").unwrap();
+    let u = c.update("s", "(def s \"x\")").unwrap();
+    assert_eq!(u.todo.len(), 1);
+    assert_eq!(u.todo[0].name, "g");
+    let ds = c.update("f", "(def f (if (eq g 0) 1 2))").unwrap_err();
+    let d = ds
+        .iter()
+        .find(|d| {
+            d.path
+                .as_deref()
+                .is_some_and(|p| p == "g" || p.starts_with("g/"))
+        })
+        .unwrap_or_else(|| panic!("no diagnostic rooted at g: {ds:?}"));
+    assert!(
+        d.hint.as_deref().is_some_and(|h| h.contains(
+            "`g` was re-checked with `f` because the update makes them mutually recursive"
+        )),
+        "{d:?}"
+    );
+}

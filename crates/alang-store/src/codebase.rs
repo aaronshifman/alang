@@ -50,6 +50,9 @@ pub struct TodoItem {
     pub reason: String,
 }
 
+/// The outcome of an update. A name can appear in both `moved` and `todo`: it moved (its entry
+/// in `moved` runs from its first to its last new version), and it still needs work against the
+/// newest definitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Updated {
     pub moved: Vec<Moved>,
@@ -466,6 +469,28 @@ fn absorbed(conn: &Connection, kind: Kind, p: &Prepared) -> DbResult<Vec<String>
     Ok(out)
 }
 
+/// Adds a hint to every diagnostic rooted at an absorbed name, saying why it was re-checked.
+fn explain_absorbed(ds: Vec<Diagnostic>, name: &str, absorbed: &[String]) -> Vec<Diagnostic> {
+    ds.into_iter()
+        .map(|d| {
+            let root = d.path.as_deref().and_then(|p| {
+                absorbed
+                    .iter()
+                    .find(|a| p == a.as_str() || p.starts_with(&format!("{a}/")))
+            });
+            let Some(a) = root else { return d };
+            let why = format!(
+                "`{a}` was re-checked with `{name}` because the update makes them mutually recursive"
+            );
+            let hint = match &d.hint {
+                Some(h) => format!("{h}; {why}"),
+                None => why,
+            };
+            d.hint(hint)
+        })
+        .collect()
+}
+
 /// One entry per name, from its first old member to its last new one; names that ended where
 /// they started are dropped.
 fn merge_moves(moved: Vec<Moved>) -> Vec<Moved> {
@@ -529,6 +554,13 @@ impl Codebase {
 
     /// Replaces `name` with the single form in `source`, then re-checks everything that depends
     /// on it (see the plan's design decisions).
+    ///
+    /// If the new form would close a cycle, the current names on that cycle are re-checked with
+    /// it as one mutually recursive group ("absorbed"); if any of them fails, the update fails.
+    ///
+    /// Known limitation: absorption is decided over members, not source names. A name that
+    /// reaches the replaced member only through an alias (and is in todo, still pointing at an
+    /// old version) can be absorbed and make the update fail. Workaround: fix that name first.
     pub fn update(&mut self, name: &str, source: &str) -> Res<Updated> {
         let forms = parse_program(source)?;
         let form = match forms.as_slice() {
@@ -565,14 +597,17 @@ impl Codebase {
         }
         // Names on a cycle the new form would close are absorbed into the batch, so the checker
         // groups them with it; repeat until the batch stops growing.
+        let mut absorbed_names: Vec<String> = Vec::new();
         let p = loop {
-            let p = prepare(&tx, forms.clone())?;
+            let p = prepare(&tx, forms.clone())
+                .map_err(|ds| explain_absorbed(ds, name, &absorbed_names))?;
             let extra = absorbed(&tx, kind, &p).map_err(one)?;
             if extra.is_empty() {
                 break p;
             }
             for n in extra {
                 forms.push(stored_form(&tx, kind, &n).map_err(one)?);
+                absorbed_names.push(n);
             }
         };
         store(&tx, &p).map_err(one)?;

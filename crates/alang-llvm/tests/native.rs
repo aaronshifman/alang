@@ -131,3 +131,34 @@ fn deep_mutual_tail_calls_through_closures() {
     assert_eq!(run(src, &[]), ("ok\n".into(), String::new(), 0));
     eprintln!("deep_mutual_tail_calls_through_closures: {:?}", t.elapsed());
 }
+
+#[test]
+fn every_primitive() {
+    if !have_clang() {
+        return;
+    }
+    let src = include_str!("../../alang-interp/tests/corpus/prims.alang");
+    let expected = include_str!("../../alang-interp/tests/corpus/prims.out");
+    assert_eq!(run(src, &[]), (expected.to_string(), String::new(), 0));
+    let src = include_str!("../../alang-interp/tests/corpus/structural.alang");
+    let expected = include_str!("../../alang-interp/tests/corpus/structural.out");
+    assert_eq!(run(src, &[]), (expected.to_string(), String::new(), 0));
+    let floats = "(def main (fn () (let ((a (println (show (+. 0.1 0.2)))) (b (println (show (-. 1.0 3.5)))) \
+        (c (println (show (*. 1.0e20 10.0)))) (d (println (show (<=. 1.0 1.0)))) (e (println (show (>. 1.0 2.0)))) \
+        (f (println (show (>=. 2.0 2.0)))) (g (println (show (float->int (/. 1.0 0.0)))))) unit)))";
+    assert_eq!(
+        run(floats, &[]).0,
+        "0.30000000000000004\n-2.5\n1.0e21\ntrue\nfalse\ntrue\n4611686018427387903\n"
+    );
+    let arr = "(def main (fn () (let ((a (array-new 2 \"x\")) (u (array-set! a 0 \"y\")) (w (array-push! a \"z\")) \
+        (r (ref a)) (v (println (show (ref-get r))))) unit)))";
+    assert_eq!(run(arr, &[]).0, "(array \"y\" \"x\" \"z\")\n");
+    assert_eq!(
+        run(
+            "(def main (fn () (println (show (array-length (args unit))))))",
+            &["a", "b"]
+        )
+        .0,
+        "2\n"
+    );
+}

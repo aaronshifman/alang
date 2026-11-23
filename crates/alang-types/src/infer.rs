@@ -271,10 +271,19 @@ impl<'e> Checker<'e> {
                 self.done(c, ty, expected, path)
             }
             Expr::Quote(inner) => {
+                // Against an expected `(Code T)`, check the body against `T`, so that what is
+                // known about `T` (e.g. for a GADT match) reaches it.
+                let body_expected = expected.and_then(|exp| match self.tvs.resolve(exp) {
+                    Ty::Con(n, mut args) if n == "Code" && args.len() == 1 => args.pop(),
+                    _ => None,
+                });
                 self.stage += 1;
-                let r = self.synth(inner, None, &path.quoted());
+                let r = self.synth(inner, body_expected.as_ref(), &path.quoted());
                 self.stage -= 1;
                 let (c, t) = r?;
+                if body_expected.is_some() {
+                    return Ok((Core::Quote(Box::new(c)), Ty::app("Code", vec![t])));
+                }
                 self.done(
                     Core::Quote(Box::new(c)),
                     Ty::app("Code", vec![t]),

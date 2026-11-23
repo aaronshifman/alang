@@ -128,3 +128,24 @@ fn splices_can_use_refinements_from_their_own_stage() {
         "(forall (t) (-> (Expr t) t (Code Int)))"
     );
 }
+
+const EXPR: &str = "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))) \
+                    (Add : (-> (Expr Int) (Expr Int) (Expr Int))) \
+                    (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a)))))\n";
+
+#[test]
+fn quote_checks_against_an_expected_code_type() {
+    let checked = check_program(
+        &Env::new(),
+        &parse_program(&format!(
+            "{EXPR}(def q : (Code (-> (Expr Int) Int)) (quote (fn (e) (match e ((Lit n) n) \
+             ((Add _ _) 0) ((If _ _ _) 0)))))"
+        ))
+        .unwrap(),
+    )
+    .unwrap_or_else(|ds| panic!("{ds:?}"));
+    assert_eq!(
+        type_text(&checked.defs[0].scheme.to_surface()),
+        "(Code (-> (Expr Int) Int))"
+    );
+}

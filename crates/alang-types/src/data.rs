@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use alang_syntax::{AstPath, CtorDecl, DataDecl, Diagnostic};
 
-use crate::annot::convert_type;
+use crate::annot::{annotation_scheme, convert_type};
 use crate::env::{CtorInfo, DataInfo, Env, TypeInfo};
 use crate::ty::{Scheme, SchemeVar, Ty};
 use crate::unify::ConInfo;
@@ -80,18 +80,8 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
         let mut ctors = Vec::new();
         for (i, c) in d.ctors.iter().enumerate() {
             let cpath = path.ctor(i);
-            let (name, fields) = match c {
-                CtorDecl::Plain { name, fields } => (name, fields),
-                CtorDecl::Gadt { name, .. } => {
-                    errs.push(
-                        Diagnostic::new(
-                            "type.unsupported",
-                            format!("GADT constructor `{name}` is not supported yet"),
-                        )
-                        .at_path(&cpath),
-                    );
-                    continue;
-                }
+            let name = match c {
+                CtorDecl::Plain { name, .. } | CtorDecl::Gadt { name, .. } => name,
             };
             if env.ctors.contains_key(name) {
                 errs.push(
@@ -103,31 +93,78 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                 );
                 continue;
             }
-            let mut tys = Vec::new();
-            let mut ok = true;
-            for (j, f) in fields.iter().enumerate() {
-                match convert_type(env, f, &lookup, &cpath.field(j)) {
-                    Ok(t) => tys.push(t),
-                    Err(e) => {
-                        errs.push(e);
-                        ok = false;
+            let (fields, result_args, scheme) = match c {
+                CtorDecl::Plain { fields, .. } => {
+                    let mut tys = Vec::new();
+                    let mut ok = true;
+                    for (j, f) in fields.iter().enumerate() {
+                        match convert_type(env, f, &lookup, &cpath.field(j)) {
+                            Ok(t) => tys.push(t),
+                            Err(e) => {
+                                errs.push(e);
+                                ok = false;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let scheme = Scheme {
+                        vars: scheme_vars.clone(),
+                        ty: Ty::fun_n(tys.clone(), result.clone()),
+                    };
+                    (
+                        tys,
+                        (0..d.params.len() as u32).map(Ty::Gen).collect::<Vec<_>>(),
+                        scheme,
+                    )
+                }
+                CtorDecl::Gadt { sig, .. } => {
+                    let spath = cpath.sig();
+                    let s = match annotation_scheme(env, sig, &spath) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            errs.push(e);
+                            continue;
+                        }
+                    };
+                    let mut fields = Vec::new();
+                    let mut cur = s.ty.clone();
+                    while let Ty::Fun(a, r) = cur {
+                        fields.push(*a);
+                        cur = *r;
+                    }
+                    match cur {
+                        Ty::Con(n, args) if n == d.name && args.len() == d.params.len() => {
+                            (fields, args, s)
+                        }
+                        _ => {
+                            errs.push(
+                                Diagnostic::new(
+                                    "type.gadt_bad_result",
+                                    format!("constructor `{name}` must construct a `{}`", d.name),
+                                )
+                                .at_path(&spath)
+                                .hint(format!(
+                                    "the signature's final result must be `{}` applied to {} type argument(s)",
+                                    d.name,
+                                    d.params.len()
+                                )),
+                            );
+                            continue;
+                        }
                     }
                 }
-            }
-            if !ok {
-                continue;
-            }
+            };
             let index = ctors.len();
             env.ctors.insert(name.clone(), (d.name.clone(), index));
             ctors.push(CtorInfo {
                 name: name.clone(),
                 type_name: d.name.clone(),
                 index,
-                scheme: Scheme {
-                    vars: scheme_vars.clone(),
-                    ty: Ty::fun_n(tys.clone(), result.clone()),
-                },
-                fields: tys,
+                fields,
+                result: result_args,
+                scheme,
             });
         }
         if let Some(TypeInfo::Data(info)) = env.types.get_mut(&d.name) {
@@ -146,10 +183,10 @@ fn compute_first_order(env: &mut Env, batch: &[String]) {
         let mut changed = false;
         for name in batch {
             let still_fo = match env.data(name) {
-                Some(d) if d.first_order => d
-                    .ctors
-                    .iter()
-                    .all(|c| c.fields.iter().all(|f| field_first_order(env, f))),
+                Some(d) if d.first_order => d.ctors.iter().all(|c| {
+                    !c.existentials().contains(&true)
+                        && c.fields.iter().all(|f| field_first_order(env, f))
+                }),
                 _ => continue,
             };
             if !still_fo {

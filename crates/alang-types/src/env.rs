@@ -13,10 +13,45 @@ pub struct CtorInfo {
     /// constructor with errors is skipped, so never derive source paths from `index`, and never
     /// store a declaration that had errors.
     pub index: usize,
-    /// Field types; `Gen(i)` is the data type's i-th parameter.
+    /// Field types; `Gen(i)` is the i-th variable of `scheme`.
     pub fields: Vec<Ty>,
-    /// `(forall (params) (-> fields... (T params)))`.
+    /// The arguments of the constructor's result type, in terms of `scheme`'s variables. For an
+    /// ordinary constructor these are exactly the data type's parameters, `Gen(0..n)`.
+    pub result: Vec<Ty>,
+    /// `(forall (vars) (-> fields... (T result...)))`. For an ordinary constructor the variables
+    /// are the data type's parameters.
     pub scheme: Scheme,
+}
+
+impl CtorInfo {
+    /// Whether matching this constructor can refine types: its result arguments are not all
+    /// distinct scheme variables (a GADT constructor such as `Lit : (-> Int (Expr Int))`).
+    pub fn refines(&self) -> bool {
+        let mut seen = Vec::new();
+        !self.result.iter().all(|r| match r {
+            Ty::Gen(i) if !seen.contains(i) => {
+                seen.push(*i);
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Per scheme variable: whether it appears in no result argument (an existential type).
+    pub fn existentials(&self) -> Vec<bool> {
+        (0..self.scheme.vars.len() as u32)
+            .map(|i| !self.result.iter().any(|r| mentions_gen(r, i)))
+            .collect()
+    }
+}
+
+fn mentions_gen(t: &Ty, i: u32) -> bool {
+    match t {
+        Ty::Gen(j) => *j == i,
+        Ty::Con(_, xs) => xs.iter().any(|x| mentions_gen(x, i)),
+        Ty::Fun(a, r) => mentions_gen(a, i) || mentions_gen(r, i),
+        Ty::Var(_) | Ty::Skolem(..) => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

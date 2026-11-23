@@ -115,9 +115,19 @@ fn data_errors_have_codes_and_paths() {
             "T/ctor[0]/field[0]",
         ),
         (
-            "(data (E t) (Lit : (-> Int (E Int))))",
-            "type.unsupported",
-            "E/ctor[0]",
+            "(data (E t) (Lit : (-> Int Int)))",
+            "type.gadt_bad_result",
+            "E/ctor[0]/sig",
+        ),
+        (
+            "(data (E t) (Lit : (-> Int (E Int Int))))",
+            "type.kind_mismatch",
+            "E/ctor[0]/sig/result",
+        ),
+        (
+            "(data (E t) (Lit : (-> t (E Int))))",
+            "type.unbound_type_var",
+            "E/ctor[0]/sig/arg[0]",
         ),
     ];
     for (src, code, path) in cases {
@@ -142,4 +152,48 @@ fn constructors_are_unique_across_batches() {
 fn unknown_field_type_suggests() {
     let (_, errs) = check("(data T (A Strin))");
     assert_eq!(errs[0].hint.as_deref(), Some("did you mean `String`?"));
+}
+
+const EXPR: &str = "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))) \
+                    (Add : (-> (Expr Int) (Expr Int) (Expr Int))) \
+                    (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a)))))";
+
+#[test]
+fn gadt_constructors_have_their_own_schemes() {
+    let (env, errs) = check(EXPR);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(ctor_type(&env, "Lit"), "(-> Int (Expr Int))");
+    assert_eq!(
+        ctor_type(&env, "If"),
+        "(forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a)))"
+    );
+    let lit = env.ctor("Lit").unwrap();
+    assert_eq!(lit.result, vec![Ty::int()]);
+    assert_eq!(lit.fields, vec![Ty::int()]);
+    assert!(lit.refines());
+    assert!(!env.ctor("If").unwrap().refines());
+    assert!(env.data("Expr").unwrap().first_order);
+}
+
+#[test]
+fn ordinary_constructors_have_parameter_results() {
+    let (env, _) =
+        check("(data (Pair a b) (Pair a b))\n(data (Box a) (B : (forall (x) (-> x (Box x)))))");
+    let p = env.ctor("Pair").unwrap();
+    assert_eq!(p.result, vec![Ty::Gen(0), Ty::Gen(1)]);
+    assert!(!p.refines());
+    assert!(!env.ctor("B").unwrap().refines());
+}
+
+#[test]
+fn existential_constructors() {
+    let (env, errs) =
+        check("(data Showable (MkShowable : (forall (a) (-> a (-> a String) Showable))))");
+    assert!(errs.is_empty(), "{errs:?}");
+    let c = env.ctor("MkShowable").unwrap();
+    assert_eq!(c.existentials(), vec![true]);
+    assert!(!c.refines());
+    assert!(!env.data("Showable").unwrap().first_order);
+    let (env, _) = check(EXPR);
+    assert_eq!(env.ctor("If").unwrap().existentials(), vec![false]);
 }

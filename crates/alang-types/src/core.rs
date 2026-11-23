@@ -27,7 +27,9 @@ pub enum Core {
         name: String,
         inst: Vec<Ty>,
     },
-    /// A saturated constructor application. `index` is the constructor's runtime tag.
+    /// A saturated constructor application. `index` is the constructor's runtime tag. `inst`
+    /// instantiates the constructor's scheme variables (for ordinary constructors, those are the
+    /// data type's parameters).
     Ctor {
         name: String,
         type_name: String,

@@ -443,7 +443,10 @@ impl<'e> Checker<'e> {
         for (i, (a, f)) in args.iter().zip(&info.fields).enumerate() {
             cargs.push(self.synth(a, Some(&subst_gen(f, &inst)), &path.arg(i))?.0);
         }
-        let ty = Ty::Con(info.type_name.clone(), inst.clone());
+        let ty = Ty::Con(
+            info.type_name.clone(),
+            info.result.iter().map(|r| subst_gen(r, &inst)).collect(),
+        );
         let core = Core::Ctor {
             name: name.to_string(),
             type_name: info.type_name.clone(),
@@ -539,7 +542,10 @@ impl<'e> Checker<'e> {
                 let (_, inst) = self.tvs.instantiate(&info.scheme, self.level);
                 self.unify_at(
                     expected,
-                    &Ty::Con(info.type_name.clone(), inst.clone()),
+                    &Ty::Con(
+                        info.type_name.clone(),
+                        info.result.iter().map(|r| subst_gen(r, &inst)).collect(),
+                    ),
                     path,
                 )?;
                 let mut out = Vec::new();

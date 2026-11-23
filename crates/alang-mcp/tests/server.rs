@@ -1,0 +1,224 @@
+//! The MCP server in-process, driven by rmcp's own client over an in-memory duplex pipe.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use alang_mcp::server::INSTRUCTIONS;
+use alang_mcp::{AlangServer, Worker, tools};
+use rmcp::{
+    RoleClient, ServiceExt,
+    model::{CallToolRequestParams, CallToolResult},
+    service::RunningService,
+};
+use serde_json::{Value, json};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+struct Fx {
+    dir: PathBuf,
+    client: RunningService<RoleClient, ()>,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn fx() -> Fx {
+    let dir = std::env::temp_dir().join(format!(
+        "alang-mcp-server-it-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let worker = Worker::open(dir.join("code.db")).unwrap();
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        let s = AlangServer::new(worker).serve(server_io).await.unwrap();
+        let _ = s.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+    Fx { dir, client }
+}
+
+impl Fx {
+    async fn raw(&self, tool: &str, args: Value) -> CallToolResult {
+        let args = args.as_object().unwrap().clone();
+        self.client
+            .call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(args))
+            .await
+            .unwrap_or_else(|e| panic!("{tool}: {e:?}"))
+    }
+
+    /// Calls `tool` and returns the parsed `{"ok", "errors"}` body and whether it was an error.
+    async fn call(&self, tool: &str, args: Value) -> (Value, bool) {
+        let r = self.raw(tool, args).await;
+        assert_eq!(r.content.len(), 1);
+        let text = &r.content[0].as_text().expect("a text block").text;
+        let body: Value = serde_json::from_str(text).unwrap();
+        (body, r.is_error == Some(true))
+    }
+
+    async fn ok(&self, tool: &str, args: Value) -> Value {
+        let (body, is_error) = self.call(tool, args).await;
+        assert!(!is_error, "{tool}: {body}");
+        assert_eq!(body["errors"], json!([]), "{tool}: {body}");
+        body["ok"].clone()
+    }
+
+    async fn eval(&self, expr: &str) -> Value {
+        self.ok("eval", json!({ "expr": expr })).await
+    }
+}
+
+/// Asserts that `snippet` appears in the instructions verbatim.
+fn shown(snippet: &str) -> &str {
+    assert!(
+        INSTRUCTIONS.contains(snippet),
+        "not in the instructions: {snippet}"
+    );
+    snippet
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_tools_and_advertises_them() {
+    let f = fx().await;
+    let info = f.client.peer_info().expect("server info");
+    assert!(info.capabilities.tools.is_some());
+    let server = info.server_info.as_ref().unwrap();
+    assert_eq!(server.name, "alang");
+    assert_eq!(server.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(info.instructions.as_deref(), Some(INSTRUCTIONS));
+
+    let listed = f.client.list_all_tools().await.unwrap();
+    let mut names: Vec<String> = listed.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    let mut want: Vec<String> = tools::TOOLS.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    assert_eq!(names, want);
+    for t in &listed {
+        assert!(
+            t.description
+                .as_deref()
+                .is_some_and(|d| d.contains("Result")),
+            "{}",
+            t.name
+        );
+    }
+    let define = listed.iter().find(|t| t.name == "define").unwrap();
+    assert!(
+        define
+            .input_schema
+            .get("properties")
+            .unwrap()
+            .get("source")
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn define_and_eval_over_mcp() {
+    let f = fx().await;
+    let items = f
+        .ok("define", json!({"source": "(def inc (fn (x) (+ x 1)))"}))
+        .await;
+    assert_eq!(items["items"][0]["name"], "inc");
+    assert_eq!(items["items"][0]["type"], "(-> Int Int)");
+    assert_eq!(
+        f.eval("(inc 41)").await,
+        json!({"value": "42", "type": "Int", "stdout": ""})
+    );
+
+    // Errors come back as `isError` with structured diagnostics and a null result.
+    let (body, is_error) = f.call("define", json!({"source": "(def inc 1)"})).await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["ok"], Value::Null);
+    assert_eq!(body["errors"][0]["code"], "store.name_exists");
+
+    // `typeof` is exposed under its own name, and `todo` takes no arguments.
+    assert_eq!(
+        f.ok("typeof", json!({"expr": "(fn (x) x)"})).await,
+        json!({"type": "(forall (a) (-> a a))"})
+    );
+    assert_eq!(f.ok("todo", json!({})).await, json!({"items": []}));
+}
+
+/// Every example in the instructions, defined or evaluated through the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_instructions_examples_work() {
+    let f = fx().await;
+    for src in [
+        "(data (List a) (Nil) (Cons a (List a)))",
+        "(data (Expr t) (Lit : (-> Int (Expr Int))) (IsZero : (-> (Expr Int) (Expr Bool))))",
+        "(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))",
+        "(def inc : (-> Int Int) (fn (x) (+ x 1)))",
+        "(def ev : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((IsZero x) (eq (ev x) 0)))))",
+        "(def two (quote 2))",
+        "(def four (splice (quote (+ (splice two) (splice two)))))",
+        "(def main (fn () (println \"hello\")))",
+    ] {
+        f.ok("define", json!({ "source": shown(src) })).await;
+    }
+
+    let cases: &[(&str, &str, &str)] = &[
+        ("42", "42", "Int"),
+        ("-7", "-7", "Int"),
+        ("1.5", "1.5", "Float"),
+        ("\"text\"", "\"text\"", "String"),
+        ("#\\a", "#\\a", "Char"),
+        ("true", "true", "Bool"),
+        ("false", "false", "Bool"),
+        ("unit", "unit", "Unit"),
+        ("(let ((x 1) (y 2)) (* x y))", "2", "Int"),
+        ("(if (< 1 2) \"yes\" \"no\")", "\"yes\"", "String"),
+        ("(the Int 5)", "5", "Int"),
+        (
+            "(match (Cons 1 (Nil)) ((Cons h _) h) ((Nil) 0))",
+            "1",
+            "Int",
+        ),
+        ("(length (Cons 1 (Nil)))", "1", "Int"),
+        ("(ev (IsZero (Lit 0)))", "true", "Bool"),
+        ("four", "4", "Int"),
+    ];
+    for (expr, value, ty) in cases {
+        let r = f.eval(shown(expr)).await;
+        assert_eq!(r["value"], *value, "{expr}: {r}");
+        assert_eq!(r["type"], *ty, "{expr}: {r}");
+    }
+    for (expr, ty) in [
+        ("(fn (x y) (+ x y))", "(-> Int Int Int)"),
+        ("((fn (x y) (+ x y)) 1)", "(-> Int Int)"),
+        ("(Nil)", "(forall (a) (List a))"),
+        ("(Cons 1 (Nil))", "(List Int)"),
+        ("(quote 2)", "(Code Int)"),
+    ] {
+        let r = f.ok("typeof", json!({ "expr": shown(expr) })).await;
+        assert_eq!(r["type"], ty, "{expr}");
+    }
+    let r = f.eval("(main)").await;
+    assert_eq!(r["stdout"], "hello\n");
+    assert_eq!(r["type"], "Unit");
+
+    // A bare constructor is an error, as the instructions say.
+    let (body, is_error) = f.call("eval", json!({"expr": "Nil"})).await;
+    assert!(is_error);
+    assert_eq!(body["errors"][0]["code"], "parse.bare_constructor");
+
+    // The diagnostic shape shown: a type error inside `length`'s second arm.
+    let (body, is_error) = f
+        .call(
+            "update",
+            json!({
+                "name": "length",
+                "source": "(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) \"x\"))))",
+            }),
+        )
+        .await;
+    assert!(is_error, "{body}");
+    let d = &body["errors"][0];
+    assert_eq!(d["code"], *shown("type.mismatch"));
+    assert_eq!(d["path"], *shown("length/body/fn-body/arm[1]/rhs"));
+}

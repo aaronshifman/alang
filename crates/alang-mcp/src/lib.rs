@@ -2,7 +2,9 @@
 //! The alang MCP server: a codebase worker, the tools agents call, and the interaction log.
 
 pub mod log;
+pub mod server;
 pub mod tools;
 pub mod worker;
 
+pub use server::{AlangServer, serve};
 pub use worker::{Reply, State, Worker};

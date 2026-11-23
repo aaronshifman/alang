@@ -820,12 +820,58 @@ impl Codebase {
         Ok(EvalContext::new(load_view(&self.conn, &[])?))
     }
 
-    fn lookup(&self, name: &str) -> Result<(Kind, MemberRef), Diagnostic> {
+    /// Finds the member `name` refers to: a current name, a display name `Name#prefix` (a member
+    /// first stored as `Name` whose hash starts with the hex `prefix`), or a full hex hash, alone
+    /// for member 0 of its group or as `HASH:N` for member N. The third element is `name` when
+    /// it is a current name.
+    fn lookup(&self, name: &str) -> Result<(Kind, MemberRef, Option<String>), Diagnostic> {
         if let Some(m) = get_name(&self.conn, Kind::Term, name)? {
-            return Ok((Kind::Term, m));
+            return Ok((Kind::Term, m, Some(name.to_string())));
         }
         if let Some(m) = get_name(&self.conn, Kind::Data, name)? {
-            return Ok((Kind::Data, m));
+            return Ok((Kind::Data, m, Some(name.to_string())));
+        }
+        if let Some((display, prefix)) = name.split_once('#') {
+            let hex = |c: char| matches!(c, '0'..='9' | 'a'..='f');
+            let found: Vec<(Kind, MemberRef)> = if prefix.chars().all(hex) {
+                members_named(&self.conn, display)?
+                    .into_iter()
+                    .filter(|(_, m)| m.hash.to_string().starts_with(prefix))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            return match found.as_slice() {
+                [] => Err(not_found(&self.conn, name)),
+                [(kind, m)] => Ok((*kind, *m, None)),
+                _ => {
+                    let candidates: Vec<String> = found
+                        .iter()
+                        .map(|(_, m)| {
+                            format!("{display}#{} ({}:{})", m.hash.short(), m.hash, m.idx)
+                        })
+                        .collect();
+                    Err(Diagnostic::new(
+                        "store.ambiguous",
+                        format!(
+                            "`{name}` matches several members: {}",
+                            candidates.join(", ")
+                        ),
+                    )
+                    .at_path(&AstPath::root(name))
+                    .hint("use a longer hash prefix, or the full hash"))
+                }
+            };
+        }
+        let (hex, idx) = match name.split_once(':') {
+            Some((h, i)) => (h, i.parse::<u32>().ok()),
+            None => (name, Some(0)),
+        };
+        if let (Some(hash), Some(idx)) = (Hash::from_hex(hex), idx) {
+            let m = MemberRef { hash, idx };
+            if let Some(row) = member(&self.conn, m)? {
+                return Ok((row.kind, m, None));
+            }
         }
         Err(not_found(&self.conn, name))
     }
@@ -902,12 +948,29 @@ impl Codebase {
     }
 
     pub fn view(&self, name: &str) -> Result<Viewed, Diagnostic> {
-        let (kind, m) = self.lookup(name)?;
+        let (kind, m, current) = self.lookup(name)?;
         let view = load_view(&self.conn, &[])?;
-        let source =
-            name_source(&self.conn, kind, name)?.ok_or_else(|| internal("missing name source"))?;
+        // A member found by display name or hash is shown under a current name bound to it, if
+        // it has one, and otherwise under its display name with the source it was stored with.
+        let current = match current {
+            Some(n) => Some(n),
+            None => names_pointing_to(&self.conn, kind, &m.hash)?
+                .into_iter()
+                .find(|(_, r)| *r == m)
+                .map(|(n, _)| n),
+        };
+        let source = match &current {
+            Some(n) => {
+                name_source(&self.conn, kind, n)?.ok_or_else(|| internal("missing name source"))?
+            }
+            None => {
+                member(&self.conn, m)?
+                    .ok_or_else(|| internal("missing member row"))?
+                    .source
+            }
+        };
         Ok(Viewed {
-            item: self.item(&view, m, kind, Some(name.to_string()))?,
+            item: self.item(&view, m, kind, current)?,
             source,
         })
     }
@@ -928,13 +991,13 @@ impl Codebase {
     }
 
     pub fn dependents(&self, name: &str) -> Result<Vec<Item>, Diagnostic> {
-        let (_, m) = self.lookup(name)?;
+        let (_, m, _) = self.lookup(name)?;
         let view = load_view(&self.conn, &[])?;
         self.items_sorted(&view, dependents(&self.conn, m)?)
     }
 
     pub fn dependencies(&self, name: &str) -> Result<Vec<Item>, Diagnostic> {
-        let (_, m) = self.lookup(name)?;
+        let (_, m, _) = self.lookup(name)?;
         let view = load_view(&self.conn, &[])?;
         self.items_sorted(&view, dependencies(&self.conn, m)?)
     }

@@ -5,8 +5,8 @@ use alang_syntax::{AstPath, Diagnostic, parse_expr};
 use alang_types::{check_expr, type_text};
 
 use crate::budget::{Budget, Config, Fault};
-use crate::expand::{Phase, prepare};
-use crate::machine::{CapturedIo, Outcome, run};
+use crate::expand::{Expansions, Phase, prepare};
+use crate::machine::{CapturedIo, Io, Outcome, run};
 use crate::structural::show;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +25,19 @@ pub struct Evaluated {
 }
 
 pub fn eval(cb: &Codebase, src: &str, config: &Config) -> Result<Evaluated, Vec<Diagnostic>> {
+    eval_with(cb, src, config, &mut Expansions::default(), None)
+}
+
+/// `eval` with a caller-provided expansion cache. `io: None` captures the program's output into
+/// `Evaluated.stdout` (after any splice output). `Some(io)` sends the program's output to `io`
+/// instead; `Evaluated.stdout` then holds only splice output.
+pub fn eval_with(
+    cb: &Codebase,
+    src: &str,
+    config: &Config,
+    cache: &mut Expansions,
+    io: Option<&mut dyn Io>,
+) -> Result<Evaluated, Vec<Diagnostic>> {
     let e = parse_expr(src).map_err(|d| vec![d])?;
     let cx = cb.eval_context().map_err(|d| vec![d])?;
     let checked = check_expr(cx.env(), &e)?;
@@ -33,9 +46,22 @@ pub fn eval(cb: &Codebase, src: &str, config: &Config) -> Result<Evaluated, Vec<
     // One budget for everything: expanding splices, running the program and showing its value.
     // Splice output comes first in `stdout`.
     let mut budget = Budget::new(config);
-    let mut io = CapturedIo::default();
-    let prog = prepare(cb, &cx, &def, Phase::Eval, config, &mut budget, &mut io)?;
-    let (r, mut heap) = run(&prog, &mut io, config, &mut budget);
+    let mut captured = CapturedIo::default();
+    let prog = prepare(
+        cb,
+        &cx,
+        &def,
+        Phase::Eval,
+        config,
+        &mut budget,
+        &mut captured,
+        cache,
+    )?;
+    let (r, mut heap) = match io {
+        Some(io) => run(&prog, io, config, &mut budget),
+        None => run(&prog, &mut captured, config, &mut budget),
+    };
+    let io = captured;
     let outcome = match r {
         Ok(Outcome::Value(w)) => {
             let s = show(&heap, &prog, w, &mut budget)

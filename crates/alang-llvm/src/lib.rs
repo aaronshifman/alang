@@ -6,7 +6,7 @@ mod emit;
 
 use std::path::{Path, PathBuf};
 
-use alang_interp::{Budget, CapturedIo, Config, Phase, prepare};
+use alang_interp::{Budget, CapturedIo, Config, Expansions, Phase, prepare};
 use alang_store::Codebase;
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
 use alang_types::{check_expr, type_text};
@@ -25,6 +25,17 @@ pub struct Built {
 /// Splices run at build time under one default budget; what they print is discarded (the
 /// binary's output is only what `main` prints when it runs).
 pub fn build(cb: &Codebase, main: &str, out: &Path) -> Result<Built, Vec<Diagnostic>> {
+    build_with(cb, main, out, &mut Expansions::default())
+}
+
+/// `build` with a caller-provided expansion cache: expansions already in `cache` are reused and
+/// new ones are added to it.
+pub fn build_with(
+    cb: &Codebase,
+    main: &str,
+    out: &Path,
+    cache: &mut Expansions,
+) -> Result<Built, Vec<Diagnostic>> {
     let cx = cb.eval_context().map_err(|d| vec![d])?;
     let m = check_expr(cx.env(), &Expr::Var(main.to_string()))?;
     let ty = type_text(&m.scheme.to_surface());
@@ -64,6 +75,7 @@ pub fn build(cb: &Codebase, main: &str, out: &Path) -> Result<Built, Vec<Diagnos
         &config,
         &mut budget,
         &mut splice_output,
+        cache,
     )?;
     let ll = emit(&prog).map_err(|m| vec![Diagnostic::new("internal", m)])?;
     compile(&ll, out).map_err(|d| vec![d])?;

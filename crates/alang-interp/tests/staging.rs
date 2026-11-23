@@ -111,3 +111,35 @@ fn splice_output_comes_before_the_program_output() {
     let r = eval(&c, "(let ((u (println \"main\"))) k)", &Config::default()).unwrap();
     assert_eq!(r.stdout, "gen\nmain\n");
 }
+
+#[test]
+fn a_shared_expansion_cache_runs_each_splice_once() {
+    let c = cb("(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))");
+    let mut cache = Expansions::default();
+    let r = eval_with(&c, "k", &Config::default(), &mut cache, None).unwrap();
+    assert_eq!(r.stdout, "gen\n");
+    let r = eval_with(&c, "(+ k 1)", &Config::default(), &mut cache, None).unwrap();
+    assert!(!r.stdout.contains("gen"), "{r:?}");
+    assert_eq!(r.outcome, EvalOutcome::Value("2".into()));
+    // A cleared cache runs the splice again.
+    cache.clear();
+    let r = eval_with(&c, "k", &Config::default(), &mut cache, None).unwrap();
+    assert_eq!(r.stdout, "gen\n");
+}
+
+#[test]
+fn eval_with_an_io_sends_only_the_program_output_there() {
+    let c = cb("(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))");
+    let mut io = CapturedIo::default();
+    let r = eval_with(
+        &c,
+        "(let ((u (println \"main\"))) k)",
+        &Config::default(),
+        &mut Expansions::default(),
+        Some(&mut io),
+    )
+    .unwrap();
+    assert_eq!(r.stdout, "gen\n");
+    assert_eq!(io.stdout, "main\n");
+    assert_eq!(r.outcome, EvalOutcome::Value("1".into()));
+}

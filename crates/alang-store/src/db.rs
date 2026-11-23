@@ -314,6 +314,37 @@ pub(crate) fn member(conn: &Connection, m: MemberRef) -> DbResult<Option<MemberR
     .transpose()
 }
 
+/// Every member first stored under `display_name`, with its kind.
+pub(crate) fn members_named(
+    conn: &Connection,
+    display_name: &str,
+) -> DbResult<Vec<(Kind, MemberRef)>> {
+    let mut stmt = conn
+        .prepare("SELECT kind, hash, idx FROM members WHERE display_name = ?1 ORDER BY hash, idx")
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![display_name], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        })
+        .map_err(internal)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (k, h, i) = row.map_err(internal)?;
+        out.push((
+            Kind::parse(&k)?,
+            MemberRef {
+                hash: hash_of(h)?,
+                idx: i,
+            },
+        ));
+    }
+    Ok(out)
+}
+
 pub(crate) fn insert_dep(conn: &Connection, from: MemberRef, to: MemberRef) -> DbResult<()> {
     conn.execute(
         "INSERT OR IGNORE INTO deps (from_hash, from_idx, to_hash, to_idx) VALUES (?1, ?2, ?3, ?4)",

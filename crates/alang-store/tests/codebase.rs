@@ -728,3 +728,51 @@ fn rename_with_the_wrong_kind_says_so() {
         Some("`one` is a definition, not a data type")
     );
 }
+
+#[test]
+fn old_versions_can_be_looked_up_by_display_name_or_hash() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.define("(def g (+ f 1))").unwrap();
+    let old_g = c.view("g").unwrap().item;
+    let old_f = c.view("f").unwrap().item;
+    c.update("f", "(def f 2)").unwrap();
+    // The old `g` is reachable by its full hash, and its dependency is the old `f`.
+    let deps = c.dependencies(&old_g.hash.to_string()).unwrap();
+    assert_eq!(deps.len(), 1, "{deps:?}");
+    let f_name = &deps[0].name;
+    assert_eq!(f_name, &format!("f#{}", old_f.hash.short()));
+    // Its display name views the source it was stored with.
+    let v = c.view(f_name).unwrap();
+    assert_eq!(v.source, "(def f 1)");
+    assert_eq!(&v.item.name, f_name);
+    assert_eq!(v.item.hash, old_f.hash);
+    // So does its full hash, alone or with a member index.
+    let full = old_f.hash.to_string();
+    assert_eq!(c.view(&full).unwrap().source, "(def f 1)");
+    assert_eq!(c.view(&format!("{full}:0")).unwrap().source, "(def f 1)");
+    assert_eq!(c.dependents(f_name).unwrap().len(), 1);
+    // The current `f` is unaffected.
+    assert_eq!(c.view("f").unwrap().source, "(def f 2)");
+    // A prefix that matches nothing is not found; one that matches several is ambiguous.
+    let new_f = c.view("f").unwrap().item.hash.to_string();
+    let none = "0123456789abcdef"
+        .chars()
+        .find(|d| !full.starts_with(*d) && !new_f.starts_with(*d))
+        .unwrap();
+    assert_eq!(
+        code(c.view(&format!("f#{none}")).map_err(|d| vec![d])),
+        "store.not_found"
+    );
+    assert_eq!(
+        code(c.view("nope#0").map_err(|d| vec![d])),
+        "store.not_found"
+    );
+    let d = c.view("f#").unwrap_err();
+    assert_eq!(d.code, "store.ambiguous");
+    assert!(d.message.contains(&old_f.hash.short()), "{d:?}");
+    assert_eq!(
+        code(c.view(&format!("{full}:5")).map_err(|d| vec![d])),
+        "store.not_found"
+    );
+}

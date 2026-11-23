@@ -12,8 +12,8 @@ mod value;
 
 pub use budget::{Budget, Config, Fault};
 pub use code::{Code, CodeTerm, source, to_expr};
-pub use eval::{EvalOutcome, Evaluated, eval};
-pub use expand::{Phase, prepare};
+pub use eval::{EvalOutcome, Evaluated, eval, eval_with};
+pub use expand::{Expansions, Phase, prepare};
 pub use heap::{Heap, Obj};
 pub use machine::{CapturedIo, Io, Outcome, ProcessIo, run};
 pub use value::{Decoded, Word};

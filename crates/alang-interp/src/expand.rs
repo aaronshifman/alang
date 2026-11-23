@@ -32,12 +32,29 @@ impl Phase {
 
 type Key = (Hash, u32);
 
+/// A cache of expanded splice definitions, keyed by member. An expansion depends only on the
+/// member and the namespace it was expanded in, so a cache is sound for as long as the namespace
+/// does not change; whoever owns one clears it after any change.
+#[derive(Default)]
+pub struct Expansions {
+    done: HashMap<Key, HDef>,
+}
+
+impl Expansions {
+    pub fn clear(&mut self) {
+        self.done.clear();
+    }
+}
+
 /// Collects everything `entry` reaches, expands every top-level splice definition (running it in
 /// the interpreter and re-checking the code it generates), and lowers the result. `Phase::Build`
 /// forbids quotes that survive to runtime and uses `build.*` codes.
 ///
 /// Every splice run, and printing the code it generates, draws from the one `budget`, so the
 /// caller can run the program itself on what remains. What the splices print goes to `io`.
+/// Expansions already in `cache` are reused (their splices are not run again), and new ones are
+/// added to it.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     cb: &Codebase,
     cx: &EvalContext,
@@ -46,6 +63,7 @@ pub fn prepare(
     config: &Config,
     budget: &mut Budget,
     io: &mut CapturedIo,
+    cache: &mut Expansions,
 ) -> Result<Program, Vec<Diagnostic>> {
     let mut ex = Expander {
         cb,
@@ -54,7 +72,7 @@ pub fn prepare(
         config,
         budget,
         io,
-        done: HashMap::new(),
+        done: &mut cache.done,
         active: Vec::new(),
     };
     let mut col = collect(cb, entry).map_err(|d| vec![d])?;
@@ -77,8 +95,8 @@ struct Expander<'a> {
     budget: &'a mut Budget,
     /// Where the splices' output goes.
     io: &'a mut CapturedIo,
-    /// Expanded splice definitions.
-    done: HashMap<Key, HDef>,
+    /// Expanded splice definitions (the caller's cache).
+    done: &'a mut HashMap<Key, HDef>,
     /// The splice definitions being expanded, outermost first.
     active: Vec<Key>,
 }

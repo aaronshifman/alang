@@ -317,6 +317,21 @@ W rt_p_println(int32_t fid, W s) {
     if (out_tty) out_flush();
     return UNIT;
 }
+static void err_write(const char *b, size_t n) {
+    out_flush(); /* keep stdout and stderr in program order */
+    write_all(2, b, n);
+}
+W rt_p_eprint(int32_t fid, W s) {
+    Str *x = want_str(fid, s);
+    err_write(x->b, (size_t)x->len);
+    return UNIT;
+}
+W rt_p_eprintln(int32_t fid, W s) {
+    Str *x = want_str(fid, s);
+    err_write(x->b, (size_t)x->len);
+    write_all(2, "\n", 1);
+    return UNIT;
+}
 /* The process status for `(exit n)`: n when it fits a status byte (0..=255), otherwise 255. A
  * status is only 8 bits, so passing n through would make `(exit 256)` look like success. */
 static int exit_status(int64_t n) { return n >= 0 && n <= 255 ? (int)n : 255; }
@@ -563,6 +578,48 @@ static int valid_utf8(const unsigned char *b, size_t n) {
         i += k + 1;
     }
     return 1;
+}
+
+static char ibuf[1 << 16];
+static size_t ipos, iend;
+static int ieof;
+/* Refills ibuf; 0 at the end of input or on a read error (treated as the end, as in the interpreter). */
+static int in_fill(void) {
+    if (ieof) return 0;
+    for (;;) {
+        ssize_t r = read(0, ibuf, sizeof ibuf);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { ieof = 1; return 0; }
+        ipos = 0;
+        iend = (size_t)r;
+        return 1;
+    }
+}
+W rt_p_read_line(int32_t fid, W u) {
+    (void)u;
+    out_flush(); /* a prompt is visible before we block */
+    char *line = NULL;
+    size_t len = 0, cap = 0;
+    int any = 0;
+    for (;;) {
+        if (ipos == iend && !in_fill()) break;
+        any = 1;
+        char *nl = memchr(ibuf + ipos, '\n', iend - ipos);
+        size_t n = nl ? (size_t)(nl - (ibuf + ipos)) : iend - ipos;
+        if (len + n + 1 > cap) { cap = (len + n + 1) * 2; line = realloc(line, cap); if (!line) OOM(fid); }
+        memcpy(line + len, ibuf + ipos, n);
+        len += n;
+        ipos += n;
+        if (nl) { ipos++; break; }
+    }
+    if (!any) { free(line); return mk_ctor0(P_NONE); }
+    if (!valid_utf8((const unsigned char *)(line ? line : ""), len)) {
+        free(line);
+        rt_fault(fid, "eval.io", "cannot read stdin: stdin did not contain valid UTF-8");
+    }
+    W s = mk_str(fid, line ? line : "", (int64_t)len);
+    free(line);
+    return mk_ctor1(fid, P_SOME, s);
 }
 static int has_nul(Str *s) { return (int64_t)strlen(s->b) != s->len; }
 /* (Err (Other m)), with `m` a C string. */

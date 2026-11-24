@@ -17,9 +17,14 @@ use crate::os::{self, IoErr};
 use crate::structural;
 use crate::value::{Decoded, Word};
 
-/// Where a program's IO goes.
+/// Where a program's console IO goes. Files, environment and time are the same everywhere
+/// (`crate::os`).
 pub trait Io {
     fn print(&mut self, s: &str);
+    fn eprint(&mut self, s: &str);
+    /// The next line of input without its `\n`, or `None` at the end. `Err` holds the fault
+    /// message for input that isn't UTF-8.
+    fn read_line(&mut self) -> Result<Option<String>, String>;
     fn args(&self) -> Vec<String>;
 }
 
@@ -29,9 +34,32 @@ pub trait Io {
 pub struct CapturedIo {
     /// The output kept so far: at most `limit` bytes.
     pub stdout: String,
+    /// What `eprint` wrote, kept the same way.
+    pub stderr: String,
+    /// Lines `read-line` returns, in order; then it returns `None`.
+    pub stdin: std::collections::VecDeque<String>,
     limit: usize,
     /// The bytes printed past the limit and dropped.
     dropped: usize,
+    err_dropped: usize,
+}
+
+/// Appends `s` to `buf`, keeping at most `limit` bytes; counts the rest in `dropped`.
+fn capture(buf: &mut String, dropped: &mut usize, limit: usize, s: &str) {
+    let room = limit.saturating_sub(buf.len());
+    if s.len() <= room && *dropped == 0 {
+        buf.push_str(s);
+        return;
+    }
+    let mut keep = room.min(s.len());
+    while !s.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    if *dropped > 0 {
+        keep = 0;
+    }
+    buf.push_str(&s[..keep]);
+    *dropped += s.len() - keep;
 }
 
 impl Default for CapturedIo {
@@ -46,8 +74,11 @@ impl CapturedIo {
     pub fn with_limit(limit: usize) -> CapturedIo {
         CapturedIo {
             stdout: String::new(),
+            stderr: String::new(),
+            stdin: std::collections::VecDeque::new(),
             limit,
             dropped: 0,
+            err_dropped: 0,
         }
     }
 
@@ -71,20 +102,15 @@ impl CapturedIo {
 
 impl Io for CapturedIo {
     fn print(&mut self, s: &str) {
-        let room = self.limit.saturating_sub(self.stdout.len());
-        if s.len() <= room && self.dropped == 0 {
-            self.stdout.push_str(s);
-            return;
-        }
-        let mut keep = room.min(s.len());
-        while !s.is_char_boundary(keep) {
-            keep -= 1;
-        }
-        if self.dropped > 0 {
-            keep = 0;
-        }
-        self.stdout.push_str(&s[..keep]);
-        self.dropped += s.len() - keep;
+        capture(&mut self.stdout, &mut self.dropped, self.limit, s);
+    }
+
+    fn eprint(&mut self, s: &str) {
+        capture(&mut self.stderr, &mut self.err_dropped, self.limit, s);
+    }
+
+    fn read_line(&mut self) -> Result<Option<String>, String> {
+        Ok(self.stdin.pop_front())
     }
 
     fn args(&self) -> Vec<String> {
@@ -103,6 +129,28 @@ impl Io for ProcessIo {
         let mut out = std::io::stdout();
         let _ = out.write_all(s.as_bytes());
         let _ = out.flush();
+    }
+
+    fn eprint(&mut self, s: &str) {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().write_all(s.as_bytes());
+    }
+
+    fn read_line(&mut self) -> Result<Option<String>, String> {
+        use std::io::BufRead;
+        let _ = std::io::stdout().flush();
+        let mut buf = Vec::new();
+        match std::io::stdin().lock().read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => Ok(None),
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                }
+                String::from_utf8(buf)
+                    .map(Some)
+                    .map_err(|_| "stdin did not contain valid UTF-8".to_string())
+            }
+        }
     }
 
     fn args(&self) -> Vec<String> {
@@ -728,7 +776,6 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// `(Some w)` or `(None)`; takes ownership of `w`.
-    #[allow(dead_code)]
     fn option(&mut self, v: Option<Word>) -> Word {
         match v {
             Some(w) => self.pctor(PreludeCtor::Some, vec![w]),
@@ -940,13 +987,25 @@ impl<'p> Machine<'p, '_, '_> {
                 self.heap.dec(old)?;
                 Word::UNIT
             }
-            Print | Println => {
+            Print | Println | Eprint | Eprintln => {
                 let mut s = self.str(a[0])?.to_string();
-                if p == Println {
+                if p == Println || p == Eprintln {
                     s.push('\n');
                 }
-                self.io.print(&s);
+                if p == Print || p == Println {
+                    self.io.print(&s);
+                } else {
+                    self.io.eprint(&s);
+                }
                 Word::UNIT
+            }
+            ReadLine => {
+                let line = self
+                    .io
+                    .read_line()
+                    .map_err(|m| Fault::new("eval.io", format!("cannot read stdin: {m}")))?;
+                let w = line.map(|s| self.string(s));
+                self.option(w)
             }
             ReadFile => {
                 let path = self.str(a[0])?.to_string();

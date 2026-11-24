@@ -22,6 +22,8 @@ pub struct Evaluated {
     pub outcome: EvalOutcome,
     pub type_text: String,
     pub stdout: String,
+    /// What the program wrote with `eprint`, when its output is captured.
+    pub stderr: String,
 }
 
 pub fn eval(cb: &Codebase, src: &str, config: &Config) -> Result<Evaluated, Vec<Diagnostic>> {
@@ -70,7 +72,8 @@ pub fn eval_with(
         }
         None => run(&prog, &mut captured, config, &mut budget),
     };
-    let io = captured;
+    let mut io = captured;
+    let stderr = std::mem::take(&mut io.stderr);
     let outcome = match r {
         Ok(Outcome::Value(w)) => {
             let s = show(&heap, &prog, w, &mut budget)
@@ -95,6 +98,7 @@ pub fn eval_with(
         outcome,
         type_text,
         stdout: io.into_text(),
+        stderr,
     })
 }
 

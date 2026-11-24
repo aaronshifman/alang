@@ -271,6 +271,9 @@ pub fn eval(st: &mut State, p: EvalParams) -> Reply {
     }
     let e = eval_with(&st.cb, &p.expr, &config, &mut st.cache, None)?;
     let mut out = json!({ "type": e.type_text, "stdout": e.stdout });
+    if !e.stderr.is_empty() {
+        out["stderr"] = json!(e.stderr);
+    }
     match e.outcome {
         EvalOutcome::Value(v) => out["value"] = json!(v),
         EvalOutcome::Exited(n) => out["exit_code"] = json!(n),

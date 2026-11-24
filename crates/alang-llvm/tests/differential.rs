@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use alang_interp::{Config, EvalOutcome, eval};
+use alang_interp::{CapturedIo, Config, EvalOutcome, eval};
 use alang_llvm::*;
 use alang_store::Codebase;
 
@@ -373,4 +373,66 @@ fn file_info_mtime_matches_the_interpreter() {
     let want: String = cases.iter().map(|(_, w)| format!("{w}\n")).collect();
     assert_eq!(out, want);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+fn native_stdin(c: &Codebase, input: &str) -> (String, String, i32) {
+    use std::io::Write;
+    let d = std::env::temp_dir().join(format!(
+        "alang-diff-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    let out = d.join("prog");
+    build(c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let mut child = Command::new(&out)
+        .current_dir(interp_dir())
+        .env("ALANG_CHECK_LEAKS", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+        o.status.code().unwrap_or(-1),
+    )
+}
+
+#[test]
+fn console_io_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let src = "(def echo (fn (n) (match (read-line unit) \
+        ((None) (eprintln (string-append \"lines: \" (show n)))) \
+        ((Some l) (let ((u (println (string-append \"> \" l)))) (echo (+ n 1)))))))\n\
+        (def main (fn () (echo 0)))";
+    let c = codebase(src);
+    let mut io = CapturedIo::default();
+    io.stdin
+        .extend(["a".to_string(), "".to_string(), "é".to_string()]);
+    let interp = alang_interp::eval_with(
+        &c,
+        "(main unit)",
+        &Config::default(),
+        &mut Default::default(),
+        Some(&mut io),
+    )
+    .unwrap();
+    assert_eq!(interp.outcome, EvalOutcome::Value("unit".into()));
+    let (out, err, code) = native_stdin(&c, "a\n\né");
+    assert_eq!((out.as_str(), code), (io.stdout.as_str(), 0));
+    assert_eq!(err, io.stderr);
+    assert_eq!(out, "> a\n> \n> é\n");
+    assert_eq!(err, "lines: 3\n");
 }

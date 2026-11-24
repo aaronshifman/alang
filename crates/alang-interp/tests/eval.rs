@@ -152,3 +152,30 @@ fn large_output_is_truncated_with_a_marker() {
     assert_eq!(Config::default().max_stdout, 1 << 20);
     assert_eq!(Config::default().max_heap_words, 50_000_000);
 }
+
+#[test]
+fn stderr_and_stdin_are_captured() {
+    let c = cb("");
+    let e = eval(
+        &c,
+        "(let ((u (eprintln \"oops\")) (v (print \"out\"))) (read-line unit))",
+        &Config::default(),
+    )
+    .unwrap();
+    assert_eq!(e.stdout, "out");
+    assert_eq!(e.stderr, "oops\n");
+    // eval has no stdin.
+    assert_eq!(e.outcome, EvalOutcome::Value("(None)".into()));
+
+    let mut io = CapturedIo::default();
+    io.stdin.push_back("first".into());
+    let e = eval_with(
+        &c,
+        "(read-line unit)",
+        &Config::default(),
+        &mut Default::default(),
+        Some(&mut io),
+    )
+    .unwrap();
+    assert_eq!(e.outcome, EvalOutcome::Value("(Some \"first\")".into()));
+}

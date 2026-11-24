@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use alang_llvm::{build, find_clang};
+use alang_llvm::{build, build_sanitized as build_sanitized_with, find_clang};
 use alang_store::Codebase;
 
 static N: AtomicUsize = AtomicUsize::new(0);
@@ -38,15 +38,28 @@ pub fn codebase(src: &str) -> Codebase {
     c
 }
 
-pub fn build_main(c: &Codebase) -> Binary {
+fn fresh_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "alang-conc-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub fn build_main(c: &Codebase) -> Binary {
+    let dir = fresh_dir();
     let path = dir.join("prog");
     build(c, "main", &path).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    Binary { dir, path }
+}
+
+/// `build_main` with the sanitizer `kind` (`thread` or `address`).
+pub fn build_sanitized(c: &Codebase, kind: &str) -> Binary {
+    let dir = fresh_dir();
+    let path = dir.join("prog");
+    build_sanitized_with(c, "main", &path, kind).unwrap_or_else(|ds| panic!("{ds:#?}"));
     Binary { dir, path }
 }
 

@@ -12,7 +12,7 @@ use alang_store::Codebase;
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
 use alang_types::{check_expr, type_text};
 
-pub use driver::{RUNTIME_C, compile, find_clang};
+pub use driver::{RUNTIME_C, compile, compile_with, find_clang};
 pub use emit::{FIRST_RESERVED_TAG, const_word, emit};
 
 #[derive(Debug, Clone)]
@@ -36,6 +36,27 @@ pub fn build_with(
     main: &str,
     out: &Path,
     cache: &mut Expansions,
+) -> Result<Built, Vec<Diagnostic>> {
+    let sanitize = driver::sanitize_from_env();
+    build_inner(cb, main, out, cache, sanitize.as_deref())
+}
+
+/// `build` with the sanitizer `kind` (`thread` or `address`), whatever `ALANG_SANITIZE` says.
+pub fn build_sanitized(
+    cb: &Codebase,
+    main: &str,
+    out: &Path,
+    kind: &str,
+) -> Result<Built, Vec<Diagnostic>> {
+    build_inner(cb, main, out, &mut Expansions::default(), Some(kind))
+}
+
+fn build_inner(
+    cb: &Codebase,
+    main: &str,
+    out: &Path,
+    cache: &mut Expansions,
+    sanitize: Option<&str>,
 ) -> Result<Built, Vec<Diagnostic>> {
     let cx = cb.eval_context().map_err(|d| vec![d])?;
     let m = check_expr(cx.env(), &Expr::Var(main.to_string()))?;
@@ -101,7 +122,7 @@ pub fn build_with(
         ]);
     }
     let ll = emit(&prog).map_err(|m| vec![Diagnostic::new("internal", m)])?;
-    compile(&ll, out).map_err(|d| vec![d])?;
+    compile_with(&ll, out, sanitize).map_err(|d| vec![d])?;
     Ok(Built {
         binary: out.to_path_buf(),
         ll,

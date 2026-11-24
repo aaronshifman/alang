@@ -33,8 +33,25 @@ impl Drop for BuildDir {
     }
 }
 
-/// Compiles `ll` with the runtime into the executable `out`.
+/// The sanitizer `ALANG_SANITIZE` asks for, if any (`thread` or `address`; see `compile_with`).
+pub(crate) fn sanitize_from_env() -> Option<String> {
+    std::env::var("ALANG_SANITIZE").ok()
+}
+
+/// Compiles `ll` with the runtime into the executable `out`, with the sanitizer named by the
+/// `ALANG_SANITIZE` environment variable, if any.
 pub fn compile(ll: &str, out: &Path) -> Result<(), Diagnostic> {
+    compile_with(ll, out, sanitize_from_env().as_deref())
+}
+
+/// Compiles `ll` with the runtime into the executable `out`. `sanitize` = `thread` or `address`
+/// builds with that sanitizer (`-fsanitize=…`, `-g`, `-O1`); any other value is ignored.
+pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), Diagnostic> {
+    let sanitize = sanitize.filter(|k| matches!(*k, "thread" | "address"));
+    let flags: Vec<String> = match sanitize {
+        Some(k) => vec![format!("-fsanitize={k}"), "-g".into(), "-O1".into()],
+        None => vec!["-O2".into()],
+    };
     let clang = find_clang().ok_or_else(|| {
         Diagnostic::new(
             "build.no_clang",
@@ -53,7 +70,8 @@ pub fn compile(ll: &str, out: &Path) -> Result<(), Diagnostic> {
     std::fs::write(dir.0.join("runtime.c"), RUNTIME_C).map_err(io)?;
     let run = |extra: &[&str]| -> Result<Output, Diagnostic> {
         let mut cmd = Command::new(&clang);
-        cmd.args(["-O2", "-w"])
+        cmd.args(&flags)
+            .arg("-w")
             .arg(dir.0.join("app.ll"))
             .arg(dir.0.join("runtime.c"))
             .arg("-o")
@@ -67,7 +85,10 @@ pub fn compile(ll: &str, out: &Path) -> Result<(), Diagnostic> {
             .hint("check that clang is installed and runnable, or set ALANG_CLANG")
         })
     };
-    let mut o = if cfg!(target_os = "linux") {
+    // Sanitizer runtimes don't link statically.
+    let mut o = if cfg!(target_os = "linux") && sanitize.is_some() {
+        run(&["-lpthread", "-lm"])?
+    } else if cfg!(target_os = "linux") {
         // A static binary runs anywhere; not every system has static libc, so fall back.
         match run(&["-static", "-lpthread", "-lm"])? {
             o if o.status.success() => o,

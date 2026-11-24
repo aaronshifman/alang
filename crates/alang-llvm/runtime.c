@@ -22,6 +22,15 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Under ThreadSanitizer (ALANG_SANITIZE=thread) every fiber switch is announced to TSan, so it
+ * tracks each task's stack and the happens-before edge a switch makes (A13). */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define ALANG_TSAN 1
+#include <sanitizer/tsan_interface.h>
+#endif
+#endif
+
 typedef int64_t W;
 
 /* ---- words ---------------------------------------------------------------------------- */
@@ -716,6 +725,7 @@ struct Task {
     _Atomic int32_t refs;  /* 1 until retired, plus 1 per child */
     int32_t site;          /* fid of the spawn, for fault messages */
     Task *anext, *aprev;   /* the live-task list, in spawn order, under tasks_lock */
+    void *tsan;            /* its TSan fiber while it has a stack (NULL without TSan) */
 };
 static void wq_push(WaitQ *q, Task *t) {
     t->wnext = NULL;
@@ -739,7 +749,19 @@ struct Worker {
     Lock *after_lock; /* for AFTER_UNLOCK */
     uint64_t rng;     /* victim choice (xorshift) */
     unsigned tick;
+    void *tsan;       /* the worker thread's own TSan fiber (NULL without TSan) */
 };
+
+/* Every context switch goes through here: the scheduler to a task (worker_main), and a task back
+ * to its scheduler (park, yield_now, fiber_main's retire). `tsan_to` is the target's TSan fiber. */
+static void switch_to(void **save, void *to, void *tsan_to) {
+#ifdef ALANG_TSAN
+    __tsan_switch_to_fiber(tsan_to, 0);
+#else
+    (void)tsan_to;
+#endif
+    ctx_switch(save, to);
+}
 static Worker *workers;
 static int nworkers;
 static Task root_task;
@@ -792,7 +814,7 @@ static void park(Lock *l, const char *what, int32_t fid) {
     t->wait_fid = fid;
     w->after = AFTER_UNLOCK;
     w->after_lock = l;
-    ctx_switch(&t->sp, w->sched_sp);
+    switch_to(&t->sp, w->sched_sp, w->tsan);
     t->wait_what = NULL; /* resumed, maybe on another worker: never reuse `w` (A14) */
 }
 /* Puts the current task at the back of the injection queue and runs others. */
@@ -800,7 +822,7 @@ static void yield_now(void) {
     Worker *w = thr()->worker;
     w->after = AFTER_YIELD;
     Task *t = w->cur;
-    ctx_switch(&t->sp, w->sched_sp);
+    switch_to(&t->sp, w->sched_sp, w->tsan);
 }
 
 static Task *take_injected(void) {
@@ -918,6 +940,10 @@ static void task_unref(Task *t) {
 /* The task's fiber is done: its stack goes back, a spawned task drops its own reference, and the
  * main thread may be waiting for it. */
 static void retire(Task *t) {
+#ifdef ALANG_TSAN
+    __tsan_destroy_fiber(t->tsan);
+#endif
+    t->tsan = NULL;
     stack_put(t->stack);
     t->stack = NULL;
     live_list_remove(t);
@@ -945,7 +971,7 @@ void fiber_main(void *arg) {
     }
     Worker *w = thr()->worker; /* fetched after running: the task may have moved (A14) */
     w->after = AFTER_RETIRE;
-    ctx_switch(&t->sp, w->sched_sp);
+    switch_to(&t->sp, w->sched_sp, w->tsan);
     abort(); /* a retired fiber is never resumed */
 }
 #endif
@@ -968,6 +994,9 @@ static void *worker_main(void *arg) {
     Worker *w = arg;
     thr_register();
     thr()->worker = w;
+#ifdef ALANG_TSAN
+    w->tsan = __tsan_get_current_fiber();
+#endif
     alt_stack();
     for (;;) {
         Task *t = next_task(w);
@@ -975,8 +1004,11 @@ static void *worker_main(void *arg) {
         if (!t->stack) {
             t->stack = stack_get(t == &root_task ? ROOT_STACK : TASK_STACK);
             t->sp = fiber_init(t->stack, t);
+#ifdef ALANG_TSAN
+            t->tsan = __tsan_create_fiber(0);
+#endif
         }
-        ctx_switch(&w->sched_sp, t->sp);
+        switch_to(&w->sched_sp, t->sp, t->tsan);
         w->cur = NULL;
         switch (w->after) {
         case AFTER_UNLOCK: unlock(w->after_lock); break;

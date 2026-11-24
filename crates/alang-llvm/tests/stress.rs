@@ -1,0 +1,224 @@
+//! Native stress tests (spec §10): many tasks, many messages, shared RC, fiber stack overflow.
+
+mod support;
+use support::*;
+
+const LISTS: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
+    (def range (fn (i n) (if (>= i n) (Nil) (Cons i (range (+ i 1) n)))))\n\
+    (def spawn-all (fn (s f xs) (match xs ((Nil) (Nil)) ((Cons x t) (Cons (spawn s (fn () (f x))) (spawn-all s f t))))))\n\
+    (def await-all (fn (ts) (match ts ((Nil) (Nil)) ((Cons t r) (Cons (await t) (await-all r))))))\n\
+    (def sum (fn (xs) (match xs ((Nil) 0) ((Cons x t) (+ x (sum t))))))\n";
+
+/// Builds `src` and runs it under 8 workers and 1 worker (with the leak check), expecting `out`
+/// on stdout, nothing on stderr, and exit status 0.
+fn expect(src: &str, out: &str) {
+    let b = build_main(&codebase(src));
+    for threads in [8, 1] {
+        let t = std::time::Instant::now();
+        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+        eprintln!("{threads} workers: {:?}", t.elapsed());
+        assert_eq!(
+            (r.stdout.as_str(), r.stderr.as_str(), r.code),
+            (out, "", 0),
+            "{threads} workers"
+        );
+    }
+}
+
+#[test]
+fn a_hundred_thousand_tasks() {
+    if !have_clang() {
+        return;
+    }
+    expect(
+        &format!(
+            "{LISTS}(def main (fn () (println (show (scope (fn (s) (sum (await-all (spawn-all s (fn (x) x) (range 0 100000))))))))))"
+        ),
+        "4999950000\n",
+    );
+}
+
+#[test]
+fn a_million_channel_messages() {
+    if !have_clang() {
+        return;
+    }
+    expect(
+        "(def ping (fn (a b n) (if (<= n 0) (close a) (let ((u (send a n))) (match (recv b) ((None) unit) ((Some x) (ping a b (- n 1))))))))\n\
+         (def pong (fn (a b k) (match (recv a) ((None) k) ((Some x) (let ((u (send b x))) (pong a b (+ k 1)))))))\n\
+         (def main (fn () (let ((a (chan 0)) (b (chan 0)) \
+           (k (scope (fn (s) (let ((p (spawn s (fn () (ping a b 500000))))) (pong a b 0)))))) (println (show k)))))",
+        "500000\n",
+    );
+}
+
+/// 8 tasks walk one large immutable tree at the same time: every inc and dec on it is atomic.
+#[test]
+fn a_shared_tree_under_eight_workers() {
+    if !have_clang() {
+        return;
+    }
+    expect(
+        &format!(
+            "{LISTS}(data Tree (Leaf Int) (Node Tree Tree))\n\
+             (def build (fn (d) (if (<= d 0) (Leaf 1) (Node (build (- d 1)) (build (- d 1))))))\n\
+             (def count (fn (t) (match t ((Leaf n) n) ((Node l r) (+ (count l) (count r))))))\n\
+             (def again (fn (t k acc) (if (<= k 0) acc (again t (- k 1) (+ acc (count t))))))\n\
+             (def main (fn () (let ((t (build 18))) \
+               (println (show (scope (fn (s) (sum (await-all (spawn-all s (fn (x) (again t 10 0)) (range 0 8)))))))))))"
+        ),
+        &format!("{}\n", 8 * 10 * (1 << 18)),
+    );
+}
+
+#[test]
+fn stack_overflow_inside_a_task() {
+    if !have_clang() {
+        return;
+    }
+    let b = build_main(&codebase(
+        "(def f (fn (n) (+ 1 (f n))))\n\
+         (def main (fn () (let ((x (scope (fn (s) (await (spawn s (fn () (f 0)))))))) unit)))",
+    ));
+    for threads in [8, 1] {
+        let t = std::time::Instant::now();
+        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+        eprintln!("{threads} workers: {:?}", t.elapsed());
+        assert_eq!(r.code, 101, "{threads} workers: {}", r.stderr);
+        assert!(
+            r.stderr.starts_with("error[eval.stack_overflow]"),
+            "{threads} workers: {}",
+            r.stderr
+        );
+    }
+}
+
+/// The concurrency corpus, many more times under 8 workers, to shake out races.
+#[test]
+fn the_corpus_under_repetition() {
+    if !have_clang() {
+        return;
+    }
+    let dir = here().join("../alang-interp/tests/concurrent");
+    for name in ["pingpong", "counter", "tree", "caf", "workers", "pipeline"] {
+        let p = dir.join(format!("{name}.alang"));
+        let expected = std::fs::read_to_string(p.with_extension("out")).unwrap();
+        let b = build_main(&codebase(&std::fs::read_to_string(&p).unwrap()));
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            let r = run_with_timeout(&b.path, 8, &here(), LIMIT);
+            assert_eq!(
+                (r.stdout.as_str(), r.stderr.as_str(), r.code),
+                (expected.as_str(), "", 0),
+                "{name}"
+            );
+        }
+        eprintln!("{name} x50: {:?}", t.elapsed());
+    }
+}
+
+/// Runs `cmd` with its output discarded; true when it exits 0 within `limit` (it is killed
+/// otherwise).
+fn succeeds_within(cmd: &mut std::process::Command, limit: std::time::Duration) -> bool {
+    use std::process::Stdio;
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Whether a trivial C program built with `-fsanitize=kind` compiles within 10 s and, when
+/// `run`, also runs (exit 0) within 10 s. On macOS 26 with Apple clang 17, TSan segfaults and
+/// ASan hangs even on this.
+fn sanitizer_probe(kind: &str, run: bool) -> bool {
+    let limit = std::time::Duration::from_secs(10);
+    let Some(clang) = alang_llvm::find_clang() else {
+        return false;
+    };
+    let dir = std::env::temp_dir().join(format!("alang-san-{kind}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let src = dir.join("probe.c");
+    let exe = dir.join("probe");
+    let ok = std::fs::write(&src, "int main(void) { return 0; }\n").is_ok()
+        && succeeds_within(
+            std::process::Command::new(clang)
+                .arg(format!("-fsanitize={kind}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe),
+            limit,
+        )
+        && (!run || succeeds_within(&mut std::process::Command::new(&exe), limit));
+    let _ = std::fs::remove_dir_all(&dir);
+    ok
+}
+
+fn sanitizer_works(kind: &str) -> bool {
+    sanitizer_probe(kind, true)
+}
+
+/// Sanitized builds compile and link wherever clang can build with the sanitizer at all, even
+/// where the result can't run: this compiles the runtime's TSan fiber annotations.
+#[test]
+fn sanitized_builds_link() {
+    if !have_clang() {
+        return;
+    }
+    let src =
+        std::fs::read_to_string(here().join("../alang-interp/tests/concurrent/pingpong.alang"))
+            .unwrap();
+    for kind in ["thread", "address"] {
+        if !sanitizer_probe(kind, false) {
+            eprintln!("warning: clang cannot build with -fsanitize={kind}; skipping");
+            continue;
+        }
+        let b = build_sanitized(&codebase(&src), kind);
+        assert!(b.path.is_file(), "{kind}");
+    }
+}
+
+/// With ALANG_SANITIZE=thread the stress programs run clean under ThreadSanitizer. Skipped where
+/// a trivial sanitized binary doesn't run (macOS 26 with Apple clang 17 segfaults on hello
+/// world; plan amendment A13): meant for Linux CI.
+#[test]
+fn thread_sanitizer() {
+    if !have_clang() || !sanitizer_works("thread") {
+        eprintln!("warning: ThreadSanitizer does not run here; skipping");
+        return;
+    }
+    for name in ["pingpong", "counter", "tree", "caf"] {
+        let p = here().join(format!("../alang-interp/tests/concurrent/{name}.alang"));
+        let expected = std::fs::read_to_string(p.with_extension("out")).unwrap();
+        let b = build_sanitized(&codebase(&std::fs::read_to_string(&p).unwrap()), "thread");
+        let r = run_with_timeout(&b.path, 8, &here(), LIMIT);
+        assert_eq!(
+            (r.stdout.as_str(), r.code),
+            (expected.as_str(), 0),
+            "{name}: {}",
+            r.stderr
+        );
+        assert!(
+            !r.stderr.contains("ThreadSanitizer"),
+            "{name}: {}",
+            r.stderr
+        );
+    }
+}

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use alang_check::{CheckConfig, CheckResult, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, eval_with};
 use alang_store::{Item, Kind, LogEntry, MemberRef, Moved, Note, TodoItem};
-use alang_syntax::{Diagnostic, parse_expr};
+use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::{check_expr, type_text};
 use rmcp::schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -472,8 +472,9 @@ pub fn eval(st: &mut State, p: EvalParams) -> Reply {
 
 pub fn type_of(st: &mut State, p: TypeofParams) -> Reply {
     bounded("expr", &p.expr)?;
-    let e = parse_expr(&p.expr).map_err(one)?;
+    let (d, e) = parse_eval(&p.expr).map_err(one)?;
     let cx = st.cb.eval_context().map_err(one)?;
+    let e = cx.resolve_expr(&d, &e)?;
     let checked = check_expr(cx.env(), &e)?;
     Ok(json!({ "type": type_text(&checked.scheme.to_surface()) }))
 }

@@ -187,3 +187,18 @@ fn constructors_show_without_their_namespace() {
     assert_eq!(e.outcome, EvalOutcome::Value("(Circle 1.5)".into()));
     assert_eq!(e.type_text, "geo.Shape");
 }
+
+#[test]
+fn eval_resolves_namespaced_names() {
+    let c = cb(
+        "(namespace geo)\n(data Shape (Circle Float))\n(def r (fn (s) (match s ((Circle x) x))))\n(def one 1)",
+    );
+    let v = |src: &str| match eval(&c, src, &Config::default()).unwrap().outcome {
+        EvalOutcome::Value(v) => v,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(v("one"), "1");
+    assert_eq!(v("(geo.r (Circle 2.5))"), "2.5");
+    assert_eq!(v("(use geo) (r (Circle 2.5))"), "2.5");
+    assert_eq!(v("(namespace geo) (r (Circle 2.5))"), "2.5");
+}

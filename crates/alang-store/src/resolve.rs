@@ -448,8 +448,7 @@ impl<'a> Resolver<'a> {
         if errs.is_empty() { Ok(out) } else { Err(errs) }
     }
 
-    // Used by eval and typeof in a later task.
-    #[allow(dead_code)]
+    /// `e` with every name it mentions resolved.
     pub fn resolve_expr(&self, e: &Expr) -> Result<Expr, Vec<Diagnostic>> {
         map_expr(e, &mut |s, n, _| self.site(s, n))
     }

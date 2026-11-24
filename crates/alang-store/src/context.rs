@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use alang_syntax::Diagnostic;
+use alang_syntax::{Diagnostic, Directives, Expr};
 use alang_types::{CheckedDef, Env, Scheme};
 
 use crate::batch::Resolve;
@@ -10,6 +10,7 @@ use crate::convert::Ctx;
 use crate::db::internal;
 use crate::hash::Hash;
 use crate::hir::HDef;
+use crate::resolve::{Resolver, Scope};
 use crate::view::{View, def_scheme};
 
 /// The current namespace, loaded once. An expression checked against `env()` and converted with
@@ -29,6 +30,13 @@ impl EvalContext {
 
     pub fn resolver(&self) -> &dyn Resolve {
         &self.view
+    }
+
+    /// `e`, an `eval`/`typeof` expression with directives `d`, with its names resolved to full
+    /// names (namespaces spec §4).
+    pub fn resolve_expr(&self, d: &Directives, e: &Expr) -> Result<Expr, Vec<Diagnostic>> {
+        let scope = Scope::from_env(self.env());
+        Resolver::new(&scope, d)?.resolve_expr(e)
     }
 
     /// Converts an expression checked against `env()` (an anonymous, non-recursive definition)

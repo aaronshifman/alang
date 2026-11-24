@@ -1,7 +1,7 @@
 //! Evaluating an expression against a codebase: parse → check → convert → lower → run.
 
 use alang_store::Codebase;
-use alang_syntax::{AstPath, Diagnostic, parse_expr};
+use alang_syntax::{AstPath, Diagnostic, parse_eval};
 use alang_types::{check_expr, type_text};
 
 use crate::budget::{Budget, Config, Fault};
@@ -41,8 +41,9 @@ pub fn eval_with(
     cache: &mut Expansions,
     io: Option<&mut dyn Io>,
 ) -> Result<Evaluated, Vec<Diagnostic>> {
-    let e = parse_expr(src).map_err(|d| vec![d])?;
+    let (directives, e) = parse_eval(src).map_err(|d| vec![d])?;
     let cx = cb.eval_context().map_err(|d| vec![d])?;
+    let e = cx.resolve_expr(&directives, &e)?;
     let checked = check_expr(cx.env(), &e)?;
     let type_text = type_text(&checked.scheme.to_surface());
     let def = cx.convert(&checked).map_err(|d| vec![d])?;

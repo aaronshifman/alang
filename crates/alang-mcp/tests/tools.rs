@@ -882,3 +882,13 @@ fn drift_shows_over_mcp_and_adequacy_errors_are_coded() {
         "check.needs_work"
     );
 }
+
+#[test]
+fn typeof_resolves_namespaced_names() {
+    let f = fx();
+    f.ok("define", json!({"source": "(namespace geo)\n(def one 1)"}));
+    assert_eq!(
+        f.ok("typeof", json!({"expr": "(use geo) one"})),
+        json!({"type": "Int"})
+    );
+}

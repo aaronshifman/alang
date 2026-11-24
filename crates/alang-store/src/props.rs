@@ -135,7 +135,15 @@ pub(crate) fn prepare_props(view: &View, form: &Form) -> Res<Vec<PreparedProp>> 
 fn prepare_law(view: &View, l: &LawDecl) -> Res<PreparedProp> {
     let root = format!("{}/body", l.name);
     let checked = check_expr_at(&view.env, &l.body, &root)?;
-    finish(view, Kind::Law, &l.name, Form::Law(l.clone()), checked, false, &root)
+    finish(
+        view,
+        Kind::Law,
+        &l.name,
+        Form::Law(l.clone()),
+        checked,
+        false,
+        &root,
+    )
 }
 
 fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedProp> {
@@ -143,7 +151,11 @@ fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedPro
     let root = format!("{name}/body");
     let wrapped = with_self(&s.name, &s.ty, &p.body);
     let checked = check_expr_at(&view.env, &wrapped, &root).map_err(|ds| {
-        let ds = reroot(ds, &format!("{root}/fn-body/bind[0]"), &format!("{}/type", s.name));
+        let ds = reroot(
+            ds,
+            &format!("{root}/fn-body/bind[0]"),
+            &format!("{}/type", s.name),
+        );
         reroot(ds, &format!("{root}/fn-body/let-body"), &root)
     })?;
     let single = Form::Spec(SpecDecl {
@@ -240,7 +252,11 @@ pub(crate) fn store_prop(conn: &Connection, p: &PreparedProp) -> DbResult<()> {
 
 /// Points `p.name` at its new member and clears its todo entry. `None` when the name already
 /// pointed there with the same source.
-pub(crate) fn bind_prop(conn: &Connection, p: &PreparedProp, cause: &str) -> DbResult<Option<Moved>> {
+pub(crate) fn bind_prop(
+    conn: &Connection,
+    p: &PreparedProp,
+    cause: &str,
+) -> DbResult<Option<Moved>> {
     let new = p.member();
     let old = get_name(conn, p.kind, &p.name)?;
     clear_todo(conn, p.kind, &p.name)?;
@@ -309,9 +325,12 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form]) -> Res<()> {
         let path = AstPath::root(name);
         if name.contains('#') {
             errs.push(
-                Diagnostic::new("store.invalid_name", format!("`{name}` may not contain `#`"))
-                    .at_path(&path)
-                    .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
+                Diagnostic::new(
+                    "store.invalid_name",
+                    format!("`{name}` may not contain `#`"),
+                )
+                .at_path(&path)
+                .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
             );
             continue;
         }

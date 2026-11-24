@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use alang_syntax::{
-    AstPath, CtorDecl, Diagnostic, TopLevel, Type as SType, is_ctor_name, is_valid_symbol,
-    is_var_name, parse_program, parse_type, Form, parse_forms,
+    AstPath, CtorDecl, Diagnostic, Form, TopLevel, Type as SType, is_ctor_name, is_valid_symbol,
+    is_var_name, parse_forms, parse_program, parse_type,
 };
 use alang_types::{BUILTIN_TYPES, Checked, Env, Tvs, Ty, check_program, convert_type, type_text};
 use rusqlite::Connection;
@@ -644,7 +644,9 @@ fn propagate(
                     } else {
                         let reason = match kind {
                             Kind::Data => "its definition would change with the new definitions",
-                            Kind::Term | Kind::Spec | Kind::Law => "its type would change with the new definitions",
+                            Kind::Term | Kind::Spec | Kind::Law => {
+                                "its type would change with the new definitions"
+                            }
                         };
                         add_todo(conn, todo, kind, &group_names, reason)?;
                     }

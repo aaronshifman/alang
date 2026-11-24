@@ -564,7 +564,9 @@ pub(crate) fn counterexamples(conn: &Connection, prop: MemberRef) -> DbResult<Ve
         )
         .map_err(internal)?;
     let rows = stmt
-        .query_map(params![&prop.hash.0[..], prop.idx], |r| r.get::<_, String>(0))
+        .query_map(params![&prop.hash.0[..], prop.idx], |r| {
+            r.get::<_, String>(0)
+        })
         .map_err(internal)?;
     rows.map(|r| r.map_err(internal)).collect()
 }

@@ -22,7 +22,11 @@ fn a_spec_can_come_before_its_definition() {
     assert_eq!(d.items.len(), 1);
     assert_eq!(d.items[0].kind, Kind::Spec);
     assert_eq!(d.items[0].name, "rev/twice");
-    assert!(d.items[0].type_text.ends_with("Bool)"), "{}", d.items[0].type_text);
+    assert!(
+        d.items[0].type_text.ends_with("Bool)"),
+        "{}",
+        d.items[0].type_text
+    );
 }
 
 #[test]
@@ -40,13 +44,14 @@ fn a_specs_hash_does_not_depend_on_the_implementation() {
 #[test]
 fn laws_are_dependents_of_what_they_use() {
     let mut c = cb();
-    c.define(
-        "(def double (fn (x) (+ x x)))\n(law double-even (fn (x) (eq (% (double x) 2) 0)))",
-    )
-    .unwrap();
+    c.define("(def double (fn (x) (+ x x)))\n(law double-even (fn (x) (eq (% (double x) 2) 0)))")
+        .unwrap();
     let deps = c.dependents("double").unwrap();
     assert_eq!(deps.len(), 1);
-    assert_eq!((deps[0].kind, deps[0].name.as_str()), (Kind::Law, "double-even"));
+    assert_eq!(
+        (deps[0].kind, deps[0].name.as_str()),
+        (Kind::Law, "double-even")
+    );
 }
 
 #[test]
@@ -56,7 +61,10 @@ fn property_errors() {
         err(&mut c, "(law l (fn (x) (+ x 1)))"),
         ("type.mismatch".into(), Some("l/body".into()))
     );
-    assert_eq!(err(&mut c, "(law f (fn (g) (eq (g 1) 1)))").0, "check.ungeneratable");
+    assert_eq!(
+        err(&mut c, "(law f (fn (g) (eq (g 1) 1)))").0,
+        "check.ungeneratable"
+    );
     let (code, path) = err(
         &mut c,
         "(spec rev : (-> (List Int) (List Int)) (prop p (fn (xs) (rev 1))))",
@@ -78,7 +86,10 @@ fn names_must_be_new() {
     assert_eq!(err(&mut c, REV_SPEC).0, "store.name_exists");
     c.define("(law t true)").unwrap();
     assert_eq!(err(&mut c, "(law t false)").0, "store.name_exists");
-    assert_eq!(err(&mut c, "(law u true)\n(law u false)").0, "store.name_exists");
+    assert_eq!(
+        err(&mut c, "(law u true)\n(law u false)").0,
+        "store.name_exists"
+    );
 }
 
 #[test]

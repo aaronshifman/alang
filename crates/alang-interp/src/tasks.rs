@@ -3,6 +3,8 @@
 
 use std::time::Instant;
 
+use alang_syntax::INT_MAX;
+
 use crate::machine::Frame;
 use crate::os;
 
@@ -104,26 +106,26 @@ impl Clock {
         self.real
     }
 
-    /// Milliseconds since the run started.
+    /// Milliseconds since the run started, at most `INT_MAX`.
     pub fn now(&self) -> u64 {
         if self.real {
-            self.start.elapsed().as_millis() as u64
+            (self.start.elapsed().as_millis() as u64).min(INT_MAX as u64)
         } else {
             self.virt
         }
     }
 
-    /// Milliseconds since the Unix epoch.
+    /// Milliseconds since the Unix epoch, at most `INT_MAX`.
     pub fn wall(&self) -> i64 {
         if self.real {
             os::wall_ms()
         } else {
-            self.epoch + self.virt as i64
+            self.epoch.saturating_add(self.virt as i64).min(INT_MAX)
         }
     }
 
-    /// Moves the virtual clock forward to `t`.
+    /// Moves the virtual clock forward to `t`, but not past `INT_MAX`.
     pub fn jump(&mut self, t: u64) {
-        self.virt = self.virt.max(t);
+        self.virt = self.virt.max(t).min(INT_MAX as u64);
     }
 }

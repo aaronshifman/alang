@@ -470,6 +470,14 @@ fn the_virtual_clock_jumps() {
 }
 
 #[test]
+fn the_clock_stays_in_the_int_range() {
+    let max = alang_syntax::INT_MAX.to_string();
+    let sleeps = "(u (sleep 4611686018427387903)) (v (sleep 4611686018427387903))";
+    assert_eq!(val("", &format!("(let ({sleeps}) (now-ms))")), max);
+    assert_eq!(val("", &format!("(let ({sleeps}) (wall-ms))")), max);
+}
+
+#[test]
 fn the_real_clock_sleeps() {
     let t = std::time::Instant::now();
     assert_eq!(run_with("", "(sleep 30)", &real()).0.unwrap(), "unit");

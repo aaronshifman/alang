@@ -395,7 +395,10 @@ impl<'p> Machine<'p, '_, '_> {
                     self.schedule()?;
                 }
                 Step::Exit(n) => return Ok(Outcome::Exited(n)),
-                Step::Finished(w) => return Ok(Outcome::Value(w)),
+                Step::Finished(w) => {
+                    debug_assert_eq!(self.cur, 0, "only the entry task returns to the root");
+                    return Ok(Outcome::Value(w));
+                }
             }
             if self.heap.words() > self.max_heap_words {
                 return Err(heap_full(self.heap.words(), self.max_heap_words));
@@ -1204,7 +1207,7 @@ impl<'p> Machine<'p, '_, '_> {
                         return Ok(PrimResult::Park(Wait::Retry(Key::Timer, "sleep")));
                     }
                     None if ms > 0 => {
-                        let at = now.saturating_add(ms as u64);
+                        let at = now.saturating_add(ms as u64).min(INT_MAX as u64);
                         self.task_mut().sleep_until = Some(at);
                         self.set_timer(at);
                         return Ok(PrimResult::Park(Wait::Retry(Key::Timer, "sleep")));

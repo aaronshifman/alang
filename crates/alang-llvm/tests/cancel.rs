@@ -59,18 +59,23 @@ fn runtime_frames_release_what_they_hold() {
         "(def main (fn () (let ((r (ref 1)) (x (scope (fn (s) (spawn s (fn () (ref-get r))))))) unit)))",
         "task.not_sendable",
     );
-    // An unwound with-mutex releases the mutex: the child the scope waits for can take it.
-    faults_alike(
+    // An unwound with-mutex releases the mutex: the child the scope waits for can take it. The
+    // fault is main's (the interpreter's message, without its hash): the child is cancelled
+    // while the scope drains, and neither faults nor deadlocks.
+    let m = faults_alike(
         "(def main (fn () (let ((m (mutex 0)) (x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 20))) \
            (with-mutex m (fn (n) (Pair n n)))))))) (with-mutex m (fn (n) (Pair n (/ 1 n))))))))) unit)))",
         "eval.div_by_zero",
     );
-    // An unwound initializer leaves its global uncomputed and wakes its waiters, which retry.
-    faults_alike(
+    assert_eq!(m, "error[eval.div_by_zero]: division by zero (in `main`)\n");
+    // An unwound initializer leaves its global uncomputed and wakes its waiters, which retry. The
+    // child retrying it is cancelled as the scope drains: main's fault is the one reported.
+    let m = faults_alike(
         "(def g (let ((u (sleep 50))) (+ 1 (panic \"init\"))))\n\
          (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 10))) g))))) g))))) unit)))",
         "eval.panic",
     );
+    assert_eq!(m, "error[eval.panic]: init (in `g`)\n");
 }
 
 /// `ll` without the `rt_dec` calls in its landing pads, and how many it removed.
@@ -205,19 +210,27 @@ fn cancelling_a_task_waiting_on_a_global() {
 /// without yield points while the scope is cancelled, which needs a second worker. The
 /// interpreter (and one worker) never preempt it, so there the cancel comes too late, and the
 /// interpreter's step budget would end the spin anyway.
+///
+/// The cancel is ordered by synchronization, not by a sleep: `k` hands main a value on a channel
+/// after its last yield point, and main cancels `t` only once it has that value. What can't be
+/// ordered is the end of the spin against `t` running its drain (which sets `s2` cancelled): a
+/// task with no yield points left can observe nothing, and only a pool request would keep `s2`
+/// open without yielding. So that one race rests on a wide margin: the spin takes about 2 s,
+/// while `t` only has to be scheduled on the free worker once main parks.
 #[test]
 fn tasks_spawned_into_a_cancelled_scope_start_cancelled() {
     if !have_clang() {
         return;
     }
     let src = "(def spin (fn (n) (if (<= n 0) 0 (spin (- n 1)))))\n\
-        (def main (fn () (let ((n (scope (fn (s) (let ((t (spawn s (fn () (scope (fn (s2) \
-          (let ((k (spawn s2 (fn () (let ((x (spin 100000000)) \
-            (q (spawn s2 (fn () (println \"late\")))) (r (spawn s2 (fn () (+ x 1))))) unit))))) 1)))))) \
-          (y (sleep 20)) (v (cancel t))) 7))))) (println (show n)))))";
+        (def main (fn () (let ((c (the (Chan Int) (chan 0))) \
+          (n (scope (fn (s) (let ((t (spawn s (fn () (scope (fn (s2) \
+            (let ((k (spawn s2 (fn () (let ((y (send c 1)) (x (spin 300000000)) \
+              (q (spawn s2 (fn () (println \"late\")))) (r (spawn s2 (fn () (+ x 1))))) unit))))) 1)))))) \
+            (y (recv c)) (v (cancel t))) 7))))) (println (show n)))))";
     let b = build_main(&codebase(src));
     for threads in [2, 8] {
-        for _ in 0..3 {
+        for _ in 0..2 {
             let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
             assert_eq!(
                 (r.stdout.as_str(), r.stderr.as_str(), r.code),
@@ -226,4 +239,93 @@ fn tasks_spawned_into_a_cancelled_scope_start_cancelled() {
             );
         }
     }
+}
+
+/// A fault message's task suffix and suppressed count: (site, more).
+fn shape(msg: &str) -> (Option<String>, Option<usize>) {
+    let site = msg
+        .split("(in a task spawned in `")
+        .nth(1)
+        .map(|r| r[..r.find('`').unwrap()].to_string());
+    let more = msg
+        .split("(and ")
+        .nth(1)
+        .map(|r| r[..r.find(' ').unwrap()].parse().unwrap());
+    (site, more)
+}
+
+/// Native and interpreter agree on the fault code, its task suffix and its suppressed count, and
+/// native stdout is the interpreter's output before the fault. Interpreter under 20 seeds.
+fn fault_parity(src: &str, code: &str) {
+    let c = codebase(src);
+    let mut want = None;
+    for seed in 0..20 {
+        let cfg = alang_interp::Config {
+            seed,
+            ..alang_interp::Config::default()
+        };
+        let d = alang_interp::eval(&c, "(main unit)", &cfg)
+            .unwrap_err()
+            .remove(0);
+        assert_eq!(d.code, code, "seed {seed}: {src}");
+        let s = shape(&d.message);
+        assert!(
+            want.is_none() || want.as_ref() == Some(&s),
+            "seed {seed} differs: {src}"
+        );
+        want = Some(s);
+    }
+    let b = build_main(&c);
+    for threads in [1, 2, 8] {
+        for _ in 0..if threads == 1 { 2 } else { 5 } {
+            let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+            assert_eq!(r.code, 101, "{threads}: {}", r.stderr);
+            assert!(
+                r.stderr.starts_with(&format!("error[{code}]: ")),
+                "{}",
+                r.stderr
+            );
+            assert_eq!(Some(shape(&r.stderr)), want, "{threads}: {}", r.stderr);
+            assert!(
+                !r.stdout.contains("late") && !r.stdout.contains("after"),
+                "{}",
+                r.stdout
+            );
+        }
+    }
+}
+
+/// The interpreter's fault propagation tests (C2 Task 10), natively: a child's fault cancels its
+/// siblings and the scope's owner, and the scope re-raises it, counting the others (R9).
+#[test]
+fn child_faults_fail_their_scope() {
+    if !have_clang() {
+        return;
+    }
+    fault_parity(
+        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (panic \"boom\"))))) 1))))) unit)))",
+        "eval.panic",
+    );
+    // Siblings and the scope body are cancelled: neither prints.
+    fault_parity(
+        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (sleep 1000))) (println \"late\"))))) \
+           (b (spawn s (fn () (panic \"boom\"))))) (let ((u (sleep 50))) (println \"after\"))))))) unit)))",
+        "eval.panic",
+    );
+    // Nested scopes.
+    fault_parity(
+        "(def main (fn () (let ((x (scope (fn (s) (await (spawn s (fn () (scope (fn (t) (let ((x (spawn t (fn () (/ 1 0))))) (sleep 5))))))))))) unit)))",
+        "eval.div_by_zero",
+    );
+    // Two faults: one reported, one counted.
+    fault_parity(
+        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (panic \"a\")))) (b (spawn s (fn () (panic \"b\"))))) unit))))) unit)))",
+        "eval.panic",
+    );
+    // A sibling awaiting the faulted task is cancelled, not re-faulted (no extra count).
+    fault_parity(
+        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (sleep 20))) (panic \"a\"))))) \
+           (b (spawn s (fn () (await a))))) unit))))) unit)))",
+        "eval.panic",
+    );
 }

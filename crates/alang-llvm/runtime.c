@@ -79,14 +79,21 @@ typedef struct Fault Fault;
  * `fault` (TS_FAULTED) is owned once published. */
 enum { TS_RUNNING, TS_VALUE, TS_CANCELLED, TS_FAULTED };
 typedef struct { Hdr h; Lock lock; int state; W result; Fault *fault; Task *task; WaitQ waiters; } TaskO;
-/* A scope: `kids` are its running tasks (Task.gnext/gprev). `owner` waits in the scope's final wait
- * while `waiting` is set. Once `cancelled`, its tasks are cancelled, new ones included (R16); once
- * `closing`, its owner is leaving it. All under `lock`. */
+/* A group of tasks (C4 plan, B8): a scope, or the tasks of a timeout or race. `kids` are its
+ * running tasks (Task.gnext/gprev). `owner` waits for them while `waiting` is set. Once
+ * `cancelled`, its tasks are cancelled, new ones included (R16); once `closing`, its owner is
+ * leaving it. `first` is the Task.gidx of the first task to end (-1: none yet), `fault` the first
+ * fault (owned) and `suppressed` how many later ones it stands for. `handles` are a timeout's or
+ * race's task handles (owned; 0 if unused). All under `lock`. */
+enum { G_SCOPE, G_TIMEOUT, G_RACE };
 typedef struct {
     Hdr h; Lock lock;
-    int open, waiting, cancelled, closing;
+    int kind, open, waiting, cancelled, closing, first;
     int64_t pending;
     Task *owner, *kids;
+    Fault *fault;
+    int64_t suppressed;
+    W handles[2];
 } ScopeO;
 /* A channel: a ring buffer of `len` values from `buf[head]` (`bcap` slots), `receivers` tasks
  * registered in recv (R7), and the tasks parked in send and recv. */
@@ -229,6 +236,24 @@ __attribute__((noreturn)) static void fault_body(const Fault *f) {
     _exit(101);
 }
 
+/* `f`, noting how many other faults were dropped in its favour (interpreter: with_suppressed). */
+static Fault *with_suppressed(Fault *f, int64_t n) {
+    if (n <= 0) return f;
+    char tail[64];
+    int k = snprintf(tail, sizeof tail, " (and %lld more fault(s) in other tasks)", (long long)n);
+    char *m = realloc(f->msg, f->len + (size_t)k + 1);
+    if (!m) OOM(f->fid);
+    memcpy(m + f->len, tail, (size_t)k + 1);
+    f->msg = m;
+    f->len += (size_t)k;
+    return f;
+}
+/* The same fault: one re-raised through `await` is not another one (interpreter: end_task). */
+static int fault_eq(const Fault *a, const Fault *b) {
+    return !strcmp(a->code, b->code) && a->len == b->len && !memcmp(a->msg, b->msg, a->len) && a->fid == b->fid &&
+           a->site == b->site;
+}
+
 __attribute__((noreturn)) void rt_unreachable(int32_t fid) {
     INTERNAL(fid, "reached code the type checker proved unreachable");
 }
@@ -353,7 +378,13 @@ void rt_dec(W w) {
             else if (o->state == TS_FAULTED) fault_free(o->fault);
             break;
         }
-        case T_SCOPE: break;
+        case T_SCOPE: {
+            ScopeO *g = (ScopeO *)h;
+            fault_free(g->fault);
+            for (int i = 0; i < 2; i++)
+                if (g->handles[i]) dpush(t, g->handles[i]);
+            break;
+        }
         case T_CHAN: {
             ChanO *c = (ChanO *)h;
             for (int64_t i = 0; i < c->len; i++) dpush(t, c->buf[(c->head + i) % c->bcap]);
@@ -777,7 +808,8 @@ struct Task {
     size_t tpos;           /* 1 + its armed timer's index in the timer heap, or 0 (under tlock) */
     Lock rlock;            /* guards `receiving` for leave_channel */
     W receiving;           /* the channel it is registered on as a receiver, or 0 */
-    Task *gnext, *gprev;   /* its scope's running tasks (ScopeO.kids), under the scope's lock */
+    Task *gnext, *gprev;   /* its group's running tasks (ScopeO.kids), under the group's lock */
+    int gidx;              /* its index in its group (a race's 0 or 1), for ScopeO.first */
     W thunk;               /* owned until the task starts */
     W handle;              /* owned TaskO */
     W scope;               /* owned ScopeO it was spawned into */
@@ -1335,26 +1367,53 @@ static void group_drain_locked(ScopeO *g, const char *what, int32_t fid) {
     while (g->pending > 0) scope_park(g, what, fid);
     g->open = 0;
 }
+/* The group's first fault, taken out of it with its count; NULL if none. Under g->lock. */
+static Fault *group_fault_locked(ScopeO *g) {
+    Fault *f = g->fault;
+    g->fault = NULL;
+    return f ? with_suppressed(f, g->suppressed) : NULL;
+}
 /* Undoes a scope whose body unwinds (a C cleanup, armed while the body runs): its tasks are
- * cancelled and waited for (interpreter: drain). */
+ * cancelled and waited for (interpreter: drain). A fault of one of them replaces a cancellation;
+ * a fault the owner is already unwinding stays, and the child's is counted in its message. */
 typedef struct { W s; int32_t fid; int armed; } ScopeGuard;
 static void scope_unwind(ScopeGuard *sg) {
     if (!sg->armed) return;
     ScopeO *g = AS(ScopeO, sg->s);
     lock(&g->lock);
     group_drain_locked(g, "the tasks of a scope it is leaving", sg->fid);
+    Fault *f = g->fault; /* raw: the count goes on whichever fault stays */
+    g->fault = NULL;
+    int64_t n = g->suppressed;
     unlock(&g->lock);
+    Task *me = cur_task(); /* the drain may have parked */
+    if (f && me->unw != UNW_FAULT) {
+        me->unw = UNW_FAULT;
+        me->fault = with_suppressed(f, n);
+    } else if (f) {
+        fault_free(f);
+        me->fault = with_suppressed(me->fault, n + 1);
+    }
     rt_dec(sg->s);
 }
-/* `(scope f)`: runs `(f s)`, then waits for every task spawned into `s`. That wait is cancellable
- * (interpreter: group_wait): a cancelled owner cancels the remaining tasks, waits for them, and
- * then unwinds, even when they had all ended (close_group). */
-W rt_p_scope(int32_t fid, W f) {
-    yield_point(fid);
+/* A new group of `kind`, owned by the current task. */
+static W group_new(int32_t fid, int kind) {
     W s = new_shared(fid, T_SCOPE, sizeof(ScopeO));
     ScopeO *g = AS(ScopeO, s);
+    g->kind = kind;
     g->open = 1;
+    g->first = -1;
     g->owner = cur_task();
+    return s;
+}
+/* `(scope f)`: runs `(f s)`, then waits for every task spawned into `s`. That wait is cancellable
+ * (interpreter: group_wait), and a child's fault ends it too: the remaining tasks are cancelled
+ * and waited for, and then the first fault (counting the others) is raised, or the owner unwinds
+ * if it was cancelled, even when the tasks had all ended (close_group). */
+W rt_p_scope(int32_t fid, W f) {
+    yield_point(fid);
+    W s = group_new(fid, G_SCOPE);
+    ScopeO *g = AS(ScopeO, s);
     rt_inc(f);
     rt_inc(s);
     ScopeGuard sg __attribute__((cleanup(scope_unwind))) = { s, fid, 1 };
@@ -1362,17 +1421,19 @@ W rt_p_scope(int32_t fid, W f) {
     sg.armed = 0;
     Task *me = cur_task();
     lock(&g->lock);
-    while (g->pending > 0 && !cancel_pending(me)) {
+    while (g->pending > 0 && !g->fault && !cancel_pending(me)) {
         scope_park(g, "the tasks it started", fid);
         me = cur_task();
     }
     /* Ready (interpreter: group_wait): the remaining tasks are cancelled in the same step. */
     group_drain_locked(g, "the tasks it started", fid);
+    Fault *e = group_fault_locked(g); /* every task has ended: this is final */
     unlock(&g->lock);
     me = cur_task(); /* the drain may have parked */
     rt_dec(s);
-    if (cancel_pending(me)) {
+    if (e || cancel_pending(me)) {
         rt_dec(v);
+        if (e) raise_fault(me, e);
         raise_cancel(me);
     }
     return v;
@@ -1386,22 +1447,18 @@ static void lock_open_scope(ScopeO *g, int32_t fid) {
         rt_fault(fid, "scope.closed", "spawn into a scope that has already finished");
     }
 }
-/* `(spawn s f)`: a new task runs `(f unit)`. The scope is checked before sendability, as in the
- * interpreter. */
-W rt_p_spawn(int32_t fid, W s, W f) {
-    if (!IS_PTR(s) || HDR(s)->tag != T_SCOPE) INTERNAL(fid, "expected a Scope");
+/* Starts a task that runs `(f unit)` in group `s` at index `idx`, and returns its handle with
+ * rc 2 (the caller's, and the task's until it ends). Called with the group's lock held, the group
+ * open and `f` checked sendable; returns with the lock released. */
+static W spawn_into(int32_t fid, W s, W f, int idx) {
     ScopeO *g = AS(ScopeO, s);
-    lock_open_scope(g, fid);
-    unlock(&g->lock);
-    not_sendable(fid, f, "`spawn`'s thunk");
-    lock_open_scope(g, fid); /* again: it may have closed meanwhile */
-    g->pending++; /* only now, so a fault never leaves the scope waiting */
+    g->pending++; /* only now, so a fault never leaves the group waiting */
     unlock(&g->lock);
     mark_shared(f);
     rt_inc(f);
     rt_inc(s);
     W h = new_shared(fid, T_TASK, sizeof(TaskO));
-    HDR(h)->rc = 2; /* the caller's, and the task's until it ends */
+    HDR(h)->rc = 2;
     Task *t = calloc(1, sizeof *t);
     if (!t) OOM(fid);
     Task *me = cur_task();
@@ -1413,6 +1470,7 @@ W rt_p_spawn(int32_t fid, W s, W f) {
     atomic_fetch_add(&me->refs, 1);
     atomic_init(&t->refs, 1);
     t->site = fid;
+    t->gidx = idx;
     atomic_fetch_add(&tasks_alive, 1);
     live_list_add(t);
     AS(TaskO, h)->task = t; /* TS_RUNNING (zeroed) */
@@ -1424,6 +1482,17 @@ W rt_p_spawn(int32_t fid, W s, W f) {
     unlock(&g->lock);
     push_runnable(t);
     return h;
+}
+/* `(spawn s f)`: a new task runs `(f unit)`. The scope is checked before sendability, as in the
+ * interpreter. */
+W rt_p_spawn(int32_t fid, W s, W f) {
+    if (!IS_PTR(s) || HDR(s)->tag != T_SCOPE) INTERNAL(fid, "expected a Scope");
+    ScopeO *g = AS(ScopeO, s);
+    lock_open_scope(g, fid);
+    unlock(&g->lock);
+    not_sendable(fid, f, "`spawn`'s thunk");
+    lock_open_scope(g, fid); /* again: it may have closed meanwhile */
+    return spawn_into(fid, s, f, 0);
 }
 
 /* `(await t)`: t's value, or its fault (a copy), or task.cancelled. Cancellable: after every wake,
@@ -1488,14 +1557,26 @@ static void run_spawned(Task *t) {
     mark_shared(v);
     t->result = v;
 }
-/* A spawned task has ended, normally or unwound: publishes its outcome to its handle, wakes its
- * awaiters and, if it was the last, its scope's waiting owner. Until C4 Task 4, a fault ends the
- * run. */
+/* A spawned task has ended, normally or unwound (plan B8, interpreter: end_task). First, under the
+ * group's lock: a fault fails the group (kept as its first fault or counted), cancels the other
+ * tasks and, in a scope, requests cancellation of the owner, which unwinds to the scope (R9); the
+ * first task to end wins a race. Only then is the outcome published and the awaiters woken, so a
+ * sibling woken from `await` already sees its cancel request. Last, the task leaves the group,
+ * waking a waiting owner. */
 static void task_finish(Task *t) {
+    ScopeO *g = AS(ScopeO, t->scope);
+    lock(&g->lock);
+    if (g->first < 0) g->first = t->gidx;
     if (t->unw == UNW_FAULT) {
-        fault_head(t->fault->code);
-        fault_body(t->fault);
+        if (!g->fault) g->fault = fault_copy(t->fault);
+        else if (!fault_eq(g->fault, t->fault)) g->suppressed++;
+        cancel_children_locked(g);
+        /* The owner can't leave its group before pending is 0 and we hold g->lock: alive (B6). */
+        if (g->kind == G_SCOPE) request_cancel(g->owner);
+    } else if (g->kind == G_RACE) {
+        cancel_children_locked(g);
     }
+    unlock(&g->lock);
     TaskO *o = AS(TaskO, t->handle);
     lock(&o->lock);
     switch (t->unw) {
@@ -1513,13 +1594,12 @@ static void task_finish(Task *t) {
     o->task = NULL; /* from here on, cancel leaves `t` alone */
     wake_all(&o->waiters);
     unlock(&o->lock);
-    ScopeO *g = AS(ScopeO, t->scope);
     lock(&g->lock);
     if (t->gprev) t->gprev->gnext = t->gnext; else g->kids = t->gnext;
     if (t->gnext) t->gnext->gprev = t->gprev;
     t->gnext = t->gprev = NULL;
-    /* The owner can't leave its scope before pending is 0 and it holds g->lock: alive (B6). */
-    if (--g->pending == 0 && g->waiting) wake(g->owner);
+    /* A scope's owner waits for all its tasks; a timeout's or race's for any end. */
+    if ((--g->pending == 0 || g->kind != G_SCOPE) && g->waiting) wake(g->owner);
     unlock(&g->lock);
     rt_dec(t->handle);
     rt_dec(t->scope);

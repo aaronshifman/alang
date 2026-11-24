@@ -40,7 +40,9 @@ fn applies_curried_arguments() {
         &mut Budget::new(&config),
         &|_| Ok(vec![Word::int(2), Word::int(3)]),
     );
-    let Ok(Outcome::Value(w)) = r else { panic!("{r:?}") };
+    let Ok(Outcome::Value(w)) = r else {
+        panic!("{r:?}")
+    };
     assert_eq!(w.decode(), Decoded::Int(5));
 }
 
@@ -53,18 +55,29 @@ fn extra_data_types_are_in_the_constructor_table() {
     let prog = program(&cb, "len", &[list]);
     let id = |n: &str| prog.ctors.iter().position(|c| c.name == n).unwrap() as u32;
     let (cons, nil) = (id("Cons"), id("Nil"));
-    let config = Config { check_leaks: true, ..Config::default() };
+    let config = Config {
+        check_leaks: true,
+        ..Config::default()
+    };
     let (r, heap) = run_applied(
         &prog,
         &mut CapturedIo::default(),
         &config,
         &mut Budget::new(&config),
         &|h: &mut Heap| {
-            let tail = h.alloc(Obj::Ctor { tag: cons, fields: vec![Word::int(2), Word::ctor(nil)] });
-            Ok(vec![h.alloc(Obj::Ctor { tag: cons, fields: vec![Word::int(1), tail] })])
+            let tail = h.alloc(Obj::Ctor {
+                tag: cons,
+                fields: vec![Word::int(2), Word::ctor(nil)],
+            });
+            Ok(vec![h.alloc(Obj::Ctor {
+                tag: cons,
+                fields: vec![Word::int(1), tail],
+            })])
         },
     );
-    let Ok(Outcome::Value(w)) = r else { panic!("{r:?}") };
+    let Ok(Outcome::Value(w)) = r else {
+        panic!("{r:?}")
+    };
     assert_eq!(w.decode(), Decoded::Int(2));
     assert_eq!(heap.live(), 0);
 }
@@ -72,21 +85,32 @@ fn extra_data_types_are_in_the_constructor_table() {
 #[test]
 fn extra_group_not_mentioned_by_entry_is_inserted() {
     let mut cb = Codebase::open_in_memory().unwrap();
-    cb.define("(data (List a) (Nil) (Cons a (List a)))").unwrap();
+    cb.define("(data (List a) (Nil) (Cons a (List a)))")
+        .unwrap();
     let list = cb.view("List").unwrap().item.hash;
     assert!(program(&cb, "(fn (xs) 0)", &[]).ctors.is_empty());
     let prog = program(&cb, "(fn (xs) 0)", &[list]);
     let id = |n: &str| prog.ctors.iter().position(|c| c.name == n).unwrap() as u32;
     let (cons, nil) = (id("Cons"), id("Nil"));
-    let config = Config { check_leaks: true, ..Config::default() };
+    let config = Config {
+        check_leaks: true,
+        ..Config::default()
+    };
     let (r, heap) = run_applied(
         &prog,
         &mut CapturedIo::default(),
         &config,
         &mut Budget::new(&config),
-        &|h: &mut Heap| Ok(vec![h.alloc(Obj::Ctor { tag: cons, fields: vec![Word::int(1), Word::ctor(nil)] })]),
+        &|h: &mut Heap| {
+            Ok(vec![h.alloc(Obj::Ctor {
+                tag: cons,
+                fields: vec![Word::int(1), Word::ctor(nil)],
+            })])
+        },
     );
-    let Ok(Outcome::Value(w)) = r else { panic!("{r:?}") };
+    let Ok(Outcome::Value(w)) = r else {
+        panic!("{r:?}")
+    };
     assert_eq!(w.decode(), Decoded::Int(0));
     assert_eq!(heap.live(), 0);
 }

@@ -497,7 +497,6 @@ pub(crate) fn log(conn: &Connection, name: &str) -> DbResult<Vec<LogEntry>> {
 }
 
 /// How an implementation is keyed in `checks`: an empty hash for none.
-#[allow(dead_code)] // used once the checker lands
 fn impl_key(implementation: Option<MemberRef>) -> (Vec<u8>, u32) {
     match implementation {
         Some(m) => (m.hash.0.to_vec(), m.idx),
@@ -505,7 +504,6 @@ fn impl_key(implementation: Option<MemberRef>) -> (Vec<u8>, u32) {
     }
 }
 
-#[allow(dead_code)] // used once the checker lands
 pub(crate) fn get_check(
     conn: &Connection,
     prop: MemberRef,
@@ -532,7 +530,6 @@ pub(crate) fn get_check(
     .map_err(internal)
 }
 
-#[allow(dead_code)] // used once the checker lands
 pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
     let (ih, ii) = impl_key(r.implementation);
     conn.execute(
@@ -556,7 +553,6 @@ pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
 }
 
 /// The counterexamples remembered for `prop`, oldest first.
-#[allow(dead_code)] // used once the checker lands
 pub(crate) fn counterexamples(conn: &Connection, prop: MemberRef) -> DbResult<Vec<String>> {
     let mut stmt = conn
         .prepare(
@@ -571,7 +567,6 @@ pub(crate) fn counterexamples(conn: &Connection, prop: MemberRef) -> DbResult<Ve
     rows.map(|r| r.map_err(internal)).collect()
 }
 
-#[allow(dead_code)] // used once the checker lands
 pub(crate) fn add_counterexample(conn: &Connection, prop: MemberRef, args: &str) -> DbResult<()> {
     conn.execute(
         "INSERT OR IGNORE INTO counterexamples (prop_hash, prop_idx, args) VALUES (?1, ?2, ?3)",

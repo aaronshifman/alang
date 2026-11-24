@@ -3,19 +3,19 @@
 //! `target/prop`, `Kind::Law` rows by the law's name. A spec's property takes the implementation
 //! under test as its first parameter, so its hash never depends on the implementation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alang_syntax::{
-    AstPath, Diagnostic, Expr, Form, LawDecl, PropDecl, SpecDecl, Type as SType, parse_forms,
-    prop_name,
+    AstPath, Diagnostic, Expr, Form, LawDecl, PropDecl, SpecDecl, TopLevel, Type as SType,
+    parse_forms, prop_name,
 };
 use alang_types::{
-    CheckedDef, Ty, annotation_scheme, check_expr_at, generatable, property_params, subst_gen,
-    type_text,
+    CheckedDef, Env, Scheme, Tvs, Ty, annotation_scheme, check_expr_at, generatable,
+    property_params, subst_gen, type_text,
 };
 use rusqlite::Connection;
 
-use crate::codebase::{Item, Moved};
+use crate::codebase::{Codebase, Item, Moved, TodoItem};
 use crate::convert::Ctx;
 use crate::db::*;
 use crate::decode::decode_term_group;
@@ -23,7 +23,7 @@ use crate::group::{HashedGroup, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::refs::term_refs;
-use crate::view::View;
+use crate::view::{View, load_view};
 
 type Res<T> = Result<T, Vec<Diagnostic>>;
 
@@ -62,7 +62,8 @@ impl PreparedProp {
 pub(crate) fn prop_tag(kind: Kind) -> &'static [u8] {
     match kind {
         Kind::Spec => b"alang-spec\0",
-        _ => b"alang-law\0",
+        Kind::Law => b"alang-law\0",
+        _ => unreachable!("only properties are tagged"),
     }
 }
 
@@ -72,7 +73,7 @@ pub(crate) fn spec_target(row: &str) -> &str {
 }
 
 /// The property part of a spec row `target/prop`.
-// Used from Task 5 on.
+// Used from Task 6 on.
 #[allow(dead_code)]
 pub(crate) fn prop_part(row: &str) -> &str {
     row.rsplit_once('/').map_or(row, |(_, p)| p)
@@ -299,8 +300,6 @@ pub(crate) fn spec_rows(conn: &Connection, target: &str) -> DbResult<Vec<(String
 }
 
 /// The stored form bound to a spec row or law.
-// Used from Task 5 on.
-#[allow(dead_code)]
 pub(crate) fn stored_prop_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<Form> {
     let src = name_source(conn, kind, name)?
         .ok_or_else(|| internal(format!("`{name}` has no source")))?;
@@ -313,8 +312,6 @@ pub(crate) fn stored_prop_form(conn: &Connection, kind: Kind, name: &str) -> DbR
 }
 
 /// The spec for `target` as one form with all of its properties (in name order), or `None`.
-// Used from Task 5 on.
-#[allow(dead_code)]
 pub(crate) fn spec_form(conn: &Connection, target: &str) -> DbResult<Option<SpecDecl>> {
     let mut merged: Option<SpecDecl> = None;
     for (row, _) in spec_rows(conn, target)? {
@@ -330,7 +327,7 @@ pub(crate) fn spec_form(conn: &Connection, target: &str) -> DbResult<Option<Spec
 }
 
 /// Rejects spec and law forms whose names are taken, in the codebase or earlier in the batch.
-pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form]) -> Res<()> {
+pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLevel]) -> Res<()> {
     let mut errs = Vec::new();
     let mut seen: Vec<(Kind, &str)> = Vec::new();
     for f in forms {
@@ -365,9 +362,12 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form]) -> Res<()> {
             continue;
         }
         if kind == Kind::Law
-            && get_name(conn, Kind::Term, name)
+            && (get_name(conn, Kind::Term, name)
                 .map_err(|d| vec![d])?
                 .is_some()
+                || code
+                    .iter()
+                    .any(|f| matches!(f, TopLevel::Def(_)) && f.name() == name))
         {
             errs.push(
                 Diagnostic::new(
@@ -398,4 +398,189 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form]) -> Res<()> {
         seen.push((kind, name));
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// A property: one property of a spec, or a law.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropInfo {
+    pub kind: Kind,
+    /// `target/prop` or the law's name.
+    pub name: String,
+    pub member: MemberRef,
+    /// The specified definition, for a spec's property.
+    pub target: Option<String>,
+}
+
+/// What a property is checked against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Implementation {
+    /// A law: nothing.
+    Law,
+    /// The specified definition does not exist yet.
+    Missing,
+    /// It exists, but its type is not as general as the spec's.
+    Mismatch {
+        member: MemberRef,
+        expected: String,
+        actual: String,
+    },
+    Term(MemberRef),
+}
+
+/// Whether a definition of type `scheme` can be used at every instance of the spec type `spec`:
+/// `spec`'s variables are rigid, and `scheme` is instantiated to match it (as `find` does).
+pub(crate) fn conforms(env: &Env, scheme: &Scheme, spec: &SType) -> bool {
+    let Ok(want) = annotation_scheme(env, spec, &AstPath::root("spec")) else {
+        return false;
+    };
+    let mut tvs = Tvs::new();
+    let skolems: Vec<Ty> = want
+        .vars
+        .iter()
+        .map(|v| tvs.fresh_skolem(&v.name))
+        .collect();
+    let want = subst_gen(&want.ty, &skolems);
+    let (have, _) = tvs.instantiate(scheme, 1);
+    tvs.unify(env, &have, &want).is_ok()
+}
+
+fn implementation_in(conn: &Connection, view: &View, p: &PropInfo) -> DbResult<Implementation> {
+    let Some(target) = &p.target else {
+        return Ok(Implementation::Law);
+    };
+    let Some(m) = get_name(conn, Kind::Term, target)? else {
+        return Ok(Implementation::Missing);
+    };
+    let spec = spec_form(conn, target)?
+        .ok_or_else(|| internal(format!("`{target}` has a property but no spec")))?;
+    let scheme = view
+        .env
+        .globals
+        .get(target)
+        .ok_or_else(|| internal(format!("`{target}` is not in the view")))?;
+    Ok(if conforms(&view.env, scheme, &spec.ty) {
+        Implementation::Term(m)
+    } else {
+        Implementation::Mismatch {
+            member: m,
+            expected: type_text(&spec.ty),
+            actual: type_text(&scheme.to_surface()),
+        }
+    })
+}
+
+impl Codebase {
+    /// Every current property: each spec's properties, then the laws, each sorted by name.
+    pub fn props(&self) -> Result<Vec<PropInfo>, Diagnostic> {
+        let mut out = Vec::new();
+        for kind in [Kind::Spec, Kind::Law] {
+            for (name, member) in names(&self.conn, kind)? {
+                let target = (kind == Kind::Spec).then(|| spec_target(&name).to_string());
+                out.push(PropInfo {
+                    kind,
+                    name,
+                    member,
+                    target,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn implementation(&self, p: &PropInfo) -> Result<Implementation, Diagnostic> {
+        let view = load_view(&self.conn, &[])?;
+        implementation_in(&self.conn, &view, p)
+    }
+
+    /// The spec for `target` as one form, or `None` if it has none.
+    pub fn spec_source(&self, target: &str) -> Result<Option<String>, Diagnostic> {
+        Ok(spec_form(&self.conn, target)?.map(|s| Form::Spec(s).to_sexpr().to_string()))
+    }
+
+    pub fn check_record(
+        &self,
+        prop: MemberRef,
+        implementation: Option<MemberRef>,
+    ) -> Result<Option<CheckRecord>, Diagnostic> {
+        get_check(&self.conn, prop, implementation)
+    }
+
+    pub fn record_check(&mut self, r: &CheckRecord) -> Result<(), Diagnostic> {
+        put_check(&self.conn, r)
+    }
+
+    /// The JSON-encoded inputs remembered for `prop`, oldest first.
+    pub fn counterexamples(&self, prop: MemberRef) -> Result<Vec<String>, Diagnostic> {
+        counterexamples(&self.conn, prop)
+    }
+
+    pub fn remember_counterexample(
+        &mut self,
+        prop: MemberRef,
+        args: &str,
+    ) -> Result<(), Diagnostic> {
+        add_counterexample(&self.conn, prop, args)
+    }
+
+    /// The todo entries that checks imply: a spec with no definition, a definition whose type
+    /// does not conform to its spec, and a definition or law with a failing property. They are
+    /// computed from the current members and the cached results, so they are never stale.
+    pub(crate) fn check_todos(&self) -> Result<Vec<TodoItem>, Diagnostic> {
+        let view = load_view(&self.conn, &[])?;
+        let mut out = Vec::new();
+        let mut failing: BTreeMap<(Kind, String), Vec<String>> = BTreeMap::new();
+        let mut reported: HashSet<String> = HashSet::new();
+        for p in self.props()? {
+            let (owner, implementation) = match (
+                implementation_in(&self.conn, &view, &p)?,
+                &p.target,
+            ) {
+                (Implementation::Law, _) => ((Kind::Law, p.name.clone()), None),
+                (Implementation::Missing, Some(t)) => {
+                    if reported.insert(t.clone()) {
+                        out.push(TodoItem {
+                            kind: Kind::Spec,
+                            name: t.clone(),
+                            reason: format!(
+                                "spec.unimplemented: `{t}` has a spec but no definition"
+                            ),
+                        });
+                    }
+                    continue;
+                }
+                (
+                    Implementation::Mismatch {
+                        expected, actual, ..
+                    },
+                    Some(t),
+                ) => {
+                    if reported.insert(t.clone()) {
+                        out.push(TodoItem {
+                                kind: Kind::Term,
+                                name: t.clone(),
+                                reason: format!(
+                                    "spec.type_mismatch: its spec wants {expected}, but it has type {actual}"
+                                ),
+                            });
+                    }
+                    continue;
+                }
+                (Implementation::Term(m), Some(t)) => ((Kind::Term, t.clone()), Some(m)),
+                _ => continue,
+            };
+            if let Some(r) = get_check(&self.conn, p.member, implementation)?
+                && (r.status == "failed" || r.status == "budget_exceeded")
+            {
+                failing.entry(owner).or_default().push(p.name.clone());
+            }
+        }
+        for ((kind, name), props) in failing {
+            out.push(TodoItem {
+                kind,
+                name,
+                reason: format!("spec.failed: {}", props.join(", ")),
+            });
+        }
+        Ok(out)
+    }
 }

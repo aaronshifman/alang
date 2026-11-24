@@ -20,7 +20,7 @@ use crate::props::{bind_prop, check_prop_names, prepare_props, store_prop};
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_term, rename_type};
 use crate::suggest_name;
-use crate::view::{View, load_data_group, load_term_group, load_view, unnamed};
+use crate::view::{View, def_scheme, load_data_group, load_term_group, load_view, unnamed};
 
 pub struct Codebase {
     pub(crate) conn: Connection,
@@ -794,7 +794,7 @@ impl Codebase {
             }
         }
         check_binders(&code)?;
-        check_prop_names(&self.conn, &props)?;
+        check_prop_names(&self.conn, &props, &code)?;
         let mut errs = Vec::new();
         for f in &code {
             if get_name(&self.conn, kind_of(f), f.name())
@@ -808,6 +808,20 @@ impl Codebase {
                     )
                     .at_path(&AstPath::root(f.name()))
                     .hint("use update to replace it"),
+                );
+            }
+            if kind_of(f) == Kind::Term
+                && get_name(&self.conn, Kind::Law, f.name())
+                    .map_err(one)?
+                    .is_some()
+            {
+                errs.push(
+                    Diagnostic::new(
+                        "store.name_exists",
+                        format!("a law named `{}` exists", f.name()),
+                    )
+                    .at_path(&AstPath::root(f.name()))
+                    .hint("choose another name for the definition"),
                 );
             }
         }
@@ -974,6 +988,13 @@ impl Codebase {
             )
             .at_path(&AstPath::root(new))));
         }
+        if kind == Kind::Term && get_name(&tx, Kind::Law, new).map_err(one)?.is_some() {
+            return Err(one(Diagnostic::new(
+                "store.name_exists",
+                format!("a law named `{new}` exists"),
+            )
+            .at_path(&AstPath::root(new))));
+        }
         let own = stored_form(&tx, kind, old).map_err(one)?;
         let own = renamed_form(&own, kind, old, new, old).map_err(one)?;
         set_name(&tx, kind, old, None, &format!("rename to {new}")).map_err(one)?;
@@ -1056,6 +1077,11 @@ impl Codebase {
         if let Some(m) = get_name(&self.conn, Kind::Data, name)? {
             return Ok((Kind::Data, m, Some(name.to_string())));
         }
+        for kind in [Kind::Spec, Kind::Law] {
+            if let Some(m) = get_name(&self.conn, kind, name)? {
+                return Ok((kind, m, Some(name.to_string())));
+            }
+        }
         if let Some((display, prefix)) = name.split_once('#') {
             let hex = |c: char| matches!(c, '0'..='9' | 'a'..='f');
             let found: Vec<(Kind, MemberRef)> = if prefix.chars().all(hex) {
@@ -1123,7 +1149,11 @@ impl Codebase {
                 .filter(|_| current)
                 .map(|s| type_text(&s.to_surface()))
                 .unwrap_or_default(),
-            Kind::Spec | Kind::Law => String::new(),
+            Kind::Spec | Kind::Law => load_term_group(&self.conn, m.hash)?
+                .get(m.idx as usize)
+                .and_then(|d| def_scheme(d, m.hash, &view.data_names).ok())
+                .map(|s| type_text(&s.to_surface()))
+                .unwrap_or_default(),
             Kind::Data => {
                 let arity = match view.data_names.get(&m).and_then(|n| view.env.data(n)) {
                     Some(d) => d.params.len(),
@@ -1205,7 +1235,7 @@ impl Codebase {
     pub fn ls(&self, prefix: &str) -> Result<Vec<Item>, Diagnostic> {
         let view = load_view(&self.conn, &[])?;
         let mut out = Vec::new();
-        for kind in [Kind::Data, Kind::Term] {
+        for kind in Kind::ALL {
             for (n, m) in names(&self.conn, kind)? {
                 if n.starts_with(prefix) {
                     out.push(self.item(&view, m, kind, Some(n))?);
@@ -1270,15 +1300,19 @@ impl Codebase {
         Ok(out)
     }
 
+    /// Names that need work: those an update left broken (stored), then those the checks
+    /// implicate (derived from cached results; see `check_todos`).
     pub fn todo(&self) -> Result<Vec<TodoItem>, Diagnostic> {
-        Ok(todos(&self.conn)?
+        let mut out: Vec<TodoItem> = todos(&self.conn)?
             .into_iter()
             .map(|(kind, name, reason)| TodoItem { kind, name, reason })
-            .collect())
+            .collect();
+        out.extend(self.check_todos()?);
+        Ok(out)
     }
 
-    /// Every current name with its canonical source: data types first, then terms, each sorted
-    /// by name. Fails with `export.todo_pending` while todo has entries, because those names
+    /// Every current name with its canonical source: data types, terms, laws, then specs (one form per
+    /// specified definition), each sorted by name. Fails with `export.todo_pending` while todo has entries, because those names
     /// point at old, unnamed members that source text cannot express.
     pub fn sources(&self) -> Result<Vec<Source>, Diagnostic> {
         let pending = todos(&self.conn)?;
@@ -1291,11 +1325,26 @@ impl Codebase {
             .hint("fix or update them (see `todo`), then export again"));
         }
         let mut out = Vec::new();
-        for kind in [Kind::Data, Kind::Term] {
+        for kind in [Kind::Data, Kind::Term, Kind::Law] {
             for (name, _) in names(&self.conn, kind)? {
                 let source = name_source(&self.conn, kind, &name)?
                     .ok_or_else(|| internal(format!("`{name}` has no source")))?;
                 out.push(Source { kind, name, source });
+            }
+        }
+        let mut targets: Vec<String> = names(&self.conn, Kind::Spec)?
+            .iter()
+            .map(|(n, _)| crate::props::spec_target(n).to_string())
+            .collect();
+        targets.sort();
+        targets.dedup();
+        for t in targets {
+            if let Some(source) = self.spec_source(&t)? {
+                out.push(Source {
+                    kind: Kind::Spec,
+                    name: t,
+                    source,
+                });
             }
         }
         Ok(out)

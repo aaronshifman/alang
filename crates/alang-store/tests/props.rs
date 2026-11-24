@@ -1,3 +1,4 @@
+use alang_store::{CheckRecord, Implementation};
 use alang_store::{Codebase, Kind};
 
 const LIST: &str = "(data (List a) (Nil) (Cons a (List a)))";
@@ -122,7 +123,7 @@ fn collision(order_law_first: bool) {
         .collect();
     assert!(deps.contains(&(Kind::Law, "z".into())), "{deps:?}");
     assert!(deps.contains(&(Kind::Term, "isz".into())), "{deps:?}");
-    // Propagation through properties arrives with Task 5; here only the dependents are checked.
+    // Propagation through properties arrives with Task 6; here only the dependents are checked.
 }
 
 #[test]
@@ -149,4 +150,131 @@ fn a_law_cannot_reuse_a_definitions_name() {
     let mut c = cb();
     c.define("(def d 1)").unwrap();
     assert_eq!(err(&mut c, "(law d true)").0, "store.name_exists");
+}
+
+#[test]
+fn specs_and_laws_are_listed_and_viewed() {
+    let mut c = cb();
+    c.define(&format!("{REV_SPEC}\n(law t true)")).unwrap();
+    let names: Vec<(Kind, String)> = c
+        .ls("")
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.kind, i.name))
+        .collect();
+    assert!(names.contains(&(Kind::Spec, "rev/twice".into())));
+    assert!(names.contains(&(Kind::Law, "t".into())));
+    let v = c.view("rev/twice").unwrap();
+    assert_eq!(v.item.kind, Kind::Spec);
+    assert!(v.source.starts_with("(spec rev : "), "{}", v.source);
+    assert!(v.item.type_text.ends_with("Bool)"), "{}", v.item.type_text);
+}
+
+#[test]
+fn sources_merge_a_specs_properties() {
+    let mut c = cb();
+    c.define(
+        "(spec f : (-> Int Int) (prop b (fn (x) (eq (f x) x))) (prop a (fn () true)))\n(law t true)",
+    )
+    .unwrap();
+    let s = c.sources().unwrap();
+    let spec = s.iter().find(|s| s.kind == Kind::Spec).unwrap();
+    assert_eq!(spec.name, "f");
+    assert_eq!(
+        spec.source,
+        "(spec f : (-> Int Int) (prop a (fn () true)) (prop b (fn (x) (eq (f x) x))))"
+    );
+    assert!(
+        s.iter()
+            .any(|s| s.kind == Kind::Law && s.source == "(law t true)")
+    );
+    assert_eq!(
+        c.spec_source("f").unwrap().as_deref(),
+        Some(spec.source.as_str())
+    );
+}
+
+#[test]
+fn implementations_and_conformance() {
+    let mut c = cb();
+    c.define(REV_SPEC).unwrap();
+    let p = c.props().unwrap().remove(0);
+    assert_eq!((p.kind, p.target.as_deref()), (Kind::Spec, Some("rev")));
+    assert_eq!(c.implementation(&p).unwrap(), Implementation::Missing);
+    c.define("(def rev : (-> (List Int) (List Int)) (fn (xs) xs))")
+        .unwrap();
+    assert!(matches!(
+        c.implementation(&p).unwrap(),
+        Implementation::Mismatch { .. }
+    ));
+    c.update("rev", "(def rev (fn (xs) xs))").unwrap();
+    let m = c.view("rev").unwrap().item;
+    assert_eq!(
+        c.implementation(&p).unwrap(),
+        Implementation::Term(alang_store::MemberRef {
+            hash: m.hash,
+            idx: m.idx
+        })
+    );
+}
+
+#[test]
+fn todo_is_derived_from_check_results() {
+    let mut c = cb();
+    c.define(REV_SPEC).unwrap();
+    let todo = c.todo().unwrap();
+    assert_eq!(todo.len(), 1);
+    assert_eq!((todo[0].kind, todo[0].name.as_str()), (Kind::Spec, "rev"));
+    assert!(todo[0].reason.starts_with("spec.unimplemented"));
+    c.define("(def rev (fn (xs) xs))").unwrap();
+    assert!(c.todo().unwrap().is_empty());
+    let p = c.props().unwrap().remove(0);
+    let Implementation::Term(m) = c.implementation(&p).unwrap() else {
+        panic!()
+    };
+    c.record_check(&CheckRecord {
+        prop: p.member,
+        implementation: Some(m),
+        status: "failed".into(),
+        trials: 3,
+        seed: 1,
+        counterexample: Some("[\"(Nil)\"]".into()),
+        fault: None,
+    })
+    .unwrap();
+    let todo = c.todo().unwrap();
+    assert_eq!((todo[0].kind, todo[0].name.as_str()), (Kind::Term, "rev"));
+    assert_eq!(todo[0].reason, "spec.failed: rev/twice");
+    // Derived entries do not block export.
+    c.sources().unwrap();
+    assert_eq!(
+        c.check_record(p.member, Some(m)).unwrap().unwrap().trials,
+        3
+    );
+    c.remember_counterexample(p.member, "[0]").unwrap();
+    assert_eq!(c.counterexamples(p.member).unwrap(), vec!["[0]"]);
+}
+
+#[test]
+fn a_law_cannot_share_a_name_with_a_definition_in_the_same_batch() {
+    let mut c = cb();
+    assert_eq!(
+        err(&mut c, "(def d 1)\n(law d true)").0,
+        "store.name_exists"
+    );
+}
+
+#[test]
+fn a_definition_cannot_take_an_existing_laws_name() {
+    let mut c = cb();
+    c.define("(law e true)").unwrap();
+    assert_eq!(err(&mut c, "(def e 1)").0, "store.name_exists");
+}
+
+#[test]
+fn a_term_cannot_be_renamed_onto_a_laws_name() {
+    let mut c = cb();
+    c.define("(law e true)\n(def d 1)").unwrap();
+    let ds = c.rename(Kind::Term, "d", "e").unwrap_err();
+    assert_eq!(ds[0].code, "store.name_exists");
 }

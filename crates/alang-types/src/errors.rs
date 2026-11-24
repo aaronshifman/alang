@@ -2,6 +2,7 @@
 
 use alang_syntax::{AstPath, Diagnostic};
 
+use crate::env::OPAQUE_TYPES;
 use crate::print::{Namer, type_text};
 use crate::suggest::suggest;
 use crate::ty::{Tvs, Ty};
@@ -72,6 +73,19 @@ pub(crate) fn not_first_order(tvs: &Tvs, t: &Ty, path: &AstPath) -> Diagnostic {
     let ts = type_text(&tvs.to_surface(t, &mut Namer::new()));
     // A skolem is only ever a violation when it was introduced by a pattern: a constructor's
     // type variable, which the value's creator chose.
+    if let Ty::Con(n, _) = t
+        && OPAQUE_TYPES.contains(&n.as_str())
+    {
+        return Diagnostic::new(
+            "type.not_first_order",
+            format!(
+                "`{n}` values have identity but no structure, so eq, compare, hash and show \
+                 cannot be used on them"
+            ),
+        )
+        .at_path(path)
+        .actual(ts);
+    }
     let msg = if matches!(t, Ty::Skolem(..)) {
         format!(
             "`{ts}` is a type chosen where this value was constructed, so it may contain \

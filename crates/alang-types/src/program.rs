@@ -305,9 +305,9 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
     // Sendable fixpoint, the same shape as the first-order one.
     loop {
         for u in ck.uses.clone() {
-            let origin = owner_name(&u.owner);
             for (i, s) in scheme_sendable(&ck, &u.owner).iter().enumerate() {
                 if *s {
+                    let origin = owner_name(&ck, &u.owner);
                     // An error here means a violation, which the final pass reports.
                     let _ = ck.tvs.require_sendable(&env, &u.inst[i], &origin);
                 }
@@ -342,9 +342,9 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
                 errs.push(not_first_order(&ck.tvs, &bad, &u.path));
             }
         }
-        let origin = owner_name(&u.owner);
         for (i, s) in scheme_sendable(&ck, &u.owner).iter().enumerate() {
             if *s && let Some(c) = ck.tvs.sendable_violation(&env, &u.inst[i]) {
+                let origin = owner_name(&ck, &u.owner);
                 let t = ck.tvs.zonk(&u.inst[i]);
                 errs.push(not_sendable(&ck.tvs, &origin, &t, &c, &u.path));
             }
@@ -399,27 +399,26 @@ fn fail(ck: &mut Checker, failed: &mut HashSet<String>, name: &str) {
     );
 }
 
-fn scheme_flags(ck: &Checker, owner: &Owner) -> Vec<bool> {
-    let s = match owner {
+fn scheme_of<'a>(ck: &'a Checker, owner: &Owner) -> &'a Scheme {
+    match owner {
         Owner::Global(n) => &ck.batch[n],
         Owner::Local(id) => &ck.local_schemes[*id as usize],
-    };
-    s.vars.iter().map(|v| v.first_order).collect()
+    }
+}
+
+fn scheme_flags(ck: &Checker, owner: &Owner) -> Vec<bool> {
+    scheme_of(ck, owner).vars.iter().map(|v| v.first_order).collect()
 }
 
 fn scheme_sendable(ck: &Checker, owner: &Owner) -> Vec<bool> {
-    let s = match owner {
-        Owner::Global(n) => &ck.batch[n],
-        Owner::Local(id) => &ck.local_schemes[*id as usize],
-    };
-    s.vars.iter().map(|v| v.sendable).collect()
+    scheme_of(ck, owner).vars.iter().map(|v| v.sendable).collect()
 }
 
 /// How a diagnostic names the binding a use instantiates.
-fn owner_name(owner: &Owner) -> String {
+fn owner_name(ck: &Checker, owner: &Owner) -> String {
     match owner {
         Owner::Global(n) => n.clone(),
-        Owner::Local(_) => "a local function".into(),
+        Owner::Local(id) => ck.local_names[*id as usize].clone(),
     }
 }
 

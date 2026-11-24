@@ -60,6 +60,8 @@ pub(crate) struct Checker<'e> {
     locals: Vec<LocalBinding>,
     /// The scheme of every local, indexed by `LocalId`.
     pub local_schemes: Vec<Scheme>,
+    /// The source name of each local, parallel to `local_schemes`, for diagnostics.
+    pub local_names: Vec<String>,
     /// Schemes of the current batch's definitions.
     pub batch: HashMap<String, Scheme>,
     /// Quantified variables and skolems → (owner, index in the owner's scheme).
@@ -106,6 +108,7 @@ impl<'e> Checker<'e> {
             current_def: String::new(),
             locals: Vec::new(),
             local_schemes: Vec::new(),
+            local_names: Vec::new(),
             batch: HashMap::new(),
             owners: HashMap::new(),
             uses: Vec::new(),
@@ -119,6 +122,7 @@ impl<'e> Checker<'e> {
     fn new_local(&mut self, name: &str, scheme: Scheme) -> LocalId {
         let id = self.local_schemes.len() as LocalId;
         self.local_schemes.push(scheme);
+        self.local_names.push(name.to_string());
         self.locals.push(LocalBinding {
             name: name.to_string(),
             id,

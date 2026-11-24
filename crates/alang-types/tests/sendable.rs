@@ -247,3 +247,62 @@ fn a_sendable_skolem_cannot_be_refined_to_an_unsendable_type() {
               (fn (g x) (match g ((IntTag) (mutex x)) ((BoolTag) (mutex x)))))";
     first_code(ok).unwrap();
 }
+
+#[test]
+fn opaque_types_get_their_own_message() {
+    let (code, m) = first_code("(def t (fn () (show (chan 1))))").unwrap_err();
+    assert_eq!(code, "type.not_first_order");
+    assert!(!m.contains("function"), "{m}");
+    assert!(m.starts_with("`Chan` values have identity but no structure"), "{m}");
+}
+
+#[test]
+fn sendable_flows_through_recursion_order_failures_and_batches() {
+    // Mutually recursive wrappers.
+    let (code, m) = first_code(
+        "(def f (fn (s g n) (if (< n 1) (spawn s g) (h s g (- n 1)))))\n\
+         (def h (fn (s g n) (f s g n)))\n\
+         (def t (fn () (scope (fn (s) (f s (fn () (ref 1)) 2)))))",
+    )
+    .unwrap_err();
+    assert_eq!(code, "type.not_sendable", "{m}");
+    // A use before the wrapper's definition.
+    let (code, _) = first_code(
+        "(def t (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))\n\
+         (def fork (fn (s f) (spawn s f)))",
+    )
+    .unwrap_err();
+    assert_eq!(code, "type.not_sendable");
+    // A failed def does not hide an unrelated violation.
+    let ds = check_program(
+        &Env::new(),
+        &parse_program("(def bad (fn () (+ 1 \"x\")))\n(def t (fn () (mutex (ref 1))))").unwrap(),
+    )
+    .unwrap_err();
+    let codes: Vec<&str> = ds.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"type.mismatch"), "{codes:?}");
+    assert!(codes.contains(&"type.not_sendable"), "{codes:?}");
+    // A wrapper from an earlier batch.
+    let first = check_program(
+        &Env::new(),
+        &parse_program("(def fork (fn (s f) (spawn s f)))").unwrap(),
+    )
+    .unwrap();
+    let ds = check_program(
+        &first.env,
+        &parse_program("(def t (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))").unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(ds[0].code, "type.not_sendable");
+    assert!(ds[0].message.starts_with("`fork`: "), "{}", ds[0].message);
+}
+
+#[test]
+fn handles_are_sendable() {
+    for src in [
+        "(def t (fn () (mutex (chan 1))))",
+        "(def t (fn () (scope (fn (s) (send (chan 1) (spawn s (fn () 1)))))))",
+    ] {
+        first_code(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    }
+}

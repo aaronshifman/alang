@@ -5,6 +5,7 @@
 pub mod adequacy;
 mod deepen;
 pub mod enumerate;
+mod evidence;
 pub mod generate;
 mod harness;
 pub mod mutate;
@@ -14,5 +15,6 @@ pub mod shrink;
 pub mod vacuity;
 pub mod val;
 
+pub use evidence::Evidence;
 pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, Warning, cached, check};
 pub use val::Val;

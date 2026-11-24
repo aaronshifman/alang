@@ -1,5 +1,3 @@
-// Used by run.rs from Task 4 of the evidence plan.
-#![allow(dead_code)]
 //! Iterative deepening: running a property on every input of size 0, then 1, then 2, … until it
 //! fails, its inputs run out, or time does.
 

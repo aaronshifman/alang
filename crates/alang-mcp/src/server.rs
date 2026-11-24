@@ -149,7 +149,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Replace an existing data type or definition by name with one new form. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes, go on the todo list. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}], \"checks\": [...]}.", one_at_a_time!()),
+        description = concat!("Replace an existing data type or definition by name with one new form. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes, go on the todo list. Locked spec properties and laws are refused with `spec.locked`. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}], \"checks\": [...]}.", one_at_a_time!()),
         input_schema = schema::<tools::UpdateParams>()
     )]
     async fn update(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -174,7 +174,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a data type or definition: its canonical source and its item. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results); a law gets \"checks\". A locked spec property or law also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\", \"helpers_unknown\"? (true when the approved version is not in this codebase, as after an import; moved_helpers is then empty)}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?, \"checks\"?, \"notes\"?}.", one_at_a_time!()),
+        description = concat!("Show a data type or definition: its canonical source and its item. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results); a law gets \"checks\". A locked spec property or law also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\", \"helpers_unknown\"? (true when the approved version is not in this codebase, as after an import; moved_helpers is then empty)}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?: {\"source\", \"checks\", \"locks\"}, \"checks\"?, \"lock\"?, \"notes\"?}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -222,7 +222,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Rename a data type (capitalised name) or definition (lowercase name). Hashes do not change; stored sources that mention the old name are rewritten. Result: {}.", one_at_a_time!()),
+        description = concat!("Rename a data type (capitalised name) or definition (lowercase name). Hashes do not change; stored sources that mention the old name are rewritten. Locked spec properties and laws are refused with `spec.locked`. Result: {}.", one_at_a_time!()),
         input_schema = schema::<tools::RenameParams>()
     )]
     async fn rename(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -238,7 +238,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. It also lists `spec.unimplemented`, `spec.type_mismatch` and `spec.failed` entries (a spec without an implementation, a definition that does not fit its spec, a failing property), which a `define` can create too. Fix `spec.unimplemented` with `define`, and the rest with `update`. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. It also lists `spec.unimplemented`, `spec.type_mismatch` and `spec.failed` entries (a spec without an implementation, a definition that does not fit its spec, a failing property), which a `define` can create too. Fix `spec.unimplemented` with `define`, and the rest with `update`. `spec.locked_drift`: a locked property's helper moved; revert the helper, or leave it for a human to re-approve (`alang lock`). `update` can't fix it. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::TodoParams>()
     )]
     async fn todo(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

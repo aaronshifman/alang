@@ -1,20 +1,81 @@
 //! Surface types (annotations, constructor fields) → internal types.
 
-use alang_syntax::{AstPath, Diagnostic, Type as SType};
+use std::collections::HashMap;
 
+use alang_syntax::{AstPath, Diagnostic, EffRow, Type as SType};
+
+use crate::effects::Labels;
 use crate::env::Env;
 use crate::suggest::suggest;
 use crate::ty::{Scheme, SchemeVar, Ty};
 
-/// Converts a `forall`-free surface type. `lookup_var` resolves type variable names.
+/// Where a variable name is used in a type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarKind {
+    Type,
+    /// The tail of an effect row: `e` in `(! [io | e] T)` or `(! e T)`.
+    Row,
+}
+
+/// What an arrow written without `!` gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holes {
+    /// A quantified row variable (builtins, and annotations whose holes the caller instantiates).
+    Quantify,
+    /// This closed row (data constructor fields).
+    Closed(Labels),
+}
+
+/// A converted annotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Annotation {
+    pub scheme: Scheme,
+    /// One per `RowGen` of `scheme`, in index order: the declared name of an explicit row
+    /// variable, or `None` for a hole.
+    pub rows: Vec<Option<String>>,
+}
+
+/// Every variable name `t` uses, with how it is used, in order of first occurrence. A name used
+/// both ways appears once per kind.
+pub fn var_kinds(t: &SType) -> Vec<(String, VarKind)> {
+    fn go(t: &SType, out: &mut Vec<(String, VarKind)>) {
+        let push = |n: &str, k: VarKind, out: &mut Vec<(String, VarKind)>| {
+            if !out.iter().any(|(m, j)| m == n && *j == k) {
+                out.push((n.to_string(), k));
+            }
+        };
+        match t {
+            SType::Var(n) => push(n, VarKind::Type, out),
+            SType::Con(_, args) => args.iter().for_each(|a| go(a, out)),
+            SType::Fun(args, r) => {
+                args.iter().for_each(|a| go(a, out));
+                go(r, out);
+            }
+            SType::Forall(_, b) => go(b, out),
+            SType::Eff(r, b) => {
+                if let Some(v) = &r.tail {
+                    push(v, VarKind::Row, out);
+                }
+                go(b, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    go(t, &mut out);
+    out
+}
+
+/// Converts a `forall`-free surface type. `lookup_var` resolves variable names by kind; `hole`
+/// gives the row of an arrow written without `!`.
 pub fn convert_type(
     env: &Env,
     t: &SType,
-    lookup_var: &dyn Fn(&str) -> Option<Ty>,
+    lookup_var: &dyn Fn(&str, VarKind) -> Option<Ty>,
+    hole: &mut dyn FnMut() -> Ty,
     path: &AstPath,
 ) -> Result<Ty, Diagnostic> {
     match t {
-        SType::Var(n) => lookup_var(n).ok_or_else(|| {
+        SType::Var(n) => lookup_var(n, VarKind::Type).ok_or_else(|| {
             Diagnostic::new(
                 "type.unbound_type_var",
                 format!("type variable `{n}` is not in scope"),
@@ -50,21 +111,40 @@ pub fn convert_type(
             let args = args
                 .iter()
                 .enumerate()
-                .map(|(i, a)| convert_type(env, a, lookup_var, &path.arg(i)))
+                .map(|(i, a)| convert_type(env, a, lookup_var, hole, &path.arg(i)))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Ty::Con(n.clone(), args))
         }
         SType::Fun(args, res) => {
-            let args = if args.is_empty() {
+            let args: Vec<Ty> = if args.is_empty() {
                 vec![Ty::unit()]
             } else {
                 args.iter()
                     .enumerate()
-                    .map(|(i, a)| convert_type(env, a, lookup_var, &path.arg(i)))
-                    .collect::<Result<Vec<_>, _>>()?
+                    .map(|(i, a)| convert_type(env, a, lookup_var, hole, &path.arg(i)))
+                    .collect::<Result<_, _>>()?
             };
-            let res = convert_type(env, res, lookup_var, &path.result())?;
-            Ok(Ty::fun_n(args, res))
+            let rpath = path.result();
+            let (last_row, res) = match &**res {
+                SType::Eff(r, inner) => (
+                    convert_row(r, lookup_var, &rpath.child("row"))?,
+                    convert_type(env, inner, lookup_var, hole, &rpath.result())?,
+                ),
+                other => (
+                    Ty::open_row(Labels::EMPTY, hole()),
+                    convert_type(env, other, lookup_var, hole, &rpath)?,
+                ),
+            };
+            // Outer arrows are partial applications: holes. The written row is the innermost's.
+            let mut rows: Vec<Ty> = (1..args.len())
+                .map(|_| Ty::open_row(Labels::EMPTY, hole()))
+                .collect();
+            rows.push(last_row);
+            Ok(args
+                .into_iter()
+                .zip(rows)
+                .rev()
+                .fold(res, |acc, (a, e)| Ty::arrow(a, e, acc)))
         }
         SType::Forall(..) => Err(Diagnostic::new(
             "type.higher_rank",
@@ -74,15 +154,65 @@ pub fn convert_type(
         .hint("move the quantifier outward: (forall (a ...) TYPE)")),
         SType::Eff(..) => Err(Diagnostic::new(
             "type.misplaced_effect",
-            "effect rows are not supported here yet",
+            "an effect row (! ROW T) can only be the result of ->",
         )
-        .at_path(path)),
+        .at_path(path)
+        .hint("write it as (-> A (! [io] B))")),
     }
 }
 
-/// A `def` annotation: leading (possibly nested) `forall`s, flattened, then a `forall`-free type.
-/// First-order flags start false; inference sets them.
+fn convert_row(
+    r: &EffRow,
+    lookup_var: &dyn Fn(&str, VarKind) -> Option<Ty>,
+    path: &AstPath,
+) -> Result<Ty, Diagnostic> {
+    let mut labels = Labels::EMPTY;
+    for l in &r.labels {
+        let Some(one) = Labels::from_name(l) else {
+            return Err(
+                Diagnostic::new("type.unknown_effect", format!("unknown effect `{l}`"))
+                    .at_path(path)
+                    .hint("the effects are io, st, exn, div and async"),
+            );
+        };
+        labels = labels.union(one);
+    }
+    match &r.tail {
+        None => Ok(Ty::closed_row(labels)),
+        Some(v) => match lookup_var(v, VarKind::Row) {
+            Some(t) => Ok(Ty::open_row(labels, t)),
+            None => Err(Diagnostic::new(
+                "type.unbound_type_var",
+                format!("row variable `{v}` is not in scope"),
+            )
+            .at_path(path)
+            .hint(format!(
+                "declare it with (forall ({v}) ...) at the top of the definition's type"
+            ))),
+        },
+    }
+}
+
+/// While converting an annotation, explicit row variable `i` is `RowGen(ROW_BASE + i)` and the
+/// n-th hole is `RowGen(HOLE_BASE + n)`, until renumbering.
+const ROW_BASE: u32 = 1 << 20;
+const HOLE_BASE: u32 = 1 << 21;
+
+/// A `def` annotation (or a builtin's type): leading (possibly nested) `forall`s, flattened, then
+/// a `forall`-free type. Each declared name is a type variable or a row variable, by use. First-
+/// order flags start false; inference sets them.
 pub fn annotation_scheme(env: &Env, t: &SType, path: &AstPath) -> Result<Scheme, Diagnostic> {
+    annotation(env, t, path, Holes::Quantify).map(|a| a.scheme)
+}
+
+/// A `def` or spec annotation (or a builtin's type): leading `forall`s, flattened, then a
+/// `forall`-free type. Each declared name is a type variable or a row variable, by use.
+pub fn annotation(
+    env: &Env,
+    t: &SType,
+    path: &AstPath,
+    holes: Holes,
+) -> Result<Annotation, Diagnostic> {
     let mut names: Vec<String> = Vec::new();
     // Where each variable was declared (the `forall`'s path and its position in that list).
     let mut decls: Vec<(AstPath, usize)> = Vec::new();
@@ -103,13 +233,41 @@ pub fn annotation_scheme(env: &Env, t: &SType, path: &AstPath) -> Result<Scheme,
         body = inner;
         body_path = body_path.body();
     }
-    let lookup = |n: &str| names.iter().position(|m| m == n).map(|i| Ty::Gen(i as u32));
-    let ty = convert_type(env, body, &lookup, &body_path)?;
+    let kinds = var_kinds(body);
+    for (i, n) in names.iter().enumerate() {
+        let used = |k: VarKind| kinds.iter().any(|(m, j)| m == n && *j == k);
+        if used(VarKind::Type) && used(VarKind::Row) {
+            let (p, j) = &decls[i];
+            return Err(Diagnostic::new(
+                "type.kind_mismatch",
+                format!("`{n}` is used both as a type and as an effect row"),
+            )
+            .at_path(&p.var(*j)));
+        }
+    }
+    let lookup = |n: &str, k: VarKind| {
+        names.iter().position(|m| m == n).map(|i| match k {
+            VarKind::Type => Ty::Gen(i as u32),
+            VarKind::Row => Ty::RowGen(ROW_BASE + i as u32),
+        })
+    };
+    let mut n_holes = 0;
+    let mut hole = || match holes {
+        Holes::Quantify => {
+            n_holes += 1;
+            Ty::RowGen(HOLE_BASE + n_holes - 1)
+        }
+        Holes::Closed(l) => Ty::closed_row(l),
+    };
+    let ty = convert_type(env, body, &lookup, &mut hole, &body_path)?;
     // Normalize: the scheme's variables are exactly those used, in first-occurrence order, so
-    // quantifier order and spelling never affect a definition's identity.
+    // quantifier order and spelling never affect a definition's identity. Rows likewise.
     let mut order: Vec<u32> = Vec::new();
-    first_occurrences(&ty, &mut order);
-    if let Some(unused) = (0..names.len()).find(|i| !order.contains(&(*i as u32))) {
+    let mut row_order: Vec<u32> = Vec::new();
+    first_occurrences(&ty, &mut order, &mut row_order);
+    let declared_used =
+        |i: usize| order.contains(&(i as u32)) || row_order.contains(&(ROW_BASE + i as u32));
+    if let Some(unused) = (0..names.len()).find(|i| !declared_used(*i)) {
         let (p, i) = &decls[unused];
         return Err(Diagnostic::new(
             "type.unused_type_var",
@@ -121,57 +279,76 @@ pub fn annotation_scheme(env: &Env, t: &SType, path: &AstPath) -> Result<Scheme,
         .at_path(&p.var(*i))
         .hint("remove it from the forall"));
     }
-    let mut renumber = vec![0u32; names.len()];
-    for (new, old) in order.iter().enumerate() {
-        renumber[*old as usize] = new as u32;
-    }
-    Ok(Scheme {
-        vars: order
+    let gens: HashMap<u32, u32> = order
+        .iter()
+        .enumerate()
+        .map(|(new, old)| (*old, new as u32))
+        .collect();
+    let row_gens: HashMap<u32, u32> = row_order
+        .iter()
+        .enumerate()
+        .map(|(new, old)| (*old, new as u32))
+        .collect();
+    Ok(Annotation {
+        scheme: Scheme {
+            vars: order
+                .iter()
+                .map(|old| SchemeVar {
+                    name: names[*old as usize].clone(),
+                    first_order: false,
+                    sendable: false,
+                })
+                .collect(),
+            rows: row_order.len() as u32,
+            ty: renumber(&ty, &gens, &row_gens),
+        },
+        rows: row_order
             .iter()
-            .map(|old| SchemeVar {
-                name: names[*old as usize].clone(),
-                first_order: false,
-                sendable: false,
-            })
+            .map(|old| (*old < HOLE_BASE).then(|| names[(*old - ROW_BASE) as usize].clone()))
             .collect(),
-        rows: 0,
-        ty: renumber_gens(&ty, &renumber),
     })
 }
 
-/// `Gen` indices in order of first occurrence (same traversal as `Tvs::free_vars`).
-fn first_occurrences(t: &Ty, out: &mut Vec<u32>) {
+/// `Gen` and `RowGen` indices in order of first occurrence (the traversal of `Tvs::free_vars`
+/// and `Tvs::free_row_vars`).
+fn first_occurrences(t: &Ty, gens: &mut Vec<u32>, rows: &mut Vec<u32>) {
     match t {
         Ty::Gen(i) => {
-            if !out.contains(i) {
-                out.push(*i);
+            if !gens.contains(i) {
+                gens.push(*i);
             }
         }
-        Ty::Con(_, args) => args.iter().for_each(|a| first_occurrences(a, out)),
-        Ty::Fun(a, e, r) => {
-            first_occurrences(a, out);
-            first_occurrences(e, out);
-            first_occurrences(r, out);
+        Ty::RowGen(i) => {
+            if !rows.contains(i) {
+                rows.push(*i);
+            }
         }
-        Ty::Row(_, Some(tail)) => first_occurrences(tail, out),
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Row(_, None) | Ty::RowGen(_) => {}
+        Ty::Con(_, args) => args.iter().for_each(|a| first_occurrences(a, gens, rows)),
+        Ty::Fun(a, e, r) => {
+            first_occurrences(a, gens, rows);
+            first_occurrences(e, gens, rows);
+            first_occurrences(r, gens, rows);
+        }
+        Ty::Row(_, Some(tail)) => first_occurrences(tail, gens, rows),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Row(_, None) => {}
     }
 }
 
-fn renumber_gens(t: &Ty, map: &[u32]) -> Ty {
+fn renumber(t: &Ty, gens: &HashMap<u32, u32>, rows: &HashMap<u32, u32>) -> Ty {
     match t {
-        Ty::Gen(i) => Ty::Gen(map[*i as usize]),
+        Ty::Gen(i) => Ty::Gen(gens[i]),
+        Ty::RowGen(i) => Ty::RowGen(rows[i]),
         Ty::Con(n, args) => Ty::Con(
             n.clone(),
-            args.iter().map(|a| renumber_gens(a, map)).collect(),
+            args.iter().map(|a| renumber(a, gens, rows)).collect(),
         ),
         Ty::Fun(a, e, r) => Ty::arrow(
-            renumber_gens(a, map),
-            renumber_gens(e, map),
-            renumber_gens(r, map),
+            renumber(a, gens, rows),
+            renumber(e, gens, rows),
+            renumber(r, gens, rows),
         ),
         Ty::Row(l, None) => Ty::Row(*l, None),
-        Ty::Row(l, Some(tail)) => Ty::open_row(*l, renumber_gens(tail, map)),
-        Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_) => t.clone(),
+        Ty::Row(l, Some(tail)) => Ty::open_row(*l, renumber(tail, gens, rows)),
+        Ty::Var(_) | Ty::Skolem(..) => t.clone(),
     }
 }

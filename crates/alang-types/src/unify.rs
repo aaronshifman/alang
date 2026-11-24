@@ -97,11 +97,16 @@ impl Tvs {
     /// a row variable. Row variables are bound without the GADT floor or escape checks: a row
     /// holds no type, so a local type equation can't leak through one.
     fn unify_rows(&mut self, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
+        // Unreachable by kinding: a row only ever meets a row (an arrow's row position, or a
+        // row variable's binding). Reported as a plain mismatch rather than a panic.
         if !(self.is_row(a) && self.is_row(b)) {
             return Err(UnifyError::Mismatch(self.zonk(a), self.zonk(b)));
         }
         let (la, ta) = self.row_parts(a);
         let (lb, tb) = self.row_parts(b);
+        if matches!(ta, Some(Ty::RowGen(_))) || matches!(tb, Some(Ty::RowGen(_))) {
+            panic!("RowGen reached unification; instantiate with subst_scheme first")
+        }
         let only_a = la.minus(lb);
         let only_b = lb.minus(la);
         let ok = match (ta, tb) {

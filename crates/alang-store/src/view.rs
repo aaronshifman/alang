@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 
 use alang_syntax::{namespace_of, qualify};
-use alang_types::{CtorInfo, DataInfo, Env, Scheme, SchemeVar, Ty, TypeInfo, letter_name};
+use alang_types::{CtorInfo, DataInfo, Env, Labels, Scheme, SchemeVar, Ty, TypeInfo, letter_name};
 use rusqlite::Connection;
 
 use crate::batch::Resolve;
@@ -268,7 +268,7 @@ fn to_ty(
             let e = match rows.as_deref_mut() {
                 Some(k) => {
                     *k += 1;
-                    Ty::RowGen(*k - 1)
+                    Ty::open_row(Labels::EMPTY, Ty::RowGen(*k - 1))
                 }
                 None => Ty::pure_row(),
             };

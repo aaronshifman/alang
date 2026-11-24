@@ -23,7 +23,9 @@ mod suggest;
 mod ty;
 mod unify;
 
-pub use annot::{annotation_scheme, convert_type};
+pub use annot::{
+    Annotation, Holes, VarKind, annotation, annotation_scheme, convert_type, var_kinds,
+};
 pub use builtins::{BUILTINS, SENDABLE, STRUCTURAL, builtin_schemes};
 pub use core::{CPat, Core, CoreArm, LocalId};
 pub use data::check_data_batch;

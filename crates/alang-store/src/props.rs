@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use alang_syntax::{
-    AstPath, Diagnostic, Expr, Form, LawDecl, PropDecl, RefinesDecl, SpecDecl, TopLevel,
+    AstPath, Diagnostic, EffRow, Expr, Form, LawDecl, PropDecl, RefinesDecl, SpecDecl, TopLevel,
     Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
-    CheckedDef, Env, Position, Scheme, Tvs, Ty, annotation_scheme, check_expr_at,
-    elaborate_refines, generatable, property_params, subst_gen, type_text,
+    CheckedDef, Env, Holes, Position, Scheme, Tvs, Ty, annotation, annotation_scheme,
+    check_expr_at, elaborate_refines, generatable, property_params, subst_gen, subst_scheme,
+    type_text,
 };
 use rusqlite::Connection;
 
@@ -138,7 +139,14 @@ fn int_instance(ty: &SType) -> SType {
             args.iter().map(int_instance).collect(),
             Box::new(int_instance(r)),
         ),
-        SType::Eff(r, b) => SType::Eff(r.clone(), Box::new(int_instance(b))),
+        // A spec's row variables are tested at the empty row, as its type variables at `Int`.
+        SType::Eff(r, b) => SType::Eff(
+            EffRow {
+                labels: r.labels.clone(),
+                tail: None,
+            },
+            Box::new(int_instance(b)),
+        ),
     }
 }
 
@@ -648,18 +656,28 @@ pub enum Implementation {
 }
 
 /// Whether a definition of type `scheme` can be used at every instance of the spec type `spec`:
-/// `spec`'s variables are rigid, and `scheme` is instantiated to match it (as `find` does).
+/// `spec`'s type and row variables are rigid, its holes (arrows without `!`) constrain nothing,
+/// and `scheme` is instantiated to match it (as `find` does).
 pub(crate) fn conforms(env: &Env, scheme: &Scheme, spec: &SType) -> bool {
-    let Ok(want) = annotation_scheme(env, spec, &AstPath::root("spec")) else {
+    let Ok(want) = annotation(env, spec, &AstPath::root("spec"), Holes::Quantify) else {
         return false;
     };
     let mut tvs = Tvs::new();
     let skolems: Vec<Ty> = want
+        .scheme
         .vars
         .iter()
         .map(|v| tvs.fresh_skolem(&v.name))
         .collect();
-    let want = subst_gen(&want.ty, &skolems);
+    let rows: Vec<Ty> = want
+        .rows
+        .iter()
+        .map(|r| match r {
+            Some(n) => tvs.fresh_row_skolem(n),
+            None => tvs.fresh_row(1),
+        })
+        .collect();
+    let want = subst_scheme(&want.scheme.ty, &skolems, &rows);
     let (have, _) = tvs.instantiate(scheme, 1);
     tvs.unify(env, &have, &want).is_ok()
 }

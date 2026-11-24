@@ -11,6 +11,11 @@ fn scheme(src: &str) -> Result<Scheme, Diagnostic> {
     )
 }
 
+/// An arrow whose row is the hole `RowGen(j)`.
+fn hole_fun(a: Ty, j: u32, r: Ty) -> Ty {
+    Ty::arrow(a, Ty::open_row(Labels::EMPTY, Ty::RowGen(j)), r)
+}
+
 fn text(src: &str) -> String {
     type_text(&scheme(src).unwrap().to_surface())
 }
@@ -34,7 +39,9 @@ fn converts_and_canonicalizes_annotations() {
 #[test]
 fn quantified_variables_are_gen_in_order() {
     let s = scheme("(forall (k v) (-> k v))").unwrap();
-    assert_eq!(s.ty, Ty::fun(Ty::Gen(0), Ty::Gen(1)));
+    // The arrow is written without `!`: its row is a hole, quantified as `RowGen(0)`.
+    assert_eq!(s.ty, hole_fun(Ty::Gen(0), 0, Ty::Gen(1)));
+    assert_eq!(s.rows, 1);
     assert_eq!(
         s.vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
         ["k", "v"]
@@ -111,7 +118,10 @@ fn quantifiers_are_normalized_to_first_occurrence_order() {
         "(forall (a b) (-> a b a))"
     );
     let s = scheme("(forall (b a) (-> a b a))").unwrap();
-    assert_eq!(s.ty, Ty::fun(Ty::Gen(0), Ty::fun(Ty::Gen(1), Ty::Gen(0))));
+    assert_eq!(
+        s.ty,
+        hole_fun(Ty::Gen(0), 0, hole_fun(Ty::Gen(1), 1, Ty::Gen(0)))
+    );
     assert_eq!(
         s.vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
         ["a", "b"]

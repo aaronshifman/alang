@@ -4,7 +4,8 @@ use std::collections::HashSet;
 
 use alang_syntax::{AstPath, CtorDecl, DataDecl, Diagnostic};
 
-use crate::annot::{annotation_scheme, convert_type};
+use crate::annot::{Holes, VarKind, annotation, convert_type};
+use crate::effects::Labels;
 use crate::env::{CtorInfo, DataInfo, Env, TypeInfo};
 use crate::ty::{Scheme, SchemeVar, Ty};
 use crate::unify::ConInfo;
@@ -72,11 +73,14 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                 sendable: false,
             })
             .collect();
-        let lookup = |n: &str| {
-            d.params
+        // Data types have no row parameters: a row variable in a field is unbound.
+        let lookup = |n: &str, k: VarKind| match k {
+            VarKind::Type => d
+                .params
                 .iter()
                 .position(|p| p == n)
-                .map(|i| Ty::Gen(i as u32))
+                .map(|i| Ty::Gen(i as u32)),
+            VarKind::Row => None,
         };
         let mut ctors = Vec::new();
         for (i, c) in d.ctors.iter().enumerate() {
@@ -99,7 +103,10 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                     let mut tys = Vec::new();
                     let mut ok = true;
                     for (j, f) in fields.iter().enumerate() {
-                        match convert_type(env, f, &lookup, &cpath.field(j)) {
+                        // A field's arrow written without `!`: closed. (Task 5 makes it the
+                        // full row, A5.)
+                        let mut hole = || Ty::closed_row(Labels::EMPTY);
+                        match convert_type(env, f, &lookup, &mut hole, &cpath.field(j)) {
                             Ok(t) => tys.push(t),
                             Err(e) => {
                                 errs.push(e);
@@ -123,8 +130,18 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                 }
                 CtorDecl::Gadt { sig, .. } => {
                     let spath = cpath.sig();
-                    let s = match annotation_scheme(env, sig, &spath) {
-                        Ok(s) => s,
+                    let s = match annotation(env, sig, &spath, Holes::Closed(Labels::EMPTY)) {
+                        Ok(a) if a.rows.iter().any(Option::is_some) => {
+                            errs.push(
+                                Diagnostic::new(
+                                    "type.kind_mismatch",
+                                    "data constructors cannot be effect-polymorphic",
+                                )
+                                .at_path(&spath),
+                            );
+                            continue;
+                        }
+                        Ok(a) => a.scheme,
                         Err(e) => {
                             errs.push(e);
                             continue;

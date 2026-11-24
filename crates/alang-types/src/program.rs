@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use alang_syntax::{AstPath, DataDecl, DefDecl, Diagnostic, Expr, Pattern, TopLevel};
 
-use crate::annot::annotation_scheme;
+use crate::annot::{Holes, VarKind, annotation};
 use crate::data::check_data_batch;
 use crate::errors::{not_first_order, not_sendable};
 use crate::print::{Namer, type_text};
@@ -13,7 +13,7 @@ use crate::core::Core;
 use crate::env::Env;
 use crate::finalize::Finalizer;
 use crate::infer::{Checker, Owner, TvRef, is_value};
-use crate::ty::{Scheme, SchemeVar, Ty, subst_gen};
+use crate::ty::{Scheme, SchemeVar, Ty, subst_scheme};
 
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
 /// else can refer to it, so this is sound even when it is not a syntactic value.
@@ -137,7 +137,9 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
     let mut pending: Vec<Pending> = Vec::new();
 
     // Annotations.
-    let mut annotated: Vec<(usize, &DefDecl, Scheme)> = Vec::new();
+    // Each with its batch scheme (holes replaced by shared row variables, explicit rows
+    // renumbered `0..k`) and the names of its explicit row variables, in `RowGen` order.
+    let mut annotated: Vec<(usize, &DefDecl, Scheme, Vec<String>)> = Vec::new();
     let mut inferred: Vec<(usize, &DefDecl)> = Vec::new();
     for &(order, d) in &defs {
         let Some(t) = &d.ann else {
@@ -145,14 +147,38 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
             continue;
         };
         let tpath = AstPath::root(d.name.clone()).ty();
-        match annotation_scheme(&env, t, &tpath) {
-            Ok(s) if !s.vars.is_empty() && !is_value(&d.body) => {
+        match annotation(&env, t, &tpath, Holes::Quantify) {
+            Ok(a)
+                if (!a.scheme.vars.is_empty() || a.rows.iter().any(Option::is_some))
+                    && !is_value(&d.body) =>
+            {
                 errs.push(value_restriction_annotated(&d.name, &tpath));
                 fail(&mut ck, &mut failed, &d.name);
             }
-            Ok(s) => {
-                ck.batch.insert(d.name.clone(), s.clone());
-                annotated.push((order, d, s));
+            Ok(a) => {
+                // Holes are shared, level-0 row variables: every use in the batch sees the same
+                // row, and the definition's own body decides it.
+                let gens: Vec<Ty> = (0..a.scheme.vars.len() as u32).map(Ty::Gen).collect();
+                let mut k = 0;
+                let row_map: Vec<Ty> = a
+                    .rows
+                    .iter()
+                    .map(|r| match r {
+                        Some(_) => {
+                            k += 1;
+                            Ty::RowGen(k - 1)
+                        }
+                        None => ck.tvs.fresh_row(0),
+                    })
+                    .collect();
+                let batch = Scheme {
+                    vars: a.scheme.vars.clone(),
+                    rows: k,
+                    ty: subst_scheme(&a.scheme.ty, &gens, &row_map),
+                };
+                let row_names: Vec<String> = a.rows.iter().flatten().cloned().collect();
+                ck.batch.insert(d.name.clone(), batch.clone());
+                annotated.push((order, d, batch, row_names));
             }
             Err(e) => {
                 errs.push(e);
@@ -245,7 +271,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
     }
 
     // Annotated definitions, against their skolemized annotations.
-    for (order, d, s) in &annotated {
+    for (order, d, s, row_names) in &annotated {
         ck.level = 1;
         ck.current_def = d.name.clone();
         let skolems: Vec<Ty> = s
@@ -253,12 +279,24 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
             .iter()
             .map(|v| ck.tvs.fresh_skolem(&v.name))
             .collect();
-        let ty = subst_gen(&s.ty, &skolems);
+        let row_skolems: Vec<Ty> = row_names
+            .iter()
+            .map(|n| ck.tvs.fresh_row_skolem(n))
+            .collect();
+        let ty = subst_scheme(&s.ty, &skolems, &row_skolems);
         ck.scoped_tyvars = s
             .vars
             .iter()
             .map(|v| v.name.clone())
             .zip(skolems.iter().cloned())
+            .map(|(n, t)| (n, t, VarKind::Type))
+            .chain(
+                row_names
+                    .iter()
+                    .cloned()
+                    .zip(row_skolems.iter().cloned())
+                    .map(|(n, t)| (n, t, VarKind::Row)),
+            )
             .collect();
         ck.record_owners(Owner::Global(d.name.clone()), &skolems);
         ck.top_splice = true;
@@ -266,14 +304,29 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         ck.scoped_tyvars.clear();
         ck.level = 0;
         match r {
-            Ok((core, _)) => pending.push(Pending {
-                order: *order,
-                name: d.name.clone(),
-                core,
-                ty,
-                top: skolems,
-                top_rows: vec![],
-            }),
+            Ok((core, _)) => {
+                // The scheme quantifies the explicit row variables and, for a value, the holes
+                // left free (A3); a non-value's free holes are closed by the finalizer.
+                let value = is_value(&d.body);
+                let mut tails = Vec::new();
+                row_tails(&ck.tvs.zonk(&ty), &mut tails);
+                let top_rows = tails
+                    .into_iter()
+                    .filter(|t| match t {
+                        Ty::Skolem(..) => row_skolems.contains(t),
+                        Ty::Var(_) => value,
+                        _ => false,
+                    })
+                    .collect();
+                pending.push(Pending {
+                    order: *order,
+                    name: d.name.clone(),
+                    core,
+                    ty,
+                    top: skolems,
+                    top_rows,
+                })
+            }
             Err(e) => {
                 errs.push(e);
                 failed.insert(d.name.clone());
@@ -391,6 +444,21 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         env: out_env,
         defs: checked,
     })
+}
+
+/// The distinct row tails (unbound row variables and row skolems) of zonked `t`, in order of
+/// first occurrence (the traversal of `Tvs::free_row_vars`).
+fn row_tails(t: &Ty, out: &mut Vec<Ty>) {
+    match t {
+        Ty::Con(_, xs) => xs.iter().for_each(|x| row_tails(x, out)),
+        Ty::Fun(a, e, r) => {
+            row_tails(a, out);
+            row_tails(e, out);
+            row_tails(r, out);
+        }
+        Ty::Row(_, Some(tail)) if !out.contains(tail) => out.push((**tail).clone()),
+        _ => {}
+    }
 }
 
 /// Marks a definition as failed and gives it the scheme `(forall (a) a)`, so that its uses

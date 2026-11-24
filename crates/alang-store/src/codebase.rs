@@ -9,7 +9,10 @@ use alang_syntax::{
     is_valid_symbol, is_var_name, last_segment, namespace_of, parse_batch, parse_forms,
     parse_program, parse_type, prop_name, segments,
 };
-use alang_types::{BUILTIN_TYPES, Checked, Env, Tvs, Ty, check_program, convert_type, type_text};
+use alang_types::{
+    BUILTIN_TYPES, Checked, Env, Tvs, Ty, VarKind, check_program, convert_type, type_text,
+    var_kinds,
+};
 use rusqlite::Connection;
 
 use crate::batch::{HashError, HashedBatch, hash_batch};
@@ -126,30 +129,6 @@ pub(crate) fn kind_of(f: &TopLevel) -> Kind {
     match f {
         TopLevel::Data(_) => Kind::Data,
         TopLevel::Def(_) => Kind::Term,
-    }
-}
-
-fn type_vars(t: &SType, out: &mut Vec<String>) {
-    match t {
-        SType::Var(v) => {
-            if !out.contains(v) {
-                out.push(v.clone());
-            }
-        }
-        SType::Con(_, args) => args.iter().for_each(|a| type_vars(a, out)),
-        SType::Fun(args, r) => {
-            args.iter().for_each(|a| type_vars(a, out));
-            type_vars(r, out);
-        }
-        SType::Forall(_, b) => type_vars(b, out),
-        SType::Eff(r, b) => {
-            if let Some(v) = &r.tail
-                && !out.contains(v)
-            {
-                out.push(v.clone());
-            }
-            type_vars(b, out);
-        }
     }
 }
 
@@ -1982,16 +1961,39 @@ impl Codebase {
             pat = *body;
         }
         let view = load_view(&self.conn, &[]).map_err(one)?;
-        let mut vars = Vec::new();
-        type_vars(&pat, &mut vars);
+        let vars = var_kinds(&pat);
         let path = AstPath::root("pattern");
+        if let Some((v, _)) = vars
+            .iter()
+            .find(|(v, k)| *k == VarKind::Type && vars.contains(&(v.clone(), VarKind::Row)))
+        {
+            return Err(one(Diagnostic::new(
+                "type.kind_mismatch",
+                format!("`{v}` is used both as a type and as an effect row"),
+            )
+            .at_path(&path)));
+        }
+        // The pattern's type and row variables are rigid; an arrow written without `!` matches
+        // any effects.
         let convert = |tvs: &mut Tvs| -> Result<Ty, Diagnostic> {
-            let skolems: Vec<(String, Ty)> = vars
+            let skolems: Vec<(String, Ty, VarKind)> = vars
                 .iter()
-                .map(|v| (v.clone(), tvs.fresh_skolem(v)))
+                .map(|(v, k)| {
+                    let t = match k {
+                        VarKind::Type => tvs.fresh_skolem(v),
+                        VarKind::Row => tvs.fresh_row_skolem(v),
+                    };
+                    (v.clone(), t, *k)
+                })
                 .collect();
-            let lookup = |n: &str| skolems.iter().find(|(v, _)| v == n).map(|(_, t)| t.clone());
-            convert_type(&view.env, &pat, &lookup, &path)
+            let lookup = |n: &str, k: VarKind| {
+                skolems
+                    .iter()
+                    .find(|(v, _, j)| v == n && *j == k)
+                    .map(|(_, t, _)| t.clone())
+            };
+            let mut hole = || tvs.fresh_row(1);
+            convert_type(&view.env, &pat, &lookup, &mut hole, &path)
         };
         convert(&mut Tvs::new()).map_err(one)?;
         let mut out = Vec::new();

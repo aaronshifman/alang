@@ -433,19 +433,31 @@ impl Tvs {
 
     /// Gives every closed row on `t`'s result spine a fresh tail (Koka's "open"): a function
     /// with effects L may be used where L and more are allowed. Argument positions are left
-    /// alone. Only the syntactic spine is visited: an unbound variable is not a function yet.
+    /// alone. Bindings are followed (an arrow reached through a bound variable, or a row
+    /// variable bound to a closed row, is opened too), but never changed: opening builds new
+    /// arrow nodes. An unbound variable is not a function yet, and is left alone.
     pub fn open_spine(&mut self, t: Ty, level: u32) -> Ty {
-        match t {
-            Ty::Fun(a, e, r) => {
-                let e = match *e {
-                    Ty::Row(l, None) => Ty::Row(l, Some(Box::new(self.fresh_row(level)))),
-                    e => e,
-                };
-                let r = self.open_spine(*r, level);
-                Ty::Fun(a, Box::new(e), Box::new(r))
-            }
-            t => t,
+        self.open_spine_changed(&t, level).unwrap_or(t)
+    }
+
+    /// `open_spine`, or `None` when nothing on the spine is closed.
+    fn open_spine_changed(&mut self, t: &Ty, level: u32) -> Option<Ty> {
+        let Ty::Fun(a, e, r) = self.resolve(t) else {
+            return None;
+        };
+        let opened_row = match self.row_parts(&e) {
+            (l, None) => Some(Ty::open_row(l, self.fresh_row(level))),
+            (_, Some(_)) => None,
+        };
+        let opened_res = self.open_spine_changed(&r, level);
+        if opened_row.is_none() && opened_res.is_none() {
+            return None;
         }
+        Some(Ty::Fun(
+            a,
+            opened_row.map_or(e, Box::new),
+            opened_res.map_or(r, Box::new),
+        ))
     }
 
     /// Unbound *type* variables of `t`, in order of first occurrence.

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use alang_syntax::{Arm, AstPath, Diagnostic, Expr, Lit, Pattern, Type as SType};
 
-use crate::annot::convert_type;
+use crate::annot::{VarKind, convert_type};
 use crate::core::{CPat, Core, CoreArm, LocalId};
 use crate::env::Env;
 use crate::errors::{ctor_arity, duplicate_binding, unify_error, unknown_name};
@@ -67,8 +67,8 @@ pub(crate) struct Checker<'e> {
     /// Quantified variables and skolems → (owner, index in the owner's scheme).
     pub owners: HashMap<TvRef, Vec<(Owner, u32)>>,
     pub uses: Vec<Use>,
-    /// Type variables usable in `the`: the enclosing definition annotation's skolems.
-    pub scoped_tyvars: Vec<(String, Ty)>,
+    /// Variables usable in `the`: the enclosing definition annotation's skolems, type and row.
+    pub scoped_tyvars: Vec<(String, Ty, VarKind)>,
     /// The current quotation stage: `quote` adds one, `splice` subtracts one.
     pub stage: u32,
     /// Set by `check_program` just before checking a definition body: a `splice` at stage 0 is
@@ -357,14 +357,18 @@ impl<'e> Checker<'e> {
 
     fn annotation(&mut self, t: &SType, path: &AstPath) -> Result<Ty, Diagnostic> {
         let scoped = self.scoped_tyvars.clone();
-        let lookup = |n: &str| {
+        let lookup = |n: &str, k: VarKind| {
             scoped
                 .iter()
                 .rev()
-                .find(|(m, _)| m == n)
-                .map(|(_, t)| t.clone())
+                .find(|(m, _, j)| m == n && *j == k)
+                .map(|(_, t, _)| t.clone())
         };
-        convert_type(self.env, t, &lookup, path)
+        // A hole is a fresh row variable: an arrow written without `!` constrains nothing.
+        let tvs = &mut self.tvs;
+        let level = self.level;
+        let mut hole = || tvs.fresh_row(level);
+        convert_type(self.env, t, &lookup, &mut hole, path)
     }
 
     fn app(&mut self, f: &Expr, args: &[Expr], path: &AstPath) -> Result<(Core, Ty), Diagnostic> {

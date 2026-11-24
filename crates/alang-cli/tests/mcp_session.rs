@@ -395,3 +395,120 @@ fn a_spec_first_session() {
     assert_eq!(status.code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const LOCKED_SORT: &str = "(data (List a) (Nil) (Cons a (List a)))
+(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))
+(def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))
+(def sort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (insert x (sort r))))))
+(def sorted? (fn (xs) (match xs ((Nil) true) ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (<= x y) (sorted? r) false)))))))
+(spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) (sorted? (sort xs)))))";
+
+fn cli(args: &[&str]) -> std::process::Output {
+    Command::new(ALANG).args(args).output().unwrap()
+}
+
+#[test]
+fn a_human_locks_and_the_agent_works_within_it() {
+    let dir = std::env::temp_dir().join(format!("alang-mcp-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.alang");
+    let dbs = db.to_str().unwrap();
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, LOCKED_SORT).unwrap();
+
+    // The human defines the program and approves the spec.
+    let o = cli(&["define", "--codebase", dbs, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = cli(&["lock", "--codebase", dbs, "sort"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // The human's gate: the weak spec leaves a survivor, so adequacy exits 1.
+    let o = Command::new(ALANG)
+        .args(["check", "--codebase", dbs, "--adequacy", "sort"])
+        .env("ALANG_CHECK_TIME_MS", "60000")
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+
+    // The agent works over MCP within the lock.
+    let mut s = Session::start(&db);
+    s.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-lock-test", "version": "0" }
+        }),
+    );
+    s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    let v = s.ok("view", json!({ "name": "sort" }));
+    let locks = v.to_string();
+    assert!(locks.contains("approved_source"), "{v}");
+    assert!(locks.contains("\"state\":\"locked\""), "{v}");
+
+    let v = s.ok("check", json!({ "name": "sort", "adequacy": true }));
+    assert!(
+        !v["adequacy"]["survived"].as_array().unwrap().is_empty(),
+        "{v}"
+    );
+
+    // The agent may not weaken the locked property...
+    let ty = "(-> (List Int) (List Int))";
+    let weak = format!("(spec sort : {ty} (prop sorted (fn (xs) true)))");
+    let b = s.call("update", json!({ "name": "sort", "source": weak }));
+    assert_eq!(b["errors"][0]["code"], "spec.locked", "{b}");
+
+    // ...but may strengthen it, which closes the gap.
+    let strong = format!(
+        "(spec sort : {ty} (prop sorted (fn (xs) (sorted? (sort xs)))) \
+         (prop keeps (fn (xs) (eq (length (sort xs)) (length xs)))))"
+    );
+    let b = s.call("update", json!({ "name": "sort", "source": strong }));
+    assert_eq!(b["errors"], json!([]), "{b}");
+    let v = s.ok("check", json!({ "name": "sort", "adequacy": true }));
+    assert!(
+        v["adequacy"]["survived"].as_array().unwrap().is_empty(),
+        "{v}"
+    );
+
+    // Weakening a helper drifts the locked property.
+    let v = s.ok(
+        "update",
+        json!({ "name": "sorted?", "source":
+        "(def sorted? (fn (xs) (match xs ((Nil) true) ((Cons x r) (<= x x)))))" }),
+    );
+    let drifted: Vec<&str> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["drifted"] == true)
+        .map(|c| c["property"].as_str().unwrap())
+        .collect();
+    assert_eq!(drifted, ["sort/sorted"], "{v}");
+    let v = s.ok("check", json!({ "name": "sort" }));
+    assert_eq!(v["summary"]["drifted"], json!(["sort/sorted"]), "{v}");
+    let v = s.ok("view", json!({ "name": "sort" }));
+    assert!(v.to_string().contains("moved_helpers"), "{v}");
+
+    drop(s.stdin.take());
+    let status = s.child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    // The human sees the drift, and re-approving clears it.
+    let o = cli(&["check", "--codebase", dbs, "sort"]);
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("drifted"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(cli(&["lock", "--codebase", dbs, "sort"]).status.success());
+    let o = cli(&["check", "--codebase", dbs, "sort"]);
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("drifted"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

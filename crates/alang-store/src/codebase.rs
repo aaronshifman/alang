@@ -31,7 +31,7 @@ use crate::props::{
     bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part, shown_prop_type,
     spec_display, spec_rows, spec_target, store_prop, stored_prop_form,
 };
-use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
+use crate::refs::{data_refs, erase_rows, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_in_prop, rename_term, rename_type};
 use crate::resolve::{Resolver, Scope, binder_names, display_source, qualify_binders, reserved};
 use crate::suggest_name;
@@ -538,8 +538,9 @@ fn resolve(map: &HashMap<MemberRef, MemberRef>) -> HashMap<MemberRef, MemberRef>
         .collect()
 }
 
-/// Whether `name`'s new version in `p` has the same type (or data definition) as its old
-/// version, once old references are mapped to new ones.
+/// Whether `name`'s new version in `p` has the same type modulo effect rows (plan A13), or the
+/// same data definition exactly, as its old version, once old references are mapped to new
+/// ones. A term whose type changes only in its rows moves with the update.
 fn same_type(
     conn: &Connection,
     p: &Prepared,
@@ -570,8 +571,15 @@ fn same_type(
                 .iter()
                 .find(|g| g.hash == new.hash)
                 .expect("group is in the batch");
-            normalize_scheme(&o[old.idx as usize].scheme, old.hash, map)
-                == normalize_scheme(&g.members[new.idx as usize].scheme, new.hash, map)
+            erase_rows(&normalize_scheme(
+                &o[old.idx as usize].scheme,
+                old.hash,
+                map,
+            )) == erase_rows(&normalize_scheme(
+                &g.members[new.idx as usize].scheme,
+                new.hash,
+                map,
+            ))
         }
     })
 }

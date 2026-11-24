@@ -201,6 +201,29 @@ pub(crate) fn normalize_scheme(
     }
 }
 
+/// `s` with every row made the closed empty row, and no row variables: two schemes that
+/// differ only in effects erase to the same thing.
+pub(crate) fn erase_rows(s: &HScheme) -> HScheme {
+    fn erase(t: &HTy) -> HTy {
+        match t {
+            HTy::Gen(i) => HTy::Gen(*i),
+            HTy::RowGen(_) | HTy::Row(..) => HTy::Row(vec![], None),
+            HTy::Fun(a, _, r) => HTy::Fun(
+                Box::new(erase(a)),
+                Box::new(HTy::Row(vec![], None)),
+                Box::new(erase(r)),
+            ),
+            HTy::Con(r, args) => HTy::Con(r.clone(), args.iter().map(erase).collect()),
+        }
+    }
+    HScheme {
+        first_order: s.first_order.clone(),
+        sendable: s.sendable.clone(),
+        rows: 0,
+        ty: erase(&s.ty),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

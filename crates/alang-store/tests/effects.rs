@@ -80,3 +80,41 @@ fn rows_are_part_of_a_definition_s_hash() {
     // The stored type keeps its rows.
     assert_eq!(b.ls("f").unwrap()[0].type_text, "(-> Int (! [io] Int))");
 }
+
+#[test]
+fn a_caller_whose_row_changes_moves_with_its_callee() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def f (fn (x) (+ x 1)))\n(def g (fn (x) (f x)))")
+        .unwrap();
+    let up = c
+        .update("f", "(def f (fn (x) (let ((u (println \"f\"))) (+ x 1))))")
+        .unwrap();
+    assert!(up.todo.is_empty(), "{:?}", up.todo);
+    assert!(up.moved.iter().any(|m| m.name == "g"), "{:?}", up.moved);
+    assert_eq!(c.ls("g").unwrap()[0].type_text, "(-> Int (! [io exn] Int))");
+}
+
+#[test]
+fn a_caller_with_a_closed_row_goes_to_todo_when_it_no_longer_checks() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def f (fn (x) (+ x 1)))\n(def g : (-> Int (! [] Int)) (fn (x) (f x)))")
+        .unwrap();
+    let up = c
+        .update("f", "(def f (fn (x) (let ((u (println \"f\"))) (+ x 1))))")
+        .unwrap();
+    let g = up
+        .todo
+        .iter()
+        .find(|t| t.name == "g")
+        .expect("g is in todo");
+    assert!(g.reason.contains("type.effect_mismatch"), "{}", g.reason);
+}
+
+#[test]
+fn a_change_beyond_rows_still_goes_to_todo() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def f (fn (x) (+ x 1)))\n(def g (fn (x) (f x)))")
+        .unwrap();
+    let up = c.update("f", "(def f (fn (x) (show x)))").unwrap();
+    assert!(up.todo.iter().any(|t| t.name == "g"), "{:?}", up.todo);
+}

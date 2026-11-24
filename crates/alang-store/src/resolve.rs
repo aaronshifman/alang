@@ -311,7 +311,7 @@ fn built_in_names() -> &'static BTreeSet<String> {
 /// `resolve.reserved_name` when the namespaced name `full` ends in a built-in name: code in its
 /// namespace could no longer reach the built-in. The root has its own checks
 /// (`resolve.builtin_name`, `resolve.duplicate_type`, …).
-fn reserved(full: &str, what: &str) -> Result<(), Diagnostic> {
+pub(crate) fn reserved(full: &str, what: &str) -> Result<(), Diagnostic> {
     let last = last_segment(full);
     if namespace_of(full).is_empty() || !built_in_names().contains(last) {
         return Ok(());

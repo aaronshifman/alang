@@ -919,6 +919,26 @@ fn a_namespace_holds_only_namespaced_names() {
 }
 
 #[test]
+fn rename_refuses_a_reserved_namespaced_name() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    for (kind, old, new) in [
+        (Kind::Term, "geo.area", "geo.print"),
+        (Kind::Term, "geo.area", "geo.array-get"),
+        (Kind::Data, "geo.Shape", "geo.Task"),
+        (Kind::Data, "geo.Shape", "geo.Option"),
+        (Kind::Data, "geo.Shape", "geo.Int"),
+    ] {
+        let ds = c.rename(kind, old, new).unwrap_err();
+        assert_eq!(ds[0].code, "resolve.reserved_name", "{new}: {ds:?}");
+    }
+    assert!(c.view("geo.area").is_ok());
+    // Ordinary names are still fine.
+    c.rename(Kind::Term, "geo.area", "geo.size").unwrap();
+    c.rename(Kind::Data, "geo.Shape", "geo.Form").unwrap();
+}
+
+#[test]
 fn rename_namespace_keeps_a_locked_rows_approved_source_in_step() {
     let mut c = cb();
     c.define("(namespace geo)\n(def twice (fn (x) (* 2 x)))")

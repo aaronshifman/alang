@@ -29,7 +29,7 @@ use crate::props::{
 };
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_in_prop, rename_term, rename_type};
-use crate::resolve::{Resolver, Scope, binder_names, display_source, qualify_binders};
+use crate::resolve::{Resolver, Scope, binder_names, display_source, qualify_binders, reserved};
 use crate::suggest_name;
 use crate::view::{
     View, def_scheme, load_data_group, load_term_group, load_view, member_name, unnamed,
@@ -1270,6 +1270,14 @@ impl Codebase {
                 }),
             ));
         }
+        // A namespaced name may not end in a built-in name (as `define` refuses).
+        if let Some(what) = match kind {
+            Kind::Term => Some("definition"),
+            Kind::Data => Some("type"),
+            Kind::Spec | Kind::Law => None,
+        } {
+            reserved(new, what).map_err(|d| one(d.at_path(&AstPath::root(old))))?;
+        }
         if kind == Kind::Data && namespace_of(old) != namespace_of(new) {
             return Err(one(Diagnostic::new(
                 "store.rename_namespace",
@@ -1462,6 +1470,17 @@ impl Codebase {
                 refuse_locked_rename(&tx, l.kind, &l.name).map_err(one)?;
             }
         }
+        // A moved name keeps its last segment, which `define` already kept off built-in names,
+        // but check rather than trust that.
+        for (kind, from, to, _) in &moves {
+            let what = match kind {
+                Kind::Data => "type",
+                Kind::Term => "definition",
+                Kind::Law => "law",
+                Kind::Spec => continue,
+            };
+            reserved(to, what).map_err(|d| one(d.at_path(&AstPath::root(from.as_str()))))?;
+        }
         // A name taken at the destination by its own kind or one that shares its names (terms
         // and laws; laws and spec rows). `new` isn't nested in `old`, so no destination is
         // itself moved.
@@ -1516,10 +1535,11 @@ impl Codebase {
             .into_keys()
             .collect();
         for c in &ctors {
-            if let Some(to) = moved_name(c)
-                && ctors.contains(&to)
-            {
-                return Err(one(taken(&to, "a constructor")));
+            if let Some(to) = moved_name(c) {
+                if ctors.contains(&to) {
+                    return Err(one(taken(&to, "a constructor")));
+                }
+                reserved(&to, "constructor").map_err(one)?;
             }
         }
         // Every current binding's source, rewritten from the old names. Full names under `old`
@@ -1956,6 +1976,26 @@ impl Codebase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `rename_namespace` won't create a namespaced name ending in a built-in one, even from a
+    /// name that predates the check.
+    #[test]
+    fn rename_namespace_refuses_a_reserved_destination() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace old)\n(def f (fn (x) x))").unwrap();
+        let m = get_name(&c.conn, Kind::Term, "old.f").unwrap().unwrap();
+        set_name(
+            &c.conn,
+            Kind::Term,
+            "old.print",
+            Some((m, "(def old.print (fn (x) x))")),
+            "test",
+        )
+        .unwrap();
+        let ds = c.rename_namespace("old", "new").unwrap_err();
+        assert_eq!(ds[0].code, "resolve.reserved_name", "{ds:?}");
+        assert!(c.view("old.f").is_ok());
+    }
 
     /// `sources` lists every current name with its source as `view` shows it, data types first,
     /// each kind sorted by name, and refuses while todo has entries.

@@ -150,6 +150,31 @@ impl Scope {
         }
     }
 
+    /// The names under `ns.`, with `ns.` stripped (builtins and prelude names kept): what code
+    /// in a library rooted at `ns` sees, relative to that root.
+    pub fn relative_to(&self, ns: &str) -> Scope {
+        let strip = |names: &Names| -> Names {
+            names
+                .all
+                .iter()
+                .filter_map(|n| crate::libs::relative(ns, n).map(str::to_string))
+                .collect()
+        };
+        Scope {
+            terms: strip(&self.terms),
+            types: strip(&self.types),
+            ctors: strip(&self.ctors),
+            fixed_terms: self.fixed_terms.clone(),
+            fixed_types: self.fixed_types.clone(),
+            fixed_ctors: self.fixed_ctors.clone(),
+        }
+    }
+
+    /// Whether `name` is a builtin, built-in type or prelude name of `kind`.
+    pub fn is_fixed(&self, kind: NameKind, name: &str) -> bool {
+        self.fixed(kind).contains(name)
+    }
+
     /// Every namespace some name is in, at any depth.
     fn namespaces(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
@@ -590,6 +615,38 @@ impl<'a> Resolver<'a> {
         })
         .expect("shortening never fails");
         (form, ok)
+    }
+}
+
+/// `form` (full names) with every name under `ns.` made relative to `ns`, or the names it
+/// mentions that are neither under `ns` nor fixed (builtins and prelude names). Local names are
+/// left alone.
+pub(crate) fn relativize(scope: &Scope, ns: &str, form: &Form) -> Result<Form, Vec<String>> {
+    let mut outside: Vec<String> = Vec::new();
+    let f = map_form(form, &mut |site, n, _| {
+        let kind = match site {
+            Site::Local => return Ok(n.to_string()),
+            Site::Term => Some(NameKind::Term),
+            Site::Type => Some(NameKind::Type),
+            Site::Ctor => Some(NameKind::Ctor),
+            Site::DefBinder | Site::DataBinder | Site::CtorBinder(_) => None,
+        };
+        if let Some(r) = crate::libs::relative(ns, n) {
+            return Ok(r.to_string());
+        }
+        if kind.is_some_and(|k| scope.is_fixed(k, n)) {
+            return Ok(n.to_string());
+        }
+        if !outside.iter().any(|o| o == n) {
+            outside.push(n.to_string());
+        }
+        Ok(n.to_string())
+    })
+    .expect("relativizing never fails");
+    if outside.is_empty() {
+        Ok(f)
+    } else {
+        Err(outside)
     }
 }
 

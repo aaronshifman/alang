@@ -297,6 +297,12 @@ impl Codebase {
     /// Every current name that has notes, data types first, then terms, each sorted by name
     /// (the order of `sources`).
     pub fn all_notes(&self) -> Result<Vec<NoteSet>, Diagnostic> {
+        self.all_notes_unfiltered()
+    }
+
+    /// Every current name that has notes, mounted library names included, in the order of
+    /// `all_notes`.
+    pub(crate) fn all_notes_unfiltered(&self) -> Result<Vec<NoteSet>, Diagnostic> {
         let mut out = Vec::new();
         for kind in [Kind::Data, Kind::Term] {
             for (name, cur) in crate::db::names(&self.conn, kind)? {

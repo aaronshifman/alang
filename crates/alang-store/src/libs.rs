@@ -2,12 +2,15 @@
 
 use rusqlite::{Connection, params};
 
-use alang_syntax::Diagnostic;
+use alang_syntax::{Diagnostic, Form};
 
-use crate::codebase::{Codebase, Source};
-use crate::db::{DbResult, Kind, hash_of, internal, names};
+use crate::codebase::{Codebase, Source, stored_form};
+use crate::db::{DbResult, Kind, hash_of, internal, names, todos};
 use crate::hash::Hash;
 use crate::notes::NoteSet;
+use crate::props::{spec_form, spec_target, stored_prop_form};
+use crate::resolve::{Scope, display_source, relativize};
+use crate::view::load_view;
 
 /// One row of `libs`: a library mounted at `mount`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,12 +266,325 @@ impl Codebase {
     }
 }
 
+/// Refuses unless `ns` is a valid namespace (the rules `rename_namespace` uses).
+pub(crate) fn check_namespace(ns: &str) -> Result<(), Diagnostic> {
+    let atomic_dotted = alang_syntax::segments(ns).len() == 1 && ns.contains('.');
+    if ns.is_empty()
+        || ns.contains('#')
+        || ns.contains('/')
+        || atomic_dotted
+        || !alang_syntax::is_valid_symbol(ns)
+    {
+        return Err(Diagnostic::new(
+            "store.invalid_name",
+            format!("`{ns}` is not a valid namespace"),
+        )
+        .hint(
+            "a namespace is one or more non-empty segments separated by `.`, without `#` or `/`",
+        ));
+    }
+    Ok(())
+}
+
+impl Codebase {
+    /// The bundle for namespace `ns` (plan D12): its names relative to `ns`, its notes, and the
+    /// libraries mounted at `ns.lib.NAME` as nested bundles. `name` defaults to `ns`'s `libs`
+    /// row's name or else its last segment, `version` to that row's version; with no version,
+    /// `lib.bad_bundle`. Every reference must be to a name under `ns`, a builtin or a prelude
+    /// name (`lib.external_ref`); names under `ns.lib.` must lie in mounts at `ns.lib.NAME`
+    /// (`lib.bad_mount`); names under `ns` in todo give `export.todo_pending`.
+    pub fn pack(
+        &self,
+        ns: &str,
+        name: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<Bundle, Vec<Diagnostic>> {
+        let one = |d: Diagnostic| vec![d];
+        check_namespace(ns).map_err(one)?;
+        let libs = all_libs(&self.conn).map_err(one)?;
+        let row = libs.iter().find(|l| l.mount == ns);
+        let name = name
+            .map(str::to_string)
+            .or_else(|| row.map(|l| l.name.clone()))
+            .unwrap_or_else(|| alang_syntax::last_segment(ns).to_string());
+        let Some(version) = version
+            .map(str::to_string)
+            .or_else(|| row.map(|l| l.version.clone()))
+        else {
+            return Err(vec![
+                bad_bundle(format!("packing `{ns}` needs a version")).hint("pass --version"),
+            ]);
+        };
+        // Dependencies: mounts at exactly `ns.lib.<seg>`; nothing else under `ns.lib.`.
+        let nested = format!("{ns}.lib");
+        let deps: Vec<&Lib> = libs
+            .iter()
+            .filter(|l| relative(&nested, &l.mount).is_some_and(|r| !r.contains('.')))
+            .collect();
+        let mut own: Vec<(Kind, String)> = Vec::new();
+        for kind in Kind::ALL {
+            for (n, _) in names(&self.conn, kind).map_err(one)? {
+                let target = if kind == Kind::Spec {
+                    spec_target(&n)
+                } else {
+                    n.as_str()
+                };
+                if !under(ns, target) {
+                    continue;
+                }
+                if under(&nested, target) {
+                    if !deps.iter().any(|l| under(&l.mount, target)) {
+                        return Err(vec![
+                            Diagnostic::new(
+                                "lib.bad_mount",
+                                format!(
+                                    "`{n}` is under `{nested}` but in no library mounted at \
+                                     `{nested}.NAME`"
+                                ),
+                            )
+                            .hint(
+                                "a library's dependencies must be installed at NAMESPACE.lib.NAME",
+                            ),
+                        ]);
+                    }
+                    continue;
+                }
+                own.push((kind, n));
+            }
+        }
+        if own.is_empty() {
+            return Err(vec![Diagnostic::new(
+                "store.not_found",
+                format!("nothing is in the namespace `{ns}`"),
+            )]);
+        }
+        let pending: Vec<String> = todos(&self.conn)
+            .map_err(one)?
+            .into_iter()
+            .filter(|(_, n, _)| under(ns, n))
+            .map(|(_, n, _)| format!("`{n}`"))
+            .collect();
+        if !pending.is_empty() {
+            return Err(vec![
+                Diagnostic::new(
+                    "export.todo_pending",
+                    format!("these names still need work: {}", pending.join(", ")),
+                )
+                .hint("fix or update them (see `todo`), then pack again"),
+            ]);
+        }
+        let view = load_view(&self.conn, &[]).map_err(one)?;
+        let full_scope = Scope::from_env(&view.env);
+        let rel_scope = full_scope.relative_to(ns);
+        let mut sources = Vec::new();
+        let mut errs = Vec::new();
+        let mut spec_targets: Vec<&str> = Vec::new();
+        for (kind, n) in &own {
+            let (shown, form) = match kind {
+                Kind::Data | Kind::Term => (
+                    n.as_str(),
+                    Form::Top(stored_form(&self.conn, *kind, n).map_err(one)?),
+                ),
+                Kind::Law => (
+                    n.as_str(),
+                    stored_prop_form(&self.conn, *kind, n).map_err(one)?,
+                ),
+                Kind::Spec => {
+                    let t = spec_target(n);
+                    if spec_targets.contains(&t) {
+                        continue;
+                    }
+                    spec_targets.push(t);
+                    let s = spec_form(&self.conn, t)
+                        .map_err(one)?
+                        .ok_or_else(|| vec![internal("a spec row without a spec")])?;
+                    (t, Form::Spec(s))
+                }
+            };
+            match relativize(&full_scope, ns, &form) {
+                Ok(rel) => {
+                    let rel_name = relative(ns, shown).expect("under ns").to_string();
+                    let source = display_source(&rel_scope, &rel_name, &rel);
+                    sources.push(Source {
+                        kind: *kind,
+                        name: rel_name,
+                        source,
+                    });
+                }
+                Err(outside) => errs.push(
+                    Diagnostic::new(
+                        "lib.external_ref",
+                        format!(
+                            "`{shown}` refers to {}, outside `{ns}`",
+                            outside
+                                .iter()
+                                .map(|o| format!("`{o}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    )
+                    .hint(format!(
+                        "a library may only use its own names, its dependencies (at \
+                         {ns}.lib.NAME) and builtins"
+                    )),
+                ),
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        sources.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+        let mut notes = Vec::new();
+        for set in self.all_notes_unfiltered().map_err(one)? {
+            if !under(&nested, &set.name)
+                && let Some(r) = relative(ns, &set.name)
+            {
+                notes.push(NoteSet {
+                    name: r.to_string(),
+                    ..set
+                });
+            }
+        }
+        let mut dep_bundles = Vec::new();
+        let mut dep_entries = Vec::new();
+        for l in deps {
+            let key = relative(&nested, &l.mount)
+                .expect("a dependency mount")
+                .to_string();
+            let b = self.pack(&l.mount, Some(&l.name), Some(&l.version))?;
+            dep_entries.push(DepEntry {
+                key: key.clone(),
+                version: l.version.clone(),
+                state: b.manifest.state,
+            });
+            dep_bundles.push((key, b));
+        }
+        Ok(Bundle {
+            manifest: Manifest {
+                name,
+                version,
+                state: state_of(&self.conn, ns).map_err(one)?,
+                deps: dep_entries,
+            },
+            sources,
+            notes,
+            deps: dep_bundles,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn h(b: u8) -> Hash {
         Hash([b; 32])
+    }
+
+    use crate::resolve::{Resolver, qualify_binders};
+
+    /// `c` with `mylib` (one data type, terms, an internal helper, a spec, a law) using a
+    /// dependency mounted at `mylib.lib.dep`.
+    fn with_dep() -> Codebase {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace mylib.lib.dep)\n(def one 1)\n(def inc (fn (n) (+ n one)))")
+            .unwrap();
+        let state = state_of(&c.conn, "mylib.lib.dep").unwrap();
+        c.conn
+            .execute(
+                "INSERT INTO libs (mount, name, version, state, source) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["mylib.lib.dep", "dep", "0.1.0", &state.0[..], "test"],
+            )
+            .unwrap();
+        c.define("(namespace mylib.internal)\n(def dbl (fn (n) (* 2 n)))")
+            .unwrap();
+        c.define(
+            "(namespace mylib)\n(data Box (MkBox Int))\n\
+             (def unbox (fn (b) (match b ((MkBox n) n))))\n\
+             (def twice (fn (n) (internal.dbl (lib.dep.inc n))))\n\
+             (def one-box (MkBox lib.dep.one))\n\
+             (spec twice : (-> Int Int) (prop even (fn (n) (eq (% (twice n) 2) 0))))\n\
+             (law unbox-box (fn (n) (eq (unbox (MkBox n)) n)))",
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn packed_sources_read_back_to_the_relativized_forms() {
+        let c = with_dep();
+        let b = c.pack("mylib", None, Some("1.0.0")).unwrap();
+        let full = Scope::from_env(&load_view(&c.conn, &[]).unwrap().env);
+        let rel = full.relative_to("mylib");
+        assert_eq!(b.sources.len(), 7, "{:?}", b.sources);
+        for s in &b.sources {
+            let batch = alang_syntax::parse_batch(&s.source).unwrap();
+            let ns = batch.directives.namespace.clone().unwrap_or_default();
+            let forms = qualify_binders(&ns, batch.forms).unwrap();
+            let back = Resolver::new(&rel, &batch.directives)
+                .unwrap()
+                .resolve_refs(forms)
+                .unwrap();
+            let full_name = format!("mylib.{}", s.name);
+            let stored = match s.kind {
+                Kind::Data | Kind::Term => {
+                    Form::Top(stored_form(&c.conn, s.kind, &full_name).unwrap())
+                }
+                Kind::Law => stored_prop_form(&c.conn, s.kind, &full_name).unwrap(),
+                Kind::Spec => Form::Spec(spec_form(&c.conn, &full_name).unwrap().unwrap()),
+            };
+            let want = relativize(&full, "mylib", &stored).unwrap();
+            assert_eq!(back.len(), 1, "{}", s.source);
+            assert_eq!(
+                back[0].to_sexpr().to_string(),
+                want.to_sexpr().to_string(),
+                "{}",
+                s.source
+            );
+            assert!(!s.source.contains("mylib"), "{}", s.source);
+        }
+        // The dependency: a manifest entry and a nested bundle of its own.
+        assert_eq!(b.manifest.deps.len(), 1);
+        assert_eq!(b.manifest.deps[0].key, "dep");
+        assert_eq!(b.manifest.deps[0].version, "0.1.0");
+        assert_eq!(
+            b.manifest.deps[0].state,
+            state_of(&c.conn, "mylib.lib.dep").unwrap()
+        );
+        assert_eq!(b.deps.len(), 1);
+        let (key, dep) = &b.deps[0];
+        assert_eq!(key, "dep");
+        assert_eq!(dep.manifest.name, "dep");
+        let dep_names: Vec<&str> = dep.sources.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(dep_names, ["inc", "one"]);
+        assert_eq!(dep.sources[0].source, "(def inc (fn (n) (+ n one)))");
+        // The dependency's names stay out of the library's own state and sources.
+        assert!(b.sources.iter().all(|s| !s.name.starts_with("lib.")));
+    }
+
+    #[test]
+    fn relativize_strips_the_root_and_keeps_locals_and_builtins() {
+        let c = with_dep();
+        let full = Scope::from_env(&load_view(&c.conn, &[]).unwrap().env);
+        let f = alang_syntax::parse_forms(
+            "(def mylib.f (fn (mylib) (Some (+ mylib (mylib.lib.dep.inc 1)))))",
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(
+            relativize(&full, "mylib", &f)
+                .unwrap()
+                .to_sexpr()
+                .to_string(),
+            "(def f (fn (mylib) (Some (+ mylib (lib.dep.inc 1)))))"
+        );
+        let g = alang_syntax::parse_forms("(def mylib.g (fn (x) (other.h (elsewhere x))))")
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            relativize(&full, "mylib", &g).unwrap_err(),
+            ["other.h", "elsewhere"]
+        );
     }
 
     #[test]

@@ -402,7 +402,7 @@ pub(crate) fn not_found(conn: &Connection, name: &str) -> Diagnostic {
 }
 
 /// The stored form currently bound to `(kind, name)`, parsed from that name's own source.
-fn stored_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<TopLevel> {
+pub(crate) fn stored_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<TopLevel> {
     let src = name_source(conn, kind, name)?
         .ok_or_else(|| internal(format!("`{name}` has no source")))?;
     let forms = parse_program(&src)

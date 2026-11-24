@@ -44,3 +44,39 @@ fn corpus() {
     }
     assert_eq!(ran, 11);
 }
+
+/// Not a correctness test: times `eval` of every corpus program (after defining it once), so
+/// that changes to the run loop can be measured. Run with
+/// `cargo test --release -p alang-interp --test corpus -- --ignored --nocapture corpus_eval_timing`.
+#[test]
+#[ignore]
+fn corpus_eval_timing() {
+    let dir = std::path::Path::new("tests/corpus");
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "alang"))
+        .collect();
+    entries.sort();
+    let cfg = Config {
+        max_steps: 1_000_000_000,
+        timeout: Duration::from_secs(600),
+        ..Config::default()
+    };
+    let mut total = Duration::ZERO;
+    for path in entries {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            eval(&c, "(main)", &cfg).unwrap();
+        }
+        let t = start.elapsed();
+        total += t;
+        println!("{:>10.1} ms  {}", t.as_secs_f64() * 1000.0, path.display());
+    }
+    println!(
+        "{:>10.1} ms  total (20 runs each)",
+        total.as_secs_f64() * 1000.0
+    );
+}

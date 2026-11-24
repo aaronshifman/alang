@@ -201,7 +201,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. With `docs: true`, search the note text of every current name (data types included) for the pattern instead (case-sensitive); each match lists `matched_notes` ids, not the text. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"matched_notes\"?}]}.", one_at_a_time!()),
+        description = concat!("Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. With `docs: true`, search the note text of every current name (data types included) for the pattern instead (case-sensitive); each match lists `matched_notes` ids, not the text. A type search hides what `ls` hides, with the same `namespace` and `include_libs` filters; a docs search is not filtered. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"matched_notes\"?}]}.", one_at_a_time!()),
         input_schema = schema::<tools::FindParams>()
     )]
     async fn find(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -209,7 +209,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the current names (data types and definitions) with their types, optionally only those starting with a prefix. A name with notes has a `notes` count. A spec property or law has `check`, its cached status with evidence, e.g. \"passed (exhaustive ≤4)\". Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"check\"?}]}.", one_at_a_time!()),
+        description = concat!("List the current names (data types and definitions) with their types, optionally only those starting with a prefix. Hidden unless asked for: installed libraries (`lib.…`; `include_libs: true` lists them), their dependencies (`lib.X.lib.…`), and `internal` names; `namespace` lists only the names in that namespace, at any depth, and inside a library or an internal namespace its hidden names too. A name with notes has a `notes` count. A spec property or law has `check`, its cached status with evidence, e.g. \"passed (exhaustive ≤4)\". Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"check\"?}]}.", one_at_a_time!()),
         input_schema = schema::<tools::LsParams>()
     )]
     async fn ls(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -294,6 +294,38 @@ impl AlangServer {
     )]
     async fn build(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         self.run("build", args).await
+    }
+
+    #[tool(
+        description = concat!("Install a library bundle (a directory written by `alang lib pack`, relative to the codebase file's directory) read-only at `lib.NAME` (or `as`), its dependencies nested at `MOUNT.lib.DEP`; the bundle's state hash is verified (`lib.state_mismatch`). Mounted names can be used but not changed (`lib.read_only`). Result: {\"installed\": [{\"mount\", \"name\", \"version\", \"state\", \"source\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::LibInstallParams>()
+    )]
+    async fn lib_install(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("lib_install", args).await
+    }
+
+    #[tool(
+        description = concat!("Move an installed library to a new bundle. Users of changed names are re-checked: those still checking move, the rest go to todo with reason `lib.upgraded: …`; users of removed names get `lib.removed: …`. `dry_run` changes nothing. Result: {\"changed\": [{\"kind\", \"name\", \"old_type\", \"new_type\"}], \"added\": [{\"kind\", \"name\"}], \"removed\": [{\"kind\", \"name\"}], \"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::LibUpgradeParams>()
+    )]
+    async fn lib_upgrade(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("lib_upgrade", args).await
+    }
+
+    #[tool(
+        description = concat!("Remove an installed library. Refused with `lib.in_use` while code uses it, unless `force` (that code goes to todo with reason `lib.removed: …`). Result: {\"removed\": number of names removed, \"todo\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::LibRemoveParams>()
+    )]
+    async fn lib_remove(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("lib_remove", args).await
+    }
+
+    #[tool(
+        description = concat!("List installed libraries, nested dependencies included. Result: {\"libs\": [{\"mount\", \"name\", \"version\", \"state\", \"source\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::TodoParams>()
+    )]
+    async fn libs(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("libs", args).await
     }
 }
 

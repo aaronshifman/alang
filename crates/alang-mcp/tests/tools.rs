@@ -1055,3 +1055,124 @@ fn define_reports_refines_mappings() {
     );
     assert_eq!(r["refines"], json!([{"law": "bagged", "mapped": []}]));
 }
+
+/// Packs `src` (in namespace `geo`) as version `version` of the bundle `geo`, written to `dir`.
+fn geo_bundle(src: &str, version: &str, dir: &std::path::Path) {
+    let mut dev = alang_store::Codebase::open_in_memory().unwrap();
+    dev.define(&format!("(namespace geo)\n{src}")).unwrap();
+    let b = dev.pack("geo", None, Some(version)).unwrap();
+    alang_mcp::tree::write_bundle(&b, dir).unwrap();
+}
+
+#[test]
+fn library_tools() {
+    let f = fx();
+    geo_bundle("(def area (fn (r) (*. r r)))", "1", &f.dir.join("geo1"));
+    // A relative bundle path is read from the codebase's directory and recorded in full.
+    let r = f.ok("lib_install", json!({"bundle": "geo1"}));
+    assert_eq!(r["installed"][0]["mount"], "lib.geo", "{r}");
+    assert_eq!(r["installed"][0]["name"], "geo");
+    assert_eq!(r["installed"][0]["version"], "1");
+    let source = r["installed"][0]["source"].as_str().unwrap();
+    assert!(std::path::Path::new(source).is_absolute(), "{source}");
+    assert!(source.ends_with("geo1"), "{source}");
+    assert_eq!(
+        std::path::Path::new(source).canonicalize().unwrap(),
+        f.dir.join("geo1").canonicalize().unwrap()
+    );
+    f.ok("define", json!({"source": "(def big (lib.geo.area 3.0))"}));
+    // ls hides libraries unless asked.
+    let ls = f.ok("ls", json!({}));
+    assert!(!ls.to_string().contains("lib.geo.area"), "{ls}");
+    assert!(names(&ls["items"]).contains(&"big".to_string()), "{ls}");
+    let ls = f.ok("ls", json!({"include_libs": true}));
+    assert!(ls.to_string().contains("lib.geo.area"), "{ls}");
+    let ls = f.ok("ls", json!({"namespace": "lib.geo"}));
+    assert_eq!(names(&ls["items"]), vec!["lib.geo.area"], "{ls}");
+    // find too.
+    let found = f.ok("find", json!({"pattern": "(-> Float Float)"}));
+    assert!(!found.to_string().contains("lib.geo.area"), "{found}");
+    let found = f.ok(
+        "find",
+        json!({"pattern": "(-> Float Float)", "include_libs": true}),
+    );
+    assert!(found.to_string().contains("lib.geo.area"), "{found}");
+    let found = f.ok(
+        "find",
+        json!({"pattern": "(-> Float Float)", "namespace": "lib.geo"}),
+    );
+    assert_eq!(names(&found["items"]), vec!["lib.geo.area"], "{found}");
+    // Read-only.
+    assert_eq!(
+        f.err(
+            "update",
+            json!({"name": "lib.geo.area", "source": "(def area (fn (r) r))"})
+        ),
+        "lib.read_only"
+    );
+    // Upgrade (dry run first).
+    geo_bundle(
+        "(def area (fn (r) (*. 2.0 (*. r r))))",
+        "2",
+        &f.dir.join("geo2"),
+    );
+    let u = f.ok(
+        "lib_upgrade",
+        json!({"mount": "lib.geo", "bundle": "geo2", "dry_run": true}),
+    );
+    assert_eq!(u["changed"][0]["name"], "lib.geo.area", "{u}");
+    assert_eq!(f.ok("libs", json!({}))["libs"][0]["version"], "1");
+    f.ok("lib_upgrade", json!({"mount": "lib.geo", "bundle": "geo2"}));
+    let libs = f.ok("libs", json!({}));
+    assert_eq!(libs["libs"][0]["version"], "2", "{libs}");
+    assert_eq!(libs["libs"].as_array().unwrap().len(), 1, "{libs}");
+    assert_eq!(f.ok("eval", json!({"expr": "big"}))["value"], "18.0");
+    // Remove needs force while `big` uses it.
+    assert_eq!(
+        f.err("lib_remove", json!({"mount": "lib.geo"})),
+        "lib.in_use"
+    );
+    let r = f.ok("lib_remove", json!({"mount": "lib.geo", "force": true}));
+    assert_eq!(r["removed"], 1, "{r}");
+    assert_eq!(r["todo"][0]["name"], "big", "{r}");
+    assert_eq!(f.ok("libs", json!({}))["libs"], json!([]));
+    // A missing bundle is `lib.bad_bundle`.
+    assert_eq!(
+        f.err("lib_install", json!({"bundle": "nowhere"})),
+        "lib.bad_bundle"
+    );
+}
+
+#[test]
+fn library_parameters_are_documented() {
+    let cases = [
+        (
+            serde_json::to_value(rmcp::schemars::schema_for!(tools::LsParams)).unwrap(),
+            vec!["prefix", "namespace", "include_libs"],
+        ),
+        (
+            serde_json::to_value(rmcp::schemars::schema_for!(tools::FindParams)).unwrap(),
+            vec!["pattern", "docs", "namespace", "include_libs"],
+        ),
+        (
+            serde_json::to_value(rmcp::schemars::schema_for!(tools::LibInstallParams)).unwrap(),
+            vec!["bundle", "as"],
+        ),
+        (
+            serde_json::to_value(rmcp::schemars::schema_for!(tools::LibUpgradeParams)).unwrap(),
+            vec!["mount", "bundle", "dry_run"],
+        ),
+        (
+            serde_json::to_value(rmcp::schemars::schema_for!(tools::LibRemoveParams)).unwrap(),
+            vec!["mount", "force"],
+        ),
+    ];
+    for (s, fields) in cases {
+        for field in fields {
+            assert!(
+                s["properties"][field]["description"].is_string(),
+                "{field}: {s}"
+            );
+        }
+    }
+}

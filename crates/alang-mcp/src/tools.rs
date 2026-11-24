@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use alang_check::{CheckConfig, CheckResult, Evidence, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, eval_with};
-use alang_store::{Item, Kind, LogEntry, MemberRef, Moved, Note, TodoItem};
+use alang_store::{Bundle, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem};
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::{check_expr, type_text};
 use rmcp::schemars::JsonSchema;
@@ -88,6 +88,13 @@ pub struct FindParams {
     /// list the ids of the matching notes in `matched_notes`; use `notes` to read them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub docs: bool,
+    /// Only names in this namespace, at any depth; inside a library or an internal namespace,
+    /// its hidden names too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Also list installed libraries (`lib.…`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_libs: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -96,6 +103,13 @@ pub struct LsParams {
     /// Only list names starting with this prefix. Omit it to list every current name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+    /// Only names in this namespace, at any depth; inside a library or an internal namespace,
+    /// its hidden names too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Also list installed libraries (`lib.…`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_libs: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -177,6 +191,39 @@ pub struct BuildParams {
     /// Where to write the executable. A relative path is resolved against the codebase file's
     /// directory.
     pub output: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct LibInstallParams {
+    /// A bundle directory written by `alang lib pack` (relative to the codebase file's
+    /// directory).
+    pub bundle: String,
+    /// Where to mount it; default `lib.NAME`. Mounted names are read-only.
+    #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
+    pub mount: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct LibUpgradeParams {
+    /// The top-level mount to upgrade, e.g. `lib.geo`.
+    pub mount: String,
+    /// The new version's bundle directory (relative to the codebase file's directory).
+    pub bundle: String,
+    /// Report what would change without changing anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct LibRemoveParams {
+    /// The top-level mount to remove.
+    pub mount: String,
+    /// Remove it even though code uses it; that code goes to todo (`lib.removed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
 }
 
 fn one(d: Diagnostic) -> Vec<Diagnostic> {
@@ -596,11 +643,21 @@ pub fn find(st: &mut State, p: FindParams) -> Reply {
     if p.docs {
         return Ok(items_json(&st.cb.find_notes(&p.pattern).map_err(one)?));
     }
-    Ok(items_json(&st.cb.find(&p.pattern)?))
+    let l = Listing {
+        prefix: String::new(),
+        namespace: p.namespace,
+        include_libs: p.include_libs,
+    };
+    Ok(items_json(&st.cb.find_in(&p.pattern, &l)?))
 }
 
 pub fn ls(st: &mut State, p: LsParams) -> Reply {
-    let items = st.cb.ls(p.prefix.as_deref().unwrap_or("")).map_err(one)?;
+    let l = Listing {
+        prefix: p.prefix.unwrap_or_default(),
+        namespace: p.namespace,
+        include_libs: p.include_libs,
+    };
+    let items = st.cb.list(&l).map_err(one)?;
     let mut out = items_json(&items);
     // Properties show their cached status with its evidence, e.g. "passed (exhaustive ≤4)".
     // Listing never fails over it: if the results cannot be read, `check` is left out.
@@ -686,6 +743,60 @@ pub fn note_edit(st: &mut State, p: NoteEditParams) -> Reply {
 pub fn note_delete(st: &mut State, p: NoteDeleteParams) -> Reply {
     st.cb.note_delete(&p.name, p.id).map_err(one)?;
     Ok(json!({}))
+}
+
+/// The bundle a `lib_install` or `lib_upgrade` argument names, and the source its `libs` row
+/// records: a bundle directory relative to `base` (the codebase file's directory), recorded as
+/// an absolute path.
+fn bundle_arg(arg: &str, base: &Path) -> Result<(Bundle, String), Vec<Diagnostic>> {
+    let dir = std::path::absolute(base.join(arg)).map_err(|e| {
+        one(Diagnostic::new(
+            "lib.bad_bundle",
+            format!("cannot resolve `{arg}`: {e}"),
+        ))
+    })?;
+    let b = crate::tree::read_bundle(&dir)?;
+    Ok((b, dir.to_string_lossy().into_owned()))
+}
+
+fn lib_json(l: &Lib) -> Value {
+    json!({
+        "mount": l.mount,
+        "name": l.name,
+        "version": l.version,
+        "state": l.state.to_string(),
+        "source": l.source,
+    })
+}
+
+pub fn lib_install(st: &mut State, p: LibInstallParams) -> Reply {
+    let (b, source) = bundle_arg(&p.bundle, &st.dir)?;
+    let rows = st.cb.install(&b, p.mount.as_deref(), &source)?;
+    st.cache.clear();
+    Ok(json!({ "installed": rows.iter().map(lib_json).collect::<Vec<_>>() }))
+}
+
+pub fn lib_upgrade(st: &mut State, p: LibUpgradeParams) -> Reply {
+    let (b, source) = bundle_arg(&p.bundle, &st.dir)?;
+    let u = st.cb.upgrade(&p.mount, &b, &source, p.dry_run)?;
+    if !p.dry_run {
+        st.cache.clear();
+    }
+    Ok(upgrade_json(&u))
+}
+
+pub fn lib_remove(st: &mut State, p: LibRemoveParams) -> Reply {
+    let r = st.cb.remove_lib(&p.mount, p.force)?;
+    st.cache.clear();
+    Ok(json!({
+        "removed": r.names,
+        "todo": r.todo.iter().map(todo_json).collect::<Vec<_>>(),
+    }))
+}
+
+pub fn libs(st: &mut State, _p: TodoParams) -> Reply {
+    let rows = st.cb.libs().map_err(one)?;
+    Ok(json!({ "libs": rows.iter().map(lib_json).collect::<Vec<_>>() }))
 }
 
 /// `path`, made absolute and canonical as far as it exists: the whole path if it exists, else
@@ -779,6 +890,10 @@ pub const TOOLS: &[&str] = &[
     "note_edit",
     "note_delete",
     "build",
+    "lib_install",
+    "lib_upgrade",
+    "lib_remove",
+    "libs",
 ];
 
 fn run<P: DeserializeOwned>(
@@ -848,6 +963,10 @@ fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
         "note_edit" => run(st, tool, &input, note_edit),
         "note_delete" => run(st, tool, &input, note_delete),
         "build" => run(st, tool, &input, build),
+        "lib_install" => run(st, tool, &input, lib_install),
+        "lib_upgrade" => run(st, tool, &input, lib_upgrade),
+        "lib_remove" => run(st, tool, &input, lib_remove),
+        "libs" => run(st, tool, &input, libs),
         #[cfg(test)]
         "__panic" => run(st, tool, &input, panics),
         _ => Err(one(Diagnostic::new(

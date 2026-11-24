@@ -315,3 +315,30 @@ fn define_and_update_report_the_mapped_positions() {
             .is_empty()
     );
 }
+
+#[test]
+fn rename_namespace_refuses_while_a_refines_in_it_is_locked() {
+    let mut c = sorting();
+    c.lock("sorting.agree").unwrap();
+    let snapshot = |c: &Codebase| -> Vec<(String, Option<String>)> {
+        c.ls("")
+            .unwrap()
+            .into_iter()
+            .map(|i| {
+                let src = c.stored_source(i.kind, &i.name).unwrap();
+                (i.name, src)
+            })
+            .collect()
+    };
+    let before = snapshot(&c);
+    let ds = c.rename_namespace("sorting", "sorts").unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert!(ds[0].message.contains("sorting.agree"), "{}", ds[0].message);
+    assert_eq!(snapshot(&c), before);
+    assert_eq!(
+        c.view("sorting.agree").unwrap().source,
+        "(namespace sorting)\n(refines agree fsort isort)"
+    );
+    let names: Vec<String> = c.locks().unwrap().into_iter().map(|l| l.name).collect();
+    assert_eq!(names, ["sorting.agree"]);
+}

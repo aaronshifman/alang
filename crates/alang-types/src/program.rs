@@ -407,11 +407,19 @@ fn scheme_of<'a>(ck: &'a Checker, owner: &Owner) -> &'a Scheme {
 }
 
 fn scheme_flags(ck: &Checker, owner: &Owner) -> Vec<bool> {
-    scheme_of(ck, owner).vars.iter().map(|v| v.first_order).collect()
+    scheme_of(ck, owner)
+        .vars
+        .iter()
+        .map(|v| v.first_order)
+        .collect()
 }
 
 fn scheme_sendable(ck: &Checker, owner: &Owner) -> Vec<bool> {
-    scheme_of(ck, owner).vars.iter().map(|v| v.sendable).collect()
+    scheme_of(ck, owner)
+        .vars
+        .iter()
+        .map(|v| v.sendable)
+        .collect()
 }
 
 /// How a diagnostic names the binding a use instantiates.

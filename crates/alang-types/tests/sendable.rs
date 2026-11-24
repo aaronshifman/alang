@@ -253,7 +253,10 @@ fn opaque_types_get_their_own_message() {
     let (code, m) = first_code("(def t (fn () (show (chan 1))))").unwrap_err();
     assert_eq!(code, "type.not_first_order");
     assert!(!m.contains("function"), "{m}");
-    assert!(m.starts_with("`Chan` values have identity but no structure"), "{m}");
+    assert!(
+        m.starts_with("`Chan` values have identity but no structure"),
+        "{m}"
+    );
 }
 
 #[test]

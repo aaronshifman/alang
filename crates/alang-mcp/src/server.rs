@@ -60,7 +60,9 @@ Workflow:
      and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
   3. `update` a name with a new form. Dependents are re-checked; the ones that break go to `todo`.
   4. `build` a definition of type (-> Unit Unit) into a native executable.
-  Explore with `ls`, `view`, `find` (by type), `dependents`, `dependencies`, `history`; `rename` renames.
+  Explore with `ls`, `view`, `find` (by type, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames.
+Notes: attach documentation to any name with `note_add`: rationale, invariants, gotchas, notes to future agents. Notes are hidden
+  (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`; re-check a stale one, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
   Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, eval.*, build.*, mcp.*, internal).
@@ -156,7 +158,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a data type or definition: its canonical source and its item. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\"}, \"source\"}.", one_at_a_time!()),
+        description = concat!("Show a data type or definition: its canonical source and its item. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\"}, \"source\", \"notes\"?}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -180,7 +182,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        description = concat!("Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. With `docs: true`, search note text for the pattern instead (case-sensitive); each match lists `matched_notes` ids, not the text. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"matched_notes\"?}]}.", one_at_a_time!()),
         input_schema = schema::<tools::FindParams>()
     )]
     async fn find(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -188,7 +190,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the current names (data types and definitions) with their types, optionally only those starting with a prefix. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        description = concat!("List the current names (data types and definitions) with their types, optionally only those starting with a prefix. A name with notes has a `notes` count. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}]}.", one_at_a_time!()),
         input_schema = schema::<tools::LsParams>()
     )]
     async fn ls(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -217,6 +219,38 @@ impl AlangServer {
     )]
     async fn todo(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         self.run("todo", args).await
+    }
+
+    #[tool(
+        description = concat!("Read the notes on a current name, oldest first. A note is stale when the name has changed since the note was written or last edited; re-check it, then `note_edit` it. Result: {\"notes\": [{\"id\", \"created\", \"at\", \"stale\", \"text\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::NotesParams>()
+    )]
+    async fn notes(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("notes", args).await
+    }
+
+    #[tool(
+        description = concat!("Attach a note to a current name: rationale, invariants, gotchas, notes to future agents. Notes are hidden: other readers see only a count until they call `notes`, so writing one costs them nothing. Notes follow renames and do not change hashes. Result: {\"id\"}.", one_at_a_time!()),
+        input_schema = schema::<tools::NoteAddParams>()
+    )]
+    async fn note_add(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("note_add", args).await
+    }
+
+    #[tool(
+        description = concat!("Replace a note's text. This also marks it as checked against the name's current version, so it is no longer stale. Result: {}.", one_at_a_time!()),
+        input_schema = schema::<tools::NoteEditParams>()
+    )]
+    async fn note_edit(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("note_edit", args).await
+    }
+
+    #[tool(
+        description = concat!("Delete a note. Its id is not reused. Result: {}.", one_at_a_time!()),
+        input_schema = schema::<tools::NoteDeleteParams>()
+    )]
+    async fn note_delete(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("note_delete", args).await
     }
 
     #[tool(

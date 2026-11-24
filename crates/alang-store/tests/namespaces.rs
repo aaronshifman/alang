@@ -961,21 +961,100 @@ fn rename_namespace_keeps_a_locked_rows_approved_source_in_step() {
     .unwrap();
 }
 
+const TWICE: &str = "(namespace geo)\n(def twice (fn (x) (* 2 x)))\n\
+    (spec twice : (-> Int Int) (prop even (fn (x) (eq (% (twice x) 2) 0))))\n\
+    (law twice-pos (fn (x) (eq (twice 0) 0)))";
+
+/// Every current name with its stored source, to show that nothing moved.
+fn snapshot(c: &Codebase) -> Vec<(String, Option<String>)> {
+    c.ls("")
+        .unwrap()
+        .into_iter()
+        .map(|i| {
+            let src = c.stored_source(i.kind, &i.name).unwrap();
+            (i.name, src)
+        })
+        .collect()
+}
+
+fn drift(c: &Codebase) -> Vec<String> {
+    c.todo()
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.reason.starts_with("spec.locked_drift"))
+        .map(|t| t.name)
+        .collect()
+}
+
 #[test]
-fn rename_namespace_refuses_while_a_row_in_it_is_locked() {
+fn rename_namespace_carries_a_locked_spec_with_its_definition() {
     let mut c = cb();
-    c.define(
-        "(namespace geo)\n(def twice (fn (x) (* 2 x)))\n\
-         (spec twice : (-> Int Int) (prop even (fn (x) (eq (% (twice x) 2) 0))))\n\
-         (law twice-pos (fn (x) (eq (twice 0) 0)))",
+    c.define(TWICE).unwrap();
+    c.lock("geo.twice").unwrap();
+    // As `rename` carries a definition's spec locks, so does moving its namespace.
+    c.rename_namespace("geo", "shapes").unwrap();
+    let ls = c.locks().unwrap();
+    let names: Vec<&str> = ls.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["shapes.twice/even"]);
+    assert_eq!(ls[0].state, LockState::Locked);
+    assert_eq!(c.lock_state(Kind::Spec, "geo.twice/even").unwrap(), None);
+    let v = c
+        .lock_view(Kind::Spec, "shapes.twice/even")
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.state, LockState::Locked);
+    let approved = v.approved_source.unwrap();
+    assert!(approved.contains("shapes.twice"), "{approved}");
+    assert!(!approved.contains("geo."), "{approved}");
+    // The unchanged spec is accepted; a real change is still refused.
+    c.update(
+        "shapes.twice",
+        "(namespace shapes)\n(spec twice : (-> Int Int) (prop even (fn (x) (eq (% (twice x) 2) 0))))",
     )
     .unwrap();
-    for locked in ["geo.twice", "geo.twice-pos"] {
-        c.lock(locked).unwrap();
-        let ds = c.rename_namespace("geo", "num").unwrap_err();
-        assert_eq!(ds[0].code, "spec.locked", "{locked}: {ds:?}");
-        assert!(ds[0].message.contains(locked), "{}", ds[0].message);
-        c.unlock(locked).unwrap();
-    }
+    let ds = c
+        .update(
+            "shapes.twice",
+            "(namespace shapes)\n(spec twice : (-> Int Int) (prop even (fn (x) true)))",
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert_eq!(
+        c.lock_state(Kind::Spec, "shapes.twice/even").unwrap(),
+        Some(LockState::Locked)
+    );
+    assert!(drift(&c).is_empty(), "{:?}", c.todo());
+}
+
+#[test]
+fn rename_namespace_refuses_while_a_law_in_it_is_locked() {
+    let mut c = cb();
+    c.define(TWICE).unwrap();
+    c.lock("geo.twice-pos").unwrap();
+    let before = snapshot(&c);
+    let ds = c.rename_namespace("geo", "num").unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert!(ds[0].message.contains("geo.twice-pos"), "{}", ds[0].message);
+    assert_eq!(snapshot(&c), before);
+    let names: Vec<String> = c.locks().unwrap().into_iter().map(|l| l.name).collect();
+    assert_eq!(names, ["geo.twice-pos"]);
+    // Once a human unlocks it, the namespace moves.
+    c.unlock("geo.twice-pos").unwrap();
     c.rename_namespace("geo", "num").unwrap();
+    assert!(c.view("num.twice-pos").is_ok());
+}
+
+#[test]
+fn a_locked_law_keeps_a_locked_spec_from_moving_too() {
+    let mut c = cb();
+    c.define(TWICE).unwrap();
+    c.lock("geo.twice").unwrap();
+    c.lock("geo.twice-pos").unwrap();
+    let before = snapshot(&c);
+    let locks_before = c.locks().unwrap();
+    let ds = c.rename_namespace("geo", "num").unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert!(ds[0].message.contains("geo.twice-pos"), "{}", ds[0].message);
+    assert_eq!(snapshot(&c), before);
+    assert_eq!(c.locks().unwrap(), locks_before);
 }

@@ -374,9 +374,10 @@ fn locks_adequacy_and_drift_work_in_a_namespace() {
     let law = c.lock_view(Kind::Law, "geo.sort-keeps").unwrap().unwrap();
     assert_eq!(law.state, LockState::Locked);
 
-    // Locked rows don't move with their namespace, and a locked law isn't renamed.
+    // A locked law isn't renamed, so it keeps its whole namespace put.
     let ds = c.rename_namespace("geo", "shapes").unwrap_err();
     assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert!(ds[0].message.contains("geo.sort-keeps"), "{ds:?}");
     assert!(c.view("geo.sort").is_ok());
     assert_eq!(
         c.rename(Kind::Law, "geo.sort-keeps", "geo.keeps")
@@ -384,9 +385,20 @@ fn locks_adequacy_and_drift_work_in_a_namespace() {
             .code,
         "spec.locked"
     );
-    // Once a human unlocks them, the namespace moves.
-    c.unlock("geo.sort").unwrap();
+    // Once a human unlocks the law, the namespace moves, and the spec's (drifted) lock follows
+    // its definition, as a rename carries it.
     c.unlock("geo.sort-keeps").unwrap();
     c.rename_namespace("geo", "shapes").unwrap();
     assert!(c.view("shapes.sort").is_ok());
+    let names: Vec<String> = c.locks().unwrap().into_iter().map(|l| l.name).collect();
+    assert_eq!(names, ["shapes.sort/sorted"]);
+    let v = c
+        .lock_view(Kind::Spec, "shapes.sort/sorted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.state, LockState::Drifted);
+    assert_eq!(v.moved_helpers, ["shapes.sorted?"]);
+    let approved = v.approved_source.unwrap();
+    assert!(approved.contains("shapes.sorted?"), "{approved}");
+    assert!(!approved.contains("geo."), "{approved}");
 }

@@ -19,8 +19,8 @@ use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
 use crate::locks::{
-    all_locks, lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename,
-    rename_lock, set_lock_source,
+    lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename, rename_lock,
+    set_lock_source,
 };
 use crate::notes;
 use crate::props::{
@@ -981,6 +981,18 @@ fn rename_lock_source(
     old: &str,
     new: &str,
 ) -> Res<()> {
+    rewrite_lock_source(conn, kind, row, |form| {
+        renamed_prop(form, renamed, old, new, row).map_err(one)
+    })
+}
+
+/// Rewrites the approved source recorded in a lock (if `kind`/`row` is locked) with `rewrite`.
+fn rewrite_lock_source(
+    conn: &Connection,
+    kind: Kind,
+    row: &str,
+    rewrite: impl FnOnce(&Form) -> Res<Form>,
+) -> Res<()> {
     let Some(src) = lock_source(conn, kind, row).map_err(one)? else {
         return Ok(());
     };
@@ -988,8 +1000,11 @@ fn rename_lock_source(
         .ok()
         .and_then(|fs| fs.into_iter().next())
         .ok_or_else(|| one(internal("a lock's approved source does not parse")))?;
-    let r = renamed_prop(&form, renamed, old, new, row).map_err(one)?;
-    set_lock_source(conn, kind, row, &r.to_sexpr().to_string()).map_err(one)
+    let r = rewrite(&form)?.to_sexpr().to_string();
+    if r != src {
+        set_lock_source(conn, kind, row, &r).map_err(one)?;
+    }
+    Ok(())
 }
 
 impl Codebase {
@@ -1463,11 +1478,12 @@ impl Codebase {
                 format!("nothing is in the namespace `{old}`"),
             )));
         }
-        // Locks are a human's intent about a row under its name: a locked row (or a drifted
-        // lock whose row is gone) is never moved, as `rename` never renames one.
-        for l in all_locks(&tx).map_err(one)? {
-            if moved(l.kind, &l.name).is_some() {
-                refuse_locked_rename(&tx, l.kind, &l.name).map_err(one)?;
+        // As a batch of `rename`s: a locked law is never renamed, so it keeps the whole
+        // namespace put (checked before anything is written). A moved definition's locked spec
+        // rows move with it, and a drifted lock whose row is gone stays where it is.
+        for (kind, from, _, _) in &moves {
+            if *kind == Kind::Law {
+                refuse_locked_rename(&tx, *kind, from).map_err(one)?;
             }
         }
         // A moved name keeps its last segment, which `define` already kept off built-in names,
@@ -1581,24 +1597,25 @@ impl Codebase {
             .map_err(one)?;
             rename_todo(&tx, *kind, from, to).map_err(one)?;
             notes::rename_notes(&tx, *kind, from, to).map_err(one)?;
+            // A moved row's lock goes with it (replacing any stale lock at `to`), as in `rename`.
+            if kind.is_prop() {
+                rename_lock(&tx, *kind, from, to).map_err(one)?;
+            }
         }
-        // What's left are the bindings that stay put. A locked one's approved source follows
-        // the moved names it mentions, as `rename` keeps it in step.
+        // What's left are the bindings that stay put.
         for ((kind, n), (src, new_src)) in &sources {
             if src != new_src {
                 set_name_source(&tx, *kind, n, new_src).map_err(one)?;
             }
-            if let Some(approved) = lock_source(&tx, *kind, n).map_err(one)? {
-                let form = parse_forms(&approved)
-                    .ok()
-                    .and_then(|fs| fs.into_iter().next())
-                    .ok_or_else(|| one(internal("a lock's approved source does not parse")))?;
-                let to = map_form(&form, &mut rename).expect("renaming a namespace never fails");
-                let to = to.to_sexpr().to_string();
-                if to != approved {
-                    set_lock_source(&tx, *kind, n, &to).map_err(one)?;
-                }
-            }
+        }
+        // Every current locked row's approved source, moved or not, follows the moved names it
+        // mentions, as `rename` keeps it in step.
+        let stayed = sources.keys().map(|(k, n)| (*k, n.as_str()));
+        let arrived = moves.iter().map(|(k, _, to, _)| (*k, to.as_str()));
+        for (kind, n) in stayed.chain(arrived).filter(|(k, _)| k.is_prop()) {
+            rewrite_lock_source(&tx, kind, n, |form| {
+                Ok(map_form(form, &mut rename).expect("renaming a namespace never fails"))
+            })?;
         }
         tx.commit().map_err(|e| one(internal(e)))?;
         let mut out: Vec<(Kind, String, String)> =
@@ -1983,6 +2000,7 @@ impl Codebase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locks::{LockState, all_locks};
 
     /// `rename_namespace` won't create a namespaced name ending in a built-in one, even from a
     /// name that predates the check.
@@ -2002,6 +2020,46 @@ mod tests {
         let ds = c.rename_namespace("old", "new").unwrap_err();
         assert_eq!(ds[0].code, "resolve.reserved_name", "{ds:?}");
         assert!(c.view("old.f").is_ok());
+    }
+
+    /// A drifted lock whose row is gone stays where it is with its approved source, as `rename`
+    /// leaves one, and doesn't stop the namespace moving; live locked spec rows move.
+    #[test]
+    fn rename_namespace_leaves_a_lock_whose_row_is_gone() {
+        let open = || {
+            let mut c = Codebase::open_in_memory().unwrap();
+            c.define(
+                "(namespace geo)\n(def f (fn (x) x))\n\
+                 (spec f : (-> Int Int) (prop p (fn (x) (eq (f x) x))) (prop q (fn (x) (eq (f (f x)) x))))\n\
+                 (law k (fn (x) (eq (f x) x)))",
+            )
+            .unwrap();
+            c.lock("geo.f").unwrap();
+            c.lock("geo.k").unwrap();
+            set_name(&c.conn, Kind::Spec, "geo.f/q", None, "test").unwrap();
+            set_name(&c.conn, Kind::Law, "geo.k", None, "test").unwrap();
+            c
+        };
+        let gone = |c: &Codebase| -> Vec<(Kind, String, String)> {
+            all_locks(&c.conn)
+                .unwrap()
+                .into_iter()
+                .filter(|l| l.name == "geo.f/q" || l.name == "geo.k")
+                .map(|l| (l.kind, l.name, l.source))
+                .collect()
+        };
+        let mut single = open();
+        let before = gone(&single);
+        assert_eq!(before.len(), 2, "{before:?}");
+        single.rename(Kind::Term, "geo.f", "geo.g").unwrap();
+        assert_eq!(gone(&single), before);
+        let mut c = open();
+        c.rename_namespace("geo", "shapes").unwrap();
+        assert_eq!(gone(&c), before);
+        assert_eq!(
+            c.lock_state(Kind::Spec, "shapes.f/p").unwrap(),
+            Some(LockState::Locked)
+        );
     }
 
     /// `sources` lists every current name with its source as `view` shows it, data types first,

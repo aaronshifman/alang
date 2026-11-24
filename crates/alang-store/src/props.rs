@@ -642,6 +642,11 @@ impl Codebase {
         put_check(&self.conn, r)
     }
 
+    /// Whether `name` has a stored (not derived) todo entry: its member is stale.
+    pub fn in_stored_todo(&self, kind: Kind, name: &str) -> Result<bool, Diagnostic> {
+        in_todo(&self.conn, kind, name)
+    }
+
     /// The JSON-encoded inputs remembered for `prop`, oldest first.
     pub fn counterexamples(&self, prop: MemberRef) -> Result<Vec<String>, Diagnostic> {
         counterexamples(&self.conn, prop)

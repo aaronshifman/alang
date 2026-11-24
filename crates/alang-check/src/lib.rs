@@ -3,8 +3,11 @@
 //! interpreter, shrinking failures, and caching results in the codebase.
 
 pub mod generate;
+mod harness;
 pub mod rng;
+mod run;
 pub mod shrink;
 pub mod val;
 
+pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, cached, check};
 pub use val::Val;

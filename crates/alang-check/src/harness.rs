@@ -1,0 +1,161 @@
+//! One property, lowered once, run against inputs in a fresh interpreter heap per trial.
+
+use std::time::Instant;
+
+use alang_interp::{
+    Budget, CapturedIo, Config, Decoded, Expansions, Fault, Heap, Obj, Outcome, Phase, Word,
+    prepare_with_data, run_applied,
+};
+use alang_lower::Program;
+use alang_store::{
+    Codebase, EvalContext, HCore, HDef, HScheme, HTy, Hash, MemberRef, TermRef, TyRef,
+};
+use alang_syntax::Diagnostic;
+
+use crate::val::Val;
+
+/// What one run of a property gave.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trial {
+    Pass,
+    /// `false`, or a fault (`code: message`).
+    Fail(Option<String>),
+    /// Out of steps or time (`code: message`).
+    Budget(String),
+}
+
+pub struct Harness {
+    prog: Program,
+    config: Config,
+}
+
+fn builtin(name: &str) -> HTy {
+    HTy::Con(TyRef::Builtin(name.into()), vec![])
+}
+
+/// A reference to member `m`, instantiated at `Int` everywhere (Core types are informational).
+fn reference(cb: &Codebase, m: MemberRef) -> Result<HCore, Vec<Diagnostic>> {
+    let group = cb.term_group(&m.hash).map_err(|d| vec![d])?;
+    let def = group
+        .get(m.idx as usize)
+        .ok_or_else(|| vec![Diagnostic::new("internal", "member index out of range")])?;
+    Ok(HCore::Ref {
+        target: TermRef::Def {
+            group: m.hash,
+            index: m.idx,
+        },
+        inst: vec![builtin("Int"); def.scheme.first_order.len()],
+    })
+}
+
+impl Harness {
+    /// Lowers `prop` (applied to `implementation`, for a spec) with the data groups `extra`.
+    pub fn new(
+        cb: &Codebase,
+        cx: &EvalContext,
+        prop: MemberRef,
+        implementation: Option<MemberRef>,
+        extra: &[Hash],
+        config: &Config,
+    ) -> Result<Harness, Vec<Diagnostic>> {
+        let mut body = reference(cb, prop)?;
+        if let Some(m) = implementation {
+            body = HCore::App(Box::new(body), Box::new(reference(cb, m)?));
+        }
+        let entry = HDef {
+            scheme: HScheme {
+                first_order: vec![],
+                ty: builtin("Bool"),
+            },
+            tyvars: vec![],
+            body,
+        };
+        let prog = prepare_with_data(
+            cb,
+            cx,
+            &entry,
+            extra,
+            Phase::Eval,
+            config,
+            &mut Budget::new(config),
+            &mut CapturedIo::with_limit(0),
+            &mut Expansions::default(),
+        )?;
+        Ok(Harness {
+            prog,
+            config: config.clone(),
+        })
+    }
+
+    /// Runs the property on `args`, within its own budget and before `deadline`.
+    pub fn run(&self, args: &[Val], deadline: Instant) -> Trial {
+        let mut cfg = self.config.clone();
+        cfg.timeout = cfg
+            .timeout
+            .min(deadline.saturating_duration_since(Instant::now()));
+        let prog = &self.prog;
+        let build = |heap: &mut Heap| {
+            args.iter()
+                .map(|a| word(heap, prog, a))
+                .collect::<Result<Vec<_>, Fault>>()
+        };
+        let (r, _heap) = run_applied(
+            prog,
+            &mut CapturedIo::with_limit(0),
+            &cfg,
+            &mut Budget::new(&cfg),
+            &build,
+        );
+        match r {
+            Ok(Outcome::Value(w)) => match w.decode() {
+                Decoded::Bool(true) => Trial::Pass,
+                Decoded::Bool(false) => Trial::Fail(None),
+                _ => Trial::Fail(Some("internal: the property did not return a Bool".into())),
+            },
+            Ok(Outcome::Exited(n)) => {
+                Trial::Fail(Some(format!("eval.exit: the property called (exit {n})")))
+            }
+            Err(f) if f.code == "eval.budget_exceeded" || f.code == "eval.timeout" => {
+                Trial::Budget(format!("{}: {}", f.code, f.message))
+            }
+            Err(f) => Trial::Fail(Some(format!("{}: {}", f.code, f.message))),
+        }
+    }
+}
+
+/// `v` as an owned word in `heap`, with constructors numbered by `prog`'s table.
+fn word(heap: &mut Heap, prog: &Program, v: &Val) -> Result<Word, Fault> {
+    Ok(match v {
+        Val::Unit => Word::UNIT,
+        Val::Bool(b) => Word::bool(*b),
+        Val::Int(n) => Word::int(*n),
+        Val::Char(c) => Word::char(*c),
+        Val::Float(x) => heap.alloc(Obj::Float(*x)),
+        Val::Str(s) => heap.alloc(Obj::Str(s.clone())),
+        Val::Array(xs) => {
+            let ws = xs
+                .iter()
+                .map(|x| word(heap, prog, x))
+                .collect::<Result<_, _>>()?;
+            heap.alloc(Obj::Array(ws))
+        }
+        Val::Ctor { ty, name, args } => {
+            let id = prog
+                .ctors
+                .iter()
+                .position(|c| c.ty == *ty && &c.name == name)
+                .ok_or_else(|| {
+                    Fault::internal(format!("constructor `{name}` is not in the program"))
+                })? as u32;
+            if args.is_empty() {
+                Word::ctor(id)
+            } else {
+                let fields = args
+                    .iter()
+                    .map(|a| word(heap, prog, a))
+                    .collect::<Result<_, _>>()?;
+                heap.alloc(Obj::Ctor { tag: id, fields })
+            }
+        }
+    })
+}

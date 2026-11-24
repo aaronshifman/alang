@@ -1,0 +1,447 @@
+//! Checking properties: choosing which to run, running them (remembered counterexamples first,
+//! then generated inputs, then shrinking a failure), and caching the results.
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use alang_interp::Config;
+use alang_store::{
+    CheckRecord, Codebase, EvalContext, Hash, Implementation, Kind, MemberRef, PropInfo,
+};
+use alang_syntax::Diagnostic;
+use alang_types::{Ty, ints, property_params, subst_gen};
+
+use crate::generate::{Gen, data_names};
+use crate::harness::{Harness, Trial};
+use crate::rng::Rng;
+use crate::shrink::shrink;
+use crate::val::{Val, args_from_json, args_json};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seed {
+    /// From the property's and implementation's hashes: the same code, the same verdict.
+    Derived,
+    Fixed(u64),
+    /// From the clock.
+    Random,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckConfig {
+    pub trials: u32,
+    /// Sizes grow linearly from 0 to this across the trials.
+    pub max_size: u32,
+    pub shrink_limit: u32,
+    /// The wall-clock budget for the whole call; properties not reached are `Unchecked`.
+    pub time: Duration,
+    pub seed: Seed,
+    /// Each trial's interpreter limits.
+    pub trial: Config,
+}
+
+impl Default for CheckConfig {
+    fn default() -> Self {
+        CheckConfig {
+            trials: 100,
+            max_size: 30,
+            shrink_limit: 1000,
+            time: Duration::from_secs(2),
+            seed: Seed::Derived,
+            trial: Config {
+                max_steps: 1_000_000,
+                timeout: Duration::from_secs(1),
+                ..Config::default()
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Passed,
+    Failed,
+    BudgetExceeded,
+    Unimplemented,
+    TypeMismatch,
+    Unchecked,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Passed => "passed",
+            Status::Failed => "failed",
+            Status::BudgetExceeded => "budget_exceeded",
+            Status::Unimplemented => "unimplemented",
+            Status::TypeMismatch => "type_mismatch",
+            Status::Unchecked => "unchecked",
+        }
+    }
+
+    fn parse(s: &str) -> Status {
+        match s {
+            "passed" => Status::Passed,
+            "failed" => Status::Failed,
+            "budget_exceeded" => Status::BudgetExceeded,
+            "unimplemented" => Status::Unimplemented,
+            "type_mismatch" => Status::TypeMismatch,
+            _ => Status::Unchecked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckResult {
+    /// `target/prop` or the law's name.
+    pub property: String,
+    pub status: Status,
+    /// The shrunk inputs, as alang source.
+    pub counterexample: Option<Vec<String>>,
+    /// `code: message` of the fault or reason behind a failure.
+    pub fault: Option<String>,
+    pub seed: u64,
+    /// Generated inputs tried (0 when a remembered counterexample failed first).
+    pub trials: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// Properties without a cached result (what `define`/`update` run); cached ones are omitted.
+    Stale,
+    /// Every property: cached results as they are, the rest run.
+    All,
+    /// A spec's properties (by the definition's name), one property (`target/prop`), or a law.
+    Named(String),
+}
+
+fn result(
+    p: &PropInfo,
+    status: Status,
+    fault: Option<String>,
+    seed: u64,
+    trials: u32,
+) -> CheckResult {
+    CheckResult {
+        property: p.name.clone(),
+        status,
+        counterexample: None,
+        fault,
+        seed,
+        trials,
+    }
+}
+
+fn from_record(p: &PropInfo, r: &CheckRecord) -> CheckResult {
+    CheckResult {
+        property: p.name.clone(),
+        status: Status::parse(&r.status),
+        counterexample: r
+            .counterexample
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok()),
+        fault: r.fault.clone(),
+        seed: r.seed,
+        trials: r.trials,
+    }
+}
+
+fn to_record(p: &PropInfo, implementation: Option<MemberRef>, r: &CheckResult) -> CheckRecord {
+    CheckRecord {
+        prop: p.member,
+        implementation,
+        status: r.status.as_str().into(),
+        trials: r.trials,
+        seed: r.seed,
+        counterexample: r
+            .counterexample
+            .as_ref()
+            .map(|c| serde_json::to_string(c).unwrap_or_default()),
+        fault: r.fault.clone(),
+    }
+}
+
+/// FNV-1a over the members' hashes and indices.
+fn derived_seed(prop: MemberRef, implementation: Option<MemberRef>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(&prop.hash.0);
+    eat(&prop.idx.to_le_bytes());
+    if let Some(m) = implementation {
+        eat(&m.hash.0);
+        eat(&m.idx.to_le_bytes());
+    }
+    h
+}
+
+fn random_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+fn implementation_member(imp: &Implementation) -> Option<MemberRef> {
+    match imp {
+        Implementation::Term(m) | Implementation::Mismatch { member: m, .. } => Some(*m),
+        Implementation::Law | Implementation::Missing => None,
+    }
+}
+
+/// Whether `p`'s owner (a spec's target, or the law) or `p` itself has a stored todo entry, so
+/// its member is stale.
+fn needs_work(cb: &Codebase, p: &PropInfo) -> Result<bool, Diagnostic> {
+    Ok(match &p.target {
+        Some(t) => cb.in_stored_todo(Kind::Term, t)? || cb.in_stored_todo(p.kind, &p.name)?,
+        None => cb.in_stored_todo(p.kind, &p.name)?,
+    })
+}
+
+fn select(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
+    let props = cb.props()?;
+    let Scope::Named(n) = scope else {
+        return Ok(props);
+    };
+    let chosen: Vec<PropInfo> = props
+        .into_iter()
+        .filter(|p| &p.name == n || p.target.as_deref() == Some(n))
+        .collect();
+    if chosen.is_empty() {
+        return Err(Diagnostic::new(
+            "store.not_found",
+            format!("`{n}` has no spec and is not a law or a property"),
+        )
+        .hint("`ls` lists properties (`name/prop`) and laws"));
+    }
+    Ok(chosen)
+}
+
+/// Checks the properties in `scope`, running those whose cached result is missing (or passed
+/// with fewer trials, or when a seed is given), and records what ran.
+pub fn check(
+    cb: &mut Codebase,
+    scope: &Scope,
+    cfg: &CheckConfig,
+) -> Result<Vec<CheckResult>, Diagnostic> {
+    let deadline = Instant::now() + cfg.time;
+    let selected = select(cb, scope)?;
+    let cx = cb.eval_context()?;
+    let mut out = Vec::new();
+    for p in &selected {
+        if needs_work(cb, p)? {
+            out.push(result(
+                p,
+                Status::Unchecked,
+                Some("it needs work first; see todo".into()),
+                0,
+                0,
+            ));
+            continue;
+        }
+        let imp = cb.implementation(p)?;
+        let implementation = implementation_member(&imp);
+        let cached = cb.check_record(p.member, implementation)?;
+        let needed = cfg.seed != Seed::Derived
+            || cached
+                .as_ref()
+                .is_none_or(|r| r.status == "passed" && r.trials < cfg.trials);
+        if !needed {
+            if *scope != Scope::Stale
+                && let Some(r) = &cached
+            {
+                out.push(from_record(p, r));
+            }
+            continue;
+        }
+        if Instant::now() >= deadline {
+            out.push(result(p, Status::Unchecked, None, 0, 0));
+            continue;
+        }
+        let r = match &imp {
+            Implementation::Missing => result(p, Status::Unimplemented, None, 0, 0),
+            Implementation::Mismatch {
+                expected, actual, ..
+            } => result(
+                p,
+                Status::TypeMismatch,
+                Some(format!(
+                    "spec.type_mismatch: the spec wants {expected}, but the definition has type {actual}"
+                )),
+                0,
+                0,
+            ),
+            Implementation::Law | Implementation::Term(_) => {
+                run_prop(cb, &cx, p, implementation, cfg, deadline)?
+            }
+        };
+        if r.status != Status::Unchecked {
+            cb.record_check(&to_record(p, implementation, &r))?;
+        }
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// The cached results for `name` (a spec's definition, a property or a law), without running
+/// anything: `Unchecked` where there is none.
+pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic> {
+    let mut out = Vec::new();
+    for p in select(cb, &Scope::Named(name.to_string()))? {
+        let implementation = implementation_member(&cb.implementation(&p)?);
+        out.push(match cb.check_record(p.member, implementation)? {
+            Some(r) => from_record(&p, &r),
+            None => result(&p, Status::Unchecked, None, 0, 0),
+        });
+    }
+    Ok(out)
+}
+
+fn run_prop(
+    cb: &mut Codebase,
+    cx: &EvalContext,
+    p: &PropInfo,
+    implementation: Option<MemberRef>,
+    cfg: &CheckConfig,
+    deadline: Instant,
+) -> Result<CheckResult, Diagnostic> {
+    let def = cb
+        .term_group(&p.member.hash)?
+        .into_iter()
+        .nth(p.member.idx as usize)
+        .ok_or_else(|| Diagnostic::new("internal", "a property member is missing"))?;
+    let Some(scheme) = cx.scheme_of(&def, p.member.hash) else {
+        return Ok(result(
+            p,
+            Status::Unchecked,
+            Some("its types are out of date; see `todo`".into()),
+            0,
+            0,
+        ));
+    };
+    let ty = subst_gen(&scheme.ty, &vec![Ty::int(); scheme.vars.len()]);
+    let tys: Vec<Ty> = property_params(&ty, p.target.is_some())
+        .ok_or_else(|| Diagnostic::new("internal", "a stored property does not return Bool"))?
+        .iter()
+        .map(ints)
+        .collect();
+    let env = cx.env();
+    let g = Gen::new(env, cx.resolver(), &tys);
+    let mut names = BTreeSet::new();
+    for t in &tys {
+        data_names(env, t, &mut names);
+    }
+    let extra: Vec<Hash> = names
+        .iter()
+        .filter_map(|n| cx.resolver().data(n).map(|(h, _)| h))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let seed = match cfg.seed {
+        Seed::Derived => derived_seed(p.member, implementation),
+        Seed::Fixed(s) => s,
+        Seed::Random => random_seed(),
+    };
+    let harness = match Harness::new(cb, cx, p.member, implementation, &extra, &cfg.trial) {
+        Ok(h) => h,
+        Err(ds) => {
+            let fault = ds.first().map(|d| format!("{}: {}", d.code, d.message));
+            return Ok(result(p, Status::Failed, fault, seed, 0));
+        }
+    };
+    let unchecked = || result(p, Status::Unchecked, None, seed, 0);
+    // A property without real inputs (none, or only `unit`) is an example: it runs once.
+    let trials = if tys.iter().all(|t| *t == Ty::unit()) {
+        1
+    } else {
+        cfg.trials.max(1)
+    };
+    let mut failure: Option<(Vec<Val>, Trial)> = None;
+    for args in cb
+        .counterexamples(p.member)?
+        .iter()
+        .filter_map(|s| args_from_json(s))
+        .filter(|a| a.len() == tys.len())
+    {
+        if Instant::now() >= deadline {
+            return Ok(unchecked());
+        }
+        let t = harness.run(&args, deadline);
+        if t != Trial::Pass {
+            failure = Some((args, t));
+            break;
+        }
+    }
+    let mut rng = Rng::new(seed);
+    let mut ran = 0;
+    if failure.is_none() {
+        for i in 0..trials {
+            if Instant::now() >= deadline {
+                return Ok(unchecked());
+            }
+            let size = if trials == 1 {
+                cfg.max_size
+            } else {
+                i * cfg.max_size / (trials - 1)
+            };
+            let args = match tys
+                .iter()
+                .map(|t| g.value(&mut rng, t, size))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(a) => a,
+                Err(why) => {
+                    return Ok(result(
+                        p,
+                        Status::Failed,
+                        Some(format!("check.ungeneratable: {why}")),
+                        seed,
+                        ran,
+                    ));
+                }
+            };
+            ran += 1;
+            let t = harness.run(&args, deadline);
+            if t != Trial::Pass {
+                failure = Some((args, t));
+                break;
+            }
+        }
+    }
+    let Some((args, first)) = failure else {
+        return Ok(result(p, Status::Passed, None, seed, trials));
+    };
+    // A budget failure caused by the call's own deadline says nothing about the property.
+    if Instant::now() >= deadline {
+        return Ok(unchecked());
+    }
+    // Each try of a budget failure costs a whole budget, so it is reported as found.
+    let (small, last) = if matches!(first, Trial::Budget(_)) {
+        (args, first)
+    } else {
+        let small = shrink(&g, &tys, args, cfg.shrink_limit, &mut |a| {
+            Instant::now() < deadline && harness.run(a, deadline) != Trial::Pass
+        });
+        let last = match harness.run(&small, deadline) {
+            Trial::Pass => first,
+            t => t,
+        };
+        (small, last)
+    };
+    let (status, fault) = match last {
+        Trial::Fail(f) => (Status::Failed, f),
+        Trial::Budget(f) => (Status::BudgetExceeded, Some(f)),
+        Trial::Pass => (Status::Failed, None),
+    };
+    cb.remember_counterexample(p.member, &args_json(&small))?;
+    Ok(CheckResult {
+        property: p.name.clone(),
+        status,
+        counterexample: Some(small.iter().map(Val::source).collect()),
+        fault,
+        seed,
+        trials: ran,
+    })
+}

@@ -16,7 +16,6 @@ fn refused(defs: &[&str]) -> String {
 #[test]
 fn cancellation_does_not_build_natively_yet() {
     for (prim, body) in [
-        ("cancel", "(scope (fn (s) (cancel (spawn s (fn () unit)))))"),
         ("timeout", "(let ((x (timeout 5 (fn () 1)))) unit)"),
         ("race", "(let ((x (race (fn () 1) (fn () 2)))) unit)"),
     ] {

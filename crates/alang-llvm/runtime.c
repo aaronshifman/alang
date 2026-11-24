@@ -74,8 +74,20 @@ typedef struct { Hdr h; void *fn; W c[]; } Clo;
 /* Task handles and scopes are born shared (A6), with arity 0: rt_dec frees them by tag. */
 typedef struct Task Task;
 typedef struct { Task *head, *tail; } WaitQ;
-typedef struct { Hdr h; Lock lock; int done; W result; WaitQ waiters; } TaskO;
-typedef struct { Hdr h; Lock lock; int open; int64_t pending; Task *owner; } ScopeO;
+typedef struct Fault Fault;
+/* A task's handle. `task` is the running task (NULL once it has ended); `result` (TS_VALUE) or
+ * `fault` (TS_FAULTED) is owned once published. */
+enum { TS_RUNNING, TS_VALUE, TS_CANCELLED, TS_FAULTED };
+typedef struct { Hdr h; Lock lock; int state; W result; Fault *fault; Task *task; WaitQ waiters; } TaskO;
+/* A scope: `kids` are its running tasks (Task.gnext/gprev). `owner` waits in the scope's final wait
+ * while `waiting` is set. Once `cancelled`, its tasks are cancelled, new ones included (R16); once
+ * `closing`, its owner is leaving it. All under `lock`. */
+typedef struct {
+    Hdr h; Lock lock;
+    int open, waiting, cancelled, closing;
+    int64_t pending;
+    Task *owner, *kids;
+} ScopeO;
 /* A channel: a ring buffer of `len` values from `buf[head]` (`bcap` slots), `receivers` tasks
  * registered in recv (R7), and the tasks parked in send and recv. */
 typedef struct {
@@ -200,6 +212,13 @@ static Fault *fault_new(const char *code, int32_t fid, int32_t site, const char 
     b[n] = 0;
     *f = (Fault){ code, b, n, fid, site };
     return f;
+}
+static Fault *fault_copy(const Fault *f) { return fault_new(f->code, f->fid, f->site, f->msg, f->len); }
+static void fault_free(Fault *f) {
+    if (f) {
+        free(f->msg);
+        free(f);
+    }
 }
 /* Prints `msg (in `def`)[ (in a task spawned in `site`)]` after fault_head, and exits. */
 __attribute__((noreturn)) static void fault_body(const Fault *f) {
@@ -328,9 +347,12 @@ void rt_dec(W w) {
         case T_CLOSURE:
             for (int i = 0; i < h->arity; i++) dpush(t, ((Clo *)h)->c[i]);
             break;
-        case T_TASK:
-            if (((TaskO *)h)->done) dpush(t, ((TaskO *)h)->result);
+        case T_TASK: {
+            TaskO *o = (TaskO *)h;
+            if (o->state == TS_VALUE) dpush(t, o->result);
+            else if (o->state == TS_FAULTED) fault_free(o->fault);
             break;
+        }
         case T_SCOPE: break;
         case T_CHAN: {
             ChanO *c = (ChanO *)h;
@@ -745,7 +767,17 @@ struct Task {
     int32_t lock_depth;    /* with-mutex nesting (§4.4) */
     const char *wait_what; /* while parked: what for, and where (deadlock reports) */
     int32_t wait_fid;
-    Task *wnext;           /* wait-queue link */
+    Task *wnext;           /* wait-queue link, under that queue's lock */
+    WaitQ *inq;            /* the wait queue it is on, or NULL (under that queue's lock) */
+    Task *rnext;           /* injection-queue link, under sched_mx: a lockless wake (cancel)
+                            * may queue a task that a wait queue still holds */
+    _Atomic int cancel;    /* cancellation requested (spec 6.1) */
+    _Atomic int permit;    /* a wake arrived: the next park returns at once (plan B6) */
+    _Atomic int parked;    /* switched out in park, and nobody has queued it yet */
+    size_t tpos;           /* 1 + its armed timer's index in the timer heap, or 0 (under tlock) */
+    Lock rlock;            /* guards `receiving` for leave_channel */
+    W receiving;           /* the channel it is registered on as a receiver, or 0 */
+    Task *gnext, *gprev;   /* its scope's running tasks (ScopeO.kids), under the scope's lock */
     W thunk;               /* owned until the task starts */
     W handle;              /* owned TaskO */
     W scope;               /* owned ScopeO it was spawned into */
@@ -761,14 +793,48 @@ struct Task {
     struct _Unwind_Exception exc;
 };
 enum { UNW_NONE, UNW_CANCEL, UNW_FAULT };
+/* Wait queues, each under the lock of what it waits on. */
 static void wq_push(WaitQ *q, Task *t) {
     t->wnext = NULL;
+    t->inq = q;
     if (q->tail) q->tail->wnext = t; else q->head = t;
     q->tail = t;
 }
 static Task *wq_pop(WaitQ *q) {
     Task *t = q->head;
-    if (t) { q->head = t->wnext; if (!q->head) q->tail = NULL; }
+    if (t) {
+        q->head = t->wnext;
+        if (!q->head) q->tail = NULL;
+        t->inq = NULL;
+    }
+    return t;
+}
+/* Removes `t` if it is still on `q` (a waker may have popped it already). Every wait loop calls
+ * this once it has re-taken q's lock after a park, since wakes may be spurious (plan B6). */
+static void wq_remove(WaitQ *q, Task *t) {
+    if (t->inq != q) return;
+    Task **p = &q->head, *prev = NULL;
+    while (*p != t) {
+        prev = *p;
+        p = &(*p)->wnext;
+    }
+    *p = t->wnext;
+    if (q->tail == t) q->tail = prev;
+    t->inq = NULL;
+}
+/* The injection queue's links (rnext), under sched_mx. */
+typedef struct { Task *head, *tail; } RunQ;
+static void rq_push(RunQ *q, Task *t) {
+    t->rnext = NULL;
+    if (q->tail) q->tail->rnext = t; else q->head = t;
+    q->tail = t;
+}
+static Task *rq_pop(RunQ *q) {
+    Task *t = q->head;
+    if (t) {
+        q->head = t->rnext;
+        if (!q->head) q->tail = NULL;
+    }
     return t;
 }
 
@@ -802,7 +868,7 @@ static Task root_task;
 /* The injection queue: wakes from threads that are not workers, and yields (A10). */
 static pthread_mutex_t sched_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sched_cv = PTHREAD_COND_INITIALIZER;
-static WaitQ injected;              /* under sched_mx */
+static RunQ injected;               /* under sched_mx */
 static _Atomic int injected_n;
 static _Atomic int nidle;
 static _Atomic int64_t pending;    /* armed timers and pool requests in flight (A11) */
@@ -823,13 +889,13 @@ static void notify(void) {
 }
 static void inject(Task *t) {
     pthread_mutex_lock(&sched_mx);
-    wq_push(&injected, t);
+    rq_push(&injected, t);
     atomic_fetch_add(&injected_n, 1);
     pthread_cond_signal(&sched_cv);
     pthread_mutex_unlock(&sched_mx);
 }
-/* Makes a parked task runnable: onto the waking worker's deque, or the injection queue. */
-static void wake(Task *t) {
+/* Makes a task runnable: onto the calling worker's deque, or the injection queue. */
+static void push_runnable(Task *t) {
     Worker *w = thr()->worker;
     if (w) {
         dq_push(&w->dq, t);
@@ -839,8 +905,15 @@ static void wake(Task *t) {
         inject(t);
     }
 }
-/* Parks the current task; `l` (held) is released once its context is saved (A15). The caller
- * re-checks its condition after this returns. */
+/* Wakes `t` if it is parked, or makes its next park return at once (plan B6): exactly one of the
+ * waker and the parking scheduler queues it. The caller holds a lock that `t` must take before it
+ * can leave its wait, so `t` is alive. */
+static void wake(Task *t) {
+    atomic_store(&t->permit, 1);
+    if (atomic_exchange(&t->parked, 0)) push_runnable(t);
+}
+/* Parks the current task; `l` (held) is released once its context is saved (A15). Wakes may be
+ * spurious: the caller re-takes `l`, leaves its wait queue and re-checks its condition. */
 static void park(Lock *l, const char *what, int32_t fid) {
     Worker *w = thr()->worker;
     Task *t = w->cur;
@@ -850,6 +923,7 @@ static void park(Lock *l, const char *what, int32_t fid) {
     w->after_lock = l;
     switch_to(&t->sp, w->sched_sp, w->tsan);
     t->wait_what = NULL; /* resumed, maybe on another worker: never reuse `w` (A14) */
+    atomic_store(&t->permit, 0); /* consumed; whatever woke us is re-checked by the caller */
 }
 /* Puts the current task at the back of the injection queue and runs others. */
 static void yield_now(void) {
@@ -862,7 +936,7 @@ static void yield_now(void) {
 static Task *take_injected(void) {
     if (atomic_load(&injected_n) == 0) return NULL;
     pthread_mutex_lock(&sched_mx);
-    Task *t = wq_pop(&injected);
+    Task *t = rq_pop(&injected);
     if (t) atomic_fetch_sub(&injected_n, 1);
     pthread_mutex_unlock(&sched_mx);
     return t;
@@ -1024,6 +1098,12 @@ __attribute__((noreturn)) static void raise_fault(Task *t, Fault *f) {
     t->fault = f;
     raise_unwind(t);
 }
+__attribute__((noreturn)) static void raise_cancel(Task *t) {
+    t->unw = UNW_CANCEL;
+    raise_unwind(t);
+}
+/* A cancellation of `t` is pending: requested, and `t` is not already unwinding. */
+static int cancel_pending(Task *t) { return atomic_load(&t->cancel) && t->unw == UNW_NONE; }
 
 /* fiber_start's target: runs a task, then switches out for good. A unit test that drives fibers
  * by hand defines its own fiber_main (a weak symbol cannot be overridden inside one translation
@@ -1091,7 +1171,13 @@ static void *worker_main(void *arg) {
         switch_to(&w->sched_sp, t->sp, t->tsan);
         w->cur = NULL;
         switch (w->after) {
-        case AFTER_UNLOCK: unlock(w->after_lock); break;
+        case AFTER_UNLOCK:
+            /* Before the unlock, so a waker that needs this lock sees `parked`; a lockless waker
+             * that came first left a permit (plan B6). */
+            atomic_store(&t->parked, 1);
+            if (atomic_load(&t->permit) && atomic_exchange(&t->parked, 0)) push_runnable(t);
+            unlock(w->after_lock);
+            break;
         case AFTER_YIELD: inject(t); break;
         case AFTER_RETIRE: retire(t); break;
         default: abort(); /* every switch-out sets w->after */
@@ -1179,13 +1265,36 @@ void rt_fault(int32_t fid, const char *code, const char *fmt, ...) {
 }
 
 /* ---- tasks and scopes ------------------------------------------------------------------- */
-/* Called first by every yielding primitive (A9): the with-mutex lock rule (spec 4.4). */
+/* Called first by every yielding primitive (A9): the with-mutex lock rule (spec 4.4), then
+ * cancellation (spec 6.1), in the interpreter's order. */
 static void yield_point(int32_t fid) {
     Task *t = cur_task();
-    if (t && t->lock_depth > 0)
+    if (!t) return;
+    if (t->lock_depth > 0)
         rt_fault(fid, "mutex.yield_while_locked",
                  "a with-mutex callback reached a yield point (IO, sleep, yield, await, send, recv, "
                  "scope, timeout, race or with-mutex)");
+    if (cancel_pending(t)) raise_cancel(t);
+}
+
+static void wake_all(WaitQ *q) {
+    for (Task *t; (t = wq_pop(q));) wake(t);
+}
+/* Registers `t` as a receiver on channel `c` (0: none). Under the channel's lock; `rlock` lets
+ * leave_channel read it without that lock. */
+static void set_receiving(Task *t, W c) {
+    lock(&t->rlock);
+    t->receiving = c;
+    unlock(&t->rlock);
+}
+static void leave_channel(Task *t);
+/* Asks `t` to unwind at its next yield point (spec 6.1), waking it if it waits. A registered
+ * receiver leaves its channel at once, since it will never take a value (interpreter:
+ * request_cancel). The caller holds a lock that keeps `t` alive (plan B6). */
+static void request_cancel(Task *t) {
+    atomic_store(&t->cancel, 1);
+    leave_channel(t);
+    wake(t);
 }
 
 static W new_shared(int32_t fid, uint16_t tag, size_t bytes) {
@@ -1202,37 +1311,66 @@ static void not_sendable(int32_t fid, W v, const char *what) {
     if (IS_PTR(v) && HDR(v)->mut) not_sendable_fault(fid, what);
 }
 
-/* Waits until every task spawned into `g` has ended, then closes it. */
-static void scope_close(ScopeO *g, int32_t fid) {
+/* Under g->lock: cancels the tasks of `g`, and any spawned into it later (R16). */
+static void cancel_children_locked(ScopeO *g) {
+    g->cancelled = 1;
+    for (Task *k = g->kids; k; k = k->gnext) request_cancel(k); /* linked, so alive (B6) */
+}
+/* Parks the owner of `g` (under g->lock, which it holds again on return) until a child's end may
+ * have changed `pending`. */
+static void scope_park(ScopeO *g, const char *what, int32_t fid) {
+    g->waiting = 1;
+    park(&g->lock, what, fid);
     lock(&g->lock);
-    while (g->pending > 0) {
-        g->owner = cur_task();
-        park(&g->lock, "the tasks it started", fid);
-        lock(&g->lock);
+    g->waiting = 0;
+}
+/* Leaving `g` (spec 6.1): cancels its remaining tasks and waits until they have all ended, then
+ * closes it. Not cancellable. With no tasks left it only closes the group. */
+static void group_drain(ScopeO *g, const char *what, int32_t fid) {
+    lock(&g->lock);
+    if (!g->closing) {
+        g->closing = 1;
+        cancel_children_locked(g);
     }
+    while (g->pending > 0) scope_park(g, what, fid);
     g->open = 0;
     unlock(&g->lock);
 }
-/* Undoes a scope whose body unwinds (a C cleanup, armed while the body runs). In C4 Task 2 the
- * children are waited for, not cancelled. */
+/* Undoes a scope whose body unwinds (a C cleanup, armed while the body runs): its tasks are
+ * cancelled and waited for (interpreter: drain). */
 typedef struct { W s; int32_t fid; int armed; } ScopeGuard;
 static void scope_unwind(ScopeGuard *sg) {
     if (!sg->armed) return;
-    scope_close(AS(ScopeO, sg->s), sg->fid);
+    group_drain(AS(ScopeO, sg->s), "the tasks of a scope it is leaving", sg->fid);
     rt_dec(sg->s);
 }
-/* `(scope f)`: runs `(f s)`, then waits for every task spawned into `s`. */
+/* `(scope f)`: runs `(f s)`, then waits for every task spawned into `s`. That wait is cancellable
+ * (interpreter: group_wait): a cancelled owner cancels the remaining tasks, waits for them, and
+ * then unwinds, even when they had all ended (close_group). */
 W rt_p_scope(int32_t fid, W f) {
     yield_point(fid);
     W s = new_shared(fid, T_SCOPE, sizeof(ScopeO));
-    AS(ScopeO, s)->open = 1;
+    ScopeO *g = AS(ScopeO, s);
+    g->open = 1;
+    g->owner = cur_task();
     rt_inc(f);
     rt_inc(s);
     ScopeGuard sg __attribute__((cleanup(scope_unwind))) = { s, fid, 1 };
     W v = alang_apply(f, s); /* consumes f and one reference to s */
     sg.armed = 0;
-    scope_close(AS(ScopeO, s), fid);
+    Task *me = cur_task();
+    lock(&g->lock);
+    while (g->pending > 0 && !cancel_pending(me)) {
+        scope_park(g, "the tasks it started", fid);
+        me = cur_task();
+    }
+    unlock(&g->lock);
+    group_drain(g, "the tasks it started", fid);
     rt_dec(s);
+    if (cancel_pending(me)) {
+        rt_dec(v);
+        raise_cancel(me);
+    }
     return v;
 }
 
@@ -1273,24 +1411,53 @@ W rt_p_spawn(int32_t fid, W s, W f) {
     t->site = fid;
     atomic_fetch_add(&tasks_alive, 1);
     live_list_add(t);
-    wake(t);
+    AS(TaskO, h)->task = t; /* TS_RUNNING (zeroed) */
+    lock(&g->lock); /* still open: `pending` counts this task */
+    t->gnext = g->kids;
+    if (g->kids) g->kids->gprev = t;
+    g->kids = t;
+    if (g->cancelled) atomic_store(&t->cancel, 1); /* R16: it starts cancelled */
+    unlock(&g->lock);
+    push_runnable(t);
     return h;
 }
 
+/* `(await t)`: t's value, or its fault (a copy), or task.cancelled. Cancellable: after every wake,
+ * a cancellation is checked before the task's state, as in the interpreter. */
 W rt_p_await(int32_t fid, W h) {
     yield_point(fid);
     if (!IS_PTR(h) || HDR(h)->tag != T_TASK) INTERNAL(fid, "expected a Task");
     TaskO *o = AS(TaskO, h);
+    Task *me = cur_task();
     lock(&o->lock);
-    while (!o->done) {
-        wq_push(&o->waiters, cur_task());
+    for (;;) {
+        if (cancel_pending(me)) {
+            unlock(&o->lock);
+            raise_cancel(me);
+        }
+        if (o->state != TS_RUNNING) break;
+        wq_push(&o->waiters, me);
         park(&o->lock, "await", fid);
+        me = cur_task();
         lock(&o->lock);
+        wq_remove(&o->waiters, me);
     }
-    W v = o->result;
-    unlock(&o->lock);
-    rt_inc(v);
-    return v;
+    switch (o->state) {
+    case TS_VALUE: {
+        W v = o->result;
+        unlock(&o->lock);
+        rt_inc(v);
+        return v;
+    }
+    case TS_CANCELLED:
+        unlock(&o->lock);
+        rt_fault(fid, "task.cancelled", "awaited a task that was cancelled");
+    default: {
+        Fault *f = fault_copy(o->fault);
+        unlock(&o->lock);
+        raise_fault(me, f);
+    }
+    }
 }
 
 W rt_p_yield(int32_t fid, W u) {
@@ -1317,8 +1484,9 @@ static void run_spawned(Task *t) {
     mark_shared(v);
     t->result = v;
 }
-/* A spawned task has ended, normally or unwound: publishes its result to its handle, wakes its
- * awaiters and, if it was the last, its scope's owner. Until C4 Task 4, a fault ends the run. */
+/* A spawned task has ended, normally or unwound: publishes its outcome to its handle, wakes its
+ * awaiters and, if it was the last, its scope's waiting owner. Until C4 Task 4, a fault ends the
+ * run. */
 static void task_finish(Task *t) {
     if (t->unw == UNW_FAULT) {
         fault_head(t->fault->code);
@@ -1326,27 +1494,45 @@ static void task_finish(Task *t) {
     }
     TaskO *o = AS(TaskO, t->handle);
     lock(&o->lock);
-    o->result = t->result;
+    switch (t->unw) {
+    case UNW_NONE:
+        o->result = t->result;
+        o->state = TS_VALUE;
+        break;
+    case UNW_CANCEL: o->state = TS_CANCELLED; break;
+    default:
+        o->fault = t->fault;
+        o->state = TS_FAULTED;
+    }
     t->result = 0;
-    o->done = 1;
-    for (Task *x; (x = wq_pop(&o->waiters));) wake(x);
+    t->fault = NULL;
+    o->task = NULL; /* from here on, cancel leaves `t` alone */
+    wake_all(&o->waiters);
     unlock(&o->lock);
     ScopeO *g = AS(ScopeO, t->scope);
     lock(&g->lock);
-    if (--g->pending == 0 && g->owner) {
-        wake(g->owner);
-        g->owner = NULL;
-    }
+    if (t->gprev) t->gprev->gnext = t->gnext; else g->kids = t->gnext;
+    if (t->gnext) t->gnext->gprev = t->gprev;
+    t->gnext = t->gprev = NULL;
+    /* The owner can't leave its scope before pending is 0 and it holds g->lock: alive (B6). */
+    if (--g->pending == 0 && g->waiting) wake(g->owner);
     unlock(&g->lock);
     rt_dec(t->handle);
     rt_dec(t->scope);
 }
 
-/* ---- channels ------------------------------------------------------------------------- */
-static void wake_all(WaitQ *q) {
-    for (Task *t; (t = wq_pop(q));) wake(t);
+/* `(cancel t)`: idempotent; nothing happens to a finished task (spec 6.1). The handle's lock
+ * keeps the task alive while it runs (plan B6): it publishes its end under that lock. */
+W rt_p_cancel(int32_t fid, W h) {
+    if (!IS_PTR(h) || HDR(h)->tag != T_TASK) INTERNAL(fid, "expected a Task");
+    TaskO *o = AS(TaskO, h);
+    lock(&o->lock);
+    if (o->state == TS_RUNNING) request_cancel(o->task);
+    unlock(&o->lock);
+    return UNIT;
 }
 
+/* ---- channels ------------------------------------------------------------------------- */
 static ChanO *want_chan(int32_t fid, W c) {
     if (!IS_PTR(c) || HDR(c)->tag != T_CHAN) INTERNAL(fid, "expected a Chan");
     return AS(ChanO, c);
@@ -1374,22 +1560,30 @@ W rt_p_chan(int32_t fid, W n) {
 }
 
 /* `(send c v)`: waits while the buffer holds cap + (registered receivers) values (R7). As in the
- * interpreter, sendability is checked before the channel is closed. Takes ownership of neither. */
+ * interpreter, sendability is checked before the channel is closed. Takes ownership of neither.
+ * Cancellable: after every wake, a cancellation is checked first. */
 W rt_p_send(int32_t fid, W c, W v) {
     yield_point(fid);
     not_sendable(fid, v, "the value sent on a channel");
     ChanO *ch = want_chan(fid, c);
     mark_shared(v);
+    Task *me = cur_task();
     lock(&ch->lock);
     for (;;) {
+        if (cancel_pending(me)) {
+            unlock(&ch->lock);
+            raise_cancel(me);
+        }
         if (ch->closed) {
             unlock(&ch->lock);
             rt_fault(fid, "chan.closed", "send on a closed channel");
         }
         if (ch->len < ch->cap + ch->receivers) break;
-        wq_push(&ch->senders, cur_task());
+        wq_push(&ch->senders, me);
         park(&ch->lock, "send", fid);
+        me = cur_task();
         lock(&ch->lock);
+        wq_remove(&ch->senders, me);
     }
     if (ch->len == ch->bcap) chan_grow(fid, ch);
     ch->buf[(ch->head + ch->len++) % ch->bcap] = v;
@@ -1400,17 +1594,27 @@ W rt_p_send(int32_t fid, W c, W v) {
 }
 
 /* `(recv c)`: `(Some v)`, or `(None)` once the channel is closed and drained. A waiting receiver
- * counts toward the buffer's room (R7) from when it registers until it retries. */
+ * counts toward the buffer's room (R7) from when it registers until it retries, or until it is
+ * cancelled (leave_channel). Cancellable: after every wake, a cancellation is checked first. */
 W rt_p_recv(int32_t fid, W c) {
     yield_point(fid);
     ChanO *ch = want_chan(fid, c);
-    int registered = 0;
+    Task *me = cur_task();
     lock(&ch->lock);
     for (;;) {
-        int was_waiting = registered;
-        if (registered) {
+        /* `receiving` changes only under the channel's lock, which we hold. */
+        int was_waiting = me->receiving != 0;
+        if (was_waiting) {
             ch->receivers--;
-            registered = 0;
+            set_receiving(me, 0);
+        }
+        if (cancel_pending(me)) {
+            if (was_waiting) { /* the room shrank: as leave_channel */
+                wake_all(&ch->senders);
+                wake_all(&ch->recvs);
+            }
+            unlock(&ch->lock);
+            raise_cancel(me);
         }
         if (ch->len > 0) {
             W v = ch->buf[ch->head];
@@ -1425,14 +1629,38 @@ W rt_p_recv(int32_t fid, W c) {
             return mk_ctor0(P_NONE);
         }
         ch->receivers++;
-        registered = 1;
+        set_receiving(me, c);
         /* A sender blocked on a full rendezvous may proceed now. Only a new receiver can change
          * that: waking on a retry would let two receivers wake each other forever. */
         if (!was_waiting) wake_all(&ch->senders);
-        wq_push(&ch->recvs, cur_task());
+        wq_push(&ch->recvs, me);
         park(&ch->lock, "recv", fid);
+        me = cur_task();
         lock(&ch->lock);
+        wq_remove(&ch->recvs, me);
     }
+}
+
+/* A cancelled receiver leaves its channel at once (interpreter: leave_channel), so a later send
+ * doesn't count on it. `t` is kept alive by the caller (plan B6). While `t` is registered it is
+ * inside rt_p_recv and holds a reference to the channel, so under `rlock` the channel can be
+ * pinned; `receiving` is then re-checked under the channel's lock. */
+static void leave_channel(Task *t) {
+    lock(&t->rlock);
+    W c = t->receiving;
+    if (c) rt_inc(c); /* 0 is not a word */
+    unlock(&t->rlock);
+    if (!c) return;
+    ChanO *ch = AS(ChanO, c);
+    lock(&ch->lock);
+    if (t->receiving == c) {
+        ch->receivers--;
+        set_receiving(t, 0);
+        wake_all(&ch->senders);
+        wake_all(&ch->recvs);
+    }
+    unlock(&ch->lock);
+    rt_dec(c);
 }
 
 /* `(close c)`. */
@@ -1488,11 +1716,19 @@ static void mutex_unwind(MutexGuard *mg) {
 W rt_p_with_mutex(int32_t fid, W m, W f) {
     yield_point(fid);
     MutexO *o = want_mutex(fid, m);
+    Task *me = cur_task();
     lock(&o->lock);
-    while (o->held) {
-        wq_push(&o->waiters, cur_task());
+    for (;;) { /* cancellable: after every wake, a cancellation is checked first */
+        if (cancel_pending(me)) {
+            unlock(&o->lock);
+            raise_cancel(me);
+        }
+        if (!o->held) break;
+        wq_push(&o->waiters, me);
         park(&o->lock, "with-mutex", fid);
+        me = cur_task();
         lock(&o->lock);
+        wq_remove(&o->waiters, me);
     }
     /* From here until the guard is armed, nothing may raise: the mutex would stay held. */
     o->held = 1;
@@ -1568,7 +1804,7 @@ W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const 
             int64_t done = mut ? CAF_DONE_MAIN : CAF_DONE;
             lock(&ci->lock);
             atomic_store_explicit(state, done, memory_order_release);
-            for (Task *w; (w = wq_pop(&ci->waiters));) wake(w);
+            wake_all(&ci->waiters);
             unlock(&ci->lock);
             return caf_value(fid, done, val, name);
         }
@@ -1583,15 +1819,18 @@ W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const 
         if (self) rt_fault(fid, "eval.cyclic_init", "`%s` needs its own value while computing it", name);
         if (cyclic)
             rt_fault(fid, "global.cyclic_init", "`%s` is needed by a task started while computing it", name);
-        /* Waiting for another task's initializer is a yield point. */
+        /* Waiting for another task's initializer is a yield point (the lock rule, then
+         * cancellation); after a wake the state is re-read first, as in the interpreter. */
         yield_point(fid);
         lock(&ci->lock);
         if (atomic_load_explicit(state, memory_order_acquire) == s) {
-            wq_push(&ci->waiters, cur_task());
+            wq_push(&ci->waiters, me);
             park(&ci->lock, "a global's value", fid);
-        } else {
-            unlock(&ci->lock);
+            me = cur_task();
+            lock(&ci->lock); /* init records are never freed */
+            wq_remove(&ci->waiters, me);
         }
+        unlock(&ci->lock);
     }
 }
 
@@ -1850,7 +2089,8 @@ typedef struct Req {
     char *buf; size_t len;                     /* READ_FILE, READ_LINE (buf NULL: end of input) */
     char **names; size_t n;                    /* LIST_DIR */
     struct stat st;                            /* STAT */
-    Lock lock;                                 /* held by the task until it has switched out */
+    Lock lock;                                 /* guards `done`; the task re-takes it after a wake */
+    int done;                                  /* performed: the task may go on */
     Task *t;
     struct Req *next;
 } Req;
@@ -1984,10 +2224,10 @@ static void *pool_main(void *arg) {
         if (!pool_head) pool_tail = NULL;
         pthread_mutex_unlock(&pool_mx);
         req_perform(r);
-        Task *t = r->t;
-        lock(&r->lock); /* the task has switched out once this succeeds (A15) */
-        unlock(&r->lock);
-        inject(t); /* `r` may be gone from here on: it lives on the task's stack */
+        lock(&r->lock); /* the task has switched out, or is spinning to re-check (A15) */
+        r->done = 1;
+        wake(r->t); /* under r->lock, which the task takes before it leaves (B6) */
+        unlock(&r->lock); /* `r` may be gone from here on: it lives on the task's stack */
         pending_done(); /* after the wake is visible (A11) */
     }
     return NULL;
@@ -2006,8 +2246,9 @@ static void pool_start(void) {
         pthread_detach(th);
     }
 }
-/* Runs `r` on the pool and parks until it is done. `r` lives on the task's stack. A request is
- * finished exactly once and nothing else wakes its task in C3, so there is no re-check loop. */
+/* Runs `r` on the pool and parks until it is done. `r` lives on the task's stack, so the wait is
+ * not cancellable (plan B7): the request runs to completion. Then, if a cancellation is pending,
+ * what the request allocated is freed and the task unwinds (spec 6.1: its result is discarded). */
 static void pool_run(Req *r, const char *what, int32_t fid) {
     pthread_once(&pool_once, pool_start);
     r->t = cur_task();
@@ -2019,7 +2260,18 @@ static void pool_run(Req *r, const char *what, int32_t fid) {
     pool_tail = r;
     pthread_cond_signal(&pool_cv);
     pthread_mutex_unlock(&pool_mx);
-    park(&r->lock, what, fid);
+    while (!r->done) { /* a wake before `done` is spurious (a cancellation) */
+        park(&r->lock, what, fid);
+        lock(&r->lock);
+    }
+    unlock(&r->lock);
+    Task *me = cur_task();
+    if (cancel_pending(me)) {
+        free(r->buf);
+        for (size_t i = 0; i < r->n; i++) free(r->names[i]);
+        free(r->names);
+        raise_cancel(me);
+    }
 }
 
 W rt_p_read_line(int32_t fid, W u) {
@@ -2220,7 +2472,33 @@ static struct timespec abs_deadline(int64_t at) {
     return ts;
 }
 static int timer_less(Timer a, Timer b) { return a.at < b.at || (a.at == b.at && a.seq < b.seq); }
-static void theap_push(Timer x) { /* a binary min-heap, under tlock */
+/* The heap is a binary min-heap under tlock. Each armed task knows its slot (Task.tpos), so a
+ * timer is removed in O(log n); a task has at most one armed timer. */
+static void theap_set(size_t i, Timer x) {
+    theap[i] = x;
+    x.t->tpos = i + 1;
+}
+static void theap_up(size_t i, Timer x) {
+    while (i > 0) {
+        size_t p = (i - 1) / 2;
+        if (!timer_less(x, theap[p])) break;
+        theap_set(i, theap[p]);
+        i = p;
+    }
+    theap_set(i, x);
+}
+static void theap_down(size_t i, Timer x) {
+    for (;;) {
+        size_t c = 2 * i + 1;
+        if (c >= tn) break;
+        if (c + 1 < tn && timer_less(theap[c + 1], theap[c])) c++;
+        if (!timer_less(theap[c], x)) break;
+        theap_set(i, theap[c]);
+        i = c;
+    }
+    theap_set(i, x);
+}
+static void theap_push(Timer x) {
     if (tn == tcap) {
         tcap = tcap ? tcap * 2 : 16;
         theap = realloc(theap, tcap * sizeof(Timer));
@@ -2229,29 +2507,20 @@ static void theap_push(Timer x) { /* a binary min-heap, under tlock */
             _exit(101);
         }
     }
-    size_t i = tn++;
-    while (i > 0) {
-        size_t p = (i - 1) / 2;
-        if (!timer_less(x, theap[p])) break;
-        theap[i] = theap[p];
-        i = p;
-    }
-    theap[i] = x;
+    theap_up(tn++, x);
 }
-static Timer theap_pop(void) {
-    Timer top = theap[0], x = theap[--tn];
-    size_t i = 0;
-    for (;;) {
-        size_t c = 2 * i + 1;
-        if (c >= tn) break;
-        if (c + 1 < tn && timer_less(theap[c + 1], theap[c])) c++;
-        if (!timer_less(theap[c], x)) break;
-        theap[i] = theap[c];
-        i = c;
+/* Removes the timer in slot `i` and returns it; its task is then unarmed. */
+static Timer theap_remove(size_t i) {
+    Timer top = theap[i], x = theap[--tn];
+    top.t->tpos = 0;
+    if (i < tn) {
+        if (i > 0 && timer_less(x, theap[(i - 1) / 2])) theap_up(i, x);
+        else theap_down(i, x);
     }
-    if (tn > 0) theap[i] = x;
     return top;
 }
+/* Fires due timers. Each is popped and its task woken under tlock, which the task takes before it
+ * leaves its wait (plan B6). The lock order is tlock, then sched_mx. */
 static void *timer_main(void *arg) {
     (void)arg;
     thr_register();
@@ -2259,11 +2528,9 @@ static void *timer_main(void *arg) {
         lock(&tlock);
         int64_t now = mono_ms(), next = -1;
         while (tn > 0 && theap[0].at <= now) {
-            Timer x = theap_pop();
-            unlock(&tlock);
-            inject(x.t);
+            Timer x = theap_remove(0);
+            wake(x.t);
             pending_done(); /* after the wake is visible (A11) */
-            lock(&tlock);
         }
         if (tn > 0) next = theap[0].at;
         unlock(&tlock);
@@ -2296,6 +2563,25 @@ static void timer_start(void) {
     }
     pthread_detach(th);
 }
+/* Arms a timer waking `t` at `at` (monotonic ms). Under tlock; `t` has no armed timer. */
+static void arm_locked(Task *t, int64_t at) {
+    pthread_once(&tonce, timer_start);
+    atomic_fetch_add(&pending, 1);
+    theap_push((Timer){ at, tseq++, t });
+    pthread_mutex_lock(&tmx);
+    tkick = 1;
+    pthread_cond_signal(&tcv);
+    pthread_mutex_unlock(&tmx);
+}
+/* Removes `t`'s armed timer. Under tlock; 0 if it has none (it fired). */
+static int disarm_locked(Task *t) {
+    if (!t->tpos) return 0;
+    theap_remove(t->tpos - 1);
+    pending_done();
+    return 1;
+}
+/* `(sleep ms)`. Cancellable: after every wake, a cancellation is checked before the deadline, as
+ * in the interpreter; a spurious wake re-arms the same deadline. */
 W rt_p_sleep(int32_t fid, W ms) {
     yield_point(fid);
     int64_t n = want_int(fid, ms);
@@ -2306,21 +2592,25 @@ W rt_p_sleep(int32_t fid, W ms) {
         yield_now();
         return UNIT;
     }
-    pthread_once(&tonce, timer_start);
     /* Rounded up: the truncated clock the timer thread reads must not fire a whole ms early. */
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     int64_t at = (int64_t)now.tv_sec * 1000 + (now.tv_nsec + 999999) / 1000000 + n;
-    atomic_fetch_add(&pending, 1);
     lock(&tlock);
-    theap_push((Timer){ at, tseq++, cur_task() });
-    pthread_mutex_lock(&tmx);
-    tkick = 1;
-    pthread_cond_signal(&tcv);
-    pthread_mutex_unlock(&tmx);
-    /* A timer wakes its task exactly once and nothing else wakes a sleeper in C3, so there is no
-     * re-check loop. C4's cancellation must add one. */
-    park(&tlock, "sleep", fid);
+    arm_locked(cur_task(), at);
+    for (;;) {
+        park(&tlock, "sleep", fid);
+        Task *me = cur_task();
+        lock(&tlock);
+        int fired = !disarm_locked(me);
+        if (cancel_pending(me)) {
+            unlock(&tlock);
+            raise_cancel(me);
+        }
+        if (fired) break;
+        arm_locked(me, at);
+    }
+    unlock(&tlock);
     return UNIT;
 }
 W rt_p_now_ms(int32_t fid, W u) {

@@ -120,3 +120,57 @@ fn leaks_after_a_root_fault_are_reported() {
         );
     }
 }
+
+/// The interpreter's `cancel` tests (C2 Task 10), natively.
+#[test]
+fn cancel() {
+    if !have_clang() {
+        return;
+    }
+    faults_alike(
+        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 10000))) 5)))) (u (cancel t))) (await t)))))) unit)))",
+        "task.cancelled",
+    );
+    // A task that never reaches a yield point completes anyway (R16).
+    agrees(
+        "(def main (fn () (println (show (scope (fn (s) (let ((t (spawn s (fn () 5))) (u (cancel t))) (await t))))))))",
+    );
+    // Cancelling a finished task does nothing.
+    agrees(
+        "(def main (fn () (println (show (scope (fn (s) (let ((t (spawn s (fn () 5))) (a (await t)) (u (cancel t))) (+ a (await t)))))))))",
+    );
+}
+
+/// A cancelled task leaves whatever it waits on, and leaks nothing.
+#[test]
+fn cancelled_waiters_leave_their_queues() {
+    if !have_clang() {
+        return;
+    }
+    // Once the receiver is gone, a rendezvous send has nobody to hand to: deadlock.
+    faults_alike(
+        "(def main (fn () (let ((c (chan 0)) (u (scope (fn (s) (let ((t (spawn s (fn () (recv c)))) (y (sleep 20)) (v (cancel t))) unit)))) (w (send c 1))) unit)))",
+        "deadlock",
+    );
+    // The receiver leaves as it is cancelled, not when it next runs: the canceller's own send
+    // right after can't count on it.
+    faults_alike(
+        "(def main (fn () (let ((c (chan 0)) (u (scope (fn (s) (let ((t (spawn s (fn () (recv c)))) (y (sleep 20)) (v (cancel t))) (send c 1)))))) unit)))",
+        "deadlock",
+    );
+    for wait in [
+        "(sleep 100000)",
+        "(recv c)",
+        "(send c (Cons \"x\" (Nil)))",
+        "(with-mutex m (fn (v) (Pair v unit)))",
+        "(await (spawn s2 (fn () (recv c))))",
+    ] {
+        // A mutex holder can't park (the lock rule), so the with-mutex case never blocks; it
+        // checks that a task cancelled around it still ends cleanly.
+        agrees(&format!(
+            "{LIST}(def main (fn () (let ((c (the (Chan (List String)) (chan 0))) (m (mutex 0)) \
+               (n (scope (fn (s) (let ((t (spawn s (fn () (scope (fn (s2) (let ((r {wait})) 1)))))) \
+                 (y (sleep 20)) (v (cancel t))) 7))))) (println (show n)))))"
+        ));
+    }
+}

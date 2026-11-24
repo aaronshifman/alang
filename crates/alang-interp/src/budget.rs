@@ -62,6 +62,11 @@ pub struct Fault {
     pub fun: String,
     /// The definition to blame by name: `expr` when no definition is running.
     pub def: String,
+    /// The definition that spawned the faulting task, when it was not the entry.
+    pub task: Option<String>,
+    /// The fault reached the entry by unwinding every task, so the heap holds only what the
+    /// globals keep (nothing, once they are released). `eval` checks leaks then, too.
+    pub unwound: bool,
 }
 
 impl Fault {
@@ -72,11 +77,27 @@ impl Fault {
             origin: None,
             fun: String::new(),
             def: String::new(),
+            task: None,
+            unwound: false,
         }
     }
 
     pub fn internal(message: impl Into<String>) -> Fault {
         Fault::new("internal", message)
+    }
+
+    /// Whether the fault ends the whole run at once instead of unwinding its task (C2 plan, R8).
+    /// `exit` is not a fault here: it ends the run as `Outcome::Exited`.
+    pub fn ends_run(&self) -> bool {
+        matches!(
+            self.code,
+            "internal"
+                | "eval.budget_exceeded"
+                | "eval.timeout"
+                | "eval.out_of_memory"
+                | "eval.too_many_tasks"
+                | "deadlock"
+        )
     }
 }
 

@@ -92,7 +92,23 @@ pub fn eval_with(
             EvalOutcome::Value(s)
         }
         Ok(Outcome::Exited(n)) => EvalOutcome::Exited(n),
-        Err(f) => return Err(vec![fault_diagnostic(&f, &io.stdout)]),
+        Err(f) => {
+            if config.check_leaks && f.unwound && heap.live() != 0 {
+                return Err(vec![
+                    Diagnostic::new(
+                        "internal",
+                        format!(
+                            "{} objects are still alive after a fault unwound",
+                            heap.live()
+                        ),
+                    )
+                    .hint(
+                        "a reference-counting bug in unwinding, or a cycle through a Ref or Array",
+                    ),
+                ]);
+            }
+            return Err(vec![fault_diagnostic(&f, &io.stdout)]);
+        }
     };
     Ok(Evaluated {
         outcome,
@@ -110,6 +126,10 @@ pub(crate) fn fault_diagnostic(f: &Fault, stdout: &str) -> Diagnostic {
     let message = match f.origin {
         Some((h, _)) => format!("{} (in `{def}`, #{})", f.message, h.short()),
         None => f.message.clone(),
+    };
+    let message = match &f.task {
+        Some(site) => format!("{message} (in a task spawned in `{site}`)"),
+        None => message,
     };
     let d = Diagnostic::new(f.code, message).at_path(&AstPath::root(def));
     if stdout.is_empty() {

@@ -330,3 +330,114 @@ fn mutex_contents_must_be_sendable_at_run_time() {
     );
     assert_eq!(d.code, "task.not_sendable");
 }
+
+#[test]
+fn a_child_fault_fails_its_scope_and_leaks_nothing() {
+    let d = fault(
+        "",
+        "(scope (fn (s) (let ((t (spawn s (fn () (panic \"boom\"))))) 1)))",
+    );
+    assert_eq!(d.code, "eval.panic");
+    assert_eq!(d.message, "boom (in a task spawned in `expr`)");
+}
+
+#[test]
+fn a_child_fault_cancels_its_siblings_and_the_scope_body() {
+    let d = fault(
+        "",
+        "(scope (fn (s) (let ((a (spawn s (fn () (let ((u (sleep 1000))) (println \"late\"))))) \
+         (b (spawn s (fn () (panic \"boom\"))))) (let ((u (sleep 10))) (println \"after\")))))",
+    );
+    assert_eq!(d.code, "eval.panic");
+    let out = d.hint.unwrap_or_default();
+    assert!(!out.contains("late") && !out.contains("after"), "{out}");
+}
+
+#[test]
+fn faults_in_nested_scopes_propagate() {
+    let d = fault(
+        "",
+        "(scope (fn (s) (await (spawn s (fn () (scope (fn (t) (let ((x (spawn t (fn () (/ 1 0))))) \
+         (sleep 5)))))))))",
+    );
+    assert_eq!(d.code, "eval.div_by_zero");
+}
+
+#[test]
+fn more_faults_are_counted() {
+    let c = codebase("");
+    for seed in 0..20 {
+        let d = once(
+            &c,
+            "(scope (fn (s) (let ((a (spawn s (fn () (panic \"a\")))) (b (spawn s (fn () (panic \"b\"))))) unit)))",
+            &cfg(seed),
+        )
+        .unwrap_err();
+        assert_eq!(d.code, "eval.panic");
+        assert!(
+            d.message.contains("(and 1 more fault(s) in other tasks)"),
+            "{}",
+            d.message
+        );
+    }
+}
+
+#[test]
+fn cancel() {
+    let d = fault(
+        "",
+        "(scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 100))) 5)))) (u (cancel t))) (await t))))",
+    );
+    assert_eq!(d.code, "task.cancelled");
+    // A task that never reaches a yield point completes anyway.
+    assert_eq!(
+        value(
+            "",
+            "(scope (fn (s) (let ((t (spawn s (fn () 5))) (u (cancel t))) (await t))))"
+        ),
+        "5"
+    );
+    // Cancelling a finished task does nothing.
+    assert_eq!(
+        value(
+            "",
+            "(scope (fn (s) (let ((t (spawn s (fn () 5))) (a (await t)) (u (cancel t))) (+ a (await t)))))"
+        ),
+        "10"
+    );
+}
+
+#[test]
+fn a_cancelled_receiver_leaves_the_channel() {
+    // Once the receiver is gone, a rendezvous send has nobody to hand to: deadlock.
+    let d = fault(
+        "",
+        "(let ((c (chan 0)) (u (scope (fn (s) (let ((t (spawn s (fn () (recv c)))) (y (yield)) \
+         (v (cancel t))) unit))))) (send c 1))",
+    );
+    assert_eq!(d.code, "deadlock");
+}
+
+#[test]
+fn faults_that_unwind_release_everything() {
+    // Strings, a list and a closure live in the frames being unwound; the leak check after the
+    // fault must still find an empty heap.
+    let d = fault(
+        LIST,
+        "(let ((xs (Cons \"a\" (Cons \"b\" (Nil)))) (f (fn (x) (string-append x \"!\")))) \
+         (scope (fn (s) (let ((t (spawn s (fn () (let ((y (f \"c\"))) (panic y)))))) (Cons (f \"d\") xs)))))",
+    );
+    assert_eq!(d.code, "eval.panic");
+    let c = codebase("(def deep (fn (n) (+ 1 (deep n))))");
+    let shallow = Config {
+        max_depth: 1000,
+        ..cfg(0)
+    };
+    let d = once(
+        &c,
+        "(scope (fn (s) (await (spawn s (fn () (deep 1))))))",
+        &shallow,
+    )
+    .unwrap_err();
+    assert_eq!(d.code, "eval.stack_overflow");
+}

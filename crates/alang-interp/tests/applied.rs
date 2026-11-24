@@ -118,3 +118,26 @@ fn extra_group_not_mentioned_by_entry_is_inserted() {
     assert_eq!(w.decode(), Decoded::Int(0));
     assert_eq!(heap.live(), 0);
 }
+
+#[test]
+fn a_fault_in_an_applied_call_unwinds_and_releases_everything() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(def greeting (string-append \"hi\" \"!\"))\n(def shout (fn (x) (let ((g greeting) (s (string-append x g))) (panic s))))").unwrap();
+    let prog = program(&cb, "shout", &[]);
+    let config = Config {
+        check_leaks: true,
+        ..Config::default()
+    };
+    let (r, heap) = run_applied(
+        &prog,
+        &mut CapturedIo::default(),
+        &config,
+        &mut Budget::new(&config),
+        &|h: &mut Heap| Ok(vec![h.alloc(Obj::Str("hey".into()))]),
+    );
+    let f = r.unwrap_err();
+    assert_eq!((f.code, f.message.as_str()), ("eval.panic", "heyhi!"));
+    assert!(f.unwound);
+    // The frames and the globals were released.
+    assert_eq!(heap.live(), 0);
+}

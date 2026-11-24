@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::budget::Fault;
 use crate::machine::{Machine, Step};
-use crate::tasks::{Key, State, Task, TaskId, Wait};
+use crate::tasks::{GroupId, Key, State, Task, TaskId, Unwind, Wait};
 
 impl Machine<'_, '_, '_> {
     pub(crate) fn task(&self) -> &Task {
@@ -24,7 +24,29 @@ impl Machine<'_, '_, '_> {
                  recv, scope, timeout, race or with-mutex)",
             ));
         }
+        if self.task().cancel {
+            self.begin_unwind(Unwind::Cancel);
+            return Ok(Some(Step::Go));
+        }
         Ok(None)
+    }
+
+    /// Asks `t` to stop at its next yield point (spec §6.1), waking it if it waits.
+    pub(crate) fn request_cancel(&mut self, t: TaskId) {
+        let task = &mut self.tasks[t as usize];
+        if task.state == State::Done {
+            return;
+        }
+        task.cancel = true;
+        self.wake_task(t);
+    }
+
+    /// Cancels the tasks of group `g`, and any spawned into it later.
+    pub(crate) fn cancel_children(&mut self, g: GroupId) {
+        self.groups[g as usize].cancelled = true;
+        for c in self.groups[g as usize].children.clone() {
+            self.request_cancel(c);
+        }
     }
 
     /// Makes `t` runnable.
@@ -34,11 +56,11 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Parks the current task on `w`. A `Retry` rewinds the pc, so the waiting statement runs
-    /// again when the task wakes; a `Group` wait resumes through `resume`.
+    /// again when the task wakes; a group wait resumes through `resume`.
     pub(crate) fn park(&mut self, w: Wait) {
         match w {
             Wait::Retry(..) => self.frame().pc -= 1,
-            Wait::Group(_) => {}
+            Wait::Group(_) | Wait::Drain(_) => {}
         }
         let key = w.key();
         if key != Key::Timer {
@@ -57,7 +79,7 @@ impl Machine<'_, '_, '_> {
     /// Makes a parked task runnable. Wakes may be spurious: every wait re-checks its condition.
     pub(crate) fn wake_task(&mut self, t: TaskId) {
         if let State::Parked(w) = self.tasks[t as usize].state {
-            if matches!(w, Wait::Group(_)) {
+            if matches!(w, Wait::Group(_) | Wait::Drain(_)) {
                 self.tasks[t as usize].resume = Some(w);
             }
             self.ready(t);
@@ -78,6 +100,7 @@ impl Machine<'_, '_, '_> {
         match w {
             Wait::Retry(..) => Ok(Step::Go),
             Wait::Group(g) => self.group_wait(g),
+            Wait::Drain(g) => self.drain(g),
         }
     }
 

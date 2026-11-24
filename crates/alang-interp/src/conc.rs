@@ -7,7 +7,8 @@ use alang_lower::Var;
 use crate::budget::Fault;
 use crate::heap::{Chan, Obj};
 use crate::machine::{Machine, PrimResult, Ret, Step};
-use crate::tasks::{Group, GroupId, Key, State, Task, TaskId, Wait};
+use crate::tasks::{Finish, Group, GroupId, Key, State, Task, TaskId, Unwind, Wait};
+use crate::unwind::with_suppressed;
 use crate::value::{Decoded, Word};
 
 /// A value with a Ref or Array reachable from it was about to cross a task boundary.
@@ -21,10 +22,15 @@ pub(crate) fn not_sendable(what: &str) -> Fault {
 impl Machine<'_, '_, '_> {
     fn new_group(&mut self) -> GroupId {
         self.groups.push(Group {
+            owner: self.cur,
             children: Vec::new(),
             open: true,
             pending: None,
             dst: 0,
+            cancelled: false,
+            closing: false,
+            fault: None,
+            suppressed: 0,
         });
         (self.groups.len() - 1) as GroupId
     }
@@ -87,6 +93,7 @@ impl Machine<'_, '_, '_> {
         t.frames = vec![frame];
         t.handle = handle;
         t.group = Some(g);
+        t.cancel = self.groups[g as usize].cancelled;
         self.tasks.push(t);
         self.live += 1;
         self.groups[g as usize].children.push(id);
@@ -97,18 +104,25 @@ impl Machine<'_, '_, '_> {
     /// `(await t)`.
     pub(crate) fn await_task(&mut self, t: Word) -> Result<PrimResult, Fault> {
         let id = self.task_of(t)?;
-        if self.tasks[id as usize].state != State::Done {
-            return Ok(PrimResult::Park(Wait::Retry(Key::Task(id), "await")));
+        match &self.tasks[id as usize].outcome {
+            None => Ok(PrimResult::Park(Wait::Retry(Key::Task(id), "await"))),
+            Some(Finish::Cancelled) => Err(Fault::new(
+                "task.cancelled",
+                "awaited a task that was cancelled",
+            )),
+            Some(Finish::Faulted(f)) => Err(f.clone()),
+            Some(Finish::Value) => {
+                let Some(Obj::Task {
+                    result: Some(v), ..
+                }) = self.heap.get(t)
+                else {
+                    return Err(Fault::internal("a finished task has no value"));
+                };
+                let v = *v;
+                self.heap.inc(v)?;
+                Ok(PrimResult::Yield(v))
+            }
         }
-        let Some(Obj::Task {
-            result: Some(v), ..
-        }) = self.heap.get(t)
-        else {
-            return Err(Fault::internal("a task ended without a value"));
-        };
-        let v = *v;
-        self.heap.inc(v)?;
-        Ok(PrimResult::Yield(v))
     }
 
     /// The current task returned `v`: the value goes in its handle.
@@ -117,11 +131,12 @@ impl Machine<'_, '_, '_> {
         if let Some(Obj::Task { result, .. }) = self.heap.get_mut(handle) {
             *result = Some(v);
         }
-        self.end_task(self.cur)
+        self.end_task(self.cur, Finish::Value)
     }
 
-    /// Marks `t` done, drops the machine's reference to its handle, and wakes its waiters.
-    pub(crate) fn end_task(&mut self, t: TaskId) -> Result<(), Fault> {
+    /// Marks `t` done, drops the machine's reference to its handle, and wakes its waiters. A
+    /// fault fails its scope: the other tasks are cancelled, and so is the owner (C2 plan, R9).
+    pub(crate) fn end_task(&mut self, t: TaskId, fin: Finish) -> Result<(), Fault> {
         let task = &mut self.tasks[t as usize];
         task.state = State::Done;
         let (handle, group) = (task.handle, task.group);
@@ -129,8 +144,21 @@ impl Machine<'_, '_, '_> {
         self.heap.dec(handle)?;
         self.wake(Key::Task(t));
         if let Some(g) = group {
+            if let Finish::Faulted(f) = &fin {
+                let grp = &mut self.groups[g as usize];
+                if grp.fault.is_none() {
+                    grp.fault = Some(f.clone());
+                } else {
+                    grp.suppressed += 1;
+                }
+                let owner = grp.owner;
+                self.cancel_children(g);
+                // The owner unwinds to the scope, where the cancellation becomes this fault.
+                self.request_cancel(owner);
+            }
             self.wake(Key::Group(g));
         }
+        self.tasks[t as usize].outcome = Some(fin);
         Ok(())
     }
 
@@ -142,25 +170,51 @@ impl Machine<'_, '_, '_> {
     }
 
     /// The owner's wait at the end of group `g`, a yield point: the scope body's value is
-    /// delivered once every task in the scope has ended.
+    /// delivered once every task in the scope has ended. A fault in one of them, or a
+    /// cancellation of the owner, cancels the rest first.
     pub(crate) fn group_wait(&mut self, g: GroupId) -> Result<Step, Fault> {
+        let grp = &self.groups[g as usize];
+        let ready = self.task().cancel || grp.closing || grp.fault.is_some() || self.group_done(g);
+        if !ready {
+            return Ok(Step::Park(Wait::Group(g)));
+        }
+        if !self.groups[g as usize].closing {
+            self.groups[g as usize].closing = true;
+            self.cancel_children(g);
+        }
         if !self.group_done(g) {
             return Ok(Step::Park(Wait::Group(g)));
         }
+        self.close_group(g)
+    }
+
+    /// Every task of `g` has ended: deliver the body's value, or the first fault, or unwind if
+    /// the owner was cancelled.
+    fn close_group(&mut self, g: GroupId) -> Result<Step, Fault> {
+        let cancel = self.task().cancel;
         let grp = &mut self.groups[g as usize];
         grp.open = false;
-        let v = grp
-            .pending
-            .take()
-            .ok_or_else(|| Fault::internal("a scope ended without its body's value"))?;
-        let d = grp.dst;
-        self.set(d, v);
+        let pending = grp.pending.take();
+        let fault = grp.fault.take().map(|f| with_suppressed(f, grp.suppressed));
+        let dst = grp.dst;
+        if fault.is_some() || cancel {
+            if let Some(v) = pending {
+                self.heap.dec(v)?;
+            }
+            if let Some(f) = fault {
+                return Err(f);
+            }
+            self.begin_unwind(Unwind::Cancel);
+            return Ok(Step::Go);
+        }
+        let v = pending.ok_or_else(|| Fault::internal("a scope ended without its body's value"))?;
+        self.set(dst, v);
         Ok(Step::Yield)
     }
 }
 
 impl Machine<'_, '_, '_> {
-    fn chan_key(c: Word) -> Result<Key, Fault> {
+    pub(crate) fn chan_key(c: Word) -> Result<Key, Fault> {
         match c.decode() {
             Decoded::Ptr(i) => Ok(Key::Chan(i)),
             _ => Err(Fault::internal("expected a Chan")),
@@ -213,6 +267,7 @@ impl Machine<'_, '_, '_> {
     pub(crate) fn recv(&mut self, c: Word) -> Result<PrimResult, Fault> {
         let me = self.cur;
         let key = Self::chan_key(c)?;
+        self.task_mut().receiving = None;
         let ch = self.chan_mut(c)?;
         let was_waiting = ch.receivers.contains(&me);
         ch.receivers.retain(|t| *t != me);
@@ -231,6 +286,7 @@ impl Machine<'_, '_, '_> {
         if !was_waiting {
             self.wake(key);
         }
+        self.task_mut().receiving = Some(c);
         Ok(PrimResult::Park(Wait::Retry(key, "recv")))
     }
 

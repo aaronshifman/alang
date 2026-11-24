@@ -6,6 +6,7 @@ use std::time::Instant;
 use alang_lower::Var;
 use alang_syntax::INT_MAX;
 
+use crate::budget::Fault;
 use crate::machine::Frame;
 use crate::os;
 use crate::value::Word;
@@ -31,6 +32,8 @@ pub(crate) enum Wait {
     Retry(Key, &'static str),
     /// The owner of a group, waiting for it to finish (§3.3).
     Group(GroupId),
+    /// Unwinding out of a scope, waiting for its tasks to unwind (not cancellable).
+    Drain(GroupId),
 }
 
 impl Wait {
@@ -38,25 +41,51 @@ impl Wait {
         match self {
             Wait::Retry(_, what) => what,
             Wait::Group(_) => "the tasks it started",
+            Wait::Drain(_) => "the tasks of a scope it is leaving",
         }
     }
 
     pub fn key(self) -> Key {
         match self {
             Wait::Retry(k, _) => k,
-            Wait::Group(g) => Key::Group(g),
+            Wait::Group(g) | Wait::Drain(g) => Key::Group(g),
         }
     }
 }
 
+/// Why a task is unwinding.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Unwind {
+    Cancel,
+    Fault(Fault),
+}
+
+/// How a task ended. A value is in its handle (`Obj::Task.result`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Finish {
+    Value,
+    Cancelled,
+    Faulted(Fault),
+}
+
 /// The tasks a `scope` started, and the scope body's value while its owner waits for them.
 pub(crate) struct Group {
+    /// The task that opened the scope.
+    pub owner: TaskId,
     pub children: Vec<TaskId>,
     /// Tasks may be spawned into it, until it finishes.
     pub open: bool,
     pub pending: Option<Word>,
     /// Where the group's value goes in the owner's top frame.
     pub dst: Var,
+    /// Its remaining tasks were cancelled; new ones start cancelled (C2 plan, R16).
+    pub cancelled: bool,
+    /// The owner stopped waiting for readiness and waits for every task to end.
+    pub closing: bool,
+    /// The first fault of a task in it, by completion order.
+    pub fault: Option<Fault>,
+    /// How many later faults of its tasks were dropped in favour of `fault`.
+    pub suppressed: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -86,6 +115,14 @@ pub(crate) struct Task {
     pub group: Option<GroupId>,
     /// How many `with-mutex` callbacks are running in this task.
     pub lock_depth: u32,
+    /// Cancellation was requested; it is acted on at the next yield point.
+    pub cancel: bool,
+    /// Why the task is unwinding, while it is.
+    pub unwinding: Option<Unwind>,
+    /// How the task ended, once it has.
+    pub outcome: Option<Finish>,
+    /// The channel this task is registered on as a receiver.
+    pub receiving: Option<Word>,
 }
 
 impl Task {
@@ -100,6 +137,10 @@ impl Task {
             handle: Word::UNIT,
             group: None,
             lock_depth: 0,
+            cancel: false,
+            unwinding: None,
+            outcome: None,
+            receiving: None,
         }
     }
 }

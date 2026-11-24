@@ -18,7 +18,7 @@ use crate::conc::not_sendable;
 use crate::heap::{Heap, Obj};
 use crate::os::{self, IoErr};
 use crate::structural;
-use crate::tasks::{Clock, Group, GroupId, Key, Rng, Task, TaskId, Wait};
+use crate::tasks::{Clock, Finish, Group, GroupId, Key, Rng, Task, TaskId, Unwind, Wait};
 use crate::value::{Decoded, Word};
 
 /// Where a program's console IO goes. Files, environment and time are the same everywhere
@@ -256,6 +256,7 @@ pub fn run_applied(
         waiters: HashMap::new(),
         live: 0,
         max_tasks: config.max_tasks,
+        liveness: HashMap::new(),
     };
     let r = m.run(args);
     (r, m.heap)
@@ -306,6 +307,8 @@ pub(crate) enum Step {
     /// The current task finished; it was not the entry.
     TaskDone,
     Exit(i64),
+    /// The entry unwound with this fault.
+    Failed(Fault),
 }
 
 pub(crate) enum PrimResult {
@@ -343,6 +346,8 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     /// Tasks not done, counting the entry.
     pub(crate) live: usize,
     pub(crate) max_tasks: usize,
+    /// `alang_lower::liveness` of each function unwinding has met, for `owned_at`.
+    pub(crate) liveness: HashMap<FunId, Rc<Vec<BTreeSet<Var>>>>,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -402,10 +407,22 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Steps, switching tasks at yield points, until the root frame returns or the program
-    /// exits.
+    /// exits. A task-local fault unwinds its task (C2 plan, R8); one that unwinds the entry
+    /// ends the run, after the globals are released, with `unwound` set.
     fn drive(&mut self) -> Result<Outcome, Fault> {
         loop {
-            match self.step()? {
+            let step = match self.step() {
+                Ok(s) => s,
+                Err(f) => {
+                    let f = self.located(f);
+                    if f.ends_run() {
+                        return Err(f);
+                    }
+                    self.begin_unwind(Unwind::Fault(f));
+                    Step::Go
+                }
+            };
+            match step {
                 Step::Go => {}
                 Step::Yield => {
                     self.ready(self.cur);
@@ -420,6 +437,11 @@ impl<'p> Machine<'p, '_, '_> {
                 Step::Finished(w) => {
                     debug_assert_eq!(self.cur, 0, "only the entry task returns to the root");
                     return Ok(Outcome::Value(w));
+                }
+                Step::Failed(mut f) => {
+                    self.release_globals()?;
+                    f.unwound = true;
+                    return Err(f);
                 }
             }
             if self.heap.words() > self.max_heap_words {
@@ -457,13 +479,16 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// `f`, blamed on the current task's frames unless it already names a definition (a fault
-    /// re-raised from another task keeps its own).
+    /// re-raised from another task keeps its own, and its task).
     pub(crate) fn located(&self, mut f: Fault) -> Fault {
         if f.def.is_empty() {
             let (origin, fun, def) = self.blame(&self.frames);
             f.origin = origin;
             f.fun = fun;
             f.def = def;
+            if f.task.is_none() && self.cur != 0 {
+                f.task = Some(self.task().site.clone());
+            }
         }
         f
     }
@@ -484,8 +509,13 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
+    /// Pushes a frame running `fun` on `args`, which it consumes: if the stack is full, they
+    /// are released.
     pub(crate) fn push(&mut self, fun: FunId, args: &[Word], ret: Ret) -> Result<(), Fault> {
         if self.frames.len() >= self.max_depth {
+            for a in args {
+                self.heap.dec(*a)?;
+            }
             return Err(Fault::new(
                 "eval.stack_overflow",
                 format!("the call stack is deeper than {} frames", self.max_depth),
@@ -516,6 +546,9 @@ impl<'p> Machine<'p, '_, '_> {
         self.budget.charge()?;
         if let Some(w) = self.task_mut().resume.take() {
             return self.resume(w);
+        }
+        if self.task().unwinding.is_some() {
+            return self.unwind_step();
         }
         let prog: &'p Program = self.prog;
         let (fun, block, pc) = {
@@ -757,7 +790,9 @@ impl<'p> Machine<'p, '_, '_> {
                     let mut f = not_sendable("a task's result");
                     let (origin, fun, def) = self.blame(std::slice::from_ref(&fr));
                     (f.origin, f.fun, f.def) = (origin, fun, def);
-                    return Err(f);
+                    f.task = Some(self.task().site.clone());
+                    self.end_task(self.cur, Finish::Faulted(f))?;
+                    return Ok(Step::TaskDone);
                 }
                 self.finish_task(v)?;
                 Ok(Step::TaskDone)
@@ -1311,7 +1346,12 @@ impl<'p> Machine<'p, '_, '_> {
             Close => self.close(a[0])?,
             Mutex => self.mutex(a[0])?,
             Scope | WithMutex => unreachable!("dispatched in op"),
-            Cancel | Timeout | Race => {
+            Cancel => {
+                let id = self.task_of(a[0])?;
+                self.request_cancel(id);
+                Word::UNIT
+            }
+            Timeout | Race => {
                 return Err(Fault::internal(format!(
                     "`{}` is not implemented yet",
                     p.name()

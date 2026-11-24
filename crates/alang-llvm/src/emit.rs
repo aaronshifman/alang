@@ -334,20 +334,22 @@ impl Emitter {
         false
     }
 
-    /// `@global{i}(i32 %fid)` returns the global's value, computing it on first use; `%fid` is
-    /// the caller, blamed for `eval.cyclic_init`.
+    /// `@global{i}(i32 %fid)` returns the global's value, computing it once on first use (spec
+    /// §5.4). `@gs{i}` is 0 (not computed), 1 (done), 2 (done, holding a Ref or Array: main task
+    /// only, A7) or a pointer to the runtime's record of the initialization in progress. `%fid`
+    /// is the caller, blamed for `eval.cyclic_init`.
     fn global(&mut self, i: usize, g: &Global) {
         let init = g.init;
         let _ = writeln!(
             self.out,
-            "@g{i} = internal global i64 0\n@gs{i} = internal global i8 0\n\
+            "@g{i} = internal global i64 0\n@gs{i} = internal global i64 0\n\
              @gn{i} = private unnamed_addr constant [{n} x i8] c\"{name}\\00\"\n\
+             define internal i64 @ginit{i}() {{\n  %r = call tailcc i64 @f{init}()\n  ret i64 %r\n}}\n\
              define internal tailcc i64 @global{i}(i32 %fid) {{\n\
-             entry:\n  %s = load i8, ptr @gs{i}\n  switch i8 %s, label %init [ i8 2, label %done i8 1, label %cyc ]\n\
+             entry:\n  %s = load atomic i64, ptr @gs{i} acquire, align 8\n  %d = icmp eq i64 %s, 1\n\
+             \x20 br i1 %d, label %done, label %slow\n\
              done:\n  %v = load i64, ptr @g{i}\n  call void @rt_inc(i64 %v)\n  ret i64 %v\n\
-             cyc:\n  call void @rt_fault_cyclic(i32 %fid, ptr @gn{i})\n  unreachable\n\
-             init:\n  store i8 1, ptr @gs{i}\n  %r = call tailcc i64 @f{init}()\n  store i64 %r, ptr @g{i}\n\
-             \x20 store i8 2, ptr @gs{i}\n  call void @rt_inc(i64 %r)\n  ret i64 %r\n}}\n",
+             slow:\n  %r = call i64 @rt_global(i32 %fid, ptr @gs{i}, ptr @g{i}, ptr @ginit{i}, ptr @gn{i})\n  ret i64 %r\n}}\n",
             n = g.name.len() + 1,
             name = c_string(g.name.as_bytes()),
         );
@@ -480,5 +482,5 @@ declare ptr @rt_closure_fn(i32, i64)
 declare i64 @rt_ctor_tag(i32, i64)
 declare i64 @rt_payload(i64)
 declare void @rt_unreachable(i32) noreturn
-declare void @rt_fault_cyclic(i32, ptr) noreturn
+declare i64 @rt_global(i32, ptr, ptr, ptr, ptr)
 ";

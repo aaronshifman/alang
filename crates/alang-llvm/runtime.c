@@ -73,7 +73,7 @@ extern const int32_t alang_prelude_ctors[];
 extern const char *const alang_fun_defs[];
 extern const int64_t alang_fun_count;
 extern W *const alang_global_vals[];
-extern uint8_t *const alang_global_states[];
+extern _Atomic int64_t *const alang_global_states[];
 extern const int64_t alang_global_count;
 extern W alang_entry(void);
 extern W alang_apply(W c, W a); /* calls closure `c` on `a`, consuming both */
@@ -148,10 +148,6 @@ void rt_fault(int32_t fid, const char *code, const char *fmt, ...) {
 
 __attribute__((noreturn)) void rt_unreachable(int32_t fid) {
     INTERNAL(fid, "reached code the type checker proved unreachable");
-}
-
-__attribute__((noreturn)) void rt_fault_cyclic(int32_t fid, const char *name) {
-    rt_fault(fid, "eval.cyclic_init", "`%s` needs its own value while computing it", name);
 }
 
 /* ---- allocation and reference counting ------------------------------------------------ */
@@ -916,6 +912,44 @@ static void start_runtime(void) {
     pthread_attr_destroy(&at);
 }
 
+/* ---- CAFs ------------------------------------------------------------------------------- */
+static Task *cur_task(void) {
+    Worker *w = thr()->worker;
+    return w ? w->cur : NULL;
+}
+enum { CAF_UNINIT = 0, CAF_DONE = 1, CAF_DONE_MAIN = 2 };
+typedef struct { Task *owner; uint64_t first; Lock lock; WaitQ waiters; } CafInit;
+/* The slow path of a global's accessor: computes it, or (Task 13) waits for the task computing it.
+ * Returns an owned reference. Init records are never freed: a waiter may still be reading one. */
+W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const char *name) {
+    for (;;) {
+        int64_t s = atomic_load_explicit(state, memory_order_acquire);
+        if (s == CAF_DONE || s == CAF_DONE_MAIN) { W v = *val; rt_inc(v); return v; }
+        if (s == CAF_UNINIT) {
+            CafInit *ci = calloc(1, sizeof *ci);
+            if (!ci) OOM(fid);
+            ci->owner = cur_task();
+            int64_t expect = CAF_UNINIT;
+            if (!atomic_compare_exchange_strong(state, &expect, (int64_t)(intptr_t)ci)) { free(ci); continue; }
+            W v = init();
+            int mut = IS_PTR(v) && HDR(v)->mut;
+            if (!mut) mark_shared(v);
+            *val = v;
+            lock(&ci->lock);
+            atomic_store_explicit(state, mut ? CAF_DONE_MAIN : CAF_DONE, memory_order_release);
+            for (Task *w; (w = wq_pop(&ci->waiters));) wake(w);
+            unlock(&ci->lock);
+            rt_inc(v);
+            return v;
+        }
+        CafInit *ci = (CafInit *)(intptr_t)s;
+        if (ci->owner == cur_task())
+            rt_fault(fid, "eval.cyclic_init", "`%s` needs its own value while computing it", name);
+        /* Task 13: another task is computing it. */
+        INTERNAL(fid, "a global is being computed by another task");
+    }
+}
+
 /* ---- process -------------------------------------------------------------------------- */
 static int g_argc;
 static struct timespec t0;
@@ -941,7 +975,10 @@ __attribute__((noreturn)) static void run_to_end(void) {
     const char *chk = getenv("ALANG_CHECK_LEAKS");
     if (chk && strcmp(chk, "1") == 0) {
         for (int64_t i = 0; i < alang_global_count; i++)
-            if (*alang_global_states[i] == 2) rt_dec(*alang_global_vals[i]);
+            {
+            int64_t st = atomic_load(alang_global_states[i]);
+            if (st == CAF_DONE || st == CAF_DONE_MAIN) rt_dec(*alang_global_vals[i]);
+        }
         if (live_total() != 0) {
             fprintf(stderr, "error[internal]: %lld objects leaked\n", (long long)live_total());
             exit(101);

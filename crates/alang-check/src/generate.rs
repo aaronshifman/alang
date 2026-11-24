@@ -128,6 +128,11 @@ impl<'a> Gen<'a> {
         self.sizes.usable(t)
     }
 
+    /// Whether `t` has a finite value that can be generated (and so enumerated).
+    pub fn finite(&self, t: &Ty) -> bool {
+        self.sizes.finite(t)
+    }
+
     fn data(&self, rng: &mut Rng, n: &str, args: &[Ty], size: u32) -> Result<Val, String> {
         let ty = self
             .resolve

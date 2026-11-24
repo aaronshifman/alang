@@ -3,6 +3,7 @@
 //! interpreter, shrinking failures, and caching results in the codebase.
 
 pub mod adequacy;
+pub mod enumerate;
 pub mod generate;
 mod harness;
 pub mod mutate;

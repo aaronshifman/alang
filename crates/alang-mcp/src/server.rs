@@ -56,8 +56,12 @@ Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->flo
   ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
   read-line : (-> Unit (Option String)); read-file : (-> String (Result String IoError));
   write-file append-file : (-> String String (Result Unit IoError)); list-dir : (-> String (Result (Array String) IoError));
-  file-info : (-> String (Result FileInfo IoError)); sleep : (-> Int Unit) (ms; counts toward the timeout); now-ms wall-ms : (-> Unit Int);
-  args : (-> Unit (Array String)); env-var : (-> String (Option String)); cwd : (-> Unit String). In eval, read-line returns (None), and eprint output comes back as `stderr`. Not yet runnable: concurrency types Task Scope Chan Mutex and builtins scope spawn await cancel timeout race yield chan send recv close mutex with-mutex.
+  file-info : (-> String (Result FileInfo IoError)); sleep : (-> Int Unit) (ms); now-ms wall-ms : (-> Unit Int);
+  args : (-> Unit (Array String)); env-var : (-> String (Option String)); cwd : (-> Unit String). In eval, read-line returns (None), and eprint output comes back as `stderr`.
+Concurrency (eval only; native builds refuse it with build.unsupported): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
+  task spawned into s has ended; spawn : (-> Scope (-> Unit a) (Task a)); await; cancel; yield; timeout : (-> Int (-> Unit a) (Option a));
+  race : (-> (-> Unit a) (-> Unit b) (Either a b)); chan n, send, recv ((None) once closed and empty), close; mutex v and
+  (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual: sleep doesn't wait.
 A program's entry point has type (-> Unit Unit):
   (def main (fn () (println "hello")))
 
@@ -340,6 +344,6 @@ mod tests {
 
     #[test]
     fn the_instructions_fit() {
-        assert!(INSTRUCTIONS.lines().count() <= 55);
+        assert!(INSTRUCTIONS.lines().count() <= 60);
     }
 }

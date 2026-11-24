@@ -7,6 +7,7 @@ mod emit;
 use std::path::{Path, PathBuf};
 
 use alang_interp::{Budget, CapturedIo, Config, Expansions, Phase, prepare};
+use alang_lower::{Op, Stmt};
 use alang_store::Codebase;
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
 use alang_types::{check_expr, type_text};
@@ -77,6 +78,28 @@ pub fn build_with(
         &mut splice_output,
         cache,
     )?;
+    let concurrent = prog
+        .funs
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.stmts)
+        .find_map(|s| match s {
+            Stmt::Let(_, Op::Prim { prim, .. }) if prim.is_concurrency() => Some(*prim),
+            _ => None,
+        });
+    if let Some(p) = concurrent {
+        return Err(vec![
+            Diagnostic::new(
+                "build.unsupported",
+                format!(
+                    "`{}` runs only in the interpreter for now: native binaries cannot use \
+                     concurrency yet",
+                    p.name()
+                ),
+            )
+            .at_path(&AstPath::root(main)),
+        ]);
+    }
     let ll = emit(&prog).map_err(|m| vec![Diagnostic::new("internal", m)])?;
     compile(&ll, out).map_err(|d| vec![d])?;
     Ok(Built {

@@ -97,6 +97,27 @@ impl Prim {
             .expect("every primitive is in PRIMS")
     }
 
+    /// Whether the primitive needs the concurrent runtime, which native builds lack until C3.
+    pub fn is_concurrency(self) -> bool {
+        use Prim::*;
+        matches!(
+            self,
+            Scope
+                | Spawn
+                | Await
+                | Cancel
+                | Timeout
+                | Race
+                | Yield
+                | Chan
+                | Send
+                | Recv
+                | Close
+                | Mutex
+                | WithMutex
+        )
+    }
+
     /// Whether the primitive is a yield point (spec 4.4): the scheduler may switch tasks there,
     /// a cancelled task unwinds there, and a task holding a mutex may not reach it.
     pub fn yields(self) -> bool {

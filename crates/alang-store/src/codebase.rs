@@ -911,7 +911,11 @@ impl Codebase {
         let valid = is_valid_symbol(new)
             && match kind {
                 Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
-                Kind::Data => is_ctor_name(new) && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new),
+                Kind::Data => {
+                    is_ctor_name(new)
+                        && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new)
+                        && !alang_types::PRELUDE.iter().any(|(n, _)| *n == new)
+                }
             };
         if new.contains('#') {
             return Err(one(hash_in_name(new, old)));
@@ -925,7 +929,7 @@ impl Codebase {
                 .at_path(&AstPath::root(old))
                 .hint(match kind {
                     Kind::Term => "definition names start with a lowercase letter or symbol and may not be built-ins",
-                    Kind::Data => "type names start with an uppercase letter and may not be built-in types",
+                    Kind::Data => "type names start with an uppercase letter and may not be built-in or prelude types",
                 }),
             ));
         }

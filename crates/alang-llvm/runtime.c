@@ -759,6 +759,7 @@ W rt_p_env_var(int32_t fid, W n) {
     if (!v || !valid_utf8((const unsigned char *)v, strlen(v))) return mk_ctor0(P_NONE);
     return mk_ctor1(fid, P_SOME, mk_str(fid, v, (int64_t)strlen(v)));
 }
+/* strerror is not thread-safe: it must become strerror_r when C2 adds threads (see io_err). */
 W rt_p_cwd(int32_t fid, W u) {
     (void)u;
     char *d = getcwd(NULL, 0);

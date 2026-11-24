@@ -28,8 +28,9 @@ pub trait Io {
     fn args(&self) -> Vec<String>;
 }
 
-/// IO for `eval`: output is captured (up to a limit), there are no arguments, and files are
-/// read from disk.
+/// IO for `eval`: output is captured (up to a limit), there are no arguments, and `read-line`
+/// reads from `stdin`. Files are read and written on disk, environment variables and the working
+/// directory are the process's, and `sleep` really sleeps (bounded by the timeout).
 #[derive(Debug)]
 pub struct CapturedIo {
     /// The output kept so far: at most `limit` bytes.
@@ -40,7 +41,8 @@ pub struct CapturedIo {
     pub stdin: std::collections::VecDeque<String>,
     limit: usize,
     /// The bytes printed past the limit and dropped.
-    dropped: usize,
+    out_dropped: usize,
+    /// The same for `stderr`.
     err_dropped: usize,
 }
 
@@ -77,7 +79,7 @@ impl CapturedIo {
             stderr: String::new(),
             stdin: std::collections::VecDeque::new(),
             limit,
-            dropped: 0,
+            out_dropped: 0,
             err_dropped: 0,
         }
     }
@@ -97,16 +99,16 @@ impl CapturedIo {
 
     /// The bytes dropped past the limit.
     pub fn dropped(&self) -> usize {
-        self.dropped
+        self.out_dropped
     }
 
     /// The output kept, followed by `\n…[output truncated: N more bytes]` if any was dropped.
     pub fn into_text(self) -> String {
         let mut s = self.stdout;
-        if self.dropped > 0 {
+        if self.out_dropped > 0 {
             s.push_str(&format!(
                 "\n…[output truncated: {} more bytes]",
-                self.dropped
+                self.out_dropped
             ));
         }
         s
@@ -115,7 +117,7 @@ impl CapturedIo {
 
 impl Io for CapturedIo {
     fn print(&mut self, s: &str) {
-        capture(&mut self.stdout, &mut self.dropped, self.limit, s);
+        capture(&mut self.stdout, &mut self.out_dropped, self.limit, s);
     }
 
     fn eprint(&mut self, s: &str) {
@@ -780,7 +782,11 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// A prelude constructor applied to owned `fields`.
     fn pctor(&mut self, c: PreludeCtor, fields: Vec<Word>) -> Word {
-        let tag = self.prog.prelude[c as usize];
+        let tag = *self
+            .prog
+            .prelude
+            .get(c as usize)
+            .expect("the program has no prelude table (a hand-built test program?)");
         if fields.is_empty() {
             Word::ctor(tag)
         } else {

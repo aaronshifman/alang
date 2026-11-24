@@ -180,3 +180,14 @@ fn the_prelude_hash_is_pinned() {
         "41a50f2fdad7ce2739cfd01481ab593eee5f862717204472b1d32b6845d03126"
     );
 }
+
+#[test]
+fn a_type_cannot_be_renamed_to_a_prelude_name() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(data Foo (Foo Int))").unwrap();
+    let builtin = c.rename(Kind::Data, "Foo", "Int").unwrap_err();
+    let ds = c.rename(Kind::Data, "Foo", "Option").unwrap_err();
+    assert_eq!(ds[0].code, builtin[0].code);
+    // The refused rename left the image working.
+    c.define("(def one (fn () (Some 1)))").unwrap();
+}

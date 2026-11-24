@@ -77,10 +77,43 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("wall-ms", "(-> Unit Int)"),
     ("exit", "(forall (a) (-> Int a))"),
     ("panic", "(forall (a) (-> String a))"),
+    // Concurrency (spec 3.3-3.4). Variables listed in SENDABLE must be sendable.
+    ("scope", "(forall (a) (-> (-> Scope a) a))"),
+    ("spawn", "(forall (a) (-> Scope (-> Unit a) (Task a)))"),
+    ("await", "(forall (a) (-> (Task a) a))"),
+    ("cancel", "(forall (a) (-> (Task a) Unit))"),
+    ("timeout", "(forall (a) (-> Int (-> Unit a) (Option a)))"),
+    (
+        "race",
+        "(forall (a b) (-> (-> Unit a) (-> Unit b) (Either a b)))",
+    ),
+    ("yield", "(-> Unit Unit)"),
+    ("chan", "(forall (a) (-> Int (Chan a)))"),
+    ("send", "(forall (a) (-> (Chan a) a Unit))"),
+    ("recv", "(forall (a) (-> (Chan a) (Option a)))"),
+    ("close", "(forall (a) (-> (Chan a) Unit))"),
+    ("mutex", "(forall (a) (-> a (Mutex a)))"),
+    (
+        "with-mutex",
+        "(forall (a b) (-> (Mutex a) (-> a (Pair a b)) b))",
+    ),
 ];
 
 /// Built-ins whose type variables carry the first-order constraint.
 pub const STRUCTURAL: &[&str] = &["eq", "compare", "hash", "show"];
+
+/// Built-ins whose type variables must be sendable (spec 4.1), by variable name.
+pub const SENDABLE: &[(&str, &[&str])] = &[
+    ("spawn", &["a"]),
+    ("timeout", &["a"]),
+    ("race", &["a", "b"]),
+    ("chan", &["a"]),
+    ("send", &["a"]),
+    ("recv", &["a"]),
+    ("close", &["a"]),
+    ("mutex", &["a"]),
+    ("with-mutex", &["a"]),
+];
 
 /// Parses the table. `env` must already contain the built-in types. Panics on a malformed entry:
 /// the table is a compile-time constant, and the tests check every entry.
@@ -95,6 +128,15 @@ pub fn builtin_schemes(env: &Env) -> BTreeMap<String, Scheme> {
             if STRUCTURAL.contains(name) {
                 for v in &mut s.vars {
                     v.first_order = true;
+                }
+            }
+            if let Some((_, names)) = SENDABLE.iter().find(|(n, _)| n == name) {
+                for n in *names {
+                    let v =
+                        s.vars.iter_mut().find(|v| v.name == *n).unwrap_or_else(|| {
+                            panic!("SENDABLE names a missing variable of `{name}`")
+                        });
+                    v.sendable = true;
                 }
             }
             (name.to_string(), s)

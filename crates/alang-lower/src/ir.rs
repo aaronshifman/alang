@@ -129,6 +129,19 @@ pub enum Prim {
     WallMs,
     Exit,
     Panic,
+    Scope,
+    Spawn,
+    Await,
+    Cancel,
+    Timeout,
+    Race,
+    Yield,
+    Chan,
+    Send,
+    Recv,
+    Close,
+    Mutex,
+    WithMutex,
 }
 
 #[derive(Debug, Clone, PartialEq)]

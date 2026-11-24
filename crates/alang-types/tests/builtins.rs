@@ -56,3 +56,25 @@ fn println_and_float_comparisons_exist() {
         assert_eq!(builtin_type(op), "(-> Float Float Bool)", "{op}");
     }
 }
+
+#[test]
+fn concurrency_builtins_flag_their_boundary_variables() {
+    let env = alang_types::Env::new();
+    let flags = |name: &str| -> Vec<(String, bool)> {
+        env.builtins[name]
+            .vars
+            .iter()
+            .map(|v| (v.name.clone(), v.sendable))
+            .collect()
+    };
+    assert_eq!(
+        flags("with-mutex"),
+        [("a".into(), true), ("b".into(), false)]
+    );
+    assert_eq!(flags("race"), [("a".into(), true), ("b".into(), true)]);
+    assert_eq!(flags("await"), [("a".into(), false)]);
+    assert_eq!(
+        builtin_type("spawn"),
+        "(forall (a) (-> Scope (-> Unit a) (Task a)))"
+    );
+}

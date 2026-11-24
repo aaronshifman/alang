@@ -6,7 +6,7 @@ use alang_syntax::{AstPath, DataDecl, DefDecl, Diagnostic, Expr, Pattern, TopLev
 
 use crate::annot::annotation_scheme;
 use crate::data::check_data_batch;
-use crate::errors::not_first_order;
+use crate::errors::{not_first_order, not_sendable};
 use crate::print::{Namer, type_text};
 
 use crate::core::Core;
@@ -302,6 +302,37 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
             break;
         }
     }
+    // Sendable fixpoint, the same shape as the first-order one.
+    loop {
+        for u in ck.uses.clone() {
+            let origin = owner_name(&u.owner);
+            for (i, s) in scheme_sendable(&ck, &u.owner).iter().enumerate() {
+                if *s {
+                    // An error here means a violation, which the final pass reports.
+                    let _ = ck.tvs.require_sendable(&env, &u.inst[i], &origin);
+                }
+            }
+        }
+        let mut changed = false;
+        for (r, owners) in ck.owners.clone() {
+            let s = match r {
+                TvRef::Var(v) => ck.tvs.var_sendable(v),
+                TvRef::Skolem(s) => ck.tvs.skolem_sendable(s),
+            };
+            if s {
+                for (owner, i) in owners {
+                    let sc = scheme_mut(&mut ck, &owner);
+                    if !sc.vars[i as usize].sendable {
+                        sc.vars[i as usize].sendable = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     for u in &ck.uses {
         if failed.contains(&u.def) || matches!(&u.owner, Owner::Global(n) if failed.contains(n)) {
             continue;
@@ -309,6 +340,13 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         for (i, fo) in scheme_flags(&ck, &u.owner).iter().enumerate() {
             if *fo && let Some(bad) = ck.tvs.first_order_violation(&env, &u.inst[i]) {
                 errs.push(not_first_order(&ck.tvs, &bad, &u.path));
+            }
+        }
+        let origin = owner_name(&u.owner);
+        for (i, s) in scheme_sendable(&ck, &u.owner).iter().enumerate() {
+            if *s && let Some(c) = ck.tvs.sendable_violation(&env, &u.inst[i]) {
+                let t = ck.tvs.zonk(&u.inst[i]);
+                errs.push(not_sendable(&ck.tvs, &origin, &t, &c, &u.path));
             }
         }
     }
@@ -367,6 +405,22 @@ fn scheme_flags(ck: &Checker, owner: &Owner) -> Vec<bool> {
         Owner::Local(id) => &ck.local_schemes[*id as usize],
     };
     s.vars.iter().map(|v| v.first_order).collect()
+}
+
+fn scheme_sendable(ck: &Checker, owner: &Owner) -> Vec<bool> {
+    let s = match owner {
+        Owner::Global(n) => &ck.batch[n],
+        Owner::Local(id) => &ck.local_schemes[*id as usize],
+    };
+    s.vars.iter().map(|v| v.sendable).collect()
+}
+
+/// How a diagnostic names the binding a use instantiates.
+fn owner_name(owner: &Owner) -> String {
+    match owner {
+        Owner::Global(n) => n.clone(),
+        Owner::Local(_) => "a local function".into(),
+    }
 }
 
 fn scheme_mut<'a>(ck: &'a mut Checker, owner: &Owner) -> &'a mut Scheme {

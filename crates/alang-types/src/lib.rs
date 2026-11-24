@@ -22,10 +22,10 @@ mod ty;
 mod unify;
 
 pub use annot::{annotation_scheme, convert_type};
-pub use builtins::{BUILTINS, STRUCTURAL, builtin_schemes};
+pub use builtins::{BUILTINS, SENDABLE, STRUCTURAL, builtin_schemes};
 pub use core::{CPat, Core, CoreArm, LocalId};
 pub use data::check_data_batch;
-pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo};
+pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, OPAQUE_TYPES, TypeInfo};
 pub use prelude::PRELUDE;
 pub use print::{Namer, type_text};
 pub use program::{Checked, CheckedDef, check_expr, check_expr_at, check_program};

@@ -88,7 +88,15 @@ pub const BUILTIN_TYPES: &[(&str, usize)] = &[
     ("Array", 1),
     ("Ref", 1),
     ("Code", 1),
+    ("Task", 1),
+    ("Scope", 0),
+    ("Chan", 1),
+    ("Mutex", 1),
 ];
+
+/// Built-in types whose values have identity but no structure: eq, compare, hash and show
+/// reject them (they are not first-order).
+pub const OPAQUE_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex"];
 
 #[derive(Debug, Clone)]
 pub struct Env {
@@ -138,7 +146,7 @@ impl Default for Env {
 
 impl ConInfo for Env {
     fn con_first_order(&self, name: &str) -> bool {
-        self.data(name).is_none_or(|d| d.first_order)
+        !OPAQUE_TYPES.contains(&name) && self.data(name).is_none_or(|d| d.first_order)
     }
     // Recomputed on demand rather than stored, so nothing new is encoded for stored images.
     // Cheap, because only boundary variables are sendable.

@@ -61,6 +61,19 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("wall-ms", Prim::WallMs, 1),
     ("exit", Prim::Exit, 1),
     ("panic", Prim::Panic, 1),
+    ("scope", Prim::Scope, 1),
+    ("spawn", Prim::Spawn, 2),
+    ("await", Prim::Await, 1),
+    ("cancel", Prim::Cancel, 1),
+    ("timeout", Prim::Timeout, 2),
+    ("race", Prim::Race, 2),
+    ("yield", Prim::Yield, 1),
+    ("chan", Prim::Chan, 1),
+    ("send", Prim::Send, 2),
+    ("recv", Prim::Recv, 1),
+    ("close", Prim::Close, 1),
+    ("mutex", Prim::Mutex, 1),
+    ("with-mutex", Prim::WithMutex, 2),
 ];
 
 impl Prim {
@@ -82,6 +95,39 @@ impl Prim {
             .find(|p| p.1 == self)
             .map(|p| p.0)
             .expect("every primitive is in PRIMS")
+    }
+
+    /// Whether the primitive is a yield point (spec 4.4): the scheduler may switch tasks there,
+    /// a cancelled task unwinds there, and a task holding a mutex may not reach it.
+    pub fn yields(self) -> bool {
+        use Prim::*;
+        matches!(
+            self,
+            Print
+                | Println
+                | Eprint
+                | Eprintln
+                | ReadLine
+                | ReadFile
+                | WriteFile
+                | AppendFile
+                | ListDir
+                | FileInfo
+                | Args
+                | EnvVar
+                | Cwd
+                | Sleep
+                | NowMs
+                | WallMs
+                | Yield
+                | Await
+                | Send
+                | Recv
+                | Scope
+                | Timeout
+                | Race
+                | WithMutex
+        )
     }
 }
 

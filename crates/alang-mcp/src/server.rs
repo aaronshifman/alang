@@ -58,6 +58,7 @@ Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->flo
   write-file append-file : (-> String String (Result Unit IoError)); list-dir : (-> String (Result (Array String) IoError));
   file-info : (-> String (Result FileInfo IoError)); sleep : (-> Int Unit) (ms; counts toward the timeout); now-ms wall-ms : (-> Unit Int);
   args : (-> Unit (Array String)); env-var : (-> String (Option String)); cwd : (-> Unit String). In eval, read-line returns (None), and eprint output comes back as `stderr`.
+  Concurrency builtins (types Task Scope Chan Mutex; not yet runnable): scope spawn await cancel timeout race yield chan send recv close mutex with-mutex.
 A program's entry point has type (-> Unit Unit):
   (def main (fn () (println "hello")))
 

@@ -145,3 +145,105 @@ fn close_over_carries_the_flag() {
     let s = tvs.close_over(&a, &[av]);
     assert!(s.vars[0].sendable);
 }
+
+const LIST: &str = "(data (List a) (Nil) (Cons a (List a)))\n";
+
+fn first_code(src: &str) -> Result<(), (String, String)> {
+    match check_program(&Env::new(), &parse_program(src).unwrap()) {
+        Ok(_) => Ok(()),
+        Err(ds) => Err((ds[0].code.clone(), ds[0].message.clone())),
+    }
+}
+
+#[test]
+fn sendable_accept_table() {
+    let ok = [
+        "(def t (fn () (scope (fn (s) (await (spawn s (fn () (+ 1 2))))))))",
+        "(def t (fn () (scope (fn (s) (let ((xs (Cons 1 (Nil)))) (await (spawn s (fn () xs))))))))",
+        "(def t (fn () (let ((c (chan 1))) (send c (fn (x) (+ x 1))))))",
+        "(def t (fn () (mutex (Some \"x\"))))",
+        "(def t (fn (m) (with-mutex m (fn (n) (Pair (+ n 1) (array-new 3 n))))))",
+        "(def t (fn () (timeout 10 (fn () (Ok 1)))))",
+        "(def t (fn () (race (fn () 1) (fn () \"x\"))))",
+        "(def t (fn () (let ((c (chan 0)) (u (close c))) (recv c))))",
+        "(def t (fn () (let ((y (yield))) (scope (fn (s) (cancel (spawn s (fn () unit))))))))",
+    ];
+    for src in ok {
+        let src = format!("{LIST}{src}");
+        first_code(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    }
+}
+
+#[test]
+fn sendable_reject_table() {
+    let bad = [
+        "(def t (fn () (scope (fn (s) (spawn s (fn () (ref 0)))))))",
+        "(def t (fn () (let ((c (chan 1))) (send c (array-new 1 0)))))",
+        "(def t (fn () (mutex (ref 1))))",
+        "(def t (fn () (timeout 1 (fn () (Some (ref 1))))))",
+        "(def t (fn () (race (fn () 1) (fn () (array-new 1 1)))))",
+        "(data Box (Box (Ref Int)))\n(def t (fn () (scope (fn (s) (spawn s (fn () (Box (ref 1))))))))",
+        "(def t (fn () (scope (fn (s) (spawn s (fn () (fn (x) (ref x))))))))",
+        "(def fork (fn (s f) (spawn s f)))\n(def t (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))",
+        "(def fork : (forall (a) (-> Scope (-> Unit a) (Task a))) (fn (s f) (spawn s f)))\n\
+         (def t (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))",
+        "(def t (fn () (let ((fork (fn (s f) (spawn s f)))) (scope (fn (s) (fork s (fn () (ref 1))))))))",
+        "(def t (fn (m) (with-mutex m (fn (n) (Pair (ref 1) unit)))))",
+    ];
+    for src in bad {
+        let src = format!("{LIST}{src}");
+        match first_code(&src) {
+            Err((code, _)) => assert_eq!(code, "type.not_sendable", "{src}"),
+            Ok(()) => panic!("accepted: {src}"),
+        }
+    }
+}
+
+#[test]
+fn not_sendable_names_the_binding_and_the_culprit() {
+    let (_, m) = first_code("(def t (fn () (mutex (ref 1))))").unwrap_err();
+    assert_eq!(
+        m,
+        "`mutex`: (Ref Int) contains `Ref`, so it cannot cross a task boundary"
+    );
+    let (_, m) = first_code(
+        "(def fork (fn (s f) (spawn s f)))\n(def t (fn () (scope (fn (s) (fork s (fn () (array-new 1 1)))))))",
+    )
+    .unwrap_err();
+    assert!(m.starts_with("`fork`: "), "{m}");
+}
+
+#[test]
+fn concurrency_types_are_not_first_order() {
+    let (code, _) = first_code("(def t (fn () (show (chan 1))))").unwrap_err();
+    assert_eq!(code, "type.not_first_order");
+}
+
+#[test]
+fn wrappers_infer_the_flag() {
+    let c = check_program(
+        &Env::new(),
+        &parse_program("(def fork (fn (s f) (spawn s f)))").unwrap(),
+    )
+    .unwrap();
+    assert!(c.defs[0].scheme.vars.iter().any(|v| v.sendable));
+}
+
+#[test]
+fn a_sendable_skolem_cannot_be_refined_to_an_unsendable_type() {
+    let g = "(data (Tag t) (IntTag : (Tag Int)) (RefTag : (Tag (Ref Int))))\n";
+    // `mutex x` makes the annotation's `t` sendable, then the RefTag arm equates it with a Ref.
+    let wrap = |arms: &str| {
+        format!(
+            "{g}(def f : (forall (t) (-> (Tag t) t (Mutex t))) \
+             (fn (g x) (match g {arms})))"
+        )
+    };
+    let (code, m) = first_code(&wrap("((IntTag) (mutex x)) ((RefTag) (mutex x))")).unwrap_err();
+    assert_eq!(code, "type.not_sendable", "{m}");
+    // The same wrapper over a type with no Ref equation is fine.
+    let ok = "(data (Tag t) (IntTag : (Tag Int)) (BoolTag : (Tag Bool)))\n\
+              (def f : (forall (t) (-> (Tag t) t (Mutex t))) \
+              (fn (g x) (match g ((IntTag) (mutex x)) ((BoolTag) (mutex x)))))";
+    first_code(ok).unwrap();
+}

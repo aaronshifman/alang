@@ -1150,6 +1150,13 @@ impl<'p> Machine<'p, '_, '_> {
             }
             NowMs => Word::int(self.start.elapsed().as_millis() as i64),
             WallMs => Word::int(os::wall_ms()),
+            Scope | Spawn | Await | Cancel | Timeout | Race | Yield | Chan | Send | Recv
+            | Close | Mutex | WithMutex => {
+                return Err(Fault::internal(format!(
+                    "`{}` is not implemented yet",
+                    p.name()
+                )));
+            }
             Exit => return Ok(PrimResult::Exit(self.int(a[0])?)),
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
         };

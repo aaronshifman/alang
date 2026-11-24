@@ -188,12 +188,12 @@ impl<'e> Checker<'e> {
                 .hint("use it in the quoted code outside the splice, or compute the value the splice needs before the quote"));
             }
             let scheme = self.local_schemes[id as usize].clone();
-            let (ty, inst) = self.tvs.instantiate(&scheme, self.level);
+            let (ty, inst) = self.tvs.instantiate_from(&scheme, self.level, name);
             self.record_use(Owner::Local(id), &inst, path);
             return Ok((Core::Local { id, inst }, ty));
         }
         if let Some(scheme) = self.batch.get(name).cloned() {
-            let (ty, inst) = self.tvs.instantiate(&scheme, self.level);
+            let (ty, inst) = self.tvs.instantiate_from(&scheme, self.level, name);
             self.record_use(Owner::Global(name.to_string()), &inst, path);
             return Ok((
                 Core::Global {
@@ -204,7 +204,7 @@ impl<'e> Checker<'e> {
             ));
         }
         if let Some(scheme) = env.globals.get(name) {
-            let (ty, inst) = self.tvs.instantiate(scheme, self.level);
+            let (ty, inst) = self.tvs.instantiate_from(scheme, self.level, name);
             return Ok((
                 Core::Global {
                     name: name.to_string(),
@@ -214,7 +214,7 @@ impl<'e> Checker<'e> {
             ));
         }
         if let Some(scheme) = env.builtins.get(name) {
-            let (ty, inst) = self.tvs.instantiate(scheme, self.level);
+            let (ty, inst) = self.tvs.instantiate_from(scheme, self.level, name);
             return Ok((
                 Core::Builtin {
                     name: name.to_string(),

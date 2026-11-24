@@ -137,7 +137,7 @@ pub(crate) struct SkolemSlot {
 }
 
 /// Owns every unification variable and skolem of one checking session.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Tvs {
     pub(crate) vars: Vec<VarSlot>,
     pub(crate) skolems: Vec<SkolemSlot>,

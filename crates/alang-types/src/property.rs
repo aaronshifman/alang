@@ -65,7 +65,7 @@ pub fn ctor_fields(env: &Env, ctor: &CtorInfo, args: &[Ty]) -> Option<Vec<Ty>> {
 /// The most instantiated data types one analysis follows. Polymorphic recursion, such as
 /// `(Nest a) = (N a (Nest (List a)))`, reaches ever larger types; those past the limit are
 /// treated as having no finite value.
-const MAX_TYPES: usize = 4096;
+const MAX_TYPES: usize = 512;
 
 /// How deeply nested an instantiated type may be. Polymorphic recursion grows types without
 /// bound (and analysing them costs more the deeper they are), so deeper ones are not followed.
@@ -250,13 +250,14 @@ impl<'e> Sizes<'e> {
     }
 }
 
-/// Whether values of type `t` can be generated: `Ok`, or why not.
-pub fn generatable(env: &Env, t: &Ty) -> Result<(), String> {
-    let t = ints(t);
-    let sizes = Sizes::new(env, std::slice::from_ref(&t));
-    if sizes.finite(&t) {
-        Ok(())
-    } else {
-        Err(sizes.reason(&t))
+/// Whether values of all the `roots` (a property's parameter types) can be generated: `Ok`, or
+/// the index of the first root that cannot be and why. The roots are analysed together, in one
+/// `Sizes`, exactly as the generator will, so the two always agree.
+pub fn generatable(env: &Env, roots: &[Ty]) -> Result<(), (usize, String)> {
+    let roots: Vec<Ty> = roots.iter().map(ints).collect();
+    let sizes = Sizes::new(env, &roots);
+    match roots.iter().position(|r| !sizes.finite(r)) {
+        None => Ok(()),
+        Some(i) => Err((i, sizes.reason(&roots[i]))),
     }
 }

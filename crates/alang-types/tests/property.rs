@@ -49,7 +49,7 @@ fn generatable_types() {
          (data R (MkR Int (Array R)))\n(data (Nest a) (NN) (N a (Nest (List a))))\n(data (Box a) (MkBox (Array a)))\n\
          (data (E t) (Lit : (-> Int (E Int))) (Not : (-> (E Bool) (E Bool))))"
     ));
-    let ok = |t: Ty| assert_eq!(generatable(&e, &t), Ok(()), "{t:?}");
+    let ok = |t: Ty| assert_eq!(generatable(&e, std::slice::from_ref(&t)), Ok(()), "{t:?}");
     ok(list(Ty::int()));
     ok(Ty::app("Array", vec![list(Ty::string())]));
     ok(Ty::app("Tree", vec![Ty::app("Tree", vec![Ty::int()])]));
@@ -57,7 +57,7 @@ fn generatable_types() {
     ok(Ty::con("A"));
     ok(Ty::con("P"));
     ok(Ty::app("E", vec![Ty::int()]));
-    let why = |t: Ty| generatable(&e, &t).unwrap_err();
+    let why = |t: Ty| generatable(&e, &[t]).unwrap_err().1;
     assert!(why(Ty::con("Inf")).contains("every constructor"));
     assert!(why(Ty::app("Wrap", vec![Ty::int()])).contains("functions"));
     assert!(why(Ty::fun(Ty::int(), Ty::int())).contains("functions"));
@@ -115,10 +115,29 @@ fn mutually_recursive_types_are_fast() {
     }
     let e = env(&src);
     let start = std::time::Instant::now();
-    assert_eq!(generatable(&e, &Ty::con("T0")), Ok(()));
+    assert_eq!(generatable(&e, &[Ty::con("T0")]), Ok(()));
     assert!(
         start.elapsed() < std::time::Duration::from_millis(500),
         "{:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn parameters_are_checked_together() {
+    let e = env(&format!(
+        "{LIST}\n(data (Tree a) (Leaf a) (Node (Tree a) (Tree a)))\n\
+         (data (W a b c) (WN) (WA (W (List a) b c)) (WB (W a (List b) c)) (WC (W a b (List c))))"
+    ));
+    let roots = [
+        Ty::app("W", vec![Ty::int(), Ty::int(), Ty::int()]),
+        Ty::app("Tree", vec![Ty::int()]),
+    ];
+    let sizes = Sizes::new(&e, &roots);
+    assert_eq!(
+        generatable(&e, &roots).is_ok(),
+        roots.iter().all(|r| sizes.finite(r))
+    );
+    let bad = [Ty::int(), Ty::fun(Ty::int(), Ty::int())];
+    assert_eq!(generatable(&e, &bad).unwrap_err().0, 1);
 }

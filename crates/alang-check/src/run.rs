@@ -455,7 +455,9 @@ fn run_prop(
         return Ok(result(p, Status::Passed, None, seed, trials));
     };
     // Each try of a budget failure costs a whole budget, so it is reported as found. Otherwise
-    // a candidate is accepted only if it fails the same way: `false`, or the same fault code.
+    // a candidate is accepted only if it fails the same way: `false` for `false`, or the same
+    // fault code. Once the deadline passes (between candidates, or cutting one off), shrinking
+    // stops: every accepted run finished, so the input shrunk so far is a valid failure.
     let (small, last) = if matches!(first, Trial::Budget(_)) {
         (args, first)
     } else {
@@ -464,18 +466,13 @@ fn run_prop(
             _ => None,
         };
         let mut last = first.clone();
-        let mut timed_out = false;
         let small = shrink(&g, &tys, args, cfg.shrink_limit, &mut |a| {
-            if timed_out || Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return false;
             }
             let t = harness.run(a, deadline);
-            if out_of_time(&t) {
-                timed_out = true;
-                return false;
-            }
             let ok = match (&t, &want) {
-                (Trial::Fail(_), None) => true,
+                (Trial::Fail(None), None) => true,
                 (Trial::Fail(Some(f)), Some(w)) => code(f) == w,
                 _ => false,
             };
@@ -484,9 +481,6 @@ fn run_prop(
             }
             ok
         });
-        if timed_out {
-            return Ok(unchecked());
-        }
         (small, last)
     };
     let (status, fault) = match last {

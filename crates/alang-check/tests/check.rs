@@ -192,6 +192,20 @@ fn shrinking_never_moves_into_a_hang() {
     assert_eq!(r[0].counterexample, Some(vec!["50".to_string()]));
 }
 
+#[test]
+fn a_false_failure_never_shrinks_into_a_fault() {
+    let mut c =
+        cb("(law p (fn (n) (if (< n 50) (if (< n 1) true (the Bool (panic \"x\"))) false)))");
+    // As above: `0` passes, so a remembered `200` makes the first failure `false`.
+    let p = c.props().unwrap().remove(0);
+    c.remember_counterexample(p.member, &args_json(&[Val::Int(200)]))
+        .unwrap();
+    let r = run(&mut c, Scope::Stale);
+    assert_eq!((r[0].status, r[0].trials), (Status::Failed, 0), "{r:?}");
+    assert_eq!(r[0].counterexample, Some(vec!["50".to_string()]));
+    assert_eq!(r[0].fault, None);
+}
+
 /// Counts down from `k`: about `k` iterations, then `false`.
 const COUNT: &str = "(def count (fn (k) (if (< k 1) false (count (- k 1)))))";
 const SLOW_STEPS: u32 = 30_000;

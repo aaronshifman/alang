@@ -4,7 +4,7 @@
 //! alang serve  --codebase <file>
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> '<expr>'
-//! alang check  --codebase <file> [name] [--trials n] [--seed s|random]
+//! alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
 //! alang check  --codebase <file> --adequacy [--target <def>] <name>
 //! alang lock   --codebase <file> <name>
 //! alang unlock --codebase <file> <name>
@@ -43,7 +43,7 @@ const USAGE: &str = "usage:
   alang serve  --codebase <file>
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> '<expr>'
-  alang check  --codebase <file> [name] [--trials n] [--seed s|random]
+  alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
   alang check  --codebase <file> --adequacy [--target <def>] <name>
   alang lock   --codebase <file> <name>
   alang unlock --codebase <file> <name>
@@ -59,7 +59,8 @@ const USAGE: &str = "usage:
   alang --help
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
-`eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless every property passed.
+`eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless every property passed. `--exhaustive` runs
+each property on every input up to a size that grows until the time (30 s) runs out.
 
 `lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is.
 
@@ -87,6 +88,8 @@ struct Args {
     adequacy: bool,
     /// `--target <def>` (`check --adequacy` on a law).
     target: Option<String>,
+    /// `--exhaustive` was given (`check` enumerates inputs by size).
+    exhaustive: bool,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -118,6 +121,7 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             }
             "--main" if flags => a.main = Some(value(arg)?),
             "--docs" if flags => a.docs = true,
+            "--exhaustive" if flags => a.exhaustive = true,
             "-o" if flags => a.out = Some(value(arg)?.into()),
             "--trials" if flags => {
                 let v = value(arg)?;
@@ -276,13 +280,18 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// One line per check result: `name: status`, then the counterexample (with the seed that
-/// found it) or fault.
+/// One line per check result: `name: status`, with a pass's evidence (and, for random trials,
+/// the seed), then the counterexample (with the seed that found it) or fault.
 fn check_line(r: &alang_check::CheckResult) -> String {
+    use alang_check::Evidence;
     let mut s = format!("{}: {}", r.property, r.status.as_str());
     if r.status == alang_check::Status::Passed {
-        let t = if r.trials == 1 { "trial" } else { "trials" };
-        s.push_str(&format!(" ({} {t}, seed {})", r.trials, r.seed));
+        let e = r.evidence.unwrap_or(Evidence::Sampled);
+        s.push_str(&format!(" ({}", e.label(r.trials)));
+        if e == Evidence::Sampled {
+            s.push_str(&format!(", seed {}", r.seed));
+        }
+        s.push(')');
     }
     if let Some(ce) = &r.counterexample {
         s.push_str(&format!(" with {} (seed {})", ce.join(" "), r.seed));
@@ -316,10 +325,13 @@ fn check(
     name: Option<String>,
     trials: Option<u32>,
     seed: Option<String>,
+    exhaustive: bool,
 ) -> Result<ExitCode, ExitCode> {
     use alang_check::{CheckConfig, Scope, Status};
     let mut cfg = CheckConfig {
-        time: std::time::Duration::from_secs(600),
+        // Deepening runs until the time is up, so an exhaustive check gets MCP's 30 s, not 10 min.
+        time: std::time::Duration::from_secs(if exhaustive { 30 } else { 600 }),
+        exhaustive,
         ..CheckConfig::default()
     };
     if let Some(n) = trials {
@@ -697,6 +709,12 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     if a.target.is_some() && !a.adequacy {
         return Err(usage("`--target` needs `--adequacy`"));
     }
+    if a.exhaustive && cmd.as_str() != "check" {
+        return Err(usage("only `check` takes `--exhaustive`"));
+    }
+    if a.exhaustive && a.adequacy {
+        return Err(usage("`--exhaustive` does not apply to `--adequacy`"));
+    }
     let Some(codebase) = a.codebase.clone() else {
         return Err(usage("missing `--codebase <file>`"));
     };
@@ -761,7 +779,13 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                 };
                 return adequacy(codebase, name, a.target, a.trials, a.seed);
             }
-            check(codebase, a.positional.first().cloned(), a.trials, a.seed)
+            check(
+                codebase,
+                a.positional.first().cloned(),
+                a.trials,
+                a.seed,
+                a.exhaustive,
+            )
         }
         "lock" | "unlock" => {
             no_extra(&a, 1)?;

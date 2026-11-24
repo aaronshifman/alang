@@ -421,7 +421,11 @@ fn check_reports_and_sets_the_status() {
         "3",
     ]);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert!(stdout(&o).contains("(20 trials, seed 3)"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("append-nil: passed (sampled, 20 trials, seed 3)"),
+        "{}",
+        stdout(&o)
+    );
     let o = alang(&[
         "check",
         "--codebase",
@@ -432,7 +436,11 @@ fn check_reports_and_sets_the_status() {
         "--seed",
         "99",
     ]);
-    assert!(stdout(&o).contains("(1 trial, seed"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("append-nil: passed (sampled, 1 trial, seed 99)"),
+        "{}",
+        stdout(&o)
+    );
     let o = alang(&["check", "--codebase", db, "no-such-name"]);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     assert!(stderr(&o).contains("store.not_found"), "{}", stderr(&o));
@@ -1145,5 +1153,49 @@ fn locks_round_trip_through_export() {
         assert!(stderr(&o).contains("import.bad_locks"), "{}", stderr(&o));
         assert!(!p.exists());
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_exhaustive_shows_the_evidence() {
+    let dir = temp_dir("check-exhaustive");
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(law and-commutes (fn (a b) (eq (if a b false) (if b a false))))\n\
+         (law two (fn () (eq (+ 1 1) 2)))\n\
+         (law small (fn (n) (< n 3)))",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = alang(&["check", "--codebase", db, "and-commutes", "--exhaustive"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "and-commutes: passed (exhaustive, complete)\n");
+    let o = alang(&["check", "--codebase", db, "two", "--exhaustive"]);
+    assert_eq!(stdout(&o), "two: passed (example)\n");
+    // Exit 1 unless every property passed, as without `--exhaustive`.
+    let o = alang(&["check", "--codebase", db, "--exhaustive"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("small: failed with 3"),
+        "{}",
+        stdout(&o)
+    );
+    // Only `check` takes `--exhaustive`.
+    let o = alang(&["eval", "--codebase", db, "1", "--exhaustive"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    // Adequacy has its own runs; `--exhaustive` does not apply to it.
+    let o = alang(&[
+        "check",
+        "--codebase",
+        db,
+        "--adequacy",
+        "small",
+        "--exhaustive",
+    ]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&dir);
 }

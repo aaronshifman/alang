@@ -10,6 +10,7 @@
 //! exists.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
@@ -38,8 +39,9 @@ pub const EDGE_FLOATS: [f64; 7] = [
 /// this bounds memory; a layer that would pass it is not enumerated.
 pub const MAX_NODES: usize = 500_000;
 
-/// Instantiated data types nested deeper than this (polymorphic recursion) are taken to have
-/// values of every size.
+/// The most data types on one path through a type's constructors' fields (the length of
+/// `last`'s stack, not value nesting). A path through more is taken to have values of every size,
+/// which is safe: it never reports a false "complete".
 const MAX_DEPTH: usize = 32;
 
 /// Why a layer could not be enumerated.
@@ -124,14 +126,15 @@ fn each_index(ranges: &[Range<usize>], f: Visit) -> ControlFlow<()> {
 
 /// The index tuples whose largest component has size exactly `m`, given, for each component, how
 /// many of its values are smaller than `m` (`lo`) and how many have size at most `m` (`hi`). They
-/// are split by the first component of size `m`, so each tuple comes once.
+/// are split by the first component of size `m`, so each tuple comes once. Assumes
+/// `lo[i] <= hi[i]` for every component.
 fn each_exact(lo: &[usize], hi: &[usize], f: Visit) -> ControlFlow<()> {
     for j in 0..lo.len() {
         let ranges: Vec<Range<usize>> = (0..lo.len())
             .map(|i| match i.cmp(&j) {
-                std::cmp::Ordering::Less => 0..lo[i],
-                std::cmp::Ordering::Equal => lo[j]..hi[j],
-                std::cmp::Ordering::Greater => 0..hi[i],
+                Ordering::Less => 0..lo[i],
+                Ordering::Equal => lo[j]..hi[j],
+                Ordering::Greater => 0..hi[i],
             })
             .collect();
         each_index(&ranges, f)?;
@@ -160,6 +163,10 @@ pub struct Enumerator<'g> {
     generator: &'g Gen<'g>,
     memo: RefCell<Memo>,
     made: Cell<usize>,
+    /// `last` results, by type.
+    lasts: RefCell<HashMap<Ty, Option<u32>>>,
+    /// Set when `last` hit `MAX_DEPTH`, which makes its answer depend on where it started.
+    cut: Cell<bool>,
     limit: usize,
 }
 
@@ -174,6 +181,8 @@ impl<'g> Enumerator<'g> {
             generator,
             memo: RefCell::default(),
             made: Cell::new(0),
+            lasts: RefCell::default(),
+            cut: Cell::new(false),
             limit,
         }
     }
@@ -216,9 +225,17 @@ impl<'g> Enumerator<'g> {
             "Array" => Some(0),
             _ => {
                 // A data type inside itself, through a usable constructor, nests without end.
-                if stack.contains(t) || stack.len() >= MAX_DEPTH {
+                if stack.contains(t) {
                     return None;
                 }
+                if stack.len() >= MAX_DEPTH {
+                    self.cut.set(true);
+                    return None;
+                }
+                if let Some(r) = self.lasts.borrow().get(t) {
+                    return *r;
+                }
+                let outer_cut = self.cut.replace(false);
                 stack.push(t.clone());
                 let mut top = Some(0);
                 for (_, fields) in self.generator.ctors(t) {
@@ -230,6 +247,12 @@ impl<'g> Enumerator<'g> {
                     }
                 }
                 stack.pop();
+                // A `Some` never involved a cycle or the depth cut (both give `None`, which
+                // absorbs). A `None` is cached unless the depth cut made it start-dependent.
+                if top.is_some() || !self.cut.get() {
+                    self.lasts.borrow_mut().insert(t.clone(), top);
+                }
+                self.cut.set(self.cut.get() || outer_cut);
                 top
             }
         }
@@ -445,9 +468,13 @@ impl<'e, 'g> Inputs<'e, 'g> {
         f: &mut dyn FnMut(&[Val]) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, Stop> {
         let n = self.n;
+        let fetched = self
+            .tys
+            .iter()
+            .map(|t| self.en.layer(t, n))
+            .collect::<Result<Vec<_>, _>>()?;
         self.n += 1;
-        for (i, t) in self.tys.iter().enumerate() {
-            let l = self.en.layer(t, n)?;
+        for (i, l) in fetched.into_iter().enumerate() {
             let before = self.ends[i].last().copied().unwrap_or(0);
             self.ends[i].push(before + l.len());
             self.layers[i].push(l);
@@ -514,7 +541,8 @@ pub(crate) mod fixtures {
            (IsZero : (-> (Expr Int) (Expr Bool))))\n\
         (data (Tree a) (Leaf a) (Node (Tree a) (Tree a)))\n\
         (data Ex (ELit Int) (EDo St))\n(data St (Skip) (Seq Ex Ex))\n\
-        (data Color (Red) (Green) (Blue))";
+        (data Color (Red) (Green) (Blue))\n\
+        (data (Nest a) (NL a) (NN (Nest (Array a))))";
 }
 
 #[cfg(test)]
@@ -701,6 +729,59 @@ mod tests {
                     assert!(en.layer(t, k).unwrap().is_empty(), "{t:?} at {k}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn last_size_is_fast_on_a_deep_wide_type_graph() {
+        let mut src = String::new();
+        for i in 0..16 {
+            src += &format!("(data D{i} (M{i} D{} D{} D{}))\n", i + 1, i + 1, i + 1);
+        }
+        src += "(data D16 (Z))";
+        let e = env(&src);
+        let t = con("D0");
+        let g = Gen::new(&e, &AnyData, std::slice::from_ref(&t));
+        let en = Enumerator::new(&g);
+        assert_eq!(en.last_size(&t), Some(16));
+        assert_eq!(en.last_size(&con("D8")), Some(8));
+    }
+
+    #[test]
+    fn last_size_of_arrays_of_functions_and_polymorphic_recursion() {
+        let e = env(DATA);
+        let arr_fun = Ty::app("Array", vec![Ty::fun(Ty::int(), Ty::int())]);
+        let nest = Ty::app("Nest", vec![Ty::bool()]);
+        let tys = [arr_fun.clone(), nest.clone()];
+        let g = Gen::new(&e, &AnyData, &tys);
+        let en = Enumerator::new(&g);
+        assert_eq!(en.last_size(&arr_fun), Some(0));
+        assert_eq!(en.last_size(&nest), None);
+    }
+
+    #[test]
+    fn inputs_walk_the_product_by_layers() {
+        let e = env(DATA);
+        let tys = [Ty::bool(), Ty::int()];
+        let g = Gen::new(&e, &AnyData, &tys);
+        let en = Enumerator::new(&g);
+        let mut inputs = Inputs::new(&en, &tys);
+        let mut all: Vec<String> = Vec::new();
+        for n in 0..=3u32 {
+            let mut layer = Vec::new();
+            let r = inputs.next_layer(&mut |a| {
+                layer.push(a.to_vec());
+                ControlFlow::Continue(())
+            });
+            assert!(r.is_ok());
+            for a in &layer {
+                assert_eq!(a.iter().map(size).max(), Some(n), "{a:?}");
+            }
+            all.extend(layer.iter().map(|a| format!("{a:?}")));
+            let expect = count(&en, &Ty::bool(), n) * count(&en, &Ty::int(), n);
+            assert_eq!(all.len(), expect, "n = {n}");
+            let distinct: BTreeSet<&String> = all.iter().collect();
+            assert_eq!(distinct.len(), all.len(), "duplicates at {n}");
         }
     }
 

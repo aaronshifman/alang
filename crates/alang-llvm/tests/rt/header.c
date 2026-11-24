@@ -36,6 +36,33 @@ int main(void) {
     rt_dec(clo);
     rt_dec(s);
     CHECK(live_total() == 0);
+    /* concurrency objects show as the interpreter shows them; hashing one is internal */
+    const char *names[] = {"<task>", "<scope>", "<chan>", "<mutex>"};
+    uint16_t tags[] = {T_TASK, T_SCOPE, T_CHAN, T_MUTEX};
+    for (int i = 0; i < 4; i++) {
+        W o = new_shared(0, tags[i], tags[i] == T_CHAN ? sizeof(ChanO) : sizeof(TaskO));
+        W shown = rt_p_show(0, o);
+        CHECK(AS(Str, shown)->len == (int64_t)strlen(names[i]) && !memcmp(AS(Str, shown)->b, names[i], strlen(names[i])));
+        rt_dec(shown);
+        rt_dec(o);
+    }
+    /* a channel frees the values left in its ring, which has wrapped around and grown */
+    W c = new_shared(0, T_CHAN, sizeof(ChanO));
+    ChanO *ch = AS(ChanO, c);
+    for (int i = 0; i < 4; i++) {
+        if (ch->len == ch->bcap) chan_grow(0, ch);
+        ch->buf[(ch->head + ch->len++) % ch->bcap] = mk_str(0, "v", 1);
+    }
+    rt_dec(ch->buf[ch->head]);
+    ch->head = 1;
+    ch->len--;
+    for (int i = 0; i < 2; i++) { /* the first wraps to slot 0, the second grows and unrolls */
+        if (ch->len == ch->bcap) chan_grow(0, ch);
+        ch->buf[(ch->head + ch->len++) % ch->bcap] = mk_str(0, "w", 1);
+    }
+    CHECK(ch->len == 5 && ch->bcap == 8 && ch->head == 0);
+    rt_dec(c);
+    CHECK(live_total() == 0);
     printf("ok\n");
     return 0;
 }

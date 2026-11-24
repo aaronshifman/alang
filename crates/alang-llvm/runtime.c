@@ -66,6 +66,12 @@ typedef struct Task Task;
 typedef struct { Task *head, *tail; } WaitQ;
 typedef struct { Hdr h; Lock lock; int done; W result; WaitQ waiters; } TaskO;
 typedef struct { Hdr h; Lock lock; int open; int64_t pending; Task *owner; } ScopeO;
+/* A channel: a ring buffer of `len` values from `buf[head]` (`bcap` slots), `receivers` tasks
+ * registered in recv (R7), and the tasks parked in send and recv. */
+typedef struct {
+    Hdr h; Lock lock; int64_t cap; W *buf; int64_t head, len, bcap; int closed; int64_t receivers;
+    WaitQ senders, recvs;
+} ChanO;
 #define HDR(w) ((Hdr *)(intptr_t)(w))
 #define AS(T, w) ((T *)(intptr_t)(w))
 #define MAX_ALLOC 100000000LL
@@ -288,6 +294,12 @@ void rt_dec(W w) {
             if (((TaskO *)h)->done) dpush(t, ((TaskO *)h)->result);
             break;
         case T_SCOPE: break;
+        case T_CHAN: {
+            ChanO *c = (ChanO *)h;
+            for (int64_t i = 0; i < c->len; i++) dpush(t, c->buf[(c->head + i) % c->bcap]);
+            free(c->buf);
+            break;
+        }
         default:
             for (int i = 0; i < h->arity; i++) dpush(t, ((Ctor *)h)->f[i]);
         }
@@ -1012,6 +1024,7 @@ W rt_p_scope(int32_t fid, W f) {
 /* `(spawn s f)`: a new task runs `(f unit)`. The scope is checked before sendability, as in the
  * interpreter. */
 W rt_p_spawn(int32_t fid, W s, W f) {
+    if (!IS_PTR(s) || HDR(s)->tag != T_SCOPE) INTERNAL(fid, "expected a Scope");
     ScopeO *g = AS(ScopeO, s);
     lock(&g->lock);
     if (!g->open) {
@@ -1045,6 +1058,7 @@ W rt_p_spawn(int32_t fid, W s, W f) {
 
 W rt_p_await(int32_t fid, W h) {
     yield_point(fid);
+    if (!IS_PTR(h) || HDR(h)->tag != T_TASK) INTERNAL(fid, "expected a Task");
     TaskO *o = AS(TaskO, h);
     lock(&o->lock);
     while (!o->done) {
@@ -1091,11 +1105,115 @@ static void run_spawned(Task *t) {
     rt_dec(t->scope);
 }
 
-/* Channels and mutexes arrive in Tasks 8 and 9. */
-W rt_p_chan(int32_t fid, W n) { (void)n; INTERNAL(fid, "channels are not implemented natively yet"); }
-W rt_p_send(int32_t fid, W c, W v) { (void)c; (void)v; INTERNAL(fid, "channels are not implemented natively yet"); }
-W rt_p_recv(int32_t fid, W c) { (void)c; INTERNAL(fid, "channels are not implemented natively yet"); }
-W rt_p_close(int32_t fid, W c) { (void)c; INTERNAL(fid, "channels are not implemented natively yet"); }
+/* ---- channels ------------------------------------------------------------------------- */
+static void wake_all(WaitQ *q) {
+    for (Task *t; (t = wq_pop(q));) wake(t);
+}
+
+static ChanO *want_chan(int32_t fid, W c) {
+    if (!IS_PTR(c) || HDR(c)->tag != T_CHAN) INTERNAL(fid, "expected a Chan");
+    return AS(ChanO, c);
+}
+
+/* Doubles the ring (from 4 slots), unrolling it to start at 0. Under the channel's lock. */
+static void chan_grow(int32_t fid, ChanO *ch) {
+    int64_t n = ch->bcap ? ch->bcap * 2 : 4;
+    W *b = malloc((size_t)n * sizeof(W));
+    if (!b) OOM(fid);
+    for (int64_t i = 0; i < ch->len; i++) b[i] = ch->buf[(ch->head + i) % ch->bcap];
+    free(ch->buf);
+    ch->buf = b;
+    ch->head = 0;
+    ch->bcap = n;
+}
+
+/* `(chan n)`. */
+W rt_p_chan(int32_t fid, W n) {
+    int64_t k = want_int(fid, n);
+    if (k < 0) rt_fault(fid, "chan.bad_capacity", "channel capacity %lld is negative", (long long)k);
+    W c = new_shared(fid, T_CHAN, sizeof(ChanO));
+    AS(ChanO, c)->cap = k;
+    return c;
+}
+
+/* `(send c v)`: waits while the buffer holds cap + (registered receivers) values (R7). As in the
+ * interpreter, sendability is checked before the channel is closed. Takes ownership of neither. */
+W rt_p_send(int32_t fid, W c, W v) {
+    yield_point(fid);
+    not_sendable(fid, v, "the value sent on a channel");
+    ChanO *ch = want_chan(fid, c);
+    mark_shared(v);
+    lock(&ch->lock);
+    for (;;) {
+        if (ch->closed) {
+            unlock(&ch->lock);
+            rt_fault(fid, "chan.closed", "send on a closed channel");
+        }
+        if (ch->len < ch->cap + ch->receivers) break;
+        wq_push(&ch->senders, cur_task());
+        park(&ch->lock, "send", fid);
+        lock(&ch->lock);
+    }
+    if (ch->len == ch->bcap) chan_grow(fid, ch);
+    ch->buf[(ch->head + ch->len++) % ch->bcap] = v;
+    rt_inc(v);
+    wake_all(&ch->recvs);
+    unlock(&ch->lock);
+    return UNIT;
+}
+
+/* `(recv c)`: `(Some v)`, or `(None)` once the channel is closed and drained. A waiting receiver
+ * counts toward the buffer's room (R7) from when it registers until it retries. */
+W rt_p_recv(int32_t fid, W c) {
+    yield_point(fid);
+    ChanO *ch = want_chan(fid, c);
+    int registered = 0;
+    lock(&ch->lock);
+    for (;;) {
+        int was_waiting = registered;
+        if (registered) {
+            ch->receivers--;
+            registered = 0;
+        }
+        if (ch->len > 0) {
+            W v = ch->buf[ch->head];
+            ch->head = (ch->head + 1) % ch->bcap;
+            ch->len--;
+            wake_all(&ch->senders);
+            unlock(&ch->lock);
+            return mk_ctor1(fid, P_SOME, v);
+        }
+        if (ch->closed) {
+            unlock(&ch->lock);
+            return mk_ctor0(P_NONE);
+        }
+        ch->receivers++;
+        registered = 1;
+        /* A sender blocked on a full rendezvous may proceed now. Only a new receiver can change
+         * that: waking on a retry would let two receivers wake each other forever. */
+        if (!was_waiting) wake_all(&ch->senders);
+        wq_push(&ch->recvs, cur_task());
+        park(&ch->lock, "recv", fid);
+        lock(&ch->lock);
+    }
+}
+
+/* `(close c)`. */
+W rt_p_close(int32_t fid, W c) {
+    ChanO *ch = want_chan(fid, c);
+    lock(&ch->lock);
+    if (ch->closed) {
+        unlock(&ch->lock);
+        rt_fault(fid, "chan.closed", "close of a closed channel");
+    }
+    ch->closed = 1;
+    wake_all(&ch->senders);
+    wake_all(&ch->recvs);
+    unlock(&ch->lock);
+    return UNIT;
+}
+
+/* Mutexes arrive in Task 9. */
 W rt_p_mutex(int32_t fid, W v) { (void)v; INTERNAL(fid, "mutexes are not implemented natively yet"); }
 W rt_p_with_mutex(int32_t fid, W m, W f) { (void)m; (void)f; INTERNAL(fid, "mutexes are not implemented natively yet"); }
 enum { CAF_UNINIT = 0, CAF_DONE = 1, CAF_DONE_MAIN = 2 };
@@ -1726,7 +1844,11 @@ W rt_p_hash(int32_t fid, W w0) {
         case T_FLOAT: { uint64_t bits; memcpy(&bits, &AS(Flt, w)->x, 8); fnv_word(&fnv, 7); fnv_word(&fnv, bits); break; }
         case T_ARRAY: { Arr *a = AS(Arr, w); fnv_word(&fnv, 8); fnv_word(&fnv, (uint64_t)a->len); for (int64_t i = a->len - 1; i >= 0; i--) HPUSH(a->buf[i]); break; }
         case T_REF: fnv_word(&fnv, 9); HPUSH(AS(RefO, w)->v); break;
-        case T_CLOSURE: free(st); INTERNAL(fid, "hash reached a value it cannot hash");
+        case T_CLOSURE:
+        case T_TASK:
+        case T_SCOPE:
+        case T_CHAN:
+        case T_MUTEX: free(st); INTERNAL(fid, "hash reached a value it cannot hash");
         default: fnv_word(&fnv, 5); fnv_word(&fnv, h->tag); fnv_word(&fnv, h->arity); for (int i = h->arity - 1; i >= 0; i--) HPUSH(AS(Ctor, w)->f[i]);
         }
     }
@@ -1973,6 +2095,10 @@ W rt_p_show(int32_t fid, W w0) {
         case T_STR: show_str(&out, AS(Str, w)); continue;
         case T_FLOAT: fmt_float(AS(Flt, w)->x, tmp); puts_(&out, tmp); continue;
         case T_CLOSURE: puts_(&out, "<function>"); continue;
+        case T_TASK: puts_(&out, "<task>"); continue;
+        case T_SCOPE: puts_(&out, "<scope>"); continue;
+        case T_CHAN: puts_(&out, "<chan>"); continue;
+        case T_MUTEX: puts_(&out, "<mutex>"); continue;
         case T_ARRAY: puts_(&out, "(array"); items = AS(Arr, w)->buf; n = AS(Arr, w)->len; break;
         case T_REF: puts_(&out, "(ref"); items = &AS(RefO, w)->v; n = 1; break;
         default: puts_(&out, "("); puts_(&out, alang_ctor_names[h->tag]); items = AS(Ctor, w)->f; n = h->arity;

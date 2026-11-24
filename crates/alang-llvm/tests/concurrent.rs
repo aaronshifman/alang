@@ -187,3 +187,61 @@ fn task_faults() {
         "eval.div_by_zero",
     );
 }
+
+const PIPES: &str = "(def produce (fn (c i n) (if (>= i n) (close c) (let ((u (send c i))) (produce c (+ i 1) n)))))\n\
+    (def total (fn (c acc) (match (recv c) ((None) acc) ((Some x) (total c (+ acc x))))))\n";
+
+#[test]
+fn channels() {
+    if !have_clang() {
+        return;
+    }
+    for cap in [0, 1, 4, 100] {
+        let out = agrees(&format!(
+            "{PIPES}(def main (fn () (let ((c (chan {cap}))) (println (show (scope (fn (s) (let ((p (spawn s (fn () (produce c 0 2000))))) (total c 0)))))))))"
+        ));
+        assert_eq!(out, "1999000\n");
+    }
+    // several senders and receivers on one channel
+    let out = agrees(&format!(
+        "{PIPES}(def snd (fn (c i n) (if (>= i n) unit (let ((u (send c i))) (snd c (+ i 1) n)))))\n\
+         (def main (fn () (let ((c (chan 0)) (d (chan 3))) (println (show (scope (fn (s) \
+           (let ((a (spawn s (fn () (scope (fn (t) (let ((x (spawn t (fn () (snd c 0 500)))) (y (spawn t (fn () (snd c 0 500))))) unit))))))\
+                 (k (spawn s (fn () (let ((u (await a))) (close c)))))\
+                 (q (spawn s (fn () (total c 0)))))\
+             (+ (total c 0) (await q))))))))))"
+    ));
+    assert_eq!(out, "249500\n");
+    // a buffered heap value left in a channel is released (the leak check runs on every test)
+    agrees(
+        "(data (Box a) (Box a))\n(def main (fn () (let ((c (chan 3)) (u (send c (Box 1))) (v (send c (Box 2))) (w (recv c))) (println (show w)))))",
+    );
+}
+
+#[test]
+fn channel_faults() {
+    if !have_clang() {
+        return;
+    }
+    faults_alike(
+        "(def main (fn () (let ((c (chan -1))) unit)))",
+        "chan.bad_capacity",
+    );
+    faults_alike(
+        "(def main (fn () (let ((c (chan 1)) (u (close c)) (v (send c 1))) unit)))",
+        "chan.closed",
+    );
+    faults_alike(
+        "(def main (fn () (let ((c (chan 1)) (u (close c)) (v (close c))) unit)))",
+        "chan.closed",
+    );
+    faults_alike(
+        "(def main (fn () (let ((r (ref 1)) (c (chan 1)) (u (send c (fn (u) (ref-get r))))) unit)))",
+        "task.not_sendable",
+    );
+    // the sendability check comes before the closed check, as in the interpreter
+    faults_alike(
+        "(def main (fn () (let ((r (ref 1)) (c (chan 1)) (u (close c)) (v (send c (fn (u) (ref-get r))))) unit)))",
+        "task.not_sendable",
+    );
+}

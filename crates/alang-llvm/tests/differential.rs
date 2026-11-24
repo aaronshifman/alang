@@ -132,9 +132,15 @@ fn faults_match_the_interpreter() {
             "eval.stack_overflow",
         ),
     ];
+    // A generous wall-clock budget: under load, the default 5 s could turn the deep recursion
+    // of the stack-overflow case into `eval.timeout`.
+    let config = Config {
+        timeout: std::time::Duration::from_secs(300),
+        ..Config::default()
+    };
     for (src, code) in cases {
         let c = codebase(src);
-        let ds = eval(&c, "(main unit)", &Config::default()).unwrap_err();
+        let ds = eval(&c, "(main unit)", &config).unwrap_err();
         assert_eq!(ds[0].code, code, "interpreter: {src}");
         let (_, err, status) = native(&c, &[]);
         assert_eq!(status, 101, "{src}: {err}");

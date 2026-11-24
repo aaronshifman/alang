@@ -1,6 +1,6 @@
 //! Reference-counting insertion: the ownership contract in `ir.rs`, applied by liveness.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ir::*;
 
@@ -70,8 +70,51 @@ fn live_at_term(t: &Term, live_in: &[Set]) -> Set {
     }
 }
 
+/// The references a frame of `f` owns while paused inside statement `pc - 1` of `block`
+/// (spec §6.3), one entry per reference: what unwinding must dec. Statements before `pc - 1`
+/// ran fully. The paused one (a call, or a primitive that faulted or was cancelled) has
+/// consumed its consuming uses but not defined its result. `live` is `liveness(f)` of the
+/// final, reference-counted IR.
+pub fn owned_at(f: &Fun, live: &[Set], block: BlockId, pc: usize) -> Vec<Var> {
+    let b = &f.blocks[block as usize];
+    let mut n: BTreeMap<Var, u32> = BTreeMap::new();
+    let entry_params: &[Var] = if block == 0 { &f.params } else { &[] };
+    for v in live[block as usize]
+        .iter()
+        .chain(&b.params)
+        .chain(entry_params)
+    {
+        n.insert(*v, 1);
+    }
+    fn take(n: &mut BTreeMap<Var, u32>, v: Var) {
+        if let Some(c) = n.get_mut(&v) {
+            *c -= 1;
+            if *c == 0 {
+                n.remove(&v);
+            }
+        }
+    }
+    for (i, st) in b.stmts[..pc].iter().enumerate() {
+        match st {
+            Stmt::Inc(v) => *n.entry(*v).or_default() += 1,
+            Stmt::Dec(v) => take(&mut n, *v),
+            Stmt::Let(d, op) => {
+                for c in consumed(op) {
+                    take(&mut n, c);
+                }
+                if i + 1 < pc {
+                    *n.entry(*d).or_default() += 1;
+                }
+            }
+        }
+    }
+    n.into_iter()
+        .flat_map(|(v, c)| std::iter::repeat_n(v, c as usize))
+        .collect()
+}
+
 /// `live_in[b]`: the variables used in or after `b` before being redefined (not `b`'s params).
-fn liveness(f: &Fun) -> Vec<Set> {
+pub fn liveness(f: &Fun) -> Vec<Set> {
     let mut live_in = vec![Set::new(); f.blocks.len()];
     loop {
         let mut changed = false;
@@ -376,5 +419,50 @@ mod tests {
             1,
         );
         assert_eq!(after(f)[0], [Stmt::Inc(0)]);
+    }
+
+    #[test]
+    fn owned_at_counts_references_up_to_the_paused_statement() {
+        // f(x0) = let v1 = string-length x0 in let v2 = f(x0, x0) in v2
+        let mut f = fun(
+            vec![0],
+            vec![block(
+                vec![],
+                vec![
+                    Stmt::Let(
+                        1,
+                        Op::Prim {
+                            prim: Prim::StringLength,
+                            args: vec![0],
+                        },
+                    ),
+                    Stmt::Let(
+                        2,
+                        Op::Call {
+                            fun: 0,
+                            args: vec![0, 0],
+                        },
+                    ),
+                ],
+                Term::Ret(2),
+            )],
+            3,
+        );
+        insert_fun(&mut f);
+        let call = Stmt::Let(
+            2,
+            Op::Call {
+                fun: 0,
+                args: vec![0, 0],
+            },
+        );
+        assert_eq!(f.blocks[0].stmts[1..], [Stmt::Dec(1), Stmt::Inc(0), call]);
+        let live = liveness(&f);
+        // Faulting in `string-length`: x0 is still owned, v1 isn't defined.
+        assert_eq!(owned_at(&f, &live, 0, 1), [0]);
+        // Just after the inc: two references to x0.
+        assert_eq!(owned_at(&f, &live, 0, 3), [0, 0]);
+        // Paused in the call: both references went to the callee.
+        assert_eq!(owned_at(&f, &live, 0, 4), Vec::<Var>::new());
     }
 }

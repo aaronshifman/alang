@@ -72,3 +72,51 @@ fn runtime_frames_release_what_they_hold() {
         "eval.panic",
     );
 }
+
+/// `ll` without the `rt_dec` calls in its landing pads, and how many it removed.
+fn strip_pad_decs(ll: &str) -> (String, usize) {
+    let (mut out, mut removed, mut in_pad) = (String::new(), 0, false);
+    for line in ll.lines() {
+        let t = line.trim_start();
+        if line.starts_with("lp") && line.ends_with(':') {
+            in_pad = true;
+        } else if t.starts_with("resume ") {
+            in_pad = false;
+        } else if in_pad && t.starts_with("call void @rt_dec(") {
+            removed += 1;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, removed)
+}
+
+/// The leak check really runs after main faults: with the landing pads' decs removed from the IR,
+/// the unwound frames leak, and that is reported instead of the fault.
+#[test]
+fn leaks_after_a_root_fault_are_reported() {
+    if !have_clang() {
+        return;
+    }
+    let c = codebase(&format!(
+        "{LIST}(def g (fn (n xs) (if (<= n 0) (panic \"boom\") (Cons (show n) (g (- n 1) (Cons \"x\" xs))))))\n\
+         (def main (fn () (let ((l (g 20 (Nil)))) unit)))"
+    ));
+    let removed = std::cell::Cell::new(0);
+    let b = build_main_edited(&c, |ll| {
+        let (out, n) = strip_pad_decs(ll);
+        removed.set(n);
+        out
+    });
+    assert!(removed.get() > 0, "no landing pad decs anything");
+    for threads in [1, 8] {
+        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+        assert_eq!(r.code, 101, "{}", r.stderr);
+        assert!(
+            r.stderr.starts_with("error[internal]: ") && r.stderr.ends_with(" objects leaked\n"),
+            "{}",
+            r.stderr
+        );
+    }
+}

@@ -56,6 +56,17 @@ pub fn build_main(c: &Codebase) -> Binary {
     Binary { dir, path }
 }
 
+/// `build_main`, with the LLVM IR passed through `edit` before it is compiled.
+pub fn build_main_edited(c: &Codebase, edit: impl Fn(&str) -> String) -> Binary {
+    let dir = fresh_dir();
+    let path = dir.join("prog");
+    let ll = build(c, "main", &path)
+        .unwrap_or_else(|ds| panic!("{ds:#?}"))
+        .ll;
+    alang_llvm::compile(&edit(&ll), &path).unwrap_or_else(|d| panic!("{d:#?}"));
+    Binary { dir, path }
+}
+
 /// `build_main` with the sanitizer `kind` (`thread` or `address`).
 pub fn build_sanitized(c: &Codebase, kind: &str) -> Binary {
     let dir = fresh_dir();
@@ -173,7 +184,8 @@ pub fn agrees_in(src: &str, dir: &std::path::Path) -> String {
     agrees_with(src, Some(dir))
 }
 
-/// Fault codes agree with the interpreter, natively under 1 and 8 workers.
+/// Fault codes agree with the interpreter, natively under 1 and 8 workers. The fault is all of
+/// stderr, so the leak check that runs before it is printed (C4 plan, B5) found nothing.
 pub fn faults_alike(src: &str, code: &str) -> String {
     let c = codebase(src);
     assert_eq!(interp(&c), Err(code.to_string()), "interpreter: {src}");
@@ -187,6 +199,14 @@ pub fn faults_alike(src: &str, code: &str) -> String {
             "{src}: {}",
             r.stderr
         );
+        // One line (a deadlock report lists the blocked tasks on indented lines after it), so a
+        // leak report or a second fault can't hide behind the fault.
+        let extra = r
+            .stderr
+            .lines()
+            .skip(1)
+            .filter(|l| code != "deadlock" || !l.starts_with("  "));
+        assert_eq!(extra.count(), 0, "{src}: {}", r.stderr);
         msg = r.stderr;
     }
     msg

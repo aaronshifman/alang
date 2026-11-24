@@ -999,7 +999,8 @@ static void task_finish(Task *t);
 static void (*on_caught)(Task *); /* tests/rt/unwind.c only: replaces fiber_end */
 __attribute__((noreturn)) static void fiber_end(Task *t);
 /* Stops at fiber_main's frame, recognized by its CFA (deeper frames have smaller ones). The
- * unwinder's own frames stay on the fiber stack, which is retired with it. */
+ * unwinder's own frames stay on the fiber stack, which is retired with it. Reaching the end of the
+ * stack without passing fiber_main cannot happen; if it did, it is treated as caught. */
 static _Unwind_Reason_Code unwind_stop(int version, _Unwind_Action actions, _Unwind_Exception_Class cls,
                                        struct _Unwind_Exception *e, struct _Unwind_Context *ctx, void *param) {
     (void)version;
@@ -1144,7 +1145,8 @@ static int32_t task_site(void) {
     return t && t != &root_task ? t->site : INT32_MIN;
 }
 
-/* Codes that end the run at once instead of unwinding (C4 plan, B3; interpreter R8). */
+/* Codes that end the run at once instead of unwinding (C4 plan, B3; interpreter R8). Out of
+ * memory may be raised through rt_fault (allocation limits, OOM), but it never unwinds. */
 static int run_ending(const char *code) {
     return !strcmp(code, "internal") || !strcmp(code, "eval.out_of_memory") || !strcmp(code, "deadlock");
 }
@@ -1492,6 +1494,7 @@ W rt_p_with_mutex(int32_t fid, W m, W f) {
         park(&o->lock, "with-mutex", fid);
         lock(&o->lock);
     }
+    /* From here until the guard is armed, nothing may raise: the mutex would stay held. */
     o->held = 1;
     W v = o->v;
     rt_inc(v);

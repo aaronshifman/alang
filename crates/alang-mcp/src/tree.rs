@@ -383,6 +383,22 @@ pub fn write_mount(b: &Bundle, tmp: &Path, mount: &str) -> Result<(), Diagnostic
     write_bundle_into(b, &d)
 }
 
+/// The one name segment the directory name `name` spells: it must decode, hold no `.`, and be
+/// written exactly as `encode_component` writes it, so that no directory aliases another.
+fn dir_segment(name: &str) -> Result<String, String> {
+    let seg = decode_component(name)?;
+    if seg.is_empty() || seg.contains('.') {
+        return Err(format!("`{name}` is not one name segment"));
+    }
+    if encode_component(&seg) != name {
+        return Err(format!(
+            "`{name}` is not the canonical spelling of `{seg}` (`{}`)",
+            encode_component(&seg)
+        ));
+    }
+    Ok(seg)
+}
+
 fn bad_bundle(why: String) -> Diagnostic {
     Diagnostic::new("lib.bad_bundle", why)
         .hint("a bundle is a directory written by `alang lib pack`")
@@ -437,7 +453,7 @@ pub fn read_bundle(dir: &Path) -> Result<Bundle, Vec<Diagnostic>> {
     let deps_dir = dir.join(DEPS);
     if deps_dir.is_dir() {
         for (name, path) in subdirs(&deps_dir).map_err(|d| vec![d])? {
-            let key = decode_component(&name)
+            let key = dir_segment(&name)
                 .map_err(|why| vec![bad_bundle(format!("`{}`: {why}", path.display()))])?;
             deps.push((key, read_bundle(&path)?));
         }
@@ -459,11 +475,25 @@ pub fn read_mounts(dir: &Path) -> Result<Vec<(String, Bundle)>, Vec<Diagnostic>>
         out: &mut Vec<(String, Bundle)>,
     ) -> Result<(), Vec<Diagnostic>> {
         if d.join(MANIFEST).is_file() {
+            if segs.is_empty() {
+                return Err(vec![
+                    Diagnostic::new(
+                        "import.bad_path",
+                        format!(
+                            "`{}` is a bundle directly in `{MOUNTS}/`, which names no mount",
+                            d.display()
+                        ),
+                    )
+                    .hint(format!(
+                        "put it at `{MOUNTS}/<seg>/…/`, one directory per mount segment"
+                    )),
+                ]);
+            }
             out.push((segs.join("."), read_bundle(d)?));
             return Ok(());
         }
         for (name, path) in subdirs(d).map_err(|d| vec![d])? {
-            let seg = decode_component(&name).map_err(|why| {
+            let seg = dir_segment(&name).map_err(|why| {
                 vec![Diagnostic::new(
                     "import.bad_path",
                     format!("`{}`: {why}", path.display()),
@@ -1258,6 +1288,17 @@ mod tests {
         write_bundle(&b, &dir).unwrap();
         std::fs::rename(dir.join("lib/b"), dir.join("lib/%FF")).unwrap();
         assert_eq!(read_bundle(&dir).unwrap_err()[0].code, "lib.bad_bundle");
+        // Nor may it alias another one: `%62` decodes to `b` but is not how `b` is written, and
+        // a key never holds a `.`.
+        for alias in ["%62", "a%2Eb"] {
+            write_bundle(&b, &dir).unwrap();
+            std::fs::rename(dir.join("lib/b"), dir.join("lib").join(alias)).unwrap();
+            assert_eq!(
+                read_bundle(&dir).unwrap_err()[0].code,
+                "lib.bad_bundle",
+                "{alias}"
+            );
+        }
         // A directory that is neither empty nor a bundle is refused.
         let foreign = root.join("foreign");
         std::fs::create_dir_all(&foreign).unwrap();
@@ -1295,6 +1336,24 @@ mod tests {
                 ("vendor.x%y".to_string(), fresh(b.clone()))
             ]
         );
+        // A segment must be written as `encode_component` writes it, and hold no `.`, so that
+        // no path aliases another mount.
+        for (from, to) in [("libs/lib", "libs/%6Cib"), ("libs/lib/b", "libs/lib%2Eb")] {
+            std::fs::rename(out.join(from), out.join(to)).unwrap();
+            assert_eq!(
+                read_mounts(&out).unwrap_err()[0].code,
+                "import.bad_path",
+                "{to}"
+            );
+            std::fs::rename(out.join(to), out.join(from)).unwrap();
+        }
+        // A bundle directly in `libs/` would be mounted at the empty name.
+        let bare = root.join("bare");
+        write_tree(&[], &[], &[], &bare, &|tmp| {
+            write_bundle_into(&b, &tmp.join(MOUNTS))
+        })
+        .unwrap();
+        assert_eq!(read_mounts(&bare).unwrap_err()[0].code, "import.bad_path");
         // An export with no `libs/` has no mounts, and a re-export over one is allowed.
         assert!(read_mounts(&root).unwrap().is_empty());
         write_tree(&[], &[], &[], &out, &|_| Ok(())).unwrap();

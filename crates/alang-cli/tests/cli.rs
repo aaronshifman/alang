@@ -1372,7 +1372,10 @@ fn lib_pack_install_upgrade_remove() {
     status(&o, 1);
     assert!(stderr(&o).contains("lib.read_only"), "{}", stderr(&o));
     assert!(
-        stderr(&o).contains("alang lib unmount --codebase <file> lib.mylib --keep"),
+        stderr(&o).contains(
+            "install a new version (`lib_upgrade` / `alang lib upgrade`), or run \
+             `alang lib unmount --codebase <file> lib.mylib --keep` to edit it in place"
+        ),
         "{}",
         stderr(&o)
     );

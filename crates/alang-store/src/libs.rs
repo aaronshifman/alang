@@ -117,7 +117,9 @@ impl Manifest {
                 .strip_prefix("[deps.")
                 .and_then(|h| h.strip_suffix(']'))
             {
-                if !(alang_syntax::segments(h).len() == 1 && alang_syntax::is_valid_symbol(h))
+                // One segment, with no `.` at all: `segments` reads `.` and `.a` as one.
+                if h.contains('.')
+                    || !(alang_syntax::segments(h).len() == 1 && alang_syntax::is_valid_symbol(h))
                     || sections.iter().any(|(s, _)| s == h)
                 {
                     return Err(bad());
@@ -287,7 +289,7 @@ pub(crate) fn refuse_read_only_in(libs: &[Lib], name: &str) -> DbResult<()> {
         )
         .at_path(&alang_syntax::AstPath::root(name))
         .hint(format!(
-            "install a new version with lib_upgrade, or run \
+            "install a new version (`lib_upgrade` / `alang lib upgrade`), or run \
              `alang lib unmount --codebase <file> {m} --keep` to edit it in place"
         ))),
     }
@@ -1608,11 +1610,18 @@ mod tests {
             format!(
                 "name = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n[deps.p]\nversion = \"1\"\nstate = \"{st}\"\n[deps.p]\nversion = \"1\"\nstate = \"{st}\"\n"
             ),
+            format!(
+                "name = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n[deps..]\nversion = \"1\"\nstate = \"{st}\"\n"
+            ),
+            format!(
+                "name = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n[deps..a]\nversion = \"1\"\nstate = \"{st}\"\n"
+            ),
             format!("name = \"a\\nb\"\nversion = \"1\"\nstate = \"{st}\"\n"),
             format!("name = \"a\\tb\"\nversion = \"1\"\nstate = \"{st}\"\n"),
             format!("name = \"a\"b\"\nversion = \"1\"\nstate = \"{st}\"\n"),
         ] {
-            assert!(Manifest::parse(&bad).is_err(), "{bad:?}");
+            let e = Manifest::parse(&bad).expect_err(&bad);
+            assert_eq!(e.code, "lib.bad_bundle", "{bad:?}");
         }
         let ok = format!("# a comment\n\nname = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n");
         assert!(Manifest::parse(&ok).is_ok());

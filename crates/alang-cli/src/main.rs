@@ -777,7 +777,9 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
             }
             ("upgrade", Some((b, source))) => {
                 let u = st.cb.upgrade(&args[0], &b, &source, dry_run)?;
-                st.cache.clear();
+                if !dry_run {
+                    st.cache.clear();
+                }
                 vec![alang_mcp::tools::upgrade_json(&u).to_string()]
             }
             ("remove", _) => {

@@ -174,7 +174,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a data type or definition: its canonical source and its item. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results); a law gets \"checks\". A locked spec property or law also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\"}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?, \"checks\"?, \"notes\"?}.", one_at_a_time!()),
+        description = concat!("Show a data type or definition: its canonical source and its item. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results); a law gets \"checks\". A locked spec property or law also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\", \"helpers_unknown\"? (true when the approved version is not in this codebase, as after an import; moved_helpers is then empty)}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?, \"checks\"?, \"notes\"?}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

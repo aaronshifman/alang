@@ -298,11 +298,15 @@ fn checks_json(rs: &[CheckResult]) -> Value {
 }
 
 fn lock_json(v: &alang_store::LockView) -> Value {
-    json!({
+    let mut j = json!({
         "state": v.state.as_str(),
         "approved_source": v.approved_source,
         "moved_helpers": v.moved_helpers,
-    })
+    });
+    if v.helpers_unknown {
+        j["helpers_unknown"] = json!(true);
+    }
+    j
 }
 
 /// The `checks` of a mutation's reply. A check that errors or panics must not fail the

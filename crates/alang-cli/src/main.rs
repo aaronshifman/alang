@@ -591,25 +591,18 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     let cb = alang_store::Codebase::open(&codebase).map_err(|d| fail(&[d]))?;
     let sources = cb.sources().map_err(|d| fail(&[d]))?;
     let notes = cb.all_notes().map_err(|d| fail(&[d]))?;
-    let mut locks = Vec::new();
-    for l in cb.locks().map_err(|d| fail(&[d]))? {
-        // The approved source is recorded with the lock; fall back to the row's current one.
-        let source = match cb.lock_view(l.kind, &l.name).map_err(|d| fail(&[d]))? {
-            Some(v) if v.approved_source.is_some() => v.approved_source.unwrap_or_default(),
-            _ => sources
-                .iter()
-                .find(|s| s.kind == l.kind && s.name == l.name)
-                .map(|s| s.source.clone())
-                .unwrap_or_default(),
-        };
-        locks.push(tree::LockLine {
+    let locks: Vec<tree::LockLine> = cb
+        .locks()
+        .map_err(|d| fail(&[d]))?
+        .into_iter()
+        .map(|l| tree::LockLine {
             kind: l.kind,
             name: l.name,
             at: l.at,
             locked_at: l.locked_at,
-            source,
-        });
-    }
+            source: l.source,
+        })
+        .collect();
     drop(cb);
     tree::write_tree(&sources, &notes, &locks, &dir).map_err(|ds| fail(&ds))?;
     println!("exported {} names to {}", sources.len(), dir.display());

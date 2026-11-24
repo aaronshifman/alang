@@ -503,6 +503,19 @@ pub fn render_locks(locks: &[LockLine]) -> String {
         .collect()
 }
 
+/// Whether `t` starts like `YYYY-MM-DDTHH:MM:SS` and ends with `Z`, a fraction or an offset.
+fn looks_like_time(t: &str) -> bool {
+    let b = t.as_bytes();
+    b.len() >= 20
+        && b[..19].iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b'T',
+            13 | 16 => *c == b':',
+            _ => c.is_ascii_digit(),
+        })
+        && matches!(b[19], b'Z' | b'.' | b'+' | b'-')
+}
+
 pub fn parse_locks(text: &str) -> Result<Vec<LockLine>, String> {
     let mut out = Vec::new();
     for (i, line) in text
@@ -527,6 +540,22 @@ pub fn parse_locks(text: &str) -> Result<Vec<LockLine>, String> {
         let hash = Hash::from_hex(h).ok_or_else(bad)?;
         let idx: u32 = idx.parse().map_err(|_| bad())?;
         let source: String = serde_json::from_str(src).map_err(|_| bad())?;
+        if !looks_like_time(at) {
+            return Err(format!(
+                "line {}: `{at}` is not an RFC 3339 time like 2026-11-24T10:15:00Z",
+                i + 1
+            ));
+        }
+        if out
+            .iter()
+            .any(|l: &LockLine| l.kind == kind && l.name == *name)
+        {
+            return Err(format!(
+                "line {}: the {} `{name}` is locked twice",
+                i + 1,
+                kind.as_str()
+            ));
+        }
         out.push(LockLine {
             kind,
             name: name.to_string(),
@@ -981,6 +1010,15 @@ mod tests {
         }
         let h = "ab".repeat(32);
         assert!(parse_locks(&format!("law a {h} 1 t unquoted\n")).is_err());
+        // A bad time, and a name locked twice.
+        assert!(parse_locks(&format!("law a {h} 1 yesterday \"s\"\n")).is_err());
+        let line = format!("law a {h} 1 2026-11-24T10:15:00Z \"s\"\n");
+        assert!(parse_locks(&line).is_ok());
+        let err = parse_locks(&format!("{line}{line}")).unwrap_err();
+        assert!(err.contains("`a` is locked twice"), "{err}");
+        // The same name as a spec row and as a law is fine.
+        let both = format!("{line}spec a {h} 1 2026-11-24T10:15:00Z \"s\"\n");
+        assert_eq!(parse_locks(&both).unwrap().len(), 2);
     }
 
     #[test]

@@ -396,3 +396,24 @@ fn restoring_locks() {
         "import.unknown_lock"
     );
 }
+
+#[test]
+fn a_lock_restored_at_an_absent_member_has_unknown_helpers() {
+    let mut c = cb();
+    let mut at = c.lock("l").unwrap()[0].at;
+    at.hash.0[0] ^= 0xff;
+    c.restore_lock(Kind::Law, "l", at, "2026-01-01T00:00:00Z", "(law l ...)")
+        .unwrap();
+    let v = c.lock_view(Kind::Law, "l").unwrap().unwrap();
+    assert_eq!(v.state, LockState::Drifted);
+    assert!(v.helpers_unknown);
+    assert!(v.moved_helpers.is_empty());
+    // An ordinary lock knows its helpers.
+    c.lock("id").unwrap();
+    assert!(
+        !c.lock_view(Kind::Spec, "id/ok")
+            .unwrap()
+            .unwrap()
+            .helpers_unknown
+    );
+}

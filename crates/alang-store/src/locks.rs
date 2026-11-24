@@ -43,6 +43,8 @@ pub struct Lock {
     /// When it was locked or last re-approved, as `YYYY-MM-DDTHH:MM:SSZ`.
     pub locked_at: String,
     pub state: LockState,
+    /// The approved source recorded with the lock.
+    pub source: String,
 }
 
 pub(crate) fn get_lock(
@@ -168,12 +170,14 @@ pub(crate) fn all_locks(conn: &Connection) -> DbResult<Vec<Lock>> {
             let (at, locked_at) = get_lock(conn, kind, &name)?
                 .ok_or_else(|| internal("a lock vanished while being listed"))?;
             let state = state_of(conn, kind, &name, at)?;
+            let source = lock_source(conn, kind, &name)?.unwrap_or_default();
             out.push(Lock {
                 kind,
                 name,
                 at,
                 locked_at,
                 state,
+                source,
             });
         }
     }
@@ -214,20 +218,24 @@ impl Codebase {
         }
         let at = crate::notes::now();
         let tx = self.conn.savepoint().map_err(internal)?;
+        let mut sources = Vec::new();
         for (kind, n, m) in &rows {
             let source = name_source(&tx, *kind, n)?
                 .ok_or_else(|| internal(format!("`{n}` has no source to lock")))?;
             put_lock(&tx, *kind, n, *m, &at, &source)?;
+            sources.push(source);
         }
         tx.commit().map_err(internal)?;
         Ok(rows
             .into_iter()
-            .map(|(kind, name, at_m)| Lock {
+            .zip(sources)
+            .map(|((kind, name, at_m), source)| Lock {
                 kind,
                 name,
                 at: at_m,
                 locked_at: at.clone(),
                 state: LockState::Locked,
+                source,
             })
             .collect())
     }
@@ -417,6 +425,9 @@ pub struct LockView {
     /// The display names of the dependencies that differ between the approved and the current
     /// member, sorted.
     pub moved_helpers: Vec<String>,
+    /// True when the approved member is not in this codebase (an imported drifted lock), so
+    /// which helpers moved cannot be known and `moved_helpers` is empty.
+    pub helpers_unknown: bool,
 }
 
 /// Whether `name` occurs in `source` as a whole symbol.
@@ -499,7 +510,9 @@ impl Codebase {
         let state = state_of(&self.conn, kind, name, at)?;
         let approved_source = lock_source(&self.conn, kind, name)?;
         let mut moved_helpers = Vec::new();
-        if let Some(now) = get_name(&self.conn, kind, name)?
+        let helpers_unknown = member(&self.conn, at)?.is_none();
+        if !helpers_unknown
+            && let Some(now) = get_name(&self.conn, kind, name)?
             && now != at
         {
             let before: BTreeSet<MemberRef> = dependencies(&self.conn, at)?.into_iter().collect();
@@ -514,6 +527,7 @@ impl Codebase {
             state,
             approved_source,
             moved_helpers,
+            helpers_unknown,
         }))
     }
 }

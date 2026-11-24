@@ -869,55 +869,76 @@ fn locks_round_trip_through_export() {
             .status
             .success()
     );
-    assert!(
-        alang(&["lock", "--codebase", db, "sort-sorted"])
-            .status
-            .success()
-    );
+    for name in ["sort", "sort-sorted"] {
+        assert!(alang(&["lock", "--codebase", db, name]).status.success());
+    }
     let tree = dir.join("tree");
-    let o = alang(&["export", "--codebase", db, tree.to_str().unwrap()]);
+    let tree_s = tree.to_str().unwrap();
+    let o = alang(&["export", "--codebase", db, tree_s]);
     assert!(o.status.success(), "{}", stderr(&o));
     let text = std::fs::read_to_string(tree.join("locks.txt")).unwrap();
-    assert!(text.starts_with("law sort-sorted "), "{text}");
-    let db2 = dir.join("c2.db");
-    let o = alang(&[
-        "import",
-        "--codebase",
-        db2.to_str().unwrap(),
-        tree.to_str().unwrap(),
-    ]);
+    assert!(text.contains("\nlaw sort-sorted "), "{text}");
+    assert!(text.starts_with("spec sort/sorted "), "{text}");
+    let import = |name: &str| {
+        let p = dir.join(name);
+        (
+            alang(&["import", "--codebase", p.to_str().unwrap(), tree_s]),
+            p,
+        )
+    };
+    let (o, db2) = import("c2.db");
     assert!(o.status.success(), "{}", stderr(&o));
     let o = alang(&["locks", "--codebase", db2.to_str().unwrap()]);
-    assert!(
-        stdout(&o).starts_with("law sort-sorted locked "),
-        "{}",
-        stdout(&o)
-    );
+    let shown = stdout(&o);
+    assert!(shown.starts_with("spec sort/sorted locked "), "{shown}");
+    assert!(shown.contains("law sort-sorted locked "), "{shown}");
     // The approved source travels with the lock.
+    let tree2 = dir.join("tree2");
     let o = alang(&[
         "export",
         "--codebase",
         db2.to_str().unwrap(),
-        dir.join("tree2").to_str().unwrap(),
+        tree2.to_str().unwrap(),
     ]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(
-        std::fs::read_to_string(dir.join("tree2/locks.txt")).unwrap(),
+        std::fs::read_to_string(tree2.join("locks.txt")).unwrap(),
         text
     );
-    // A lock for a row the tree does not define is refused.
+
+    // A lock approved at another member imports as drifted.
+    let spec_line = text.lines().next().unwrap();
+    let hash = spec_line.split(' ').nth(2).unwrap();
+    let other = if hash.starts_with('0') { "1" } else { "0" };
+    let moved = spec_line.replacen(hash, &format!("{other}{}", &hash[1..]), 1);
+    std::fs::write(tree.join("locks.txt"), text.replacen(spec_line, &moved, 1)).unwrap();
+    let (o, db4) = import("c4.db");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let shown = stdout(&alang(&["locks", "--codebase", db4.to_str().unwrap()]));
+    assert!(shown.starts_with("spec sort/sorted drifted "), "{shown}");
+    assert!(shown.contains("law sort-sorted locked "), "{shown}");
+
+    // A lock for a row the tree does not define is refused, and no codebase is left behind.
     std::fs::write(
         tree.join("locks.txt"),
         text.replace("sort-sorted", "missing"),
     )
     .unwrap();
-    let db3 = dir.join("c3.db");
-    let o = alang(&[
-        "import",
-        "--codebase",
-        db3.to_str().unwrap(),
-        tree.to_str().unwrap(),
-    ]);
+    let (o, db3) = import("c3.db");
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("import.unknown_lock"), "{}", stderr(&o));
+    assert!(!db3.exists());
+
+    // A malformed or duplicated `locks.txt` is refused.
+    for (i, bad) in ["garbage\n".to_string(), format!("{text}{text}")]
+        .iter()
+        .enumerate()
+    {
+        std::fs::write(tree.join("locks.txt"), bad).unwrap();
+        let (o, p) = import(&format!("bad{i}.db"));
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr(&o).contains("import.bad_locks"), "{}", stderr(&o));
+        assert!(!p.exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

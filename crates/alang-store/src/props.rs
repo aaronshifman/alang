@@ -159,7 +159,7 @@ fn int_instance(ty: &SType) -> SType {
 
 /// `(fn (TARGET) (let ((TARGET (the T' TARGET))) BODY))`: the property, with the implementation
 /// under test as its first parameter.
-fn with_self(target: &str, ty: &SType, body: &Expr) -> Expr {
+pub(crate) fn with_self(target: &str, ty: &SType, body: &Expr) -> Expr {
     Expr::Fn(
         vec![target.to_string()],
         Box::new(Expr::Let(

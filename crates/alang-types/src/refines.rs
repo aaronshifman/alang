@@ -30,6 +30,8 @@ impl std::fmt::Display for Position {
 pub struct Refined {
     pub checked: CheckedDef,
     pub mapped: Vec<Position>,
+    /// The property expression `checked` was checked from.
+    pub expr: Expr,
 }
 
 /// The type of the term `name`, instantiated in `tvs`; for an unknown name, the checker's own
@@ -262,7 +264,11 @@ pub fn elaborate_refines(env: &Env, r: &RefinesDecl) -> Result<Refined, Vec<Diag
             })
             .collect::<Vec<_>>()
     })?;
-    Ok(Refined { checked, mapped })
+    Ok(Refined {
+        checked,
+        mapped,
+        expr: property,
+    })
 }
 
 /// The property expression (see the module comment).

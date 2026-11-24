@@ -1,0 +1,853 @@
+//! Source maps (debugger spec §2): each HIR node of a member's body, paired with the surface
+//! expression it came from, by walking the re-parsed stored source and the HIR in lockstep.
+//! Nothing here is stored or hashed.
+
+use alang_syntax::{
+    AstPath, Diagnostic, Expr, Form, Lit, Name, Pattern, Sexpr, TopLevel, parse_eval, parse_forms,
+    prop_name,
+};
+use alang_types::elaborate_refines;
+
+use crate::codebase::Codebase;
+use crate::db::{Kind, MemberRef, internal, member};
+use crate::hash::Hash;
+use crate::hir::{Binder, HCore, HDef, NO_NODE, NodeId, pattern_binders};
+use crate::props::with_self;
+use crate::view::member_name;
+
+/// How long `text` lets a node's source get, in columns.
+const TEXT_WIDTH: usize = 40;
+
+/// One step from a surface expression to a child, named as its path segment.
+#[derive(Debug, Clone, Copy)]
+enum Seg {
+    Head,
+    Arg(u32),
+    FnBody,
+    Bind(u32),
+    LetBody,
+    Cond,
+    Then,
+    Else,
+    Scrutinee,
+    /// `arm[i]/rhs`.
+    Rhs(u32),
+    /// A `the`'s expression.
+    Expr,
+    Quoted,
+    Spliced,
+}
+
+/// A surface expression reached by the walk: its parent's index (`NO_PARENT` for the root)
+/// and the step from there.
+#[derive(Debug, Clone, Copy)]
+struct Surf {
+    parent: u32,
+    seg: Seg,
+}
+
+const NO_PARENT: u32 = u32::MAX;
+
+#[derive(Debug, Clone)]
+struct NodeInfo {
+    /// The surface expression the node came from (an index into `SourceMap.surf`).
+    surf: u32,
+    parent: NodeId,
+    /// Binders this node's parent adds for it (HIR push order), with their source names.
+    enters: Vec<(Binder, String)>,
+    stop: bool,
+}
+
+/// Each HIR node of one body (by `NodeId`) paired with its surface expression, path, the binders
+/// in scope and whether it is a stop.
+#[derive(Debug, Clone)]
+pub struct SourceMap {
+    /// Who the nodes belong to, for `location`: a term name, `Name#short`, or `expr`.
+    name: String,
+    root_path: AstPath,
+    /// The walked surface expression (a def's body, a property's elaboration, an eval expr).
+    root: Expr,
+    /// The surface expressions the nodes came from; paths and expressions are rebuilt from
+    /// these on demand, so a deep body costs memory linear in its size.
+    surf: Vec<Surf>,
+    nodes: Vec<NodeInfo>,
+}
+
+/// What a pending HIR node is paired with.
+enum Item<'a> {
+    Expr(&'a Expr),
+    /// The application of `args[k-1]` in the spine `(f args…)` (`k` = 1 and no `args` for `(f)`).
+    Spine {
+        f: &'a Expr,
+        args: &'a [Expr],
+        k: usize,
+    },
+    /// The `unit` argument of `(f)`.
+    Unit,
+    /// Lambda `i` of `(fn ps body)` (`(fn () body)` has one, binding `_`).
+    Lams {
+        ps: &'a [Name],
+        body: &'a Expr,
+        i: usize,
+    },
+    /// Let `i` of `(let bs body)`.
+    Lets {
+        bs: &'a [(Name, Expr)],
+        body: &'a Expr,
+        i: usize,
+    },
+}
+
+struct Work<'a> {
+    h: &'a HCore,
+    item: Item<'a>,
+    surf: u32,
+    parent: NodeId,
+    enters: Vec<(Binder, String)>,
+    /// Whether this node is the function of an application node.
+    fun_pos: bool,
+}
+
+impl<'a> Work<'a> {
+    fn new(h: &'a HCore, item: Item<'a>, surf: u32, parent: NodeId) -> Self {
+        Work {
+            h,
+            item,
+            surf,
+            parent,
+            enters: Vec::new(),
+            fun_pos: false,
+        }
+    }
+}
+
+fn surface_kind(item: &Item) -> &'static str {
+    match item {
+        Item::Expr(e) => match e {
+            Expr::Lit(_) => "a literal",
+            Expr::Var(_) => "a variable",
+            Expr::Ctor(..) => "a constructor",
+            Expr::App(..) => "an application",
+            Expr::Fn(..) => "a fn",
+            Expr::Let(..) => "a let",
+            Expr::If(..) => "an if",
+            Expr::Match(..) => "a match",
+            Expr::The(..) => "a the",
+            Expr::Quote(_) => "a quote",
+            Expr::Splice(_) => "a splice",
+        },
+        Item::Spine { .. } => "an application",
+        Item::Unit => "the unit argument of an application",
+        Item::Lams { .. } => "a fn",
+        Item::Lets { .. } => "a let",
+    }
+}
+
+fn hir_kind(h: &HCore) -> &'static str {
+    match h {
+        HCore::Lit(_) => "a literal",
+        HCore::Var { .. } => "a variable",
+        HCore::Ref { .. } => "a reference",
+        HCore::Builtin { .. } => "a built-in",
+        HCore::Ctor { .. } => "a constructor",
+        HCore::App(..) => "an application",
+        HCore::Lam { .. } => "a lambda",
+        HCore::Let { .. } => "a let",
+        HCore::If(..) => "an if",
+        HCore::Match { .. } => "a match",
+        HCore::Quote(_) => "a quote",
+        HCore::Splice(_) => "a splice",
+    }
+}
+
+/// The variables pattern `p` binds, left to right.
+fn pattern_vars(p: &Pattern) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut stack = vec![p];
+    while let Some(p) = stack.pop() {
+        match p {
+            Pattern::Var(n) => out.push(n.as_str()),
+            Pattern::Ctor(_, ps) => stack.extend(ps.iter().rev()),
+            Pattern::Wild | Pattern::Lit(_) => {}
+        }
+    }
+    out
+}
+
+/// The child of `e` that `seg` steps to.
+fn step(e: &Expr, seg: Seg) -> Option<&Expr> {
+    Some(match (e, seg) {
+        (Expr::App(f, _), Seg::Head) => f,
+        (Expr::App(_, args) | Expr::Ctor(_, args), Seg::Arg(i)) => args.get(i as usize)?,
+        (Expr::Fn(_, b), Seg::FnBody) => b,
+        (Expr::Let(bs, _), Seg::Bind(i)) => &bs.get(i as usize)?.1,
+        (Expr::Let(_, b), Seg::LetBody) => b,
+        (Expr::If(c, _, _), Seg::Cond) => c,
+        (Expr::If(_, t, _), Seg::Then) => t,
+        (Expr::If(_, _, e), Seg::Else) => e,
+        (Expr::Match(s, _), Seg::Scrutinee) => s,
+        (Expr::Match(_, arms), Seg::Rhs(i)) => &arms.get(i as usize)?.rhs,
+        (Expr::The(_, e), Seg::Expr) => e,
+        (Expr::Quote(e), Seg::Quoted) => e,
+        (Expr::Splice(e), Seg::Spliced) => e,
+        _ => return None,
+    })
+}
+
+fn apply(p: AstPath, seg: Seg) -> AstPath {
+    match seg {
+        Seg::Head => p.head(),
+        Seg::Arg(i) => p.arg(i as usize),
+        Seg::FnBody => p.fn_body(),
+        Seg::Bind(i) => p.bind(i as usize),
+        Seg::LetBody => p.let_body(),
+        Seg::Cond => p.cond(),
+        Seg::Then => p.then_branch(),
+        Seg::Else => p.else_branch(),
+        Seg::Scrutinee => p.scrutinee(),
+        Seg::Rhs(i) => p.arm(i as usize).rhs(),
+        Seg::Expr => p.expr(),
+        Seg::Quoted => p.quoted(),
+        Seg::Spliced => p.spliced(),
+    }
+}
+
+/// The steps from the root to surface expression `s`, root first.
+fn steps_to(surf: &[Surf], mut s: u32) -> Vec<Seg> {
+    let mut segs = Vec::new();
+    while surf[s as usize].parent != NO_PARENT {
+        segs.push(surf[s as usize].seg);
+        s = surf[s as usize].parent;
+    }
+    segs.reverse();
+    segs
+}
+
+fn path_of(root: &AstPath, surf: &[Surf], s: u32) -> AstPath {
+    steps_to(surf, s).into_iter().fold(root.clone(), apply)
+}
+
+impl SourceMap {
+    /// Pairs `hir` (a member's body) with `root`, the surface expression it was checked from at
+    /// `root_path`. An `Err` says where they disagree.
+    pub fn build(
+        name: &str,
+        root_path: AstPath,
+        root: Expr,
+        hir: &HCore,
+    ) -> Result<SourceMap, String> {
+        let mut surf = vec![Surf {
+            parent: NO_PARENT,
+            seg: Seg::Expr,
+        }];
+        let mut nodes: Vec<NodeInfo> = Vec::new();
+        let mut stack = vec![Work::new(hir, Item::Expr(&root), 0, NO_NODE)];
+        while let Some(w) = stack.pop() {
+            let Work {
+                h,
+                mut item,
+                surf: mut s,
+                parent,
+                enters,
+                fun_pos,
+            } = w;
+            // Surface forms that are not HIR nodes of their own, and those that become chains.
+            if let Item::Expr(mut e) = item {
+                loop {
+                    match e {
+                        Expr::The(_, inner) => {
+                            s = sub(&mut surf, s, Seg::Expr);
+                            e = inner;
+                        }
+                        Expr::Let(bs, body) if bs.is_empty() => {
+                            s = sub(&mut surf, s, Seg::LetBody);
+                            e = body;
+                        }
+                        _ => break,
+                    }
+                }
+                item = match e {
+                    Expr::App(f, args) => Item::Spine {
+                        f,
+                        args,
+                        k: args.len().max(1),
+                    },
+                    Expr::Fn(ps, body) => Item::Lams { ps, body, i: 0 },
+                    Expr::Let(bs, body) => Item::Lets { bs, body, i: 0 },
+                    e => Item::Expr(e),
+                };
+            }
+            let id = nodes.len() as NodeId;
+            let mut kids: Vec<Work> = Vec::new();
+            let mut stop = false;
+            let ok = match (&item, h) {
+                (Item::Expr(Expr::Lit(_)), HCore::Lit(_)) => true,
+                (Item::Unit, HCore::Lit(Lit::Unit)) => true,
+                (
+                    Item::Expr(Expr::Var(_)),
+                    HCore::Var { .. } | HCore::Ref { .. } | HCore::Builtin { .. },
+                ) => true,
+                (Item::Expr(Expr::Ctor(_, args)), HCore::Ctor { args: hargs, .. })
+                    if args.len() == hargs.len() =>
+                {
+                    for (i, (a, ha)) in args.iter().zip(hargs).enumerate() {
+                        let c = sub(&mut surf, s, Seg::Arg(i as u32));
+                        kids.push(Work::new(ha, Item::Expr(a), c, id));
+                    }
+                    true
+                }
+                (Item::Spine { f, args, k }, HCore::App(hf, ha)) => {
+                    stop = !fun_pos;
+                    let mut fun = if *k > 1 {
+                        Work::new(hf, Item::Spine { f, args, k: k - 1 }, s, id)
+                    } else {
+                        let c = sub(&mut surf, s, Seg::Head);
+                        Work::new(hf, Item::Expr(f), c, id)
+                    };
+                    fun.fun_pos = true;
+                    kids.push(fun);
+                    if args.is_empty() {
+                        kids.push(Work::new(ha, Item::Unit, s, id));
+                    } else {
+                        let c = sub(&mut surf, s, Seg::Arg(*k as u32 - 1));
+                        kids.push(Work::new(ha, Item::Expr(&args[k - 1]), c, id));
+                    }
+                    true
+                }
+                (Item::Lams { ps, body, i }, HCore::Lam { body: hb, .. }) => {
+                    let n = ps.len().max(1);
+                    let name = ps.get(*i).map_or("_", String::as_str);
+                    let mut kid = if i + 1 < n {
+                        Work::new(hb, Item::Lams { ps, body, i: i + 1 }, s, id)
+                    } else {
+                        let c = sub(&mut surf, s, Seg::FnBody);
+                        Work::new(hb, Item::Expr(body), c, id)
+                    };
+                    kid.enters = vec![(binder(id), name.to_string())];
+                    kids.push(kid);
+                    true
+                }
+                (
+                    Item::Lets { bs, body, i },
+                    HCore::Let {
+                        value, body: hb, ..
+                    },
+                ) => {
+                    stop = *i == 0;
+                    let c = sub(&mut surf, s, Seg::Bind(*i as u32));
+                    kids.push(Work::new(value, Item::Expr(&bs[*i].1), c, id));
+                    let mut kid = if i + 1 < bs.len() {
+                        Work::new(hb, Item::Lets { bs, body, i: i + 1 }, s, id)
+                    } else {
+                        let c = sub(&mut surf, s, Seg::LetBody);
+                        Work::new(hb, Item::Expr(body), c, id)
+                    };
+                    kid.enters = vec![(binder(id), bs[*i].0.clone())];
+                    kids.push(kid);
+                    true
+                }
+                (Item::Expr(Expr::If(c, t, e)), HCore::If(hc, ht, he)) => {
+                    stop = true;
+                    for (x, hx, seg) in [(c, hc, Seg::Cond), (t, ht, Seg::Then), (e, he, Seg::Else)]
+                    {
+                        let cs = sub(&mut surf, s, seg);
+                        kids.push(Work::new(hx, Item::Expr(x), cs, id));
+                    }
+                    true
+                }
+                (
+                    Item::Expr(Expr::Match(scrut, arms)),
+                    HCore::Match {
+                        scrut: hs,
+                        arms: harms,
+                        ..
+                    },
+                ) if arms.len() == harms.len() => {
+                    stop = true;
+                    let c = sub(&mut surf, s, Seg::Scrutinee);
+                    kids.push(Work::new(hs, Item::Expr(scrut), c, id));
+                    for (i, (arm, (hp, hb))) in arms.iter().zip(harms).enumerate() {
+                        let vars = pattern_vars(&arm.pat);
+                        if vars.len() != pattern_binders(hp) as usize {
+                            let at = path_of(&root_path, &surf, s).arm(i).pat();
+                            return Err(format!(
+                                "at {at}: the pattern binds {} variables but the code binds {}",
+                                vars.len(),
+                                pattern_binders(hp)
+                            ));
+                        }
+                        let c = sub(&mut surf, s, Seg::Rhs(i as u32));
+                        let mut kid = Work::new(hb, Item::Expr(&arm.rhs), c, id);
+                        kid.enters = vars
+                            .into_iter()
+                            .enumerate()
+                            .map(|(j, v)| {
+                                (
+                                    Binder {
+                                        node: id,
+                                        arm: i as u32,
+                                        index: j as u32,
+                                    },
+                                    v.to_string(),
+                                )
+                            })
+                            .collect();
+                        kids.push(kid);
+                    }
+                    true
+                }
+                (Item::Expr(Expr::Quote(e)), HCore::Quote(hb)) => {
+                    let c = sub(&mut surf, s, Seg::Quoted);
+                    kids.push(Work::new(hb, Item::Expr(e), c, id));
+                    true
+                }
+                (Item::Expr(Expr::Splice(e)), HCore::Splice(hb)) => {
+                    let c = sub(&mut surf, s, Seg::Spliced);
+                    kids.push(Work::new(hb, Item::Expr(e), c, id));
+                    true
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(format!(
+                    "at {}: the source has {} but the code has {}",
+                    path_of(&root_path, &surf, s),
+                    surface_kind(&item),
+                    hir_kind(h)
+                ));
+            }
+            nodes.push(NodeInfo {
+                surf: s,
+                parent,
+                enters,
+                stop,
+            });
+            stack.extend(kids.into_iter().rev());
+        }
+        Ok(SourceMap {
+            name: name.to_string(),
+            root_path,
+            root,
+            surf,
+            nodes,
+        })
+    }
+
+    /// The map of an evaluated expression `src` (an `eval` source) checked to `def`.
+    pub fn for_expr(src: &str, def: &HDef) -> Result<SourceMap, Diagnostic> {
+        let (_, e) = parse_eval(src)?;
+        SourceMap::build("expr", AstPath::root("expr"), e, &def.body)
+            .map_err(|why| no_map("expr", why))
+    }
+
+    /// The number of nodes (the body's `preorder().len()`).
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Node `n`'s path.
+    pub fn path(&self, n: NodeId) -> AstPath {
+        path_of(&self.root_path, &self.surf, self.nodes[n as usize].surf)
+    }
+
+    /// The surface expression node `n` came from.
+    pub fn expr(&self, n: NodeId) -> &Expr {
+        let mut e = &self.root;
+        for seg in steps_to(&self.surf, self.nodes[n as usize].surf) {
+            e = step(e, seg).expect("the walk recorded only steps that exist");
+        }
+        e
+    }
+
+    /// Node `n`'s source, abbreviated.
+    pub fn text(&self, n: NodeId) -> String {
+        abbreviate(&self.expr(n).to_sexpr(), TEXT_WIDTH)
+    }
+
+    /// `in NAME: TEXT`.
+    pub fn location(&self, n: NodeId) -> String {
+        format!("in {}: {}", self.name, self.text(n))
+    }
+
+    /// Whether node `n` is a stop: an application spine head, an `if`, a `match`, or the first
+    /// `let` of a surface `let`.
+    pub fn is_stop(&self, n: NodeId) -> bool {
+        self.nodes[n as usize].stop
+    }
+
+    /// The binders in scope at `n`, outermost first, with their source names.
+    pub fn scope(&self, n: NodeId) -> Vec<(Binder, String)> {
+        let mut chain = Vec::new();
+        let mut cur = n;
+        while cur != NO_NODE {
+            let info = &self.nodes[cur as usize];
+            chain.push(&info.enters);
+            cur = info.parent;
+        }
+        chain.into_iter().rev().flatten().cloned().collect()
+    }
+
+    /// The outermost node sharing `n`'s path (e.g. the first `Lam` of a `fn`).
+    pub fn outermost(&self, n: NodeId) -> NodeId {
+        let mut cur = n;
+        loop {
+            let info = &self.nodes[cur as usize];
+            if info.parent == NO_NODE || self.nodes[info.parent as usize].surf != info.surf {
+                return cur;
+            }
+            cur = info.parent;
+        }
+    }
+
+    /// Test support: whether surface `expr(n)`'s form fits HIR node `h`.
+    pub fn kind_agrees(&self, n: NodeId, h: &HCore) -> bool {
+        matches!(
+            (self.expr(n), h),
+            (Expr::Lit(_), HCore::Lit(_))
+                | (
+                    Expr::Var(_),
+                    HCore::Var { .. } | HCore::Ref { .. } | HCore::Builtin { .. }
+                )
+                | (Expr::Ctor(..), HCore::Ctor { .. })
+                | (Expr::App(..), HCore::App(..))
+                | (Expr::Fn(..), HCore::Lam { .. })
+                | (Expr::Let(..), HCore::Let { .. })
+                | (Expr::If(..), HCore::If(..))
+                | (Expr::Match(..), HCore::Match { .. })
+                | (Expr::Quote(_), HCore::Quote(_))
+                | (Expr::Splice(_), HCore::Splice(_))
+        ) || matches!((self.expr(n), h), (Expr::App(_, args), HCore::Lit(Lit::Unit)) if args.is_empty())
+    }
+}
+
+/// Records surface expression `seg` steps to from `parent`.
+fn sub(surf: &mut Vec<Surf>, parent: u32, seg: Seg) -> u32 {
+    surf.push(Surf { parent, seg });
+    (surf.len() - 1) as u32
+}
+
+fn binder(node: NodeId) -> Binder {
+    Binder {
+        node,
+        arm: 0,
+        index: 0,
+    }
+}
+
+fn no_map(name: &str, why: impl std::fmt::Display) -> Diagnostic {
+    Diagnostic::new("internal", format!("no source map for `{name}`: {why}"))
+}
+
+/// `s` printed canonically, cut to about `width` columns: lists keep their head and whole
+/// children while they fit, then ` …)`.
+pub fn abbreviate(s: &Sexpr, width: usize) -> String {
+    let full = s.to_string();
+    if full.chars().count() <= width {
+        return full;
+    }
+    match s {
+        Sexpr::List(items) if !items.is_empty() => {
+            let mut out = format!("({}", abbreviate(&items[0], width.saturating_sub(2)));
+            let mut len = out.chars().count();
+            for it in &items[1..] {
+                let t = it.to_string();
+                let tl = t.chars().count();
+                // The child, its space, and the closing paren must fit.
+                if len + 1 + tl + 1 > width {
+                    out.push_str(" …");
+                    break;
+                }
+                out.push(' ');
+                out.push_str(&t);
+                len += 1 + tl;
+            }
+            out.push(')');
+            out
+        }
+        _ => full
+            .chars()
+            .take(width.saturating_sub(1))
+            .chain(['…'])
+            .collect(),
+    }
+}
+
+impl Codebase {
+    /// The source map of stored member `idx` of group `hash`: a definition's body, a law's body
+    /// (a `refines` law's elaboration) or a spec property's wrapped body, each at the path the
+    /// checker gave it.
+    pub fn source_map(&self, hash: &Hash, idx: u32) -> Result<SourceMap, Diagnostic> {
+        let m = MemberRef { hash: *hash, idx };
+        let row =
+            member(&self.conn, m)?.ok_or_else(|| internal(format!("no member {hash}:{idx}")))?;
+        let name = match row.kind {
+            Kind::Data => return Err(no_map(&row.display_name, "it is a data type")),
+            k => member_name(&self.conn, k, m)?,
+        };
+        let defs = self.term_group(hash)?;
+        let def = defs
+            .get(idx as usize)
+            .ok_or_else(|| no_map(&name, "its group has no such member"))?;
+        let forms = parse_forms(&row.source).map_err(|ds| {
+            no_map(
+                &name,
+                format!(
+                    "its source does not parse: {}",
+                    ds.first().map_or("", |d| d.message.as_str())
+                ),
+            )
+        })?;
+        let (root_path, expr) = match (row.kind, forms.into_iter().next()) {
+            (Kind::Term, Some(Form::Top(TopLevel::Def(d)))) => {
+                (AstPath::root(d.name).body(), d.body)
+            }
+            (Kind::Law, Some(Form::Law(l))) => (AstPath::root(l.name).body(), l.body),
+            (Kind::Law, Some(Form::Refines(r))) => {
+                let env = self.env()?;
+                let refined = elaborate_refines(&env, &r).map_err(|ds| {
+                    no_map(
+                        &name,
+                        format!(
+                            "it no longer elaborates: {}",
+                            ds.first().map_or("", |d| d.message.as_str())
+                        ),
+                    )
+                })?;
+                (AstPath::root(r.name).body(), refined.expr)
+            }
+            (Kind::Spec, Some(Form::Spec(s))) if s.props.len() == 1 => {
+                let p = &s.props[0];
+                (
+                    AstPath::root(prop_name(&s.name, &p.name)).body(),
+                    with_self(&s.name, &s.ty, &p.body),
+                )
+            }
+            _ => {
+                return Err(no_map(
+                    &name,
+                    "its stored source is not the form it was stored from",
+                ));
+            }
+        };
+        SourceMap::build(&name, root_path, expr, &def.body).map_err(|why| no_map(&name, why))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Codebase;
+
+    fn map_of(src: &str, name: &str) -> (Codebase, super::SourceMap) {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(src).unwrap_or_else(|d| panic!("{d:#?}"));
+        let (h, i) = cb.eval_context().unwrap().resolver().term(name).unwrap();
+        let m = cb.source_map(&h, i).unwrap_or_else(|d| panic!("{d:#?}"));
+        (cb, m)
+    }
+
+    #[test]
+    fn every_node_of_a_definition_gets_its_path() {
+        let (_, m) = map_of("(def f (fn (x y) (if (< x y) (f y x) x)))", "f");
+        let paths: Vec<String> = (0..m.len() as u32).map(|n| m.path(n).to_string()).collect();
+        assert_eq!(
+            paths,
+            [
+                "f/body",
+                "f/body",         // Lam x, Lam y
+                "f/body/fn-body", // if
+                "f/body/fn-body/cond",
+                "f/body/fn-body/cond",      // App App
+                "f/body/fn-body/cond/head", // <
+                "f/body/fn-body/cond/arg[0]",
+                "f/body/fn-body/cond/arg[1]",
+                "f/body/fn-body/then",
+                "f/body/fn-body/then",
+                "f/body/fn-body/then/head",
+                "f/body/fn-body/then/arg[0]",
+                "f/body/fn-body/then/arg[1]",
+                "f/body/fn-body/else",
+            ]
+        );
+        assert_eq!(m.outermost(1), 0);
+        assert_eq!(m.outermost(4), 3);
+        assert_eq!(m.outermost(2), 2);
+    }
+
+    #[test]
+    fn text_is_abbreviated_source() {
+        let (_, m) = map_of(
+            "(def insert (fn (x t) (if (< x t) (insert (+ x 1000000) (+ t 1000000)) (+ x t))))",
+            "insert",
+        );
+        assert_eq!(m.text(2), "(if (< x t) …)");
+        assert_eq!(m.text(3), "(< x t)");
+        assert_eq!(m.location(2), "in insert: (if (< x t) …)");
+    }
+
+    #[test]
+    fn stops_are_applications_ifs_matches_and_first_lets() {
+        let (_, m) = map_of(
+            "(def f (fn (x) (let ((a (+ x 1)) (b 2)) (match a (0 b) (_ (f b))))))",
+            "f",
+        );
+        let stops: Vec<u32> = (0..m.len() as u32).filter(|n| m.is_stop(*n)).collect();
+        // 0 Lam, 1 Let₀, 2–6 (+ x 1) (2 is its outer App), 7 Let₁, 8 the literal 2, 9 match,
+        // 10 a, 11 b, 12–14 (f b). Let₁ shares Let₀'s path and is not a stop.
+        assert_eq!(stops, [1, 2, 9, 12]);
+    }
+
+    #[test]
+    fn a_zero_argument_call_applies_unit_at_its_own_path() {
+        let (_, m) = map_of("(def g (fn () 1))\n(def f (fn (x) (g)))", "f");
+        let paths: Vec<String> = (0..m.len() as u32).map(|n| m.path(n).to_string()).collect();
+        assert_eq!(
+            paths,
+            [
+                "f/body",
+                "f/body/fn-body",
+                "f/body/fn-body/head",
+                "f/body/fn-body"
+            ]
+        );
+        assert!(m.is_stop(1));
+        assert_eq!(m.outermost(3), 1);
+        let (_, g) = map_of("(def g (fn () 1))", "g");
+        let names: Vec<String> = g.scope(1).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, ["_"]);
+    }
+
+    #[test]
+    fn scope_names_binders_in_hir_order() {
+        let (_, m) = map_of(
+            "(data P (P Int Int))\n(def f (fn (x) (let ((y x)) (match (P x y) ((P a _) a)))))",
+            "f",
+        );
+        let last = m.len() as u32 - 1; // the arm body `a`
+        let scope = m.scope(last);
+        let names: Vec<&str> = scope.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["x", "y", "a"]);
+        let binders: Vec<super::Binder> = scope.iter().map(|(b, _)| *b).collect();
+        // Lam 0, Let 1 (value `x` is 2), match 3.
+        assert_eq!(
+            binders,
+            [
+                super::Binder {
+                    node: 0,
+                    arm: 0,
+                    index: 0
+                },
+                super::Binder {
+                    node: 1,
+                    arm: 0,
+                    index: 0
+                },
+                super::Binder {
+                    node: 3,
+                    arm: 0,
+                    index: 0
+                },
+            ]
+        );
+        // A let's value does not see its own binder.
+        let names: Vec<String> = m.scope(2).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, ["x"]);
+    }
+
+    #[test]
+    fn the_and_nested_patterns_walk_through() {
+        let (_, m) = map_of(
+            "(data P (P Int Int))\n(def f (fn (p) (the Int (match p ((P a b) (+ a b))))))",
+            "f",
+        );
+        assert_eq!(m.path(1).to_string(), "f/body/fn-body/expr");
+        let last = m.len() as u32 - 1;
+        assert_eq!(
+            m.path(last).to_string(),
+            "f/body/fn-body/expr/arm[0]/rhs/arg[1]"
+        );
+        let names: Vec<String> = m.scope(last).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, ["p", "a", "b"]);
+    }
+
+    #[test]
+    fn laws_spec_properties_and_the_eval_expression_have_maps() {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(
+            "(def id (fn (x) x))\n(spec id2 : (-> Int Int) (prop same (fn (n) (eq (id2 n) n))))\n\
+             (def id2 (fn (x) x))\n(law l (fn (n) (eq (id n) n)))\n(refines r id2 id)",
+        )
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+        let mut seen = Vec::new();
+        for p in cb.props().unwrap() {
+            let m = cb
+                .source_map(&p.member.hash, p.member.idx)
+                .unwrap_or_else(|d| panic!("{}: {d:#?}", p.name));
+            assert!(!m.is_empty(), "{}", p.name);
+            assert_eq!(m.name(), p.name);
+            seen.push((p.name.clone(), m.path(0).to_string()));
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("id2/same".to_string(), "id2/same/body".to_string()),
+                ("l".to_string(), "l/body".to_string()),
+                ("r".to_string(), "r/body".to_string()),
+            ]
+        );
+        let cx = cb.eval_context().unwrap();
+        let (_, e) = alang_syntax::parse_eval("(id 3)").unwrap();
+        let checked =
+            alang_types::check_expr(cx.env(), &cx.resolve_expr(&Default::default(), &e).unwrap())
+                .unwrap();
+        let def = cx.convert(&checked).unwrap();
+        let m = super::SourceMap::for_expr("(id 3)", &def).unwrap();
+        assert_eq!(m.location(0), "in expr: (id 3)");
+    }
+
+    #[test]
+    fn a_mismatch_is_an_error() {
+        let (cb, _) = map_of("(def f (fn (x) x))", "f");
+        let (h, i) = cb.eval_context().unwrap().resolver().term("f").unwrap();
+        let body = &cb.term_group(&h).unwrap()[i as usize].body;
+        let e = alang_syntax::parse_expr("(fn (x) (x 1))").unwrap();
+        let err =
+            super::SourceMap::build("f", alang_syntax::AstPath::root("f"), e, body).unwrap_err();
+        assert!(err.contains("f/fn-body"), "{err}");
+    }
+
+    #[test]
+    fn a_long_let_chain_does_not_overflow() {
+        use crate::hir::HCore;
+        use alang_syntax::{Expr, Lit};
+        let n = 5000;
+        let binds: Vec<(String, Expr)> = (0..n)
+            .map(|i| (format!("v{i}"), Expr::Lit(Lit::Int(i))))
+            .collect();
+        let e = Expr::Let(binds, Box::new(Expr::Lit(Lit::Int(0))));
+        let mut h = HCore::Lit(Lit::Int(0));
+        for i in (0..n).rev() {
+            h = HCore::Let {
+                tparams: vec![],
+                value: Box::new(HCore::Lit(Lit::Int(i))),
+                body: Box::new(h),
+            };
+        }
+        let m = super::SourceMap::build("big", alang_syntax::AstPath::root("big"), e, &h).unwrap();
+        assert_eq!(m.len(), 2 * n as usize + 1);
+        let last = m.len() as u32 - 1;
+        assert_eq!(m.scope(last).len(), n as usize);
+        assert_eq!(m.path(last).to_string(), "big/let-body");
+        assert_eq!(m.outermost(last - 2), 0);
+        // Dropping a deep HCore recurses; keep the test about the walk.
+        std::mem::forget(h);
+    }
+}

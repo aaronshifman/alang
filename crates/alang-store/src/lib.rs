@@ -21,6 +21,7 @@ mod refs;
 mod rename;
 mod resolve;
 mod scratch;
+mod srcmap;
 mod view;
 mod walk;
 
@@ -39,6 +40,7 @@ pub use locks::{Lock, LockState, LockView};
 pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
 pub use prelude::prelude_hash;
 pub use props::{Implementation, PropInfo};
+pub use srcmap::{SourceMap, abbreviate};
 pub use view::ctor_namer;
 
 /// A "did you mean" hint for `name`: the current names ending in `.name` (a short name written

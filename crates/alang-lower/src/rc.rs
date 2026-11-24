@@ -74,7 +74,9 @@ fn live_at_term(t: &Term, live_in: &[Set]) -> Set {
 /// (spec §6.3), one entry per reference: what unwinding must dec. Statements before `pc - 1`
 /// ran fully. The paused one (a call, or a primitive that faulted or was cancelled) has
 /// consumed its consuming uses but not defined its result. `live` is `liveness(f)` of the
-/// final, reference-counted IR.
+/// final, reference-counted IR. This describes a frame paused *inside* statement `pc - 1`
+/// (`pc == stmts.len()` still means inside the last statement), never one stopped between
+/// statements.
 pub fn owned_at(f: &Fun, live: &[Set], block: BlockId, pc: usize) -> Vec<Var> {
     let b = &f.blocks[block as usize];
     let mut n: BTreeMap<Var, u32> = BTreeMap::new();
@@ -87,7 +89,9 @@ pub fn owned_at(f: &Fun, live: &[Set], block: BlockId, pc: usize) -> Vec<Var> {
         n.insert(*v, 1);
     }
     fn take(n: &mut BTreeMap<Var, u32>, v: Var) {
-        if let Some(c) = n.get_mut(&v) {
+        let c = n.get_mut(&v);
+        debug_assert!(c.is_some(), "v{v} is consumed but not owned");
+        if let Some(c) = c {
             *c -= 1;
             if *c == 0 {
                 n.remove(&v);

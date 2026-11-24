@@ -19,6 +19,9 @@ mod refs;
 mod rename;
 mod scratch;
 mod view;
+// Used by the resolver, printer and namespace rename, which arrive in later tasks.
+#[allow(dead_code)]
+mod walk;
 
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};
 pub use codebase::{Codebase, Defined, Item, Moved, Source, TodoItem, Updated, Viewed};

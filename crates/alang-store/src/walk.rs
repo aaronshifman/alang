@@ -1,0 +1,371 @@
+//! Visiting every name a form mentions, with the local binders in scope, and rebuilding the form
+//! with each one replaced. Resolution, printing and namespace renames are built on it.
+
+use alang_syntax::{
+    Arm, CtorDecl, DataDecl, DefDecl, Diagnostic, Expr, Form, LawDecl, Pattern, PropDecl, SpecDecl,
+    TopLevel, Type,
+};
+
+/// Where a name occurs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Site<'a> {
+    /// A definition in an expression: a name no local binder in scope binds.
+    Term,
+    /// A data type in a type.
+    Type,
+    /// A constructor in an expression or pattern.
+    Ctor,
+    /// A local binder: a `fn` parameter, a `let` binding or a pattern variable.
+    Local,
+    /// The name a `def` defines.
+    DefBinder,
+    /// The name a `data` defines.
+    DataBinder,
+    /// A constructor a `data` declares, with the data type's name as written.
+    CtorBinder(&'a str),
+}
+
+/// Called for each name with its site and the local binders in scope (innermost last). It returns
+/// the replacement, or a diagnostic; the walk then keeps the old name and carries on.
+pub(crate) type MapFn<'f> = dyn FnMut(Site<'_>, &str, &[String]) -> Result<String, Diagnostic> + 'f;
+
+struct Walk<'a, 'f> {
+    f: &'a mut MapFn<'f>,
+    locals: Vec<String>,
+    errs: Vec<Diagnostic>,
+}
+
+impl Walk<'_, '_> {
+    fn name(&mut self, site: Site<'_>, n: &str) -> String {
+        match (self.f)(site, n, &self.locals) {
+            Ok(s) => s,
+            Err(d) => {
+                self.errs.push(d);
+                n.to_string()
+            }
+        }
+    }
+
+    /// Visits a local binder and brings it into scope.
+    fn local(&mut self, n: &str) -> String {
+        let out = self.name(Site::Local, n);
+        self.locals.push(n.to_string());
+        out
+    }
+
+    fn ty(&mut self, t: &Type) -> Type {
+        match t {
+            Type::Var(_) => t.clone(),
+            Type::Con(n, args) => {
+                let n = self.name(Site::Type, n);
+                let mut out = Vec::new();
+                for a in args {
+                    out.push(self.ty(a));
+                }
+                Type::Con(n, out)
+            }
+            Type::Fun(args, r) => {
+                let mut out = Vec::new();
+                for a in args {
+                    out.push(self.ty(a));
+                }
+                Type::Fun(out, Box::new(self.ty(r)))
+            }
+            Type::Forall(vs, b) => Type::Forall(vs.clone(), Box::new(self.ty(b))),
+        }
+    }
+
+    fn pattern(&mut self, p: &Pattern) -> Pattern {
+        match p {
+            Pattern::Wild | Pattern::Lit(_) => p.clone(),
+            Pattern::Var(n) => Pattern::Var(self.local(n)),
+            Pattern::Ctor(c, ps) => {
+                let c = self.name(Site::Ctor, c);
+                let mut out = Vec::new();
+                for p in ps {
+                    out.push(self.pattern(p));
+                }
+                Pattern::Ctor(c, out)
+            }
+        }
+    }
+
+    fn exprs(&mut self, es: &[Expr]) -> Vec<Expr> {
+        let mut out = Vec::new();
+        for e in es {
+            out.push(self.expr(e));
+        }
+        out
+    }
+
+    fn expr(&mut self, e: &Expr) -> Expr {
+        match e {
+            Expr::Lit(_) => e.clone(),
+            Expr::Var(n) if self.locals.iter().any(|l| l == n) => e.clone(),
+            Expr::Var(n) => Expr::Var(self.name(Site::Term, n)),
+            Expr::Ctor(c, args) => {
+                let c = self.name(Site::Ctor, c);
+                Expr::Ctor(c, self.exprs(args))
+            }
+            Expr::App(f, args) => {
+                let f = self.expr(f);
+                Expr::App(Box::new(f), self.exprs(args))
+            }
+            Expr::Fn(ps, b) => {
+                let mark = self.locals.len();
+                let mut params = Vec::new();
+                for p in ps {
+                    params.push(self.local(p));
+                }
+                let b = self.expr(b);
+                self.locals.truncate(mark);
+                Expr::Fn(params, Box::new(b))
+            }
+            Expr::Let(binds, b) => {
+                let mark = self.locals.len();
+                let mut out = Vec::new();
+                for (n, v) in binds {
+                    let v = self.expr(v);
+                    out.push((self.local(n), v));
+                }
+                let b = self.expr(b);
+                self.locals.truncate(mark);
+                Expr::Let(out, Box::new(b))
+            }
+            Expr::If(a, b, c) => {
+                let a = self.expr(a);
+                let b = self.expr(b);
+                let c = self.expr(c);
+                Expr::If(Box::new(a), Box::new(b), Box::new(c))
+            }
+            Expr::Match(s, arms) => {
+                let s = self.expr(s);
+                let mut out = Vec::new();
+                for arm in arms {
+                    let mark = self.locals.len();
+                    let pat = self.pattern(&arm.pat);
+                    let rhs = self.expr(&arm.rhs);
+                    self.locals.truncate(mark);
+                    out.push(Arm { pat, rhs });
+                }
+                Expr::Match(Box::new(s), out)
+            }
+            Expr::The(t, x) => {
+                let t = self.ty(t);
+                Expr::The(t, Box::new(self.expr(x)))
+            }
+            Expr::Quote(x) => Expr::Quote(Box::new(self.expr(x))),
+            Expr::Splice(x) => Expr::Splice(Box::new(self.expr(x))),
+        }
+    }
+}
+
+impl Walk<'_, '_> {
+    fn top(&mut self, form: &TopLevel) -> TopLevel {
+        let w = self;
+        match form {
+            TopLevel::Def(d) => {
+                let name = w.name(Site::DefBinder, &d.name);
+                let ann = d.ann.as_ref().map(|t| w.ty(t));
+                let body = w.expr(&d.body);
+                TopLevel::Def(DefDecl { name, ann, body })
+            }
+            TopLevel::Data(d) => {
+                let name = w.name(Site::DataBinder, &d.name);
+                let mut ctors = Vec::new();
+                for c in &d.ctors {
+                    ctors.push(match c {
+                        CtorDecl::Plain { name: cn, fields } => {
+                            let cn = w.name(Site::CtorBinder(&d.name), cn);
+                            let mut fs = Vec::new();
+                            for t in fields {
+                                fs.push(w.ty(t));
+                            }
+                            CtorDecl::Plain {
+                                name: cn,
+                                fields: fs,
+                            }
+                        }
+                        CtorDecl::Gadt { name: cn, sig } => {
+                            let cn = w.name(Site::CtorBinder(&d.name), cn);
+                            CtorDecl::Gadt {
+                                name: cn,
+                                sig: w.ty(sig),
+                            }
+                        }
+                    });
+                }
+                TopLevel::Data(DataDecl {
+                    name,
+                    params: d.params.clone(),
+                    ctors,
+                })
+            }
+        }
+    }
+
+    fn form(&mut self, form: &Form) -> Form {
+        match form {
+            Form::Top(t) => Form::Top(self.top(t)),
+            Form::Spec(s) => {
+                let name = self.name(Site::DefBinder, &s.name);
+                let ty = self.ty(&s.ty);
+                let mut props = Vec::new();
+                for p in &s.props {
+                    props.push(PropDecl {
+                        name: p.name.clone(),
+                        body: self.expr(&p.body),
+                    });
+                }
+                Form::Spec(SpecDecl { name, ty, props })
+            }
+            Form::Law(l) => {
+                let name = self.name(Site::DefBinder, &l.name);
+                Form::Law(LawDecl {
+                    name,
+                    body: self.expr(&l.body),
+                })
+            }
+        }
+    }
+}
+
+/// `form` with every name replaced by `f`, or every diagnostic `f` returned. A spec's or law's
+/// name is a `DefBinder`; property names are not visited.
+pub(crate) fn map_form(form: &Form, f: &mut MapFn<'_>) -> Result<Form, Vec<Diagnostic>> {
+    let mut w = Walk {
+        f,
+        locals: Vec::new(),
+        errs: Vec::new(),
+    };
+    let out = w.form(form);
+    if w.errs.is_empty() {
+        Ok(out)
+    } else {
+        Err(w.errs)
+    }
+}
+
+/// `map_form` for a stored `TopLevel`.
+pub(crate) fn map_top(form: &TopLevel, f: &mut MapFn<'_>) -> Result<TopLevel, Vec<Diagnostic>> {
+    let mut w = Walk {
+        f,
+        locals: Vec::new(),
+        errs: Vec::new(),
+    };
+    let out = w.top(form);
+    if w.errs.is_empty() {
+        Ok(out)
+    } else {
+        Err(w.errs)
+    }
+}
+
+/// `e` with every name replaced by `f`, or every diagnostic `f` returned.
+pub(crate) fn map_expr(e: &Expr, f: &mut MapFn<'_>) -> Result<Expr, Vec<Diagnostic>> {
+    let mut w = Walk {
+        f,
+        locals: Vec::new(),
+        errs: Vec::new(),
+    };
+    let out = w.expr(e);
+    if w.errs.is_empty() {
+        Ok(out)
+    } else {
+        Err(w.errs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alang_syntax::parse_forms;
+
+    fn sites(src: &str) -> Vec<String> {
+        let form = parse_forms(src).unwrap().remove(0);
+        let mut seen = Vec::new();
+        map_form(&form, &mut |site, n, locals| {
+            seen.push(format!("{site:?} {n} {}", locals.len()));
+            Ok(n.to_string())
+        })
+        .unwrap();
+        seen
+    }
+
+    #[test]
+    fn every_name_is_visited_with_its_locals() {
+        assert_eq!(
+            sites(
+                "(def f : (-> (List Int) Int) (fn (xs) (match xs ((Cons x _) (g x xs)) ((Nil) (let ((y 1)) (h y))))))"
+            ),
+            vec![
+                "DefBinder f 0",
+                "Type List 0",
+                "Type Int 0",
+                "Type Int 0",
+                "Local xs 0",
+                "Ctor Cons 1",
+                "Local x 1",
+                "Term g 2",
+                "Ctor Nil 1",
+                "Local y 1",
+                "Term h 2",
+            ]
+        );
+        assert_eq!(
+            sites("(data (T a) (A a) (B : (-> Int (T Int))))"),
+            vec![
+                "DataBinder T 0",
+                "CtorBinder(\"T\") A 0",
+                "CtorBinder(\"T\") B 0",
+                "Type Int 0",
+                "Type T 0",
+                "Type Int 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn names_are_replaced_and_errors_collected() {
+        let form = parse_forms("(def f (fn (x) (g (h x))))").unwrap().remove(0);
+        let up = map_form(&form, &mut |site, n, _| {
+            Ok(if site == Site::Term {
+                format!("ns.{n}")
+            } else {
+                n.to_string()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            up.to_sexpr().to_string(),
+            "(def f (fn (x) (ns.g (ns.h x))))"
+        );
+        let ds = map_form(&form, &mut |site, n, _| {
+            if site == Site::Term {
+                Err(Diagnostic::new("t", n.to_string()))
+            } else {
+                Ok(n.to_string())
+            }
+        })
+        .unwrap_err();
+        let msgs: Vec<&str> = ds.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(msgs, vec!["g", "h"]);
+    }
+
+    #[test]
+    fn specs_and_laws_are_visited() {
+        let seen = sites("(spec f : (-> Int Int) (prop p (fn (n) (f n))))");
+        assert_eq!(
+            seen,
+            vec![
+                "DefBinder f 0",
+                "Type Int 0",
+                "Type Int 0",
+                "Local n 0",
+                "Term f 1"
+            ]
+        );
+        let seen = sites("(law l (fn (xs) (g xs)))");
+        assert_eq!(seen, vec!["DefBinder l 0", "Local xs 0", "Term g 1"]);
+    }
+}

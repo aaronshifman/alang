@@ -1325,23 +1325,25 @@ static void scope_park(ScopeO *g, const char *what, int32_t fid) {
     g->waiting = 0;
 }
 /* Leaving `g` (spec 6.1): cancels its remaining tasks and waits until they have all ended, then
- * closes it. Not cancellable. With no tasks left it only closes the group. */
-static void group_drain(ScopeO *g, const char *what, int32_t fid) {
-    lock(&g->lock);
+ * closes it. Not cancellable. With no tasks left it only closes the group. Called and returns
+ * with g->lock held, so the owner's decision to leave and `closing` are one step. */
+static void group_drain_locked(ScopeO *g, const char *what, int32_t fid) {
     if (!g->closing) {
         g->closing = 1;
         cancel_children_locked(g);
     }
     while (g->pending > 0) scope_park(g, what, fid);
     g->open = 0;
-    unlock(&g->lock);
 }
 /* Undoes a scope whose body unwinds (a C cleanup, armed while the body runs): its tasks are
  * cancelled and waited for (interpreter: drain). */
 typedef struct { W s; int32_t fid; int armed; } ScopeGuard;
 static void scope_unwind(ScopeGuard *sg) {
     if (!sg->armed) return;
-    group_drain(AS(ScopeO, sg->s), "the tasks of a scope it is leaving", sg->fid);
+    ScopeO *g = AS(ScopeO, sg->s);
+    lock(&g->lock);
+    group_drain_locked(g, "the tasks of a scope it is leaving", sg->fid);
+    unlock(&g->lock);
     rt_dec(sg->s);
 }
 /* `(scope f)`: runs `(f s)`, then waits for every task spawned into `s`. That wait is cancellable
@@ -1364,8 +1366,10 @@ W rt_p_scope(int32_t fid, W f) {
         scope_park(g, "the tasks it started", fid);
         me = cur_task();
     }
+    /* Ready (interpreter: group_wait): the remaining tasks are cancelled in the same step. */
+    group_drain_locked(g, "the tasks it started", fid);
     unlock(&g->lock);
-    group_drain(g, "the tasks it started", fid);
+    me = cur_task(); /* the drain may have parked */
     rt_dec(s);
     if (cancel_pending(me)) {
         rt_dec(v);
@@ -1653,7 +1657,10 @@ static void leave_channel(Task *t) {
     if (!c) return;
     ChanO *ch = AS(ChanO, c);
     lock(&ch->lock);
-    if (t->receiving == c) {
+    lock(&t->rlock); /* `receiving` is only written under both locks; read it under rlock too */
+    int still = t->receiving == c;
+    unlock(&t->rlock);
+    if (still) {
         ch->receivers--;
         set_receiving(t, 0);
         wake_all(&ch->senders);
@@ -2563,9 +2570,9 @@ static void timer_start(void) {
     }
     pthread_detach(th);
 }
-/* Arms a timer waking `t` at `at` (monotonic ms). Under tlock; `t` has no armed timer. */
+/* Arms a timer waking `t` at `at` (monotonic ms). Under tlock; `t` has no armed timer, and the
+ * timer thread was started (pthread_once, never under the tlock spinlock). */
 static void arm_locked(Task *t, int64_t at) {
-    pthread_once(&tonce, timer_start);
     atomic_fetch_add(&pending, 1);
     theap_push((Timer){ at, tseq++, t });
     pthread_mutex_lock(&tmx);
@@ -2596,6 +2603,7 @@ W rt_p_sleep(int32_t fid, W ms) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     int64_t at = (int64_t)now.tv_sec * 1000 + (now.tv_nsec + 999999) / 1000000 + n;
+    pthread_once(&tonce, timer_start);
     lock(&tlock);
     arm_locked(cur_task(), at);
     for (;;) {

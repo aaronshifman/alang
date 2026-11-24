@@ -164,6 +164,9 @@ fn cancelled_waiters_leave_their_queues() {
         "(send c (Cons \"x\" (Nil)))",
         "(with-mutex m (fn (v) (Pair v unit)))",
         "(await (spawn s2 (fn () (recv c))))",
+        // The body returns: the owner is cancelled in the scope's final wait, and cancels its
+        // child (else this deadlocks).
+        "(spawn s2 (fn () (recv c)))",
     ] {
         // A mutex holder can't park (the lock rule), so the with-mutex case never blocks; it
         // checks that a task cancelled around it still ends cleanly.
@@ -172,5 +175,55 @@ fn cancelled_waiters_leave_their_queues() {
                (n (scope (fn (s) (let ((t (spawn s (fn () (scope (fn (s2) (let ((r {wait})) 1)))))) \
                  (y (sleep 20)) (v (cancel t))) 7))))) (println (show n)))))"
         ));
+    }
+}
+
+/// A task waiting for another task's global is cancelled out of that wait; the global's own
+/// computation goes on, and its value is still delivered to others.
+#[test]
+fn cancelling_a_task_waiting_on_a_global() {
+    if !have_clang() {
+        return;
+    }
+    let g = "(def g (let ((u (sleep 500))) (string-append \"g\" \"!\")))\n";
+    let body = "(scope (fn (s) (let ((a (spawn s (fn () g))) (y (sleep 30)) (b (spawn s (fn () g))) \
+                (z (sleep 30)) (v (cancel b)))";
+    assert_eq!(
+        agrees(&format!(
+            "{g}(def main (fn () (println {body} (await a)))))))"
+        )),
+        "g!\n"
+    );
+    faults_alike(
+        &format!("{g}(def main (fn () (let ((x {body} (await b)))))) unit)))"),
+        "task.cancelled",
+    );
+}
+
+/// R16: a task spawned into a cancelled scope starts cancelled. It unwinds at its first yield
+/// point (no "late"), and one that never yields completes. Native only: the spawner must be busy
+/// without yield points while the scope is cancelled, which needs a second worker. The
+/// interpreter (and one worker) never preempt it, so there the cancel comes too late, and the
+/// interpreter's step budget would end the spin anyway.
+#[test]
+fn tasks_spawned_into_a_cancelled_scope_start_cancelled() {
+    if !have_clang() {
+        return;
+    }
+    let src = "(def spin (fn (n) (if (<= n 0) 0 (spin (- n 1)))))\n\
+        (def main (fn () (let ((n (scope (fn (s) (let ((t (spawn s (fn () (scope (fn (s2) \
+          (let ((k (spawn s2 (fn () (let ((x (spin 100000000)) \
+            (q (spawn s2 (fn () (println \"late\")))) (r (spawn s2 (fn () (+ x 1))))) unit))))) 1)))))) \
+          (y (sleep 20)) (v (cancel t))) 7))))) (println (show n)))))";
+    let b = build_main(&codebase(src));
+    for threads in [2, 8] {
+        for _ in 0..3 {
+            let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+            assert_eq!(
+                (r.stdout.as_str(), r.stderr.as_str(), r.code),
+                ("7\n", "", 0),
+                "ALANG_THREADS={threads}"
+            );
+        }
     }
 }

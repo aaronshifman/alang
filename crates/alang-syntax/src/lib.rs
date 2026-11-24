@@ -19,6 +19,9 @@ pub use reader::{MAX_DEPTH, is_valid_symbol, read_all};
 
 mod ast;
 mod convert;
+mod names;
+
+pub use names::{last_segment, namespace_of, qualify, segments};
 
 pub use ast::*;
 pub use convert::{

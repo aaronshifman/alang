@@ -16,16 +16,19 @@ pub const KEYWORDS: &[&str] = &[
 pub const INT_MIN: i64 = -(1 << 62);
 pub const INT_MAX: i64 = (1 << 62) - 1;
 
+/// Constructor and data type names start with an uppercase letter in their last segment
+/// (`std.list.Cons`).
 pub fn is_ctor_name(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_uppercase())
+    crate::names::last_segment(s).starts_with(|c: char| c.is_ascii_uppercase())
 }
 
 pub fn is_var_name(s: &str) -> bool {
     !is_ctor_name(s) && !KEYWORDS.contains(&s)
 }
 
+/// Type variables are plain lowercase names, never namespaced.
 pub fn is_type_var(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_lowercase()) && !KEYWORDS.contains(&s)
+    !s.contains('.') && s.starts_with(|c: char| c.is_ascii_lowercase()) && !KEYWORDS.contains(&s)
 }
 
 #[inline(never)]

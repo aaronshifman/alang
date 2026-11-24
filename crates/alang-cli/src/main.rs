@@ -40,8 +40,9 @@ const USAGE: &str = "usage:
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one.
 
-`export` writes one canonical source file per name under <dir> (for git); it refuses while
-`todo` has entries. `import` builds a new codebase file from such a directory.";
+`export` writes one canonical source file per name under <dir> (for git), and notes as
+Markdown under <dir>/docs; it refuses while `todo` has entries. `import` builds a new
+codebase file from such a directory.";
 
 /// The exit status for diagnostics that are not faults.
 const ERROR: u8 = 1;
@@ -215,8 +216,9 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     }
     let cb = alang_store::Codebase::open(&codebase).map_err(|d| fail(&[d]))?;
     let sources = cb.sources().map_err(|d| fail(&[d]))?;
+    let notes = cb.all_notes().map_err(|d| fail(&[d]))?;
     drop(cb);
-    tree::write_tree(&sources, &[], &dir).map_err(|ds| fail(&ds))?;
+    tree::write_tree(&sources, &notes, &dir).map_err(|ds| fail(&ds))?;
     println!("exported {} names to {}", sources.len(), dir.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -230,13 +232,14 @@ fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
         .hint("import into a new file; move or remove the old one first")]));
     }
     let sources = tree::read_tree(&dir).map_err(|ds| fail(&ds))?;
+    let notes = tree::read_notes(&dir, &sources).map_err(|ds| fail(&ds))?;
     let base = codebase
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codebase".into());
     let tmp = codebase.with_file_name(format!("{base}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let items = tree::define_into(&tmp, sources, Vec::new()).map_err(|ds| {
+    let items = tree::define_into(&tmp, sources, notes).map_err(|ds| {
         let _ = std::fs::remove_file(&tmp);
         fail(&ds)
     })?;

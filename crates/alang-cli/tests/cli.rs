@@ -362,3 +362,47 @@ fn export_needs_an_existing_codebase() {
     assert!(!Path::new(&db).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Notes survive export then import with their ids, dates and staleness, and re-exporting gives
+/// the same sidecars.
+#[test]
+fn export_import_keeps_notes() {
+    let (dir, db) = gadt_codebase("notes-roundtrip");
+    {
+        let mut cb = alang_store::Codebase::open(&db).unwrap();
+        cb.note_add("eval", "evaluates a typed expression").unwrap();
+        cb.note_add("eval", "## #9 not a header\n\\ backslash")
+            .unwrap();
+        cb.note_add("Expr", "a GADT").unwrap();
+        cb.note_delete("eval", 1).unwrap();
+        cb.note_add("program", "will go stale").unwrap();
+        // Same type, `(Expr Int)`, so `main` re-checks and moves, and todo stays empty.
+        cb.update("program", "(def program (Lit 7))").unwrap();
+    }
+    let tree = dir.join("src").to_string_lossy().into_owned();
+    let o = alang(&["export", "--codebase", &db, &tree]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(dir.join("src/docs/terms/eval.md").is_file());
+    assert!(dir.join("src/docs/types/Expr.md").is_file());
+    let db2 = dir.join("new.db").to_string_lossy().into_owned();
+    let o = alang(&["import", "--codebase", &db2, &tree]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let a = alang_store::Codebase::open(&db).unwrap();
+    let b = alang_store::Codebase::open(&db2).unwrap();
+    assert_eq!(a.all_notes().unwrap(), b.all_notes().unwrap());
+    assert_eq!(b.notes("eval").unwrap()[0].id, 2);
+    assert!(
+        b.notes("program").unwrap()[0].stale,
+        "staleness survives the round trip"
+    );
+    let tree2 = dir.join("src2").to_string_lossy().into_owned();
+    assert_eq!(
+        alang(&["export", "--codebase", &db2, &tree2]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        std::fs::read(dir.join("src/docs/terms/eval.md")).unwrap(),
+        std::fs::read(dir.join("src2/docs/terms/eval.md")).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

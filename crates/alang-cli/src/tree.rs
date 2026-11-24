@@ -164,6 +164,9 @@ fn finish_note(out: &mut [Note], lines: &mut Vec<&str>, last: bool) -> Result<()
         .map(|l| l.strip_prefix('\\').unwrap_or(l))
         .collect();
     n.text = unescaped.join("\n");
+    if n.text.trim().is_empty() {
+        return Err(format!("note #{} has no text", n.id));
+    }
     lines.clear();
     Ok(())
 }
@@ -453,7 +456,6 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
 
 /// Reads the note sidecars under `dir/docs`. Each must belong to a name in `sources`
 /// (`import.orphan_note`) and parse (`import.bad_note`). Sorted like `sources`.
-#[allow(dead_code)] // wired into `import` in the next task; remove then
 pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Diagnostic>> {
     let mut out = Vec::new();
     let mut errs = Vec::new();
@@ -496,7 +498,7 @@ pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Di
                     continue;
                 }
             };
-            match parse_notes(&text) {
+            match parse_notes(&text.replace("\r\n", "\n")) {
                 Ok(notes) => out.push(NoteSet { kind, name, notes }),
                 Err(why) => errs.push(Diagnostic::new(
                     "import.bad_note",
@@ -790,6 +792,7 @@ mod tests {
             format!("## #1 2026-11-24T10:15:00Z {at} extra\nt\n"),
             format!("## #1 d {at}\na\n\n## #1 d {at}\nb\n"),
             format!("## #1 d {at}\na\nno separator\n## #2 d {at}\nb\n"),
+            format!("## #1 d {at}\n \n"),
         ] {
             assert!(parse_notes(&bad).is_err(), "{bad:?}");
         }
@@ -842,6 +845,24 @@ mod tests {
             "{}",
             ds[0].message
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crlf_sidecars_import() {
+        let root = temp("crlf");
+        let dir = root.join("src");
+        let sources = vec![src(Kind::Term, "f", "(def f 1)")];
+        let notes = vec![NoteSet {
+            kind: Kind::Term,
+            name: "f".into(),
+            notes: vec![note(1, "one\ntwo"), note(2, "three")],
+        }];
+        write_tree(&sources, &[], &dir).unwrap();
+        let lf = render_notes(&notes[0].notes);
+        std::fs::create_dir_all(dir.join("docs/terms")).unwrap();
+        std::fs::write(dir.join("docs/terms/f.md"), lf.replace('\n', "\r\n")).unwrap();
+        assert_eq!(read_notes(&dir, &sources), Ok(notes));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

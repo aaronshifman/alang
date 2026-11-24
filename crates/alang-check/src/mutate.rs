@@ -14,6 +14,8 @@
 //!   already gives, and for the same reason `not.drop` skips a `not` that is directly an `if`
 //!   condition.
 
+use std::collections::HashSet;
+
 use alang_syntax::{AstPath, DefDecl, Expr, INT_MAX, INT_MIN, Lit, Pattern};
 use alang_types::{Env, TypeInfo};
 
@@ -323,10 +325,12 @@ pub fn mutants(env: &Env, def: &DefDecl) -> Vec<Mutant> {
         &mut sites,
     );
     let mut out: Vec<Mutant> = Vec::new();
+    // Two changes at different places can give the same definition; keep the first. Bodies are
+    // keyed by their printed form, which parses back to the same AST, so this is exact.
+    let mut seen: HashSet<String> = HashSet::from([print(&def.body)]);
     for (route, path, operator, from, to) in sites {
         let body = replaced(&def.body, &route, to.clone());
-        // Two changes at different places can give the same definition; keep the first.
-        if body == def.body || out.iter().any(|m| m.def.body == body) {
+        if !seen.insert(print(&body)) {
             continue;
         }
         out.push(Mutant {

@@ -30,10 +30,12 @@ fn instantiate_gives_fresh_variables_and_keeps_first_order_flags() {
             SchemeVar {
                 name: "a".into(),
                 first_order: true,
+                sendable: false,
             },
             SchemeVar {
                 name: "b".into(),
                 first_order: false,
+                sendable: false,
             },
         ],
         ty: Ty::fun(Ty::Gen(0), Ty::Gen(1)),
@@ -114,7 +116,8 @@ fn close_over_quantifies_exactly_the_given_variables() {
         s.vars,
         vec![SchemeVar {
             name: "a".into(),
-            first_order: true
+            first_order: true,
+            sendable: false,
         }]
     );
 }

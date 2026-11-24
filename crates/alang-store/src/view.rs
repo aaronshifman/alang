@@ -161,6 +161,7 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
                     .map(|v| SchemeVar {
                         name: letter_name(v as usize),
                         first_order: false,
+                        sendable: false,
                     })
                     .collect(),
                 ty: Ty::fun_n(fields.clone(), Ty::Con(name.clone(), result.clone())),
@@ -214,6 +215,7 @@ pub(crate) fn def_scheme(
         .map(|(i, fo)| SchemeVar {
             name: letter_name(i),
             first_order: *fo,
+            sendable: false,
         })
         .collect();
     Ok(Scheme {

@@ -354,6 +354,7 @@ fn fail(ck: &mut Checker, failed: &mut HashSet<String>, name: &str) {
             vars: vec![SchemeVar {
                 name: "a".into(),
                 first_order: false,
+                sendable: false,
             }],
             ty: Ty::Gen(0),
         },

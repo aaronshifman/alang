@@ -162,7 +162,8 @@ fn generalize_quantifies_only_deeper_variables() {
         s.vars,
         vec![SchemeVar {
             name: "a".into(),
-            first_order: true
+            first_order: true,
+            sendable: false,
         }]
     );
     assert_eq!(s.ty, Ty::fun(Ty::Gen(0), Ty::fun(outer, Ty::Gen(0))));

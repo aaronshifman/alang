@@ -69,6 +69,7 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
             .map(|p| SchemeVar {
                 name: p.clone(),
                 first_order: false,
+                sendable: false,
             })
             .collect();
         let lookup = |n: &str| {

@@ -6,6 +6,11 @@ use crate::ty::{TvId, Tvs, Ty};
 pub trait ConInfo {
     /// Whether `name` applied to first-order arguments is first-order.
     fn con_first_order(&self, name: &str) -> bool;
+    /// Whether data type `name` applied to sendable arguments is sendable: no constructor field
+    /// mentions Ref or Array. Unification checks `Ref` and `Array` themselves by name.
+    fn con_sendable(&self, _name: &str) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +22,14 @@ pub enum UnifyError {
     /// A first-order type was required, but this subterm (zonked) is not first-order: either a
     /// function type or a constructor that is not first-order.
     NotFirstOrder(Ty),
+    /// A sendable type was required (spec §4.2). `origin` names the binding that required it,
+    /// `ty` is the offending type (zonked), and `culprit` is the constructor that makes it
+    /// unsendable.
+    NotSendable {
+        origin: String,
+        ty: Ty,
+        culprit: String,
+    },
     /// A local type equation would make a skolem contain itself (zonked type).
     SkolemOccurs(Ty),
     /// A variable from outside a GADT match arm would be bound while the arm's type equations are
@@ -87,9 +100,21 @@ impl Tvs {
         {
             return Err(UnifyError::NotFirstOrder(bad));
         }
+        if let Some(origin) = self.vars[v.0 as usize].sendable.clone()
+            && let Some(culprit) = self.sendable_violation(info, t)
+        {
+            return Err(UnifyError::NotSendable {
+                origin,
+                ty: self.zonk(t),
+                culprit,
+            });
+        }
         self.lower_levels(t, level);
         if self.vars[v.0 as usize].first_order {
             self.flag_first_order(t);
+        }
+        if let Some(origin) = self.vars[v.0 as usize].sendable.clone() {
+            self.flag_sendable(t, &origin);
         }
         // Under local equations, store the equation-applied type: the binding outlives the
         // equations (which `restore_local` undoes), and checks deferred past the arm must still
@@ -107,6 +132,15 @@ impl Tvs {
         if self.skolem_occurs(id, t) {
             return Err(UnifyError::SkolemOccurs(self.zonk(t)));
         }
+        if let Some(origin) = self.skolems[id as usize].sendable.clone()
+            && let Some(culprit) = self.sendable_violation(info, t)
+        {
+            return Err(UnifyError::NotSendable {
+                origin,
+                ty: self.zonk(t),
+                culprit,
+            });
+        }
         // A first-order skolem stands for a type its callers must make first-order, so in force
         // of the equation that is a fact about `t`: skolems in it (even a pattern's) are
         // first-order too. Only functions and non-first-order constructors contradict it.
@@ -118,6 +152,68 @@ impl Tvs {
         }
         self.skolems[id as usize].binding = Some(t.clone());
         self.eq_log.push(id);
+        Ok(())
+    }
+
+    /// The first type constructor in `t` that makes it unsendable: `Ref`, `Array`, or a data
+    /// type whose fields hold one. Variables, skolems and function types are fine: a function's
+    /// captures are checked when it crosses a task boundary (spec §4.3).
+    pub fn sendable_violation(&self, info: &dyn ConInfo, t: &Ty) -> Option<String> {
+        match self.resolve(t) {
+            Ty::Var(_) | Ty::Skolem(..) => None,
+            Ty::Fun(a, r) => self
+                .sendable_violation(info, &a)
+                .or_else(|| self.sendable_violation(info, &r)),
+            Ty::Con(n, xs) => {
+                if n == "Ref" || n == "Array" || !info.con_sendable(&n) {
+                    return Some(n);
+                }
+                xs.iter().find_map(|x| self.sendable_violation(info, x))
+            }
+            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
+        }
+    }
+
+    /// Flags every unbound variable and flaggable skolem in `t` as sendable, required by
+    /// `origin`. Only call after `sendable_violation` passed.
+    fn flag_sendable(&mut self, t: &Ty, origin: &str) {
+        match self.resolve(t) {
+            Ty::Var(w) => {
+                let slot = &mut self.vars[w.0 as usize];
+                if slot.sendable.is_none() {
+                    slot.sendable = Some(origin.to_string());
+                }
+            }
+            Ty::Skolem(id, _) => {
+                let slot = &mut self.skolems[id as usize];
+                if slot.flaggable && slot.sendable.is_none() {
+                    slot.sendable = Some(origin.to_string());
+                }
+            }
+            Ty::Con(_, xs) => xs.iter().for_each(|x| self.flag_sendable(x, origin)),
+            Ty::Fun(a, r) => {
+                self.flag_sendable(&a, origin);
+                self.flag_sendable(&r, origin);
+            }
+            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
+        }
+    }
+
+    /// Requires `t` to be sendable, for `origin`. All or nothing, like `require_first_order`.
+    pub fn require_sendable(
+        &mut self,
+        info: &dyn ConInfo,
+        t: &Ty,
+        origin: &str,
+    ) -> Result<(), UnifyError> {
+        if let Some(culprit) = self.sendable_violation(info, t) {
+            return Err(UnifyError::NotSendable {
+                origin: origin.to_string(),
+                ty: self.zonk(t),
+                culprit,
+            });
+        }
+        self.flag_sendable(t, origin);
         Ok(())
     }
 

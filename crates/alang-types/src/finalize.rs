@@ -100,6 +100,7 @@ impl<'a> Finalizer<'a> {
                     self.tyvars.push(SchemeVar {
                         name: letter_name(idx as usize),
                         first_order: scheme.vars[i].first_order,
+                        sendable: scheme.vars[i].sendable,
                     });
                     self.map.insert(tv_ref(t), idx);
                     params.push(Ty::Gen(idx));

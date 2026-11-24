@@ -70,6 +70,7 @@ fn schemes_print_with_forall() {
         vars: vec![SchemeVar {
             name: "a".into(),
             first_order: true,
+            sendable: false,
         }],
         ty: Ty::fun(Ty::Gen(0), Ty::fun(Ty::Gen(0), Ty::bool())),
     };
@@ -85,6 +86,7 @@ fn skolem_and_quantified_names_never_collide() {
         vars: vec![SchemeVar {
             name: "a".into(),
             first_order: false,
+            sendable: false,
         }],
         ty: Ty::fun(Ty::Gen(0), Ty::fun(sk, Ty::int())),
     };

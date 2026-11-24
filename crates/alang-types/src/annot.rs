@@ -126,6 +126,7 @@ pub fn annotation_scheme(env: &Env, t: &SType, path: &AstPath) -> Result<Scheme,
             .map(|old| SchemeVar {
                 name: names[*old as usize].clone(),
                 first_order: false,
+                sendable: false,
             })
             .collect(),
         ty: renumber_gens(&ty, &renumber),

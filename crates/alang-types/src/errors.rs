@@ -40,6 +40,11 @@ pub(crate) fn unify_error(
             .actual(a)
         }
         UnifyError::NotFirstOrder(t) => not_first_order(tvs, &t, path),
+        UnifyError::NotSendable {
+            origin,
+            ty,
+            culprit,
+        } => not_sendable(tvs, &origin, &ty, &culprit, path),
         UnifyError::NeedsAnnotation => Diagnostic::new(
             "type.gadt_needs_annotation",
             "this match refines types through a GADT constructor, so the types involved must be \
@@ -79,6 +84,37 @@ pub(crate) fn not_first_order(tvs: &Tvs, t: &Ty, path: &AstPath) -> Diagnostic {
         .at_path(path)
         .actual(ts)
         .hint("eq, compare, hash and show only work on types without functions")
+}
+
+pub(crate) fn not_sendable(
+    tvs: &Tvs,
+    origin: &str,
+    t: &Ty,
+    culprit: &str,
+    path: &AstPath,
+) -> Diagnostic {
+    let ts = type_text(&tvs.to_surface(t, &mut Namer::new()));
+    let why = if culprit == "Ref" || culprit == "Array" {
+        format!("contains `{culprit}`")
+    } else {
+        format!("contains `{culprit}`, a data type that holds a Ref or Array")
+    };
+    let lead = if origin.is_empty() {
+        String::new()
+    } else {
+        format!("`{origin}`: ")
+    };
+    Diagnostic::new(
+        "type.not_sendable",
+        format!("{lead}{ts} {why}, so it cannot cross a task boundary"),
+    )
+    .at_path(path)
+    .actual(ts)
+    .hint(
+        "values passed to spawn, send, mutex, with-mutex, timeout or race (and what their \
+         thunks return) must not contain Ref or Array; pass immutable data, or keep shared \
+         state in a Mutex",
+    )
 }
 
 pub(crate) fn unknown_name<'a>(

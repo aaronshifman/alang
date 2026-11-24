@@ -140,4 +140,34 @@ impl ConInfo for Env {
     fn con_first_order(&self, name: &str) -> bool {
         self.data(name).is_none_or(|d| d.first_order)
     }
+    fn con_sendable(&self, name: &str) -> bool {
+        self.data_sendable(name, &mut Vec::new())
+    }
+}
+
+impl Env {
+    /// Whether `t` mentions no Ref or Array, assuming type parameters are sendable. `seen` breaks
+    /// recursion through data types (assumed sendable while being checked).
+    fn ty_sendable(&self, t: &Ty, seen: &mut Vec<String>) -> bool {
+        match t {
+            Ty::Con(n, xs) => {
+                self.data_sendable(n, seen) && xs.iter().all(|x| self.ty_sendable(x, seen))
+            }
+            Ty::Fun(a, r) => self.ty_sendable(a, seen) && self.ty_sendable(r, seen),
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => true,
+        }
+    }
+
+    fn data_sendable(&self, name: &str, seen: &mut Vec<String>) -> bool {
+        let Some(d) = self.data(name) else {
+            return name != "Ref" && name != "Array";
+        };
+        if seen.iter().any(|s| s == name) {
+            return true;
+        }
+        seen.push(name.to_string());
+        d.ctors
+            .iter()
+            .all(|c| c.fields.iter().all(|f| self.ty_sendable(f, seen)))
+    }
 }

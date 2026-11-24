@@ -66,6 +66,8 @@ pub struct SchemeVar {
     pub name: String,
     /// Instantiations of this variable must be first-order types.
     pub first_order: bool,
+    /// Instantiations must be sendable: no Ref or Array anywhere in them (spec §4.2).
+    pub sendable: bool,
 }
 
 /// A type quantified over `vars`; the body refers to them as `Gen(i)`.
@@ -107,11 +109,17 @@ pub(crate) struct VarSlot {
     /// Let-nesting level at which the variable was created (lowered by unification).
     pub(crate) level: u32,
     pub(crate) first_order: bool,
+    /// `Some(origin)` when the type must be sendable; `origin` names the binding that requires
+    /// it, for messages (empty when unknown).
+    pub(crate) sendable: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct SkolemSlot {
     pub(crate) first_order: bool,
+    /// `Some(origin)` when the type must be sendable; `origin` names the binding that requires
+    /// it, for messages (empty when unknown).
+    pub(crate) sendable: Option<String>,
     /// Whether the first-order flag may be set. True for annotation skolems, whose flag flows into
     /// the definition's scheme; false for skolems introduced by patterns, which stand for a type
     /// chosen elsewhere and so can never be required to be first-order.
@@ -162,6 +170,7 @@ impl Tvs {
             binding: None,
             level,
             first_order,
+            sendable: None,
         });
         Ty::Var(id)
     }
@@ -182,6 +191,7 @@ impl Tvs {
         let id = self.skolems.len() as u32;
         self.skolems.push(SkolemSlot {
             first_order: false,
+            sendable: None,
             flaggable,
             level,
             binding: None,
@@ -254,13 +264,35 @@ impl Tvs {
         }
     }
 
+    pub fn var_sendable(&self, v: TvId) -> bool {
+        self.vars[v.0 as usize].sendable.is_some()
+    }
+
+    pub fn skolem_sendable(&self, id: u32) -> bool {
+        self.skolems[id as usize].sendable.is_some()
+    }
+
     /// Instantiates a scheme with fresh variables at `level`. Also returns the instantiation, one
     /// type per scheme variable; typed Core records it.
     pub fn instantiate(&mut self, s: &Scheme, level: u32) -> (Ty, Vec<Ty>) {
+        self.instantiate_from(s, level, "")
+    }
+
+    /// `instantiate`, recording `origin` (the binding's name) on the variables that must be
+    /// sendable, so that a violation can name it.
+    pub fn instantiate_from(&mut self, s: &Scheme, level: u32, origin: &str) -> (Ty, Vec<Ty>) {
         let inst: Vec<Ty> = s
             .vars
             .iter()
-            .map(|v| self.fresh_with(level, v.first_order))
+            .map(|v| {
+                let t = self.fresh_with(level, v.first_order);
+                if v.sendable
+                    && let Ty::Var(id) = &t
+                {
+                    self.vars[id.0 as usize].sendable = Some(origin.to_string());
+                }
+                t
+            })
             .collect();
         (subst_gen(&s.ty, &inst), inst)
     }
@@ -303,6 +335,7 @@ impl Tvs {
             .map(|(i, v)| SchemeVar {
                 name: letter_name(i),
                 first_order: self.var_first_order(*v),
+                sendable: self.var_sendable(*v),
             })
             .collect();
         Scheme {

@@ -650,6 +650,27 @@ pub(crate) fn relativize(scope: &Scope, ns: &str, form: &Form) -> Result<Form, V
     }
 }
 
+/// `source` read as a batch against `scope`: parsed, its binders put in its namespace and
+/// added to the scope, and the names it mentions resolved.
+pub(crate) fn read_back(scope: &Scope, source: &str) -> Result<Vec<Form>, Vec<Diagnostic>> {
+    let batch = alang_syntax::parse_batch(source)?;
+    let ns = batch.directives.namespace.clone().unwrap_or_default();
+    let forms = qualify_binders(&ns, batch.forms)?;
+    let own = binder_names(&forms);
+    let owned;
+    let scope = if own.iter().all(|(k, n)| scope.names(*k).contains(n)) {
+        scope
+    } else {
+        let mut s = scope.clone();
+        for (k, n) in own {
+            s.add(k, n);
+        }
+        owned = s;
+        &owned
+    };
+    Resolver::new(scope, &batch.directives)?.resolve_refs(forms)
+}
+
 /// How `view` and export show the stored `form` bound to `name`: with a `(namespace …)` header
 /// for a namespaced name, and every reference as the shortest suffix that resolves back to it.
 /// For a spec, `name` is its target. The form's own binders are added to `scope` here.

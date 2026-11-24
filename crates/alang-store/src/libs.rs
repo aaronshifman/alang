@@ -1,5 +1,7 @@
 //! Libraries (namespaces spec §5): bundles, the `libs` table, install, upgrade and removal.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, params};
 
 use alang_syntax::{Diagnostic, Form};
@@ -9,7 +11,7 @@ use crate::db::{DbResult, Kind, hash_of, internal, names, todos};
 use crate::hash::Hash;
 use crate::notes::NoteSet;
 use crate::props::{spec_form, spec_target, stored_prop_form};
-use crate::resolve::{Scope, display_source, relativize};
+use crate::resolve::{Scope, display_source, read_back, relativize};
 use crate::view::load_view;
 
 /// One row of `libs`: a library mounted at `mount`.
@@ -286,6 +288,42 @@ pub(crate) fn check_namespace(ns: &str) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+/// Refuses a manifest name or version that `lib.toml` can't hold (plan D14): the name is one
+/// valid segment, the version is non-empty with no control characters.
+fn check_manifest_text(name: &str, version: &str) -> Result<(), Diagnostic> {
+    // `#` and `/` too, since the default mount `lib.NAME` must be a valid namespace.
+    if name.contains('#')
+        || name.contains('/')
+        || !(alang_syntax::segments(name).len() == 1 && alang_syntax::is_valid_symbol(name))
+    {
+        return Err(bad_bundle(format!("`{name}` is not a valid library name"))
+            .hint("a library name is one segment, without `.`, `#` or `/`"));
+    }
+    if version.is_empty() || version.chars().any(char::is_control) {
+        return Err(bad_bundle(format!("`{version}` is not a valid version"))
+            .hint("a version is non-empty text without control characters"));
+    }
+    Ok(())
+}
+
+/// Whether the printed `source` reads back to `want` against `scope` (the relative scope
+/// install rebuilds), or why not: `code: message` of the first error, or the form it reads
+/// back to.
+pub(crate) fn reads_back(scope: &Scope, source: &str, want: &Form) -> Result<(), String> {
+    let first = |ds: Vec<Diagnostic>| {
+        ds.first().map_or_else(
+            || "no reason given".to_string(),
+            |d| format!("{}: {}", d.code, d.message),
+        )
+    };
+    let back = read_back(scope, source).map_err(first)?;
+    match back.as_slice() {
+        [f] if f.to_sexpr().to_string() == want.to_sexpr().to_string() => Ok(()),
+        [f] => Err(format!("it reads back as `{}`", f.to_sexpr())),
+        _ => Err("it reads back as several forms".to_string()),
+    }
+}
+
 impl Codebase {
     /// The bundle for namespace `ns` (plan D12): its names relative to `ns`, its notes, and the
     /// libraries mounted at `ns.lib.NAME` as nested bundles. `name` defaults to `ns`'s `libs`
@@ -315,12 +353,31 @@ impl Codebase {
                 bad_bundle(format!("packing `{ns}` needs a version")).hint("pass --version"),
             ]);
         };
-        // Dependencies: mounts at exactly `ns.lib.<seg>`; nothing else under `ns.lib.`.
+        check_manifest_text(&name, &version).map_err(one)?;
+        // Dependencies: mounts at exactly `ns.lib.<seg>`; nothing else under `ns.lib.`, and no
+        // other mount under `ns` (those nested inside a dependency belong to it).
         let nested = format!("{ns}.lib");
         let deps: Vec<&Lib> = libs
             .iter()
             .filter(|l| relative(&nested, &l.mount).is_some_and(|r| !r.contains('.')))
             .collect();
+        if let Some(stray) = libs.iter().find(|l| {
+            under(ns, &l.mount)
+                && !deps
+                    .iter()
+                    .any(|d| d.mount == l.mount || under(&d.mount, &l.mount))
+        }) {
+            return Err(vec![
+                Diagnostic::new(
+                    "lib.bad_mount",
+                    format!(
+                        "the library mounted at `{}` is inside `{ns}` but not at `{nested}.NAME`",
+                        stray.mount
+                    ),
+                )
+                .hint("a library's dependencies must be installed at NAMESPACE.lib.NAME"),
+            ]);
+        }
         let mut own: Vec<(Kind, String)> = Vec::new();
         for kind in Kind::ALL {
             for (n, _) in names(&self.conn, kind).map_err(one)? {
@@ -352,7 +409,7 @@ impl Codebase {
                 own.push((kind, n));
             }
         }
-        if own.is_empty() {
+        if own.is_empty() && deps.is_empty() {
             return Err(vec![Diagnostic::new(
                 "store.not_found",
                 format!("nothing is in the namespace `{ns}`"),
@@ -378,7 +435,7 @@ impl Codebase {
         let rel_scope = full_scope.relative_to(ns);
         let mut sources = Vec::new();
         let mut errs = Vec::new();
-        let mut spec_targets: Vec<&str> = Vec::new();
+        let mut spec_targets: BTreeSet<&str> = BTreeSet::new();
         for (kind, n) in &own {
             let (shown, form) = match kind {
                 Kind::Data | Kind::Term => (
@@ -391,10 +448,9 @@ impl Codebase {
                 ),
                 Kind::Spec => {
                     let t = spec_target(n);
-                    if spec_targets.contains(&t) {
+                    if !spec_targets.insert(t) {
                         continue;
                     }
-                    spec_targets.push(t);
                     let s = spec_form(&self.conn, t)
                         .map_err(one)?
                         .ok_or_else(|| vec![internal("a spec row without a spec")])?;
@@ -405,6 +461,21 @@ impl Codebase {
                 Ok(rel) => {
                     let rel_name = relative(ns, shown).expect("under ns").to_string();
                     let source = display_source(&rel_scope, &rel_name, &rel);
+                    if let Err(why) = reads_back(&rel_scope, &source, &rel) {
+                        errs.push(
+                            Diagnostic::new(
+                                "lib.unprintable",
+                                format!(
+                                    "`{shown}` can't be written so that it reads back the same \
+                                     ({why})"
+                                ),
+                            )
+                            .hint(
+                                "rename so its `internal` names and the names it uses don't collide",
+                            ),
+                        );
+                        continue;
+                    }
                     sources.push(Source {
                         kind: *kind,
                         name: rel_name,
@@ -481,8 +552,6 @@ mod tests {
         Hash([b; 32])
     }
 
-    use crate::resolve::{Resolver, qualify_binders};
-
     /// `c` with `mylib` (one data type, terms, an internal helper, a spec, a law) using a
     /// dependency mounted at `mylib.lib.dep`.
     fn with_dep() -> Codebase {
@@ -493,7 +562,7 @@ mod tests {
         c.conn
             .execute(
                 "INSERT INTO libs (mount, name, version, state, source) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params!["mylib.lib.dep", "dep", "0.1.0", &state.0[..], "test"],
+                params!["mylib.lib.dep", "the-dep", "0.1.0", &state.0[..], "test"],
             )
             .unwrap();
         c.define("(namespace mylib.internal)\n(def dbl (fn (n) (* 2 n)))")
@@ -518,13 +587,6 @@ mod tests {
         let rel = full.relative_to("mylib");
         assert_eq!(b.sources.len(), 7, "{:?}", b.sources);
         for s in &b.sources {
-            let batch = alang_syntax::parse_batch(&s.source).unwrap();
-            let ns = batch.directives.namespace.clone().unwrap_or_default();
-            let forms = qualify_binders(&ns, batch.forms).unwrap();
-            let back = Resolver::new(&rel, &batch.directives)
-                .unwrap()
-                .resolve_refs(forms)
-                .unwrap();
             let full_name = format!("mylib.{}", s.name);
             let stored = match s.kind {
                 Kind::Data | Kind::Term => {
@@ -534,13 +596,7 @@ mod tests {
                 Kind::Spec => Form::Spec(spec_form(&c.conn, &full_name).unwrap().unwrap()),
             };
             let want = relativize(&full, "mylib", &stored).unwrap();
-            assert_eq!(back.len(), 1, "{}", s.source);
-            assert_eq!(
-                back[0].to_sexpr().to_string(),
-                want.to_sexpr().to_string(),
-                "{}",
-                s.source
-            );
+            assert_eq!(reads_back(&rel, &s.source, &want), Ok(()), "{}", s.source);
             assert!(!s.source.contains("mylib"), "{}", s.source);
         }
         // The dependency: a manifest entry and a nested bundle of its own.
@@ -554,12 +610,117 @@ mod tests {
         assert_eq!(b.deps.len(), 1);
         let (key, dep) = &b.deps[0];
         assert_eq!(key, "dep");
-        assert_eq!(dep.manifest.name, "dep");
+        assert_eq!(dep.manifest.name, "the-dep");
         let dep_names: Vec<&str> = dep.sources.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(dep_names, ["inc", "one"]);
         assert_eq!(dep.sources[0].source, "(def inc (fn (n) (+ n one)))");
         // The dependency's names stay out of the library's own state and sources.
         assert!(b.sources.iter().all(|s| !s.name.starts_with("lib.")));
+    }
+
+    fn mount(c: &Codebase, mount: &str, name: &str, version: &str) {
+        let state = state_of(&c.conn, mount).unwrap();
+        c.conn
+            .execute(
+                "INSERT INTO libs (mount, name, version, state, source) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![mount, name, version, &state.0[..], "test"],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn packing_a_mount_takes_its_rows_name_and_version() {
+        let c = with_dep();
+        let b = c.pack("mylib.lib.dep", None, None).unwrap();
+        assert_eq!(b.manifest.name, "the-dep");
+        assert_eq!(b.manifest.version, "0.1.0");
+        assert_eq!(
+            b.manifest.state,
+            state_of(&c.conn, "mylib.lib.dep").unwrap()
+        );
+    }
+
+    #[test]
+    fn mounts_under_the_namespace_must_be_at_lib_name() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace vendor)\n(def a 1)").unwrap();
+        c.define("(namespace vendor.mylib2)\n(def b 2)").unwrap();
+        mount(&c, "vendor.mylib2", "mylib2", "1");
+        assert_eq!(
+            c.pack("vendor", None, Some("1")).unwrap_err()[0].code,
+            "lib.bad_mount"
+        );
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace a.lib)\n(def own 1)").unwrap();
+        c.define("(namespace a.lib.x)\n(def y 1)").unwrap();
+        mount(&c, "a.lib.x", "x", "1");
+        assert_eq!(
+            c.pack("a.lib", None, Some("1")).unwrap_err()[0].code,
+            "lib.bad_mount"
+        );
+        // A mount nested inside a dependency belongs to that dependency.
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace app)\n(def a 1)").unwrap();
+        c.define("(namespace app.lib.d.lib.e)\n(def z 1)").unwrap();
+        c.define("(namespace app.lib.d)\n(def y lib.e.z)").unwrap();
+        mount(&c, "app.lib.d.lib.e", "e", "1");
+        mount(&c, "app.lib.d", "d", "1");
+        let b = c.pack("app", None, Some("1")).unwrap();
+        assert_eq!(b.deps[0].1.deps[0].0, "e");
+    }
+
+    #[test]
+    fn a_bundle_of_only_dependencies_packs() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace app.lib.d)\n(def y 1)").unwrap();
+        mount(&c, "app.lib.d", "d", "1");
+        let b = c.pack("app", None, Some("1")).unwrap();
+        assert!(b.sources.is_empty());
+        assert_eq!(b.deps.len(), 1);
+        assert_eq!(b.manifest.deps[0].key, "d");
+    }
+
+    #[test]
+    fn pack_refuses_names_and_versions_lib_toml_cannot_hold() {
+        let c = with_dep();
+        for (name, version) in [
+            (Some("a.b"), "1"),
+            (Some(""), "1"),
+            (Some("a#b"), "1"),
+            (Some("a/b"), "1"),
+            (None, ""),
+            (None, "1\n2"),
+            (None, "1\t"),
+        ] {
+            assert_eq!(
+                c.pack("mylib", name, Some(version)).unwrap_err()[0].code,
+                "lib.bad_bundle",
+                "{name:?} {version:?}"
+            );
+        }
+        assert!(
+            c.pack("mylib", Some("my-lib"), Some("1.0.0 \"beta\""))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_form_that_cannot_be_printed_to_read_back_is_refused() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace mylib)\n(def g 1)").unwrap();
+        c.define("(namespace mylib.sub)\n(def g 2)").unwrap();
+        c.define("(namespace mylib.sub.internal)\n(def h 3)")
+            .unwrap();
+        c.define("(namespace mylib.sub)\n(def f (+ internal.h mylib.g))")
+            .unwrap();
+        let ds = c.pack("mylib", None, Some("1")).unwrap_err();
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, "lib.unprintable");
+        assert!(
+            ds[0].message.starts_with("`mylib.sub.f` can't be written"),
+            "{}",
+            ds[0].message
+        );
     }
 
     #[test]

@@ -88,10 +88,16 @@ fn pack_carries_props_and_notes_with_relative_names() {
     let b = c.pack("mylib", None, Some("1")).unwrap();
     let spec = b.sources.iter().find(|s| s.kind == Kind::Spec).unwrap();
     assert_eq!(spec.name, "twice");
-    assert!(!spec.source.contains("mylib"), "{}", spec.source);
+    assert_eq!(
+        spec.source,
+        "(spec twice : (-> Int Int) (prop even (fn (n) (eq (% (twice n) 2) 0))))"
+    );
     let law = b.sources.iter().find(|s| s.kind == Kind::Law).unwrap();
     assert_eq!(law.name, "twice-dbl");
-    assert!(!law.source.contains("mylib"), "{}", law.source);
+    assert_eq!(
+        law.source,
+        "(law twice-dbl (fn (n) (eq (twice n) (dbl n))))"
+    );
     assert_eq!(b.notes.len(), 1);
     assert_eq!(b.notes[0].name, "twice");
 }

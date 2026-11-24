@@ -51,6 +51,7 @@
 //! - **No leak check after `exit` or a fault.** Frames are abandoned, so nothing is checked.
 
 use alang_store::Hash;
+pub use alang_store::{Binder, NO_NODE, NodeId};
 
 pub type Var = u32;
 pub type BlockId = u32;
@@ -314,11 +315,40 @@ impl Stmt {
     }
 }
 
+/// Where a node begins evaluating: before statement `pc` (the terminator when
+/// `pc == stmts.len()`). `body`: the node is its function's body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    pub pc: u32,
+    pub node: NodeId,
+    pub body: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub params: Vec<Var>,
     pub stmts: Vec<Stmt>,
     pub term: Term,
+    /// The node each statement, then the terminator, was lowered from (`stmts.len() + 1`
+    /// entries). Debug information only: nothing hashes or emits it.
+    pub origins: Vec<NodeId>,
+    /// Where nodes begin evaluating, sorted by pc, outer node first at one pc. Debug
+    /// information only.
+    pub marks: Vec<Mark>,
+}
+
+impl Block {
+    /// A block without origins or marks (hand-built programs).
+    pub fn new(params: Vec<Var>, stmts: Vec<Stmt>, term: Term) -> Block {
+        let origins = vec![NO_NODE; stmts.len() + 1];
+        Block {
+            params,
+            stmts,
+            term,
+            origins,
+            marks: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -335,6 +365,18 @@ pub struct Fun {
     pub vars: u32,
     /// The definition faults in this function are reported against.
     pub origin: Option<(Hash, u32)>,
+    /// Which binding site each variable holds; one variable may hold several
+    /// (`(let ((y x)) …)`). Debug information only.
+    pub binders: Vec<(Var, Binder)>,
+}
+
+impl Fun {
+    /// The node a frame stopped at `(block, pc)` is in: statement `pc - 1` (the one running or
+    /// just run), or the block's first statement or terminator when `pc == 0`.
+    pub fn origin_before(&self, block: BlockId, pc: usize) -> NodeId {
+        let o = &self.blocks[block as usize].origins;
+        o[pc.saturating_sub(1).min(o.len() - 1)]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

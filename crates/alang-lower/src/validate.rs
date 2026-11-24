@@ -46,6 +46,22 @@ impl Program {
         if !f.blocks[0].params.is_empty() {
             return Err("the entry block 0 takes parameters".into());
         }
+        for (i, b) in f.blocks.iter().enumerate() {
+            if b.origins.len() != b.stmts.len() + 1 {
+                return Err(format!(
+                    "block {i} has {} origins for {} statements",
+                    b.origins.len(),
+                    b.stmts.len()
+                ));
+            }
+            let sorted = b.marks.windows(2).all(|w| w[0].pc <= w[1].pc);
+            if !sorted || b.marks.iter().any(|m| m.pc as usize > b.stmts.len()) {
+                return Err(format!("block {i} has a mark out of order or range"));
+            }
+        }
+        if let Some((v, _)) = f.binders.iter().find(|(v, _)| *v >= f.vars) {
+            return Err(format!("binder variable {v} is out of range"));
+        }
         let reach = reachable(&succ);
         let dom = dominators(&succ, &reach);
         // Where each variable is defined: (block, position). Function parameters sit at
@@ -302,11 +318,11 @@ mod tests {
     use super::*;
 
     fn block(params: Vec<Var>, stmts: Vec<(Var, Op)>, term: Term) -> Block {
-        Block {
+        Block::new(
             params,
-            stmts: stmts.into_iter().map(|(v, op)| Stmt::Let(v, op)).collect(),
+            stmts.into_iter().map(|(v, op)| Stmt::Let(v, op)).collect(),
             term,
-        }
+        )
     }
 
     fn prog(blocks: Vec<Block>, vars: u32) -> Program {
@@ -320,6 +336,7 @@ mod tests {
                 blocks,
                 vars,
                 origin: None,
+                binders: vec![],
             }],
             globals: vec![],
             code_refs: vec![],
@@ -569,5 +586,71 @@ mod tests {
             1,
         );
         p.validate().unwrap();
+    }
+
+    #[test]
+    fn origins_must_cover_every_statement_and_the_terminator() {
+        let mut p = prog(
+            vec![Block::new(
+                vec![],
+                vec![Stmt::Let(0, Op::Const(Const::Int(1)))],
+                Term::Ret(0),
+            )],
+            1,
+        );
+        p.funs[0].blocks[0].origins.pop();
+        assert!(p.validate().unwrap_err().contains("origins"));
+    }
+
+    #[test]
+    fn marks_must_be_sorted_and_in_range() {
+        let mut p = prog(
+            vec![Block::new(
+                vec![],
+                vec![Stmt::Let(0, Op::Const(Const::Int(1)))],
+                Term::Ret(0),
+            )],
+            1,
+        );
+        p.funs[0].blocks[0].marks = vec![Mark {
+            pc: 2,
+            node: 0,
+            body: false,
+        }];
+        assert!(p.validate().unwrap_err().contains("mark"));
+        p.funs[0].blocks[0].marks = vec![
+            Mark {
+                pc: 1,
+                node: 0,
+                body: false,
+            },
+            Mark {
+                pc: 0,
+                node: 1,
+                body: false,
+            },
+        ];
+        assert!(p.validate().unwrap_err().contains("mark"));
+    }
+
+    #[test]
+    fn binders_must_name_variables_in_range() {
+        let mut p = prog(
+            vec![Block::new(
+                vec![],
+                vec![Stmt::Let(0, Op::Const(Const::Int(1)))],
+                Term::Ret(0),
+            )],
+            1,
+        );
+        p.funs[0].binders = vec![(
+            1,
+            Binder {
+                node: 0,
+                arm: 0,
+                index: 0,
+            },
+        )];
+        assert!(p.validate().unwrap_err().contains("binder"));
     }
 }

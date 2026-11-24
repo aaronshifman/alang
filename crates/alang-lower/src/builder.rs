@@ -14,6 +14,9 @@ pub(crate) struct FnBuilder {
     blocks: Vec<Block>,
     done: Vec<bool>,
     cur: BlockId,
+    /// The node statements emitted now were lowered from.
+    node: NodeId,
+    binders: Vec<(Var, Binder)>,
 }
 
 impl FnBuilder {
@@ -24,13 +27,11 @@ impl FnBuilder {
             origin,
             params: Vec::new(),
             vars: 0,
-            blocks: vec![Block {
-                params: vec![],
-                stmts: vec![],
-                term: Term::Unreachable,
-            }],
+            blocks: vec![empty_block(vec![])],
             done: vec![false],
             cur: 0,
+            node: NO_NODE,
+            binders: Vec::new(),
         }
     }
 
@@ -49,11 +50,7 @@ impl FnBuilder {
     /// A new block with `n` parameters (it is not entered).
     pub fn block(&mut self, n: usize) -> (BlockId, Vec<Var>) {
         let params: Vec<Var> = (0..n).map(|_| self.fresh()).collect();
-        self.blocks.push(Block {
-            params: params.clone(),
-            stmts: vec![],
-            term: Term::Unreachable,
-        });
+        self.blocks.push(empty_block(params.clone()));
         self.done.push(false);
         ((self.blocks.len() - 1) as BlockId, params)
     }
@@ -69,14 +66,43 @@ impl FnBuilder {
             "emitting into a terminated block"
         );
         let v = self.fresh();
-        self.blocks[self.cur as usize].stmts.push(Stmt::Let(v, op));
+        let b = &mut self.blocks[self.cur as usize];
+        b.stmts.push(Stmt::Let(v, op));
+        b.origins.push(self.node);
         v
+    }
+
+    /// Sets the node statements and terminators are lowered from; returns the previous one.
+    #[allow(dead_code)] // used once lowering assigns origins
+    pub fn set_origin(&mut self, n: NodeId) -> NodeId {
+        std::mem::replace(&mut self.node, n)
+    }
+
+    /// Marks that `node` begins evaluating at the current point of the current block (merged
+    /// into the last mark when it is the same node at the same point).
+    #[allow(dead_code)] // used once lowering assigns origins
+    pub fn mark(&mut self, node: NodeId, body: bool) {
+        let b = &mut self.blocks[self.cur as usize];
+        let pc = b.stmts.len() as u32;
+        match b.marks.last_mut() {
+            Some(m) if m.pc == pc && m.node == node => m.body |= body,
+            _ => b.marks.push(Mark { pc, node, body }),
+        }
+    }
+
+    /// Records that `v` holds binding site `b` (ignored for `Binder::NONE`-like sites).
+    #[allow(dead_code)] // used once lowering assigns origins
+    pub fn bind(&mut self, v: Var, b: Binder) {
+        if b.node != NO_NODE {
+            self.binders.push((v, b));
+        }
     }
 
     pub fn terminate(&mut self, t: Term) {
         let c = self.cur as usize;
         assert!(!self.done[c], "block {c} terminated twice");
         self.blocks[c].term = t;
+        self.blocks[c].origins.push(self.node);
         self.done[c] = true;
     }
 
@@ -94,6 +120,18 @@ impl FnBuilder {
             blocks: self.blocks,
             vars: self.vars,
             origin: self.origin,
+            binders: self.binders,
         })
+    }
+}
+
+/// A block under construction: its origins grow with its statements and terminator.
+fn empty_block(params: Vec<Var>) -> Block {
+    Block {
+        params,
+        stmts: vec![],
+        term: Term::Unreachable,
+        origins: vec![],
+        marks: vec![],
     }
 }

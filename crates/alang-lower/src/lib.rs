@@ -20,7 +20,7 @@ pub use ir::*;
 pub use lower::{LowerOptions, lower, lower_collected};
 pub use prelude::{PRELUDE_CTORS, PreludeCtor};
 pub use prims::PRIMS;
-pub use rc::{liveness, owned_at};
+pub use rc::{liveness, owned_at, owned_between};
 
 use alang_syntax::Diagnostic;
 

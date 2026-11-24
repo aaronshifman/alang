@@ -78,6 +78,18 @@ fn live_at_term(t: &Term, live_in: &[Set]) -> Set {
 /// (`pc == stmts.len()` still means inside the last statement), never one stopped between
 /// statements.
 pub fn owned_at(f: &Fun, live: &[Set], block: BlockId, pc: usize) -> Vec<Var> {
+    owned(f, live, block, pc, false)
+}
+
+/// The references a frame of `f` owns when stopped *between* statements of `block`: statements
+/// before `pc` ran fully and statement `pc` (or the terminator, at `stmts.len()`) has not
+/// started. Compare [`owned_at`], for a frame paused inside statement `pc - 1`.
+pub fn owned_between(f: &Fun, live: &[Set], block: BlockId, pc: usize) -> Vec<Var> {
+    owned(f, live, block, pc, true)
+}
+
+/// `finished`: whether statement `pc - 1` defined its result.
+fn owned(f: &Fun, live: &[Set], block: BlockId, pc: usize, finished: bool) -> Vec<Var> {
     let b = &f.blocks[block as usize];
     let mut n: BTreeMap<Var, u32> = BTreeMap::new();
     let entry_params: &[Var] = if block == 0 { &f.params } else { &[] };
@@ -106,7 +118,7 @@ pub fn owned_at(f: &Fun, live: &[Set], block: BlockId, pc: usize) -> Vec<Var> {
                 for c in consumed(op) {
                     take(&mut n, c);
                 }
-                if i + 1 < pc {
+                if finished || i + 1 < pc {
                     *n.entry(*d).or_default() += 1;
                 }
             }
@@ -180,13 +192,20 @@ pub(crate) fn insert_fun(f: &mut Fun) {
     }
     let fun_params = f.params.clone();
     for (bi, b) in f.blocks.iter_mut().enumerate() {
+        let n = b.stmts.len();
+        debug_assert_eq!(
+            b.origins.len(),
+            n + 1,
+            "a block's origins cover its statements"
+        );
         let mut l = live_at_term(&b.term, &live_in);
-        // Built backwards, reversed at the end.
-        let mut rev: Vec<Stmt> = term_incs(&b.term, &live_in)
+        let term_incs: Vec<Stmt> = term_incs(&b.term, &live_in)
             .into_iter()
             .map(Stmt::Inc)
             .collect();
-        for st in b.stmts.iter().rev() {
+        // Each original statement's group: the incs before it, it, the decs after it.
+        let mut groups: Vec<Vec<Stmt>> = vec![Vec::new(); n];
+        for (i, st) in b.stmts.iter().enumerate().rev() {
             let Stmt::Let(v, op) = st else {
                 panic!("rc::insert runs once, on statements without inc/dec");
             };
@@ -194,6 +213,8 @@ pub(crate) fn insert_fun(f: &mut Fun) {
                 consumed(op).iter().all(|c| !borrowed(op).contains(c)),
                 "an op both borrows and consumes a variable"
             );
+            // Built backwards, reversed at the end.
+            let mut rev = Vec::new();
             if !l.contains(v) {
                 rev.push(Stmt::Dec(*v));
             }
@@ -209,8 +230,10 @@ pub(crate) fn insert_fun(f: &mut Fun) {
                 rev.extend(std::iter::repeat_n(Stmt::Inc(u), extra));
             }
             l.extend(op.uses());
+            rev.reverse();
+            groups[i] = rev;
         }
-        let mut start: Vec<Stmt> = entry_decs
+        let mut stmts: Vec<Stmt> = entry_decs
             .get(&bi)
             .into_iter()
             .flatten()
@@ -223,12 +246,26 @@ pub(crate) fn insert_fun(f: &mut Fun) {
         });
         for p in params {
             if !l.contains(p) {
-                start.push(Stmt::Dec(*p));
+                stmts.push(Stmt::Dec(*p));
             }
         }
-        rev.reverse();
-        start.extend(rev);
-        b.stmts = start;
+        // Block-entry decs serve no statement.
+        let mut origins = vec![NO_NODE; stmts.len()];
+        // Where original statement `i`'s group starts (`at[n]`: the terminator's incs).
+        let mut at: Vec<u32> = Vec::with_capacity(n + 1);
+        for (i, g) in groups.into_iter().enumerate() {
+            at.push(stmts.len() as u32);
+            origins.extend(std::iter::repeat_n(b.origins[i], g.len()));
+            stmts.extend(g);
+        }
+        at.push(stmts.len() as u32);
+        origins.extend(std::iter::repeat_n(b.origins[n], term_incs.len() + 1));
+        stmts.extend(term_incs);
+        for m in &mut b.marks {
+            m.pc = at[m.pc as usize];
+        }
+        b.stmts = stmts;
+        b.origins = origins;
     }
 }
 
@@ -244,15 +281,12 @@ mod tests {
             blocks,
             vars,
             origin: None,
+            binders: vec![],
         }
     }
 
     fn block(params: Vec<Var>, stmts: Vec<Stmt>, term: Term) -> Block {
-        Block {
-            params,
-            stmts,
-            term,
-        }
+        Block::new(params, stmts, term)
     }
 
     fn after(mut f: Fun) -> Vec<Vec<Stmt>> {
@@ -468,5 +502,144 @@ mod tests {
         assert_eq!(owned_at(&f, &live, 0, 3), [0, 0]);
         // Paused in the call: both references went to the callee.
         assert_eq!(owned_at(&f, &live, 0, 4), Vec::<Var>::new());
+    }
+
+    #[test]
+    fn rc_insertion_keeps_origins_and_moves_marks_with_their_statement() {
+        // b0: v1 = alloc[v0, v0] (node 7, mark at pc 0 for node 7); v2 = string-length v0 (node 8,
+        // mark at pc 1 for node 8); ret v1 (node 9, mark at pc 2 for node 9).
+        let pair = Stmt::Let(
+            1,
+            Op::Alloc {
+                ctor: 0,
+                fields: vec![0, 0],
+            },
+        );
+        let len = Stmt::Let(
+            2,
+            Op::Prim {
+                prim: Prim::StringLength,
+                args: vec![0],
+            },
+        );
+        let mut b = block(vec![], vec![pair.clone(), len.clone()], Term::Ret(1));
+        b.origins = vec![7, 8, 9];
+        b.marks = vec![
+            Mark {
+                pc: 0,
+                node: 7,
+                body: true,
+            },
+            Mark {
+                pc: 1,
+                node: 8,
+                body: false,
+            },
+            Mark {
+                pc: 2,
+                node: 9,
+                body: false,
+            },
+        ];
+        let mut f = fun(vec![0], vec![b], 3);
+        insert_fun(&mut f);
+        let b = &f.blocks[0];
+        // [inc v0, inc v0, pair, len, dec v0, dec v2] (see consumed_values_still_needed_are_incremented)
+        assert_eq!(b.origins, [7, 7, 7, 8, 8, 8, 9]);
+        assert_eq!(
+            b.marks,
+            [
+                Mark {
+                    pc: 0,
+                    node: 7,
+                    body: true
+                },
+                Mark {
+                    pc: 3,
+                    node: 8,
+                    body: false
+                },
+                Mark {
+                    pc: 6,
+                    node: 9,
+                    body: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn block_entry_decs_have_no_origin_and_marks_follow_them() {
+        let c = Stmt::Let(2, Op::Const(Const::Int(7)));
+        let mut b2 = block(vec![], vec![c.clone()], Term::Ret(2));
+        b2.origins = vec![5, 6];
+        b2.marks = vec![Mark {
+            pc: 0,
+            node: 5,
+            body: false,
+        }];
+        let mut f = fun(
+            vec![0, 1],
+            vec![
+                block(
+                    vec![],
+                    vec![],
+                    Term::SwitchInt {
+                        scrut: 0,
+                        arms: vec![(1, 1)],
+                        default: 2,
+                    },
+                ),
+                block(vec![], vec![], Term::Ret(1)),
+                b2,
+            ],
+            3,
+        );
+        insert_fun(&mut f);
+        assert_eq!(f.blocks[2].stmts, [Stmt::Dec(0), Stmt::Dec(1), c]);
+        assert_eq!(f.blocks[2].origins, [NO_NODE, NO_NODE, 5, 6]);
+        assert_eq!(
+            f.blocks[2].marks,
+            [Mark {
+                pc: 2,
+                node: 5,
+                body: false
+            }]
+        );
+    }
+
+    #[test]
+    fn owned_between_counts_a_statement_that_finished() {
+        // Same function as owned_at_counts_references_up_to_the_paused_statement.
+        let mut f = fun(
+            vec![0],
+            vec![block(
+                vec![],
+                vec![
+                    Stmt::Let(
+                        1,
+                        Op::Prim {
+                            prim: Prim::StringLength,
+                            args: vec![0],
+                        },
+                    ),
+                    Stmt::Let(
+                        2,
+                        Op::Call {
+                            fun: 0,
+                            args: vec![0, 0],
+                        },
+                    ),
+                ],
+                Term::Ret(2),
+            )],
+            3,
+        );
+        insert_fun(&mut f);
+        let live = liveness(&f);
+        // Before statement 1 (the dec of v1): v0 and v1 are both owned.
+        assert_eq!(owned_between(&f, &live, 0, 1), [0, 1]);
+        // Before the call (statement 3, after `dec v1; inc v0`): both references to v0.
+        assert_eq!(owned_between(&f, &live, 0, 3), [0, 0]);
     }
 }

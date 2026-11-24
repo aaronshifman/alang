@@ -117,14 +117,15 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Whether `a` is `t` or one of the tasks `t` was spawned from.
-    pub(crate) fn is_ancestor(&self, a: TaskId, t: TaskId) -> bool {
-        let mut c = Some(t);
-        while let Some(x) = c {
-            if x == a {
-                return true;
+    /// Whether `t` descends from a task that `a` spawned at or after task id `first` (while `a`
+    /// was computing a CAF).
+    pub(crate) fn spawned_while(&self, a: TaskId, first: TaskId, t: TaskId) -> bool {
+        let mut x = t;
+        while let Some(p) = self.tasks[x as usize].parent {
+            if p == a {
+                return x >= first;
             }
-            c = self.tasks[x as usize].parent;
+            x = p;
         }
         false
     }

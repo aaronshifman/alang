@@ -662,3 +662,69 @@ fn a_caf_needed_by_a_task_it_started_faults() {
     let d = fault("(def a (+ b 1))\n(def b (+ a 1))", "a");
     assert_eq!(d.code, "eval.cyclic_init");
 }
+
+#[test]
+fn a_child_spawned_before_the_init_may_wait_for_it() {
+    let d = "(def g (let ((u (println \"init\")) (v (sleep 5))) 42))";
+    assert_eq!(
+        all_seeds(
+            d,
+            "(scope (fn (s) (let ((t (spawn s (fn () g)))) (+ g (await t)))))"
+        )
+        .unwrap(),
+        ("84".into(), "init\n".into())
+    );
+    let defs = format!("{LIST}(def table (let ((v (sleep 5))) 10))");
+    assert_eq!(
+        value(
+            &defs,
+            "(scope (fn (s) (let ((ts (spawn-all s (fn (i) (+ i table)) (Cons 1 (Cons 2 (Nil)))))) \
+             (Pair table (await-all ts)))))"
+        ),
+        "(Pair 10 (Cons 11 (Cons 12 (Nil))))"
+    );
+}
+
+#[test]
+fn a_grandchild_of_the_initializer_still_faults() {
+    let d = fault(
+        "(def g : Int (scope (fn (s) (await (spawn s (fn () (scope (fn (t) (await (spawn t (fn () g)))))))))))",
+        "g",
+    );
+    assert_eq!(d.code, "global.cyclic_init");
+}
+
+#[test]
+fn cafs_waiting_on_each_other_deadlock() {
+    let d = fault(
+        "(def ga (let ((v (sleep 5))) (+ gb 1)))\n(def gb (let ((v (sleep 5))) (+ ga 1)))",
+        "(scope (fn (s) (let ((a (spawn s (fn () ga))) (b (spawn s (fn () gb)))) (+ (await a) (await b)))))",
+    );
+    assert_eq!(d.code, "deadlock");
+    assert!(d.message.contains("a global's value"), "{}", d.message);
+}
+
+#[test]
+fn a_cancelled_initializer_is_rerun_by_a_waiter() {
+    let d = "(def g (let ((u (println \"init\")) (v (sleep 5))) 42))";
+    let c = codebase(d);
+    for seed in 0..50 {
+        let r = once(
+            &c,
+            "(scope (fn (s) (let ((a (spawn s (fn () (timeout 2 (fn () g))))) (b (spawn s (fn () g)))) \
+             (Pair (await a) (await b)))))",
+            &cfg(seed),
+        );
+        assert_eq!(r.unwrap().0, "(Pair (None) 42)", "seed {seed}");
+    }
+}
+
+#[test]
+fn reading_a_caf_another_task_computes_inside_a_mutex_faults() {
+    let d = "(def g (let ((v (sleep 50))) 42))";
+    let e = fault(
+        d,
+        "(scope (fn (s) (let ((a (spawn s (fn () g))) (y (sleep 1)) (m (mutex 0))) (with-mutex m (fn (n) (Pair n g))))))",
+    );
+    assert_eq!(e.code, "mutex.yield_while_locked");
+}

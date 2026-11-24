@@ -266,7 +266,8 @@ pub fn run_applied(
 #[derive(Clone, Copy)]
 pub(crate) enum GState {
     Uninit,
-    Running(TaskId),
+    /// The initializing task, and the id the next spawned task would get when it started.
+    Running(TaskId, TaskId),
     Done(Word),
 }
 
@@ -633,7 +634,7 @@ impl<'p> Machine<'p, '_, '_> {
                     self.heap.inc(w)?;
                     w
                 }
-                GState::Running(owner) if owner == self.cur => {
+                GState::Running(owner, _) if owner == self.cur => {
                     return Err(Fault::new(
                         "eval.cyclic_init",
                         format!(
@@ -642,8 +643,8 @@ impl<'p> Machine<'p, '_, '_> {
                         ),
                     ));
                 }
-                GState::Running(owner) => {
-                    if self.is_ancestor(owner, self.cur) {
+                GState::Running(owner, first) => {
+                    if self.spawned_while(owner, first, self.cur) {
                         return Err(Fault::new(
                             "global.cyclic_init",
                             format!(
@@ -665,7 +666,8 @@ impl<'p> Machine<'p, '_, '_> {
                         &[],
                         Ret::Global(*g, dst),
                     )?;
-                    self.globals[*g as usize] = GState::Running(self.cur);
+                    self.globals[*g as usize] =
+                        GState::Running(self.cur, self.tasks.len() as TaskId);
                     return Ok(Step::Go);
                 }
             },

@@ -73,14 +73,12 @@ impl FnBuilder {
     }
 
     /// Sets the node statements and terminators are lowered from; returns the previous one.
-    #[allow(dead_code)] // used once lowering assigns origins
     pub fn set_origin(&mut self, n: NodeId) -> NodeId {
         std::mem::replace(&mut self.node, n)
     }
 
     /// Marks that `node` begins evaluating at the current point of the current block (merged
     /// into the last mark when it is the same node at the same point).
-    #[allow(dead_code)] // used once lowering assigns origins
     pub fn mark(&mut self, node: NodeId, body: bool) {
         let b = &mut self.blocks[self.cur as usize];
         let pc = b.stmts.len() as u32;
@@ -91,7 +89,6 @@ impl FnBuilder {
     }
 
     /// Records that `v` holds binding site `b` (ignored for `Binder::NONE`-like sites).
-    #[allow(dead_code)] // used once lowering assigns origins
     pub fn bind(&mut self, v: Var, b: Binder) {
         if b.node != NO_NODE {
             self.binders.push((v, b));

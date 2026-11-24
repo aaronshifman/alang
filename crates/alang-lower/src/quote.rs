@@ -6,14 +6,14 @@ use alang_store::{HCore, HPat};
 use crate::LowerError;
 use crate::builder::FnBuilder;
 use crate::ir::*;
-use crate::lower::{DefCtx, Lowerer, constant};
+use crate::lower::{Bound, DefCtx, Lowerer, constant};
 
 impl Lowerer<'_> {
     pub(crate) fn quote(
         &mut self,
         fb: &mut FnBuilder,
         cx: &DefCtx,
-        scope: &mut Vec<Var>,
+        scope: &mut Vec<Bound>,
         body: &HCore,
     ) -> Result<Var, LowerError> {
         self.code(fb, cx, scope, body)
@@ -27,7 +27,7 @@ impl Lowerer<'_> {
         &mut self,
         fb: &mut FnBuilder,
         cx: &DefCtx,
-        scope: &mut Vec<Var>,
+        scope: &mut Vec<Bound>,
         e: &HCore,
     ) -> Result<Var, LowerError> {
         Ok(match e {
@@ -60,7 +60,10 @@ impl Lowerer<'_> {
             }
             HCore::Lam { body, .. } => {
                 let id = Self::op(fb, CodeOp::Fresh, vec![]);
-                scope.push(id);
+                scope.push(Bound {
+                    var: id,
+                    site: Binder::NONE,
+                });
                 let b = self.code(fb, cx, scope, body);
                 scope.pop();
                 Self::op(fb, CodeOp::Lam, vec![id, b?])
@@ -68,7 +71,10 @@ impl Lowerer<'_> {
             HCore::Let { value, body, .. } => {
                 let v = self.code(fb, cx, scope, value)?;
                 let id = Self::op(fb, CodeOp::Fresh, vec![]);
-                scope.push(id);
+                scope.push(Bound {
+                    var: id,
+                    site: Binder::NONE,
+                });
                 let b = self.code(fb, cx, scope, body);
                 scope.pop();
                 Self::op(fb, CodeOp::Let, vec![id, v, b?])
@@ -108,14 +114,17 @@ impl Lowerer<'_> {
     fn pattern(
         &mut self,
         fb: &mut FnBuilder,
-        scope: &mut Vec<Var>,
+        scope: &mut Vec<Bound>,
         p: &HPat,
     ) -> Result<Var, LowerError> {
         Ok(match p {
             HPat::Wild => Self::op(fb, CodeOp::PWild, vec![]),
             HPat::Bind => {
                 let id = Self::op(fb, CodeOp::Fresh, vec![]);
-                scope.push(id);
+                scope.push(Bound {
+                    var: id,
+                    site: Binder::NONE,
+                });
                 Self::op(fb, CodeOp::PBind, vec![id])
             }
             HPat::Lit(l) => {

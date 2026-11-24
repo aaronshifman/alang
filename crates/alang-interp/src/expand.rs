@@ -183,6 +183,7 @@ impl Expander<'_> {
                 let def = self.done[&k].clone();
                 let more = collect(self.cb, &def).map_err(|d| vec![d])?;
                 col.terms.get_mut(&k).expect("pending is in col").def = def;
+                col.expanded.insert(k);
                 absorb(col, more);
             }
         }

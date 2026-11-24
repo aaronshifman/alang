@@ -8,7 +8,7 @@ use alang_syntax::Lit;
 use crate::LowerError;
 use crate::builder::FnBuilder;
 use crate::ir::*;
-use crate::lower::{Cont, DefCtx, Lowerer, branch_cont, constant};
+use crate::lower::{Bound, Cont, DefCtx, Lowerer, bind, branch_cont, constant};
 
 /// A pattern whose binders are numbered left to right, the order in which the hashed IR binds them.
 #[derive(Clone, Debug)]
@@ -108,11 +108,13 @@ impl Lowerer<'_> {
         &mut self,
         fb: &mut FnBuilder,
         cx: &DefCtx,
-        scope: &mut Vec<Var>,
-        scrut: &HCore,
-        arms: &[(HPat, HCore)],
+        scope: &mut Vec<Bound>,
+        node: &HCore,
         cont: Cont,
     ) -> Result<Option<Var>, LowerError> {
+        let HCore::Match { scrut, arms, .. } = node else {
+            return Err(LowerError::Internal("match_expr of a non-match".into()));
+        };
         let s = self.value(fb, cx, scope, scrut)?;
         let (bcont, join) = branch_cont(fb, cont);
         let mut m = Matcher {
@@ -135,7 +137,9 @@ impl Lowerer<'_> {
             if let Some((b, params)) = entry {
                 fb.switch_to(*b);
                 let mark = scope.len();
-                scope.extend(params);
+                for (j, v) in params.iter().enumerate() {
+                    bind(fb, scope, *v, cx.nodes.site(node, i as u32, j as u32));
+                }
                 let r = self.expr(fb, cx, scope, &arms[i].1, bcont);
                 scope.truncate(mark);
                 r?;

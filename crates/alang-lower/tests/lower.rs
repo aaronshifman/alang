@@ -303,3 +303,147 @@ fn programs_carry_the_prelude_constructor_ids() {
     assert_eq!(p.ctors[0].name, "Nil");
     assert_eq!(p.ctors[1].name, "Cons");
 }
+
+fn codebase(src: &str) -> Codebase {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(src).unwrap();
+    c
+}
+
+fn lower_in(cb: &Codebase, expr: &str) -> Program {
+    let cx = cb.eval_context().unwrap();
+    let d = check_expr(cx.env(), &parse_expr(expr).unwrap()).unwrap();
+    let h = cx.convert(&d).unwrap();
+    let p = lower(cb, &h).unwrap();
+    p.validate().unwrap_or_else(|e| panic!("{e}\n{p:#?}"));
+    p
+}
+
+/// The stored body of the definition `name`.
+fn term_body(cb: &Codebase, name: &str) -> alang_store::HCore {
+    let (h, i) = cb.eval_context().unwrap().resolver().term(name).unwrap();
+    cb.term_group(&h).unwrap()[i as usize].body.clone()
+}
+
+fn fun_named<'p>(p: &'p Program, name: &str) -> &'p Fun {
+    fun(p, name).1
+}
+
+/// The HIR node kinds of `f`'s marks, in order, as `Debug` heads.
+fn mark_kinds(body: &alang_store::HCore, f: &Fun) -> Vec<String> {
+    let nodes = body.preorder();
+    f.blocks
+        .iter()
+        .flat_map(|b| b.marks.iter())
+        .map(|m| {
+            format!("{:?}", nodes[m.node as usize])
+                .split([' ', '('])
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn every_statement_of_a_definition_has_an_origin() {
+    let p = lowered("(def f (fn (x) (if (< x 1) (+ x 1) (* x 2))))", "(f 3)");
+    let f = fun_named(&p, "f");
+    for b in &f.blocks {
+        assert_eq!(b.origins.len(), b.stmts.len() + 1);
+        // Block-entry decs may have none; every Let and terminator has one.
+        for (s, o) in b.stmts.iter().zip(&b.origins) {
+            if matches!(s, Stmt::Let(..)) {
+                assert_ne!(*o, NO_NODE, "{s:?}");
+            }
+        }
+        assert_ne!(*b.origins.last().unwrap(), NO_NODE);
+    }
+}
+
+#[test]
+fn marks_are_spine_heads_lets_ifs_matches_and_bodies() {
+    let src = "(def f (fn (x y) (let ((z (+ x y))) (if (< z 0) (g z) (match z (0 1) (_ (g (g z))))))))\n(def g (fn (n) n))";
+    let cb = codebase(src);
+    let p = lower_in(&cb, "(f 1 2)");
+    let f = fun_named(&p, "f");
+    let body = term_body(&cb, "f");
+    assert_eq!(
+        mark_kinds(&body, f),
+        // body (the let) is one mark with body = true; then (+ x y); if; (< z 0); (g z); match;
+        // (g (g z)) and its inner (g z) at one pc.
+        ["Let", "App", "If", "App", "App", "Match", "App", "App"]
+    );
+    assert!(f.blocks[0].marks[0].body);
+    assert!(
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.marks)
+            .skip(1)
+            .all(|m| !m.body)
+    );
+    // Inner spine nodes of (f 1 2) and (+ x y) are never marked.
+    let entry = &p.funs[p.entry as usize];
+    assert_eq!(entry.blocks.iter().map(|b| b.marks.len()).sum::<usize>(), 1);
+}
+
+#[test]
+fn binders_name_params_lets_and_arm_variables() {
+    let src =
+        "(data T (A Int Int))\n(def f (fn (x) (let ((y x)) (match (A y 2) ((A p q) (+ p q))))))";
+    let cb = codebase(src);
+    let p = lower_in(&cb, "(f 1)");
+    let f = fun_named(&p, "f");
+    let sites: Vec<(u32, u32)> = f.binders.iter().map(|(_, b)| (b.arm, b.index)).collect();
+    // x (Lam), y (Let), p and q (arm 0, binders 0 and 1).
+    assert_eq!(sites, [(0, 0), (0, 0), (0, 0), (0, 1)]);
+}
+
+#[test]
+fn a_lambda_function_names_its_captured_binders() {
+    // Leading lambdas are the definition's own parameters, so the closure must be nested.
+    let cb = codebase("(def f (fn (x) (let ((k (fn (y) (+ x y)))) (k 1))))");
+    let p = lower_in(&cb, "(f 2)");
+    let lam = p.funs.iter().find(|f| f.name.starts_with("f/fn")).unwrap();
+    // Nodes: 0 Lam x, 1 Let k, 2 Lam y. The capture of x (bound first) names node 0; y names 2.
+    let nodes: Vec<u32> = lam.binders.iter().map(|(_, b)| b.node).collect();
+    assert_eq!(nodes, [0, 2]);
+}
+
+#[test]
+fn program_members_record_functions_and_cafs() {
+    let p = lowered("(def k 5)\n(def f (fn (x y) x))", "(f k 1)");
+    let kinds: Vec<&Lowered> = p.members.values().collect();
+    assert!(
+        kinds
+            .iter()
+            .any(|l| matches!(l, Lowered::Fun { arity: 2, .. }))
+    );
+    assert!(kinds.iter().any(|l| matches!(l, Lowered::Caf(_))));
+}
+
+#[test]
+fn lowered_code_is_unchanged_apart_from_debug_information() {
+    // The emitter reads only params/stmts/term/vars; pin a small program's exact statements.
+    let p = lowered("(def f (fn (x) (+ x 1)))", "(f 2)");
+    let f = fun_named(&p, "f");
+    assert_eq!(f.blocks.len(), 1);
+    // x and the constant are borrowed by `+` and dead after it, so RC insertion decs them
+    // (`dec` is a no-op on immediates).
+    assert_eq!(
+        f.blocks[0].stmts,
+        [
+            Stmt::Let(1, Op::Const(Const::Int(1))),
+            Stmt::Let(
+                2,
+                Op::Prim {
+                    prim: Prim::Add,
+                    args: vec![0, 1],
+                },
+            ),
+            Stmt::Dec(0),
+            Stmt::Dec(1),
+        ]
+    );
+    assert_eq!(f.blocks[0].term, Term::Ret(2));
+}

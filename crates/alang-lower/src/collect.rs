@@ -1,7 +1,7 @@
 //! The definitions and data types a program needs: everything reachable from its entry.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alang_store::{Codebase, HCore, HData, HDef, HPat, Hash, TermRef, TyRef};
 use alang_syntax::Diagnostic;
@@ -49,6 +49,9 @@ pub struct Collected {
     pub data: BTreeMap<Hash, Vec<HData>>,
     /// The name of each type in `data` (current, or `Name#hash`), as the environment has it.
     pub data_names: BTreeMap<(Hash, u32), String>,
+    /// Members whose body was replaced by their splice's expansion (their origins all point at
+    /// the splice).
+    pub expanded: BTreeSet<(Hash, u32)>,
 }
 
 impl Collected {

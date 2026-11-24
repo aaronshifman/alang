@@ -341,6 +341,7 @@ mod tests {
             globals: vec![],
             code_refs: vec![],
             entry: 0,
+            members: Default::default(),
         }
     }
 

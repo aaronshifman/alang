@@ -50,6 +50,8 @@
 //!   which is a documented v1 leak.
 //! - **No leak check after `exit` or a fault.** Frames are abandoned, so nothing is checked.
 
+use std::collections::BTreeMap;
+
 use alang_store::Hash;
 pub use alang_store::{Binder, NO_NODE, NodeId};
 
@@ -406,6 +408,18 @@ pub struct Program {
     pub code_refs: Vec<CodeRef>,
     /// Takes no parameters; returns the program's value.
     pub entry: FunId,
+    /// Every lowered definition's function or global, by `(group, index)`; `lower_extension`
+    /// builds on it.
+    pub members: BTreeMap<(Hash, u32), Lowered>,
+}
+
+/// What a definition was lowered to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lowered {
+    /// A function of `arity` parameters (the definition's leading lambdas).
+    Fun { id: FunId, arity: usize },
+    /// A CAF: a global computed on first use.
+    Caf(GlobalId),
 }
 
 impl Op {
@@ -447,5 +461,27 @@ impl Term {
             Term::Jump { target, .. } => vec![*target],
             _ => vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_before_is_the_statement_just_run_clamped_to_the_terminator() {
+        let mut b = Block::new(vec![], vec![Stmt::Inc(0), Stmt::Inc(0)], Term::Ret(0));
+        b.origins = vec![1, 2, 3];
+        let f = Fun {
+            name: "f".into(),
+            def: "f".into(),
+            params: vec![0],
+            blocks: vec![b],
+            vars: 1,
+            origin: None,
+            binders: vec![],
+        };
+        let at: Vec<NodeId> = (0..=4).map(|pc| f.origin_before(0, pc)).collect();
+        assert_eq!(at, [1, 1, 2, 3, 3]);
     }
 }

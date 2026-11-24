@@ -39,6 +39,7 @@ pub fn lower_collected(
         group: None,
         origin: None,
         name: "expr".into(),
+        nodes: Nodes::of_body(&entry.body),
     };
     let f = l.body_fun(&cx, &entry.body)?;
     let id = l.reserve();
@@ -46,12 +47,6 @@ pub fn lower_collected(
     let mut p = l.finish(id)?;
     crate::rc::insert(&mut p);
     Ok(p)
-}
-
-#[derive(Clone, Copy)]
-enum Known {
-    Fun { id: FunId, arity: usize },
-    Caf(GlobalId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +72,82 @@ pub(crate) struct DefCtx {
     group: Option<Hash>,
     origin: Option<(Hash, u32)>,
     pub(crate) name: String,
+    /// How the definition's HIR nodes are numbered.
+    pub(crate) nodes: Nodes,
+}
+
+/// How a definition's HIR nodes are numbered for origins.
+pub(crate) enum Nodes {
+    /// By `HCore::preorder` position in this body (keyed by node address: the body is borrowed
+    /// from `Collected`, or the entry, for the whole lowering).
+    Index(HashMap<*const HCore, NodeId>),
+    /// Every node is this one (an expanded splice: its stored body, node 0).
+    Fixed(NodeId),
+}
+
+impl Nodes {
+    pub(crate) fn of_body(body: &HCore) -> Nodes {
+        Nodes::Index(
+            body.preorder()
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| (e as *const HCore, i as NodeId))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn of(&self, e: &HCore) -> NodeId {
+        match self {
+            Nodes::Index(m) => m.get(&(e as *const HCore)).copied().unwrap_or(NO_NODE),
+            Nodes::Fixed(n) => *n,
+        }
+    }
+
+    /// Whether nodes other than function bodies are marked.
+    fn marks(&self) -> bool {
+        matches!(self, Nodes::Index(_))
+    }
+
+    /// The binding site `(node, arm, index)`; none in an expanded splice, whose stored body
+    /// binds nothing.
+    pub(crate) fn site(&self, node: &HCore, arm: u32, index: u32) -> Binder {
+        match self {
+            Nodes::Index(_) => Binder {
+                node: self.of(node),
+                arm,
+                index,
+            },
+            Nodes::Fixed(_) => Binder::NONE,
+        }
+    }
+}
+
+/// A variable in scope and the binding site it holds.
+#[derive(Clone, Copy)]
+pub(crate) struct Bound {
+    pub var: Var,
+    pub site: Binder,
+}
+
+impl Bound {
+    /// A scope slot nothing in the function holds (a lambda's uncaptured outer variables).
+    const ABSENT: Bound = Bound {
+        var: Var::MAX,
+        site: Binder::NONE,
+    };
+}
+
+/// Pushes `var` holding `site` onto `scope`, recording the binder.
+pub(crate) fn bind(fb: &mut FnBuilder, scope: &mut Vec<Bound>, var: Var, site: Binder) {
+    fb.bind(var, site);
+    scope.push(Bound { var, site });
+}
+
+/// Marks `body` as its function's body (unless it is a lambda, which builds a closure).
+fn body_mark(fb: &mut FnBuilder, cx: &DefCtx, body: &HCore) {
+    if !matches!(body, HCore::Lam { .. }) {
+        fb.mark(cx.nodes.of(body), true);
+    }
 }
 
 pub(crate) struct Lowerer<'a> {
@@ -87,7 +158,7 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) ctors: Ctors,
     funs: Vec<Option<Fun>>,
     globals: Vec<Global>,
-    known: HashMap<(Hash, u32), Known>,
+    known: HashMap<(Hash, u32), Lowered>,
     /// Name, origin and arity of every known function (their bodies may not exist yet).
     sigs: HashMap<FunId, Sig>,
     wrappers: HashMap<(Callee, usize), FunId>,
@@ -107,13 +178,17 @@ fn lambdas(mut e: &HCore) -> usize {
     n
 }
 
-fn lookup(scope: &[Var], index: u32) -> Result<Var, LowerError> {
+fn lookup_bound(scope: &[Bound], index: u32) -> Result<Bound, LowerError> {
     scope
         .len()
         .checked_sub(1 + index as usize)
         .map(|p| scope[p])
-        .filter(|v| *v != Var::MAX)
+        .filter(|b| b.var != Var::MAX)
         .ok_or_else(|| LowerError::Internal(format!("unbound variable {index}")))
+}
+
+fn lookup(scope: &[Bound], index: u32) -> Result<Var, LowerError> {
+    lookup_bound(scope, index).map(|b| b.var)
 }
 
 pub(crate) fn constant(l: &Lit) -> Const {
@@ -187,14 +262,14 @@ impl<'a> Lowerer<'a> {
                 let id = self.reserve();
                 self.sigs
                     .insert(id, (m.name.clone(), Some((*h, *i)), arity));
-                Known::Fun { id, arity }
+                Lowered::Fun { id, arity }
             } else {
                 let init = self.reserve();
                 self.globals.push(Global {
                     name: m.name.clone(),
                     init,
                 });
-                Known::Caf((self.globals.len() - 1) as GlobalId)
+                Lowered::Caf((self.globals.len() - 1) as GlobalId)
             };
             self.known.insert((*h, *i), k);
         }
@@ -203,13 +278,19 @@ impl<'a> Lowerer<'a> {
     fn define_all(&mut self) -> Result<(), LowerError> {
         let c = self.c;
         for ((h, i), m) in &c.terms {
+            let nodes = if c.expanded.contains(&(*h, *i)) {
+                Nodes::Fixed(0)
+            } else {
+                Nodes::of_body(&m.def.body)
+            };
             let cx = DefCtx {
                 group: Some(*h),
                 origin: Some((*h, *i)),
                 name: m.name.clone(),
+                nodes,
             };
             match self.known[&(*h, *i)] {
-                Known::Fun { id, arity } => {
+                Lowered::Fun { id, arity } => {
                     let mut fb = FnBuilder::new(&m.name, &cx.name, cx.origin);
                     let mut scope = Vec::new();
                     let mut body = &m.def.body;
@@ -217,13 +298,15 @@ impl<'a> Lowerer<'a> {
                         let HCore::Lam { body: b, .. } = body else {
                             return Err(LowerError::Internal("arity miscounted".into()));
                         };
-                        scope.push(fb.param());
+                        let v = fb.param();
+                        bind(&mut fb, &mut scope, v, cx.nodes.site(body, 0, 0));
                         body = b;
                     }
+                    body_mark(&mut fb, &cx, body);
                     self.expr(&mut fb, &cx, &mut scope, body, Cont::Tail)?;
                     self.funs[id as usize] = Some(fb.finish()?);
                 }
-                Known::Caf(g) => {
+                Lowered::Caf(g) => {
                     let init = self.globals[g as usize].init;
                     let f = self.body_fun(&cx, &m.def.body)?;
                     self.funs[init as usize] = Some(f);
@@ -236,6 +319,7 @@ impl<'a> Lowerer<'a> {
     /// A function without parameters that returns `body`'s value.
     fn body_fun(&mut self, cx: &DefCtx, body: &HCore) -> Result<Fun, LowerError> {
         let mut fb = FnBuilder::new(&cx.name, &cx.name, cx.origin);
+        body_mark(&mut fb, cx, body);
         self.expr(&mut fb, cx, &mut Vec::new(), body, Cont::Tail)?;
         fb.finish()
     }
@@ -250,6 +334,7 @@ impl<'a> Lowerer<'a> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let prelude = self.ctors.prelude.clone();
+        let members = self.known.into_iter().collect();
         Ok(Program {
             ctors: self.ctors.infos,
             prelude,
@@ -257,6 +342,7 @@ impl<'a> Lowerer<'a> {
             globals: self.globals,
             code_refs: self.code_refs,
             entry,
+            members,
         })
     }
 
@@ -264,7 +350,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         fb: &mut FnBuilder,
         cx: &DefCtx,
-        scope: &mut Vec<Var>,
+        scope: &mut Vec<Bound>,
         e: &HCore,
     ) -> Result<Var, LowerError> {
         Ok(self
@@ -276,18 +362,43 @@ impl<'a> Lowerer<'a> {
         &mut self,
         fb: &mut FnBuilder,
         cx: &DefCtx,
-        scope: &mut Vec<Var>,
+        scope: &mut Vec<Bound>,
         es: &[&HCore],
     ) -> Result<Vec<Var>, LowerError> {
         es.iter().map(|e| self.value(fb, cx, scope, e)).collect()
     }
 
-    /// Lowers `e`, delivering its value to `cont`. Returns `Some` only for `Cont::Value`.
+    /// Lowers `e`, delivering its value to `cont`. Returns `Some` only for `Cont::Value`. What
+    /// it emits has `e`'s origin (except what its subexpressions emit), and spine heads, lets,
+    /// ifs and matches are marked where they begin.
     pub(crate) fn expr(
         &mut self,
         fb: &mut FnBuilder,
         cx: &DefCtx,
-        scope: &mut Vec<Var>,
+        scope: &mut Vec<Bound>,
+        e: &HCore,
+        cont: Cont,
+    ) -> Result<Option<Var>, LowerError> {
+        let node = cx.nodes.of(e);
+        let saved = fb.set_origin(node);
+        if cx.nodes.marks()
+            && matches!(
+                e,
+                HCore::App(..) | HCore::Let { .. } | HCore::If(..) | HCore::Match { .. }
+            )
+        {
+            fb.mark(node, false);
+        }
+        let r = self.expr_node(fb, cx, scope, e, cont);
+        fb.set_origin(saved);
+        r
+    }
+
+    fn expr_node(
+        &mut self,
+        fb: &mut FnBuilder,
+        cx: &DefCtx,
+        scope: &mut Vec<Bound>,
         e: &HCore,
         cont: Cont,
     ) -> Result<Option<Var>, LowerError> {
@@ -322,7 +433,7 @@ impl<'a> Lowerer<'a> {
             }
             HCore::Let { value, body, .. } => {
                 let v = self.value(fb, cx, scope, value)?;
-                scope.push(v);
+                bind(fb, scope, v, cx.nodes.site(e, 0, 0));
                 let r = self.expr(fb, cx, scope, body, cont);
                 scope.pop();
                 r
@@ -346,7 +457,7 @@ impl<'a> Lowerer<'a> {
                     v
                 }))
             }
-            HCore::Match { scrut, arms, .. } => self.match_expr(fb, cx, scope, scrut, arms, cont),
+            HCore::Match { .. } => self.match_expr(fb, cx, scope, e, cont),
             HCore::Quote(b) => {
                 if !self.opts.allow_quote {
                     return Err(LowerError::QuoteAtRuntime {
@@ -378,7 +489,7 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    pub(crate) fn lookup_var(&self, scope: &[Var], index: u32) -> Result<Var, LowerError> {
+    pub(crate) fn lookup_var(&self, scope: &[Bound], index: u32) -> Result<Var, LowerError> {
         lookup(scope, index)
     }
 
@@ -444,7 +555,7 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
-    fn known_of(&self, cx: &DefCtx, t: &TermRef) -> Result<Known, LowerError> {
+    fn known_of(&self, cx: &DefCtx, t: &TermRef) -> Result<Lowered, LowerError> {
         let key = Self::term_key(cx, t)?;
         self.known.get(&key).copied().ok_or_else(|| {
             LowerError::Internal(format!(
@@ -462,7 +573,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         fb: &mut FnBuilder,
         cx: &DefCtx,
-        scope: &mut Vec<Var>,
+        scope: &mut Vec<Bound>,
         e: &HCore,
         cont: Cont,
     ) -> Result<Option<Var>, LowerError> {
@@ -475,8 +586,8 @@ impl<'a> Lowerer<'a> {
         args.reverse();
         let (callee, arity, head_value) = match head {
             HCore::Ref { target, .. } => match self.known_of(cx, target)? {
-                Known::Fun { id, arity } => (Some(Callee::Fun(id)), arity, None),
-                Known::Caf(g) => (None, 0, Some(fb.emit(Op::Global(g)))),
+                Lowered::Fun { id, arity } => (Some(Callee::Fun(id)), arity, None),
+                Lowered::Caf(g) => (None, 0, Some(fb.emit(Op::Global(g)))),
             },
             HCore::Builtin { name, .. } => {
                 let p = Prim::of(name)
@@ -588,7 +699,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         fb: &mut FnBuilder,
         cx: &DefCtx,
-        scope: &[Var],
+        scope: &[Bound],
         lam: &HCore,
     ) -> Result<Var, LowerError> {
         let HCore::Lam { body, .. } = lam else {
@@ -608,16 +719,22 @@ impl<'a> Lowerer<'a> {
         );
         let env = inner.param();
         let x = inner.param();
+        // The captures are loaded for the body.
+        inner.set_origin(cx.nodes.of(body));
         // A scope in which each captured index resolves to the closure field holding it.
         let depth = free.iter().next_back().map_or(0, |m| *m as usize + 1);
-        let mut iscope = vec![Var::MAX; depth];
+        let mut iscope = vec![Bound::ABSENT; depth];
         for (j, i) in free.iter().enumerate() {
-            iscope[depth - 1 - *i as usize] = inner.emit(Op::Field {
+            let var = inner.emit(Op::Field {
                 obj: env,
                 index: j as u32,
             });
+            let site = lookup_bound(scope, *i)?.site;
+            inner.bind(var, site);
+            iscope[depth - 1 - *i as usize] = Bound { var, site };
         }
-        iscope.push(x);
+        bind(&mut inner, &mut iscope, x, cx.nodes.site(lam, 0, 0));
+        body_mark(&mut inner, cx, body);
         self.expr(&mut inner, cx, &mut iscope, body, Cont::Tail)?;
         self.funs[id as usize] = Some(inner.finish()?);
         Ok(fb.emit(Op::MakeClosure { fun: id, captured }))

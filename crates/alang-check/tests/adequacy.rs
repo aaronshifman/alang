@@ -31,7 +31,10 @@ fn strong() -> String {
 
 /// How many mutants `name`'s stored definition has.
 fn mutant_count(c: &Codebase, name: &str) -> u32 {
-    let src = c.view(name).unwrap().source;
+    let src = c
+        .stored_source(alang_store::Kind::Term, name)
+        .unwrap()
+        .unwrap();
     let forms = parse_program(&src);
     let Ok([TopLevel::Def(d)]) = forms.as_deref() else {
         panic!("not one definition: {src}");
@@ -288,4 +291,102 @@ fn out_of_time_mutants_are_unrun_and_not_cached() {
     let full = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
     accounted(&c, &full);
     assert_eq!((full.run, full.unrun), (2, 0), "{full:#?}");
+}
+
+/// V1 (locks, adequacy, drift) on namespaced names: everything is stored and reported in full,
+/// and directives in a resubmission don't make it a change.
+#[test]
+fn locks_adequacy_and_drift_work_in_a_namespace() {
+    use alang_store::{Kind, LockState};
+    let geo_spec = format!("(namespace geo)\n(spec sort : (-> (List Int) (List Int)) {SORTED})");
+    let geo_law = "(namespace geo)\n(law sort-keeps (fn (xs) (eq (length (sort xs)) (length xs))))";
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!("(namespace geo)\n{SORT}")).unwrap();
+    c.define(&geo_spec).unwrap();
+    c.define(geo_law).unwrap();
+    c.lock("geo.sort").unwrap();
+    c.lock("geo.sort-keeps").unwrap();
+    let names: Vec<String> = c.locks().unwrap().into_iter().map(|l| l.name).collect();
+    assert_eq!(names, ["geo.sort/sorted", "geo.sort-keeps"]);
+
+    // Adequacy mutates the stored (fully qualified) definition, as at the root.
+    let cfg = AdequacyConfig::default();
+    let a = adequacy(&mut c, "geo.sort", None, &cfg).unwrap();
+    accounted(&c, &a);
+    assert_eq!(a.subject, "geo.sort");
+    assert_eq!((a.killed, a.run, a.survived.len()), (1, 2, 1), "{a:#?}");
+    assert!(a.warning.is_none(), "{a:#?}");
+    assert!(
+        a.survived[0]
+            .mutant_source
+            .contains("((geo.Cons x r) (geo.Nil))"),
+        "{a:#?}"
+    );
+    // A law's target, with a namespaced constructor to drop to a nullary one.
+    let a = adequacy(&mut c, "geo.sort-keeps", Some("geo.insert"), &cfg).unwrap();
+    accounted(&c, &a);
+    assert_eq!(a.subject, "geo.insert");
+    assert!(a.run > 0 && a.warning.is_none(), "{a:#?}");
+    let src = c.stored_source(Kind::Term, "geo.insert").unwrap().unwrap();
+    let forms = parse_program(&src);
+    let Ok([TopLevel::Def(d)]) = forms.as_deref() else {
+        panic!("{src}");
+    };
+    let ms = mutants(&c.env().unwrap(), d);
+    assert!(
+        ms.iter()
+            .any(|m| m.operator == "ctor.nullary" && m.to == "(geo.Nil)"),
+        "{ms:#?}"
+    );
+
+    // The locked rows resubmitted under a header with short names, or in full with no
+    // directive, are unchanged; a real change is still refused.
+    c.update("geo.sort", &geo_spec).unwrap();
+    c.update(
+        "geo.sort",
+        "(spec geo.sort : (-> (geo.List Int) (geo.List Int)) (prop sorted (fn (xs) (geo.sorted? (geo.sort xs)))))",
+    )
+    .unwrap();
+    c.update("geo.sort-keeps", geo_law).unwrap();
+    assert_eq!(
+        c.update(
+            "geo.sort",
+            "(namespace geo)\n(spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) true)))"
+        )
+        .unwrap_err()[0]
+            .code,
+        "spec.locked"
+    );
+    assert_eq!(
+        c.lock_state(Kind::Spec, "geo.sort/sorted").unwrap(),
+        Some(LockState::Locked)
+    );
+
+    // A helper changes: the locked row drifts, and the moved helper is named in full.
+    c.update(
+        "geo.sorted?",
+        "(namespace geo)\n(def sorted? (fn (xs) (match xs ((Nil) true) ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (> x y) false (sorted? r))))))))",
+    )
+    .unwrap();
+    let v = c.lock_view(Kind::Spec, "geo.sort/sorted").unwrap().unwrap();
+    assert_eq!(v.state, LockState::Drifted);
+    assert_eq!(v.moved_helpers, ["geo.sorted?"]);
+    let law = c.lock_view(Kind::Law, "geo.sort-keeps").unwrap().unwrap();
+    assert_eq!(law.state, LockState::Locked);
+
+    // Locked rows don't move with their namespace, and a locked law isn't renamed.
+    let ds = c.rename_namespace("geo", "shapes").unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert!(c.view("geo.sort").is_ok());
+    assert_eq!(
+        c.rename(Kind::Law, "geo.sort-keeps", "geo.keeps")
+            .unwrap_err()[0]
+            .code,
+        "spec.locked"
+    );
+    // Once a human unlocks them, the namespace moves.
+    c.unlock("geo.sort").unwrap();
+    c.unlock("geo.sort-keeps").unwrap();
+    c.rename_namespace("geo", "shapes").unwrap();
+    assert!(c.view("shapes.sort").is_ok());
 }

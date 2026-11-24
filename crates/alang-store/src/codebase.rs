@@ -1830,6 +1830,13 @@ impl Codebase {
         })
     }
 
+    /// The stored source of the current `name` of `kind`: full names and no directives, as
+    /// `update` accepts it and as hashes see it. `view` shows it with short names instead; parse
+    /// this one. A spec row's source is that one property's spec.
+    pub fn stored_source(&self, kind: Kind, name: &str) -> Result<Option<String>, Diagnostic> {
+        name_source(&self.conn, kind, name)
+    }
+
     /// Every current name starting with `prefix`, sorted.
     pub fn ls(&self, prefix: &str) -> Result<Vec<Item>, Diagnostic> {
         let view = load_view(&self.conn, &[])?;

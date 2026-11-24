@@ -316,7 +316,9 @@ fn visit(
     }
 }
 
-/// Every single-change mutant of `def`'s body, in deterministic order.
+/// Every single-change mutant of `def`'s body, in deterministic order. `def` is a stored form
+/// (full names, as `Codebase::stored_source` gives it), so `ctor.nullary` finds a namespaced
+/// constructor in `env` and its mutants name constructors in full too.
 pub fn mutants(env: &Env, def: &DefDecl) -> Vec<Mutant> {
     let mut sites = Vec::new();
     visit(

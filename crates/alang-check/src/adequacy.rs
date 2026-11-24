@@ -272,7 +272,12 @@ pub fn adequacy(
     {
         return Ok(a);
     }
-    let def = match parse_program(&original.source).as_deref() {
+    // The stored source has full names and no directives, so the mutant's names resolve the
+    // same way in `update` (`view` would show short names under a `namespace` header).
+    let stored = cb
+        .stored_source(Kind::Term, &subject_name)?
+        .unwrap_or_default();
+    let def = match parse_program(&stored).as_deref() {
         Ok([TopLevel::Def(d)]) => d.clone(),
         _ => {
             return Err(no_target(

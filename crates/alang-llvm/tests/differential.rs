@@ -334,3 +334,43 @@ fn list_dir_and_file_info_match_the_interpreter() {
     assert_eq!(out, want);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn file_info_mtime_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    use std::time::{Duration, UNIX_EPOCH};
+    let d = io_dir("mt");
+    let set = |name: &str, t: std::time::SystemTime| -> Option<String> {
+        let path = d.join(name);
+        let f = std::fs::File::create(&path).ok()?;
+        f.set_modified(t).ok()?;
+        Some(path.to_str().unwrap().to_string())
+    };
+    let mut cases = vec![(
+        set(
+            "post",
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_123),
+        )
+        .unwrap(),
+        "(Ok (FileInfo 0 false 1700000000123))",
+    )];
+    // 1.3005 s before the epoch truncates toward zero to -1300 ms; some filesystems refuse it.
+    let pre = UNIX_EPOCH - Duration::from_micros(1_300_500);
+    if let Some(p) = set("pre", pre)
+        && std::fs::metadata(&p).and_then(|m| m.modified()).ok() == Some(pre)
+    {
+        cases.push((p, "(Ok (FileInfo 0 false -1300))"));
+    }
+    let binds: String = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| format!("(b{i} (println (show (file-info {p:?}))))"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let out = same_output(&format!("(def main (fn () (let ({binds}) unit)))"));
+    let want: String = cases.iter().map(|(_, w)| format!("{w}\n")).collect();
+    assert_eq!(out, want);
+    let _ = std::fs::remove_dir_all(&d);
+}

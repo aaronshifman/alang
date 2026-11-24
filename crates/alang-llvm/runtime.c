@@ -627,6 +627,7 @@ static W write_file(int32_t fid, W p, W s, int append) {
         ssize_t r = write(fd, b, n);
         if (r < 0 && errno == EINTR) continue;
         if (r < 0) { int e = errno; close(fd); return io_err(fid, e); }
+        if (r == 0) { close(fd); return io_other(fid, "failed to write whole buffer"); }
         b += r;
         n -= (size_t)r;
     }
@@ -662,7 +663,7 @@ W rt_p_list_dir(int32_t fid, W p) {
     if (err) r = io_err(fid, err);
     else if (bad) r = io_other(fid, "invalid utf-8");
     else {
-        qsort(names, n, sizeof *names, cmp_cstr);
+        if (n > 1) qsort(names, n, sizeof *names, cmp_cstr);
         W a = mk_array(fid, (int64_t)n);
         for (size_t i = 0; i < n; i++) AS(Arr, a)->buf[i] = mk_str(fid, names[i], (int64_t)strlen(names[i]));
         r = mk_ctor1(fid, P_OK, a);
@@ -677,10 +678,14 @@ W rt_p_file_info(int32_t fid, W p) {
     struct stat st;
     if (stat(path->b, &st) != 0) return io_err(fid, errno);
 #ifdef __APPLE__
-    int64_t mt = (int64_t)st.st_mtimespec.tv_sec * 1000 + st.st_mtimespec.tv_nsec / 1000000;
+    int64_t ts = st.st_mtimespec.tv_sec, tn = st.st_mtimespec.tv_nsec;
 #else
-    int64_t mt = (int64_t)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000;
+    int64_t ts = st.st_mtim.tv_sec, tn = st.st_mtim.tv_nsec;
 #endif
+    /* Milliseconds since the epoch, truncated toward zero like alang-interp's os::file_info:
+       tn is always >= 0, so before the epoch the floor must be bumped up by one. */
+    int64_t mt = ts * 1000 + tn / 1000000;
+    if (ts < 0 && tn % 1000000 != 0) mt += 1;
     W info = rt_alloc_ctor(fid, alang_prelude_ctors[P_FILE_INFO], 3);
     rt_init_field(info, 0, mk_int((int64_t)st.st_size));
     rt_init_field(info, 1, mk_bool(S_ISDIR(st.st_mode)));

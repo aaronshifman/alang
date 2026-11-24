@@ -435,3 +435,56 @@ fn read_line_does_not_block_a_worker() {
     }
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn deadlocks_are_reported_like_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    // The interpreter's message is the oracle for the text.
+    for src in [
+        "(def main (fn () (let ((c (chan 0)) (x (recv c))) unit)))",
+        "(def consume (fn (c) (recv c)))\n\
+         (def main (fn () (let ((c (chan 0)) (x (scope (fn (s) (let ((t (spawn s (fn () (consume c))))) (consume c)))))) unit)))",
+    ] {
+        let m = faults_alike(src, "deadlock");
+        let want = eval(&codebase(src), "(main unit)", &Config::default()).unwrap_err()[0]
+            .message
+            .clone();
+        assert!(
+            want.starts_with("every task is blocked:\n  the main task waits for recv in `"),
+            "{want}"
+        );
+        assert_eq!(m, format!("error[deadlock]: {want} (in `expr`)\n"));
+    }
+    faults_alike(
+        "(def main (fn () (let ((c (chan 1)) (u (send c 1)) (v (send c 2))) unit)))",
+        "deadlock",
+    );
+    // A task blocked in await on a task that waits forever.
+    faults_alike(
+        "(def main (fn () (let ((c (chan 0)) (x (scope (fn (s) (await (spawn s (fn () (recv c)))))))) unit)))",
+        "deadlock",
+    );
+    // The last wake from the timer thread or the pool leads straight into a deadlock: the check
+    // must still happen once the timer or request is no longer pending.
+    faults_alike(
+        "(def main (fn () (let ((c (chan 0)) (x (scope (fn (s) (await (spawn s (fn () (let ((u (sleep 5))) (recv c))))))))) unit)))",
+        "deadlock",
+    );
+    faults_alike(
+        "(def main (fn () (let ((c (chan 0)) (x (scope (fn (s) (await (spawn s (fn () (let ((u (file-info \"nope\"))) (recv c))))))))) unit)))",
+        "deadlock",
+    );
+}
+
+/// Sleeping tasks and pool requests are not deadlocks.
+#[test]
+fn timers_are_not_deadlocks() {
+    if !have_clang() {
+        return;
+    }
+    agrees(
+        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (sleep 50))))) (await t)))))) (println \"done\"))))",
+    );
+}

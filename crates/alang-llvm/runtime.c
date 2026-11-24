@@ -715,7 +715,7 @@ struct Task {
     Task *parent;          /* the spawner, kept alive by `refs` (A12) */
     _Atomic int32_t refs;  /* 1 until retired, plus 1 per child */
     int32_t site;          /* fid of the spawn, for fault messages */
-    Task *anext;           /* live-task list, in spawn order (Task 12) */
+    Task *anext, *aprev;   /* the live-task list, in spawn order, under tasks_lock */
 };
 static void wq_push(WaitQ *q, Task *t) {
     t->wnext = NULL;
@@ -837,6 +837,14 @@ static int all_queues_empty(void) {
         if (!dq_empty(&workers[i].dq)) return 0;
     return 1;
 }
+__attribute__((noreturn)) static void deadlock(void);
+/* Takes a task to run, idling when there is none. The last worker to go idle declares a deadlock
+ * if no queue holds a task and nothing is pending (A11). Every live task is then parked: a task in
+ * transit is either in a queue, or held by a worker (which is not idle: a worker only idles once
+ * its switched-out task is unlocked, injected or retired), or held by the timer thread or the
+ * pool (which keep it pending until its wake is queued). `pending` is read before the queues are
+ * rescanned, since a wake is queued before `pending` drops; and whoever drops `pending` notifies
+ * an idle worker, which rechecks. */
 static Task *next_task(Worker *w) {
     for (;;) {
         Task *t = NULL;
@@ -846,16 +854,56 @@ static Task *next_task(Worker *w) {
         if (!t) t = steal(w);
         if (t) return t;
         pthread_mutex_lock(&sched_mx);
-        atomic_fetch_add(&nidle, 1);
+        if (atomic_fetch_add(&nidle, 1) + 1 == nworkers && atomic_load(&pending) == 0
+            && all_queues_empty() && atomic_load(&tasks_alive) > 0)
+            deadlock();
         if (all_queues_empty()) pthread_cond_wait(&sched_cv, &sched_mx);
         atomic_fetch_sub(&nidle, 1);
         pthread_mutex_unlock(&sched_mx);
     }
 }
 
-/* The live-task list for deadlock reports (Task 12). */
-static void live_list_add(Task *t) { (void)t; }
-static void live_list_remove(Task *t) { (void)t; }
+/* A timer or pool request has queued its task's wake: it is no longer pending. An idle worker
+ * rechecks for deadlock, since the woken task may already have run and parked for good. */
+static void pending_done(void) {
+    atomic_fetch_sub(&pending, 1);
+    notify();
+}
+
+/* The live-task list, in spawn order (ids increase), for deadlock reports. */
+static Lock tasks_lock;
+static Task *live_head, *live_tail;
+static void live_list_add(Task *t) {
+    lock(&tasks_lock);
+    t->anext = NULL;
+    t->aprev = live_tail;
+    if (live_tail) live_tail->anext = t; else live_head = t;
+    live_tail = t;
+    unlock(&tasks_lock);
+}
+static void live_list_remove(Task *t) {
+    lock(&tasks_lock);
+    if (t->aprev) t->aprev->anext = t->anext; else live_head = t->anext;
+    if (t->anext) t->anext->aprev = t->aprev; else live_tail = t->aprev;
+    t->anext = t->aprev = NULL;
+    unlock(&tasks_lock);
+}
+
+/* Every live task is parked (see next_task). Runs on a worker's scheduler context, holding
+ * sched_mx, so there is no current task and fault_tail adds no task suffix. The text matches the
+ * interpreter's: one line per parked task, in spawn order. */
+__attribute__((noreturn)) static void deadlock(void) {
+    fault_head("deadlock");
+    fputs("every task is blocked:", stderr);
+    lock(&tasks_lock);
+    for (Task *t = live_head; t; t = t->anext) {
+        if (!t->wait_what) continue;
+        if (t == &root_task) fputs("\n  the main task", stderr);
+        else fprintf(stderr, "\n  a task spawned in `%s`", def_of(t->site));
+        fprintf(stderr, " waits for %s in `%s`", t->wait_what, def_of(t->wait_fid));
+    }
+    fault_tail(-1);
+}
 
 /* Drops one reference to `t`. A task that is freed drops the reference it held to its parent
  * (A12). The root is static and never freed. */
@@ -872,10 +920,8 @@ static void task_unref(Task *t) {
 static void retire(Task *t) {
     stack_put(t->stack);
     t->stack = NULL;
-    if (t != &root_task) {
-        live_list_remove(t);
-        task_unref(t);
-    }
+    live_list_remove(t);
+    if (t != &root_task) task_unref(t);
     /* The decrement and broadcast must stay the last action: main may exit right after. */
     pthread_mutex_lock(&done_mx);
     atomic_fetch_sub(&tasks_alive, 1);
@@ -1691,7 +1737,7 @@ static void *pool_main(void *arg) {
         lock(&r->lock); /* the task has switched out once this succeeds (A15) */
         unlock(&r->lock);
         inject(t); /* `r` may be gone from here on: it lives on the task's stack */
-        atomic_fetch_sub(&pending, 1); /* after the wake is visible (A11) */
+        pending_done(); /* after the wake is visible (A11) */
     }
     return NULL;
 }
@@ -1965,7 +2011,7 @@ static void *timer_main(void *arg) {
             Timer x = theap_pop();
             unlock(&tlock);
             inject(x.t);
-            atomic_fetch_sub(&pending, 1); /* after the wake is visible (A11) */
+            pending_done(); /* after the wake is visible (A11) */
             lock(&tlock);
         }
         if (tn > 0) next = theap[0].at;

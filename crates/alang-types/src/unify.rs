@@ -163,14 +163,14 @@ impl Tvs {
     /// type whose fields hold one. Variables, skolems and function types are fine: a function's
     /// captures are checked when it crosses a task boundary (spec §4.3).
     pub fn sendable_violation(&self, info: &dyn ConInfo, t: &Ty) -> Option<String> {
-        match self.resolve(t) {
+        match &*self.head(t) {
             Ty::Var(_) | Ty::Skolem(..) => None,
             Ty::Fun(a, r) => self
-                .sendable_violation(info, &a)
-                .or_else(|| self.sendable_violation(info, &r)),
+                .sendable_violation(info, a)
+                .or_else(|| self.sendable_violation(info, r)),
             Ty::Con(n, xs) => {
-                if n == "Ref" || n == "Array" || !info.con_sendable(&n) {
-                    return Some(n);
+                if n == "Ref" || n == "Array" || !info.con_sendable(n) {
+                    return Some(n.clone());
                 }
                 xs.iter().find_map(|x| self.sendable_violation(info, x))
             }
@@ -181,7 +181,7 @@ impl Tvs {
     /// Flags every unbound variable and flaggable skolem in `t` as sendable, required by
     /// `origin`. Only call after `sendable_violation` passed.
     fn flag_sendable(&mut self, t: &Ty, origin: &str) {
-        match self.resolve(t) {
+        match &*self.head(t) {
             Ty::Var(w) => {
                 let slot = &mut self.vars[w.0 as usize];
                 if slot.sendable.is_none() {
@@ -189,15 +189,15 @@ impl Tvs {
                 }
             }
             Ty::Skolem(id, _) => {
-                let slot = &mut self.skolems[id as usize];
+                let slot = &mut self.skolems[*id as usize];
                 if slot.flaggable && slot.sendable.is_none() {
                     slot.sendable = Some(origin.to_string());
                 }
             }
             Ty::Con(_, xs) => xs.iter().for_each(|x| self.flag_sendable(x, origin)),
             Ty::Fun(a, r) => {
-                self.flag_sendable(&a, origin);
-                self.flag_sendable(&r, origin);
+                self.flag_sendable(a, origin);
+                self.flag_sendable(r, origin);
             }
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }

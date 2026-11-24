@@ -84,6 +84,8 @@ pub(crate) struct Task {
     pub handle: Word,
     /// The group the task was spawned into; `None` for the entry.
     pub group: Option<GroupId>,
+    /// How many `with-mutex` callbacks are running in this task.
+    pub lock_depth: u32,
 }
 
 impl Task {
@@ -97,6 +99,7 @@ impl Task {
             resume: None,
             handle: Word::UNIT,
             group: None,
+            lock_depth: 0,
         }
     }
 }

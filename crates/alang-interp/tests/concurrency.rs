@@ -281,3 +281,52 @@ fn buffered_heap_values_are_released() {
     let d = "(data (Box a) (Box a))\n(def go (fn () (let ((c (chan 3)) (u (send c (Box 1))) (v (send c (Box 2)))) (recv c))))";
     assert_eq!(value(d, "(go)"), "(Some (Box 1))");
 }
+
+#[test]
+fn a_mutex_serializes_updates() {
+    let expr = "(let ((m (mutex 0)) \
+        (u (scope (fn (s) (spawn-n s 10 (fn () (with-mutex m (fn (n) (Pair (+ n 1) unit))))))))) \
+        (with-mutex m (fn (n) (Pair n n))))";
+    assert_eq!(value(LIST, expr), "10");
+    // What the callback returns besides the new contents may hold anything.
+    assert_eq!(
+        value(
+            "",
+            "(let ((m (mutex 1))) (array-length (with-mutex m (fn (n) (Pair n (array-new n 0))))))"
+        ),
+        "1"
+    );
+}
+
+#[test]
+fn a_mutex_callback_may_not_reach_a_yield_point() {
+    for body in [
+        "(Pair n (println \"x\"))",
+        "(Pair n (yield))",
+        "(Pair (with-mutex m (fn (k) (Pair k k))) unit)",
+        "(Pair n (scope (fn (s) unit)))",
+    ] {
+        let expr = format!("(let ((m (mutex 0))) (with-mutex m (fn (n) {body})))");
+        let d = fault("", &expr);
+        assert_eq!(d.code, "mutex.yield_while_locked", "{body}");
+    }
+    assert!(
+        fault(
+            "",
+            "(let ((m (mutex 0))) (with-mutex m (fn (n) (Pair n (println \"x\")))))"
+        )
+        .message
+        .contains("yield point")
+    );
+}
+
+#[test]
+fn mutex_contents_must_be_sendable_at_run_time() {
+    let d = fault("", "(let ((r (ref 1))) (mutex (fn (u) (ref-get r))))");
+    assert_eq!(d.code, "task.not_sendable");
+    let d = fault(
+        "",
+        "(let ((m (mutex (fn (u) 0)))) (with-mutex m (fn (g) (let ((r (ref 5))) (Pair (fn (u) (ref-get r)) unit)))))",
+    );
+    assert_eq!(d.code, "task.not_sendable");
+}

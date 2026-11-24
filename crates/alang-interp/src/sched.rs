@@ -15,6 +15,18 @@ impl Machine<'_, '_, '_> {
         &mut self.tasks[self.cur as usize]
     }
 
+    /// Checks the rule for reaching a yield point (spec §4.4). `Some` replaces the operation.
+    pub(crate) fn yield_point(&mut self) -> Result<Option<Step>, Fault> {
+        if self.task().lock_depth > 0 {
+            return Err(Fault::new(
+                "mutex.yield_while_locked",
+                "a with-mutex callback reached a yield point (IO, sleep, yield, await, send, \
+                 recv, scope, timeout, race or with-mutex)",
+            ));
+        }
+        Ok(None)
+    }
+
     /// Makes `t` runnable.
     pub(crate) fn ready(&mut self, t: TaskId) {
         self.tasks[t as usize].state = State::Runnable;

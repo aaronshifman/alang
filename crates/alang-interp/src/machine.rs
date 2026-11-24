@@ -280,6 +280,9 @@ pub(crate) enum Ret {
     Task,
     /// A `scope` body: its value goes to the group, then into this variable of the caller.
     Scope(GroupId, Var),
+    /// A `with-mutex` callback: its `Pair` updates this mutex; the second component goes into
+    /// the caller's variable.
+    Mutex(Word, Var),
 }
 
 pub(crate) struct Frame {
@@ -610,10 +613,28 @@ impl<'p> Machine<'p, '_, '_> {
                 prim: Prim::Scope,
                 args,
             } => {
+                if let Some(s) = self.yield_point()? {
+                    return Ok(s);
+                }
                 let f = self.get(args[0]);
                 return self.scope(dst, f);
             }
+            Op::Prim {
+                prim: Prim::WithMutex,
+                args,
+            } => {
+                if let Some(s) = self.yield_point()? {
+                    return Ok(s);
+                }
+                let (m, f) = (self.get(args[0]), self.get(args[1]));
+                return self.with_mutex(dst, m, f);
+            }
             Op::Prim { prim, args } => {
+                if prim.yields()
+                    && let Some(s) = self.yield_point()?
+                {
+                    return Ok(s);
+                }
                 let args = self.gets(args);
                 match self.prim(*prim, &args)? {
                     PrimResult::Value(w) => w,
@@ -747,6 +768,7 @@ impl<'p> Machine<'p, '_, '_> {
                 grp.dst = d;
                 self.group_wait(g)
             }
+            Ret::Mutex(m, d) => self.mutex_return(m, d, v),
         }
     }
 
@@ -1287,8 +1309,9 @@ impl<'p> Machine<'p, '_, '_> {
             Send => return self.send(a[0], a[1]),
             Recv => return self.recv(a[0]),
             Close => self.close(a[0])?,
-            Scope => unreachable!("dispatched in op"),
-            Cancel | Timeout | Race | Mutex | WithMutex => {
+            Mutex => self.mutex(a[0])?,
+            Scope | WithMutex => unreachable!("dispatched in op"),
+            Cancel | Timeout | Race => {
                 return Err(Fault::internal(format!(
                     "`{}` is not implemented yet",
                     p.name()

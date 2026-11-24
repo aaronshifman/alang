@@ -246,3 +246,57 @@ impl Machine<'_, '_, '_> {
         Ok(Word::UNIT)
     }
 }
+
+impl Machine<'_, '_, '_> {
+    /// `(mutex v)`.
+    pub(crate) fn mutex(&mut self, v: Word) -> Result<Word, Fault> {
+        if self.heap.mutable_reachable(v) {
+            return Err(not_sendable("the value stored in a mutex"));
+        }
+        self.heap.inc(v)?;
+        Ok(self.heap.alloc(Obj::Mutex(v)))
+    }
+
+    /// `(with-mutex m f)`: calls `f` on the contents (a shared reference; R6). In M:1 the lock
+    /// never blocks: its holder cannot yield, so no other task runs meanwhile.
+    pub(crate) fn with_mutex(&mut self, dst: Var, m: Word, f: Word) -> Result<Step, Fault> {
+        let v = match self.heap.get(m) {
+            Some(Obj::Mutex(v)) => *v,
+            _ => return Err(Fault::internal("expected a Mutex")),
+        };
+        self.heap.inc(v)?;
+        self.heap.inc(f)?;
+        let fun = self.closure_fun(f)?;
+        self.push(fun, &[f, v], Ret::Mutex(m, dst))?;
+        self.task_mut().lock_depth += 1;
+        Ok(Step::Go)
+    }
+
+    /// A `with-mutex` callback returned `p`, a `Pair`.
+    pub(crate) fn mutex_return(&mut self, m: Word, dst: Var, p: Word) -> Result<Step, Fault> {
+        self.task_mut().lock_depth -= 1;
+        let (a, b) = match self.heap.get(p) {
+            Some(Obj::Ctor { fields, .. }) if fields.len() == 2 => (fields[0], fields[1]),
+            _ => {
+                return Err(Fault::internal(
+                    "a with-mutex callback did not return a Pair",
+                ));
+            }
+        };
+        self.heap.inc(a)?;
+        self.heap.inc(b)?;
+        self.heap.dec(p)?;
+        if self.heap.mutable_reachable(a) {
+            self.heap.dec(a)?;
+            self.heap.dec(b)?;
+            return Err(not_sendable("the value stored in a mutex"));
+        }
+        let old = match self.heap.get_mut(m) {
+            Some(Obj::Mutex(x)) => std::mem::replace(x, a),
+            _ => return Err(Fault::internal("expected a Mutex")),
+        };
+        self.heap.dec(old)?;
+        self.set(dst, b);
+        Ok(Step::Go)
+    }
+}

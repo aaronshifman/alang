@@ -18,6 +18,7 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
+use crate::libs::{refuse_mount_overlap, refuse_read_only};
 use crate::locks::{
     lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename, rename_lock,
     set_lock_source,
@@ -1053,6 +1054,10 @@ impl Codebase {
     /// one per file). Each can use the names any of them define.
     pub fn define_batches(&mut self, sources: &[&str]) -> Res<Defined> {
         let forms = resolve_sources(&self.conn, sources)?;
+        // Not in `define_forms`: install defines under a mount it hasn't recorded yet.
+        for f in &forms {
+            refuse_read_only(&self.conn, f.name()).map_err(one)?;
+        }
         self.define_forms(forms)
     }
 
@@ -1157,6 +1162,7 @@ impl Codebase {
 
     /// `update`, with at most `cap` group moves in propagation (`move_cap` when `None`).
     fn update_capped(&mut self, name: &str, source: &str, cap: Option<usize>) -> Res<Updated> {
+        refuse_read_only(&self.conn, name).map_err(one)?;
         let form = resolve_update(&self.conn, name, source)?;
         if form.name() != name {
             return Err(one(Diagnostic::new(
@@ -1286,6 +1292,9 @@ impl Codebase {
     /// source mentions `old` free, so later re-checks still resolve. Other aliases of the renamed
     /// member keep their sources.
     pub fn rename(&mut self, kind: Kind, old: &str, new: &str) -> Res<()> {
+        for n in [old, new] {
+            refuse_read_only(&self.conn, n).map_err(one)?;
+        }
         refuse_locked_rename(&self.conn, kind, old).map_err(one)?;
         let valid = is_valid_symbol(new)
             && match kind {
@@ -1476,6 +1485,9 @@ impl Codebase {
                 format!("cannot move the namespace `{old}` to `{new}`"),
             )
             .hint("a namespace can't move into itself, inside itself or to its parent; move it somewhere else first")));
+        }
+        for n in [old, new] {
+            refuse_mount_overlap(&self.conn, n).map_err(one)?;
         }
         // A data type, definition, law or constructor name under `old`, moved under `new`. Only
         // namespace segments count, so the atomic `a..b` and the name `old` itself stay put.

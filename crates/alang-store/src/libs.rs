@@ -248,7 +248,6 @@ pub(crate) fn insert_lib(conn: &Connection, l: &Lib) -> DbResult<()> {
 }
 
 /// Deletes the row of `mount` and of every mount nested in it.
-#[expect(dead_code, reason = "used by install/remove from Task 4")]
 pub(crate) fn delete_libs(conn: &Connection, mount: &str) -> DbResult<()> {
     conn.execute(
         "DELETE FROM libs WHERE mount = ?1 OR substr(mount, 1, length(?1) + 1) = ?1 || '.'",
@@ -256,6 +255,88 @@ pub(crate) fn delete_libs(conn: &Connection, mount: &str) -> DbResult<()> {
     )
     .map_err(internal)?;
     Ok(())
+}
+
+/// The mount `name` lies under, if any. A spec row `target/prop` lies where its target does.
+pub(crate) fn mount_of(conn: &Connection, name: &str) -> DbResult<Option<String>> {
+    Ok(all_libs(conn)?
+        .into_iter()
+        .map(|l| l.mount)
+        .find(|m| under(m, name)))
+}
+
+/// `lib.read_only` when `name` lies under a mount (plan D10).
+///
+/// Every name-level write calls this: `define` (a form's name, so a spec's target and a law's or
+/// refines' name), `update`, `rename` (both names), notes, and locks. One consequence: adequacy
+/// checking (`check --adequacy`) on library code fails with `lib.read_only`, because it mutates
+/// through `update`.
+pub(crate) fn refuse_read_only(conn: &Connection, name: &str) -> DbResult<()> {
+    match mount_of(conn, name)? {
+        None => Ok(()),
+        Some(m) => Err(Diagnostic::new(
+            "lib.read_only",
+            format!("`{name}` is in the library mounted at `{m}`, which is read-only"),
+        )
+        .at_path(&alang_syntax::AstPath::root(name))
+        .hint(format!(
+            "install a new version with lib_upgrade, or run `alang lib unmount {m} --keep` to \
+             edit it in place"
+        ))),
+    }
+}
+
+/// `lib.read_only` when the namespace `ns` is a mount, lies under one, or contains one.
+pub(crate) fn refuse_mount_overlap(conn: &Connection, ns: &str) -> DbResult<()> {
+    match all_libs(conn)?
+        .into_iter()
+        .find(|l| l.mount == ns || under(ns, &l.mount) || under(&l.mount, ns))
+    {
+        None => Ok(()),
+        Some(l) => Err(Diagnostic::new(
+            "lib.read_only",
+            format!(
+                "the namespace `{ns}` overlaps the library mounted at `{}`",
+                l.mount
+            ),
+        )
+        .hint("libraries can't be moved; remove or unmount it first")),
+    }
+}
+
+/// The row of the top-level mount `mount`: `lib.not_found` when nothing is mounted there,
+/// `lib.read_only` when it is nested in another mount (plan D11).
+pub(crate) fn top_level(conn: &Connection, mount: &str) -> DbResult<Lib> {
+    let libs = all_libs(conn)?;
+    let Some(row) = libs.iter().find(|l| l.mount == mount).cloned() else {
+        return Err(Diagnostic::new(
+            "lib.not_found",
+            format!("no library is mounted at `{mount}`"),
+        )
+        .hint("list them with `libs`"));
+    };
+    if let Some(p) = libs.iter().find(|l| under(&l.mount, mount)) {
+        return Err(Diagnostic::new(
+            "lib.read_only",
+            format!(
+                "`{mount}` is a dependency of the library mounted at `{}`",
+                p.mount
+            ),
+        )
+        .hint(format!("act on `{}` instead", p.mount)));
+    }
+    Ok(row)
+}
+
+impl Codebase {
+    /// Stops treating the top-level mount `mount`, and the mounts nested in it, as libraries:
+    /// their names stay, as ordinary editable names (namespaces spec §5.4).
+    pub fn unmount(&mut self, mount: &str) -> Result<(), Diagnostic> {
+        top_level(&self.conn, mount)?;
+        let tx = self.conn.savepoint().map_err(internal)?;
+        delete_libs(&tx, mount)?;
+        tx.commit().map_err(internal)
+    }
 }
 
 impl Codebase {

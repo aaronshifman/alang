@@ -533,3 +533,107 @@ fn a_bundle_cannot_reach_user_names() {
     assert!(ds[0].message.contains("`userfoo`"), "{ds:?}");
     assert!(ds[0].message.contains("`f`"), "{ds:?}");
 }
+
+#[test]
+fn mounted_names_are_read_only_until_unmounted() {
+    let b = mylib().pack("mylib", None, Some("1")).unwrap();
+    let mut c = installed(&b, None);
+    c.define("(namespace other)\n(def o 1)").unwrap();
+    let one = |d: alang_syntax::Diagnostic| vec![d];
+    assert_eq!(
+        code(c.define("(namespace lib.mylib)\n(def extra 1)")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.update("lib.mylib.unbox", "(def unbox (fn (b) 0))")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.rename(Kind::Term, "lib.mylib.twice", "lib.mylib.thrice")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.rename(Kind::Term, "lib.mylib.twice", "twice")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.rename(Kind::Term, "other.o", "lib.mylib.o")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.rename_namespace("lib.mylib", "lib.other")),
+        "lib.read_only"
+    );
+    assert_eq!(code(c.rename_namespace("lib", "vendor")), "lib.read_only");
+    assert_eq!(
+        code(c.rename_namespace("lib.mylib.internal", "inner")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.rename_namespace("other", "lib.mylib.other")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.note_add("lib.mylib.twice", "x").map_err(one)),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.note_edit("lib.mylib.twice", 1, "x").map_err(one)),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.note_delete("lib.mylib.twice", 1).map_err(one)),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.lock("lib.mylib.twice").map_err(one)),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.unlock("lib.mylib.twice").map_err(one)),
+        "lib.read_only"
+    );
+    // A user spec, law or refines named under the mount is refused too.
+    assert_eq!(
+        code(c.define("(spec lib.mylib.twice : (-> Int Int) (prop p (fn (n) true)))")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.define("(namespace lib.mylib)\n(law l (fn (n) (eq (twice n) (twice n))))")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.define("(namespace lib.mylib)\n(refines r twice twice)")),
+        "lib.read_only"
+    );
+    // A user law about library code, named outside the mount, is fine.
+    c.define("(law twice-even (fn (n) (eq (% (lib.mylib.twice n) 2) 0)))")
+        .unwrap();
+    // Nothing was written by the refusals.
+    assert!(c.notes("lib.mylib.twice").unwrap().is_empty());
+    assert!(c.locks().unwrap().is_empty());
+
+    c.unmount("lib.mylib").unwrap();
+    assert!(c.libs().unwrap().is_empty());
+    // The names stay, now editable.
+    c.update("lib.mylib.unbox", "(def unbox (fn (b) 0))")
+        .unwrap();
+    c.note_add("lib.mylib.twice", "mine now").unwrap();
+    assert_eq!(c.unmount("lib.mylib").unwrap_err().code, "lib.not_found");
+}
+
+#[test]
+fn only_a_top_level_mount_can_be_unmounted() {
+    let mut c = installed(&a_on_b(), None);
+    let mounts: Vec<String> = c.libs().unwrap().into_iter().map(|l| l.mount).collect();
+    assert_eq!(mounts, vec!["lib.a", "lib.a.lib.b"]);
+    let d = c.unmount("lib.a.lib.b").unwrap_err();
+    assert_eq!(d.code, "lib.read_only", "{d:?}");
+    assert!(d.message.contains("`lib.a`"), "{d:?}");
+    assert_eq!(c.libs().unwrap().len(), 2);
+    assert_eq!(c.unmount("lib.nope").unwrap_err().code, "lib.not_found");
+    // Unmounting the top one releases the nested one too.
+    c.unmount("lib.a").unwrap();
+    assert!(c.libs().unwrap().is_empty());
+    c.update("lib.a.lib.b.base", "(def base 1)").unwrap();
+}

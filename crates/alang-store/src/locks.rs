@@ -14,6 +14,7 @@ use crate::db::{
     DbResult, Kind, MemberRef, dependencies, get_name, hash_of, in_todo, internal, member,
     name_source, names_pointing_to,
 };
+use crate::libs::refuse_read_only;
 use crate::props::spec_rows;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +220,7 @@ fn nothing_to_lock(conn: &Connection, name: &str) -> Diagnostic {
 impl Codebase {
     /// Locks (or re-approves) the rows `name` denotes at their current members.
     pub fn lock(&mut self, name: &str) -> Result<Vec<Lock>, Diagnostic> {
+        refuse_read_only(&self.conn, name)?;
         let rows = rows_for(&self.conn, name)?;
         if rows.is_empty() {
             return Err(nothing_to_lock(&self.conn, name));
@@ -249,6 +251,7 @@ impl Codebase {
 
     /// Removes the locks on the rows `name` denotes; returns the rows that were locked.
     pub fn unlock(&mut self, name: &str) -> Result<Vec<String>, Diagnostic> {
+        refuse_read_only(&self.conn, name)?;
         let mut targets: Vec<(Kind, String)> = rows_for(&self.conn, name)?
             .into_iter()
             .map(|(k, n, _)| (k, n))

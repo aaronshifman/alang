@@ -66,7 +66,12 @@ impl Val {
     }
 
     pub fn from_json(v: &Value) -> Option<Val> {
-        let many = |x: &Value| x.as_array()?.iter().map(Val::from_json).collect::<Option<Vec<_>>>();
+        let many = |x: &Value| {
+            x.as_array()?
+                .iter()
+                .map(Val::from_json)
+                .collect::<Option<Vec<_>>>()
+        };
         if let Some(name) = v.get("ctor") {
             let ty = (
                 Hash::from_hex(v.get("ty")?.as_str()?)?,
@@ -85,7 +90,10 @@ impl Val {
             return b.as_bool().map(Val::Bool);
         }
         if let Some(n) = v.get("int") {
-            return n.as_i64().filter(|n| (INT_MIN..=INT_MAX).contains(n)).map(Val::Int);
+            return n
+                .as_i64()
+                .filter(|n| (INT_MIN..=INT_MAX).contains(n))
+                .map(Val::Int);
         }
         if let Some(x) = v.get("float") {
             return x.as_u64().map(|b| Val::Float(f64::from_bits(b)));

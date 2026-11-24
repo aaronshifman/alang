@@ -1,5 +1,7 @@
 //! Unification with an occurs check, level adjustment, and the first-order constraint.
 
+use std::rc::Rc;
+
 use crate::ty::{TvId, Tvs, Ty};
 
 /// What unification needs to know about type constructors.
@@ -43,9 +45,9 @@ impl Tvs {
     /// Makes `a` and `b` equal. On failure the failing bind changes nothing, but earlier sibling
     /// sub-terms of the same call may already have been unified; that is not rolled back.
     pub fn unify(&mut self, info: &dyn ConInfo, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
-        let a = self.resolve(a);
-        let b = self.resolve(b);
-        match (&a, &b) {
+        let a = self.head(a);
+        let b = self.head(b);
+        match (&*a, &*b) {
             (Ty::Gen(_), _) | (_, Ty::Gen(_)) => {
                 panic!("Gen reached unification; instantiate with subst_gen first")
             }
@@ -124,7 +126,7 @@ impl Tvs {
         } else {
             self.zonk(t)
         };
-        self.vars[v.0 as usize].binding = Some(t);
+        self.vars[v.0 as usize].binding = Some(Rc::new(t));
         Ok(())
     }
 
@@ -152,7 +154,7 @@ impl Tvs {
             }
             self.force_first_order(t);
         }
-        self.skolems[id as usize].binding = Some(t.clone());
+        self.skolems[id as usize].binding = Some(Rc::new(t.clone()));
         self.eq_log.push(id);
         Ok(())
     }
@@ -220,24 +222,24 @@ impl Tvs {
     }
 
     fn skolem_occurs(&self, id: u32, t: &Ty) -> bool {
-        match self.resolve(t) {
-            Ty::Skolem(j, _) => j == id,
+        match &*self.head(t) {
+            Ty::Skolem(j, _) => *j == id,
             Ty::Con(_, xs) => xs.iter().any(|x| self.skolem_occurs(id, x)),
-            Ty::Fun(a, r) => self.skolem_occurs(id, &a) || self.skolem_occurs(id, &r),
+            Ty::Fun(a, r) => self.skolem_occurs(id, a) || self.skolem_occurs(id, r),
             Ty::Var(_) | Ty::Gen(_) => false,
         }
     }
 
     /// A skolem in `t` introduced deeper than `level`, if any.
     fn escaping_skolem(&self, t: &Ty, level: u32) -> Option<Ty> {
-        match self.resolve(t) {
+        match &*self.head(t) {
             Ty::Skolem(id, n) => {
-                (self.skolems[id as usize].level > level).then_some(Ty::Skolem(id, n))
+                (self.skolems[*id as usize].level > level).then(|| Ty::Skolem(*id, n.clone()))
             }
             Ty::Con(_, xs) => xs.iter().find_map(|x| self.escaping_skolem(x, level)),
             Ty::Fun(a, r) => self
-                .escaping_skolem(&a, level)
-                .or_else(|| self.escaping_skolem(&r, level)),
+                .escaping_skolem(a, level)
+                .or_else(|| self.escaping_skolem(r, level)),
             Ty::Var(_) | Ty::Gen(_) => None,
         }
     }
@@ -276,10 +278,10 @@ impl Tvs {
     }
 
     fn occurs(&self, v: TvId, t: &Ty) -> bool {
-        match self.resolve(t) {
-            Ty::Var(w) => w == v,
+        match &*self.head(t) {
+            Ty::Var(w) => *w == v,
             Ty::Con(_, xs) => xs.iter().any(|x| self.occurs(v, x)),
-            Ty::Fun(a, r) => self.occurs(v, &a) || self.occurs(v, &r),
+            Ty::Fun(a, r) => self.occurs(v, a) || self.occurs(v, r),
             Ty::Skolem(..) => false,
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
@@ -287,7 +289,7 @@ impl Tvs {
 
     /// Variables in `t` may not stay deeper than `level` once `t` is reachable from it.
     pub(crate) fn lower_levels(&mut self, t: &Ty, level: u32) {
-        match self.resolve(t) {
+        match &*self.head(t) {
             Ty::Var(w) => {
                 let slot = &mut self.vars[w.0 as usize];
                 if slot.level > level {
@@ -295,13 +297,13 @@ impl Tvs {
                 }
             }
             Ty::Con(_, xs) => {
-                for x in &xs {
+                for x in xs {
                     self.lower_levels(x, level);
                 }
             }
             Ty::Fun(a, r) => {
-                self.lower_levels(&a, level);
-                self.lower_levels(&r, level);
+                self.lower_levels(a, level);
+                self.lower_levels(r, level);
             }
             Ty::Skolem(..) => {}
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
@@ -312,15 +314,15 @@ impl Tvs {
     /// variables and annotation skolems are fine, since they can still become first-order. An
     /// unbound skolem introduced by a pattern cannot, so it is a violation.
     pub fn first_order_violation(&self, info: &dyn ConInfo, t: &Ty) -> Option<Ty> {
-        match self.resolve(t) {
+        match &*self.head(t) {
             Ty::Var(_) => None,
             Ty::Skolem(id, n) => {
-                let slot = &self.skolems[id as usize];
-                (!slot.flaggable && !slot.first_order).then_some(Ty::Skolem(id, n))
+                let slot = &self.skolems[*id as usize];
+                (!slot.flaggable && !slot.first_order).then(|| Ty::Skolem(*id, n.clone()))
             }
             Ty::Fun(..) => Some(self.zonk(t)),
             Ty::Con(n, xs) => {
-                if !info.con_first_order(&n) {
+                if !info.con_first_order(n) {
                     return Some(self.zonk(t));
                 }
                 xs.iter().find_map(|x| self.first_order_violation(info, x))
@@ -332,11 +334,11 @@ impl Tvs {
     /// Like `first_order_violation`, but every skolem is fine: only functions and constructors
     /// that are not first-order are violations.
     fn structural_violation(&self, info: &dyn ConInfo, t: &Ty) -> Option<Ty> {
-        match self.resolve(t) {
+        match &*self.head(t) {
             Ty::Var(_) | Ty::Skolem(..) => None,
             Ty::Fun(..) => Some(self.zonk(t)),
             Ty::Con(n, xs) => {
-                if !info.con_first_order(&n) {
+                if !info.con_first_order(n) {
                     return Some(self.zonk(t));
                 }
                 xs.iter().find_map(|x| self.structural_violation(info, x))
@@ -348,23 +350,23 @@ impl Tvs {
     /// Flags every unbound variable and skolem in `t`, including pattern skolems: `t` is known to
     /// be first-order. Only call after `structural_violation` passed.
     fn force_first_order(&mut self, t: &Ty) {
-        match self.resolve(t) {
+        match &*self.head(t) {
             Ty::Var(w) => self.vars[w.0 as usize].first_order = true,
             Ty::Skolem(id, _) => {
-                let slot = &mut self.skolems[id as usize];
+                let slot = &mut self.skolems[*id as usize];
                 if !slot.first_order {
                     slot.first_order = true;
                     // An annotation skolem's flag is a requirement on callers and may stay; a
                     // pattern skolem's is a fact that holds only under the current equations.
                     if !slot.flaggable {
-                        self.forced_log.push(id);
+                        self.forced_log.push(*id);
                     }
                 }
             }
             Ty::Con(_, xs) => xs.iter().for_each(|x| self.force_first_order(x)),
             Ty::Fun(a, r) => {
-                self.force_first_order(&a);
-                self.force_first_order(&r);
+                self.force_first_order(a);
+                self.force_first_order(r);
             }
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
@@ -373,18 +375,18 @@ impl Tvs {
     /// Flags every unbound variable and (flaggable) skolem in `t`. Only call after the check
     /// passed.
     fn flag_first_order(&mut self, t: &Ty) {
-        match self.resolve(t) {
+        match &*self.head(t) {
             Ty::Var(w) => self.vars[w.0 as usize].first_order = true,
             Ty::Skolem(id, _) => {
-                let slot = &mut self.skolems[id as usize];
+                let slot = &mut self.skolems[*id as usize];
                 if slot.flaggable {
                     slot.first_order = true;
                 }
             }
             Ty::Con(_, xs) => xs.iter().for_each(|x| self.flag_first_order(x)),
             Ty::Fun(a, r) => {
-                self.flag_first_order(&a);
-                self.flag_first_order(&r);
+                self.flag_first_order(a);
+                self.flag_first_order(r);
             }
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }

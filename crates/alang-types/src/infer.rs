@@ -289,8 +289,8 @@ impl<'e> Checker<'e> {
             Expr::Quote(inner) => {
                 // Against an expected `(Code T)`, check the body against `T`, so that what is
                 // known about `T` (e.g. for a GADT match) reaches it.
-                let body_expected = expected.and_then(|exp| match self.tvs.resolve(exp) {
-                    Ty::Con(n, mut args) if n == "Code" && args.len() == 1 => args.pop(),
+                let body_expected = expected.and_then(|exp| match &*self.tvs.head(exp) {
+                    Ty::Con(n, args) if n == "Code" && args.len() == 1 => Some(args[0].clone()),
                     _ => None,
                 });
                 self.stage += 1;
@@ -673,8 +673,8 @@ impl<'e> Checker<'e> {
                     // refining pattern on a value of unknown (skolem) type, or of another type,
                     // would be a type-case, so it is an ordinary mismatch. An unbound variable is
                     // refined as a whole, which hits the floor (`gadt_needs_annotation`).
-                    let r = match self.tvs.resolve(expected) {
-                        Ty::Con(n, _) if n == info.type_name => {
+                    let r = match &*self.tvs.head(expected) {
+                        Ty::Con(n, _) if *n == info.type_name => {
                             // Same head: unification proceeds pairwise over the arguments.
                             self.tvs
                                 .unify_refining(self.env, expected, &result_ty, level)
@@ -683,7 +683,7 @@ impl<'e> Checker<'e> {
                             .tvs
                             .unify_refining(self.env, expected, &result_ty, level),
                         other => Err(UnifyError::Mismatch(
-                            self.tvs.zonk(&other),
+                            self.tvs.zonk(other),
                             self.tvs.zonk(&result_ty),
                         )),
                     };

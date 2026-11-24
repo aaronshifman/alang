@@ -1,5 +1,8 @@
 //! Types used during inference, and the store that owns unification variables and skolems.
 
+use std::ops::Deref;
+use std::rc::Rc;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TvId(pub u32);
 
@@ -105,7 +108,9 @@ pub fn subst_gen(t: &Ty, args: &[Ty]) -> Ty {
 
 #[derive(Debug, Clone)]
 pub(crate) struct VarSlot {
-    pub(crate) binding: Option<Ty>,
+    /// Shared, so that `Tvs::head` can hand it out without copying or borrowing the store. (`Rc`
+    /// makes `Tvs` single-threaded; switch to `Arc` if a store must cross threads.)
+    pub(crate) binding: Option<Rc<Ty>>,
     /// Let-nesting level at which the variable was created (lowered by unification).
     pub(crate) level: u32,
     pub(crate) first_order: bool,
@@ -128,7 +133,7 @@ pub(crate) struct SkolemSlot {
     /// be bound to a type containing it (the escape check).
     pub(crate) level: u32,
     /// A local type equation (from a GADT match arm) currently in force.
-    pub(crate) binding: Option<Ty>,
+    pub(crate) binding: Option<Rc<Ty>>,
 }
 
 /// Owns every unification variable and skolem of one checking session.
@@ -217,16 +222,22 @@ impl Tvs {
 
     /// Follows variable bindings and local skolem equations at the top of `t` only.
     pub fn resolve(&self, t: &Ty) -> Ty {
-        let mut cur = t;
+        (*self.head(t)).clone()
+    }
+
+    /// `resolve` without copying: the head is `t` itself or a binding, shared. It does not borrow
+    /// the store, so the caller may mutate it while walking the head's children.
+    pub(crate) fn head<'a>(&self, t: &'a Ty) -> Head<'a> {
+        let mut cur = Head::Here(t);
         loop {
-            let next = match cur {
-                Ty::Var(v) => self.vars[v.0 as usize].binding.as_ref(),
-                Ty::Skolem(id, _) => self.skolems[*id as usize].binding.as_ref(),
+            let next = match &*cur {
+                Ty::Var(v) => self.vars[v.0 as usize].binding.clone(),
+                Ty::Skolem(id, _) => self.skolems[*id as usize].binding.clone(),
                 _ => None,
             };
             match next {
-                Some(b) => cur = b,
-                None => return cur.clone(),
+                Some(b) => cur = Head::Bound(b),
+                None => return cur,
             }
         }
     }
@@ -257,10 +268,10 @@ impl Tvs {
 
     /// Substitutes all bound variables, recursively.
     pub fn zonk(&self, t: &Ty) -> Ty {
-        match self.resolve(t) {
-            Ty::Con(n, xs) => Ty::Con(n, xs.iter().map(|x| self.zonk(x)).collect()),
-            Ty::Fun(a, r) => Ty::fun(self.zonk(&a), self.zonk(&r)),
-            other => other,
+        match &*self.head(t) {
+            Ty::Con(n, xs) => Ty::Con(n.clone(), xs.iter().map(|x| self.zonk(x)).collect()),
+            Ty::Fun(a, r) => Ty::fun(self.zonk(a), self.zonk(r)),
+            other => other.clone(),
         }
     }
 
@@ -299,20 +310,20 @@ impl Tvs {
 
     /// Unbound variables of `t`, in order of first occurrence.
     pub fn free_vars(&self, t: &Ty, out: &mut Vec<TvId>) {
-        match self.resolve(t) {
+        match &*self.head(t) {
             Ty::Var(v) => {
-                if !out.contains(&v) {
-                    out.push(v);
+                if !out.contains(v) {
+                    out.push(*v);
                 }
             }
             Ty::Con(_, xs) => {
-                for x in &xs {
+                for x in xs {
                     self.free_vars(x, out);
                 }
             }
             Ty::Fun(a, r) => {
-                self.free_vars(&a, out);
-                self.free_vars(&r, out);
+                self.free_vars(a, out);
+                self.free_vars(r, out);
             }
             Ty::Skolem(..) => {}
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
@@ -364,5 +375,24 @@ fn replace_vars(t: &Ty, quantified: &[TvId]) -> Ty {
         ),
         Ty::Fun(a, r) => Ty::fun(replace_vars(a, quantified), replace_vars(r, quantified)),
         Ty::Skolem(..) | Ty::Gen(_) => t.clone(),
+    }
+}
+
+/// The head of a type after following bindings: see `Tvs::head`.
+pub(crate) enum Head<'a> {
+    /// The type passed in, which was not bound.
+    Here(&'a Ty),
+    /// A binding it led to.
+    Bound(Rc<Ty>),
+}
+
+impl Deref for Head<'_> {
+    type Target = Ty;
+
+    fn deref(&self) -> &Ty {
+        match self {
+            Head::Here(t) => t,
+            Head::Bound(t) => t,
+        }
     }
 }

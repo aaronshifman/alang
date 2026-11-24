@@ -23,7 +23,7 @@ mod view;
 mod walk;
 
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};
-pub use codebase::{Codebase, Defined, Item, Moved, Source, TodoItem, Updated, Viewed};
+pub use codebase::{Codebase, Defined, Item, Moved, Refinement, Source, TodoItem, Updated, Viewed};
 pub use context::EvalContext;
 pub use db::{CheckRecord, Kind, LogEntry, MemberRef};
 pub use decode::{DecodeError, decode_data_group, decode_term_group};

@@ -1000,3 +1000,32 @@ fn exhaustive_checks_and_evidence() {
     let items = f.ok("ls", json!({"prefix": "id"}))["items"].clone();
     assert!(items[0].get("check").is_none(), "{items}");
 }
+
+#[test]
+fn define_reports_refines_mappings() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": format!("{LIST}
+(def isort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons x r)))))
+(data Bag (Bag (List Int)))
+(def unbag (fn (b) (match b ((Bag xs) xs))))
+(def bag-sort (fn (b) (match b ((Bag xs) (Bag xs)))))")}),
+    );
+    let r = f.ok(
+        "define",
+        json!({"source": "(refines bagged bag-sort isort via unbag)"}),
+    );
+    assert_eq!(
+        r["refines"],
+        json!([{"law": "bagged", "mapped": ["argument 1", "result"]}])
+    );
+    assert_eq!(r["items"][0]["kind"], json!("law"));
+    let r = f.ok("define", json!({"source": "(def other 1)"}));
+    assert!(r.get("refines").is_none(), "{r}");
+    let r = f.ok(
+        "update",
+        json!({"name": "bagged", "source": "(refines bagged bag-sort bag-sort)"}),
+    );
+    assert_eq!(r["refines"], json!([{"law": "bagged", "mapped": []}]));
+}

@@ -44,6 +44,14 @@ pub(crate) struct PreparedProp {
 }
 
 impl PreparedProp {
+    /// The refinement report for a `refines` law; `None` for any other property.
+    pub fn refinement(&self) -> Option<crate::codebase::Refinement> {
+        self.mapped.as_ref().map(|m| crate::codebase::Refinement {
+            law: self.name.clone(),
+            mapped: m.iter().map(|p| p.to_string()).collect(),
+        })
+    }
+
     pub fn member(&self) -> MemberRef {
         MemberRef {
             hash: self.group.hash,

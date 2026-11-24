@@ -59,6 +59,15 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Defined {
     pub items: Vec<Item>,
+    /// The `refines` laws this bound, with their mapped positions.
+    pub refines: Vec<Refinement>,
+}
+
+/// A `refines` law a mutation bound, with the positions its `via` maps (`argument N`, `result`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refinement {
+    pub law: String,
+    pub mapped: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +92,8 @@ pub struct TodoItem {
 pub struct Updated {
     pub moved: Vec<Moved>,
     pub todo: Vec<TodoItem>,
+    /// The `refines` law this bound, if the update replaced one.
+    pub refines: Vec<Refinement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1086,6 +1097,7 @@ impl Codebase {
         }
         let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let mut items = Vec::new();
+        let mut refines = Vec::new();
         if !code.is_empty() || props.is_empty() {
             let p = prepare(&tx, code)?;
             store(&tx, &p).map_err(one)?;
@@ -1104,6 +1116,10 @@ impl Codebase {
             if !errs.is_empty() {
                 return Err(errs);
             }
+            refines = prepared
+                .iter()
+                .filter_map(crate::props::PreparedProp::refinement)
+                .collect();
             for p in &prepared {
                 store_prop(&tx, p).map_err(one)?;
                 bind_prop(&tx, p, "define").map_err(one)?;
@@ -1111,7 +1127,7 @@ impl Codebase {
             }
         }
         tx.commit().map_err(|e| one(internal(e)))?;
-        Ok(Defined { items })
+        Ok(Defined { items, refines })
     }
 
     /// Replaces `name` with the single form in `source`, then re-checks everything that depends
@@ -1188,6 +1204,7 @@ impl Codebase {
         Ok(Updated {
             moved: merge_moves(moved),
             todo,
+            refines: Vec::new(),
         })
     }
 
@@ -1246,9 +1263,14 @@ impl Codebase {
             }
         }
         tx.commit().map_err(|e| one(internal(e)))?;
+        let refines = prepared
+            .iter()
+            .filter_map(crate::props::PreparedProp::refinement)
+            .collect();
         Ok(Updated {
             moved,
             todo: Vec::new(),
+            refines,
         })
     }
 

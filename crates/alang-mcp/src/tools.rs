@@ -381,7 +381,18 @@ pub fn define(st: &mut State, p: DefineParams) -> Reply {
     let mut out = items_json(&d.items);
     let scope = Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
     out["checks"] = mutation_checks(st, scope);
+    if !d.refines.is_empty() {
+        out["refines"] = refines_json(&d.refines);
+    }
     Ok(out)
+}
+
+fn refines_json(rs: &[alang_store::Refinement]) -> Value {
+    json!(
+        rs.iter()
+            .map(|r| json!({"law": r.law, "mapped": r.mapped}))
+            .collect::<Vec<_>>()
+    )
 }
 
 pub fn update(st: &mut State, p: UpdateParams) -> Reply {
@@ -394,11 +405,15 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
             .map(|m| (m.kind, m.name.clone()))
             .chain([(Kind::Term, p.name.clone())]),
     );
-    Ok(json!({
+    let mut out = json!({
         "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
         "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
         "checks": mutation_checks(st, scope),
-    }))
+    });
+    if !u.refines.is_empty() {
+        out["refines"] = refines_json(&u.refines);
+    }
+    Ok(out)
 }
 
 pub fn check(st: &mut State, p: CheckParams) -> Reply {

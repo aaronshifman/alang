@@ -278,3 +278,40 @@ fn a_via_that_maps_nothing_is_refused_and_changes_nothing() {
     assert!(c.view("plain").is_err());
     assert_eq!(c.sources().unwrap().len(), before);
 }
+
+#[test]
+fn define_and_update_report_the_mapped_positions() {
+    use alang_store::Refinement;
+    let mut c = cb();
+    let d = c
+        .define("(refines bagged bag-sort isort via unbag)\n(refines agree fsort isort)")
+        .unwrap();
+    assert_eq!(
+        d.refines,
+        vec![
+            Refinement {
+                law: "bagged".into(),
+                mapped: vec!["argument 1".into(), "result".into()]
+            },
+            Refinement {
+                law: "agree".into(),
+                mapped: vec![]
+            },
+        ]
+    );
+    assert!(c.define("(def plain 1)").unwrap().refines.is_empty());
+    let u = c.update("agree", "(refines agree isort fsort)").unwrap();
+    assert_eq!(
+        u.refines,
+        vec![Refinement {
+            law: "agree".into(),
+            mapped: vec![]
+        }]
+    );
+    assert!(
+        c.update("fsort", "(def fsort (fn (xs) xs))")
+            .unwrap()
+            .refines
+            .is_empty()
+    );
+}

@@ -14,7 +14,7 @@ fn rt_test(name: &str, extra: &[&str], run_prefix: &[&str]) {
     let exe = dir.join(name);
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/rt/{name}.c"));
     let o = Command::new(clang)
-        .args(["-O2", "-std=c11", "-DALANG_FMT_TEST", "-I"])
+        .args(["-O2", "-std=c11", "-fexceptions", "-DALANG_FMT_TEST", "-I"])
         .arg(env!("CARGO_MANIFEST_DIR"))
         .arg(&src)
         .args(extra)

@@ -48,10 +48,12 @@ pub fn compile(ll: &str, out: &Path) -> Result<(), Diagnostic> {
 /// builds with that sanitizer (`-fsanitize=…`, `-g`, `-O1`); any other value is ignored.
 pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), Diagnostic> {
     let sanitize = sanitize.filter(|k| matches!(*k, "thread" | "address"));
-    let flags: Vec<String> = match sanitize {
+    let mut flags: Vec<String> = match sanitize {
         Some(k) => vec![format!("-fsanitize={k}"), "-g".into(), "-O1".into()],
         None => vec!["-O2".into()],
     };
+    // C4: alang frames unwind through runtime C frames (spec 6.2, plan B1).
+    flags.extend(["-fexceptions".into(), "-funwind-tables".into()]);
     let clang = find_clang().ok_or_else(|| {
         Diagnostic::new(
             "build.no_clang",

@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use alang_interp::{Config, EvalOutcome, eval};
 use alang_llvm::{build, build_sanitized as build_sanitized_with, find_clang};
 use alang_store::Codebase;
 
@@ -124,4 +125,69 @@ pub const LIMIT: Duration = Duration::from_secs(120);
 
 pub fn here() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// What the interpreter prints for `(main unit)`: stdout, or the fault code.
+pub fn interp(c: &alang_store::Codebase) -> Result<String, String> {
+    match eval(c, "(main unit)", &Config::default()) {
+        Ok(e) => {
+            assert_eq!(e.outcome, EvalOutcome::Value("unit".into()));
+            Ok(e.stdout)
+        }
+        Err(ds) => Err(ds[0].code.to_string()),
+    }
+}
+
+/// `src` prints the same natively (1, 2 and 8 workers, several runs each) as in the interpreter.
+/// When `fresh` is given, that directory is emptied before every run, interpreter and native alike.
+pub fn agrees_with(src: &str, fresh: Option<&std::path::Path>) -> String {
+    let reset = || {
+        if let Some(d) = fresh {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+    };
+    let c = codebase(src);
+    reset();
+    let want = interp(&c).unwrap_or_else(|code| panic!("interpreter faulted: {code}"));
+    let b = build_main(&c);
+    for threads in [1, 2, 8] {
+        for _ in 0..if threads == 1 { 1 } else { 5 } {
+            reset();
+            let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+            assert_eq!(
+                (r.stdout.as_str(), r.stderr.as_str(), r.code),
+                (want.as_str(), "", 0),
+                "ALANG_THREADS={threads}: {src}"
+            );
+        }
+    }
+    want
+}
+
+pub fn agrees(src: &str) -> String {
+    agrees_with(src, None)
+}
+
+pub fn agrees_in(src: &str, dir: &std::path::Path) -> String {
+    agrees_with(src, Some(dir))
+}
+
+/// Fault codes agree with the interpreter, natively under 1 and 8 workers.
+pub fn faults_alike(src: &str, code: &str) -> String {
+    let c = codebase(src);
+    assert_eq!(interp(&c), Err(code.to_string()), "interpreter: {src}");
+    let b = build_main(&c);
+    let mut msg = String::new();
+    for threads in [1, 8] {
+        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+        assert_eq!(r.code, 101, "{src}: {}", r.stderr);
+        assert!(
+            r.stderr.starts_with(&format!("error[{code}]: ")),
+            "{src}: {}",
+            r.stderr
+        );
+        msg = r.stderr;
+    }
+    msg
 }

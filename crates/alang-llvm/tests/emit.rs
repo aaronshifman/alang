@@ -54,7 +54,7 @@ fn emits_functions_calls_joins_and_tables() {
         "call i64 @rt_p_add(",
         "call i64 @rt_str_lit(",
         "define internal tailcc i64 @global0(i32 %fid)",
-        "call tailcc i64 @global0(i32 ",
+        "invoke tailcc i64 @global0(i32 ",
         "load atomic i64, ptr @gs0 acquire, align 8",
         "call i64 @rt_global(i32 %fid, ptr @gs0, ptr @g0, ptr @ginit0, ptr @gn0)",
         "define internal i64 @ginit0()",
@@ -172,4 +172,84 @@ fn runtime_prelude_enum_matches_prelude_ctors() {
     assert_eq!(names, alang_lower::PRELUDE_CTORS);
     let stub = format!("alang_prelude_ctors[{}];", alang_lower::PRELUDE_CTORS.len());
     assert!(rt.contains(&stub), "FMT_TEST stub size must be {stub}");
+}
+
+/// Non-tail calls that can unwind are invokes whose cleanup pad decs what the frame owns there
+/// (alang_lower::owned_at); tail calls stay `tail call`s; non-raising prims stay `call`s.
+#[test]
+fn calls_that_can_unwind_get_landing_pads() {
+    let defs = "(def f (fn (s n) (if (<= n 0) s (let ((k (/ 10 n)) (t (f s (- n 1)))) (string-append t s)))))";
+    let p = program(defs, "(f \"x\" 3)");
+    let ll = emit(&p).unwrap();
+    assert!(ll.contains("personality ptr @__gcc_personality_v0"), "{ll}");
+    assert!(ll.contains("invoke tailcc i64 @f"), "{ll}");
+    assert!(ll.contains("invoke i64 @rt_p_div("), "{ll}");
+    assert!(ll.contains("call i64 @rt_p_le("), "{ll}");
+    assert!(
+        ll.contains("landingpad { ptr, i32 }\n          cleanup"),
+        "{ll}"
+    );
+    assert!(ll.contains("resume { ptr, i32 }"), "{ll}");
+    assert!(ll.contains("attributes #0 = { uwtable }"), "{ll}");
+    // Each pad decs exactly owned_at at its call site.
+    let mut pads = 0;
+    for (fid, f) in p.funs.iter().enumerate() {
+        let live = alang_lower::liveness(f);
+        let text = fun_text(&ll, fid);
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for j in 0..b.stmts.len() {
+                let label = format!("\nlp{bi}_{j}:\n");
+                let Some(at) = text.find(&label) else {
+                    continue;
+                };
+                let pad = &text[at..];
+                let pad = &pad[..pad.find("resume").unwrap()];
+                let mut decs: Vec<u32> = pad
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("call void @rt_dec(i64 %v"))
+                    .map(|r| r.trim_end_matches(')').parse().unwrap())
+                    .collect();
+                decs.sort();
+                assert_eq!(
+                    decs,
+                    alang_lower::owned_at(f, &live, bi as u32, j + 1),
+                    "f{fid} lp{bi}_{j}"
+                );
+                pads += 1;
+            }
+        }
+    }
+    // `/`, the recursive call and `string-append`'s neighbours: at least the first two.
+    assert!(pads >= 2, "{ll}");
+}
+
+/// Invokes split blocks, so a phi must name the block its predecessor's jump ends up in; the
+/// module must still compile.
+#[test]
+fn phis_after_invokes_compile() {
+    let Some(clang) = find_clang() else {
+        eprintln!("warning: clang not found; skipping");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("alang-emit-phi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let defs = "(def g (fn (n) (if (<= n 0) n (let ((k (/ 10 n)) (t (g (- n 1)))) (+ k (if (< t 3) (/ t 1) (g t)))))))";
+    let path = dir.join("m.ll");
+    std::fs::write(&path, emit(&program(defs, "(g 4)")).unwrap()).unwrap();
+    let o = std::process::Command::new(&clang)
+        .args(["-c", "-x", "ir", "-o"])
+        .arg(dir.join("m.o"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// The text of `define … @f{id}(` up to its closing brace (not a call to it).
+fn fun_text(ll: &str, id: usize) -> &str {
+    let start = ll
+        .find(&format!("define internal tailcc i64 @f{id}("))
+        .unwrap();
+    &ll[start..start + ll[start..].find("\n}\n").unwrap()]
 }

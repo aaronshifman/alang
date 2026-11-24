@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use alang_lower::{BlockId, Const, Fun, FunId, Global, Op, Prim, Program, Stmt, Term, Var};
+use alang_lower::{
+    BlockId, Const, Fun, FunId, Global, Op, Prim, Program, Stmt, Term, Var, liveness, owned_at,
+};
 
 /// Heap tags from here up are the runtime's own object kinds (14-bit tags; the header's top two
 /// bits are the mutable and shared flags); constructor ids stay below.
@@ -47,6 +49,23 @@ fn prim_symbol(p: Prim) -> String {
     s
 }
 
+/// Whether a statement is emitted as an `invoke` with a cleanup landing pad (C4 plan, B2):
+/// every non-tail call, and every primitive that is a yield point or raises a task-local fault.
+fn may_unwind(st: &Stmt) -> bool {
+    match st {
+        Stmt::Let(_, Op::Call { .. } | Op::CallClosure { .. } | Op::Global(_)) => true,
+        Stmt::Let(_, Op::Prim { prim, .. }) => prim.may_unwind(),
+        _ => false,
+    }
+}
+
+/// A call site that may unwind: statement `stmt` of block `block`. Its invoke continues at
+/// `b{block}_{stmt}` and unwinds to the pad `lp{block}_{stmt}`.
+struct Site {
+    block: usize,
+    stmt: usize,
+}
+
 /// An LLVM `c"..."` body for raw bytes.
 fn c_string(bytes: &[u8]) -> String {
     let mut s = String::new();
@@ -83,6 +102,8 @@ struct Emitter {
     /// String constants, emitted as `@s{i}`.
     strings: Vec<Vec<u8>>,
     tmp: usize,
+    /// The current function's landing pads, appended before its closing brace.
+    pads: String,
 }
 
 impl Emitter {
@@ -99,9 +120,25 @@ impl Emitter {
     }
 
     fn fun(&mut self, id: FunId, f: &Fun) -> Result<(), String> {
+        let live = liveness(f);
+        // Invokes split blocks: a phi names the part its predecessor's terminator ends up in.
+        let end: Vec<String> = f
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| match b.stmts.iter().rposition(may_unwind) {
+                Some(j) => format!("b{bi}_{j}"),
+                None => format!("b{bi}"),
+            })
+            .collect();
+        let pers = if f.blocks.iter().flat_map(|b| &b.stmts).any(may_unwind) {
+            " personality ptr @__gcc_personality_v0"
+        } else {
+            ""
+        };
         let _ = writeln!(
             self.out,
-            "define internal tailcc i64 @f{id}({}) {{",
+            "define internal tailcc i64 @f{id}({}) #0{pers} {{",
             Self::args(&f.params)
         );
         let mut incoming: HashMap<BlockId, Vec<(usize, &[Var])>> = HashMap::new();
@@ -118,7 +155,7 @@ impl Emitter {
                     Some(ins) => {
                         let ins: Vec<String> = ins
                             .iter()
-                            .map(|(pred, args)| format!("[ %v{}, %b{pred} ]", args[k]))
+                            .map(|(pred, args)| format!("[ %v{}, %{} ]", args[k], end[*pred]))
                             .collect();
                         let _ = writeln!(self.out, "  %v{param} = phi i64 {}", ins.join(", "));
                     }
@@ -128,8 +165,12 @@ impl Emitter {
                     }
                 }
             }
-            for st in &b.stmts {
-                self.stmt(id, st)?;
+            for (j, st) in b.stmts.iter().enumerate() {
+                let site = may_unwind(st).then_some(Site { block: bi, stmt: j });
+                if let Some(s) = &site {
+                    self.pad(s, &owned_at(f, &live, bi as BlockId, j + 1));
+                }
+                self.stmt(id, st, site.as_ref())?;
             }
             unreachable |= self.term(id, &b.term);
         }
@@ -139,11 +180,44 @@ impl Emitter {
                 "unr:\n  call void @rt_unreachable(i32 {id})\n  unreachable"
             );
         }
+        let pads = std::mem::take(&mut self.pads);
+        self.out.push_str(&pads);
         let _ = writeln!(self.out, "}}\n");
         Ok(())
     }
 
-    fn stmt(&mut self, fid: FunId, st: &Stmt) -> Result<(), String> {
+    /// The cleanup pad of `s`: dec what the frame owns while paused in that call, then resume
+    /// unwinding.
+    fn pad(&mut self, s: &Site, owned: &[Var]) {
+        let (b, j) = (s.block, s.stmt);
+        let _ = writeln!(
+            self.pads,
+            "lp{b}_{j}:\n  %ex{b}_{j} = landingpad {{ ptr, i32 }}\n          cleanup"
+        );
+        for v in owned {
+            let _ = writeln!(self.pads, "  call void @rt_dec(i64 %v{v})");
+        }
+        let _ = writeln!(self.pads, "  resume {{ ptr, i32 }} %ex{b}_{j}");
+    }
+
+    /// `%v{dst} = call {callee}`, or, at a site that may unwind, an invoke that continues at the
+    /// site's label.
+    fn call(o: &mut String, dst: Var, callee: &str, site: Option<&Site>) {
+        match site {
+            None => {
+                let _ = writeln!(o, "  %v{dst} = call {callee}");
+            }
+            Some(s) => {
+                let (b, j) = (s.block, s.stmt);
+                let _ = writeln!(
+                    o,
+                    "  %v{dst} = invoke {callee}\n          to label %b{b}_{j} unwind label %lp{b}_{j}\nb{b}_{j}:"
+                );
+            }
+        }
+    }
+
+    fn stmt(&mut self, fid: FunId, st: &Stmt, site: Option<&Site>) -> Result<(), String> {
         match st {
             Stmt::Inc(v) => {
                 let _ = writeln!(self.out, "  call void @rt_inc(i64 %v{v})");
@@ -151,12 +225,12 @@ impl Emitter {
             Stmt::Dec(v) => {
                 let _ = writeln!(self.out, "  call void @rt_dec(i64 %v{v})");
             }
-            Stmt::Let(v, op) => self.op(fid, *v, op)?,
+            Stmt::Let(v, op) => self.op(fid, *v, op, site)?,
         }
         Ok(())
     }
 
-    fn op(&mut self, fid: FunId, v: Var, op: &Op) -> Result<(), String> {
+    fn op(&mut self, fid: FunId, v: Var, op: &Op, site: Option<&Site>) -> Result<(), String> {
         let o = &mut String::new();
         match op {
             Op::Const(c) => match (const_word(c), c) {
@@ -209,7 +283,8 @@ impl Emitter {
                 );
             }
             Op::Call { fun, args } => {
-                let _ = writeln!(o, "  %v{v} = call tailcc i64 @f{fun}({})", Self::args(args));
+                let callee = format!("tailcc i64 @f{fun}({})", Self::args(args));
+                Self::call(o, v, &callee, site);
             }
             Op::CallClosure { clo, arg } => {
                 let fp = self.t();
@@ -217,10 +292,8 @@ impl Emitter {
                     o,
                     "  {fp} = call ptr @rt_closure_fn(i32 {fid}, i64 %v{clo})"
                 );
-                let _ = writeln!(
-                    o,
-                    "  %v{v} = call tailcc i64 {fp}(i64 %v{clo}, i64 %v{arg})"
-                );
+                let callee = format!("tailcc i64 {fp}(i64 %v{clo}, i64 %v{arg})");
+                Self::call(o, v, &callee, site);
             }
             Op::MakeClosure { fun, captured } => {
                 if captured.len() > u16::MAX as usize {
@@ -240,17 +313,14 @@ impl Emitter {
             }
             // The accessor takes the caller's id: a cyclic initialization blames the referencing code.
             Op::Global(g) => {
-                let _ = writeln!(o, "  %v{v} = call tailcc i64 @global{g}(i32 {fid})");
+                Self::call(o, v, &format!("tailcc i64 @global{g}(i32 {fid})"), site);
             }
             Op::Code { .. } => return Err("quoted code cannot run in a native binary".into()),
             Op::Prim { prim, args } => {
                 let a = Self::args(args);
                 let sep = if a.is_empty() { "" } else { ", " };
-                let _ = writeln!(
-                    o,
-                    "  %v{v} = call i64 @{}(i32 {fid}{sep}{a})",
-                    prim_symbol(*prim)
-                );
+                let callee = format!("i64 @{}(i32 {fid}{sep}{a})", prim_symbol(*prim));
+                Self::call(o, v, &callee, site);
             }
         }
         self.out.push_str(o);
@@ -344,8 +414,8 @@ impl Emitter {
             self.out,
             "@g{i} = internal global i64 0\n@gs{i} = internal global i64 0\n\
              @gn{i} = private unnamed_addr constant [{n} x i8] c\"{name}\\00\"\n\
-             define internal i64 @ginit{i}() {{\n  %r = call tailcc i64 @f{init}()\n  ret i64 %r\n}}\n\
-             define internal tailcc i64 @global{i}(i32 %fid) {{\n\
+             define internal i64 @ginit{i}() #0 {{\n  %r = call tailcc i64 @f{init}()\n  ret i64 %r\n}}\n\
+             define internal tailcc i64 @global{i}(i32 %fid) #0 {{\n\
              entry:\n  %s = load atomic i64, ptr @gs{i} acquire, align 8\n  %d = icmp eq i64 %s, 1\n\
              \x20 br i1 %d, label %done, label %slow\n\
              done:\n  %v = load i64, ptr @g{i}\n  call void @rt_inc(i64 %v)\n  ret i64 %v\n\
@@ -436,13 +506,13 @@ impl Emitter {
         m.push_str(&std::mem::take(&mut self.out));
         let _ = writeln!(
             m,
-            "define i64 @alang_entry() {{\n  %r = call tailcc i64 @f{}()\n  ret i64 %r\n}}\n",
+            "define i64 @alang_entry() #0 {{\n  %r = call tailcc i64 @f{}()\n  ret i64 %r\n}}\n",
             p.entry
         );
         // The runtime calls closures (spawned thunks, scope bodies, mutex callbacks) through this
         // C-callable wrapper, since C cannot use tailcc. It consumes `c` and `a`, like CallClosure.
         m.push_str(
-            "define i64 @alang_apply(i64 %c, i64 %a) {\n  %f = call ptr @rt_closure_fn(i32 -1, i64 %c)\n  \
+            "define i64 @alang_apply(i64 %c, i64 %a) #0 {\n  %f = call ptr @rt_closure_fn(i32 -1, i64 %c)\n  \
              %r = call tailcc i64 %f(i64 %c, i64 %a)\n  ret i64 %r\n}\n\n",
         );
         m.push_str(DECLS);
@@ -456,6 +526,8 @@ impl Emitter {
                 params.join(", ")
             );
         }
+        // Every alang frame can be unwound through (C4: faults and cancellation unwind).
+        m.push_str("\nattributes #0 = { uwtable }\n");
         m
     }
 }
@@ -483,4 +555,5 @@ declare i64 @rt_ctor_tag(i32, i64)
 declare i64 @rt_payload(i64)
 declare void @rt_unreachable(i32) noreturn
 declare i64 @rt_global(i32, ptr, ptr, ptr, ptr)
+declare i32 @__gcc_personality_v0(...)
 ";

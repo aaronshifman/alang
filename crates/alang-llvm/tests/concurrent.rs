@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 mod support;
-use alang_interp::{Config, EvalOutcome, eval};
+use alang_interp::{Config, eval};
 use support::*;
 
 /// Sequential programs run as the root task under any number of workers, and deep recursion
@@ -65,52 +65,6 @@ fn root_fiber_overflow_is_reported_on_any_worker() {
     }
 }
 
-/// What the interpreter prints for `(main unit)`: stdout, or the fault code.
-fn interp(c: &alang_store::Codebase) -> Result<String, String> {
-    match eval(c, "(main unit)", &Config::default()) {
-        Ok(e) => {
-            assert_eq!(e.outcome, EvalOutcome::Value("unit".into()));
-            Ok(e.stdout)
-        }
-        Err(ds) => Err(ds[0].code.to_string()),
-    }
-}
-
-/// `src` prints the same natively (1, 2 and 8 workers, several runs each) as in the interpreter.
-/// When `fresh` is given, that directory is emptied before every run, interpreter and native alike.
-fn agrees_with(src: &str, fresh: Option<&std::path::Path>) -> String {
-    let reset = || {
-        if let Some(d) = fresh {
-            let _ = std::fs::remove_dir_all(d);
-            std::fs::create_dir_all(d).unwrap();
-        }
-    };
-    let c = codebase(src);
-    reset();
-    let want = interp(&c).unwrap_or_else(|code| panic!("interpreter faulted: {code}"));
-    let b = build_main(&c);
-    for threads in [1, 2, 8] {
-        for _ in 0..if threads == 1 { 1 } else { 5 } {
-            reset();
-            let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
-            assert_eq!(
-                (r.stdout.as_str(), r.stderr.as_str(), r.code),
-                (want.as_str(), "", 0),
-                "ALANG_THREADS={threads}: {src}"
-            );
-        }
-    }
-    want
-}
-
-fn agrees(src: &str) -> String {
-    agrees_with(src, None)
-}
-
-fn agrees_in(src: &str, dir: &std::path::Path) -> String {
-    agrees_with(src, Some(dir))
-}
-
 const LISTS: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
     (def range (fn (i n) (if (>= i n) (Nil) (Cons i (range (+ i 1) n)))))\n\
     (def spawn-all (fn (s f xs) (match xs ((Nil) (Nil)) ((Cons x t) (Cons (spawn s (fn () (f x))) (spawn-all s f t))))))\n\
@@ -153,25 +107,6 @@ fn one_worker_runs_tasks_in_order() {
         let r = run_with_timeout(&b.path, 1, &here(), LIMIT);
         assert_eq!(r.stdout, "a\nb\nc\n");
     }
-}
-
-/// Fault codes agree with the interpreter, natively under 1 and 8 workers.
-fn faults_alike(src: &str, code: &str) -> String {
-    let c = codebase(src);
-    assert_eq!(interp(&c), Err(code.to_string()), "interpreter: {src}");
-    let b = build_main(&c);
-    let mut msg = String::new();
-    for threads in [1, 8] {
-        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
-        assert_eq!(r.code, 101, "{src}: {}", r.stderr);
-        assert!(
-            r.stderr.starts_with(&format!("error[{code}]: ")),
-            "{src}: {}",
-            r.stderr
-        );
-        msg = r.stderr;
-    }
-    msg
 }
 
 #[test]
@@ -313,18 +248,7 @@ fn every_yield_point_checks_the_lock_rule() {
         if !prim.yields() || prim.needs_cancellation() {
             continue;
         }
-        let sym = format!("{prim:?}")
-            .chars()
-            .enumerate()
-            .flat_map(|(i, c)| {
-                let lower = c.to_ascii_lowercase();
-                if c.is_ascii_uppercase() && i > 0 {
-                    vec!['_', lower]
-                } else {
-                    vec![lower]
-                }
-            })
-            .collect::<String>();
+        let sym = prim_sym(*prim);
         let start = rt
             .find(&format!("W rt_p_{sym}("))
             .unwrap_or_else(|| panic!("no rt_p_{sym} for `{name}`"));
@@ -333,6 +257,65 @@ fn every_yield_point_checks_the_lock_rule() {
             body.contains("yield_point(fid)"),
             "`{name}` (rt_p_{sym}) must call yield_point first"
         );
+    }
+}
+
+/// `StringAppend` → `string_append`, as in the runtime's `rt_p_*` names.
+fn prim_sym(p: alang_lower::Prim) -> String {
+    format!("{p:?}")
+        .chars()
+        .enumerate()
+        .flat_map(|(i, c)| {
+            let lower = c.to_ascii_lowercase();
+            if c.is_ascii_uppercase() && i > 0 {
+                vec!['_', lower]
+            } else {
+                vec![lower]
+            }
+        })
+        .collect()
+}
+
+/// A primitive called without a landing pad must not raise a task-local fault (C4 plan, B2):
+/// its runtime function calls neither yield_point nor rt_fault (except for the run-ending
+/// `eval.out_of_memory` and `internal`), nor a helper that raises.
+#[test]
+fn primitives_without_landing_pads_cannot_raise() {
+    let rt = alang_llvm::RUNTIME_C;
+    for (name, prim, _) in alang_lower::PRIMS {
+        if prim.may_unwind() {
+            continue;
+        }
+        let sym = prim_sym(*prim);
+        // Float arithmetic is defined through the one-line FOP macro.
+        let Some(start) = rt
+            .find(&format!("W rt_p_{sym}("))
+            .or_else(|| rt.find(&format!("FOP(rt_p_{sym},")))
+        else {
+            // `cancel` has no runtime function until C4 Task 3; until then the build refuses it.
+            assert!(prim.needs_cancellation(), "no rt_p_{sym} for `{name}`");
+            continue;
+        };
+        // A one-line definition ends with its line; any other at the first closing brace.
+        let line = &rt[start..start + rt[start..].find('\n').unwrap()];
+        let body = if line.trim_end().ends_with('}') || line.starts_with("FOP(") {
+            line
+        } else {
+            &rt[start..start + rt[start..].find("\n}").unwrap()]
+        };
+        for raiser in ["yield_point(", "index_in(", "not_sendable(", "raise_"] {
+            assert!(
+                !body.contains(raiser),
+                "`{name}` calls {raiser} but has no landing pad"
+            );
+        }
+        for call in body.split("rt_fault(").skip(1) {
+            let args = &call[..call.find(';').unwrap()];
+            assert!(
+                args.contains("\"eval.out_of_memory\"") || args.contains("\"internal\""),
+                "`{name}` raises a task-local fault but has no landing pad: rt_fault({args}"
+            );
+        }
     }
 }
 

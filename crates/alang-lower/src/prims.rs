@@ -135,6 +135,49 @@ impl Prim {
                 | WithMutex
         )
     }
+
+    /// Whether a call to the primitive can unwind natively: it is a yield point (cancellation
+    /// is delivered there) or it can raise a task-local fault (C4 plan, B2). The rest only
+    /// raise run-ending faults (out of memory, internal), so native code calls them without a
+    /// landing pad.
+    pub fn may_unwind(self) -> bool {
+        use Prim::*;
+        self.yields()
+            || !matches!(
+                self,
+                Add | Sub
+                    | Mul
+                    | Lt
+                    | Le
+                    | Gt
+                    | Ge
+                    | FAdd
+                    | FSub
+                    | FMul
+                    | FDiv
+                    | FLt
+                    | FLe
+                    | FGt
+                    | FGe
+                    | IntToFloat
+                    | FloatToInt
+                    | Not
+                    | Eq
+                    | Compare
+                    | Hash
+                    | Show
+                    | StringAppend
+                    | StringLength
+                    | CharToInt
+                    | CharToString
+                    | ArrayLength
+                    | RefNew
+                    | RefGet
+                    | RefSet
+                    | Exit
+                    | Cancel
+            )
+    }
 }
 
 #[cfg(test)]

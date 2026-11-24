@@ -1,6 +1,11 @@
 //! Renaming references in stored source, so that re-checks keep resolving after a rename.
 
-use alang_syntax::{Arm, CtorDecl, DataDecl, DefDecl, Expr, Pattern, TopLevel, Type};
+use alang_syntax::{
+    Arm, CtorDecl, DataDecl, DefDecl, Expr, Form, LawDecl, Pattern, PropDecl, SpecDecl, TopLevel,
+    Type,
+};
+
+use crate::db::Kind;
 
 /// Renames the definition `old` to `new` wherever `form` refers to it (respecting local
 /// shadowing), including `form`'s own name. Returns `None` if a local binder would capture `new`.
@@ -168,5 +173,67 @@ fn type_expr(e: &Expr, old: &str, new: &str) -> Expr {
         Expr::The(t, x) => Expr::The(ty(t, old, new), Box::new(go(x))),
         Expr::Quote(x) => Expr::Quote(Box::new(go(x))),
         Expr::Splice(x) => Expr::Splice(Box::new(go(x))),
+    }
+}
+
+/// Renames the definition (`kind` Term) or data type (`kind` Data) `old` to `new` in a spec or
+/// law. In a spec, the specified name is bound (it is the implementation under test): renaming
+/// the spec's own definition renames it there too, and renaming another definition to it is a
+/// capture. Returns `None` on a capture.
+pub(crate) fn rename_in_prop(form: &Form, kind: Kind, old: &str, new: &str) -> Option<Form> {
+    match (form, kind) {
+        (Form::Top(_), _) => Some(form.clone()),
+        (Form::Law(l), Kind::Data) => Some(Form::Law(LawDecl {
+            name: l.name.clone(),
+            body: type_expr(&l.body, old, new),
+        })),
+        (Form::Spec(s), Kind::Data) => Some(Form::Spec(SpecDecl {
+            name: s.name.clone(),
+            ty: ty(&s.ty, old, new),
+            props: s
+                .props
+                .iter()
+                .map(|p| PropDecl {
+                    name: p.name.clone(),
+                    body: type_expr(&p.body, old, new),
+                })
+                .collect(),
+        })),
+        (Form::Law(l), _) => {
+            let mut captured = false;
+            let body = var_expr(&l.body, old, new, &mut Vec::new(), &mut captured);
+            (!captured).then(|| {
+                Form::Law(LawDecl {
+                    name: l.name.clone(),
+                    body,
+                })
+            })
+        }
+        (Form::Spec(s), _) => {
+            let own = s.name == old;
+            let mut captured = false;
+            let props = s
+                .props
+                .iter()
+                .map(|p| {
+                    let mut bound = if own {
+                        Vec::new()
+                    } else {
+                        vec![s.name.clone()]
+                    };
+                    PropDecl {
+                        name: p.name.clone(),
+                        body: var_expr(&p.body, old, new, &mut bound, &mut captured),
+                    }
+                })
+                .collect();
+            (!captured).then(|| {
+                Form::Spec(SpecDecl {
+                    name: if own { new.to_string() } else { s.name.clone() },
+                    ty: s.ty.clone(),
+                    props,
+                })
+            })
+        }
     }
 }

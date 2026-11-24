@@ -5,7 +5,7 @@ use std::path::Path;
 
 use alang_syntax::{
     AstPath, CtorDecl, Diagnostic, Form, TopLevel, Type as SType, is_ctor_name, is_valid_symbol,
-    is_var_name, parse_forms, parse_program, parse_type,
+    is_var_name, parse_forms, parse_program, parse_type, prop_name,
 };
 use alang_types::{BUILTIN_TYPES, Checked, Env, Tvs, Ty, check_program, convert_type, type_text};
 use rusqlite::Connection;
@@ -16,9 +16,12 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
-use crate::props::{bind_prop, check_prop_names, prepare_props, shown_prop_type, store_prop};
+use crate::props::{
+    bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part, shown_prop_type,
+    spec_rows, store_prop, stored_prop_form,
+};
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
-use crate::rename::{rename_term, rename_type};
+use crate::rename::{rename_in_prop, rename_term, rename_type};
 use crate::suggest_name;
 use crate::view::{View, def_scheme, load_data_group, load_term_group, load_view, unnamed};
 
@@ -574,82 +577,122 @@ fn propagate(
         .collect();
     while let Some((changed, todo_only)) = work.pop_front() {
         for dep in dependents(conn, changed)? {
-            let Some(row) = member(conn, dep)? else {
-                continue;
-            };
-            let kind = row.kind;
-            let group_names = names_pointing_to(conn, kind, &dep.hash)?;
-            if group_names.is_empty() {
+            if member(conn, dep)?.is_none() {
                 continue;
             }
-            if todo_only {
-                let mut any = false;
-                for (n, _) in &group_names {
-                    any |= in_todo(conn, kind, n)?;
-                }
-                if !any {
+            // Every kind that names the dependent's group: a group only ever holds members of
+            // one kind, so at most one of these finds names.
+            for kind in Kind::ALL {
+                let group_names = names_pointing_to(conn, kind, &dep.hash)?;
+                if group_names.is_empty() {
                     continue;
                 }
-            }
-            let forms = group_names
-                .iter()
-                .map(|(n, _)| stored_form(conn, kind, n))
-                .collect::<DbResult<Vec<_>>>()?;
-            match prepare(conn, forms) {
-                Err(ds) => {
-                    if let Some(d) = ds.iter().find(|d| d.code == "internal") {
-                        return Err(d.clone());
+                if todo_only {
+                    let mut any = false;
+                    for (n, _) in &group_names {
+                        any |= in_todo(conn, kind, n)?;
                     }
-                    add_todo(conn, todo, kind, &group_names, &describe(&ds))?;
-                }
-                Ok(p) => {
-                    let old: Vec<MemberRef> = group_names.iter().map(|(_, m)| *m).collect();
-                    if let Some(through) = stale_cycle(conn, &p, &old)? {
-                        let reason = format!(
-                            "updating it would make it depend on its own previous version (a cycle through `{through}`)"
-                        );
-                        add_todo(conn, todo, kind, &group_names, &reason)?;
+                    if !any {
                         continue;
                     }
-                    let mut pending = map.clone();
-                    for (n, old_m) in &group_names {
-                        pending.insert(*old_m, p.new_ref(kind, n));
-                    }
-                    let mut unchanged = true;
-                    for (n, old_m) in &group_names {
-                        unchanged &= same_type(conn, &p, kind, n, *old_m, &pending)?;
-                    }
-                    if unchanged {
-                        store(conn, &p)?;
-                        // `bind` clears the todo rows of every name it binds.
-                        let bound = bind(conn, &p, "propagate")?;
-                        todo.retain(|t| {
-                            !(t.kind == kind && group_names.iter().any(|(n, _)| *n == t.name))
-                        });
-                        if !bound.is_empty() {
-                            moves += 1;
-                            if moves > cap {
-                                return Err(update_cycle(&counts));
-                            }
+                }
+                if kind.is_prop() {
+                    recheck_props(conn, kind, &group_names, moved, todo)?;
+                    continue;
+                }
+                let forms = group_names
+                    .iter()
+                    .map(|(n, _)| stored_form(conn, kind, n))
+                    .collect::<DbResult<Vec<_>>>()?;
+                match prepare(conn, forms) {
+                    Err(ds) => {
+                        if let Some(d) = ds.iter().find(|d| d.code == "internal") {
+                            return Err(d.clone());
                         }
-                        for mv in bound {
-                            *counts.entry((mv.kind, mv.name.clone())).or_default() += 1;
-                            if let Some(o) = mv.old.filter(|o| *o != mv.new) {
-                                map.insert(o, mv.new);
-                                work.push_back((o, false));
-                                work.push_back((mv.new, true));
-                            }
-                            moved.push(mv);
-                        }
-                    } else {
-                        let reason = match kind {
-                            Kind::Data => "its definition would change with the new definitions",
-                            Kind::Term | Kind::Spec | Kind::Law => {
-                                "its type would change with the new definitions"
-                            }
-                        };
-                        add_todo(conn, todo, kind, &group_names, reason)?;
+                        add_todo(conn, todo, kind, &group_names, &describe(&ds))?;
                     }
+                    Ok(p) => {
+                        let old: Vec<MemberRef> = group_names.iter().map(|(_, m)| *m).collect();
+                        if let Some(through) = stale_cycle(conn, &p, &old)? {
+                            let reason = format!(
+                                "updating it would make it depend on its own previous version (a cycle through `{through}`)"
+                            );
+                            add_todo(conn, todo, kind, &group_names, &reason)?;
+                            continue;
+                        }
+                        let mut pending = map.clone();
+                        for (n, old_m) in &group_names {
+                            pending.insert(*old_m, p.new_ref(kind, n));
+                        }
+                        let mut unchanged = true;
+                        for (n, old_m) in &group_names {
+                            unchanged &= same_type(conn, &p, kind, n, *old_m, &pending)?;
+                        }
+                        if unchanged {
+                            store(conn, &p)?;
+                            // `bind` clears the todo rows of every name it binds.
+                            let bound = bind(conn, &p, "propagate")?;
+                            todo.retain(|t| {
+                                !(t.kind == kind && group_names.iter().any(|(n, _)| *n == t.name))
+                            });
+                            if !bound.is_empty() {
+                                moves += 1;
+                                if moves > cap {
+                                    return Err(update_cycle(&counts));
+                                }
+                            }
+                            for mv in bound {
+                                *counts.entry((mv.kind, mv.name.clone())).or_default() += 1;
+                                if let Some(o) = mv.old.filter(|o| *o != mv.new) {
+                                    map.insert(o, mv.new);
+                                    work.push_back((o, false));
+                                    work.push_back((mv.new, true));
+                                }
+                                moved.push(mv);
+                            }
+                        } else {
+                            let reason = match kind {
+                                Kind::Data => {
+                                    "its definition would change with the new definitions"
+                                }
+                                Kind::Term | Kind::Spec | Kind::Law => {
+                                    "its type would change with the new definitions"
+                                }
+                            };
+                            add_todo(conn, todo, kind, &group_names, reason)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Re-checks the properties (`kind` Spec or Law) bound to a member whose dependency moved.
+/// Properties have no dependents, so their moves never propagate further.
+fn recheck_props(
+    conn: &Connection,
+    kind: Kind,
+    group_names: &[(String, MemberRef)],
+    moved: &mut Vec<Moved>,
+    todo: &mut Vec<TodoItem>,
+) -> DbResult<()> {
+    let view = load_view(conn, &[])?;
+    for (n, m) in group_names {
+        let form = stored_prop_form(conn, kind, n)?;
+        match prepare_props(&view, &form) {
+            Err(ds) => {
+                if let Some(d) = ds.iter().find(|d| d.code == "internal") {
+                    return Err(d.clone());
+                }
+                add_todo(conn, todo, kind, &[(n.clone(), *m)], &describe(&ds))?;
+            }
+            Ok(ps) => {
+                for p in &ps {
+                    store_prop(conn, p)?;
+                    todo.retain(|t| !(t.kind == kind && &t.name == n));
+                    moved.extend(bind_prop(conn, p, "propagate")?);
                 }
             }
         }
@@ -768,6 +811,25 @@ fn renamed_form(
     }
 }
 
+/// `form` (a spec or law) with `kind`'s name `old` renamed to `new`, or `store.rename_capture`
+/// naming `binding` if a binder there (a local, or the spec's own name) would capture `new`.
+fn renamed_prop(
+    form: &Form,
+    kind: Kind,
+    old: &str,
+    new: &str,
+    binding: &str,
+) -> Result<Form, Diagnostic> {
+    rename_in_prop(form, kind, old, new).ok_or_else(|| {
+        Diagnostic::new(
+            "store.rename_capture",
+            format!("renaming `{old}` to `{new}` would be captured in `{binding}`"),
+        )
+        .at_path(&AstPath::root(binding))
+        .hint("choose a name that is not used as a local or as the spec's own name there")
+    })
+}
+
 impl Codebase {
     pub fn open(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
         let conn = Connection::open(path).map_err(internal)?;
@@ -874,14 +936,21 @@ impl Codebase {
 
     /// `update`, with at most `cap` group moves in propagation (`move_cap` when `None`).
     fn update_capped(&mut self, name: &str, source: &str, cap: Option<usize>) -> Res<Updated> {
-        let forms = parse_program(source)?;
-        check_binders(&forms)?;
+        let forms = parse_forms(source)?;
+        let code: Vec<TopLevel> = forms
+            .iter()
+            .filter_map(|f| match f {
+                Form::Top(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        check_binders(&code)?;
         let form = match forms.as_slice() {
             [f] => f.clone(),
             _ => {
                 return Err(one(Diagnostic::new(
                     "store.update_one_form",
-                    "update takes exactly one data type or definition",
+                    "update takes exactly one data type, definition, spec or law",
                 )
                 .at_path(&AstPath::root(name))));
             }
@@ -893,6 +962,10 @@ impl Codebase {
             )
             .at_path(&AstPath::root(name))));
         }
+        let form = match form {
+            Form::Top(t) => t,
+            other => return self.update_props(name, other),
+        };
         let kind = kind_of(&form);
         let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
         let Some(old) = get_name(&tx, kind, name).map_err(one)? else {
@@ -935,6 +1008,53 @@ impl Codebase {
         Ok(Updated {
             moved: merge_moves(moved),
             todo,
+        })
+    }
+
+    /// Replaces the spec for `name` (all of its properties) or the law `name`. Properties the new
+    /// spec no longer has are unbound.
+    fn update_props(&mut self, name: &str, form: Form) -> Res<Updated> {
+        let kind = if matches!(form, Form::Spec(_)) {
+            Kind::Spec
+        } else {
+            Kind::Law
+        };
+        let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
+        let old: Vec<(String, MemberRef)> = match kind {
+            Kind::Spec => spec_rows(&tx, name).map_err(one)?,
+            _ => get_name(&tx, Kind::Law, name)
+                .map_err(one)?
+                .map(|m| (name.to_string(), m))
+                .into_iter()
+                .collect(),
+        };
+        if old.is_empty() {
+            let what = if kind == Kind::Spec { "spec" } else { "law" };
+            return Err(one(Diagnostic::new(
+                "store.not_found",
+                format!("`{name}` has no {what} to update"),
+            )
+            .at_path(&AstPath::root(name))
+            .hint("use define to add it")));
+        }
+        check_updated_rows(&tx, &form)?;
+        let view = load_view(&tx, &[]).map_err(one)?;
+        let prepared = prepare_props(&view, &form)?;
+        let mut moved = Vec::new();
+        for p in &prepared {
+            store_prop(&tx, p).map_err(one)?;
+            moved.extend(bind_prop(&tx, p, "update").map_err(one)?);
+        }
+        for (n, _) in &old {
+            if !prepared.iter().any(|p| &p.name == n) {
+                set_name(&tx, kind, n, None, "update").map_err(one)?;
+                clear_todo(&tx, kind, n).map_err(one)?;
+            }
+        }
+        tx.commit().map_err(|e| one(internal(e)))?;
+        Ok(Updated {
+            moved,
+            todo: Vec::new(),
         })
     }
 
@@ -995,6 +1115,17 @@ impl Codebase {
             )
             .at_path(&AstPath::root(new))));
         }
+        if kind == Kind::Term
+            && !spec_rows(&tx, old).map_err(one)?.is_empty()
+            && !spec_rows(&tx, new).map_err(one)?.is_empty()
+        {
+            return Err(one(Diagnostic::new(
+                "store.name_exists",
+                format!("`{new}` already has a spec"),
+            )
+            .at_path(&AstPath::root(new))
+            .hint("both names have specs; update one of them first")));
+        }
         let own = stored_form(&tx, kind, old).map_err(one)?;
         let own = renamed_form(&own, kind, old, new, old).map_err(one)?;
         set_name(&tx, kind, old, None, &format!("rename to {new}")).map_err(one)?;
@@ -1007,11 +1138,30 @@ impl Codebase {
         )
         .map_err(one)?;
         rename_todo(&tx, kind, old, new).map_err(one)?;
-        // Every other current binding whose source mentions `old` free: terms can only be
-        // mentioned by terms; data types by both.
+        // The renamed definition's spec moves with it.
+        if kind == Kind::Term {
+            for (row, pm) in spec_rows(&tx, old).map_err(one)? {
+                let form = stored_prop_form(&tx, Kind::Spec, &row).map_err(one)?;
+                let form = renamed_prop(&form, kind, old, new, &row).map_err(one)?;
+                let new_row = prop_name(new, prop_part(&row));
+                set_name(&tx, Kind::Spec, &row, None, &format!("rename to {new_row}"))
+                    .map_err(one)?;
+                set_name(
+                    &tx,
+                    Kind::Spec,
+                    &new_row,
+                    Some((pm, &form.to_sexpr().to_string())),
+                    &format!("rename from {row}"),
+                )
+                .map_err(one)?;
+                rename_todo(&tx, Kind::Spec, &row, &new_row).map_err(one)?;
+            }
+        }
+        // Every other current binding whose source mentions `old` free: terms can be mentioned
+        // by terms, specs and laws; data types by everything.
         let scopes: &[Kind] = match kind {
-            Kind::Term => &[Kind::Term],
-            Kind::Data => &[Kind::Data, Kind::Term],
+            Kind::Term => &[Kind::Term, Kind::Spec, Kind::Law],
+            Kind::Data => &Kind::ALL,
             Kind::Spec | Kind::Law => &[],
         };
         for &k in scopes {
@@ -1019,12 +1169,15 @@ impl Codebase {
                 if k == kind && n == new {
                     continue;
                 }
-                let form = stored_form(&tx, k, &n).map_err(one)?;
-                let src = form.to_sexpr().to_string();
-                let renamed = renamed_form(&form, kind, old, new, &n)
-                    .map_err(one)?
-                    .to_sexpr()
-                    .to_string();
+                let (src, renamed) = if k.is_prop() {
+                    let form = stored_prop_form(&tx, k, &n).map_err(one)?;
+                    let r = renamed_prop(&form, kind, old, new, &n).map_err(one)?;
+                    (form.to_sexpr().to_string(), r.to_sexpr().to_string())
+                } else {
+                    let form = stored_form(&tx, k, &n).map_err(one)?;
+                    let r = renamed_form(&form, kind, old, new, &n).map_err(one)?;
+                    (form.to_sexpr().to_string(), r.to_sexpr().to_string())
+                };
                 if renamed != src {
                     set_name_source(&tx, k, &n, &renamed).map_err(one)?;
                 }

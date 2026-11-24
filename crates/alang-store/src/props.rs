@@ -89,8 +89,6 @@ pub(crate) fn spec_target(row: &str) -> &str {
 }
 
 /// The property part of a spec row `target/prop`.
-// Used from Task 6 on.
-#[allow(dead_code)]
 pub(crate) fn prop_part(row: &str) -> &str {
     row.rsplit_once('/').map_or(row, |(_, p)| p)
 }
@@ -361,6 +359,13 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
         })
         .flat_map(|s| s.props.iter().map(|p| prop_name(&s.name, &p.name)))
         .collect();
+    let batch_targets: Vec<&str> = forms
+        .iter()
+        .filter_map(|f| match f {
+            Form::Spec(s) => Some(s.name.as_str()),
+            _ => None,
+        })
+        .collect();
     let batch_laws: Vec<&str> = forms
         .iter()
         .filter_map(|f| match f {
@@ -417,6 +422,32 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             );
             continue;
         }
+        if kind == Kind::Spec
+            && (get_name(conn, Kind::Law, name)
+                .map_err(|d| vec![d])?
+                .is_some()
+                || batch_laws.contains(&name))
+        {
+            errs.push(
+                Diagnostic::new("store.name_exists", format!("a law named `{name}` exists"))
+                    .at_path(&path)
+                    .hint("a law has that name, so no definition could implement this spec"),
+            );
+            continue;
+        }
+        if kind == Kind::Law
+            && (!spec_rows(conn, name).map_err(|d| vec![d])?.is_empty()
+                || batch_targets.contains(&name))
+        {
+            errs.push(
+                Diagnostic::new("store.name_exists", format!("`{name}` has a spec"))
+                    .at_path(&path)
+                    .hint(
+                        "a law with that name would keep any definition from implementing the spec",
+                    ),
+            );
+            continue;
+        }
         let clash = match f {
             Form::Law(_) => (get_name(conn, Kind::Spec, name)
                 .map_err(|d| vec![d])?
@@ -465,6 +496,39 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             );
         }
         seen.push((kind, name));
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// Rejects property names in an updated spec that could not be bound: a `#`, or a row name a law
+/// already has. (A law being updated already exists under its name.)
+pub(crate) fn check_updated_rows(conn: &Connection, form: &Form) -> Res<()> {
+    let Form::Spec(s) = form else {
+        return Ok(());
+    };
+    let path = AstPath::root(s.name.clone());
+    let mut errs = Vec::new();
+    for p in &s.props {
+        let row = prop_name(&s.name, &p.name);
+        if p.name.contains('#') {
+            errs.push(
+                Diagnostic::new(
+                    "store.invalid_name",
+                    format!("`{}` may not contain `#`", p.name),
+                )
+                .at_path(&path)
+                .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
+            );
+        } else if get_name(conn, Kind::Law, &row)
+            .map_err(|d| vec![d])?
+            .is_some()
+        {
+            errs.push(
+                Diagnostic::new("store.name_exists", format!("a law named `{row}` exists"))
+                    .at_path(&path)
+                    .hint("law names and spec property names (`target/prop`) must differ"),
+            );
+        }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
@@ -610,7 +674,9 @@ impl Codebase {
                     ((Kind::Law, p.name.clone()), None)
                 }
                 Some(t) => {
-                    if in_todo(&self.conn, Kind::Term, t)? {
+                    if in_todo(&self.conn, Kind::Term, t)?
+                        || in_todo(&self.conn, Kind::Spec, &p.name)?
+                    {
                         continue;
                     }
                     let first = !known.contains_key(t);

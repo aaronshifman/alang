@@ -123,7 +123,10 @@ fn collision(order_law_first: bool) {
         .collect();
     assert!(deps.contains(&(Kind::Law, "z".into())), "{deps:?}");
     assert!(deps.contains(&(Kind::Term, "isz".into())), "{deps:?}");
-    // Propagation through properties arrives with Task 6; here only the dependents are checked.
+    let u = c.update("double", "(def double (fn (x) (* 2 x)))").unwrap();
+    let moved: Vec<(Kind, &str)> = u.moved.iter().map(|m| (m.kind, m.name.as_str())).collect();
+    assert!(moved.contains(&(Kind::Term, "isz")), "{moved:?}");
+    assert!(moved.contains(&(Kind::Law, "z")), "{moved:?}");
 }
 
 #[test]
@@ -403,4 +406,188 @@ fn an_old_failure_does_not_show_after_the_implementation_changes() {
     c.update("rev", "(def rev (fn (ys) (match ys ((Nil) (Nil)) (_ ys))))")
         .unwrap();
     assert!(c.todo().unwrap().is_empty());
+}
+
+#[test]
+fn updating_a_spec_replaces_its_properties() {
+    let mut c = cb();
+    c.define("(spec f : (-> Int Int) (prop a (fn () true)) (prop b (fn () true)))")
+        .unwrap();
+    let u = c
+        .update(
+            "f",
+            "(spec f : (-> Int Int) (prop a (fn () false)) (prop c (fn () true)))",
+        )
+        .unwrap();
+    let moved: Vec<&str> = u.moved.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(moved, ["f/a", "f/c"]);
+    assert_eq!(c.history("f/b").unwrap().last().unwrap().new, None);
+    assert_eq!(
+        c.spec_source("f").unwrap().unwrap(),
+        "(spec f : (-> Int Int) (prop a (fn () false)) (prop c (fn () true)))"
+    );
+    let ds = c
+        .update("g", "(spec g : Int (prop a (fn () true)))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "store.not_found");
+    c.define("(law t true)").unwrap();
+    let u = c.update("t", "(law t (eq 1 1))").unwrap();
+    assert_eq!(u.moved[0].kind, Kind::Law);
+}
+
+#[test]
+fn updating_a_spec_checks_its_new_property_names() {
+    let mut c = cb();
+    c.define("(spec f : (-> Int Int) (prop a (fn () true)))\n(law f/b true)")
+        .unwrap();
+    let ds = c
+        .update("f", "(spec f : (-> Int Int) (prop b (fn () true)))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "store.name_exists");
+    let ds = c
+        .update("f", "(spec f : (-> Int Int) (prop a#1 (fn () true)))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "store.invalid_name");
+    assert_eq!(c.history("f/a").unwrap().len(), 1);
+}
+
+#[test]
+fn helpers_moving_move_laws_and_specs() {
+    let mut c = cb();
+    c.define(
+        "(def double (fn (x) (+ x x)))\n(law double-even (fn (x) (eq (% (double x) 2) 0)))\n\
+         (spec h : (-> Int Int) (prop p (fn (x) (eq (h x) (double x)))))",
+    )
+    .unwrap();
+    let u = c.update("double", "(def double (fn (x) (* 2 x)))").unwrap();
+    let moved: Vec<(Kind, &str)> = u.moved.iter().map(|m| (m.kind, m.name.as_str())).collect();
+    assert!(moved.contains(&(Kind::Law, "double-even")), "{moved:?}");
+    assert!(moved.contains(&(Kind::Spec, "h/p")), "{moved:?}");
+    // A type change breaks the law, which goes to todo.
+    let u = c
+        .update("double", "(def double (fn (x) (Cons x (Nil))))")
+        .unwrap();
+    assert!(
+        u.todo
+            .iter()
+            .any(|t| t.kind == Kind::Law && t.name == "double-even")
+    );
+}
+
+#[test]
+fn updating_a_data_type_moves_the_specs_that_mention_it() {
+    let mut c = cb();
+    c.define(
+        "(data (Box a) (MkBox a))\n(def unbox (fn (b) (match b ((MkBox x) x))))\n\
+         (spec unbox : (forall (a) (-> (Box a) a)) (prop p (fn (x) (eq (unbox (MkBox x)) x))))",
+    )
+    .unwrap();
+    let u = c.update("Box", "(data (Box a) (MkBox a) (Empty))").unwrap();
+    let moved: Vec<(Kind, &str)> = u.moved.iter().map(|m| (m.kind, m.name.as_str())).collect();
+    assert!(moved.contains(&(Kind::Spec, "unbox/p")), "{moved:?}");
+    // `unbox`'s match is no longer exhaustive; its spec moves regardless.
+    assert!(
+        u.todo
+            .iter()
+            .any(|t| t.kind == Kind::Term && t.name == "unbox"),
+        "{:?}",
+        u.todo
+    );
+}
+
+#[test]
+fn stale_names_hide_their_cached_failures() {
+    // The specified definition is in todo.
+    let mut c = cb();
+    c.define(
+        "(def g (fn (x) x))\n(def f (fn (x) (g x)))\n\
+         (spec f : (-> Int Int) (prop p (fn (x) (eq (f x) x))))",
+    )
+    .unwrap();
+    let p = c.props().unwrap().remove(0);
+    let m = term_impl(&c, &p);
+    c.update("g", "(def g (fn (x) true))").unwrap();
+    failed(&mut c, &p, Some(m), "failed");
+    let todo = c.todo().unwrap();
+    assert_eq!(todo.len(), 1, "{todo:?}");
+    assert_eq!((todo[0].kind, todo[0].name.as_str()), (Kind::Term, "f"));
+    assert!(!todo[0].reason.starts_with("spec."), "{}", todo[0].reason);
+
+    // The spec's property is in todo.
+    let mut c = cb();
+    c.define(
+        "(def h (fn (x) x))\n(def f (fn (x) x))\n\
+         (spec f : (-> Int Int) (prop p (fn (x) (eq (f x) (h x)))))",
+    )
+    .unwrap();
+    let p = c.props().unwrap().remove(0);
+    let m = term_impl(&c, &p);
+    let u = c.update("h", "(def h (fn (x) true))").unwrap();
+    assert!(
+        u.todo
+            .iter()
+            .any(|t| t.kind == Kind::Spec && t.name == "f/p"),
+        "{:?}",
+        u.todo
+    );
+    failed(&mut c, &p, Some(m), "failed");
+    let todo = c.todo().unwrap();
+    assert_eq!(todo.len(), 1, "{todo:?}");
+    assert_eq!((todo[0].kind, todo[0].name.as_str()), (Kind::Spec, "f/p"));
+}
+
+#[test]
+fn a_spec_cannot_target_a_laws_name() {
+    let mut c = cb();
+    c.define("(law t true)").unwrap();
+    assert_eq!(
+        err(&mut c, "(spec t : Int (prop p (fn () true)))").0,
+        "store.name_exists"
+    );
+    assert_eq!(
+        err(&mut c, "(law u true)\n(spec u : Int (prop p (fn () true)))").0,
+        "store.name_exists"
+    );
+    // Nor may a law take the name of a spec's target.
+    c.define("(spec v : Int (prop p (fn () true)))").unwrap();
+    assert_eq!(err(&mut c, "(law v true)").0, "store.name_exists");
+}
+
+#[test]
+fn renaming_carries_specs_and_rewrites_properties() {
+    let mut c = cb();
+    c.define(&format!(
+        "(def rev (fn (xs) xs))\n(def id (fn (x) x))\n{REV_SPEC}\n(law l (eq (id 1) 1))"
+    ))
+    .unwrap();
+    c.rename(Kind::Term, "rev", "reverse").unwrap();
+    let v = c.view("reverse/twice").unwrap();
+    assert!(v.source.starts_with("(spec reverse : "), "{}", v.source);
+    assert!(v.source.contains("(reverse (reverse xs))"), "{}", v.source);
+    assert!(c.view("rev/twice").is_err());
+    c.rename(Kind::Term, "id", "same").unwrap();
+    assert_eq!(c.view("l").unwrap().source, "(law l (eq (same 1) 1))");
+    c.rename(Kind::Data, "List", "Seq").unwrap();
+    assert!(c.view("reverse/twice").unwrap().source.contains("(Seq a)"));
+}
+
+#[test]
+fn renaming_into_a_specs_own_name_is_a_capture() {
+    let mut c = cb();
+    c.define("(def h (fn (x) x))\n(spec g : (-> Int Int) (prop p (fn (x) (eq (g x) (h x)))))")
+        .unwrap();
+    let ds = c.rename(Kind::Term, "h", "g").unwrap_err();
+    assert_eq!(ds[0].code, "store.rename_capture");
+}
+
+#[test]
+fn renaming_onto_a_name_with_a_spec_fails_when_both_have_specs() {
+    let mut c = cb();
+    c.define(
+        "(def f (fn (x) x))\n(spec f : (-> Int Int) (prop a (fn () true)))\n\
+         (spec g : (-> Int Int) (prop b (fn () true)))",
+    )
+    .unwrap();
+    let ds = c.rename(Kind::Term, "f", "g").unwrap_err();
+    assert_eq!(ds[0].code, "store.name_exists");
 }

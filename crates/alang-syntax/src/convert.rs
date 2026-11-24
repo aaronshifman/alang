@@ -509,7 +509,8 @@ pub fn parse_eval(src: &str) -> Result<(Directives, Expr), Diagnostic> {
     }
 }
 
-/// Parses top-level forms, including `spec` and `law` (for `define` and `update`).
+/// Parses top-level forms, including `spec` and `law`. The store reads stored spec and law forms
+/// with it; `define` and `update` read their sources with `parse_batch`.
 pub fn parse_forms(src: &str) -> Result<Vec<Form>, Vec<Diagnostic>> {
     let forms = read_all(src).map_err(|d| vec![d])?;
     let mut out = Vec::new();

@@ -95,7 +95,8 @@ pub struct Viewed {
     pub spec: Option<String>,
 }
 
-/// A current name and the canonical source of the form bound to it.
+/// A current name and the source of the form bound to it, as `view` shows it: short names under
+/// a `(namespace …)` header for a namespaced name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub kind: Kind,
@@ -1937,8 +1938,8 @@ impl Codebase {
 mod tests {
     use super::*;
 
-    /// `sources` lists every current name with its canonical source, data types first, each kind
-    /// sorted by name, and refuses while todo has entries.
+    /// `sources` lists every current name with its source as `view` shows it, data types first,
+    /// each kind sorted by name, and refuses while todo has entries.
     #[test]
     fn sources_lists_names_and_refuses_todo() {
         let mut c = Codebase::open_in_memory().unwrap();

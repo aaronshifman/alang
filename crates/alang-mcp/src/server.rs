@@ -42,6 +42,10 @@ Expressions:
   Zero-argument forms mean a Unit argument: (fn () e) takes unit, (f) is (f unit), (-> R) is (-> Unit R).
 Types: Int (63-bit) Float Bool Char String Unit (Array a) (Ref a) (Code a), your data types like (List a),
   functions (-> A B R), and prenex (forall (a b) T). There are no type classes.
+Prelude data types (always defined; their names can't be reused):
+  (Option a): (None) (Some a)     (Either a b): (Left a) (Right b)     (Pair a b): (Pair a b)
+  (Result a b): (Ok a) (Err b)    FileInfo: (FileInfo size is-dir mtime-ms)
+  IoError: (NotFound) (PermissionDenied) (AlreadyExists) (IsDirectory) (Other String)
 Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c inside a quote; a def whose
   whole body is (splice e) is expanded before it runs, at eval time and at build time:
   (def two (quote 2))
@@ -49,7 +53,12 @@ Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c i
 Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->float float->int not;
   eq compare hash show (any type without functions in it); string-append string-length string-char-at
   substring char->int int->char char->string; array-new array-length array-get array-set! array-push!;
-  ref ref-get ref-set!; print println (adds a newline) read-file args exit panic.
+  ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
+  read-line : (-> Unit (Option String)); read-file : (-> String (Result String IoError));
+  write-file append-file : (-> String String (Result Unit IoError)); list-dir : (-> String (Result (Array String) IoError));
+  file-info : (-> String (Result FileInfo IoError)); sleep : (-> Int Unit) (ms); now-ms wall-ms : (-> Unit Int);
+  args : (-> Unit (Array String)); env-var : (-> String (Option String)); cwd : (-> Unit String).
+  In eval, read-line returns (None), and eprint output comes back as `stderr`.
 A program's entry point has type (-> Unit Unit):
   (def main (fn () (println "hello")))
 
@@ -322,6 +331,6 @@ mod tests {
 
     #[test]
     fn the_instructions_fit() {
-        assert!(INSTRUCTIONS.lines().count() <= 45);
+        assert!(INSTRUCTIONS.lines().count() <= 55);
     }
 }

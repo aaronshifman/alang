@@ -26,7 +26,7 @@ impl Kind {
         }
     }
 
-    fn parse(s: &str) -> DbResult<Kind> {
+    pub(crate) fn parse(s: &str) -> DbResult<Kind> {
         match s {
             "data" => Ok(Kind::Data),
             "term" => Ok(Kind::Term),

@@ -72,7 +72,7 @@ fn bad_note_calls_are_rejected() {
     assert_eq!(code(c.note_delete("f", 9)), "notes.unknown_id");
     assert_eq!(code(c.note_edit("f", 1, "")), "notes.empty");
     assert_eq!(code(c.note_add("nope", "")), "store.not_found");
-    assert_eq!(code(c.note_edit("nope", 1, "x")), "store.not_found");
+    assert_eq!(code(c.note_edit("nope", 1, "")), "store.not_found");
     assert_eq!(code(c.note_delete("nope", 1)), "store.not_found");
 }
 
@@ -124,4 +124,67 @@ fn rename_moves_notes_and_their_ids() {
     c.define("(def f 5)").unwrap();
     assert!(c.notes("f").unwrap().is_empty());
     assert_eq!(c.note_add("f", "fresh").unwrap(), 1);
+}
+
+#[test]
+fn view_and_ls_show_only_a_summary() {
+    let mut c = cb();
+    c.define("(def f 1)\n(def g 2)").unwrap();
+    assert_eq!(c.view("f").unwrap().notes, None);
+    c.note_add("f", "héllo").unwrap();
+    c.note_add("f", "abc").unwrap();
+    let v = c.view("f").unwrap();
+    let s = v.notes.unwrap();
+    assert_eq!((s.count, s.stale, s.chars), (2, 0, 8));
+    assert_eq!(s.marker(), "; notes: 2, 8 chars");
+    assert!(!v.source.contains("héllo"), "the text stays hidden");
+    c.update("f", "(def f 3)").unwrap();
+    let s = c.view("f").unwrap().notes.unwrap();
+    assert_eq!(s.marker(), "; notes: 2 (2 stale), 8 chars");
+    let counts: Vec<(String, u32)> = c
+        .ls("")
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.name, i.notes))
+        .collect();
+    assert_eq!(counts, vec![("f".to_string(), 2), ("g".to_string(), 0)]);
+    // An old member viewed by hash has no current name, so no notes.
+    let old = c.history("f").unwrap()[0].new.unwrap();
+    assert_eq!(c.view(&old.hash.to_string()).unwrap().notes, None);
+}
+
+#[test]
+fn find_notes_matches_text_and_returns_ids() {
+    let mut c = cb();
+    c.define(
+        "(data (Box a) (MkBox a))\n(def mul (fn (x y) (* x y)))\n(def add (fn (x y) (+ x y)))",
+    )
+    .unwrap();
+    c.note_add("mul", "wraps on overflow").unwrap();
+    c.note_add("mul", "commutative").unwrap();
+    c.note_add("mul", "Overflow is silent").unwrap();
+    c.note_add("Box", "no overflow here").unwrap();
+    c.note_add("add", "commutative").unwrap();
+    let found: Vec<(String, Vec<u32>)> = c
+        .find_notes("overflow")
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.name, i.matched_notes))
+        .collect();
+    assert_eq!(
+        found,
+        vec![("Box".to_string(), vec![1]), ("mul".to_string(), vec![1])],
+        "case-sensitive, sorted by name"
+    );
+    let items = c.find_notes("commutative").unwrap();
+    assert_eq!(items[1].type_text, "(-> Int Int Int)");
+    assert_eq!(items[1].notes, 3);
+    assert!(c.find_notes("absent").unwrap().is_empty());
+    // A plain type search never reports matched notes.
+    assert!(
+        c.find("(-> Int Int Int)")
+            .unwrap()
+            .iter()
+            .all(|i| i.matched_notes.is_empty())
+    );
 }

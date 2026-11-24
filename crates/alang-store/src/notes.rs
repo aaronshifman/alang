@@ -201,7 +201,9 @@ fn set_next(conn: &Connection, kind: Kind, name: &str, next: u32) -> DbResult<()
     Ok(())
 }
 
-/// Files `(kind, old)`'s notes and id sequence under `new`.
+/// Files `(kind, old)`'s notes and id sequence under `new`. Notes exist only for bound names, and
+/// rename is the only way a name is unbound today, so any future way of unbinding a name must
+/// also move or delete its notes.
 pub(crate) fn rename_notes(conn: &Connection, kind: Kind, old: &str, new: &str) -> DbResult<()> {
     for sql in [
         "UPDATE notes SET name = ?3 WHERE kind = ?1 AND name = ?2",
@@ -211,6 +213,64 @@ pub(crate) fn rename_notes(conn: &Connection, kind: Kind, old: &str, new: &str) 
             .map_err(internal)?;
     }
     Ok(())
+}
+
+/// How many notes `(kind, name)` has.
+pub(crate) fn count(conn: &Connection, kind: Kind, name: &str) -> DbResult<u32> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM notes WHERE kind = ?1 AND name = ?2",
+        params![kind.as_str(), name],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+
+/// The summary `view` shows for `(kind, name)` bound to `cur`, or `None` with no notes.
+pub(crate) fn summary(
+    conn: &Connection,
+    kind: Kind,
+    name: &str,
+    cur: MemberRef,
+) -> DbResult<Option<NoteSummary>> {
+    let ns = load(conn, kind, name, cur)?;
+    if ns.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(NoteSummary {
+        count: ns.len() as u32,
+        stale: ns.iter().filter(|n| n.stale).count() as u32,
+        chars: ns.iter().map(|n| n.text.chars().count() as u64).sum(),
+    }))
+}
+
+/// Every name with a note containing `text` (case-sensitive), with the matching ids, sorted by
+/// name.
+pub(crate) fn matching(conn: &Connection, text: &str) -> DbResult<Vec<(Kind, String, Vec<u32>)>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT kind, name, id FROM notes WHERE instr(text, ?1) > 0
+             ORDER BY name, kind, id",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![text], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        })
+        .map_err(internal)?;
+    let mut out: Vec<(Kind, String, Vec<u32>)> = Vec::new();
+    for row in rows {
+        let (k, name, id) = row.map_err(internal)?;
+        let kind = Kind::parse(&k)?;
+        match out.last_mut() {
+            Some((lk, ln, ids)) if *lk == kind && *ln == name => ids.push(id),
+            _ => out.push((kind, name, vec![id])),
+        }
+    }
+    Ok(out)
 }
 
 impl Codebase {

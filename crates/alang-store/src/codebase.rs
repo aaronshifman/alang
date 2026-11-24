@@ -36,6 +36,10 @@ pub struct Item {
     /// The definition's canonical type, or the data type's head (`(List a)`). Empty when unknown
     /// (an unnamed definition).
     pub type_text: String,
+    /// How many notes the current name has (0 for an unnamed member).
+    pub notes: u32,
+    /// The ids of the notes that matched, for `find_notes`; empty otherwise.
+    pub matched_notes: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +75,8 @@ pub struct Updated {
 pub struct Viewed {
     pub item: Item,
     pub source: String,
+    /// A summary of the current name's notes, if it has any. The text is never included.
+    pub notes: Option<crate::notes::NoteSummary>,
 }
 
 /// A current name and the canonical source of the form bound to it.
@@ -162,6 +168,8 @@ impl Prepared {
             hash: *h,
             idx: *i,
             type_text: data_head(n, self.checked.env.data(n).map_or(0, |d| d.params.len())),
+            notes: 0,
+            matched_notes: Vec::new(),
         });
         let terms = self.batch.term_names.iter().map(|(n, h, i)| Item {
             kind: Kind::Term,
@@ -175,6 +183,8 @@ impl Prepared {
                 .find(|d| &d.name == n)
                 .map(|d| type_text(&d.scheme.to_surface()))
                 .unwrap_or_default(),
+            notes: 0,
+            matched_notes: Vec::new(),
         });
         data.chain(terms).collect()
     }
@@ -1101,12 +1111,19 @@ impl Codebase {
                 data_head(&name, arity)
             }
         };
+        let notes = if current {
+            notes::count(&self.conn, kind, &name)?
+        } else {
+            0
+        };
         Ok(Item {
             kind,
             name,
             hash: m.hash,
             idx: m.idx,
             type_text,
+            notes,
+            matched_notes: Vec::new(),
         })
     }
 
@@ -1159,9 +1176,14 @@ impl Codebase {
                     .source
             }
         };
+        let notes = match &current {
+            Some(n) => notes::summary(&self.conn, kind, n, m)?,
+            None => None,
+        };
         Ok(Viewed {
             item: self.item(&view, m, kind, current)?,
             source,
+            notes,
         })
     }
 
@@ -1230,6 +1252,21 @@ impl Codebase {
             if tvs.unify(&view.env, &inst, &pat_ty).is_ok() {
                 out.push(self.item(&view, m, Kind::Term, Some(name)).map_err(one)?);
             }
+        }
+        Ok(out)
+    }
+
+    /// Current names with a note containing `text` (case-sensitive), sorted by name. Each item
+    /// lists the matching note ids in `matched_notes`; note text is not returned.
+    pub fn find_notes(&self, text: &str) -> Result<Vec<Item>, Diagnostic> {
+        let view = load_view(&self.conn, &[])?;
+        let mut out = Vec::new();
+        for (kind, name, ids) in notes::matching(&self.conn, text)? {
+            let m = get_name(&self.conn, kind, &name)?
+                .ok_or_else(|| internal(format!("notes on `{name}`, which is not bound")))?;
+            let mut item = self.item(&view, m, kind, Some(name))?;
+            item.matched_notes = ids;
+            out.push(item);
         }
         Ok(out)
     }

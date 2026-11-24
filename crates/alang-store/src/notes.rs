@@ -297,7 +297,8 @@ impl Codebase {
 
     /// Adds `set`'s notes to its name as they are: ids, dates and stamps unchanged (`stale` is
     /// ignored and recomputed). The next id becomes one past the highest. For import, into a
-    /// name with no notes yet.
+    /// name with no notes yet. Ids within a set must be unique and must not clash with notes
+    /// already on the name; a clash is an `internal` error and nothing is restored.
     pub fn restore_notes(&mut self, set: &NoteSet) -> Result<(), Diagnostic> {
         let tx = self.conn.transaction().map_err(internal)?;
         if get_name(&tx, set.kind, &set.name)?.is_none() {

@@ -236,3 +236,32 @@ fn all_notes_and_restore_round_trip() {
         "store.not_found"
     );
 }
+
+#[test]
+fn restore_notes_rolls_back_on_a_bad_note() {
+    let mut src = cb();
+    src.define("(def f 1)").unwrap();
+    src.note_add("f", "keep").unwrap();
+    let good = src.notes("f").unwrap().remove(0);
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    let set = NoteSet {
+        kind: Kind::Term,
+        name: "f".into(),
+        notes: vec![
+            good.clone(),
+            Note {
+                id: 2,
+                text: String::new(),
+                ..good
+            },
+        ],
+    };
+    assert_eq!(c.restore_notes(&set).unwrap_err().code, "notes.empty");
+    assert!(c.notes("f").unwrap().is_empty());
+    assert_eq!(
+        c.note_add("f", "x").unwrap(),
+        1,
+        "the id sequence is untouched"
+    );
+}

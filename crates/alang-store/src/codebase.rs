@@ -1085,6 +1085,22 @@ impl Codebase {
         kind: Kind,
         name: Option<String>,
     ) -> Result<Item, Diagnostic> {
+        let notes = match &name {
+            Some(n) => notes::count(&self.conn, kind, n)?,
+            None => 0,
+        };
+        self.item_with_notes(view, m, kind, name, notes)
+    }
+
+    /// `item` with the note count already known (0 when `name` is `None`).
+    fn item_with_notes(
+        &self,
+        view: &View,
+        m: MemberRef,
+        kind: Kind,
+        name: Option<String>,
+        notes: u32,
+    ) -> Result<Item, Diagnostic> {
         let current = name.is_some();
         let name = match name {
             Some(n) => n,
@@ -1110,11 +1126,6 @@ impl Codebase {
                 };
                 data_head(&name, arity)
             }
-        };
-        let notes = if current {
-            notes::count(&self.conn, kind, &name)?
-        } else {
-            0
         };
         Ok(Item {
             kind,
@@ -1180,8 +1191,7 @@ impl Codebase {
             Some(n) => notes::summary(&self.conn, kind, n, m)?,
             None => None,
         };
-        let mut item = self.item(&view, m, kind, current)?;
-        item.notes = notes.map_or(0, |s| s.count);
+        let item = self.item_with_notes(&view, m, kind, current, notes.map_or(0, |s| s.count))?;
         Ok(Viewed {
             item,
             source,

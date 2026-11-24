@@ -116,7 +116,8 @@ pub struct CheckResult {
     /// `code: message` of the fault or reason behind a failure.
     pub fault: Option<String>,
     pub seed: u64,
-    /// Generated inputs tried (0 when a remembered counterexample failed first).
+    /// Inputs tried, generated or (under `exhaustive`) enumerated, over every size; 0 when a
+    /// remembered counterexample failed first.
     pub trials: u32,
     /// For a conditional property: the generated trials whose precondition was false.
     pub discarded: Option<u32>,
@@ -468,8 +469,10 @@ fn verdict(t: Trial) -> (Status, Option<String>) {
     }
 }
 
-/// Checks the properties in `scope`, running those whose cached result is missing (or passed
-/// with fewer trials, or when a seed is given), and records what ran.
+/// Checks the properties in `scope`, running those whose cached result is missing, or passed
+/// with fewer trials, or (under `exhaustive`) passed short of an example or a complete
+/// enumeration, or when a seed is given; and records what ran. A pass weaker than the cached
+/// pass is not recorded: the cached one is kept and reported.
 ///
 /// A record is keyed by the property and implementation members only, not by `cfg.trial`'s
 /// interpreter limits: a result found under one step limit is reused under another.

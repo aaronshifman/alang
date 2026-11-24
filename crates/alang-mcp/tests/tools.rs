@@ -926,7 +926,9 @@ fn exhaustive_checks_and_evidence() {
         "define",
         json!({"source": "(law and-commutes (fn (a b) (eq (if a b false) (if b a false))))
 (law small (fn (n) (< n 3)))
-(law adds-zero (fn (n) (eq (+ n 0) n)))"}),
+(law adds-zero (fn (n) (eq (+ n 0) n)))
+(def neg (fn (b) (not b)))
+(spec neg : (-> Bool Bool) (prop flips (fn (b) (not (eq (neg b) b)))))"}),
     );
     let entry = |v: &Value, name: &str| {
         v["checks"]
@@ -981,6 +983,8 @@ fn exhaustive_checks_and_evidence() {
             .starts_with("passed (exhaustive ≤")
     );
     assert_eq!(check_of("small"), "failed");
+    // A spec row (`target/prop`) too.
+    assert_eq!(check_of("neg/flips"), "passed (sampled, 100 trials)");
     let v = f.ok("view", json!({"name": "and-commutes"}));
     assert_eq!(v["checks"][0]["evidence"], "exhaustive");
     // Ordinary names have no `check`.

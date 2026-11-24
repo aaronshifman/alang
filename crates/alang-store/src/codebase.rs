@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use alang_syntax::{
     AstPath, CtorDecl, Diagnostic, Directives, Form, TopLevel, Type as SType, is_ctor_name,
-    is_valid_symbol, is_var_name, namespace_of, parse_batch, parse_program, parse_type, prop_name,
+    is_valid_symbol, is_var_name, namespace_of, parse_batch, parse_forms, parse_program,
+    parse_type, prop_name,
 };
 use alang_types::{BUILTIN_TYPES, Checked, Env, Tvs, Ty, check_program, convert_type, type_text};
 use rusqlite::Connection;
@@ -33,6 +34,7 @@ use crate::suggest_name;
 use crate::view::{
     View, def_scheme, load_data_group, load_term_group, load_view, member_name, unnamed,
 };
+use crate::walk::{Site, map_form, map_top};
 
 pub struct Codebase {
     pub(crate) conn: Connection,
@@ -1267,6 +1269,14 @@ impl Codebase {
                 }),
             ));
         }
+        if kind == Kind::Data && namespace_of(old) != namespace_of(new) {
+            return Err(one(Diagnostic::new(
+                "store.rename_namespace",
+                format!("`{old}` and `{new}` are in different namespaces"),
+            )
+            .at_path(&AstPath::root(old))
+            .hint("a type's constructors live in its namespace; use rename_namespace to move the whole namespace")));
+        }
         let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let Some(m) = get_name(&tx, kind, old).map_err(one)? else {
             let mut d = not_found(&tx, old);
@@ -1383,6 +1393,139 @@ impl Codebase {
         }
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(())
+    }
+
+    /// Moves every name in the namespace `old` (at any depth) to `new`: `geo.area` becomes
+    /// `shapes.area`, data types take their constructors along, and specs (`geo.area/p`) and laws
+    /// move with them. Every stored source that mentions them is rewritten, and todo entries and
+    /// notes follow; hashes don't change. Returns each move, sorted by kind and name.
+    pub fn rename_namespace(&mut self, old: &str, new: &str) -> Res<Vec<(Kind, String, String)>> {
+        for n in [old, new] {
+            if n.is_empty() || n.contains('#') || n.contains('/') || !is_valid_symbol(n) {
+                return Err(one(Diagnostic::new(
+                    "store.invalid_name",
+                    format!("`{n}` is not a valid namespace"),
+                )));
+            }
+        }
+        let nested = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('.'));
+        if old == new || nested(old, new) || nested(new, old) {
+            return Err(one(Diagnostic::new(
+                "store.invalid_name",
+                format!("cannot move the namespace `{old}` to `{new}`"),
+            )
+            .hint("a namespace can't move into itself, inside itself or to its parent; move it somewhere else first")));
+        }
+        let moved_name = |n: &str| -> Option<String> {
+            n.strip_prefix(old)
+                .and_then(|r| r.strip_prefix('.'))
+                .map(|r| format!("{new}.{r}"))
+        };
+        // Constructors aren't names of their own, so check them against the environment.
+        let ctors: Vec<String> = load_view(&self.conn, &[])
+            .map_err(one)?
+            .env
+            .ctors
+            .into_keys()
+            .collect();
+        let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
+        let mut moves: Vec<(Kind, String, String, MemberRef)> = Vec::new();
+        for kind in Kind::ALL {
+            for (n, m) in names(&tx, kind).map_err(one)? {
+                if let Some(to) = moved_name(&n) {
+                    moves.push((kind, n, to, m));
+                }
+            }
+        }
+        if moves.is_empty() {
+            return Err(one(Diagnostic::new(
+                "store.not_found",
+                format!("nothing is in the namespace `{old}`"),
+            )));
+        }
+        // A name taken at the destination, by its own kind or one that shares its names (terms
+        // and laws; laws and spec rows). `new` isn't nested in `old`, so no destination is
+        // itself moved.
+        let taken = |to: &str| {
+            Diagnostic::new("store.name_exists", format!("`{to}` is already defined"))
+                .at_path(&AstPath::root(to))
+        };
+        for (kind, _, to, _) in &moves {
+            let clashes: &[Kind] = match kind {
+                Kind::Data => &[Kind::Data],
+                Kind::Term => &[Kind::Term, Kind::Law],
+                Kind::Spec => &[Kind::Spec, Kind::Law],
+                Kind::Law => &[Kind::Law, Kind::Term, Kind::Spec],
+            };
+            for &k in clashes {
+                if get_name(&tx, k, to).map_err(one)?.is_some() {
+                    return Err(one(taken(to)));
+                }
+            }
+            if *kind == Kind::Term && !spec_rows(&tx, to).map_err(one)?.is_empty() {
+                return Err(one(taken(to).hint(format!("`{to}` already has a spec"))));
+            }
+        }
+        for c in &ctors {
+            if let Some(to) = moved_name(c)
+                && ctors.contains(&to)
+            {
+                return Err(one(taken(&to).hint(format!("`{to}` is a constructor"))));
+            }
+        }
+        // Every current binding's source, rewritten from the old names. Full names under `old`
+        // all contain `.`, which local names never do, so nothing can be captured.
+        let mut rename = |site: Site<'_>, name: &str, _: &[String]| {
+            Ok(match site {
+                Site::Local => name.to_string(),
+                _ => moved_name(name).unwrap_or_else(|| name.to_string()),
+            })
+        };
+        let mut sources: Vec<(Kind, String, String, String)> = Vec::new();
+        for kind in Kind::ALL {
+            for (n, _) in names(&tx, kind).map_err(one)? {
+                let (src, new_src) = if kind.is_prop() {
+                    let form = stored_prop_form(&tx, kind, &n).map_err(one)?;
+                    let to =
+                        map_form(&form, &mut rename).expect("renaming a namespace never fails");
+                    (form.to_sexpr().to_string(), to.to_sexpr().to_string())
+                } else {
+                    let form = stored_form(&tx, kind, &n).map_err(one)?;
+                    let to = map_top(&form, &mut rename).expect("renaming a namespace never fails");
+                    (form.to_sexpr().to_string(), to.to_sexpr().to_string())
+                };
+                sources.push((kind, n, src, new_src));
+            }
+        }
+        for (kind, from, to, m) in &moves {
+            let src = &sources
+                .iter()
+                .find(|(k, n, ..)| k == kind && n == from)
+                .expect("every name has a source")
+                .3;
+            set_name(&tx, *kind, from, None, &format!("rename to {to}")).map_err(one)?;
+            set_name(
+                &tx,
+                *kind,
+                to,
+                Some((*m, src)),
+                &format!("rename from {from}"),
+            )
+            .map_err(one)?;
+            rename_todo(&tx, *kind, from, to).map_err(one)?;
+            notes::rename_notes(&tx, *kind, from, to).map_err(one)?;
+        }
+        for (kind, n, src, new_src) in &sources {
+            let was_moved = moves.iter().any(|(k, f, ..)| k == kind && f == n);
+            if !was_moved && src != new_src {
+                set_name_source(&tx, *kind, n, new_src).map_err(one)?;
+            }
+        }
+        tx.commit().map_err(|e| one(internal(e)))?;
+        let mut out: Vec<(Kind, String, String)> =
+            moves.into_iter().map(|(k, f, t, _)| (k, f, t)).collect();
+        out.sort();
+        Ok(out)
     }
 
     /// The checker environment of the current namespace (for evaluating expressions).

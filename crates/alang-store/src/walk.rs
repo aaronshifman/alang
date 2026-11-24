@@ -249,8 +249,6 @@ pub(crate) fn map_form(form: &Form, f: &mut MapFn<'_>) -> Result<Form, Vec<Diagn
 }
 
 /// `map_form` for a stored `TopLevel`.
-// Used by the namespace rename, which arrives in a later task.
-#[allow(dead_code)]
 pub(crate) fn map_top(form: &TopLevel, f: &mut MapFn<'_>) -> Result<TopLevel, Vec<Diagnostic>> {
     let mut w = Walk {
         f,

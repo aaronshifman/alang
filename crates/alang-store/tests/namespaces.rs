@@ -473,3 +473,180 @@ fn exporting_many_names_is_fast() {
     assert_eq!(s.len(), 2000);
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
+
+#[test]
+fn a_data_type_cannot_change_namespace_alone() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    let ds = c
+        .rename(Kind::Data, "geo.Shape", "shapes.Shape")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "store.rename_namespace");
+    // Within its namespace it can.
+    c.rename(Kind::Data, "geo.Shape", "geo.Figure").unwrap();
+    // Its constructors keep their names, so `geo.area` still matches on them.
+    assert!(c.view("geo.area").unwrap().source.contains("(Circle r)"));
+    assert_eq!(
+        c.view("geo.area").unwrap().item.type_text,
+        "(-> geo.Figure Float)"
+    );
+}
+
+#[test]
+fn rename_namespace_moves_everything_under_it() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    c.define("(def total (geo.area (geo.Circle 1.0)))").unwrap();
+    let before: Vec<_> = c.ls("").unwrap().into_iter().map(|i| i.hash).collect();
+    let moved = c.rename_namespace("geo", "shapes").unwrap();
+    assert_eq!(
+        moved,
+        vec![
+            (
+                Kind::Data,
+                "geo.Shape".to_string(),
+                "shapes.Shape".to_string()
+            ),
+            (
+                Kind::Term,
+                "geo.area".to_string(),
+                "shapes.area".to_string()
+            ),
+        ]
+    );
+    let names: Vec<String> = c.ls("").unwrap().into_iter().map(|i| i.name).collect();
+    assert_eq!(names, vec!["shapes.Shape", "shapes.area", "total"]);
+    // Hashes don't change.
+    let mut after: Vec<_> = c.ls("").unwrap().into_iter().map(|i| i.hash).collect();
+    let mut before = before;
+    before.sort();
+    after.sort();
+    assert_eq!(before, after);
+    // Dependents' sources follow, and later re-checks still resolve.
+    assert_eq!(
+        c.view("total").unwrap().source,
+        "(def total (area (Circle 1.0)))"
+    );
+    assert!(c.env().unwrap().ctors.contains_key("shapes.Circle"));
+    c.update("shapes.area", "(def area (fn (s) 1.0))").unwrap();
+    assert!(c.todo().unwrap().is_empty());
+    let code = |r: Result<Vec<(Kind, String, String)>, Vec<alang_syntax::Diagnostic>>| {
+        r.unwrap_err()[0].code.clone()
+    };
+    assert_eq!(code(c.rename_namespace("nowhere", "x")), "store.not_found");
+    c.define("(def other.area 1)").unwrap();
+    assert_eq!(
+        code(c.rename_namespace("shapes", "other")),
+        "store.name_exists"
+    );
+}
+
+#[test]
+fn rename_namespace_moves_specs_and_laws() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    c.define(
+        "(namespace geo)\n(spec area : (-> Shape Float) (prop pos (fn (r) (>=. (area (Circle r)) 0.0))))\n\
+         (law l (eq (area (Rect 1.0 2.0)) 2.0))",
+    )
+    .unwrap();
+    let moved = c.rename_namespace("geo", "shapes").unwrap();
+    assert_eq!(
+        moved,
+        vec![
+            (
+                Kind::Data,
+                "geo.Shape".to_string(),
+                "shapes.Shape".to_string()
+            ),
+            (
+                Kind::Term,
+                "geo.area".to_string(),
+                "shapes.area".to_string()
+            ),
+            (
+                Kind::Spec,
+                "geo.area/pos".to_string(),
+                "shapes.area/pos".to_string()
+            ),
+            (Kind::Law, "geo.l".to_string(), "shapes.l".to_string()),
+        ]
+    );
+    let props = c.props().unwrap();
+    assert_eq!(
+        props
+            .iter()
+            .map(|p| (p.kind, p.name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(Kind::Spec, "shapes.area/pos"), (Kind::Law, "shapes.l")]
+    );
+    // The spec still finds its implementation under the new name.
+    let spec = props.iter().find(|p| p.kind == Kind::Spec).unwrap();
+    assert!(matches!(
+        c.implementation(spec).unwrap(),
+        Implementation::Term(_)
+    ));
+    assert_eq!(
+        c.view("shapes.area/pos").unwrap().source,
+        "(namespace shapes)\n(spec area : (-> Shape Float) (prop pos (fn (r) (>=. (area (Circle r)) 0.0))))"
+    );
+    assert_eq!(
+        c.view("shapes.l").unwrap().source,
+        "(namespace shapes)\n(law l (eq (area (Rect 1.0 2.0)) 2.0))"
+    );
+    // Later updates of the moved spec and law resolve in the new namespace.
+    c.update("shapes.l", "(law l (eq (area (Rect 2.0 2.0)) 4.0))")
+        .unwrap();
+    assert!(c.todo().unwrap().is_empty());
+}
+
+#[test]
+fn rename_namespace_carries_notes_and_todo() {
+    let mut c = cb();
+    c.define("(namespace geo)\n(def one 1)\n(def two (+ one 1))")
+        .unwrap();
+    c.note_add("geo.two", "two is one more than one").unwrap();
+    c.update("geo.one", "(def one \"s\")").unwrap();
+    assert_eq!(c.todo().unwrap()[0].name, "geo.two");
+    c.rename_namespace("geo", "nums").unwrap();
+    let todo = c.todo().unwrap();
+    assert_eq!(
+        todo.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        vec!["nums.two"]
+    );
+    assert_eq!(
+        c.notes("nums.two").unwrap()[0].text,
+        "two is one more than one"
+    );
+    c.update("nums.two", "(def two (string-append one \"!\"))")
+        .unwrap();
+    assert!(c.todo().unwrap().is_empty());
+}
+
+#[test]
+fn rename_namespace_refuses_nested_namespaces() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    assert_eq!(
+        code(c.rename_namespace("geo", "geo.inner")),
+        "store.invalid_name"
+    );
+    assert_eq!(code(c.rename_namespace("geo", "geo")), "store.invalid_name");
+}
+
+#[test]
+fn renaming_a_term_across_namespaces_moves_its_spec() {
+    let mut c = cb();
+    c.define(DOUBLE).unwrap();
+    c.rename(Kind::Term, "geo.double", "util.double").unwrap();
+    let props = c.props().unwrap();
+    assert_eq!(props[0].name, "util.double/even");
+    assert!(matches!(
+        c.implementation(&props[0]).unwrap(),
+        Implementation::Term(_)
+    ));
+    assert_eq!(
+        c.view("util.double/even").unwrap().source,
+        "(namespace util)\n(spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))"
+    );
+}

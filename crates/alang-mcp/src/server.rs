@@ -75,7 +75,7 @@ Workflow:
      eval's limits: 10000000 steps and 5 s by default (`max_steps`, `timeout_ms`), a heap of about 50000000 words, and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
   3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; the ones that break go to `todo`.
   4. `build` a definition of type (-> Unit Unit) into a native executable.
-  Explore with `ls`, `view`, `find` (by type, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames; `check` runs uncached checks (pass `seed` to re-run; `unchecked` = out of time or blocked by `todo`).
+  Explore with `ls`, `view`, `find` (by type, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (pass `seed` to re-run; `unchecked` = out of time or blocked by `todo`).
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden
   (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything
   it depends on has been updated since; re-check it, then `note_edit` it.
@@ -227,6 +227,14 @@ impl AlangServer {
     )]
     async fn rename(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         self.run("rename", args).await
+    }
+
+    #[tool(
+        description = concat!("Move a whole namespace: every name starting with `OLD.` becomes `NEW.…`, data types with their constructors, specs and laws included. Hashes do not change; stored sources that mention them are rewritten. Result: {\"moved\": [{\"kind\", \"old\", \"new\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::RenameNamespaceParams>()
+    )]
+    async fn rename_namespace(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("rename_namespace", args).await
     }
 
     #[tool(

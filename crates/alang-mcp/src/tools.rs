@@ -99,11 +99,21 @@ pub struct HistoryParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct RenameParams {
-    /// The current name. A name starting with an uppercase letter is a data type; anything else
-    /// is a definition.
+    /// The current name. A name whose last segment starts with an uppercase letter (`geo.Shape`)
+    /// is a data type; anything else is a definition. A data type can only be renamed within its
+    /// namespace.
     pub old: String,
     /// The new name, of the same kind as `old` (capitalised for a data type, not for a
     /// definition). Hashes don't change; sources that mention `old` are rewritten.
+    pub new: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct RenameNamespaceParams {
+    /// The namespace to move, e.g. `geo`: every name starting with `geo.`.
+    pub old: String,
+    /// Where to move it, e.g. `shapes`. No name may exist there yet.
     pub new: String,
 }
 
@@ -548,7 +558,7 @@ pub fn history(st: &mut State, p: HistoryParams) -> Reply {
 }
 
 pub fn rename(st: &mut State, p: RenameParams) -> Reply {
-    let kind = if p.old.starts_with(|c: char| c.is_ascii_uppercase()) {
+    let kind = if alang_syntax::is_ctor_name(&p.old) {
         Kind::Data
     } else {
         Kind::Term
@@ -556,6 +566,17 @@ pub fn rename(st: &mut State, p: RenameParams) -> Reply {
     st.cb.rename(kind, &p.old, &p.new)?;
     st.cache.clear();
     Ok(json!({}))
+}
+
+pub fn rename_namespace(st: &mut State, p: RenameNamespaceParams) -> Reply {
+    let moved = st.cb.rename_namespace(&p.old, &p.new)?;
+    st.cache.clear();
+    Ok(json!({
+        "moved": moved
+            .iter()
+            .map(|(k, o, n)| json!({"kind": k.as_str(), "old": o, "new": n}))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 pub fn todo(st: &mut State, _p: TodoParams) -> Reply {
@@ -668,6 +689,7 @@ pub const TOOLS: &[&str] = &[
     "ls",
     "history",
     "rename",
+    "rename_namespace",
     "todo",
     "check",
     "notes",
@@ -735,6 +757,7 @@ fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
         "ls" => run(st, tool, &input, ls),
         "history" => run(st, tool, &input, history),
         "rename" => run(st, tool, &input, rename),
+        "rename_namespace" => run(st, tool, &input, rename_namespace),
         "todo" => run(st, tool, &input, todo),
         "check" => run(st, tool, &input, check),
 

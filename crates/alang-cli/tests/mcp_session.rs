@@ -185,6 +185,7 @@ fn an_agent_session_over_stdio() {
         "note_edit",
         "notes",
         "rename",
+        "rename_namespace",
         "todo",
         "typeof",
         "update",

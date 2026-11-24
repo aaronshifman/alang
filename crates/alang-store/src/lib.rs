@@ -17,8 +17,8 @@ mod prelude;
 mod props;
 mod refs;
 mod rename;
-mod scratch;
 mod resolve;
+mod scratch;
 mod view;
 mod walk;
 

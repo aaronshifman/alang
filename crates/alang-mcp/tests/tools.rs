@@ -892,3 +892,20 @@ fn typeof_resolves_namespaced_names() {
         json!({"type": "Int"})
     );
 }
+
+#[test]
+fn rename_takes_the_kind_from_the_last_segment_and_moves_namespaces() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(namespace geo)\n(data Shape (Circle Float))\n(def r 1)"}),
+    );
+    f.ok("rename", json!({"old": "geo.Shape", "new": "geo.Figure"}));
+    assert_eq!(
+        f.ok("rename_namespace", json!({"old": "geo", "new": "shapes"})),
+        json!({"moved": [
+            {"kind": "data", "old": "geo.Figure", "new": "shapes.Figure"},
+            {"kind": "term", "old": "geo.r", "new": "shapes.r"},
+        ]})
+    );
+}

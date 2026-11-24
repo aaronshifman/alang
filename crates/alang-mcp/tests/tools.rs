@@ -528,9 +528,18 @@ fn specs_are_checked_on_define_and_update() {
     assert_eq!(v["summary"]["passed"], 1);
     assert_eq!(v["summary"]["failed"], json!([]));
     let v = f.ok("check", json!({"name": "rev", "trials": 10, "seed": "7"}));
-    assert_eq!(v["checks"][0]["seed"], 7);
+    assert_eq!(v["checks"][0]["seed"], "7");
     let again = f.ok("check", json!({"name": "rev", "seed": 7}));
-    assert_eq!(again["checks"][0]["seed"], 7);
+    assert_eq!(again["checks"][0]["seed"], "7");
+    // A seed above 2^53 round-trips: results give it as a string, which `check` accepts.
+    let big = "18446744073709551557";
+    let v = f.ok("check", json!({"name": "rev", "trials": 5, "seed": big}));
+    assert_eq!(v["checks"][0]["seed"], big);
+    let s = v["checks"][0]["seed"].clone();
+    assert_eq!(
+        f.ok("check", json!({"name": "rev", "trials": 5, "seed": s}))["checks"][0]["seed"],
+        big
+    );
     f.ok("check", json!({"seed": "random"}));
     assert_eq!(f.err("check", json!({"name": "nope"})), "store.not_found");
     assert!(

@@ -197,7 +197,8 @@ pub struct CheckParams {
     pub trials: Option<u32>,
     /// An integer seed (a number, or a string of digits), or the string "random". By default
     /// the seed comes from the code's hashes, so the same code always gets the same verdict.
-    /// A result's `seed` can be passed back to reproduce it.
+    /// Results give the `seed` as a string of digits, which can be passed back to reproduce
+    /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<SeedParam>,
 }
@@ -219,7 +220,8 @@ fn checks_json(rs: &[CheckResult]) -> Value {
                 "status": r.status.as_str(),
                 "counterexample": r.counterexample,
                 "fault": r.fault,
-                "seed": r.seed,
+                // A string: JSON numbers lose precision above 2^53.
+                "seed": r.seed.to_string(),
                 "trials": r.trials,
             }))
             .collect::<Vec<_>>()
@@ -239,7 +241,7 @@ fn checks_or_unchecked(r: std::thread::Result<Result<Vec<CheckResult>, Diagnosti
         "status": "unchecked",
         "counterexample": null,
         "fault": fault,
-        "seed": 0,
+        "seed": "0",
         "trials": 0,
     }])
 }

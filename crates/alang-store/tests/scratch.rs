@@ -200,6 +200,9 @@ fn record(prop: MemberRef, discarded: Option<u32>) -> CheckRecord {
         counterexample: None,
         fault: None,
         discarded,
+        evidence: "sampled".into(),
+        bound: None,
+        complete: false,
     }
 }
 

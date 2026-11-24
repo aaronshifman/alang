@@ -183,6 +183,9 @@ fn to_record(p: &PropInfo, implementation: Option<MemberRef>, r: &CheckResult) -
             .map(|c| serde_json::to_string(c).unwrap_or_default()),
         fault: r.fault.clone(),
         discarded: r.discarded,
+        evidence: "sampled".into(),
+        bound: None,
+        complete: false,
     }
 }
 

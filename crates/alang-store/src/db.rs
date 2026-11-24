@@ -93,6 +93,13 @@ pub struct CheckRecord {
     /// For a conditional property (`(if PRE BODY true)`): the generated trials whose `PRE` was
     /// false. `None` for other properties.
     pub discarded: Option<u32>,
+    /// How strong the evidence is: `example`, `sampled`, `exhaustive` or `proved`.
+    pub evidence: String,
+    /// For `exhaustive`: every input of size at most this ran (for a failure, the
+    /// counterexample's size). `None` otherwise.
+    pub bound: Option<u32>,
+    /// For `exhaustive`: the inputs that ran are all the inputs there are.
+    pub complete: bool,
 }
 
 const SCHEMA: &str = "
@@ -115,6 +122,7 @@ CREATE TABLE IF NOT EXISTS todo (kind TEXT NOT NULL, name TEXT NOT NULL, reason 
 CREATE TABLE IF NOT EXISTS checks (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
   status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL, counterexample TEXT, fault TEXT, discarded INTEGER,
+  evidence TEXT NOT NULL DEFAULT 'sampled', bound INTEGER, complete INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (prop_hash, prop_idx, impl_hash, impl_idx));
 CREATE TABLE IF NOT EXISTS counterexamples (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, args TEXT NOT NULL,
@@ -136,15 +144,33 @@ CREATE TABLE IF NOT EXISTS adequacy (
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(SCHEMA).map_err(internal)?;
     // Images made before V1 have a `checks` table without `discarded`.
-    let has: bool = conn
-        .prepare("SELECT 1 FROM pragma_table_info('checks') WHERE name = 'discarded'")
-        .and_then(|mut s| s.exists([]))
-        .map_err(internal)?;
-    if !has {
+    if !has_column(conn, "checks", "discarded")? {
         conn.execute_batch("ALTER TABLE checks ADD COLUMN discarded INTEGER")
             .map_err(internal)?;
     }
+    // Images made before V4 have a `checks` table without the evidence columns. Their passes
+    // were sampled, except a single-trial pass, which was most likely an example (a property
+    // without inputs); if not, the next full check re-runs it. One savepoint, so a crash
+    // never leaves some of the columns without the others.
+    if !has_column(conn, "checks", "evidence")? {
+        conn.execute_batch(
+            "SAVEPOINT evidence_columns;
+             ALTER TABLE checks ADD COLUMN evidence TEXT NOT NULL DEFAULT 'sampled';
+             ALTER TABLE checks ADD COLUMN bound INTEGER;
+             ALTER TABLE checks ADD COLUMN complete INTEGER NOT NULL DEFAULT 0;
+             UPDATE checks SET evidence = 'example' WHERE status = 'passed' AND trials = 1;
+             RELEASE evidence_columns;",
+        )
+        .map_err(internal)?;
+    }
     Ok(())
+}
+
+/// Whether `table` has a column named `column`.
+fn has_column(conn: &Connection, table: &str, column: &str) -> DbResult<bool> {
+    conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")
+        .and_then(|mut s| s.exists(params![table, column]))
+        .map_err(internal)
 }
 
 pub(crate) fn hash_of(bytes: Vec<u8>) -> DbResult<Hash> {
@@ -536,7 +562,8 @@ pub(crate) fn get_check(
 ) -> DbResult<Option<CheckRecord>> {
     let (ih, ii) = impl_key(implementation);
     conn.query_row(
-        "SELECT status, trials, seed, counterexample, fault, discarded FROM checks
+        "SELECT status, trials, seed, counterexample, fault, discarded, evidence, bound, complete
+         FROM checks
          WHERE prop_hash = ?1 AND prop_idx = ?2 AND impl_hash = ?3 AND impl_idx = ?4",
         params![&prop.hash.0[..], prop.idx, ih, ii],
         |r| {
@@ -549,6 +576,9 @@ pub(crate) fn get_check(
                 counterexample: r.get(3)?,
                 fault: r.get(4)?,
                 discarded: r.get(5)?,
+                evidence: r.get(6)?,
+                bound: r.get(7)?,
+                complete: r.get(8)?,
             })
         },
     )
@@ -560,8 +590,9 @@ pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
     let (ih, ii) = impl_key(r.implementation);
     conn.execute(
         "INSERT OR REPLACE INTO checks
-         (prop_hash, prop_idx, impl_hash, impl_idx, status, trials, seed, counterexample, fault, discarded)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         (prop_hash, prop_idx, impl_hash, impl_idx, status, trials, seed, counterexample, fault,
+          discarded, evidence, bound, complete)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             &r.prop.hash.0[..],
             r.prop.idx,
@@ -572,7 +603,10 @@ pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
             r.seed as i64,
             r.counterexample,
             r.fault,
-            r.discarded
+            r.discarded,
+            r.evidence,
+            r.bound,
+            r.complete
         ],
     )
     .map_err(internal)?;
@@ -736,6 +770,9 @@ mod tests {
             counterexample: None,
             fault: None,
             discarded: None,
+            evidence: "sampled".into(),
+            bound: None,
+            complete: false,
         };
         put_check(&c, &law).unwrap();
         assert_eq!(get_check(&c, m(1, 0), None).unwrap(), Some(law.clone()));
@@ -748,6 +785,9 @@ mod tests {
             counterexample: Some("[\"(Nil)\"]".into()),
             fault: Some("eval.panic: no".into()),
             discarded: None,
+            evidence: "sampled".into(),
+            bound: None,
+            complete: false,
         };
         put_check(&c, &spec).unwrap();
         assert_eq!(get_check(&c, m(1, 0), Some(m(2, 3))).unwrap(), Some(spec));

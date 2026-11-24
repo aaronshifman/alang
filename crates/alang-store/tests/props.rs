@@ -287,6 +287,9 @@ fn todo_is_derived_from_check_results() {
         counterexample: Some("[\"(Nil)\"]".into()),
         fault: None,
         discarded: None,
+        evidence: "sampled".into(),
+        bound: None,
+        complete: false,
     })
     .unwrap();
     let todo = c.todo().unwrap();
@@ -341,6 +344,9 @@ fn failed(
         counterexample: None,
         fault: None,
         discarded: None,
+        evidence: "sampled".into(),
+        bound: None,
+        complete: false,
     })
     .unwrap();
 }

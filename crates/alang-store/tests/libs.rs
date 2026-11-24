@@ -1116,6 +1116,33 @@ fn re_tagging_the_same_state_records_the_new_version() {
 }
 
 #[test]
+fn the_no_op_path_still_validates_the_bundle() {
+    let mut c = user();
+    let before = c.libs().unwrap();
+    let mut bad_name = lib_v("(* 2 n)", "", "1");
+    bad_name.manifest.name = "a.b".to_string();
+    let mut bad_version = lib_v("(* 2 n)", "", "1");
+    bad_version.manifest.version = "1\n2".to_string();
+    // Same state and no nested mounts, but the manifest lists a dependency it doesn't bundle.
+    let mut bad_deps = lib_v("(* 2 n)", "", "1");
+    let other = b_at("0", "1");
+    bad_deps.manifest.deps.push(alang_store::DepEntry {
+        key: "b".to_string(),
+        version: other.manifest.version.clone(),
+        state: other.manifest.state,
+    });
+    for bad in [&bad_name, &bad_version, &bad_deps] {
+        for dry_run in [true, false] {
+            assert_eq!(
+                code(c.upgrade("lib.mylib", bad, "t", dry_run)),
+                "lib.bad_bundle"
+            );
+            assert_eq!(c.libs().unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn only_code_naming_a_removed_name_is_flagged() {
     // lib.a and lib.c share b's groups; `mine` uses lib.c's copy of `inc`, the same member as
     // lib.a's. Upgrading lib.a to a b without `inc` must not flag it.

@@ -546,6 +546,7 @@ impl Codebase {
         dry_run: bool,
     ) -> Result<Upgrade, Vec<Diagnostic>> {
         let one = |d| vec![d];
+        check_bundle(b).map_err(one)?;
         let row = top_level(&self.conn, mount).map_err(one)?;
         if row.state == b.manifest.state && self.same_deps(mount, b).map_err(one)? {
             if !dry_run {
@@ -712,6 +713,39 @@ fn check_manifest_text(name: &str, version: &str) -> Result<(), Diagnostic> {
     if version.is_empty() || version.chars().any(char::is_control) {
         return Err(bad_bundle(format!("`{version}` is not a valid version"))
             .hint("a version is non-empty text without control characters"));
+    }
+    Ok(())
+}
+
+/// Refuses a bundle whose shape is wrong, recursively: a manifest name or version `lib.toml`
+/// can't hold, nested bundles other than exactly the manifest's deps (D3), or a nested bundle
+/// at another version or state than its entry names.
+fn check_bundle(b: &Bundle) -> Result<(), Diagnostic> {
+    check_manifest_text(&b.manifest.name, &b.manifest.version)?;
+    let mut keys: Vec<&str> = b.deps.iter().map(|(k, _)| k.as_str()).collect();
+    keys.sort_unstable();
+    let mut want: Vec<&str> = b.manifest.deps.iter().map(|d| d.key.as_str()).collect();
+    want.sort_unstable();
+    if keys != want {
+        return Err(bad_bundle(format!(
+            "`{}` lists the dependencies {want:?} but bundles {keys:?}",
+            b.manifest.name
+        )));
+    }
+    for (key, dep) in &b.deps {
+        let entry = b
+            .manifest
+            .deps
+            .iter()
+            .find(|d| &d.key == key)
+            .expect("checked above");
+        if dep.manifest.version != entry.version || dep.manifest.state != entry.state {
+            return Err(bad_bundle(format!(
+                "the bundled `{key}` is not the version `{}`'s manifest names",
+                b.manifest.name
+            )));
+        }
+        check_bundle(dep)?;
     }
     Ok(())
 }
@@ -1130,33 +1164,10 @@ impl Codebase {
         source: &str,
     ) -> Result<Vec<Lib>, Vec<Diagnostic>> {
         let one = |d| vec![d];
-        check_manifest_text(&b.manifest.name, &b.manifest.version).map_err(one)?;
+        check_bundle(b).map_err(one)?;
         check_mount(&self.conn, mount).map_err(one)?;
-        // D3: the nested bundles are exactly the manifest's deps.
-        let mut keys: Vec<&str> = b.deps.iter().map(|(k, _)| k.as_str()).collect();
-        keys.sort_unstable();
-        let mut want: Vec<&str> = b.manifest.deps.iter().map(|d| d.key.as_str()).collect();
-        want.sort_unstable();
-        if keys != want {
-            return Err(one(bad_bundle(format!(
-                "`{}` lists the dependencies {want:?} but bundles {keys:?}",
-                b.manifest.name
-            ))));
-        }
         let mut nested = Vec::new();
         for (key, dep) in &b.deps {
-            let entry = b
-                .manifest
-                .deps
-                .iter()
-                .find(|d| &d.key == key)
-                .expect("checked above");
-            if dep.manifest.version != entry.version || dep.manifest.state != entry.state {
-                return Err(one(bad_bundle(format!(
-                    "the bundled `{key}` is not the version `{}`'s manifest names",
-                    b.manifest.name
-                ))));
-            }
             nested.extend(self.install_at(dep, &format!("{mount}.lib.{key}"), source)?);
         }
         let forms = isolated_forms(&self.conn, mount, b)?;

@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdarg.h>
@@ -62,6 +63,8 @@ static const char *const alang_ctor_names[1];
 static const int32_t alang_prelude_ctors[13];
 static const int64_t alang_fun_count = 0;
 static const char *const alang_fun_defs[1];
+W alang_entry(void) { abort(); }
+W alang_apply(W c, W a) { (void)c; (void)a; abort(); }
 #else
 extern const char *const alang_ctor_names[];
 extern const int32_t alang_ctor_arity[];
@@ -73,6 +76,7 @@ extern W *const alang_global_vals[];
 extern uint8_t *const alang_global_states[];
 extern const int64_t alang_global_count;
 extern W alang_entry(void);
+extern W alang_apply(W c, W a); /* calls closure `c` on `a`, consuming both */
 #endif
 
 /* ---- program output ------------------------------------------------------------------- */
@@ -479,15 +483,6 @@ W rt_p_exit(int32_t fid, W n) {
 void ctx_switch(void **save, void *to);
 void fiber_start(void);
 void fiber_main(void *arg);
-/* Nothing starts a fiber yet, but fiber_start must link. A unit test that runs fibers defines its
- * own fiber_main (a weak symbol cannot be overridden inside one translation unit) and says so
- * before including this file. Task 5 replaces the stub with the scheduler's entry. */
-#ifndef ALANG_OWN_FIBER_MAIN
-void fiber_main(void *arg) {
-    (void)arg;
-    abort();
-}
-#endif
 #ifdef __APPLE__
 #define ASM_SYM(x) "_" #x
 #else
@@ -664,6 +659,259 @@ static int dq_empty(Deque *q) {
     return atomic_load(&q->bottom) <= atomic_load(&q->top);
 }
 
+/* ---- locks ---------------------------------------------------------------------------- */
+/* All runtime waits use spinlocks: a task parks while holding one, and its worker releases it
+ * once the task's context is saved (A15). */
+typedef struct { _Atomic int v; } Lock;
+static void lock(Lock *l) {
+    for (int n = 0; atomic_exchange_explicit(&l->v, 1, memory_order_acquire); n++)
+        if (n > 100) sched_yield();
+}
+static void unlock(Lock *l) { atomic_store_explicit(&l->v, 0, memory_order_release); }
+
+/* ---- scheduler ------------------------------------------------------------------------- */
+/* Every program runs as the root task, a fiber on a 1 GiB stack, scheduled over `nworkers`
+ * worker threads (ALANG_THREADS, default: the number of cores). The OS main thread only starts
+ * the workers and waits for the root to retire. */
+typedef struct Task Task;
+struct Task {
+    void *sp;              /* saved context while switched out */
+    Stack *stack;          /* NULL until the task first runs */
+    uint64_t id;           /* the root is 0 */
+    int32_t lock_depth;    /* with-mutex nesting (§4.4) */
+    const char *wait_what; /* while parked: what for, and where (deadlock reports) */
+    int32_t wait_fid;
+    Task *wnext;           /* wait-queue link */
+};
+typedef struct { Task *head, *tail; } WaitQ;
+static void wq_push(WaitQ *q, Task *t) {
+    t->wnext = NULL;
+    if (q->tail) q->tail->wnext = t; else q->head = t;
+    q->tail = t;
+}
+static Task *wq_pop(WaitQ *q) {
+    Task *t = q->head;
+    if (t) { q->head = t->wnext; if (!q->head) q->tail = NULL; }
+    return t;
+}
+
+/* What a worker's scheduler does once its current task has switched out. */
+enum { AFTER_NONE, AFTER_UNLOCK, AFTER_YIELD, AFTER_RETIRE };
+struct Worker {
+    int index;
+    Deque dq;
+    void *sched_sp;   /* the worker's own context, on its thread stack */
+    Task *cur;
+    int after;
+    Lock *after_lock; /* for AFTER_UNLOCK */
+    uint64_t rng;     /* victim choice (xorshift) */
+    unsigned tick;
+};
+static Worker *workers;
+static int nworkers;
+static Task root_task;
+/* The injection queue: wakes from threads that are not workers, and yields (A10). */
+static pthread_mutex_t sched_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sched_cv = PTHREAD_COND_INITIALIZER;
+static WaitQ injected;              /* under sched_mx */
+static _Atomic int injected_n;
+static _Atomic int nidle;
+static _Atomic int64_t tasks_alive; /* tasks not yet retired, the root included */
+/* The main thread waits on these for tasks_alive to reach 0. */
+static pthread_mutex_t done_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
+
+/* Every wake pushes and then notifies an idle worker. The pusher's seq_cst read of `nidle`
+ * pairs with an idling worker's seq_cst increment and recheck in next_task, so no wake is lost. */
+static void notify(void) {
+    if (atomic_load(&nidle) > 0) {
+        pthread_mutex_lock(&sched_mx);
+        pthread_cond_signal(&sched_cv);
+        pthread_mutex_unlock(&sched_mx);
+    }
+}
+static void inject(Task *t) {
+    pthread_mutex_lock(&sched_mx);
+    wq_push(&injected, t);
+    atomic_fetch_add(&injected_n, 1);
+    pthread_cond_signal(&sched_cv);
+    pthread_mutex_unlock(&sched_mx);
+}
+/* Makes a parked task runnable: onto the waking worker's deque, or the injection queue. */
+static void wake(Task *t) {
+    Worker *w = thr()->worker;
+    if (w) {
+        dq_push(&w->dq, t);
+        atomic_thread_fence(memory_order_seq_cst);
+        notify();
+    } else {
+        inject(t);
+    }
+}
+/* Parks the current task; `l` (held) is released once its context is saved (A15). The caller
+ * re-checks its condition after this returns. */
+static void park(Lock *l, const char *what, int32_t fid) {
+    Worker *w = thr()->worker;
+    Task *t = w->cur;
+    t->wait_what = what;
+    t->wait_fid = fid;
+    w->after = AFTER_UNLOCK;
+    w->after_lock = l;
+    ctx_switch(&t->sp, w->sched_sp);
+    t->wait_what = NULL; /* resumed, maybe on another worker: never reuse `w` (A14) */
+}
+/* Puts the current task at the back of the injection queue and runs others. */
+static void yield_now(void) {
+    Worker *w = thr()->worker;
+    w->after = AFTER_YIELD;
+    Task *t = w->cur;
+    ctx_switch(&t->sp, w->sched_sp);
+}
+
+static Task *take_injected(void) {
+    if (atomic_load(&injected_n) == 0) return NULL;
+    pthread_mutex_lock(&sched_mx);
+    Task *t = wq_pop(&injected);
+    if (t) atomic_fetch_sub(&injected_n, 1);
+    pthread_mutex_unlock(&sched_mx);
+    return t;
+}
+static Task *take_local(Worker *w) {
+    if (nworkers == 1) { /* FIFO with one worker, so tasks run in spawn order (A10) */
+        void *x;
+        while ((x = dq_steal(&w->dq)) == DQ_ABORT) {}
+        return x;
+    }
+    return dq_take(&w->dq);
+}
+static Task *steal(Worker *w) {
+    for (int round = 0; round < 2 * nworkers; round++) {
+        w->rng ^= w->rng << 13;
+        w->rng ^= w->rng >> 7;
+        w->rng ^= w->rng << 17;
+        Worker *v = &workers[w->rng % (uint64_t)nworkers];
+        if (v == w) continue;
+        void *x = dq_steal(&v->dq);
+        if (x && x != DQ_ABORT) return x;
+    }
+    return NULL;
+}
+static int all_queues_empty(void) {
+    if (atomic_load(&injected_n) > 0) return 0;
+    for (int i = 0; i < nworkers; i++)
+        if (!dq_empty(&workers[i].dq)) return 0;
+    return 1;
+}
+static Task *next_task(Worker *w) {
+    for (;;) {
+        Task *t = NULL;
+        if (++w->tick % 61 == 0) t = take_injected(); /* so the injection queue can't starve */
+        if (!t) t = take_local(w);
+        if (!t) t = take_injected();
+        if (!t) t = steal(w);
+        if (t) return t;
+        pthread_mutex_lock(&sched_mx);
+        atomic_fetch_add(&nidle, 1);
+        if (all_queues_empty()) pthread_cond_wait(&sched_cv, &sched_mx);
+        atomic_fetch_sub(&nidle, 1);
+        pthread_mutex_unlock(&sched_mx);
+    }
+}
+
+/* The task's fiber is done: its stack goes back, and the main thread may be waiting for it. */
+static void retire(Task *t) {
+    stack_put(t->stack);
+    t->stack = NULL;
+    pthread_mutex_lock(&done_mx);
+    atomic_fetch_sub(&tasks_alive, 1);
+    pthread_cond_broadcast(&done_cv);
+    pthread_mutex_unlock(&done_mx);
+}
+
+/* fiber_start's target: runs a task, then switches out for good. A unit test that drives fibers
+ * by hand defines its own fiber_main (a weak symbol cannot be overridden inside one translation
+ * unit) and says so before including this file. */
+#ifndef ALANG_OWN_FIBER_MAIN
+void fiber_main(void *arg) {
+    Task *t = arg;
+    if (t == &root_task) {
+        W r = alang_entry();
+        rt_dec(r);
+    }
+    Worker *w = thr()->worker; /* fetched after running: the task may have moved (A14) */
+    w->after = AFTER_RETIRE;
+    ctx_switch(&t->sp, w->sched_sp);
+    abort(); /* a retired fiber is never resumed */
+}
+#endif
+
+/* A guard-page fault on a fiber's stack is handled on this thread's own signal stack. */
+static void alt_stack(void) {
+    size_t n = 1 << 16;
+    void *p = malloc(n);
+    if (!p) OOM(-1);
+    stack_t ss = {.ss_sp = p, .ss_size = n, .ss_flags = 0};
+    sigaltstack(&ss, NULL);
+}
+
+/* The worker loop runs on the worker's thread stack, never alang code; it is the only place
+ * stacks are mapped and retired. */
+static void *worker_main(void *arg) {
+    Worker *w = arg;
+    thr_register();
+    thr()->worker = w;
+    alt_stack();
+    for (;;) {
+        Task *t = next_task(w);
+        w->cur = t;
+        if (!t->stack) {
+            t->stack = stack_get(t == &root_task ? ROOT_STACK : TASK_STACK);
+            t->sp = fiber_init(t->stack, t);
+        }
+        ctx_switch(&w->sched_sp, t->sp);
+        w->cur = NULL;
+        switch (w->after) {
+        case AFTER_UNLOCK: unlock(w->after_lock); break;
+        case AFTER_YIELD: inject(t); break;
+        case AFTER_RETIRE: retire(t); break;
+        default: break;
+        }
+        w->after = AFTER_NONE;
+    }
+    return NULL;
+}
+
+/* Reads ALANG_THREADS (an integer 1..=1024, otherwise the number of cores), queues the root task
+ * and starts the workers, each on a 1 MiB thread stack (alang code runs only on fibers). */
+static void start_runtime(void) {
+    const char *e = getenv("ALANG_THREADS");
+    char *end = NULL;
+    long n = e ? strtol(e, &end, 10) : 0;
+    if (!e || !*e || *end || n < 1 || n > 1024) n = sysconf(_SC_NPROCESSORS_ONLN);
+    nworkers = n < 1 ? 1 : (int)n;
+    workers = calloc((size_t)nworkers, sizeof *workers);
+    if (!workers) OOM(-1);
+    atomic_store(&tasks_alive, 1);
+    inject(&root_task);
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, (size_t)1 << 20);
+    for (int i = 0; i < nworkers; i++) {
+        workers[i].index = i;
+        workers[i].rng = 0x9E3779B97F4A7C15ULL * (uint64_t)(i + 1);
+        dq_init(&workers[i].dq, 256);
+    }
+    for (int i = 0; i < nworkers; i++) {
+        pthread_t t;
+        if (pthread_create(&t, &at, worker_main, &workers[i]) != 0) {
+            fprintf(stderr, "error[internal]: cannot start worker threads\n");
+            _exit(101);
+        }
+        pthread_detach(t);
+    }
+    pthread_attr_destroy(&at);
+}
+
 /* ---- process -------------------------------------------------------------------------- */
 static int g_argc;
 static struct timespec t0;
@@ -678,15 +926,14 @@ static void on_overflow(int sig) {
     _exit(101);
 }
 
-static void *run_main(void *arg) {
-    (void)arg;
-    thr_register();
-    static char alt[1 << 16];
-    stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt, .ss_flags = 0};
-    sigaltstack(&ss, NULL); /* per thread: the overflowing thread needs it */
-    W r = alang_entry();
-    rt_dec(r);
+/* Waits for the root task to retire, then flushes, checks for leaks and exits. */
+__attribute__((noreturn)) static void run_to_end(void) {
+    pthread_mutex_lock(&done_mx);
+    while (atomic_load(&tasks_alive) > 0) pthread_cond_wait(&done_cv, &done_mx);
+    pthread_mutex_unlock(&done_mx);
+    pthread_mutex_lock(&out_mx);
     out_flush();
+    pthread_mutex_unlock(&out_mx);
     const char *chk = getenv("ALANG_CHECK_LEAKS");
     if (chk && strcmp(chk, "1") == 0) {
         for (int64_t i = 0; i < alang_global_count; i++)
@@ -712,16 +959,8 @@ int main(int argc, char **argv) {
     sa.sa_flags = SA_ONSTACK;
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
-    pthread_attr_t at;
-    pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, (size_t)1 << 30);
-    pthread_t t;
-    if (pthread_create(&t, &at, run_main, NULL) != 0) {
-        fprintf(stderr, "error[internal]: cannot start the main thread\n");
-        return 101;
-    }
-    pthread_join(t, NULL);
-    return 0;
+    start_runtime();
+    run_to_end();
 }
 #endif
 

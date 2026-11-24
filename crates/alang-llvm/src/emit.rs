@@ -437,6 +437,12 @@ impl Emitter {
             "define i64 @alang_entry() {{\n  %r = call tailcc i64 @f{}()\n  ret i64 %r\n}}\n",
             p.entry
         );
+        // The runtime calls closures (spawned thunks, scope bodies, mutex callbacks) through this
+        // C-callable wrapper, since C cannot use tailcc. It consumes `c` and `a`, like CallClosure.
+        m.push_str(
+            "define i64 @alang_apply(i64 %c, i64 %a) {\n  %f = call ptr @rt_closure_fn(i32 -1, i64 %c)\n  \
+             %r = call tailcc i64 %f(i64 %c, i64 %a)\n  ret i64 %r\n}\n\n",
+        );
         m.push_str(DECLS);
         for (_, prim, n) in alang_lower::PRIMS {
             let params: Vec<&str> = std::iter::repeat_n("i64", *n).collect();

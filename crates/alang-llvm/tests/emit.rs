@@ -59,6 +59,7 @@ fn emits_functions_calls_joins_and_tables() {
         "@alang_ctor_names = constant [15 x ptr]",
         "@alang_global_count = constant i64 1",
         "define i64 @alang_entry()",
+        "define i64 @alang_apply(i64 %c, i64 %a)",
         "c\"Cons\\00\"",
     ] {
         assert!(ll.contains(needle), "missing {needle:?} in\n{ll}");

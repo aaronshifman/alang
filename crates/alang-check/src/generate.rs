@@ -356,6 +356,48 @@ mod tests {
         assert!(out.contains("List") && out.contains("Wrap"), "{out:?}");
     }
 
+    /// Whether `v` is a value of `(P a)` where `a` is `Int` nested in `MkPair2` `depth` times.
+    fn is_p(v: &Val, depth: u32) -> bool {
+        fn pairs(v: &Val, depth: u32) -> bool {
+            match v {
+                Val::Int(_) => depth == 0,
+                Val::Ctor { name, args, .. } if name == "MkPair2" && depth > 0 => {
+                    args.len() == 2 && args.iter().all(|a| pairs(a, depth - 1))
+                }
+                _ => false,
+            }
+        }
+        match v {
+            Val::Ctor { name, args, .. } if name == "PL" => {
+                args.len() == 1 && pairs(&args[0], depth)
+            }
+            Val::Ctor { name, args, .. } if name == "PN" => {
+                args.len() == 1 && is_p(&args[0], depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn non_regular_types_generate_well_formed_bounded_values() {
+        // Each `PN` doubles the type of what it holds: (P a), (P (Pair2 a a)), ...
+        let e = env("(data (Pair2 a b) (MkPair2 a b))\n(data (P a) (PL a) (PN (P (Pair2 a a))))");
+        let t = Ty::app("P", vec![Ty::int()]);
+        let g = Gen::new(&e, &AnyData, std::slice::from_ref(&t));
+        assert_eq!(g.minimal(&t).unwrap().source(), "(PL 0)");
+        let mut rng = Rng::new(11);
+        let mut nested = false;
+        for size in 0..=100 {
+            for _ in 0..5 {
+                let v = g.value(&mut rng, &t, size).unwrap();
+                assert!(is_p(&v, 0), "{}", v.source());
+                assert!(count_nodes(&v) <= 1000, "{}", count_nodes(&v));
+                nested |= v.source().starts_with("(PN (PN");
+            }
+        }
+        assert!(nested);
+    }
+
     fn is_int_list(v: &Val) -> bool {
         match v {
             Val::Ctor { name, args, .. } if name == "Nil" => args.is_empty(),

@@ -418,3 +418,40 @@ fn unimplemented_and_mismatched_are_reported_only_where_touched() {
     // todo lists both kinds regardless.
     assert!(c.todo().unwrap().iter().any(|t| t.name == "rev"));
 }
+
+#[test]
+fn a_law_over_a_non_regular_type_is_checked() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut c = cb("(data (Pair2 a b) (MkPair2 a b))\n\
+             (data (P a) (PL a) (PN (P (Pair2 a a))))\n\
+             (law l (fn (x) (the Bool (eq x (the (P Int) x)))))");
+        let r = run(&mut c, Scope::Stale);
+        let _ = tx.send(
+            r.iter()
+                .map(|r| (r.property.clone(), r.status, r.trials))
+                .collect::<Vec<_>>(),
+        );
+    });
+    let r = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("checking did not finish in time");
+    assert_eq!(r, [("l".to_string(), Status::Passed, 100)]);
+}
+
+#[test]
+fn a_failing_law_over_a_non_regular_type_shrinks() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut c = cb("(data (Pair2 a b) (MkPair2 a b))\n\
+             (data (P a) (PL a) (PN (P (Pair2 a a))))\n\
+             (law shallow (fn (x) (match (the (P Int) x) ((PL _) true) ((PN _) false))))");
+        let r = run(&mut c, Scope::Stale);
+        let _ = tx.send((r[0].status, r[0].counterexample.clone()));
+    });
+    let (status, ce) = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("checking did not finish in time");
+    assert_eq!(status, Status::Failed);
+    assert_eq!(ce.unwrap(), ["(PN (PL (MkPair2 0 0)))"]);
+}

@@ -67,9 +67,14 @@ pub fn ctor_fields(env: &Env, ctor: &CtorInfo, args: &[Ty]) -> Option<Vec<Ty>> {
 /// treated as having no finite value.
 const MAX_TYPES: usize = 512;
 
-/// How deeply nested an instantiated type may be. Polymorphic recursion grows types without
-/// bound (and analysing them costs more the deeper they are), so deeper ones are not followed.
+/// How deeply nested, and how large (in nodes), an instantiated type may be. Polymorphic
+/// recursion grows types without bound, either deeper (`(Nest a)` above) or wider:
+/// `(P a) = (PL a) | (PN (P (Pair a a)))` doubles in size per unfolding, so a bound on depth
+/// alone still admits types (and smallest values) exponentially large in it. Instances past
+/// either bound are not followed: they are treated as having no finite value, so no constructor
+/// that needs one is ever generated. Both bounds also cap the cost of analysing one instance.
 const MAX_TYPE_DEPTH: usize = 32;
+const MAX_TYPE_SIZE: usize = 256;
 
 fn type_depth(t: &Ty) -> usize {
     match t {
@@ -79,10 +84,28 @@ fn type_depth(t: &Ty) -> usize {
     }
 }
 
+fn type_size(t: &Ty) -> usize {
+    match t {
+        Ty::Con(_, args) => 1 + args.iter().map(type_size).sum::<usize>(),
+        Ty::Fun(a, r) => 1 + type_size(a) + type_size(r),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => 1,
+    }
+}
+
+/// Whether the analysis follows the instance `t`.
+fn within_bounds(t: &Ty) -> bool {
+    type_depth(t) <= MAX_TYPE_DEPTH && type_size(t) <= MAX_TYPE_SIZE
+}
+
 /// Which values of some types can be generated: the height of the smallest value of every
 /// instantiated data type reachable from the roots, computed once as a least fixed point. A
 /// value's height is 1 more than its tallest field; scalars and arrays (the empty array) have
 /// height 0; functions, `Ref` and `Code` have no height. Type variables count as `Int`.
+///
+/// Only the first `MAX_TYPES` instances reached, each within `MAX_TYPE_DEPTH` and
+/// `MAX_TYPE_SIZE`, are analysed, so the analysis terminates on every input; any other instance
+/// has no height. This one table decides both whether a type can be generated and which constructors
+/// generation picks, so the generator never needs an instance the analysis skipped.
 pub struct Sizes<'e> {
     env: &'e Env,
     /// Each reachable data type, with the constructors that can build it and their field types.
@@ -110,8 +133,7 @@ impl<'e> Sizes<'e> {
             data_parts(&ints(r), &mut work);
         }
         while let Some(t) = work.pop() {
-            if ctors.contains_key(&t) || ctors.len() >= MAX_TYPES || type_depth(&t) > MAX_TYPE_DEPTH
-            {
+            if ctors.contains_key(&t) || ctors.len() >= MAX_TYPES || !within_bounds(&t) {
                 continue;
             }
             let Ty::Con(n, args) = &t else { continue };
@@ -229,7 +251,7 @@ impl<'e> Sizes<'e> {
             return format!("`{n}` has no constructors");
         }
         match self.ctors.get(&ints(t)).map(Vec::as_slice) {
-            None => format!("`{n}` nests too deeply to generate"),
+            None => format!("`{n}` grows too large to generate"),
             Some([]) => format!("no constructor of `{n}` builds this instance of it"),
             // One constructor, held back by a field that is not a data type: say which.
             Some([(_, fs)]) => match fs

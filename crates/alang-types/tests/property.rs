@@ -135,3 +135,41 @@ fn parameters_are_checked_together() {
     let bad = [Ty::int(), Ty::fun(Ty::int(), Ty::int())];
     assert_eq!(generatable(&e, &bad).unwrap_err().0, 1);
 }
+
+/// Runs `f` on another thread, failing if it takes longer than `secs`.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(secs))
+        .expect("did not finish in time")
+}
+
+const NONREGULAR: &str =
+    "(data (Pair2 a b) (MkPair2 a b))\n(data (P a) (PL a) (PN (P (Pair2 a a))))";
+
+#[test]
+fn non_regular_recursion_through_wide_types_terminates() {
+    // Each unfolding doubles the type: (P a), (P (Pair2 a a)), (P (Pair2 (Pair2 a a) ...)), ...
+    let (finite, base, usable, height) = within(10, || {
+        let e = env(NONREGULAR);
+        let t = Ty::app("P", vec![Ty::int()]);
+        let s = Sizes::new(&e, std::slice::from_ref(&t));
+        let usable: Vec<String> = s.usable(&t).iter().map(|(c, _)| c.name.clone()).collect();
+        (
+            s.finite(&t),
+            s.base(&t).map(|(c, _)| c.name.clone()),
+            usable,
+            s.height(&t),
+        )
+    });
+    assert!(finite);
+    assert_eq!(base.as_deref(), Some("PL"));
+    assert_eq!(usable, ["PL", "PN"]);
+    assert_eq!(height, Some(1));
+    within(10, || {
+        let e = env(NONREGULAR);
+        assert_eq!(generatable(&e, &[Ty::app("P", vec![Ty::int()])]), Ok(()));
+    });
+}

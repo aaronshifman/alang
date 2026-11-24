@@ -339,13 +339,20 @@ fn a_law_drifts_too() {
 fn a_row_already_in_todo_has_no_second_drift_entry() {
     let mut c = cb();
     c.lock("id").unwrap();
-    // `ok?` now takes two arguments: `id/ok` no longer type-checks and goes to the stored todo.
-    c.update("ok?", "(def ok? (fn (xs ys) true))").unwrap();
-    let n = c
+    // The row drifts first, then a type-breaking helper sends it to the stored todo; it must not
+    // also get a drift entry.
+    c.update("ok?", "(def ok? (fn (xs) false))").unwrap();
+    c.update("ok?", "(def ok? (fn (xs) 1))").unwrap();
+    let ts: Vec<_> = c
         .todo()
         .unwrap()
-        .iter()
+        .into_iter()
         .filter(|t| t.name == "id/ok")
-        .count();
-    assert_eq!(n, 1);
+        .collect();
+    assert_eq!(ts.len(), 1);
+    assert!(
+        ts[0].reason.starts_with("type.mismatch"),
+        "{}",
+        ts[0].reason
+    );
 }

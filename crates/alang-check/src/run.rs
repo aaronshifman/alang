@@ -40,7 +40,8 @@ pub struct CheckConfig {
     pub time: Duration,
     pub seed: Seed,
     /// Check every input up to a growing size (until the deadline) instead of random trials.
-    /// A property without inputs still runs once.
+    /// A property without inputs still runs once. Deepening gets the first 3/4 of a property's
+    /// time; if not even size 0 finishes by then, the rest goes to random trials.
     pub exhaustive: bool,
     /// Each trial's interpreter limits.
     pub trial: Config,
@@ -178,7 +179,10 @@ fn from_record(p: &PropInfo, r: &CheckRecord) -> CheckResult {
         discarded: r.discarded,
         warnings: Vec::new(),
         drifted: false,
-        evidence: Some(record_evidence(r)),
+        // A failure that never ran (lowering, an ungeneratable input) has no evidence, as when
+        // it was fresh.
+        evidence: (r.status == "passed" || r.counterexample.is_some() || r.trials > 0)
+            .then(|| record_evidence(r)),
     }
 }
 
@@ -391,10 +395,53 @@ fn record_evidence(r: &CheckRecord) -> Evidence {
     Evidence::from_parts(&r.evidence, r.bound, r.complete)
 }
 
-/// Whether a cached pass is as strong as an exhaustive check can make it: an example (one run
-/// is all there is) or a complete enumeration.
-fn settled(r: &CheckRecord) -> bool {
-    r.evidence == "example" || (r.evidence == "exhaustive" && r.complete)
+/// Whether a cached pass with evidence `e` is as strong as an exhaustive check can make it: a
+/// complete enumeration, or an example (one run is all there is). An `example` row is trusted
+/// only if `p` really has no real inputs, so a mislabelled row is re-run.
+fn settled(cb: &Codebase, cx: &EvalContext, p: &PropInfo, e: Evidence) -> Result<bool, Diagnostic> {
+    Ok(match e {
+        Evidence::Exhaustive { complete, .. } => complete,
+        Evidence::Proved => true,
+        Evidence::Example => {
+            param_types(cb, cx, p)?.is_some_and(|tys| tys.iter().all(|t| *t == Ty::unit()))
+        }
+        Evidence::Sampled => false,
+    })
+}
+
+/// Whether `p`, with the cached result `cached`, runs now: when there is no cached result, a
+/// seed is given, or the cached pass is weaker than this check could make it. The parameter
+/// types (for an example's single trial) are only looked up when that might be so.
+fn needs_run(
+    cb: &Codebase,
+    cx: &EvalContext,
+    p: &PropInfo,
+    cfg: &CheckConfig,
+    cached: &Option<CheckRecord>,
+) -> Result<bool, Diagnostic> {
+    let Some(r) = cached else {
+        return Ok(true);
+    };
+    if cfg.seed != Seed::Derived {
+        return Ok(true);
+    }
+    if r.status != "passed" {
+        return Ok(false);
+    }
+    let e = record_evidence(r);
+    if cfg.exhaustive {
+        return Ok(!settled(cb, cx, p, e)?);
+    }
+    Ok(match e {
+        // Random trials cannot add to an exhaustive (or proved) pass.
+        Evidence::Exhaustive { .. } | Evidence::Proved => false,
+        // A pass with fewer trials than a full check runs now is re-run.
+        _ if r.trials < cfg.trials => match param_types(cb, cx, p)? {
+            Some(tys) => r.trials < trials_for(&tys, cfg),
+            None => true,
+        },
+        _ => false,
+    })
 }
 
 /// Whether `r` is a pass weaker than the cached pass `c`, which then stays (and is reported).
@@ -434,71 +481,79 @@ pub fn check(
     let deadline = Instant::now() + cfg.time;
     let selected = select(cb, scope)?;
     let cx = cb.eval_context()?;
-    let mut out = Vec::new();
-    let props = with_implementations(cb, &selected)?;
-    let total = props.len();
-    for (i, (p, imp)) in props.into_iter().enumerate() {
+    /// What is done with one property: a result known without a run, nothing, or a run.
+    enum Plan<'a> {
+        Known(CheckResult),
+        Skip,
+        Run(&'a PropInfo, Option<MemberRef>, Option<CheckRecord>),
+    }
+    let mut plan = Vec::new();
+    for (p, imp) in with_implementations(cb, &selected)? {
         let Some(imp) = imp else {
-            out.push(annotate(
+            plan.push(Plan::Known(annotate(
                 cb,
                 p,
                 result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0),
-            ));
+            )));
             continue;
         };
         let implementation = match runnable(p, &imp) {
             Ok(m) => m,
             Err(r) => {
-                if reports_known(scope, p) {
-                    out.push(annotate(cb, p, r));
-                }
+                plan.push(if reports_known(scope, p) {
+                    Plan::Known(annotate(cb, p, r))
+                } else {
+                    Plan::Skip
+                });
                 continue;
             }
         };
         let cached = cached_run(cb, p, implementation)?;
-        // A pass with fewer trials than a full check runs now is re-run. The parameter types
-        // (for an example's single trial) are only looked up when that might be so.
-        let needed = match &cached {
-            _ if cfg.seed != Seed::Derived => true,
-            None => true,
-            Some(r) if r.status == "passed" && cfg.exhaustive => !settled(r),
-            // Random trials cannot add to an exhaustive pass.
-            Some(r) if r.status == "passed" && r.evidence == "exhaustive" => false,
-            Some(r) if r.status == "passed" && r.trials < cfg.trials => {
-                match param_types(cb, &cx, p)? {
-                    Some(tys) => r.trials < trials_for(&tys, cfg),
-                    None => true,
+        plan.push(if needs_run(cb, &cx, p, cfg, &cached)? {
+            Plan::Run(p, implementation, cached)
+        } else {
+            match &cached {
+                Some(r) if reports_known(scope, p) => {
+                    Plan::Known(annotate(cb, p, from_record(p, r)))
                 }
+                _ => Plan::Skip,
             }
-            Some(_) => false,
+        });
+    }
+    // Under `exhaustive`, deepening runs until its deadline, so the time is shared among the
+    // properties that run.
+    let mut left = plan.iter().filter(|w| matches!(w, Plan::Run(..))).count();
+    let mut out = Vec::new();
+    for work in plan {
+        let (p, implementation, cached) = match work {
+            Plan::Known(r) => {
+                out.push(r);
+                continue;
+            }
+            Plan::Skip => continue,
+            Plan::Run(p, implementation, cached) => (p, implementation, cached),
         };
-        if !needed {
-            if reports_known(scope, p)
-                && let Some(r) = &cached
-            {
-                out.push(annotate(cb, p, from_record(p, r)));
-            }
-            continue;
-        }
-        // Deepening runs until its deadline, so under `exhaustive` each property gets a share.
         let until = if cfg.exhaustive {
-            share(deadline, total - i)
+            share(deadline, left)
         } else {
             deadline
         };
+        left -= 1;
         let r = if Instant::now() >= deadline {
             result(p, Status::Unchecked, None, 0, 0)
         } else {
             run_prop(cb, &cx, p, implementation, cfg, until)?
         };
         // The strongest evidence is what is kept and shown.
-        if let Some(c) = cached.as_ref().filter(|c| weaker(&r, c)) {
-            out.push(annotate(cb, p, from_record(p, c)));
-            continue;
-        }
-        if recordable(&r) {
-            cb.record_check(&to_record(p, implementation, &r))?;
-        }
+        let r = match cached.as_ref().filter(|c| weaker(&r, c)) {
+            Some(c) => from_record(p, c),
+            None => {
+                if recordable(&r) {
+                    cb.record_check(&to_record(p, implementation, &r))?;
+                }
+                r
+            }
+        };
         out.push(annotate(cb, p, r));
     }
     Ok(out)
@@ -637,10 +692,11 @@ fn run_prop(
         .and_then(|d| Harness::from_body(cb, cx, d.body, implementation, &extra, &lower_cfg).ok());
     let mut discarded = 0u32;
     let unchecked = || result(p, Status::Unchecked, None, seed, 0);
-    // A trial cut short by the call's own deadline says nothing about the property.
-    let out_of_time = |t: &Trial| {
-        matches!(t, Trial::Budget(f) if code(f) == "eval.timeout") && Instant::now() >= deadline
+    // A trial cut short by a deadline (`at`) says nothing about the property.
+    let cut = |t: &Trial, at: Instant| {
+        matches!(t, Trial::Budget(f) if code(f) == "eval.timeout") && Instant::now() >= at
     };
+    let out_of_time = |t: &Trial| cut(t, deadline);
     let trials = trials_for(&tys, cfg);
     // A property without real inputs is an example: one run is all there is.
     let example = trials == 1 && tys.iter().all(|t| *t == Ty::unit());
@@ -671,10 +727,14 @@ fn run_prop(
     // Remembered counterexamples ran first, so a known failure is never hidden behind a
     // bounded pass. Enumeration does not depend on the seed: exhaustive results have seed 0.
     if failure.is_none() && cfg.exhaustive && !example {
+        // Deepening gets the first 3/4 of the time, so that if not even size 0 finishes, the
+        // rest is left for random trials.
+        let now = Instant::now();
+        let deepen_until = now + deadline.saturating_duration_since(now) * 3 / 4;
         let en = Enumerator::new(&g);
-        let outcome = deepen(&en, &tys, deadline, &mut |args| {
-            let t = harness.run(args, deadline);
-            (!out_of_time(&t)).then_some(t)
+        let outcome = deepen(&en, &tys, deepen_until, &mut |args| {
+            let t = harness.run(args, deepen_until);
+            (!cut(&t, deepen_until)).then_some(t)
         });
         match outcome {
             Deepened::Passed {
@@ -695,21 +755,13 @@ fn run_prop(
             } => {
                 cb.remember_counterexample(p.member, &args_json(&args))?;
                 let (status, fault) = verdict(trial);
-                return Ok(CheckResult {
-                    property: p.name.clone(),
-                    status,
-                    counterexample: Some(args.iter().map(Val::source).collect()),
-                    fault,
-                    seed: 0,
-                    trials,
-                    discarded: None,
-                    warnings: Vec::new(),
-                    drifted: false,
-                    evidence: Some(Evidence::Exhaustive {
-                        bound,
-                        complete: false,
-                    }),
+                let mut r = result(p, status, fault, 0, trials);
+                r.counterexample = Some(args.iter().map(Val::source).collect());
+                r.evidence = Some(Evidence::Exhaustive {
+                    bound,
+                    complete: false,
                 });
+                return Ok(r);
             }
             Deepened::Ungeneratable(why) => {
                 return Ok(result(

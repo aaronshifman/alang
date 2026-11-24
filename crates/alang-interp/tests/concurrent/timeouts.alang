@@ -1,0 +1,8 @@
+(def slow (fn (ms v) (let ((u (sleep ms))) v)))
+(def main (fn () (let ((a (timeout 50 (fn () (slow 10 "fast"))))
+                       (b (timeout 50 (fn () (slow 100 "slow"))))
+                       (c (race (fn () (slow 30 1)) (fn () (slow 20 2))))
+                       (u (println (show a)))
+                       (v (println (show b)))
+                       (w (println (show c))))
+                   (println (show (>= (now-ms) 80))))))

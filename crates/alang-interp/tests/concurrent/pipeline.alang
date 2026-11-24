@@ -1,0 +1,8 @@
+(def produce (fn (c i n) (if (>= i n) (close c) (let ((u (send c i))) (produce c (+ i 1) n)))))
+(def double (fn (in out) (match (recv in) ((None) (close out)) ((Some x) (let ((u (send out (* 2 x)))) (double in out))))))
+(def total (fn (c acc) (match (recv c) ((None) acc) ((Some x) (total c (+ acc x))))))
+(def main (fn () (let ((a (chan 0)) (b (chan 4))
+                       (t (scope (fn (s) (let ((p (spawn s (fn () (produce a 0 50))))
+                                               (d (spawn s (fn () (double a b)))))
+                                           (total b 0))))))
+                   (println (show t)))))

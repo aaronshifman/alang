@@ -1,0 +1,7 @@
+(data (List a) (Nil) (Cons a (List a)))
+(def range (fn (i n) (if (>= i n) (Nil) (Cons i (range (+ i 1) n)))))
+(def spawn-all (fn (s f xs) (match xs ((Nil) (Nil)) ((Cons x t) (Cons (spawn s (fn () (f x))) (spawn-all s f t))))))
+(def await-all (fn (ts) (match ts ((Nil) (Nil)) ((Cons t r) (Cons (await t) (await-all r))))))
+(def sum (fn (xs) (match xs ((Nil) 0) ((Cons x t) (+ x (sum t))))))
+(def square (fn (x) (* x x)))
+(def main (fn () (let ((total (scope (fn (s) (sum (await-all (spawn-all s square (range 0 100)))))))) (println (show total)))))

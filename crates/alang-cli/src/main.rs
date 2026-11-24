@@ -4,6 +4,7 @@
 //! alang serve  --codebase <file>
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> '<expr>'
+//! alang check  --codebase <file> [name] [--trials n] [--seed s|random]
 //! alang build  --codebase <file> --main <name> -o <out>
 //! alang export --codebase <file> <dir>
 //! alang import --codebase <file> <dir>
@@ -32,13 +33,14 @@ const USAGE: &str = "usage:
   alang serve  --codebase <file>
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> '<expr>'
+  alang check  --codebase <file> [name] [--trials n] [--seed s|random]
   alang build  --codebase <file> --main <name> -o <out>
   alang export --codebase <file> <dir>
   alang import --codebase <file> <dir>
   alang --help
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
-`eval` and `build` need an existing one.
+`eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 if any fails.
 
 `export` writes one canonical source file per name under <dir> (for git); it refuses while
 `todo` has entries. `import` builds a new codebase file from such a directory.";
@@ -55,6 +57,8 @@ struct Args {
     codebase: Option<PathBuf>,
     main: Option<String>,
     out: Option<PathBuf>,
+    trials: Option<u32>,
+    seed: Option<String>,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -86,6 +90,14 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             }
             "--main" if flags => a.main = Some(value(arg)?),
             "-o" if flags => a.out = Some(value(arg)?.into()),
+            "--trials" if flags => {
+                let v = value(arg)?;
+                a.trials = Some(
+                    v.parse()
+                        .map_err(|_| format!("`--trials` needs a number, not `{v}`"))?,
+                );
+            }
+            "--seed" if flags => a.seed = Some(value(arg)?),
             s if flags && s.starts_with("--") => return Err(format!("unknown flag `{s}`")),
             _ => a.positional.push(arg.clone()),
         }
@@ -164,7 +176,16 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
     let r: Reply = w.call_blocking(move |st| {
         let d = st.cb.define(&source)?;
         st.cache.clear();
-        let lines: Vec<String> = d.items.iter().map(item_line).collect();
+        let mut lines: Vec<String> = d.items.iter().map(item_line).collect();
+        // The definitions are committed; a failing check must not turn that into an error.
+        match alang_check::check(
+            &mut st.cb,
+            &alang_check::Scope::Stale,
+            &alang_check::CheckConfig::default(),
+        ) {
+            Ok(rs) => lines.extend(rs.iter().map(check_line)),
+            Err(e) => lines.push(format!("checks: unchecked ({}: {})", e.code, e.message)),
+        }
         Ok(json!(lines))
     });
     let v = r.map_err(|ds| fail(&ds))?;
@@ -204,6 +225,66 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
         v["type"].as_str().unwrap_or_default()
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// One line per check result: `name: status`, then the counterexample or fault.
+fn check_line(r: &alang_check::CheckResult) -> String {
+    let mut s = format!("{}: {}", r.property, r.status.as_str());
+    if r.status == alang_check::Status::Passed {
+        s.push_str(&format!(" ({} trials, seed {})", r.trials, r.seed));
+    }
+    if let Some(ce) = &r.counterexample {
+        s.push_str(&format!(" with {}", ce.join(" ")));
+    }
+    if let Some(f) = &r.fault {
+        s.push_str(&format!(" ({f})"));
+    }
+    s
+}
+
+fn check(
+    codebase: PathBuf,
+    name: Option<String>,
+    trials: Option<u32>,
+    seed: Option<String>,
+) -> Result<ExitCode, ExitCode> {
+    use alang_check::{CheckConfig, Scope, Seed, Status};
+    let mut cfg = CheckConfig {
+        time: std::time::Duration::from_secs(600),
+        ..CheckConfig::default()
+    };
+    if let Some(n) = trials {
+        cfg.trials = n.max(1);
+    }
+    cfg.seed = match seed.as_deref() {
+        None => Seed::Derived,
+        Some("random") => Seed::Random,
+        Some(s) => Seed::Fixed(
+            s.parse()
+                .map_err(|_| usage(&format!("`--seed` needs a number or `random`, not `{s}`")))?,
+        ),
+    };
+    let scope = name.map_or(Scope::All, Scope::Named);
+    let w = open_existing(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let rs = alang_check::check(&mut st.cb, &scope, &cfg).map_err(|d| vec![d])?;
+        let failed = rs.iter().any(|r| {
+            matches!(
+                r.status,
+                Status::Failed | Status::BudgetExceeded | Status::TypeMismatch
+            )
+        });
+        Ok(json!({ "lines": rs.iter().map(check_line).collect::<Vec<_>>(), "failed": failed }))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    for line in v["lines"].as_array().into_iter().flatten() {
+        println!("{}", line.as_str().unwrap_or_default());
+    }
+    Ok(if v["failed"].as_bool().unwrap_or(false) {
+        ExitCode::from(ERROR)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
@@ -312,8 +393,10 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         }
     };
     let only_codebase = |a: &Args| {
-        if a.main.is_some() || a.out.is_some() {
-            Err(usage(&format!("`{cmd}` takes no `--main` or `-o`")))
+        if a.main.is_some() || a.out.is_some() || a.trials.is_some() || a.seed.is_some() {
+            Err(usage(&format!(
+                "`{cmd}` takes no `--main`, `-o`, `--trials` or `--seed`"
+            )))
         } else {
             Ok(())
         }
@@ -343,6 +426,15 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                 return Err(usage("`build` needs `-o <out>`"));
             };
             build(codebase, main, out)
+        }
+        "check" => {
+            if a.positional.len() > 1 {
+                return Err(usage("`check` takes at most one name"));
+            }
+            if a.main.is_some() || a.out.is_some() {
+                return Err(usage("`check` takes no `--main` or `-o`"));
+            }
+            check(codebase, a.positional.first().cloned(), a.trials, a.seed)
         }
         "export" => {
             no_extra(&a, 1)?;

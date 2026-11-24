@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use alang_store::{Kind, Source};
-use alang_syntax::{Diagnostic, TopLevel, parse_program};
+use alang_syntax::{Diagnostic, Form, TopLevel, parse_forms};
 
 /// The marker file that identifies an export directory, and its contents (format version 1).
 pub const MARKER: &str = ".alang-export";
@@ -239,7 +239,7 @@ fn walk(
 
 /// Checks one file's text: exactly one form, of `kind`, named `name`.
 fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec<Diagnostic>> {
-    let forms = parse_program(text).map_err(|ds| {
+    let forms = parse_forms(text).map_err(|ds| {
         ds.into_iter()
             .map(|mut d| {
                 d.message = format!("in `{shown}`: {}", d.message);
@@ -250,8 +250,10 @@ fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec
     let ok = match forms.as_slice() {
         [f] => {
             let k = match f {
-                TopLevel::Data(_) => Kind::Data,
-                TopLevel::Def(_) => Kind::Term,
+                Form::Top(TopLevel::Data(_)) => Kind::Data,
+                Form::Top(TopLevel::Def(_)) => Kind::Term,
+                Form::Spec(_) => Kind::Spec,
+                Form::Law(_) => Kind::Law,
             };
             k == kind && f.name() == name
         }
@@ -292,7 +294,7 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
     }
     let mut out = Vec::new();
     let mut errs = Vec::new();
-    for kind in [Kind::Data, Kind::Term] {
+    for kind in Kind::ALL {
         let root = dir.join(kind_dir(kind));
         if !root.exists() {
             continue;

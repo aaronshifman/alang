@@ -8,6 +8,7 @@ name = "alang"
 path = "src/main.rs"
 
 [dependencies]
+alang-check = { path = "../alang-check" }
 alang-interp = { path = "../alang-interp" }
 alang-llvm = { path = "../alang-llvm" }
 alang-mcp = { path = "../alang-mcp" }

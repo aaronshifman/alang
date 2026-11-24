@@ -362,3 +362,71 @@ fn export_needs_an_existing_codebase() {
     assert!(!Path::new(&db).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const SPEC_PROGRAM: &str = "(data (List a) (Nil) (Cons a (List a)))
+(def append (fn (xs ys) (match xs ((Nil) ys) ((Cons x r) (Cons x (append r ys))))))
+(def rev-ref (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev-ref r) (Cons x (Nil)))))))
+(def rev (fn (xs) xs))
+(spec rev : (forall (a) (-> (List a) (List a))) (prop matches (fn (xs) (eq (rev xs) (rev-ref xs)))))
+(law append-nil (fn (xs) (eq (append xs (Nil)) xs)))";
+
+#[test]
+fn check_reports_and_sets_the_status() {
+    let dir = temp_dir("check");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, SPEC_PROGRAM).unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("rev/matches: failed"), "{}", stdout(&o));
+    let o = alang(&["check", "--codebase", db]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("append-nil: passed"), "{}", stdout(&o));
+    let o = alang(&[
+        "check",
+        "--codebase",
+        db,
+        "append-nil",
+        "--trials",
+        "20",
+        "--seed",
+        "3",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("(20 trials, seed 3)"), "{}", stdout(&o));
+}
+
+#[test]
+fn specs_and_laws_survive_export_and_import() {
+    let dir = temp_dir("spec-export");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, SPEC_PROGRAM).unwrap();
+    let db = dir.join("c.db");
+    alang(&[
+        "define",
+        "--codebase",
+        db.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]);
+    let tree = dir.join("tree");
+    let o = alang(&[
+        "export",
+        "--codebase",
+        db.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(tree.join("specs/rev.al").is_file());
+    assert!(tree.join("laws/append-nil.al").is_file());
+    let db2 = dir.join("c2.db");
+    let o = alang(&[
+        "import",
+        "--codebase",
+        db2.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = alang(&["check", "--codebase", db2.to_str().unwrap(), "rev"]);
+    assert!(stdout(&o).contains("rev/matches: failed"), "{}", stdout(&o));
+}

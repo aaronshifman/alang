@@ -1,6 +1,7 @@
 //! The `alang` command.
 //!
 //! ```text
+//! alang guide
 //! alang serve  --codebase <file>
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> '<expr>'
@@ -46,6 +47,7 @@ use serde_json::json;
 use alang_mcp::tree;
 
 const USAGE: &str = "usage:
+  alang guide
   alang serve  --codebase <file>
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> '<expr>'
@@ -69,6 +71,8 @@ const USAGE: &str = "usage:
   alang lib pack    --codebase <file> <namespace> <out-dir> [--name <n>] [--version <v>]
   alang lib unmount --codebase <file> <mount> --keep
   alang --help
+
+`alang guide` prints the language guide (the MCP server's agent instructions).
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless
@@ -886,6 +890,13 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     };
     if matches!(cmd.as_str(), "-h" | "--help") {
         println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "guide" {
+        if !rest.is_empty() {
+            return Err(usage("`guide` takes no arguments"));
+        }
+        println!("{}", alang_mcp::INSTRUCTIONS);
         return Ok(ExitCode::SUCCESS);
     }
     let a = parse(rest).map_err(|m| usage(&m))?;

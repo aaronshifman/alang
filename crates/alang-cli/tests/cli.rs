@@ -183,6 +183,21 @@ fn help_prints_usage_and_succeeds() {
 }
 
 #[test]
+fn guide_prints_the_agent_instructions() {
+    let o = alang(&["guide"]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert_eq!(stdout(&o), format!("{}\n", alang_mcp::INSTRUCTIONS));
+    assert_eq!(stderr(&o), "");
+    let o = alang(&["guide", "extra"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        alang(&["--help"])
+            .stdout
+            .starts_with(b"usage:\n  alang guide\n")
+    );
+}
+
+#[test]
 fn eval_and_build_need_an_existing_codebase() {
     let dir = temp_dir("no-codebase");
     let db = dir.join("missing.db");

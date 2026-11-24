@@ -1,7 +1,7 @@
 //! Name resolution (namespaces spec §4): rewriting the names a batch mentions to full names, and
 //! back again, printing a full name as the shortest suffix that resolves to it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alang_syntax::{
     AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, TopLevel, last_segment, namespace_of,
@@ -28,13 +28,61 @@ impl NameKind {
     }
 }
 
+/// The names of one kind, with an index from each name's tail (the text after its last `.`) to
+/// the names with that tail. A name ends in `.x` only if its tail is `x`'s tail, so suffix
+/// search only looks at those. The tail is taken on the raw text, not on `segments`, so atomic
+/// names such as `geo.+.` are found exactly as a scan would find them.
+#[derive(Debug, Clone, Default)]
+struct Names {
+    all: BTreeSet<String>,
+    by_tail: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn tail(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+impl Names {
+    fn insert(&mut self, name: String) {
+        self.by_tail
+            .entry(tail(&name).to_string())
+            .or_default()
+            .insert(name.clone());
+        self.all.insert(name);
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.all.contains(name)
+    }
+
+    /// The names ending in `.x`, in order.
+    fn ending_in<'s>(&'s self, x: &str) -> impl Iterator<Item = &'s String> {
+        let suffix = format!(".{x}");
+        self.by_tail
+            .get(tail(x))
+            .into_iter()
+            .flatten()
+            .filter(move |n| n.ends_with(&suffix))
+    }
+}
+
+impl FromIterator<String> for Names {
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
+        let mut out = Names::default();
+        for n in iter {
+            out.insert(n);
+        }
+        out
+    }
+}
+
 /// The names a batch can see: current names (and the batch's own), plus the builtins, built-in
 /// types and prelude types and constructors, which are always visible by their exact name.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Scope {
-    terms: BTreeSet<String>,
-    types: BTreeSet<String>,
-    ctors: BTreeSet<String>,
+    terms: Names,
+    types: Names,
+    ctors: Names,
     fixed_terms: BTreeSet<String>,
     fixed_types: BTreeSet<String>,
     fixed_ctors: BTreeSet<String>,
@@ -85,7 +133,7 @@ impl Scope {
         .insert(name);
     }
 
-    fn names(&self, kind: NameKind) -> &BTreeSet<String> {
+    fn names(&self, kind: NameKind) -> &Names {
         match kind {
             NameKind::Term => &self.terms,
             NameKind::Type => &self.types,
@@ -104,7 +152,13 @@ impl Scope {
     /// Every namespace some name is in, at any depth.
     fn namespaces(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        for n in self.terms.iter().chain(&self.types).chain(&self.ctors) {
+        for n in self
+            .terms
+            .all
+            .iter()
+            .chain(&self.types.all)
+            .chain(&self.ctors.all)
+        {
             let segs = segments(n);
             for i in 1..segs.len() {
                 out.insert(segs[..i].join("."));
@@ -120,10 +174,11 @@ fn transitive(name: &str) -> bool {
     s.len() >= 4 && s[0] == "lib" && s[2] == "lib"
 }
 
-/// The namespace that owns an `internal` name: everything before its first `internal` segment.
+/// The namespace that owns an `internal` name: everything before the first `internal` segment
+/// of its namespace. A last segment `internal` doesn't count: `m.internal` is a public name.
 fn owner(name: &str) -> Option<String> {
     let s = segments(name);
-    let i = s.iter().position(|x| *x == "internal")?;
+    let i = s[..s.len() - 1].iter().position(|x| *x == "internal")?;
     Some(s[..i].join("."))
 }
 
@@ -168,6 +223,14 @@ fn ambiguous(what: &str, x: &str, hits: &[String]) -> Diagnostic {
     .hint("write more of the name, or add `(use NAMESPACE)` for the one you mean")
 }
 
+fn private_err(n: &str) -> Diagnostic {
+    Diagnostic::new(
+        "resolve.private",
+        format!("`{n}` is internal to `{}`", owner(n).unwrap_or_default()),
+    )
+    .hint("only code in that namespace can use it")
+}
+
 fn at_form(d: Diagnostic, root: &str) -> Diagnostic {
     if d.path.is_some() {
         d
@@ -182,19 +245,22 @@ fn ctor_name(c: &CtorDecl) -> &str {
     }
 }
 
-/// A constructor binder in the data type `data` (a full name): a plain name goes into the
-/// type's namespace; a namespaced one must already be in it.
-fn ctor_binder(data: &str, n: &str) -> Result<String, Diagnostic> {
-    let ns = namespace_of(data);
+/// A constructor binder `n` in the data type `data` (both as written in a batch in namespace
+/// `ns`): a plain name goes into the type's namespace; a namespaced one is relative to `ns`, like
+/// any binder, and must land in the type's namespace.
+fn ctor_binder(ns: &str, data: &str, n: &str) -> Result<String, Diagnostic> {
+    let data = qualify(ns, data);
+    let data_ns = namespace_of(&data);
     if segments(n).len() == 1 {
-        return Ok(qualify(ns, n));
+        return Ok(qualify(data_ns, n));
     }
-    if namespace_of(n) == ns {
-        return Ok(n.to_string());
+    let full = qualify(ns, n);
+    if namespace_of(&full) == data_ns {
+        return Ok(full);
     }
     Err(Diagnostic::new(
         "resolve.ctor_namespace",
-        format!("the constructor `{n}` must be in the namespace of its type `{data}`"),
+        format!("the constructor `{full}` must be in the namespace of its type `{data}`"),
     )
     .hint(format!("write it as `{}`", last_segment(n))))
 }
@@ -210,7 +276,7 @@ pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, V
         let r = map_form(&f, &mut |site, n, _| match site {
             Site::DefBinder => checked(n, "definition name").map(|()| qualify(ns, n)),
             Site::DataBinder => checked(n, "type name").map(|()| qualify(ns, n)),
-            Site::CtorBinder(data) => ctor_binder(&qualify(ns, data), n),
+            Site::CtorBinder(data) => ctor_binder(ns, data, n),
             _ => Ok(n.to_string()),
         });
         match r {
@@ -226,18 +292,22 @@ pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, V
 pub(crate) fn binder_names(forms: &[Form]) -> Vec<(NameKind, String)> {
     let mut out = Vec::new();
     for f in forms {
-        match f {
-            Form::Top(TopLevel::Def(d)) => out.push((NameKind::Term, d.name.clone())),
-            Form::Top(TopLevel::Data(d)) => {
-                out.push((NameKind::Type, d.name.clone()));
-                for c in &d.ctors {
-                    out.push((NameKind::Ctor, ctor_name(c).to_string()));
-                }
-            }
-            Form::Spec(_) | Form::Law(_) => {}
-        }
+        form_binders(f, &mut out);
     }
     out
+}
+
+fn form_binders(f: &Form, out: &mut Vec<(NameKind, String)>) {
+    match f {
+        Form::Top(TopLevel::Def(d)) => out.push((NameKind::Term, d.name.clone())),
+        Form::Top(TopLevel::Data(d)) => {
+            out.push((NameKind::Type, d.name.clone()));
+            for c in &d.ctors {
+                out.push((NameKind::Ctor, ctor_name(c).to_string()));
+            }
+        }
+        Form::Spec(_) | Form::Law(_) => {}
+    }
 }
 
 /// The full namespace a `use` path names: itself, or the one namespace ending in it.
@@ -278,6 +348,7 @@ impl<'a> Resolver<'a> {
         let mut uses = Vec::new();
         for u in &d.uses {
             match resolve_namespace(scope, u) {
+                Ok(full) if uses.contains(&full) => {}
                 Ok(full) => uses.push(full),
                 Err(e) => errs.push(e),
             }
@@ -326,11 +397,14 @@ impl<'a> Resolver<'a> {
         if usable(x) || self.scope.fixed(kind).contains(x) {
             return Ok(x.to_string());
         }
+        // A private name written in full is private, whatever else ends in it.
+        if names.contains(x) {
+            return Err(private_err(x));
+        }
         // 6. The one name ending in `.x`, skipping libraries' own dependencies.
-        let suffix = format!(".{x}");
         let hits: Vec<String> = names
-            .iter()
-            .filter(|n| n.ends_with(&suffix) && !transitive(n))
+            .ending_in(x)
+            .filter(|n| !transitive(n))
             .filter(|n| usable(n))
             .cloned()
             .collect();
@@ -341,11 +415,7 @@ impl<'a> Resolver<'a> {
         }
         // 7.
         match private {
-            Some(n) => Err(Diagnostic::new(
-                "resolve.private",
-                format!("`{n}` is internal to `{}`", owner(&n).unwrap_or_default()),
-            )
-            .hint("only code in that namespace can use it")),
+            Some(n) => Err(private_err(&n)),
             None => Ok(x.to_string()),
         }
     }
@@ -382,9 +452,9 @@ impl<'a> Resolver<'a> {
         map_expr(e, &mut |s, n, _| self.site(s, n))
     }
 
-    /// The shortest suffix of `full` that resolves back to it here with `locals` in scope, or
-    /// `full` itself.
-    fn shortest(&self, kind: NameKind, full: &str, locals: &[String]) -> String {
+    /// The shortest suffix of `full` (`full` included) that resolves back to it here with
+    /// `locals` in scope, or `None` when none does.
+    fn shortest(&self, kind: NameKind, full: &str, locals: &[String]) -> Option<String> {
         let segs = segments(full);
         for i in (0..segs.len()).rev() {
             let cand = segs[i..].join(".");
@@ -392,18 +462,32 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             if self.resolve(kind, &cand).ok().as_deref() == Some(full) {
-                return cand;
+                return Some(cand);
             }
         }
-        full.to_string()
+        None
     }
 
-    /// `form` (full names) as written in this resolver's namespace, with short names.
-    fn shorten_form(&self, form: &Form) -> Form {
+    /// `form` (full names) as written in this resolver's namespace, with short names, and
+    /// whether every reference could be written so that it resolves back. A reference that
+    /// can't is left in full.
+    fn shorten_form(&self, form: &Form) -> (Form, bool) {
+        let mut ok = true;
+        let mut short = |kind: NameKind, n: &str, locals: &[String]| -> String {
+            self.shortest(kind, n, locals).unwrap_or_else(|| {
+                ok = false;
+                n.to_string()
+            })
+        };
         let relative = |n: &str| -> String {
             if self.ns.is_empty() {
                 return n.to_string();
             }
+            debug_assert!(
+                n.starts_with(&format!("{}.", self.ns)),
+                "the binder `{n}` is not under `{}`",
+                self.ns
+            );
             match n
                 .strip_prefix(self.ns.as_str())
                 .and_then(|r| r.strip_prefix('.'))
@@ -412,11 +496,11 @@ impl<'a> Resolver<'a> {
                 None => n.to_string(),
             }
         };
-        map_form(form, &mut |site, n, locals| {
+        let form = map_form(form, &mut |site, n, locals| {
             Ok(match site {
-                Site::Term => self.shortest(NameKind::Term, n, locals),
-                Site::Type => self.shortest(NameKind::Type, n, locals),
-                Site::Ctor => self.shortest(NameKind::Ctor, n, locals),
+                Site::Term => short(NameKind::Term, n, locals),
+                Site::Type => short(NameKind::Type, n, locals),
+                Site::Ctor => short(NameKind::Ctor, n, locals),
                 Site::DefBinder | Site::DataBinder => relative(n),
                 Site::CtorBinder(data) if namespace_of(n) == namespace_of(data) => {
                     last_segment(n).to_string()
@@ -424,27 +508,45 @@ impl<'a> Resolver<'a> {
                 Site::CtorBinder(_) | Site::Local => n.to_string(),
             })
         })
-        .expect("shortening never fails")
+        .expect("shortening never fails");
+        (form, ok)
     }
 }
 
 /// How `view` and export show the stored `form` bound to `name`: with a `(namespace …)` header
 /// for a namespaced name, and every reference as the shortest suffix that resolves back to it.
-/// For a spec, `name` is its target.
+/// For a spec, `name` is its target. The form's own binders are added to `scope` here.
+///
+/// When some reference can't be written under the header at all (a root `map` that `app.map`
+/// hides, say), the whole form is printed at the root instead: no header, full binders. A form
+/// that needs both its namespace's `internal` names and such a hidden root name has no spelling;
+/// it is printed at the root, and reading it back fails with `resolve.private`.
 pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
+    let mut scope = scope.clone();
+    let mut own = Vec::new();
+    form_binders(form, &mut own);
+    for (k, n) in own {
+        scope.add(k, n);
+    }
     let ns = namespace_of(name);
-    let d = Directives {
-        namespace: (!ns.is_empty()).then(|| ns.to_string()),
+    if !ns.is_empty() {
+        let d = Directives {
+            namespace: Some(ns.to_string()),
+            uses: Vec::new(),
+        };
+        if let Ok(r) = Resolver::new(&scope, &d) {
+            let (short, ok) = r.shorten_form(form);
+            if ok {
+                return format!("(namespace {ns})\n{}", short.to_sexpr());
+            }
+        }
+    }
+    let root = Resolver {
+        scope: &scope,
+        ns: String::new(),
         uses: Vec::new(),
     };
-    let Ok(r) = Resolver::new(scope, &d) else {
-        return form.to_sexpr().to_string();
-    };
-    let text = r.shorten_form(form).to_sexpr().to_string();
-    match &d.namespace {
-        Some(ns) => format!("(namespace {ns})\n{text}"),
-        None => text,
-    }
+    root.shorten_form(form).0.to_sexpr().to_string()
 }
 
 #[cfg(test)]
@@ -716,5 +818,188 @@ mod tests {
             display_source(&s, "geo.double", &forms[1]),
             "(namespace geo)\n(spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))"
         );
+    }
+
+    /// `form` printed by `display_source`, and whether reading the text back gives `form`.
+    fn round_trip(s: &Scope, name: &str, src: &str) -> (String, Result<bool, String>) {
+        let form = parse_forms(src).unwrap().remove(0);
+        let text = display_source(s, name, &form);
+        let b = parse_batch(&text).unwrap();
+        let ns = b.directives.namespace.clone().unwrap_or_default();
+        let back = match qualify_binders(&ns, b.forms) {
+            Ok(f) => f,
+            Err(e) => return (text, Err(e[0].code.clone())),
+        };
+        let mut s = s.clone();
+        for (k, n) in binder_names(&back) {
+            s.add(k, n);
+        }
+        let back = match Resolver::new(&s, &b.directives).unwrap().resolve_refs(back) {
+            Ok(f) => f,
+            Err(e) => return (text, Err(e[0].code.clone())),
+        };
+        (text, Ok(back[0] == form))
+    }
+
+    #[test]
+    fn a_hidden_root_name_is_printed_at_the_root() {
+        let s = scope(&["map", "app.map"], &[], &[]);
+        let (text, back) = round_trip(&s, "app.main", "(def app.main (fn (x) (map x)))");
+        assert_eq!(text, "(def app.main (fn (x) (map x)))");
+        assert_eq!(back, Ok(true));
+        let s = scope(&[], &["geo.Option"], &[]);
+        let (text, back) = round_trip(&s, "geo.f", "(def geo.f (the (Option Int) 1))");
+        assert_eq!(text, "(def geo.f (the (Option Int) 1))");
+        assert_eq!(back, Ok(true));
+        let s = scope(&["geo.+"], &[], &[]);
+        let (text, back) = round_trip(&s, "geo.f", "(def geo.f (+ 1 2))");
+        assert_eq!(text, "(def geo.f (+ 1 2))");
+        assert_eq!(back, Ok(true));
+        // Other names in the form are still shortened at the root.
+        let s = scope(&["map", "app.map", "app.util.go"], &[], &[]);
+        let (text, back) = round_trip(&s, "app.main", "(def app.main (app.util.go map))");
+        assert_eq!(text, "(def app.main (go map))");
+        assert_eq!(back, Ok(true));
+    }
+
+    #[test]
+    fn display_source_sees_the_forms_own_binders() {
+        let s = scope(&["text.big"], &[], &[]);
+        let (text, back) = round_trip(&s, "geo.big", "(def geo.big (fn (x) (text.big x)))");
+        assert_eq!(text, "(namespace geo)\n(def big (fn (x) (text.big x)))");
+        assert_eq!(back, Ok(true));
+    }
+
+    #[test]
+    fn two_uses_of_one_namespace_are_not_ambiguous() {
+        let s = scope(&["std.list.map"], &[], &[]);
+        assert_eq!(
+            res(&s, &dirs(None, &["list", "std.list"]), "map"),
+            Ok("std.list.map".into())
+        );
+    }
+
+    #[test]
+    fn dotted_constructor_binders_are_relative_to_the_batch_namespace() {
+        let b = parse_batch("(namespace app)\n(data geo.Shape (geo.Circle Float) (Square Float))")
+            .unwrap();
+        assert_eq!(
+            qualify_binders("app", b.forms).unwrap()[0]
+                .to_sexpr()
+                .to_string(),
+            "(data app.geo.Shape (app.geo.Circle Float) (app.geo.Square Float))"
+        );
+        let b = parse_batch("(namespace app)\n(data geo.Shape (other.Circle Float))").unwrap();
+        assert_eq!(
+            qualify_binders("app", b.forms).unwrap_err()[0].code,
+            "resolve.ctor_namespace"
+        );
+    }
+
+    #[test]
+    fn a_private_name_written_in_full_is_private() {
+        let s = scope(&["m.internal.h", "q.m.internal.h"], &[], &[]);
+        assert_eq!(
+            res(&s, &dirs(Some("q.m"), &[]), "m.internal.h"),
+            Err("resolve.private".into())
+        );
+        // Its own namespace's `internal.h` is still found.
+        assert_eq!(
+            res(&s, &dirs(Some("q.m"), &[]), "internal.h"),
+            Ok("q.m.internal.h".into())
+        );
+    }
+
+    #[test]
+    fn only_a_namespace_segment_named_internal_makes_a_name_private() {
+        let s = scope(&["m.internal", "internal"], &[], &[]);
+        assert_eq!(
+            res(&s, &dirs(None, &[]), "m.internal"),
+            Ok("m.internal".into())
+        );
+        assert_eq!(
+            res(&s, &dirs(Some("x"), &[]), "internal"),
+            Ok("internal".into())
+        );
+        assert_eq!(owner("m.internal"), None);
+        assert_eq!(owner("m.internal.h"), Some("m".into()));
+    }
+
+    #[test]
+    fn internal_types_and_constructors_are_private() {
+        let s = scope(&[], &["m.internal.T"], &["m.internal.K"]);
+        let r = Resolver::new(&s, &dirs(None, &[])).unwrap();
+        assert_eq!(
+            r.resolve(NameKind::Ctor, "K").unwrap_err().code,
+            "resolve.private"
+        );
+        assert_eq!(
+            r.resolve(NameKind::Type, "T").unwrap_err().code,
+            "resolve.private"
+        );
+    }
+
+    #[test]
+    fn a_law_in_a_namespace_is_namespaced() {
+        let b =
+            parse_batch("(namespace geo)\n(def f (fn (x) x))\n(law f-id (fn (x) (eq (f x) x)))")
+                .unwrap();
+        let forms = qualify_binders("geo", b.forms).unwrap();
+        let mut s = scope(&[], &[], &[]);
+        for (k, n) in binder_names(&forms) {
+            s.add(k, n);
+        }
+        let forms = Resolver::new(&s, &b.directives)
+            .unwrap()
+            .resolve_refs(forms)
+            .unwrap();
+        assert_eq!(
+            forms[1].to_sexpr().to_string(),
+            "(law geo.f-id (fn (x) (eq (geo.f x) x)))"
+        );
+        assert_eq!(
+            display_source(&s, "geo.f-id", &forms[1]),
+            "(namespace geo)\n(law f-id (fn (x) (eq (f x) x)))"
+        );
+    }
+
+    #[test]
+    fn using_an_internal_namespace_from_outside_finds_only_private_names() {
+        let s = scope(&["m.internal.h"], &[], &[]);
+        assert_eq!(
+            res(&s, &dirs(None, &["m.internal"]), "h"),
+            Err("resolve.private".into())
+        );
+        assert_eq!(
+            res(&s, &dirs(Some("m"), &["m.internal"]), "h"),
+            Ok("m.internal.h".into())
+        );
+    }
+
+    #[test]
+    fn a_use_suffix_skips_libraries_own_dependencies() {
+        let s = scope(&["lib.a.lib.b.deep", "lib.a.top"], &[], &[]);
+        assert_eq!(
+            res(&s, &dirs(None, &["b"]), "deep"),
+            Err("resolve.unknown_namespace".into())
+        );
+        assert_eq!(
+            res(&s, &dirs(None, &["lib.a.lib.b"]), "deep"),
+            Ok("lib.a.lib.b.deep".into())
+        );
+        assert_eq!(res(&s, &dirs(None, &["a"]), "top"), Ok("lib.a.top".into()));
+    }
+
+    #[test]
+    fn the_tail_index_finds_what_a_scan_would() {
+        let names: Names = ["geo.+.", "a.b.go", "go", "x.go", "x.ago"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let found = |x: &str| names.ending_in(x).cloned().collect::<Vec<_>>();
+        assert_eq!(found("+."), ["geo.+."]);
+        assert_eq!(found("b.go"), ["a.b.go"]);
+        assert_eq!(found("go"), ["a.b.go", "x.go"]);
+        assert!(found("o").is_empty());
     }
 }

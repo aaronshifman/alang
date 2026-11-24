@@ -21,12 +21,18 @@ fn cb(extra: &str) -> Codebase {
     c
 }
 
-/// The default config with a generous deadline, so that a slow machine never turns a verdict
-/// into `Unchecked`. Tests of the deadline set `time` themselves.
+/// The default config with generous deadlines, so that a slow machine never turns a verdict
+/// into `Unchecked`, or a step-budget fault into `eval.timeout`. Tests of the deadline set
+/// `time` themselves.
 fn generous() -> CheckConfig {
+    let d = CheckConfig::default();
     CheckConfig {
         time: Duration::from_secs(60),
-        ..CheckConfig::default()
+        trial: Config {
+            timeout: Duration::from_secs(30),
+            ..d.trial
+        },
+        ..d
     }
 }
 

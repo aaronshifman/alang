@@ -59,9 +59,14 @@ pub struct Run {
 /// Runs `bin` with `ALANG_THREADS=threads` and the leak check, from `cwd`, killing it (and
 /// failing) after `limit`.
 pub fn run_with_timeout(bin: &Path, threads: usize, cwd: &Path, limit: Duration) -> Run {
+    run_with_env(bin, &threads.to_string(), cwd, limit)
+}
+
+/// Like `run_with_timeout`, with `ALANG_THREADS` set to the raw string `threads`.
+pub fn run_with_env(bin: &Path, threads: &str, cwd: &Path, limit: Duration) -> Run {
     let mut child = Command::new(bin)
         .current_dir(cwd)
-        .env("ALANG_THREADS", threads.to_string())
+        .env("ALANG_THREADS", threads)
         .env("ALANG_CHECK_LEAKS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -87,6 +92,7 @@ pub fn run_with_timeout(bin: &Path, threads: usize, cwd: &Path, limit: Duration)
         }
         if start.elapsed() > limit {
             let _ = child.kill();
+            let _ = child.wait();
             panic!(
                 "{} hung for {limit:?} with ALANG_THREADS={threads}",
                 bin.display()

@@ -32,11 +32,12 @@ fn bad_thread_counts_fall_back() {
     }
     let b = build_main(&codebase("(def main (fn () (println \"hi\")))"));
     for bad in ["0", "-3", "lots", "100000"] {
-        let o = std::process::Command::new(&b.path)
-            .env("ALANG_THREADS", bad)
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&o.stdout), "hi\n", "{bad}");
+        let r = run_with_env(&b.path, bad, &here(), LIMIT);
+        assert_eq!(
+            (r.stdout.as_str(), r.stderr.as_str(), r.code),
+            ("hi\n", "", 0),
+            "{bad}"
+        );
     }
 }
 

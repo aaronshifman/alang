@@ -822,6 +822,7 @@ static Task *next_task(Worker *w) {
 static void retire(Task *t) {
     stack_put(t->stack);
     t->stack = NULL;
+    /* The decrement and broadcast must stay the last action: main may exit right after. */
     pthread_mutex_lock(&done_mx);
     atomic_fetch_sub(&tasks_alive, 1);
     pthread_cond_broadcast(&done_cv);
@@ -851,7 +852,10 @@ static void alt_stack(void) {
     void *p = malloc(n);
     if (!p) OOM(-1);
     stack_t ss = {.ss_sp = p, .ss_size = n, .ss_flags = 0};
-    sigaltstack(&ss, NULL);
+    if (sigaltstack(&ss, NULL) != 0) {
+        fprintf(stderr, "error[internal]: cannot install a signal stack\n");
+        _exit(101);
+    }
 }
 
 /* The worker loop runs on the worker's thread stack, never alang code; it is the only place
@@ -874,7 +878,7 @@ static void *worker_main(void *arg) {
         case AFTER_UNLOCK: unlock(w->after_lock); break;
         case AFTER_YIELD: inject(t); break;
         case AFTER_RETIRE: retire(t); break;
-        default: break;
+        default: abort(); /* every switch-out sets w->after */
         }
         w->after = AFTER_NONE;
     }

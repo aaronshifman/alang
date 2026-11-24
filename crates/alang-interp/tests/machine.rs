@@ -381,3 +381,26 @@ fn read_file_permission_denied() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn write_and_append_files() {
+    let dir = std::env::temp_dir().join(format!("alang-wf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("out.txt");
+    let p = f.to_str().unwrap();
+    assert_eq!(val("", &format!("(write-file {p:?} \"ab\")")), "(Ok unit)");
+    assert_eq!(val("", &format!("(append-file {p:?} \"cd\")")), "(Ok unit)");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "abcd");
+    assert_eq!(val("", &format!("(write-file {p:?} \"x\")")), "(Ok unit)");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "x");
+    assert_eq!(
+        val("", "(write-file \"/nonexistent/dir/x\" \"\")"),
+        "(Err (NotFound))"
+    );
+    let d = dir.to_str().unwrap();
+    assert_eq!(
+        val("", &format!("(write-file {d:?} \"\")")),
+        "(Err (IsDirectory))"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

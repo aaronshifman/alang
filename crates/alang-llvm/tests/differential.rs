@@ -288,3 +288,24 @@ fn read_file_matches_the_interpreter() {
     assert_eq!(out, want);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn write_file_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let d = io_dir("wf");
+    let f = d.join("out.txt").to_str().unwrap().to_string();
+    let src = format!(
+        "(def main (fn () (let ((a (println (show (write-file {f:?} \"ab\")))) \
+         (b (println (show (append-file {f:?} \"cd\")))) (c (println (show (read-file {f:?})))) \
+         (e (println (show (write-file {:?} \"\"))))) unit)))",
+        d.to_str().unwrap()
+    );
+    let out = same_output(&src);
+    assert_eq!(
+        out,
+        "(Ok unit)\n(Ok unit)\n(Ok \"abcd\")\n(Err (IsDirectory))\n"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -5,6 +5,7 @@
 #define _GNU_SOURCE /* POSIX declarations under -std=c11 on glibc; ignored elsewhere */
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -613,6 +614,25 @@ W rt_p_read_file(int32_t fid, W p) {
     free(buf);
     return r;
 }
+static W write_file(int32_t fid, W p, W s, int append) {
+    Str *path = want_str(fid, p), *x = want_str(fid, s);
+    if (has_nul(path)) return io_other(fid, NUL_PATH);
+    int fd = open(path->b, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC), 0666);
+    if (fd < 0) return io_err(fid, errno);
+    const char *b = x->b;
+    size_t n = (size_t)x->len;
+    while (n > 0) {
+        ssize_t r = write(fd, b, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) { int e = errno; close(fd); return io_err(fid, e); }
+        b += r;
+        n -= (size_t)r;
+    }
+    if (close(fd) != 0) return io_err(fid, errno);
+    return mk_ctor1(fid, P_OK, UNIT);
+}
+W rt_p_write_file(int32_t fid, W p, W s) { return write_file(fid, p, s, 0); }
+W rt_p_append_file(int32_t fid, W p, W s) { return write_file(fid, p, s, 1); }
 W rt_p_args(int32_t fid, W u) {
     (void)u;
     int64_t n = g_argc > 1 ? g_argc - 1 : 0;

@@ -1,6 +1,8 @@
 //! The operating-system side of the IO primitives: the same in every `Io`, and mirrored by
 //! runtime.c. Errors map to the prelude's `IoError` the same way in both backends.
 
+use std::io::Write;
+
 /// The prelude's `IoError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoErr {
@@ -31,4 +33,16 @@ fn utf8(bytes: Vec<u8>) -> Result<String, IoErr> {
 
 pub fn read_file(path: &str) -> Result<String, IoErr> {
     utf8(std::fs::read(path)?)
+}
+
+/// Creates or truncates `path` (or appends to it) and writes `s`.
+pub fn write_file(path: &str, s: &str, append: bool) -> Result<(), IoErr> {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .append(append)
+        .truncate(!append)
+        .open(path)?;
+    f.write_all(s.as_bytes())?;
+    Ok(())
 }

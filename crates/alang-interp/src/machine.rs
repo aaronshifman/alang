@@ -953,6 +953,12 @@ impl<'p> Machine<'p, '_, '_> {
                 let r = os::read_file(&path).map(|s| self.string(s));
                 self.io_result(r)
             }
+            WriteFile | AppendFile => {
+                let path = self.str(a[0])?.to_string();
+                let s = self.str(a[1])?.to_string();
+                let r = os::write_file(&path, &s, p == AppendFile).map(|()| Word::UNIT);
+                self.io_result(r)
+            }
             Args => {
                 let ws: Vec<Word> = self
                     .io

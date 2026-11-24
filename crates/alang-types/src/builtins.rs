@@ -62,6 +62,8 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("print", "(-> String Unit)"),
     ("println", "(-> String Unit)"),
     ("read-file", "(-> String (Result String IoError))"),
+    ("write-file", "(-> String String (Result Unit IoError))"),
+    ("append-file", "(-> String String (Result Unit IoError))"),
     ("args", "(-> Unit (Array String))"),
     ("exit", "(forall (a) (-> Int a))"),
     ("panic", "(forall (a) (-> String a))"),

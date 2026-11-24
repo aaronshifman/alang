@@ -114,6 +114,8 @@ pub enum Prim {
     Print,
     Println,
     ReadFile,
+    WriteFile,
+    AppendFile,
     Args,
     Exit,
     Panic,

@@ -465,3 +465,14 @@ fn sleeping_past_the_deadline_times_out() {
     assert_eq!(r.unwrap_err().code, "eval.timeout");
     assert!(t.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn environment_primitives() {
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(val("", "(env-var \"HOME\")"), format!("(Some {home:?})"));
+    assert_eq!(val("", "(env-var \"ALANG_SURELY_UNSET_VAR\")"), "(None)");
+    assert_eq!(val("", "(env-var \"\")"), "(None)");
+    assert_eq!(val("", "(env-var \"A=B\")"), "(None)");
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(val("", "(cwd)"), format!("{:?}", cwd.to_str().unwrap()));
+}

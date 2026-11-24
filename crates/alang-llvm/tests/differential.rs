@@ -567,3 +567,18 @@ fn time_matches_the_interpreter() {
     );
     assert_eq!(out, "(Pair true true)\n");
 }
+
+#[test]
+fn environment_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(
+        "(def main (fn () (let ((a (println (show (env-var \"HOME\")))) \
+         (b (println (show (env-var \"ALANG_SURELY_UNSET_VAR\"))))) unit)))",
+    );
+    assert_eq!(
+        out,
+        format!("(Some {:?})\n(None)\n", std::env::var("HOME").unwrap())
+    );
+}

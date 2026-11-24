@@ -1087,6 +1087,17 @@ impl<'p> Machine<'p, '_, '_> {
                     .collect();
                 self.heap.alloc(Obj::Array(ws))
             }
+            EnvVar => {
+                let v = os::env_var(self.str(a[0])?);
+                let w = v.map(|s| self.string(s));
+                self.option(w)
+            }
+            Cwd => {
+                let d = os::cwd().map_err(|m| {
+                    Fault::new("eval.io", format!("cannot read the working directory: {m}"))
+                })?;
+                self.string(d)
+            }
             Sleep => {
                 let ms = self.int(a[0])?;
                 if ms > 0 {

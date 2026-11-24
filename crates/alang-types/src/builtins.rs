@@ -70,6 +70,8 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("list-dir", "(-> String (Result (Array String) IoError))"),
     ("file-info", "(-> String (Result FileInfo IoError))"),
     ("args", "(-> Unit (Array String))"),
+    ("env-var", "(-> String (Option String))"),
+    ("cwd", "(-> Unit String)"),
     ("sleep", "(-> Int Unit)"),
     ("now-ms", "(-> Unit Int)"),
     ("wall-ms", "(-> Unit Int)"),

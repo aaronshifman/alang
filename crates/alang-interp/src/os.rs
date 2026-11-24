@@ -88,3 +88,18 @@ pub fn wall_ms() -> i64 {
         Err(e) => -(e.duration().as_millis() as i64),
     }
 }
+
+/// `None` when unset, not UTF-8, or not a valid name (empty, or containing `=` or NUL).
+pub fn env_var(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains(['=', '\0']) {
+        return None;
+    }
+    std::env::var(name).ok()
+}
+
+pub fn cwd() -> Result<String, String> {
+    let d = std::env::current_dir().map_err(|e| e.to_string())?;
+    d.into_os_string()
+        .into_string()
+        .map_err(|_| "the working directory is not valid UTF-8".to_string())
+}

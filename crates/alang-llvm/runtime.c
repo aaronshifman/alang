@@ -752,6 +752,28 @@ W rt_p_file_info(int32_t fid, W p) {
     rt_init_field(info, 2, mk_int(mt));
     return mk_ctor1(fid, P_OK, info);
 }
+W rt_p_env_var(int32_t fid, W n) {
+    Str *name = want_str(fid, n);
+    if (name->len == 0 || has_nul(name) || memchr(name->b, '=', (size_t)name->len)) return mk_ctor0(P_NONE);
+    const char *v = getenv(name->b);
+    if (!v || !valid_utf8((const unsigned char *)v, strlen(v))) return mk_ctor0(P_NONE);
+    return mk_ctor1(fid, P_SOME, mk_str(fid, v, (int64_t)strlen(v)));
+}
+W rt_p_cwd(int32_t fid, W u) {
+    (void)u;
+    char *d = getcwd(NULL, 0);
+    if (!d) {
+        int e = errno;
+        rt_fault(fid, "eval.io", "cannot read the working directory: %s (os error %d)", strerror(e), e);
+    }
+    if (!valid_utf8((const unsigned char *)d, strlen(d))) {
+        free(d);
+        rt_fault(fid, "eval.io", "cannot read the working directory: the working directory is not valid UTF-8");
+    }
+    W s = mk_str(fid, d, (int64_t)strlen(d));
+    free(d);
+    return s;
+}
 W rt_p_sleep(int32_t fid, W ms) {
     int64_t n = want_int(fid, ms);
     out_flush();

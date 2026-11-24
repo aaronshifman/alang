@@ -179,3 +179,44 @@ fn splicing_a_namespaced_constructor_into_an_old_type_uses_the_old_name() {
     // `old` keeps the old type, so it is spliced against that version's constructor.
     assert_eq!(run(&c, "old").unwrap(), "(Circle 1.0)");
 }
+
+#[test]
+fn an_expanded_splice_definition_points_every_origin_at_its_splice() {
+    let c = cb("(def two (quote 2))\n(def four (splice (quote (+ (splice two) (splice two)))))");
+    let cx = c.eval_context().unwrap();
+    let checked =
+        alang_types::check_expr(cx.env(), &alang_syntax::parse_expr("(+ four 1)").unwrap())
+            .unwrap();
+    let entry = cx.convert(&checked).unwrap();
+    let config = Config::default();
+    let mut budget = Budget::new(&config);
+    let prog = prepare(
+        &c,
+        &cx,
+        &entry,
+        Phase::Eval,
+        &config,
+        &mut budget,
+        &mut CapturedIo::default(),
+        &mut Expansions::default(),
+    )
+    .unwrap_or_else(|d| panic!("{d:#?}"));
+    let key = cx.resolver().term("four").unwrap();
+    let funs: Vec<_> = prog.funs.iter().filter(|f| f.origin == Some(key)).collect();
+    assert_eq!(funs.len(), 1, "four is one CAF initializer");
+    let f = funs[0];
+    for b in &f.blocks {
+        assert!(
+            b.origins
+                .iter()
+                .all(|o| *o == 0 || *o == alang_lower::NO_NODE),
+            "{:?}",
+            b.origins
+        );
+    }
+    let marks: Vec<_> = f.blocks.iter().flat_map(|b| &b.marks).collect();
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(marks[0].body && marks[0].node == 0);
+    // The expanded body is a real application, so it emitted code with origins.
+    assert!(f.blocks.iter().flat_map(|b| &b.origins).any(|o| *o == 0));
+}

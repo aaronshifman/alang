@@ -403,6 +403,13 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
 
 pub fn check(st: &mut State, p: CheckParams) -> Reply {
     if p.adequacy == Some(true) {
+        // Adequacy runs its own sampled checks of each mutant; enumeration does not apply.
+        if p.exhaustive == Some(true) {
+            return Err(one(Diagnostic::new(
+                "mcp.bad_params",
+                "`exhaustive` does not apply to `adequacy`",
+            )));
+        }
         return check_adequacy(st, &p);
     }
     if p.target.is_some() {

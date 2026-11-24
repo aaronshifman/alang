@@ -786,6 +786,51 @@ mod tests {
     }
 
     #[test]
+    fn a_non_regular_type_terminates_and_stays_consistent() {
+        // Each `PN` nests a larger instance: (P a) holds (P (Pair2 a a)), then
+        // (P (Pair2 (Pair2 a a) (Pair2 a a))), and so on.
+        let e = env("(data (Pair2 a b) (MkPair2 a b))\n(data (P a) (PL a) (PN (P (Pair2 a a))))");
+        let t = Ty::app("P", vec![Ty::bool()]);
+        let started = std::time::Instant::now();
+        let g = Gen::new(&e, &AnyData, std::slice::from_ref(&t));
+        let en = Enumerator::new(&g);
+        let last = en.last_size(&t);
+        let mut prev: Vec<String> = Vec::new();
+        for n in 0..=5 {
+            match en.scope(&t, n) {
+                Ok(vals) => {
+                    for v in &vals {
+                        assert!(size(v) <= n, "{}", v.source());
+                    }
+                    let cur: Vec<String> = vals.iter().map(|v| format!("{v:?}")).collect();
+                    assert_eq!(
+                        cur[..prev.len()],
+                        prev[..],
+                        "scope {n} must extend the last"
+                    );
+                    prev = cur;
+                }
+                // A layer too big to build is a bound, not an error.
+                Err(stop) => {
+                    assert_eq!(stop, Stop::TooBig);
+                    break;
+                }
+            }
+        }
+        assert!(prev.iter().any(|v| v.contains("PL")), "{prev:?}");
+        // `Sizes` bounds instance size, so the type graph is finite and the scope closes in
+        // principle (at 15), but its layers grow doubly exponentially (2, 4, 16, 256, …).
+        assert_eq!(last, Some(15));
+        assert_eq!(
+            (0..=7)
+                .map(|k| en.layer(&t, k).unwrap().len())
+                .collect::<Vec<_>>(),
+            [0, 2, 0, 4, 0, 16, 0, 256]
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
     fn the_node_limit_stops_a_layer() {
         let e = env(DATA);
         let t = list(Ty::bool());

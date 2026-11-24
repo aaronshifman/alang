@@ -987,6 +987,14 @@ fn exhaustive_checks_and_evidence() {
     assert_eq!(check_of("neg/flips"), "passed (sampled, 100 trials)");
     let v = f.ok("view", json!({"name": "and-commutes"}));
     assert_eq!(v["checks"][0]["evidence"], "exhaustive");
+    // Adequacy runs its own sampled checks; `exhaustive` does not apply to it.
+    assert_eq!(
+        f.err(
+            "check",
+            json!({"name": "small", "adequacy": true, "exhaustive": true})
+        ),
+        "mcp.bad_params"
+    );
     // Ordinary names have no `check`.
     f.ok("define", json!({"source": "(def id (fn (x) x))"}));
     let items = f.ok("ls", json!({"prefix": "id"}))["items"].clone();

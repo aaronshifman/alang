@@ -743,8 +743,15 @@ fn run_prop(
         let now = Instant::now();
         let deepen_until = now + deadline.saturating_duration_since(now) * 3 / 4;
         let en = Enumerator::new(&g);
+        // Discards are counted over the enumerated inputs, as over random ones.
         let outcome = deepen(&en, &tys, deepen_until, &mut |args| {
             let t = harness.run(args, deepen_until);
+            if t == Trial::Pass
+                && let Some(pre) = &pre
+                && pre.run(args, deepen_until) == Trial::Fail(None)
+            {
+                discarded += 1;
+            }
             (!cut(&t, deepen_until)).then_some(t)
         });
         match outcome {
@@ -754,6 +761,7 @@ fn run_prop(
                 trials,
             } => {
                 let mut r = result(p, Status::Passed, None, 0, trials);
+                r.discarded = pre.as_ref().map(|_| discarded);
                 r.evidence = Some(Evidence::Exhaustive { bound, complete });
                 return Ok(r);
             }
@@ -768,6 +776,7 @@ fn run_prop(
                 let (status, fault) = verdict(trial);
                 let mut r = result(p, status, fault, 0, trials);
                 r.counterexample = Some(args.iter().map(Val::source).collect());
+                r.discarded = pre.as_ref().map(|_| discarded);
                 r.evidence = Some(Evidence::Exhaustive {
                     bound,
                     complete: false,
@@ -783,8 +792,9 @@ fn run_prop(
                     0,
                 ));
             }
-            // Not even size 0 finished: check by sampling, as without `exhaustive`.
-            Deepened::NoBound => {}
+            // Not even size 0 finished: check by sampling, as without `exhaustive`, counting
+            // discards afresh.
+            Deepened::NoBound => discarded = 0,
         }
     }
     let mut rng = Rng::new(seed);

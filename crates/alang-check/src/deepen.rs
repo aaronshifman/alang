@@ -255,6 +255,24 @@ mod tests {
     }
 
     #[test]
+    fn a_non_regular_type_stops_at_the_node_limit_unfinished() {
+        // The scope closes only at size 15, far past what the node limit can build, so the
+        // deepening ends bounded and never claims `complete`.
+        let e = env("(data (Pair2 a b) (MkPair2 a b))\n(data (P a) (PL a) (PN (P (Pair2 a a))))");
+        let tys = [Ty::app("P", vec![Ty::bool()])];
+        let g = Gen::new(&e, &AnyData, &tys);
+        let en = Enumerator::new(&g);
+        match deepen(&en, &tys, later(), &mut |_| Some(Trial::Pass)) {
+            Deepened::Passed {
+                bound,
+                complete: false,
+                ..
+            } => assert!((7..15).contains(&bound), "{bound}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn ungeneratable_inputs_are_reported() {
         let r = run_on(&[Ty::fun(Ty::int(), Ty::int())], &mut |_| Some(Trial::Pass));
         assert!(matches!(r, Deepened::Ungeneratable(_)), "{r:?}");

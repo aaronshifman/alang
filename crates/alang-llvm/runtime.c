@@ -597,6 +597,73 @@ static void stack_put(Stack *s) {
     free(s);
 }
 
+/* ---- work-stealing deque --------------------------------------------------------------- */
+typedef struct DqArr { int64_t size; struct DqArr *old; _Atomic(void *) buf[]; } DqArr;
+typedef struct { _Atomic int64_t top, bottom; _Atomic(DqArr *) arr; } Deque;
+#define DQ_ABORT ((void *)1)
+
+static DqArr *dq_arr(int64_t size, DqArr *old) {
+    DqArr *a = malloc(sizeof *a + (size_t)size * sizeof(void *));
+    if (!a) OOM(-1);
+    a->size = size;
+    a->old = old; /* kept until exit: a thief may still read it (A10) */
+    return a;
+}
+static void dq_init(Deque *q, int64_t size) {
+    atomic_init(&q->top, 0);
+    atomic_init(&q->bottom, 0);
+    atomic_init(&q->arr, dq_arr(size, NULL));
+}
+/* Owner only. */
+static void dq_push(Deque *q, void *x) {
+    int64_t b = atomic_load_explicit(&q->bottom, memory_order_relaxed);
+    int64_t t = atomic_load_explicit(&q->top, memory_order_acquire);
+    DqArr *a = atomic_load_explicit(&q->arr, memory_order_relaxed);
+    if (b - t > a->size - 1) {
+        DqArr *n = dq_arr(a->size * 2, a);
+        for (int64_t i = t; i < b; i++)
+            atomic_store_explicit(&n->buf[i % n->size], atomic_load_explicit(&a->buf[i % a->size], memory_order_relaxed), memory_order_relaxed);
+        atomic_store_explicit(&q->arr, n, memory_order_release);
+        a = n;
+    }
+    atomic_store_explicit(&a->buf[b % a->size], x, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&q->bottom, b + 1, memory_order_relaxed);
+}
+/* Owner only: the newest item, or NULL. */
+static void *dq_take(Deque *q) {
+    int64_t b = atomic_load_explicit(&q->bottom, memory_order_relaxed) - 1;
+    DqArr *a = atomic_load_explicit(&q->arr, memory_order_relaxed);
+    atomic_store_explicit(&q->bottom, b, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    int64_t t = atomic_load_explicit(&q->top, memory_order_relaxed);
+    void *x = NULL;
+    if (t <= b) {
+        x = atomic_load_explicit(&a->buf[b % a->size], memory_order_relaxed);
+        if (t == b) {
+            if (!atomic_compare_exchange_strong_explicit(&q->top, &t, t + 1, memory_order_seq_cst, memory_order_relaxed)) x = NULL;
+            atomic_store_explicit(&q->bottom, b + 1, memory_order_relaxed);
+        }
+    } else {
+        atomic_store_explicit(&q->bottom, b + 1, memory_order_relaxed);
+    }
+    return x;
+}
+/* Any thread: the oldest item, NULL when empty, or DQ_ABORT when it lost a race (retry). */
+static void *dq_steal(Deque *q) {
+    int64_t t = atomic_load_explicit(&q->top, memory_order_acquire);
+    atomic_thread_fence(memory_order_seq_cst);
+    int64_t b = atomic_load_explicit(&q->bottom, memory_order_acquire);
+    if (t >= b) return NULL;
+    DqArr *a = atomic_load_explicit(&q->arr, memory_order_acquire);
+    void *x = atomic_load_explicit(&a->buf[t % a->size], memory_order_relaxed);
+    if (!atomic_compare_exchange_strong_explicit(&q->top, &t, t + 1, memory_order_seq_cst, memory_order_relaxed)) return DQ_ABORT;
+    return x;
+}
+static int dq_empty(Deque *q) {
+    return atomic_load(&q->bottom) <= atomic_load(&q->top);
+}
+
 /* ---- process -------------------------------------------------------------------------- */
 static int g_argc;
 static struct timespec t0;

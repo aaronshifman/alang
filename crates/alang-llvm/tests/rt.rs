@@ -65,3 +65,8 @@ fn fibers_switch_and_keep_registers() {
         rt_test("fiber", &["-arch", "x86_64"], &["arch", "-x86_64"]);
     }
 }
+
+#[test]
+fn the_deque_loses_nothing_under_stealing() {
+    rt_test("deque", &[], &[]);
+}

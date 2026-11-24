@@ -307,3 +307,17 @@ fn instructions_name_every_builtin_and_prelude_type() {
         );
     }
 }
+
+#[test]
+fn the_instructions_explain_the_evidence_levels() {
+    for s in [
+        "example",
+        "sampled",
+        "exhaustive",
+        "`exhaustive: true`",
+        "`bound`",
+        "`complete`",
+    ] {
+        assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+}

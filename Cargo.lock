@@ -15,6 +15,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "alang-check"
+version = "0.1.0"
+dependencies = [
+ "alang-interp",
+ "alang-lower",
+ "alang-store",
+ "alang-syntax",
+ "alang-types",
+ "serde_json",
+]
+
+[[package]]
 name = "alang-cli"
 version = "0.1.0"
 dependencies = [

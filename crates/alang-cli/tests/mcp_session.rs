@@ -282,3 +282,110 @@ fn an_agent_session_over_stdio() {
     assert_eq!(logged, s.calls);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_spec_first_session() {
+    let dir = std::env::temp_dir().join(format!("alang-mcp-spec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::start(&dir.join("app.alang"));
+    s.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-spec-test", "version": "0" }
+        }),
+    );
+    s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    s.ok(
+        "define",
+        json!({ "source": "(data (List a) (Nil) (Cons a (List a)))
+(def append (fn (xs ys) (match xs ((Nil) ys) ((Cons x r) (Cons x (append r ys))))))
+(def rev-ref (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev-ref r) (Cons x (Nil)))))))" }),
+    );
+
+    // 1. The spec comes first: unimplemented.
+    let v = s.ok(
+        "define",
+        json!({ "source": "(spec rev : (forall (a) (-> (List a) (List a))) (prop matches (fn (xs) (eq (rev xs) (rev-ref xs)))))" }),
+    );
+    assert_eq!(v["checks"][0]["status"], "unimplemented", "{v}");
+
+    // 2. A wrong implementation fails with a small counterexample, and goes to todo.
+    let v = s.ok("define", json!({ "source": "(def rev (fn (xs) xs))" }));
+    assert_eq!(v["checks"][0]["status"], "failed", "{v}");
+    let ce = v["checks"][0]["counterexample"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(ce.matches("Cons").count(), 2, "{ce}");
+    assert!(
+        s.ok("todo", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "rev")
+    );
+
+    // 3. Fixed: passes, todo is empty.
+    let v = s.ok(
+        "update",
+        json!({ "name": "rev", "source": "(def rev (fn (xs) (rev-ref xs)))" }),
+    );
+    assert_eq!(v["checks"][0]["status"], "passed", "{v}");
+    assert_eq!(s.ok("todo", json!({}))["items"], json!([]));
+
+    // 4. A law over several definitions passes; breaking a helper (same type) fails it.
+    let v = s.ok(
+        "define",
+        json!({ "source": "(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))
+(law append-length (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys)))))" }),
+    );
+    let law = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["property"] == "append-length")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(law["status"], "passed", "{v}");
+    let v = s.ok(
+        "update",
+        json!({ "name": "append", "source":
+        "(def append (fn (xs ys) (match xs ((Nil) ys) ((Cons x r) (Cons x (append r (Nil)))))))" }),
+    );
+    let failed: Vec<&str> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["status"] == "failed")
+        .map(|c| c["property"].as_str().unwrap())
+        .collect();
+    assert!(failed.contains(&"append-length"), "{v}");
+    let summary = s.ok("check", json!({}))["summary"].clone();
+    assert!(
+        summary["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "append-length"),
+        "{summary}"
+    );
+
+    // Closing stdin ends the session; the server exits cleanly.
+    drop(s.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = s.child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = s.child.kill();
+            panic!("the server did not exit after stdin closed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

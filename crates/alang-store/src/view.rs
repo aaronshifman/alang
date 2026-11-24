@@ -1,7 +1,7 @@
 //! Reconstructing a checker environment from the stored namespace.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use alang_syntax::{namespace_of, qualify};
 use alang_types::{CtorInfo, DataInfo, Env, Scheme, SchemeVar, Ty, TypeInfo, letter_name};
@@ -66,7 +66,6 @@ fn load_bytes(conn: &Connection, hash: Hash) -> DbResult<(Kind, Vec<u8>)> {
     Ok((kind, bytes))
 }
 
-/// The display name of a member that has no current name.
 /// The environment's name for a constructor of the type named `type_name` (a current name, or
 /// `Name#hash` for an old version) from its hashed name, which is relative to the type's
 /// namespace: `geo.Circle` for `Circle` in `geo.Shape`, `geo.Circle#hash` in `geo.Shape#hash`.
@@ -82,6 +81,7 @@ pub fn ctor_namer(type_name: &str) -> impl Fn(&str) -> String + '_ {
     }
 }
 
+/// The display name of a member that has no current name.
 pub(crate) fn unnamed(conn: &Connection, m: MemberRef) -> DbResult<String> {
     if let Some(n) = crate::prelude::prelude_name(m) {
         return Ok(n.to_string());
@@ -89,6 +89,21 @@ pub(crate) fn unnamed(conn: &Connection, m: MemberRef) -> DbResult<String> {
     let row = member(conn, m)?
         .ok_or_else(|| internal(format!("missing member {:?}/{}", m.hash, m.idx)))?;
     Ok(format!("{}#{}", row.display_name, m.hash.short()))
+}
+
+/// A member's name in the environment: its prelude name, else its (first) current name, else
+/// `Name#hash`. This must pick the same name `load_view` does.
+pub(crate) fn member_name(conn: &Connection, kind: Kind, m: MemberRef) -> DbResult<String> {
+    if let Some(n) = crate::prelude::prelude_name(m) {
+        return Ok(n.to_string());
+    }
+    if let Some((n, _)) = crate::db::names_pointing_to(conn, kind, &m.hash)?
+        .into_iter()
+        .find(|(_, r)| *r == m)
+    {
+        return Ok(n);
+    }
+    unnamed(conn, m)
 }
 
 /// Builds the view of the current namespace, minus `exclude` (names about to be redefined, whose
@@ -142,11 +157,9 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     for (n, m) in &cur_data {
         data_names.entry(*m).or_insert_with(|| n.clone());
     }
-    let mut unnamed_members: HashSet<MemberRef> = HashSet::new();
     for m in &closure {
         if !data_names.contains_key(m) {
             data_names.insert(*m, unnamed(conn, *m)?);
-            unnamed_members.insert(*m);
         }
     }
 
@@ -155,8 +168,7 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         let d = &data_groups[&m.hash][m.idx as usize];
         let name = data_names[m].clone();
         let row = member(conn, *m)?.ok_or_else(|| internal("missing member row"))?;
-        let tname = name.clone();
-        let ctor_name = ctor_namer(&tname);
+        let ctor_name = ctor_namer(&name);
         let mut ctors = Vec::new();
         for (i, c) in d.ctors.iter().enumerate() {
             let cname = ctor_name(&c.name);
@@ -190,6 +202,8 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
                 scheme,
             });
         }
+        // The namer borrows `name`, which moves into the type below.
+        drop(ctor_name);
         let params = (0..d.params).map(|i| letter_name(i as usize)).collect();
         env.types.insert(
             name.clone(),

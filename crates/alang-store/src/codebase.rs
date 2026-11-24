@@ -29,7 +29,9 @@ use crate::props::{
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_in_prop, rename_term, rename_type};
 use crate::suggest_name;
-use crate::view::{View, def_scheme, load_data_group, load_term_group, load_view, unnamed};
+use crate::view::{
+    View, def_scheme, load_data_group, load_term_group, load_view, member_name, unnamed,
+};
 
 pub struct Codebase {
     pub(crate) conn: Connection,
@@ -1285,26 +1287,12 @@ impl Codebase {
 
     /// A definition member's current name, or `Name#hash` when it has none.
     pub fn term_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic> {
-        let m = MemberRef { hash: *hash, idx };
-        if let Some((n, _)) = names_pointing_to(&self.conn, Kind::Term, hash)?
-            .into_iter()
-            .find(|(_, r)| *r == m)
-        {
-            return Ok(n);
-        }
-        unnamed(&self.conn, m)
+        member_name(&self.conn, Kind::Term, MemberRef { hash: *hash, idx })
     }
 
     /// A data member's current name, or `Name#hash` when it has none.
     pub fn data_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic> {
-        let m = MemberRef { hash: *hash, idx };
-        if let Some((n, _)) = names_pointing_to(&self.conn, Kind::Data, hash)?
-            .into_iter()
-            .find(|(_, r)| *r == m)
-        {
-            return Ok(n);
-        }
-        unnamed(&self.conn, m)
+        member_name(&self.conn, Kind::Data, MemberRef { hash: *hash, idx })
     }
 
     /// The environment and resolver for evaluating expressions, from one load of the namespace.

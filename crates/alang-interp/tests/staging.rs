@@ -151,3 +151,15 @@ fn quoted_namespaced_constructors_splice_back() {
                 (def c : geo.Shape (splice mk))");
     assert_eq!(run(&c, "c").unwrap(), "(Circle 2.0)");
 }
+
+#[test]
+fn splicing_a_namespaced_constructor_into_an_old_type_uses_the_old_name() {
+    let mut c = cb(
+        "(data geo.Shape (geo.Circle Float))\n(def mk (quote (geo.Circle 1.0)))\n\
+                    (def old : geo.Shape (splice mk))",
+    );
+    c.update("geo.Shape", "(data geo.Shape (geo.Circle Int))")
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+    // `old` keeps the old type, so it is spliced against that version's constructor.
+    assert_eq!(run(&c, "old").unwrap(), "(Circle 1.0)");
+}

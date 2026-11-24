@@ -83,4 +83,115 @@ fn results_say_when_a_lock_drifted() {
     c.update("ok?", "(def ok? (fn (xs) (eq xs xs)))").unwrap();
     let rs = check(&mut c, &Scope::Named("id".into()), &generous()).unwrap();
     assert!(rs[0].drifted, "{rs:?}");
+    // Cached results say so too.
+    let cs = cached(&c, "id").unwrap();
+    assert!(cs[0].drifted, "{cs:?}");
+}
+
+/// The `check.vacuous` warnings of each property of `id`'s spec, by property name.
+fn id_warnings(props: &str) -> Vec<(String, usize)> {
+    let mut c = cb(&format!(
+        "(spec id : (forall (a) (-> (List a) (List a))) {props})"
+    ));
+    let rs = check(&mut c, &Scope::Named("id".into()), &generous()).unwrap();
+    let mut out: Vec<(String, usize)> = rs
+        .iter()
+        .map(|r| {
+            let n = r
+                .warnings
+                .iter()
+                .filter(|w| w.code == "check.vacuous")
+                .count();
+            (r.property.clone(), n)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_shadowed_subject_is_not_a_use() {
+    let got = id_warnings(
+        "(prop inner-fn (fn (xs) ((fn (id) (eq (id xs) xs)) (fn (ys) ys))))
+         (prop inner-let (fn (xs) (let ((id (fn (ys) ys))) (eq (id xs) xs))))
+         (prop inner-arm (fn (xs) (match xs ((Cons id _) (eq id id)) ((Nil) true))))",
+    );
+    assert_eq!(
+        got,
+        vec![
+            ("id/inner-arm".into(), 1),
+            ("id/inner-fn".into(), 1),
+            ("id/inner-let".into(), 1),
+        ]
+    );
+}
+
+#[test]
+fn the_subject_used_beside_a_shadowing_binder_counts() {
+    let got = id_warnings(
+        "(prop let-value (fn (xs) (let ((id (fn (ys) (id ys)))) (eq (id xs) xs))))
+         (prop other-arm (fn (xs) (match xs ((Cons id _) (eq id id)) ((Nil) (eq (id xs) xs)))))
+         (prop under-fn (fn (xs) ((fn (f) (eq (f xs) (id xs))) (fn (ys) ys))))
+         (prop quoted (fn (xs) (let ((q (quote (splice (if (eq (id xs) xs) (quote true) (quote false)))))) true)))",
+    );
+    assert_eq!(
+        got,
+        vec![
+            ("id/let-value".into(), 0),
+            ("id/other-arm".into(), 0),
+            ("id/quoted".into(), 0),
+            ("id/under-fn".into(), 0),
+        ]
+    );
+}
+
+#[test]
+fn a_negation_is_not_a_precondition() {
+    let mut c = cb("(law sq (fn (x) (if (< (* x x) 0) false true)))");
+    let rs = check(&mut c, &Scope::Named("sq".into()), &generous()).unwrap();
+    assert_eq!(rs[0].status, Status::Passed, "{rs:?}");
+    assert_eq!(rs[0].discarded, None);
+    assert!(rs[0].warnings.is_empty(), "{rs:?}");
+}
+
+#[test]
+fn a_conditional_spec_property_counts_discards() {
+    let mut c = cb("(spec id : (forall (a) (-> (List a) (List a)))
+        (prop empty (fn (xs) (if (eq xs (Nil)) (eq (id xs) xs) true))))");
+    let rs = check(&mut c, &Scope::Named("id".into()), &generous()).unwrap();
+    assert_eq!(rs[0].status, Status::Passed, "{rs:?}");
+    let d = rs[0]
+        .discarded
+        .expect("a conditional property counts discards");
+    assert!(d > 0 && d < rs[0].trials, "{rs:?}");
+}
+
+#[test]
+fn a_precondition_under_a_let_is_found() {
+    let mut c = cb("(law doubled (fn (x) (let ((y (* x 2))) (if (eq y 24690) (> y 0) true))))");
+    let rs = check(&mut c, &Scope::Named("doubled".into()), &generous()).unwrap();
+    assert_eq!(rs[0].status, Status::Passed, "{rs:?}");
+    assert!(rs[0].discarded.unwrap() >= 95, "{rs:?}");
+    assert!(
+        rs[0].warnings.iter().any(|w| w.code == "check.vacuous"),
+        "{rs:?}"
+    );
+}
+
+#[test]
+fn a_failed_conditional_property_carries_its_discards() {
+    let mut c = cb("(law small (fn (x) (if (>= x 0) (< x 5) true)))");
+    let rs = check(&mut c, &Scope::Named("small".into()), &generous()).unwrap();
+    assert_eq!(rs[0].status, Status::Failed, "{rs:?}");
+    assert!(rs[0].discarded.is_some(), "{rs:?}");
+    let p = c
+        .props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "small")
+        .unwrap();
+    assert_eq!(
+        c.check_record(p.member, None).unwrap().unwrap().discarded,
+        rs[0].discarded
+    );
 }

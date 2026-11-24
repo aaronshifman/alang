@@ -186,10 +186,12 @@ fn to_record(p: &PropInfo, implementation: Option<MemberRef>, r: &CheckResult) -
     }
 }
 
-/// Adds the warnings and lock drift that hold for `p` whatever the run did.
-fn annotate(cb: &Codebase, p: &PropInfo, mut r: CheckResult) -> Result<CheckResult, Diagnostic> {
+/// Adds the warnings and lock drift that hold for `p` whatever the run did. An annotation that
+/// cannot be worked out (a store error) is skipped: it never costs the result itself.
+fn annotate(cb: &Codebase, p: &PropInfo, mut r: CheckResult) -> CheckResult {
     if let Some(t) = &p.target
-        && unused_subject(&cb.view(&p.name)?.source, t)
+        && let Ok(group) = cb.term_group(&p.member.hash)
+        && group.get(p.member.idx as usize).is_some_and(unused_subject)
     {
         r.warnings.push(Warning {
             code: "check.vacuous".into(),
@@ -213,8 +215,8 @@ fn annotate(cb: &Codebase, p: &PropInfo, mut r: CheckResult) -> Result<CheckResu
             });
         }
     }
-    r.drifted = cb.lock_state(p.kind, &p.name)? == Some(LockState::Drifted);
-    Ok(r)
+    r.drifted = matches!(cb.lock_state(p.kind, &p.name), Ok(Some(LockState::Drifted)));
+    r
 }
 
 /// FNV-1a over the members' hashes and indices.
@@ -390,14 +392,14 @@ pub fn check(
                 cb,
                 p,
                 result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0),
-            )?);
+            ));
             continue;
         };
         let implementation = match runnable(p, &imp) {
             Ok(m) => m,
             Err(r) => {
                 if reports_known(scope, p) {
-                    out.push(annotate(cb, p, r)?);
+                    out.push(annotate(cb, p, r));
                 }
                 continue;
             }
@@ -420,7 +422,7 @@ pub fn check(
             if reports_known(scope, p)
                 && let Some(r) = &cached
             {
-                out.push(annotate(cb, p, from_record(p, r))?);
+                out.push(annotate(cb, p, from_record(p, r)));
             }
             continue;
         }
@@ -432,7 +434,7 @@ pub fn check(
         if recordable(&r) {
             cb.record_check(&to_record(p, implementation, &r))?;
         }
-        out.push(annotate(cb, p, r)?);
+        out.push(annotate(cb, p, r));
     }
     Ok(out)
 }
@@ -448,13 +450,13 @@ pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic>
                 cb,
                 p,
                 result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0),
-            )?);
+            ));
             continue;
         };
         let implementation = match runnable(p, &imp) {
             Ok(m) => m,
             Err(r) => {
-                out.push(annotate(cb, p, r)?);
+                out.push(annotate(cb, p, r));
                 continue;
             }
         };
@@ -462,7 +464,7 @@ pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic>
             Some(r) => from_record(p, &r),
             None => result(p, Status::Unchecked, None, 0, 0),
         };
-        out.push(annotate(cb, p, r)?);
+        out.push(annotate(cb, p, r));
     }
     Ok(out)
 }

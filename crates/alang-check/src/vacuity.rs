@@ -1,53 +1,49 @@
 //! Properties that cannot fail because of their subject, and conditional properties whose
 //! precondition is rarely true.
 
-use alang_store::{HCore, HDef, TermRef};
-use alang_syntax::{Expr, Form, Lit, Pattern, parse_forms};
+use alang_store::{HCore, HDef, HPat, TermRef};
+use alang_syntax::Lit;
 
-fn binds(p: &Pattern, name: &str) -> bool {
+/// How many variables a pattern binds (left to right, as the store numbers them).
+fn binders(p: &HPat) -> u32 {
     match p {
-        Pattern::Var(n) => n == name,
-        Pattern::Ctor(_, ps) => ps.iter().any(|q| binds(q, name)),
-        Pattern::Wild | Pattern::Lit(_) => false,
+        HPat::Bind => 1,
+        HPat::Ctor { fields, .. } => fields.iter().map(binders).sum(),
+        HPat::Wild | HPat::Lit(_) => 0,
     }
 }
 
-/// Whether `name` occurs free in `e`.
-pub fn mentions(e: &Expr, name: &str) -> bool {
+/// Whether `e` refers to the binder `depth` binders out from it (de Bruijn index `depth` at
+/// `e`'s own level).
+fn uses(e: &HCore, depth: u32) -> bool {
     match e {
-        Expr::Lit(_) => false,
-        Expr::Var(n) => n == name,
-        Expr::Ctor(_, args) => args.iter().any(|a| mentions(a, name)),
-        Expr::App(h, args) => mentions(h, name) || args.iter().any(|a| mentions(a, name)),
-        Expr::Fn(params, b) => !params.iter().any(|p| p == name) && mentions(b, name),
-        Expr::Let(bs, b) => {
-            for (n, v) in bs {
-                if mentions(v, name) {
-                    return true;
-                }
-                if n == name {
-                    return false;
-                }
-            }
-            mentions(b, name)
+        HCore::Var { index, .. } => *index == depth,
+        HCore::Lam { body, .. } => uses(body, depth + 1),
+        HCore::Let { value, body, .. } => uses(value, depth) || uses(body, depth + 1),
+        HCore::Match { scrut, arms, .. } => {
+            uses(scrut, depth) || arms.iter().any(|(p, b)| uses(b, depth + binders(p)))
         }
-        Expr::If(c, t, f) => mentions(c, name) || mentions(t, name) || mentions(f, name),
-        Expr::Match(s, arms) => {
-            mentions(s, name)
-                || arms
-                    .iter()
-                    .any(|a| !binds(&a.pat, name) && mentions(&a.rhs, name))
-        }
-        Expr::The(_, x) | Expr::Quote(x) | Expr::Splice(x) => mentions(x, name),
+        HCore::Ctor { args, .. } => args.iter().any(|a| uses(a, depth)),
+        HCore::App(f, x) => uses(f, depth) || uses(x, depth),
+        HCore::If(a, b, c) => uses(a, depth) || uses(b, depth) || uses(c, depth),
+        HCore::Quote(x) | HCore::Splice(x) => uses(x, depth),
+        HCore::Lit(_) | HCore::Ref { .. } | HCore::Builtin { .. } => false,
     }
 }
 
-/// For a spec row's stored source `(spec TARGET : T (prop P E))`: whether `E` never uses
-/// `TARGET`.
-pub fn unused_subject(source: &str, target: &str) -> bool {
-    match parse_forms(source).as_deref() {
-        Ok([Form::Spec(s)]) => s.props.iter().all(|p| !mentions(&p.body, target)),
-        _ => false,
+/// For a spec's stored property `(fn (TARGET) (let ((TARGET (the T TARGET))) BODY))`: whether
+/// `BODY` never uses the implementation under test. Works on the hashed property, so names
+/// (and shadowing) are already resolved to binders.
+pub fn unused_subject(def: &HDef) -> bool {
+    let HCore::Lam { body, .. } = &def.body else {
+        return false;
+    };
+    match &**body {
+        // The annotation `let` rebinds the subject; the property's body sees only that binder.
+        HCore::Let { value, body, .. } if matches!(**value, HCore::Var { index: 0, .. }) => {
+            !uses(body, 0)
+        }
+        b => !uses(b, 0),
     }
 }
 
@@ -87,7 +83,11 @@ fn pre_of(c: &HCore) -> Option<HCore> {
             value: value.clone(),
             body: Box::new(pre_of(body)?),
         }),
-        HCore::If(pre, _, otherwise) if matches!(**otherwise, HCore::Lit(Lit::Bool(true))) => {
+        // A literal BODY is no condition: `(if BAD false true)` is just `(not BAD)`.
+        HCore::If(pre, body, otherwise)
+            if matches!(**otherwise, HCore::Lit(Lit::Bool(true)))
+                && !matches!(**body, HCore::Lit(Lit::Bool(_))) =>
+        {
             Some((**pre).clone())
         }
         _ => None,

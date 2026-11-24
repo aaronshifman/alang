@@ -1052,9 +1052,16 @@ impl Codebase {
     /// `define` for several sources at once, each with its own directives (an imported tree has
     /// one per file). Each can use the names any of them define.
     pub fn define_batches(&mut self, sources: &[&str]) -> Res<Defined> {
+        let forms = resolve_sources(&self.conn, sources)?;
+        self.define_forms(forms)
+    }
+
+    /// `define` for forms whose binders and references are already full names: no directives,
+    /// no resolution.
+    pub(crate) fn define_forms(&mut self, forms: Vec<Form>) -> Res<Defined> {
         let mut code = Vec::new();
         let mut props = Vec::new();
-        for f in resolve_sources(&self.conn, sources)? {
+        for f in forms {
             match f {
                 Form::Top(t) => code.push(t),
                 other => props.push(other),

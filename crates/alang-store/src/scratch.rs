@@ -38,6 +38,32 @@ impl Codebase {
         }
     }
 
+    /// Runs `f` inside a savepoint that is kept when `f` returns `Ok` and rolled back when it
+    /// returns `Err` or panics: a `scratch` that commits on success (libraries plan D5).
+    pub(crate) fn atomically<R>(
+        &mut self,
+        f: impl FnOnce(&mut Codebase) -> Result<R, Vec<Diagnostic>>,
+    ) -> Result<R, Vec<Diagnostic>> {
+        let outermost = self.conn.is_autocommit();
+        self.conn
+            .execute_batch("SAVEPOINT alang_atomic")
+            .map_err(|e| vec![internal(e)])?;
+        let r = catch_unwind(AssertUnwindSafe(|| f(self)));
+        let end = match &r {
+            Ok(Ok(_)) => "RELEASE alang_atomic",
+            _ => "ROLLBACK TO alang_atomic; RELEASE alang_atomic",
+        };
+        let done = self.conn.execute_batch(end).map_err(internal);
+        // As in `scratch`: never leave the connection inside a transaction this call began.
+        if done.is_err() && outermost && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        match r {
+            Ok(v) => done.map_err(|d| vec![d]).and(v),
+            Err(p) => resume_unwind(p),
+        }
+    }
+
     /// Whether the current `(kind, from)` reaches the definition `target`, directly or through
     /// other members.
     pub fn depends_on(&self, kind: Kind, from: &str, target: &str) -> Result<bool, Diagnostic> {

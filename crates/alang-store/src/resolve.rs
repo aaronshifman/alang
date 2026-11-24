@@ -175,6 +175,12 @@ impl Scope {
         self.fixed(kind).contains(name)
     }
 
+    /// Whether `name` is one of the scope's own (current or batch) names of `kind`, as opposed
+    /// to a builtin or prelude name or nothing at all.
+    pub fn is_named(&self, kind: NameKind, name: &str) -> bool {
+        self.names(kind).contains(name)
+    }
+
     /// Every namespace some name is in, at any depth.
     fn namespaces(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();

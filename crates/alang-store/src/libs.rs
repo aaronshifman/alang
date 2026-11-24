@@ -11,8 +11,11 @@ use crate::db::{DbResult, Kind, hash_of, internal, names, todos};
 use crate::hash::Hash;
 use crate::notes::NoteSet;
 use crate::props::{spec_form, spec_target, stored_prop_form};
-use crate::resolve::{Scope, display_source, read_back, relativize};
+use crate::resolve::{
+    NameKind, Resolver, Scope, binder_names, display_source, qualify_binders, read_back, relativize,
+};
 use crate::view::load_view;
+use crate::walk::{Site, map_form};
 
 /// One row of `libs`: a library mounted at `mount`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,7 +238,6 @@ pub(crate) fn all_libs(conn: &Connection) -> DbResult<Vec<Lib>> {
     Ok(out)
 }
 
-#[expect(dead_code, reason = "used by install/remove from Task 4")]
 pub(crate) fn insert_lib(conn: &Connection, l: &Lib) -> DbResult<()> {
     conn.execute(
         "INSERT INTO libs (mount, name, version, state, source) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -544,6 +546,221 @@ impl Codebase {
     }
 }
 
+fn mount_taken(mount: &str, why: String) -> Diagnostic {
+    Diagnostic::new(
+        "lib.mount_taken",
+        format!("cannot mount at `{mount}`: {why}"),
+    )
+    .hint("choose another mount with --as (`as`)")
+}
+
+/// Refuses a mount that isn't a valid namespace, overlaps another mount, has names under it, or
+/// has locks under it, drifted ones whose row is gone included (plan D11, D20): a new library
+/// must not adopt a human's approval.
+fn check_mount(conn: &Connection, mount: &str) -> Result<(), Diagnostic> {
+    check_namespace(mount)?;
+    for l in all_libs(conn)? {
+        if l.mount == mount || under(&l.mount, mount) || under(mount, &l.mount) {
+            return Err(mount_taken(
+                mount,
+                format!("the library `{}` is mounted at `{}`", l.name, l.mount),
+            ));
+        }
+    }
+    for kind in Kind::ALL {
+        if let Some((n, _)) = names(conn, kind)?
+            .into_iter()
+            .find(|(n, _)| under(mount, n))
+        {
+            return Err(mount_taken(
+                mount,
+                format!("`{n}` is already defined there"),
+            ));
+        }
+    }
+    for l in crate::locks::all_locks(conn)? {
+        let target = if l.kind == Kind::Spec {
+            spec_target(&l.name)
+        } else {
+            l.name.as_str()
+        };
+        if under(mount, target) {
+            return Err(mount_taken(
+                mount,
+                format!("the {} `{}` is locked there", l.kind.as_str(), l.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses the bundle's sources and resolves them in isolation (plan D6): against the bundle's
+/// own names and the names already under `mount` (its dependencies), relative to `mount`, plus
+/// builtins and prelude names. Then every library name, binders included, gets the `mount.`
+/// prefix.
+fn isolated_forms(
+    conn: &Connection,
+    mount: &str,
+    b: &Bundle,
+) -> Result<Vec<Form>, Vec<Diagnostic>> {
+    let mut batches = Vec::new();
+    let mut errs = Vec::new();
+    for s in &b.sources {
+        match alang_syntax::parse_batch(&s.source) {
+            Ok(batch) => {
+                let ns = batch.directives.namespace.clone().unwrap_or_default();
+                match qualify_binders(&ns, batch.forms) {
+                    Ok(forms) => batches.push((batch.directives, forms)),
+                    Err(ds) => errs.extend(ds),
+                }
+            }
+            Err(ds) => errs.extend(ds),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    let env = load_view(conn, &[]).map_err(|d| vec![d])?.env;
+    let mut scope = Scope::from_env(&env).relative_to(mount);
+    for (_, forms) in &batches {
+        for (k, n) in binder_names(forms) {
+            if under("lib", &n) {
+                return Err(vec![bad_bundle(format!(
+                    "the bundle defines `{n}`, under `lib.`, which is for its dependencies"
+                ))]);
+            }
+            scope.add(k, n);
+        }
+    }
+    let mut resolved = Vec::new();
+    for (d, forms) in batches {
+        match Resolver::new(&scope, &d).and_then(|r| r.resolve_refs(forms)) {
+            Ok(fs) => resolved.extend(fs),
+            Err(ds) => errs.extend(ds),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    let prefix = |n: &str| alang_syntax::qualify(mount, n);
+    let mut out = Vec::new();
+    for f in &resolved {
+        let f = map_form(f, &mut |site, n, _| {
+            let kind = match site {
+                Site::Local => return Ok(n.to_string()),
+                Site::DefBinder | Site::DataBinder | Site::CtorBinder(_) => return Ok(prefix(n)),
+                Site::Term => NameKind::Term,
+                Site::Type => NameKind::Type,
+                Site::Ctor => NameKind::Ctor,
+            };
+            Ok(if scope.is_named(kind, n) {
+                prefix(n)
+            } else {
+                n.to_string()
+            })
+        })?;
+        out.push(f);
+    }
+    Ok(out)
+}
+
+impl Codebase {
+    /// Installs `b` at `mount` (default `lib.<name>`), its dependencies first at
+    /// `mount.lib.<key>`, all or nothing (namespaces spec §5.3). Returns the rows it added,
+    /// outermost first.
+    pub fn install(
+        &mut self,
+        b: &Bundle,
+        mount: Option<&str>,
+        source: &str,
+    ) -> Result<Vec<Lib>, Vec<Diagnostic>> {
+        let mount = match mount {
+            Some(m) => m.to_string(),
+            None => format!("lib.{}", b.manifest.name),
+        };
+        self.atomically(|cb| cb.install_at(b, &mount, source))
+    }
+
+    /// `install` without its own savepoint: the caller's covers it, and must roll back on `Err`.
+    pub(crate) fn install_at(
+        &mut self,
+        b: &Bundle,
+        mount: &str,
+        source: &str,
+    ) -> Result<Vec<Lib>, Vec<Diagnostic>> {
+        let one = |d| vec![d];
+        check_manifest_text(&b.manifest.name, &b.manifest.version).map_err(one)?;
+        check_mount(&self.conn, mount).map_err(one)?;
+        // D3: the nested bundles are exactly the manifest's deps.
+        let mut keys: Vec<&str> = b.deps.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort_unstable();
+        let want: Vec<&str> = b.manifest.deps.iter().map(|d| d.key.as_str()).collect();
+        if keys != want {
+            return Err(one(bad_bundle(format!(
+                "`{}` lists the dependencies {want:?} but bundles {keys:?}",
+                b.manifest.name
+            ))));
+        }
+        let mut nested = Vec::new();
+        for (key, dep) in &b.deps {
+            let entry = b
+                .manifest
+                .deps
+                .iter()
+                .find(|d| &d.key == key)
+                .expect("checked above");
+            if dep.manifest.version != entry.version || dep.manifest.state != entry.state {
+                return Err(one(bad_bundle(format!(
+                    "the bundled `{key}` is not the version `{}`'s manifest names",
+                    b.manifest.name
+                ))));
+            }
+            nested.extend(self.install_at(dep, &format!("{mount}.lib.{key}"), source)?);
+        }
+        let forms = isolated_forms(&self.conn, mount, b)?;
+        if !forms.is_empty() {
+            self.define_forms(forms)?;
+        }
+        for set in &b.notes {
+            self.restore_notes(&NoteSet {
+                name: alang_syntax::qualify(mount, &set.name),
+                ..set.clone()
+            })
+            .map_err(one)?;
+        }
+        let state = state_of(&self.conn, mount).map_err(one)?;
+        if state != b.manifest.state {
+            return Err(one(Diagnostic::new(
+                "lib.state_mismatch",
+                format!(
+                    "`{}` {}: lib.toml says state {}, but its contents hash to {state}",
+                    b.manifest.name, b.manifest.version, b.manifest.state
+                ),
+            )
+            .hint("the bundle was changed after packing; pack it again")));
+        }
+        let row = Lib {
+            mount: mount.to_string(),
+            name: b.manifest.name.clone(),
+            version: b.manifest.version.clone(),
+            state,
+            source: source.to_string(),
+        };
+        insert_lib(&self.conn, &row).map_err(one)?;
+        let mut rows = vec![row];
+        rows.extend(nested);
+        Ok(rows)
+    }
+
+    /// How many groups the store holds, for tests and diagnostics.
+    pub fn group_count(&self) -> Result<usize, Diagnostic> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM groups", [], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
+            .map_err(internal)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,13 +775,7 @@ mod tests {
         let mut c = Codebase::open_in_memory().unwrap();
         c.define("(namespace mylib.lib.dep)\n(def one 1)\n(def inc (fn (n) (+ n one)))")
             .unwrap();
-        let state = state_of(&c.conn, "mylib.lib.dep").unwrap();
-        c.conn
-            .execute(
-                "INSERT INTO libs (mount, name, version, state, source) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params!["mylib.lib.dep", "the-dep", "0.1.0", &state.0[..], "test"],
-            )
-            .unwrap();
+        mount(&c, "mylib.lib.dep", "the-dep", "0.1.0");
         c.define("(namespace mylib.internal)\n(def dbl (fn (n) (* 2 n)))")
             .unwrap();
         c.define(
@@ -619,13 +830,14 @@ mod tests {
     }
 
     fn mount(c: &Codebase, mount: &str, name: &str, version: &str) {
-        let state = state_of(&c.conn, mount).unwrap();
-        c.conn
-            .execute(
-                "INSERT INTO libs (mount, name, version, state, source) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![mount, name, version, &state.0[..], "test"],
-            )
-            .unwrap();
+        let row = Lib {
+            mount: mount.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
+            state: state_of(&c.conn, mount).unwrap(),
+            source: "test".to_string(),
+        };
+        insert_lib(&c.conn, &row).unwrap();
     }
 
     #[test]
@@ -721,6 +933,44 @@ mod tests {
             "{}",
             ds[0].message
         );
+    }
+
+    /// D20: a lock under the mount refuses it, even a drifted one whose row is gone, so a new
+    /// library never adopts a human's approval.
+    #[test]
+    fn a_drifted_lock_under_the_mount_refuses_it() {
+        let mut dev = Codebase::open_in_memory().unwrap();
+        dev.define("(namespace x)\n(def id (fn (n) n))").unwrap();
+        let b = dev.pack("x", None, Some("1")).unwrap();
+        for (lock, sources) in [
+            ("lib.x.l", "(namespace lib.x)\n(law l (fn (n) (eq n n)))"),
+            (
+                "lib.x.id",
+                "(namespace lib.x)\n(def id (fn (n) n))\n\
+                 (spec id : (-> Int Int) (prop same (fn (n) (eq (id n) n))))",
+            ),
+        ] {
+            let mut c = Codebase::open_in_memory().unwrap();
+            c.define(sources).unwrap();
+            c.lock(lock).unwrap();
+            // Strand the lock: its row (and every name under `lib.x`) is gone.
+            c.conn
+                .execute("DELETE FROM names WHERE substr(name, 1, 6) = 'lib.x.'", [])
+                .unwrap();
+            assert!(c.ls("lib.x").unwrap().is_empty());
+            assert!(
+                c.locks()
+                    .unwrap()
+                    .iter()
+                    .all(|l| l.state == crate::LockState::Drifted)
+            );
+            let ds = c.install(&b, Some("lib.x"), "t").unwrap_err();
+            assert_eq!(ds[0].code, "lib.mount_taken", "{ds:?}");
+            assert!(ds[0].message.contains("locked"), "{}", ds[0].message);
+            assert!(c.libs().unwrap().is_empty());
+            // Elsewhere is fine.
+            c.install(&b, Some("lib.y"), "t").unwrap();
+        }
     }
 
     #[test]

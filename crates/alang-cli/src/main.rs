@@ -37,7 +37,7 @@ use alang_store::Kind;
 use alang_syntax::Diagnostic;
 use serde_json::json;
 
-mod tree;
+use alang_mcp::tree;
 
 const USAGE: &str = "usage:
   alang serve  --codebase <file>

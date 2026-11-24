@@ -4,6 +4,7 @@
 pub mod log;
 pub mod server;
 pub mod tools;
+pub mod tree;
 pub mod worker;
 
 pub use server::{AlangServer, INSTRUCTIONS, serve};

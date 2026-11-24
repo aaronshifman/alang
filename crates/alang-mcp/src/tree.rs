@@ -662,7 +662,7 @@ pub fn define_into(
     let texts: Vec<String> = sources.into_iter().map(|s| s.source).collect();
     std::thread::Builder::new()
         .name("alang-import".into())
-        .stack_size(alang_mcp::worker::STACK)
+        .stack_size(crate::worker::STACK)
         .spawn(move || {
             let mut cb = alang_store::Codebase::open(&path).map_err(|d| vec![d])?;
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();

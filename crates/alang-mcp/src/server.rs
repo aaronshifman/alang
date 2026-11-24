@@ -42,7 +42,7 @@ Expressions:
   Zero-argument forms mean a Unit argument: (fn () e) takes unit, (f) is (f unit), (-> R) is (-> Unit R).
 Types: Int (63-bit) Float Bool Char String Unit (Array a) (Ref a) (Code a), your data types like (List a),
   functions (-> A B R), and prenex (forall (a b) T). There are no type classes.
-Prelude data types (always defined; their names can't be reused):
+Prelude data types (always defined; their names can't be reused in any namespace):
   (Option a): (None) (Some a)     (Either a b): (Left a) (Right b)     (Pair a b): (Pair a b)
   (Result a b): (Ok a) (Err b)    FileInfo: (FileInfo size is-dir mtime-ms)
   IoError: (NotFound) (PermissionDenied) (AlreadyExists) (IsDirectory) (Other String)
@@ -64,10 +64,10 @@ Concurrency (eval only; native builds refuse it with build.unsupported): types T
   (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual: sleep doesn't wait, and time only passes when every task waits.
 A program's entry point has type (-> Unit Unit):
   (def main (fn () (println "hello")))
-Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define/update/eval
-  source with (namespace geo) to define and look up names in geo, and (use std.list) to also search std.list. A bare name tries the batch's namespace,
-  then each use, then the exact name, then builtins, then the one name ending in .NAME; `resolve.ambiguous` lists the choices. A name with an
-  `internal` segment (geo.internal.helper) is private to geo. `find` patterns and `build --main` need full names, e.g. (-> geo.Shape Float).
+Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define, eval or typeof source with (namespace geo)
+  to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
+  then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
+  is private to geo. Tools that take a name (view, update, rename, dependents, notes, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float).
 
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
@@ -226,7 +226,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Rename a data type (capitalised name) or definition (lowercase name). Hashes do not change; stored sources that mention the old name are rewritten. Locked spec properties and laws are refused with `spec.locked`. Result: {}.", one_at_a_time!()),
+        description = concat!("Rename a data type or definition. The kind comes from the name's last segment: capitalised (`geo.Shape`) is a data type, anything else a definition. A data type can only be renamed within its namespace (its constructors live there); use `rename_namespace` to move it. Hashes do not change; stored sources that mention the old name are rewritten. Locked spec properties and laws are refused with `spec.locked`. Result: {}.", one_at_a_time!()),
         input_schema = schema::<tools::RenameParams>()
     )]
     async fn rename(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -234,7 +234,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Move a whole namespace: every name starting with `OLD.` becomes `NEW.…`, data types with their constructors, specs and laws included. Hashes do not change; stored sources that mention them are rewritten. Result: {\"moved\": [{\"kind\", \"old\", \"new\"}]}.", one_at_a_time!()),
+        description = concat!("Move a whole namespace: every name in namespace OLD (at any depth) becomes `NEW.…`, data types with their constructors, specs and laws included. Hashes do not change; stored sources that mention them are rewritten. Result: {\"moved\": [{\"kind\", \"old\", \"new\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::RenameNamespaceParams>()
     )]
     async fn rename_namespace(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

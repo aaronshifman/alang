@@ -21,25 +21,33 @@ use crate::worker::{Reply, State};
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct DefineParams {
-    /// One or more top-level forms (`(data …)` and `(def …)`), all new names. They may refer
-    /// to each other and to anything already defined. Use `update` to change an existing name.
+    /// One or more top-level forms (`(data …)`, `(def …)`, `(spec …)`, `(law …)`), all new
+    /// names. They may refer to each other and to anything already defined. Optional leading
+    /// `(namespace NS)` and `(use NS)` directives put the new names in `NS` and say where to
+    /// look up names. Use `update` to change an existing name.
     pub source: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct UpdateParams {
-    /// The current name of the data type or definition to replace.
+    /// The full current name of the data type, definition or law to replace, e.g. `geo.area`;
+    /// for a spec, the name of its target.
     pub name: String,
-    /// Exactly one form, `(data …)` or `(def …)`, that defines `name`. Dependents are re-checked
-    /// against it; those that no longer check, or whose type changes, go to the todo list.
+    /// Exactly one form, `(data …)`, `(def …)`, `(spec …)` or `(law …)`, that defines `name`
+    /// (a spec names its target). An optional leading `(namespace NS)` must be `name`'s
+    /// namespace, and `(use NS)` directives say where else to look up names. Dependents are
+    /// re-checked against it; those that no longer check, or whose type changes, go to the todo
+    /// list.
     pub source: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct EvalParams {
-    /// An expression to type-check and run against the current definitions, e.g. `(length xs)`.
+    /// An expression to type-check and run against the current definitions, e.g. `(length xs)`,
+    /// optionally after `(namespace NS)` and `(use NS)` directives that say where to look up
+    /// names.
     pub expr: String,
     /// The most interpreter steps to run before failing with `eval.budget_exceeded`
     /// (default 10000000).
@@ -54,16 +62,17 @@ pub struct EvalParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct TypeofParams {
-    /// An expression to type-check against the current definitions. It is not run.
+    /// An expression to type-check against the current definitions, optionally after
+    /// `(namespace NS)` and `(use NS)` directives that say where to look up names. It is not run.
     pub expr: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct NameParams {
-    /// The data type or definition to look up: a current name (`length`), the display name of
-    /// an old or unnamed version (`length#1a2b3c4d`, a hash prefix), a full 64-digit hex hash
-    /// (member 0 of its group), or `HASH:N` for member N of a group.
+    /// The data type or definition to look up: a current full name (`length`, `geo.area`), the
+    /// display name of an old or unnamed version (`length#1a2b3c4d`, a hash prefix), a full
+    /// 64-digit hex hash (member 0 of its group), or `HASH:N` for member N of a group.
     pub name: String,
 }
 
@@ -72,6 +81,7 @@ pub struct NameParams {
 pub struct FindParams {
     /// A type, e.g. `(-> (List a) Int)`. Returns the current definitions whose type can be
     /// instantiated to it. Type variables in the pattern match any type the definition allows.
+    /// Type names must be written in full, e.g. `(-> geo.Shape Float)`.
     /// With `docs`, plain text to look for in notes instead.
     pub pattern: String,
     /// Search note text for `pattern` (case-sensitive) instead of matching types. Matching items
@@ -111,7 +121,7 @@ pub struct RenameParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct RenameNamespaceParams {
-    /// The namespace to move, e.g. `geo`: every name starting with `geo.`.
+    /// The namespace to move, e.g. `geo`: every name in `geo`, at any depth.
     pub old: String,
     /// Where to move it, e.g. `shapes`. No name may exist there yet.
     pub new: String,

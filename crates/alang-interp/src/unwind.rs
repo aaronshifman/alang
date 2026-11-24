@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::budget::Fault;
 use crate::machine::{Frame, GState, Machine, Ret, Step};
-use crate::tasks::{Finish, GroupId, TaskId, Unwind, Wait};
+use crate::tasks::{Finish, GroupId, Key, TaskId, Unwind, Wait};
 
 /// `f`, noting how many other faults were dropped in its favour.
 pub(crate) fn with_suppressed(mut f: Fault, n: usize) -> Fault {
@@ -70,6 +70,7 @@ impl Machine<'_, '_, '_> {
             Ret::Global(g, _) => {
                 // The initializer was abandoned: a later read starts it again.
                 self.globals[g as usize] = GState::Uninit;
+                self.wake(Key::Global(g));
                 Ok(Step::Go)
             }
             Ret::Mutex(..) => {

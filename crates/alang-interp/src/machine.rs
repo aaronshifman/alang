@@ -266,7 +266,7 @@ pub fn run_applied(
 #[derive(Clone, Copy)]
 pub(crate) enum GState {
     Uninit,
-    Running,
+    Running(TaskId),
     Done(Word),
 }
 
@@ -633,7 +633,7 @@ impl<'p> Machine<'p, '_, '_> {
                     self.heap.inc(w)?;
                     w
                 }
-                GState::Running => {
+                GState::Running(owner) if owner == self.cur => {
                     return Err(Fault::new(
                         "eval.cyclic_init",
                         format!(
@@ -642,6 +642,22 @@ impl<'p> Machine<'p, '_, '_> {
                         ),
                     ));
                 }
+                GState::Running(owner) => {
+                    if self.is_ancestor(owner, self.cur) {
+                        return Err(Fault::new(
+                            "global.cyclic_init",
+                            format!(
+                                "`{}` is needed by a task started while computing it",
+                                self.prog.globals[*g as usize].name
+                            ),
+                        ));
+                    }
+                    // Waiting for another task's initializer is a yield point.
+                    if let Some(s) = self.yield_point()? {
+                        return Ok(s);
+                    }
+                    return Ok(Step::Park(Wait::Retry(Key::Global(*g), "a global's value")));
+                }
                 GState::Uninit => {
                     // Push first: if the push fails, the global stays `Uninit`.
                     self.push(
@@ -649,7 +665,7 @@ impl<'p> Machine<'p, '_, '_> {
                         &[],
                         Ret::Global(*g, dst),
                     )?;
-                    self.globals[*g as usize] = GState::Running;
+                    self.globals[*g as usize] = GState::Running(self.cur);
                     return Ok(Step::Go);
                 }
             },
@@ -812,6 +828,7 @@ impl<'p> Machine<'p, '_, '_> {
             Ret::Global(g, d) => {
                 // The global keeps `v`'s reference; the caller's variable gets a new one.
                 self.globals[g as usize] = GState::Done(v);
+                self.wake(Key::Global(g));
                 self.heap.inc(v)?;
                 self.set(d, v);
                 Ok(Step::Go)

@@ -23,6 +23,8 @@ pub(crate) enum Key {
     Group(GroupId),
     /// A channel, by heap slot.
     Chan(usize),
+    /// A CAF another task is initializing.
+    Global(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -131,6 +133,8 @@ pub(crate) struct Task {
     pub handle: Word,
     /// The group the task was spawned into; `None` for the entry.
     pub group: Option<GroupId>,
+    /// The task that spawned this one; `None` for the entry.
+    pub parent: Option<TaskId>,
     /// How many `with-mutex` callbacks are running in this task.
     pub lock_depth: u32,
     /// Cancellation was requested; it is acted on at the next yield point.
@@ -154,6 +158,7 @@ impl Task {
             resume: None,
             handle: Word::UNIT,
             group: None,
+            parent: None,
             lock_depth: 0,
             cancel: false,
             unwinding: None,

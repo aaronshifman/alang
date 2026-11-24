@@ -117,6 +117,18 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// Whether `a` is `t` or one of the tasks `t` was spawned from.
+    pub(crate) fn is_ancestor(&self, a: TaskId, t: TaskId) -> bool {
+        let mut c = Some(t);
+        while let Some(x) = c {
+            if x == a {
+                return true;
+            }
+            c = self.tasks[x as usize].parent;
+        }
+        false
+    }
+
     pub(crate) fn task_of(&self, t: Word) -> Result<TaskId, Fault> {
         match self.heap.get(t) {
             Some(Obj::Task { id, .. }) => Ok(*id),
@@ -158,6 +170,7 @@ impl Machine<'_, '_, '_> {
         t.frames = vec![frame];
         t.handle = handle;
         t.group = Some(g);
+        t.parent = Some(self.cur);
         t.cancel = self.groups[g as usize].cancelled;
         self.tasks.push(t);
         self.live += 1;

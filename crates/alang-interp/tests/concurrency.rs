@@ -637,3 +637,28 @@ fn a_busy_task_does_not_starve_a_real_clock_timeout() {
         start.elapsed()
     );
 }
+
+#[test]
+fn a_caf_initializes_once_for_every_task() {
+    let defs = "(def noisy (let ((u (println \"init\")) (v (sleep 5))) 42))";
+    assert_eq!(
+        all_seeds(
+            defs,
+            "(scope (fn (s) (let ((a (spawn s (fn () noisy))) (b (spawn s (fn () noisy)))) (+ (await a) (await b)))))"
+        )
+        .unwrap(),
+        ("84".into(), "init\n".into())
+    );
+}
+
+#[test]
+fn a_caf_needed_by_a_task_it_started_faults() {
+    let d = fault(
+        "(def g : Int (scope (fn (s) (await (spawn s (fn () g))))))",
+        "g",
+    );
+    assert_eq!(d.code, "global.cyclic_init");
+    // In one task it is still eval.cyclic_init.
+    let d = fault("(def a (+ b 1))\n(def b (+ a 1))", "a");
+    assert_eq!(d.code, "eval.cyclic_init");
+}

@@ -4,6 +4,7 @@
 
 pub mod generate;
 pub mod rng;
+pub mod shrink;
 pub mod val;
 
 pub use val::Val;

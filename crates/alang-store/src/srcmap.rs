@@ -19,7 +19,7 @@ use crate::view::member_name;
 const TEXT_WIDTH: usize = 40;
 
 /// One step from a surface expression to a child, named as its path segment.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seg {
     Head,
     Arg(u32),
@@ -48,6 +48,9 @@ struct Surf {
 
 const NO_PARENT: u32 = u32::MAX;
 
+/// The steps from `with_self`'s wrapper to the property body it wraps.
+const WRAPPED_BODY: [Seg; 2] = [Seg::FnBody, Seg::LetBody];
+
 #[derive(Debug, Clone)]
 struct NodeInfo {
     /// The surface expression the node came from (an index into `SourceMap.surf`).
@@ -64,6 +67,8 @@ struct NodeInfo {
 pub struct SourceMap {
     /// Who the nodes belong to, for `location`: a term name, `Name#short`, or `expr`.
     name: String,
+    /// Whether `root` is a spec property wrapped by `with_self` (see `build_property`).
+    wrapped: bool,
     root_path: AstPath,
     /// The walked surface expression (a def's body, a property's elaboration, an eval expr).
     root: Expr,
@@ -106,6 +111,8 @@ struct Work<'a> {
     enters: Vec<(Binder, String)>,
     /// Whether this node is the function of an application node.
     fun_pos: bool,
+    /// Quote depth minus splice depth: code above 0 is quoted, so it never runs.
+    stage: i32,
 }
 
 impl<'a> Work<'a> {
@@ -117,6 +124,7 @@ impl<'a> Work<'a> {
             parent,
             enters: Vec::new(),
             fun_pos: false,
+            stage: 0,
         }
     }
 }
@@ -250,6 +258,7 @@ impl SourceMap {
                 parent,
                 enters,
                 fun_pos,
+                stage,
             } = w;
             // Surface forms that are not HIR nodes of their own, and those that become chains.
             if let Item::Expr(mut e) = item {
@@ -398,12 +407,16 @@ impl SourceMap {
                 }
                 (Item::Expr(Expr::Quote(e)), HCore::Quote(hb)) => {
                     let c = sub(&mut surf, s, Seg::Quoted);
-                    kids.push(Work::new(hb, Item::Expr(e), c, id));
+                    let mut kid = Work::new(hb, Item::Expr(e), c, id);
+                    kid.stage = 1;
+                    kids.push(kid);
                     true
                 }
                 (Item::Expr(Expr::Splice(e)), HCore::Splice(hb)) => {
                     let c = sub(&mut surf, s, Seg::Spliced);
-                    kids.push(Work::new(hb, Item::Expr(e), c, id));
+                    let mut kid = Work::new(hb, Item::Expr(e), c, id);
+                    kid.stage = -1;
+                    kids.push(kid);
                     true
                 }
                 _ => false,
@@ -420,17 +433,43 @@ impl SourceMap {
                 surf: s,
                 parent,
                 enters,
-                stop,
+                stop: stop && stage <= 0,
             });
+            for k in &mut kids {
+                k.stage += stage;
+            }
             stack.extend(kids.into_iter().rev());
         }
         Ok(SourceMap {
             name: name.to_string(),
             root_path,
+            wrapped: false,
             root,
             surf,
             nodes,
         })
+    }
+
+    /// `build` for a spec property: `root` is `with_self`'s `(fn (T) (let ((T (the Ty T))) BODY))`.
+    /// BODY's nodes get BODY's own paths under `root_path` (as `prepare_spec_prop` reroots
+    /// diagnostics); the wrapper's nodes are at `root_path` and are not stops. Navigation
+    /// (`expr`, `scope`) stays on the wrapped expression.
+    pub fn build_property(
+        name: &str,
+        root_path: AstPath,
+        root: Expr,
+        hir: &HCore,
+    ) -> Result<SourceMap, String> {
+        let mut m = SourceMap::build(name, root_path, root, hir)?;
+        m.wrapped = true;
+        // The wrapper's nodes come first in preorder (the let's value precedes its body).
+        for n in 0..m.nodes.len() {
+            if steps_to(&m.surf, m.nodes[n].surf).starts_with(&WRAPPED_BODY) {
+                break;
+            }
+            m.nodes[n].stop = false;
+        }
+        Ok(m)
     }
 
     /// The map of an evaluated expression `src` (an `eval` source) checked to `def`.
@@ -455,7 +494,16 @@ impl SourceMap {
 
     /// Node `n`'s path.
     pub fn path(&self, n: NodeId) -> AstPath {
-        path_of(&self.root_path, &self.surf, self.nodes[n as usize].surf)
+        if !self.wrapped {
+            return path_of(&self.root_path, &self.surf, self.nodes[n as usize].surf);
+        }
+        let steps = steps_to(&self.surf, self.nodes[n as usize].surf);
+        match steps.strip_prefix(&WRAPPED_BODY) {
+            Some(rest) => rest
+                .iter()
+                .fold(self.root_path.clone(), |p, s| apply(p, *s)),
+            None => self.root_path.clone(),
+        }
     }
 
     /// The surface expression node `n` came from.
@@ -546,22 +594,29 @@ fn no_map(name: &str, why: impl std::fmt::Display) -> Diagnostic {
     Diagnostic::new("internal", format!("no source map for `{name}`: {why}"))
 }
 
-/// `s` printed canonically, cut to about `width` columns: lists keep their head and whole
-/// children while they fit, then ` …)`.
+/// `s` printed canonically, cut to at most `width` columns: lists keep their head (itself
+/// abbreviated if need be) and whole children while they fit, then ` …)`.
 pub fn abbreviate(s: &Sexpr, width: usize) -> String {
     let full = s.to_string();
     if full.chars().count() <= width {
         return full;
     }
-    match s {
+    let out = match s {
         Sexpr::List(items) if !items.is_empty() => {
-            let mut out = format!("({}", abbreviate(&items[0], width.saturating_sub(2)));
+            // Room for `(`, `)` and, when children follow, ` …`.
+            let room = if items.len() > 1 { 4 } else { 2 };
+            let mut out = format!("({}", abbreviate(&items[0], width.saturating_sub(room)));
             let mut len = out.chars().count();
             for it in &items[1..] {
                 let t = it.to_string();
                 let tl = t.chars().count();
-                // The child, its space, and the closing paren must fit.
-                if len + 1 + tl + 1 > width {
+                // The child and its space, then ` …)` unless it is the last child.
+                let tail = if std::ptr::eq(it, items.last().unwrap()) {
+                    1
+                } else {
+                    3
+                };
+                if len + 1 + tl + tail > width {
                     out.push_str(" …");
                     break;
                 }
@@ -572,12 +627,15 @@ pub fn abbreviate(s: &Sexpr, width: usize) -> String {
             out.push(')');
             out
         }
-        _ => full
-            .chars()
-            .take(width.saturating_sub(1))
-            .chain(['…'])
-            .collect(),
+        _ => full,
+    };
+    if out.chars().count() <= width {
+        return out;
     }
+    out.chars()
+        .take(width.saturating_sub(1))
+        .chain(['…'])
+        .collect()
 }
 
 impl Codebase {
@@ -605,11 +663,11 @@ impl Codebase {
                 ),
             )
         })?;
-        let (root_path, expr) = match (row.kind, forms.into_iter().next()) {
+        let (root_path, expr, wrapped) = match (row.kind, forms.into_iter().next()) {
             (Kind::Term, Some(Form::Top(TopLevel::Def(d)))) => {
-                (AstPath::root(d.name).body(), d.body)
+                (AstPath::root(d.name).body(), d.body, false)
             }
-            (Kind::Law, Some(Form::Law(l))) => (AstPath::root(l.name).body(), l.body),
+            (Kind::Law, Some(Form::Law(l))) => (AstPath::root(l.name).body(), l.body, false),
             (Kind::Law, Some(Form::Refines(r))) => {
                 let env = self.env()?;
                 let refined = elaborate_refines(&env, &r).map_err(|ds| {
@@ -621,13 +679,14 @@ impl Codebase {
                         ),
                     )
                 })?;
-                (AstPath::root(r.name).body(), refined.expr)
+                (AstPath::root(r.name).body(), refined.expr, false)
             }
             (Kind::Spec, Some(Form::Spec(s))) if s.props.len() == 1 => {
                 let p = &s.props[0];
                 (
                     AstPath::root(prop_name(&s.name, &p.name)).body(),
                     with_self(&s.name, &s.ty, &p.body),
+                    true,
                 )
             }
             _ => {
@@ -637,7 +696,12 @@ impl Codebase {
                 ));
             }
         };
-        SourceMap::build(&name, root_path, expr, &def.body).map_err(|why| no_map(&name, why))
+        let built = if wrapped {
+            SourceMap::build_property(&name, root_path, expr, &def.body)
+        } else {
+            SourceMap::build(&name, root_path, expr, &def.body)
+        };
+        built.map_err(|why| no_map(&name, why))
     }
 }
 
@@ -811,6 +875,84 @@ mod tests {
         let def = cx.convert(&checked).unwrap();
         let m = super::SourceMap::for_expr("(id 3)", &def).unwrap();
         assert_eq!(m.location(0), "in expr: (id 3)");
+    }
+
+    #[test]
+    fn a_spec_property_reports_its_own_paths_and_its_wrapper_does_not_stop() {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(
+            "(spec inc : (-> Int Int) (prop up (fn (n) (< n (inc n)))))\n(def inc (fn (x) (+ x 1)))",
+        )
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+        let p = cb.props().unwrap().into_iter().next().unwrap();
+        let m = cb.source_map(&p.member.hash, p.member.idx).unwrap();
+        let paths: Vec<String> = (0..m.len() as u32).map(|n| m.path(n).to_string()).collect();
+        assert_eq!(
+            paths,
+            [
+                "inc/up/body", // the wrapper's Lam (inc)
+                "inc/up/body", // its Let (inc)
+                "inc/up/body", // (the Ty inc)
+                "inc/up/body", // Lam n
+                "inc/up/body/fn-body",
+                "inc/up/body/fn-body",
+                "inc/up/body/fn-body/head",
+                "inc/up/body/fn-body/arg[0]",
+                "inc/up/body/fn-body/arg[1]",
+                "inc/up/body/fn-body/arg[1]/head",
+                "inc/up/body/fn-body/arg[1]/arg[0]",
+            ]
+        );
+        let stops: Vec<u32> = (0..m.len() as u32).filter(|n| m.is_stop(*n)).collect();
+        assert_eq!(stops, [4, 8]);
+        // Navigation stays on the wrapped expression.
+        assert!(matches!(m.expr(1), alang_syntax::Expr::Let(..)));
+        let names: Vec<String> = m.scope(4).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, ["inc", "inc", "n"]);
+    }
+
+    #[test]
+    fn quoted_code_has_no_stops_but_splices_in_it_do() {
+        let (_, m) = map_of(
+            "(def two (quote 2))\n(def f (fn (x) (quote (+ (splice (if x two two)) 1))))",
+            "f",
+        );
+        let stops: Vec<String> = (0..m.len() as u32)
+            .filter(|n| m.is_stop(*n))
+            .map(|n| m.path(n).to_string())
+            .collect();
+        assert_eq!(
+            stops,
+            ["f/body/fn-body/quoted/arg[0]/spliced"],
+            "only the splice's if runs"
+        );
+    }
+
+    #[test]
+    fn abbreviate_never_exceeds_its_width() {
+        let long = "a".repeat(60);
+        for src in [
+            format!("({long} 1 2)"),
+            format!("(({long} 1) 2 3)"),
+            format!("(f (g {long}) 1)"),
+            format!("(if (< x t) (h {long}) 1)"),
+            "(a b c d e f g h i j k l m n o p q r s t u v w x y z)".to_string(),
+            format!("\"{long}\""),
+        ] {
+            let s = alang_syntax::read_all(&src).unwrap().remove(0);
+            for w in 1..=50 {
+                let t = super::abbreviate(&s, w);
+                assert!(t.chars().count() <= w, "{w}: {t}");
+            }
+            assert_eq!(super::abbreviate(&s, 1000), s.to_string());
+        }
+        let s = alang_syntax::read_all(&format!("({long} 1 2)"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            super::abbreviate(&s, 10),
+            format!("({} …)", "a".repeat(5) + "…")
+        );
     }
 
     #[test]

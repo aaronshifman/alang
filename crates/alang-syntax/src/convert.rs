@@ -26,7 +26,7 @@ pub fn is_var_name(s: &str) -> bool {
     !is_ctor_name(s) && !KEYWORDS.contains(&s)
 }
 
-/// Type variables are plain lowercase names, never namespaced.
+/// Type variables are plain lowercase names with no `.`.
 pub fn is_type_var(s: &str) -> bool {
     !s.contains('.') && s.starts_with(|c: char| c.is_ascii_lowercase()) && !KEYWORDS.contains(&s)
 }
@@ -36,6 +36,14 @@ fn bad_form(form: &str, shape: &str, path: &AstPath) -> Diagnostic {
     Diagnostic::new("parse.bad_form", format!("malformed `{form}`"))
         .at_path(path)
         .expected(shape)
+}
+
+fn duplicate_namespace(path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.duplicate_namespace",
+        "a source may have one `namespace`",
+    )
+    .at_path(path)
 }
 
 fn bad_type_var(v: &Sexpr, path: &AstPath) -> Diagnostic {
@@ -434,10 +442,11 @@ pub fn parse_batch(src: &str) -> Result<Batch, Vec<Diagnostic>> {
     let mut directives = Directives::default();
     let mut forms = Vec::new();
     let mut errs = Vec::new();
+    let mut seen_form = false;
     for (i, s) in sexprs.iter().enumerate() {
         let path = AstPath::root(format!("form[{i}]"));
         match directive_from(s, i) {
-            Some(Ok(_)) if !forms.is_empty() => errs.push(
+            Some(Ok(_)) if seen_form => errs.push(
                 Diagnostic::new(
                     "parse.misplaced_directive",
                     "directives must come before every form",
@@ -447,23 +456,20 @@ pub fn parse_batch(src: &str) -> Result<Batch, Vec<Diagnostic>> {
             ),
             Some(Ok((true, ns))) => {
                 if directives.namespace.is_some() {
-                    errs.push(
-                        Diagnostic::new(
-                            "parse.duplicate_namespace",
-                            "a source may have one `namespace`",
-                        )
-                        .at_path(&path),
-                    );
+                    errs.push(duplicate_namespace(&path));
                 } else {
                     directives.namespace = Some(ns);
                 }
             }
             Some(Ok((false, ns))) => directives.uses.push(ns),
             Some(Err(e)) => errs.push(e),
-            None => match form_from(s, i) {
-                Ok(t) => forms.push(t),
-                Err(e) => errs.push(e),
-            },
+            None => {
+                seen_form = true;
+                match form_from(s, i) {
+                    Ok(t) => forms.push(t),
+                    Err(e) => errs.push(e),
+                }
+            }
         }
     }
     if errs.is_empty() {
@@ -479,14 +485,12 @@ pub fn parse_eval(src: &str) -> Result<(Directives, Expr), Diagnostic> {
     let sexprs = read_all(src)?;
     let mut d = Directives::default();
     let mut rest = sexprs.as_slice();
+    let mut i = 0;
     while rest.len() > 1 {
-        match directive_from(&rest[0], 0) {
+        match directive_from(&rest[0], i) {
             Some(Ok((true, ns))) => {
                 if d.namespace.replace(ns).is_some() {
-                    return Err(Diagnostic::new(
-                        "parse.duplicate_namespace",
-                        "a source may have one `namespace`",
-                    ));
+                    return Err(duplicate_namespace(&AstPath::root(format!("form[{i}]"))));
                 }
             }
             Some(Ok((false, ns))) => d.uses.push(ns),
@@ -494,6 +498,7 @@ pub fn parse_eval(src: &str) -> Result<(Directives, Expr), Diagnostic> {
             None => break,
         }
         rest = &rest[1..];
+        i += 1;
     }
     match rest {
         [e] => Ok((d, expr_from(e, &AstPath::root("expr"))?)),

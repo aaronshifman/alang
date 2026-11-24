@@ -83,3 +83,52 @@ fn eval_sources_may_start_with_directives() {
         "parse.expected_one_expr"
     );
 }
+
+#[test]
+fn batches_hold_specs_and_laws() {
+    let b =
+        parse_batch("(namespace geo)\n(spec f : Int (prop p (fn () true)))\n(law l (fn () true))")
+            .unwrap();
+    assert_eq!(b.forms.len(), 2);
+    assert!(matches!(b.forms[0], Form::Spec(_)));
+    assert!(matches!(b.forms[1], Form::Law(_)));
+}
+
+#[test]
+fn directive_errors_are_precise() {
+    let codes = |src: &str| -> Vec<String> {
+        parse_batch(src)
+            .unwrap_err()
+            .into_iter()
+            .map(|d| d.code)
+            .collect()
+    };
+    assert_eq!(
+        codes("(spec f : Int (prop p (fn () true)))\n(use x)"),
+        vec!["parse.misplaced_directive"]
+    );
+    assert_eq!(
+        codes("(def)\n(use x)"),
+        vec!["parse.bad_toplevel", "parse.misplaced_directive"]
+    );
+    assert_eq!(codes("(use fn)"), vec!["parse.bad_form"]);
+    let d = parse_batch("(use a)\n(use)\n(def x 1)").unwrap_err();
+    assert_eq!(d[0].path.as_deref(), Some("form[1]"));
+    let d = parse_eval("(use a) (use) x").unwrap_err();
+    assert_eq!(d.code, "parse.bad_form");
+    assert_eq!(d.path.as_deref(), Some("form[1]"));
+    let d = parse_eval("(namespace a) (namespace b) x").unwrap_err();
+    assert_eq!(d.code, "parse.duplicate_namespace");
+    assert_eq!(d.path.as_deref(), Some("form[1]"));
+    assert_eq!(parse_eval("(use) 1").unwrap_err().code, "parse.bad_form");
+}
+
+#[test]
+fn edge_names_are_atomic() {
+    for n in [".", "a.", ".a"] {
+        assert_eq!(segments(n), vec![n]);
+        assert_eq!(namespace_of(n), "");
+        assert_eq!(last_segment(n), n);
+    }
+    assert_eq!(namespace_of("a..b.c"), "");
+}

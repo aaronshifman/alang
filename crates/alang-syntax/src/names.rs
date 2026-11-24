@@ -11,19 +11,20 @@ pub fn segments(name: &str) -> Vec<&str> {
     }
 }
 
+/// Splits a namespaced name at its last `.`; `None` for an atomic name.
+fn split_last(name: &str) -> Option<(&str, &str)> {
+    let (ns, last) = name.rsplit_once('.')?;
+    (!last.is_empty() && ns.split('.').all(|p| !p.is_empty())).then_some((ns, last))
+}
+
 /// The last segment: `std.list.Cons` → `Cons`.
 pub fn last_segment(name: &str) -> &str {
-    segments(name).last().copied().unwrap_or(name)
+    split_last(name).map_or(name, |(_, last)| last)
 }
 
 /// Everything before the last segment: `std.list.Cons` → `std.list`; `""` for an atomic name.
 pub fn namespace_of(name: &str) -> &str {
-    let segs = segments(name);
-    if segs.len() == 1 {
-        ""
-    } else {
-        &name[..name.len() - segs[segs.len() - 1].len() - 1]
-    }
+    split_last(name).map_or("", |(ns, _)| ns)
 }
 
 /// `name` in the namespace `ns` (`""` is the root).

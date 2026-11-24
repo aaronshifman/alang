@@ -71,6 +71,9 @@ fn bad_note_calls_are_rejected() {
     assert_eq!(code(c.note_edit("f", 9, "x")), "notes.unknown_id");
     assert_eq!(code(c.note_delete("f", 9)), "notes.unknown_id");
     assert_eq!(code(c.note_edit("f", 1, "")), "notes.empty");
+    assert_eq!(code(c.note_add("nope", "")), "store.not_found");
+    assert_eq!(code(c.note_edit("nope", 1, "x")), "store.not_found");
+    assert_eq!(code(c.note_delete("nope", 1)), "store.not_found");
 }
 
 #[test]
@@ -94,4 +97,31 @@ fn aliases_have_separate_notes() {
     c.define("(def g 1)").unwrap();
     c.note_add("f", "on f").unwrap();
     assert!(c.notes("g").unwrap().is_empty());
+}
+
+#[test]
+fn rename_moves_notes_and_their_ids() {
+    let mut c = cb();
+    c.define("(data (Box a) (MkBox a))\n(def f 1)").unwrap();
+    c.note_add("f", "a").unwrap();
+    c.note_add("f", "b").unwrap();
+    c.note_delete("f", 2).unwrap();
+    c.note_add("Box", "boxed").unwrap();
+    c.rename(Kind::Term, "f", "g").unwrap();
+    c.rename(Kind::Data, "Box", "Crate").unwrap();
+    let ns = c.notes("g").unwrap();
+    assert_eq!(
+        (ns.len(), ns[0].text.as_str(), ns[0].stale),
+        (1, "a", false)
+    );
+    assert_eq!(
+        c.note_add("g", "c").unwrap(),
+        3,
+        "the id sequence moved too"
+    );
+    assert_eq!(c.notes("Crate").unwrap()[0].text, "boxed");
+    // The old name is free and starts with no notes.
+    c.define("(def f 5)").unwrap();
+    assert!(c.notes("f").unwrap().is_empty());
+    assert_eq!(c.note_add("f", "fresh").unwrap(), 1);
 }

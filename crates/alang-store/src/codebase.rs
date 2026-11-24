@@ -16,6 +16,7 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
+use crate::notes;
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_term, rename_type};
 use crate::suggest_name;
@@ -950,6 +951,7 @@ impl Codebase {
         )
         .map_err(one)?;
         rename_todo(&tx, kind, old, new).map_err(one)?;
+        notes::rename_notes(&tx, kind, old, new).map_err(one)?;
         // Every other current binding whose source mentions `old` free: terms can only be
         // mentioned by terms; data types by both.
         let scopes: &[Kind] = match kind {

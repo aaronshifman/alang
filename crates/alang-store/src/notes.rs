@@ -201,6 +201,18 @@ fn set_next(conn: &Connection, kind: Kind, name: &str, next: u32) -> DbResult<()
     Ok(())
 }
 
+/// Files `(kind, old)`'s notes and id sequence under `new`.
+pub(crate) fn rename_notes(conn: &Connection, kind: Kind, old: &str, new: &str) -> DbResult<()> {
+    for sql in [
+        "UPDATE notes SET name = ?3 WHERE kind = ?1 AND name = ?2",
+        "UPDATE note_seq SET name = ?3 WHERE kind = ?1 AND name = ?2",
+    ] {
+        conn.execute(sql, params![kind.as_str(), old, new])
+            .map_err(internal)?;
+    }
+    Ok(())
+}
+
 impl Codebase {
     /// The notes on a current name, oldest first.
     pub fn notes(&self, name: &str) -> Result<Vec<Note>, Diagnostic> {
@@ -210,9 +222,9 @@ impl Codebase {
 
     /// Adds a note to a current name, stamped with its current member. Returns the note's id.
     pub fn note_add(&mut self, name: &str, text: &str) -> Result<u32, Diagnostic> {
-        let text = checked_text(name, text)?;
         let tx = self.conn.transaction().map_err(internal)?;
         let (kind, cur) = current(&tx, name)?;
+        let text = checked_text(name, text)?;
         let id = next_id(&tx, kind, name)?;
         let note = Note {
             id,
@@ -222,7 +234,10 @@ impl Codebase {
             stale: false,
         };
         insert(&tx, kind, name, &note)?;
-        set_next(&tx, kind, name, id + 1)?;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| internal("note ids are exhausted"))?;
+        set_next(&tx, kind, name, next)?;
         tx.commit().map_err(internal)?;
         Ok(id)
     }
@@ -230,10 +245,10 @@ impl Codebase {
     /// Replaces a note's text and re-stamps it with the name's current member, which clears
     /// staleness: editing a note says it has been re-checked.
     pub fn note_edit(&mut self, name: &str, id: u32, text: &str) -> Result<(), Diagnostic> {
+        let tx = self.conn.transaction().map_err(internal)?;
+        let (kind, cur) = current(&tx, name)?;
         let text = checked_text(name, text)?;
-        let (kind, cur) = current(&self.conn, name)?;
-        let n = self
-            .conn
+        let n = tx
             .execute(
                 "UPDATE notes SET text = ?4, at_hash = ?5, at_idx = ?6
                  WHERE kind = ?1 AND name = ?2 AND id = ?3",
@@ -243,14 +258,15 @@ impl Codebase {
         if n == 0 {
             return Err(unknown_id(name, id));
         }
+        tx.commit().map_err(internal)?;
         Ok(())
     }
 
     /// Deletes a note. Its id is not reused.
     pub fn note_delete(&mut self, name: &str, id: u32) -> Result<(), Diagnostic> {
-        let (kind, _) = current(&self.conn, name)?;
-        let n = self
-            .conn
+        let tx = self.conn.transaction().map_err(internal)?;
+        let (kind, _) = current(&tx, name)?;
+        let n = tx
             .execute(
                 "DELETE FROM notes WHERE kind = ?1 AND name = ?2 AND id = ?3",
                 params![kind.as_str(), name, id],
@@ -259,6 +275,7 @@ impl Codebase {
         if n == 0 {
             return Err(unknown_id(name, id));
         }
+        tx.commit().map_err(internal)?;
         Ok(())
     }
 }

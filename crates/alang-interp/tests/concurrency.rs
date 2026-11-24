@@ -499,3 +499,97 @@ fn a_fault_reraised_by_await_is_counted_once() {
         );
     }
 }
+
+const SLOW: &str = "(def slow (fn (ms v) (let ((u (sleep ms))) v)))\n\
+    (def noisy (fn (ms v) (let ((u (sleep ms)) (w (println \"late\"))) v)))\n";
+
+#[test]
+fn timeout() {
+    assert_eq!(value(SLOW, "(timeout 10 (fn () 7))"), "(Some 7)");
+    assert_eq!(
+        value(SLOW, "(timeout 1000 (fn () (slow 10 1)))"),
+        "(Some 1)"
+    );
+    assert_eq!(
+        all_seeds(SLOW, "(timeout 10 (fn () (noisy 1000 1)))").unwrap(),
+        ("(None)".into(), String::new())
+    );
+    // Completion at the deadline wins (R10).
+    assert_eq!(value(SLOW, "(timeout 10 (fn () (slow 10 1)))"), "(Some 1)");
+    assert_eq!(
+        value(
+            SLOW,
+            "(let ((r (timeout 50 (fn () (slow 100 1))))) (now-ms))"
+        ),
+        "50"
+    );
+    assert_eq!(
+        fault(SLOW, "(timeout 10 (fn () (panic \"x\")))").code,
+        "eval.panic"
+    );
+    assert_eq!(
+        fault("", "(let ((r (ref 1))) (timeout 10 (fn () (ref-get r))))").code,
+        "task.not_sendable"
+    );
+}
+
+#[test]
+fn race() {
+    assert_eq!(
+        all_seeds(SLOW, "(race (fn () (slow 10 1)) (fn () (noisy 20 2)))").unwrap(),
+        ("(Left 1)".into(), String::new())
+    );
+    assert_eq!(
+        value(SLOW, "(race (fn () (noisy 30 1)) (fn () (slow 20 \"b\")))"),
+        "(Right \"b\")"
+    );
+    assert_eq!(
+        fault(SLOW, "(race (fn () (panic \"x\")) (fn () (slow 10 2)))").code,
+        "eval.panic"
+    );
+    // Two immediate finishers: either may win, but each seed decides the same way every time.
+    let c = codebase("");
+    let outs: BTreeSet<String> = (0..50)
+        .map(|seed| {
+            once(&c, "(race (fn () 1) (fn () 2))", &cfg(seed))
+                .unwrap()
+                .0
+        })
+        .collect();
+    assert!(outs.is_subset(&["(Left 1)".to_string(), "(Right 2)".to_string()].into()));
+}
+
+#[test]
+fn a_cancelled_timeout_cancels_its_child() {
+    let d = fault(
+        SLOW,
+        "(scope (fn (s) (let ((a (spawn s (fn () (timeout 1000 (fn () (noisy 500 1)))))) \
+         (b (spawn s (fn () (let ((u (sleep 10))) (panic \"boom\")))))) unit)))",
+    );
+    assert_eq!(d.code, "eval.panic");
+    assert!(!d.hint.unwrap_or_default().contains("late"));
+}
+
+#[test]
+fn a_finished_timeout_leaves_no_deadline_behind() {
+    // On the real clock, a stale late timer would make the scheduler sleep until it before
+    // finding the deadlock.
+    let c = codebase("");
+    let real = Config {
+        real_clock: true,
+        ..cfg(0)
+    };
+    let start = std::time::Instant::now();
+    let d = once(
+        &c,
+        "(let ((r (timeout 3000 (fn () (let ((y (yield))) 1)))) (c (chan 0))) (recv c))",
+        &real,
+    )
+    .unwrap_err();
+    assert_eq!(d.code, "deadlock");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+}

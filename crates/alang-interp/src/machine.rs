@@ -250,6 +250,7 @@ pub fn run_applied(
         cur: 0,
         runnable: Vec::new(),
         timers: BTreeSet::new(),
+        deadlines: BTreeSet::new(),
         rng: Rng::new(config.seed),
         clock: Clock::new(config.real_clock),
         groups: Vec::new(),
@@ -338,6 +339,8 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) runnable: Vec<TaskId>,
     /// `(deadline, task)`, earliest first; entries that don't match the task's `timer` are stale.
     pub(crate) timers: BTreeSet<(u64, TaskId)>,
+    /// Late timers: `timeout` deadlines, which fire only when no task is runnable (C2 plan, R10).
+    pub(crate) deadlines: BTreeSet<(u64, TaskId)>,
     pub(crate) rng: Rng,
     pub(crate) clock: Clock,
     pub(crate) groups: Vec<Group>,
@@ -660,6 +663,26 @@ impl<'p> Machine<'p, '_, '_> {
                 }
                 let f = self.get(args[0]);
                 return self.scope(dst, f);
+            }
+            Op::Prim {
+                prim: Prim::Timeout,
+                args,
+            } => {
+                if let Some(s) = self.yield_point()? {
+                    return Ok(s);
+                }
+                let (ms, f) = (self.int(self.get(args[0]))?, self.get(args[1]));
+                return self.timeout(dst, ms, f);
+            }
+            Op::Prim {
+                prim: Prim::Race,
+                args,
+            } => {
+                if let Some(s) = self.yield_point()? {
+                    return Ok(s);
+                }
+                let (f, g) = (self.get(args[0]), self.get(args[1]));
+                return self.race(dst, f, g);
             }
             Op::Prim {
                 prim: Prim::WithMutex,
@@ -998,7 +1021,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// A prelude constructor applied to owned `fields`.
-    fn pctor(&mut self, c: PreludeCtor, fields: Vec<Word>) -> Word {
+    pub(crate) fn pctor(&mut self, c: PreludeCtor, fields: Vec<Word>) -> Word {
         let tag = *self
             .prog
             .prelude
@@ -1354,17 +1377,11 @@ impl<'p> Machine<'p, '_, '_> {
             Recv => return self.recv(a[0]),
             Close => self.close(a[0])?,
             Mutex => self.mutex(a[0])?,
-            Scope | WithMutex => unreachable!("dispatched in op"),
+            Scope | WithMutex | Timeout | Race => unreachable!("dispatched in op"),
             Cancel => {
                 let id = self.task_of(a[0])?;
                 self.request_cancel(id);
                 Word::UNIT
-            }
-            Timeout | Race => {
-                return Err(Fault::internal(format!(
-                    "`{}` is not implemented yet",
-                    p.name()
-                )));
             }
             Exit => return Ok(PrimResult::Exit(self.int(a[0])?)),
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),

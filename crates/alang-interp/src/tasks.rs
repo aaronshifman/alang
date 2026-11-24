@@ -68,8 +68,20 @@ pub(crate) enum Finish {
     Faulted(Fault),
 }
 
-/// The tasks a `scope` started, and the scope body's value while its owner waits for them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum GroupKind {
+    Scope,
+    /// One task, given up on at `deadline` (clock ms).
+    Timeout {
+        deadline: u64,
+    },
+    /// Two tasks; the first to end wins.
+    Race,
+}
+
+/// The tasks a `scope`, `timeout` or `race` started, and the scope body's value while its owner waits for them.
 pub(crate) struct Group {
+    pub kind: GroupKind,
     /// The task that opened the scope.
     pub owner: TaskId,
     pub children: Vec<TaskId>,
@@ -86,6 +98,10 @@ pub(crate) struct Group {
     pub fault: Option<Fault>,
     /// How many later faults of its tasks were dropped in favour of `fault`.
     pub suppressed: usize,
+    /// The first task to end.
+    pub first: Option<TaskId>,
+    /// The handles of a `timeout` or `race`'s tasks, owned by the group.
+    pub handles: Vec<Word>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

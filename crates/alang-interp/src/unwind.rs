@@ -26,6 +26,7 @@ impl Machine<'_, '_, '_> {
         t.sleep_until = None;
         if let Some(at) = t.timer.take() {
             self.timers.remove(&(at, me));
+            self.deadlines.remove(&(at, me));
         }
         self.leave_channel(me);
     }

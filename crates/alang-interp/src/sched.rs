@@ -78,6 +78,21 @@ impl Machine<'_, '_, '_> {
         self.timers.insert((at, t));
     }
 
+    /// Wakes the current task at `at`, but only once nothing else can run at that instant.
+    pub(crate) fn set_deadline(&mut self, at: u64) {
+        let t = self.cur;
+        self.task_mut().timer = Some(at);
+        self.deadlines.insert((at, t));
+    }
+
+    /// Drops the current task's pending late timer, if any, so none is left behind.
+    pub(crate) fn clear_deadline(&mut self) {
+        let t = self.cur;
+        if let Some(at) = self.task_mut().timer.take() {
+            self.deadlines.remove(&(at, t));
+        }
+    }
+
     /// Makes a parked task runnable. Wakes may be spurious: every wait re-checks its condition.
     pub(crate) fn wake_task(&mut self, t: TaskId) {
         if let State::Parked(w) = self.tasks[t as usize].state {
@@ -106,14 +121,20 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Wakes the tasks whose timers are due.
-    fn fire_timers(&mut self) {
+    /// Wakes the tasks whose timers are due: the late ones (`deadlines`) if `late`.
+    fn fire(&mut self, late: bool) {
         let now = self.clock.now();
-        while let Some(&(at, t)) = self.timers.first() {
+        loop {
+            let set = if late {
+                &mut self.deadlines
+            } else {
+                &mut self.timers
+            };
+            let Some(&(at, t)) = set.first() else { break };
             if at > now {
                 break;
             }
-            self.timers.pop_first();
+            set.pop_first();
             if self.tasks[t as usize].timer == Some(at) {
                 self.tasks[t as usize].timer = None;
                 self.wake_task(t);
@@ -122,17 +143,26 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Chooses the next task, with the seeded generator, and switches to it. When none is
-    /// runnable, time moves to the next timer; with no timer either, every task is blocked.
+    /// runnable, late timers fire, then time moves to the next timer of either kind; with no
+    /// timer at all, every task is blocked.
     pub(crate) fn schedule(&mut self) -> Result<(), Fault> {
         loop {
-            self.fire_timers();
+            self.fire(false);
+            if self.runnable.is_empty() {
+                self.fire(true);
+            }
             if !self.runnable.is_empty() {
                 let i = self.rng.below(self.runnable.len());
                 let t = self.runnable.swap_remove(i);
                 self.switch_to(t);
                 return Ok(());
             }
-            let Some(&(at, _)) = self.timers.first() else {
+            let next = [self.timers.first(), self.deadlines.first()]
+                .into_iter()
+                .flatten()
+                .map(|e| e.0)
+                .min();
+            let Some(at) = next else {
                 return Err(self.deadlock());
             };
             self.wait_until(at)?;

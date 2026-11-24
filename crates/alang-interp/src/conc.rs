@@ -1,13 +1,14 @@
-//! The concurrency primitives (spec §3.3–3.4) and the groups behind `scope`.
+//! The concurrency primitives (spec §3.3–3.4) and the groups behind `scope`, `timeout` and
+//! `race`.
 
 use std::collections::VecDeque;
 
-use alang_lower::Var;
+use alang_lower::{PreludeCtor, Var};
 
 use crate::budget::Fault;
 use crate::heap::{Chan, Obj};
 use crate::machine::{Machine, PrimResult, Ret, Step};
-use crate::tasks::{Finish, Group, GroupId, Key, State, Task, TaskId, Unwind, Wait};
+use crate::tasks::{Finish, Group, GroupId, GroupKind, Key, State, Task, TaskId, Unwind, Wait};
 use crate::unwind::with_suppressed;
 use crate::value::{Decoded, Word};
 
@@ -20,8 +21,9 @@ pub(crate) fn not_sendable(what: &str) -> Fault {
 }
 
 impl Machine<'_, '_, '_> {
-    fn new_group(&mut self) -> GroupId {
+    fn new_group(&mut self, kind: GroupKind) -> GroupId {
         self.groups.push(Group {
+            kind,
             owner: self.cur,
             children: Vec::new(),
             open: true,
@@ -31,18 +33,76 @@ impl Machine<'_, '_, '_> {
             closing: false,
             fault: None,
             suppressed: 0,
+            first: None,
+            handles: Vec::new(),
         });
         (self.groups.len() - 1) as GroupId
     }
 
     /// `(scope f)`: calls `f` with a new scope; `group_wait` ends it.
     pub(crate) fn scope(&mut self, dst: Var, f: Word) -> Result<Step, Fault> {
-        let g = self.new_group();
+        let g = self.new_group(GroupKind::Scope);
         let s = self.heap.alloc(Obj::Scope(g));
         self.heap.inc(f)?;
         let fun = self.closure_fun(f)?;
         self.push(fun, &[f, s], Ret::Scope(g, dst))?;
         Ok(Step::Go)
+    }
+
+    /// Starts a `timeout` or `race` group running `thunks`, and waits for it.
+    fn start_group(
+        &mut self,
+        dst: Var,
+        kind: GroupKind,
+        thunks: &[Word],
+        what: &str,
+    ) -> Result<Step, Fault> {
+        // Check everything that can fail before starting any task, so a group is never left
+        // with running tasks and no owner waiting for it.
+        if thunks.iter().any(|f| self.heap.mutable_reachable(*f)) {
+            return Err(not_sendable(what));
+        }
+        if self.live + thunks.len() > self.max_tasks {
+            return Err(Fault::new(
+                "eval.too_many_tasks",
+                format!("more than {} tasks would be alive at once", self.max_tasks),
+            ));
+        }
+        let g = self.new_group(kind);
+        self.groups[g as usize].dst = dst;
+        for f in thunks {
+            let h = self.spawn_into(g, *f, what)?;
+            self.groups[g as usize].handles.push(h);
+        }
+        self.group_wait(g)
+    }
+
+    /// `(timeout ms f)`.
+    pub(crate) fn timeout(&mut self, dst: Var, ms: i64, f: Word) -> Result<Step, Fault> {
+        let deadline = self
+            .clock
+            .now()
+            .saturating_add(ms.max(0) as u64)
+            .min(alang_syntax::INT_MAX as u64);
+        self.start_group(
+            dst,
+            GroupKind::Timeout { deadline },
+            &[f],
+            "`timeout`'s thunk",
+        )
+    }
+
+    /// `(race f g)`.
+    pub(crate) fn race(&mut self, dst: Var, f: Word, g: Word) -> Result<Step, Fault> {
+        self.start_group(dst, GroupKind::Race, &[f, g], "`race`'s thunk")
+    }
+
+    /// Takes a finished task's value out of its handle (owned), if it has one.
+    fn take_result(&mut self, h: Word) -> Option<Word> {
+        match self.heap.get_mut(h) {
+            Some(Obj::Task { result, .. }) => result.take(),
+            _ => None,
+        }
     }
 
     pub(crate) fn group_of(&self, s: Word) -> Result<GroupId, Fault> {
@@ -135,7 +195,8 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Marks `t` done, drops the machine's reference to its handle, and wakes its waiters. A
-    /// fault fails its scope: the other tasks are cancelled, and so is the owner (C2 plan, R9).
+    /// fault fails its group: the other tasks are cancelled, and a scope's owner is too (C2 plan,
+    /// R9). The first task to end wins a `race`: the other is cancelled.
     pub(crate) fn end_task(&mut self, t: TaskId, fin: Finish) -> Result<(), Fault> {
         let task = &mut self.tasks[t as usize];
         task.state = State::Done;
@@ -154,8 +215,16 @@ impl Machine<'_, '_, '_> {
                 }
                 let owner = grp.owner;
                 self.cancel_children(g);
-                // The owner unwinds to the scope, where the cancellation becomes this fault.
-                self.request_cancel(owner);
+                // A scope's owner unwinds to the scope, where the cancellation becomes this
+                // fault. A `timeout` or `race` owner is already waiting, and sees the fault.
+                if self.groups[g as usize].kind == GroupKind::Scope {
+                    self.request_cancel(owner);
+                }
+            }
+            let grp = &mut self.groups[g as usize];
+            grp.first.get_or_insert(t);
+            if grp.kind == GroupKind::Race {
+                self.cancel_children(g);
             }
             self.wake(Key::Group(g));
         }
@@ -170,15 +239,29 @@ impl Machine<'_, '_, '_> {
             .all(|c| self.tasks[*c as usize].state == State::Done)
     }
 
-    /// The owner's wait at the end of group `g`, a yield point: the scope body's value is
-    /// delivered once every task in the scope has ended. A fault in one of them, or a
-    /// cancellation of the owner, cancels the rest first.
+    /// The owner's wait at the end of group `g`, a yield point. It is ready once every task
+    /// of a scope has ended, once a `timeout`'s task has ended or its deadline has passed, or
+    /// once a `race`'s first task has ended. A fault in one of them, or a cancellation of the
+    /// owner, also makes it ready. The remaining tasks are then cancelled and waited for.
     pub(crate) fn group_wait(&mut self, g: GroupId) -> Result<Step, Fault> {
         let grp = &self.groups[g as usize];
-        let ready = self.task().cancel || grp.closing || grp.fault.is_some() || self.group_done(g);
+        let ready = self.task().cancel
+            || grp.closing
+            || grp.fault.is_some()
+            || match grp.kind {
+                GroupKind::Scope => self.group_done(g),
+                GroupKind::Timeout { deadline } => {
+                    self.group_done(g) || self.clock.now() >= deadline
+                }
+                GroupKind::Race => grp.first.is_some(),
+            };
         if !ready {
+            if let GroupKind::Timeout { deadline } = grp.kind {
+                self.set_deadline(deadline);
+            }
             return Ok(Step::Park(Wait::Group(g)));
         }
+        self.clear_deadline();
         if !self.groups[g as usize].closing {
             self.groups[g as usize].closing = true;
             self.cancel_children(g);
@@ -189,8 +272,8 @@ impl Machine<'_, '_, '_> {
         self.close_group(g)
     }
 
-    /// Every task of `g` has ended: deliver the body's value, or the first fault, or unwind if
-    /// the owner was cancelled.
+    /// Every task of `g` has ended: deliver the group's value, or the first fault, or unwind
+    /// if the owner was cancelled.
     fn close_group(&mut self, g: GroupId) -> Result<Step, Fault> {
         let cancel = self.task().cancel;
         let grp = &mut self.groups[g as usize];
@@ -198,9 +281,15 @@ impl Machine<'_, '_, '_> {
         let pending = grp.pending.take();
         let fault = grp.fault.take().map(|f| with_suppressed(f, grp.suppressed));
         let dst = grp.dst;
+        let handles = std::mem::take(&mut grp.handles);
+        let (kind, first) = (grp.kind, grp.first);
+        let children = grp.children.clone();
         if fault.is_some() || cancel {
             if let Some(v) = pending {
                 self.heap.dec(v)?;
+            }
+            for h in handles {
+                self.heap.dec(h)?;
             }
             if let Some(f) = fault {
                 return Err(f);
@@ -208,7 +297,35 @@ impl Machine<'_, '_, '_> {
             self.begin_unwind(Unwind::Cancel);
             return Ok(Step::Go);
         }
-        let v = pending.ok_or_else(|| Fault::internal("a scope ended without its body's value"))?;
+        let v =
+            match kind {
+                GroupKind::Scope => pending
+                    .ok_or_else(|| Fault::internal("a scope ended without its body's value"))?,
+                GroupKind::Timeout { .. } => {
+                    // A task cancelled at the deadline has no value; one that completed has (R16).
+                    let r = handles.first().and_then(|h| self.take_result(*h));
+                    self.option(r)
+                }
+                GroupKind::Race => {
+                    let w = first.ok_or_else(|| Fault::internal("a race ended with no winner"))?;
+                    let i = children.iter().position(|c| *c == w).ok_or_else(|| {
+                        Fault::internal("a race's winner is not one of its tasks")
+                    })?;
+                    let r = handles
+                        .get(i)
+                        .and_then(|h| self.take_result(*h))
+                        .ok_or_else(|| Fault::internal("a race's winner has no value"))?;
+                    let c = if i == 0 {
+                        PreludeCtor::Left
+                    } else {
+                        PreludeCtor::Right
+                    };
+                    self.pctor(c, vec![r])
+                }
+            };
+        for h in handles {
+            self.heap.dec(h)?;
+        }
         self.set(dst, v);
         Ok(Step::Yield)
     }

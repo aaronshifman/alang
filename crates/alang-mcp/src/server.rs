@@ -62,11 +62,12 @@ Workflow:
      eval's limits: 10000000 steps and 5 s by default (`max_steps`, `timeout_ms`), a heap of about 50000000 words,
      and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
   3. `update` a name with a new form. Dependents are re-checked; the ones that break go to `todo`.
+     Update a spec with `update {name: TARGET, source: (spec TARGET ...)}`; type variables in properties are tested at Int.
   4. `build` a definition of type (-> Unit Unit) into a native executable.
   Explore with `ls`, `view`, `find` (by type), `dependents`, `dependencies`, `history`; `rename` renames; `check` runs uncached checks (pass `seed` to re-run; `unchecked` = out of time or blocked by `todo`).
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
-  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, eval.*, build.*, mcp.*, internal).
+  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, eval.*, build.*, mcp.*, internal).
   Paths locate the error in the definition's syntax tree. A failed call changes nothing.
 Calls are processed one at a time; pipelined requests may run in any order, so wait for each reply before the next."#;
 
@@ -223,7 +224,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. It also lists `spec.unimplemented`, `spec.type_mismatch` and `spec.failed` entries (a spec without an implementation, a definition that does not fit its spec, a failing property), which a `define` can create too. Fix each with `update`. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. It also lists `spec.unimplemented`, `spec.type_mismatch` and `spec.failed` entries (a spec without an implementation, a definition that does not fit its spec, a failing property), which a `define` can create too. Fix `spec.unimplemented` with `define`, and the rest with `update`. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::TodoParams>()
     )]
     async fn todo(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

@@ -18,9 +18,10 @@ mod props;
 mod refs;
 mod rename;
 mod scratch;
-mod view;
-// Used by the resolver, printer and namespace rename, which arrive in later tasks.
+// Wired into define, update and view in a later task.
 #[allow(dead_code)]
+mod resolve;
+mod view;
 mod walk;
 
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};

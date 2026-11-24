@@ -109,10 +109,16 @@ impl Machine<'_, '_, '_> {
         // The body never returned, so the group holds no value of it.
         debug_assert!(grp.pending.is_none());
         let suppressed = grp.suppressed;
-        if let Some(f) = grp.fault.take()
-            && !matches!(self.task().unwinding, Some(Unwind::Fault(_)))
-        {
-            self.task_mut().unwinding = Some(Unwind::Fault(with_suppressed(f, suppressed)));
+        if let Some(f) = grp.fault.take() {
+            if matches!(self.task().unwinding, Some(Unwind::Fault(_))) {
+                // The owner's own fault stays; this child fault is counted in its message.
+                if let Some(Unwind::Fault(own)) = self.task_mut().unwinding.take() {
+                    self.task_mut().unwinding =
+                        Some(Unwind::Fault(with_suppressed(own, suppressed + 1)));
+                }
+            } else {
+                self.task_mut().unwinding = Some(Unwind::Fault(with_suppressed(f, suppressed)));
+            }
         }
         Ok(Step::Go)
     }

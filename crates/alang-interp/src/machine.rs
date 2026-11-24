@@ -1396,7 +1396,9 @@ impl<'p> Machine<'p, '_, '_> {
             Recv => return self.recv(a[0]),
             Close => self.close(a[0])?,
             Mutex => self.mutex(a[0])?,
-            Scope | WithMutex | Timeout | Race => unreachable!("dispatched in op"),
+            Scope | WithMutex | Timeout | Race => {
+                return Err(Fault::internal("a group primitive reached prim dispatch"));
+            }
             Cancel => {
                 let id = self.task_of(a[0])?;
                 self.request_cancel(id);

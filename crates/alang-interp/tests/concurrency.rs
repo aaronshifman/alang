@@ -728,3 +728,43 @@ fn reading_a_caf_another_task_computes_inside_a_mutex_faults() {
     );
     assert_eq!(e.code, "mutex.yield_while_locked");
 }
+
+#[test]
+fn a_body_fault_counts_child_faults_dropped_while_draining() {
+    let expr = "(scope (fn (s) (let ((a (spawn s (fn () (panic \"child\"))))) (panic \"body\"))))";
+    let mut noted = 0;
+    for seed in 0..50 {
+        let d = once(&codebase(""), expr, &cfg(seed)).unwrap_err();
+        assert_eq!(d.code, "eval.panic", "seed {seed}");
+        assert!(d.message.starts_with("body"), "seed {seed}: {}", d.message);
+        if d.message.contains("(and 1 more fault(s) in other tasks)") {
+            noted += 1;
+        }
+    }
+    eprintln!("noted on {noted}/50 seeds");
+    assert_eq!(noted, 50);
+}
+
+#[test]
+fn not_sendable_message_is_exact() {
+    let d = fault(
+        "",
+        "(let ((r (ref 0))) (scope (fn (s) (await (spawn s (fn () (ref-get r)))))))",
+    );
+    assert_eq!(
+        d.message,
+        "`spawn`'s thunk holds a Ref or Array, so it cannot be shared with another task"
+    );
+}
+
+#[test]
+fn yield_while_locked_message_is_exact() {
+    let d = fault(
+        "",
+        "(let ((m (mutex 0))) (with-mutex m (fn (n) (Pair n (yield)))))",
+    );
+    assert_eq!(
+        d.message,
+        "a with-mutex callback reached a yield point (IO, sleep, yield, await, send, recv, scope, timeout, race or with-mutex)"
+    );
+}

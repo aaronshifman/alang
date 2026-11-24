@@ -72,6 +72,14 @@ pub struct Viewed {
     pub source: String,
 }
 
+/// A current name and the canonical source of the form bound to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub kind: Kind,
+    pub name: String,
+    pub source: String,
+}
+
 type Res<T> = Result<T, Vec<Diagnostic>>;
 
 fn one(d: Diagnostic) -> Vec<Diagnostic> {
@@ -1230,11 +1238,54 @@ impl Codebase {
             .map(|(kind, name, reason)| TodoItem { kind, name, reason })
             .collect())
     }
+
+    /// Every current name with its canonical source: data types first, then terms, each sorted
+    /// by name. Fails with `export.todo_pending` while todo has entries, because those names
+    /// point at old, unnamed members that source text cannot express.
+    pub fn sources(&self) -> Result<Vec<Source>, Diagnostic> {
+        let pending = todos(&self.conn)?;
+        if !pending.is_empty() {
+            let names: Vec<String> = pending.iter().map(|(_, n, _)| format!("`{n}`")).collect();
+            return Err(Diagnostic::new(
+                "export.todo_pending",
+                format!("these names still need work: {}", names.join(", ")),
+            )
+            .hint("fix or update them (see `todo`), then export again"));
+        }
+        let mut out = Vec::new();
+        for kind in [Kind::Data, Kind::Term] {
+            for (name, _) in names(&self.conn, kind)? {
+                let source = name_source(&self.conn, kind, &name)?
+                    .ok_or_else(|| internal(format!("`{name}` has no source")))?;
+                out.push(Source { kind, name, source });
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `sources` lists every current name with its canonical source, data types first, each kind
+    /// sorted by name, and refuses while todo has entries.
+    #[test]
+    fn sources_lists_names_and_refuses_todo() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(data (Box a) (MkBox a))\n(def g (f 1))\n(def f (fn (x) (MkBox x)))")
+            .unwrap();
+        let s = c.sources().unwrap();
+        let keys: Vec<(Kind, &str)> = s.iter().map(|s| (s.kind, s.name.as_str())).collect();
+        assert_eq!(keys, vec![(Kind::Data, "Box"), (Kind::Term, "f"), (Kind::Term, "g")]);
+        assert!(s[0].source.starts_with("(data (Box a)"), "{}", s[0].source);
+        assert!(s[1].source.starts_with("(def f "), "{}", s[1].source);
+        // A type-changing update leaves `g` in todo.
+        c.update("f", "(def f (fn (x) x))").unwrap();
+        let d = c.sources().unwrap_err();
+        assert_eq!(d.code, "export.todo_pending");
+        assert!(d.message.contains("`g`"), "{}", d.message);
+    }
 
     /// Past the cap on group moves, an update fails with `store.update_cycle`, names the names
     /// that moved most, and changes nothing.

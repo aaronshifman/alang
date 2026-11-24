@@ -16,7 +16,7 @@ mod rename;
 mod view;
 
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};
-pub use codebase::{Codebase, Defined, Item, Moved, TodoItem, Updated, Viewed};
+pub use codebase::{Codebase, Defined, Item, Moved, Source, TodoItem, Updated, Viewed};
 pub use context::EvalContext;
 pub use db::{Kind, LogEntry, MemberRef};
 pub use decode::{DecodeError, decode_data_group, decode_term_group};

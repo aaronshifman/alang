@@ -659,3 +659,80 @@ fn note_commands_and_find() {
     assert!(stderr(&o).contains("cli.no_codebase"), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const WEAK_SORT: &str = "(data (List a) (Nil) (Cons a (List a)))
+(def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))
+(def sort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (insert x (sort r))))))
+(def sorted? (fn (xs) (match xs ((Nil) true) ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (<= x y) (sorted? r) false)))))))
+(spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) (sorted? (sort xs)))))
+(law sort-sorted (fn (xs) (sorted? (sort xs))))";
+
+#[test]
+fn lock_unlock_and_adequacy() {
+    let dir = temp_dir("lock");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, WEAK_SORT).unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    assert!(
+        alang(&["define", "--codebase", db, src.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    let o = alang(&["lock", "--codebase", db, "sort"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stdout(&o).starts_with("locked spec sort/sorted"),
+        "{}",
+        stdout(&o)
+    );
+    let o = alang(&["locks", "--codebase", db]);
+    assert!(
+        stdout(&o).starts_with("spec sort/sorted locked "),
+        "{}",
+        stdout(&o)
+    );
+    let o = alang(&["unlock", "--codebase", db, "sort"]);
+    assert_eq!(stdout(&o), "unlocked sort/sorted\n");
+    assert_eq!(stdout(&alang(&["locks", "--codebase", db])), "");
+    assert_eq!(
+        alang(&["lock", "--codebase", db, "insert"]).status.code(),
+        Some(1)
+    );
+
+    let o = alang(&["check", "--codebase", db, "--adequacy", "sort"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.starts_with("sort: 1/2 mutants killed"), "{out}");
+    assert!(
+        out.contains("survived arm.body at sort/body/fn-body"),
+        "{out}"
+    );
+    let o = alang(&[
+        "check",
+        "--codebase",
+        db,
+        "--adequacy",
+        "--target",
+        "sort",
+        "sort-sorted",
+    ]);
+    assert!(
+        stdout(&o).starts_with("sort-sorted: 1/2 mutants killed"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(
+        alang(&["check", "--codebase", db, "--adequacy"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        alang(&["eval", "--codebase", db, "--adequacy", "1"])
+            .status
+            .code(),
+        Some(2)
+    );
+}

@@ -5,6 +5,10 @@
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> '<expr>'
 //! alang check  --codebase <file> [name] [--trials n] [--seed s|random]
+//! alang check  --codebase <file> --adequacy [--target <def>] <name>
+//! alang lock   --codebase <file> <name>
+//! alang unlock --codebase <file> <name>
+//! alang locks  --codebase <file>
 //! alang notes  --codebase <file> <name>
 //! alang note   add  --codebase <file> <name> <text-file|->
 //! alang note   edit --codebase <file> <name> <id> <text-file|->
@@ -40,6 +44,10 @@ const USAGE: &str = "usage:
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> '<expr>'
   alang check  --codebase <file> [name] [--trials n] [--seed s|random]
+  alang check  --codebase <file> --adequacy [--target <def>] <name>
+  alang lock   --codebase <file> <name>
+  alang unlock --codebase <file> <name>
+  alang locks  --codebase <file>
   alang notes  --codebase <file> <name>
   alang note   add  --codebase <file> <name> <text-file|->
   alang note   edit --codebase <file> <name> <id> <text-file|->
@@ -52,6 +60,8 @@ const USAGE: &str = "usage:
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless every property passed.
+
+`lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 if any mutant survives.
 
 `export` writes one canonical source file per name under <dir> (for git), and notes as
 Markdown under <dir>/docs; it refuses while `todo` has entries. `import` builds a new
@@ -73,6 +83,10 @@ struct Args {
     seed: Option<String>,
     /// `--docs` was given (`find` searches note text).
     docs: bool,
+    /// `--adequacy` was given (`check` mutates the implementation).
+    adequacy: bool,
+    /// `--target <def>` (`check --adequacy` on a law).
+    target: Option<String>,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -116,6 +130,8 @@ fn parse(rest: &[String]) -> Result<Args, String> {
                 );
             }
             "--seed" if flags => a.seed = Some(value(arg)?),
+            "--adequacy" if flags => a.adequacy = true,
+            "--target" if flags => a.target = Some(value(arg)?),
             s if flags && s.starts_with("--") => return Err(format!("unknown flag `{s}`")),
             _ => a.positional.push(arg.clone()),
         }
@@ -274,6 +290,12 @@ fn check_line(r: &alang_check::CheckResult) -> String {
     if let Some(f) = &r.fault {
         s.push_str(&format!(" ({f})"));
     }
+    if r.drifted {
+        s.push_str(" [drifted: re-approve with `alang lock`]");
+    }
+    for w in &r.warnings {
+        s.push_str(&format!("; warning {}: {}", w.code, w.message));
+    }
     s
 }
 
@@ -316,6 +338,106 @@ fn check(
         println!("{}", line.as_str().unwrap_or_default());
     }
     Ok(if v["failed"].as_bool().unwrap_or(false) {
+        ExitCode::from(ERROR)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn lock(codebase: PathBuf, name: String, on: bool) -> Result<ExitCode, ExitCode> {
+    let w = open_existing(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let lines: Vec<String> = if on {
+            st.cb
+                .lock(&name)
+                .map_err(|d| vec![d])?
+                .iter()
+                .map(|l| {
+                    format!(
+                        "locked {} {} at {}",
+                        l.kind.as_str(),
+                        l.name,
+                        l.at.hash.short()
+                    )
+                })
+                .collect()
+        } else {
+            let gone = st.cb.unlock(&name).map_err(|d| vec![d])?;
+            if gone.is_empty() {
+                vec![format!("nothing under `{name}` was locked")]
+            } else {
+                gone.iter().map(|n| format!("unlocked {n}")).collect()
+            }
+        };
+        Ok(json!(lines))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    for line in v.as_array().into_iter().flatten() {
+        println!("{}", line.as_str().unwrap_or_default());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn locks(codebase: PathBuf) -> Result<ExitCode, ExitCode> {
+    let w = open_existing(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let ls = st.cb.locks().map_err(|d| vec![d])?;
+        Ok(json!(
+            ls.iter()
+                .map(|l| format!(
+                    "{} {} {} {}",
+                    l.kind.as_str(),
+                    l.name,
+                    l.state.as_str(),
+                    l.locked_at
+                ))
+                .collect::<Vec<_>>()
+        ))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    for line in v.as_array().into_iter().flatten() {
+        println!("{}", line.as_str().unwrap_or_default());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn adequacy(
+    codebase: PathBuf,
+    name: String,
+    target: Option<String>,
+    trials: Option<u32>,
+) -> Result<ExitCode, ExitCode> {
+    let w = open_existing(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let mut cfg = alang_check::adequacy::AdequacyConfig {
+            time: std::time::Duration::from_secs(600),
+            ..Default::default()
+        };
+        if let Some(n) = trials {
+            cfg.check.trials = n.max(1);
+        }
+        // `ALANG_CHECK_TIME_MS` overrides the budget, as for `check`.
+        cfg.time = st.check_budget(cfg.time);
+        let a = alang_check::adequacy::adequacy(&mut st.cb, &name, target.as_deref(), &cfg)
+            .map_err(|d| vec![d])?;
+        let mut lines = vec![format!("{}: {}/{} mutants killed", a.name, a.killed, a.run)];
+        if a.unrun > 0 {
+            lines.push(format!("{} mutants not run (out of time)", a.unrun));
+        }
+        if let Some(w) = &a.warning {
+            lines.push(format!("warning: {w}"));
+        }
+        for s in &a.survived {
+            lines.push(format!("survived {} at {}:", s.operator, s.path));
+            lines.extend(s.diff.lines().map(|l| format!("  {l}")));
+        }
+        Ok(json!({ "lines": lines, "survived": !a.survived.is_empty() }))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    for line in v["lines"].as_array().into_iter().flatten() {
+        println!("{}", line.as_str().unwrap_or_default());
+    }
+    Ok(if v["survived"].as_bool().unwrap_or(false) {
         ExitCode::from(ERROR)
     } else {
         ExitCode::SUCCESS
@@ -540,6 +662,12 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     if a.docs && cmd.as_str() != "find" {
         return Err(usage("only `find` takes `--docs`"));
     }
+    if (a.adequacy || a.target.is_some()) && cmd.as_str() != "check" {
+        return Err(usage("only `check` takes `--adequacy` and `--target`"));
+    }
+    if a.target.is_some() && !a.adequacy {
+        return Err(usage("`--target` needs `--adequacy`"));
+    }
     let Some(codebase) = a.codebase.clone() else {
         return Err(usage("missing `--codebase <file>`"));
     };
@@ -598,7 +726,23 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             if a.main.is_some() || a.out.is_some() {
                 return Err(usage("`check` takes no `--main` or `-o`"));
             }
+            if a.adequacy {
+                let Some(name) = a.positional.first().cloned() else {
+                    return Err(usage("`check --adequacy` needs a name"));
+                };
+                return adequacy(codebase, name, a.target, a.trials);
+            }
             check(codebase, a.positional.first().cloned(), a.trials, a.seed)
+        }
+        "lock" | "unlock" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            lock(codebase, a.positional[0].clone(), cmd == "lock")
+        }
+        "locks" => {
+            no_extra(&a, 0)?;
+            only_codebase(&a)?;
+            locks(codebase)
         }
         "export" => {
             no_extra(&a, 1)?;

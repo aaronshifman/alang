@@ -670,6 +670,8 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
         }
     }
     drop(cb);
+    let mounts: Vec<String> = bundles.iter().map(|(m, _)| m.clone()).collect();
+    tree::check_mount_collisions(&mounts).map_err(|ds| fail(&ds))?;
     tree::write_tree(&sources, &notes, &locks, &dir, &|tmp| {
         for (mount, b) in &bundles {
             tree::write_mount(b, tmp, mount)?;

@@ -383,6 +383,39 @@ pub fn write_mount(b: &Bundle, tmp: &Path, mount: &str) -> Result<(), Diagnostic
     write_bundle_into(b, &d)
 }
 
+/// Rejects top-level mounts whose `libs/` directories would collide on a case-insensitive
+/// filesystem: equal ignoring ASCII case, or one inside the other ignoring case.
+pub fn check_mount_collisions(mounts: &[String]) -> Result<(), Vec<Diagnostic>> {
+    let path = |m: &str| {
+        m.split('.')
+            .map(encode_component)
+            .collect::<Vec<_>>()
+            .join("/")
+            .to_ascii_lowercase()
+    };
+    let paths: Vec<String> = mounts.iter().map(|m| path(m)).collect();
+    let mut errs = Vec::new();
+    for (i, a) in paths.iter().enumerate() {
+        for (j, b) in paths.iter().enumerate().skip(i + 1) {
+            let inside = |x: &str, y: &str| y.starts_with(x) && y[x.len()..].starts_with('/');
+            if a == b || inside(a, b) || inside(b, a) {
+                errs.push(
+                    Diagnostic::new(
+                        "export.path_collision",
+                        format!(
+                            "the libraries at `{}` and `{}` would share a directory under \
+                             `{MOUNTS}/` on a case-insensitive filesystem",
+                            mounts[i], mounts[j]
+                        ),
+                    )
+                    .hint("remove one of them, or install it at another mount"),
+                );
+            }
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
 /// The one name segment the directory name `name` spells: it must decode, hold no `.`, and be
 /// written exactly as `encode_component` writes it, so that no directory aliases another.
 fn dir_segment(name: &str) -> Result<String, String> {
@@ -1377,6 +1410,31 @@ mod tests {
         write_tree(&[], &[], &[], &out, &|_| Ok(())).unwrap();
         assert!(read_mounts(&out).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mounts_whose_paths_differ_only_by_case_collide() {
+        let check = |ms: &[&str]| {
+            let ms: Vec<String> = ms.iter().map(|m| m.to_string()).collect();
+            check_mount_collisions(&ms)
+        };
+        assert_eq!(
+            check(&["lib.geo", "lib.geo2", "vendor.geo", "lib.x%y"]),
+            Ok(())
+        );
+        for pair in [
+            ["lib.geo", "lib.Geo"],
+            ["lib.Geo.x", "lib.geo"],
+            ["lib.geo", "LIB.geo.x.y"],
+        ] {
+            let d = check(&pair).unwrap_err();
+            assert_eq!(d[0].code, "export.path_collision", "{pair:?}");
+            assert!(
+                d[0].message.contains(pair[0]) && d[0].message.contains(pair[1]),
+                "{}",
+                d[0].message
+            );
+        }
     }
 
     #[test]

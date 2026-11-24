@@ -571,7 +571,7 @@ fn a_library_is_installed_and_upgraded_in_a_session() {
 
     s.ok(
         "define",
-        json!({ "source": "(use geo)\n(def big (fn (r) (+. 1.0 (area r))))" }),
+        json!({ "source": "(use lib.geo)\n(def big (fn (r) (+. 1.0 (area r))))" }),
     );
     s.ok(
         "lib_upgrade",
@@ -598,7 +598,7 @@ fn a_library_is_installed_and_upgraded_in_a_session() {
 
     s.ok(
         "update",
-        json!({ "name": "big", "source": "(use geo)\n(def big (fn (r) (area r)))" }),
+        json!({ "name": "big", "source": "(use lib.geo)\n(def big (fn (r) (area r)))" }),
     );
     let todo = s.ok("todo", json!({}));
     let empty = todo.as_array().is_some_and(|a| a.is_empty())

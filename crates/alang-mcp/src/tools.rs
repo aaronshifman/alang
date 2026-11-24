@@ -92,7 +92,8 @@ pub struct FindParams {
     /// its hidden names too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
-    /// Also list installed libraries (`lib.…`).
+    /// Also list names under `lib.`, hidden by default (a library's own dependencies,
+    /// `lib.NAME.lib.…`, stay hidden unless `namespace` is inside one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_libs: bool,
 }
@@ -107,7 +108,8 @@ pub struct LsParams {
     /// its hidden names too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
-    /// Also list installed libraries (`lib.…`).
+    /// Also list names under `lib.`, hidden by default (a library's own dependencies,
+    /// `lib.NAME.lib.…`, stay hidden unless `namespace` is inside one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_libs: bool,
 }

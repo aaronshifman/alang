@@ -10,6 +10,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -80,6 +81,10 @@ extern W alang_entry(void);
 static char obuf[1 << 16];
 static volatile size_t olen; /* bytes of obuf to write; set after they are copied in */
 static int out_tty;          /* stdout is a terminal: flush after every print */
+/* One lock orders all program output (stdout buffer and stderr writes). */
+static pthread_mutex_t out_mx = PTHREAD_MUTEX_INITIALIZER;
+/* Locked (never unlocked) by whichever thread ends the process, a fault or `exit`: exactly one wins. */
+static pthread_mutex_t end_mx = PTHREAD_MUTEX_INITIALIZER;
 
 static void write_all(int fd, const char *b, size_t n) {
     while (n > 0) {
@@ -113,12 +118,15 @@ static const char *def_of(int32_t fid) {
     return *d ? d : "expr";
 }
 static void fault_head(const char *code) {
+    pthread_mutex_lock(&end_mx);
+    pthread_mutex_lock(&out_mx);
     out_flush();
     fprintf(stderr, "error[%s]: ", code);
 }
 __attribute__((noreturn)) static void fault_tail(int32_t fid) {
     fprintf(stderr, " (in `%s`)\n", def_of(fid));
-    exit(101);
+    fflush(stderr);
+    _exit(101);
 }
 
 __attribute__((noreturn, format(printf, 3, 4)))
@@ -142,9 +150,41 @@ __attribute__((noreturn)) void rt_fault_cyclic(int32_t fid, const char *name) {
 }
 
 /* ---- allocation and reference counting ------------------------------------------------ */
-static int64_t live;
-static void live_add(int64_t d) { live += d; }
-static int64_t live_total(void) { return live; }
+/* ---- threads -------------------------------------------------------------------------- */
+typedef struct { W a, b; int64_t la, lb; int len; } CItem;
+typedef struct Worker Worker;
+typedef struct Thr {
+    W *dstack; size_t dsp, dcap;      /* rt_dec's work stack */
+    CItem *cst; size_t csp, ccap;     /* compare_words' stack */
+    W *mstack; size_t msp, mcap;      /* mark_shared's stack */
+    _Atomic int64_t live;             /* objects allocated minus freed by this thread */
+    Worker *worker;                   /* NULL off the worker threads */
+    struct Thr *next;                 /* the registry, for live_total */
+} Thr;
+static _Thread_local Thr thr_tls;
+static Thr *_Atomic thr_list;
+/* The calling thread's state. Never inlined, and opaque to the optimizer: a fiber may resume
+ * on another thread, so a thread-local address must never be reused across a switch (A14). */
+__attribute__((noinline)) static Thr *thr(void) {
+    Thr *t = &thr_tls;
+    __asm__ volatile("" : "+r"(t)::"memory");
+    return t;
+}
+/* Every thread that runs runtime code registers once, before allocating. */
+static void thr_register(void) {
+    Thr *t = thr();
+    t->next = atomic_load(&thr_list);
+    while (!atomic_compare_exchange_weak(&thr_list, &t->next, t)) {}
+}
+static void live_add_to(Thr *t, int64_t d) {
+    atomic_store_explicit(&t->live, atomic_load_explicit(&t->live, memory_order_relaxed) + d, memory_order_relaxed);
+}
+static void live_add(int64_t d) { live_add_to(thr(), d); }
+static int64_t live_total(void) {
+    int64_t n = 0;
+    for (Thr *t = atomic_load(&thr_list); t; t = t->next) n += atomic_load_explicit(&t->live, memory_order_relaxed);
+    return n;
+}
 
 static void *obj_new(int32_t fid, uint16_t tag, uint16_t arity, size_t bytes) {
     Hdr *h = malloc(bytes);
@@ -191,65 +231,69 @@ static void inc_by(W w, uint64_t n) {
 
 void rt_inc(W w) { inc_by(w, 1); }
 
-static W *dstack;
-static size_t dsp, dcap;
-static void dpush(W w) {
+static void dpush(Thr *t, W w) {
     if (!IS_PTR(w)) return;
-    if (dsp == dcap) {
-        dcap = dcap ? dcap * 2 : 1024;
-        dstack = realloc(dstack, dcap * sizeof(W));
-        if (!dstack) OOM(-1);
+    if (t->dsp == t->dcap) {
+        t->dcap = t->dcap ? t->dcap * 2 : 1024;
+        t->dstack = realloc(t->dstack, t->dcap * sizeof(W));
+        if (!t->dstack) OOM(-1);
     }
-    dstack[dsp++] = w;
+    t->dstack[t->dsp++] = w;
 }
 
-/* Drops a reference; objects that reach zero are freed, then their children, iteratively. */
+/* Drops a reference; objects that reach zero are freed, then their children, iteratively. The
+ * fast path (the count stays above zero) never touches the thread state. */
 void rt_dec(W w) {
-    size_t base = dsp;
-    dpush(w);
-    while (dsp > base) {
-        Hdr *h = HDR(dstack[--dsp]);
-        if (h->shared ? !dec_shared(h) : (h->rc == UINT32_MAX || --h->rc != 0)) continue;
+    if (!IS_PTR(w)) return;
+    Hdr *h = HDR(w);
+    if (h->shared ? !dec_shared(h) : (h->rc == UINT32_MAX || --h->rc != 0)) return;
+    Thr *t = thr(); /* nothing below parks */
+    size_t base = t->dsp;
+    for (;;) {
         switch (h->tag) {
         case T_STR:
         case T_FLOAT: break;
         case T_ARRAY: {
             Arr *a = (Arr *)h;
-            for (int64_t i = 0; i < a->len; i++) dpush(a->buf[i]);
+            for (int64_t i = 0; i < a->len; i++) dpush(t, a->buf[i]);
             free(a->buf);
             break;
         }
-        case T_REF: dpush(((RefO *)h)->v); break;
+        case T_REF: dpush(t, ((RefO *)h)->v); break;
         case T_CLOSURE:
-            for (int i = 0; i < h->arity; i++) dpush(((Clo *)h)->c[i]);
+            for (int i = 0; i < h->arity; i++) dpush(t, ((Clo *)h)->c[i]);
             break;
         default:
-            for (int i = 0; i < h->arity; i++) dpush(((Ctor *)h)->f[i]);
+            for (int i = 0; i < h->arity; i++) dpush(t, ((Ctor *)h)->f[i]);
         }
         free(h);
-        live_add(-1);
+        live_add_to(t, -1);
+        for (;;) {
+            if (t->dsp == base) return;
+            h = HDR(t->dstack[--t->dsp]);
+            if (!(h->shared ? !dec_shared(h) : (h->rc == UINT32_MAX || --h->rc != 0))) break;
+        }
     }
 }
 
 /* Marks everything reachable from `w` as shared (iteratively, with its own stack). Invariant:
  * everything reachable from a shared object is shared. Task, scope, channel and mutex objects
  * are born shared and have no children to walk. */
-static W *mstack;
-static size_t msp, mcap;
-static void mpush(W w) {
+static void mpush(Thr *t, W w) {
     if (!IS_PTR(w) || HDR(w)->shared) return;
-    if (msp == mcap) {
-        mcap = mcap ? mcap * 2 : 1024;
-        mstack = realloc(mstack, mcap * sizeof(W));
-        if (!mstack) OOM(-1);
+    if (t->msp == t->mcap) {
+        t->mcap = t->mcap ? t->mcap * 2 : 1024;
+        t->mstack = realloc(t->mstack, t->mcap * sizeof(W));
+        if (!t->mstack) OOM(-1);
     }
-    mstack[msp++] = w;
+    t->mstack[t->msp++] = w;
 }
 static void mark_shared(W w) {
-    size_t base = msp;
-    mpush(w);
-    while (msp > base) {
-        Hdr *h = HDR(mstack[--msp]);
+    Thr *t = thr();
+    size_t base = t->msp;
+    mpush(t, w);
+    while (t->msp > base) {
+        Hdr *h = HDR(t->mstack[--t->msp]);
         if (h->shared) continue;
         h->shared = 1;
         switch (h->tag) {
@@ -261,15 +305,15 @@ static void mark_shared(W w) {
         case T_MUTEX: break;
         case T_ARRAY: {
             Arr *a = (Arr *)h;
-            for (int64_t i = 0; i < a->len; i++) mpush(a->buf[i]);
+            for (int64_t i = 0; i < a->len; i++) mpush(t, a->buf[i]);
             break;
         }
-        case T_REF: mpush(((RefO *)h)->v); break;
+        case T_REF: mpush(t, ((RefO *)h)->v); break;
         case T_CLOSURE:
-            for (int i = 0; i < h->arity; i++) mpush(((Clo *)h)->c[i]);
+            for (int i = 0; i < h->arity; i++) mpush(t, ((Clo *)h)->c[i]);
             break;
         default:
-            for (int i = 0; i < h->arity; i++) mpush(((Ctor *)h)->f[i]);
+            for (int i = 0; i < h->arity; i++) mpush(t, ((Ctor *)h)->f[i]);
         }
     }
 }
@@ -382,20 +426,26 @@ W rt_p_not(int32_t fid, W a) { (void)fid; return mk_bool(!imm_payload(a)); }
 
 W rt_p_print(int32_t fid, W s) {
     Str *x = want_str(fid, s);
+    pthread_mutex_lock(&out_mx);
     out_write(x->b, (size_t)x->len);
     if (out_tty) out_flush();
+    pthread_mutex_unlock(&out_mx);
     return UNIT;
 }
 W rt_p_println(int32_t fid, W s) {
     Str *x = want_str(fid, s);
+    pthread_mutex_lock(&out_mx);
     out_write(x->b, (size_t)x->len);
     out_write("\n", 1);
     if (out_tty) out_flush();
+    pthread_mutex_unlock(&out_mx);
     return UNIT;
 }
 static void err_write(const char *b, size_t n) {
+    pthread_mutex_lock(&out_mx);
     out_flush(); /* keep stdout and stderr in program order */
     write_all(2, b, n);
+    pthread_mutex_unlock(&out_mx);
 }
 W rt_p_eprint(int32_t fid, W s) {
     Str *x = want_str(fid, s);
@@ -404,8 +454,11 @@ W rt_p_eprint(int32_t fid, W s) {
 }
 W rt_p_eprintln(int32_t fid, W s) {
     Str *x = want_str(fid, s);
-    err_write(x->b, (size_t)x->len);
+    pthread_mutex_lock(&out_mx);
+    out_flush();
+    write_all(2, x->b, (size_t)x->len);
     write_all(2, "\n", 1);
+    pthread_mutex_unlock(&out_mx);
     return UNIT;
 }
 /* The process status for `(exit n)`: n when it fits a status byte (0..=255), otherwise 255. A
@@ -413,8 +466,10 @@ W rt_p_eprintln(int32_t fid, W s) {
 static int exit_status(int64_t n) { return n >= 0 && n <= 255 ? (int)n : 255; }
 W rt_p_exit(int32_t fid, W n) {
     int64_t code = want_int(fid, n);
+    pthread_mutex_lock(&end_mx);
+    pthread_mutex_lock(&out_mx);
     out_flush();
-    exit(exit_status(code));
+    _exit(exit_status(code));
 }
 
 /* ---- process -------------------------------------------------------------------------- */
@@ -433,6 +488,7 @@ static void on_overflow(int sig) {
 
 static void *run_main(void *arg) {
     (void)arg;
+    thr_register();
     static char alt[1 << 16];
     stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt, .ss_flags = 0};
     sigaltstack(&ss, NULL); /* per thread: the overflowing thread needs it */
@@ -452,6 +508,7 @@ static void *run_main(void *arg) {
 }
 
 int main(int argc, char **argv) {
+    thr_register();
     clock_gettime(CLOCK_MONOTONIC, &t0);
     g_argc = argc;
     g_argv = argv;
@@ -675,7 +732,9 @@ static int in_fill(void) {
 }
 W rt_p_read_line(int32_t fid, W u) {
     (void)u;
+    pthread_mutex_lock(&out_mx);
     out_flush(); /* a prompt is visible before we block */
+    pthread_mutex_unlock(&out_mx);
     char *line = NULL;
     size_t len = 0, cap = 0;
     int any = 0;
@@ -704,9 +763,18 @@ static int has_nul(Str *s) { return (int64_t)strlen(s->b) != s->len; }
 static W io_other(int32_t fid, const char *m) {
     return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_OTHER, mk_str(fid, m, (int64_t)strlen(m))));
 }
+/* strerror_r in either flavour (XSI returns int, GNU returns char *) into a caller buffer. */
+static const char *err_text(int e, char *b, size_t n) {
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    return strerror_r(e, b, n);
+#else
+    if (strerror_r(e, b, n) != 0) snprintf(b, n, "Unknown error %d", e);
+    return b;
+#endif
+}
 /* (Err e) for an errno, mapped as alang-interp/src/os.rs maps io::Error. EPERM and EACCES both
    map to PermissionDenied, as Rust's ErrorKind does; the default arm's text matches Rust's
-   io::Error Display. strerror is not thread-safe: it must become strerror_r when C2 adds threads. */
+   io::Error Display. */
 static W io_err(int32_t fid, int e) {
     int p;
     switch (e) {
@@ -716,8 +784,8 @@ static W io_err(int32_t fid, int e) {
     case EEXIST: p = P_ALREADY_EXISTS; break;
     case EISDIR: p = P_IS_DIRECTORY; break;
     default: {
-        char m[256];
-        snprintf(m, sizeof m, "%s (os error %d)", strerror(e), e);
+        char m[256], eb[200];
+        snprintf(m, sizeof m, "%s (os error %d)", err_text(e, eb, sizeof eb), e);
         return io_other(fid, m);
     }
     }
@@ -728,7 +796,9 @@ static W io_err(int32_t fid, int e) {
 W rt_p_read_file(int32_t fid, W p) {
     Str *path = want_str(fid, p);
     if (has_nul(path)) return io_other(fid, NUL_PATH);
+    pthread_mutex_lock(&out_mx);
     out_flush(); /* output so far is visible before a read that may block (a fifo, a terminal) */
+    pthread_mutex_unlock(&out_mx);
     FILE *f = fopen(path->b, "rb");
     if (!f) return io_err(fid, errno);
     char *buf = NULL;
@@ -834,13 +904,13 @@ W rt_p_env_var(int32_t fid, W n) {
     if (!v || !valid_utf8((const unsigned char *)v, strlen(v))) return mk_ctor0(P_NONE);
     return mk_ctor1(fid, P_SOME, mk_str(fid, v, (int64_t)strlen(v)));
 }
-/* strerror is not thread-safe: it must become strerror_r when C2 adds threads (see io_err). */
 W rt_p_cwd(int32_t fid, W u) {
     (void)u;
     char *d = getcwd(NULL, 0);
     if (!d) {
         int e = errno;
-        rt_fault(fid, "eval.io", "cannot read the working directory: %s (os error %d)", strerror(e), e);
+        char eb[200];
+        rt_fault(fid, "eval.io", "cannot read the working directory: %s (os error %d)", err_text(e, eb, sizeof eb), e);
     }
     if (!valid_utf8((const unsigned char *)d, strlen(d))) {
         free(d);
@@ -852,7 +922,9 @@ W rt_p_cwd(int32_t fid, W u) {
 }
 W rt_p_sleep(int32_t fid, W ms) {
     int64_t n = want_int(fid, ms);
+    pthread_mutex_lock(&out_mx);
     out_flush();
+    pthread_mutex_unlock(&out_mx);
     if (n > 0) {
         struct timespec ts = { (time_t)(n / 1000), (long)(n % 1000) * 1000000L };
         while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
@@ -888,12 +960,9 @@ W rt_p_panic(int32_t fid, W s) {
 }
 
 /* ---- structural walks (mirror alang-interp/src/structural.rs) ------------------------- */
-typedef struct { W a, b; int64_t la, lb; int len; } CItem;
-static CItem *cst;
-static size_t csp, ccap;
-static void cpush(int32_t fid, CItem it) {
-    if (csp == ccap) { ccap = ccap ? ccap * 2 : 1024; cst = realloc(cst, ccap * sizeof(CItem)); if (!cst) OOM(fid); }
-    cst[csp++] = it;
+static void cpush(Thr *t, int32_t fid, CItem it) {
+    if (t->csp == t->ccap) { t->ccap = t->ccap ? t->ccap * 2 : 1024; t->cst = realloc(t->cst, t->ccap * sizeof(CItem)); if (!t->cst) OOM(fid); }
+    t->cst[t->csp++] = it;
 }
 static int ctor_parts(W w, uint32_t *tag, W **f, int64_t *n) {
     if (IS_PTR(w)) {
@@ -911,19 +980,20 @@ static int64_t total_key(double x) {
 }
 #define SIGN(x, y) ((x) < (y) ? -1 : (x) > (y) ? 1 : 0)
 static int compare_words(int32_t fid, W a0, W b0) {
-    size_t base = csp;
-    cpush(fid, (CItem){a0, b0, 0, 0, 0});
-    while (csp > base) {
-        CItem it = cst[--csp];
+    Thr *t = thr();
+    size_t base = t->csp;
+    cpush(t, fid, (CItem){a0, b0, 0, 0, 0});
+    while (t->csp > base) {
+        CItem it = t->cst[--t->csp];
         int o;
-        if (it.len) { o = SIGN(it.la, it.lb); if (o) { csp = base; return o; } continue; }
+        if (it.len) { o = SIGN(it.la, it.lb); if (o) { t->csp = base; return o; } continue; }
         W a = it.a, b = it.b;
         if (a == b) continue;
         uint32_t ta, tb; W *fa, *fb; int64_t na, nb;
         if (IS_INT(a) && IS_INT(b)) o = SIGN(int_of(a), int_of(b));
         else if (ctor_parts(a, &ta, &fa, &na) && ctor_parts(b, &tb, &fb, &nb)) {
             if (ta != tb) o = SIGN(ta, tb);
-            else { for (int64_t i = na - 1; i >= 0; i--) cpush(fid, (CItem){fa[i], fb[i], 0, 0, 0}); o = 0; }
+            else { for (int64_t i = na - 1; i >= 0; i--) cpush(t, fid, (CItem){fa[i], fb[i], 0, 0, 0}); o = 0; }
         } else if (!IS_PTR(a) && !IS_PTR(b)) o = SIGN(imm_payload(a), imm_payload(b)); /* Char, Bool, Unit */
         else if (IS_PTR(a) && IS_PTR(b) && HDR(a)->tag == HDR(b)->tag) {
             switch (HDR(a)->tag) {
@@ -937,59 +1007,58 @@ static int compare_words(int32_t fid, W a0, W b0) {
             case T_FLOAT: o = SIGN(total_key(AS(Flt, a)->x), total_key(AS(Flt, b)->x)); break;
             case T_ARRAY: {
                 Arr *x = AS(Arr, a), *y = AS(Arr, b);
-                cpush(fid, (CItem){0, 0, x->len, y->len, 1});
+                cpush(t, fid, (CItem){0, 0, x->len, y->len, 1});
                 int64_t m = x->len < y->len ? x->len : y->len;
-                for (int64_t i = m - 1; i >= 0; i--) cpush(fid, (CItem){x->buf[i], y->buf[i], 0, 0, 0});
+                for (int64_t i = m - 1; i >= 0; i--) cpush(t, fid, (CItem){x->buf[i], y->buf[i], 0, 0, 0});
                 o = 0;
                 break;
             }
-            case T_REF: cpush(fid, (CItem){AS(RefO, a)->v, AS(RefO, b)->v, 0, 0, 0}); o = 0; break;
+            case T_REF: cpush(t, fid, (CItem){AS(RefO, a)->v, AS(RefO, b)->v, 0, 0, 0}); o = 0; break;
             default: INTERNAL(fid, "compare reached values it cannot compare");
             }
         } else INTERNAL(fid, "compare reached values it cannot compare");
-        if (o) { csp = base; return o; }
+        if (o) { t->csp = base; return o; }
     }
     return 0;
 }
 W rt_p_eq(int32_t fid, W a, W b) { return mk_bool(compare_words(fid, a, b) == 0); }
 W rt_p_compare(int32_t fid, W a, W b) { return mk_int(compare_words(fid, a, b)); }
 
-static uint64_t fnv;
-static void fnv_bytes(const void *p, size_t n) {
+static void fnv_bytes(uint64_t *fnv, const void *p, size_t n) {
     const unsigned char *b = p;
-    for (size_t i = 0; i < n; i++) { fnv ^= b[i]; fnv *= 0x100000001b3ULL; }
+    for (size_t i = 0; i < n; i++) { *fnv ^= b[i]; *fnv *= 0x100000001b3ULL; }
 }
-static void fnv_word(uint64_t x) {
+static void fnv_word(uint64_t *fnv, uint64_t x) {
     unsigned char b[8];
     for (int i = 0; i < 8; i++) b[i] = (unsigned char)(x >> (8 * i));
-    fnv_bytes(b, 8);
+    fnv_bytes(fnv, b, 8);
 }
 W rt_p_hash(int32_t fid, W w0) {
-    fnv = 0xcbf29ce484222325ULL;
+    uint64_t fnv = 0xcbf29ce484222325ULL;
     W *st = NULL;
     size_t sp = 0, cap = 0;
 #define HPUSH(x) do { if (sp == cap) { cap = cap ? cap * 2 : 256; st = realloc(st, cap * sizeof(W)); if (!st) OOM(fid); } st[sp++] = (x); } while (0)
     HPUSH(w0);
     while (sp) {
         W w = st[--sp];
-        if (IS_INT(w)) { fnv_word(1); fnv_word((uint64_t)int_of(w)); continue; }
+        if (IS_INT(w)) { fnv_word(&fnv, 1); fnv_word(&fnv, (uint64_t)int_of(w)); continue; }
         if (!IS_PTR(w)) {
             switch (imm_kind(w)) {
-            case K_CHAR: fnv_word(2); fnv_word(imm_payload(w)); break;
-            case K_BOOL: fnv_word(3); fnv_word(imm_payload(w)); break;
-            case K_UNIT: fnv_word(4); break;
-            default: fnv_word(5); fnv_word(imm_payload(w)); fnv_word(0);
+            case K_CHAR: fnv_word(&fnv, 2); fnv_word(&fnv, imm_payload(w)); break;
+            case K_BOOL: fnv_word(&fnv, 3); fnv_word(&fnv, imm_payload(w)); break;
+            case K_UNIT: fnv_word(&fnv, 4); break;
+            default: fnv_word(&fnv, 5); fnv_word(&fnv, imm_payload(w)); fnv_word(&fnv, 0);
             }
             continue;
         }
         Hdr *h = HDR(w);
         switch (h->tag) {
-        case T_STR: fnv_word(6); fnv_word((uint64_t)AS(Str, w)->len); fnv_bytes(AS(Str, w)->b, (size_t)AS(Str, w)->len); break;
-        case T_FLOAT: { uint64_t bits; memcpy(&bits, &AS(Flt, w)->x, 8); fnv_word(7); fnv_word(bits); break; }
-        case T_ARRAY: { Arr *a = AS(Arr, w); fnv_word(8); fnv_word((uint64_t)a->len); for (int64_t i = a->len - 1; i >= 0; i--) HPUSH(a->buf[i]); break; }
-        case T_REF: fnv_word(9); HPUSH(AS(RefO, w)->v); break;
+        case T_STR: fnv_word(&fnv, 6); fnv_word(&fnv, (uint64_t)AS(Str, w)->len); fnv_bytes(&fnv, AS(Str, w)->b, (size_t)AS(Str, w)->len); break;
+        case T_FLOAT: { uint64_t bits; memcpy(&bits, &AS(Flt, w)->x, 8); fnv_word(&fnv, 7); fnv_word(&fnv, bits); break; }
+        case T_ARRAY: { Arr *a = AS(Arr, w); fnv_word(&fnv, 8); fnv_word(&fnv, (uint64_t)a->len); for (int64_t i = a->len - 1; i >= 0; i--) HPUSH(a->buf[i]); break; }
+        case T_REF: fnv_word(&fnv, 9); HPUSH(AS(RefO, w)->v); break;
         case T_CLOSURE: free(st); INTERNAL(fid, "hash reached a value it cannot hash");
-        default: fnv_word(5); fnv_word(h->tag); fnv_word(h->arity); for (int i = h->arity - 1; i >= 0; i--) HPUSH(AS(Ctor, w)->f[i]);
+        default: fnv_word(&fnv, 5); fnv_word(&fnv, h->tag); fnv_word(&fnv, h->arity); for (int i = h->arity - 1; i >= 0; i--) HPUSH(AS(Ctor, w)->f[i]);
         }
     }
 #undef HPUSH

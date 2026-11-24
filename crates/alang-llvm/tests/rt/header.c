@@ -5,6 +5,7 @@
 static W ctor2(W a, W b) { W o = rt_alloc_ctor(0, 1, 2); rt_init_field(o, 0, a); rt_init_field(o, 1, b); return o; }
 
 int main(void) {
+    thr_register();
     CHECK(sizeof(Hdr) == 8);
     CHECK(T_MUTEX < 0x4000);
     /* the mutable bit is fixed at allocation, from the children */

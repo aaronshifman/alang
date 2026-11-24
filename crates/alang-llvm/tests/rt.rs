@@ -46,3 +46,8 @@ fn rt_test(name: &str, extra: &[&str], run_prefix: &[&str]) {
 fn header_bits_marking_and_atomic_rc() {
     rt_test("header", &[], &[]);
 }
+
+#[test]
+fn the_runtime_is_thread_safe() {
+    rt_test("threads", &[], &[]);
+}

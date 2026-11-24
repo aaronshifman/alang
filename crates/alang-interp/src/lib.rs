@@ -7,6 +7,7 @@ mod eval;
 mod expand;
 mod heap;
 mod machine;
+pub mod os;
 pub mod structural;
 mod value;
 

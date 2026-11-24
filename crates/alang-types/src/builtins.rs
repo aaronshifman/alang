@@ -61,7 +61,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     // `print` writes the string as-is, no newline; `println` appends a trailing newline.
     ("print", "(-> String Unit)"),
     ("println", "(-> String Unit)"),
-    ("read-file", "(-> String String)"),
+    ("read-file", "(-> String (Result String IoError))"),
     ("args", "(-> Unit (Array String))"),
     ("exit", "(forall (a) (-> Int a))"),
     ("panic", "(forall (a) (-> String a))"),

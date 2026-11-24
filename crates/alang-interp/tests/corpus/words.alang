@@ -33,4 +33,6 @@
       (let ((u (println (string-append w (string-append " " (show n))))))
         (print-all rest))))))
 (def main (fn ()
-  (print-all (to-list (count-words (words-from (read-file "tests/corpus/words.txt") 0 0 (Nil)) (Tip)) (Nil)))))
+  (match (read-file "tests/corpus/words.txt")
+      ((Ok text) (print-all (to-list (count-words (words-from text 0 0 (Nil)) (Tip)) (Nil))))
+      ((Err e) (panic (show e))))))

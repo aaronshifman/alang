@@ -5,13 +5,15 @@ use std::io::Write;
 use std::rc::Rc;
 
 use alang_lower::{
-    BlockId, CodeOp, CodeRef, Const, FunId, GlobalId, Op, Prim, Program, Stmt, Term, Var,
+    BlockId, CodeOp, CodeRef, Const, FunId, GlobalId, Op, PreludeCtor, Prim, Program, Stmt, Term,
+    Var,
 };
 use alang_syntax::{INT_MAX, INT_MIN, Lit};
 
 use crate::budget::{Budget, Config, Fault};
 use crate::code::{Code, CodeTerm};
 use crate::heap::{Heap, Obj};
+use crate::os::{self, IoErr};
 use crate::structural;
 use crate::value::{Decoded, Word};
 
@@ -19,7 +21,6 @@ use crate::value::{Decoded, Word};
 pub trait Io {
     fn print(&mut self, s: &str);
     fn args(&self) -> Vec<String>;
-    fn read_file(&mut self, path: &str) -> Result<String, String>;
 }
 
 /// IO for `eval`: output is captured (up to a limit), there are no arguments, and files are
@@ -89,10 +90,6 @@ impl Io for CapturedIo {
     fn args(&self) -> Vec<String> {
         Vec::new()
     }
-
-    fn read_file(&mut self, path: &str) -> Result<String, String> {
-        std::fs::read_to_string(path).map_err(|e| e.to_string())
-    }
 }
 
 /// IO for running a program for real.
@@ -110,10 +107,6 @@ impl Io for ProcessIo {
 
     fn args(&self) -> Vec<String> {
         self.args.clone()
-    }
-
-    fn read_file(&mut self, path: &str) -> Result<String, String> {
-        std::fs::read_to_string(path).map_err(|e| e.to_string())
     }
 }
 
@@ -699,6 +692,50 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    /// A prelude constructor applied to owned `fields`.
+    fn pctor(&mut self, c: PreludeCtor, fields: Vec<Word>) -> Word {
+        let tag = self.prog.prelude[c as usize];
+        if fields.is_empty() {
+            Word::ctor(tag)
+        } else {
+            self.heap.alloc(Obj::Ctor { tag, fields })
+        }
+    }
+
+    fn io_error(&mut self, e: IoErr) -> Word {
+        let c = match e {
+            IoErr::NotFound => PreludeCtor::NotFound,
+            IoErr::PermissionDenied => PreludeCtor::PermissionDenied,
+            IoErr::AlreadyExists => PreludeCtor::AlreadyExists,
+            IoErr::IsDirectory => PreludeCtor::IsDirectory,
+            IoErr::Other(m) => {
+                let s = self.string(m);
+                return self.pctor(PreludeCtor::Other, vec![s]);
+            }
+        };
+        self.pctor(c, vec![])
+    }
+
+    /// `(Ok w)` or `(Err e)`; takes ownership of `w`.
+    fn io_result(&mut self, r: Result<Word, IoErr>) -> Word {
+        match r {
+            Ok(w) => self.pctor(PreludeCtor::Ok, vec![w]),
+            Err(e) => {
+                let e = self.io_error(e);
+                self.pctor(PreludeCtor::Err, vec![e])
+            }
+        }
+    }
+
+    /// `(Some w)` or `(None)`; takes ownership of `w`.
+    #[allow(dead_code)]
+    fn option(&mut self, v: Option<Word>) -> Word {
+        match v {
+            Some(w) => self.pctor(PreludeCtor::Some, vec![w]),
+            None => self.pctor(PreludeCtor::None, vec![]),
+        }
+    }
+
     fn string(&mut self, s: String) -> Word {
         self.heap.alloc(Obj::Str(s))
     }
@@ -913,12 +950,8 @@ impl<'p> Machine<'p, '_, '_> {
             }
             ReadFile => {
                 let path = self.str(a[0])?.to_string();
-                match self.io.read_file(&path) {
-                    Ok(s) => self.string(s),
-                    Err(e) => {
-                        return Err(Fault::new("eval.io", format!("cannot read `{path}`: {e}")));
-                    }
-                }
+                let r = os::read_file(&path).map(|s| self.string(s));
+                self.io_result(r)
             }
             Args => {
                 let ws: Vec<Word> = self

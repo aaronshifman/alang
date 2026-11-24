@@ -561,17 +561,36 @@ static int valid_utf8(const unsigned char *b, size_t n) {
     }
     return 1;
 }
-/* Faults with the text Rust's io::Error displays: `<strerror> (os error N)`, or its fixed messages. */
+static int has_nul(Str *s) { return (int64_t)strlen(s->b) != s->len; }
+/* (Err (Other m)), with `m` a C string. */
+static W io_other(int32_t fid, const char *m) {
+    return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_OTHER, mk_str(fid, m, (int64_t)strlen(m))));
+}
+/* (Err e) for an errno, mapped as alang-interp/src/os.rs maps io::Error. */
+static W io_err(int32_t fid, int e) {
+    int p;
+    switch (e) {
+    case ENOENT: p = P_NOT_FOUND; break;
+    case EACCES:
+    case EPERM: p = P_PERMISSION_DENIED; break;
+    case EEXIST: p = P_ALREADY_EXISTS; break;
+    case EISDIR: p = P_IS_DIRECTORY; break;
+    default: {
+        char m[256];
+        snprintf(m, sizeof m, "%s (os error %d)", strerror(e), e);
+        return io_other(fid, m);
+    }
+    }
+    return mk_ctor1(fid, P_ERR, mk_ctor0(p));
+}
+#define NUL_PATH "file name contained an unexpected NUL byte"
+
 W rt_p_read_file(int32_t fid, W p) {
     Str *path = want_str(fid, p);
-    if ((int64_t)strlen(path->b) != path->len)
-        rt_fault(fid, "eval.io", "cannot read `%s`: file name contained an unexpected NUL byte", path->b);
+    if (has_nul(path)) return io_other(fid, NUL_PATH);
     out_flush(); /* output so far is visible before a read that may block (a fifo, a terminal) */
     FILE *f = fopen(path->b, "rb");
-    if (!f) {
-        int e = errno;
-        rt_fault(fid, "eval.io", "cannot read `%s`: %s (os error %d)", path->b, strerror(e), e);
-    }
+    if (!f) return io_err(fid, errno);
     char *buf = NULL;
     size_t len = 0, cap = 0, n;
     enum { CHUNK = 65536 };
@@ -585,12 +604,12 @@ W rt_p_read_file(int32_t fid, W p) {
     int e = ferror(f) ? errno : 0;
     free(chunk);
     fclose(f);
-    if (e) rt_fault(fid, "eval.io", "cannot read `%s`: %s (os error %d)", path->b, strerror(e), e);
-    if (!valid_utf8((const unsigned char *)(buf ? buf : ""), len))
-        rt_fault(fid, "eval.io", "cannot read `%s`: stream did not contain valid UTF-8", path->b);
-    W s = mk_str(fid, buf ? buf : "", (int64_t)len);
+    W r;
+    if (e) r = io_err(fid, e);
+    else if (!valid_utf8((const unsigned char *)(buf ? buf : ""), len)) r = io_other(fid, "invalid utf-8");
+    else r = mk_ctor1(fid, P_OK, mk_str(fid, buf ? buf : "", (int64_t)len));
     free(buf);
-    return s;
+    return r;
 }
 W rt_p_args(int32_t fid, W u) {
     (void)u;

@@ -120,10 +120,6 @@ fn faults_match_the_interpreter() {
         ),
         ("(def main (fn () (panic \"boom\")))", "eval.panic"),
         (
-            "(def main (fn () (let ((x (read-file \"/nonexistent/alang\"))) unit)))",
-            "eval.io",
-        ),
-        (
             "(def a (+ b 1))\n(def b (+ a 1))\n(def main (fn () (let ((x a)) unit)))",
             "eval.cyclic_init",
         ),
@@ -234,4 +230,51 @@ fn cyclic_init_blames_the_referencing_definition() {
         )),
         "{blamed}: {err}"
     );
+}
+
+/// Runs `(main unit)` in the interpreter and natively, and asserts they print the same thing,
+/// exit 0, and write nothing to stderr. Returns the output.
+fn same_output(src: &str) -> String {
+    let c = codebase(src);
+    let interp = eval(&c, "(main unit)", &Config::default()).unwrap_or_else(|d| panic!("{d:#?}"));
+    assert_eq!(interp.outcome, EvalOutcome::Value("unit".into()));
+    let (out, err, code) = native(&c, &[]);
+    assert_eq!(
+        (out.as_str(), err.as_str(), code),
+        (interp.stdout.as_str(), "", 0),
+        "{src}"
+    );
+    out
+}
+
+fn io_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("alang-io-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn read_file_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let d = io_dir("rf");
+    std::fs::write(d.join("ok.txt"), "héllo\n").unwrap();
+    std::fs::write(d.join("bad.txt"), [0xff]).unwrap();
+    let p = |f: &str| d.join(f).to_str().unwrap().to_string();
+    let src = format!(
+        "(def main (fn () (let ((a (println (show (read-file {:?})))) (b (println (show (read-file {:?})))) \
+         (c (println (show (read-file {:?})))) (e (println (show (read-file {:?}))))) unit)))",
+        p("ok.txt"),
+        p("missing.txt"),
+        p("bad.txt"),
+        d.to_str().unwrap()
+    );
+    let out = same_output(&src);
+    assert!(
+        out.starts_with("(Ok \"héllo\\n\")\n(Err (NotFound))\n"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }

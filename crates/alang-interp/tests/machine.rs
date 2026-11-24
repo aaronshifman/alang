@@ -162,10 +162,6 @@ fn faults_name_their_definition() {
     );
     assert_eq!(fault("", "(int->char -1)").code, "eval.invalid_char");
     assert_eq!(
-        fault("", "(read-file \"/nonexistent/alang\")").code,
-        "eval.io"
-    );
-    assert_eq!(
         fault("(def a (+ b 1))\n(def b (+ a 1))", "a").code,
         "eval.cyclic_init"
     );
@@ -338,4 +334,20 @@ fn memory_is_reclaimed() {
         ),
         "\"a\""
     );
+}
+
+#[test]
+fn read_file_returns_a_result() {
+    let dir = std::env::temp_dir().join(format!("alang-rf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = dir.join("ok.txt");
+    std::fs::write(&ok, "héllo").unwrap();
+    let bad = dir.join("bad.txt");
+    std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+    let rf = |p: &str| val("", &format!("(read-file {p:?})"));
+    assert_eq!(rf(ok.to_str().unwrap()), "(Ok \"héllo\")");
+    assert_eq!(rf("/nonexistent/alang"), "(Err (NotFound))");
+    assert_eq!(rf(bad.to_str().unwrap()), "(Err (Other \"invalid utf-8\"))");
+    assert_eq!(rf(dir.to_str().unwrap()), "(Err (IsDirectory))");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,6 +1,7 @@
 //! The prelude's data group (spec §3.1): hashed like any data group, stored in every codebase,
 //! and named here rather than in the `names` table, so it can't be renamed, updated or exported.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -10,7 +11,9 @@ use rusqlite::Connection;
 
 use crate::batch::NoExternal;
 use crate::convert::Ctx;
-use crate::db::{DbResult, Kind, MemberRef, MemberRow, insert_group, insert_member, names};
+use crate::db::{
+    DbResult, Kind, MemberRef, MemberRow, insert_group, insert_member, internal, names,
+};
 use crate::group::{HashedGroup, hash_data_group};
 use crate::hash::Hash;
 use crate::hir::HData;
@@ -28,8 +31,8 @@ fn prelude() -> &'static Prelude {
         let env = Env::new();
         let local: Vec<String> = PRELUDE.iter().map(|(n, _)| n.to_string()).collect();
         let none = HashMap::new();
-        // Prelude types don't mention each other, so `ty_ref` never asks for the prelude
-        // while it is being built.
+        // `ty_ref` never asks `prelude()` for a member while it is being built: every PRELUDE
+        // name is in `data_local`, which it checks before `prelude_member`.
         let ctx = Ctx {
             data_local: &local,
             term_local: &[],
@@ -66,7 +69,8 @@ fn prelude() -> &'static Prelude {
     })
 }
 
-/// The hash of the prelude's data group.
+/// The hash of the prelude's data group. This is the crate's only public prelude surface:
+/// consumers load the group with `Codebase::data_group(&prelude_hash())`.
 pub fn prelude_hash() -> Hash {
     prelude().group.hash
 }
@@ -94,8 +98,40 @@ pub(crate) fn prelude_members() -> impl Iterator<Item = (&'static str, MemberRef
     prelude().members.iter().map(|(n, m, ..)| (*n, *m))
 }
 
-/// Stores the prelude's group and member rows; a no-op when they are already there.
-pub(crate) fn install(conn: &Connection) -> DbResult<()> {
+/// Whether the group and all its member rows are already stored (read-only probe).
+fn installed(conn: &Connection) -> DbResult<bool> {
+    let p = prelude();
+    let hash = &p.group.hash.0[..];
+    let group: i64 = conn
+        .query_row("SELECT COUNT(*) FROM groups WHERE hash = ?1", [hash], |r| {
+            r.get(0)
+        })
+        .map_err(internal)?;
+    let members: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM members WHERE hash = ?1",
+            [hash],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok(group == 1 && members == p.members.len() as i64)
+}
+
+/// Makes sure the prelude is stored. An image that already has it is not written to (so
+/// read-only and concurrently locked images open). Otherwise current names are checked for
+/// clashes first, so a refused open leaves the image untouched, and then every row is written in
+/// one transaction.
+pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
+    if installed(conn)? {
+        return Ok(());
+    }
+    check_conflicts(conn)?;
+    let tx = conn.unchecked_transaction().map_err(internal)?;
+    install(&tx)?;
+    tx.commit().map_err(internal)
+}
+
+fn install(conn: &Connection) -> DbResult<()> {
     let p = prelude();
     insert_group(conn, Kind::Data, &p.group.hash, &p.group.bytes)?;
     for (name, m, src, first_order) in &p.members {
@@ -114,7 +150,8 @@ pub(crate) fn install(conn: &Connection) -> DbResult<()> {
 }
 
 /// `Err` when a current name is a prelude type, or a current type has a prelude constructor's
-/// name (an image written before the prelude existed).
+/// name (an image written before the prelude existed). Only run when the prelude is first
+/// installed, so its cost is paid once per image.
 pub(crate) fn check_conflicts(conn: &Connection) -> DbResult<()> {
     let p = prelude();
     let ctor_names: HashSet<&str> = p
@@ -124,12 +161,18 @@ pub(crate) fn check_conflicts(conn: &Connection) -> DbResult<()> {
         .flat_map(|d| d.ctors.iter().map(|c| c.name.as_str()))
         .collect();
     let mut found = Vec::new();
-    for (name, m) in names(conn, Kind::Data)? {
-        if prelude_member(&name).is_some() {
+    let current = names(conn, Kind::Data)?;
+    for (name, _) in &current {
+        if prelude_member(name).is_some() {
             found.push(format!("type `{name}`"));
         }
-        let group = load_data_group(conn, m.hash)?;
-        if let Some(d) = group.get(m.idx as usize) {
+    }
+    let mut groups: HashMap<Hash, Vec<HData>> = HashMap::new();
+    for (name, m) in &current {
+        if let Entry::Vacant(e) = groups.entry(m.hash) {
+            e.insert(load_data_group(conn, m.hash)?);
+        }
+        if let Some(d) = groups[&m.hash].get(m.idx as usize) {
             for c in &d.ctors {
                 if ctor_names.contains(c.name.as_str()) {
                     found.push(format!("constructor `{}` of `{name}`", c.name));
@@ -143,12 +186,12 @@ pub(crate) fn check_conflicts(conn: &Connection) -> DbResult<()> {
     Err(Diagnostic::new(
         "store.prelude_conflict",
         format!(
-            "this codebase defines {}, which the prelude now provides",
+            "this codebase's current names define {}, which the prelude now provides",
             found.join(", ")
         ),
     )
     .hint(
-        "export it with the alang version that wrote it, rename these in the text tree, and \
-         import the tree into a new codebase",
+        "export it with the alang version that wrote it, rename these current names in the text \
+         tree, and import the tree into a new codebase",
     ))
 }

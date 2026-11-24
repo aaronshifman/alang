@@ -780,13 +780,14 @@ impl Codebase {
     pub fn open(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
         let conn = Connection::open(path).map_err(internal)?;
         init(&conn)?;
-        crate::prelude::check_conflicts(&conn)?;
+        crate::prelude::ensure(&conn)?;
         Ok(Codebase { conn })
     }
 
     pub fn open_in_memory() -> Result<Codebase, Diagnostic> {
         let conn = Connection::open_in_memory().map_err(internal)?;
         init(&conn)?;
+        crate::prelude::ensure(&conn)?;
         Ok(Codebase { conn })
     }
 

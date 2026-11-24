@@ -88,8 +88,7 @@ CREATE TABLE IF NOT EXISTS note_seq (
 ";
 
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {
-    conn.execute_batch(SCHEMA).map_err(internal)?;
-    crate::prelude::install(conn)
+    conn.execute_batch(SCHEMA).map_err(internal)
 }
 
 pub(crate) fn hash_of(bytes: Vec<u8>) -> DbResult<Hash> {

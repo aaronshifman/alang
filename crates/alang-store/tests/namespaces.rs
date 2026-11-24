@@ -650,3 +650,163 @@ fn renaming_a_term_across_namespaces_moves_its_spec() {
         "(namespace util)\n(spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))"
     );
 }
+
+#[test]
+fn rename_namespace_refuses_to_merge_specs() {
+    let mut c = cb();
+    c.define("(spec geo.f : (-> Int Int) (prop p (fn (n) (eq (geo.f n) n))))")
+        .unwrap();
+    c.define(
+        "(def shapes.f (fn (x) \"s\"))\n\
+         (spec shapes.f : (-> Int String) (prop q (fn (n) (eq (shapes.f n) \"s\"))))",
+    )
+    .unwrap();
+    let ds = c.rename_namespace("geo", "shapes").unwrap_err();
+    assert_eq!(ds[0].code, "store.name_exists");
+    assert_eq!(ds[0].message, "`shapes.f` already has a spec");
+    assert!(c.spec_source("shapes.f").is_ok());
+    assert!(c.view("geo.f/p").is_ok());
+}
+
+#[test]
+fn rename_namespace_moves_a_definition_onto_a_name_with_only_a_spec() {
+    let mut c = cb();
+    c.define(
+        "(def geo.h (fn (x) x))\n(spec shapes.h : (-> Int Int) (prop q (fn (n) (eq (shapes.h n) n))))",
+    )
+    .unwrap();
+    let moved = c.rename_namespace("geo", "shapes").unwrap();
+    assert_eq!(
+        moved,
+        vec![(Kind::Term, "geo.h".to_string(), "shapes.h".to_string())]
+    );
+    let p = &c.props().unwrap()[0];
+    assert!(matches!(
+        c.implementation(p).unwrap(),
+        Implementation::Term(_)
+    ));
+}
+
+fn names_and_hashes(c: &Codebase) -> Vec<(String, Hash)> {
+    c.ls("")
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.name, i.hash))
+        .collect()
+}
+
+#[test]
+fn rename_namespace_rewrites_dependents_outside_it() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    c.define(
+        "(data util.Box (util.B geo.Shape))\n\
+         (def peek : (-> util.Box Float) (fn (b) (match b ((util.B (geo.Circle r)) r) ((util.B _) 0.0))))\n\
+         (spec peek : (-> util.Box Float) (prop p (fn (r) (>=. (peek (util.B (geo.Circle r))) (-. 0.0 1.0)))))\n\
+         (law lroot (eq (geo.area (geo.Rect 1.0 2.0)) 2.0))\n\
+         (def size : (-> geo.Shape Float) (fn (s) (geo.area s)))\n\
+         (spec size : (-> geo.Shape Float) (prop q (fn (r) (>=. (size (geo.Circle r)) 0.0))))",
+    )
+    .unwrap();
+    let before = names_and_hashes(&c);
+    c.rename_namespace("geo", "shapes").unwrap();
+    let after: Vec<(String, Hash)> = names_and_hashes(&c)
+        .into_iter()
+        .map(|(n, h)| (n.replace("shapes.", "geo."), h))
+        .collect();
+    let mut before = before;
+    let mut after = after;
+    before.sort();
+    after.sort();
+    assert_eq!(before, after);
+    // A new `geo` makes the short names ambiguous, so the views must say which one they mean.
+    c.define("(namespace geo)\n(data Shape (Circle Int) (Rect Int))\n(def area 0)")
+        .unwrap();
+    let src = |n: &str| c.view(n).unwrap().source;
+    let want = [
+        ("util.Box", "(namespace util)\n(data Box (B shapes.Shape))"),
+        (
+            "peek",
+            "(def peek : (-> Box Float) (fn (b) (match b ((B (shapes.Circle r)) r) ((B _) 0.0))))",
+        ),
+        (
+            "peek/p",
+            "(spec peek : (-> Box Float) (prop p (fn (r) (>=. (peek (B (shapes.Circle r))) (-. 0.0 1.0)))))",
+        ),
+        (
+            "lroot",
+            "(law lroot (eq (shapes.area (shapes.Rect 1.0 2.0)) 2.0))",
+        ),
+        (
+            "size",
+            "(def size : (-> shapes.Shape Float) (fn (s) (shapes.area s)))",
+        ),
+        (
+            "size/q",
+            "(spec size : (-> shapes.Shape Float) (prop q (fn (r) (>=. (size (shapes.Circle r)) 0.0))))",
+        ),
+    ];
+    for (n, w) in want {
+        assert_eq!(src(n), w, "{n}");
+    }
+    // Re-checking them all still resolves.
+    c.update("shapes.area", "(def area (fn (s) 2.0))").unwrap();
+    assert!(c.todo().unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_rename_namespace_changes_nothing() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    c.define("(data shapes.Other (shapes.Circle Int))").unwrap();
+    c.define("(def total (geo.area (geo.Circle 1.0)))").unwrap();
+    let before = names_and_hashes(&c);
+    let sources_before = c.sources().unwrap();
+    let ds = c.rename_namespace("geo", "shapes").unwrap_err();
+    assert_eq!(ds[0].code, "store.name_exists");
+    assert_eq!(ds[0].message, "`shapes.Circle` is already a constructor");
+    assert_eq!(names_and_hashes(&c), before);
+    assert_eq!(c.sources().unwrap(), sources_before);
+}
+
+#[test]
+fn rename_namespace_rejects_names_that_are_not_namespaces() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    for (old, new) in [
+        ("geo/x", "y"),
+        ("geo", "y/z"),
+        ("geo", "a..b"),
+        ("+.", "plus"),
+        ("geo", "s#h"),
+        ("", "x"),
+        ("geo", "two words"),
+    ] {
+        assert_eq!(
+            code(c.rename_namespace(old, new)),
+            "store.invalid_name",
+            "{old} -> {new}"
+        );
+    }
+}
+
+#[test]
+fn rename_namespace_leaves_the_namespaces_own_name_and_atomic_names() {
+    let mut c = cb();
+    c.define(
+        "(def geo (fn (x) x))\n(spec geo : (-> Int Int) (prop p (fn (n) (eq (geo n) n))))\n\
+         (def geo.x 2)\n(def a..b 4)\n(def a.c 5)",
+    )
+    .unwrap();
+    assert_eq!(
+        c.rename_namespace("geo", "g2").unwrap(),
+        vec![(Kind::Term, "geo.x".to_string(), "g2.x".to_string())]
+    );
+    assert_eq!(
+        c.rename_namespace("a", "z").unwrap(),
+        vec![(Kind::Term, "a.c".to_string(), "z.c".to_string())]
+    );
+    let names: Vec<String> = c.ls("").unwrap().into_iter().map(|i| i.name).collect();
+    assert_eq!(names, vec!["a..b", "g2.x", "geo", "geo/p", "z.c"]);
+    assert_eq!(c.props().unwrap()[0].name, "geo/p");
+}

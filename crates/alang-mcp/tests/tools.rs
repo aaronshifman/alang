@@ -909,3 +909,12 @@ fn rename_takes_the_kind_from_the_last_segment_and_moves_namespaces() {
         ]})
     );
 }
+
+#[test]
+fn rename_namespace_of_an_unknown_namespace_is_not_found() {
+    let f = fx();
+    assert_eq!(
+        f.err("rename_namespace", json!({"old": "nowhere", "new": "x"})),
+        "store.not_found"
+    );
+}

@@ -208,6 +208,34 @@ fn bad_segment(name: &str, what: &str) -> Option<Diagnostic> {
         })
 }
 
+/// `full`, the binder `n` put in the namespace `ns`, or `resolve.bad_segment` when that made one
+/// atomic name (`geo.+.`) instead of a name in `ns`.
+fn in_namespace(ns: &str, n: &str, full: String) -> Result<String, Diagnostic> {
+    if ns.is_empty() || segments(&full).len() > 1 {
+        return Ok(full);
+    }
+    Err(Diagnostic::new(
+        "resolve.bad_segment",
+        format!("`{n}` can't be defined in namespace `{ns}`: `{full}` is not a name in `{ns}`"),
+    )
+    .hint("a name that starts or ends with `.` can only be defined at the root"))
+}
+
+/// `resolve.bad_segment` when the namespace `ns` (non-empty) isn't a list of segments, like
+/// `a..b` or `a.`.
+fn bad_namespace(ns: &str) -> Option<Diagnostic> {
+    if ns.is_empty() || !ns.contains('.') || segments(ns).len() > 1 {
+        return bad_segment(ns, "namespace");
+    }
+    Some(
+        Diagnostic::new(
+            "resolve.bad_segment",
+            format!("`{ns}` is not a valid namespace: it has an empty segment"),
+        )
+        .hint("a namespace is names separated by single `.`s, like `geo.shapes`"),
+    )
+}
+
 fn checked(name: &str, what: &str) -> Result<(), Diagnostic> {
     match bad_segment(name, what) {
         Some(d) => Err(d),
@@ -253,7 +281,7 @@ fn ctor_binder(ns: &str, data: &str, n: &str) -> Result<String, Diagnostic> {
     let data = qualify(ns, data);
     let data_ns = namespace_of(&data);
     if segments(n).len() == 1 {
-        return Ok(qualify(data_ns, n));
+        return in_namespace(data_ns, n, qualify(data_ns, n));
     }
     let full = qualify(ns, n);
     if namespace_of(&full) == data_ns {
@@ -311,11 +339,11 @@ pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, V
             let (full, what) = match site {
                 Site::DefBinder => {
                     checked(n, "definition name")?;
-                    (qualify(ns, n), "definition")
+                    (in_namespace(ns, n, qualify(ns, n))?, "definition")
                 }
                 Site::DataBinder => {
                     checked(n, "type name")?;
-                    (qualify(ns, n), "type")
+                    (in_namespace(ns, n, qualify(ns, n))?, "type")
                 }
                 Site::CtorBinder(data) => (ctor_binder(ns, data, n)?, "constructor"),
                 _ => return Ok(n.to_string()),
@@ -390,7 +418,7 @@ pub(crate) struct Resolver<'a> {
 impl<'a> Resolver<'a> {
     pub fn new(scope: &'a Scope, d: &Directives) -> Result<Resolver<'a>, Vec<Diagnostic>> {
         let ns = d.namespace.clone().unwrap_or_default();
-        let mut errs: Vec<Diagnostic> = bad_segment(&ns, "namespace").into_iter().collect();
+        let mut errs: Vec<Diagnostic> = bad_namespace(&ns).into_iter().collect();
         let mut uses = Vec::new();
         for u in &d.uses {
             match resolve_namespace(scope, u) {

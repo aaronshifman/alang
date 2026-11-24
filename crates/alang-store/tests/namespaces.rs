@@ -896,3 +896,24 @@ fn the_corpus_round_trips_under_a_namespace() {
         }
     }
 }
+
+#[test]
+fn a_namespace_holds_only_namespaced_names() {
+    let mut c = cb();
+    // `geo.++.` would be one atomic name, not a name in `geo`.
+    let ds = c
+        .define("(namespace geo)\n(def ++. (fn (a b) a))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.bad_segment", "{ds:?}");
+    assert!(ds[0].message.contains("`++.`"), "{}", ds[0].message);
+    // A namespace directive must be a list of segments.
+    for ns in ["a..b", ".a", "a."] {
+        assert_eq!(
+            code(c.define(&format!("(namespace {ns})\n(def x 1)"))),
+            "resolve.bad_segment",
+            "{ns}"
+        );
+    }
+    // An atomic name with a `.` is still fine at the root.
+    c.define("(def ++. (fn (a b) a))").unwrap();
+}

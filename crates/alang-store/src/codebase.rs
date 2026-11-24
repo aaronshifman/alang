@@ -24,11 +24,11 @@ use crate::locks::{
 use crate::notes;
 use crate::props::{
     bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part, shown_prop_type,
-    spec_rows, store_prop, stored_prop_form,
+    spec_display, spec_rows, spec_target, store_prop, stored_prop_form,
 };
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_in_prop, rename_term, rename_type};
-use crate::resolve::{Resolver, Scope, binder_names, qualify_binders};
+use crate::resolve::{Resolver, Scope, binder_names, display_source, qualify_binders};
 use crate::suggest_name;
 use crate::view::{
     View, def_scheme, load_data_group, load_term_group, load_view, member_name, unnamed,
@@ -395,6 +395,23 @@ fn stored_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<TopLevel> 
         .into_iter()
         .next()
         .ok_or_else(|| internal("empty stored source"))
+}
+
+/// The current `(kind, name)` as `view` and export show it (namespaces spec §4 "Printing"): a
+/// `(namespace …)` header and short names, resolved against `scope`. A spec row `target/prop`
+/// shows its one property, under its target's namespace.
+fn display_form(conn: &Connection, scope: &Scope, kind: Kind, name: &str) -> DbResult<String> {
+    Ok(match kind {
+        Kind::Data | Kind::Term => {
+            display_source(scope, name, &Form::Top(stored_form(conn, kind, name)?))
+        }
+        Kind::Spec => display_source(
+            scope,
+            spec_target(name),
+            &stored_prop_form(conn, kind, name)?,
+        ),
+        Kind::Law => display_source(scope, name, &stored_prop_form(conn, kind, name)?),
+    })
 }
 
 /// Parses `sources`, puts each one's binders in its namespace, and resolves the names they
@@ -1557,9 +1574,7 @@ impl Codebase {
                 .map(|(n, _)| n),
         };
         let source = match &current {
-            Some(n) => {
-                name_source(&self.conn, kind, n)?.ok_or_else(|| internal("missing name source"))?
-            }
+            Some(n) => display_form(&self.conn, &Scope::from_env(&view.env), kind, n)?,
             None => {
                 member(&self.conn, m)?
                     .ok_or_else(|| internal("missing member row"))?
@@ -1680,8 +1695,9 @@ impl Codebase {
         Ok(out)
     }
 
-    /// Every current name with its canonical source: data types, terms, laws, then specs (one
-    /// form per specified definition), each sorted by name. Fails with `export.todo_pending`
+    /// Every current name with its source as `view` shows it (a `(namespace …)` header and short
+    /// names): data types, terms, laws, then specs (one form per specified definition), each
+    /// sorted by name. Fails with `export.todo_pending`
     /// while todo has entries, because those names point at old, unnamed members that source
     /// text cannot express.
     pub fn sources(&self) -> Result<Vec<Source>, Diagnostic> {
@@ -1694,22 +1710,22 @@ impl Codebase {
             )
             .hint("fix or update them (see `todo`), then export again"));
         }
+        let scope = Scope::from_env(&load_view(&self.conn, &[])?.env);
         let mut out = Vec::new();
         for kind in [Kind::Data, Kind::Term, Kind::Law] {
             for (name, _) in names(&self.conn, kind)? {
-                let source = name_source(&self.conn, kind, &name)?
-                    .ok_or_else(|| internal(format!("`{name}` has no source")))?;
+                let source = display_form(&self.conn, &scope, kind, &name)?;
                 out.push(Source { kind, name, source });
             }
         }
         let mut targets: Vec<String> = names(&self.conn, Kind::Spec)?
             .iter()
-            .map(|(n, _)| crate::props::spec_target(n).to_string())
+            .map(|(n, _)| spec_target(n).to_string())
             .collect();
         targets.sort();
         targets.dedup();
         for t in targets {
-            if let Some(source) = self.spec_source(&t)? {
+            if let Some(source) = spec_display(&self.conn, &scope, &t)? {
                 out.push(Source {
                     kind: Kind::Spec,
                     name: t,

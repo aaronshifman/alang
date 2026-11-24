@@ -23,6 +23,7 @@ use crate::group::{HashedGroup, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::refs::term_refs;
+use crate::resolve::{Scope, display_source};
 use crate::view::{View, load_view};
 
 type Res<T> = Result<T, Vec<Diagnostic>>;
@@ -350,6 +351,15 @@ pub(crate) fn spec_form(conn: &Connection, target: &str) -> DbResult<Option<Spec
     Ok(merged)
 }
 
+/// The spec for `target` as `view` shows it, with names shortened against `scope`, or `None`.
+pub(crate) fn spec_display(
+    conn: &Connection,
+    scope: &Scope,
+    target: &str,
+) -> DbResult<Option<String>> {
+    Ok(spec_form(conn, target)?.map(|s| display_source(scope, target, &Form::Spec(s))))
+}
+
 /// Rejects spec and law forms whose names are taken, in the codebase or earlier in the batch.
 pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLevel]) -> Res<()> {
     let mut errs = Vec::new();
@@ -661,9 +671,11 @@ impl Codebase {
             .collect()
     }
 
-    /// The spec for `target` as one form, or `None` if it has none.
+    /// The spec for `target` as one form, as `view` shows it (a `(namespace …)` header and
+    /// short names), or `None` if it has none.
     pub fn spec_source(&self, target: &str) -> Result<Option<String>, Diagnostic> {
-        Ok(spec_form(&self.conn, target)?.map(|s| Form::Spec(s).to_sexpr().to_string()))
+        let scope = Scope::from_env(&load_view(&self.conn, &[])?.env);
+        spec_display(&self.conn, &scope, target)
     }
 
     pub fn check_record(

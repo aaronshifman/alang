@@ -179,11 +179,14 @@ fn a_spec_on_a_namespaced_definition_is_named_in_full() {
     .unwrap();
     let props = c.props().unwrap();
     assert_eq!(props[0].name, "geo.double/even");
-    assert!(
-        c.spec_source("geo.double")
-            .unwrap()
-            .unwrap()
-            .contains("geo.double")
+    // The spec is shown under its target's namespace (amendment A6).
+    assert_eq!(
+        c.spec_source("geo.double").unwrap().unwrap(),
+        "(namespace geo)\n(spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))"
+    );
+    assert_eq!(
+        c.view("geo.double/even").unwrap().source,
+        "(namespace geo)\n(spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))"
     );
 }
 
@@ -299,9 +302,11 @@ fn renaming_a_namespaced_term_rewrites_root_dependents() {
     c.define("(def quad (fn (x) (geo.double (geo.double x))))")
         .unwrap();
     c.rename(Kind::Term, "geo.double", "geo.twice").unwrap();
-    let src = c.view("quad").unwrap().source;
-    assert!(src.contains("geo.twice"), "{src}");
-    assert!(!src.contains("double"), "{src}");
+    // `view` shows the rewritten reference by its shortest unambiguous suffix.
+    assert_eq!(
+        c.view("quad").unwrap().source,
+        "(def quad (fn (x) (twice (twice x))))"
+    );
     assert_eq!(dependency_names(&c, "quad"), vec!["geo.twice"]);
 }
 
@@ -321,5 +326,75 @@ fn binder_errors_are_rooted_at_the_full_name() {
             ("resolve.ctor_namespace", Some("x.T")),
             ("resolve.ctor_namespace", Some("y.T"))
         ]
+    );
+}
+
+#[test]
+fn view_and_sources_print_short_names_under_a_header() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    c.define("(namespace text)\n(def area (fn (s) (string-length s)))")
+        .unwrap();
+    c.define("(def b (text.area \"four\"))").unwrap();
+    c.define(DOUBLE).unwrap();
+    c.define("(namespace geo)\n(law doubles-one (eq (double 1) 2))")
+        .unwrap();
+    assert_eq!(
+        c.view("geo.area").unwrap().source,
+        "(namespace geo)\n(def area (fn (s) (match s ((Circle r) (*. 3.0 (*. r r))) ((Rect w h) (*. w h)))))"
+    );
+    assert_eq!(
+        c.view("geo.Shape").unwrap().source,
+        "(namespace geo)\n(data Shape (Circle Float) (Rect Float Float))"
+    );
+    // A bare `area` would be ambiguous here, so `b` shows more of it.
+    assert_eq!(c.view("b").unwrap().source, "(def b (text.area \"four\"))");
+    // Specs (by row, and whole through `spec_source`) and laws print under the header too.
+    let spec = "(namespace geo)\n(spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))";
+    assert_eq!(c.view("geo.double/even").unwrap().source, spec);
+    assert_eq!(c.spec_source("geo.double").unwrap().unwrap(), spec);
+    assert_eq!(
+        c.view("geo.doubles-one").unwrap().source,
+        "(namespace geo)\n(law doubles-one (eq (double 1) 2))"
+    );
+    let s = c.sources().unwrap();
+    let shape = s.iter().find(|s| s.name == "geo.Shape").unwrap();
+    assert_eq!(
+        shape.source,
+        "(namespace geo)\n(data Shape (Circle Float) (Rect Float Float))"
+    );
+    let found = |kind: Kind, name: &str| {
+        s.iter()
+            .find(|s| s.kind == kind && s.name == name)
+            .unwrap()
+            .source
+            .clone()
+    };
+    assert_eq!(found(Kind::Spec, "geo.double"), spec);
+    assert_eq!(
+        found(Kind::Law, "geo.doubles-one"),
+        "(namespace geo)\n(law doubles-one (eq (double 1) 2))"
+    );
+    // What `view` prints defines the same thing again.
+    let mut d = cb();
+    let texts: Vec<&str> = s.iter().map(|s| s.source.as_str()).collect();
+    d.define_batches(&texts).unwrap();
+    let snap = |c: &Codebase| {
+        c.ls("")
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.kind, i.name, i.hash))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(snap(&c), snap(&d));
+    assert!(
+        snap(&d)
+            .iter()
+            .any(|(k, n, _)| *k == Kind::Spec && n == "geo.double/even")
+    );
+    assert!(
+        snap(&d)
+            .iter()
+            .any(|(k, n, _)| *k == Kind::Law && n == "geo.doubles-one")
     );
 }

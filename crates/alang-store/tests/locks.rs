@@ -356,3 +356,43 @@ fn a_row_already_in_todo_has_no_second_drift_entry() {
         ts[0].reason
     );
 }
+
+#[test]
+fn restoring_locks() {
+    let mut c = cb();
+    let at = c.lock("l").unwrap()[0].at;
+    let mut d = cb();
+    d.restore_lock(
+        Kind::Law,
+        "l",
+        at,
+        "2026-01-01T00:00:00Z",
+        "old\nsource \"q\"",
+    )
+    .unwrap();
+    assert_eq!(
+        d.lock_state(Kind::Law, "l").unwrap(),
+        Some(LockState::Locked)
+    );
+    assert_eq!(
+        d.lock_view(Kind::Law, "l")
+            .unwrap()
+            .unwrap()
+            .approved_source
+            .as_deref(),
+        Some("old\nsource \"q\"")
+    );
+    let other = c.lock("id/ok").unwrap()[0].at;
+    d.restore_lock(Kind::Law, "l", other, "2026-01-01T00:00:00Z", "x")
+        .unwrap();
+    assert_eq!(
+        d.lock_state(Kind::Law, "l").unwrap(),
+        Some(LockState::Drifted)
+    );
+    assert_eq!(
+        d.restore_lock(Kind::Law, "gone", at, "2026-01-01T00:00:00Z", "x")
+            .unwrap_err()
+            .code,
+        "import.unknown_lock"
+    );
+}

@@ -261,6 +261,30 @@ impl Codebase {
         all_locks(&self.conn)
     }
 
+    /// Restores an exported lock with its approved `source`. Its row must exist; the lock is
+    /// drifted if the row now points elsewhere than `at`.
+    pub fn restore_lock(
+        &mut self,
+        kind: Kind,
+        name: &str,
+        at: MemberRef,
+        locked_at: &str,
+        source: &str,
+    ) -> Result<(), Diagnostic> {
+        if !kind.is_prop() || get_name(&self.conn, kind, name)?.is_none() {
+            return Err(Diagnostic::new(
+                "import.unknown_lock",
+                format!(
+                    "`locks.txt` locks the {} `{name}`, which the tree does not define",
+                    kind.as_str()
+                ),
+            )
+            .hint("remove that line, or restore its spec or law file"));
+        }
+        put_lock(&self.conn, kind, name, at, locked_at, source)?;
+        Ok(())
+    }
+
     pub fn lock_state(&self, kind: Kind, name: &str) -> Result<Option<LockState>, Diagnostic> {
         match get_lock(&self.conn, kind, name)? {
             Some((at, _)) => Ok(Some(state_of(&self.conn, kind, name, at)?)),

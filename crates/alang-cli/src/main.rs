@@ -64,7 +64,7 @@ const USAGE: &str = "usage:
 `lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes). `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a name with nothing locked is not an error.
 
 `export` writes one canonical source file per name under <dir> (for git), and notes as
-Markdown under <dir>/docs; it refuses while `todo` has entries. `import` builds a new
+Markdown under <dir>/docs, and locks in <dir>/locks.txt; it refuses while `todo` has entries. `import` builds a new
 codebase file from such a directory.";
 
 /// The exit status for diagnostics that are not faults.
@@ -591,8 +591,27 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     let cb = alang_store::Codebase::open(&codebase).map_err(|d| fail(&[d]))?;
     let sources = cb.sources().map_err(|d| fail(&[d]))?;
     let notes = cb.all_notes().map_err(|d| fail(&[d]))?;
+    let mut locks = Vec::new();
+    for l in cb.locks().map_err(|d| fail(&[d]))? {
+        // The approved source is recorded with the lock; fall back to the row's current one.
+        let source = match cb.lock_view(l.kind, &l.name).map_err(|d| fail(&[d]))? {
+            Some(v) if v.approved_source.is_some() => v.approved_source.unwrap_or_default(),
+            _ => sources
+                .iter()
+                .find(|s| s.kind == l.kind && s.name == l.name)
+                .map(|s| s.source.clone())
+                .unwrap_or_default(),
+        };
+        locks.push(tree::LockLine {
+            kind: l.kind,
+            name: l.name,
+            at: l.at,
+            locked_at: l.locked_at,
+            source,
+        });
+    }
     drop(cb);
-    tree::write_tree(&sources, &notes, &dir).map_err(|ds| fail(&ds))?;
+    tree::write_tree(&sources, &notes, &locks, &dir).map_err(|ds| fail(&ds))?;
     println!("exported {} names to {}", sources.len(), dir.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -607,13 +626,14 @@ fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     }
     let sources = tree::read_tree(&dir).map_err(|ds| fail(&ds))?;
     let notes = tree::read_notes(&dir, &sources).map_err(|ds| fail(&ds))?;
+    let locks = tree::read_locks(&dir).map_err(|ds| fail(&ds))?;
     let base = codebase
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codebase".into());
     let tmp = codebase.with_file_name(format!("{base}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let items = tree::define_into(&tmp, sources, notes).map_err(|ds| {
+    let items = tree::define_into(&tmp, sources, notes, locks).map_err(|ds| {
         let _ = std::fs::remove_file(&tmp);
         fail(&ds)
     })?;

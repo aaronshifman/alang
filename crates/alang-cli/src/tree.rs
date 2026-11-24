@@ -32,6 +32,8 @@ const DOCS: &str = "docs";
 const DOC_EXT: &str = ".md";
 /// The header that starts each note in a sidecar.
 const NOTE_HEADER: &str = "## #";
+/// The file, beside the kind directories, that holds locks.
+const LOCKS: &str = "locks.txt";
 
 fn encode_component(s: &str) -> String {
     let mut out = String::new();
@@ -257,6 +259,7 @@ fn check_target(dir: &Path) -> Result<(), Diagnostic> {
     if let Some(n) = names.iter().find(|n| {
         n.as_str() != MARKER
             && n.as_str() != DOCS
+            && n.as_str() != LOCKS
             && n.as_str() != ".DS_Store"
             && !Kind::ALL.iter().any(|k| kind_dir(*k) == n.as_str())
     }) {
@@ -265,7 +268,12 @@ fn check_target(dir: &Path) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-fn write_into(sources: &[Source], notes: &[NoteSet], tmp: &Path) -> Result<(), Diagnostic> {
+fn write_into(
+    sources: &[Source],
+    notes: &[NoteSet],
+    locks: &[LockLine],
+    tmp: &Path,
+) -> Result<(), Diagnostic> {
     let write = |p: &Path, text: &str| -> Result<(), Diagnostic> {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io("export.io", "create", parent, e))?;
@@ -283,6 +291,9 @@ fn write_into(sources: &[Source], notes: &[NoteSet], tmp: &Path) -> Result<(), D
         p.extend(name_to_rel_ext(&set.name, DOC_EXT));
         write(&p, &render_notes(&set.notes))?;
     }
+    if !locks.is_empty() {
+        write(&tmp.join(LOCKS), &render_locks(locks))?;
+    }
     Ok(())
 }
 
@@ -290,6 +301,7 @@ fn write_into(sources: &[Source], notes: &[NoteSet], tmp: &Path) -> Result<(), D
 pub fn write_tree(
     sources: &[Source],
     notes: &[NoteSet],
+    locks: &[LockLine],
     dir: &Path,
 ) -> Result<(), Vec<Diagnostic>> {
     check_collisions(sources)?;
@@ -307,7 +319,7 @@ pub fn write_tree(
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp);
-    let result = write_into(sources, notes, &tmp).and_then(|()| {
+    let result = write_into(sources, notes, locks, &tmp).and_then(|()| {
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(|e| io("export.io", "remove", &dir, e))?;
         }
@@ -463,6 +475,84 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
     Ok(out)
 }
 
+/// One exported lock: `kind name at_hash at_idx locked_at "source"`, the approved source as a
+/// JSON string so that it may span lines and hold any character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockLine {
+    pub kind: Kind,
+    pub name: String,
+    pub at: MemberRef,
+    pub locked_at: String,
+    pub source: String,
+}
+
+pub fn render_locks(locks: &[LockLine]) -> String {
+    locks
+        .iter()
+        .map(|l| {
+            format!(
+                "{} {} {} {} {} {}\n",
+                l.kind.as_str(),
+                l.name,
+                l.at.hash,
+                l.at.idx,
+                l.locked_at,
+                serde_json::Value::String(l.source.clone())
+            )
+        })
+        .collect()
+}
+
+pub fn parse_locks(text: &str) -> Result<Vec<LockLine>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        let bad = || {
+            format!(
+                "line {}: expected `KIND NAME HASH IDX TIME \"SOURCE\"`, got `{line}`",
+                i + 1
+            )
+        };
+        let parts: Vec<&str> = line.splitn(6, ' ').collect();
+        let [k, name, h, idx, at, src] = parts.as_slice() else {
+            return Err(bad());
+        };
+        let kind = Kind::ALL
+            .into_iter()
+            .find(|x| x.as_str() == *k && x.is_prop())
+            .ok_or_else(bad)?;
+        let hash = Hash::from_hex(h).ok_or_else(bad)?;
+        let idx: u32 = idx.parse().map_err(|_| bad())?;
+        let source: String = serde_json::from_str(src).map_err(|_| bad())?;
+        out.push(LockLine {
+            kind,
+            name: name.to_string(),
+            at: MemberRef { hash, idx },
+            locked_at: at.to_string(),
+            source,
+        });
+    }
+    Ok(out)
+}
+
+/// The locks in `dir/locks.txt`, or none if there is no such file.
+pub fn read_locks(dir: &Path) -> Result<Vec<LockLine>, Vec<Diagnostic>> {
+    let p = dir.join(LOCKS);
+    if !p.exists() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&p).map_err(|e| vec![io("import.io", "read", &p, e)])?;
+    parse_locks(&text.replace("\r\n", "\n")).map_err(|why| {
+        vec![Diagnostic::new(
+            "import.bad_locks",
+            format!("`{LOCKS}`: {why}"),
+        )]
+    })
+}
+
 /// Reads the note sidecars under `dir/docs`. Each must belong to a name in `sources`
 /// (`import.orphan_note`) and parse (`import.bad_note`). Sorted like `sources`.
 pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Diagnostic>> {
@@ -530,6 +620,7 @@ pub fn define_into(
     path: &Path,
     sources: Vec<Source>,
     notes: Vec<NoteSet>,
+    locks: Vec<LockLine>,
 ) -> Result<Vec<alang_store::Item>, Vec<Diagnostic>> {
     let path = path.to_path_buf();
     let text: String = sources.iter().map(|s| format!("{}\n", s.source)).collect();
@@ -541,6 +632,10 @@ pub fn define_into(
             let items = cb.define(&text)?.items;
             for set in &notes {
                 cb.restore_notes(set).map_err(|d| vec![d])?;
+            }
+            for l in &locks {
+                cb.restore_lock(l.kind, &l.name, l.at, &l.locked_at, &l.source)
+                    .map_err(|d| vec![d])?;
             }
             Ok(items)
         })
@@ -639,13 +734,13 @@ mod tests {
             src(Kind::Term, "list.length", "(def list.length 0)"),
             src(Kind::Term, "old", "(def old 1)"),
         ];
-        write_tree(&first, &[], &dir).unwrap();
+        write_tree(&first, &[], &[], &dir).unwrap();
         let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
         assert_eq!(read(MARKER), MARKER_TEXT);
         assert_eq!(read("types/Box.al"), "(data (Box a) (MkBox a))\n");
         assert_eq!(read("terms/list/length.al"), "(def list.length 0)\n");
         // A second export replaces the tree: `old` disappears.
-        write_tree(&first[..2], &[], &dir).unwrap();
+        write_tree(&first[..2], &[], &[], &dir).unwrap();
         assert!(!dir.join("terms/old.al").exists());
         assert!(dir.join("terms/list/length.al").exists());
         assert!(
@@ -665,15 +760,15 @@ mod tests {
         std::fs::write(dir.join("README"), "hi").unwrap();
         let one = vec![src(Kind::Term, "f", "(def f 1)")];
         assert_eq!(
-            write_tree(&one, &[], &dir).unwrap_err()[0].code,
+            write_tree(&one, &[], &[], &dir).unwrap_err()[0].code,
             "export.not_export_dir"
         );
         // An export directory that also holds something else.
         let dir = root.join("mixed");
-        write_tree(&one, &[], &dir).unwrap();
+        write_tree(&one, &[], &[], &dir).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         assert_eq!(
-            write_tree(&one, &[], &dir).unwrap_err()[0].code,
+            write_tree(&one, &[], &[], &dir).unwrap_err()[0].code,
             "export.not_export_dir"
         );
         // Names that differ only by case.
@@ -681,7 +776,7 @@ mod tests {
             src(Kind::Term, "fooBar", "(def fooBar 1)"),
             src(Kind::Term, "foobar", "(def foobar 2)"),
         ];
-        let d = write_tree(&two, &[], &root.join("case")).unwrap_err();
+        let d = write_tree(&two, &[], &[], &root.join("case")).unwrap_err();
         assert_eq!(d[0].code, "export.path_collision");
         assert!(d[0].message.contains("fooBar") && d[0].message.contains("foobar"));
         assert!(!root.join("case").exists());
@@ -697,7 +792,7 @@ mod tests {
             src(Kind::Term, "<=", "(def <= 1)"),
             src(Kind::Term, "list.length", "(def list.length 0)"),
         ];
-        write_tree(&sources, &[], &dir).unwrap();
+        write_tree(&sources, &[], &[], &dir).unwrap();
         std::fs::write(dir.join("terms/.DS_Store"), "junk").unwrap();
         let back = read_tree(&dir).unwrap();
         let keys: Vec<(Kind, &str)> = back.iter().map(|s| (s.kind, s.name.as_str())).collect();
@@ -722,7 +817,7 @@ mod tests {
             "import.not_export_dir"
         );
         let dir = root.join("src");
-        write_tree(&[src(Kind::Term, "f", "(def f 1)")], &[], &dir).unwrap();
+        write_tree(&[src(Kind::Term, "f", "(def f 1)")], &[], &[], &dir).unwrap();
         std::fs::write(dir.join("terms/notes.txt"), "x").unwrap(); // not .al
         std::fs::write(dir.join("terms/g.al"), "(def h 1)").unwrap(); // wrong name
         std::fs::write(dir.join("terms/two.al"), "(def two 1) (def two2 2)").unwrap(); // two forms
@@ -828,12 +923,12 @@ mod tests {
                 notes: vec![note(3, "less or equal")],
             },
         ];
-        write_tree(&sources, &notes, &dir).unwrap();
+        write_tree(&sources, &notes, &[], &dir).unwrap();
         assert!(dir.join("docs/types/Box.md").is_file());
         assert!(dir.join("docs/terms/%3C%3D.md").is_file());
         assert!(!dir.join("docs/terms/f.md").exists(), "no notes, no file");
         // A re-export over a tree that has docs/ is allowed.
-        write_tree(&sources, &notes, &dir).unwrap();
+        write_tree(&sources, &notes, &[], &dir).unwrap();
         let back = read_tree(&dir).unwrap();
         assert_eq!(read_notes(&dir, &back), Ok(notes));
         // A sidecar for a name with no source is an orphan.
@@ -858,6 +953,37 @@ mod tests {
     }
 
     #[test]
+    fn locks_render_and_parse_back_with_any_source() {
+        let l = |name: &str, source: &str| LockLine {
+            kind: Kind::Law,
+            name: name.into(),
+            at: MemberRef {
+                hash: Hash([0xab; 32]),
+                idx: 2,
+            },
+            locked_at: "2026-11-24T10:15:00Z".into(),
+            source: source.into(),
+        };
+        let locks = vec![
+            l("a", "(law a (fn (x) x))"),
+            l("b", "multi\nline \"quoted\" \\ é \r\n\t end\n\n"),
+        ];
+        let text = render_locks(&locks);
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.starts_with("law a "), "{text}");
+        assert_eq!(parse_locks(&text), Ok(locks));
+        for bad in [
+            "law a nothex 1 t \"s\"\n",
+            "term a 00 1 t \"s\"\n",
+            "law a\n",
+        ] {
+            assert!(parse_locks(bad).is_err(), "{bad:?}");
+        }
+        let h = "ab".repeat(32);
+        assert!(parse_locks(&format!("law a {h} 1 t unquoted\n")).is_err());
+    }
+
+    #[test]
     fn crlf_sidecars_import() {
         let root = temp("crlf");
         let dir = root.join("src");
@@ -867,7 +993,7 @@ mod tests {
             name: "f".into(),
             notes: vec![note(1, "one\ntwo"), note(2, "three")],
         }];
-        write_tree(&sources, &[], &dir).unwrap();
+        write_tree(&sources, &[], &[], &dir).unwrap();
         let lf = render_notes(&notes[0].notes);
         std::fs::create_dir_all(dir.join("docs/terms")).unwrap();
         std::fs::write(dir.join("docs/terms/f.md"), lf.replace('\n', "\r\n")).unwrap();

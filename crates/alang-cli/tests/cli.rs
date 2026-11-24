@@ -856,3 +856,68 @@ fn check_shows_drift_after_a_helper_change() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn locks_round_trip_through_export() {
+    let dir = temp_dir("lock-export");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, WEAK_SORT).unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    assert!(
+        alang(&["define", "--codebase", db, src.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(
+        alang(&["lock", "--codebase", db, "sort-sorted"])
+            .status
+            .success()
+    );
+    let tree = dir.join("tree");
+    let o = alang(&["export", "--codebase", db, tree.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let text = std::fs::read_to_string(tree.join("locks.txt")).unwrap();
+    assert!(text.starts_with("law sort-sorted "), "{text}");
+    let db2 = dir.join("c2.db");
+    let o = alang(&[
+        "import",
+        "--codebase",
+        db2.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = alang(&["locks", "--codebase", db2.to_str().unwrap()]);
+    assert!(
+        stdout(&o).starts_with("law sort-sorted locked "),
+        "{}",
+        stdout(&o)
+    );
+    // The approved source travels with the lock.
+    let o = alang(&[
+        "export",
+        "--codebase",
+        db2.to_str().unwrap(),
+        dir.join("tree2").to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tree2/locks.txt")).unwrap(),
+        text
+    );
+    // A lock for a row the tree does not define is refused.
+    std::fs::write(
+        tree.join("locks.txt"),
+        text.replace("sort-sorted", "missing"),
+    )
+    .unwrap();
+    let db3 = dir.join("c3.db");
+    let o = alang(&[
+        "import",
+        "--codebase",
+        db3.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("import.unknown_lock"), "{}", stderr(&o));
+}

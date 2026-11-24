@@ -343,10 +343,19 @@ pub fn check(
             }
         };
         let cached = cached_run(cb, p, implementation)?;
-        let needed = cfg.seed != Seed::Derived
-            || cached
-                .as_ref()
-                .is_none_or(|r| r.status == "passed" && r.trials < cfg.trials);
+        // A pass with fewer trials than a full check runs now is re-run. The parameter types
+        // (for an example's single trial) are only looked up when that might be so.
+        let needed = match &cached {
+            _ if cfg.seed != Seed::Derived => true,
+            None => true,
+            Some(r) if r.status == "passed" && r.trials < cfg.trials => {
+                match param_types(cb, &cx, p)? {
+                    Some(tys) => r.trials < trials_for(&tys, cfg),
+                    None => true,
+                }
+            }
+            Some(_) => false,
+        };
         if !needed {
             if reports_cached(scope, p)
                 && let Some(r) = &cached
@@ -398,6 +407,41 @@ fn code(f: &str) -> &str {
     f.split(':').next().unwrap_or(f)
 }
 
+/// The types `p`'s inputs are generated at (type variables at `Int`), or `None` when its types
+/// are out of date.
+fn param_types(
+    cb: &Codebase,
+    cx: &EvalContext,
+    p: &PropInfo,
+) -> Result<Option<Vec<Ty>>, Diagnostic> {
+    let def = cb
+        .term_group(&p.member.hash)?
+        .into_iter()
+        .nth(p.member.idx as usize)
+        .ok_or_else(|| Diagnostic::new("internal", "a property member is missing"))?;
+    let Some(scheme) = cx.scheme_of(&def, p.member.hash) else {
+        return Ok(None);
+    };
+    let ty = subst_gen(&scheme.ty, &vec![Ty::int(); scheme.vars.len()]);
+    Ok(Some(
+        property_params(&ty, p.target.is_some())
+            .ok_or_else(|| Diagnostic::new("internal", "a stored property does not return Bool"))?
+            .iter()
+            .map(ints)
+            .collect(),
+    ))
+}
+
+/// The trials a full check of a property with inputs `tys` runs. A property without real
+/// inputs (none, or only `unit`) is an example: it runs once.
+fn trials_for(tys: &[Ty], cfg: &CheckConfig) -> u32 {
+    if tys.iter().all(|t| *t == Ty::unit()) {
+        1
+    } else {
+        cfg.trials.max(1)
+    }
+}
+
 fn run_prop(
     cb: &mut Codebase,
     cx: &EvalContext,
@@ -406,12 +450,7 @@ fn run_prop(
     cfg: &CheckConfig,
     deadline: Instant,
 ) -> Result<CheckResult, Diagnostic> {
-    let def = cb
-        .term_group(&p.member.hash)?
-        .into_iter()
-        .nth(p.member.idx as usize)
-        .ok_or_else(|| Diagnostic::new("internal", "a property member is missing"))?;
-    let Some(scheme) = cx.scheme_of(&def, p.member.hash) else {
+    let Some(tys) = param_types(cb, cx, p)? else {
         return Ok(result(
             p,
             Status::Unchecked,
@@ -420,12 +459,6 @@ fn run_prop(
             0,
         ));
     };
-    let ty = subst_gen(&scheme.ty, &vec![Ty::int(); scheme.vars.len()]);
-    let tys: Vec<Ty> = property_params(&ty, p.target.is_some())
-        .ok_or_else(|| Diagnostic::new("internal", "a stored property does not return Bool"))?
-        .iter()
-        .map(ints)
-        .collect();
     let env = cx.env();
     let g = Gen::new(env, cx.resolver(), &tys);
     let mut names = BTreeSet::new();
@@ -468,12 +501,7 @@ fn run_prop(
     let out_of_time = |t: &Trial| {
         matches!(t, Trial::Budget(f) if code(f) == "eval.timeout") && Instant::now() >= deadline
     };
-    // A property without real inputs (none, or only `unit`) is an example: it runs once.
-    let trials = if tys.iter().all(|t| *t == Ty::unit()) {
-        1
-    } else {
-        cfg.trials.max(1)
-    };
+    let trials = trials_for(&tys, cfg);
     let mut failure: Option<(Vec<Val>, Trial)> = None;
     for args in cb
         .counterexamples(p.member)?

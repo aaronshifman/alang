@@ -365,3 +365,22 @@ fn reverting_to_a_known_bad_version_reports_the_failure() {
     assert_eq!(r[0].status, Status::Failed);
     assert!(run(&mut c, Scope::Touched(vec!["other".into()])).is_empty());
 }
+
+#[test]
+fn an_example_is_fully_checked_after_one_run() {
+    let mut c = cb("(law ex (fn () true))\n(law unit-ex (fn (u) (eq u unit)))");
+    let r = run(&mut c, Scope::Stale);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert!(
+        r.iter()
+            .all(|r| r.status == Status::Passed && r.trials == 1),
+        "{r:?}"
+    );
+    // Not re-run: neither scope reports a cached example as new work.
+    assert!(run(&mut c, Scope::Stale).is_empty());
+    let touched = run(&mut c, Scope::Touched(vec!["other".into()]));
+    assert!(touched.is_empty(), "{touched:?}");
+    // Reported (from the cache) where asked for.
+    let r = run(&mut c, Scope::Touched(vec!["ex".into()]));
+    assert_eq!((r.len(), r[0].trials), (1, 1));
+}

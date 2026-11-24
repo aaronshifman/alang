@@ -65,6 +65,23 @@ pub fn prepare(
     io: &mut CapturedIo,
     cache: &mut Expansions,
 ) -> Result<Program, Vec<Diagnostic>> {
+    prepare_with_data(cb, cx, entry, &[], phase, config, budget, io, cache)
+}
+
+/// `prepare`, with the data groups `extra` in the program's constructor table even when `entry`
+/// never mentions them (a property's generated inputs may use constructors its code never names).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_data(
+    cb: &Codebase,
+    cx: &EvalContext,
+    entry: &HDef,
+    extra: &[Hash],
+    phase: Phase,
+    config: &Config,
+    budget: &mut Budget,
+    io: &mut CapturedIo,
+    cache: &mut Expansions,
+) -> Result<Program, Vec<Diagnostic>> {
     let mut ex = Expander {
         cb,
         cx,
@@ -76,6 +93,11 @@ pub fn prepare(
         active: Vec::new(),
     };
     let mut col = collect(cb, entry).map_err(|d| vec![d])?;
+    for h in extra {
+        if !col.data.contains_key(h) {
+            col.data.insert(*h, cb.data_group(h).map_err(|d| vec![d])?);
+        }
+    }
     ex.resolve(&mut col, entry, true)?;
     let opts = LowerOptions {
         allow_quote: phase == Phase::Eval,

@@ -131,6 +131,20 @@ pub fn run(
     config: &Config,
     budget: &mut Budget,
 ) -> (Result<Outcome, Fault>, Heap) {
+    run_applied(prog, io, config, budget, &|_| Ok(Vec::new()))
+}
+
+/// Runs `prog`'s entry, then applies its value (a function) to the words `args` builds in the
+/// heap, one argument at a time, since functions are curried. Each argument is an owned
+/// reference, consumed by the call as any `CallClosure` argument is. With no arguments this is
+/// `run`.
+pub fn run_applied(
+    prog: &Program,
+    io: &mut dyn Io,
+    config: &Config,
+    budget: &mut Budget,
+    args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+) -> (Result<Outcome, Fault>, Heap) {
     let mut m = Machine {
         prog,
         heap: if config.no_reuse {
@@ -147,7 +161,7 @@ pub fn run(
         io,
         next_id: 1,
     };
-    let r = m.run();
+    let r = m.run(args);
     (r, m.heap)
 }
 
@@ -220,33 +234,46 @@ fn index(len: usize, i: i64) -> Result<usize, Fault> {
 }
 
 impl<'p> Machine<'p, '_, '_> {
-    fn run(&mut self) -> Result<Outcome, Fault> {
-        if let Err(mut f) = self.push(self.prog.entry, &[], Ret::Root) {
+    fn run(
+        &mut self,
+        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+    ) -> Result<Outcome, Fault> {
+        self.run_unlocated(args).map_err(|mut f| {
             self.locate(&mut f);
-            return Err(f);
+            f
+        })
+    }
+
+    fn run_unlocated(
+        &mut self,
+        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+    ) -> Result<Outcome, Fault> {
+        self.push(self.prog.entry, &[], Ret::Root)?;
+        let mut v = match self.drive()? {
+            Outcome::Value(w) => w,
+            o => return Ok(o),
+        };
+        for a in args(&mut self.heap)? {
+            let f = self.closure_fun(v)?;
+            self.push(f, &[v, a], Ret::Root)?;
+            v = match self.drive()? {
+                Outcome::Value(w) => w,
+                o => return Ok(o),
+            };
         }
+        // A normal end: release the globals.
+        self.release_globals()?;
+        Ok(Outcome::Value(v))
+    }
+
+    /// Steps until the root frame returns, or the program exits.
+    fn drive(&mut self) -> Result<Outcome, Fault> {
         loop {
-            match self.step() {
-                Ok(Some(Outcome::Value(w))) => {
-                    // A normal end: release the globals.
-                    if let Err(mut f) = self.release_globals() {
-                        self.locate(&mut f);
-                        return Err(f);
-                    }
-                    return Ok(Outcome::Value(w));
-                }
-                Ok(Some(o)) => return Ok(o),
-                Ok(None) => {
-                    if self.heap.words() > self.max_heap_words {
-                        let mut f = heap_full(self.heap.words(), self.max_heap_words);
-                        self.locate(&mut f);
-                        return Err(f);
-                    }
-                }
-                Err(mut f) => {
-                    self.locate(&mut f);
-                    return Err(f);
-                }
+            if let Some(o) = self.step()? {
+                return Ok(o);
+            }
+            if self.heap.words() > self.max_heap_words {
+                return Err(heap_full(self.heap.words(), self.max_heap_words));
             }
         }
     }

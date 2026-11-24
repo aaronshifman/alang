@@ -178,7 +178,8 @@ pub fn hash(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<i6
     Ok(((f.0 << 1) as i64) >> 1)
 }
 
-fn float_text(x: f64) -> String {
+/// How `show` prints a float: `nan`, `inf`, `-inf`, or canonical syntax.
+pub fn float_text(x: f64) -> String {
     if x.is_nan() {
         "nan".into()
     } else if x.is_infinite() {

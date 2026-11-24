@@ -1,0 +1,70 @@
+#![allow(clippy::result_large_err)]
+
+use alang_interp::{
+    Budget, CapturedIo, Config, Decoded, Expansions, Heap, Obj, Outcome, Phase, Word,
+    prepare_with_data, run_applied,
+};
+use alang_store::Codebase;
+use alang_syntax::parse_expr;
+use alang_types::check_expr;
+
+fn program(cb: &Codebase, expr: &str, extra: &[alang_store::Hash]) -> alang_lower::Program {
+    let cx = cb.eval_context().unwrap();
+    let checked = check_expr(cx.env(), &parse_expr(expr).unwrap()).unwrap();
+    let def = cx.convert(&checked).unwrap();
+    let config = Config::default();
+    prepare_with_data(
+        cb,
+        &cx,
+        &def,
+        extra,
+        Phase::Eval,
+        &config,
+        &mut Budget::new(&config),
+        &mut CapturedIo::default(),
+        &mut Expansions::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn applies_curried_arguments() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(def add (fn (x y) (+ x y)))").unwrap();
+    let prog = program(&cb, "add", &[]);
+    let config = Config::default();
+    let (r, _) = run_applied(
+        &prog,
+        &mut CapturedIo::default(),
+        &config,
+        &mut Budget::new(&config),
+        &|_| Ok(vec![Word::int(2), Word::int(3)]),
+    );
+    let Ok(Outcome::Value(w)) = r else { panic!("{r:?}") };
+    assert_eq!(w.decode(), Decoded::Int(5));
+}
+
+#[test]
+fn extra_data_types_are_in_the_constructor_table() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(data (List a) (Nil) (Cons a (List a)))\n(def len (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (len r))))))").unwrap();
+    let list = cb.view("List").unwrap().item.hash;
+    assert!(program(&cb, "(fn (xs) 0)", &[]).ctors.is_empty());
+    let prog = program(&cb, "len", &[list]);
+    let id = |n: &str| prog.ctors.iter().position(|c| c.name == n).unwrap() as u32;
+    let (cons, nil) = (id("Cons"), id("Nil"));
+    let config = Config { check_leaks: true, ..Config::default() };
+    let (r, heap) = run_applied(
+        &prog,
+        &mut CapturedIo::default(),
+        &config,
+        &mut Budget::new(&config),
+        &|h: &mut Heap| {
+            let tail = h.alloc(Obj::Ctor { tag: cons, fields: vec![Word::int(2), Word::ctor(nil)] });
+            Ok(vec![h.alloc(Obj::Ctor { tag: cons, fields: vec![Word::int(1), tail] })])
+        },
+    );
+    let Ok(Outcome::Value(w)) = r else { panic!("{r:?}") };
+    assert_eq!(w.decode(), Decoded::Int(2));
+    assert_eq!(heap.live(), 0);
+}

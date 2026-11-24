@@ -16,7 +16,10 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
-use crate::locks::{refuse_locked_changes, refuse_locked_drops, refuse_locked_rename, rename_lock};
+use crate::locks::{
+    lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename, rename_lock,
+    set_lock_source,
+};
 use crate::notes;
 use crate::props::{
     bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part, shown_prop_type,
@@ -839,6 +842,27 @@ fn renamed_prop(
     })
 }
 
+/// Rewrites the approved source recorded in a lock (if `kind`/`row` is locked) the way `rename`
+/// rewrites the row's current source.
+fn rename_lock_source(
+    conn: &Connection,
+    kind: Kind,
+    row: &str,
+    renamed: Kind,
+    old: &str,
+    new: &str,
+) -> Res<()> {
+    let Some(src) = lock_source(conn, kind, row).map_err(one)? else {
+        return Ok(());
+    };
+    let form = parse_forms(&src)
+        .ok()
+        .and_then(|fs| fs.into_iter().next())
+        .ok_or_else(|| one(internal("a lock's approved source does not parse")))?;
+    let r = renamed_prop(&form, renamed, old, new, row).map_err(one)?;
+    set_lock_source(conn, kind, row, &r.to_sexpr().to_string()).map_err(one)
+}
+
 impl Codebase {
     pub fn open(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
         let conn = Connection::open(path).map_err(internal)?;
@@ -1200,6 +1224,7 @@ impl Codebase {
                 .map_err(one)?;
                 rename_todo(&tx, Kind::Spec, &row, &new_row).map_err(one)?;
                 rename_lock(&tx, Kind::Spec, &row, &new_row).map_err(one)?;
+                rename_lock_source(&tx, Kind::Spec, &new_row, kind, old, new)?;
             }
         }
         // Every other current binding whose source mentions `old` free: terms can be mentioned
@@ -1215,6 +1240,7 @@ impl Codebase {
                     continue;
                 }
                 let (src, renamed) = if k.is_prop() {
+                    rename_lock_source(&tx, k, &n, kind, old, new)?;
                     let form = stored_prop_form(&tx, k, &n).map_err(one)?;
                     let r = renamed_prop(&form, kind, old, new, &n).map_err(one)?;
                     (form.to_sexpr().to_string(), r.to_sexpr().to_string())

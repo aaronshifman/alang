@@ -11,7 +11,8 @@ use alang_syntax::Diagnostic;
 
 use crate::codebase::{Codebase, TodoItem};
 use crate::db::{
-    DbResult, Kind, MemberRef, dependencies, get_name, hash_of, internal, member, name_source,
+    DbResult, Kind, MemberRef, dependencies, get_name, hash_of, in_todo, internal, member,
+    name_source, names_pointing_to,
 };
 use crate::props::spec_rows;
 
@@ -81,10 +82,36 @@ pub(crate) fn put_lock(
     name: &str,
     at: MemberRef,
     locked_at: &str,
+    source: &str,
 ) -> DbResult<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO locks (kind, name, at_hash, at_idx, locked_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![kind.as_str(), name, &at.hash.0[..], at.idx, locked_at],
+        "INSERT OR REPLACE INTO locks (kind, name, at_hash, at_idx, locked_at, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![kind.as_str(), name, &at.hash.0[..], at.idx, locked_at, source],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// The source approved when the row was locked (kept in step with renames).
+pub(crate) fn lock_source(conn: &Connection, kind: Kind, name: &str) -> DbResult<Option<String>> {
+    conn.query_row(
+        "SELECT source FROM locks WHERE kind = ?1 AND name = ?2",
+        params![kind.as_str(), name],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(internal)
+}
+
+pub(crate) fn set_lock_source(
+    conn: &Connection,
+    kind: Kind,
+    name: &str,
+    source: &str,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE locks SET source = ?3 WHERE kind = ?1 AND name = ?2",
+        params![kind.as_str(), name, source],
     )
     .map_err(internal)?;
     Ok(())
@@ -188,7 +215,9 @@ impl Codebase {
         let at = crate::notes::now();
         let tx = self.conn.savepoint().map_err(internal)?;
         for (kind, n, m) in &rows {
-            put_lock(&tx, *kind, n, *m, &at)?;
+            let source = name_source(&tx, *kind, n)?
+                .ok_or_else(|| internal(format!("`{n}` has no source to lock")))?;
+            put_lock(&tx, *kind, n, *m, &at, &source)?;
         }
         tx.commit().map_err(internal)?;
         Ok(rows
@@ -366,29 +395,75 @@ pub struct LockView {
     pub moved_helpers: Vec<String>,
 }
 
-fn display_names(conn: &Connection, ms: &BTreeSet<MemberRef>) -> DbResult<BTreeSet<String>> {
+/// Whether `name` occurs in `source` as a whole symbol.
+fn mentions(source: &str, name: &str) -> bool {
+    let delim = |c: char| c.is_whitespace() || c == '(' || c == ')';
+    source.match_indices(name).any(|(i, _)| {
+        source[..i].chars().next_back().is_none_or(delim)
+            && source[i + name.len()..].chars().next().is_none_or(delim)
+    })
+}
+
+/// The current names of the members in `ms`: every Term/Data name bound to the member (only
+/// those `source` mentions when there are several), or its first-stored display name when it has
+/// no current name.
+fn current_names(
+    conn: &Connection,
+    ms: &BTreeSet<MemberRef>,
+    source: &str,
+) -> DbResult<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     for m in ms {
-        if let Some(row) = member(conn, *m)? {
-            out.insert(row.display_name);
+        let mut bound = Vec::new();
+        for kind in [Kind::Term, Kind::Data] {
+            for (n, r) in names_pointing_to(conn, kind, &m.hash)? {
+                if r == *m {
+                    bound.push(n);
+                }
+            }
+        }
+        if bound.len() > 1 {
+            let mentioned: Vec<String> = bound
+                .iter()
+                .filter(|n| mentions(source, n))
+                .cloned()
+                .collect();
+            if !mentioned.is_empty() {
+                bound = mentioned;
+            }
+        }
+        if bound.is_empty() {
+            if let Some(row) = member(conn, *m)? {
+                out.insert(row.display_name);
+            }
+        } else {
+            out.extend(bound);
         }
     }
     Ok(out)
 }
 
 pub(crate) fn drift_todos(conn: &Connection) -> DbResult<Vec<TodoItem>> {
-    Ok(all_locks(conn)?
-        .into_iter()
-        .filter(|l| l.state == LockState::Drifted)
-        .map(|l| TodoItem {
+    let mut out = Vec::new();
+    for l in all_locks(conn)? {
+        if l.state != LockState::Drifted || in_todo(conn, l.kind, &l.name)? {
+            continue;
+        }
+        let why = if get_name(conn, l.kind, &l.name)?.is_none() {
+            "its row is gone"
+        } else {
+            "a helper it uses moved"
+        };
+        out.push(TodoItem {
             kind: l.kind,
             name: l.name.clone(),
             reason: format!(
-                "spec.locked_drift: `{}` changed since it was locked (a helper it uses moved); a human re-approves it with `alang lock {}`",
+                "spec.locked_drift: `{}` changed since it was locked ({why}); a human re-approves it with `alang lock {}`",
                 l.name, l.name
             ),
-        })
-        .collect())
+        });
+    }
+    Ok(out)
 }
 
 impl Codebase {
@@ -398,15 +473,18 @@ impl Codebase {
             return Ok(None);
         };
         let state = state_of(&self.conn, kind, name, at)?;
-        let approved_source = member(&self.conn, at)?.map(|r| r.source);
+        let approved_source = lock_source(&self.conn, kind, name)?;
         let mut moved_helpers = Vec::new();
         if let Some(now) = get_name(&self.conn, kind, name)?
             && now != at
         {
             let before: BTreeSet<MemberRef> = dependencies(&self.conn, at)?.into_iter().collect();
             let after: BTreeSet<MemberRef> = dependencies(&self.conn, now)?.into_iter().collect();
-            let diff: BTreeSet<MemberRef> = before.symmetric_difference(&after).copied().collect();
-            moved_helpers = display_names(&self.conn, &diff)?.into_iter().collect();
+            let new_deps: BTreeSet<MemberRef> = after.difference(&before).copied().collect();
+            let source = name_source(&self.conn, kind, name)?.unwrap_or_default();
+            moved_helpers = current_names(&self.conn, &new_deps, &source)?
+                .into_iter()
+                .collect();
         }
         Ok(Some(LockView {
             state,
@@ -438,11 +516,6 @@ mod tests {
         assert!(c.locks().unwrap().is_empty());
         assert_eq!(c.unlock("l").unwrap_err().code, "store.not_found");
     }
-}
-
-#[cfg(test)]
-mod rename_tests {
-    use super::*;
 
     #[test]
     fn rename_lock_replaces_a_stale_lock_at_the_new_name() {
@@ -453,7 +526,7 @@ mod rename_tests {
         .unwrap();
         c.lock("f").unwrap();
         let at = get_lock(&c.conn, Kind::Spec, "f/p").unwrap().unwrap().0;
-        put_lock(&c.conn, Kind::Spec, "g/p", at, "stale").unwrap();
+        put_lock(&c.conn, Kind::Spec, "g/p", at, "stale", "stale src").unwrap();
         rename_lock(&c.conn, Kind::Spec, "f/p", "g/p").unwrap();
         assert!(get_lock(&c.conn, Kind::Spec, "f/p").unwrap().is_none());
         assert_ne!(

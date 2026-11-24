@@ -180,6 +180,7 @@ fn a_dropped_locked_property_is_reported_before_type_errors() {
     let mut c = cb();
     c.lock("id").unwrap();
     // The new spec has a type error in `same` and drops the locked `ok`.
+    let before = (c.sources().unwrap(), c.locks().unwrap());
     let ds = c
         .update(
             "id",
@@ -187,6 +188,7 @@ fn a_dropped_locked_property_is_reported_before_type_errors() {
         )
         .unwrap_err();
     assert_eq!(ds[0].code, "spec.locked");
+    assert_eq!(before, (c.sources().unwrap(), c.locks().unwrap()));
 }
 
 #[test]
@@ -223,19 +225,127 @@ fn renaming_a_helper_keeps_locks_and_resubmission_works() {
     let spec = srcs.iter().find(|s| s.name == "id" && s.kind == Kind::Spec);
     let src = &spec.unwrap().source;
     assert!(src.contains("fine?") && src.contains("Seq"), "{src}");
-    let u = c
-        .update(
-            "id",
-            "(spec id : (forall (a) (-> (Seq a) (Seq a)))
+    // So is the approved source recorded in the lock.
+    let approved = c
+        .lock_view(Kind::Spec, "id/ok")
+        .unwrap()
+        .unwrap()
+        .approved_source
+        .unwrap();
+    assert!(
+        approved.contains("fine?") && !approved.contains("ok?") && approved.contains("Seq"),
+        "{approved}"
+    );
+    c.update(
+        "id",
+        "(spec id : (forall (a) (-> (Seq a) (Seq a)))
   (prop same (fn (xs) (eq (id xs) xs)))
   (prop ok (fn (xs) (fine? (id xs)))))",
-        )
-        .unwrap();
-    let _ = u;
+    )
+    .unwrap();
     assert!(
         c.locks()
             .unwrap()
             .iter()
             .all(|l| l.state == LockState::Locked)
     );
+}
+
+fn approved(c: &Codebase, name: &str) -> String {
+    c.lock_view(Kind::Spec, name)
+        .unwrap()
+        .unwrap()
+        .approved_source
+        .unwrap()
+}
+
+#[test]
+fn approved_source_follows_the_type_the_spec_has_when_locked() {
+    let mut c = cb();
+    c.update(
+        "id",
+        &format!("(spec id : (-> (List Int) (List Int)) {SAME} {OK})"),
+    )
+    .unwrap();
+    c.lock("id").unwrap();
+    let src = approved(&c, "id/same");
+    assert!(
+        src.contains("(List Int)") && !src.contains("forall"),
+        "{src}"
+    );
+}
+
+#[test]
+fn approved_source_names_its_own_spec_not_one_with_the_same_body() {
+    let mut c = cb();
+    c.define("(def id2 (fn (xs) xs))").unwrap();
+    c.define(&format!("(spec id2 : {TY} {SAME})")).unwrap();
+    c.lock("id").unwrap();
+    let src = approved(&c, "id/same");
+    assert!(src.contains("(spec id "), "{src}");
+}
+
+#[test]
+fn approved_source_follows_a_renamed_implementation() {
+    let mut c = cb();
+    c.lock("id").unwrap();
+    c.rename(Kind::Term, "id", "ident").unwrap();
+    let src = approved(&c, "ident/same");
+    assert!(
+        src.contains("(spec ident ") && src.contains("(ident xs)"),
+        "{src}"
+    );
+    assert!(!src.contains("(id "), "{src}");
+}
+
+#[test]
+fn moved_helpers_use_current_names() {
+    let mut c = cb();
+    c.lock("id").unwrap();
+    c.rename(Kind::Term, "ok?", "fine?").unwrap();
+    assert_eq!(
+        c.lock_state(Kind::Spec, "id/ok").unwrap(),
+        Some(LockState::Locked)
+    );
+    // An unrelated helper that ends up with the same body (hence the same member).
+    c.define("(def no? (fn (xs) false))").unwrap();
+    c.update("fine?", "(def fine? (fn (xs) false))").unwrap();
+    let v = c.lock_view(Kind::Spec, "id/ok").unwrap().unwrap();
+    assert_eq!(v.state, LockState::Drifted);
+    assert_eq!(v.moved_helpers, ["fine?"]);
+}
+
+#[test]
+fn a_law_drifts_too() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def ok? (fn (x) true))\n(law l (fn (x) (ok? x)))")
+        .unwrap();
+    c.lock("l").unwrap();
+    c.update("ok?", "(def ok? (fn (x) false))").unwrap();
+    let t: Vec<_> = c
+        .todo()
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.reason.starts_with("spec.locked_drift"))
+        .collect();
+    assert_eq!(t.len(), 1);
+    assert_eq!((t[0].kind, t[0].name.as_str()), (Kind::Law, "l"));
+    let v = c.lock_view(Kind::Law, "l").unwrap().unwrap();
+    assert_eq!(v.state, LockState::Drifted);
+    assert_eq!(v.moved_helpers, ["ok?"]);
+}
+
+#[test]
+fn a_row_already_in_todo_has_no_second_drift_entry() {
+    let mut c = cb();
+    c.lock("id").unwrap();
+    // `ok?` now takes two arguments: `id/ok` no longer type-checks and goes to the stored todo.
+    c.update("ok?", "(def ok? (fn (xs ys) true))").unwrap();
+    let n = c
+        .todo()
+        .unwrap()
+        .iter()
+        .filter(|t| t.name == "id/ok")
+        .count();
+    assert_eq!(n, 1);
 }

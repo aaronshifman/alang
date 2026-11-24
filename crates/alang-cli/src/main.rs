@@ -22,6 +22,8 @@ use alang_store::Kind;
 use alang_syntax::Diagnostic;
 use serde_json::json;
 
+mod tree;
+
 const USAGE: &str = "usage:
   alang serve  --codebase <file>
   alang define --codebase <file> <source-file>

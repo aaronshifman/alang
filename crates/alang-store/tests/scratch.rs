@@ -184,3 +184,63 @@ fn a_failing_callback_still_rolls_back() {
     assert_eq!(r, Err("mutant failed".to_string()));
     assert!(c.view("gone").is_err());
 }
+
+use alang_store::CheckRecord;
+
+fn record(prop: MemberRef, discarded: Option<u32>) -> CheckRecord {
+    CheckRecord {
+        prop,
+        implementation: None,
+        status: "passed".into(),
+        trials: 100,
+        seed: 1,
+        counterexample: None,
+        fault: None,
+        discarded,
+    }
+}
+
+#[test]
+fn check_records_keep_discards() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(BASE).unwrap();
+    let p = c
+        .props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "grows")
+        .unwrap();
+    c.record_check(&record(p.member, Some(97))).unwrap();
+    assert_eq!(
+        c.check_record(p.member, None).unwrap().unwrap().discarded,
+        Some(97)
+    );
+}
+
+#[test]
+fn an_old_checks_table_gains_the_column() {
+    let dir = temp("migrate");
+    let path = dir.join("c.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE checks (prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL,
+             impl_idx INTEGER NOT NULL, status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL,
+             counterexample TEXT, fault TEXT, PRIMARY KEY (prop_hash, prop_idx, impl_hash, impl_idx));",
+        )
+        .unwrap();
+    let mut c = Codebase::open(&path).unwrap();
+    c.define(BASE).unwrap();
+    let p = c
+        .props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "grows")
+        .unwrap();
+    c.record_check(&record(p.member, Some(3))).unwrap();
+    assert_eq!(
+        c.check_record(p.member, None).unwrap().unwrap().discarded,
+        Some(3)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

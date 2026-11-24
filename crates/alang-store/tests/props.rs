@@ -248,6 +248,7 @@ fn todo_is_derived_from_check_results() {
         seed: 1,
         counterexample: Some("[\"(Nil)\"]".into()),
         fault: None,
+        discarded: None,
     })
     .unwrap();
     let todo = c.todo().unwrap();
@@ -301,6 +302,7 @@ fn failed(
         seed: 1,
         counterexample: None,
         fault: None,
+        discarded: None,
     })
     .unwrap();
 }

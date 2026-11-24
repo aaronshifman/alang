@@ -90,6 +90,9 @@ pub struct CheckRecord {
     pub counterexample: Option<String>,
     /// `code: message` of the fault (or reason) behind a failure.
     pub fault: Option<String>,
+    /// For a conditional property (`(if PRE BODY true)`): the generated trials whose `PRE` was
+    /// false. `None` for other properties.
+    pub discarded: Option<u32>,
 }
 
 const SCHEMA: &str = "
@@ -111,7 +114,7 @@ CREATE INDEX IF NOT EXISTS names_target ON names(kind, hash, idx);
 CREATE TABLE IF NOT EXISTS todo (kind TEXT NOT NULL, name TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (kind, name));
 CREATE TABLE IF NOT EXISTS checks (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
-  status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL, counterexample TEXT, fault TEXT,
+  status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL, counterexample TEXT, fault TEXT, discarded INTEGER,
   PRIMARY KEY (prop_hash, prop_idx, impl_hash, impl_idx));
 CREATE TABLE IF NOT EXISTS counterexamples (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, args TEXT NOT NULL,
@@ -131,7 +134,17 @@ CREATE TABLE IF NOT EXISTS adequacy (
 ";
 
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {
-    conn.execute_batch(SCHEMA).map_err(internal)
+    conn.execute_batch(SCHEMA).map_err(internal)?;
+    // Images made before V1 have a `checks` table without `discarded`.
+    let has: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('checks') WHERE name = 'discarded'")
+        .and_then(|mut s| s.exists([]))
+        .map_err(internal)?;
+    if !has {
+        conn.execute_batch("ALTER TABLE checks ADD COLUMN discarded INTEGER")
+            .map_err(internal)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn hash_of(bytes: Vec<u8>) -> DbResult<Hash> {
@@ -523,7 +536,7 @@ pub(crate) fn get_check(
 ) -> DbResult<Option<CheckRecord>> {
     let (ih, ii) = impl_key(implementation);
     conn.query_row(
-        "SELECT status, trials, seed, counterexample, fault FROM checks
+        "SELECT status, trials, seed, counterexample, fault, discarded FROM checks
          WHERE prop_hash = ?1 AND prop_idx = ?2 AND impl_hash = ?3 AND impl_idx = ?4",
         params![&prop.hash.0[..], prop.idx, ih, ii],
         |r| {
@@ -535,6 +548,7 @@ pub(crate) fn get_check(
                 seed: r.get::<_, i64>(2)? as u64,
                 counterexample: r.get(3)?,
                 fault: r.get(4)?,
+                discarded: r.get(5)?,
             })
         },
     )
@@ -546,8 +560,8 @@ pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
     let (ih, ii) = impl_key(r.implementation);
     conn.execute(
         "INSERT OR REPLACE INTO checks
-         (prop_hash, prop_idx, impl_hash, impl_idx, status, trials, seed, counterexample, fault)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         (prop_hash, prop_idx, impl_hash, impl_idx, status, trials, seed, counterexample, fault, discarded)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             &r.prop.hash.0[..],
             r.prop.idx,
@@ -557,7 +571,8 @@ pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
             r.trials,
             r.seed as i64,
             r.counterexample,
-            r.fault
+            r.fault,
+            r.discarded
         ],
     )
     .map_err(internal)?;
@@ -720,6 +735,7 @@ mod tests {
             seed: u64::MAX,
             counterexample: None,
             fault: None,
+            discarded: None,
         };
         put_check(&c, &law).unwrap();
         assert_eq!(get_check(&c, m(1, 0), None).unwrap(), Some(law.clone()));
@@ -731,6 +747,7 @@ mod tests {
             seed: 42,
             counterexample: Some("[\"(Nil)\"]".into()),
             fault: Some("eval.panic: no".into()),
+            discarded: None,
         };
         put_check(&c, &spec).unwrap();
         assert_eq!(get_check(&c, m(1, 0), Some(m(2, 3))).unwrap(), Some(spec));

@@ -163,6 +163,7 @@ fn to_record(p: &PropInfo, implementation: Option<MemberRef>, r: &CheckResult) -
             .as_ref()
             .map(|c| serde_json::to_string(c).unwrap_or_default()),
         fault: r.fault.clone(),
+        discarded: None,
     }
 }
 

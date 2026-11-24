@@ -594,3 +594,30 @@ fn reverting_to_a_known_bad_version_reports_the_failure() {
     let v = f.ok("define", json!({"source": "(def unrelated (fn (x) x))"}));
     assert_eq!(v["checks"], json!([]));
 }
+
+#[test]
+fn unimplemented_specs_are_reported_only_where_touched() {
+    let f = fx();
+    let v = f.ok(
+        "define",
+        json!({"source": "(spec g : (-> Int Int) (prop p (fn (n) (eq (g n) n))))"}),
+    );
+    assert_eq!(v["checks"][0]["status"], "unimplemented");
+    let v = f.ok("define", json!({"source": "(def unrelated (fn (x) x))"}));
+    assert_eq!(v["checks"], json!([]), "{v}");
+    let v = f.ok(
+        "update",
+        json!({"name": "unrelated", "source": "(def unrelated (fn (x) (+ x 0)))"}),
+    );
+    assert_eq!(v["checks"], json!([]), "{v}");
+    // Touching the target (here, defining it wrongly) reports its spec.
+    let v = f.ok("define", json!({"source": "(def g (fn (n) true))"}));
+    assert_eq!(v["checks"][0]["status"], "type_mismatch", "{v}");
+    assert!(
+        f.ok("todo", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "g")
+    );
+}

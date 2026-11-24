@@ -106,15 +106,17 @@ pub struct CheckResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    /// Properties without a cached result; cached ones are omitted. (`Unimplemented` and
-    /// `TypeMismatch` are never cached, so they are always reported.)
+    /// Runs the properties without a cached result. Results known without a run (cached ones,
+    /// `Unimplemented` and `TypeMismatch`) are omitted; `todo` lists the latter two.
     Stale,
-    /// After a mutation of these names: runs what `Stale` runs, and also reports the cached
-    /// result of each property whose owner (a spec's target, or the law) or own name is listed.
+    /// After a mutation of these names: runs what `Stale` runs, and also reports the results
+    /// known without a run of each property whose owner (a spec's target, or the law) or own
+    /// name is listed.
     Touched(Vec<String>),
-    /// Every property: cached results as they are, the rest run.
+    /// Every property: known results as they are, the rest run.
     All,
-    /// A spec's properties (by the definition's name), one property (`target/prop`), or a law.
+    /// A spec's properties (by the definition's name), one property (`target/prop`), or a law;
+    /// reported like `All`.
     Named(String),
 }
 
@@ -293,8 +295,9 @@ impl Scope {
     }
 }
 
-/// Whether `scope` reports `p`'s cached result (rather than omitting it).
-fn reports_cached(scope: &Scope, p: &PropInfo) -> bool {
+/// Whether `scope` reports a result of `p` known without running it (a cached result, or
+/// `Unimplemented`/`TypeMismatch`), rather than omitting it.
+fn reports_known(scope: &Scope, p: &PropInfo) -> bool {
     match scope {
         Scope::Stale => false,
         Scope::Touched(names) => names
@@ -338,7 +341,9 @@ pub fn check(
         let implementation = match runnable(p, &imp) {
             Ok(m) => m,
             Err(r) => {
-                out.push(r);
+                if reports_known(scope, p) {
+                    out.push(r);
+                }
                 continue;
             }
         };
@@ -357,7 +362,7 @@ pub fn check(
             Some(_) => false,
         };
         if !needed {
-            if reports_cached(scope, p)
+            if reports_known(scope, p)
                 && let Some(r) = &cached
             {
                 out.push(from_record(p, r));

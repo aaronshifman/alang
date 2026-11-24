@@ -97,10 +97,13 @@ fn dropping_duplicates_is_found() {
 #[test]
 fn unimplemented_mismatched_and_faulting() {
     let mut c = cb(REV_SPEC);
-    assert_eq!(run(&mut c, Scope::Stale)[0].status, Status::Unimplemented);
+    assert_eq!(
+        run(&mut c, Scope::Touched(vec!["rev".into()]))[0].status,
+        Status::Unimplemented
+    );
     c.define("(def rev : (-> (List Int) (List Int)) (fn (xs) xs))")
         .unwrap();
-    let r = run(&mut c, Scope::Stale);
+    let r = run(&mut c, Scope::Touched(vec!["rev".into()]));
     assert_eq!(r[0].status, Status::TypeMismatch);
     c.define(
         "(def spin (fn (n) (spin n)))\n(law loops (fn (n) (the Bool (spin n))))\n\
@@ -315,7 +318,7 @@ fn verdicts_that_need_no_run_ignore_the_deadline() {
         ..generous()
     };
     assert_eq!(
-        check(&mut c, &Scope::Stale, &cfg).unwrap()[0].status,
+        check(&mut c, &Scope::Touched(vec!["rev".into()]), &cfg).unwrap()[0].status,
         Status::Unimplemented
     );
 }
@@ -327,7 +330,10 @@ fn generalising_a_spec_type_is_not_a_cached_mismatch() {
     let mut c = cb(&format!(
         "(def f : (-> Int Int) (fn (n) n))\n(spec f : (forall (a) (-> a a)) {ID_PROP})"
     ));
-    assert_eq!(run(&mut c, Scope::Stale)[0].status, Status::TypeMismatch);
+    assert_eq!(
+        run(&mut c, Scope::Touched(vec!["f".into()]))[0].status,
+        Status::TypeMismatch
+    );
     c.update("f", &format!("(spec f : (-> Int Int) {ID_PROP})"))
         .unwrap();
     assert_eq!(run(&mut c, Scope::All)[0].status, Status::Passed);
@@ -383,4 +389,26 @@ fn an_example_is_fully_checked_after_one_run() {
     // Reported (from the cache) where asked for.
     let r = run(&mut c, Scope::Touched(vec!["ex".into()]));
     assert_eq!((r.len(), r[0].trials), (1, 1));
+}
+
+#[test]
+fn unimplemented_and_mismatched_are_reported_only_where_touched() {
+    let mut c = cb(REV_SPEC);
+    assert!(run(&mut c, Scope::Stale).is_empty());
+    assert!(run(&mut c, Scope::Touched(vec!["other".into()])).is_empty());
+    let r = run(&mut c, Scope::Touched(vec!["rev".into()]));
+    assert_eq!(r[0].status, Status::Unimplemented);
+    let r = run(&mut c, Scope::Touched(vec!["rev/matches".into()]));
+    assert_eq!(r[0].status, Status::Unimplemented);
+    assert_eq!(run(&mut c, Scope::All)[0].status, Status::Unimplemented);
+    c.define("(def rev : (-> (List Int) (List Int)) (fn (xs) xs))")
+        .unwrap();
+    assert!(run(&mut c, Scope::Stale).is_empty());
+    assert!(run(&mut c, Scope::Touched(vec!["other".into()])).is_empty());
+    let r = run(&mut c, Scope::Touched(vec!["rev".into()]));
+    assert_eq!(r[0].status, Status::TypeMismatch);
+    let r = run(&mut c, Scope::Named("rev".into()));
+    assert_eq!(r[0].status, Status::TypeMismatch);
+    // todo lists both kinds regardless.
+    assert!(c.todo().unwrap().iter().any(|t| t.name == "rev"));
 }

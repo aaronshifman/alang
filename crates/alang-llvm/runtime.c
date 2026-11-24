@@ -2770,13 +2770,15 @@ static W group_run(int32_t fid, int kind, int64_t deadline, const W *thunks, int
         scope_park(g, "the tasks it started", fid);
         me = cur_task();
     }
-    unlock(&g->lock);
     if (kind == G_TIMEOUT) {
+        /* g->lock is dropped so as not to add a g->lock -> tlock order; a completion in this gap
+         * wins (plan B9). */
+        unlock(&g->lock);
         lock(&tlock);
         disarm_locked(me); /* a no-op if it fired; the timer thread is done with `me` either way */
         unlock(&tlock);
+        lock(&g->lock);
     }
-    lock(&g->lock);
     group_drain_locked(g, "the tasks it started", fid);
     Fault *f = group_fault_locked(g); /* every task has ended: this is final */
     int first = g->first;

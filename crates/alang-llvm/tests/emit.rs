@@ -41,11 +41,11 @@ fn emits_functions_calls_joins_and_tables() {
         (def len (fn (xs) (match xs ((Nil) 0) ((Cons _ t) (+ 1 (len t))))))\n\
         (def loop (fn (n) (if (<= n 0) \"done\" (loop (- n 1)))))\n\
         (def two (+ 1 1))";
-    let ll = emit(&program(
+    let p = program(
         defs,
         "(+ two (+ (len (Cons 1 (Nil))) (if (eq (loop 3) \"x\") 1 2)))",
-    ))
-    .unwrap();
+    );
+    let ll = emit(&p).unwrap();
     for needle in [
         "define internal tailcc i64 @f",
         "tail call tailcc i64 @f",
@@ -56,13 +56,24 @@ fn emits_functions_calls_joins_and_tables() {
         "define internal tailcc i64 @global0(i32 %fid)",
         "call tailcc i64 @global0(i32 ",
         "call void @rt_fault_cyclic(i32 %fid, ptr @gn0)",
-        "@alang_ctor_names = constant [2 x ptr]",
+        "@alang_ctor_names = constant [15 x ptr]",
         "@alang_global_count = constant i64 1",
         "define i64 @alang_entry()",
         "c\"Cons\\00\"",
     ] {
         assert!(ll.contains(needle), "missing {needle:?} in\n{ll}");
     }
+    // Prelude ids follow the 2 user constructors but, in hash order, not declaration order.
+    assert_eq!(p.prelude.len(), 13);
+    for (i, name) in alang_lower::PRELUDE_CTORS.iter().enumerate() {
+        assert_eq!(p.ctors[p.prelude[i] as usize].name, *name);
+    }
+    let ids: Vec<String> = p.prelude.iter().map(|i| format!("i32 {i}")).collect();
+    let table = format!(
+        "@alang_prelude_ctors = constant [13 x i32] [{}]",
+        ids.join(", ")
+    );
+    assert!(ll.contains(&table), "missing {table:?} in\n{ll}");
 }
 
 #[test]
@@ -128,4 +139,34 @@ fn alloc_arity_must_fit_16_bits() {
     assert!(with_fields(65535).is_ok());
     let e = with_fields(65536).unwrap_err();
     assert!(e.contains("65536 fields"), "{e}");
+}
+
+#[test]
+fn runtime_prelude_enum_matches_prelude_ctors() {
+    let rt = include_str!("../runtime.c");
+    let start = rt.find("P_NONE").expect("P_ enum");
+    let body = &rt[start..start + rt[start..].find('}').unwrap()];
+    let names: Vec<String> = body
+        .split(',')
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            t.strip_prefix("P_")
+                .unwrap()
+                .split('_')
+                .map(|w| {
+                    let w = w.to_lowercase();
+                    let mut cs = w.chars();
+                    cs.next()
+                        .unwrap()
+                        .to_uppercase()
+                        .chain(cs)
+                        .collect::<String>()
+                })
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(names, alang_lower::PRELUDE_CTORS);
+    let stub = format!("alang_prelude_ctors[{}];", alang_lower::PRELUDE_CTORS.len());
+    assert!(rt.contains(&stub), "FMT_TEST stub size must be {stub}");
 }

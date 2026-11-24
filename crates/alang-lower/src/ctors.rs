@@ -11,14 +11,23 @@ use crate::ir::{CtorId, CtorInfo};
 /// follow declaration order. `compare` therefore orders constructors by declaration.
 pub struct Ctors {
     pub infos: Vec<CtorInfo>,
+    /// See `Program::prelude`.
+    pub prelude: Vec<CtorId>,
     types: HashMap<(Hash, u32), Vec<CtorId>>,
 }
 
 impl Ctors {
+    /// Ids follow (group hash, member, constructor index) order, except that the prelude's
+    /// group comes last, so user constructor ids don't depend on it.
     pub fn new(data: &BTreeMap<Hash, Vec<HData>>) -> Ctors {
+        let ph = alang_store::prelude_hash();
         let mut infos = Vec::new();
         let mut types = HashMap::new();
-        for (h, group) in data {
+        let ordered = data
+            .iter()
+            .filter(|(h, _)| **h != ph)
+            .chain(data.get_key_value(&ph));
+        for (h, group) in ordered {
             for (i, d) in group.iter().enumerate() {
                 let mut ids = Vec::new();
                 for k in &d.ctors {
@@ -32,7 +41,27 @@ impl Ctors {
                 types.insert((*h, i as u32), ids);
             }
         }
-        Ctors { infos, types }
+        // Empty only when the prelude group is absent (hand-built tests); the store builds the
+        // group from the same table, so a missing name is an internal invariant failure.
+        let prelude = if data.contains_key(&ph) {
+            crate::PRELUDE_CTORS
+                .iter()
+                .map(|n| {
+                    infos
+                        .iter()
+                        .position(|c| c.ty.0 == ph && c.name == *n)
+                        .map(|i| i as CtorId)
+                        .unwrap_or_else(|| panic!("the prelude group has no constructor {n}"))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ctors {
+            infos,
+            prelude,
+            types,
+        }
     }
 
     /// The ids of every constructor of `ty`, in declaration order.

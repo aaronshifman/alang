@@ -1,7 +1,8 @@
 //! End-to-end tests of the `alang` binary.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const ALANG: &str = env!("CARGO_BIN_EXE_alang");
 
@@ -155,6 +156,11 @@ fn usage_errors_are_status_2() {
         &["eval", "--codebase", "x.db"][..],
         &["build", "--codebase", "x.db", "--main", "main"][..],
         &["define", "--codebase", "x.db", "--bogus", "f.alang"][..],
+        &["note", "--codebase", "x.db"][..],
+        &["note", "add", "--codebase", "x.db", "eval"][..],
+        &["note", "rm", "--codebase", "x.db", "eval", "abc"][..],
+        &["eval", "--codebase", "x.db", "--docs", "1"][..],
+        &["find", "--codebase", "x.db", "-o", "z", "a"][..],
     ] {
         let o = alang(args);
         assert_eq!(o.status.code(), Some(2), "args: {args:?}");
@@ -457,6 +463,68 @@ fn check_usage_errors_are_status_2() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Notes survive export then import with their ids, dates and staleness, and re-exporting gives
+/// the same sidecars.
+#[test]
+fn export_import_keeps_notes() {
+    let (dir, db) = gadt_codebase("notes-roundtrip");
+    {
+        let mut cb = alang_store::Codebase::open(&db).unwrap();
+        cb.note_add("eval", "evaluates a typed expression").unwrap();
+        cb.note_add("eval", "## #9 not a header\n\\ backslash")
+            .unwrap();
+        cb.note_add("Expr", "a GADT").unwrap();
+        cb.note_delete("eval", 1).unwrap();
+        cb.note_add("program", "will go stale").unwrap();
+        // Same type, `(Expr Int)`, so `main` re-checks and moves, and todo stays empty.
+        cb.update("program", "(def program (Lit 7))").unwrap();
+    }
+    let tree = dir.join("src").to_string_lossy().into_owned();
+    let o = alang(&["export", "--codebase", &db, &tree]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(dir.join("src/docs/terms/eval.md").is_file());
+    assert!(dir.join("src/docs/types/Expr.md").is_file());
+    let db2 = dir.join("new.db").to_string_lossy().into_owned();
+    let o = alang(&["import", "--codebase", &db2, &tree]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let a = alang_store::Codebase::open(&db).unwrap();
+    let b = alang_store::Codebase::open(&db2).unwrap();
+    assert_eq!(a.all_notes().unwrap(), b.all_notes().unwrap());
+    assert_eq!(b.notes("eval").unwrap()[0].id, 2);
+    assert!(
+        b.notes("program").unwrap()[0].stale,
+        "staleness survives the round trip"
+    );
+    let tree2 = dir.join("src2").to_string_lossy().into_owned();
+    assert_eq!(
+        alang(&["export", "--codebase", &db2, &tree2]).status.code(),
+        Some(0)
+    );
+    let eval_md = std::fs::read_to_string(dir.join("src/docs/terms/eval.md")).unwrap();
+    assert!(eval_md.contains("\\## #9 not a header"), "{eval_md}");
+    let files = |root: PathBuf| {
+        let mut out = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().filter_map(Result::ok) {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let rel = p.strip_prefix(&root).unwrap().to_path_buf();
+                    out.push((rel, std::fs::read(&p).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    };
+    let (d1, d2) = (files(dir.join("src/docs")), files(dir.join("src2/docs")));
+    assert!(d1.len() >= 3, "{d1:?}");
+    assert_eq!(d1, d2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn specs_and_laws_survive_export_and_import() {
     let dir = temp_dir("spec-export");
@@ -485,5 +553,109 @@ fn specs_and_laws_survive_export_and_import() {
     let o = alang(&["check", "--codebase", db2, "append-nil"]);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     assert!(stdout(&o).contains("append-nil: passed"), "{}", stdout(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_rejects_an_orphan_note_and_leaves_nothing() {
+    let (dir, db) = gadt_codebase("import-orphan");
+    let tree = dir.join("src").to_string_lossy().into_owned();
+    assert_eq!(
+        alang(&["export", "--codebase", &db, &tree]).status.code(),
+        Some(0)
+    );
+    let hash = "a".repeat(64);
+    std::fs::create_dir_all(dir.join("src/docs/terms")).unwrap();
+    std::fs::write(
+        dir.join("src/docs/terms/gone.md"),
+        format!("## #1 2026-11-24T10:15:00Z @{hash}.0\nx\n"),
+    )
+    .unwrap();
+    let db2 = dir.join("new.db");
+    let o = alang(&["import", "--codebase", db2.to_str().unwrap(), &tree]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("import.orphan_note"), "{}", stderr(&o));
+    assert!(!db2.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn note_commands_and_find() {
+    let (dir, db) = gadt_codebase("note-cmds");
+    let text = dir.join("n.md");
+    std::fs::write(&text, "evaluates a typed expression\n").unwrap();
+    let o = alang(&[
+        "note",
+        "add",
+        "--codebase",
+        &db,
+        "eval",
+        text.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "#1\n");
+    let o = alang(&["notes", "--codebase", &db, "eval"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).starts_with("## #1 "), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("\nevaluates a typed expression\n"),
+        "{}",
+        stdout(&o)
+    );
+    let o = alang(&["find", "--codebase", &db, "--docs", "typed"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("eval : "), "{}", stdout(&o));
+    assert!(stdout(&o).contains("notes: #1"), "{}", stdout(&o));
+    let o = alang(&["find", "--codebase", &db, "(-> (Expr a) a)"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("eval : "), "{}", stdout(&o));
+    std::fs::write(&text, "edited").unwrap();
+    let o = alang(&[
+        "note",
+        "edit",
+        "--codebase",
+        &db,
+        "eval",
+        "1",
+        text.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["notes", "--codebase", &db, "eval"]);
+    assert!(stdout(&o).contains("\nedited\n"), "{}", stdout(&o));
+    let mut child = Command::new(ALANG)
+        .args(["note", "add", "--codebase", &db, "eval", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"from stdin\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "#2\n");
+    let o = alang(&["note", "rm", "--codebase", &db, "eval", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["note", "rm", "--codebase", &db, "eval", "#1"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["note", "rm", "--codebase", &db, "eval", "1"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("notes.unknown_id"), "{}", stderr(&o));
+    let o = alang(&["note", "frob", "--codebase", &db, "eval"]);
+    assert_eq!(o.status.code(), Some(2));
+    let missing = dir.join("missing.db").to_string_lossy().into_owned();
+    let o = alang(&["notes", "--codebase", &missing, "x"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("cli.no_codebase"), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&dir);
 }

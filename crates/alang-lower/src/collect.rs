@@ -46,6 +46,8 @@ pub struct Collected {
 /// Loads everything `entry` reaches.
 pub fn collect(src: &dyn Source, entry: &HDef) -> Result<Collected, Diagnostic> {
     let mut c = Collected::default();
+    let ph = alang_store::prelude_hash();
+    c.data.insert(ph, src.data_group(&ph)?);
     let mut refs = Refs::default();
     refs.core(&entry.body);
     loop {

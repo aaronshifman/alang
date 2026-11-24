@@ -166,7 +166,7 @@ fn an_agent_session_over_stdio() {
     assert!(init["instructions"].as_str().unwrap().contains("alang"));
     s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
 
-    // 2. tools/list has all 14 tools.
+    // 2. tools/list has all 18 tools.
     let list = s.request("tools/list", json!({}));
     let mut tools = names(&list["tools"]);
     tools.sort_unstable();
@@ -180,6 +180,10 @@ fn an_agent_session_over_stdio() {
         "find",
         "history",
         "ls",
+        "note_add",
+        "note_delete",
+        "note_edit",
+        "notes",
         "rename",
         "todo",
         "typeof",

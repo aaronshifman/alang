@@ -178,8 +178,8 @@ fn gadt_constructors_have_their_own_schemes() {
 #[test]
 fn ordinary_constructors_have_parameter_results() {
     let (env, _) =
-        check("(data (Pair a b) (Pair a b))\n(data (Box a) (B : (forall (x) (-> x (Box x)))))");
-    let p = env.ctor("Pair").unwrap();
+        check("(data (Two a b) (Two a b))\n(data (Box a) (B : (forall (x) (-> x (Box x)))))");
+    let p = env.ctor("Two").unwrap();
     assert_eq!(p.result, vec![Ty::Gen(0), Ty::Gen(1)]);
     assert!(!p.refines());
     assert!(!env.ctor("B").unwrap().refines());

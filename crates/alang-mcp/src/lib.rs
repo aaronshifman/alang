@@ -6,5 +6,5 @@ pub mod server;
 pub mod tools;
 pub mod worker;
 
-pub use server::{AlangServer, serve};
+pub use server::{AlangServer, INSTRUCTIONS, serve};
 pub use worker::{Reply, State, Worker};

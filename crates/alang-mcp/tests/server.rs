@@ -291,3 +291,19 @@ fn the_instructions_state_the_limits_and_the_call_order() {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }
 }
+
+#[test]
+fn instructions_name_every_builtin_and_prelude_type() {
+    for (name, _) in alang_types::BUILTINS {
+        assert!(
+            alang_mcp::INSTRUCTIONS.contains(name),
+            "INSTRUCTIONS omit `{name}`"
+        );
+    }
+    for (name, _) in alang_types::PRELUDE {
+        assert!(
+            alang_mcp::INSTRUCTIONS.contains(name),
+            "INSTRUCTIONS omit `{name}`"
+        );
+    }
+}

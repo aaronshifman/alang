@@ -97,11 +97,20 @@ impl Budget {
             ));
         }
         if self.steps.is_multiple_of(4096) && Instant::now() > self.deadline {
-            return Err(Fault::new(
-                "eval.timeout",
-                format!("evaluation took longer than {:?}", self.timeout),
-            ));
+            return Err(self.timeout_fault());
         }
         Ok(())
+    }
+
+    /// The time left before the deadline.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    pub fn timeout_fault(&self) -> Fault {
+        Fault::new(
+            "eval.timeout",
+            format!("evaluation took longer than {:?}", self.timeout),
+        )
     }
 }

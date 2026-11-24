@@ -312,6 +312,7 @@ mod tests {
     fn prog(blocks: Vec<Block>, vars: u32) -> Program {
         Program {
             ctors: vec![],
+            prelude: vec![],
             funs: vec![Fun {
                 name: "f".into(),
                 def: "f".into(),

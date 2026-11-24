@@ -53,6 +53,9 @@ impl PreparedProp {
             hash: self.group.hash,
             idx: 0,
             type_text: shown_prop_type(self.kind, &self.checked.scheme),
+            // Specs and laws take no notes.
+            notes: 0,
+            matched_notes: Vec::new(),
         }
     }
 }

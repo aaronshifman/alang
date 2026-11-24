@@ -249,8 +249,10 @@ impl<'a> Lowerer<'a> {
                 f.ok_or_else(|| LowerError::Internal(format!("function {i} was never defined")))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let prelude = self.ctors.prelude.clone();
         Ok(Program {
             ctors: self.ctors.infos,
+            prelude,
             funs,
             globals: self.globals,
             code_refs: self.code_refs,

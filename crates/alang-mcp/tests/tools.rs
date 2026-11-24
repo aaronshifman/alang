@@ -143,6 +143,15 @@ fn update_reports_moves_and_todo() {
 }
 
 #[test]
+fn eval_reports_stderr_only_when_written() {
+    let f = fx();
+    let r = f.ok("eval", json!({"expr": "(let ((u (eprintln \"bad\"))) 1)"}));
+    assert_eq!(r["stderr"], "bad\n");
+    let r = f.ok("eval", json!({"expr": "1"}));
+    assert!(r.get("stderr").is_none(), "{r}");
+}
+
+#[test]
 fn eval_returns_value_type_and_output() {
     let f = fx();
     f.ok(
@@ -620,4 +629,76 @@ fn unimplemented_specs_are_reported_only_where_touched() {
             .iter()
             .any(|t| t["name"] == "g")
     );
+}
+
+#[test]
+fn notes_are_hidden_until_asked_for() {
+    let f = fx();
+    f.ok("define", json!({"source": format!("{LIST}\n{LENGTH}")}));
+    // No notes: no marker, no count.
+    let v = f.ok("view", json!({"name": "length"}));
+    assert!(v.get("notes").is_none(), "{v}");
+    assert!(f.ok("ls", json!({}))["items"][1].get("notes").is_none());
+
+    assert_eq!(
+        f.ok(
+            "note_add",
+            json!({"name": "length", "text": "O(n); walks the list"})
+        ),
+        json!({"id": 1})
+    );
+    assert_eq!(
+        f.ok(
+            "note_add",
+            json!({"name": "length", "text": "not tail recursive"})
+        ),
+        json!({"id": 2})
+    );
+    let v = f.ok("view", json!({"name": "length"}));
+    assert_eq!(v["notes"], "; notes: 2, 38 chars");
+    assert!(!v.to_string().contains("walks the list"), "{v}");
+    assert_eq!(f.ok("ls", json!({}))["items"][1]["notes"], 2);
+
+    let ns = f.ok("notes", json!({"name": "length"}));
+    assert_eq!(ns["notes"][0]["id"], 1);
+    assert_eq!(ns["notes"][0]["text"], "O(n); walks the list");
+    assert_eq!(ns["notes"][0]["stale"], false);
+    assert_eq!(ns["notes"][0]["at"], v["item"]["hash"]);
+
+    let found = f.ok("find", json!({"pattern": "tail", "docs": true}));
+    assert_eq!(found["items"][0]["name"], "length");
+    assert_eq!(found["items"][0]["matched_notes"], json!([2]));
+    assert!(!found.to_string().contains("not tail recursive"), "{found}");
+    assert_eq!(
+        f.err("find", json!({"pattern": "", "docs": true})),
+        "notes.empty"
+    );
+
+    assert_eq!(
+        f.ok(
+            "note_edit",
+            json!({"name": "length", "id": 1, "text": "O(n)"})
+        ),
+        json!({})
+    );
+    assert_eq!(
+        f.ok("note_delete", json!({"name": "length", "id": 2})),
+        json!({})
+    );
+    assert_eq!(
+        f.ok("notes", json!({"name": "length"}))["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        f.err("note_delete", json!({"name": "length", "id": 2})),
+        "notes.unknown_id"
+    );
+    assert_eq!(
+        f.err("note_add", json!({"name": "length", "text": " "})),
+        "notes.empty"
+    );
+    assert_eq!(f.err("notes", json!({"name": "lenght"})), "store.not_found");
 }

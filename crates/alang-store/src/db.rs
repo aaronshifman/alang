@@ -116,13 +116,19 @@ CREATE TABLE IF NOT EXISTS checks (
 CREATE TABLE IF NOT EXISTS counterexamples (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, args TEXT NOT NULL,
   PRIMARY KEY (prop_hash, prop_idx, args));
+CREATE TABLE IF NOT EXISTS notes (
+  kind TEXT NOT NULL, name TEXT NOT NULL, id INTEGER NOT NULL, text TEXT NOT NULL,
+  created TEXT NOT NULL, at_hash BLOB NOT NULL, at_idx INTEGER NOT NULL,
+  PRIMARY KEY (kind, name, id));
+CREATE TABLE IF NOT EXISTS note_seq (
+  kind TEXT NOT NULL, name TEXT NOT NULL, next INTEGER NOT NULL, PRIMARY KEY (kind, name));
 ";
 
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(SCHEMA).map_err(internal)
 }
 
-fn hash_of(bytes: Vec<u8>) -> DbResult<Hash> {
+pub(crate) fn hash_of(bytes: Vec<u8>) -> DbResult<Hash> {
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| internal("a hash column is not 32 bytes"))?;

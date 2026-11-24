@@ -5,32 +5,63 @@ use std::io::Write;
 use std::rc::Rc;
 
 use alang_lower::{
-    BlockId, CodeOp, CodeRef, Const, FunId, GlobalId, Op, Prim, Program, Stmt, Term, Var,
+    BlockId, CodeOp, CodeRef, Const, FunId, GlobalId, Op, PreludeCtor, Prim, Program, Stmt, Term,
+    Var,
 };
 use alang_syntax::{INT_MAX, INT_MIN, Lit};
 
 use crate::budget::{Budget, Config, Fault};
 use crate::code::{Code, CodeTerm};
 use crate::heap::{Heap, Obj};
+use crate::os::{self, IoErr};
 use crate::structural;
 use crate::value::{Decoded, Word};
 
-/// Where a program's IO goes.
+/// Where a program's console IO goes. Files, environment and time are the same everywhere
+/// (`crate::os`).
 pub trait Io {
     fn print(&mut self, s: &str);
+    fn eprint(&mut self, s: &str);
+    /// The next line of input without its `\n`, or `None` at the end. `Err` holds the fault
+    /// message for input that isn't UTF-8.
+    fn read_line(&mut self) -> Result<Option<String>, String>;
     fn args(&self) -> Vec<String>;
-    fn read_file(&mut self, path: &str) -> Result<String, String>;
 }
 
-/// IO for `eval`: output is captured (up to a limit), there are no arguments, and files are
-/// read from disk.
+/// IO for `eval`: output is captured (up to a limit), there are no arguments, and `read-line`
+/// reads from `stdin`. Files are read and written on disk, environment variables and the working
+/// directory are the process's, and `sleep` really sleeps (bounded by the timeout).
 #[derive(Debug)]
 pub struct CapturedIo {
     /// The output kept so far: at most `limit` bytes.
     pub stdout: String,
+    /// What `eprint` wrote, kept the same way.
+    pub stderr: String,
+    /// Lines `read-line` returns, in order; then it returns `None`.
+    pub stdin: std::collections::VecDeque<String>,
     limit: usize,
     /// The bytes printed past the limit and dropped.
-    dropped: usize,
+    out_dropped: usize,
+    /// The same for `stderr`.
+    err_dropped: usize,
+}
+
+/// Appends `s` to `buf`, keeping at most `limit` bytes; counts the rest in `dropped`.
+fn capture(buf: &mut String, dropped: &mut usize, limit: usize, s: &str) {
+    let room = limit.saturating_sub(buf.len());
+    if s.len() <= room && *dropped == 0 {
+        buf.push_str(s);
+        return;
+    }
+    let mut keep = room.min(s.len());
+    while !s.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    if *dropped > 0 {
+        keep = 0;
+    }
+    buf.push_str(&s[..keep]);
+    *dropped += s.len() - keep;
 }
 
 impl Default for CapturedIo {
@@ -45,23 +76,39 @@ impl CapturedIo {
     pub fn with_limit(limit: usize) -> CapturedIo {
         CapturedIo {
             stdout: String::new(),
+            stderr: String::new(),
+            stdin: std::collections::VecDeque::new(),
             limit,
-            dropped: 0,
+            out_dropped: 0,
+            err_dropped: 0,
         }
+    }
+
+    /// The `eprint` output kept, followed by `\n…[output truncated: N more bytes]` if any was
+    /// dropped. Leaves `stderr` empty.
+    pub fn take_stderr(&mut self) -> String {
+        let mut s = std::mem::take(&mut self.stderr);
+        if self.err_dropped > 0 {
+            s.push_str(&format!(
+                "\n…[output truncated: {} more bytes]",
+                self.err_dropped
+            ));
+        }
+        s
     }
 
     /// The bytes dropped past the limit.
     pub fn dropped(&self) -> usize {
-        self.dropped
+        self.out_dropped
     }
 
     /// The output kept, followed by `\n…[output truncated: N more bytes]` if any was dropped.
     pub fn into_text(self) -> String {
         let mut s = self.stdout;
-        if self.dropped > 0 {
+        if self.out_dropped > 0 {
             s.push_str(&format!(
                 "\n…[output truncated: {} more bytes]",
-                self.dropped
+                self.out_dropped
             ));
         }
         s
@@ -70,28 +117,37 @@ impl CapturedIo {
 
 impl Io for CapturedIo {
     fn print(&mut self, s: &str) {
-        let room = self.limit.saturating_sub(self.stdout.len());
-        if s.len() <= room && self.dropped == 0 {
-            self.stdout.push_str(s);
-            return;
-        }
-        let mut keep = room.min(s.len());
-        while !s.is_char_boundary(keep) {
-            keep -= 1;
-        }
-        if self.dropped > 0 {
-            keep = 0;
-        }
-        self.stdout.push_str(&s[..keep]);
-        self.dropped += s.len() - keep;
+        capture(&mut self.stdout, &mut self.out_dropped, self.limit, s);
+    }
+
+    fn eprint(&mut self, s: &str) {
+        capture(&mut self.stderr, &mut self.err_dropped, self.limit, s);
+    }
+
+    fn read_line(&mut self) -> Result<Option<String>, String> {
+        Ok(self.stdin.pop_front())
     }
 
     fn args(&self) -> Vec<String> {
         Vec::new()
     }
+}
 
-    fn read_file(&mut self, path: &str) -> Result<String, String> {
-        std::fs::read_to_string(path).map_err(|e| e.to_string())
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn stderr_truncation_has_a_marker() {
+        let mut io = CapturedIo::with_limit(4);
+        io.eprint("ab");
+        io.eprint("cdef");
+        io.eprint("gh");
+        assert_eq!(io.take_stderr(), "abcd\n…[output truncated: 4 more bytes]");
+        assert_eq!(io.take_stderr(), "\n…[output truncated: 4 more bytes]");
+        let mut io = CapturedIo::with_limit(4);
+        io.eprint("ab");
+        assert_eq!(io.take_stderr(), "ab");
     }
 }
 
@@ -108,12 +164,34 @@ impl Io for ProcessIo {
         let _ = out.flush();
     }
 
-    fn args(&self) -> Vec<String> {
-        self.args.clone()
+    fn eprint(&mut self, s: &str) {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().write_all(s.as_bytes());
     }
 
-    fn read_file(&mut self, path: &str) -> Result<String, String> {
-        std::fs::read_to_string(path).map_err(|e| e.to_string())
+    fn read_line(&mut self) -> Result<Option<String>, String> {
+        use std::io::BufRead;
+        let _ = std::io::stdout().flush();
+        let mut buf = Vec::new();
+        // On a read error, a non-empty partial line is returned as if it were complete (as
+        // `runtime.c` does); an error with nothing read counts as the end of input.
+        let r = std::io::stdin().lock().read_until(b'\n', &mut buf);
+        match r {
+            Ok(0) => Ok(None),
+            Err(_) if buf.is_empty() => Ok(None),
+            Ok(_) | Err(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                }
+                String::from_utf8(buf)
+                    .map(Some)
+                    .map_err(|_| "stdin did not contain valid UTF-8".to_string())
+            }
+        }
+    }
+
+    fn args(&self) -> Vec<String> {
+        self.args.clone()
     }
 }
 
@@ -164,6 +242,7 @@ pub fn run_applied(
         max_depth: config.max_depth,
         io,
         next_id: 1,
+        start: std::time::Instant::now(),
     };
     let r = m.run(args);
     (r, m.heap)
@@ -212,6 +291,8 @@ struct Machine<'p, 'io, 'b> {
     io: &'io mut dyn Io,
     /// The next binder id `CodeOp::Fresh` hands out.
     next_id: i64,
+    /// When the run started; `now-ms` counts from here.
+    start: std::time::Instant,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -730,6 +811,53 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    /// A prelude constructor applied to owned `fields`.
+    fn pctor(&mut self, c: PreludeCtor, fields: Vec<Word>) -> Word {
+        let tag = *self
+            .prog
+            .prelude
+            .get(c as usize)
+            .expect("the program has no prelude table (a hand-built test program?)");
+        if fields.is_empty() {
+            Word::ctor(tag)
+        } else {
+            self.heap.alloc(Obj::Ctor { tag, fields })
+        }
+    }
+
+    fn io_error(&mut self, e: IoErr) -> Word {
+        let c = match e {
+            IoErr::NotFound => PreludeCtor::NotFound,
+            IoErr::PermissionDenied => PreludeCtor::PermissionDenied,
+            IoErr::AlreadyExists => PreludeCtor::AlreadyExists,
+            IoErr::IsDirectory => PreludeCtor::IsDirectory,
+            IoErr::Other(m) => {
+                let s = self.string(m);
+                return self.pctor(PreludeCtor::Other, vec![s]);
+            }
+        };
+        self.pctor(c, vec![])
+    }
+
+    /// `(Ok w)` or `(Err e)`; takes ownership of `w`.
+    fn io_result(&mut self, r: Result<Word, IoErr>) -> Word {
+        match r {
+            Ok(w) => self.pctor(PreludeCtor::Ok, vec![w]),
+            Err(e) => {
+                let e = self.io_error(e);
+                self.pctor(PreludeCtor::Err, vec![e])
+            }
+        }
+    }
+
+    /// `(Some w)` or `(None)`; takes ownership of `w`.
+    fn option(&mut self, v: Option<Word>) -> Word {
+        match v {
+            Some(w) => self.pctor(PreludeCtor::Some, vec![w]),
+            None => self.pctor(PreludeCtor::None, vec![]),
+        }
+    }
+
     fn string(&mut self, s: String) -> Word {
         self.heap.alloc(Obj::Str(s))
     }
@@ -934,22 +1062,58 @@ impl<'p> Machine<'p, '_, '_> {
                 self.heap.dec(old)?;
                 Word::UNIT
             }
-            Print | Println => {
+            Print | Println | Eprint | Eprintln => {
                 let mut s = self.str(a[0])?.to_string();
-                if p == Println {
+                if p == Println || p == Eprintln {
                     s.push('\n');
                 }
-                self.io.print(&s);
+                if p == Print || p == Println {
+                    self.io.print(&s);
+                } else {
+                    self.io.eprint(&s);
+                }
                 Word::UNIT
+            }
+            ReadLine => {
+                let line = self
+                    .io
+                    .read_line()
+                    .map_err(|m| Fault::new("eval.io", format!("cannot read stdin: {m}")))?;
+                let w = line.map(|s| self.string(s));
+                self.option(w)
             }
             ReadFile => {
                 let path = self.str(a[0])?.to_string();
-                match self.io.read_file(&path) {
-                    Ok(s) => self.string(s),
-                    Err(e) => {
-                        return Err(Fault::new("eval.io", format!("cannot read `{path}`: {e}")));
-                    }
-                }
+                let r = os::read_file(&path).map(|s| self.string(s));
+                self.io_result(r)
+            }
+            WriteFile | AppendFile => {
+                let path = self.str(a[0])?.to_string();
+                let s = self.str(a[1])?.to_string();
+                let r = os::write_file(&path, &s, p == AppendFile).map(|()| Word::UNIT);
+                self.io_result(r)
+            }
+            ListDir => {
+                let path = self.str(a[0])?.to_string();
+                let r = os::list_dir(&path);
+                let r = r.map(|names| {
+                    let ws: Vec<Word> = names.into_iter().map(|s| self.string(s)).collect();
+                    self.heap.alloc(Obj::Array(ws))
+                });
+                self.io_result(r)
+            }
+            FileInfo => {
+                let path = self.str(a[0])?.to_string();
+                let r = os::file_info(&path);
+                let r = r.map(|st| {
+                    let fields = vec![
+                        Word::int(st.size),
+                        Word::bool(st.is_dir),
+                        Word::int(st.mtime_ms),
+                    ];
+                    self.pctor(PreludeCtor::FileInfo, fields)
+                });
+                self.io_result(r)
             }
             Args => {
                 let ws: Vec<Word> = self
@@ -960,6 +1124,32 @@ impl<'p> Machine<'p, '_, '_> {
                     .collect();
                 self.heap.alloc(Obj::Array(ws))
             }
+            EnvVar => {
+                let v = os::env_var(self.str(a[0])?);
+                let w = v.map(|s| self.string(s));
+                self.option(w)
+            }
+            Cwd => {
+                let d = os::cwd().map_err(|m| {
+                    Fault::new("eval.io", format!("cannot read the working directory: {m}"))
+                })?;
+                self.string(d)
+            }
+            Sleep => {
+                let ms = self.int(a[0])?;
+                if ms > 0 {
+                    let want = std::time::Duration::from_millis(ms as u64);
+                    let left = self.budget.remaining();
+                    if want > left {
+                        std::thread::sleep(left);
+                        return Err(self.budget.timeout_fault());
+                    }
+                    std::thread::sleep(want);
+                }
+                Word::UNIT
+            }
+            NowMs => Word::int(self.start.elapsed().as_millis() as i64),
+            WallMs => Word::int(os::wall_ms()),
             Exit => return Ok(PrimResult::Exit(self.int(a[0])?)),
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
         };

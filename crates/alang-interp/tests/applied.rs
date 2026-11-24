@@ -51,7 +51,9 @@ fn extra_data_types_are_in_the_constructor_table() {
     let mut cb = Codebase::open_in_memory().unwrap();
     cb.define("(data (List a) (Nil) (Cons a (List a)))\n(def len (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (len r))))))").unwrap();
     let list = cb.view("List").unwrap().item.hash;
-    assert!(program(&cb, "(fn (xs) 0)", &[]).ctors.is_empty());
+    // Only the prelude's constructors, which every program has.
+    let bare = program(&cb, "(fn (xs) 0)", &[]);
+    assert!(!bare.ctors.iter().any(|c| c.name == "Cons"));
     let prog = program(&cb, "len", &[list]);
     let id = |n: &str| prog.ctors.iter().position(|c| c.name == n).unwrap() as u32;
     let (cons, nil) = (id("Cons"), id("Nil"));
@@ -88,7 +90,9 @@ fn extra_group_not_mentioned_by_entry_is_inserted() {
     cb.define("(data (List a) (Nil) (Cons a (List a)))")
         .unwrap();
     let list = cb.view("List").unwrap().item.hash;
-    assert!(program(&cb, "(fn (xs) 0)", &[]).ctors.is_empty());
+    // Only the prelude's constructors, which every program has.
+    let bare = program(&cb, "(fn (xs) 0)", &[]);
+    assert!(!bare.ctors.iter().any(|c| c.name == "Cons"));
     let prog = program(&cb, "(fn (xs) 0)", &[list]);
     let id = |n: &str| prog.ctors.iter().position(|c| c.name == n).unwrap() as u32;
     let (cons, nil) = (id("Cons"), id("Nil"));

@@ -681,3 +681,34 @@ fn a_spec_on_a_built_in_is_refused() {
     );
     assert!(c.props().unwrap().is_empty());
 }
+
+#[test]
+fn a_spec_on_an_io_built_in_is_refused() {
+    let mut c = cb();
+    let ds = c
+        .define("(spec read-file : (-> String (Result String IoError)) (prop p (fn (s) true)))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "store.invalid_name");
+    assert!(c.props().unwrap().is_empty());
+}
+
+#[test]
+fn specs_and_laws_take_no_notes_and_a_rename_carries_the_definitions() {
+    let mut c = cb();
+    c.define(&format!(
+        "(def rev (fn (xs) xs))\n{REV_SPEC}\n(law rev-id (fn (xs) (eq (rev xs) (rev (the (List Int) xs)))))"
+    ))
+    .unwrap();
+    for name in ["rev/twice", "rev-id"] {
+        assert_eq!(
+            c.note_add(name, "x").unwrap_err().code,
+            "notes.unsupported",
+            "{name}"
+        );
+    }
+    c.note_add("rev", "the identity, for now").unwrap();
+    c.rename(Kind::Term, "rev", "reverse").unwrap();
+    assert_eq!(c.notes("reverse").unwrap().len(), 1);
+    assert!(c.view("reverse/twice").is_ok());
+    assert_eq!(c.all_notes().unwrap().len(), 1);
+}

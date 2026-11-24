@@ -32,11 +32,14 @@ fn collects_what_the_entry_reaches() {
         "{names:?}"
     );
     assert!(!names.contains(&"unused"));
-    assert_eq!(col.data.len(), 1);
+    // The user's List, plus the prelude, which is always loaded.
+    assert_eq!(col.data.len(), 2);
+    assert!(col.data.contains_key(&alang_store::prelude_hash()));
     let ctors = Ctors::new(&col.data);
     let names: Vec<(&str, u32)> = ctors
         .infos
         .iter()
+        .take(2)
         .map(|i| (i.name.as_str(), i.arity))
         .collect();
     assert_eq!(names, [("Nil", 0), ("Cons", 2)]);
@@ -285,4 +288,18 @@ fn nested_quotes_and_runtime_quotes_are_refused() {
         lower_collected(&col, &h, LowerOptions { allow_quote: false }),
         Err(LowerError::QuoteAtRuntime { .. })
     ));
+}
+
+#[test]
+fn programs_carry_the_prelude_constructor_ids() {
+    let p = lowered("(data (List a) (Nil) (Cons a (List a)))", "(Cons 1 (Nil))");
+    assert_eq!(p.prelude.len(), alang_lower::PRELUDE_CTORS.len());
+    for (i, name) in alang_lower::PRELUDE_CTORS.iter().enumerate() {
+        let c = &p.ctors[p.prelude[i] as usize];
+        assert_eq!(c.name, *name);
+        assert_eq!(c.ty.0, alang_store::prelude_hash());
+    }
+    // User constructors keep the ids they had before the prelude existed.
+    assert_eq!(p.ctors[0].name, "Nil");
+    assert_eq!(p.ctors[1].name, "Cons");
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use alang_check::{CheckConfig, CheckResult, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, eval_with};
-use alang_store::{Item, Kind, LogEntry, MemberRef, Moved, TodoItem};
+use alang_store::{Item, Kind, LogEntry, MemberRef, Moved, Note, TodoItem};
 use alang_syntax::{Diagnostic, parse_expr};
 use alang_types::{check_expr, type_text};
 use rmcp::schemars::JsonSchema;
@@ -72,7 +72,12 @@ pub struct NameParams {
 pub struct FindParams {
     /// A type, e.g. `(-> (List a) Int)`. Returns the current definitions whose type can be
     /// instantiated to it. Type variables in the pattern match any type the definition allows.
+    /// With `docs`, plain text to look for in notes instead.
     pub pattern: String,
+    /// Search note text for `pattern` (case-sensitive) instead of matching types. Matching items
+    /// list the ids of the matching notes in `matched_notes`; use `notes` to read them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub docs: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -105,6 +110,43 @@ pub struct RenameParams {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct TodoParams {}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct NotesParams {
+    /// A current data type or definition name.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct NoteAddParams {
+    /// A current data type or definition name.
+    pub name: String,
+    /// The note: rationale, invariants, gotchas, anything a later reader should know. At most
+    /// 16 KiB. Other readers see only that notes exist until they ask for them.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct NoteEditParams {
+    /// A current data type or definition name.
+    pub name: String,
+    /// The note's id, from `notes`.
+    pub id: u32,
+    /// The replacement text. Editing marks the note as checked against the current version.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct NoteDeleteParams {
+    /// A current data type or definition name.
+    pub name: String,
+    /// The note's id, from `notes`. Ids are not reused.
+    pub id: u32,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -149,12 +191,29 @@ fn member_ref(m: &MemberRef) -> String {
 }
 
 fn item_json(i: &Item) -> Value {
-    json!({
+    let mut v = json!({
         "kind": i.kind.as_str(),
         "name": i.name,
         "hash": i.hash.to_string(),
         "index": i.idx,
         "type": i.type_text,
+    });
+    if i.notes > 0 {
+        v["notes"] = json!(i.notes);
+    }
+    if !i.matched_notes.is_empty() {
+        v["matched_notes"] = json!(i.matched_notes);
+    }
+    v
+}
+
+fn note_json(n: &Note) -> Value {
+    json!({
+        "id": n.id,
+        "created": n.created,
+        "at": member_ref(&n.at),
+        "stale": n.stale,
+        "text": n.text,
     })
 }
 
@@ -338,6 +397,9 @@ pub fn eval(st: &mut State, p: EvalParams) -> Reply {
     }
     let e = eval_with(&st.cb, &p.expr, &config, &mut st.cache, None)?;
     let mut out = json!({ "type": e.type_text, "stdout": e.stdout });
+    if !e.stderr.is_empty() {
+        out["stderr"] = json!(e.stderr);
+    }
     match e.outcome {
         EvalOutcome::Value(v) => out["value"] = json!(v),
         EvalOutcome::Exited(n) => out["exit_code"] = json!(n),
@@ -365,6 +427,9 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
         let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
         out["checks"] = checks_json(&checks);
     }
+    if let Some(s) = v.notes {
+        out["notes"] = json!(s.marker());
+    }
     Ok(out)
 }
 
@@ -377,6 +442,9 @@ pub fn dependencies(st: &mut State, p: NameParams) -> Reply {
 }
 
 pub fn find(st: &mut State, p: FindParams) -> Reply {
+    if p.docs {
+        return Ok(items_json(&st.cb.find_notes(&p.pattern).map_err(one)?));
+    }
     Ok(items_json(&st.cb.find(&p.pattern)?))
 }
 
@@ -413,6 +481,28 @@ pub fn rename(st: &mut State, p: RenameParams) -> Reply {
 pub fn todo(st: &mut State, _p: TodoParams) -> Reply {
     let items = st.cb.todo().map_err(one)?;
     Ok(json!({ "items": items.iter().map(todo_json).collect::<Vec<_>>() }))
+}
+
+pub fn notes(st: &mut State, p: NotesParams) -> Reply {
+    let ns = st.cb.notes(&p.name).map_err(one)?;
+    Ok(json!({ "notes": ns.iter().map(note_json).collect::<Vec<_>>() }))
+}
+
+pub fn note_add(st: &mut State, p: NoteAddParams) -> Reply {
+    bounded("text", &p.text)?;
+    let id = st.cb.note_add(&p.name, &p.text).map_err(one)?;
+    Ok(json!({ "id": id }))
+}
+
+pub fn note_edit(st: &mut State, p: NoteEditParams) -> Reply {
+    bounded("text", &p.text)?;
+    st.cb.note_edit(&p.name, p.id, &p.text).map_err(one)?;
+    Ok(json!({}))
+}
+
+pub fn note_delete(st: &mut State, p: NoteDeleteParams) -> Reply {
+    st.cb.note_delete(&p.name, p.id).map_err(one)?;
+    Ok(json!({}))
 }
 
 /// `path`, made absolute and canonical as far as it exists: the whole path if it exists, else
@@ -500,6 +590,10 @@ pub const TOOLS: &[&str] = &[
     "rename",
     "todo",
     "check",
+    "notes",
+    "note_add",
+    "note_edit",
+    "note_delete",
     "build",
 ];
 
@@ -563,6 +657,11 @@ fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
         "rename" => run(st, tool, &input, rename),
         "todo" => run(st, tool, &input, todo),
         "check" => run(st, tool, &input, check),
+
+        "notes" => run(st, tool, &input, notes),
+        "note_add" => run(st, tool, &input, note_add),
+        "note_edit" => run(st, tool, &input, note_edit),
+        "note_delete" => run(st, tool, &input, note_delete),
         "build" => run(st, tool, &input, build),
         #[cfg(test)]
         "__panic" => run(st, tool, &input, panics),

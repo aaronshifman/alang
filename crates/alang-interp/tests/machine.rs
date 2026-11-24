@@ -162,10 +162,6 @@ fn faults_name_their_definition() {
     );
     assert_eq!(fault("", "(int->char -1)").code, "eval.invalid_char");
     assert_eq!(
-        fault("", "(read-file \"/nonexistent/alang\")").code,
-        "eval.io"
-    );
-    assert_eq!(
         fault("(def a (+ b 1))\n(def b (+ a 1))", "a").code,
         "eval.cyclic_init"
     );
@@ -338,4 +334,148 @@ fn memory_is_reclaimed() {
         ),
         "\"a\""
     );
+}
+
+#[test]
+fn read_file_returns_a_result() {
+    let dir = std::env::temp_dir().join(format!("alang-rf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = dir.join("ok.txt");
+    std::fs::write(&ok, "héllo").unwrap();
+    let bad = dir.join("bad.txt");
+    std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+    let rf = |p: &str| val("", &format!("(read-file {p:?})"));
+    assert_eq!(rf(ok.to_str().unwrap()), "(Ok \"héllo\")");
+    assert_eq!(rf("/nonexistent/alang"), "(Err (NotFound))");
+    assert_eq!(rf(bad.to_str().unwrap()), "(Err (Other \"invalid utf-8\"))");
+    assert_eq!(rf(dir.to_str().unwrap()), "(Err (IsDirectory))");
+    let through = format!("{}/x", ok.to_str().unwrap());
+    let enotdir = std::io::Error::from_raw_os_error(20).to_string();
+    assert_eq!(rf(&through), format!("(Err (Other {enotdir:?}))"));
+    assert_eq!(
+        val(
+            "",
+            "(read-file (string-append \"a\" (char->string (int->char 0))))"
+        ),
+        "(Err (Other \"file name contained an unexpected NUL byte\"))"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_file_permission_denied() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("alang-rfp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("secret.txt");
+    std::fs::write(&f, "x").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&f).is_ok() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return; // running as root
+    }
+    assert_eq!(
+        val("", &format!("(read-file {:?})", f.to_str().unwrap())),
+        "(Err (PermissionDenied))"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_and_append_files() {
+    let dir = std::env::temp_dir().join(format!("alang-wf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("out.txt");
+    let p = f.to_str().unwrap();
+    assert_eq!(val("", &format!("(write-file {p:?} \"ab\")")), "(Ok unit)");
+    assert_eq!(val("", &format!("(append-file {p:?} \"cd\")")), "(Ok unit)");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "abcd");
+    assert_eq!(val("", &format!("(write-file {p:?} \"x\")")), "(Ok unit)");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "x");
+    assert_eq!(
+        val("", "(write-file \"/nonexistent/dir/x\" \"\")"),
+        "(Err (NotFound))"
+    );
+    let d = dir.to_str().unwrap();
+    assert_eq!(
+        val("", &format!("(write-file {d:?} \"\")")),
+        "(Err (IsDirectory))"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_dir_and_file_info() {
+    let dir = std::env::temp_dir().join(format!("alang-ld-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("b.txt"), "12345").unwrap();
+    std::fs::write(dir.join("a.txt"), "").unwrap();
+    let d = dir.to_str().unwrap();
+    assert_eq!(
+        val("", &format!("(list-dir {d:?})")),
+        "(Ok (array \"a.txt\" \"b.txt\" \"sub\"))"
+    );
+    let b = dir.join("b.txt");
+    let info = val("", &format!("(file-info {:?})", b.to_str().unwrap()));
+    assert!(info.starts_with("(Ok (FileInfo 5 false "), "{info}");
+    let sub = val(
+        "",
+        &format!("(file-info {:?})", dir.join("sub").to_str().unwrap()),
+    );
+    assert!(sub.starts_with("(Ok (FileInfo "), "{sub}");
+    assert!(sub.contains(" true "), "{sub}");
+    assert_eq!(
+        val("", "(list-dir \"/nonexistent/alang\")"),
+        "(Err (NotFound))"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn time_primitives() {
+    let t = std::time::Instant::now();
+    assert_eq!(val("", "(sleep 30)"), "unit");
+    assert!(t.elapsed() >= std::time::Duration::from_millis(30));
+    assert_eq!(val("", "(sleep -5)"), "unit");
+    assert_eq!(
+        val(
+            "",
+            "(let ((a (now-ms)) (u (sleep 20)) (b (now-ms))) (>= (- b a) 20))"
+        ),
+        "true"
+    );
+    let wall: i64 = val("", "(wall-ms)").parse().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!((now - wall).abs() < 5_000, "{wall} vs {now}");
+}
+
+#[test]
+fn sleeping_past_the_deadline_times_out() {
+    let cfg = Config {
+        timeout: Duration::from_millis(50),
+        ..big()
+    };
+    let t = std::time::Instant::now();
+    let (r, _) = run_with("", "(sleep 10000)", &cfg);
+    assert_eq!(r.unwrap_err().code, "eval.timeout");
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn environment_primitives() {
+    let expect = match std::env::var("PATH") {
+        Ok(p) => format!("(Some {p:?})"),
+        Err(_) => "(None)".to_string(),
+    };
+    assert_eq!(val("", "(env-var \"PATH\")"), expect);
+    assert_eq!(val("", "(env-var \"ALANG_SURELY_UNSET_VAR\")"), "(None)");
+    assert_eq!(val("", "(env-var \"\")"), "(None)");
+    assert_eq!(val("", "(env-var \"A=B\")"), "(None)");
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(val("", "(cwd)"), format!("{:?}", cwd.to_str().unwrap()));
 }

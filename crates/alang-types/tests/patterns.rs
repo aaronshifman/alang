@@ -3,9 +3,7 @@
 use alang_syntax::{DataDecl, Lit, TopLevel, parse_expr, parse_program};
 use alang_types::*;
 
-const DATA: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
-                    (data (Option a) (None) (Some a))\n\
-                    (data (Pair a b) (Pair a b))";
+const DATA: &str = "(data (List a) (Nil) (Cons a (List a)))";
 
 fn env() -> Env {
     let decls: Vec<DataDecl> = parse_program(DATA)

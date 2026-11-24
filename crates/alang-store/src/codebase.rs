@@ -16,6 +16,7 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
+use crate::notes;
 use crate::props::{
     bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part, shown_prop_type,
     spec_rows, store_prop, stored_prop_form,
@@ -39,6 +40,10 @@ pub struct Item {
     /// The definition's canonical type, or the data type's head (`(List a)`). Empty when unknown
     /// (an unnamed definition).
     pub type_text: String,
+    /// How many notes the current name has (0 for an unnamed member).
+    pub notes: u32,
+    /// The ids of the notes that matched, for `find_notes`; empty otherwise.
+    pub matched_notes: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +79,8 @@ pub struct Updated {
 pub struct Viewed {
     pub item: Item,
     pub source: String,
+    /// A summary of the current name's notes, if it has any. The text is never included.
+    pub notes: Option<crate::notes::NoteSummary>,
 }
 
 /// A current name and the canonical source of the form bound to it.
@@ -165,6 +172,8 @@ impl Prepared {
             hash: *h,
             idx: *i,
             type_text: data_head(n, self.checked.env.data(n).map_or(0, |d| d.params.len())),
+            notes: 0,
+            matched_notes: Vec::new(),
         });
         let terms = self.batch.term_names.iter().map(|(n, h, i)| Item {
             kind: Kind::Term,
@@ -178,6 +187,8 @@ impl Prepared {
                 .find(|d| &d.name == n)
                 .map(|d| type_text(&d.scheme.to_surface()))
                 .unwrap_or_default(),
+            notes: 0,
+            matched_notes: Vec::new(),
         });
         data.chain(terms).collect()
     }
@@ -357,7 +368,7 @@ fn hash_in_name(name: &str, root: &str) -> Diagnostic {
     .hint("`#` is reserved for old versions, which are shown as `Name#hash`")
 }
 
-fn not_found(conn: &Connection, name: &str) -> Diagnostic {
+pub(crate) fn not_found(conn: &Connection, name: &str) -> Diagnostic {
     let d = Diagnostic::new("store.not_found", format!("nothing is named `{name}`"))
         .at_path(&AstPath::root(name));
     match suggest_name(conn, name) {
@@ -831,12 +842,14 @@ impl Codebase {
     pub fn open(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
         let conn = Connection::open(path).map_err(internal)?;
         init(&conn)?;
+        crate::prelude::ensure(&conn)?;
         Ok(Codebase { conn })
     }
 
     pub fn open_in_memory() -> Result<Codebase, Diagnostic> {
         let conn = Connection::open_in_memory().map_err(internal)?;
         init(&conn)?;
+        crate::prelude::ensure(&conn)?;
         Ok(Codebase { conn })
     }
 
@@ -1063,7 +1076,11 @@ impl Codebase {
         let valid = is_valid_symbol(new)
             && match kind {
                 Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
-                Kind::Data => is_ctor_name(new) && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new),
+                Kind::Data => {
+                    is_ctor_name(new)
+                        && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new)
+                        && !alang_types::PRELUDE.iter().any(|(n, _)| *n == new)
+                }
                 Kind::Spec | Kind::Law => false,
             };
         if new.contains('#') {
@@ -1078,7 +1095,7 @@ impl Codebase {
                 .at_path(&AstPath::root(old))
                 .hint(match kind {
                     Kind::Term => "definition names start with a lowercase letter or symbol and may not be built-ins",
-                    Kind::Data => "type names start with an uppercase letter and may not be built-in types",
+                    Kind::Data => "type names start with an uppercase letter and may not be built-in or prelude types",
                     Kind::Spec | Kind::Law => "specs and laws are renamed along with the definitions they mention",
                 }),
             ));
@@ -1148,6 +1165,7 @@ impl Codebase {
         )
         .map_err(one)?;
         rename_todo(&tx, kind, old, new).map_err(one)?;
+        notes::rename_notes(&tx, kind, old, new).map_err(one)?;
         // The renamed definition's spec moves with it.
         if kind == Kind::Term {
             for (row, pm) in spec_rows(&tx, old).map_err(one)? {
@@ -1299,6 +1317,22 @@ impl Codebase {
         kind: Kind,
         name: Option<String>,
     ) -> Result<Item, Diagnostic> {
+        let notes = match &name {
+            Some(n) => notes::count(&self.conn, kind, n)?,
+            None => 0,
+        };
+        self.item_with_notes(view, m, kind, name, notes)
+    }
+
+    /// `item` with the note count already known (0 when `name` is `None`).
+    fn item_with_notes(
+        &self,
+        view: &View,
+        m: MemberRef,
+        kind: Kind,
+        name: Option<String>,
+        notes: u32,
+    ) -> Result<Item, Diagnostic> {
         let current = name.is_some();
         let name = match name {
             Some(n) => n,
@@ -1336,6 +1370,8 @@ impl Codebase {
             hash: m.hash,
             idx: m.idx,
             type_text,
+            notes,
+            matched_notes: Vec::new(),
         })
     }
 
@@ -1388,9 +1424,15 @@ impl Codebase {
                     .source
             }
         };
+        let notes = match &current {
+            Some(n) => notes::summary(&self.conn, kind, n, m)?,
+            None => None,
+        };
+        let item = self.item_with_notes(&view, m, kind, current, notes.map_or(0, |s| s.count))?;
         Ok(Viewed {
-            item: self.item(&view, m, kind, current)?,
+            item,
             source,
+            notes,
         })
     }
 
@@ -1459,6 +1501,27 @@ impl Codebase {
             if tvs.unify(&view.env, &inst, &pat_ty).is_ok() {
                 out.push(self.item(&view, m, Kind::Term, Some(name)).map_err(one)?);
             }
+        }
+        Ok(out)
+    }
+
+    /// Current names with a note containing `text` (case-sensitive), sorted by name. Each item
+    /// lists the matching note ids in `matched_notes`; note text is not returned.
+    pub fn find_notes(&self, text: &str) -> Result<Vec<Item>, Diagnostic> {
+        if text.is_empty() {
+            return Err(Diagnostic::new(
+                "notes.empty",
+                "the text to search notes for is empty",
+            ));
+        }
+        let view = load_view(&self.conn, &[])?;
+        let mut out = Vec::new();
+        for (kind, name, ids) in notes::matching(&self.conn, text)? {
+            let m = get_name(&self.conn, kind, &name)?
+                .ok_or_else(|| internal(format!("notes on `{name}`, which is not bound")))?;
+            let mut item = self.item(&view, m, kind, Some(name))?;
+            item.matched_notes = ids;
+            out.push(item);
         }
         Ok(out)
     }

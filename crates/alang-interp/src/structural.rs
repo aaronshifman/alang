@@ -283,6 +283,7 @@ mod tests {
         ];
         Program {
             ctors,
+            prelude: vec![],
             funs: vec![],
             globals: vec![],
             code_refs: vec![],

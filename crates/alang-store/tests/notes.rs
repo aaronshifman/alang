@@ -1,0 +1,267 @@
+#![allow(clippy::result_large_err)]
+
+use alang_store::*;
+
+fn cb() -> Codebase {
+    Codebase::open_in_memory().unwrap()
+}
+
+fn code<T: std::fmt::Debug>(r: Result<T, alang_syntax::Diagnostic>) -> String {
+    r.unwrap_err().code
+}
+
+#[test]
+fn notes_are_added_listed_edited_and_deleted() {
+    let mut c = cb();
+    c.define("(data (Box a) (MkBox a))\n(def f 1)").unwrap();
+    assert!(c.notes("f").unwrap().is_empty());
+    assert_eq!(c.note_add("f", "first\n\n").unwrap(), 1);
+    assert_eq!(c.note_add("f", "second\nline").unwrap(), 2);
+    assert_eq!(
+        c.note_add("Box", "a type note").unwrap(),
+        1,
+        "ids are per name"
+    );
+    let ns = c.notes("f").unwrap();
+    let got: Vec<(u32, &str, bool)> = ns
+        .iter()
+        .map(|n| (n.id, n.text.as_str(), n.stale))
+        .collect();
+    assert_eq!(got, vec![(1, "first", false), (2, "second\nline", false)]);
+    assert_eq!(ns[0].at.hash, c.view("f").unwrap().item.hash);
+    assert!(
+        ns[0].created.ends_with('Z') && ns[0].created.len() == 20,
+        "{}",
+        ns[0].created
+    );
+    c.note_edit("f", 1, "first, edited").unwrap();
+    assert_eq!(c.notes("f").unwrap()[0].text, "first, edited");
+    assert_eq!(
+        c.notes("f").unwrap()[0].created,
+        ns[0].created,
+        "edit keeps the date"
+    );
+    c.note_delete("f", 2).unwrap();
+    assert_eq!(c.notes("f").unwrap().len(), 1);
+    assert_eq!(c.notes("Box").unwrap()[0].text, "a type note");
+}
+
+#[test]
+fn ids_are_never_reused() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.note_add("f", "a").unwrap();
+    c.note_add("f", "b").unwrap();
+    c.note_delete("f", 2).unwrap();
+    assert_eq!(c.note_add("f", "c").unwrap(), 3);
+}
+
+#[test]
+fn bad_note_calls_are_rejected() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    assert_eq!(code(c.note_add("nope", "x")), "store.not_found");
+    assert_eq!(code(c.notes("nope")), "store.not_found");
+    assert_eq!(code(c.note_add("f", "  \n\t")), "notes.empty");
+    assert_eq!(
+        code(c.note_add("f", &"x".repeat(MAX_NOTE + 1))),
+        "notes.too_large"
+    );
+    c.note_add("f", &"x".repeat(MAX_NOTE)).unwrap();
+    assert_eq!(code(c.note_edit("f", 9, "x")), "notes.unknown_id");
+    assert_eq!(code(c.note_delete("f", 9)), "notes.unknown_id");
+    assert_eq!(code(c.note_edit("f", 1, "")), "notes.empty");
+    assert_eq!(code(c.note_add("nope", "")), "store.not_found");
+    assert_eq!(code(c.note_edit("nope", 1, "")), "store.not_found");
+    assert_eq!(code(c.note_delete("nope", 1)), "store.not_found");
+}
+
+#[test]
+fn update_makes_notes_stale_and_edit_refreshes_them() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.note_add("f", "returns one").unwrap();
+    c.update("f", "(def f 2)").unwrap();
+    assert!(c.notes("f").unwrap()[0].stale);
+    c.note_add("f", "new note").unwrap();
+    let ns = c.notes("f").unwrap();
+    assert_eq!((ns[0].stale, ns[1].stale), (true, false));
+    c.note_edit("f", 1, "returns two").unwrap();
+    assert!(!c.notes("f").unwrap()[0].stale);
+}
+
+#[test]
+fn aliases_have_separate_notes() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.define("(def g 1)").unwrap();
+    c.note_add("f", "on f").unwrap();
+    assert!(c.notes("g").unwrap().is_empty());
+}
+
+#[test]
+fn rename_moves_notes_and_their_ids() {
+    let mut c = cb();
+    c.define("(data (Box a) (MkBox a))\n(def f 1)").unwrap();
+    c.note_add("f", "a").unwrap();
+    c.note_add("f", "b").unwrap();
+    c.note_delete("f", 2).unwrap();
+    c.note_add("Box", "boxed").unwrap();
+    c.rename(Kind::Term, "f", "g").unwrap();
+    c.rename(Kind::Data, "Box", "Crate").unwrap();
+    let ns = c.notes("g").unwrap();
+    assert_eq!(
+        (ns.len(), ns[0].text.as_str(), ns[0].stale),
+        (1, "a", false)
+    );
+    assert_eq!(
+        c.note_add("g", "c").unwrap(),
+        3,
+        "the id sequence moved too"
+    );
+    assert_eq!(c.notes("Crate").unwrap()[0].text, "boxed");
+    // The old name is free and starts with no notes.
+    c.define("(def f 5)").unwrap();
+    assert!(c.notes("f").unwrap().is_empty());
+    assert_eq!(c.note_add("f", "fresh").unwrap(), 1);
+}
+
+#[test]
+fn view_and_ls_show_only_a_summary() {
+    let mut c = cb();
+    c.define("(def f 1)\n(def g 2)").unwrap();
+    assert_eq!(c.view("f").unwrap().notes, None);
+    c.note_add("f", "héllo").unwrap();
+    c.note_add("f", "abc").unwrap();
+    let v = c.view("f").unwrap();
+    let s = v.notes.unwrap();
+    assert_eq!((s.count, s.stale, s.chars), (2, 0, 8));
+    assert_eq!(s.marker(), "; notes: 2, 8 chars");
+    assert!(!v.source.contains("héllo"), "the text stays hidden");
+    c.update("f", "(def f 3)").unwrap();
+    let s = c.view("f").unwrap().notes.unwrap();
+    assert_eq!(s.marker(), "; notes: 2 (2 stale), 8 chars");
+    let counts: Vec<(String, u32)> = c
+        .ls("")
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.name, i.notes))
+        .collect();
+    assert_eq!(counts, vec![("f".to_string(), 2), ("g".to_string(), 0)]);
+    // An old member viewed by hash has no current name, so no notes.
+    let old = c.history("f").unwrap()[0].new.unwrap();
+    assert_eq!(c.view(&old.hash.to_string()).unwrap().notes, None);
+}
+
+#[test]
+fn find_notes_matches_text_and_returns_ids() {
+    let mut c = cb();
+    c.define(
+        "(data (Box a) (MkBox a))\n(def mul (fn (x y) (* x y)))\n(def add (fn (x y) (+ x y)))",
+    )
+    .unwrap();
+    c.note_add("mul", "wraps on overflow").unwrap();
+    c.note_add("mul", "commutative").unwrap();
+    c.note_add("mul", "Overflow is silent").unwrap();
+    c.note_add("Box", "no overflow here").unwrap();
+    c.note_add("add", "commutative").unwrap();
+    let found: Vec<(String, Vec<u32>)> = c
+        .find_notes("overflow")
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.name, i.matched_notes))
+        .collect();
+    assert_eq!(
+        found,
+        vec![("Box".to_string(), vec![1]), ("mul".to_string(), vec![1])],
+        "case-sensitive, sorted by name"
+    );
+    let items = c.find_notes("commutative").unwrap();
+    assert_eq!(items[1].type_text, "(-> Int Int Int)");
+    assert_eq!(items[1].notes, 3);
+    assert!(c.find_notes("absent").unwrap().is_empty());
+    assert_eq!(c.find_notes("").unwrap_err().code, "notes.empty");
+    // A plain type search never reports matched notes.
+    assert!(
+        c.find("(-> Int Int Int)")
+            .unwrap()
+            .iter()
+            .all(|i| i.matched_notes.is_empty())
+    );
+}
+
+#[test]
+fn all_notes_and_restore_round_trip() {
+    let mut c = cb();
+    c.define("(data (Box a) (MkBox a))\n(def f 1)\n(def g 2)")
+        .unwrap();
+    c.note_add("f", "one").unwrap();
+    c.note_add("f", "two").unwrap();
+    c.note_delete("f", 1).unwrap();
+    c.note_add("Box", "boxed").unwrap();
+    c.update("f", "(def f 9)").unwrap();
+    let all = c.all_notes().unwrap();
+    let keys: Vec<(Kind, &str)> = all.iter().map(|s| (s.kind, s.name.as_str())).collect();
+    assert_eq!(
+        keys,
+        vec![(Kind::Data, "Box"), (Kind::Term, "f")],
+        "same order as sources()"
+    );
+
+    let mut d = cb();
+    d.define("(data (Box a) (MkBox a))\n(def f 9)\n(def g 2)")
+        .unwrap();
+    for set in &all {
+        d.restore_notes(set).unwrap();
+    }
+    assert_eq!(
+        d.notes("f").unwrap(),
+        c.notes("f").unwrap(),
+        "ids, dates, stamps and staleness"
+    );
+    assert!(d.notes("f").unwrap()[0].stale);
+    assert_eq!(
+        d.note_add("f", "three").unwrap(),
+        3,
+        "next id follows the highest restored"
+    );
+    // Restoring onto a name that is not bound is refused.
+    let orphan = NoteSet {
+        kind: Kind::Term,
+        name: "nope".into(),
+        notes: all[1].notes.clone(),
+    };
+    assert_eq!(
+        d.restore_notes(&orphan).unwrap_err().code,
+        "store.not_found"
+    );
+}
+
+#[test]
+fn restore_notes_rolls_back_on_a_bad_note() {
+    let mut src = cb();
+    src.define("(def f 1)").unwrap();
+    src.note_add("f", "keep").unwrap();
+    let good = src.notes("f").unwrap().remove(0);
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    let set = NoteSet {
+        kind: Kind::Term,
+        name: "f".into(),
+        notes: vec![
+            good.clone(),
+            Note {
+                id: 2,
+                text: String::new(),
+                ..good
+            },
+        ],
+    };
+    assert_eq!(c.restore_notes(&set).unwrap_err().code, "notes.empty");
+    assert!(c.notes("f").unwrap().is_empty());
+    assert_eq!(
+        c.note_add("f", "x").unwrap(),
+        1,
+        "the id sequence is untouched"
+    );
+}

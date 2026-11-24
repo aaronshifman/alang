@@ -4,7 +4,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE /* POSIX declarations under -std=c11 on glibc; ignored elsewhere */
 #endif
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -13,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef int64_t W;
@@ -53,12 +57,14 @@ typedef struct { Hdr h; void *fn; W c[]; } Clo;
  * the tables are empty and `main` is left out. */
 #ifdef ALANG_FMT_TEST
 static const char *const alang_ctor_names[1];
+static const int32_t alang_prelude_ctors[13];
 static const int64_t alang_fun_count = 0;
 static const char *const alang_fun_defs[1];
 #else
 extern const char *const alang_ctor_names[];
 extern const int32_t alang_ctor_arity[];
 extern const int64_t alang_ctor_count;
+extern const int32_t alang_prelude_ctors[];
 extern const char *const alang_fun_defs[];
 extern const int64_t alang_fun_count;
 extern W *const alang_global_vals[];
@@ -205,6 +211,19 @@ W rt_alloc_ctor(int32_t fid, int32_t tag, int64_t n) {
 }
 void rt_init_field(W o, int64_t i, W v) { AS(Ctor, o)->f[i] = v; }
 
+/* Prelude constructors, in alang-lower's PreludeCtor order. */
+enum {
+    P_NONE, P_SOME, P_LEFT, P_RIGHT, P_PAIR, P_OK, P_ERR, P_NOT_FOUND, P_PERMISSION_DENIED,
+    P_ALREADY_EXISTS, P_IS_DIRECTORY, P_OTHER, P_FILE_INFO
+};
+static W mk_ctor0(int p) { return mk_imm(K_CTOR, (uint64_t)alang_prelude_ctors[p]); }
+/* Takes ownership of `a`. */
+static W mk_ctor1(int32_t fid, int p, W a) {
+    W o = rt_alloc_ctor(fid, alang_prelude_ctors[p], 1);
+    rt_init_field(o, 0, a);
+    return o;
+}
+
 W rt_alloc_closure(int32_t fid, void *fn, int64_t n) {
     Clo *c = obj_new(fid, T_CLOSURE, (uint16_t)n, sizeof(Clo) + (size_t)n * sizeof(W));
     c->fn = fn;
@@ -299,6 +318,21 @@ W rt_p_println(int32_t fid, W s) {
     if (out_tty) out_flush();
     return UNIT;
 }
+static void err_write(const char *b, size_t n) {
+    out_flush(); /* keep stdout and stderr in program order */
+    write_all(2, b, n);
+}
+W rt_p_eprint(int32_t fid, W s) {
+    Str *x = want_str(fid, s);
+    err_write(x->b, (size_t)x->len);
+    return UNIT;
+}
+W rt_p_eprintln(int32_t fid, W s) {
+    Str *x = want_str(fid, s);
+    err_write(x->b, (size_t)x->len);
+    write_all(2, "\n", 1);
+    return UNIT;
+}
 /* The process status for `(exit n)`: n when it fits a status byte (0..=255), otherwise 255. A
  * status is only 8 bits, so passing n through would make `(exit 256)` look like success. */
 static int exit_status(int64_t n) { return n >= 0 && n <= 255 ? (int)n : 255; }
@@ -310,6 +344,7 @@ W rt_p_exit(int32_t fid, W n) {
 
 /* ---- process -------------------------------------------------------------------------- */
 static int g_argc;
+static struct timespec t0;
 static char **g_argv;
 #ifndef ALANG_FMT_TEST
 
@@ -342,6 +377,7 @@ static void *run_main(void *arg) {
 }
 
 int main(int argc, char **argv) {
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     g_argc = argc;
     g_argv = argv;
     out_tty = isatty(1);
@@ -546,17 +582,80 @@ static int valid_utf8(const unsigned char *b, size_t n) {
     }
     return 1;
 }
-/* Faults with the text Rust's io::Error displays: `<strerror> (os error N)`, or its fixed messages. */
+
+static char ibuf[1 << 16];
+static size_t ipos, iend;
+static int ieof;
+/* Refills ibuf; 0 at the end of input or on a read error (treated as the end, as in the interpreter). */
+static int in_fill(void) {
+    if (ieof) return 0;
+    for (;;) {
+        ssize_t r = read(0, ibuf, sizeof ibuf);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { ieof = 1; return 0; }
+        ipos = 0;
+        iend = (size_t)r;
+        return 1;
+    }
+}
+W rt_p_read_line(int32_t fid, W u) {
+    (void)u;
+    out_flush(); /* a prompt is visible before we block */
+    char *line = NULL;
+    size_t len = 0, cap = 0;
+    int any = 0;
+    for (;;) {
+        if (ipos == iend && !in_fill()) break;
+        any = 1;
+        char *nl = memchr(ibuf + ipos, '\n', iend - ipos);
+        size_t n = nl ? (size_t)(nl - (ibuf + ipos)) : iend - ipos;
+        if (len + n + 1 > cap) { cap = (len + n + 1) * 2; line = realloc(line, cap); if (!line) OOM(fid); }
+        memcpy(line + len, ibuf + ipos, n);
+        len += n;
+        ipos += n;
+        if (nl) { ipos++; break; }
+    }
+    if (!any) { free(line); return mk_ctor0(P_NONE); }
+    if (!valid_utf8((const unsigned char *)(line ? line : ""), len)) {
+        free(line);
+        rt_fault(fid, "eval.io", "cannot read stdin: stdin did not contain valid UTF-8");
+    }
+    W s = mk_str(fid, line ? line : "", (int64_t)len);
+    free(line);
+    return mk_ctor1(fid, P_SOME, s);
+}
+static int has_nul(Str *s) { return (int64_t)strlen(s->b) != s->len; }
+/* (Err (Other m)), with `m` a C string. */
+static W io_other(int32_t fid, const char *m) {
+    return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_OTHER, mk_str(fid, m, (int64_t)strlen(m))));
+}
+/* (Err e) for an errno, mapped as alang-interp/src/os.rs maps io::Error. EPERM and EACCES both
+   map to PermissionDenied, as Rust's ErrorKind does; the default arm's text matches Rust's
+   io::Error Display. strerror is not thread-safe: it must become strerror_r when C2 adds threads. */
+static W io_err(int32_t fid, int e) {
+    int p;
+    switch (e) {
+    case ENOENT: p = P_NOT_FOUND; break;
+    case EACCES:
+    case EPERM: p = P_PERMISSION_DENIED; break;
+    case EEXIST: p = P_ALREADY_EXISTS; break;
+    case EISDIR: p = P_IS_DIRECTORY; break;
+    default: {
+        char m[256];
+        snprintf(m, sizeof m, "%s (os error %d)", strerror(e), e);
+        return io_other(fid, m);
+    }
+    }
+    return mk_ctor1(fid, P_ERR, mk_ctor0(p));
+}
+#define NUL_PATH "file name contained an unexpected NUL byte"
+
 W rt_p_read_file(int32_t fid, W p) {
     Str *path = want_str(fid, p);
-    if ((int64_t)strlen(path->b) != path->len)
-        rt_fault(fid, "eval.io", "cannot read `%s`: file name contained an unexpected NUL byte", path->b);
+    if (has_nul(path)) return io_other(fid, NUL_PATH);
     out_flush(); /* output so far is visible before a read that may block (a fifo, a terminal) */
     FILE *f = fopen(path->b, "rb");
-    if (!f) {
-        int e = errno;
-        rt_fault(fid, "eval.io", "cannot read `%s`: %s (os error %d)", path->b, strerror(e), e);
-    }
+    if (!f) return io_err(fid, errno);
     char *buf = NULL;
     size_t len = 0, cap = 0, n;
     enum { CHUNK = 65536 };
@@ -570,12 +669,133 @@ W rt_p_read_file(int32_t fid, W p) {
     int e = ferror(f) ? errno : 0;
     free(chunk);
     fclose(f);
-    if (e) rt_fault(fid, "eval.io", "cannot read `%s`: %s (os error %d)", path->b, strerror(e), e);
-    if (!valid_utf8((const unsigned char *)(buf ? buf : ""), len))
-        rt_fault(fid, "eval.io", "cannot read `%s`: stream did not contain valid UTF-8", path->b);
-    W s = mk_str(fid, buf ? buf : "", (int64_t)len);
+    W r;
+    if (e) r = io_err(fid, e);
+    else if (!valid_utf8((const unsigned char *)(buf ? buf : ""), len)) r = io_other(fid, "invalid utf-8");
+    else r = mk_ctor1(fid, P_OK, mk_str(fid, buf ? buf : "", (int64_t)len));
     free(buf);
+    return r;
+}
+static W write_file(int32_t fid, W p, W s, int append) {
+    Str *path = want_str(fid, p), *x = want_str(fid, s);
+    if (has_nul(path)) return io_other(fid, NUL_PATH);
+    int fd = open(path->b, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC), 0666);
+    if (fd < 0) return io_err(fid, errno);
+    const char *b = x->b;
+    size_t n = (size_t)x->len;
+    while (n > 0) {
+        ssize_t r = write(fd, b, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) { int e = errno; close(fd); return io_err(fid, e); }
+        if (r == 0) { close(fd); return io_other(fid, "failed to write whole buffer"); }
+        b += r;
+        n -= (size_t)r;
+    }
+    if (close(fd) != 0) return io_err(fid, errno);
+    return mk_ctor1(fid, P_OK, UNIT);
+}
+W rt_p_write_file(int32_t fid, W p, W s) { return write_file(fid, p, s, 0); }
+W rt_p_append_file(int32_t fid, W p, W s) { return write_file(fid, p, s, 1); }
+static int cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+W rt_p_list_dir(int32_t fid, W p) {
+    Str *path = want_str(fid, p);
+    if (has_nul(path)) return io_other(fid, NUL_PATH);
+    DIR *d = opendir(path->b);
+    if (!d) return io_err(fid, errno);
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *e;
+    errno = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 16; names = realloc(names, cap * sizeof *names); if (!names) OOM(fid); }
+        names[n] = strdup(e->d_name);
+        if (!names[n]) OOM(fid);
+        n++;
+        errno = 0;
+    }
+    int err = errno;
+    closedir(d);
+    W r;
+    int bad = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!valid_utf8((const unsigned char *)names[i], strlen(names[i]))) bad = 1;
+    if (err) r = io_err(fid, err);
+    else if (bad) r = io_other(fid, "invalid utf-8");
+    else {
+        if (n > 1) qsort(names, n, sizeof *names, cmp_cstr);
+        W a = mk_array(fid, (int64_t)n);
+        for (size_t i = 0; i < n; i++) AS(Arr, a)->buf[i] = mk_str(fid, names[i], (int64_t)strlen(names[i]));
+        r = mk_ctor1(fid, P_OK, a);
+    }
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    return r;
+}
+W rt_p_file_info(int32_t fid, W p) {
+    Str *path = want_str(fid, p);
+    if (has_nul(path)) return io_other(fid, NUL_PATH);
+    struct stat st;
+    if (stat(path->b, &st) != 0) return io_err(fid, errno);
+#ifdef __APPLE__
+    int64_t ts = st.st_mtimespec.tv_sec, tn = st.st_mtimespec.tv_nsec;
+#else
+    int64_t ts = st.st_mtim.tv_sec, tn = st.st_mtim.tv_nsec;
+#endif
+    /* Milliseconds since the epoch, truncated toward zero like alang-interp's os::file_info:
+       tn is always >= 0, so before the epoch the floor must be bumped up by one. */
+    int64_t mt = ts * 1000 + tn / 1000000;
+    if (ts < 0 && tn % 1000000 != 0) mt += 1;
+    W info = rt_alloc_ctor(fid, alang_prelude_ctors[P_FILE_INFO], 3);
+    rt_init_field(info, 0, mk_int((int64_t)st.st_size));
+    rt_init_field(info, 1, mk_bool(S_ISDIR(st.st_mode)));
+    rt_init_field(info, 2, mk_int(mt));
+    return mk_ctor1(fid, P_OK, info);
+}
+W rt_p_env_var(int32_t fid, W n) {
+    Str *name = want_str(fid, n);
+    if (name->len == 0 || has_nul(name) || memchr(name->b, '=', (size_t)name->len)) return mk_ctor0(P_NONE);
+    const char *v = getenv(name->b);
+    if (!v || !valid_utf8((const unsigned char *)v, strlen(v))) return mk_ctor0(P_NONE);
+    return mk_ctor1(fid, P_SOME, mk_str(fid, v, (int64_t)strlen(v)));
+}
+/* strerror is not thread-safe: it must become strerror_r when C2 adds threads (see io_err). */
+W rt_p_cwd(int32_t fid, W u) {
+    (void)u;
+    char *d = getcwd(NULL, 0);
+    if (!d) {
+        int e = errno;
+        rt_fault(fid, "eval.io", "cannot read the working directory: %s (os error %d)", strerror(e), e);
+    }
+    if (!valid_utf8((const unsigned char *)d, strlen(d))) {
+        free(d);
+        rt_fault(fid, "eval.io", "cannot read the working directory: the working directory is not valid UTF-8");
+    }
+    W s = mk_str(fid, d, (int64_t)strlen(d));
+    free(d);
     return s;
+}
+W rt_p_sleep(int32_t fid, W ms) {
+    int64_t n = want_int(fid, ms);
+    out_flush();
+    if (n > 0) {
+        struct timespec ts = { (time_t)(n / 1000), (long)(n % 1000) * 1000000L };
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    }
+    return UNIT;
+}
+W rt_p_now_ms(int32_t fid, W u) {
+    (void)fid; (void)u;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    int64_t ns = (int64_t)(t.tv_sec - t0.tv_sec) * 1000000000LL + (int64_t)(t.tv_nsec - t0.tv_nsec);
+    return mk_int(ns / 1000000);
+}
+W rt_p_wall_ms(int32_t fid, W u) {
+    (void)fid; (void)u;
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return mk_int((int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
 }
 W rt_p_args(int32_t fid, W u) {
     (void)u;

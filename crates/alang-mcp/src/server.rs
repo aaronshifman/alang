@@ -42,6 +42,10 @@ Expressions:
   Zero-argument forms mean a Unit argument: (fn () e) takes unit, (f) is (f unit), (-> R) is (-> Unit R).
 Types: Int (63-bit) Float Bool Char String Unit (Array a) (Ref a) (Code a), your data types like (List a),
   functions (-> A B R), and prenex (forall (a b) T). There are no type classes.
+Prelude data types (always defined; their names can't be reused):
+  (Option a): (None) (Some a)     (Either a b): (Left a) (Right b)     (Pair a b): (Pair a b)
+  (Result a b): (Ok a) (Err b)    FileInfo: (FileInfo size is-dir mtime-ms)
+  IoError: (NotFound) (PermissionDenied) (AlreadyExists) (IsDirectory) (Other String)
 Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c inside a quote; a def whose
   whole body is (splice e) is expanded before it runs, at eval time and at build time:
   (def two (quote 2))
@@ -49,7 +53,11 @@ Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c i
 Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->float float->int not;
   eq compare hash show (any type without functions in it); string-append string-length string-char-at
   substring char->int int->char char->string; array-new array-length array-get array-set! array-push!;
-  ref ref-get ref-set!; print println (adds a newline) read-file args exit panic.
+  ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
+  read-line : (-> Unit (Option String)); read-file : (-> String (Result String IoError));
+  write-file append-file : (-> String String (Result Unit IoError)); list-dir : (-> String (Result (Array String) IoError));
+  file-info : (-> String (Result FileInfo IoError)); sleep : (-> Int Unit) (ms; counts toward the timeout); now-ms wall-ms : (-> Unit Int);
+  args : (-> Unit (Array String)); env-var : (-> String (Option String)); cwd : (-> Unit String). In eval, read-line returns (None), and eprint output comes back as `stderr`.
 A program's entry point has type (-> Unit Unit):
   (def main (fn () (println "hello")))
 
@@ -57,14 +65,15 @@ Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
      Specs first: (spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) (sorted? (sort xs)))))
      states sort's type and properties before sort exists; (law name (fn (x ...) BOOL)) relates several defs.
-     Properties run on generated inputs; define/update report `checks`, failures shrink to a counterexample and go to `todo`.
+     Properties run on generated inputs (type variables at Int); define/update report `checks`, failures shrink to a counterexample and go to `todo`.
   2. `eval` expressions against them, e.g. (length (Cons 1 (Nil))) or (ev (IsZero (Lit 0))); `typeof` checks without running.
-     eval's limits: 10000000 steps and 5 s by default (`max_steps`, `timeout_ms`), a heap of about 50000000 words,
-     and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
-  3. `update` a name with a new form. Dependents are re-checked; the ones that break go to `todo`.
-     Update a spec with `update {name: TARGET, source: (spec TARGET ...)}`; type variables in properties are tested at Int.
+     eval's limits: 10000000 steps and 5 s by default (`max_steps`, `timeout_ms`), a heap of about 50000000 words, and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
+  3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; the ones that break go to `todo`.
   4. `build` a definition of type (-> Unit Unit) into a native executable.
-  Explore with `ls`, `view`, `find` (by type), `dependents`, `dependencies`, `history`; `rename` renames; `check` runs uncached checks (pass `seed` to re-run; `unchecked` = out of time or blocked by `todo`).
+  Explore with `ls`, `view`, `find` (by type, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames; `check` runs uncached checks (pass `seed` to re-run; `unchecked` = out of time or blocked by `todo`).
+Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden
+  (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything
+  it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
   Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, eval.*, build.*, mcp.*, internal).
@@ -160,7 +169,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a data type or definition: its canonical source and its item. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results); a law gets \"checks\". Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\"}, \"source\", \"spec\"?}.", one_at_a_time!()),
+        description = concat!("Show a data type or definition: its canonical source and its item. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results); a law gets \"checks\". If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?, \"checks\"?, \"notes\"?}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -184,7 +193,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        description = concat!("Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. With `docs: true`, search the note text of every current name (data types included) for the pattern instead (case-sensitive); each match lists `matched_notes` ids, not the text. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"matched_notes\"?}]}.", one_at_a_time!()),
         input_schema = schema::<tools::FindParams>()
     )]
     async fn find(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -192,7 +201,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the current names (data types and definitions) with their types, optionally only those starting with a prefix. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        description = concat!("List the current names (data types and definitions) with their types, optionally only those starting with a prefix. A name with notes has a `notes` count. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}]}.", one_at_a_time!()),
         input_schema = schema::<tools::LsParams>()
     )]
     async fn ls(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -229,6 +238,38 @@ impl AlangServer {
     )]
     async fn todo(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         self.run("todo", args).await
+    }
+
+    #[tool(
+        description = concat!("Read the notes on a current name, oldest first. A note is stale when the name has moved to a new version since the note was written or last edited, either because it was updated or because something it depends on was (dependents move with their dependencies); re-check it, then `note_edit` it. Result: {\"notes\": [{\"id\", \"created\", \"at\", \"stale\", \"text\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::NotesParams>()
+    )]
+    async fn notes(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("notes", args).await
+    }
+
+    #[tool(
+        description = concat!("Attach a note to a current definition or type (specs and laws take none): rationale, invariants, gotchas, notes to future agents. Notes are hidden: other readers see only a count until they call `notes`, so writing one costs them nothing. Notes follow renames and do not change hashes. Result: {\"id\"}.", one_at_a_time!()),
+        input_schema = schema::<tools::NoteAddParams>()
+    )]
+    async fn note_add(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("note_add", args).await
+    }
+
+    #[tool(
+        description = concat!("Replace a note's text. This also marks it as checked against the name's current version, so it is no longer stale. Result: {}.", one_at_a_time!()),
+        input_schema = schema::<tools::NoteEditParams>()
+    )]
+    async fn note_edit(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("note_edit", args).await
+    }
+
+    #[tool(
+        description = concat!("Delete a note. Its id is not reused. Result: {}.", one_at_a_time!()),
+        input_schema = schema::<tools::NoteDeleteParams>()
+    )]
+    async fn note_delete(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("note_delete", args).await
     }
 
     #[tool(
@@ -299,6 +340,6 @@ mod tests {
 
     #[test]
     fn the_instructions_fit() {
-        assert!(INSTRUCTIONS.lines().count() <= 48);
+        assert!(INSTRUCTIONS.lines().count() <= 55);
     }
 }

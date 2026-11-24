@@ -702,3 +702,74 @@ fn notes_are_hidden_until_asked_for() {
     );
     assert_eq!(f.err("notes", json!({"name": "lenght"})), "store.not_found");
 }
+
+const SORT: &str = "(def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))
+(def sort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (insert x (sort r))))))
+(def sorted? (fn (xs) (match xs ((Nil) true) ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (<= x y) (sorted? r) false)))))))
+(spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) (sorted? (sort xs)))))";
+
+#[test]
+fn check_reports_adequacy() {
+    let f = fx();
+    f.call(
+        "define",
+        json!({ "source": format!("{LIST}\n{LENGTH}\n{SORT}") }),
+    )
+    .unwrap();
+    let r = f
+        .call("check", json!({ "name": "sort", "adequacy": true }))
+        .unwrap();
+    let a = &r["adequacy"];
+    assert_eq!(a["score"], json!({ "killed": 1, "run": 2 }), "{r}");
+    assert_eq!(a["survived"][0]["operator"], "arm.body");
+    let ds = f.call("check", json!({ "adequacy": true })).unwrap_err();
+    assert_eq!(ds[0].code, "mcp.bad_params");
+}
+
+#[test]
+fn checks_carry_warnings_and_locks_show_in_view() {
+    let f = fx();
+    let r = f
+        .call(
+            "define",
+            json!({ "source": format!("{LIST}\n{LENGTH}\n{SORT}\n\
+            (spec length : (-> (List Int) Int) (prop vac (fn (xs) true)))") }),
+        )
+        .unwrap();
+    let vac = r["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["property"] == "length/vac")
+        .unwrap()
+        .clone();
+    assert_eq!(vac["warnings"][0]["code"], "check.vacuous", "{r}");
+    assert_eq!(vac["drifted"], false);
+    f.w.call_blocking(|st| {
+        st.cb.lock("sort").map_err(|d| vec![d])?;
+        Ok(json!(null))
+    })
+    .unwrap();
+    let v = f.call("view", json!({ "name": "sort" })).unwrap();
+    assert_eq!(v["spec"]["locks"][0]["property"], "sort/sorted", "{v}");
+    assert_eq!(v["spec"]["locks"][0]["state"], "locked");
+    let v = f.call("view", json!({ "name": "sort/sorted" })).unwrap();
+    assert_eq!(v["lock"]["state"], "locked", "{v}");
+    // The agent cannot change it.
+    let ds = f
+        .call(
+            "update",
+            json!({ "name": "sort", "source": "(spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) true)))" }),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked");
+}
+
+#[test]
+fn there_is_no_lock_tool() {
+    assert!(
+        !tools::TOOLS.iter().any(|t| t.contains("lock")),
+        "{:?}",
+        tools::TOOLS
+    );
+}

@@ -260,6 +260,13 @@ pub struct CheckParams {
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<SeedParam>,
+    /// Mutate the implementation and report which mutants the properties fail to kill
+    /// (needs `name`). Nothing is changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adequacy: Option<bool>,
+    /// For a law's adequacy: the definition to mutate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// A seed as given: a number, or text (`"random"` or digits).
@@ -282,9 +289,20 @@ fn checks_json(rs: &[CheckResult]) -> Value {
                 // A string: JSON numbers lose precision above 2^53.
                 "seed": r.seed.to_string(),
                 "trials": r.trials,
+                "discarded": r.discarded,
+                "warnings": r.warnings.iter().map(|w| json!({ "code": w.code, "message": w.message })).collect::<Vec<_>>(),
+                "drifted": r.drifted,
             }))
             .collect::<Vec<_>>()
     )
+}
+
+fn lock_json(v: &alang_store::LockView) -> Value {
+    json!({
+        "state": v.state.as_str(),
+        "approved_source": v.approved_source,
+        "moved_helpers": v.moved_helpers,
+    })
 }
 
 /// The `checks` of a mutation's reply. A check that errors or panics must not fail the
@@ -302,6 +320,9 @@ fn checks_or_unchecked(r: std::thread::Result<Result<Vec<CheckResult>, Diagnosti
         "fault": fault,
         "seed": "0",
         "trials": 0,
+        "discarded": null,
+        "warnings": [],
+        "drifted": false,
     }])
 }
 
@@ -346,6 +367,9 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
 }
 
 pub fn check(st: &mut State, p: CheckParams) -> Reply {
+    if p.adequacy == Some(true) {
+        return check_adequacy(st, &p);
+    }
     let mut cfg = CheckConfig {
         time: st.check_budget(Duration::from_secs(30)),
         ..CheckConfig::default()
@@ -382,8 +406,32 @@ pub fn check(st: &mut State, p: CheckParams) -> Reply {
             "failed": named(&|s| matches!(s, Status::Failed | Status::BudgetExceeded | Status::TypeMismatch)),
             "unchecked": named(&|s| s == Status::Unchecked),
             "unimplemented": named(&|s| s == Status::Unimplemented),
+            "drifted": rs.iter().filter(|r| r.drifted).map(|r| r.property.clone()).collect::<Vec<_>>(),
         },
     }))
+}
+
+/// `check` with `adequacy: true`: mutates the implementation in a rolled-back scratch copy.
+fn check_adequacy(st: &mut State, p: &CheckParams) -> Reply {
+    let Some(name) = p.name.clone() else {
+        return Err(one(Diagnostic::new(
+            "mcp.bad_params",
+            "`adequacy` needs `name`",
+        )));
+    };
+    let mut acfg = alang_check::adequacy::AdequacyConfig::default();
+    acfg.time = st.check_budget(acfg.time);
+    if let Some(n) = p.trials {
+        acfg.check.trials = n.clamp(1, 100_000);
+    }
+    let a = alang_check::adequacy::adequacy(&mut st.cb, &name, p.target.as_deref(), &acfg)
+        .map_err(one)?;
+    Ok(json!({ "adequacy": {
+        "name": a.name, "subject": a.subject,
+        "score": { "killed": a.killed, "run": a.run },
+        "survived": a.survived, "unrun": a.unrun,
+        "dropped": a.dropped, "capped": a.capped, "warning": a.warning,
+    }}))
 }
 
 pub fn eval(st: &mut State, p: EvalParams) -> Reply {
@@ -423,9 +471,25 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
     {
         let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
         out["spec"] = json!({ "source": spec, "checks": checks_json(&checks) });
+        let mut locks = Vec::new();
+        for p in st.cb.props().map_err(one)? {
+            if p.target.as_deref() == Some(v.item.name.as_str())
+                && let Some(l) = st.cb.lock_view(p.kind, &p.name).map_err(one)?
+            {
+                let mut j = lock_json(&l);
+                j["property"] = json!(p.name);
+                locks.push(j);
+            }
+        }
+        out["spec"]["locks"] = json!(locks);
     } else if v.item.kind == Kind::Law {
         let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
         out["checks"] = checks_json(&checks);
+    }
+    if v.item.kind.is_prop()
+        && let Some(l) = st.cb.lock_view(v.item.kind, &v.item.name).map_err(one)?
+    {
+        out["lock"] = lock_json(&l);
     }
     if let Some(s) = v.notes {
         out["notes"] = json!(s.marker());

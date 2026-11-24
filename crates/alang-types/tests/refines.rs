@@ -17,6 +17,9 @@ const PROGRAM: &str = "(data (List a) (Nil) (Cons a (List a)))
 (def mk (fn (x) (Fn (fn (y) x))))
 (def mk2 (fn (x) (Fn (fn (y) y))))
 (def x1 (fn (xs) (isort xs)))
+(def list-ok? (fn (xs) (eq (len xs) 0)))
+(def bag-merge (fn (a b) (match a ((Bag xs) (match b ((Bag ys) (Bag xs)))))))
+(def lmerge (fn (xs ys) (ins (len xs) (isort ys))))
 (def answer 42)
 (def model-answer 42)";
 
@@ -143,4 +146,34 @@ fn parameters_never_capture_the_compared_names() {
 fn arity_zero_is_an_example() {
     // (fn () …) takes unit.
     assert_eq!(shown("(refines z answer model-answer)").0, "(-> Unit Bool)");
+}
+
+#[test]
+fn a_when_that_fits_the_wrong_type_names_the_position() {
+    let (c, p, m) = code("(refines w bag-sort isort via unbag when list-ok?)");
+    assert_eq!((c.as_str(), p.as_deref()), ("type.mismatch", Some("w")));
+    assert!(m.starts_with("argument 1:"), "{m}");
+}
+
+#[test]
+fn the_precondition_is_one_nested_conjunction() {
+    use alang_types::Core;
+    let r = elaborate_refines(
+        &env(),
+        &decl("(refines mm bag-merge lmerge via unbag when bag-ok?)"),
+    )
+    .unwrap();
+    let mut body = &r.checked.body;
+    while let Core::Lam { body: b, .. } = body {
+        body = b;
+    }
+    let is_bool = |c: &Core, v: bool| matches!(c, Core::Lit(alang_syntax::Lit::Bool(b)) if *b == v);
+    let Core::If(pre, _, tail) = body else {
+        panic!("not an if: {body:#?}")
+    };
+    assert!(is_bool(tail, true), "{body:#?}");
+    let Core::If(_, _, f) = &**pre else {
+        panic!("precondition is not a conjunction: {pre:#?}")
+    };
+    assert!(is_bool(f, false), "{pre:#?}");
 }

@@ -39,10 +39,13 @@ fn term_type(env: &Env, tvs: &mut Tvs, name: &str, root: &str) -> Result<Ty, Vec
         return Err(
             match check_expr_at(env, &Expr::Var(name.to_string()), root) {
                 Err(ds) => ds,
-                Ok(_) => vec![Diagnostic::new(
-                    "internal",
-                    format!("`{name}` checks but is neither a definition nor a built-in"),
-                )],
+                Ok(_) => vec![
+                    Diagnostic::new(
+                        "internal",
+                        format!("`{name}` checks but is neither a definition nor a built-in"),
+                    )
+                    .at_path(&AstPath::root(root)),
+                ],
             },
         );
     };
@@ -210,16 +213,28 @@ pub fn elaborate_refines(env: &Env, r: &RefinesDecl) -> Result<Refined, Vec<Diag
         }
         for i in &mapped_args {
             let mut t = tvs.clone();
-            let fits = match unary(env, &mut t, inv, root)? {
-                Some((rep, res)) => try_unify(
-                    env,
-                    &mut t,
-                    &[(&positions[*i].1, &rep), (&res, &Ty::bool())],
-                ),
-                None => false,
-            };
-            if !fits {
+            let Some((rep, res)) = unary(env, &mut t, inv, root)? else {
                 return Err(vec![shape_error(r, "when", inv, "(-> Rep Bool)", &path)]);
+            };
+            if !try_unify(env, &mut t, &[(&res, &Ty::bool())]) {
+                return Err(vec![shape_error(r, "when", inv, "(-> Rep Bool)", &path)]);
+            }
+            let arg_ty = &positions[*i].1;
+            if !try_unify(env, &mut t, &[(arg_ty, &rep)]) {
+                let (fs, ws) = t.show_pair(arg_ty, &rep);
+                return Err(vec![
+                    Diagnostic::new(
+                        "type.mismatch",
+                        format!(
+                            "{}: `when {inv}` takes {ws}, but `{}` has {fs} there",
+                            Position::Arg(*i),
+                            r.imp
+                        ),
+                    )
+                    .at_path(&path)
+                    .expected(ws)
+                    .actual(fs),
+                ]);
             }
         }
     }

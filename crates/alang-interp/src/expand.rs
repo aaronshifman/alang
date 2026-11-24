@@ -70,6 +70,10 @@ pub fn prepare(
 
 /// `prepare`, with the data groups `extra` in the program's constructor table even when `entry`
 /// never mentions them (a property's generated inputs may use constructors its code never names).
+///
+/// `extra` is not closed over field types, so the caller passes every data group the generated
+/// values can contain. Constructor ids depend on the extras, so look them up in the same
+/// `Program` you run.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_with_data(
     cb: &Codebase,

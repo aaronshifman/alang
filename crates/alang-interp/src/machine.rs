@@ -138,6 +138,10 @@ pub fn run(
 /// heap, one argument at a time, since functions are curried. Each argument is an owned
 /// reference, consumed by the call as any `CallClosure` argument is. With no arguments this is
 /// `run`.
+///
+/// Supply at most the function's arity in arguments: applying a non-closure value gives an
+/// `internal` fault. With fewer, the result is a partial-application closure, which the caller
+/// owns. A fault from the `args` builder is blamed on `expr`.
 pub fn run_applied(
     prog: &Program,
     io: &mut dyn Io,

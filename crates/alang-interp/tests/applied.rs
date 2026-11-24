@@ -68,3 +68,25 @@ fn extra_data_types_are_in_the_constructor_table() {
     assert_eq!(w.decode(), Decoded::Int(2));
     assert_eq!(heap.live(), 0);
 }
+
+#[test]
+fn extra_group_not_mentioned_by_entry_is_inserted() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(data (List a) (Nil) (Cons a (List a)))").unwrap();
+    let list = cb.view("List").unwrap().item.hash;
+    assert!(program(&cb, "(fn (xs) 0)", &[]).ctors.is_empty());
+    let prog = program(&cb, "(fn (xs) 0)", &[list]);
+    let id = |n: &str| prog.ctors.iter().position(|c| c.name == n).unwrap() as u32;
+    let (cons, nil) = (id("Cons"), id("Nil"));
+    let config = Config { check_leaks: true, ..Config::default() };
+    let (r, heap) = run_applied(
+        &prog,
+        &mut CapturedIo::default(),
+        &config,
+        &mut Budget::new(&config),
+        &|h: &mut Heap| Ok(vec![h.alloc(Obj::Ctor { tag: cons, fields: vec![Word::int(1), Word::ctor(nil)] })]),
+    );
+    let Ok(Outcome::Value(w)) = r else { panic!("{r:?}") };
+    assert_eq!(w.decode(), Decoded::Int(0));
+    assert_eq!(heap.live(), 0);
+}

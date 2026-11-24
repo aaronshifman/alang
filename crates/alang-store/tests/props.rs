@@ -101,3 +101,52 @@ fn code_and_properties_in_one_batch() {
     let kinds: Vec<Kind> = d.items.iter().map(|i| i.kind).collect();
     assert_eq!(kinds, [Kind::Term, Kind::Spec]);
 }
+
+fn collision(order_law_first: bool) {
+    let mut c = cb();
+    c.define("(def double (fn (x) (+ x x)))").unwrap();
+    let law = "(law z (fn (x) (eq (double x) 0)))";
+    let def = "(def isz (fn (x) (eq (double x) 0)))";
+    let (a, b) = if order_law_first {
+        (law, def)
+    } else {
+        (def, law)
+    };
+    c.define(a).unwrap();
+    c.define(b).unwrap();
+    let deps: Vec<(Kind, String)> = c
+        .dependents("double")
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.kind, d.name))
+        .collect();
+    assert!(deps.contains(&(Kind::Law, "z".into())), "{deps:?}");
+    assert!(deps.contains(&(Kind::Term, "isz".into())), "{deps:?}");
+    // Propagation through properties arrives with Task 5; here only the dependents are checked.
+}
+
+#[test]
+fn a_law_and_a_definition_with_the_same_body_stay_apart() {
+    collision(true);
+}
+
+#[test]
+fn a_definition_and_a_law_with_the_same_body_stay_apart() {
+    collision(false);
+}
+
+#[test]
+fn hash_in_a_property_name_is_rejected() {
+    let mut c = cb();
+    assert_eq!(
+        err(&mut c, "(spec f : (-> Int Int) (prop a#b (fn () true)))").0,
+        "store.invalid_name"
+    );
+}
+
+#[test]
+fn a_law_cannot_reuse_a_definitions_name() {
+    let mut c = cb();
+    c.define("(def d 1)").unwrap();
+    assert_eq!(err(&mut c, "(law d true)").0, "store.name_exists");
+}

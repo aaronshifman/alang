@@ -20,6 +20,7 @@ use crate::convert::Ctx;
 use crate::db::*;
 use crate::decode::decode_term_group;
 use crate::group::{HashedGroup, hash_term_group};
+use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::refs::term_refs;
 use crate::view::View;
@@ -53,6 +54,15 @@ impl PreparedProp {
             idx: 0,
             type_text: type_text(&self.checked.scheme.to_surface()),
         }
+    }
+}
+
+/// What a property group's stored bytes start with, so a property never shares a hash (or
+/// member) with a definition or a property of the other kind.
+pub(crate) fn prop_tag(kind: Kind) -> &'static [u8] {
+    match kind {
+        Kind::Spec => b"alang-spec\0",
+        _ => b"alang-law\0",
     }
 }
 
@@ -153,7 +163,7 @@ fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedPro
     let checked = check_expr_at(&view.env, &wrapped, &root).map_err(|ds| {
         let ds = reroot(
             ds,
-            &format!("{root}/fn-body/bind[0]"),
+            &format!("{root}/fn-body/bind[0]/ann"),
             &format!("{}/type", s.name),
         );
         reroot(ds, &format!("{root}/fn-body/let-body"), &root)
@@ -214,6 +224,13 @@ fn finish(
         .def(&checked)
         .map_err(|e| vec![internal(format!("cannot convert `{name}`: {e:?}"))])?;
     let (group, _) = hash_term_group(vec![def]);
+    let mut bytes = prop_tag(kind).to_vec();
+    bytes.extend_from_slice(&group.bytes);
+    let group = HashedGroup {
+        hash: Hash::of(&bytes),
+        members: group.members,
+        bytes,
+    };
     Ok(PreparedProp {
         kind,
         name: name.to_string(),
@@ -227,9 +244,9 @@ fn finish(
 pub(crate) fn store_prop(conn: &Connection, p: &PreparedProp) -> DbResult<()> {
     let h = p.group.hash;
     if group(conn, &h)?.is_none() {
-        decode_term_group(&p.group.bytes)
+        decode_term_group(&p.group.bytes[prop_tag(p.kind).len()..])
             .map_err(|e| internal(format!("a new group does not decode: {}", e.0)))?;
-        insert_group(conn, Kind::Term, &h, &p.group.bytes)?;
+        insert_group(conn, p.kind, &h, &p.group.bytes)?;
     }
     let m = p.member();
     insert_member(
@@ -331,6 +348,34 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form]) -> Res<()> {
                 )
                 .at_path(&path)
                 .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
+            );
+            continue;
+        }
+        if let Form::Spec(s) = f
+            && let Some(p) = s.props.iter().find(|p| p.name.contains('#'))
+        {
+            errs.push(
+                Diagnostic::new(
+                    "store.invalid_name",
+                    format!("`{}` may not contain `#`", p.name),
+                )
+                .at_path(&path)
+                .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
+            );
+            continue;
+        }
+        if kind == Kind::Law
+            && get_name(conn, Kind::Term, name)
+                .map_err(|d| vec![d])?
+                .is_some()
+        {
+            errs.push(
+                Diagnostic::new(
+                    "store.name_exists",
+                    format!("a definition named `{name}` exists"),
+                )
+                .at_path(&path)
+                .hint("choose another name for the law"),
             );
             continue;
         }

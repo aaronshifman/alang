@@ -44,10 +44,14 @@ pub(crate) fn load_data_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HDa
 
 pub(crate) fn load_term_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HDef>> {
     let (kind, bytes) = load_bytes(conn, hash)?;
-    if kind != Kind::Term {
-        return Err(internal(format!("group {hash} is not a definition group")));
-    }
-    decode_term_group(&bytes).map_err(|e| internal(e.0))
+    let body = match kind {
+        Kind::Term => &bytes[..],
+        Kind::Spec | Kind::Law => bytes
+            .strip_prefix(crate::props::prop_tag(kind))
+            .ok_or_else(|| internal(format!("group {hash} lacks its property tag")))?,
+        Kind::Data => return Err(internal(format!("group {hash} is not a definition group"))),
+    };
+    decode_term_group(body).map_err(|e| internal(e.0))
 }
 
 fn load_bytes(conn: &Connection, hash: Hash) -> DbResult<(Kind, Vec<u8>)> {

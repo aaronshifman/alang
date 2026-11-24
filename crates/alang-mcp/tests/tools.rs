@@ -845,6 +845,13 @@ fn drift_shows_over_mcp_and_adequacy_errors_are_coded() {
         "check.no_target"
     );
     assert_eq!(
+        f.err(
+            "check",
+            json!({ "name": "comm", "adequacy": true, "target": "nope" })
+        ),
+        "check.no_target"
+    );
+    assert_eq!(
         f.err("check", json!({ "name": "sort", "target": "insert" })),
         "mcp.bad_params"
     );

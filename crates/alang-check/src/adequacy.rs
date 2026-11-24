@@ -120,7 +120,18 @@ fn subject(
                 "name the definition to mutate with `target`",
             ));
         };
-        if !cb.depends_on(Kind::Law, name, t)? {
+        // The law was just found, so `not_found` here means the target is not a current
+        // definition (absent, a data type, a law...).
+        let depends = match cb.depends_on(Kind::Law, name, t) {
+            Err(d) if d.code == "store.not_found" => {
+                return Err(no_target(
+                    format!("`{t}` is not a current definition, so it cannot be mutated"),
+                    "name a definition (a `def`) the law uses as `target`",
+                ));
+            }
+            r => r?,
+        };
+        if !depends {
             return Err(no_target(
                 format!(
                     "`{name}` does not depend on `{t}`, so every mutant of `{t}` would survive"

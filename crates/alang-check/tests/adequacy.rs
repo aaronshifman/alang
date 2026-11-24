@@ -126,6 +126,16 @@ fn laws_need_a_target_they_depend_on() {
 }
 
 #[test]
+fn a_law_target_that_is_not_a_term_has_no_target() {
+    let mut c = cb("(law sort-sorted (fn (xs) (sorted? (sort xs))))");
+    let cfg = AdequacyConfig::default();
+    for t in ["nope", "List", "sort-sorted"] {
+        let e = adequacy(&mut c, "sort-sorted", Some(t), &cfg).unwrap_err();
+        assert_eq!(e.code, "check.no_target", "{t}: {e:?}");
+    }
+}
+
+#[test]
 fn a_spec_without_an_implementation_has_no_subject() {
     let mut c = cb("(spec later : (-> Int Int) (prop p (fn (x) (eq (later x) x))))");
     assert_eq!(

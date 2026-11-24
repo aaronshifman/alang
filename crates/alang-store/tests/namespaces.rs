@@ -867,3 +867,32 @@ fn short_names_get_full_name_hints() {
     let d = c.view("area").map(|_| ()).unwrap_err();
     assert_eq!(hint(d), "did you mean `geometry.shapes.area`, `text.area`?");
 }
+
+/// Spec §10: every corpus program, defined under a non-root namespace, exports to sources that
+/// import back to the same names and hashes.
+#[test]
+fn the_corpus_round_trips_under_a_namespace() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../alang-interp/tests/corpus");
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "alang"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    for ns in ["app", "app.deep"] {
+        for path in &paths {
+            let program = std::fs::read_to_string(path).unwrap();
+            let at = format!("{ns} {}", path.display());
+            let mut a = cb();
+            a.define(&format!("(namespace {ns})\n{program}"))
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            let sources = a.sources().unwrap();
+            let texts: Vec<&str> = sources.iter().map(|s| s.source.as_str()).collect();
+            let mut b = cb();
+            b.define_batches(&texts)
+                .unwrap_or_else(|e| panic!("{at}: re-import: {e:?}"));
+            assert_eq!(names_and_hashes(&a), names_and_hashes(&b), "{at}");
+        }
+    }
+}

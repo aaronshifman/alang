@@ -645,8 +645,9 @@ pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Di
 }
 
 /// Creates a codebase at `path` holding `sources`, each file one batch with its own directives,
-/// all defined together, with `notes` restored onto their names. The work runs on a thread with
-/// the worker's large stack, and the codebase is closed before this returns.
+/// all defined together, with `notes` restored onto their names. An error pathed `source[i]`
+/// gets the path of file `i`. The work runs on a thread with the worker's large stack, and the
+/// codebase is closed before this returns.
 pub fn define_into(
     path: &Path,
     sources: Vec<Source>,
@@ -654,6 +655,10 @@ pub fn define_into(
     locks: Vec<LockLine>,
 ) -> Result<Vec<alang_store::Item>, Vec<Diagnostic>> {
     let path = path.to_path_buf();
+    let shown: Vec<String> = sources
+        .iter()
+        .map(|s| format!("{}/{}", kind_dir(s.kind), name_to_rel(&s.name).join("/")))
+        .collect();
     let texts: Vec<String> = sources.into_iter().map(|s| s.source).collect();
     std::thread::Builder::new()
         .name("alang-import".into())
@@ -661,7 +666,20 @@ pub fn define_into(
         .spawn(move || {
             let mut cb = alang_store::Codebase::open(&path).map_err(|d| vec![d])?;
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            let items = cb.define_batches(&refs)?.items;
+            let items = cb.define_batches(&refs).map_err(|mut ds| {
+                for d in &mut ds {
+                    let i = d.path.as_deref().and_then(|p| {
+                        p.strip_prefix("source[")?
+                            .strip_suffix(']')?
+                            .parse::<usize>()
+                            .ok()
+                    });
+                    if let Some(f) = i.and_then(|i| shown.get(i)) {
+                        d.path = Some(f.clone());
+                    }
+                }
+                ds
+            })?;
             for set in &notes {
                 cb.restore_notes(set).map_err(|d| vec![d])?;
             }
@@ -669,7 +687,7 @@ pub fn define_into(
                 cb.restore_lock(l.kind, &l.name, l.at, &l.locked_at, &l.source)
                     .map_err(|d| vec![d])?;
             }
-            Ok(items)
+            Ok(items.items)
         })
         .map_err(|e| {
             vec![Diagnostic::new(

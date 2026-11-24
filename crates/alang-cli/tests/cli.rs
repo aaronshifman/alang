@@ -276,7 +276,11 @@ fn export_import_round_trips_the_corpus() {
         .filter(|p| p.extension().is_some_and(|x| x == "alang"))
         .collect();
     programs.sort();
-    assert!(programs.len() >= 9, "{programs:?}");
+    assert!(programs.len() >= 11, "{programs:?}");
+    assert!(
+        programs.iter().any(|p| p.ends_with("namespaces.alang")),
+        "{programs:?}"
+    );
     for prog in programs {
         let stem = prog.file_stem().unwrap().to_string_lossy().into_owned();
         let db = dir
@@ -291,6 +295,12 @@ fn export_import_round_trips_the_corpus() {
             .into_owned();
         let o = alang(&["export", "--codebase", &db, &tree]);
         assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+        if stem == "namespaces" {
+            for rel in ["terms/geo/area.al", "types/geo/Shape.al"] {
+                let text = std::fs::read_to_string(Path::new(&tree).join(rel)).unwrap();
+                assert!(text.starts_with("(namespace geo)\n"), "{rel}: {text}");
+            }
+        }
         let db2 = dir
             .join(format!("{stem}2.db"))
             .to_string_lossy()
@@ -627,6 +637,98 @@ fn import_rejects_a_header_that_does_not_match_the_path() {
         stderr(&o)
     );
     assert!(!db.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Writes an export tree under `dir/tree` holding `files` (path, text), and imports it into
+/// `dir/c.db`.
+fn import_files(dir: &Path, files: &[(&str, &str)]) -> (Output, PathBuf) {
+    let tree = dir.join("tree");
+    for (rel, text) in files {
+        let p = tree.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    std::fs::write(tree.join(".alang-export"), "alang-export 1\n").unwrap();
+    let db = dir.join("c.db");
+    let o = alang(&[
+        "import",
+        "--codebase",
+        db.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    (o, db)
+}
+
+/// A bad directive's error names the file it is in.
+#[test]
+fn import_names_the_file_of_a_bad_directive() {
+    let dir = temp_dir("ns-bad-use");
+    let (o, db) = import_files(
+        &dir,
+        &[
+            ("terms/a/f.al", "(namespace a)\n(use nope)\n(def f 1)\n"),
+            ("terms/g.al", "(def g 2)\n"),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("resolve.unknown_namespace"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(
+        stderr(&o).contains("\"path\":\"terms/a/f.al\""),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!db.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file printed at the root (full names, no header) imports, as export's fallback writes it.
+#[test]
+fn import_accepts_a_root_fallback_file() {
+    let dir = temp_dir("ns-root-fallback");
+    let (o, db) = import_files(&dir, &[("terms/app/f.al", "(def app.f (fn (x) x))\n")]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(snapshot(db.to_str().unwrap())[0].0, "app.f");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Notes on a namespaced name survive export and import.
+#[test]
+fn notes_on_a_namespaced_name_survive_export_and_import() {
+    let dir = temp_dir("ns-notes");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, "(namespace geo)\n(def area (fn (r) (* r r)))\n").unwrap();
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let text = dir.join("n.md");
+    std::fs::write(&text, "the area of a square\n").unwrap();
+    let o = alang(&[
+        "note",
+        "add",
+        "--codebase",
+        &db,
+        "geo.area",
+        text.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let tree = dir.join("tree").to_string_lossy().into_owned();
+    let o = alang(&["export", "--codebase", &db, &tree]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let db2 = dir.join("c2.db").to_string_lossy().into_owned();
+    let o = alang(&["import", "--codebase", &db2, &tree]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["notes", "--codebase", &db2, "geo.area"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("\nthe area of a square\n"),
+        "{}",
+        stdout(&o)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

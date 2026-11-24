@@ -421,12 +421,12 @@ fn display_form(conn: &Connection, scope: &Scope, kind: Kind, name: &str) -> DbR
 fn resolve_sources(conn: &Connection, sources: &[&str]) -> Res<Vec<Form>> {
     let mut batches = Vec::new();
     let mut errs = Vec::new();
-    for s in sources {
+    for (i, s) in sources.iter().enumerate() {
         match parse_batch(s) {
             Ok(b) => {
                 let ns = b.directives.namespace.clone().unwrap_or_default();
                 match qualify_binders(&ns, b.forms) {
-                    Ok(forms) => batches.push((b.directives, forms)),
+                    Ok(forms) => batches.push((i, b.directives, forms)),
                     Err(ds) => errs.extend(ds),
                 }
             }
@@ -437,14 +437,21 @@ fn resolve_sources(conn: &Connection, sources: &[&str]) -> Res<Vec<Form>> {
         return Err(errs);
     }
     let mut scope = Scope::from_env(&load_view(conn, &[]).map_err(one)?.env);
-    for (_, forms) in &batches {
+    for (_, _, forms) in &batches {
         for (k, n) in binder_names(forms) {
             scope.add(k, n);
         }
     }
     let mut out = Vec::new();
-    for (d, forms) in batches {
-        match Resolver::new(&scope, &d).and_then(|r| r.resolve_refs(forms)) {
+    for (i, d, forms) in batches {
+        // A directive error has no path of its own: name the source it came from.
+        let r = Resolver::new(&scope, &d).map_err(|ds| {
+            let at = AstPath::root(format!("source[{i}]"));
+            ds.into_iter()
+                .map(|e| if e.path.is_none() { e.at_path(&at) } else { e })
+                .collect::<Vec<_>>()
+        });
+        match r.and_then(|r| r.resolve_refs(forms)) {
             Ok(f) => out.extend(f),
             Err(ds) => errs.extend(ds),
         }

@@ -80,8 +80,11 @@ impl Ctx<'_> {
         Ok(match t {
             Ty::Gen(i) => HTy::Gen(*i),
             Ty::Con(n, args) => HTy::Con(self.ty_ref(n)?, self.tys(args)?),
-            Ty::Fun(a, r) => HTy::Fun(Box::new(self.ty(a)?), Box::new(self.ty(r)?)),
-            Ty::Var(_) | Ty::Skolem(..) => return Err(HashError::Unfinalized),
+            // Rows are not hashed yet.
+            Ty::Fun(a, _, r) => HTy::Fun(Box::new(self.ty(a)?), Box::new(self.ty(r)?)),
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => {
+                return Err(HashError::Unfinalized);
+            }
         })
     }
 

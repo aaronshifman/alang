@@ -13,14 +13,14 @@ use crate::ty::{Tvs, Ty, subst_gen};
 pub fn property_params(t: &Ty, has_self: bool) -> Option<Vec<Ty>> {
     let mut cur = t;
     if has_self {
-        let Ty::Fun(_, r) = cur else { return None };
+        let Ty::Fun(_, _, r) = cur else { return None };
         cur = r;
     }
     let mut params = Vec::new();
     loop {
         match cur {
             Ty::Con(n, args) if n == "Bool" && args.is_empty() => return Some(params),
-            Ty::Fun(a, r) => {
+            Ty::Fun(a, _, r) => {
                 params.push((**a).clone());
                 cur = r;
             }
@@ -34,7 +34,8 @@ pub fn ints(t: &Ty) -> Ty {
     match t {
         Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => Ty::int(),
         Ty::Con(n, args) => Ty::Con(n.clone(), args.iter().map(ints).collect()),
-        Ty::Fun(a, r) => Ty::fun(ints(a), ints(r)),
+        Ty::Fun(a, _, r) => Ty::fun(ints(a), ints(r)),
+        Ty::Row(..) | Ty::RowGen(_) => Ty::pure_row(),
     }
 }
 
@@ -79,16 +80,16 @@ const MAX_TYPE_SIZE: usize = 256;
 fn type_depth(t: &Ty) -> usize {
     match t {
         Ty::Con(_, args) => 1 + args.iter().map(type_depth).max().unwrap_or(0),
-        Ty::Fun(a, r) => 1 + type_depth(a).max(type_depth(r)),
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => 0,
+        Ty::Fun(a, _, r) => 1 + type_depth(a).max(type_depth(r)),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => 0,
     }
 }
 
 fn type_size(t: &Ty) -> usize {
     match t {
         Ty::Con(_, args) => 1 + args.iter().map(type_size).sum::<usize>(),
-        Ty::Fun(a, r) => 1 + type_size(a) + type_size(r),
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => 1,
+        Ty::Fun(a, _, r) => 1 + type_size(a) + type_size(r),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => 1,
     }
 }
 
@@ -186,7 +187,7 @@ impl<'e> Sizes<'e> {
     pub fn height(&self, t: &Ty) -> Option<u32> {
         match t {
             Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => Some(0),
-            Ty::Fun(..) => None,
+            Ty::Fun(..) | Ty::Row(..) | Ty::RowGen(_) => None,
             Ty::Con(n, _) => match n.as_str() {
                 "Int" | "Float" | "Bool" | "Char" | "String" | "Unit" | "Array" => Some(0),
                 "Ref" | "Code" => None,

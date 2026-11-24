@@ -104,12 +104,13 @@ pub(crate) fn strip_prop_tag(kind: Kind, bytes: &[u8]) -> Option<&[u8]> {
 /// implementation under test, which the user never writes).
 pub(crate) fn shown_prop_type(kind: Kind, scheme: &Scheme) -> String {
     let ty = match (&scheme.ty, kind) {
-        (Ty::Fun(_, rest), Kind::Spec) => (**rest).clone(),
+        (Ty::Fun(_, _, rest), Kind::Spec) => (**rest).clone(),
         (t, _) => t.clone(),
     };
     type_text(
         &Scheme {
             vars: scheme.vars.clone(),
+            rows: scheme.rows,
             ty,
         }
         .to_surface(),

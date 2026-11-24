@@ -23,6 +23,7 @@ fn sendable_var(tvs: &mut Tvs) -> Ty {
             first_order: false,
             sendable: true,
         }],
+        rows: 0,
         ty: Ty::Gen(0),
     };
     tvs.instantiate_from(&s, 1, "spawn").0
@@ -142,7 +143,7 @@ fn close_over_carries_the_flag() {
     let Ty::Var(av) = a.clone() else {
         unreachable!()
     };
-    let s = tvs.close_over(&a, &[av]);
+    let s = tvs.close_over(&a, &[av], &[]);
     assert!(s.vars[0].sendable);
 }
 

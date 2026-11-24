@@ -1,9 +1,11 @@
-//! Internal types → canonical surface types: flattened arrows, readable variable names.
+//! Internal types → canonical surface types: flattened arrows, readable variable names, and
+//! effect rows (minimal for people, exact for round trips).
 
 use std::collections::{HashMap, HashSet};
 
-use alang_syntax::Type as SType;
+use alang_syntax::{EffRow, Type as SType};
 
+use crate::effects::Labels;
 use crate::ty::{Scheme, TvId, Tvs, Ty, letter_name};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -11,6 +13,7 @@ enum Key {
     Var(TvId),
     Skolem(u32),
     Gen(u32),
+    RowGen(u32),
 }
 
 /// Assigns names to variables, skolems and scheme parameters. One `Namer` per printed message, so
@@ -65,11 +68,119 @@ pub fn type_text(t: &SType) -> String {
     t.to_sexpr().to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// For people: row variables that occur once are elided, and so is an empty row.
+    Display,
+    /// For round trips through `annotation`: every row is printed.
+    Exact,
+}
+
+struct Printer<'n> {
+    namer: &'n mut Namer,
+    mode: Mode,
+    /// How often each row tail occurs in everything this printer prints.
+    counts: HashMap<Key, usize>,
+    /// `RowGen` names in the order they were first printed (for the `forall`).
+    shown_row_gens: Vec<String>,
+}
+
+fn key_of(t: &Ty) -> Key {
+    match t {
+        Ty::Var(v) => Key::Var(*v),
+        Ty::Skolem(id, _) => Key::Skolem(*id),
+        Ty::Gen(i) => Key::Gen(*i),
+        Ty::RowGen(i) => Key::RowGen(*i),
+        other => panic!("not a row tail: {other:?}"),
+    }
+}
+
+/// An arrow's row as labels and tail. A bare tail (a row variable, row skolem or `RowGen` not
+/// wrapped in a `Row`, as a hand-built scheme may have) is `[| tail]`.
+fn row_of(e: &Ty) -> (Labels, Option<&Ty>) {
+    match e {
+        Ty::Row(l, tail) => (*l, tail.as_deref()),
+        t @ (Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_)) => (Labels::EMPTY, Some(t)),
+        other => panic!("an arrow's effect is not a row: {other:?}"),
+    }
+}
+
+/// Counts the occurrences of each row tail in `t`.
+fn count_rows(t: &Ty, out: &mut HashMap<Key, usize>) {
+    match t {
+        Ty::Con(_, xs) => xs.iter().for_each(|x| count_rows(x, out)),
+        Ty::Fun(a, e, r) => {
+            count_rows(a, out);
+            if let (_, Some(tail)) = row_of(e) {
+                *out.entry(key_of(tail)).or_default() += 1;
+            }
+            count_rows(r, out);
+        }
+        _ => {}
+    }
+}
+
+impl Printer<'_> {
+    fn new(namer: &mut Namer, mode: Mode, counts: HashMap<Key, usize>) -> Printer<'_> {
+        Printer {
+            namer,
+            mode,
+            counts,
+            shown_row_gens: vec![],
+        }
+    }
+
+    fn row_tail_name(&mut self, t: &Ty) -> String {
+        match t {
+            Ty::Var(v) => self.namer.claim(Key::Var(*v), "e"),
+            Ty::Skolem(id, n) => self.namer.claim(Key::Skolem(*id), n),
+            Ty::RowGen(i) => {
+                let fresh = !self.namer.names.contains_key(&Key::RowGen(*i));
+                let n = self.namer.claim(Key::RowGen(*i), "e");
+                if fresh {
+                    self.shown_row_gens.push(n.clone());
+                }
+                n
+            }
+            other => panic!("not a row tail: {other:?}"),
+        }
+    }
+
+    /// How an arrow's row is shown, or `None` for nothing (no `!`).
+    fn row(&mut self, e: &Ty) -> Option<EffRow> {
+        let (labels, tail) = row_of(e);
+        let tail = match tail {
+            Some(t) if self.mode == Mode::Display && self.counts.get(&key_of(t)) == Some(&1) => {
+                None
+            }
+            Some(t) => Some(self.row_tail_name(t)),
+            None => None,
+        };
+        let labels: Vec<String> = labels.names().into_iter().map(str::to_string).collect();
+        if self.mode == Mode::Display && labels.is_empty() && tail.is_none() {
+            return None;
+        }
+        Some(EffRow { labels, tail })
+    }
+}
+
 impl Tvs {
+    /// Display form: row variables that occur once are elided, and so is an empty row.
     pub fn to_surface(&self, t: &Ty, namer: &mut Namer) -> SType {
+        self.surface(t, namer, Mode::Display)
+    }
+
+    /// Exact form: every row is printed, and arrows never flatten across a row.
+    pub fn to_surface_exact(&self, t: &Ty, namer: &mut Namer) -> SType {
+        self.surface(t, namer, Mode::Exact)
+    }
+
+    fn surface(&self, t: &Ty, namer: &mut Namer, mode: Mode) -> SType {
         let t = self.zonk(t);
         name_skolems(&t, namer);
-        surface_of(&t, namer)
+        let mut counts = HashMap::new();
+        count_rows(&t, &mut counts);
+        surface_of(&t, &mut Printer::new(namer, mode, counts))
     }
 
     /// Like `to_surface`, for a type that mentions `Gen(i)` (a constructor field, say): `Gen(i)`
@@ -87,24 +198,53 @@ impl Tvs {
         let mut namer = Namer::new();
         name_skolems(&a, &mut namer);
         name_skolems(&b, &mut namer);
+        let mut counts = HashMap::new();
+        count_rows(&a, &mut counts);
+        count_rows(&b, &mut counts);
+        let mut p = Printer::new(&mut namer, Mode::Display, counts);
         (
-            type_text(&surface_of(&a, &mut namer)),
-            type_text(&surface_of(&b, &mut namer)),
+            type_text(&surface_of(&a, &mut p)),
+            type_text(&surface_of(&b, &mut p)),
         )
+    }
+
+    /// A row's text, every tail shown: `[io exn | e]`, `[]`, `e`.
+    pub fn row_text(&self, row: &Ty, namer: &mut Namer) -> String {
+        let z = self.zonk(row);
+        name_skolems(&z, namer);
+        let mut p = Printer::new(namer, Mode::Exact, HashMap::new());
+        p.row(&z)
+            .expect("exact rows always show")
+            .to_sexpr()
+            .to_string()
     }
 }
 
 impl Scheme {
+    /// Display form (see `Tvs::to_surface`). Shown row variables are listed in the `forall`.
     pub fn to_surface(&self) -> SType {
+        self.surface(Mode::Display)
+    }
+
+    /// Exact form: every row is printed; it round-trips through `annotation`.
+    pub fn to_surface_exact(&self) -> SType {
+        self.surface(Mode::Exact)
+    }
+
+    fn surface(&self, mode: Mode) -> SType {
         let mut namer = Namer::new();
-        let names: Vec<String> = self
+        let mut names: Vec<String> = self
             .vars
             .iter()
             .enumerate()
             .map(|(i, v)| namer.claim(Key::Gen(i as u32), &v.name))
             .collect();
         name_skolems(&self.ty, &mut namer);
-        let body = surface_of(&self.ty, &mut namer);
+        let mut counts = HashMap::new();
+        count_rows(&self.ty, &mut counts);
+        let mut p = Printer::new(&mut namer, mode, counts);
+        let body = surface_of(&self.ty, &mut p);
+        names.extend(p.shown_row_gens);
         if names.is_empty() {
             body
         } else {
@@ -120,35 +260,47 @@ fn name_skolems(t: &Ty, namer: &mut Namer) {
             namer.claim(Key::Skolem(*id), n);
         }
         Ty::Con(_, xs) => xs.iter().for_each(|x| name_skolems(x, namer)),
-        Ty::Fun(a, r) => {
+        Ty::Fun(a, e, r) => {
             name_skolems(a, namer);
+            name_skolems(e, namer);
             name_skolems(r, namer);
         }
-        Ty::Var(_) | Ty::Gen(_) => {}
+        Ty::Row(_, Some(tail)) => name_skolems(tail, namer),
+        Ty::Var(_) | Ty::Gen(_) | Ty::RowGen(_) | Ty::Row(_, None) => {}
     }
 }
 
 /// `t` must be zonked, with skolems and `Gen`s already named.
-fn surface_of(t: &Ty, namer: &mut Namer) -> SType {
+fn surface_of(t: &Ty, p: &mut Printer) -> SType {
     match t {
-        Ty::Var(v) => SType::Var(namer.var_name(*v)),
-        Ty::Skolem(id, n) => SType::Var(namer.claim(Key::Skolem(*id), n)),
+        Ty::Var(v) => SType::Var(p.namer.var_name(*v)),
+        Ty::Skolem(id, n) => SType::Var(p.namer.claim(Key::Skolem(*id), n)),
         Ty::Gen(i) => SType::Var(
-            namer
+            p.namer
                 .names
                 .get(&Key::Gen(*i))
                 .unwrap_or_else(|| panic!("Gen({i}) has no name; use to_surface_with_params"))
                 .clone(),
         ),
-        Ty::Con(n, xs) => SType::Con(n.clone(), xs.iter().map(|x| surface_of(x, namer)).collect()),
+        Ty::Con(n, xs) => SType::Con(n.clone(), xs.iter().map(|x| surface_of(x, p)).collect()),
         Ty::Fun(..) => {
             let mut args = Vec::new();
             let mut cur = t;
-            while let Ty::Fun(a, r) = cur {
-                args.push(surface_of(a, namer));
-                cur = r;
+            loop {
+                let Ty::Fun(a, e, r) = cur else {
+                    unreachable!("the loop only continues on arrows")
+                };
+                args.push(surface_of(a, p));
+                match p.row(e) {
+                    None if matches!(**r, Ty::Fun(..)) => cur = r,
+                    None => return SType::Fun(args, Box::new(surface_of(r, p))),
+                    Some(row) => {
+                        let res = surface_of(r, p);
+                        return SType::Fun(args, Box::new(SType::Eff(row, Box::new(res))));
+                    }
+                }
             }
-            SType::Fun(args, Box::new(surface_of(cur, namer)))
         }
+        Ty::Row(..) | Ty::RowGen(_) => panic!("a row outside an arrow; print it with row_text"),
     }
 }

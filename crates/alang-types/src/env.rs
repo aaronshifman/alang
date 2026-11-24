@@ -49,8 +49,8 @@ fn mentions_gen(t: &Ty, i: u32) -> bool {
     match t {
         Ty::Gen(j) => *j == i,
         Ty::Con(_, xs) => xs.iter().any(|x| mentions_gen(x, i)),
-        Ty::Fun(a, r) => mentions_gen(a, i) || mentions_gen(r, i),
-        Ty::Var(_) | Ty::Skolem(..) => false,
+        Ty::Fun(a, _, r) => mentions_gen(a, i) || mentions_gen(r, i),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => false,
     }
 }
 
@@ -163,8 +163,8 @@ impl Env {
             Ty::Con(n, xs) => {
                 self.data_sendable(n, seen) && xs.iter().all(|x| self.ty_sendable(x, seen))
             }
-            Ty::Fun(a, r) => self.ty_sendable(a, seen) && self.ty_sendable(r, seen),
-            Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => true,
+            Ty::Fun(a, _, r) => self.ty_sendable(a, seen) && self.ty_sendable(r, seen),
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => true,
         }
     }
 

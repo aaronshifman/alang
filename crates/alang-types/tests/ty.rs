@@ -38,13 +38,19 @@ fn instantiate_gives_fresh_variables_and_keeps_first_order_flags() {
                 sendable: false,
             },
         ],
+        rows: 0,
         ty: Ty::fun(Ty::Gen(0), Ty::Gen(1)),
     };
     let mut tvs = Tvs::new();
     let (t1, inst1) = tvs.instantiate(&scheme, 2);
     let (t2, _) = tvs.instantiate(&scheme, 2);
     assert_ne!(t1, t2);
-    assert_eq!(t1, Ty::fun(inst1[0].clone(), inst1[1].clone()));
+    // Instantiation opens the arrow's closed row with a fresh tail.
+    let Ty::Fun(p, e, r) = &t1 else {
+        panic!("expected a function")
+    };
+    assert_eq!((&**p, &**r), (&inst1[0], &inst1[1]));
+    assert!(matches!(&**e, Ty::Row(l, Some(_)) if l.is_empty()));
     let (Ty::Var(a), Ty::Var(b)) = (&inst1[0], &inst1[1]) else {
         panic!("expected variables")
     };
@@ -110,7 +116,7 @@ fn close_over_quantifies_exactly_the_given_variables() {
     let b = tvs.fresh(1);
     tvs.unify(&AllFo, &b, &Ty::int()).unwrap();
     let Ty::Var(av) = a else { unreachable!() };
-    let s = tvs.close_over(&Ty::fun(a, b), &[av]);
+    let s = tvs.close_over(&Ty::fun(a, b), &[av], &[]);
     assert_eq!(s.ty, Ty::fun(Ty::Gen(0), Ty::int()));
     assert_eq!(
         s.vars,

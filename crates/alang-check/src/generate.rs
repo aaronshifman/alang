@@ -35,11 +35,11 @@ pub fn data_names(env: &Env, t: &Ty, out: &mut BTreeSet<String>) {
                 }
             }
         }
-        Ty::Fun(a, r) => {
+        Ty::Fun(a, _, r) => {
             data_names(env, a, out);
             data_names(env, r, out);
         }
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => {}
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => {}
     }
 }
 
@@ -111,6 +111,7 @@ impl<'a> Gen<'a> {
             },
             Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => self.go(rng, &Ty::int(), size),
             Ty::Fun(..) => Err("functions cannot be generated".into()),
+            Ty::Row(..) | Ty::RowGen(_) => Err("effect rows cannot be generated".into()),
         }
     }
 
@@ -207,7 +208,7 @@ impl<'a> Gen<'a> {
                 }
             },
             Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => Some(Val::Int(0)),
-            Ty::Fun(..) => None,
+            Ty::Fun(..) | Ty::Row(..) | Ty::RowGen(_) => None,
         }
     }
 }

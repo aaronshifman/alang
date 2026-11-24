@@ -112,6 +112,7 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                     }
                     let scheme = Scheme {
                         vars: scheme_vars.clone(),
+                        rows: 0,
                         ty: Ty::fun_n(tys.clone(), result.clone()),
                     };
                     (
@@ -131,7 +132,7 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                     };
                     let mut fields = Vec::new();
                     let mut cur = s.ty.clone();
-                    while let Ty::Fun(a, r) = cur {
+                    while let Ty::Fun(a, _, r) = cur {
                         fields.push(*a);
                         cur = *r;
                     }
@@ -208,6 +209,6 @@ fn field_first_order(env: &Env, t: &Ty) -> bool {
     match t {
         Ty::Fun(..) => false,
         Ty::Con(n, xs) => env.con_first_order(n) && xs.iter().all(|x| field_first_order(env, x)),
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => true,
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => true,
     }
 }

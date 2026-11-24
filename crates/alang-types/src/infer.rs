@@ -374,7 +374,8 @@ impl<'e> Checker<'e> {
         let args: &[Expr] = if zero_args { &unit } else { args };
         for (i, a) in args.iter().enumerate() {
             let apath = if zero_args { path.clone() } else { path.arg(i) };
-            let (param, res) = self.split_fun(&fty, &apath)?;
+            // The row is not used yet: effects are not threaded through applications.
+            let (param, _row, res) = self.split_fun(&fty, &apath)?;
             let ac = self.synth(a, Some(&param), &apath)?.0;
             core = Core::App(Box::new(core), Box::new(ac));
             fty = res;
@@ -382,15 +383,17 @@ impl<'e> Checker<'e> {
         Ok((core, fty))
     }
 
-    /// `t` as a function type, turning an unbound variable into one if needed.
-    fn split_fun(&mut self, t: &Ty, path: &AstPath) -> Result<(Ty, Ty), Diagnostic> {
+    /// `t` as a function type (parameter, row, result), turning an unbound variable into one if
+    /// needed.
+    fn split_fun(&mut self, t: &Ty, path: &AstPath) -> Result<(Ty, Ty, Ty), Diagnostic> {
         match self.tvs.resolve(t) {
-            Ty::Fun(a, r) => Ok((*a, *r)),
+            Ty::Fun(a, e, r) => Ok((*a, *e, *r)),
             Ty::Var(_) => {
                 let a = self.tvs.fresh(self.level);
+                let e = self.tvs.fresh_row(self.level);
                 let r = self.tvs.fresh(self.level);
-                self.unify_at(&Ty::fun(a.clone(), r.clone()), t, path)?;
-                Ok((a, r))
+                self.unify_at(&Ty::arrow(a.clone(), e.clone(), r.clone()), t, path)?;
+                Ok((a, e, r))
             }
             other => {
                 let ts = type_text(&self.tvs.to_surface(&other, &mut Namer::new()));
@@ -430,7 +433,18 @@ impl<'e> Checker<'e> {
             })
             .collect();
         let ret = self.tvs.fresh(self.level);
-        let fty = Ty::fun_n(param_tys.clone(), ret.clone());
+        // Each arrow gets its own row.
+        let rows: Vec<Ty> = params
+            .iter()
+            .map(|_| self.tvs.fresh_row(self.level))
+            .collect();
+        let fty = param_tys
+            .iter()
+            .zip(&rows)
+            .rev()
+            .fold(ret.clone(), |acc, (p, e)| {
+                Ty::arrow(p.clone(), e.clone(), acc)
+            });
         if let Some(exp) = expected {
             self.unify_at(exp, &fty, path)?;
         }
@@ -500,7 +514,8 @@ impl<'e> Checker<'e> {
             return Ok((vc, Scheme::mono(vt), vec![]));
         }
         let q = self.tvs.quantifiable(&vt, self.level);
-        let scheme = self.tvs.close_over(&vt, &q);
+        let qr = self.tvs.quantifiable_rows(&vt, self.level);
+        let scheme = self.tvs.close_over(&vt, &q, &qr);
         Ok((vc, scheme, q.into_iter().map(Ty::Var).collect()))
     }
 

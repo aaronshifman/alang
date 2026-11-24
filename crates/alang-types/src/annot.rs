@@ -134,6 +134,7 @@ pub fn annotation_scheme(env: &Env, t: &SType, path: &AstPath) -> Result<Scheme,
                 sendable: false,
             })
             .collect(),
+        rows: 0,
         ty: renumber_gens(&ty, &renumber),
     })
 }
@@ -147,11 +148,13 @@ fn first_occurrences(t: &Ty, out: &mut Vec<u32>) {
             }
         }
         Ty::Con(_, args) => args.iter().for_each(|a| first_occurrences(a, out)),
-        Ty::Fun(a, r) => {
+        Ty::Fun(a, e, r) => {
             first_occurrences(a, out);
+            first_occurrences(e, out);
             first_occurrences(r, out);
         }
-        Ty::Var(_) | Ty::Skolem(..) => {}
+        Ty::Row(_, Some(tail)) => first_occurrences(tail, out),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Row(_, None) | Ty::RowGen(_) => {}
     }
 }
 
@@ -162,7 +165,13 @@ fn renumber_gens(t: &Ty, map: &[u32]) -> Ty {
             n.clone(),
             args.iter().map(|a| renumber_gens(a, map)).collect(),
         ),
-        Ty::Fun(a, r) => Ty::fun(renumber_gens(a, map), renumber_gens(r, map)),
-        Ty::Var(_) | Ty::Skolem(..) => t.clone(),
+        Ty::Fun(a, e, r) => Ty::arrow(
+            renumber_gens(a, map),
+            renumber_gens(e, map),
+            renumber_gens(r, map),
+        ),
+        Ty::Row(l, None) => Ty::Row(*l, None),
+        Ty::Row(l, Some(tail)) => Ty::open_row(*l, renumber_gens(tail, map)),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_) => t.clone(),
     }
 }

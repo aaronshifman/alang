@@ -174,11 +174,11 @@ fn type_names(t: &Ty, out: &mut BTreeSet<String>) {
             out.insert(n.clone());
             args.iter().for_each(|a| type_names(a, out));
         }
-        Ty::Fun(a, r) => {
+        Ty::Fun(a, _, r) => {
             type_names(a, out);
             type_names(r, out);
         }
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => {}
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => {}
     }
 }
 

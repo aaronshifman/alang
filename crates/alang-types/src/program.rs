@@ -32,19 +32,22 @@ pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<
         .map_err(|d| vec![d])?;
     ck.level = 0;
     let q = ck.tvs.quantifiable(&ty, 0);
-    let scheme = ck.tvs.close_over(&ty, &q);
+    let qr = ck.tvs.quantifiable_rows(&ty, 0);
+    let scheme = ck.tvs.close_over(&ty, &q, &qr);
     let top: Vec<(Ty, SchemeVar)> = q
         .into_iter()
         .map(Ty::Var)
         .zip(scheme.vars.iter().cloned())
         .collect();
-    let fin = Finalizer::new(&ck.tvs, &ck.local_schemes, &top);
-    let ty = fin.ty(&ty);
+    let top_rows: Vec<Ty> = qr.into_iter().map(Ty::Var).collect();
+    let fin = Finalizer::new(&ck.tvs, &ck.local_schemes, &top, &top_rows);
+    let ty = fin.scheme_ty(&ty);
     let (body, tyvars) = fin.finish(core);
     Ok(CheckedDef {
         name: root.to_string(),
         scheme: Scheme {
             vars: scheme.vars,
+            rows: scheme.rows,
             ty,
         },
         tyvars,
@@ -77,6 +80,8 @@ struct Pending {
     core: Core,
     ty: Ty,
     top: Vec<Ty>,
+    /// The quantified row variables, in scheme order.
+    top_rows: Vec<Ty>,
 }
 
 /// Checks a batch of top-level forms against `env`. All or nothing: on any error, every
@@ -199,8 +204,10 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         for (((order, d), v), core) in members.iter().zip(&vars).zip(cores) {
             if all_values {
                 let q = ck.tvs.quantifiable(v, 0);
-                let scheme = ck.tvs.close_over(v, &q);
+                let qr = ck.tvs.quantifiable_rows(v, 0);
+                let scheme = ck.tvs.close_over(v, &q, &qr);
                 let top: Vec<Ty> = q.into_iter().map(Ty::Var).collect();
+                let top_rows: Vec<Ty> = qr.into_iter().map(Ty::Var).collect();
                 ck.record_owners(Owner::Global(d.name.clone()), &top);
                 ck.batch.insert(d.name.clone(), scheme);
                 pending.push(Pending {
@@ -209,6 +216,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
                     core,
                     ty: v.clone(),
                     top,
+                    top_rows,
                 });
             } else {
                 let mut fv = Vec::new();
@@ -230,6 +238,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
                     core,
                     ty: t,
                     top: vec![],
+                    top_rows: vec![],
                 });
             }
         }
@@ -263,6 +272,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
                 core,
                 ty,
                 top: skolems,
+                top_rows: vec![],
             }),
             Err(e) => {
                 errs.push(e);
@@ -362,10 +372,11 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
     for p in pending {
         let vars = ck.batch[&p.name].vars.clone();
         let top: Vec<(Ty, SchemeVar)> = p.top.iter().cloned().zip(vars.iter().cloned()).collect();
-        let fin = Finalizer::new(&ck.tvs, &ck.local_schemes, &top);
+        let fin = Finalizer::new(&ck.tvs, &ck.local_schemes, &top, &p.top_rows);
         let scheme = Scheme {
             vars,
-            ty: fin.ty(&p.ty),
+            rows: p.top_rows.len() as u32,
+            ty: fin.scheme_ty(&p.ty),
         };
         let (body, tyvars) = fin.finish(p.core);
         out_env.globals.insert(p.name.clone(), scheme.clone());
@@ -394,6 +405,7 @@ fn fail(ck: &mut Checker, failed: &mut HashSet<String>, name: &str) {
                 first_order: false,
                 sendable: false,
             }],
+            rows: 0,
             ty: Ty::Gen(0),
         },
     );

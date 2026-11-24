@@ -1,4 +1,5 @@
-//! After checking: zonk Core and map quantified variables and skolems to `Gen` indices.
+//! After checking: zonk Core and map quantified variables and skolems to `Gen` indices. Core
+//! types are erased of rows; a definition's scheme keeps them (`scheme_ty`).
 
 use std::collections::HashMap;
 
@@ -10,31 +11,51 @@ pub(crate) struct Finalizer<'a> {
     tvs: &'a Tvs,
     local_schemes: &'a [Scheme],
     map: HashMap<TvRef, u32>,
+    /// The definition's quantified row variables (or row skolems), as `RowGen` indices.
+    rows: HashMap<TvRef, u32>,
     tyvars: Vec<SchemeVar>,
 }
 
 impl<'a> Finalizer<'a> {
     /// `top`: the definition's own type parameters (unbound variables or skolems) with their
-    /// scheme variables, in scheme order. They become `Gen(0..)`.
-    pub fn new(tvs: &'a Tvs, local_schemes: &'a [Scheme], top: &[(Ty, SchemeVar)]) -> Self {
+    /// scheme variables, in scheme order. They become `Gen(0..)`. `top_rows`: its quantified row
+    /// variables (or row skolems), in scheme order. They become `RowGen(0..)` in `scheme_ty`.
+    pub fn new(
+        tvs: &'a Tvs,
+        local_schemes: &'a [Scheme],
+        top: &[(Ty, SchemeVar)],
+        top_rows: &[Ty],
+    ) -> Self {
         let mut map = HashMap::new();
         let mut tyvars = Vec::new();
         for (i, (t, v)) in top.iter().enumerate() {
             map.insert(tv_ref(t), i as u32);
             tyvars.push(v.clone());
         }
+        let rows = top_rows
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (tv_ref(t), i as u32))
+            .collect();
         Finalizer {
             tvs,
             local_schemes,
             map,
+            rows,
             tyvars,
         }
     }
 
     /// Zonks `t` and maps type parameters to `Gen`. Any other unbound variable is unconstrained, so
-    /// it becomes `Unit`.
+    /// it becomes `Unit`. Rows are erased (every arrow is pure): Core types are informational.
     pub fn ty(&self, t: &Ty) -> Ty {
-        map_ty(&self.tvs.zonk(t), &self.map)
+        map_ty(&self.tvs.zonk(t), &self.map, None)
+    }
+
+    /// `ty` for a definition's scheme: rows are kept, the quantified row variables become
+    /// `RowGen`, and any other free row variable is closed (dropped from its row).
+    pub fn scheme_ty(&self, t: &Ty) -> Ty {
+        map_ty(&self.tvs.zonk(t), &self.map, Some(&self.rows))
     }
 
     fn tys(&self, ts: Vec<Ty>) -> Vec<Ty> {
@@ -138,7 +159,8 @@ impl<'a> Finalizer<'a> {
     }
 }
 
-fn map_ty(t: &Ty, map: &HashMap<TvRef, u32>) -> Ty {
+/// `rows`: `None` erases rows; otherwise the row variables to map to `RowGen`.
+fn map_ty(t: &Ty, map: &HashMap<TvRef, u32>, rows: Option<&HashMap<TvRef, u32>>) -> Ty {
     match t {
         Ty::Var(v) => match map.get(&TvRef::Var(*v)) {
             Some(i) => Ty::Gen(*i),
@@ -148,8 +170,27 @@ fn map_ty(t: &Ty, map: &HashMap<TvRef, u32>) -> Ty {
             Some(i) => Ty::Gen(*i),
             None => Ty::Skolem(*id, n.clone()),
         },
-        Ty::Con(n, xs) => Ty::Con(n.clone(), xs.iter().map(|x| map_ty(x, map)).collect()),
-        Ty::Fun(a, r) => Ty::fun(map_ty(a, map), map_ty(r, map)),
+        Ty::Con(n, xs) => Ty::Con(n.clone(), xs.iter().map(|x| map_ty(x, map, rows)).collect()),
+        Ty::Fun(a, e, r) => {
+            let e = match rows {
+                None => Ty::pure_row(),
+                Some(_) => map_ty(e, map, rows),
+            };
+            Ty::arrow(map_ty(a, map, rows), e, map_ty(r, map, rows))
+        }
+        Ty::Row(l, None) => Ty::Row(*l, None),
+        Ty::Row(l, Some(tail)) => {
+            let tail = match (tail.as_ref(), rows) {
+                (Ty::Var(v), Some(rows)) => rows.get(&TvRef::Var(*v)).copied(),
+                (Ty::Skolem(id, _), Some(rows)) => rows.get(&TvRef::Skolem(*id)).copied(),
+                _ => None,
+            };
+            match tail {
+                Some(j) => Ty::open_row(*l, Ty::RowGen(j)),
+                None => Ty::Row(*l, None),
+            }
+        }
         Ty::Gen(i) => Ty::Gen(*i),
+        Ty::RowGen(j) => Ty::RowGen(*j),
     }
 }

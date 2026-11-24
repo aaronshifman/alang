@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use crate::effects::Labels;
 use crate::ty::{TvId, Tvs, Ty};
 
 /// What unification needs to know about type constructors.
@@ -39,6 +40,8 @@ pub enum UnifyError {
     NeedsAnnotation,
     /// A skolem (an existential type) would escape the match arm that introduced it.
     Escape(Ty),
+    /// The innermost pair of effect rows that could not be made equal (zonked).
+    EffectMismatch(Ty, Ty),
 }
 
 impl Tvs {
@@ -47,8 +50,11 @@ impl Tvs {
     pub fn unify(&mut self, info: &dyn ConInfo, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
         let a = self.head(a);
         let b = self.head(b);
+        if self.is_row(&a) || self.is_row(&b) {
+            return self.unify_rows(&a, &b);
+        }
         match (&*a, &*b) {
-            (Ty::Gen(_), _) | (_, Ty::Gen(_)) => {
+            (Ty::Gen(_) | Ty::RowGen(_), _) | (_, Ty::Gen(_) | Ty::RowGen(_)) => {
                 panic!("Gen reached unification; instantiate with subst_gen first")
             }
             (Ty::Var(x), Ty::Var(y)) if x == y => Ok(()),
@@ -78,12 +84,90 @@ impl Tvs {
                 }
                 Ok(())
             }
-            (Ty::Fun(a1, r1), Ty::Fun(a2, r2)) => {
+            (Ty::Fun(a1, e1, r1), Ty::Fun(a2, e2, r2)) => {
                 self.unify(info, a1, a2)?;
+                self.unify(info, e1, e2)?;
                 self.unify(info, r1, r2)
             }
             _ => Err(UnifyError::Mismatch(self.zonk(&a), self.zonk(&b))),
         }
+    }
+
+    /// Unifies two rows by rewriting (Leijen 2014): labels are a set, and each side may end in
+    /// a row variable. Row variables are bound without the GADT floor or escape checks: a row
+    /// holds no type, so a local type equation can't leak through one.
+    fn unify_rows(&mut self, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
+        if !(self.is_row(a) && self.is_row(b)) {
+            return Err(UnifyError::Mismatch(self.zonk(a), self.zonk(b)));
+        }
+        let (la, ta) = self.row_parts(a);
+        let (lb, tb) = self.row_parts(b);
+        let only_a = la.minus(lb);
+        let only_b = lb.minus(la);
+        let ok = match (ta, tb) {
+            (None, None) => la == lb,
+            (Some(t), None) => self.close_tail(&t, la, lb),
+            (None, Some(t)) => self.close_tail(&t, lb, la),
+            (Some(x), Some(y)) if x == y => la == lb,
+            (Some(x), Some(y)) => match (self.row_var(&x), self.row_var(&y)) {
+                (Some(vx), Some(vy)) if only_a.is_empty() && only_b.is_empty() => {
+                    if self.level(vx) >= self.level(vy) {
+                        self.bind_row(vx, y)
+                    } else {
+                        self.bind_row(vy, x)
+                    }
+                    true
+                }
+                (Some(vx), Some(vy)) => {
+                    let r = self.fresh_row(self.level(vx).min(self.level(vy)));
+                    self.bind_row(vx, Ty::open_row(only_b, r.clone()));
+                    self.bind_row(vy, Ty::open_row(only_a, r));
+                    true
+                }
+                // A rigid tail (a skolem) can take no labels: what the other side lacks must
+                // come from the variable.
+                (Some(vx), None) if only_a.is_empty() => {
+                    self.bind_row(vx, Ty::open_row(only_b, y));
+                    true
+                }
+                (None, Some(vy)) if only_b.is_empty() => {
+                    self.bind_row(vy, Ty::open_row(only_a, x));
+                    true
+                }
+                _ => false,
+            },
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(UnifyError::EffectMismatch(self.zonk(a), self.zonk(b)))
+        }
+    }
+
+    /// `[have | t] = [want]` (closed): `t` must be a row variable, and `have` a subset of `want`.
+    fn close_tail(&mut self, t: &Ty, have: Labels, want: Labels) -> bool {
+        match self.row_var(t) {
+            Some(v) if want.contains(have) => {
+                self.bind_row(v, Ty::closed_row(want.minus(have)));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn row_var(&self, t: &Ty) -> Option<TvId> {
+        match t {
+            Ty::Var(v) if self.vars[v.0 as usize].row => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// The two tails are distinct and each is fresh or rigid, so no binding can create a cycle:
+    /// no occurs check is needed.
+    fn bind_row(&mut self, v: TvId, row: Ty) {
+        let level = self.vars[v.0 as usize].level;
+        self.lower_levels(&row, level);
+        self.vars[v.0 as usize].binding = Some(Rc::new(row));
     }
 
     fn bind(&mut self, info: &dyn ConInfo, v: TvId, t: &Ty) -> Result<(), UnifyError> {
@@ -164,8 +248,8 @@ impl Tvs {
     /// captures are checked when it crosses a task boundary (spec §4.3).
     pub fn sendable_violation(&self, info: &dyn ConInfo, t: &Ty) -> Option<String> {
         match &*self.head(t) {
-            Ty::Var(_) | Ty::Skolem(..) => None,
-            Ty::Fun(a, r) => self
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => None,
+            Ty::Fun(a, _, r) => self
                 .sendable_violation(info, a)
                 .or_else(|| self.sendable_violation(info, r)),
             Ty::Con(n, xs) => {
@@ -195,7 +279,8 @@ impl Tvs {
                 }
             }
             Ty::Con(_, xs) => xs.iter().for_each(|x| self.flag_sendable(x, origin)),
-            Ty::Fun(a, r) => {
+            Ty::Row(..) | Ty::RowGen(_) => {}
+            Ty::Fun(a, _, r) => {
                 self.flag_sendable(a, origin);
                 self.flag_sendable(r, origin);
             }
@@ -225,8 +310,8 @@ impl Tvs {
         match &*self.head(t) {
             Ty::Skolem(j, _) => *j == id,
             Ty::Con(_, xs) => xs.iter().any(|x| self.skolem_occurs(id, x)),
-            Ty::Fun(a, r) => self.skolem_occurs(id, a) || self.skolem_occurs(id, r),
-            Ty::Var(_) | Ty::Gen(_) => false,
+            Ty::Fun(a, _, r) => self.skolem_occurs(id, a) || self.skolem_occurs(id, r),
+            Ty::Var(_) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => false,
         }
     }
 
@@ -237,10 +322,10 @@ impl Tvs {
                 (self.skolems[*id as usize].level > level).then(|| Ty::Skolem(*id, n.clone()))
             }
             Ty::Con(_, xs) => xs.iter().find_map(|x| self.escaping_skolem(x, level)),
-            Ty::Fun(a, r) => self
+            Ty::Fun(a, _, r) => self
                 .escaping_skolem(a, level)
                 .or_else(|| self.escaping_skolem(r, level)),
-            Ty::Var(_) | Ty::Gen(_) => None,
+            Ty::Var(_) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => None,
         }
     }
 
@@ -281,8 +366,9 @@ impl Tvs {
         match &*self.head(t) {
             Ty::Var(w) => *w == v,
             Ty::Con(_, xs) => xs.iter().any(|x| self.occurs(v, x)),
-            Ty::Fun(a, r) => self.occurs(v, a) || self.occurs(v, r),
-            Ty::Skolem(..) => false,
+            Ty::Fun(a, e, r) => self.occurs(v, a) || self.occurs(v, e) || self.occurs(v, r),
+            Ty::Row(_, Some(tail)) => self.occurs(v, tail),
+            Ty::Skolem(..) | Ty::Row(_, None) | Ty::RowGen(_) => false,
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
     }
@@ -301,11 +387,13 @@ impl Tvs {
                     self.lower_levels(x, level);
                 }
             }
-            Ty::Fun(a, r) => {
+            Ty::Fun(a, e, r) => {
                 self.lower_levels(a, level);
+                self.lower_levels(e, level);
                 self.lower_levels(r, level);
             }
-            Ty::Skolem(..) => {}
+            Ty::Row(_, Some(tail)) => self.lower_levels(tail, level),
+            Ty::Skolem(..) | Ty::Row(_, None) | Ty::RowGen(_) => {}
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
     }
@@ -315,7 +403,7 @@ impl Tvs {
     /// unbound skolem introduced by a pattern cannot, so it is a violation.
     pub fn first_order_violation(&self, info: &dyn ConInfo, t: &Ty) -> Option<Ty> {
         match &*self.head(t) {
-            Ty::Var(_) => None,
+            Ty::Var(_) | Ty::Row(..) | Ty::RowGen(_) => None,
             Ty::Skolem(id, n) => {
                 let slot = &self.skolems[*id as usize];
                 (!slot.flaggable && !slot.first_order).then(|| Ty::Skolem(*id, n.clone()))
@@ -335,7 +423,7 @@ impl Tvs {
     /// that are not first-order are violations.
     fn structural_violation(&self, info: &dyn ConInfo, t: &Ty) -> Option<Ty> {
         match &*self.head(t) {
-            Ty::Var(_) | Ty::Skolem(..) => None,
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => None,
             Ty::Fun(..) => Some(self.zonk(t)),
             Ty::Con(n, xs) => {
                 if !info.con_first_order(n) {
@@ -364,7 +452,8 @@ impl Tvs {
                 }
             }
             Ty::Con(_, xs) => xs.iter().for_each(|x| self.force_first_order(x)),
-            Ty::Fun(a, r) => {
+            Ty::Row(..) | Ty::RowGen(_) => {}
+            Ty::Fun(a, _, r) => {
                 self.force_first_order(a);
                 self.force_first_order(r);
             }
@@ -384,7 +473,8 @@ impl Tvs {
                 }
             }
             Ty::Con(_, xs) => xs.iter().for_each(|x| self.flag_first_order(x)),
-            Ty::Fun(a, r) => {
+            Ty::Row(..) | Ty::RowGen(_) => {}
+            Ty::Fun(a, _, r) => {
                 self.flag_first_order(a);
                 self.flag_first_order(r);
             }

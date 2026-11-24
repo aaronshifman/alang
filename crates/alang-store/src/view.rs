@@ -174,12 +174,12 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
             let fields = c
                 .fields
                 .iter()
-                .map(|f| to_ty(f, m.hash, &data_names))
+                .map(|f| to_ty(f, m.hash, &data_names, None))
                 .collect::<DbResult<Vec<_>>>()?;
             let result = c
                 .result
                 .iter()
-                .map(|r| to_ty(r, m.hash, &data_names))
+                .map(|r| to_ty(r, m.hash, &data_names, None))
                 .collect::<DbResult<Vec<_>>>()?;
             let scheme = Scheme {
                 vars: (0..c.vars)
@@ -189,6 +189,7 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
                         sendable: false,
                     })
                     .collect(),
+                rows: 0,
                 ty: Ty::fun_n(fields.clone(), Ty::Con(name.clone(), result.clone())),
             };
             env.ctors.insert(cname.clone(), (name.clone(), i));
@@ -246,16 +247,34 @@ pub(crate) fn def_scheme(
             sendable: *s,
         })
         .collect();
-    Ok(Scheme {
-        vars,
-        ty: to_ty(&def.scheme.ty, group, names)?,
-    })
+    // Rows are not stored yet: each arrow gets its own quantified row.
+    let mut rows = 0;
+    let ty = to_ty(&def.scheme.ty, group, names, Some(&mut rows))?;
+    Ok(Scheme { vars, rows, ty })
 }
 
-fn to_ty(t: &HTy, group: Hash, names: &HashMap<MemberRef, String>) -> DbResult<Ty> {
+/// With `rows`, each arrow gets a fresh `RowGen` (counted up in `rows`); without, arrows are pure
+/// (data constructor fields and results).
+fn to_ty(
+    t: &HTy,
+    group: Hash,
+    names: &HashMap<MemberRef, String>,
+    mut rows: Option<&mut u32>,
+) -> DbResult<Ty> {
     Ok(match t {
         HTy::Gen(i) => Ty::Gen(*i),
-        HTy::Fun(a, r) => Ty::fun(to_ty(a, group, names)?, to_ty(r, group, names)?),
+        HTy::Fun(a, r) => {
+            let a = to_ty(a, group, names, rows.as_deref_mut())?;
+            let e = match rows.as_deref_mut() {
+                Some(k) => {
+                    *k += 1;
+                    Ty::RowGen(*k - 1)
+                }
+                None => Ty::pure_row(),
+            };
+            let r = to_ty(r, group, names, rows)?;
+            Ty::arrow(a, e, r)
+        }
         HTy::Con(r, args) => {
             let name = match r {
                 TyRef::Builtin(n) => n.clone(),
@@ -277,7 +296,7 @@ fn to_ty(t: &HTy, group: Hash, names: &HashMap<MemberRef, String>) -> DbResult<T
             Ty::Con(
                 name,
                 args.iter()
-                    .map(|a| to_ty(a, group, names))
+                    .map(|a| to_ty(a, group, names, rows.as_deref_mut()))
                     .collect::<DbResult<Vec<_>>>()?,
             )
         }

@@ -56,7 +56,7 @@ fn term_type(env: &Env, tvs: &mut Tvs, name: &str, root: &str) -> Result<Ty, Vec
 fn peel(tvs: &Tvs, t: &Ty) -> (Vec<Ty>, Ty) {
     let mut args = Vec::new();
     let mut cur = tvs.zonk(t);
-    while let Ty::Fun(a, r) = cur {
+    while let Ty::Fun(a, _, r) = cur {
         args.push(*a);
         cur = *r;
     }

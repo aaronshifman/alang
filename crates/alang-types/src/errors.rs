@@ -56,6 +56,18 @@ pub(crate) fn unify_error(
             "annotate the enclosing definition, e.g. (def f : (forall (t) (-> (Expr t) t)) ...), \
              or the match itself, with (the TYPE (match ...))",
         ),
+        UnifyError::EffectMismatch(x, y) => {
+            let (e, a) = tvs.show_pair(expected, actual);
+            let mut namer = Namer::new();
+            let (xs, ys) = (tvs.row_text(&x, &mut namer), tvs.row_text(&y, &mut namer));
+            Diagnostic::new(
+                "type.effect_mismatch",
+                format!("expected effects {xs}, found {ys}"),
+            )
+            .at_path(path)
+            .expected(e)
+            .actual(a)
+        }
         UnifyError::Escape(s) => {
             let ts = type_text(&tvs.to_surface(&s, &mut Namer::new()));
             Diagnostic::new(

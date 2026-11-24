@@ -125,7 +125,7 @@ fn match_ty(p: &Ty, t: &Ty, sub: &mut [Option<Ty>]) -> bool {
         (Ty::Con(n, ps), Ty::Con(m, ts)) => {
             n == m && ps.len() == ts.len() && ps.iter().zip(ts).all(|(p, t)| match_ty(p, t, sub))
         }
-        (Ty::Fun(a, r), Ty::Fun(b, s)) => match_ty(a, b, sub) && match_ty(r, s, sub),
+        (Ty::Fun(a, _, r), Ty::Fun(b, _, s)) => match_ty(a, b, sub) && match_ty(r, s, sub),
         _ => false,
     }
 }
@@ -137,7 +137,7 @@ fn compatible(a: &Ty, b: &Ty) -> bool {
         (Ty::Con(n, xs), Ty::Con(m, ys)) => {
             n == m && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| compatible(x, y))
         }
-        (Ty::Fun(a1, r1), Ty::Fun(a2, r2)) => compatible(a1, a2) && compatible(r1, r2),
+        (Ty::Fun(a1, _, r1), Ty::Fun(a2, _, r2)) => compatible(a1, a2) && compatible(r1, r2),
         _ => false,
     }
 }

@@ -3,6 +3,8 @@
 use std::ops::Deref;
 use std::rc::Rc;
 
+use crate::effects::Labels;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TvId(pub u32);
 
@@ -15,9 +17,14 @@ pub enum Ty {
     Skolem(u32, String),
     /// The i-th quantified variable of a `Scheme`. Never appears outside a scheme body.
     Gen(u32),
+    /// The i-th quantified row variable of a `Scheme`. Only a row's tail.
+    RowGen(u32),
     Con(String, Vec<Ty>),
-    /// Functions are curried: one argument, one result.
-    Fun(Box<Ty>, Box<Ty>),
+    /// Functions are curried: one argument, the effect row of applying it, one result.
+    Fun(Box<Ty>, Box<Ty>, Box<Ty>),
+    /// An effect row. `None` is a closed row; otherwise the tail is an unbound row variable,
+    /// a row skolem or a `RowGen`, never another row (`open_row` and `zonk` flatten).
+    Row(Labels, Option<Box<Ty>>),
 }
 
 impl Ty {
@@ -29,8 +36,29 @@ impl Ty {
         Ty::Con(name.to_string(), args)
     }
 
+    /// A pure function: its row is closed and empty.
     pub fn fun(arg: Ty, res: Ty) -> Ty {
-        Ty::Fun(Box::new(arg), Box::new(res))
+        Ty::arrow(arg, Ty::pure_row(), res)
+    }
+
+    pub fn arrow(arg: Ty, row: Ty, res: Ty) -> Ty {
+        Ty::Fun(Box::new(arg), Box::new(row), Box::new(res))
+    }
+
+    pub fn pure_row() -> Ty {
+        Ty::Row(Labels::EMPTY, None)
+    }
+
+    pub fn closed_row(labels: Labels) -> Ty {
+        Ty::Row(labels, None)
+    }
+
+    /// `[labels | tail]`. A tail that is itself a row is merged in.
+    pub fn open_row(labels: Labels, tail: Ty) -> Ty {
+        match tail {
+            Ty::Row(more, t) => Ty::Row(labels.union(more), t),
+            t => Ty::Row(labels, Some(Box::new(t))),
+        }
     }
 
     /// `(-> a b c)` as `a -> (b -> c)`. With no arguments this is just `res`.
@@ -73,16 +101,23 @@ pub struct SchemeVar {
     pub sendable: bool,
 }
 
-/// A type quantified over `vars`; the body refers to them as `Gen(i)`.
+/// A type quantified over `vars` and `rows` row variables; the body refers to them as `Gen(i)`
+/// and `RowGen(j)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scheme {
     pub vars: Vec<SchemeVar>,
+    /// How many `RowGen`s the body uses.
+    pub rows: u32,
     pub ty: Ty,
 }
 
 impl Scheme {
     pub fn mono(ty: Ty) -> Scheme {
-        Scheme { vars: vec![], ty }
+        Scheme {
+            vars: vec![],
+            rows: 0,
+            ty,
+        }
     }
 }
 
@@ -96,12 +131,28 @@ pub fn letter_name(i: usize) -> String {
     }
 }
 
-/// Replaces `Gen(i)` with `args[i]`.
+/// Replaces `Gen(i)` with `args[i]`; `RowGen`s are left alone.
 pub fn subst_gen(t: &Ty, args: &[Ty]) -> Ty {
+    subst_scheme(t, args, &[])
+}
+
+/// Replaces `Gen(i)` with `args[i]` and `RowGen(j)` with `rows[j]` (when `rows` is long
+/// enough), flattening rows.
+pub fn subst_scheme(t: &Ty, args: &[Ty], rows: &[Ty]) -> Ty {
     match t {
         Ty::Gen(i) => args[*i as usize].clone(),
-        Ty::Con(n, xs) => Ty::Con(n.clone(), xs.iter().map(|x| subst_gen(x, args)).collect()),
-        Ty::Fun(a, r) => Ty::fun(subst_gen(a, args), subst_gen(r, args)),
+        Ty::RowGen(j) => rows.get(*j as usize).cloned().unwrap_or_else(|| t.clone()),
+        Ty::Con(n, xs) => Ty::Con(
+            n.clone(),
+            xs.iter().map(|x| subst_scheme(x, args, rows)).collect(),
+        ),
+        Ty::Fun(a, e, r) => Ty::arrow(
+            subst_scheme(a, args, rows),
+            subst_scheme(e, args, rows),
+            subst_scheme(r, args, rows),
+        ),
+        Ty::Row(l, None) => Ty::Row(*l, None),
+        Ty::Row(l, Some(tail)) => Ty::open_row(*l, subst_scheme(tail, args, rows)),
         Ty::Var(_) | Ty::Skolem(..) => t.clone(),
     }
 }
@@ -117,6 +168,8 @@ pub(crate) struct VarSlot {
     /// `Some(origin)` when the type must be sendable; `origin` names the binding that requires
     /// it, for messages (empty when unknown).
     pub(crate) sendable: Option<String>,
+    /// A row variable (it only ever stands for, or is bound to, an effect row).
+    pub(crate) row: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +187,8 @@ pub(crate) struct SkolemSlot {
     pub(crate) level: u32,
     /// A local type equation (from a GADT match arm) currently in force.
     pub(crate) binding: Option<Rc<Ty>>,
+    /// A rigid row variable.
+    pub(crate) row: bool,
 }
 
 /// Owns every unification variable and skolem of one checking session.
@@ -176,8 +231,67 @@ impl Tvs {
             level,
             first_order,
             sendable: None,
+            row: false,
         });
         Ty::Var(id)
+    }
+
+    /// A fresh row variable at `level`.
+    pub fn fresh_row(&mut self, level: u32) -> Ty {
+        let id = TvId(self.vars.len() as u32);
+        self.vars.push(VarSlot {
+            binding: None,
+            level,
+            first_order: false,
+            sendable: None,
+            row: true,
+        });
+        Ty::Var(id)
+    }
+
+    /// A rigid row variable from an annotation's `forall` (level 0: it can never escape).
+    pub fn fresh_row_skolem(&mut self, name: &str) -> Ty {
+        let id = self.skolems.len() as u32;
+        self.skolems.push(SkolemSlot {
+            first_order: false,
+            sendable: None,
+            flaggable: false,
+            level: 0,
+            binding: None,
+            row: true,
+        });
+        Ty::Skolem(id, name.to_string())
+    }
+
+    pub fn is_row_var(&self, v: TvId) -> bool {
+        self.vars[v.0 as usize].row
+    }
+
+    /// Whether `t` (after following bindings) is a row: a `Row`, or a row variable or skolem.
+    pub fn is_row(&self, t: &Ty) -> bool {
+        match &*self.head(t) {
+            Ty::Row(..) | Ty::RowGen(_) => true,
+            Ty::Var(v) => self.vars[v.0 as usize].row,
+            Ty::Skolem(id, _) => self.skolems[*id as usize].row,
+            _ => false,
+        }
+    }
+
+    /// A row's labels and its unbound tail (a row variable or skolem), following bindings.
+    pub fn row_parts(&self, t: &Ty) -> (Labels, Option<Ty>) {
+        let mut labels = Labels::EMPTY;
+        let mut cur = self.resolve(t);
+        loop {
+            match cur {
+                Ty::Row(l, None) => return (labels.union(l), None),
+                Ty::Row(l, Some(tail)) => {
+                    labels = labels.union(l);
+                    cur = self.resolve(&tail);
+                }
+                t @ (Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_)) => return (labels, Some(t)),
+                other => panic!("not a row: {other:?}"),
+            }
+        }
     }
 
     /// A skolem for an annotation's type variable (level 0: it can never escape). It may be
@@ -200,6 +314,7 @@ impl Tvs {
             flaggable,
             level,
             binding: None,
+            row: false,
         });
         Ty::Skolem(id, name.to_string())
     }
@@ -270,7 +385,13 @@ impl Tvs {
     pub fn zonk(&self, t: &Ty) -> Ty {
         match &*self.head(t) {
             Ty::Con(n, xs) => Ty::Con(n.clone(), xs.iter().map(|x| self.zonk(x)).collect()),
-            Ty::Fun(a, r) => Ty::fun(self.zonk(a), self.zonk(r)),
+            // An arrow's row is always a `Row` once zonked: a bare tail `e` becomes `[| e]`.
+            Ty::Fun(a, e, r) => Ty::arrow(
+                self.zonk(a),
+                Ty::open_row(Labels::EMPTY, self.zonk(e)),
+                self.zonk(r),
+            ),
+            Ty::Row(l, Some(tail)) => Ty::open_row(*l, self.zonk(tail)),
             other => other.clone(),
         }
     }
@@ -305,14 +426,33 @@ impl Tvs {
                 t
             })
             .collect();
-        (subst_gen(&s.ty, &inst), inst)
+        let rows: Vec<Ty> = (0..s.rows).map(|_| self.fresh_row(level)).collect();
+        let t = subst_scheme(&s.ty, &inst, &rows);
+        (self.open_spine(t, level), inst)
     }
 
-    /// Unbound variables of `t`, in order of first occurrence.
+    /// Gives every closed row on `t`'s result spine a fresh tail (Koka's "open"): a function
+    /// with effects L may be used where L and more are allowed. Argument positions are left
+    /// alone. Only the syntactic spine is visited: an unbound variable is not a function yet.
+    pub fn open_spine(&mut self, t: Ty, level: u32) -> Ty {
+        match t {
+            Ty::Fun(a, e, r) => {
+                let e = match *e {
+                    Ty::Row(l, None) => Ty::Row(l, Some(Box::new(self.fresh_row(level)))),
+                    e => e,
+                };
+                let r = self.open_spine(*r, level);
+                Ty::Fun(a, Box::new(e), Box::new(r))
+            }
+            t => t,
+        }
+    }
+
+    /// Unbound *type* variables of `t`, in order of first occurrence.
     pub fn free_vars(&self, t: &Ty, out: &mut Vec<TvId>) {
         match &*self.head(t) {
             Ty::Var(v) => {
-                if !out.contains(v) {
+                if !self.vars[v.0 as usize].row && !out.contains(v) {
                     out.push(*v);
                 }
             }
@@ -321,13 +461,40 @@ impl Tvs {
                     self.free_vars(x, out);
                 }
             }
-            Ty::Fun(a, r) => {
+            Ty::Fun(a, _, r) => {
                 self.free_vars(a, out);
                 self.free_vars(r, out);
             }
-            Ty::Skolem(..) => {}
+            Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => {}
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
+    }
+
+    /// Unbound row variables of `t`, in order of first occurrence.
+    pub fn free_row_vars(&self, t: &Ty, out: &mut Vec<TvId>) {
+        match &*self.head(t) {
+            Ty::Var(v) => {
+                if self.vars[v.0 as usize].row && !out.contains(v) {
+                    out.push(*v);
+                }
+            }
+            Ty::Con(_, xs) => xs.iter().for_each(|x| self.free_row_vars(x, out)),
+            Ty::Fun(a, e, r) => {
+                self.free_row_vars(a, out);
+                self.free_row_vars(e, out);
+                self.free_row_vars(r, out);
+            }
+            Ty::Row(_, Some(tail)) => self.free_row_vars(tail, out),
+            Ty::Row(_, None) | Ty::Skolem(..) | Ty::RowGen(_) => {}
+            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
+        }
+    }
+
+    /// Unbound row variables of `t` created deeper than `level`.
+    pub fn quantifiable_rows(&self, t: &Ty, level: u32) -> Vec<TvId> {
+        let mut out = Vec::new();
+        self.free_row_vars(t, &mut out);
+        out.into_iter().filter(|v| self.level(*v) > level).collect()
     }
 
     /// Unbound variables of `t` created deeper than `level`, in order of first occurrence.
@@ -337,8 +504,9 @@ impl Tvs {
         fv.into_iter().filter(|v| self.level(*v) > level).collect()
     }
 
-    /// Quantifies exactly `vars` (named a, b, ... in order, keeping their first-order flags).
-    pub fn close_over(&self, t: &Ty, vars: &[TvId]) -> Scheme {
+    /// Quantifies exactly `vars` (named a, b, ... in order, keeping their first-order flags) as
+    /// `Gen(0..)`, and the row variables `rows` as `RowGen(0..)`.
+    pub fn close_over(&self, t: &Ty, vars: &[TvId], rows: &[TvId]) -> Scheme {
         let t = self.zonk(t);
         let scheme_vars = vars
             .iter()
@@ -351,30 +519,46 @@ impl Tvs {
             .collect();
         Scheme {
             vars: scheme_vars,
-            ty: replace_vars(&t, vars),
+            rows: rows.len() as u32,
+            ty: replace_vars(&t, vars, rows),
         }
     }
 
-    /// Quantifies the unbound variables of `t` created deeper than `level`.
+    /// Quantifies the unbound type and row variables of `t` created deeper than `level`.
     pub fn generalize(&self, t: &Ty, level: u32) -> Scheme {
         let q = self.quantifiable(t, level);
-        self.close_over(t, &q)
+        let qr = self.quantifiable_rows(t, level);
+        self.close_over(t, &q, &qr)
     }
 }
 
-/// Replaces each variable in `quantified` with `Gen(its index)`. `t` must already be zonked.
-fn replace_vars(t: &Ty, quantified: &[TvId]) -> Ty {
+/// Replaces each variable in `quantified` with `Gen(its index)`, and each row variable in `rows`
+/// with `RowGen(its index)`. `t` must already be zonked.
+fn replace_vars(t: &Ty, quantified: &[TvId], rows: &[TvId]) -> Ty {
     match t {
-        Ty::Var(v) => match quantified.iter().position(|q| q == v) {
-            Some(i) => Ty::Gen(i as u32),
-            None => t.clone(),
-        },
+        Ty::Var(v) => {
+            if let Some(i) = quantified.iter().position(|q| q == v) {
+                Ty::Gen(i as u32)
+            } else if let Some(j) = rows.iter().position(|q| q == v) {
+                Ty::RowGen(j as u32)
+            } else {
+                t.clone()
+            }
+        }
         Ty::Con(n, xs) => Ty::Con(
             n.clone(),
-            xs.iter().map(|x| replace_vars(x, quantified)).collect(),
+            xs.iter()
+                .map(|x| replace_vars(x, quantified, rows))
+                .collect(),
         ),
-        Ty::Fun(a, r) => Ty::fun(replace_vars(a, quantified), replace_vars(r, quantified)),
-        Ty::Skolem(..) | Ty::Gen(_) => t.clone(),
+        Ty::Fun(a, e, r) => Ty::arrow(
+            replace_vars(a, quantified, rows),
+            replace_vars(e, quantified, rows),
+            replace_vars(r, quantified, rows),
+        ),
+        Ty::Row(l, None) => Ty::Row(*l, None),
+        Ty::Row(l, Some(tail)) => Ty::open_row(*l, replace_vars(tail, quantified, rows)),
+        Ty::Skolem(..) | Ty::Gen(_) | Ty::RowGen(_) => t.clone(),
     }
 }
 

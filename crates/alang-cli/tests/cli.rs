@@ -388,6 +388,12 @@ fn check_reports_and_sets_the_status() {
     let o = alang(&["check", "--codebase", db]);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     assert!(stdout(&o).contains("append-nil: passed"), "{}", stdout(&o));
+    // A counterexample comes with the seed that reproduces it.
+    let o = alang(&["check", "--codebase", db, "rev", "--seed", "5"]);
+    let out = stdout(&o);
+    let line = out.lines().find(|l| l.starts_with("rev/matches:")).unwrap();
+    assert!(line.starts_with("rev/matches: failed with (Cons"), "{out}");
+    assert!(line.ends_with(" (seed 5)"), "{out}");
     let o = alang(&[
         "check",
         "--codebase",

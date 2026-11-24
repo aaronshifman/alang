@@ -246,7 +246,8 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// One line per check result: `name: status`, then the counterexample or fault.
+/// One line per check result: `name: status`, then the counterexample (with the seed that
+/// found it) or fault.
 fn check_line(r: &alang_check::CheckResult) -> String {
     let mut s = format!("{}: {}", r.property, r.status.as_str());
     if r.status == alang_check::Status::Passed {
@@ -254,7 +255,7 @@ fn check_line(r: &alang_check::CheckResult) -> String {
         s.push_str(&format!(" ({} {t}, seed {})", r.trials, r.seed));
     }
     if let Some(ce) = &r.counterexample {
-        s.push_str(&format!(" with {}", ce.join(" ")));
+        s.push_str(&format!(" with {} (seed {})", ce.join(" "), r.seed));
     }
     if let Some(f) = &r.fault {
         s.push_str(&format!(" ({f})"));

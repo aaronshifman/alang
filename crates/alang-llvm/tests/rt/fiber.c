@@ -8,8 +8,22 @@ static long counter;
 
 static long deep(long n) { return n == 0 ? 0 : 1 + deep(n - 1) + (counter & 0); }
 
+/* The stack pointer inside a non-inlined call, mod 16. The ABI fixes it for every call (the same
+ * call site on the main stack gives the reference), so a fiber started misaligned shows here. */
+static __attribute__((noinline)) unsigned sp_mod16(void) {
+    uintptr_t r;
+#if defined(__x86_64__)
+    __asm__ volatile("movq %%rsp, %0" : "=r"(r));
+#else
+    __asm__ volatile("mov %0, sp" : "=r"(r));
+#endif
+    return (unsigned)(r % 16);
+}
+static unsigned sp_ref;
+
 void fiber_main(void *arg) {
     long me = (long)arg;
+    if (sp_mod16() != sp_ref) { fprintf(stderr, "misaligned fiber stack\n"); abort(); }
     double d = 1.0 + me;
     for (long i = 0; i < 500000; i++) {
         counter++;
@@ -22,6 +36,7 @@ void fiber_main(void *arg) {
 }
 
 int main(void) {
+    sp_ref = sp_mod16();
     thr_register();
     for (long i = 0; i < 2; i++) {
         st[i] = stack_get(TASK_STACK);

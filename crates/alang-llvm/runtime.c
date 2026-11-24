@@ -587,10 +587,10 @@ static void *fiber_init(Stack *s, void *arg) {
     return sp;
 }
 #else
-/* fiber_start is entered with rsp % 16 == 0, so its call leaves fiber_main aligned. */
+/* ctx_switch's `ret` pops fiber_start's address and leaves rsp % 16 == 0 (the aligned top), so
+ * fiber_start's call enters fiber_main with rsp % 16 == 8, as the SysV ABI requires. */
 static void *fiber_init(Stack *s, void *arg) {
     uint64_t *sp = (uint64_t *)((uintptr_t)(s->base + s->size) & ~(uintptr_t)15);
-    *--sp = 0;
     *--sp = (uint64_t)(uintptr_t)fiber_start;
     *--sp = 0; /* rbp */
     *--sp = 0; /* rbx */
@@ -1814,7 +1814,7 @@ static void pool_start(void) {
     for (long i = 0; i < n; i++) {
         pthread_t th;
         if (pthread_create(&th, NULL, pool_main, NULL) != 0) {
-            fputs("error[eval.thread]: cannot start the file pool\n", stderr);
+            fputs("error[internal]: cannot start the file pool\n", stderr);
             _exit(101);
         }
         pthread_detach(th);
@@ -2039,7 +2039,7 @@ static void theap_push(Timer x) { /* a binary min-heap, under tlock */
         tcap = tcap ? tcap * 2 : 16;
         theap = realloc(theap, tcap * sizeof(Timer));
         if (!theap) {
-            fputs("error[eval.oom]: out of memory\n", stderr);
+            fputs("error[eval.out_of_memory]: the runtime ran out of memory\n", stderr);
             _exit(101);
         }
     }
@@ -2105,7 +2105,7 @@ static void timer_start(void) {
     pthread_condattr_destroy(&ca);
     pthread_t th;
     if (pthread_create(&th, NULL, timer_main, NULL) != 0) {
-        fputs("error[eval.thread]: cannot start the timer thread\n", stderr);
+        fputs("error[internal]: cannot start the timer thread\n", stderr);
         _exit(101);
     }
     pthread_detach(th);
@@ -2121,7 +2121,10 @@ W rt_p_sleep(int32_t fid, W ms) {
         return UNIT;
     }
     pthread_once(&tonce, timer_start);
-    int64_t at = mono_ms() + n;
+    /* Rounded up: the truncated clock the timer thread reads must not fire a whole ms early. */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t at = (int64_t)now.tv_sec * 1000 + (now.tv_nsec + 999999) / 1000000 + n;
     atomic_fetch_add(&pending, 1);
     lock(&tlock);
     theap_push((Timer){ at, tseq++, cur_task() });

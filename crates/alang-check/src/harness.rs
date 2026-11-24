@@ -63,7 +63,19 @@ impl Harness {
         extra: &[Hash],
         config: &Config,
     ) -> Result<Harness, Vec<Diagnostic>> {
-        let mut body = reference(cb, prop)?;
+        Harness::from_body(cb, cx, reference(cb, prop)?, implementation, extra, config)
+    }
+
+    /// Lowers the property function `body` (applied to `implementation`, for a spec). `body`
+    /// must be closed apart from references to other groups.
+    pub fn from_body(
+        cb: &Codebase,
+        cx: &EvalContext,
+        mut body: HCore,
+        implementation: Option<MemberRef>,
+        extra: &[Hash],
+        config: &Config,
+    ) -> Result<Harness, Vec<Diagnostic>> {
         if let Some(m) = implementation {
             body = HCore::App(Box::new(body), Box::new(reference(cb, m)?));
         }

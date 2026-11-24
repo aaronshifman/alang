@@ -8,7 +8,8 @@ pub mod mutate;
 pub mod rng;
 mod run;
 pub mod shrink;
+pub mod vacuity;
 pub mod val;
 
-pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, cached, check};
+pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, Warning, cached, check};
 pub use val::Val;

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alang_interp::Config;
 use alang_store::{
-    CheckRecord, Codebase, EvalContext, Hash, Implementation, Kind, MemberRef, PropInfo,
+    CheckRecord, Codebase, EvalContext, Hash, Implementation, Kind, LockState, MemberRef, PropInfo,
 };
 use alang_syntax::Diagnostic;
 use alang_types::{Ty, ints, property_params, subst_gen};
@@ -15,6 +15,7 @@ use crate::generate::{Gen, data_names};
 use crate::harness::{Harness, Trial};
 use crate::rng::Rng;
 use crate::shrink::shrink;
+use crate::vacuity::{precondition, unused_subject};
 use crate::val::{Val, args_from_json, args_json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,13 @@ impl Status {
     }
 }
 
+/// A non-failing finding about a property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    pub code: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckResult {
     /// `target/prop` or the law's name.
@@ -102,6 +110,11 @@ pub struct CheckResult {
     pub seed: u64,
     /// Generated inputs tried (0 when a remembered counterexample failed first).
     pub trials: u32,
+    /// For a conditional property: the generated trials whose precondition was false.
+    pub discarded: Option<u32>,
+    pub warnings: Vec<Warning>,
+    /// The property is locked and has moved since a human approved it.
+    pub drifted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +147,9 @@ fn result(
         fault,
         seed,
         trials,
+        discarded: None,
+        warnings: Vec::new(),
+        drifted: false,
     }
 }
 
@@ -148,6 +164,9 @@ fn from_record(p: &PropInfo, r: &CheckRecord) -> CheckResult {
         fault: r.fault.clone(),
         seed: r.seed,
         trials: r.trials,
+        discarded: r.discarded,
+        warnings: Vec::new(),
+        drifted: false,
     }
 }
 
@@ -163,8 +182,39 @@ fn to_record(p: &PropInfo, implementation: Option<MemberRef>, r: &CheckResult) -
             .as_ref()
             .map(|c| serde_json::to_string(c).unwrap_or_default()),
         fault: r.fault.clone(),
-        discarded: None,
+        discarded: r.discarded,
     }
+}
+
+/// Adds the warnings and lock drift that hold for `p` whatever the run did.
+fn annotate(cb: &Codebase, p: &PropInfo, mut r: CheckResult) -> Result<CheckResult, Diagnostic> {
+    if let Some(t) = &p.target
+        && unused_subject(&cb.view(&p.name)?.source, t)
+    {
+        r.warnings.push(Warning {
+            code: "check.vacuous".into(),
+            message: format!(
+                "`{}` never uses `{t}`, so no implementation of `{t}` can fail it",
+                p.name
+            ),
+        });
+    }
+    if let Some(d) = r.discarded
+        && r.trials > 0
+    {
+        let held = r.trials.saturating_sub(d);
+        if held * 20 < r.trials {
+            r.warnings.push(Warning {
+                code: "check.vacuous".into(),
+                message: format!(
+                    "`{}`'s precondition held in {held} of {} trials, so its body was hardly tested",
+                    p.name, r.trials
+                ),
+            });
+        }
+    }
+    r.drifted = cb.lock_state(p.kind, &p.name)? == Some(LockState::Drifted);
+    Ok(r)
 }
 
 /// FNV-1a over the members' hashes and indices.
@@ -336,14 +386,18 @@ pub fn check(
     let mut out = Vec::new();
     for (p, imp) in with_implementations(cb, &selected)? {
         let Some(imp) = imp else {
-            out.push(result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0));
+            out.push(annotate(
+                cb,
+                p,
+                result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0),
+            )?);
             continue;
         };
         let implementation = match runnable(p, &imp) {
             Ok(m) => m,
             Err(r) => {
                 if reports_known(scope, p) {
-                    out.push(r);
+                    out.push(annotate(cb, p, r)?);
                 }
                 continue;
             }
@@ -366,7 +420,7 @@ pub fn check(
             if reports_known(scope, p)
                 && let Some(r) = &cached
             {
-                out.push(from_record(p, r));
+                out.push(annotate(cb, p, from_record(p, r))?);
             }
             continue;
         }
@@ -378,7 +432,7 @@ pub fn check(
         if recordable(&r) {
             cb.record_check(&to_record(p, implementation, &r))?;
         }
-        out.push(r);
+        out.push(annotate(cb, p, r)?);
     }
     Ok(out)
 }
@@ -390,20 +444,25 @@ pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic>
     let selected = select(cb, &Scope::Named(name.to_string()))?;
     for (p, imp) in with_implementations(cb, &selected)? {
         let Some(imp) = imp else {
-            out.push(result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0));
+            out.push(annotate(
+                cb,
+                p,
+                result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0),
+            )?);
             continue;
         };
         let implementation = match runnable(p, &imp) {
             Ok(m) => m,
             Err(r) => {
-                out.push(r);
+                out.push(annotate(cb, p, r)?);
                 continue;
             }
         };
-        out.push(match cached_run(cb, p, implementation)? {
+        let r = match cached_run(cb, p, implementation)? {
             Some(r) => from_record(p, &r),
             None => result(p, Status::Unchecked, None, 0, 0),
-        });
+        };
+        out.push(annotate(cb, p, r)?);
     }
     Ok(out)
 }
@@ -502,6 +561,14 @@ fn run_prop(
             return Ok(result(p, Status::Failed, fault, seed, 0));
         }
     };
+    // For a conditional property, a second harness computing only its precondition, to count
+    // the passing trials that held only because the precondition was false.
+    let pre = cb
+        .term_group(&p.member.hash)?
+        .get(p.member.idx as usize)
+        .and_then(precondition)
+        .and_then(|d| Harness::from_body(cb, cx, d.body, implementation, &extra, &lower_cfg).ok());
+    let mut discarded = 0u32;
     let unchecked = || result(p, Status::Unchecked, None, seed, 0);
     // A trial cut short by the call's own deadline says nothing about the property.
     let out_of_time = |t: &Trial| {
@@ -560,6 +627,12 @@ fn run_prop(
             if out_of_time(&t) {
                 return Ok(unchecked());
             }
+            if t == Trial::Pass
+                && let Some(pre) = &pre
+                && pre.run(&args, deadline) == Trial::Fail(None)
+            {
+                discarded += 1;
+            }
             if t != Trial::Pass {
                 failure = Some((args, t));
                 break;
@@ -567,7 +640,9 @@ fn run_prop(
         }
     }
     let Some((args, first)) = failure else {
-        return Ok(result(p, Status::Passed, None, seed, trials));
+        let mut r = result(p, Status::Passed, None, seed, trials);
+        r.discarded = pre.as_ref().map(|_| discarded);
+        return Ok(r);
     };
     // Each try of a budget failure costs a whole budget, so it is reported as found. Otherwise
     // a candidate is accepted only if it fails the same way: `false` for `false`, or the same
@@ -611,5 +686,8 @@ fn run_prop(
         fault,
         seed,
         trials: ran,
+        discarded: pre.as_ref().map(|_| discarded),
+        warnings: Vec::new(),
+        drifted: false,
     })
 }

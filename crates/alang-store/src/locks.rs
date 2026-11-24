@@ -280,7 +280,7 @@ impl Codebase {
     }
 
     /// Restores an exported lock with its approved `source`. Its row must exist; the lock is
-    /// drifted if the row now points elsewhere than `at`.
+    /// drifted if the row now points elsewhere than `at`. Refused under a mount (plan D10).
     pub fn restore_lock(
         &mut self,
         kind: Kind,
@@ -289,6 +289,7 @@ impl Codebase {
         locked_at: &str,
         source: &str,
     ) -> Result<(), Diagnostic> {
+        refuse_read_only(&self.conn, name)?;
         if !kind.is_prop() || get_name(&self.conn, kind, name)?.is_none() {
             return Err(Diagnostic::new(
                 "import.unknown_lock",

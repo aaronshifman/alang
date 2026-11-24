@@ -18,7 +18,7 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
-use crate::libs::{refuse_mount_overlap, refuse_read_only};
+use crate::libs::{all_libs, refuse_mount_overlap, refuse_read_only, refuse_read_only_in};
 use crate::locks::{
     lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename, rename_lock,
     set_lock_source,
@@ -1055,8 +1055,9 @@ impl Codebase {
     pub fn define_batches(&mut self, sources: &[&str]) -> Res<Defined> {
         let forms = resolve_sources(&self.conn, sources)?;
         // Not in `define_forms`: install defines under a mount it hasn't recorded yet.
+        let libs = all_libs(&self.conn).map_err(one)?;
         for f in &forms {
-            refuse_read_only(&self.conn, f.name()).map_err(one)?;
+            refuse_read_only_in(&libs, f.name()).map_err(one)?;
         }
         self.define_forms(forms)
     }

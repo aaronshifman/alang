@@ -637,3 +637,87 @@ fn only_a_top_level_mount_can_be_unmounted() {
     assert!(c.libs().unwrap().is_empty());
     c.update("lib.a.lib.b.base", "(def base 1)").unwrap();
 }
+
+/// A library `sp` with a spec on `f`; `dev` still holds it, with `sp.f` locked.
+fn spec_lib() -> (Codebase, Bundle) {
+    let mut dev = cb();
+    dev.define(
+        "(namespace sp)\n(def f (fn (n) (+ n n)))\n\
+         (spec f : (-> Int Int) (prop even (fn (n) (eq (% (f n) 2) 0))))",
+    )
+    .unwrap();
+    let b = dev.pack("sp", None, Some("1")).unwrap();
+    dev.lock("sp.f").unwrap();
+    (dev, b)
+}
+
+#[test]
+fn library_spec_rows_cannot_be_locked_or_restored_locked() {
+    let (mut dev, b) = spec_lib();
+    let at = dev.lock("sp.f/even").unwrap()[0].at;
+    let mut c = installed(&b, None);
+    assert_eq!(c.lock("lib.sp.f").unwrap_err().code, "lib.read_only");
+    assert_eq!(c.lock("lib.sp.f/even").unwrap_err().code, "lib.read_only");
+    assert_eq!(c.unlock("lib.sp.f").unwrap_err().code, "lib.read_only");
+    let d = c
+        .restore_lock(Kind::Spec, "lib.sp.f/even", at, "2026-01-01T00:00:00Z", "x")
+        .unwrap_err();
+    assert_eq!(d.code, "lib.read_only", "{d:?}");
+    assert!(c.locks().unwrap().is_empty());
+}
+
+#[test]
+fn refusals_leave_every_name_and_hash_as_it_was() {
+    let b = mylib().pack("mylib", None, Some("1")).unwrap();
+    let mut c = installed(&b, None);
+    let before = c.ls("").unwrap();
+    // One fine form and one under the mount: the whole batch is refused.
+    assert_eq!(
+        code(c.define_batches(&["(def fine 1)", "(namespace lib.mylib)\n(def extra 1)"])),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.define("(def fine 1)\n(def lib.mylib.extra 2)")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.update("lib.mylib.twice", "(def twice (fn (n) n))")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.rename(Kind::Data, "lib.mylib.Box", "Box")),
+        "lib.read_only"
+    );
+    assert_eq!(code(c.rename_namespace("lib.mylib", "m")), "lib.read_only");
+    assert_eq!(c.ls("").unwrap(), before);
+    assert!(c.ls("fine").unwrap().is_empty());
+}
+
+#[test]
+fn names_under_a_nested_mount_are_read_only() {
+    let mut c = installed(&a_on_b(), None);
+    assert_eq!(
+        code(c.update("lib.a.lib.b.base", "(def base 1)")),
+        "lib.read_only"
+    );
+    assert_eq!(
+        code(c.define("(namespace lib.a.lib.b)\n(def more 1)")),
+        "lib.read_only"
+    );
+}
+
+#[test]
+fn a_name_equal_to_a_mount_is_not_under_it() {
+    // A mount covers the names *under* it (`lib.mylib.x`), not a name spelled like the mount
+    // itself: `lib.mylib` is an ordinary root-level name, so install accepts the mount and the
+    // name stays editable, before and after.
+    let b = mylib().pack("mylib", None, Some("1")).unwrap();
+    let mut c = cb();
+    c.define("(def lib.mylib 1)").unwrap();
+    c.install(&b, None, "t").unwrap();
+    c.update("lib.mylib", "(def lib.mylib 2)").unwrap();
+    let mut d = installed(&b, None);
+    d.define("(def lib.mylib 1)").unwrap();
+    d.update("lib.mylib", "(def lib.mylib 2)").unwrap();
+    d.note_add("lib.mylib", "not in the library").unwrap();
+}

@@ -257,12 +257,12 @@ pub(crate) fn delete_libs(conn: &Connection, mount: &str) -> DbResult<()> {
     Ok(())
 }
 
-/// The mount `name` lies under, if any. A spec row `target/prop` lies where its target does.
-pub(crate) fn mount_of(conn: &Connection, name: &str) -> DbResult<Option<String>> {
-    Ok(all_libs(conn)?
-        .into_iter()
-        .map(|l| l.mount)
-        .find(|m| under(m, name)))
+/// The mount in `libs` that `name` lies under, if any. A spec row `target/prop` lies where its
+/// target does. A name equal to a mount (`lib.mylib` itself) is not under it.
+fn mount_in<'l>(libs: &'l [Lib], name: &str) -> Option<&'l str> {
+    libs.iter()
+        .map(|l| l.mount.as_str())
+        .find(|m| under(m, name))
 }
 
 /// `lib.read_only` when `name` lies under a mount (plan D10).
@@ -272,7 +272,12 @@ pub(crate) fn mount_of(conn: &Connection, name: &str) -> DbResult<Option<String>
 /// checking (`check --adequacy`) on library code fails with `lib.read_only`, because it mutates
 /// through `update`.
 pub(crate) fn refuse_read_only(conn: &Connection, name: &str) -> DbResult<()> {
-    match mount_of(conn, name)? {
+    refuse_read_only_in(&all_libs(conn)?, name)
+}
+
+/// `refuse_read_only` against an already loaded list of mounts, for callers checking many names.
+pub(crate) fn refuse_read_only_in(libs: &[Lib], name: &str) -> DbResult<()> {
+    match mount_in(libs, name) {
         None => Ok(()),
         Some(m) => Err(Diagnostic::new(
             "lib.read_only",

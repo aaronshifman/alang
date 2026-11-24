@@ -320,6 +320,10 @@ impl Codebase {
     /// ignored and recomputed). The next id becomes one past the highest. For import, into a
     /// name with no notes yet. Ids within a set must be unique and must not clash with notes
     /// already on the name; a clash is an `internal` error and nothing is restored.
+    ///
+    /// There is no read-only check (plan D10): install calls this for a library's notes before
+    /// its mount row exists. Callers outside install must not target mounted names; import
+    /// restores only the tree's own names.
     pub fn restore_notes(&mut self, set: &NoteSet) -> Result<(), Diagnostic> {
         if set.kind.is_prop() {
             return Err(Diagnostic::new(

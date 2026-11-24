@@ -318,3 +318,28 @@ fn every_yield_point_checks_the_lock_rule() {
         );
     }
 }
+
+#[test]
+fn sleeping_tasks_overlap() {
+    if !have_clang() {
+        return;
+    }
+    let src = "(def spawn-n (fn (s n f) (if (<= n 0) unit (let ((t (spawn s f))) (spawn-n s (- n 1) f)))))\n\
+        (def main (fn () (let ((c (chan 100)) \
+          (u (scope (fn (s) (spawn-n s 8 (fn () (let ((v (sleep 500))) (send c 1))))))) \
+          (v (close c))) (println (show (total c 0))))))";
+    let src = format!("{PIPES}{src}");
+    agrees(&src);
+    let b = build_main(&codebase(&src));
+    for threads in [1, 8] {
+        let t = std::time::Instant::now();
+        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+        assert_eq!(r.stdout, "8\n");
+        // serial would be 4000 ms
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(2500),
+            "{threads}: {:?}",
+            t.elapsed()
+        );
+    }
+}

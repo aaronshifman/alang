@@ -749,6 +749,7 @@ static pthread_cond_t sched_cv = PTHREAD_COND_INITIALIZER;
 static WaitQ injected;              /* under sched_mx */
 static _Atomic int injected_n;
 static _Atomic int nidle;
+static _Atomic int64_t pending;    /* armed timers and pool requests in flight (A11) */
 static _Atomic int64_t tasks_alive; /* tasks not yet retired, the root included */
 static _Atomic uint64_t next_id = 1;  /* spawned tasks' ids; the root is 0 */
 /* The main thread waits on these for tasks_alive to reach 0. */
@@ -1756,16 +1757,137 @@ W rt_p_cwd(int32_t fid, W u) {
     free(d);
     return s;
 }
+/* ---- the timer thread (A3) ---------------------------------------------------------------- */
+typedef struct { int64_t at; uint64_t seq; Task *t; } Timer;
+static Lock tlock; /* the heap */
+static Timer *theap;
+static size_t tn, tcap;
+static uint64_t tseq;
+static pthread_mutex_t tmx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tcv; /* CLOCK_MONOTONIC where supported */
+static int tkick;
+static pthread_once_t tonce = PTHREAD_ONCE_INIT;
+
+static int64_t mono_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static struct timespec abs_deadline(int64_t at) {
+    struct timespec ts;
+#ifdef __APPLE__
+    /* no pthread_condattr_setclock here: express the monotonic deadline on the realtime clock */
+    int64_t d = at - mono_ms();
+    if (d < 0) d = 0;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t ns = (int64_t)ts.tv_nsec + (d % 1000) * 1000000;
+    ts.tv_sec += (time_t)(d / 1000 + ns / 1000000000);
+    ts.tv_nsec = (long)(ns % 1000000000);
+#else
+    ts.tv_sec = (time_t)(at / 1000);
+    ts.tv_nsec = (long)(at % 1000) * 1000000L;
+#endif
+    return ts;
+}
+static int timer_less(Timer a, Timer b) { return a.at < b.at || (a.at == b.at && a.seq < b.seq); }
+static void theap_push(Timer x) { /* a binary min-heap, under tlock */
+    if (tn == tcap) {
+        tcap = tcap ? tcap * 2 : 16;
+        theap = realloc(theap, tcap * sizeof(Timer));
+        if (!theap) {
+            fputs("error[eval.oom]: out of memory\n", stderr);
+            _exit(101);
+        }
+    }
+    size_t i = tn++;
+    while (i > 0) {
+        size_t p = (i - 1) / 2;
+        if (!timer_less(x, theap[p])) break;
+        theap[i] = theap[p];
+        i = p;
+    }
+    theap[i] = x;
+}
+static Timer theap_pop(void) {
+    Timer top = theap[0], x = theap[--tn];
+    size_t i = 0;
+    for (;;) {
+        size_t c = 2 * i + 1;
+        if (c >= tn) break;
+        if (c + 1 < tn && timer_less(theap[c + 1], theap[c])) c++;
+        if (!timer_less(theap[c], x)) break;
+        theap[i] = theap[c];
+        i = c;
+    }
+    if (tn > 0) theap[i] = x;
+    return top;
+}
+static void *timer_main(void *arg) {
+    (void)arg;
+    thr_register();
+    for (;;) {
+        lock(&tlock);
+        int64_t now = mono_ms(), next = -1;
+        while (tn > 0 && theap[0].at <= now) {
+            Timer x = theap_pop();
+            unlock(&tlock);
+            inject(x.t);
+            atomic_fetch_sub(&pending, 1); /* after the wake is visible (A11) */
+            lock(&tlock);
+        }
+        if (tn > 0) next = theap[0].at;
+        unlock(&tlock);
+        pthread_mutex_lock(&tmx);
+        if (!tkick) {
+            if (next < 0) {
+                pthread_cond_wait(&tcv, &tmx);
+            } else {
+                struct timespec ts = abs_deadline(next);
+                pthread_cond_timedwait(&tcv, &tmx, &ts);
+            }
+        }
+        tkick = 0;
+        pthread_mutex_unlock(&tmx);
+    }
+    return NULL;
+}
+static void timer_start(void) {
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+#ifndef __APPLE__
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+#endif
+    pthread_cond_init(&tcv, &ca);
+    pthread_condattr_destroy(&ca);
+    pthread_t th;
+    if (pthread_create(&th, NULL, timer_main, NULL) != 0) {
+        fputs("error[eval.thread]: cannot start the timer thread\n", stderr);
+        _exit(101);
+    }
+    pthread_detach(th);
+}
 W rt_p_sleep(int32_t fid, W ms) {
     yield_point(fid);
     int64_t n = want_int(fid, ms);
     pthread_mutex_lock(&out_mx);
     out_flush();
     pthread_mutex_unlock(&out_mx);
-    if (n > 0) {
-        struct timespec ts = { (time_t)(n / 1000), (long)(n % 1000) * 1000000L };
-        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    if (n <= 0) {
+        yield_now();
+        return UNIT;
     }
+    pthread_once(&tonce, timer_start);
+    int64_t at = mono_ms() + n;
+    atomic_fetch_add(&pending, 1);
+    lock(&tlock);
+    theap_push((Timer){ at, tseq++, cur_task() });
+    pthread_mutex_lock(&tmx);
+    tkick = 1;
+    pthread_cond_signal(&tcv);
+    pthread_mutex_unlock(&tmx);
+    /* A timer wakes its task exactly once and nothing else wakes a sleeper in C3, so there is no
+     * re-check loop. C4's cancellation must add one. */
+    park(&tlock, "sleep", fid);
     return UNIT;
 }
 W rt_p_now_ms(int32_t fid, W u) {

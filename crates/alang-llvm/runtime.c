@@ -613,7 +613,9 @@ W rt_p_exit(int32_t fid, W n) {
 
 /* ---- fibers ---------------------------------------------------------------------------- */
 /* A fiber's context is its saved stack pointer; ctx_switch saves the callee-saved registers on
- * the current stack, stores sp in *save, switches to `to` and restores the registers saved there. */
+ * the current stack, stores sp in *save, switches to `to` and restores the registers saved there.
+ * fiber_start, a fiber's outermost frame, says in its CFI that its return address is undefined:
+ * the end of the stack, for the unwinder. */
 void ctx_switch(void **save, void *to);
 void fiber_start(void);
 void fiber_main(void *arg);
@@ -639,14 +641,18 @@ __asm__(".text\n.p2align 2\n.globl " ASM_SYM(ctx_switch) "\n" ASM_SYM(ctx_switch
         "  ldp d8, d9, [sp, #96]\n  ldp d10, d11, [sp, #112]\n  ldp d12, d13, [sp, #128]\n  ldp d14, d15, [sp, #144]\n"
         "  add sp, sp, #160\n  ret\n"
         ".globl " ASM_SYM(fiber_start) "\n" ASM_SYM(fiber_start) ":\n"
-        "  mov x0, x19\n  bl " ASM_SYM(fiber_main) "\n  brk #1\n");
+        "  .cfi_startproc\n  .cfi_undefined x30\n"
+        "  mov x0, x19\n  bl " ASM_SYM(fiber_main) "\n  brk #1\n"
+        "  .cfi_endproc\n");
 #elif defined(__x86_64__)
 __asm__(".text\n.globl " ASM_SYM(ctx_switch) "\n" ASM_SYM(ctx_switch) ":\n"
         "  pushq %rbp\n  pushq %rbx\n  pushq %r12\n  pushq %r13\n  pushq %r14\n  pushq %r15\n"
         "  movq %rsp, (%rdi)\n  movq %rsi, %rsp\n"
         "  popq %r15\n  popq %r14\n  popq %r13\n  popq %r12\n  popq %rbx\n  popq %rbp\n  ret\n"
         ".globl " ASM_SYM(fiber_start) "\n" ASM_SYM(fiber_start) ":\n"
-        "  movq %r12, %rdi\n  call " ASM_SYM(fiber_main) "\n  ud2\n");
+        "  .cfi_startproc\n  .cfi_undefined rip\n"
+        "  movq %r12, %rdi\n  call " ASM_SYM(fiber_main) "\n  ud2\n"
+        "  .cfi_endproc\n");
 #else
 #error "alang native fibers support aarch64 and x86_64"
 #endif
@@ -827,7 +833,7 @@ struct Task {
     int unw;               /* UNW_NONE, or what it is unwinding with */
     Fault *fault;          /* UNW_FAULT's payload (owned) */
     W result;              /* a spawned task's value, owned until published */
-    uintptr_t catch_fp;    /* fiber_main's frame: the stop function's catch point */
+    uintptr_t catch_fp;    /* run_task's frame: the stop function's catch point */
     struct _Unwind_Exception exc;
 };
 enum { UNW_NONE, UNW_CANCEL, UNW_FAULT };
@@ -1108,11 +1114,15 @@ static void task_finish(Task *t);
 /* A task-local fault or a cancellation unwinds the task's fiber with _Unwind_ForcedUnwind: every
  * frame's cleanup runs (alang landing pads, C cleanup attributes), and at fiber_main's frame, the
  * only catch point, the task ends. */
-static void (*on_caught)(Task *); /* tests/rt/unwind.c only: replaces fiber_end */
+/* tests/rt/unwind.c only: inspects the catch, then replaces fiber_end */
+static void (*on_caught)(Task *, _Unwind_Action, struct _Unwind_Context *);
 __attribute__((noreturn)) static void fiber_end(Task *t);
-/* Stops at fiber_main's frame, recognized by its CFA (deeper frames have smaller ones). The
+/* Stops at the first frame above run_task's frame pointer (catch_fp). _Unwind_GetCFA is the
+ * frame's true CFA under libgcc, which stops at run_task's own frame (it has no cleanups), and the
+ * frame's SP under libunwind (Apple, LLVM), which stops at fiber_main's: its SP is run_task's CFA.
+ * Either way the catch is at a real frame with unwind info, before fiber_start ends the stack. The
  * unwinder's own frames stay on the fiber stack, which is retired with it. Reaching the end of the
- * stack without passing fiber_main cannot happen; if it did, it is treated as caught. */
+ * stack without a match cannot happen; if it did, it is treated as caught. */
 static _Unwind_Reason_Code unwind_stop(int version, _Unwind_Action actions, _Unwind_Exception_Class cls,
                                        struct _Unwind_Exception *e, struct _Unwind_Context *ctx, void *param) {
     (void)version;
@@ -1120,7 +1130,7 @@ static _Unwind_Reason_Code unwind_stop(int version, _Unwind_Action actions, _Unw
     (void)e;
     Task *t = param;
     if ((actions & _UA_END_OF_STACK) || (uintptr_t)_Unwind_GetCFA(ctx) > t->catch_fp) {
-        if (on_caught) on_caught(t);
+        if (on_caught) on_caught(t, actions, ctx);
         fiber_end(t);
     }
     return _URC_NO_REASON;
@@ -1147,8 +1157,9 @@ static int cancel_pending(Task *t) { return atomic_load(&t->cancel) && t->unw ==
  * by hand defines its own fiber_main (a weak symbol cannot be overridden inside one translation
  * unit) and says so before including this file. */
 #ifndef ALANG_OWN_FIBER_MAIN
-void fiber_main(void *arg) {
-    Task *t = arg;
+/* Runs the task's body. Its frame pointer is the stop function's catch point, so an unwind is
+ * caught at this frame or at fiber_main's, never at the trampoline; it holds no cleanups. */
+static __attribute__((noinline)) void run_task(Task *t) {
     t->catch_fp = (uintptr_t)__builtin_frame_address(0);
     if (t == &root_task) {
         W r = alang_entry();
@@ -1156,6 +1167,10 @@ void fiber_main(void *arg) {
     } else {
         run_spawned(t);
     }
+}
+void fiber_main(void *arg) {
+    Task *t = arg;
+    run_task(t);
     fiber_end(t);
 }
 #endif

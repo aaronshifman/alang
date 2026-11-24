@@ -1,6 +1,27 @@
 //! Codebases as text trees, for git: one canonical source file per name (`alang export` /
 //! `alang import`).
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use alang_store::{Kind, Source};
+use alang_syntax::Diagnostic;
+
+/// The marker file that identifies an export directory, and its contents (format version 1).
+pub const MARKER: &str = ".alang-export";
+pub const MARKER_TEXT: &str = "alang-export 1\n";
+
+fn kind_dir(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Data => "types",
+        Kind::Term => "terms",
+    }
+}
+
+fn io(code: &str, what: &str, p: &Path, e: std::io::Error) -> Diagnostic {
+    Diagnostic::new(code, format!("cannot {what} `{}`: {e}", p.display()))
+}
+
 /// The file extension of an exported source file.
 const EXT: &str = ".al";
 
@@ -69,6 +90,109 @@ pub fn rel_to_name(parts: &[&str]) -> Result<String, String> {
     Ok(name)
 }
 
+/// Rejects names whose paths would collide on a case-insensitive filesystem.
+fn check_collisions(sources: &[Source]) -> Result<(), Vec<Diagnostic>> {
+    let mut seen: HashMap<(Kind, String), &str> = HashMap::new();
+    let mut errs = Vec::new();
+    for s in sources {
+        let key = (s.kind, name_to_rel(&s.name).join("/").to_ascii_lowercase());
+        if let Some(other) = seen.insert(key, &s.name) {
+            errs.push(
+                Diagnostic::new(
+                    "export.path_collision",
+                    format!(
+                        "`{other}` and `{}` differ only by case, so their files would collide",
+                        s.name
+                    ),
+                )
+                .hint("rename one of them"),
+            );
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// `dir` must be missing, empty, or a previous export with nothing else in it.
+fn check_target(dir: &Path) -> Result<(), Diagnostic> {
+    let not_export = |why: &str| {
+        Diagnostic::new(
+            "export.not_export_dir",
+            format!("`{}` {why}, so export will not replace it", dir.display()),
+        )
+        .hint("export into a missing or empty directory, such as `src/` inside the repository")
+    };
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(not_export("is not a directory"));
+    }
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(|e| io("export.io", "read", dir, e))? {
+        let e = e.map_err(|e| io("export.io", "read", dir, e))?;
+        names.push(e.file_name().to_string_lossy().into_owned());
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    if !names.iter().any(|n| n == MARKER) {
+        return Err(not_export(&format!("is not empty and has no `{MARKER}`")));
+    }
+    if let Some(n) = names
+        .iter()
+        .find(|n| ![MARKER, "types", "terms", ".DS_Store"].contains(&n.as_str()))
+    {
+        return Err(not_export(&format!("also holds `{n}`")));
+    }
+    Ok(())
+}
+
+fn write_into(sources: &[Source], tmp: &Path) -> Result<(), Diagnostic> {
+    let write = |p: &Path, text: &str| -> Result<(), Diagnostic> {
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io("export.io", "create", parent, e))?;
+        }
+        std::fs::write(p, text).map_err(|e| io("export.io", "write", p, e))
+    };
+    write(&tmp.join(MARKER), MARKER_TEXT)?;
+    for s in sources {
+        let mut p = tmp.join(kind_dir(s.kind));
+        p.extend(name_to_rel(&s.name));
+        write(&p, &format!("{}\n", s.source))?;
+    }
+    Ok(())
+}
+
+/// Writes `sources` as a tree under `dir`, replacing a previous export there.
+pub fn write_tree(sources: &[Source], dir: &Path) -> Result<(), Vec<Diagnostic>> {
+    check_collisions(sources)?;
+    check_target(dir).map_err(|d| vec![d])?;
+    let dir = std::path::absolute(dir).map_err(|e| vec![io("export.io", "resolve", dir, e)])?;
+    let Some(base) = dir.file_name() else {
+        return Err(vec![Diagnostic::new(
+            "export.not_export_dir",
+            format!("`{}` has no directory name", dir.display()),
+        )]);
+    };
+    let tmp: PathBuf = dir.with_file_name(format!(
+        "{}.tmp-{}",
+        base.to_string_lossy(),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let result = write_into(sources, &tmp).and_then(|()| {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| io("export.io", "remove", &dir, e))?;
+        }
+        std::fs::rename(&tmp, &dir).map_err(|e| io("export.io", "rename into", &dir, e))
+    });
+    if let Err(d) = result {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(vec![d]);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +237,64 @@ mod tests {
         ] {
             assert!(rel_to_name(parts).is_err(), "{parts:?}");
         }
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("alang-tree-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn src(kind: Kind, name: &str, source: &str) -> Source {
+        Source { kind, name: name.into(), source: source.into() }
+    }
+
+    #[test]
+    fn write_tree_lays_out_files_and_replaces_old_exports() {
+        let root = temp("write");
+        let dir = root.join("src");
+        let first = vec![
+            src(Kind::Data, "Box", "(data (Box a) (MkBox a))"),
+            src(Kind::Term, "list.length", "(def list.length 0)"),
+            src(Kind::Term, "old", "(def old 1)"),
+        ];
+        write_tree(&first, &dir).unwrap();
+        let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+        assert_eq!(read(MARKER), MARKER_TEXT);
+        assert_eq!(read("types/Box.al"), "(data (Box a) (MkBox a))\n");
+        assert_eq!(read("terms/list/length.al"), "(def list.length 0)\n");
+        // A second export replaces the tree: `old` disappears.
+        write_tree(&first[..2], &dir).unwrap();
+        assert!(!dir.join("terms/old.al").exists());
+        assert!(dir.join("terms/list/length.al").exists());
+        assert!(!root.join(format!("src.tmp-{}", std::process::id())).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_tree_refuses_foreign_dirs_and_collisions() {
+        let root = temp("refuse");
+        // A non-empty directory without the marker.
+        let dir = root.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README"), "hi").unwrap();
+        let one = vec![src(Kind::Term, "f", "(def f 1)")];
+        assert_eq!(write_tree(&one, &dir).unwrap_err()[0].code, "export.not_export_dir");
+        // An export directory that also holds something else.
+        let dir = root.join("mixed");
+        write_tree(&one, &dir).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert_eq!(write_tree(&one, &dir).unwrap_err()[0].code, "export.not_export_dir");
+        // Names that differ only by case.
+        let two = vec![
+            src(Kind::Term, "fooBar", "(def fooBar 1)"),
+            src(Kind::Term, "foobar", "(def foobar 2)"),
+        ];
+        let d = write_tree(&two, &root.join("case")).unwrap_err();
+        assert_eq!(d[0].code, "export.path_collision");
+        assert!(d[0].message.contains("fooBar") && d[0].message.contains("foobar"));
+        assert!(!root.join("case").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

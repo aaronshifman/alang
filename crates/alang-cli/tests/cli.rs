@@ -241,3 +241,124 @@ fn build_refuses_to_overwrite_the_codebase() {
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every name with its hash and type, for comparing two codebases.
+fn snapshot(db: &str) -> Vec<(String, String, String)> {
+    let cb = alang_store::Codebase::open(db).unwrap();
+    cb.ls("")
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.name, i.hash.to_string(), i.type_text))
+        .collect()
+}
+
+/// Every corpus program survives export then import with identical names, hashes and types, and
+/// re-exporting gives byte-identical files.
+#[test]
+fn export_import_round_trips_the_corpus() {
+    let dir = temp_dir("roundtrip");
+    let corpus_dir = corpus("");
+    let mut programs: Vec<_> = std::fs::read_dir(&corpus_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "alang"))
+        .collect();
+    programs.sort();
+    assert!(programs.len() >= 9, "{programs:?}");
+    for prog in programs {
+        let stem = prog.file_stem().unwrap().to_string_lossy().into_owned();
+        let db = dir
+            .join(format!("{stem}.db"))
+            .to_string_lossy()
+            .into_owned();
+        let o = alang(&["define", "--codebase", &db, prog.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+        let tree = dir
+            .join(format!("{stem}-src"))
+            .to_string_lossy()
+            .into_owned();
+        let o = alang(&["export", "--codebase", &db, &tree]);
+        assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+        let db2 = dir
+            .join(format!("{stem}2.db"))
+            .to_string_lossy()
+            .into_owned();
+        let o = alang(&["import", "--codebase", &db2, &tree]);
+        assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+        assert_eq!(snapshot(&db), snapshot(&db2), "{stem}");
+        let tree2 = dir
+            .join(format!("{stem}-src2"))
+            .to_string_lossy()
+            .into_owned();
+        let o = alang(&["export", "--codebase", &db2, &tree2]);
+        assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+        let files = |root: &str| {
+            let mut v = Vec::new();
+            let mut stack = vec![PathBuf::from(root)];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        let rel = p.strip_prefix(root).unwrap().to_path_buf();
+                        v.push((rel, std::fs::read(&p).unwrap()));
+                    }
+                }
+            }
+            v.sort();
+            v
+        };
+        assert_eq!(files(&tree), files(&tree2), "{stem}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_refuses_an_existing_codebase_and_leaves_none_on_error() {
+    let (dir, db) = gadt_codebase("import-refuse");
+    let tree = dir.join("src").to_string_lossy().into_owned();
+    assert_eq!(
+        alang(&["export", "--codebase", &db, &tree]).status.code(),
+        Some(0)
+    );
+    // Importing over an existing file is refused.
+    let o = alang(&["import", "--codebase", &db, &tree]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("import.codebase_exists"),
+        "{}",
+        stderr(&o)
+    );
+    // A type error in one file: nothing is left behind.
+    std::fs::write(
+        dir.join("src/terms/program.al"),
+        "(def program (+ 1 true))\n",
+    )
+    .unwrap();
+    let db2 = dir.join("new.db");
+    let o = alang(&["import", "--codebase", db2.to_str().unwrap(), &tree]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("type."), "{}", stderr(&o));
+    assert!(!db2.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_needs_an_existing_codebase() {
+    let dir = temp_dir("export-missing");
+    let db = dir.join("none.db").to_string_lossy().into_owned();
+    let tree = dir.join("src").to_string_lossy().into_owned();
+    let o = alang(&["export", "--codebase", &db, &tree]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("cli.no_codebase"), "{}", stderr(&o));
+    assert!(!Path::new(&db).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1277,7 +1277,10 @@ mod tests {
             .unwrap();
         let s = c.sources().unwrap();
         let keys: Vec<(Kind, &str)> = s.iter().map(|s| (s.kind, s.name.as_str())).collect();
-        assert_eq!(keys, vec![(Kind::Data, "Box"), (Kind::Term, "f"), (Kind::Term, "g")]);
+        assert_eq!(
+            keys,
+            vec![(Kind::Data, "Box"), (Kind::Term, "f"), (Kind::Term, "g")]
+        );
         assert!(s[0].source.starts_with("(data (Box a)"), "{}", s[0].source);
         assert!(s[1].source.starts_with("(def f "), "{}", s[1].source);
         // A type-changing update leaves `g` in todo.

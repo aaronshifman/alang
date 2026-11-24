@@ -5,12 +5,16 @@
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> '<expr>'
 //! alang build  --codebase <file> --main <name> -o <out>
+//! alang export --codebase <file> <dir>
+//! alang import --codebase <file> <dir>
 //! alang --help
 //! ```
 //!
 //! Diagnostics go to stderr as one JSON object per line. Exit status: 0 on success, 1 on
 //! diagnostics, 2 on a usage error, 101 on an `eval.*` fault, and `n` (or 255 when `n` is
 //! outside 0–255) when the evaluated program calls `exit n`.
+
+#![allow(clippy::result_large_err)]
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -29,10 +33,15 @@ const USAGE: &str = "usage:
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> '<expr>'
   alang build  --codebase <file> --main <name> -o <out>
+  alang export --codebase <file> <dir>
+  alang import --codebase <file> <dir>
   alang --help
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
-`eval` and `build` need an existing one.";
+`eval` and `build` need an existing one.
+
+`export` writes one canonical source file per name under <dir> (for git); it refuses while
+`todo` has entries. `import` builds a new codebase file from such a directory.";
 
 /// The exit status for diagnostics that are not faults.
 const ERROR: u8 = 1;
@@ -136,6 +145,14 @@ fn exit_status(n: i64) -> u8 {
     u8::try_from(n).unwrap_or(255)
 }
 
+/// The line `define` and `import` print for an item.
+fn item_line(i: &alang_store::Item) -> String {
+    match i.kind {
+        Kind::Data => i.type_text.clone(),
+        Kind::Term => format!("{} : {}", i.name, i.type_text),
+    }
+}
+
 fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
     let source = std::fs::read_to_string(file).map_err(|e| {
         fail(&[Diagnostic::new(
@@ -147,14 +164,7 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
     let r: Reply = w.call_blocking(move |st| {
         let d = st.cb.define(&source)?;
         st.cache.clear();
-        let lines: Vec<String> = d
-            .items
-            .iter()
-            .map(|i| match i.kind {
-                Kind::Data => i.type_text.clone(),
-                Kind::Term => format!("{} : {}", i.name, i.type_text),
-            })
-            .collect();
+        let lines: Vec<String> = d.items.iter().map(item_line).collect();
         Ok(json!(lines))
     });
     let v = r.map_err(|ds| fail(&ds))?;
@@ -193,6 +203,53 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
         v["value"].as_str().unwrap_or_default(),
         v["type"].as_str().unwrap_or_default()
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
+    if !codebase.is_file() {
+        return Err(fail(&[Diagnostic::new(
+            "cli.no_codebase",
+            format!("there is no codebase file at `{}`", codebase.display()),
+        )]));
+    }
+    let cb = alang_store::Codebase::open(&codebase).map_err(|d| fail(&[d]))?;
+    let sources = cb.sources().map_err(|d| fail(&[d]))?;
+    drop(cb);
+    tree::write_tree(&sources, &dir).map_err(|ds| fail(&ds))?;
+    println!("exported {} names to {}", sources.len(), dir.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
+    if codebase.exists() {
+        return Err(fail(&[Diagnostic::new(
+            "import.codebase_exists",
+            format!("`{}` already exists", codebase.display()),
+        )
+        .hint("import into a new file; move or remove the old one first")]));
+    }
+    let sources = tree::read_tree(&dir).map_err(|ds| fail(&ds))?;
+    let base = codebase
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "codebase".into());
+    let tmp = codebase.with_file_name(format!("{base}.tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let items = tree::define_into(&tmp, sources).map_err(|ds| {
+        let _ = std::fs::remove_file(&tmp);
+        fail(&ds)
+    })?;
+    std::fs::rename(&tmp, &codebase).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        fail(&[Diagnostic::new(
+            "import.io",
+            format!("cannot create `{}`: {e}", codebase.display()),
+        )])
+    })?;
+    for i in &items {
+        println!("{}", item_line(i));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -286,6 +343,16 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                 return Err(usage("`build` needs `-o <out>`"));
             };
             build(codebase, main, out)
+        }
+        "export" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            export(codebase, PathBuf::from(&a.positional[0]))
+        }
+        "import" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            import(codebase, PathBuf::from(&a.positional[0]))
         }
         other => Err(usage(&format!("unknown command `{other}`"))),
     }

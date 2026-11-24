@@ -29,7 +29,8 @@ pub struct Worker {
     tx: mpsc::Sender<(Job, tokio::sync::oneshot::Sender<Reply>)>,
 }
 
-const STACK: usize = 256 << 20;
+/// The worker thread's stack: the checker needs about 4 MB per 1000 levels of nesting.
+pub const STACK: usize = 256 << 20;
 
 /// A panic payload's message, when it has one.
 pub(crate) fn panic_message(p: &(dyn std::any::Any + Send)) -> String {

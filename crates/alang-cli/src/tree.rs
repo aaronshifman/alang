@@ -277,7 +277,10 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
             return Err(vec![
                 Diagnostic::new(
                     "import.not_export_dir",
-                    format!("`{}` has no `{MARKER}` file of a supported version", dir.display()),
+                    format!(
+                        "`{}` has no `{MARKER}` file of a supported version",
+                        dir.display()
+                    ),
                 )
                 .hint("import a directory written by `alang export`"),
             ]);
@@ -298,7 +301,10 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
             let name = match rel_to_name(&refs) {
                 Ok(n) => n,
                 Err(why) => {
-                    errs.push(Diagnostic::new("import.bad_path", format!("`{shown}`: {why}")));
+                    errs.push(Diagnostic::new(
+                        "import.bad_path",
+                        format!("`{shown}`: {why}"),
+                    ));
                     continue;
                 }
             };
@@ -310,7 +316,11 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
                 }
             };
             match check_file(kind, &name, &shown, &text) {
-                Ok(()) => out.push(Source { kind, name, source: text }),
+                Ok(()) => out.push(Source {
+                    kind,
+                    name,
+                    source: text,
+                }),
                 Err(ds) => errs.extend(ds),
             }
         }
@@ -320,6 +330,36 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
     }
     out.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
     Ok(out)
+}
+
+/// Creates a codebase at `path` holding `sources`, defined as one batch. The work runs on a
+/// thread with the worker's large stack, and the codebase is closed before this returns.
+pub fn define_into(
+    path: &Path,
+    sources: Vec<Source>,
+) -> Result<Vec<alang_store::Item>, Vec<Diagnostic>> {
+    let path = path.to_path_buf();
+    let text: String = sources.iter().map(|s| format!("{}\n", s.source)).collect();
+    std::thread::Builder::new()
+        .name("alang-import".into())
+        .stack_size(alang_mcp::worker::STACK)
+        .spawn(move || {
+            let mut cb = alang_store::Codebase::open(&path).map_err(|d| vec![d])?;
+            Ok(cb.define(&text)?.items)
+        })
+        .map_err(|e| {
+            vec![Diagnostic::new(
+                "internal",
+                format!("cannot start a thread: {e}"),
+            )]
+        })?
+        .join()
+        .unwrap_or_else(|_| {
+            Err(vec![Diagnostic::new(
+                "internal",
+                "the import thread panicked",
+            )])
+        })
 }
 
 #[cfg(test)]
@@ -345,7 +385,17 @@ mod tests {
 
     #[test]
     fn paths_map_back_to_names() {
-        for name in ["main", "list.length", "to-list", "<=", "a..b", ".", "100%", "é", "List"] {
+        for name in [
+            "main",
+            "list.length",
+            "to-list",
+            "<=",
+            "a..b",
+            ".",
+            "100%",
+            "é",
+            "List",
+        ] {
             let parts = name_to_rel(name);
             let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
             assert_eq!(rel_to_name(&parts).as_deref(), Ok(name), "{name}");
@@ -376,7 +426,11 @@ mod tests {
     }
 
     fn src(kind: Kind, name: &str, source: &str) -> Source {
-        Source { kind, name: name.into(), source: source.into() }
+        Source {
+            kind,
+            name: name.into(),
+            source: source.into(),
+        }
     }
 
     #[test]
@@ -397,7 +451,11 @@ mod tests {
         write_tree(&first[..2], &dir).unwrap();
         assert!(!dir.join("terms/old.al").exists());
         assert!(dir.join("terms/list/length.al").exists());
-        assert!(!root.join(format!("src.tmp-{}", std::process::id())).exists());
+        assert!(
+            !root
+                .join(format!("src.tmp-{}", std::process::id()))
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -409,12 +467,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("README"), "hi").unwrap();
         let one = vec![src(Kind::Term, "f", "(def f 1)")];
-        assert_eq!(write_tree(&one, &dir).unwrap_err()[0].code, "export.not_export_dir");
+        assert_eq!(
+            write_tree(&one, &dir).unwrap_err()[0].code,
+            "export.not_export_dir"
+        );
         // An export directory that also holds something else.
         let dir = root.join("mixed");
         write_tree(&one, &dir).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
-        assert_eq!(write_tree(&one, &dir).unwrap_err()[0].code, "export.not_export_dir");
+        assert_eq!(
+            write_tree(&one, &dir).unwrap_err()[0].code,
+            "export.not_export_dir"
+        );
         // Names that differ only by case.
         let two = vec![
             src(Kind::Term, "fooBar", "(def fooBar 1)"),
@@ -442,7 +506,11 @@ mod tests {
         let keys: Vec<(Kind, &str)> = back.iter().map(|s| (s.kind, s.name.as_str())).collect();
         assert_eq!(
             keys,
-            vec![(Kind::Data, "Box"), (Kind::Term, "<="), (Kind::Term, "list.length")]
+            vec![
+                (Kind::Data, "Box"),
+                (Kind::Term, "<="),
+                (Kind::Term, "list.length")
+            ]
         );
         assert_eq!(back[2].source, "(def list.length 0)\n");
         let _ = std::fs::remove_dir_all(&root);
@@ -452,7 +520,10 @@ mod tests {
     fn read_tree_reports_every_bad_file() {
         let root = temp("bad");
         // No marker.
-        assert_eq!(read_tree(&root).unwrap_err()[0].code, "import.not_export_dir");
+        assert_eq!(
+            read_tree(&root).unwrap_err()[0].code,
+            "import.not_export_dir"
+        );
         let dir = root.join("src");
         write_tree(&[src(Kind::Term, "f", "(def f 1)")], &dir).unwrap();
         std::fs::write(dir.join("terms/notes.txt"), "x").unwrap(); // not .al
@@ -461,9 +532,24 @@ mod tests {
         std::fs::create_dir_all(dir.join("types")).unwrap();
         std::fs::write(dir.join("types/T.al"), "(def x 1)").unwrap(); // a def under types/
         std::fs::write(dir.join("terms/p.al"), "(def p").unwrap(); // parse error
-        let codes: Vec<String> = read_tree(&dir).unwrap_err().into_iter().map(|d| d.code).collect();
-        assert_eq!(codes.iter().filter(|c| *c == "import.bad_path").count(), 1, "{codes:?}");
-        assert_eq!(codes.iter().filter(|c| *c == "import.name_mismatch").count(), 3, "{codes:?}");
+        let codes: Vec<String> = read_tree(&dir)
+            .unwrap_err()
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
+        assert_eq!(
+            codes.iter().filter(|c| *c == "import.bad_path").count(),
+            1,
+            "{codes:?}"
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|c| *c == "import.name_mismatch")
+                .count(),
+            3,
+            "{codes:?}"
+        );
         assert!(codes.iter().any(|c| c.starts_with("parse.")), "{codes:?}");
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use alang_store::{Hash, Kind, MemberRef, Note, NoteSet, Source};
-use alang_syntax::{Diagnostic, Form, TopLevel, parse_forms};
+use alang_syntax::{Diagnostic, Form, TopLevel, parse_batch, qualify};
 
 /// The marker file that identifies an export directory, and its contents (format version 1).
 pub const MARKER: &str = ".alang-export";
@@ -374,9 +374,10 @@ fn walk(
     }
 }
 
-/// Checks one file's text: exactly one form, of `kind`, named `name`.
+/// Checks one file's text: exactly one form, of `kind`, that defines `name` (for a spec, whose
+/// target is `name`) once its `namespace` directive is applied.
 fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec<Diagnostic>> {
-    let forms = parse_forms(text).map_err(|ds| {
+    let batch = parse_batch(text).map_err(|ds| {
         ds.into_iter()
             .map(|mut d| {
                 d.message = format!("in `{shown}`: {}", d.message);
@@ -384,7 +385,8 @@ fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec
             })
             .collect::<Vec<_>>()
     })?;
-    let ok = match forms.as_slice() {
+    let ns = batch.directives.namespace.as_deref().unwrap_or("");
+    let ok = match batch.forms.as_slice() {
         [f] => {
             let k = match f {
                 Form::Top(TopLevel::Data(_)) => Kind::Data,
@@ -392,7 +394,7 @@ fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec
                 Form::Spec(_) => Kind::Spec,
                 Form::Law(_) => Kind::Law,
             };
-            k == kind && f.name() == name
+            k == kind && qualify(ns, f.name()) == name
         }
         _ => false,
     };
@@ -642,9 +644,9 @@ pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Di
     Ok(out)
 }
 
-/// Creates a codebase at `path` holding `sources`, defined as one batch, with `notes` restored
-/// onto their names. The work runs on a thread with the worker's large stack, and the codebase
-/// is closed before this returns.
+/// Creates a codebase at `path` holding `sources`, each file one batch with its own directives,
+/// all defined together, with `notes` restored onto their names. The work runs on a thread with
+/// the worker's large stack, and the codebase is closed before this returns.
 pub fn define_into(
     path: &Path,
     sources: Vec<Source>,
@@ -652,13 +654,14 @@ pub fn define_into(
     locks: Vec<LockLine>,
 ) -> Result<Vec<alang_store::Item>, Vec<Diagnostic>> {
     let path = path.to_path_buf();
-    let text: String = sources.iter().map(|s| format!("{}\n", s.source)).collect();
+    let texts: Vec<String> = sources.into_iter().map(|s| s.source).collect();
     std::thread::Builder::new()
         .name("alang-import".into())
         .stack_size(alang_mcp::worker::STACK)
         .spawn(move || {
             let mut cb = alang_store::Codebase::open(&path).map_err(|d| vec![d])?;
-            let items = cb.define(&text)?.items;
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let items = cb.define_batches(&refs)?.items;
             for set in &notes {
                 cb.restore_notes(set).map_err(|d| vec![d])?;
             }

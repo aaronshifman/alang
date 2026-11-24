@@ -556,6 +556,80 @@ fn specs_and_laws_survive_export_and_import() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const NS_SPEC_PROGRAM: &str = "(namespace geo)
+(def double (fn (x) (* 2 x)))
+(spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))
+(law double-adds (fn (n) (eq (double n) (+ n n))))";
+
+/// A namespaced spec and law are exported under `(namespace …)` headers and import back.
+#[test]
+fn namespaced_specs_and_laws_survive_export_and_import() {
+    let dir = temp_dir("ns-spec-export");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, NS_SPEC_PROGRAM).unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let tree = dir.join("tree");
+    let tree = tree.to_str().unwrap();
+    let o = alang(&["export", "--codebase", db, tree]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for rel in ["specs/geo/double.al", "laws/geo/double-adds.al"] {
+        let text = std::fs::read_to_string(dir.join("tree").join(rel)).unwrap();
+        assert!(text.starts_with("(namespace geo)\n"), "{rel}: {text}");
+    }
+    let db2 = dir.join("c2.db");
+    let db2 = db2.to_str().unwrap();
+    let o = alang(&["import", "--codebase", db2, tree]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(snapshot(db), snapshot(db2));
+    let o = alang(&["check", "--codebase", db2, "geo.double"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("geo.double/even: passed"),
+        "{}",
+        stdout(&o)
+    );
+    let o = alang(&["check", "--codebase", db2, "geo.double-adds"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("geo.double-adds: passed"),
+        "{}",
+        stdout(&o)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file whose `(namespace …)` header doesn't match its path is rejected.
+#[test]
+fn import_rejects_a_header_that_does_not_match_the_path() {
+    let dir = temp_dir("ns-mismatch");
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(tree.join("terms/geo")).unwrap();
+    std::fs::write(tree.join(".alang-export"), "alang-export 1\n").unwrap();
+    std::fs::write(
+        tree.join("terms/geo/area.al"),
+        "(namespace other)\n(def area 1)\n",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let o = alang(&[
+        "import",
+        "--codebase",
+        db.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("import.name_mismatch"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!db.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn import_rejects_an_orphan_note_and_leaves_nothing() {
     let (dir, db) = gadt_codebase("import-orphan");

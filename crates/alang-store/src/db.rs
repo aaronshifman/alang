@@ -122,6 +122,9 @@ CREATE TABLE IF NOT EXISTS notes (
   PRIMARY KEY (kind, name, id));
 CREATE TABLE IF NOT EXISTS note_seq (
   kind TEXT NOT NULL, name TEXT NOT NULL, next INTEGER NOT NULL, PRIMARY KEY (kind, name));
+CREATE TABLE IF NOT EXISTS locks (
+  kind TEXT NOT NULL, name TEXT NOT NULL, at_hash BLOB NOT NULL, at_idx INTEGER NOT NULL,
+  locked_at TEXT NOT NULL, PRIMARY KEY (kind, name));
 ";
 
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {

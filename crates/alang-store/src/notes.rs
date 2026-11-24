@@ -76,7 +76,7 @@ pub(crate) fn rfc3339(secs: u64) -> String {
     )
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

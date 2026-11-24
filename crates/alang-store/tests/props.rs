@@ -411,8 +411,20 @@ fn an_old_failure_does_not_show_after_the_implementation_changes() {
 #[test]
 fn updating_a_spec_replaces_its_properties() {
     let mut c = cb();
-    c.define("(spec f : (-> Int Int) (prop a (fn () true)) (prop b (fn () true)))")
-        .unwrap();
+    c.define(
+        "(def k (fn () true))\n\
+         (spec f : (-> Int Int) (prop a (fn () true)) (prop b (fn () (k))))",
+    )
+    .unwrap();
+    // A helper's type change puts `f/b` in todo.
+    let u = c.update("k", "(def k (fn () 1))").unwrap();
+    assert!(
+        u.todo
+            .iter()
+            .any(|t| t.kind == Kind::Spec && t.name == "f/b"),
+        "{:?}",
+        u.todo
+    );
     let u = c
         .update(
             "f",
@@ -422,6 +434,13 @@ fn updating_a_spec_replaces_its_properties() {
     let moved: Vec<&str> = u.moved.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(moved, ["f/a", "f/c"]);
     assert_eq!(c.history("f/b").unwrap().last().unwrap().new, None);
+    assert!(
+        !c.todo().unwrap().iter().any(|t| t.name == "f/b"),
+        "{:?}",
+        c.todo().unwrap()
+    );
+    let rows: Vec<String> = c.props().unwrap().into_iter().map(|p| p.name).collect();
+    assert_eq!(rows, ["f/a", "f/c"]);
     assert_eq!(
         c.spec_source("f").unwrap().unwrap(),
         "(spec f : (-> Int Int) (prop a (fn () false)) (prop c (fn () true)))"
@@ -590,4 +609,56 @@ fn renaming_onto_a_name_with_a_spec_fails_when_both_have_specs() {
     .unwrap();
     let ds = c.rename(Kind::Term, "f", "g").unwrap_err();
     assert_eq!(ds[0].code, "store.name_exists");
+}
+
+#[test]
+fn renaming_onto_a_laws_spec_row_name_fails() {
+    let mut c = cb();
+    c.define(&format!(
+        "(def rev (fn (xs) xs))\n{REV_SPEC}\n(law reverse/twice true)"
+    ))
+    .unwrap();
+    let ds = c.rename(Kind::Term, "rev", "reverse").unwrap_err();
+    assert_eq!(ds[0].code, "store.name_exists");
+    assert!(c.view("rev/twice").is_ok());
+    assert_eq!(c.view("reverse/twice").unwrap().item.kind, Kind::Law);
+}
+
+#[test]
+fn a_spec_rows_todo_follows_a_rename() {
+    let mut c = cb();
+    c.define(
+        "(def h (fn (x) x))\n(def f (fn (x) x))\n\
+         (spec f : (-> Int Int) (prop p (fn (x) (eq (f x) (h x)))))",
+    )
+    .unwrap();
+    c.update("h", "(def h (fn (x) true))").unwrap();
+    c.rename(Kind::Term, "f", "g").unwrap();
+    let todo: Vec<(Kind, String)> = c
+        .todo()
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.kind, t.name))
+        .collect();
+    assert_eq!(todo, [(Kind::Spec, "g/p".to_string())]);
+}
+
+#[test]
+fn renaming_a_data_type_rewrites_a_laws_annotations() {
+    let mut c = cb();
+    c.define(
+        "(data (Box a) (MkBox a))\n(def k (fn (x) x))\n\
+         (law l (fn (x) (match (the (Box Int) (MkBox (k x))) ((MkBox y) (eq y x)))))",
+    )
+    .unwrap();
+    c.rename(Kind::Data, "Box", "Crate").unwrap();
+    let src = c.view("l").unwrap().source;
+    assert!(src.contains("(the (Crate Int)"), "{src}");
+    let u = c.update("k", "(def k (fn (x) (+ x 0)))").unwrap();
+    assert!(
+        u.moved.iter().any(|m| m.kind == Kind::Law && m.name == "l"),
+        "{:?}",
+        u.moved
+    );
+    assert!(u.todo.is_empty(), "{:?}", u.todo);
 }

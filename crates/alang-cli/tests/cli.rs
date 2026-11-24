@@ -806,6 +806,30 @@ fn adequacy_out_of_time_fails_the_gate() {
 }
 
 #[test]
+fn adequacy_refuses_a_spec_that_already_fails() {
+    let dir = temp_dir("adq-fails");
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(def inc (fn (x) (+ x 5)))\n(spec inc : (-> Int Int) (prop one (fn (x) (eq (inc x) (+ x 1)))))",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert_eq!(
+        alang(&["check", "--codebase", db, "inc"]).status.code(),
+        Some(1)
+    );
+    let o = alang(&["check", "--codebase", db, "--adequacy", "inc"]);
+    assert_eq!(o.status.code(), Some(1), "{}{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("check.needs_work"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("inc/one"), "{}", stderr(&o));
+    assert!(!stdout(&o).contains("mutants killed"), "{}", stdout(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn adequacy_with_nothing_to_mutate_passes() {
     let dir = temp_dir("adq-id");
     let src = dir.join("prog.alang");

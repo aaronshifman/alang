@@ -148,6 +148,48 @@ fn subject(
     }
 }
 
+/// Fails unless every property passes on the unmutated subject. A property that already fails
+/// would "kill" every mutant, scoring a broken spec 100%. Usually a cache hit. Results are
+/// checked one property at a time, as for each mutant.
+fn baseline(
+    cb: &mut Codebase,
+    props: &[PropInfo],
+    subject: &str,
+    cfg: &AdequacyConfig,
+    deadline: Instant,
+) -> Result<(), Diagnostic> {
+    let mut bad = Vec::new();
+    let mut out_of_time = true;
+    for p in props {
+        let ccfg = CheckConfig {
+            time: deadline.saturating_duration_since(Instant::now()),
+            ..cfg.check.clone()
+        };
+        for r in check(cb, &Scope::Named(p.name.clone()), &ccfg)? {
+            if r.status != Status::Passed {
+                out_of_time &= r.status == Status::Unchecked && r.fault.is_none();
+                bad.push(format!("{} ({})", r.property, r.status.as_str()));
+            }
+        }
+    }
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let hint = if out_of_time {
+        "time ran out checking the spec on the current implementation; raise the time budget"
+    } else {
+        "the spec doesn't pass on the current implementation; fix it before measuring adequacy"
+    };
+    Err(Diagnostic::new(
+        "check.needs_work",
+        format!(
+            "{} did not pass on the current `{subject}`, so no mutant can be scored",
+            bad.join(", ")
+        ),
+    )
+    .hint(hint))
+}
+
 fn spec_key(props: &[PropInfo]) -> Hash {
     let mut ms: Vec<MemberRef> = props.iter().map(|p| p.member).collect();
     ms.sort();
@@ -203,6 +245,7 @@ pub fn adequacy(
 ) -> Result<Adequacy, Diagnostic> {
     let deadline = Instant::now() + cfg.time;
     let (props, subject_name) = subject(cb, name, target)?;
+    baseline(cb, &props, &subject_name, cfg, deadline)?;
     let original = cb.view(&subject_name)?;
     let original_m = MemberRef {
         hash: original.item.hash,

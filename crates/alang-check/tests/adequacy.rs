@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use alang_check::adequacy::{Adequacy, AdequacyConfig, adequacy};
 use alang_check::mutate::mutants;
+use alang_check::{CheckConfig, Scope, check};
 use alang_store::Codebase;
 use alang_syntax::{TopLevel, parse_program};
 
@@ -170,6 +171,38 @@ fn a_spec_row_that_needs_work_is_refused() {
 }
 
 #[test]
+fn a_spec_that_already_fails_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def inc (fn (x) (+ x 5)))
+(spec inc : (-> Int Int) (prop one (fn (x) (eq (inc x) (+ x 1)))))",
+    )
+    .unwrap();
+    // Every mutant would "fail" the property, so without a baseline the score is 100%.
+    let e = adequacy(&mut c, "inc", None, &AdequacyConfig::default()).unwrap_err();
+    assert_eq!(e.code, "check.needs_work", "{e:?}");
+    assert!(e.message.contains("inc/one"), "{e:?}");
+    assert!(
+        e.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("doesn't pass on the current implementation")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_baseline_out_of_time_is_refused() {
+    // Nothing is cached yet, so with no time the baseline itself goes unchecked.
+    let mut c = cb(&weak());
+    let cfg = AdequacyConfig {
+        time: Duration::ZERO,
+        ..AdequacyConfig::default()
+    };
+    let e = adequacy(&mut c, "sort", None, &cfg).unwrap_err();
+    assert_eq!(e.code, "check.needs_work", "{e:?}");
+}
+
+#[test]
 fn results_are_cached() {
     let mut c = cb(&weak());
     let first = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
@@ -222,6 +255,13 @@ fn the_cap_reports_what_it_left_out() {
 #[test]
 fn out_of_time_mutants_are_unrun_and_not_cached() {
     let mut c = cb(&weak());
+    // The baseline check is cached, so it passes even with no time left.
+    check(
+        &mut c,
+        &Scope::Named("sort".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
     let cfg = AdequacyConfig {
         time: Duration::ZERO,
         ..AdequacyConfig::default()

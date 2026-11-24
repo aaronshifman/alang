@@ -41,16 +41,22 @@ impl Ctors {
                 types.insert((*h, i as u32), ids);
             }
         }
-        let prelude = crate::PRELUDE_CTORS
-            .iter()
-            .map(|n| {
-                infos
-                    .iter()
-                    .position(|c| c.ty.0 == ph && c.name == *n)
-                    .map(|i| i as CtorId)
-            })
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
+        // Empty only when the prelude group is absent (hand-built tests); the store builds the
+        // group from the same table, so a missing name is an internal invariant failure.
+        let prelude = if data.contains_key(&ph) {
+            crate::PRELUDE_CTORS
+                .iter()
+                .map(|n| {
+                    infos
+                        .iter()
+                        .position(|c| c.ty.0 == ph && c.name == *n)
+                        .map(|i| i as CtorId)
+                        .unwrap_or_else(|| panic!("the prelude group has no constructor {n}"))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ctors {
             infos,
             prelude,

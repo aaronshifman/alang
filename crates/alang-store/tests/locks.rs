@@ -431,3 +431,51 @@ fn a_lock_restored_at_an_absent_member_has_unknown_helpers() {
             .helpers_unknown
     );
 }
+
+/// Drift and lock refusal compare stored (fully qualified) forms, so short names under a
+/// `(namespace …)` header neither hide a helper nor make an unchanged row look changed.
+#[test]
+fn namespaced_locks_compare_full_names() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!("(namespace geo)\n{BASE}")).unwrap();
+    c.lock("geo.id").unwrap();
+    let spec = "(spec id : (forall (a) (-> (List a) (List a)))
+  (prop same (fn (xs) (eq (id xs) xs)))
+  (prop ok (fn (xs) (ok? (id xs)))))";
+    // Unchanged, written under a header or in full.
+    c.update("geo.id", &format!("(namespace geo)\n{spec}"))
+        .unwrap();
+    c.update("geo.id", spec).unwrap();
+    c.update(
+        "geo.id",
+        "(spec geo.id : (forall (a) (-> (geo.List a) (geo.List a)))
+  (prop same (fn (xs) (eq (geo.id xs) xs)))
+  (prop ok (fn (xs) (geo.ok? (geo.id xs)))))",
+    )
+    .unwrap();
+    assert!(
+        c.locks()
+            .unwrap()
+            .iter()
+            .all(|l| l.state == LockState::Locked)
+    );
+    // A real change is still refused.
+    let ds = c
+        .update(
+            "geo.id",
+            "(namespace geo)\n(spec id : (forall (a) (-> (List a) (List a))) (prop same (fn (xs) true)) (prop ok (fn (xs) (ok? (id xs)))))",
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked");
+    // An alias with the same body: the helper the row mentions is named, in full.
+    c.define("(namespace geo)\n(def no? (fn (xs) false))")
+        .unwrap();
+    c.update("geo.ok?", "(def ok? (fn (xs) false))").unwrap();
+    let v = c.lock_view(Kind::Spec, "geo.id/ok").unwrap().unwrap();
+    assert_eq!(v.state, LockState::Drifted);
+    assert_eq!(v.moved_helpers, ["geo.ok?"]);
+    assert!(
+        v.approved_source.unwrap().contains("(geo.ok? (geo.id xs))"),
+        "approved sources are stored in full"
+    );
+}

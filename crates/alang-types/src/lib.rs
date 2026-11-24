@@ -27,7 +27,7 @@ pub use data::check_data_batch;
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo};
 pub use print::{Namer, type_text};
 pub use program::{Checked, CheckedDef, check_expr, check_expr_at, check_program};
-pub use property::{generatable, property_params, reaches};
+pub use property::{base_ctor, ctor_fields, generatable, ints, property_params, usable_ctors};
 pub use suggest::suggest;
 pub use ty::{LocalMark, Scheme, SchemeVar, TvId, Tvs, Ty, letter_name, subst_gen};
 pub use unify::{ConInfo, UnifyError};

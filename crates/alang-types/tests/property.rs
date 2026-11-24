@@ -1,5 +1,7 @@
 use alang_syntax::{parse_expr, parse_program};
-use alang_types::{Env, Ty, check_expr_at, check_program, generatable, property_params};
+use alang_types::{
+    Env, Ty, base_ctor, check_expr_at, check_program, generatable, property_params, usable_ctors,
+};
 
 fn env(src: &str) -> Env {
     check_program(&Env::new(), &parse_program(src).unwrap())
@@ -31,27 +33,54 @@ fn property_parameters() {
 }
 
 #[test]
+fn check_expr_at_roots_paths() {
+    let ds =
+        check_expr_at(&Env::new(), &parse_expr("(+ 1 true)").unwrap(), "law/body").unwrap_err();
+    let path = ds[0].path.as_deref().unwrap();
+    assert!(path.starts_with("law/body"), "{path}");
+}
+#[test]
 fn generatable_types() {
     let e = env(&format!(
-        "{LIST}\n(data Inf (More Inf))\n(data (Wrap a) (MkWrap (-> a a)))\n(data Void)"
+        "{LIST}\n(data Inf (More Inf))\n(data (Wrap a) (MkWrap (-> a a)))\n(data Void)\n\
+         (data (Tree a) (Leaf a) (Node (Tree a) (Tree a)))\n\
+         (data (Rose a) (Rose a (List (Rose a))))\n\
+         (data A (A1 B))\n(data B (B1 A) (B2))\n\
+         (data (Ph a) (MkPh))\n(data P (MkP (Ph P)))\n\
+         (data (E t) (Lit : (-> Int (E Int))) (Not : (-> (E Bool) (E Bool))))"
     ));
-    assert_eq!(generatable(&e, &list(Ty::int())), Ok(()));
-    assert_eq!(
-        generatable(&e, &Ty::app("Array", vec![list(Ty::string())])),
-        Ok(())
-    );
+    let ok = |t: Ty| assert_eq!(generatable(&e, &t), Ok(()), "{t:?}");
+    ok(list(Ty::int()));
+    ok(Ty::app("Array", vec![list(Ty::string())]));
+    ok(Ty::app("Tree", vec![Ty::app("Tree", vec![Ty::int()])]));
+    ok(Ty::app("Rose", vec![Ty::int()]));
+    ok(Ty::con("A"));
+    ok(Ty::con("P"));
+    ok(Ty::app("E", vec![Ty::int()]));
     let why = |t: Ty| generatable(&e, &t).unwrap_err();
     assert!(why(Ty::con("Inf")).contains("every constructor"));
     assert!(why(Ty::app("Wrap", vec![Ty::int()])).contains("functions"));
     assert!(why(Ty::fun(Ty::int(), Ty::int())).contains("functions"));
     assert!(why(Ty::app("Ref", vec![Ty::int()])).contains("Ref"));
     assert!(why(Ty::con("Void")).contains("no constructors"));
+    // `Nil` is still a value: only constructors with generatable fields are used.
+    ok(list(Ty::fun(Ty::int(), Ty::int())));
+    // `(E Bool)` can only be built from another `(E Bool)`.
+    assert!(why(Ty::app("E", vec![Ty::bool()])).contains("E"));
 }
 
 #[test]
-fn check_expr_at_roots_paths() {
-    let ds =
-        check_expr_at(&Env::new(), &parse_expr("(+ 1 true)").unwrap(), "law/body").unwrap_err();
-    let path = ds[0].path.as_deref().unwrap();
-    assert!(path.starts_with("law/body"), "{path}");
+fn base_constructors_are_the_smallest() {
+    let e = env(&format!(
+        "{LIST}\n(data (Tree a) (Node (Tree a) (Tree a)) (Leaf a))"
+    ));
+    let (c, fields) = base_ctor(&e, &list(Ty::int())).unwrap();
+    assert_eq!((c.name.as_str(), fields.len()), ("Nil", 0));
+    let (c, fields) = base_ctor(&e, &Ty::app("Tree", vec![Ty::bool()])).unwrap();
+    assert_eq!((c.name.as_str(), fields), ("Leaf", vec![Ty::bool()]));
+    let names: Vec<&str> = usable_ctors(&e, &list(Ty::int()))
+        .iter()
+        .map(|(c, _)| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["Nil", "Cons"]);
 }

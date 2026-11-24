@@ -26,7 +26,9 @@ pub(crate) enum Site<'a> {
 }
 
 /// Called for each name with its site and the local binders in scope (innermost last). It returns
-/// the replacement, or a diagnostic; the walk then keeps the old name and carries on.
+/// the replacement, or a diagnostic; the walk then keeps the old name and carries on. `Local`
+/// sites are only checked: the replacement must be the name itself, because the walk compares
+/// later uses against the original binder.
 pub(crate) type MapFn<'f> = dyn FnMut(Site<'_>, &str, &[String]) -> Result<String, Diagnostic> + 'f;
 
 struct Walk<'a, 'f> {
@@ -279,7 +281,7 @@ pub(crate) fn map_expr(e: &Expr, f: &mut MapFn<'_>) -> Result<Expr, Vec<Diagnost
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alang_syntax::parse_forms;
+    use alang_syntax::{parse_expr, parse_forms};
 
     fn sites(src: &str) -> Vec<String> {
         let form = parse_forms(src).unwrap().remove(0);
@@ -367,5 +369,67 @@ mod tests {
         );
         let seen = sites("(law l (fn (xs) (g xs)))");
         assert_eq!(seen, vec!["DefBinder l 0", "Local xs 0", "Term g 1"]);
+    }
+
+    #[test]
+    fn locals_shadow_globals_and_lets_are_sequential() {
+        assert_eq!(
+            sites("(def f (fn (g) (g (let ((a 1) (b a)) (h b a)))))"),
+            vec![
+                "DefBinder f 0",
+                "Local g 0",
+                "Local a 1",
+                "Local b 2",
+                "Term h 3"
+            ]
+        );
+    }
+
+    #[test]
+    fn names_inside_the_quote_and_splice_are_visited() {
+        assert_eq!(
+            sites("(def f (the (List Int) (quote (g (splice (h (Cons 1 (Nil))))))))"),
+            vec![
+                "DefBinder f 0",
+                "Type List 0",
+                "Type Int 0",
+                "Term g 0",
+                "Term h 0",
+                "Ctor Cons 0",
+                "Ctor Nil 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn constructors_and_types_are_rebuilt() {
+        let form = parse_forms("(def f : (T Int) (match x ((A y) (B y))))")
+            .unwrap()
+            .remove(0);
+        let up = map_form(&form, &mut |site, n, _| {
+            Ok(match site {
+                Site::Ctor | Site::Type => format!("ns.{n}"),
+                _ => n.to_string(),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            up.to_sexpr().to_string(),
+            "(def f : (ns.T ns.Int) (match x ((ns.A y) (ns.B y))))"
+        );
+    }
+
+    #[test]
+    fn map_expr_walks_a_bare_expression() {
+        let e = parse_expr("(fn (x) (g x))").unwrap();
+        let out = map_expr(&e, &mut |site, n, _| {
+            Ok(if site == Site::Term {
+                format!("ns.{n}")
+            } else {
+                n.to_string()
+            })
+        })
+        .unwrap();
+        assert_eq!(out.to_sexpr().to_string(), "(fn (x) (ns.g x))");
     }
 }

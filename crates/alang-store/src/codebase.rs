@@ -1295,6 +1295,18 @@ impl Codebase {
         unnamed(&self.conn, m)
     }
 
+    /// A data member's current name, or `Name#hash` when it has none.
+    pub fn data_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic> {
+        let m = MemberRef { hash: *hash, idx };
+        if let Some((n, _)) = names_pointing_to(&self.conn, Kind::Data, hash)?
+            .into_iter()
+            .find(|(_, r)| *r == m)
+        {
+            return Ok(n);
+        }
+        unnamed(&self.conn, m)
+    }
+
     /// The environment and resolver for evaluating expressions, from one load of the namespace.
     pub fn eval_context(&self) -> Result<EvalContext, Diagnostic> {
         Ok(EvalContext::new(load_view(&self.conn, &[])?))

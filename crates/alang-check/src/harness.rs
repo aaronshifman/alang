@@ -25,7 +25,7 @@ pub enum Trial {
     Budget(String),
 }
 
-/// A constructor id in a program's table, by data type and constructor name.
+/// A constructor id in a program's table, by data type and the environment's constructor name.
 type CtorIds = HashMap<((Hash, u32), String), u32>;
 
 pub struct Harness {
@@ -99,12 +99,25 @@ impl Harness {
             &mut CapturedIo::with_limit(0),
             &mut Expansions::default(),
         )?;
-        let ctors = prog
-            .ctors
-            .iter()
-            .enumerate()
-            .map(|(i, c)| ((c.ty, c.name.clone()), i as u32))
-            .collect();
+        // The program's constructors are named relative to their type's namespace, but values
+        // carry the environment's names, so the table goes by (type, position) to get from one
+        // to the other: ids within a type follow declaration order.
+        let mut by_pos: HashMap<((Hash, u32), usize), u32> = HashMap::new();
+        let mut seen: HashMap<(Hash, u32), usize> = HashMap::new();
+        for (id, c) in prog.ctors.iter().enumerate() {
+            let pos = seen.entry(c.ty).or_insert(0);
+            by_pos.insert((c.ty, *pos), id as u32);
+            *pos += 1;
+        }
+        let mut ctors = CtorIds::new();
+        for (name, (type_name, index)) in &cx.env().ctors {
+            let Some(ty) = cx.resolver().data(type_name) else {
+                continue;
+            };
+            if let Some(id) = by_pos.get(&(ty, *index)) {
+                ctors.insert((ty, name.clone()), *id);
+            }
+        }
         Ok(Harness {
             prog,
             ctors,

@@ -36,6 +36,7 @@ pub use locks::{Lock, LockState, LockView};
 pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
 pub use prelude::prelude_hash;
 pub use props::{Implementation, PropInfo};
+pub use view::ctor_namer;
 
 /// The closest current name to `name`, for "did you mean" hints.
 pub(crate) fn suggest_name(conn: &rusqlite::Connection, name: &str) -> Option<String> {

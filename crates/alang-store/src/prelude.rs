@@ -195,6 +195,9 @@ fn install(conn: &Connection) -> DbResult<()> {
 /// `Err` when a current name is a prelude type, or a current type has a prelude constructor's
 /// name (an image written before the prelude existed). Only run when the prelude is first
 /// installed, so its cost is paid once per image.
+///
+/// It compares stored `HCtor.name`s, which are relative to their type's namespace for types
+/// hashed after namespaces existed: a constructor `geo.Nil` of `geo.T` is stored as `Nil`.
 pub(crate) fn check_conflicts(conn: &Connection) -> DbResult<()> {
     let p = prelude();
     let ctor_names: HashSet<&str> = p

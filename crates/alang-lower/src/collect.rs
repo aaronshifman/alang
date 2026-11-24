@@ -12,6 +12,8 @@ pub trait Source {
     fn data_group(&self, hash: &Hash) -> Result<Vec<HData>, Diagnostic>;
     /// A definition's current name, or `Name#hash` (for fault reports and debugging).
     fn term_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic>;
+    /// A data type's current name, or `Name#hash`.
+    fn data_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic>;
 }
 
 impl Source for Codebase {
@@ -25,6 +27,10 @@ impl Source for Codebase {
 
     fn term_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic> {
         Codebase::term_name(self, hash, idx)
+    }
+
+    fn data_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic> {
+        Codebase::data_name(self, hash, idx)
     }
 }
 
@@ -41,20 +47,34 @@ pub struct Collected {
     pub terms: BTreeMap<(Hash, u32), Member>,
     /// Every data group that a reachable constructor or pattern mentions.
     pub data: BTreeMap<Hash, Vec<HData>>,
+    /// The name of each type in `data` (current, or `Name#hash`), as the environment has it.
+    pub data_names: BTreeMap<(Hash, u32), String>,
+}
+
+impl Collected {
+    /// Loads the data group `h` and the names of its types, unless it is already here.
+    pub fn add_data(&mut self, src: &dyn Source, h: Hash) -> Result<(), Diagnostic> {
+        if let Entry::Vacant(e) = self.data.entry(h) {
+            let group = src.data_group(&h)?;
+            for i in 0..group.len() as u32 {
+                self.data_names.insert((h, i), src.data_name(&h, i)?);
+            }
+            e.insert(group);
+        }
+        Ok(())
+    }
 }
 
 /// Loads everything `entry` reaches.
 pub fn collect(src: &dyn Source, entry: &HDef) -> Result<Collected, Diagnostic> {
     let mut c = Collected::default();
     let ph = alang_store::prelude_hash();
-    c.data.insert(ph, src.data_group(&ph)?);
+    c.add_data(src, ph)?;
     let mut refs = Refs::default();
     refs.core(&entry.body);
     loop {
         for h in std::mem::take(&mut refs.data) {
-            if let Entry::Vacant(e) = c.data.entry(h) {
-                e.insert(src.data_group(&h)?);
-            }
+            c.add_data(src, h)?;
         }
         let Some(h) = refs.terms.pop() else { break };
         if c.terms.contains_key(&(h, 0)) {

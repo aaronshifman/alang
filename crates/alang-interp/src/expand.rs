@@ -98,9 +98,7 @@ pub fn prepare_with_data(
     };
     let mut col = collect(cb, entry).map_err(|d| vec![d])?;
     for h in extra {
-        if !col.data.contains_key(h) {
-            col.data.insert(*h, cb.data_group(h).map_err(|d| vec![d])?);
-        }
+        col.add_data(cb, *h).map_err(|d| vec![d])?;
     }
     ex.resolve(&mut col, entry, true)?;
     let opts = LowerOptions {
@@ -480,6 +478,9 @@ fn absorb(into: &mut Collected, from: Collected) {
     }
     for (k, d) in from.data {
         into.data.entry(k).or_insert(d);
+    }
+    for (k, n) in from.data_names {
+        into.data_names.entry(k).or_insert(n);
     }
 }
 

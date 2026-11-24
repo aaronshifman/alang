@@ -143,3 +143,11 @@ fn eval_with_an_io_sends_splice_output_then_the_program_output_there() {
     assert_eq!(io.stdout, "gen\nmain\n");
     assert_eq!(r.outcome, EvalOutcome::Value("1".into()));
 }
+
+#[test]
+fn quoted_namespaced_constructors_splice_back() {
+    let c = cb("(data geo.Shape (geo.Circle Float) (geo.Square Float))\n\
+                (def mk (quote (geo.Circle 2.0)))\n\
+                (def c : geo.Shape (splice mk))");
+    assert_eq!(run(&c, "c").unwrap(), "(Circle 2.0)");
+}

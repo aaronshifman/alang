@@ -67,6 +67,21 @@ fn load_bytes(conn: &Connection, hash: Hash) -> DbResult<(Kind, Vec<u8>)> {
 }
 
 /// The display name of a member that has no current name.
+/// The environment's name for a constructor of the type named `type_name` (a current name, or
+/// `Name#hash` for an old version) from its hashed name, which is relative to the type's
+/// namespace: `geo.Circle` for `Circle` in `geo.Shape`, `geo.Circle#hash` in `geo.Shape#hash`.
+pub fn ctor_namer(type_name: &str) -> impl Fn(&str) -> String + '_ {
+    let (base, suffix) = match type_name.split_once('#') {
+        Some((b, s)) => (b, Some(s)),
+        None => (type_name, None),
+    };
+    let ns = namespace_of(base);
+    move |rel| match suffix {
+        Some(h) => format!("{}#{h}", qualify(ns, rel)),
+        None => qualify(ns, rel),
+    }
+}
+
 pub(crate) fn unnamed(conn: &Connection, m: MemberRef) -> DbResult<String> {
     if let Some(n) = crate::prelude::prelude_name(m) {
         return Ok(n.to_string());
@@ -140,16 +155,11 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         let d = &data_groups[&m.hash][m.idx as usize];
         let name = data_names[m].clone();
         let row = member(conn, *m)?.ok_or_else(|| internal("missing member row"))?;
+        let tname = name.clone();
+        let ctor_name = ctor_namer(&tname);
         let mut ctors = Vec::new();
         for (i, c) in d.ctors.iter().enumerate() {
-            // Hashed constructor names are relative to their type's namespace.
-            let type_ns = namespace_of(name.split('#').next().unwrap_or(&name));
-            let full = qualify(type_ns, &c.name);
-            let cname = if unnamed_members.contains(m) {
-                format!("{full}#{}", m.hash.short())
-            } else {
-                full
-            };
+            let cname = ctor_name(&c.name);
             let fields = c
                 .fields
                 .iter()

@@ -481,3 +481,13 @@ fn a_failing_law_over_a_non_regular_type_shrinks() {
     assert_eq!(status, Status::Failed);
     assert_eq!(ce.unwrap(), ["(PN (PL (MkPair2 0 0)))"]);
 }
+
+#[test]
+fn properties_over_a_namespaced_type_are_checked() {
+    let mut c = cb("(data geo.Shape (geo.Circle Int) (geo.Square Int))
+(def flip : (-> geo.Shape geo.Shape) (fn (s) (match s ((geo.Circle n) (geo.Square n)) ((geo.Square n) (geo.Circle n)))))
+(spec flip : (-> geo.Shape geo.Shape) (prop involutive (fn (s) (eq (flip (flip s)) s))))");
+    let r = run(&mut c, Scope::Stale);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].status, Status::Passed, "{:?}", r[0]);
+}

@@ -424,15 +424,19 @@ impl<'a> Lowerer<'a> {
                 "a constructor of the non-data type {ty:?}"
             )));
         };
-        let name = self
+        let rel = &self
             .c
             .data
             .get(group)
             .and_then(|g| g.get(*member as usize))
             .and_then(|d| d.ctors.get(index as usize))
             .ok_or_else(|| LowerError::Internal("a quoted constructor was not collected".into()))?
-            .name
-            .clone();
+            .name;
+        // The environment's name: the hashed one is relative to the type's namespace.
+        let ty_name = self.c.data_names.get(&(*group, *member)).ok_or_else(|| {
+            LowerError::Internal("a quoted constructor's type has no name".into())
+        })?;
+        let name = alang_store::ctor_namer(ty_name)(rel);
         Ok(self.code_ref(CodeRef::Ctor {
             ty: (*group, *member),
             index,

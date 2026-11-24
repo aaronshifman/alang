@@ -278,3 +278,129 @@ fn a_term_cannot_be_renamed_onto_a_laws_name() {
     let ds = c.rename(Kind::Term, "d", "e").unwrap_err();
     assert_eq!(ds[0].code, "store.name_exists");
 }
+
+fn failed(
+    c: &mut Codebase,
+    p: &alang_store::PropInfo,
+    m: Option<alang_store::MemberRef>,
+    status: &str,
+) {
+    c.record_check(&CheckRecord {
+        prop: p.member,
+        implementation: m,
+        status: status.into(),
+        trials: 1,
+        seed: 1,
+        counterexample: None,
+        fault: None,
+    })
+    .unwrap();
+}
+
+fn term_impl(c: &Codebase, p: &alang_store::PropInfo) -> alang_store::MemberRef {
+    let Implementation::Term(m) = c.implementation(p).unwrap() else {
+        panic!("no implementation")
+    };
+    m
+}
+
+#[test]
+fn a_spec_propertys_type_hides_the_implementation() {
+    let mut c = cb();
+    let d = c.define(REV_SPEC).unwrap();
+    assert_eq!(d.items[0].type_text, "(-> (List Int) Bool)");
+    assert_eq!(
+        c.view("rev/twice").unwrap().item.type_text,
+        "(-> (List Int) Bool)"
+    );
+    c.define("(law t true)").unwrap();
+    assert_eq!(c.view("t").unwrap().item.type_text, "Bool");
+    let ds = c
+        .define("(spec g : (-> Int Int) (prop bad (fn (x) x)))")
+        .unwrap_err();
+    assert!(
+        ds[0].message.contains("has type (forall (a) (-> a a))"),
+        "{}",
+        ds[0].message
+    );
+}
+
+#[test]
+fn a_law_and_a_spec_row_cannot_share_a_name() {
+    let mut c = cb();
+    c.define("(spec f : (-> Int Int) (prop a (fn () true)))")
+        .unwrap();
+    assert_eq!(err(&mut c, "(law f/a true)").0, "store.name_exists");
+    assert_eq!(
+        err(
+            &mut c,
+            "(spec h : (-> Int Int) (prop a (fn () true)))\n(law h/a true)"
+        )
+        .0,
+        "store.name_exists"
+    );
+    c.define("(law g/b true)").unwrap();
+    assert_eq!(
+        err(&mut c, "(spec g : (-> Int Int) (prop b (fn () true)))").0,
+        "store.name_exists"
+    );
+}
+
+#[test]
+fn a_type_mismatch_is_a_todo_entry() {
+    let mut c = cb();
+    c.define("(spec f : (forall (a) (-> a a)) (prop p (fn () true)))")
+        .unwrap();
+    c.define("(def f (fn (x) 1))").unwrap();
+    let todo = c.todo().unwrap();
+    assert_eq!(todo.len(), 1);
+    assert_eq!((todo[0].kind, todo[0].name.as_str()), (Kind::Term, "f"));
+    assert!(
+        todo[0].reason.starts_with("spec.type_mismatch"),
+        "{}",
+        todo[0].reason
+    );
+}
+
+#[test]
+fn a_failing_law_is_a_todo_entry_for_the_law() {
+    let mut c = cb();
+    c.define("(law t true)").unwrap();
+    let p = c.props().unwrap().remove(0);
+    failed(&mut c, &p, None, "failed");
+    let todo = c.todo().unwrap();
+    assert_eq!((todo[0].kind, todo[0].name.as_str()), (Kind::Law, "t"));
+    assert_eq!(todo[0].reason, "spec.failed: t");
+}
+
+#[test]
+fn budget_exceeded_counts_as_failed_and_passed_does_not() {
+    let mut c = cb();
+    c.define("(spec f : (-> Int Int) (prop a (fn () true)) (prop b (fn () (eq 1 1))))")
+        .unwrap();
+    c.define("(def f (fn (x) x))").unwrap();
+    let ps = c.props().unwrap();
+    let m = term_impl(&c, &ps[0]);
+    failed(&mut c, &ps[0], Some(m), "passed");
+    assert!(c.todo().unwrap().is_empty());
+    failed(&mut c, &ps[1], Some(m), "budget_exceeded");
+    assert_eq!(c.todo().unwrap()[0].reason, "spec.failed: f/b");
+    failed(&mut c, &ps[0], Some(m), "failed");
+    let todo = c.todo().unwrap();
+    assert_eq!(todo.len(), 1);
+    assert_eq!(todo[0].reason, "spec.failed: f/a, f/b");
+}
+
+#[test]
+fn an_old_failure_does_not_show_after_the_implementation_changes() {
+    let mut c = cb();
+    c.define(REV_SPEC).unwrap();
+    c.define("(def rev (fn (xs) xs))").unwrap();
+    let p = c.props().unwrap().remove(0);
+    let m = term_impl(&c, &p);
+    failed(&mut c, &p, Some(m), "failed");
+    assert_eq!(c.todo().unwrap().len(), 1);
+    c.update("rev", "(def rev (fn (ys) (match ys ((Nil) (Nil)) (_ ys))))")
+        .unwrap();
+    assert!(c.todo().unwrap().is_empty());
+}

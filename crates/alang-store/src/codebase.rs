@@ -16,7 +16,7 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
-use crate::props::{bind_prop, check_prop_names, prepare_props, store_prop};
+use crate::props::{bind_prop, check_prop_names, prepare_props, shown_prop_type, store_prop};
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_term, rename_type};
 use crate::suggest_name;
@@ -1152,7 +1152,7 @@ impl Codebase {
             Kind::Spec | Kind::Law => load_term_group(&self.conn, m.hash)?
                 .get(m.idx as usize)
                 .and_then(|d| def_scheme(d, m.hash, &view.data_names).ok())
-                .map(|s| type_text(&s.to_surface()))
+                .map(|s| shown_prop_type(kind, &s))
                 .unwrap_or_default(),
             Kind::Data => {
                 let arity = match view.data_names.get(&m).and_then(|n| view.env.data(n)) {
@@ -1311,9 +1311,10 @@ impl Codebase {
         Ok(out)
     }
 
-    /// Every current name with its canonical source: data types, terms, laws, then specs (one form per
-    /// specified definition), each sorted by name. Fails with `export.todo_pending` while todo has entries, because those names
-    /// point at old, unnamed members that source text cannot express.
+    /// Every current name with its canonical source: data types, terms, laws, then specs (one
+    /// form per specified definition), each sorted by name. Fails with `export.todo_pending`
+    /// while todo has entries, because those names point at old, unnamed members that source
+    /// text cannot express.
     pub fn sources(&self) -> Result<Vec<Source>, Diagnostic> {
         let pending = todos(&self.conn)?;
         if !pending.is_empty() {

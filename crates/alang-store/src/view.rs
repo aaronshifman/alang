@@ -167,6 +167,11 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         let d = &data_groups[&m.hash][m.idx as usize];
         let name = data_names[m].clone();
         let row = member(conn, *m)?.ok_or_else(|| internal("missing member row"))?;
+        if d.row_params != 0 || d.ctors.iter().any(|c| c.row_vars != 0) {
+            return Err(internal(format!(
+                "data type {name} has row parameters: it was made by a newer alang"
+            )));
+        }
         let ctor_name = ctor_namer(&name);
         let mut ctors = Vec::new();
         for (i, c) in d.ctors.iter().enumerate() {
@@ -174,12 +179,12 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
             let fields = c
                 .fields
                 .iter()
-                .map(|f| to_ty(f, m.hash, &data_names, None))
+                .map(|f| to_ty(f, m.hash, &data_names))
                 .collect::<DbResult<Vec<_>>>()?;
             let result = c
                 .result
                 .iter()
-                .map(|r| to_ty(r, m.hash, &data_names, None))
+                .map(|r| to_ty(r, m.hash, &data_names))
                 .collect::<DbResult<Vec<_>>>()?;
             let scheme = Scheme {
                 vars: (0..c.vars)
@@ -219,6 +224,10 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         let def = &term_groups[&m.hash][m.idx as usize];
         env.globals
             .insert(n.clone(), def_scheme(def, m.hash, &data_names)?);
+        let effects = labels(&def.effects)?;
+        if !effects.is_empty() {
+            env.effects.insert(n.clone(), effects);
+        }
     }
     Ok(View {
         env,
@@ -247,33 +256,38 @@ pub(crate) fn def_scheme(
             sendable: *s,
         })
         .collect();
-    // Rows are not stored yet: each arrow gets its own quantified row.
-    let mut rows = 0;
-    let ty = to_ty(&def.scheme.ty, group, names, Some(&mut rows))?;
-    Ok(Scheme { vars, rows, ty })
+    let ty = to_ty(&def.scheme.ty, group, names)?;
+    Ok(Scheme {
+        vars,
+        rows: def.scheme.rows,
+        ty,
+    })
 }
 
-/// With `rows`, each arrow gets a fresh `RowGen` (counted up in `rows`); without, arrows are pure
-/// (data constructor fields and results).
-fn to_ty(
-    t: &HTy,
-    group: Hash,
-    names: &HashMap<MemberRef, String>,
-    mut rows: Option<&mut u32>,
-) -> DbResult<Ty> {
+/// A stored label set (names in canonical order, checked when decoded).
+fn labels(names: &[String]) -> DbResult<Labels> {
+    names.iter().try_fold(Labels::EMPTY, |acc, n| {
+        Labels::from_name(n)
+            .map(|l| acc.union(l))
+            .ok_or_else(|| internal(format!("unknown effect label {n}")))
+    })
+}
+
+fn to_ty(t: &HTy, group: Hash, names: &HashMap<MemberRef, String>) -> DbResult<Ty> {
     Ok(match t {
         HTy::Gen(i) => Ty::Gen(*i),
-        HTy::Fun(a, r) => {
-            let a = to_ty(a, group, names, rows.as_deref_mut())?;
-            let e = match rows.as_deref_mut() {
-                Some(k) => {
-                    *k += 1;
-                    Ty::open_row(Labels::EMPTY, Ty::RowGen(*k - 1))
-                }
-                None => Ty::pure_row(),
-            };
-            let r = to_ty(r, group, names, rows)?;
-            Ty::arrow(a, e, r)
+        HTy::RowGen(j) => Ty::RowGen(*j),
+        HTy::Fun(a, e, r) => Ty::arrow(
+            to_ty(a, group, names)?,
+            to_ty(e, group, names)?,
+            to_ty(r, group, names)?,
+        ),
+        HTy::Row(ls, tail) => {
+            let l = labels(ls)?;
+            match tail {
+                None => Ty::Row(l, None),
+                Some(t) => Ty::open_row(l, to_ty(t, group, names)?),
+            }
         }
         HTy::Con(r, args) => {
             let name = match r {
@@ -296,7 +310,7 @@ fn to_ty(
             Ty::Con(
                 name,
                 args.iter()
-                    .map(|a| to_ty(a, group, names, rows.as_deref_mut()))
+                    .map(|a| to_ty(a, group, names))
                     .collect::<DbResult<Vec<_>>>()?,
             )
         }

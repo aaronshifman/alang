@@ -103,6 +103,7 @@ pub fn precondition(def: &HDef) -> Option<HDef> {
     Some(HDef {
         scheme: def.scheme.clone(),
         tyvars: def.tyvars.clone(),
+        effects: def.effects.clone(),
         body: pre_of(&def.body)?,
     })
 }

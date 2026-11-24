@@ -10,6 +10,7 @@ use crate::errors::{not_first_order, not_sendable};
 use crate::print::{Namer, type_text};
 
 use crate::core::Core;
+use crate::effects::Labels;
 use crate::env::Env;
 use crate::finalize::Finalizer;
 use crate::infer::{Checker, Owner, TvRef, is_value};
@@ -51,6 +52,7 @@ pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<
             ty,
         },
         tyvars,
+        effects: Labels::EMPTY,
         body,
     })
 }
@@ -63,6 +65,9 @@ pub struct CheckedDef {
     /// Definition-wide type parameters, referred to as `Gen(i)` in `body`. The first
     /// `scheme.vars.len()` are the scheme's; the rest belong to generalized inner `let`s.
     pub tyvars: Vec<SchemeVar>,
+    /// The labels evaluating the definition performs: a non-value's body runs on first use.
+    /// Empty for now (Task 5 computes it).
+    pub effects: Labels,
     pub body: Core,
 }
 
@@ -437,6 +442,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
             name: p.name,
             scheme,
             tyvars,
+            effects: Labels::EMPTY,
             body,
         });
     }

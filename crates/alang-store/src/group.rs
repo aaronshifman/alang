@@ -88,16 +88,22 @@ pub fn hash_term_group(mut members: Vec<HDef>) -> (HashedGroup<HDef>, Vec<u32>) 
 
 fn renumber_ty(t: &mut HTy, idx: &[u32]) {
     match t {
-        HTy::Gen(_) => {}
+        HTy::Gen(_) | HTy::RowGen(_) => {}
         HTy::Con(r, args) => {
             if let TyRef::Local(i) = r {
                 *i = idx[*i as usize];
             }
             args.iter_mut().for_each(|a| renumber_ty(a, idx));
         }
-        HTy::Fun(a, r) => {
+        HTy::Fun(a, e, r) => {
             renumber_ty(a, idx);
+            renumber_ty(e, idx);
             renumber_ty(r, idx);
+        }
+        HTy::Row(_, tail) => {
+            if let Some(t) = tail {
+                renumber_ty(t, idx);
+            }
         }
     }
 }
@@ -141,9 +147,10 @@ fn renumber_core(c: &mut HCore, idx: &[u32]) {
 
 fn ty_has_local(t: &HTy) -> bool {
     match t {
-        HTy::Gen(_) => false,
+        HTy::Gen(_) | HTy::RowGen(_) => false,
         HTy::Con(r, args) => matches!(r, TyRef::Local(_)) || args.iter().any(ty_has_local),
-        HTy::Fun(a, r) => ty_has_local(a) || ty_has_local(r),
+        HTy::Fun(a, e, r) => ty_has_local(a) || ty_has_local(e) || ty_has_local(r),
+        HTy::Row(_, tail) => tail.as_deref().is_some_and(ty_has_local),
     }
 }
 

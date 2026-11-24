@@ -1,0 +1,82 @@
+use std::path::{Path, PathBuf};
+
+use alang_store::*;
+
+const LEGACY: &str = include_str!("fixtures/legacy-v0.sql");
+
+fn temp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("alang-effects-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// An image in the format before V3, built from the fixture's SQL dump.
+fn legacy_image(dir: &Path) -> PathBuf {
+    let p = dir.join("old.alang");
+    let c = rusqlite::Connection::open(&p).unwrap();
+    c.execute_batch(LEGACY).unwrap();
+    p
+}
+
+fn user_version(p: &Path) -> i64 {
+    rusqlite::Connection::open(p)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn an_old_image_needs_migration() {
+    let d = temp("old");
+    let p = legacy_image(&d);
+    let e = Codebase::open(&p).err().expect("an old image is refused");
+    assert_eq!(e.code, "store.needs_migration");
+    assert!(e.message.contains("alang migrate"), "{}", e.message);
+    assert_eq!(user_version(&p), 0, "refusing changes nothing");
+}
+
+#[test]
+fn a_new_image_is_stamped_with_the_current_version() {
+    let d = temp("new");
+    let p = d.join("new.alang");
+    Codebase::open(&p).unwrap();
+    assert_eq!(user_version(&p), 1);
+    // And it opens again.
+    Codebase::open(&p).unwrap();
+}
+
+#[test]
+fn open_legacy_reads_an_old_image_without_changing_it() {
+    let d = temp("legacy");
+    let p = legacy_image(&d);
+    let before = std::fs::read(&p).unwrap();
+    let c = Codebase::open_legacy(&p).unwrap();
+    let names: Vec<String> = c.sources().unwrap().into_iter().map(|s| s.name).collect();
+    for n in ["geo.area", "geo.total", "geo.Shape", "geo.loud"] {
+        assert!(names.iter().any(|m| m == n), "{n} in {names:?}");
+    }
+    let area = c.ls("geo.area").unwrap();
+    assert_eq!(area[0].type_text, "(-> geo.Shape Int)");
+    drop(c);
+    assert_eq!(std::fs::read(&p).unwrap(), before);
+}
+
+#[test]
+fn rows_are_part_of_a_definition_s_hash() {
+    let mut a = Codebase::open_in_memory().unwrap();
+    let mut b = Codebase::open_in_memory().unwrap();
+    let ha = a
+        .define("(def f : (-> Int (! [] Int)) (fn (x) x))")
+        .unwrap()
+        .items[0]
+        .hash;
+    let hb = b
+        .define("(def f : (-> Int (! [io] Int)) (fn (x) x))")
+        .unwrap()
+        .items[0]
+        .hash;
+    assert_ne!(ha, hb);
+    // The stored type keeps its rows.
+    assert_eq!(b.ls("f").unwrap()[0].type_text, "(-> Int (! [io] Int))");
+}

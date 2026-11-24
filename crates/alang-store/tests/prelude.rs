@@ -177,7 +177,7 @@ fn the_prelude_hash_is_pinned() {
     // Changing PRELUDE changes every image's prelude hash. Update this deliberately.
     assert_eq!(
         format!("{}", prelude_hash()),
-        "41a50f2fdad7ce2739cfd01481ab593eee5f862717204472b1d32b6845d03126"
+        "5adc1ee582e4fce8a6598cb0bbbfc95d50220fd051212a0714077d5fe3aecd0a"
     );
 }
 

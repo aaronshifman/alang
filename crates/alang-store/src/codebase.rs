@@ -1029,6 +1029,19 @@ impl Codebase {
         Ok(Codebase { conn })
     }
 
+    /// Opens an image of any format read-only, without setting it up: for `alang migrate`, which
+    /// exports it. Writing through the result fails. Groups in the old format decode with
+    /// closed empty rows.
+    pub fn open_legacy(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(internal)?;
+        Self::wait_when_busy(&conn)?;
+        Ok(Codebase { conn })
+    }
+
     pub fn open_in_memory() -> Result<Codebase, Diagnostic> {
         let conn = Connection::open_in_memory().map_err(internal)?;
         Self::wait_when_busy(&conn)?;

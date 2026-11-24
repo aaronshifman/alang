@@ -6,12 +6,15 @@ fn sample_def() -> HDef {
         scheme: HScheme {
             first_order: vec![true],
             sendable: vec![false],
+            rows: 0,
             ty: HTy::Fun(
                 Box::new(HTy::Gen(0)),
+                Box::new(HTy::Row(vec![], None)),
                 Box::new(HTy::Con(TyRef::Builtin("Bool".into()), vec![])),
             ),
         },
         tyvars: vec![true],
+        effects: vec![],
         body: HCore::Lam {
             param_ty: HTy::Gen(0),
             body: Box::new(HCore::App(
@@ -32,7 +35,7 @@ fn sample_def() -> HDef {
 fn encoding_is_deterministic_and_distinguishes_values() {
     let a = encode_term_group(&[sample_def()]);
     assert_eq!(a, encode_term_group(&[sample_def()]));
-    assert!(a.starts_with(b"\x13\x00\x00\x00alang/term-group/v1"));
+    assert!(a.starts_with(b"\x13\x00\x00\x00alang/term-group/v2"));
     let mut other = sample_def();
     other.tyvars = vec![false];
     assert_ne!(a, encode_term_group(&[other]));
@@ -44,9 +47,11 @@ fn floats_are_encoded_by_bits() {
         scheme: HScheme {
             first_order: vec![],
             sendable: vec![],
+            rows: 0,
             ty: HTy::Con(TyRef::Builtin("Float".into()), vec![]),
         },
         tyvars: vec![],
+        effects: vec![],
         body: HCore::Lit(Lit::Float(x)),
     };
     assert_ne!(encode_term_group(&[d(0.0)]), encode_term_group(&[d(-0.0)]));
@@ -56,10 +61,12 @@ fn floats_are_encoded_by_bits() {
 fn placeholder_mode_hides_local_indices() {
     let refer = |i: u32| HData {
         params: 0,
+        row_params: 0,
         tag: None,
         ctors: vec![HCtor {
             name: "C".into(),
             vars: 0,
+            row_vars: 0,
             fields: vec![HTy::Con(TyRef::Local(i), vec![])],
             result: vec![],
         }],
@@ -74,17 +81,20 @@ fn placeholder_mode_hides_local_indices() {
 fn sample_data() -> HData {
     HData {
         params: 1,
+        row_params: 0,
         tag: None,
         ctors: vec![
             HCtor {
                 name: "Nil".into(),
                 vars: 1,
+                row_vars: 0,
                 fields: vec![],
                 result: vec![HTy::Gen(0)],
             },
             HCtor {
                 name: "Cons".into(),
                 vars: 1,
+                row_vars: 0,
                 fields: vec![HTy::Gen(0), HTy::Con(TyRef::Local(0), vec![HTy::Gen(0)])],
                 result: vec![HTy::Gen(0)],
             },
@@ -101,9 +111,11 @@ fn decoding_inverts_encoding() {
         scheme: HScheme {
             first_order: vec![],
             sendable: vec![],
+            rows: 0,
             ty: HTy::Con(TyRef::Data { group, index: 0 }, vec![]),
         },
         tyvars: vec![false, true],
+        effects: vec![],
         body: HCore::Let {
             tparams: vec![1],
             value: Box::new(HCore::Match {
@@ -179,15 +191,21 @@ fn deeply_nested_input_is_an_error_not_a_stack_overflow() {
 fn legitimately_deep_values_round_trip() {
     let mut ty = HTy::Gen(0);
     for _ in 0..1000 {
-        ty = HTy::Fun(Box::new(HTy::Gen(0)), Box::new(ty));
+        ty = HTy::Fun(
+            Box::new(HTy::Gen(0)),
+            Box::new(HTy::Row(vec![], None)),
+            Box::new(ty),
+        );
     }
     let d = HDef {
         scheme: HScheme {
             first_order: vec![false],
             sendable: vec![false],
+            rows: 0,
             ty,
         },
         tyvars: vec![],
+        effects: vec![],
         body: HCore::Lit(Lit::Unit),
     };
     let bytes = encode_term_group(std::slice::from_ref(&d));
@@ -200,9 +218,15 @@ fn sendable_flags_round_trip_and_leave_old_encodings_alone() {
         scheme: HScheme {
             first_order: vec![true, false],
             sendable,
-            ty: HTy::Fun(Box::new(HTy::Gen(0)), Box::new(HTy::Gen(1))),
+            rows: 0,
+            ty: HTy::Fun(
+                Box::new(HTy::Gen(0)),
+                Box::new(HTy::Row(vec![], None)),
+                Box::new(HTy::Gen(1)),
+            ),
         },
         tyvars: vec![],
+        effects: vec![],
         body: HCore::Lit(Lit::Unit),
     };
     let plain = encode_term_group(&[def(vec![false, false])]);
@@ -215,4 +239,21 @@ fn sendable_flags_round_trip_and_leave_old_encodings_alone() {
         decode_term_group(&flagged).unwrap()[0],
         def(vec![false, true])
     );
+}
+
+#[test]
+fn rows_round_trip() {
+    let mut d = sample_def();
+    d.scheme.rows = 1;
+    d.scheme.ty = HTy::Fun(
+        Box::new(HTy::Gen(0)),
+        Box::new(HTy::Row(
+            vec!["io".into(), "exn".into()],
+            Some(Box::new(HTy::RowGen(0))),
+        )),
+        Box::new(HTy::Con(TyRef::Builtin("Bool".into()), vec![])),
+    );
+    d.effects = vec!["st".into()];
+    let bytes = encode_term_group(std::slice::from_ref(&d));
+    assert_eq!(decode_term_group(&bytes).unwrap(), vec![d]);
 }

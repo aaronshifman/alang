@@ -7,8 +7,12 @@ use alang_syntax::Lit;
 use crate::hash::Hash;
 use crate::hir::*;
 
-pub(crate) const DATA_DOMAIN: &str = "alang/data-group/v1";
-pub(crate) const TERM_DOMAIN: &str = "alang/term-group/v1";
+pub(crate) const DATA_DOMAIN: &str = "alang/data-group/v2";
+pub(crate) const TERM_DOMAIN: &str = "alang/term-group/v2";
+/// The domains before effect rows (V3): two-field arrows, no rows, no evaluation effects. Only
+/// decoded, for `alang migrate`.
+pub(crate) const DATA_DOMAIN_V1: &str = "alang/data-group/v1";
+pub(crate) const TERM_DOMAIN_V1: &str = "alang/term-group/v1";
 
 pub(crate) struct Enc {
     pub buf: Vec<u8>,
@@ -122,10 +126,29 @@ impl Enc {
                 self.ty_ref(r);
                 self.tys(args);
             }
-            HTy::Fun(a, r) => {
+            HTy::Fun(a, e, r) => {
                 self.u8(2);
                 self.ty(a);
+                self.ty(e);
                 self.ty(r);
+            }
+            HTy::Row(labels, tail) => {
+                self.u8(3);
+                self.len(labels.len());
+                for l in labels {
+                    self.str(l);
+                }
+                match tail {
+                    None => self.u8(0),
+                    Some(t) => {
+                        self.u8(1);
+                        self.ty(t);
+                    }
+                }
+            }
+            HTy::RowGen(i) => {
+                self.u8(4);
+                self.u32(*i);
             }
         }
     }
@@ -267,6 +290,7 @@ impl Enc {
 
     pub fn data(&mut self, d: &HData) {
         self.u32(d.params);
+        self.u32(d.row_params);
         match &d.tag {
             None => self.u8(0),
             Some(t) => {
@@ -278,6 +302,7 @@ impl Enc {
         for c in &d.ctors {
             self.str(&c.name);
             self.u32(c.vars);
+            self.u32(c.row_vars);
             self.tys(&c.fields);
             self.tys(&c.result);
         }
@@ -285,8 +310,13 @@ impl Enc {
 
     pub fn def(&mut self, d: &HDef) {
         self.flags(&d.scheme.first_order, &d.scheme.sendable);
+        self.u32(d.scheme.rows);
         self.ty(&d.scheme.ty);
         self.bools(&d.tyvars);
+        self.len(d.effects.len());
+        for l in &d.effects {
+            self.str(l);
+        }
         self.core(&d.body);
     }
 }

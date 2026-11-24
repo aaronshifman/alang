@@ -4,10 +4,12 @@ use alang_store::*;
 fn member(name: &str, refers: u32) -> HData {
     HData {
         params: 0,
+        row_params: 0,
         tag: None,
         ctors: vec![HCtor {
             name: name.into(),
             vars: 0,
+            row_vars: 0,
             fields: vec![HTy::Con(TyRef::Local(refers), vec![])],
             result: vec![],
         }],
@@ -45,9 +47,11 @@ fn single_member_groups() {
         scheme: HScheme {
             first_order: vec![],
             sendable: vec![],
+            rows: 0,
             ty: HTy::Con(TyRef::Builtin("Int".into()), vec![]),
         },
         tyvars: vec![],
+        effects: vec![],
         body: HCore::Ref {
             target: TermRef::Local(0),
             inst: vec![],

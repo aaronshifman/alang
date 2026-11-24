@@ -144,22 +144,56 @@ CREATE TABLE IF NOT EXISTS libs (
   state BLOB NOT NULL, source TEXT NOT NULL);
 ";
 
+/// The image format: 1 = effect rows (V3). Images without it (0) need `alang migrate`.
+pub(crate) const IMAGE_VERSION: i64 = 1;
+
+pub(crate) fn needs_migration(found: i64) -> Diagnostic {
+    Diagnostic::new(
+        "store.needs_migration",
+        format!(
+            "this image was made by an older alang (image format {found}, now {IMAGE_VERSION}); \
+             run `alang migrate OLD NEW` to copy it into a new file in the current format"
+        ),
+    )
+    .hint("the old file is left untouched; open the new one afterwards")
+}
+
+fn user_version(conn: &Connection) -> DbResult<i64> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(internal)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> DbResult<bool> {
+    conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
+        .and_then(|mut s| s.exists(params![name]))
+        .map_err(internal)
+}
+
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {
-    conn.execute_batch(SCHEMA).map_err(internal)?;
-    if has_column(conn, "checks", "discarded")? && has_column(conn, "checks", "evidence")? {
-        return Ok(());
+    let found = user_version(conn)?;
+    if found < IMAGE_VERSION && table_exists(conn, "groups")? {
+        return Err(needs_migration(found));
     }
-    // An old image: migrate under a write lock, checking again inside it, so two processes
-    // opening the same image at once cannot both add a column. All or nothing.
-    conn.execute_batch("BEGIN IMMEDIATE").map_err(internal)?;
-    let migrated = migrate_checks(conn);
-    let end = if migrated.is_ok() {
-        "COMMIT"
-    } else {
-        "ROLLBACK"
-    };
-    conn.execute_batch(end).map_err(internal)?;
-    migrated
+    conn.execute_batch(SCHEMA).map_err(internal)?;
+    if !has_column(conn, "checks", "discarded")? || !has_column(conn, "checks", "evidence")? {
+        // An old image: migrate under a write lock, checking again inside it, so two processes
+        // opening the same image at once cannot both add a column. All or nothing.
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(internal)?;
+        let migrated = migrate_checks(conn);
+        let end = if migrated.is_ok() {
+            "COMMIT"
+        } else {
+            "ROLLBACK"
+        };
+        conn.execute_batch(end).map_err(internal)?;
+        migrated?;
+    }
+    // Stamp a fresh image; a current one is not written on every open.
+    if found < IMAGE_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version = {IMAGE_VERSION}"))
+            .map_err(internal)?;
+    }
+    Ok(())
 }
 
 /// Adds the columns that older images' `checks` table lacks.

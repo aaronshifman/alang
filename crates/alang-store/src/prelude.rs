@@ -84,8 +84,24 @@ pub(crate) fn prelude_member(name: &str) -> Option<MemberRef> {
         .map(|(_, m, ..)| *m)
 }
 
-/// The prelude type name of a member.
+/// The prelude's group hash in images made before V3 (`alang migrate` reads them).
+const LEGACY_PRELUDE: &str = "41a50f2fdad7ce2739cfd01481ab593eee5f862717204472b1d32b6845d03126";
+
+/// The legacy prelude's members, by index. The order is not the current one: members are
+/// ordered by their encoding, which V3 changed.
+const LEGACY_ORDER: [&str; 6] = ["Pair", "Result", "IoError", "Either", "Option", "FileInfo"];
+
+fn legacy_prelude_hash() -> Hash {
+    static H: OnceLock<Hash> = OnceLock::new();
+    *H.get_or_init(|| Hash::from_hex(LEGACY_PRELUDE).expect("a valid hash"))
+}
+
+/// The prelude type name of a member: of the current prelude, or of the prelude in images made
+/// before V3.
 pub(crate) fn prelude_name(m: MemberRef) -> Option<&'static str> {
+    if m.hash == legacy_prelude_hash() {
+        return LEGACY_ORDER.get(m.idx as usize).copied();
+    }
     prelude()
         .members
         .iter()
@@ -240,4 +256,31 @@ pub(crate) fn check_conflicts(conn: &Connection) -> DbResult<()> {
         "export it with the alang version that wrote it, rename these current names in the text \
          tree, and import the tree into a new codebase",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_legacy_prelude_names_every_prelude_type() {
+        let mut names: Vec<&str> = (0..LEGACY_ORDER.len() as u32)
+            .map(|idx| {
+                prelude_name(MemberRef {
+                    hash: legacy_prelude_hash(),
+                    idx,
+                })
+                .unwrap()
+            })
+            .collect();
+        names.sort();
+        let mut current: Vec<&str> = prelude_members().map(|(n, _)| n).collect();
+        current.sort();
+        assert_eq!(names, current);
+        let past = MemberRef {
+            hash: legacy_prelude_hash(),
+            idx: LEGACY_ORDER.len() as u32,
+        };
+        assert_eq!(prelude_name(past), None);
+    }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::effects::Labels;
 use crate::ty::{Scheme, Ty};
 use crate::unify::ConInfo;
 
@@ -105,6 +106,8 @@ pub struct Env {
     pub ctors: BTreeMap<String, (String, usize)>,
     pub builtins: BTreeMap<String, Scheme>,
     pub globals: BTreeMap<String, Scheme>,
+    /// Evaluation labels of non-value globals, only when non-empty.
+    pub effects: BTreeMap<String, Labels>,
 }
 
 impl Env {
@@ -119,6 +122,7 @@ impl Env {
             ctors: BTreeMap::new(),
             builtins: BTreeMap::new(),
             globals: BTreeMap::new(),
+            effects: BTreeMap::new(),
         };
         crate::prelude::add_prelude(&mut env);
         env.builtins = crate::builtins::builtin_schemes(&env);

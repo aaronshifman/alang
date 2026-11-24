@@ -23,14 +23,20 @@ fn data_ref(r: &TyRef, group: Hash) -> Option<MemberRef> {
 
 pub(crate) fn ty_refs(t: &HTy, group: Hash, out: &mut BTreeSet<MemberRef>) {
     match t {
-        HTy::Gen(_) => {}
+        HTy::Gen(_) | HTy::RowGen(_) => {}
         HTy::Con(r, args) => {
             out.extend(data_ref(r, group));
             args.iter().for_each(|a| ty_refs(a, group, out));
         }
-        HTy::Fun(a, r) => {
+        HTy::Fun(a, e, r) => {
             ty_refs(a, group, out);
+            ty_refs(e, group, out);
             ty_refs(r, group, out);
+        }
+        HTy::Row(_, tail) => {
+            if let Some(t) = tail {
+                ty_refs(t, group, out);
+            }
         }
     }
 }
@@ -126,9 +132,15 @@ fn pat_refs(p: &HPat, group: Hash, out: &mut BTreeSet<MemberRef>) {
 pub(crate) fn normalize_ty(t: &HTy, group: Hash, map: &HashMap<MemberRef, MemberRef>) -> HTy {
     match t {
         HTy::Gen(i) => HTy::Gen(*i),
-        HTy::Fun(a, r) => HTy::Fun(
+        HTy::RowGen(i) => HTy::RowGen(*i),
+        HTy::Fun(a, e, r) => HTy::Fun(
             Box::new(normalize_ty(a, group, map)),
+            Box::new(normalize_ty(e, group, map)),
             Box::new(normalize_ty(r, group, map)),
+        ),
+        HTy::Row(ls, tail) => HTy::Row(
+            ls.clone(),
+            tail.as_ref().map(|t| Box::new(normalize_ty(t, group, map))),
         ),
         HTy::Con(r, args) => {
             let r = match data_ref(r, group) {
@@ -152,6 +164,7 @@ pub(crate) fn normalize_ty(t: &HTy, group: Hash, map: &HashMap<MemberRef, Member
 pub(crate) fn normalize_data(d: &HData, group: Hash, map: &HashMap<MemberRef, MemberRef>) -> HData {
     HData {
         params: d.params,
+        row_params: d.row_params,
         tag: d.tag.clone(),
         ctors: d
             .ctors
@@ -159,6 +172,7 @@ pub(crate) fn normalize_data(d: &HData, group: Hash, map: &HashMap<MemberRef, Me
             .map(|c| HCtor {
                 name: c.name.clone(),
                 vars: c.vars,
+                row_vars: c.row_vars,
                 fields: c
                     .fields
                     .iter()
@@ -182,6 +196,7 @@ pub(crate) fn normalize_scheme(
     HScheme {
         first_order: s.first_order.clone(),
         sendable: s.sendable.clone(),
+        rows: s.rows,
         ty: normalize_ty(&s.ty, group, map),
     }
 }
@@ -202,12 +217,14 @@ mod tests {
             scheme: HScheme {
                 first_order: vec![],
                 sendable: vec![],
+                rows: 0,
                 ty: con(TyRef::Data {
                     group: other,
                     index: 2,
                 }),
             },
             tyvars: vec![],
+            effects: vec![],
             body: HCore::App(
                 Box::new(HCore::Ref {
                     target: TermRef::Local(1),

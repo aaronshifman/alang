@@ -213,6 +213,7 @@ impl Expander<'_> {
         let entry = HDef {
             scheme: m.def.scheme.clone(),
             tyvars: m.def.tyvars.clone(),
+            effects: m.def.effects.clone(),
             body: globalize(e, key.0),
         };
         self.active.push(key);

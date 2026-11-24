@@ -83,9 +83,11 @@ impl Harness {
             scheme: HScheme {
                 first_order: vec![],
                 sendable: vec![],
+                rows: 0,
                 ty: builtin("Bool"),
             },
             tyvars: vec![],
+            effects: vec![],
             body,
         };
         let prog = prepare_with_data(

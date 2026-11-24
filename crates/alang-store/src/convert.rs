@@ -80,9 +80,19 @@ impl Ctx<'_> {
         Ok(match t {
             Ty::Gen(i) => HTy::Gen(*i),
             Ty::Con(n, args) => HTy::Con(self.ty_ref(n)?, self.tys(args)?),
-            // Rows are not hashed yet.
-            Ty::Fun(a, _, r) => HTy::Fun(Box::new(self.ty(a)?), Box::new(self.ty(r)?)),
-            Ty::Var(_) | Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => {
+            Ty::Fun(a, e, r) => HTy::Fun(
+                Box::new(self.ty(a)?),
+                Box::new(self.ty(e)?),
+                Box::new(self.ty(r)?),
+            ),
+            Ty::Row(l, tail) => HTy::Row(
+                l.names().into_iter().map(str::to_string).collect(),
+                tail.as_deref()
+                    .map(|t| self.ty(t).map(Box::new))
+                    .transpose()?,
+            ),
+            Ty::RowGen(j) => HTy::RowGen(*j),
+            Ty::Var(_) | Ty::Skolem(..) => {
                 return Err(HashError::Unfinalized);
             }
         })
@@ -103,6 +113,7 @@ impl Ctx<'_> {
                 Ok(HCtor {
                     name: relative(ns, &c.name),
                     vars: c.scheme.vars.len() as u32,
+                    row_vars: 0,
                     fields: self.tys(&c.fields)?,
                     result: self.tys(&c.result)?,
                 })
@@ -110,6 +121,7 @@ impl Ctx<'_> {
             .collect::<R<Vec<_>>>()?;
         Ok(HData {
             params: d.params.len() as u32,
+            row_params: 0,
             tag: d
                 .ctors
                 .is_empty()
@@ -123,9 +135,11 @@ impl Ctx<'_> {
             scheme: HScheme {
                 first_order: d.scheme.vars.iter().map(|v| v.first_order).collect(),
                 sendable: d.scheme.vars.iter().map(|v| v.sendable).collect(),
+                rows: d.scheme.rows,
                 ty: self.ty(&d.scheme.ty)?,
             },
             tyvars: d.tyvars.iter().map(|v| v.first_order).collect(),
+            effects: d.effects.names().into_iter().map(str::to_string).collect(),
             body: self.core(&d.body, &mut Vec::new())?,
         })
     }

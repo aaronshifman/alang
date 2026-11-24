@@ -28,8 +28,13 @@ pub enum TermRef {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HTy {
     Gen(u32),
+    /// A quantified row variable: only a row's tail.
+    RowGen(u32),
     Con(TyRef, Vec<HTy>),
-    Fun(Box<HTy>, Box<HTy>),
+    /// Argument, effect row, result.
+    Fun(Box<HTy>, Box<HTy>, Box<HTy>),
+    /// An effect row: label names in canonical order (`Labels::names`), and a tail.
+    Row(Vec<String>, Option<Box<HTy>>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +44,8 @@ pub struct HScheme {
     /// One flag per quantified variable: must it be instantiated with a sendable type? Same
     /// length as `first_order`.
     pub sendable: Vec<bool>,
+    /// Number of quantified row variables; `RowGen(i)` in `ty`.
+    pub rows: u32,
     pub ty: HTy,
 }
 
@@ -47,6 +54,9 @@ pub struct HCtor {
     pub name: String,
     /// Number of the constructor scheme's variables; `Gen(i)` in `fields`/`result`.
     pub vars: u32,
+    /// Number of the constructor scheme's row variables. Always 0 until data types get row
+    /// parameters (V7); encoded so that adding them needs no new format.
+    pub row_vars: u32,
     pub fields: Vec<HTy>,
     pub result: Vec<HTy>,
 }
@@ -54,6 +64,9 @@ pub struct HCtor {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HData {
     pub params: u32,
+    /// Number of row parameters. Always 0 until V7; encoded so that adding them needs no new
+    /// format.
+    pub row_params: u32,
     /// The type's name, recorded only when it has no constructors; otherwise nothing
     /// distinguishes empty types.
     pub tag: Option<String>,
@@ -120,5 +133,8 @@ pub struct HDef {
     pub scheme: HScheme,
     /// Definition-wide type parameters' first-order flags (`Gen(i)` in `body`).
     pub tyvars: Vec<bool>,
+    /// The labels evaluating the definition performs (a non-value's; empty for values), in
+    /// canonical order.
+    pub effects: Vec<String>,
     pub body: HCore,
 }

@@ -372,7 +372,7 @@ fn diamonds_end_on_the_newest_versions() {
 #[test]
 fn members_that_move_twice_do_not_change_their_users_types() {
     let mut twice = false;
-    for k in 0..8 {
+    for k in 0..32 {
         let ints = " Int".repeat(k);
         let mut c = cb();
         c.define(&format!(

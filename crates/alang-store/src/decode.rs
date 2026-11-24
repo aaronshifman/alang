@@ -2,7 +2,9 @@
 
 use alang_syntax::Lit;
 
-use crate::encode::{DATA_DOMAIN, TERM_DOMAIN};
+use alang_types::Labels;
+
+use crate::encode::{DATA_DOMAIN, DATA_DOMAIN_V1, TERM_DOMAIN, TERM_DOMAIN_V1};
 use crate::hash::Hash;
 use crate::hir::*;
 
@@ -18,6 +20,9 @@ struct Dec<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: u32,
+    /// Decoding a group in the format before effect rows (`…/v1`): two-field arrows, which
+    /// become closed empty rows, and no rows or evaluation effects on definitions.
+    legacy: bool,
 }
 
 impl<'a> Dec<'a> {
@@ -129,9 +134,41 @@ impl<'a> Dec<'a> {
         Ok(match self.u8()? {
             0 => HTy::Gen(self.u32()?),
             1 => HTy::Con(self.ty_ref()?, self.many(Self::ty)?),
-            2 => HTy::Fun(Box::new(self.ty()?), Box::new(self.ty()?)),
+            2 if self.legacy => HTy::Fun(
+                Box::new(self.ty()?),
+                Box::new(HTy::Row(vec![], None)),
+                Box::new(self.ty()?),
+            ),
+            2 => HTy::Fun(
+                Box::new(self.ty()?),
+                Box::new(self.ty()?),
+                Box::new(self.ty()?),
+            ),
+            3 if !self.legacy => {
+                let labels = self.labels()?;
+                let tail = match self.u8()? {
+                    0 => None,
+                    1 => Some(Box::new(self.ty()?)),
+                    t => return Err(bad_tag("row tail", t)),
+                };
+                HTy::Row(labels, tail)
+            }
+            4 if !self.legacy => HTy::RowGen(self.u32()?),
             t => return Err(bad_tag("type", t)),
         })
+    }
+
+    /// Effect label names: known, each at most once, in canonical order.
+    fn labels(&mut self) -> R<Vec<String>> {
+        let names = self.many(Self::str)?;
+        let mut set = Labels::EMPTY;
+        for n in &names {
+            set = set.union(Labels::from_name(n).ok_or_else(|| DecodeError("bad row".into()))?);
+        }
+        if set.names() != names {
+            return Err(DecodeError("bad row".into()));
+        }
+        Ok(names)
     }
 
     fn pat(&mut self) -> R<HPat> {
@@ -201,8 +238,10 @@ impl<'a> Dec<'a> {
     }
 
     fn data(&mut self) -> R<HData> {
+        let legacy = self.legacy;
         Ok(HData {
             params: self.u32()?,
+            row_params: if legacy { 0 } else { self.u32()? },
             tag: match self.u8()? {
                 0 => None,
                 1 => Some(self.str()?),
@@ -212,6 +251,7 @@ impl<'a> Dec<'a> {
                 Ok(HCtor {
                     name: d.str()?,
                     vars: d.u32()?,
+                    row_vars: if legacy { 0 } else { d.u32()? },
                     fields: d.many(Self::ty)?,
                     result: d.many(Self::ty)?,
                 })
@@ -228,24 +268,36 @@ impl<'a> Dec<'a> {
 
     fn def(&mut self) -> R<HDef> {
         let (first_order, sendable) = self.many(Self::flag)?.into_iter().unzip();
+        let rows = if self.legacy { 0 } else { self.u32()? };
+        let ty = self.ty()?;
+        let tyvars = self.many(Self::bool)?;
+        let effects = if self.legacy { vec![] } else { self.labels()? };
         Ok(HDef {
             scheme: HScheme {
                 first_order,
                 sendable,
-                ty: self.ty()?,
+                rows,
+                ty,
             },
-            tyvars: self.many(Self::bool)?,
+            tyvars,
+            effects,
             body: self.core()?,
         })
     }
 
-    fn domain(&mut self, expected: &str) -> R<()> {
+    /// Reads the domain string: `current` decodes the current format, `legacy` the format
+    /// before effect rows.
+    fn domain(&mut self, current: &str, legacy: &str) -> R<()> {
         let got = self.str()?;
-        if got == expected {
+        if got == current {
+            self.legacy = false;
+            Ok(())
+        } else if got == legacy {
+            self.legacy = true;
             Ok(())
         } else {
             Err(DecodeError(format!(
-                "expected domain {expected}, found {got}"
+                "unknown group domain {got} (expected {current})"
             )))
         }
     }
@@ -271,8 +323,9 @@ pub fn decode_data_group(bytes: &[u8]) -> Result<Vec<HData>, DecodeError> {
         bytes,
         pos: 0,
         depth: 0,
+        legacy: false,
     };
-    d.domain(DATA_DOMAIN)?;
+    d.domain(DATA_DOMAIN, DATA_DOMAIN_V1)?;
     let v = d.many(Dec::data)?;
     d.finish(v)
 }
@@ -282,8 +335,9 @@ pub fn decode_term_group(bytes: &[u8]) -> Result<Vec<HDef>, DecodeError> {
         bytes,
         pos: 0,
         depth: 0,
+        legacy: false,
     };
-    d.domain(TERM_DOMAIN)?;
+    d.domain(TERM_DOMAIN, TERM_DOMAIN_V1)?;
     let v = d.many(Dec::def)?;
     d.finish(v)
 }

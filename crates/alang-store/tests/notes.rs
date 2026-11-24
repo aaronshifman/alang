@@ -1,0 +1,97 @@
+#![allow(clippy::result_large_err)]
+
+use alang_store::*;
+
+fn cb() -> Codebase {
+    Codebase::open_in_memory().unwrap()
+}
+
+fn code<T: std::fmt::Debug>(r: Result<T, alang_syntax::Diagnostic>) -> String {
+    r.unwrap_err().code
+}
+
+#[test]
+fn notes_are_added_listed_edited_and_deleted() {
+    let mut c = cb();
+    c.define("(data (Box a) (MkBox a))\n(def f 1)").unwrap();
+    assert!(c.notes("f").unwrap().is_empty());
+    assert_eq!(c.note_add("f", "first\n\n").unwrap(), 1);
+    assert_eq!(c.note_add("f", "second\nline").unwrap(), 2);
+    assert_eq!(
+        c.note_add("Box", "a type note").unwrap(),
+        1,
+        "ids are per name"
+    );
+    let ns = c.notes("f").unwrap();
+    let got: Vec<(u32, &str, bool)> = ns
+        .iter()
+        .map(|n| (n.id, n.text.as_str(), n.stale))
+        .collect();
+    assert_eq!(got, vec![(1, "first", false), (2, "second\nline", false)]);
+    assert_eq!(ns[0].at.hash, c.view("f").unwrap().item.hash);
+    assert!(
+        ns[0].created.ends_with('Z') && ns[0].created.len() == 20,
+        "{}",
+        ns[0].created
+    );
+    c.note_edit("f", 1, "first, edited").unwrap();
+    assert_eq!(c.notes("f").unwrap()[0].text, "first, edited");
+    assert_eq!(
+        c.notes("f").unwrap()[0].created,
+        ns[0].created,
+        "edit keeps the date"
+    );
+    c.note_delete("f", 2).unwrap();
+    assert_eq!(c.notes("f").unwrap().len(), 1);
+    assert_eq!(c.notes("Box").unwrap()[0].text, "a type note");
+}
+
+#[test]
+fn ids_are_never_reused() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.note_add("f", "a").unwrap();
+    c.note_add("f", "b").unwrap();
+    c.note_delete("f", 2).unwrap();
+    assert_eq!(c.note_add("f", "c").unwrap(), 3);
+}
+
+#[test]
+fn bad_note_calls_are_rejected() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    assert_eq!(code(c.note_add("nope", "x")), "store.not_found");
+    assert_eq!(code(c.notes("nope")), "store.not_found");
+    assert_eq!(code(c.note_add("f", "  \n\t")), "notes.empty");
+    assert_eq!(
+        code(c.note_add("f", &"x".repeat(MAX_NOTE + 1))),
+        "notes.too_large"
+    );
+    c.note_add("f", &"x".repeat(MAX_NOTE)).unwrap();
+    assert_eq!(code(c.note_edit("f", 9, "x")), "notes.unknown_id");
+    assert_eq!(code(c.note_delete("f", 9)), "notes.unknown_id");
+    assert_eq!(code(c.note_edit("f", 1, "")), "notes.empty");
+}
+
+#[test]
+fn update_makes_notes_stale_and_edit_refreshes_them() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.note_add("f", "returns one").unwrap();
+    c.update("f", "(def f 2)").unwrap();
+    assert!(c.notes("f").unwrap()[0].stale);
+    c.note_add("f", "new note").unwrap();
+    let ns = c.notes("f").unwrap();
+    assert_eq!((ns[0].stale, ns[1].stale), (true, false));
+    c.note_edit("f", 1, "returns two").unwrap();
+    assert!(!c.notes("f").unwrap()[0].stale);
+}
+
+#[test]
+fn aliases_have_separate_notes() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    c.define("(def g 1)").unwrap();
+    c.note_add("f", "on f").unwrap();
+    assert!(c.notes("g").unwrap().is_empty());
+}

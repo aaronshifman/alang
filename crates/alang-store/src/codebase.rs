@@ -22,7 +22,7 @@ use crate::suggest_name;
 use crate::view::{View, load_data_group, load_term_group, load_view, unnamed};
 
 pub struct Codebase {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,7 +353,7 @@ fn hash_in_name(name: &str, root: &str) -> Diagnostic {
     .hint("`#` is reserved for old versions, which are shown as `Name#hash`")
 }
 
-fn not_found(conn: &Connection, name: &str) -> Diagnostic {
+pub(crate) fn not_found(conn: &Connection, name: &str) -> Diagnostic {
     let d = Diagnostic::new("store.not_found", format!("nothing is named `{name}`"))
         .at_path(&AstPath::root(name));
     match suggest_name(conn, name) {

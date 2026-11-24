@@ -1,0 +1,276 @@
+//! Notes: documentation attached to current names, hidden from readers until they ask. Notes
+//! are keyed by name, not hash, so they follow renames, and a note is stale when the name has
+//! moved since the note was written or last edited.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alang_syntax::Diagnostic;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::codebase::{Codebase, not_found};
+use crate::db::{DbResult, Kind, MemberRef, get_name, hash_of, internal};
+
+/// The most bytes of text one note may hold.
+pub const MAX_NOTE: usize = 16 << 10;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// Unique per name and never reused.
+    pub id: u32,
+    pub text: String,
+    /// When the note was added, as `YYYY-MM-DDTHH:MM:SSZ`.
+    pub created: String,
+    /// The member the name pointed at when the note was added or last edited.
+    pub at: MemberRef,
+    /// The name points somewhere else now.
+    pub stale: bool,
+}
+
+/// What `view` shows of a name's notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteSummary {
+    pub count: u32,
+    pub stale: u32,
+    /// The total length of the notes' text, in characters.
+    pub chars: u64,
+}
+
+impl NoteSummary {
+    /// The marker line, e.g. `; notes: 3 (1 stale), 412 chars`.
+    pub fn marker(&self) -> String {
+        let stale = if self.stale > 0 {
+            format!(" ({} stale)", self.stale)
+        } else {
+            String::new()
+        };
+        format!("; notes: {}{stale}, {} chars", self.count, self.chars)
+    }
+}
+
+/// Every note on one name (for export and import).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteSet {
+    pub kind: Kind,
+    pub name: String,
+    pub notes: Vec<Note>,
+}
+
+/// `secs` since the Unix epoch as `YYYY-MM-DDTHH:MM:SSZ` (Hinnant's `civil_from_days`).
+pub(crate) fn rfc3339(secs: u64) -> String {
+    let z = (secs / 86400) as i64 + 719_468;
+    let rem = secs % 86400;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+fn now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    rfc3339(secs)
+}
+
+/// The text as stored: trailing whitespace removed. Fails if nothing is left or it is too long.
+fn checked_text<'a>(name: &str, text: &'a str) -> DbResult<&'a str> {
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        return Err(Diagnostic::new(
+            "notes.empty",
+            format!("a note on `{name}` needs some text"),
+        ));
+    }
+    if text.len() > MAX_NOTE {
+        return Err(Diagnostic::new(
+            "notes.too_large",
+            format!(
+                "the note is {} bytes, more than the limit of {MAX_NOTE}",
+                text.len()
+            ),
+        )
+        .hint("split it into several notes"));
+    }
+    Ok(text)
+}
+
+fn unknown_id(name: &str, id: u32) -> Diagnostic {
+    Diagnostic::new("notes.unknown_id", format!("`{name}` has no note #{id}"))
+        .hint(format!("list them with `notes {name}`"))
+}
+
+/// The kind and current member of `name`, which must be a current name.
+fn current(conn: &Connection, name: &str) -> DbResult<(Kind, MemberRef)> {
+    for kind in [Kind::Term, Kind::Data] {
+        if let Some(m) = get_name(conn, kind, name)? {
+            return Ok((kind, m));
+        }
+    }
+    Err(not_found(conn, name))
+}
+
+/// The notes on `(kind, name)`, by id, with staleness judged against `cur`.
+pub(crate) fn load(
+    conn: &Connection,
+    kind: Kind,
+    name: &str,
+    cur: MemberRef,
+) -> DbResult<Vec<Note>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, text, created, at_hash, at_idx FROM notes
+             WHERE kind = ?1 AND name = ?2 ORDER BY id",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![kind.as_str(), name], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, u32>(4)?,
+            ))
+        })
+        .map_err(internal)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, text, created, h, idx) = row.map_err(internal)?;
+        let at = MemberRef {
+            hash: hash_of(h)?,
+            idx,
+        };
+        out.push(Note {
+            id,
+            text,
+            created,
+            at,
+            stale: at != cur,
+        });
+    }
+    Ok(out)
+}
+
+fn insert(conn: &Connection, kind: Kind, name: &str, n: &Note) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO notes (kind, name, id, text, created, at_hash, at_idx)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            kind.as_str(),
+            name,
+            n.id,
+            n.text,
+            n.created,
+            &n.at.hash.0[..],
+            n.at.idx
+        ],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+fn next_id(conn: &Connection, kind: Kind, name: &str) -> DbResult<u32> {
+    Ok(conn
+        .query_row(
+            "SELECT next FROM note_seq WHERE kind = ?1 AND name = ?2",
+            params![kind.as_str(), name],
+            |r| r.get::<_, u32>(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(1))
+}
+
+fn set_next(conn: &Connection, kind: Kind, name: &str, next: u32) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO note_seq (kind, name, next) VALUES (?1, ?2, ?3)
+         ON CONFLICT(kind, name) DO UPDATE SET next = excluded.next",
+        params![kind.as_str(), name, next],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+impl Codebase {
+    /// The notes on a current name, oldest first.
+    pub fn notes(&self, name: &str) -> Result<Vec<Note>, Diagnostic> {
+        let (kind, cur) = current(&self.conn, name)?;
+        load(&self.conn, kind, name, cur)
+    }
+
+    /// Adds a note to a current name, stamped with its current member. Returns the note's id.
+    pub fn note_add(&mut self, name: &str, text: &str) -> Result<u32, Diagnostic> {
+        let text = checked_text(name, text)?;
+        let tx = self.conn.transaction().map_err(internal)?;
+        let (kind, cur) = current(&tx, name)?;
+        let id = next_id(&tx, kind, name)?;
+        let note = Note {
+            id,
+            text: text.to_string(),
+            created: now(),
+            at: cur,
+            stale: false,
+        };
+        insert(&tx, kind, name, &note)?;
+        set_next(&tx, kind, name, id + 1)?;
+        tx.commit().map_err(internal)?;
+        Ok(id)
+    }
+
+    /// Replaces a note's text and re-stamps it with the name's current member, which clears
+    /// staleness: editing a note says it has been re-checked.
+    pub fn note_edit(&mut self, name: &str, id: u32, text: &str) -> Result<(), Diagnostic> {
+        let text = checked_text(name, text)?;
+        let (kind, cur) = current(&self.conn, name)?;
+        let n = self
+            .conn
+            .execute(
+                "UPDATE notes SET text = ?4, at_hash = ?5, at_idx = ?6
+                 WHERE kind = ?1 AND name = ?2 AND id = ?3",
+                params![kind.as_str(), name, id, text, &cur.hash.0[..], cur.idx],
+            )
+            .map_err(internal)?;
+        if n == 0 {
+            return Err(unknown_id(name, id));
+        }
+        Ok(())
+    }
+
+    /// Deletes a note. Its id is not reused.
+    pub fn note_delete(&mut self, name: &str, id: u32) -> Result<(), Diagnostic> {
+        let (kind, _) = current(&self.conn, name)?;
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM notes WHERE kind = ?1 AND name = ?2 AND id = ?3",
+                params![kind.as_str(), name, id],
+            )
+            .map_err(internal)?;
+        if n == 0 {
+            return Err(unknown_id(name, id));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_rfc3339() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+}

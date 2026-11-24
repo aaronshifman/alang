@@ -11,6 +11,7 @@ mod encode;
 mod group;
 mod hash;
 mod hir;
+mod notes;
 mod refs;
 mod rename;
 mod view;
@@ -24,6 +25,7 @@ pub use encode::{encode_data_group, encode_data_shape, encode_term_group, encode
 pub use group::{HashedGroup, hash_data_group, hash_term_group};
 pub use hash::Hash;
 pub use hir::*;
+pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
 
 /// The closest current name to `name`, for "did you mean" hints.
 pub(crate) fn suggest_name(conn: &rusqlite::Connection, name: &str) -> Option<String> {

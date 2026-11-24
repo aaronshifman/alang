@@ -47,8 +47,7 @@ pub(crate) fn load_term_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HDe
     let (kind, bytes) = load_bytes(conn, hash)?;
     let body = match kind {
         Kind::Term => &bytes[..],
-        Kind::Spec | Kind::Law => bytes
-            .strip_prefix(crate::props::prop_tag(kind))
+        Kind::Spec | Kind::Law => crate::props::strip_prop_tag(kind, &bytes)
             .ok_or_else(|| internal(format!("group {hash} lacks its property tag")))?,
         Kind::Data => return Err(internal(format!("group {hash} is not a definition group"))),
     };

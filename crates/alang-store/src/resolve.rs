@@ -380,7 +380,7 @@ fn form_binders(f: &Form, out: &mut Vec<(NameKind, String)>) {
                 out.push((NameKind::Ctor, ctor_name(c).to_string()));
             }
         }
-        Form::Spec(_) | Form::Law(_) => {}
+        Form::Spec(_) | Form::Law(_) | Form::Refines(_) => {}
     }
 }
 

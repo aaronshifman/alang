@@ -530,6 +530,9 @@ pub fn form_from(s: &Sexpr, index: usize) -> Result<Form, Diagnostic> {
         match items.as_slice() {
             [Sexpr::Symbol(k), rest @ ..] if k == "spec" => return spec_from(rest, index),
             [Sexpr::Symbol(k), rest @ ..] if k == "law" => return law_from(rest, index),
+            [Sexpr::Symbol(k), ..] if k == "refines" => {
+                return refines_from(s, index).map(Form::Refines);
+            }
             _ => {}
         }
     }

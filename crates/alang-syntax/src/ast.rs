@@ -133,6 +133,8 @@ pub enum Form {
     Top(TopLevel),
     Spec(SpecDecl),
     Law(LawDecl),
+    /// `(refines …)`: stored and checked as a law.
+    Refines(RefinesDecl),
 }
 
 impl Form {
@@ -142,6 +144,7 @@ impl Form {
             Form::Top(t) => t.name(),
             Form::Spec(s) => &s.name,
             Form::Law(l) => &l.name,
+            Form::Refines(r) => &r.name,
         }
     }
 }

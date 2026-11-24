@@ -1,8 +1,8 @@
 //! Renaming references in stored source, so that re-checks keep resolving after a rename.
 
 use alang_syntax::{
-    Arm, CtorDecl, DataDecl, DefDecl, Expr, Form, LawDecl, Pattern, PropDecl, SpecDecl, TopLevel,
-    Type,
+    Arm, CtorDecl, DataDecl, DefDecl, Expr, Form, LawDecl, Pattern, PropDecl, RefinesDecl,
+    SpecDecl, TopLevel, Type,
 };
 
 use crate::db::Kind;
@@ -199,6 +199,18 @@ pub(crate) fn rename_in_prop(form: &Form, kind: Kind, old: &str, new: &str) -> O
                 })
                 .collect(),
         })),
+        // A refines names only terms: a type rename leaves it alone, and nothing can capture.
+        (Form::Refines(_), Kind::Data) => Some(form.clone()),
+        (Form::Refines(r), _) => {
+            let sw = |n: &String| if n == old { new.to_string() } else { n.clone() };
+            Some(Form::Refines(RefinesDecl {
+                name: r.name.clone(),
+                imp: sw(&r.imp),
+                model: sw(&r.model),
+                via: r.via.as_ref().map(sw),
+                when: r.when.as_ref().map(sw),
+            }))
+        }
         (Form::Law(l), _) => {
             let mut captured = false;
             let body = var_expr(&l.body, old, new, &mut Vec::new(), &mut captured);

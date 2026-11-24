@@ -167,6 +167,7 @@ impl Form {
                 ),
             ),
             Form::Law(l) => Sexpr::List(vec![sym("law"), sym(&l.name), l.body.to_sexpr()]),
+            Form::Refines(r) => r.to_sexpr(),
         }
     }
 }

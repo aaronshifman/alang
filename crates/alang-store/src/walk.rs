@@ -2,8 +2,8 @@
 //! with each one replaced. Resolution, printing and namespace renames are built on it.
 
 use alang_syntax::{
-    Arm, CtorDecl, DataDecl, DefDecl, Diagnostic, Expr, Form, LawDecl, Pattern, PropDecl, SpecDecl,
-    TopLevel, Type,
+    Arm, CtorDecl, DataDecl, DefDecl, Diagnostic, Expr, Form, LawDecl, Pattern, PropDecl,
+    RefinesDecl, SpecDecl, TopLevel, Type,
 };
 
 /// Where a name occurs.
@@ -226,6 +226,20 @@ impl Walk<'_, '_> {
                 Form::Law(LawDecl {
                     name,
                     body: self.expr(&l.body),
+                })
+            }
+            Form::Refines(r) => {
+                let name = self.name(Site::DefBinder, &r.name);
+                let imp = self.name(Site::Term, &r.imp);
+                let model = self.name(Site::Term, &r.model);
+                let via = r.via.as_ref().map(|n| self.name(Site::Term, n));
+                let when = r.when.as_ref().map(|n| self.name(Site::Term, n));
+                Form::Refines(RefinesDecl {
+                    name,
+                    imp,
+                    model,
+                    via,
+                    when,
                 })
             }
         }

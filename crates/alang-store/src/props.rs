@@ -6,12 +6,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use alang_syntax::{
-    AstPath, Diagnostic, Expr, Form, LawDecl, PropDecl, SpecDecl, TopLevel, Type as SType,
-    parse_forms, prop_name,
+    AstPath, Diagnostic, Expr, Form, LawDecl, PropDecl, RefinesDecl, SpecDecl, TopLevel,
+    Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
-    CheckedDef, Env, Scheme, Tvs, Ty, annotation_scheme, check_expr_at, generatable,
-    property_params, subst_gen, type_text,
+    CheckedDef, Env, Scheme, Tvs, Ty, annotation_scheme, check_expr_at, elaborate_refines,
+    generatable, property_params, subst_gen, type_text,
 };
 use rusqlite::Connection;
 
@@ -37,6 +37,10 @@ pub(crate) struct PreparedProp {
     pub source: String,
     pub group: HashedGroup<HDef>,
     pub checked: CheckedDef,
+    /// The tag its group bytes start with.
+    pub tag: &'static [u8],
+    /// For a `refines`, the positions ABS maps.
+    pub mapped: Option<Vec<alang_types::Position>>,
 }
 
 impl PreparedProp {
@@ -61,13 +65,30 @@ impl PreparedProp {
     }
 }
 
+pub(crate) const SPEC_TAG: &[u8] = b"alang-spec\0";
+pub(crate) const LAW_TAG: &[u8] = b"alang-law\0";
+/// A law written as `(refines …)`: its own tag, so it never shares a member (and so a source)
+/// with the hand-written law it elaborates to.
+pub(crate) const REFINES_TAG: &[u8] = b"alang-refines\0";
+
 /// What a property group's stored bytes start with, so a property never shares a hash (or
 /// member) with a definition or a property of the other kind.
 pub(crate) fn prop_tag(kind: Kind) -> &'static [u8] {
     match kind {
-        Kind::Spec => b"alang-spec\0",
-        Kind::Law => b"alang-law\0",
+        Kind::Spec => SPEC_TAG,
+        Kind::Law => LAW_TAG,
         _ => unreachable!("only properties are tagged"),
+    }
+}
+
+/// A property group's bytes without their tag, or `None` if the tag is not one of `kind`'s.
+pub(crate) fn strip_prop_tag(kind: Kind, bytes: &[u8]) -> Option<&[u8]> {
+    match kind {
+        Kind::Spec => bytes.strip_prefix(SPEC_TAG),
+        Kind::Law => bytes
+            .strip_prefix(LAW_TAG)
+            .or_else(|| bytes.strip_prefix(REFINES_TAG)),
+        _ => None,
     }
 }
 
@@ -145,6 +166,7 @@ pub(crate) fn prepare_props(view: &View, form: &Form) -> Res<Vec<PreparedProp>> 
     match form {
         Form::Top(_) => Err(vec![internal("prepare_props takes a spec or a law")]),
         Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
+        Form::Refines(r) => Ok(vec![prepare_refines(view, r)?]),
         Form::Spec(s) => {
             annotation_scheme(&view.env, &s.ty, &AstPath::root(s.name.clone()).ty())
                 .map_err(|d| vec![d])?;
@@ -170,9 +192,24 @@ fn prepare_law(view: &View, l: &LawDecl) -> Res<PreparedProp> {
         &l.name,
         Form::Law(l.clone()),
         checked,
-        false,
         &root,
+        prop_tag(Kind::Law),
     )
+}
+
+fn prepare_refines(view: &View, r: &RefinesDecl) -> Res<PreparedProp> {
+    let refined = elaborate_refines(&view.env, r)?;
+    let mut p = finish(
+        view,
+        Kind::Law,
+        &r.name,
+        Form::Refines(r.clone()),
+        refined.checked,
+        &r.name,
+        REFINES_TAG,
+    )?;
+    p.mapped = Some(refined.mapped);
+    Ok(p)
 }
 
 fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedProp> {
@@ -192,7 +229,15 @@ fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedPro
         ty: s.ty.clone(),
         props: vec![p.clone()],
     });
-    finish(view, Kind::Spec, &name, single, checked, true, &root)
+    finish(
+        view,
+        Kind::Spec,
+        &name,
+        single,
+        checked,
+        &root,
+        prop_tag(Kind::Spec),
+    )
 }
 
 fn finish(
@@ -201,9 +246,11 @@ fn finish(
     name: &str,
     form: Form,
     checked: CheckedDef,
-    has_self: bool,
     root: &str,
+    tag: &'static [u8],
 ) -> Res<PreparedProp> {
+    // A spec's property takes the implementation under test first.
+    let has_self = kind == Kind::Spec;
     let path = AstPath::root(root.to_string());
     let ints = vec![Ty::int(); checked.scheme.vars.len()];
     let ty = subst_gen(&checked.scheme.ty, &ints);
@@ -243,7 +290,7 @@ fn finish(
         .def(&checked)
         .map_err(|e| vec![internal(format!("cannot convert `{name}`: {e:?}"))])?;
     let (group, _) = hash_term_group(vec![def]);
-    let mut bytes = prop_tag(kind).to_vec();
+    let mut bytes = tag.to_vec();
     bytes.extend_from_slice(&group.bytes);
     let group = HashedGroup {
         hash: Hash::of(&bytes),
@@ -256,6 +303,8 @@ fn finish(
         source: form.to_sexpr().to_string(),
         group,
         checked,
+        tag,
+        mapped: None,
     })
 }
 
@@ -263,7 +312,7 @@ fn finish(
 pub(crate) fn store_prop(conn: &Connection, p: &PreparedProp) -> DbResult<()> {
     let h = p.group.hash;
     if group(conn, &h)?.is_none() {
-        decode_term_group(&p.group.bytes[prop_tag(p.kind).len()..])
+        decode_term_group(&p.group.bytes[p.tag.len()..])
             .map_err(|e| internal(format!("a new group does not decode: {}", e.0)))?;
         insert_group(conn, p.kind, &h, &p.group.bytes)?;
     }
@@ -382,7 +431,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
     let batch_laws: Vec<&str> = forms
         .iter()
         .filter_map(|f| match f {
-            Form::Law(l) => Some(l.name.as_str()),
+            Form::Law(_) | Form::Refines(_) => Some(f.name()),
             _ => None,
         })
         .collect();
@@ -390,7 +439,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
     for f in forms {
         let (kind, name) = match f {
             Form::Spec(s) => (Kind::Spec, s.name.as_str()),
-            Form::Law(l) => (Kind::Law, l.name.as_str()),
+            Form::Law(_) | Form::Refines(_) => (Kind::Law, f.name()),
             Form::Top(_) => continue,
         };
         let path = AstPath::root(name);
@@ -474,7 +523,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             continue;
         }
         let clash = match f {
-            Form::Law(_) => (get_name(conn, Kind::Spec, name)
+            Form::Law(_) | Form::Refines(_) => (get_name(conn, Kind::Spec, name)
                 .map_err(|d| vec![d])?
                 .is_some()
                 || batch_rows.iter().any(|r| r == name))

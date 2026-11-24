@@ -392,7 +392,7 @@ fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec
                 Form::Top(TopLevel::Data(_)) => Kind::Data,
                 Form::Top(TopLevel::Def(_)) => Kind::Term,
                 Form::Spec(_) => Kind::Spec,
-                Form::Law(_) => Kind::Law,
+                Form::Law(_) | Form::Refines(_) => Kind::Law,
             };
             k == kind && qualify(ns, f.name()) == name
         }
@@ -405,7 +405,7 @@ fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec
         Kind::Data => "data",
         Kind::Term => "def",
         Kind::Spec => "spec",
-        Kind::Law => "law",
+        Kind::Law => "law` or `refines",
     };
     Err(vec![Diagnostic::new(
         "import.name_mismatch",

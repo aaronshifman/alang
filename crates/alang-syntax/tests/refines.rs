@@ -85,3 +85,13 @@ fn names_are_checked() {
         "parse.bad_name"
     );
 }
+
+#[test]
+fn refines_is_a_top_level_form() {
+    use alang_syntax::{Form, parse_forms};
+    let src = "(refines m f g via a when i)";
+    let forms = parse_forms(src).unwrap();
+    assert!(matches!(&forms[0], Form::Refines(r) if r.imp == "f"));
+    assert_eq!(forms[0].name(), "m");
+    assert_eq!(forms[0].to_sexpr().to_string(), src);
+}

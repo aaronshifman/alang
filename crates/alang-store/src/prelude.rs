@@ -139,18 +139,32 @@ const LATE_BUILTIN_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex"];
 /// `Err` when a current data type has the name of a late built-in type. Cheap (one query), so
 /// it runs on every open.
 fn check_builtin_type_conflicts(conn: &Connection) -> DbResult<()> {
-    let found: Vec<String> = names(conn, Kind::Data)?
-        .into_iter()
-        .filter(|(n, _)| LATE_BUILTIN_TYPES.contains(&n.as_str()))
-        .map(|(n, _)| format!("type `{n}`"))
-        .collect();
+    let marks = vec!["?"; LATE_BUILTIN_TYPES.len()].join(", ");
+    let sql = format!("SELECT name FROM names WHERE kind = ? AND name IN ({marks}) ORDER BY name");
+    let kind = Kind::Data.as_str();
+    let mut stmt = conn.prepare(&sql).map_err(internal)?;
+    let found: Vec<String> = stmt
+        .query_map(
+            rusqlite::params_from_iter(
+                std::iter::once(kind).chain(LATE_BUILTIN_TYPES.iter().copied()),
+            ),
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(internal)?
+        .map(|n| n.map(|n| format!("type `{n}`")).map_err(internal))
+        .collect::<DbResult<_>>()?;
     if found.is_empty() {
         return Ok(());
     }
+    let (which, types) = if found.len() == 1 {
+        ("is", "a built-in type")
+    } else {
+        ("are", "built-in types")
+    };
     Err(Diagnostic::new(
         "store.prelude_conflict",
         format!(
-            "this codebase's current names define {}, which are now built-in types",
+            "this codebase's current names define {}, which {which} now {types}",
             found.join(", ")
         ),
     )

@@ -141,10 +141,10 @@ impl Enc {
     /// sendable variables this is exactly the old one-bool-per-variable encoding, so existing
     /// hashes are unchanged (C2 plan, R1).
     pub fn flags(&mut self, first_order: &[bool], sendable: &[bool]) {
+        debug_assert_eq!(first_order.len(), sendable.len());
         self.len(first_order.len());
         for (i, fo) in first_order.iter().enumerate() {
-            let s = sendable.get(i).copied().unwrap_or(false);
-            self.u8(u8::from(*fo) | (u8::from(s) << 1));
+            self.u8(u8::from(*fo) | (u8::from(sendable[i]) << 1));
         }
     }
 

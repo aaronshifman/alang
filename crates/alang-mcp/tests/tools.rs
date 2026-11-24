@@ -1080,7 +1080,7 @@ fn library_tools() {
         std::path::Path::new(source).canonicalize().unwrap(),
         f.dir.join("geo1").canonicalize().unwrap()
     );
-    f.ok("define", json!({"source": "(def big (lib.geo.area 3.0))"}));
+    f.ok("define", json!({"source": "(def big (area 3.0))"}));
     // ls hides libraries unless asked.
     let ls = f.ok("ls", json!({}));
     assert!(!ls.to_string().contains("lib.geo.area"), "{ls}");
@@ -1135,6 +1135,8 @@ fn library_tools() {
     let r = f.ok("lib_remove", json!({"mount": "lib.geo", "force": true}));
     assert_eq!(r["removed"], 1, "{r}");
     assert_eq!(r["todo"][0]["name"], "big", "{r}");
+    let reason = r["todo"][0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("lib.removed: "), "{reason}");
     assert_eq!(f.ok("libs", json!({}))["libs"], json!([]));
     // A missing bundle is `lib.bad_bundle`.
     assert_eq!(

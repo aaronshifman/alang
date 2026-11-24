@@ -196,8 +196,8 @@ pub struct BuildParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct LibInstallParams {
-    /// A bundle directory written by `alang lib pack` (relative to the codebase file's
-    /// directory).
+    /// A bundle directory written by `alang lib pack`: an absolute path, or one relative to the
+    /// codebase file's directory.
     pub bundle: String,
     /// Where to mount it; default `lib.NAME`. Mounted names are read-only.
     #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
@@ -209,7 +209,8 @@ pub struct LibInstallParams {
 pub struct LibUpgradeParams {
     /// The top-level mount to upgrade, e.g. `lib.geo`.
     pub mount: String,
-    /// The new version's bundle directory (relative to the codebase file's directory).
+    /// The new version's bundle directory: an absolute path, or one relative to the codebase
+    /// file's directory.
     pub bundle: String,
     /// Report what would change without changing anything.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

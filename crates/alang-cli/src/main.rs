@@ -236,7 +236,9 @@ fn read_text(file: &str) -> Result<String, ExitCode> {
 }
 
 fn parse_id(s: &str) -> Result<u32, ExitCode> {
-    s.parse()
+    s.strip_prefix('#')
+        .unwrap_or(s)
+        .parse()
         .map_err(|_| usage(&format!("`{s}` is not a note id")))
 }
 
@@ -249,6 +251,12 @@ fn notes(codebase: PathBuf, name: String) -> Result<ExitCode, ExitCode> {
     let v = r.map_err(|ds| fail(&ds))?;
     print!("{}", v.as_str().unwrap_or_default());
     Ok(ExitCode::SUCCESS)
+}
+
+enum Op {
+    Add(String),
+    Edit(u32, String),
+    Rm(u32),
 }
 
 /// `note add|edit|rm`: `args` are the positionals after the subcommand.
@@ -265,26 +273,32 @@ fn note(codebase: PathBuf, sub: &str, args: &[String]) -> Result<ExitCode, ExitC
         )));
     }
     let name = args[0].clone();
-    let (id, text) = match sub {
-        "add" => (0, Some(read_text(&args[1])?)),
-        "edit" => (parse_id(&args[1])?, Some(read_text(&args[2])?)),
-        _ => (parse_id(&args[1])?, None),
+    // Argument checks first; the codebase is opened before any text is read, so a missing
+    // codebase never waits on stdin.
+    let id = match sub {
+        "edit" | "rm" => Some(parse_id(&args[1])?),
+        _ => None,
     };
-    let sub = sub.to_string();
     let w = open_existing(codebase)?;
+    let op = match (sub, id) {
+        ("add", _) => Op::Add(read_text(&args[1])?),
+        ("edit", Some(id)) => Op::Edit(id, read_text(&args[2])?),
+        (_, Some(id)) => Op::Rm(id),
+        _ => unreachable!("`edit` and `rm` have an id"),
+    };
     let r: Reply = w.call_blocking(move |st| {
         let one = |d| vec![d];
-        match (sub.as_str(), text) {
-            ("add", Some(t)) => Ok(json!(format!(
+        match op {
+            Op::Add(t) => Ok(json!(format!(
                 "#{}",
                 st.cb.note_add(&name, &t).map_err(one)?
             ))),
-            ("edit", Some(t)) => st
+            Op::Edit(id, t) => st
                 .cb
                 .note_edit(&name, id, &t)
                 .map(|()| json!(null))
                 .map_err(one),
-            _ => st
+            Op::Rm(id) => st
                 .cb
                 .note_delete(&name, id)
                 .map(|()| json!(null))

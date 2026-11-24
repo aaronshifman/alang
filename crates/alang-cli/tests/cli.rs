@@ -1,7 +1,8 @@
 //! End-to-end tests of the `alang` binary.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const ALANG: &str = env!("CARGO_BIN_EXE_alang");
 
@@ -150,6 +151,11 @@ fn usage_errors_are_status_2() {
         &["eval", "--codebase", "x.db"][..],
         &["build", "--codebase", "x.db", "--main", "main"][..],
         &["define", "--codebase", "x.db", "--bogus", "f.alang"][..],
+        &["note", "--codebase", "x.db"][..],
+        &["note", "add", "--codebase", "x.db", "eval"][..],
+        &["note", "rm", "--codebase", "x.db", "eval", "abc"][..],
+        &["eval", "--codebase", "x.db", "--docs", "1"][..],
+        &["find", "--codebase", "x.db", "-o", "z", "a"][..],
     ] {
         let o = alang(args);
         assert_eq!(o.status.code(), Some(2), "args: {args:?}");
@@ -482,6 +488,7 @@ fn note_commands_and_find() {
     assert!(stdout(&o).contains("eval : "), "{}", stdout(&o));
     assert!(stdout(&o).contains("notes: #1"), "{}", stdout(&o));
     let o = alang(&["find", "--codebase", &db, "(-> (Expr a) a)"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(stdout(&o).contains("eval : "), "{}", stdout(&o));
     std::fs::write(&text, "edited").unwrap();
     let o = alang(&[
@@ -494,12 +501,36 @@ fn note_commands_and_find() {
         text.to_str().unwrap(),
     ]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let o = alang(&["note", "rm", "--codebase", &db, "eval", "1"]);
+    let o = alang(&["notes", "--codebase", &db, "eval"]);
+    assert!(stdout(&o).contains("\nedited\n"), "{}", stdout(&o));
+    let mut child = Command::new(ALANG)
+        .args(["note", "add", "--codebase", &db, "eval", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"from stdin\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "#2\n");
+    let o = alang(&["note", "rm", "--codebase", &db, "eval", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["note", "rm", "--codebase", &db, "eval", "#1"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let o = alang(&["note", "rm", "--codebase", &db, "eval", "1"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("notes.unknown_id"), "{}", stderr(&o));
     let o = alang(&["note", "frob", "--codebase", &db, "eval"]);
     assert_eq!(o.status.code(), Some(2));
+    let missing = dir.join("missing.db").to_string_lossy().into_owned();
+    let o = alang(&["notes", "--codebase", &missing, "x"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("cli.no_codebase"), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&dir);
 }

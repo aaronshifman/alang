@@ -136,6 +136,15 @@ fn update_reports_moves_and_todo() {
 }
 
 #[test]
+fn eval_reports_stderr_only_when_written() {
+    let f = fx();
+    let r = f.ok("eval", json!({"expr": "(let ((u (eprintln \"bad\"))) 1)"}));
+    assert_eq!(r["stderr"], "bad\n");
+    let r = f.ok("eval", json!({"expr": "1"}));
+    assert!(r.get("stderr").is_none(), "{r}");
+}
+
+#[test]
 fn eval_returns_value_type_and_output() {
     let f = fx();
     f.ok(

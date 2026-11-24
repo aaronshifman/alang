@@ -158,7 +158,7 @@ fn stderr_and_stdin_are_captured() {
     let c = cb("");
     let e = eval(
         &c,
-        "(let ((u (eprintln \"oops\")) (v (print \"out\"))) (read-line unit))",
+        "(let ((u (eprintln \"oops\")) (v (print \"out\"))) (read-line))",
         &Config::default(),
     )
     .unwrap();
@@ -171,7 +171,7 @@ fn stderr_and_stdin_are_captured() {
     io.stdin.push_back("first".into());
     let e = eval_with(
         &c,
-        "(read-line unit)",
+        "(read-line)",
         &Config::default(),
         &mut Default::default(),
         Some(&mut io),

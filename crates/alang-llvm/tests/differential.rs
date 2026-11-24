@@ -413,7 +413,7 @@ fn console_io_matches_the_interpreter() {
     if !have_clang() {
         return;
     }
-    let src = "(def echo (fn (n) (match (read-line unit) \
+    let src = "(def echo (fn (n) (match (read-line) \
         ((None) (eprintln (string-append \"lines: \" (show n)))) \
         ((Some l) (let ((u (println (string-append \"> \" l)))) (echo (+ n 1)))))))\n\
         (def main (fn () (echo 0)))";
@@ -435,4 +435,123 @@ fn console_io_matches_the_interpreter() {
     assert_eq!(err, io.stderr);
     assert_eq!(out, "> a\n> \n> é\n");
     assert_eq!(err, "lines: 3\n");
+}
+
+const ECHO_LEN: &str = "(def echo (fn (n) (match (read-line) \
+    ((None) (eprintln (show n))) \
+    ((Some l) (let ((u (println (show (string-length l))))) (echo (+ n 1)))))))\n\
+    (def main (fn () (echo 0)))";
+
+/// Runs `echo`-style programs on both backends with the same lines of stdin.
+fn compare_lines(src: &str, lines: &[String], input: &str) -> (String, String) {
+    let c = codebase(src);
+    let mut io = CapturedIo::default();
+    io.stdin.extend(lines.iter().cloned());
+    alang_interp::eval_with(
+        &c,
+        "(main unit)",
+        &Config::default(),
+        &mut Default::default(),
+        Some(&mut io),
+    )
+    .unwrap();
+    let (out, err, code) = native_stdin(&c, input);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        (io.stdout.as_str(), io.stderr.as_str())
+    );
+    (out, err)
+}
+
+#[test]
+fn read_line_keeps_carriage_returns() {
+    if !have_clang() {
+        return;
+    }
+    let src = "(def echo (fn () (match (read-line) \
+        ((None) unit) \
+        ((Some l) (let ((u (println (show (string-length l))))) (echo))))))\n\
+        (def main (fn () (echo)))";
+    let lines = ["a\r".to_string(), "b\r".to_string()];
+    let (out, _) = compare_lines(src, &lines, "a\r\nb\r\n");
+    assert_eq!(out, "2\n2\n");
+}
+
+#[test]
+fn read_line_handles_lines_longer_than_the_buffer() {
+    if !have_clang() {
+        return;
+    }
+    let long = "x".repeat(200_000);
+    let input = format!("{long}\nshort");
+    let (out, err) = compare_lines(ECHO_LEN, &[long, "short".into()], &input);
+    assert_eq!(out, "200000\n5\n");
+    assert_eq!(err, "2\n");
+}
+
+/// Invalid UTF-8 on stdin faults with the same code and message in both backends. The
+/// interpreter's `CapturedIo` can't hold bytes, so a small `Io` reports the error the way
+/// `ProcessIo` does.
+#[test]
+fn read_line_invalid_utf8_faults_alike() {
+    if !have_clang() {
+        return;
+    }
+    struct Bad;
+    impl alang_interp::Io for Bad {
+        fn print(&mut self, _: &str) {}
+        fn eprint(&mut self, _: &str) {}
+        fn read_line(&mut self) -> Result<Option<String>, String> {
+            Err("stdin did not contain valid UTF-8".into())
+        }
+        fn args(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+    let c = codebase("(def main (fn () (match (read-line) ((None) unit) ((Some l) unit))))");
+    let ds = alang_interp::eval_with(
+        &c,
+        "(main unit)",
+        &Config::default(),
+        &mut Default::default(),
+        Some(&mut Bad),
+    )
+    .unwrap_err();
+    assert_eq!(ds[0].code, "eval.io");
+    // The interpreter appends the definition and hash to the message.
+    assert!(
+        ds[0]
+            .message
+            .starts_with("cannot read stdin: stdin did not contain valid UTF-8"),
+        "{}",
+        ds[0].message
+    );
+    let mut child_in = Vec::from(&b"ok\xff\n"[..]);
+    child_in.push(b'x');
+    let d = std::env::temp_dir().join(format!(
+        "alang-diff-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    let out = d.join("prog");
+    build(&c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    use std::io::Write;
+    let mut child = Command::new(&out)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&child_in).unwrap();
+    let o = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(101), "{err}");
+    assert!(err.starts_with("error[eval.io]"), "{err}");
+    assert!(
+        err.contains("cannot read stdin: stdin did not contain valid UTF-8"),
+        "{err}"
+    );
 }

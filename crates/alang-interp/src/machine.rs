@@ -82,6 +82,19 @@ impl CapturedIo {
         }
     }
 
+    /// The `eprint` output kept, followed by `\n…[output truncated: N more bytes]` if any was
+    /// dropped. Leaves `stderr` empty.
+    pub fn take_stderr(&mut self) -> String {
+        let mut s = std::mem::take(&mut self.stderr);
+        if self.err_dropped > 0 {
+            s.push_str(&format!(
+                "\n…[output truncated: {} more bytes]",
+                self.err_dropped
+            ));
+        }
+        s
+    }
+
     /// The bytes dropped past the limit.
     pub fn dropped(&self) -> usize {
         self.dropped
@@ -118,6 +131,24 @@ impl Io for CapturedIo {
     }
 }
 
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn stderr_truncation_has_a_marker() {
+        let mut io = CapturedIo::with_limit(4);
+        io.eprint("ab");
+        io.eprint("cdef");
+        io.eprint("gh");
+        assert_eq!(io.take_stderr(), "abcd\n…[output truncated: 4 more bytes]");
+        assert_eq!(io.take_stderr(), "\n…[output truncated: 4 more bytes]");
+        let mut io = CapturedIo::with_limit(4);
+        io.eprint("ab");
+        assert_eq!(io.take_stderr(), "ab");
+    }
+}
+
 /// IO for running a program for real.
 #[derive(Debug, Default)]
 pub struct ProcessIo {
@@ -140,9 +171,13 @@ impl Io for ProcessIo {
         use std::io::BufRead;
         let _ = std::io::stdout().flush();
         let mut buf = Vec::new();
-        match std::io::stdin().lock().read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => Ok(None),
-            Ok(_) => {
+        // On a read error, a non-empty partial line is returned as if it were complete (as
+        // `runtime.c` does); an error with nothing read counts as the end of input.
+        let r = std::io::stdin().lock().read_until(b'\n', &mut buf);
+        match r {
+            Ok(0) => Ok(None),
+            Err(_) if buf.is_empty() => Ok(None),
+            Ok(_) | Err(_) => {
                 if buf.last() == Some(&b'\n') {
                     buf.pop();
                 }

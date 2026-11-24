@@ -73,7 +73,7 @@ pub fn eval_with(
         None => run(&prog, &mut captured, config, &mut budget),
     };
     let mut io = captured;
-    let stderr = std::mem::take(&mut io.stderr);
+    let stderr = io.take_stderr();
     let outcome = match r {
         Ok(Outcome::Value(w)) => {
             let s = show(&heap, &prog, w, &mut budget)

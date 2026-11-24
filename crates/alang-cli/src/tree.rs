@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use alang_store::{Kind, Source};
+use alang_store::{Hash, Kind, MemberRef, Note, NoteSet, Source};
 use alang_syntax::{Diagnostic, TopLevel, parse_program};
 
 /// The marker file that identifies an export directory, and its contents (format version 1).
@@ -24,6 +24,12 @@ fn io(code: &str, what: &str, p: &Path, e: std::io::Error) -> Diagnostic {
 
 /// The file extension of an exported source file.
 const EXT: &str = ".al";
+/// The directory, beside `types/` and `terms/`, that holds note sidecars.
+const DOCS: &str = "docs";
+/// The file extension of a note sidecar.
+const DOC_EXT: &str = ".md";
+/// The header that starts each note in a sidecar.
+const NOTE_HEADER: &str = "## #";
 
 fn encode_component(s: &str) -> String {
     let mut out = String::new();
@@ -57,37 +63,141 @@ fn decode_component(s: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| format!("`{s}` does not decode to UTF-8"))
 }
 
-/// The path components (relative to `types/` or `terms/`) for `name`.
-pub fn name_to_rel(name: &str) -> Vec<String> {
+/// The path components (relative to a kind directory) for `name`, with extension `ext`.
+fn name_to_rel_ext(name: &str, ext: &str) -> Vec<String> {
     let mut parts: Vec<String> = if name.split('.').all(|s| !s.is_empty()) {
         name.split('.').map(encode_component).collect()
     } else {
         vec![encode_component(name)]
     };
     if let Some(last) = parts.last_mut() {
-        last.push_str(EXT);
+        last.push_str(ext);
     }
     parts
 }
 
-/// The name for a relative path, which must be exactly `name_to_rel` of that name.
-pub fn rel_to_name(parts: &[&str]) -> Result<String, String> {
+/// The name for a relative path, which must be exactly `name_to_rel_ext(name, ext)`.
+fn rel_to_name_ext(parts: &[&str], ext: &str) -> Result<String, String> {
     let shown = parts.join("/");
     let Some((last, dirs)) = parts.split_last() else {
         return Err("empty path".into());
     };
-    let Some(stem) = last.strip_suffix(EXT) else {
-        return Err(format!("`{shown}` does not end in `{EXT}`"));
+    let Some(stem) = last.strip_suffix(ext) else {
+        return Err(format!("`{shown}` does not end in `{ext}`"));
     };
     let mut segments = Vec::new();
     for c in dirs.iter().copied().chain([stem]) {
         segments.push(decode_component(c)?);
     }
     let name = segments.join(".");
-    if name.is_empty() || name_to_rel(&name) != parts {
+    if name.is_empty() || name_to_rel_ext(&name, ext) != parts {
         return Err(format!("`{shown}` is not the canonical path of a name"));
     }
     Ok(name)
+}
+
+/// The path components (relative to `types/` or `terms/`) for `name`.
+pub fn name_to_rel(name: &str) -> Vec<String> {
+    name_to_rel_ext(name, EXT)
+}
+
+/// The name for a relative path, which must be exactly `name_to_rel` of that name.
+pub fn rel_to_name(parts: &[&str]) -> Result<String, String> {
+    rel_to_name_ext(parts, EXT)
+}
+
+/// A name's notes as a sidecar file. Each note is a `## #ID CREATED @HASH.IDX` header followed by
+/// its text, with a blank line between notes. A text line that starts with `## #` or `\` gets a
+/// leading `\`.
+pub fn render_notes(notes: &[Note]) -> String {
+    let mut out = String::new();
+    for (i, n) in notes.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "{NOTE_HEADER}{} {} @{}.{}\n",
+            n.id, n.created, n.at.hash, n.at.idx
+        ));
+        for line in n.text.split('\n') {
+            if line.starts_with(NOTE_HEADER) || line.starts_with('\\') {
+                out.push('\\');
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn parse_header(line: &str) -> Result<(u32, String, MemberRef), String> {
+    let bad = || format!("bad note header `{line}`");
+    let rest = line.strip_prefix(NOTE_HEADER).ok_or_else(bad)?;
+    let parts: Vec<&str> = rest.split(' ').collect();
+    let [id, created, at] = parts.as_slice() else {
+        return Err(bad());
+    };
+    let id: u32 = id.parse().ok().filter(|&i| i > 0).ok_or_else(bad)?;
+    let (hex, idx) = at
+        .strip_prefix('@')
+        .and_then(|a| a.rsplit_once('.'))
+        .ok_or_else(bad)?;
+    let hash = Hash::from_hex(hex).ok_or_else(bad)?;
+    let idx: u32 = idx.parse().map_err(|_| bad())?;
+    if created.is_empty() {
+        return Err(bad());
+    }
+    Ok((id, created.to_string(), MemberRef { hash, idx }))
+}
+
+/// Sets the last note's text from its body `lines`, unescaped, and clears them. Every note but
+/// the last must end with the blank separator line, which is dropped.
+fn finish_note(out: &mut [Note], lines: &mut Vec<&str>, last: bool) -> Result<(), String> {
+    let Some(n) = out.last_mut() else {
+        return Ok(());
+    };
+    if !last && lines.pop() != Some("") {
+        return Err(format!("note #{} is not followed by a blank line", n.id));
+    }
+    let unescaped: Vec<&str> = lines
+        .iter()
+        .map(|l| l.strip_prefix('\\').unwrap_or(l))
+        .collect();
+    n.text = unescaped.join("\n");
+    lines.clear();
+    Ok(())
+}
+
+/// The notes in a sidecar written by `render_notes`. Staleness is left `false`; the store works
+/// it out.
+pub fn parse_notes(text: &str) -> Result<Vec<Note>, String> {
+    let body = text
+        .strip_suffix('\n')
+        .ok_or("the file is empty or does not end in a newline")?;
+    let mut out: Vec<Note> = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
+    for line in body.split('\n') {
+        if line.starts_with(NOTE_HEADER) {
+            finish_note(&mut out, &mut lines, false)?;
+            let (id, created, at) = parse_header(line)?;
+            if out.iter().any(|n| n.id == id) {
+                return Err(format!("note #{id} appears twice"));
+            }
+            out.push(Note {
+                id,
+                text: String::new(),
+                created,
+                at,
+                stale: false,
+            });
+        } else if out.is_empty() {
+            return Err("text before the first note header".into());
+        } else {
+            lines.push(line);
+        }
+    }
+    finish_note(&mut out, &mut lines, true)?;
+    Ok(out)
 }
 
 /// Rejects names whose paths would collide on a case-insensitive filesystem.
@@ -140,14 +250,14 @@ fn check_target(dir: &Path) -> Result<(), Diagnostic> {
     }
     if let Some(n) = names
         .iter()
-        .find(|n| ![MARKER, "types", "terms", ".DS_Store"].contains(&n.as_str()))
+        .find(|n| ![MARKER, "types", "terms", DOCS, ".DS_Store"].contains(&n.as_str()))
     {
         return Err(not_export(&format!("also holds `{n}`")));
     }
     Ok(())
 }
 
-fn write_into(sources: &[Source], tmp: &Path) -> Result<(), Diagnostic> {
+fn write_into(sources: &[Source], notes: &[NoteSet], tmp: &Path) -> Result<(), Diagnostic> {
     let write = |p: &Path, text: &str| -> Result<(), Diagnostic> {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io("export.io", "create", parent, e))?;
@@ -160,11 +270,20 @@ fn write_into(sources: &[Source], tmp: &Path) -> Result<(), Diagnostic> {
         p.extend(name_to_rel(&s.name));
         write(&p, &format!("{}\n", s.source))?;
     }
+    for set in notes {
+        let mut p = tmp.join(DOCS).join(kind_dir(set.kind));
+        p.extend(name_to_rel_ext(&set.name, DOC_EXT));
+        write(&p, &render_notes(&set.notes))?;
+    }
     Ok(())
 }
 
-/// Writes `sources` as a tree under `dir`, replacing a previous export there.
-pub fn write_tree(sources: &[Source], dir: &Path) -> Result<(), Vec<Diagnostic>> {
+/// Writes `sources` and their notes as a tree under `dir`, replacing a previous export there.
+pub fn write_tree(
+    sources: &[Source],
+    notes: &[NoteSet],
+    dir: &Path,
+) -> Result<(), Vec<Diagnostic>> {
     check_collisions(sources)?;
     check_target(dir).map_err(|d| vec![d])?;
     let dir = std::path::absolute(dir).map_err(|e| vec![io("export.io", "resolve", dir, e)])?;
@@ -180,7 +299,7 @@ pub fn write_tree(sources: &[Source], dir: &Path) -> Result<(), Vec<Diagnostic>>
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp);
-    let result = write_into(sources, &tmp).and_then(|()| {
+    let result = write_into(sources, notes, &tmp).and_then(|()| {
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(|e| io("export.io", "remove", &dir, e))?;
         }
@@ -332,11 +451,74 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
     Ok(out)
 }
 
-/// Creates a codebase at `path` holding `sources`, defined as one batch. The work runs on a
-/// thread with the worker's large stack, and the codebase is closed before this returns.
+/// Reads the note sidecars under `dir/docs`. Each must belong to a name in `sources`
+/// (`import.orphan_note`) and parse (`import.bad_note`). Sorted like `sources`.
+#[allow(dead_code)] // wired into `import` in the next task; remove then
+pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Diagnostic>> {
+    let mut out = Vec::new();
+    let mut errs = Vec::new();
+    for kind in [Kind::Data, Kind::Term] {
+        let root = dir.join(DOCS).join(kind_dir(kind));
+        if !root.exists() {
+            continue;
+        }
+        let mut files = Vec::new();
+        walk(&root, &mut Vec::new(), &mut files, &mut errs);
+        for (parts, path) in files {
+            let shown = format!("{DOCS}/{}/{}", kind_dir(kind), parts.join("/"));
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            let name = match rel_to_name_ext(&refs, DOC_EXT) {
+                Ok(n) => n,
+                Err(why) => {
+                    errs.push(Diagnostic::new(
+                        "import.bad_path",
+                        format!("`{shown}`: {why}"),
+                    ));
+                    continue;
+                }
+            };
+            if !sources.iter().any(|s| s.kind == kind && s.name == name) {
+                errs.push(
+                    Diagnostic::new(
+                        "import.orphan_note",
+                        format!(
+                            "`{shown}` holds notes for `{name}`, which the tree does not define"
+                        ),
+                    )
+                    .hint("remove the file, or restore the name's source file"),
+                );
+                continue;
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    errs.push(io("import.io", "read", &path, e));
+                    continue;
+                }
+            };
+            match parse_notes(&text) {
+                Ok(notes) => out.push(NoteSet { kind, name, notes }),
+                Err(why) => errs.push(Diagnostic::new(
+                    "import.bad_note",
+                    format!("`{shown}`: {why}"),
+                )),
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    out.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+    Ok(out)
+}
+
+/// Creates a codebase at `path` holding `sources`, defined as one batch, with `notes` restored
+/// onto their names. The work runs on a thread with the worker's large stack, and the codebase
+/// is closed before this returns.
 pub fn define_into(
     path: &Path,
     sources: Vec<Source>,
+    notes: Vec<NoteSet>,
 ) -> Result<Vec<alang_store::Item>, Vec<Diagnostic>> {
     let path = path.to_path_buf();
     let text: String = sources.iter().map(|s| format!("{}\n", s.source)).collect();
@@ -345,7 +527,11 @@ pub fn define_into(
         .stack_size(alang_mcp::worker::STACK)
         .spawn(move || {
             let mut cb = alang_store::Codebase::open(&path).map_err(|d| vec![d])?;
-            Ok(cb.define(&text)?.items)
+            let items = cb.define(&text)?.items;
+            for set in &notes {
+                cb.restore_notes(set).map_err(|d| vec![d])?;
+            }
+            Ok(items)
         })
         .map_err(|e| {
             vec![Diagnostic::new(
@@ -442,13 +628,13 @@ mod tests {
             src(Kind::Term, "list.length", "(def list.length 0)"),
             src(Kind::Term, "old", "(def old 1)"),
         ];
-        write_tree(&first, &dir).unwrap();
+        write_tree(&first, &[], &dir).unwrap();
         let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
         assert_eq!(read(MARKER), MARKER_TEXT);
         assert_eq!(read("types/Box.al"), "(data (Box a) (MkBox a))\n");
         assert_eq!(read("terms/list/length.al"), "(def list.length 0)\n");
         // A second export replaces the tree: `old` disappears.
-        write_tree(&first[..2], &dir).unwrap();
+        write_tree(&first[..2], &[], &dir).unwrap();
         assert!(!dir.join("terms/old.al").exists());
         assert!(dir.join("terms/list/length.al").exists());
         assert!(
@@ -468,15 +654,15 @@ mod tests {
         std::fs::write(dir.join("README"), "hi").unwrap();
         let one = vec![src(Kind::Term, "f", "(def f 1)")];
         assert_eq!(
-            write_tree(&one, &dir).unwrap_err()[0].code,
+            write_tree(&one, &[], &dir).unwrap_err()[0].code,
             "export.not_export_dir"
         );
         // An export directory that also holds something else.
         let dir = root.join("mixed");
-        write_tree(&one, &dir).unwrap();
+        write_tree(&one, &[], &dir).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         assert_eq!(
-            write_tree(&one, &dir).unwrap_err()[0].code,
+            write_tree(&one, &[], &dir).unwrap_err()[0].code,
             "export.not_export_dir"
         );
         // Names that differ only by case.
@@ -484,7 +670,7 @@ mod tests {
             src(Kind::Term, "fooBar", "(def fooBar 1)"),
             src(Kind::Term, "foobar", "(def foobar 2)"),
         ];
-        let d = write_tree(&two, &root.join("case")).unwrap_err();
+        let d = write_tree(&two, &[], &root.join("case")).unwrap_err();
         assert_eq!(d[0].code, "export.path_collision");
         assert!(d[0].message.contains("fooBar") && d[0].message.contains("foobar"));
         assert!(!root.join("case").exists());
@@ -500,7 +686,7 @@ mod tests {
             src(Kind::Term, "<=", "(def <= 1)"),
             src(Kind::Term, "list.length", "(def list.length 0)"),
         ];
-        write_tree(&sources, &dir).unwrap();
+        write_tree(&sources, &[], &dir).unwrap();
         std::fs::write(dir.join("terms/.DS_Store"), "junk").unwrap();
         let back = read_tree(&dir).unwrap();
         let keys: Vec<(Kind, &str)> = back.iter().map(|s| (s.kind, s.name.as_str())).collect();
@@ -525,7 +711,7 @@ mod tests {
             "import.not_export_dir"
         );
         let dir = root.join("src");
-        write_tree(&[src(Kind::Term, "f", "(def f 1)")], &dir).unwrap();
+        write_tree(&[src(Kind::Term, "f", "(def f 1)")], &[], &dir).unwrap();
         std::fs::write(dir.join("terms/notes.txt"), "x").unwrap(); // not .al
         std::fs::write(dir.join("terms/g.al"), "(def h 1)").unwrap(); // wrong name
         std::fs::write(dir.join("terms/two.al"), "(def two 1) (def two2 2)").unwrap(); // two forms
@@ -551,6 +737,111 @@ mod tests {
             "{codes:?}"
         );
         assert!(codes.iter().any(|c| c.starts_with("parse.")), "{codes:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // `Hash`, `MemberRef`, `Note` and `NoteSet` come in through `use super::*`.
+    fn note(id: u32, text: &str) -> Note {
+        Note {
+            id,
+            text: text.into(),
+            created: "2026-11-24T10:15:00Z".into(),
+            at: MemberRef {
+                hash: Hash([0xab; 32]),
+                idx: 1,
+            },
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn notes_render_and_parse_back() {
+        let notes = vec![
+            note(2, "plain"),
+            note(
+                5,
+                "line one\n\n## #9 looks like a header\n\\starts with a backslash\n  indented",
+            ),
+            note(7, "\nstarts blank"),
+        ];
+        let text = render_notes(&notes);
+        assert!(
+            text.starts_with(&format!(
+                "## #2 2026-11-24T10:15:00Z @{}.1\nplain\n\n## #5 ",
+                "ab".repeat(32)
+            )),
+            "{text}"
+        );
+        assert!(text.contains("\n\\## #9 looks"), "{text}");
+        assert!(text.contains("\n\\\\starts"), "{text}");
+        assert!(text.ends_with("starts blank\n"), "{text}");
+        assert_eq!(parse_notes(&text), Ok(notes));
+    }
+
+    #[test]
+    fn bad_sidecars_are_rejected() {
+        let at = format!("@{}.0", "ab".repeat(32));
+        for bad in [
+            "".to_string(),
+            "text before any header\n".to_string(),
+            format!("## #x 2026-11-24T10:15:00Z {at}\nt\n"),
+            format!("## #0 2026-11-24T10:15:00Z {at}\nt\n"),
+            "## #1 2026-11-24T10:15:00Z @nothex.0\nt\n".to_string(),
+            format!("## #1 2026-11-24T10:15:00Z {at} extra\nt\n"),
+            format!("## #1 d {at}\na\n\n## #1 d {at}\nb\n"),
+            format!("## #1 d {at}\na\nno separator\n## #2 d {at}\nb\n"),
+        ] {
+            assert!(parse_notes(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn note_sidecars_round_trip_through_the_tree() {
+        let root = temp("notes");
+        let dir = root.join("src");
+        let sources = vec![
+            src(Kind::Data, "Box", "(data (Box a) (MkBox a))"),
+            src(Kind::Term, "<=", "(def <= 1)"),
+            src(Kind::Term, "f", "(def f 1)"),
+        ];
+        let notes = vec![
+            NoteSet {
+                kind: Kind::Data,
+                name: "Box".into(),
+                notes: vec![note(1, "boxed")],
+            },
+            NoteSet {
+                kind: Kind::Term,
+                name: "<=".into(),
+                notes: vec![note(3, "less or equal")],
+            },
+        ];
+        write_tree(&sources, &notes, &dir).unwrap();
+        assert!(dir.join("docs/types/Box.md").is_file());
+        assert!(dir.join("docs/terms/%3C%3D.md").is_file());
+        assert!(!dir.join("docs/terms/f.md").exists(), "no notes, no file");
+        // A re-export over a tree that has docs/ is allowed.
+        write_tree(&sources, &notes, &dir).unwrap();
+        let back = read_tree(&dir).unwrap();
+        assert_eq!(read_notes(&dir, &back), Ok(notes));
+        // A sidecar for a name with no source is an orphan.
+        std::fs::write(
+            dir.join("docs/terms/gone.md"),
+            render_notes(&[note(1, "x")]),
+        )
+        .unwrap();
+        let ds = read_notes(&dir, &back).unwrap_err();
+        assert_eq!(ds[0].code, "import.orphan_note");
+        // A malformed one is reported with its path.
+        std::fs::remove_file(dir.join("docs/terms/gone.md")).unwrap();
+        std::fs::write(dir.join("docs/terms/f.md"), "junk\n").unwrap();
+        let ds = read_notes(&dir, &back).unwrap_err();
+        assert_eq!(ds[0].code, "import.bad_note");
+        assert!(
+            ds[0].message.contains("docs/terms/f.md"),
+            "{}",
+            ds[0].message
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

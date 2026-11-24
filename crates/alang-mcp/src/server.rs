@@ -158,7 +158,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a data type or definition: its canonical source and its item. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\"}, \"source\", \"notes\"?}.", one_at_a_time!()),
+        description = concat!("Show a data type or definition: its canonical source and its item. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"notes\"?}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -182,7 +182,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. With `docs: true`, search note text for the pattern instead (case-sensitive); each match lists `matched_notes` ids, not the text. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"matched_notes\"?}]}.", one_at_a_time!()),
+        description = concat!("Search current definitions by type: those whose type can be instantiated to the pattern, e.g. `(-> (List a) Int)`. With `docs: true`, search the note text of every current name (data types included) for the pattern instead (case-sensitive); each match lists `matched_notes` ids, not the text. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"matched_notes\"?}]}.", one_at_a_time!()),
         input_schema = schema::<tools::FindParams>()
     )]
     async fn find(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

@@ -216,7 +216,7 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     let cb = alang_store::Codebase::open(&codebase).map_err(|d| fail(&[d]))?;
     let sources = cb.sources().map_err(|d| fail(&[d]))?;
     drop(cb);
-    tree::write_tree(&sources, &dir).map_err(|ds| fail(&ds))?;
+    tree::write_tree(&sources, &[], &dir).map_err(|ds| fail(&ds))?;
     println!("exported {} names to {}", sources.len(), dir.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -236,7 +236,7 @@ fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
         .unwrap_or_else(|| "codebase".into());
     let tmp = codebase.with_file_name(format!("{base}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let items = tree::define_into(&tmp, sources).map_err(|ds| {
+    let items = tree::define_into(&tmp, sources, Vec::new()).map_err(|ds| {
         let _ = std::fs::remove_file(&tmp);
         fail(&ds)
     })?;

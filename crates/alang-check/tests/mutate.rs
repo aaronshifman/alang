@@ -36,7 +36,6 @@ fn literal_if_and_comparison_operators_in_order() {
         "if.swap f/body/fn-body (if (< x 3) 2 1)",
         "if.const f/body/fn-body (if true 1 2)",
         "if.const f/body/fn-body (if false 1 2)",
-        "not.insert f/body/fn-body (if (not (< x 3)) 1 2)",
         "cmp.swap f/body/fn-body/cond (<= x 3)",
         "app.swap f/body/fn-body/cond (< 3 x)",
         "lit.int f/body/fn-body/cond/arg[1] 0",
@@ -75,7 +74,8 @@ fn match_constructor_and_variable_operators() {
         "arm.body g/body/fn-body (match xs ((Nil) (Cons y r)) ((Cons x r) (Cons y r)))",
         "arm.body g/body/fn-body (match xs ((Nil) (Nil)) ((Cons x r) (Nil)))",
         "var.replace g/body/fn-body/scrutinee y",
-        "ctor.nullary g/body/fn-body/arm[1]/rhs (Nil)",
+        // `ctor.nullary` at arm[1]/rhs would give `(Nil)` there: the same definition as the
+        // second `arm.body`, so it is dropped as a duplicate.
         "var.replace g/body/fn-body/arm[1]/rhs/arg[0] xs",
         "var.replace g/body/fn-body/arm[1]/rhs/arg[0] x",
         "var.replace g/body/fn-body/arm[1]/rhs/arg[0] r",
@@ -87,6 +87,14 @@ fn match_constructor_and_variable_operators() {
     .map(|s| s.to_string())
     .collect();
     assert_eq!(lines(&mutants(&env, &d)), want);
+    let (env, d) = setup(
+        "(data (List a) (Nil) (Cons a (List a)))\n\
+         (def one (fn (y) (Cons y (Nil))))",
+    );
+    assert_eq!(
+        lines(&mutants(&env, &d)),
+        ["ctor.nullary one/body/fn-body (Nil)"]
+    );
 }
 
 #[test]
@@ -94,14 +102,26 @@ fn boolean_string_arithmetic_and_not_operators() {
     let (env, d) = setup("(def h (fn (a b) (if (not (eq a b)) (+ a b) (- a b))))");
     let ls = lines(&mutants(&env, &d));
     for want in [
-        "not.drop h/body/fn-body/cond (eq a b)",
         "arith.swap h/body/fn-body/then (- a b)",
         "arith.swap h/body/fn-body/else (+ a b)",
+        "app.swap h/body/fn-body/else (- b a)",
     ] {
         assert!(ls.contains(&want.to_string()), "{want} not in {ls:#?}");
     }
-    // An `if` whose condition is already a `not` gets no `not.insert`.
-    assert!(!ls.iter().any(|l| l.starts_with("not.insert")), "{ls:#?}");
+    // A `not` directly under `if` is not dropped: `if.swap` already gives that behaviour. And
+    // the commutative `+` and `eq` get no `app.swap`.
+    assert!(!ls.iter().any(|l| l.starts_with("not.")), "{ls:#?}");
+    assert!(
+        !ls.contains(&"app.swap h/body/fn-body/then (+ b a)".to_string()),
+        "{ls:#?}"
+    );
+    assert!(
+        !ls.contains(&"app.swap h/body/fn-body/cond/arg[0] (eq b a)".to_string()),
+        "{ls:#?}"
+    );
+    // Elsewhere, `not` is dropped.
+    let (env, d) = setup("(def k (fn (a) (not a)))");
+    assert_eq!(lines(&mutants(&env, &d)), ["not.drop k/body/fn-body a"]);
     let (env, d) = setup("(def s (fn (b) (if b \"x\" \"\")))");
     let ls = lines(&mutants(&env, &d));
     assert!(
@@ -120,4 +140,111 @@ fn boolean_string_arithmetic_and_not_operators() {
 fn quoted_code_is_not_mutated() {
     let (env, d) = setup("(def q (quote (+ 1 2)))");
     assert!(mutants(&env, &d).is_empty());
+    let (env, d) = setup("(def q2 (fn (x) (quote (+ (splice x) 1))))");
+    assert!(mutants(&env, &d).is_empty());
+}
+
+fn with_op<'a>(ls: &'a [String], op: &str) -> Vec<&'a String> {
+    ls.iter()
+        .filter(|l| l.starts_with(&format!("{op} ")))
+        .collect()
+}
+
+#[test]
+fn locals_shadowing_builtins_block_their_operators() {
+    let (env, d) =
+        setup("(def p (fn (< + not) (let ((a (< 1 2)) (b (+ 3 4)) (c (not a))) (if c b 0))))");
+    let ls = lines(&mutants(&env, &d));
+    assert!(with_op(&ls, "cmp.swap").is_empty(), "{ls:#?}");
+    assert!(with_op(&ls, "arith.swap").is_empty(), "{ls:#?}");
+    assert!(with_op(&ls, "not.drop").is_empty(), "{ls:#?}");
+    // A local `+` is not known to commute, so its arguments may be swapped.
+    assert!(
+        ls.contains(&"app.swap p/body/fn-body/bind[1] (+ 4 3)".to_string()),
+        "{ls:#?}"
+    );
+}
+
+#[test]
+fn underscore_binders_are_never_replacement_targets() {
+    let (env, d) = setup("(def w (fn (x _) (let ((_ x) (y x)) y)))");
+    let ls = lines(&mutants(&env, &d));
+    assert_eq!(
+        with_op(&ls, "var.replace"),
+        ["var.replace w/body/fn-body/let-body x"]
+    );
+}
+
+#[test]
+fn let_scope_is_sequential() {
+    let (env, d) = setup("(def l (fn (a) (let ((b a) (c a)) c)))");
+    let ls = lines(&mutants(&env, &d));
+    assert_eq!(
+        with_op(&ls, "var.replace"),
+        [
+            "var.replace l/body/fn-body/bind[1] b",
+            "var.replace l/body/fn-body/let-body a",
+            "var.replace l/body/fn-body/let-body b",
+        ]
+    );
+}
+
+#[test]
+fn int_literals_at_the_bounds_have_no_duplicates() {
+    let max_less = (alang_syntax::INT_MAX - 1).to_string();
+    let min_more = (alang_syntax::INT_MIN + 1).to_string();
+    let (env, d) = setup(&format!("(def m {MAX})"));
+    assert_eq!(
+        lines(&mutants(&env, &d)),
+        [
+            "lit.int m/body 0".to_string(),
+            format!("lit.int m/body {max_less}"),
+            format!("lit.int m/body {MIN}"),
+        ]
+    );
+    let (env, d) = setup(&format!("(def n {MIN})"));
+    assert_eq!(
+        lines(&mutants(&env, &d)),
+        [
+            "lit.int n/body 0".to_string(),
+            format!("lit.int n/body {min_more}"),
+            format!("lit.int n/body {MAX}"),
+        ]
+    );
+}
+
+#[test]
+fn equal_branches_and_duplicate_definitions_are_dropped() {
+    let (env, d) = setup("(def e (fn (c) (if c 1 1)))");
+    let ls = lines(&mutants(&env, &d));
+    assert!(with_op(&ls, "if.swap").is_empty(), "{ls:#?}");
+    // `(if true 1 2)`: `lit.bool` on the condition gives the same definition as `if.const`,
+    // which comes first.
+    let (env, d) = setup("(def e2 (if true 1 2))");
+    let ls = lines(&mutants(&env, &d));
+    assert_eq!(
+        with_op(&ls, "if.const"),
+        ["if.const e2/body (if false 1 2)"]
+    );
+    assert!(with_op(&ls, "lit.bool").is_empty(), "{ls:#?}");
+}
+
+#[test]
+fn every_mutant_prints_and_parses_back() {
+    for src in [
+        "(def f (fn (x) (if (< x 3) 1 2)))",
+        "(data (List a) (Nil) (Cons a (List a)))\n\
+         (def g (fn (xs y) (match xs ((Nil) (Nil)) ((Cons x r) (Cons y r)))))",
+        "(def h (fn (a b) (if (not (eq a b)) (+ a b) (- a b))))",
+        "(def l (fn (a) (let ((b a) (c (not true))) (if c b \"s\"))))",
+    ] {
+        let (env, d) = setup(src);
+        let ms = mutants(&env, &d);
+        assert!(!ms.is_empty(), "{src}");
+        for m in ms {
+            let printed = TopLevel::Def(m.def.clone()).to_sexpr().to_string();
+            let back = parse_program(&printed).unwrap();
+            assert_eq!(back, [TopLevel::Def(m.def)], "{printed}");
+        }
+    }
 }

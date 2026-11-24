@@ -1,6 +1,18 @@
 //! Mutants of a definition, made on its surface AST: one change at one place each. Mutants are
 //! not checked here; adequacy runs each through `update`, which drops those that do not fit.
-//! Order is deterministic: preorder over the body, then operator, then replacement.
+//! Order is deterministic: preorder over the body, then operator, then replacement. A mutant
+//! whose definition equals an earlier one is dropped, so each change appears once.
+//!
+//! Code inside `(quote …)` is data, not behaviour, and is never mutated, including any
+//! `(splice …)` within it.
+//!
+//! Operators that would only produce equivalent mutants are left out, because an equivalent
+//! mutant always survives and so wrongly counts against the spec:
+//! - `app.swap` skips the commutative builtins `+`, `*`, `+.`, `*.` and `eq`;
+//! - `if.swap` skips an `if` whose branches are equal;
+//! - there is no `not.insert`: `(if (not c) t f)` behaves as `(if c f t)`, which `if.swap`
+//!   already gives, and for the same reason `not.drop` skips a `not` that is directly an `if`
+//!   condition.
 
 use alang_syntax::{AstPath, DefDecl, Expr, INT_MAX, INT_MIN, Lit, Pattern};
 use alang_types::{Env, TypeInfo};
@@ -28,6 +40,8 @@ const CMP: &[(&str, &str)] = &[
     (">=.", ">."),
 ];
 const ARITH: &[(&str, &str)] = &[("+", "-"), ("-", "+"), ("+.", "-."), ("-.", "+.")];
+/// Builtins whose arguments commute: swapping them gives an equivalent mutant.
+const COMMUTATIVE: &[&str] = &["+", "*", "+.", "*.", "eq"];
 
 fn print(e: &Expr) -> String {
     e.to_sexpr().to_string()
@@ -155,8 +169,9 @@ fn replaced(body: &Expr, route: &[usize], with: Expr) -> Expr {
     out
 }
 
-/// The replacements for node `e`, in operator-table order.
-fn at_node(env: &Env, e: &Expr, scope: &[String]) -> Vec<(&'static str, Expr)> {
+/// The replacements for node `e`, in operator-table order. `is_cond` is whether `e` is directly
+/// the condition of an `if`.
+fn at_node(env: &Env, e: &Expr, scope: &[String], is_cond: bool) -> Vec<(&'static str, Expr)> {
     let mut out: Vec<(&'static str, Expr)> = Vec::new();
     // lit.int, lit.bool, lit.string
     if let Expr::Lit(Lit::Int(n)) = e {
@@ -185,7 +200,9 @@ fn at_node(env: &Env, e: &Expr, scope: &[String]) -> Vec<(&'static str, Expr)> {
     }
     // if.swap, if.const
     if let Expr::If(c, t, f) = e {
-        out.push(("if.swap", Expr::If(c.clone(), f.clone(), t.clone())));
+        if t != f {
+            out.push(("if.swap", Expr::If(c.clone(), f.clone(), t.clone())));
+        }
         for b in [true, false] {
             if **c != Expr::Lit(Lit::Bool(b)) {
                 out.push((
@@ -210,26 +227,14 @@ fn at_node(env: &Env, e: &Expr, scope: &[String]) -> Vec<(&'static str, Expr)> {
             ));
         }
     }
-    // not.drop, not.insert
-    // Both refer to the builtin `not`, so neither applies where a local shadows it.
-    let not_shadowed = scope.iter().any(|n| n == "not");
-    let is_not =
-        |x: &Expr| matches!(x, Expr::App(h, a) if a.len() == 1 && **h == Expr::Var("not".into()));
-    if is_not(e)
-        && !not_shadowed
-        && let Expr::App(_, a) = e
+    // not.drop: only the builtin `not`, and not directly an `if` condition (`if.swap` has it).
+    if let Expr::App(h, a) = e
+        && a.len() == 1
+        && **h == Expr::Var("not".into())
+        && !scope.iter().any(|n| n == "not")
+        && !is_cond
     {
         out.push(("not.drop", a[0].clone()));
-    }
-    if let Expr::If(c, t, f) = e
-        && !is_not(c)
-        && !not_shadowed
-    {
-        let negated = Expr::App(Box::new(Expr::Var("not".into())), vec![(**c).clone()]);
-        out.push((
-            "not.insert",
-            Expr::If(Box::new(negated), t.clone(), f.clone()),
-        ));
     }
     // arm.body
     if let Expr::Match(s, arms) = e
@@ -245,8 +250,11 @@ fn at_node(env: &Env, e: &Expr, scope: &[String]) -> Vec<(&'static str, Expr)> {
             }
         }
     }
-    // app.swap
-    if let Expr::App(h, args) = e {
+    // app.swap, except on a commutative builtin
+    let commutative = |h: &Expr| matches!(h, Expr::Var(op) if COMMUTATIVE.contains(&op.as_str()) && !scope.contains(op));
+    if let Expr::App(h, args) = e
+        && !commutative(h)
+    {
         for i in 0..args.len() {
             for j in i + 1..args.len() {
                 if args[i] != args[j] {
@@ -287,15 +295,17 @@ fn visit(
     e: &Expr,
     path: &AstPath,
     scope: &[String],
+    is_cond: bool,
     route: &mut Vec<usize>,
     out: &mut Vec<(Vec<usize>, AstPath, &'static str, Expr, Expr)>,
 ) {
-    for (op, with) in at_node(env, e, scope) {
+    for (op, with) in at_node(env, e, scope, is_cond) {
         out.push((route.clone(), path.clone(), op, e.clone(), with));
     }
     for (i, (c, cpath, cscope)) in children(e, path, scope).into_iter().enumerate() {
         route.push(i);
-        visit(env, c, &cpath, &cscope, route, out);
+        let cond = matches!(e, Expr::If(..)) && i == 0;
+        visit(env, c, &cpath, &cscope, cond, route, out);
         route.pop();
     }
 }
@@ -308,12 +318,18 @@ pub fn mutants(env: &Env, def: &DefDecl) -> Vec<Mutant> {
         &def.body,
         &AstPath::root(def.name.clone()).body(),
         &[],
+        false,
         &mut Vec::new(),
         &mut sites,
     );
-    sites
-        .into_iter()
-        .map(|(route, path, operator, from, to)| Mutant {
+    let mut out: Vec<Mutant> = Vec::new();
+    for (route, path, operator, from, to) in sites {
+        let body = replaced(&def.body, &route, to.clone());
+        // Two changes at different places can give the same definition; keep the first.
+        if body == def.body || out.iter().any(|m| m.def.body == body) {
+            continue;
+        }
+        out.push(Mutant {
             operator,
             path: path.to_string(),
             from: print(&from),
@@ -321,8 +337,9 @@ pub fn mutants(env: &Env, def: &DefDecl) -> Vec<Mutant> {
             def: DefDecl {
                 name: def.name.clone(),
                 ann: def.ann.clone(),
-                body: replaced(&def.body, &route, to),
+                body,
             },
-        })
-        .collect()
+        });
+    }
+    out
 }

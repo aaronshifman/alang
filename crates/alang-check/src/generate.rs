@@ -63,7 +63,8 @@ impl<'a> Gen<'a> {
     /// A random value of type `t` at `size`. Fails, with the reason, only for a type that cannot
     /// be generated, such as a GADT index that no constructor builds.
     pub fn value(&self, rng: &mut Rng, t: &Ty, size: u32) -> Result<Val, String> {
-        let s = size as i64;
+        // Clamp so `s * s * 8` cannot overflow for huge sizes.
+        let s = i64::from(size.min(1 << 15));
         match t {
             Ty::Con(n, args) => match n.as_str() {
                 "Unit" => Ok(Val::Unit),
@@ -122,27 +123,40 @@ impl<'a> Gen<'a> {
             .data(n)
             .ok_or_else(|| format!("unknown data type `{n}`"))?;
         let t = Ty::Con(n.to_string(), args.to_vec());
-        // At size 0, the constructor with the smallest values: its fields are strictly smaller,
-        // so generation stops.
-        let (c, fields) = if size == 0 {
-            self.sizes
-                .base(&t)
-                .ok_or_else(|| format!("no value of `{n}` can be generated"))?
+        // Terminates because: at size 0 `base` is used, whose fields have strictly smaller
+        // heights; a recursive field (one that can contain `t` again) gets a strictly smaller
+        // size; and a non-recursive field can never lead back to `t`, so only finitely many
+        // types are visited before a recursive one.
+        let base = self.sizes.base(&t);
+        let (c, fields) = if size == 0 || rng.chance(1, size as u64 + 1) {
+            base.ok_or_else(|| format!("no value of `{n}` can be generated"))?
         } else {
             let pool = self.ctors(&t);
             if pool.is_empty() {
                 return Err(format!("no value of `{n}` can be generated"));
             }
-            pool[rng.below(pool.len() as u64) as usize].clone()
+            // Recursion continues with probability size/(size+1): the non-base constructors.
+            let rest: Vec<_> = pool
+                .iter()
+                .filter(|(c, _)| base.as_ref().is_none_or(|(b, _)| b.name != c.name))
+                .collect();
+            match rest.len() {
+                0 => pool[0].clone(),
+                k => (*rest[rng.below(k as u64) as usize]).clone(),
+            }
         };
-        let sub = if fields.is_empty() {
-            0
-        } else {
-            size.saturating_sub(1) / fields.len() as u32
+        let recursive = |f: &Ty| {
+            let mut names = BTreeSet::new();
+            data_names(self.env, f, &mut names);
+            *f == t || names.contains(n)
         };
+        let r = fields.iter().filter(|f| recursive(f)).count().max(1) as u32;
         let args = fields
             .iter()
-            .map(|f| self.value(rng, f, sub))
+            .map(|f| {
+                let rest = size.saturating_sub(1);
+                self.value(rng, f, if recursive(f) { rest / r } else { rest })
+            })
             .collect::<Result<_, _>>()?;
         Ok(Val::Ctor {
             ty,
@@ -210,12 +224,77 @@ mod tests {
             list(Ty::float()),
             Ty::app("Expr", vec![Ty::int()]),
             Ty::app("Expr", vec![Ty::bool()]),
+            Ty::app("Tree", vec![Ty::int()]),
+            Ty::app("Wrap", vec![Ty::int()]),
+            Ty::app("Array", vec![Ty::fun(Ty::int(), Ty::int())]),
         ]
     }
 
     const DATA: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
         (data (Expr t) (Lit : (-> Int (Expr Int))) (BoolLit : (-> Bool (Expr Bool))) \
-           (IsZero : (-> (Expr Int) (Expr Bool))))";
+           (IsZero : (-> (Expr Int) (Expr Bool))))\n\
+        (data (Tree a) (Leaf a) (Node (Tree a) (Tree a)))\n\
+        (data (Wrap a) (Wrapped (List a)))";
+
+    fn count_nodes(v: &Val) -> usize {
+        match v {
+            Val::Ctor { args, .. } => 1 + args.iter().map(count_nodes).sum::<usize>(),
+            _ => 0,
+        }
+    }
+
+    fn list_len(v: &Val) -> usize {
+        match v {
+            Val::Ctor { args, .. } if args.len() == 2 => 1 + list_len(&args[1]),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn lists_grow_with_the_size() {
+        let e = env(DATA);
+        let g = Gen::new(&e, &AnyData, &roots());
+        let t = Ty::app("List", vec![Ty::int()]);
+        let mut rng = Rng::new(5);
+        let lens: Vec<usize> = (0..200)
+            .map(|_| list_len(&g.value(&mut rng, &t, 30).unwrap()))
+            .collect();
+        assert!(lens.iter().any(|&l| l >= 10), "{lens:?}");
+        assert!(lens.iter().any(|&l| l != lens[0]));
+    }
+
+    #[test]
+    fn trees_stay_bounded() {
+        let e = env(DATA);
+        let g = Gen::new(&e, &AnyData, &roots());
+        let t = Ty::app("Tree", vec![Ty::int()]);
+        let mut rng = Rng::new(6);
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            let v = g.value(&mut rng, &t, 30).unwrap();
+            assert!(count_nodes(&v) <= 64, "{}", v.source());
+        }
+        assert!(start.elapsed().as_secs_f64() < 1.0);
+    }
+
+    #[test]
+    fn arrays_of_ungeneratable_elements_are_empty() {
+        let e = env(DATA);
+        let g = Gen::new(&e, &AnyData, &roots());
+        let t = Ty::app("Array", vec![Ty::fun(Ty::int(), Ty::int())]);
+        let mut rng = Rng::new(7);
+        for size in 0..20 {
+            assert_eq!(g.value(&mut rng, &t, size).unwrap().source(), "(array)");
+        }
+    }
+
+    #[test]
+    fn data_names_follows_nested_fields() {
+        let e = env(DATA);
+        let mut out = BTreeSet::new();
+        data_names(&e, &Ty::app("Wrap", vec![Ty::int()]), &mut out);
+        assert!(out.contains("List") && out.contains("Wrap"), "{out:?}");
+    }
 
     fn is_int_list(v: &Val) -> bool {
         match v {

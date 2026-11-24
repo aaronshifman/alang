@@ -2,7 +2,7 @@
 //! remembered (as JSON) and shown (as alang source).
 
 use alang_store::Hash;
-use alang_syntax::Sexpr;
+use alang_syntax::{INT_MAX, INT_MIN, Sexpr};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,7 +23,8 @@ pub enum Val {
 }
 
 impl Val {
-    /// The value as `show` prints it.
+    /// The value as `show` prints it, so `nan`/`inf` and `(array ...)` are not always valid
+    /// source.
     pub fn source(&self) -> String {
         let list = |head: &str, xs: &[Val]| {
             let mut s = format!("({head}");
@@ -84,7 +85,7 @@ impl Val {
             return b.as_bool().map(Val::Bool);
         }
         if let Some(n) = v.get("int") {
-            return n.as_i64().map(Val::Int);
+            return n.as_i64().filter(|n| (INT_MIN..=INT_MAX).contains(n)).map(Val::Int);
         }
         if let Some(x) = v.get("float") {
             return x.as_u64().map(|b| Val::Float(f64::from_bits(b)));

@@ -22,6 +22,7 @@ impl Rng {
 
     /// Uniform in `lo..=hi`, for a small range.
     pub fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        debug_assert!(lo <= hi);
         lo + self.below((hi - lo) as u64 + 1) as i64
     }
 

@@ -12,6 +12,7 @@ mod group;
 mod hash;
 mod hir;
 mod notes;
+mod prelude;
 mod refs;
 mod rename;
 mod view;
@@ -26,6 +27,7 @@ pub use group::{HashedGroup, hash_data_group, hash_term_group};
 pub use hash::Hash;
 pub use hir::*;
 pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
+pub use prelude::prelude_hash;
 
 /// The closest current name to `name`, for "did you mean" hints.
 pub(crate) fn suggest_name(conn: &rusqlite::Connection, name: &str) -> Option<String> {

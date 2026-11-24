@@ -29,6 +29,12 @@ impl Ctx<'_> {
         if let Some(i) = self.data_local.iter().position(|n| n == name) {
             return Ok(TyRef::Local(i as u32));
         }
+        if let Some(m) = crate::prelude::prelude_member(name) {
+            return Ok(TyRef::Data {
+                group: m.hash,
+                index: m.idx,
+            });
+        }
         let (group, index) = self
             .data
             .get(name)

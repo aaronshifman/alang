@@ -1,5 +1,4 @@
 (data (List a) (Nil) (Cons a (List a)))
-(data (Pair a b) (Pair a b))
 (data (Map k v) (Tip) (Bin (Map k v) k v (Map k v)))
 (def insert-with (fn (f k v m)
   (match m

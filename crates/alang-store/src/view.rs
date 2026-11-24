@@ -63,6 +63,9 @@ fn load_bytes(conn: &Connection, hash: Hash) -> DbResult<(Kind, Vec<u8>)> {
 
 /// The display name of a member that has no current name.
 pub(crate) fn unnamed(conn: &Connection, m: MemberRef) -> DbResult<String> {
+    if let Some(n) = crate::prelude::prelude_name(m) {
+        return Ok(n.to_string());
+    }
     let row = member(conn, m)?
         .ok_or_else(|| internal(format!("missing member {:?}/{}", m.hash, m.idx)))?;
     Ok(format!("{}#{}", row.display_name, m.hash.short()))
@@ -113,6 +116,9 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
 
     // Names: current ones, else `Name#hash`.
     let mut data_names: HashMap<MemberRef, String> = HashMap::new();
+    for (n, m) in crate::prelude::prelude_members() {
+        data_names.insert(m, n.to_string());
+    }
     for (n, m) in &cur_data {
         data_names.entry(*m).or_insert_with(|| n.clone());
     }

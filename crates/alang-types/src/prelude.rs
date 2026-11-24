@@ -17,6 +17,7 @@ pub const PRELUDE: &[(&str, &str)] = &[
         "IoError",
         "(data IoError (NotFound) (PermissionDenied) (AlreadyExists) (IsDirectory) (Other String))",
     ),
+    // FileInfo fields: size in bytes, is-dir, mtime in ms since the epoch.
     ("FileInfo", "(data FileInfo (FileInfo Int Bool Int))"),
 ];
 

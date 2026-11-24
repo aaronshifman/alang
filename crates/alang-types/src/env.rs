@@ -100,7 +100,7 @@ pub struct Env {
 }
 
 impl Env {
-    /// Built-in types and functions; no user definitions.
+    /// Built-in types and functions, plus the prelude data types; no user definitions.
     pub fn new() -> Env {
         let types = BUILTIN_TYPES
             .iter()

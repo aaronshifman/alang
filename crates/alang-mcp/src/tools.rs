@@ -436,12 +436,17 @@ fn check_adequacy(st: &mut State, p: &CheckParams) -> Reply {
     }
     let a = alang_check::adequacy::adequacy(&mut st.cb, &name, p.target.as_deref(), &acfg)
         .map_err(one)?;
-    Ok(json!({ "adequacy": {
+    let mut out = json!({
         "name": a.name, "subject": a.subject,
         "score": { "killed": a.killed, "run": a.run },
         "survived": a.survived, "unrun": a.unrun,
-        "dropped": a.dropped, "capped": a.capped, "warning": a.warning,
-    }}))
+        "dropped": a.dropped, "capped": a.capped,
+    });
+    // Coded like the CLI's `warning check.no_mutants:` line.
+    if let Some(w) = a.warning {
+        out["warning"] = json!({ "code": "check.no_mutants", "message": w });
+    }
+    Ok(json!({ "adequacy": out }))
 }
 
 pub fn eval(st: &mut State, p: EvalParams) -> Reply {

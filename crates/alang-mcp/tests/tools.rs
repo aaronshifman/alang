@@ -722,6 +722,22 @@ fn check_reports_adequacy() {
     let a = &r["adequacy"];
     assert_eq!(a["score"], json!({ "killed": 1, "run": 2 }), "{r}");
     assert_eq!(a["survived"][0]["operator"], "arm.body");
+    assert!(a.get("warning").is_none(), "{r}");
+    // No mutant ran: the warning is coded, like the CLI's `warning check.no_mutants:` line.
+    f.call(
+        "define",
+        json!({ "source": "(def same (fn (x) x))\n(spec same : (-> Int Int) (prop p (fn (x) (eq (same x) x))))" }),
+    )
+    .unwrap();
+    let r = f
+        .call("check", json!({ "name": "same", "adequacy": true }))
+        .unwrap();
+    let w = &r["adequacy"]["warning"];
+    assert_eq!(w["code"], "check.no_mutants", "{r}");
+    assert!(
+        w["message"].as_str().unwrap().contains("nothing to mutate"),
+        "{r}"
+    );
     let ds = f.call("check", json!({ "adequacy": true })).unwrap_err();
     assert_eq!(ds[0].code, "mcp.bad_params");
 }

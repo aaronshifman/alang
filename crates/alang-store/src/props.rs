@@ -640,12 +640,24 @@ impl Codebase {
         implementation_in(&self.conn, &view, p)
     }
 
-    /// What each of `props` is checked against, in order, loading the view once.
+    /// What each of `props` is checked against, in order, loading the view once and resolving
+    /// each spec's implementation once (every property of a spec shares it).
     pub fn implementations(&self, props: &[PropInfo]) -> Result<Vec<Implementation>, Diagnostic> {
         let view = load_view(&self.conn, &[])?;
+        let mut known: HashMap<&str, Implementation> = HashMap::new();
         props
             .iter()
-            .map(|p| implementation_in(&self.conn, &view, p))
+            .map(|p| match &p.target {
+                None => Ok(Implementation::Law),
+                Some(t) => {
+                    if let Some(imp) = known.get(t.as_str()) {
+                        return Ok(imp.clone());
+                    }
+                    let imp = implementation_in(&self.conn, &view, p)?;
+                    known.insert(t, imp.clone());
+                    Ok(imp)
+                }
+            })
             .collect()
     }
 

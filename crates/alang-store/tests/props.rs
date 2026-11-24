@@ -226,6 +226,44 @@ fn implementations_and_conformance() {
     );
 }
 
+/// `implementations` resolves each spec once and shares it among the spec's properties; the
+/// answers must still match resolving each property alone, across several specs and laws.
+#[test]
+fn implementations_are_shared_per_spec() {
+    let mut c = cb();
+    c.define(
+        "(def ok (fn (xs) xs))
+         (def bad : (-> (List Int) (List Int)) (fn (xs) xs))
+         (spec ok : (forall (a) (-> (List a) (List a)))
+           (prop a (fn (xs) (eq (ok xs) xs))) (prop b (fn (xs) (eq (ok (ok xs)) xs))))
+         (spec bad : (forall (a) (-> (List a) (List a)))
+           (prop a (fn (xs) (eq (bad xs) xs))) (prop b (fn (xs) (eq (bad (bad xs)) xs))))
+         (spec gone : (forall (a) (-> (List a) (List a)))
+           (prop a (fn (xs) (eq (gone xs) xs))) (prop b (fn (xs) (eq (gone (gone xs)) xs))))
+         (law l (fn (n) (eq n n)))",
+    )
+    .unwrap();
+    let all = c.props().unwrap();
+    assert_eq!(all.len(), 7);
+    let one_by_one: Vec<_> = all.iter().map(|p| c.implementation(p).unwrap()).collect();
+    assert_eq!(c.implementations(&all).unwrap(), one_by_one);
+    let kinds: Vec<&str> = one_by_one
+        .iter()
+        .map(|i| match i {
+            Implementation::Law => "law",
+            Implementation::Missing => "missing",
+            Implementation::Mismatch { .. } => "mismatch",
+            Implementation::Term(_) => "term",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "mismatch", "mismatch", "missing", "missing", "term", "term", "law"
+        ]
+    );
+}
+
 #[test]
 fn todo_is_derived_from_check_results() {
     let mut c = cb();

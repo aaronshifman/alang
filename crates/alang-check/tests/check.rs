@@ -397,6 +397,32 @@ fn an_example_is_fully_checked_after_one_run() {
     assert_eq!((r.len(), r[0].trials), (1, 1));
 }
 
+/// A regression guard: resolving a spec's implementation once per property made a cached check
+/// of one large spec quadratic (seconds for a few hundred properties).
+#[test]
+fn a_large_spec_is_checked_from_the_cache() {
+    let mut src =
+        String::from("(def id (fn (xs) xs)) (spec id : (forall (a) (-> (List a) (List a)))");
+    for i in 0..200 {
+        src.push_str(&format!(" (prop p{i} (fn (xs) (eq (id xs) xs)))"));
+    }
+    src.push(')');
+    let mut c = cb(&src);
+    let cfg = CheckConfig {
+        trials: 1,
+        ..generous()
+    };
+    let first = check(&mut c, &Scope::All, &cfg).unwrap();
+    assert_eq!(first.len(), 200);
+    assert!(
+        first.iter().all(|r| r.status == Status::Passed),
+        "{first:?}"
+    );
+    let again = check(&mut c, &Scope::Named("id".into()), &cfg).unwrap();
+    assert_eq!(again, first);
+    assert_eq!(cached(&c, "id").unwrap(), first);
+}
+
 #[test]
 fn unimplemented_and_mismatched_are_reported_only_where_touched() {
     let mut c = cb(REV_SPEC);

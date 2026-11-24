@@ -1,0 +1,97 @@
+# alang
+
+alang is a small, strictly typed functional language built to be written by agents. Its syntax
+is canonical S-expressions (one way to write each construct), and its types are Hindley–Milner
+with GADTs. Code does not live in files: it lives in a codebase, a content-addressed image of
+hashed definitions in one SQLite file, which you change through an MCP server or the `alang`
+CLI. Definitions run in an interpreter (`eval`) or compile to native executables through LLVM
+(`build`). Specs, laws and `refines` state properties that are checked on generated inputs
+(sampled, or exhaustively up to a size), and a human can lock them so agents can't weaken them.
+There are namespaces, read-only libraries (every new image gets `lib.std`), and structured
+concurrency (scopes, tasks, channels, mutexes).
+
+To learn the language itself, run `alang guide`: it prints the same instructions the MCP server
+gives an agent.
+
+## Building and installing
+
+```sh
+cargo install --path crates/alang-cli
+```
+
+This installs the `alang` binary. SQLite is bundled; nothing else is needed to define, evaluate
+or check code.
+
+Native builds (`alang build`, the MCP `build` tool) need clang, LLVM 17 or newer, with a
+working C toolchain. alang uses the first `clang` on `PATH`, or the binary named by `ALANG_CLANG`.
+
+## Using it from Claude Code
+
+Register the server, giving the absolute path of the codebase file (it is created if missing):
+
+```sh
+claude mcp add alang -- alang serve --codebase /abs/path/app.alang
+```
+
+`alang serve` speaks MCP over stdio. A stdio server is launched by its client, which owns its
+stdin and stdout, so you can't start `alang serve` in a terminal and have Claude Code connect to
+it later. Claude Code starts it when a session needs it.
+
+Every tool call is logged as one JSON line to `interactions.jsonl` next to the codebase file.
+
+The tools are `define`, `update`, `eval`, `typeof`, `view`, `ls`, `find`, `dependents`,
+`dependencies`, `history`, `rename`, `rename_namespace`, `check`, `todo`, `notes`, `note_add`,
+`note_edit`, `note_delete`, `build`, `libs`, `lib_install`, `lib_upgrade` and `lib_remove`.
+
+**Don't write to an image from the CLI while an MCP session has it open.** The server keeps
+state in memory, such as its cache of expanded splices, that a write from another process
+doesn't invalidate. Close the session first, or restart the server afterwards.
+
+## The CLI
+
+Every command but `guide` takes `--codebase <file>` (or `--codebase=<file>`). Diagnostics go to
+stderr as one JSON object per line. Exit status: 0 on success, 1 on diagnostics, 2 on a usage
+error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit n`.
+`alang --help` lists the exact syntax.
+
+| Command | What it does |
+| --- | --- |
+| `alang guide` | Print the language guide (the MCP server's agent instructions). |
+| `alang serve` | Run the MCP server on stdio. Creates the codebase if missing. |
+| `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
+| `alang eval '<expr>'` | Type-check and run an expression in the interpreter. |
+| `alang check [name] [--trials n] [--seed s\|random] [--exhaustive]` | Run specs and laws; exits 1 unless every property passed. |
+| `alang check --adequacy [--target <def>] <name>` | Mutation-test a passing spec or law; exits 1 unless every mutant was killed. |
+| `alang build --main <name> -o <out>` | Compile a `(-> Unit Unit)` definition to a native executable. |
+| `alang find [--docs] <pattern>` | Search definitions by type, or note text with `--docs`. |
+| `alang notes <name>` | Print a name's notes. |
+| `alang note add\|edit\|rm …` | Add, replace or delete a note (text from a file or `-`). |
+| `alang lock <name>` / `unlock <name>` / `locks` | Approve, un-approve and list locked specs and laws (see below). |
+| `alang export <dir>` | Write the codebase as source files, notes, locks and library bundles, for git. Refuses while `todo` has entries. |
+| `alang import <dir>` | Build a new codebase file from an exported directory. |
+| `alang lib install\|upgrade\|remove\|ls\|pack\|unmount …` | Manage libraries (bundles made by `lib pack`, or `builtin` for std). |
+
+`eval` and `build` need an existing codebase. `import` refuses an existing one.
+
+## Locks
+
+Locks record a human's approval of a property. `alang lock <name>` locks a definition's spec
+properties (or one property, `name/prop`, or a law) as they are now. Agents can then add new
+properties but can't change or remove locked ones. When a helper a locked property depends on
+changes, the lock is marked drifted and shows up in `todo` as `spec.locked_drift`; the human
+reviews it and runs `alang lock` again to re-approve, or `alang unlock` to drop it.
+`alang locks` lists every lock with its state.
+
+Locking is CLI-only on purpose: the MCP server has no tool to lock or unlock, so an agent can't
+approve its own properties.
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `ALANG_CLANG` | Path to the clang used for native builds (default: `clang` on `PATH`). |
+| `ALANG_CHECK_TIME_MS` | Time budget, in milliseconds, for property checks: those `define`/`update` run, `check`, and `check --adequacy` (CLI and server). |
+| `ALANG_SANITIZE` | `thread` or `address`: build native executables with that sanitizer. |
+| `ALANG_THREADS` | Worker threads in a native executable (1–1024; default: the number of cores). |
+| `ALANG_IO_THREADS` | File and stdin IO threads in a native executable (1–64; default 4). |
+| `ALANG_CHECK_LEAKS` | `1`: a native executable fails with status 101 if objects are still live at exit (a runtime debugging aid). |

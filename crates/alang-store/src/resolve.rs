@@ -384,16 +384,16 @@ fn form_binders(f: &Form, out: &mut Vec<(NameKind, String)>) {
     }
 }
 
-/// The full namespace a `use` path names: itself, or the one namespace ending in it.
-fn resolve_namespace(scope: &Scope, p: &str) -> Result<String, Diagnostic> {
-    let all = scope.namespaces();
+/// The full namespace a `use` path names: itself, or the one namespace in `all` ending in it.
+fn resolve_namespace(all: &BTreeSet<String>, p: &str) -> Result<String, Diagnostic> {
     if all.contains(p) {
         return Ok(p.to_string());
     }
     let suffix = format!(".{p}");
     let hits: Vec<String> = all
-        .into_iter()
+        .iter()
         .filter(|n| n.ends_with(&suffix) && !transitive(n))
+        .cloned()
         .collect();
     match hits.as_slice() {
         [one] => Ok(one.clone()),
@@ -420,8 +420,13 @@ impl<'a> Resolver<'a> {
         let ns = d.namespace.clone().unwrap_or_default();
         let mut errs: Vec<Diagnostic> = bad_namespace(&ns).into_iter().collect();
         let mut uses = Vec::new();
+        let all = if d.uses.is_empty() {
+            BTreeSet::new()
+        } else {
+            scope.namespaces()
+        };
         for u in &d.uses {
-            match resolve_namespace(scope, u) {
+            match resolve_namespace(&all, u) {
                 Ok(full) if uses.contains(&full) => {}
                 Ok(full) => uses.push(full),
                 Err(e) => errs.push(e),

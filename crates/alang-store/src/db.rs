@@ -139,6 +139,9 @@ CREATE TABLE IF NOT EXISTS locks (
 CREATE TABLE IF NOT EXISTS adequacy (
   spec_key BLOB NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL, config TEXT NOT NULL,
   trials INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (spec_key, impl_hash, impl_idx, config));
+CREATE TABLE IF NOT EXISTS libs (
+  mount TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL,
+  state BLOB NOT NULL, source TEXT NOT NULL);
 ";
 
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {

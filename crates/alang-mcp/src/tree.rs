@@ -11,7 +11,7 @@ use alang_syntax::{Diagnostic, Form, TopLevel, parse_batch, qualify};
 pub const MARKER: &str = ".alang-export";
 pub const MARKER_TEXT: &str = "alang-export 1\n";
 
-fn kind_dir(kind: Kind) -> &'static str {
+pub fn kind_dir(kind: Kind) -> &'static str {
     match kind {
         Kind::Data => "types",
         Kind::Term => "terms",
@@ -20,14 +20,14 @@ fn kind_dir(kind: Kind) -> &'static str {
     }
 }
 
-fn io(code: &str, what: &str, p: &Path, e: std::io::Error) -> Diagnostic {
+pub fn io(code: &str, what: &str, p: &Path, e: std::io::Error) -> Diagnostic {
     Diagnostic::new(code, format!("cannot {what} `{}`: {e}", p.display()))
 }
 
 /// The file extension of an exported source file.
-const EXT: &str = ".al";
+pub const EXT: &str = ".al";
 /// The directory, beside the kind directories, that holds note sidecars (for types and terms).
-const DOCS: &str = "docs";
+pub const DOCS: &str = "docs";
 /// The file extension of a note sidecar.
 const DOC_EXT: &str = ".md";
 /// The header that starts each note in a sidecar.
@@ -35,7 +35,7 @@ const NOTE_HEADER: &str = "## #";
 /// The file, beside the kind directories, that holds locks.
 const LOCKS: &str = "locks.txt";
 
-fn encode_component(s: &str) -> String {
+pub fn encode_component(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
@@ -47,7 +47,7 @@ fn encode_component(s: &str) -> String {
     out
 }
 
-fn decode_component(s: &str) -> Result<String, String> {
+pub fn decode_component(s: &str) -> Result<String, String> {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -231,7 +231,7 @@ fn check_collisions(sources: &[Source]) -> Result<(), Vec<Diagnostic>> {
 }
 
 /// `dir` must be missing, empty, or a previous export with nothing else in it.
-fn check_target(dir: &Path) -> Result<(), Diagnostic> {
+pub fn check_target(dir: &Path) -> Result<(), Diagnostic> {
     let not_export = |why: &str| {
         Diagnostic::new(
             "export.not_export_dir",
@@ -268,7 +268,7 @@ fn check_target(dir: &Path) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-fn write_into(
+pub fn write_into(
     sources: &[Source],
     notes: &[NoteSet],
     locks: &[LockLine],
@@ -334,7 +334,7 @@ pub fn write_tree(
 
 /// Appends every visible regular file under `dir` to `out`, as path components relative to the
 /// kind directory. Hidden entries (names starting with `.`) are skipped.
-fn walk(
+pub fn walk(
     dir: &Path,
     prefix: &mut Vec<String>,
     out: &mut Vec<(Vec<String>, PathBuf)>,
@@ -376,7 +376,7 @@ fn walk(
 
 /// Checks one file's text: exactly one form, of `kind`, that defines `name` (for a spec, whose
 /// target is `name`) once its `namespace` directive is applied.
-fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec<Diagnostic>> {
+pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec<Diagnostic>> {
     let batch = parse_batch(text).map_err(|ds| {
         ds.into_iter()
             .map(|mut d| {

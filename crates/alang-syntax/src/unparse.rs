@@ -136,6 +136,24 @@ pub fn print_program(forms: &[TopLevel]) -> String {
         .join("\n")
 }
 
+impl RefinesDecl {
+    pub fn to_sexpr(&self) -> Sexpr {
+        let mut out = vec![
+            sym("refines"),
+            sym(&self.name),
+            sym(&self.imp),
+            sym(&self.model),
+        ];
+        if let Some(a) = &self.via {
+            out.extend([sym("via"), sym(a)]);
+        }
+        if let Some(i) = &self.when {
+            out.extend([sym("when"), sym(i)]);
+        }
+        Sexpr::List(out)
+    }
+}
+
 impl Form {
     pub fn to_sexpr(&self) -> Sexpr {
         match self {

@@ -112,6 +112,21 @@ pub struct LawDecl {
     pub body: Expr,
 }
 
+/// `(refines NAME F M [via ABS] [when INV])`: a law saying the implementation `F` agrees with the
+/// model `M`, comparing through `ABS` where their types differ, on representations `INV` accepts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefinesDecl {
+    pub name: Name,
+    /// F, the implementation.
+    pub imp: Name,
+    /// M, the model.
+    pub model: Name,
+    /// ABS, the abstraction function.
+    pub via: Option<Name>,
+    /// INV, the representation invariant (only with `via`).
+    pub when: Option<Name>,
+}
+
 /// Anything `define` and `update` accept: code, or a spec or law about code.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Form {

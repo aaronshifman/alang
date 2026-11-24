@@ -27,7 +27,7 @@ pub use ast::*;
 pub use convert::{
     INT_MAX, INT_MIN, KEYWORDS, expr_from, form_from, is_ctor_name, is_type_var, is_var_name,
     parse_batch, parse_eval, parse_expr, parse_forms, parse_program, parse_type, pattern_from,
-    toplevel_from, type_from,
+    refines_from, toplevel_from, type_from,
 };
 mod unparse;
 

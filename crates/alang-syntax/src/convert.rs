@@ -608,6 +608,55 @@ fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     }))
 }
 
+/// `(refines NAME F M [via ABS] [when INV])`, given the whole list.
+pub fn refines_from(s: &Sexpr, index: usize) -> Result<RefinesDecl, Diagnostic> {
+    let shape = "(refines NAME F M [via ABS] [when INV])";
+    let form_path = AstPath::root(format!("form[{index}]"));
+    let bad = || bad_form("refines", shape, &form_path);
+    let Sexpr::List(items) = s else {
+        return Err(bad());
+    };
+    let mut syms = Vec::with_capacity(items.len());
+    for i in items {
+        let Sexpr::Symbol(x) = i else {
+            return Err(bad());
+        };
+        syms.push(x.as_str());
+    }
+    let ["refines", name, imp, model, tail @ ..] = syms.as_slice() else {
+        return Err(bad());
+    };
+    let (via, when) = match tail {
+        [] => (None, None),
+        ["via", a] => (Some(*a), None),
+        ["via", a, "when", i] => (Some(*a), Some(*i)),
+        ["when", _] => {
+            return Err(Diagnostic::new(
+                "refines.when_without_via",
+                "`when` needs `via`: the invariant applies to the representations `via` maps",
+            )
+            .at_path(&form_path)
+            .hint("add `via ABS` before `when`, or drop `when`"));
+        }
+        _ => return Err(bad()),
+    };
+    if !is_var_name(name) {
+        return Err(bad_name(name, "law", VAR_HINT, &form_path));
+    }
+    for n in [Some(*imp), Some(*model), via, when].into_iter().flatten() {
+        if !is_var_name(n) {
+            return Err(bad_name(n, "definition", VAR_HINT, &form_path));
+        }
+    }
+    Ok(RefinesDecl {
+        name: name.to_string(),
+        imp: imp.to_string(),
+        model: model.to_string(),
+        via: via.map(str::to_string),
+        when: when.map(str::to_string),
+    })
+}
+
 fn law_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     let form_path = AstPath::root(format!("form[{index}]"));
     let [Sexpr::Symbol(name), body] = rest else {

@@ -782,6 +782,32 @@ fn checks_carry_warnings_and_locks_show_in_view() {
 }
 
 #[test]
+fn a_refines_law_is_viewed_checked_and_refused_when_locked() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": format!("{LIST}\n(def isort (fn (xs) xs))\n(def fsort (fn (xs) xs))")}),
+    );
+    let r = f.ok("define", json!({"source": "(refines agree fsort isort)"}));
+    assert_eq!(r["checks"][0]["status"], json!("passed"), "{r}");
+    let v = f.ok("view", json!({"name": "agree"}));
+    assert_eq!(v["source"], json!("(refines agree fsort isort)"));
+    assert_eq!(v["checks"][0]["status"], json!("passed"), "{v}");
+    f.w.call_blocking(|st| {
+        st.cb.lock("agree").map_err(|d| vec![d])?;
+        Ok(json!(null))
+    })
+    .unwrap();
+    assert_eq!(
+        f.err(
+            "update",
+            json!({"name": "agree", "source": "(refines agree isort fsort)"})
+        ),
+        "spec.locked"
+    );
+}
+
+#[test]
 fn there_is_no_lock_tool() {
     assert!(
         !tools::TOOLS

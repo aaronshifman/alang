@@ -72,7 +72,7 @@ Namespaces: names may be dotted (geo.area); a data type's constructors share its
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
      Specs first: (spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) (sorted? (sort xs)))))
-     states sort's type and properties before sort exists; (law name (fn (x ...) BOOL)) relates several defs.
+     states sort's type and properties before sort exists; (law name (fn (x ...) BOOL)) relates several defs; (refines name F M [via ABS] [when INV]) states that F agrees with the model M (via maps F's representation where types differ, when filters inputs; define/update report `refines`, the mapped positions).
      Properties run on generated inputs (type variables at Int); define/update report `checks`, failures shrink to a counterexample and go to `todo`. Each result has its `evidence`, weakest first: example (no inputs; one run), sampled (random trials), exhaustive (every input up to size `bound`; `complete`: every input there is).
      Locked properties (view shows lock) state a human's intent: you cannot change or remove them, only add new ones; a helper change marks them drifted for the human.
   2. `eval` expressions against them, e.g. (length (Cons 1 (Nil))) or (ev (IsZero (Lit 0))); `typeof` checks without running.
@@ -144,7 +144,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(def …)`, `(spec …)` or `(law …)`, all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"term\"|\"spec\"|\"law\", \"name\", \"hash\", \"index\", \"type\"}], \"checks\": [...]}.", one_at_a_time!()),
+        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(def …)`, `(spec …)`, `(law …)` or `(refines …)`, all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"term\"|\"spec\"|\"law\", \"name\", \"hash\", \"index\", \"type\"}], \"checks\": [...]}.", one_at_a_time!()),
         input_schema = schema::<tools::DefineParams>()
     )]
     async fn define(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -356,6 +356,13 @@ mod tests {
 
     #[test]
     fn the_instructions_fit() {
+        assert!(INSTRUCTIONS.lines().count() <= 63);
+    }
+
+    #[test]
+    fn instructions_mention_refines() {
+        assert!(INSTRUCTIONS.contains("(refines "), "{INSTRUCTIONS}");
+        assert!(INSTRUCTIONS.contains("via"));
         assert!(INSTRUCTIONS.lines().count() <= 63);
     }
 }

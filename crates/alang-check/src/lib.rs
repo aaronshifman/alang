@@ -2,7 +2,7 @@
 //! Checking specs and laws: generating inputs from types, running properties in the
 //! interpreter, shrinking failures, and caching results in the codebase.
 
-pub mod r#gen;
+pub mod generate;
 pub mod rng;
 pub mod val;
 

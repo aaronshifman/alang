@@ -758,7 +758,7 @@ fn rename_namespace_rewrites_dependents_outside_it() {
 fn a_refused_rename_namespace_changes_nothing() {
     let mut c = cb();
     c.define(GEO).unwrap();
-    c.define("(data shapes.Other (shapes.Circle Int))").unwrap();
+    c.define("(data shapes.Odd (shapes.Circle Int))").unwrap();
     c.define("(def total (geo.area (geo.Circle 1.0)))").unwrap();
     let before = names_and_hashes(&c);
     let sources_before = c.sources().unwrap();
@@ -809,4 +809,33 @@ fn rename_namespace_leaves_the_namespaces_own_name_and_atomic_names() {
     let names: Vec<String> = c.ls("").unwrap().into_iter().map(|i| i.name).collect();
     assert_eq!(names, vec!["a..b", "g2.x", "geo", "geo/p", "z.c"]);
     assert_eq!(c.props().unwrap()[0].name, "geo/p");
+}
+
+#[test]
+fn built_in_names_are_reserved_in_every_namespace() {
+    let mut c = cb();
+    let refused = |c: &mut Codebase, src: &str| {
+        let ds = c.define(src).unwrap_err();
+        assert_eq!(ds[0].code, "resolve.reserved_name", "{src}: {ds:?}");
+        ds[0].message.clone()
+    };
+    let m = refused(&mut c, "(namespace geo)\n(data Task (T Int))");
+    assert!(m.contains("`geo.Task`"), "{m}");
+    refused(&mut c, "(namespace geo)\n(data T (Some Int) (None2))");
+    refused(&mut c, "(namespace geo)\n(def print (fn (x) x))");
+    refused(&mut c, "(namespace geo)\n(data Option (Nn))");
+    refused(&mut c, "(data geo.Option (Nn))");
+    refused(&mut c, "(namespace geo)\n(law print (fn (x) (eq x x)))");
+    // Ordinary names still work, with a spec on them.
+    c.define(
+        "(namespace geo)\n(data Shape (Circle Float))\n(def area (fn (s) 1))\n\
+         (spec area : (-> Shape Int) (prop one (fn (s) (eq (area s) 1))))",
+    )
+    .unwrap();
+    // The root keeps its own checks and codes.
+    assert_eq!(
+        code(c.define("(data Task (T Int))")),
+        "resolve.duplicate_type"
+    );
+    assert_eq!(code(c.define("(def print 1)")), "resolve.builtin_name");
 }

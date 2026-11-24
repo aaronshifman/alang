@@ -2,6 +2,7 @@
 //! back again, printing a full name as the shortest suffix that resolves to it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use alang_syntax::{
     AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, TopLevel, last_segment, namespace_of,
@@ -265,6 +266,37 @@ fn ctor_binder(ns: &str, data: &str, n: &str) -> Result<String, Diagnostic> {
     .hint(format!("write it as `{}`", last_segment(n))))
 }
 
+/// The names of the builtins, built-in types and prelude types and constructors.
+fn built_in_names() -> &'static BTreeSet<String> {
+    static NAMES: OnceLock<BTreeSet<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let env = Env::new();
+        env.types
+            .keys()
+            .chain(env.ctors.keys())
+            .chain(env.builtins.keys())
+            .cloned()
+            .collect()
+    })
+}
+
+/// `resolve.reserved_name` when the namespaced name `full` ends in a built-in name: code in its
+/// namespace could no longer reach the built-in. The root has its own checks
+/// (`resolve.builtin_name`, `resolve.duplicate_type`, …).
+fn reserved(full: &str, what: &str) -> Result<(), Diagnostic> {
+    let last = last_segment(full);
+    if namespace_of(full).is_empty() || !built_in_names().contains(last) {
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        "resolve.reserved_name",
+        format!("the {what} `{full}` ends in `{last}`, a built-in name"),
+    )
+    .hint(format!(
+        "`{last}` would hide the built-in in its namespace; choose another name"
+    )))
+}
+
 /// `forms` with their binders put in the namespace `ns`: `(def map …)` in `std.list` defines
 /// `std.list.map`. Constructors go into their type's namespace, and a spec's target or a law's
 /// name into `ns` like a definition's.
@@ -273,11 +305,25 @@ pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, V
     let mut errs = Vec::new();
     for f in forms {
         let root = qualify(ns, f.name());
-        let r = map_form(&f, &mut |site, n, _| match site {
-            Site::DefBinder => checked(n, "definition name").map(|()| qualify(ns, n)),
-            Site::DataBinder => checked(n, "type name").map(|()| qualify(ns, n)),
-            Site::CtorBinder(data) => ctor_binder(ns, data, n),
-            _ => Ok(n.to_string()),
+        // A spec's target is an existing name, not a new one.
+        let new_name = !matches!(f, Form::Spec(_));
+        let r = map_form(&f, &mut |site, n, _| {
+            let (full, what) = match site {
+                Site::DefBinder => {
+                    checked(n, "definition name")?;
+                    (qualify(ns, n), "definition")
+                }
+                Site::DataBinder => {
+                    checked(n, "type name")?;
+                    (qualify(ns, n), "type")
+                }
+                Site::CtorBinder(data) => (ctor_binder(ns, data, n)?, "constructor"),
+                _ => return Ok(n.to_string()),
+            };
+            if new_name {
+                reserved(&full, what)?;
+            }
+            Ok(full)
         });
         match r {
             Ok(f) => out.push(f),

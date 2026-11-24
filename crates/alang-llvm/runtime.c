@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef int64_t W;
@@ -343,6 +344,7 @@ W rt_p_exit(int32_t fid, W n) {
 
 /* ---- process -------------------------------------------------------------------------- */
 static int g_argc;
+static struct timespec t0;
 static char **g_argv;
 #ifndef ALANG_FMT_TEST
 
@@ -375,6 +377,7 @@ static void *run_main(void *arg) {
 }
 
 int main(int argc, char **argv) {
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     g_argc = argc;
     g_argv = argv;
     out_tty = isatty(1);
@@ -748,6 +751,27 @@ W rt_p_file_info(int32_t fid, W p) {
     rt_init_field(info, 1, mk_bool(S_ISDIR(st.st_mode)));
     rt_init_field(info, 2, mk_int(mt));
     return mk_ctor1(fid, P_OK, info);
+}
+W rt_p_sleep(int32_t fid, W ms) {
+    int64_t n = want_int(fid, ms);
+    out_flush();
+    if (n > 0) {
+        struct timespec ts = { (time_t)(n / 1000), (long)(n % 1000) * 1000000L };
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    }
+    return UNIT;
+}
+W rt_p_now_ms(int32_t fid, W u) {
+    (void)fid; (void)u;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return mk_int((int64_t)(t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000);
+}
+W rt_p_wall_ms(int32_t fid, W u) {
+    (void)fid; (void)u;
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return mk_int((int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
 }
 W rt_p_args(int32_t fid, W u) {
     (void)u;

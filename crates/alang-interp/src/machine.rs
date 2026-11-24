@@ -222,6 +222,7 @@ pub fn run(
         max_depth: config.max_depth,
         io,
         next_id: 1,
+        start: std::time::Instant::now(),
     };
     let r = m.run();
     (r, m.heap)
@@ -270,6 +271,8 @@ struct Machine<'p, 'io, 'b> {
     io: &'io mut dyn Io,
     /// The next binder id `CodeOp::Fresh` hands out.
     next_id: i64,
+    /// When the run started; `now-ms` counts from here.
+    start: std::time::Instant,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -1084,6 +1087,21 @@ impl<'p> Machine<'p, '_, '_> {
                     .collect();
                 self.heap.alloc(Obj::Array(ws))
             }
+            Sleep => {
+                let ms = self.int(a[0])?;
+                if ms > 0 {
+                    let want = std::time::Duration::from_millis(ms as u64);
+                    let left = self.budget.remaining();
+                    if want > left {
+                        std::thread::sleep(left);
+                        return Err(self.budget.timeout_fault());
+                    }
+                    std::thread::sleep(want);
+                }
+                Word::UNIT
+            }
+            NowMs => Word::int(self.start.elapsed().as_millis() as i64),
+            WallMs => Word::int(os::wall_ms()),
             Exit => return Ok(PrimResult::Exit(self.int(a[0])?)),
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
         };

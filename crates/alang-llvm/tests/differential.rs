@@ -555,3 +555,15 @@ fn read_line_invalid_utf8_faults_alike() {
         "{err}"
     );
 }
+
+#[test]
+fn time_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(
+        "(def main (fn () (let ((a (now-ms)) (u (sleep 15)) (b (now-ms))) \
+         (println (show (Pair (>= (- b a) 15) (> (wall-ms) 1700000000000)))))))",
+    );
+    assert_eq!(out, "(Pair true true)\n");
+}

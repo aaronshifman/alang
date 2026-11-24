@@ -432,3 +432,36 @@ fn list_dir_and_file_info() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn time_primitives() {
+    let t = std::time::Instant::now();
+    assert_eq!(val("", "(sleep 30)"), "unit");
+    assert!(t.elapsed() >= std::time::Duration::from_millis(30));
+    assert_eq!(val("", "(sleep -5)"), "unit");
+    assert_eq!(
+        val(
+            "",
+            "(let ((a (now-ms)) (u (sleep 20)) (b (now-ms))) (>= (- b a) 20))"
+        ),
+        "true"
+    );
+    let wall: i64 = val("", "(wall-ms)").parse().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!((now - wall).abs() < 5_000, "{wall} vs {now}");
+}
+
+#[test]
+fn sleeping_past_the_deadline_times_out() {
+    let cfg = Config {
+        timeout: Duration::from_millis(50),
+        ..big()
+    };
+    let t = std::time::Instant::now();
+    let (r, _) = run_with("", "(sleep 10000)", &cfg);
+    assert_eq!(r.unwrap_err().code, "eval.timeout");
+    assert!(t.elapsed() < Duration::from_secs(5));
+}

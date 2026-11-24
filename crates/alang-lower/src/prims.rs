@@ -54,6 +54,9 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("list-dir", Prim::ListDir, 1),
     ("file-info", Prim::FileInfo, 1),
     ("args", Prim::Args, 1),
+    ("sleep", Prim::Sleep, 1),
+    ("now-ms", Prim::NowMs, 1),
+    ("wall-ms", Prim::WallMs, 1),
     ("exit", Prim::Exit, 1),
     ("panic", Prim::Panic, 1),
 ];

@@ -2,7 +2,7 @@
 //! runtime.c. Errors map to the prelude's `IoError` the same way in both backends.
 
 use std::io::Write;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The prelude's `IoError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,4 +79,12 @@ pub fn file_info(path: &str) -> Result<FileStat, IoErr> {
         is_dir: m.is_dir(),
         mtime_ms,
     })
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn wall_ms() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_millis() as i64),
+    }
 }

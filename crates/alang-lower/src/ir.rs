@@ -122,6 +122,9 @@ pub enum Prim {
     ListDir,
     FileInfo,
     Args,
+    Sleep,
+    NowMs,
+    WallMs,
     Exit,
     Panic,
 }

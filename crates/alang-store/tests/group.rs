@@ -44,6 +44,7 @@ fn single_member_groups() {
     let (t, tidx) = hash_term_group(vec![HDef {
         scheme: HScheme {
             first_order: vec![],
+            sendable: vec![],
             ty: HTy::Con(TyRef::Builtin("Int".into()), vec![]),
         },
         tyvars: vec![],

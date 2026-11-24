@@ -36,6 +36,9 @@ pub enum HTy {
 pub struct HScheme {
     /// One flag per quantified variable: must it be instantiated with a first-order type?
     pub first_order: Vec<bool>,
+    /// One flag per quantified variable: must it be instantiated with a sendable type? Same
+    /// length as `first_order`.
+    pub sendable: Vec<bool>,
     pub ty: HTy,
 }
 

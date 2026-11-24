@@ -137,6 +137,17 @@ impl Enc {
         }
     }
 
+    /// A scheme's per-variable flags, one byte each: bit 0 first-order, bit 1 sendable. Without
+    /// sendable variables this is exactly the old one-bool-per-variable encoding, so existing
+    /// hashes are unchanged (C2 plan, R1).
+    pub fn flags(&mut self, first_order: &[bool], sendable: &[bool]) {
+        self.len(first_order.len());
+        for (i, fo) in first_order.iter().enumerate() {
+            let s = sendable.get(i).copied().unwrap_or(false);
+            self.u8(u8::from(*fo) | (u8::from(s) << 1));
+        }
+    }
+
     pub fn bools(&mut self, bs: &[bool]) {
         self.len(bs.len());
         for b in bs {
@@ -273,7 +284,7 @@ impl Enc {
     }
 
     pub fn def(&mut self, d: &HDef) {
-        self.bools(&d.scheme.first_order);
+        self.flags(&d.scheme.first_order, &d.scheme.sendable);
         self.ty(&d.scheme.ty);
         self.bools(&d.tyvars);
         self.core(&d.body);

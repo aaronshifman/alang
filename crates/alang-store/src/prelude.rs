@@ -122,6 +122,7 @@ fn installed(conn: &Connection) -> DbResult<bool> {
 /// clashes first, so a refused open leaves the image untouched, and then every row is written in
 /// one transaction.
 pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
+    check_builtin_type_conflicts(conn)?;
     if installed(conn)? {
         return Ok(());
     }
@@ -129,6 +130,34 @@ pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
     let tx = conn.unchecked_transaction().map_err(internal)?;
     install(&tx)?;
     tx.commit().map_err(internal)
+}
+
+/// Built-in types added after images may have been written (C2). A current data type with one of
+/// these names would clash with it.
+const LATE_BUILTIN_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex"];
+
+/// `Err` when a current data type has the name of a late built-in type. Cheap (one query), so
+/// it runs on every open.
+fn check_builtin_type_conflicts(conn: &Connection) -> DbResult<()> {
+    let found: Vec<String> = names(conn, Kind::Data)?
+        .into_iter()
+        .filter(|(n, _)| LATE_BUILTIN_TYPES.contains(&n.as_str()))
+        .map(|(n, _)| format!("type `{n}`"))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        "store.prelude_conflict",
+        format!(
+            "this codebase's current names define {}, which are now built-in types",
+            found.join(", ")
+        ),
+    )
+    .hint(
+        "export it with the alang version that wrote it, rename these current names in the text \
+         tree, and import the tree into a new codebase",
+    ))
 }
 
 fn install(conn: &Connection) -> DbResult<()> {

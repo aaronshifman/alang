@@ -219,10 +219,19 @@ impl<'a> Dec<'a> {
         })
     }
 
+    fn flag(&mut self) -> R<(bool, bool)> {
+        match self.u8()? {
+            t @ 0..=3 => Ok((t & 1 == 1, t & 2 == 2)),
+            t => Err(bad_tag("scheme flags", t)),
+        }
+    }
+
     fn def(&mut self) -> R<HDef> {
+        let (first_order, sendable) = self.many(Self::flag)?.into_iter().unzip();
         Ok(HDef {
             scheme: HScheme {
-                first_order: self.many(Self::bool)?,
+                first_order,
+                sendable,
                 ty: self.ty()?,
             },
             tyvars: self.many(Self::bool)?,

@@ -191,3 +191,35 @@ fn a_type_cannot_be_renamed_to_a_prelude_name() {
     // The refused rename left the image working.
     c.define("(def one (fn () (Some 1)))").unwrap();
 }
+
+#[test]
+fn sendable_flags_survive_storage() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def fork (fn (s f) (spawn s f)))").unwrap();
+    let ds = c
+        .define("(def bad (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.not_sendable", "{ds:#?}");
+    assert!(ds[0].message.starts_with("`fork`: "), "{}", ds[0].message);
+}
+
+#[test]
+fn opening_an_image_with_a_concurrency_type_name_fails() {
+    let (dir, path) = temp_path("chan");
+    {
+        let mut c = Codebase::open(&path).unwrap();
+        c.define("(data Pipe (Pipe Int))").unwrap();
+    }
+    // Simulate an image written before `Chan` was a built-in type.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE names SET name = 'Chan' WHERE name = 'Pipe'", [])
+        .unwrap();
+    drop(conn);
+    let d = match Codebase::open(&path) {
+        Ok(_) => panic!("opened an image that defines `Chan`"),
+        Err(d) => d,
+    };
+    assert_eq!(d.code, "store.prelude_conflict");
+    assert!(d.message.contains("`Chan`"), "{}", d.message);
+    let _ = std::fs::remove_dir_all(&dir);
+}

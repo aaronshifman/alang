@@ -5,6 +5,7 @@ fn sample_def() -> HDef {
     HDef {
         scheme: HScheme {
             first_order: vec![true],
+            sendable: vec![false],
             ty: HTy::Fun(
                 Box::new(HTy::Gen(0)),
                 Box::new(HTy::Con(TyRef::Builtin("Bool".into()), vec![])),
@@ -42,6 +43,7 @@ fn floats_are_encoded_by_bits() {
     let d = |x: f64| HDef {
         scheme: HScheme {
             first_order: vec![],
+            sendable: vec![],
             ty: HTy::Con(TyRef::Builtin("Float".into()), vec![]),
         },
         tyvars: vec![],
@@ -98,6 +100,7 @@ fn decoding_inverts_encoding() {
     let def = HDef {
         scheme: HScheme {
             first_order: vec![],
+            sendable: vec![],
             ty: HTy::Con(TyRef::Data { group, index: 0 }, vec![]),
         },
         tyvars: vec![false, true],
@@ -181,6 +184,7 @@ fn legitimately_deep_values_round_trip() {
     let d = HDef {
         scheme: HScheme {
             first_order: vec![false],
+            sendable: vec![false],
             ty,
         },
         tyvars: vec![],
@@ -188,4 +192,27 @@ fn legitimately_deep_values_round_trip() {
     };
     let bytes = encode_term_group(std::slice::from_ref(&d));
     on_big_stack(move || assert_eq!(decode_term_group(&bytes).unwrap(), vec![d]));
+}
+
+#[test]
+fn sendable_flags_round_trip_and_leave_old_encodings_alone() {
+    let def = |sendable: Vec<bool>| HDef {
+        scheme: HScheme {
+            first_order: vec![true, false],
+            sendable,
+            ty: HTy::Fun(Box::new(HTy::Gen(0)), Box::new(HTy::Gen(1))),
+        },
+        tyvars: vec![],
+        body: HCore::Lit(Lit::Unit),
+    };
+    let plain = encode_term_group(&[def(vec![false, false])]);
+    let flagged = encode_term_group(&[def(vec![false, true])]);
+    assert_ne!(plain, flagged);
+    // Without sendable variables the flag bytes are the old bools: 1 then 0.
+    let at = plain.windows(4 + 2).position(|w| w == [2, 0, 0, 0, 1, 0]);
+    assert!(at.is_some(), "{plain:?}");
+    assert_eq!(
+        decode_term_group(&flagged).unwrap()[0],
+        def(vec![false, true])
+    );
 }

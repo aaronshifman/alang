@@ -181,6 +181,7 @@ pub(crate) fn normalize_scheme(
 ) -> HScheme {
     HScheme {
         first_order: s.first_order.clone(),
+        sendable: s.sendable.clone(),
         ty: normalize_ty(&s.ty, group, map),
     }
 }
@@ -200,6 +201,7 @@ mod tests {
         let def = HDef {
             scheme: HScheme {
                 first_order: vec![],
+                sendable: vec![],
                 ty: con(TyRef::Data {
                     group: other,
                     index: 2,

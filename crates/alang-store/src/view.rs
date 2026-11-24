@@ -211,11 +211,12 @@ pub(crate) fn def_scheme(
         .scheme
         .first_order
         .iter()
+        .zip(&def.scheme.sendable)
         .enumerate()
-        .map(|(i, fo)| SchemeVar {
+        .map(|(i, (fo, s))| SchemeVar {
             name: letter_name(i),
             first_order: *fo,
-            sendable: false,
+            sendable: *s,
         })
         .collect();
     Ok(Scheme {

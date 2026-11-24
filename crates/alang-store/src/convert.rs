@@ -100,6 +100,7 @@ impl Ctx<'_> {
         Ok(HDef {
             scheme: HScheme {
                 first_order: d.scheme.vars.iter().map(|v| v.first_order).collect(),
+                sendable: d.scheme.vars.iter().map(|v| v.sendable).collect(),
                 ty: self.ty(&d.scheme.ty)?,
             },
             tyvars: d.tyvars.iter().map(|v| v.first_order).collect(),

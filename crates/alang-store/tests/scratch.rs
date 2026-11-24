@@ -137,9 +137,12 @@ fn recording_adequacy_again_replaces_the_record() {
         c.adequacy_record(key, m, "cfg").unwrap(),
         Some((200, "{\"x\":2}".to_string()))
     );
-    // A record under a new config replaces the old one too.
+    // A record under another config sits beside it.
     c.record_adequacy(key, m, "new", 50, "{\"x\":3}").unwrap();
-    assert_eq!(c.adequacy_record(key, m, "cfg").unwrap(), None);
+    assert_eq!(
+        c.adequacy_record(key, m, "cfg").unwrap(),
+        Some((200, "{\"x\":2}".to_string()))
+    );
     assert_eq!(
         c.adequacy_record(key, m, "new").unwrap(),
         Some((50, "{\"x\":3}".to_string()))

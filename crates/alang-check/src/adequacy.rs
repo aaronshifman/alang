@@ -57,10 +57,42 @@ pub struct Adequacy {
     pub unrun: u32,
     /// Mutants not tried because of `max_mutants`.
     pub capped: u32,
+    /// Mutants tried but dropped: they did not fit (the update failed, or left the subject or
+    /// a property being checked needing work, or the spec no longer conforms), or they were
+    /// equivalent to the subject or to an earlier mutant. `run + dropped + unrun + capped` is
+    /// the number of mutants generated.
+    pub dropped: u32,
+    /// Set when no mutant ran, so the score says nothing about the spec.
+    pub warning: Option<String>,
 }
 
 fn no_target(msg: String, hint: &str) -> Diagnostic {
     Diagnostic::new("check.no_target", msg).hint(hint)
+}
+
+/// Fails when the subject or one of the properties has a stored todo entry: every check of a
+/// mutant would then be `Unchecked`, and the result would be empty rather than a score.
+fn healthy(cb: &Codebase, props: &[PropInfo], subject: &str) -> Result<(), Diagnostic> {
+    let mut stale = Vec::new();
+    if cb.in_stored_todo(Kind::Term, subject)? {
+        stale.push(subject.to_string());
+    }
+    for p in props {
+        if cb.in_stored_todo(p.kind, &p.name)? {
+            stale.push(p.name.clone());
+        }
+    }
+    if stale.is_empty() {
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        "check.needs_work",
+        format!(
+            "{} needs work, so no mutant can be checked",
+            stale.join(", ")
+        ),
+    )
+    .hint("fix the entries in `todo` first"))
 }
 
 /// The properties `name` selects (a spec's definition, or a law) and the subject to mutate.
@@ -96,6 +128,7 @@ fn subject(
                 "choose a definition the law uses, directly or indirectly",
             ));
         }
+        healthy(cb, &props, t)?;
         return Ok((props, t.to_string()));
     }
     let t = first.target.clone().unwrap_or_default();
@@ -105,6 +138,7 @@ fn subject(
             "omit `target` for specs",
         ));
     }
+    healthy(cb, &props, &t)?;
     match cb.implementation(first)? {
         Implementation::Term(_) => Ok((props, t)),
         _ => Err(no_target(
@@ -127,6 +161,8 @@ fn spec_key(props: &[PropInfo]) -> Hash {
 
 /// What a cached result depends on besides the properties, the subject and the trials: the
 /// mutant cap, the operator set and the seed. `None` for a random seed, which is never cached.
+/// Like P0's check cache, it deliberately leaves out the per-trial interpreter limits
+/// (`cfg.check.trial`), and also `max_size`, `shrink_limit` and the time budget.
 fn fingerprint(cfg: &AdequacyConfig) -> Option<String> {
     let seed = match cfg.check.seed {
         Seed::Derived => "derived".to_string(),
@@ -204,6 +240,8 @@ pub fn adequacy(
         survived: Vec::new(),
         unrun: 0,
         capped: (all.len() - chosen.len()) as u32,
+        dropped: 0,
+        warning: None,
     };
     for m in chosen.into_iter().map(|i| &all[i]) {
         if Instant::now() >= deadline {
@@ -224,7 +262,13 @@ pub fn adequacy(
                     };
                 }
             };
-            if !u.todo.is_empty() {
+            // The mutant does not fit when the subject or a property being checked needs work.
+            // Other dependents needing work do not matter: a more general mutant can break a
+            // caller and still be exactly what the spec should rule out.
+            if u.todo.iter().any(|t| {
+                (t.kind == Kind::Term && t.name == subject_name)
+                    || props.iter().any(|p| p.kind == t.kind && p.name == t.name)
+            }) {
                 return Ok(Tried::Dropped);
             }
             let v = cb.view(&subject_name)?;
@@ -245,37 +289,44 @@ pub fn adequacy(
                     return Ok(Tried::Dropped);
                 }
             }
-            let ccfg = CheckConfig {
-                time: deadline.saturating_duration_since(Instant::now()),
-                ..cfg.check.clone()
-            };
-            let rs = check(cb, &Scope::Named(name.to_string()), &ccfg)?;
-            // A checker bug is not a kill.
-            if let Some(f) = rs
-                .iter()
-                .filter_map(|r| r.fault.as_deref())
-                .find(|f| f.starts_with("internal"))
-            {
-                return Err(Diagnostic::new("internal", f.to_string()));
+            // One property at a time, stopping at the first that kills the mutant.
+            for p in &props {
+                let ccfg = CheckConfig {
+                    time: deadline.saturating_duration_since(Instant::now()),
+                    ..cfg.check.clone()
+                };
+                for r in check(cb, &Scope::Named(p.name.clone()), &ccfg)? {
+                    // A checker bug is not a kill.
+                    if let Some(f) = r.fault.as_deref().filter(|f| f.starts_with("internal")) {
+                        return Err(Diagnostic::new("internal", f.to_string()));
+                    }
+                    match r.status {
+                        Status::Failed | Status::BudgetExceeded | Status::TypeMismatch => {
+                            return Ok(Tried::Ran { killed: true });
+                        }
+                        Status::Unchecked if Instant::now() >= deadline => {
+                            return Ok(Tried::Unrun);
+                        }
+                        // The subject and properties were healthy and the mutant left them so:
+                        // an unchecked property here is a bug, not a mutant that does not fit.
+                        Status::Unchecked | Status::Unimplemented => {
+                            return Err(Diagnostic::new(
+                                "internal",
+                                format!(
+                                    "`{}` could not be checked against a mutant of `{subject_name}`: {}",
+                                    r.property,
+                                    r.fault.as_deref().unwrap_or(r.status.as_str())
+                                ),
+                            ));
+                        }
+                        Status::Passed => {}
+                    }
+                }
             }
-            if rs.iter().any(|r| r.status == Status::Unchecked) {
-                return Ok(if Instant::now() >= deadline {
-                    Tried::Unrun
-                } else {
-                    Tried::Dropped
-                });
-            }
-            Ok(Tried::Ran {
-                killed: rs.iter().any(|r| {
-                    matches!(
-                        r.status,
-                        Status::Failed | Status::BudgetExceeded | Status::TypeMismatch
-                    )
-                }),
-            })
+            Ok(Tried::Ran { killed: false })
         })??;
         match tried {
-            Tried::Dropped => {}
+            Tried::Dropped => out.dropped += 1,
             Tried::Unrun => out.unrun += 1,
             Tried::Ran { killed } => {
                 out.run += 1;
@@ -291,6 +342,17 @@ pub fn adequacy(
                 }
             }
         }
+    }
+    if out.run == 0 {
+        out.warning = Some(if out.unrun > 0 {
+            "time ran out before any mutant ran; raise the time budget".to_string()
+        } else if out.dropped > 0 {
+            format!("no mutant of `{subject_name}` fit, so the score says nothing about the spec")
+        } else if out.capped > 0 {
+            "max_mutants is 0, so no mutant ran".to_string()
+        } else {
+            format!("`{subject_name}` has nothing to mutate, so the score says nothing")
+        });
     }
     // Only now, outside every scratch: anything written inside one is rolled back. An
     // incomplete result is never reused, so it would only displace a complete one.

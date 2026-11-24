@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use alang_check::adequacy::{AdequacyConfig, adequacy};
+use alang_check::adequacy::{Adequacy, AdequacyConfig, adequacy};
 use alang_check::mutate::mutants;
 use alang_store::Codebase;
 use alang_syntax::{TopLevel, parse_program};
@@ -20,6 +20,14 @@ fn cb(extra: &str) -> Codebase {
     c
 }
 
+fn weak() -> String {
+    format!("(spec sort : (-> (List Int) (List Int)) {SORTED})")
+}
+
+fn strong() -> String {
+    format!("(spec sort : (-> (List Int) (List Int)) {SORTED} {KEEPS})")
+}
+
 /// How many mutants `name`'s stored definition has.
 fn mutant_count(c: &Codebase, name: &str) -> u32 {
     let src = c.view(name).unwrap().source;
@@ -30,13 +38,27 @@ fn mutant_count(c: &Codebase, name: &str) -> u32 {
     mutants(&c.env().unwrap(), d).len() as u32
 }
 
+/// Every generated mutant is accounted for exactly once.
+fn accounted(c: &Codebase, a: &Adequacy) {
+    assert_eq!(
+        a.run + a.dropped + a.unrun + a.capped,
+        mutant_count(c, &a.subject),
+        "{a:#?}"
+    );
+    assert_eq!(
+        a.killed as usize + a.survived.len(),
+        a.run as usize,
+        "{a:#?}"
+    );
+    assert_eq!(a.warning.is_some(), a.run == 0, "{a:#?}");
+}
+
 #[test]
 fn a_weak_spec_lets_a_mutant_survive() {
-    let mut c = cb(&format!(
-        "(spec sort : (-> (List Int) (List Int)) {SORTED})"
-    ));
+    let mut c = cb(&weak());
     let before = c.view("sort").unwrap();
     let a = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    accounted(&c, &a);
     assert_eq!(a.subject, "sort");
     assert_eq!(a.unrun, 0);
     assert_eq!(a.capped, 0);
@@ -57,11 +79,26 @@ fn a_weak_spec_lets_a_mutant_survive() {
 }
 
 #[test]
-fn a_strong_spec_kills_every_mutant() {
+fn an_unrelated_dependent_does_not_hide_a_survivor() {
     let mut c = cb(&format!(
-        "(spec sort : (-> (List Int) (List Int)) {SORTED} {KEEPS})"
+        "(def size (fn (xs) (+ 1 (length (sort xs)))))\n{}",
+        weak()
     ));
     let a = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    accounted(&c, &a);
+    assert_eq!((a.killed, a.run), (1, 2), "{a:#?}");
+    assert_eq!(a.survived.len(), 1, "{a:#?}");
+    assert!(
+        a.survived[0].mutant_source.contains("((Cons x r) (Nil))"),
+        "{a:#?}"
+    );
+}
+
+#[test]
+fn a_strong_spec_kills_every_mutant() {
+    let mut c = cb(&strong());
+    let a = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    accounted(&c, &a);
     assert_eq!((a.killed, a.run), (2, 2), "{a:#?}");
     assert!(a.survived.is_empty());
 }
@@ -83,6 +120,7 @@ fn laws_need_a_target_they_depend_on() {
         "check.no_target"
     );
     let a = adequacy(&mut c, "sort-sorted", Some("sort"), &cfg).unwrap();
+    accounted(&c, &a);
     assert_eq!((a.killed, a.run, a.survived.len()), (1, 2, 1), "{a:#?}");
 }
 
@@ -98,10 +136,42 @@ fn a_spec_without_an_implementation_has_no_subject() {
 }
 
 #[test]
+fn a_law_that_needs_work_is_refused() {
+    let mut c = cb("(law sort-sorted (fn (xs) (sorted? (sort xs))))");
+    // `sorted?` now returns an Int, so the law no longer checks and goes to todo.
+    let u = c.update("sorted?", "(def sorted? (fn (xs) 0))").unwrap();
+    assert!(
+        u.todo.iter().any(|t| t.name == "sort-sorted"),
+        "{:?}",
+        u.todo
+    );
+    let e = adequacy(
+        &mut c,
+        "sort-sorted",
+        Some("sort"),
+        &AdequacyConfig::default(),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "check.needs_work", "{e:?}");
+}
+
+#[test]
+fn a_spec_row_that_needs_work_is_refused() {
+    let mut c = cb(&weak());
+    // `sorted?` now returns an Int, so the `sorted` property no longer checks.
+    let u = c.update("sorted?", "(def sorted? (fn (xs) 0))").unwrap();
+    assert!(
+        u.todo.iter().any(|t| t.name == "sort/sorted"),
+        "{:?}",
+        u.todo
+    );
+    let e = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap_err();
+    assert_eq!(e.code, "check.needs_work", "{e:?}");
+}
+
+#[test]
 fn results_are_cached() {
-    let mut c = cb(&format!(
-        "(spec sort : (-> (List Int) (List Int)) {SORTED})"
-    ));
+    let mut c = cb(&weak());
     let first = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
     // With no time, a fresh run leaves every mutant unrun: only the cache can produce this.
     let cfg = AdequacyConfig {
@@ -113,24 +183,31 @@ fn results_are_cached() {
 
 #[test]
 fn a_different_mutant_cap_misses_the_cache() {
-    let mut c = cb(&format!(
-        "(spec sort : (-> (List Int) (List Int)) {SORTED})"
-    ));
-    adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    let mut c = cb(&weak());
+    let first = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
     let cfg = AdequacyConfig {
         max_mutants: 0,
         ..AdequacyConfig::default()
     };
     let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
-    assert_eq!((a.run, a.killed, a.unrun), (0, 0, 0), "{a:#?}");
+    accounted(&c, &a);
+    assert_eq!(
+        (a.run, a.killed, a.unrun, a.dropped),
+        (0, 0, 0, 0),
+        "{a:#?}"
+    );
     assert_eq!(a.capped, mutant_count(&c, "sort"));
+    // Each config keeps its own record.
+    let again = AdequacyConfig {
+        time: Duration::ZERO,
+        ..AdequacyConfig::default()
+    };
+    assert_eq!(adequacy(&mut c, "sort", None, &again).unwrap(), first);
 }
 
 #[test]
 fn the_cap_reports_what_it_left_out() {
-    let mut c = cb(&format!(
-        "(spec sort : (-> (List Int) (List Int)) {SORTED} {KEEPS})"
-    ));
+    let mut c = cb(&strong());
     let n = mutant_count(&c, "sort");
     assert!(n > 1, "{n}");
     let cfg = AdequacyConfig {
@@ -138,23 +215,27 @@ fn the_cap_reports_what_it_left_out() {
         ..AdequacyConfig::default()
     };
     let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
+    accounted(&c, &a);
     assert_eq!(a.capped, n - 1, "{a:#?}");
-    assert!(a.run + a.unrun <= 1, "{a:#?}");
 }
 
 #[test]
 fn out_of_time_mutants_are_unrun_and_not_cached() {
-    let mut c = cb(&format!(
-        "(spec sort : (-> (List Int) (List Int)) {SORTED})"
-    ));
+    let mut c = cb(&weak());
     let cfg = AdequacyConfig {
         time: Duration::ZERO,
         ..AdequacyConfig::default()
     };
     let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
-    assert_eq!((a.run, a.killed, a.capped), (0, 0, 0), "{a:#?}");
+    accounted(&c, &a);
+    assert_eq!(
+        (a.run, a.killed, a.capped, a.dropped),
+        (0, 0, 0, 0),
+        "{a:#?}"
+    );
     assert_eq!(a.unrun, mutant_count(&c, "sort"));
     // An incomplete result is never reused.
     let full = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    accounted(&c, &full);
     assert_eq!((full.run, full.unrun), (2, 0), "{full:#?}");
 }

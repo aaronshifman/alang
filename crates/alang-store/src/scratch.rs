@@ -78,7 +78,7 @@ impl Codebase {
     }
 
     /// Caches the adequacy result for `(spec_key, subject)` under `config`, replacing any earlier
-    /// one (whatever its config).
+    /// one under the same config. Records under other configs are kept.
     pub fn record_adequacy(
         &mut self,
         spec_key: Hash,

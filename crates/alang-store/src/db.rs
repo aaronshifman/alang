@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS locks (
   locked_at TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY (kind, name));
 CREATE TABLE IF NOT EXISTS adequacy (
   spec_key BLOB NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL, config TEXT NOT NULL,
-  trials INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (spec_key, impl_hash, impl_idx));
+  trials INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (spec_key, impl_hash, impl_idx, config));
 ";
 
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {

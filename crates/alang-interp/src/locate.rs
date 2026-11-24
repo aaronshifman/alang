@@ -1,0 +1,64 @@
+//! Rendering a fault's trace with source maps (debugger spec §2, "Faults gain a location").
+
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use alang_store::{Codebase, HDef, Hash, SourceMap};
+use alang_syntax::AstPath;
+
+use crate::budget::{Fault, Site};
+
+/// The innermost located path and the `backtrace:` text of `f`. `entry`: the evaluated
+/// expression's source and HIR, for frames of the entry (`None`: they print `in expr`).
+/// `(None, None)` for an empty trace.
+pub fn locate(
+    cb: &Codebase,
+    entry: Option<(&str, &HDef)>,
+    f: &Fault,
+) -> (Option<AstPath>, Option<String>) {
+    if f.trace.is_empty() {
+        return (None, None);
+    }
+    // One map per member (and one for the entry), built on first use; `None` when it can't be.
+    let mut maps: HashMap<Option<(Hash, u32)>, Option<SourceMap>> = HashMap::new();
+    let mut path = None;
+    let mut text = String::from("backtrace:");
+    for (i, site) in f.trace.iter().enumerate() {
+        if i == 6 && f.elided > 0 {
+            let _ = write!(text, "\n  … {} more frames", f.elided);
+        }
+        let map = maps
+            .entry(site.member)
+            .or_insert_with(|| build(cb, entry, site))
+            .as_ref()
+            .filter(|m| (site.node as usize) < m.len());
+        let line = match map {
+            Some(m) => {
+                if i == 0 {
+                    path = Some(m.path(site.node));
+                }
+                m.location(site.node)
+            }
+            None => format!("in {}", name(cb, site)),
+        };
+        let _ = write!(text, "\n  {line}");
+    }
+    (path, Some(text))
+}
+
+fn build(cb: &Codebase, entry: Option<(&str, &HDef)>, site: &Site) -> Option<SourceMap> {
+    match site.member {
+        Some((h, idx)) => cb.source_map(&h, idx).ok(),
+        None => entry.and_then(|(src, def)| SourceMap::for_expr(src, def).ok()),
+    }
+}
+
+/// A frame's name when its member has no map: the member's current name, or `expr`.
+fn name(cb: &Codebase, site: &Site) -> String {
+    match site.member {
+        Some((h, idx)) => cb
+            .term_name(&h, idx)
+            .unwrap_or_else(|_| format!("#{}", h.short())),
+        None => "expr".into(),
+    }
+}

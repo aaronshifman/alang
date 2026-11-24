@@ -13,6 +13,7 @@ use crate::budget::{Budget, Config, Fault};
 use crate::code::{Code, source, to_expr};
 use crate::eval::fault_diagnostic;
 use crate::heap::Obj;
+use crate::locate::locate;
 use crate::machine::{CapturedIo, Outcome, run};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,7 +274,13 @@ impl Expander<'_> {
                     format!("running the splice of `{name}` called `exit` with {n}"),
                 )));
             }
-            Err(f) => return Err(blame(fault_diagnostic(&f, &io.stdout))),
+            Err(f) => {
+                return Err(blame(fault_diagnostic(
+                    &f,
+                    &io.stdout,
+                    locate(self.cb, None, &f),
+                )));
+            }
         };
         let term = match heap.get(w) {
             Some(Obj::Code(t)) => (**t).clone(),
@@ -285,7 +292,7 @@ impl Expander<'_> {
             }
         };
         heap.dec(w)
-            .map_err(|f| blame(fault_diagnostic(&f, &io.stdout)))?;
+            .map_err(|f| blame(fault_diagnostic(&f, &io.stdout, locate(self.cb, None, &f))))?;
         if self.config.check_leaks && heap.live() != 0 {
             return Err(vec![
                 Diagnostic::new(
@@ -499,7 +506,7 @@ fn recheck(
     prog: &Program,
     budget: &mut Budget,
 ) -> Result<HDef, Diagnostic> {
-    let blame = |f: Fault| fault_diagnostic(&f, "").at_path(&AstPath::root(name));
+    let blame = |f: Fault| fault_diagnostic(&f, "", (None, None)).at_path(&AstPath::root(name));
     let decl = DefDecl {
         name: format!("{name}%splice"),
         // Exact: every row is checked, so the generated code can't widen the definition's.

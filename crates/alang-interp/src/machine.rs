@@ -9,10 +9,10 @@ use alang_lower::{
     BlockId, CodeOp, CodeRef, Const, FunId, GlobalId, Op, PreludeCtor, Prim, Program, Stmt, Term,
     Var,
 };
-use alang_store::Hash;
+use alang_store::{Hash, NO_NODE};
 use alang_syntax::{INT_MAX, INT_MIN, Lit};
 
-use crate::budget::{Budget, Config, Fault};
+use crate::budget::{Budget, Config, Fault, Site};
 use crate::code::{Code, CodeTerm};
 use crate::conc::not_sendable;
 use crate::heap::{Heap, Obj};
@@ -20,6 +20,11 @@ use crate::os::{self, IoErr};
 use crate::structural;
 use crate::tasks::{Clock, Finish, Group, GroupId, Key, Rng, Task, TaskId, Unwind, Wait};
 use crate::value::{Decoded, Word};
+
+/// A fault's trace keeps this many innermost sites ...
+const TRACE_INNER: usize = 6;
+/// ... and this many outermost ones.
+const TRACE_OUTER: usize = 2;
 
 /// Where a program's console IO goes. Files, environment and time are the same everywhere
 /// (`crate::os`).
@@ -499,11 +504,46 @@ impl<'p> Machine<'p, '_, '_> {
             f.origin = origin;
             f.fun = fun;
             f.def = def;
+            (f.trace, f.elided) = self.trace(&self.frames);
             if f.task.is_none() && self.cur != 0 {
                 f.task = Some(self.task().site.clone());
             }
         }
         f
+    }
+
+    /// The source sites of `frames`, innermost first, skipping frames without a node (curry
+    /// wrappers); at most 6 innermost and 2 outermost, with the count left out.
+    pub(crate) fn trace(&self, frames: &[Frame]) -> (Vec<Site>, usize) {
+        let sites = frames.iter().rev().filter_map(|fr| {
+            let fun = &self.prog.funs[fr.fun as usize];
+            let node = fun.origin_before(fr.block, fr.pc);
+            (node != NO_NODE && (fun.origin.is_some() || fun.def == "expr")).then_some(Site {
+                member: fun.origin,
+                node,
+            })
+        });
+        // Collected lazily into a fixed window: a stack overflow has a million frames.
+        let mut inner = Vec::with_capacity(TRACE_INNER + TRACE_OUTER);
+        let mut outer = [None; TRACE_OUTER];
+        let mut n = 0usize;
+        for s in sites {
+            if inner.len() < TRACE_INNER {
+                inner.push(s);
+            } else {
+                outer[(n - TRACE_INNER) % TRACE_OUTER] = Some(s);
+            }
+            n += 1;
+        }
+        let kept = n.saturating_sub(TRACE_INNER).min(TRACE_OUTER);
+        // Site `k` past the innermost ones went to slot `k % TRACE_OUTER`; the last `kept` of
+        // them, innermost first.
+        let past = n.saturating_sub(TRACE_INNER);
+        for k in past - kept..past {
+            inner.extend(outer[k % TRACE_OUTER]);
+        }
+        let elided = n - inner.len();
+        (inner, elided)
     }
 
     /// A new frame running `fun` on `args`.
@@ -844,6 +884,7 @@ impl<'p> Machine<'p, '_, '_> {
                     let mut f = not_sendable("a task's result");
                     let (origin, fun, def) = self.blame(std::slice::from_ref(&fr));
                     (f.origin, f.fun, f.def) = (origin, fun, def);
+                    (f.trace, f.elided) = self.trace(std::slice::from_ref(&fr));
                     f.task = Some(self.task().site.clone());
                     self.end_task(self.cur, Finish::Faulted(f))?;
                     return Ok(Step::TaskDone);

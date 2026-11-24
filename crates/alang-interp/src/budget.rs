@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use alang_store::Hash;
+use alang_store::{Hash, NodeId};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -51,6 +51,14 @@ impl Default for Config {
     }
 }
 
+/// One frame of a fault's backtrace: the node it was at, in `member`'s body (or, for `None`,
+/// the evaluated expression's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Site {
+    pub member: Option<(Hash, u32)>,
+    pub node: NodeId,
+}
+
 /// A runtime fault. The machine fills in `origin`, `fun` and `def` from the faulting frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fault {
@@ -67,6 +75,10 @@ pub struct Fault {
     /// The fault reached the entry by unwinding every task, so the heap holds only what the
     /// globals keep (nothing, once they are released). `eval` checks leaks then, too.
     pub unwound: bool,
+    /// Where the faulting task was, innermost first: at most 6 innermost and 2 outermost sites.
+    pub trace: Vec<Site>,
+    /// The sites left out of `trace` between its innermost and outermost ones.
+    pub elided: usize,
 }
 
 impl Fault {
@@ -79,6 +91,8 @@ impl Fault {
             def: String::new(),
             task: None,
             unwound: false,
+            trace: Vec::new(),
+            elided: 0,
         }
     }
 

@@ -6,6 +6,7 @@ use alang_types::{check_expr, type_text};
 
 use crate::budget::{Budget, Config, Fault};
 use crate::expand::{Expansions, Phase, prepare};
+use crate::locate::locate;
 use crate::machine::{CapturedIo, Io, Outcome, run};
 use crate::structural::show;
 
@@ -77,10 +78,20 @@ pub fn eval_with(
     let stderr = io.take_stderr();
     let outcome = match r {
         Ok(Outcome::Value(w)) => {
-            let s = show(&heap, &prog, w, &mut budget)
-                .map_err(|f| vec![fault_diagnostic(&f, &io.stdout)])?;
-            heap.dec(w)
-                .map_err(|f| vec![fault_diagnostic(&f, &io.stdout)])?;
+            let s = show(&heap, &prog, w, &mut budget).map_err(|f| {
+                vec![fault_diagnostic(
+                    &f,
+                    &io.stdout,
+                    locate(cb, Some((src, &def)), &f),
+                )]
+            })?;
+            heap.dec(w).map_err(|f| {
+                vec![fault_diagnostic(
+                    &f,
+                    &io.stdout,
+                    locate(cb, Some((src, &def)), &f),
+                )]
+            })?;
             if config.check_leaks && heap.live() != 0 {
                 return Err(vec![
                     Diagnostic::new(
@@ -108,7 +119,11 @@ pub fn eval_with(
                     ),
                 ]);
             }
-            return Err(vec![fault_diagnostic(&f, &io.stdout)]);
+            return Err(vec![fault_diagnostic(
+                &f,
+                &io.stdout,
+                locate(cb, Some((src, &def)), &f),
+            )]);
         }
     };
     Ok(Evaluated {
@@ -122,7 +137,13 @@ pub fn eval_with(
 /// At most this many bytes of output go in a fault's hint: the last ones.
 const HINT_OUTPUT: usize = 2000;
 
-pub(crate) fn fault_diagnostic(f: &Fault, stdout: &str) -> Diagnostic {
+/// `f` as a diagnostic: at the innermost located node (or the blamed definition's root), with
+/// `located`'s backtrace and then the output written before the fault as its hint.
+pub(crate) fn fault_diagnostic(
+    f: &Fault,
+    stdout: &str,
+    located: (Option<AstPath>, Option<String>),
+) -> Diagnostic {
     let def = if f.def.is_empty() { "expr" } else { &f.def };
     let message = match f.origin {
         Some((h, _)) => format!("{} (in `{def}`, #{})", f.message, h.short()),
@@ -132,17 +153,19 @@ pub(crate) fn fault_diagnostic(f: &Fault, stdout: &str) -> Diagnostic {
         Some(site) => format!("{message} (in a task spawned in `{site}`)"),
         None => message,
     };
-    let d = Diagnostic::new(f.code, message).at_path(&AstPath::root(def));
-    if stdout.is_empty() {
-        return d;
+    let (path, backtrace) = located;
+    let d = Diagnostic::new(f.code, message).at_path(&path.unwrap_or_else(|| AstPath::root(def)));
+    let output = (!stdout.is_empty()).then(|| {
+        let mut start = stdout.len().saturating_sub(HINT_OUTPUT);
+        while !stdout.is_char_boundary(start) {
+            start += 1;
+        }
+        let ellipsis = if start > 0 { "…" } else { "" };
+        format!("output before the fault:\n{ellipsis}{}", &stdout[start..])
+    });
+    match (backtrace, output) {
+        (Some(b), Some(o)) => d.hint(format!("{b}\n\n{o}")),
+        (Some(h), None) | (None, Some(h)) => d.hint(h),
+        (None, None) => d,
     }
-    let mut start = stdout.len().saturating_sub(HINT_OUTPUT);
-    while !stdout.is_char_boundary(start) {
-        start += 1;
-    }
-    let ellipsis = if start > 0 { "…" } else { "" };
-    d.hint(format!(
-        "output before the fault:\n{ellipsis}{}",
-        &stdout[start..]
-    ))
 }

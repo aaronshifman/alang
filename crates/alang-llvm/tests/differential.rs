@@ -227,7 +227,11 @@ fn cyclic_init_blames_the_referencing_definition() {
     let c = codebase("(def a (+ b 1))\n(def b (+ a 1))\n(def main (fn () (let ((x a)) unit)))");
     let ds = eval(&c, "(main unit)", &Config::default()).unwrap_err();
     assert_eq!(ds[0].code, "eval.cyclic_init");
-    let blamed = ds[0].path.clone().unwrap();
+    // The interpreter locates the fault at the reference, in the definition its message names.
+    assert_eq!(ds[0].path.as_deref(), Some("b/body/arg[0]"));
+    let blamed = ds[0].message.split("(in `").nth(1).unwrap();
+    let blamed = &blamed[..blamed.find('`').unwrap()];
+    assert_eq!(blamed, "b");
     let (_, err, status) = native(&c, &[]);
     assert_eq!(status, 101);
     assert!(

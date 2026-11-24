@@ -40,7 +40,7 @@ fn errors_are_diagnostics() {
     let d = &eval(&c, "(boom 1)", &Config::default()).unwrap_err()[0];
     assert_eq!(
         (d.code.as_str(), d.path.as_deref()),
-        ("eval.div_by_zero", Some("boom"))
+        ("eval.div_by_zero", Some("boom/body/fn-body/let-body"))
     );
     assert!(d.message.contains("`boom`"), "{}", d.message);
     assert!(d.hint.as_deref().unwrap_or("").contains("before"), "{d:?}");
@@ -72,7 +72,7 @@ fn errors_are_diagnostics() {
 fn faults_blame_the_exact_definition() {
     let c = cb("(def a/b (fn (x) (/ x 0)))");
     let d = &eval(&c, "(a/b 1)", &Config::default()).unwrap_err()[0];
-    assert_eq!(d.path.as_deref(), Some("a/b"));
+    assert_eq!(d.path.as_deref(), Some("a/b/body/fn-body"));
     assert!(d.message.contains("`a/b`"), "{}", d.message);
     let d = &eval(&cb(""), "((fn (g) (g 1 0)) %)", &Config::default()).unwrap_err()[0];
     assert_eq!(

@@ -17,6 +17,12 @@
 //! alang build  --codebase <file> --main <name> -o <out>
 //! alang export --codebase <file> <dir>
 //! alang import --codebase <file> <dir>
+//! alang lib install --codebase <file> <bundle-dir> [--as <mount>]
+//! alang lib upgrade --codebase <file> <mount> <bundle-dir> [--dry-run]
+//! alang lib remove  --codebase <file> <mount> [--force]
+//! alang lib ls      --codebase <file>
+//! alang lib pack    --codebase <file> <namespace> <out-dir> [--name <n>] [--version <v>]
+//! alang lib unmount --codebase <file> <mount> --keep
 //! alang --help
 //! ```
 //!
@@ -28,7 +34,7 @@
 
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use alang_interp::{Config, EvalOutcome, ProcessIo, eval_with};
@@ -56,6 +62,12 @@ const USAGE: &str = "usage:
   alang build  --codebase <file> --main <name> -o <out>
   alang export --codebase <file> <dir>
   alang import --codebase <file> <dir>
+  alang lib install --codebase <file> <bundle-dir> [--as <mount>]
+  alang lib upgrade --codebase <file> <mount> <bundle-dir> [--dry-run]
+  alang lib remove  --codebase <file> <mount> [--force]
+  alang lib ls      --codebase <file>
+  alang lib pack    --codebase <file> <namespace> <out-dir> [--name <n>] [--version <v>]
+  alang lib unmount --codebase <file> <mount> --keep
   alang --help
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
@@ -67,7 +79,13 @@ grows until the time (30 s) runs out.
 
 `export` writes one source file per name under <dir> (for git; a namespaced name under a `(namespace …)` header with short names), and notes as
 Markdown under <dir>/docs, and locks in <dir>/locks.txt; it refuses while `todo` has entries. `import` builds a new
-codebase file from such a directory.";
+codebase file from such a directory.
+
+`lib` manages libraries: bundles made by `lib pack`, installed read-only under `lib.NAME` (or
+`--as <mount>`). `upgrade` swaps in a new version and moves the code that uses it, printing a
+JSON report (`--dry-run` only reports). `remove` refuses while code uses the library, unless
+`--force`, which puts that code in `todo`. `unmount --keep` keeps the names as editable code.
+`pack` needs `--version` unless the namespace is itself a mounted library.";
 
 /// The exit status for diagnostics that are not faults.
 const ERROR: u8 = 1;
@@ -91,6 +109,18 @@ struct Args {
     target: Option<String>,
     /// `--exhaustive` was given (`check` enumerates inputs by size).
     exhaustive: bool,
+    /// `--as <mount>` (`lib install`).
+    mount_as: Option<String>,
+    /// `--dry-run` was given (`lib upgrade` only reports).
+    dry_run: bool,
+    /// `--force` was given (`lib remove` puts users in todo).
+    force: bool,
+    /// `--keep` was given (`lib unmount` keeps the names).
+    keep: bool,
+    /// `--name <n>` (`lib pack`).
+    name: Option<String>,
+    /// `--version <v>` (`lib pack`).
+    version: Option<String>,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -137,6 +167,12 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--seed" if flags => a.seed = Some(value(arg)?),
             "--adequacy" if flags => a.adequacy = true,
             "--target" if flags => a.target = Some(value(arg)?),
+            "--as" if flags => a.mount_as = Some(value(arg)?),
+            "--dry-run" if flags => a.dry_run = true,
+            "--force" if flags => a.force = true,
+            "--keep" if flags => a.keep = true,
+            "--name" if flags => a.name = Some(value(arg)?),
+            "--version" if flags => a.version = Some(value(arg)?),
             s if flags && s.starts_with("--") => return Err(format!("unknown flag `{s}`")),
             _ => a.positional.push(arg.clone()),
         }
@@ -618,7 +654,7 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
         })
         .collect();
     drop(cb);
-    tree::write_tree(&sources, &notes, &locks, &dir).map_err(|ds| fail(&ds))?;
+    tree::write_tree(&sources, &notes, &locks, &dir, &|_| Ok(())).map_err(|ds| fail(&ds))?;
     println!("exported {} names to {}", sources.len(), dir.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -670,6 +706,129 @@ fn build(codebase: PathBuf, main: String, out: PathBuf) -> Result<ExitCode, Exit
     Ok(ExitCode::SUCCESS)
 }
 
+/// The bundle a `lib install` or `lib upgrade` argument names, and the source its `libs` row
+/// records: a bundle directory, relative to the current directory, recorded as an absolute path.
+fn bundle_arg(arg: &str) -> Result<(alang_store::Bundle, String), ExitCode> {
+    let dir = absolute(Path::new(arg))?;
+    let b = tree::read_bundle(&dir).map_err(|ds| fail(&ds))?;
+    Ok((b, dir.to_string_lossy().into_owned()))
+}
+
+/// How many sources `b` holds, its dependencies' included.
+fn bundle_size(b: &alang_store::Bundle) -> usize {
+    b.sources.len() + b.deps.iter().map(|(_, d)| bundle_size(d)).sum::<usize>()
+}
+
+/// `lib install|upgrade|remove|ls|pack|unmount`: `args` are the positionals after the
+/// subcommand.
+fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCode, ExitCode> {
+    let want = match sub {
+        "ls" => 0,
+        "install" | "remove" | "unmount" => 1,
+        "upgrade" | "pack" => 2,
+        other => return Err(usage(&format!("unknown `lib` subcommand `{other}`"))),
+    };
+    if args.len() != want {
+        return Err(usage(&format!(
+            "`lib {sub}` takes {want} argument(s), got {}",
+            args.len()
+        )));
+    }
+    for (given, flag, on) in [
+        (a.mount_as.is_some(), "--as", "install"),
+        (a.dry_run, "--dry-run", "upgrade"),
+        (a.force, "--force", "remove"),
+        (a.keep, "--keep", "unmount"),
+        (a.name.is_some(), "--name", "pack"),
+        (a.version.is_some(), "--version", "pack"),
+    ] {
+        if given && sub != on {
+            return Err(usage(&format!("only `lib {on}` takes `{flag}`")));
+        }
+    }
+    if sub == "unmount" && !a.keep {
+        return Err(usage(
+            "`lib unmount` needs `--keep` (it keeps the names as editable code)",
+        ));
+    }
+    let out = if sub == "pack" {
+        Some(absolute(Path::new(&args[1]))?)
+    } else {
+        None
+    };
+    let w = open_existing(codebase)?;
+    let bundle = match sub {
+        "install" => Some(bundle_arg(&args[0])?),
+        "upgrade" => Some(bundle_arg(&args[1])?),
+        _ => None,
+    };
+    let (sub, args) = (sub.to_string(), args.to_vec());
+    let (mount_as, dry_run, force) = (a.mount_as.clone(), a.dry_run, a.force);
+    let (name, version) = (a.name.clone(), a.version.clone());
+    let r: Reply = w.call_blocking(move |st| {
+        let one = |d| vec![d];
+        let lines: Vec<String> = match (sub.as_str(), bundle) {
+            ("install", Some((b, source))) => {
+                let rows = st.cb.install(&b, mount_as.as_deref(), &source)?;
+                st.cache.clear();
+                rows.iter()
+                    .map(|l| format!("{} {} {}", l.mount, l.name, l.version))
+                    .collect()
+            }
+            ("upgrade", Some((b, source))) => {
+                let u = st.cb.upgrade(&args[0], &b, &source, dry_run)?;
+                st.cache.clear();
+                vec![alang_mcp::tools::upgrade_json(&u).to_string()]
+            }
+            ("remove", _) => {
+                let r = st.cb.remove_lib(&args[0], force)?;
+                st.cache.clear();
+                let mut lines = vec![format!("removed {} names", r.names)];
+                lines.extend(
+                    r.todo
+                        .iter()
+                        .map(|t| format!("{} {}: {}", t.kind.as_str(), t.name, t.reason)),
+                );
+                lines
+            }
+            ("ls", _) => st
+                .cb
+                .libs()
+                .map_err(one)?
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{} {} {} {} {}",
+                        l.mount, l.name, l.version, l.state, l.source
+                    )
+                })
+                .collect(),
+            ("pack", _) => {
+                let out = out.expect("`pack` has an output directory");
+                let b = st.cb.pack(&args[0], name.as_deref(), version.as_deref())?;
+                tree::write_bundle(&b, &out)?;
+                vec![format!(
+                    "packed {} ({} names) to {}",
+                    args[0],
+                    bundle_size(&b),
+                    out.display()
+                )]
+            }
+            ("unmount", _) => {
+                st.cb.unmount(&args[0]).map_err(one)?;
+                vec![format!("unmounted {}", args[0])]
+            }
+            _ => unreachable!("subcommands are checked above"),
+        };
+        Ok(json!(lines))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    for line in v.as_array().into_iter().flatten() {
+        println!("{}", line.as_str().unwrap_or_default());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn serve(codebase: PathBuf) -> Result<ExitCode, ExitCode> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -716,6 +875,18 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     }
     if a.exhaustive && a.adequacy {
         return Err(usage("`--exhaustive` does not apply to `--adequacy`"));
+    }
+    if (a.mount_as.is_some()
+        || a.dry_run
+        || a.force
+        || a.keep
+        || a.name.is_some()
+        || a.version.is_some())
+        && cmd.as_str() != "lib"
+    {
+        return Err(usage(
+            "only `lib` takes `--as`, `--dry-run`, `--force`, `--keep`, `--name` and `--version`",
+        ));
     }
     let Some(codebase) = a.codebase.clone() else {
         return Err(usage("missing `--codebase <file>`"));
@@ -825,6 +996,15 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
             find(codebase, a.positional[0].clone(), a.docs)
+        }
+        "lib" => {
+            only_codebase(&a)?;
+            let Some((sub, args)) = a.positional.split_first() else {
+                return Err(usage(
+                    "`lib` needs `install`, `upgrade`, `remove`, `ls`, `pack` or `unmount`",
+                ));
+            };
+            lib(codebase, sub, args, &a)
         }
         other => Err(usage(&format!("unknown command `{other}`"))),
     }

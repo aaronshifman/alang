@@ -287,8 +287,8 @@ pub(crate) fn refuse_read_only_in(libs: &[Lib], name: &str) -> DbResult<()> {
         )
         .at_path(&alang_syntax::AstPath::root(name))
         .hint(format!(
-            "install a new version with lib_upgrade, or run `alang lib unmount {m} --keep` to \
-             edit it in place"
+            "install a new version with lib_upgrade, or run \
+             `alang lib unmount --codebase <file> {m} --keep` to edit it in place"
         ))),
     }
 }

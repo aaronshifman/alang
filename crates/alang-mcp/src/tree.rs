@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use alang_store::{Hash, Kind, MemberRef, Note, NoteSet, Source};
+use alang_store::{Bundle, Hash, Kind, Manifest, MemberRef, Note, NoteSet, Source};
 use alang_syntax::{Diagnostic, Form, TopLevel, parse_batch, qualify};
 
 /// The marker file that identifies an export directory, and its contents (format version 1).
@@ -34,6 +34,13 @@ const DOC_EXT: &str = ".md";
 const NOTE_HEADER: &str = "## #";
 /// The file, beside the kind directories, that holds locks.
 const LOCKS: &str = "locks.txt";
+/// The manifest file of a bundle (namespaces spec §5.1).
+pub const MANIFEST: &str = "lib.toml";
+/// The directory of a bundle that holds its nested dependency bundles, one per key.
+pub const DEPS: &str = "lib";
+/// The directory of an export that holds its mounted libraries, one directory per mount
+/// segment (plan D16).
+pub const MOUNTS: &str = "libs";
 
 pub fn encode_component(s: &str) -> String {
     let mut out = String::new();
@@ -260,6 +267,9 @@ pub fn check_target(dir: &Path) -> Result<(), Diagnostic> {
         n.as_str() != MARKER
             && n.as_str() != DOCS
             && n.as_str() != LOCKS
+            && n.as_str() != MANIFEST
+            && n.as_str() != DEPS
+            && n.as_str() != MOUNTS
             && n.as_str() != ".DS_Store"
             && !Kind::ALL.iter().any(|k| kind_dir(*k) == n.as_str())
     }) {
@@ -298,11 +308,14 @@ pub fn write_into(
 }
 
 /// Writes `sources` and their notes as a tree under `dir`, replacing a previous export there.
+/// `extra` writes anything else (a manifest, bundles) into the temporary directory before it
+/// replaces `dir`.
 pub fn write_tree(
     sources: &[Source],
     notes: &[NoteSet],
     locks: &[LockLine],
     dir: &Path,
+    extra: &dyn Fn(&Path) -> Result<(), Diagnostic>,
 ) -> Result<(), Vec<Diagnostic>> {
     check_collisions(sources)?;
     check_target(dir).map_err(|d| vec![d])?;
@@ -319,17 +332,155 @@ pub fn write_tree(
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp);
-    let result = write_into(sources, notes, locks, &tmp).and_then(|()| {
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| io("export.io", "remove", &dir, e))?;
-        }
-        std::fs::rename(&tmp, &dir).map_err(|e| io("export.io", "rename into", &dir, e))
-    });
+    let result = write_into(sources, notes, locks, &tmp)
+        .and_then(|()| extra(&tmp))
+        .and_then(|()| {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(|e| io("export.io", "remove", &dir, e))?;
+            }
+            std::fs::rename(&tmp, &dir).map_err(|e| io("export.io", "rename into", &dir, e))
+        });
     if let Err(d) = result {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(vec![d]);
     }
     Ok(())
+}
+
+/// Writes `b`'s manifest and its dependencies (each under `lib/<key>/`) into `dir`, which already
+/// holds `b`'s tree.
+fn write_bundle_rest(b: &Bundle, dir: &Path) -> Result<(), Diagnostic> {
+    let m = dir.join(MANIFEST);
+    std::fs::write(&m, b.manifest.render()).map_err(|e| io("export.io", "write", &m, e))?;
+    for (key, dep) in &b.deps {
+        let d = dir.join(DEPS).join(encode_component(key));
+        std::fs::create_dir_all(&d).map_err(|e| io("export.io", "create", &d, e))?;
+        write_bundle_into(dep, &d)?;
+    }
+    Ok(())
+}
+
+/// Writes `b` into the directory `dir` (missing or empty): its tree, its manifest, and each
+/// dependency under `lib/<key>/` (plan D13).
+pub fn write_bundle_into(b: &Bundle, dir: &Path) -> Result<(), Diagnostic> {
+    write_into(&b.sources, &b.notes, &[], dir)?;
+    write_bundle_rest(b, dir)
+}
+
+/// Writes `b` to `dir` (missing, empty, or a previous bundle or export), replacing it whole.
+pub fn write_bundle(b: &Bundle, dir: &Path) -> Result<(), Vec<Diagnostic>> {
+    write_tree(&b.sources, &b.notes, &[], dir, &|tmp| {
+        write_bundle_rest(b, tmp)
+    })
+}
+
+/// Writes `b`, mounted at `mount`, into the export being built in `tmp`: at
+/// `libs/<seg>/<seg>/…/`, one directory per mount segment (plan D16).
+pub fn write_mount(b: &Bundle, tmp: &Path, mount: &str) -> Result<(), Diagnostic> {
+    let mut d = tmp.join(MOUNTS);
+    d.extend(mount.split('.').map(encode_component));
+    std::fs::create_dir_all(&d).map_err(|e| io("export.io", "create", &d, e))?;
+    write_bundle_into(b, &d)
+}
+
+fn bad_bundle(why: String) -> Diagnostic {
+    Diagnostic::new("lib.bad_bundle", why)
+        .hint("a bundle is a directory written by `alang lib pack`")
+}
+
+/// The visible subdirectories of `dir`, sorted by name.
+fn subdirs(dir: &Path) -> Result<Vec<(String, PathBuf)>, Diagnostic> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(|e| io("import.io", "read", dir, e))? {
+        let e = e.map_err(|e| io("import.io", "read", dir, e))?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') && e.path().is_dir() {
+            out.push((name, e.path()));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Reads the bundle at `dir` (namespaces spec §5.1). A missing or malformed `lib.toml`, a missing
+/// `.alang-export` marker, or a dependency directory whose name does not decode is
+/// `lib.bad_bundle`. Notes come back not stale.
+pub fn read_bundle(dir: &Path) -> Result<Bundle, Vec<Diagnostic>> {
+    let m = dir.join(MANIFEST);
+    let text = std::fs::read_to_string(&m)
+        .map_err(|e| vec![bad_bundle(format!("cannot read `{}`: {e}", m.display()))])?;
+    let manifest = Manifest::parse(&text.replace("\r\n", "\n")).map_err(|d| vec![d])?;
+    let sources = read_tree(dir).map_err(|ds| {
+        ds.into_iter()
+            .map(|d| {
+                if d.code == "import.not_export_dir" {
+                    bad_bundle(d.message)
+                } else {
+                    d
+                }
+            })
+            .collect::<Vec<_>>()
+    })?;
+    // `write_into` ends each file with a newline; take it off again, so a bundle read back
+    // equals the one packed.
+    let sources: Vec<Source> = sources
+        .into_iter()
+        .map(|mut s| {
+            if let Some(t) = s.source.strip_suffix('\n') {
+                s.source = t.strip_suffix('\r').unwrap_or(t).to_string();
+            }
+            s
+        })
+        .collect();
+    let notes = read_notes(dir, &sources)?;
+    let mut deps = Vec::new();
+    let deps_dir = dir.join(DEPS);
+    if deps_dir.is_dir() {
+        for (name, path) in subdirs(&deps_dir).map_err(|d| vec![d])? {
+            let key = decode_component(&name)
+                .map_err(|why| vec![bad_bundle(format!("`{}`: {why}", path.display()))])?;
+            deps.push((key, read_bundle(&path)?));
+        }
+    }
+    Ok(Bundle {
+        manifest,
+        sources,
+        notes,
+        deps,
+    })
+}
+
+/// The bundles under an export's `libs/`, each with the mount its path spells (plan D16). A
+/// directory holding `lib.toml` is a bundle; any other is one more mount segment.
+pub fn read_mounts(dir: &Path) -> Result<Vec<(String, Bundle)>, Vec<Diagnostic>> {
+    fn go(
+        d: &Path,
+        segs: &mut Vec<String>,
+        out: &mut Vec<(String, Bundle)>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        if d.join(MANIFEST).is_file() {
+            out.push((segs.join("."), read_bundle(d)?));
+            return Ok(());
+        }
+        for (name, path) in subdirs(d).map_err(|d| vec![d])? {
+            let seg = decode_component(&name).map_err(|why| {
+                vec![Diagnostic::new(
+                    "import.bad_path",
+                    format!("`{}`: {why}", path.display()),
+                )]
+            })?;
+            segs.push(seg);
+            go(&path, segs, out)?;
+            segs.pop();
+        }
+        Ok(())
+    }
+    let root = dir.join(MOUNTS);
+    let mut out = Vec::new();
+    if root.is_dir() {
+        go(&root, &mut Vec::new(), &mut out)?;
+    }
+    Ok(out)
 }
 
 /// Appends every visible regular file under `dir` to `out`, as path components relative to the
@@ -792,13 +943,13 @@ mod tests {
             src(Kind::Term, "list.length", "(def list.length 0)"),
             src(Kind::Term, "old", "(def old 1)"),
         ];
-        write_tree(&first, &[], &[], &dir).unwrap();
+        write_tree(&first, &[], &[], &dir, &|_| Ok(())).unwrap();
         let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
         assert_eq!(read(MARKER), MARKER_TEXT);
         assert_eq!(read("types/Box.al"), "(data (Box a) (MkBox a))\n");
         assert_eq!(read("terms/list/length.al"), "(def list.length 0)\n");
         // A second export replaces the tree: `old` disappears.
-        write_tree(&first[..2], &[], &[], &dir).unwrap();
+        write_tree(&first[..2], &[], &[], &dir, &|_| Ok(())).unwrap();
         assert!(!dir.join("terms/old.al").exists());
         assert!(dir.join("terms/list/length.al").exists());
         assert!(
@@ -818,15 +969,15 @@ mod tests {
         std::fs::write(dir.join("README"), "hi").unwrap();
         let one = vec![src(Kind::Term, "f", "(def f 1)")];
         assert_eq!(
-            write_tree(&one, &[], &[], &dir).unwrap_err()[0].code,
+            write_tree(&one, &[], &[], &dir, &|_| Ok(())).unwrap_err()[0].code,
             "export.not_export_dir"
         );
         // An export directory that also holds something else.
         let dir = root.join("mixed");
-        write_tree(&one, &[], &[], &dir).unwrap();
+        write_tree(&one, &[], &[], &dir, &|_| Ok(())).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         assert_eq!(
-            write_tree(&one, &[], &[], &dir).unwrap_err()[0].code,
+            write_tree(&one, &[], &[], &dir, &|_| Ok(())).unwrap_err()[0].code,
             "export.not_export_dir"
         );
         // Names that differ only by case.
@@ -834,7 +985,7 @@ mod tests {
             src(Kind::Term, "fooBar", "(def fooBar 1)"),
             src(Kind::Term, "foobar", "(def foobar 2)"),
         ];
-        let d = write_tree(&two, &[], &[], &root.join("case")).unwrap_err();
+        let d = write_tree(&two, &[], &[], &root.join("case"), &|_| Ok(())).unwrap_err();
         assert_eq!(d[0].code, "export.path_collision");
         assert!(d[0].message.contains("fooBar") && d[0].message.contains("foobar"));
         assert!(!root.join("case").exists());
@@ -850,7 +1001,7 @@ mod tests {
             src(Kind::Term, "<=", "(def <= 1)"),
             src(Kind::Term, "list.length", "(def list.length 0)"),
         ];
-        write_tree(&sources, &[], &[], &dir).unwrap();
+        write_tree(&sources, &[], &[], &dir, &|_| Ok(())).unwrap();
         std::fs::write(dir.join("terms/.DS_Store"), "junk").unwrap();
         let back = read_tree(&dir).unwrap();
         let keys: Vec<(Kind, &str)> = back.iter().map(|s| (s.kind, s.name.as_str())).collect();
@@ -875,7 +1026,14 @@ mod tests {
             "import.not_export_dir"
         );
         let dir = root.join("src");
-        write_tree(&[src(Kind::Term, "f", "(def f 1)")], &[], &[], &dir).unwrap();
+        write_tree(
+            &[src(Kind::Term, "f", "(def f 1)")],
+            &[],
+            &[],
+            &dir,
+            &|_| Ok(()),
+        )
+        .unwrap();
         std::fs::write(dir.join("terms/notes.txt"), "x").unwrap(); // not .al
         std::fs::write(dir.join("terms/g.al"), "(def h 1)").unwrap(); // wrong name
         std::fs::write(dir.join("terms/two.al"), "(def two 1) (def two2 2)").unwrap(); // two forms
@@ -981,12 +1139,12 @@ mod tests {
                 notes: vec![note(3, "less or equal")],
             },
         ];
-        write_tree(&sources, &notes, &[], &dir).unwrap();
+        write_tree(&sources, &notes, &[], &dir, &|_| Ok(())).unwrap();
         assert!(dir.join("docs/types/Box.md").is_file());
         assert!(dir.join("docs/terms/%3C%3D.md").is_file());
         assert!(!dir.join("docs/terms/f.md").exists(), "no notes, no file");
         // A re-export over a tree that has docs/ is allowed.
-        write_tree(&sources, &notes, &[], &dir).unwrap();
+        write_tree(&sources, &notes, &[], &dir, &|_| Ok(())).unwrap();
         let back = read_tree(&dir).unwrap();
         assert_eq!(read_notes(&dir, &back), Ok(notes));
         // A sidecar for a name with no source is an orphan.
@@ -1050,6 +1208,100 @@ mod tests {
         assert_eq!(parse_locks(&both).unwrap().len(), 2);
     }
 
+    /// `b` with every note's staleness cleared: notes read from disk are never stale.
+    fn fresh(mut b: Bundle) -> Bundle {
+        b.notes
+            .iter_mut()
+            .flat_map(|s| &mut s.notes)
+            .for_each(|n| n.stale = false);
+        b.deps = b.deps.into_iter().map(|(k, d)| (k, fresh(d))).collect();
+        b
+    }
+
+    #[test]
+    fn bundles_round_trip_through_disk() {
+        let root = temp("bundle");
+        let mut a = alang_store::Codebase::open_in_memory().unwrap();
+        let mut dev = alang_store::Codebase::open_in_memory().unwrap();
+        dev.define("(namespace b)\n(def base 41)").unwrap();
+        a.install(
+            &dev.pack("b", None, Some("1")).unwrap(),
+            Some("a.lib.b"),
+            "t",
+        )
+        .unwrap();
+        a.define("(namespace a)\n(def top lib.b.base)").unwrap();
+        a.note_add("a.top", "the top").unwrap();
+        let b = a.pack("a", None, Some("1")).unwrap();
+        assert_eq!(b.deps.len(), 1);
+        let dir = root.join("out");
+        write_bundle(&b, &dir).unwrap();
+        assert!(dir.join(MANIFEST).is_file());
+        assert!(dir.join("lib/b/lib.toml").is_file());
+        assert!(dir.join("lib/b/.alang-export").is_file());
+        assert!(dir.join("terms/top.al").is_file());
+        assert!(dir.join("docs/terms/top.md").is_file());
+        assert_eq!(fresh(read_bundle(&dir).unwrap()), fresh(b.clone()));
+        // A second pack over it is allowed.
+        write_bundle(&b, &dir).unwrap();
+        assert_eq!(fresh(read_bundle(&dir).unwrap()), fresh(b.clone()));
+        // A bundle without its manifest, or without its marker, is not a bundle.
+        std::fs::remove_file(dir.join(MANIFEST)).unwrap();
+        assert_eq!(read_bundle(&dir).unwrap_err()[0].code, "lib.bad_bundle");
+        write_bundle(&b, &dir).unwrap();
+        std::fs::write(dir.join(MANIFEST), "name = unquoted\n").unwrap();
+        assert_eq!(read_bundle(&dir).unwrap_err()[0].code, "lib.bad_bundle");
+        write_bundle(&b, &dir).unwrap();
+        std::fs::remove_file(dir.join("lib/b").join(MARKER)).unwrap();
+        assert_eq!(read_bundle(&dir).unwrap_err()[0].code, "lib.bad_bundle");
+        // A dependency directory whose name does not decode.
+        write_bundle(&b, &dir).unwrap();
+        std::fs::rename(dir.join("lib/b"), dir.join("lib/%FF")).unwrap();
+        assert_eq!(read_bundle(&dir).unwrap_err()[0].code, "lib.bad_bundle");
+        // A directory that is neither empty nor a bundle is refused.
+        let foreign = root.join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("README"), "hi").unwrap();
+        assert_eq!(
+            write_bundle(&b, &foreign).unwrap_err()[0].code,
+            "export.not_export_dir"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mounts_are_written_and_read_by_their_path() {
+        let root = temp("mounts");
+        let mut dev = alang_store::Codebase::open_in_memory().unwrap();
+        dev.define("(namespace b)\n(def base 41)").unwrap();
+        let b = dev.pack("b", None, Some("1")).unwrap();
+        let out = root.join("export");
+        write_tree(&[], &[], &[], &out, &|tmp| {
+            write_mount(&b, tmp, "lib.b")?;
+            write_mount(&b, tmp, "vendor.x%y")
+        })
+        .unwrap();
+        assert!(out.join("libs/lib/b/lib.toml").is_file());
+        assert!(out.join("libs/vendor/x%25y/lib.toml").is_file());
+        let got: Vec<(String, Bundle)> = read_mounts(&out)
+            .unwrap()
+            .into_iter()
+            .map(|(m, b)| (m, fresh(b)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("lib.b".to_string(), fresh(b.clone())),
+                ("vendor.x%y".to_string(), fresh(b.clone()))
+            ]
+        );
+        // An export with no `libs/` has no mounts, and a re-export over one is allowed.
+        assert!(read_mounts(&root).unwrap().is_empty());
+        write_tree(&[], &[], &[], &out, &|_| Ok(())).unwrap();
+        assert!(read_mounts(&out).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn crlf_sidecars_import() {
         let root = temp("crlf");
@@ -1060,7 +1312,7 @@ mod tests {
             name: "f".into(),
             notes: vec![note(1, "one\ntwo"), note(2, "three")],
         }];
-        write_tree(&sources, &[], &[], &dir).unwrap();
+        write_tree(&sources, &[], &[], &dir, &|_| Ok(())).unwrap();
         let lf = render_notes(&notes[0].notes);
         std::fs::create_dir_all(dir.join("docs/terms")).unwrap();
         std::fs::write(dir.join("docs/terms/f.md"), lf.replace('\n', "\r\n")).unwrap();

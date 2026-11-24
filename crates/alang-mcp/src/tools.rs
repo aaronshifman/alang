@@ -254,6 +254,23 @@ fn todo_json(t: &TodoItem) -> Value {
     json!({ "kind": t.kind.as_str(), "name": t.name, "reason": t.reason })
 }
 
+/// An upgrade's report (namespaces spec §5.5), for the `lib_upgrade` tool and `alang lib upgrade`.
+pub fn upgrade_json(u: &alang_store::Upgrade) -> Value {
+    let named = |(k, n): &(Kind, String)| json!({ "kind": k.as_str(), "name": n });
+    json!({
+        "changed": u.changed.iter().map(|c| json!({
+            "kind": c.kind.as_str(),
+            "name": c.name,
+            "old_type": c.old_type,
+            "new_type": c.new_type,
+        })).collect::<Vec<_>>(),
+        "added": u.added.iter().map(named).collect::<Vec<_>>(),
+        "removed": u.removed.iter().map(named).collect::<Vec<_>>(),
+        "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
+        "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
+    })
+}
+
 fn log_json(e: &LogEntry) -> Value {
     json!({
         "kind": e.kind.as_str(),

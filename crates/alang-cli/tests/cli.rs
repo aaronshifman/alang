@@ -1247,3 +1247,257 @@ fn check_exhaustive_shows_the_evidence() {
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `alang args…` run from `dir`, so relative paths resolve against it.
+fn alang_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(ALANG)
+        .args(args)
+        .current_dir(dir)
+        .env("ALANG_CHECK_TIME_MS", "60000")
+        .output()
+        .unwrap()
+}
+
+/// Asserts that `o` exited with `code`, showing its output when not.
+fn status(o: &Output, code: i32) {
+    assert_eq!(
+        o.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        stdout(o),
+        stderr(o)
+    );
+}
+
+#[test]
+fn lib_pack_install_upgrade_remove() {
+    // Canonical, so paths resolved from it (through a symlinked temp dir) match.
+    let dir = temp_dir("lib").canonicalize().unwrap();
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (dev, dev2, user) = (p("dev.db"), p("dev2.db"), p("user.db"));
+
+    // Two versions of `mylib`, each packed from its own dev image. `v1` is packed from `dir`
+    // by a relative path.
+    let mylib1 = write(
+        "mylib.al",
+        "(namespace mylib)\n(def twice (fn (n) (* 2 n)))",
+    );
+    status(&alang(&["define", "--codebase", &dev, &mylib1]), 0);
+    let o = alang_in(
+        &dir,
+        &[
+            "lib",
+            "pack",
+            "--codebase",
+            &dev,
+            "mylib",
+            "v1",
+            "--version",
+            "1.0.0",
+        ],
+    );
+    status(&o, 0);
+    assert_eq!(
+        stdout(&o),
+        format!("packed mylib (1 names) to {}\n", p("v1"))
+    );
+    assert!(dir.join("v1/lib.toml").is_file());
+    // Packing again over the bundle is allowed; packing without a version is not.
+    status(
+        &alang(&[
+            "lib",
+            "pack",
+            "--codebase",
+            &dev,
+            "mylib",
+            &p("v1"),
+            "--version",
+            "1.0.0",
+        ]),
+        0,
+    );
+    let o = alang(&["lib", "pack", "--codebase", &dev, "mylib", &p("v0")]);
+    status(&o, 1);
+    assert!(stderr(&o).contains("lib.bad_bundle"), "{}", stderr(&o));
+    let mylib2 = write(
+        "mylib2.al",
+        "(namespace mylib)\n(def twice (fn (n) (+ n n)))\n(def thrice (fn (n) (* 3 n)))",
+    );
+    status(&alang(&["define", "--codebase", &dev2, &mylib2]), 0);
+    status(
+        &alang(&[
+            "lib",
+            "pack",
+            "--codebase",
+            &dev2,
+            "mylib",
+            &p("v2"),
+            "--version",
+            "2.0.0",
+        ]),
+        0,
+    );
+
+    // `lib` commands need an existing image.
+    let o = alang(&["lib", "install", "--codebase", &user, &p("v1")]);
+    status(&o, 1);
+    assert!(stderr(&o).contains("cli.no_codebase"), "{}", stderr(&o));
+    assert!(!dir.join("user.db").exists());
+    status(
+        &alang(&[
+            "define",
+            "--codebase",
+            &user,
+            &write("user.al", "(def one 1)"),
+        ]),
+        0,
+    );
+
+    // Install v1 (by a relative path) at its default mount, and use it.
+    let o = alang_in(&dir, &["lib", "install", "--codebase", &user, "v1"]);
+    status(&o, 0);
+    assert_eq!(stdout(&o), "lib.mylib mylib 1.0.0\n");
+    let uses = write("uses.al", "(def four (lib.mylib.twice 2))");
+    status(&alang(&["define", "--codebase", &user, &uses]), 0);
+    let o = alang(&["eval", "--codebase", &user, "four"]);
+    assert_eq!(stdout(&o), "4 : Int\n");
+    // Library names are read-only.
+    let edit = write("edit.al", "(namespace lib.mylib)\n(def extra 1)");
+    let o = alang(&["define", "--codebase", &user, &edit]);
+    status(&o, 1);
+    assert!(stderr(&o).contains("lib.read_only"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("alang lib unmount --codebase <file> lib.mylib --keep"),
+        "{}",
+        stderr(&o)
+    );
+    // A non-bundle is refused.
+    let o = alang(&[
+        "lib",
+        "install",
+        "--codebase",
+        &user,
+        &p("nope"),
+        "--as",
+        "lib.x",
+    ]);
+    status(&o, 1);
+    assert!(stderr(&o).contains("lib.bad_bundle"), "{}", stderr(&o));
+
+    // A dry run reports the upgrade and changes nothing.
+    let o = alang(&[
+        "lib",
+        "upgrade",
+        "--codebase",
+        &user,
+        "lib.mylib",
+        &p("v2"),
+        "--dry-run",
+    ]);
+    status(&o, 0);
+    let report: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(report["changed"][0]["name"], "lib.mylib.twice", "{report}");
+    assert_eq!(report["added"][0]["name"], "lib.mylib.thrice", "{report}");
+    assert_eq!(report["moved"][0]["name"], "four", "{report}");
+    let ls = |want: &str| {
+        let o = alang(&["lib", "ls", "--codebase", &user]);
+        status(&o, 0);
+        assert!(stdout(&o).starts_with(want), "{}", stdout(&o));
+        stdout(&o)
+    };
+    ls("lib.mylib mylib 1.0.0 ");
+    let o = alang(&["eval", "--codebase", &user, "(lib.mylib.thrice 1)"]);
+    status(&o, 1);
+
+    // The upgrade itself.
+    let o = alang(&["lib", "upgrade", "--codebase", &user, "lib.mylib", &p("v2")]);
+    status(&o, 0);
+    let report: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(report["changed"][0]["name"], "lib.mylib.twice", "{report}");
+    let line = ls("lib.mylib mylib 2.0.0 ");
+    assert!(line.trim_end().ends_with(&p("v2")), "{line}");
+    let o = alang(&["eval", "--codebase", &user, "(+ four (lib.mylib.thrice 1))"]);
+    assert_eq!(stdout(&o), "7 : Int\n");
+
+    // Remove: refused while `four` uses it, then forced, which puts `four` in todo.
+    let o = alang(&["lib", "remove", "--codebase", &user, "lib.mylib"]);
+    status(&o, 1);
+    assert!(stderr(&o).contains("lib.in_use"), "{}", stderr(&o));
+    let o = alang(&["lib", "remove", "--codebase", &user, "lib.mylib", "--force"]);
+    status(&o, 0);
+    let out = stdout(&o);
+    assert!(out.starts_with("removed 2 names\n"), "{out}");
+    assert!(out.contains("term four: lib.removed"), "{out}");
+    let o = alang(&["lib", "ls", "--codebase", &user]);
+    assert_eq!(stdout(&o), "");
+
+    // Unmount keeps a fresh install's names, as editable code.
+    status(
+        &alang(&[
+            "lib",
+            "install",
+            "--codebase",
+            &user,
+            &p("v1"),
+            "--as",
+            "vendor.m",
+        ]),
+        0,
+    );
+    let o = alang(&["lib", "unmount", "--codebase", &user, "vendor.m"]);
+    status(&o, 2);
+    assert!(stderr(&o).contains("needs `--keep`"), "{}", stderr(&o));
+    status(
+        &alang(&["lib", "unmount", "--codebase", &user, "vendor.m", "--keep"]),
+        0,
+    );
+    let edit = write("edit2.al", "(namespace vendor.m)\n(def extra (twice 5))");
+    status(&alang(&["define", "--codebase", &user, &edit]), 0);
+    let o = alang(&["eval", "--codebase", &user, "vendor.m.extra"]);
+    assert_eq!(stdout(&o), "10 : Int\n");
+    let o = alang(&["lib", "unmount", "--codebase", &user, "vendor.m", "--keep"]);
+    status(&o, 1);
+    assert!(stderr(&o).contains("lib.not_found"), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lib_usage_errors_are_status_2() {
+    for args in [
+        &["lib", "--codebase", "x.db"][..],
+        &["lib", "frob", "--codebase", "x.db"][..],
+        &["lib", "install", "--codebase", "x.db"][..],
+        &["lib", "install", "--codebase", "x.db", "b", "--dry-run"][..],
+        &["lib", "upgrade", "--codebase", "x.db", "lib.m"][..],
+        &["lib", "remove", "--codebase", "x.db", "lib.m", "--keep"][..],
+        &["lib", "ls", "--codebase", "x.db", "extra"][..],
+        &["lib", "pack", "--codebase", "x.db", "ns"][..],
+        &[
+            "lib",
+            "pack",
+            "--codebase",
+            "x.db",
+            "ns",
+            "out",
+            "--as",
+            "m",
+        ][..],
+        &["lib", "install", "--codebase", "x.db", "b", "--docs"][..],
+        &["define", "--codebase", "x.db", "f.al", "--force"][..],
+        &["export", "--codebase", "x.db", "out", "--version", "1"][..],
+        &["check", "--codebase", "x.db", "--dry-run"][..],
+        &["eval", "--codebase", "x.db", "--as", "m", "1"][..],
+        &["find", "--codebase", "x.db", "--name", "n", "a"][..],
+        &["import", "--codebase", "x.db", "--keep", "d"][..],
+    ] {
+        let o = alang(args);
+        assert_eq!(o.status.code(), Some(2), "args: {args:?}");
+        assert!(stderr(&o).contains("usage:"), "args: {args:?}");
+        assert_eq!(stdout(&o), "");
+    }
+}

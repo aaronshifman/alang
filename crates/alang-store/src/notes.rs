@@ -280,6 +280,51 @@ impl Codebase {
         load(&self.conn, kind, name, cur)
     }
 
+    /// Every current name that has notes, data types first, then terms, each sorted by name
+    /// (the order of `sources`).
+    pub fn all_notes(&self) -> Result<Vec<NoteSet>, Diagnostic> {
+        let mut out = Vec::new();
+        for kind in [Kind::Data, Kind::Term] {
+            for (name, cur) in crate::db::names(&self.conn, kind)? {
+                let notes = load(&self.conn, kind, &name, cur)?;
+                if !notes.is_empty() {
+                    out.push(NoteSet { kind, name, notes });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds `set`'s notes to its name as they are: ids, dates and stamps unchanged (`stale` is
+    /// ignored and recomputed). The next id becomes one past the highest. For import, into a
+    /// name with no notes yet.
+    pub fn restore_notes(&mut self, set: &NoteSet) -> Result<(), Diagnostic> {
+        let tx = self.conn.transaction().map_err(internal)?;
+        if get_name(&tx, set.kind, &set.name)?.is_none() {
+            return Err(not_found(&tx, &set.name));
+        }
+        let mut next = next_id(&tx, set.kind, &set.name)?;
+        for n in &set.notes {
+            let text = checked_text(&set.name, &n.text)?;
+            insert(
+                &tx,
+                set.kind,
+                &set.name,
+                &Note {
+                    text: text.to_string(),
+                    ..n.clone()
+                },
+            )?;
+            let after =
+                n.id.checked_add(1)
+                    .ok_or_else(|| internal("note ids are exhausted"))?;
+            next = next.max(after);
+        }
+        set_next(&tx, set.kind, &set.name, next)?;
+        tx.commit().map_err(internal)?;
+        Ok(())
+    }
+
     /// Adds a note to a current name, stamped with its current member. Returns the note's id.
     pub fn note_add(&mut self, name: &str, text: &str) -> Result<u32, Diagnostic> {
         let tx = self.conn.transaction().map_err(internal)?;

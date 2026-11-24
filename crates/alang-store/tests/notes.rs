@@ -180,11 +180,59 @@ fn find_notes_matches_text_and_returns_ids() {
     assert_eq!(items[1].type_text, "(-> Int Int Int)");
     assert_eq!(items[1].notes, 3);
     assert!(c.find_notes("absent").unwrap().is_empty());
+    assert_eq!(c.find_notes("").unwrap_err().code, "notes.empty");
     // A plain type search never reports matched notes.
     assert!(
         c.find("(-> Int Int Int)")
             .unwrap()
             .iter()
             .all(|i| i.matched_notes.is_empty())
+    );
+}
+
+#[test]
+fn all_notes_and_restore_round_trip() {
+    let mut c = cb();
+    c.define("(data (Box a) (MkBox a))\n(def f 1)\n(def g 2)")
+        .unwrap();
+    c.note_add("f", "one").unwrap();
+    c.note_add("f", "two").unwrap();
+    c.note_delete("f", 1).unwrap();
+    c.note_add("Box", "boxed").unwrap();
+    c.update("f", "(def f 9)").unwrap();
+    let all = c.all_notes().unwrap();
+    let keys: Vec<(Kind, &str)> = all.iter().map(|s| (s.kind, s.name.as_str())).collect();
+    assert_eq!(
+        keys,
+        vec![(Kind::Data, "Box"), (Kind::Term, "f")],
+        "same order as sources()"
+    );
+
+    let mut d = cb();
+    d.define("(data (Box a) (MkBox a))\n(def f 9)\n(def g 2)")
+        .unwrap();
+    for set in &all {
+        d.restore_notes(set).unwrap();
+    }
+    assert_eq!(
+        d.notes("f").unwrap(),
+        c.notes("f").unwrap(),
+        "ids, dates, stamps and staleness"
+    );
+    assert!(d.notes("f").unwrap()[0].stale);
+    assert_eq!(
+        d.note_add("f", "three").unwrap(),
+        3,
+        "next id follows the highest restored"
+    );
+    // Restoring onto a name that is not bound is refused.
+    let orphan = NoteSet {
+        kind: Kind::Term,
+        name: "nope".into(),
+        notes: all[1].notes.clone(),
+    };
+    assert_eq!(
+        d.restore_notes(&orphan).unwrap_err().code,
+        "store.not_found"
     );
 }

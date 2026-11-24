@@ -1180,8 +1180,10 @@ impl Codebase {
             Some(n) => notes::summary(&self.conn, kind, n, m)?,
             None => None,
         };
+        let mut item = self.item(&view, m, kind, current)?;
+        item.notes = notes.map_or(0, |s| s.count);
         Ok(Viewed {
-            item: self.item(&view, m, kind, current)?,
+            item,
             source,
             notes,
         })
@@ -1259,6 +1261,12 @@ impl Codebase {
     /// Current names with a note containing `text` (case-sensitive), sorted by name. Each item
     /// lists the matching note ids in `matched_notes`; note text is not returned.
     pub fn find_notes(&self, text: &str) -> Result<Vec<Item>, Diagnostic> {
+        if text.is_empty() {
+            return Err(Diagnostic::new(
+                "notes.empty",
+                "the text to search notes for is empty",
+            ));
+        }
         let view = load_view(&self.conn, &[])?;
         let mut out = Vec::new();
         for (kind, name, ids) in notes::matching(&self.conn, text)? {

@@ -25,3 +25,212 @@ fn a_types_namespace_is_not_part_of_its_hash() {
     let eb = b.define("(data Void)").unwrap();
     assert_eq!(ea.items[0].hash, eb.items[0].hash);
 }
+
+fn code<T: std::fmt::Debug>(r: Result<T, Vec<alang_syntax::Diagnostic>>) -> String {
+    r.unwrap_err()[0].code.clone()
+}
+
+const GEO: &str = "(namespace geo)\n(data Shape (Circle Float) (Rect Float Float))\n\
+    (def area (fn (s) (match s ((Circle r) (*. 3.0 (*. r r))) ((Rect w h) (*. w h)))))";
+
+#[test]
+fn a_namespace_directive_qualifies_what_a_batch_defines() {
+    let mut c = cb();
+    let d = c.define(GEO).unwrap();
+    let got: Vec<(&str, &str)> = d
+        .items
+        .iter()
+        .map(|i| (i.name.as_str(), i.type_text.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("geo.Shape", "geo.Shape"),
+            ("geo.area", "(-> geo.Shape Float)")
+        ]
+    );
+    assert!(c.env().unwrap().ctors.contains_key("geo.Circle"));
+}
+
+#[test]
+fn directives_do_not_change_hashes() {
+    let mut a = cb();
+    let mut b = cb();
+    let da = a.define(GEO).unwrap();
+    let db = b
+        .define(
+            "(data geo.Shape (Circle Float) (Rect Float Float))\n\
+             (def geo.area (fn (s) (match s ((geo.Circle r) (*. 3.0 (*. r r))) ((geo.Rect w h) (*. w h)))))",
+        )
+        .unwrap();
+    let hashes = |d: &Defined| d.items.iter().map(|i| i.hash).collect::<Vec<_>>();
+    assert_eq!(hashes(&da), hashes(&db));
+}
+
+#[test]
+fn bare_names_resolve_by_namespace_use_and_suffix() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    c.define("(namespace text)\n(def area (fn (s) (string-length s)))")
+        .unwrap();
+    // `Circle` is a unique suffix.
+    c.define("(def unit-area (geo.area (Circle 1.0)))").unwrap();
+    // There are two `area`s, so a bare one is ambiguous ...
+    assert_eq!(
+        code(c.define("(def a (area (Circle 1.0)))")),
+        "resolve.ambiguous"
+    );
+    // ... unless a `use` or the batch's namespace picks one.
+    c.define("(use text)\n(def b (area \"four\"))").unwrap();
+    c.define("(namespace geo)\n(def c (area (Rect 1.0 2.0)))")
+        .unwrap();
+    assert_eq!(
+        code(c.define("(use nowhere)\n(def d 1)")),
+        "resolve.unknown_namespace"
+    );
+    // Unknown names keep the checker's codes.
+    assert_eq!(code(c.define("(def e (nope 1))")), "resolve.unknown_var");
+}
+
+#[test]
+fn internal_names_stay_inside_their_namespace() {
+    let mut c = cb();
+    c.define("(namespace m)\n(def internal.secret 41)\n(def answer (+ internal.secret 1))")
+        .unwrap();
+    assert_eq!(
+        code(c.define("(def peek m.internal.secret)")),
+        "resolve.private"
+    );
+    c.define("(namespace m.sub)\n(def also m.internal.secret)")
+        .unwrap();
+}
+
+#[test]
+fn locals_shadow_namespaced_names() {
+    let mut c = cb();
+    c.define("(namespace a)\n(def x 1)\n(def id (fn (x) x))")
+        .unwrap();
+    assert_eq!(
+        c.view("a.id").unwrap().item.type_text,
+        "(forall (a) (-> a a))"
+    );
+}
+
+#[test]
+fn update_resolves_in_the_names_namespace() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    // The form may name the target relative to its namespace ...
+    c.update(
+        "geo.area",
+        "(def area (fn (s) (match s ((Circle r) (*. r r)) ((Rect w h) (*. w h)))))",
+    )
+    .unwrap();
+    // ... or in full.
+    c.update(
+        "geo.area",
+        "(def geo.area (fn (s) (match s ((Circle r) r) ((Rect w h) w))))",
+    )
+    .unwrap();
+    assert_eq!(
+        code(c.update("geo.area", "(namespace other)\n(def area (fn (s) 1.0))")),
+        "resolve.namespace_mismatch"
+    );
+    assert_eq!(
+        code(c.update("geo.area", "(def perimeter (fn (s) 1.0))")),
+        "store.update_mismatch"
+    );
+    assert_eq!(
+        code(c.update("geo.area", "(def area 1.0)\n(def area2 2.0)")),
+        "store.update_one_form"
+    );
+}
+
+const DOUBLE: &str = "(namespace geo)\n(def double (fn (x) (* 2 x)))\n\
+    (spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))";
+
+#[test]
+fn a_spec_on_a_namespaced_definition_is_named_in_full() {
+    let mut c = cb();
+    let d = c.define(DOUBLE).unwrap();
+    let names: Vec<(Kind, &str)> = d.items.iter().map(|i| (i.kind, i.name.as_str())).collect();
+    assert_eq!(
+        names,
+        vec![(Kind::Term, "geo.double"), (Kind::Spec, "geo.double/even")]
+    );
+    let props = c.props().unwrap();
+    assert_eq!(props.len(), 1);
+    assert_eq!(props[0].name, "geo.double/even");
+    assert_eq!(props[0].target.as_deref(), Some("geo.double"));
+    // The spec is updated through its target's full name, relative ...
+    c.update(
+        "geo.double",
+        "(spec double : (-> Int Int) (prop odd-plus-one (fn (n) (eq (% (+ (double n) 1) 2) 1))))",
+    )
+    .unwrap();
+    let props = c.props().unwrap();
+    assert_eq!(props.len(), 1);
+    assert_eq!(props[0].name, "geo.double/odd-plus-one");
+    // ... or in full.
+    c.update(
+        "geo.double",
+        "(spec geo.double : (-> Int Int) (prop even (fn (n) (eq (% (geo.double n) 2) 0))))",
+    )
+    .unwrap();
+    let props = c.props().unwrap();
+    assert_eq!(props[0].name, "geo.double/even");
+    assert!(
+        c.spec_source("geo.double")
+            .unwrap()
+            .unwrap()
+            .contains("geo.double")
+    );
+}
+
+#[test]
+fn a_constructor_must_be_in_its_types_namespace() {
+    let mut c = cb();
+    assert_eq!(
+        code(c.define("(data geo.Shape (other.Circle Float))")),
+        "resolve.ctor_namespace"
+    );
+    c.define("(data geo.Shape (Circle Float))").unwrap();
+    assert_eq!(
+        code(c.update("geo.Shape", "(data geo.Shape (other.Circle Float))")),
+        "resolve.ctor_namespace"
+    );
+}
+
+#[test]
+fn a_law_in_a_namespace() {
+    let mut c = cb();
+    let d = c.define("(namespace geo)\n(law l (eq 1 1))").unwrap();
+    assert_eq!(
+        (d.items[0].kind, d.items[0].name.as_str()),
+        (Kind::Law, "geo.l")
+    );
+    let props = c.props().unwrap();
+    assert_eq!(
+        props
+            .iter()
+            .map(|p| (p.kind, p.name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(Kind::Law, "geo.l")]
+    );
+    c.update("geo.l", "(law l (eq 2 2))").unwrap();
+}
+
+#[test]
+fn define_batches_resolves_sources_against_each_other() {
+    let mut c = cb();
+    let d = c
+        .define_batches(&[
+            "(namespace a)\n(use b)\n(def f (fn (x) (g x)))",
+            "(namespace b)\n(def g (fn (x) (+ x 1)))\n(def h (a.f 2))",
+        ])
+        .unwrap();
+    let mut names: Vec<&str> = d.items.iter().map(|i| i.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["a.f", "b.g", "b.h"]);
+    assert_eq!(c.view("b.h").unwrap().item.type_text, "Int");
+}

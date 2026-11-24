@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use alang_syntax::{
-    AstPath, CtorDecl, Diagnostic, Form, TopLevel, Type as SType, is_ctor_name, is_valid_symbol,
-    is_var_name, parse_forms, parse_program, parse_type, prop_name,
+    AstPath, CtorDecl, Diagnostic, Directives, Form, TopLevel, Type as SType, is_ctor_name,
+    is_valid_symbol, is_var_name, namespace_of, parse_batch, parse_program, parse_type, prop_name,
 };
 use alang_types::{BUILTIN_TYPES, Checked, Env, Tvs, Ty, check_program, convert_type, type_text};
 use rusqlite::Connection;
@@ -28,6 +28,7 @@ use crate::props::{
 };
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_in_prop, rename_term, rename_type};
+use crate::resolve::{Resolver, Scope, binder_names, qualify_binders};
 use crate::suggest_name;
 use crate::view::{
     View, def_scheme, load_data_group, load_term_group, load_view, member_name, unnamed,
@@ -394,6 +395,102 @@ fn stored_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<TopLevel> 
         .into_iter()
         .next()
         .ok_or_else(|| internal("empty stored source"))
+}
+
+/// Parses `sources`, puts each one's binders in its namespace, and resolves the names they
+/// mention against the current names and each other's (namespaces spec §4).
+fn resolve_sources(conn: &Connection, sources: &[&str]) -> Res<Vec<Form>> {
+    let mut batches = Vec::new();
+    let mut errs = Vec::new();
+    for s in sources {
+        match parse_batch(s) {
+            Ok(b) => {
+                let ns = b.directives.namespace.clone().unwrap_or_default();
+                match qualify_binders(&ns, b.forms) {
+                    Ok(forms) => batches.push((b.directives, forms)),
+                    Err(ds) => errs.extend(ds),
+                }
+            }
+            Err(ds) => errs.extend(ds),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    let mut scope = Scope::from_env(&load_view(conn, &[]).map_err(one)?.env);
+    for (_, forms) in &batches {
+        for (k, n) in binder_names(forms) {
+            scope.add(k, n);
+        }
+    }
+    let mut out = Vec::new();
+    for (d, forms) in batches {
+        match Resolver::new(&scope, &d).and_then(|r| r.resolve_refs(forms)) {
+            Ok(f) => out.extend(f),
+            Err(ds) => errs.extend(ds),
+        }
+    }
+    if errs.is_empty() { Ok(out) } else { Err(errs) }
+}
+
+/// Parses an `update`'s source and resolves it in `name`'s namespace. The form may name `name`
+/// in full (with no `namespace` directive) or relative to that namespace.
+fn resolve_update(conn: &Connection, name: &str, source: &str) -> Res<Form> {
+    let b = parse_batch(source)?;
+    let ns = namespace_of(name);
+    if let Some(d) = &b.directives.namespace
+        && d != ns
+    {
+        let home = if ns.is_empty() {
+            "the root namespace".to_string()
+        } else {
+            format!("namespace `{ns}`")
+        };
+        return Err(one(Diagnostic::new(
+            "resolve.namespace_mismatch",
+            format!("`{name}` is in {home}, not `{d}`"),
+        )
+        .at_path(&AstPath::root(name))
+        .hint(
+            "drop the `namespace` directive: an update is resolved in its name's namespace",
+        )));
+    }
+    let code: Vec<TopLevel> = b
+        .forms
+        .iter()
+        .filter_map(|f| match f {
+            Form::Top(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    check_binders(&code)?;
+    let form = match b.forms.as_slice() {
+        [f] => f.clone(),
+        _ => {
+            return Err(one(Diagnostic::new(
+                "store.update_one_form",
+                "update takes exactly one data type, definition, spec or law",
+            )
+            .at_path(&AstPath::root(name))));
+        }
+    };
+    let binder_ns = if b.directives.namespace.is_none() && form.name() == name {
+        ""
+    } else {
+        ns
+    };
+    let form = qualify_binders(binder_ns, vec![form])?.remove(0);
+    let mut scope = Scope::from_env(&load_view(conn, &[]).map_err(one)?.env);
+    for (k, n) in binder_names(std::slice::from_ref(&form)) {
+        scope.add(k, n);
+    }
+    let d = Directives {
+        namespace: (!ns.is_empty()).then(|| ns.to_string()),
+        uses: b.directives.uses,
+    };
+    Ok(Resolver::new(&scope, &d)?
+        .resolve_refs(vec![form])?
+        .remove(0))
 }
 
 /// `map` with every target followed through the map to its final version (a member can move more
@@ -892,11 +989,17 @@ impl Codebase {
 
     /// Adds new names: data types and definitions that may refer to each other and to anything
     /// already named, and specs and laws about them. Code is added first, so properties may use
-    /// definitions from the same batch.
+    /// definitions from the same batch. The source may start with `(namespace …)` and `(use …)`.
     pub fn define(&mut self, source: &str) -> Res<Defined> {
+        self.define_batches(&[source])
+    }
+
+    /// `define` for several sources at once, each with its own directives (an imported tree has
+    /// one per file). Each can use the names any of them define.
+    pub fn define_batches(&mut self, sources: &[&str]) -> Res<Defined> {
         let mut code = Vec::new();
         let mut props = Vec::new();
-        for f in parse_forms(source)? {
+        for f in resolve_sources(&self.conn, sources)? {
             match f {
                 Form::Top(t) => code.push(t),
                 other => props.push(other),
@@ -983,25 +1086,7 @@ impl Codebase {
 
     /// `update`, with at most `cap` group moves in propagation (`move_cap` when `None`).
     fn update_capped(&mut self, name: &str, source: &str, cap: Option<usize>) -> Res<Updated> {
-        let forms = parse_forms(source)?;
-        let code: Vec<TopLevel> = forms
-            .iter()
-            .filter_map(|f| match f {
-                Form::Top(t) => Some(t.clone()),
-                _ => None,
-            })
-            .collect();
-        check_binders(&code)?;
-        let form = match forms.as_slice() {
-            [f] => f.clone(),
-            _ => {
-                return Err(one(Diagnostic::new(
-                    "store.update_one_form",
-                    "update takes exactly one data type, definition, spec or law",
-                )
-                .at_path(&AstPath::root(name))));
-            }
-        };
+        let form = resolve_update(&self.conn, name, source)?;
         if form.name() != name {
             return Err(one(Diagnostic::new(
                 "store.update_mismatch",

@@ -266,6 +266,8 @@ pub(crate) fn map_top(form: &TopLevel, f: &mut MapFn<'_>) -> Result<TopLevel, Ve
 }
 
 /// `e` with every name replaced by `f`, or every diagnostic `f` returned.
+// Used by eval and typeof in a later task.
+#[allow(dead_code)]
 pub(crate) fn map_expr(e: &Expr, f: &mut MapFn<'_>) -> Result<Expr, Vec<Diagnostic>> {
     let mut w = Walk {
         f,

@@ -448,10 +448,14 @@ impl<'a> Resolver<'a> {
         if errs.is_empty() { Ok(out) } else { Err(errs) }
     }
 
+    // Used by eval and typeof in a later task.
+    #[allow(dead_code)]
     pub fn resolve_expr(&self, e: &Expr) -> Result<Expr, Vec<Diagnostic>> {
         map_expr(e, &mut |s, n, _| self.site(s, n))
     }
 
+    // Used by view in a later task.
+    #[allow(dead_code)]
     /// The shortest suffix of `full` (`full` included) that resolves back to it here with
     /// `locals` in scope, or `None` when none does.
     fn shortest(&self, kind: NameKind, full: &str, locals: &[String]) -> Option<String> {
@@ -468,6 +472,8 @@ impl<'a> Resolver<'a> {
         None
     }
 
+    // Used by view in a later task.
+    #[allow(dead_code)]
     /// `form` (full names) as written in this resolver's namespace, with short names, and
     /// whether every reference could be written so that it resolves back. A reference that
     /// can't is left in full.
@@ -521,6 +527,8 @@ impl<'a> Resolver<'a> {
 /// hides, say), the whole form is printed at the root instead: no header, full binders. A form
 /// that needs both its namespace's `internal` names and such a hidden root name has no spelling;
 /// it is printed at the root, and reading it back fails with `resolve.private`.
+// Used by view in a later task.
+#[allow(dead_code)]
 pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
     let mut scope = scope.clone();
     let mut own = Vec::new();

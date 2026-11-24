@@ -18,8 +18,6 @@ mod props;
 mod refs;
 mod rename;
 mod scratch;
-// Wired into define, update and view in a later task.
-#[allow(dead_code)]
 mod resolve;
 mod view;
 mod walk;

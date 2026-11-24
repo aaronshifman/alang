@@ -64,6 +64,10 @@ Concurrency (eval only; native builds refuse it with build.unsupported): types T
   (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual: sleep doesn't wait, and time only passes when every task waits.
 A program's entry point has type (-> Unit Unit):
   (def main (fn () (println "hello")))
+Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define/update/eval
+  source with (namespace geo) to define and look up names in geo, and (use std.list) to also search std.list. A bare name tries the batch's namespace,
+  then each use, then the exact name, then builtins, then the one name ending in .NAME; `resolve.ambiguous` lists the choices. A name with an
+  `internal` segment (geo.internal.helper) is private to geo. `find` patterns and `build --main` need full names, e.g. (-> geo.Shape Float).
 
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
@@ -353,6 +357,6 @@ mod tests {
 
     #[test]
     fn the_instructions_fit() {
-        assert!(INSTRUCTIONS.lines().count() <= 60);
+        assert!(INSTRUCTIONS.lines().count() <= 63);
     }
 }

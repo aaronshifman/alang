@@ -8,6 +8,7 @@ mod free;
 mod ir;
 mod lower;
 mod matchc;
+mod prelude;
 mod prims;
 mod quote;
 mod rc;
@@ -17,6 +18,7 @@ pub use collect::{Collected, Member, Source, collect};
 pub use ctors::Ctors;
 pub use ir::*;
 pub use lower::{LowerOptions, lower, lower_collected};
+pub use prelude::{PRELUDE_CTORS, PreludeCtor};
 pub use prims::PRIMS;
 
 use alang_syntax::Diagnostic;

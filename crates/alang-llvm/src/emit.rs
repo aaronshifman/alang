@@ -395,6 +395,13 @@ impl Emitter {
             init(&ar)
         );
         let _ = writeln!(m, "@alang_ctor_count = constant i64 {}", p.ctors.len());
+        let pre: Vec<String> = p.prelude.iter().map(|i| format!("i32 {i}")).collect();
+        let _ = writeln!(
+            m,
+            "@alang_prelude_ctors = constant [{} x i32] {}",
+            pre.len(),
+            init(&pre)
+        );
         table(
             &mut m,
             "alang_fun_defs",

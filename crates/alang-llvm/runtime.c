@@ -53,12 +53,14 @@ typedef struct { Hdr h; void *fn; W c[]; } Clo;
  * the tables are empty and `main` is left out. */
 #ifdef ALANG_FMT_TEST
 static const char *const alang_ctor_names[1];
+static const int32_t alang_prelude_ctors[13];
 static const int64_t alang_fun_count = 0;
 static const char *const alang_fun_defs[1];
 #else
 extern const char *const alang_ctor_names[];
 extern const int32_t alang_ctor_arity[];
 extern const int64_t alang_ctor_count;
+extern const int32_t alang_prelude_ctors[];
 extern const char *const alang_fun_defs[];
 extern const int64_t alang_fun_count;
 extern W *const alang_global_vals[];
@@ -204,6 +206,19 @@ W rt_alloc_ctor(int32_t fid, int32_t tag, int64_t n) {
     return (W)(intptr_t)obj_new(fid, (uint16_t)tag, (uint16_t)n, sizeof(Hdr) + (size_t)n * sizeof(W));
 }
 void rt_init_field(W o, int64_t i, W v) { AS(Ctor, o)->f[i] = v; }
+
+/* Prelude constructors, in alang-lower's PreludeCtor order. */
+enum {
+    P_NONE, P_SOME, P_LEFT, P_RIGHT, P_PAIR, P_OK, P_ERR, P_NOT_FOUND, P_PERMISSION_DENIED,
+    P_ALREADY_EXISTS, P_IS_DIRECTORY, P_OTHER, P_FILE_INFO
+};
+static W mk_ctor0(int p) { return mk_imm(K_CTOR, (uint64_t)alang_prelude_ctors[p]); }
+/* Takes ownership of `a`. */
+static W mk_ctor1(int32_t fid, int p, W a) {
+    W o = rt_alloc_ctor(fid, alang_prelude_ctors[p], 1);
+    rt_init_field(o, 0, a);
+    return o;
+}
 
 W rt_alloc_closure(int32_t fid, void *fn, int64_t n) {
     Clo *c = obj_new(fid, T_CLOSURE, (uint16_t)n, sizeof(Clo) + (size_t)n * sizeof(W));

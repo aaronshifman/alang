@@ -330,6 +330,9 @@ pub struct Global {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub ctors: Vec<CtorInfo>,
+    /// The ids of the prelude's constructors, indexed by `PreludeCtor as usize` (empty only in
+    /// hand-built test programs).
+    pub prelude: Vec<CtorId>,
     pub funs: Vec<Fun>,
     pub globals: Vec<Global>,
     /// What `CodeOp::Ref`, `Ctor` and `PCtor` name.

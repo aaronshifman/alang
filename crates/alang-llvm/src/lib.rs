@@ -78,22 +78,22 @@ pub fn build_with(
         &mut splice_output,
         cache,
     )?;
-    let concurrent = prog
+    let cancelling = prog
         .funs
         .iter()
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.stmts)
         .find_map(|s| match s {
-            Stmt::Let(_, Op::Prim { prim, .. }) if prim.is_concurrency() => Some(*prim),
+            Stmt::Let(_, Op::Prim { prim, .. }) if prim.needs_cancellation() => Some(*prim),
             _ => None,
         });
-    if let Some(p) = concurrent {
+    if let Some(p) = cancelling {
         return Err(vec![
             Diagnostic::new(
                 "build.unsupported",
                 format!(
-                    "`{}` runs only in the interpreter for now: native binaries cannot use \
-                     concurrency yet",
+                    "`{}` needs task cancellation, which native binaries support from C4 (run \
+                     it with eval for now)",
                     p.name()
                 ),
             )

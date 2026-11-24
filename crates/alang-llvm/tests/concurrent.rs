@@ -1,6 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 mod support;
+use alang_interp::{Config, EvalOutcome, eval};
 use support::*;
 
 /// Sequential programs run as the root task under any number of workers, and deep recursion
@@ -62,4 +63,127 @@ fn root_fiber_overflow_is_reported_on_any_worker() {
             r.stderr
         );
     }
+}
+
+/// What the interpreter prints for `(main unit)`: stdout, or the fault code.
+fn interp(c: &alang_store::Codebase) -> Result<String, String> {
+    match eval(c, "(main unit)", &Config::default()) {
+        Ok(e) => {
+            assert_eq!(e.outcome, EvalOutcome::Value("unit".into()));
+            Ok(e.stdout)
+        }
+        Err(ds) => Err(ds[0].code.to_string()),
+    }
+}
+
+/// `src` prints the same natively (1, 2 and 8 workers, several runs each) as in the interpreter.
+fn agrees(src: &str) -> String {
+    let c = codebase(src);
+    let want = interp(&c).unwrap_or_else(|code| panic!("interpreter faulted: {code}"));
+    let b = build_main(&c);
+    for threads in [1, 2, 8] {
+        for _ in 0..if threads == 1 { 1 } else { 5 } {
+            let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+            assert_eq!(
+                (r.stdout.as_str(), r.stderr.as_str(), r.code),
+                (want.as_str(), "", 0),
+                "ALANG_THREADS={threads}: {src}"
+            );
+        }
+    }
+    want
+}
+
+const LISTS: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
+    (def range (fn (i n) (if (>= i n) (Nil) (Cons i (range (+ i 1) n)))))\n\
+    (def spawn-all (fn (s f xs) (match xs ((Nil) (Nil)) ((Cons x t) (Cons (spawn s (fn () (f x))) (spawn-all s f t))))))\n\
+    (def await-all (fn (ts) (match ts ((Nil) (Nil)) ((Cons t r) (Cons (await t) (await-all r))))))\n\
+    (def sum (fn (xs) (match xs ((Nil) 0) ((Cons x t) (+ x (sum t))))))\n";
+
+#[test]
+fn spawn_and_await() {
+    if !have_clang() {
+        return;
+    }
+    let out = agrees(&format!(
+        "{LISTS}(def main (fn () (println (show (scope (fn (s) (sum (await-all (spawn-all s (fn (x) (* x x)) (range 0 1000))))))))))"
+    ));
+    assert_eq!(out, "332833500\n");
+    agrees(
+        "(def main (fn () (println (show (scope (fn (s) (await (spawn s (fn () (scope (fn (t) (+ 1 (await (spawn t (fn () 41)))))))))))))))",
+    );
+    // A finished task can be awaited after its scope; scopes wait for tasks nobody awaits.
+    agrees(
+        "(def main (fn () (let ((t (scope (fn (s) (spawn s (fn () 5)))))) (println (show (await t))))))",
+    );
+    agrees(
+        "(def main (fn () (let ((n (scope (fn (s) (let ((a (spawn s (fn () (yield)))) (b (spawn s (fn () unit)))) 7))))) (println (show n)))))",
+    );
+}
+
+/// With one worker, tasks run in spawn order (A10).
+#[test]
+fn one_worker_runs_tasks_in_order() {
+    if !have_clang() {
+        return;
+    }
+    let c = codebase(
+        "(def p (fn (s x) (spawn s (fn () (println x)))))\n\
+         (def main (fn () (scope (fn (s) (let ((a (p s \"a\")) (b (p s \"b\")) (c (p s \"c\"))) unit)))))",
+    );
+    let b = build_main(&c);
+    for _ in 0..5 {
+        let r = run_with_timeout(&b.path, 1, &here(), LIMIT);
+        assert_eq!(r.stdout, "a\nb\nc\n");
+    }
+}
+
+/// Fault codes agree with the interpreter, natively under 1 and 8 workers.
+fn faults_alike(src: &str, code: &str) -> String {
+    let c = codebase(src);
+    assert_eq!(interp(&c), Err(code.to_string()), "interpreter: {src}");
+    let b = build_main(&c);
+    let mut msg = String::new();
+    for threads in [1, 8] {
+        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+        assert_eq!(r.code, 101, "{src}: {}", r.stderr);
+        assert!(
+            r.stderr.starts_with(&format!("error[{code}]: ")),
+            "{src}: {}",
+            r.stderr
+        );
+        msg = r.stderr;
+    }
+    msg
+}
+
+#[test]
+fn task_faults() {
+    if !have_clang() {
+        return;
+    }
+    let m = faults_alike(
+        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (panic \"boom\"))))) 1))))) unit)))",
+        "eval.panic",
+    );
+    assert_eq!(
+        m,
+        "error[eval.panic]: boom (in `main`) (in a task spawned in `main`)\n"
+    );
+    faults_alike(
+        "(def main (fn () (let ((s (scope (fn (s) s))) (t (spawn s (fn () 1)))) unit)))",
+        "scope.closed",
+    );
+    faults_alike(
+        "(def main (fn () (let ((r (ref 0)) (x (scope (fn (s) (await (spawn s (fn () (ref-get r)))))))) unit)))",
+        "task.not_sendable",
+    );
+    faults_alike(
+        "(def main (fn () (let ((x (scope (fn (s) (await (spawn s (fn () (let ((r (ref 1))) (fn (u) (ref-get r)))))))))) unit)))",
+        "task.not_sendable",
+    );
+    faults_alike(
+        "(def main (fn () (let ((x (scope (fn (s) (await (spawn s (fn () (scope (fn (t) (let ((x (spawn t (fn () (/ 1 0))))) (sleep 5))))))))))) unit)))",
+        "eval.div_by_zero",
+    );
 }

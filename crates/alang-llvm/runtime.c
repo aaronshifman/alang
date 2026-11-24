@@ -42,6 +42,16 @@ static inline uint64_t imm_payload(W w) { return (uint64_t)w >> 5; }
 static inline W mk_bool(int b) { return mk_imm(K_BOOL, b ? 1 : 0); }
 static inline W mk_char(uint32_t c) { return mk_imm(K_CHAR, c); }
 
+/* ---- locks ---------------------------------------------------------------------------- */
+/* All runtime waits use spinlocks: a task parks while holding one, and its worker releases it
+ * once the task's context is saved (A15). */
+typedef struct { _Atomic int v; } Lock;
+static void lock(Lock *l) {
+    for (int n = 0; atomic_exchange_explicit(&l->v, 1, memory_order_acquire); n++)
+        if (n > 100) sched_yield();
+}
+static void unlock(Lock *l) { atomic_store_explicit(&l->v, 0, memory_order_release); }
+
 /* ---- objects -------------------------------------------------------------------------- */
 typedef struct { uint32_t rc; uint16_t tag : 14, mut : 1, shared : 1; uint16_t arity; } Hdr;
 enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX };
@@ -51,6 +61,11 @@ typedef struct { Hdr h; double x; } Flt;
 typedef struct { Hdr h; int64_t len, cap; W *buf; } Arr;
 typedef struct { Hdr h; W v; } RefO;
 typedef struct { Hdr h; void *fn; W c[]; } Clo;
+/* Task handles and scopes are born shared (A6), with arity 0: rt_dec frees them by tag. */
+typedef struct Task Task;
+typedef struct { Task *head, *tail; } WaitQ;
+typedef struct { Hdr h; Lock lock; int done; W result; WaitQ waiters; } TaskO;
+typedef struct { Hdr h; Lock lock; int open; int64_t pending; Task *owner; } ScopeO;
 #define HDR(w) ((Hdr *)(intptr_t)(w))
 #define AS(T, w) ((T *)(intptr_t)(w))
 #define MAX_ALLOC 100000000LL
@@ -128,8 +143,13 @@ static void fault_head(const char *code) {
     out_flush();
     fprintf(stderr, "error[%s]: ", code);
 }
+static int32_t task_site(void);
+static void yield_point(int32_t fid);
+/* A fault in a spawned task also names where it was spawned (A8). */
 __attribute__((noreturn)) static void fault_tail(int32_t fid) {
-    fprintf(stderr, " (in `%s`)\n", def_of(fid));
+    int32_t site = task_site();
+    if (site != INT32_MIN) fprintf(stderr, " (in `%s`) (in a task spawned in `%s`)\n", def_of(fid), def_of(site));
+    else fprintf(stderr, " (in `%s`)\n", def_of(fid));
     fflush(stderr);
     _exit(101);
 }
@@ -264,6 +284,10 @@ void rt_dec(W w) {
         case T_CLOSURE:
             for (int i = 0; i < h->arity; i++) dpush(t, ((Clo *)h)->c[i]);
             break;
+        case T_TASK:
+            if (((TaskO *)h)->done) dpush(t, ((TaskO *)h)->result);
+            break;
+        case T_SCOPE: break;
         default:
             for (int i = 0; i < h->arity; i++) dpush(t, ((Ctor *)h)->f[i]);
         }
@@ -426,6 +450,7 @@ W rt_p_ge(int32_t fid, W a, W b) { return mk_bool(want_int(fid, a) >= want_int(f
 W rt_p_not(int32_t fid, W a) { (void)fid; return mk_bool(!imm_payload(a)); }
 
 W rt_p_print(int32_t fid, W s) {
+    yield_point(fid);
     Str *x = want_str(fid, s);
     pthread_mutex_lock(&out_mx);
     out_write(x->b, (size_t)x->len);
@@ -434,6 +459,7 @@ W rt_p_print(int32_t fid, W s) {
     return UNIT;
 }
 W rt_p_println(int32_t fid, W s) {
+    yield_point(fid);
     Str *x = want_str(fid, s);
     pthread_mutex_lock(&out_mx);
     out_write(x->b, (size_t)x->len);
@@ -449,11 +475,13 @@ static void err_write(const char *b, size_t n) {
     pthread_mutex_unlock(&out_mx);
 }
 W rt_p_eprint(int32_t fid, W s) {
+    yield_point(fid);
     Str *x = want_str(fid, s);
     err_write(x->b, (size_t)x->len);
     return UNIT;
 }
 W rt_p_eprintln(int32_t fid, W s) {
+    yield_point(fid);
     Str *x = want_str(fid, s);
     pthread_mutex_lock(&out_mx);
     out_flush();
@@ -655,21 +683,10 @@ static int dq_empty(Deque *q) {
     return atomic_load(&q->bottom) <= atomic_load(&q->top);
 }
 
-/* ---- locks ---------------------------------------------------------------------------- */
-/* All runtime waits use spinlocks: a task parks while holding one, and its worker releases it
- * once the task's context is saved (A15). */
-typedef struct { _Atomic int v; } Lock;
-static void lock(Lock *l) {
-    for (int n = 0; atomic_exchange_explicit(&l->v, 1, memory_order_acquire); n++)
-        if (n > 100) sched_yield();
-}
-static void unlock(Lock *l) { atomic_store_explicit(&l->v, 0, memory_order_release); }
-
 /* ---- scheduler ------------------------------------------------------------------------- */
 /* Every program runs as the root task, a fiber on a 1 GiB stack, scheduled over `nworkers`
  * worker threads (ALANG_THREADS, default: the number of cores). The OS main thread only starts
  * the workers and waits for the root to retire. */
-typedef struct Task Task;
 struct Task {
     void *sp;              /* saved context while switched out */
     Stack *stack;          /* NULL until the task first runs */
@@ -678,8 +695,14 @@ struct Task {
     const char *wait_what; /* while parked: what for, and where (deadlock reports) */
     int32_t wait_fid;
     Task *wnext;           /* wait-queue link */
+    W thunk;               /* owned until the task starts */
+    W handle;              /* owned TaskO */
+    W scope;               /* owned ScopeO it was spawned into */
+    Task *parent;          /* the spawner, kept alive by `refs` (A12) */
+    _Atomic int32_t refs;  /* 1 until retired, plus 1 per child */
+    int32_t site;          /* fid of the spawn, for fault messages */
+    Task *anext;           /* live-task list, in spawn order (Task 12) */
 };
-typedef struct { Task *head, *tail; } WaitQ;
 static void wq_push(WaitQ *q, Task *t) {
     t->wnext = NULL;
     if (q->tail) q->tail->wnext = t; else q->head = t;
@@ -713,6 +736,7 @@ static WaitQ injected;              /* under sched_mx */
 static _Atomic int injected_n;
 static _Atomic int nidle;
 static _Atomic int64_t tasks_alive; /* tasks not yet retired, the root included */
+static _Atomic uint64_t next_id = 1;  /* spawned tasks' ids; the root is 0 */
 /* The main thread waits on these for tasks_alive to reach 0. */
 static pthread_mutex_t done_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
@@ -814,16 +838,37 @@ static Task *next_task(Worker *w) {
     }
 }
 
-/* The task's fiber is done: its stack goes back, and the main thread may be waiting for it. */
+/* The live-task list for deadlock reports (Task 12). */
+static void live_list_add(Task *t) { (void)t; }
+static void live_list_remove(Task *t) { (void)t; }
+
+/* Drops one reference to `t`. A task that is freed drops the reference it held to its parent
+ * (A12). The root is static and never freed. */
+static void task_unref(Task *t) {
+    while (t != &root_task && atomic_fetch_sub(&t->refs, 1) == 1) {
+        Task *p = t->parent;
+        free(t);
+        t = p;
+    }
+}
+
+/* The task's fiber is done: its stack goes back, a spawned task drops its own reference, and the
+ * main thread may be waiting for it. */
 static void retire(Task *t) {
     stack_put(t->stack);
     t->stack = NULL;
+    if (t != &root_task) {
+        live_list_remove(t);
+        task_unref(t);
+    }
     /* The decrement and broadcast must stay the last action: main may exit right after. */
     pthread_mutex_lock(&done_mx);
     atomic_fetch_sub(&tasks_alive, 1);
     pthread_cond_broadcast(&done_cv);
     pthread_mutex_unlock(&done_mx);
 }
+
+static void run_spawned(Task *t);
 
 /* fiber_start's target: runs a task, then switches out for good. A unit test that drives fibers
  * by hand defines its own fiber_main (a weak symbol cannot be overridden inside one translation
@@ -834,6 +879,8 @@ void fiber_main(void *arg) {
     if (t == &root_task) {
         W r = alang_entry();
         rt_dec(r);
+    } else {
+        run_spawned(t);
     }
     Worker *w = thr()->worker; /* fetched after running: the task may have moved (A14) */
     w->after = AFTER_RETIRE;
@@ -892,6 +939,8 @@ static void start_runtime(void) {
     workers = calloc((size_t)nworkers, sizeof *workers);
     if (!workers) OOM(-1);
     atomic_store(&tasks_alive, 1);
+    atomic_init(&root_task.refs, 1);
+    live_list_add(&root_task);
     inject(&root_task);
     pthread_attr_t at;
     pthread_attr_init(&at);
@@ -917,6 +966,138 @@ static Task *cur_task(void) {
     Worker *w = thr()->worker;
     return w ? w->cur : NULL;
 }
+/* Where the current task was spawned, or INT32_MIN in the root task and off the workers. */
+static int32_t task_site(void) {
+    Task *t = cur_task();
+    return t && t != &root_task ? t->site : INT32_MIN;
+}
+
+/* ---- tasks and scopes ------------------------------------------------------------------- */
+/* Called first by every yielding primitive (A9); Task 9 adds the lock rule. */
+static void yield_point(int32_t fid) { (void)fid; }
+
+static W new_shared(int32_t fid, uint16_t tag, size_t bytes) {
+    Hdr *h = obj_new(fid, tag, 0, bytes);
+    memset((char *)h + sizeof(Hdr), 0, bytes - sizeof(Hdr));
+    h->shared = 1;
+    return (W)(intptr_t)h;
+}
+
+static void not_sendable(int32_t fid, W v, const char *what) {
+    if (IS_PTR(v) && HDR(v)->mut)
+        rt_fault(fid, "task.not_sendable", "%s holds a Ref or Array, so it cannot be shared with another task", what);
+}
+
+/* `(scope f)`: runs `(f s)`, then waits for every task spawned into `s`. */
+W rt_p_scope(int32_t fid, W f) {
+    yield_point(fid);
+    W s = new_shared(fid, T_SCOPE, sizeof(ScopeO));
+    ScopeO *g = AS(ScopeO, s);
+    g->open = 1;
+    rt_inc(f);
+    rt_inc(s);
+    W v = alang_apply(f, s); /* consumes f and one reference to s */
+    lock(&g->lock);
+    while (g->pending > 0) {
+        g->owner = cur_task();
+        park(&g->lock, "the tasks it started", fid);
+        lock(&g->lock);
+    }
+    g->open = 0;
+    unlock(&g->lock);
+    rt_dec(s);
+    return v;
+}
+
+/* `(spawn s f)`: a new task runs `(f unit)`. The scope is checked before sendability, as in the
+ * interpreter. */
+W rt_p_spawn(int32_t fid, W s, W f) {
+    ScopeO *g = AS(ScopeO, s);
+    lock(&g->lock);
+    if (!g->open) {
+        unlock(&g->lock);
+        rt_fault(fid, "scope.closed", "spawn into a scope that has already finished");
+    }
+    g->pending++;
+    unlock(&g->lock);
+    not_sendable(fid, f, "`spawn`'s thunk");
+    mark_shared(f);
+    rt_inc(f);
+    rt_inc(s);
+    W h = new_shared(fid, T_TASK, sizeof(TaskO));
+    HDR(h)->rc = 2; /* the caller's, and the task's until it ends */
+    Task *t = calloc(1, sizeof *t);
+    if (!t) OOM(fid);
+    Task *me = cur_task();
+    t->id = atomic_fetch_add(&next_id, 1);
+    t->thunk = f;
+    t->handle = h;
+    t->scope = s;
+    t->parent = me;
+    atomic_fetch_add(&me->refs, 1);
+    atomic_init(&t->refs, 1);
+    t->site = fid;
+    atomic_fetch_add(&tasks_alive, 1);
+    live_list_add(t);
+    wake(t);
+    return h;
+}
+
+W rt_p_await(int32_t fid, W h) {
+    yield_point(fid);
+    TaskO *o = AS(TaskO, h);
+    lock(&o->lock);
+    while (!o->done) {
+        wq_push(&o->waiters, cur_task());
+        park(&o->lock, "await", fid);
+        lock(&o->lock);
+    }
+    W v = o->result;
+    unlock(&o->lock);
+    rt_inc(v);
+    return v;
+}
+
+W rt_p_yield(int32_t fid, W u) {
+    (void)u;
+    yield_point(fid);
+    yield_now();
+    return UNIT;
+}
+
+/* A spawned task's body: runs the thunk, publishes the result to its handle, wakes its awaiters
+ * and, if it was the last, its scope's owner. The result's static type is checked sendable; this
+ * catches closures capturing a Ref (R2), blamed on the spawn site. */
+static void run_spawned(Task *t) {
+    W f = t->thunk;
+    t->thunk = 0;
+    W v = alang_apply(f, UNIT);
+    not_sendable(t->site, v, "a task's result");
+    mark_shared(v);
+    TaskO *o = AS(TaskO, t->handle);
+    lock(&o->lock);
+    o->result = v;
+    o->done = 1;
+    for (Task *x; (x = wq_pop(&o->waiters));) wake(x);
+    unlock(&o->lock);
+    ScopeO *g = AS(ScopeO, t->scope);
+    lock(&g->lock);
+    if (--g->pending == 0 && g->owner) {
+        wake(g->owner);
+        g->owner = NULL;
+    }
+    unlock(&g->lock);
+    rt_dec(t->handle);
+    rt_dec(t->scope);
+}
+
+/* Channels and mutexes arrive in Tasks 8 and 9. */
+W rt_p_chan(int32_t fid, W n) { (void)n; INTERNAL(fid, "channels are not implemented natively yet"); }
+W rt_p_send(int32_t fid, W c, W v) { (void)c; (void)v; INTERNAL(fid, "channels are not implemented natively yet"); }
+W rt_p_recv(int32_t fid, W c) { (void)c; INTERNAL(fid, "channels are not implemented natively yet"); }
+W rt_p_close(int32_t fid, W c) { (void)c; INTERNAL(fid, "channels are not implemented natively yet"); }
+W rt_p_mutex(int32_t fid, W v) { (void)v; INTERNAL(fid, "mutexes are not implemented natively yet"); }
+W rt_p_with_mutex(int32_t fid, W m, W f) { (void)m; (void)f; INTERNAL(fid, "mutexes are not implemented natively yet"); }
 enum { CAF_UNINIT = 0, CAF_DONE = 1, CAF_DONE_MAIN = 2 };
 typedef struct { Task *owner; uint64_t first; Lock lock; WaitQ waiters; } CafInit;
 /* The slow path of a global's accessor: computes it, or (Task 13) waits for the task computing it.
@@ -1203,6 +1384,7 @@ static int in_fill(void) {
     }
 }
 W rt_p_read_line(int32_t fid, W u) {
+    yield_point(fid);
     (void)u;
     pthread_mutex_lock(&out_mx);
     out_flush(); /* a prompt is visible before we block */
@@ -1266,6 +1448,7 @@ static W io_err(int32_t fid, int e) {
 #define NUL_PATH "file name contained an unexpected NUL byte"
 
 W rt_p_read_file(int32_t fid, W p) {
+    yield_point(fid);
     Str *path = want_str(fid, p);
     if (has_nul(path)) return io_other(fid, NUL_PATH);
     pthread_mutex_lock(&out_mx);
@@ -1311,10 +1494,17 @@ static W write_file(int32_t fid, W p, W s, int append) {
     if (close(fd) != 0) return io_err(fid, errno);
     return mk_ctor1(fid, P_OK, UNIT);
 }
-W rt_p_write_file(int32_t fid, W p, W s) { return write_file(fid, p, s, 0); }
-W rt_p_append_file(int32_t fid, W p, W s) { return write_file(fid, p, s, 1); }
+W rt_p_write_file(int32_t fid, W p, W s) {
+    yield_point(fid);
+    return write_file(fid, p, s, 0);
+}
+W rt_p_append_file(int32_t fid, W p, W s) {
+    yield_point(fid);
+    return write_file(fid, p, s, 1);
+}
 static int cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 W rt_p_list_dir(int32_t fid, W p) {
+    yield_point(fid);
     Str *path = want_str(fid, p);
     if (has_nul(path)) return io_other(fid, NUL_PATH);
     DIR *d = opendir(path->b);
@@ -1350,6 +1540,7 @@ W rt_p_list_dir(int32_t fid, W p) {
     return r;
 }
 W rt_p_file_info(int32_t fid, W p) {
+    yield_point(fid);
     Str *path = want_str(fid, p);
     if (has_nul(path)) return io_other(fid, NUL_PATH);
     struct stat st;
@@ -1370,6 +1561,7 @@ W rt_p_file_info(int32_t fid, W p) {
     return mk_ctor1(fid, P_OK, info);
 }
 W rt_p_env_var(int32_t fid, W n) {
+    yield_point(fid);
     Str *name = want_str(fid, n);
     if (name->len == 0 || has_nul(name) || memchr(name->b, '=', (size_t)name->len)) return mk_ctor0(P_NONE);
     const char *v = getenv(name->b);
@@ -1377,6 +1569,7 @@ W rt_p_env_var(int32_t fid, W n) {
     return mk_ctor1(fid, P_SOME, mk_str(fid, v, (int64_t)strlen(v)));
 }
 W rt_p_cwd(int32_t fid, W u) {
+    yield_point(fid);
     (void)u;
     char *d = getcwd(NULL, 0);
     if (!d) {
@@ -1393,6 +1586,7 @@ W rt_p_cwd(int32_t fid, W u) {
     return s;
 }
 W rt_p_sleep(int32_t fid, W ms) {
+    yield_point(fid);
     int64_t n = want_int(fid, ms);
     pthread_mutex_lock(&out_mx);
     out_flush();
@@ -1404,19 +1598,22 @@ W rt_p_sleep(int32_t fid, W ms) {
     return UNIT;
 }
 W rt_p_now_ms(int32_t fid, W u) {
-    (void)fid; (void)u;
+    yield_point(fid);
+    (void)u;
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     int64_t ns = (int64_t)(t.tv_sec - t0.tv_sec) * 1000000000LL + (int64_t)(t.tv_nsec - t0.tv_nsec);
     return mk_int(ns / 1000000);
 }
 W rt_p_wall_ms(int32_t fid, W u) {
-    (void)fid; (void)u;
+    yield_point(fid);
+    (void)u;
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
     return mk_int((int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
 }
 W rt_p_args(int32_t fid, W u) {
+    yield_point(fid);
     (void)u;
     int64_t n = g_argc > 1 ? g_argc - 1 : 0;
     W a = mk_array(fid, n);

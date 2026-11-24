@@ -61,7 +61,7 @@ const USAGE: &str = "usage:
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless every property passed.
 
-`lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 if any mutant survives.
+`lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes). `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a name with nothing locked is not an error.
 
 `export` writes one canonical source file per name under <dir> (for git), and notes as
 Markdown under <dir>/docs; it refuses while `todo` has entries. `import` builds a new
@@ -299,13 +299,25 @@ fn check_line(r: &alang_check::CheckResult) -> String {
     s
 }
 
+/// The `--seed` value: absent (derived), `random`, or a number.
+fn seed_of(seed: Option<&str>) -> Result<alang_check::Seed, ExitCode> {
+    use alang_check::Seed;
+    match seed {
+        None => Ok(Seed::Derived),
+        Some("random") => Ok(Seed::Random),
+        Some(s) => Ok(Seed::Fixed(s.parse().map_err(|_| {
+            usage(&format!("`--seed` needs a number or `random`, not `{s}`"))
+        })?)),
+    }
+}
+
 fn check(
     codebase: PathBuf,
     name: Option<String>,
     trials: Option<u32>,
     seed: Option<String>,
 ) -> Result<ExitCode, ExitCode> {
-    use alang_check::{CheckConfig, Scope, Seed, Status};
+    use alang_check::{CheckConfig, Scope, Status};
     let mut cfg = CheckConfig {
         time: std::time::Duration::from_secs(600),
         ..CheckConfig::default()
@@ -313,14 +325,7 @@ fn check(
     if let Some(n) = trials {
         cfg.trials = n.max(1);
     }
-    cfg.seed = match seed.as_deref() {
-        None => Seed::Derived,
-        Some("random") => Seed::Random,
-        Some(s) => Seed::Fixed(
-            s.parse()
-                .map_err(|_| usage(&format!("`--seed` needs a number or `random`, not `{s}`")))?,
-        ),
-    };
+    cfg.seed = seed_of(seed.as_deref())?;
     let scope = name.map_or(Scope::All, Scope::Named);
     let w = open_existing(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
@@ -406,7 +411,9 @@ fn adequacy(
     name: String,
     target: Option<String>,
     trials: Option<u32>,
+    seed: Option<String>,
 ) -> Result<ExitCode, ExitCode> {
+    let seed = seed_of(seed.as_deref())?;
     let w = open_existing(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
         let mut cfg = alang_check::adequacy::AdequacyConfig {
@@ -416,28 +423,37 @@ fn adequacy(
         if let Some(n) = trials {
             cfg.check.trials = n.max(1);
         }
+        cfg.check.seed = seed;
         // `ALANG_CHECK_TIME_MS` overrides the budget, as for `check`.
         cfg.time = st.check_budget(cfg.time);
         let a = alang_check::adequacy::adequacy(&mut st.cb, &name, target.as_deref(), &cfg)
             .map_err(|d| vec![d])?;
-        let mut lines = vec![format!("{}: {}/{} mutants killed", a.name, a.killed, a.run)];
-        if a.unrun > 0 {
-            lines.push(format!("{} mutants not run (out of time)", a.unrun));
-        }
-        if let Some(w) = &a.warning {
-            lines.push(format!("warning: {w}"));
+        let total = a.run + a.dropped + a.unrun + a.capped;
+        let mut lines = if total == 0 {
+            vec![format!("{}: no mutants to run (nothing to mutate)", a.name)]
+        } else {
+            vec![format!(
+                "{}: {}/{} mutants killed ({} not run, {} capped, {} dropped)",
+                a.name, a.killed, a.run, a.unrun, a.capped, a.dropped
+            )]
+        };
+        if let Some(w) = &a.warning
+            && total > 0
+        {
+            lines.push(format!("warning check.no_mutants: {w}"));
         }
         for s in &a.survived {
             lines.push(format!("survived {} at {}:", s.operator, s.path));
             lines.extend(s.diff.lines().map(|l| format!("  {l}")));
         }
-        Ok(json!({ "lines": lines, "survived": !a.survived.is_empty() }))
+        let failed = !a.survived.is_empty() || a.unrun > 0 || (a.run == 0 && total > 0);
+        Ok(json!({ "lines": lines, "failed": failed }))
     });
     let v = r.map_err(|ds| fail(&ds))?;
     for line in v["lines"].as_array().into_iter().flatten() {
         println!("{}", line.as_str().unwrap_or_default());
     }
-    Ok(if v["survived"].as_bool().unwrap_or(false) {
+    Ok(if v["failed"].as_bool().unwrap_or(false) {
         ExitCode::from(ERROR)
     } else {
         ExitCode::SUCCESS
@@ -730,7 +746,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                 let Some(name) = a.positional.first().cloned() else {
                     return Err(usage("`check --adequacy` needs a name"));
                 };
-                return adequacy(codebase, name, a.target, a.trials);
+                return adequacy(codebase, name, a.target, a.trials, a.seed);
             }
             check(codebase, a.positional.first().cloned(), a.trials, a.seed)
         }

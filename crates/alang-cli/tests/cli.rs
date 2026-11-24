@@ -735,4 +735,124 @@ fn lock_unlock_and_adequacy() {
             .code(),
         Some(2)
     );
+    assert_eq!(
+        alang(&["check", "--codebase", db, "--target", "sort", "sort"])
+            .status
+            .code(),
+        Some(2)
+    );
+    // Locking by `name/prop`; unlocking a name with nothing locked is not an error.
+    let o = alang(&["lock", "--codebase", db, "sort/sorted"]);
+    assert!(
+        stdout(&o).starts_with("locked spec sort/sorted"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(
+        alang(&["unlock", "--codebase", db, "sort/sorted"])
+            .status
+            .success()
+    );
+    let o = alang(&["unlock", "--codebase", db, "sort"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).starts_with("nothing under"), "{}", stdout(&o));
+    // A fixed seed is accepted and the output is reproducible.
+    let a = alang(&[
+        "check",
+        "--codebase",
+        db,
+        "--adequacy",
+        "--seed",
+        "5",
+        "sort",
+    ]);
+    let b = alang(&[
+        "check",
+        "--codebase",
+        db,
+        "--adequacy",
+        "--seed",
+        "5",
+        "sort",
+    ]);
+    assert_eq!(a.status.code(), Some(1));
+    assert_eq!(stdout(&a), stdout(&b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adequacy_out_of_time_fails_the_gate() {
+    let dir = temp_dir("adq-time");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, WEAK_SORT).unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    assert!(
+        alang(&["define", "--codebase", db, src.to_str().unwrap()])
+            .status
+            .success()
+    );
+    // Mutants exist but none ran (the budget is spent): the gate fails.
+    let o = Command::new(ALANG)
+        .args(["check", "--codebase", db, "--adequacy", "sort"])
+        .env("ALANG_CHECK_TIME_MS", "0")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let out = stdout(&o);
+    assert!(out.contains("warning check.no_mutants"), "{out}");
+    assert!(out.contains("not run"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adequacy_with_nothing_to_mutate_passes() {
+    let dir = temp_dir("adq-id");
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(def id (fn (x) x))\n(spec id : (-> Int Int) (prop same (fn (x) (eq (id x) x))))",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    assert!(
+        alang(&["define", "--codebase", db, src.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let o = alang(&["check", "--codebase", db, "--adequacy", "id"]);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "id: no mutants to run (nothing to mutate)\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_shows_drift_after_a_helper_change() {
+    let dir = temp_dir("drift");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, WEAK_SORT).unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    assert!(
+        alang(&["define", "--codebase", db, src.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(alang(&["lock", "--codebase", db, "sort"]).status.success());
+    {
+        let mut cb = alang_store::Codebase::open(std::path::Path::new(db)).unwrap();
+        cb.update(
+            "sorted?",
+            "(def sorted? (fn (xs) (match xs ((Nil) true) ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (< x y) (sorted? r) false)))))))",
+        )
+        .unwrap();
+    }
+    let o = alang(&["check", "--codebase", db, "sort"]);
+    assert!(
+        stdout(&o).contains("[drifted: re-approve with `alang lock`]"),
+        "{}",
+        stdout(&o)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

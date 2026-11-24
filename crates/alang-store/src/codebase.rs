@@ -925,7 +925,7 @@ impl Codebase {
         if !errs.is_empty() {
             return Err(errs);
         }
-        let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
+        let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let mut items = Vec::new();
         if !code.is_empty() || props.is_empty() {
             let p = prepare(&tx, code)?;
@@ -1002,7 +1002,7 @@ impl Codebase {
             other => return self.update_props(name, other),
         };
         let kind = kind_of(&form);
-        let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
+        let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let Some(old) = get_name(&tx, kind, name).map_err(one)? else {
             return Err(one(
                 not_found(&tx, name).hint("use define to add a new name")
@@ -1054,7 +1054,7 @@ impl Codebase {
         } else {
             Kind::Law
         };
-        let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
+        let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let old: Vec<(String, MemberRef)> = match kind {
             Kind::Spec => spec_rows(&tx, name).map_err(one)?,
             _ => get_name(&tx, Kind::Law, name)
@@ -1140,7 +1140,7 @@ impl Codebase {
                 }),
             ));
         }
-        let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
+        let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let Some(m) = get_name(&tx, kind, old).map_err(one)? else {
             let mut d = not_found(&tx, old);
             let other = match kind {

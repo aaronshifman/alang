@@ -324,7 +324,7 @@ impl Codebase {
                 ),
             ));
         }
-        let tx = self.conn.transaction().map_err(internal)?;
+        let tx = self.conn.savepoint().map_err(internal)?;
         if get_name(&tx, set.kind, &set.name)?.is_none() {
             return Err(not_found(&tx, &set.name));
         }
@@ -352,7 +352,7 @@ impl Codebase {
 
     /// Adds a note to a current name, stamped with its current member. Returns the note's id.
     pub fn note_add(&mut self, name: &str, text: &str) -> Result<u32, Diagnostic> {
-        let tx = self.conn.transaction().map_err(internal)?;
+        let tx = self.conn.savepoint().map_err(internal)?;
         let (kind, cur) = current(&tx, name)?;
         let text = checked_text(name, text)?;
         let id = next_id(&tx, kind, name)?;
@@ -375,7 +375,7 @@ impl Codebase {
     /// Replaces a note's text and re-stamps it with the name's current member, which clears
     /// staleness: editing a note says it has been re-checked.
     pub fn note_edit(&mut self, name: &str, id: u32, text: &str) -> Result<(), Diagnostic> {
-        let tx = self.conn.transaction().map_err(internal)?;
+        let tx = self.conn.savepoint().map_err(internal)?;
         let (kind, cur) = current(&tx, name)?;
         let text = checked_text(name, text)?;
         let n = tx
@@ -394,7 +394,7 @@ impl Codebase {
 
     /// Deletes a note. Its id is not reused.
     pub fn note_delete(&mut self, name: &str, id: u32) -> Result<(), Diagnostic> {
-        let tx = self.conn.transaction().map_err(internal)?;
+        let tx = self.conn.savepoint().map_err(internal)?;
         let (kind, _) = current(&tx, name)?;
         let n = tx
             .execute(

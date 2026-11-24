@@ -1,5 +1,5 @@
 //! The SQLite schema and low-level row access. Every function takes a `&Connection`; a
-//! `Transaction` dereferences to one.
+//! `Savepoint` dereferences to one.
 
 use alang_syntax::Diagnostic;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -125,6 +125,9 @@ CREATE TABLE IF NOT EXISTS note_seq (
 CREATE TABLE IF NOT EXISTS locks (
   kind TEXT NOT NULL, name TEXT NOT NULL, at_hash BLOB NOT NULL, at_idx INTEGER NOT NULL,
   locked_at TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY (kind, name));
+CREATE TABLE IF NOT EXISTS adequacy (
+  spec_key BLOB NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
+  trials INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (spec_key, impl_hash, impl_idx));
 ";
 
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {

@@ -17,6 +17,7 @@ mod prelude;
 mod props;
 mod refs;
 mod rename;
+mod scratch;
 mod view;
 
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};

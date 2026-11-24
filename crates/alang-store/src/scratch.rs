@@ -1,0 +1,85 @@
+//! Rollback-only work (mutation testing), dependency reachability, and the adequacy cache.
+
+use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+use rusqlite::{OptionalExtension, params};
+
+use alang_syntax::Diagnostic;
+
+use crate::codebase::{Codebase, not_found};
+use crate::db::{Kind, MemberRef, dependencies, get_name, internal};
+use crate::hash::Hash;
+
+impl Codebase {
+    /// Runs `f` inside a savepoint that is always rolled back, even if `f` panics: nothing `f`
+    /// does persists. Mutations inside it nest (they use savepoints). Never exposed over MCP.
+    pub fn scratch<R>(&mut self, f: impl FnOnce(&mut Codebase) -> R) -> Result<R, Diagnostic> {
+        self.conn
+            .execute_batch("SAVEPOINT alang_scratch")
+            .map_err(internal)?;
+        let r = catch_unwind(AssertUnwindSafe(|| f(self)));
+        let undo = self
+            .conn
+            .execute_batch("ROLLBACK TO alang_scratch; RELEASE alang_scratch")
+            .map_err(internal);
+        match r {
+            Ok(v) => undo.map(|()| v),
+            Err(p) => resume_unwind(p),
+        }
+    }
+
+    /// Whether the current `(kind, from)` reaches the definition `target`, directly or through
+    /// other members.
+    pub fn depends_on(&self, kind: Kind, from: &str, target: &str) -> Result<bool, Diagnostic> {
+        let start = get_name(&self.conn, kind, from)?.ok_or_else(|| not_found(&self.conn, from))?;
+        let goal = get_name(&self.conn, Kind::Term, target)?
+            .ok_or_else(|| not_found(&self.conn, target))?;
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![start];
+        while let Some(m) = todo.pop() {
+            for d in dependencies(&self.conn, m)? {
+                if d == goal {
+                    return Ok(true);
+                }
+                if seen.insert(d) {
+                    todo.push(d);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The cached adequacy result for `(spec_key, subject)`: its trials and JSON.
+    pub fn adequacy_record(
+        &self,
+        spec_key: Hash,
+        subject: MemberRef,
+    ) -> Result<Option<(u32, String)>, Diagnostic> {
+        self.conn
+            .query_row(
+                "SELECT trials, result FROM adequacy WHERE spec_key = ?1 AND impl_hash = ?2 AND impl_idx = ?3",
+                params![&spec_key.0[..], &subject.hash.0[..], subject.idx],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)
+    }
+
+    /// Caches the adequacy result for `(spec_key, subject)`, replacing any earlier one.
+    pub fn record_adequacy(
+        &mut self,
+        spec_key: Hash,
+        subject: MemberRef,
+        trials: u32,
+        result: &str,
+    ) -> Result<(), Diagnostic> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO adequacy (spec_key, impl_hash, impl_idx, trials, result) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&spec_key.0[..], &subject.hash.0[..], subject.idx, trials, result],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+}

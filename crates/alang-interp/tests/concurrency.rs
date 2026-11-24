@@ -176,3 +176,63 @@ fn too_many_tasks() {
     let d = once(&c, "(scope (fn (s) (spawn-n s 5 (fn () unit))))", &small).unwrap_err();
     assert_eq!(d.code, "eval.too_many_tasks");
 }
+
+const PIPES: &str = "(def produce (fn (c i n) (if (>= i n) (close c) (let ((u (send c i))) (produce c (+ i 1) n)))))\n\
+    (def total (fn (c acc) (match (recv c) ((None) acc) ((Some x) (total c (+ acc x))))))\n";
+
+#[test]
+fn channels_carry_values_in_order_and_close() {
+    for cap in [0, 1, 4] {
+        let expr = format!(
+            "(let ((c (chan {cap}))) (scope (fn (s) (let ((p (spawn s (fn () (produce c 0 10))))) (total c 0)))))"
+        );
+        assert_eq!(value(PIPES, &expr), "45", "capacity {cap}");
+    }
+    assert_eq!(
+        value(
+            "",
+            "(let ((c (chan 2)) (u (send c 1)) (v (close c)) (a (recv c))) (Pair a (recv c)))"
+        ),
+        "(Pair (Some 1) (None))"
+    );
+}
+
+#[test]
+fn channel_faults() {
+    assert_eq!(fault("", "(chan -1)").code, "chan.bad_capacity");
+    assert_eq!(
+        fault("", "(let ((c (chan 1)) (u (close c))) (close c))").code,
+        "chan.closed"
+    );
+    assert_eq!(
+        fault("", "(let ((c (chan 1)) (u (close c))) (send c 1))").code,
+        "chan.closed"
+    );
+    let d = fault(
+        "",
+        "(let ((r (ref 1)) (c (chan 1))) (send c (fn (u) (ref-get r))))",
+    );
+    assert_eq!(d.code, "task.not_sendable");
+}
+
+#[test]
+fn deadlocks_are_reported() {
+    let d = fault("", "(let ((c (chan 0))) (recv c))");
+    assert_eq!(d.code, "deadlock");
+    assert_eq!(
+        d.message,
+        "every task is blocked:\n  the main task waits for recv in `expr`"
+    );
+    let defs = "(def consume (fn (c) (recv c)))\n\
+        (def go (fn () (let ((c (chan 0))) (scope (fn (s) (let ((t (spawn s (fn () (consume c))))) (consume c)))))))";
+    let d = fault(defs, "(go)");
+    assert_eq!(
+        d.message,
+        "every task is blocked:\n  the main task waits for recv in `consume`\n  \
+         a task spawned in `go` waits for recv in `consume`"
+    );
+    assert_eq!(
+        fault("", "(let ((c (chan 1)) (u (send c 1))) (send c 2))").code,
+        "deadlock"
+    );
+}

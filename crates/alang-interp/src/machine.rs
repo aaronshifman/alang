@@ -971,7 +971,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// `(Some w)` or `(None)`; takes ownership of `w`.
-    fn option(&mut self, v: Option<Word>) -> Word {
+    pub(crate) fn option(&mut self, v: Option<Word>) -> Word {
         match v {
             Some(w) => self.pctor(PreludeCtor::Some, vec![w]),
             None => self.pctor(PreludeCtor::None, vec![]),
@@ -1280,8 +1280,15 @@ impl<'p> Machine<'p, '_, '_> {
             Spawn => self.spawn(a[0], a[1])?,
             Await => return self.await_task(a[0]),
             Yield => Word::UNIT,
+            Chan => {
+                let n = self.int(a[0])?;
+                self.chan(n)?
+            }
+            Send => return self.send(a[0], a[1]),
+            Recv => return self.recv(a[0]),
+            Close => self.close(a[0])?,
             Scope => unreachable!("dispatched in op"),
-            Cancel | Timeout | Race | Chan | Send | Recv | Close | Mutex | WithMutex => {
+            Cancel | Timeout | Race | Mutex | WithMutex => {
                 return Err(Fault::internal(format!(
                     "`{}` is not implemented yet",
                     p.name()

@@ -20,6 +20,8 @@ pub(crate) enum Key {
     Timer,
     Task(TaskId),
     Group(GroupId),
+    /// A channel, by heap slot.
+    Chan(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

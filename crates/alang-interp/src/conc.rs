@@ -1,12 +1,14 @@
 //! The concurrency primitives (spec §3.3–3.4) and the groups behind `scope`.
 
+use std::collections::VecDeque;
+
 use alang_lower::Var;
 
 use crate::budget::Fault;
-use crate::heap::Obj;
+use crate::heap::{Chan, Obj};
 use crate::machine::{Machine, PrimResult, Ret, Step};
 use crate::tasks::{Group, GroupId, Key, State, Task, TaskId, Wait};
-use crate::value::Word;
+use crate::value::{Decoded, Word};
 
 /// A value with a Ref or Array reachable from it was about to cross a task boundary.
 pub(crate) fn not_sendable(what: &str) -> Fault {
@@ -154,5 +156,93 @@ impl Machine<'_, '_, '_> {
         let d = grp.dst;
         self.set(d, v);
         Ok(Step::Yield)
+    }
+}
+
+impl Machine<'_, '_, '_> {
+    fn chan_key(c: Word) -> Result<Key, Fault> {
+        match c.decode() {
+            Decoded::Ptr(i) => Ok(Key::Chan(i)),
+            _ => Err(Fault::internal("expected a Chan")),
+        }
+    }
+
+    pub(crate) fn chan_mut(&mut self, c: Word) -> Result<&mut Chan, Fault> {
+        match self.heap.get_mut(c) {
+            Some(Obj::Chan(ch)) => Ok(ch),
+            _ => Err(Fault::internal("expected a Chan")),
+        }
+    }
+
+    /// `(chan n)`.
+    pub(crate) fn chan(&mut self, n: i64) -> Result<Word, Fault> {
+        let cap = usize::try_from(n).map_err(|_| {
+            Fault::new(
+                "chan.bad_capacity",
+                format!("channel capacity {n} is negative"),
+            )
+        })?;
+        Ok(self.heap.alloc(Obj::Chan(Box::new(Chan {
+            cap,
+            buf: VecDeque::new(),
+            closed: false,
+            receivers: Vec::new(),
+        }))))
+    }
+
+    /// `(send c v)`: waits while the buffer is full and nobody waits to receive (R7).
+    pub(crate) fn send(&mut self, c: Word, v: Word) -> Result<PrimResult, Fault> {
+        if self.heap.mutable_reachable(v) {
+            return Err(not_sendable("the value sent on a channel"));
+        }
+        let key = Self::chan_key(c)?;
+        let ch = self.chan_mut(c)?;
+        if ch.closed {
+            return Err(Fault::new("chan.closed", "send on a closed channel"));
+        }
+        if ch.buf.len() >= ch.cap.saturating_add(ch.receivers.len()) {
+            return Ok(PrimResult::Park(Wait::Retry(key, "send")));
+        }
+        ch.buf.push_back(v);
+        self.heap.inc(v)?;
+        self.wake(key);
+        Ok(PrimResult::Yield(Word::UNIT))
+    }
+
+    /// `(recv c)`: `(Some v)`, or `(None)` once the channel is closed and drained.
+    pub(crate) fn recv(&mut self, c: Word) -> Result<PrimResult, Fault> {
+        let me = self.cur;
+        let key = Self::chan_key(c)?;
+        let ch = self.chan_mut(c)?;
+        let was_waiting = ch.receivers.contains(&me);
+        ch.receivers.retain(|t| *t != me);
+        if let Some(v) = ch.buf.pop_front() {
+            self.wake(key);
+            let w = self.option(Some(v));
+            return Ok(PrimResult::Yield(w));
+        }
+        if ch.closed {
+            let w = self.option(None);
+            return Ok(PrimResult::Yield(w));
+        }
+        ch.receivers.push(me);
+        // A sender blocked on a full rendezvous may proceed now. Only a new receiver can change
+        // that: waking on a retry would let two receivers wake each other forever.
+        if !was_waiting {
+            self.wake(key);
+        }
+        Ok(PrimResult::Park(Wait::Retry(key, "recv")))
+    }
+
+    /// `(close c)`.
+    pub(crate) fn close(&mut self, c: Word) -> Result<Word, Fault> {
+        let key = Self::chan_key(c)?;
+        let ch = self.chan_mut(c)?;
+        if ch.closed {
+            return Err(Fault::new("chan.closed", "close of a closed channel"));
+        }
+        ch.closed = true;
+        self.wake(key);
+        Ok(Word::UNIT)
     }
 }

@@ -393,12 +393,21 @@ impl<'p> Machine<'p, '_, '_> {
             Outcome::Value(w) => w,
             o => return Ok(o),
         };
-        for a in args(&mut self.heap)? {
-            let f = self.closure_fun(v)?;
-            self.push(f, &[v, a], Ret::Root)?;
-            v = match self.drive()? {
-                Outcome::Value(w) => w,
-                o => return Ok(o),
+        let args = args(&mut self.heap)?;
+        for (i, &a) in args.iter().enumerate() {
+            let r = self
+                .closure_fun(v)
+                .and_then(|f| self.push(f, &[v, a], Ret::Root))
+                .and_then(|()| self.drive());
+            v = match r {
+                Ok(Outcome::Value(w)) => w,
+                // The arguments not applied yet are released, as a call would have.
+                r => {
+                    for &b in &args[i + 1..] {
+                        self.heap.dec(b)?;
+                    }
+                    return r;
+                }
             };
         }
         // A normal end: release the globals.

@@ -31,13 +31,15 @@ impl Machine<'_, '_, '_> {
         Ok(None)
     }
 
-    /// Asks `t` to stop at its next yield point (spec §6.1), waking it if it waits.
+    /// Asks `t` to stop at its next yield point (spec §6.1), waking it if it waits. A parked
+    /// receiver leaves its channel at once: it will never take a value.
     pub(crate) fn request_cancel(&mut self, t: TaskId) {
         let task = &mut self.tasks[t as usize];
         if task.state == State::Done {
             return;
         }
         task.cancel = true;
+        self.leave_channel(t);
         self.wake_task(t);
     }
 

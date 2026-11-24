@@ -148,7 +148,8 @@ impl Machine<'_, '_, '_> {
                 let grp = &mut self.groups[g as usize];
                 if grp.fault.is_none() {
                     grp.fault = Some(f.clone());
-                } else {
+                } else if grp.fault.as_ref() != Some(f) {
+                    // The same fault re-raised through `await` is not another one.
                     grp.suppressed += 1;
                 }
                 let owner = grp.owner;

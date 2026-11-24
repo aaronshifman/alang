@@ -141,3 +141,33 @@ fn a_fault_in_an_applied_call_unwinds_and_releases_everything() {
     // The frames and the globals were released.
     assert_eq!(heap.live(), 0);
 }
+
+#[test]
+fn arguments_not_yet_applied_are_released_after_a_fault() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(def f (fn (x) (let ((u (string-length (panic x)))) (fn (y) (string-append x y)))))",
+    )
+    .unwrap();
+    let prog = program(&cb, "f", &[]);
+    let config = Config {
+        check_leaks: true,
+        ..Config::default()
+    };
+    let (r, heap) = run_applied(
+        &prog,
+        &mut CapturedIo::default(),
+        &config,
+        &mut Budget::new(&config),
+        &|h: &mut Heap| {
+            Ok(vec![
+                h.alloc(Obj::Str("a".into())),
+                h.alloc(Obj::Str("b".into())),
+            ])
+        },
+    );
+    let f = r.unwrap_err();
+    assert_eq!(f.code, "eval.panic");
+    assert!(f.unwound);
+    assert_eq!(heap.live(), 0);
+}

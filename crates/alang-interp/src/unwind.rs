@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::budget::Fault;
 use crate::machine::{Frame, GState, Machine, Ret, Step};
-use crate::tasks::{Finish, GroupId, Unwind, Wait};
+use crate::tasks::{Finish, GroupId, TaskId, Unwind, Wait};
 
 /// `f`, noting how many other faults were dropped in its favour.
 pub(crate) fn with_suppressed(mut f: Fault, n: usize) -> Fault {
@@ -18,16 +18,23 @@ pub(crate) fn with_suppressed(mut f: Fault, n: usize) -> Fault {
 
 impl Machine<'_, '_, '_> {
     /// Starts unwinding the current task: it stops waiting, and leaves the channel it was
-    /// registered on as a receiver, so senders stop counting on it.
+    /// registered on as a receiver.
     pub(crate) fn begin_unwind(&mut self, u: Unwind) {
+        let me = self.cur;
         let t = self.task_mut();
         t.unwinding = Some(u);
         t.sleep_until = None;
-        t.timer = None;
-        if let Some(c) = t.receiving.take() {
-            let me = self.cur;
+        if let Some(at) = t.timer.take() {
+            self.timers.remove(&(at, me));
+        }
+        self.leave_channel(me);
+    }
+
+    /// Unregisters `t` as a receiver, so senders stop counting on it (R7), and wakes them.
+    pub(crate) fn leave_channel(&mut self, t: TaskId) {
+        if let Some(c) = self.tasks[t as usize].receiving.take() {
             if let Ok(ch) = self.chan_mut(c) {
-                ch.receivers.retain(|x| *x != me);
+                ch.receivers.retain(|x| *x != t);
             }
             if let Ok(k) = Self::chan_key(c) {
                 self.wake(k);

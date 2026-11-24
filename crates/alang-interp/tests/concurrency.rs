@@ -441,3 +441,61 @@ fn faults_that_unwind_release_everything() {
     .unwrap_err();
     assert_eq!(d.code, "eval.stack_overflow");
 }
+
+#[test]
+fn a_cancelled_parked_receiver_leaves_the_channel_at_once() {
+    // The cancelled receiver no longer counts for a rendezvous (R7), even before it runs again.
+    let d = fault(
+        "",
+        "(let ((c (chan 0)) (u (scope (fn (s) (let ((t (spawn s (fn () (recv c)))) (y (sleep 1)) \
+         (v (cancel t)) (w (send c 1))) unit))))) (recv c))",
+    );
+    assert_eq!(d.code, "deadlock");
+}
+
+#[test]
+fn a_cancelled_sleeper_leaves_no_timer_behind() {
+    // On the real clock, a stale timer would make the scheduler sleep until it before finding
+    // the deadlock.
+    let c = codebase("");
+    let real = Config {
+        real_clock: true,
+        ..cfg(0)
+    };
+    let start = std::time::Instant::now();
+    let d = once(
+        &c,
+        "(let ((c (chan 0)) (u (scope (fn (s) (let ((t (spawn s (fn () (sleep 3000)))) (y (sleep 1)) \
+         (v (cancel t))) unit))))) (recv c))",
+        &real,
+    )
+    .unwrap_err();
+    assert_eq!(d.code, "deadlock");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn a_fault_reraised_by_await_is_counted_once() {
+    let c = codebase(
+        "(def boom (fn (s) (spawn s (fn () (let ((y (yield))) (panic \"boom\"))))))\n\
+         (def waiter (fn (s t) (spawn s (fn () (scope (fn (s2) (await (spawn s2 (fn () (await t))))))))))",
+    );
+    for seed in 0..50 {
+        let d = once(
+            &c,
+            "(scope (fn (s) (let ((a (boom s)) (b (waiter s a))) (sleep 100))))",
+            &cfg(seed),
+        )
+        .unwrap_err();
+        assert_eq!(d.code, "eval.panic");
+        assert!(
+            !d.message.contains("more fault"),
+            "seed {seed}: {}",
+            d.message
+        );
+    }
+}

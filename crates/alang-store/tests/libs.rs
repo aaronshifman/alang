@@ -239,11 +239,172 @@ fn a_tampered_bundle_is_refused_and_leaves_nothing() {
         .unwrap();
     b.sources[i].source = "(namespace internal)\n(def dbl (fn (n) (* 3 n)))".into();
     let mut c = cb();
-    let before = c.ls("").unwrap();
+    c.define("(def keep 1)").unwrap();
+    c.note_add("keep", "mine").unwrap();
+    let before = (
+        c.ls("").unwrap(),
+        c.group_count().unwrap(),
+        c.all_notes().unwrap(),
+    );
     let ds = c.install(&b, None, "test").unwrap_err();
     assert_eq!(ds[0].code, "lib.state_mismatch", "{ds:?}");
-    assert_eq!(c.ls("").unwrap(), before);
+    // The message names both states: the manifest's and the contents'.
+    let mut tampered = cb();
+    tampered
+        .define("(namespace mylib.internal)\n(def dbl (fn (n) (* 3 n)))")
+        .unwrap();
+    tampered.define(MYLIB).unwrap();
+    let actual = tampered.state_hash("mylib").unwrap();
+    assert!(
+        ds[0].message.contains(&b.manifest.state.to_string()),
+        "{}",
+        ds[0].message
+    );
+    assert!(
+        ds[0].message.contains(&actual.to_string()),
+        "{}",
+        ds[0].message
+    );
+    let after = (
+        c.ls("").unwrap(),
+        c.group_count().unwrap(),
+        c.all_notes().unwrap(),
+    );
+    assert_eq!(after, before);
     assert!(c.libs().unwrap().is_empty());
+}
+
+/// A bundle `a` (with a note) depending on `b`, both packed.
+fn a_on_b() -> Bundle {
+    let mut dev = cb();
+    dev.define("(namespace b)\n(def base 41)").unwrap();
+    let mut a = cb();
+    a.install(
+        &dev.pack("b", None, Some("1")).unwrap(),
+        Some("a.lib.b"),
+        "t",
+    )
+    .unwrap();
+    a.define("(namespace a)\n(def top (+ 1 lib.b.base))")
+        .unwrap();
+    a.note_add("a.top", "the top").unwrap();
+    a.pack("a", None, Some("1")).unwrap()
+}
+
+#[test]
+fn a_failure_after_the_dependencies_installed_undoes_them_too() {
+    let before = |c: &Codebase| {
+        (
+            c.ls("").unwrap(),
+            c.group_count().unwrap(),
+            c.all_notes().unwrap(),
+            c.libs().unwrap(),
+        )
+    };
+    // The outer bundle is tampered: its dependency installs, then it fails.
+    let mut outer = a_on_b();
+    outer.sources[0].source = "(def top (+ 2 lib.b.base))".into();
+    // The dependency is tampered, in its state and the manifest entry alike: it fails first.
+    let mut inner = a_on_b();
+    inner.deps[0].1.sources[0].source = "(def base 40)".into();
+    for (b, code) in [(outer, "lib.state_mismatch"), (inner, "lib.state_mismatch")] {
+        let mut c = cb();
+        let was = before(&c);
+        let ds = c.install(&b, None, "t").unwrap_err();
+        assert_eq!(ds[0].code, code, "{ds:?}");
+        assert_eq!(before(&c), was);
+        assert!(c.view("lib.a.lib.b.base").is_err());
+    }
+}
+
+#[test]
+fn a_bundle_cannot_add_to_its_dependencies() {
+    let ab = a_on_b();
+    for extra in [
+        "(law lib.b.extra (fn (n) (eq n n)))",
+        "(namespace lib.b)\n(law extra (fn (n) (eq n n)))",
+        "(spec lib.b.base : Int (prop fine (fn () true)))",
+        "(refines lib.b.agrees top top)",
+    ] {
+        let mut b = ab.clone();
+        b.sources.push(Source {
+            kind: Kind::Law,
+            name: "extra".into(),
+            source: extra.into(),
+        });
+        let mut c = cb();
+        let ds = c.install(&b, None, "t").unwrap_err();
+        assert_eq!(ds[0].code, "lib.bad_bundle", "{extra}: {ds:?}");
+        assert!(ds[0].message.contains("under `lib.`"), "{extra}: {ds:?}");
+        assert!(c.libs().unwrap().is_empty());
+    }
+    let mut b = ab.clone();
+    b.notes[0].name = "lib.b.base".into();
+    let ds = cb().install(&b, None, "t").unwrap_err();
+    assert_eq!(ds[0].code, "lib.bad_bundle", "{ds:?}");
+    assert!(ds[0].message.contains("notes on `lib.b.base`"), "{ds:?}");
+}
+
+#[test]
+fn a_bundle_binder_ending_in_a_built_in_name_is_refused() {
+    let mut b = mylib().pack("mylib", None, Some("1")).unwrap();
+    b.sources.push(Source {
+        kind: Kind::Data,
+        name: "Task".into(),
+        source: "(data Task (MkTask Int))".into(),
+    });
+    assert_eq!(code(cb().install(&b, None, "t")), "resolve.reserved_name");
+}
+
+#[test]
+fn dependency_keys_may_be_listed_in_any_order() {
+    let mut dev = cb();
+    dev.define("(namespace b)\n(def base 41)").unwrap();
+    dev.define("(namespace d)\n(def other 2)").unwrap();
+    let mut a = cb();
+    a.install(
+        &dev.pack("b", None, Some("1")).unwrap(),
+        Some("a.lib.b"),
+        "t",
+    )
+    .unwrap();
+    a.install(
+        &dev.pack("d", None, Some("1")).unwrap(),
+        Some("a.lib.d"),
+        "t",
+    )
+    .unwrap();
+    a.define("(namespace a)\n(def top (+ lib.d.other lib.b.base))")
+        .unwrap();
+    let mut b = a.pack("a", None, Some("1")).unwrap();
+    b.manifest.deps.reverse();
+    b.deps.reverse();
+    installed(&b, None);
+    b.deps.reverse();
+    installed(&b, None);
+}
+
+#[test]
+fn a_library_with_a_refines_installs_and_verifies() {
+    let mut src = cb();
+    src.define(
+        "(namespace sorts)\n(data (List a) (Nil) (Cons a (List a)))\n\
+         (def ins (fn (x xs) (match xs ((Nil) (Cons x (Nil)))\n\
+           ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (ins x r)))))))\n\
+         (def isort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (ins x (isort r))))))\n\
+         (def fsort (fn (xs) (isort xs)))\n\
+         (refines agree fsort isort)",
+    )
+    .unwrap();
+    let b = src.pack("sorts", None, Some("1")).unwrap();
+    let law = b.sources.iter().find(|s| s.kind == Kind::Law).unwrap();
+    assert_eq!(law.name, "agree");
+    assert_eq!(law.source, "(refines agree fsort isort)");
+    let c = installed(&b, None);
+    assert_eq!(c.libs().unwrap()[0].state, b.manifest.state);
+    let item = c.view("lib.sorts.agree").unwrap().item;
+    assert_eq!(item.kind, Kind::Law);
+    assert_eq!(item.hash, src.view("sorts.agree").unwrap().item.hash);
 }
 
 #[test]
@@ -346,4 +507,29 @@ fn a_bundle_whose_deps_do_not_match_its_manifest_is_bad() {
     let mut wrong = ab.clone();
     wrong.manifest.deps[0].version = "9".into();
     assert_eq!(code(cb().install(&wrong, None, "t")), "lib.bad_bundle");
+}
+
+#[test]
+fn a_bundle_cannot_reach_user_names() {
+    // A crafted bundle: `f` refers to `userfoo`, outside the bundle, with the state it would
+    // have if that reference bound to the image's root `userfoo`.
+    let mut dev = cb();
+    dev.define("(def userfoo 1)").unwrap();
+    dev.define("(namespace m)\n(def f userfoo)").unwrap();
+    let mut b = mylib().pack("mylib", None, Some("1")).unwrap();
+    b.manifest.name = "m".into();
+    b.sources = vec![Source {
+        kind: Kind::Term,
+        name: "f".into(),
+        source: "(def f userfoo)".into(),
+    }];
+    b.notes.clear();
+    b.manifest.state = dev.state_hash("m").unwrap();
+    let mut c = cb();
+    c.define("(def userfoo 1)").unwrap();
+    let ds = c.install(&b, None, "t").unwrap_err();
+    assert!(c.libs().unwrap().is_empty());
+    assert_eq!(ds[0].code, "lib.bad_bundle", "{ds:?}");
+    assert!(ds[0].message.contains("`userfoo`"), "{ds:?}");
+    assert!(ds[0].message.contains("`f`"), "{ds:?}");
 }

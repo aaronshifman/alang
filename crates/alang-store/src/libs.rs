@@ -620,15 +620,25 @@ fn isolated_forms(
     if !errs.is_empty() {
         return Err(errs);
     }
+    // Every form's name (a spec's target, a law's or refines' name) must stay out of `lib.`:
+    // that is where the dependencies are, already verified, and nothing may add to them.
+    for (_, forms) in &batches {
+        for f in forms {
+            if under("lib", f.name()) {
+                errs.push(bad_bundle(format!(
+                    "the bundle defines `{}`, under `lib.`, which is for its dependencies",
+                    f.name()
+                )));
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
     let env = load_view(conn, &[]).map_err(|d| vec![d])?.env;
     let mut scope = Scope::from_env(&env).relative_to(mount);
     for (_, forms) in &batches {
         for (k, n) in binder_names(forms) {
-            if under("lib", &n) {
-                return Err(vec![bad_bundle(format!(
-                    "the bundle defines `{n}`, under `lib.`, which is for its dependencies"
-                ))]);
-            }
             scope.add(k, n);
         }
     }
@@ -645,23 +655,46 @@ fn isolated_forms(
     let prefix = |n: &str| alang_syntax::qualify(mount, n);
     let mut out = Vec::new();
     for f in &resolved {
-        let f = map_form(f, &mut |site, n, _| {
-            let kind = match site {
+        let form = f.name().to_string();
+        // A spec's target is an existing name, not a new one (as in `qualify_binders`).
+        let new_name = !matches!(f, Form::Spec(_));
+        let r = map_form(f, &mut |site, n, _| {
+            let (kind, what) = match site {
                 Site::Local => return Ok(n.to_string()),
-                Site::DefBinder | Site::DataBinder | Site::CtorBinder(_) => return Ok(prefix(n)),
-                Site::Term => NameKind::Term,
-                Site::Type => NameKind::Type,
-                Site::Ctor => NameKind::Ctor,
+                Site::DefBinder | Site::DataBinder | Site::CtorBinder(_) => {
+                    let full = prefix(n);
+                    if new_name {
+                        let what = match site {
+                            Site::DataBinder => "type",
+                            Site::CtorBinder(_) => "constructor",
+                            _ => "definition",
+                        };
+                        crate::resolve::reserved(&full, what)?;
+                    }
+                    return Ok(full);
+                }
+                Site::Term => (NameKind::Term, "definition"),
+                Site::Type => (NameKind::Type, "type"),
+                Site::Ctor => (NameKind::Ctor, "constructor"),
             };
-            Ok(if scope.is_named(kind, n) {
-                prefix(n)
+            if scope.is_named(kind, n) {
+                Ok(prefix(n))
+            } else if scope.is_fixed(kind, n) {
+                Ok(n.to_string())
             } else {
-                n.to_string()
-            })
-        })?;
-        out.push(f);
+                // Never left to bind to the image's own names when defined.
+                Err(bad_bundle(format!(
+                    "`{form}` refers to the {what} `{n}`, which is not in the bundle, its \
+                     dependencies or the builtins"
+                )))
+            }
+        });
+        match r {
+            Ok(f) => out.push(f),
+            Err(ds) => errs.extend(ds),
+        }
     }
-    Ok(out)
+    if errs.is_empty() { Ok(out) } else { Err(errs) }
 }
 
 impl Codebase {
@@ -694,7 +727,8 @@ impl Codebase {
         // D3: the nested bundles are exactly the manifest's deps.
         let mut keys: Vec<&str> = b.deps.iter().map(|(k, _)| k.as_str()).collect();
         keys.sort_unstable();
-        let want: Vec<&str> = b.manifest.deps.iter().map(|d| d.key.as_str()).collect();
+        let mut want: Vec<&str> = b.manifest.deps.iter().map(|d| d.key.as_str()).collect();
+        want.sort_unstable();
         if keys != want {
             return Err(one(bad_bundle(format!(
                 "`{}` lists the dependencies {want:?} but bundles {keys:?}",
@@ -720,6 +754,12 @@ impl Codebase {
         let forms = isolated_forms(&self.conn, mount, b)?;
         if !forms.is_empty() {
             self.define_forms(forms)?;
+        }
+        if let Some(set) = b.notes.iter().find(|s| under("lib", &s.name)) {
+            return Err(one(bad_bundle(format!(
+                "the bundle has notes on `{}`, under `lib.`, which is for its dependencies",
+                set.name
+            ))));
         }
         for set in &b.notes {
             self.restore_notes(&NoteSet {

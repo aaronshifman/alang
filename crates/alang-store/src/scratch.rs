@@ -122,3 +122,88 @@ impl Codebase {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has(c: &Codebase, name: &str) -> bool {
+        c.view(name).is_ok()
+    }
+
+    fn fail() -> Vec<Diagnostic> {
+        vec![Diagnostic::new("test.fail", "fails")]
+    }
+
+    #[test]
+    fn atomically_keeps_ok_and_undoes_err() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.atomically(|c| c.define("(def a 1)")).unwrap();
+        assert!(has(&c, "a"));
+        assert!(c.conn.is_autocommit());
+        let r: Result<(), _> = c.atomically(|c| {
+            c.define("(def b 1)")?;
+            Err(fail())
+        });
+        assert_eq!(r.unwrap_err()[0].code, "test.fail");
+        assert!(!has(&c, "b"));
+        assert!(c.conn.is_autocommit());
+        // A panic undoes too, and is passed on.
+        let p = catch_unwind(AssertUnwindSafe(|| {
+            let _ = c.atomically(|c| -> Result<(), Vec<Diagnostic>> {
+                c.define("(def p 1)").unwrap();
+                panic!("boom")
+            });
+        }));
+        assert!(p.is_err());
+        assert!(!has(&c, "p"));
+        assert!(c.conn.is_autocommit());
+    }
+
+    #[test]
+    fn atomically_nests_in_itself() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        // An inner Err undoes only the inner work.
+        c.atomically(|c| {
+            c.define("(def outer 1)")?;
+            let inner: Result<(), _> = c.atomically(|c| {
+                c.define("(def inner 1)")?;
+                Err(fail())
+            });
+            assert!(inner.is_err());
+            assert!(!has(c, "inner"));
+            Ok(())
+        })
+        .unwrap();
+        assert!(has(&c, "outer"));
+        assert!(!has(&c, "inner"));
+        assert!(c.conn.is_autocommit());
+        // An outer Err undoes an inner Ok.
+        let r: Result<(), _> = c.atomically(|c| {
+            c.atomically(|c| c.define("(def kept-inside 1)"))?;
+            assert!(has(c, "kept-inside"));
+            Err(fail())
+        });
+        assert!(r.is_err());
+        assert!(!has(&c, "kept-inside"));
+        assert!(c.conn.is_autocommit());
+    }
+
+    #[test]
+    fn atomically_nests_in_scratch() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.scratch(|c| {
+            c.atomically(|c| c.define("(def s 1)")).unwrap();
+            assert!(has(c, "s"));
+            let r: Result<(), _> = c.atomically(|c| {
+                c.define("(def t 1)")?;
+                Err(fail())
+            });
+            assert!(r.is_err());
+            assert!(!has(c, "t"));
+        })
+        .unwrap();
+        assert!(!has(&c, "s"), "scratch undoes what atomically kept");
+        assert!(c.conn.is_autocommit());
+    }
+}

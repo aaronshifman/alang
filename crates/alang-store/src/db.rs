@@ -143,6 +143,24 @@ CREATE TABLE IF NOT EXISTS adequacy (
 
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(SCHEMA).map_err(internal)?;
+    if has_column(conn, "checks", "discarded")? && has_column(conn, "checks", "evidence")? {
+        return Ok(());
+    }
+    // An old image: migrate under a write lock, checking again inside it, so two processes
+    // opening the same image at once cannot both add a column. All or nothing.
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(internal)?;
+    let migrated = migrate_checks(conn);
+    let end = if migrated.is_ok() {
+        "COMMIT"
+    } else {
+        "ROLLBACK"
+    };
+    conn.execute_batch(end).map_err(internal)?;
+    migrated
+}
+
+/// Adds the columns that older images' `checks` table lacks.
+fn migrate_checks(conn: &Connection) -> DbResult<()> {
     // Images made before V1 have a `checks` table without `discarded`.
     if !has_column(conn, "checks", "discarded")? {
         conn.execute_batch("ALTER TABLE checks ADD COLUMN discarded INTEGER")
@@ -150,16 +168,13 @@ pub(crate) fn init(conn: &Connection) -> DbResult<()> {
     }
     // Images made before V4 have a `checks` table without the evidence columns. Their passes
     // were sampled, except a single-trial pass, which was most likely an example (a property
-    // without inputs); if not, the next full check re-runs it. One savepoint, so a crash
-    // never leaves some of the columns without the others.
+    // without inputs); if not, the next full check re-runs it.
     if !has_column(conn, "checks", "evidence")? {
         conn.execute_batch(
-            "SAVEPOINT evidence_columns;
-             ALTER TABLE checks ADD COLUMN evidence TEXT NOT NULL DEFAULT 'sampled';
+            "ALTER TABLE checks ADD COLUMN evidence TEXT NOT NULL DEFAULT 'sampled';
              ALTER TABLE checks ADD COLUMN bound INTEGER;
              ALTER TABLE checks ADD COLUMN complete INTEGER NOT NULL DEFAULT 0;
-             UPDATE checks SET evidence = 'example' WHERE status = 'passed' AND trials = 1;
-             RELEASE evidence_columns;",
+             UPDATE checks SET evidence = 'example' WHERE status = 'passed' AND trials = 1;",
         )
         .map_err(internal)?;
     }

@@ -571,12 +571,13 @@ pub fn ls(st: &mut State, p: LsParams) -> Reply {
     let items = st.cb.ls(p.prefix.as_deref().unwrap_or("")).map_err(one)?;
     let mut out = items_json(&items);
     // Properties show their cached status with its evidence, e.g. "passed (exhaustive ≤4)".
+    // Listing never fails over it: if the results cannot be read, `check` is left out.
     if items
         .iter()
         .any(|i| matches!(i.kind, Kind::Spec | Kind::Law))
+        && let Ok(results) = alang_check::cached_all(&st.cb)
     {
-        let known: std::collections::HashMap<String, String> = alang_check::cached_all(&st.cb)
-            .map_err(one)?
+        let known: std::collections::HashMap<String, String> = results
             .into_iter()
             .map(|r| (r.property.clone(), r.status_text()))
             .collect();

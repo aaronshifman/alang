@@ -100,3 +100,48 @@ fn data_types_holding_refs_are_not_sendable() {
     assert!(!c.env.con_sendable("Fun"), "function fields count too");
     assert!(c.env.con_sendable("Option"));
 }
+
+#[test]
+fn require_sendable_fails_cleanly_and_flags_on_success() {
+    let mut tvs = Tvs::new();
+    let b = tvs.fresh(1);
+    let bad = Ty::app("Pair", vec![b.clone(), Ty::app("Ref", vec![Ty::int()])]);
+    let e = tvs.require_sendable(&Info, &bad, "spawn").unwrap_err();
+    assert!(matches!(e, UnifyError::NotSendable { ref culprit, .. } if culprit == "Ref"));
+    let Ty::Var(bv) = b.clone() else {
+        unreachable!()
+    };
+    assert!(!tvs.var_sendable(bv), "nothing flagged on failure");
+
+    tvs.require_sendable(&Info, &Ty::app("Pair", vec![b.clone(), Ty::int()]), "fork")
+        .unwrap();
+    assert!(tvs.var_sendable(bv));
+    let e = tvs
+        .unify(&Info, &b, &Ty::app("Ref", vec![Ty::int()]))
+        .unwrap_err();
+    assert!(
+        matches!(e, UnifyError::NotSendable { ref origin, .. } if origin == "fork"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn mutual_recursion_and_nested_arguments() {
+    let src = "(data A (A B))\n(data B (B A) (R (Ref Int)))\n(data (Wrap a) (Wrap a))\n\
+               (data Holder (Holder (Wrap (Ref Int))))";
+    let c = check_program(&Env::new(), &parse_program(src).unwrap()).unwrap();
+    assert!(!c.env.con_sendable("A"));
+    assert!(!c.env.con_sendable("B"));
+    assert!(!c.env.con_sendable("Holder"));
+}
+
+#[test]
+fn close_over_carries_the_flag() {
+    let mut tvs = Tvs::new();
+    let a = sendable_var(&mut tvs);
+    let Ty::Var(av) = a.clone() else {
+        unreachable!()
+    };
+    let s = tvs.close_over(&a, &[av]);
+    assert!(s.vars[0].sendable);
+}

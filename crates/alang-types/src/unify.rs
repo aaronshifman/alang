@@ -132,6 +132,8 @@ impl Tvs {
         if self.skolem_occurs(id, t) {
             return Err(UnifyError::SkolemOccurs(self.zonk(t)));
         }
+        // Unlike first-order below, sendable only checks and never forces: sound under R2, since
+        // the runtime checks every boundary whatever the static type.
         if let Some(origin) = self.skolems[id as usize].sendable.clone()
             && let Some(culprit) = self.sendable_violation(info, t)
         {

@@ -94,7 +94,26 @@ pub(crate) fn not_sendable(
     path: &AstPath,
 ) -> Diagnostic {
     let ts = type_text(&tvs.to_surface(t, &mut Namer::new()));
-    let why = if culprit == "Ref" || culprit == "Array" {
+    let why = if ts == culprit && culprit != "Ref" && culprit != "Array" {
+        return Diagnostic::new(
+            "type.not_sendable",
+            format!(
+                "{}`{culprit}` holds a Ref or Array, so it cannot cross a task boundary",
+                if origin.is_empty() {
+                    String::new()
+                } else {
+                    format!("`{origin}`: ")
+                }
+            ),
+        )
+        .at_path(path)
+        .actual(ts)
+        .hint(
+            "values passed to spawn, send, mutex, with-mutex, timeout or race (and what their \
+             thunks return) must not contain Ref or Array; pass immutable data, or keep shared \
+             state in a Mutex",
+        );
+    } else if culprit == "Ref" || culprit == "Array" {
         format!("contains `{culprit}`")
     } else {
         format!("contains `{culprit}`, a data type that holds a Ref or Array")

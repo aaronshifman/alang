@@ -140,6 +140,8 @@ impl ConInfo for Env {
     fn con_first_order(&self, name: &str) -> bool {
         self.data(name).is_none_or(|d| d.first_order)
     }
+    // Recomputed on demand rather than stored, so nothing new is encoded for stored images.
+    // Cheap, because only boundary variables are sendable.
     fn con_sendable(&self, name: &str) -> bool {
         self.data_sendable(name, &mut Vec::new())
     }

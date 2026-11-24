@@ -1,0 +1,160 @@
+use std::time::Duration;
+
+use alang_check::adequacy::{AdequacyConfig, adequacy};
+use alang_check::mutate::mutants;
+use alang_store::Codebase;
+use alang_syntax::{TopLevel, parse_program};
+
+const SORT: &str = "(data (List a) (Nil) (Cons a (List a)))
+(def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))
+(def sort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (insert x (sort r))))))
+(def sorted? (fn (xs) (match xs ((Nil) true) ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (<= x y) (sorted? r) false)))))))
+(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))";
+
+const SORTED: &str = "(prop sorted (fn (xs) (sorted? (sort xs))))";
+const KEEPS: &str = "(prop keeps (fn (xs) (eq (length (sort xs)) (length xs))))";
+
+fn cb(extra: &str) -> Codebase {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!("{SORT}\n{extra}")).unwrap();
+    c
+}
+
+/// How many mutants `name`'s stored definition has.
+fn mutant_count(c: &Codebase, name: &str) -> u32 {
+    let src = c.view(name).unwrap().source;
+    let forms = parse_program(&src);
+    let Ok([TopLevel::Def(d)]) = forms.as_deref() else {
+        panic!("not one definition: {src}");
+    };
+    mutants(&c.env().unwrap(), d).len() as u32
+}
+
+#[test]
+fn a_weak_spec_lets_a_mutant_survive() {
+    let mut c = cb(&format!(
+        "(spec sort : (-> (List Int) (List Int)) {SORTED})"
+    ));
+    let before = c.view("sort").unwrap();
+    let a = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    assert_eq!(a.subject, "sort");
+    assert_eq!(a.unrun, 0);
+    assert_eq!(a.capped, 0);
+    assert_eq!(a.run, 2, "{a:#?}");
+    assert_eq!(a.killed, 1, "{a:#?}");
+    assert_eq!(a.survived.len(), 1);
+    let s = &a.survived[0];
+    assert_eq!(s.operator, "arm.body");
+    assert_eq!(s.path, "sort/body/fn-body");
+    assert!(
+        s.mutant_source.contains("((Cons x r) (Nil))"),
+        "{}",
+        s.mutant_source
+    );
+    assert!(s.diff.starts_with("- (match xs"), "{}", s.diff);
+    // The image is untouched.
+    assert_eq!(c.view("sort").unwrap(), before);
+}
+
+#[test]
+fn a_strong_spec_kills_every_mutant() {
+    let mut c = cb(&format!(
+        "(spec sort : (-> (List Int) (List Int)) {SORTED} {KEEPS})"
+    ));
+    let a = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    assert_eq!((a.killed, a.run), (2, 2), "{a:#?}");
+    assert!(a.survived.is_empty());
+}
+
+#[test]
+fn laws_need_a_target_they_depend_on() {
+    let mut c = cb("(law sort-sorted (fn (xs) (sorted? (sort xs))))");
+    let cfg = AdequacyConfig::default();
+    assert_eq!(
+        adequacy(&mut c, "sort-sorted", None, &cfg)
+            .unwrap_err()
+            .code,
+        "check.no_target"
+    );
+    assert_eq!(
+        adequacy(&mut c, "sort-sorted", Some("length"), &cfg)
+            .unwrap_err()
+            .code,
+        "check.no_target"
+    );
+    let a = adequacy(&mut c, "sort-sorted", Some("sort"), &cfg).unwrap();
+    assert_eq!((a.killed, a.run, a.survived.len()), (1, 2, 1), "{a:#?}");
+}
+
+#[test]
+fn a_spec_without_an_implementation_has_no_subject() {
+    let mut c = cb("(spec later : (-> Int Int) (prop p (fn (x) (eq (later x) x))))");
+    assert_eq!(
+        adequacy(&mut c, "later", None, &AdequacyConfig::default())
+            .unwrap_err()
+            .code,
+        "check.no_target"
+    );
+}
+
+#[test]
+fn results_are_cached() {
+    let mut c = cb(&format!(
+        "(spec sort : (-> (List Int) (List Int)) {SORTED})"
+    ));
+    let first = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    // With no time, a fresh run leaves every mutant unrun: only the cache can produce this.
+    let cfg = AdequacyConfig {
+        time: Duration::ZERO,
+        ..AdequacyConfig::default()
+    };
+    assert_eq!(adequacy(&mut c, "sort", None, &cfg).unwrap(), first);
+}
+
+#[test]
+fn a_different_mutant_cap_misses_the_cache() {
+    let mut c = cb(&format!(
+        "(spec sort : (-> (List Int) (List Int)) {SORTED})"
+    ));
+    adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    let cfg = AdequacyConfig {
+        max_mutants: 0,
+        ..AdequacyConfig::default()
+    };
+    let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
+    assert_eq!((a.run, a.killed, a.unrun), (0, 0, 0), "{a:#?}");
+    assert_eq!(a.capped, mutant_count(&c, "sort"));
+}
+
+#[test]
+fn the_cap_reports_what_it_left_out() {
+    let mut c = cb(&format!(
+        "(spec sort : (-> (List Int) (List Int)) {SORTED} {KEEPS})"
+    ));
+    let n = mutant_count(&c, "sort");
+    assert!(n > 1, "{n}");
+    let cfg = AdequacyConfig {
+        max_mutants: 1,
+        ..AdequacyConfig::default()
+    };
+    let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
+    assert_eq!(a.capped, n - 1, "{a:#?}");
+    assert!(a.run + a.unrun <= 1, "{a:#?}");
+}
+
+#[test]
+fn out_of_time_mutants_are_unrun_and_not_cached() {
+    let mut c = cb(&format!(
+        "(spec sort : (-> (List Int) (List Int)) {SORTED})"
+    ));
+    let cfg = AdequacyConfig {
+        time: Duration::ZERO,
+        ..AdequacyConfig::default()
+    };
+    let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
+    assert_eq!((a.run, a.killed, a.capped), (0, 0, 0), "{a:#?}");
+    assert_eq!(a.unrun, mutant_count(&c, "sort"));
+    // An incomplete result is never reused.
+    let full = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    assert_eq!((full.run, full.unrun), (2, 0), "{full:#?}");
+}

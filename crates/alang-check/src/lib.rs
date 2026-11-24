@@ -2,6 +2,7 @@
 //! Checking specs and laws: generating inputs from types, running properties in the
 //! interpreter, shrinking failures, and caching results in the codebase.
 
+pub mod adequacy;
 pub mod generate;
 mod harness;
 pub mod mutate;

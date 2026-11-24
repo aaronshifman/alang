@@ -23,6 +23,7 @@ dependencies = [
  "alang-store",
  "alang-syntax",
  "alang-types",
+ "serde",
  "serde_json",
 ]
 

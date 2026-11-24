@@ -19,6 +19,10 @@ use std::collections::HashSet;
 use alang_syntax::{AstPath, DefDecl, Expr, INT_MAX, INT_MIN, Lit, Pattern};
 use alang_types::{Env, TypeInfo};
 
+/// The version of the operator set below. Cached adequacy results are keyed by it, so bump it
+/// whenever an operator is added, removed or changes which mutants it makes (or their order).
+pub const OPERATORS_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mutant {
     pub operator: &'static str,

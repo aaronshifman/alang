@@ -9,4 +9,5 @@ alang-lower = { path = "../alang-lower" }
 alang-store = { path = "../alang-store" }
 alang-syntax = { path = "../alang-syntax" }
 alang-types = { path = "../alang-types" }
+serde = { workspace = true }
 serde_json = { workspace = true }

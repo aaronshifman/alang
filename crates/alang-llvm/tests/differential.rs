@@ -263,18 +263,28 @@ fn read_file_matches_the_interpreter() {
     std::fs::write(d.join("ok.txt"), "héllo\n").unwrap();
     std::fs::write(d.join("bad.txt"), [0xff]).unwrap();
     let p = |f: &str| d.join(f).to_str().unwrap().to_string();
-    let src = format!(
-        "(def main (fn () (let ((a (println (show (read-file {:?})))) (b (println (show (read-file {:?})))) \
-         (c (println (show (read-file {:?})))) (e (println (show (read-file {:?}))))) unit)))",
-        p("ok.txt"),
-        p("missing.txt"),
-        p("bad.txt"),
-        d.to_str().unwrap()
-    );
+    let nul = "(string-append \"a\" (char->string (int->char 0)))";
+    let cases = [
+        format!("{:?}", p("ok.txt")),
+        format!("{:?}", p("missing.txt")),
+        format!("{:?}", p("bad.txt")),
+        format!("{:?}", d.to_str().unwrap()),
+        format!("{:?}", format!("{}/x", p("ok.txt"))),
+        nul.to_string(),
+    ];
+    let binds: String = cases
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("(b{i} (println (show (read-file {c}))))"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let src = format!("(def main (fn () (let ({binds}) unit)))");
     let out = same_output(&src);
-    assert!(
-        out.starts_with("(Ok \"héllo\\n\")\n(Err (NotFound))\n"),
-        "{out}"
+    let enotdir = std::io::Error::from_raw_os_error(20).to_string();
+    let want = format!(
+        "(Ok \"héllo\\n\")\n(Err (NotFound))\n(Err (Other \"invalid utf-8\"))\n(Err (IsDirectory))\n\
+         (Err (Other {enotdir:?}))\n(Err (Other \"file name contained an unexpected NUL byte\"))\n"
     );
+    assert_eq!(out, want);
     let _ = std::fs::remove_dir_all(&d);
 }

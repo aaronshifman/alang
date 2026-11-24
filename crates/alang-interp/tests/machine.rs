@@ -349,5 +349,35 @@ fn read_file_returns_a_result() {
     assert_eq!(rf("/nonexistent/alang"), "(Err (NotFound))");
     assert_eq!(rf(bad.to_str().unwrap()), "(Err (Other \"invalid utf-8\"))");
     assert_eq!(rf(dir.to_str().unwrap()), "(Err (IsDirectory))");
+    let through = format!("{}/x", ok.to_str().unwrap());
+    let enotdir = std::io::Error::from_raw_os_error(20).to_string();
+    assert_eq!(rf(&through), format!("(Err (Other {enotdir:?}))"));
+    assert_eq!(
+        val(
+            "",
+            "(read-file (string-append \"a\" (char->string (int->char 0))))"
+        ),
+        "(Err (Other \"file name contained an unexpected NUL byte\"))"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_file_permission_denied() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("alang-rfp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("secret.txt");
+    std::fs::write(&f, "x").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&f).is_ok() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return; // running as root
+    }
+    assert_eq!(
+        val("", &format!("(read-file {:?})", f.to_str().unwrap())),
+        "(Err (PermissionDenied))"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

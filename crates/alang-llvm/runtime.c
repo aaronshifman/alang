@@ -566,7 +566,9 @@ static int has_nul(Str *s) { return (int64_t)strlen(s->b) != s->len; }
 static W io_other(int32_t fid, const char *m) {
     return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_OTHER, mk_str(fid, m, (int64_t)strlen(m))));
 }
-/* (Err e) for an errno, mapped as alang-interp/src/os.rs maps io::Error. */
+/* (Err e) for an errno, mapped as alang-interp/src/os.rs maps io::Error. EPERM and EACCES both
+   map to PermissionDenied, as Rust's ErrorKind does; the default arm's text matches Rust's
+   io::Error Display. strerror is not thread-safe: it must become strerror_r when C2 adds threads. */
 static W io_err(int32_t fid, int e) {
     int p;
     switch (e) {

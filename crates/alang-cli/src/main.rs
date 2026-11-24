@@ -4,6 +4,11 @@
 //! alang serve  --codebase <file>
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> '<expr>'
+//! alang notes  --codebase <file> <name>
+//! alang note   add  --codebase <file> <name> <text-file|->
+//! alang note   edit --codebase <file> <name> <id> <text-file|->
+//! alang note   rm   --codebase <file> <name> <id>
+//! alang find   --codebase <file> [--docs] <pattern>
 //! alang build  --codebase <file> --main <name> -o <out>
 //! alang export --codebase <file> <dir>
 //! alang import --codebase <file> <dir>
@@ -32,6 +37,11 @@ const USAGE: &str = "usage:
   alang serve  --codebase <file>
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> '<expr>'
+  alang notes  --codebase <file> <name>
+  alang note   add  --codebase <file> <name> <text-file|->
+  alang note   edit --codebase <file> <name> <id> <text-file|->
+  alang note   rm   --codebase <file> <name> <id>
+  alang find   --codebase <file> [--docs] <pattern>
   alang build  --codebase <file> --main <name> -o <out>
   alang export --codebase <file> <dir>
   alang import --codebase <file> <dir>
@@ -56,6 +66,8 @@ struct Args {
     codebase: Option<PathBuf>,
     main: Option<String>,
     out: Option<PathBuf>,
+    /// `--docs` was given (`find` searches note text).
+    docs: bool,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -86,6 +98,7 @@ fn parse(rest: &[String]) -> Result<Args, String> {
                 a.codebase = Some(s["--codebase=".len()..].into())
             }
             "--main" if flags => a.main = Some(value(arg)?),
+            "--docs" if flags => a.docs = true,
             "-o" if flags => a.out = Some(value(arg)?.into()),
             s if flags && s.starts_with("--") => return Err(format!("unknown flag `{s}`")),
             _ => a.positional.push(arg.clone()),
@@ -207,6 +220,113 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The text of `file`, or of stdin when it is `-`.
+fn read_text(file: &str) -> Result<String, ExitCode> {
+    let r = if file == "-" {
+        std::io::read_to_string(std::io::stdin())
+    } else {
+        std::fs::read_to_string(file)
+    };
+    r.map_err(|e| {
+        fail(&[Diagnostic::new(
+            "cli.read",
+            format!("cannot read `{file}`: {e}"),
+        )])
+    })
+}
+
+fn parse_id(s: &str) -> Result<u32, ExitCode> {
+    s.parse()
+        .map_err(|_| usage(&format!("`{s}` is not a note id")))
+}
+
+fn notes(codebase: PathBuf, name: String) -> Result<ExitCode, ExitCode> {
+    let w = open_existing(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let ns = st.cb.notes(&name).map_err(|d| vec![d])?;
+        Ok(json!(tree::render_notes(&ns)))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    print!("{}", v.as_str().unwrap_or_default());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `note add|edit|rm`: `args` are the positionals after the subcommand.
+fn note(codebase: PathBuf, sub: &str, args: &[String]) -> Result<ExitCode, ExitCode> {
+    let want = match sub {
+        "add" | "rm" => 2,
+        "edit" => 3,
+        other => return Err(usage(&format!("unknown `note` subcommand `{other}`"))),
+    };
+    if args.len() != want {
+        return Err(usage(&format!(
+            "`note {sub}` takes {want} argument(s), got {}",
+            args.len()
+        )));
+    }
+    let name = args[0].clone();
+    let (id, text) = match sub {
+        "add" => (0, Some(read_text(&args[1])?)),
+        "edit" => (parse_id(&args[1])?, Some(read_text(&args[2])?)),
+        _ => (parse_id(&args[1])?, None),
+    };
+    let sub = sub.to_string();
+    let w = open_existing(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let one = |d| vec![d];
+        match (sub.as_str(), text) {
+            ("add", Some(t)) => Ok(json!(format!(
+                "#{}",
+                st.cb.note_add(&name, &t).map_err(one)?
+            ))),
+            ("edit", Some(t)) => st
+                .cb
+                .note_edit(&name, id, &t)
+                .map(|()| json!(null))
+                .map_err(one),
+            _ => st
+                .cb
+                .note_delete(&name, id)
+                .map(|()| json!(null))
+                .map_err(one),
+        }
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    if let Some(s) = v.as_str() {
+        println!("{s}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn find(codebase: PathBuf, pattern: String, docs: bool) -> Result<ExitCode, ExitCode> {
+    let w = open_existing(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let items = if docs {
+            st.cb.find_notes(&pattern).map_err(|d| vec![d])?
+        } else {
+            st.cb.find(&pattern)?
+        };
+        let lines: Vec<String> = items
+            .iter()
+            .map(|i| {
+                if i.matched_notes.is_empty() {
+                    item_line(i)
+                } else {
+                    let ids: Vec<String> =
+                        i.matched_notes.iter().map(|n| format!("#{n}")).collect();
+                    format!("{}  notes: {}", item_line(i), ids.join(" "))
+                }
+            })
+            .collect();
+        Ok(json!(lines))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    for line in v.as_array().into_iter().flatten() {
+        println!("{}", line.as_str().unwrap_or_default());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     if !codebase.is_file() {
         return Err(fail(&[Diagnostic::new(
@@ -301,6 +421,9 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
+    if a.docs && cmd.as_str() != "find" {
+        return Err(usage("only `find` takes `--docs`"));
+    }
     let Some(codebase) = a.codebase.clone() else {
         return Err(usage("missing `--codebase <file>`"));
     };
@@ -356,6 +479,23 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
             import(codebase, PathBuf::from(&a.positional[0]))
+        }
+        "notes" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            notes(codebase, a.positional[0].clone())
+        }
+        "note" => {
+            only_codebase(&a)?;
+            let Some((sub, args)) = a.positional.split_first() else {
+                return Err(usage("`note` needs `add`, `edit` or `rm`"));
+            };
+            note(codebase, sub, args)
+        }
+        "find" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            find(codebase, a.positional[0].clone(), a.docs)
         }
         other => Err(usage(&format!("unknown command `{other}`"))),
     }

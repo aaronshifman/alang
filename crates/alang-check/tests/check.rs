@@ -315,3 +315,29 @@ fn verdicts_that_need_no_run_ignore_the_deadline() {
         Status::Unimplemented
     );
 }
+
+const ID_PROP: &str = "(prop same (fn (n) (eq (f n) n)))";
+
+#[test]
+fn generalising_a_spec_type_is_not_a_cached_mismatch() {
+    let mut c = cb(&format!(
+        "(def f : (-> Int Int) (fn (n) n))\n(spec f : (forall (a) (-> a a)) {ID_PROP})"
+    ));
+    assert_eq!(run(&mut c, Scope::Stale)[0].status, Status::TypeMismatch);
+    c.update("f", &format!("(spec f : (-> Int Int) {ID_PROP})"))
+        .unwrap();
+    assert_eq!(run(&mut c, Scope::All)[0].status, Status::Passed);
+    assert_eq!(cached(&c, "f").unwrap()[0].status, Status::Passed);
+}
+
+#[test]
+fn generalising_a_spec_type_is_not_a_cached_pass() {
+    let mut c = cb(&format!(
+        "(def f : (-> Int Int) (fn (n) n))\n(spec f : (-> Int Int) {ID_PROP})"
+    ));
+    assert_eq!(run(&mut c, Scope::Stale)[0].status, Status::Passed);
+    c.update("f", &format!("(spec f : (forall (a) (-> a a)) {ID_PROP})"))
+        .unwrap();
+    assert_eq!(run(&mut c, Scope::All)[0].status, Status::TypeMismatch);
+    assert_eq!(cached(&c, "f").unwrap()[0].status, Status::TypeMismatch);
+}

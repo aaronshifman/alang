@@ -106,7 +106,8 @@ pub struct CheckResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    /// Properties without a cached result (what `define`/`update` run); cached ones are omitted.
+    /// Properties without a cached result; cached ones are omitted. (`Unimplemented` and
+    /// `TypeMismatch` are never cached, so they are always reported.)
     Stale,
     /// Every property: cached results as they are, the rest run.
     All,
@@ -184,11 +185,38 @@ fn random_seed() -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
-fn implementation_member(imp: &Implementation) -> Option<MemberRef> {
+/// What `p` is run against, or the verdict that needs no run: `Unimplemented` or
+/// `TypeMismatch`. Those depend on the spec's declared type, which a property's hash does not
+/// (its type variables are tested at `Int`), so they are never cached.
+fn runnable(p: &PropInfo, imp: &Implementation) -> Result<Option<MemberRef>, CheckResult> {
     match imp {
-        Implementation::Term(m) | Implementation::Mismatch { member: m, .. } => Some(*m),
-        Implementation::Law | Implementation::Missing => None,
+        Implementation::Law => Ok(None),
+        Implementation::Term(m) => Ok(Some(*m)),
+        Implementation::Missing => Err(result(p, Status::Unimplemented, None, 0, 0)),
+        Implementation::Mismatch {
+            expected, actual, ..
+        } => Err(result(
+            p,
+            Status::TypeMismatch,
+            Some(format!(
+                "spec.type_mismatch: the spec wants {expected}, but the definition has type {actual}"
+            )),
+            0,
+            0,
+        )),
     }
+}
+
+/// The cached result of running `p` against `implementation`. A record of a verdict that
+/// needs no run (written by an older version) is ignored: it may be stale.
+fn cached_run(
+    cb: &Codebase,
+    p: &PropInfo,
+    implementation: Option<MemberRef>,
+) -> Result<Option<CheckRecord>, Diagnostic> {
+    Ok(cb
+        .check_record(p.member, implementation)?
+        .filter(|r| r.status != "unimplemented" && r.status != "type_mismatch"))
 }
 
 /// Whether `p`'s owner (a spec's target, or the law) or `p` itself has a stored todo entry, so
@@ -250,9 +278,14 @@ pub fn check(
             out.push(result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0));
             continue;
         }
-        let imp = cb.implementation(p)?;
-        let implementation = implementation_member(&imp);
-        let cached = cb.check_record(p.member, implementation)?;
+        let implementation = match runnable(p, &cb.implementation(p)?) {
+            Ok(m) => m,
+            Err(r) => {
+                out.push(r);
+                continue;
+            }
+        };
+        let cached = cached_run(cb, p, implementation)?;
         let needed = cfg.seed != Seed::Derived
             || cached
                 .as_ref()
@@ -265,26 +298,10 @@ pub fn check(
             }
             continue;
         }
-        let r = match &imp {
-            Implementation::Missing => result(p, Status::Unimplemented, None, 0, 0),
-            Implementation::Mismatch {
-                expected, actual, ..
-            } => result(
-                p,
-                Status::TypeMismatch,
-                Some(format!(
-                    "spec.type_mismatch: the spec wants {expected}, but the definition has type {actual}"
-                )),
-                0,
-                0,
-            ),
-            Implementation::Law | Implementation::Term(_) => {
-                if Instant::now() >= deadline {
-                    result(p, Status::Unchecked, None, 0, 0)
-                } else {
-                    run_prop(cb, &cx, p, implementation, cfg, deadline)?
-                }
-            }
+        let r = if Instant::now() >= deadline {
+            result(p, Status::Unchecked, None, 0, 0)
+        } else {
+            run_prop(cb, &cx, p, implementation, cfg, deadline)?
         };
         if recordable(&r) {
             cb.record_check(&to_record(p, implementation, &r))?;
@@ -303,8 +320,14 @@ pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic>
             out.push(result(&p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0));
             continue;
         }
-        let implementation = implementation_member(&cb.implementation(&p)?);
-        out.push(match cb.check_record(p.member, implementation)? {
+        let implementation = match runnable(&p, &cb.implementation(&p)?) {
+            Ok(m) => m,
+            Err(r) => {
+                out.push(r);
+                continue;
+            }
+        };
+        out.push(match cached_run(cb, &p, implementation)? {
             Some(r) => from_record(&p, &r),
             None => result(&p, Status::Unchecked, None, 0, 0),
         });

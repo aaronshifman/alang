@@ -395,6 +395,55 @@ fn check_reports_and_sets_the_status() {
     ]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("(20 trials, seed 3)"), "{}", stdout(&o));
+    let o = alang(&[
+        "check",
+        "--codebase",
+        db,
+        "append-nil",
+        "--trials",
+        "1",
+        "--seed",
+        "99",
+    ]);
+    assert!(stdout(&o).contains("(1 trial, seed"), "{}", stdout(&o));
+    let o = alang(&["check", "--codebase", db, "no-such-name"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stderr(&o).contains("store.not_found"), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_usage_errors_are_status_2() {
+    let dir = temp_dir("check-usage");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, SPEC_PROGRAM).unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    assert!(
+        alang(&["define", "--codebase", db, src.to_str().unwrap()])
+            .status
+            .success()
+    );
+    for args in [
+        vec!["check", "--codebase", db, "--seed", "-1"],
+        vec!["check", "--codebase", db, "--trials", "0"],
+        vec![
+            "build",
+            "--codebase",
+            db,
+            "--main",
+            "m",
+            "-o",
+            "out",
+            "--seed",
+            "3",
+        ],
+        vec!["eval", "--codebase", db, "1", "--trials", "3"],
+    ] {
+        let o = alang(&args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -403,30 +452,27 @@ fn specs_and_laws_survive_export_and_import() {
     let src = dir.join("prog.alang");
     std::fs::write(&src, SPEC_PROGRAM).unwrap();
     let db = dir.join("c.db");
-    alang(&[
-        "define",
-        "--codebase",
-        db.to_str().unwrap(),
-        src.to_str().unwrap(),
-    ]);
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
     let tree = dir.join("tree");
-    let o = alang(&[
-        "export",
-        "--codebase",
-        db.to_str().unwrap(),
-        tree.to_str().unwrap(),
-    ]);
+    let tree = tree.to_str().unwrap();
+    let o = alang(&["export", "--codebase", db, tree]);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert!(tree.join("specs/rev.al").is_file());
-    assert!(tree.join("laws/append-nil.al").is_file());
+    // A second export over the first must also work.
+    let o = alang(&["export", "--codebase", db, tree]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(dir.join("tree/specs/rev.al").is_file());
+    assert!(dir.join("tree/laws/append-nil.al").is_file());
     let db2 = dir.join("c2.db");
-    let o = alang(&[
-        "import",
-        "--codebase",
-        db2.to_str().unwrap(),
-        tree.to_str().unwrap(),
-    ]);
+    let db2 = db2.to_str().unwrap();
+    let o = alang(&["import", "--codebase", db2, tree]);
     assert!(o.status.success(), "{}", stderr(&o));
-    let o = alang(&["check", "--codebase", db2.to_str().unwrap(), "rev"]);
+    let o = alang(&["check", "--codebase", db2, "rev"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     assert!(stdout(&o).contains("rev/matches: failed"), "{}", stdout(&o));
+    let o = alang(&["check", "--codebase", db2, "append-nil"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("append-nil: passed"), "{}", stdout(&o));
+    let _ = std::fs::remove_dir_all(&dir);
 }

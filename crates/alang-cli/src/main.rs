@@ -40,7 +40,7 @@ const USAGE: &str = "usage:
   alang --help
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
-`eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 if any fails.
+`eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless every property passed.
 
 `export` writes one canonical source file per name under <dir> (for git); it refuses while
 `todo` has entries. `import` builds a new codebase file from such a directory.";
@@ -92,6 +92,9 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "-o" if flags => a.out = Some(value(arg)?.into()),
             "--trials" if flags => {
                 let v = value(arg)?;
+                if v == "0" {
+                    return Err("`--trials` needs a number of at least 1".to_string());
+                }
                 a.trials = Some(
                     v.parse()
                         .map_err(|_| format!("`--trials` needs a number, not `{v}`"))?,
@@ -231,7 +234,8 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
 fn check_line(r: &alang_check::CheckResult) -> String {
     let mut s = format!("{}: {}", r.property, r.status.as_str());
     if r.status == alang_check::Status::Passed {
-        s.push_str(&format!(" ({} trials, seed {})", r.trials, r.seed));
+        let t = if r.trials == 1 { "trial" } else { "trials" };
+        s.push_str(&format!(" ({} {t}, seed {})", r.trials, r.seed));
     }
     if let Some(ce) = &r.counterexample {
         s.push_str(&format!(" with {}", ce.join(" ")));
@@ -268,12 +272,7 @@ fn check(
     let w = open_existing(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
         let rs = alang_check::check(&mut st.cb, &scope, &cfg).map_err(|d| vec![d])?;
-        let failed = rs.iter().any(|r| {
-            matches!(
-                r.status,
-                Status::Failed | Status::BudgetExceeded | Status::TypeMismatch
-            )
-        });
+        let failed = rs.iter().any(|r| r.status != Status::Passed);
         Ok(json!({ "lines": rs.iter().map(check_line).collect::<Vec<_>>(), "failed": failed }))
     });
     let v = r.map_err(|ds| fail(&ds))?;
@@ -419,6 +418,9 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         }
         "build" => {
             no_extra(&a, 0)?;
+            if a.trials.is_some() || a.seed.is_some() {
+                return Err(usage("`build` takes no `--trials` or `--seed`"));
+            }
             let Some(main) = a.main else {
                 return Err(usage("`build` needs `--main <name>`"));
             };

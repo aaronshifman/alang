@@ -59,7 +59,7 @@ fn decode_component(s: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| format!("`{s}` does not decode to UTF-8"))
 }
 
-/// The path components (relative to `types/` or `terms/`) for `name`.
+/// The path components (relative to its kind directory: `types/`, `terms/`, `specs/` or `laws/`) for `name`.
 pub fn name_to_rel(name: &str) -> Vec<String> {
     let mut parts: Vec<String> = if name.split('.').all(|s| !s.is_empty()) {
         name.split('.').map(encode_component).collect()
@@ -140,10 +140,11 @@ fn check_target(dir: &Path) -> Result<(), Diagnostic> {
     if !names.iter().any(|n| n == MARKER) {
         return Err(not_export(&format!("is not empty and has no `{MARKER}`")));
     }
-    if let Some(n) = names
-        .iter()
-        .find(|n| ![MARKER, "types", "terms", ".DS_Store"].contains(&n.as_str()))
-    {
+    if let Some(n) = names.iter().find(|n| {
+        n.as_str() != MARKER
+            && n.as_str() != ".DS_Store"
+            && !Kind::ALL.iter().any(|k| kind_dir(*k) == n.as_str())
+    }) {
         return Err(not_export(&format!("also holds `{n}`")));
     }
     Ok(())

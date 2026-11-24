@@ -8,7 +8,9 @@ mod expand;
 mod heap;
 mod machine;
 pub mod os;
+mod sched;
 pub mod structural;
+mod tasks;
 mod value;
 
 pub use budget::{Budget, Config, Fault};

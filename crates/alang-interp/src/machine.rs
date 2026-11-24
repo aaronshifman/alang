@@ -1,6 +1,7 @@
 //! The machine: an explicit frame stack over Low IR. An alang call is a frame push, not a Rust
 //! call; `tail-call` replaces the current frame.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::rc::Rc;
 
@@ -8,6 +9,7 @@ use alang_lower::{
     BlockId, CodeOp, CodeRef, Const, FunId, GlobalId, Op, PreludeCtor, Prim, Program, Stmt, Term,
     Var,
 };
+use alang_store::Hash;
 use alang_syntax::{INT_MAX, INT_MIN, Lit};
 
 use crate::budget::{Budget, Config, Fault};
@@ -15,6 +17,7 @@ use crate::code::{Code, CodeTerm};
 use crate::heap::{Heap, Obj};
 use crate::os::{self, IoErr};
 use crate::structural;
+use crate::tasks::{Clock, Key, Rng, Task, TaskId, Wait};
 use crate::value::{Decoded, Word};
 
 /// Where a program's console IO goes. Files, environment and time are the same everywhere
@@ -30,7 +33,7 @@ pub trait Io {
 
 /// IO for `eval`: output is captured (up to a limit), there are no arguments, and `read-line`
 /// reads from `stdin`. Files are read and written on disk, environment variables and the working
-/// directory are the process's, and `sleep` really sleeps (bounded by the timeout).
+/// directory are the process's, and `sleep` waits on the run's clock (virtual by default).
 #[derive(Debug)]
 pub struct CapturedIo {
     /// The output kept so far: at most `limit` bytes.
@@ -242,21 +245,26 @@ pub fn run_applied(
         max_depth: config.max_depth,
         io,
         next_id: 1,
-        start: std::time::Instant::now(),
+        tasks: Vec::new(),
+        cur: 0,
+        runnable: Vec::new(),
+        timers: BTreeSet::new(),
+        rng: Rng::new(config.seed),
+        clock: Clock::new(config.real_clock),
     };
     let r = m.run(args);
     (r, m.heap)
 }
 
 #[derive(Clone, Copy)]
-enum GState {
+pub(crate) enum GState {
     Uninit,
     Running,
     Done(Word),
 }
 
 #[derive(Clone, Copy)]
-enum Ret {
+pub(crate) enum Ret {
     /// The entry: its value is the outcome.
     Root,
     /// Into this variable of the caller.
@@ -265,34 +273,56 @@ enum Ret {
     Global(GlobalId, Var),
 }
 
-struct Frame {
-    fun: FunId,
-    block: BlockId,
-    pc: usize,
-    locals: Vec<Word>,
-    ret: Ret,
+pub(crate) struct Frame {
+    pub(crate) fun: FunId,
+    pub(crate) block: BlockId,
+    pub(crate) pc: usize,
+    pub(crate) locals: Vec<Word>,
+    pub(crate) ret: Ret,
+}
+
+/// What one step asks of the run loop.
+pub(crate) enum Step {
+    /// Keep running the current task.
+    Go,
+    /// A yield point: the scheduler chooses who runs next.
+    Yield,
+    /// Park the current task.
+    Park(Wait),
+    /// The entry returned this value.
+    Finished(Word),
+    Exit(i64),
 }
 
 enum PrimResult {
     Value(Word),
+    /// The value of a yield-point primitive.
+    Yield(Word),
+    Park(Wait),
     Exit(i64),
 }
 
-struct Machine<'p, 'io, 'b> {
-    prog: &'p Program,
-    heap: Heap,
-    globals: Vec<GState>,
-    frames: Vec<Frame>,
-    budget: &'b mut Budget,
-    max_alloc: usize,
+pub(crate) struct Machine<'p, 'io, 'b> {
+    pub(crate) prog: &'p Program,
+    pub(crate) heap: Heap,
+    pub(crate) globals: Vec<GState>,
+    pub(crate) frames: Vec<Frame>,
+    pub(crate) budget: &'b mut Budget,
+    pub(crate) max_alloc: usize,
     /// The most words the heap may hold (approximately; see `Heap::words`).
-    max_heap_words: usize,
-    max_depth: usize,
-    io: &'io mut dyn Io,
+    pub(crate) max_heap_words: usize,
+    pub(crate) max_depth: usize,
+    pub(crate) io: &'io mut dyn Io,
     /// The next binder id `CodeOp::Fresh` hands out.
-    next_id: i64,
-    /// When the run started; `now-ms` counts from here.
-    start: std::time::Instant,
+    pub(crate) next_id: i64,
+    pub(crate) tasks: Vec<Task>,
+    /// The running task. Its frames are `frames`; `tasks[cur].frames` is empty meanwhile.
+    pub(crate) cur: TaskId,
+    pub(crate) runnable: Vec<TaskId>,
+    /// `(deadline, task)`, earliest first; entries that don't match the task's `timer` are stale.
+    pub(crate) timers: BTreeSet<(u64, TaskId)>,
+    pub(crate) rng: Rng,
+    pub(crate) clock: Clock,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -323,16 +353,15 @@ impl<'p> Machine<'p, '_, '_> {
         &mut self,
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
     ) -> Result<Outcome, Fault> {
-        self.run_unlocated(args).map_err(|mut f| {
-            self.locate(&mut f);
-            f
-        })
+        self.run_unlocated(args).map_err(|f| self.located(f))
     }
 
     fn run_unlocated(
         &mut self,
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
     ) -> Result<Outcome, Fault> {
+        // The entry task; applied arguments run in it too.
+        self.tasks.push(Task::new("expr".into()));
         self.push(self.prog.entry, &[], Ret::Root)?;
         let mut v = match self.drive()? {
             Outcome::Value(w) => w,
@@ -351,11 +380,22 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(Outcome::Value(v))
     }
 
-    /// Steps until the root frame returns, or the program exits.
+    /// Steps, switching tasks at yield points, until the root frame returns or the program
+    /// exits.
     fn drive(&mut self) -> Result<Outcome, Fault> {
         loop {
-            if let Some(o) = self.step()? {
-                return Ok(o);
+            match self.step()? {
+                Step::Go => {}
+                Step::Yield => {
+                    self.ready(self.cur);
+                    self.schedule()?;
+                }
+                Step::Park(w) => {
+                    self.park(w);
+                    self.schedule()?;
+                }
+                Step::Exit(n) => return Ok(Outcome::Exited(n)),
+                Step::Finished(w) => return Ok(Outcome::Value(w)),
             }
             if self.heap.words() > self.max_heap_words {
                 return Err(heap_full(self.heap.words(), self.max_heap_words));
@@ -372,23 +412,35 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
-    /// Blames the innermost frame whose function belongs to a definition, or `expr`.
-    fn locate(&self, f: &mut Fault) {
+    /// The definition to blame for a fault in a task with these frames: the innermost frame
+    /// whose function belongs to a definition, or `expr`. Returns (origin, function, def).
+    pub(crate) fn blame(&self, frames: &[Frame]) -> (Option<(Hash, u32)>, String, String) {
         let funs = &self.prog.funs;
-        f.def = "expr".into();
-        if let Some(fr) = self
-            .frames
+        if let Some(fr) = frames
             .iter()
             .rev()
             .find(|fr| funs[fr.fun as usize].origin.is_some())
         {
             let fun = &funs[fr.fun as usize];
-            f.origin = fun.origin;
-            f.fun = fun.name.clone();
-            f.def = fun.def.clone();
-        } else if let Some(fr) = self.frames.last() {
-            f.fun = funs[fr.fun as usize].name.clone();
+            return (fun.origin, fun.name.clone(), fun.def.clone());
         }
+        let fun = frames
+            .last()
+            .map(|fr| funs[fr.fun as usize].name.clone())
+            .unwrap_or_default();
+        (None, fun, "expr".into())
+    }
+
+    /// `f`, blamed on the current task's frames unless it already names a definition (a fault
+    /// re-raised from another task keeps its own).
+    pub(crate) fn located(&self, mut f: Fault) -> Fault {
+        if f.def.is_empty() {
+            let (origin, fun, def) = self.blame(&self.frames);
+            f.origin = origin;
+            f.fun = fun;
+            f.def = def;
+        }
+        f
     }
 
     fn push(&mut self, fun: FunId, args: &[Word], ret: Ret) -> Result<(), Fault> {
@@ -413,7 +465,7 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
-    fn frame(&mut self) -> &mut Frame {
+    pub(crate) fn frame(&mut self) -> &mut Frame {
         self.frames.last_mut().expect("a frame is running")
     }
 
@@ -429,7 +481,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.frame().locals[v as usize] = w;
     }
 
-    fn step(&mut self) -> Result<Option<Outcome>, Fault> {
+    fn step(&mut self) -> Result<Step, Fault> {
         self.budget.charge()?;
         let prog: &'p Program = self.prog;
         let (fun, block, pc) = {
@@ -444,19 +496,19 @@ impl<'p> Machine<'p, '_, '_> {
                 Stmt::Inc(v) => {
                     let w = self.get(*v);
                     self.heap.inc(w)?;
-                    Ok(None)
+                    Ok(Step::Go)
                 }
                 Stmt::Dec(v) => {
                     let w = self.get(*v);
                     self.heap.dec(w)?;
-                    Ok(None)
+                    Ok(Step::Go)
                 }
             };
         }
         self.term(&b.term)
     }
 
-    fn op(&mut self, dst: Var, op: &'p Op) -> Result<Option<Outcome>, Fault> {
+    fn op(&mut self, dst: Var, op: &'p Op) -> Result<Step, Fault> {
         let v = match op {
             Op::Const(c) => self.constant(c),
             Op::Alloc { ctor, fields } => {
@@ -482,13 +534,13 @@ impl<'p> Machine<'p, '_, '_> {
             Op::Call { fun, args } => {
                 let args = self.gets(args);
                 self.push(*fun, &args, Ret::Var(dst))?;
-                return Ok(None);
+                return Ok(Step::Go);
             }
             Op::CallClosure { clo, arg } => {
                 let (c, a) = (self.get(*clo), self.get(*arg));
                 let f = self.closure_fun(c)?;
                 self.push(f, &[c, a], Ret::Var(dst))?;
-                return Ok(None);
+                return Ok(Step::Go);
             }
             Op::MakeClosure { fun, captured } => {
                 let captured = self.gets(captured);
@@ -512,13 +564,14 @@ impl<'p> Machine<'p, '_, '_> {
                     ));
                 }
                 GState::Uninit => {
-                    self.globals[*g as usize] = GState::Running;
+                    // Push first: if the push fails, the global stays `Uninit`.
                     self.push(
                         self.prog.globals[*g as usize].init,
                         &[],
                         Ret::Global(*g, dst),
                     )?;
-                    return Ok(None);
+                    self.globals[*g as usize] = GState::Running;
+                    return Ok(Step::Go);
                 }
             },
             Op::Code { op, args } => self.code(op, &self.gets(args))?,
@@ -526,15 +579,20 @@ impl<'p> Machine<'p, '_, '_> {
                 let args = self.gets(args);
                 match self.prim(*prim, &args)? {
                     PrimResult::Value(w) => w,
-                    PrimResult::Exit(n) => return Ok(Some(Outcome::Exited(n))),
+                    PrimResult::Yield(w) => {
+                        self.set(dst, w);
+                        return Ok(Step::Yield);
+                    }
+                    PrimResult::Park(w) => return Ok(Step::Park(w)),
+                    PrimResult::Exit(n) => return Ok(Step::Exit(n)),
                 }
             }
         };
         self.set(dst, v);
-        Ok(None)
+        Ok(Step::Go)
     }
 
-    fn term(&mut self, t: &'p Term) -> Result<Option<Outcome>, Fault> {
+    fn term(&mut self, t: &'p Term) -> Result<Step, Fault> {
         match t {
             Term::Ret(x) => {
                 let v = self.get(*x);
@@ -544,14 +602,14 @@ impl<'p> Machine<'p, '_, '_> {
                 let args = self.gets(args);
                 let ret = self.frames.pop().expect("a frame is running").ret;
                 self.push(*fun, &args, ret)?;
-                Ok(None)
+                Ok(Step::Go)
             }
             Term::TailCallClosure { clo, arg } => {
                 let (c, a) = (self.get(*clo), self.get(*arg));
                 let f = self.closure_fun(c)?;
                 let ret = self.frames.pop().expect("a frame is running").ret;
                 self.push(f, &[c, a], ret)?;
-                Ok(None)
+                Ok(Step::Go)
             }
             Term::SwitchTag {
                 scrut,
@@ -573,7 +631,7 @@ impl<'p> Machine<'p, '_, '_> {
                     .or(*default)
                     .ok_or_else(|| Fault::internal("no branch for a constructor"))?;
                 self.goto(target, &[]);
-                Ok(None)
+                Ok(Step::Go)
             }
             Term::SwitchInt {
                 scrut,
@@ -588,12 +646,12 @@ impl<'p> Machine<'p, '_, '_> {
                 };
                 let target = arms.iter().find(|a| a.0 == n).map_or(*default, |a| a.1);
                 self.goto(target, &[]);
-                Ok(None)
+                Ok(Step::Go)
             }
             Term::Jump { target, args } => {
                 let args = self.gets(args);
                 self.goto(*target, &args);
-                Ok(None)
+                Ok(Step::Go)
             }
             Term::Unreachable => Err(Fault::internal(
                 "reached code the type checker proved unreachable",
@@ -612,20 +670,20 @@ impl<'p> Machine<'p, '_, '_> {
         fr.pc = 0;
     }
 
-    fn ret(&mut self, v: Word) -> Result<Option<Outcome>, Fault> {
+    fn ret(&mut self, v: Word) -> Result<Step, Fault> {
         let fr = self.frames.pop().expect("a frame is running");
         match fr.ret {
-            Ret::Root => Ok(Some(Outcome::Value(v))),
+            Ret::Root => Ok(Step::Finished(v)),
             Ret::Var(d) => {
                 self.set(d, v);
-                Ok(None)
+                Ok(Step::Go)
             }
             Ret::Global(g, d) => {
                 // The global keeps `v`'s reference; the caller's variable gets a new one.
                 self.globals[g as usize] = GState::Done(v);
                 self.heap.inc(v)?;
                 self.set(d, v);
-                Ok(None)
+                Ok(Step::Go)
             }
         }
     }
@@ -1137,19 +1195,26 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Sleep => {
                 let ms = self.int(a[0])?;
-                if ms > 0 {
-                    let want = std::time::Duration::from_millis(ms as u64);
-                    let left = self.budget.remaining();
-                    if want > left {
-                        std::thread::sleep(left);
-                        return Err(self.budget.timeout_fault());
+                let now = self.clock.now();
+                match self.task().sleep_until {
+                    Some(at) if now >= at => self.task_mut().sleep_until = None,
+                    Some(at) => {
+                        // Woken early: wait again for the same deadline.
+                        self.set_timer(at);
+                        return Ok(PrimResult::Park(Wait::Retry(Key::Timer, "sleep")));
                     }
-                    std::thread::sleep(want);
+                    None if ms > 0 => {
+                        let at = now.saturating_add(ms as u64);
+                        self.task_mut().sleep_until = Some(at);
+                        self.set_timer(at);
+                        return Ok(PrimResult::Park(Wait::Retry(Key::Timer, "sleep")));
+                    }
+                    None => {}
                 }
                 Word::UNIT
             }
-            NowMs => Word::int(self.start.elapsed().as_millis() as i64),
-            WallMs => Word::int(os::wall_ms()),
+            NowMs => Word::int(self.clock.now() as i64),
+            WallMs => Word::int(self.clock.wall()),
             Scope | Spawn | Await | Cancel | Timeout | Race | Yield | Chan | Send | Recv
             | Close | Mutex | WithMutex => {
                 return Err(Fault::internal(format!(
@@ -1160,6 +1225,10 @@ impl<'p> Machine<'p, '_, '_> {
             Exit => return Ok(PrimResult::Exit(self.int(a[0])?)),
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
         };
-        Ok(PrimResult::Value(v))
+        Ok(if p.yields() {
+            PrimResult::Yield(v)
+        } else {
+            PrimResult::Value(v)
+        })
     }
 }

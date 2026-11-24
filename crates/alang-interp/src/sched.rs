@@ -1,0 +1,135 @@
+//! Switching between tasks: parking, waking, timers and choosing who runs next (spec §7.1).
+
+use std::time::Duration;
+
+use crate::budget::Fault;
+use crate::machine::Machine;
+use crate::tasks::{State, Task, TaskId, Wait};
+
+impl Machine<'_, '_, '_> {
+    pub(crate) fn task(&self) -> &Task {
+        &self.tasks[self.cur as usize]
+    }
+
+    pub(crate) fn task_mut(&mut self) -> &mut Task {
+        &mut self.tasks[self.cur as usize]
+    }
+
+    /// Makes `t` runnable.
+    pub(crate) fn ready(&mut self, t: TaskId) {
+        self.tasks[t as usize].state = State::Runnable;
+        self.runnable.push(t);
+    }
+
+    /// Parks the current task on `w`. A `Retry` rewinds the pc, so the waiting statement runs
+    /// again when the task wakes.
+    pub(crate) fn park(&mut self, w: Wait) {
+        match w {
+            Wait::Retry(..) => self.frame().pc -= 1,
+        }
+        self.task_mut().state = State::Parked(w);
+    }
+
+    /// Wakes the current task at clock time `at`.
+    pub(crate) fn set_timer(&mut self, at: u64) {
+        let t = self.cur;
+        self.task_mut().timer = Some(at);
+        self.timers.insert((at, t));
+    }
+
+    /// Makes a parked task runnable. Wakes may be spurious: every wait re-checks its condition.
+    pub(crate) fn wake_task(&mut self, t: TaskId) {
+        if matches!(self.tasks[t as usize].state, State::Parked(_)) {
+            self.ready(t);
+        }
+    }
+
+    /// Wakes the tasks whose timers are due.
+    fn fire_timers(&mut self) {
+        let now = self.clock.now();
+        while let Some(&(at, t)) = self.timers.first() {
+            if at > now {
+                break;
+            }
+            self.timers.pop_first();
+            if self.tasks[t as usize].timer == Some(at) {
+                self.tasks[t as usize].timer = None;
+                self.wake_task(t);
+            }
+        }
+    }
+
+    /// Chooses the next task, with the seeded generator, and switches to it. When none is
+    /// runnable, time moves to the next timer; with no timer either, every task is blocked.
+    pub(crate) fn schedule(&mut self) -> Result<(), Fault> {
+        loop {
+            self.fire_timers();
+            if !self.runnable.is_empty() {
+                let i = self.rng.below(self.runnable.len());
+                let t = self.runnable.swap_remove(i);
+                self.switch_to(t);
+                return Ok(());
+            }
+            let Some(&(at, _)) = self.timers.first() else {
+                return Err(self.deadlock());
+            };
+            self.wait_until(at)?;
+        }
+    }
+
+    /// Lets time pass until `at`: the virtual clock jumps; the real one sleeps, but not past the
+    /// evaluation's deadline.
+    fn wait_until(&mut self, at: u64) -> Result<(), Fault> {
+        if !self.clock.is_real() {
+            self.clock.jump(at);
+            return Ok(());
+        }
+        let now = self.clock.now();
+        if at > now {
+            let want = Duration::from_millis(at - now);
+            let left = self.budget.remaining();
+            if want > left {
+                std::thread::sleep(left);
+                return Err(self.budget.timeout_fault());
+            }
+            std::thread::sleep(want);
+        }
+        Ok(())
+    }
+
+    fn switch_to(&mut self, t: TaskId) {
+        if t == self.cur {
+            return;
+        }
+        let mine = std::mem::take(&mut self.frames);
+        self.tasks[self.cur as usize].frames = mine;
+        self.frames = std::mem::take(&mut self.tasks[t as usize].frames);
+        self.cur = t;
+    }
+
+    /// Every task is parked and no timer is pending (spec §5.5): one line per blocked task.
+    fn deadlock(&self) -> Fault {
+        let mut lines = Vec::new();
+        for (i, t) in self.tasks.iter().enumerate() {
+            let State::Parked(w) = t.state else { continue };
+            let frames = if i as TaskId == self.cur {
+                &self.frames
+            } else {
+                &t.frames
+            };
+            let who = if i == 0 {
+                "the main task".to_string()
+            } else {
+                format!("a task spawned in `{}`", t.site)
+            };
+            let at = self.blame(frames).2;
+            lines.push(format!("  {who} waits for {} in `{at}`", w.describe()));
+        }
+        let mut f = Fault::new(
+            "deadlock",
+            format!("every task is blocked:\n{}", lines.join("\n")),
+        );
+        f.def = "expr".into();
+        f
+    }
+}

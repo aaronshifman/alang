@@ -24,6 +24,11 @@ pub struct Config {
     /// Never hand out a freed heap slot again, so a use after free hits a dead slot and fails
     /// deterministically with `internal` instead of aliasing a reused object. Tests turn this on.
     pub no_reuse: bool,
+    /// Seeds the scheduler's choices: the same seed gives the same interleaving (spec §7.1).
+    pub seed: u64,
+    /// Use wall time for `sleep`, `now-ms`, `wall-ms` and `timeout`. By default the clock is
+    /// virtual: time stands still while tasks run, and jumps to the next timer when all wait.
+    pub real_clock: bool,
 }
 
 impl Default for Config {
@@ -37,6 +42,8 @@ impl Default for Config {
             max_stdout: 1 << 20,
             check_leaks: false,
             no_reuse: false,
+            seed: 0,
+            real_clock: false,
         }
     }
 }

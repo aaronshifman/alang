@@ -433,32 +433,60 @@ fn list_dir_and_file_info() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn real() -> Config {
+    Config {
+        real_clock: true,
+        ..big()
+    }
+}
+
 #[test]
-fn time_primitives() {
+fn the_virtual_clock_jumps() {
     let t = std::time::Instant::now();
-    assert_eq!(val("", "(sleep 30)"), "unit");
-    assert!(t.elapsed() >= std::time::Duration::from_millis(30));
+    assert_eq!(val("", "(sleep 60000)"), "unit");
+    assert!(t.elapsed() < Duration::from_secs(1), "sleep did not wait");
     assert_eq!(val("", "(sleep -5)"), "unit");
     assert_eq!(
         val(
             "",
-            "(let ((a (now-ms)) (u (sleep 20)) (b (now-ms))) (>= (- b a) 20))"
+            "(let ((a (now-ms)) (u (sleep 20)) (b (now-ms))) (- b a))"
         ),
-        "true"
+        "20"
     );
+    assert_eq!(val("", "(let ((u (sleep 60000))) (now-ms))"), "60000");
     let wall: i64 = val("", "(wall-ms)").parse().unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
     assert!((now - wall).abs() < 5_000, "{wall} vs {now}");
+    let later: i64 = val("", "(let ((u (sleep 3600000))) (wall-ms))")
+        .parse()
+        .unwrap();
+    assert!(
+        later - now >= 3_600_000 - 5_000,
+        "virtual wall time moved with the clock"
+    );
+}
+
+#[test]
+fn the_real_clock_sleeps() {
+    let t = std::time::Instant::now();
+    assert_eq!(run_with("", "(sleep 30)", &real()).0.unwrap(), "unit");
+    assert!(t.elapsed() >= Duration::from_millis(30));
+    let r = run_with(
+        "",
+        "(let ((a (now-ms)) (u (sleep 20)) (b (now-ms))) (>= (- b a) 20))",
+        &real(),
+    );
+    assert_eq!(r.0.unwrap(), "true");
 }
 
 #[test]
 fn sleeping_past_the_deadline_times_out() {
     let cfg = Config {
         timeout: Duration::from_millis(50),
-        ..big()
+        ..real()
     };
     let t = std::time::Instant::now();
     let (r, _) = run_with("", "(sleep 10000)", &cfg);

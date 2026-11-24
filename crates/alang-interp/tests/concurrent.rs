@@ -42,5 +42,5 @@ fn concurrent_corpus() {
             assert_eq!(e.stdout, expected, "{} seed {seed}", path.display());
         }
     }
-    assert_eq!(entries.len(), 10);
+    assert_eq!(entries.len(), 13);
 }

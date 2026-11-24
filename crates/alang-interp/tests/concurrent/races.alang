@@ -1,0 +1,6 @@
+(def slow (fn (ms v) (let ((u (sleep ms))) v)))
+(def go (fn (i acc) (if (>= i 100) acc
+  (match (race (fn () (slow 3000 i)) (fn () (slow 1 (* 2 i))))
+    ((Left x) (go (+ i 1) acc))
+    ((Right y) (go (+ i 1) (+ acc y)))))))
+(def main (fn () (println (show (go 0 0)))))

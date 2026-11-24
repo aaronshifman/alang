@@ -558,5 +558,5 @@ fn concurrent_corpus_matches_the_interpreter() {
         let _ = std::fs::remove_file(&out);
         ran += 1;
     }
-    assert_eq!(ran, 10);
+    assert_eq!(ran, 13);
 }

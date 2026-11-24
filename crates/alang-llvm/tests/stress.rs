@@ -100,7 +100,17 @@ fn the_corpus_under_repetition() {
         return;
     }
     let dir = here().join("../alang-interp/tests/concurrent");
-    for name in ["pingpong", "counter", "tree", "caf", "workers", "pipeline"] {
+    for name in [
+        "pingpong",
+        "counter",
+        "tree",
+        "caf",
+        "workers",
+        "pipeline",
+        "cancels",
+        "nested_timeouts",
+        "races",
+    ] {
         let p = dir.join(format!("{name}.alang"));
         let expected = std::fs::read_to_string(p.with_extension("out")).unwrap();
         let b = build_main(&codebase(&std::fs::read_to_string(&p).unwrap()));
@@ -220,5 +230,40 @@ fn thread_sanitizer() {
             "{name}: {}",
             r.stderr
         );
+    }
+}
+
+/// Cancellation storms: 20,000 parked tasks cancelled at once, and 2,000 timeouts expiring, all
+/// leak-free (the leak check runs) under 1, 2 and 8 workers.
+///
+/// `started` is buffered: a rendezvous handshake would leave up to 20,000 tasks blocked in
+/// `send` on one channel under 1 worker, and every `recv` wakes all of a channel's senders (as in
+/// the interpreter), which is quadratic: about 95 s for the handshake alone.
+#[test]
+fn cancellation_storms() {
+    if !have_clang() {
+        return;
+    }
+    let storm = "(data (List a) (Nil) (Cons a (List a)))\n\
+        (def spawn-n (fn (s n f) (if (<= n 0) (Nil) (Cons (spawn s f) (spawn-n s (- n 1) f)))))\n\
+        (def cancel-all (fn (ts) (match ts ((Nil) unit) ((Cons t r) (let ((u (cancel t))) (cancel-all r))))))\n\
+        (def take (fn (c n) (if (<= n 0) unit (let ((x (recv c))) (take c (- n 1))))))\n\
+        (def main (fn () (let ((block (the (Chan Int) (chan 0))) (started (chan 20000)) \
+          (u (scope (fn (s) (let ((ts (spawn-n s 20000 (fn () (let ((v (send started 1))) (recv block))))) \
+            (w (take started 20000))) (cancel-all ts)))))) (println \"ok\"))))";
+    let timeouts = "(def go (fn (n k) (if (<= n 0) k (match (timeout 1 (fn () (sleep 60000))) ((None) (go (- n 1) (+ k 1))) ((Some x) (go (- n 1) k))))))\n\
+        (def main (fn () (println (show (go 2000 0)))))";
+    for (src, out) in [(storm, "ok\n"), (timeouts, "2000\n")] {
+        let b = build_main(&codebase(src));
+        for threads in [1, 2, 8] {
+            let t = std::time::Instant::now();
+            let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+            eprintln!("{out:?} under {threads} workers: {:?}", t.elapsed());
+            assert_eq!(
+                (r.stdout.as_str(), r.stderr.as_str(), r.code),
+                (out, "", 0),
+                "{threads}"
+            );
+        }
     }
 }

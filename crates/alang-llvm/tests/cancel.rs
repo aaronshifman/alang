@@ -402,11 +402,14 @@ fn timeout_and_race() {
         "task.not_sendable",
     );
     assert!(m.contains("`timeout`'s thunk"), "{m}");
-    let m = faults_alike(
-        "(def main (fn () (let ((r (ref 1)) (x (race (fn () (println \"late\")) (fn () (ref-get r))))) unit)))",
-        "task.not_sendable",
-    );
+    let src = "(def main (fn () (let ((r (ref 1)) (x (race (fn () (println \"late\")) (fn () (ref-get r))))) unit)))";
+    let m = faults_alike(src, "task.not_sendable");
     assert!(m.contains("`race`'s thunk"), "{m}");
+    let b = build_main(&codebase(src));
+    for threads in [1, 8] {
+        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+        assert_eq!((r.stdout.as_str(), r.code), ("", 101), "{threads}");
+    }
     // A timeout cancelled from outside cancels its child.
     fault_parity(
         &format!(
@@ -442,4 +445,64 @@ fn timeout_and_race_as_values_and_in_initializers() {
         agrees("(def c (timeout 1000 (fn () 1)))\n(def main (fn () (println (show c))))"),
         "(Some 1)\n"
     );
+}
+
+/// Fault parity over more shapes of program (C4 plan, Task 6): each agrees with the interpreter
+/// on code, task suffix and suppressed count, prints nothing after the fault, and leaks nothing.
+#[test]
+fn fault_parity_table() {
+    if !have_clang() {
+        return;
+    }
+    let late = "(println \"late\")";
+    let table = [
+        // Three scopes deep.
+        (
+            "(def main (fn () (let ((x (scope (fn (s1) (await (spawn s1 (fn () (scope (fn (s2) (await (spawn s2 (fn () \
+               (scope (fn (s3) (await (spawn s3 (fn () (panic \"deep\")))))))))))))))))) unit)))"
+                .to_string(),
+            "eval.panic",
+        ),
+        // In a with-mutex callback inside a task.
+        (
+            "(def main (fn () (let ((m (mutex 0)) (x (scope (fn (s) (await (spawn s (fn () \
+               (with-mutex m (fn (v) (Pair v (/ 1 v))))))))))) unit)))"
+                .to_string(),
+            "eval.div_by_zero",
+        ),
+        // While siblings block in send, in recv, and on another task's global.
+        (
+            format!(
+                "(def g (let ((u (sleep 3000))) 1))\n\
+                 (def main (fn () (let ((c (the (Chan Int) (chan 0))) (d (the (Chan Int) (chan 0))) \
+                   (x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (send c 1))) {late})))) \
+                     (b (spawn s (fn () (let ((u (recv d))) {late})))) \
+                     (e (spawn s (fn () (let ((u g)) {late})))) \
+                     (f (spawn s (fn () (let ((u g)) {late})))) \
+                     (h (spawn s (fn () (let ((u (sleep 50))) (panic \"boom\")))))) unit))))) unit)))"
+            ),
+            "eval.panic",
+        ),
+        // `cancel` of a task blocked in `await` of another blocked task: awaiting it faults.
+        (
+            format!(
+                "(def main (fn () (let ((c (the (Chan Int) (chan 0))) \
+                   (x (scope (fn (s) (let ((a (spawn s (fn () (recv c)))) \
+                     (b (spawn s (fn () (let ((u (await a))) {late})))) \
+                     (y (sleep 50)) (v (cancel b))) (await b)))))) unit)))"
+            ),
+            "task.cancelled",
+        ),
+        // In a race child while the other child waits in a nested scope.
+        (
+            format!(
+                "(def main (fn () (let ((x (race (fn () (let ((u (sleep 50))) (panic \"r\"))) \
+                   (fn () (scope (fn (s) (await (spawn s (fn () (let ((u (sleep 3000))) {late})))))))))) unit)))"
+            ),
+            "eval.panic",
+        ),
+    ];
+    for (src, code) in &table {
+        fault_parity(src, code);
+    }
 }

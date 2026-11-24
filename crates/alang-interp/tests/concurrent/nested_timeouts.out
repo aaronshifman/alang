@@ -1,0 +1,3 @@
+(Some (None))
+(None)
+(Some (Right 4))

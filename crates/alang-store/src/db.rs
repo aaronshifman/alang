@@ -16,20 +16,34 @@ pub(crate) fn internal(e: impl std::fmt::Display) -> Diagnostic {
 pub enum Kind {
     Data,
     Term,
+    /// One property of a spec, named `target/prop`.
+    Spec,
+    Law,
 }
 
 impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Data, Kind::Term, Kind::Spec, Kind::Law];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Data => "data",
             Kind::Term => "term",
+            Kind::Spec => "spec",
+            Kind::Law => "law",
         }
     }
 
-    fn parse(s: &str) -> DbResult<Kind> {
+    /// Specs' properties and laws: stored as definition groups, but in their own namespaces.
+    pub fn is_prop(self) -> bool {
+        matches!(self, Kind::Spec | Kind::Law)
+    }
+
+    pub(crate) fn parse(s: &str) -> DbResult<Kind> {
         match s {
             "data" => Ok(Kind::Data),
             "term" => Ok(Kind::Term),
+            "spec" => Ok(Kind::Spec),
+            "law" => Ok(Kind::Law),
             _ => Err(internal(format!("unknown kind `{s}`"))),
         }
     }
@@ -62,6 +76,22 @@ pub struct LogEntry {
     pub cause: String,
 }
 
+/// A cached check result: one property member checked against one implementation member
+/// (`None` for a law, or for a spec whose definition does not exist).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRecord {
+    pub prop: MemberRef,
+    pub implementation: Option<MemberRef>,
+    /// `passed`, `failed`, `budget_exceeded`, `unimplemented` or `type_mismatch`.
+    pub status: String,
+    pub trials: u32,
+    pub seed: u64,
+    /// A JSON array of the shrunk inputs' sources.
+    pub counterexample: Option<String>,
+    /// `code: message` of the fault (or reason) behind a failure.
+    pub fault: Option<String>,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS groups (hash BLOB PRIMARY KEY, kind TEXT NOT NULL, bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS members (
@@ -79,6 +109,13 @@ CREATE TABLE IF NOT EXISTS deps (
 CREATE INDEX IF NOT EXISTS deps_to ON deps(to_hash, to_idx);
 CREATE INDEX IF NOT EXISTS names_target ON names(kind, hash, idx);
 CREATE TABLE IF NOT EXISTS todo (kind TEXT NOT NULL, name TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (kind, name));
+CREATE TABLE IF NOT EXISTS checks (
+  prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
+  status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL, counterexample TEXT, fault TEXT,
+  PRIMARY KEY (prop_hash, prop_idx, impl_hash, impl_idx));
+CREATE TABLE IF NOT EXISTS counterexamples (
+  prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, args TEXT NOT NULL,
+  PRIMARY KEY (prop_hash, prop_idx, args));
 ";
 
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {
@@ -459,6 +496,89 @@ pub(crate) fn log(conn: &Connection, name: &str) -> DbResult<Vec<LogEntry>> {
     Ok(out)
 }
 
+/// How an implementation is keyed in `checks`: an empty hash for none.
+#[allow(dead_code)] // used once the checker lands
+fn impl_key(implementation: Option<MemberRef>) -> (Vec<u8>, u32) {
+    match implementation {
+        Some(m) => (m.hash.0.to_vec(), m.idx),
+        None => (Vec::new(), 0),
+    }
+}
+
+#[allow(dead_code)] // used once the checker lands
+pub(crate) fn get_check(
+    conn: &Connection,
+    prop: MemberRef,
+    implementation: Option<MemberRef>,
+) -> DbResult<Option<CheckRecord>> {
+    let (ih, ii) = impl_key(implementation);
+    conn.query_row(
+        "SELECT status, trials, seed, counterexample, fault FROM checks
+         WHERE prop_hash = ?1 AND prop_idx = ?2 AND impl_hash = ?3 AND impl_idx = ?4",
+        params![&prop.hash.0[..], prop.idx, ih, ii],
+        |r| {
+            Ok(CheckRecord {
+                prop,
+                implementation,
+                status: r.get(0)?,
+                trials: r.get(1)?,
+                seed: r.get::<_, i64>(2)? as u64,
+                counterexample: r.get(3)?,
+                fault: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(internal)
+}
+
+#[allow(dead_code)] // used once the checker lands
+pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
+    let (ih, ii) = impl_key(r.implementation);
+    conn.execute(
+        "INSERT OR REPLACE INTO checks
+         (prop_hash, prop_idx, impl_hash, impl_idx, status, trials, seed, counterexample, fault)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            &r.prop.hash.0[..],
+            r.prop.idx,
+            ih,
+            ii,
+            r.status,
+            r.trials,
+            r.seed as i64,
+            r.counterexample,
+            r.fault
+        ],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// The counterexamples remembered for `prop`, oldest first.
+#[allow(dead_code)] // used once the checker lands
+pub(crate) fn counterexamples(conn: &Connection, prop: MemberRef) -> DbResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT args FROM counterexamples WHERE prop_hash = ?1 AND prop_idx = ?2 ORDER BY rowid",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![&prop.hash.0[..], prop.idx], |r| r.get::<_, String>(0))
+        .map_err(internal)?;
+    rows.map(|r| r.map_err(internal)).collect()
+}
+
+#[allow(dead_code)] // used once the checker lands
+pub(crate) fn add_counterexample(conn: &Connection, prop: MemberRef, args: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO counterexamples (prop_hash, prop_idx, args) VALUES (?1, ?2, ?3)",
+        params![&prop.hash.0[..], prop.idx, args],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +689,47 @@ mod tests {
         );
         assert!(set_name_source(&c, Kind::Term, "nope", "x").is_err());
         assert_eq!(name_source(&c, Kind::Term, "nope").unwrap(), None);
+    }
+
+    #[test]
+    fn kinds_round_trip() {
+        for k in Kind::ALL {
+            assert_eq!(Kind::parse(k.as_str()).unwrap(), k);
+        }
+        assert!(Kind::Spec.is_prop() && Kind::Law.is_prop());
+        assert!(!Kind::Term.is_prop() && !Kind::Data.is_prop());
+    }
+
+    #[test]
+    fn check_records_and_counterexamples() {
+        let c = conn();
+        let law = CheckRecord {
+            prop: m(1, 0),
+            implementation: None,
+            status: "passed".into(),
+            trials: 100,
+            seed: u64::MAX,
+            counterexample: None,
+            fault: None,
+        };
+        put_check(&c, &law).unwrap();
+        assert_eq!(get_check(&c, m(1, 0), None).unwrap(), Some(law.clone()));
+        let spec = CheckRecord {
+            prop: m(1, 0),
+            implementation: Some(m(2, 3)),
+            status: "failed".into(),
+            trials: 7,
+            seed: 42,
+            counterexample: Some("[\"(Nil)\"]".into()),
+            fault: Some("eval.panic: no".into()),
+        };
+        put_check(&c, &spec).unwrap();
+        assert_eq!(get_check(&c, m(1, 0), Some(m(2, 3))).unwrap(), Some(spec));
+        assert_eq!(get_check(&c, m(1, 0), None).unwrap(), Some(law));
+        assert_eq!(get_check(&c, m(9, 0), None).unwrap(), None);
+        add_counterexample(&c, m(1, 0), "[1]").unwrap();
+        add_counterexample(&c, m(1, 0), "[2]").unwrap();
+        add_counterexample(&c, m(1, 0), "[1]").unwrap();
+        assert_eq!(counterexamples(&c, m(1, 0)).unwrap(), vec!["[1]", "[2]"]);
     }
 }

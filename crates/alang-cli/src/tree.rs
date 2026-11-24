@@ -15,6 +15,8 @@ fn kind_dir(kind: Kind) -> &'static str {
     match kind {
         Kind::Data => "types",
         Kind::Term => "terms",
+        Kind::Spec => "specs",
+        Kind::Law => "laws",
     }
 }
 
@@ -261,6 +263,8 @@ fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(), Vec
     let form = match kind {
         Kind::Data => "data",
         Kind::Term => "def",
+        Kind::Spec => "spec",
+        Kind::Law => "law",
     };
     Err(vec![Diagnostic::new(
         "import.name_mismatch",

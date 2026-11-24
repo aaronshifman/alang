@@ -149,7 +149,7 @@ fn exit_status(n: i64) -> u8 {
 fn item_line(i: &alang_store::Item) -> String {
     match i.kind {
         Kind::Data => i.type_text.clone(),
-        Kind::Term => format!("{} : {}", i.name, i.type_text),
+        Kind::Term | Kind::Spec | Kind::Law => format!("{} : {}", i.name, i.type_text),
     }
 }
 

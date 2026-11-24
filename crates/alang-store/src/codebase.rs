@@ -133,7 +133,7 @@ impl Prepared {
     pub fn new_ref(&self, kind: Kind, name: &str) -> MemberRef {
         let names = match kind {
             Kind::Data => &self.batch.data_names,
-            Kind::Term => &self.batch.term_names,
+            Kind::Term | Kind::Spec | Kind::Law => &self.batch.term_names,
         };
         let (_, hash, idx) = names
             .iter()
@@ -415,7 +415,7 @@ fn same_type(
             normalize_data(&o[old.idx as usize], old.hash, map)
                 == normalize_data(&g.members[new.idx as usize], new.hash, map)
         }
-        Kind::Term => {
+        Kind::Term | Kind::Spec | Kind::Law => {
             let o = load_term_group(conn, old.hash)?;
             let g = p
                 .batch
@@ -643,7 +643,7 @@ fn propagate(
                     } else {
                         let reason = match kind {
                             Kind::Data => "its definition would change with the new definitions",
-                            Kind::Term => "its type would change with the new definitions",
+                            Kind::Term | Kind::Spec | Kind::Law => "its type would change with the new definitions",
                         };
                         add_todo(conn, todo, kind, &group_names, reason)?;
                     }
@@ -751,7 +751,7 @@ fn renamed_form(
     binding: &str,
 ) -> Result<TopLevel, Diagnostic> {
     match kind {
-        Kind::Term => rename_term(form, old, new).ok_or_else(|| {
+        Kind::Term | Kind::Spec | Kind::Law => rename_term(form, old, new).ok_or_else(|| {
             Diagnostic::new(
                 "store.rename_capture",
                 format!(
@@ -899,6 +899,7 @@ impl Codebase {
             && match kind {
                 Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
                 Kind::Data => is_ctor_name(new) && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new),
+                Kind::Spec | Kind::Law => false,
             };
         if new.contains('#') {
             return Err(one(hash_in_name(new, old)));
@@ -913,6 +914,7 @@ impl Codebase {
                 .hint(match kind {
                     Kind::Term => "definition names start with a lowercase letter or symbol and may not be built-ins",
                     Kind::Data => "type names start with an uppercase letter and may not be built-in types",
+                    Kind::Spec | Kind::Law => "specs and laws are renamed along with the definitions they mention",
                 }),
             ));
         }
@@ -921,12 +923,12 @@ impl Codebase {
             let mut d = not_found(&tx, old);
             let other = match kind {
                 Kind::Term => Kind::Data,
-                Kind::Data => Kind::Term,
+                _ => Kind::Term,
             };
             if get_name(&tx, other, old).map_err(one)?.is_some() {
                 d = d.hint(match kind {
                     Kind::Term => format!("`{old}` is a data type, not a definition"),
-                    Kind::Data => format!("`{old}` is a definition, not a data type"),
+                    _ => format!("`{old}` is a definition, not a data type"),
                 });
             }
             return Err(one(d));
@@ -955,6 +957,7 @@ impl Codebase {
         let scopes: &[Kind] = match kind {
             Kind::Term => &[Kind::Term],
             Kind::Data => &[Kind::Data, Kind::Term],
+            Kind::Spec | Kind::Law => &[],
         };
         for &k in scopes {
             for (n, _) in names(&tx, k).map_err(one)? {
@@ -1086,6 +1089,7 @@ impl Codebase {
                 .filter(|_| current)
                 .map(|s| type_text(&s.to_surface()))
                 .unwrap_or_default(),
+            Kind::Spec | Kind::Law => String::new(),
             Kind::Data => {
                 let arity = match view.data_names.get(&m).and_then(|n| view.env.data(n)) {
                     Some(d) => d.params.len(),

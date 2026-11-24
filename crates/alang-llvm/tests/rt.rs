@@ -1,0 +1,48 @@
+//! C unit tests of runtime internals: each tests/rt/<name>.c includes runtime.c and prints `ok`.
+
+use std::process::Command;
+
+use alang_llvm::find_clang;
+
+fn rt_test(name: &str, extra: &[&str], run_prefix: &[&str]) {
+    let Some(clang) = find_clang() else {
+        eprintln!("warning: clang not found; skipping runtime unit tests");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("alang-rt-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(name);
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/rt/{name}.c"));
+    let o = Command::new(clang)
+        .args(["-O2", "-std=c11", "-DALANG_FMT_TEST", "-I"])
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .arg(&src)
+        .args(extra)
+        .arg("-o")
+        .arg(&exe)
+        .args(["-lm", "-lpthread"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let mut cmd = match run_prefix.split_first() {
+        Some((p, rest)) => {
+            let mut c = Command::new(p);
+            c.args(rest).arg(&exe);
+            c
+        }
+        None => Command::new(&exe),
+    };
+    let o = cmd.output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        (String::from_utf8_lossy(&o.stdout).as_ref(), o.status.code()),
+        ("ok\n", Some(0)),
+        "{name}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn header_bits_marking_and_atomic_rc() {
+    rt_test("header", &[], &[]);
+}

@@ -7,8 +7,9 @@ use std::fmt::Write;
 
 use alang_lower::{BlockId, Const, Fun, FunId, Global, Op, Prim, Program, Stmt, Term, Var};
 
-/// Heap tags from here up are the runtime's own object kinds; constructor ids stay below.
-pub const FIRST_RESERVED_TAG: usize = 0xFFF0;
+/// Heap tags from here up are the runtime's own object kinds (14-bit tags; the header's top two
+/// bits are the mutable and shared flags); constructor ids stay below.
+pub const FIRST_RESERVED_TAG: usize = 0x3FF0;
 
 fn int_word(n: i64) -> i64 {
     (((n as u64) << 1) | 1) as i64

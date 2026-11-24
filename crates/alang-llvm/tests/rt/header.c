@@ -1,0 +1,40 @@
+#include "runtime.c"
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
+
+static W ctor2(W a, W b) { W o = rt_alloc_ctor(0, 1, 2); rt_init_field(o, 0, a); rt_init_field(o, 1, b); return o; }
+
+int main(void) {
+    CHECK(sizeof(Hdr) == 8);
+    CHECK(T_MUTEX < 0x4000);
+    /* the mutable bit is fixed at allocation, from the children */
+    W s = mk_str(0, "x", 1);
+    W r = rt_p_ref_new(0, mk_int(1));
+    W pure = ctor2(s, mk_int(2));
+    W deep = ctor2(pure, r);
+    CHECK(!HDR(s)->mut && HDR(r)->mut && !HDR(pure)->mut && HDR(deep)->mut);
+    W clo = rt_alloc_closure(0, NULL, 1);
+    rt_init_capture(clo, 0, deep);
+    CHECK(HDR(clo)->mut);
+    /* marking is transitive and stops at shared objects */
+    rt_inc(pure);
+    W outer = ctor2(pure, mk_int(3));
+    mark_shared(outer);
+    CHECK(HDR(outer)->shared && HDR(pure)->shared && HDR(s)->shared);
+    CHECK(!HDR(r)->shared);
+    /* shared counts go up and down atomically, saturation still makes objects immortal */
+    rt_inc(outer);
+    CHECK(HDR(outer)->rc == 2);
+    rt_dec(outer);
+    CHECK(HDR(outer)->rc == 1);
+    HDR(s)->rc = UINT32_MAX;
+    rt_dec(s);
+    CHECK(HDR(s)->rc == UINT32_MAX);
+    HDR(s)->rc = 2;
+    rt_dec(outer);
+    rt_dec(clo);
+    rt_dec(s);
+    CHECK(live_total() == 0);
+    printf("ok\n");
+    return 0;
+}

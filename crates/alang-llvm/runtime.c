@@ -40,8 +40,8 @@ static inline W mk_bool(int b) { return mk_imm(K_BOOL, b ? 1 : 0); }
 static inline W mk_char(uint32_t c) { return mk_imm(K_CHAR, c); }
 
 /* ---- objects -------------------------------------------------------------------------- */
-typedef struct { uint32_t rc; uint16_t tag; uint16_t arity; } Hdr;
-enum { T_STR = 0xFFF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE };
+typedef struct { uint32_t rc; uint16_t tag : 14, mut : 1, shared : 1; uint16_t arity; } Hdr;
+enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX };
 typedef struct { Hdr h; W f[]; } Ctor;
 typedef struct { Hdr h; int64_t len; char b[]; } Str;
 typedef struct { Hdr h; double x; } Flt;
@@ -53,8 +53,8 @@ typedef struct { Hdr h; void *fn; W c[]; } Clo;
 #define MAX_ALLOC 100000000LL
 
 /* ---- tables the compiler emits -------------------------------------------------------- */
-/* ALANG_FMT_TEST builds the runtime without a program (tests/native.rs drives `fmt_float`):
- * the tables are empty and `main` is left out. */
+/* ALANG_FMT_TEST builds the runtime without a program, for tests/native.rs's `fmt_float` driver
+ * and the C programs in tests/rt: the tables are empty and `main` is left out. */
 #ifdef ALANG_FMT_TEST
 static const char *const alang_ctor_names[1];
 static const int32_t alang_prelude_ctors[13];
@@ -143,21 +143,47 @@ __attribute__((noreturn)) void rt_fault_cyclic(int32_t fid, const char *name) {
 
 /* ---- allocation and reference counting ------------------------------------------------ */
 static int64_t live;
+static void live_add(int64_t d) { live += d; }
+static int64_t live_total(void) { return live; }
 
 static void *obj_new(int32_t fid, uint16_t tag, uint16_t arity, size_t bytes) {
     Hdr *h = malloc(bytes);
     if (!h) rt_fault(fid, "eval.out_of_memory", "allocating %zu bytes failed", bytes);
     h->rc = 1;
     h->tag = tag;
+    h->mut = (tag == T_ARRAY || tag == T_REF);
+    h->shared = 0;
     h->arity = arity;
-    live++;
+    live_add(1);
     return h;
+}
+
+/* rc of a shared object: compare-and-swap keeps the saturation rule exact. */
+static void inc_shared(Hdr *h, uint64_t n) {
+    uint32_t r = __atomic_load_n(&h->rc, __ATOMIC_RELAXED), nr;
+    do {
+        if (r == UINT32_MAX) return;
+        uint64_t x = (uint64_t)r + n;
+        nr = x >= UINT32_MAX ? UINT32_MAX : (uint32_t)x;
+    } while (!__atomic_compare_exchange_n(&h->rc, &r, nr, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+}
+/* Whether this dec dropped the last reference. */
+static int dec_shared(Hdr *h) {
+    uint32_t r = __atomic_load_n(&h->rc, __ATOMIC_RELAXED);
+    do {
+        if (r == UINT32_MAX) return 0;
+    } while (!__atomic_compare_exchange_n(&h->rc, &r, r - 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    return r == 1;
 }
 
 /* Counts saturate at UINT32_MAX: the object becomes immortal. */
 static void inc_by(W w, uint64_t n) {
     if (!IS_PTR(w) || n == 0) return;
     Hdr *h = HDR(w);
+    if (h->shared) {
+        inc_shared(h, n);
+        return;
+    }
     if (h->rc == UINT32_MAX) return;
     uint64_t r = (uint64_t)h->rc + n;
     h->rc = r >= UINT32_MAX ? UINT32_MAX : (uint32_t)r;
@@ -183,7 +209,7 @@ void rt_dec(W w) {
     dpush(w);
     while (dsp > base) {
         Hdr *h = HDR(dstack[--dsp]);
-        if (h->rc == UINT32_MAX || --h->rc != 0) continue;
+        if (h->shared ? !dec_shared(h) : (h->rc == UINT32_MAX || --h->rc != 0)) continue;
         switch (h->tag) {
         case T_STR:
         case T_FLOAT: break;
@@ -201,7 +227,50 @@ void rt_dec(W w) {
             for (int i = 0; i < h->arity; i++) dpush(((Ctor *)h)->f[i]);
         }
         free(h);
-        live--;
+        live_add(-1);
+    }
+}
+
+/* Marks everything reachable from `w` as shared (iteratively, with its own stack). Invariant:
+ * everything reachable from a shared object is shared. Task, scope, channel and mutex objects
+ * are born shared and have no children to walk. */
+static W *mstack;
+static size_t msp, mcap;
+static void mpush(W w) {
+    if (!IS_PTR(w) || HDR(w)->shared) return;
+    if (msp == mcap) {
+        mcap = mcap ? mcap * 2 : 1024;
+        mstack = realloc(mstack, mcap * sizeof(W));
+        if (!mstack) OOM(-1);
+    }
+    mstack[msp++] = w;
+}
+static void mark_shared(W w) {
+    size_t base = msp;
+    mpush(w);
+    while (msp > base) {
+        Hdr *h = HDR(mstack[--msp]);
+        if (h->shared) continue;
+        h->shared = 1;
+        switch (h->tag) {
+        case T_STR:
+        case T_FLOAT:
+        case T_TASK:
+        case T_SCOPE:
+        case T_CHAN:
+        case T_MUTEX: break;
+        case T_ARRAY: {
+            Arr *a = (Arr *)h;
+            for (int64_t i = 0; i < a->len; i++) mpush(a->buf[i]);
+            break;
+        }
+        case T_REF: mpush(((RefO *)h)->v); break;
+        case T_CLOSURE:
+            for (int i = 0; i < h->arity; i++) mpush(((Clo *)h)->c[i]);
+            break;
+        default:
+            for (int i = 0; i < h->arity; i++) mpush(((Ctor *)h)->f[i]);
+        }
     }
 }
 
@@ -209,7 +278,10 @@ void rt_dec(W w) {
 W rt_alloc_ctor(int32_t fid, int32_t tag, int64_t n) {
     return (W)(intptr_t)obj_new(fid, (uint16_t)tag, (uint16_t)n, sizeof(Hdr) + (size_t)n * sizeof(W));
 }
-void rt_init_field(W o, int64_t i, W v) { AS(Ctor, o)->f[i] = v; }
+void rt_init_field(W o, int64_t i, W v) {
+    AS(Ctor, o)->f[i] = v;
+    if (IS_PTR(v) && HDR(v)->mut) HDR(o)->mut = 1;
+}
 
 /* Prelude constructors, in alang-lower's PreludeCtor order. */
 enum {
@@ -229,7 +301,10 @@ W rt_alloc_closure(int32_t fid, void *fn, int64_t n) {
     c->fn = fn;
     return (W)(intptr_t)c;
 }
-void rt_init_capture(W o, int64_t i, W v) { AS(Clo, o)->c[i] = v; }
+void rt_init_capture(W o, int64_t i, W v) {
+    AS(Clo, o)->c[i] = v;
+    if (IS_PTR(v) && HDR(v)->mut) HDR(o)->mut = 1;
+}
 
 /* Field `i` of a constructor, or captured variable `i` of a closure: an owned reference. */
 W rt_field(int32_t fid, W o, int64_t i) {
@@ -368,8 +443,8 @@ static void *run_main(void *arg) {
     if (chk && strcmp(chk, "1") == 0) {
         for (int64_t i = 0; i < alang_global_count; i++)
             if (*alang_global_states[i] == 2) rt_dec(*alang_global_vals[i]);
-        if (live != 0) {
-            fprintf(stderr, "error[internal]: %lld objects leaked\n", (long long)live);
+        if (live_total() != 0) {
+            fprintf(stderr, "error[internal]: %lld objects leaked\n", (long long)live_total());
             exit(101);
         }
     }

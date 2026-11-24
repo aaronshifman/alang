@@ -18,11 +18,17 @@ use crate::ty::{Scheme, SchemeVar, Ty, subst_gen};
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
 /// else can refer to it, so this is sound even when it is not a syntactic value.
 pub fn check_expr(env: &Env, e: &Expr) -> Result<CheckedDef, Vec<Diagnostic>> {
+    check_expr_at(env, e, "expr")
+}
+
+/// `check_expr`, with diagnostic paths rooted at `root` (a spec's property is rooted at
+/// `target/prop/body`).
+pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<Diagnostic>> {
     let mut ck = Checker::new(env);
-    ck.current_def = "expr".to_string();
+    ck.current_def = root.to_string();
     ck.level = 1;
     let (core, ty) = ck
-        .synth(e, None, &AstPath::root("expr"))
+        .synth(e, None, &AstPath::root(root))
         .map_err(|d| vec![d])?;
     ck.level = 0;
     let q = ck.tvs.quantifiable(&ty, 0);
@@ -36,7 +42,7 @@ pub fn check_expr(env: &Env, e: &Expr) -> Result<CheckedDef, Vec<Diagnostic>> {
     let ty = fin.ty(&ty);
     let (body, tyvars) = fin.finish(core);
     Ok(CheckedDef {
-        name: "expr".to_string(),
+        name: root.to_string(),
         scheme: Scheme {
             vars: scheme.vars,
             ty,

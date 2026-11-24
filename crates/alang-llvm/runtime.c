@@ -1540,6 +1540,30 @@ static int valid_utf8(const unsigned char *b, size_t n) {
     return 1;
 }
 
+/* ---- the blocking file pool (spec §5.3, A3) ----------------------------------------------- */
+/* File and stdin IO runs on ALANG_IO_THREADS pool threads (1..=64, default 4), so a task waiting
+ * on IO parks and its worker runs other tasks. A pool thread does only syscalls and malloc: it
+ * never touches the alang heap and never faults. The task builds alang values once it resumes. */
+enum { REQ_READ_FILE, REQ_WRITE, REQ_APPEND, REQ_LIST_DIR, REQ_STAT, REQ_READ_LINE };
+typedef struct Req {
+    int kind;
+    const char *path, *data; size_t dlen;      /* borrowed from the parked task's frame */
+    int err;                                   /* errno, -1 for a short write, or 0 */
+    int oom;                                   /* malloc failed: the task faults */
+    char *buf; size_t len;                     /* READ_FILE, READ_LINE (buf NULL: end of input) */
+    char **names; size_t n;                    /* LIST_DIR */
+    struct stat st;                            /* STAT */
+    Lock lock;                                 /* held by the task until it has switched out */
+    Task *t;
+    struct Req *next;
+} Req;
+static pthread_mutex_t pool_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_cv = PTHREAD_COND_INITIALIZER;
+static Req *pool_head, *pool_tail;
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+
+/* stdin's buffer, touched only by pool threads under in_mx. */
+static pthread_mutex_t in_mx = PTHREAD_MUTEX_INITIALIZER;
 static char ibuf[1 << 16];
 static size_t ipos, iend;
 static int ieof;
@@ -1555,33 +1579,168 @@ static int in_fill(void) {
         return 1;
     }
 }
+static void req_read_line(Req *r) {
+    pthread_mutex_lock(&in_mx);
+    char *line = NULL;
+    size_t len = 0, cap = 0;
+    for (;;) {
+        if (ipos == iend && !in_fill()) break;
+        char *nl = memchr(ibuf + ipos, '\n', iend - ipos);
+        size_t n = nl ? (size_t)(nl - (ibuf + ipos)) : iend - ipos;
+        if (len + n + 1 > cap) {
+            cap = (len + n + 1) * 2;
+            char *g = realloc(line, cap);
+            if (!g) { r->oom = 1; break; }
+            line = g;
+        }
+        memcpy(line + len, ibuf + ipos, n);
+        len += n;
+        ipos += n;
+        if (nl) { ipos++; break; }
+    }
+    pthread_mutex_unlock(&in_mx);
+    r->buf = line; /* non-NULL once any byte (or newline) was read */
+    r->len = len;
+}
+static void req_read_file(Req *r) {
+    FILE *f = fopen(r->path, "rb");
+    if (!f) { r->err = errno; return; }
+    char *buf = NULL;
+    size_t len = 0, cap = 0, n;
+    enum { CHUNK = 65536 };
+    char *chunk = malloc(CHUNK);
+    if (!chunk) { fclose(f); r->oom = 1; return; }
+    while ((n = fread(chunk, 1, CHUNK, f)) > 0) {
+        if (len + n > cap) {
+            cap = (len + n) * 2;
+            char *g = realloc(buf, cap);
+            if (!g) { r->oom = 1; break; }
+            buf = g;
+        }
+        memcpy(buf + len, chunk, n);
+        len += n;
+    }
+    r->err = ferror(f) ? errno : 0;
+    free(chunk);
+    fclose(f);
+    r->buf = buf;
+    r->len = len;
+}
+static void req_write(Req *r) {
+    int fd = open(r->path, O_WRONLY | O_CREAT | O_CLOEXEC | (r->kind == REQ_APPEND ? O_APPEND : O_TRUNC), 0666);
+    if (fd < 0) { r->err = errno; return; }
+    const char *b = r->data;
+    size_t n = r->dlen;
+    while (n > 0) {
+        ssize_t w = write(fd, b, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0) { r->err = errno; close(fd); return; }
+        if (w == 0) { r->err = -1; close(fd); return; }
+        b += w;
+        n -= (size_t)w;
+    }
+    if (close(fd) != 0) r->err = errno;
+}
+static void req_list_dir(Req *r) {
+    DIR *d = opendir(r->path);
+    if (!d) { r->err = errno; return; }
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *e;
+    errno = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            char **g = realloc(names, cap * sizeof *names);
+            if (!g) { r->oom = 1; break; }
+            names = g;
+        }
+        names[n] = strdup(e->d_name);
+        if (!names[n]) { r->oom = 1; break; }
+        n++;
+        errno = 0;
+    }
+    r->err = r->oom ? 0 : errno;
+    closedir(d);
+    r->names = names;
+    r->n = n;
+}
+static void req_perform(Req *r) {
+    switch (r->kind) {
+    case REQ_READ_FILE: req_read_file(r); break;
+    case REQ_WRITE:
+    case REQ_APPEND: req_write(r); break;
+    case REQ_LIST_DIR: req_list_dir(r); break;
+    case REQ_STAT: if (stat(r->path, &r->st) != 0) r->err = errno; break;
+    case REQ_READ_LINE: req_read_line(r); break;
+    }
+}
+static void *pool_main(void *arg) {
+    (void)arg;
+    thr_register();
+    for (;;) {
+        pthread_mutex_lock(&pool_mx);
+        while (!pool_head) pthread_cond_wait(&pool_cv, &pool_mx);
+        Req *r = pool_head;
+        pool_head = r->next;
+        if (!pool_head) pool_tail = NULL;
+        pthread_mutex_unlock(&pool_mx);
+        req_perform(r);
+        Task *t = r->t;
+        lock(&r->lock); /* the task has switched out once this succeeds (A15) */
+        unlock(&r->lock);
+        inject(t); /* `r` may be gone from here on: it lives on the task's stack */
+        atomic_fetch_sub(&pending, 1); /* after the wake is visible (A11) */
+    }
+    return NULL;
+}
+static void pool_start(void) {
+    const char *e = getenv("ALANG_IO_THREADS");
+    char *end = NULL;
+    long n = e ? strtol(e, &end, 10) : 0;
+    if (!e || !*e || *end || n < 1 || n > 64) n = 4;
+    for (long i = 0; i < n; i++) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, pool_main, NULL) != 0) {
+            fputs("error[eval.thread]: cannot start the file pool\n", stderr);
+            _exit(101);
+        }
+        pthread_detach(th);
+    }
+}
+/* Runs `r` on the pool and parks until it is done. `r` lives on the task's stack. A request is
+ * finished exactly once and nothing else wakes its task in C3, so there is no re-check loop. */
+static void pool_run(Req *r, const char *what, int32_t fid) {
+    pthread_once(&pool_once, pool_start);
+    r->t = cur_task();
+    atomic_fetch_add(&pending, 1);
+    lock(&r->lock);
+    pthread_mutex_lock(&pool_mx);
+    r->next = NULL;
+    if (pool_tail) pool_tail->next = r; else pool_head = r;
+    pool_tail = r;
+    pthread_cond_signal(&pool_cv);
+    pthread_mutex_unlock(&pool_mx);
+    park(&r->lock, what, fid);
+}
+
 W rt_p_read_line(int32_t fid, W u) {
     yield_point(fid);
     (void)u;
     pthread_mutex_lock(&out_mx);
     out_flush(); /* a prompt is visible before we block */
     pthread_mutex_unlock(&out_mx);
-    char *line = NULL;
-    size_t len = 0, cap = 0;
-    int any = 0;
-    for (;;) {
-        if (ipos == iend && !in_fill()) break;
-        any = 1;
-        char *nl = memchr(ibuf + ipos, '\n', iend - ipos);
-        size_t n = nl ? (size_t)(nl - (ibuf + ipos)) : iend - ipos;
-        if (len + n + 1 > cap) { cap = (len + n + 1) * 2; line = realloc(line, cap); if (!line) OOM(fid); }
-        memcpy(line + len, ibuf + ipos, n);
-        len += n;
-        ipos += n;
-        if (nl) { ipos++; break; }
-    }
-    if (!any) { free(line); return mk_ctor0(P_NONE); }
-    if (!valid_utf8((const unsigned char *)(line ? line : ""), len)) {
-        free(line);
+    Req r = { .kind = REQ_READ_LINE };
+    pool_run(&r, "read-line", fid);
+    if (r.oom) { free(r.buf); OOM(fid); }
+    if (!r.buf) return mk_ctor0(P_NONE);
+    if (!valid_utf8((const unsigned char *)r.buf, r.len)) {
+        free(r.buf);
         rt_fault(fid, "eval.io", "cannot read stdin: stdin did not contain valid UTF-8");
     }
-    W s = mk_str(fid, line ? line : "", (int64_t)len);
-    free(line);
+    W s = mk_str(fid, r.buf, (int64_t)r.len);
+    free(r.buf);
     return mk_ctor1(fid, P_SOME, s);
 }
 static int has_nul(Str *s) { return (int64_t)strlen(s->b) != s->len; }
@@ -1626,44 +1785,23 @@ W rt_p_read_file(int32_t fid, W p) {
     pthread_mutex_lock(&out_mx);
     out_flush(); /* output so far is visible before a read that may block (a fifo, a terminal) */
     pthread_mutex_unlock(&out_mx);
-    FILE *f = fopen(path->b, "rb");
-    if (!f) return io_err(fid, errno);
-    char *buf = NULL;
-    size_t len = 0, cap = 0, n;
-    enum { CHUNK = 65536 };
-    char *chunk = malloc(CHUNK);
-    if (!chunk) OOM(fid);
-    while ((n = fread(chunk, 1, CHUNK, f)) > 0) {
-        if (len + n > cap) { cap = (len + n) * 2; buf = realloc(buf, cap); if (!buf) OOM(fid); }
-        memcpy(buf + len, chunk, n);
-        len += n;
-    }
-    int e = ferror(f) ? errno : 0;
-    free(chunk);
-    fclose(f);
+    Req q = { .kind = REQ_READ_FILE, .path = path->b };
+    pool_run(&q, "read-file", fid);
+    if (q.oom) { free(q.buf); OOM(fid); }
     W r;
-    if (e) r = io_err(fid, e);
-    else if (!valid_utf8((const unsigned char *)(buf ? buf : ""), len)) r = io_other(fid, "invalid utf-8");
-    else r = mk_ctor1(fid, P_OK, mk_str(fid, buf ? buf : "", (int64_t)len));
-    free(buf);
+    if (q.err) r = io_err(fid, q.err);
+    else if (!valid_utf8((const unsigned char *)(q.buf ? q.buf : ""), q.len)) r = io_other(fid, "invalid utf-8");
+    else r = mk_ctor1(fid, P_OK, mk_str(fid, q.buf ? q.buf : "", (int64_t)q.len));
+    free(q.buf);
     return r;
 }
 static W write_file(int32_t fid, W p, W s, int append) {
     Str *path = want_str(fid, p), *x = want_str(fid, s);
     if (has_nul(path)) return io_other(fid, NUL_PATH);
-    int fd = open(path->b, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC), 0666);
-    if (fd < 0) return io_err(fid, errno);
-    const char *b = x->b;
-    size_t n = (size_t)x->len;
-    while (n > 0) {
-        ssize_t r = write(fd, b, n);
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0) { int e = errno; close(fd); return io_err(fid, e); }
-        if (r == 0) { close(fd); return io_other(fid, "failed to write whole buffer"); }
-        b += r;
-        n -= (size_t)r;
-    }
-    if (close(fd) != 0) return io_err(fid, errno);
+    Req q = { .kind = append ? REQ_APPEND : REQ_WRITE, .path = path->b, .data = x->b, .dlen = (size_t)x->len };
+    pool_run(&q, append ? "append-file" : "write-file", fid);
+    if (q.err == -1) return io_other(fid, "failed to write whole buffer");
+    if (q.err) return io_err(fid, q.err);
     return mk_ctor1(fid, P_OK, UNIT);
 }
 W rt_p_write_file(int32_t fid, W p, W s) {
@@ -1679,27 +1817,20 @@ W rt_p_list_dir(int32_t fid, W p) {
     yield_point(fid);
     Str *path = want_str(fid, p);
     if (has_nul(path)) return io_other(fid, NUL_PATH);
-    DIR *d = opendir(path->b);
-    if (!d) return io_err(fid, errno);
-    char **names = NULL;
-    size_t n = 0, cap = 0;
-    struct dirent *e;
-    errno = 0;
-    while ((e = readdir(d)) != NULL) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        if (n == cap) { cap = cap ? cap * 2 : 16; names = realloc(names, cap * sizeof *names); if (!names) OOM(fid); }
-        names[n] = strdup(e->d_name);
-        if (!names[n]) OOM(fid);
-        n++;
-        errno = 0;
+    Req q = { .kind = REQ_LIST_DIR, .path = path->b };
+    pool_run(&q, "list-dir", fid);
+    char **names = q.names;
+    size_t n = q.n;
+    if (q.oom) {
+        for (size_t i = 0; i < n; i++) free(names[i]);
+        free(names);
+        OOM(fid);
     }
-    int err = errno;
-    closedir(d);
     W r;
     int bad = 0;
     for (size_t i = 0; i < n; i++)
         if (!valid_utf8((const unsigned char *)names[i], strlen(names[i]))) bad = 1;
-    if (err) r = io_err(fid, err);
+    if (q.err) r = io_err(fid, q.err);
     else if (bad) r = io_other(fid, "invalid utf-8");
     else {
         if (n > 1) qsort(names, n, sizeof *names, cmp_cstr);
@@ -1715,8 +1846,10 @@ W rt_p_file_info(int32_t fid, W p) {
     yield_point(fid);
     Str *path = want_str(fid, p);
     if (has_nul(path)) return io_other(fid, NUL_PATH);
-    struct stat st;
-    if (stat(path->b, &st) != 0) return io_err(fid, errno);
+    Req q = { .kind = REQ_STAT, .path = path->b };
+    pool_run(&q, "file-info", fid);
+    if (q.err) return io_err(fid, q.err);
+    struct stat st = q.st;
 #ifdef __APPLE__
     int64_t ts = st.st_mtimespec.tv_sec, tn = st.st_mtimespec.tv_nsec;
 #else

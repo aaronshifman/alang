@@ -77,12 +77,21 @@ fn interp(c: &alang_store::Codebase) -> Result<String, String> {
 }
 
 /// `src` prints the same natively (1, 2 and 8 workers, several runs each) as in the interpreter.
-fn agrees(src: &str) -> String {
+/// When `fresh` is given, that directory is emptied before every run, interpreter and native alike.
+fn agrees_with(src: &str, fresh: Option<&std::path::Path>) -> String {
+    let reset = || {
+        if let Some(d) = fresh {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+    };
     let c = codebase(src);
+    reset();
     let want = interp(&c).unwrap_or_else(|code| panic!("interpreter faulted: {code}"));
     let b = build_main(&c);
     for threads in [1, 2, 8] {
         for _ in 0..if threads == 1 { 1 } else { 5 } {
+            reset();
             let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
             assert_eq!(
                 (r.stdout.as_str(), r.stderr.as_str(), r.code),
@@ -92,6 +101,14 @@ fn agrees(src: &str) -> String {
         }
     }
     want
+}
+
+fn agrees(src: &str) -> String {
+    agrees_with(src, None)
+}
+
+fn agrees_in(src: &str, dir: &std::path::Path) -> String {
+    agrees_with(src, Some(dir))
 }
 
 const LISTS: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
@@ -342,4 +359,79 @@ fn sleeping_tasks_overlap() {
             t.elapsed()
         );
     }
+}
+
+#[test]
+fn file_io_from_many_tasks() {
+    if !have_clang() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("alang-conc-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.display();
+    let src = format!(
+        "{LISTS}(def len (fn (r) (match r ((Ok s) (string-length s)) ((Err e) -1000))))\n\
+         (def one (fn (k) (let ((p (string-append \"{d}/f\" (show k))) \
+            (a (write-file p \"abc\")) (b (append-file p (show k))) (n (len (read-file p))) \
+            (i (match (file-info p) ((Ok (FileInfo size isdir mt)) size) ((Err e) -1)))) \
+            (+ n i))))\n\
+         (def main (fn () (let ((total (scope (fn (s) (sum (await-all (spawn-all s one (range 0 16))))))) \
+            (l (match (list-dir \"{d}\") ((Ok a) (array-length a)) ((Err e) -1)))) \
+            (println (show (Pair total l))))))"
+    );
+    // Each file holds "abc" then k: 3 + digits(k) bytes, read back and stat'ed: 2 * (40 + 30) = 140.
+    assert_eq!(agrees_in(&src, &dir), "(Pair 140 16)\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A task blocked in read-line does not stop the others (it waits on the pool, not a worker).
+#[test]
+fn read_line_does_not_block_a_worker() {
+    if !have_clang() {
+        return;
+    }
+    // The root sleeps so the reader starts (and blocks) first; the second sleep flushes stdout.
+    let src = "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (read-line)))) \
+        (v (sleep 50)) (u (println \"other tasks run\")) (w (sleep 1))) (await t)))))) \
+        (println (show x)))))";
+    let b = build_main(&codebase(src));
+    let mut child = std::process::Command::new(&b.path)
+        .env("ALANG_THREADS", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = child.stdout.take().unwrap();
+    // The conversation runs on a thread; the watchdog below kills the child if it stalls, which
+    // ends the conversation's reads too.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let talk = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        // With one worker, the line below only appears if read-line released the worker.
+        let mut buf = [0u8; 16];
+        out.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"other tasks run\n");
+        stdin.write_all(b"hello\n").unwrap();
+        drop(stdin);
+        let mut rest = String::new();
+        out.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "(Some \"hello\")\n");
+        let _ = tx.send(());
+    });
+    let r = rx.recv_timeout(std::time::Duration::from_secs(60));
+    if r == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = talk.join();
+        panic!("read-line blocked the only worker (killed after 60 s)");
+    }
+    // A failed assertion in the conversation surfaces here.
+    if let Err(e) = talk.join() {
+        let _ = child.kill();
+        let _ = child.wait();
+        std::panic::resume_unwind(e);
+    }
+    assert!(child.wait().unwrap().success());
 }

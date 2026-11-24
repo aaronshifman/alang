@@ -50,7 +50,8 @@ pub enum Obj {
 struct Slot {
     count: u32,
     /// Whether a Ref or Array is reachable from the object, fixed when it is allocated: its
-    /// children never change except inside a Ref or Array, which have the bit anyway (§4.3).
+    /// children never change except inside a Ref or Array, which have the bit anyway, or a Chan,
+    /// Mutex or Task, whose incoming values are checked at the task boundary instead (§4.3).
     mutable: bool,
     obj: Obj,
 }
@@ -146,6 +147,8 @@ impl Heap {
         }
     }
 
+    /// Only a Ref, Array, Chan, Mutex or Task may be changed in place: the mutable bit of a
+    /// constructor or closure is fixed at allocation.
     pub fn get_mut(&mut self, w: Word) -> Option<&mut Obj> {
         match w.decode() {
             Decoded::Ptr(i) => self.objs.get_mut(i)?.as_mut().map(|s| &mut s.obj),

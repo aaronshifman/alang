@@ -68,6 +68,8 @@ Namespaces: names may be dotted (geo.area); a data type's constructors share its
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
   is private to geo. Tools that take a name (view, update, rename, dependents, notes, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float).
+Libraries: `libs` lists them (every new image has lib.std); `lib_install`/`lib_upgrade`/`lib_remove` manage them. Library names (lib.NAME.…) are read-only (`lib.read_only`); a library's
+  own dependencies (lib.NAME.lib.…) are hidden from short names. After `lib_upgrade`, fix `todo` entries (`lib.upgraded`, `lib.removed`). `ls`/`find` hide libraries and internal names unless given `namespace` or include_libs.
 
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
@@ -388,13 +390,13 @@ mod tests {
 
     #[test]
     fn the_instructions_fit() {
-        assert!(INSTRUCTIONS.lines().count() <= 63);
+        assert!(INSTRUCTIONS.lines().count() <= 65);
     }
 
     #[test]
     fn instructions_mention_refines() {
         assert!(INSTRUCTIONS.contains("(refines "), "{INSTRUCTIONS}");
         assert!(INSTRUCTIONS.contains("via"));
-        assert!(INSTRUCTIONS.lines().count() <= 63);
+        assert!(INSTRUCTIONS.lines().count() <= 65);
     }
 }

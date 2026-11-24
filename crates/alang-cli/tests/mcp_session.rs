@@ -517,3 +517,95 @@ fn a_human_locks_and_the_agent_works_within_it() {
     assert!(!String::from_utf8_lossy(&o.stdout).contains("drifted"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_library_is_installed_and_upgraded_in_a_session() {
+    let dir = std::env::temp_dir().join(format!("alang-mcp-lib-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.alang");
+
+    // Build the two bundles with the CLI: v2 changes `area`'s type incompatibly.
+    for (n, body) in [
+        ("1", "(def area (fn (r) (*. r r)))"),
+        ("2", "(def area (fn (r) (<. 0.0 r)))"),
+    ] {
+        let dev = dir.join(format!("dev{n}.db"));
+        let devs = dev.to_str().unwrap();
+        let src = dir.join(format!("geo{n}.alang"));
+        std::fs::write(&src, format!("(namespace geo)\n{body}")).unwrap();
+        let o = cli(&["define", "--codebase", devs, src.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        // Bundles sit beside the session's codebase (`pack` resolves against the cwd).
+        let packed = dir.join(format!("geo{n}"));
+        let bundle = packed.to_str().unwrap();
+        let o = cli(&[
+            "lib",
+            "pack",
+            "--codebase",
+            devs,
+            "geo",
+            bundle,
+            "--version",
+            n,
+        ]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(packed.exists(), "bundle {packed:?} missing");
+    }
+
+    let mut s = Session::start(&db);
+    s.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-lib-test", "version": "0" }
+        }),
+    );
+    s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    s.ok("lib_install", json!({ "bundle": "geo1" }));
+    let libs = s.ok("libs", json!({})).to_string();
+    assert!(libs.contains("lib.std"), "{libs}");
+    assert!(libs.contains("lib.geo"), "{libs}");
+
+    s.ok(
+        "define",
+        json!({ "source": "(use geo)\n(def big (fn (r) (+. 1.0 (area r))))" }),
+    );
+    s.ok(
+        "lib_upgrade",
+        json!({ "mount": "lib.geo", "bundle": "geo2" }),
+    );
+    let todo = s.ok("todo", json!({}));
+    let items = todo.as_array().cloned().unwrap_or_else(|| {
+        todo["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| panic!("{todo}"))
+    });
+    let big = items
+        .iter()
+        .find(|t| t["name"] == "big")
+        .unwrap_or_else(|| panic!("no todo for big: {todo}"));
+    assert!(
+        big["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("lib.upgraded: "),
+        "{big}"
+    );
+
+    s.ok(
+        "update",
+        json!({ "name": "big", "source": "(use geo)\n(def big (fn (r) (area r)))" }),
+    );
+    let todo = s.ok("todo", json!({}));
+    let empty = todo.as_array().is_some_and(|a| a.is_empty())
+        || todo["items"].as_array().is_some_and(|a| a.is_empty());
+    assert!(empty, "{todo}");
+
+    drop(s.stdin.take());
+    assert_eq!(s.child.wait().unwrap().code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

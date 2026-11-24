@@ -721,3 +721,313 @@ fn a_name_equal_to_a_mount_is_not_under_it() {
     d.update("lib.mylib", "(def lib.mylib 2)").unwrap();
     d.note_add("lib.mylib", "not in the library").unwrap();
 }
+
+/// `mylib` with `dbl`'s body `body_dbl`, extra forms `extra` in `mylib`, a law over `twice`, packed
+/// at `version`.
+fn lib_v(body_dbl: &str, extra: &str, version: &str) -> Bundle {
+    let mut c = cb();
+    c.define(&format!(
+        "(namespace mylib.internal)\n(def dbl (fn (n) {body_dbl}))"
+    ))
+    .unwrap();
+    c.define(&format!(
+        "(namespace mylib)\n(data Box (MkBox Int))\n(def unbox (fn (b) (match b ((MkBox n) n))))\n\
+         (def twice (fn (n) (internal.dbl n)))\n\
+         (law twice-dbl (fn (n) (eq (twice n) (internal.dbl n)))){extra}"
+    ))
+    .unwrap();
+    c.pack("mylib", None, Some(version)).unwrap()
+}
+
+fn user() -> Codebase {
+    let mut c = installed(&lib_v("(* 2 n)", "", "1"), None);
+    c.define("(def quad (fn (n) (twice (twice n))))\n(def boxed (unbox (MkBox 3)))")
+        .unwrap();
+    c
+}
+
+#[test]
+fn a_compatible_upgrade_moves_dependents() {
+    let mut c = user();
+    let old = c.view("quad").unwrap().item.hash;
+    let u = c
+        .upgrade(
+            "lib.mylib",
+            &lib_v("(+ n n)", "\n(def fresh 1)", "2"),
+            "test",
+            false,
+        )
+        .unwrap();
+    let changed: Vec<(Kind, &str)> = u
+        .changed
+        .iter()
+        .map(|x| (x.kind, x.name.as_str()))
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            (Kind::Term, "lib.mylib.internal.dbl"),
+            (Kind::Term, "lib.mylib.twice"),
+            (Kind::Law, "lib.mylib.twice-dbl")
+        ]
+    );
+    let twice = &u.changed[1];
+    assert_eq!(
+        (twice.old_type.as_str(), twice.new_type.as_str()),
+        ("(-> Int Int)", "(-> Int Int)")
+    );
+    assert_eq!(u.added, [(Kind::Term, "lib.mylib.fresh".to_string())]);
+    assert!(u.removed.is_empty());
+    let moved: Vec<&str> = u.moved.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(moved, ["quad"]);
+    assert!(u.todo.is_empty(), "{:?}", u.todo);
+    assert_ne!(c.view("quad").unwrap().item.hash, old);
+    let row = &c.libs().unwrap()[0];
+    assert_eq!(
+        (row.version.as_str(), row.state),
+        ("2", c.state_hash("lib.mylib").unwrap())
+    );
+    // The library stays read-only.
+    assert_eq!(
+        code(c.update("lib.mylib.fresh", "(def fresh 2)").map(drop)),
+        "lib.read_only"
+    );
+    assert!(c.todo().unwrap().is_empty());
+}
+
+#[test]
+fn an_incompatible_change_and_a_removal_go_to_todo() {
+    let mut c = user();
+    let boxed = c.view("boxed").unwrap().item.hash;
+    // `twice` now returns a Bool; `unbox` and the law are gone.
+    let mut dev = cb();
+    dev.define("(namespace mylib)\n(data Box (MkBox Int))\n(def twice (fn (n) (< 0 n)))")
+        .unwrap();
+    let v2 = dev.pack("mylib", None, Some("2")).unwrap();
+    let u = c.upgrade("lib.mylib", &v2, "test", false).unwrap();
+    let twice = u
+        .changed
+        .iter()
+        .find(|x| x.name == "lib.mylib.twice")
+        .unwrap();
+    assert_eq!(
+        (twice.old_type.as_str(), twice.new_type.as_str()),
+        ("(-> Int Int)", "(-> Int Bool)")
+    );
+    let reason = |n: &str| {
+        u.todo
+            .iter()
+            .find(|t| t.name == n)
+            .map(|t| t.reason.clone())
+            .unwrap_or_default()
+    };
+    assert!(reason("quad").starts_with("lib.upgraded: "), "{:?}", u.todo);
+    assert_eq!(
+        reason("boxed"),
+        "lib.removed: `lib.mylib.unbox` was removed from `lib.mylib`"
+    );
+    let removed: Vec<(Kind, &str)> = u.removed.iter().map(|(k, n)| (*k, n.as_str())).collect();
+    assert_eq!(
+        removed,
+        [
+            (Kind::Term, "lib.mylib.internal.dbl"),
+            (Kind::Term, "lib.mylib.unbox"),
+            (Kind::Law, "lib.mylib.twice-dbl")
+        ]
+    );
+    // The removed member still runs where it is used, and the todo rows are stored.
+    assert_eq!(c.view("boxed").unwrap().item.hash, boxed);
+    let stored: Vec<(String, String)> = c
+        .todo()
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.name, t.reason))
+        .collect();
+    assert!(
+        stored.contains(&("boxed".to_string(), reason("boxed"))),
+        "{stored:?}"
+    );
+    assert!(
+        stored.contains(&("quad".to_string(), reason("quad"))),
+        "{stored:?}"
+    );
+    assert_eq!(stored.len(), 2, "{stored:?}");
+}
+
+#[test]
+fn a_dry_run_changes_nothing() {
+    let mut c = user();
+    let before = (c.ls("").unwrap(), c.libs().unwrap(), c.todo().unwrap());
+    let u = c
+        .upgrade("lib.mylib", &lib_v("(+ n n)", "", "2"), "test", true)
+        .unwrap();
+    assert!(!u.changed.is_empty());
+    assert_eq!(u.moved.len(), 1);
+    assert_eq!(
+        (c.ls("").unwrap(), c.libs().unwrap(), c.todo().unwrap()),
+        before
+    );
+    // And the real one reports the same.
+    let real = c
+        .upgrade("lib.mylib", &lib_v("(+ n n)", "", "2"), "test", false)
+        .unwrap();
+    assert_eq!(real, u);
+}
+
+#[test]
+fn upgrading_to_the_same_state_is_a_no_op() {
+    let mut c = user();
+    let before = (c.ls("").unwrap(), c.libs().unwrap());
+    let u = c
+        .upgrade("lib.mylib", &lib_v("(* 2 n)", "", "1"), "test", false)
+        .unwrap();
+    assert_eq!(u, Upgrade::default());
+    assert_eq!((c.ls("").unwrap(), c.libs().unwrap()), before);
+}
+
+#[test]
+fn only_a_top_level_mount_can_be_upgraded() {
+    let mut c = cb();
+    let b = lib_v("(* 2 n)", "", "1");
+    assert_eq!(
+        code(c.upgrade("lib.mylib", &b, "t", false)),
+        "lib.not_found"
+    );
+    let mut dev = cb();
+    dev.install(&b, Some("app.lib.mylib"), "t").unwrap();
+    dev.define("(namespace app)\n(def x (lib.mylib.twice 1))")
+        .unwrap();
+    c.install(&dev.pack("app", None, Some("1")).unwrap(), None, "t")
+        .unwrap();
+    assert_eq!(
+        code(c.upgrade("lib.app.lib.mylib", &b, "t", false)),
+        "lib.read_only"
+    );
+}
+
+/// `b` packs a library `b` whose `base` is `base`; `mk` packs `name` using it at `name.lib.b`.
+fn b_at(base: &str, version: &str) -> Bundle {
+    let mut devb = cb();
+    devb.define(&format!(
+        "(namespace b)\n(def base {base})\n(def inc (fn (x) (+ x base)))"
+    ))
+    .unwrap();
+    devb.pack("b", None, Some(version)).unwrap()
+}
+
+fn on_b(name: &str, b: &Bundle) -> Bundle {
+    let mut d = cb();
+    d.install(b, Some(&format!("{name}.lib.b")), "t").unwrap();
+    d.define(&format!("(namespace {name})\n(def top (lib.b.inc 1))"))
+        .unwrap();
+    d.pack(name, None, Some("1")).unwrap()
+}
+
+#[test]
+fn an_upgrade_never_moves_another_mounts_shared_code() {
+    // lib.a and lib.c both bundle b@1 (shared groups); upgrading lib.a's b must leave lib.c's.
+    let b1 = b_at("41", "1");
+    let mut c = cb();
+    c.install(&on_b("a", &b1), None, "t").unwrap();
+    c.install(&on_b("c", &b1), None, "t").unwrap();
+    assert_eq!(
+        c.view("lib.c.lib.b.inc").unwrap().item.hash,
+        c.view("lib.a.lib.b.inc").unwrap().item.hash
+    );
+    let c_inc = c.view("lib.c.lib.b.inc").unwrap().item.hash;
+    let c_top = c.view("lib.c.top").unwrap().item.hash;
+    let u = c
+        .upgrade("lib.a", &on_b("a", &b_at("0", "2")), "t", false)
+        .unwrap();
+    assert!(u.moved.is_empty() && u.todo.is_empty(), "{u:?}");
+    assert_eq!(c.view("lib.c.lib.b.inc").unwrap().item.hash, c_inc);
+    assert_eq!(c.view("lib.c.top").unwrap().item.hash, c_top);
+    assert_ne!(c.view("lib.a.lib.b.inc").unwrap().item.hash, c_inc);
+    for l in c.libs().unwrap() {
+        assert_eq!(l.state, c.state_hash(&l.mount).unwrap(), "{}", l.mount);
+    }
+    assert_eq!(
+        c.libs()
+            .unwrap()
+            .iter()
+            .find(|l| l.mount == "lib.a.lib.b")
+            .unwrap()
+            .version,
+        "2"
+    );
+    // A dependency at a new state alone is an upgrade, though the top state is the same.
+    assert!(c.todo().unwrap().is_empty());
+}
+
+#[test]
+fn a_user_update_never_moves_or_flags_mounted_code() {
+    let shared = || {
+        let mut c = installed(&b_at("41", "1"), None);
+        // The user's own copies share their groups with the library's.
+        c.define("(def base 41)\n(def inc (fn (x) (+ x base)))")
+            .unwrap();
+        let lib_inc = c.view("lib.b.inc").unwrap().item.hash;
+        assert_eq!(c.view("inc").unwrap().item.hash, lib_inc);
+        (c, lib_inc)
+    };
+    let (mut c, lib_inc) = shared();
+    let u = c.update("base", "(def base 0)").unwrap();
+    let moved: Vec<&str> = u.moved.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(moved, ["base", "inc"]);
+    assert_eq!(c.view("lib.b.inc").unwrap().item.hash, lib_inc);
+    let (mut c, lib_inc) = shared();
+    let u = c.update("base", "(def base true)").unwrap();
+    let todo: Vec<&str> = u.todo.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(todo, ["inc"]);
+    let stored: Vec<String> = c.todo().unwrap().into_iter().map(|t| t.name).collect();
+    assert_eq!(stored, ["inc"]);
+    assert_eq!(c.view("lib.b.inc").unwrap().item.hash, lib_inc);
+    assert_eq!(c.libs().unwrap()[0].state, c.state_hash("lib.b").unwrap());
+}
+
+#[test]
+fn a_locked_user_law_over_library_code_drifts_after_an_upgrade() {
+    let mut c = user();
+    c.define("(law twice-even (fn (n) (eq (% (twice n) 2) 0)))")
+        .unwrap();
+    c.lock("twice-even").unwrap();
+    c.upgrade("lib.mylib", &lib_v("(+ n n)", "", "2"), "test", false)
+        .unwrap();
+    assert_eq!(
+        c.lock_state(Kind::Law, "twice-even").unwrap(),
+        Some(LockState::Drifted)
+    );
+    let drift: Vec<String> = c
+        .todo()
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.reason.starts_with("spec.locked_drift"))
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(drift, ["twice-even"]);
+}
+
+#[test]
+fn an_upgrade_replaces_the_librarys_notes() {
+    let mut dev = cb();
+    dev.define(MYLIB_INTERNAL).unwrap();
+    dev.define(MYLIB).unwrap();
+    dev.note_add("mylib.twice", "old note").unwrap();
+    dev.note_add("mylib.unbox", "goes away").unwrap();
+    let mut c = installed(&dev.pack("mylib", None, Some("1")).unwrap(), None);
+    dev.note_delete("mylib.unbox", 1).unwrap();
+    dev.note_add("mylib.twice", "new note").unwrap();
+    dev.update("mylib.internal.dbl", "(def dbl (fn (n) (+ n n)))")
+        .unwrap();
+    c.upgrade(
+        "lib.mylib",
+        &dev.pack("mylib", None, Some("2")).unwrap(),
+        "t",
+        false,
+    )
+    .unwrap();
+    let texts =
+        |n: &str| -> Vec<String> { c.notes(n).unwrap().into_iter().map(|n| n.text).collect() };
+    assert_eq!(texts("lib.mylib.twice"), ["old note", "new note"]);
+    assert!(texts("lib.mylib.unbox").is_empty());
+}

@@ -495,6 +495,18 @@ pub(crate) fn clear_todo(conn: &Connection, kind: Kind, name: &str) -> DbResult<
     Ok(())
 }
 
+/// Deletes every note on `(kind, name)` and its id counter.
+pub(crate) fn delete_notes(conn: &Connection, kind: Kind, name: &str) -> DbResult<()> {
+    for table in ["notes", "note_seq"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE kind = ?1 AND name = ?2"),
+            params![kind.as_str(), name],
+        )
+        .map_err(internal)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn in_todo(conn: &Connection, kind: Kind, name: &str) -> DbResult<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM todo WHERE kind = ?1 AND name = ?2)",

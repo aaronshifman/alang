@@ -596,7 +596,7 @@ fn describe(ds: &[Diagnostic]) -> String {
 }
 
 /// Records `reason` for every name in `names`, replacing any earlier entry for the same name.
-fn add_todo(
+pub(crate) fn add_todo(
     conn: &Connection,
     todo: &mut Vec<TodoItem>,
     kind: Kind,
@@ -676,7 +676,7 @@ fn stale_cycle(conn: &Connection, p: &Prepared, old: &[MemberRef]) -> DbResult<O
 }
 
 /// The most group moves one propagation may make before it is taken to be looping.
-fn move_cap(conn: &Connection) -> DbResult<usize> {
+pub(crate) fn move_cap(conn: &Connection) -> DbResult<usize> {
     let n = names(conn, Kind::Data)?.len() + names(conn, Kind::Term)?.len();
     Ok(10 * n + 100)
 }
@@ -714,11 +714,17 @@ fn update_cycle(counts: &HashMap<(Kind, String), usize>) -> Diagnostic {
 /// A group whose new version would depend on its own current version (through old versions of
 /// other names, which the hash graph does not see as a cycle) is not moved but goes to todo. As
 /// a backstop, more than `cap` group moves fail with `store.update_cycle`.
-fn propagate(
+///
+/// Names under a mount in `frozen` are never re-checked, moved or sent to todo (libraries plan
+/// D8): library code is read-only, and groups are shared by hash, so a library's group can also
+/// be bound to user names or to another mount's names. Only the other names of such a group are
+/// re-checked.
+pub(crate) fn propagate(
     conn: &Connection,
     moved: &mut Vec<Moved>,
     todo: &mut Vec<TodoItem>,
     cap: usize,
+    frozen: &[String],
 ) -> DbResult<()> {
     let mut moves = 0usize;
     let mut counts: HashMap<(Kind, String), usize> = HashMap::new();
@@ -739,7 +745,8 @@ fn propagate(
                 continue;
             };
             let kind = row.kind;
-            let group_names = names_pointing_to(conn, kind, &dep.hash)?;
+            let mut group_names = names_pointing_to(conn, kind, &dep.hash)?;
+            group_names.retain(|(n, _)| !frozen.iter().any(|m| crate::libs::under(m, n)));
             if group_names.is_empty() {
                 continue;
             }
@@ -925,7 +932,7 @@ fn explain_absorbed(ds: Vec<Diagnostic>, name: &str, absorbed: &[String]) -> Vec
 
 /// One entry per name, from its first old member to its last new one; names that ended where
 /// they started are dropped.
-fn merge_moves(moved: Vec<Moved>) -> Vec<Moved> {
+pub(crate) fn merge_moves(moved: Vec<Moved>) -> Vec<Moved> {
     let mut out: Vec<Moved> = Vec::new();
     for m in moved {
         match out
@@ -1213,7 +1220,12 @@ impl Codebase {
             Some(c) => c,
             None => move_cap(&tx).map_err(one)?,
         };
-        propagate(&tx, &mut moved, &mut todo, cap).map_err(one)?;
+        let frozen: Vec<String> = all_libs(&tx)
+            .map_err(one)?
+            .into_iter()
+            .map(|l| l.mount)
+            .collect();
+        propagate(&tx, &mut moved, &mut todo, cap, &frozen).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(Updated {
             moved: merge_moves(moved),
@@ -1765,7 +1777,7 @@ impl Codebase {
 
     /// Describes member `m` under `name` (a current name bound to it), or under its
     /// `Name#hash` display name when `name` is `None`.
-    fn item(
+    pub(crate) fn item(
         &self,
         view: &View,
         m: MemberRef,

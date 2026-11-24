@@ -1,13 +1,15 @@
 //! Libraries (namespaces spec §5): bundles, the `libs` table, install, upgrade and removal.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, params};
 
 use alang_syntax::{Diagnostic, Form};
 
-use crate::codebase::{Codebase, Source, stored_form};
-use crate::db::{DbResult, Kind, hash_of, internal, names, todos};
+use crate::codebase::{
+    Codebase, Moved, Source, TodoItem, add_todo, merge_moves, move_cap, propagate, stored_form,
+};
+use crate::db::{DbResult, Kind, MemberRef, hash_of, internal, names, todos};
 use crate::hash::Hash;
 use crate::notes::NoteSet;
 use crate::props::{spec_form, spec_target, stored_prop_form};
@@ -341,6 +343,213 @@ impl Codebase {
         let tx = self.conn.savepoint().map_err(internal)?;
         delete_libs(&tx, mount)?;
         tx.commit().map_err(internal)
+    }
+}
+
+/// A library name whose member changed in an upgrade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changed {
+    pub kind: Kind,
+    /// The full name.
+    pub name: String,
+    pub old_type: String,
+    pub new_type: String,
+}
+
+/// What an upgrade did (or, in a dry run, would do), with full names (namespaces spec §5.5).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Upgrade {
+    /// Library names (nested mounts' included) bound to a different member.
+    pub changed: Vec<Changed>,
+    pub added: Vec<(Kind, String)>,
+    pub removed: Vec<(Kind, String)>,
+    /// Dependents outside every mount that moved to the new members.
+    pub moved: Vec<Moved>,
+    /// Dependents outside every mount that need work: `lib.upgraded: …` or `lib.removed: …`.
+    pub todo: Vec<TodoItem>,
+}
+
+type Snapshot = BTreeMap<(Kind, String), (MemberRef, String)>;
+
+/// Every current name under `mount` with its member and its type text.
+fn snapshot(cb: &Codebase, mount: &str) -> DbResult<Snapshot> {
+    let view = load_view(&cb.conn, &[])?;
+    let mut out = BTreeMap::new();
+    for kind in Kind::ALL {
+        for (n, m) in names(&cb.conn, kind)? {
+            if under(mount, &n) {
+                let ty = cb.item(&view, m, kind, Some(n.clone()))?.type_text;
+                out.insert((kind, n), (m, ty));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Unbinds every name under `mount`, with its notes and todo rows, and deletes the `libs` rows
+/// of `mount` and its nested mounts. Old members stay in the store. Refuses with `spec.locked`,
+/// changing nothing, when any lock lies under `mount` (plan D20): a locked row never moves.
+pub(crate) fn unbind_mount(conn: &Connection, mount: &str, cause: &str) -> DbResult<()> {
+    for l in crate::locks::all_locks(conn)? {
+        let target = if l.kind == Kind::Spec {
+            spec_target(&l.name)
+        } else {
+            l.name.as_str()
+        };
+        if under(mount, target) {
+            crate::locks::refuse_locked_rename(conn, l.kind, &l.name)?;
+        }
+    }
+    for kind in Kind::ALL {
+        for (name, _) in names(conn, kind)? {
+            if under(mount, &name) {
+                crate::db::set_name(conn, kind, &name, None, cause)?;
+                crate::db::clear_todo(conn, kind, &name)?;
+                crate::db::delete_notes(conn, kind, &name)?;
+            }
+        }
+    }
+    delete_libs(conn, mount)
+}
+
+/// The current names outside every mount in `mounts` bound to a member that depends directly on
+/// `m`.
+fn users_of(conn: &Connection, m: MemberRef, mounts: &[String]) -> DbResult<Vec<(Kind, String)>> {
+    let mut out = Vec::new();
+    for dep in crate::db::dependents(conn, m)? {
+        let Some(row) = crate::db::member(conn, dep)? else {
+            continue;
+        };
+        for (n, r) in crate::db::names_pointing_to(conn, row.kind, &dep.hash)? {
+            if r == dep
+                && !mounts.iter().any(|mt| under(mt, &n))
+                && !out.contains(&(row.kind, n.clone()))
+            {
+                out.push((row.kind, n));
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl Codebase {
+    /// Moves the library at the top-level `mount` to bundle `b` (namespaces spec §5.5, plan D7):
+    /// its names are swapped in place, and the code outside every mount that used a changed
+    /// member is propagated as after an `update`. With `dry_run`, nothing is kept and only the
+    /// report is returned. A bundle at the mount's state, with dependencies at their states, is
+    /// a no-op.
+    pub fn upgrade(
+        &mut self,
+        mount: &str,
+        b: &Bundle,
+        source: &str,
+        dry_run: bool,
+    ) -> Result<Upgrade, Vec<Diagnostic>> {
+        let one = |d| vec![d];
+        let row = top_level(&self.conn, mount).map_err(one)?;
+        if row.state == b.manifest.state && self.same_deps(mount, b).map_err(one)? {
+            return Ok(Upgrade::default());
+        }
+        if dry_run {
+            return self
+                .scratch(|cb| cb.upgrade_in(mount, b, source))
+                .map_err(one)?;
+        }
+        self.atomically(|cb| cb.upgrade_in(mount, b, source))
+    }
+
+    /// Whether the mounts nested at `mount.lib.KEY` hold exactly `b`'s dependencies, at their
+    /// states, recursively.
+    fn same_deps(&self, mount: &str, b: &Bundle) -> DbResult<bool> {
+        let libs = all_libs(&self.conn)?;
+        let nested = format!("{mount}.lib");
+        let have: Vec<&Lib> = libs
+            .iter()
+            .filter(|l| relative(&nested, &l.mount).is_some_and(|r| !r.contains('.')))
+            .collect();
+        if have.len() != b.deps.len() {
+            return Ok(false);
+        }
+        for (key, dep) in &b.deps {
+            let m = format!("{nested}.{key}");
+            match have.iter().find(|l| l.mount == m) {
+                Some(l) if l.state == dep.manifest.state && self.same_deps(&m, dep)? => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// `upgrade` without its own savepoint: the caller's covers it, and must roll back on `Err`.
+    fn upgrade_in(
+        &mut self,
+        mount: &str,
+        b: &Bundle,
+        source: &str,
+    ) -> Result<Upgrade, Vec<Diagnostic>> {
+        let one = |d| vec![d];
+        let old = snapshot(self, mount).map_err(one)?;
+        unbind_mount(&self.conn, mount, "upgrade").map_err(one)?;
+        self.install_at(b, mount, source)?;
+        let new = snapshot(self, mount).map_err(one)?;
+        let mut up = Upgrade::default();
+        let mut moved = Vec::new();
+        for ((kind, n), (om, oty)) in &old {
+            match new.get(&(*kind, n.clone())) {
+                None => up.removed.push((*kind, n.clone())),
+                Some((nm, nty)) if nm != om => {
+                    up.changed.push(Changed {
+                        kind: *kind,
+                        name: n.clone(),
+                        old_type: oty.clone(),
+                        new_type: nty.clone(),
+                    });
+                    // Properties have no dependents.
+                    if !kind.is_prop() {
+                        moved.push(Moved {
+                            kind: *kind,
+                            name: n.clone(),
+                            old: Some(*om),
+                            new: *nm,
+                        });
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        up.added = new
+            .keys()
+            .filter(|k| !old.contains_key(*k))
+            .cloned()
+            .collect();
+        let mounts: Vec<String> = all_libs(&self.conn)
+            .map_err(one)?
+            .into_iter()
+            .map(|l| l.mount)
+            .collect();
+        let mut todo = Vec::new();
+        let cap = move_cap(&self.conn).map_err(one)?;
+        propagate(&self.conn, &mut moved, &mut todo, cap, &mounts).map_err(one)?;
+        for t in &mut todo {
+            t.reason = format!("lib.upgraded: {}", t.reason);
+            crate::db::set_todo(&self.conn, t.kind, &t.name, &t.reason).map_err(one)?;
+        }
+        for (kind, n) in &up.removed {
+            if kind.is_prop() {
+                continue;
+            }
+            let (m, _) = old[&(*kind, n.clone())];
+            let reason = format!("lib.removed: `{n}` was removed from `{mount}`");
+            for (uk, un) in users_of(&self.conn, m, &mounts).map_err(one)? {
+                add_todo(&self.conn, &mut todo, uk, &[(un, m)], &reason).map_err(one)?;
+            }
+        }
+        up.moved = merge_moves(moved)
+            .into_iter()
+            .filter(|m| !under(mount, &m.name))
+            .collect();
+        up.todo = todo;
+        Ok(up)
     }
 }
 
@@ -1096,6 +1305,38 @@ mod tests {
             assert!(c.libs().unwrap().is_empty());
             // Elsewhere is fine.
             c.install(&b, Some("lib.y"), "t").unwrap();
+        }
+    }
+
+    /// D20: an upgrade refuses, all or nothing, when a lock lies under the mount (only possible
+    /// after `unmount`, a lock, and the row put back, or by hand).
+    #[test]
+    fn an_upgrade_refuses_a_lock_under_the_mount() {
+        let pack = |body: &str| {
+            let mut dev = Codebase::open_in_memory().unwrap();
+            dev.define(&format!(
+                "(namespace x)\n(def id (fn (n) {body}))\n(law l (fn (n) (eq (id n) n)))\n\
+                 (spec id : (-> Int Int) (prop same (fn (n) (eq (id n) n))))"
+            ))
+            .unwrap();
+            dev.pack("x", None, Some("1")).unwrap()
+        };
+        let v2 = pack("(+ n 0)");
+        for lock in ["lib.x.l", "lib.x.id"] {
+            let mut c = Codebase::open_in_memory().unwrap();
+            c.install(&pack("n"), None, "t").unwrap();
+            c.unmount("lib.x").unwrap();
+            c.lock(lock).unwrap();
+            mount(&c, "lib.x", "x", "1");
+            let before = (c.ls("").unwrap(), c.libs().unwrap(), c.locks().unwrap());
+            for dry_run in [true, false] {
+                let ds = c.upgrade("lib.x", &v2, "t", dry_run).unwrap_err();
+                assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+                assert_eq!(
+                    (c.ls("").unwrap(), c.libs().unwrap(), c.locks().unwrap()),
+                    before
+                );
+            }
         }
     }
 

@@ -177,7 +177,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a data type or definition: its canonical source and its item. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results); a law gets \"checks\". A locked spec property or law also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\", \"helpers_unknown\"? (true when the approved version is not in this codebase, as after an import; moved_helpers is then empty)}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?: {\"source\", \"checks\", \"locks\"}, \"checks\"?, \"lock\"?, \"notes\"?}.", one_at_a_time!()),
+        description = concat!("Show a data type or definition: its source and its item. A namespaced name is shown under a `(namespace …)` header with short names. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results); a law gets \"checks\". A locked spec property or law also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\", \"helpers_unknown\"? (true when the approved version is not in this codebase, as after an import; moved_helpers is then empty)}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?: {\"source\", \"checks\", \"locks\"}, \"checks\"?, \"lock\"?, \"notes\"?}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -233,7 +233,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Move a whole namespace: every name in namespace OLD (at any depth) becomes `NEW.…`, data types with their constructors, specs and laws included. Hashes do not change; stored sources that mention them are rewritten. Result: {\"moved\": [{\"kind\", \"old\", \"new\"}]}.", one_at_a_time!()),
+        description = concat!("Move a whole namespace: every name in namespace OLD (at any depth) becomes `NEW.…`, data types with their constructors, specs and laws included. Hashes do not change; stored sources that mention them are rewritten. A locked spec property or law in it refuses the move with `spec.locked`. Result: {\"moved\": [{\"kind\", \"old\", \"new\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::RenameNamespaceParams>()
     )]
     async fn rename_namespace(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

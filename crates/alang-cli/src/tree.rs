@@ -1,5 +1,5 @@
-//! Codebases as text trees, for git: one canonical source file per name (`alang export` /
-//! `alang import`).
+//! Codebases as text trees, for git: one source file per name, a namespaced name under a
+//! `(namespace …)` header with short names (`alang export` / `alang import`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

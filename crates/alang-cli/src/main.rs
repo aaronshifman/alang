@@ -63,7 +63,7 @@ const USAGE: &str = "usage:
 
 `lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is.
 
-`export` writes one canonical source file per name under <dir> (for git), and notes as
+`export` writes one source file per name under <dir> (for git; a namespaced name under a `(namespace …)` header with short names), and notes as
 Markdown under <dir>/docs, and locks in <dir>/locks.txt; it refuses while `todo` has entries. `import` builds a new
 codebase file from such a directory.";
 

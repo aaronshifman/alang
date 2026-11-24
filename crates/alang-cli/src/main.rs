@@ -18,6 +18,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -168,6 +169,19 @@ fn item_line(i: &alang_store::Item) -> String {
     }
 }
 
+/// The check lines after a mutation. A check that errors or panics must not fail the mutation
+/// that already committed, so it becomes one `checks: unchecked (...)` line saying why.
+fn mutation_check_lines(
+    r: std::thread::Result<Result<Vec<alang_check::CheckResult>, Diagnostic>>,
+) -> Vec<String> {
+    let why = match r {
+        Ok(Ok(rs)) => return rs.iter().map(check_line).collect(),
+        Ok(Err(e)) => format!("{}: {}", e.code, e.message),
+        Err(_) => "internal: the checker panicked".to_string(),
+    };
+    vec![format!("checks: unchecked ({why})")]
+}
+
 fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
     let source = std::fs::read_to_string(file).map_err(|e| {
         fail(&[Diagnostic::new(
@@ -188,10 +202,9 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
             time: st.check_budget(default.time),
             ..default
         };
-        match alang_check::check(&mut st.cb, &scope, &cfg) {
-            Ok(rs) => lines.extend(rs.iter().map(check_line)),
-            Err(e) => lines.push(format!("checks: unchecked ({}: {})", e.code, e.message)),
-        }
+        lines.extend(mutation_check_lines(catch_unwind(AssertUnwindSafe(|| {
+            alang_check::check(&mut st.cb, &scope, &cfg)
+        }))));
         Ok(json!(lines))
     });
     let v = r.map_err(|ds| fail(&ds))?;
@@ -476,6 +489,23 @@ mod tests {
         assert_eq!(exit_status(255), 255);
         assert_eq!(exit_status(256), 255);
         assert_eq!(exit_status(-1), 255);
+    }
+
+    #[test]
+    fn a_failed_check_becomes_one_unchecked_line() {
+        let r =
+            std::panic::catch_unwind(|| -> Result<Vec<alang_check::CheckResult>, Diagnostic> {
+                panic!("x")
+            });
+        assert_eq!(
+            mutation_check_lines(r),
+            vec!["checks: unchecked (internal: the checker panicked)".to_string()]
+        );
+        assert_eq!(
+            mutation_check_lines(Ok(Err(Diagnostic::new("store.broken", "boom")))),
+            vec!["checks: unchecked (store.broken: boom)".to_string()]
+        );
+        assert!(mutation_check_lines(Ok(Ok(vec![]))).is_empty());
     }
 
     #[test]

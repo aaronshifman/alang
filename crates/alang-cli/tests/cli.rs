@@ -574,6 +574,54 @@ fn specs_and_laws_survive_export_and_import() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const REFINES_PROGRAM: &str = "(data (List a) (Nil) (Cons a (List a)))
+(def ins (fn (x xs) (match xs ((Nil) (Cons x (Nil)))
+  ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (ins x r)))))))
+(def isort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (ins x (isort r))))))
+(def fsort (fn (xs) (isort xs)))
+(data Bag (Bag (List Int)))
+(def unbag (fn (b) (match b ((Bag xs) xs))))
+(def ok? (fn (b) true))
+(def bag-sort (fn (b) (match b ((Bag xs) (Bag (isort xs))))))
+(refines agree fsort isort)
+(refines bagged bag-sort isort via unbag when ok?)
+";
+
+#[test]
+fn refines_survive_export_and_import_with_their_hashes() {
+    let dir = temp_dir("refines-export");
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, REFINES_PROGRAM).unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = alang(&["lock", "--codebase", db, "bagged"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let tree = dir.join("tree");
+    let tree = tree.to_str().unwrap();
+    let o = alang(&["export", "--codebase", db, tree]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let law = std::fs::read_to_string(dir.join("tree/laws/bagged.al")).unwrap();
+    assert!(
+        law.contains("(refines bagged bag-sort isort via unbag when ok?)"),
+        "{law}"
+    );
+    let db2 = dir.join("c2.db");
+    let db2 = db2.to_str().unwrap();
+    let o = alang(&["import", "--codebase", db2, tree]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    // Same hashes: the lock is restored as locked, not drifted.
+    let o = alang(&["locks", "--codebase", db2]);
+    assert!(stdout(&o).contains("law bagged locked "), "{}", stdout(&o));
+    assert!(!stdout(&o).contains("drifted"), "{}", stdout(&o));
+    assert_eq!(snapshot(db), snapshot(db2));
+    let o = alang(&["check", "--codebase", db2, "agree"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("agree: passed"), "{}", stdout(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const NS_SPEC_PROGRAM: &str = "(namespace geo)
 (def double (fn (x) (* 2 x)))
 (spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))

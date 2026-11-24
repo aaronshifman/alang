@@ -713,6 +713,14 @@ mod tests {
     }
 
     #[test]
+    fn a_refines_file_is_a_law() {
+        assert!(check_file(Kind::Law, "agree", "laws/agree.al", "(refines agree f g)").is_ok());
+        let e = check_file(Kind::Law, "other", "laws/other.al", "(refines agree f g)").unwrap_err();
+        assert_eq!(e[0].code, "import.name_mismatch");
+        assert!(e[0].message.contains("`refines`"), "{}", e[0].message);
+    }
+
+    #[test]
     fn names_map_to_paths() {
         assert_eq!(rel("main"), "main.al");
         assert_eq!(rel("list.length"), "list/length.al");

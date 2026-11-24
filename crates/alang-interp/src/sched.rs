@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use crate::budget::Fault;
-use crate::machine::Machine;
-use crate::tasks::{State, Task, TaskId, Wait};
+use crate::machine::{Machine, Step};
+use crate::tasks::{Key, State, Task, TaskId, Wait};
 
 impl Machine<'_, '_, '_> {
     pub(crate) fn task(&self) -> &Task {
@@ -22,10 +22,15 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Parks the current task on `w`. A `Retry` rewinds the pc, so the waiting statement runs
-    /// again when the task wakes.
+    /// again when the task wakes; a `Group` wait resumes through `resume`.
     pub(crate) fn park(&mut self, w: Wait) {
         match w {
             Wait::Retry(..) => self.frame().pc -= 1,
+            Wait::Group(_) => {}
+        }
+        let key = w.key();
+        if key != Key::Timer {
+            self.waiters.entry(key).or_default().push(self.cur);
         }
         self.task_mut().state = State::Parked(w);
     }
@@ -39,8 +44,28 @@ impl Machine<'_, '_, '_> {
 
     /// Makes a parked task runnable. Wakes may be spurious: every wait re-checks its condition.
     pub(crate) fn wake_task(&mut self, t: TaskId) {
-        if matches!(self.tasks[t as usize].state, State::Parked(_)) {
+        if let State::Parked(w) = self.tasks[t as usize].state {
+            if matches!(w, Wait::Group(_)) {
+                self.tasks[t as usize].resume = Some(w);
+            }
             self.ready(t);
+        }
+    }
+
+    /// Wakes every task parked on `key`.
+    pub(crate) fn wake(&mut self, key: Key) {
+        for t in self.waiters.remove(&key).unwrap_or_default() {
+            if matches!(self.tasks[t as usize].state, State::Parked(w) if w.key() == key) {
+                self.wake_task(t);
+            }
+        }
+    }
+
+    /// Resumes a task woken from `w`.
+    pub(crate) fn resume(&mut self, w: Wait) -> Result<Step, Fault> {
+        match w {
+            Wait::Retry(..) => Ok(Step::Go),
+            Wait::Group(g) => self.group_wait(g),
         }
     }
 

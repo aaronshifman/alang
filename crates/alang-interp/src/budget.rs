@@ -29,6 +29,8 @@ pub struct Config {
     /// Use wall time for `sleep`, `now-ms`, `wall-ms` and `timeout`. By default the clock is
     /// virtual: time stands still while tasks run, and jumps to the next timer when all wait.
     pub real_clock: bool,
+    /// The most tasks alive at once, counting the entry (spec §7.1).
+    pub max_tasks: usize,
 }
 
 impl Default for Config {
@@ -44,6 +46,7 @@ impl Default for Config {
             no_reuse: false,
             seed: 0,
             real_clock: false,
+            max_tasks: 10_000,
         }
     }
 }

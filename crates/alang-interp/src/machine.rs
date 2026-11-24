@@ -1,7 +1,7 @@
 //! The machine: an explicit frame stack over Low IR. An alang call is a frame push, not a Rust
 //! call; `tail-call` replaces the current frame.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::rc::Rc;
 
@@ -14,10 +14,11 @@ use alang_syntax::{INT_MAX, INT_MIN, Lit};
 
 use crate::budget::{Budget, Config, Fault};
 use crate::code::{Code, CodeTerm};
+use crate::conc::not_sendable;
 use crate::heap::{Heap, Obj};
 use crate::os::{self, IoErr};
 use crate::structural;
-use crate::tasks::{Clock, Key, Rng, Task, TaskId, Wait};
+use crate::tasks::{Clock, Group, GroupId, Key, Rng, Task, TaskId, Wait};
 use crate::value::{Decoded, Word};
 
 /// Where a program's console IO goes. Files, environment and time are the same everywhere
@@ -251,6 +252,10 @@ pub fn run_applied(
         timers: BTreeSet::new(),
         rng: Rng::new(config.seed),
         clock: Clock::new(config.real_clock),
+        groups: Vec::new(),
+        waiters: HashMap::new(),
+        live: 0,
+        max_tasks: config.max_tasks,
     };
     let r = m.run(args);
     (r, m.heap)
@@ -271,6 +276,10 @@ pub(crate) enum Ret {
     Var(Var),
     /// A CAF's initializer: cache the value, and also put it in the caller's variable.
     Global(GlobalId, Var),
+    /// The first frame of a spawned task: its value ends the task.
+    Task,
+    /// A `scope` body: its value goes to the group, then into this variable of the caller.
+    Scope(GroupId, Var),
 }
 
 pub(crate) struct Frame {
@@ -291,10 +300,12 @@ pub(crate) enum Step {
     Park(Wait),
     /// The entry returned this value.
     Finished(Word),
+    /// The current task finished; it was not the entry.
+    TaskDone,
     Exit(i64),
 }
 
-enum PrimResult {
+pub(crate) enum PrimResult {
     Value(Word),
     /// The value of a yield-point primitive.
     Yield(Word),
@@ -323,6 +334,12 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) timers: BTreeSet<(u64, TaskId)>,
     pub(crate) rng: Rng,
     pub(crate) clock: Clock,
+    pub(crate) groups: Vec<Group>,
+    /// The tasks parked on each key, for `wake`. Entries may be stale.
+    pub(crate) waiters: HashMap<Key, Vec<TaskId>>,
+    /// Tasks not done, counting the entry.
+    pub(crate) live: usize,
+    pub(crate) max_tasks: usize,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -362,6 +379,7 @@ impl<'p> Machine<'p, '_, '_> {
     ) -> Result<Outcome, Fault> {
         // The entry task; applied arguments run in it too.
         self.tasks.push(Task::new("expr".into()));
+        self.live = 1;
         self.push(self.prog.entry, &[], Ret::Root)?;
         let mut v = match self.drive()? {
             Outcome::Value(w) => w,
@@ -394,6 +412,7 @@ impl<'p> Machine<'p, '_, '_> {
                     self.park(w);
                     self.schedule()?;
                 }
+                Step::TaskDone => self.schedule()?,
                 Step::Exit(n) => return Ok(Outcome::Exited(n)),
                 Step::Finished(w) => {
                     debug_assert_eq!(self.cur, 0, "only the entry task returns to the root");
@@ -446,25 +465,31 @@ impl<'p> Machine<'p, '_, '_> {
         f
     }
 
-    fn push(&mut self, fun: FunId, args: &[Word], ret: Ret) -> Result<(), Fault> {
+    /// A new frame running `fun` on `args`.
+    pub(crate) fn new_frame(&self, fun: FunId, args: &[Word], ret: Ret) -> Frame {
+        let f = &self.prog.funs[fun as usize];
+        let mut locals = vec![Word::UNIT; f.vars as usize];
+        for (p, a) in f.params.iter().zip(args) {
+            locals[*p as usize] = *a;
+        }
+        Frame {
+            fun,
+            block: 0,
+            pc: 0,
+            locals,
+            ret,
+        }
+    }
+
+    pub(crate) fn push(&mut self, fun: FunId, args: &[Word], ret: Ret) -> Result<(), Fault> {
         if self.frames.len() >= self.max_depth {
             return Err(Fault::new(
                 "eval.stack_overflow",
                 format!("the call stack is deeper than {} frames", self.max_depth),
             ));
         }
-        let f = &self.prog.funs[fun as usize];
-        let mut locals = vec![Word::UNIT; f.vars as usize];
-        for (p, a) in f.params.iter().zip(args) {
-            locals[*p as usize] = *a;
-        }
-        self.frames.push(Frame {
-            fun,
-            block: 0,
-            pc: 0,
-            locals,
-            ret,
-        });
+        let fr = self.new_frame(fun, args, ret);
+        self.frames.push(fr);
         Ok(())
     }
 
@@ -480,12 +505,15 @@ impl<'p> Machine<'p, '_, '_> {
         vs.iter().map(|v| self.get(*v)).collect()
     }
 
-    fn set(&mut self, v: Var, w: Word) {
+    pub(crate) fn set(&mut self, v: Var, w: Word) {
         self.frame().locals[v as usize] = w;
     }
 
     fn step(&mut self) -> Result<Step, Fault> {
         self.budget.charge()?;
+        if let Some(w) = self.task_mut().resume.take() {
+            return self.resume(w);
+        }
         let prog: &'p Program = self.prog;
         let (fun, block, pc) = {
             let fr = self.frame();
@@ -578,6 +606,13 @@ impl<'p> Machine<'p, '_, '_> {
                 }
             },
             Op::Code { op, args } => self.code(op, &self.gets(args))?,
+            Op::Prim {
+                prim: Prim::Scope,
+                args,
+            } => {
+                let f = self.get(args[0]);
+                return self.scope(dst, f);
+            }
             Op::Prim { prim, args } => {
                 let args = self.gets(args);
                 match self.prim(*prim, &args)? {
@@ -676,7 +711,14 @@ impl<'p> Machine<'p, '_, '_> {
     fn ret(&mut self, v: Word) -> Result<Step, Fault> {
         let fr = self.frames.pop().expect("a frame is running");
         match fr.ret {
-            Ret::Root => Ok(Step::Finished(v)),
+            Ret::Root => {
+                if self.live != 1 {
+                    return Err(Fault::internal(
+                        "the entry returned while tasks were running",
+                    ));
+                }
+                Ok(Step::Finished(v))
+            }
             Ret::Var(d) => {
                 self.set(d, v);
                 Ok(Step::Go)
@@ -688,10 +730,27 @@ impl<'p> Machine<'p, '_, '_> {
                 self.set(d, v);
                 Ok(Step::Go)
             }
+            Ret::Task => {
+                if self.heap.mutable_reachable(v) {
+                    self.heap.dec(v)?;
+                    let mut f = not_sendable("a task's result");
+                    let (origin, fun, def) = self.blame(std::slice::from_ref(&fr));
+                    (f.origin, f.fun, f.def) = (origin, fun, def);
+                    return Err(f);
+                }
+                self.finish_task(v)?;
+                Ok(Step::TaskDone)
+            }
+            Ret::Scope(g, d) => {
+                let grp = &mut self.groups[g as usize];
+                grp.pending = Some(v);
+                grp.dst = d;
+                self.group_wait(g)
+            }
         }
     }
 
-    fn closure_fun(&self, c: Word) -> Result<FunId, Fault> {
+    pub(crate) fn closure_fun(&self, c: Word) -> Result<FunId, Fault> {
         match self.heap.get(c) {
             Some(Obj::Closure { fun, .. }) => Ok(*fun),
             _ => Err(Fault::internal("calling a non-closure")),
@@ -1218,8 +1277,11 @@ impl<'p> Machine<'p, '_, '_> {
             }
             NowMs => Word::int(self.clock.now() as i64),
             WallMs => Word::int(self.clock.wall()),
-            Scope | Spawn | Await | Cancel | Timeout | Race | Yield | Chan | Send | Recv
-            | Close | Mutex | WithMutex => {
+            Spawn => self.spawn(a[0], a[1])?,
+            Await => return self.await_task(a[0]),
+            Yield => Word::UNIT,
+            Scope => unreachable!("dispatched in op"),
+            Cancel | Timeout | Race | Chan | Send | Recv | Close | Mutex | WithMutex => {
                 return Err(Fault::internal(format!(
                     "`{}` is not implemented yet",
                     p.name()

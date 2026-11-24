@@ -3,18 +3,23 @@
 
 use std::time::Instant;
 
+use alang_lower::Var;
 use alang_syntax::INT_MAX;
 
 use crate::machine::Frame;
 use crate::os;
+use crate::value::Word;
 
 pub(crate) type TaskId = u32;
+pub(crate) type GroupId = u32;
 
 /// What a parked task waits on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Key {
     /// Only its timer wakes it.
     Timer,
+    Task(TaskId),
+    Group(GroupId),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -22,20 +27,41 @@ pub(crate) enum Wait {
     /// The top frame's pc was rewound: the statement runs again when the task wakes. The text
     /// says what it waits for, for deadlock reports.
     Retry(Key, &'static str),
+    /// The owner of a group, waiting for it to finish (§3.3).
+    Group(GroupId),
 }
 
 impl Wait {
     pub fn describe(self) -> &'static str {
         match self {
             Wait::Retry(_, what) => what,
+            Wait::Group(_) => "the tasks it started",
         }
     }
+
+    pub fn key(self) -> Key {
+        match self {
+            Wait::Retry(k, _) => k,
+            Wait::Group(g) => Key::Group(g),
+        }
+    }
+}
+
+/// The tasks a `scope` started, and the scope body's value while its owner waits for them.
+pub(crate) struct Group {
+    pub children: Vec<TaskId>,
+    /// Tasks may be spawned into it, until it finishes.
+    pub open: bool,
+    pub pending: Option<Word>,
+    /// Where the group's value goes in the owner's top frame.
+    pub dst: Var,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum State {
     Runnable,
     Parked(Wait),
+    Done,
 }
 
 pub(crate) struct Task {
@@ -49,6 +75,13 @@ pub(crate) struct Task {
     /// The deadline of the timer the task waits on, if any. Timer entries that don't match it
     /// are stale.
     pub timer: Option<u64>,
+    /// Woken from a group wait: resume it before running statements.
+    pub resume: Option<Wait>,
+    /// The task's handle; the machine holds a reference until the task ends. `Word::UNIT` for
+    /// the entry.
+    pub handle: Word,
+    /// The group the task was spawned into; `None` for the entry.
+    pub group: Option<GroupId>,
 }
 
 impl Task {
@@ -59,6 +92,9 @@ impl Task {
             site,
             sleep_until: None,
             timer: None,
+            resume: None,
+            handle: Word::UNIT,
+            group: None,
         }
     }
 }

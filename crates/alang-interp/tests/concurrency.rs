@@ -593,3 +593,47 @@ fn a_finished_timeout_leaves_no_deadline_behind() {
         start.elapsed()
     );
 }
+
+#[test]
+fn nested_timeouts_expire_innermost_first() {
+    // Both deadlines are due at once; one late timer fires at a time, innermost first.
+    assert_eq!(
+        all_seeds(
+            SLOW,
+            "(timeout 10 (fn () (timeout 10 (fn () (noisy 20 1)))))"
+        )
+        .unwrap(),
+        ("(Some (None))".into(), String::new())
+    );
+}
+
+#[test]
+fn an_expired_deadline_waits_for_runnable_tasks() {
+    assert_eq!(
+        value("", "(timeout 0 (fn () (let ((y (yield))) 1)))"),
+        "(Some 1)"
+    );
+    assert_eq!(
+        value("", "(timeout -5 (fn () (let ((y (yield))) 1)))"),
+        "(Some 1)"
+    );
+}
+
+#[test]
+fn a_busy_task_does_not_starve_a_real_clock_timeout() {
+    // R10 holds on the virtual clock only: on the real one a deadline fires while tasks run.
+    let c = codebase("(def spin (fn (n) (let ((u (yield))) (spin (+ n 1)))))");
+    let real = Config {
+        real_clock: true,
+        timeout: Duration::from_secs(3),
+        ..cfg(0)
+    };
+    let start = std::time::Instant::now();
+    let r = once(&c, "(timeout 50 (fn () (spin 0)))", &real);
+    assert_eq!(r.unwrap().0, "(None)");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+}

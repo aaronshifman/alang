@@ -74,6 +74,11 @@ impl Machine<'_, '_, '_> {
             let h = self.spawn_into(g, *f, what)?;
             self.groups[g as usize].handles.push(h);
         }
+        // Even a deadline already past waits for its late timer, so it expires only once
+        // nothing else can run (R10).
+        if let GroupKind::Timeout { deadline } = kind {
+            self.set_deadline(deadline);
+        }
         self.group_wait(g)
     }
 
@@ -240,7 +245,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// The owner's wait at the end of group `g`, a yield point. It is ready once every task
-    /// of a scope has ended, once a `timeout`'s task has ended or its deadline has passed, or
+    /// of a scope has ended, once a `timeout`'s task has ended or its late timer has fired, or
     /// once a `race`'s first task has ended. A fault in one of them, or a cancellation of the
     /// owner, also makes it ready. The remaining tasks are then cancelled and waited for.
     pub(crate) fn group_wait(&mut self, g: GroupId) -> Result<Step, Fault> {
@@ -250,15 +255,13 @@ impl Machine<'_, '_, '_> {
             || grp.fault.is_some()
             || match grp.kind {
                 GroupKind::Scope => self.group_done(g),
+                // `start_group` set the late timer; firing clears it.
                 GroupKind::Timeout { deadline } => {
-                    self.group_done(g) || self.clock.now() >= deadline
+                    self.group_done(g) || self.task().timer != Some(deadline)
                 }
                 GroupKind::Race => grp.first.is_some(),
             };
         if !ready {
-            if let GroupKind::Timeout { deadline } = grp.kind {
-                self.set_deadline(deadline);
-            }
             return Ok(Step::Park(Wait::Group(g)));
         }
         self.clear_deadline();

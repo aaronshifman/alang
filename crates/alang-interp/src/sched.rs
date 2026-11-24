@@ -121,20 +121,14 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Wakes the tasks whose timers are due: the late ones (`deadlines`) if `late`.
-    fn fire(&mut self, late: bool) {
+    /// Wakes the tasks whose timers are due.
+    fn fire_timers(&mut self) {
         let now = self.clock.now();
-        loop {
-            let set = if late {
-                &mut self.deadlines
-            } else {
-                &mut self.timers
-            };
-            let Some(&(at, t)) = set.first() else { break };
+        while let Some(&(at, t)) = self.timers.first() {
             if at > now {
                 break;
             }
-            set.pop_first();
+            self.timers.pop_first();
             if self.tasks[t as usize].timer == Some(at) {
                 self.tasks[t as usize].timer = None;
                 self.wake_task(t);
@@ -142,14 +136,41 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// Wakes the tasks whose late timers are due: only one if `one`. The earliest deadline goes
+    /// first, and among equal ones the newest task: an inner `timeout` expires before the one
+    /// around it.
+    fn fire_deadlines(&mut self, one: bool) {
+        let now = self.clock.now();
+        while let Some(&(first, _)) = self.deadlines.first() {
+            if first > now {
+                break;
+            }
+            let Some(&(at, t)) = self.deadlines.range(..=(first, TaskId::MAX)).next_back() else {
+                break;
+            };
+            self.deadlines.remove(&(at, t));
+            if self.tasks[t as usize].timer == Some(at) {
+                self.tasks[t as usize].timer = None;
+                self.wake_task(t);
+                if one {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Chooses the next task, with the seeded generator, and switches to it. When none is
-    /// runnable, late timers fire, then time moves to the next timer of either kind; with no
-    /// timer at all, every task is blocked.
+    /// runnable, one late timer fires, then time moves to the next timer of either kind; with
+    /// no timer at all, every task is blocked.
     pub(crate) fn schedule(&mut self) -> Result<(), Fault> {
         loop {
-            self.fire(false);
-            if self.runnable.is_empty() {
-                self.fire(true);
+            self.fire_timers();
+            if self.clock.is_real() {
+                // R10 holds on the virtual clock only. On the real one, time passes while tasks
+                // run, so waiting for an idle moment would let a busy task starve a `timeout`.
+                self.fire_deadlines(false);
+            } else if self.runnable.is_empty() {
+                self.fire_deadlines(true);
             }
             if !self.runnable.is_empty() {
                 let i = self.rng.below(self.runnable.len());

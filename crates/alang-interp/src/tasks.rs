@@ -79,7 +79,8 @@ pub(crate) enum GroupKind {
     Race,
 }
 
-/// The tasks a `scope`, `timeout` or `race` started, and the scope body's value while its owner waits for them.
+/// The tasks a `scope`, `timeout` or `race` started (spec §3.3), and what its owner needs
+/// while it waits for them.
 pub(crate) struct Group {
     pub kind: GroupKind,
     /// The task that opened the scope.
@@ -87,6 +88,7 @@ pub(crate) struct Group {
     pub children: Vec<TaskId>,
     /// Tasks may be spawned into it, until it finishes.
     pub open: bool,
+    /// A scope body's value, once it has returned.
     pub pending: Option<Word>,
     /// Where the group's value goes in the owner's top frame.
     pub dst: Var,
@@ -98,7 +100,7 @@ pub(crate) struct Group {
     pub fault: Option<Fault>,
     /// How many later faults of its tasks were dropped in favour of `fault`.
     pub suppressed: usize,
-    /// The first task to end.
+    /// The first task to end; only a `race` reads it.
     pub first: Option<TaskId>,
     /// The handles of a `timeout` or `race`'s tasks, owned by the group.
     pub handles: Vec<Word>,

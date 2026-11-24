@@ -1,6 +1,8 @@
 //! What properties (specs and laws) need from types: their generated parameters, and which
-//! values of a type can be generated. Generation and `generatable` share one analysis, the
-//! minimal height of an instantiated type, so they never disagree.
+//! values of a type can be generated. Generation and `generatable` share one analysis, `Sizes`,
+//! the minimal height of each instantiated type, so they never disagree.
+
+use std::collections::HashMap;
 
 use crate::env::{CtorInfo, Env};
 use crate::ty::{Tvs, Ty, subst_gen};
@@ -60,128 +62,201 @@ pub fn ctor_fields(env: &Env, ctor: &CtorInfo, args: &[Ty]) -> Option<Vec<Ty>> {
     )
 }
 
-/// How deeply nested data types may be followed. Polymorphic recursion, such as
-/// `(Nest a) = (N a (Nest (List a)))`, produces ever larger types; past this depth a type is
-/// treated as not generatable.
-const MAX_DEPTH: usize = 64;
+/// The most instantiated data types one analysis follows. Polymorphic recursion, such as
+/// `(Nest a) = (N a (Nest (List a)))`, reaches ever larger types; those past the limit are
+/// treated as having no finite value.
+const MAX_TYPES: usize = 4096;
 
-/// The height of the smallest value of type `t` (0 for scalars and the empty array), or why `t`
-/// has no value that can be generated. `stack` holds the data types being sized, outermost
-/// first; meeting one again is a cycle that cannot end a value.
-fn height(env: &Env, t: &Ty, stack: &mut Vec<Ty>) -> Result<u32, String> {
+/// How deeply nested an instantiated type may be. Polymorphic recursion grows types without
+/// bound (and analysing them costs more the deeper they are), so deeper ones are not followed.
+const MAX_TYPE_DEPTH: usize = 32;
+
+fn type_depth(t: &Ty) -> usize {
     match t {
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => Ok(0),
-        Ty::Fun(..) => Err("functions cannot be generated".into()),
-        Ty::Con(n, _) => match n.as_str() {
-            "Int" | "Float" | "Bool" | "Char" | "String" | "Unit" | "Array" => Ok(0),
-            "Ref" | "Code" => Err(format!("`{n}` values cannot be generated")),
-            _ => Ok(sized_ctors(env, t, stack)?
-                .into_iter()
-                .map(|(h, _, _)| h)
-                .min()
-                .expect("sized_ctors returns at least one constructor")),
-        },
+        Ty::Con(_, args) => 1 + args.iter().map(type_depth).max().unwrap_or(0),
+        Ty::Fun(a, r) => 1 + type_depth(a).max(type_depth(r)),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => 0,
     }
 }
 
-/// A constructor that can build a type, with the height of its smallest value and its fields.
-type Sized<'e> = (u32, &'e CtorInfo, Vec<Ty>);
+/// Which values of some types can be generated: the height of the smallest value of every
+/// instantiated data type reachable from the roots, computed once as a least fixed point. A
+/// value's height is 1 more than its tallest field; scalars and arrays (the empty array) have
+/// height 0; functions, `Ref` and `Code` have no height. Type variables count as `Int`.
+pub struct Sizes<'e> {
+    env: &'e Env,
+    /// Each reachable data type, with the constructors that can build it and their field types.
+    ctors: HashMap<Ty, Vec<(&'e CtorInfo, Vec<Ty>)>>,
+    /// The height of each reachable data type's smallest value; `None` if it has no finite one.
+    heights: HashMap<Ty, Option<u32>>,
+}
 
-/// The constructors that can build the data type `t`, each with its field types and the height
-/// of its smallest value: only those whose fields can all be generated. Fails, with the reason,
-/// when there are none.
-fn sized_ctors<'e>(env: &'e Env, t: &Ty, stack: &mut Vec<Ty>) -> Result<Vec<Sized<'e>>, String> {
-    let Ty::Con(n, args) = t else {
-        return Err(format!("`{t:?}` is not a data type"));
-    };
-    let Some(d) = env.data(n) else {
-        return Err(format!("`{n}` values cannot be generated"));
-    };
-    if d.ctors.is_empty() {
-        return Err(format!("`{n}` has no constructors"));
+/// The data types a value of type `t` holds directly, looking through arrays.
+fn data_parts(t: &Ty, out: &mut Vec<Ty>) {
+    if let Ty::Con(n, args) = t {
+        match n.as_str() {
+            "Array" => data_parts(&args[0], out),
+            "Int" | "Float" | "Bool" | "Char" | "String" | "Unit" | "Ref" | "Code" => {}
+            _ => out.push(t.clone()),
+        }
     }
-    if stack.contains(t) {
-        return Err(format!(
-            "every constructor of `{n}` can contain a `{n}`, so generation could not stop"
-        ));
-    }
-    if stack.len() >= MAX_DEPTH {
-        return Err(format!("`{n}` nests too deeply to generate"));
-    }
-    stack.push(t.clone());
-    let mut out = Vec::new();
-    let mut last_err = None;
-    let mut fitting = 0;
-    for c in &d.ctors {
-        let Some(fields) = ctor_fields(env, c, args) else {
-            continue;
-        };
-        fitting += 1;
-        let mut h = 0;
-        let mut ok = true;
-        for f in &fields {
-            match height(env, f, stack) {
-                Ok(fh) => h = h.max(fh),
-                Err(e) => {
-                    last_err = Some(e);
-                    ok = false;
-                    break;
+}
+
+impl<'e> Sizes<'e> {
+    pub fn new(env: &'e Env, roots: &[Ty]) -> Sizes<'e> {
+        let mut ctors: HashMap<Ty, Vec<(&'e CtorInfo, Vec<Ty>)>> = HashMap::new();
+        let mut work = Vec::new();
+        for r in roots {
+            data_parts(&ints(r), &mut work);
+        }
+        while let Some(t) = work.pop() {
+            if ctors.contains_key(&t) || ctors.len() >= MAX_TYPES || type_depth(&t) > MAX_TYPE_DEPTH
+            {
+                continue;
+            }
+            let Ty::Con(n, args) = &t else { continue };
+            let fitting: Vec<(&'e CtorInfo, Vec<Ty>)> = match env.data(n) {
+                Some(d) => d
+                    .ctors
+                    .iter()
+                    .filter_map(|c| ctor_fields(env, c, args).map(|fs| (c, fs)))
+                    .collect(),
+                None => Vec::new(),
+            };
+            for (_, fs) in &fitting {
+                for f in fs {
+                    data_parts(f, &mut work);
                 }
             }
+            ctors.insert(t, fitting);
         }
-        if ok {
-            out.push((h + 1, c, fields));
+        let mut s = Sizes {
+            env,
+            heights: ctors.keys().map(|t| (t.clone(), None)).collect(),
+            ctors,
+        };
+        // Each round can only lower heights, and only to values some constructor justifies, so
+        // this reaches the least fixed point after at most one round per type.
+        loop {
+            let mut updates = Vec::new();
+            for (t, cs) in &s.ctors {
+                let best = cs.iter().filter_map(|(_, fs)| s.ctor_height(fs)).min();
+                if let Some(b) = best
+                    && s.heights[t].is_none_or(|h| b < h)
+                {
+                    updates.push((t.clone(), b));
+                }
+            }
+            if updates.is_empty() {
+                break;
+            }
+            for (t, b) in updates {
+                s.heights.insert(t, Some(b));
+            }
         }
+        s
     }
-    stack.pop();
-    if !out.is_empty() {
-        return Ok(out);
-    }
-    Err(match (fitting, last_err) {
-        (0, _) => format!("no constructor of `{n}` builds this instance of it"),
-        (1, Some(e)) => e,
-        _ => format!(
-            "every constructor of `{n}` needs a value that cannot be generated, or can contain a `{n}`"
-        ),
-    })
 }
 
-/// The constructors generation may choose for a value of the data type `t`, with their field
-/// types: those that can build `t` and whose fields can each be generated on their own (a field
-/// may be `t` itself, as in `Cons`, when `t` has some finite value).
-pub fn usable_ctors<'e>(env: &'e Env, t: &Ty) -> Vec<(&'e CtorInfo, Vec<Ty>)> {
-    let (Ty::Con(n, args), Ok(_)) = (t, height(env, t, &mut Vec::new())) else {
-        return Vec::new();
-    };
-    let Some(d) = env.data(n) else {
-        return Vec::new();
-    };
-    d.ctors
-        .iter()
-        .filter_map(|c| {
-            let fields = ctor_fields(env, c, args)?;
-            fields
+impl<'e> Sizes<'e> {
+    /// The height of the smallest value of type `t`, or `None` if it has no finite value that
+    /// can be generated (or lies past the analysis's limit).
+    pub fn height(&self, t: &Ty) -> Option<u32> {
+        match t {
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => Some(0),
+            Ty::Fun(..) => None,
+            Ty::Con(n, _) => match n.as_str() {
+                "Int" | "Float" | "Bool" | "Char" | "String" | "Unit" | "Array" => Some(0),
+                "Ref" | "Code" => None,
+                _ => self.heights.get(&ints(t)).copied().flatten(),
+            },
+        }
+    }
+
+    /// The height of the smallest value a constructor with these fields builds.
+    fn ctor_height(&self, fields: &[Ty]) -> Option<u32> {
+        let mut h = 0;
+        for f in fields {
+            h = h.max(self.height(f)?);
+        }
+        Some(h + 1)
+    }
+
+    /// Whether `t` has a finite value that can be generated.
+    pub fn finite(&self, t: &Ty) -> bool {
+        self.height(t).is_some()
+    }
+
+    /// The constructors generation may choose for a value of the data type `t`, with their field
+    /// types: those that can build it and whose fields all have finite values.
+    pub fn usable(&self, t: &Ty) -> Vec<(&'e CtorInfo, Vec<Ty>)> {
+        self.ctors
+            .get(&ints(t))
+            .map(|cs| {
+                cs.iter()
+                    .filter(|(_, fs)| self.ctor_height(fs).is_some())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The constructor of `t` with the smallest values, and its field types: what generation and
+    /// shrinking use when the size runs out. Its fields' heights are strictly smaller than `t`'s,
+    /// so a value built this way is finite. The first such constructor (in declaration order)
+    /// wins ties.
+    pub fn base(&self, t: &Ty) -> Option<(&'e CtorInfo, Vec<Ty>)> {
+        let h = self.height(t)?;
+        self.ctors
+            .get(&ints(t))?
+            .iter()
+            .find(|(_, fs)| self.ctor_height(fs) == Some(h))
+            .cloned()
+    }
+
+    /// Why `t` has no finite value that can be generated.
+    fn reason(&self, t: &Ty) -> String {
+        let Ty::Con(n, _) = t else {
+            return "functions cannot be generated".into();
+        };
+        if matches!(n.as_str(), "Ref" | "Code") {
+            return format!("`{n}` values cannot be generated");
+        }
+        let Some(d) = self.env.data(n) else {
+            return format!("`{n}` values cannot be generated");
+        };
+        if d.ctors.is_empty() {
+            return format!("`{n}` has no constructors");
+        }
+        match self.ctors.get(&ints(t)).map(Vec::as_slice) {
+            None => format!("`{n}` nests too deeply to generate"),
+            Some([]) => format!("no constructor of `{n}` builds this instance of it"),
+            // One constructor, held back by a field that is not a data type: say which.
+            Some([(_, fs)]) => match fs
                 .iter()
-                .all(|f| height(env, f, &mut Vec::new()).is_ok())
-                .then_some((c, fields))
-        })
-        .collect()
+                .find(|f| self.height(f).is_none() && !self.ctors.contains_key(&ints(f)))
+            {
+                Some(f) => self.reason(f),
+                None => self.recursive(n),
+            },
+            Some(_) => self.recursive(n),
+        }
+    }
+
+    fn recursive(&self, n: &str) -> String {
+        format!(
+            "every constructor of `{n}` needs a value that cannot be generated, or can contain a `{n}`, so generation could not stop"
+        )
+    }
 }
 
-/// The constructor of the data type `t` with the smallest values, and its field types: what
-/// generation and shrinking use when the size has run out. Following it, heights strictly
-/// decrease, so a value built this way is finite. The first such constructor wins ties.
-pub fn base_ctor<'e>(env: &'e Env, t: &Ty) -> Option<(&'e CtorInfo, Vec<Ty>)> {
-    let cs = sized_ctors(env, t, &mut Vec::new()).ok()?;
-    let best = cs.iter().map(|(h, _, _)| *h).min()?;
-    cs.into_iter()
-        .find(|(h, _, _)| *h == best)
-        .map(|(_, c, fs)| (c, fs))
-}
-
-/// Whether values of type `t` can be generated: `Ok`, or why not. Functions, `Ref` and `Code`
-/// cannot be, nor a data type none of whose constructors (at this instance) leads to a finite
-/// value made only of generatable parts. Type variables are generated as `Int`.
+/// Whether values of type `t` can be generated: `Ok`, or why not.
 pub fn generatable(env: &Env, t: &Ty) -> Result<(), String> {
-    height(env, &ints(t), &mut Vec::new()).map(|_| ())
+    let t = ints(t);
+    let sizes = Sizes::new(env, std::slice::from_ref(&t));
+    if sizes.finite(&t) {
+        Ok(())
+    } else {
+        Err(sizes.reason(&t))
+    }
 }

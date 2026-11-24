@@ -1,7 +1,5 @@
 use alang_syntax::{parse_expr, parse_program};
-use alang_types::{
-    Env, Ty, base_ctor, check_expr_at, check_program, generatable, property_params, usable_ctors,
-};
+use alang_types::{Env, Sizes, Ty, check_expr_at, check_program, generatable, property_params};
 
 fn env(src: &str) -> Env {
     check_program(&Env::new(), &parse_program(src).unwrap())
@@ -39,6 +37,7 @@ fn check_expr_at_roots_paths() {
     let path = ds[0].path.as_deref().unwrap();
     assert!(path.starts_with("law/body"), "{path}");
 }
+
 #[test]
 fn generatable_types() {
     let e = env(&format!(
@@ -47,6 +46,7 @@ fn generatable_types() {
          (data (Rose a) (Rose a (List (Rose a))))\n\
          (data A (A1 B))\n(data B (B1 A) (B2))\n\
          (data (Ph a) (MkPh))\n(data P (MkP (Ph P)))\n\
+         (data R (MkR Int (Array R)))\n(data (Nest a) (NN) (N a (Nest (List a))))\n(data (Box a) (MkBox (Array a)))\n\
          (data (E t) (Lit : (-> Int (E Int))) (Not : (-> (E Bool) (E Bool))))"
     ));
     let ok = |t: Ty| assert_eq!(generatable(&e, &t), Ok(()), "{t:?}");
@@ -66,21 +66,59 @@ fn generatable_types() {
     // `Nil` is still a value: only constructors with generatable fields are used.
     ok(list(Ty::fun(Ty::int(), Ty::int())));
     // `(E Bool)` can only be built from another `(E Bool)`.
-    assert!(why(Ty::app("E", vec![Ty::bool()])).contains("E"));
+    assert!(why(Ty::app("E", vec![Ty::bool()])).starts_with("every constructor of `E`"));
+    ok(Ty::con("R"));
+    ok(Ty::app("Array", vec![Ty::fun(Ty::int(), Ty::int())])); // only (array)
+    ok(Ty::app("Box", vec![Ty::fun(Ty::int(), Ty::int())])); // MkBox (array)
+    ok(Ty::app("Nest", vec![Ty::int()])); // through NN
 }
 
 #[test]
-fn base_constructors_are_the_smallest() {
+fn sizes_pick_base_and_usable_constructors() {
     let e = env(&format!(
-        "{LIST}\n(data (Tree a) (Node (Tree a) (Tree a)) (Leaf a))"
+        "{LIST}\n(data (Tree a) (Node (Tree a) (Tree a)) (Leaf a))\n(data R (MkR Int (Array R)))"
     ));
-    let (c, fields) = base_ctor(&e, &list(Ty::int())).unwrap();
+    let roots = [
+        list(Ty::int()),
+        Ty::app("Tree", vec![Ty::bool()]),
+        list(Ty::fun(Ty::int(), Ty::int())),
+        Ty::con("R"),
+    ];
+    let s = Sizes::new(&e, &roots);
+    let (c, fields) = s.base(&list(Ty::int())).unwrap();
     assert_eq!((c.name.as_str(), fields.len()), ("Nil", 0));
-    let (c, fields) = base_ctor(&e, &Ty::app("Tree", vec![Ty::bool()])).unwrap();
+    let (c, fields) = s.base(&Ty::app("Tree", vec![Ty::bool()])).unwrap();
     assert_eq!((c.name.as_str(), fields), ("Leaf", vec![Ty::bool()]));
-    let names: Vec<&str> = usable_ctors(&e, &list(Ty::int()))
-        .iter()
-        .map(|(c, _)| c.name.as_str())
-        .collect();
-    assert_eq!(names, ["Nil", "Cons"]);
+    let names =
+        |t: &Ty| -> Vec<String> { s.usable(t).iter().map(|(c, _)| c.name.clone()).collect() };
+    assert_eq!(names(&list(Ty::int())), ["Nil", "Cons"]);
+    // A list of functions: only Nil (Cons would need a function).
+    assert_eq!(names(&list(Ty::fun(Ty::int(), Ty::int()))), ["Nil"]);
+    assert_eq!(s.height(&Ty::con("R")), Some(1));
+    assert!(!s.finite(&Ty::fun(Ty::int(), Ty::int())));
+}
+
+#[test]
+fn mutually_recursive_types_are_fast() {
+    // Ten mutually recursive types, each with a base constructor and one constructor per other
+    // type: the shape that made a path search factorial.
+    let m = 10;
+    let mut src = String::new();
+    for i in 0..m {
+        src.push_str(&format!("(data T{i} (B{i})"));
+        for j in 0..m {
+            if j != i {
+                src.push_str(&format!(" (C{i}x{j} T{j})"));
+            }
+        }
+        src.push_str(")\n");
+    }
+    let e = env(&src);
+    let start = std::time::Instant::now();
+    assert_eq!(generatable(&e, &Ty::con("T0")), Ok(()));
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
 }

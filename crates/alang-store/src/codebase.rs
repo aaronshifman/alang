@@ -1918,7 +1918,6 @@ impl Codebase {
             .iter()
             .map(|(n, _)| spec_target(n).to_string())
             .collect();
-        targets.sort();
         targets.sort_unstable();
         targets.dedup();
         for t in targets {

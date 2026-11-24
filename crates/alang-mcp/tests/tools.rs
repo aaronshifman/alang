@@ -918,3 +918,73 @@ fn rename_namespace_of_an_unknown_namespace_is_not_found() {
         "store.not_found"
     );
 }
+
+#[test]
+fn exhaustive_checks_and_evidence() {
+    let f = fx();
+    let v = f.ok(
+        "define",
+        json!({"source": "(law and-commutes (fn (a b) (eq (if a b false) (if b a false))))
+(law small (fn (n) (< n 3)))
+(law adds-zero (fn (n) (eq (+ n 0) n)))"}),
+    );
+    let entry = |v: &Value, name: &str| {
+        v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["property"] == name)
+            .unwrap()
+            .clone()
+    };
+    let and = entry(&v, "and-commutes");
+    assert_eq!(
+        (
+            and["evidence"].clone(),
+            and["bound"].clone(),
+            and["complete"].clone()
+        ),
+        (json!("sampled"), json!(null), json!(false))
+    );
+    let v = f.ok("check", json!({"name": "and-commutes", "exhaustive": true}));
+    let and = entry(&v, "and-commutes");
+    assert_eq!(
+        (
+            and["evidence"].clone(),
+            and["bound"].clone(),
+            and["complete"].clone()
+        ),
+        (json!("exhaustive"), json!(0), json!(true))
+    );
+    assert_eq!(and["seed"], "0");
+    // An infinite input type deepens until its time runs out.
+    f.w.call_blocking(|st| {
+        st.check_time = Some(std::time::Duration::from_secs(1));
+        Ok(Value::Null)
+    })
+    .unwrap();
+    let v = f.ok("check", json!({"name": "adds-zero", "exhaustive": true}));
+    let az = entry(&v, "adds-zero");
+    assert_eq!(
+        (az["evidence"].clone(), az["complete"].clone()),
+        (json!("exhaustive"), json!(false))
+    );
+    assert!(az["bound"].as_u64().unwrap() >= 1, "{az}");
+    // `ls` and `view` show the strongest cached evidence.
+    let items = f.ok("ls", json!({}))["items"].as_array().unwrap().clone();
+    let check_of = |name: &str| items.iter().find(|i| i["name"] == name).unwrap()["check"].clone();
+    assert_eq!(check_of("and-commutes"), "passed (exhaustive, complete)");
+    assert!(
+        check_of("adds-zero")
+            .as_str()
+            .unwrap()
+            .starts_with("passed (exhaustive ≤")
+    );
+    assert_eq!(check_of("small"), "failed");
+    let v = f.ok("view", json!({"name": "and-commutes"}));
+    assert_eq!(v["checks"][0]["evidence"], "exhaustive");
+    // Ordinary names have no `check`.
+    f.ok("define", json!({"source": "(def id (fn (x) x))"}));
+    let items = f.ok("ls", json!({"prefix": "id"}))["items"].clone();
+    assert!(items[0].get("check").is_none(), "{items}");
+}

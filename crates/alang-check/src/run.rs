@@ -562,9 +562,17 @@ pub fn check(
 /// The cached results for `name` (a spec's definition, a property or a law), without running
 /// anything: `Unchecked` where there is none, or where its owner needs work first.
 pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic> {
+    known(cb, &select(cb, &Scope::Named(name.to_string()))?)
+}
+
+/// The cached results of every property, without running anything (see [`cached`]).
+pub fn cached_all(cb: &Codebase) -> Result<Vec<CheckResult>, Diagnostic> {
+    known(cb, &cb.props()?)
+}
+
+fn known(cb: &Codebase, selected: &[PropInfo]) -> Result<Vec<CheckResult>, Diagnostic> {
     let mut out = Vec::new();
-    let selected = select(cb, &Scope::Named(name.to_string()))?;
-    for (p, imp) in with_implementations(cb, &selected)? {
+    for (p, imp) in with_implementations(cb, selected)? {
         let Some(imp) = imp else {
             out.push(annotate(
                 cb,

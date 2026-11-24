@@ -16,5 +16,5 @@ pub mod vacuity;
 pub mod val;
 
 pub use evidence::Evidence;
-pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, Warning, cached, check};
+pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, Warning, cached, cached_all, check};
 pub use val::Val;

@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use alang_check::{CheckConfig, CheckResult, Scope, Seed, Status};
+use alang_check::{CheckConfig, CheckResult, Evidence, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, eval_with};
 use alang_store::{Item, Kind, LogEntry, MemberRef, Moved, Note, TodoItem};
 use alang_syntax::{Diagnostic, parse_eval};
@@ -287,6 +287,11 @@ pub struct CheckParams {
     /// For a law's adequacy: the definition to mutate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Instead of random trials, run each property on every input up to a size n, for n = 0, 1,
+    /// 2, … until its share of the time runs out. Results then have `evidence: "exhaustive"`,
+    /// the `bound` n reached, and `complete` when that is every input there is. Default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhaustive: Option<bool>,
 }
 
 /// A seed as given: a number, or text (`"random"` or digits).
@@ -312,6 +317,9 @@ fn checks_json(rs: &[CheckResult]) -> Value {
                 "discarded": r.discarded,
                 "warnings": r.warnings.iter().map(|w| json!({ "code": w.code, "message": w.message })).collect::<Vec<_>>(),
                 "drifted": r.drifted,
+                "evidence": r.evidence.map(Evidence::as_str),
+                "bound": r.evidence.and_then(Evidence::bound),
+                "complete": r.evidence.is_some_and(Evidence::complete),
             }))
             .collect::<Vec<_>>()
     )
@@ -347,6 +355,9 @@ fn checks_or_unchecked(r: std::thread::Result<Result<Vec<CheckResult>, Diagnosti
         "discarded": null,
         "warnings": [],
         "drifted": false,
+        "evidence": null,
+        "bound": null,
+        "complete": false,
     }])
 }
 
@@ -407,6 +418,7 @@ pub fn check(st: &mut State, p: CheckParams) -> Reply {
     if let Some(n) = p.trials {
         cfg.trials = n.clamp(1, 100_000);
     }
+    cfg.exhaustive = p.exhaustive.unwrap_or(false);
     cfg.seed = match p.seed {
         None => Seed::Derived,
         Some(SeedParam::Int(n)) => Seed::Fixed(n),
@@ -549,9 +561,29 @@ pub fn find(st: &mut State, p: FindParams) -> Reply {
 }
 
 pub fn ls(st: &mut State, p: LsParams) -> Reply {
-    Ok(items_json(
-        &st.cb.ls(p.prefix.as_deref().unwrap_or("")).map_err(one)?,
-    ))
+    let items = st.cb.ls(p.prefix.as_deref().unwrap_or("")).map_err(one)?;
+    let mut out = items_json(&items);
+    // Properties show their cached status with its evidence, e.g. "passed (exhaustive ≤4)".
+    if items
+        .iter()
+        .any(|i| matches!(i.kind, Kind::Spec | Kind::Law))
+    {
+        let known: std::collections::HashMap<String, String> = alang_check::cached_all(&st.cb)
+            .map_err(one)?
+            .into_iter()
+            .map(|r| (r.property.clone(), r.status_text()))
+            .collect();
+        if let Some(vs) = out["items"].as_array_mut() {
+            for (i, v) in items.iter().zip(vs) {
+                if matches!(i.kind, Kind::Spec | Kind::Law)
+                    && let Some(s) = known.get(&i.name)
+                {
+                    v["check"] = json!(s);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn history(st: &mut State, p: HistoryParams) -> Reply {

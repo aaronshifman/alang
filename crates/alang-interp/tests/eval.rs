@@ -202,3 +202,13 @@ fn eval_resolves_namespaced_names() {
     assert_eq!(v("(use geo) (r (Circle 2.5))"), "2.5");
     assert_eq!(v("(namespace geo) (r (Circle 2.5))"), "2.5");
 }
+
+#[test]
+fn resolver_errors_point_at_the_expression() {
+    let c = cb("(namespace a)\n(def x 1)");
+    let e = eval(&c, "(use nope) 1", &Config::default()).unwrap_err();
+    assert_eq!(
+        (e[0].code.as_str(), e[0].path.as_deref()),
+        ("resolve.unknown_namespace", Some("expr"))
+    );
+}

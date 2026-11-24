@@ -89,6 +89,8 @@ pub struct Viewed {
     pub source: String,
     /// A summary of the current name's notes, if it has any. The text is never included.
     pub notes: Option<crate::notes::NoteSummary>,
+    /// For a current definition with a spec, the spec as `spec_source` shows it.
+    pub spec: Option<String>,
 }
 
 /// A current name and the canonical source of the form bound to it.
@@ -1573,8 +1575,9 @@ impl Codebase {
                 .find(|(_, r)| *r == m)
                 .map(|(n, _)| n),
         };
+        let scope = Scope::from_env(&view.env);
         let source = match &current {
-            Some(n) => display_form(&self.conn, &Scope::from_env(&view.env), kind, n)?,
+            Some(n) => display_form(&self.conn, &scope, kind, n)?,
             None => {
                 member(&self.conn, m)?
                     .ok_or_else(|| internal("missing member row"))?
@@ -1585,11 +1588,16 @@ impl Codebase {
             Some(n) => notes::summary(&self.conn, kind, n, m)?,
             None => None,
         };
+        let spec = match &current {
+            Some(n) if kind == Kind::Term => spec_display(&self.conn, &scope, n)?,
+            _ => None,
+        };
         let item = self.item_with_notes(&view, m, kind, current, notes.map_or(0, |s| s.count))?;
         Ok(Viewed {
             item,
             source,
             notes,
+            spec,
         })
     }
 
@@ -1697,9 +1705,8 @@ impl Codebase {
 
     /// Every current name with its source as `view` shows it (a `(namespace …)` header and short
     /// names): data types, terms, laws, then specs (one form per specified definition), each
-    /// sorted by name. Fails with `export.todo_pending`
-    /// while todo has entries, because those names point at old, unnamed members that source
-    /// text cannot express.
+    /// sorted by name. Fails with `export.todo_pending` while todo has entries, because those
+    /// names point at old, unnamed members that source text cannot express.
     pub fn sources(&self) -> Result<Vec<Source>, Diagnostic> {
         let pending = todos(&self.conn)?;
         if !pending.is_empty() {

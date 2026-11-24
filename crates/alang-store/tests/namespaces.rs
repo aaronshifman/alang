@@ -398,3 +398,78 @@ fn view_and_sources_print_short_names_under_a_header() {
             .any(|(k, n, _)| *k == Kind::Law && n == "geo.doubles-one")
     );
 }
+
+#[test]
+fn a_form_that_cannot_be_written_under_its_header_prints_at_the_root() {
+    let mut c = cb();
+    c.define("(def step (fn (x) (+ x 1)))").unwrap();
+    c.define("(namespace app)\n(def step (fn (x) (* x 2)))")
+        .unwrap();
+    // Under `(namespace app)`, `step` is `app.step`; nothing spells the root `step` there.
+    c.define("(def app.f (fn (x) (step x)))").unwrap();
+    c.define("(spec app.f : (-> Int Int) (prop p (fn (n) (eq (app.f n) (step n)))))")
+        .unwrap();
+    assert_eq!(
+        c.view("app.f").unwrap().source,
+        "(def app.f (fn (x) (step x)))"
+    );
+    let spec = c.spec_source("app.f").unwrap().unwrap();
+    assert!(spec.starts_with("(spec app.f :"), "{spec}");
+    assert_eq!(
+        c.view("app.f").unwrap().spec.as_deref(),
+        Some(spec.as_str())
+    );
+    let s = c.sources().unwrap();
+    let f = s.iter().find(|s| s.name == "app.f").unwrap();
+    assert_eq!(f.source, "(def app.f (fn (x) (step x)))");
+    let mut d = cb();
+    let texts: Vec<&str> = s.iter().map(|s| s.source.as_str()).collect();
+    d.define_batches(&texts).unwrap();
+    let snap = |c: &Codebase| {
+        c.ls("")
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.kind, i.name, i.hash))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(snap(&c), snap(&d));
+}
+
+#[test]
+fn aliases_across_namespaces_each_show_their_own_source() {
+    let mut c = cb();
+    let a = c.define("(def one 1)").unwrap();
+    let b = c.define("(namespace geo)\n(def one 1)").unwrap();
+    assert_eq!(a.items[0].hash, b.items[0].hash);
+    assert_eq!(c.view("one").unwrap().source, "(def one 1)");
+    assert_eq!(
+        c.view("geo.one").unwrap().source,
+        "(namespace geo)\n(def one 1)"
+    );
+}
+
+#[test]
+fn an_unnamed_namespaced_member_keeps_its_member_source() {
+    let mut c = cb();
+    let d = c
+        .define("(namespace geo)\n(def double (fn (x) (* 2 x)))")
+        .unwrap();
+    let old = d.items[0].hash;
+    c.update("geo.double", "(def double (fn (x) (+ x x)))")
+        .unwrap();
+    let v = c.view(&format!("geo.double#{old}")).unwrap();
+    assert!(v.item.name.starts_with("geo.double#"), "{}", v.item.name);
+    assert_eq!(v.source, "(def geo.double (fn (x) (* 2 x)))");
+    assert_eq!(v.spec, None);
+}
+
+#[test]
+fn exporting_many_names_is_fast() {
+    let mut c = cb();
+    let src: String = (0..2000).map(|i| format!("(def n{i} {i})\n")).collect();
+    c.define(&format!("(namespace big)\n{src}")).unwrap();
+    let start = std::time::Instant::now();
+    let s = c.sources().unwrap();
+    assert_eq!(s.len(), 2000);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}

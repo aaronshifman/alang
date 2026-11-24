@@ -483,7 +483,7 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
     let v = st.cb.view(&p.name).map_err(one)?;
     let mut out = json!({ "item": item_json(&v.item), "source": v.source });
     if v.item.kind == Kind::Term
-        && let Some(spec) = st.cb.spec_source(&v.item.name).map_err(one)?
+        && let Some(spec) = &v.spec
     {
         let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
         out["spec"] = json!({ "source": spec, "checks": checks_json(&checks) });

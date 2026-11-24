@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use alang_syntax::{Diagnostic, Directives, Expr};
+use alang_syntax::{AstPath, Diagnostic, Directives, Expr};
 use alang_types::{CheckedDef, Env, Scheme};
 
 use crate::batch::Resolve;
@@ -36,7 +36,18 @@ impl EvalContext {
     /// names (namespaces spec §4).
     pub fn resolve_expr(&self, d: &Directives, e: &Expr) -> Result<Expr, Vec<Diagnostic>> {
         let scope = Scope::from_env(self.env());
-        Resolver::new(&scope, d)?.resolve_expr(e)
+        let at_expr = |ds: Vec<Diagnostic>| -> Vec<Diagnostic> {
+            ds.into_iter()
+                .map(|d| match d.path {
+                    Some(_) => d,
+                    None => d.at_path(&AstPath::root("expr")),
+                })
+                .collect()
+        };
+        Resolver::new(&scope, d)
+            .map_err(at_expr)?
+            .resolve_expr(e)
+            .map_err(at_expr)
     }
 
     /// Converts an expression checked against `env()` (an anonymous, non-recursive definition)

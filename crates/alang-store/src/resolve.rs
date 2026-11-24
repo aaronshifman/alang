@@ -523,19 +523,28 @@ impl<'a> Resolver<'a> {
 /// that needs both its namespace's `internal` names and such a hidden root name has no spelling;
 /// it is printed at the root, and reading it back fails with `resolve.private`.
 pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
-    let mut scope = scope.clone();
     let mut own = Vec::new();
     form_binders(form, &mut own);
-    for (k, n) in own {
-        scope.add(k, n);
-    }
+    // `view` and export print current names, whose binders are already in `scope`; cloning it
+    // for every form would make exporting quadratic, so clone only when a binder is missing.
+    let owned;
+    let scope = if own.iter().all(|(k, n)| scope.names(*k).contains(n)) {
+        scope
+    } else {
+        let mut s = scope.clone();
+        for (k, n) in own {
+            s.add(k, n);
+        }
+        owned = s;
+        &owned
+    };
     let ns = namespace_of(name);
     if !ns.is_empty() {
         let d = Directives {
             namespace: Some(ns.to_string()),
             uses: Vec::new(),
         };
-        if let Ok(r) = Resolver::new(&scope, &d) {
+        if let Ok(r) = Resolver::new(scope, &d) {
             let (short, ok) = r.shorten_form(form);
             if ok {
                 return format!("(namespace {ns})\n{}", short.to_sexpr());
@@ -543,7 +552,7 @@ pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
         }
     }
     let root = Resolver {
-        scope: &scope,
+        scope,
         ns: String::new(),
         uses: Vec::new(),
     };

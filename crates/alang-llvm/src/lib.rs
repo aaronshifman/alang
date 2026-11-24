@@ -65,7 +65,7 @@ fn build_inner(
     let want = Type::Fun(vec![unit()], Box::new(unit()));
     if check_expr(
         cx.env(),
-        &Expr::The(want, Box::new(Expr::Var(main.to_string()))),
+        &Expr::The(Box::new(want), Box::new(Expr::Var(main.to_string()))),
     )
     .is_err()
     {

@@ -142,6 +142,14 @@ fn type_vars(t: &SType, out: &mut Vec<String>) {
             type_vars(r, out);
         }
         SType::Forall(_, b) => type_vars(b, out),
+        SType::Eff(r, b) => {
+            if let Some(v) = &r.tail
+                && !out.contains(v)
+            {
+                out.push(v.clone());
+            }
+            type_vars(b, out);
+        }
     }
 }
 

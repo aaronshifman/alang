@@ -74,6 +74,7 @@ impl Walk<'_, '_> {
                 Type::Fun(out, Box::new(self.ty(r)))
             }
             Type::Forall(vs, b) => Type::Forall(vs.clone(), Box::new(self.ty(b))),
+            Type::Eff(r, b) => Type::Eff(r.clone(), Box::new(self.ty(b))),
         }
     }
 
@@ -154,7 +155,7 @@ impl Walk<'_, '_> {
             }
             Expr::The(t, x) => {
                 let t = self.ty(t);
-                Expr::The(t, Box::new(self.expr(x)))
+                Expr::The(Box::new(t), Box::new(self.expr(x)))
             }
             Expr::Quote(x) => Expr::Quote(Box::new(self.expr(x))),
             Expr::Splice(x) => Expr::Splice(Box::new(self.expr(x))),

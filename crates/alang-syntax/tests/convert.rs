@@ -113,7 +113,7 @@ fn converts_core_expressions() {
     assert_eq!(
         ex("(the Int (quote (splice q)))").unwrap(),
         Expr::The(
-            con("Int"),
+            Box::new(con("Int")),
             Box::new(Expr::Quote(Box::new(Expr::Splice(Box::new(var("q"))))))
         )
     );

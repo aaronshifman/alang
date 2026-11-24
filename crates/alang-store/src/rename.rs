@@ -146,6 +146,7 @@ fn ty(t: &Type, old: &str, new: &str) -> Type {
             Box::new(ty(r, old, new)),
         ),
         Type::Forall(vs, b) => Type::Forall(vs.clone(), Box::new(ty(b, old, new))),
+        Type::Eff(r, b) => Type::Eff(r.clone(), Box::new(ty(b, old, new))),
     }
 }
 
@@ -170,7 +171,7 @@ fn type_expr(e: &Expr, old: &str, new: &str) -> Expr {
                 })
                 .collect(),
         ),
-        Expr::The(t, x) => Expr::The(ty(t, old, new), Box::new(go(x))),
+        Expr::The(t, x) => Expr::The(Box::new(ty(t, old, new)), Box::new(go(x))),
         Expr::Quote(x) => Expr::Quote(Box::new(go(x))),
         Expr::Splice(x) => Expr::Splice(Box::new(go(x))),
     }

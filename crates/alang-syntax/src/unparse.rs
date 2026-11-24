@@ -41,7 +41,30 @@ impl Type {
                 Sexpr::List(vs.iter().map(|v| sym(v)).collect()),
                 body.to_sexpr(),
             ]),
+            Type::Eff(row, t) => Sexpr::List(vec![sym("!"), row.to_sexpr(), t.to_sexpr()]),
         }
+    }
+}
+
+impl EffRow {
+    pub fn to_sexpr(&self) -> Sexpr {
+        match (&self.tail, self.labels.is_empty()) {
+            (Some(v), true) => sym(v),
+            _ => {
+                let mut items: Vec<Sexpr> = self.labels.iter().map(|l| sym(l)).collect();
+                if let Some(v) = &self.tail {
+                    items.push(sym("|"));
+                    items.push(sym(v));
+                }
+                Sexpr::Bracket(items)
+            }
+        }
+    }
+}
+
+impl AssumeDecl {
+    pub fn to_sexpr(&self) -> Sexpr {
+        Sexpr::List(vec![sym("assume-total"), sym(&self.name)])
     }
 }
 

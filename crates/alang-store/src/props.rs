@@ -137,6 +137,7 @@ fn int_instance(ty: &SType) -> SType {
             args.iter().map(int_instance).collect(),
             Box::new(int_instance(r)),
         ),
+        SType::Eff(r, b) => SType::Eff(r.clone(), Box::new(int_instance(b))),
     }
 }
 
@@ -148,7 +149,10 @@ fn with_self(target: &str, ty: &SType, body: &Expr) -> Expr {
         Box::new(Expr::Let(
             vec![(
                 target.to_string(),
-                Expr::The(int_instance(ty), Box::new(Expr::Var(target.to_string()))),
+                Expr::The(
+                    Box::new(int_instance(ty)),
+                    Box::new(Expr::Var(target.to_string())),
+                ),
             )],
             Box::new(body.clone()),
         )),

@@ -11,6 +11,8 @@ pub enum Sexpr {
     Str(String),
     Char(char),
     List(Vec<Sexpr>),
+    /// `[a b c]`: only meaningful as an effect row inside a type's `(! ROW T)`.
+    Bracket(Vec<Sexpr>),
 }
 
 /// Characters written with a multi-letter name: `#\space`.
@@ -67,18 +69,21 @@ impl fmt::Display for Sexpr {
                 Some((name, _)) => write!(f, "#\\{name}"),
                 None => write!(f, "#\\{c}"),
             },
-            Sexpr::List(items) => {
-                f.write_str("(")?;
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
-                    }
-                    write!(f, "{item}")?;
-                }
-                f.write_str(")")
-            }
+            Sexpr::List(items) => write_seq(f, "(", items, ")"),
+            Sexpr::Bracket(items) => write_seq(f, "[", items, "]"),
         }
     }
+}
+
+fn write_seq(f: &mut fmt::Formatter<'_>, open: &str, items: &[Sexpr], close: &str) -> fmt::Result {
+    f.write_str(open)?;
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            f.write_str(" ")?;
+        }
+        write!(f, "{item}")?;
+    }
+    f.write_str(close)
 }
 
 #[cfg(test)]

@@ -72,6 +72,11 @@ pub fn convert_type(
         )
         .at_path(path)
         .hint("move the quantifier outward: (forall (a ...) TYPE)")),
+        SType::Eff(..) => Err(Diagnostic::new(
+            "type.misplaced_effect",
+            "effect rows are not supported here yet",
+        )
+        .at_path(path)),
     }
 }
 

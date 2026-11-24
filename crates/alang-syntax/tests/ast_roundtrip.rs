@@ -120,7 +120,7 @@ fn expr() -> impl Strategy<Value = Expr> {
                 )
             )
                 .prop_map(|(s, arms)| Expr::Match(Box::new(s), arms)),
-            (ty(), inner.clone()).prop_map(|(t, e)| Expr::The(t, Box::new(e))),
+            (ty(), inner.clone()).prop_map(|(t, e)| Expr::The(Box::new(t), Box::new(e))),
             inner.clone().prop_map(|e| Expr::Quote(Box::new(e))),
             inner.prop_map(|e| Expr::Splice(Box::new(e))),
         ]

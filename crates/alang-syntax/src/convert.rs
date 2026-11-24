@@ -61,7 +61,15 @@ pub fn type_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
     match s {
         Sexpr::Symbol(n) if is_ctor_name(n) => Ok(Type::Con(n.clone(), vec![])),
         Sexpr::Symbol(n) if is_type_var(n) => Ok(Type::Var(n.clone())),
+        Sexpr::Bracket(_) => Err(misplaced_bracket(path)),
         Sexpr::List(items) => match items.as_slice() {
+            [Sexpr::Symbol(h), rest @ ..] if h == "!" => {
+                let [r, t] = rest else {
+                    return Err(bad_row("(! ROW TYPE)", path));
+                };
+                let row = row_from(r, &path.child("row"))?;
+                Ok(Type::Eff(row, Box::new(type_from(t, &path.result())?)))
+            }
             [Sexpr::Symbol(h), rest @ ..] if h == "->" => {
                 let Some((res, args)) = rest.split_last() else {
                     return Err(bad_form("->", "(-> ARG ... RESULT)", path));
@@ -104,6 +112,62 @@ pub fn type_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
             _ => Err(bad()),
         },
         _ => Err(bad()),
+    }
+}
+
+#[inline(never)]
+fn bad_row(shape: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.bad_row",
+        format!("not a valid effect row: expected {shape}"),
+    )
+    .at_path(path)
+    .hint("write [], [io st], [io st | e] or a row variable e; labels are io st exn div async")
+}
+
+#[inline(never)]
+fn misplaced_bracket(path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.misplaced_bracket",
+        "brackets only write effect rows, as in (! [io] T)",
+    )
+    .at_path(path)
+}
+
+/// `[]`, `[l ...]`, `[l ... | v]` (at least one label before `|`), or a bare row variable `v`.
+/// Labels are lowercase symbols, each at most once; which labels exist is the checker's
+/// business (`type.unknown_effect`).
+fn row_from(s: &Sexpr, path: &AstPath) -> Result<EffRow, Diagnostic> {
+    let shape = "[LABEL ...], [LABEL ... | VAR] or VAR";
+    match s {
+        Sexpr::Symbol(v) if is_type_var(v) => Ok(EffRow {
+            labels: vec![],
+            tail: Some(v.clone()),
+        }),
+        Sexpr::Bracket(items) => {
+            let mut labels: Vec<String> = Vec::new();
+            let mut tail = None;
+            let mut it = items.iter();
+            while let Some(x) = it.next() {
+                match x {
+                    Sexpr::Symbol(bar) if bar == "|" => {
+                        let (Some(Sexpr::Symbol(v)), None) = (it.next(), it.next()) else {
+                            return Err(bad_row(shape, path));
+                        };
+                        if labels.is_empty() || !is_type_var(v) {
+                            return Err(bad_row(shape, path));
+                        }
+                        tail = Some(v.clone());
+                    }
+                    Sexpr::Symbol(l) if is_type_var(l) && !labels.contains(l) => {
+                        labels.push(l.clone())
+                    }
+                    _ => return Err(bad_row(shape, path)),
+                }
+            }
+            Ok(EffRow { labels, tail })
+        }
+        _ => Err(bad_row(shape, path)),
     }
 }
 
@@ -180,7 +244,14 @@ fn expr_at(s: &Sexpr, path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
         Sexpr::Char(c) => Ok(Expr::Lit(Lit::Char(*c))),
         Sexpr::Symbol(n) => symbol_expr(n, path),
         Sexpr::List(items) => list_expr(items, path, d),
+        Sexpr::Bracket(_) => bracket_expr(path),
     }
+}
+
+/// Kept out of `expr_at` so its `Diagnostic` temporary doesn't grow the recursive frame.
+#[inline(never)]
+fn bracket_expr(path: &AstPath) -> Result<Expr, Diagnostic> {
+    Err(misplaced_bracket(path))
 }
 
 #[inline(never)]
@@ -270,7 +341,7 @@ fn if_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic>
 fn the_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     match rest {
         [t, e] => Ok(Expr::The(
-            type_from(t, &path.ann())?,
+            Box::new(type_from(t, &path.ann())?),
             bx(expr_at(e, &path.expr(), d + 1)?),
         )),
         _ => Err(bad_form("the", "(the TYPE EXPR)", path)),
@@ -380,6 +451,7 @@ pub fn pattern_from(s: &Sexpr, path: &AstPath) -> Result<Pattern, Diagnostic> {
         Sexpr::Int(n) => Ok(Pattern::Lit(Lit::Int(check_int(*n, path)?))),
         Sexpr::Str(v) => Ok(Pattern::Lit(Lit::Str(v.clone()))),
         Sexpr::Char(c) => Ok(Pattern::Lit(Lit::Char(*c))),
+        Sexpr::Bracket(_) => Err(misplaced_bracket(path)),
         Sexpr::Float(_) => Err(Diagnostic::new(
             "parse.float_pattern",
             "float literals cannot be matched",
@@ -658,6 +730,25 @@ pub fn refines_from(s: &Sexpr, index: usize) -> Result<RefinesDecl, Diagnostic> 
         via: via.map(str::to_string),
         when: when.map(str::to_string),
     })
+}
+
+/// `(assume-total NAME)`, the whole list. NAME must be a definition name.
+pub fn assume_from(s: &Sexpr, index: usize) -> Result<AssumeDecl, Diagnostic> {
+    let form_path = AstPath::root(format!("form[{index}]"));
+    let bad = || bad_form("assume-total", "(assume-total NAME)", &form_path);
+    let Sexpr::List(items) = s else {
+        return Err(bad());
+    };
+    let [Sexpr::Symbol(k), Sexpr::Symbol(name)] = items.as_slice() else {
+        return Err(bad());
+    };
+    if k != "assume-total" {
+        return Err(bad());
+    }
+    if !is_var_name(name) {
+        return Err(bad_name(name, "definition", VAR_HINT, &form_path));
+    }
+    Ok(AssumeDecl { name: name.clone() })
 }
 
 fn law_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {

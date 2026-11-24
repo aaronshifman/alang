@@ -45,6 +45,24 @@ pub enum Type {
     Con(Name, Vec<Type>),
     Fun(Vec<Type>, Box<Type>),
     Forall(Vec<Name>, Box<Type>),
+    /// `(! ROW T)`: the effects of the innermost arrow whose result this is. Only valid as the
+    /// result of `->` (the checker reports `type.misplaced_effect` elsewhere).
+    Eff(EffRow, Box<Type>),
+}
+
+/// An effect row as written: `[]`, `[io st]`, `[io st | e]`, or a bare row variable `e`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffRow {
+    /// In source order, no duplicates.
+    pub labels: Vec<Name>,
+    /// The row variable after `|` (or the whole row when there are no labels).
+    pub tail: Option<Name>,
+}
+
+/// `(assume-total NAME)`: a stored claim that definition NAME terminates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssumeDecl {
+    pub name: Name,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +88,8 @@ pub enum Expr {
     Let(Vec<(Name, Expr)>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Match(Box<Expr>, Vec<Arm>),
-    The(Type, Box<Expr>),
+    /// The type is boxed so `Expr` stays small: deep expressions recurse through it.
+    The(Box<Type>, Box<Expr>),
     Quote(Box<Expr>),
     Splice(Box<Expr>),
 }

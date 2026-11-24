@@ -22,7 +22,7 @@ pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
 }
 
 fn is_delim(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '(' | ')' | '"' | ';')
+    c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';')
 }
 
 /// Maximum list nesting depth the reader accepts.
@@ -104,34 +104,50 @@ impl Reader<'_> {
         let start = self.pos;
         match self.peek() {
             None => Err(self.err("parse.unexpected_eof", "expected an expression", start)),
-            Some('(') => {
-                if self.depth >= MAX_DEPTH {
-                    return Err(self
-                        .err("parse.too_deep", "expression is nested too deeply", start)
-                        .hint(format!("maximum nesting depth is {MAX_DEPTH}")));
-                }
-                self.depth += 1;
-                self.bump();
-                let mut items = Vec::new();
-                loop {
-                    self.skip_ws();
-                    match self.peek() {
-                        None => {
-                            return Err(self.err("parse.unexpected_eof", "unclosed '('", start));
-                        }
-                        Some(')') => {
-                            self.bump();
-                            self.depth -= 1;
-                            return Ok(Sexpr::List(items));
-                        }
-                        Some(_) => items.push(self.read()?),
-                    }
-                }
+            Some('(') => self.read_seq(start, ')').map(Sexpr::List),
+            Some('[') => self.read_seq(start, ']').map(Sexpr::Bracket),
+            Some(c @ (')' | ']')) => {
+                Err(self.err("parse.unbalanced", format!("unexpected '{c}'"), start))
             }
-            Some(')') => Err(self.err("parse.unbalanced", "unexpected ')'", start)),
             Some('"') => self.read_string(start),
             Some('#') => self.read_char(start),
             Some(_) => self.read_atom(start),
+        }
+    }
+
+    /// A `(`…`)` or `[`…`]` sequence starting at `start`, closed by `close`. The other closer is
+    /// `parse.unbalanced`.
+    fn read_seq(&mut self, start: usize, close: char) -> Result<Vec<Sexpr>, Diagnostic> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self
+                .err("parse.too_deep", "expression is nested too deeply", start)
+                .hint(format!("maximum nesting depth is {MAX_DEPTH}")));
+        }
+        let open = if close == ')' { '(' } else { '[' };
+        self.depth += 1;
+        self.bump();
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            let at = self.pos;
+            match self.peek() {
+                None => {
+                    return Err(self.err(
+                        "parse.unexpected_eof",
+                        format!("unclosed '{open}'"),
+                        start,
+                    ));
+                }
+                Some(c) if c == close => {
+                    self.bump();
+                    self.depth -= 1;
+                    return Ok(items);
+                }
+                Some(c @ (')' | ']')) => {
+                    return Err(self.err("parse.unbalanced", format!("unexpected '{c}'"), at));
+                }
+                Some(_) => items.push(self.read()?),
+            }
         }
     }
 

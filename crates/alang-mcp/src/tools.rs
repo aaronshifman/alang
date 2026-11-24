@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use alang_check::{CheckConfig, CheckResult, Evidence, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, eval_with};
-use alang_store::{Bundle, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem};
+use alang_store::{Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem};
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::{check_expr, type_text};
 use rmcp::schemars::JsonSchema;
@@ -197,7 +197,7 @@ pub struct BuildParams {
 #[schemars(crate = "rmcp::schemars")]
 pub struct LibInstallParams {
     /// A bundle directory written by `alang lib pack`: an absolute path, or one relative to the
-    /// codebase file's directory.
+    /// codebase file's directory; or `builtin` for the std library built into this server.
     pub bundle: String,
     /// Where to mount it; default `lib.NAME`. Mounted names are read-only.
     #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
@@ -210,7 +210,7 @@ pub struct LibUpgradeParams {
     /// The top-level mount to upgrade, e.g. `lib.geo`.
     pub mount: String,
     /// The new version's bundle directory: an absolute path, or one relative to the codebase
-    /// file's directory.
+    /// file's directory; or `builtin` for the std library built into this server.
     pub bundle: String,
     /// Report what would change without changing anything.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -746,20 +746,6 @@ pub fn note_delete(st: &mut State, p: NoteDeleteParams) -> Reply {
     Ok(json!({}))
 }
 
-/// The bundle a `lib_install` or `lib_upgrade` argument names, and the source its `libs` row
-/// records: a bundle directory relative to `base` (the codebase file's directory), recorded as
-/// an absolute path.
-fn bundle_arg(arg: &str, base: &Path) -> Result<(Bundle, String), Vec<Diagnostic>> {
-    let dir = std::path::absolute(base.join(arg)).map_err(|e| {
-        one(Diagnostic::new(
-            "lib.bad_bundle",
-            format!("cannot resolve `{arg}`: {e}"),
-        ))
-    })?;
-    let b = crate::tree::read_bundle(&dir)?;
-    Ok((b, dir.to_string_lossy().into_owned()))
-}
-
 fn lib_json(l: &Lib) -> Value {
     json!({
         "mount": l.mount,
@@ -771,14 +757,14 @@ fn lib_json(l: &Lib) -> Value {
 }
 
 pub fn lib_install(st: &mut State, p: LibInstallParams) -> Reply {
-    let (b, source) = bundle_arg(&p.bundle, &st.dir)?;
+    let (b, source) = crate::stdlib::bundle_arg(&p.bundle, &st.dir)?;
     let rows = st.cb.install(&b, p.mount.as_deref(), &source)?;
     st.cache.clear();
     Ok(json!({ "installed": rows.iter().map(lib_json).collect::<Vec<_>>() }))
 }
 
 pub fn lib_upgrade(st: &mut State, p: LibUpgradeParams) -> Reply {
-    let (b, source) = bundle_arg(&p.bundle, &st.dir)?;
+    let (b, source) = crate::stdlib::bundle_arg(&p.bundle, &st.dir)?;
     let u = st.cb.upgrade(&p.mount, &b, &source, p.dry_run)?;
     if !p.dry_run {
         st.cache.clear();

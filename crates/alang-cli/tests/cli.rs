@@ -1422,8 +1422,10 @@ fn lib_pack_install_upgrade_remove() {
     status(&o, 0);
     let report: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!(report["changed"][0]["name"], "lib.mylib.twice", "{report}");
-    let line = ls("lib.mylib mylib 2.0.0 ");
-    assert!(line.trim_end().ends_with(&p("v2")), "{line}");
+    let out = ls("lib.mylib mylib 2.0.0 ");
+    // The first line is `lib.mylib`'s; the second is the std every new image has.
+    let line = out.lines().next().unwrap();
+    assert!(line.ends_with(&p("v2")), "{line}");
     let o = alang(&["eval", "--codebase", &user, "(+ four (lib.mylib.thrice 1))"]);
     assert_eq!(stdout(&o), "7 : Int\n");
 
@@ -1437,7 +1439,12 @@ fn lib_pack_install_upgrade_remove() {
     assert!(out.starts_with("removed 2 names\n"), "{out}");
     assert!(out.contains("term four: lib.removed"), "{out}");
     let o = alang(&["lib", "ls", "--codebase", &user]);
-    assert_eq!(stdout(&o), "");
+    assert!(
+        stdout(&o).starts_with("lib.std std 0.1.0 "),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(stdout(&o).lines().count(), 1, "{}", stdout(&o));
 
     // Unmount keeps a fresh install's names, as editable code.
     status(
@@ -1466,6 +1473,50 @@ fn lib_pack_install_upgrade_remove() {
     let o = alang(&["lib", "unmount", "--codebase", &user, "vendor.m", "--keep"]);
     status(&o, 1);
     assert!(stderr(&o).contains("lib.not_found"), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lib_install_builtin() {
+    let dir = temp_dir("lib-builtin").canonicalize().unwrap();
+    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let src = dir.join("one.al");
+    std::fs::write(&src, "(def one 1)").unwrap();
+    status(
+        &alang(&["define", "--codebase", &db, &src.to_string_lossy()]),
+        0,
+    );
+    // A new image already has std at `lib.std`.
+    let o = alang(&["lib", "ls", "--codebase", &db]);
+    status(&o, 0);
+    let out = stdout(&o);
+    assert!(
+        out.starts_with("lib.std std 0.1.0 ") && out.ends_with(" builtin\n"),
+        "{out}"
+    );
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let o = alang(&["lib", "install", "--codebase", &db, "builtin"]);
+    status(&o, 1);
+    assert!(stderr(&o).contains("lib.mount_taken"), "{}", stderr(&o));
+    // `builtin` installs a second copy elsewhere.
+    let o = alang(&[
+        "lib",
+        "install",
+        "--codebase",
+        &db,
+        "builtin",
+        "--as",
+        "vendor.std",
+    ]);
+    status(&o, 0);
+    assert_eq!(stdout(&o), "vendor.std std 0.1.0\n");
+    let o = alang(&["eval", "--codebase", &db, "vendor.std.version"]);
+    assert_eq!(stdout(&o), "\"0.1.0\" : String\n");
+    // And upgrades to it change nothing.
+    let o = alang(&["lib", "upgrade", "--codebase", &db, "lib.std", "builtin"]);
+    status(&o, 0);
+    let report: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(report["changed"], serde_json::json!([]), "{report}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

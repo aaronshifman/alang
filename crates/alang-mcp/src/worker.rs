@@ -79,8 +79,23 @@ impl Worker {
             .stack_size(STACK)
             .spawn(move || {
                 let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                // A new image gets the embedded std library (plan D4).
+                let fresh = !path.exists();
                 let mut st = match Codebase::open(&path) {
-                    Ok(cb) => {
+                    Ok(mut cb) => {
+                        if fresh
+                            && let Err(ds) = cb.install(
+                                &crate::stdlib::std_bundle(),
+                                None,
+                                crate::stdlib::BUILTIN,
+                            )
+                        {
+                            let _ =
+                                ready_tx.send(Err(ds.into_iter().next().unwrap_or_else(|| {
+                                    Diagnostic::new("internal", "cannot install the std library")
+                                })));
+                            return;
+                        }
                         let _ = ready_tx.send(Ok(()));
                         State {
                             cb,

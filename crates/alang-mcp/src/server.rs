@@ -297,7 +297,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Install a library bundle (a directory written by `alang lib pack`, relative to the codebase file's directory) read-only at `lib.NAME` (or `as`), its dependencies nested at `MOUNT.lib.DEP`; the bundle's state hash is verified (`lib.state_mismatch`). Mounted names can be used but not changed (`lib.read_only`). Result: {\"installed\": [{\"mount\", \"name\", \"version\", \"state\", \"source\"}]}.", one_at_a_time!()),
+        description = concat!("Install a library bundle (a directory written by `alang lib pack`, relative to the codebase file's directory, or `builtin` for the std library built into this server) read-only at `lib.NAME` (or `as`), its dependencies nested at `MOUNT.lib.DEP`; the bundle's state hash is verified (`lib.state_mismatch`). Mounted names can be used but not changed (`lib.read_only`). Result: {\"installed\": [{\"mount\", \"name\", \"version\", \"state\", \"source\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::LibInstallParams>()
     )]
     async fn lib_install(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -305,7 +305,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Move an installed library to a new bundle. Users of changed names are re-checked: those still checking move, the rest go to todo with reason `lib.upgraded: …`; users of removed names get `lib.removed: …`. `dry_run` changes nothing. Result: {\"changed\": [{\"kind\", \"name\", \"old_type\", \"new_type\"}], \"added\": [{\"kind\", \"name\"}], \"removed\": [{\"kind\", \"name\"}], \"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        description = concat!("Move an installed library to a new bundle (a directory, or `builtin` for the std library built into this server). Users of changed names are re-checked: those still checking move, the rest go to todo with reason `lib.upgraded: …`; users of removed names get `lib.removed: …`. `dry_run` changes nothing. Result: {\"changed\": [{\"kind\", \"name\", \"old_type\", \"new_type\"}], \"added\": [{\"kind\", \"name\"}], \"removed\": [{\"kind\", \"name\"}], \"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::LibUpgradeParams>()
     )]
     async fn lib_upgrade(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

@@ -1125,7 +1125,16 @@ fn library_tools() {
     f.ok("lib_upgrade", json!({"mount": "lib.geo", "bundle": "geo2"}));
     let libs = f.ok("libs", json!({}));
     assert_eq!(libs["libs"][0]["version"], "2", "{libs}");
-    assert_eq!(libs["libs"].as_array().unwrap().len(), 1, "{libs}");
+    // The upgrade replaced the row (the other one is the std every new image has).
+    let mounts = |libs: &Value| -> Vec<String> {
+        libs["libs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["mount"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(mounts(&libs), vec!["lib.geo", "lib.std"], "{libs}");
     assert_eq!(f.ok("eval", json!({"expr": "big"}))["value"], "18.0");
     // Remove needs force while `big` uses it.
     assert_eq!(
@@ -1137,12 +1146,46 @@ fn library_tools() {
     assert_eq!(r["todo"][0]["name"], "big", "{r}");
     let reason = r["todo"][0]["reason"].as_str().unwrap();
     assert!(reason.starts_with("lib.removed: "), "{reason}");
-    assert_eq!(f.ok("libs", json!({}))["libs"], json!([]));
+    assert_eq!(mounts(&f.ok("libs", json!({}))), vec!["lib.std"]);
     // A missing bundle is `lib.bad_bundle`.
     assert_eq!(
         f.err("lib_install", json!({"bundle": "nowhere"})),
         "lib.bad_bundle"
     );
+}
+
+#[test]
+fn a_new_image_has_the_std_library() {
+    let f = fx();
+    let libs = f.ok("libs", json!({}));
+    assert_eq!(libs["libs"].as_array().unwrap().len(), 1, "{libs}");
+    assert_eq!(libs["libs"][0]["mount"], "lib.std", "{libs}");
+    assert_eq!(libs["libs"][0]["name"], "std", "{libs}");
+    assert_eq!(libs["libs"][0]["source"], "builtin", "{libs}");
+    assert_eq!(
+        f.ok("eval", json!({"expr": "version"}))["value"],
+        "\"0.1.0\""
+    );
+    // `builtin` is the embedded std; installing it over the existing one is refused.
+    assert_eq!(
+        f.err("lib_install", json!({"bundle": "builtin"})),
+        "lib.mount_taken"
+    );
+    // Upgrading to it again changes nothing.
+    let u = f.ok(
+        "lib_upgrade",
+        json!({"mount": "lib.std", "bundle": "builtin"}),
+    );
+    assert_eq!(u["changed"], json!([]), "{u}");
+    assert_eq!(u["todo"], json!([]), "{u}");
+    // Reopening an existing image does not install it again.
+    let path = f.dir.join("code.db");
+    f.ok("lib_remove", json!({"mount": "lib.std"}));
+    let w = Worker::open(path).unwrap();
+    let libs = w
+        .call_blocking(|st| tools::dispatch(st, "libs", json!({})))
+        .unwrap();
+    assert_eq!(libs["libs"], json!([]), "{libs}");
 }
 
 #[test]

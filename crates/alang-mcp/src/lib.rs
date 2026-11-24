@@ -3,6 +3,7 @@
 
 pub mod log;
 pub mod server;
+pub mod stdlib;
 pub mod tools;
 pub mod tree;
 pub mod worker;

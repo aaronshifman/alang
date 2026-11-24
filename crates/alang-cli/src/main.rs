@@ -17,8 +17,8 @@
 //! alang build  --codebase <file> --main <name> -o <out>
 //! alang export --codebase <file> <dir>
 //! alang import --codebase <file> <dir>
-//! alang lib install --codebase <file> <bundle-dir> [--as <mount>]
-//! alang lib upgrade --codebase <file> <mount> <bundle-dir> [--dry-run]
+//! alang lib install --codebase <file> <bundle-dir|builtin> [--as <mount>]
+//! alang lib upgrade --codebase <file> <mount> <bundle-dir|builtin> [--dry-run]
 //! alang lib remove  --codebase <file> <mount> [--force]
 //! alang lib ls      --codebase <file>
 //! alang lib pack    --codebase <file> <namespace> <out-dir> [--name <n>] [--version <v>]
@@ -62,8 +62,8 @@ const USAGE: &str = "usage:
   alang build  --codebase <file> --main <name> -o <out>
   alang export --codebase <file> <dir>
   alang import --codebase <file> <dir>
-  alang lib install --codebase <file> <bundle-dir> [--as <mount>]
-  alang lib upgrade --codebase <file> <mount> <bundle-dir> [--dry-run]
+  alang lib install --codebase <file> <bundle-dir|builtin> [--as <mount>]
+  alang lib upgrade --codebase <file> <mount> <bundle-dir|builtin> [--dry-run]
   alang lib remove  --codebase <file> <mount> [--force]
   alang lib ls      --codebase <file>
   alang lib pack    --codebase <file> <namespace> <out-dir> [--name <n>] [--version <v>]
@@ -707,11 +707,16 @@ fn build(codebase: PathBuf, main: String, out: PathBuf) -> Result<ExitCode, Exit
 }
 
 /// The bundle a `lib install` or `lib upgrade` argument names, and the source its `libs` row
-/// records: a bundle directory, relative to the current directory, recorded as an absolute path.
+/// records: `builtin` (the embedded std), or a bundle directory relative to the current
+/// directory, recorded as an absolute path.
 fn bundle_arg(arg: &str) -> Result<(alang_store::Bundle, String), ExitCode> {
-    let dir = absolute(Path::new(arg))?;
-    let b = tree::read_bundle(&dir).map_err(|ds| fail(&ds))?;
-    Ok((b, dir.to_string_lossy().into_owned()))
+    let cwd = std::env::current_dir().map_err(|e| {
+        fail(&[Diagnostic::new(
+            "internal",
+            format!("cannot read the current directory: {e}"),
+        )])
+    })?;
+    alang_mcp::stdlib::bundle_arg(arg, &cwd).map_err(|ds| fail(&ds))
 }
 
 /// How many sources `b` holds, its dependencies' included.

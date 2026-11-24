@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unwind.h>
 #include <unistd.h>
 
 /* Under ThreadSanitizer (ALANG_SANITIZE=thread) every fiber switch is announced to TSan, so it
@@ -170,17 +171,44 @@ __attribute__((noreturn)) static void fault_tail(int32_t fid) {
     _exit(101);
 }
 
-__attribute__((noreturn, format(printf, 3, 4)))
-void rt_fault(int32_t fid, const char *code, const char *fmt, ...) {
+/* Prints the fault and ends the run at once: run-ending faults (C4 plan, B3), and faults with no
+ * task to unwind. */
+__attribute__((noreturn)) static void die_v(int32_t fid, const char *code, const char *fmt, va_list ap) {
     fault_head(code);
-    va_list ap;
-    va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
-    va_end(ap);
     fault_tail(fid);
 }
-#define OOM(fid) rt_fault((fid), "eval.out_of_memory", "the runtime ran out of memory")
-#define INTERNAL(fid, msg) rt_fault((fid), "internal", "%s", (msg))
+__attribute__((noreturn, format(printf, 3, 4)))
+static void die(int32_t fid, const char *code, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    die_v(fid, code, fmt, ap);
+}
+/* A task-local fault: unwinds the current task (defined with the scheduler, below). */
+__attribute__((noreturn, format(printf, 3, 4)))
+void rt_fault(int32_t fid, const char *code, const char *fmt, ...);
+#define OOM(fid) die((fid), "eval.out_of_memory", "the runtime ran out of memory")
+#define INTERNAL(fid, msg) die((fid), "internal", "%s", (msg))
+
+/* A task-local fault being unwound or stored in a task handle (C4 plan, B4). */
+typedef struct Fault { const char *code; char *msg; size_t len; int32_t fid, site; } Fault;
+static Fault *fault_new(const char *code, int32_t fid, int32_t site, const char *m, size_t n) {
+    Fault *f = malloc(sizeof *f);
+    char *b = malloc(n + 1);
+    if (!f || !b) OOM(fid);
+    memcpy(b, m, n);
+    b[n] = 0;
+    *f = (Fault){ code, b, n, fid, site };
+    return f;
+}
+/* Prints `msg (in `def`)[ (in a task spawned in `site`)]` after fault_head, and exits. */
+__attribute__((noreturn)) static void fault_body(const Fault *f) {
+    fwrite(f->msg, 1, f->len, stderr);
+    if (f->site != INT32_MIN) fprintf(stderr, " (in `%s`) (in a task spawned in `%s`)\n", def_of(f->fid), def_of(f->site));
+    else fprintf(stderr, " (in `%s`)\n", def_of(f->fid));
+    fflush(stderr);
+    _exit(101);
+}
 
 __attribute__((noreturn)) void rt_unreachable(int32_t fid) {
     INTERNAL(fid, "reached code the type checker proved unreachable");
@@ -726,7 +754,13 @@ struct Task {
     int32_t site;          /* fid of the spawn, for fault messages */
     Task *anext, *aprev;   /* the live-task list, in spawn order, under tasks_lock */
     void *tsan;            /* its TSan fiber while it has a stack (NULL without TSan) */
+    int unw;               /* UNW_NONE, or what it is unwinding with */
+    Fault *fault;          /* UNW_FAULT's payload (owned) */
+    W result;              /* a spawned task's value, owned until published */
+    uintptr_t catch_fp;    /* fiber_main's frame: the stop function's catch point */
+    struct _Unwind_Exception exc;
 };
+enum { UNW_NONE, UNW_CANCEL, UNW_FAULT };
 static void wq_push(WaitQ *q, Task *t) {
     t->wnext = NULL;
     if (q->tail) q->tail->wnext = t; else q->head = t;
@@ -956,6 +990,39 @@ static void retire(Task *t) {
 }
 
 static void run_spawned(Task *t);
+static void task_finish(Task *t);
+
+/* ---- unwinding (C4 plan, B1) -------------------------------------------------------------- */
+/* A task-local fault or a cancellation unwinds the task's fiber with _Unwind_ForcedUnwind: every
+ * frame's cleanup runs (alang landing pads, C cleanup attributes), and at fiber_main's frame, the
+ * only catch point, the task ends. */
+static void (*on_caught)(Task *); /* tests/rt/unwind.c only: replaces fiber_end */
+__attribute__((noreturn)) static void fiber_end(Task *t);
+/* Stops at fiber_main's frame, recognized by its CFA (deeper frames have smaller ones). The
+ * unwinder's own frames stay on the fiber stack, which is retired with it. */
+static _Unwind_Reason_Code unwind_stop(int version, _Unwind_Action actions, _Unwind_Exception_Class cls,
+                                       struct _Unwind_Exception *e, struct _Unwind_Context *ctx, void *param) {
+    (void)version;
+    (void)cls;
+    (void)e;
+    Task *t = param;
+    if ((actions & _UA_END_OF_STACK) || (uintptr_t)_Unwind_GetCFA(ctx) > t->catch_fp) {
+        if (on_caught) on_caught(t);
+        fiber_end(t);
+    }
+    return _URC_NO_REASON;
+}
+__attribute__((noreturn, noinline)) static void raise_unwind(Task *t) {
+    memset(&t->exc, 0, sizeof t->exc);
+    t->exc.exception_class = 0x414C414E47000000ULL; /* "ALANG" */
+    _Unwind_ForcedUnwind(&t->exc, unwind_stop, t);
+    die(-1, "internal", "unwinding failed");
+}
+__attribute__((noreturn)) static void raise_fault(Task *t, Fault *f) {
+    t->unw = UNW_FAULT;
+    t->fault = f;
+    raise_unwind(t);
+}
 
 /* fiber_start's target: runs a task, then switches out for good. A unit test that drives fibers
  * by hand defines its own fiber_main (a weak symbol cannot be overridden inside one translation
@@ -963,18 +1030,30 @@ static void run_spawned(Task *t);
 #ifndef ALANG_OWN_FIBER_MAIN
 void fiber_main(void *arg) {
     Task *t = arg;
+    t->catch_fp = (uintptr_t)__builtin_frame_address(0);
     if (t == &root_task) {
         W r = alang_entry();
         rt_dec(r);
     } else {
         run_spawned(t);
     }
-    Worker *w = thr()->worker; /* fetched after running: the task may have moved (A14) */
+    fiber_end(t);
+}
+#endif
+static Fault *root_fault; /* the root's fault, reported by run_to_end once every task retired (B5) */
+/* The task is done, normally or unwound: its outcome is published and it switches out for good. */
+__attribute__((noreturn)) static void fiber_end(Task *t) {
+    if (t == &root_task) {
+        if (t->unw == UNW_FAULT) root_fault = t->fault;
+        else if (t->unw == UNW_CANCEL) die(-1, "internal", "the main task was cancelled");
+    } else {
+        task_finish(t);
+    }
+    Worker *w = thr()->worker; /* fetched now: the task may have moved (A14) */
     w->after = AFTER_RETIRE;
     switch_to(&t->sp, w->sched_sp, w->tsan);
     abort(); /* a retired fiber is never resumed */
 }
-#endif
 
 /* A guard-page fault on a fiber's stack is handled on this thread's own signal stack. */
 static void alt_stack(void) {
@@ -1065,6 +1144,38 @@ static int32_t task_site(void) {
     return t && t != &root_task ? t->site : INT32_MIN;
 }
 
+/* Codes that end the run at once instead of unwinding (C4 plan, B3; interpreter R8). */
+static int run_ending(const char *code) {
+    return !strcmp(code, "internal") || !strcmp(code, "eval.out_of_memory") || !strcmp(code, "deadlock");
+}
+/* Raises `f` in the current task. With no task to unwind, or when it is already unwinding (a
+ * fault in a cleanup), it prints the fault and ends the run instead. */
+__attribute__((noreturn)) static void raise_owned(Fault *f) {
+    Task *t = cur_task();
+    if (!t || t->unw != UNW_NONE) {
+        fault_head(f->code);
+        fault_body(f);
+    }
+    raise_fault(t, f);
+}
+void rt_fault(int32_t fid, const char *code, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (run_ending(code)) die_v(fid, code, fmt, ap);
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0) die(fid, "internal", "cannot format a fault message");
+    Fault *f = malloc(sizeof *f);
+    char *m = malloc((size_t)n + 1);
+    if (!f || !m) OOM(fid);
+    vsnprintf(m, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    *f = (Fault){ code, m, (size_t)n, fid, task_site() };
+    raise_owned(f);
+}
+
 /* ---- tasks and scopes ------------------------------------------------------------------- */
 /* Called first by every yielding primitive (A9): the with-mutex lock rule (spec 4.4). */
 static void yield_point(int32_t fid) {
@@ -1082,20 +1193,15 @@ static W new_shared(int32_t fid, uint16_t tag, size_t bytes) {
     return (W)(intptr_t)h;
 }
 
+__attribute__((noreturn)) static void not_sendable_fault(int32_t fid, const char *what) {
+    rt_fault(fid, "task.not_sendable", "%s holds a Ref or Array, so it cannot be shared with another task", what);
+}
 static void not_sendable(int32_t fid, W v, const char *what) {
-    if (IS_PTR(v) && HDR(v)->mut)
-        rt_fault(fid, "task.not_sendable", "%s holds a Ref or Array, so it cannot be shared with another task", what);
+    if (IS_PTR(v) && HDR(v)->mut) not_sendable_fault(fid, what);
 }
 
-/* `(scope f)`: runs `(f s)`, then waits for every task spawned into `s`. */
-W rt_p_scope(int32_t fid, W f) {
-    yield_point(fid);
-    W s = new_shared(fid, T_SCOPE, sizeof(ScopeO));
-    ScopeO *g = AS(ScopeO, s);
-    g->open = 1;
-    rt_inc(f);
-    rt_inc(s);
-    W v = alang_apply(f, s); /* consumes f and one reference to s */
+/* Waits until every task spawned into `g` has ended, then closes it. */
+static void scope_close(ScopeO *g, int32_t fid) {
     lock(&g->lock);
     while (g->pending > 0) {
         g->owner = cur_task();
@@ -1104,23 +1210,49 @@ W rt_p_scope(int32_t fid, W f) {
     }
     g->open = 0;
     unlock(&g->lock);
+}
+/* Undoes a scope whose body unwinds (a C cleanup, armed while the body runs). In C4 Task 2 the
+ * children are waited for, not cancelled. */
+typedef struct { W s; int32_t fid; int armed; } ScopeGuard;
+static void scope_unwind(ScopeGuard *sg) {
+    if (!sg->armed) return;
+    scope_close(AS(ScopeO, sg->s), sg->fid);
+    rt_dec(sg->s);
+}
+/* `(scope f)`: runs `(f s)`, then waits for every task spawned into `s`. */
+W rt_p_scope(int32_t fid, W f) {
+    yield_point(fid);
+    W s = new_shared(fid, T_SCOPE, sizeof(ScopeO));
+    AS(ScopeO, s)->open = 1;
+    rt_inc(f);
+    rt_inc(s);
+    ScopeGuard sg __attribute__((cleanup(scope_unwind))) = { s, fid, 1 };
+    W v = alang_apply(f, s); /* consumes f and one reference to s */
+    sg.armed = 0;
+    scope_close(AS(ScopeO, s), fid);
     rt_dec(s);
     return v;
 }
 
-/* `(spawn s f)`: a new task runs `(f unit)`. The scope is checked before sendability, as in the
- * interpreter. */
-W rt_p_spawn(int32_t fid, W s, W f) {
-    if (!IS_PTR(s) || HDR(s)->tag != T_SCOPE) INTERNAL(fid, "expected a Scope");
-    ScopeO *g = AS(ScopeO, s);
+/* Locks `g`, or faults (unlocked) if it has closed. */
+static void lock_open_scope(ScopeO *g, int32_t fid) {
     lock(&g->lock);
     if (!g->open) {
         unlock(&g->lock);
         rt_fault(fid, "scope.closed", "spawn into a scope that has already finished");
     }
-    g->pending++;
+}
+/* `(spawn s f)`: a new task runs `(f unit)`. The scope is checked before sendability, as in the
+ * interpreter. */
+W rt_p_spawn(int32_t fid, W s, W f) {
+    if (!IS_PTR(s) || HDR(s)->tag != T_SCOPE) INTERNAL(fid, "expected a Scope");
+    ScopeO *g = AS(ScopeO, s);
+    lock_open_scope(g, fid);
     unlock(&g->lock);
     not_sendable(fid, f, "`spawn`'s thunk");
+    lock_open_scope(g, fid); /* again: it may have closed meanwhile */
+    g->pending++; /* only now, so a fault never leaves the scope waiting */
+    unlock(&g->lock);
     mark_shared(f);
     rt_inc(f);
     rt_inc(s);
@@ -1166,18 +1298,34 @@ W rt_p_yield(int32_t fid, W u) {
     return UNIT;
 }
 
-/* A spawned task's body: runs the thunk, publishes the result to its handle, wakes its awaiters
- * and, if it was the last, its scope's owner. The result's static type is checked sendable; this
- * catches closures capturing a Ref (R2), blamed on the spawn site. */
+/* A spawned task's body: runs the thunk and keeps its value for task_finish. The result's static
+ * type is checked sendable; this catches closures capturing a Ref (R2): the task then ends
+ * faulted, blamed on the spawn site (interpreter: Ret::Task). */
 static void run_spawned(Task *t) {
     W f = t->thunk;
     t->thunk = 0;
     W v = alang_apply(f, UNIT);
-    not_sendable(t->site, v, "a task's result");
+    if (IS_PTR(v) && HDR(v)->mut) {
+        rt_dec(v);
+        static const char m[] = "a task's result holds a Ref or Array, so it cannot be shared with another task";
+        t->fault = fault_new("task.not_sendable", t->site, t->site, m, sizeof m - 1);
+        t->unw = UNW_FAULT;
+        return;
+    }
     mark_shared(v);
+    t->result = v;
+}
+/* A spawned task has ended, normally or unwound: publishes its result to its handle, wakes its
+ * awaiters and, if it was the last, its scope's owner. Until C4 Task 4, a fault ends the run. */
+static void task_finish(Task *t) {
+    if (t->unw == UNW_FAULT) {
+        fault_head(t->fault->code);
+        fault_body(t->fault);
+    }
     TaskO *o = AS(TaskO, t->handle);
     lock(&o->lock);
-    o->result = v;
+    o->result = t->result;
+    t->result = 0;
     o->done = 1;
     for (Task *x; (x = wq_pop(&o->waiters));) wake(x);
     unlock(&o->lock);
@@ -1316,6 +1464,23 @@ W rt_p_mutex(int32_t fid, W v) {
     return m;
 }
 
+/* Releases the mutex, storing `a` as its new contents if `store` is set. */
+static void mutex_release(MutexO *o, int store, W a) {
+    lock(&o->lock);
+    W old = o->v;
+    if (store) o->v = a;
+    o->held = 0;
+    wake_all(&o->waiters);
+    unlock(&o->lock);
+    if (store) rt_dec(old);
+}
+/* Undoes a with-mutex whose callback unwinds (a C cleanup): the contents are unchanged (R6). */
+typedef struct { MutexO *o; int armed; } MutexGuard;
+static void mutex_unwind(MutexGuard *mg) {
+    if (!mg->armed) return;
+    cur_task()->lock_depth--;
+    mutex_release(mg->o, 0, 0);
+}
 /* `(with-mutex m f)`: `f` gets a shared reference to the contents and returns `(Pair new out)`;
  * the contents are replaced only on a normal return (R6). Takes ownership of neither. */
 W rt_p_with_mutex(int32_t fid, W m, W f) {
@@ -1333,19 +1498,20 @@ W rt_p_with_mutex(int32_t fid, W m, W f) {
     unlock(&o->lock);
     cur_task()->lock_depth++;
     rt_inc(f);
+    MutexGuard mg __attribute__((cleanup(mutex_unwind))) = { o, 1 };
     W p = alang_apply(f, v);
+    mg.armed = 0;
     cur_task()->lock_depth--;
     W a = rt_field(fid, p, 0), b = rt_field(fid, p, 1);
     rt_dec(p);
-    not_sendable(fid, a, "the value stored in a mutex");
+    if (IS_PTR(a) && HDR(a)->mut) { /* released before the fault, the contents unchanged */
+        rt_dec(a);
+        rt_dec(b);
+        mutex_release(o, 0, 0);
+        not_sendable_fault(fid, "the value stored in a mutex");
+    }
     mark_shared(a);
-    lock(&o->lock);
-    W old = o->v;
-    o->v = a;
-    o->held = 0;
-    wake_all(&o->waiters);
-    unlock(&o->lock);
-    rt_dec(old);
+    mutex_release(o, 1, a);
     return b;
 }
 enum { CAF_UNINIT = 0, CAF_DONE = 1, CAF_DONE_MAIN = 2 };
@@ -1367,6 +1533,16 @@ static W caf_value(int32_t fid, int64_t s, W *val, const char *name) {
     rt_inc(v);
     return v;
 }
+/* Undoes a global whose initializer unwinds (a C cleanup): it is uncomputed again, and its
+ * waiters retry (interpreter: GState::Uninit and wake(Key::Global)). */
+typedef struct { _Atomic int64_t *state; CafInit *ci; int armed; } CafGuard;
+static void caf_unwind(CafGuard *cg) {
+    if (!cg->armed) return;
+    lock(&cg->ci->lock);
+    atomic_store_explicit(cg->state, CAF_UNINIT, memory_order_release);
+    wake_all(&cg->ci->waiters);
+    unlock(&cg->ci->lock);
+}
 /* The slow path of a global's accessor: computes it, or waits for the task computing it.
  * Returns an owned reference. Init records are never freed: a waiter may still be reading one. */
 W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const char *name) {
@@ -1380,7 +1556,9 @@ W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const 
             ci->first = atomic_load(&next_id);
             int64_t expect = CAF_UNINIT;
             if (!atomic_compare_exchange_strong(state, &expect, (int64_t)(intptr_t)ci)) { free(ci); continue; }
+            CafGuard cg __attribute__((cleanup(caf_unwind))) = { state, ci, 1 };
             W v = init();
+            cg.armed = 0;
             int mut = IS_PTR(v) && HDR(v)->mut;
             if (!mut) mark_shared(v);
             *val = v;
@@ -1428,7 +1606,8 @@ static void on_overflow(int sig) {
     _exit(101);
 }
 
-/* Waits for the root task to retire, then flushes, checks for leaks and exits. */
+/* Waits for every task to retire, then flushes, checks for leaks and exits. The leak check runs
+ * after a fault in main too: unwinding must have released everything (C4 plan, B5). */
 __attribute__((noreturn)) static void run_to_end(void) {
     pthread_mutex_lock(&done_mx);
     while (atomic_load(&tasks_alive) > 0) pthread_cond_wait(&done_cv, &done_mx);
@@ -1447,6 +1626,10 @@ __attribute__((noreturn)) static void run_to_end(void) {
             fprintf(stderr, "error[internal]: %lld objects leaked\n", (long long)live_total());
             exit(101);
         }
+    }
+    if (root_fault) {
+        fault_head(root_fault->code);
+        fault_body(root_fault);
     }
     exit(0);
 }
@@ -2163,9 +2346,7 @@ W rt_p_args(int32_t fid, W u) {
 /* The message is written by length: an embedded NUL must not cut it short. */
 W rt_p_panic(int32_t fid, W s) {
     Str *m = want_str(fid, s);
-    fault_head("eval.panic");
-    fwrite(m->b, 1, (size_t)m->len, stderr);
-    fault_tail(fid);
+    raise_owned(fault_new("eval.panic", fid, task_site(), m->b, (size_t)m->len));
 }
 
 /* ---- structural walks (mirror alang-interp/src/structural.rs) ------------------------- */

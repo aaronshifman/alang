@@ -278,7 +278,8 @@ fn prim_sym(p: alang_lower::Prim) -> String {
 
 /// A primitive called without a landing pad must not raise a task-local fault (C4 plan, B2):
 /// its runtime function calls neither yield_point nor rt_fault (except for the run-ending
-/// `eval.out_of_memory` and `internal`), nor a helper that raises.
+/// `eval.out_of_memory` and `internal`), nor a helper that raises. Only the primitive's own
+/// body is scanned, not the helpers it calls.
 #[test]
 fn primitives_without_landing_pads_cannot_raise() {
     let rt = alang_llvm::RUNTIME_C;
@@ -303,7 +304,13 @@ fn primitives_without_landing_pads_cannot_raise() {
         } else {
             &rt[start..start + rt[start..].find("\n}").unwrap()]
         };
-        for raiser in ["yield_point(", "index_in(", "not_sendable(", "raise_"] {
+        for raiser in [
+            "yield_point(",
+            "index_in(",
+            "not_sendable(",
+            "raise_",
+            "fault_tail(",
+        ] {
             assert!(
                 !body.contains(raiser),
                 "`{name}` calls {raiser} but has no landing pad"

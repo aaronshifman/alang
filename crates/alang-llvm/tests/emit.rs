@@ -192,7 +192,7 @@ fn calls_that_can_unwind_get_landing_pads() {
     assert!(ll.contains("resume { ptr, i32 }"), "{ll}");
     assert!(ll.contains("attributes #0 = { uwtable }"), "{ll}");
     // Each pad decs exactly owned_at at its call site.
-    let mut pads = 0;
+    let (mut pads, mut decing) = (0, 0);
     for (fid, f) in p.funs.iter().enumerate() {
         let live = alang_lower::liveness(f);
         let text = fun_text(&ll, fid);
@@ -216,11 +216,14 @@ fn calls_that_can_unwind_get_landing_pads() {
                     "f{fid} lp{bi}_{j}"
                 );
                 pads += 1;
+                decing += usize::from(!decs.is_empty());
             }
         }
     }
     // `/`, the recursive call and `string-append`'s neighbours: at least the first two.
     assert!(pads >= 2, "{ll}");
+    // `s` is live across the recursive call, so some pad must release it.
+    assert!(decing >= 1, "{ll}");
 }
 
 /// Invokes split blocks, so a phi must name the block its predecessor's jump ends up in; the

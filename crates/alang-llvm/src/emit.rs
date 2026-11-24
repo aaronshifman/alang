@@ -120,6 +120,7 @@ impl Emitter {
     }
 
     fn fun(&mut self, id: FunId, f: &Fun) -> Result<(), String> {
+        self.pads.clear(); // a function that failed to emit may have left some behind
         let live = liveness(f);
         // Invokes split blocks: a phi names the part its predecessor's terminator ends up in.
         let end: Vec<String> = f

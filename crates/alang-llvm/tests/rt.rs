@@ -70,3 +70,17 @@ fn fibers_switch_and_keep_registers() {
 fn the_deque_loses_nothing_under_stealing() {
     rt_test("deque", &[], &[]);
 }
+
+#[test]
+fn unwinding_through_c_frames() {
+    rt_test("unwind", &[], &[]);
+    // The x86_64 unwinder and catch point too, under Rosetta when it is installed.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && Command::new("arch")
+            .args(["-x86_64", "/usr/bin/true"])
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        rt_test("unwind", &["-arch", "x86_64"], &["arch", "-x86_64"]);
+    }
+}

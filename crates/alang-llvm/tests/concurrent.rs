@@ -488,3 +488,49 @@ fn timers_are_not_deadlocks() {
         "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (sleep 50))))) (await t)))))) (println \"done\"))))",
     );
 }
+
+#[test]
+fn globals_shared_between_tasks() {
+    if !have_clang() {
+        return;
+    }
+    // 50 tasks race to read an expensive CAF: it is computed once, and all see the same value.
+    agrees(&format!(
+        "{LISTS}(def big (sum (range 0 200000)))\n\
+         (def main (fn () (println (show (scope (fn (s) (sum (await-all (spawn-all s (fn (x) (+ x big)) (range 0 50))))))))))"
+    ));
+    // A CAF whose initializer prints runs it once, however many tasks wait for it.
+    agrees(&format!(
+        "{LISTS}(def slow (let ((u (println \"init\"))) (sum (range 0 100000))))\n\
+         (def main (fn () (println (show (scope (fn (s) (sum (await-all (spawn-all s (fn (x) (+ x slow)) (range 0 20))))))))))"
+    ));
+    faults_alike(
+        "(def g (scope (fn (s) (await (spawn s (fn () (+ 1 g)))))))\n(def main (fn () (let ((x g)) unit)))",
+        "global.cyclic_init",
+    );
+    // A grandchild of the initializer counts too.
+    faults_alike(
+        "(def g (scope (fn (s) (await (spawn s (fn () (scope (fn (t) (await (spawn t (fn () (+ 1 g))))))))))))\n(def main (fn () (let ((x g)) unit)))",
+        "global.cyclic_init",
+    );
+    faults_alike(
+        "(def counter (ref 0))\n(def main (fn () (let ((x (scope (fn (s) (await (spawn s (fn () (ref-get counter)))))))) unit)))",
+        "task.not_sendable",
+    );
+    // Also once the main task has computed it.
+    faults_alike(
+        "(def counter (ref 0))\n(def main (fn () (let ((u (ref-get counter)) (x (scope (fn (s) (await (spawn s (fn () (ref-get counter)))))))) unit)))",
+        "task.not_sendable",
+    );
+    // the main task may still use a mutable global
+    agrees(
+        "(def counter (ref 0))\n(def main (fn () (let ((u (ref-set! counter 5))) (println (show (ref-get counter))))))",
+    );
+    // A task waiting for a global whose initializer blocks forever is part of a deadlock.
+    let m = faults_alike(
+        "(def c (the (Chan Int) (chan 0)))\n(def g (recv c))\n\
+         (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () g)))) (let ((u (sleep 20))) g)))))) unit)))",
+        "deadlock",
+    );
+    assert!(m.contains("waits for a global's value"), "{m}");
+}

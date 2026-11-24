@@ -117,6 +117,21 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// A global holding a Ref or Array is readable by the main task only (C3 plan, A7): other
+    /// tasks would share it without crossing a boundary.
+    pub(crate) fn check_global_reader(&self, g: u32, w: Word) -> Result<(), Fault> {
+        if self.cur != 0 && self.heap.mutable_reachable(w) {
+            return Err(Fault::new(
+                "task.not_sendable",
+                format!(
+                    "`{}` holds a Ref or Array, so only the main task can read it",
+                    self.prog.globals[g as usize].name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether `t` descends from a task that `a` spawned at or after task id `first` (while `a`
     /// was computing a CAF).
     pub(crate) fn spawned_while(&self, a: TaskId, first: TaskId, t: TaskId) -> bool {

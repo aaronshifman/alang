@@ -768,3 +768,34 @@ fn yield_while_locked_message_is_exact() {
         "a with-mutex callback reached a yield point (IO, sleep, yield, await, send, recv, scope, timeout, race or with-mutex)"
     );
 }
+
+#[test]
+fn only_the_main_task_reads_a_mutable_global() {
+    let defs = "(def counter (ref 0))";
+    assert_eq!(
+        value(defs, "(let ((u (ref-set! counter 5))) (ref-get counter))"),
+        "5"
+    );
+    // Read once the main task computed it, and first computed by the spawned task itself.
+    for expr in [
+        "(let ((u (ref-get counter))) (scope (fn (s) (await (spawn s (fn () (ref-get counter)))))))",
+        "(scope (fn (s) (await (spawn s (fn () (ref-get counter))))))",
+    ] {
+        let d = fault(defs, expr);
+        assert_eq!(d.code, "task.not_sendable");
+        assert!(
+            d.message
+                .starts_with("`counter` holds a Ref or Array, so only the main task can read it"),
+            "{}",
+            d.message
+        );
+    }
+    // An immutable global is shared freely.
+    assert_eq!(
+        value(
+            "(def k (+ 1 2))",
+            "(scope (fn (s) (await (spawn s (fn () (+ k 1))))))"
+        ),
+        "4"
+    );
+}

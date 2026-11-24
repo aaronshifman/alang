@@ -1317,35 +1317,68 @@ W rt_p_with_mutex(int32_t fid, W m, W f) {
     return b;
 }
 enum { CAF_UNINIT = 0, CAF_DONE = 1, CAF_DONE_MAIN = 2 };
+/* A global being computed: by `owner`, which had spawned no task with an id >= `first` yet. */
 typedef struct { Task *owner; uint64_t first; Lock lock; WaitQ waiters; } CafInit;
-/* The slow path of a global's accessor: computes it, or (Task 13) waits for the task computing it.
+/* Whether `t` descends from a task that `a` spawned with an id >= `first`, i.e. while `a` was
+ * computing a global (mirrors the interpreter's `spawned_while`). Parents stay alive (A12). */
+static int spawned_while(Task *a, uint64_t first, Task *t) {
+    for (Task *x = t; x->parent; x = x->parent)
+        if (x->parent == a) return x->id >= first;
+    return 0;
+}
+/* A global holding a Ref or Array is readable by the main task only (A7). */
+static W caf_value(int32_t fid, int64_t s, W *val, const char *name) {
+    if (s == CAF_DONE_MAIN && cur_task() != &root_task)
+        rt_fault(fid, "task.not_sendable", "`%s` holds a Ref or Array, so only the main task can read it",
+                 name);
+    W v = *val;
+    rt_inc(v);
+    return v;
+}
+/* The slow path of a global's accessor: computes it, or waits for the task computing it.
  * Returns an owned reference. Init records are never freed: a waiter may still be reading one. */
 W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const char *name) {
     for (;;) {
         int64_t s = atomic_load_explicit(state, memory_order_acquire);
-        if (s == CAF_DONE || s == CAF_DONE_MAIN) { W v = *val; rt_inc(v); return v; }
+        if (s == CAF_DONE || s == CAF_DONE_MAIN) return caf_value(fid, s, val, name);
         if (s == CAF_UNINIT) {
             CafInit *ci = calloc(1, sizeof *ci);
             if (!ci) OOM(fid);
             ci->owner = cur_task();
+            ci->first = atomic_load(&next_id);
             int64_t expect = CAF_UNINIT;
             if (!atomic_compare_exchange_strong(state, &expect, (int64_t)(intptr_t)ci)) { free(ci); continue; }
             W v = init();
             int mut = IS_PTR(v) && HDR(v)->mut;
             if (!mut) mark_shared(v);
             *val = v;
+            int64_t done = mut ? CAF_DONE_MAIN : CAF_DONE;
             lock(&ci->lock);
-            atomic_store_explicit(state, mut ? CAF_DONE_MAIN : CAF_DONE, memory_order_release);
+            atomic_store_explicit(state, done, memory_order_release);
             for (Task *w; (w = wq_pop(&ci->waiters));) wake(w);
             unlock(&ci->lock);
-            rt_inc(v);
-            return v;
+            return caf_value(fid, done, val, name);
         }
+        /* Someone is computing it. While the state still names this record (checked under its
+         * lock, which the owner takes to publish), the owner is alive, so comparing it is sound. */
         CafInit *ci = (CafInit *)(intptr_t)s;
-        if (ci->owner == cur_task())
-            rt_fault(fid, "eval.cyclic_init", "`%s` needs its own value while computing it", name);
-        /* Task 13: another task is computing it. */
-        INTERNAL(fid, "a global is being computed by another task");
+        lock(&ci->lock);
+        if (atomic_load_explicit(state, memory_order_acquire) != s) { unlock(&ci->lock); continue; }
+        Task *me = cur_task();
+        int self = ci->owner == me, cyclic = !self && spawned_while(ci->owner, ci->first, me);
+        unlock(&ci->lock);
+        if (self) rt_fault(fid, "eval.cyclic_init", "`%s` needs its own value while computing it", name);
+        if (cyclic)
+            rt_fault(fid, "global.cyclic_init", "`%s` is needed by a task started while computing it", name);
+        /* Waiting for another task's initializer is a yield point. */
+        yield_point(fid);
+        lock(&ci->lock);
+        if (atomic_load_explicit(state, memory_order_acquire) == s) {
+            wq_push(&ci->waiters, cur_task());
+            park(&ci->lock, "a global's value", fid);
+        } else {
+            unlock(&ci->lock);
+        }
     }
 }
 

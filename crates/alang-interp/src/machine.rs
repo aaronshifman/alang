@@ -631,6 +631,7 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Op::Global(g) => match self.globals[*g as usize] {
                 GState::Done(w) => {
+                    self.check_global_reader(*g, w)?;
                     self.heap.inc(w)?;
                     w
                 }
@@ -831,6 +832,8 @@ impl<'p> Machine<'p, '_, '_> {
                 // The global keeps `v`'s reference; the caller's variable gets a new one.
                 self.globals[g as usize] = GState::Done(v);
                 self.wake(Key::Global(g));
+                // Before `inc`: on a fault the global holds the only reference.
+                self.check_global_reader(g, v)?;
                 self.heap.inc(v)?;
                 self.set(d, v);
                 Ok(Step::Go)

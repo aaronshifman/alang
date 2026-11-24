@@ -768,8 +768,94 @@ fn checks_carry_warnings_and_locks_show_in_view() {
 #[test]
 fn there_is_no_lock_tool() {
     assert!(
-        !tools::TOOLS.iter().any(|t| t.contains("lock")),
+        !tools::TOOLS
+            .iter()
+            .any(|t| t.contains("lock") || t.contains("approve")),
         "{:?}",
         tools::TOOLS
+    );
+    let schemas = [
+        rmcp::schemars::schema_for!(tools::DefineParams),
+        rmcp::schemars::schema_for!(tools::UpdateParams),
+        rmcp::schemars::schema_for!(tools::CheckParams),
+        rmcp::schemars::schema_for!(tools::NameParams),
+        rmcp::schemars::schema_for!(tools::RenameParams),
+        rmcp::schemars::schema_for!(tools::NoteAddParams),
+        rmcp::schemars::schema_for!(tools::NoteEditParams),
+        rmcp::schemars::schema_for!(tools::NoteDeleteParams),
+    ];
+    for s in schemas {
+        let text = serde_json::to_string(&s).unwrap();
+        for bad in ["lock", "approve", "force"] {
+            assert!(!text.contains(&format!("\"{bad}\"")), "{bad} in {text}");
+        }
+    }
+}
+
+#[test]
+fn drift_shows_over_mcp_and_adequacy_errors_are_coded() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": format!("{LIST}\n{LENGTH}\n{SORT}\n(law comm (fn (a b) (eq (+ a b) (+ b a))))") }),
+    );
+    f.w.call_blocking(|st| {
+        st.cb.lock("sort").map_err(|d| vec![d])?;
+        st.cb.lock("comm").map_err(|d| vec![d])?;
+        Ok(json!(null))
+    })
+    .unwrap();
+    let before = f.ok("view", json!({ "name": "sort/sorted" }));
+    assert_eq!(before["lock"]["state"], "locked", "{before}");
+    // A helper changes (same type, different body), so the locked row drifts.
+    let u = f.ok(
+        "update",
+        json!({ "name": "sorted?", "source": "(def sorted? (fn (xs) (match xs ((Nil) true) ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (> x y) false (sorted? r))))))))" }),
+    );
+    let c = u["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["property"] == "sort/sorted")
+        .unwrap_or_else(|| panic!("{u}"));
+    assert_eq!(c["drifted"], true, "{u}");
+    let r = f.ok("check", json!({ "name": "sort", "seed": 1 }));
+    assert!(
+        !r["summary"]["drifted"].as_array().unwrap().is_empty(),
+        "{r}"
+    );
+    let v = f.ok("view", json!({ "name": "sort/sorted" }));
+    assert_eq!(v["lock"]["state"], "drifted", "{v}");
+    assert!(!v["lock"]["moved_helpers"].as_array().unwrap().is_empty());
+    // A helper drifted, not the row: the approved text is the recorded one, unchanged.
+    assert_eq!(
+        v["lock"]["approved_source"], before["lock"]["approved_source"],
+        "{v}"
+    );
+    let l = f.ok("view", json!({ "name": "comm" }));
+    assert_eq!(l["lock"]["state"], "locked", "{l}");
+
+    // Adequacy errors.
+    assert_eq!(
+        f.err("check", json!({ "name": "nope", "adequacy": true })),
+        "store.not_found"
+    );
+    assert_eq!(
+        f.err("check", json!({ "name": "comm", "adequacy": true })),
+        "check.no_target"
+    );
+    assert_eq!(
+        f.err("check", json!({ "name": "sort", "target": "insert" })),
+        "mcp.bad_params"
+    );
+    // A subject in todo: change a helper's type so `sort` stops fitting.
+    let u = f.ok(
+        "update",
+        json!({ "name": "insert", "source": "(def insert (fn (x xs) 0))" }),
+    );
+    assert!(!u["todo"].as_array().unwrap().is_empty(), "{u}");
+    assert_eq!(
+        f.err("check", json!({ "name": "sort", "adequacy": true })),
+        "check.needs_work"
     );
 }

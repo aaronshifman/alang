@@ -387,8 +387,8 @@ fn lock_rows_named(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockView {
     pub state: LockState,
-    /// The approved member's source, when that member is in the image (an imported image may
-    /// lack it).
+    /// The source recorded in the lock row (`locks.source`) when it was locked or re-approved,
+    /// kept in step with renames; `None` when the row recorded none.
     pub approved_source: Option<String>,
     /// The display names of the dependencies that differ between the approved and the current
     /// member, sorted.

@@ -257,7 +257,7 @@ pub struct CheckParams {
     /// An integer seed (a number, or a string of digits), or the string "random". By default
     /// the seed comes from the code's hashes, so the same code always gets the same verdict.
     /// Results give the `seed` as a string of digits, which can be passed back to reproduce
-    /// them.
+    /// them. Does not apply to `adequacy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<SeedParam>,
     /// Mutate the implementation and report which mutants the properties fail to kill
@@ -369,6 +369,12 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
 pub fn check(st: &mut State, p: CheckParams) -> Reply {
     if p.adequacy == Some(true) {
         return check_adequacy(st, &p);
+    }
+    if p.target.is_some() {
+        return Err(one(Diagnostic::new(
+            "mcp.bad_params",
+            "`target` only applies with `adequacy: true`",
+        )));
     }
     let mut cfg = CheckConfig {
         time: st.check_budget(Duration::from_secs(30)),

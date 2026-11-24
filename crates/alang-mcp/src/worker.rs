@@ -23,7 +23,8 @@ pub struct State {
     pub path: PathBuf,
     /// Overrides every check's wall-clock budget (in define, update and `check`) when set.
     /// Read from `ALANG_CHECK_TIME_MS` when the worker starts; tests set it high so that a slow
-    /// machine never turns a verdict into `unchecked`.
+    /// machine never turns a verdict into `unchecked`. It also sets the budget of an adequacy
+    /// run.
     pub check_time: Option<Duration>,
 }
 

@@ -11,6 +11,7 @@ mod encode;
 mod group;
 mod hash;
 mod hir;
+mod props;
 mod refs;
 mod rename;
 mod view;

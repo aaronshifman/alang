@@ -1,0 +1,337 @@
+//! Specs' properties and laws. Each property is checked as a standalone expression, hashed as a
+//! one-member definition group, and bound in its own namespace: `Kind::Spec` rows are named
+//! `target/prop`, `Kind::Law` rows by the law's name. A spec's property takes the implementation
+//! under test as its first parameter, so its hash never depends on the implementation.
+
+use std::collections::HashMap;
+
+use alang_syntax::{
+    AstPath, Diagnostic, Expr, Form, LawDecl, PropDecl, SpecDecl, Type as SType, parse_forms,
+    prop_name,
+};
+use alang_types::{
+    CheckedDef, Ty, annotation_scheme, check_expr_at, generatable, property_params, subst_gen,
+    type_text,
+};
+use rusqlite::Connection;
+
+use crate::codebase::{Item, Moved};
+use crate::convert::Ctx;
+use crate::db::*;
+use crate::decode::decode_term_group;
+use crate::group::{HashedGroup, hash_term_group};
+use crate::hir::HDef;
+use crate::refs::term_refs;
+use crate::view::View;
+
+type Res<T> = Result<T, Vec<Diagnostic>>;
+
+/// One property, checked and hashed, not yet stored.
+pub(crate) struct PreparedProp {
+    pub kind: Kind,
+    /// `target/prop` for a spec's property; the law's name for a law.
+    pub name: String,
+    /// The source stored with the name: the law, or the spec with only this property.
+    pub source: String,
+    pub group: HashedGroup<HDef>,
+    pub checked: CheckedDef,
+}
+
+impl PreparedProp {
+    pub fn member(&self) -> MemberRef {
+        MemberRef {
+            hash: self.group.hash,
+            idx: 0,
+        }
+    }
+
+    pub fn item(&self) -> Item {
+        Item {
+            kind: self.kind,
+            name: self.name.clone(),
+            hash: self.group.hash,
+            idx: 0,
+            type_text: type_text(&self.checked.scheme.to_surface()),
+        }
+    }
+}
+
+/// The definition a spec row `target/prop` belongs to.
+pub(crate) fn spec_target(row: &str) -> &str {
+    row.rsplit_once('/').map_or(row, |(t, _)| t)
+}
+
+/// The property part of a spec row `target/prop`.
+// Used from Task 5 on.
+#[allow(dead_code)]
+pub(crate) fn prop_part(row: &str) -> &str {
+    row.rsplit_once('/').map_or(row, |(_, p)| p)
+}
+
+/// `ty` without its `forall`s and with its type variables replaced by `Int`: the instance a
+/// spec's properties use the implementation at.
+fn int_instance(ty: &SType) -> SType {
+    match ty {
+        SType::Forall(_, b) => int_instance(b),
+        SType::Var(_) => SType::Con("Int".into(), vec![]),
+        SType::Con(n, args) => SType::Con(n.clone(), args.iter().map(int_instance).collect()),
+        SType::Fun(args, r) => SType::Fun(
+            args.iter().map(int_instance).collect(),
+            Box::new(int_instance(r)),
+        ),
+    }
+}
+
+/// `(fn (TARGET) (let ((TARGET (the T' TARGET))) BODY))`: the property, with the implementation
+/// under test as its first parameter.
+fn with_self(target: &str, ty: &SType, body: &Expr) -> Expr {
+    Expr::Fn(
+        vec![target.to_string()],
+        Box::new(Expr::Let(
+            vec![(
+                target.to_string(),
+                Expr::The(int_instance(ty), Box::new(Expr::Var(target.to_string()))),
+            )],
+            Box::new(body.clone()),
+        )),
+    )
+}
+
+/// Replaces the path prefix `from` (a whole number of segments) with `to`.
+fn reroot(ds: Vec<Diagnostic>, from: &str, to: &str) -> Vec<Diagnostic> {
+    ds.into_iter()
+        .map(|mut d| {
+            if let Some(p) = &d.path
+                && (p == from || p.starts_with(&format!("{from}/")))
+            {
+                d.path = Some(format!("{to}{}", &p[from.len()..]));
+            }
+            d
+        })
+        .collect()
+}
+
+/// Checks, validates and hashes the properties `form` (a spec or a law) defines, against `view`.
+pub(crate) fn prepare_props(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
+    match form {
+        Form::Top(_) => Err(vec![internal("prepare_props takes a spec or a law")]),
+        Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
+        Form::Spec(s) => {
+            annotation_scheme(&view.env, &s.ty, &AstPath::root(s.name.clone()).ty())
+                .map_err(|d| vec![d])?;
+            let mut out = Vec::new();
+            let mut errs = Vec::new();
+            for p in &s.props {
+                match prepare_spec_prop(view, s, p) {
+                    Ok(pp) => out.push(pp),
+                    Err(ds) => errs.extend(ds),
+                }
+            }
+            if errs.is_empty() { Ok(out) } else { Err(errs) }
+        }
+    }
+}
+
+fn prepare_law(view: &View, l: &LawDecl) -> Res<PreparedProp> {
+    let root = format!("{}/body", l.name);
+    let checked = check_expr_at(&view.env, &l.body, &root)?;
+    finish(view, Kind::Law, &l.name, Form::Law(l.clone()), checked, false, &root)
+}
+
+fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedProp> {
+    let name = prop_name(&s.name, &p.name);
+    let root = format!("{name}/body");
+    let wrapped = with_self(&s.name, &s.ty, &p.body);
+    let checked = check_expr_at(&view.env, &wrapped, &root).map_err(|ds| {
+        let ds = reroot(ds, &format!("{root}/fn-body/bind[0]"), &format!("{}/type", s.name));
+        reroot(ds, &format!("{root}/fn-body/let-body"), &root)
+    })?;
+    let single = Form::Spec(SpecDecl {
+        name: s.name.clone(),
+        ty: s.ty.clone(),
+        props: vec![p.clone()],
+    });
+    finish(view, Kind::Spec, &name, single, checked, true, &root)
+}
+
+fn finish(
+    view: &View,
+    kind: Kind,
+    name: &str,
+    form: Form,
+    checked: CheckedDef,
+    has_self: bool,
+    root: &str,
+) -> Res<PreparedProp> {
+    let path = AstPath::root(root.to_string());
+    let ints = vec![Ty::int(); checked.scheme.vars.len()];
+    let ty = subst_gen(&checked.scheme.ty, &ints);
+    let Some(params) = property_params(&ty, has_self) else {
+        let shown = type_text(&checked.scheme.to_surface());
+        return Err(vec![
+            Diagnostic::new(
+                "type.mismatch",
+                format!("a property must be a function returning Bool, or a Bool; this one has type {shown}"),
+            )
+            .at_path(&path)
+            .expected("(-> T ... Bool)")
+            .actual(shown)
+            .hint("write it as (fn (x ...) BOOL-EXPR)"),
+        ]);
+    };
+    // All parameters together, exactly as the checker will generate them.
+    if let Err((i, why)) = generatable(&view.env, &params) {
+        return Err(vec![
+            Diagnostic::new(
+                "check.ungeneratable",
+                format!("parameter {} of `{name}` cannot be generated: {why}", i + 1),
+            )
+            .at_path(&path)
+            .hint("properties take generated inputs; build functions and references inside the property instead"),
+        ]);
+    }
+    let none = HashMap::new();
+    let ctx = Ctx {
+        data_local: &[],
+        term_local: &[],
+        data: &none,
+        terms: &none,
+        external: view,
+    };
+    let def = ctx
+        .def(&checked)
+        .map_err(|e| vec![internal(format!("cannot convert `{name}`: {e:?}"))])?;
+    let (group, _) = hash_term_group(vec![def]);
+    Ok(PreparedProp {
+        kind,
+        name: name.to_string(),
+        source: form.to_sexpr().to_string(),
+        group,
+        checked,
+    })
+}
+
+/// Stores a prepared property's group, member and dependencies (its name is bound separately).
+pub(crate) fn store_prop(conn: &Connection, p: &PreparedProp) -> DbResult<()> {
+    let h = p.group.hash;
+    if group(conn, &h)?.is_none() {
+        decode_term_group(&p.group.bytes)
+            .map_err(|e| internal(format!("a new group does not decode: {}", e.0)))?;
+        insert_group(conn, Kind::Term, &h, &p.group.bytes)?;
+    }
+    let m = p.member();
+    insert_member(
+        conn,
+        m,
+        &MemberRow {
+            kind: p.kind,
+            display_name: p.name.clone(),
+            source: p.source.clone(),
+            first_order: false,
+        },
+    )?;
+    for r in term_refs(&p.group.members[0], h) {
+        if r != m {
+            insert_dep(conn, m, r)?;
+        }
+    }
+    Ok(())
+}
+
+/// Points `p.name` at its new member and clears its todo entry. `None` when the name already
+/// pointed there with the same source.
+pub(crate) fn bind_prop(conn: &Connection, p: &PreparedProp, cause: &str) -> DbResult<Option<Moved>> {
+    let new = p.member();
+    let old = get_name(conn, p.kind, &p.name)?;
+    clear_todo(conn, p.kind, &p.name)?;
+    if old == Some(new) && name_source(conn, p.kind, &p.name)?.as_deref() == Some(p.source.as_str())
+    {
+        return Ok(None);
+    }
+    set_name(conn, p.kind, &p.name, Some((new, &p.source)), cause)?;
+    Ok(Some(Moved {
+        kind: p.kind,
+        name: p.name.clone(),
+        old,
+        new,
+    }))
+}
+
+/// The rows of the spec for `target`, `(row name, member)`, sorted by name.
+pub(crate) fn spec_rows(conn: &Connection, target: &str) -> DbResult<Vec<(String, MemberRef)>> {
+    Ok(names(conn, Kind::Spec)?
+        .into_iter()
+        .filter(|(n, _)| spec_target(n) == target)
+        .collect())
+}
+
+/// The stored form bound to a spec row or law.
+// Used from Task 5 on.
+#[allow(dead_code)]
+pub(crate) fn stored_prop_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<Form> {
+    let src = name_source(conn, kind, name)?
+        .ok_or_else(|| internal(format!("`{name}` has no source")))?;
+    let forms = parse_forms(&src)
+        .map_err(|ds| internal(format!("stored source does not parse: {ds:?}")))?;
+    forms
+        .into_iter()
+        .next()
+        .ok_or_else(|| internal("empty stored source"))
+}
+
+/// The spec for `target` as one form with all of its properties (in name order), or `None`.
+// Used from Task 5 on.
+#[allow(dead_code)]
+pub(crate) fn spec_form(conn: &Connection, target: &str) -> DbResult<Option<SpecDecl>> {
+    let mut merged: Option<SpecDecl> = None;
+    for (row, _) in spec_rows(conn, target)? {
+        let Form::Spec(s) = stored_prop_form(conn, Kind::Spec, &row)? else {
+            return Err(internal(format!("spec row `{row}` holds no spec")));
+        };
+        match &mut merged {
+            None => merged = Some(s),
+            Some(m) => m.props.extend(s.props),
+        }
+    }
+    Ok(merged)
+}
+
+/// Rejects spec and law forms whose names are taken, in the codebase or earlier in the batch.
+pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form]) -> Res<()> {
+    let mut errs = Vec::new();
+    let mut seen: Vec<(Kind, &str)> = Vec::new();
+    for f in forms {
+        let (kind, name) = match f {
+            Form::Spec(s) => (Kind::Spec, s.name.as_str()),
+            Form::Law(l) => (Kind::Law, l.name.as_str()),
+            Form::Top(_) => continue,
+        };
+        let path = AstPath::root(name);
+        if name.contains('#') {
+            errs.push(
+                Diagnostic::new("store.invalid_name", format!("`{name}` may not contain `#`"))
+                    .at_path(&path)
+                    .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
+            );
+            continue;
+        }
+        let taken = match kind {
+            Kind::Spec => !spec_rows(conn, name).map_err(|d| vec![d])?.is_empty(),
+            _ => get_name(conn, kind, name).map_err(|d| vec![d])?.is_some(),
+        };
+        if taken || seen.contains(&(kind, name)) {
+            let what = if kind == Kind::Spec {
+                format!("`{name}` already has a spec")
+            } else {
+                format!("the law `{name}` is already defined")
+            };
+            errs.push(
+                Diagnostic::new("store.name_exists", what)
+                    .at_path(&path)
+                    .hint("use update to replace it"),
+            );
+        }
+        seen.push((kind, name));
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}

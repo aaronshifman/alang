@@ -5,7 +5,7 @@ use std::path::Path;
 
 use alang_syntax::{
     AstPath, CtorDecl, Diagnostic, TopLevel, Type as SType, is_ctor_name, is_valid_symbol,
-    is_var_name, parse_program, parse_type,
+    is_var_name, parse_program, parse_type, Form, parse_forms,
 };
 use alang_types::{BUILTIN_TYPES, Checked, Env, Tvs, Ty, check_program, convert_type, type_text};
 use rusqlite::Connection;
@@ -16,13 +16,14 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
+use crate::props::{bind_prop, check_prop_names, prepare_props, store_prop};
 use crate::refs::{data_refs, normalize_data, normalize_scheme, term_refs};
 use crate::rename::{rename_term, rename_type};
 use crate::suggest_name;
 use crate::view::{View, load_data_group, load_term_group, load_view, unnamed};
 
 pub struct Codebase {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -779,12 +780,21 @@ impl Codebase {
     }
 
     /// Adds new names: data types and definitions that may refer to each other and to anything
-    /// already named.
+    /// already named, and specs and laws about them. Code is added first, so properties may use
+    /// definitions from the same batch.
     pub fn define(&mut self, source: &str) -> Res<Defined> {
-        let forms = parse_program(source)?;
-        check_binders(&forms)?;
+        let mut code = Vec::new();
+        let mut props = Vec::new();
+        for f in parse_forms(source)? {
+            match f {
+                Form::Top(t) => code.push(t),
+                other => props.push(other),
+            }
+        }
+        check_binders(&code)?;
+        check_prop_names(&self.conn, &props)?;
         let mut errs = Vec::new();
-        for f in &forms {
+        for f in &code {
             if get_name(&self.conn, kind_of(f), f.name())
                 .map_err(one)?
                 .is_some()
@@ -803,11 +813,33 @@ impl Codebase {
             return Err(errs);
         }
         let tx = self.conn.transaction().map_err(|e| one(internal(e)))?;
-        let p = prepare(&tx, forms)?;
-        store(&tx, &p).map_err(one)?;
-        bind(&tx, &p, "define").map_err(one)?;
+        let mut items = Vec::new();
+        if !code.is_empty() || props.is_empty() {
+            let p = prepare(&tx, code)?;
+            store(&tx, &p).map_err(one)?;
+            bind(&tx, &p, "define").map_err(one)?;
+            items = p.items();
+        }
+        if !props.is_empty() {
+            let view = load_view(&tx, &[]).map_err(one)?;
+            let mut prepared = Vec::new();
+            for f in &props {
+                match prepare_props(&view, f) {
+                    Ok(ps) => prepared.extend(ps),
+                    Err(ds) => errs.extend(ds),
+                }
+            }
+            if !errs.is_empty() {
+                return Err(errs);
+            }
+            for p in &prepared {
+                store_prop(&tx, p).map_err(one)?;
+                bind_prop(&tx, p, "define").map_err(one)?;
+                items.push(p.item());
+            }
+        }
         tx.commit().map_err(|e| one(internal(e)))?;
-        Ok(Defined { items: p.items() })
+        Ok(Defined { items })
     }
 
     /// Replaces `name` with the single form in `source`, then re-checks everything that depends

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use alang_syntax::Diagnostic;
+use alang_syntax::{AstPath, Diagnostic};
 
 use crate::codebase::{Codebase, TodoItem};
 use crate::db::{
@@ -199,14 +199,21 @@ fn rows_for(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String, Member
         .collect())
 }
 
+/// `store.not_found` for a name with nothing to lock: one bound to a data type or a
+/// definition without a spec says so, rather than claiming nothing has that name.
 fn nothing_to_lock(conn: &Connection, name: &str) -> Diagnostic {
-    let mut d = crate::codebase::not_found(conn, name);
-    if get_name(conn, Kind::Term, name).ok().flatten().is_some() {
-        d = d.hint(format!(
-            "`{name}` is a definition without a spec; only specs and laws can be locked"
-        ));
+    let exists = [Kind::Term, Kind::Data]
+        .into_iter()
+        .any(|k| get_name(conn, k, name).ok().flatten().is_some());
+    if !exists {
+        return crate::codebase::not_found(conn, name);
     }
-    d
+    Diagnostic::new(
+        "store.not_found",
+        format!("`{name}` has no spec or law to lock"),
+    )
+    .at_path(&AstPath::root(name))
+    .hint("only a definition's spec properties and laws can be locked")
 }
 
 impl Codebase {

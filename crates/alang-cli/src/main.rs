@@ -61,7 +61,7 @@ const USAGE: &str = "usage:
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless every property passed.
 
-`lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a name with nothing locked is not an error.
+`lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is.
 
 `export` writes one canonical source file per name under <dir> (for git), and notes as
 Markdown under <dir>/docs, and locks in <dir>/locks.txt; it refuses while `todo` has entries. `import` builds a new

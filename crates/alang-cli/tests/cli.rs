@@ -696,10 +696,15 @@ fn lock_unlock_and_adequacy() {
     let o = alang(&["unlock", "--codebase", db, "sort"]);
     assert_eq!(stdout(&o), "unlocked sort/sorted\n");
     assert_eq!(stdout(&alang(&["locks", "--codebase", db])), "");
-    assert_eq!(
-        alang(&["lock", "--codebase", db, "insert"]).status.code(),
-        Some(1)
-    );
+    for cmd in ["lock", "unlock"] {
+        let o = alang(&[cmd, "--codebase", db, "insert"]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            stderr(&o).contains("`insert` has no spec or law to lock"),
+            "{}",
+            stderr(&o)
+        );
+    }
 
     let o = alang(&["check", "--codebase", db, "--adequacy", "sort"]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));

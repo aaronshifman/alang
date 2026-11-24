@@ -41,6 +41,20 @@ fn locking_a_spec_locks_each_property() {
 }
 
 #[test]
+fn a_name_without_a_spec_says_so() {
+    let mut c = cb();
+    for e in [c.lock("ok?").unwrap_err(), c.unlock("ok?").unwrap_err()] {
+        assert_eq!(e.code, "store.not_found");
+        assert_eq!(e.message, "`ok?` has no spec or law to lock", "{e:?}");
+        assert!(!e.message.contains("nothing is named"), "{e:?}");
+    }
+    let e = c.lock("List").unwrap_err();
+    assert_eq!(e.message, "`List` has no spec or law to lock", "{e:?}");
+    let e = c.lock("nope").unwrap_err();
+    assert!(e.message.contains("nothing is named `nope`"), "{e:?}");
+}
+
+#[test]
 fn locks_survive_reopening() {
     let dir = std::env::temp_dir().join(format!("alang-locks-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

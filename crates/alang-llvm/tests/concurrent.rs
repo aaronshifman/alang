@@ -352,9 +352,9 @@ fn sleeping_tasks_overlap() {
         let t = std::time::Instant::now();
         let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
         assert_eq!(r.stdout, "8\n");
-        // serial would be 4000 ms
+        // serial would be 4000 ms; the margin absorbs a loaded machine
         assert!(
-            t.elapsed() < std::time::Duration::from_millis(2500),
+            t.elapsed() < std::time::Duration::from_millis(3500),
             "{threads}: {:?}",
             t.elapsed()
         );

@@ -231,6 +231,29 @@ fn needs_work(cb: &Codebase, p: &PropInfo) -> Result<bool, Diagnostic> {
     })
 }
 
+/// Each property with what it is checked against, or `None` when it needs work first (see
+/// [`needs_work`]). The view is loaded once for them all.
+fn with_implementations<'a>(
+    cb: &Codebase,
+    props: &'a [PropInfo],
+) -> Result<Vec<(&'a PropInfo, Option<Implementation>)>, Diagnostic> {
+    let mut ready = Vec::new();
+    let mut flags = Vec::new();
+    for p in props {
+        let work = needs_work(cb, p)?;
+        if !work {
+            ready.push(p.clone());
+        }
+        flags.push(work);
+    }
+    let mut imps = cb.implementations(&ready)?.into_iter();
+    Ok(props
+        .iter()
+        .zip(flags)
+        .map(|(p, work)| (p, if work { None } else { imps.next() }))
+        .collect())
+}
+
 fn select(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
     let props = cb.props()?;
     let Scope::Named(n) = scope else {
@@ -307,12 +330,12 @@ pub fn check(
     let selected = select(cb, scope)?;
     let cx = cb.eval_context()?;
     let mut out = Vec::new();
-    for p in &selected {
-        if needs_work(cb, p)? {
+    for (p, imp) in with_implementations(cb, &selected)? {
+        let Some(imp) = imp else {
             out.push(result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0));
             continue;
-        }
-        let implementation = match runnable(p, &cb.implementation(p)?) {
+        };
+        let implementation = match runnable(p, &imp) {
             Ok(m) => m,
             Err(r) => {
                 out.push(r);
@@ -349,21 +372,22 @@ pub fn check(
 /// anything: `Unchecked` where there is none, or where its owner needs work first.
 pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic> {
     let mut out = Vec::new();
-    for p in select(cb, &Scope::Named(name.to_string()))? {
-        if needs_work(cb, &p)? {
-            out.push(result(&p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0));
+    let selected = select(cb, &Scope::Named(name.to_string()))?;
+    for (p, imp) in with_implementations(cb, &selected)? {
+        let Some(imp) = imp else {
+            out.push(result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0));
             continue;
-        }
-        let implementation = match runnable(&p, &cb.implementation(&p)?) {
+        };
+        let implementation = match runnable(p, &imp) {
             Ok(m) => m,
             Err(r) => {
                 out.push(r);
                 continue;
             }
         };
-        out.push(match cached_run(cb, &p, implementation)? {
-            Some(r) => from_record(&p, &r),
-            None => result(&p, Status::Unchecked, None, 0, 0),
+        out.push(match cached_run(cb, p, implementation)? {
+            Some(r) => from_record(p, &r),
+            None => result(p, Status::Unchecked, None, 0, 0),
         });
     }
     Ok(out)

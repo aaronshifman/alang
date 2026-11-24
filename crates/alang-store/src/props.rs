@@ -625,6 +625,15 @@ impl Codebase {
         implementation_in(&self.conn, &view, p)
     }
 
+    /// What each of `props` is checked against, in order, loading the view once.
+    pub fn implementations(&self, props: &[PropInfo]) -> Result<Vec<Implementation>, Diagnostic> {
+        let view = load_view(&self.conn, &[])?;
+        props
+            .iter()
+            .map(|p| implementation_in(&self.conn, &view, p))
+            .collect()
+    }
+
     /// The spec for `target` as one form, or `None` if it has none.
     pub fn spec_source(&self, target: &str) -> Result<Option<String>, Diagnostic> {
         Ok(spec_form(&self.conn, target)?.map(|s| Form::Spec(s).to_sexpr().to_string()))

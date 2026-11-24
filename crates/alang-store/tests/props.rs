@@ -211,6 +211,11 @@ fn implementations_and_conformance() {
         Implementation::Mismatch { .. }
     ));
     c.update("rev", "(def rev (fn (xs) xs))").unwrap();
+    c.define("(law t (fn (n) (eq n n)))").unwrap();
+    let all = c.props().unwrap();
+    let one_by_one: Vec<_> = all.iter().map(|p| c.implementation(p).unwrap()).collect();
+    assert_eq!(c.implementations(&all).unwrap(), one_by_one);
+    assert_eq!(one_by_one[1], Implementation::Law);
     let m = c.view("rev").unwrap().item;
     assert_eq!(
         c.implementation(&p).unwrap(),

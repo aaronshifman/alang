@@ -193,6 +193,21 @@ pub fn elaborate_refines(env: &Env, r: &RefinesDecl) -> Result<Refined, Vec<Diag
         }
         mapped.push(*pos);
     }
+    if let Some(abs) = &r.via
+        && mapped.is_empty()
+    {
+        return Err(vec![
+            Diagnostic::new(
+                "refines.via_unused",
+                format!(
+                    "every position already has the same type in `{}` and `{}`, so `via {abs}` maps nothing",
+                    r.imp, r.model
+                ),
+            )
+            .at_path(&path)
+            .hint("drop `via`; it is only for positions whose types differ"),
+        ]);
+    }
     let mapped_args: Vec<usize> = mapped
         .iter()
         .filter_map(|p| match p {

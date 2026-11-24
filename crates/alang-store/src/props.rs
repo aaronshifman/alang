@@ -10,8 +10,8 @@ use alang_syntax::{
     Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
-    CheckedDef, Env, Scheme, Tvs, Ty, annotation_scheme, check_expr_at, elaborate_refines,
-    generatable, property_params, subst_gen, type_text,
+    CheckedDef, Env, Position, Scheme, Tvs, Ty, annotation_scheme, check_expr_at,
+    elaborate_refines, generatable, property_params, subst_gen, type_text,
 };
 use rusqlite::Connection;
 
@@ -40,7 +40,7 @@ pub(crate) struct PreparedProp {
     /// The tag its group bytes start with.
     pub tag: &'static [u8],
     /// For a `refines`, the positions ABS maps.
-    pub mapped: Option<Vec<alang_types::Position>>,
+    pub mapped: Option<Vec<Position>>,
 }
 
 impl PreparedProp {

@@ -177,3 +177,13 @@ fn the_precondition_is_one_nested_conjunction() {
     };
     assert!(is_bool(f, false), "{pre:#?}");
 }
+
+#[test]
+fn a_via_that_maps_nothing_is_refused() {
+    let (c, p, m) = code("(refines a fsort isort via unbag)");
+    assert_eq!(
+        (c.as_str(), p.as_deref()),
+        ("refines.via_unused", Some("a"))
+    );
+    assert!(m.contains("`via unbag` maps nothing"), "{m}");
+}

@@ -61,6 +61,9 @@ fn the_refines_tag_is_hashed() {
         .items[0]
         .hash;
     assert_ne!(r, l, "the surface form is part of the hash");
+    // The two elaborate to the same body, so only the tag separates the hashes.
+    let body = |h| c.term_group(&h).unwrap().remove(0).body;
+    assert_eq!(body(r), body(l));
     // Deterministic: the same refines in another image has the same hash.
     let mut c2 = cb();
     assert_eq!(
@@ -99,6 +102,7 @@ fn errors_are_refused_and_change_nothing() {
         ("(refines a nope isort)", "resolve.unknown_var"),
         ("(refines a bag-sort isort)", "type.mismatch"),
         ("(refines fsort fsort isort)", "store.name_exists"),
+        ("(refines a fsort isort via unbag)", "refines.via_unused"),
     ] {
         let ds = c.define(src).unwrap_err();
         assert_eq!(ds[0].code, code, "{src}: {ds:#?}");
@@ -138,7 +142,12 @@ const SORTING: &str = "(namespace sorting)
   ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (ins x r)))))))
 (def isort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (ins x (isort r))))))
 (def fsort (fn (xs) (isort xs)))
-(refines agree fsort isort)";
+(refines agree fsort isort)
+(data Bag (Bag (List Int)))
+(def unbag (fn (b) (match b ((Bag xs) xs))))
+(def bag-ok? (fn (b) true))
+(def bag-sort (fn (b) (match b ((Bag xs) (Bag (isort xs))))))
+(refines bagged bag-sort isort via unbag when bag-ok?)";
 
 fn sorting() -> Codebase {
     let mut c = Codebase::open_in_memory().unwrap();
@@ -166,6 +175,24 @@ fn a_refines_in_a_namespace_shows_short_names_under_the_header() {
     let shown = "(namespace sorting)\n(refines agree fsort isort)";
     assert_eq!(item.source, shown);
     assert_eq!(law_source(&c, "sorting.agree"), shown);
+    // Stored fully qualified.
+    assert_eq!(
+        c.stored_source(Kind::Law, "sorting.agree")
+            .unwrap()
+            .unwrap(),
+        "(refines sorting.agree sorting.fsort sorting.isort)"
+    );
+    // `via` and `when` are qualified and shortened too.
+    assert_eq!(
+        c.stored_source(Kind::Law, "sorting.bagged")
+            .unwrap()
+            .unwrap(),
+        "(refines sorting.bagged sorting.bag-sort sorting.isort via sorting.unbag when sorting.bag-ok?)"
+    );
+    assert_eq!(
+        c.view("sorting.bagged").unwrap().source,
+        "(namespace sorting)\n(refines bagged bag-sort isort via unbag when bag-ok?)"
+    );
     let deps: Vec<String> = c
         .dependencies("sorting.agree")
         .unwrap()
@@ -230,8 +257,24 @@ fn rename_namespace_moves_a_refines() {
         "(namespace sorts)\n(refines agree fsort isort)"
     );
     assert_eq!(
+        c.stored_source(Kind::Law, "sorts.bagged").unwrap().unwrap(),
+        "(refines sorts.bagged sorts.bag-sort sorts.isort via sorts.unbag when sorts.bag-ok?)"
+    );
+    assert_eq!(
         dep_names(&c, "agree2"),
         vec!["sorts.List", "sorts.fsort", "sorts.isort"]
     );
     assert!(c.todo().unwrap().is_empty());
+}
+
+#[test]
+fn a_via_that_maps_nothing_is_refused_and_changes_nothing() {
+    let mut c = cb();
+    let before = c.sources().unwrap().len();
+    let ds = c
+        .define("(refines plain fsort isort via unbag)")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "refines.via_unused", "{ds:#?}");
+    assert!(c.view("plain").is_err());
+    assert_eq!(c.sources().unwrap().len(), before);
 }

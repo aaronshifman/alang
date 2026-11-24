@@ -826,11 +826,15 @@ pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Di
 }
 
 /// Creates a codebase at `path` holding `sources`, each file one batch with its own directives,
-/// all defined together, with `notes` restored onto their names. An error pathed `source[i]`
-/// gets the path of file `i`. The work runs on a thread with the worker's large stack, and the
-/// codebase is closed before this returns.
+/// all defined together, with `notes` restored onto their names. First it installs each of
+/// `mounts` (read by `read_mounts` from the export at `dir`) at its mount, by mount, recording
+/// the bundle's directory (made absolute) as its source (plan D16). An error pathed `source[i]` gets the path of
+/// file `i`. The work runs on a thread with the worker's large stack, and the codebase is closed
+/// before this returns.
 pub fn define_into(
     path: &Path,
+    dir: &Path,
+    mut mounts: Vec<(String, Bundle)>,
     sources: Vec<Source>,
     notes: Vec<NoteSet>,
     locks: Vec<LockLine>,
@@ -841,11 +845,25 @@ pub fn define_into(
         .map(|s| format!("{}/{}", kind_dir(s.kind), name_to_rel(&s.name).join("/")))
         .collect();
     let texts: Vec<String> = sources.into_iter().map(|s| s.source).collect();
+    mounts.sort_by(|a, b| a.0.cmp(&b.0));
+    let root = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mounts: Vec<(String, Bundle, String)> = mounts
+        .into_iter()
+        .map(|(m, b)| {
+            let mut d = root.join(MOUNTS);
+            d.extend(m.split('.').map(encode_component));
+            let shown = d.display().to_string();
+            (m, b, shown)
+        })
+        .collect();
     std::thread::Builder::new()
         .name("alang-import".into())
         .stack_size(crate::worker::STACK)
         .spawn(move || {
             let mut cb = alang_store::Codebase::open(&path).map_err(|d| vec![d])?;
+            for (mount, b, source) in &mounts {
+                cb.install(b, Some(mount), source)?;
+            }
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             let items = cb.define_batches(&refs).map_err(|mut ds| {
                 for d in &mut ds {

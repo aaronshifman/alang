@@ -205,16 +205,23 @@ fn install_carries_props_and_notes() {
     .unwrap();
     src.note_add("mylib.twice", "doubles").unwrap();
     let b = src.pack("mylib", None, Some("1")).unwrap();
-    let c = installed(&b, Some("vendor.m"));
+    let mut c = installed(&b, Some("vendor.m"));
     assert_eq!(c.libs().unwrap()[0].state, b.manifest.state);
     assert_eq!(
         src.view("mylib.twice-dbl").unwrap().item.hash,
         c.view("vendor.m.twice-dbl").unwrap().item.hash
     );
-    let notes = c.all_notes().unwrap();
+    let notes = c.notes("vendor.m.twice").unwrap();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].name, "vendor.m.twice");
-    assert_eq!(notes[0].notes[0].text, "doubles");
+    assert_eq!(notes[0].text, "doubles");
+    // Export leaves library names out of the per-name files and notes (plan D16): specs, laws
+    // and notes included.
+    c.define("(def mine (vendor.m.twice 1))").unwrap();
+    c.note_add("mine", "user").unwrap();
+    let names: Vec<String> = c.sources().unwrap().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["mine"]);
+    let notes: Vec<String> = c.all_notes().unwrap().into_iter().map(|s| s.name).collect();
+    assert_eq!(notes, ["mine"]);
 }
 
 #[test]

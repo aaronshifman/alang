@@ -216,6 +216,12 @@ pub(crate) fn state_of(conn: &Connection, ns: &str) -> DbResult<Hash> {
     Ok(Hash(*h.finalize().as_bytes()))
 }
 
+/// A test for whether a name lies under any mounted library (for a spec row, pass its target).
+pub(crate) fn mounted_filter(conn: &Connection) -> DbResult<impl Fn(&str) -> bool + use<>> {
+    let mounts: Vec<String> = all_libs(conn)?.into_iter().map(|l| l.mount).collect();
+    Ok(move |name: &str| mounts.iter().any(|m| under(m, name)))
+}
+
 pub(crate) fn all_libs(conn: &Connection) -> DbResult<Vec<Lib>> {
     let mut st = conn
         .prepare("SELECT mount, name, version, state, source FROM libs ORDER BY mount")

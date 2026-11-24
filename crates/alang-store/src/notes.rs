@@ -296,9 +296,12 @@ impl Codebase {
     }
 
     /// Every current name that has notes, data types first, then terms, each sorted by name
-    /// (the order of `sources`).
+    /// (the order of `sources`). Like `sources`, it leaves out names under a mounted library.
     pub fn all_notes(&self) -> Result<Vec<NoteSet>, Diagnostic> {
-        self.all_notes_unfiltered()
+        let mounted = crate::libs::mounted_filter(&self.conn)?;
+        let mut all = self.all_notes_unfiltered()?;
+        all.retain(|set| !mounted(&set.name));
+        Ok(all)
     }
 
     /// Every current name that has notes, mounted library names included, in the order of

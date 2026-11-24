@@ -78,8 +78,10 @@ grows until the time (30 s) runs out.
 `lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is.
 
 `export` writes one source file per name under <dir> (for git; a namespaced name under a `(namespace …)` header with short names), and notes as
-Markdown under <dir>/docs, and locks in <dir>/locks.txt; it refuses while `todo` has entries. `import` builds a new
-codebase file from such a directory.
+Markdown under <dir>/docs, and locks in <dir>/locks.txt; each installed library goes to
+<dir>/libs/<mount segments>/ as a bundle instead of per-name files. It refuses while `todo` has
+entries. `import` builds a new codebase file from such a directory, installing its libraries
+first.
 
 `lib` manages libraries: bundles made by `lib pack`, installed read-only under `lib.NAME` (or
 `--as <mount>`). `upgrade` swaps in a new version and moves the code that uses it, printing a
@@ -653,8 +655,28 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
             source: l.source,
         })
         .collect();
+    // Each top-level mount, packed as it stands (plan D16); nested ones travel inside it.
+    let libs = cb.libs().map_err(|d| fail(&[d]))?;
+    let mut bundles = Vec::new();
+    for l in &libs {
+        let nested = libs
+            .iter()
+            .any(|o| l.mount.starts_with(&format!("{}.", o.mount)));
+        if !nested {
+            let b = cb
+                .pack(&l.mount, Some(&l.name), Some(&l.version))
+                .map_err(|ds| fail(&ds))?;
+            bundles.push((l.mount.clone(), b));
+        }
+    }
     drop(cb);
-    tree::write_tree(&sources, &notes, &locks, &dir, &|_| Ok(())).map_err(|ds| fail(&ds))?;
+    tree::write_tree(&sources, &notes, &locks, &dir, &|tmp| {
+        for (mount, b) in &bundles {
+            tree::write_mount(b, tmp, mount)?;
+        }
+        Ok(())
+    })
+    .map_err(|ds| fail(&ds))?;
     println!("exported {} names to {}", sources.len(), dir.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -670,13 +692,14 @@ fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     let sources = tree::read_tree(&dir).map_err(|ds| fail(&ds))?;
     let notes = tree::read_notes(&dir, &sources).map_err(|ds| fail(&ds))?;
     let locks = tree::read_locks(&dir).map_err(|ds| fail(&ds))?;
+    let mounts = tree::read_mounts(&dir).map_err(|ds| fail(&ds))?;
     let base = codebase
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codebase".into());
     let tmp = codebase.with_file_name(format!("{base}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let items = tree::define_into(&tmp, sources, notes, locks).map_err(|ds| {
+    let items = tree::define_into(&tmp, &dir, mounts, sources, notes, locks).map_err(|ds| {
         let _ = std::fs::remove_file(&tmp);
         fail(&ds)
     })?;

@@ -1555,3 +1555,171 @@ fn lib_usage_errors_are_status_2() {
         assert_eq!(stdout(&o), "");
     }
 }
+
+/// Every file under `root`, by relative path, with its bytes.
+fn tree_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().filter_map(Result::ok) {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p.strip_prefix(root).unwrap().to_path_buf();
+                out.push((rel, std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `alang lib ls` without each row's source (an import records the bundle's path there).
+fn lib_rows(db: &str) -> Vec<String> {
+    let o = alang(&["lib", "ls", "--codebase", db]);
+    status(&o, 0);
+    stdout(&o)
+        .lines()
+        .map(|l| l.split(' ').take(4).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+#[test]
+fn export_and_import_keep_mounted_libraries() {
+    let dir = temp_dir("export-libs").canonicalize().unwrap();
+    let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (db, db2) = (p("code.db"), p("code2.db"));
+    std::fs::write(
+        dir.join("app.al"),
+        "(def banner (string-append \"v\" lib.std.version))",
+    )
+    .unwrap();
+    status(&alang(&["define", "--codebase", &db, &p("app.al")]), 0);
+    let o = alang(&["eval", "--codebase", &db, "banner"]);
+    status(&o, 0);
+    let value = stdout(&o);
+    let note = dir.join("note.md");
+    std::fs::write(&note, "the banner").unwrap();
+    status(
+        &alang(&[
+            "note",
+            "add",
+            "--codebase",
+            &db,
+            "banner",
+            &note.to_string_lossy(),
+        ]),
+        0,
+    );
+
+    let tree = dir.join("src");
+    let o = alang(&["export", "--codebase", &db, &tree.to_string_lossy()]);
+    status(&o, 0);
+    assert!(
+        stdout(&o).starts_with("exported 1 names "),
+        "{}",
+        stdout(&o)
+    );
+    assert!(tree.join("libs/lib/std/lib.toml").is_file());
+    assert!(tree.join("libs/lib/std/terms/version.al").is_file());
+    assert!(!tree.join("terms/lib").exists());
+    assert!(tree.join("terms/banner.al").is_file());
+    assert!(tree.join("docs/terms/banner.md").is_file());
+
+    let o = alang(&["import", "--codebase", &db2, &tree.to_string_lossy()]);
+    status(&o, 0);
+    assert_eq!(lib_rows(&db2), lib_rows(&db));
+    let o = alang(&["lib", "ls", "--codebase", &db2]);
+    let shown = tree.join("libs/lib/std").display().to_string();
+    assert!(stdout(&o).trim_end().ends_with(&shown), "{}", stdout(&o));
+    let o = alang(&["eval", "--codebase", &db2, "banner"]);
+    status(&o, 0);
+    assert_eq!(stdout(&o), value);
+    assert_eq!(snapshot(&db), snapshot(&db2));
+
+    let tree2 = dir.join("src2");
+    status(
+        &alang(&["export", "--codebase", &db2, &tree2.to_string_lossy()]),
+        0,
+    );
+    assert_eq!(tree_files(&tree), tree_files(&tree2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_and_import_keep_a_library_at_another_mount() {
+    let dir = temp_dir("export-libs-mount").canonicalize().unwrap();
+    let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (db, db2) = (p("code.db"), p("code2.db"));
+    std::fs::write(dir.join("one.al"), "(def one 1)").unwrap();
+    std::fs::write(dir.join("app.al"), "(def v vendor.std.version)").unwrap();
+    status(&alang(&["define", "--codebase", &db, &p("one.al")]), 0);
+    status(
+        &alang(&[
+            "lib",
+            "install",
+            "--codebase",
+            &db,
+            "builtin",
+            "--as",
+            "vendor.std",
+        ]),
+        0,
+    );
+    status(&alang(&["define", "--codebase", &db, &p("app.al")]), 0);
+    let tree = dir.join("src");
+    status(
+        &alang(&["export", "--codebase", &db, &tree.to_string_lossy()]),
+        0,
+    );
+    assert!(tree.join("libs/vendor/std/lib.toml").is_file());
+    assert!(tree.join("libs/lib/std/lib.toml").is_file());
+    assert!(!tree.join("terms/vendor").exists());
+    status(
+        &alang(&["import", "--codebase", &db2, &tree.to_string_lossy()]),
+        0,
+    );
+    assert_eq!(lib_rows(&db2), lib_rows(&db));
+    assert_eq!(lib_rows(&db2).len(), 2);
+    let o = alang(&["eval", "--codebase", &db2, "v"]);
+    assert_eq!(stdout(&o), "\"0.1.0\" : String\n");
+    assert_eq!(snapshot(&db), snapshot(&db2));
+    let tree2 = dir.join("src2");
+    status(
+        &alang(&["export", "--codebase", &db2, &tree2.to_string_lossy()]),
+        0,
+    );
+    assert_eq!(tree_files(&tree), tree_files(&tree2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_refuses_a_tampered_library_and_leaves_nothing() {
+    let dir = temp_dir("export-libs-tamper").canonicalize().unwrap();
+    let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (db, db2) = (p("code.db"), p("code2.db"));
+    std::fs::write(dir.join("one.al"), "(def one 1)").unwrap();
+    status(&alang(&["define", "--codebase", &db, &p("one.al")]), 0);
+    let tree = dir.join("src");
+    status(
+        &alang(&["export", "--codebase", &db, &tree.to_string_lossy()]),
+        0,
+    );
+    std::fs::write(
+        tree.join("libs/lib/std/terms/version.al"),
+        "(def version \"9.9.9\")\n",
+    )
+    .unwrap();
+    let o = alang(&["import", "--codebase", &db2, &tree.to_string_lossy()]);
+    status(&o, 1);
+    assert!(stderr(&o).contains("lib.state_mismatch"), "{}", stderr(&o));
+    assert!(!Path::new(&db2).exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

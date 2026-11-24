@@ -2036,8 +2036,10 @@ impl Codebase {
 
     /// Every current name with its source as `view` shows it (a `(namespace …)` header and short
     /// names): data types, terms, laws, then specs (one form per specified definition), each
-    /// sorted by name. Fails with `export.todo_pending` while todo has entries, because those
-    /// names point at old, unnamed members that source text cannot express.
+    /// sorted by name. Names under a mounted library (for a spec, its target) are left out: export
+    /// writes each library as a bundle instead (plan D16). Fails with `export.todo_pending` while
+    /// todo has entries, because those names point at old, unnamed members that source text
+    /// cannot express.
     pub fn sources(&self) -> Result<Vec<Source>, Diagnostic> {
         let pending = todos(&self.conn)?;
         if !pending.is_empty() {
@@ -2049,9 +2051,13 @@ impl Codebase {
             .hint("fix or update them (see `todo`), then export again"));
         }
         let scope = Scope::from_env(&load_view(&self.conn, &[])?.env);
+        let mounted = crate::libs::mounted_filter(&self.conn)?;
         let mut out = Vec::new();
         for kind in [Kind::Data, Kind::Term, Kind::Law] {
             for (name, _) in names(&self.conn, kind)? {
+                if mounted(&name) {
+                    continue;
+                }
                 let source = display_form(&self.conn, &scope, kind, &name)?;
                 out.push(Source { kind, name, source });
             }
@@ -2059,6 +2065,7 @@ impl Codebase {
         let mut targets: Vec<String> = names(&self.conn, Kind::Spec)?
             .iter()
             .map(|(n, _)| spec_target(n).to_string())
+            .filter(|t| !mounted(t))
             .collect();
         targets.sort_unstable();
         targets.dedup();

@@ -128,3 +128,114 @@ fn locks_follow_a_renamed_definition() {
     assert_eq!(names, ["same/ok", "same/same"]);
     assert!(ls.iter().all(|l| l.state == LockState::Locked), "{ls:?}");
 }
+
+fn drift_todo(c: &Codebase) -> Vec<String> {
+    c.todo()
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.reason.starts_with("spec.locked_drift"))
+        .map(|t| t.name)
+        .collect()
+}
+
+#[test]
+fn changing_a_helper_drifts_the_lock() {
+    let mut c = cb();
+    c.lock("id").unwrap();
+    assert!(
+        c.lock_view(Kind::Spec, "id/ok")
+            .unwrap()
+            .unwrap()
+            .moved_helpers
+            .is_empty()
+    );
+    // `id/ok` uses `ok?`, so changing `ok?` moves it.
+    c.update("ok?", "(def ok? (fn (xs) false))").unwrap();
+    assert_eq!(
+        c.lock_state(Kind::Spec, "id/ok").unwrap(),
+        Some(LockState::Drifted)
+    );
+    assert_eq!(
+        c.lock_state(Kind::Spec, "id/same").unwrap(),
+        Some(LockState::Locked)
+    );
+    assert_eq!(drift_todo(&c), ["id/ok"]);
+    let v = c.lock_view(Kind::Spec, "id/ok").unwrap().unwrap();
+    assert_eq!(v.state, LockState::Drifted);
+    assert_eq!(v.moved_helpers, ["ok?"]);
+    assert!(v.approved_source.unwrap().contains("(prop ok"));
+    assert_eq!(c.lock_view(Kind::Spec, "id/extra").unwrap(), None);
+    // Re-approving clears it.
+    c.lock("id/ok").unwrap();
+    assert!(drift_todo(&c).is_empty());
+    // So does reverting the helper.
+    c.update("ok?", "(def ok? (fn (xs) true))").unwrap();
+    assert_eq!(drift_todo(&c), ["id/ok"]);
+    c.update("ok?", "(def ok? (fn (xs) false))").unwrap();
+    assert!(drift_todo(&c).is_empty());
+}
+
+#[test]
+fn a_dropped_locked_property_is_reported_before_type_errors() {
+    let mut c = cb();
+    c.lock("id").unwrap();
+    // The new spec has a type error in `same` and drops the locked `ok`.
+    let ds = c
+        .update(
+            "id",
+            &format!("(spec id : {TY} (prop same (fn (xs) (nope xs))))"),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked");
+}
+
+#[test]
+fn locked_law_wording() {
+    let mut c = cb();
+    c.lock("l").unwrap();
+    let ds = c.update("l", "(law l (fn (x) true))").unwrap_err();
+    assert!(
+        ds[0].message.contains("the law `l` is locked"),
+        "{}",
+        ds[0].message
+    );
+    c.lock("id").unwrap();
+    let ds = c
+        .update("id", &format!("(spec id : {TY} {SAME})"))
+        .unwrap_err();
+    assert!(
+        ds[0].message.contains("`id` has locked properties"),
+        "{}",
+        ds[0].message
+    );
+}
+
+#[test]
+fn renaming_a_helper_keeps_locks_and_resubmission_works() {
+    let mut c = cb();
+    c.lock("id").unwrap();
+    c.rename(Kind::Term, "ok?", "fine?").unwrap();
+    c.rename(Kind::Data, "List", "Seq").unwrap();
+    let ls = c.locks().unwrap();
+    assert!(ls.iter().all(|l| l.state == LockState::Locked), "{ls:?}");
+    // The current source is rewritten (the approved member itself is unchanged).
+    let srcs = c.sources().unwrap();
+    let spec = srcs.iter().find(|s| s.name == "id" && s.kind == Kind::Spec);
+    let src = &spec.unwrap().source;
+    assert!(src.contains("fine?") && src.contains("Seq"), "{src}");
+    let u = c
+        .update(
+            "id",
+            "(spec id : (forall (a) (-> (Seq a) (Seq a)))
+  (prop same (fn (xs) (eq (id xs) xs)))
+  (prop ok (fn (xs) (fine? (id xs)))))",
+        )
+        .unwrap();
+    let _ = u;
+    assert!(
+        c.locks()
+            .unwrap()
+            .iter()
+            .all(|l| l.state == LockState::Locked)
+    );
+}

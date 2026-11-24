@@ -3,12 +3,16 @@
 //! locked row whose current member differs from the approved one (a helper it uses changed) is
 //! *drifted* until it is locked again.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use alang_syntax::Diagnostic;
 
-use crate::codebase::Codebase;
-use crate::db::{DbResult, Kind, MemberRef, get_name, hash_of, internal, name_source};
+use crate::codebase::{Codebase, TodoItem};
+use crate::db::{
+    DbResult, Kind, MemberRef, dependencies, get_name, hash_of, internal, member, name_source,
+};
 use crate::props::spec_rows;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,8 +100,10 @@ fn delete_lock(conn: &Connection, kind: Kind, name: &str) -> DbResult<bool> {
     Ok(n > 0)
 }
 
-/// Moves a lock with its row (a renamed definition carries its spec rows).
+/// Moves a lock with its row (a renamed definition carries its spec rows). A stale lock already
+/// at the new name is dropped first, so it is neither inherited nor a key clash.
 pub(crate) fn rename_lock(conn: &Connection, kind: Kind, old: &str, new: &str) -> DbResult<()> {
+    delete_lock(conn, kind, new)?;
     conn.execute(
         "UPDATE locks SET name = ?3 WHERE kind = ?1 AND name = ?2",
         params![kind.as_str(), old, new],
@@ -234,8 +240,34 @@ impl Codebase {
     }
 }
 
+/// `spec.locked` if replacing the rows `old` (current names and members) with rows named `kept`
+/// would drop a locked row. This needs no type-checking, so it runs first.
+pub(crate) fn refuse_locked_drops(
+    conn: &Connection,
+    kind: Kind,
+    owner: &str,
+    old: &[(String, MemberRef)],
+    kept: &[String],
+) -> DbResult<()> {
+    let mut dropped = Vec::new();
+    for (n, _) in old {
+        if !kept.contains(n) && get_lock(conn, kind, n)?.is_some() {
+            dropped.push(n.clone());
+        }
+    }
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    Err(locked(
+        kind,
+        owner,
+        &format!("it would remove {}", quoted(&dropped)),
+    ))
+}
+
 /// `spec.locked` if replacing the rows `old` (current names and members) with `new` (names and
-/// members and sources) would change or drop a locked row. Adding rows is always allowed.
+/// members and sources) would change a locked row. Adding rows is always allowed; dropping is
+/// `refuse_locked_drops`.
 pub(crate) fn refuse_locked_changes(
     conn: &Connection,
     kind: Kind,
@@ -244,40 +276,41 @@ pub(crate) fn refuse_locked_changes(
     new: &[(String, MemberRef, String)],
 ) -> DbResult<()> {
     let mut changed = Vec::new();
-    let mut dropped = Vec::new();
     for (n, m) in old {
         if get_lock(conn, kind, n)?.is_none() {
             continue;
         }
-        match new.iter().find(|(nn, _, _)| nn == n) {
-            None => dropped.push(n.clone()),
-            Some((_, nm, src))
-                if nm != m || name_source(conn, kind, n)?.as_deref() != Some(src.as_str()) =>
-            {
-                changed.push(n.clone())
-            }
-            Some(_) => {}
+        if let Some((_, nm, src)) = new.iter().find(|(nn, _, _)| nn == n)
+            && (nm != m || name_source(conn, kind, n)?.as_deref() != Some(src.as_str()))
+        {
+            changed.push(n.clone());
         }
     }
-    if changed.is_empty() && dropped.is_empty() {
+    if changed.is_empty() {
         return Ok(());
     }
-    let mut parts = Vec::new();
-    if !changed.is_empty() {
-        parts.push(format!("it would change {}", quoted(&changed)));
-    }
-    if !dropped.is_empty() {
-        parts.push(format!("it would remove {}", quoted(&dropped)));
-    }
-    Err(locked(owner, &parts.join(" and ")))
+    Err(locked(
+        kind,
+        owner,
+        &format!("it would change {}", quoted(&changed)),
+    ))
 }
 
 /// `spec.locked` for renaming a locked row.
 pub(crate) fn refuse_locked_rename(conn: &Connection, kind: Kind, name: &str) -> DbResult<()> {
     if kind.is_prop() && get_lock(conn, kind, name)?.is_some() {
-        return Err(locked(name, &format!("`{name}` would be renamed")));
+        return Err(locked(kind, name, &format!("`{name}` would be renamed")));
     }
     Ok(())
+}
+
+/// How a diagnostic names the locked thing: a law is itself locked; a spec has locked properties.
+fn subject(kind: Kind, owner: &str) -> String {
+    if kind == Kind::Law {
+        format!("the law `{owner}` is locked")
+    } else {
+        format!("`{owner}` has locked properties")
+    }
 }
 
 fn quoted(names: &[String]) -> String {
@@ -288,11 +321,8 @@ fn quoted(names: &[String]) -> String {
         .join(", ")
 }
 
-fn locked(owner: &str, why: &str) -> Diagnostic {
-    Diagnostic::new(
-        "spec.locked",
-        format!("`{owner}` has locked properties, and {why}"),
-    )
+fn locked(kind: Kind, owner: &str, why: &str) -> Diagnostic {
+    Diagnostic::new("spec.locked", format!("{}, and {why}", subject(kind, owner)))
     .at_path(&alang_syntax::AstPath::root(owner))
     .hint("locked properties state a human's intent and only `alang unlock` (CLI) releases them; you may add new properties or change the implementation")
 }
@@ -324,6 +354,68 @@ fn lock_rows_named(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String)
     Ok(out)
 }
 
+/// What `view` shows about a locked row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockView {
+    pub state: LockState,
+    /// The approved member's source, when that member is in the image (an imported image may
+    /// lack it).
+    pub approved_source: Option<String>,
+    /// The display names of the dependencies that differ between the approved and the current
+    /// member, sorted.
+    pub moved_helpers: Vec<String>,
+}
+
+fn display_names(conn: &Connection, ms: &BTreeSet<MemberRef>) -> DbResult<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for m in ms {
+        if let Some(row) = member(conn, *m)? {
+            out.insert(row.display_name);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn drift_todos(conn: &Connection) -> DbResult<Vec<TodoItem>> {
+    Ok(all_locks(conn)?
+        .into_iter()
+        .filter(|l| l.state == LockState::Drifted)
+        .map(|l| TodoItem {
+            kind: l.kind,
+            name: l.name.clone(),
+            reason: format!(
+                "spec.locked_drift: `{}` changed since it was locked (a helper it uses moved); a human re-approves it with `alang lock {}`",
+                l.name, l.name
+            ),
+        })
+        .collect())
+}
+
+impl Codebase {
+    /// The lock on `(kind, name)` as `view` shows it, or `None` if it is not locked.
+    pub fn lock_view(&self, kind: Kind, name: &str) -> Result<Option<LockView>, Diagnostic> {
+        let Some((at, _)) = get_lock(&self.conn, kind, name)? else {
+            return Ok(None);
+        };
+        let state = state_of(&self.conn, kind, name, at)?;
+        let approved_source = member(&self.conn, at)?.map(|r| r.source);
+        let mut moved_helpers = Vec::new();
+        if let Some(now) = get_name(&self.conn, kind, name)?
+            && now != at
+        {
+            let before: BTreeSet<MemberRef> = dependencies(&self.conn, at)?.into_iter().collect();
+            let after: BTreeSet<MemberRef> = dependencies(&self.conn, now)?.into_iter().collect();
+            let diff: BTreeSet<MemberRef> = before.symmetric_difference(&after).copied().collect();
+            moved_helpers = display_names(&self.conn, &diff)?.into_iter().collect();
+        }
+        Ok(Some(LockView {
+            state,
+            approved_source,
+            moved_helpers,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +437,28 @@ mod tests {
         assert_eq!(c.unlock("id").unwrap(), ["id/same"]);
         assert!(c.locks().unwrap().is_empty());
         assert_eq!(c.unlock("l").unwrap_err().code, "store.not_found");
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn rename_lock_replaces_a_stale_lock_at_the_new_name() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define(
+            "(def f (fn (x) x))\n(spec f : (forall (a) (-> a a)) (prop p (fn (x) (eq (f x) x))))",
+        )
+        .unwrap();
+        c.lock("f").unwrap();
+        let at = get_lock(&c.conn, Kind::Spec, "f/p").unwrap().unwrap().0;
+        put_lock(&c.conn, Kind::Spec, "g/p", at, "stale").unwrap();
+        rename_lock(&c.conn, Kind::Spec, "f/p", "g/p").unwrap();
+        assert!(get_lock(&c.conn, Kind::Spec, "f/p").unwrap().is_none());
+        assert_ne!(
+            get_lock(&c.conn, Kind::Spec, "g/p").unwrap().unwrap().1,
+            "stale"
+        );
     }
 }

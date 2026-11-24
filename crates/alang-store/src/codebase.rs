@@ -16,7 +16,7 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
-use crate::locks::{refuse_locked_changes, refuse_locked_rename, rename_lock};
+use crate::locks::{refuse_locked_changes, refuse_locked_drops, refuse_locked_rename, rename_lock};
 use crate::notes;
 use crate::props::{
     bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part, shown_prop_type,
@@ -1049,6 +1049,15 @@ impl Codebase {
             .hint("use define to add it")));
         }
         check_updated_rows(&tx, &form)?;
+        let kept: Vec<String> = match &form {
+            Form::Spec(s) => s
+                .props
+                .iter()
+                .map(|p| format!("{}/{}", s.name, p.name))
+                .collect(),
+            _ => vec![name.to_string()],
+        };
+        refuse_locked_drops(&tx, kind, name, &old, &kept).map_err(one)?;
         let view = load_view(&tx, &[]).map_err(one)?;
         let prepared = prepare_props(&view, &form)?;
         let new_rows: Vec<(String, MemberRef, String)> = prepared
@@ -1542,6 +1551,7 @@ impl Codebase {
             .map(|(kind, name, reason)| TodoItem { kind, name, reason })
             .collect();
         out.extend(self.check_todos()?);
+        out.extend(crate::locks::drift_todos(&self.conn)?);
         Ok(out)
     }
 

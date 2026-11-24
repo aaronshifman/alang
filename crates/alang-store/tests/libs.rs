@@ -799,6 +799,7 @@ fn a_compatible_upgrade_moves_dependents() {
 fn an_incompatible_change_and_a_removal_go_to_todo() {
     let mut c = user();
     let boxed = c.view("boxed").unwrap().item.hash;
+    let unbox = c.view("lib.mylib.unbox").unwrap().item.hash;
     // `twice` now returns a Bool; `unbox` and the law are gone.
     let mut dev = cb();
     dev.define("(namespace mylib)\n(data Box (MkBox Int))\n(def twice (fn (n) (< 0 n)))")
@@ -835,8 +836,13 @@ fn an_incompatible_change_and_a_removal_go_to_todo() {
             (Kind::Law, "lib.mylib.twice-dbl")
         ]
     );
-    // The removed member still runs where it is used, and the todo rows are stored.
+    // The removed member still loads and checks where it is used, and the todo rows are stored.
     assert_eq!(c.view("boxed").unwrap().item.hash, boxed);
+    assert!(c.view("lib.mylib.unbox").is_err());
+    assert_eq!(c.term_group(&unbox).unwrap().len(), 1);
+    let cx = c.eval_context().unwrap();
+    let d = alang_types::check_expr(cx.env(), &alang_syntax::parse_expr("boxed").unwrap()).unwrap();
+    cx.convert(&d).unwrap();
     let stored: Vec<(String, String)> = c
         .todo()
         .unwrap()
@@ -1030,4 +1036,136 @@ fn an_upgrade_replaces_the_librarys_notes() {
         |n: &str| -> Vec<String> { c.notes(n).unwrap().into_iter().map(|n| n.text).collect() };
     assert_eq!(texts("lib.mylib.twice"), ["old note", "new note"]);
     assert!(texts("lib.mylib.unbox").is_empty());
+}
+
+/// v1 with `twice` returning a Bool (an incompatible change); everything else as `lib_v` but the
+/// law, which no longer checks.
+fn lib_bool() -> Bundle {
+    let mut dev = cb();
+    dev.define("(namespace mylib.internal)\n(def dbl (fn (n) (* 2 n)))")
+        .unwrap();
+    dev.define(
+        "(namespace mylib)\n(data Box (MkBox Int))\n(def unbox (fn (b) (match b ((MkBox n) n))))\n\
+         (def twice (fn (n) (< 0 n)))",
+    )
+    .unwrap();
+    dev.pack("mylib", None, Some("2")).unwrap()
+}
+
+#[test]
+fn reverting_an_upgrade_clears_the_todo_it_caused() {
+    let mut c = user();
+    let quad = c.view("quad").unwrap().item.hash;
+    let u = c.upgrade("lib.mylib", &lib_bool(), "t", false).unwrap();
+    let todo: Vec<&str> = u.todo.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(todo, ["quad"]);
+    let u = c
+        .upgrade("lib.mylib", &lib_v("(* 2 n)", "", "1"), "t", false)
+        .unwrap();
+    assert!(u.todo.is_empty(), "{u:?}");
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+    assert_eq!(c.view("quad").unwrap().item.hash, quad);
+    assert_eq!(c.libs().unwrap()[0].version, "1");
+}
+
+#[test]
+fn a_failing_dry_run_returns_its_error_and_changes_nothing() {
+    let mut c = user();
+    let before = (c.ls("").unwrap(), c.libs().unwrap(), c.todo().unwrap());
+    let mut bad = lib_v("(+ n n)", "", "2");
+    bad.sources.retain(|s| s.name != "unbox");
+    for dry_run in [true, false] {
+        assert_eq!(
+            code(c.upgrade("lib.mylib", &bad, "t", dry_run)),
+            "lib.state_mismatch"
+        );
+        assert_eq!(
+            (c.ls("").unwrap(), c.libs().unwrap(), c.todo().unwrap()),
+            before
+        );
+    }
+}
+
+#[test]
+fn re_tagging_the_same_state_records_the_new_version() {
+    let mut c = user();
+    let before = c.ls("").unwrap();
+    let b = lib_v("(* 2 n)", "", "1.0.1");
+    assert_eq!(
+        c.upgrade("lib.mylib", &b, "elsewhere", true).unwrap(),
+        Upgrade::default()
+    );
+    assert_eq!(c.libs().unwrap()[0].version, "1");
+    assert_eq!(
+        c.upgrade("lib.mylib", &b, "elsewhere", false).unwrap(),
+        Upgrade::default()
+    );
+    let row = &c.libs().unwrap()[0];
+    assert_eq!(
+        (row.version.as_str(), row.source.as_str()),
+        ("1.0.1", "elsewhere")
+    );
+    assert_eq!(c.ls("").unwrap(), before);
+}
+
+#[test]
+fn only_code_naming_a_removed_name_is_flagged() {
+    // lib.a and lib.c share b's groups; `mine` uses lib.c's copy of `inc`, the same member as
+    // lib.a's. Upgrading lib.a to a b without `inc` must not flag it.
+    let b1 = b_at("41", "1");
+    let mut c = cb();
+    c.install(&on_b("a", &b1), None, "t").unwrap();
+    c.install(&on_b("c", &b1), None, "t").unwrap();
+    c.define("(def mine (lib.c.lib.b.inc 1))\n(def theirs (lib.a.lib.b.inc 1))")
+        .unwrap();
+    let mut devb = cb();
+    devb.define("(namespace b)\n(def base 41)").unwrap();
+    let b2 = devb.pack("b", None, Some("2")).unwrap();
+    let mut d = cb();
+    d.install(&b2, Some("a.lib.b"), "t").unwrap();
+    d.define("(namespace a)\n(def top (+ lib.b.base 1))")
+        .unwrap();
+    let a2 = d.pack("a", None, Some("2")).unwrap();
+    let u = c.upgrade("lib.a", &a2, "t", false).unwrap();
+    assert!(
+        u.removed.iter().any(|(_, n)| n == "lib.a.lib.b.inc"),
+        "{u:?}"
+    );
+    let todo: Vec<(&str, &str)> = u
+        .todo
+        .iter()
+        .map(|t| (t.name.as_str(), t.reason.as_str()))
+        .collect();
+    assert_eq!(
+        todo,
+        [(
+            "theirs",
+            "lib.removed: `lib.a.lib.b.inc` was removed from `lib.a`"
+        )]
+    );
+}
+
+#[test]
+fn users_of_a_removed_data_type_and_its_constructors_are_flagged() {
+    let mut c = installed(&lib_v("(* 2 n)", "", "1"), None);
+    c.define("(def mk (lib.mylib.MkBox 1))\n(def is-box (fn (b) (match b ((MkBox _) true))))")
+        .unwrap();
+    let mut dev = cb();
+    dev.define("(namespace mylib)\n(def twice (fn (n) (* 2 n)))")
+        .unwrap();
+    let u = c
+        .upgrade(
+            "lib.mylib",
+            &dev.pack("mylib", None, Some("2")).unwrap(),
+            "t",
+            false,
+        )
+        .unwrap();
+    let mut todo: Vec<&str> = u.todo.iter().map(|t| t.name.as_str()).collect();
+    todo.sort_unstable();
+    assert_eq!(todo, ["is-box", "mk"]);
+    assert!(
+        u.todo.iter().all(|t| t.reason.starts_with("lib.removed: ")),
+        "{u:?}"
+    );
 }

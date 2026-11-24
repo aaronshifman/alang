@@ -1792,7 +1792,7 @@ impl Codebase {
     }
 
     /// `item` with the note count already known (0 when `name` is `None`).
-    fn item_with_notes(
+    pub(crate) fn item_with_notes(
         &self,
         view: &View,
         m: MemberRef,

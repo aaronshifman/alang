@@ -352,6 +352,8 @@ pub struct Changed {
     pub kind: Kind,
     /// The full name.
     pub name: String,
+    /// A definition's canonical type. For a data type, only its head (`(List a)`), so a change
+    /// to its constructors shows the same text on both sides.
     pub old_type: String,
     pub new_type: String,
 }
@@ -378,7 +380,10 @@ fn snapshot(cb: &Codebase, mount: &str) -> DbResult<Snapshot> {
     for kind in Kind::ALL {
         for (n, m) in names(&cb.conn, kind)? {
             if under(mount, &n) {
-                let ty = cb.item(&view, m, kind, Some(n.clone()))?.type_text;
+                // The note count is not needed, so it is not queried.
+                let ty = cb
+                    .item_with_notes(&view, m, kind, Some(n.clone()), 0)?
+                    .type_text;
                 out.insert((kind, n), (m, ty));
             }
         }
@@ -412,19 +417,88 @@ pub(crate) fn unbind_mount(conn: &Connection, mount: &str, cause: &str) -> DbRes
     delete_libs(conn, mount)
 }
 
-/// The current names outside every mount in `mounts` bound to a member that depends directly on
-/// `m`.
-fn users_of(conn: &Connection, m: MemberRef, mounts: &[String]) -> DbResult<Vec<(Kind, String)>> {
+/// A library name about to be unbound, as user code refers to it: its member, and the names a
+/// stored form would mention it by (a definition's name; a data type's name and its
+/// constructors').
+#[derive(Debug, Clone)]
+pub(crate) struct Mention {
+    pub member: MemberRef,
+    pub refs: Vec<(NameKind, String)>,
+}
+
+/// The `Mention` of the bound code name `(kind, name)` at member `m`. Call it while `name` is
+/// still bound: a data type's constructors come from its stored form.
+pub(crate) fn mention(
+    conn: &Connection,
+    kind: Kind,
+    name: &str,
+    m: MemberRef,
+) -> DbResult<Mention> {
+    let refs = match kind {
+        Kind::Term => vec![(NameKind::Term, name.to_string())],
+        Kind::Data => {
+            let mut refs = vec![(NameKind::Type, name.to_string())];
+            let form = Form::Top(stored_form(conn, kind, name)?);
+            map_form(&form, &mut |site, n, _| {
+                if let Site::CtorBinder(_) = site {
+                    refs.push((NameKind::Ctor, n.to_string()));
+                }
+                Ok(n.to_string())
+            })
+            .map_err(|ds| internal(format!("a stored form does not walk: {ds:?}")))?;
+            refs
+        }
+        Kind::Spec | Kind::Law => Vec::new(),
+    };
+    Ok(Mention { member: m, refs })
+}
+
+/// Whether `form` mentions one of `refs` at a definition, type or constructor site.
+fn mentions(form: &Form, refs: &[(NameKind, String)]) -> DbResult<bool> {
+    let mut hit = false;
+    map_form(form, &mut |site, n, _| {
+        let kind = match site {
+            Site::Term => Some(NameKind::Term),
+            Site::Type => Some(NameKind::Type),
+            Site::Ctor => Some(NameKind::Ctor),
+            _ => None,
+        };
+        hit |= kind.is_some_and(|k| refs.iter().any(|(rk, rn)| *rk == k && rn == n));
+        Ok(n.to_string())
+    })
+    .map_err(|ds| internal(format!("a stored form does not walk: {ds:?}")))?;
+    Ok(hit)
+}
+
+/// The current names outside every mount in `mounts` whose stored form names what `gone`
+/// describes, among those bound to a member that depends directly on its member. By name, not
+/// by member: groups are shared by hash, so code that uses another mount's copy of the same
+/// member is not a user.
+pub(crate) fn users_of(
+    conn: &Connection,
+    gone: &Mention,
+    mounts: &[String],
+) -> DbResult<Vec<(Kind, String)>> {
     let mut out = Vec::new();
-    for dep in crate::db::dependents(conn, m)? {
+    if gone.refs.is_empty() {
+        return Ok(out);
+    }
+    for dep in crate::db::dependents(conn, gone.member)? {
         let Some(row) = crate::db::member(conn, dep)? else {
             continue;
         };
         for (n, r) in crate::db::names_pointing_to(conn, row.kind, &dep.hash)? {
-            if r == dep
-                && !mounts.iter().any(|mt| under(mt, &n))
-                && !out.contains(&(row.kind, n.clone()))
+            if r != dep
+                || mounts.iter().any(|mt| under(mt, &n))
+                || out.contains(&(row.kind, n.clone()))
             {
+                continue;
+            }
+            let form = match row.kind {
+                Kind::Data | Kind::Term => Form::Top(stored_form(conn, row.kind, &n)?),
+                Kind::Spec | Kind::Law => stored_prop_form(conn, row.kind, &n)?,
+            };
+            if mentions(&form, &gone.refs)? {
                 out.push((row.kind, n));
             }
         }
@@ -432,12 +506,30 @@ fn users_of(conn: &Connection, m: MemberRef, mounts: &[String]) -> DbResult<Vec<
     Ok(out)
 }
 
+/// Sets the name, version and source of the rows of `mount` and its nested mounts to `b`'s.
+fn retag(conn: &Connection, mount: &str, b: &Bundle, source: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE libs SET name = ?2, version = ?3, source = ?4 WHERE mount = ?1",
+        params![mount, b.manifest.name, b.manifest.version, source],
+    )
+    .map_err(internal)?;
+    for (key, dep) in &b.deps {
+        retag(conn, &format!("{mount}.lib.{key}"), dep, source)?;
+    }
+    Ok(())
+}
+
 impl Codebase {
     /// Moves the library at the top-level `mount` to bundle `b` (namespaces spec §5.5, plan D7):
     /// its names are swapped in place, and the code outside every mount that used a changed
     /// member is propagated as after an `update`. With `dry_run`, nothing is kept and only the
-    /// report is returned. A bundle at the mount's state, with dependencies at their states, is
-    /// a no-op.
+    /// report is returned.
+    ///
+    /// A bundle at the mount's state, with its dependencies at theirs, changes no name and
+    /// reports nothing; only the `libs` rows take its name, version and source (unless
+    /// `dry_run`), so re-tagging identical content records the new version. Otherwise every
+    /// name under the mount is unbound and bound again, unchanged ones included, so the name
+    /// history gains entries for them too.
     pub fn upgrade(
         &mut self,
         mount: &str,
@@ -448,6 +540,9 @@ impl Codebase {
         let one = |d| vec![d];
         let row = top_level(&self.conn, mount).map_err(one)?;
         if row.state == b.manifest.state && self.same_deps(mount, b).map_err(one)? {
+            if !dry_run {
+                self.atomically(|cb| retag(&cb.conn, mount, b, source).map_err(one))?;
+            }
             return Ok(Upgrade::default());
         }
         if dry_run {
@@ -489,6 +584,16 @@ impl Codebase {
     ) -> Result<Upgrade, Vec<Diagnostic>> {
         let one = |d| vec![d];
         let old = snapshot(self, mount).map_err(one)?;
+        // What user code would call each code name, while the names are still bound.
+        let mut gone = BTreeMap::new();
+        for ((kind, n), (m, _)) in &old {
+            if !kind.is_prop() {
+                gone.insert(
+                    (*kind, n.clone()),
+                    mention(&self.conn, *kind, n, *m).map_err(one)?,
+                );
+            }
+        }
         unbind_mount(&self.conn, mount, "upgrade").map_err(one)?;
         self.install_at(b, mount, source)?;
         let new = snapshot(self, mount).map_err(one)?;
@@ -538,10 +643,10 @@ impl Codebase {
             if kind.is_prop() {
                 continue;
             }
-            let (m, _) = old[&(*kind, n.clone())];
+            let g = &gone[&(*kind, n.clone())];
             let reason = format!("lib.removed: `{n}` was removed from `{mount}`");
-            for (uk, un) in users_of(&self.conn, m, &mounts).map_err(one)? {
-                add_todo(&self.conn, &mut todo, uk, &[(un, m)], &reason).map_err(one)?;
+            for (uk, un) in users_of(&self.conn, g, &mounts).map_err(one)? {
+                add_todo(&self.conn, &mut todo, uk, &[(un, g.member)], &reason).map_err(one)?;
             }
         }
         up.moved = merge_moves(moved)

@@ -5,7 +5,7 @@ use rusqlite::{Connection, params};
 use alang_syntax::Diagnostic;
 
 use crate::codebase::{Codebase, Source};
-use crate::db::{DbResult, Kind, internal, names};
+use crate::db::{DbResult, Kind, hash_of, internal, names};
 use crate::hash::Hash;
 use crate::notes::NoteSet;
 
@@ -107,7 +107,9 @@ impl Manifest {
                 .strip_prefix("[deps.")
                 .and_then(|h| h.strip_suffix(']'))
             {
-                if h.is_empty() || sections.iter().any(|(s, _)| s == h) {
+                if !(alang_syntax::segments(h).len() == 1 && alang_syntax::is_valid_symbol(h))
+                    || sections.iter().any(|(s, _)| s == h)
+                {
                     return Err(bad());
                 }
                 sections.push((h.to_string(), Vec::new()));
@@ -216,11 +218,7 @@ pub(crate) fn all_libs(conn: &Connection) -> DbResult<Vec<Lib>> {
     for row in rows {
         let (mount, name, version, state, source): (String, String, String, Vec<u8>, String) =
             row.map_err(internal)?;
-        let state = Hash(
-            state
-                .try_into()
-                .map_err(|_| internal("a libs row has a bad state"))?,
-        );
+        let state = hash_of(state)?;
         out.push(Lib {
             mount,
             name,
@@ -232,7 +230,7 @@ pub(crate) fn all_libs(conn: &Connection) -> DbResult<Vec<Lib>> {
     Ok(out)
 }
 
-#[allow(dead_code)] // used by install/remove (Task 4+)
+#[expect(dead_code, reason = "used by install/remove from Task 4")]
 pub(crate) fn insert_lib(conn: &Connection, l: &Lib) -> DbResult<()> {
     conn.execute(
         "INSERT INTO libs (mount, name, version, state, source) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -243,7 +241,7 @@ pub(crate) fn insert_lib(conn: &Connection, l: &Lib) -> DbResult<()> {
 }
 
 /// Deletes the row of `mount` and of every mount nested in it.
-#[allow(dead_code)] // used by install/remove (Task 4+)
+#[expect(dead_code, reason = "used by install/remove from Task 4")]
 pub(crate) fn delete_libs(conn: &Connection, mount: &str) -> DbResult<()> {
     conn.execute(
         "DELETE FROM libs WHERE mount = ?1 OR substr(mount, 1, length(?1) + 1) = ?1 || '.'",
@@ -315,10 +313,48 @@ mod tests {
             format!("name = \"x\"\nversion = \"1\"\nstate = \"{st}\"\nextra = \"y\"\n"),
             format!("name = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n[deps.p]\nversion = \"1\"\n"),
             format!("name = \"x\"\nname = \"y\"\nversion = \"1\"\nstate = \"{st}\"\n"),
+            format!(
+                "name = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n[deps.a.b]\nversion = \"1\"\nstate = \"{st}\"\n"
+            ),
+            format!(
+                "name = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n[deps.]\nversion = \"1\"\nstate = \"{st}\"\n"
+            ),
+            format!(
+                "name = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n[deps.p]\nversion = \"1\"\nstate = \"{st}\"\n[deps.p]\nversion = \"1\"\nstate = \"{st}\"\n"
+            ),
+            format!("name = \"a\\nb\"\nversion = \"1\"\nstate = \"{st}\"\n"),
+            format!("name = \"a\\tb\"\nversion = \"1\"\nstate = \"{st}\"\n"),
+            format!("name = \"a\"b\"\nversion = \"1\"\nstate = \"{st}\"\n"),
         ] {
             assert!(Manifest::parse(&bad).is_err(), "{bad:?}");
         }
         let ok = format!("# a comment\n\nname = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n");
         assert!(Manifest::parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn quotes_and_backslashes_round_trip() {
+        let m = Manifest {
+            name: "a\"b\\c".into(),
+            version: "1\\\"".into(),
+            state: h(3),
+            deps: vec![],
+        };
+        assert_eq!(Manifest::parse(&m.render()), Ok(m));
+    }
+
+    #[test]
+    fn deps_parse_back_sorted() {
+        let st = "ab".repeat(32);
+        let text = format!(
+            "name = \"x\"\nversion = \"1\"\nstate = \"{st}\"\n[deps.z]\nversion = \"1\"\nstate = \"{st}\"\n[deps.a]\nversion = \"2\"\nstate = \"{st}\"\n"
+        );
+        let keys: Vec<_> = Manifest::parse(&text)
+            .unwrap()
+            .deps
+            .into_iter()
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(keys, ["a", "z"]);
     }
 }

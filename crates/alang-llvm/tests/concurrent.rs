@@ -245,7 +245,7 @@ fn mutex_faults() {
 fn every_yield_point_checks_the_lock_rule() {
     let rt = alang_llvm::RUNTIME_C;
     for (name, prim, _) in alang_lower::PRIMS {
-        if !prim.yields() || prim.needs_cancellation() {
+        if !prim.yields() {
             continue;
         }
         let sym = prim_sym(*prim);
@@ -522,7 +522,7 @@ fn globals_shared_between_tasks() {
 }
 
 /// Every interpreter concurrency corpus program prints its `.out` natively, under 1, 2 and 8
-/// workers and many runs, and leaks nothing. Programs that cancel are refused until C4.
+/// workers and many runs, and leaks nothing.
 #[test]
 fn concurrent_corpus_matches_the_interpreter() {
     if !have_clang() {
@@ -535,24 +535,14 @@ fn concurrent_corpus_matches_the_interpreter() {
         .filter(|p| p.extension().is_some_and(|e| e == "alang"))
         .collect();
     paths.sort();
-    let (mut ran, mut refused) = (0, 0);
+    let mut ran = 0;
     for p in &paths {
         let src = std::fs::read_to_string(p).unwrap();
         let expected = std::fs::read_to_string(p.with_extension("out")).unwrap();
         let c = codebase(&src);
         let out = std::env::temp_dir().join(format!("alang-cc-{}", std::process::id()));
-        match alang_llvm::build(&c, "main", &out) {
-            Err(ds) if ds[0].code == "build.unsupported" => {
-                assert!(
-                    src.contains("(timeout") || src.contains("(race") || src.contains("(cancel"),
-                    "{}",
-                    p.display()
-                );
-                refused += 1;
-                continue;
-            }
-            Err(ds) => panic!("{}: {ds:#?}", p.display()),
-            Ok(_) => {}
+        if let Err(ds) = alang_llvm::build(&c, "main", &out) {
+            panic!("{}: {ds:#?}", p.display());
         }
         for threads in [1, 2, 8] {
             for _ in 0..if threads == 1 { 2 } else { 10 } {
@@ -568,5 +558,5 @@ fn concurrent_corpus_matches_the_interpreter() {
         let _ = std::fs::remove_file(&out);
         ran += 1;
     }
-    assert_eq!((ran, refused), (9, 1));
+    assert_eq!(ran, 10);
 }

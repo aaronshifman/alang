@@ -2673,6 +2673,13 @@ static int disarm_locked(Task *t) {
     pending_done();
     return 1;
 }
+/* The monotonic ms `n` ms from now, rounded up: the truncated clock the timer thread reads must
+ * not fire a whole ms early. */
+static int64_t deadline_after(int64_t n) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + (now.tv_nsec + 999999) / 1000000 + n;
+}
 /* `(sleep ms)`. Cancellable: after every wake, a cancellation is checked before the deadline, as
  * in the interpreter; a spurious wake re-arms the same deadline. */
 W rt_p_sleep(int32_t fid, W ms) {
@@ -2685,10 +2692,7 @@ W rt_p_sleep(int32_t fid, W ms) {
         yield_now();
         return UNIT;
     }
-    /* Rounded up: the truncated clock the timer thread reads must not fire a whole ms early. */
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t at = (int64_t)now.tv_sec * 1000 + (now.tv_nsec + 999999) / 1000000 + n;
+    int64_t at = deadline_after(n);
     pthread_once(&tonce, timer_start);
     lock(&tlock);
     arm_locked(cur_task(), at);
@@ -2734,6 +2738,84 @@ W rt_p_args(int32_t fid, W u) {
 W rt_p_panic(int32_t fid, W s) {
     Str *m = want_str(fid, s);
     raise_owned(fault_new("eval.panic", fid, task_site(), m->b, (size_t)m->len));
+}
+
+/* ---- timeout and race (C4 plan, B8, B9) ------------------------------------------------- */
+/* Runs a timeout or race group of `n` tasks, one per thunk, and waits for it (interpreter:
+ * start_group, group_wait, close_group). Every thunk is checked sendable before any task starts.
+ * The wait is cancellable, and ready once a fault fails the group, or (timeout) its task has
+ * ended or the deadline has passed, or (race) a first task has ended. The remaining tasks are then
+ * cancelled and waited for. Then a fault (the first, counting the others) is raised, or a
+ * cancelled owner unwinds; otherwise a timeout gives `(Some v)` if its task completed, even after
+ * the deadline (R16), and `None` if not, and a race gives the first finisher's value as `Left` or
+ * `Right`. The deadline is a timer on the owner, disarmed before it leaves the wait (plan B6). */
+static W group_run(int32_t fid, int kind, int64_t deadline, const W *thunks, int n, const char *what) {
+    for (int i = 0; i < n; i++) not_sendable(fid, thunks[i], what); /* before anything starts */
+    W gw = group_new(fid, kind);
+    ScopeO *g = AS(ScopeO, gw);
+    for (int i = 0; i < n; i++) {
+        lock(&g->lock);
+        g->handles[i] = spawn_into(fid, gw, thunks[i], i); /* the group owns the handle */
+    }
+    Task *me = cur_task();
+    if (kind == G_TIMEOUT) {
+        pthread_once(&tonce, timer_start);
+        lock(&tlock);
+        arm_locked(me, deadline);
+        unlock(&tlock);
+    }
+    lock(&g->lock);
+    while (!g->fault && !cancel_pending(me)
+           && (kind == G_TIMEOUT ? g->pending > 0 && mono_ms() < deadline : g->first < 0)) {
+        scope_park(g, "the tasks it started", fid);
+        me = cur_task();
+    }
+    unlock(&g->lock);
+    if (kind == G_TIMEOUT) {
+        lock(&tlock);
+        disarm_locked(me); /* a no-op if it fired; the timer thread is done with `me` either way */
+        unlock(&tlock);
+    }
+    lock(&g->lock);
+    group_drain_locked(g, "the tasks it started", fid);
+    Fault *f = group_fault_locked(g); /* every task has ended: this is final */
+    int first = g->first;
+    unlock(&g->lock);
+    me = cur_task(); /* the drain may have parked */
+    if (f || cancel_pending(me)) {
+        rt_dec(gw); /* and the handles */
+        if (f) raise_fault(me, f);
+        raise_cancel(me);
+    }
+    int i = kind == G_TIMEOUT ? 0 : first;
+    if (i < 0) die(fid, "internal", "a race ended with no winner");
+    /* The task has ended and published its outcome before leaving the group (task_finish). */
+    TaskO *o = AS(TaskO, g->handles[i]);
+    W r;
+    if (o->state == TS_VALUE) {
+        W v = o->result;
+        rt_inc(v);
+        r = mk_ctor1(fid, kind == G_TIMEOUT ? P_SOME : i == 0 ? P_LEFT : P_RIGHT, v);
+    } else if (kind == G_TIMEOUT) {
+        r = mk_ctor0(P_NONE);
+    } else {
+        die(fid, "internal", "a race's winner has no value");
+    }
+    rt_dec(gw);
+    return r;
+}
+/* `(timeout ms f)`. */
+W rt_p_timeout(int32_t fid, W ms, W f) {
+    yield_point(fid);
+    int64_t n = want_int(fid, ms);
+    W t[1] = { f };
+    return group_run(fid, G_TIMEOUT, deadline_after(n > 0 ? n : 0), t, 1, "`timeout`'s thunk");
+}
+/* `(race f g)`. */
+W rt_p_race(int32_t fid, W f, W g) {
+    yield_point(fid);
+    W t[2] = { f, g };
+    return group_run(fid, G_RACE, 0, t, 2, "`race`'s thunk");
 }
 
 /* ---- structural walks (mirror alang-interp/src/structural.rs) ------------------------- */

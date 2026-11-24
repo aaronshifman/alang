@@ -262,7 +262,7 @@ fn fault_parity(src: &str, code: &str) {
     for seed in 0..20 {
         let cfg = alang_interp::Config {
             seed,
-            ..alang_interp::Config::default()
+            ..interp_config()
         };
         let d = alang_interp::eval(&c, "(main unit)", &cfg)
             .unwrap_err()
@@ -342,4 +342,104 @@ fn child_faults_fail_their_scope() {
             "eval.panic",
         );
     }
+}
+
+const SLOW: &str = "(def slow (fn (ms v) (let ((u (sleep ms))) v)))\n\
+    (def noisy (fn (ms v) (let ((u (sleep ms)) (w (println \"late\"))) v)))\n";
+
+/// `timeout` and `race` natively (C2 Task 11's semantics): a timeout's child that completes wins,
+/// one still running at the deadline is cancelled; a race's first finisher wins and the other is
+/// cancelled; a fault wins over both; a cancelled owner cancels its children.
+#[test]
+fn timeout_and_race() {
+    if !have_clang() {
+        return;
+    }
+    let show = |e: &str| format!("{SLOW}(def main (fn () (println (show {e}))))");
+    assert_eq!(agrees(&show("(timeout 1000 (fn () 7))")), "(Some 7)\n");
+    assert_eq!(
+        agrees(&show("(timeout 5000 (fn () (slow 10 1)))")),
+        "(Some 1)\n"
+    );
+    assert_eq!(
+        agrees(&show("(timeout 10 (fn () (noisy 5000 1)))")),
+        "(None)\n"
+    );
+    assert_eq!(
+        agrees(&show("(timeout 0 (fn () (noisy 5000 1)))")),
+        "(None)\n"
+    );
+    assert_eq!(
+        agrees(&show("(race (fn () (slow 10 1)) (fn () (noisy 3000 2)))")),
+        "(Left 1)\n"
+    );
+    assert_eq!(
+        agrees(&show(
+            "(race (fn () (noisy 3000 1)) (fn () (slow 10 \"b\")))"
+        )),
+        "(Right \"b\")\n"
+    );
+    // Nested: the inner timeout expires inside the outer one.
+    assert_eq!(
+        agrees(&show(
+            "(timeout 5000 (fn () (timeout 10 (fn () (noisy 3000 1)))))"
+        )),
+        "(Some (None))\n"
+    );
+    fault_parity(
+        &format!("{SLOW}(def main (fn () (let ((x (timeout 1000 (fn () (panic \"x\"))))) unit)))"),
+        "eval.panic",
+    );
+    fault_parity(
+        &format!(
+            "{SLOW}(def main (fn () (let ((x (race (fn () (panic \"x\")) (fn () (slow 3000 2))))) unit)))"
+        ),
+        "eval.panic",
+    );
+    // Sendability is checked before anything starts: the first thunk never runs.
+    let m = faults_alike(
+        "(def main (fn () (let ((r (ref 1)) (x (timeout 10 (fn () (ref-get r))))) unit)))",
+        "task.not_sendable",
+    );
+    assert!(m.contains("`timeout`'s thunk"), "{m}");
+    let m = faults_alike(
+        "(def main (fn () (let ((r (ref 1)) (x (race (fn () (println \"late\")) (fn () (ref-get r))))) unit)))",
+        "task.not_sendable",
+    );
+    assert!(m.contains("`race`'s thunk"), "{m}");
+    // A timeout cancelled from outside cancels its child.
+    fault_parity(
+        &format!(
+            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (timeout 5000 (fn () (noisy 3000 1)))))) \
+               (b (spawn s (fn () (let ((u (sleep 30))) (panic \"boom\")))))) unit))))) unit)))"
+        ),
+        "eval.panic",
+    );
+    // A race cancelled from outside, likewise.
+    fault_parity(
+        &format!(
+            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (race (fn () (noisy 3000 1)) (fn () (noisy 3000 2)))))) \
+               (b (spawn s (fn () (let ((u (sleep 30))) (panic \"boom\")))))) unit))))) unit)))"
+        ),
+        "eval.panic",
+    );
+}
+
+/// What build.unsupported used to refuse now builds: a primitive used as a value, and one in a
+/// CAF's initializer.
+#[test]
+fn timeout_and_race_as_values_and_in_initializers() {
+    if !have_clang() {
+        return;
+    }
+    assert_eq!(
+        agrees(
+            "(def main (fn () (let ((f race)) (println (show (f (fn () 1) (fn () (sleep 3000))))))))"
+        ),
+        "(Left 1)\n"
+    );
+    assert_eq!(
+        agrees("(def c (timeout 1000 (fn () 1)))\n(def main (fn () (println (show c))))"),
+        "(Some 1)\n"
+    );
 }

@@ -138,9 +138,18 @@ pub fn here() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// The interpreter's configuration for parity checks: the defaults, with a wall-clock timeout
+/// wide enough for a loaded machine (steps and every other limit are unchanged).
+pub fn interp_config() -> Config {
+    Config {
+        timeout: Duration::from_secs(120),
+        ..Config::default()
+    }
+}
+
 /// What the interpreter prints for `(main unit)`: stdout, or the fault code.
 pub fn interp(c: &alang_store::Codebase) -> Result<String, String> {
-    match eval(c, "(main unit)", &Config::default()) {
+    match eval(c, "(main unit)", &interp_config()) {
         Ok(e) => {
             assert_eq!(e.outcome, EvalOutcome::Value("unit".into()));
             Ok(e.stdout)

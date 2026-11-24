@@ -7,7 +7,6 @@ mod emit;
 use std::path::{Path, PathBuf};
 
 use alang_interp::{Budget, CapturedIo, Config, Expansions, Phase, prepare};
-use alang_lower::{Op, Stmt};
 use alang_store::Codebase;
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
 use alang_types::{check_expr, type_text};
@@ -99,28 +98,6 @@ fn build_inner(
         &mut splice_output,
         cache,
     )?;
-    let cancelling = prog
-        .funs
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.stmts)
-        .find_map(|s| match s {
-            Stmt::Let(_, Op::Prim { prim, .. }) if prim.needs_cancellation() => Some(*prim),
-            _ => None,
-        });
-    if let Some(p) = cancelling {
-        return Err(vec![
-            Diagnostic::new(
-                "build.unsupported",
-                format!(
-                    "`{}` needs task cancellation, which native binaries support from C4 (run \
-                     it with eval for now)",
-                    p.name()
-                ),
-            )
-            .at_path(&AstPath::root(main)),
-        ]);
-    }
     let ll = emit(&prog).map_err(|m| vec![Diagnostic::new("internal", m)])?;
     compile_with(&ll, out, sanitize).map_err(|d| vec![d])?;
     Ok(Built {

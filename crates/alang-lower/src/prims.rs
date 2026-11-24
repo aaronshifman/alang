@@ -97,12 +97,6 @@ impl Prim {
             .expect("every primitive is in PRIMS")
     }
 
-    /// Whether the primitive runs a timeout or race group, which native binaries can't do until
-    /// later in C4 (spec §9). `cancel` itself builds.
-    pub fn needs_cancellation(self) -> bool {
-        matches!(self, Prim::Timeout | Prim::Race)
-    }
-
     /// Whether the primitive is a yield point (spec 4.4): the scheduler may switch tasks there,
     /// a cancelled task unwinds there, and a task holding a mutex may not reach it.
     pub fn yields(self) -> bool {

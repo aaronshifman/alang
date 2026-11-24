@@ -58,7 +58,7 @@ Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->flo
   write-file append-file : (-> String String (Result Unit IoError)); list-dir : (-> String (Result (Array String) IoError));
   file-info : (-> String (Result FileInfo IoError)); sleep : (-> Int Unit) (ms); now-ms wall-ms : (-> Unit Int);
   args : (-> Unit (Array String)); env-var : (-> String (Option String)); cwd : (-> Unit String). In eval, read-line returns (None), and eprint output comes back as `stderr`.
-Concurrency (native builds run it on all cores; cancel, timeout and race are eval-only for now): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
+Concurrency (native builds run it on all cores): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
   task spawned into s has ended; spawn : (-> Scope (-> Unit a) (Task a)); await; cancel; yield; timeout : (-> Int (-> Unit a) (Option a));
   race : (-> (-> Unit a) (-> Unit b) (Either a b)); chan n, send, recv ((None) once closed and empty), close; mutex v and
   (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual: sleep doesn't wait, and time only passes when every task waits.

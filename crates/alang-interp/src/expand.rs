@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use alang_lower::{Collected, LowerError, LowerOptions, Program, collect, lower_collected};
 use alang_store::{Codebase, EvalContext, HCore, HDef, Hash, TermRef};
 use alang_syntax::{AstPath, DefDecl, Diagnostic, Lit, TopLevel};
-use alang_types::{Scheme, check_program};
+use alang_types::{Labels, Scheme, check_program};
 
 use crate::budget::{Budget, Config, Fault};
 use crate::code::{Code, source, to_expr};
@@ -501,7 +501,8 @@ fn recheck(
     let blame = |f: Fault| fault_diagnostic(&f, "").at_path(&AstPath::root(name));
     let decl = DefDecl {
         name: format!("{name}%splice"),
-        ann: Some(scheme.to_surface()),
+        // Exact: every row is checked, so the generated code can't widen the definition's.
+        ann: Some(scheme.to_surface_exact()),
         body: to_expr(term, prog, budget).map_err(blame)?,
     };
     let checked = match check_program(cx.env(), &[TopLevel::Def(decl)]) {
@@ -517,6 +518,21 @@ fn recheck(
                 .hint(format!("generated code: {src}")));
         }
     };
+    // Evaluating the generated code happens where the definition is first used, whose effects
+    // were checked as the splice's: running generated code may only fault or diverge (A7).
+    let effects = checked.defs[0].effects;
+    if !Labels::EXN.union(Labels::DIV).contains(effects) {
+        let src = source(term, prog, budget).map_err(blame)?;
+        return Err(Diagnostic::new(
+            phase.code("splice_ill_typed"),
+            format!(
+                "the generated code has effects {effects} when it is evaluated; a spliced \
+                 definition may only have [exn div]"
+            ),
+        )
+        .at_path(&AstPath::root(name))
+        .hint(format!("generated code: {src}")));
+    }
     cx.convert(&checked.defs[0])
 }
 

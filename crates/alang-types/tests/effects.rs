@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err)]
 
+use alang_syntax::Type as SType;
 use alang_syntax::{AstPath, parse_program, parse_type};
 use alang_types::*;
 
@@ -126,5 +127,303 @@ fn the_annotations_see_scoped_row_variables() {
         )
         .len(),
         1
+    );
+}
+
+/// The labels of every builtin's innermost row, in canonical order (A16).
+const BUILTIN_ROWS: &[(&str, &[&str])] = &[
+    ("+", &[]),
+    ("-", &[]),
+    ("*", &[]),
+    ("/", &["exn"]),
+    ("%", &["exn"]),
+    ("<", &[]),
+    ("<=", &[]),
+    (">", &[]),
+    (">=", &[]),
+    ("+.", &[]),
+    ("-.", &[]),
+    ("*.", &[]),
+    ("/.", &[]),
+    ("<.", &[]),
+    ("<=.", &[]),
+    (">.", &[]),
+    (">=.", &[]),
+    ("int->float", &[]),
+    ("float->int", &[]),
+    ("not", &[]),
+    ("eq", &[]),
+    ("compare", &[]),
+    ("hash", &[]),
+    ("show", &[]),
+    ("string-append", &[]),
+    ("string-length", &[]),
+    ("string-char-at", &["exn"]),
+    ("substring", &["exn"]),
+    ("char->int", &[]),
+    ("int->char", &["exn"]),
+    ("char->string", &[]),
+    ("array-new", &["st", "exn"]),
+    ("array-length", &["st"]),
+    ("array-get", &["st", "exn"]),
+    ("array-set!", &["st", "exn"]),
+    ("array-push!", &["st"]),
+    ("ref", &["st"]),
+    ("ref-get", &["st"]),
+    ("ref-set!", &["st"]),
+    ("print", &["io", "exn"]),
+    ("println", &["io", "exn"]),
+    ("eprint", &["io", "exn"]),
+    ("eprintln", &["io", "exn"]),
+    ("read-line", &["io", "exn"]),
+    ("read-file", &["io", "exn"]),
+    ("write-file", &["io", "exn"]),
+    ("append-file", &["io", "exn"]),
+    ("list-dir", &["io", "exn"]),
+    ("file-info", &["io", "exn"]),
+    ("args", &["io"]),
+    ("env-var", &["io", "exn"]),
+    ("cwd", &["io", "exn"]),
+    ("sleep", &["exn", "async"]),
+    ("now-ms", &["async"]),
+    ("wall-ms", &["io"]),
+    ("exit", &["io"]),
+    ("panic", &["exn"]),
+    ("scope", &["exn", "async"]),
+    ("spawn", &["exn", "async"]),
+    ("await", &["exn", "async"]),
+    ("cancel", &["exn", "async"]),
+    ("timeout", &["exn", "async"]),
+    ("race", &["exn", "async"]),
+    ("yield", &["exn", "async"]),
+    ("chan", &["exn", "async"]),
+    ("send", &["exn", "async"]),
+    ("recv", &["exn", "async"]),
+    ("close", &["exn", "async"]),
+    ("mutex", &["async"]),
+    ("with-mutex", &["exn", "async"]),
+];
+
+#[test]
+fn every_builtin_has_an_explicit_row() {
+    assert_eq!(BUILTIN_ROWS.len(), BUILTINS.len());
+    for (name, src) in BUILTINS {
+        let (_, want) = BUILTIN_ROWS
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("no expected row for `{name}`"));
+        let mut t = parse_type(src).unwrap();
+        while let SType::Forall(_, b) = t {
+            t = *b;
+        }
+        let SType::Fun(_, res) = t else {
+            panic!("`{name}` is not a function")
+        };
+        let SType::Eff(row, _) = *res else {
+            panic!("`{name}` has no explicit row")
+        };
+        assert_eq!(row.labels, *want, "{name}");
+    }
+}
+
+#[test]
+fn effects_are_inferred_from_the_builtins_a_function_calls() {
+    assert_eq!(
+        types(
+            "(def inc (fn (x) (+ x 1)))\n\
+             (def say (fn (s) (println s)))\n\
+             (def cell (fn (x) (ref-get (ref x))))\n\
+             (def half (fn (x) (/ x 2)))\n\
+             (def clock (fn () (now-ms)))\n\
+             (def go (fn () (scope (fn (s) (await (spawn s (fn () (println \"x\"))))))))"
+        ),
+        pairs(&[
+            ("inc", "(-> Int Int)"),
+            ("say", "(-> String (! [io exn] Unit))"),
+            ("cell", "(forall (a) (-> a (! [st] a)))"),
+            ("half", "(-> Int (! [exn] Int))"),
+            ("clock", "(-> Unit (! [async] Int))"),
+            ("go", "(-> Unit (! [io exn async] Unit))"),
+        ])
+    );
+}
+
+#[test]
+fn higher_order_functions_are_effect_polymorphic() {
+    let src = format!(
+        "{LIST}(def map (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons (f x) (map f r))))))\n\
+         (def shout (fn (xs) (map println xs)))\n\
+         (def bump (fn (xs) (map (fn (x) (+ x 1)) xs)))"
+    );
+    assert_eq!(
+        types(&src),
+        pairs(&[
+            (
+                "map",
+                "(forall (a b e) (-> (-> a (! e b)) (List a) (! e (List b))))"
+            ),
+            ("shout", "(-> (List String) (! [io exn] (List Unit)))"),
+            ("bump", "(-> (List Int) (List Int))"),
+        ])
+    );
+}
+
+#[test]
+fn a_closed_row_too_small_for_the_body_is_an_effect_mismatch() {
+    assert_eq!(
+        errors("(def f : (-> String (! [] Unit)) (fn (s) (println s)))"),
+        pairs(&[("type.effect_mismatch", "f/body/fn-body")])
+    );
+    // Without `!`, the annotation constrains nothing.
+    assert_eq!(
+        types("(def f : (-> String Unit) (fn (s) (println s)))"),
+        pairs(&[("f", "(-> String (! [io exn] Unit))")])
+    );
+}
+
+#[test]
+fn a_closed_row_is_opened_where_its_function_is_used() {
+    assert_eq!(
+        types(
+            "(def bye : (-> Int (! [io] Unit)) (fn (n) (exit n)))\n\
+             (def g (fn (n) (let ((u (bye n))) (ref 1))))"
+        ),
+        pairs(&[
+            ("bye", "(-> Int (! [io] Unit))"),
+            ("g", "(-> Int (! [io st] (Ref Int)))"),
+        ])
+    );
+}
+
+#[test]
+fn a_non_value_s_evaluation_effects_belong_to_its_references() {
+    let checked =
+        run("(def counter (ref 0))\n(def bump (fn () (ref-set! counter 1)))\n(def five 5)")
+            .unwrap();
+    let get = |n: &str| checked.defs.iter().find(|d| d.name == n).unwrap();
+    assert_eq!(get("counter").effects, Labels::ST);
+    assert_eq!(get("five").effects, Labels::EMPTY);
+    assert_eq!(
+        type_text(&get("bump").scheme.to_surface()),
+        "(-> Unit (! [st] Unit))"
+    );
+    assert_eq!(checked.env.effects.get("counter"), Some(&Labels::ST));
+}
+
+#[test]
+fn free_rows_of_a_non_value_are_closed_not_an_error() {
+    assert_eq!(
+        types("(def inc2 ((fn (f) f) (fn (x) (+ x 1))))"),
+        pairs(&[("inc2", "(-> Int Int)")])
+    );
+}
+
+#[test]
+fn functions_in_data_fields_have_every_effect_unless_annotated() {
+    assert_eq!(
+        types(
+            "(data Cb (Cb (-> Int Unit)))\n(data Pure (Pure (-> Int (! [] Int))))\n\
+             (def call (fn (c) (match c ((Cb f) (f 1)))))\n\
+             (def callp (fn (c) (match c ((Pure f) (f 1)))))\n\
+             (def mk (fn () (Cb (fn (x) (println \"x\")))))"
+        ),
+        pairs(&[
+            ("call", "(-> Cb (! [io st exn div async] Unit))"),
+            ("callp", "(-> Pure Int)"),
+            ("mk", "(-> Unit Cb)"),
+        ])
+    );
+}
+
+#[test]
+fn rows_can_be_bound_inside_a_gadt_arm() {
+    // The GADT floor protects type variables, not rows: dividing inside an arm is fine.
+    assert_eq!(
+        types(
+            "(data (Expr t) (Lit : (-> Int (Expr Int))) (IsZero : (-> (Expr Int) (Expr Bool))))\n\
+             (def ev : (forall (t) (-> (Expr t) t)) \
+                (fn (e) (match e ((Lit n) (/ n 1)) ((IsZero x) (eq (ev x) 0)))))"
+        ),
+        pairs(&[("ev", "(forall (t) (-> (Expr t) (! [exn] t)))")])
+    );
+}
+
+#[test]
+fn quoted_code_s_effects_do_not_leak_but_splices_do() {
+    assert_eq!(
+        types(
+            "(def q (fn () (quote (println \"x\"))))\n\
+             (def q2 (fn (c) (quote (+ 1 (splice (let ((u (println \"b\"))) c))))))"
+        ),
+        pairs(&[
+            ("q", "(-> Unit (Code Unit))"),
+            ("q2", "(-> (Code Int) (! [io exn] (Code Int)))"),
+        ])
+    );
+    let checked =
+        run("(def two (quote 2))\n(def four (splice (quote (+ (splice two) (splice two)))))")
+            .unwrap();
+    let four = checked.defs.iter().find(|d| d.name == "four").unwrap();
+    assert_eq!(four.effects, Labels::EXN.union(Labels::DIV));
+}
+
+#[test]
+fn a_non_value_s_rows_are_closed_before_later_definitions_see_it() {
+    // `h`'s free row is closed when its group ends: `g` must not quantify it, and `k`'s call
+    // must not give `h` effects.
+    assert_eq!(
+        types(
+            "(def h ((fn (f) f) (fn (x) (+ x 1))))\n\
+             (def g (fn (u) h))\n\
+             (def k (fn () (let ((u (h 1))) (println \"x\"))))"
+        ),
+        pairs(&[
+            ("h", "(-> Int Int)"),
+            ("g", "(forall (a) (-> a Int Int))"),
+            ("k", "(-> Unit (! [io exn] Unit))"),
+        ])
+    );
+    let checked = run("(def h ((fn (f) f) (fn (x) (+ x 1))))\n(def g (fn (u) h))").unwrap();
+    let h = &checked.defs[0];
+    assert_eq!(h.scheme.rows, 0);
+    assert_eq!(
+        type_text(&h.scheme.to_surface_exact()),
+        "(-> Int (! [] Int))"
+    );
+}
+
+#[test]
+fn a_recursive_call_under_an_effectful_higher_order_function_checks() {
+    // `node`'s row must equal `[exn async | node's row]`: labels are a set, so it has both.
+    assert_eq!(
+        types(
+            "(def node (fn (d) (if (<= d 0) 1 \
+               (scope (fn (s) (await (spawn s (fn () (node (- d 1))))))))))"
+        ),
+        pairs(&[("node", "(-> Int (! [exn async] Int))")])
+    );
+}
+
+#[test]
+fn references_within_a_group_carry_a_non_value_s_effects() {
+    // A CAF that reaches itself through a thunk.
+    let checked = run("(def g : Int (scope (fn (s) (await (spawn s (fn () g))))))").unwrap();
+    assert_eq!(checked.defs[0].effects, Labels::EXN.union(Labels::ASYNC));
+    // A CAF and a function that refers to it.
+    let src = "(def table (mk 3))\n\
+               (def mk (fn (n) (if (<= n 0) 0 (let ((u (println \"x\"))) table))))";
+    assert_eq!(
+        types(src),
+        pairs(&[("table", "Int"), ("mk", "(-> Int (! [io exn] Int))")])
+    );
+    let checked = run(src).unwrap();
+    assert_eq!(checked.defs[0].effects, Labels::IO.union(Labels::EXN));
+    // A function that refers to an effectful CAF of its group can't claim to be pure.
+    assert_eq!(
+        errors(
+            "(def t : Int (let ((u (println \"x\"))) (k 1)))\n\
+             (def k : (-> Int (! [] Int)) (fn (n) t))"
+        ),
+        pairs(&[("type.effect_mismatch", "k/body/fn-body")])
     );
 }

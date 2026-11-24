@@ -59,7 +59,7 @@ fn define_prints_each_item() {
         "(Expr a)\n\
          eval : (forall (t) (-> (Expr t) t))\n\
          program : (Expr Int)\n\
-         main : (-> Unit Unit)\n"
+         main : (-> Unit (! [io exn] Unit))\n"
     );
     // Defining the same names again is an error, reported as JSON.
     let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);

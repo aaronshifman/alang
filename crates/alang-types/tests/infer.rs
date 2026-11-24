@@ -60,7 +60,10 @@ fn application_is_curried() {
 fn functions_generalize() {
     assert_eq!(ty("(fn (x) x)"), "(forall (a) (-> a a))");
     assert_eq!(ty("(fn (x y) x)"), "(forall (a b) (-> a b a))");
-    assert_eq!(ty("(fn (f x) (f (f x)))"), "(forall (a) (-> (-> a a) a a))");
+    assert_eq!(
+        ty("(fn (f x) (f (f x)))"),
+        "(forall (a e) (-> (-> a (! e a)) a (! e a)))"
+    );
 }
 
 #[test]

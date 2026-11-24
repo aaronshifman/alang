@@ -93,8 +93,8 @@ impl Tvs {
         }
     }
 
-    /// Unifies two rows by rewriting (Leijen 2014): labels are a set, and each side may end in
-    /// a row variable. Row variables are bound without the GADT floor or escape checks: a row
+    /// Unifies two rows by rewriting (after Leijen 2014): labels are a set, and each side may end
+    /// in a row variable. Row variables are bound without the GADT floor or escape checks: a row
     /// holds no type, so a local type equation can't leak through one.
     fn unify_rows(&mut self, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
         // Unreachable by kinding: a row only ever meets a row (an arrow's row position, or a
@@ -109,11 +109,28 @@ impl Tvs {
         }
         let only_a = la.minus(lb);
         let only_b = lb.minus(la);
+        let ta_is_tb = ta.is_some() && ta == tb;
         let ok = match (ta, tb) {
             (None, None) => la == lb,
             (Some(t), None) => self.close_tail(&t, la, lb),
             (None, Some(t)) => self.close_tail(&t, lb, la),
-            (Some(x), Some(y)) if x == y => la == lb,
+            // One tail: `[la | x] = [lb | x]`. Labels form a set (no duplicates, unlike Koka's
+            // scoped labels), so this holds exactly when `x` has the labels only one side
+            // names: `x := [la Δ lb | x']` is the most general solution. A rigid tail can't
+            // take them. This is what lets a recursive call sit under an effect-adding
+            // higher-order function, e.g. `(spawn s (fn () (f n)))` inside `f`, where `f`'s
+            // row must equal `[exn async | f's row]`.
+            (Some(x), Some(_)) if ta_is_tb => {
+                la == lb
+                    || match self.row_var(&x) {
+                        Some(v) => {
+                            let r = self.fresh_row(self.level(v));
+                            self.bind_row(v, Ty::open_row(only_a.union(only_b), r));
+                            true
+                        }
+                        None => false,
+                    }
+            }
             (Some(x), Some(y)) => match (self.row_var(&x), self.row_var(&y)) {
                 (Some(vx), Some(vy)) if only_a.is_empty() && only_b.is_empty() => {
                     if self.level(vx) >= self.level(vy) {

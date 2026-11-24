@@ -47,7 +47,10 @@ fn recursive_definitions() {
         types(&src),
         pairs(&[
             ("length", "(forall (a) (-> (List a) Int))"),
-            ("map", "(forall (a b) (-> (-> a b) (List a) (List b)))"),
+            (
+                "map",
+                "(forall (a b e) (-> (-> a (! e b)) (List a) (! e (List b))))"
+            ),
         ])
     );
 }

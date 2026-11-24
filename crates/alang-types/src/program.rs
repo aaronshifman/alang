@@ -28,10 +28,16 @@ pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<
     let mut ck = Checker::new(env);
     ck.current_def = root.to_string();
     ck.level = 1;
+    ck.eff = ck.tvs.fresh_row(1);
     let (core, ty) = ck
         .synth(e, None, &AstPath::root(root))
         .map_err(|d| vec![d])?;
     ck.level = 0;
+    // What evaluating the expression does; the rest of its row is closed before generalizing.
+    let (effects, tail) = ck.tvs.row_parts(&ck.eff);
+    if let Some(t) = tail {
+        let _ = ck.tvs.unify(env, &t, &Ty::pure_row());
+    }
     let q = ck.tvs.quantifiable(&ty, 0);
     let qr = ck.tvs.quantifiable_rows(&ty, 0);
     let scheme = ck.tvs.close_over(&ty, &q, &qr);
@@ -52,7 +58,7 @@ pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<
             ty,
         },
         tyvars,
-        effects: Labels::EMPTY,
+        effects,
         body,
     })
 }
@@ -65,8 +71,8 @@ pub struct CheckedDef {
     /// Definition-wide type parameters, referred to as `Gen(i)` in `body`. The first
     /// `scheme.vars.len()` are the scheme's; the rest belong to generalized inner `let`s.
     pub tyvars: Vec<SchemeVar>,
-    /// The labels evaluating the definition performs: a non-value's body runs on first use.
-    /// Empty for now (Task 5 computes it).
+    /// The labels evaluating the definition performs (A6): a non-value's body runs on first
+    /// use, so a reference to it has these effects.
     pub effects: Labels,
     pub body: Core,
 }
@@ -85,8 +91,11 @@ struct Pending {
     core: Core,
     ty: Ty,
     top: Vec<Ty>,
-    /// The quantified row variables, in scheme order.
+    /// The quantified row variables, in scheme order. Until `close_group`, an annotated
+    /// definition's row skolems.
     top_rows: Vec<Ty>,
+    /// The labels evaluating the definition performs (A6), set by `close_group`.
+    effects: Labels,
 }
 
 /// Checks a batch of top-level forms against `env`. All or nothing: on any error, every
@@ -145,10 +154,8 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
     // Each with its batch scheme (holes replaced by shared row variables, explicit rows
     // renumbered `0..k`) and the names of its explicit row variables, in `RowGen` order.
     let mut annotated: Vec<(usize, &DefDecl, Scheme, Vec<String>)> = Vec::new();
-    let mut inferred: Vec<(usize, &DefDecl)> = Vec::new();
     for &(order, d) in &defs {
         let Some(t) = &d.ann else {
-            inferred.push((order, d));
             continue;
         };
         let tpath = AstPath::root(d.name.clone()).ty();
@@ -192,151 +199,99 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         }
     }
 
-    // Unannotated definitions, one strongly connected component at a time.
-    let names: Vec<&str> = inferred.iter().map(|(_, d)| d.name.as_str()).collect();
-    let deps: Vec<Vec<usize>> = inferred
-        .iter()
-        .map(|(_, d)| {
-            let mut out = BTreeSet::new();
-            free_globals(&d.body, &mut Vec::new(), &mut out);
-            out.iter()
-                .filter_map(|n| names.iter().position(|m| m == n))
-                .collect()
-        })
-        .collect();
-    for scc in sccs(&deps) {
-        let members: Vec<(usize, &DefDecl)> = scc.iter().map(|&i| inferred[i]).collect();
-        ck.level = 1;
-        let vars: Vec<Ty> = members.iter().map(|_| ck.tvs.fresh(1)).collect();
-        for ((_, d), v) in members.iter().zip(&vars) {
-            ck.batch.insert(d.name.clone(), Scheme::mono(v.clone()));
-        }
-        let mut cores = Vec::new();
-        let mut scc_failed = false;
-        for ((_, d), v) in members.iter().zip(&vars) {
-            ck.current_def = d.name.clone();
-            ck.top_splice = true;
-            match ck.synth(&d.body, Some(v), &AstPath::root(d.name.clone()).body()) {
-                Ok((c, _)) => cores.push(c),
-                Err(e) => {
-                    errs.push(e);
-                    scc_failed = true;
-                }
-            }
-        }
-        ck.level = 0;
-        if scc_failed {
-            for (_, d) in &members {
-                fail(&mut ck, &mut failed, &d.name);
-            }
-            continue;
-        }
-        let all_values = members.iter().all(|(_, d)| is_value(&d.body));
-        for (((order, d), v), core) in members.iter().zip(&vars).zip(cores) {
-            if all_values {
-                let q = ck.tvs.quantifiable(v, 0);
-                let qr = ck.tvs.quantifiable_rows(v, 0);
-                let scheme = ck.tvs.close_over(v, &q, &qr);
-                let top: Vec<Ty> = q.into_iter().map(Ty::Var).collect();
-                let top_rows: Vec<Ty> = qr.into_iter().map(Ty::Var).collect();
-                ck.record_owners(Owner::Global(d.name.clone()), &top);
-                ck.batch.insert(d.name.clone(), scheme);
-                pending.push(Pending {
-                    order: *order,
-                    name: d.name.clone(),
-                    core,
-                    ty: v.clone(),
-                    top,
-                    top_rows,
-                });
-            } else {
-                let mut fv = Vec::new();
-                ck.tvs.free_vars(v, &mut fv);
-                if !fv.is_empty() {
-                    let mut used = BTreeSet::new();
-                    free_globals(&d.body, &mut Vec::new(), &mut used);
-                    if !used.iter().any(|n| failed.contains(n)) {
-                        errs.push(value_restriction(&ck, &d.name, v));
-                    }
-                    fail(&mut ck, &mut failed, &d.name);
-                    continue;
-                }
-                let t = ck.tvs.zonk(v);
-                ck.batch.insert(d.name.clone(), Scheme::mono(t.clone()));
-                pending.push(Pending {
-                    order: *order,
-                    name: d.name.clone(),
-                    core,
-                    ty: t,
-                    top: vec![],
-                    top_rows: vec![],
-                });
-            }
+    // A syntactic lambda's partial applications are pure: uses refresh their rows.
+    for &(_, d) in &defs {
+        if let Some(n) = lambda_params(&d.body) {
+            ck.lambda_arity.insert(d.name.clone(), n.max(1));
         }
     }
 
-    // Annotated definitions, against their skolemized annotations.
-    for (order, d, s, row_names) in &annotated {
-        ck.level = 1;
-        ck.current_def = d.name.clone();
-        let skolems: Vec<Ty> = s
-            .vars
+    // The whole batch, one strongly connected component at a time, in dependency order (A8):
+    // a group's rows and evaluation effects are final before its users are checked.
+    let order: Vec<(usize, &DefDecl)> = defs
+        .iter()
+        .copied()
+        .filter(|(_, d)| !failed.contains(&d.name))
+        .collect();
+    let deps = dependencies(&order);
+    for scc in sccs(&deps) {
+        let members: Vec<(usize, &DefDecl)> = scc.iter().map(|&i| order[i]).collect();
+        // Each member's evaluation row (A6).
+        for (_, d) in &members {
+            let r = ck.tvs.fresh_row(0);
+            ck.eval_rows.insert(d.name.clone(), (r, !is_value(&d.body)));
+        }
+
+        // 1. Unannotated members, one sub-component at a time (edges among them only), against
+        //    the annotated members' annotations.
+        let inferred: Vec<(usize, &DefDecl)> = members
             .iter()
-            .map(|v| ck.tvs.fresh_skolem(&v.name))
+            .copied()
+            .filter(|(_, d)| d.ann.is_none())
             .collect();
-        let row_skolems: Vec<Ty> = row_names
+        for sub in sccs(&dependencies(&inferred)) {
+            let sub: Vec<(usize, &DefDecl)> = sub.iter().map(|&i| inferred[i]).collect();
+            check_inferred(&mut ck, &sub, &mut pending, &mut failed, &mut errs);
+        }
+
+        // 2. Annotated members, against their skolemized annotations.
+        for (order, d, s, row_names) in annotated
             .iter()
-            .map(|n| ck.tvs.fresh_row_skolem(n))
-            .collect();
-        let ty = subst_scheme(&s.ty, &skolems, &row_skolems);
-        ck.scoped_tyvars = s
-            .vars
-            .iter()
-            .map(|v| v.name.clone())
-            .zip(skolems.iter().cloned())
-            .map(|(n, t)| (n, t, VarKind::Type))
-            .chain(
-                row_names
-                    .iter()
-                    .cloned()
-                    .zip(row_skolems.iter().cloned())
-                    .map(|(n, t)| (n, t, VarKind::Row)),
-            )
-            .collect();
-        ck.record_owners(Owner::Global(d.name.clone()), &skolems);
-        ck.top_splice = true;
-        let r = ck.synth(&d.body, Some(&ty), &AstPath::root(d.name.clone()).body());
-        ck.scoped_tyvars.clear();
-        ck.level = 0;
-        match r {
-            Ok((core, _)) => {
+            .filter(|(_, d, _, _)| members.iter().any(|(_, m)| m.name == d.name))
+        {
+            ck.level = 1;
+            ck.current_def = d.name.clone();
+            ck.eff = ck.eval_rows[&d.name].0.clone();
+            let skolems: Vec<Ty> = s
+                .vars
+                .iter()
+                .map(|v| ck.tvs.fresh_skolem(&v.name))
+                .collect();
+            let row_skolems: Vec<Ty> = row_names
+                .iter()
+                .map(|n| ck.tvs.fresh_row_skolem(n))
+                .collect();
+            let ty = subst_scheme(&s.ty, &skolems, &row_skolems);
+            ck.scoped_tyvars = s
+                .vars
+                .iter()
+                .map(|v| v.name.clone())
+                .zip(skolems.iter().cloned())
+                .map(|(n, t)| (n, t, VarKind::Type))
+                .chain(
+                    row_names
+                        .iter()
+                        .cloned()
+                        .zip(row_skolems.iter().cloned())
+                        .map(|(n, t)| (n, t, VarKind::Row)),
+                )
+                .collect();
+            ck.record_owners(Owner::Global(d.name.clone()), &skolems);
+            ck.top_splice = true;
+            let r = ck.synth(&d.body, Some(&ty), &AstPath::root(d.name.clone()).body());
+            ck.scoped_tyvars.clear();
+            ck.level = 0;
+            match r {
                 // The scheme quantifies the explicit row variables and, for a value, the holes
-                // left free (A3); a non-value's free holes are closed by the finalizer.
-                let value = is_value(&d.body);
-                let mut tails = Vec::new();
-                row_tails(&ck.tvs.zonk(&ty), &mut tails);
-                let top_rows = tails
-                    .into_iter()
-                    .filter(|t| match t {
-                        Ty::Skolem(..) => row_skolems.contains(t),
-                        Ty::Var(_) => value,
-                        _ => false,
-                    })
-                    .collect();
-                pending.push(Pending {
+                // left free (A3); `close_group` decides which.
+                Ok((core, _)) => pending.push(Pending {
                     order: *order,
                     name: d.name.clone(),
                     core,
                     ty,
                     top: skolems,
-                    top_rows,
-                })
-            }
-            Err(e) => {
-                errs.push(e);
-                failed.insert(d.name.clone());
+                    top_rows: row_skolems,
+                    effects: Labels::EMPTY,
+                }),
+                Err(e) => {
+                    errs.push(e);
+                    failed.insert(d.name.clone());
+                }
             }
         }
+
+        // 3. Close the group.
+        close_group(&mut ck, &members, &mut pending, &failed, &mut errs);
     }
 
     // First-order fixpoint: flag instantiations, then pull the flags back into the schemes.
@@ -438,11 +393,14 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         };
         let (body, tyvars) = fin.finish(p.core);
         out_env.globals.insert(p.name.clone(), scheme.clone());
+        if !p.effects.is_empty() {
+            out_env.effects.insert(p.name.clone(), p.effects);
+        }
         checked.push(CheckedDef {
             name: p.name,
             scheme,
             tyvars,
-            effects: Labels::EMPTY,
+            effects: p.effects,
             body,
         });
     }
@@ -450,6 +408,237 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         env: out_env,
         defs: checked,
     })
+}
+
+/// Checks one strongly connected component of unannotated definitions (A8, step 1): values are
+/// generalized together, a non-value gets a monomorphic type, or `type.value_restriction` when
+/// type variables are left. Rows are decided by `close_group`.
+fn check_inferred(
+    ck: &mut Checker,
+    members: &[(usize, &DefDecl)],
+    pending: &mut Vec<Pending>,
+    failed: &mut HashSet<String>,
+    errs: &mut Vec<Diagnostic>,
+) {
+    ck.level = 1;
+    let vars: Vec<Ty> = members.iter().map(|_| ck.tvs.fresh(1)).collect();
+    for ((_, d), v) in members.iter().zip(&vars) {
+        ck.batch.insert(d.name.clone(), Scheme::mono(v.clone()));
+        // A lambda's skeleton, so that every use sees the arrows whose rows it refreshes.
+        if let Some(&n) = ck.lambda_arity.get(&d.name) {
+            let skeleton = (0..n).fold(ck.tvs.fresh(1), |acc, _| {
+                let a = ck.tvs.fresh(1);
+                let e = ck.tvs.fresh_row(1);
+                Ty::arrow(a, e, acc)
+            });
+            let env = ck.env;
+            ck.tvs
+                .unify(env, v, &skeleton)
+                .expect("a fresh variable unifies with anything");
+        }
+    }
+    let mut cores = Vec::new();
+    let mut scc_failed = false;
+    for ((_, d), v) in members.iter().zip(&vars) {
+        ck.current_def = d.name.clone();
+        ck.eff = ck.eval_rows[&d.name].0.clone();
+        ck.top_splice = true;
+        match ck.synth(&d.body, Some(v), &AstPath::root(d.name.clone()).body()) {
+            Ok((c, _)) => cores.push(c),
+            Err(e) => {
+                errs.push(e);
+                scc_failed = true;
+            }
+        }
+    }
+    ck.level = 0;
+    if scc_failed {
+        for (_, d) in members {
+            fail(ck, failed, &d.name);
+        }
+        return;
+    }
+    let all_values = members.iter().all(|(_, d)| is_value(&d.body));
+    for (((order, d), v), core) in members.iter().zip(&vars).zip(cores) {
+        if all_values {
+            let q = ck.tvs.quantifiable(v, 0);
+            let qr = ck.tvs.quantifiable_rows(v, 0);
+            let scheme = ck.tvs.close_over(v, &q, &qr);
+            let top: Vec<Ty> = q.into_iter().map(Ty::Var).collect();
+            ck.record_owners(Owner::Global(d.name.clone()), &top);
+            ck.batch.insert(d.name.clone(), scheme);
+            pending.push(Pending {
+                order: *order,
+                name: d.name.clone(),
+                core,
+                ty: v.clone(),
+                top,
+                top_rows: vec![],
+                effects: Labels::EMPTY,
+            });
+        } else {
+            let mut fv = Vec::new();
+            ck.tvs.free_vars(v, &mut fv);
+            if !fv.is_empty() {
+                let mut used = BTreeSet::new();
+                free_globals(&d.body, &mut Vec::new(), &mut used);
+                if !used.iter().any(|n| failed.contains(n)) {
+                    errs.push(value_restriction(ck, &d.name, v));
+                }
+                fail(ck, failed, &d.name);
+                continue;
+            }
+            let t = ck.tvs.zonk(v);
+            ck.batch.insert(d.name.clone(), Scheme::mono(t.clone()));
+            pending.push(Pending {
+                order: *order,
+                name: d.name.clone(),
+                core,
+                ty: t,
+                top: vec![],
+                top_rows: vec![],
+                effects: Labels::EMPTY,
+            });
+        }
+    }
+}
+
+/// Ends a group: its evaluation rows become label sets, and its free rows are closed
+/// (non-values, A9) or quantified (values). Later groups then see final schemes.
+///
+/// Non-values are closed first, so a row variable shared with a value is never quantified by
+/// the value while the non-value keeps it: a non-value's type is monomorphic.
+fn close_group(
+    ck: &mut Checker,
+    members: &[(usize, &DefDecl)],
+    pending: &mut [Pending],
+    failed: &HashSet<String>,
+    errs: &mut Vec<Diagnostic>,
+) {
+    let env = ck.env;
+    // References to non-value members require their labels: add them until nothing changes
+    // (adding labels to a context can grow another member's evaluation row).
+    let refs = std::mem::take(&mut ck.group_refs);
+    let mut bad: HashSet<usize> = HashSet::new();
+    loop {
+        let mut changed = false;
+        for (i, (shared, name, path)) in refs.iter().enumerate() {
+            if bad.contains(&i) {
+                continue;
+            }
+            let want = ck.tvs.row_parts(&ck.eval_rows[name].0).0;
+            if ck.tvs.row_parts(shared).0.contains(want) {
+                continue;
+            }
+            ck.eff = shared.clone();
+            ck.level = 0;
+            match ck.add_labels(want, path) {
+                Ok(()) => changed = true,
+                Err(e) => {
+                    errs.push(e);
+                    bad.insert(i);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (_, d) in members {
+        if let Some((row, _)) = ck.eval_rows.remove(&d.name) {
+            let (labels, tail) = ck.tvs.row_parts(&row);
+            if let Some(t) = tail {
+                let _ = ck.tvs.unify(env, &t, &Ty::pure_row());
+            }
+            if !failed.contains(&d.name) {
+                ck.effects_done.insert(d.name.clone(), labels);
+            }
+        }
+    }
+    let (values, non_values): (Vec<_>, Vec<_>) =
+        members.iter().partition(|(_, d)| is_value(&d.body));
+    for (_, d) in non_values {
+        let Some(p) = pending.iter_mut().find(|p| p.name == d.name) else {
+            continue;
+        };
+        p.effects = ck.effects_done[&d.name];
+        let ty = ck.tvs.zonk(&p.ty);
+        let mut free = Vec::new();
+        ck.tvs.free_row_vars(&ty, &mut free);
+        for v in free {
+            let _ = ck.tvs.unify(env, &Ty::Var(v), &Ty::pure_row());
+        }
+        // Another member's rigid row variable reached this monomorphic type (through a use of
+        // it in that member's body). Closing it would give its users a type the member did not
+        // check it at, so it is the value restriction.
+        let mut tails = Vec::new();
+        row_tails(&ck.tvs.zonk(&p.ty), &mut tails);
+        if tails.iter().any(|t| matches!(t, Ty::Skolem(..))) {
+            let ts = type_text(&ck.tvs.to_surface(&p.ty, &mut Namer::new()));
+            errs.push(
+                Diagnostic::new(
+                    "type.value_restriction",
+                    format!(
+                        "`{}` has type {ts}, whose effects depend on another definition's row                          variable, but its body is not a value, so it cannot be generalized",
+                        d.name
+                    ),
+                )
+                .at_path(&AstPath::root(d.name.clone()))
+                .actual(ts)
+                .hint("annotate it with a closed row, e.g. (! [] T), or make it a function"),
+            );
+        }
+    }
+    for (_, d) in values {
+        let Some(p) = pending.iter_mut().find(|p| p.name == d.name) else {
+            continue;
+        };
+        p.effects = ck.effects_done[&d.name];
+        // The quantified rows: the definition's own row skolems and every row variable left
+        // free, numbered by first occurrence.
+        let mut tails = Vec::new();
+        row_tails(&ck.tvs.zonk(&p.ty), &mut tails);
+        p.top_rows = tails
+            .into_iter()
+            .filter(|t| match t {
+                Ty::Skolem(..) => p.top_rows.contains(t),
+                Ty::Var(_) => true,
+                _ => false,
+            })
+            .collect();
+        // Later groups instantiate the final scheme.
+        let vars = ck.batch[&d.name].vars.clone();
+        let top: Vec<(Ty, SchemeVar)> = p.top.iter().cloned().zip(vars.iter().cloned()).collect();
+        let fin = Finalizer::new(&ck.tvs, &ck.local_schemes, &top, &p.top_rows);
+        let scheme = Scheme {
+            vars,
+            rows: p.top_rows.len() as u32,
+            ty: fin.scheme_ty(&p.ty),
+        };
+        ck.batch.insert(d.name.clone(), scheme);
+    }
+}
+
+/// For each definition, the positions in `defs` of the definitions its body refers to.
+fn dependencies(defs: &[(usize, &DefDecl)]) -> Vec<Vec<usize>> {
+    defs.iter()
+        .map(|(_, d)| {
+            let mut out = BTreeSet::new();
+            free_globals(&d.body, &mut Vec::new(), &mut out);
+            out.iter()
+                .filter_map(|n| defs.iter().position(|(_, m)| m.name == *n))
+                .collect()
+        })
+        .collect()
+}
+
+/// The parameter count of a body that is a syntactic lambda (under `the`).
+fn lambda_params(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::The(_, e) => lambda_params(e),
+        Expr::Fn(ps, _) => Some(ps.len()),
+        _ => None,
+    }
 }
 
 /// The distinct row tails (unbound row variables and row skolems) of zonked `t`, in order of

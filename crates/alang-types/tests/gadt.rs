@@ -188,7 +188,7 @@ fn existentials_can_be_used_inside_their_arm() {
              (def things (MkShowable 42 (fn (n) (show n))))"
         )),
         Ok(pairs(&[
-            ("describe", "(-> Showable String)"),
+            ("describe", "(-> Showable (! [io st exn div async] String))"),
             ("things", "Showable")
         ]))
     );

@@ -22,12 +22,15 @@ fn every_builtin_has_a_valid_unique_name_and_parses() {
 #[test]
 fn builtin_types_print_canonically() {
     assert_eq!(builtin_type("+"), "(-> Int Int Int)");
-    assert_eq!(builtin_type("args"), "(-> Unit (Array String))");
+    assert_eq!(builtin_type("args"), "(-> Unit (! [io] (Array String)))");
     assert_eq!(
         builtin_type("array-get"),
-        "(forall (a) (-> (Array a) Int a))"
+        "(forall (a) (-> (Array a) Int (! [st exn] a)))"
     );
-    assert_eq!(builtin_type("panic"), "(forall (a) (-> String a))");
+    assert_eq!(
+        builtin_type("panic"),
+        "(forall (a) (-> String (! [exn] a)))"
+    );
 }
 
 #[test]
@@ -51,7 +54,7 @@ fn only_structural_builtins_are_first_order() {
 
 #[test]
 fn println_and_float_comparisons_exist() {
-    assert_eq!(builtin_type("println"), "(-> String Unit)");
+    assert_eq!(builtin_type("println"), "(-> String (! [io exn] Unit))");
     for op in ["<.", "<=.", ">.", ">=."] {
         assert_eq!(builtin_type(op), "(-> Float Float Bool)", "{op}");
     }
@@ -75,6 +78,6 @@ fn concurrency_builtins_flag_their_boundary_variables() {
     assert_eq!(flags("await"), [("a".into(), false)]);
     assert_eq!(
         builtin_type("spawn"),
-        "(forall (a) (-> Scope (-> Unit a) (Task a)))"
+        "(forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))"
     );
 }

@@ -63,14 +63,22 @@ fn two_open_rows_end_with_one_shared_tail() {
 }
 
 #[test]
-fn one_tail_with_different_labels_is_a_mismatch() {
-    // Leijen's side condition: [io | e] = [st | e] has no finite solution.
+fn one_tail_with_different_labels_takes_both() {
+    // Labels are a set, so [io | e] = [st | e] holds exactly when e has both: e := [io st | e1].
     let mut tvs = Tvs::new();
     let e = tvs.fresh_row(1);
     let a = Ty::open_row(Labels::IO, e.clone());
-    let b = Ty::open_row(Labels::ST, e);
+    let b = Ty::open_row(Labels::ST, e.clone());
+    tvs.unify(&env(), &a, &b).unwrap();
+    assert_eq!(row(&tvs, &e), "[io st | e]");
+    // A rigid tail can't take them.
+    let s = tvs.fresh_row_skolem("e");
     assert!(matches!(
-        tvs.unify(&env(), &a, &b),
+        tvs.unify(
+            &env(),
+            &Ty::open_row(Labels::IO, s.clone()),
+            &Ty::open_row(Labels::ST, s)
+        ),
         Err(UnifyError::EffectMismatch(..))
     ));
 }
@@ -188,8 +196,7 @@ fn labels_print_in_canonical_order() {
 
 #[test]
 fn row_variables_survive_lets_as_type_variables_do() {
-    // Rows are inert here: lambdas get fresh rows, nothing constrains them, and printing elides
-    // them, so these types read exactly as before rows existed.
+    // A row shared by a parameter and the result is shown; one occurring once is elided.
     let src = "(def compose (fn (f g x) (f (g x))))\n(def twice (fn (f x) (f (f x))))";
     let checked = check_program(&Env::new(), &alang_syntax::parse_program(src).unwrap()).unwrap();
     let shown: Vec<String> = checked
@@ -200,8 +207,8 @@ fn row_variables_survive_lets_as_type_variables_do() {
     assert_eq!(
         shown,
         vec![
-            "(forall (a b c) (-> (-> a b) (-> c a) c b))",
-            "(forall (a) (-> (-> a a) a a))",
+            "(forall (a b c e) (-> (-> a (! e b)) (-> c (! e a)) c (! e b)))",
+            "(forall (a e) (-> (-> a (! e a)) a (! e a)))",
         ]
     );
 }

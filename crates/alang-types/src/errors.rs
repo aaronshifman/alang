@@ -81,6 +81,33 @@ pub(crate) fn unify_error(
     }
 }
 
+/// A call (or reference) whose effects the context does not allow.
+pub(crate) fn effect_error(
+    tvs: &Tvs,
+    ctx: &Ty,
+    row: &Ty,
+    err: UnifyError,
+    path: &AstPath,
+) -> Diagnostic {
+    let UnifyError::EffectMismatch(..) = err else {
+        return unify_error(tvs, ctx, row, err, path);
+    };
+    let mut n = Namer::new();
+    let allowed = tvs.row_text(ctx, &mut n);
+    let found = tvs.row_text(row, &mut n);
+    Diagnostic::new(
+        "type.effect_mismatch",
+        format!("this has effects {found}, but only {allowed} is allowed here"),
+    )
+    .at_path(path)
+    .expected(allowed)
+    .actual(found)
+    .hint(
+        "add the effects to the enclosing annotation's row, e.g. (! [io] T), or write its arrow \
+         without ! so they are inferred",
+    )
+}
+
 pub(crate) fn not_first_order(tvs: &Tvs, t: &Ty, path: &AstPath) -> Diagnostic {
     let ts = type_text(&tvs.to_surface(t, &mut Namer::new()));
     // A skolem is only ever a violation when it was introduced by a pattern: a constructor's

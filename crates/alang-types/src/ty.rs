@@ -460,6 +460,23 @@ impl Tvs {
         ))
     }
 
+    /// Gives the first `n` rows on `t`'s result spine fresh variables, following bindings. Those
+    /// arrows are a syntactic lambda's partial applications, which are pure, so a use need not
+    /// share their rows with the definition or with other uses. Stops early at a non-function.
+    pub fn refresh_spine(&mut self, t: &Ty, n: usize, level: u32) -> Ty {
+        if n == 0 {
+            return t.clone();
+        }
+        match self.resolve(t) {
+            Ty::Fun(a, _, r) => {
+                let e = self.fresh_row(level);
+                let r = self.refresh_spine(&r, n - 1, level);
+                Ty::Fun(a, Box::new(e), Box::new(r))
+            }
+            _ => t.clone(),
+        }
+    }
+
     /// Unbound *type* variables of `t`, in order of first occurrence.
     pub fn free_vars(&self, t: &Ty, out: &mut Vec<TvId>) {
         match &*self.head(t) {

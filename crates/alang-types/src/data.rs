@@ -103,9 +103,9 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                     let mut tys = Vec::new();
                     let mut ok = true;
                     for (j, f) in fields.iter().enumerate() {
-                        // A field's arrow written without `!`: closed. (Task 5 makes it the
-                        // full row, A5.)
-                        let mut hole = || Ty::closed_row(Labels::EMPTY);
+                        // A field's arrow written without `!` may have any built-in effect
+                        // (A5): data types have no row parameters.
+                        let mut hole = || Ty::closed_row(Labels::ALL);
                         match convert_type(env, f, &lookup, &mut hole, &cpath.field(j)) {
                             Ok(t) => tys.push(t),
                             Err(e) => {
@@ -130,7 +130,7 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                 }
                 CtorDecl::Gadt { sig, .. } => {
                     let spath = cpath.sig();
-                    let s = match annotation(env, sig, &spath, Holes::Closed(Labels::EMPTY)) {
+                    let s = match annotation(env, sig, &spath, Holes::Closed(Labels::ALL)) {
                         Ok(a) if a.rows.iter().any(Option::is_some) => {
                             errs.push(
                                 Diagnostic::new(
@@ -155,7 +155,10 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                     }
                     match cur {
                         Ty::Con(n, args) if n == d.name && args.len() == d.params.len() => {
-                            (fields, args, s)
+                            // The constructor's own arrows are pure (building a value runs
+                            // nothing), as for a plain constructor; only fields keep `ALL`.
+                            let ty = Ty::fun_n(fields.clone(), Ty::Con(n, args.clone()));
+                            (fields, args, Scheme { ty, ..s })
                         }
                         _ => {
                             errs.push(

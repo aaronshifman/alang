@@ -62,6 +62,22 @@ fn splice_errors() {
     );
 }
 
+#[test]
+fn generated_code_may_only_fault_or_diverge_when_it_is_evaluated() {
+    // The splice's own effects are [exn div]; generated code that does IO when the definition
+    // is first used would go beyond them.
+    let c = cb("(def loud : Unit (splice (quote (println \"x\"))))");
+    let d = &run(&c, "loud").unwrap_err()[0];
+    assert_eq!(
+        (d.code.as_str(), d.path.as_deref()),
+        ("eval.splice_ill_typed", Some("loud"))
+    );
+    assert!(d.message.contains("[io exn]"), "{d:?}");
+    // A generated function may have any effects in its row: calling it is not evaluating it.
+    let c = cb("(def say : (-> String Unit) (splice (quote (fn (s) (println s)))))");
+    assert_eq!(run(&c, "(say \"hi\")").unwrap(), "unit");
+}
+
 /// About 2.5 times what running one of the splices below takes (about 11,000 steps).
 const MAX_STEPS: u64 = 27_500;
 

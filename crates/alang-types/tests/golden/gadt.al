@@ -9,7 +9,7 @@
 (def result (eval prog))
 ;=> eval-int : (-> (Expr Int) Int)
 (def eval-int : (-> (Expr Int) Int) (fn (e) (match e ((Lit n) n) ((Add x y) (+ (eval-int x) (eval-int y))) ((If c a b) (if (eval c) (eval-int a) (eval-int b))))))
-;=> describe : (-> Showable String)
+;=> describe : (-> Showable (! [io st exn div async] String))
 (def describe (fn (s) (match s ((MkShowable x f) (f x)))))
 ;=> things : Showable
 (def things (MkShowable 42 (fn (n) (show n))))

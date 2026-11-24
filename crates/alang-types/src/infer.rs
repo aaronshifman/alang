@@ -1,13 +1,14 @@
 //! Bidirectional inference of expressions into typed Core.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alang_syntax::{Arm, AstPath, Diagnostic, Expr, Lit, Pattern, Type as SType};
 
 use crate::annot::{VarKind, convert_type};
 use crate::core::{CPat, Core, CoreArm, LocalId};
+use crate::effects::Labels;
 use crate::env::Env;
-use crate::errors::{ctor_arity, duplicate_binding, unify_error, unknown_name};
+use crate::errors::{ctor_arity, duplicate_binding, effect_error, unify_error, unknown_name};
 use crate::print::{Namer, type_text};
 use crate::ty::{Scheme, TvId, Tvs, Ty, subst_gen};
 use crate::unify::UnifyError;
@@ -76,6 +77,24 @@ pub(crate) struct Checker<'e> {
     pub top_splice: bool,
     /// The stage of each enclosing match arm whose pattern added local type equations.
     pub refined_stages: Vec<u32>,
+    /// The current context row: what evaluating the expression being checked may do. Every call
+    /// unifies the callee's latent row with it; a lambda body gets its own.
+    pub eff: Ty,
+    /// The context rows of enclosing stages, innermost last: `quote` pushes, `splice` pops.
+    outer_effs: Vec<Ty>,
+    /// Evaluation rows of the current group's definitions, still being inferred, each with
+    /// whether the definition is a non-value (A6).
+    pub eval_rows: HashMap<String, (Ty, bool)>,
+    /// References to non-value members of the current group, each with the row it requires to
+    /// hold the member's evaluation labels, which `close_group` adds once they are known.
+    pub group_refs: Vec<(Ty, String, AstPath)>,
+    /// Evaluation labels of finished definitions of this batch (A6).
+    pub effects_done: HashMap<String, Labels>,
+    /// Paths (as text) of references that may not terminate: each adds `div` (Task 7 fills it).
+    pub div_sites: HashSet<String>,
+    /// The parameter count of each batch definition whose body is a syntactic lambda (at least
+    /// one). A use refreshes the rows of its partial applications, which are pure.
+    pub lambda_arity: HashMap<String, usize>,
 }
 
 pub(crate) fn lit_ty(l: &Lit) -> Ty {
@@ -101,9 +120,11 @@ pub(crate) fn is_value(e: &Expr) -> bool {
 
 impl<'e> Checker<'e> {
     pub fn new(env: &'e Env) -> Self {
+        let mut tvs = Tvs::new();
+        let eff = tvs.fresh_row(0);
         Checker {
             env,
-            tvs: Tvs::new(),
+            tvs,
             level: 0,
             current_def: String::new(),
             locals: Vec::new(),
@@ -116,7 +137,59 @@ impl<'e> Checker<'e> {
             stage: 0,
             top_splice: false,
             refined_stages: Vec::new(),
+            eff,
+            outer_effs: Vec::new(),
+            eval_rows: HashMap::new(),
+            group_refs: Vec::new(),
+            effects_done: HashMap::new(),
+            div_sites: HashSet::new(),
+            lambda_arity: HashMap::new(),
         }
+    }
+
+    /// Requires the context to allow `row`'s effects.
+    fn unify_effect(&mut self, row: &Ty, path: &AstPath) -> Result<(), Diagnostic> {
+        let ctx = self.eff.clone();
+        self.tvs
+            .unify(self.env, &ctx, row)
+            .map_err(|e| effect_error(&self.tvs, &ctx, row, e, path))
+    }
+
+    /// Requires the context to allow `labels` (and anything else).
+    pub fn add_labels(&mut self, labels: Labels, path: &AstPath) -> Result<(), Diagnostic> {
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let row = Ty::open_row(labels, self.tvs.fresh_row(self.level));
+        self.unify_effect(&row, path)
+    }
+
+    /// Evaluation effects of a reference to the global `name` (A6).
+    fn global_effects(&mut self, name: &str, path: &AstPath) -> Result<(), Diagnostic> {
+        match self.eval_rows.get(name) {
+            // A non-value member of the current group, whose labels are not known yet. Sharing
+            // its row would make a cycle through the member (`(def g (... (fn () g)))`), so the
+            // context gets a level-0 row instead (never generalized within the group, so every
+            // copy shares it), and `close_group` adds the member's labels to it.
+            Some((_, true)) => {
+                let shared = self.tvs.fresh_row(0);
+                self.unify_effect(&shared, path)?;
+                self.group_refs
+                    .push((shared, name.to_string(), path.clone()));
+                return Ok(());
+            }
+            // A value member: unifying with its row would tie a function's latent row to its
+            // callers, and a value's evaluation does nothing.
+            Some((_, false)) => return Ok(()),
+            None => {}
+        }
+        let labels = self
+            .effects_done
+            .get(name)
+            .or_else(|| self.env.effects.get(name))
+            .copied()
+            .unwrap_or(Labels::EMPTY);
+        self.add_labels(labels, path)
     }
 
     fn new_local(&mut self, name: &str, scheme: Scheme) -> LocalId {
@@ -198,7 +271,13 @@ impl<'e> Checker<'e> {
         }
         if let Some(scheme) = self.batch.get(name).cloned() {
             let (ty, inst) = self.tvs.instantiate_from(&scheme, self.level, name);
+            let arity = self.lambda_arity.get(name).copied().unwrap_or(1);
+            let ty = self.tvs.refresh_spine(&ty, arity - 1, self.level);
             self.record_use(Owner::Global(name.to_string()), &inst, path);
+            self.global_effects(name, path)?;
+            if !self.div_sites.is_empty() && self.div_sites.contains(&path.to_string()) {
+                self.add_labels(Labels::DIV, path)?;
+            }
             return Ok((
                 Core::Global {
                     name: name.to_string(),
@@ -209,6 +288,7 @@ impl<'e> Checker<'e> {
         }
         if let Some(scheme) = env.globals.get(name) {
             let (ty, inst) = self.tvs.instantiate_from(scheme, self.level, name);
+            self.global_effects(name, path)?;
             return Ok((
                 Core::Global {
                     name: name.to_string(),
@@ -293,9 +373,15 @@ impl<'e> Checker<'e> {
                     Ty::Con(n, args) if n == "Code" && args.len() == 1 => Some(args[0].clone()),
                     _ => None,
                 });
+                // Building a quote runs none of its body (A7): the body's effects go to a
+                // discarded row, and a splice inside switches back to this stage's row.
+                let quoted = self.tvs.fresh_row(self.level);
+                let outer = std::mem::replace(&mut self.eff, quoted);
+                self.outer_effs.push(outer);
                 self.stage += 1;
                 let r = self.synth(inner, body_expected.as_ref(), &path.quoted());
                 self.stage -= 1;
+                self.eff = self.outer_effs.pop().expect("pushed above");
                 let (c, t) = r?;
                 if body_expected.is_some() {
                     return Ok((Core::Quote(Box::new(c)), Ty::app("Code", vec![t])));
@@ -320,6 +406,8 @@ impl<'e> Checker<'e> {
                         .hint("wrap the surrounding code in (quote ...), or make (splice ...) the whole definition body, e.g. (def x : TYPE (splice ...))"));
                     }
                     let c = self.synth(inner, Some(&code), &path.spliced())?.0;
+                    // Running the generated code can fault or diverge (A7).
+                    self.add_labels(Labels::EXN.union(Labels::DIV), path)?;
                     return self.done(Core::Splice(Box::new(c)), t, expected, path);
                 }
                 // Equations from an arm at this stage or later hold only when the quoted code
@@ -333,9 +421,14 @@ impl<'e> Checker<'e> {
                     .at_path(path)
                     .hint("move the splice outside the match, or bind its result to a variable before the quote"));
                 }
+                // The splice runs when the enclosing quote is built: the outer stage's effects.
+                let outer = self.outer_effs.pop().expect("a quote is open at stage > 0");
+                let inner_eff = std::mem::replace(&mut self.eff, outer);
                 self.stage -= 1;
                 let r = self.synth(inner, Some(&code), &path.spliced());
                 self.stage += 1;
+                let outer = std::mem::replace(&mut self.eff, inner_eff);
+                self.outer_effs.push(outer);
                 let c = r?.0;
                 self.done(Core::Splice(Box::new(c)), t, expected, path)
             }
@@ -378,9 +471,10 @@ impl<'e> Checker<'e> {
         let args: &[Expr] = if zero_args { &unit } else { args };
         for (i, a) in args.iter().enumerate() {
             let apath = if zero_args { path.clone() } else { path.arg(i) };
-            // The row is not used yet: effects are not threaded through applications.
-            let (param, _row, res) = self.split_fun(&fty, &apath)?;
+            let (param, row, res) = self.split_fun(&fty, &apath)?;
             let ac = self.synth(a, Some(&param), &apath)?.0;
+            // The call itself: its latent effects happen here.
+            self.unify_effect(&row, path)?;
             core = Core::App(Box::new(core), Box::new(ac));
             fty = res;
         }
@@ -458,7 +552,11 @@ impl<'e> Checker<'e> {
             .zip(&param_tys)
             .map(|(p, t)| self.new_local(p, Scheme::mono(t.clone())))
             .collect();
+        // The body runs when the innermost arrow is applied: its effects are that arrow's row.
+        let body_eff = rows.last().expect("one row per param").clone();
+        let saved = std::mem::replace(&mut self.eff, body_eff);
         let r = self.synth(body, Some(&ret), &path.fn_body());
+        self.eff = saved;
         self.locals.truncate(mark);
         let body_core = r?.0;
         let core = ids

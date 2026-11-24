@@ -5,7 +5,7 @@
 (def half (/. 1.0 2.0))
 ;=> greet : (-> String String)
 (def greet (fn (name) (string-append "hello " name)))
-;=> twice : (forall (a) (-> (-> a a) a a))
+;=> twice : (forall (a e) (-> (-> a (! e a)) a (! e a)))
 (def twice (fn (f x) (f (f x))))
 ;=> inc : (-> Int Int)
 (def inc (+ 1))

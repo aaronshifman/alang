@@ -272,7 +272,7 @@ pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, V
     let mut out = Vec::new();
     let mut errs = Vec::new();
     for f in forms {
-        let root = f.name().to_string();
+        let root = qualify(ns, f.name());
         let r = map_form(&f, &mut |site, n, _| match site {
             Site::DefBinder => checked(n, "definition name").map(|()| qualify(ns, n)),
             Site::DataBinder => checked(n, "type name").map(|()| qualify(ns, n)),
@@ -454,10 +454,10 @@ impl<'a> Resolver<'a> {
         map_expr(e, &mut |s, n, _| self.site(s, n))
     }
 
-    // Used by view in a later task.
-    #[allow(dead_code)]
     /// The shortest suffix of `full` (`full` included) that resolves back to it here with
     /// `locals` in scope, or `None` when none does.
+    // Used by view in a later task.
+    #[allow(dead_code)]
     fn shortest(&self, kind: NameKind, full: &str, locals: &[String]) -> Option<String> {
         let segs = segments(full);
         for i in (0..segs.len()).rev() {
@@ -472,11 +472,11 @@ impl<'a> Resolver<'a> {
         None
     }
 
-    // Used by view in a later task.
-    #[allow(dead_code)]
     /// `form` (full names) as written in this resolver's namespace, with short names, and
     /// whether every reference could be written so that it resolves back. A reference that
     /// can't is left in full.
+    // Used by view in a later task.
+    #[allow(dead_code)]
     fn shorten_form(&self, form: &Form) -> (Form, bool) {
         let mut ok = true;
         let mut short = |kind: NameKind, n: &str, locals: &[String]| -> String {

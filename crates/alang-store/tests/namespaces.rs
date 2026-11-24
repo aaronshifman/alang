@@ -234,3 +234,92 @@ fn define_batches_resolves_sources_against_each_other() {
     assert_eq!(names, vec!["a.f", "b.g", "b.h"]);
     assert_eq!(c.view("b.h").unwrap().item.type_text, "Int");
 }
+
+fn dependency_names(c: &Codebase, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = c
+        .dependencies(name)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn an_update_naming_its_target_in_full_still_resolves_in_its_namespace() {
+    let mut c = cb();
+    c.define("(def helper 1)").unwrap();
+    c.define("(namespace geo)\n(def helper 2)\n(def k helper)")
+        .unwrap();
+    c.update("geo.k", "(def geo.k (+ helper 0))").unwrap();
+    assert_eq!(dependency_names(&c, "geo.k"), vec!["geo.helper"]);
+    assert!(c.view("geo.k").unwrap().source.contains("helper"));
+    // A matching directive is fine.
+    c.update("geo.k", "(namespace geo)\n(def k (+ helper 1))")
+        .unwrap();
+    assert_eq!(dependency_names(&c, "geo.k"), vec!["geo.helper"]);
+    // With a directive, the binder is relative: this one is `geo.geo.k`.
+    assert_eq!(
+        code(c.update("geo.k", "(namespace geo)\n(def geo.k 1)")),
+        "store.update_mismatch"
+    );
+    // A `use` in an update.
+    c.define("(namespace other)\n(def thing 5)").unwrap();
+    c.update("geo.k", "(use other)\n(def k thing)").unwrap();
+    assert_eq!(dependency_names(&c, "geo.k"), vec!["other.thing"]);
+    // A root name can't be updated under a namespace.
+    assert_eq!(
+        code(c.update("helper", "(namespace geo)\n(def helper 3)")),
+        "resolve.namespace_mismatch"
+    );
+}
+
+#[test]
+fn an_update_moves_dependents_in_other_namespaces() {
+    let mut c = cb();
+    c.define(GEO).unwrap();
+    c.define("(def total (geo.area (geo.Circle 1.0)))").unwrap();
+    let u = c
+        .update(
+            "geo.area",
+            "(def area (fn (s) (match s ((Circle r) (*. r r)) ((Rect w h) (*. w h)))))",
+        )
+        .unwrap();
+    assert!(u.todo.is_empty(), "{:?}", u.todo);
+    let moved: Vec<&str> = u.moved.iter().map(|m| m.name.as_str()).collect();
+    assert!(moved.contains(&"total"), "{moved:?}");
+}
+
+#[test]
+fn renaming_a_namespaced_term_rewrites_root_dependents() {
+    let mut c = cb();
+    c.define("(namespace geo)\n(def double (fn (x) (* 2 x)))")
+        .unwrap();
+    c.define("(def quad (fn (x) (geo.double (geo.double x))))")
+        .unwrap();
+    c.rename(Kind::Term, "geo.double", "geo.twice").unwrap();
+    let src = c.view("quad").unwrap().source;
+    assert!(src.contains("geo.twice"), "{src}");
+    assert!(!src.contains("double"), "{src}");
+    assert_eq!(dependency_names(&c, "quad"), vec!["geo.twice"]);
+}
+
+#[test]
+fn binder_errors_are_rooted_at_the_full_name() {
+    let mut c = cb();
+    let ds = c
+        .define_batches(&["(namespace x)(data T (z.A))", "(namespace y)(data T (z.A))"])
+        .unwrap_err();
+    let got: Vec<(&str, Option<&str>)> = ds
+        .iter()
+        .map(|d| (d.code.as_str(), d.path.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("resolve.ctor_namespace", Some("x.T")),
+            ("resolve.ctor_namespace", Some("y.T"))
+        ]
+    );
+}

@@ -1074,6 +1074,10 @@ impl Codebase {
     /// on it. A dependent whose re-check fails goes to todo; one whose type is unchanged is
     /// re-bound silently; one whose type changes goes to todo too.
     ///
+    /// The form may name its target in full (with no `namespace` directive) or relative to the
+    /// target's namespace (`(def area …)` for `geo.area`). Either way, the names it mentions are
+    /// resolved in the target's namespace, plus any `use`s the source has.
+    ///
     /// If the new form would close a cycle, the current names on that cycle are re-checked with
     /// it as one mutually recursive group ("absorbed"); if any of them fails, the update fails.
     ///

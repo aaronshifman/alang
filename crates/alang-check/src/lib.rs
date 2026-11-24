@@ -4,6 +4,7 @@
 
 pub mod generate;
 mod harness;
+pub mod mutate;
 pub mod rng;
 mod run;
 pub mod shrink;

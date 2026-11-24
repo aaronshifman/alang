@@ -248,10 +248,16 @@ static Fault *with_suppressed(Fault *f, int64_t n) {
     f->len += (size_t)k;
     return f;
 }
-/* The same fault: one re-raised through `await` is not another one (interpreter: end_task). */
+/* The same fault: one re-raised through `await` is not another one (interpreter: end_task).
+ * Equality is by value, so identical faults from separate tasks are not counted either, in both
+ * backends. Sites compare by definition name, the interpreter's granularity. */
+static int same_site(int32_t a, int32_t b) {
+    if (a == INT32_MIN || b == INT32_MIN) return a == b;
+    return !strcmp(def_of(a), def_of(b));
+}
 static int fault_eq(const Fault *a, const Fault *b) {
     return !strcmp(a->code, b->code) && a->len == b->len && !memcmp(a->msg, b->msg, a->len) && a->fid == b->fid &&
-           a->site == b->site;
+           same_site(a->site, b->site);
 }
 
 __attribute__((noreturn)) void rt_unreachable(int32_t fid) {
@@ -1566,7 +1572,7 @@ static void run_spawned(Task *t) {
 static void task_finish(Task *t) {
     ScopeO *g = AS(ScopeO, t->scope);
     lock(&g->lock);
-    if (g->first < 0) g->first = t->gidx;
+    if (g->first < 0) g->first = t->gidx; /* only a timeout or race reads it */
     if (t->unw == UNW_FAULT) {
         if (!g->fault) g->fault = fault_copy(t->fault);
         else if (!fault_eq(g->fault, t->fault)) g->suppressed++;

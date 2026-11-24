@@ -71,8 +71,8 @@ fn runtime_frames_release_what_they_hold() {
     // An unwound initializer leaves its global uncomputed and wakes its waiters, which retry. The
     // child retrying it is cancelled as the scope drains: main's fault is the one reported.
     let m = faults_alike(
-        "(def g (let ((u (sleep 50))) (+ 1 (panic \"init\"))))\n\
-         (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 10))) g))))) g))))) unit)))",
+        "(def g (let ((u (sleep 500))) (+ 1 (panic \"init\"))))\n\
+         (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 200))) g))))) g))))) unit)))",
         "eval.panic",
     );
     assert_eq!(m, "error[eval.panic]: init (in `g`)\n");
@@ -254,8 +254,8 @@ fn shape(msg: &str) -> (Option<String>, Option<usize>) {
     (site, more)
 }
 
-/// Native and interpreter agree on the fault code, its task suffix and its suppressed count, and
-/// native stdout is the interpreter's output before the fault. Interpreter under 20 seeds.
+/// Native and interpreter agree on the fault code, its task suffix and its suppressed count
+/// (interpreter under 20 seeds), and native stdout never has "late" or "after" in it.
 fn fault_parity(src: &str, code: &str) {
     let c = codebase(src);
     let mut want = None;
@@ -328,4 +328,18 @@ fn child_faults_fail_their_scope() {
            (b (spawn s (fn () (await a))))) unit))))) unit)))",
         "eval.panic",
     );
+    // An awaiter in a nested group isn't cancelled by the first fault: it re-raises that fault,
+    // which reaches the outer scope again through `b` and is not counted (fault_eq).
+    for body in [
+        "(await (spawn t (fn () (await a))))",
+        "(let ((g (spawn t (fn () (await a))))) (sleep 1000))",
+    ] {
+        fault_parity(
+            &format!(
+                "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (sleep 20))) (panic \"a\"))))) \
+                   (b (spawn s (fn () (scope (fn (t) {body})))))) unit))))) unit)))"
+            ),
+            "eval.panic",
+        );
+    }
 }

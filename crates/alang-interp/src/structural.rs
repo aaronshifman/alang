@@ -247,6 +247,10 @@ pub fn show(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<St
                     open(&mut stack, &[*x], ")");
                 }
                 Some(Obj::Closure { .. }) => out.push_str("<function>"),
+                Some(Obj::Task { .. }) => out.push_str("<task>"),
+                Some(Obj::Scope(_)) => out.push_str("<scope>"),
+                Some(Obj::Chan(_)) => out.push_str("<chan>"),
+                Some(Obj::Mutex(_)) => out.push_str("<mutex>"),
                 Some(Obj::Code(t)) => {
                     out.push_str("(quote ");
                     out.push_str(&code::source(t, prog, budget)?);
@@ -338,6 +342,31 @@ mod tests {
         assert_eq!(show(&h, &prog(), c, &mut budget()).unwrap(), "<function>");
         let inf = h.alloc(Obj::Float(f64::INFINITY));
         assert_eq!(show(&h, &prog(), inf, &mut budget()).unwrap(), "inf");
+    }
+
+    #[test]
+    fn show_prints_concurrency_objects_opaquely() {
+        let mut h = Heap::new();
+        let t = h.alloc(Obj::Task {
+            id: 1,
+            result: None,
+        });
+        let sc = h.alloc(Obj::Scope(0));
+        let c = h.alloc(Obj::Chan(Box::new(crate::Chan {
+            cap: 0,
+            buf: Default::default(),
+            closed: false,
+            receivers: vec![],
+        })));
+        let m = h.alloc(Obj::Mutex(Word::int(0)));
+        for (w, text) in [
+            (t, "<task>"),
+            (sc, "<scope>"),
+            (c, "<chan>"),
+            (m, "<mutex>"),
+        ] {
+            assert_eq!(show(&h, &prog(), w, &mut budget()).unwrap(), text);
+        }
     }
 
     #[test]

@@ -1,10 +1,22 @@
 //! The explicit heap: reference-counted objects (the ownership contract is in `alang_lower::ir`).
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::budget::Fault;
 use crate::code::Code;
 use crate::value::{Decoded, Word};
+
+/// A channel (spec §3.4). It owns a reference to each buffered value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chan {
+    pub cap: usize,
+    pub buf: VecDeque<Word>,
+    pub closed: bool,
+    /// Tasks parked in `recv` on this channel. A send may hand a value to one of them even when
+    /// the buffer is full (C2 plan, R7).
+    pub receivers: Vec<u32>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Obj {
@@ -22,12 +34,31 @@ pub enum Obj {
     },
     /// Quoted code: a leaf for reference counting (`Rc` shares its subterms).
     Code(Rc<Code>),
+    /// A task handle. `result` holds the task's value once it returned normally.
+    Task {
+        id: u32,
+        result: Option<Word>,
+    },
+    /// A scope: the machine's group id.
+    Scope(u32),
+    Chan(Box<Chan>),
+    /// A mutex and its contents.
+    Mutex(Word),
+}
+
+#[derive(Debug)]
+struct Slot {
+    count: u32,
+    /// Whether a Ref or Array is reachable from the object, fixed when it is allocated: its
+    /// children never change except inside a Ref or Array, which have the bit anyway (§4.3).
+    mutable: bool,
+    obj: Obj,
 }
 
 #[derive(Debug, Default)]
 pub struct Heap {
     /// `None` is a freed slot.
-    objs: Vec<Option<(u32, Obj)>>,
+    objs: Vec<Option<Slot>>,
     free: Vec<usize>,
     live: usize,
     /// The approximate size of the live objects, in words (see [`Obj::words`]).
@@ -45,17 +76,23 @@ impl Obj {
                 ws.len()
             }
             Obj::Str(s) => s.len().div_ceil(8),
-            Obj::Float(_) | Obj::Ref(_) => 1,
+            Obj::Float(_) | Obj::Ref(_) | Obj::Task { .. } | Obj::Mutex(_) => 1,
             Obj::Code(_) => 3,
+            Obj::Scope(_) => 0,
+            Obj::Chan(_) => 3,
         }
     }
 
-    /// The words this object holds references to.
-    fn children(&self) -> &[Word] {
+    /// Pushes the words this object holds references to.
+    fn children(&self, out: &mut Vec<Word>) {
         match self {
-            Obj::Ctor { fields: ws, .. } | Obj::Array(ws) | Obj::Closure { captured: ws, .. } => ws,
-            Obj::Ref(w) => std::slice::from_ref(w),
-            Obj::Str(_) | Obj::Float(_) | Obj::Code(_) => &[],
+            Obj::Ctor { fields: ws, .. } | Obj::Array(ws) | Obj::Closure { captured: ws, .. } => {
+                out.extend_from_slice(ws)
+            }
+            Obj::Ref(w) | Obj::Mutex(w) => out.push(*w),
+            Obj::Task { result, .. } => out.extend(result.iter().copied()),
+            Obj::Chan(c) => out.extend(c.buf.iter().copied()),
+            Obj::Str(_) | Obj::Float(_) | Obj::Code(_) | Obj::Scope(_) => {}
         }
     }
 }
@@ -78,13 +115,25 @@ impl Heap {
     pub fn alloc(&mut self, obj: Obj) -> Word {
         self.live += 1;
         self.words += obj.words();
+        let mutable = match &obj {
+            Obj::Ref(_) | Obj::Array(_) => true,
+            Obj::Ctor { fields: ws, .. } | Obj::Closure { captured: ws, .. } => {
+                ws.iter().any(|w| self.mutable_reachable(*w))
+            }
+            _ => false,
+        };
+        let slot = Slot {
+            count: 1,
+            mutable,
+            obj,
+        };
         match self.free.pop() {
             Some(i) => {
-                self.objs[i] = Some((1, obj));
+                self.objs[i] = Some(slot);
                 Word::ptr(i)
             }
             None => {
-                self.objs.push(Some((1, obj)));
+                self.objs.push(Some(slot));
                 Word::ptr(self.objs.len() - 1)
             }
         }
@@ -92,19 +141,19 @@ impl Heap {
 
     pub fn get(&self, w: Word) -> Option<&Obj> {
         match w.decode() {
-            Decoded::Ptr(i) => self.objs.get(i)?.as_ref().map(|o| &o.1),
+            Decoded::Ptr(i) => self.objs.get(i)?.as_ref().map(|s| &s.obj),
             _ => None,
         }
     }
 
     pub fn get_mut(&mut self, w: Word) -> Option<&mut Obj> {
         match w.decode() {
-            Decoded::Ptr(i) => self.objs.get_mut(i)?.as_mut().map(|o| &mut o.1),
+            Decoded::Ptr(i) => self.objs.get_mut(i)?.as_mut().map(|s| &mut s.obj),
             _ => None,
         }
     }
 
-    fn slot(&mut self, w: Word) -> Result<Option<&mut (u32, Obj)>, Fault> {
+    fn slot(&mut self, w: Word) -> Result<Option<&mut Slot>, Fault> {
         match w.decode() {
             Decoded::Ptr(i) => match self.objs.get_mut(i) {
                 Some(Some(o)) => Ok(Some(o)),
@@ -124,7 +173,7 @@ impl Heap {
     /// Adds `n` references at once, saturating like `inc`.
     pub fn inc_by(&mut self, w: Word, n: u32) -> Result<(), Fault> {
         if let Some(o) = self.slot(w)? {
-            o.0 = o.0.saturating_add(n);
+            o.count = o.count.saturating_add(n);
         }
         Ok(())
     }
@@ -132,7 +181,7 @@ impl Heap {
     /// Test-only: sets an object's reference count.
     #[cfg(test)]
     fn set_count(&mut self, w: Word, n: u32) {
-        self.slot(w).unwrap().unwrap().0 = n;
+        self.slot(w).unwrap().unwrap().count = n;
     }
 
     /// Drops a reference. Objects whose count reaches zero are freed, and so are their
@@ -141,24 +190,37 @@ impl Heap {
         let mut work = vec![w];
         while let Some(w) = work.pop() {
             let Some(o) = self.slot(w)? else { continue };
-            if o.0 == u32::MAX {
+            if o.count == u32::MAX {
                 continue; // immortal
             }
-            o.0 -= 1;
-            if o.0 == 0 {
+            o.count -= 1;
+            if o.count == 0 {
                 let Decoded::Ptr(i) = w.decode() else {
                     unreachable!("slot() returned an object")
                 };
-                let (_, obj) = self.objs[i].take().expect("the slot was live");
+                let obj = self.objs[i].take().expect("the slot was live").obj;
                 if !self.no_reuse {
                     self.free.push(i);
                 }
                 self.live -= 1;
                 self.words = self.words.saturating_sub(obj.words());
-                work.extend_from_slice(obj.children());
+                obj.children(&mut work);
             }
         }
         Ok(())
+    }
+
+    /// Whether a Ref or Array is reachable from `w` (false for immediates): the O(1) check a
+    /// value must pass to cross a task boundary.
+    pub fn mutable_reachable(&self, w: Word) -> bool {
+        match w.decode() {
+            Decoded::Ptr(i) => self
+                .objs
+                .get(i)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.mutable),
+            _ => false,
+        }
     }
 
     /// Records that a live object grew by `n` words in place (an `array-push!`).
@@ -301,6 +363,55 @@ mod tests {
         h.dec(a).unwrap();
         assert!(h.get(s).is_some());
         h.dec(r).unwrap();
+        assert_eq!(h.live(), 0);
+    }
+
+    #[test]
+    fn the_mutable_bit_is_fixed_at_allocation() {
+        let mut h = Heap::new();
+        let s = h.alloc(Obj::Str("x".into()));
+        let r = h.alloc(Obj::Ref(Word::int(1)));
+        let a = h.alloc(Obj::Array(vec![]));
+        let pure = h.alloc(Obj::Ctor {
+            tag: 0,
+            fields: vec![s, Word::int(2)],
+        });
+        let holds_ref = h.alloc(Obj::Closure {
+            fun: 0,
+            captured: vec![r],
+        });
+        let deep = h.alloc(Obj::Ctor {
+            tag: 1,
+            fields: vec![holds_ref],
+        });
+        assert!(!h.mutable_reachable(Word::int(3)));
+        assert!(!h.mutable_reachable(s));
+        assert!(h.mutable_reachable(r));
+        assert!(h.mutable_reachable(a));
+        assert!(!h.mutable_reachable(pure));
+        assert!(h.mutable_reachable(deep));
+        let m = h.alloc(Obj::Mutex(Word::int(0)));
+        assert!(!h.mutable_reachable(m), "a mutex is meant to be shared");
+    }
+
+    #[test]
+    fn channel_buffers_and_task_results_are_children() {
+        let mut h = Heap::new();
+        let s = h.alloc(Obj::Str("in flight".into()));
+        let c = h.alloc(Obj::Chan(Box::new(Chan {
+            cap: 1,
+            buf: [s].into(),
+            closed: false,
+            receivers: vec![],
+        })));
+        let v = h.alloc(Obj::Str("done".into()));
+        let t = h.alloc(Obj::Task {
+            id: 1,
+            result: Some(v),
+        });
+        let m = h.alloc(Obj::Mutex(t));
+        h.dec(c).unwrap();
+        h.dec(m).unwrap();
         assert_eq!(h.live(), 0);
     }
 }

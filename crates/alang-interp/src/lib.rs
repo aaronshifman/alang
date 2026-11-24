@@ -15,6 +15,6 @@ pub use budget::{Budget, Config, Fault};
 pub use code::{Code, CodeTerm, source, to_expr};
 pub use eval::{EvalOutcome, Evaluated, eval, eval_with};
 pub use expand::{Expansions, Phase, prepare, prepare_with_data};
-pub use heap::{Heap, Obj};
+pub use heap::{Chan, Heap, Obj};
 pub use machine::{CapturedIo, Io, Outcome, ProcessIo, run, run_applied};
 pub use value::{Decoded, Word};

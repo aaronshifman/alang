@@ -245,3 +245,76 @@ fn channel_faults() {
         "task.not_sendable",
     );
 }
+
+#[test]
+fn mutexes() {
+    if !have_clang() {
+        return;
+    }
+    let out = agrees(
+        "(def spawn-n (fn (s n f) (if (<= n 0) unit (let ((t (spawn s f))) (spawn-n s (- n 1) f)))))\n\
+         (def bump (fn (m k) (if (<= k 0) unit (let ((u (with-mutex m (fn (n) (Pair (+ n 1) unit))))) (bump m (- k 1))))))\n\
+         (def main (fn () (let ((m (mutex 0)) (u (scope (fn (s) (spawn-n s 8 (fn () (bump m 2000)))))) \
+           (n (with-mutex m (fn (n) (Pair n n))))) (println (show n)))))",
+    );
+    assert_eq!(out, "16000\n");
+}
+
+#[test]
+fn mutex_faults() {
+    if !have_clang() {
+        return;
+    }
+    for body in [
+        "(Pair n (println \"x\"))",
+        "(Pair n (yield))",
+        "(Pair (with-mutex m (fn (k) (Pair k k))) unit)",
+        "(Pair n (scope (fn (s) unit)))",
+    ] {
+        faults_alike(
+            &format!(
+                "(def main (fn () (let ((m (mutex 0)) (x (with-mutex m (fn (n) {body})))) unit)))"
+            ),
+            "mutex.yield_while_locked",
+        );
+    }
+    faults_alike(
+        "(def main (fn () (let ((r (ref 1)) (m (mutex (fn (u) (ref-get r))))) unit)))",
+        "task.not_sendable",
+    );
+    faults_alike(
+        "(def main (fn () (let ((m (mutex (fn (u) 0))) (x (with-mutex m (fn (g) (let ((r (ref 5))) (Pair (fn (u) (ref-get r)) unit)))))) unit)))",
+        "task.not_sendable",
+    );
+}
+
+/// Every primitive that is a yield point checks the lock rule first (A9).
+#[test]
+fn every_yield_point_checks_the_lock_rule() {
+    let rt = alang_llvm::RUNTIME_C;
+    for (name, prim, _) in alang_lower::PRIMS {
+        if !prim.yields() || prim.needs_cancellation() {
+            continue;
+        }
+        let sym = format!("{prim:?}")
+            .chars()
+            .enumerate()
+            .flat_map(|(i, c)| {
+                let lower = c.to_ascii_lowercase();
+                if c.is_ascii_uppercase() && i > 0 {
+                    vec!['_', lower]
+                } else {
+                    vec![lower]
+                }
+            })
+            .collect::<String>();
+        let start = rt
+            .find(&format!("W rt_p_{sym}("))
+            .unwrap_or_else(|| panic!("no rt_p_{sym} for `{name}`"));
+        let body = &rt[start..start + rt[start..].find("\n}").unwrap()];
+        assert!(
+            body.contains("yield_point(fid)"),
+            "`{name}` (rt_p_{sym}) must call yield_point first"
+        );
+    }
+}

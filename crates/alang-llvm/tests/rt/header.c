@@ -40,7 +40,8 @@ int main(void) {
     const char *names[] = {"<task>", "<scope>", "<chan>", "<mutex>"};
     uint16_t tags[] = {T_TASK, T_SCOPE, T_CHAN, T_MUTEX};
     for (int i = 0; i < 4; i++) {
-        W o = new_shared(0, tags[i], tags[i] == T_CHAN ? sizeof(ChanO) : sizeof(TaskO));
+        W o = new_shared(0, tags[i], tags[i] == T_CHAN ? sizeof(ChanO) : tags[i] == T_MUTEX ? sizeof(MutexO) : sizeof(TaskO));
+        if (tags[i] == T_MUTEX) AS(MutexO, o)->v = UNIT; /* a mutex always holds a value */
         W shown = rt_p_show(0, o);
         CHECK(AS(Str, shown)->len == (int64_t)strlen(names[i]) && !memcmp(AS(Str, shown)->b, names[i], strlen(names[i])));
         rt_dec(shown);

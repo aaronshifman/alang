@@ -72,6 +72,7 @@ typedef struct {
     Hdr h; Lock lock; int64_t cap; W *buf; int64_t head, len, bcap; int closed; int64_t receivers;
     WaitQ senders, recvs;
 } ChanO;
+typedef struct { Hdr h; Lock lock; int held; WaitQ waiters; W v; } MutexO;
 #define HDR(w) ((Hdr *)(intptr_t)(w))
 #define AS(T, w) ((T *)(intptr_t)(w))
 #define MAX_ALLOC 100000000LL
@@ -300,6 +301,7 @@ void rt_dec(W w) {
             free(c->buf);
             break;
         }
+        case T_MUTEX: dpush(t, ((MutexO *)h)->v); break;
         default:
             for (int i = 0; i < h->arity; i++) dpush(t, ((Ctor *)h)->f[i]);
         }
@@ -985,8 +987,14 @@ static int32_t task_site(void) {
 }
 
 /* ---- tasks and scopes ------------------------------------------------------------------- */
-/* Called first by every yielding primitive (A9); Task 9 adds the lock rule. */
-static void yield_point(int32_t fid) { (void)fid; }
+/* Called first by every yielding primitive (A9): the with-mutex lock rule (spec 4.4). */
+static void yield_point(int32_t fid) {
+    Task *t = cur_task();
+    if (t && t->lock_depth > 0)
+        rt_fault(fid, "mutex.yield_while_locked",
+                 "a with-mutex callback reached a yield point (IO, sleep, yield, await, send, recv, "
+                 "scope, timeout, race or with-mutex)");
+}
 
 static W new_shared(int32_t fid, uint16_t tag, size_t bytes) {
     Hdr *h = obj_new(fid, tag, 0, bytes);
@@ -1213,9 +1221,54 @@ W rt_p_close(int32_t fid, W c) {
     return UNIT;
 }
 
-/* Mutexes arrive in Task 9. */
-W rt_p_mutex(int32_t fid, W v) { (void)v; INTERNAL(fid, "mutexes are not implemented natively yet"); }
-W rt_p_with_mutex(int32_t fid, W m, W f) { (void)m; (void)f; INTERNAL(fid, "mutexes are not implemented natively yet"); }
+/* ---- mutexes ------------------------------------------------------------------------- */
+static MutexO *want_mutex(int32_t fid, W m) {
+    if (!IS_PTR(m) || HDR(m)->tag != T_MUTEX) INTERNAL(fid, "expected a Mutex");
+    return AS(MutexO, m);
+}
+
+/* `(mutex v)`. */
+W rt_p_mutex(int32_t fid, W v) {
+    not_sendable(fid, v, "the value stored in a mutex");
+    mark_shared(v);
+    rt_inc(v);
+    W m = new_shared(fid, T_MUTEX, sizeof(MutexO));
+    AS(MutexO, m)->v = v;
+    return m;
+}
+
+/* `(with-mutex m f)`: `f` gets a shared reference to the contents and returns `(Pair new out)`;
+ * the contents are replaced only on a normal return (R6). Takes ownership of neither. */
+W rt_p_with_mutex(int32_t fid, W m, W f) {
+    yield_point(fid);
+    MutexO *o = want_mutex(fid, m);
+    lock(&o->lock);
+    while (o->held) {
+        wq_push(&o->waiters, cur_task());
+        park(&o->lock, "with-mutex", fid);
+        lock(&o->lock);
+    }
+    o->held = 1;
+    W v = o->v;
+    rt_inc(v);
+    unlock(&o->lock);
+    cur_task()->lock_depth++;
+    rt_inc(f);
+    W p = alang_apply(f, v);
+    cur_task()->lock_depth--;
+    W a = rt_field(fid, p, 0), b = rt_field(fid, p, 1);
+    rt_dec(p);
+    not_sendable(fid, a, "the value stored in a mutex");
+    mark_shared(a);
+    lock(&o->lock);
+    W old = o->v;
+    o->v = a;
+    o->held = 0;
+    wake_all(&o->waiters);
+    unlock(&o->lock);
+    rt_dec(old);
+    return b;
+}
 enum { CAF_UNINIT = 0, CAF_DONE = 1, CAF_DONE_MAIN = 2 };
 typedef struct { Task *owner; uint64_t first; Lock lock; WaitQ waiters; } CafInit;
 /* The slow path of a global's accessor: computes it, or (Task 13) waits for the task computing it.

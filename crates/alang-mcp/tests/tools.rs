@@ -496,3 +496,49 @@ fn large_inputs_are_truncated_in_the_log() {
     f.ok("eval", json!({"expr": "1"}));
     assert_eq!(f.log_lines().last().unwrap()["input"], json!({"expr": "1"}));
 }
+
+#[test]
+fn specs_are_checked_on_define_and_update() {
+    let f = fx();
+    f.ok("define", json!({"source": "(data (List a) (Nil) (Cons a (List a)))
+(def append (fn (xs ys) (match xs ((Nil) ys) ((Cons x r) (Cons x (append r ys))))))
+(def rev-ref (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev-ref r) (Cons x (Nil)))))))"}));
+    let v = f.ok("define", json!({"source": "(spec rev : (forall (a) (-> (List a) (List a))) (prop matches (fn (xs) (eq (rev xs) (rev-ref xs)))))"}));
+    assert_eq!(v["items"][0]["kind"], "spec");
+    assert_eq!(v["checks"][0]["status"], "unimplemented");
+    let v = f.ok("define", json!({"source": "(def rev (fn (xs) xs))"}));
+    assert_eq!(v["checks"][0]["property"], "rev/matches");
+    assert_eq!(v["checks"][0]["status"], "failed");
+    assert!(
+        v["checks"][0]["counterexample"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("(Cons")
+    );
+    let todo = f.ok("todo", json!({}));
+    assert!(todo["items"].as_array().unwrap().iter().any(|t| t["name"] == "rev"
+        && t["reason"].as_str().unwrap().starts_with("spec.failed")));
+    let v = f.ok(
+        "update",
+        json!({"name": "rev", "source": "(def rev (fn (xs) (rev-ref xs)))"}),
+    );
+    assert_eq!(v["checks"][0]["status"], "passed");
+    assert_eq!(f.ok("todo", json!({}))["items"], json!([]));
+    let v = f.ok("check", json!({}));
+    assert_eq!(v["summary"]["passed"], 1);
+    assert_eq!(v["summary"]["failed"], json!([]));
+    let v = f.ok("check", json!({"name": "rev", "trials": 10, "seed": "7"}));
+    assert_eq!(v["checks"][0]["seed"], 7);
+    assert!(
+        f.err("check", json!({"seed": "x"}))
+            .contains("mcp.bad_params")
+    );
+    let v = f.ok("view", json!({"name": "rev"}));
+    assert!(
+        v["spec"]["source"]
+            .as_str()
+            .unwrap()
+            .starts_with("(spec rev")
+    );
+    assert_eq!(v["spec"]["checks"][0]["status"], "passed");
+}

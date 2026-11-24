@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use alang_check::{CheckConfig, CheckResult, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, eval_with};
 use alang_store::{Item, Kind, LogEntry, MemberRef, Moved, TodoItem};
 use alang_syntax::{Diagnostic, parse_expr};
@@ -184,11 +185,50 @@ fn log_json(e: &LogEntry) -> Value {
     })
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct CheckParams {
+    /// A definition with a spec, one property (`name/prop`), or a law. Omit it to check
+    /// everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Generated inputs to try per property (default 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trials: Option<u32>,
+    /// An integer seed, or "random". By default the seed comes from the code's hashes, so the
+    /// same code always gets the same verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+}
+
+fn checks_json(rs: &[CheckResult]) -> Value {
+    json!(
+        rs.iter()
+            .map(|r| json!({
+                "property": r.property,
+                "status": r.status.as_str(),
+                "counterexample": r.counterexample,
+                "fault": r.fault,
+                "seed": r.seed,
+                "trials": r.trials,
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// Runs the properties a mutation left without a cached result.
+fn stale_checks(st: &mut State) -> Result<Value, Vec<Diagnostic>> {
+    let rs = alang_check::check(&mut st.cb, &Scope::Stale, &CheckConfig::default()).map_err(one)?;
+    Ok(checks_json(&rs))
+}
+
 pub fn define(st: &mut State, p: DefineParams) -> Reply {
     bounded("source", &p.source)?;
     let d = st.cb.define(&p.source)?;
     st.cache.clear();
-    Ok(items_json(&d.items))
+    let mut out = items_json(&d.items);
+    out["checks"] = stale_checks(st)?;
+    Ok(out)
 }
 
 pub fn update(st: &mut State, p: UpdateParams) -> Reply {
@@ -198,6 +238,47 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
     Ok(json!({
         "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
         "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
+        "checks": stale_checks(st)?,
+    }))
+}
+
+pub fn check(st: &mut State, p: CheckParams) -> Reply {
+    let mut cfg = CheckConfig {
+        time: Duration::from_secs(30),
+        ..CheckConfig::default()
+    };
+    if let Some(n) = p.trials {
+        cfg.trials = n.clamp(1, 100_000);
+    }
+    cfg.seed = match p.seed.as_deref() {
+        None => Seed::Derived,
+        Some("random") => Seed::Random,
+        Some(s) => Seed::Fixed(s.parse().map_err(|_| {
+            one(Diagnostic::new(
+                "mcp.bad_params",
+                format!("`seed` must be an integer or \"random\", not `{s}`"),
+            ))
+        })?),
+    };
+    let scope = match p.name {
+        Some(n) => Scope::Named(n),
+        None => Scope::All,
+    };
+    let rs = alang_check::check(&mut st.cb, &scope, &cfg).map_err(one)?;
+    let named = |keep: &dyn Fn(Status) -> bool| {
+        rs.iter()
+            .filter(|r| keep(r.status))
+            .map(|r| r.property.clone())
+            .collect::<Vec<_>>()
+    };
+    Ok(json!({
+        "checks": checks_json(&rs),
+        "summary": {
+            "passed": rs.iter().filter(|r| r.status == Status::Passed).count(),
+            "failed": named(&|s| matches!(s, Status::Failed | Status::BudgetExceeded | Status::TypeMismatch)),
+            "unchecked": named(&|s| s == Status::Unchecked),
+            "unimplemented": named(&|s| s == Status::Unimplemented),
+        },
     }))
 }
 
@@ -229,7 +310,14 @@ pub fn type_of(st: &mut State, p: TypeofParams) -> Reply {
 
 pub fn view(st: &mut State, p: NameParams) -> Reply {
     let v = st.cb.view(&p.name).map_err(one)?;
-    Ok(json!({ "item": item_json(&v.item), "source": v.source }))
+    let mut out = json!({ "item": item_json(&v.item), "source": v.source });
+    if v.item.kind == Kind::Term
+        && let Some(spec) = st.cb.spec_source(&v.item.name).map_err(one)?
+    {
+        let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
+        out["spec"] = json!({ "source": spec, "checks": checks_json(&checks) });
+    }
+    Ok(out)
 }
 
 pub fn dependents(st: &mut State, p: NameParams) -> Reply {
@@ -363,6 +451,7 @@ pub const TOOLS: &[&str] = &[
     "history",
     "rename",
     "todo",
+    "check",
     "build",
 ];
 
@@ -425,6 +514,7 @@ fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
         "history" => run(st, tool, &input, history),
         "rename" => run(st, tool, &input, rename),
         "todo" => run(st, tool, &input, todo),
+        "check" => run(st, tool, &input, check),
         "build" => run(st, tool, &input, build),
         #[cfg(test)]
         "__panic" => run(st, tool, &input, panics),

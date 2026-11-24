@@ -73,6 +73,7 @@ dependencies = [
 name = "alang-mcp"
 version = "0.1.0"
 dependencies = [
+ "alang-check",
  "alang-interp",
  "alang-llvm",
  "alang-store",

@@ -1481,10 +1481,16 @@ impl Codebase {
         // As a batch of `rename`s: a locked law is never renamed, so it keeps the whole
         // namespace put (checked before anything is written). A moved definition's locked spec
         // rows move with it, and a drifted lock whose row is gone stays where it is.
+        let mut locked = Vec::new();
         for (kind, from, _, _) in &moves {
-            if *kind == Kind::Law {
-                refuse_locked_rename(&tx, *kind, from).map_err(one)?;
+            if *kind == Kind::Law
+                && let Err(d) = refuse_locked_rename(&tx, *kind, from)
+            {
+                locked.push(d);
             }
+        }
+        if !locked.is_empty() {
+            return Err(locked);
         }
         // A moved name keeps its last segment, which `define` already kept off built-in names,
         // but check rather than trust that.
@@ -2060,6 +2066,27 @@ mod tests {
             c.lock_state(Kind::Spec, "shapes.f/p").unwrap(),
             Some(LockState::Locked)
         );
+    }
+
+    /// A law moving onto a name that only a stale lock (its row gone) still holds doesn't
+    /// inherit that lock, as a renamed spec row doesn't.
+    #[test]
+    fn rename_namespace_clears_a_stale_law_lock_at_the_destination() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace shapes)\n(law k (fn (x) (eq x x)))")
+            .unwrap();
+        c.lock("shapes.k").unwrap();
+        set_name(&c.conn, Kind::Law, "shapes.k", None, "test").unwrap();
+        assert_eq!(
+            c.lock_state(Kind::Law, "shapes.k").unwrap(),
+            Some(LockState::Drifted)
+        );
+        c.define("(namespace geo)\n(law k (fn (x) (eq (+ x 0) x)))")
+            .unwrap();
+        c.rename_namespace("geo", "shapes").unwrap();
+        assert!(get_name(&c.conn, Kind::Law, "shapes.k").unwrap().is_some());
+        assert_eq!(c.lock_state(Kind::Law, "shapes.k").unwrap(), None);
+        assert!(all_locks(&c.conn).unwrap().is_empty());
     }
 
     /// `sources` lists every current name with its source as `view` shows it, data types first,

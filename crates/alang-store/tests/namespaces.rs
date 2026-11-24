@@ -1058,3 +1058,18 @@ fn a_locked_law_keeps_a_locked_spec_from_moving_too() {
     assert_eq!(snapshot(&c), before);
     assert_eq!(c.locks().unwrap(), locks_before);
 }
+
+#[test]
+fn rename_namespace_reports_every_locked_law() {
+    let mut c = cb();
+    c.define(TWICE).unwrap();
+    c.define("(namespace geo)\n(law twice-zero (fn (x) (eq (twice 0) 0)))")
+        .unwrap();
+    c.lock("geo.twice-pos").unwrap();
+    c.lock("geo.twice-zero").unwrap();
+    let ds = c.rename_namespace("geo", "num").unwrap_err();
+    assert_eq!(ds.len(), 2, "{ds:?}");
+    assert!(ds.iter().all(|d| d.code == "spec.locked"), "{ds:?}");
+    assert!(ds[0].message.contains("geo.twice-pos"), "{ds:?}");
+    assert!(ds[1].message.contains("geo.twice-zero"), "{ds:?}");
+}

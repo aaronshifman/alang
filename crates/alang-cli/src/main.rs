@@ -181,11 +181,8 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
         st.cache.clear();
         let mut lines: Vec<String> = d.items.iter().map(item_line).collect();
         // The definitions are committed; a failing check must not turn that into an error.
-        match alang_check::check(
-            &mut st.cb,
-            &alang_check::Scope::Stale,
-            &alang_check::CheckConfig::default(),
-        ) {
+        let scope = alang_check::Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
+        match alang_check::check(&mut st.cb, &scope, &alang_check::CheckConfig::default()) {
             Ok(rs) => lines.extend(rs.iter().map(check_line)),
             Err(e) => lines.push(format!("checks: unchecked ({}: {})", e.code, e.message)),
         }

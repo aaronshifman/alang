@@ -553,3 +553,28 @@ fn specs_are_checked_on_define_and_update() {
     let v = f.ok("define", json!({"source": "(def unrelated (fn (x) x))"}));
     assert_eq!(v["checks"], json!([]));
 }
+
+#[test]
+fn reverting_to_a_known_bad_version_reports_the_failure() {
+    let f = fx();
+    f.ok("define", json!({"source": "(def f (fn (n) n))\n(spec f : (-> Int Int) (prop pos (fn (n) (eq (f n) (+ n 0)))) (prop one (fn () (eq (f 1) 1))))"}));
+    let bad = "(def f (fn (n) 0))";
+    let v = f.ok("update", json!({"name": "f", "source": bad}));
+    assert_eq!(v["checks"][0]["status"], "failed");
+    let v = f.ok(
+        "update",
+        json!({"name": "f", "source": "(def f (fn (n) n))"}),
+    );
+    assert_eq!(v["checks"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(v["checks"][0]["status"], "passed");
+    // Back to the version that failed: its cached failures are reported, not omitted.
+    let v = f.ok("update", json!({"name": "f", "source": bad}));
+    let checks = v["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2, "{v}");
+    assert!(checks.iter().all(|c| c["status"] == "failed"), "{v}");
+    // A define reports what it defined, and nothing cached for other names.
+    let v = f.ok("define", json!({"source": "(law l (fn (n) (eq n n)))"}));
+    assert_eq!(v["checks"][0]["property"], "l");
+    let v = f.ok("define", json!({"source": "(def unrelated (fn (x) x))"}));
+    assert_eq!(v["checks"], json!([]));
+}

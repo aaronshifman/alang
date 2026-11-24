@@ -244,11 +244,12 @@ fn checks_or_unchecked(r: std::thread::Result<Result<Vec<CheckResult>, Diagnosti
     }])
 }
 
-/// Runs the properties a mutation left without a cached result. Never fails.
-fn stale_checks(st: &mut State) -> Value {
+/// Runs the properties a mutation left without a cached result, and reports the cached results
+/// of those `scope` touched. Never fails.
+fn mutation_checks(st: &mut State, scope: Scope) -> Value {
     let cfg = CheckConfig::default();
     checks_or_unchecked(catch_unwind(AssertUnwindSafe(|| {
-        alang_check::check(&mut st.cb, &Scope::Stale, &cfg)
+        alang_check::check(&mut st.cb, &scope, &cfg)
     })))
 }
 
@@ -257,7 +258,8 @@ pub fn define(st: &mut State, p: DefineParams) -> Reply {
     let d = st.cb.define(&p.source)?;
     st.cache.clear();
     let mut out = items_json(&d.items);
-    out["checks"] = stale_checks(st);
+    let scope = Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
+    out["checks"] = mutation_checks(st, scope);
     Ok(out)
 }
 
@@ -265,10 +267,16 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
     bounded("source", &p.source)?;
     let u = st.cb.update(&p.name, &p.source)?;
     st.cache.clear();
+    let scope = Scope::touched(
+        u.moved
+            .iter()
+            .map(|m| (m.kind, m.name.clone()))
+            .chain([(Kind::Term, p.name.clone())]),
+    );
     Ok(json!({
         "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
         "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
-        "checks": stale_checks(st),
+        "checks": mutation_checks(st, scope),
     }))
 }
 

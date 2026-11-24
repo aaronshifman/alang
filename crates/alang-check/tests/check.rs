@@ -341,3 +341,23 @@ fn generalising_a_spec_type_is_not_a_cached_pass() {
     assert_eq!(run(&mut c, Scope::All)[0].status, Status::TypeMismatch);
     assert_eq!(cached(&c, "f").unwrap()[0].status, Status::TypeMismatch);
 }
+
+#[test]
+fn reverting_to_a_known_bad_version_reports_the_failure() {
+    let mut c = cb(&format!("(def rev (fn (xs) xs))\n{REV_SPEC}"));
+    assert_eq!(run(&mut c, Scope::Stale)[0].status, Status::Failed);
+    c.update("rev", "(def rev (fn (xs) (rev-ref xs)))").unwrap();
+    assert_eq!(run(&mut c, Scope::Stale)[0].status, Status::Passed);
+    c.update("rev", "(def rev (fn (xs) xs))").unwrap();
+    // Stale omits the cached failure; Touched reports it.
+    assert!(run(&mut c, Scope::Stale).is_empty());
+    let r = run(&mut c, Scope::Touched(vec!["rev".into()]));
+    assert_eq!(
+        (r.len(), r[0].property.as_str(), r[0].status),
+        (1, "rev/matches", Status::Failed)
+    );
+    // By the property's own name too; an untouched name reports nothing cached.
+    let r = run(&mut c, Scope::Touched(vec!["rev/matches".into()]));
+    assert_eq!(r[0].status, Status::Failed);
+    assert!(run(&mut c, Scope::Touched(vec!["other".into()])).is_empty());
+}

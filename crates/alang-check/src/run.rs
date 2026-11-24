@@ -109,6 +109,9 @@ pub enum Scope {
     /// Properties without a cached result; cached ones are omitted. (`Unimplemented` and
     /// `TypeMismatch` are never cached, so they are always reported.)
     Stale,
+    /// After a mutation of these names: runs what `Stale` runs, and also reports the cached
+    /// result of each property whose owner (a spec's target, or the law) or own name is listed.
+    Touched(Vec<String>),
     /// Every property: cached results as they are, the rest run.
     All,
     /// A spec's properties (by the definition's name), one property (`target/prop`), or a law.
@@ -247,6 +250,37 @@ fn select(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
     Ok(chosen)
 }
 
+impl Scope {
+    /// `Touched` for the names a mutation bound, given with their kinds: a spec row
+    /// `target/prop` also touches `target`.
+    pub fn touched<S: Into<String>>(names: impl IntoIterator<Item = (Kind, S)>) -> Scope {
+        let mut out: Vec<String> = Vec::new();
+        for (kind, name) in names {
+            let name = name.into();
+            if kind == Kind::Spec
+                && let Some((target, _)) = name.rsplit_once('/')
+            {
+                out.push(target.to_string());
+            }
+            out.push(name);
+        }
+        out.sort();
+        out.dedup();
+        Scope::Touched(out)
+    }
+}
+
+/// Whether `scope` reports `p`'s cached result (rather than omitting it).
+fn reports_cached(scope: &Scope, p: &PropInfo) -> bool {
+    match scope {
+        Scope::Stale => false,
+        Scope::Touched(names) => names
+            .iter()
+            .any(|n| *n == p.name || p.target.as_deref() == Some(n.as_str())),
+        Scope::All | Scope::Named(_) => true,
+    }
+}
+
 const NEEDS_WORK: &str = "it needs work first; see todo";
 
 /// Whether `r` is a verdict worth caching. `Unchecked` is not one; neither is a wall-clock
@@ -291,7 +325,7 @@ pub fn check(
                 .as_ref()
                 .is_none_or(|r| r.status == "passed" && r.trials < cfg.trials);
         if !needed {
-            if *scope != Scope::Stale
+            if reports_cached(scope, p)
                 && let Some(r) = &cached
             {
                 out.push(from_record(p, r));

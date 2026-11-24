@@ -839,3 +839,31 @@ fn built_in_names_are_reserved_in_every_namespace() {
     );
     assert_eq!(code(c.define("(def print 1)")), "resolve.builtin_name");
 }
+
+#[test]
+fn short_names_get_full_name_hints() {
+    let mut c = cb();
+    c.define("(namespace geometry.shapes)\n(def area (fn (x) x))\n(data Shape (Circle Float))")
+        .unwrap();
+    let hint = |d: alang_syntax::Diagnostic| d.hint.unwrap_or_default();
+    let d = c.view("area").map(|_| ()).unwrap_err();
+    assert_eq!(d.code, "store.not_found");
+    assert_eq!(hint(d), "did you mean `geometry.shapes.area`?");
+    // The checker's own hints compare last segments too.
+    let d = c.define("(def q (aera 1))").unwrap_err().remove(0);
+    assert_eq!(d.code, "resolve.unknown_var");
+    assert_eq!(hint(d), "did you mean `geometry.shapes.area`?");
+    let d = c.define("(def q (Circel 1.0))").unwrap_err().remove(0);
+    assert_eq!(d.code, "resolve.unknown_ctor");
+    assert_eq!(hint(d), "did you mean `geometry.shapes.Circle`?");
+    let d = c
+        .define("(def q : (-> Shpe Int) (fn (x) 1))")
+        .unwrap_err()
+        .remove(0);
+    assert_eq!(d.code, "resolve.unknown_type");
+    assert_eq!(hint(d), "did you mean `geometry.shapes.Shape`?");
+    // Several names end in it: list them all.
+    c.define("(namespace text)\n(def area (fn (x) x))").unwrap();
+    let d = c.view("area").map(|_| ()).unwrap_err();
+    assert_eq!(hint(d), "did you mean `geometry.shapes.area`, `text.area`?");
+}

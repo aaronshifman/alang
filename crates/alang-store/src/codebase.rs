@@ -384,7 +384,7 @@ pub(crate) fn not_found(conn: &Connection, name: &str) -> Diagnostic {
     let d = Diagnostic::new("store.not_found", format!("nothing is named `{name}`"))
         .at_path(&AstPath::root(name));
     match suggest_name(conn, name) {
-        Some(s) => d.hint(format!("did you mean `{s}`?")),
+        Some(h) => d.hint(h),
         None => d,
     }
 }

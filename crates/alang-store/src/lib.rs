@@ -37,11 +37,24 @@ pub use prelude::prelude_hash;
 pub use props::{Implementation, PropInfo};
 pub use view::ctor_namer;
 
-/// The closest current name to `name`, for "did you mean" hints.
+/// A "did you mean" hint for `name`: the current names ending in `.name` (a short name written
+/// where a full one is needed), or else the closest current name.
 pub(crate) fn suggest_name(conn: &rusqlite::Connection, name: &str) -> Option<String> {
     let mut all: Vec<String> = Vec::new();
     for kind in [db::Kind::Data, db::Kind::Term] {
         all.extend(db::names(conn, kind).ok()?.into_iter().map(|(n, _)| n));
     }
-    alang_types::suggest(name, all.iter().map(String::as_str)).map(str::to_string)
+    all.sort();
+    all.dedup();
+    let suffix = format!(".{name}");
+    let full: Vec<String> = all
+        .iter()
+        .filter(|n| n.ends_with(&suffix))
+        .map(|n| format!("`{n}`"))
+        .collect();
+    if !full.is_empty() {
+        return Some(format!("did you mean {}?", full.join(", ")));
+    }
+    alang_types::suggest(name, all.iter().map(String::as_str))
+        .map(|s| format!("did you mean `{s}`?"))
 }

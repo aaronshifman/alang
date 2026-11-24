@@ -203,8 +203,8 @@ impl Machine<'_, '_, '_> {
         if ch.buf.len() >= ch.cap.saturating_add(ch.receivers.len()) {
             return Ok(PrimResult::Park(Wait::Retry(key, "send")));
         }
-        ch.buf.push_back(v);
         self.heap.inc(v)?;
+        self.chan_mut(c)?.buf.push_back(v);
         self.wake(key);
         Ok(PrimResult::Yield(Word::UNIT))
     }

@@ -236,3 +236,48 @@ fn deadlocks_are_reported() {
         "deadlock"
     );
 }
+
+#[test]
+fn channels_with_several_senders_and_receivers() {
+    let defs = format!(
+        "{PIPES}(def go (fn (cap) (let ((c (chan cap))) (scope (fn (s) (let ((p (spawn s (fn () (produce c 0 20)))) (q (spawn s (fn () (total c 0))))) (+ (total c 0) (await q))))))))"
+    );
+    for cap in [0, 2] {
+        assert_eq!(
+            value(&defs, &format!("(go {cap})")),
+            "190",
+            "two receivers, capacity {cap}"
+        );
+    }
+    let defs = format!(
+        "{PIPES}(def snd (fn (c i n) (if (>= i n) unit (let ((u (send c i))) (snd c (+ i 1) n)))))\n\
+         (def take (fn (c k acc) (if (<= k 0) acc (match (recv c) ((None) acc) ((Some x) (take c (- k 1) (+ acc x)))))))\n\
+         (def go2 (fn (cap) (let ((c (chan cap))) (scope (fn (s) (let ((p (spawn s (fn () (snd c 0 10)))) (q (spawn s (fn () (snd c 0 10))))) (take c 20 0)))))))"
+    );
+    for cap in [0, 1, 3] {
+        assert_eq!(
+            value(&defs, &format!("(go2 {cap})")),
+            "90",
+            "two senders, capacity {cap}"
+        );
+    }
+}
+
+#[test]
+fn rendezvous_and_close_with_parked_tasks() {
+    // A receiver already waiting when the send happens.
+    let d = "(def go (fn () (let ((c (chan 0))) (scope (fn (s) (let ((r (spawn s (fn () (recv c)))) (y (yield)) (y2 (yield)) (u (send c 7))) (await r)))))))";
+    assert_eq!(value(d, "(go)"), "(Some 7)");
+    // Closing wakes every parked receiver.
+    let d = "(def go (fn () (let ((c (chan 0))) (scope (fn (s) (let ((a (spawn s (fn () (recv c)))) (b (spawn s (fn () (recv c)))) (y (yield)) (z (yield)) (u (close c))) (Pair (await a) (await b))))))))";
+    assert_eq!(value(d, "(go)"), "(Pair (None) (None))");
+    // Two senders and no receiver.
+    let d = "(def go (fn () (let ((c (chan 0))) (scope (fn (s) (let ((a (spawn s (fn () (send c 1))))) (send c 2)))))))";
+    assert_eq!(fault(d, "(go)").code, "deadlock");
+}
+
+#[test]
+fn buffered_heap_values_are_released() {
+    let d = "(data (Box a) (Box a))\n(def go (fn () (let ((c (chan 3)) (u (send c (Box 1))) (v (send c (Box 2)))) (recv c))))";
+    assert_eq!(value(d, "(go)"), "(Some (Box 1))");
+}

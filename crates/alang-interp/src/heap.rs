@@ -14,7 +14,7 @@ pub struct Chan {
     pub buf: VecDeque<Word>,
     pub closed: bool,
     /// Tasks parked in `recv` on this channel. A send may hand a value to one of them even when
-    /// the buffer is full (C2 plan, R7).
+    /// the buffer is full (C2 plan, R7). Only the count matters, not the order.
     pub receivers: Vec<u32>,
 }
 

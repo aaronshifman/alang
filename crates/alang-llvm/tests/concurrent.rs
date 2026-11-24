@@ -534,3 +534,53 @@ fn globals_shared_between_tasks() {
     );
     assert!(m.contains("waits for a global's value"), "{m}");
 }
+
+/// Every interpreter concurrency corpus program prints its `.out` natively, under 1, 2 and 8
+/// workers and many runs, and leaks nothing. Programs that cancel are refused until C4.
+#[test]
+fn concurrent_corpus_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let dir = here().join("../alang-interp/tests/concurrent");
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "alang"))
+        .collect();
+    paths.sort();
+    let (mut ran, mut refused) = (0, 0);
+    for p in &paths {
+        let src = std::fs::read_to_string(p).unwrap();
+        let expected = std::fs::read_to_string(p.with_extension("out")).unwrap();
+        let c = codebase(&src);
+        let out = std::env::temp_dir().join(format!("alang-cc-{}", std::process::id()));
+        match alang_llvm::build(&c, "main", &out) {
+            Err(ds) if ds[0].code == "build.unsupported" => {
+                assert!(
+                    src.contains("(timeout") || src.contains("(race") || src.contains("(cancel"),
+                    "{}",
+                    p.display()
+                );
+                refused += 1;
+                continue;
+            }
+            Err(ds) => panic!("{}: {ds:#?}", p.display()),
+            Ok(_) => {}
+        }
+        for threads in [1, 2, 8] {
+            for _ in 0..if threads == 1 { 2 } else { 10 } {
+                let r = run_with_timeout(&out, threads, &here(), LIMIT);
+                assert_eq!(
+                    (r.stdout.as_str(), r.stderr.as_str(), r.code),
+                    (expected.as_str(), "", 0),
+                    "{} with ALANG_THREADS={threads}",
+                    p.display()
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&out);
+        ran += 1;
+    }
+    assert_eq!((ran, refused), (9, 1));
+}

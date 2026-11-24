@@ -1,0 +1,4 @@
+(def total (fn (c acc) (match (recv c) ((None) acc) ((Some x) (total c (+ acc x))))))
+(def spawn-k (fn (s c k n) (if (>= k n) unit (let ((t (spawn s (fn () (let ((u (sleep (* 3 k)))) (send c k)))))) (spawn-k s c (+ k 1) n)))))
+(def main (fn () (let ((c (chan 10)) (u (scope (fn (s) (spawn-k s c 0 10)))) (v (close c)))
+                   (println (show (total c 0))))))

@@ -1,0 +1,5 @@
+(def ping (fn (a b n) (if (<= n 0) (close a) (let ((u (send a n))) (match (recv b) ((None) unit) ((Some x) (ping a b (- n 1))))))))
+(def pong (fn (a b k) (match (recv a) ((None) k) ((Some x) (let ((u (send b x))) (pong a b (+ k 1)))))))
+(def main (fn () (let ((a (chan 0)) (b (chan 0))
+                       (k (scope (fn (s) (let ((p (spawn s (fn () (ping a b 2000))))) (pong a b 0))))))
+                   (println (show k)))))

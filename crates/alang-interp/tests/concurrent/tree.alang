@@ -1,0 +1,4 @@
+(def node (fn (d) (if (<= d 0) 1
+  (scope (fn (s) (let ((a (spawn s (fn () (node (- d 1))))) (b (spawn s (fn () (node (- d 1))))) (c (spawn s (fn () (node (- d 1))))))
+                   (+ (await a) (+ (await b) (await c)))))))))
+(def main (fn () (println (show (node 4)))))

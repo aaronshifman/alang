@@ -210,7 +210,7 @@ const PAIR_EXPR: &str = "(data (Pr a b) (P a b))\n\
                          (data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))) \
                          (Add : (-> (Expr Int) (Expr Int) (Expr Int))) \
                          (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a)))) \
-                         (Pair : (forall (a b) (-> (Expr a) (Expr b) (Expr (Pr a b))))))\n";
+                         (PairE : (forall (a b) (-> (Expr a) (Expr b) (Expr (Pr a b))))))\n";
 
 fn pair_eval(pair_arm: &str) -> String {
     format!(
@@ -249,7 +249,7 @@ fn refining_constructor_fields_are_rigid_in_the_arm() {
 #[test]
 fn refined_pair_components_are_rigid_in_the_arm() {
     assert_eq!(
-        run(&pair_eval("((Pair a b) (P (+ (eval a) 1) (eval b)))")),
+        run(&pair_eval("((PairE a b) (P (+ (eval a) 1) (eval b)))")),
         Err(pairs(&[(
             "type.mismatch",
             "eval/body/fn-body/arm[4]/rhs/arg[0]/arg[0]"
@@ -271,7 +271,7 @@ fn refining_constructor_variables_take_equations_from_concrete_scrutinees() {
 #[test]
 fn the_pair_evaluator_checks() {
     assert_eq!(
-        run(&pair_eval("((Pair a b) (P (eval a) (eval b)))")),
+        run(&pair_eval("((PairE a b) (P (eval a) (eval b)))")),
         Ok(pairs(&[("eval", "(forall (t) (-> (Expr t) t))")]))
     );
 }
@@ -281,7 +281,7 @@ fn nested_matches_on_refined_components_check() {
     assert_eq!(
         run(&format!(
             "{PAIR_EXPR}(def g : (forall (t) (-> (Expr t) Int)) (fn (e) (match e \
-             ((Pair x y) (match x ((Lit n) n) (_ 0))) (_ 0))))"
+             ((PairE x y) (match x ((Lit n) n) (_ 0))) (_ 0))))"
         )),
         Ok(pairs(&[("g", "(forall (t) (-> (Expr t) Int))")]))
     );
@@ -339,9 +339,9 @@ const G: &str = "(data (G t) (GZ : (G Int)) (GO : (G Bool)))\n";
 fn refining_patterns_cannot_type_case_on_an_unknown_type() {
     assert_eq!(
         run(&format!(
-            "{G}(data (Opt a) (None) (Some a))\n\
+            "{G}(data (Opt a) (ONone) (OSome a))\n\
              (def coerce : (forall (a) (-> a (G Int) a)) (fn (x d) (match x ((GZ) d) (_ x))))\n\
-             (def oops : (Opt Int) (coerce (None) (GZ)))"
+             (def oops : (Opt Int) (coerce (ONone) (GZ)))"
         )),
         Err(pairs(&[(
             "type.mismatch",
@@ -443,10 +443,10 @@ fn first_order_requirements_before_a_match_flow_into_its_skolems() {
 #[test]
 fn forced_first_order_flags_end_with_their_equation() {
     // Inside the `(R)` arm, `t := (Pr a Int)` with `t` first-order makes the existential `a`
-    // first-order. After that arm `q` may be `Other`, so `a` may be a function again.
+    // first-order. After that arm `q` may be `Elsewise`, so `a` may be a function again.
     assert_eq!(
         run(&format!(
-            "{PR_EX}(data (Q a b) (R : (forall (x) (Q x (Pr x Int)))) (Other : (forall (a b) (Q a b))))\n\
+            "{PR_EX}(data (Q a b) (R : (forall (x) (Q x (Pr x Int)))) (Elsewise : (forall (a b) (Q a b))))\n\
              (data (S t) (MkS : (forall (a t) (-> a (Q a t) (S t)))))\n\
              (def bad : (forall (t) (-> (S t) t Bool)) (fn (s v) (if (eq v v) \
              (match s ((MkS x q) (let ((k (the Int (match q ((R) 0) (_ 1))))) (eq x x)))) false)))"

@@ -1,6 +1,5 @@
 ; Algebraic data types, recursion, higher-order functions.
 (data (List a) (Nil) (Cons a (List a)))
-(data (Option a) (None) (Some a))
 ;=> length : (forall (a) (-> (List a) Int))
 (def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))
 ;=> map : (forall (a b) (-> (-> a b) (List a) (List b)))

@@ -251,7 +251,7 @@ fn equal_shape_groups_hash_deterministically() {
 
 #[test]
 fn de_bruijn_indices_distinguish_nested_pattern_variables() {
-    let pair = "(data (Pair a b) (MkPair a b))\n";
+    let pair = "(data (Duo a b) (MkPair a b))\n";
     let with = |body: &str| {
         hash(&format!(
             "{pair}(def f (fn (p) (match p ((MkPair x (MkPair y z)) {body}))))"

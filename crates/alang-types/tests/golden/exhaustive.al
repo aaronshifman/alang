@@ -1,7 +1,5 @@
 ; Matches that are exhaustive without a catch-all arm.
 (data (List a) (Nil) (Cons a (List a)))
-(data (Option a) (None) (Some a))
-(data (Pair a b) (Pair a b))
 ;=> both : (-> (Pair Bool Bool) Int)
 (def both (fn (p) (match p ((Pair true true) 3) ((Pair true false) 2) ((Pair false _) 0))))
 ;=> zip-first : (forall (a b) (-> (Pair (Option a) (List b)) Int))

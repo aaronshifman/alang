@@ -112,6 +112,7 @@ impl Env {
             builtins: BTreeMap::new(),
             globals: BTreeMap::new(),
         };
+        crate::prelude::add_prelude(&mut env);
         env.builtins = crate::builtins::builtin_schemes(&env);
         env
     }

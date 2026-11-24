@@ -16,6 +16,7 @@ use crate::db::*;
 use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
+use crate::locks::{refuse_locked_changes, refuse_locked_rename, rename_lock};
 use crate::notes;
 use crate::props::{
     bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part, shown_prop_type,
@@ -1050,6 +1051,11 @@ impl Codebase {
         check_updated_rows(&tx, &form)?;
         let view = load_view(&tx, &[]).map_err(one)?;
         let prepared = prepare_props(&view, &form)?;
+        let new_rows: Vec<(String, MemberRef, String)> = prepared
+            .iter()
+            .map(|p| (p.name.clone(), p.member(), p.source.clone()))
+            .collect();
+        refuse_locked_changes(&tx, kind, name, &old, &new_rows).map_err(one)?;
         let mut moved = Vec::new();
         for p in &prepared {
             store_prop(&tx, p).map_err(one)?;
@@ -1073,6 +1079,7 @@ impl Codebase {
     /// source mentions `old` free, so later re-checks still resolve. Other aliases of the renamed
     /// member keep their sources.
     pub fn rename(&mut self, kind: Kind, old: &str, new: &str) -> Res<()> {
+        refuse_locked_rename(&self.conn, kind, old).map_err(one)?;
         let valid = is_valid_symbol(new)
             && match kind {
                 Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
@@ -1183,6 +1190,7 @@ impl Codebase {
                 )
                 .map_err(one)?;
                 rename_todo(&tx, Kind::Spec, &row, &new_row).map_err(one)?;
+                rename_lock(&tx, Kind::Spec, &row, &new_row).map_err(one)?;
             }
         }
         // Every other current binding whose source mentions `old` free: terms can be mentioned

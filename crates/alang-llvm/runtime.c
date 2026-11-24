@@ -4,6 +4,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE /* POSIX declarations under -std=c11 on glibc; ignored elsewhere */
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef int64_t W;
@@ -633,6 +635,58 @@ static W write_file(int32_t fid, W p, W s, int append) {
 }
 W rt_p_write_file(int32_t fid, W p, W s) { return write_file(fid, p, s, 0); }
 W rt_p_append_file(int32_t fid, W p, W s) { return write_file(fid, p, s, 1); }
+static int cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+W rt_p_list_dir(int32_t fid, W p) {
+    Str *path = want_str(fid, p);
+    if (has_nul(path)) return io_other(fid, NUL_PATH);
+    DIR *d = opendir(path->b);
+    if (!d) return io_err(fid, errno);
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *e;
+    errno = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 16; names = realloc(names, cap * sizeof *names); if (!names) OOM(fid); }
+        names[n] = strdup(e->d_name);
+        if (!names[n]) OOM(fid);
+        n++;
+        errno = 0;
+    }
+    int err = errno;
+    closedir(d);
+    W r;
+    int bad = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!valid_utf8((const unsigned char *)names[i], strlen(names[i]))) bad = 1;
+    if (err) r = io_err(fid, err);
+    else if (bad) r = io_other(fid, "invalid utf-8");
+    else {
+        qsort(names, n, sizeof *names, cmp_cstr);
+        W a = mk_array(fid, (int64_t)n);
+        for (size_t i = 0; i < n; i++) AS(Arr, a)->buf[i] = mk_str(fid, names[i], (int64_t)strlen(names[i]));
+        r = mk_ctor1(fid, P_OK, a);
+    }
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    return r;
+}
+W rt_p_file_info(int32_t fid, W p) {
+    Str *path = want_str(fid, p);
+    if (has_nul(path)) return io_other(fid, NUL_PATH);
+    struct stat st;
+    if (stat(path->b, &st) != 0) return io_err(fid, errno);
+#ifdef __APPLE__
+    int64_t mt = (int64_t)st.st_mtimespec.tv_sec * 1000 + st.st_mtimespec.tv_nsec / 1000000;
+#else
+    int64_t mt = (int64_t)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000;
+#endif
+    W info = rt_alloc_ctor(fid, alang_prelude_ctors[P_FILE_INFO], 3);
+    rt_init_field(info, 0, mk_int((int64_t)st.st_size));
+    rt_init_field(info, 1, mk_bool(S_ISDIR(st.st_mode)));
+    rt_init_field(info, 2, mk_int(mt));
+    return mk_ctor1(fid, P_OK, info);
+}
 W rt_p_args(int32_t fid, W u) {
     (void)u;
     int64_t n = g_argc > 1 ? g_argc - 1 : 0;

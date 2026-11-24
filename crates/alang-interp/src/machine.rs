@@ -959,6 +959,28 @@ impl<'p> Machine<'p, '_, '_> {
                 let r = os::write_file(&path, &s, p == AppendFile).map(|()| Word::UNIT);
                 self.io_result(r)
             }
+            ListDir => {
+                let path = self.str(a[0])?.to_string();
+                let r = os::list_dir(&path);
+                let r = r.map(|names| {
+                    let ws: Vec<Word> = names.into_iter().map(|s| self.string(s)).collect();
+                    self.heap.alloc(Obj::Array(ws))
+                });
+                self.io_result(r)
+            }
+            FileInfo => {
+                let path = self.str(a[0])?.to_string();
+                let r = os::file_info(&path);
+                let r = r.map(|st| {
+                    let fields = vec![
+                        Word::int(st.size),
+                        Word::bool(st.is_dir),
+                        Word::int(st.mtime_ms),
+                    ];
+                    self.pctor(PreludeCtor::FileInfo, fields)
+                });
+                self.io_result(r)
+            }
             Args => {
                 let ws: Vec<Word> = self
                     .io

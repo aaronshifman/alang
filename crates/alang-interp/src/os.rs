@@ -2,6 +2,7 @@
 //! runtime.c. Errors map to the prelude's `IoError` the same way in both backends.
 
 use std::io::Write;
+use std::time::UNIX_EPOCH;
 
 /// The prelude's `IoError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,4 +46,37 @@ pub fn write_file(path: &str, s: &str, append: bool) -> Result<(), IoErr> {
         .open(path)?;
     f.write_all(s.as_bytes())?;
     Ok(())
+}
+
+/// The prelude's `FileInfo`: size in bytes, whether it is a directory, mtime in ms since the
+/// epoch (negative before it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStat {
+    pub size: i64,
+    pub is_dir: bool,
+    pub mtime_ms: i64,
+}
+
+/// Entry names, sorted by bytes, without `.` and `..`.
+pub fn list_dir(path: &str) -> Result<Vec<String>, IoErr> {
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(path)? {
+        names.push(utf8(e?.file_name().into_encoded_bytes())?);
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Follows symlinks, like stat(2).
+pub fn file_info(path: &str) -> Result<FileStat, IoErr> {
+    let m = std::fs::metadata(path)?;
+    let mtime_ms = match m.modified()?.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_millis() as i64),
+    };
+    Ok(FileStat {
+        size: m.len() as i64,
+        is_dir: m.is_dir(),
+        mtime_ms,
+    })
 }

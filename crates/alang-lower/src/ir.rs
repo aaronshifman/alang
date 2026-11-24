@@ -116,6 +116,8 @@ pub enum Prim {
     ReadFile,
     WriteFile,
     AppendFile,
+    ListDir,
+    FileInfo,
     Args,
     Exit,
     Panic,

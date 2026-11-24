@@ -404,3 +404,31 @@ fn write_and_append_files() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn list_dir_and_file_info() {
+    let dir = std::env::temp_dir().join(format!("alang-ld-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("b.txt"), "12345").unwrap();
+    std::fs::write(dir.join("a.txt"), "").unwrap();
+    let d = dir.to_str().unwrap();
+    assert_eq!(
+        val("", &format!("(list-dir {d:?})")),
+        "(Ok (array \"a.txt\" \"b.txt\" \"sub\"))"
+    );
+    let b = dir.join("b.txt");
+    let info = val("", &format!("(file-info {:?})", b.to_str().unwrap()));
+    assert!(info.starts_with("(Ok (FileInfo 5 false "), "{info}");
+    let sub = val(
+        "",
+        &format!("(file-info {:?})", dir.join("sub").to_str().unwrap()),
+    );
+    assert!(sub.starts_with("(Ok (FileInfo "), "{sub}");
+    assert!(sub.contains(" true "), "{sub}");
+    assert_eq!(
+        val("", "(list-dir \"/nonexistent/alang\")"),
+        "(Err (NotFound))"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

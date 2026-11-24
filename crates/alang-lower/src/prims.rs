@@ -48,6 +48,8 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("read-file", Prim::ReadFile, 1),
     ("write-file", Prim::WriteFile, 2),
     ("append-file", Prim::AppendFile, 2),
+    ("list-dir", Prim::ListDir, 1),
+    ("file-info", Prim::FileInfo, 1),
     ("args", Prim::Args, 1),
     ("exit", Prim::Exit, 1),
     ("panic", Prim::Panic, 1),

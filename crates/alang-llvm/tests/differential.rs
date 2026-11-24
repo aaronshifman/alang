@@ -309,3 +309,28 @@ fn write_file_matches_the_interpreter() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn list_dir_and_file_info_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let d = io_dir("ld");
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    std::fs::write(d.join("z.txt"), "abc").unwrap();
+    std::fs::write(d.join("A.txt"), "").unwrap();
+    let p = d.to_str().unwrap();
+    let z = d.join("z.txt").to_str().unwrap().to_string();
+    let src = format!(
+        "(def main (fn () (let ((a (println (show (list-dir {p:?})))) \
+         (b (println (show (match (file-info {z:?}) ((Ok (FileInfo n dir _)) (Pair n dir)) ((Err e) (Pair -1 false)))))) \
+         (c (println (show (list-dir {z:?})))) (e (println (show (file-info \"/nonexistent/x\"))))) unit)))"
+    );
+    let out = same_output(&src);
+    let enotdir = std::io::Error::from_raw_os_error(20).to_string();
+    let want = format!(
+        "(Ok (array \"A.txt\" \"sub\" \"z.txt\"))\n(Pair 3 false)\n(Err (Other {enotdir:?}))\n(Err (NotFound))\n"
+    );
+    assert_eq!(out, want);
+    let _ = std::fs::remove_dir_all(&d);
+}

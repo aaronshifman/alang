@@ -88,3 +88,50 @@ pub enum Pattern {
     Lit(Lit),
     Ctor(Name, Vec<Pattern>),
 }
+
+/// One named property of a spec: a function from generated inputs to `Bool`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropDecl {
+    pub name: Name,
+    pub body: Expr,
+}
+
+/// `(spec NAME : TYPE (prop PNAME EXPR) ...)`: the type the definition `NAME` must have and the
+/// properties it must satisfy. Inside each property, `NAME` is the implementation under test.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecDecl {
+    pub name: Name,
+    pub ty: Type,
+    pub props: Vec<PropDecl>,
+}
+
+/// `(law NAME EXPR)`: a free-standing property.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LawDecl {
+    pub name: Name,
+    pub body: Expr,
+}
+
+/// Anything `define` and `update` accept: code, or a spec or law about code.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Form {
+    Top(TopLevel),
+    Spec(SpecDecl),
+    Law(LawDecl),
+}
+
+impl Form {
+    /// The data type, definition or law the form binds, or the definition a spec specifies.
+    pub fn name(&self) -> &str {
+        match self {
+            Form::Top(t) => t.name(),
+            Form::Spec(s) => &s.name,
+            Form::Law(l) => &l.name,
+        }
+    }
+}
+
+/// The reported (and stored) name of property `prop` of the spec for `target`.
+pub fn prop_name(target: &str, prop: &str) -> String {
+    format!("{target}/{prop}")
+}

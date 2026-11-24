@@ -135,3 +135,20 @@ pub fn print_program(forms: &[TopLevel]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+impl Form {
+    pub fn to_sexpr(&self) -> Sexpr {
+        match self {
+            Form::Top(t) => t.to_sexpr(),
+            Form::Spec(s) => head_and(
+                sym("spec"),
+                [sym(&s.name), sym(":"), s.ty.to_sexpr()].into_iter().chain(
+                    s.props
+                        .iter()
+                        .map(|p| Sexpr::List(vec![sym("prop"), sym(&p.name), p.body.to_sexpr()])),
+                ),
+            ),
+            Form::Law(l) => Sexpr::List(vec![sym("law"), sym(&l.name), l.body.to_sexpr()]),
+        }
+    }
+}

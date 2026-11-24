@@ -406,6 +406,119 @@ pub fn parse_program(src: &str) -> Result<Vec<TopLevel>, Vec<Diagnostic>> {
     if errs.is_empty() { Ok(out) } else { Err(errs) }
 }
 
+/// Parses top-level forms, including `spec` and `law` (for `define` and `update`).
+pub fn parse_forms(src: &str) -> Result<Vec<Form>, Vec<Diagnostic>> {
+    let forms = read_all(src).map_err(|d| vec![d])?;
+    let mut out = Vec::new();
+    let mut errs = Vec::new();
+    for (i, f) in forms.iter().enumerate() {
+        match form_from(f, i) {
+            Ok(t) => out.push(t),
+            Err(e) => errs.push(e),
+        }
+    }
+    if errs.is_empty() { Ok(out) } else { Err(errs) }
+}
+
+/// One top-level form: `spec`, `law`, or anything `toplevel_from` accepts.
+pub fn form_from(s: &Sexpr, index: usize) -> Result<Form, Diagnostic> {
+    if let Sexpr::List(items) = s {
+        match items.as_slice() {
+            [Sexpr::Symbol(k), rest @ ..] if k == "spec" => return spec_from(rest, index),
+            [Sexpr::Symbol(k), rest @ ..] if k == "law" => return law_from(rest, index),
+            _ => {}
+        }
+    }
+    toplevel_from(s, index).map(Form::Top)
+}
+
+fn bad_name(name: &str, what: &str, hint: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.bad_name",
+        format!("`{name}` is not a valid {what} name"),
+    )
+    .at_path(path)
+    .hint(hint)
+}
+
+const VAR_HINT: &str = "these names may not start with an uppercase letter or be keywords";
+
+fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
+    let shape = "(spec NAME : TYPE (prop PNAME EXPR) ...)";
+    let form_path = AstPath::root(format!("form[{index}]"));
+    let [Sexpr::Symbol(name), Sexpr::Symbol(colon), ty, props @ ..] = rest else {
+        return Err(bad_form("spec", shape, &form_path));
+    };
+    if colon != ":" || props.is_empty() {
+        return Err(bad_form("spec", shape, &form_path));
+    }
+    if !is_var_name(name) {
+        return Err(bad_name(name, "definition", VAR_HINT, &form_path));
+    }
+    let path = AstPath::root(name.clone());
+    let ty = type_from(ty, &path.ty())?;
+    if props.len() > MAX_WIDTH {
+        return Err(too_large(
+            format!("`{name}` has {} properties", props.len()),
+            &path,
+        ));
+    }
+    let mut out: Vec<PropDecl> = Vec::new();
+    for (i, p) in props.iter().enumerate() {
+        let ppath = path.indexed("prop", i);
+        let pshape = "(prop PNAME EXPR)";
+        let Sexpr::List(parts) = p else {
+            return Err(bad_form("prop", pshape, &ppath));
+        };
+        let [Sexpr::Symbol(k), Sexpr::Symbol(pname), body] = parts.as_slice() else {
+            return Err(bad_form("prop", pshape, &ppath));
+        };
+        if k != "prop" {
+            return Err(bad_form("prop", pshape, &ppath));
+        }
+        if !is_var_name(pname) || pname.contains('/') {
+            return Err(bad_name(
+                pname,
+                "property",
+                "property names may not contain `/`, start with an uppercase letter or be keywords",
+                &ppath,
+            ));
+        }
+        if out.iter().any(|q| &q.name == pname) {
+            return Err(Diagnostic::new(
+                "resolve.duplicate_prop",
+                format!("the spec for `{name}` has two properties named `{pname}`"),
+            )
+            .at_path(&ppath));
+        }
+        let body = expr_from(body, &AstPath::root(prop_name(name, pname)).body())?;
+        out.push(PropDecl {
+            name: pname.clone(),
+            body,
+        });
+    }
+    Ok(Form::Spec(SpecDecl {
+        name: name.clone(),
+        ty,
+        props: out,
+    }))
+}
+
+fn law_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
+    let form_path = AstPath::root(format!("form[{index}]"));
+    let [Sexpr::Symbol(name), body] = rest else {
+        return Err(bad_form("law", "(law NAME EXPR)", &form_path));
+    };
+    if !is_var_name(name) {
+        return Err(bad_name(name, "law", VAR_HINT, &form_path));
+    }
+    let body = expr_from(body, &AstPath::root(name.clone()).body())?;
+    Ok(Form::Law(LawDecl {
+        name: name.clone(),
+        body,
+    }))
+}
+
 /// Parses exactly one expression (used by `eval`/`typeof`); paths are rooted at `expr`.
 pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
     let forms = read_all(src)?;

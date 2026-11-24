@@ -7,6 +7,7 @@ use alang_store::{Codebase, HDef, Hash, SourceMap};
 use alang_syntax::AstPath;
 
 use crate::budget::{Fault, Site};
+use crate::machine::TRACE_INNER;
 
 /// The innermost located path and the `backtrace:` text of `f`. `entry`: the evaluated
 /// expression's source and HIR, for frames of the entry (`None`: they print `in expr`).
@@ -24,7 +25,7 @@ pub fn locate(
     let mut path = None;
     let mut text = String::from("backtrace:");
     for (i, site) in f.trace.iter().enumerate() {
-        if i == 6 && f.elided > 0 {
+        if i == TRACE_INNER && f.elided > 0 {
             let _ = write!(text, "\n  … {} more frames", f.elided);
         }
         let map = maps

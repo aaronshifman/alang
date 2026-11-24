@@ -22,9 +22,9 @@ use crate::tasks::{Clock, Finish, Group, GroupId, Key, Rng, Task, TaskId, Unwind
 use crate::value::{Decoded, Word};
 
 /// A fault's trace keeps this many innermost sites ...
-const TRACE_INNER: usize = 6;
+pub(crate) const TRACE_INNER: usize = 6;
 /// ... and this many outermost ones.
-const TRACE_OUTER: usize = 2;
+pub(crate) const TRACE_OUTER: usize = 2;
 
 /// Where a program's console IO goes. Files, environment and time are the same everywhere
 /// (`crate::os`).

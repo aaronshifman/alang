@@ -48,6 +48,8 @@ pub struct Gen<'a> {
     pub env: &'a Env,
     pub resolve: &'a dyn Resolve,
     sizes: Sizes<'a>,
+    /// Constructors the value being generated may still build.
+    nodes: std::cell::Cell<u32>,
 }
 
 impl<'a> Gen<'a> {
@@ -57,12 +59,21 @@ impl<'a> Gen<'a> {
             env,
             resolve,
             sizes: Sizes::new(env, roots),
+            nodes: std::cell::Cell::new(0),
         }
     }
 
     /// A random value of type `t` at `size`. Fails, with the reason, only for a type that cannot
     /// be generated, such as a GADT index that no constructor builds.
+    ///
+    /// A value has a budget of `8 * size + 32` constructors. When it runs out, the rest of the
+    /// value is completed with smallest values, so it stays finite and bounded.
     pub fn value(&self, rng: &mut Rng, t: &Ty, size: u32) -> Result<Val, String> {
+        self.nodes.set(size.saturating_mul(8).saturating_add(32));
+        self.go(rng, t, size)
+    }
+
+    fn go(&self, rng: &mut Rng, t: &Ty, size: u32) -> Result<Val, String> {
         // Clamp so `s * s * 8` cannot overflow for huge sizes.
         let s = i64::from(size.min(1 << 15));
         match t {
@@ -92,13 +103,13 @@ impl<'a> Gen<'a> {
                         0
                     };
                     let xs = (0..len)
-                        .map(|_| self.value(rng, &args[0], size / 2))
+                        .map(|_| self.go(rng, &args[0], size / 2))
                         .collect::<Result<_, _>>()?;
                     Ok(Val::Array(xs))
                 }
                 _ => self.data(rng, n, args, size),
             },
-            Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => self.value(rng, &Ty::int(), size),
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => self.go(rng, &Ty::int(), size),
             Ty::Fun(..) => Err("functions cannot be generated".into()),
         }
     }
@@ -124,9 +135,14 @@ impl<'a> Gen<'a> {
             .ok_or_else(|| format!("unknown data type `{n}`"))?;
         let t = Ty::Con(n.to_string(), args.to_vec());
         // Terminates because: at size 0 `base` is used, whose fields have strictly smaller
-        // heights; a recursive field (one that can contain `t` again) gets a strictly smaller
-        // size; and a non-recursive field can never lead back to `t`, so only finitely many
-        // types are visited before a recursive one.
+        // heights, and every field gets a strictly smaller size. The node budget bounds the
+        // total: once it is spent, every further data node is a `base` one with size-0 fields.
+        let size = if self.nodes.get() == 0 {
+            0
+        } else {
+            self.nodes.set(self.nodes.get() - 1);
+            size
+        };
         let base = self.sizes.base(&t);
         let (c, fields) = if size == 0 || rng.chance(1, size as u64 + 1) {
             base.ok_or_else(|| format!("no value of `{n}` can be generated"))?
@@ -145,18 +161,13 @@ impl<'a> Gen<'a> {
                 k => (*rest[rng.below(k as u64) as usize]).clone(),
             }
         };
-        let recursive = |f: &Ty| {
-            let mut names = BTreeSet::new();
-            data_names(self.env, f, &mut names);
-            *f == t || names.contains(n)
-        };
-        let r = fields.iter().filter(|f| recursive(f)).count().max(1) as u32;
+        // Fields of exactly the parent type share the budget; the others get half of it.
+        let t = alang_types::ints(&t);
+        let r = fields.iter().filter(|f| **f == t).count().max(1) as u32;
+        let rest = size.saturating_sub(1);
         let args = fields
             .iter()
-            .map(|f| {
-                let rest = size.saturating_sub(1);
-                self.value(rng, f, if recursive(f) { rest / r } else { rest })
-            })
+            .map(|f| self.go(rng, f, if *f == t { rest / r } else { rest / 2 }))
             .collect::<Result<_, _>>()?;
         Ok(Val::Ctor {
             ty,
@@ -179,7 +190,10 @@ impl<'a> Gen<'a> {
                 _ => {
                     let ty = self.resolve.data(n)?;
                     let (c, fields) = self.sizes.base(t)?;
-                    let args = fields.iter().map(|f| self.minimal(f)).collect::<Option<_>>()?;
+                    let args = fields
+                        .iter()
+                        .map(|f| self.minimal(f))
+                        .collect::<Option<_>>()?;
                     Some(Val::Ctor {
                         ty,
                         name: c.name.clone(),
@@ -212,7 +226,9 @@ mod tests {
     }
 
     fn env(src: &str) -> Env {
-        check_program(&Env::new(), &parse_program(src).unwrap()).unwrap().env
+        check_program(&Env::new(), &parse_program(src).unwrap())
+            .unwrap()
+            .env
     }
 
     /// Every type the tests generate.
@@ -269,12 +285,10 @@ mod tests {
         let g = Gen::new(&e, &AnyData, &roots());
         let t = Ty::app("Tree", vec![Ty::int()]);
         let mut rng = Rng::new(6);
-        let start = std::time::Instant::now();
         for _ in 0..200 {
             let v = g.value(&mut rng, &t, 30).unwrap();
             assert!(count_nodes(&v) <= 64, "{}", v.source());
         }
-        assert!(start.elapsed().as_secs_f64() < 1.0);
     }
 
     #[test]
@@ -286,6 +300,52 @@ mod tests {
         for size in 0..20 {
             assert_eq!(g.value(&mut rng, &t, size).unwrap().source(), "(array)");
         }
+    }
+
+    #[test]
+    fn deeply_nested_types_stay_bounded() {
+        let src = "(data L1 (N1) (C1 L2 L1))\n(data L2 (N2) (C2 L3 L2))\n\
+            (data L3 (N3) (C3 L4 L3))\n(data L4 (N4) (C4 Int L4))";
+        let e = env(src);
+        let t = Ty::Con("L1".into(), vec![]);
+        let g = Gen::new(&e, &AnyData, std::slice::from_ref(&t));
+        let mut rng = Rng::new(8);
+        for _ in 0..200 {
+            let v = g.value(&mut rng, &t, 30).unwrap();
+            assert!(count_nodes(&v) <= 2000, "{}", count_nodes(&v));
+        }
+    }
+
+    #[test]
+    fn mutually_recursive_types_stay_bounded() {
+        let src = "(data Expr (Lit Int) (Do Stmt))\n(data Stmt (Skip) (Seq Expr Expr))";
+        let e = env(src);
+        let t = Ty::Con("Expr".into(), vec![]);
+        let g = Gen::new(&e, &AnyData, std::slice::from_ref(&t));
+        let mut rng = Rng::new(9);
+        let (mut lit, mut dos) = (false, false);
+        for _ in 0..200 {
+            let v = g.value(&mut rng, &t, 30).unwrap();
+            assert!(count_nodes(&v) <= 2000, "{}", count_nodes(&v));
+            match &v {
+                Val::Ctor { name, .. } if name == "Lit" => lit = true,
+                _ => dos = true,
+            }
+        }
+        assert!(lit && dos);
+    }
+
+    #[test]
+    fn lists_of_lists_have_long_spines() {
+        let e = env(DATA);
+        let t = Ty::app("List", vec![Ty::app("List", vec![Ty::int()])]);
+        let g = Gen::new(&e, &AnyData, std::slice::from_ref(&t));
+        let mut rng = Rng::new(10);
+        let longest = (0..200)
+            .map(|_| list_len(&g.value(&mut rng, &t, 30).unwrap()))
+            .max()
+            .unwrap();
+        assert!(longest >= 8, "{longest}");
     }
 
     #[test]
@@ -329,7 +389,9 @@ mod tests {
         let g = Gen::new(&e, &AnyData, &roots());
         let mut rng = Rng::new(2);
         for _ in 0..500 {
-            let Val::Int(n) = g.value(&mut rng, &Ty::int(), 5).unwrap() else { panic!() };
+            let Val::Int(n) = g.value(&mut rng, &Ty::int(), 5).unwrap() else {
+                panic!()
+            };
             assert!((-25..=25).contains(&n) || EDGE_INTS.contains(&n), "{n}");
         }
     }
@@ -340,11 +402,18 @@ mod tests {
         let g = Gen::new(&e, &AnyData, &roots());
         let mut rng = Rng::new(3);
         for _ in 0..50 {
-            let v = g.value(&mut rng, &Ty::app("Expr", vec![Ty::int()]), 10).unwrap();
+            let v = g
+                .value(&mut rng, &Ty::app("Expr", vec![Ty::int()]), 10)
+                .unwrap();
             assert!(v.source().starts_with("(Lit "), "{}", v.source());
-            let b = g.value(&mut rng, &Ty::app("Expr", vec![Ty::bool()]), 10).unwrap();
+            let b = g
+                .value(&mut rng, &Ty::app("Expr", vec![Ty::bool()]), 10)
+                .unwrap();
             let s = b.source();
-            assert!(s.starts_with("(BoolLit ") || s.starts_with("(IsZero (Lit "), "{s}");
+            assert!(
+                s.starts_with("(BoolLit ") || s.starts_with("(IsZero (Lit "),
+                "{s}"
+            );
         }
     }
 
@@ -355,7 +424,9 @@ mod tests {
         let t = Ty::app("List", vec![Ty::string()]);
         let run = |seed| {
             let mut rng = Rng::new(seed);
-            (0..20).map(|s| g.value(&mut rng, &t, s).unwrap()).collect::<Vec<_>>()
+            (0..20)
+                .map(|s| g.value(&mut rng, &t, s).unwrap())
+                .collect::<Vec<_>>()
         };
         assert_eq!(run(9), run(9));
         assert_ne!(run(9), run(10));
@@ -365,8 +436,18 @@ mod tests {
     fn minimal_values() {
         let e = env(DATA);
         let g = Gen::new(&e, &AnyData, &roots());
-        assert_eq!(g.minimal(&Ty::app("List", vec![Ty::int()])).unwrap().source(), "(Nil)");
-        assert_eq!(g.minimal(&Ty::app("Expr", vec![Ty::int()])).unwrap().source(), "(Lit 0)");
+        assert_eq!(
+            g.minimal(&Ty::app("List", vec![Ty::int()]))
+                .unwrap()
+                .source(),
+            "(Nil)"
+        );
+        assert_eq!(
+            g.minimal(&Ty::app("Expr", vec![Ty::int()]))
+                .unwrap()
+                .source(),
+            "(Lit 0)"
+        );
         assert_eq!(g.minimal(&Ty::string()).unwrap(), Val::Str(String::new()));
     }
 

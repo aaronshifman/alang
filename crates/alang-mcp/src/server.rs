@@ -84,7 +84,7 @@ Notes: `note_add` attaches documentation to a definition or type (not a spec or 
   and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
-  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, eval.*, build.*, mcp.*, internal).
+  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, eval.*, build.*, mcp.*, internal).
   Paths locate the error in the definition's syntax tree. A failed call changes nothing.
 Calls are processed one at a time; pipelined requests may run in any order, so wait for each reply before the next."#;
 
@@ -144,7 +144,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(def …)`, `(spec …)`, `(law …)` or `(refines …)`, all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"term\"|\"spec\"|\"law\", \"name\", \"hash\", \"index\", \"type\"}], \"checks\": [...]}.", one_at_a_time!()),
+        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(def …)`, `(spec …)`, `(law …)` or `(refines …)`, all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"term\"|\"spec\"|\"law\", \"name\", \"hash\", \"index\", \"type\"}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\": [\"argument N\"|\"result\"]}]}.", one_at_a_time!()),
         input_schema = schema::<tools::DefineParams>()
     )]
     async fn define(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -152,7 +152,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Replace an existing data type or definition by name with one new form. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes, go on the todo list. Locked spec properties and laws are refused with `spec.locked`. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}], \"checks\": [...]}.", one_at_a_time!()),
+        description = concat!("Replace an existing data type, definition, spec or law (including a `(refines …)`) by name with one new form. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes, go on the todo list. Locked spec properties and laws are refused with `spec.locked`. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::UpdateParams>()
     )]
     async fn update(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

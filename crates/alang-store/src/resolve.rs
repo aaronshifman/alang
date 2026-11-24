@@ -201,21 +201,21 @@ impl Scope {
 }
 
 /// A name under a library's own dependencies (`lib.a.lib.…`), which suffix search skips.
-fn transitive(name: &str) -> bool {
+pub(crate) fn transitive(name: &str) -> bool {
     let s = segments(name);
     s.len() >= 4 && s[0] == "lib" && s[2] == "lib"
 }
 
 /// The namespace that owns an `internal` name: everything before the first `internal` segment
 /// of its namespace. A last segment `internal` doesn't count: `m.internal` is a public name.
-fn owner(name: &str) -> Option<String> {
+pub(crate) fn owner(name: &str) -> Option<String> {
     let s = segments(name);
     let i = s[..s.len() - 1].iter().position(|x| *x == "internal")?;
     Some(s[..i].join("."))
 }
 
 /// Whether code in namespace `ns` may use `name`.
-fn visible(name: &str, ns: &str) -> bool {
+pub(crate) fn visible(name: &str, ns: &str) -> bool {
     match owner(name) {
         None => true,
         Some(o) => o.is_empty() || ns == o || ns.starts_with(&format!("{o}.")),

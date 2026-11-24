@@ -1929,6 +1929,24 @@ impl Codebase {
         Ok(out)
     }
 
+    /// `ls` with the default hiding of spec §7 (plan D19).
+    pub fn list(&self, l: &crate::libs::Listing) -> Result<Vec<Item>, Diagnostic> {
+        Ok(self
+            .ls(&l.prefix)?
+            .into_iter()
+            .filter(|i| l.shows(i.kind, &i.name))
+            .collect())
+    }
+
+    /// `find` limited to the names `l` shows.
+    pub fn find_in(&self, pattern: &str, l: &crate::libs::Listing) -> Res<Vec<Item>> {
+        Ok(self
+            .find(pattern)?
+            .into_iter()
+            .filter(|i| l.shows(i.kind, &i.name))
+            .collect())
+    }
+
     pub fn dependents(&self, name: &str) -> Result<Vec<Item>, Diagnostic> {
         let (_, m, _) = self.lookup(name)?;
         let view = load_view(&self.conn, &[])?;

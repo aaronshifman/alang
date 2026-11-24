@@ -1201,6 +1201,93 @@ impl Codebase {
     }
 }
 
+/// Which names `list` and `find_in` show (spec §7, plan D19).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub prefix: String,
+    pub namespace: Option<String>,
+    pub include_libs: bool,
+}
+
+impl Listing {
+    /// Whether the row `name` of `kind` is listed. A spec row is judged by its target.
+    pub(crate) fn shows(&self, kind: Kind, name: &str) -> bool {
+        let n = if kind == Kind::Spec {
+            spec_target(name)
+        } else {
+            name
+        };
+        let ns = self.namespace.as_deref().unwrap_or("");
+        // A probe name inside the given namespace, to ask whether it lies in a hidden region.
+        let probe = format!("{ns}.x");
+        name.starts_with(&self.prefix)
+            && (ns.is_empty() || under(ns, n))
+            && (!crate::resolve::transitive(n) || crate::resolve::transitive(&probe))
+            && crate::resolve::visible(n, ns)
+            && (!under("lib", n) || self.include_libs || under("lib", &probe))
+    }
+}
+
+/// What `remove_lib` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    /// How many names were unbound.
+    pub names: usize,
+    pub todo: Vec<TodoItem>,
+}
+
+impl Codebase {
+    /// Deletes the names under the top-level `mount` and its rows (namespaces spec §5.6).
+    /// Refused with `lib.in_use` while code outside every mount uses them, unless `force`,
+    /// which puts those users in todo instead. A refusal changes nothing.
+    pub fn remove_lib(&mut self, mount: &str, force: bool) -> Result<Removed, Vec<Diagnostic>> {
+        let one = |d| vec![d];
+        top_level(&self.conn, mount).map_err(one)?;
+        let mounts: Vec<String> = all_libs(&self.conn)
+            .map_err(one)?
+            .into_iter()
+            .map(|l| l.mount)
+            .collect();
+        let mut count = 0;
+        let mut users: Vec<(Kind, String, String, MemberRef)> = Vec::new();
+        for kind in Kind::ALL {
+            for (n, m) in names(&self.conn, kind).map_err(one)? {
+                if !under(mount, &n) {
+                    continue;
+                }
+                count += 1;
+                if kind.is_prop() {
+                    continue;
+                }
+                // Built while the name is still bound.
+                let gone = mention(&self.conn, kind, &n, m).map_err(one)?;
+                for (uk, un) in users_of(&self.conn, &gone, &mounts).map_err(one)? {
+                    users.push((uk, un, n.clone(), m));
+                }
+            }
+        }
+        if !users.is_empty() && !force {
+            let mut shown: Vec<String> = users.iter().map(|u| format!("`{}`", u.1)).collect();
+            shown.sort();
+            shown.dedup();
+            return Err(one(Diagnostic::new(
+                "lib.in_use",
+                format!("{} use the library at `{mount}`", shown.join(", ")),
+            )
+            .hint("change them first, or remove with force (they go to todo)")));
+        }
+        self.atomically(|cb| {
+            unbind_mount(&cb.conn, mount, "lib remove").map_err(one)?;
+            let mut todo = Vec::new();
+            for (uk, un, n, m) in users {
+                let reason = format!("lib.removed: `{n}` was removed from `{mount}`");
+                add_todo(&cb.conn, &mut todo, uk, &[(un, m)], &reason).map_err(one)?;
+            }
+            Ok(Removed { names: count, todo })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1555,65 +1642,5 @@ mod tests {
             .map(|d| d.key)
             .collect();
         assert_eq!(keys, ["a", "z"]);
-    }
-}
-
-/// What `remove_lib` did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Removed {
-    /// How many names were unbound.
-    pub names: usize,
-    pub todo: Vec<TodoItem>,
-}
-
-impl Codebase {
-    /// Deletes the names under the top-level `mount` and its rows (namespaces spec §5.6).
-    /// Refused with `lib.in_use` while code outside every mount uses them, unless `force`,
-    /// which puts those users in todo instead. A refusal changes nothing.
-    pub fn remove_lib(&mut self, mount: &str, force: bool) -> Result<Removed, Vec<Diagnostic>> {
-        let one = |d| vec![d];
-        top_level(&self.conn, mount).map_err(one)?;
-        let mounts: Vec<String> = all_libs(&self.conn)
-            .map_err(one)?
-            .into_iter()
-            .map(|l| l.mount)
-            .collect();
-        let mut count = 0;
-        let mut users: Vec<(Kind, String, String, MemberRef)> = Vec::new();
-        for kind in Kind::ALL {
-            for (n, m) in names(&self.conn, kind).map_err(one)? {
-                if !under(mount, &n) {
-                    continue;
-                }
-                count += 1;
-                if kind.is_prop() {
-                    continue;
-                }
-                // Built while the name is still bound.
-                let gone = mention(&self.conn, kind, &n, m).map_err(one)?;
-                for (uk, un) in users_of(&self.conn, &gone, &mounts).map_err(one)? {
-                    users.push((uk, un, n.clone(), m));
-                }
-            }
-        }
-        if !users.is_empty() && !force {
-            let mut shown: Vec<String> = users.iter().map(|u| format!("`{}`", u.1)).collect();
-            shown.sort();
-            shown.dedup();
-            return Err(one(Diagnostic::new(
-                "lib.in_use",
-                format!("{} use the library at `{mount}`", shown.join(", ")),
-            )
-            .hint("change them first, or remove with force (they go to todo)")));
-        }
-        self.atomically(|cb| {
-            unbind_mount(&cb.conn, mount, "lib remove").map_err(one)?;
-            let mut todo = Vec::new();
-            for (uk, un, n, m) in users {
-                let reason = format!("lib.removed: `{n}` was removed from `{mount}`");
-                add_todo(&cb.conn, &mut todo, uk, &[(un, m)], &reason).map_err(one)?;
-            }
-            Ok(Removed { names: count, todo })
-        })
     }
 }

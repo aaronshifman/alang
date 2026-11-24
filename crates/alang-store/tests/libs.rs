@@ -1237,3 +1237,133 @@ fn a_forced_removal_leaves_the_old_members_loadable() {
     c.remove_lib("lib.mylib", true).unwrap();
     assert!(c.term_group(&old).is_ok());
 }
+
+/// A user `geo.area` (with a spec) and `geo.internal.h`, plus the installed library `a`: its
+/// `top` (with a spec), `internal.h` and its own dependency `b`.
+fn listing_fixture() -> Codebase {
+    let mut dev = cb();
+    dev.define("(namespace b)\n(def base 41)").unwrap();
+    let mut a = cb();
+    a.install(
+        &dev.pack("b", None, Some("1")).unwrap(),
+        Some("a.lib.b"),
+        "t",
+    )
+    .unwrap();
+    a.define("(namespace a)\n(def top lib.b.base)").unwrap();
+    a.define("(namespace a)\n(spec top : Int (prop pos (fn (x) (eq x x))))")
+        .unwrap();
+    a.define("(namespace a.internal)\n(def h 1)").unwrap();
+    let mut c = installed(&a.pack("a", None, Some("1")).unwrap(), None);
+    c.define("(namespace geo)\n(def area 1)").unwrap();
+    c.define("(namespace geo)\n(spec area : Int (prop pos (fn (x) (eq x x))))")
+        .unwrap();
+    c.define("(namespace geo.internal)\n(def h 2)").unwrap();
+    c
+}
+
+fn terms(c: &Codebase, l: &Listing) -> Vec<String> {
+    c.list(l)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.kind == Kind::Term)
+        .map(|i| i.name)
+        .collect()
+}
+
+fn lst(prefix: &str, ns: Option<&str>, libs: bool) -> Listing {
+    Listing {
+        prefix: prefix.into(),
+        namespace: ns.map(Into::into),
+        include_libs: libs,
+    }
+}
+
+#[test]
+fn listings_hide_libraries_and_internal_names_by_default() {
+    let c = listing_fixture();
+    assert_eq!(terms(&c, &Listing::default()), ["geo.area"]);
+    assert_eq!(terms(&c, &lst("", None, true)), ["geo.area", "lib.a.top"]);
+    assert_eq!(
+        terms(&c, &lst("", Some("lib.a"), false)),
+        ["lib.a.internal.h", "lib.a.top"]
+    );
+    assert_eq!(
+        terms(&c, &lst("", Some("lib.a.lib.b"), false)),
+        ["lib.a.lib.b.base"]
+    );
+    assert_eq!(
+        terms(&c, &lst("", Some("geo"), false)),
+        ["geo.area", "geo.internal.h"]
+    );
+    // internal names are judged from the given namespace
+    assert_eq!(
+        terms(&c, &lst("", Some("geo.internal"), false)),
+        ["geo.internal.h"]
+    );
+    assert_eq!(
+        terms(&c, &lst("", Some("other"), false)),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_prefix_combines_with_the_defaults() {
+    let c = listing_fixture();
+    assert_eq!(terms(&c, &lst("geo", None, false)), ["geo.area"]);
+    assert_eq!(terms(&c, &lst("lib.a", None, false)), Vec::<String>::new());
+    assert_eq!(terms(&c, &lst("lib.a", None, true)), ["lib.a.top"]);
+    assert_eq!(
+        terms(&c, &lst("lib.a.lib", None, true)),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        terms(&c, &lst("lib.a.i", Some("lib.a"), false)),
+        ["lib.a.internal.h"]
+    );
+}
+
+#[test]
+fn spec_rows_are_judged_by_their_target() {
+    let c = listing_fixture();
+    let specs = |l: &Listing| -> Vec<String> {
+        c.list(l)
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.kind == Kind::Spec)
+            .map(|i| i.name)
+            .collect()
+    };
+    let user = specs(&Listing::default());
+    assert_eq!(user.len(), 1, "{user:?}");
+    assert!(user[0].starts_with("geo.area"));
+    let all = specs(&lst("", None, true));
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all.iter().any(|n| n.starts_with("lib.a.top")));
+    assert_eq!(specs(&lst("", Some("lib.a"), false)).len(), 1);
+}
+
+#[test]
+fn find_in_applies_the_same_filters() {
+    let c = listing_fixture();
+    let names = |pat: &str, l: &Listing| -> Vec<String> {
+        c.find_in(pat, l)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.name)
+            .collect()
+    };
+    assert_eq!(
+        names("Int", &lst("", None, true)),
+        ["geo.area", "lib.a.top"]
+    );
+    assert_eq!(names("Int", &Listing::default()), ["geo.area"]);
+    assert_eq!(
+        names("Int", &lst("", Some("geo"), false)),
+        ["geo.area", "geo.internal.h"]
+    );
+    assert_eq!(
+        names("Int", &lst("", Some("lib.a.lib.b"), false)),
+        ["lib.a.lib.b.base"]
+    );
+}

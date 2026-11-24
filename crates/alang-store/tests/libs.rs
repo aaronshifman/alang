@@ -1169,3 +1169,71 @@ fn users_of_a_removed_data_type_and_its_constructors_are_flagged() {
         "{u:?}"
     );
 }
+
+#[test]
+fn removing_a_used_library_needs_force() {
+    let mut c = user();
+    let ds = c.remove_lib("lib.mylib", false).unwrap_err();
+    assert_eq!(ds[0].code, "lib.in_use");
+    assert!(ds[0].message.contains("`quad`"), "{}", ds[0].message);
+    let r = c.remove_lib("lib.mylib", true).unwrap();
+    assert!(r.names > 0);
+    assert!(
+        r.todo
+            .iter()
+            .any(|t| t.name == "boxed" && t.reason.starts_with("lib.removed: "))
+    );
+    assert!(c.libs().unwrap().is_empty());
+    assert!(c.ls("lib.").unwrap().is_empty());
+    // An unused one goes quietly.
+    let mut c = installed(&lib_v("(* 2 n)", "", "1"), None);
+    assert!(c.remove_lib("lib.mylib", false).unwrap().todo.is_empty());
+    assert_eq!(code(c.remove_lib("lib.mylib", false)), "lib.not_found");
+}
+
+#[test]
+fn a_shared_member_used_through_another_mount_is_not_in_use() {
+    let b1 = b_at("41", "1");
+    let mut c = cb();
+    c.install(&on_b("a", &b1), None, "t").unwrap();
+    c.install(&on_b("c", &b1), None, "t").unwrap();
+    c.define("(def mine (lib.c.lib.b.inc 1))").unwrap();
+    let r = c.remove_lib("lib.a", false).unwrap();
+    assert!(r.todo.is_empty(), "{r:?}");
+    assert_eq!(
+        c.libs()
+            .unwrap()
+            .iter()
+            .filter(|l| l.mount.starts_with("lib.a"))
+            .count(),
+        0
+    );
+    assert!(c.view("lib.c.lib.b.inc").is_ok());
+}
+
+#[test]
+fn only_a_top_level_mount_can_be_removed() {
+    let mut c = cb();
+    c.install(&on_b("a", &b_at("41", "1")), None, "t").unwrap();
+    assert_eq!(code(c.remove_lib("lib.a.lib.b", true)), "lib.read_only");
+    assert_eq!(code(c.remove_lib("lib.nope", true)), "lib.not_found");
+}
+
+#[test]
+fn a_failed_removal_changes_nothing() {
+    let mut c = user();
+    let before = (c.ls("").unwrap(), c.libs().unwrap(), c.todo().unwrap());
+    assert!(c.remove_lib("lib.mylib", false).is_err());
+    assert_eq!(
+        (c.ls("").unwrap(), c.libs().unwrap(), c.todo().unwrap()),
+        before
+    );
+}
+
+#[test]
+fn a_forced_removal_leaves_the_old_members_loadable() {
+    let mut c = user();
+    let old = c.view("quad").unwrap().item.hash;
+    c.remove_lib("lib.mylib", true).unwrap();
+    assert!(c.term_group(&old).is_ok());
+}

@@ -32,7 +32,7 @@ pub use encode::{encode_data_group, encode_data_shape, encode_term_group, encode
 pub use group::{HashedGroup, hash_data_group, hash_term_group};
 pub use hash::Hash;
 pub use hir::*;
-pub use libs::{Bundle, Changed, DepEntry, Lib, Manifest, Upgrade};
+pub use libs::{Bundle, Changed, DepEntry, Lib, Manifest, Removed, Upgrade};
 pub use locks::{Lock, LockState, LockView};
 pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
 pub use prelude::prelude_hash;

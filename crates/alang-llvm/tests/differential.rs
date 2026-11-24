@@ -574,11 +574,12 @@ fn environment_matches_the_interpreter() {
         return;
     }
     let out = same_output(
-        "(def main (fn () (let ((a (println (show (env-var \"HOME\")))) \
+        "(def main (fn () (let ((a (println (show (env-var \"PATH\")))) \
          (b (println (show (env-var \"ALANG_SURELY_UNSET_VAR\"))))) unit)))",
     );
-    assert_eq!(
-        out,
-        format!("(Some {:?})\n(None)\n", std::env::var("HOME").unwrap())
-    );
+    let first = match std::env::var("PATH") {
+        Ok(p) => format!("(Some {p:?})"),
+        Err(_) => "(None)".to_string(),
+    };
+    assert_eq!(out, format!("{first}\n(None)\n"));
 }

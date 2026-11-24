@@ -787,7 +787,8 @@ W rt_p_now_ms(int32_t fid, W u) {
     (void)fid; (void)u;
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return mk_int((int64_t)(t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000);
+    int64_t ns = (int64_t)(t.tv_sec - t0.tv_sec) * 1000000000LL + (int64_t)(t.tv_nsec - t0.tv_nsec);
+    return mk_int(ns / 1000000);
 }
 W rt_p_wall_ms(int32_t fid, W u) {
     (void)fid; (void)u;

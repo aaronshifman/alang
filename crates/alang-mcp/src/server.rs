@@ -56,7 +56,7 @@ Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->flo
   ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
   read-line : (-> Unit (Option String)); read-file : (-> String (Result String IoError));
   write-file append-file : (-> String String (Result Unit IoError)); list-dir : (-> String (Result (Array String) IoError));
-  file-info : (-> String (Result FileInfo IoError)); sleep : (-> Int Unit) (ms); now-ms wall-ms : (-> Unit Int);
+  file-info : (-> String (Result FileInfo IoError)); sleep : (-> Int Unit) (ms; counts toward the timeout); now-ms wall-ms : (-> Unit Int);
   args : (-> Unit (Array String)); env-var : (-> String (Option String)); cwd : (-> Unit String).
   In eval, read-line returns (None), and eprint output comes back as `stderr`.
 A program's entry point has type (-> Unit Unit):

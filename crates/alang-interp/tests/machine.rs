@@ -468,8 +468,11 @@ fn sleeping_past_the_deadline_times_out() {
 
 #[test]
 fn environment_primitives() {
-    let home = std::env::var("HOME").unwrap();
-    assert_eq!(val("", "(env-var \"HOME\")"), format!("(Some {home:?})"));
+    let expect = match std::env::var("PATH") {
+        Ok(p) => format!("(Some {p:?})"),
+        Err(_) => "(None)".to_string(),
+    };
+    assert_eq!(val("", "(env-var \"PATH\")"), expect);
     assert_eq!(val("", "(env-var \"ALANG_SURELY_UNSET_VAR\")"), "(None)");
     assert_eq!(val("", "(env-var \"\")"), "(None)");
     assert_eq!(val("", "(env-var \"A=B\")"), "(None)");

@@ -51,3 +51,17 @@ fn header_bits_marking_and_atomic_rc() {
 fn the_runtime_is_thread_safe() {
     rt_test("threads", &[], &[]);
 }
+
+#[test]
+fn fibers_switch_and_keep_registers() {
+    rt_test("fiber", &[], &[]);
+    // On Apple silicon, also check the x86_64 routine under Rosetta when it is installed.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && Command::new("arch")
+            .args(["-x86_64", "/usr/bin/true"])
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        rt_test("fiber", &["-arch", "x86_64"], &["arch", "-x86_64"]);
+    }
+}

@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -470,6 +471,130 @@ W rt_p_exit(int32_t fid, W n) {
     pthread_mutex_lock(&out_mx);
     out_flush();
     _exit(exit_status(code));
+}
+
+/* ---- fibers ---------------------------------------------------------------------------- */
+/* A fiber's context is its saved stack pointer; ctx_switch saves the callee-saved registers on
+ * the current stack, stores sp in *save, switches to `to` and restores the registers saved there. */
+void ctx_switch(void **save, void *to);
+void fiber_start(void);
+void fiber_main(void *arg);
+/* Nothing starts a fiber yet, but fiber_start must link. A unit test that runs fibers defines its
+ * own fiber_main (a weak symbol cannot be overridden inside one translation unit) and says so
+ * before including this file. Task 5 replaces the stub with the scheduler's entry. */
+#ifndef ALANG_OWN_FIBER_MAIN
+void fiber_main(void *arg) {
+    (void)arg;
+    abort();
+}
+#endif
+#ifdef __APPLE__
+#define ASM_SYM(x) "_" #x
+#else
+#define ASM_SYM(x) #x
+#endif
+#ifdef MAP_NORESERVE
+#define MAP_NORESERVE_ MAP_NORESERVE
+#else
+#define MAP_NORESERVE_ 0
+#endif
+#if defined(__aarch64__)
+__asm__(".text\n.p2align 2\n.globl " ASM_SYM(ctx_switch) "\n" ASM_SYM(ctx_switch) ":\n"
+        "  sub sp, sp, #160\n"
+        "  stp x19, x20, [sp, #0]\n  stp x21, x22, [sp, #16]\n  stp x23, x24, [sp, #32]\n"
+        "  stp x25, x26, [sp, #48]\n  stp x27, x28, [sp, #64]\n  stp x29, x30, [sp, #80]\n"
+        "  stp d8, d9, [sp, #96]\n  stp d10, d11, [sp, #112]\n  stp d12, d13, [sp, #128]\n  stp d14, d15, [sp, #144]\n"
+        "  mov x2, sp\n  str x2, [x0]\n  mov sp, x1\n"
+        "  ldp x19, x20, [sp, #0]\n  ldp x21, x22, [sp, #16]\n  ldp x23, x24, [sp, #32]\n"
+        "  ldp x25, x26, [sp, #48]\n  ldp x27, x28, [sp, #64]\n  ldp x29, x30, [sp, #80]\n"
+        "  ldp d8, d9, [sp, #96]\n  ldp d10, d11, [sp, #112]\n  ldp d12, d13, [sp, #128]\n  ldp d14, d15, [sp, #144]\n"
+        "  add sp, sp, #160\n  ret\n"
+        ".globl " ASM_SYM(fiber_start) "\n" ASM_SYM(fiber_start) ":\n"
+        "  mov x0, x19\n  bl " ASM_SYM(fiber_main) "\n  brk #1\n");
+#elif defined(__x86_64__)
+__asm__(".text\n.globl " ASM_SYM(ctx_switch) "\n" ASM_SYM(ctx_switch) ":\n"
+        "  pushq %rbp\n  pushq %rbx\n  pushq %r12\n  pushq %r13\n  pushq %r14\n  pushq %r15\n"
+        "  movq %rsp, (%rdi)\n  movq %rsi, %rsp\n"
+        "  popq %r15\n  popq %r14\n  popq %r13\n  popq %r12\n  popq %rbx\n  popq %rbp\n  ret\n"
+        ".globl " ASM_SYM(fiber_start) "\n" ASM_SYM(fiber_start) ":\n"
+        "  movq %r12, %rdi\n  call " ASM_SYM(fiber_main) "\n  ud2\n");
+#else
+#error "alang native fibers support aarch64 and x86_64"
+#endif
+
+#define ROOT_STACK ((size_t)1 << 30)  /* the root task: main's depth is unchanged (A1) */
+#define TASK_STACK ((size_t)64 << 20) /* a spawned task (A1) */
+#define STACK_POOL 64
+typedef struct Stack {
+    char *base;
+    size_t size;
+    struct Stack *next;
+} Stack;
+static Stack *stack_pool;
+static int stack_pooled;
+static pthread_mutex_t stack_mx = PTHREAD_MUTEX_INITIALIZER;
+
+/* The initial frame of a new fiber: its first switch "returns" into fiber_start with `arg`
+ * in a callee-saved register (x19 / r12), which fiber_start passes to fiber_main. */
+#if defined(__aarch64__)
+static void *fiber_init(Stack *s, void *arg) {
+    uint64_t *sp = (uint64_t *)(((uintptr_t)(s->base + s->size) & ~(uintptr_t)15) - 160);
+    memset(sp, 0, 160);
+    sp[0] = (uint64_t)(uintptr_t)arg;          /* x19 */
+    sp[11] = (uint64_t)(uintptr_t)fiber_start; /* x30 */
+    return sp;
+}
+#else
+/* fiber_start is entered with rsp % 16 == 0, so its call leaves fiber_main aligned. */
+static void *fiber_init(Stack *s, void *arg) {
+    uint64_t *sp = (uint64_t *)((uintptr_t)(s->base + s->size) & ~(uintptr_t)15);
+    *--sp = 0;
+    *--sp = (uint64_t)(uintptr_t)fiber_start;
+    *--sp = 0; /* rbp */
+    *--sp = 0; /* rbx */
+    *--sp = (uint64_t)(uintptr_t)arg; /* r12 */
+    *--sp = 0; /* r13 */
+    *--sp = 0; /* r14 */
+    *--sp = 0; /* r15 */
+    return sp;
+}
+#endif
+
+/* A stack of `size` bytes with a PROT_NONE guard page at its low end; the OS commits pages as they
+ * are touched. Task stacks come from the pool when it has one. */
+static Stack *stack_get(size_t size) {
+    if (size == TASK_STACK) {
+        pthread_mutex_lock(&stack_mx);
+        Stack *p = stack_pool;
+        if (p) {
+            stack_pool = p->next;
+            stack_pooled--;
+        }
+        pthread_mutex_unlock(&stack_mx);
+        if (p) return p;
+    }
+    Stack *s = malloc(sizeof *s);
+    if (!s) OOM(-1);
+    s->base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE_, -1, 0);
+    if (s->base == MAP_FAILED) rt_fault(-1, "eval.out_of_memory", "mapping a task stack of %zu bytes failed", size);
+    mprotect(s->base, (size_t)getpagesize(), PROT_NONE);
+    s->size = size;
+    return s;
+}
+static void stack_put(Stack *s) {
+    if (s->size == TASK_STACK) {
+        pthread_mutex_lock(&stack_mx);
+        if (stack_pooled < STACK_POOL) {
+            s->next = stack_pool;
+            stack_pool = s;
+            stack_pooled++;
+            s = NULL;
+        }
+        pthread_mutex_unlock(&stack_mx);
+        if (!s) return;
+    }
+    munmap(s->base, s->size);
+    free(s);
 }
 
 /* ---- process -------------------------------------------------------------------------- */

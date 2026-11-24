@@ -917,3 +917,45 @@ fn a_namespace_holds_only_namespaced_names() {
     // An atomic name with a `.` is still fine at the root.
     c.define("(def ++. (fn (a b) a))").unwrap();
 }
+
+#[test]
+fn rename_namespace_keeps_a_locked_rows_approved_source_in_step() {
+    let mut c = cb();
+    c.define("(namespace geo)\n(def twice (fn (x) (* 2 x)))")
+        .unwrap();
+    c.define("(law twice-even (fn (x) (eq (% (geo.twice x) 2) 0)))")
+        .unwrap();
+    c.lock("twice-even").unwrap();
+    // The law stays put, so the namespace moves; its approved source follows the new name.
+    c.rename_namespace("geo", "num").unwrap();
+    let v = c.lock_view(Kind::Law, "twice-even").unwrap().unwrap();
+    assert_eq!(v.state, LockState::Locked);
+    let approved = v.approved_source.unwrap();
+    assert!(approved.contains("num.twice"), "{approved}");
+    assert!(!approved.contains("geo.twice"), "{approved}");
+    // ...and it is still unchanged when resubmitted as it now stands.
+    c.update(
+        "twice-even",
+        "(use num)\n(law twice-even (fn (x) (eq (% (twice x) 2) 0)))",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rename_namespace_refuses_while_a_row_in_it_is_locked() {
+    let mut c = cb();
+    c.define(
+        "(namespace geo)\n(def twice (fn (x) (* 2 x)))\n\
+         (spec twice : (-> Int Int) (prop even (fn (x) (eq (% (twice x) 2) 0))))\n\
+         (law twice-pos (fn (x) (eq (twice 0) 0)))",
+    )
+    .unwrap();
+    for locked in ["geo.twice", "geo.twice-pos"] {
+        c.lock(locked).unwrap();
+        let ds = c.rename_namespace("geo", "num").unwrap_err();
+        assert_eq!(ds[0].code, "spec.locked", "{locked}: {ds:?}");
+        assert!(ds[0].message.contains(locked), "{}", ds[0].message);
+        c.unlock(locked).unwrap();
+    }
+    c.rename_namespace("geo", "num").unwrap();
+}

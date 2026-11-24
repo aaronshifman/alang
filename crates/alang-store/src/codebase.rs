@@ -19,8 +19,8 @@ use crate::decode::{decode_data_group, decode_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
 use crate::locks::{
-    lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename, rename_lock,
-    set_lock_source,
+    all_locks, lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename,
+    rename_lock, set_lock_source,
 };
 use crate::notes;
 use crate::props::{
@@ -1455,6 +1455,13 @@ impl Codebase {
                 format!("nothing is in the namespace `{old}`"),
             )));
         }
+        // Locks are a human's intent about a row under its name: a locked row (or a drifted
+        // lock whose row is gone) is never moved, as `rename` never renames one.
+        for l in all_locks(&tx).map_err(one)? {
+            if moved(l.kind, &l.name).is_some() {
+                refuse_locked_rename(&tx, l.kind, &l.name).map_err(one)?;
+            }
+        }
         // A name taken at the destination by its own kind or one that shares its names (terms
         // and laws; laws and spec rows). `new` isn't nested in `old`, so no destination is
         // itself moved.
@@ -1555,10 +1562,22 @@ impl Codebase {
             rename_todo(&tx, *kind, from, to).map_err(one)?;
             notes::rename_notes(&tx, *kind, from, to).map_err(one)?;
         }
-        // What's left are the bindings that stay put.
+        // What's left are the bindings that stay put. A locked one's approved source follows
+        // the moved names it mentions, as `rename` keeps it in step.
         for ((kind, n), (src, new_src)) in &sources {
             if src != new_src {
                 set_name_source(&tx, *kind, n, new_src).map_err(one)?;
+            }
+            if let Some(approved) = lock_source(&tx, *kind, n).map_err(one)? {
+                let form = parse_forms(&approved)
+                    .ok()
+                    .and_then(|fs| fs.into_iter().next())
+                    .ok_or_else(|| one(internal("a lock's approved source does not parse")))?;
+                let to = map_form(&form, &mut rename).expect("renaming a namespace never fails");
+                let to = to.to_sexpr().to_string();
+                if to != approved {
+                    set_lock_source(&tx, *kind, n, &to).map_err(one)?;
+                }
             }
         }
         tx.commit().map_err(|e| one(internal(e)))?;

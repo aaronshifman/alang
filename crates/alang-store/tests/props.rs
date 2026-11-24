@@ -667,3 +667,17 @@ fn renaming_a_data_type_rewrites_a_laws_annotations() {
     );
     assert!(u.todo.is_empty(), "{:?}", u.todo);
 }
+
+#[test]
+fn a_spec_on_a_built_in_is_refused() {
+    let mut c = cb();
+    let ds = c
+        .define("(spec not : (-> Bool Bool) (prop flips (fn (b) (eq (not (not b)) b))))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "store.invalid_name");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some("built-ins cannot be redefined, so no definition could implement this spec")
+    );
+    assert!(c.props().unwrap().is_empty());
+}

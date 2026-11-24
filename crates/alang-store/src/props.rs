@@ -373,6 +373,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             _ => None,
         })
         .collect();
+    let builtins = Env::new().builtins;
     for f in forms {
         let (kind, name) = match f {
             Form::Spec(s) => (Kind::Spec, s.name.as_str()),
@@ -401,6 +402,17 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
                 )
                 .at_path(&path)
                 .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
+            );
+            continue;
+        }
+        if kind == Kind::Spec && builtins.contains_key(name) {
+            errs.push(
+                Diagnostic::new(
+                    "store.invalid_name",
+                    format!("`{name}` is a built-in function"),
+                )
+                .at_path(&path)
+                .hint("built-ins cannot be redefined, so no definition could implement this spec"),
             );
             continue;
         }

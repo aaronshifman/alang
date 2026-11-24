@@ -48,6 +48,8 @@ impl Session {
     fn start(codebase: &Path) -> Session {
         let mut child = Command::new(ALANG)
             .args(["serve", "--codebase", codebase.to_str().unwrap()])
+            // A generous check budget, so a slow machine never turns a verdict into `unchecked`.
+            .env("ALANG_CHECK_TIME_MS", "60000")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

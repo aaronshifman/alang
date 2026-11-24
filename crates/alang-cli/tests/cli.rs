@@ -20,7 +20,12 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn alang(args: &[&str]) -> Output {
-    Command::new(ALANG).args(args).output().unwrap()
+    // A generous check budget, so a slow machine never turns a verdict into `unchecked`.
+    Command::new(ALANG)
+        .args(args)
+        .env("ALANG_CHECK_TIME_MS", "60000")
+        .output()
+        .unwrap()
 }
 
 fn stdout(o: &Output) -> String {

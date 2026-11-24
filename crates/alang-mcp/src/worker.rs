@@ -4,6 +4,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use alang_interp::Expansions;
 use alang_store::Codebase;
@@ -20,6 +21,29 @@ pub struct State {
     pub dir: PathBuf,
     /// The codebase file, as given (a build must not overwrite it).
     pub path: PathBuf,
+    /// Overrides every check's wall-clock budget (in define, update and `check`) when set.
+    /// Read from `ALANG_CHECK_TIME_MS` when the worker starts; tests set it high so that a slow
+    /// machine never turns a verdict into `unchecked`.
+    pub check_time: Option<Duration>,
+}
+
+/// The environment variable that sets [`State::check_time`], in milliseconds.
+pub const CHECK_TIME_VAR: &str = "ALANG_CHECK_TIME_MS";
+
+fn check_time_from_env() -> Option<Duration> {
+    std::env::var(CHECK_TIME_VAR)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(Duration::from_millis)
+}
+
+impl State {
+    /// `default`, or the override in [`State::check_time`].
+    pub fn check_budget(&self, default: Duration) -> Duration {
+        self.check_time.unwrap_or(default)
+    }
 }
 
 type Job = Box<dyn FnOnce(&mut State) -> Reply + Send>;
@@ -62,6 +86,7 @@ impl Worker {
                             cache: Expansions::default(),
                             dir,
                             path: path.clone(),
+                            check_time: check_time_from_env(),
                         }
                     }
                     Err(d) => {

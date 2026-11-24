@@ -21,8 +21,17 @@ fn cb(extra: &str) -> Codebase {
     c
 }
 
+/// The default config with a generous deadline, so that a slow machine never turns a verdict
+/// into `Unchecked`. Tests of the deadline set `time` themselves.
+fn generous() -> CheckConfig {
+    CheckConfig {
+        time: Duration::from_secs(60),
+        ..CheckConfig::default()
+    }
+}
+
 fn run(c: &mut Codebase, scope: Scope) -> Vec<alang_check::CheckResult> {
-    check(c, &scope, &CheckConfig::default()).unwrap()
+    check(c, &scope, &generous()).unwrap()
 }
 
 #[test]
@@ -123,7 +132,7 @@ fn out_of_time_is_unchecked_and_not_cached() {
     let mut c = cb("(law t (fn (n) (eq n n)))");
     let cfg = CheckConfig {
         time: Duration::ZERO,
-        ..CheckConfig::default()
+        ..generous()
     };
     let r = check(&mut c, &Scope::Stale, &cfg).unwrap();
     assert_eq!(r[0].status, Status::Unchecked);
@@ -133,21 +142,16 @@ fn out_of_time_is_unchecked_and_not_cached() {
 #[test]
 fn named_checks_and_seeds() {
     let mut c = cb("(law t (fn (n) (eq n n)))\n(law u (fn () true))");
-    let r = check(&mut c, &Scope::Named("u".into()), &CheckConfig::default()).unwrap();
+    let r = check(&mut c, &Scope::Named("u".into()), &generous()).unwrap();
     assert_eq!((r.len(), r[0].trials), (1, 1));
     let cfg = CheckConfig {
         seed: Seed::Fixed(5),
         trials: 300,
-        ..CheckConfig::default()
+        ..generous()
     };
     let r = check(&mut c, &Scope::Named("t".into()), &cfg).unwrap();
     assert_eq!((r[0].seed, r[0].trials), (5, 300));
-    let e = check(
-        &mut c,
-        &Scope::Named("nope".into()),
-        &CheckConfig::default(),
-    )
-    .unwrap_err();
+    let e = check(&mut c, &Scope::Named("nope".into()), &generous()).unwrap_err();
     assert_eq!(e.code, "store.not_found");
 }
 
@@ -177,10 +181,10 @@ fn shrinking_never_moves_into_a_hang() {
     let cfg = CheckConfig {
         trial: Config {
             max_steps: 50_000,
-            ..CheckConfig::default().trial
+            ..generous().trial
         },
         time: Duration::from_secs(30),
-        ..CheckConfig::default()
+        ..generous()
     };
     // Generation starts at `0`, which really does hang; a remembered `200` runs first instead,
     // so the failure found is `false`, and shrinking it passes through hanging candidates.
@@ -219,7 +223,7 @@ fn the_deadline_never_turns_into_a_cached_budget_failure() {
     let t0 = Instant::now();
     let cfg1 = CheckConfig {
         trials: 1,
-        ..CheckConfig::default()
+        ..generous()
     };
     assert_eq!(
         check(&mut c, &Scope::Stale, &cfg1).unwrap()[0].status,
@@ -232,7 +236,7 @@ fn the_deadline_never_turns_into_a_cached_budget_failure() {
         ));
         let cfg = CheckConfig {
             time: one.mul_f64(factor),
-            ..CheckConfig::default()
+            ..generous()
         };
         let r = check(&mut c, &Scope::Stale, &cfg).unwrap();
         assert_ne!(r[0].status, Status::BudgetExceeded, "x{factor}: {r:?}");
@@ -247,7 +251,7 @@ fn more_trials_rerun_a_passed_property() {
     let mut c = cb("(law t (fn (n) (eq n n)))");
     let cfg = CheckConfig {
         trials: 10,
-        ..CheckConfig::default()
+        ..generous()
     };
     let r = check(&mut c, &Scope::Stale, &cfg).unwrap();
     assert_eq!((r[0].status, r[0].trials), (Status::Passed, 10));
@@ -275,7 +279,7 @@ fn a_random_seed_always_reruns() {
     run(&mut c, Scope::Stale);
     let cfg = CheckConfig {
         seed: Seed::Random,
-        ..CheckConfig::default()
+        ..generous()
     };
     let r = check(&mut c, &Scope::Stale, &cfg).unwrap();
     assert_eq!((r.len(), r[0].status), (1, Status::Passed));
@@ -308,7 +312,7 @@ fn verdicts_that_need_no_run_ignore_the_deadline() {
     let mut c = cb(REV_SPEC);
     let cfg = CheckConfig {
         time: Duration::ZERO,
-        ..CheckConfig::default()
+        ..generous()
     };
     assert_eq!(
         check(&mut c, &Scope::Stale, &cfg).unwrap()[0].status,

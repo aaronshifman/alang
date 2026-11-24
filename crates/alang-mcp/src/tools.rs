@@ -249,7 +249,11 @@ fn checks_or_unchecked(r: std::thread::Result<Result<Vec<CheckResult>, Diagnosti
 /// Runs the properties a mutation left without a cached result, and reports the cached results
 /// of those `scope` touched. Never fails.
 fn mutation_checks(st: &mut State, scope: Scope) -> Value {
-    let cfg = CheckConfig::default();
+    let default = CheckConfig::default();
+    let cfg = CheckConfig {
+        time: st.check_budget(default.time),
+        ..default
+    };
     checks_or_unchecked(catch_unwind(AssertUnwindSafe(|| {
         alang_check::check(&mut st.cb, &scope, &cfg)
     })))
@@ -284,7 +288,7 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
 
 pub fn check(st: &mut State, p: CheckParams) -> Reply {
     let mut cfg = CheckConfig {
-        time: Duration::from_secs(30),
+        time: st.check_budget(Duration::from_secs(30)),
         ..CheckConfig::default()
     };
     if let Some(n) = p.trials {

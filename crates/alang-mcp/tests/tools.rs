@@ -32,6 +32,13 @@ fn fx() -> Fx {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let w = Worker::open(dir.join("code.db")).unwrap();
+    // A generous check budget (as `ALANG_CHECK_TIME_MS` would set), so a slow machine never
+    // turns a verdict into `unchecked`.
+    w.call_blocking(|st| {
+        st.check_time = Some(std::time::Duration::from_secs(60));
+        Ok(Value::Null)
+    })
+    .unwrap();
     Fx { dir, w }
 }
 

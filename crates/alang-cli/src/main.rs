@@ -182,7 +182,13 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
         let mut lines: Vec<String> = d.items.iter().map(item_line).collect();
         // The definitions are committed; a failing check must not turn that into an error.
         let scope = alang_check::Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
-        match alang_check::check(&mut st.cb, &scope, &alang_check::CheckConfig::default()) {
+        // `ALANG_CHECK_TIME_MS` overrides the budget (see `State::check_time`).
+        let default = alang_check::CheckConfig::default();
+        let cfg = alang_check::CheckConfig {
+            time: st.check_budget(default.time),
+            ..default
+        };
+        match alang_check::check(&mut st.cb, &scope, &cfg) {
             Ok(rs) => lines.extend(rs.iter().map(check_line)),
             Err(e) => lines.push(format!("checks: unchecked ({}: {})", e.code, e.message)),
         }
@@ -268,6 +274,11 @@ fn check(
     let scope = name.map_or(Scope::All, Scope::Named);
     let w = open_existing(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
+        // `ALANG_CHECK_TIME_MS` overrides the budget (see `State::check_time`).
+        let cfg = CheckConfig {
+            time: st.check_budget(cfg.time),
+            ..cfg
+        };
         let rs = alang_check::check(&mut st.cb, &scope, &cfg).map_err(|d| vec![d])?;
         let failed = rs.iter().any(|r| r.status != Status::Passed);
         Ok(json!({ "lines": rs.iter().map(check_line).collect::<Vec<_>>(), "failed": failed }))

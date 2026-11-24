@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::time::Duration;
 
 use alang_syntax::{
     AstPath, CtorDecl, Diagnostic, Form, TopLevel, Type as SType, is_ctor_name, is_valid_symbol,
@@ -864,8 +865,16 @@ fn rename_lock_source(
 }
 
 impl Codebase {
+    /// Another process (a CLI write, say) may hold the image's write lock, for instance while
+    /// adequacy runs a long `scratch`. Wait for it rather than failing at once with "database is
+    /// locked", which would make adequacy silently drop mutants.
+    fn wait_when_busy(conn: &Connection) -> Result<(), Diagnostic> {
+        conn.busy_timeout(Duration::from_secs(5)).map_err(internal)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
         let conn = Connection::open(path).map_err(internal)?;
+        Self::wait_when_busy(&conn)?;
         init(&conn)?;
         crate::prelude::ensure(&conn)?;
         Ok(Codebase { conn })
@@ -873,6 +882,7 @@ impl Codebase {
 
     pub fn open_in_memory() -> Result<Codebase, Diagnostic> {
         let conn = Connection::open_in_memory().map_err(internal)?;
+        Self::wait_when_busy(&conn)?;
         init(&conn)?;
         crate::prelude::ensure(&conn)?;
         Ok(Codebase { conn })

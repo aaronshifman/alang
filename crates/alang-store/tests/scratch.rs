@@ -113,10 +113,74 @@ fn adequacy_results_are_cached() {
         hash: Hash::of(b"impl"),
         idx: 0,
     };
-    assert_eq!(c.adequacy_record(key, m).unwrap(), None);
-    c.record_adequacy(key, m, 100, "{\"x\":1}").unwrap();
+    assert_eq!(c.adequacy_record(key, m, "cfg1").unwrap(), None);
+    c.record_adequacy(key, m, "cfg1", 100, "{\"x\":1}").unwrap();
     assert_eq!(
-        c.adequacy_record(key, m).unwrap(),
+        c.adequacy_record(key, m, "cfg1").unwrap(),
         Some((100, "{\"x\":1}".to_string()))
     );
+    // A different config fingerprint is a miss.
+    assert_eq!(c.adequacy_record(key, m, "cfg2").unwrap(), None);
+}
+
+#[test]
+fn recording_adequacy_again_replaces_the_record() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let key = Hash::of(b"key");
+    let m = MemberRef {
+        hash: Hash::of(b"impl"),
+        idx: 0,
+    };
+    c.record_adequacy(key, m, "cfg", 100, "{\"x\":1}").unwrap();
+    c.record_adequacy(key, m, "cfg", 200, "{\"x\":2}").unwrap();
+    assert_eq!(
+        c.adequacy_record(key, m, "cfg").unwrap(),
+        Some((200, "{\"x\":2}".to_string()))
+    );
+    // A record under a new config replaces the old one too.
+    c.record_adequacy(key, m, "new", 50, "{\"x\":3}").unwrap();
+    assert_eq!(c.adequacy_record(key, m, "cfg").unwrap(), None);
+    assert_eq!(
+        c.adequacy_record(key, m, "new").unwrap(),
+        Some((50, "{\"x\":3}".to_string()))
+    );
+}
+
+#[test]
+fn nested_scratch_discards_inner_writes_and_keeps_outer_ones_until_it_ends() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(BASE).unwrap();
+    c.scratch(|c| {
+        c.define("(def outer 1)").unwrap();
+        c.scratch(|c| {
+            c.define("(def inner 2)").unwrap();
+            assert!(c.view("outer").is_ok());
+            assert!(c.view("inner").is_ok());
+        })
+        .unwrap();
+        assert!(c.view("inner").is_err());
+        assert!(c.view("outer").is_ok());
+        c.define("(def later 3)").unwrap();
+        assert!(c.view("later").is_ok());
+    })
+    .unwrap();
+    for n in ["outer", "inner", "later"] {
+        assert!(c.view(n).is_err(), "{n} survived the scratch");
+    }
+    c.define("(def kept 4)").unwrap();
+    assert!(c.view("kept").is_ok());
+}
+
+#[test]
+fn a_failing_callback_still_rolls_back() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(BASE).unwrap();
+    let r: Result<(), String> = c
+        .scratch(|c| {
+            c.define("(def gone 1)").unwrap();
+            Err("mutant failed".to_string())
+        })
+        .unwrap();
+    assert_eq!(r, Err("mutant failed".to_string()));
+    assert!(c.view("gone").is_err());
 }

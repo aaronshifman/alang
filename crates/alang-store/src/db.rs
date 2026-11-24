@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS locks (
   kind TEXT NOT NULL, name TEXT NOT NULL, at_hash BLOB NOT NULL, at_idx INTEGER NOT NULL,
   locked_at TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY (kind, name));
 CREATE TABLE IF NOT EXISTS adequacy (
-  spec_key BLOB NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
+  spec_key BLOB NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL, config TEXT NOT NULL,
   trials INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (spec_key, impl_hash, impl_idx));
 ";
 

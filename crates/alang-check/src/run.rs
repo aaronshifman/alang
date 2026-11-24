@@ -219,8 +219,23 @@ fn select(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
     Ok(chosen)
 }
 
+const NEEDS_WORK: &str = "it needs work first; see todo";
+
+/// Whether `r` is a verdict worth caching. `Unchecked` is not one; neither is a wall-clock
+/// timeout (not deterministic) or an `internal` fault (a checker bug, not a verdict).
+fn recordable(r: &CheckResult) -> bool {
+    r.status != Status::Unchecked
+        && !r
+            .fault
+            .as_deref()
+            .is_some_and(|f| f.starts_with("eval.timeout") || f.starts_with("internal"))
+}
+
 /// Checks the properties in `scope`, running those whose cached result is missing (or passed
 /// with fewer trials, or when a seed is given), and records what ran.
+///
+/// A record is keyed by the property and implementation members only, not by `cfg.trial`'s
+/// interpreter limits: a result found under one step limit is reused under another.
 pub fn check(
     cb: &mut Codebase,
     scope: &Scope,
@@ -232,13 +247,7 @@ pub fn check(
     let mut out = Vec::new();
     for p in &selected {
         if needs_work(cb, p)? {
-            out.push(result(
-                p,
-                Status::Unchecked,
-                Some("it needs work first; see todo".into()),
-                0,
-                0,
-            ));
+            out.push(result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0));
             continue;
         }
         let imp = cb.implementation(p)?;
@@ -256,10 +265,6 @@ pub fn check(
             }
             continue;
         }
-        if Instant::now() >= deadline {
-            out.push(result(p, Status::Unchecked, None, 0, 0));
-            continue;
-        }
         let r = match &imp {
             Implementation::Missing => result(p, Status::Unimplemented, None, 0, 0),
             Implementation::Mismatch {
@@ -274,10 +279,14 @@ pub fn check(
                 0,
             ),
             Implementation::Law | Implementation::Term(_) => {
-                run_prop(cb, &cx, p, implementation, cfg, deadline)?
+                if Instant::now() >= deadline {
+                    result(p, Status::Unchecked, None, 0, 0)
+                } else {
+                    run_prop(cb, &cx, p, implementation, cfg, deadline)?
+                }
             }
         };
-        if r.status != Status::Unchecked {
+        if recordable(&r) {
             cb.record_check(&to_record(p, implementation, &r))?;
         }
         out.push(r);
@@ -286,10 +295,14 @@ pub fn check(
 }
 
 /// The cached results for `name` (a spec's definition, a property or a law), without running
-/// anything: `Unchecked` where there is none.
+/// anything: `Unchecked` where there is none, or where its owner needs work first.
 pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic> {
     let mut out = Vec::new();
     for p in select(cb, &Scope::Named(name.to_string()))? {
+        if needs_work(cb, &p)? {
+            out.push(result(&p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0));
+            continue;
+        }
         let implementation = implementation_member(&cb.implementation(&p)?);
         out.push(match cb.check_record(p.member, implementation)? {
             Some(r) => from_record(&p, &r),
@@ -297,6 +310,11 @@ pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic>
         });
     }
     Ok(out)
+}
+
+/// The fault code of a trial's fault: the text before the first `:`.
+fn code(f: &str) -> &str {
+    f.split(':').next().unwrap_or(f)
 }
 
 fn run_prop(
@@ -344,14 +362,31 @@ fn run_prop(
         Seed::Fixed(s) => s,
         Seed::Random => random_seed(),
     };
-    let harness = match Harness::new(cb, cx, p.member, implementation, &extra, &cfg.trial) {
+    // Lowering may evaluate (expansions), so it too stops at the call's deadline.
+    let lower_cfg = Config {
+        timeout: cfg
+            .trial
+            .timeout
+            .min(deadline.saturating_duration_since(Instant::now())),
+        ..cfg.trial.clone()
+    };
+    let harness = match Harness::new(cb, cx, p.member, implementation, &extra, &lower_cfg) {
         Ok(h) => h,
         Err(ds) => {
             let fault = ds.first().map(|d| format!("{}: {}", d.code, d.message));
+            if Instant::now() >= deadline
+                && fault.as_deref().is_some_and(|f| code(f) == "eval.timeout")
+            {
+                return Ok(result(p, Status::Unchecked, None, seed, 0));
+            }
             return Ok(result(p, Status::Failed, fault, seed, 0));
         }
     };
     let unchecked = || result(p, Status::Unchecked, None, seed, 0);
+    // A trial cut short by the call's own deadline says nothing about the property.
+    let out_of_time = |t: &Trial| {
+        matches!(t, Trial::Budget(f) if code(f) == "eval.timeout") && Instant::now() >= deadline
+    };
     // A property without real inputs (none, or only `unit`) is an example: it runs once.
     let trials = if tys.iter().all(|t| *t == Ty::unit()) {
         1
@@ -369,6 +404,9 @@ fn run_prop(
             return Ok(unchecked());
         }
         let t = harness.run(&args, deadline);
+        if out_of_time(&t) {
+            return Ok(unchecked());
+        }
         if t != Trial::Pass {
             failure = Some((args, t));
             break;
@@ -384,7 +422,7 @@ fn run_prop(
             let size = if trials == 1 {
                 cfg.max_size
             } else {
-                i * cfg.max_size / (trials - 1)
+                (u64::from(i) * u64::from(cfg.max_size) / u64::from(trials - 1)) as u32
             };
             let args = match tys
                 .iter()
@@ -404,6 +442,9 @@ fn run_prop(
             };
             ran += 1;
             let t = harness.run(&args, deadline);
+            if out_of_time(&t) {
+                return Ok(unchecked());
+            }
             if t != Trial::Pass {
                 failure = Some((args, t));
                 break;
@@ -413,21 +454,39 @@ fn run_prop(
     let Some((args, first)) = failure else {
         return Ok(result(p, Status::Passed, None, seed, trials));
     };
-    // A budget failure caused by the call's own deadline says nothing about the property.
-    if Instant::now() >= deadline {
-        return Ok(unchecked());
-    }
-    // Each try of a budget failure costs a whole budget, so it is reported as found.
+    // Each try of a budget failure costs a whole budget, so it is reported as found. Otherwise
+    // a candidate is accepted only if it fails the same way: `false`, or the same fault code.
     let (small, last) = if matches!(first, Trial::Budget(_)) {
         (args, first)
     } else {
-        let small = shrink(&g, &tys, args, cfg.shrink_limit, &mut |a| {
-            Instant::now() < deadline && harness.run(a, deadline) != Trial::Pass
-        });
-        let last = match harness.run(&small, deadline) {
-            Trial::Pass => first,
-            t => t,
+        let want = match &first {
+            Trial::Fail(Some(f)) => Some(code(f).to_string()),
+            _ => None,
         };
+        let mut last = first.clone();
+        let mut timed_out = false;
+        let small = shrink(&g, &tys, args, cfg.shrink_limit, &mut |a| {
+            if timed_out || Instant::now() >= deadline {
+                return false;
+            }
+            let t = harness.run(a, deadline);
+            if out_of_time(&t) {
+                timed_out = true;
+                return false;
+            }
+            let ok = match (&t, &want) {
+                (Trial::Fail(_), None) => true,
+                (Trial::Fail(Some(f)), Some(w)) => code(f) == w,
+                _ => false,
+            };
+            if ok {
+                last = t;
+            }
+            ok
+        });
+        if timed_out {
+            return Ok(unchecked());
+        }
         (small, last)
     };
     let (status, fault) = match last {

@@ -1,5 +1,6 @@
 //! One property, lowered once, run against inputs in a fresh interpreter heap per trial.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use alang_interp::{
@@ -24,8 +25,12 @@ pub enum Trial {
     Budget(String),
 }
 
+/// A constructor id in a program's table, by data type and constructor name.
+type CtorIds = HashMap<((Hash, u32), String), u32>;
+
 pub struct Harness {
     prog: Program,
+    ctors: CtorIds,
     config: Config,
 }
 
@@ -81,8 +86,15 @@ impl Harness {
             &mut CapturedIo::with_limit(0),
             &mut Expansions::default(),
         )?;
+        let ctors = prog
+            .ctors
+            .iter()
+            .enumerate()
+            .map(|(i, c)| ((c.ty, c.name.clone()), i as u32))
+            .collect();
         Ok(Harness {
             prog,
+            ctors,
             config: config.clone(),
         })
     }
@@ -93,14 +105,14 @@ impl Harness {
         cfg.timeout = cfg
             .timeout
             .min(deadline.saturating_duration_since(Instant::now()));
-        let prog = &self.prog;
+        let ctors = &self.ctors;
         let build = |heap: &mut Heap| {
             args.iter()
-                .map(|a| word(heap, prog, a))
+                .map(|a| word(heap, ctors, a))
                 .collect::<Result<Vec<_>, Fault>>()
         };
         let (r, _heap) = run_applied(
-            prog,
+            &self.prog,
             &mut CapturedIo::with_limit(0),
             &cfg,
             &mut Budget::new(&cfg),
@@ -123,8 +135,8 @@ impl Harness {
     }
 }
 
-/// `v` as an owned word in `heap`, with constructors numbered by `prog`'s table.
-fn word(heap: &mut Heap, prog: &Program, v: &Val) -> Result<Word, Fault> {
+/// `v` as an owned word in `heap`, with constructors numbered by the program's table `ctors`.
+fn word(heap: &mut Heap, ctors: &CtorIds, v: &Val) -> Result<Word, Fault> {
     Ok(match v {
         Val::Unit => Word::UNIT,
         Val::Bool(b) => Word::bool(*b),
@@ -135,24 +147,20 @@ fn word(heap: &mut Heap, prog: &Program, v: &Val) -> Result<Word, Fault> {
         Val::Array(xs) => {
             let ws = xs
                 .iter()
-                .map(|x| word(heap, prog, x))
+                .map(|x| word(heap, ctors, x))
                 .collect::<Result<_, _>>()?;
             heap.alloc(Obj::Array(ws))
         }
         Val::Ctor { ty, name, args } => {
-            let id = prog
-                .ctors
-                .iter()
-                .position(|c| c.ty == *ty && &c.name == name)
-                .ok_or_else(|| {
-                    Fault::internal(format!("constructor `{name}` is not in the program"))
-                })? as u32;
+            let id = *ctors.get(&(*ty, name.clone())).ok_or_else(|| {
+                Fault::internal(format!("constructor `{name}` is not in the program"))
+            })?;
             if args.is_empty() {
                 Word::ctor(id)
             } else {
                 let fields = args
                     .iter()
-                    .map(|a| word(heap, prog, a))
+                    .map(|a| word(heap, ctors, a))
                     .collect::<Result<_, _>>()?;
                 heap.alloc(Obj::Ctor { tag: id, fields })
             }

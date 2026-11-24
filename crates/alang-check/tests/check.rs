@@ -1,6 +1,8 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use alang_check::{CheckConfig, Scope, Seed, Status, check};
+use alang_check::val::{Val, args_json};
+use alang_check::{CheckConfig, Scope, Seed, Status, cached, check};
+use alang_interp::Config;
 use alang_store::Codebase;
 
 const BASE: &str = "(data (List a) (Nil) (Cons a (List a)))
@@ -163,4 +165,139 @@ fn a_target_in_stored_todo_is_not_checked() {
     assert_eq!(r[0].fault.as_deref(), Some("it needs work first; see todo"));
     // Nothing was recorded: it is still stale.
     assert_eq!(run(&mut c, Scope::Stale)[0].status, Status::Unchecked);
+}
+
+const SPIN: &str = "(def spin (fn (n) (spin n)))";
+
+#[test]
+fn shrinking_never_moves_into_a_hang() {
+    let mut c = cb(&format!(
+        "{SPIN}\n(law p (fn (n) (if (< n 50) (the Bool (spin n)) false)))"
+    ));
+    let cfg = CheckConfig {
+        trial: Config {
+            max_steps: 50_000,
+            ..CheckConfig::default().trial
+        },
+        time: Duration::from_secs(30),
+        ..CheckConfig::default()
+    };
+    // Generation starts at `0`, which really does hang; a remembered `200` runs first instead,
+    // so the failure found is `false`, and shrinking it passes through hanging candidates.
+    let p = c.props().unwrap().remove(0);
+    c.remember_counterexample(p.member, &args_json(&[Val::Int(200)]))
+        .unwrap();
+    let r = check(&mut c, &Scope::Stale, &cfg).unwrap();
+    assert_eq!((r[0].status, r[0].trials), (Status::Failed, 0), "{r:?}");
+    assert_eq!(r[0].counterexample, Some(vec!["50".to_string()]));
+}
+
+/// Counts down from `k`: about `k` iterations, then `false`.
+const COUNT: &str = "(def count (fn (k) (if (< k 1) false (count (- k 1)))))";
+const SLOW_STEPS: u32 = 30_000;
+
+#[test]
+fn the_deadline_never_turns_into_a_cached_budget_failure() {
+    // Calibrate one trial of the slow loop.
+    let mut c = cb(&format!(
+        "{COUNT}\n(law fast (fn (n) (eq (count {SLOW_STEPS}) false)))"
+    ));
+    let t0 = Instant::now();
+    let cfg1 = CheckConfig {
+        trials: 1,
+        ..CheckConfig::default()
+    };
+    assert_eq!(
+        check(&mut c, &Scope::Stale, &cfg1).unwrap()[0].status,
+        Status::Passed
+    );
+    let one = t0.elapsed();
+    for factor in [1.1, 1.5, 2.0, 3.0, 5.0] {
+        let mut c = cb(&format!(
+            "{COUNT}\n(law slow (fn (n) (count {SLOW_STEPS})))"
+        ));
+        let cfg = CheckConfig {
+            time: one.mul_f64(factor),
+            ..CheckConfig::default()
+        };
+        let r = check(&mut c, &Scope::Stale, &cfg).unwrap();
+        assert_ne!(r[0].status, Status::BudgetExceeded, "x{factor}: {r:?}");
+        let r = run(&mut c, Scope::All);
+        assert_ne!(r[0].status, Status::BudgetExceeded, "x{factor}: {r:?}");
+        assert_eq!(r[0].status, Status::Failed, "x{factor}: {r:?}");
+    }
+}
+
+#[test]
+fn more_trials_rerun_a_passed_property() {
+    let mut c = cb("(law t (fn (n) (eq n n)))");
+    let cfg = CheckConfig {
+        trials: 10,
+        ..CheckConfig::default()
+    };
+    let r = check(&mut c, &Scope::Stale, &cfg).unwrap();
+    assert_eq!((r[0].status, r[0].trials), (Status::Passed, 10));
+    let r = run(&mut c, Scope::Stale);
+    assert_eq!((r[0].status, r[0].trials), (Status::Passed, 100));
+}
+
+#[test]
+fn cached_reads_without_running() {
+    let mut c = cb(&format!("(def rev (fn (xs) (rev-ref xs)))\n{REV_SPEC}"));
+    let r = cached(&c, "rev").unwrap();
+    assert_eq!(
+        (r.len(), r[0].property.as_str(), r[0].status),
+        (1, "rev/matches", Status::Unchecked)
+    );
+    // Reading ran nothing: the property is still stale.
+    assert_eq!(run(&mut c, Scope::Stale)[0].status, Status::Passed);
+    let r = cached(&c, "rev").unwrap();
+    assert_eq!((r[0].status, r[0].trials), (Status::Passed, 100));
+}
+
+#[test]
+fn a_random_seed_always_reruns() {
+    let mut c = cb("(law t (fn (n) (eq n n)))");
+    run(&mut c, Scope::Stale);
+    let cfg = CheckConfig {
+        seed: Seed::Random,
+        ..CheckConfig::default()
+    };
+    let r = check(&mut c, &Scope::Stale, &cfg).unwrap();
+    assert_eq!((r.len(), r[0].status), (1, Status::Passed));
+}
+
+#[test]
+fn calling_exit_fails() {
+    let mut c = cb("(law x (fn (n) (the Bool (exit 3))))");
+    let r = run(&mut c, Scope::Stale);
+    assert_eq!(r[0].status, Status::Failed);
+    assert!(
+        r[0].fault.as_deref().unwrap().starts_with("eval.exit"),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn a_remembered_counterexample_of_the_wrong_arity_is_ignored() {
+    let mut c = cb("(law t (fn (n) (eq n n)))");
+    let p = c.props().unwrap().remove(0);
+    c.remember_counterexample(p.member, &args_json(&[Val::Int(1), Val::Int(2)]))
+        .unwrap();
+    let r = run(&mut c, Scope::Stale);
+    assert_eq!(r[0].status, Status::Passed);
+    assert!(r[0].trials > 0);
+}
+
+#[test]
+fn verdicts_that_need_no_run_ignore_the_deadline() {
+    let mut c = cb(REV_SPEC);
+    let cfg = CheckConfig {
+        time: Duration::ZERO,
+        ..CheckConfig::default()
+    };
+    assert_eq!(
+        check(&mut c, &Scope::Stale, &cfg).unwrap()[0].status,
+        Status::Unimplemented
+    );
 }

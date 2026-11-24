@@ -63,7 +63,7 @@ Workflow:
      and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
   3. `update` a name with a new form. Dependents are re-checked; the ones that break go to `todo`.
   4. `build` a definition of type (-> Unit Unit) into a native executable.
-  Explore with `ls`, `view`, `find` (by type), `dependents`, `dependencies`, `history`; `rename` renames; `check` re-runs checks.
+  Explore with `ls`, `view`, `find` (by type), `dependents`, `dependencies`, `history`; `rename` renames; `check` runs uncached checks (pass `seed` to re-run; `unchecked` = out of time or blocked by `todo`).
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
   Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, eval.*, build.*, mcp.*, internal).
@@ -126,7 +126,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(def …)`, `(spec …)` or `(law …)`, all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked. Result: {\"items\": [{\"kind\": \"data\"|\"term\"|\"spec\"|\"law\", \"name\", \"hash\", \"index\", \"type\"}], \"checks\": [...]}.", one_at_a_time!()),
+        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(def …)`, `(spec …)` or `(law …)`, all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"term\"|\"spec\"|\"law\", \"name\", \"hash\", \"index\", \"type\"}], \"checks\": [...]}.", one_at_a_time!()),
         input_schema = schema::<tools::DefineParams>()
     )]
     async fn define(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -159,7 +159,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a data type or definition: its canonical source and its item. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\"}, \"source\"}.", one_at_a_time!()),
+        description = concat!("Show a data type or definition: its canonical source and its item. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results); a law gets \"checks\". Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\"}, \"source\", \"spec\"?}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -215,7 +215,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Check specs and laws: run each property on inputs generated from its types, shrink any failure to a small counterexample, and cache the result by content hash (unchanged code is not re-run). With `name`, check that definition's spec, one property (`name/prop`) or a law; without, check everything. `define` and `update` already run the checks they make stale. Result: {\"checks\": [{\"property\", \"status\", \"counterexample\", \"fault\", \"seed\", \"trials\"}], \"summary\": {\"passed\", \"failed\", \"unchecked\", \"unimplemented\"}}.", one_at_a_time!()),
+        description = concat!("Check specs and laws: run each property on inputs generated from its types, shrink any failure to a small counterexample, and cache the result by content hash (unchanged code is not re-run). With `name`, check that definition's spec, one property (`name/prop`) or a law; without, check everything. `define` and `update` already run the checks they make stale. Statuses: passed, failed, budget_exceeded, unimplemented, type_mismatch, unchecked. `unchecked` means out of time (about 2 s within define/update, 30 s here) or blocked by a todo entry. `check` runs only what is not cached; pass `seed` (an integer, or \"random\") to re-run. `trials` is clamped to 1..=100000. Result: {\"checks\": [{\"property\", \"status\", \"counterexample\", \"fault\", \"seed\", \"trials\"}], \"summary\": {\"passed\", \"failed\", \"unchecked\", \"unimplemented\"}}.", one_at_a_time!()),
         input_schema = schema::<tools::CheckParams>()
     )]
     async fn check(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -223,7 +223,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. Fix each with `update`. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. It also lists `spec.unimplemented`, `spec.type_mismatch` and `spec.failed` entries (a spec without an implementation, a definition that does not fit its spec, a failing property), which a `define` can create too. Fix each with `update`. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::TodoParams>()
     )]
     async fn todo(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

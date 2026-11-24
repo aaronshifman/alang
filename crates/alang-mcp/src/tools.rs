@@ -192,13 +192,23 @@ pub struct CheckParams {
     /// everything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Generated inputs to try per property (default 100).
+    /// Generated inputs to try per property (default 100; clamped to 1..=100000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trials: Option<u32>,
-    /// An integer seed, or "random". By default the seed comes from the code's hashes, so the
-    /// same code always gets the same verdict.
+    /// An integer seed (a number, or a string of digits), or the string "random". By default
+    /// the seed comes from the code's hashes, so the same code always gets the same verdict.
+    /// A result's `seed` can be passed back to reproduce it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<String>,
+    pub seed: Option<SeedParam>,
+}
+
+/// A seed as given: a number, or text (`"random"` or digits).
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(crate = "rmcp::schemars")]
+pub enum SeedParam {
+    Int(u64),
+    Text(String),
 }
 
 fn checks_json(rs: &[CheckResult]) -> Value {
@@ -216,10 +226,30 @@ fn checks_json(rs: &[CheckResult]) -> Value {
     )
 }
 
-/// Runs the properties a mutation left without a cached result.
-fn stale_checks(st: &mut State) -> Result<Value, Vec<Diagnostic>> {
-    let rs = alang_check::check(&mut st.cb, &Scope::Stale, &CheckConfig::default()).map_err(one)?;
-    Ok(checks_json(&rs))
+/// The `checks` of a mutation's reply. A check that errors or panics must not fail the
+/// mutation that already committed, so it becomes one `unchecked` entry saying why.
+fn checks_or_unchecked(r: std::thread::Result<Result<Vec<CheckResult>, Diagnostic>>) -> Value {
+    let fault = match r {
+        Ok(Ok(rs)) => return checks_json(&rs),
+        Ok(Err(d)) => format!("{}: {}", d.code, d.message),
+        Err(_) => "internal: the checker panicked".to_string(),
+    };
+    json!([{
+        "property": null,
+        "status": "unchecked",
+        "counterexample": null,
+        "fault": fault,
+        "seed": 0,
+        "trials": 0,
+    }])
+}
+
+/// Runs the properties a mutation left without a cached result. Never fails.
+fn stale_checks(st: &mut State) -> Value {
+    let cfg = CheckConfig::default();
+    checks_or_unchecked(catch_unwind(AssertUnwindSafe(|| {
+        alang_check::check(&mut st.cb, &Scope::Stale, &cfg)
+    })))
 }
 
 pub fn define(st: &mut State, p: DefineParams) -> Reply {
@@ -227,7 +257,7 @@ pub fn define(st: &mut State, p: DefineParams) -> Reply {
     let d = st.cb.define(&p.source)?;
     st.cache.clear();
     let mut out = items_json(&d.items);
-    out["checks"] = stale_checks(st)?;
+    out["checks"] = stale_checks(st);
     Ok(out)
 }
 
@@ -238,7 +268,7 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
     Ok(json!({
         "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
         "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
-        "checks": stale_checks(st)?,
+        "checks": stale_checks(st),
     }))
 }
 
@@ -250,10 +280,11 @@ pub fn check(st: &mut State, p: CheckParams) -> Reply {
     if let Some(n) = p.trials {
         cfg.trials = n.clamp(1, 100_000);
     }
-    cfg.seed = match p.seed.as_deref() {
+    cfg.seed = match p.seed {
         None => Seed::Derived,
-        Some("random") => Seed::Random,
-        Some(s) => Seed::Fixed(s.parse().map_err(|_| {
+        Some(SeedParam::Int(n)) => Seed::Fixed(n),
+        Some(SeedParam::Text(s)) if s == "random" => Seed::Random,
+        Some(SeedParam::Text(s)) => Seed::Fixed(s.parse().map_err(|_| {
             one(Diagnostic::new(
                 "mcp.bad_params",
                 format!("`seed` must be an integer or \"random\", not `{s}`"),
@@ -316,6 +347,9 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
     {
         let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
         out["spec"] = json!({ "source": spec, "checks": checks_json(&checks) });
+    } else if v.item.kind == Kind::Law {
+        let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
+        out["checks"] = checks_json(&checks);
     }
     Ok(out)
 }
@@ -530,6 +564,17 @@ fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
 mod tests {
     use super::*;
     use crate::worker::Worker;
+
+    #[test]
+    fn a_failed_check_becomes_one_unchecked_entry() {
+        let e = checks_or_unchecked(Ok(Err(Diagnostic::new("store.broken", "boom"))));
+        assert_eq!(e[0]["status"], "unchecked");
+        assert_eq!(e[0]["fault"], "store.broken: boom");
+        assert_eq!(e[0]["property"], Value::Null);
+        let p = catch_unwind(|| panic!("x"));
+        assert_eq!(checks_or_unchecked(p)[0]["status"], "unchecked");
+        assert_eq!(checks_or_unchecked(Ok(Ok(vec![]))), json!([]));
+    }
 
     #[test]
     fn a_panicking_tool_is_logged() {

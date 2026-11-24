@@ -529,6 +529,10 @@ fn specs_are_checked_on_define_and_update() {
     assert_eq!(v["summary"]["failed"], json!([]));
     let v = f.ok("check", json!({"name": "rev", "trials": 10, "seed": "7"}));
     assert_eq!(v["checks"][0]["seed"], 7);
+    let again = f.ok("check", json!({"name": "rev", "seed": 7}));
+    assert_eq!(again["checks"][0]["seed"], 7);
+    f.ok("check", json!({"seed": "random"}));
+    assert_eq!(f.err("check", json!({"name": "nope"})), "store.not_found");
     assert!(
         f.err("check", json!({"seed": "x"}))
             .contains("mcp.bad_params")
@@ -541,4 +545,11 @@ fn specs_are_checked_on_define_and_update() {
             .starts_with("(spec rev")
     );
     assert_eq!(v["spec"]["checks"][0]["status"], "passed");
+    assert!(
+        f.ok("view", json!({"name": "rev-ref"}))
+            .get("spec")
+            .is_none()
+    );
+    let v = f.ok("define", json!({"source": "(def unrelated (fn (x) x))"}));
+    assert_eq!(v["checks"], json!([]));
 }

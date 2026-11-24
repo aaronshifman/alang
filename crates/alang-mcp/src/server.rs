@@ -62,7 +62,8 @@ Workflow:
   4. `build` a definition of type (-> Unit Unit) into a native executable.
   Explore with `ls`, `view`, `find` (by type, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames.
 Notes: attach documentation to any name with `note_add`: rationale, invariants, gotchas, notes to future agents. Notes are hidden
-  (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`; re-check a stale one, then `note_edit` it.
+  (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything
+  it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
   Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, eval.*, build.*, mcp.*, internal).
@@ -222,7 +223,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Read the notes on a current name, oldest first. A note is stale when the name has changed since the note was written or last edited; re-check it, then `note_edit` it. Result: {\"notes\": [{\"id\", \"created\", \"at\", \"stale\", \"text\"}]}.", one_at_a_time!()),
+        description = concat!("Read the notes on a current name, oldest first. A note is stale when the name has moved to a new version since the note was written or last edited, either because it was updated or because something it depends on was (dependents move with their dependencies); re-check it, then `note_edit` it. Result: {\"notes\": [{\"id\", \"created\", \"at\", \"stale\", \"text\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::NotesParams>()
     )]
     async fn notes(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

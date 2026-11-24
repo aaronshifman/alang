@@ -1,6 +1,7 @@
 //! Notes: documentation attached to current names, hidden from readers until they ask. Notes
 //! are keyed by name, not hash, so they follow renames, and a note is stale when the name has
-//! moved since the note was written or last edited.
+//! moved since the note was written or last edited: because its own source was updated, or
+//! because an update of something it depends on moved it to a new version.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,7 @@ pub struct Note {
     pub created: String,
     /// The member the name pointed at when the note was added or last edited.
     pub at: MemberRef,
-    /// The name points somewhere else now.
+    /// The name points somewhere else now (its own update, or one of a dependency).
     pub stale: bool,
 }
 

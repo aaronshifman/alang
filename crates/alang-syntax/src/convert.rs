@@ -409,6 +409,101 @@ pub fn parse_program(src: &str) -> Result<Vec<TopLevel>, Vec<Diagnostic>> {
     if errs.is_empty() { Ok(out) } else { Err(errs) }
 }
 
+/// `(namespace NS)` (`true`) or `(use NS)` (`false`), when `s` is one of those forms.
+fn directive_from(s: &Sexpr, index: usize) -> Option<Result<(bool, Name), Diagnostic>> {
+    let Sexpr::List(items) = s else { return None };
+    let [Sexpr::Symbol(k), rest @ ..] = items.as_slice() else {
+        return None;
+    };
+    if k != "namespace" && k != "use" {
+        return None;
+    }
+    let path = AstPath::root(format!("form[{index}]"));
+    Some(match rest {
+        [Sexpr::Symbol(ns)] if !KEYWORDS.contains(&ns.as_str()) => {
+            Ok((k == "namespace", ns.clone()))
+        }
+        _ => Err(bad_form(k, &format!("({k} NAMESPACE)"), &path)),
+    })
+}
+
+/// Parses a `define`/`update` source: optional directives, then top-level forms. Reports every
+/// malformed form, as `parse_program` does.
+pub fn parse_batch(src: &str) -> Result<Batch, Vec<Diagnostic>> {
+    let sexprs = read_all(src).map_err(|d| vec![d])?;
+    let mut directives = Directives::default();
+    let mut forms = Vec::new();
+    let mut errs = Vec::new();
+    for (i, s) in sexprs.iter().enumerate() {
+        let path = AstPath::root(format!("form[{i}]"));
+        match directive_from(s, i) {
+            Some(Ok(_)) if !forms.is_empty() => errs.push(
+                Diagnostic::new(
+                    "parse.misplaced_directive",
+                    "directives must come before every form",
+                )
+                .at_path(&path)
+                .hint("move `namespace` and `use` to the top of the source"),
+            ),
+            Some(Ok((true, ns))) => {
+                if directives.namespace.is_some() {
+                    errs.push(
+                        Diagnostic::new(
+                            "parse.duplicate_namespace",
+                            "a source may have one `namespace`",
+                        )
+                        .at_path(&path),
+                    );
+                } else {
+                    directives.namespace = Some(ns);
+                }
+            }
+            Some(Ok((false, ns))) => directives.uses.push(ns),
+            Some(Err(e)) => errs.push(e),
+            None => match form_from(s, i) {
+                Ok(t) => forms.push(t),
+                Err(e) => errs.push(e),
+            },
+        }
+    }
+    if errs.is_empty() {
+        Ok(Batch { directives, forms })
+    } else {
+        Err(errs)
+    }
+}
+
+/// Parses an `eval`/`typeof` source: optional directives, then exactly one expression. A form
+/// counts as a directive only when something follows it, so `(use x)` alone is a call.
+pub fn parse_eval(src: &str) -> Result<(Directives, Expr), Diagnostic> {
+    let sexprs = read_all(src)?;
+    let mut d = Directives::default();
+    let mut rest = sexprs.as_slice();
+    while rest.len() > 1 {
+        match directive_from(&rest[0], 0) {
+            Some(Ok((true, ns))) => {
+                if d.namespace.replace(ns).is_some() {
+                    return Err(Diagnostic::new(
+                        "parse.duplicate_namespace",
+                        "a source may have one `namespace`",
+                    ));
+                }
+            }
+            Some(Ok((false, ns))) => d.uses.push(ns),
+            Some(Err(e)) => return Err(e),
+            None => break,
+        }
+        rest = &rest[1..];
+    }
+    match rest {
+        [e] => Ok((d, expr_from(e, &AstPath::root("expr"))?)),
+        _ => Err(Diagnostic::new(
+            "parse.expected_one_expr",
+            format!("expected exactly one expression, found {}", rest.len()),
+        )),
+    }
+}
+
 /// Parses top-level forms, including `spec` and `law` (for `define` and `update`).
 pub fn parse_forms(src: &str) -> Result<Vec<Form>, Vec<Diagnostic>> {
     let forms = read_all(src).map_err(|d| vec![d])?;

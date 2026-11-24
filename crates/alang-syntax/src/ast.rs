@@ -135,3 +135,19 @@ impl Form {
 pub fn prop_name(target: &str, prop: &str) -> String {
     format!("{target}/{prop}")
 }
+
+/// The directives at the top of a `define`/`update`/`eval` source (namespaces spec §3).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Directives {
+    /// `(namespace NS)`: where the batch's definitions go, searched first.
+    pub namespace: Option<Name>,
+    /// `(use NS)`, in order: more namespaces to search.
+    pub uses: Vec<Name>,
+}
+
+/// A source's directives and forms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Batch {
+    pub directives: Directives,
+    pub forms: Vec<Form>,
+}

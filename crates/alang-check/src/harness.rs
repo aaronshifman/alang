@@ -70,6 +70,7 @@ impl Harness {
         let entry = HDef {
             scheme: HScheme {
                 first_order: vec![],
+                sendable: vec![],
                 ty: builtin("Bool"),
             },
             tyvars: vec![],

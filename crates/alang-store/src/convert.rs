@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use alang_syntax::{last_segment, namespace_of};
 use alang_types::{BUILTIN_TYPES, CPat, CheckedDef, Core, DataInfo, LocalId, Ty};
 
 use crate::batch::{HashError, Resolve};
@@ -9,6 +10,18 @@ use crate::hash::Hash;
 use crate::hir::*;
 
 type R<T> = Result<T, HashError>;
+
+/// `name` without the namespace `ns` it is in (unchanged when `ns` is the root or doesn't
+/// prefix it: an old dotted constructor under a root type).
+fn relative(ns: &str, name: &str) -> String {
+    if ns.is_empty() {
+        return name.to_string();
+    }
+    match name.strip_prefix(ns).and_then(|r| r.strip_prefix('.')) {
+        Some(r) => r.to_string(),
+        None => name.to_string(),
+    }
+}
 
 pub(crate) struct Ctx<'a> {
     /// Names of the data group being hashed, in input order (empty when hashing terms).
@@ -76,13 +89,16 @@ impl Ctx<'_> {
         ts.iter().map(|t| self.ty(t)).collect()
     }
 
+    /// A data type's hashed form. Constructor names are relative to the type's namespace and an
+    /// empty type is tagged with its last segment, so where a type lives doesn't change its hash.
     pub fn data(&self, d: &DataInfo) -> R<HData> {
+        let ns = namespace_of(&d.name);
         let ctors = d
             .ctors
             .iter()
             .map(|c| {
                 Ok(HCtor {
-                    name: c.name.clone(),
+                    name: relative(ns, &c.name),
                     vars: c.scheme.vars.len() as u32,
                     fields: self.tys(&c.fields)?,
                     result: self.tys(&c.result)?,
@@ -91,7 +107,10 @@ impl Ctx<'_> {
             .collect::<R<Vec<_>>>()?;
         Ok(HData {
             params: d.params.len() as u32,
-            tag: d.ctors.is_empty().then(|| d.name.clone()),
+            tag: d
+                .ctors
+                .is_empty()
+                .then(|| last_segment(&d.name).to_string()),
             ctors,
         })
     }

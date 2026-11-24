@@ -3,6 +3,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use alang_syntax::{namespace_of, qualify};
 use alang_types::{CtorInfo, DataInfo, Env, Scheme, SchemeVar, Ty, TypeInfo, letter_name};
 use rusqlite::Connection;
 
@@ -141,10 +142,13 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         let row = member(conn, *m)?.ok_or_else(|| internal("missing member row"))?;
         let mut ctors = Vec::new();
         for (i, c) in d.ctors.iter().enumerate() {
+            // Hashed constructor names are relative to their type's namespace.
+            let type_ns = namespace_of(name.split('#').next().unwrap_or(&name));
+            let full = qualify(type_ns, &c.name);
             let cname = if unnamed_members.contains(m) {
-                format!("{}#{}", c.name, m.hash.short())
+                format!("{full}#{}", m.hash.short())
             } else {
-                c.name.clone()
+                full
             };
             let fields = c
                 .fields

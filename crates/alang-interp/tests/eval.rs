@@ -179,3 +179,11 @@ fn stderr_and_stdin_are_captured() {
     .unwrap();
     assert_eq!(e.outcome, EvalOutcome::Value("(Some \"first\")".into()));
 }
+
+#[test]
+fn constructors_show_without_their_namespace() {
+    let c = cb("(data geo.Shape (geo.Circle Float))");
+    let e = eval(&c, "(geo.Circle 1.5)", &Config::default()).unwrap();
+    assert_eq!(e.outcome, EvalOutcome::Value("(Circle 1.5)".into()));
+    assert_eq!(e.type_text, "geo.Shape");
+}

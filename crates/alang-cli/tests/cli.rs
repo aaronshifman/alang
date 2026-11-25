@@ -1844,8 +1844,9 @@ fn debug_codebase(tag: &str, defs: &str) -> (PathBuf, String) {
     (dir, db)
 }
 
-/// `alang args…` with `input` piped to its stdin (closed after it).
-fn alang_with_stdin(args: &[&str], input: &str) -> Output {
+/// `alang args…` with `input` piped to its stdin (closed after it). A command that exits
+/// before reading all of it is fine.
+fn alang_with_stdin(args: &[&str], input: impl AsRef<[u8]>) -> Output {
     let mut child = Command::new(ALANG)
         .args(args)
         .stdin(Stdio::piped())
@@ -1853,12 +1854,12 @@ fn alang_with_stdin(args: &[&str], input: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    match stdin.write_all(input.as_ref()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        r => r.unwrap(),
+    }
+    drop(stdin);
     child.wait_with_output().unwrap()
 }
 
@@ -1878,7 +1879,10 @@ const DEBUG_DEFS: &str = "(def g (fn (n) (* n 2)))
 (def f (fn (x) (let ((y (+ x 1))) (+ 0 (g y)))))
 (def small (fn (n) (< n 4)))
 (law all_small (fn (n) (if (< n 0) true (small n))))
-(def loud (fn (x) (let ((u (println \"hi\"))) (/ 10 x))))";
+(def loud (fn (x) (let ((u (println \"hi\"))) (/ 10 x))))
+(def bad (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (/ 1 0))))) (await a))))))
+(def deep (fn (n) (if (<= n 0) (/ 1 n) (+ 1 (deep (- n 1))))))
+(def spin (fn (n) (spin (+ n 1))))";
 
 #[test]
 fn debug_repl_steps_breaks_prints_and_quits() {
@@ -1967,6 +1971,9 @@ fn debug_repl_reports_a_fault_with_its_backtrace() {
 #[test]
 fn debug_repl_replays_a_failing_check() {
     let (dir, db) = debug_codebase("debug-replay", DEBUG_DEFS);
+    // Record the failing check explicitly (define's own check could run out of time).
+    let o = alang(&["check", "--codebase", &db, "all_small"]);
+    status(&o, 1);
     let o = alang_with_stdin(
         &["debug", "--codebase", &db, "--replay", "all_small"],
         "bt\np (small n)\nc\n",
@@ -2032,11 +2039,76 @@ fn debug_usage_errors_are_status_2() {
         vec!["debug", "--codebase", &db, "1", "2"],
         vec!["debug", "--codebase", &db, "1", "--implementation", "f"],
         vec!["debug", "--codebase", &db, "1", "--max-steps", "x"],
+        vec!["debug", "--codebase", &db, "1", "--max-steps", "0"],
+        vec!["debug", "--codebase", &db, "1", "--timeout-ms", "0"],
         vec!["eval", "--codebase", &db, "1", "--max-steps", "5"],
         vec!["check", "--codebase", &db, "--replay", "all_small"],
     ] {
         let o = alang_with_stdin(&args, "");
         status(&o, 2);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_repl_shows_tasks_elisions_exits_and_timeouts() {
+    let (dir, db) = debug_codebase("debug-more", DEBUG_DEFS);
+    // A fault in a spawned task stops there; `bt` heads each task's frames.
+    let o = alang_with_stdin(&["debug", "--codebase", &db, "(bad unit)"], "c\nbt\nc\n");
+    assert_eq!(
+        stdout(&o),
+        "in expr: (bad unit)\n\
+         error[eval.div_by_zero]: division by zero\n\
+         in bad: (/ 1 0) (task 1, spawned in `bad`)\n\
+         task 0:\n\
+         #0 in bad: (await a)\n    s = <moved>\n    a = <task>\n\
+         #1 in bad: (scope …)\n    u = unit\n\
+         task 1 (spawned in `bad`):\n\
+         #0 in bad: (/ 1 0)\n    _ = unit\n\
+         error[eval.div_by_zero]: division by zero\n\
+         in bad: (/ 1 0) (task 1, spawned in `bad`)\n"
+    );
+    status(&o, 1);
+    // A deep stack shows its innermost and outermost frames, the rest elided.
+    let o = alang_with_stdin(&["debug", "--codebase", &db, "(deep 100)"], "c\nbt\n");
+    let out = stdout(&o);
+    assert!(out.contains("\n#47 in deep: "), "{out}");
+    // 101 frames (the entry's call to `deep` is a tail call): 48 + 16 shown.
+    assert!(out.contains("\n… 37 more frames\n#85 in deep: "), "{out}");
+    assert!(
+        out.ends_with("#100 in deep: (deep (- n 1))\n    n = 100\n"),
+        "{out}"
+    );
+    status(&o, 1);
+    // The program's `exit n` is shown, not passed on.
+    let o = alang_with_stdin(&["debug", "--codebase", &db, "(exit 3)"], "c\n");
+    assert_eq!(stdout(&o), "in expr: (exit 3)\nexit 3\n");
+    status(&o, 0);
+    // `--timeout-ms` bounds the running time.
+    let o = alang_with_stdin(
+        &[
+            "debug",
+            "--codebase",
+            &db,
+            "--timeout-ms",
+            "200",
+            "--max-steps",
+            "1000000000",
+            "(spin 0)",
+        ],
+        "c\n",
+    );
+    assert!(stdout(&o).contains("error[eval.timeout]"), "{}", stdout(&o));
+    status(&o, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_repl_skips_a_line_that_is_not_utf8() {
+    let (dir, db) = debug_codebase("debug-utf8", DEBUG_DEFS);
+    let o = alang_with_stdin(&["debug", "--codebase", &db, "(f 1)"], b"s\xff\nc\n");
+    assert_eq!(stdout(&o), "in expr: (f 1)\n=> 4\n");
+    assert_eq!(codes(&o), vec!["cli.read"]);
+    status(&o, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

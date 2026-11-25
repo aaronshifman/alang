@@ -1,0 +1,20 @@
+== string.internal.chars-from
+total: i rises on every call by the UTF-8 width of the char at i, which is at least 1, and the recursion stops once i >= (string-length s); i + width cannot overflow, since i < (string-length s). An i inside a char makes string-char-at fail (exn), never loop; chars only passes 0.
+
+== string.chars
+The Unicode scalar values of s, in order: (length (chars s)) is the char count, (string-length s) the byte count. Every std.string function walks chars, so none of them fails on non-ASCII text the way string-char-at and substring do at an offset inside a char. Its row has exn only because it uses string-char-at; it never fails.
+
+== string.split
+(split s sep) cuts at every non-overlapping occurrence of sep, left to right, and keeps empty fields: (split "a,,b" ",") is ("a" "" "b"), (split "" ",") is (""), (split "aaa" "aa") is ("" "a"). sep "" gives (Cons s (Nil)). (join (split s sep) sep) is s for every s and sep. Its row has exn only because it uses chars; it never fails.
+
+== string.string-find
+Returns a byte offset (like string-length, string-char-at and substring), not a char index: (string-find "héllo" "l") is (Some 3). The offset is always a char boundary, so (substring s i (+ i (string-length needle))) is safe.
+
+== string.lines
+Splits on \n and drops one trailing \r from each line (so \r\n files work). A final \n adds no empty line: (lines "a\n") is ("a"), (lines "") is Nil, (lines "\n") is (""). (lines (unlines xs)) is xs when no element contains \n or ends with \r.
+
+== string.to-int
+Accepts exactly: an optional -, then one or more ASCII digits 0-9 (leading zeros allowed). No +, no spaces (trim first), no other digits. A value outside the 63-bit range, -4611686018427387904 to 4611686018427387903, is (None) rather than wrapping.
+
+== string.pad-left
+Width is counted in chars, not bytes: (pad-left "é" 3 #\0) is "00é". A string already at least width chars long is returned unchanged.

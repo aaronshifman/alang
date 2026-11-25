@@ -29,6 +29,7 @@ const ASSUMPTIONS: &[&str] = &[
     "list.internal.merge",
     "list.internal.merge-sort",
     "list.range",
+    "string.internal.chars-from",
 ];
 
 /// Exported terms that may keep `div`, relative to `lib.std.`, with the reason (plan A15).
@@ -104,6 +105,10 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "two arms, each using only its own binders: swapping arm bodies leaves a variable \
          unbound and no other operator applies; parametricity fixes the function (Ok v can \
          only stay (Ok v), Err x only become (Err (f x)))",
+    ),
+    (
+        "string.from-int",
+        "(show n): no literal, condition or operator, and no other argument to swap in",
     ),
 ];
 

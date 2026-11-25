@@ -1,0 +1,2 @@
+(namespace string)
+(spec starts-with : (-> String String (! [exn] Bool)) (prop differs (fn (c d s t) (if (eq c d) true (not (starts-with (string-append (char->string c) s) (string-append (char->string d) t)))))) (prop empty (fn (s) (starts-with s ""))) (prop examples (fn () (if (starts-with "héllo" "hé") (if (starts-with "héllo" "hè") false (not (starts-with "hello" "lo"))) false))) (prop longer (fn (s c) (not (starts-with s (string-append s (char->string c)))))) (prop prefix (fn (p s) (starts-with (string-append p s) p))))

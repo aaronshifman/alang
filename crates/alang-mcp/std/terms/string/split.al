@@ -1,0 +1,2 @@
+(namespace string)
+(def split (fn (s sep) (if (eq sep "") (Cons s (Nil)) (let ((rsep (reverse (chars sep))) (m (length (chars sep)))) (match (fold (fn (st c) (match st ((Pair fields cur) (let ((cur (Cons c cur))) (if (eq (take cur m) rsep) (Pair (Cons (from-chars (reverse (drop cur m))) fields) (Nil)) (Pair fields cur)))))) (Pair (Nil) (Nil)) (chars s)) ((Pair fields cur) (reverse (Cons (from-chars (reverse cur)) fields))))))))

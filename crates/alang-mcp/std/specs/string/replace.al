@@ -1,0 +1,2 @@
+(namespace string)
+(spec replace : (-> String String String (! [exn] String)) (prop empty-old (fn (s new) (eq (replace s "" new) s))) (prop examples (fn () (if (eq (replace "a.b.c" "." "::") "a::b::c") (if (eq (replace "aaa" "aa" "b") "ba") (eq (replace "héhé" "é" "") "hh") false) false))) (prop is-split-join (fn (s old new) (eq (replace s old new) (join (split s old) new)))) (prop planted (fn (a old b new) (let ((s (string-append a (string-append old b)))) (eq (replace s old new) (join (split s old) new))))))

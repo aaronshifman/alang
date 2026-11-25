@@ -1,0 +1,2 @@
+(namespace string)
+(spec ends-with : (-> String String (! [exn] Bool)) (prop differs (fn (c d s t) (if (eq c d) true (not (ends-with (string-append s (char->string c)) (string-append t (char->string d))))))) (prop empty (fn (s) (ends-with s ""))) (prop examples (fn () (if (ends-with "héllo" "lo") (if (ends-with "héllo" "hé") false (not (ends-with "hé" "e"))) false))) (prop longer (fn (s c) (not (ends-with s (string-append (char->string c) s))))) (prop suffix (fn (s p) (ends-with (string-append s p) p))))

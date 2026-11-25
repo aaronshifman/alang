@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @c7d5901e24b3f6f5847365234f474eaf0c507bb7890262c4ec41cd5773723c90.0
+The Unicode scalar values of s, in order: (length (chars s)) is the char count, (string-length s) the byte count. Every std.string function walks chars, so none of them fails on non-ASCII text the way string-char-at and substring do at an offset inside a char. Its row has exn only because it uses string-char-at; it never fails.

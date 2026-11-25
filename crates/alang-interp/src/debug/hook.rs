@@ -15,7 +15,7 @@ use super::inspect::resting_point;
 use super::{DebugError, FrameSite, Location, Maps, Mode, Report, Start, Stop, TaskFrames};
 use crate::budget::{Budget, Config, Fault};
 use crate::locate::trace_lines;
-use crate::machine::{CapturedIo, Hook, Io, Machine, Outcome, Ret};
+use crate::machine::{CapturedIo, Hook, Io, Machine, Outcome, Ret, truncation_marker};
 use crate::structural::{show, show_bounded};
 use crate::tasks::TaskId;
 
@@ -106,7 +106,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         // Without arguments there is nothing to hold for.
         holding: hold && args.is_some(),
         out,
-        reported: (0, 0),
+        reported: [0; 4],
     };
     let mut m = Machine::new(&prog, &mut io, &config, &mut budget);
     let args = RefCell::new(args);
@@ -166,20 +166,36 @@ pub(crate) struct DebugHook {
     /// Pause until the last argument is applied (replay).
     holding: bool,
     out: Rc<RefCell<CapturedIo>>,
-    /// Output already reported (lengths of the captured stdout/stderr).
-    reported: (usize, usize),
+    /// Output already reported: the lengths of the captured stdout and stderr, and the bytes
+    /// of each dropped past `max_stdout`.
+    reported: [usize; 4],
 }
 
 impl DebugHook {
-    /// `stop` with the output written since the last report.
+    /// `stop` with the output written since the last report. Output past `max_stdout` (for the
+    /// whole session) is dropped; a report that dropped some ends with `eval`'s marker,
+    /// counting the bytes dropped since the last report.
     fn report(&mut self, stop: Stop) -> Report {
         let out = self.out.borrow();
-        let (o, e) = self.reported;
-        self.reported = (out.stdout.len(), out.stderr.len());
+        let [o, e, od, ed] = self.reported;
+        let now = [
+            out.stdout.len(),
+            out.stderr.len(),
+            out.dropped(),
+            out.dropped_stderr(),
+        ];
+        self.reported = now;
+        let text = |s: &str, from: usize, dropped: usize| {
+            let mut t = s[from..].to_string();
+            if dropped > 0 {
+                t.push_str(&truncation_marker(dropped));
+            }
+            t
+        };
         Report {
             stop,
-            stdout: out.stdout[o..].to_string(),
-            stderr: out.stderr[e..].to_string(),
+            stdout: text(&out.stdout, o, now[2] - od),
+            stderr: text(&out.stderr, e, now[3] - ed),
         }
     }
 

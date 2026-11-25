@@ -55,6 +55,11 @@ pub struct CapturedIo {
     err_dropped: usize,
 }
 
+/// What follows captured output when `n` bytes of it were dropped past the limit.
+pub(crate) fn truncation_marker(n: usize) -> String {
+    format!("\n…[output truncated: {n} more bytes]")
+}
+
 /// Appends `s` to `buf`, keeping at most `limit` bytes; counts the rest in `dropped`.
 fn capture(buf: &mut String, dropped: &mut usize, limit: usize, s: &str) {
     let room = limit.saturating_sub(buf.len());
@@ -98,10 +103,7 @@ impl CapturedIo {
     pub fn take_stderr(&mut self) -> String {
         let mut s = std::mem::take(&mut self.stderr);
         if self.err_dropped > 0 {
-            s.push_str(&format!(
-                "\n…[output truncated: {} more bytes]",
-                self.err_dropped
-            ));
+            s.push_str(&truncation_marker(self.err_dropped));
         }
         s
     }
@@ -111,14 +113,16 @@ impl CapturedIo {
         self.out_dropped
     }
 
+    /// The `eprint` bytes dropped past the limit.
+    pub fn dropped_stderr(&self) -> usize {
+        self.err_dropped
+    }
+
     /// The output kept, followed by `\n…[output truncated: N more bytes]` if any was dropped.
     pub fn into_text(self) -> String {
         let mut s = self.stdout;
         if self.out_dropped > 0 {
-            s.push_str(&format!(
-                "\n…[output truncated: {} more bytes]",
-                self.out_dropped
-            ));
+            s.push_str(&truncation_marker(self.out_dropped));
         }
         s
     }

@@ -109,6 +109,29 @@ fn output_comes_with_the_stop_that_follows_it() {
 }
 
 #[test]
+fn output_past_the_limit_says_it_was_truncated() {
+    // `p` prints 3 bytes each call; the session keeps 4 bytes in all.
+    let config = Config {
+        max_stdout: 4,
+        ..long()
+    };
+    let (cb, mut s, _, _) = session_opts(
+        "(def p (fn (x) (let ((u (print \"abc\")) (v (eprint \"xyz\"))) x)))\n(def g (fn (n) n))",
+        "(+ (p 1) (+ (g (p 2)) (p 3)))",
+        with_config(config),
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!(r.stdout, "abca\n…[output truncated: 2 more bytes]");
+    assert_eq!(r.stderr, "xyzx\n…[output truncated: 2 more bytes]");
+    // Later reports count only what was dropped since.
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!(r.stop, Stop::Value("6".into()));
+    assert_eq!(r.stdout, "\n…[output truncated: 3 more bytes]");
+    assert_eq!(r.stderr, "\n…[output truncated: 3 more bytes]");
+}
+
+#[test]
 fn an_ended_session_stops_its_thread() {
     let (mut s, _) = session(F, "(f 5)");
     s.end();

@@ -304,7 +304,6 @@ pub(crate) struct Frame {
     pub(crate) locals: Vec<Word>,
     pub(crate) ret: Ret,
     /// Unique among the run's frames: a debugger tells a tail call's new frame from the old.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) serial: u64,
 }
 
@@ -574,7 +573,6 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Whether the next step runs the current task's top frame's next statement or terminator
     /// (not a resumption, not an unwinding step).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn at_instruction(&self) -> bool {
         let t = self.task();
         t.resume.is_none() && t.unwinding.is_none() && !self.frames.is_empty()

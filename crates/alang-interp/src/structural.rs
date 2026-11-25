@@ -191,6 +191,41 @@ pub fn float_text(x: f64) -> String {
 
 /// Canonical alang syntax for a value; closures print as `<function>`.
 pub fn show(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<String, Fault> {
+    show_limited(h, prog, w, None, budget)
+}
+
+/// `show`, cut to at most `max_chars` bytes (at a char boundary) and then `…`.
+pub fn show_bounded(
+    h: &Heap,
+    prog: &Program,
+    w: Word,
+    max_chars: usize,
+    budget: &mut Budget,
+) -> Result<String, Fault> {
+    show_limited(h, prog, w, Some(max_chars), budget)
+}
+
+/// Whether `out` is past `max`; if so, cuts it there and appends `…`.
+fn cut(out: &mut String, max: Option<usize>) -> bool {
+    let Some(max) = max.filter(|m| out.len() > *m) else {
+        return false;
+    };
+    let mut end = max;
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    out.push('…');
+    true
+}
+
+fn show_limited(
+    h: &Heap,
+    prog: &Program,
+    w: Word,
+    max_chars: Option<usize>,
+    budget: &mut Budget,
+) -> Result<String, Fault> {
     enum Item {
         Val(Word),
         Text(&'static str),
@@ -212,6 +247,9 @@ pub fn show(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<St
     let mut out = String::new();
     let mut stack = vec![Item::Val(w)];
     while let Some(item) = stack.pop() {
+        if cut(&mut out, max_chars) {
+            return Ok(out);
+        }
         budget.charge()?;
         let w = match item {
             Item::Text(t) => {
@@ -260,6 +298,7 @@ pub fn show(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<St
             },
         }
     }
+    cut(&mut out, max_chars);
     Ok(out)
 }
 

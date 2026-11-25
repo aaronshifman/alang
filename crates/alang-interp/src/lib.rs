@@ -4,6 +4,7 @@
 mod budget;
 mod code;
 mod conc;
+pub mod debug;
 mod eval;
 mod expand;
 mod heap;

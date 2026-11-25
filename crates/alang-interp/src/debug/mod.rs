@@ -1,0 +1,215 @@
+//! Paused debug sessions (debugger spec §3): a program runs on its own thread with a
+//! `DebugHook` that pauses before source nodes and serves commands while paused.
+
+mod hook;
+mod maps;
+
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use alang_lower::Program;
+use alang_syntax::Diagnostic;
+
+use crate::budget::{Config, Fault};
+use crate::heap::Heap;
+use crate::value::Word;
+use hook::{Cmd, Event};
+
+pub use maps::Maps;
+
+/// How long a session waits for its next command before it ends.
+pub const IDLE: Duration = Duration::from_secs(600);
+
+/// Where a session stopped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Location {
+    pub task: u32,
+    /// The definition that spawned the task (None for the entry task).
+    pub spawned_in: Option<String>,
+    pub name: String,
+    pub path: Option<String>,
+    pub text: Option<String>,
+}
+
+impl Location {
+    /// `in NAME: TEXT` (or `in NAME`), plus ` (task N, spawned in `S`)` outside the entry task.
+    pub fn render(&self) -> String {
+        let mut s = match &self.text {
+            Some(t) => format!("in {}: {t}", self.name),
+            None => format!("in {}", self.name),
+        };
+        if self.task != 0 {
+            let site = self.spawned_in.as_deref().unwrap_or("expr");
+            s.push_str(&format!(" (task {}, spawned in `{site}`)", self.task));
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// To the next stop in any task.
+    Step,
+    /// To the next stop in the same task that is not inside a call the current node makes.
+    Next,
+    /// Until the current frame returns.
+    Finish,
+    /// Until a breakpoint, a fault or the end.
+    Continue,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stop {
+    /// Paused where a node begins (or at a breakpoint).
+    Paused(Location),
+    /// `finish` ended: the frame returned `value` (None: it was a task's or callback's first
+    /// frame).
+    Returned {
+        value: Option<String>,
+        location: Location,
+    },
+    /// The program ended. The session has ended.
+    Value(String),
+    Exited(i64),
+    /// A fault, before it unwinds. `last`: the run ends with it (A9); the session is
+    /// inspect-only.
+    Fault {
+        code: String,
+        message: String,
+        location: Option<Location>,
+        backtrace: Vec<String>,
+        last: bool,
+    },
+}
+
+/// A stop, and the output the program wrote since the previous one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub stop: Stop,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DebugError {
+    /// The session has ended (or can only be inspected).
+    Ended,
+    BadFrame(String),
+    Unavailable(String),
+    Effect(String),
+    Diagnostics(Vec<Diagnostic>),
+}
+
+/// Builds the arguments to apply to the entry's value.
+pub type Args = Box<dyn FnOnce(&mut Heap) -> Result<Vec<Word>, Fault> + Send>;
+
+pub struct Start {
+    pub prog: Arc<Program>,
+    pub maps: Arc<Maps>,
+    pub config: Config,
+    /// Arguments to apply to the entry's value (replay).
+    pub args: Option<Args>,
+    /// Do not pause until the last argument is being applied (replay with inputs; false when
+    /// the property has none, so its first stop is the run's first stop).
+    pub hold: bool,
+    pub idle: Duration,
+}
+
+/// A program running paused on its own thread.
+pub struct Session {
+    cmds: Sender<Cmd>,
+    events: Receiver<Event>,
+    thread: Option<JoinHandle<()>>,
+    prog: Arc<Program>,
+    ended: bool,
+}
+
+impl Session {
+    /// Runs until the first stop (or the end).
+    pub fn start(s: Start) -> (Session, Report) {
+        let (cmds, cmd_rx) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        let prog = s.prog.clone();
+        let thread = std::thread::Builder::new()
+            .name("alang-debug".into())
+            .stack_size(64 << 20)
+            .spawn(move || hook::run(s, cmd_rx, event_tx))
+            .expect("the debug session's thread starts");
+        let mut session = Session {
+            cmds,
+            events,
+            thread: Some(thread),
+            prog,
+            ended: false,
+        };
+        let report = session.wait().unwrap_or_else(|_| Report {
+            stop: Stop::Fault {
+                code: "internal".into(),
+                message: "the debug session's thread stopped".into(),
+                location: None,
+                backtrace: Vec::new(),
+                last: true,
+            },
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+        (session, report)
+    }
+
+    /// Runs to the next stop `mode` asks for.
+    pub fn step(&mut self, mode: Mode) -> Result<Report, DebugError> {
+        self.call(Cmd::Step(mode))
+    }
+
+    /// Ends the session and stops its thread.
+    pub fn end(&mut self) {
+        if let Some(t) = self.thread.take() {
+            // The thread may have exited already; then there is no one to tell.
+            let _ = self.cmds.send(Cmd::End);
+            let _ = t.join();
+        }
+        self.ended = true;
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// The program the session runs.
+    pub fn program(&self) -> &Arc<Program> {
+        &self.prog
+    }
+
+    fn call(&mut self, cmd: Cmd) -> Result<Report, DebugError> {
+        if self.ended || self.cmds.send(cmd).is_err() {
+            self.end();
+            return Err(DebugError::Ended);
+        }
+        self.wait()
+    }
+
+    /// The session thread's answer to the last command.
+    fn wait(&mut self) -> Result<Report, DebugError> {
+        match self.events.recv() {
+            Ok(Event::Stopped(r)) => {
+                if matches!(r.stop, Stop::Value(_) | Stop::Exited(_)) {
+                    self.end();
+                }
+                Ok(r)
+            }
+            Ok(Event::Error(e)) => Err(e),
+            Err(_) => {
+                self.end();
+                Err(DebugError::Ended)
+            }
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.end();
+    }
+}

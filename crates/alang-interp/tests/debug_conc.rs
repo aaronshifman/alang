@@ -54,6 +54,11 @@ fn a_fault_in_a_task_is_a_resumable_stop() {
         matches!(&r.stop, Stop::Fault { code, last: true, .. } if code == "eval.div_by_zero"),
         "{r:?}"
     );
+    // It reaches the root through the scope's close, which the hook never sees raised: the
+    // run is over, so the report says so and the session has ended.
+    assert!(r.last, "{r:?}");
+    assert!(s.is_ended());
+    assert_eq!(s.frames(), Err(DebugError::Ended));
 }
 
 #[test]

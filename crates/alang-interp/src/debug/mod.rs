@@ -119,6 +119,10 @@ pub struct Report {
     pub stop: Stop,
     pub stdout: String,
     pub stderr: String,
+    /// The run is over: the session's thread exits after this report, so nothing (frames,
+    /// eval) can be asked of it any more and the session has ended. Set with `Value`, `Exited`,
+    /// and a final fault the hook did not see raised (a scope's close, showing the value).
+    pub last: bool,
 }
 
 /// Where a frame is, for typing an expression there (`Codebase::debug_probe`): its member
@@ -185,6 +189,7 @@ fn internal(message: &str) -> Report {
         },
         stdout: String::new(),
         stderr: String::new(),
+        last: true,
     }
 }
 
@@ -311,9 +316,10 @@ impl Session {
         })
     }
 
-    /// `r`, ending the session when the program has ended.
+    /// `r`, ending the session when the program has ended (its thread exits after its last
+    /// report).
     fn stopped(&mut self, r: Report) -> Report {
-        if matches!(r.stop, Stop::Value(_) | Stop::Exited(_)) {
+        if r.last || matches!(r.stop, Stop::Value(_) | Stop::Exited(_)) {
             self.end();
         }
         r

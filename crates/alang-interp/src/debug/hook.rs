@@ -126,7 +126,11 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         // in an owner unwinding out of its scope reaches the root without being raised again.
         Err(f) => hook.fault_stop(&m, &f, true),
     };
-    let report = hook.report(stop);
+    // The thread exits after this report.
+    let report = Report {
+        last: true,
+        ..hook.report(stop)
+    };
     if let Some(r) = hook.reply.take() {
         let _ = r.send(Ok(report));
     }
@@ -214,6 +218,7 @@ impl DebugHook {
                 was.stderr,
                 now.stderr_dropped - was.stderr_dropped,
             ),
+            last: false,
         }
     }
 

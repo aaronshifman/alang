@@ -381,3 +381,24 @@ fn output_and_faults_are_reported() {
         "{r}"
     );
 }
+
+#[test]
+fn a_run_s_last_fault_ends_its_session() {
+    let f =
+        fx("(def bad (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (/ 1 0))))) (await a))))))");
+    let id = f.start("(bad unit)");
+    // The task's fault is a resumable stop.
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["fault"]["code"], "eval.div_by_zero", "{r}");
+    assert_eq!(r["final"], false, "{r}");
+    assert!(r.get("ended").is_none(), "{r}");
+    // Continuing ends the run through the scope's close: nothing is left to inspect.
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["fault"]["code"], "eval.div_by_zero", "{r}");
+    assert_eq!(r["final"], true, "{r}");
+    assert_eq!(r["ended"], true, "{r}");
+    assert_eq!(
+        f.err("debug_frames", json!({ "session": id })),
+        "debug.ended"
+    );
+}

@@ -210,7 +210,7 @@ async fn the_instructions_examples_work() {
         assert_eq!(r["type"], ty, "{expr}");
     }
     shown("inc above is (-> Int Int)");
-    shown("(length is total)");
+    shown("as in length");
     // The effects example: div, then the claim that removes it.
     let down = "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))";
     f.ok("define", json!({ "source": shown(down) })).await;
@@ -223,6 +223,19 @@ async fn the_instructions_examples_work() {
     let a = f.ok("assumptions", json!({})).await;
     assert_eq!(a["assumptions"][0]["name"], "down", "{a}");
     f.ok("unassume", json!({ "name": "down" })).await;
+    // Matching a type that takes itself as a function argument adds div.
+    f.ok(
+        "define",
+        json!({ "source": shown("(data Bad (Bad (-> Bad Int)))") }),
+    )
+    .await;
+    let ty = f
+        .ok(
+            "typeof",
+            json!({ "expr": "(fn (b) (match b ((Bad g) 0)))" }),
+        )
+        .await;
+    assert_eq!(ty["type"], "(-> Bad (! [div] Int))", "{ty}");
     let r = f.eval("(main)").await;
     assert_eq!(r["stdout"], "hello\n");
     assert_eq!(r["type"], "Unit");
@@ -378,32 +391,48 @@ fn balanced(s: &str) -> &str {
 #[test]
 fn builtin_types_shown_are_their_real_types() {
     let builtin = |t: &str| alang_types::BUILTINS.iter().any(|(n, _)| *n == t);
+    // What precedes ` : (` when it is not a builtin: constructor signatures, annotations, and
+    // the ends of the examples whose types are shown. Anything else is a typo.
+    let not_builtin = ["(Lit", "(IsZero", "inc", "ev", "sort", "x))", "1)))))"];
     let mut shown_types = Vec::new();
     for (at, _) in INSTRUCTIONS.match_indices(" : (") {
         let ty = balanced(&INSTRUCTIONS[at + 3..]);
-        for name in INSTRUCTIONS[..at]
-            .split_whitespace()
-            .rev()
-            .take_while(|t| builtin(t))
-        {
+        let before: Vec<&str> = INSTRUCTIONS[..at].split_whitespace().rev().collect();
+        if !builtin(before[0]) {
+            assert!(
+                not_builtin.contains(&before[0]),
+                "`{} : {ty}` names no builtin",
+                before[0]
+            );
+            continue;
+        }
+        for name in before.into_iter().take_while(|t| builtin(t)) {
             shown_types.push((name, ty));
         }
     }
-    let names: Vec<&str> = shown_types.iter().map(|(n, _)| *n).collect();
-    for n in [
-        "println",
-        "read-line",
-        "write-file",
-        "append-file",
-        "sleep",
-        "now-ms",
-        "wall-ms",
-        "spawn",
-        "timeout",
-        "race",
-    ] {
-        assert!(names.contains(&n), "{n} not shown with a type: {names:?}");
-    }
+    let mut names: Vec<&str> = shown_types.iter().map(|(n, _)| *n).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "append-file",
+            "args",
+            "cwd",
+            "env-var",
+            "file-info",
+            "list-dir",
+            "now-ms",
+            "println",
+            "race",
+            "read-file",
+            "read-line",
+            "sleep",
+            "spawn",
+            "timeout",
+            "wall-ms",
+            "write-file",
+        ]
+    );
     let dir = std::env::temp_dir().join(format!("alang-mcp-builtin-types-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -424,7 +453,7 @@ fn builtin_types_shown_are_their_real_types() {
 }
 
 #[test]
-fn the_instructions_explain_effects_and_migration() {
+fn the_instructions_explain_effects() {
     for s in [
         "(! [io exn]",
         "[] means pure",
@@ -438,8 +467,7 @@ fn the_instructions_explain_effects_and_migration() {
         "lockable",
         "spec.effectful_property",
         "effect.*",
-        "store.needs_migration",
-        "alang migrate",
+        "effect.assumption_stale",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }

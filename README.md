@@ -81,8 +81,9 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 Locks record a human's approval of a property. `alang lock <name>` locks a definition's spec
 properties and its `(assume-total name)` claim (or one property, `name/prop`, or a law) as they
 are now. Agents can then add new properties but can't change or remove locked ones. When a
-helper a locked property depends on changes, the lock is marked drifted and shows up in `todo` as `spec.locked_drift`; the human
-reviews it and runs `alang lock` again to re-approve, or `alang unlock` to drop it.
+helper a locked property depends on changes, the lock is marked drifted and shows up in `todo`
+as `spec.locked_drift`; the human reviews it and runs `alang lock` again to re-approve, or
+`alang unlock` to drop it.
 `alang locks` lists every lock with its state.
 
 Locking is CLI-only on purpose: the MCP server has no tool to lock or unlock, so an agent can't

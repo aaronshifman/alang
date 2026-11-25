@@ -1024,6 +1024,8 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
 }
 
 fn serve(codebase: PathBuf) -> Result<ExitCode, ExitCode> {
+    // Opened here, not in the server, so a refusal keeps its code and hint.
+    let worker = Worker::open(codebase).map_err(|d| fail(&[d]))?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1033,7 +1035,7 @@ fn serve(codebase: PathBuf) -> Result<ExitCode, ExitCode> {
                 format!("cannot start the runtime: {e}"),
             )])
         })?;
-    rt.block_on(alang_mcp::serve(codebase)).map_err(|e| {
+    rt.block_on(alang_mcp::serve_worker(worker)).map_err(|e| {
         fail(&[Diagnostic::new(
             "internal",
             format!("the server stopped: {e}"),

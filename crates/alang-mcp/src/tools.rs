@@ -148,6 +148,11 @@ pub struct RenameNamespaceParams {
 #[schemars(crate = "rmcp::schemars")]
 pub struct TodoParams {}
 
+/// `assumptions` takes no arguments.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct AssumptionsParams {}
+
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct UnassumeParams {
@@ -734,7 +739,7 @@ pub fn todo(st: &mut State, _p: TodoParams) -> Reply {
     Ok(json!({ "items": items.iter().map(todo_json).collect::<Vec<_>>() }))
 }
 
-pub fn assumptions(st: &mut State, _p: TodoParams) -> Reply {
+pub fn assumptions(st: &mut State, _p: AssumptionsParams) -> Reply {
     let rows = st.cb.assumptions().map_err(one)?;
     Ok(json!({
         "assumptions": rows

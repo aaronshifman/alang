@@ -53,6 +53,19 @@ fn an_old_image_is_refused_with_the_migrate_hint() {
 }
 
 #[test]
+fn serve_refuses_an_old_image_with_the_migrate_hint() {
+    let d = temp("serve-refused");
+    let old = legacy_image(&d);
+    let out = alang(&["serve", "--codebase", old.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let first: serde_json::Value =
+        serde_json::from_str(err.lines().next().unwrap()).unwrap_or_else(|e| panic!("{e}: {err}"));
+    assert_eq!(first["code"], "store.needs_migration", "{err}");
+    assert!(err.contains("alang migrate"), "{err}");
+}
+
+#[test]
 fn migrate_copies_everything_into_the_new_format() {
     let d = temp("copy");
     let old = legacy_image(&d);

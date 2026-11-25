@@ -8,5 +8,5 @@ pub mod tools;
 pub mod tree;
 pub mod worker;
 
-pub use server::{AlangServer, INSTRUCTIONS, serve};
+pub use server::{AlangServer, INSTRUCTIONS, serve, serve_worker};
 pub use worker::{Reply, State, Worker};

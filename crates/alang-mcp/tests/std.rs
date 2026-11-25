@@ -77,8 +77,15 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// (law, target) pairs, relative to `lib.std.`, whose adequacy is also measured (plan A14).
-const LAW_TARGETS: &[(&str, &str)] =
-    &[("int.pow-is-repeated-multiplication", "int.internal.pow-up")];
+const LAW_TARGETS: &[(&str, &str)] = &[
+    ("int.pow-is-repeated-multiplication", "int.internal.pow-up"),
+    ("string.lines-is-model", "string.internal.lines-go"),
+    ("string.split-is-model", "string.internal.split-go"),
+    (
+        "string.string-find-is-first-boundary",
+        "string.internal.find-from",
+    ),
+];
 
 /// Subjects, relative to `lib.std.`, where no mutant runs (nothing to mutate), with the reason
 /// (plan A14). Any other subject with no mutant run fails the gate.

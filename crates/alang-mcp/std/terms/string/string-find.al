@@ -1,2 +1,2 @@
 (namespace string)
-(def string-find (fn (s needle) (if (eq needle "") (Some 0) (match (split s needle) ((Cons f (Cons _ _)) (Some (string-length f))) ((Cons _ (Nil)) (None)) ((Nil) (None))))))
+(def string-find (fn (s needle) (let ((nd (chars needle))) (match nd ((Nil) (Some 0)) ((Cons _ _) (find-from nd 0 (chars s)))))))

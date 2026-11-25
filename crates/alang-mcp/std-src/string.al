@@ -24,6 +24,33 @@
                  (Cons 0 (Nil)) (chars s)))))
 ; How often c occurs in s.
 (def internal.count (fn (c s) (length (filter (fn (d) (eq d c)) (chars s)))))
+; x without its trailing \r chars (\r elsewhere stays): a line lines gives back unchanged.
+(def internal.no-final-crs (fn (x) (from-chars
+  (fold (fn (acc c) (match acc ((Nil) (if (eq c #\return) acc (Cons c acc))) ((Cons _ _) (Cons c acc))))
+        (Nil) (reverse (chars x))))))
+; Generated strings hold no spaces but ' ', and no \n or \r: these join generated parts with them.
+(def internal.spaced (fn (xs) (join xs (internal.spaces))))
+; Model of split, as one fold over the chars: field is the current field's chars reversed; it
+; ends as soon as it ends with sep (the earliest-ending occurrence is the leftmost one, as sep
+; has a fixed length), and sep is dropped from it.
+(def internal.split-model (fn (s sep)
+  (let ((rsep (reverse (chars sep))))
+    (match rsep
+      ((Nil) (Cons s (Nil)))
+      ((Cons _ _)
+        (match (fold (fn (st c) (match st ((Pair fields field)
+                       (let ((grown (Cons c field)))
+                         (if (eq (take grown (length rsep)) rsep)
+                             (Pair (Cons (from-chars (reverse (drop grown (length rsep)))) fields) (Nil))
+                             (Pair fields grown))))))
+                     (Pair (Nil) (Nil)) (chars s))
+          ((Pair fields field) (reverse (Cons (from-chars (reverse field)) fields)))))))))
+; Model of lines: the fields of (split s "\n"), except that a last field of "" (what follows a
+; final \n, or all of s = "") is no line; each line then loses one trailing \r.
+(def internal.lines-model (fn (s)
+  (let ((without-final-empty (fn (rev) (match rev ((Cons "" before) before) (_ rev)))))
+    (map (fn (l) (if (ends-with l "\r") (substring l 0 (- (string-length l) 1)) l))
+         (reverse (without-final-empty (reverse (split s "\n"))))))))
 ; Codes on both sides of each UTF-8 width boundary.
 (def internal.edges (fn () (Cons 0 (Cons 127 (Cons 128 (Cons 2047 (Cons 2048 (Cons 65535 (Cons 65536 (Cons 1114111 (Nil)))))))))))
 
@@ -56,6 +83,17 @@
 
 ; ---------------------------------------------------------------- split, join, replace
 
+; Whether xs starts with p. Stops at the first difference, so a mismatch usually costs one step.
+(spec internal.prefix? : (forall (a) (-> (List a) (List a) (! [] Bool)))
+  (prop is-take (fn (p xs) (eq (internal.prefix? p xs) (eq (take xs (length p)) p))))
+  (prop of-append (fn (p ys) (internal.prefix? p (append p ys))))
+  (prop examples (fn () (if (internal.prefix? (Nil) (Cons 1 (Nil)))
+                            (if (internal.prefix? (Cons 1 (Nil)) (Nil)) false
+                                (not (internal.prefix? (Cons 1 (Cons 2 (Nil))) (Cons 1 (Cons 3 (Nil))))))
+                            false))))
+(def internal.prefix? (fn (p xs) (match p ((Nil) true)
+  ((Cons y q) (match xs ((Nil) false) ((Cons x r) (if (eq x y) (internal.prefix? q r) false)))))))
+
 (spec join : (-> (List String) String (! [] String))
   (prop nil (fn (sep) (eq (join (Nil) sep) "")))
   (prop one (fn (p sep) (eq (join (Cons p (Nil)) sep) p)))
@@ -81,19 +119,33 @@
                         (if (eq (split "a--b---c" "--") (Cons "a" (Cons "b" (Cons "-c" (Nil)))))
                             (eq (split "aaa" "aa") (Cons "" (Cons "a" (Nil))))
                             false) false) false) false))))
-; One left-to-right pass: cur is the current field's chars reversed; a field ends as soon as
-; it ends with sep (the earliest-ending occurrence is the leftmost one, as sep has a fixed
-; length), and sep is dropped from it.
-(def split (fn (s sep)
-  (if (eq sep "") (Cons s (Nil))
-    (let ((rsep (reverse (chars sep))) (m (length (chars sep))))
-      (match (fold (fn (st c) (match st ((Pair fields cur)
-                     (let ((cur (Cons c cur)))
-                       (if (eq (take cur m) rsep)
-                           (Pair (Cons (from-chars (reverse (drop cur m))) fields) (Nil))
-                           (Pair fields cur))))))
-                   (Pair (Nil) (Nil)) (chars s))
-        ((Pair fields cur) (reverse (Cons (from-chars (reverse cur)) fields))))))))
+; split's walk is internal.split-go; the gate also mutates it under this law (LAW_TARGETS).
+(law split-is-model (fn (a sep b)
+  (let ((s (string-append a (string-append sep (string-append a (string-append sep b))))))
+    (if (eq (split s sep) (internal.split-model s sep))
+        (if (eq (split "é--λ---中" "--") (Cons "é" (Cons "λ" (Cons "-中" (Nil)))))
+            (if (eq (split "aaaa" "aa") (Cons "" (Cons "" (Cons "" (Nil)))))
+                (eq (split ",a,,é," ",") (Cons "" (Cons "a" (Cons "" (Cons "é" (Cons "" (Nil)))))))
+                false)
+            false)
+        false))))
+; The fields of s from byte offset i on, where xs are s's chars from i, the current field
+; starts at byte fstart, and sc (non-empty, sw bytes) is the separator. A match is tested at
+; each char from fstart on, left to right, so the cuts are the leftmost non-overlapping
+; occurrences (while i < fstart, i is inside the separator just cut). Fields are substrings
+; between char boundaries: no char lists to rebuild.
+(def internal.split-go (fn (s sc sw fstart i xs) (match xs
+  ((Nil) (Cons (substring s fstart i) (Nil)))
+  ((Cons c r) (let ((j (+ i (string-length (char->string c)))))
+    (if (< i fstart)
+        (internal.split-go s sc sw fstart j r)
+        (if (internal.prefix? sc xs)
+            (Cons (substring s fstart i) (internal.split-go s sc sw (+ i sw) j r))
+            (internal.split-go s sc sw fstart j r))))))))
+(def split (fn (s sep) (let ((sc (chars sep)))
+  (match sc
+    ((Nil) (Cons s (Nil)))
+    ((Cons _ _) (internal.split-go s sc (string-length sep) 0 0 (chars s)))))))
 
 (spec replace : (-> String String String (! [exn] String))
   (prop is-split-join (fn (s old new) (eq (replace s old new) (join (split s old) new))))
@@ -110,8 +162,8 @@
 ; ---------------------------------------------------------------- trim, prefixes, find
 
 (spec trim : (-> String (! [exn] String))
-  (prop idempotent (fn (s) (eq (trim (trim s)) (trim s))))
-  (prop ends (fn (s) (match (chars (trim s)) ((Nil) true)
+  (prop idempotent (fn (xs) (let ((s (internal.spaced xs))) (eq (trim (trim s)) (trim s)))))
+  (prop ends (fn (xs) (match (chars (trim (internal.spaced xs))) ((Nil) true)
     ((Cons c r) (if (is-space c) false (match (reverse r) ((Nil) true) ((Cons d _) (not (is-space d)))))))))
   (prop padded (fn (s) (eq (trim (string-append (internal.spaces) (string-append s (internal.spaces)))) (trim s))))
   (prop solid (fn (c s d) (let ((t (string-append (char->string (internal.solid c))
@@ -137,7 +189,7 @@
   (prop examples (fn () (if (starts-with "héllo" "hé")
                             (if (starts-with "héllo" "hè") false (not (starts-with "hello" "lo")))
                             false))))
-(def starts-with (fn (s prefix) (let ((p (chars prefix))) (eq (take (chars s) (length p)) p))))
+(def starts-with (fn (s prefix) (internal.prefix? (chars prefix) (chars s))))
 
 (spec ends-with : (-> String String (! [exn] Bool))
   (prop suffix (fn (s p) (ends-with (string-append s p) p)))
@@ -148,8 +200,7 @@
   (prop examples (fn () (if (ends-with "héllo" "lo")
                             (if (ends-with "héllo" "hé") false (not (ends-with "hé" "e")))
                             false))))
-(def ends-with (fn (s suffix) (let ((p (reverse (chars suffix))))
-  (eq (take (reverse (chars s)) (length p)) p))))
+(def ends-with (fn (s suffix) (internal.prefix? (reverse (chars suffix)) (reverse (chars s)))))
 
 ; Model: the first char boundary of s where the rest of s starts with the needle.
 (def internal.find-model (fn (s n)
@@ -169,13 +220,24 @@
                         (if (eq (string-find "abc" "abcd") (None))
                             (eq (string-find "aXbX" "X") (Some 1))
                             false) false) false))))
-; The first field of (split s needle) ends where the first occurrence starts; one field means
-; there is none. (split s "") is one field, so "" is handled first.
-(def string-find (fn (s needle) (if (eq needle "") (Some 0)
-  (match (split s needle)
-    ((Cons f (Cons _ _)) (Some (string-length f)))
-    ((Cons _ (Nil)) (None))
-    ((Nil) (None))))))
+; The byte offset (off, plus the bytes of xs before it) of the first place in xs that starts
+; with the non-empty nd; the walk stops at the first match.
+(def internal.find-from (fn (nd off xs) (match xs ((Nil) (None))
+  ((Cons x r) (if (internal.prefix? nd xs)
+                  (Some off)
+                  (internal.find-from nd (+ off (string-length (char->string x))) r))))))
+(def string-find (fn (s needle) (let ((nd (chars needle)))
+  (match nd
+    ((Nil) (Some 0))
+    ((Cons _ _) (internal.find-from nd 0 (chars s)))))))
+; string-find's walk is in internal.find-from; the gate also mutates it under this law
+; (LAW_TARGETS).
+(law string-find-is-first-boundary (fn (a n b) (let ((s (string-append a (string-append n b))))
+  (if (eq (string-find s n) (internal.find-model s n))
+      (if (eq (string-find "aéXbX" "X") (Some 3))
+          (if (eq (string-find "abab" "ba") (Some 1)) (eq (string-find "ab" "abc") (None)) false)
+          false)
+      false))))
 
 ; ---------------------------------------------------------------- lines, unlines
 
@@ -186,10 +248,10 @@
 (def unlines (fn (xs) (match xs ((Nil) "") ((Cons x r) (string-append x (string-append "\n" (unlines r)))))))
 
 (spec lines : (-> String (! [exn] (List String)))
-  (prop of-unlines (fn (xs) (let ((ys (map (fn (x) (internal.without #\return (internal.without #\newline x))) xs)))
+  (prop of-unlines (fn (xss) (let ((ys (map (fn (xs) (internal.no-final-crs (join xs "\r"))) xss)))
     (eq (lines (unlines ys)) ys))))
-  (prop count (fn (s) (eq (length (lines s))
-    (+ (internal.count #\newline s) (if (eq s "") 0 (if (ends-with s "\n") 0 1))))))
+  (prop count (fn (xs) (let ((s (join xs "\n"))) (eq (length (lines s))
+    (+ (internal.count #\newline s) (if (eq s "") 0 (if (ends-with s "\n") 0 1)))))))
   (prop crlf (fn (xs) (let ((ys (map (fn (x) (internal.without #\return (internal.without #\newline x))) xs)))
     (eq (lines (join (map (fn (y) (string-append y "\r\n")) ys) "")) ys))))
   (prop examples (fn () (if (eq (lines "a\r\nb") (Cons "a" (Cons "b" (Nil))))
@@ -197,15 +259,28 @@
                         (if (eq (lines "") (Nil))
                         (if (eq (lines "\n") (Cons "" (Nil)))
                         (if (eq (lines "a\r") (Cons "a" (Nil)))
+                        (if (eq (lines "\r") (Cons "" (Nil)))
+                        (if (eq (lines "a\r\r\n") (Cons "a\r" (Nil)))
                             (eq (lines "a\n\nb\r\r\nc") (Cons "a" (Cons "" (Cons "b\r" (Cons "c" (Nil))))))
-                            false) false) false) false) false))))
-; split on \n; a last field of "" (s is "" or ends with \n) is no line; each line loses one
-; trailing \r (one byte, so the substring ends on a char boundary).
-(def lines (fn (s)
-  (map (fn (l) (if (ends-with l "\r") (substring l 0 (- (string-length l) 1)) l))
-       (reverse (match (reverse (split s "\n"))
-                  ((Cons last r) (if (eq last "") r (Cons last r)))
-                  ((Nil) (Nil)))))))
+                            false) false) false) false) false) false) false))))
+; lines's walk is internal.lines-go; the gate also mutates it under this law (LAW_TARGETS).
+(law lines-is-model (fn (xss) (let ((s (join (map (fn (xs) (join xs "\r")) xss) "\n")))
+  (if (eq (lines s) (internal.lines-model s))
+      (if (eq (lines "é\r\nλ\r\r\n\n中\r") (Cons "é" (Cons "λ\r" (Cons "" (Cons "中" (Nil))))))
+          (eq (lines "\r\n\r") (Cons "" (Cons "" (Nil))))
+          false)
+      false))))
+; The lines of s from byte offset i on (xs: s's chars from i); the current line starts at byte
+; fstart, and cr says whether the char before i is \r. A line ends at \n and loses one \r
+; before it (one byte, so the end stays a char boundary). At the end of s an unfinished line
+; (fstart < i) is the last; a final \n, or s = "", leaves none, so it adds no empty line.
+(def internal.lines-go (fn (s fstart i cr xs) (match xs
+  ((Nil) (if (< fstart i) (Cons (substring s fstart (if cr (- i 1) i)) (Nil)) (Nil)))
+  ((Cons c r) (let ((j (+ i (string-length (char->string c)))))
+    (if (eq c #\newline)
+        (Cons (substring s fstart (if cr (- i 1) i)) (internal.lines-go s j j false r))
+        (internal.lines-go s fstart j (eq c #\return) r)))))))
+(def lines (fn (s) (internal.lines-go s 0 0 false (chars s))))
 
 ; ---------------------------------------------------------------- numbers
 

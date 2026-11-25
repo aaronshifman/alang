@@ -447,7 +447,7 @@ pub fn eval(st: &mut State, p: DebugEvalParams) -> Reply {
             &probe.def,
             &o.config,
             &mut Budget::new(&o.config),
-            &mut CapturedIo::default(),
+            &mut CapturedIo::with_limit(0),
             cache,
         )
         .map_err(DebugError::Diagnostics)?;

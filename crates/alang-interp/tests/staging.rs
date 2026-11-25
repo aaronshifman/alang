@@ -129,18 +129,49 @@ fn run_with(
     })
 }
 
-const PRINTS: &str = "(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))";
+/// `k`'s splice spins for about 110 000 steps before it would print, so a check that only
+/// stopped io as it happened would exceed `static_only`'s step budget first (the first assertion below checks this): `splice.io` from
+/// these proves the refusal is static.
+fn spins_then(io: &str) -> String {
+    format!(
+        "(def spin (fn (n) (if (< n 1) 0 (spin (- n 1)))))\n\
+         (def k : Int (splice (let ((u (spin 10000))) (let ((v {io})) (quote 1)))))"
+    )
+}
+
+fn static_only() -> Config {
+    Config {
+        max_steps: 50_000,
+        timeout: std::time::Duration::from_secs(60),
+        ..Config::default()
+    }
+}
 
 #[test]
 fn a_splice_whose_row_has_io_is_refused_before_it_runs() {
-    let c = cb(PRINTS);
-    let ds = eval(&c, "k", &Config::default()).unwrap_err();
+    let pure = cb(&spins_then("unit"));
+    let ds = eval(&pure, "k", &static_only()).unwrap_err();
+    assert_eq!(ds[0].code, "eval.budget_exceeded", "{ds:#?}");
+    let c = cb(&spins_then("(println \"gen\")"));
+    let ds = eval(&c, "k", &static_only()).unwrap_err();
     assert_eq!(ds[0].code, "splice.io", "{ds:#?}");
     assert_eq!(ds[0].path.as_deref(), Some("k"));
-    assert!(ds[0].message.contains("io"), "{}", ds[0].message);
+    let msg = &ds[0].message;
+    let effects = msg
+        .split_once("effects are [")
+        .unwrap_or_else(|| panic!("{msg}"))
+        .1;
+    assert!(effects.contains("io"), "{msg}");
     // The hint names the ways to see what a splice generates.
     let hint = ds[0].hint.as_deref().unwrap_or("");
-    assert!(hint.contains("debug_start"), "{hint}");
+    for aid in [
+        "`view`",
+        "`expanded`",
+        "eval its argument expression",
+        "debug_start",
+    ] {
+        assert!(hint.contains(aid), "{aid}: {hint}");
+    }
     // Nothing ran, so nothing was printed.
     assert!(!hint.contains("output before"), "{hint}");
     assert!(!hint.contains("gen\n"), "{hint}");
@@ -148,11 +179,10 @@ fn a_splice_whose_row_has_io_is_refused_before_it_runs() {
 
 #[test]
 fn exit_in_a_splice_is_io_too() {
-    let c = cb("(def k : Int (splice (let ((u (exit 3))) (quote 1))))");
-    assert_eq!(
-        eval(&c, "k", &Config::default()).unwrap_err()[0].code,
-        "splice.io"
-    );
+    let c = cb(&spins_then("(exit 3)"));
+    let ds = eval(&c, "k", &static_only()).unwrap_err();
+    assert_eq!(ds[0].code, "splice.io", "{ds:#?}");
+    assert!(ds[0].message.contains("effects are ["), "{}", ds[0].message);
 }
 
 #[test]
@@ -219,11 +249,14 @@ fn splices_may_use_async_and_ignore_the_evals_seed_and_clock() {
 
 #[test]
 fn a_shared_expansion_cache_skips_the_splices_work() {
-    // The splice costs over 100 000 steps; the cached expansion costs none.
+    // The splice costs about 110 000 steps; the cached expansion costs none.
     let c = cb("(def count (fn (n) (if (< n 1) 0 (count (- n 1)))))
-         (def k : Int (splice (let ((u (count 100000))) (quote 1))))");
+         (def k : Int (splice (let ((u (count 10000))) (quote 1))))");
     let tight = Config {
         max_steps: 50_000,
+        ..Config::default()
+    };
+    let full = Config {
         timeout: std::time::Duration::from_secs(60),
         ..Config::default()
     };
@@ -232,7 +265,7 @@ fn a_shared_expansion_cache_skips_the_splices_work() {
         eval_with(&c, "k", &tight, &mut cache, None).unwrap_err()[0].code,
         "eval.budget_exceeded"
     );
-    eval_with(&c, "k", &Config::default(), &mut cache, None).unwrap();
+    eval_with(&c, "k", &full, &mut cache, None).unwrap();
     let r = eval_with(&c, "(+ k 1)", &tight, &mut cache, None).unwrap();
     assert_eq!(r.outcome, EvalOutcome::Value("2".into()));
     // A cleared cache runs the splice again.

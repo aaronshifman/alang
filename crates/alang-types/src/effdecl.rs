@@ -232,6 +232,7 @@ fn op_scheme(vars: &[SchemeVar], label: &ULabel, params: &[Ty], result: &Ty) -> 
     Scheme {
         vars: vars.to_vec(),
         rows: n,
+        task_rows: vec![],
         ty,
     }
 }

@@ -73,6 +73,7 @@ fn schemes_print_with_forall() {
             sendable: false,
         }],
         rows: 0,
+        task_rows: vec![],
         ty: Ty::fun(Ty::Gen(0), Ty::fun(Ty::Gen(0), Ty::bool())),
     };
     assert_eq!(type_text(&s.to_surface()), "(forall (a) (-> a a Bool))");
@@ -90,6 +91,7 @@ fn skolem_and_quantified_names_never_collide() {
             sendable: false,
         }],
         rows: 0,
+        task_rows: vec![],
         ty: Ty::fun(Ty::Gen(0), Ty::fun(sk, Ty::int())),
     };
     let t = s.to_surface();

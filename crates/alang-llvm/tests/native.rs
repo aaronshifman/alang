@@ -128,6 +128,17 @@ fn data_closures_and_cafs() {
 }
 
 #[test]
+#[ignore = "needs Task 8"]
+fn main_may_not_perform_a_user_effect() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(effect Ask (ask : (-> Int)))").unwrap();
+    c.define("(def main (fn () (let ((x (ask))) unit)))")
+        .unwrap();
+    let ds = build(&c, "main", &scratch().join("p")).unwrap_err();
+    assert_eq!(ds[0].code, "type.unhandled_effect");
+}
+
+#[test]
 fn main_must_be_unit_to_unit() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define("(def main (fn (x) (+ x 1)))").unwrap();

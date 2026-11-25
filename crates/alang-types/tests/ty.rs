@@ -39,6 +39,7 @@ fn instantiate_gives_fresh_variables_and_keeps_first_order_flags() {
             },
         ],
         rows: 0,
+        task_rows: vec![],
         ty: Ty::fun(Ty::Gen(0), Ty::Gen(1)),
     };
     let mut tvs = Tvs::new();

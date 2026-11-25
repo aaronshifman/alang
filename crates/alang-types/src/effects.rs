@@ -153,7 +153,6 @@ pub(crate) fn spine_labels(t: &Ty) -> Labels {
 }
 
 /// The user labels on the rows of `t`'s result spine (cf. `spine_labels`), first of each name.
-#[allow(dead_code)] // V7: used from Task 6
 pub(crate) fn spine_user_labels(t: &Ty) -> Vec<ULabel> {
     let mut out = Vec::new();
     let mut cur = t;
@@ -186,15 +185,25 @@ pub fn strip_div(s: &Scheme) -> Scheme {
     }
 }
 
-/// What running a property does: evaluating it (`eval`), then applying it to all its inputs.
-/// For a spec's property, `implementation` is the definition under test; its rows flow into
-/// the property's through the property's first parameter.
+/// The names of the user effects on `s`'s result spine: what calling it fully may perform
+/// (`main` may perform none, H8).
+pub fn user_spine_labels(s: &Scheme) -> Vec<String> {
+    spine_user_labels(&s.ty)
+        .into_iter()
+        .map(|u| u.name)
+        .collect()
+}
+
+/// What running a property does: evaluating it (`eval`), then applying it to all its inputs,
+/// as builtin labels and the user labels on the property's result spine (H8). For a spec's
+/// property, `implementation` is the definition under test; its rows flow into the
+/// property's through the property's first parameter.
 pub fn property_effects(
     env: &Env,
     prop: &Scheme,
     eval: Labels,
     implementation: Option<&Scheme>,
-) -> Labels {
+) -> (Labels, Vec<ULabel>) {
     let mut tvs = Tvs::new();
     let (t, _) = tvs.instantiate(prop, 1);
     if let (Some(imp), Ty::Fun(self_ty, _, _)) = (implementation, &t) {
@@ -202,7 +211,8 @@ pub fn property_effects(
         // A mismatch is reported elsewhere (`spec.type_mismatch`).
         let _ = tvs.unify(env, self_ty, &it);
     }
-    eval.union(spine_labels(&tvs.zonk(&t)))
+    let t = tvs.zonk(&t);
+    (eval.union(spine_labels(&t)), spine_user_labels(&t))
 }
 
 /// Whether a value of type `t` can hold a `Ref` or `Array`.

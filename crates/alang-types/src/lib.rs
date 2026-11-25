@@ -29,11 +29,13 @@ mod unify;
 pub use annot::{
     Annotation, Holes, VarKind, annotation, annotation_scheme, convert_type, var_kinds,
 };
-pub use builtins::{BUILTINS, SENDABLE, STRUCTURAL, builtin_schemes};
+pub use builtins::{BUILTINS, SENDABLE, STRUCTURAL, TASK_ROWS, builtin_schemes};
 pub use core::{CPat, Core, CoreArm, LocalId};
 pub use data::{check_data_batch, mark_negative};
 pub use effdecl::check_effect_batch;
-pub use effects::{Labels, RowLabels, holds_mutable, property_effects, strip_div};
+pub use effects::{
+    Labels, RowLabels, holds_mutable, property_effects, strip_div, user_spine_labels,
+};
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, EffectInfo, Env, OPAQUE_TYPES, OpInfo, TypeInfo};
 pub use prelude::PRELUDE;
 pub use print::{Namer, type_text};

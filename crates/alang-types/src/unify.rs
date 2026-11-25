@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use crate::effects::RowLabels;
-use crate::ty::{TvId, Tvs, Ty, ULabel};
+use crate::effects::{Labels, RowLabels};
+use crate::ty::{TaskFlag, TvId, Tvs, Ty, ULabel};
 
 /// What unification needs to know about type constructors.
 pub trait ConInfo {
@@ -42,6 +42,14 @@ pub enum UnifyError {
     Escape(Ty),
     /// The innermost pair of effect rows that could not be made equal (zonked).
     EffectMismatch(Ty, Ty),
+    /// A task row (H9) would hold the user label `label`: the thunk of `origin` runs on another
+    /// task, where no handler is installed. `shared`: the row is also the call's own (an
+    /// annotated wrapper, H23), so the label may come from the context.
+    UserEffectInTask {
+        origin: String,
+        label: String,
+        shared: bool,
+    },
 }
 
 impl Tvs {
@@ -99,6 +107,15 @@ impl Tvs {
     /// are unified with the full checks (H2), and `bind_row` applies `bind`'s checks to a row
     /// that carries user labels.
     fn unify_rows(&mut self, info: &dyn ConInfo, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
+        let r = self.unify_rows_now(info, a, b);
+        if r.is_err() {
+            // A failed unification is reported; what it queued is not required any more.
+            self.pending_links.clear();
+        }
+        r
+    }
+
+    fn unify_rows_now(&mut self, info: &dyn ConInfo, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
         // Unreachable by kinding: a row only ever meets a row (an arrow's row position, or a
         // row variable's binding). Reported as a plain mismatch rather than a panic.
         if !(self.is_row(a) && self.is_row(b)) {
@@ -179,11 +196,46 @@ impl Tvs {
                 _ => false,
             },
         };
-        if ok {
-            Ok(())
-        } else {
-            Err(UnifyError::EffectMismatch(self.zonk(a), self.zonk(b)))
+        if !ok {
+            return Err(UnifyError::EffectMismatch(self.zonk(a), self.zonk(b)));
         }
+        self.flush_links(info)
+    }
+
+    /// Requires the inclusions queued by `bind_row` (H23): each bound task row's labels are
+    /// included in its links' rows. Run once a unification's bindings are all made, as an
+    /// inclusion may bind variables the unification was about to bind.
+    pub(crate) fn flush_links(&mut self, info: &dyn ConInfo) -> Result<(), UnifyError> {
+        while let Some((labels, rigid, target)) = self.pending_links.pop() {
+            self.include_row(info, labels, rigid, &target)?;
+        }
+        Ok(())
+    }
+
+    /// Requires `[labels | rigid]` (closed, or open in the skolem `rigid`) to be included in
+    /// `target`, binding `target`'s flexible tail as `add_labels` does.
+    fn include_row(
+        &mut self,
+        info: &dyn ConInfo,
+        labels: Labels,
+        rigid: Option<Ty>,
+        target: &Ty,
+    ) -> Result<(), UnifyError> {
+        let (have, user, tail) = self.row_parts(target);
+        let wanted = match rigid {
+            None if have.contains(labels) => return Ok(()),
+            None => {
+                let level = match &tail {
+                    Some(Ty::Var(v)) => self.level(*v),
+                    _ => 0,
+                };
+                Ty::open_row(labels, self.fresh_row(level))
+            }
+            Some(sk) if have.contains(labels) && tail.as_ref() == Some(&sk) => return Ok(()),
+            // The target must end in the same rigid row: as restrictive as sharing it.
+            Some(sk) => Ty::open_row_with(have.union(labels), user, sk),
+        };
+        self.unify(info, target, &wanted)
     }
 
     /// Whether a tail read by `row_parts` has been bound since (by a variable binding or a local
@@ -333,11 +385,22 @@ impl Tvs {
     /// tail is distinct from `v` and fresh or rigid, so it needs no checks. A row with user
     /// labels holds types (their arguments), which may mention `v` (inside an arrow) or a
     /// skolem, so it gets `bind`'s occurs, floor and escape checks.
+    ///
+    /// A task row (H9) may only be bound to a row without user labels. Its flag and links pass
+    /// to the row's tail, and the inclusions its links require are queued for `flush_links`.
     fn bind_row(&mut self, v: TvId, row: Ty) -> Result<(), UnifyError> {
         debug_assert!(
             self.vars[v.0 as usize].binding.is_none(),
             "binding a bound row variable"
         );
+        if let Some(flag) = self.vars[v.0 as usize].task_row.clone() {
+            let links = std::mem::take(&mut self.vars[v.0 as usize].links);
+            if let Err(e) = self.require_task_row(&row, &flag, &links) {
+                self.vars[v.0 as usize].links = links;
+                return Err(e);
+            }
+            self.vars[v.0 as usize].links = links;
+        }
         let level = self.vars[v.0 as usize].level;
         let row = if matches!(&row, Ty::Row(_, u, _) if !u.is_empty()) {
             if self.occurs(v, &row) {
@@ -361,6 +424,73 @@ impl Tvs {
         self.lower_levels(&row, level);
         self.vars[v.0 as usize].binding = Some(Rc::new(row));
         Ok(())
+    }
+
+    /// Requires `row` to be a task row (H9) with `flag` and the links `links` (H23): it may hold
+    /// no user label (nor end in a rigid row that can't be flagged). Then its unbound tail takes
+    /// the flag and the links, and the inclusion of its labels in each link's row is queued for
+    /// `flush_links`. Nothing changes on failure.
+    pub(crate) fn require_task_row(
+        &mut self,
+        row: &Ty,
+        flag: &TaskFlag,
+        links: &[Ty],
+    ) -> Result<(), UnifyError> {
+        if let Some(label) = self.task_row_violation(row) {
+            return Err(UnifyError::UserEffectInTask {
+                origin: flag.origin.clone(),
+                label,
+                shared: flag.shared,
+            });
+        }
+        let (labels, _, tail) = self.row_parts(row);
+        let mut rigid = None;
+        match &tail {
+            Some(Ty::Var(t)) => {
+                // A link whose row ends in `t` already holds whatever `t` will.
+                let fresh: Vec<Ty> = links
+                    .iter()
+                    .filter(|l| self.row_parts(l).2.as_ref() != Some(&Ty::Var(*t)))
+                    .cloned()
+                    .collect();
+                let slot = &mut self.vars[t.0 as usize];
+                if slot.task_row.is_none() {
+                    slot.task_row = Some(flag.clone());
+                }
+                for l in fresh {
+                    if !slot.links.contains(&l) {
+                        slot.links.push(l);
+                    }
+                }
+            }
+            Some(Ty::Skolem(id, _)) => {
+                let slot = &mut self.skolems[*id as usize];
+                if slot.task_row.is_none() {
+                    slot.task_row = Some(flag.clone());
+                }
+                rigid = tail.clone();
+            }
+            _ => {}
+        }
+        for l in links {
+            if !labels.is_empty() || rigid.is_some() {
+                self.pending_links.push((labels, rigid.clone(), l.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The label that keeps `row` from being a task row: a user label, or the name of a rigid
+    /// tail that can't be flagged.
+    pub(crate) fn task_row_violation(&self, row: &Ty) -> Option<String> {
+        let (_, user, tail) = self.row_parts(row);
+        match (user.first(), tail) {
+            (Some(u), _) => Some(u.name.clone()),
+            (None, Some(Ty::Skolem(id, name))) if !self.skolems[id as usize].flaggable => {
+                Some(name)
+            }
+            _ => None,
+        }
     }
 
     fn bind(&mut self, info: &dyn ConInfo, v: TvId, t: &Ty) -> Result<(), UnifyError> {

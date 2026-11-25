@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use alang_syntax::{AstPath, parse_type};
 
-use crate::annot::annotation_scheme;
+use crate::annot::{Holes, annotation};
 use crate::env::Env;
-use crate::ty::Scheme;
+use crate::ty::{Scheme, Ty};
 
 pub const BUILTINS: &[(&str, &str)] = &[
     // Int arithmetic and comparison.
@@ -165,6 +165,30 @@ pub const SENDABLE: &[(&str, &[&str])] = &[
     ("with-mutex", &["a"]),
 ];
 
+/// Built-ins whose row variables are task rows (H9), by variable name: the thunk runs on
+/// another task (C2 `start_group`), where no user handler is installed. `scope` and
+/// `with-mutex` run their callbacks on the current task.
+pub const TASK_ROWS: &[(&str, &[&str])] =
+    &[("spawn", &["e"]), ("timeout", &["e"]), ("race", &["e"])];
+
+/// `t` with `RowGen(j)` replaced by `RowGen(k)` in the rows of its result spine, but not in its
+/// arguments.
+fn split_spine(t: &Ty, j: u32, k: u32) -> Ty {
+    match t {
+        Ty::Fun(a, e, r) => {
+            let e = match &**e {
+                Ty::Row(l, u, Some(tail)) if **tail == Ty::RowGen(j) => {
+                    Ty::Row(*l, u.clone(), Some(Box::new(Ty::RowGen(k))))
+                }
+                Ty::RowGen(i) if *i == j => Ty::RowGen(k),
+                other => other.clone(),
+            };
+            Ty::arrow((**a).clone(), e, split_spine(r, j, k))
+        }
+        other => other.clone(),
+    }
+}
+
 /// Parses the table. `env` must already contain the built-in types. Panics on a malformed entry:
 /// the table is a compile-time constant, and the tests check every entry.
 pub fn builtin_schemes(env: &Env) -> BTreeMap<String, Scheme> {
@@ -173,8 +197,9 @@ pub fn builtin_schemes(env: &Env) -> BTreeMap<String, Scheme> {
         .map(|(name, src)| {
             let t = parse_type(src)
                 .unwrap_or_else(|e| panic!("builtin `{name}` has a malformed type: {e:?}"));
-            let mut s = annotation_scheme(env, &t, &AstPath::root(*name))
+            let a = annotation(env, &t, &AstPath::root(*name), Holes::Quantify)
                 .unwrap_or_else(|e| panic!("builtin `{name}` has an invalid type: {e:?}"));
+            let mut s = a.scheme;
             if STRUCTURAL.contains(name) {
                 for v in &mut s.vars {
                     v.first_order = true;
@@ -188,6 +213,23 @@ pub fn builtin_schemes(env: &Env) -> BTreeMap<String, Scheme> {
                         });
                     v.sendable = true;
                 }
+            }
+            if let Some((_, names)) = TASK_ROWS.iter().find(|(n, _)| n == name) {
+                for n in *names {
+                    let j = a
+                        .rows
+                        .iter()
+                        .position(|r| r.as_deref() == Some(*n))
+                        .unwrap_or_else(|| panic!("TASK_ROWS names a missing row of `{name}`"))
+                        as u32;
+                    // The call's rows get their own variable, which the thunks' row is linked
+                    // to (H23).
+                    let k = s.rows;
+                    s.rows += 1;
+                    s.ty = split_spine(&s.ty, j, k);
+                    s.task_rows.push((j, Some(k)));
+                }
+                s.task_rows.sort();
             }
             (name.to_string(), s)
         })

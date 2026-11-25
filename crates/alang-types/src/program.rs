@@ -5,7 +5,9 @@ use std::collections::{BTreeSet, HashSet};
 use alang_syntax::{AstPath, DefDecl, Diagnostic, Expr, Pattern, TopLevel};
 
 use crate::annot::{Holes, VarKind, annotation};
-use crate::errors::{duplicate_labels, not_first_order, not_sendable, unhandled_effect};
+use crate::errors::{
+    duplicate_labels, not_first_order, not_sendable, unhandled_effect, user_effect_in_task,
+};
 use crate::print::{Namer, type_text};
 
 use crate::core::Core;
@@ -13,7 +15,7 @@ use crate::effects::Labels;
 use crate::env::Env;
 use crate::finalize::Finalizer;
 use crate::infer::{Checker, Owner, TvRef, Watch, is_value};
-use crate::ty::{Scheme, SchemeVar, Ty, subst_scheme};
+use crate::ty::{Scheme, SchemeVar, TaskFlag, Ty, subst_scheme};
 
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
 /// else can refer to it, so this is sound even when it is not a syntactic value.
@@ -104,7 +106,14 @@ fn check_expr_watch(
         .synth(e, None, &AstPath::root(root))
         .map_err(|d| vec![d])?;
     ck.level = 0;
-    let errs = ck.decide_heap_reads(None);
+    let mut errs = Vec::new();
+    task_row_fixpoint(
+        &mut ck,
+        &HashSet::from([root.to_string()]),
+        &HashSet::new(),
+        &mut errs,
+    );
+    errs.extend(ck.decide_heap_reads(None));
     if !errs.is_empty() {
         return Err(errs);
     }
@@ -148,6 +157,7 @@ fn check_expr_watch(
         scheme: Scheme {
             vars: scheme.vars,
             rows: scheme.rows,
+            task_rows: scheme.task_rows,
             ty,
         },
         tyvars,
@@ -300,6 +310,7 @@ fn check_batch(
                 let batch = Scheme {
                     vars: a.scheme.vars.clone(),
                     rows: k,
+                    task_rows: vec![],
                     ty: subst_scheme(&a.scheme.ty, &gens, &row_map),
                 };
                 let row_names: Vec<String> = a.rows.iter().flatten().cloned().collect();
@@ -383,6 +394,7 @@ fn check_batch(
                 )
                 .collect();
             ck.record_owners(Owner::Global(d.name.clone()), &skolems);
+            ck.record_row_owners(Owner::Global(d.name.clone()), &row_skolems);
             ck.top_splice = true;
             let r = ck.synth(&d.body, Some(&ty), &AstPath::root(d.name.clone()).body());
             ck.scoped_tyvars.clear();
@@ -506,6 +518,7 @@ fn check_batch(
         let scheme = Scheme {
             vars,
             rows: p.top_rows.len() as u32,
+            task_rows: ck.tvs.task_rows_of(&p.top_rows),
             ty: fin.scheme_ty(&p.ty),
         };
         let (body, tyvars, w) = finish_watched(&ck, fin, p.core, &p.name);
@@ -666,6 +679,8 @@ fn close_group(
     errs: &mut Vec<Diagnostic>,
 ) {
     let env = ck.env;
+    let names: HashSet<String> = members.iter().map(|(_, d)| d.name.clone()).collect();
+    task_row_fixpoint(ck, &names, failed, errs);
     // Heap reads are decided before any row is closed or quantified.
     errs.extend(ck.decide_heap_reads(None));
     // References to members require their labels: add them until nothing changes
@@ -808,6 +823,7 @@ fn close_group(
         let scheme = Scheme {
             vars,
             rows: p.top_rows.len() as u32,
+            task_rows: ck.tvs.task_rows_of(&p.top_rows),
             ty: fin.scheme_ty(&p.ty),
         };
         ck.batch.insert(d.name.clone(), scheme);
@@ -828,6 +844,91 @@ fn close_group(
         }
         if let Some(l) = ck.effects_done.get_mut(&d.name) {
             *l = l.minus(Labels::DIV);
+        }
+    }
+}
+
+/// Task rows found once a group's bodies are checked (H9, as the sendable fixpoint): an
+/// annotation's row skolem, or a local's quantified row, flagged after a use instantiated its
+/// scheme. Pulls the flags into the schemes, applies them to the uses in `defs`' bodies until
+/// nothing changes, then reports the uses that break them. Later groups instantiate final
+/// schemes, so a group's own uses are all that can be behind.
+fn task_row_fixpoint(
+    ck: &mut Checker,
+    defs: &HashSet<String>,
+    failed: &HashSet<String>,
+    errs: &mut Vec<Diagnostic>,
+) {
+    let env = ck.env;
+    let uses: Vec<crate::infer::Use> = ck
+        .uses
+        .iter()
+        .filter(|u| defs.contains(&u.def) && !failed.contains(&u.def) && !u.rows.is_empty())
+        .cloned()
+        .collect();
+    if uses.is_empty() {
+        return;
+    }
+    let flag_of = |ck: &Checker, u: &crate::infer::Use, k: Option<u32>| TaskFlag {
+        origin: owner_name(ck, &u.owner),
+        shared: k.is_none(),
+    };
+    loop {
+        for u in &uses {
+            for (j, k) in scheme_of(ck, &u.owner).task_rows.clone() {
+                let links: Vec<Ty> = k
+                    .and_then(|k| u.rows.get(k as usize))
+                    .cloned()
+                    .into_iter()
+                    .collect();
+                let flag = flag_of(ck, u, k);
+                let Some(row) = u.rows.get(j as usize) else {
+                    continue;
+                };
+                // A violation is reported below.
+                if ck.tvs.require_task_row(row, &flag, &links).is_ok() {
+                    let _ = ck.tvs.flush_links(env);
+                }
+            }
+        }
+        let mut changed = false;
+        for (r, owners) in ck.row_owners.clone() {
+            let t = match r {
+                TvRef::Var(v) => Ty::Var(v),
+                TvRef::Skolem(id) => Ty::Skolem(id, String::new()),
+            };
+            if !ck.tvs.is_task_row(&t) {
+                continue;
+            }
+            for (owner, j, rows) in owners {
+                let pair = ck
+                    .tvs
+                    .task_rows_of(&rows)
+                    .into_iter()
+                    .find(|(i, _)| *i == j)
+                    .unwrap_or((j, None));
+                let sc = scheme_mut(ck, &owner);
+                if !sc.task_rows.iter().any(|(i, _)| *i == j) {
+                    sc.task_rows.push(pair);
+                    sc.task_rows.sort();
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for u in &uses {
+        for (j, k) in scheme_of(ck, &u.owner).task_rows.clone() {
+            if let Some(label) = u
+                .rows
+                .get(j as usize)
+                .and_then(|r| ck.tvs.task_row_violation(r))
+            {
+                let origin = owner_name(ck, &u.owner);
+                errs.push(user_effect_in_task(&origin, &label, k.is_none(), &u.path));
+            }
         }
     }
 }
@@ -891,6 +992,7 @@ fn fail(ck: &mut Checker, failed: &mut HashSet<String>, name: &str) {
                 sendable: false,
             }],
             rows: 0,
+            task_rows: vec![],
             ty: Ty::Gen(0),
         },
     );

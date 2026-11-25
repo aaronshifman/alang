@@ -272,6 +272,7 @@ fn expr_type_text(checked: &CheckedDef, thunk: Ty) -> String {
         // `Gen` indices are definition-wide (`CheckedDef.tyvars`), not only the scheme's.
         vars: checked.tyvars.clone(),
         rows: checked.scheme.rows,
+        task_rows: vec![],
         ty: *ty,
     };
     type_text(&unquantified(s.to_surface()))

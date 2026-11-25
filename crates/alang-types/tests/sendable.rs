@@ -24,6 +24,7 @@ fn sendable_var(tvs: &mut Tvs) -> Ty {
             sendable: true,
         }],
         rows: 0,
+        task_rows: vec![],
         ty: Ty::Gen(0),
     };
     tvs.instantiate_from(&s, 1, "spawn").0

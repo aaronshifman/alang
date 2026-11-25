@@ -125,14 +125,38 @@ pub struct Scheme {
     pub vars: Vec<SchemeVar>,
     /// How many `RowGen`s the body uses.
     pub rows: u32,
+    /// The task rows (H9, H23): `(j, k)` says `RowGen(j)` is the row of a thunk that runs on
+    /// another task, so it may hold no user label, and that its labels are included in
+    /// `RowGen(k)` (the row of the call that starts the task). `None`: no link, the thunk's
+    /// row is shared with the call's (an annotation). Sorted by `j`, one entry per `j`.
+    pub task_rows: Vec<(u32, Option<u32>)>,
     pub ty: Ty,
 }
 
 impl Scheme {
+    /// The type with each linked call row shown as its task row (H23): one shared variable, as
+    /// V3 wrote `spawn`. Sound, and less general than the links.
+    pub fn shared_ty(&self) -> Ty {
+        if self.task_rows.iter().all(|(_, k)| k.is_none()) {
+            return self.ty.clone();
+        }
+        let gens: Vec<Ty> = (0..self.vars.len() as u32).map(Ty::Gen).collect();
+        let rows: Vec<Ty> = (0..self.rows)
+            .map(
+                |i| match self.task_rows.iter().find(|(_, k)| *k == Some(i)) {
+                    Some((j, _)) => Ty::RowGen(*j),
+                    None => Ty::RowGen(i),
+                },
+            )
+            .collect();
+        subst_scheme(&self.ty, &gens, &rows)
+    }
+
     pub fn mono(ty: Ty) -> Scheme {
         Scheme {
             vars: vec![],
             rows: 0,
+            task_rows: vec![],
             ty,
         }
     }
@@ -227,6 +251,22 @@ pub(crate) struct VarSlot {
     pub(crate) sendable: Option<String>,
     /// A row variable (it only ever stands for, or is bound to, an effect row).
     pub(crate) row: bool,
+    /// Set for a task row (H9): a row variable that may hold no user label, because its thunk
+    /// runs on another task.
+    pub(crate) task_row: Option<TaskFlag>,
+    /// Rows that must include this row's labels (H23): a task row's thunk effects are the
+    /// starting call's. Only task rows have links.
+    pub(crate) links: Vec<Ty>,
+}
+
+/// The flag on a task row (H9, H23).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskFlag {
+    /// The binding whose thunk it is, for messages.
+    pub(crate) origin: String,
+    /// The row is shared with the call's own row rather than linked (an annotated wrapper), so
+    /// the context's user labels reach it too.
+    pub(crate) shared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -246,6 +286,9 @@ pub(crate) struct SkolemSlot {
     pub(crate) binding: Option<Rc<Ty>>,
     /// A rigid row variable.
     pub(crate) row: bool,
+    /// A task row (H9), as on `VarSlot`. Only `flaggable` (annotation) row skolems take it; the
+    /// flag flows into the definition's scheme.
+    pub(crate) task_row: Option<TaskFlag>,
 }
 
 /// Owns every unification variable and skolem of one checking session.
@@ -262,6 +305,9 @@ pub struct Tvs {
     pub(crate) floor: Option<u32>,
     /// Inside `unify_refining`: unbound skolems may be bound, as local equations.
     pub(crate) refining: bool,
+    /// Inclusions a task row's binding requires (H23), made once the unification that bound it
+    /// is done: the row's labels, its rigid tail (if any), and the row that must include them.
+    pub(crate) pending_links: Vec<(Labels, Option<Ty>, Ty)>,
 }
 
 /// Refinement state saved when a match arm starts and restored when it ends.
@@ -289,6 +335,8 @@ impl Tvs {
             first_order,
             sendable: None,
             row: false,
+            task_row: None,
+            links: Vec::new(),
         });
         Ty::Var(id)
     }
@@ -302,20 +350,24 @@ impl Tvs {
             first_order: false,
             sendable: None,
             row: true,
+            task_row: None,
+            links: Vec::new(),
         });
         Ty::Var(id)
     }
 
-    /// A rigid row variable from an annotation's `forall` (level 0: it can never escape).
+    /// A rigid row variable from an annotation's `forall` (level 0: it can never escape). It may
+    /// be flagged as a task row (H9); the flag flows into the definition's scheme.
     pub fn fresh_row_skolem(&mut self, name: &str) -> Ty {
         let id = self.skolems.len() as u32;
         self.skolems.push(SkolemSlot {
             first_order: false,
             sendable: None,
-            flaggable: false,
+            flaggable: true,
             level: 0,
             binding: None,
             row: true,
+            task_row: None,
         });
         Ty::Skolem(id, name.to_string())
     }
@@ -384,6 +436,7 @@ impl Tvs {
             level,
             binding: None,
             row: false,
+            task_row: None,
         });
         Ty::Skolem(id, name.to_string())
     }
@@ -470,6 +523,37 @@ impl Tvs {
         }
     }
 
+    /// Whether `t`, an unbound row variable or row skolem, is a task row (H9).
+    pub(crate) fn is_task_row(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Var(v) => self.vars[v.0 as usize].task_row.is_some(),
+            Ty::Skolem(id, _) => self.skolems[*id as usize].task_row.is_some(),
+            _ => false,
+        }
+    }
+
+    /// `Scheme::task_rows` for the quantified rows `rows` (in `RowGen` order): each task row,
+    /// with the first row it is linked to whose tail is another of `rows`.
+    pub(crate) fn task_rows_of(&self, rows: &[Ty]) -> Vec<(u32, Option<u32>)> {
+        (0..rows.len())
+            .filter(|j| self.is_task_row(&rows[*j]))
+            .map(|j| {
+                let links: &[Ty] = match &rows[j] {
+                    Ty::Var(v) => &self.vars[v.0 as usize].links,
+                    _ => &[],
+                };
+                let target = links.iter().find_map(|t| {
+                    let tail = self.row_parts(t).2?;
+                    rows.iter()
+                        .position(|r| *r == tail)
+                        .filter(|k| *k != j)
+                        .map(|k| k as u32)
+                });
+                (j as u32, target)
+            })
+            .collect()
+    }
+
     pub fn var_sendable(&self, v: TvId) -> bool {
         self.vars[v.0 as usize].sendable.is_some()
     }
@@ -487,9 +571,20 @@ impl Tvs {
     /// `instantiate`, recording `origin` (the binding's name) on the variables that must be
     /// sendable, so that a violation can name it.
     pub fn instantiate_from(&mut self, s: &Scheme, level: u32, origin: &str) -> (Ty, Vec<Ty>) {
+        let (t, inst, _) = self.instantiate_with_rows(s, level, origin);
+        (t, inst)
+    }
+
+    /// `instantiate_from`, also returning the fresh row variables, one per `RowGen`.
+    pub(crate) fn instantiate_with_rows(
+        &mut self,
+        s: &Scheme,
+        level: u32,
+        origin: &str,
+    ) -> (Ty, Vec<Ty>, Vec<Ty>) {
         let (inst, rows) = self.instantiate_vars(s, level, origin);
         let t = subst_scheme(&s.ty, &inst, &rows);
-        (self.open_spine(t, level), inst)
+        (self.open_spine(t, level), inst, rows)
     }
 
     /// Fresh variables for a scheme's type variables (with its flags) and row variables, for a
@@ -509,6 +604,19 @@ impl Tvs {
             })
             .collect();
         let rows: Vec<Ty> = (0..s.rows).map(|_| self.fresh_row(level)).collect();
+        for (j, k) in &s.task_rows {
+            let Ty::Var(id) = &rows[*j as usize] else {
+                unreachable!("a fresh row is a variable")
+            };
+            let slot = &mut self.vars[id.0 as usize];
+            slot.task_row = Some(TaskFlag {
+                origin: origin.to_string(),
+                shared: k.is_none(),
+            });
+            if let Some(k) = k {
+                slot.links.push(rows[*k as usize].clone());
+            }
+        }
         (inst, rows)
     }
 
@@ -644,9 +752,11 @@ impl Tvs {
                 sendable: self.var_sendable(*v),
             })
             .collect();
+        let row_tys: Vec<Ty> = rows.iter().map(|v| Ty::Var(*v)).collect();
         Scheme {
             vars: scheme_vars,
             rows: rows.len() as u32,
+            task_rows: self.task_rows_of(&row_tys),
             ty: replace_vars(&t, vars, rows),
         }
     }

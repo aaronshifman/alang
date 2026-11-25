@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use alang_interp::{Budget, CapturedIo, Config, Expansions, Phase, prepare};
 use alang_store::Codebase;
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
-use alang_types::{check_expr, type_text};
+use alang_types::{check_expr, type_text, user_spine_labels};
 
 pub use driver::{RUNTIME_C, compile, compile_with, find_clang};
 pub use emit::{FIRST_RESERVED_TAG, const_word, emit};
@@ -77,6 +77,22 @@ fn build_inner(
             .at_path(&AstPath::root(main))
             .expected("(-> Unit Unit)")
             .actual(ty),
+        ]);
+    }
+    // Nothing outside `main` handles a user effect (H8).
+    let user = user_spine_labels(&m.scheme);
+    if !user.is_empty() {
+        return Err(vec![
+            Diagnostic::new(
+                "type.unhandled_effect",
+                format!(
+                    "`{main}` performs {}, which no handler handles",
+                    user.join(", ")
+                ),
+            )
+            .at_path(&AstPath::root(main))
+            .actual(ty)
+            .hint("wrap main's body in (handle …), with a clause for each operation"),
         ]);
     }
     let call = Expr::App(

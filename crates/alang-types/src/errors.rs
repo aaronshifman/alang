@@ -84,6 +84,11 @@ pub(crate) fn unify_error(
                 d
             }
         }
+        UnifyError::UserEffectInTask {
+            origin,
+            label,
+            shared,
+        } => user_effect_in_task(&origin, &label, shared, path),
         UnifyError::Escape(s) => {
             let ts = type_text(&tvs.to_surface(&s, &mut Namer::new()));
             Diagnostic::new(
@@ -356,6 +361,29 @@ pub(crate) fn handle_label_conflict(
 }
 
 /// Evaluating something performs the user effects `user`, which nothing can handle there (H8).
+/// A user label reached a task row (H9): the thunk of `origin` runs on another task.
+pub(crate) fn user_effect_in_task(
+    origin: &str,
+    label: &str,
+    shared: bool,
+    path: &AstPath,
+) -> Diagnostic {
+    let hint = if shared {
+        "handle the effect inside the thunk: (fn () (handle … )), or drop the annotation so the \
+         thunk's row is inferred separately"
+    } else {
+        "handle the effect inside the thunk: (fn () (handle … ))"
+    };
+    Diagnostic::new(
+        "type.unhandled_effect",
+        format!(
+            "`{origin}`'s thunk runs on another task, where no handler for {label} is installed"
+        ),
+    )
+    .at_path(path)
+    .hint(hint)
+}
+
 pub(crate) fn unhandled_effect(what: &str, user: &[ULabel], path: &AstPath) -> Diagnostic {
     let mut names: Vec<&str> = user.iter().map(|u| u.name.as_str()).collect();
     names.sort();

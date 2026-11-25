@@ -119,6 +119,7 @@ pub(crate) fn shown_prop_type(kind: Kind, scheme: &Scheme) -> String {
         &Scheme {
             vars: scheme.vars.clone(),
             rows: scheme.rows,
+            task_rows: scheme.task_rows.clone(),
             ty,
         }
         .to_surface(),
@@ -370,8 +371,9 @@ fn finish(
             .hint("properties take generated inputs; build functions and references inside the property instead"),
         ]);
     }
-    let effects = property_effects(&view.env, &checked.scheme, checked.effects, None);
-    let effectful = effect_rule(&view.env, name, None, effects, &params, &path).err();
+    let (effects, user) = property_effects(&view.env, &checked.scheme, checked.effects, None);
+    let user: Vec<String> = user.into_iter().map(|u| u.name).collect();
+    let effectful = effect_rule(&view.env, name, None, effects, &user, &params, &path).err();
     let none = HashMap::new();
     let ctx = Ctx {
         data_local: &[],
@@ -584,15 +586,28 @@ fn shared_state_refusal(
 /// `spec.effectful_property` unless running a property with effects `labels` and generated
 /// inputs `params` is safe during checks (spec §5): no `io`, and `st` only when no input can
 /// hold a `Ref` or `Array`. `implementation` names a spec's implementation when its rows are
-/// included in `labels` (the property alone passed the rule when it was defined).
+/// included in `labels` (the property alone passed the rule when it was defined). A property
+/// that performs user effects (`user`, their names) is `type.unhandled_effect` (H8).
 pub(crate) fn effect_rule(
     env: &Env,
     name: &str,
     implementation: Option<&str>,
     labels: Labels,
+    user: &[String],
     params: &[Ty],
     path: &AstPath,
 ) -> Result<(), Diagnostic> {
+    if !user.is_empty() {
+        return Err(Diagnostic::new(
+            "type.unhandled_effect",
+            format!(
+                "the property `{name}` performs {}, which nothing handles",
+                user.join(", ")
+            ),
+        )
+        .at_path(path)
+        .hint("handle the effect inside the property with (handle …)"));
+    }
     let io = labels.contains(Labels::IO);
     let why = if io {
         "a property may not do IO"
@@ -1067,10 +1082,19 @@ fn with_effects(
         .copied()
         .unwrap_or(Labels::EMPTY);
     let eval = labels(&def.effects)?.union(imp_eval);
-    let effects = property_effects(&view.env, &prop, eval, Some(scheme));
+    let (effects, user) = property_effects(&view.env, &prop, eval, Some(scheme));
+    let user: Vec<String> = user.into_iter().map(|u| u.name).collect();
     let params = property_params(&ints(&prop.ty), true).unwrap_or_default();
     let path = AstPath::root(body_root(&p.name));
-    let mut verdict = effect_rule(&view.env, &p.name, Some(target), effects, &params, &path);
+    let mut verdict = effect_rule(
+        &view.env,
+        &p.name,
+        Some(target),
+        effects,
+        &user,
+        &params,
+        &path,
+    );
     if verdict.is_ok() && touches_state(effects) {
         let mut starts = term_refs(def, p.member.hash);
         starts.remove(&p.member);

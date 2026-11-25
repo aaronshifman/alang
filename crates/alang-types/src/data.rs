@@ -137,6 +137,7 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                     let scheme = Scheme {
                         vars: scheme_vars.clone(),
                         rows: n_rows,
+                        task_rows: vec![],
                         ty: Ty::fun_n(tys.clone(), result.clone()),
                     };
                     (tys, result_args.clone(), scheme)

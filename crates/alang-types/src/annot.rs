@@ -427,6 +427,7 @@ pub fn annotation(
                 })
                 .collect(),
             rows: row_order.len() as u32,
+            task_rows: vec![],
             ty: renumber(&ty, &gens, &row_gens),
         },
         rows: row_order

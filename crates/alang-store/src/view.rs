@@ -204,6 +204,7 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
                     })
                     .collect(),
                 rows: 0,
+                task_rows: vec![],
                 ty: Ty::fun_n(fields.clone(), Ty::Con(name.clone(), result.clone())),
             };
             env.ctors.insert(cname.clone(), (name.clone(), i));
@@ -481,6 +482,8 @@ pub(crate) fn def_scheme(
     Ok(Scheme {
         vars,
         rows: def.scheme.rows,
+        // V7 Task 7: `HScheme` stores task rows.
+        task_rows: vec![],
         ty,
     })
 }

@@ -702,3 +702,166 @@ fn a_caf_with_a_handle_conflict_reports_only_the_conflict() {
     let codes: Vec<&str> = ds.iter().map(|d| d.code.as_str()).collect();
     assert_eq!(codes, vec!["type.effect_mismatch"], "{ds:?}");
 }
+
+#[test]
+fn a_spawned_thunk_may_not_perform_a_user_effect() {
+    let e = errors(&format!(
+        "{ASK}(def f (fn () (scope (fn (s) (await (spawn s (fn () (ask))))))))"
+    ));
+    assert_eq!(e[0].0, "type.unhandled_effect");
+    // Handling inside the thunk is fine.
+    assert_eq!(
+        types(&format!(
+            "{ASK}(def f (fn () (scope (fn (s) (await (spawn s (fn () (handle (ask) (ask (k) (k 1))))))))))"
+        )),
+        pairs(&[("f", "(-> Unit (! [exn async] Int))")])
+    );
+}
+
+#[test]
+fn the_task_row_flag_survives_polymorphism() {
+    // `go` passes its thunk to spawn; calling it with a performing thunk is refused.
+    let e = errors(&format!(
+        "{ASK}(def go (fn (s f) (spawn s f)))\n\
+                             (def bad (fn () (scope (fn (s) (await (go s (fn () (ask))))))))"
+    ));
+    assert_eq!(e[0].0, "type.unhandled_effect");
+    assert_eq!(
+        e[0].1,
+        "bad/body/fn-body/arg[0]/fn-body/arg[0]/arg[1]/fn-body"
+    );
+}
+
+#[test]
+fn timeout_and_race_thunks_are_tasks_too() {
+    assert_eq!(
+        errors(&format!("{ASK}(def f (fn () (timeout 10 (fn () (ask)))))"))[0].0,
+        "type.unhandled_effect"
+    );
+    assert_eq!(
+        errors(&format!(
+            "{ASK}(def f (fn () (race (fn () (ask)) (fn () 1))))"
+        ))[0]
+            .0,
+        "type.unhandled_effect"
+    );
+}
+
+#[test]
+fn scope_and_with_mutex_run_on_the_current_task() {
+    assert_eq!(
+        types(&format!("{ASK}(def f (fn () (scope (fn (s) (ask)))))")),
+        pairs(&[("f", "(-> Unit (! [exn async Ask] Int))")])
+    );
+}
+
+#[test]
+fn an_annotated_task_row_is_flagged_by_the_body() {
+    assert_eq!(
+        errors(&format!("{ASK}(def go : (forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))\n\
+                           (fn (s f) (spawn s f)))\n\
+                         (def bad (fn () (scope (fn (s) (await (go s (fn () (ask))))))))"))[0].0,
+        "type.unhandled_effect"
+    );
+}
+
+#[test]
+fn a_pure_thunk_may_start_a_task_under_a_handler() {
+    // The thunk's row is linked to the call's, not shared with it (H23).
+    for call in [
+        "(scope (fn (s) (await (spawn s (fn () 1)))))",
+        "(timeout 10 (fn () 1))",
+        "(race (fn () 1) (fn () 2))",
+    ] {
+        types(&format!(
+            "{ASK}(def f (fn () (handle (+ (ask) (let ((x {call})) 0)) (ask (k) (k 1)))))"
+        ));
+    }
+}
+
+#[test]
+fn an_inferred_wrapper_links_its_thunk_row() {
+    let go = "(def go (fn (s f) (spawn s f)))\n";
+    types(&format!(
+        "{ASK}{go}(def ok (fn () (handle (+ (ask) (scope (fn (s) (await (go s (fn () 1)))))) (ask (k) (k 1)))))"
+    ));
+    let e = errors(&format!(
+        "{ASK}{go}(def bad (fn () (handle (scope (fn (s) (await (go s (fn () (ask)))))) (ask (k) (k 1)))))"
+    ));
+    assert_eq!(e[0].0, "type.unhandled_effect");
+    // Printed as V3 did: one shared row.
+    assert_eq!(
+        types(go),
+        pairs(&[(
+            "go",
+            "(forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))"
+        )])
+    );
+}
+
+#[test]
+fn a_thunks_builtin_effects_reach_the_caller() {
+    assert_eq!(
+        types("(def f (fn () (scope (fn (s) (await (spawn s (fn () (println \"hi\"))))))))"),
+        pairs(&[("f", "(-> Unit (! [io exn async] Unit))")])
+    );
+    assert_eq!(
+        errors(
+            "(def f : (-> Unit (! [exn async] Unit)) (fn () (scope (fn (s) (await (spawn s (fn () (println \"hi\"))))))))"
+        )[0]
+        .0,
+        "type.effect_mismatch"
+    );
+}
+
+#[test]
+fn an_annotated_wrapper_shares_its_row_and_says_so() {
+    let src = format!(
+        "{ASK}(def go : (forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))\n\
+           (fn (s f) (spawn s f)))\n\
+         (def f (fn () (handle (+ (ask) (scope (fn (s) (await (go s (fn () 1)))))) (ask (k) (k 1)))))"
+    );
+    assert!(hint_of(&src, "type.unhandled_effect").contains("drop the annotation"));
+}
+
+#[test]
+fn a_task_row_found_late_reaches_uses_in_the_same_group() {
+    // `bad` is checked before `go`'s body flags `e`: the group's fixpoint catches it.
+    let e = errors(&format!(
+        "{ASK}(def go : (forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async div | e] (Task a))))\n\
+           (fn (s f) (let ((u bad)) (spawn s f))))\n\
+         (def bad (fn () (scope (fn (s) (await (go s (fn () (ask))))))))"
+    ));
+    assert_eq!(e[0].0, "type.unhandled_effect");
+    // A local wrapper flags its quantified row when generalized.
+    assert_eq!(
+        errors(&format!(
+            "{ASK}(def f (fn () (scope (fn (s) (let ((go (fn (t) (spawn s t)))) (await (go (fn () (ask)))))))))"
+        ))[0]
+        .0,
+        "type.unhandled_effect"
+    );
+}
+
+#[test]
+fn property_effects_and_mains_name_user_labels() {
+    let env = stored(ASK);
+    let law = check_expr(&env, &parse_expr("(fn (n) (eq (ask) n))").unwrap()).unwrap();
+    let (labels, user) = property_effects(&env, &law.scheme, law.effects, None);
+    assert!(labels.is_empty());
+    assert_eq!(
+        user.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+        ["Ask"]
+    );
+    assert_eq!(user_spine_labels(&law.scheme), ["Ask"]);
+    let handled = check_expr(
+        &env,
+        &parse_expr("(fn (n) (eq (handle (ask) (ask (k) (k n))) n))").unwrap(),
+    )
+    .unwrap();
+    assert!(
+        property_effects(&env, &handled.scheme, handled.effects, None)
+            .1
+            .is_empty()
+    );
+}

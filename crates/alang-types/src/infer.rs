@@ -48,6 +48,8 @@ pub(crate) struct Use {
     pub def: String,
     pub owner: Owner,
     pub inst: Vec<Ty>,
+    /// The fresh row variables, one per `RowGen` of the owner's scheme.
+    pub rows: Vec<Ty>,
     pub path: AstPath,
 }
 
@@ -84,6 +86,9 @@ pub(crate) struct Checker<'e> {
     pub batch: HashMap<String, Scheme>,
     /// Quantified variables and skolems → (owner, index in the owner's scheme).
     pub owners: HashMap<TvRef, Vec<(Owner, u32)>>,
+    /// Quantified row variables and annotation row skolems → (owner, `RowGen` index, all of the
+    /// owner's quantified rows): where a task-row flag found late goes (H9).
+    pub row_owners: HashMap<TvRef, Vec<(Owner, u32, Vec<Ty>)>>,
     pub uses: Vec<Use>,
     /// Variables usable in `the`: the enclosing definition annotation's skolems, type and row.
     pub scoped_tyvars: Vec<(String, Ty, VarKind)>,
@@ -172,6 +177,7 @@ impl<'e> Checker<'e> {
             local_names: Vec::new(),
             batch: HashMap::new(),
             owners: HashMap::new(),
+            row_owners: HashMap::new(),
             uses: Vec::new(),
             scoped_tyvars: Vec::new(),
             stage: 0,
@@ -375,12 +381,24 @@ impl<'e> Checker<'e> {
         }
     }
 
-    fn record_use(&mut self, owner: Owner, inst: &[Ty], path: &AstPath) {
-        if !inst.is_empty() {
+    /// Records the owner of each quantified row of a generalized binding (H9).
+    pub fn record_row_owners(&mut self, owner: Owner, rows: &[Ty]) {
+        for (j, t) in rows.iter().enumerate() {
+            self.row_owners.entry(tv_ref(t)).or_default().push((
+                owner.clone(),
+                j as u32,
+                rows.to_vec(),
+            ));
+        }
+    }
+
+    fn record_use(&mut self, owner: Owner, inst: &[Ty], rows: Vec<Ty>, path: &AstPath) {
+        if !inst.is_empty() || !rows.is_empty() {
             self.uses.push(Use {
                 def: self.current_def.clone(),
                 owner,
                 inst: inst.to_vec(),
+                rows,
                 path: path.clone(),
             });
         }
@@ -415,17 +433,17 @@ impl<'e> Checker<'e> {
                 .hint("use it in the quoted code outside the splice, or compute the value the splice needs before the quote"));
             }
             let scheme = self.local_schemes[id as usize].clone();
-            let (ty, inst) = self.tvs.instantiate_from(&scheme, self.level, name);
-            self.record_use(Owner::Local(id), &inst, path);
+            let (ty, inst, rows) = self.tvs.instantiate_with_rows(&scheme, self.level, name);
+            self.record_use(Owner::Local(id), &inst, rows, path);
             return Ok((Core::Local { id, inst }, ty));
         }
         if let Some(scheme) = self.batch.get(name).cloned() {
-            let (ty, inst) = self.tvs.instantiate_from(&scheme, self.level, name);
+            let (ty, inst, rows) = self.tvs.instantiate_with_rows(&scheme, self.level, name);
             let arity = self.lambda_arity.get(name).copied().unwrap_or(1);
             // Sound because applying an n-parameter lambda to fewer than n arguments only builds
             // a closure, so its outer arrows' rows are pure and each use may pick fresh ones.
             let ty = self.tvs.refresh_spine(&ty, arity - 1, self.level);
-            self.record_use(Owner::Global(name.to_string()), &inst, path);
+            self.record_use(Owner::Global(name.to_string()), &inst, rows, path);
             if self.div_sites.contains(&path.to_string()) {
                 self.add_labels(Labels::DIV, path).map_err(|d| {
                     d.hint("this reference may recurse forever (it is not a call on a strict subterm of a parameter), so it has `div`; recurse structurally, drop `!` from the annotation, or add (assume-total NAME)")
@@ -800,9 +818,10 @@ impl<'e> Checker<'e> {
     ) -> Result<(Core, Ty), Diagnostic> {
         let mut bound = Vec::new();
         for (i, (name, value)) in binds.iter().enumerate() {
-            let (vc, scheme, tparams) = self.binding(value, &path.bind(i))?;
+            let (vc, scheme, tparams, rows) = self.binding(value, &path.bind(i))?;
             let id = self.new_local(name, scheme);
             self.record_owners(Owner::Local(id), &tparams);
+            self.record_row_owners(Owner::Local(id), &rows);
             bound.push((id, tparams, vc));
         }
         let (bc, bt) = self.synth(body, expected, &path.let_body())?;
@@ -819,12 +838,12 @@ impl<'e> Checker<'e> {
     }
 
     /// Infers a `let`-bound value one level deeper, and generalizes it if it is a syntactic value.
-    /// Returns its Core, its scheme and its type parameters (as `Ty::Var`s).
+    /// Returns its Core, its scheme, its type parameters and its quantified rows (as `Ty::Var`s).
     fn binding(
         &mut self,
         value: &Expr,
         path: &AstPath,
-    ) -> Result<(Core, Scheme, Vec<Ty>), Diagnostic> {
+    ) -> Result<(Core, Scheme, Vec<Ty>, Vec<Ty>), Diagnostic> {
         let handles = self.handle_rows.len();
         self.level += 1;
         let r = self.synth(value, None, path);
@@ -842,7 +861,7 @@ impl<'e> Checker<'e> {
         if !is_value(value) {
             let level = self.level;
             self.tvs.lower_levels(&vt, level);
-            return Ok((vc, Scheme::mono(vt), vec![]));
+            return Ok((vc, Scheme::mono(vt), vec![], vec![]));
         }
         if let Some(d) = self.decide_heap_reads(Some(self.level)).into_iter().next() {
             return Err(d);
@@ -850,7 +869,12 @@ impl<'e> Checker<'e> {
         let q = self.tvs.quantifiable(&vt, self.level);
         let qr = self.tvs.quantifiable_rows(&vt, self.level);
         let scheme = self.tvs.close_over(&vt, &q, &qr);
-        Ok((vc, scheme, q.into_iter().map(Ty::Var).collect()))
+        Ok((
+            vc,
+            scheme,
+            q.into_iter().map(Ty::Var).collect(),
+            qr.into_iter().map(Ty::Var).collect(),
+        ))
     }
 
     fn ctor_app(

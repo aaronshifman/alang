@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use alang_store::*;
+use alang_syntax::Diagnostic;
 
 const LEGACY: &str = include_str!("fixtures/legacy-v0.sql");
 
@@ -167,4 +168,191 @@ fn a_closed_caller_goes_to_todo_when_its_callee_reads_a_function_from_the_heap()
         .find(|t| t.name == "g")
         .expect("g is in todo");
     assert!(g.reason.contains("type.effect_mismatch"), "{}", g.reason);
+}
+
+fn define_err(c: &mut Codebase, src: &str) -> Diagnostic {
+    c.define(src).expect_err("refused").remove(0)
+}
+
+#[test]
+fn a_property_with_io_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let d = define_err(
+        &mut c,
+        "(law loud (fn (x) (let ((u (println \"hi\"))) (eq x x))))",
+    );
+    assert_eq!(d.code, "spec.effectful_property");
+    assert!(d.message.contains("io"), "{}", d.message);
+    // The refusal says what to do instead.
+    let hint = d.hint.as_deref().unwrap_or_default();
+    assert!(hint.contains("pure"), "{hint}");
+    assert!(c.ls("loud").unwrap().is_empty());
+}
+
+#[test]
+fn a_spec_property_with_io_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let d = define_err(
+        &mut c,
+        "(spec f : (-> Int Int) (prop loud (fn (x) (let ((u (println \"hi\"))) (eq (f x) (f x))))))",
+    );
+    assert_eq!(d.code, "spec.effectful_property");
+    assert_eq!(d.path.as_deref(), Some("f/loud/body"));
+}
+
+#[test]
+fn a_property_evaluating_an_effectful_caf_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def greeting (let ((u (println \"hi\"))) 1))")
+        .unwrap();
+    assert_eq!(
+        define_err(&mut c, "(law caf (eq greeting greeting))").code,
+        "spec.effectful_property"
+    );
+}
+
+#[test]
+fn local_state_is_allowed_but_state_reaching_the_inputs_is_not() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(law cell (fn (x) (eq (ref-get (ref x)) x)))")
+        .unwrap();
+    assert_eq!(
+        define_err(
+            &mut c,
+            "(law arr (fn (a) (eq (array-length a) (array-length a))))"
+        )
+        .code,
+        "spec.effectful_property"
+    );
+}
+
+#[test]
+fn exn_div_and_async_are_allowed_in_properties() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(law divides (fn (x) (eq (/ x 1) x)))\n\
+         (def down (fn (n) (if (< n 1) 0 (down (- n 1)))))\n\
+         (law loops (fn (x) (eq (down 3) 0)))\n\
+         (law conc (fn (x) (eq (scope (fn (s) (await (spawn s (fn () x))))) x)))",
+    )
+    .unwrap();
+}
+
+#[test]
+fn updating_a_law_to_do_io_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(law same (fn (x) (eq x x)))").unwrap();
+    let ds = c
+        .update(
+            "same",
+            "(law same (fn (x) (let ((u (println \"hi\"))) (eq x x))))",
+        )
+        .expect_err("refused");
+    assert_eq!(ds[0].code, "spec.effectful_property");
+}
+
+#[test]
+fn an_effectful_implementation_makes_its_spec_a_todo() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(spec f : (-> Int Int) (prop same (fn (x) (eq (f x) (f x)))))\n\
+         (def f (fn (x) (let ((u (println \"f\"))) x)))",
+    )
+    .unwrap();
+    let todo = c.todo().unwrap();
+    let f = todo.iter().find(|t| t.name == "f").expect("f is in todo");
+    assert_eq!(f.kind, Kind::Term);
+    assert!(
+        f.reason.starts_with("spec.effectful_property"),
+        "{}",
+        f.reason
+    );
+    assert!(f.reason.contains("f/same"), "{}", f.reason);
+}
+
+#[test]
+fn only_the_properties_that_call_an_effectful_implementation_are_effectful() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(spec f : (-> Int Int) (prop calls (fn (x) (eq (f x) (f x)))) (prop ignores (fn (x) (eq x x))))\n\
+         (def f (fn (x) (let ((u (println \"f\"))) x)))",
+    )
+    .unwrap();
+    let props = c.props().unwrap();
+    let imps = c.implementations(&props).unwrap();
+    let by_name: Vec<(&str, bool)> = props
+        .iter()
+        .zip(&imps)
+        .map(|(p, i)| {
+            (
+                p.name.as_str(),
+                matches!(i, Implementation::Effectful { .. }),
+            )
+        })
+        .collect();
+    assert_eq!(by_name, vec![("f/calls", true), ("f/ignores", false)]);
+    for p in &props {
+        let one = c.implementation(p).unwrap();
+        assert_eq!(
+            matches!(one, Implementation::Effectful { .. }),
+            p.name == "f/calls"
+        );
+    }
+}
+
+#[test]
+fn a_pure_implementation_is_checked_as_usual() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(spec f : (-> Int Int) (prop same (fn (x) (eq (f x) (f x)))))\n\
+         (def f (fn (x) (let ((r (ref x))) (ref-get r))))",
+    )
+    .unwrap();
+    let props = c.props().unwrap();
+    assert!(matches!(
+        c.implementation(&props[0]).unwrap(),
+        Implementation::Term(_)
+    ));
+    assert!(c.todo().unwrap().is_empty());
+}
+
+#[test]
+fn a_law_whose_helper_gains_io_goes_to_todo() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def g (fn (x) x))\n(law same (fn (x) (eq (g x) x)))")
+        .unwrap();
+    let up = c
+        .update("g", "(def g (fn (x) (let ((u (println \"g\"))) x)))")
+        .unwrap();
+    let law = up
+        .todo
+        .iter()
+        .find(|t| t.name == "same")
+        .expect("the law is in todo");
+    assert!(
+        law.reason.contains("spec.effectful_property"),
+        "{}",
+        law.reason
+    );
+}
+
+#[test]
+fn a_lenient_import_stores_an_effectful_property_with_a_todo() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.set_lenient_import(true);
+    c.define("(law loud (fn (x) (let ((u (println \"hi\"))) (eq x x))))")
+        .unwrap();
+    c.set_lenient_import(false);
+    assert_eq!(c.ls("loud").unwrap().len(), 1);
+    let todo = c.todo().unwrap();
+    let t = todo
+        .iter()
+        .find(|t| t.name == "loud")
+        .expect("loud is in todo");
+    assert_eq!(t.kind, Kind::Law);
+    assert!(
+        t.reason.starts_with("spec.effectful_property"),
+        "{}",
+        t.reason
+    );
 }

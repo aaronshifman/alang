@@ -295,14 +295,21 @@ fn a_random_seed_always_reruns() {
 }
 
 #[test]
-fn calling_exit_fails() {
-    let mut c = cb("(law x (fn (n) (the Bool (exit 3))))");
-    let r = run(&mut c, Scope::Stale);
-    assert_eq!(r[0].status, Status::Failed);
-    assert!(
-        r[0].fault.as_deref().unwrap().starts_with("eval.exit"),
-        "{r:?}"
-    );
+fn calling_exit_is_refused_and_never_runs() {
+    // `exit` is `io`, so a property may not call it (spec.effectful_property).
+    let mut c = cb("");
+    let ds = c
+        .define("(law x (fn (n) (the Bool (exit 3))))")
+        .expect_err("refused");
+    assert_eq!(ds[0].code, "spec.effectful_property");
+    // Through an implementation, it is reported without running.
+    c.define(
+        "(spec quit : (-> Int Bool) (prop p (fn (n) (quit n))))\n\
+         (def quit (fn (n) (the Bool (exit n))))",
+    )
+    .unwrap();
+    let r = run(&mut c, Scope::Named("quit".into()));
+    assert_eq!((r[0].status, r[0].trials), (Status::Effectful, 0), "{r:?}");
 }
 
 #[test]

@@ -360,7 +360,10 @@ pub fn adequacy(
                         return Err(Diagnostic::new("internal", f.to_string()));
                     }
                     match r.status {
-                        Status::Failed | Status::BudgetExceeded | Status::TypeMismatch => {
+                        Status::Failed
+                        | Status::BudgetExceeded
+                        | Status::TypeMismatch
+                        | Status::Effectful => {
                             return Ok(Tried::Ran { killed: true });
                         }
                         Status::Unchecked if Instant::now() >= deadline => {

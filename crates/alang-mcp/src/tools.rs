@@ -534,7 +534,7 @@ pub fn check(st: &mut State, p: CheckParams) -> Reply {
         "checks": checks_json(&rs),
         "summary": {
             "passed": rs.iter().filter(|r| r.status == Status::Passed).count(),
-            "failed": named(&|s| matches!(s, Status::Failed | Status::BudgetExceeded | Status::TypeMismatch)),
+            "failed": named(&|s| matches!(s, Status::Failed | Status::BudgetExceeded | Status::TypeMismatch | Status::Effectful)),
             "unchecked": named(&|s| s == Status::Unchecked),
             "unimplemented": named(&|s| s == Status::Unimplemented),
             "drifted": rs.iter().filter(|r| r.drifted).map(|r| r.property.clone()).collect::<Vec<_>>(),

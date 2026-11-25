@@ -72,6 +72,9 @@ pub enum Status {
     BudgetExceeded,
     Unimplemented,
     TypeMismatch,
+    /// The implementation brings effects the property may not have (`spec.effectful_property`):
+    /// reported without running it.
+    Effectful,
     Unchecked,
 }
 
@@ -83,6 +86,7 @@ impl Status {
             Status::BudgetExceeded => "budget_exceeded",
             Status::Unimplemented => "unimplemented",
             Status::TypeMismatch => "type_mismatch",
+            Status::Effectful => "effectful",
             Status::Unchecked => "unchecked",
         }
     }
@@ -94,6 +98,7 @@ impl Status {
             "budget_exceeded" => Status::BudgetExceeded,
             "unimplemented" => Status::Unimplemented,
             "type_mismatch" => Status::TypeMismatch,
+            "effectful" => Status::Effectful,
             _ => Status::Unchecked,
         }
     }
@@ -125,14 +130,14 @@ pub struct CheckResult {
     /// The property is locked and has moved since a human approved it.
     pub drifted: bool,
     /// How the verdict was reached; `None` when nothing ran (unchecked, unimplemented,
-    /// type_mismatch, or a property that could not be lowered or generated).
+    /// type_mismatch, effectful, or a property that could not be lowered or generated).
     pub evidence: Option<Evidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// Runs the properties without a cached result. Results known without a run (cached ones,
-    /// `Unimplemented` and `TypeMismatch`) are omitted; `todo` lists the latter two.
+    /// `Unimplemented`, `TypeMismatch` and `Effectful`) are omitted; `todo` lists the last three.
     Stale,
     /// After a mutation of these names: runs what `Stale` runs, and also reports the results
     /// known without a run of each property whose owner (a spec's target, or the law) or own
@@ -263,9 +268,9 @@ fn random_seed() -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
-/// What `p` is run against, or the verdict that needs no run: `Unimplemented` or
-/// `TypeMismatch`. Those depend on the spec's declared type, which a property's hash does not
-/// (its type variables are tested at `Int`), so they are never cached.
+/// What `p` is run against, or the verdict that needs no run: `Unimplemented`, `TypeMismatch`
+/// or `Effectful`. Those depend on the spec's declared type or the implementation's rows, which
+/// a property's hash does not (its type variables are tested at `Int`), so they are never cached.
 fn runnable(p: &PropInfo, imp: &Implementation) -> Result<Option<MemberRef>, CheckResult> {
     match imp {
         Implementation::Law => Ok(None),
@@ -282,6 +287,9 @@ fn runnable(p: &PropInfo, imp: &Implementation) -> Result<Option<MemberRef>, Che
             0,
             0,
         )),
+        Implementation::Effectful { reason, .. } => {
+            Err(result(p, Status::Effectful, Some(reason.clone()), 0, 0))
+        }
     }
 }
 
@@ -292,9 +300,9 @@ fn cached_run(
     p: &PropInfo,
     implementation: Option<MemberRef>,
 ) -> Result<Option<CheckRecord>, Diagnostic> {
-    Ok(cb
-        .check_record(p.member, implementation)?
-        .filter(|r| r.status != "unimplemented" && r.status != "type_mismatch"))
+    Ok(cb.check_record(p.member, implementation)?.filter(|r| {
+        r.status != "unimplemented" && r.status != "type_mismatch" && r.status != "effectful"
+    }))
 }
 
 /// Whether `p`'s owner (a spec's target, or the law) or `p` itself has a stored todo entry, so

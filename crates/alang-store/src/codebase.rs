@@ -42,6 +42,8 @@ use crate::walk::{Site, map_form, map_top};
 
 pub struct Codebase {
     pub(crate) conn: Connection,
+    /// Import mode (plan A12): see [`Codebase::set_lenient_import`].
+    pub(crate) lenient: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -836,7 +838,7 @@ fn recheck_props(
     let view = load_view(conn, &[])?;
     for (n, m) in group_names {
         let form = stored_prop_form(conn, kind, n)?;
-        match prepare_props(&view, &form) {
+        match prepare_props(&view, &form, false) {
             Err(ds) => {
                 if let Some(d) = ds.iter().find(|d| d.code == "internal") {
                     return Err(d.clone());
@@ -1034,7 +1036,10 @@ impl Codebase {
         Self::wait_when_busy(&conn)?;
         init(&conn)?;
         crate::prelude::ensure(&conn)?;
-        Ok(Codebase { conn })
+        Ok(Codebase {
+            conn,
+            lenient: false,
+        })
     }
 
     /// Opens an image of any format read-only, without setting it up: for `alang migrate`, which
@@ -1047,7 +1052,10 @@ impl Codebase {
         )
         .map_err(internal)?;
         Self::wait_when_busy(&conn)?;
-        Ok(Codebase { conn })
+        Ok(Codebase {
+            conn,
+            lenient: false,
+        })
     }
 
     pub fn open_in_memory() -> Result<Codebase, Diagnostic> {
@@ -1055,7 +1063,16 @@ impl Codebase {
         Self::wait_when_busy(&conn)?;
         init(&conn)?;
         crate::prelude::ensure(&conn)?;
-        Ok(Codebase { conn })
+        Ok(Codebase {
+            conn,
+            lenient: false,
+        })
+    }
+
+    /// Import mode (plan A12): properties refused by the effect rule are still stored, with a
+    /// todo entry, so an old image always imports. Only `import` and `migrate` use it.
+    pub fn set_lenient_import(&mut self, on: bool) {
+        self.lenient = on;
     }
 
     /// Adds new names: data types and definitions that may refer to each other and to anything
@@ -1136,7 +1153,7 @@ impl Codebase {
             let view = load_view(&tx, &[]).map_err(one)?;
             let mut prepared = Vec::new();
             for f in &props {
-                match prepare_props(&view, f) {
+                match prepare_props(&view, f, self.lenient) {
                     Ok(ps) => prepared.extend(ps),
                     Err(ds) => errs.extend(ds),
                 }
@@ -1148,9 +1165,20 @@ impl Codebase {
                 .iter()
                 .filter_map(crate::props::PreparedProp::refinement)
                 .collect();
+            let mut todo = Vec::new();
             for p in &prepared {
                 store_prop(&tx, p).map_err(one)?;
                 bind_prop(&tx, p, "define").map_err(one)?;
+                if let Some(d) = &p.effectful {
+                    add_todo(
+                        &tx,
+                        &mut todo,
+                        p.kind,
+                        &[(p.name.clone(), p.member())],
+                        &format!("{}: {}", d.code, d.message),
+                    )
+                    .map_err(one)?;
+                }
                 items.push(p.item());
             }
         }
@@ -1279,7 +1307,7 @@ impl Codebase {
         };
         refuse_locked_drops(&tx, kind, name, &old, &kept).map_err(one)?;
         let view = load_view(&tx, &[]).map_err(one)?;
-        let prepared = prepare_props(&view, &form)?;
+        let prepared = prepare_props(&view, &form, false)?;
         let new_rows: Vec<(String, MemberRef, String)> = prepared
             .iter()
             .map(|p| (p.name.clone(), p.member(), p.source.clone()))

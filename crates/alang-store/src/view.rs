@@ -269,7 +269,7 @@ pub(crate) fn def_scheme(
 }
 
 /// A stored label set (names in canonical order, checked when decoded).
-fn labels(names: &[String]) -> DbResult<Labels> {
+pub(crate) fn labels(names: &[String]) -> DbResult<Labels> {
     names.iter().try_fold(Labels::EMPTY, |acc, n| {
         Labels::from_name(n)
             .map(|l| acc.union(l))

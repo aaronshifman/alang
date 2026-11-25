@@ -253,6 +253,7 @@ fn implementations_are_shared_per_spec() {
             Implementation::Law => "law",
             Implementation::Missing => "missing",
             Implementation::Mismatch { .. } => "mismatch",
+            Implementation::Effectful { .. } => "effectful",
             Implementation::Term(_) => "term",
         })
         .collect();

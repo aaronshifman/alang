@@ -3,16 +3,16 @@
 //! `target/prop`, `Kind::Law` rows by the law's name. A spec's property takes the implementation
 //! under test as its first parameter, so its hash never depends on the implementation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alang_syntax::{
     AstPath, Diagnostic, EffRow, Expr, Form, LawDecl, PropDecl, RefinesDecl, SpecDecl, TopLevel,
     Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
-    CheckedDef, Env, Holes, Position, Scheme, Tvs, Ty, annotation, annotation_scheme,
-    check_expr_at, elaborate_refines, generatable, property_params, subst_gen, subst_scheme,
-    type_text,
+    CheckedDef, Env, Holes, Labels, Position, Scheme, Tvs, Ty, annotation, annotation_scheme,
+    check_expr_at, elaborate_refines, generatable, holds_mutable, ints, property_effects,
+    property_params, subst_gen, subst_scheme, type_text,
 };
 use rusqlite::Connection;
 
@@ -25,7 +25,7 @@ use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::refs::term_refs;
 use crate::resolve::{Scope, display_source};
-use crate::view::{View, load_view};
+use crate::view::{View, def_scheme, labels, load_term_group, load_view};
 
 type Res<T> = Result<T, Vec<Diagnostic>>;
 
@@ -42,6 +42,9 @@ pub(crate) struct PreparedProp {
     pub tag: &'static [u8],
     /// For a `refines`, the positions ABS maps.
     pub mapped: Option<Vec<Position>>,
+    /// The effect rule's `spec.effectful_property` refusal. Only a lenient import keeps a
+    /// property that has one (and stores it with a todo entry).
+    pub effectful: Option<Diagnostic>,
 }
 
 impl PreparedProp {
@@ -183,7 +186,19 @@ fn reroot(ds: Vec<Diagnostic>, from: &str, to: &str) -> Vec<Diagnostic> {
 }
 
 /// Checks, validates and hashes the properties `form` (a spec or a law) defines, against `view`.
-pub(crate) fn prepare_props(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
+/// With `lenient` (import), a property the effect rule refuses is still prepared, with the
+/// refusal in `effectful`.
+pub(crate) fn prepare_props(view: &View, form: &Form, lenient: bool) -> Res<Vec<PreparedProp>> {
+    let ps = prepare_all(view, form)?;
+    let refused: Vec<Diagnostic> = ps.iter().filter_map(|p| p.effectful.clone()).collect();
+    if lenient || refused.is_empty() {
+        Ok(ps)
+    } else {
+        Err(refused)
+    }
+}
+
+fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
     match form {
         Form::Top(_) => Err(vec![internal("prepare_props takes a spec or a law")]),
         Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
@@ -299,6 +314,8 @@ fn finish(
             .hint("properties take generated inputs; build functions and references inside the property instead"),
         ]);
     }
+    let effects = property_effects(&view.env, &checked.scheme, checked.effects, None);
+    let effectful = effect_rule(&view.env, name, None, effects, &params, &path).err();
     let none = HashMap::new();
     let ctx = Ctx {
         data_local: &[],
@@ -326,7 +343,48 @@ fn finish(
         checked,
         tag,
         mapped: None,
+        effectful,
     })
+}
+
+/// `spec.effectful_property` unless running a property with effects `labels` and generated
+/// inputs `params` is safe during checks (spec §5): no `io`, and `st` only when no input can
+/// hold a `Ref` or `Array`. `implementation` names a spec's implementation when its rows are
+/// included in `labels` (the property alone passed the rule when it was defined).
+pub(crate) fn effect_rule(
+    env: &Env,
+    name: &str,
+    implementation: Option<&str>,
+    labels: Labels,
+    params: &[Ty],
+    path: &AstPath,
+) -> Result<(), Diagnostic> {
+    let why = if labels.contains(Labels::IO) {
+        "a property may not do IO"
+    } else if labels.contains(Labels::ST) && params.iter().any(|p| holds_mutable(env, p)) {
+        "its state reaches a generated input, which can hold a Ref or Array"
+    } else {
+        return Ok(());
+    };
+    let (message, hint) = match implementation {
+        None => (
+            format!("`{name}` has effects {labels}: {why}"),
+            "properties run many times during checks, so they must be repeatable: keep IO out \
+             of the property and test the pure function behind it (split the computation from \
+             the printing or reading), and build any Ref or Array it uses inside it"
+                .to_string(),
+        ),
+        Some(imp) => (
+            format!("`{name}`, run against `{imp}`, has effects {labels}: {why}"),
+            format!(
+                "split `{imp}` into a pure core that the spec describes and a caller that does \
+                 the IO, or drop the property"
+            ),
+        ),
+    };
+    Err(Diagnostic::new("spec.effectful_property", message)
+        .at_path(path)
+        .hint(hint))
 }
 
 /// Stores a prepared property's group, member and dependencies (its name is bound separately).
@@ -652,6 +710,12 @@ pub enum Implementation {
         expected: String,
         actual: String,
     },
+    /// It conforms, but brings effects the property may not have (spec §5): running it would
+    /// do IO, or reach a generated input's state. `reason` is `spec.effectful_property: …`.
+    Effectful {
+        member: MemberRef,
+        reason: String,
+    },
     Term(MemberRef),
 }
 
@@ -686,6 +750,13 @@ fn implementation_in(conn: &Connection, view: &View, p: &PropInfo) -> DbResult<I
     let Some(target) = &p.target else {
         return Ok(Implementation::Law);
     };
+    let base = target_implementation(conn, view, target)?;
+    with_effects(conn, view, p, base)
+}
+
+/// What the properties of `target`'s spec are checked against, before the effect rule (which
+/// depends on each property): `Missing`, `Mismatch` or `Term`.
+fn target_implementation(conn: &Connection, view: &View, target: &str) -> DbResult<Implementation> {
     let Some(m) = get_name(conn, Kind::Term, target)? else {
         return Ok(Implementation::Missing);
     };
@@ -705,6 +776,45 @@ fn implementation_in(conn: &Connection, view: &View, p: &PropInfo) -> DbResult<I
             actual: type_text(&scheme.to_surface()),
         }
     })
+}
+
+/// `base`, or `Effectful` when `base` is a conforming implementation whose rows, flowing into
+/// spec property `p` through its first parameter, break the effect rule (plan A12).
+fn with_effects(
+    conn: &Connection,
+    view: &View,
+    p: &PropInfo,
+    base: Implementation,
+) -> DbResult<Implementation> {
+    let (Implementation::Term(m), Some(target)) = (&base, &p.target) else {
+        return Ok(base);
+    };
+    let scheme = view
+        .env
+        .globals
+        .get(target)
+        .ok_or_else(|| internal(format!("`{target}` is not in the view")))?;
+    let group = load_term_group(conn, p.member.hash)?;
+    let def = group
+        .get(p.member.idx as usize)
+        .ok_or_else(|| internal(format!("`{}` has no member", p.name)))?;
+    // A property whose types left the view is stale; its stored todo entry blocks it.
+    let Ok(prop) = def_scheme(def, p.member.hash, &view.data_names) else {
+        return Ok(base);
+    };
+    let eval = labels(&def.effects)?;
+    let effects = property_effects(&view.env, &prop, eval, Some(scheme));
+    let params = property_params(&ints(&prop.ty), true).unwrap_or_default();
+    let path = AstPath::root(format!("{}/body", p.name));
+    Ok(
+        match effect_rule(&view.env, &p.name, Some(target), effects, &params, &path) {
+            Ok(()) => base,
+            Err(d) => Implementation::Effectful {
+                member: *m,
+                reason: format!("{}: {}; {}", d.code, d.message, d.hint.unwrap_or_default()),
+            },
+        },
+    )
 }
 
 impl Codebase {
@@ -740,12 +850,15 @@ impl Codebase {
             .map(|p| match &p.target {
                 None => Ok(Implementation::Law),
                 Some(t) => {
-                    if let Some(imp) = known.get(t.as_str()) {
-                        return Ok(imp.clone());
-                    }
-                    let imp = implementation_in(&self.conn, &view, p)?;
-                    known.insert(t, imp.clone());
-                    Ok(imp)
+                    let base = match known.get(t.as_str()) {
+                        Some(imp) => imp.clone(),
+                        None => {
+                            let imp = target_implementation(&self.conn, &view, t)?;
+                            known.insert(t, imp.clone());
+                            imp
+                        }
+                    };
+                    with_effects(&self.conn, &view, p, base)
                 }
             })
             .collect()
@@ -789,8 +902,9 @@ impl Codebase {
     }
 
     /// The todo entries that checks imply: a spec with no definition, a definition whose type
-    /// does not conform to its spec, and a definition or law with a failing property. They are
-    /// computed from the current members and the cached results, so they are never stale.
+    /// does not conform to its spec or that brings effects one of its properties may not have,
+    /// and a definition or law with a failing property. They are computed from the current
+    /// members and the cached results, so they are never stale.
     /// A name that already has a stored todo entry is skipped: its member is stale, and the
     /// stored entry explains it.
     pub(crate) fn check_todos(&self) -> Result<Vec<TodoItem>, Diagnostic> {
@@ -798,6 +912,7 @@ impl Codebase {
         let mut out = Vec::new();
         let mut failing: BTreeMap<(Kind, String), Vec<String>> = BTreeMap::new();
         let mut known: HashMap<String, Implementation> = HashMap::new();
+        let mut effectful: HashSet<String> = HashSet::new();
         for p in self.props()? {
             let (owner, implementation) = match &p.target {
                 None => {
@@ -814,9 +929,9 @@ impl Codebase {
                     }
                     let first = !known.contains_key(t);
                     if first {
-                        known.insert(t.clone(), implementation_in(&self.conn, &view, &p)?);
+                        known.insert(t.clone(), target_implementation(&self.conn, &view, t)?);
                     }
-                    match &known[t] {
+                    match with_effects(&self.conn, &view, &p, known[t].clone())? {
                         Implementation::Missing => {
                             if first {
                                 out.push(TodoItem {
@@ -843,7 +958,18 @@ impl Codebase {
                             }
                             continue;
                         }
-                        Implementation::Term(m) => ((Kind::Term, t.clone()), Some(*m)),
+                        // One entry per definition, naming the first such property.
+                        Implementation::Effectful { reason, .. } => {
+                            if effectful.insert(t.clone()) {
+                                out.push(TodoItem {
+                                    kind: Kind::Term,
+                                    name: t.clone(),
+                                    reason,
+                                });
+                            }
+                            continue;
+                        }
+                        Implementation::Term(m) => ((Kind::Term, t.clone()), Some(m)),
                         Implementation::Law => continue,
                     }
                 }

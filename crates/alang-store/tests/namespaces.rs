@@ -1073,3 +1073,27 @@ fn rename_namespace_reports_every_locked_law() {
     assert!(ds[0].message.contains("geo.twice-pos"), "{ds:?}");
     assert!(ds[1].message.contains("geo.twice-zero"), "{ds:?}");
 }
+
+/// Structurally identical data types share one member (names are not hashed), so every name
+/// bound to it must work: a spec, annotation, constructor or later definition written with the
+/// second name resolves to the same type. (A user's `List` next to `lib.std.list.List`.)
+#[test]
+fn every_name_of_a_shared_data_member_works() {
+    let src = |ns: &str| {
+        format!(
+            "(namespace {ns})\n(data (Box a) (Box a))\n\
+             (spec unbox : (forall (a) (-> (Box a) (! [] a))) (prop p (fn (x) (eq (unbox (Box x)) x))))\n\
+             (def unbox (fn (b) (match b ((Box x) x))))"
+        )
+    };
+    let mut c = cb();
+    c.define(&src("aa")).unwrap();
+    let d = c.define(&src("bb")).unwrap();
+    assert_eq!(d.items[0].hash, c.view("aa.Box").unwrap().item.hash);
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+    c.define("(def one : (-> (bb.Box Int) Int) (fn (b) (aa.unbox b)))\n(def two (one (bb.Box 2)))")
+        .unwrap();
+    let env = c.env().unwrap();
+    assert!(env.types.contains_key("bb.Box") && env.ctors.contains_key("bb.Box"));
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+}

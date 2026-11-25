@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use alang_syntax::{AstPath, Diagnostic, EffRow, Type as SType};
 
 use crate::effects::Labels;
-use crate::env::Env;
+use crate::env::{Env, TypeInfo};
 use crate::suggest::suggest;
 use crate::ty::{Scheme, SchemeVar, Ty};
 
@@ -113,7 +113,12 @@ pub fn convert_type(
                 .enumerate()
                 .map(|(i, a)| convert_type(env, a, lookup_var, hole, &path.arg(i)))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Ty::Con(n.clone(), args))
+            // An alias (another name of a structurally identical data type) is that type.
+            let name = match info {
+                TypeInfo::Data(d) => d.name.clone(),
+                TypeInfo::Builtin { .. } => n.clone(),
+            };
+            Ok(Ty::Con(name, args))
         }
         SType::Fun(args, res) => {
             let args: Vec<Ty> = if args.is_empty() {

@@ -226,6 +226,32 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     // Derived from the constructors, as when the types were checked from source.
     let loaded: Vec<String> = closure.iter().map(|m| data_names[m].clone()).collect();
     alang_types::mark_negative(&mut env, &loaded);
+    // Structurally identical data types share a member (names are not hashed), which the
+    // environment knows by one name. Its other current names are aliases of that type: they
+    // and their constructors resolve to it, so code written with either name works.
+    let mut aliases: Vec<(String, MemberRef)> = Vec::new();
+    for (n, m) in &cur_data {
+        let canonical = &data_names[m];
+        if canonical == n {
+            continue;
+        }
+        let Some(info) = env.types.get(canonical).cloned() else {
+            continue;
+        };
+        let ctor_name = ctor_namer(n);
+        for (i, c) in data_groups[&m.hash][m.idx as usize]
+            .ctors
+            .iter()
+            .enumerate()
+        {
+            env.ctors
+                .entry(ctor_name(&c.name))
+                .or_insert_with(|| (canonical.clone(), i));
+        }
+        drop(ctor_name);
+        env.types.entry(n.clone()).or_insert(info);
+        aliases.push((n.clone(), *m));
+    }
     for (n, m) in &cur_terms {
         let def = &term_groups[&m.hash][m.idx as usize];
         env.globals
@@ -242,7 +268,11 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     }
     Ok(View {
         env,
-        data: data_names.iter().map(|(m, n)| (n.clone(), *m)).collect(),
+        data: data_names
+            .iter()
+            .map(|(m, n)| (n.clone(), *m))
+            .chain(aliases)
+            .collect(),
         terms: cur_terms.into_iter().collect(),
         data_names,
     })

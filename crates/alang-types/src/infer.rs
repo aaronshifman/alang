@@ -184,12 +184,20 @@ impl<'e> Checker<'e> {
     /// Only effects that *happen* here come through this; rows inside types stay invariant.
     fn unify_effect(&mut self, row: &Ty, path: &AstPath) -> Result<(), Diagnostic> {
         let ctx = self.eff.clone();
-        if let ((l1, Some(Ty::Skolem(a, _))), (l2, Some(Ty::Skolem(b, _)))) =
+        if let ((l1, u1, Some(Ty::Skolem(a, _))), (l2, u2, Some(Ty::Skolem(b, _)))) =
             (self.tvs.row_parts(row), self.tvs.row_parts(&ctx))
             && a == b
             && l2.contains(l1)
+            && u1.iter().all(|x| u2.iter().any(|y| y.name == x.name))
         {
-            return Ok(());
+            // The common user labels' arguments must agree (one label per name, H2).
+            let env = self.env;
+            let common = self
+                .tvs
+                .merge_duplicates(env, u1)
+                .and_then(|u1| Ok((u1, self.tvs.merge_duplicates(env, u2)?)))
+                .and_then(|(u1, u2)| self.tvs.unify_common(env, &u1, &u2));
+            return common.map_err(|e| effect_error(&self.tvs, &ctx, row, e, path));
         }
         self.tvs
             .unify(self.env, &ctx, row)
@@ -240,7 +248,7 @@ impl<'e> Checker<'e> {
         let reads = std::mem::take(&mut self.heap_reads);
         let mut errs = Vec::new();
         for r in reads {
-            let tail = self.tvs.row_parts(&r.row).1;
+            let tail = self.tvs.row_parts(&r.row).2;
             let tail_level = match &tail {
                 Some(Ty::Var(v)) => Some(self.tvs.level(*v)),
                 _ => None,
@@ -597,7 +605,9 @@ impl<'e> Checker<'e> {
             // instantiation does, A2): a function value reached through a call or a variable
             // (`((ref-get cell) x)`) would otherwise close the whole context to its labels.
             let row = match self.tvs.row_parts(&row) {
-                (labels, None) => Ty::open_row(labels, self.tvs.fresh_row(self.level)),
+                (labels, user, None) => {
+                    Ty::open_row_with(labels, user, self.tvs.fresh_row(self.level))
+                }
                 _ => row,
             };
             self.unify_effect(&row, path)?;

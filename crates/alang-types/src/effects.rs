@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::env::Env;
-use crate::ty::{Scheme, Tvs, Ty};
+use crate::ty::{Scheme, Tvs, Ty, ULabel, merge_labels};
 
 /// A set of built-in effect labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -68,9 +68,78 @@ impl fmt::Display for Labels {
     }
 }
 
+/// The label part of a row: builtin labels and user labels (H2). Operations on user labels go
+/// by name; arguments of a shared name are unified by the caller before they are compared.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RowLabels {
+    pub builtin: Labels,
+    pub user: Vec<ULabel>,
+}
+
+impl RowLabels {
+    pub fn new(builtin: Labels, user: Vec<ULabel>) -> RowLabels {
+        RowLabels { builtin, user }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.builtin.is_empty() && self.user.is_empty()
+    }
+
+    fn has_name(&self, name: &str) -> bool {
+        self.user.iter().any(|u| u.name == name)
+    }
+
+    /// Labels of `self` whose builtin bit / user name is not in `other`.
+    pub fn minus(&self, other: &RowLabels) -> RowLabels {
+        let user = if other.user.is_empty() {
+            self.user.clone()
+        } else {
+            self.user
+                .iter()
+                .filter(|u| !other.has_name(&u.name))
+                .cloned()
+                .collect()
+        };
+        RowLabels {
+            builtin: self.builtin.minus(other.builtin),
+            user,
+        }
+    }
+
+    /// By name; keeps `self`'s arguments on a clash.
+    pub fn union(&self, other: &RowLabels) -> RowLabels {
+        RowLabels {
+            builtin: self.builtin.union(other.builtin),
+            user: merge_labels(self.user.clone(), other.user.clone()),
+        }
+    }
+
+    /// Every builtin bit and user name of `other` is in `self`.
+    pub fn contains(&self, other: &RowLabels) -> bool {
+        self.builtin.contains(other.builtin) && other.user.iter().all(|u| self.has_name(&u.name))
+    }
+
+    /// Builtins in canonical order, then user names sorted.
+    pub fn names(&self) -> Vec<String> {
+        let mut user: Vec<String> = self.user.iter().map(|u| u.name.clone()).collect();
+        user.sort();
+        let mut out: Vec<String> = self.builtin.names().into_iter().map(String::from).collect();
+        out.extend(user);
+        out
+    }
+
+    /// `[self | tail]`, or the closed row `[self]`.
+    pub fn into_row(self, tail: Option<Ty>) -> Ty {
+        match tail {
+            Some(t) => Ty::open_row_with(self.builtin, self.user, t),
+            None => Ty::Row(self.builtin, merge_labels(self.user, Vec::new()), None),
+        }
+    }
+}
+
 fn row_labels(e: &Ty) -> Labels {
     match e {
-        Ty::Row(l, _) => *l,
+        Ty::Row(l, _, _) => *l,
         _ => Labels::EMPTY,
     }
 }
@@ -83,13 +152,27 @@ pub(crate) fn spine_labels(t: &Ty) -> Labels {
     }
 }
 
+/// The user labels on the rows of `t`'s result spine (cf. `spine_labels`), first of each name.
+#[allow(dead_code)] // V7: used from Task 6
+pub(crate) fn spine_user_labels(t: &Ty) -> Vec<ULabel> {
+    let mut out = Vec::new();
+    let mut cur = t;
+    while let Ty::Fun(_, e, r) = cur {
+        if let Ty::Row(_, u, _) = &**e {
+            out = merge_labels(out, u.clone());
+        }
+        cur = r;
+    }
+    out
+}
+
 /// `s` with `div` removed from the rows on its result spine (`assume-total`, plan A11).
 pub fn strip_div(s: &Scheme) -> Scheme {
     fn go(t: &Ty) -> Ty {
         match t {
             Ty::Fun(a, e, r) => {
                 let e = match &**e {
-                    Ty::Row(l, tail) => Ty::Row(l.minus(Labels::DIV), tail.clone()),
+                    Ty::Row(l, u, tail) => Ty::Row(l.minus(Labels::DIV), u.clone(), tail.clone()),
                     other => other.clone(),
                 };
                 Ty::arrow((**a).clone(), e, go(r))

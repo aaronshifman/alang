@@ -110,7 +110,7 @@ fn check_expr_watch(
         return Err(errs);
     }
     // What evaluating the expression does; the rest of its row is closed before generalizing.
-    let (effects, tail) = ck.tvs.row_parts(&ck.eff);
+    let (effects, _, tail) = ck.tvs.row_parts(&ck.eff);
     if let Some(t) = tail {
         let _ = ck.tvs.unify(env, &t, &Ty::pure_row());
     }
@@ -671,7 +671,7 @@ fn close_group(
     ck.level = saved_level;
     for (_, d) in members {
         if let Some(row) = ck.eval_rows.remove(&d.name) {
-            let (labels, tail) = ck.tvs.row_parts(&row);
+            let (labels, _, tail) = ck.tvs.row_parts(&row);
             if let Some(t) = tail {
                 let _ = ck.tvs.unify(env, &t, &Ty::pure_row());
             }
@@ -798,7 +798,16 @@ fn row_tails(t: &Ty, out: &mut Vec<Ty>) {
             row_tails(e, out);
             row_tails(r, out);
         }
-        Ty::Row(_, Some(tail)) if !out.contains(tail) => out.push((**tail).clone()),
+        Ty::Row(_, u, tail) => {
+            u.iter()
+                .flat_map(|u| &u.args)
+                .for_each(|x| row_tails(x, out));
+            if let Some(tail) = tail
+                && !out.contains(tail)
+            {
+                out.push((**tail).clone());
+            }
+        }
         _ => {}
     }
 }

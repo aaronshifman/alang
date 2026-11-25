@@ -50,7 +50,7 @@ fn instantiate_gives_fresh_variables_and_keeps_first_order_flags() {
         panic!("expected a function")
     };
     assert_eq!((&**p, &**r), (&inst1[0], &inst1[1]));
-    assert!(matches!(&**e, Ty::Row(l, Some(_)) if l.is_empty()));
+    assert!(matches!(&**e, Ty::Row(l, u, Some(_)) if l.is_empty() && u.is_empty()));
     let (Ty::Var(a), Ty::Var(b)) = (&inst1[0], &inst1[1]) else {
         panic!("expected variables")
     };

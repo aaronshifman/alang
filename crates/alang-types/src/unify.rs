@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use crate::effects::Labels;
-use crate::ty::{TvId, Tvs, Ty};
+use crate::effects::RowLabels;
+use crate::ty::{TvId, Tvs, Ty, ULabel};
 
 /// What unification needs to know about type constructors.
 pub trait ConInfo {
@@ -51,7 +51,7 @@ impl Tvs {
         let a = self.head(a);
         let b = self.head(b);
         if self.is_row(&a) || self.is_row(&b) {
-            return self.unify_rows(&a, &b);
+            return self.unify_rows(info, &a, &b);
         }
         match (&*a, &*b) {
             (Ty::Gen(_) | Ty::RowGen(_), _) | (_, Ty::Gen(_) | Ty::RowGen(_)) => {
@@ -95,25 +95,46 @@ impl Tvs {
 
     /// Unifies two rows by rewriting (after Leijen 2014): labels are a set, and each side may end
     /// in a row variable. Row variables are bound without the GADT floor or escape checks: a row
-    /// holds no type, so a local type equation can't leak through one.
-    fn unify_rows(&mut self, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
+    /// holds no type of its own, so a local type equation can't leak through one. A user label's
+    /// arguments are types, and are unified with the full checks (H2).
+    fn unify_rows(&mut self, info: &dyn ConInfo, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
         // Unreachable by kinding: a row only ever meets a row (an arrow's row position, or a
         // row variable's binding). Reported as a plain mismatch rather than a panic.
         if !(self.is_row(a) && self.is_row(b)) {
             return Err(UnifyError::Mismatch(self.zonk(a), self.zonk(b)));
         }
-        let (la, ta) = self.row_parts(a);
-        let (lb, tb) = self.row_parts(b);
+        let (la, ua, ta) = self.row_parts(a);
+        let (lb, ub, tb) = self.row_parts(b);
         if matches!(ta, Some(Ty::RowGen(_))) || matches!(tb, Some(Ty::RowGen(_))) {
             panic!("RowGen reached unification; instantiate with subst_scheme first")
         }
-        let only_a = la.minus(lb);
-        let only_b = lb.minus(la);
+        // One label per name (U3): a name met twice along one side's chain, or on both sides,
+        // has its arguments unified. With no user labels (the common case) this is free.
+        let touched = ua.len() > 1 || ub.len() > 1 || !(ua.is_empty() || ub.is_empty());
+        let ua = self.merge_duplicates(info, ua)?;
+        let ub = self.merge_duplicates(info, ub)?;
+        self.unify_common(info, &ua, &ub)?;
+        // Unifying label arguments may have bound a tail (a label argument can mention the row's
+        // own tail, inside an arrow), so read both rows again; their arguments now agree.
+        let (la, ua, ta, lb, ub, tb) = if touched {
+            let (la, ua, ta) = self.row_parts(a);
+            let (lb, ub, tb) = self.row_parts(b);
+            let ua = self.merge_duplicates(info, ua)?;
+            let ub = self.merge_duplicates(info, ub)?;
+            self.unify_common(info, &ua, &ub)?;
+            (la, ua, ta, lb, ub, tb)
+        } else {
+            (la, ua, ta, lb, ub, tb)
+        };
+        let (la, lb) = (RowLabels::new(la, ua), RowLabels::new(lb, ub));
+        let only_a = la.minus(&lb);
+        let only_b = lb.minus(&la);
+        let same = only_a.is_empty() && only_b.is_empty();
         let ta_is_tb = ta.is_some() && ta == tb;
         let ok = match (ta, tb) {
-            (None, None) => la == lb,
-            (Some(t), None) => self.close_tail(&t, la, lb),
-            (None, Some(t)) => self.close_tail(&t, lb, la),
+            (None, None) => same,
+            (Some(t), None) => self.close_tail(&t, &la, &lb),
+            (None, Some(t)) => self.close_tail(&t, &lb, &la),
             // One tail: `[la | x] = [lb | x]`. Labels form a set (no duplicates, unlike Koka's
             // scoped labels), so this holds exactly when `x` has the labels only one side
             // names: `x := [la Δ lb | x']` is the most general solution. A rigid tail can't
@@ -121,18 +142,17 @@ impl Tvs {
             // higher-order function, e.g. `(spawn s (fn () (f n)))` inside `f`, where `f`'s
             // row must equal `[exn async | f's row]`.
             (Some(x), Some(_)) if ta_is_tb => {
-                la == lb
-                    || match self.row_var(&x) {
-                        Some(v) => {
-                            let r = self.fresh_row(self.level(v));
-                            self.bind_row(v, Ty::open_row(only_a.union(only_b), r));
-                            true
-                        }
-                        None => false,
+                same || match self.row_var(&x) {
+                    Some(v) => {
+                        let r = self.fresh_row(self.level(v));
+                        self.bind_row(v, only_a.union(&only_b).into_row(Some(r)));
+                        true
                     }
+                    None => false,
+                }
             }
             (Some(x), Some(y)) => match (self.row_var(&x), self.row_var(&y)) {
-                (Some(vx), Some(vy)) if only_a.is_empty() && only_b.is_empty() => {
+                (Some(vx), Some(vy)) if same => {
                     if self.level(vx) >= self.level(vy) {
                         self.bind_row(vx, y)
                     } else {
@@ -142,18 +162,18 @@ impl Tvs {
                 }
                 (Some(vx), Some(vy)) => {
                     let r = self.fresh_row(self.level(vx).min(self.level(vy)));
-                    self.bind_row(vx, Ty::open_row(only_b, r.clone()));
-                    self.bind_row(vy, Ty::open_row(only_a, r));
+                    self.bind_row(vx, only_b.into_row(Some(r.clone())));
+                    self.bind_row(vy, only_a.into_row(Some(r)));
                     true
                 }
                 // A rigid tail (a skolem) can take no labels: what the other side lacks must
                 // come from the variable.
                 (Some(vx), None) if only_a.is_empty() => {
-                    self.bind_row(vx, Ty::open_row(only_b, y));
+                    self.bind_row(vx, only_b.into_row(Some(y)));
                     true
                 }
                 (None, Some(vy)) if only_b.is_empty() => {
-                    self.bind_row(vy, Ty::open_row(only_a, x));
+                    self.bind_row(vy, only_a.into_row(Some(x)));
                     true
                 }
                 _ => false,
@@ -166,11 +186,88 @@ impl Tvs {
         }
     }
 
+    /// One label per name: sorts `user` by name and, for a name that occurs twice (two flattened
+    /// row nodes), unifies the arguments and keeps the first.
+    pub(crate) fn merge_duplicates(
+        &mut self,
+        info: &dyn ConInfo,
+        mut user: Vec<ULabel>,
+    ) -> Result<Vec<ULabel>, UnifyError> {
+        if user.len() < 2 || user.is_sorted_by(|a, b| a.name < b.name) {
+            return Ok(user);
+        }
+        user.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut out: Vec<ULabel> = Vec::with_capacity(user.len());
+        for u in user {
+            match out.last() {
+                Some(prev) if prev.name == u.name => {
+                    let prev = prev.clone();
+                    self.unify_args(info, &prev, &u)?;
+                }
+                _ => out.push(u),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unifies the arguments of each name present in both `a` and `b`.
+    pub(crate) fn unify_common(
+        &mut self,
+        info: &dyn ConInfo,
+        a: &[ULabel],
+        b: &[ULabel],
+    ) -> Result<(), UnifyError> {
+        if a.is_empty() || b.is_empty() {
+            return Ok(());
+        }
+        for x in a {
+            if let Some(y) = b.iter().find(|y| y.name == x.name) {
+                self.unify_args(info, x, y)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unifies the arguments of two labels of the same effect, pairwise.
+    fn unify_args(&mut self, info: &dyn ConInfo, x: &ULabel, y: &ULabel) -> Result<(), UnifyError> {
+        if x.args.len() != y.args.len() {
+            let show = |u: &ULabel| {
+                Ty::Con(
+                    u.name.clone(),
+                    u.args.iter().map(|t| self.zonk(t)).collect(),
+                )
+            };
+            return Err(UnifyError::Mismatch(show(x), show(y)));
+        }
+        for (s, t) in x.args.iter().zip(&y.args) {
+            self.unify(info, s, t)?;
+        }
+        Ok(())
+    }
+
+    /// `[label | row]`, flat. If `row` already holds the label's effect, the arguments are
+    /// unified instead and `row` is returned (one label per name, H2).
+    pub fn extend_row(
+        &mut self,
+        info: &dyn ConInfo,
+        label: ULabel,
+        row: Ty,
+    ) -> Result<Ty, UnifyError> {
+        let (l, mut user, tail) = self.row_parts(&row);
+        if let Some(u) = user.iter().find(|u| u.name == label.name) {
+            let u = u.clone();
+            self.unify_args(info, &label, &u)?;
+            return Ok(row);
+        }
+        user.insert(0, label);
+        Ok(RowLabels::new(l, user).into_row(tail))
+    }
+
     /// `[have | t] = [want]` (closed): `t` must be a row variable, and `have` a subset of `want`.
-    fn close_tail(&mut self, t: &Ty, have: Labels, want: Labels) -> bool {
+    fn close_tail(&mut self, t: &Ty, have: &RowLabels, want: &RowLabels) -> bool {
         match self.row_var(t) {
             Some(v) if want.contains(have) => {
-                self.bind_row(v, Ty::closed_row(want.minus(have)));
+                self.bind_row(v, want.minus(have).into_row(None));
                 true
             }
             _ => false,
@@ -332,8 +429,15 @@ impl Tvs {
         match &*self.head(t) {
             Ty::Skolem(j, _) => *j == id,
             Ty::Con(_, xs) => xs.iter().any(|x| self.skolem_occurs(id, x)),
-            Ty::Fun(a, _, r) => self.skolem_occurs(id, a) || self.skolem_occurs(id, r),
-            Ty::Var(_) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => false,
+            Ty::Fun(a, e, r) => {
+                self.skolem_occurs(id, a) || self.skolem_occurs(id, e) || self.skolem_occurs(id, r)
+            }
+            // A user label's arguments are types (H2); a row tail is never a type skolem.
+            Ty::Row(_, u, _) => u
+                .iter()
+                .flat_map(|u| &u.args)
+                .any(|x| self.skolem_occurs(id, x)),
+            Ty::Var(_) | Ty::Gen(_) | Ty::RowGen(_) => false,
         }
     }
 
@@ -344,10 +448,18 @@ impl Tvs {
                 (self.skolems[*id as usize].level > level).then(|| Ty::Skolem(*id, n.clone()))
             }
             Ty::Con(_, xs) => xs.iter().find_map(|x| self.escaping_skolem(x, level)),
-            Ty::Fun(a, _, r) => self
+            Ty::Fun(a, e, r) => self
                 .escaping_skolem(a, level)
+                .or_else(|| self.escaping_skolem(e, level))
                 .or_else(|| self.escaping_skolem(r, level)),
-            Ty::Var(_) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => None,
+            // A user label's arguments are types (H2). Row skolems are level 0 and never escape,
+            // but a tail may be bound to a row with more labels.
+            Ty::Row(_, u, tail) => u
+                .iter()
+                .flat_map(|u| &u.args)
+                .find_map(|x| self.escaping_skolem(x, level))
+                .or_else(|| tail.as_ref().and_then(|t| self.escaping_skolem(t, level))),
+            Ty::Var(_) | Ty::Gen(_) | Ty::RowGen(_) => None,
         }
     }
 
@@ -389,8 +501,11 @@ impl Tvs {
             Ty::Var(w) => *w == v,
             Ty::Con(_, xs) => xs.iter().any(|x| self.occurs(v, x)),
             Ty::Fun(a, e, r) => self.occurs(v, a) || self.occurs(v, e) || self.occurs(v, r),
-            Ty::Row(_, Some(tail)) => self.occurs(v, tail),
-            Ty::Skolem(..) | Ty::Row(_, None) | Ty::RowGen(_) => false,
+            Ty::Row(_, u, tail) => {
+                u.iter().flat_map(|u| &u.args).any(|x| self.occurs(v, x))
+                    || tail.as_ref().is_some_and(|t| self.occurs(v, t))
+            }
+            Ty::Skolem(..) | Ty::RowGen(_) => false,
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
     }
@@ -414,8 +529,15 @@ impl Tvs {
                 self.lower_levels(e, level);
                 self.lower_levels(r, level);
             }
-            Ty::Row(_, Some(tail)) => self.lower_levels(tail, level),
-            Ty::Skolem(..) | Ty::Row(_, None) | Ty::RowGen(_) => {}
+            Ty::Row(_, u, tail) => {
+                for x in u.iter().flat_map(|u| &u.args) {
+                    self.lower_levels(x, level);
+                }
+                if let Some(tail) = tail {
+                    self.lower_levels(tail, level);
+                }
+            }
+            Ty::Skolem(..) | Ty::RowGen(_) => {}
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
     }

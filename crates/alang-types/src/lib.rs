@@ -30,7 +30,7 @@ pub use annot::{
 pub use builtins::{BUILTINS, SENDABLE, STRUCTURAL, builtin_schemes};
 pub use core::{CPat, Core, CoreArm, LocalId};
 pub use data::{check_data_batch, mark_negative};
-pub use effects::{Labels, holds_mutable, property_effects, strip_div};
+pub use effects::{Labels, RowLabels, holds_mutable, property_effects, strip_div};
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, OPAQUE_TYPES, TypeInfo};
 pub use prelude::PRELUDE;
 pub use print::{Namer, type_text};
@@ -41,5 +41,7 @@ pub use program::{
 pub use property::{Sizes, ctor_fields, generatable, ints, property_params};
 pub use refines::{Position, Refined, elaborate_refines};
 pub use suggest::{edit_distance, suggest};
-pub use ty::{LocalMark, Scheme, SchemeVar, TvId, Tvs, Ty, letter_name, subst_gen, subst_scheme};
+pub use ty::{
+    LocalMark, Scheme, SchemeVar, TvId, Tvs, Ty, ULabel, letter_name, subst_gen, subst_scheme,
+};
 pub use unify::{ConInfo, UnifyError};

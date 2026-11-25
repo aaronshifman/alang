@@ -85,7 +85,9 @@ impl Ctx<'_> {
                 Box::new(self.ty(e)?),
                 Box::new(self.ty(r)?),
             ),
-            Ty::Row(l, tail) => HTy::Row(
+            // V7: replaced in Task 7 (user labels get their own encoding, H11).
+            Ty::Row(_, user, _) if !user.is_empty() => return Err(HashError::Unfinalized),
+            Ty::Row(l, _, tail) => HTy::Row(
                 l.names().into_iter().map(str::to_string).collect(),
                 tail.as_deref()
                     .map(|t| self.ty(t).map(Box::new))

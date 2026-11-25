@@ -234,3 +234,131 @@ fn the_occurs_check_holds_through_rows() {
         Err(UnifyError::Occurs(..))
     ));
 }
+
+fn ul(name: &str, args: Vec<Ty>) -> ULabel {
+    ULabel {
+        name: name.into(),
+        args,
+    }
+}
+
+fn urow(user: Vec<ULabel>, tail: Option<Ty>) -> Ty {
+    Ty::Row(Labels::EMPTY, user, tail.map(Box::new))
+}
+
+#[test]
+fn same_named_labels_unify_their_arguments() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh(1);
+    let r1 = urow(vec![ul("State", vec![a.clone()])], Some(tvs.fresh_row(1)));
+    let r2 = urow(vec![ul("State", vec![Ty::int()])], Some(tvs.fresh_row(1)));
+    tvs.unify(&env, &r1, &r2).unwrap();
+    assert_eq!(tvs.zonk(&a), Ty::int());
+    let bad = urow(vec![ul("State", vec![Ty::bool()])], None);
+    assert!(matches!(
+        tvs.unify(&env, &r1, &bad),
+        Err(UnifyError::Mismatch(..))
+    ));
+}
+
+#[test]
+fn a_closed_row_without_the_label_refuses_it() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let open = urow(vec![ul("Log", vec![])], Some(tvs.fresh_row(1)));
+    let full = Ty::closed_row(Labels::ALL);
+    assert!(matches!(
+        tvs.unify(&env, &open, &full),
+        Err(UnifyError::EffectMismatch(..))
+    ));
+}
+
+#[test]
+fn open_rows_exchange_user_labels() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let (x, y) = (tvs.fresh_row(1), tvs.fresh_row(1));
+    let r1 = Ty::Row(
+        Labels::IO,
+        vec![ul("Log", vec![])],
+        Some(Box::new(x.clone())),
+    );
+    let r2 = Ty::Row(
+        Labels::EMPTY,
+        vec![ul("Ask", vec![])],
+        Some(Box::new(y.clone())),
+    );
+    tvs.unify(&env, &r1, &r2).unwrap();
+    let (l, user, tail) = tvs.row_parts(&tvs.zonk(&r1));
+    assert_eq!(l, Labels::IO);
+    assert_eq!(
+        user.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+        ["Ask", "Log"]
+    );
+    assert!(tail.is_some());
+}
+
+#[test]
+fn extend_row_merges_an_existing_label() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh(1);
+    let inner = urow(vec![ul("State", vec![Ty::int()])], Some(tvs.fresh_row(1)));
+    let r = tvs
+        .extend_row(&env, ul("State", vec![a.clone()]), inner)
+        .unwrap();
+    assert_eq!(tvs.zonk(&a), Ty::int());
+    let (_, user, _) = tvs.row_parts(&r);
+    assert_eq!(user.len(), 1);
+}
+
+#[test]
+fn duplicates_in_a_flattened_chain_are_merged_by_unification() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let (a, b) = (tvs.fresh(1), tvs.fresh(1));
+    let t = tvs.fresh_row(1);
+    let outer = urow(vec![ul("State", vec![a.clone()])], Some(t.clone()));
+    // Bind the tail to a row that names State again, as a later unification might.
+    let again = urow(vec![ul("State", vec![b.clone()])], Some(tvs.fresh_row(1)));
+    tvs.unify(&env, &t, &again).unwrap();
+    let concrete = urow(vec![ul("State", vec![Ty::int()])], Some(tvs.fresh_row(1)));
+    tvs.unify(&env, &outer, &concrete).unwrap();
+    assert_eq!(tvs.zonk(&a), Ty::int());
+    assert_eq!(tvs.zonk(&b), Ty::int());
+}
+
+#[test]
+fn user_labels_print_after_builtins_by_name() {
+    let t = Ty::arrow(
+        Ty::int(),
+        Ty::Row(
+            Labels::IO,
+            vec![ul("Log", vec![]), ul("State", vec![Ty::int()])],
+            None,
+        ),
+        Ty::int(),
+    );
+    assert_eq!(
+        type_text(&Scheme::mono(t).to_surface()),
+        "(-> Int (! [io Log (State Int)] Int))"
+    );
+}
+
+#[test]
+fn occurs_and_levels_see_label_arguments() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let a = tvs.fresh(2);
+    let r = urow(vec![ul("State", vec![a.clone()])], None);
+    let v = tvs.fresh(1);
+    tvs.unify(&env, &v, &Ty::arrow(Ty::int(), r, Ty::int()))
+        .unwrap();
+    let Ty::Var(id) = a else { panic!() };
+    assert_eq!(
+        tvs.level(id),
+        1,
+        "binding lowers the label argument's level"
+    );
+}

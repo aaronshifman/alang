@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use alang_syntax::{EffLabel, EffRow, Type as SType};
 
 use crate::effects::Labels;
-use crate::ty::{Scheme, TvId, Tvs, Ty, letter_name};
+use crate::ty::{Scheme, TvId, Tvs, Ty, ULabel, letter_name};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -100,27 +100,30 @@ fn key_of(t: &Ty) -> Key {
 
 /// An arrow's row as labels and tail. A bare tail (a row variable, row skolem or `RowGen` not
 /// wrapped in a `Row`, as a hand-built scheme may have) is `[| tail]`.
-fn row_of(e: &Ty) -> (Labels, Option<&Ty>) {
+fn row_of(e: &Ty) -> (Labels, &[ULabel], Option<&Ty>) {
     match e {
-        Ty::Row(l, tail) => (*l, tail.as_deref()),
-        t @ (Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_)) => (Labels::EMPTY, Some(t)),
+        Ty::Row(l, u, tail) => (*l, u, tail.as_deref()),
+        t @ (Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_)) => (Labels::EMPTY, &[], Some(t)),
         other => panic!("an arrow's effect is not a row: {other:?}"),
     }
 }
 
 /// Whether the arrow row `e` is part of the row of the arrow `next` that its arrow returns: the
-/// same tail, and no label `next`'s row lacks, so a partial application's effects are a subset of
-/// the full call's. This is how inference types a callback called with every argument. Display
-/// flattens across such a row to the multi-argument form `(-> A B (! ROW C))`, whose partial
-/// applications the parser leaves open (holes), as it does for a pure arrow. The row is not
-/// counted as an occurrence of its tail, since it is not shown.
+/// same tail, and no label `next`'s row lacks (a user label compared by name and equal
+/// arguments), so a partial application's effects are a subset of the full call's. This is how
+/// inference types a callback called with every argument. Display flattens across such a row to
+/// the multi-argument form `(-> A B (! ROW C))`, whose partial applications the parser leaves
+/// open (holes), as it does for a pure arrow. The row is not counted as an occurrence of its
+/// tail, since it is not shown.
 fn within_next(e: &Ty, next: &Ty) -> bool {
     let Ty::Fun(_, next_e, _) = next else {
         return false;
     };
     match (row_of(e), row_of(next_e)) {
-        ((labels, Some(tail)), (next_labels, Some(next_tail))) => {
-            key_of(tail) == key_of(next_tail) && next_labels.contains(labels)
+        ((labels, user, Some(tail)), (next_labels, next_user, Some(next_tail))) => {
+            key_of(tail) == key_of(next_tail)
+                && next_labels.contains(labels)
+                && user.iter().all(|u| next_user.contains(u))
         }
         _ => false,
     }
@@ -133,10 +136,15 @@ fn count_rows(t: &Ty, flatten: bool, out: &mut HashMap<Key, usize>) {
         Ty::Con(_, xs) => xs.iter().for_each(|x| count_rows(x, flatten, out)),
         Ty::Fun(a, e, r) => {
             count_rows(a, flatten, out);
-            if let (_, Some(tail)) = row_of(e)
-                && !(flatten && within_next(e, r))
-            {
-                *out.entry(key_of(tail)).or_default() += 1;
+            // A hidden row shows nothing, its user labels' arguments included.
+            if !(flatten && within_next(e, r)) {
+                let (_, user, tail) = row_of(e);
+                for x in user.iter().flat_map(|u| &u.args) {
+                    count_rows(x, flatten, out);
+                }
+                if let Some(tail) = tail {
+                    *out.entry(key_of(tail)).or_default() += 1;
+                }
             }
             count_rows(r, flatten, out);
         }
@@ -179,7 +187,7 @@ impl Printer<'_> {
 
     /// How an arrow's row is shown, or `None` for nothing (no `!`).
     fn row(&mut self, e: &Ty) -> Option<EffRow> {
-        let (labels, tail) = row_of(e);
+        let (labels, user, tail) = row_of(e);
         let tail = match tail {
             Some(t) if self.mode == Mode::Display && self.counts.get(&key_of(t)) == Some(&1) => {
                 None
@@ -187,11 +195,18 @@ impl Printer<'_> {
             Some(t) => Some(self.row_tail_name(t)),
             None => None,
         };
-        let labels: Vec<EffLabel> = labels
+        let mut labels: Vec<EffLabel> = labels
             .names()
             .into_iter()
             .map(|n| EffLabel::Builtin(n.to_string()))
             .collect();
+        // User labels after the builtins, sorted by printed name (H3).
+        let mut user: Vec<&ULabel> = user.iter().collect();
+        user.sort_by(|a, b| a.name.cmp(&b.name));
+        for u in user {
+            let args = u.args.iter().map(|x| surface_of(x, self)).collect();
+            labels.push(EffLabel::User(u.name.clone(), args));
+        }
         if self.mode == Mode::Display && labels.is_empty() && tail.is_none() {
             return None;
         }
@@ -312,8 +327,15 @@ fn name_skolems(t: &Ty, namer: &mut Namer) {
             name_skolems(e, namer);
             name_skolems(r, namer);
         }
-        Ty::Row(_, Some(tail)) => name_skolems(tail, namer),
-        Ty::Var(_) | Ty::Gen(_) | Ty::RowGen(_) | Ty::Row(_, None) => {}
+        Ty::Row(_, u, tail) => {
+            for x in u.iter().flat_map(|u| &u.args) {
+                name_skolems(x, namer);
+            }
+            if let Some(tail) = tail {
+                name_skolems(tail, namer);
+            }
+        }
+        Ty::Var(_) | Ty::Gen(_) | Ty::RowGen(_) => {}
     }
 }
 

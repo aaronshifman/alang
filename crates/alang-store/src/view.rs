@@ -442,7 +442,16 @@ fn rename_cons(t: &alang_types::Ty, map: &HashMap<String, String>) -> alang_type
             Box::new(rename_cons(e, map)),
             Box::new(rename_cons(r, map)),
         ),
-        Ty::Row(l, tail) => Ty::Row(*l, tail.as_ref().map(|t| Box::new(rename_cons(t, map)))),
+        Ty::Row(l, u, tail) => Ty::Row(
+            *l,
+            u.iter()
+                .map(|x| alang_types::ULabel {
+                    name: x.name.clone(),
+                    args: x.args.iter().map(|a| rename_cons(a, map)).collect(),
+                })
+                .collect(),
+            tail.as_ref().map(|t| Box::new(rename_cons(t, map))),
+        ),
         other => other.clone(),
     }
 }
@@ -495,7 +504,7 @@ fn to_ty(t: &HTy, group: Hash, names: &HashMap<MemberRef, String>) -> DbResult<T
         HTy::Row(ls, tail) => {
             let l = labels(ls)?;
             match tail {
-                None => Ty::Row(l, None),
+                None => Ty::Row(l, Vec::new(), None),
                 Some(t) => Ty::open_row(l, to_ty(t, group, names)?),
             }
         }

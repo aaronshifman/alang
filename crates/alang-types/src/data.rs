@@ -290,9 +290,18 @@ fn occurrences(
 ) {
     match t {
         Ty::Gen(i) => on(Occurrence::Gen(*i), negative),
-        Ty::Fun(a, _, r) => {
+        Ty::Fun(a, e, r) => {
             occurrences(variances, a, !negative, on);
+            occurrences(variances, e, negative, on);
             occurrences(variances, r, negative, on);
+        }
+        // A user label's arguments flow both ways (an operation takes and returns them), so
+        // they count as invariant.
+        Ty::Row(_, u, _) => {
+            for x in u.iter().flat_map(|u| &u.args) {
+                occurrences(variances, x, negative, on);
+                occurrences(variances, x, !negative, on);
+            }
         }
         Ty::Con(n, xs) => {
             on(Occurrence::Con(n), negative);
@@ -310,7 +319,7 @@ fn occurrences(
                 }
             }
         }
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => {}
+        Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_) => {}
     }
 }
 
@@ -454,10 +463,12 @@ fn cons_of(t: &Ty, on: &mut dyn FnMut(&str)) {
             on(n);
             xs.iter().for_each(|x| cons_of(x, on));
         }
-        Ty::Fun(a, _, r) => {
+        Ty::Fun(a, e, r) => {
             cons_of(a, on);
+            cons_of(e, on);
             cons_of(r, on);
         }
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => {}
+        Ty::Row(_, u, _) => u.iter().flat_map(|u| &u.args).for_each(|x| cons_of(x, on)),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::RowGen(_) => {}
     }
 }

@@ -50,8 +50,9 @@ fn mentions_gen(t: &Ty, i: u32) -> bool {
     match t {
         Ty::Gen(j) => *j == i,
         Ty::Con(_, xs) => xs.iter().any(|x| mentions_gen(x, i)),
-        Ty::Fun(a, _, r) => mentions_gen(a, i) || mentions_gen(r, i),
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => false,
+        Ty::Fun(a, e, r) => mentions_gen(a, i) || mentions_gen(e, i) || mentions_gen(r, i),
+        Ty::Row(_, u, _) => u.iter().flat_map(|u| &u.args).any(|x| mentions_gen(x, i)),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_) => false,
     }
 }
 

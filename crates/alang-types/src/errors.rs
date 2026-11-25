@@ -6,7 +6,7 @@ use crate::effects::Labels;
 use crate::env::OPAQUE_TYPES;
 use crate::print::{Namer, type_text};
 use crate::suggest::suggest;
-use crate::ty::{Tvs, Ty};
+use crate::ty::{Tvs, Ty, ULabel};
 use crate::unify::UnifyError;
 
 /// Turns a failed `unify(expected, actual)` into a diagnostic at `path`.
@@ -132,11 +132,14 @@ pub(crate) fn effect_error(
 /// `[div | e]`. Rigid (annotated) row variables are always shown.
 fn shown_rows(tvs: &Tvs, a: &Ty, b: &Ty) -> (String, String) {
     let (pa, pb) = (tvs.row_parts(a), tvs.row_parts(b));
-    let lone = |p: &(Labels, Option<Ty>), other: &(Labels, Option<Ty>)| matches!(&p.1, Some(t @ Ty::Var(_)) if other.1.as_ref() != Some(t));
+    type Parts = (Labels, Vec<ULabel>, Option<Ty>);
+    let lone = |p: &Parts, other: &Parts| matches!(&p.2, Some(t @ Ty::Var(_)) if other.2.as_ref() != Some(t));
     let mut n = Namer::new();
-    let mut show = |row: &Ty, p: &(Labels, Option<Ty>), other: &(Labels, Option<Ty>)| {
-        if lone(p, other) {
+    let mut show = |row: &Ty, p: &Parts, other: &Parts| {
+        if lone(p, other) && p.1.is_empty() {
             p.0.to_string()
+        } else if lone(p, other) {
+            tvs.row_text(&Ty::Row(p.0, p.1.clone(), None), &mut n)
         } else {
             tvs.row_text(row, &mut n)
         }

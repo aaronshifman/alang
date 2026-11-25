@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::core::{Core, CoreArm};
 use crate::infer::{TvRef, tv_ref};
-use crate::ty::{Scheme, SchemeVar, Tvs, Ty, letter_name};
+use crate::ty::{Scheme, SchemeVar, Tvs, Ty, letter_name, map_labels};
 
 pub(crate) struct Finalizer<'a> {
     tvs: &'a Tvs,
@@ -186,16 +186,17 @@ fn map_ty(t: &Ty, map: &HashMap<TvRef, u32>, rows: Option<&HashMap<TvRef, u32>>)
             };
             Ty::arrow(map_ty(a, map, rows), e, map_ty(r, map, rows))
         }
-        Ty::Row(l, None) => Ty::Row(*l, None),
-        Ty::Row(l, Some(tail)) => {
+        Ty::Row(l, u, None) => Ty::Row(*l, map_labels(u, |x| map_ty(x, map, rows)), None),
+        Ty::Row(l, u, Some(tail)) => {
+            let u = map_labels(u, |x| map_ty(x, map, rows));
             let tail = match (tail.as_ref(), rows) {
                 (Ty::Var(v), Some(rows)) => rows.get(&TvRef::Var(*v)).copied(),
                 (Ty::Skolem(id, _), Some(rows)) => rows.get(&TvRef::Skolem(*id)).copied(),
                 _ => None,
             };
             match tail {
-                Some(j) => Ty::open_row(*l, Ty::RowGen(j)),
-                None => Ty::Row(*l, None),
+                Some(j) => Ty::open_row_with(*l, u, Ty::RowGen(j)),
+                None => Ty::Row(*l, u, None),
             }
         }
         Ty::Gen(i) => Ty::Gen(*i),

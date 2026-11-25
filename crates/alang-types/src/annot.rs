@@ -7,7 +7,7 @@ use alang_syntax::{AstPath, Diagnostic, EffLabel, EffRow, Type as SType};
 use crate::effects::Labels;
 use crate::env::{Env, TypeInfo};
 use crate::suggest::suggest;
-use crate::ty::{Scheme, SchemeVar, Ty};
+use crate::ty::{Scheme, SchemeVar, Ty, map_labels};
 
 /// Where a variable name is used in a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,8 +358,15 @@ fn first_occurrences(t: &Ty, gens: &mut Vec<u32>, rows: &mut Vec<u32>) {
             first_occurrences(e, gens, rows);
             first_occurrences(r, gens, rows);
         }
-        Ty::Row(_, Some(tail)) => first_occurrences(tail, gens, rows),
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Row(_, None) => {}
+        Ty::Row(_, u, tail) => {
+            for x in u.iter().flat_map(|u| &u.args) {
+                first_occurrences(x, gens, rows);
+            }
+            if let Some(tail) = tail {
+                first_occurrences(tail, gens, rows);
+            }
+        }
+        Ty::Var(_) | Ty::Skolem(..) => {}
     }
 }
 
@@ -376,8 +383,12 @@ fn renumber(t: &Ty, gens: &HashMap<u32, u32>, rows: &HashMap<u32, u32>) -> Ty {
             renumber(e, gens, rows),
             renumber(r, gens, rows),
         ),
-        Ty::Row(l, None) => Ty::Row(*l, None),
-        Ty::Row(l, Some(tail)) => Ty::open_row(*l, renumber(tail, gens, rows)),
+        Ty::Row(l, u, None) => Ty::Row(*l, map_labels(u, |x| renumber(x, gens, rows)), None),
+        Ty::Row(l, u, Some(tail)) => Ty::open_row_with(
+            *l,
+            map_labels(u, |x| renumber(x, gens, rows)),
+            renumber(tail, gens, rows),
+        ),
         Ty::Var(_) | Ty::Skolem(..) => t.clone(),
     }
 }

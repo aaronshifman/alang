@@ -8,6 +8,13 @@ use crate::effects::Labels;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TvId(pub u32);
 
+/// A user effect label: the effect's (full) name and its type arguments (V7, H2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ULabel {
+    pub name: String,
+    pub args: Vec<Ty>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     /// A unification variable; its binding lives in `Tvs`.
@@ -22,9 +29,10 @@ pub enum Ty {
     Con(String, Vec<Ty>),
     /// Functions are curried: one argument, the effect row of applying it, one result.
     Fun(Box<Ty>, Box<Ty>, Box<Ty>),
-    /// An effect row. `None` is a closed row; otherwise the tail is an unbound row variable,
-    /// a row skolem or a `RowGen`, never another row (`open_row` and `zonk` flatten).
-    Row(Labels, Option<Box<Ty>>),
+    /// An effect row: builtin labels, user labels (sorted by name, unique in this node), and a
+    /// tail. `None` is a closed row; otherwise the tail is an unbound row variable, a row skolem
+    /// or a `RowGen`, never another row (`open_row` and `zonk` flatten).
+    Row(Labels, Vec<ULabel>, Option<Box<Ty>>),
 }
 
 impl Ty {
@@ -46,18 +54,26 @@ impl Ty {
     }
 
     pub fn pure_row() -> Ty {
-        Ty::Row(Labels::EMPTY, None)
+        Ty::Row(Labels::EMPTY, Vec::new(), None)
     }
 
     pub fn closed_row(labels: Labels) -> Ty {
-        Ty::Row(labels, None)
+        Ty::Row(labels, Vec::new(), None)
     }
 
     /// `[labels | tail]`. A tail that is itself a row is merged in.
     pub fn open_row(labels: Labels, tail: Ty) -> Ty {
+        Ty::open_row_with(labels, Vec::new(), tail)
+    }
+
+    /// `[labels user | tail]`. A tail that is itself a row is merged in: builtins by union, user
+    /// labels by name, keeping the first (outer) one when a name repeats (H2).
+    pub fn open_row_with(labels: Labels, user: Vec<ULabel>, tail: Ty) -> Ty {
         match tail {
-            Ty::Row(more, t) => Ty::Row(labels.union(more), t),
-            t => Ty::Row(labels, Some(Box::new(t))),
+            Ty::Row(more, more_user, t) => {
+                Ty::Row(labels.union(more), merge_labels(user, more_user), t)
+            }
+            t => Ty::Row(labels, normalize_labels(user), Some(Box::new(t))),
         }
     }
 
@@ -131,6 +147,42 @@ pub fn letter_name(i: usize) -> String {
     }
 }
 
+/// User labels sorted by name, keeping the first of each name. Allocation-free when already so
+/// (always, for the common case of none or one).
+pub(crate) fn normalize_labels(mut user: Vec<ULabel>) -> Vec<ULabel> {
+    if user.len() > 1 && !user.is_sorted_by(|a, b| a.name < b.name) {
+        user.sort_by(|a, b| a.name.cmp(&b.name));
+        user.dedup_by(|later, first| later.name == first.name);
+    }
+    user
+}
+
+/// `first` and the labels of `second` whose names `first` lacks, sorted by name.
+pub(crate) fn merge_labels(mut first: Vec<ULabel>, second: Vec<ULabel>) -> Vec<ULabel> {
+    if second.is_empty() {
+        return normalize_labels(first);
+    }
+    if first.is_empty() {
+        return normalize_labels(second);
+    }
+    for l in second {
+        if !first.iter().any(|f| f.name == l.name) {
+            first.push(l);
+        }
+    }
+    normalize_labels(first)
+}
+
+/// `f` applied to every argument of every label.
+pub(crate) fn map_labels(user: &[ULabel], mut f: impl FnMut(&Ty) -> Ty) -> Vec<ULabel> {
+    user.iter()
+        .map(|u| ULabel {
+            name: u.name.clone(),
+            args: u.args.iter().map(&mut f).collect(),
+        })
+        .collect()
+}
+
 /// Replaces `Gen(i)` with `args[i]`; `RowGen`s are left alone.
 pub fn subst_gen(t: &Ty, args: &[Ty]) -> Ty {
     subst_scheme(t, args, &[])
@@ -151,8 +203,12 @@ pub fn subst_scheme(t: &Ty, args: &[Ty], rows: &[Ty]) -> Ty {
             subst_scheme(e, args, rows),
             subst_scheme(r, args, rows),
         ),
-        Ty::Row(l, None) => Ty::Row(*l, None),
-        Ty::Row(l, Some(tail)) => Ty::open_row(*l, subst_scheme(tail, args, rows)),
+        Ty::Row(l, u, None) => Ty::Row(*l, map_labels(u, |x| subst_scheme(x, args, rows)), None),
+        Ty::Row(l, u, Some(tail)) => Ty::open_row_with(
+            *l,
+            map_labels(u, |x| subst_scheme(x, args, rows)),
+            subst_scheme(tail, args, rows),
+        ),
         Ty::Var(_) | Ty::Skolem(..) => t.clone(),
     }
 }
@@ -277,18 +333,30 @@ impl Tvs {
         }
     }
 
-    /// A row's labels and its unbound tail (a row variable or skolem), following bindings.
-    pub fn row_parts(&self, t: &Ty) -> (Labels, Option<Ty>) {
+    /// A row's builtin labels, user labels and unbound tail (a row variable or skolem),
+    /// following bindings. User labels are concatenated along the chain, outermost first, without
+    /// removing repeated names: merging them is `unify_rows`'s job (H2).
+    pub fn row_parts(&self, t: &Ty) -> (Labels, Vec<ULabel>, Option<Ty>) {
         let mut labels = Labels::EMPTY;
+        let mut user: Vec<ULabel> = Vec::new();
         let mut cur = self.resolve(t);
         loop {
             match cur {
-                Ty::Row(l, None) => return (labels.union(l), None),
-                Ty::Row(l, Some(tail)) => {
+                Ty::Row(l, u, tail) => {
                     labels = labels.union(l);
-                    cur = self.resolve(&tail);
+                    if user.is_empty() {
+                        user = u;
+                    } else {
+                        user.extend(u);
+                    }
+                    match tail {
+                        None => return (labels, user, None),
+                        Some(tail) => cur = self.resolve(&tail),
+                    }
                 }
-                t @ (Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_)) => return (labels, Some(t)),
+                t @ (Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_)) => {
+                    return (labels, user, Some(t));
+                }
                 other => panic!("not a row: {other:?}"),
             }
         }
@@ -391,7 +459,12 @@ impl Tvs {
                 Ty::open_row(Labels::EMPTY, self.zonk(e)),
                 self.zonk(r),
             ),
-            Ty::Row(l, Some(tail)) => Ty::open_row(*l, self.zonk(tail)),
+            Ty::Row(l, u, Some(tail)) => {
+                Ty::open_row_with(*l, map_labels(u, |x| self.zonk(x)), self.zonk(tail))
+            }
+            Ty::Row(l, u, None) if !u.is_empty() => {
+                Ty::Row(*l, map_labels(u, |x| self.zonk(x)), None)
+            }
             other => other.clone(),
         }
     }
@@ -446,8 +519,8 @@ impl Tvs {
             return None;
         };
         let opened_row = match self.row_parts(&e) {
-            (l, None) => Some(Ty::open_row(l, self.fresh_row(level))),
-            (_, Some(_)) => None,
+            (l, u, None) => Some(Ty::open_row_with(l, u, self.fresh_row(level))),
+            (_, _, Some(_)) => None,
         };
         let opened_res = self.open_spine_changed(&r, level);
         if opened_row.is_none() && opened_res.is_none() {
@@ -490,11 +563,21 @@ impl Tvs {
                     self.free_vars(x, out);
                 }
             }
-            Ty::Fun(a, _, r) => {
+            Ty::Fun(a, e, r) => {
                 self.free_vars(a, out);
+                self.free_vars(e, out);
                 self.free_vars(r, out);
             }
-            Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => {}
+            // A user label's arguments are types (H2).
+            Ty::Row(_, u, tail) => {
+                for x in u.iter().flat_map(|u| &u.args) {
+                    self.free_vars(x, out);
+                }
+                if let Some(tail) = tail {
+                    self.free_vars(tail, out);
+                }
+            }
+            Ty::Skolem(..) | Ty::RowGen(_) => {}
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
     }
@@ -513,8 +596,15 @@ impl Tvs {
                 self.free_row_vars(e, out);
                 self.free_row_vars(r, out);
             }
-            Ty::Row(_, Some(tail)) => self.free_row_vars(tail, out),
-            Ty::Row(_, None) | Ty::Skolem(..) | Ty::RowGen(_) => {}
+            Ty::Row(_, u, tail) => {
+                for x in u.iter().flat_map(|u| &u.args) {
+                    self.free_row_vars(x, out);
+                }
+                if let Some(tail) = tail {
+                    self.free_row_vars(tail, out);
+                }
+            }
+            Ty::Skolem(..) | Ty::RowGen(_) => {}
             Ty::Gen(_) => unreachable!("Gen outside a scheme"),
         }
     }
@@ -585,8 +675,16 @@ fn replace_vars(t: &Ty, quantified: &[TvId], rows: &[TvId]) -> Ty {
             replace_vars(e, quantified, rows),
             replace_vars(r, quantified, rows),
         ),
-        Ty::Row(l, None) => Ty::Row(*l, None),
-        Ty::Row(l, Some(tail)) => Ty::open_row(*l, replace_vars(tail, quantified, rows)),
+        Ty::Row(l, u, None) => Ty::Row(
+            *l,
+            map_labels(u, |x| replace_vars(x, quantified, rows)),
+            None,
+        ),
+        Ty::Row(l, u, Some(tail)) => Ty::open_row_with(
+            *l,
+            map_labels(u, |x| replace_vars(x, quantified, rows)),
+            replace_vars(tail, quantified, rows),
+        ),
         Ty::Skolem(..) | Ty::Gen(_) | Ty::RowGen(_) => t.clone(),
     }
 }

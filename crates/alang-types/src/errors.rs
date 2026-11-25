@@ -2,6 +2,7 @@
 
 use alang_syntax::{AstPath, Diagnostic};
 
+use crate::effects::Labels;
 use crate::env::OPAQUE_TYPES;
 use crate::print::{Namer, type_text};
 use crate::suggest::suggest;
@@ -58,15 +59,28 @@ pub(crate) fn unify_error(
         ),
         UnifyError::EffectMismatch(x, y) => {
             let (e, a) = tvs.show_pair(expected, actual);
-            let mut namer = Namer::new();
-            let (xs, ys) = (tvs.row_text(&x, &mut namer), tvs.row_text(&y, &mut namer));
-            Diagnostic::new(
+            let (xs, ys) = shown_rows(tvs, &x, &y);
+            let d = Diagnostic::new(
                 "type.effect_mismatch",
                 format!("expected effects {xs}, found {ys}"),
             )
             .at_path(path)
             .expected(e)
-            .actual(a)
+            .actual(a);
+            // Rows inside types must be equal; at an argument, that is a function passed with
+            // more effects than its parameter allows.
+            let at_arg = path
+                .to_string()
+                .rsplit('/')
+                .next()
+                .is_some_and(|s| s.starts_with("arg["));
+            if at_arg {
+                d.hint(format!(
+                    "the function passed here may do {ys}, but the parameter's type allows only {xs}"
+                ))
+            } else {
+                d
+            }
         }
         UnifyError::Escape(s) => {
             let ts = type_text(&tvs.to_surface(&s, &mut Namer::new()));
@@ -92,9 +106,17 @@ pub(crate) fn effect_error(
     let UnifyError::EffectMismatch(..) = err else {
         return unify_error(tvs, ctx, row, err, path);
     };
-    let mut n = Namer::new();
-    let allowed = tvs.row_text(ctx, &mut n);
-    let found = tvs.row_text(row, &mut n);
+    let (allowed, found) = shown_rows(tvs, ctx, row);
+    let extra = tvs.row_parts(row).0.minus(tvs.row_parts(ctx).0);
+    let mut hint = "add the effects to the enclosing annotation's row, e.g. (! [io] T), or write \
+                    its arrow without ! so they are inferred"
+        .to_string();
+    if extra.contains(Labels::DIV) {
+        hint.push_str(
+            "; if it terminates, `(assume-total NAME)` removes div; define the claim before code \
+             that relies on it",
+        );
+    }
     Diagnostic::new(
         "type.effect_mismatch",
         format!("this has effects {found}, but only {allowed} is allowed here"),
@@ -102,10 +124,26 @@ pub(crate) fn effect_error(
     .at_path(path)
     .expected(allowed)
     .actual(found)
-    .hint(
-        "add the effects to the enclosing annotation's row, e.g. (! [io] T), or write its arrow \
-         without ! so they are inferred",
-    )
+    .hint(hint)
+}
+
+/// Two rows for a message, with a flexible row variable that occurs in only one of them left
+/// out, as `to_surface` leaves out a row variable that occurs once (A17): `[div]`, not
+/// `[div | e]`. Rigid (annotated) row variables are always shown.
+fn shown_rows(tvs: &Tvs, a: &Ty, b: &Ty) -> (String, String) {
+    let (pa, pb) = (tvs.row_parts(a), tvs.row_parts(b));
+    let lone = |p: &(Labels, Option<Ty>), other: &(Labels, Option<Ty>)| matches!(&p.1, Some(t @ Ty::Var(_)) if other.1.as_ref() != Some(t));
+    let mut n = Namer::new();
+    let mut show = |row: &Ty, p: &(Labels, Option<Ty>), other: &(Labels, Option<Ty>)| {
+        if lone(p, other) {
+            p.0.to_string()
+        } else {
+            tvs.row_text(row, &mut n)
+        }
+    };
+    let sa = show(a, &pa, &pb);
+    let sb = show(b, &pb, &pa);
+    (sa, sb)
 }
 
 pub(crate) fn not_first_order(tvs: &Tvs, t: &Ty, path: &AstPath) -> Diagnostic {

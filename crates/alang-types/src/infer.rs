@@ -108,6 +108,9 @@ pub(crate) struct Checker<'e> {
     /// The parameter count of each batch definition whose body is a syntactic lambda (at least
     /// one). A use refreshes the rows of its partial applications, which are pure.
     pub lambda_arity: HashMap<String, usize>,
+    /// Batch definitions that are not syntactic values and had row variables closed to `[]`
+    /// (A9): an effect mismatch in an argument passed to one says why its rows are fixed.
+    pub closed_rows: HashSet<String>,
     /// Heap reads not decided yet.
     pub heap_reads: Vec<HeapRead>,
 }
@@ -159,6 +162,7 @@ impl<'e> Checker<'e> {
             effects_done: HashMap::new(),
             div_sites: HashSet::new(),
             lambda_arity: HashMap::new(),
+            closed_rows: HashSet::new(),
             heap_reads: Vec::new(),
         }
     }
@@ -573,7 +577,10 @@ impl<'e> Checker<'e> {
         for (i, a) in args.iter().enumerate() {
             let apath = if zero_args { path.clone() } else { path.arg(i) };
             let (param, row, res) = self.split_fun(&fty, &apath)?;
-            let ac = self.synth(a, Some(&param), &apath)?.0;
+            let ac = match self.synth(a, Some(&param), &apath) {
+                Ok((c, _)) => c,
+                Err(d) => return Err(self.explain_closed_rows(f, d)),
+            };
             // The call itself: its latent effects happen here. A closed row is opened first (as
             // instantiation does, A2): a function value reached through a call or a variable
             // (`((ref-get cell) x)`) would otherwise close the whole context to its labels.
@@ -586,6 +593,21 @@ impl<'e> Checker<'e> {
             fty = res;
         }
         Ok((core, fty))
+    }
+
+    /// `d` (from an argument to `f`) with the reason a closed row there is fixed, when `f` names
+    /// a non-value of the batch whose rows were closed to `[]` (A9). Its type shows no row, so
+    /// without this the `[]` is a mystery.
+    fn explain_closed_rows(&self, f: &Expr, d: Diagnostic) -> Diagnostic {
+        let Expr::Var(name) = f else { return d };
+        if d.code != "type.effect_mismatch" || !self.closed_rows.contains(name) {
+            return d;
+        }
+        d.hint(format!(
+            "`{name}` is not a syntactic value, so the effects of the functions in its type were \
+             fixed to [] when it was defined; make it a function, e.g. (def {name} (fn (…) …)), \
+             or annotate it with the row it needs, e.g. (! [io] T)"
+        ))
     }
 
     /// `t` as a function type (parameter, row, result), turning an unbound variable into one if

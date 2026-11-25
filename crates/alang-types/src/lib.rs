@@ -27,10 +27,10 @@ mod unify;
 pub use annot::{
     Annotation, Holes, VarKind, annotation, annotation_scheme, convert_type, var_kinds,
 };
-pub use builtins::{BUILTINS, HEAP_READS, SENDABLE, STRUCTURAL, builtin_schemes};
+pub use builtins::{BUILTINS, SENDABLE, STRUCTURAL, builtin_schemes};
 pub use core::{CPat, Core, CoreArm, LocalId};
 pub use data::{check_data_batch, mark_negative};
-pub use effects::{Labels, holds_mutable, property_effects, spine_labels, strip_div};
+pub use effects::{Labels, holds_mutable, property_effects, strip_div};
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, OPAQUE_TYPES, TypeInfo};
 pub use prelude::PRELUDE;
 pub use print::{Namer, type_text};

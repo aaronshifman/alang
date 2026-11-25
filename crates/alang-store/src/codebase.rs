@@ -905,7 +905,14 @@ fn recheck_props(
                 if let Some(d) = ds.iter().find(|d| d.code == "internal") {
                     return Err(d.clone());
                 }
-                add_todo(conn, todo, kind, &[(n.clone(), *m)], &describe(&ds))?;
+                let mut reason = describe(&ds);
+                if ds
+                    .first()
+                    .is_some_and(|d| d.code == "spec.effectful_property")
+                {
+                    reason.push_str(crate::props::locked_note(conn, kind, n)?);
+                }
+                add_todo(conn, todo, kind, &[(n.clone(), *m)], &reason)?;
             }
             Ok(ps) => {
                 for p in &ps {

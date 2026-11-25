@@ -529,3 +529,70 @@ fn a_function_passed_as_an_argument_keeps_its_row_invariant() {
         pairs(&[("type.effect_mismatch", "k/body/fn-body/arg[0]")])
     );
 }
+
+fn diagnostics(src: &str) -> Vec<alang_syntax::Diagnostic> {
+    check_program(&Env::new(), &parse_program(src).unwrap())
+        .err()
+        .unwrap_or_else(|| panic!("{src}: expected errors"))
+}
+
+#[test]
+fn a_div_mismatch_points_at_assume_total_and_drops_a_lone_tail() {
+    let ds = diagnostics(
+        "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n\
+         (def g : (-> Int (! [] Int)) (fn (n) (down n)))",
+    );
+    assert_eq!(ds[0].code, "type.effect_mismatch");
+    assert_eq!(
+        ds[0].message,
+        "this has effects [div], but only [] is allowed here"
+    );
+    let hint = ds[0].hint.as_deref().unwrap();
+    assert!(
+        hint.contains("if it terminates, `(assume-total NAME)` removes div; define the claim before code that relies on it"),
+        "{hint}"
+    );
+    // Without div, no word about assume-total.
+    let ds = diagnostics("(def p : (-> Int (! [] Int)) (fn (n) (let ((u (println \"x\"))) n)))");
+    assert_eq!(
+        ds[0].message,
+        "this has effects [io exn], but only [] is allowed here"
+    );
+    assert!(!ds[0].hint.as_deref().unwrap().contains("assume-total"));
+}
+
+#[test]
+fn a_rigid_row_variable_is_still_shown() {
+    let ds =
+        diagnostics("(def p : (forall (e) (-> (-> Int (! e Int)) (! [] Int))) (fn (f) (f 1)))");
+    assert_eq!(ds[0].code, "type.effect_mismatch");
+    assert_eq!(
+        ds[0].message, "this has effects e, but only [] is allowed here",
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn a_mismatch_with_a_non_values_closed_row_says_why_it_was_closed() {
+    let ds = diagnostics(
+        "(def hh (let ((u 0)) (fn (f) (+ 1 (f u)))))\n\
+         (def k (fn (x) (hh (fn (y) (let ((v (println \"x\"))) 1)))))",
+    );
+    assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:?}");
+    let hint = ds[0].hint.as_deref().unwrap();
+    assert!(hint.contains("`hh` is not a syntactic value"), "{hint}");
+    assert!(!hint.contains("enclosing annotation"), "{hint}");
+}
+
+#[test]
+fn a_function_argument_with_too_many_effects_says_so() {
+    let ds = diagnostics(
+        "(def pure-apply : (-> (-> Int (! [] Int)) Int) (fn (f) (f 1)))\n\
+         (def useit : (-> (-> Int (! [io] Int)) Int) (fn (g) (pure-apply g)))",
+    );
+    assert_eq!(ds[0].path.as_deref(), Some("useit/body/fn-body/arg[0]"));
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some("the function passed here may do [io], but the parameter's type allows only []")
+    );
+}

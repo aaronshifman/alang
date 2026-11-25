@@ -592,9 +592,28 @@ pub(crate) fn effect_rule(
              property (or the implementation), or take an immutable type"
             .to_string(),
     };
+    // Every label at once almost always comes from calling a function taken out of a data field.
+    let hint = if labels == Labels::ALL {
+        format!(
+            "a data field's function type written without ! has every effect: write (! [] T) on \
+             the field if it holds pure functions; otherwise, {hint}"
+        )
+    } else {
+        hint
+    };
     Err(Diagnostic::new("spec.effectful_property", message)
         .at_path(path)
         .hint(hint))
+}
+
+/// What an effectful property's todo adds when the property is locked: only a human can
+/// change it, so the fix is elsewhere.
+pub(crate) fn locked_note(conn: &Connection, kind: Kind, name: &str) -> DbResult<&'static str> {
+    Ok(if crate::locks::get_lock(conn, kind, name)?.is_some() {
+        "; it is locked: revert the change that brought the effect in, or a human must unlock it"
+    } else {
+        ""
+    })
 }
 
 /// Stores a prepared property's group, member and dependencies (its name is bound separately).
@@ -1203,10 +1222,11 @@ impl Codebase {
                         // One entry per definition, naming the first such property.
                         Implementation::Effectful { reason, .. } => {
                             if effectful.insert(t.clone()) {
+                                let locked = locked_note(&self.conn, Kind::Spec, &p.name)?;
                                 out.push(TodoItem {
                                     kind: Kind::Term,
                                     name: t.clone(),
-                                    reason,
+                                    reason: format!("{reason}{locked}"),
                                 });
                             }
                             continue;

@@ -25,6 +25,12 @@ or check code.
 Native builds (`alang build`, the MCP `build` tool) need clang, LLVM 17 or newer, with a
 working C toolchain. alang uses the first `clang` on `PATH`, or the binary named by `ALANG_CLANG`.
 
+### Upgrading
+
+Images made before effect rows (V3) are refused with `store.needs_migration` until you copy them
+into the current format with `alang migrate OLD NEW`. The old file is left untouched; open the
+new one afterwards.
+
 ## Using it from Claude Code
 
 Register the server, giving the absolute path of the codebase file (it is created if missing):

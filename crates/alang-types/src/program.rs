@@ -587,6 +587,9 @@ fn close_group(
         let ty = ck.tvs.zonk(&p.ty);
         let mut free = Vec::new();
         ck.tvs.free_row_vars(&ty, &mut free);
+        if !free.is_empty() {
+            ck.closed_rows.insert(d.name.clone());
+        }
         for v in free {
             let _ = ck.tvs.unify(env, &Ty::Var(v), &Ty::pure_row());
         }

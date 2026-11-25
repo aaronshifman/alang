@@ -598,3 +598,58 @@ fn shared_state_is_found_through_a_recursive_group_and_an_alias_chain() {
     )
     .unwrap();
 }
+
+#[test]
+fn every_effect_on_a_property_points_at_the_data_field_without_a_row() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(data Box (Box (-> Int Int)))").unwrap();
+    let d = define_err(
+        &mut c,
+        "(law boxed (fn (x) (match (Box (fn (y) y)) ((Box g) (eq (g x) x)))))",
+    );
+    assert_eq!(d.code, "spec.effectful_property");
+    let hint = d.hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains("a data field's function type written without ! has every effect: write (! [] T) on the field if it holds pure functions"),
+        "{hint}"
+    );
+}
+
+const LOCKED_NOTE: &str =
+    "it is locked: revert the change that brought the effect in, or a human must unlock it";
+
+#[test]
+fn a_locked_law_made_effectful_says_it_is_locked() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def h (fn (x) x))\n(law same (fn (x) (eq (h x) x)))")
+        .unwrap();
+    c.lock("same").unwrap();
+    let up = c
+        .update("h", "(def h (fn (x) (let ((u (println \"h\"))) x)))")
+        .unwrap();
+    let t = up.todo.iter().find(|t| t.name == "same").expect("in todo");
+    assert!(
+        t.reason.starts_with("spec.effectful_property"),
+        "{}",
+        t.reason
+    );
+    assert!(t.reason.contains(LOCKED_NOTE), "{}", t.reason);
+}
+
+#[test]
+fn a_locked_spec_whose_implementation_turns_effectful_says_it_is_locked() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(spec f : (-> Int Int) (prop same (fn (x) (eq (f x) (f x)))))\n(def f (fn (x) x))")
+        .unwrap();
+    c.lock("f").unwrap();
+    c.update("f", "(def f (fn (x) (let ((u (println \"f\"))) x)))")
+        .unwrap();
+    let todo = c.todo().unwrap();
+    let t = todo.iter().find(|t| t.name == "f").expect("f is in todo");
+    assert!(
+        t.reason.starts_with("spec.effectful_property"),
+        "{}",
+        t.reason
+    );
+    assert!(t.reason.contains(LOCKED_NOTE), "{}", t.reason);
+}

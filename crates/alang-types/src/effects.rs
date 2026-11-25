@@ -76,7 +76,7 @@ fn row_labels(e: &Ty) -> Labels {
 }
 
 /// The labels on the rows of `t`'s result spine: what applying it to all its arguments may do.
-pub fn spine_labels(t: &Ty) -> Labels {
+pub(crate) fn spine_labels(t: &Ty) -> Labels {
     match t {
         Ty::Fun(_, e, r) => row_labels(e).union(spine_labels(r)),
         _ => Labels::EMPTY,

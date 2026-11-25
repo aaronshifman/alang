@@ -141,7 +141,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
 /// with the type variable of that value. A function read this way may call back into its reader
 /// (Landin's knot), so a read of anything but first-order data has `div`
 /// (`Checker::decide_heap_reads`). `with-mutex` hands the guarded value to its callback.
-pub const HEAP_READS: &[(&str, &str)] = &[
+pub(crate) const HEAP_READS: &[(&str, &str)] = &[
     ("ref-get", "a"),
     ("array-get", "a"),
     ("recv", "a"),

@@ -1149,8 +1149,12 @@ fn a_shared_member_prints_with_the_users_name() {
     let mut c = cb();
     c.install(&b, None, "test").unwrap();
     // `zz.Box` sorts after `lib.geo.Box`, and is still preferred.
-    c.define("(namespace zz)\n(data (Box a) (Box a))\n(def get (fn (b) (match b ((Box x) x))))")
+    let d = c
+        .define("(namespace zz)\n(data (Box a) (Box a))\n(def get (fn (b) (match b ((Box x) x))))")
         .unwrap();
+    // The batch already names it so, in what define returns.
+    let get = d.items.iter().find(|i| i.name == "zz.get").unwrap();
+    assert_eq!(get.type_text, "(forall (a) (-> (zz.Box a) a))");
     assert_eq!(
         c.view("lib.geo.unbox").unwrap().item.type_text,
         "(forall (a) (-> (zz.Box a) a))"

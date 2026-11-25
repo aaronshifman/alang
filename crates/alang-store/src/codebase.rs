@@ -267,9 +267,18 @@ fn share_data(view: &mut View, mut env: alang_types::Env, hashed: &HashedBatch, 
     names.sort_by_key(|(n, ..)| rank(n));
     let mut renamed: HashMap<String, String> = HashMap::new();
     let mut aliases: Vec<(String, MemberRef, Vec<String>)> = Vec::new();
+    let mut ours: std::collections::BTreeSet<MemberRef> = Default::default();
     for (n, h, i) in names {
         let m = MemberRef { hash: *h, idx: *i };
-        match view.data_names.get(&m) {
+        match view.data_names.get(&m).cloned() {
+            // A stored type the batch names better (a user's name for a library's type): the
+            // batch's name becomes the type's, as it will be once stored.
+            Some(c) if !c.contains('#') && !ours.contains(&m) && rank(n) < rank(&c) => {
+                recanonicalize(&mut env, &c, n);
+                view.data_names.insert(m, n.clone());
+                view.data.insert(n.clone(), m);
+                ours.insert(m);
+            }
             // Only a current name: an old version (`Name#hash`) is not what the batch means.
             Some(c) if !c.contains('#') => {
                 let Some(alang_types::TypeInfo::Data(d)) = env.types.remove(n) else {
@@ -296,6 +305,7 @@ fn share_data(view: &mut View, mut env: alang_types::Env, hashed: &HashedBatch, 
             _ => {
                 view.data_names.insert(m, n.clone());
                 view.data.insert(n.clone(), m);
+                ours.insert(m);
             }
         }
     }
@@ -314,6 +324,38 @@ fn share_data(view: &mut View, mut env: alang_types::Env, hashed: &HashedBatch, 
     view.env = env;
     for (n, m, ctors) in aliases {
         view.alias(&n, m, &ctors);
+    }
+}
+
+/// Makes `new` (a batch type, checked into `env`) the name of the type `env` knew as `old`:
+/// every mention of `old` becomes `new`, and `old` and its other aliases resolve to `new`.
+fn recanonicalize(env: &mut alang_types::Env, old: &str, new: &str) {
+    use alang_types::TypeInfo;
+    let map: HashMap<String, String> = HashMap::from([(old.to_string(), new.to_string())]);
+    for s in env.globals.values_mut() {
+        s.ty = rename_cons(&s.ty, &map);
+    }
+    for info in env.types.values_mut() {
+        if let TypeInfo::Data(d) = info {
+            for c in &mut d.ctors {
+                c.fields = c.fields.iter().map(|t| rename_cons(t, &map)).collect();
+                c.result = c.result.iter().map(|t| rename_cons(t, &map)).collect();
+                c.scheme.ty = rename_cons(&c.scheme.ty, &map);
+            }
+        }
+    }
+    let Some(canonical) = env.types.get(new).cloned() else {
+        return;
+    };
+    for info in env.types.values_mut() {
+        if matches!(info, TypeInfo::Data(d) if d.name == old) {
+            *info = canonical.clone();
+        }
+    }
+    for (t, _) in env.ctors.values_mut() {
+        if t == old {
+            *t = new.to_string();
+        }
     }
 }
 

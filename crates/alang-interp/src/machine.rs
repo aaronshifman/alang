@@ -336,6 +336,16 @@ pub(crate) enum PrimResult {
     Exit(i64),
 }
 
+/// What a run refuses, checked before every primitive (`Machine::check_guard`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Guard {
+    /// `debug_eval`'s sub-run (A15): effects fault, and so do st writes to objects in slots
+    /// below this watermark (those that existed before the sub-run).
+    Pure(usize),
+    /// A splice expanding (C5 plan, A6): io faults with `splice.io`; async is allowed.
+    Splice,
+}
+
 pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) prog: &'p Program,
     pub(crate) heap: Heap,
@@ -369,9 +379,8 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) liveness: HashMap<FunId, Rc<Vec<BTreeSet<Var>>>>,
     /// The serial the next frame gets.
     pub(crate) next_serial: u64,
-    /// `debug_eval`'s sub-run (A15): effects fault, and so do st writes to objects in slots
-    /// below this watermark (those that existed before the sub-run). `None` in ordinary runs.
-    pub(crate) pure: Option<usize>,
+    /// The primitives this run refuses (`check_guard`). `None` in ordinary runs.
+    pub(crate) guard: Option<Guard>,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -432,7 +441,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             max_tasks: config.max_tasks,
             liveness: HashMap::new(),
             next_serial: 0,
-            pure: None,
+            guard: config.splice.then_some(Guard::Splice),
         }
     }
 
@@ -754,8 +763,8 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn op(&mut self, dst: Var, op: &'p Op) -> Result<Step, Fault> {
-        if let (Some(old), Op::Prim { prim, args }) = (self.pure, op) {
-            self.check_pure(*prim, args, old)?;
+        if let (Some(guard), Op::Prim { prim, args }) = (self.guard, op) {
+            self.check_guard(*prim, args, guard)?;
         }
         let v = match op {
             Op::Const(c) => self.constant(c),
@@ -903,11 +912,21 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(Step::Go)
     }
 
-    /// Refuses `prim` in a pure sub-run (A15): io and async primitives always, st writes to an
-    /// object in a slot below `old`.
+    /// Refuses `prim` under `guard`. In a pure sub-run (A15): io and async primitives always,
+    /// st writes to an object in a slot below the watermark. In a splice: io primitives.
     #[cold]
-    fn check_pure(&self, prim: Prim, args: &[Var], old: usize) -> Result<(), Fault> {
+    fn check_guard(&self, prim: Prim, args: &[Var], guard: Guard) -> Result<(), Fault> {
         use Prim::*;
+        let old = match guard {
+            Guard::Pure(old) => old,
+            Guard::Splice if prim.is_io() => {
+                return Err(Fault::new(
+                    "splice.io",
+                    format!("a splice may not perform io: it called `{}`", prim.name()),
+                ));
+            }
+            Guard::Splice => return Ok(()),
+        };
         let refused = match prim {
             ArraySet | ArrayPush | RefSet => Heap::slot(self.get(args[0]))
                 .is_some_and(|i| i < old)
@@ -1617,7 +1636,7 @@ impl<'p> Machine<'p, '_, '_> {
 /// check is the backstop for effects the static one cannot see: calls through function values
 /// whose rows are open (a closure in the paused heap reached through a parameter). The other
 /// labels: `exn` and `div` are allowed; `st` is allowed except writes to old objects
-/// (`check_pure`).
+/// (`check_guard`).
 fn always_impure(prim: Prim) -> Option<&'static str> {
     if prim.is_io() {
         Some("performs io")

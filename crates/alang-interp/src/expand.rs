@@ -33,6 +33,9 @@ impl Phase {
     }
 }
 
+/// The hint of every `splice.io` refusal: what to do instead (C5 plan, B3).
+const SPLICE_IO_HINT: &str = "a splice runs while the program is prepared and can't do io; to see what a splice generates, `view` its definition (`expanded`), eval its argument expression (Code prints as (quote …)), or step through it with debug_start";
+
 type Key = (Hash, u32);
 
 /// A cache of expanded splice definitions, keyed by member. An expansion depends only on the
@@ -54,7 +57,8 @@ impl Expansions {
 /// forbids quotes that survive to runtime and uses `build.*` codes.
 ///
 /// Every splice run, and printing the code it generates, draws from the one `budget`, so the
-/// caller can run the program itself on what remains. What the splices print goes to `io`.
+/// caller can run the program itself on what remains. Splices run under `config.for_splice()`:
+/// seed 0, the virtual clock, and no io (`splice.io`), so nothing they do reaches `io`.
 /// Expansions already in `cache` are reused (their splices are not run again), and new ones are
 /// added to it.
 #[allow(clippy::too_many_arguments)]
@@ -93,7 +97,7 @@ pub fn prepare_with_data(
         cb,
         cx,
         phase,
-        config,
+        splice_config: config.for_splice(),
         budget,
         io,
         done: &mut cache.done,
@@ -132,7 +136,7 @@ pub fn prepare_extension(
         cb,
         cx,
         phase,
-        config,
+        splice_config: config.for_splice(),
         budget,
         io,
         done: &mut cache.done,
@@ -154,10 +158,11 @@ struct Expander<'a> {
     cb: &'a Codebase,
     cx: &'a EvalContext,
     phase: Phase,
-    config: &'a Config,
+    /// What splices run under: the caller's config `for_splice()`.
+    splice_config: Config,
     /// Shared by every splice run.
     budget: &'a mut Budget,
-    /// Where the splices' output goes.
+    /// Where the splices' output would go: splices can't print, so it receives nothing.
     io: &'a mut CapturedIo,
     /// Expanded splice definitions (the caller's cache).
     done: &'a mut HashMap<Key, HDef>,
@@ -251,6 +256,20 @@ impl Expander<'_> {
                 Diagnostic::new(self.phase.code("splice_cycle"), msg).at_path(&AstPath::root(name)),
             ]);
         }
+        // V3 records a splice definition's effects as its splice expression's, plus `exn div`.
+        if m.def.effects.iter().any(|l| l == "io") {
+            return Err(vec![
+                Diagnostic::new(
+                    "splice.io",
+                    format!(
+                        "expanding `{name}` would perform io: its splice's effects are [{}]",
+                        m.def.effects.join(" ")
+                    ),
+                )
+                .at_path(&AstPath::root(name))
+                .hint(SPLICE_IO_HINT),
+            ]);
+        }
         let HCore::Splice(e) = &m.def.body else {
             unreachable!("only splice definitions are expanded")
         };
@@ -308,21 +327,24 @@ impl Expander<'_> {
         prog.validate()
             .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
         let io = &mut *self.io;
-        let (r, mut heap) = run(&prog, io, self.config, self.budget);
+        let (r, mut heap) = run(&prog, io, &self.splice_config, self.budget);
         let w = match r {
             Ok(Outcome::Value(w)) => w,
             Ok(Outcome::Exited(n)) => {
-                return Err(blame(Diagnostic::new(
-                    self.phase.code("splice_exited"),
-                    format!("running the splice of `{name}` called `exit` with {n}"),
-                )));
+                return Err(vec![Diagnostic::new(
+                    "internal",
+                    format!("the splice of `{name}` exited with {n} although exit is io"),
+                )]);
             }
             Err(f) => {
-                return Err(blame(fault_diagnostic(
-                    &f,
-                    &io.stdout,
-                    locate(self.cb, None, &f),
-                )));
+                let d = fault_diagnostic(&f, &io.stdout, locate(self.cb, None, &f));
+                // The backstop (`Guard::Splice`): io the static check could not see.
+                let d = match (f.code, d.hint.clone()) {
+                    ("splice.io", Some(h)) => d.hint(format!("{SPLICE_IO_HINT}\n\n{h}")),
+                    ("splice.io", None) => d.hint(SPLICE_IO_HINT),
+                    _ => d,
+                };
+                return Err(blame(d));
             }
         };
         let term = match heap.get(w) {
@@ -336,7 +358,7 @@ impl Expander<'_> {
         };
         heap.dec(w)
             .map_err(|f| blame(fault_diagnostic(&f, &io.stdout, locate(self.cb, None, &f))))?;
-        if self.config.check_leaks && heap.live() != 0 {
+        if self.splice_config.check_leaks && heap.live() != 0 {
             return Err(vec![
                 Diagnostic::new(
                     "internal",

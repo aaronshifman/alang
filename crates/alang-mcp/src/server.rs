@@ -162,7 +162,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Type-check and run an expression against the current definitions, in the interpreter, with budgets: 10000000 steps and 5 s by default, a heap of about 50000000 words, and 1 MiB of captured output (the rest is dropped, with a marker). Result: {\"value\": printed value, \"type\", \"stdout\"}, or {\"exit_code\", \"type\", \"stdout\"} if it called `exit`. `stdout` holds what splices printed, then what the program printed; splice output appears only when a splice actually runs, since expansions are cached until the next change to the codebase. A runtime fault is an `eval.*` error.", one_at_a_time!()),
+        description = concat!("Type-check and run an expression against the current definitions, in the interpreter, with budgets: 10000000 steps and 5 s by default, a heap of about 50000000 words, and 1 MiB of captured output (the rest is dropped, with a marker). Result: {\"value\": printed value, \"type\", \"stdout\"}, or {\"exit_code\", \"type\", \"stdout\"} if it called `exit`. A splice that would perform io is refused with `splice.io`. A runtime fault is an `eval.*` error.", one_at_a_time!()),
         input_schema = schema::<tools::EvalParams>()
     )]
     async fn eval(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

@@ -32,9 +32,9 @@ pub fn eval(cb: &Codebase, src: &str, config: &Config) -> Result<Evaluated, Vec<
 }
 
 /// `eval` with a caller-provided expansion cache. `io: None` captures the program's output into
-/// `Evaluated.stdout` (after any splice output), up to `config.max_stdout` bytes. `Some(io)`
-/// sends the output to `io` instead: first what splices printed while expanding, then the
-/// program's own; `Evaluated.stdout` is then empty.
+/// `Evaluated.stdout`, up to `config.max_stdout` bytes. `Some(io)` sends it to `io` instead;
+/// `Evaluated.stdout` is then empty. Splices can't print (`splice.io`), so all output is the
+/// program's.
 pub fn eval_with(
     cb: &Codebase,
     src: &str,
@@ -49,9 +49,7 @@ pub fn eval_with(
     let type_text = type_text(&checked.scheme.to_surface());
     let def = cx.convert(&checked).map_err(|d| vec![d])?;
     // One budget for everything: expanding splices, running the program and showing its value.
-    // Splice output comes first in `stdout`.
     let mut budget = Budget::new(config);
-    let mut captured = CapturedIo::with_limit(config.max_stdout);
     let prog = prepare(
         cb,
         &cx,
@@ -59,19 +57,12 @@ pub fn eval_with(
         Phase::Eval,
         config,
         &mut budget,
-        &mut captured,
+        &mut CapturedIo::with_limit(0),
         cache,
     )?;
+    let mut captured = CapturedIo::with_limit(config.max_stdout);
     let (r, mut heap) = match io {
-        Some(io) => {
-            // Splice output comes before the program's.
-            let spliced = std::mem::replace(&mut captured, CapturedIo::with_limit(0));
-            let text = spliced.into_text();
-            if !text.is_empty() {
-                io.print(&text);
-            }
-            run(&prog, io, config, &mut budget)
-        }
+        Some(io) => run(&prog, io, config, &mut budget),
         None => run(&prog, &mut captured, config, &mut budget),
     };
     let mut io = captured;

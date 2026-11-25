@@ -118,34 +118,134 @@ fn splices_share_one_budget() {
     assert_eq!(ds[0].code, "eval.budget_exceeded", "{ds:#?}");
 }
 
+fn run_with(
+    c: &Codebase,
+    e: &str,
+    config: &Config,
+) -> Result<String, Vec<alang_syntax::Diagnostic>> {
+    eval(c, e, config).map(|r| match r.outcome {
+        EvalOutcome::Value(v) => v,
+        o => panic!("{o:?}"),
+    })
+}
+
+const PRINTS: &str = "(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))";
+
 #[test]
-fn splice_output_comes_before_the_program_output() {
-    let c = cb("(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))");
-    let r = eval(&c, "k", &Config::default()).unwrap();
-    assert_eq!(r.stdout, "gen\n");
-    assert_eq!(r.outcome, EvalOutcome::Value("1".into()));
-    let r = eval(&c, "(let ((u (println \"main\"))) k)", &Config::default()).unwrap();
-    assert_eq!(r.stdout, "gen\nmain\n");
+fn a_splice_whose_row_has_io_is_refused_before_it_runs() {
+    let c = cb(PRINTS);
+    let ds = eval(&c, "k", &Config::default()).unwrap_err();
+    assert_eq!(ds[0].code, "splice.io", "{ds:#?}");
+    assert_eq!(ds[0].path.as_deref(), Some("k"));
+    assert!(ds[0].message.contains("io"), "{}", ds[0].message);
+    // The hint names the ways to see what a splice generates.
+    let hint = ds[0].hint.as_deref().unwrap_or("");
+    assert!(hint.contains("debug_start"), "{hint}");
+    // Nothing ran, so nothing was printed.
+    assert!(!hint.contains("output before"), "{hint}");
+    assert!(!hint.contains("gen\n"), "{hint}");
 }
 
 #[test]
-fn a_shared_expansion_cache_runs_each_splice_once() {
-    let c = cb("(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))");
+fn exit_in_a_splice_is_io_too() {
+    let c = cb("(def k : Int (splice (let ((u (exit 3))) (quote 1))))");
+    assert_eq!(
+        eval(&c, "k", &Config::default()).unwrap_err()[0].code,
+        "splice.io"
+    );
+}
+
+#[test]
+fn a_splice_may_generate_code_that_prints() {
+    // Only running the splice is io-free; the code it generates runs as the program.
+    let c = cb("(def say : (-> String Unit) (splice (quote (fn (s) (println s)))))");
+    let r = eval(&c, "(say \"hi\")", &Config::default()).unwrap();
+    assert_eq!(r.stdout, "hi\n");
+}
+
+#[test]
+fn the_dynamic_guard_refuses_io_in_a_splice_run() {
+    // The backstop, run directly: a splice-mode run that reaches println.
+    let c = cb("(def z 0)");
+    let config = Config {
+        splice: true,
+        ..Config::default()
+    };
+    let ds = eval(&c, "(println \"x\")", &config).unwrap_err();
+    assert_eq!(ds[0].code, "splice.io", "{ds:#?}");
+    assert!(ds[0].message.contains("`println`"), "{}", ds[0].message);
+    // async is allowed in splice mode.
+    assert_eq!(
+        run_with(&c, "(let ((u (sleep 60000))) 1)", &config).unwrap(),
+        "1"
+    );
+}
+
+#[test]
+fn splices_may_use_async_and_ignore_the_evals_seed_and_clock() {
+    let c = cb("(def pick (fn (u) (scope (fn (s) (let ((c (chan 2))
+                                               (a (spawn s (fn () (send c 1))))
+                                               (b (spawn s (fn () (send c 2)))))
+                                           (recv c))))))
+         (def k : Int (splice (match (pick unit)
+                                ((Some n) (if (eq n 1) (quote 1) (quote 2)))
+                                ((None) (quote 0)))))");
+    // pick itself depends on the seed …
+    let picks: std::collections::BTreeSet<String> = (0..32)
+        .map(|s| {
+            run_with(
+                &c,
+                "(pick unit)",
+                &Config {
+                    seed: s,
+                    ..Config::default()
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(picks.len(), 2, "{picks:?}");
+    // … but the splice always runs with seed 0 on the virtual clock.
+    let first = run_with(&c, "k", &Config::default()).unwrap();
+    for s in 0..32 {
+        let cfg = Config {
+            seed: s,
+            real_clock: s % 2 == 1,
+            ..Config::default()
+        };
+        assert_eq!(run_with(&c, "k", &cfg).unwrap(), first, "seed {s}");
+    }
+}
+
+#[test]
+fn a_shared_expansion_cache_skips_the_splices_work() {
+    // The splice costs over 100 000 steps; the cached expansion costs none.
+    let c = cb("(def count (fn (n) (if (< n 1) 0 (count (- n 1)))))
+         (def k : Int (splice (let ((u (count 100000))) (quote 1))))");
+    let tight = Config {
+        max_steps: 50_000,
+        timeout: std::time::Duration::from_secs(60),
+        ..Config::default()
+    };
     let mut cache = Expansions::default();
-    let r = eval_with(&c, "k", &Config::default(), &mut cache, None).unwrap();
-    assert_eq!(r.stdout, "gen\n");
-    let r = eval_with(&c, "(+ k 1)", &Config::default(), &mut cache, None).unwrap();
-    assert!(!r.stdout.contains("gen"), "{r:?}");
+    assert_eq!(
+        eval_with(&c, "k", &tight, &mut cache, None).unwrap_err()[0].code,
+        "eval.budget_exceeded"
+    );
+    eval_with(&c, "k", &Config::default(), &mut cache, None).unwrap();
+    let r = eval_with(&c, "(+ k 1)", &tight, &mut cache, None).unwrap();
     assert_eq!(r.outcome, EvalOutcome::Value("2".into()));
     // A cleared cache runs the splice again.
     cache.clear();
-    let r = eval_with(&c, "k", &Config::default(), &mut cache, None).unwrap();
-    assert_eq!(r.stdout, "gen\n");
+    assert_eq!(
+        eval_with(&c, "k", &tight, &mut cache, None).unwrap_err()[0].code,
+        "eval.budget_exceeded"
+    );
 }
 
 #[test]
-fn eval_with_an_io_sends_splice_output_then_the_program_output_there() {
-    let c = cb("(def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))");
+fn eval_with_an_io_sends_the_program_output_there() {
+    let c = cb("(def k : Int (splice (quote 1)))");
     let mut io = CapturedIo::default();
     let r = eval_with(
         &c,
@@ -156,7 +256,7 @@ fn eval_with_an_io_sends_splice_output_then_the_program_output_there() {
     )
     .unwrap();
     assert_eq!(r.stdout, "");
-    assert_eq!(io.stdout, "gen\nmain\n");
+    assert_eq!(io.stdout, "main\n");
     assert_eq!(r.outcome, EvalOutcome::Value("1".into()));
 }
 

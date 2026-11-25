@@ -1,18 +1,25 @@
 #![allow(clippy::result_large_err)]
 
+use std::time::Duration;
+
 use alang_interp::*;
 use alang_store::{Codebase, EvalContext, HDef};
 use alang_syntax::parse_expr;
 use alang_types::check_expr;
 
 /// `both` is a splice reached by the base program and by the extension; `only` is reached only
-/// by the extension. Each prints its name when its splice runs.
+/// by the extension. Splices can't print, so whether one runs shows in the steps it costs: each
+/// spins for about 100 000 steps (the counts differ so that they are two members).
 const DEFS: &str = "(data T (A) (B Int))\n\
-    (def both : Int (splice (let ((u (println \"both\"))) (quote 10))))\n\
-    (def only : Int (splice (let ((u (println \"only\"))) (quote 100))))\n\
+    (def spin (fn (n) (if (eq n 0) 0 (spin (- n 1)))))\n\
+    (def both : Int (splice (let ((u (spin 10000))) (quote 10))))\n\
+    (def only : Int (splice (let ((u (spin 10001))) (quote 100))))\n\
     (def f (fn (x) (B (+ x both))))\n\
     (def k (+ both 1))\n\
     (def g (fn (x) (match (f x) ((A) 0) ((B n) (+ n only)))))";
+
+/// Room for one of `DEFS`'s splices to run, but not two.
+const ONE_SPLICE: u64 = 150_000;
 
 fn convert(cx: &EvalContext, expr: &str) -> HDef {
     let checked = check_expr(cx.env(), &parse_expr(expr).unwrap()).unwrap();
@@ -28,6 +35,14 @@ fn an_extension_runs_and_agrees_with_a_fresh_lowering() {
         check_leaks: true,
         ..Config::default()
     };
+    // A budget with room for one splice run: preparing under it shows that at most one ran.
+    let one = Config {
+        max_steps: ONE_SPLICE,
+        timeout: Duration::from_secs(60),
+        ..config.clone()
+    };
+    let ds = eval(&cb, "(+ both only)", &one).unwrap_err();
+    assert_eq!(ds[0].code, "eval.budget_exceeded", "{ds:#?}");
     let mut cache = Expansions::default();
 
     let mut io = CapturedIo::default();
@@ -36,30 +51,25 @@ fn an_extension_runs_and_agrees_with_a_fresh_lowering() {
         &cx,
         &convert(&cx, "(f 2)"),
         Phase::Eval,
-        &config,
-        &mut Budget::new(&config),
+        &one,
+        &mut Budget::new(&one),
         &mut io,
         &mut cache,
     )
     .unwrap_or_else(|d| panic!("{d:#?}"));
-    assert_eq!(io.stdout.matches("both").count(), 1, "{:?}", io.stdout);
-    assert_eq!(io.stdout.matches("only").count(), 0, "{:?}", io.stdout);
 
-    let mut io = CapturedIo::default();
+    // The shared splice is not run again; the new one runs once.
     let ext = prepare_extension(
         &cb,
         &cx,
         &base,
         &convert(&cx, "(+ (g 3) k)"),
-        &config,
-        &mut Budget::new(&config),
+        &one,
+        &mut Budget::new(&one),
         &mut io,
         &mut cache,
     )
     .unwrap_or_else(|d| panic!("{d:#?}"));
-    // The shared splice is not run again; the new one runs once.
-    assert_eq!(io.stdout.matches("both").count(), 0, "{:?}", io.stdout);
-    assert_eq!(io.stdout.matches("only").count(), 1, "{:?}", io.stdout);
     assert_eq!(&ext.funs[..base.funs.len()], &base.funs[..]);
     assert_eq!(&ext.globals[..base.globals.len()], &base.globals[..]);
     assert_eq!(&ext.ctors[..base.ctors.len()], &base.ctors[..]);

@@ -36,6 +36,8 @@ pub struct Config {
     /// Asked from outside to stop (an MCP cancellation): the run ends with `eval.cancelled`
     /// (C5 plan, A3, A4).
     pub halt: Option<Halt>,
+    /// The run is a splice expanding (spec §7.3): io primitives fault with `splice.io`.
+    pub splice: bool,
 }
 
 impl Default for Config {
@@ -53,6 +55,21 @@ impl Default for Config {
             real_clock: false,
             max_tasks: 10_000,
             halt: None,
+            splice: false,
+        }
+    }
+}
+
+impl Config {
+    /// The configuration a splice runs under: this one's budgets and halt, with the virtual
+    /// clock, seed 0 and io refused. An expansion then depends only on the member, whatever
+    /// options the eval came with (C5 plan, A6, A9).
+    pub fn for_splice(&self) -> Config {
+        Config {
+            splice: true,
+            seed: 0,
+            real_clock: false,
+            ..self.clone()
         }
     }
 }
@@ -115,6 +132,7 @@ impl Fault {
         matches!(
             self.code,
             "internal"
+                | "splice.io"
                 | "eval.budget_exceeded"
                 | "eval.timeout"
                 | "eval.cancelled"

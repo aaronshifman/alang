@@ -290,9 +290,7 @@ fn limits(p: &DebugStartParams, mut config: Config) -> Config {
 }
 
 pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
-    let (prog, maps, config, args, hold, entry, (spliced_out, spliced_err)) = match (
-        &p.expr, &p.replay,
-    ) {
+    let (prog, maps, config, args, hold, entry) = match (&p.expr, &p.replay) {
         (Some(expr), None) => {
             bounded("expr", expr)?;
             let config = limits(&p, Config::default());
@@ -301,8 +299,7 @@ pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
             let e = cx.resolve_expr(&d, &e)?;
             let checked = check_expr(cx.env(), &e)?;
             let def = cx.convert(&checked).map_err(one)?;
-            // Splices expand as eval's do; what they print comes first in the output.
-            let mut captured = CapturedIo::with_limit(config.max_stdout);
+            // Splices expand as eval's do.
             let prog = prepare(
                 &st.cb,
                 &cx,
@@ -310,12 +307,10 @@ pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
                 Phase::Eval,
                 &config,
                 &mut Budget::new(&config),
-                &mut captured,
+                &mut CapturedIo::with_limit(0),
                 &mut st.cache,
             )?;
             let maps = Maps::build(&st.cb, &prog, Some((expr, &def)));
-            let err = captured.take_stderr();
-            let out = captured.into_text();
             (
                 Arc::new(prog),
                 maps,
@@ -323,7 +318,6 @@ pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
                 None,
                 false,
                 Some((expr.clone(), def)),
-                (out, err),
             )
         }
         (None, Some(r)) => {
@@ -338,7 +332,6 @@ pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
                 Some(replay.args_builder()),
                 !replay.args.is_empty(),
                 None,
-                (String::new(), String::new()),
             )
         }
         _ => {
@@ -350,7 +343,7 @@ pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
         }
     };
     st.debug.make_room();
-    let (session, mut report) = Session::start(Start {
+    let (session, report) = Session::start(Start {
         prog,
         maps: Arc::new(maps),
         config: config.clone(),
@@ -358,8 +351,6 @@ pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
         hold,
         idle: IDLE,
     });
-    report.stdout.insert_str(0, &spliced_out);
-    report.stderr.insert_str(0, &spliced_err);
     let done = session.is_ended();
     let id = st.debug.add(Open {
         session,

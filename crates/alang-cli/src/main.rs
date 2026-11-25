@@ -32,10 +32,10 @@
 //! ```
 //!
 //! Diagnostics go to stderr as one JSON object per line. Exit status: 0 on success, 1 on
-//! diagnostics, 2 on a usage error, 101 on an `eval.*` fault, and `n` (or 255 when `n` is
-//! outside 0–255) when the evaluated program calls `exit n`. `debug` exits with 0, or 1 if the run
-//! faulted or its diagnostics stopped it; the program's `exit n` is shown (`exit n`), not passed
-//! on.
+//! diagnostics, 2 on a usage error, 101 on an `eval.*` or `splice.io` fault, and `n` (or 255 when
+//! `n` is outside 0–255) when the evaluated program calls `exit n`. `debug` exits with 0, or 1 if
+//! the run faulted or its diagnostics stopped it; the program's `exit n` is shown (`exit n`), not
+//! passed on.
 
 #![allow(clippy::result_large_err)]
 
@@ -122,7 +122,7 @@ JSON report (`--dry-run` only reports). `remove` refuses while code uses the lib
 const ERROR: u8 = 1;
 /// The exit status for a usage error.
 const USAGE_ERROR: u8 = 2;
-/// The exit status for a runtime fault (`eval.*`).
+/// The exit status for a runtime fault (`eval.*` or `splice.io`).
 const FAULT: u8 = 101;
 
 #[derive(Debug, Default)]
@@ -249,7 +249,10 @@ fn print_diagnostics(ds: &[Diagnostic]) {
 /// Prints `ds` and returns the status for them: 101 if any is a fault, else 1.
 fn fail(ds: &[Diagnostic]) -> ExitCode {
     print_diagnostics(ds);
-    if ds.iter().any(|d| d.code.starts_with("eval.")) {
+    if ds
+        .iter()
+        .any(|d| d.code.starts_with("eval.") || d.code == "splice.io")
+    {
         ExitCode::from(FAULT)
     } else {
         ExitCode::from(ERROR)
@@ -353,7 +356,6 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
             &mut st.cache,
             Some(&mut io),
         )?;
-        // Splice output and the program's own have both gone to stdout, in that order.
         let mut out = json!({ "type": e.type_text });
         match e.outcome {
             EvalOutcome::Value(v) => out["value"] = json!(v),

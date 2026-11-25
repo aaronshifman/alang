@@ -11,7 +11,7 @@ use super::{DebugError, FrameSite};
 use crate::budget::{Budget, Fault, Site};
 use crate::heap::Heap;
 use crate::locate::trace_lines;
-use crate::machine::{CapturedIo, Frame, GState, Machine, NoHook, Outcome};
+use crate::machine::{CapturedIo, Frame, GState, Guard, Machine, NoHook, Outcome};
 use crate::structural::show_bounded;
 use crate::tasks::TaskId;
 use crate::value::Word;
@@ -193,7 +193,7 @@ impl DebugHook {
         // Fresh objects never take an old slot, so a slot below the watermark is an object
         // the paused program made.
         let old_reuse = sub.heap.set_no_reuse(true);
-        sub.pure = Some(sub.heap.watermark());
+        sub.guard = Some(Guard::Pure(sub.heap.watermark()));
         sub.next_id = m.next_id;
         let mut shared = Ok(());
         for (k, g) in m.globals.iter().enumerate() {

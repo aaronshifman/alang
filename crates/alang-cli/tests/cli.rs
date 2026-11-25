@@ -227,8 +227,8 @@ fn eval_and_build_need_an_existing_codebase() {
 }
 
 #[test]
-fn splice_output_comes_before_the_program_output() {
-    let dir = temp_dir("splice-order");
+fn a_printing_splice_is_refused_with_splice_io() {
+    let dir = temp_dir("splice-io");
     let db = dir.join("code.db").to_string_lossy().into_owned();
     let src = dir.join("k.alang");
     std::fs::write(
@@ -238,14 +238,10 @@ fn splice_output_comes_before_the_program_output() {
     .unwrap();
     let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    let o = alang(&[
-        "eval",
-        "--codebase",
-        &db,
-        "(let ((u (println \"main\"))) k)",
-    ]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    assert_eq!(stdout(&o), "gen\nmain\n1 : Int\n");
+    let o = alang(&["eval", "--codebase", &db, "k"]);
+    assert_eq!(o.status.code(), Some(101), "stderr: {}", stderr(&o));
+    assert!(stderr(&o).contains("splice.io"), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

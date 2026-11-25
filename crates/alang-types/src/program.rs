@@ -109,6 +109,14 @@ fn check_expr_watch(
         return Err(errs);
     }
     let rpath = AstPath::root(root);
+    let errs: Vec<Diagnostic> = ck
+        .check_handle_rows(true)
+        .into_iter()
+        .map(|(_, d)| d)
+        .collect();
+    if !errs.is_empty() {
+        return Err(errs);
+    }
     ck.tvs
         .merge_nested(env, &ty)
         .map_err(|e| vec![duplicate_labels(&ck.tvs, &ty, e, &rpath)])?;
@@ -692,11 +700,19 @@ fn close_group(
             ck.effects_done.insert(d.name.clone(), labels);
         }
     }
+    // One label per name in every `handle` body row of the group's (unfailed) definitions,
+    // whatever the order the labels arrived in (H2).
+    ck.handle_rows.retain(|h| !failed.contains(&h.def));
+    let conflicts = ck.check_handle_rows(true);
+    ck.handle_rows.clear();
+    let conflicted: HashSet<String> = conflicts.iter().map(|(d, _)| d.clone()).collect();
+    errs.extend(conflicts.into_iter().map(|(_, d)| d));
     // One label per name in every row of each member's type, before it is closed or
     // generalized (H2): `zonk` keeps only the first of two same-named labels.
     for p in pending
         .iter()
         .filter(|p| members.iter().any(|(_, d)| d.name == p.name))
+        .filter(|p| !conflicted.contains(&p.name))
     {
         if let Err(e) = ck.tvs.merge_nested(env, &p.ty) {
             errs.push(duplicate_labels(

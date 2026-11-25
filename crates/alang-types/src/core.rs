@@ -2,7 +2,8 @@
 //!
 //! Types in Core are informational (the structural built-ins work on runtime tags, spec §5.3).
 //! After checking, they refer to the definition's type parameters as `Gen(i)`, indexing
-//! `CheckedDef::tyvars`.
+//! `CheckedDef::tyvars`. Rows in Core types are informational too: the finalizer erases them
+//! (and user labels) to the closed empty row (H16), so nothing downstream relies on them.
 
 use alang_syntax::Lit;
 

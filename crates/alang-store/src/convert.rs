@@ -11,6 +11,9 @@ use crate::hir::*;
 
 type R<T> = Result<T, HashError>;
 
+// V7: replaced in Task 7
+const EFFECTS_NOT_STORED: &str = "effects are not stored yet (V7 Task 7)";
+
 /// `name` without the namespace `ns` it is in (unchanged when `ns` is the root or doesn't
 /// prefix it: an old dotted constructor under a root type).
 fn relative(ns: &str, name: &str) -> String {
@@ -163,12 +166,7 @@ impl Ctx<'_> {
                 inst: self.tys(inst)?,
             },
             // V7: replaced in Task 7 (`HCore::Op`); effects can't be stored until then.
-            Core::Op { effect, .. } => {
-                return Err(HashError::Unresolved {
-                    kind: "effect",
-                    name: effect.clone(),
-                });
-            }
+            Core::Op { .. } => return Err(HashError::NotYet(EFFECTS_NOT_STORED)),
             Core::Ctor {
                 type_name,
                 index,
@@ -249,12 +247,7 @@ impl Ctx<'_> {
             Core::Quote(e) => HCore::Quote(bx(self.core(e, stack)?)),
             Core::Splice(e) => HCore::Splice(bx(self.core(e, stack)?)),
             // V7: replaced in Task 7 (`HCore::Handle`); effects can't be stored until then.
-            Core::Handle { effect, .. } => {
-                return Err(HashError::Unresolved {
-                    kind: "effect",
-                    name: effect.clone(),
-                });
-            }
+            Core::Handle { .. } => return Err(HashError::NotYet(EFFECTS_NOT_STORED)),
         })
     }
 

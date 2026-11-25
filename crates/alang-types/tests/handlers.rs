@@ -540,14 +540,21 @@ fn one_label_per_name_holds_in_every_nested_row() {
     let src = format!(
         "{STATE}(def f (fn (g) (let ((x (handle (g unit) (get (k) (k true)) (put (v k) (k unit))))) (put 1))))"
     );
-    assert_eq!(errors(&src), pairs(&[("type.effect_mismatch", "f")]));
+    // Reported at the handle whose body row has the two labels.
+    assert_eq!(
+        errors(&src),
+        pairs(&[("type.effect_mismatch", "f/body/fn-body/bind[0]")])
+    );
     // The same at a local generalized `let`, and in an evaluated expression.
     let src = format!(
         "{STATE}(def h (fn () (let ((f (fn (g) (let ((x (handle (g unit) (get (k) (k true)) (put (v k) (k unit))))) (put 1))))) 0)))"
     );
     assert_eq!(
         errors(&src),
-        pairs(&[("type.effect_mismatch", "h/body/fn-body/bind[0]")])
+        pairs(&[(
+            "type.effect_mismatch",
+            "h/body/fn-body/bind[0]/fn-body/bind[0]"
+        )])
     );
     let env = stored(STATE);
     let e = parse_expr(
@@ -574,4 +581,80 @@ fn an_evaluated_expression_may_not_perform() {
     let d = check_expr(&env, &parse_expr("(ask)").unwrap()).unwrap_err();
     assert_eq!(d[0].code, "type.unhandled_effect");
     assert!(check_expr(&env, &parse_expr("(fn () (ask))").unwrap()).is_ok());
+}
+
+#[test]
+fn label_arguments_that_differ_are_an_effect_mismatch_not_a_crash() {
+    let code = |src: &str| {
+        let ds = diags(&format!("{STATE}{src}"));
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert!(
+            matches!(
+                ds[0].code.as_str(),
+                "type.effect_mismatch" | "type.mismatch"
+            ),
+            "{ds:?}"
+        );
+        ds[0].clone()
+    };
+    let d = code("(def f (fn () (let ((y (put 1))) (put true))))");
+    assert_eq!(d.code, "type.effect_mismatch", "{d:?}");
+    assert!(
+        d.message.contains("Int") && d.message.contains("Bool"),
+        "{d:?}"
+    );
+    code("(def f : (-> Unit (! [(State Int)] Unit)) (fn () (put true)))");
+    code(
+        "(def g : (-> Unit (! [(State Bool)] Unit)) (fn () (put true)))\n\
+         (def f : (-> Unit (! [(State Int)] Unit)) (fn () (g)))",
+    );
+    code(
+        "(def f : (forall (e) (-> (-> Unit (! [(State Bool) | e] Unit)) (! [(State Int) | e] Unit)))\n\
+         (fn (g) (let ((u (put 1))) (g unit))))",
+    );
+}
+
+#[test]
+fn one_label_per_name_does_not_depend_on_source_order() {
+    // An inner State Bool handler, and a State Int around it: before or after the handle.
+    let handler = "(handle (get) (get (k) (k true)) (put (v k) (k unit)))";
+    let before = diags(&format!(
+        "{STATE}(def f (fn () (let ((u (put 7))) {handler})))"
+    ));
+    let after = diags(&format!(
+        "{STATE}(def f (fn () (let ((x {handler})) (put 7))))"
+    ));
+    // Forwarding from a clause to the outer State Int is refused too (U3).
+    let forward = diags(&format!(
+        "{STATE}(def f (fn () (handle (get) (get (k) (let ((u (put 7))) (k true))) (put (v k) (k unit)))))"
+    ));
+    // The same diagnostic, each at its handle.
+    let key = |ds: &[alang_syntax::Diagnostic]| {
+        ds.iter()
+            .map(|d| (d.code.clone(), d.message.clone(), d.hint.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(key(&before), key(&after), "{before:?}\n{after:?}");
+    assert_eq!(key(&before), key(&forward), "{before:?}\n{forward:?}");
+    assert_eq!(before[0].code, "type.effect_mismatch");
+    assert_eq!(before[0].path.as_deref(), Some("f/body/fn-body/let-body"));
+    assert_eq!(after[0].path.as_deref(), Some("f/body/fn-body/bind[0]"));
+    assert_eq!(forward[0].path.as_deref(), Some("f/body/fn-body"));
+}
+
+#[test]
+fn rows_print_as_rows_in_expected_actual_pairs() {
+    // Unify errors can carry rows (label-argument and row mismatches); printing never panics.
+    let mut tvs = Tvs::new();
+    let tail = tvs.fresh_row(0);
+    let row = Ty::open_row_with(
+        Labels::IO,
+        vec![ULabel {
+            name: "State".into(),
+            args: vec![Ty::int()],
+        }],
+        tail,
+    );
+    let (a, b) = tvs.show_pair(&row, &Ty::closed_row(Labels::EMPTY));
+    assert_eq!((a.as_str(), b.as_str()), ("[io (State Int)]", "[]"));
 }

@@ -37,6 +37,9 @@ pub enum HashError {
     Unfinalized,
     /// `forms` and `checked` disagree: `forms` names something `checked` does not contain.
     Inconsistent(String),
+    // V7: replaced in Task 7
+    /// Something the store cannot hold yet: effects and handlers until V7 Task 7.
+    NotYet(&'static str),
 }
 
 /// A hashed batch: its groups in dependency order, and where each name it defines lives.

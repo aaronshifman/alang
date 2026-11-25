@@ -245,28 +245,46 @@ impl Tvs {
 
     /// Texts of two types printed with shared variable names, for expected/actual pairs. Two
     /// different types that would print alike flattened (their partial applications differ) are
-    /// printed curried.
+    /// printed curried. Either may be a row (unifying rows, or labels' arguments, can fail on
+    /// one): a row is printed as a row, `[io | e]`.
     pub fn show_pair(&self, a: &Ty, b: &Ty) -> (String, String) {
         let (a, b) = (self.zonk(a), self.zonk(b));
-        let shown = Self::pair_texts(&a, &b, true);
+        let shown = self.pair_texts(&a, &b, true);
         if shown.0 == shown.1 && a != b {
-            return Self::pair_texts(&a, &b, false);
+            return self.pair_texts(&a, &b, false);
         }
         shown
     }
 
-    fn pair_texts(a: &Ty, b: &Ty, flatten: bool) -> (String, String) {
+    fn pair_texts(&self, a: &Ty, b: &Ty, flatten: bool) -> (String, String) {
         let mut namer = Namer::new();
         name_skolems(a, &mut namer);
         name_skolems(b, &mut namer);
         let mut counts = HashMap::new();
-        count_rows(a, flatten, &mut counts);
-        count_rows(b, flatten, &mut counts);
+        for t in [a, b] {
+            if self.is_row(t) {
+                // As an arrow's row is counted: its tail, and its labels' arguments.
+                count_rows(
+                    &Ty::arrow(Ty::unit(), t.clone(), Ty::unit()),
+                    flatten,
+                    &mut counts,
+                );
+            } else {
+                count_rows(t, flatten, &mut counts);
+            }
+        }
         let mut p = Printer::new(&mut namer, Mode::Display, flatten, counts);
-        (
-            type_text(&surface_of(a, &mut p)),
-            type_text(&surface_of(b, &mut p)),
-        )
+        let mut show = |t: &Ty| {
+            if self.is_row(t) {
+                p.row(t)
+                    .map_or_else(|| "[]".to_string(), |r| r.to_sexpr().to_string())
+            } else {
+                type_text(&surface_of(t, &mut p))
+            }
+        };
+        let sa = show(a);
+        let sb = show(b);
+        (sa, sb)
     }
 
     /// A row's text, every tail shown: `[io exn | e]`, `[]`, `e`.

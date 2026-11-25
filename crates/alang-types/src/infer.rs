@@ -11,7 +11,8 @@ use crate::effects::{Labels, RowLabels};
 use crate::env::Env;
 use crate::env::OPAQUE_TYPES;
 use crate::errors::{
-    ctor_arity, duplicate_binding, duplicate_labels, effect_error, unify_error, unknown_name,
+    ctor_arity, duplicate_binding, duplicate_labels, effect_error, handle_label_conflict,
+    unify_error, unknown_name,
 };
 use crate::print::{Namer, type_text};
 use crate::ty::{Scheme, TvId, Tvs, Ty, subst_gen};
@@ -117,6 +118,9 @@ pub(crate) struct Checker<'e> {
     pub heap_reads: Vec<HeapRead>,
     /// A lambda a caller wants to know about (`check_program_watching`).
     pub watch: Option<Watch>,
+    /// Each `handle`'s body row, with its effect, path and definition, still to be checked for
+    /// one label per name once the context has grown (`check_handle_rows`).
+    pub handle_rows: Vec<HandleRow>,
 }
 
 /// The lambda at path `at`, and once it is checked: the definition it is in, its type and its
@@ -124,6 +128,13 @@ pub(crate) struct Checker<'e> {
 pub(crate) struct Watch {
     pub at: AstPath,
     pub found: Option<(String, Ty, Ty)>,
+}
+
+pub(crate) struct HandleRow {
+    pub row: Ty,
+    pub effect: String,
+    pub path: AstPath,
+    pub def: String,
 }
 
 pub(crate) fn lit_ty(l: &Lit) -> Ty {
@@ -176,6 +187,7 @@ impl<'e> Checker<'e> {
             closed_rows: HashSet::new(),
             heap_reads: Vec::new(),
             watch: None,
+            handle_rows: Vec::new(),
         }
     }
 
@@ -272,6 +284,32 @@ impl<'e> Checker<'e> {
                     "`{}` here reads a {elem} from mutable or shared storage; calling a function read from a Ref, Array, Chan, Mutex or Task may recurse forever (through the storage), so the read has `div`; add div to the row, or add (assume-total NAME)",
                     r.builtin
                 )));
+            }
+        }
+        errs
+    }
+
+    /// One label per name in each recorded `handle` body row (H2): a label the context gained
+    /// after the `handle` was checked (code after it, or a clause) must agree with the handled
+    /// one, as it would have had to if it came first. A failing row is reported once, and
+    /// forgotten; with `all` false, only the first failure is returned.
+    /// Each failure comes with the definition it is in.
+    pub fn check_handle_rows(&mut self, all: bool) -> Vec<(String, Diagnostic)> {
+        let env = self.env;
+        let mut errs = Vec::new();
+        let mut i = 0;
+        while i < self.handle_rows.len() {
+            let user = self.tvs.row_parts(&self.handle_rows[i].row).1;
+            match self.tvs.merge_duplicates(env, user) {
+                Ok(_) => i += 1,
+                Err(e) => {
+                    let h = self.handle_rows.remove(i);
+                    let d = handle_label_conflict(&self.tvs, &h.effect, &h.row, e, &h.path);
+                    errs.push((h.def, d));
+                    if !all {
+                        break;
+                    }
+                }
             }
         }
         errs
@@ -791,6 +829,10 @@ impl<'e> Checker<'e> {
         let r = self.synth(value, None, path);
         self.level -= 1;
         let (vc, vt) = r?;
+        // A handle's own conflict first: it is the more precise location.
+        if let Some((_, d)) = self.check_handle_rows(false).into_iter().next() {
+            return Err(d);
+        }
         let env = self.env;
         self.tvs
             .merge_nested(env, &vt)

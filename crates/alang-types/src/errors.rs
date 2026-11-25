@@ -118,6 +118,22 @@ pub(crate) fn effect_error(
     path: &AstPath,
 ) -> Diagnostic {
     let UnifyError::EffectMismatch(..) = err else {
+        // Two labels of one effect whose arguments differ (one label per name, H2).
+        if let UnifyError::Mismatch(x, y) = &err {
+            let (allowed, found) = shown_rows(tvs, ctx, row);
+            let (xs, ys) = tvs.show_pair(x, y);
+            return Diagnostic::new(
+                "type.effect_mismatch",
+                format!(
+                    "this has effects {found}, but only {allowed} is allowed here: the same \
+                     effect with different arguments ({xs} is not {ys})"
+                ),
+            )
+            .at_path(path)
+            .expected(allowed)
+            .actual(found)
+            .hint(ONE_LABEL_PER_NAME);
+        }
         return unify_error(tvs, ctx, row, err, path);
     };
     let (allowed, found) = shown_rows(tvs, ctx, row);
@@ -295,16 +311,43 @@ pub(crate) fn duplicate_labels(tvs: &Tvs, t: &Ty, err: UnifyError, path: &AstPat
     )
     .at_path(path)
     .actual(ts)
-    .hint(
-        "a row holds one label per effect, so a handler inside this code and the code around it \
-         must agree on the effect's arguments, e.g. both (State Int); give them the same \
-         arguments, or use two different effects",
+    .hint(ONE_LABEL_PER_NAME)
+}
+
+const ONE_LABEL_PER_NAME: &str = "a row holds one label per effect, so a handler inside this \
+                                  code and the code around it must agree on the effect's \
+                                  arguments, e.g. both (State Int); give them the same \
+                                  arguments, or use two different effects";
+
+/// A `handle`'s body row has its effect twice with different arguments: an enclosing handler,
+/// or code around the `handle`, uses the effect with other arguments (H2, U3). Reported the same
+/// whichever came first in the source.
+pub(crate) fn handle_label_conflict(
+    tvs: &Tvs,
+    effect: &str,
+    row: &Ty,
+    err: UnifyError,
+    path: &AstPath,
+) -> Diagnostic {
+    let UnifyError::Mismatch(x, y) = err else {
+        return unify_error(tvs, row, row, err, path);
+    };
+    let (xs, ys) = tvs.show_pair(&x, &y);
+    Diagnostic::new(
+        "type.effect_mismatch",
+        format!(
+            "this handle's `{effect}` and the `{effect}` around it have different arguments \
+             ({xs} is not {ys})"
+        ),
     )
+    .at_path(path)
+    .hint(ONE_LABEL_PER_NAME)
 }
 
 /// Evaluating something performs the user effects `user`, which nothing can handle there (H8).
 pub(crate) fn unhandled_effect(what: &str, user: &[ULabel], path: &AstPath) -> Diagnostic {
     let mut names: Vec<&str> = user.iter().map(|u| u.name.as_str()).collect();
+    names.sort();
     names.dedup();
     Diagnostic::new(
         "type.unhandled_effect",

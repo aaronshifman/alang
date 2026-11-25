@@ -8,10 +8,10 @@
 use alang_syntax::{AstPath, Diagnostic, Handle};
 
 use crate::core::{Core, LocalId};
-use crate::effects::Labels;
+use crate::effects::{Labels, RowLabels};
 use crate::env::EffectInfo;
-use crate::errors::{duplicate_binding, effect_error, unknown_name};
-use crate::infer::Checker;
+use crate::errors::{duplicate_binding, handle_label_conflict, unknown_name};
+use crate::infer::{Checker, HandleRow};
 use crate::ty::{Scheme, Ty, ULabel, subst_gen};
 
 impl Checker<'_> {
@@ -28,26 +28,43 @@ impl Checker<'_> {
             .iter()
             .map(|_| self.tvs.fresh(self.level))
             .collect();
-        let a = self.tvs.fresh(self.level);
         let t = match expected {
             Some(t) => t.clone(),
             None => self.tvs.fresh(self.level),
         };
+        // With no return clause, BODY's type is the handle's, so errors land at the body.
+        let a = match h.ret {
+            Some(_) => self.tvs.fresh(self.level),
+            None => t.clone(),
+        };
         let rho = self.eff.clone();
 
-        // BODY, with the handled label added to the context (merged with an outer handler's of
-        // the same effect, whose arguments must then agree, H2/U3).
+        // BODY, with the handled label added to the context. One label per name (H2, U3): if
+        // the context already has the effect, BODY sees this handle's label in its place, and
+        // the two labels' arguments are unified once the whole handle is checked; if the
+        // context gains it later, `check_handle_rows` unifies them then. Either way a conflict
+        // is the same `handle_label_conflict` at the handle, whatever the source order.
         let label = ULabel {
             name: effect.name.clone(),
             args: args.clone(),
         };
-        let body_eff = self
-            .tvs
-            .extend_row(env, label.clone(), rho.clone())
-            .map_err(|e| {
-                let row = Ty::open_row_with(Labels::EMPTY, vec![label], rho.clone());
-                effect_error(&self.tvs, &rho, &row, e, path)
-            })?;
+        let (builtin, user, tail) = self.tvs.row_parts(&rho);
+        let outer = user.iter().find(|u| u.name == label.name).cloned();
+        let body_eff = match &outer {
+            Some(_) => {
+                let mut user: Vec<ULabel> =
+                    user.into_iter().filter(|u| u.name != label.name).collect();
+                user.insert(0, label.clone());
+                RowLabels::new(builtin, user).into_row(tail)
+            }
+            None => self
+                .tvs
+                .extend_row(env, label.clone(), rho.clone())
+                .map_err(|e| {
+                    let row = Ty::open_row_with(Labels::EMPTY, vec![label.clone()], rho.clone());
+                    handle_label_conflict(&self.tvs, &effect.name, &row, e, path)
+                })?,
+        };
         let saved = std::mem::replace(&mut self.eff, body_eff);
         let r = self.synth(&h.body, Some(&a), &path.handled());
         self.eff = saved;
@@ -59,6 +76,7 @@ impl Checker<'_> {
             let op = &effect.ops[slots[i]];
             let cpath = path.clause(i);
             let names: Vec<&String> = c.params.iter().chain(Some(&c.resume)).collect();
+            // A backstop: the parser already rejects a clause that binds a name twice.
             for (j, n) in names.iter().enumerate() {
                 if *n != "_" && names[..j].contains(n) {
                     return Err(duplicate_binding(n, &cpath.param(j)));
@@ -87,11 +105,20 @@ impl Checker<'_> {
                     self.clause_lambdas(&[&rc.param], vec![a], &rc.body, &t, &rpath.clause_body())?;
                 Some(Box::new(core))
             }
-            None => {
-                self.unify_at(&t, &a, path)?;
-                None
-            }
+            None => None,
         };
+        let full = Ty::open_row_with(Labels::EMPTY, vec![label.clone()], rho.clone());
+        if let Some(o) = outer {
+            self.tvs
+                .merge_duplicates(env, vec![label, o])
+                .map_err(|e| handle_label_conflict(&self.tvs, &effect.name, &full, e, path))?;
+        }
+        self.handle_rows.push(HandleRow {
+            row: full,
+            effect: effect.name.clone(),
+            path: path.clone(),
+            def: self.current_def.clone(),
+        });
         let core = Core::Handle {
             effect: effect.name.clone(),
             inst: args,

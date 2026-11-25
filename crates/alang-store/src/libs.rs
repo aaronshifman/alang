@@ -690,6 +690,12 @@ impl Codebase {
         all_libs(&self.conn)
     }
 
+    /// A test for whether a name lies under any mounted library, as of now (for a spec row,
+    /// pass its target).
+    pub fn mounted(&self) -> Result<impl Fn(&str) -> bool + use<>, Diagnostic> {
+        mounted_filter(&self.conn)
+    }
+
     /// The state hash of the names under `ns` (plan D15).
     pub fn state_hash(&self, ns: &str) -> Result<Hash, Diagnostic> {
         state_of(&self.conn, ns)

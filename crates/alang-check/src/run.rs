@@ -134,13 +134,13 @@ pub struct CheckResult {
     pub evidence: Option<Evidence>,
 }
 
+/// Which properties a check covers. Only `Named` reaches properties inside mounted libraries:
+/// `Stale`, `Touched` and `All` leave them out, since they are the library's own, read-only and
+/// checked where it is built, and an image holds many (std).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// Runs the properties without a cached result. Results known without a run (cached ones,
     /// `Unimplemented`, `TypeMismatch` and `Effectful`) are omitted; `todo` lists the last three.
-    /// Like `Touched` and `All`, it leaves out properties inside mounted libraries: those are
-    /// the library's own, read-only and checked where it is built, and an image holds many
-    /// (std); only `Named` reaches them.
     Stale,
     /// After a mutation of these names: runs what `Stale` runs, and also reports the results
     /// known without a run of each property whose owner (a spec's target, or the law) or own
@@ -343,10 +343,10 @@ fn with_implementations<'a>(
 fn select(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
     let props = cb.props()?;
     let Scope::Named(n) = scope else {
-        let mounts: Vec<String> = cb.libs()?.into_iter().map(|l| l.mount + ".").collect();
+        let mounted = cb.mounted()?;
         return Ok(props
             .into_iter()
-            .filter(|p| !mounts.iter().any(|m| p.name.starts_with(m.as_str())))
+            .filter(|p| !mounted(p.target.as_deref().unwrap_or(&p.name)))
             .collect());
     };
     let chosen: Vec<PropInfo> = props

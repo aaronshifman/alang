@@ -65,7 +65,6 @@ Concurrency (native builds run it on all cores): types Task Scope Chan Mutex; (s
   task spawned into s has ended; spawn : (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))); await; cancel; yield; timeout : (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a)));
   race : (-> (-> Unit (! e a)) (-> Unit (! e b)) (! [exn async | e] (Either a b))); chan n, send, recv ((None) once closed and empty), close; mutex v and
   (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual: sleep doesn't wait, and time only passes when every task waits.
-A program's entry point has type (-> Unit Unit), e.g. (def main (fn () (println "hello"))).
 Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define, eval or typeof source with (namespace geo)
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
@@ -82,13 +81,14 @@ Workflow:
   2. `eval` expressions against them, e.g. (length (Cons 1 (Nil))) or (ev (IsZero (Lit 0))); `typeof` checks without running.
      eval's limits: 10000000 steps and 5 s by default (`max_steps`, `timeout_ms`), a heap of about 50000000 words, and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
   3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; the ones that break go to `todo`, and the ones whose effect rows grow move with them.
-  4. `build` a definition of type (-> Unit Unit) into a native executable.
+  4. `build` a program's entry point, a definition of type (-> Unit Unit) such as (def main (fn () (println "hello"))), into a native executable.
+  5. Debug: `debug_start {expr}` (or {replay: {property}} to re-run its failed check) pauses at the first expression; `debug_step` with mode step/next/finish/continue, `debug_break {name}`, `debug_frames` (each task's frames and locals),
+     `debug_eval {frame, expr}` (pure only: io/async are refused, `debug.eval_effect`; exn, div and st on its own refs are fine), `debug_end`. Faults, in eval too, name their location and a backtrace. Any change to the codebase makes open sessions stale (`debug.stale`).
   Explore with `ls`, `view`, `find` (by type, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (pass `seed` to re-run; `exhaustive: true` re-checks passes on every input by size until time runs out: use it on properties you rely on; `unchecked` = out of time or blocked by `todo`).
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
-Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
+Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time; pipelined requests may run in any order, so wait for each reply before the next. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
-  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing.
-Calls are processed one at a time; pipelined requests may run in any order, so wait for each reply before the next."#;
+  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
 
 /// The note on ordering that ends every tool's description.
 macro_rules! one_at_a_time {

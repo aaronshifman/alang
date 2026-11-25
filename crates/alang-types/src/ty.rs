@@ -134,6 +134,19 @@ pub struct Scheme {
 }
 
 impl Scheme {
+    /// `self` with a task-row flag kept only on rows that occur in some arrow's argument type
+    /// (H24). A row that occurs only in result or latent positions can't carry effects into a
+    /// thunk that is spawned (parametricity): it is a caller's row that sharing (H24) made the
+    /// wrapper's task row, and flagging it would spread to every transitive caller. Within one
+    /// recursive group the flag may still pass through a shared variable before this runs.
+    pub(crate) fn keep_argument_task_rows(mut self) -> Scheme {
+        if !self.task_rows.is_empty() {
+            let args = argument_rows(&self.ty);
+            self.task_rows.retain(|j| args.contains(j));
+        }
+        self
+    }
+
     pub fn mono(ty: Ty) -> Scheme {
         Scheme {
             vars: vec![],
@@ -142,6 +155,34 @@ impl Scheme {
             ty,
         }
     }
+}
+
+/// The `RowGen`s that occur inside some arrow's argument type in `t` (nested arrows and data
+/// arguments included).
+pub(crate) fn argument_rows(t: &Ty) -> Vec<u32> {
+    fn go(t: &Ty, in_arg: bool, out: &mut Vec<u32>) {
+        match t {
+            Ty::Fun(a, e, r) => {
+                go(a, true, out);
+                go(e, in_arg, out);
+                go(r, in_arg, out);
+            }
+            Ty::Con(_, xs) => xs.iter().for_each(|x| go(x, in_arg, out)),
+            Ty::Row(_, u, tail) => {
+                u.iter()
+                    .flat_map(|u| &u.args)
+                    .for_each(|x| go(x, in_arg, out));
+                if let Some(tail) = tail {
+                    go(tail, in_arg, out);
+                }
+            }
+            Ty::RowGen(j) if in_arg && !out.contains(j) => out.push(*j),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    go(t, false, &mut out);
+    out
 }
 
 /// Printable names for generated type variables: a..z, then a1..z1, a2...
@@ -737,6 +778,7 @@ impl Tvs {
             task_rows: self.task_rows_of(&row_tys),
             ty: replace_vars(&t, vars, rows),
         }
+        .keep_argument_task_rows()
     }
 
     /// Quantifies the unbound type and row variables of `t` created deeper than `level`.

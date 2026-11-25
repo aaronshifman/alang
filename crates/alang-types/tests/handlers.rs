@@ -907,3 +907,34 @@ fn property_effects_and_mains_name_user_labels() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_wrappers_callers_are_not_task_rows() {
+    // Sharing makes `go`'s thunk row `use`'s latent row, but it occurs in no argument of
+    // `use`, so the flag stops there (H24) and doesn't reach every transitive caller.
+    let src = format!(
+        "{ASK}(def go (fn (s f) (spawn s f)))\n\
+         (def use (fn (s) (go s (fn () 1))))\n\
+         (def use2 (fn (s) (use s)))\n\
+         (def ok (fn () (handle (+ (ask) (scope (fn (s) (let ((t (use2 s))) 0)))) (ask (k) (k 1)))))"
+    );
+    let checked = run(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let task_rows = |n: &str| {
+        checked
+            .defs
+            .iter()
+            .find(|d| d.name == n)
+            .unwrap()
+            .scheme
+            .task_rows
+            .clone()
+    };
+    assert_eq!(task_rows("go").len(), 1);
+    assert!(task_rows("use").is_empty());
+    assert!(task_rows("use2").is_empty());
+    // A local wrapper inside a function called under a handle.
+    types(&format!(
+        "{ASK}(def f (fn (s) (let ((go (fn (t) (spawn s t)))) (go (fn () 1)))))\n\
+         (def ok (fn () (handle (+ (ask) (scope (fn (s) (let ((t (f s))) 0)))) (ask (k) (k 1)))))"
+    ));
+}

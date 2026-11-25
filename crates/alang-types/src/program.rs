@@ -16,7 +16,7 @@ use crate::effects::Labels;
 use crate::env::Env;
 use crate::finalize::Finalizer;
 use crate::infer::{Checker, Owner, TvRef, Watch, is_value};
-use crate::ty::{Scheme, SchemeVar, TaskFlag, Ty, subst_scheme};
+use crate::ty::{Scheme, SchemeVar, TaskFlag, Ty, argument_rows, subst_scheme};
 
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
 /// else can refer to it, so this is sound even when it is not a syntactic value.
@@ -524,7 +524,8 @@ fn check_batch(
             rows: p.top_rows.len() as u32,
             task_rows: ck.tvs.task_rows_of(&p.top_rows),
             ty: fin.scheme_ty(&p.ty),
-        };
+        }
+        .keep_argument_task_rows();
         let (body, tyvars, w) = finish_watched(&ck, fin, p.core, &p.name);
         watched = watched.or(w);
         out_env.globals.insert(p.name.clone(), scheme.clone());
@@ -841,7 +842,8 @@ fn close_group(
             rows: p.top_rows.len() as u32,
             task_rows: ck.tvs.task_rows_of(&p.top_rows),
             ty: fin.scheme_ty(&p.ty),
-        };
+        }
+        .keep_argument_task_rows();
         ck.batch.insert(d.name.clone(), scheme);
     }
     // Later groups see an assumed member as `Env::assume_total` shows a stored one (A11). Its
@@ -911,7 +913,7 @@ fn task_row_fixpoint(
         let mut changed = false;
         for (owner, j) in flagged {
             let sc = scheme_mut(ck, &owner);
-            if !sc.task_rows.contains(&j) {
+            if !sc.task_rows.contains(&j) && argument_rows(&sc.ty).contains(&j) {
                 sc.task_rows.push(j);
                 sc.task_rows.sort();
                 changed = true;

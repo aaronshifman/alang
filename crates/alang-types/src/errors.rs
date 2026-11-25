@@ -383,8 +383,9 @@ pub(crate) fn user_effect_in_task(
         .at_path(path)
         .hint(
             "handle the effect inside the thunk: (fn () (handle … )); a function that starts a \
-             task with a thunk it was given shares its callers' effects with the thunk, so call \
-             spawn, timeout or race directly where a user effect is in scope",
+             task with a thunk it was given shares its callers' effects with the thunk, so where \
+             a user effect is in scope (such as a handle around the spawn of a given thunk), \
+             call spawn, timeout or race directly",
         )
 }
 

@@ -533,6 +533,10 @@ impl Tvs {
                     .map(|i| (e, i))
             });
             let Some((e, i)) = found else {
+                // A task row created deeper than `level` that was not collapsed reaches no type
+                // that outlives this generalization: its labels are included, and it can't grow.
+                let vars = &self.vars;
+                self.linked.retain(|v| vars[v.0 as usize].level <= level);
                 return Ok(());
             };
             let l = self.vars[e.0 as usize].links.remove(i);

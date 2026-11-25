@@ -189,11 +189,12 @@ impl DebugHook {
         let report = self.report(stop);
         let reply = self.reply.take().ok_or_else(ended)?;
         reply.send(Ok(report)).map_err(|_| ended())?;
+        let mut since = Instant::now();
         loop {
-            let paused = Instant::now();
             let cmd = self.cmds.recv_timeout(self.idle);
-            // Time spent paused does not count against the run's deadline (A12).
-            m.budget.shift(paused.elapsed());
+            // Before each command: an eval's sub-run copies the budget, so its deadline must
+            // already exclude the pause. A command's own time is taken off before the next.
+            not_running(m, &mut since);
             match cmd {
                 Ok(Cmd::Step(_, reply)) if last => {
                     let _ = reply.send(Err(DebugError::Ended));
@@ -218,11 +219,7 @@ impl DebugHook {
                     let _ = reply.send(self.site(m, task, frame));
                 }
                 Ok(Cmd::Eval(req, reply)) => {
-                    let started = Instant::now();
-                    let r = self.eval(m, *req);
-                    // An eval runs while the program is paused.
-                    m.budget.shift(started.elapsed());
-                    let _ = reply.send(r);
+                    let _ = reply.send(self.eval(m, *req));
                 }
                 Ok(Cmd::End) | Err(_) => return Err(ended()),
             }
@@ -290,6 +287,17 @@ impl DebugHook {
             Stop::Paused(location)
         }
     }
+}
+
+/// Takes the time since `since` off the run's deadline (A12) and off its real clock (so
+/// `now-ms`, `sleep` and `timeout` do not see the pause), and restarts `since`. Time spent
+/// paused, inspecting and evaluating included, is not running time.
+fn not_running(m: &mut Machine, since: &mut Instant) {
+    let now = Instant::now();
+    let d = now.duration_since(*since);
+    *since = now;
+    m.budget.shift(d);
+    m.clock.shift(d);
 }
 
 /// The definition that spawned the current task (`None` for the entry task).

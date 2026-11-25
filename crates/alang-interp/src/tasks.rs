@@ -1,7 +1,7 @@
 //! The scheduler's tables (spec §7.1). `machine.rs` runs one task at a time; `sched.rs`
 //! switches between them.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alang_lower::Var;
 use alang_syntax::INT_MAX;
@@ -227,6 +227,13 @@ impl Clock {
         } else {
             self.epoch.saturating_add(self.virt as i64).min(INT_MAX)
         }
+    }
+
+    /// Takes `d` off the real clock: time spent paused in a debugger is not running time, so
+    /// `now-ms`, `sleep` and `timeout` do not see it (`wall-ms` does: it is the wall). The
+    /// virtual clock stands still while paused anyway.
+    pub fn shift(&mut self, d: Duration) {
+        self.start += d;
     }
 
     /// Moves the virtual clock forward to `t`, but not past `INT_MAX`.

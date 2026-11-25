@@ -11,20 +11,45 @@ use alang_store::{Codebase, HDef};
 /// The evaluated expression a session runs: its source and HIR.
 pub type Entry = (String, HDef);
 
-/// A session over `expr` in a codebase with `defs`.
-pub fn session(defs: &str, expr: &str) -> (Session, Report) {
-    session_with(defs, expr, long(), IDLE)
+/// How a test session runs: its run limits and idle timeout.
+#[derive(Clone)]
+pub struct Opts {
+    pub config: Config,
+    pub idle: Duration,
 }
 
-/// `session` with its own run limits and idle timeout.
-pub fn session_with(defs: &str, expr: &str, config: Config, idle: Duration) -> (Session, Report) {
-    let (_, s, r, _) = session_in(codebase(defs), expr, config, idle);
+impl Default for Opts {
+    /// Limits no test reaches (`long()`) and the real idle timeout.
+    fn default() -> Opts {
+        Opts {
+            config: long(),
+            idle: IDLE,
+        }
+    }
+}
+
+/// `Opts` with these run limits.
+pub fn with_config(config: Config) -> Opts {
+    Opts {
+        config,
+        ..Opts::default()
+    }
+}
+
+/// A session over `expr` in a codebase with `defs`.
+pub fn session(defs: &str, expr: &str) -> (Session, Report) {
+    let (_, s, r, _) = session_cb(defs, expr);
     (s, r)
 }
 
-/// `session`, also returning the codebase.
+/// `session`, also returning the codebase and the entry.
 pub fn session_cb(defs: &str, expr: &str) -> (Codebase, Session, Report, Entry) {
-    session_in(codebase(defs), expr, long(), IDLE)
+    session_opts(defs, expr, Opts::default())
+}
+
+/// `session_cb` with its own run limits and idle timeout.
+pub fn session_opts(defs: &str, expr: &str, opts: Opts) -> (Codebase, Session, Report, Entry) {
+    session_in(codebase(defs), expr, opts)
 }
 
 /// The default run limits with a timeout no test reaches.
@@ -42,12 +67,8 @@ pub fn codebase(defs: &str) -> Codebase {
 }
 
 /// A session over `expr` in `cb`.
-pub fn session_in(
-    cb: Codebase,
-    expr: &str,
-    config: Config,
-    idle: Duration,
-) -> (Codebase, Session, Report, Entry) {
+pub fn session_in(cb: Codebase, expr: &str, opts: Opts) -> (Codebase, Session, Report, Entry) {
+    let Opts { config, idle } = opts;
     let cx = cb.eval_context().unwrap();
     let (d, e) = alang_syntax::parse_eval(expr).unwrap();
     let e = cx.resolve_expr(&d, &e).unwrap();

@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use alang_interp::debug::*;
 use alang_interp::*;
 use alang_store::{Codebase, ProbeAt};
@@ -408,8 +410,7 @@ fn an_eval_out_of_steps_leaves_the_session_running() {
     let (cb, mut s, _, e) = session_in(
         codebase("(def spin (fn (n) (spin n)))\n(def g (fn (n) (* n 2)))"),
         "(g 1)",
-        config,
-        IDLE,
+        with_config(config),
     );
     s.set_break(member(&cb, "g"), true).unwrap();
     s.step(Mode::Continue).unwrap();
@@ -419,6 +420,26 @@ fn an_eval_out_of_steps_leaves_the_session_running() {
     assert!(ds[0].code.starts_with("eval."), "{ds:?}");
     assert_eq!(eval_at(&cb, &e, &mut s, 0, "n").unwrap(), "1");
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
+}
+
+#[test]
+fn an_eval_after_a_long_pause_still_has_the_run_s_time() {
+    // The sub-run copies the session's budget: its deadline must already exclude the pause.
+    // `(count 20000 0)` runs well past one deadline check (every 4096 steps).
+    let config = Config {
+        timeout: Duration::from_secs(1),
+        ..Config::default()
+    };
+    let (cb, mut s, _, e) = session_opts(
+        "(def count (fn (n acc) (if (< n 1) acc (count (- n 1) (+ acc 1)))))\n(def g (fn (n) (* n 2)))",
+        "(g 1)",
+        with_config(config),
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        eval_at(&cb, &e, &mut s, 0, "(count 20000 0)").unwrap(),
+        "20000"
+    );
 }
 
 #[test]

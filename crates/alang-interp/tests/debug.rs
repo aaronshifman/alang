@@ -168,7 +168,11 @@ fn an_idle_session_ends() {
         timeout: Duration::from_secs(300),
         ..Config::default()
     };
-    let (mut s, _) = session_with(F, "(f 2)", config, Duration::from_millis(100));
+    let opts = Opts {
+        config,
+        idle: Duration::from_millis(100),
+    };
+    let (_, mut s, _, _) = session_opts(F, "(f 2)", opts);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(s.step(Mode::Step).unwrap_err(), DebugError::Ended);
     assert!(s.is_ended());
@@ -180,11 +184,10 @@ fn time_spent_paused_does_not_count_against_the_deadline() {
         timeout: Duration::from_secs(1),
         ..Config::default()
     };
-    let (mut s, first) = session_with(
+    let (_, mut s, first, _) = session_opts(
         "(def count (fn (n acc) (if (< n 1) acc (count (- n 1) (+ acc 1)))))",
         "(count 20000 0)",
-        config,
-        IDLE,
+        with_config(config),
     );
     assert_eq!(at(&first), "in expr: (count 20000 0)");
     // Paused longer than the whole deadline; the loop crosses many deadline checks after.
@@ -291,7 +294,7 @@ fn breakpoints_on_namespaced_and_library_members() {
     let bundle = lib.pack("mylib", None, Some("1.0.0")).unwrap();
     let mut cb = Codebase::open_in_memory().unwrap();
     cb.install(&bundle, None, "test").unwrap();
-    let (cb, mut s, _, _) = session_in(cb, "(+ 0 (tri 2))", long(), IDLE);
+    let (cb, mut s, _, _) = session_in(cb, "(+ 0 (tri 2))", Opts::default());
     assert!(s.set_break(member(&cb, "lib.mylib.tri"), true).unwrap());
     assert_eq!(
         steps(&mut s, &[Mode::Continue, Mode::Continue]),

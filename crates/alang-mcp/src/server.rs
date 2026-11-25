@@ -127,6 +127,15 @@ fn schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
     schema_for_input::<T>().unwrap_or_else(|e| panic!("bad input schema: {e}"))
 }
 
+/// Aborts its task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[tool_router(router = tool_router)]
 impl AlangServer {
     pub fn new(worker: Worker) -> Self {
@@ -137,11 +146,39 @@ impl AlangServer {
     }
 
     async fn run(&self, tool: &str, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run_with(tool, args, Halt::new()).await
+    }
+
+    /// `run` for a tool that honours cancellation (C5 plan, A4): rmcp cancels the request
+    /// context's `ct` on `notifications/cancelled` for this request, and that halts the run.
+    /// rmcp then drops the reply; the log still records it.
+    async fn run_cancellable(
+        &self,
+        tool: &str,
+        args: JsonObject,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let halt = Halt::new();
+        let (h, ct) = (halt.clone(), cx.ct.clone());
+        // Aborted when this future ends, or is dropped.
+        let _watch = AbortOnDrop(tokio::spawn(async move {
+            ct.cancelled().await;
+            h.request();
+        }));
+        self.run_with(tool, args, halt).await
+    }
+
+    async fn run_with(
+        &self,
+        tool: &str,
+        args: JsonObject,
+        halt: Halt,
+    ) -> Result<CallToolResult, McpError> {
         let tool = tool.to_string();
         let input = Value::Object(args);
         Ok(reply(
             self.worker
-                .request(move |st| tools::route(st, &tool, input, Halt::new()))
+                .request(move |st| tools::route(st, &tool, input, halt))
                 .await,
         ))
     }
@@ -166,8 +203,12 @@ impl AlangServer {
         description = concat!("Type-check and run an expression against the current definitions, in the interpreter, with budgets: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000), a heap of about 50000000 words, and 1 MiB of captured output (the rest is dropped, with a marker). `seed` (an integer, default 0) picks the scheduler's interleaving of spawned tasks, reproducibly; `clock` is `virtual` (default: `sleep` costs no time) or `real`. Result: {\"value\": printed value, \"type\", \"stdout\"}, or {\"exit_code\", \"type\", \"stdout\"} if it called `exit`, with {\"seed\": \"<digits>\"} when one was given. A splice that would perform io is refused with `splice.io`. A runtime fault is an `eval.*` error.", one_at_a_time!()),
         input_schema = schema::<tools::EvalParams>()
     )]
-    async fn eval(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
-        self.run("eval", args).await
+    async fn eval(
+        &self,
+        args: JsonObject,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run_cancellable("eval", args, cx).await
     }
 
     #[tool(

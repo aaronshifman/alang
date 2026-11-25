@@ -472,3 +472,48 @@ fn the_instructions_explain_effects() {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }
 }
+
+/// Dropping `call_tool`'s future sends `notifications/cancelled` (rmcp's client), which halts
+/// the eval's run (C5 plan, A4). rmcp sends no reply; the log still records the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_eval_stops_and_the_session_carries_on() {
+    let f = fx().await;
+    let call = f.raw(
+        "eval",
+        json!({"expr": "(let ((u (println \"partial\"))) (sleep 60000))",
+               "clock": "real", "timeout_ms": 60000}),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), call)
+            .await
+            .is_err()
+    );
+    // The run stops: its log line appears long before the 60 s sleep would end.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let lines = log_lines(&f.dir);
+        if let Some(l) = lines.iter().find(|l| l["tool"] == "eval") {
+            assert_eq!(l["errors"], json!(["eval.cancelled"]), "{l}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cancelled eval kept running"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(f.eval("(+ 1 1)").await["value"], "2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_evals_over_mcp_each_get_their_own_reply() {
+    let f = fx().await;
+    f.ok("define", json!({"source": "(def sq (fn (x) (* x x)))"}))
+        .await;
+    let e = |i: u32| f.ok("eval", json!({"expr": format!("(sq {i})")}));
+    let (a, b, c, d) = tokio::join!(e(1), e(2), e(3), e(4));
+    for (i, r) in [a, b, c, d].iter().enumerate() {
+        let n = (i + 1) * (i + 1);
+        assert_eq!(r["value"], json!(n.to_string()));
+    }
+}

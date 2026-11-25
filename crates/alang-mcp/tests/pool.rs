@@ -233,3 +233,62 @@ fn a_pooled_fault_is_located_as_an_eval_in_place_locates_it() {
             .all(|l| l["errors"] == json!(["eval.div_by_zero"]))
     );
 }
+
+#[test]
+fn a_halted_eval_answers_eval_cancelled_with_its_output_so_far() {
+    let f = fx(1);
+    let h = Halt::new();
+    let (w, hh) = (f.w.clone(), h.clone());
+    let t = std::thread::spawn(move || {
+        w.request_blocking(move |st| {
+            tools::route(
+                st,
+                "eval",
+                json!({"expr": "(let ((u (println \"partial\"))) (sleep 60000))",
+                       "clock": "real", "timeout_ms": 60000}),
+                hh,
+            )
+        })
+    });
+    f.running(1);
+    h.request();
+    let ds = t.join().unwrap().unwrap_err();
+    assert_eq!(ds[0].code, "eval.cancelled");
+    assert!(
+        ds[0].hint.as_deref().unwrap_or("").contains("partial"),
+        "{ds:#?}"
+    );
+    let line = f.log().into_iter().find(|l| l["tool"] == "eval").unwrap();
+    assert_eq!(line["errors"], json!(["eval.cancelled"]));
+}
+
+#[test]
+fn a_queued_eval_cancelled_before_its_turn_never_runs() {
+    let f = fx(1);
+    let first = f.spawn("eval", slow("1", 3000));
+    f.running(1);
+    let h = Halt::new();
+    let (w, hh) = (f.w.clone(), h.clone());
+    let t = std::thread::spawn(move || {
+        w.request_blocking(move |st| {
+            tools::route(st, "eval", json!({"expr": "(println \"ran\")"}), hh)
+        })
+    });
+    f.until("the second eval to queue", |_, q, _| q == 1);
+    h.request();
+    let ds = t.join().unwrap().unwrap_err();
+    assert_eq!(ds[0].code, "eval.cancelled");
+    assert!(ds[0].message.contains("before it started"), "{ds:#?}");
+    first.join().unwrap().0.unwrap();
+}
+
+#[test]
+fn mutations_ignore_a_halt() {
+    let f = fx(1);
+    let h = Halt::new();
+    h.request();
+    let r = f
+        .w
+        .request_blocking(move |st| tools::route(st, "define", json!({"source": "(def x 1)"}), h));
+    assert!(r.is_ok(), "{r:?}");
+}

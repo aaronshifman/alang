@@ -1008,16 +1008,18 @@ fn renamed_form(
     binding: &str,
 ) -> Result<TopLevel, Diagnostic> {
     match kind {
-        Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => rename_term(form, old, new).ok_or_else(|| {
-            Diagnostic::new(
-                "store.rename_capture",
-                format!(
-                    "renaming `{old}` to `{new}` would be captured by a local `{new}` in `{binding}`"
-                ),
-            )
-            .at_path(&AstPath::root(binding))
-            .hint("choose a name that is not used as a local there")
-        }),
+        Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => {
+            rename_term(form, old, new).ok_or_else(|| {
+                Diagnostic::new(
+                    "store.rename_capture",
+                    format!(
+                        "renaming `{old}` to `{new}` would be captured by a local `{new}` in `{binding}`"
+                    ),
+                )
+                .at_path(&AstPath::root(binding))
+                .hint("choose a name that is not used as a local there")
+            })
+        }
         Kind::Data => Ok(rename_type(form, old, new)),
     }
 }
@@ -1252,6 +1254,18 @@ impl Codebase {
                 notes: 0,
                 matched_notes: Vec::new(),
             });
+        }
+        if !assumes.is_empty() {
+            // The assumptions may have changed the batch's own types, and moved its members.
+            let view = load_view(&tx, &[]).map_err(one)?;
+            for i in items.iter_mut().filter(|i| i.kind == Kind::Term) {
+                if let Some(m) = view.terms.get(&i.name) {
+                    (i.hash, i.idx) = (m.hash, m.idx);
+                }
+                if let Some(s) = view.env.globals.get(&i.name) {
+                    i.type_text = type_text(&s.to_surface());
+                }
+            }
         }
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(Defined { items, refines })

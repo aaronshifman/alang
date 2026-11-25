@@ -374,7 +374,7 @@ pub(crate) fn refuse_locked_changes(
 
 /// `spec.locked` for renaming a locked row.
 pub(crate) fn refuse_locked_rename(conn: &Connection, kind: Kind, name: &str) -> DbResult<()> {
-    if kind.is_prop() && get_lock(conn, kind, name)?.is_some() {
+    if kind.is_lockable() && get_lock(conn, kind, name)?.is_some() {
         return Err(locked(kind, name, &format!("`{name}` would be renamed")));
     }
     Ok(())

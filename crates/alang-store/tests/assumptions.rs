@@ -150,3 +150,39 @@ fn an_assumed_caf_does_not_diverge_when_evaluated() {
     c.define("(assume-total five)").unwrap();
     assert_eq!(ty(&c, "six"), "(forall (a) (-> a Int))");
 }
+
+#[test]
+fn unassume_of_a_stale_assumption_rechecks_from_its_target() {
+    let mut c = with_down();
+    c.define("(assume-total down)").unwrap();
+    c.update("down", "(def down (fn (n) (if (<= n 1) 0 (down (- n 1)))))")
+        .unwrap();
+    assert!(c.assumptions().unwrap()[0].stale);
+    c.unassume("down").unwrap();
+    assert_eq!(ty(&c, "use"), "(-> Int (! [div] Int))");
+    assert!(c.assumptions().unwrap().is_empty());
+}
+
+#[test]
+fn unassume_after_a_rename_puts_div_back_on_the_users() {
+    let mut c = with_down();
+    c.define("(assume-total down)").unwrap();
+    c.rename(Kind::Term, "down", "down2").unwrap();
+    c.unassume("down").unwrap();
+    assert_eq!(ty(&c, "down2"), "(-> Int (! [div] Int))");
+    assert_eq!(ty(&c, "use"), "(-> Int (! [div] Int))");
+}
+
+#[test]
+fn define_with_its_assumption_reports_the_assumed_type() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let d = c.define(&format!("{DOWN}\n(assume-total down)")).unwrap();
+    let down = d
+        .items
+        .iter()
+        .find(|i| i.kind == Kind::Term && i.name == "down")
+        .unwrap();
+    assert_eq!(down.type_text, "(-> Int Int)");
+    let u = d.items.iter().find(|i| i.name == "use").unwrap();
+    assert_eq!(u.type_text, ty(&c, "use"));
+}

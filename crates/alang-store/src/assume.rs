@@ -178,12 +178,18 @@ impl Codebase {
         };
         refuse_locked_drops(&tx, Kind::Assumption, name, &[(name.to_string(), m)], &[])
             .map_err(one)?;
+        // Users of the member it was made for may carry its claim (a rename does not re-check
+        // them), and so may users of the member `name` is bound to now.
+        let mut seeds = vec![target(&tx, m).map_err(one)?];
+        if let Some(term) = get_name(&tx, Kind::Term, name).map_err(one)?
+            && term != seeds[0]
+        {
+            seeds.push(term);
+        }
         set_name(&tx, Kind::Assumption, name, None, "unassume").map_err(one)?;
         clear_todo(&tx, Kind::Assumption, name).map_err(one)?;
         let (mut moved, mut todo) = (Vec::new(), Vec::new());
-        if let Some(term) = get_name(&tx, Kind::Term, name).map_err(one)? {
-            recheck_dependents(&tx, &[term], &mut moved, &mut todo).map_err(one)?;
-        }
+        recheck_dependents(&tx, &seeds, &mut moved, &mut todo).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(Updated {
             moved: merge_moves(moved),

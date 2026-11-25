@@ -222,9 +222,9 @@ pub(crate) fn prepare_props(
 
 fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
     match form {
-        Form::Top(_) | Form::AssumeTotal(_) => {
-            Err(vec![internal("prepare_props takes a spec or a law")])
-        }
+        Form::Top(_) | Form::AssumeTotal(_) => Err(vec![internal(
+            "prepare_props takes a spec or a law, not code or an assumption",
+        )]),
         Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
         Form::Refines(r) => Ok(vec![prepare_refines(view, r)?]),
         Form::Spec(s) => {

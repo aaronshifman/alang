@@ -118,3 +118,15 @@ fn a_change_beyond_rows_still_goes_to_todo() {
     let up = c.update("f", "(def f (fn (x) (show x)))").unwrap();
     assert!(up.todo.iter().any(|t| t.name == "g"), "{:?}", up.todo);
 }
+
+#[test]
+fn a_stored_negative_data_type_is_negative_when_loaded() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(data Rec (R (-> Rec (! [] Int))))\n(data Stream (S Int (-> Unit (! [] Stream))))")
+        .unwrap();
+    // A later batch sees the types through the view, rebuilt from the store.
+    c.define("(def w (fn (r) (match r ((R g) (g r)))))\n(def hd (fn (s) (match s ((S x _) x))))")
+        .unwrap();
+    assert_eq!(c.ls("w").unwrap()[0].type_text, "(-> Rec (! [div] Int))");
+    assert_eq!(c.ls("hd").unwrap()[0].type_text, "(-> Stream Int)");
+}

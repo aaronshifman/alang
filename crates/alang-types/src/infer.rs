@@ -5,9 +5,11 @@ use std::collections::{HashMap, HashSet};
 use alang_syntax::{Arm, AstPath, Diagnostic, Expr, Lit, Pattern, Type as SType};
 
 use crate::annot::{VarKind, convert_type};
+use crate::builtins::HEAP_READS;
 use crate::core::{CPat, Core, CoreArm, LocalId};
 use crate::effects::Labels;
 use crate::env::Env;
+use crate::env::OPAQUE_TYPES;
 use crate::errors::{ctor_arity, duplicate_binding, effect_error, unify_error, unknown_name};
 use crate::print::{Namer, type_text};
 use crate::ty::{Scheme, TvId, Tvs, Ty, subst_gen};
@@ -43,6 +45,18 @@ pub(crate) struct Use {
     pub def: String,
     pub owner: Owner,
     pub inst: Vec<Ty>,
+    pub path: AstPath,
+}
+
+/// An instantiation of a heap-read built-in (`HEAP_READS`), decided once its element type is
+/// known (`Checker::decide_heap_reads`).
+#[derive(Debug, Clone)]
+pub(crate) struct HeapRead {
+    pub builtin: String,
+    /// The instantiated (opened) row of the built-in's innermost arrow: its call's effects.
+    pub row: Ty,
+    /// The instantiated type of the value read.
+    pub elem: Ty,
     pub path: AstPath,
 }
 
@@ -94,6 +108,8 @@ pub(crate) struct Checker<'e> {
     /// The parameter count of each batch definition whose body is a syntactic lambda (at least
     /// one). A use refreshes the rows of its partial applications, which are pure.
     pub lambda_arity: HashMap<String, usize>,
+    /// Heap reads not decided yet.
+    pub heap_reads: Vec<HeapRead>,
 }
 
 pub(crate) fn lit_ty(l: &Lit) -> Ty {
@@ -143,6 +159,7 @@ impl<'e> Checker<'e> {
             effects_done: HashMap::new(),
             div_sites: HashSet::new(),
             lambda_arity: HashMap::new(),
+            heap_reads: Vec::new(),
         }
     }
 
@@ -186,6 +203,60 @@ impl<'e> Checker<'e> {
             .copied()
             .unwrap_or(Labels::EMPTY);
         self.add_labels(labels, path)
+    }
+
+    /// Decides the pending heap reads whose rows are about to be generalized (their tail is an
+    /// unbound row variable deeper than `level`), or all of them (`level` = None). A read of a
+    /// value that is not first-order data (it holds a function, or is an unflagged type
+    /// variable that may be one) has `div`. Deciding before generalization means every
+    /// instantiation of the enclosing binding sees it; the rest wait, as their element types
+    /// may still be determined.
+    pub fn decide_heap_reads(&mut self, level: Option<u32>) -> Vec<Diagnostic> {
+        let reads = std::mem::take(&mut self.heap_reads);
+        let mut errs = Vec::new();
+        for r in reads {
+            let tail = self.tvs.row_parts(&r.row).1;
+            let tail_level = match &tail {
+                Some(Ty::Var(v)) => Some(self.tvs.level(*v)),
+                _ => None,
+            };
+            if let Some(l) = level
+                && tail_level.is_none_or(|t| t <= l)
+            {
+                self.heap_reads.push(r);
+                continue;
+            }
+            if self.heap_safe(&r.elem) {
+                continue;
+            }
+            let div = Ty::open_row(Labels::DIV, self.tvs.fresh_row(tail_level.unwrap_or(0)));
+            if let Err(e) = self.tvs.unify(self.env, &r.row, &div) {
+                let elem = type_text(&self.tvs.to_surface(&r.elem, &mut Namer::new()));
+                errs.push(effect_error(&self.tvs, &r.row, &div, e, &r.path).hint(format!(
+                    "`{}` here reads a {elem} from mutable or shared storage; calling a function read from a Ref, Array, Chan, Mutex or Task may recurse forever (through the storage), so the read has `div`; add div to the row, or add (assume-total NAME)",
+                    r.builtin
+                )));
+            }
+        }
+        errs
+    }
+
+    /// Whether `t` is first-order data: no function, even inside a data type, and no type
+    /// variable that is not flagged first-order. Opaque handles (`Chan`, `Task`, ...) are
+    /// looked through to their arguments; a heap read of a handle reads no function.
+    fn heap_safe(&self, t: &Ty) -> bool {
+        match &*self.tvs.head(t) {
+            Ty::Var(v) => self.tvs.var_first_order(*v),
+            Ty::Skolem(id, _) => self.tvs.skolem_first_order(*id),
+            Ty::Fun(..) => false,
+            Ty::Con(n, xs) => {
+                let con = OPAQUE_TYPES.contains(&n.as_str())
+                    || self.env.data(n).is_none_or(|d| d.first_order);
+                con && xs.iter().all(|x| self.heap_safe(x))
+            }
+            Ty::Row(..) | Ty::RowGen(_) => true,
+            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
+        }
     }
 
     fn new_local(&mut self, name: &str, scheme: Scheme) -> LocalId {
@@ -299,6 +370,25 @@ impl<'e> Checker<'e> {
         }
         if let Some(scheme) = env.builtins.get(name) {
             let (ty, inst) = self.tvs.instantiate_from(scheme, self.level, name);
+            if let Some((_, var)) = HEAP_READS.iter().find(|(n, _)| *n == name) {
+                let i = scheme
+                    .vars
+                    .iter()
+                    .position(|v| v.name == *var)
+                    .expect("HEAP_READS names a variable of the built-in");
+                let mut row = None;
+                let mut cur = &ty;
+                while let Ty::Fun(_, e, r) = cur {
+                    row = Some((**e).clone());
+                    cur = r;
+                }
+                self.heap_reads.push(HeapRead {
+                    builtin: name.to_string(),
+                    row: row.expect("a heap read is a function"),
+                    elem: inst[i].clone(),
+                    path: path.clone(),
+                });
+            }
             return Ok((
                 Core::Builtin {
                     name: name.to_string(),
@@ -473,7 +563,13 @@ impl<'e> Checker<'e> {
             let apath = if zero_args { path.clone() } else { path.arg(i) };
             let (param, row, res) = self.split_fun(&fty, &apath)?;
             let ac = self.synth(a, Some(&param), &apath)?.0;
-            // The call itself: its latent effects happen here.
+            // The call itself: its latent effects happen here. A closed row is opened first (as
+            // instantiation does, A2): a function value reached through a call or a variable
+            // (`((ref-get cell) x)`) would otherwise close the whole context to its labels.
+            let row = match self.tvs.row_parts(&row) {
+                (labels, None) => Ty::open_row(labels, self.tvs.fresh_row(self.level)),
+                _ => row,
+            };
             self.unify_effect(&row, path)?;
             core = Core::App(Box::new(core), Box::new(ac));
             fty = res;
@@ -614,6 +710,9 @@ impl<'e> Checker<'e> {
             let level = self.level;
             self.tvs.lower_levels(&vt, level);
             return Ok((vc, Scheme::mono(vt), vec![]));
+        }
+        if let Some(d) = self.decide_heap_reads(Some(self.level)).into_iter().next() {
+            return Err(d);
         }
         let q = self.tvs.quantifiable(&vt, self.level);
         let qr = self.tvs.quantifiable_rows(&vt, self.level);
@@ -761,6 +860,16 @@ impl<'e> Checker<'e> {
                 };
                 if info.fields.len() != fields.len() {
                     return Err(ctor_arity(name, info.fields.len(), fields.len(), path));
+                }
+                // A negative data type can hold a function taking the type itself, so matching
+                // it can tie a recursive knot (`(R g)` then `(g r)`): `div`.
+                if env.data(&info.type_name).is_some_and(|d| d.negative) {
+                    self.add_labels(Labels::DIV, path).map_err(|d| {
+                        d.hint(format!(
+                            "`{}` is a negative data type (a constructor field takes the type itself as a function argument), so matching it may recurse forever and has `div`; add div to the row, or add (assume-total NAME)",
+                            info.type_name
+                        ))
+                    })?;
                 }
                 let level = self.level;
                 // A refining constructor binds all its variables rigidly: under an equation such

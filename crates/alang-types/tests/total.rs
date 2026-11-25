@@ -155,3 +155,198 @@ fn the_div_mismatch_explains_itself() {
         "{ds:?}"
     );
 }
+
+fn type_of(src: &str, name: &str) -> String {
+    types(src)
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("{src}: no {name}"))
+        .1
+}
+
+// Gap 1: recursion through the heap (Landin's knot). A read of a function from a Ref may call
+// back into the reader.
+#[test]
+fn landins_knot_diverges() {
+    let f = "(def f (fn (xs) (match xs ((Nil) ((ref-get cell) xs)) ((Cons _ r) (f r)))))\n";
+    let knot = "(def knot (fn () (let ((u (ref-set! cell (fn (x) (f x))))) (f (Nil)))))";
+    let cell = "(def cell : (Ref (-> (List Int) (! [st] Int))) (ref (fn (x) 0)))\n";
+    assert_eq!(
+        type_of(&format!("{LIST}{cell}{f}"), "f"),
+        "(-> (List Int) (! [st div] Int))"
+    );
+    // `f` diverges, so it no longer fits the cell's [st] row: the knot cannot be tied.
+    assert_eq!(
+        errors(&format!("{LIST}{cell}{f}{knot}")),
+        pairs(&[(
+            "type.effect_mismatch",
+            "knot/body/fn-body/bind[0]/arg[1]/fn-body"
+        )])
+    );
+    // A cell whose row allows div takes `f`, and tying the knot diverges.
+    let open = "(def cell : (Ref (-> (List Int) (! [st div] Int))) (ref (fn (x) 0)))\n";
+    let src = format!("{LIST}{open}{f}{knot}");
+    assert_eq!(type_of(&src, "f"), "(-> (List Int) (! [st div] Int))");
+    assert_eq!(type_of(&src, "knot"), "(-> Unit (! [st div] Int))");
+}
+
+#[test]
+fn reading_first_order_values_from_the_heap_is_total() {
+    let src = format!(
+        "{LIST}(def get (fn (r) (+ 1 (ref-get r))))\n\
+         (def at (fn (a) (match (array-get a 0) ((Nil) 0) ((Cons x _) (+ x 1)))))"
+    );
+    assert_eq!(
+        types(&src),
+        pairs(&[
+            ("get", "(-> (Ref Int) (! [st] Int))"),
+            ("at", "(-> (Array (List Int)) (! [st exn] Int))"),
+        ])
+    );
+}
+
+#[test]
+fn reading_functions_or_unknown_values_from_the_heap_diverges() {
+    let src = "(def call (fn (a) ((array-get a 0) 1)))\n\
+         (def get (fn (r) (ref-get r)))\n\
+         (def take (fn (c) (recv c)))\n\
+         (def apply (fn (g x) (g x)))\n\
+         (def passed (fn (r) (apply ref-get r)))\n\
+         (def pure (fn (r) (+ 1 ((ref-get r) 2))))";
+    for (name, ty) in types(src).into_iter().filter(|(n, _)| n != "apply") {
+        assert!(ty.contains("div"), "{name} : {ty}");
+    }
+    // A cell of plain data passed to `ref-get` as a value stays total.
+    assert_eq!(
+        type_of(
+            "(def apply (fn (g x) (g x)))\n(def ints (fn (r) (+ 1 (apply ref-get r))))",
+            "ints"
+        ),
+        "(-> (Ref Int) (! [st] Int))"
+    );
+}
+
+#[test]
+fn a_closed_row_refuses_a_heap_read_of_a_function() {
+    let ds = check_program(
+        &Env::new(),
+        &parse_program(
+            "(def call : (-> (Ref (-> Int (! [st] Int))) (! [st] Int)) (fn (r) ((ref-get r) 1)))",
+        )
+        .unwrap(),
+    )
+    .expect_err("a closed [st] row lacks div");
+    assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:?}");
+    assert_eq!(ds[0].path.as_deref(), Some("call/body/fn-body/head/head"));
+    assert!(
+        ds[0]
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Ref") && h.contains("assume-total")),
+        "{ds:?}"
+    );
+}
+
+// Gap 2: negative data types. Matching one may unpack a function that takes the type itself.
+#[test]
+fn a_negative_data_type_diverges_when_matched() {
+    let rec = "(data Rec (R (-> Rec (! [] Int))))\n";
+    assert_eq!(
+        types(&format!("{rec}(def w (fn (r) (match r ((R g) (g r)))))")),
+        pairs(&[("w", "(-> Rec (! [div] Int))")])
+    );
+    // `w` diverges, so it no longer fits the pure field: omega cannot be built.
+    assert_eq!(
+        errors(&format!(
+            "{rec}(def w (fn (r) (match r ((R g) (g r)))))\n(def omega (fn () (w (R w))))"
+        )),
+        pairs(&[("type.effect_mismatch", "omega/body/fn-body/arg[0]/arg[0]")])
+    );
+    // With a field that allows every effect (A5), omega checks and diverges.
+    assert_eq!(
+        types(
+            "(data Rec (R (-> Rec Int)))\n(def w (fn (r) (match r ((R g) (g r)))))\n\
+             (def omega (fn () (w (R w))))"
+        )[1],
+        (
+            "omega".to_string(),
+            "(-> Unit (! [io st exn div async] Int))".to_string()
+        )
+    );
+}
+
+#[test]
+fn negativity_through_a_type_parameter() {
+    let src = "(data (Neg a) (N (-> a (! [] Int))))\n\
+         (data Rec2 (R2 (Neg Rec2)))\n\
+         (def w2 (fn (r) (match r ((R2 (N g)) (g r)))))\n\
+         (def neg (fn (n) (match n ((N g) (g 1)))))";
+    assert_eq!(
+        types(src),
+        pairs(&[
+            ("w2", "(-> Rec2 (! [div] Int))"),
+            ("neg", "(-> (Neg Int) Int)"),
+        ])
+    );
+}
+
+#[test]
+fn negativity_in_gadts_and_mutual_groups() {
+    let src = "(data G (MkG : (-> (-> G (! [] Int)) G)))\n\
+         (data A (MkA B))\n\
+         (data B (MkB (-> A (! [] Int))))\n\
+         (def g (fn (x) (match x ((MkG h) (h x)))))\n\
+         (def b (fn (x) (match x ((MkB h) 0))))";
+    assert_eq!(
+        types(src),
+        pairs(&[("g", "(-> G (! [div] Int))"), ("b", "(-> B (! [div] Int))"),])
+    );
+}
+
+#[test]
+fn a_positive_recursive_type_is_not_negative() {
+    let src = "(data Stream (S Int (-> Unit (! [] Stream))))\n\
+         (def head (fn (s) (match s ((S x _) x))))";
+    assert_eq!(type_of(src, "head"), "(-> Stream Int)");
+}
+
+// Totality checker corner cases.
+#[test]
+fn partial_application_of_a_member_diverges() {
+    let src = format!("{LIST}(def f (fn (xs y) (match xs ((Nil) y) ((Cons _ r) ((f r) y)))))");
+    assert!(type_of(&src, "f").contains("div"), "{}", type_of(&src, "f"));
+}
+
+#[test]
+fn a_member_under_quote_or_splice_diverges() {
+    let src = format!(
+        "{LIST}(def f (fn (xs) (match xs ((Nil) (quote 0)) ((Cons _ r) (quote (splice (f r)))))))"
+    );
+    assert!(type_of(&src, "f").contains("div"), "{}", type_of(&src, "f"));
+}
+
+#[test]
+fn shadowing_a_parameter_forgets_it() {
+    let src = format!(
+        "{LIST}(def h (fn (xs) (let ((xs (Cons 0 (Cons 0 xs)))) (match xs ((Nil) 0) ((Cons _ r) (h r))))))\n\
+         (def k (fn (xs) (match (Cons 0 (Cons 0 xs)) ((Nil) 0) ((Cons _ xs) (match xs ((Nil) 0) ((Cons _ r) (k r)))))))"
+    );
+    assert_eq!(
+        types(&src),
+        pairs(&[
+            ("h", "(-> (List Int) (! [div] Int))"),
+            ("k", "(-> (List Int) (! [div] Int))"),
+        ])
+    );
+}
+
+#[test]
+fn the_decreasing_position_may_differ_between_members() {
+    let src = format!(
+        "{LIST}(def a (fn (xs n) (match xs ((Nil) 0) ((Cons _ r) (b n r)))))\n\
+         (def b (fn (n ys) (match ys ((Nil) 0) ((Cons _ r) (a r n)))))"
+    );
+    for (name, ty) in types(&src) {
+        assert!(!ty.contains("div"), "{name} : {ty}");
+    }
+}

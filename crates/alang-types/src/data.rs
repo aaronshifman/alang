@@ -1,13 +1,13 @@
 //! Checking batches of `data` declarations.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use alang_syntax::Type as SType;
 use alang_syntax::{AstPath, CtorDecl, DataDecl, Diagnostic};
 
 use crate::annot::{Holes, VarKind, annotation, convert_type};
 use crate::effects::Labels;
-use crate::env::{CtorInfo, DataInfo, Env, TypeInfo};
+use crate::env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo};
 use crate::ty::{Scheme, SchemeVar, Ty};
 use crate::unify::ConInfo;
 
@@ -53,6 +53,7 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                 params: d.params.clone(),
                 ctors: vec![],
                 first_order: true,
+                negative: false,
             }),
         );
         accepted.push(d);
@@ -202,6 +203,8 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
     // Pass 3: first-order-ness, as a greatest fixpoint over the batch.
     let batch: Vec<String> = accepted.iter().map(|d| d.name.clone()).collect();
     compute_first_order(env, &batch);
+    // Pass 4: negativity (derived, so a stored type gets the same flag when loaded).
+    mark_negative(env, &batch);
     errs
 }
 
@@ -262,4 +265,201 @@ fn ctor_arrow_effect(sig: &SType, path: &AstPath) -> Option<Diagnostic> {
         t = res;
     }
     None
+}
+
+/// The polarities a data type's parameter occurs at in its constructors' fields: (positive,
+/// negative).
+type Variance = (bool, bool);
+
+/// Built-in type constructors' parameter variances. Mutable or shared cells are invariant: a
+/// value goes in and comes out.
+fn builtin_variance(name: &str) -> Variance {
+    match name {
+        "Ref" | "Array" | "Chan" | "Mutex" => (true, true),
+        _ => (true, false),
+    }
+}
+
+/// Calls `on_con(name, negative)` for every type constructor occurring in `t`, and
+/// `on_gen(i, negative)` for every `Gen(i)`, where `negative` says the occurrence is left of an
+/// arrow an odd number of times. A data type's arguments are walked at the polarities its
+/// parameters have (`variances`); a type missing from it counts as invariant.
+fn occurrences(
+    variances: &BTreeMap<String, Vec<Variance>>,
+    t: &Ty,
+    negative: bool,
+    on: &mut dyn FnMut(Occurrence<'_>, bool),
+) {
+    match t {
+        Ty::Gen(i) => on(Occurrence::Gen(*i), negative),
+        Ty::Fun(a, _, r) => {
+            occurrences(variances, a, !negative, on);
+            occurrences(variances, r, negative, on);
+        }
+        Ty::Con(n, xs) => {
+            on(Occurrence::Con(n), negative);
+            for (i, x) in xs.iter().enumerate() {
+                let (pos, neg) = match variances.get(n) {
+                    Some(v) => v.get(i).copied().unwrap_or((true, true)),
+                    None if BUILTIN_TYPES.iter().any(|(b, _)| b == n) => builtin_variance(n),
+                    None => (true, true),
+                };
+                if pos {
+                    occurrences(variances, x, negative, on);
+                }
+                if neg {
+                    occurrences(variances, x, !negative, on);
+                }
+            }
+        }
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => {}
+    }
+}
+
+enum Occurrence<'a> {
+    Gen(u32),
+    Con(&'a str),
+}
+
+/// Whether a constructor is an ordinary one, whose scheme variables are exactly the data
+/// type's parameters (so a field's `Gen(i)` is parameter `i`).
+fn plain_ctor(c: &CtorInfo, params: usize) -> bool {
+    c.scheme.vars.len() == params
+        && c.result.len() == params
+        && c.result
+            .iter()
+            .enumerate()
+            .all(|(i, r)| *r == Ty::Gen(i as u32))
+}
+
+/// Sets `negative` on each of `names` (data types in `env`): a type of its own recursive group
+/// (strongly connected component of the field-reference graph) occurs in a negative position in
+/// one of its constructors' fields. Occurrences inside another type's arguments count at that
+/// type's parameter variances, computed here as a least fixpoint; a GADT's parameters (whose
+/// constructors quantify their own variables) and unknown types are invariant.
+pub fn mark_negative(env: &mut Env, names: &[String]) {
+    // Every data type reachable from `names` through constructor fields.
+    let mut reach: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut todo: Vec<String> = names.to_vec();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let Some(d) = env.data(&n) else { continue };
+        reach.push(n.clone());
+        for c in &d.ctors {
+            for f in &c.fields {
+                cons_of(f, &mut |m| {
+                    if !seen.contains(m) {
+                        todo.push(m.to_string());
+                    }
+                });
+            }
+        }
+    }
+
+    // Parameter variances, a least fixpoint.
+    let mut variances: BTreeMap<String, Vec<Variance>> = reach
+        .iter()
+        .map(|n| {
+            let d = env.data(n).expect("reachable types are data types");
+            let gadt = d.ctors.iter().any(|c| !plain_ctor(c, d.params.len()));
+            (n.clone(), vec![(gadt, gadt); d.params.len()])
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for n in &reach {
+            let d = env.data(n).expect("reachable types are data types");
+            let mut v = variances[n].clone();
+            for c in d.ctors.iter().filter(|c| plain_ctor(c, d.params.len())) {
+                for f in &c.fields {
+                    occurrences(&variances, f, false, &mut |o, neg| {
+                        if let Occurrence::Gen(i) = o
+                            && let Some(slot) = v.get_mut(i as usize)
+                        {
+                            if neg {
+                                slot.1 = true;
+                            } else {
+                                slot.0 = true;
+                            }
+                        }
+                    });
+                }
+            }
+            if v != variances[n] {
+                variances.insert(n.clone(), v);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Recursive groups of the reachable types.
+    let deps: Vec<Vec<usize>> = reach
+        .iter()
+        .map(|n| {
+            let mut out = BTreeSet::new();
+            for c in &env.data(n).expect("reachable types are data types").ctors {
+                for f in &c.fields {
+                    cons_of(f, &mut |m| {
+                        if let Some(j) = reach.iter().position(|r| r == m) {
+                            out.insert(j);
+                        }
+                    });
+                }
+            }
+            out.into_iter().collect()
+        })
+        .collect();
+    let mut group: Vec<usize> = vec![0; reach.len()];
+    for (g, scc) in crate::program::sccs(&deps).into_iter().enumerate() {
+        for i in scc {
+            group[i] = g;
+        }
+    }
+
+    for n in names {
+        let Some(i) = reach.iter().position(|r| r == n) else {
+            continue;
+        };
+        let d = env.data(n).expect("reachable types are data types");
+        let mut negative = false;
+        for c in &d.ctors {
+            for f in &c.fields {
+                occurrences(&variances, f, false, &mut |o, neg| {
+                    if let Occurrence::Con(m) = o
+                        && neg
+                        && reach
+                            .iter()
+                            .position(|r| r == m)
+                            .is_some_and(|j| group[j] == group[i])
+                    {
+                        negative = true;
+                    }
+                });
+            }
+        }
+        if let Some(TypeInfo::Data(d)) = env.types.get_mut(n) {
+            d.negative = negative;
+        }
+    }
+}
+
+/// Every type constructor name occurring in `t`.
+fn cons_of(t: &Ty, on: &mut dyn FnMut(&str)) {
+    match t {
+        Ty::Con(n, xs) => {
+            on(n);
+            xs.iter().for_each(|x| cons_of(x, on));
+        }
+        Ty::Fun(a, _, r) => {
+            cons_of(a, on);
+            cons_of(r, on);
+        }
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => {}
+    }
 }

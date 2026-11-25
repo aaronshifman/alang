@@ -62,6 +62,10 @@ pub struct DataInfo {
     pub ctors: Vec<CtorInfo>,
     /// No constructor field contains a function, assuming the parameters are first-order.
     pub first_order: bool,
+    /// A type of its own recursive group occurs in a negative position of one of its
+    /// constructors' fields, so matching it can tie a recursive knot (`div`). Derived from the
+    /// constructors by `data::mark_negative`, never stored or hashed.
+    pub negative: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

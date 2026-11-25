@@ -33,6 +33,10 @@ pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<
         .synth(e, None, &AstPath::root(root))
         .map_err(|d| vec![d])?;
     ck.level = 0;
+    let errs = ck.decide_heap_reads(None);
+    if !errs.is_empty() {
+        return Err(errs);
+    }
     // What evaluating the expression does; the rest of its row is closed before generalizing.
     let (effects, tail) = ck.tvs.row_parts(&ck.eff);
     if let Some(t) = tail {
@@ -461,6 +465,9 @@ fn check_inferred(
         return;
     }
     let all_values = members.iter().all(|(_, d)| is_value(&d.body));
+    if all_values {
+        errs.extend(ck.decide_heap_reads(Some(0)));
+    }
     for (((order, d), v), core) in members.iter().zip(&vars).zip(cores) {
         if all_values {
             let q = ck.tvs.quantifiable(v, 0);
@@ -518,6 +525,8 @@ fn close_group(
     errs: &mut Vec<Diagnostic>,
 ) {
     let env = ck.env;
+    // Heap reads are decided before any row is closed or quantified.
+    errs.extend(ck.decide_heap_reads(None));
     // References to members require their labels: add them until nothing changes
     // (adding labels to a context can grow another member's evaluation row).
     let refs = std::mem::take(&mut ck.group_refs);

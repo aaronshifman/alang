@@ -3,5 +3,5 @@
 (def twice (fn (f x) (f (f x))))
 ;=> loud : (-> String (! [io exn] Unit))
 (def loud (fn (s) (let ((u (twice (fn (x) (let ((v (println x))) x)) s))) unit)))
-;=> count : (forall (a) (-> a (! [st] a)))
+;=> count : (forall (a) (-> a (! [st div] a)))
 (def count (fn (n) (let ((r (ref n))) (ref-get r))))

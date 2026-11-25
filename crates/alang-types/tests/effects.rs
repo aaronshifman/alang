@@ -240,7 +240,7 @@ fn effects_are_inferred_from_the_builtins_a_function_calls() {
         pairs(&[
             ("inc", "(-> Int Int)"),
             ("say", "(-> String (! [io exn] Unit))"),
-            ("cell", "(forall (a) (-> a (! [st] a)))"),
+            ("cell", "(forall (a) (-> a (! [st div] a)))"),
             ("half", "(-> Int (! [exn] Int))"),
             ("clock", "(-> Unit (! [async] Int))"),
             ("go", "(-> Unit (! [io exn async] Unit))"),

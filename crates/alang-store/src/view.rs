@@ -217,9 +217,13 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
                 params,
                 ctors,
                 first_order: row.first_order,
+                negative: false,
             }),
         );
     }
+    // Derived from the constructors, as when the types were checked from source.
+    let loaded: Vec<String> = closure.iter().map(|m| data_names[m].clone()).collect();
+    alang_types::mark_negative(&mut env, &loaded);
     for (n, m) in &cur_terms {
         let def = &term_groups[&m.hash][m.idx as usize];
         env.globals

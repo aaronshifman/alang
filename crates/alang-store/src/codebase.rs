@@ -243,7 +243,8 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
             batch,
         });
     };
-    share_data(&mut view, checked_data.env, &hashed_data);
+    let mounts = crate::view::mounts(conn).map_err(one)?;
+    share_data(&mut view, checked_data.env, &hashed_data, &mounts);
     let checked = check_program(&view.env, &code)?;
     let mut batch = hash_batch(&checked, &code, &view).map_err(|e| one(hash_error(e)))?;
     batch.data_names = hashed_data.data_names;
@@ -258,11 +259,12 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
 /// Puts a batch's checked data types (`env`, hashed as `hashed`) into `view` as if stored.
 /// Structurally identical data types share a member (names are not hashed), so a batch type
 /// whose member the view already knows by a current name, or that another batch type with a
-/// name earlier in sort order shares, becomes an alias of that type, as `load_view`
+/// preferred name (`view::name_rank`) shares, becomes an alias of that type, as `load_view`
 /// does for stored names: the batch's code then has the very type its other users have.
-fn share_data(view: &mut View, mut env: alang_types::Env, hashed: &HashedBatch) {
+fn share_data(view: &mut View, mut env: alang_types::Env, hashed: &HashedBatch, mounts: &[String]) {
+    let rank = crate::view::name_rank(mounts);
     let mut names: Vec<&(String, Hash, u32)> = hashed.data_names.iter().collect();
-    names.sort_by(|a, b| a.0.cmp(&b.0));
+    names.sort_by_key(|(n, ..)| rank(n));
     let mut renamed: HashMap<String, String> = HashMap::new();
     let mut aliases: Vec<(String, MemberRef, Vec<String>)> = Vec::new();
     for (n, h, i) in names {

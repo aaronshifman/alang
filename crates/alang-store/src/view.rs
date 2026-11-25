@@ -98,9 +98,12 @@ pub(crate) fn member_name(conn: &Connection, kind: Kind, m: MemberRef) -> DbResu
     if let Some(n) = crate::prelude::prelude_name(m) {
         return Ok(n.to_string());
     }
+    let mounts = mounts(conn)?;
+    let rank = name_rank(&mounts);
     if let Some((n, _)) = crate::db::names_pointing_to(conn, kind, &m.hash)?
         .into_iter()
-        .find(|(_, r)| *r == m)
+        .filter(|(_, r)| *r == m)
+        .min_by_key(|(n, _)| rank(n))
     {
         return Ok(n);
     }
@@ -155,7 +158,11 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     for (n, m) in crate::prelude::prelude_members() {
         data_names.insert(m, n.to_string());
     }
-    for (n, m) in &cur_data {
+    let mounts = mounts(conn)?;
+    let rank = name_rank(&mounts);
+    let mut by_rank: Vec<&(String, MemberRef)> = cur_data.iter().collect();
+    by_rank.sort_by_key(|(n, _)| rank(n));
+    for (n, m) in by_rank {
         data_names.entry(*m).or_insert_with(|| n.clone());
     }
     for m in &closure {
@@ -289,6 +296,26 @@ impl View {
         self.env.types.entry(name.to_string()).or_insert(info);
         self.data.entry(name.to_string()).or_insert(m);
     }
+}
+
+/// Orders the current names of one data member: the first is the one the environment uses.
+/// A name outside every library mount comes first (user code prints its own names), then
+/// sort order.
+pub(crate) fn name_rank<'a>(mounts: &'a [String]) -> impl Fn(&str) -> (bool, String) + 'a {
+    move |n: &str| {
+        let mounted = mounts
+            .iter()
+            .any(|m| n == m || n.starts_with(&format!("{m}.")));
+        (mounted, n.to_string())
+    }
+}
+
+/// The mounts of the installed libraries.
+pub(crate) fn mounts(conn: &Connection) -> DbResult<Vec<String>> {
+    Ok(crate::libs::all_libs(conn)?
+        .into_iter()
+        .map(|l| l.mount)
+        .collect())
 }
 
 /// The scheme of `def` (a member of term group `group`), with type variables named `a`, `b`, …

@@ -1135,3 +1135,28 @@ fn a_batch_type_shares_a_stored_types_member_at_once() {
     );
     assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
 }
+
+/// The environment names a shared data member by a name outside every library mount when
+/// there is one, so user code prints its own names, a library's too.
+#[test]
+fn a_shared_member_prints_with_the_users_name() {
+    let mut lib = cb();
+    lib.define(
+        "(namespace geo)\n(data (Box a) (Box a))\n(def unbox (fn (b) (match b ((Box x) x))))",
+    )
+    .unwrap();
+    let b = lib.pack("geo", None, Some("1.0.0")).unwrap();
+    let mut c = cb();
+    c.install(&b, None, "test").unwrap();
+    // `zz.Box` sorts after `lib.geo.Box`, and is still preferred.
+    c.define("(namespace zz)\n(data (Box a) (Box a))\n(def get (fn (b) (match b ((Box x) x))))")
+        .unwrap();
+    assert_eq!(
+        c.view("lib.geo.unbox").unwrap().item.type_text,
+        "(forall (a) (-> (zz.Box a) a))"
+    );
+    assert_eq!(
+        c.view("zz.get").unwrap().item.type_text,
+        "(forall (a) (-> (zz.Box a) a))"
+    );
+}

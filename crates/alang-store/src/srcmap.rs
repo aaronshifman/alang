@@ -143,6 +143,8 @@ fn surface_kind(item: &Item) -> &'static str {
             Expr::The(..) => "a the",
             Expr::Quote(_) => "a quote",
             Expr::Splice(_) => "a splice",
+            // V7 Phase B: source maps step into handle bodies and clauses (Task 12).
+            Expr::Handle(_) => "a handle",
         },
         Item::Spine { .. } => "an application",
         Item::Unit => "the unit argument of an application",

@@ -2171,6 +2171,12 @@ impl Codebase {
         self.items_sorted(&view, dependencies(&self.conn, m)?)
     }
 
+    /// What member `m` refers to directly (a property's member included), as `dependencies`.
+    pub fn member_dependencies(&self, m: MemberRef) -> Result<Vec<Item>, Diagnostic> {
+        let view = load_view(&self.conn, &[])?;
+        self.items_sorted(&view, dependencies(&self.conn, m)?)
+    }
+
     pub fn history(&self, name: &str) -> Result<Vec<LogEntry>, Diagnostic> {
         log(&self.conn, name)
     }

@@ -202,8 +202,9 @@ fn baseline(
 }
 
 /// How mutants are scored (which run, which are dropped). Part of the cache key, so bump it
-/// when that changes. 2: mutants of an assumed-total subject carry the assumption.
-const SCORING_VERSION: u32 = 2;
+/// when that changes. 2: mutants of an assumed-total subject carry the assumption. 3: a
+/// survivor whose properties reach a definition it broke is dropped.
+const SCORING_VERSION: u32 = 3;
 
 fn spec_key(props: &[PropInfo]) -> Hash {
     let mut ms: Vec<MemberRef> = props.iter().map(|p| p.member).collect();
@@ -235,6 +236,39 @@ fn fingerprint(cfg: &AdequacyConfig, assumed: bool) -> Option<String> {
 
 /// The indices of the `max` items picked from `len` at an even stride (all of them when
 /// `len <= max`), so a cap still reaches deep into a large definition.
+/// Whether a term in `todo` is among the (transitive) dependencies of a property.
+fn reaches_todo(
+    cb: &Codebase,
+    props: &[PropInfo],
+    todo: &[alang_store::TodoItem],
+) -> Result<bool, Diagnostic> {
+    let stale: BTreeSet<&str> = todo
+        .iter()
+        .filter(|t| t.kind == Kind::Term)
+        .map(|t| t.name.as_str())
+        .collect();
+    if stale.is_empty() {
+        return Ok(false);
+    }
+    let mut seen: BTreeSet<MemberRef> = BTreeSet::new();
+    let mut work: Vec<MemberRef> = props.iter().map(|p| p.member).collect();
+    while let Some(m) = work.pop() {
+        if !seen.insert(m) {
+            continue;
+        }
+        for i in cb.member_dependencies(m)? {
+            if i.kind == Kind::Term && stale.contains(i.name.as_str()) {
+                return Ok(true);
+            }
+            work.push(MemberRef {
+                hash: i.hash,
+                idx: i.idx,
+            });
+        }
+    }
+    Ok(false)
+}
+
 fn picked(len: usize, max: usize) -> Vec<usize> {
     if len <= max {
         (0..len).collect()
@@ -408,6 +442,11 @@ pub fn adequacy(
                         Status::Passed => {}
                     }
                 }
+            }
+            // A property that reaches the subject only through a definition the mutant broke
+            // (it keeps its old version, in `todo`) never ran the mutant there: not a survivor.
+            if reaches_todo(cb, &props, &todo)? {
+                return Ok(Tried::Dropped);
             }
             Ok(Tried::Ran { killed: false })
         })??;

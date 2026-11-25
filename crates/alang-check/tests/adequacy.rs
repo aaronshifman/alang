@@ -438,3 +438,29 @@ fn an_assumption_misses_the_cache() {
     let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
     assert!(a.unrun > 0, "served from the cache: {a:#?}");
 }
+
+/// A law that reaches its target only through a caller does not see a mutant that breaks that
+/// caller (the caller keeps its old version and goes to `todo`): such a mutant is dropped, not
+/// reported as a survivor.
+#[test]
+fn a_mutant_that_breaks_the_laws_path_does_not_survive() {
+    let mut c = cb("(def tag (fn (c n) (Pair c (+ n 1))))
+(def bump (fn (x) (match (tag #\\a x) ((Pair _ m) m))))
+(law bump-adds (fn (x) (eq (bump x) (+ x 1))))");
+    let a = adequacy(&mut c, "bump-adds", Some("tag"), &AdequacyConfig::default()).unwrap();
+    accounted(&c, &a);
+    // (+ c 1) makes c an Int, which bump's (tag #\a x) cannot pass: bump breaks, so the law
+    // would still run the original tag.
+    assert!(
+        a.survived
+            .iter()
+            .all(|s| !s.mutant_source.contains("(+ c 1)")),
+        "{a:#?}"
+    );
+    // (Pair n (+ n 1)) fits bump and differs only where the law does not look: a survivor.
+    assert_eq!(a.survived.len(), 1, "{a:#?}");
+    assert!(
+        a.survived[0].mutant_source.contains("(Pair n (+ n 1))"),
+        "{a:#?}"
+    );
+}

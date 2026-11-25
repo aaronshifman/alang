@@ -129,9 +129,13 @@ impl DebugHook {
         let mut shared = Ok(());
         for (k, g) in m.globals.iter().enumerate() {
             // Computed base globals are shared; the others are recomputed by the sub-run.
-            if let GState::Done(w) = *g {
-                shared = shared.and_then(|()| sub.heap.inc(w));
-                sub.globals[k] = GState::Done(w);
+            if let GState::Done(w) = *g
+                && shared.is_ok()
+            {
+                shared = sub.heap.inc(w);
+                if shared.is_ok() {
+                    sub.globals[k] = GState::Done(w);
+                }
             }
         }
         let out = match shared {

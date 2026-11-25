@@ -230,3 +230,41 @@ fn a_spec_property_s_frame_sees_its_wrapper_s_binders() {
     let used: Vec<bool> = probe.scope.iter().map(|(_, _, u)| *u).collect();
     assert_eq!(used, [false, true, true]);
 }
+
+#[test]
+fn objects_the_paused_program_freed_do_not_make_new_state_look_old() {
+    // The strings are freed before g runs, so the heap has free slots below the watermark.
+    let (cb, mut s, _, e) = session_cb(
+        "(def g (fn (n) (+ n 0)))",
+        "(g (string-length (string-append (show 12345) (show 678))))",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    assert_eq!(
+        eval_at(
+            &cb,
+            &e,
+            &mut s,
+            0,
+            "(let ((r (ref 1)) (u (ref-set! r 5))) (ref-get r))"
+        )
+        .unwrap(),
+        "5"
+    );
+    // The set-aside slots are reusable again once the eval is done.
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 8"]);
+}
+
+#[test]
+fn an_unconstrained_type_prints_as_unit() {
+    let (cb, mut s, _, _) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let site = s.frame_site(None, 0).unwrap();
+    let (h, i) = site.member.unwrap();
+    let cx = cb.eval_context().unwrap();
+    let p = cb
+        .debug_probe(&cx, ProbeAt::Member(h, i), site.node, "(fn (z) z)")
+        .unwrap();
+    assert_eq!(p.type_text, "(-> Unit Unit)");
+}

@@ -64,8 +64,10 @@ pub struct Heap {
     live: usize,
     /// The approximate size of the live objects, in words (see [`Obj::words`]).
     words: usize,
-    /// Test-only: never reuse a freed slot.
+    /// Never reuse a freed slot (tests; a debugger's sub-run).
     no_reuse: bool,
+    /// The free slots set aside while `no_reuse` is on (`set_no_reuse`).
+    set_aside: Vec<usize>,
 }
 
 impl Obj {
@@ -113,8 +115,15 @@ impl Heap {
     }
 
     /// Turns slot reuse off (or back on), returning the old setting. A debugger's sub-run turns
-    /// it off so that every object it makes is above the `watermark`.
+    /// it off so that every object it makes is above the `watermark`: the slots already free
+    /// are set aside (nothing is freed into the free list while it is off) and come back when
+    /// reuse is turned on again.
     pub fn set_no_reuse(&mut self, on: bool) -> bool {
+        if on {
+            self.set_aside.append(&mut self.free);
+        } else {
+            self.free.append(&mut self.set_aside);
+        }
         std::mem::replace(&mut self.no_reuse, on)
     }
 

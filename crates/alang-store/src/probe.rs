@@ -28,7 +28,8 @@ pub struct Probe {
     /// The binders in scope, outermost first (the lambdas' order), with their source names and
     /// whether EXPR uses each.
     pub scope: Vec<(Binder, String, bool)>,
-    /// EXPR's type, as `typeof` prints types.
+    /// EXPR's type, as `typeof` prints types. EXPR is not generalized (it is a lambda's
+    /// argument in the probe), so a type variable nothing constrains prints as `Unit`.
     pub type_text: String,
 }
 

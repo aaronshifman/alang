@@ -450,6 +450,7 @@ impl<'e> Checker<'e> {
             .map(|b| b.name.as_str())
             .chain(self.batch.keys().map(String::as_str))
             .chain(env.globals.keys().map(String::as_str))
+            .chain(env.ops.keys().map(String::as_str))
             .chain(env.builtins.keys().map(String::as_str))
             .collect();
         Err(unknown_name(

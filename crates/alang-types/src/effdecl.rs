@@ -33,6 +33,14 @@ fn check_effect(env: &mut Env, d: &EffectDecl, errs: &mut Vec<Diagnostic>) {
         errs.push(duplicate_type(&d.name, &path));
         return;
     }
+    check_head(d, errs);
+    let ops = check_ops(env, d, errs);
+    register(env, d, ops);
+}
+
+/// The parameters are distinct, and there is an operation.
+fn check_head(d: &EffectDecl, errs: &mut Vec<Diagnostic>) {
+    let path = AstPath::root(d.name.clone());
     let mut seen = HashSet::new();
     for (i, p) in d.params.iter().enumerate() {
         if !seen.insert(p) {
@@ -61,7 +69,26 @@ fn check_effect(env: &mut Env, d: &EffectDecl, errs: &mut Vec<Diagnostic>) {
             )),
         );
     }
+}
 
+/// Adds the effect and its operations to `env`, replacing any placeholder.
+fn register(env: &mut Env, d: &EffectDecl, ops: Vec<OpInfo>) {
+    for (index, o) in ops.iter().enumerate() {
+        env.ops.insert(o.name.clone(), (d.name.clone(), index));
+    }
+    env.effect_decls.insert(
+        d.name.clone(),
+        EffectInfo {
+            name: d.name.clone(),
+            params: d.params.clone(),
+            ops,
+        },
+    );
+}
+
+/// The operations that check, in declaration order.
+fn check_ops(env: &Env, d: &EffectDecl, errs: &mut Vec<Diagnostic>) -> Vec<OpInfo> {
+    let path = AstPath::root(d.name.clone());
     let label = ULabel {
         name: d.name.clone(),
         args: (0..d.params.len() as u32).map(Ty::Gen).collect(),
@@ -125,10 +152,11 @@ fn check_effect(env: &mut Env, d: &EffectDecl, errs: &mut Vec<Diagnostic>) {
             errs.push(
                 Diagnostic::new(
                     "parse.bad_form",
-                    "not a valid operation: expected (OP : (-> ARG ... RESULT))",
+                    "not a valid operation: its type is not an arrow",
                 )
                 .at_path(&opath)
-                .hint("operations are monomorphic beyond the effect's parameters"),
+                .expected("(OP : (-> ARG ... RESULT))")
+                .hint("an operation's type is an arrow, (-> ARG ... RESULT)"),
             );
             continue;
         };
@@ -157,17 +185,7 @@ fn check_effect(env: &mut Env, d: &EffectDecl, errs: &mut Vec<Diagnostic>) {
             result,
         });
     }
-    for (index, o) in ops.iter().enumerate() {
-        env.ops.insert(o.name.clone(), (d.name.clone(), index));
-    }
-    env.effect_decls.insert(
-        d.name.clone(),
-        EffectInfo {
-            name: d.name.clone(),
-            params: d.params.clone(),
-            ops,
-        },
-    );
+    ops
 }
 
 /// H5: `forall p… ρ1…ρ(n-1) ρ. A1 -[ρ1]-> … An -[E p… | ρ]-> R`, or `Unit -[E p… | ρ]-> R` with
@@ -254,43 +272,52 @@ impl Decl<'_> {
                 for c in &d.ctors {
                     match c {
                         CtorDecl::Plain { fields, .. } => {
-                            fields.iter().for_each(|f| type_names(f, &mut out))
+                            fields.iter().for_each(|f| type_names(f, true, &mut out))
                         }
-                        CtorDecl::Gadt { sig, .. } => type_names(sig, &mut out),
+                        CtorDecl::Gadt { sig, .. } => type_names(sig, true, &mut out),
                     }
                 }
             }
-            Decl::Effect(e) => e.ops.iter().for_each(|o| type_names(&o.sig, &mut out)),
+            // A `!` in an operation's type is `type.misplaced_effect`; its labels make no edges, so
+            // that error is the one reported.
+            Decl::Effect(e) => e
+                .ops
+                .iter()
+                .for_each(|o| type_names(&o.sig, false, &mut out)),
         }
         out
     }
 }
 
-fn type_names(t: &SType, out: &mut BTreeSet<String>) {
+/// The type and effect names in `t`; with `eff_rows` false, the labels of `(! ROW T)` are left
+/// out.
+fn type_names(t: &SType, eff_rows: bool, out: &mut BTreeSet<String>) {
     match t {
         SType::Var(_) => {}
         SType::Con(n, args) => {
             out.insert(n.clone());
-            args.iter().for_each(|a| type_names(a, out));
+            args.iter().for_each(|a| type_names(a, eff_rows, out));
         }
         SType::Fun(args, r) => {
-            args.iter().for_each(|a| type_names(a, out));
-            type_names(r, out);
+            args.iter().for_each(|a| type_names(a, eff_rows, out));
+            type_names(r, eff_rows, out);
         }
-        SType::Forall(_, b) => type_names(b, out),
+        SType::Forall(_, b) => type_names(b, eff_rows, out),
         SType::Eff(r, b) => {
-            row_names(r, out);
-            type_names(b, out);
+            if eff_rows {
+                row_names(r, eff_rows, out);
+            }
+            type_names(b, eff_rows, out);
         }
-        SType::Row(r) => row_names(r, out),
+        SType::Row(r) => row_names(r, eff_rows, out),
     }
 }
 
-fn row_names(r: &alang_syntax::EffRow, out: &mut BTreeSet<String>) {
+fn row_names(r: &alang_syntax::EffRow, eff_rows: bool, out: &mut BTreeSet<String>) {
     for l in &r.labels {
         if let EffLabel::User(n, args) = l {
             out.insert(n.clone());
-            args.iter().for_each(|a| type_names(a, out));
+            args.iter().for_each(|a| type_names(a, eff_rows, out));
         }
     }
 }
@@ -301,9 +328,9 @@ fn row_names(r: &alang_syntax::EffRow, out: &mut BTreeSet<String>) {
 /// are checked together, in source order, so a batch without effects is one `check_data_batch`.
 pub(crate) fn check_type_decls(env: &mut Env, forms: &[TopLevel]) -> Vec<Diagnostic> {
     let mut errs = Vec::new();
-    // A data type and an effect share the type namespace. Same-kind duplicates are left to
-    // `check_data_batch`/`check_effect_batch`; a clash across kinds is reported here, at the
-    // later one, so the dependency graph below has one declaration per name.
+    // A data type and an effect share the type namespace. Duplicates among data types are left
+    // to `check_data_batch`; a clash that involves an effect is reported here, at the effect or
+    // the later declaration, so the dependency graph below has one declaration per name.
     let mut decls: Vec<Decl> = Vec::new();
     for f in forms {
         let d = match f {
@@ -311,9 +338,12 @@ pub(crate) fn check_type_decls(env: &mut Env, forms: &[TopLevel]) -> Vec<Diagnos
             TopLevel::Effect(e) => Decl::Effect(e),
             TopLevel::Def(_) => continue,
         };
-        let clash = decls.iter().any(|o| {
-            o.name() == d.name() && (matches!(o, Decl::Effect(_)) || matches!(d, Decl::Effect(_)))
-        });
+        let effect = matches!(d, Decl::Effect(_));
+        let clash = decls
+            .iter()
+            .any(|o| o.name() == d.name() && (effect || matches!(o, Decl::Effect(_))))
+            || (effect
+                && (env.types.contains_key(d.name()) || env.effect_decls.contains_key(d.name())));
         if clash {
             errs.push(duplicate_type(d.name(), &AstPath::root(d.name())));
         } else {
@@ -341,20 +371,17 @@ pub(crate) fn check_type_decls(env: &mut Env, forms: &[TopLevel]) -> Vec<Diagnos
                 .collect()
         })
         .collect();
-    let mut run: Vec<usize> = Vec::new();
-    let flush = |env: &mut Env, run: &mut Vec<usize>, errs: &mut Vec<Diagnostic>| {
-        run.sort();
-        let datas: Vec<DataDecl> = run
-            .drain(..)
+    let datas_of = |ix: &[usize]| -> Vec<DataDecl> {
+        let mut ix = ix.to_vec();
+        ix.sort();
+        ix.into_iter()
             .filter_map(|i| match decls[i] {
                 Decl::Data(d) => Some(d.clone()),
                 Decl::Effect(_) => None,
             })
-            .collect();
-        if !datas.is_empty() {
-            errs.extend(check_data_batch(env, &datas));
-        }
+            .collect()
     };
+    let mut run: Vec<usize> = Vec::new();
     for scc in crate::program::sccs(&deps) {
         let effects: Vec<&EffectDecl> = scc
             .iter()
@@ -367,11 +394,25 @@ pub(crate) fn check_type_decls(env: &mut Env, forms: &[TopLevel]) -> Vec<Diagnos
             run.extend(scc);
             continue;
         }
-        flush(env, &mut run, &mut errs);
+        if !run.is_empty() {
+            errs.extend(check_data_batch(env, &datas_of(&run)));
+            run.clear();
+        }
         let recursive = scc.len() > 1 || deps[scc[0]].contains(&scc[0]);
         if !recursive {
             errs.extend(check_effect_batch(env, &[effects[0].clone()]));
             continue;
+        }
+        // The cycle is checked as if it were allowed, with each effect declared first (as data
+        // types are), so nothing cascades: the only new error is the cycle itself.
+        for e in &effects {
+            check_head(e, &mut errs);
+            register(env, e, vec![]);
+        }
+        errs.extend(check_data_batch(env, &datas_of(&scc)));
+        for e in &effects {
+            let ops = check_ops(env, e, &mut errs);
+            register(env, e, ops);
         }
         let via: Vec<&str> = scc.iter().map(|&i| decls[i].name()).collect();
         for e in &effects {
@@ -393,17 +434,24 @@ pub(crate) fn check_type_decls(env: &mut Env, forms: &[TopLevel]) -> Vec<Diagnos
                 ),
             );
         }
-        // The data types of the cycle are registered so references to them don't cascade.
-        // Their own diagnostics (an unknown effect, at least) only repeat the cycle.
-        let datas: Vec<DataDecl> = scc
-            .iter()
-            .filter_map(|&i| match decls[i] {
-                Decl::Data(d) => Some(d.clone()),
-                Decl::Effect(_) => None,
-            })
-            .collect();
-        let _ = check_data_batch(env, &datas);
     }
-    flush(env, &mut run, &mut errs);
+    if !run.is_empty() {
+        errs.extend(check_data_batch(env, &datas_of(&run)));
+    }
+    // In source order: by the declaration each diagnostic's path starts at.
+    let position = |d: &Diagnostic| {
+        let root = d
+            .path
+            .as_deref()
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        forms
+            .iter()
+            .position(|f| f.name() == root)
+            .unwrap_or(usize::MAX)
+    };
+    errs.sort_by_key(position);
     errs
 }

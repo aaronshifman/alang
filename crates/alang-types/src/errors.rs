@@ -74,7 +74,9 @@ pub(crate) fn unify_error(
                 .rsplit('/')
                 .next()
                 .is_some_and(|s| s.starts_with("arg["));
-            if at_arg {
+            if builtin_only(tvs, &x, &y) || builtin_only(tvs, &y, &x) {
+                d.hint(BUILTIN_ONLY)
+            } else if at_arg {
                 d.hint(format!(
                     "the function passed here may do {ys}, but the parameter's type allows only {xs}"
                 ))
@@ -95,6 +97,17 @@ pub(crate) fn unify_error(
     }
 }
 
+const BUILTIN_ONLY: &str = "arrows in an operation's arguments or result, and in data fields, \
+                            allow only built-in effects; handle the user effect inside the function";
+
+/// `allowed` is the closed row of every built-in effect, the row of an arrow written without `!`
+/// inside an operation's type or a data field (U2), and `found` has a user effect, which no such
+/// arrow allows.
+fn builtin_only(tvs: &Tvs, allowed: &Ty, found: &Ty) -> bool {
+    let (l, u, tail) = tvs.row_parts(allowed);
+    l == Labels::ALL && u.is_empty() && tail.is_none() && !tvs.row_parts(found).1.is_empty()
+}
+
 /// A call (or reference) whose effects the context does not allow.
 pub(crate) fn effect_error(
     tvs: &Tvs,
@@ -111,7 +124,9 @@ pub(crate) fn effect_error(
     let mut hint = "add the effects to the enclosing annotation's row, e.g. (! [io] T), or write \
                     its arrow without ! so they are inferred"
         .to_string();
-    if extra.contains(Labels::DIV) {
+    if builtin_only(tvs, ctx, row) {
+        hint = BUILTIN_ONLY.to_string();
+    } else if extra.contains(Labels::DIV) {
         hint.push_str(
             "; if it terminates, `(assume-total NAME)` removes div; define the claim before code \
              that relies on it",

@@ -164,3 +164,196 @@ fn an_operation_clashes_with_built_ins_and_other_effects_operations() {
         pairs(&[("resolve.duplicate_def", "F/op[0]")])
     );
 }
+
+fn diags(src: &str) -> Vec<alang_syntax::Diagnostic> {
+    check_program(&Env::new(), &parse_program(src).unwrap())
+        .err()
+        .unwrap_or_else(|| panic!("{src}: expected errors"))
+}
+
+fn errors_in(env: &Env, src: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = check_program(env, &parse_program(src).unwrap())
+        .err()
+        .unwrap_or_else(|| panic!("{src}: expected errors"))
+        .into_iter()
+        .map(|d| (d.code, d.path.unwrap_or_default()))
+        .collect();
+    v.sort();
+    v
+}
+
+fn stored(src: &str) -> Env {
+    run(src).unwrap_or_else(|e| panic!("{src}: {e:?}")).env
+}
+
+fn hint_of(src: &str, code: &str) -> String {
+    diags(src)
+        .into_iter()
+        .find(|d| d.code == code)
+        .unwrap_or_else(|| panic!("{src}: no {code}"))
+        .hint
+        .unwrap_or_default()
+}
+
+#[test]
+fn an_effect_may_not_take_a_known_type_or_effect_name() {
+    assert_eq!(
+        errors("(effect Int (op : (-> Int)))"),
+        pairs(&[("resolve.duplicate_type", "Int")])
+    );
+    let env = stored("(data Box (MkBox Int))\n(effect Log (log : (-> String Unit)))");
+    assert_eq!(
+        errors_in(&env, "(effect Box (op : (-> Int)))"),
+        pairs(&[("resolve.duplicate_type", "Box")])
+    );
+    assert_eq!(
+        errors_in(&env, "(effect Log (op : (-> Int)))"),
+        pairs(&[("resolve.duplicate_type", "Log")])
+    );
+    assert_eq!(
+        errors_in(&env, "(data Log (MkLog))"),
+        pairs(&[("resolve.duplicate_type", "Log")])
+    );
+}
+
+#[test]
+fn an_operation_clashes_with_stored_definitions_and_operations() {
+    let env = stored("(effect Log (log : (-> String Unit)))\n(def taken 1)");
+    assert_eq!(
+        errors_in(&env, "(effect E (taken : (-> Int)))"),
+        pairs(&[("resolve.duplicate_def", "E/op[0]")])
+    );
+    assert_eq!(
+        errors_in(&env, "(effect E (log : (-> Int)))"),
+        pairs(&[("resolve.duplicate_def", "E/op[0]")])
+    );
+    assert_eq!(
+        errors_in(&env, "(def log 1)"),
+        pairs(&[("resolve.duplicate_def", "log")])
+    );
+}
+
+#[test]
+fn a_recursive_effect_is_the_only_error_it_causes() {
+    assert_eq!(
+        errors(
+            "(effect A (a : (-> B Int)))\n\
+             (data B (MkB (-> Int (! [A] Int))))\n\
+             (data C (MkC (-> Int (! [A] Int))))\n\
+             (def f a)"
+        ),
+        pairs(&[("type.recursive_effect", "A")])
+    );
+}
+
+#[test]
+fn effects_may_not_recur_through_each_other() {
+    assert_eq!(
+        errors(
+            "(effect A (a : (-> DA Int)))\n\
+             (data DA (MkDA (-> Int (! [B] Int))))\n\
+             (effect B (b : (-> DB Int)))\n\
+             (data DB (MkDB (-> Int (! [A] Int))))"
+        ),
+        pairs(&[
+            ("type.recursive_effect", "A"),
+            ("type.recursive_effect", "B")
+        ])
+    );
+}
+
+#[test]
+fn effects_may_not_recur_through_a_label_in_a_data_argument() {
+    assert_eq!(
+        errors(
+            "(data (L a) (N) (K a (L a)))\n\
+             (effect R (op : (-> D Int)))\n\
+             (data D (MkD (L (-> Int (! [R] Int)))))"
+        ),
+        pairs(&[("type.recursive_effect", "R")])
+    );
+}
+
+#[test]
+fn a_written_row_in_an_operation_is_misplaced_not_recursive() {
+    assert_eq!(
+        errors("(effect E (op : (-> (-> Int (! [E] Int)) Int)))"),
+        pairs(&[("type.misplaced_effect", "E/op[0]/sig/arg[0]/result")])
+    );
+}
+
+#[test]
+fn a_local_shadows_an_operation() {
+    assert_eq!(
+        types(&format!("{STATE}(def f (fn (get) (+ get 1)))")),
+        pairs(&[("f", "(-> Int Int)")])
+    );
+}
+
+#[test]
+fn operation_schemes_quantify_the_effect_parameters() {
+    let env = stored("(effect (E a) (op : (-> a Int a)))\n(effect (U a) (u : (-> Int)))");
+    let scheme = |n: &str| {
+        let (e, i) = env.op(n).unwrap();
+        type_text(&e.ops[i].scheme.to_surface())
+    };
+    assert_eq!(scheme("op"), "(forall (a) (-> a Int (! [(E a)] a)))");
+    assert_eq!(scheme("u"), "(forall (a) (-> Unit (! [(U a)] Int)))");
+}
+
+#[test]
+fn an_operation_reference_is_core_op() {
+    let checked = run(&format!("{STATE}(def g get)")).unwrap();
+    assert!(
+        matches!(
+            &checked.defs[0].body,
+            Core::Op { effect, index: 0, .. } if effect == "State"
+        ),
+        "{:?}",
+        checked.defs[0].body
+    );
+}
+
+#[test]
+fn hints_for_misused_names_and_rows() {
+    assert!(
+        hint_of(
+            &format!("{STATE}(def f (fn () (gte)))"),
+            "resolve.unknown_var"
+        )
+        .contains("get")
+    );
+    assert!(
+        hint_of(
+            &format!("{ASK}(def f : (-> Ask Int) (fn (x) 1))"),
+            "resolve.unknown_type"
+        )
+        .contains("(! [Ask] T)")
+    );
+    assert!(
+        hint_of(
+            "(def f : (-> Unit (! [Int] Int)) (fn () 1))",
+            "type.unknown_effect"
+        )
+        .contains("is a type, not an effect")
+    );
+    assert!(
+        hint_of(
+            &format!(
+                "{ASK}(effect E (op : (-> (-> Int Int) Int)))\n(def f (fn () (op (fn (x) (ask)))))"
+            ),
+            "type.effect_mismatch"
+        )
+        .contains("only built-in effects")
+    );
+}
+
+#[test]
+fn type_declaration_errors_follow_source_order() {
+    let src = "(effect E (op : (-> D Int)) (op2 : (-> Zz Int)))\n(data D (MkD Qq))";
+    let paths: Vec<String> = diags(src)
+        .into_iter()
+        .map(|d| d.path.unwrap_or_default())
+        .collect();
+    assert_eq!(paths, vec!["E/op[1]/sig/arg[0]", "D/ctor[0]/field[0]"]);
+}

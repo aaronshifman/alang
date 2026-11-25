@@ -99,6 +99,11 @@ pub fn convert_type(
             let Some(info) = env.types.get(n) else {
                 let d = Diagnostic::new("resolve.unknown_type", format!("unknown type `{n}`"))
                     .at_path(path);
+                if env.effect_decls.contains_key(n) {
+                    return Err(
+                        d.hint(format!("`{n}` is an effect; name it in a row: (! [{n}] T)"))
+                    );
+                }
                 return Err(match suggest(n, env.types.keys().map(String::as_str)) {
                     Some(s) => d.hint(format!("did you mean `{s}`?")),
                     None => d,
@@ -212,6 +217,12 @@ fn convert_row(
                 let Some(info) = env.effect(n) else {
                     let d = Diagnostic::new("type.unknown_effect", format!("unknown effect `{n}`"))
                         .at_path(path);
+                    if env.types.contains_key(n) {
+                        return Err(d.hint(format!(
+                            "`{n}` is a type, not an effect; a row names effects, declared \
+                             with (effect NAME (OP : (-> ARG ... RESULT)) ...)"
+                        )));
+                    }
                     return Err(
                         match suggest(n, env.effect_decls.keys().map(String::as_str)) {
                             Some(s) => d.hint(format!("did you mean `{s}`?")),

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use alang_lower::{BlockId, Fun, FunId, Var};
 use alang_store::{NO_NODE, NodeId, SourceMap};
 
-use super::{DebugError, Location, Maps, Mode, Report, Start, Stop};
+use super::{DebugError, Location, Maps, Mode, Report, Start, Stop, TaskFrames};
 use crate::budget::{Budget, Config, Fault};
 use crate::locate::trace_lines;
 use crate::machine::{CapturedIo, Hook, Io, Machine, Outcome, Ret};
@@ -25,6 +25,10 @@ pub(crate) type Reply<T> = Sender<Result<T, DebugError>>;
 pub(crate) enum Cmd {
     /// Resume; the reply is the next stop.
     Step(Mode, Reply<Report>),
+    /// Sets or clears the breakpoint on a function's entry.
+    Break(FunId, bool, Reply<()>),
+    /// Every live task's frames.
+    Frames(Reply<Vec<TaskFrames>>),
     End,
 }
 
@@ -79,6 +83,10 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         finish_into: None,
         pending_return: false,
         breaks: HashSet::new(),
+        top: Top {
+            node: NO_NODE,
+            finished: true,
+        },
         passed: HashMap::new(),
         // Without arguments there is nothing to hold for.
         holding: hold && args.is_some(),
@@ -109,8 +117,16 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
     }
 }
 
+/// The paused task's top frame: the node it is at, and whether the statement before its pc has
+/// finished (paused between statements) or is still running (paused inside it, at a fault).
+#[derive(Clone, Copy)]
+pub(super) struct Top {
+    pub(super) node: NodeId,
+    pub(super) finished: bool,
+}
+
 pub(crate) struct DebugHook {
-    maps: Arc<Maps>,
+    pub(super) maps: Arc<Maps>,
     cmds: Receiver<Cmd>,
     /// Where the next stop goes: the reply of the step command that resumed the run.
     reply: Option<Reply<Report>>,
@@ -123,6 +139,8 @@ pub(crate) struct DebugHook {
     /// `finish` ended without a value: the next stop reports `Returned`.
     pending_return: bool,
     breaks: HashSet<FunId>,
+    /// Where the paused task's top frame is.
+    pub(super) top: Top,
     /// Per task: the frame serial, block, pc and the last mark index already passed there.
     /// A parked `Retry` (await, sleep, send, recv, a global another task computes) rewinds the
     /// pc, so `before` sees the same instruction again; its marks must not stop twice. (Jumps
@@ -167,6 +185,17 @@ impl DebugHook {
                     self.reply = Some(reply);
                     self.resume(m, mode);
                     return Ok(());
+                }
+                Ok(Cmd::Break(fun, enable, reply)) => {
+                    if enable {
+                        self.breaks.insert(fun);
+                    } else {
+                        self.breaks.remove(&fun);
+                    }
+                    let _ = reply.send(Ok(()));
+                }
+                Ok(Cmd::Frames(reply)) => {
+                    let _ = reply.send(Ok(self.frames(m)));
                 }
                 Ok(Cmd::End) | Err(_) => return Err(ended()),
             }
@@ -242,7 +271,7 @@ fn task_site(m: &Machine) -> Option<String> {
 }
 
 /// A location in `task` at `node` of `map` (or just `name`, without one).
-fn at(
+pub(super) fn at(
     task: TaskId,
     spawned_in: Option<String>,
     map: Option<&SourceMap>,
@@ -309,6 +338,10 @@ impl Hook for DebugHook {
                 };
             self.passed.insert(t, (serial, block, pc, k));
             if want {
+                self.top = Top {
+                    node,
+                    finished: true,
+                };
                 let location = self.location(m, fun, node);
                 let stop = self.stop_at(location);
                 self.pause(m, stop, false)?;
@@ -345,6 +378,10 @@ impl Hook for DebugHook {
                 });
                 let value = show_bounded(&m.heap, prog, w, RETURNED_BYTES, &mut budget)
                     .unwrap_or_else(|_| "…".into());
+                self.top = Top {
+                    node,
+                    finished: true,
+                };
                 let location = self.location(m, fun, node);
                 self.pause(
                     m,
@@ -367,6 +404,13 @@ impl Hook for DebugHook {
     fn fault(&mut self, m: &mut Machine, f: &Fault) -> Result<(), Fault> {
         let last = f.ends_run() || m.cur == 0;
         self.pending_return = false;
+        let node = m.frames.last().map_or(NO_NODE, |fr| {
+            m.prog.funs[fr.fun as usize].origin_before(fr.block, fr.pc)
+        });
+        self.top = Top {
+            node,
+            finished: false,
+        };
         let stop = self.fault_stop(m, f, last);
         self.pause(m, stop, last)?;
         // The faulting task unwinds: none of its frames will return, so a `finish` from here

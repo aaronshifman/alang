@@ -2,6 +2,7 @@
 //! `DebugHook` that pauses before source nodes and serves commands while paused.
 
 mod hook;
+mod inspect;
 mod maps;
 
 use std::sync::Arc;
@@ -9,7 +10,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use alang_lower::Program;
+use alang_lower::{Lowered, Program};
+use alang_store::Hash;
 use alang_syntax::Diagnostic;
 
 use crate::budget::{Config, Fault};
@@ -82,6 +84,27 @@ pub enum Stop {
         backtrace: Vec<String>,
         last: bool,
     },
+}
+
+/// One task's frames while paused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskFrames {
+    pub task: u32,
+    pub spawned_in: Option<String>,
+    /// The task the session is paused in.
+    pub current: bool,
+    /// Innermost first.
+    pub frames: Vec<FrameInfo>,
+    /// Frames left out between the 48 innermost and 16 outermost (A12).
+    pub elided: usize,
+}
+
+/// A frame: where it is, and the locals in scope there by source name (`<moved>`: a reference
+/// the frame no longer owns), outermost first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameInfo {
+    pub location: Location,
+    pub locals: Vec<(String, String)>,
 }
 
 /// A stop, and the output the program wrote since the previous one.
@@ -181,6 +204,29 @@ impl Session {
     pub fn step(&mut self, mode: Mode) -> Result<Report, DebugError> {
         let r = self.ask(|reply| Cmd::Step(mode, reply))?;
         Ok(self.stopped(r))
+    }
+
+    /// Stops on every entry to `member` (A10): the body of its function, or of its initializer
+    /// for a constant. Returns whether the program reaches it; a member it doesn't is accepted
+    /// and kept nowhere.
+    pub fn set_break(&mut self, member: (Hash, u32), enable: bool) -> Result<bool, DebugError> {
+        if self.ended {
+            return Err(DebugError::Ended);
+        }
+        let fun = match self.prog.members.get(&member) {
+            Some(Lowered::Fun { id, .. }) => *id,
+            Some(Lowered::Caf(g)) => self.prog.globals[*g as usize].init,
+            None => return Ok(false),
+        };
+        self.ask(|reply| Cmd::Break(fun, enable, reply))?;
+        Ok(true)
+    }
+
+    /// Every live task's frames (A11, A12). A run whose final fault reached the root without the
+    /// hook seeing it raised (`Stop::Fault { last: true }` from a scope's close) has no frames
+    /// left: its thread has exited, and this is `Ended`.
+    pub fn frames(&mut self) -> Result<Vec<TaskFrames>, DebugError> {
+        self.ask(Cmd::Frames)
     }
 
     /// Ends the session and stops its thread.

@@ -7,7 +7,7 @@ use alang_syntax::{Arm, AstPath, Diagnostic, Expr, Lit, Pattern, Type as SType};
 use crate::annot::{VarKind, convert_type};
 use crate::builtins::HEAP_READS;
 use crate::core::{CPat, Core, CoreArm, LocalId};
-use crate::effects::Labels;
+use crate::effects::{Labels, RowLabels};
 use crate::env::Env;
 use crate::env::OPAQUE_TYPES;
 use crate::errors::{ctor_arity, duplicate_binding, effect_error, unify_error, unknown_name};
@@ -187,17 +187,18 @@ impl<'e> Checker<'e> {
         if let ((l1, u1, Some(Ty::Skolem(a, _))), (l2, u2, Some(Ty::Skolem(b, _)))) =
             (self.tvs.row_parts(row), self.tvs.row_parts(&ctx))
             && a == b
-            && l2.contains(l1)
-            && u1.iter().all(|x| u2.iter().any(|y| y.name == x.name))
         {
-            // The common user labels' arguments must agree (one label per name, H2).
-            let env = self.env;
-            let common = self
-                .tvs
-                .merge_duplicates(env, u1)
-                .and_then(|u1| Ok((u1, self.tvs.merge_duplicates(env, u2)?)))
-                .and_then(|(u1, u2)| self.tvs.unify_common(env, &u1, &u2));
-            return common.map_err(|e| effect_error(&self.tvs, &ctx, row, e, path));
+            let (r1, r2) = (RowLabels::new(l1, u1), RowLabels::new(l2, u2));
+            if r2.contains(&r1) {
+                // The common user labels' arguments must agree (one label per name, H2).
+                let env = self.env;
+                let common = self
+                    .tvs
+                    .merge_duplicates(env, r1.user)
+                    .and_then(|u1| Ok((u1, self.tvs.merge_duplicates(env, r2.user)?)))
+                    .and_then(|(u1, u2)| self.tvs.unify_common(env, &u1, &u2));
+                return common.map_err(|e| effect_error(&self.tvs, &ctx, row, e, path));
+            }
         }
         self.tvs
             .unify(self.env, &ctx, row)

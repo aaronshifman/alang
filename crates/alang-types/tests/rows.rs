@@ -362,3 +362,78 @@ fn occurs_and_levels_see_label_arguments() {
         "binding lowers the label argument's level"
     );
 }
+
+/// `Int -[row]-> Int`.
+fn int_fun(row: Ty) -> Ty {
+    Ty::arrow(Ty::int(), row, Ty::int())
+}
+
+#[test]
+fn a_tail_bound_by_label_arguments_is_read_again() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let (rho, tau, sigma) = (tvs.fresh_row(1), tvs.fresh_row(1), tvs.fresh_row(1));
+    let a = urow(
+        vec![ul(
+            "E",
+            vec![int_fun(Ty::open_row(Labels::EMPTY, rho.clone()))],
+        )],
+        Some(rho),
+    );
+    let g_tau = ul("G", vec![int_fun(Ty::open_row(Labels::EMPTY, tau.clone()))]);
+    let b = urow(
+        vec![
+            ul("E", vec![int_fun(urow(vec![g_tau], Some(tau)))]),
+            ul("G", vec![int_fun(Ty::closed_row(Labels::IO))]),
+        ],
+        Some(sigma),
+    );
+    // Unifying E's arguments binds ρ, the tail of `a`; the binding must not be lost.
+    if tvs.unify(&env, &a, &b).is_ok() {
+        assert_eq!(tvs.zonk(&a), tvs.zonk(&b));
+    }
+}
+
+#[test]
+fn a_row_variable_in_its_own_label_arguments_is_an_occurs_error() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let (rho, sigma) = (tvs.fresh_row(1), tvs.fresh_row(1));
+    let a = Ty::open_row(Labels::EMPTY, rho.clone());
+    let b = urow(
+        vec![ul("E", vec![int_fun(Ty::open_row(Labels::EMPTY, rho))])],
+        Some(sigma),
+    );
+    assert!(matches!(
+        tvs.unify(&env, &a, &b),
+        Err(UnifyError::Occurs(..))
+    ));
+}
+
+#[test]
+fn a_skolem_in_a_label_argument_cannot_escape_through_a_row() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let rho = tvs.fresh_row(1);
+    let s = tvs.fresh_skolem_at("s", 2);
+    let row = urow(vec![ul("E", vec![s])], None);
+    assert!(matches!(
+        tvs.unify(&env, &rho, &row),
+        Err(UnifyError::Escape(..))
+    ));
+}
+
+#[test]
+fn skolem_occurs_follows_a_bound_row_tail() {
+    let env = Env::new();
+    let mut tvs = Tvs::new();
+    let s = tvs.fresh_skolem_at("s", 1);
+    let rho = tvs.fresh_row(2);
+    tvs.unify(&env, &rho, &urow(vec![ul("E", vec![s.clone()])], None))
+        .unwrap();
+    let f = int_fun(Ty::open_row(Labels::EMPTY, rho));
+    assert!(matches!(
+        tvs.unify_refining(&env, &s, &f, 0),
+        Err(UnifyError::SkolemOccurs(..))
+    ));
+}

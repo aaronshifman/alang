@@ -67,7 +67,8 @@ impl Ty {
     }
 
     /// `[labels user | tail]`. A tail that is itself a row is merged in: builtins by union, user
-    /// labels by name, keeping the first (outer) one when a name repeats (H2).
+    /// labels by name. When a name repeats, the first along the chain is kept: it is the
+    /// innermost handler's, and runtime semantics are innermost-wins (H2).
     pub fn open_row_with(labels: Labels, user: Vec<ULabel>, tail: Ty) -> Ty {
         match tail {
             Ty::Row(more, more_user, t) => {

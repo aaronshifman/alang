@@ -94,38 +94,37 @@ impl Tvs {
     }
 
     /// Unifies two rows by rewriting (after Leijen 2014): labels are a set, and each side may end
-    /// in a row variable. Row variables are bound without the GADT floor or escape checks: a row
-    /// holds no type of its own, so a local type equation can't leak through one. A user label's
-    /// arguments are types, and are unified with the full checks (H2).
+    /// in a row variable. A builtin-only row holds no type, so binding a row variable to one
+    /// skips the occurs, escape and GADT floor checks. A user label's arguments are types: they
+    /// are unified with the full checks (H2), and `bind_row` applies `bind`'s checks to a row
+    /// that carries user labels.
     fn unify_rows(&mut self, info: &dyn ConInfo, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
         // Unreachable by kinding: a row only ever meets a row (an arrow's row position, or a
         // row variable's binding). Reported as a plain mismatch rather than a panic.
         if !(self.is_row(a) && self.is_row(b)) {
             return Err(UnifyError::Mismatch(self.zonk(a), self.zonk(b)));
         }
-        let (la, ua, ta) = self.row_parts(a);
-        let (lb, ub, tb) = self.row_parts(b);
+        let (mut la, mut ua, mut ta) = self.row_parts(a);
+        let (mut lb, mut ub, mut tb) = self.row_parts(b);
         if matches!(ta, Some(Ty::RowGen(_))) || matches!(tb, Some(Ty::RowGen(_))) {
             panic!("RowGen reached unification; instantiate with subst_scheme first")
         }
         // One label per name (U3): a name met twice along one side's chain, or on both sides,
-        // has its arguments unified. With no user labels (the common case) this is free.
-        let touched = ua.len() > 1 || ub.len() > 1 || !(ua.is_empty() || ub.is_empty());
-        let ua = self.merge_duplicates(info, ua)?;
-        let ub = self.merge_duplicates(info, ub)?;
-        self.unify_common(info, &ua, &ub)?;
-        // Unifying label arguments may have bound a tail (a label argument can mention the row's
-        // own tail, inside an arrow), so read both rows again; their arguments now agree.
-        let (la, ua, ta, lb, ub, tb) = if touched {
-            let (la, ua, ta) = self.row_parts(a);
-            let (lb, ub, tb) = self.row_parts(b);
-            let ua = self.merge_duplicates(info, ua)?;
-            let ub = self.merge_duplicates(info, ub)?;
-            self.unify_common(info, &ua, &ub)?;
-            (la, ua, ta, lb, ub, tb)
-        } else {
-            (la, ua, ta, lb, ub, tb)
-        };
+        // has its arguments unified. That can bind a tail read above (a label argument may
+        // mention a row's own tail, inside an arrow), so read both rows again until neither
+        // tail is bound. With no user labels (the common case) none of this runs.
+        if !(ua.is_empty() && ub.is_empty()) {
+            loop {
+                ua = self.merge_duplicates(info, ua)?;
+                ub = self.merge_duplicates(info, ub)?;
+                self.unify_common(info, &ua, &ub)?;
+                if !self.tail_bound(&ta) && !self.tail_bound(&tb) {
+                    break;
+                }
+                (la, ua, ta) = self.row_parts(a);
+                (lb, ub, tb) = self.row_parts(b);
+            }
+        }
         let (la, lb) = (RowLabels::new(la, ua), RowLabels::new(lb, ub));
         let only_a = la.minus(&lb);
         let only_b = lb.minus(&la);
@@ -133,8 +132,8 @@ impl Tvs {
         let ta_is_tb = ta.is_some() && ta == tb;
         let ok = match (ta, tb) {
             (None, None) => same,
-            (Some(t), None) => self.close_tail(&t, &la, &lb),
-            (None, Some(t)) => self.close_tail(&t, &lb, &la),
+            (Some(t), None) => self.close_tail(&t, &la, &lb)?,
+            (None, Some(t)) => self.close_tail(&t, &lb, &la)?,
             // One tail: `[la | x] = [lb | x]`. Labels form a set (no duplicates, unlike Koka's
             // scoped labels), so this holds exactly when `x` has the labels only one side
             // names: `x := [la Δ lb | x']` is the most general solution. A rigid tail can't
@@ -145,7 +144,7 @@ impl Tvs {
                 same || match self.row_var(&x) {
                     Some(v) => {
                         let r = self.fresh_row(self.level(v));
-                        self.bind_row(v, only_a.union(&only_b).into_row(Some(r)));
+                        self.bind_row(v, only_a.union(&only_b).into_row(Some(r)))?;
                         true
                     }
                     None => false,
@@ -154,26 +153,27 @@ impl Tvs {
             (Some(x), Some(y)) => match (self.row_var(&x), self.row_var(&y)) {
                 (Some(vx), Some(vy)) if same => {
                     if self.level(vx) >= self.level(vy) {
-                        self.bind_row(vx, y)
+                        self.bind_row(vx, y)?
                     } else {
-                        self.bind_row(vy, x)
+                        self.bind_row(vy, x)?
                     }
                     true
                 }
+                // Bound one after the other, so the second check sees the first binding.
                 (Some(vx), Some(vy)) => {
                     let r = self.fresh_row(self.level(vx).min(self.level(vy)));
-                    self.bind_row(vx, only_b.into_row(Some(r.clone())));
-                    self.bind_row(vy, only_a.into_row(Some(r)));
+                    self.bind_row(vx, only_b.into_row(Some(r.clone())))?;
+                    self.bind_row(vy, only_a.into_row(Some(r)))?;
                     true
                 }
                 // A rigid tail (a skolem) can take no labels: what the other side lacks must
                 // come from the variable.
                 (Some(vx), None) if only_a.is_empty() => {
-                    self.bind_row(vx, only_b.into_row(Some(y)));
+                    self.bind_row(vx, only_b.into_row(Some(y)))?;
                     true
                 }
                 (None, Some(vy)) if only_b.is_empty() => {
-                    self.bind_row(vy, only_a.into_row(Some(x)));
+                    self.bind_row(vy, only_a.into_row(Some(x)))?;
                     true
                 }
                 _ => false,
@@ -183,6 +183,16 @@ impl Tvs {
             Ok(())
         } else {
             Err(UnifyError::EffectMismatch(self.zonk(a), self.zonk(b)))
+        }
+    }
+
+    /// Whether a tail read by `row_parts` has been bound since (by a variable binding or a local
+    /// equation).
+    fn tail_bound(&self, t: &Option<Ty>) -> bool {
+        match t {
+            Some(Ty::Var(v)) => self.vars[v.0 as usize].binding.is_some(),
+            Some(Ty::Skolem(id, _)) => self.skolems[*id as usize].binding.is_some(),
+            _ => false,
         }
     }
 
@@ -200,10 +210,7 @@ impl Tvs {
         let mut out: Vec<ULabel> = Vec::with_capacity(user.len());
         for u in user {
             match out.last() {
-                Some(prev) if prev.name == u.name => {
-                    let prev = prev.clone();
-                    self.unify_args(info, &prev, &u)?;
-                }
+                Some(prev) if prev.name == u.name => self.unify_args(info, prev, &u)?,
                 _ => out.push(u),
             }
         }
@@ -253,7 +260,8 @@ impl Tvs {
         label: ULabel,
         row: Ty,
     ) -> Result<Ty, UnifyError> {
-        let (l, mut user, tail) = self.row_parts(&row);
+        let (l, user, tail) = self.row_parts(&row);
+        let mut user = self.merge_duplicates(info, user)?;
         if let Some(u) = user.iter().find(|u| u.name == label.name) {
             let u = u.clone();
             self.unify_args(info, &label, &u)?;
@@ -264,13 +272,18 @@ impl Tvs {
     }
 
     /// `[have | t] = [want]` (closed): `t` must be a row variable, and `have` a subset of `want`.
-    fn close_tail(&mut self, t: &Ty, have: &RowLabels, want: &RowLabels) -> bool {
+    fn close_tail(
+        &mut self,
+        t: &Ty,
+        have: &RowLabels,
+        want: &RowLabels,
+    ) -> Result<bool, UnifyError> {
         match self.row_var(t) {
             Some(v) if want.contains(have) => {
-                self.bind_row(v, want.minus(have).into_row(None));
-                true
+                self.bind_row(v, want.minus(have).into_row(None))?;
+                Ok(true)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -281,12 +294,38 @@ impl Tvs {
         }
     }
 
-    /// The two tails are distinct and each is fresh or rigid, so no binding can create a cycle:
-    /// no occurs check is needed.
-    fn bind_row(&mut self, v: TvId, row: Ty) {
+    /// Binds the unbound row variable `v` to `row`. A builtin-only row holds no type, and its
+    /// tail is distinct from `v` and fresh or rigid, so it needs no checks. A row with user
+    /// labels holds types (their arguments), which may mention `v` (inside an arrow) or a
+    /// skolem, so it gets `bind`'s occurs, floor and escape checks.
+    fn bind_row(&mut self, v: TvId, row: Ty) -> Result<(), UnifyError> {
+        debug_assert!(
+            self.vars[v.0 as usize].binding.is_none(),
+            "binding a bound row variable"
+        );
         let level = self.vars[v.0 as usize].level;
+        let row = if matches!(&row, Ty::Row(_, u, _) if !u.is_empty()) {
+            if self.occurs(v, &row) {
+                return Err(UnifyError::Occurs(v, self.zonk(&row)));
+            }
+            if self.floor.is_some_and(|f| level < f) {
+                return Err(UnifyError::NeedsAnnotation);
+            }
+            if let Some(s) = self.escaping_skolem(&row, level) {
+                return Err(UnifyError::Escape(s));
+            }
+            // As in `bind`: the binding outlives the local equations in force.
+            if self.eq_log.is_empty() {
+                row
+            } else {
+                self.zonk(&row)
+            }
+        } else {
+            row
+        };
         self.lower_levels(&row, level);
         self.vars[v.0 as usize].binding = Some(Rc::new(row));
+        Ok(())
     }
 
     fn bind(&mut self, info: &dyn ConInfo, v: TvId, t: &Ty) -> Result<(), UnifyError> {
@@ -432,11 +471,13 @@ impl Tvs {
             Ty::Fun(a, e, r) => {
                 self.skolem_occurs(id, a) || self.skolem_occurs(id, e) || self.skolem_occurs(id, r)
             }
-            // A user label's arguments are types (H2); a row tail is never a type skolem.
-            Ty::Row(_, u, _) => u
-                .iter()
-                .flat_map(|u| &u.args)
-                .any(|x| self.skolem_occurs(id, x)),
+            // A user label's arguments are types (H2); a tail may be bound to a row with more.
+            Ty::Row(_, u, tail) => {
+                u.iter()
+                    .flat_map(|u| &u.args)
+                    .any(|x| self.skolem_occurs(id, x))
+                    || tail.as_ref().is_some_and(|t| self.skolem_occurs(id, t))
+            }
             Ty::Var(_) | Ty::Gen(_) | Ty::RowGen(_) => false,
         }
     }

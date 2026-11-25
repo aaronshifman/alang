@@ -8,7 +8,9 @@ use alang_syntax::Diagnostic;
 use super::hook::{DebugHook, Point};
 use super::inspect::{cache_liveness, locals, owned, task_frames};
 use super::{DebugError, FrameSite};
+use crate::budget::{Fault, Site};
 use crate::heap::Heap;
+use crate::locate::trace_lines;
 use crate::machine::{CapturedIo, Frame, GState, Machine, NoHook, Outcome};
 use crate::structural::show_bounded;
 use crate::tasks::TaskId;
@@ -19,8 +21,8 @@ const VALUE_BYTES: usize = 10_000;
 
 /// What `Cmd::Eval` asks for (boxed: a `Program` is large).
 pub(crate) struct EvalRequest {
-    pub(crate) task: Option<u32>,
-    pub(crate) frame: usize,
+    /// The frame, as `site` described it when the expression was typed.
+    pub(crate) site: FrameSite,
     pub(crate) ext: Program,
     pub(crate) scope: Vec<(Binder, String, bool)>,
 }
@@ -82,9 +84,63 @@ impl DebugHook {
         let (t, i) = frame_of(m, task, frame)?;
         let (fun, p, _) = self.located(m, t, i)?;
         Ok(FrameSite {
+            task: t,
+            frame: i,
+            serial: frame_ref(m, t, i).serial,
             member: fun.origin,
             node: p.node,
         })
+    }
+
+    /// Why `ext` cannot be an extension of the session's program, if it cannot: it must keep
+    /// every function, global and constructor (checked by count and by the functions' names).
+    fn not_an_extension(&self, m: &Machine, ext: &Program) -> Option<String> {
+        let base = m.prog;
+        if ext.funs.len() < base.funs.len()
+            || ext.globals.len() < base.globals.len()
+            || ext.ctors.len() < base.ctors.len()
+        {
+            return Some("it has fewer functions, globals or constructors".into());
+        }
+        let same = base
+            .funs
+            .iter()
+            .zip(&ext.funs)
+            .all(|(a, b)| a.name == b.name && a.def == b.def && a.origin == b.origin)
+            && base
+                .globals
+                .iter()
+                .zip(&ext.globals)
+                .all(|(a, b)| a.name == b.name && a.init == b.init);
+        (!same).then(|| "its functions or globals are not the session's".into())
+    }
+
+    /// `f`, a fault of an eval's sub-run, as a diagnostic: its innermost located site's path,
+    /// and its backtrace in the hint.
+    fn eval_fault(&self, f: Fault) -> DebugError {
+        if f.code == "debug.eval_effect" {
+            return DebugError::Effect(f.message);
+        }
+        // Members only the expression reaches have no map in the session: the innermost is
+        // named by the fault itself.
+        let line = |site: &Site| match self.maps.with_node(site.member, site.node) {
+            Some(map) => map.location(site.node),
+            None if site.member.is_some() && site.member == f.origin && !f.def.is_empty() => {
+                format!("in {}", f.def)
+            }
+            None => format!("in {}", self.maps.name(site.member)),
+        };
+        let lines = trace_lines(&f, |_, site| format!("  {}", line(site)));
+        let mut d = Diagnostic::new(f.code, f.message.clone());
+        if let Some(site) = f.trace.first()
+            && let Some(map) = self.maps.with_node(site.member, site.node)
+        {
+            d.path = Some(map.path(site.node).to_string());
+        }
+        if !lines.is_empty() {
+            d.hint = Some(format!("backtrace:\n{}", lines.join("\n")));
+        }
+        DebugError::Diagnostics(vec![d])
     }
 
     /// Runs `r.ext`'s entry (a probe's function) applied to the frame's binders, on a
@@ -94,7 +150,18 @@ impl DebugHook {
     /// its frames' references held, so their objects stay allocated until the session ends;
     /// nothing is freed early.
     pub(super) fn eval(&self, m: &mut Machine, r: EvalRequest) -> Result<String, DebugError> {
-        let (t, i) = frame_of(m, r.task, r.frame)?;
+        let (t, i) = (r.site.task, r.site.frame);
+        if self.site(m, Some(t), i).ok() != Some(r.site) {
+            return Err(DebugError::BadFrame(format!(
+                "frame {i} of task {t} changed since its site was read"
+            )));
+        }
+        if let Some(why) = self.not_an_extension(m, &r.ext) {
+            return Err(DebugError::Diagnostics(vec![Diagnostic::new(
+                "internal",
+                format!("the program to evaluate is not an extension of the session's: {why}"),
+            )]));
+        }
         cache_liveness(m, &[(t, i)]);
         let args = {
             let m: &Machine = m;
@@ -153,21 +220,15 @@ impl DebugHook {
                 let freed = sub.heap.dec(w);
                 s.and_then(|s| freed.map(|()| s))
             }
-            Ok(Outcome::Exited(_)) => Err(crate::budget::Fault::internal(
-                "a pure expression exited the program",
-            )),
+            Ok(Outcome::Exited(_)) => Err(Fault::internal("a pure expression exited the program")),
             Err(f) => Err(f),
         };
         // A run that ended normally or unwound has released them; one cut short has not.
         let released = sub.release_globals();
         sub.heap.set_no_reuse(old_reuse);
         m.heap = std::mem::take(&mut sub.heap);
-        match shown.and_then(|s| released.map(|()| s)) {
-            Ok(s) => Ok(s),
-            Err(f) if f.code == "debug.eval_effect" => Err(DebugError::Effect(f.message)),
-            Err(f) => Err(DebugError::Diagnostics(vec![Diagnostic::new(
-                f.code, f.message,
-            )])),
-        }
+        shown
+            .and_then(|s| released.map(|()| s))
+            .map_err(|f| self.eval_fault(f))
     }
 }

@@ -38,7 +38,7 @@ fn eval_at(
         &mut Expansions::default(),
     )
     .map_err(DebugError::Diagnostics)?;
-    s.eval(None, frame, ext, probe.scope)
+    s.eval(site, ext, probe.scope)
 }
 
 #[test]
@@ -267,4 +267,227 @@ fn an_unconstrained_type_prints_as_unit() {
         .debug_probe(&cx, ProbeAt::Member(h, i), site.node, "(fn (z) z)")
         .unwrap();
     assert_eq!(p.type_text, "(-> Unit Unit)");
+}
+
+#[test]
+fn an_expression_that_conflicts_with_a_local_s_later_use_is_its_own_error() {
+    // Paused in `b`, inside `h`'s frame: `v` is only known to be an Int by the `+` after it,
+    // so the probe's error is outside EXPR, but the unchanged definition checks.
+    let (cb, mut s, _, e) = session_cb(
+        "(def b (fn () true))\n(def f (fn (k) (let ((h (fn (v) (if (b) v (+ v k))))) (h 1))))",
+        "(f 2)",
+    );
+    s.set_break(member(&cb, "b"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 1, "(string-length v)") else {
+        panic!()
+    };
+    assert_eq!(ds[0].code, "type.mismatch", "{ds:?}");
+    assert_eq!(ds[0].path.as_deref(), Some("expr"), "{ds:?}");
+    let hint = ds[0].hint.as_deref().unwrap_or("");
+    assert!(hint.contains("conflicts"), "{ds:?}");
+    assert!(!hint.contains("no longer type-checks"), "{ds:?}");
+    assert_eq!(eval_at(&cb, &e, &mut s, 1, "(+ v k)").unwrap(), "3");
+}
+
+#[test]
+fn a_monomorphic_definition_s_parameters_keep_their_types() {
+    let (cb, mut s, _, e) = session_cb(
+        "(def b (fn () true))\n(def f (fn (x) (if (b) x (+ x 1))))",
+        "(f 1)",
+    );
+    s.set_break(member(&cb, "b"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 1, "(string-length x)") else {
+        panic!()
+    };
+    assert_eq!(ds[0].code, "type.mismatch", "{ds:?}");
+    assert!(
+        ds[0].path.as_deref().unwrap_or("").starts_with("expr"),
+        "{ds:?}"
+    );
+    assert!(
+        !ds[0]
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("no longer type-checks"),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn a_site_the_session_has_moved_on_from_is_refused() {
+    let (cb, mut s, _, e) = session_cb(
+        "(def h (fn (t) (string-length t)))\n(def g (fn (n) (+ n (h \"ab\"))))",
+        "(g 1)",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_break(member(&cb, "h"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let site = s.frame_site(None, 0).unwrap();
+    let cx = cb.eval_context().unwrap();
+    let (mh, mi) = site.member.unwrap();
+    let probe = cb
+        .debug_probe(&cx, ProbeAt::Member(mh, mi), site.node, "(+ n 1)")
+        .unwrap();
+    let cfg = Config::default();
+    let ext = prepare_extension(
+        &cb,
+        &cx,
+        s.program(),
+        &probe.def,
+        &cfg,
+        &mut Budget::new(&cfg),
+        &mut CapturedIo::default(),
+        &mut Expansions::default(),
+    )
+    .unwrap();
+    s.step(Mode::Continue).unwrap(); // into h: frame 0 is now h's
+    let r = s.eval(site, ext, probe.scope);
+    assert!(
+        matches!(&r, Err(DebugError::BadFrame(m)) if m.contains("changed")),
+        "{r:?}"
+    );
+    assert_eq!(eval_at(&cb, &e, &mut s, 1, "(+ n 1)").unwrap(), "2");
+}
+
+#[test]
+fn a_program_that_is_not_an_extension_is_refused() {
+    let (cb, mut s, _, _) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let site = s.frame_site(None, 0).unwrap();
+    let cx = cb.eval_context().unwrap();
+    let (_, _, _, (_, other)) = session_cb("(def k (fn (x) x))", "(k 7)");
+    let cfg = Config::default();
+    let ext = prepare(
+        &cb,
+        &cx,
+        &other,
+        Phase::Eval,
+        &cfg,
+        &mut Budget::new(&cfg),
+        &mut CapturedIo::default(),
+        &mut Expansions::default(),
+    );
+    // `other` names `k`, which `cb` lacks: build a program unrelated to the session instead.
+    let ext = ext.unwrap_or_else(|_| {
+        let d = cx
+            .convert(
+                &alang_types::check_expr(cx.env(), &alang_syntax::parse_expr("(+ 1 2)").unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+        prepare(
+            &cb,
+            &cx,
+            &d,
+            Phase::Eval,
+            &cfg,
+            &mut Budget::new(&cfg),
+            &mut CapturedIo::default(),
+            &mut Expansions::default(),
+        )
+        .unwrap()
+    });
+    let r = s.eval(site, ext, Vec::new());
+    assert!(
+        matches!(&r, Err(DebugError::Diagnostics(ds)) if ds[0].code == "internal"),
+        "{r:?}"
+    );
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
+}
+
+#[test]
+fn an_eval_out_of_steps_leaves_the_session_running() {
+    let config = Config {
+        max_steps: 200_000,
+        ..long()
+    };
+    let (cb, mut s, _, e) = session_in(
+        codebase("(def spin (fn (n) (spin n)))\n(def g (fn (n) (* n 2)))"),
+        "(g 1)",
+        config,
+        IDLE,
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(spin 1)") else {
+        panic!()
+    };
+    assert!(ds[0].code.starts_with("eval."), "{ds:?}");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "n").unwrap(), "1");
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
+}
+
+#[test]
+fn a_fault_in_a_definition_the_expression_calls_says_where() {
+    // `d` is reached by the session's program, so it has a map; `d2` is not, and is named.
+    let (cb, mut s, _, e) = session_cb(
+        "(def d (fn (x) (/ 10 x)))\n(def d2 (fn (x) (/ 20 x)))\n(def g (fn (n) (* n 2)))",
+        "(+ (g 1) (d 1))",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(d 0)") else {
+        panic!()
+    };
+    assert_eq!(ds[0].path.as_deref(), Some("d/body/fn-body"), "{ds:?}");
+    let hint = ds[0].hint.as_deref().unwrap_or("");
+    assert!(hint.contains("in d: (/ 10 x)"), "{ds:?}");
+    let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(d2 0)") else {
+        panic!()
+    };
+    assert!(
+        ds[0].hint.as_deref().unwrap_or("").contains("in d2"),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn a_closure_from_the_paused_heap_that_does_io_is_refused() {
+    let (cb, mut s, _, e) = session_cb(
+        "(def ap (fn (h) (h 1)))",
+        "(ap (fn (x) (let ((u (println \"hi\"))) x)))",
+    );
+    s.set_break(member(&cb, "ap"), true).unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!(r.stdout, "");
+    let r = eval_at(&cb, &e, &mut s, 0, "(h 2)");
+    assert!(matches!(r, Err(DebugError::Effect(_))), "{r:?}");
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!(r.stdout, "hi\n", "the refused print did not happen");
+}
+
+#[test]
+fn async_and_writes_to_old_arrays_are_refused() {
+    let (cb, mut s, _, e) = session_cb(
+        "(def g (fn (a) (+ 0 (array-length a))))",
+        "(g (array-new 2 0))",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    for x in [
+        "(scope (fn (sc) 1))",
+        "(scope (fn (sc) (await (spawn sc (fn () 1)))))",
+        // `a` is an `(Array a)` for a skolem `a`: write its own element back.
+        "(array-set! a 0 (array-get a 0))",
+        "(array-push! a (array-get a 1))",
+    ] {
+        let r = eval_at(&cb, &e, &mut s, 0, x);
+        assert!(matches!(r, Err(DebugError::Effect(_))), "{x}: {r:?}");
+    }
+    assert_eq!(
+        eval_at(
+            &cb,
+            &e,
+            &mut s,
+            0,
+            "(let ((b (array-new 1 0)) (u (array-push! b 1))) (array-length b))"
+        )
+        .unwrap(),
+        "2"
+    );
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
 }

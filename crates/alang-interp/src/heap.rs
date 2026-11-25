@@ -66,8 +66,13 @@ pub struct Heap {
     words: usize,
     /// Never reuse a freed slot (tests; a debugger's sub-run).
     no_reuse: bool,
-    /// The free slots set aside while `no_reuse` is on (`set_no_reuse`).
+    /// The free slots set aside while `no_reuse` is on (`set_no_reuse`), and those freed
+    /// meanwhile: they are reused again once it is off.
     set_aside: Vec<usize>,
+    /// Whether `no_reuse` was turned on by `set_no_reuse` over a reusing heap (a debugger's
+    /// sub-run), so freed slots are kept for later. A heap made with `with_no_reuse` keeps
+    /// none: it never reuses a slot.
+    reclaim: bool,
 }
 
 impl Obj {
@@ -119,10 +124,12 @@ impl Heap {
     /// are set aside (nothing is freed into the free list while it is off) and come back when
     /// reuse is turned on again.
     pub fn set_no_reuse(&mut self, on: bool) -> bool {
-        if on {
+        if on && !self.no_reuse {
             self.set_aside.append(&mut self.free);
-        } else {
+            self.reclaim = true;
+        } else if !on {
             self.free.append(&mut self.set_aside);
+            self.reclaim = false;
         }
         std::mem::replace(&mut self.no_reuse, on)
     }
@@ -233,6 +240,8 @@ impl Heap {
                 let obj = self.objs[i].take().expect("the slot was live").obj;
                 if !self.no_reuse {
                     self.free.push(i);
+                } else if self.reclaim {
+                    self.set_aside.push(i);
                 }
                 self.live -= 1;
                 self.words = self.words.saturating_sub(obj.words());
@@ -301,6 +310,45 @@ mod tests {
         let again = h.alloc(Obj::Float(1.0));
         assert_eq!(h.live(), 1);
         assert!(again == s || again == c, "freed slots are reused");
+    }
+
+    #[test]
+    fn slots_set_aside_while_reuse_is_off_come_back() {
+        let mut h = Heap::new();
+        let a = h.alloc(Obj::Float(1.0));
+        let _b = h.alloc(Obj::Float(2.0));
+        h.dec(a).unwrap();
+        assert!(!h.set_no_reuse(true));
+        let mark = h.watermark();
+        let c = h.alloc(Obj::Float(3.0));
+        assert!(
+            Heap::slot(c).unwrap() >= mark,
+            "a freed old slot is not handed out"
+        );
+        h.dec(c).unwrap();
+        let d = h.alloc(Obj::Float(4.0));
+        assert!(Heap::slot(d).unwrap() > Heap::slot(c).unwrap());
+        h.dec(d).unwrap();
+        assert!(h.set_no_reuse(false));
+        // The old free slot and both freed meanwhile are reused.
+        let mut again: Vec<usize> = (0..3)
+            .map(|i| Heap::slot(h.alloc(Obj::Float(i as f64))).unwrap())
+            .collect();
+        again.sort();
+        let mut want = vec![
+            Heap::slot(a).unwrap(),
+            Heap::slot(c).unwrap(),
+            Heap::slot(d).unwrap(),
+        ];
+        want.sort();
+        assert_eq!(again, want);
+        // A heap that never reuses keeps nothing.
+        let mut n = Heap::with_no_reuse();
+        let x = n.alloc(Obj::Float(1.0));
+        n.dec(x).unwrap();
+        assert!(n.set_no_reuse(true));
+        assert!(n.set_no_reuse(true));
+        assert!(n.set_aside.is_empty() && n.free.is_empty());
     }
 
     #[test]

@@ -122,9 +122,14 @@ pub struct Report {
 }
 
 /// Where a frame is, for typing an expression there (`Codebase::debug_probe`): its member
-/// (`None`: the evaluated expression) and its node.
+/// (`None`: the evaluated expression) and its node. `eval` takes it back and refuses a frame
+/// that has moved on since (by its serial and node).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameSite {
+    pub task: u32,
+    /// From the task's innermost frame (0).
+    pub frame: usize,
+    pub serial: u64,
     pub member: Option<(Hash, u32)>,
     pub node: NodeId,
 }
@@ -250,22 +255,19 @@ impl Session {
     }
 
     /// Runs `ext` (a `lower_extension` of `program()` whose entry is a `Probe`'s def) applied to
-    /// the frame's binders `scope` (the probe's), in the paused heap (A14), refusing effects
-    /// (A15). Returns the value, printed (at most 10 000 bytes). The session is left as it
-    /// was; the sub-run's steps do not count against it.
+    /// the binders `scope` (the probe's) of the frame at `site` (from `frame_site`), in the
+    /// paused heap (A14), refusing effects (A15). Returns the value, printed (at most 10 000
+    /// bytes). `BadFrame` if the session has moved on from `site`. The session is left as it
+    /// was and the sub-run's steps do not count against it; but a sub-run cut short by its
+    /// step budget or the heap limit leaves the objects its frames held allocated until the
+    /// session ends.
     pub fn eval(
         &mut self,
-        task: Option<u32>,
-        frame: usize,
+        site: FrameSite,
         ext: Program,
         scope: Vec<(Binder, String, bool)>,
     ) -> Result<String, DebugError> {
-        let req = Box::new(EvalRequest {
-            task,
-            frame,
-            ext,
-            scope,
-        });
+        let req = Box::new(EvalRequest { site, ext, scope });
         self.ask(|reply| Cmd::Eval(req, reply))
     }
 

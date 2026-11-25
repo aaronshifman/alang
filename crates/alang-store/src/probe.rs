@@ -12,7 +12,7 @@ use crate::db::{Kind, MemberRef, internal, member};
 use crate::hash::Hash;
 use crate::hir::{Binder, HCore, HDef, HScheme, HTy, NodeId, TyRef, pattern_binders};
 use crate::props::property_expr;
-use crate::srcmap::{SourceMap, path_at, replace_at};
+use crate::srcmap::{Seg, SourceMap, path_at, replace_at};
 
 /// Where a frame is: in a stored member, or in the evaluated expression (its source and HIR).
 pub enum ProbeAt<'a> {
@@ -36,22 +36,39 @@ pub struct Probe {
 /// The name the probe binds EXPR to. `%` is not valid in source, so it clashes with nothing.
 const DEBUG: &str = "%debug";
 
-/// Added to a probe's diagnostics that are not about EXPR.
+/// Added to a probe's diagnostics that are not about EXPR when the unchanged member fails too.
 const STALE: &str = "this frame's definition no longer type-checks against the current image";
 
+/// Added when only the probe fails, at a path outside EXPR: EXPR's type conflicts with a
+/// later use of a local (a monomorphic local narrowed by EXPR, say).
+const CONFLICT: &str = "the expression conflicts with how this frame's definition uses its locals";
+
+/// The group the evaluated expression's types are printed in: it is in no group, so any
+/// hash does (its types name no member of a group being hashed).
+fn entry_group() -> Hash {
+    Hash::of(b"")
+}
+
 /// What the frame's member is checked as.
+#[derive(Clone)]
 enum Checkable {
     /// A definition: checked as a definition named `NAME%debug`.
     Def(DefDecl),
-    /// A property's expression, or the evaluated expression, checked at this root.
-    Expr(Expr, String),
+    /// A property's expression, or the evaluated expression, checked at this root; `reroots`
+    /// map its diagnostic paths back to the member's own (a spec property's wrapper, as
+    /// `prepare_spec_prop` does).
+    Expr {
+        expr: Expr,
+        root: String,
+        reroots: Vec<(String, String)>,
+    },
 }
 
 impl Checkable {
     fn root_mut(&mut self) -> &mut Expr {
         match self {
             Checkable::Def(d) => &mut d.body,
-            Checkable::Expr(e, _) => e,
+            Checkable::Expr { expr, .. } => expr,
         }
     }
 
@@ -59,7 +76,15 @@ impl Checkable {
     fn root_path(&self) -> AstPath {
         match self {
             Checkable::Def(d) => AstPath::root(format!("{}{DEBUG}", d.name)).body(),
-            Checkable::Expr(_, root) => AstPath::root(root.clone()),
+            Checkable::Expr { root, .. } => AstPath::root(root.clone()),
+        }
+    }
+
+    /// Path prefixes to rewrite in diagnostics about the member, most specific first.
+    fn reroots(&self) -> Vec<(String, String)> {
+        match self {
+            Checkable::Def(d) => vec![(format!("{}{DEBUG}", d.name), d.name.clone())],
+            Checkable::Expr { reroots, .. } => reroots.clone(),
         }
     }
 }
@@ -72,6 +97,15 @@ fn one(d: Diagnostic) -> Vec<Diagnostic> {
 fn reprefix(p: &str, from: &str, to: &str) -> Option<String> {
     let rest = p.strip_prefix(from)?;
     (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
+}
+
+/// `d` with `hint` put first.
+fn with_hint(mut d: Diagnostic, hint: &str) -> Diagnostic {
+    d.hint = Some(match d.hint.take() {
+        Some(h) => format!("{hint}; {h}"),
+        None => hint.to_string(),
+    });
+    d
 }
 
 /// Whether HIR `h`, `depth` binders inside the probe's scope, uses the scope's binder that is
@@ -103,12 +137,90 @@ fn unquantified(t: alang_syntax::Type) -> alang_syntax::Type {
     }
 }
 
+/// `expr` parsed and resolved with `names` (the binders in scope) as locals, so they shadow
+/// globals as they would in place.
+fn resolve_in_scope(
+    cx: &EvalContext,
+    names: Vec<String>,
+    expr: &str,
+) -> Result<Expr, Vec<Diagnostic>> {
+    let (d, e) = parse_eval(expr).map_err(one)?;
+    let resolved = cx
+        .resolve_expr(&d, &Expr::Fn(names, Box::new(e)))
+        .map_err(|ds| {
+            ds.into_iter()
+                .map(|mut d| {
+                    if let Some(p) = &d.path
+                        && let Some(q) = reprefix(p, "expr/fn-body", "expr")
+                    {
+                        d.path = Some(q);
+                    }
+                    d
+                })
+                .collect::<Vec<_>>()
+        })?;
+    match resolved {
+        Expr::Fn(_, e) => Ok(*e),
+        _ => Err(one(internal("resolving a lambda gave something else"))),
+    }
+}
+
+/// The probe's diagnostics `ds`, as the user should see them. Those inside EXPR (at
+/// `expr_path`) are EXPR's, at `expr/…`. The others are EXPR's too when the unchanged member
+/// still checks (`stale` false): they are put at `expr`, saying EXPR conflicts with the
+/// definition; otherwise the member itself no longer checks, and they keep its paths.
+fn explain(
+    ds: Vec<Diagnostic>,
+    expr_path: &str,
+    reroots: &[(String, String)],
+    stale: bool,
+) -> Vec<Diagnostic> {
+    ds.into_iter()
+        .map(|mut d| {
+            let p = d.path.clone().unwrap_or_default();
+            if let Some(q) = reprefix(&p, expr_path, "expr") {
+                d.path = Some(q);
+                return d;
+            }
+            if !stale {
+                d.path = Some("expr".into());
+                return with_hint(d, CONFLICT);
+            }
+            if let Some(q) = reroots.iter().find_map(|(from, to)| reprefix(&p, from, to)) {
+                d.path = Some(q);
+            }
+            with_hint(d, STALE)
+        })
+        .collect()
+}
+
+/// In the probe `hdef` (checked from `root`), the inserted application at `steps`: its
+/// `%debug` parameter's type and EXPR's HIR.
+fn find_probe_value(
+    hdef: &HDef,
+    root: Expr,
+    steps: &[Seg],
+) -> Result<(HTy, HCore), Vec<Diagnostic>> {
+    let pm = SourceMap::build(DEBUG, AstPath::root(DEBUG), root, &hdef.body)
+        .map_err(|why| one(internal(format!("the probe has no source map: {why}"))))?;
+    let nodes = hdef.body.preorder();
+    (0..pm.len() as NodeId)
+        .find_map(|k| match nodes[k as usize] {
+            HCore::App(f, a) if pm.steps(k) == steps => match &**f {
+                HCore::Lam { param_ty, .. } => Some((param_ty.clone(), (**a).clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or_else(|| one(internal("the probe's expression was not found")))
+}
+
 impl Codebase {
     /// Checks `expr` at node `node` of the frame's member (A13): the member's source is
     /// re-checked with the node's expression `E` replaced by `((fn (%debug) E) EXPR)` (a
     /// lambda rather than a `let`, so the checked code records EXPR's type). EXPR's names are
-    /// resolved as if the binders in scope were locals. Errors in EXPR come back at `expr/…`
-    /// paths; any other error means the member no longer checks, and says so in its hint.
+    /// resolved as if the binders in scope were locals. Errors come back at `expr/…` paths
+    /// (see `explain`), unless the member itself no longer checks, which their hint says.
     pub fn debug_probe(
         &self,
         cx: &EvalContext,
@@ -116,7 +228,7 @@ impl Codebase {
         node: NodeId,
         expr: &str,
     ) -> Result<Probe, Vec<Diagnostic>> {
-        let (map, mut code, group) = match at {
+        let (map, original, group) = match at {
             ProbeAt::Member(h, i) => {
                 let map = self.source_map(&h, i).map_err(one)?;
                 (map, self.checkable(cx, h, i)?, h)
@@ -124,8 +236,13 @@ impl Codebase {
             ProbeAt::Entry(src, def) => {
                 let map = SourceMap::for_expr(src, def).map_err(one)?;
                 let (d, e) = parse_eval(src).map_err(one)?;
-                let e = cx.resolve_expr(&d, &e)?;
-                (map, Checkable::Expr(e, "expr".into()), Hash::of(b""))
+                let expr = cx.resolve_expr(&d, &e)?;
+                let code = Checkable::Expr {
+                    expr,
+                    root: "expr".into(),
+                    reroots: Vec::new(),
+                };
+                (map, code, entry_group())
             }
         };
         if node as usize >= map.len() {
@@ -137,38 +254,16 @@ impl Codebase {
         let n = map.outermost(node);
         let steps = map.steps(n);
         let scope = map.scope(n);
-
-        // EXPR, its names resolved with the scope's binders as locals (they shadow globals).
-        let (d, e) = parse_eval(expr).map_err(one)?;
-        let names: Vec<String> = scope.iter().map(|(_, s)| s.clone()).collect();
-        let resolved = cx
-            .resolve_expr(&d, &Expr::Fn(names, Box::new(e)))
-            .map_err(|ds| {
-                ds.into_iter()
-                    .map(|mut d| {
-                        if let Some(p) = &d.path
-                            && let Some(q) = reprefix(p, "expr/fn-body", "expr")
-                        {
-                            d.path = Some(q);
-                        }
-                        d
-                    })
-                    .collect::<Vec<_>>()
-            })?;
-        let Expr::Fn(_, e) = resolved else {
-            return Err(one(internal("resolving a lambda gave something else")));
-        };
+        let names = scope.iter().map(|(_, s)| s.clone()).collect();
+        let e = resolve_in_scope(cx, names, expr)?;
 
         // The probe: the member with EXPR inserted at the frame's node.
+        let mut code = original.clone();
         let expr_path = path_at(code.root_path(), &steps).arg(0).to_string();
-        let def_root = match &code {
-            Checkable::Def(d) => Some((format!("{}{DEBUG}", d.name), d.name.clone())),
-            Checkable::Expr(..) => None,
-        };
         let inserted = replace_at(code.root_mut(), &steps, |orig| {
             Expr::App(
                 Box::new(Expr::Fn(vec![DEBUG.to_string()], Box::new(orig))),
-                vec![*e],
+                vec![e],
             )
         });
         if !inserted {
@@ -177,57 +272,25 @@ impl Codebase {
                 map.name()
             ))));
         }
-        let probe_root = code.root_mut().clone();
         let checked = check(cx, &code).map_err(|ds| {
-            ds.into_iter()
-                .map(|mut d| {
-                    let p = d.path.clone().unwrap_or_default();
-                    if let Some(q) = reprefix(&p, &expr_path, "expr") {
-                        d.path = Some(q);
-                        return d;
-                    }
-                    if let Some((from, to)) = &def_root
-                        && let Some(q) = reprefix(&p, from, to)
-                    {
-                        d.path = Some(q);
-                    }
-                    d.hint = Some(match d.hint.take() {
-                        Some(h) => format!("{STALE}; {h}"),
-                        None => STALE.to_string(),
-                    });
-                    d
-                })
-                .collect::<Vec<_>>()
+            let stale = check(cx, &original).is_err();
+            explain(ds, &expr_path, &original.reroots(), stale)
         })?;
         let hdef = cx.convert(&checked).map_err(one)?;
-
-        // EXPR's HIR: the argument of the inserted application.
-        let pm = SourceMap::build(DEBUG, AstPath::root(DEBUG), probe_root, &hdef.body)
-            .map_err(|why| one(internal(format!("the probe has no source map: {why}"))))?;
-        let nodes = hdef.body.preorder();
-        let found = (0..pm.len() as NodeId).find_map(|k| match nodes[k as usize] {
-            HCore::App(f, a) if pm.steps(k) == steps => match &**f {
-                HCore::Lam { param_ty, .. } => Some((param_ty, a)),
-                _ => None,
-            },
-            _ => None,
-        });
-        let Some((ty, value)) = found else {
-            return Err(one(internal("the probe's expression was not found")));
-        };
+        let (ty, value) = find_probe_value(&hdef, code.root_mut().clone(), &steps)?;
 
         let m = scope.len() as u32;
         let scope: Vec<(Binder, String, bool)> = scope
             .into_iter()
             .enumerate()
             .map(|(i, (b, name))| {
-                let used = uses(value, 0, m - 1 - i as u32);
+                let used = uses(&value, 0, m - 1 - i as u32);
                 (b, name, used)
             })
             .collect();
         // Lowering ignores types: the lambdas' parameter types and the scheme are placeholders.
         let unit = HTy::Con(TyRef::Builtin("Unit".into()), vec![]);
-        let mut body = (**value).clone();
+        let mut body = value;
         for _ in 0..m {
             body = HCore::Lam {
                 param_ty: unit.clone(),
@@ -239,7 +302,7 @@ impl Codebase {
                 scheme: HScheme {
                     first_order: hdef.tyvars.clone(),
                     sendable: vec![false; hdef.tyvars.len()],
-                    ty: ty.clone(),
+                    ty,
                 },
                 tyvars: Vec::new(),
                 body: HCore::Lit(Lit::Unit),
@@ -281,20 +344,35 @@ impl Codebase {
             .ok_or_else(|| one(internal("the member's stored source does not parse")))?;
         match (row.kind, form) {
             (Kind::Term, Form::Top(TopLevel::Def(mut d))) => {
-                // An inferred polymorphic definition is checked at its own scheme, so EXPR
-                // cannot narrow its type variables (they are skolems, as an annotation's are).
+                // An unannotated definition is checked at its stored scheme, so EXPR cannot
+                // narrow its parameters' types (type variables become skolems, as an
+                // annotation's are).
                 if d.ann.is_none()
                     && let Some(def) = self.term_group(&hash).map_err(one)?.get(idx as usize)
                     && let Some(s) = cx.scheme_of(def, hash)
-                    && !s.vars.is_empty()
                 {
                     d.ann = Some(s.to_surface());
                 }
                 Ok(Checkable::Def(d))
             }
             (Kind::Law | Kind::Spec, form) => {
-                let (e, root) = property_expr(cx.env(), &form)?;
-                Ok(Checkable::Expr(e, root))
+                let (expr, root) = property_expr(cx.env(), &form)?;
+                // As `prepare_spec_prop` reports a spec property's errors.
+                let reroots = match &form {
+                    Form::Spec(s) => vec![
+                        (
+                            format!("{root}/fn-body/bind[0]/ann"),
+                            format!("{}/type", s.name),
+                        ),
+                        (format!("{root}/fn-body/let-body"), root.clone()),
+                    ],
+                    _ => Vec::new(),
+                };
+                Ok(Checkable::Expr {
+                    expr,
+                    root,
+                    reroots,
+                })
             }
             _ => Err(one(internal(
                 "the member's stored source is not the form it was stored from",
@@ -316,6 +394,6 @@ fn check(cx: &EvalContext, code: &Checkable) -> Result<CheckedDef, Vec<Diagnosti
                 .pop()
                 .ok_or_else(|| one(internal("checking a definition gave none")))
         }
-        Checkable::Expr(e, root) => check_expr_at(cx.env(), e, root),
+        Checkable::Expr { expr, root, .. } => check_expr_at(cx.env(), expr, root),
     }
 }

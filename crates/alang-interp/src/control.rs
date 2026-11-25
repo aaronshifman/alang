@@ -1,0 +1,302 @@
+//! Controlling runs from outside the interpreter (C5 plan, A1–A4).
+//!
+//! A [`Halt`] asks a run to stop: an MCP cancellation. [`Slots`] bound how many runs execute at
+//! once. Neither is the language's `cancel`, a task-level request delivered at yield points
+//! (spec §6.1). Neither is the native runtime's wake permits (C4 plan, B6).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// The stack of a thread that runs an interpreter machine off the codebase worker: the
+/// worker's own size (deep values are shown and compared recursively).
+pub const RUN_STACK: usize = 256 << 20;
+
+/// How often a slot waiter re-checks its `Halt` (a `Halt` cannot notify the slots' condvar).
+const POLL: Duration = Duration::from_millis(20);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Default)]
+struct HaltInner {
+    flag: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+/// A request, from another thread, that a run stop. Clones share one flag. Once requested it
+/// stays requested, unless it is cleared with [`Halt::take`].
+#[derive(Clone, Default)]
+pub struct Halt(Arc<HaltInner>);
+
+impl std::fmt::Debug for Halt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Halt({})", self.is_requested())
+    }
+}
+
+impl Halt {
+    pub fn new() -> Halt {
+        Halt::default()
+    }
+
+    /// Asks the run to stop, and wakes it if it sleeps in [`Halt::sleep`].
+    pub fn request(&self) {
+        self.0.flag.store(true, Ordering::SeqCst);
+        let _g = lock(&self.0.lock);
+        self.0.cv.notify_all();
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.0.flag.load(Ordering::SeqCst)
+    }
+
+    /// Whether a request is pending, clearing it. A debug session's interrupt is one per step.
+    pub fn take(&self) -> bool {
+        self.0.flag.swap(false, Ordering::SeqCst)
+    }
+
+    /// Sleeps for `d`, or less if a halt is requested meanwhile. Returns whether one was.
+    pub fn sleep(&self, d: Duration) -> bool {
+        let end = Instant::now() + d;
+        let mut g = lock(&self.0.lock);
+        loop {
+            if self.is_requested() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= end {
+                return false;
+            }
+            g = self
+                .0
+                .cv
+                .wait_timeout(g, end - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+struct SlotState {
+    running: usize,
+    /// Tickets waiting for a slot, first come first served.
+    queue: VecDeque<u64>,
+    next: u64,
+}
+
+struct SlotsInner {
+    max: usize,
+    state: Mutex<SlotState>,
+    cv: Condvar,
+}
+
+/// At most `max` runs execute at once (the eval pool's size, C5 plan A1). Runs wait in arrival
+/// order. Clones share the gate.
+#[derive(Clone)]
+pub struct Slots(Arc<SlotsInner>);
+
+impl Slots {
+    pub fn new(max: usize) -> Slots {
+        assert!(max > 0, "a pool needs at least one slot");
+        Slots(Arc::new(SlotsInner {
+            max,
+            state: Mutex::new(SlotState {
+                running: 0,
+                queue: VecDeque::new(),
+                next: 0,
+            }),
+            cv: Condvar::new(),
+        }))
+    }
+
+    pub fn max(&self) -> usize {
+        self.0.max
+    }
+
+    /// How many runs hold a slot now.
+    pub fn running(&self) -> usize {
+        lock(&self.0.state).running
+    }
+
+    /// How many runs wait for one.
+    pub fn queued(&self) -> usize {
+        lock(&self.0.state).queue.len()
+    }
+
+    /// Waits for a free slot in arrival order. Returns `None`, leaving the queue, if `halt`
+    /// is requested first.
+    pub fn acquire(&self, halt: &Halt) -> Option<Slot> {
+        self.wait_turn(halt).then(|| Slot {
+            slots: self.clone(),
+            held: true,
+        })
+    }
+
+    fn wait_turn(&self, halt: &Halt) -> bool {
+        let mut st = lock(&self.0.state);
+        let me = st.next;
+        st.next += 1;
+        st.queue.push_back(me);
+        loop {
+            if halt.is_requested() {
+                st.queue.retain(|t| *t != me);
+                self.0.cv.notify_all();
+                return false;
+            }
+            if st.queue.front() == Some(&me) && st.running < self.0.max {
+                st.queue.pop_front();
+                st.running += 1;
+                self.0.cv.notify_all();
+                return true;
+            }
+            st = self
+                .0
+                .cv
+                .wait_timeout(st, POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn release(&self) {
+        let mut st = lock(&self.0.state);
+        st.running -= 1;
+        self.0.cv.notify_all();
+    }
+}
+
+/// A held slot; dropping it frees the slot.
+pub struct Slot {
+    slots: Slots,
+    held: bool,
+}
+
+impl Slot {
+    /// Gives the slot back while the run is paused (a debug session waiting for a command).
+    pub fn suspend(&mut self) {
+        if self.held {
+            self.held = false;
+            self.slots.release();
+        }
+    }
+
+    /// Takes a slot again, waiting in line like `acquire`. It cannot be refused.
+    pub fn resume(&mut self) {
+        if !self.held {
+            let got = self.slots.wait_turn(&Halt::new());
+            debug_assert!(got);
+            self.held = true;
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.suspend();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_halt_is_shared_by_clones_and_take_clears_it() {
+        let h = Halt::new();
+        let c = h.clone();
+        assert!(!c.is_requested());
+        h.request();
+        assert!(c.is_requested());
+        assert!(c.take());
+        assert!(!h.is_requested());
+        assert!(!h.take());
+    }
+
+    #[test]
+    fn a_halt_wakes_a_sleeper_early() {
+        let h = Halt::new();
+        let c = h.clone();
+        let t = std::thread::spawn(move || {
+            let start = Instant::now();
+            (c.sleep(Duration::from_secs(60)), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        h.request();
+        let (woke, took) = t.join().unwrap();
+        assert!(woke);
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        // An unrequested sleep runs its full length and reports no halt.
+        assert!(!Halt::new().sleep(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn slots_admit_at_most_max_runs_in_arrival_order() {
+        let slots = Slots::new(1);
+        let first = slots.acquire(&Halt::new()).unwrap();
+        assert_eq!(slots.running(), 1);
+        let (tx, rx) = mpsc::channel();
+        let mut waiters = Vec::new();
+        for i in 0..3 {
+            let (s, tx) = (slots.clone(), tx.clone());
+            waiters.push(std::thread::spawn(move || {
+                let _slot = s.acquire(&Halt::new()).unwrap();
+                tx.send(i).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }));
+            // Arrival order is the order of `acquire` calls.
+            while slots.queued() < i + 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(rx.try_recv().is_err(), "no one runs while the slot is held");
+        drop(first);
+        let order: Vec<usize> = (0..3).map(|_| rx.recv().unwrap()).collect();
+        assert_eq!(order, [0, 1, 2]);
+        for w in waiters {
+            w.join().unwrap();
+        }
+        assert_eq!(slots.running(), 0);
+    }
+
+    #[test]
+    fn a_halted_waiter_leaves_the_queue() {
+        let slots = Slots::new(1);
+        let _held = slots.acquire(&Halt::new()).unwrap();
+        let h = Halt::new();
+        let (s, c) = (slots.clone(), h.clone());
+        let t = std::thread::spawn(move || s.acquire(&c).is_none());
+        while slots.queued() < 1 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        h.request();
+        assert!(t.join().unwrap());
+        assert_eq!(slots.queued(), 0);
+    }
+
+    #[test]
+    fn a_suspended_slot_lets_another_run_in() {
+        let slots = Slots::new(1);
+        let mut a = slots.acquire(&Halt::new()).unwrap();
+        a.suspend();
+        assert_eq!(slots.running(), 0);
+        let b = slots.acquire(&Halt::new()).unwrap();
+        let s = slots.clone();
+        let t = std::thread::spawn(move || {
+            a.resume(); // waits for b
+            let n = s.running();
+            drop(a);
+            n
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!t.is_finished());
+        drop(b);
+        assert_eq!(t.join().unwrap(), 1);
+        assert_eq!(slots.running(), 0);
+    }
+}

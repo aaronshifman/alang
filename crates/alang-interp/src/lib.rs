@@ -4,6 +4,7 @@
 mod budget;
 mod code;
 mod conc;
+pub mod control;
 pub mod debug;
 mod eval;
 mod expand;
@@ -19,6 +20,7 @@ mod value;
 
 pub use budget::{Budget, Config, Fault, Site};
 pub use code::{Code, CodeTerm, source, to_expr};
+pub use control::{Halt, RUN_STACK, Slot, Slots};
 pub use eval::{EvalOutcome, Evaluated, eval, eval_with};
 pub use expand::{Expansions, Phase, prepare, prepare_extension, prepare_with_data};
 pub use heap::{Chan, Heap, Obj};

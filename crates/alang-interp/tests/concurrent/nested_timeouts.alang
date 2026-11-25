@@ -1,5 +1,5 @@
 (def slow (fn (ms v) (let ((u (sleep ms))) v)))
-(def main (fn () (let ((a (timeout 5000 (fn () (timeout 20 (fn () (slow 3000 1))))))
-                       (b (timeout 20 (fn () (timeout 5000 (fn () (slow 3000 2))))))
-                       (c (timeout 5000 (fn () (race (fn () (slow 3000 3)) (fn () (slow 10 4)))))))
+(def main (fn () (let ((a (timeout 5000 (fn () (timeout 20 (fn () (slow 600000 1))))))
+                       (b (timeout 20 (fn () (timeout 5000 (fn () (slow 600000 2))))))
+                       (c (timeout 5000 (fn () (race (fn () (slow 600000 3)) (fn () (slow 10 4)))))))
                    (let ((u (println (show a))) (v (println (show b)))) (println (show c))))))

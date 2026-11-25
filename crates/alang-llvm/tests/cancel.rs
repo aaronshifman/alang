@@ -164,7 +164,7 @@ fn cancelled_waiters_leave_their_queues() {
         "deadlock",
     );
     for wait in [
-        "(sleep 100000)",
+        "(sleep 600000)",
         "(recv c)",
         "(send c (Cons \"x\" (Nil)))",
         "(with-mutex m (fn (v) (Pair v unit)))",

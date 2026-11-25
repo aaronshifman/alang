@@ -5,7 +5,7 @@
 (def main (fn () (let ((block (the (Chan Int) (chan 0)))
                        (started (the (Chan Int) (chan 0)))
                        (u (scope (fn (s) (let ((a (spawn-n s 200 (fn () (let ((v (send started 1))) (recv block)))))
-                                               (b (spawn-n s 200 (fn () (let ((v (send started 1))) (sleep 60000)))))
+                                               (b (spawn-n s 200 (fn () (let ((v (send started 1))) (sleep 600000)))))
                                                (w (take started 400)))
                                            (let ((x (cancel-all a))) (cancel-all b)))))))
                    (println "all cancelled"))))

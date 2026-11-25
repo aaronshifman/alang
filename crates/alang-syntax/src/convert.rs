@@ -333,11 +333,21 @@ fn splice_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
 const CLAUSE_SHAPE: &str = "(OP (ARG ... resume) EXPR)";
 const RETURN_SHAPE: &str = "(return (x) EXPR)";
 
-/// A handler clause's binder: a variable name or `_`.
-fn binder_name(s: &Sexpr) -> Option<&str> {
+/// A handler clause's binder at `path`: a variable name or `_`. A keyword is
+/// `parse.reserved_word`; anything else is `bad()`.
+fn binder<'a>(
+    s: &'a Sexpr,
+    path: &AstPath,
+    bad: impl Fn() -> Diagnostic,
+) -> Result<&'a str, Diagnostic> {
     match s {
-        Sexpr::Symbol(n) if is_var_name(n) || n == "_" => Some(n),
-        _ => None,
+        Sexpr::Symbol(n) if is_var_name(n) || n == "_" => Ok(n),
+        Sexpr::Symbol(n) if KEYWORDS.contains(&n.as_str()) => Err(Diagnostic::new(
+            "parse.reserved_word",
+            format!("`{n}` is a keyword and cannot be bound"),
+        )
+        .at_path(path)),
+        _ => Err(bad()),
     }
 }
 
@@ -361,25 +371,27 @@ fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
     let mut clauses = Vec::new();
     let mut ret = None;
     for (i, item) in items.iter().enumerate() {
-        let parts = match item {
-            Sexpr::List(parts) => match parts.as_slice() {
-                [Sexpr::Symbol(op), Sexpr::List(names), e] => Some((op.as_str(), names, e)),
-                _ => None,
-            },
+        let head = match item {
+            Sexpr::List(parts) => parts.first(),
             _ => None,
         };
-        let is_return = matches!(parts, Some(("return", ..)));
-        if is_return {
+        // The head alone decides: every malformed `(return …)` is reported as a return clause.
+        if matches!(head, Some(Sexpr::Symbol(h)) if h == "return") {
             let rpath = path.ret();
-            let Some((_, names, e)) = parts else {
-                unreachable!("a return clause has parts")
+            let bad = || bad_form("return", RETURN_SHAPE, &rpath);
+            let Sexpr::List(parts) = item else {
+                return Err(bad());
+            };
+            let [_, Sexpr::List(names), e] = parts.as_slice() else {
+                return Err(bad());
             };
             let [x] = names.as_slice() else {
-                return Err(bad_form("return", RETURN_SHAPE, &rpath));
+                return Err(bad());
             };
-            let (Some(x), true) = (binder_name(x), i + 1 == items.len()) else {
-                return Err(bad_form("return", RETURN_SHAPE, &rpath));
-            };
+            let x = binder(x, &rpath.param(0), bad)?;
+            if i + 1 != items.len() {
+                return Err(bad());
+            }
             ret = Some(RetClause {
                 param: x.to_string(),
                 body: expr_at(e, &rpath.clause_body(), d + 1)?,
@@ -388,7 +400,10 @@ fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
         }
         let cpath = path.clause(i);
         let bad = || bad_form("handle", CLAUSE_SHAPE, &cpath);
-        let Some((op, names, e)) = parts else {
+        let Sexpr::List(parts) = item else {
+            return Err(bad());
+        };
+        let [Sexpr::Symbol(op), Sexpr::List(names), e] = parts.as_slice() else {
             return Err(bad());
         };
         if !is_var_name(op) || names.is_empty() {
@@ -396,9 +411,7 @@ fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
         }
         let mut binders: Vec<String> = Vec::with_capacity(names.len());
         for (j, n) in names.iter().enumerate() {
-            let Some(n) = binder_name(n) else {
-                return Err(bad());
-            };
+            let n = binder(n, &cpath.param(j), bad)?;
             if n != "_" && binders.iter().any(|b| b == n) {
                 return Err(Diagnostic::new(
                     "resolve.duplicate_binding",
@@ -411,7 +424,7 @@ fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
         let resume = binders.pop().expect("a clause has its resumption");
         let body = expr_at(e, &cpath.clause_body(), d + 1 + names.len())?;
         clauses.push(Clause {
-            op: op.to_string(),
+            op: op.clone(),
             params: binders,
             resume,
             body,

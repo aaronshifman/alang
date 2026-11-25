@@ -104,3 +104,36 @@ fn a_row_argument_is_a_row_type() {
         })]
     );
 }
+
+#[test]
+fn a_bad_label_argument_is_reported_at_its_label_and_argument() {
+    let d = parse_type("(-> Int (! [io (State 1)] Int))").unwrap_err();
+    assert_eq!(d.code, "parse.bad_type");
+    assert_eq!(d.path.as_deref(), Some("type/result/row/label[1]/arg[0]"));
+}
+
+#[test]
+fn a_handle_without_clauses_and_an_effect_without_operations_round_trip() {
+    // Both are the checker's to refuse (`type.handler_ops`).
+    round_trip("(def f (handle b))");
+    round_trip("(effect E)");
+}
+
+#[test]
+fn malformed_return_clauses_and_keyword_binders() {
+    for src in [
+        "(def f (handle 1 (return x x)))",
+        "(def f (handle 1 (return (x))))",
+        "(def f (handle 1 (return (1) x)))",
+    ] {
+        let d = &parse_forms(src).unwrap_err()[0];
+        assert_eq!(d.code, "parse.bad_form", "{src}");
+        assert_eq!(d.path.as_deref(), Some("f/body/return"), "{src}");
+    }
+    let d = &parse_forms("(def f (handle 1 (put (if k) k)))").unwrap_err()[0];
+    assert_eq!(d.code, "parse.reserved_word");
+    assert_eq!(d.path.as_deref(), Some("f/body/clause[0]/param[0]"));
+    let d = &parse_forms("(def f (handle 1 (return (handle) 1)))").unwrap_err()[0];
+    assert_eq!(d.code, "parse.reserved_word");
+    assert_eq!(d.path.as_deref(), Some("f/body/return/param[0]"));
+}

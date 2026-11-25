@@ -928,11 +928,9 @@ pub(crate) fn free_globals(e: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet
         Expr::The(_, e) | Expr::Quote(e) | Expr::Splice(e) => free_globals(e, bound, out),
         Expr::Handle(h) => {
             free_globals(&h.body, bound, out);
-            // An operation clause names its operation, a global.
+            // A clause head names an operation, a global: never a local.
             for c in &h.clauses {
-                if !bound.contains(&c.op) {
-                    out.insert(c.op.clone());
-                }
+                out.insert(c.op.clone());
                 let mark = bound.len();
                 bound.extend(c.params.iter().cloned());
                 bound.push(c.resume.clone());

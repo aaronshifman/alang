@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alang_syntax::{
-    AstPath, Diagnostic, EffRow, Expr, Form, LawDecl, PropDecl, RefinesDecl, SpecDecl, TopLevel,
-    Type as SType, parse_forms, prop_name,
+    AstPath, Diagnostic, EffLabel, EffRow, Expr, Form, LawDecl, PropDecl, RefinesDecl, SpecDecl,
+    TopLevel, Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
     CheckedDef, Env, Holes, Labels, Position, Scheme, Tvs, Ty, annotation, annotation_scheme,
@@ -147,18 +147,23 @@ fn int_instance(ty: &SType) -> SType {
             Box::new(int_instance(r)),
         ),
         // A spec's row variables are tested at the empty row, as its type variables at `Int`.
-        SType::Eff(r, b) => SType::Eff(
-            EffRow {
-                labels: r.labels.clone(),
-                tail: None,
-            },
-            Box::new(int_instance(b)),
-        ),
-        // V7: a row argument, tested at the empty tail like any row.
-        SType::Row(r) => SType::Row(EffRow {
-            labels: r.labels.clone(),
-            tail: None,
-        }),
+        SType::Eff(r, b) => SType::Eff(int_row(r), Box::new(int_instance(b))),
+        // V7: a row argument, tested like any row.
+        SType::Row(r) => SType::Row(int_row(r)),
+    }
+}
+
+/// `r` at the empty tail, with its user labels' arguments at their `Int` instance.
+fn int_row(r: &EffRow) -> EffRow {
+    let labels = r.labels.iter().map(|l| match l {
+        EffLabel::User(n, args) => {
+            EffLabel::User(n.clone(), args.iter().map(int_instance).collect())
+        }
+        b => b.clone(),
+    });
+    EffRow {
+        labels: labels.collect(),
+        tail: None,
     }
 }
 

@@ -608,16 +608,17 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
     })?;
     let ns = batch.directives.namespace.as_deref().unwrap_or("");
     let ok = match batch.forms.as_slice() {
-        // V7: replaced in Task 9
-        [Form::Top(TopLevel::Effect(_))] => {
-            return Err(vec![Diagnostic::new(
-                "internal",
-                format!("in `{shown}`: effects and handlers are not supported yet (V7 Task 9)"),
-            )]);
-        }
         [f] => {
             let k = match f {
-                Form::Top(TopLevel::Effect(_)) => unreachable!("refused above"),
+                // V7: replaced in Task 9
+                Form::Top(TopLevel::Effect(_)) => {
+                    return Err(vec![Diagnostic::new(
+                        "internal",
+                        format!(
+                            "in `{shown}`: effects and handlers are not supported yet (V7 Task 9)"
+                        ),
+                    )]);
+                }
                 Form::Top(TopLevel::Data(_)) => Kind::Data,
                 Form::Top(TopLevel::Def(_)) => Kind::Term,
                 Form::Spec(_) => Kind::Spec,

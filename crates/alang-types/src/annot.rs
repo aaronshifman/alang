@@ -38,12 +38,12 @@ pub struct Annotation {
 /// Every variable name `t` uses, with how it is used, in order of first occurrence. A name used
 /// both ways appears once per kind.
 pub fn var_kinds(t: &SType) -> Vec<(String, VarKind)> {
+    fn push(n: &str, k: VarKind, out: &mut Vec<(String, VarKind)>) {
+        if !out.iter().any(|(m, j)| m == n && *j == k) {
+            out.push((n.to_string(), k));
+        }
+    }
     fn go(t: &SType, out: &mut Vec<(String, VarKind)>) {
-        let push = |n: &str, k: VarKind, out: &mut Vec<(String, VarKind)>| {
-            if !out.iter().any(|(m, j)| m == n && *j == k) {
-                out.push((n.to_string(), k));
-            }
-        };
         match t {
             SType::Var(n) => push(n, VarKind::Type, out),
             SType::Con(_, args) => args.iter().for_each(|a| go(a, out)),
@@ -65,10 +65,8 @@ pub fn var_kinds(t: &SType) -> Vec<(String, VarKind)> {
                 args.iter().for_each(|a| go(a, out));
             }
         }
-        if let Some(v) = &r.tail
-            && !out.iter().any(|(m, j)| m == v && *j == VarKind::Row)
-        {
-            out.push((v.clone(), VarKind::Row));
+        if let Some(v) = &r.tail {
+            push(v, VarKind::Row, out);
         }
     }
     let mut out = Vec::new();

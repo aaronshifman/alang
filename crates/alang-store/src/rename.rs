@@ -335,3 +335,23 @@ pub(crate) fn rename_in_prop(form: &Form, kind: Kind, old: &str, new: &str) -> O
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alang_syntax::parse_program;
+
+    #[test]
+    fn a_clause_keeps_its_operation_while_its_body_is_renamed_and_its_binders_shadow() {
+        let form = parse_program(
+            "(def f (handle (get) (get (k) (k get)) (put (get k) (k get)) (return (get) get)))",
+        )
+        .unwrap()
+        .remove(0);
+        let out = rename_term(&form, "get", "fetch").unwrap();
+        assert_eq!(
+            out.to_sexpr().to_string(),
+            "(def f (handle (fetch) (get (k) (k fetch)) (put (get k) (k get)) (return (get) get)))"
+        );
+    }
+}

@@ -226,22 +226,23 @@ fn a_prepared_eval_runs_on_another_thread_against_its_snapshot() {
     assert_eq!(p.type_text, "Int");
     // The image changes after preparing; the prepared program does not.
     c.update("x", "(def x 41)").unwrap();
-    let e = std::thread::spawn(move || p.run(None).map_err(|_| "failed"))
+    let e = std::thread::spawn(move || p.run(None))
         .join()
         .unwrap()
-        .unwrap();
+        .unwrap_or_else(|f| panic!("{:#?}", f.locate(&c)));
     assert_eq!(e.outcome, EvalOutcome::Value("2".into()));
 }
 
 #[test]
 fn time_waiting_to_run_is_not_running_time() {
     let c = cb("(def count (fn (n) (if (< n 1) 0 (count (- n 1)))))");
-    // The wait is well over the timeout, and the run (milliseconds) well under it.
+    // The wait is well over the timeout, and the run (still well over 4096 steps, so the
+    // deadline is polled) takes well under it, even in a debug build.
     let config = Config {
         timeout: Duration::from_secs(2),
         ..Config::default()
     };
-    let p = prepare_eval(&c, "(count 200000)", &config, &mut Expansions::default()).unwrap();
+    let p = prepare_eval(&c, "(count 20000)", &config, &mut Expansions::default()).unwrap();
     std::thread::sleep(Duration::from_secs(3));
     let e = p
         .run(None)

@@ -69,6 +69,7 @@ pub struct Prepared {
 const _: fn() = || {
     fn send<T: Send>() {}
     send::<Prepared>();
+    send::<Failed>();
 };
 
 /// The first half of `eval_with`: parse, check, expand splices (with `cache`) and lower.

@@ -2,7 +2,7 @@
 total: Euclid's algorithm. When b is not 0, |a % b| < |b| (% truncates toward zero), so the magnitude of the second argument falls on every call until it is 0.
 
 == int.internal.pow-up
-total: p doubles on every recursive call, and only while p <= n - p (so 2p <= n, never overflowing); n is at most 2^62 - 1, so there are at most 62 calls.
+total: for p >= 1, the only case that occurs (its only caller, pow, passes p = 1 and n >= 0). p doubles on every recursive call, and only while p <= n - p; for n >= 0 that means 2p <= n, so p never overflows, and n is at most 2^62 - 1, so there are at most 62 calls. With p <= 0 it would loop forever.
 
 == int.abs
 (abs INT_MIN) is INT_MIN: -INT_MIN does not fit in 63 bits and wraps, like (- 0 x).

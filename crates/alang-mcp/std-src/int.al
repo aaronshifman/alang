@@ -36,7 +36,8 @@
 ; recurses with 2p while 2p <= n, then on the way back takes p out of the remainder when it
 ; fits: square-and-multiply from the top bit, without / or % (they would add exn). So
 ; (internal.pow-up n 1 b) is (Pair 0 b^n), wrapping like *.
-; total: p doubles on every call and only while p <= n - p, so there are at most 62 calls.
+; total for p >= 1 (its only caller, pow, passes p = 1 and n >= 0): p doubles on every call and
+; only while p <= n - p, so there are at most 62 calls. p <= 0 would loop.
 (def internal.pow-up (fn (n p bp)
   (match (if (<= p (- n p)) (internal.pow-up n (+ p p) (* bp bp)) (Pair n 1))
     ((Pair r acc) (if (>= r p) (Pair (- r p) (* acc bp)) (Pair r acc))))))

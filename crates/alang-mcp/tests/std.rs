@@ -429,7 +429,7 @@ fn small_domains_are_exhaustive() {
         }
         let cfg = CheckConfig {
             exhaustive: true,
-            time: Duration::from_secs(5),
+            time: Duration::from_secs(1),
             ..CheckConfig::default()
         };
         for t in targets {
@@ -454,18 +454,24 @@ fn adequacy_has_no_unlisted_survivors() {
         let mut c = image();
         c.unmount("lib.std").unwrap(); // adequacy mutates through update (N2 D10)
         let only = std::env::var("ALANG_STD_ONLY").unwrap_or_else(|_| "lib.std.".into());
-        let mut runs: Vec<(String, Option<String>)> = spec_targets(&c)
-            .into_iter()
+        let specced = spec_targets(&c);
+        let mut runs: Vec<(String, Option<String>)> = specced
+            .iter()
             .filter(|n| n.starts_with(&only))
-            .map(|n| (n, None))
+            .map(|n| (n.clone(), None))
             .collect();
-        assert!(!runs.is_empty(), "no spec under `{only}`");
         for (law, target) in LAW_TARGETS {
             let law = format!("lib.std.{law}");
-            if law.starts_with(&only) {
-                runs.push((law, Some(format!("lib.std.{target}"))));
+            let target = format!("lib.std.{target}");
+            assert!(
+                !specced.contains(&target),
+                "LAW_TARGETS: `{target}` has a spec of its own; it is mutated as a spec target"
+            );
+            if law.starts_with(&only) || target.starts_with(&only) {
+                runs.push((law, Some(target)));
             }
         }
+        assert!(!runs.is_empty(), "no spec or law target under `{only}`");
         let cfg = AdequacyConfig {
             max_mutants: 100_000,
             time: Duration::from_secs(1200),

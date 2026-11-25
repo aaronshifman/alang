@@ -140,3 +140,14 @@ fn assume_total_parses_and_prints_back() {
     let s = read_all("(assume-total Shape)").unwrap();
     assert_eq!(assume_from(&s[0], 0).unwrap_err().code, "parse.bad_name");
 }
+
+#[test]
+fn assume_total_is_a_form() {
+    let fs = alang_syntax::parse_forms("(assume-total f)").unwrap();
+    assert_eq!(
+        fs[0],
+        alang_syntax::Form::AssumeTotal(AssumeDecl { name: "f".into() })
+    );
+    assert_eq!(fs[0].name(), "f");
+    assert_eq!(fs[0].to_sexpr().to_string(), "(assume-total f)");
+}

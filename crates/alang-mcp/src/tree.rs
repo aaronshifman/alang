@@ -17,6 +17,7 @@ pub fn kind_dir(kind: Kind) -> &'static str {
         Kind::Term => "terms",
         Kind::Spec => "specs",
         Kind::Law => "laws",
+        Kind::Assumption => "assumptions",
     }
 }
 
@@ -607,6 +608,7 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
                 Form::Top(TopLevel::Def(_)) => Kind::Term,
                 Form::Spec(_) => Kind::Spec,
                 Form::Law(_) | Form::Refines(_) => Kind::Law,
+                Form::AssumeTotal(_) => Kind::Assumption,
             };
             k == kind && qualify(ns, f.name()) == name
         }
@@ -620,6 +622,7 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
         Kind::Term => "def",
         Kind::Spec => "spec",
         Kind::Law => "law` or `refines",
+        Kind::Assumption => "assume-total",
     };
     Err(vec![Diagnostic::new(
         "import.name_mismatch",

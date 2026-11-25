@@ -947,7 +947,7 @@ fn lock_unlock_and_adequacy() {
         let o = alang(&[cmd, "--codebase", db, "insert"]);
         assert_eq!(o.status.code(), Some(1));
         assert!(
-            stderr(&o).contains("`insert` has no spec or law to lock"),
+            stderr(&o).contains("`insert` has no spec, law or assumption to lock"),
             "{}",
             stderr(&o)
         );

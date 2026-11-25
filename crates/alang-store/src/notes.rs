@@ -328,12 +328,17 @@ impl Codebase {
     /// its mount row exists. Callers outside install must not target mounted names; import
     /// restores only the tree's own names.
     pub fn restore_notes(&mut self, set: &NoteSet) -> Result<(), Diagnostic> {
-        if set.kind.is_prop() {
+        if set.kind.is_lockable() {
             return Err(Diagnostic::new(
                 "notes.unsupported",
                 format!(
-                    "`{}` is a {}; notes attach to definitions and types",
+                    "`{}` is {} {}; notes attach to definitions and types",
                     set.name,
+                    if set.kind == Kind::Assumption {
+                        "an"
+                    } else {
+                        "a"
+                    },
                     set.kind.as_str()
                 ),
             ));

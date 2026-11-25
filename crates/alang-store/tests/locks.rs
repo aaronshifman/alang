@@ -45,11 +45,17 @@ fn a_name_without_a_spec_says_so() {
     let mut c = cb();
     for e in [c.lock("ok?").unwrap_err(), c.unlock("ok?").unwrap_err()] {
         assert_eq!(e.code, "store.not_found");
-        assert_eq!(e.message, "`ok?` has no spec or law to lock", "{e:?}");
+        assert_eq!(
+            e.message, "`ok?` has no spec, law or assumption to lock",
+            "{e:?}"
+        );
         assert!(!e.message.contains("nothing is named"), "{e:?}");
     }
     let e = c.lock("List").unwrap_err();
-    assert_eq!(e.message, "`List` has no spec or law to lock", "{e:?}");
+    assert_eq!(
+        e.message, "`List` has no spec, law or assumption to lock",
+        "{e:?}"
+    );
     let e = c.lock("nope").unwrap_err();
     assert!(e.message.contains("nothing is named `nope`"), "{e:?}");
 }

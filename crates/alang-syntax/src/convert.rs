@@ -596,7 +596,7 @@ pub fn parse_forms(src: &str) -> Result<Vec<Form>, Vec<Diagnostic>> {
     if errs.is_empty() { Ok(out) } else { Err(errs) }
 }
 
-/// One top-level form: `spec`, `law`, or anything `toplevel_from` accepts.
+/// One top-level form: `spec`, `law`, `refines`, `assume-total`, or anything `toplevel_from` accepts.
 pub fn form_from(s: &Sexpr, index: usize) -> Result<Form, Diagnostic> {
     if let Sexpr::List(items) = s {
         match items.as_slice() {
@@ -604,6 +604,9 @@ pub fn form_from(s: &Sexpr, index: usize) -> Result<Form, Diagnostic> {
             [Sexpr::Symbol(k), rest @ ..] if k == "law" => return law_from(rest, index),
             [Sexpr::Symbol(k), ..] if k == "refines" => {
                 return refines_from(s, index).map(Form::Refines);
+            }
+            [Sexpr::Symbol(k), ..] if k == "assume-total" => {
+                return assume_from(s, index).map(Form::AssumeTotal);
             }
             _ => {}
         }

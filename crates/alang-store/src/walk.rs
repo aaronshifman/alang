@@ -2,8 +2,8 @@
 //! with each one replaced. Resolution, printing and namespace renames are built on it.
 
 use alang_syntax::{
-    Arm, CtorDecl, DataDecl, DefDecl, Diagnostic, Expr, Form, LawDecl, Pattern, PropDecl,
-    RefinesDecl, SpecDecl, TopLevel, Type,
+    Arm, AssumeDecl, CtorDecl, DataDecl, DefDecl, Diagnostic, Expr, Form, LawDecl, Pattern,
+    PropDecl, RefinesDecl, SpecDecl, TopLevel, Type,
 };
 
 /// Where a name occurs.
@@ -210,6 +210,10 @@ impl Walk<'_, '_> {
     fn form(&mut self, form: &Form) -> Form {
         match form {
             Form::Top(t) => Form::Top(self.top(t)),
+            // Resolved like a spec's target.
+            Form::AssumeTotal(a) => Form::AssumeTotal(AssumeDecl {
+                name: self.name(Site::DefBinder, &a.name),
+            }),
             Form::Spec(s) => {
                 let name = self.name(Site::DefBinder, &s.name);
                 let ty = self.ty(&s.ty);

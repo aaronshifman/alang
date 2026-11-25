@@ -1,6 +1,7 @@
 #![allow(clippy::result_large_err)]
 //! The alang codebase store: content-addressed definitions (spec §4).
 
+mod assume;
 mod batch;
 mod codebase;
 mod context;
@@ -23,6 +24,7 @@ mod scratch;
 mod view;
 mod walk;
 
+pub use assume::Assumption;
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};
 pub use codebase::{Codebase, Defined, Item, Moved, Refinement, Source, TodoItem, Updated, Viewed};
 pub use context::EvalContext;

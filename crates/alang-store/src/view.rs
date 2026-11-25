@@ -49,7 +49,9 @@ pub(crate) fn load_term_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HDe
         Kind::Term => &bytes[..],
         Kind::Spec | Kind::Law => crate::props::strip_prop_tag(kind, &bytes)
             .ok_or_else(|| internal(format!("group {hash} lacks its property tag")))?,
-        Kind::Data => return Err(internal(format!("group {hash} is not a definition group"))),
+        Kind::Data | Kind::Assumption => {
+            return Err(internal(format!("group {hash} is not a definition group")));
+        }
     };
     decode_term_group(body).map_err(|e| internal(e.0))
 }
@@ -231,6 +233,21 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         let effects = labels(&def.effects)?;
         if !effects.is_empty() {
             env.effects.insert(n.clone(), effects);
+        }
+    }
+    // An assumption that applies removes `div` from its term's rows (plan A11), and from what
+    // evaluating it does; the stored type and hash are unchanged.
+    for name in crate::assume::active(conn)? {
+        if let Some(s) = env.globals.get(&name) {
+            let stripped = alang_types::strip_div(s);
+            env.globals.insert(name.clone(), stripped);
+        }
+        if let Some(l) = env.effects.get(&name).map(|l| l.minus(Labels::DIV)) {
+            if l.is_empty() {
+                env.effects.remove(&name);
+            } else {
+                env.effects.insert(name, l);
+            }
         }
     }
     Ok(View {

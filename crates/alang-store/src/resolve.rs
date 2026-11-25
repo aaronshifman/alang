@@ -364,8 +364,8 @@ pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, V
     let mut errs = Vec::new();
     for f in forms {
         let root = qualify(ns, f.name());
-        // A spec's target is an existing name, not a new one.
-        let new_name = !matches!(f, Form::Spec(_));
+        // A spec's (or an assumption's) target is an existing name, not a new one.
+        let new_name = !matches!(f, Form::Spec(_) | Form::AssumeTotal(_));
         let r = map_form(&f, &mut |site, n, _| {
             let (full, what) = match site {
                 Site::DefBinder => {
@@ -392,7 +392,7 @@ pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, V
     if errs.is_empty() { Ok(out) } else { Err(errs) }
 }
 
-/// The names `forms` (already qualified) define. Specs and laws define nothing code can
+/// The names `forms` (already qualified) define. Specs, laws and assumptions define nothing code can
 /// refer to.
 pub(crate) fn binder_names(forms: &[Form]) -> Vec<(NameKind, String)> {
     let mut out = Vec::new();
@@ -411,7 +411,7 @@ fn form_binders(f: &Form, out: &mut Vec<(NameKind, String)>) {
                 out.push((NameKind::Ctor, ctor_name(c).to_string()));
             }
         }
-        Form::Spec(_) | Form::Law(_) | Form::Refines(_) => {}
+        Form::Spec(_) | Form::Law(_) | Form::Refines(_) | Form::AssumeTotal(_) => {}
     }
 }
 

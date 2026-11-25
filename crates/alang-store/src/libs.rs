@@ -456,7 +456,8 @@ pub(crate) fn mention(
             .map_err(|ds| internal(format!("a stored form does not walk: {ds:?}")))?;
             refs
         }
-        Kind::Spec | Kind::Law => Vec::new(),
+        // Code cannot name a property or an assumption.
+        Kind::Spec | Kind::Law | Kind::Assumption => Vec::new(),
     };
     Ok(Mention { member: m, refs })
 }
@@ -504,7 +505,7 @@ pub(crate) fn users_of(
             }
             let form = match row.kind {
                 Kind::Data | Kind::Term => Form::Top(stored_form(conn, row.kind, &n)?),
-                Kind::Spec | Kind::Law => stored_prop_form(conn, row.kind, &n)?,
+                Kind::Spec | Kind::Law | Kind::Assumption => stored_prop_form(conn, row.kind, &n)?,
             };
             if mentions(&form, &gone.refs)? {
                 out.push((row.kind, n));
@@ -886,7 +887,7 @@ impl Codebase {
                     n.as_str(),
                     Form::Top(stored_form(&self.conn, *kind, n).map_err(one)?),
                 ),
-                Kind::Law => (
+                Kind::Law | Kind::Assumption => (
                     n.as_str(),
                     stored_prop_form(&self.conn, *kind, n).map_err(one)?,
                 ),
@@ -1098,8 +1099,8 @@ fn isolated_forms(
     let mut out = Vec::new();
     for f in &resolved {
         let form = f.name().to_string();
-        // A spec's target is an existing name, not a new one (as in `qualify_binders`).
-        let new_name = !matches!(f, Form::Spec(_));
+        // A spec's (or an assumption's) target is an existing name, not a new one (as in `qualify_binders`).
+        let new_name = !matches!(f, Form::Spec(_) | Form::AssumeTotal(_));
         let r = map_form(f, &mut |site, n, _| {
             let (kind, what) = match site {
                 Site::Local => return Ok(n.to_string()),
@@ -1349,7 +1350,9 @@ mod tests {
                 Kind::Data | Kind::Term => {
                     Form::Top(stored_form(&c.conn, s.kind, &full_name).unwrap())
                 }
-                Kind::Law => stored_prop_form(&c.conn, s.kind, &full_name).unwrap(),
+                Kind::Law | Kind::Assumption => {
+                    stored_prop_form(&c.conn, s.kind, &full_name).unwrap()
+                }
                 Kind::Spec => Form::Spec(spec_form(&c.conn, &full_name).unwrap().unwrap()),
             };
             let want = relativize(&full, "mylib", &stored).unwrap();

@@ -222,7 +222,9 @@ pub(crate) fn prepare_props(
 
 fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
     match form {
-        Form::Top(_) => Err(vec![internal("prepare_props takes a spec or a law")]),
+        Form::Top(_) | Form::AssumeTotal(_) => {
+            Err(vec![internal("prepare_props takes a spec or a law")])
+        }
         Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
         Form::Refines(r) => Ok(vec![prepare_refines(view, r)?]),
         Form::Spec(s) => {
@@ -727,7 +729,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
         let (kind, name) = match f {
             Form::Spec(s) => (Kind::Spec, s.name.as_str()),
             Form::Law(_) | Form::Refines(_) => (Kind::Law, f.name()),
-            Form::Top(_) => continue,
+            Form::Top(_) | Form::AssumeTotal(_) => continue,
         };
         let path = AstPath::root(name);
         if name.contains('#') {
@@ -830,7 +832,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
                 }
                 found
             }
-            Form::Top(_) => None,
+            Form::Top(_) | Form::AssumeTotal(_) => None,
         };
         if let Some(what) = clash {
             errs.push(

@@ -1,4 +1,4 @@
-//! Locks: a human's approval of a spec property or a law, at one member. Only the CLI locks and
+//! Locks: a human's approval of a spec property, a law or an assumption, at one member. Only the CLI locks and
 //! unlocks. While a row is locked, no mutation may change its source, drop it or rename it. A
 //! locked row whose current member differs from the approved one (a helper it uses changed) is
 //! *drifted* until it is locked again.
@@ -36,7 +36,7 @@ impl LockState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lock {
-    /// `Spec` (a `target/prop` row) or `Law`.
+    /// `Spec` (a `target/prop` row), `Law` or `Assumption`.
     pub kind: Kind,
     pub name: String,
     /// The approved member.
@@ -158,7 +158,7 @@ pub(crate) fn state_of(
 
 pub(crate) fn all_locks(conn: &Connection) -> DbResult<Vec<Lock>> {
     let mut out = Vec::new();
-    for kind in [Kind::Spec, Kind::Law] {
+    for kind in [Kind::Spec, Kind::Law, Kind::Assumption] {
         let mut stmt = conn
             .prepare("SELECT name FROM locks WHERE kind = ?1 ORDER BY name")
             .map_err(internal)?;
@@ -186,18 +186,22 @@ pub(crate) fn all_locks(conn: &Connection) -> DbResult<Vec<Lock>> {
 }
 
 /// The rows `name` denotes: a law, one spec property (`target/prop`), or every property of the
-/// spec for definition `name`.
+/// spec for definition `name`; then the assumption about `name`, if there is one.
 fn rows_for(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String, MemberRef)>> {
-    if let Some(m) = get_name(conn, Kind::Law, name)? {
-        return Ok(vec![(Kind::Law, name.to_string(), m)]);
+    let mut out = if let Some(m) = get_name(conn, Kind::Law, name)? {
+        vec![(Kind::Law, name.to_string(), m)]
+    } else if let Some(m) = get_name(conn, Kind::Spec, name)? {
+        vec![(Kind::Spec, name.to_string(), m)]
+    } else {
+        spec_rows(conn, name)?
+            .into_iter()
+            .map(|(n, m)| (Kind::Spec, n, m))
+            .collect()
+    };
+    if let Some(m) = get_name(conn, Kind::Assumption, name)? {
+        out.push((Kind::Assumption, name.to_string(), m));
     }
-    if let Some(m) = get_name(conn, Kind::Spec, name)? {
-        return Ok(vec![(Kind::Spec, name.to_string(), m)]);
-    }
-    Ok(spec_rows(conn, name)?
-        .into_iter()
-        .map(|(n, m)| (Kind::Spec, n, m))
-        .collect())
+    Ok(out)
 }
 
 /// `store.not_found` for a name with nothing to lock: one bound to a data type or a
@@ -211,10 +215,10 @@ fn nothing_to_lock(conn: &Connection, name: &str) -> Diagnostic {
     }
     Diagnostic::new(
         "store.not_found",
-        format!("`{name}` has no spec or law to lock"),
+        format!("`{name}` has no spec, law or assumption to lock"),
     )
     .at_path(&AstPath::root(name))
-    .hint("only a definition's spec properties and laws can be locked")
+    .hint("only a definition's spec properties, laws and (assume-total NAME) assumptions can be locked")
 }
 
 impl Codebase {
@@ -274,7 +278,7 @@ impl Codebase {
         Ok(out)
     }
 
-    /// Every lock: spec rows, then laws, each sorted by name.
+    /// Every lock: spec rows, then laws, then assumptions, each sorted by name.
     pub fn locks(&self) -> Result<Vec<Lock>, Diagnostic> {
         all_locks(&self.conn)
     }
@@ -290,7 +294,7 @@ impl Codebase {
         source: &str,
     ) -> Result<(), Diagnostic> {
         refuse_read_only(&self.conn, name)?;
-        if !kind.is_prop() || get_name(&self.conn, kind, name)?.is_none() {
+        if !kind.is_lockable() || get_name(&self.conn, kind, name)?.is_none() {
             return Err(Diagnostic::new(
                 "import.unknown_lock",
                 format!(
@@ -298,7 +302,7 @@ impl Codebase {
                     kind.as_str()
                 ),
             )
-            .hint("remove that line, or restore its spec or law file"));
+            .hint("remove that line, or restore its spec, law or assumption file"));
         }
         put_lock(&self.conn, kind, name, at, locked_at, source)?;
         Ok(())
@@ -380,6 +384,8 @@ pub(crate) fn refuse_locked_rename(conn: &Connection, kind: Kind, name: &str) ->
 fn subject(kind: Kind, owner: &str) -> String {
     if kind == Kind::Law {
         format!("the law `{owner}` is locked")
+    } else if kind == Kind::Assumption {
+        format!("the assumption that `{owner}` is total is locked")
     } else {
         format!("`{owner}` has locked properties")
     }
@@ -394,16 +400,24 @@ fn quoted(names: &[String]) -> String {
 }
 
 fn locked(kind: Kind, owner: &str, why: &str) -> Diagnostic {
-    Diagnostic::new("spec.locked", format!("{}, and {why}", subject(kind, owner)))
+    let hint = if kind == Kind::Assumption {
+        "a locked assumption states a human's claim and only `alang unlock` (CLI) releases it; you may change the definition, or re-affirm the claim with (assume-total NAME)"
+    } else {
+        "locked properties state a human's intent and only `alang unlock` (CLI) releases them; you may add new properties or change the implementation"
+    };
+    Diagnostic::new(
+        "spec.locked",
+        format!("{}, and {why}", subject(kind, owner)),
+    )
     .at_path(&alang_syntax::AstPath::root(owner))
-    .hint("locked properties state a human's intent and only `alang unlock` (CLI) releases them; you may add new properties or change the implementation")
+    .hint(hint)
 }
 
 /// The lock rows `name` denotes even when the row itself is gone: an exact law or spec-row
 /// lock, or the spec-row locks `name/%`.
 fn lock_rows_named(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String)>> {
     let mut out = Vec::new();
-    for kind in [Kind::Law, Kind::Spec] {
+    for kind in [Kind::Law, Kind::Spec, Kind::Assumption] {
         if get_lock(conn, kind, name)?.is_some() {
             out.push((kind, name.to_string()));
         }

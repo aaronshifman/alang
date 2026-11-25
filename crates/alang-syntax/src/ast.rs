@@ -154,6 +154,8 @@ pub enum Form {
     Law(LawDecl),
     /// `(refines …)`: stored and checked as a law.
     Refines(RefinesDecl),
+    /// `(assume-total NAME)`: a claim that the definition NAME terminates.
+    AssumeTotal(AssumeDecl),
 }
 
 impl Form {
@@ -164,6 +166,7 @@ impl Form {
             Form::Spec(s) => &s.name,
             Form::Law(l) => &l.name,
             Form::Refines(r) => &r.name,
+            Form::AssumeTotal(a) => &a.name,
         }
     }
 }

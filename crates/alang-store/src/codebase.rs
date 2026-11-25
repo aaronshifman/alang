@@ -158,7 +158,7 @@ impl Prepared {
     pub fn new_ref(&self, kind: Kind, name: &str) -> MemberRef {
         let names = match kind {
             Kind::Data => &self.batch.data_names,
-            Kind::Term | Kind::Spec | Kind::Law => &self.batch.term_names,
+            Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => &self.batch.term_names,
         };
         let (_, hash, idx) = names
             .iter()
@@ -416,7 +416,9 @@ fn display_form(conn: &Connection, scope: &Scope, kind: Kind, name: &str) -> DbR
             spec_target(name),
             &stored_prop_form(conn, kind, name)?,
         ),
-        Kind::Law => display_source(scope, name, &stored_prop_form(conn, kind, name)?),
+        Kind::Law | Kind::Assumption => {
+            display_source(scope, name, &stored_prop_form(conn, kind, name)?)
+        }
     })
 }
 
@@ -565,7 +567,7 @@ fn same_type(
             normalize_data(&o[old.idx as usize], old.hash, map)
                 == normalize_data(&g.members[new.idx as usize], new.hash, map)
         }
-        Kind::Term | Kind::Spec | Kind::Law => {
+        Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => {
             let o = load_term_group(conn, old.hash)?;
             let g = p
                 .batch
@@ -723,17 +725,51 @@ pub(crate) fn propagate(
     cap: usize,
     frozen: &[String],
 ) -> DbResult<()> {
-    let mut moves = 0usize;
-    let mut counts: HashMap<(Kind, String), usize> = HashMap::new();
-    let mut map: HashMap<MemberRef, MemberRef> = moved
+    let map: HashMap<MemberRef, MemberRef> = moved
         .iter()
         .filter_map(|m| m.old.filter(|o| *o != m.new).map(|o| (o, m.new)))
         .collect();
-    // (member, whether only its dependents in todo are re-checked)
-    let mut work: VecDeque<(MemberRef, bool)> = map
+    let work = map
         .iter()
         .flat_map(|(o, n)| [(*o, false), (*n, true)])
         .collect();
+    propagate_from(conn, work, map, moved, todo, cap, frozen)
+}
+
+/// Re-checks the current dependents of `seeds`, which did not move themselves: an assumption
+/// about them was added or removed, so their callers' rows may change (plan A11).
+pub(crate) fn recheck_dependents(
+    conn: &Connection,
+    seeds: &[MemberRef],
+    moved: &mut Vec<Moved>,
+    todo: &mut Vec<TodoItem>,
+) -> DbResult<()> {
+    let frozen: Vec<String> = all_libs(conn)?.into_iter().map(|l| l.mount).collect();
+    let work = seeds.iter().map(|m| (*m, false)).collect();
+    propagate_from(
+        conn,
+        work,
+        HashMap::new(),
+        moved,
+        todo,
+        move_cap(conn)?,
+        &frozen,
+    )
+}
+
+/// `propagate` from a work list of `(member, whether only its dependents in todo are
+/// re-checked)`, with `map` from old members to the new members that replace them.
+fn propagate_from(
+    conn: &Connection,
+    mut work: VecDeque<(MemberRef, bool)>,
+    mut map: HashMap<MemberRef, MemberRef>,
+    moved: &mut Vec<Moved>,
+    todo: &mut Vec<TodoItem>,
+    cap: usize,
+    frozen: &[String],
+) -> DbResult<()> {
+    let mut moves = 0usize;
+    let mut counts: HashMap<(Kind, String), usize> = HashMap::new();
     while let Some((changed, todo_only)) = work.pop_front() {
         for dep in dependents(conn, changed)? {
             // Property groups are tagged apart from code (`prop_tag`), so a member's row kind
@@ -755,6 +791,24 @@ pub(crate) fn propagate(
                 if !any {
                     continue;
                 }
+            }
+            if kind == Kind::Assumption {
+                for (n, m) in &group_names {
+                    let target = crate::assume::target(conn, *m)?;
+                    if get_name(conn, Kind::Term, n)? == Some(target) {
+                        // Applying again (its term was reverted): its term's dependents may
+                        // have been re-checked without it, so re-check them once more.
+                        if in_todo(conn, Kind::Assumption, n)? {
+                            clear_todo(conn, Kind::Assumption, n)?;
+                            todo.retain(|t| !(t.kind == Kind::Assumption && &t.name == n));
+                            work.push_back((target, false));
+                        }
+                    } else {
+                        let reason = crate::assume::stale_reason(n);
+                        add_todo(conn, todo, kind, &[(n.clone(), *m)], &reason)?;
+                    }
+                }
+                continue;
             }
             if kind.is_prop() {
                 recheck_props(conn, kind, &group_names, moved, todo)?;
@@ -813,7 +867,7 @@ pub(crate) fn propagate(
                     } else {
                         let reason = match kind {
                             Kind::Data => "its definition would change with the new definitions",
-                            Kind::Term | Kind::Spec | Kind::Law => {
+                            Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => {
                                 "its type would change with the new definitions"
                             }
                         };
@@ -954,7 +1008,7 @@ fn renamed_form(
     binding: &str,
 ) -> Result<TopLevel, Diagnostic> {
     match kind {
-        Kind::Term | Kind::Spec | Kind::Law => rename_term(form, old, new).ok_or_else(|| {
+        Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => rename_term(form, old, new).ok_or_else(|| {
             Diagnostic::new(
                 "store.rename_capture",
                 format!(
@@ -1099,9 +1153,11 @@ impl Codebase {
     pub(crate) fn define_forms(&mut self, forms: Vec<Form>) -> Res<Defined> {
         let mut code = Vec::new();
         let mut props = Vec::new();
+        let mut assumes = Vec::new();
         for f in forms {
             match f {
                 Form::Top(t) => code.push(t),
+                Form::AssumeTotal(a) => assumes.push(a),
                 other => props.push(other),
             }
         }
@@ -1143,7 +1199,7 @@ impl Codebase {
         let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let mut items = Vec::new();
         let mut refines = Vec::new();
-        if !code.is_empty() || props.is_empty() {
+        if !code.is_empty() || (props.is_empty() && assumes.is_empty()) {
             let p = prepare(&tx, code)?;
             store(&tx, &p).map_err(one)?;
             bind(&tx, &p, "define").map_err(one)?;
@@ -1182,6 +1238,21 @@ impl Codebase {
                 items.push(p.item());
             }
         }
+        // After the code they are about. A todo the re-check makes stays stored, as in `update`.
+        let (mut moved, mut todo) = (Vec::new(), Vec::new());
+        for a in &assumes {
+            let m = crate::assume::define_assumption(&tx, &a.name, &mut moved, &mut todo)
+                .map_err(one)?;
+            items.push(Item {
+                kind: Kind::Assumption,
+                name: a.name.clone(),
+                hash: m.hash,
+                idx: m.idx,
+                type_text: String::new(),
+                notes: 0,
+                matched_notes: Vec::new(),
+            });
+        }
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(Defined { items, refines })
     }
@@ -1217,6 +1288,7 @@ impl Codebase {
         }
         let form = match form {
             Form::Top(t) => t,
+            Form::AssumeTotal(a) => return self.reaffirm(&a.name),
             other => return self.update_props(name, other),
         };
         let kind = kind_of(&form);
@@ -1353,7 +1425,7 @@ impl Codebase {
                         && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new)
                         && !alang_types::PRELUDE.iter().any(|(n, _)| *n == new)
                 }
-                Kind::Spec | Kind::Law => false,
+                Kind::Spec | Kind::Law | Kind::Assumption => false,
             };
         if new.contains('#') {
             return Err(one(hash_in_name(new, old)));
@@ -1368,7 +1440,7 @@ impl Codebase {
                 .hint(match kind {
                     Kind::Term => "definition names start with a lowercase letter or symbol and may not be built-ins",
                     Kind::Data => "type names start with an uppercase letter and may not be built-in or prelude types",
-                    Kind::Spec | Kind::Law => "specs and laws are renamed along with the definitions they mention",
+                    Kind::Spec | Kind::Law | Kind::Assumption => "specs, laws and assumptions are renamed along with the definitions they mention",
                 }),
             ));
         }
@@ -1376,7 +1448,7 @@ impl Codebase {
         if let Some(what) = match kind {
             Kind::Term => Some("definition"),
             Kind::Data => Some("type"),
-            Kind::Spec | Kind::Law => None,
+            Kind::Spec | Kind::Law | Kind::Assumption => None,
         } {
             reserved(new, what).map_err(|d| one(d.at_path(&AstPath::root(old))))?;
         }
@@ -1479,8 +1551,9 @@ impl Codebase {
         // by terms, specs and laws; data types by everything.
         let scopes: &[Kind] = match kind {
             Kind::Term => &[Kind::Term, Kind::Spec, Kind::Law],
-            Kind::Data => &Kind::ALL,
-            Kind::Spec | Kind::Law => &[],
+            // An assumption names only its term.
+            Kind::Data => &[Kind::Data, Kind::Term, Kind::Spec, Kind::Law],
+            Kind::Spec | Kind::Law | Kind::Assumption => &[],
         };
         for &k in scopes {
             for (n, _) in names(&tx, k).map_err(one)? {
@@ -1589,7 +1662,7 @@ impl Codebase {
                 Kind::Data => "type",
                 Kind::Term => "definition",
                 Kind::Law => "law",
-                Kind::Spec => continue,
+                Kind::Spec | Kind::Assumption => continue,
             };
             reserved(to, what).map_err(|d| one(d.at_path(&AstPath::root(from.as_str()))))?;
         }
@@ -1606,6 +1679,7 @@ impl Codebase {
                 Kind::Term => &[Kind::Term, Kind::Law],
                 Kind::Spec => &[Kind::Spec, Kind::Law],
                 Kind::Law => &[Kind::Law, Kind::Term, Kind::Spec],
+                Kind::Assumption => &[Kind::Assumption],
             };
             for &k in clashes {
                 if get_name(&tx, k, to).map_err(one)?.is_some() {
@@ -1614,6 +1688,7 @@ impl Codebase {
                         Kind::Term => "a definition",
                         Kind::Spec => "a spec property",
                         Kind::Law => "a law",
+                        Kind::Assumption => "assumed total",
                     };
                     return Err(one(taken(to, what)));
                 }
@@ -1665,7 +1740,7 @@ impl Codebase {
         let mut sources: HashMap<(Kind, String), (String, String)> = HashMap::new();
         for kind in Kind::ALL {
             for (n, _) in names(&tx, kind).map_err(one)? {
-                let (src, new_src) = if kind.is_prop() {
+                let (src, new_src) = if kind.is_prop() || kind == Kind::Assumption {
                     let form = stored_prop_form(&tx, kind, &n).map_err(one)?;
                     let to =
                         map_form(&form, &mut rename).expect("renaming a namespace never fails");
@@ -1694,7 +1769,7 @@ impl Codebase {
             rename_todo(&tx, *kind, from, to).map_err(one)?;
             notes::rename_notes(&tx, *kind, from, to).map_err(one)?;
             // A moved row's lock goes with it (replacing any stale lock at `to`), as in `rename`.
-            if kind.is_prop() {
+            if kind.is_lockable() {
                 rename_lock(&tx, *kind, from, to).map_err(one)?;
             }
         }
@@ -1708,7 +1783,7 @@ impl Codebase {
         // mentions, as `rename` keeps it in step.
         let stayed = sources.keys().map(|(k, n)| (*k, n.as_str()));
         let arrived = moves.iter().map(|(k, _, to, _)| (*k, to.as_str()));
-        for (kind, n) in stayed.chain(arrived).filter(|(k, _)| k.is_prop()) {
+        for (kind, n) in stayed.chain(arrived).filter(|(k, _)| k.is_lockable()) {
             rewrite_lock_source(&tx, kind, n, |form| {
                 Ok(map_form(form, &mut rename).expect("renaming a namespace never fails"))
             })?;
@@ -1854,6 +1929,7 @@ impl Codebase {
                 .and_then(|d| def_scheme(d, m.hash, &view.data_names).ok())
                 .map(|s| shown_prop_type(kind, &s))
                 .unwrap_or_default(),
+            Kind::Assumption => String::new(),
             Kind::Data => {
                 let arity = match view.data_names.get(&m).and_then(|n| view.env.data(n)) {
                     Some(d) => d.params.len(),

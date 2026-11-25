@@ -19,10 +19,18 @@ pub enum Kind {
     /// One property of a spec, named `target/prop`.
     Spec,
     Law,
+    /// `(assume-total NAME)`, named after the definition it is about (plan A11).
+    Assumption,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Data, Kind::Term, Kind::Spec, Kind::Law];
+    pub const ALL: [Kind; 5] = [
+        Kind::Data,
+        Kind::Term,
+        Kind::Spec,
+        Kind::Law,
+        Kind::Assumption,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -30,6 +38,7 @@ impl Kind {
             Kind::Term => "term",
             Kind::Spec => "spec",
             Kind::Law => "law",
+            Kind::Assumption => "assumption",
         }
     }
 
@@ -38,12 +47,18 @@ impl Kind {
         matches!(self, Kind::Spec | Kind::Law)
     }
 
+    /// Spec properties, laws and assumptions: the rows a human can lock.
+    pub fn is_lockable(self) -> bool {
+        matches!(self, Kind::Spec | Kind::Law | Kind::Assumption)
+    }
+
     pub(crate) fn parse(s: &str) -> DbResult<Kind> {
         match s {
             "data" => Ok(Kind::Data),
             "term" => Ok(Kind::Term),
             "spec" => Ok(Kind::Spec),
             "law" => Ok(Kind::Law),
+            "assumption" => Ok(Kind::Assumption),
             _ => Err(internal(format!("unknown kind `{s}`"))),
         }
     }
@@ -820,6 +835,8 @@ mod tests {
         }
         assert!(Kind::Spec.is_prop() && Kind::Law.is_prop());
         assert!(!Kind::Term.is_prop() && !Kind::Data.is_prop());
+        assert!(Kind::Assumption.is_lockable() && !Kind::Assumption.is_prop());
+        assert!(Kind::Spec.is_lockable() && Kind::Law.is_lockable() && !Kind::Term.is_lockable());
     }
 
     #[test]

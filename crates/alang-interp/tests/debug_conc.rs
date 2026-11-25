@@ -90,9 +90,10 @@ fn the_step_budget_is_the_eval_budget() {
 
 #[test]
 fn time_spent_paused_is_not_running_time() {
-    // About 100 000 steps (well under the 1 s timeout when running), then a breakpoint. The
-    // session sits paused for 1.5 s first: without `Budget::shift` the deadline would have
-    // passed, and the run would end with eval.timeout at its next deadline check.
+    // About 100 000 steps (well under the 1 s timeout when running) run after the first stop.
+    // The session sits paused there for over 1 s, answering inspection commands: the pause
+    // loop takes the time before and between commands off the deadline (`not_running`), or
+    // the run would end with eval.timeout at its next deadline check.
     let config = Config {
         timeout: Duration::from_secs(1),
         ..Config::default()
@@ -103,8 +104,15 @@ fn time_spent_paused_is_not_running_time() {
         with_config(config),
     );
     s.set_break(member(&cb, "done"), true).unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(steps(&mut s, &[Mode::Continue]), ["in done: x"]);
+    let paused = std::time::Instant::now();
+    while paused.elapsed() < Duration::from_millis(1200) {
+        assert!(!s.frames().unwrap().is_empty());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        steps(&mut s, &[Mode::Continue, Mode::Continue]),
+        ["in done: x", "value 0"]
+    );
 }
 
 #[test]
@@ -114,8 +122,9 @@ fn an_idle_session_ends() {
         ..Opts::default()
     };
     let (_cb, mut s, _, _) = session_opts("(def f (fn (x) x))", "(f 1)", opts);
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(s.step(Mode::Step).unwrap_err(), DebugError::Ended);
+    assert!(s.is_ended());
 }
 
 #[test]

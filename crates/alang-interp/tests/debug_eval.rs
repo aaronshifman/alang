@@ -424,7 +424,8 @@ fn an_eval_out_of_steps_leaves_the_session_running() {
 
 #[test]
 fn an_eval_after_a_long_pause_still_has_the_run_s_time() {
-    // The sub-run copies the session's budget: its deadline must already exclude the pause.
+    // Guards the pause loop's ordering: the pause is shifted off the deadline before each
+    // command runs, because an eval's sub-run copies the session's budget as it starts.
     // `(count 20000 0)` runs well past one deadline check (every 4096 steps).
     let config = Config {
         timeout: Duration::from_secs(1),

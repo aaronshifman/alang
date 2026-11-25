@@ -153,7 +153,7 @@ impl Budget {
 
     /// Moves the deadline `d` later: time spent paused in a debugger does not count.
     pub fn shift(&mut self, d: Duration) {
-        self.deadline += d;
+        self.deadline = self.deadline.checked_add(d).unwrap_or(self.deadline);
     }
 
     /// The time left before the deadline.

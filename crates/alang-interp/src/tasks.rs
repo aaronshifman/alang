@@ -233,7 +233,7 @@ impl Clock {
     /// `now-ms`, `sleep` and `timeout` do not see it (`wall-ms` does: it is the wall). The
     /// virtual clock stands still while paused anyway.
     pub fn shift(&mut self, d: Duration) {
-        self.start += d;
+        self.start = self.start.checked_add(d).unwrap_or(self.start);
     }
 
     /// Moves the virtual clock forward to `t`, but not past `INT_MAX`.

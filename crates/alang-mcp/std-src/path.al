@@ -18,7 +18,8 @@
 (def internal.name (fn (s) (replace s "/" "_")))
 ; s as one component without dots.
 (def internal.plain (fn (s) (replace (internal.name s) "." "_")))
-; xs without its leading "" elements.
+; xs without its leading "" elements. The generated properties share it (internal.path uses
+; it), so the example-only law parts-examples is what checks it (LAW_TARGETS).
 (def internal.drop-empty (fn (xs) (match xs ((Cons "" r) (internal.drop-empty r)) (_ xs))))
 ; The path of the components ns picks: absolute (a leading /) when abs, else without leading
 ; "" components (which would make it absolute).

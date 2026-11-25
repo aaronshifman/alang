@@ -1,6 +1,8 @@
 /* A raise on a fiber passes through two C frames with cleanup attributes. One cleanup switches back
- * to main, a second OS thread resumes the fiber, and unwinding continues there to fiber_main's
- * catch point (C4 plan, B1). */
+ * to main, a second OS thread resumes the fiber, and unwinding continues there to the catch point:
+ * task_body's frame pointer, caught at fiber_main or task_body (C4 plan, B1). fiber_start's
+ * stack-terminating CFI only matters for the end-of-stack fallback, which this test asserts is
+ * not taken; it does not test the CFI itself. */
 #define ALANG_OWN_FIBER_MAIN
 #include "runtime.c"
 

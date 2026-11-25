@@ -1112,8 +1112,8 @@ static void task_finish(Task *t);
 
 /* ---- unwinding (C4 plan, B1) -------------------------------------------------------------- */
 /* A task-local fault or a cancellation unwinds the task's fiber with _Unwind_ForcedUnwind: every
- * frame's cleanup runs (alang landing pads, C cleanup attributes), and at fiber_main's frame, the
- * only catch point, the task ends. */
+ * frame's cleanup runs (alang landing pads, C cleanup attributes), and at the first frame above
+ * run_task's frame pointer (run_task's or fiber_main's, see unwind_stop) the task ends. */
 /* tests/rt/unwind.c only: inspects the catch, then replaces fiber_end */
 static void (*on_caught)(Task *, _Unwind_Action, struct _Unwind_Context *);
 __attribute__((noreturn)) static void fiber_end(Task *t);
@@ -1563,7 +1563,9 @@ W rt_p_yield(int32_t fid, W u) {
 
 /* A spawned task's body: runs the thunk and keeps its value for task_finish. The result's static
  * type is checked sendable; this catches closures capturing a Ref (R2): the task then ends
- * faulted, blamed on the spawn site (interpreter: Ret::Task). */
+ * faulted, blamed on the spawn site (interpreter: Ret::Task). It is inlined into run_task, whose
+ * frame an unwind may stop at before any cleanup there runs, so it must hold no cleanups
+ * (unwind_stop). */
 static void run_spawned(Task *t) {
     W f = t->thunk;
     t->thunk = 0;

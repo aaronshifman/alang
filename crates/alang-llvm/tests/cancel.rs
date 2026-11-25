@@ -133,7 +133,7 @@ fn cancel() {
         return;
     }
     faults_alike(
-        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 10000))) 5)))) (u (cancel t))) (await t)))))) unit)))",
+        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 600000))) 5)))) (u (cancel t))) (await t)))))) unit)))",
         "task.cancelled",
     );
     // A task that never reaches a yield point completes anyway (R16).
@@ -312,7 +312,7 @@ fn child_faults_fail_their_scope() {
     );
     // Siblings and the scope body are cancelled: neither prints.
     fault_parity(
-        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (sleep 1000))) (println \"late\"))))) \
+        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (sleep 600000))) (println \"late\"))))) \
            (b (spawn s (fn () (panic \"boom\"))))) (let ((u (sleep 50))) (println \"after\"))))))) unit)))",
         "eval.panic",
     );
@@ -339,7 +339,7 @@ fn child_faults_fail_their_scope() {
     // which reaches the outer scope again through `b` and is not counted (fault_eq).
     for body in [
         "(await (spawn t (fn () (await a))))",
-        "(let ((g (spawn t (fn () (await a))))) (sleep 1000))",
+        "(let ((g (spawn t (fn () (await a))))) (sleep 600000))",
     ] {
         fault_parity(
             &format!(
@@ -369,27 +369,27 @@ fn timeout_and_race() {
         "(Some 1)\n"
     );
     assert_eq!(
-        agrees(&show("(timeout 10 (fn () (noisy 5000 1)))")),
+        agrees(&show("(timeout 10 (fn () (noisy 600000 1)))")),
         "(None)\n"
     );
     assert_eq!(
-        agrees(&show("(timeout 0 (fn () (noisy 5000 1)))")),
+        agrees(&show("(timeout 0 (fn () (noisy 600000 1)))")),
         "(None)\n"
     );
     assert_eq!(
-        agrees(&show("(race (fn () (slow 10 1)) (fn () (noisy 3000 2)))")),
+        agrees(&show("(race (fn () (slow 10 1)) (fn () (noisy 600000 2)))")),
         "(Left 1)\n"
     );
     assert_eq!(
         agrees(&show(
-            "(race (fn () (noisy 3000 1)) (fn () (slow 10 \"b\")))"
+            "(race (fn () (noisy 600000 1)) (fn () (slow 10 \"b\")))"
         )),
         "(Right \"b\")\n"
     );
     // Nested: the inner timeout expires inside the outer one.
     assert_eq!(
         agrees(&show(
-            "(timeout 5000 (fn () (timeout 10 (fn () (noisy 3000 1)))))"
+            "(timeout 5000 (fn () (timeout 10 (fn () (noisy 600000 1)))))"
         )),
         "(Some (None))\n"
     );
@@ -399,7 +399,7 @@ fn timeout_and_race() {
     );
     fault_parity(
         &format!(
-            "{SLOW}(def main (fn () (let ((x (race (fn () (panic \"x\")) (fn () (slow 3000 2))))) unit)))"
+            "{SLOW}(def main (fn () (let ((x (race (fn () (panic \"x\")) (fn () (slow 600000 2))))) unit)))"
         ),
         "eval.panic",
     );
@@ -420,7 +420,7 @@ fn timeout_and_race() {
     // A timeout cancelled from outside cancels its child.
     fault_parity(
         &format!(
-            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (timeout 5000 (fn () (noisy 3000 1)))))) \
+            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (timeout 5000 (fn () (noisy 600000 1)))))) \
                (b (spawn s (fn () (let ((u (sleep 30))) (panic \"boom\")))))) unit))))) unit)))"
         ),
         "eval.panic",
@@ -428,7 +428,7 @@ fn timeout_and_race() {
     // A race cancelled from outside, likewise.
     fault_parity(
         &format!(
-            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (race (fn () (noisy 3000 1)) (fn () (noisy 3000 2)))))) \
+            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (race (fn () (noisy 600000 1)) (fn () (noisy 600000 2)))))) \
                (b (spawn s (fn () (let ((u (sleep 30))) (panic \"boom\")))))) unit))))) unit)))"
         ),
         "eval.panic",
@@ -444,7 +444,7 @@ fn timeout_and_race_as_values_and_in_initializers() {
     }
     assert_eq!(
         agrees(
-            "(def main (fn () (let ((f race)) (println (show (f (fn () 1) (fn () (sleep 3000))))))))"
+            "(def main (fn () (let ((f race)) (println (show (f (fn () 1) (fn () (sleep 600000))))))))"
         ),
         "(Left 1)\n"
     );
@@ -483,7 +483,7 @@ fn fault_parity_table() {
         // While siblings block in send, in recv, and on another task's global.
         (
             format!(
-                "(def g (let ((u (sleep 3000))) 1))\n\
+                "(def g (let ((u (sleep 600000))) 1))\n\
                  (def main (fn () (let ((c (the (Chan Int) (chan 0))) (d (the (Chan Int) (chan 0))) \
                    (x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (send c 1))) {late})))) \
                      (b (spawn s (fn () (let ((u (recv d))) {late})))) \
@@ -509,7 +509,7 @@ fn fault_parity_table() {
         (
             format!(
                 "(def main (fn () (let ((x (race (fn () (let ((u (sleep 200))) (panic \"r\"))) \
-                   (fn () (scope (fn (s) (await (spawn s (fn () (let ((u (sleep 3000))) {late})))))))))) unit)))"
+                   (fn () (scope (fn (s) (await (spawn s (fn () (let ((u (sleep 600000))) {late})))))))))) unit)))"
             ),
             "eval.panic",
             (Some("main"), None),

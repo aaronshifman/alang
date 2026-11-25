@@ -212,3 +212,25 @@ fn row_variables_survive_lets_as_type_variables_do() {
         ]
     );
 }
+
+// Spec §10, the occurs check. A row holds labels and a tail, never a type, so a row variable can
+// only "occur" in a row through its own tail: `e = [io | e]` is the same-tail case, and binds `e`
+// to a fresh extension instead of building a cycle. A type variable still may not occur in a
+// function type through that function's row.
+#[test]
+fn the_occurs_check_holds_through_rows() {
+    let mut tvs = Tvs::new();
+    let e = tvs.fresh_row(1);
+    let looped = Ty::open_row(Labels::IO, e.clone());
+    tvs.unify(&env(), &e, &looped).unwrap();
+    assert_eq!(row(&tvs, &e), "[io | e]");
+    assert_eq!(row(&tvs, &looped), "[io | e]");
+
+    let a = tvs.fresh(1);
+    let r = tvs.fresh_row(1);
+    let f = Ty::arrow(Ty::int(), r, a.clone());
+    assert!(matches!(
+        tvs.unify(&env(), &a, &f),
+        Err(UnifyError::Occurs(..))
+    ));
+}

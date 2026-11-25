@@ -611,3 +611,64 @@ fn a_library_is_installed_and_upgraded_in_a_session() {
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_effects_session() {
+    let dir = std::env::temp_dir().join(format!("alang-mcp-effects-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::start(&dir.join("app.alang"));
+    s.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-effects-test", "version": "0" }
+        }),
+    );
+    s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    // 1. A list map, a printing function over it, and a countdown on Int.
+    s.ok(
+        "define",
+        json!({ "source": "(data (List a) (Nil) (Cons a (List a)))
+(def map (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons (f x) (map f r))))))
+(def shout (fn (xs) (map (fn (x) (println x)) xs)))
+(def countdown (fn (n) (if (<= n 0) 0 (countdown (- n 1)))))" }),
+    );
+
+    // 2. Rows are inferred and printed: `map` is effect-polymorphic and total, `shout` has
+    // println's row, and the countdown on Int is not structural, so it may diverge.
+    let ty = |s: &mut Session, e: &str| s.ok("typeof", json!({ "expr": e }))["type"].clone();
+    assert_eq!(
+        ty(&mut s, "map"),
+        "(forall (a b e) (-> (-> a (! e b)) (List a) (! e (List b))))"
+    );
+    assert_eq!(
+        ty(&mut s, "shout"),
+        "(-> (List String) (! [io exn] (List Unit)))"
+    );
+    assert_eq!(ty(&mut s, "countdown"), "(-> Int (! [div] Int))");
+
+    // 3. An assumption removes `div`, and is listed.
+    s.ok("define", json!({ "source": "(assume-total countdown)" }));
+    assert_eq!(ty(&mut s, "countdown"), "(-> Int Int)");
+    let listed = s.ok("assumptions", json!({})).to_string();
+    assert!(listed.contains("countdown"), "{listed}");
+
+    // 4. A law that prints is refused.
+    let b = s.call(
+        "define",
+        json!({ "source": "(law loud (fn (x) (let ((u (println \"checking\"))) (eq x x))))" }),
+    );
+    let code = b["errors"][0]["code"].as_str().unwrap_or_default();
+    assert!(code.starts_with("spec.effectful_property"), "{b}");
+
+    // 5. Effects are erased: running is unchanged.
+    let v = s.ok("eval", json!({ "expr": "(shout (Cons \"a\" (Nil)))" }));
+    assert_eq!(v["stdout"], "a\n", "{v}");
+
+    drop(s.stdin.take());
+    assert_eq!(s.child.wait().unwrap().code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

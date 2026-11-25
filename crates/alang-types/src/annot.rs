@@ -151,9 +151,7 @@ pub fn convert_type(
                         tail: Some(v.clone()),
                     };
                     match a {
-                        SType::Var(v) => {
-                            convert_row(env, &tail_only(v), lookup_var, hole, &apath)
-                        }
+                        SType::Var(v) => convert_row(env, &tail_only(v), lookup_var, hole, &apath),
                         SType::Row(r) => convert_row(env, r, lookup_var, hole, &apath),
                         _ => Err(Diagnostic::new(
                             "type.kind_mismatch",
@@ -225,7 +223,8 @@ pub fn convert_type(
         )
         .at_path(path)
         .hint(
-            "only a data type's row parameter takes a row, as `e` in              (data (Handler e) (H (-> Int (! e Int))))",
+            "only a data type's row parameter takes a row, as `e` in \
+             (data (Handler e) (H (-> Int (! e Int))))",
         )),
     }
 }

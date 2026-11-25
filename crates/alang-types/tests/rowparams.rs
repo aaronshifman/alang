@@ -46,7 +46,7 @@ fn a_parameter_used_as_a_row_is_a_row_parameter() {
              (def call (fn (h n) (match h ((H f) (f n)))))"
         )),
         pairs(&[
-            ("mk", "(-> Unit (Handler [Ask]))"),
+            ("mk", "(forall (e) (-> Unit (Handler [Ask | e])))"),
             ("call", "(forall (e) (-> (Handler e) Int (! e Int)))"),
         ])
     );
@@ -192,4 +192,44 @@ fn exact_printing_of_row_arguments_round_trips_through_annotations() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn row_arguments_never_elide_their_tail() {
+    assert_eq!(
+        types(&format!(
+            "{ASK}{H}(def wrap : (forall (e) (-> (Handler [Ask | e]) Int)) (fn (h) 1))"
+        )),
+        pairs(&[("wrap", "(forall (e) (-> (Handler [Ask | e]) Int))")])
+    );
+}
+
+#[test]
+fn label_arguments_in_row_arguments_count_for_negativity() {
+    let op = "(effect (Op a) (op : (-> a Int)))\n";
+    let use_it = "(def f (fn (r) (match r ((R h) 1))))";
+    for data in [
+        format!("{H}(data Rec (R (Handler [(Op Rec)])))\n"),
+        "(data Rec (R (-> Int (! [(Op Rec)] Int))))\n".to_string(),
+    ] {
+        let checked = run(&format!("{op}{data}{use_it}")).unwrap();
+        assert!(checked.env.data("Rec").unwrap().negative, "{data}");
+        // Matching a negative type has div.
+        assert_eq!(
+            errors(&format!(
+                "{op}{data}(def f : (-> Rec (! [] Int)) (fn (r) (match r ((R h) 1))))"
+            ))[0]
+                .0,
+            "type.effect_mismatch",
+            "{data}"
+        );
+    }
+}
+
+#[test]
+fn an_effect_parameter_at_a_row_position_is_a_kind_mismatch() {
+    assert_eq!(
+        errors(&format!("{H}(effect (E a) (op : (-> (Handler a) Int)))")),
+        pairs(&[("type.kind_mismatch", "E/op[0]/sig")])
+    );
 }

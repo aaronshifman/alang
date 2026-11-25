@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use alang_syntax::Type as SType;
 use alang_syntax::{AstPath, CtorDecl, DataDecl, Diagnostic, EffLabel, EffectDecl, TopLevel};
 
-use crate::annot::{VarKind, convert_type};
+use crate::annot::{VarKind, convert_type, var_kinds};
 use crate::data::check_data_batch;
 use crate::effects::Labels;
 use crate::env::{EffectInfo, Env, OpInfo};
@@ -163,6 +163,22 @@ fn check_ops(env: &Env, d: &EffectDecl, errs: &mut Vec<Diagnostic>) -> Vec<OpInf
             );
             continue;
         };
+        // Effects have no row parameters (H4): a parameter given as a data type's row argument
+        // is a kind error, not an unbound row variable.
+        if let Some((p, _)) = var_kinds(env, &o.sig)
+            .into_iter()
+            .find(|(v, k)| *k == VarKind::Row && d.params.contains(v))
+        {
+            errs.push(
+                Diagnostic::new(
+                    "type.kind_mismatch",
+                    format!("effect parameter `{p}` is used as an effect row"),
+                )
+                .at_path(&spath)
+                .hint("effect parameters are types, not rows"),
+            );
+            continue;
+        }
         // Arrows written inside an operation's type have every built-in effect (U2), as data
         // fields do.
         let mut hole = || Ty::closed_row(Labels::ALL);

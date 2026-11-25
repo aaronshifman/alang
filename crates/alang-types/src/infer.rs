@@ -872,11 +872,8 @@ impl<'e> Checker<'e> {
         if info.fields.len() != args.len() {
             return Err(ctor_arity(name, info.fields.len(), args.len(), path));
         }
-        let (_, inst) = self.tvs.instantiate(&info.scheme, self.level);
-        // Row parameters (H10) get fresh row variables; Core records type arguments only.
-        let rows: Vec<Ty> = (0..info.scheme.rows)
-            .map(|_| self.tvs.fresh_row(self.level))
-            .collect();
+        // Row parameters (H10) get fresh row variables too; Core records type arguments only.
+        let (inst, rows) = self.tvs.instantiate_vars(&info.scheme, self.level, "");
         let mut cargs = Vec::new();
         for (i, (a, f)) in args.iter().zip(&info.fields).enumerate() {
             let field = subst_scheme(f, &inst, &rows);

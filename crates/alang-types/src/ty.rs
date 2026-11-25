@@ -487,6 +487,14 @@ impl Tvs {
     /// `instantiate`, recording `origin` (the binding's name) on the variables that must be
     /// sendable, so that a violation can name it.
     pub fn instantiate_from(&mut self, s: &Scheme, level: u32, origin: &str) -> (Ty, Vec<Ty>) {
+        let (inst, rows) = self.instantiate_vars(s, level, origin);
+        let t = subst_scheme(&s.ty, &inst, &rows);
+        (self.open_spine(t, level), inst)
+    }
+
+    /// Fresh variables for a scheme's type variables (with its flags) and row variables, for a
+    /// caller that substitutes parts of it itself (a constructor's fields and result).
+    pub fn instantiate_vars(&mut self, s: &Scheme, level: u32, origin: &str) -> (Vec<Ty>, Vec<Ty>) {
         let inst: Vec<Ty> = s
             .vars
             .iter()
@@ -501,8 +509,7 @@ impl Tvs {
             })
             .collect();
         let rows: Vec<Ty> = (0..s.rows).map(|_| self.fresh_row(level)).collect();
-        let t = subst_scheme(&s.ty, &inst, &rows);
-        (self.open_spine(t, level), inst)
+        (inst, rows)
     }
 
     /// Gives every closed row on `t`'s result spine a fresh tail (Koka's "open"): a function

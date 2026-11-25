@@ -206,11 +206,14 @@ impl Printer<'_> {
 
     /// How an arrow's row is shown, or `None` for nothing (no `!`).
     fn row(&mut self, e: &Ty) -> Option<EffRow> {
+        self.row_elided(e, self.mode == Mode::Display)
+    }
+
+    /// `row`, eliding a tail that occurs once only when `elide` is set.
+    fn row_elided(&mut self, e: &Ty, elide: bool) -> Option<EffRow> {
         let (labels, user, tail) = row_of(e);
         let tail = match tail {
-            Some(t) if self.mode == Mode::Display && self.counts.get(&key_of(t)) == Some(&1) => {
-                None
-            }
+            Some(t) if elide && self.counts.get(&key_of(t)) == Some(&1) => None,
             Some(t) => Some(self.row_tail_name(t)),
             None => None,
         };
@@ -232,17 +235,17 @@ impl Printer<'_> {
         Some(EffRow { labels, tail })
     }
 
-    /// A data type's row argument (H10). It is never left out: an empty row is `[]`, and a bare
-    /// tail is the row variable, written as a type variable (`(Handler e)`), as the parser reads
-    /// it, so printed source round-trips. Labels with a tail that occurs once elide the tail, as
-    /// an arrow's row does.
+    /// A data type's row argument (H10). Nothing in it is left out: data arguments are
+    /// invariant, so eliding a tail would show a less general type. An empty row is `[]`, and a
+    /// bare tail is the row variable, written as a type variable (`(Handler e)`), as the parser
+    /// reads it, so printed source round-trips.
     fn row_arg(&mut self, x: &Ty) -> SType {
         if let (labels, [], Some(tail)) = row_of(x)
             && labels.is_empty()
         {
             return SType::Var(self.row_tail_name(tail));
         }
-        SType::Row(self.row(x).unwrap_or(EffRow {
+        SType::Row(self.row_elided(x, false).unwrap_or(EffRow {
             labels: vec![],
             tail: None,
         }))

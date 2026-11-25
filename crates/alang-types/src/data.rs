@@ -333,6 +333,12 @@ fn occurrences(
         Ty::Con(n, xs) => {
             on(Occurrence::Con(n), negative);
             for (i, x) in xs.iter().enumerate() {
+                // A row argument (H10): its labels' arguments count both ways, whatever the
+                // parameter's variance.
+                if let Ty::Row(..) = x {
+                    occurrences(variances, x, negative, on);
+                    continue;
+                }
                 let (pos, neg) = match variances.get(n) {
                     Some(v) => v.get(i).copied().unwrap_or((true, true)),
                     None if BUILTIN_TYPES.iter().any(|(b, _)| b == n) => BUILTIN_VARIANCE,

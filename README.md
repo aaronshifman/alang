@@ -49,7 +49,7 @@ doesn't invalidate. Close the session first, or restart the server afterwards.
 
 ## The CLI
 
-Every command but `guide` takes `--codebase <file>` (or `--codebase=<file>`). Diagnostics go to
+Every command but `guide` and `migrate` takes `--codebase <file>` (or `--codebase=<file>`). Diagnostics go to
 stderr as one JSON object per line. Exit status: 0 on success, 1 on diagnostics, 2 on a usage
 error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit n`.
 `alang --help` lists the exact syntax.
@@ -57,6 +57,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | Command | What it does |
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
+| `alang migrate OLD NEW` | Copy an image made by an older alang into a new file in the current format (the old file is untouched). |
 | `alang serve` | Run the MCP server on stdio. Creates the codebase if missing. |
 | `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
 | `alang eval '<expr>'` | Type-check and run an expression in the interpreter. |

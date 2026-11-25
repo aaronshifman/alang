@@ -1401,3 +1401,29 @@ fn find_in_applies_the_same_filters() {
         ["lib.a.lib.b.base"]
     );
 }
+
+#[test]
+fn a_trusted_install_records_the_state_its_contents_hash_to() {
+    // As `alang migrate` sees a bundle packed under the old hashing: every state is wrong.
+    let mut b = a_on_b();
+    let wrong = Hash::from_hex(&"ab".repeat(32)).unwrap();
+    b.manifest.state = wrong;
+    b.manifest.deps[0].state = wrong;
+    b.deps[0].1.manifest.state = wrong;
+    assert_eq!(code(cb().install(&b, None, "t")), "lib.state_mismatch");
+    let mut c = cb();
+    let rows = c.install_trusted(&b, None, "builtin").unwrap();
+    assert_eq!(rows.len(), 2);
+    for l in c.libs().unwrap() {
+        assert_eq!(l.state, c.state_hash(&l.mount).unwrap(), "{}", l.mount);
+        assert_eq!(l.source, "builtin");
+    }
+    assert!(c.view("lib.a.top").is_ok());
+    // A bundle whose shape is wrong is still refused.
+    let mut bad = b.clone();
+    bad.deps.clear();
+    assert_eq!(
+        code(cb().install_trusted(&bad, None, "t")),
+        "lib.bad_bundle"
+    );
+}

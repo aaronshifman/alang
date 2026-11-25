@@ -37,6 +37,7 @@ dependencies = [
  "alang-mcp",
  "alang-store",
  "alang-syntax",
+ "rusqlite",
  "serde_json",
  "tokio",
 ]

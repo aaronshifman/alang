@@ -413,6 +413,27 @@ impl Codebase {
         Ok(())
     }
 
+    /// Marks note `id` on `name` as written against `name`'s current member (as `note_edit`
+    /// does, keeping its text): `alang migrate` re-points notes that were fresh in the old
+    /// image (plan A15). Like `restore_notes`, it has no read-only check, so it also re-points
+    /// a mounted library's notes.
+    pub fn repoint_note(&mut self, kind: Kind, name: &str, id: u32) -> Result<(), Diagnostic> {
+        let tx = self.conn.savepoint().map_err(internal)?;
+        let cur = get_name(&tx, kind, name)?.ok_or_else(|| not_found(&tx, name))?;
+        let n = tx
+            .execute(
+                "UPDATE notes SET at_hash = ?4, at_idx = ?5
+                 WHERE kind = ?1 AND name = ?2 AND id = ?3",
+                params![kind.as_str(), name, id, &cur.hash.0[..], cur.idx],
+            )
+            .map_err(internal)?;
+        if n == 0 {
+            return Err(unknown_id(name, id));
+        }
+        tx.commit().map_err(internal)?;
+        Ok(())
+    }
+
     /// Deletes a note. Its id is not reused.
     pub fn note_delete(&mut self, name: &str, id: u32) -> Result<(), Diagnostic> {
         refuse_read_only(&self.conn, name)?;

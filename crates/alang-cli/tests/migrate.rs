@@ -1,0 +1,228 @@
+//! `alang migrate`: copying an image made before effect rows into the current format (plan A15).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use alang_store::{Codebase, Kind, LockState};
+
+const LEGACY: &str = include_str!("../../alang-store/tests/fixtures/legacy-v0.sql");
+
+fn temp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("alang-migrate-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// An image in the format before V3, built from the fixture's SQL dump.
+fn legacy_image(dir: &Path) -> PathBuf {
+    let p = dir.join("old.alang");
+    rusqlite::Connection::open(&p)
+        .unwrap()
+        .execute_batch(LEGACY)
+        .unwrap();
+    p
+}
+
+fn alang(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_alang"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// The names of the files in `dir`, sorted.
+fn files(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn an_old_image_is_refused_with_the_migrate_hint() {
+    let d = temp("refused");
+    let old = legacy_image(&d);
+    let out = alang(&["eval", "--codebase", old.to_str().unwrap(), "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("store.needs_migration"), "{err}");
+    assert!(err.contains("alang migrate"), "{err}");
+}
+
+#[test]
+fn migrate_copies_everything_into_the_new_format() {
+    let d = temp("copy");
+    let old = legacy_image(&d);
+    let new = d.join("new.alang");
+    let before = std::fs::read(&old).unwrap();
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.starts_with(&format!(
+            "migrated 8 names (1 libraries) from {} to {}\n",
+            old.display(),
+            new.display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("todo law geo.loud: spec.effectful_property"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read(&old).unwrap(),
+        before,
+        "the old file is untouched"
+    );
+    assert_eq!(
+        files(&d),
+        ["new.alang", "old.alang"],
+        "no temporaries are left"
+    );
+
+    let o = Codebase::open_legacy(&old).unwrap();
+    let n = Codebase::open(&new).unwrap();
+    // The same names, with the same sources (an export modulo hashes). `n.sources()` itself
+    // refuses while `geo.loud` is in todo, as export does.
+    let names = |c: &Codebase| -> Vec<(Kind, String)> {
+        c.ls("")
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.kind, i.name))
+            .collect()
+    };
+    assert_eq!(names(&o), names(&n));
+    let olds = o.sources().unwrap();
+    assert_eq!(olds.len(), 8);
+    for s in &olds {
+        match s.kind {
+            Kind::Spec => assert_eq!(
+                o.spec_source(&s.name).unwrap(),
+                n.spec_source(&s.name).unwrap()
+            ),
+            k => assert_eq!(
+                o.stored_source(k, &s.name).unwrap(),
+                n.stored_source(k, &s.name).unwrap(),
+                "{}",
+                s.name
+            ),
+        }
+    }
+    // Rows now show.
+    let ty = |name: &str| {
+        n.ls(name)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.name == name)
+            .unwrap()
+            .type_text
+    };
+    assert_eq!(ty("geo.countdown"), "(-> Int (! [div] Int))");
+    assert_eq!(ty("geo.main"), "(-> Unit (! [io exn] Unit))");
+    assert_eq!(ty("geo.total"), "(-> (geo.Seq geo.Shape) Int)");
+    // The lock was fresh, so it is still locked, at its new member; the note was fresh, so it
+    // is not stale. Their dates and texts carry over.
+    let (ol, nl) = (o.locks().unwrap(), n.locks().unwrap());
+    assert_eq!(nl.len(), 1, "{nl:?}");
+    assert_eq!(nl[0].state, LockState::Locked);
+    assert_eq!(
+        (&nl[0].name, &nl[0].locked_at, &nl[0].source),
+        (&ol[0].name, &ol[0].locked_at, &ol[0].source)
+    );
+    assert_ne!(nl[0].at, ol[0].at, "re-pointed at the new hash");
+    let (on, nn) = (o.notes("geo.area").unwrap(), n.notes("geo.area").unwrap());
+    assert_eq!(nn.len(), 1);
+    assert!(!nn[0].stale);
+    assert_eq!(
+        (nn[0].id, &nn[0].text, &nn[0].created),
+        (on[0].id, &on[0].text, &on[0].created)
+    );
+    // The library came along with its recorded source, and its state is the new hashing's.
+    let libs = n.libs().unwrap();
+    assert_eq!(libs.len(), 1);
+    assert_eq!(
+        (libs[0].mount.as_str(), libs[0].source.as_str()),
+        ("lib.std", "builtin")
+    );
+    assert_eq!(libs[0].state, n.state_hash("lib.std").unwrap());
+    assert_ne!(libs[0].state, o.libs().unwrap()[0].state);
+    // The IO law is stored, in todo; nothing else is.
+    let todo = n.todo().unwrap();
+    assert_eq!(todo.len(), 1, "{todo:?}");
+    assert_eq!(
+        (todo[0].kind, todo[0].name.as_str()),
+        (Kind::Law, "geo.loud")
+    );
+    assert!(todo[0].reason.starts_with("spec.effectful_property"));
+    // And the new image works.
+    drop(n);
+    let out = alang(&[
+        "eval",
+        "--codebase",
+        new.to_str().unwrap(),
+        "(geo.area (geo.Square 3))",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "9 : Int");
+}
+
+#[test]
+fn migrate_refuses_to_overwrite() {
+    let d = temp("exists");
+    let old = legacy_image(&d);
+    let new = d.join("new.alang");
+    std::fs::write(&new, b"").unwrap();
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("import.codebase_exists"));
+    assert_eq!(std::fs::read(&new).unwrap(), b"");
+}
+
+#[test]
+fn migrate_needs_an_old_file() {
+    let d = temp("missing");
+    let out = alang(&[
+        "migrate",
+        d.join("nothing.alang").to_str().unwrap(),
+        d.join("new.alang").to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cli.no_codebase"));
+    assert!(files(&d).is_empty());
+}
+
+#[test]
+fn a_pending_todo_fails_the_migration_and_leaves_nothing_behind() {
+    let d = temp("todo");
+    let old = legacy_image(&d);
+    rusqlite::Connection::open(&old)
+        .unwrap()
+        .execute(
+            "INSERT INTO todo (kind, name, reason) VALUES ('term', 'geo.total', 'type.mismatch: x')",
+            [],
+        )
+        .unwrap();
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("export.todo_pending"));
+    assert_eq!(files(&d), ["old.alang"]);
+}
+
+#[test]
+fn usage_needs_two_paths() {
+    let out = alang(&["migrate", "only-one.alang"]);
+    assert_eq!(out.status.code(), Some(2));
+}

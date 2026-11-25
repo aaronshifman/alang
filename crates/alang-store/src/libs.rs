@@ -606,7 +606,7 @@ impl Codebase {
             }
         }
         unbind_mount(&self.conn, mount, "upgrade").map_err(one)?;
-        self.install_at(b, mount, source)?;
+        self.install_at(b, mount, source, false)?;
         let new = snapshot(self, mount).map_err(one)?;
         let mut up = Upgrade::default();
         let mut moved = Vec::new();
@@ -1170,22 +1170,40 @@ impl Codebase {
             Some(m) => m.to_string(),
             None => format!("lib.{}", b.manifest.name),
         };
-        self.atomically(|cb| cb.install_at(b, &mount, source))
+        self.atomically(|cb| cb.install_at(b, &mount, source, false))
+    }
+
+    /// `install`, recomputing the bundle's state instead of verifying it: for `alang migrate`,
+    /// whose bundles were packed under the old hashing (plan A15). Each `libs` row, the
+    /// dependencies' included, records the state its contents hash to now.
+    pub fn install_trusted(
+        &mut self,
+        b: &Bundle,
+        mount: Option<&str>,
+        source: &str,
+    ) -> Result<Vec<Lib>, Vec<Diagnostic>> {
+        let mount = match mount {
+            Some(m) => m.to_string(),
+            None => format!("lib.{}", b.manifest.name),
+        };
+        self.atomically(|cb| cb.install_at(b, &mount, source, true))
     }
 
     /// `install` without its own savepoint: the caller's covers it, and must roll back on `Err`.
+    /// With `trust`, the manifest's state is not checked, here or in the dependencies.
     pub(crate) fn install_at(
         &mut self,
         b: &Bundle,
         mount: &str,
         source: &str,
+        trust: bool,
     ) -> Result<Vec<Lib>, Vec<Diagnostic>> {
         let one = |d| vec![d];
         check_bundle(b).map_err(one)?;
         check_mount(&self.conn, mount).map_err(one)?;
         let mut nested = Vec::new();
         for (key, dep) in &b.deps {
-            nested.extend(self.install_at(dep, &format!("{mount}.lib.{key}"), source)?);
+            nested.extend(self.install_at(dep, &format!("{mount}.lib.{key}"), source, trust)?);
         }
         let forms = isolated_forms(&self.conn, mount, b)?;
         if !forms.is_empty() {
@@ -1205,7 +1223,7 @@ impl Codebase {
             .map_err(one)?;
         }
         let state = state_of(&self.conn, mount).map_err(one)?;
-        if state != b.manifest.state {
+        if !trust && state != b.manifest.state {
             return Err(one(Diagnostic::new(
                 "lib.state_mismatch",
                 format!(

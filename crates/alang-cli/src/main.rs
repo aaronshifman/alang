@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! alang guide
+//! alang migrate <old-file> <new-file>
 //! alang serve  --codebase <file>
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> '<expr>'
@@ -48,6 +49,7 @@ use alang_mcp::tree;
 
 const USAGE: &str = "usage:
   alang guide
+  alang migrate <old-file> <new-file>
   alang serve  --codebase <file>
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> '<expr>'
@@ -73,6 +75,10 @@ const USAGE: &str = "usage:
   alang --help
 
 `alang guide` prints the language guide (the MCP server's agent instructions).
+
+`alang migrate` copies an image made by an older alang into a new file in the current format,
+by export and import; the old file is left untouched. Properties the effect rules now refuse
+come along in `todo`.
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless
@@ -638,29 +644,57 @@ fn find(codebase: PathBuf, pattern: String, docs: bool) -> Result<ExitCode, Exit
     Ok(ExitCode::SUCCESS)
 }
 
-fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
-    if !codebase.is_file() {
-        return Err(fail(&[Diagnostic::new(
-            "cli.no_codebase",
-            format!("there is no codebase file at `{}`", codebase.display()),
-        )]));
+/// What `export` writes of a codebase.
+struct Snapshot {
+    sources: Vec<alang_store::Source>,
+    notes: Vec<alang_store::NoteSet>,
+    locks: Vec<alang_store::Lock>,
+    /// Every mounted library, nested ones included.
+    libs: Vec<alang_store::Lib>,
+    /// Each top-level mount, packed as it stands (plan D16); nested ones travel inside it.
+    bundles: Vec<(String, alang_store::Bundle)>,
+}
+
+impl Snapshot {
+    fn lock_lines(&self) -> Vec<tree::LockLine> {
+        self.locks
+            .iter()
+            .map(|l| tree::LockLine {
+                kind: l.kind,
+                name: l.name.clone(),
+                at: l.at,
+                locked_at: l.locked_at.clone(),
+                source: l.source.clone(),
+            })
+            .collect()
     }
-    let cb = alang_store::Codebase::open(&codebase).map_err(|d| fail(&[d]))?;
+
+    /// Writes the snapshot as an export tree at `dir` (see `tree::write_tree`).
+    fn write(&self, dir: &Path) -> Result<(), ExitCode> {
+        let mounts: Vec<String> = self.bundles.iter().map(|(m, _)| m.clone()).collect();
+        tree::check_mount_collisions(&mounts).map_err(|ds| fail(&ds))?;
+        tree::write_tree(
+            &self.sources,
+            &self.notes,
+            &self.lock_lines(),
+            dir,
+            &|tmp| {
+                for (mount, b) in &self.bundles {
+                    tree::write_mount(b, tmp, mount)?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|ds| fail(&ds))
+    }
+}
+
+/// Gathers what `export` writes of `cb`. Fails with `export.todo_pending` while `todo` has
+/// entries. Reads only, so it also works on an image opened with `open_legacy`.
+fn snapshot(cb: &alang_store::Codebase) -> Result<Snapshot, ExitCode> {
     let sources = cb.sources().map_err(|d| fail(&[d]))?;
     let notes = cb.all_notes().map_err(|d| fail(&[d]))?;
-    let locks: Vec<tree::LockLine> = cb
-        .locks()
-        .map_err(|d| fail(&[d]))?
-        .into_iter()
-        .map(|l| tree::LockLine {
-            kind: l.kind,
-            name: l.name,
-            at: l.at,
-            locked_at: l.locked_at,
-            source: l.source,
-        })
-        .collect();
-    // Each top-level mount, packed as it stands (plan D16); nested ones travel inside it.
+    let locks = cb.locks().map_err(|d| fail(&[d]))?;
     let libs = cb.libs().map_err(|d| fail(&[d]))?;
     let mut bundles = Vec::new();
     for l in &libs {
@@ -674,21 +708,36 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
             bundles.push((l.mount.clone(), b));
         }
     }
-    drop(cb);
-    let mounts: Vec<String> = bundles.iter().map(|(m, _)| m.clone()).collect();
-    tree::check_mount_collisions(&mounts).map_err(|ds| fail(&ds))?;
-    tree::write_tree(&sources, &notes, &locks, &dir, &|tmp| {
-        for (mount, b) in &bundles {
-            tree::write_mount(b, tmp, mount)?;
-        }
-        Ok(())
+    Ok(Snapshot {
+        sources,
+        notes,
+        locks,
+        libs,
+        bundles,
     })
-    .map_err(|ds| fail(&ds))?;
-    println!("exported {} names to {}", sources.len(), dir.display());
+}
+
+fn no_codebase(codebase: &Path) -> ExitCode {
+    fail(&[Diagnostic::new(
+        "cli.no_codebase",
+        format!("there is no codebase file at `{}`", codebase.display()),
+    )])
+}
+
+fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
+    if !codebase.is_file() {
+        return Err(no_codebase(&codebase));
+    }
+    let cb = alang_store::Codebase::open(&codebase).map_err(|d| fail(&[d]))?;
+    let snap = snapshot(&cb)?;
+    drop(cb);
+    snap.write(&dir)?;
+    println!("exported {} names to {}", snap.sources.len(), dir.display());
     Ok(ExitCode::SUCCESS)
 }
 
-fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
+/// `import.codebase_exists` if `codebase` exists: import and migrate only create new files.
+fn refuse_existing(codebase: &Path) -> Result<(), ExitCode> {
     if codebase.exists() {
         return Err(fail(&[Diagnostic::new(
             "import.codebase_exists",
@@ -696,29 +745,120 @@ fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
         )
         .hint("import into a new file; move or remove the old one first")]));
     }
-    let sources = tree::read_tree(&dir).map_err(|ds| fail(&ds))?;
-    let notes = tree::read_notes(&dir, &sources).map_err(|ds| fail(&ds))?;
-    let locks = tree::read_locks(&dir).map_err(|ds| fail(&ds))?;
-    let mounts = tree::read_mounts(&dir).map_err(|ds| fail(&ds))?;
+    Ok(())
+}
+
+/// Builds the codebase file `codebase` from the export tree at `dir`, through a temporary file
+/// next to it that is renamed into place only when everything is in.
+fn import_into(
+    codebase: &Path,
+    dir: &Path,
+    opts: tree::ImportOptions,
+) -> Result<Vec<alang_store::Item>, ExitCode> {
+    let sources = tree::read_tree(dir).map_err(|ds| fail(&ds))?;
+    let notes = tree::read_notes(dir, &sources).map_err(|ds| fail(&ds))?;
+    let locks = tree::read_locks(dir).map_err(|ds| fail(&ds))?;
+    let mounts = tree::read_mounts(dir).map_err(|ds| fail(&ds))?;
     let base = codebase
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codebase".into());
     let tmp = codebase.with_file_name(format!("{base}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let items = tree::define_into(&tmp, &dir, mounts, sources, notes, locks).map_err(|ds| {
-        let _ = std::fs::remove_file(&tmp);
-        fail(&ds)
-    })?;
-    std::fs::rename(&tmp, &codebase).map_err(|e| {
+    let items =
+        tree::define_into(&tmp, dir, mounts, sources, notes, locks, opts).map_err(|ds| {
+            let _ = std::fs::remove_file(&tmp);
+            fail(&ds)
+        })?;
+    std::fs::rename(&tmp, codebase).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         fail(&[Diagnostic::new(
             "import.io",
             format!("cannot create `{}`: {e}", codebase.display()),
         )])
     })?;
+    Ok(items)
+}
+
+fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
+    refuse_existing(&codebase)?;
+    let items = import_into(&codebase, &dir, tree::ImportOptions::default())?;
     for i in &items {
         println!("{}", item_line(i));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The notes in `b` (mounted at `mount`) and its dependencies that were fresh when packed, by
+/// full name.
+fn fresh_bundle_notes(b: &alang_store::Bundle, mount: &str, out: &mut Vec<(Kind, String, u32)>) {
+    for set in &b.notes {
+        let name = alang_syntax::qualify(mount, &set.name);
+        out.extend(
+            set.notes
+                .iter()
+                .filter(|n| !n.stale)
+                .map(|n| (set.kind, name.clone(), n.id)),
+        );
+    }
+    for (key, dep) in &b.deps {
+        fresh_bundle_notes(dep, &format!("{mount}.lib.{key}"), out);
+    }
+}
+
+/// `alang migrate OLD NEW`: copies an image of any older format into a new file in the
+/// current one (spec §6, plan A15), by export and import. OLD is opened read-only and left
+/// untouched. Fresh locks and notes stay fresh; libraries keep their recorded sources.
+fn migrate(old: PathBuf, new: PathBuf) -> Result<ExitCode, ExitCode> {
+    if !old.is_file() {
+        return Err(no_codebase(&old));
+    }
+    refuse_existing(&new)?;
+    let cb = alang_store::Codebase::open_legacy(&old).map_err(|d| fail(&[d]))?;
+    let snap = snapshot(&cb)?;
+    drop(cb);
+    let mut m = tree::Migration::default();
+    for (mount, b) in &snap.bundles {
+        if let Some(l) = snap.libs.iter().find(|l| &l.mount == mount) {
+            m.lib_sources.insert(mount.clone(), l.source.clone());
+        }
+        fresh_bundle_notes(b, mount, &mut m.fresh_notes);
+    }
+    m.fresh_locks = snap
+        .locks
+        .iter()
+        .filter(|l| l.state == alang_store::LockState::Locked)
+        .map(|l| (l.kind, l.name.clone()))
+        .collect();
+    for set in &snap.notes {
+        m.fresh_notes.extend(
+            set.notes
+                .iter()
+                .filter(|n| !n.stale)
+                .map(|n| (set.kind, set.name.clone(), n.id)),
+        );
+    }
+    let base = new
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "codebase".into());
+    let dir = new.with_file_name(format!("{base}.migrate-{}", std::process::id()));
+    let imported = snap
+        .write(&dir)
+        .and_then(|()| import_into(&new, &dir, tree::ImportOptions { migration: Some(m) }));
+    let _ = std::fs::remove_dir_all(&dir);
+    imported?;
+    let cb = alang_store::Codebase::open(&new).map_err(|d| fail(&[d]))?;
+    let todo = cb.todo().map_err(|d| fail(&[d]))?;
+    println!(
+        "migrated {} names ({} libraries) from {} to {}",
+        snap.sources.len(),
+        snap.bundles.len(),
+        old.display(),
+        new.display()
+    );
+    for t in &todo {
+        println!("todo {} {}: {}", t.kind.as_str(), t.name, t.reason);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -931,6 +1071,25 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         return Err(usage(
             "only `lib` takes `--as`, `--dry-run`, `--force`, `--keep`, `--name` and `--version`",
         ));
+    }
+    if cmd == "migrate" {
+        if a.codebase.is_some()
+            || a.main.is_some()
+            || a.out.is_some()
+            || a.trials.is_some()
+            || a.seed.is_some()
+        {
+            return Err(usage(
+                "`migrate` takes no `--codebase`, `--main`, `-o`, `--trials` or `--seed`",
+            ));
+        }
+        let [old, new] = a.positional.as_slice() else {
+            return Err(usage(&format!(
+                "`migrate` takes 2 arguments (the old and the new file), got {}",
+                a.positional.len()
+            )));
+        };
+        return migrate(PathBuf::from(old), PathBuf::from(new));
     }
     let Some(codebase) = a.codebase.clone() else {
         return Err(usage("missing `--codebase <file>`"));

@@ -861,12 +861,36 @@ pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Di
     Ok(out)
 }
 
+/// How `define_into` treats what it imports.
+#[derive(Debug, Clone, Default)]
+pub struct ImportOptions {
+    /// Set by `alang migrate` (plan A15); `None` for `alang import`.
+    pub migration: Option<Migration>,
+}
+
+/// What `alang migrate` knows about the old image that its export does not say.
+#[derive(Debug, Clone, Default)]
+pub struct Migration {
+    /// Each top-level mount's recorded `libs.source`.
+    pub lib_sources: std::collections::BTreeMap<String, String>,
+    /// Lock rows that were `locked` (not drifted): re-locked at their new members.
+    pub fresh_locks: Vec<(Kind, String)>,
+    /// Notes that were fresh, a mounted library's included: (kind, full name, id), re-pointed
+    /// at their names' new members.
+    pub fresh_notes: Vec<(Kind, String, u32)>,
+}
+
 /// Creates a codebase at `path` holding `sources`, each file one batch with its own directives,
 /// all defined together, with `notes` restored onto their names. First it installs each of
 /// `mounts` (read by `read_mounts` from the export at `dir`) at its mount, by mount, recording
 /// the bundle's directory (made absolute) as its source (plan D16). An error pathed `source[i]` gets the path of
 /// file `i`. The work runs on a thread with the worker's large stack, and the codebase is closed
 /// before this returns.
+///
+/// The import is lenient (plan A12): a property the effect rule refuses is stored, in `todo`.
+/// Under `opts.migration`, each mount is installed with its recorded source and its state
+/// recomputed rather than verified, and fresh notes and locks are re-pointed at the new
+/// members (plan A15).
 pub fn define_into(
     path: &Path,
     dir: &Path,
@@ -874,6 +898,7 @@ pub fn define_into(
     sources: Vec<Source>,
     notes: Vec<NoteSet>,
     locks: Vec<LockLine>,
+    opts: ImportOptions,
 ) -> Result<Vec<alang_store::Item>, Vec<Diagnostic>> {
     let path = path.to_path_buf();
     let shown: Vec<String> = sources
@@ -897,8 +922,16 @@ pub fn define_into(
         .stack_size(crate::worker::STACK)
         .spawn(move || {
             let mut cb = alang_store::Codebase::open(&path).map_err(|d| vec![d])?;
+            cb.set_lenient_import(true);
+            let migration = opts.migration.as_ref();
             for (mount, b, source) in &mounts {
-                cb.install(b, Some(mount), source)?;
+                match migration {
+                    Some(m) => {
+                        let source = m.lib_sources.get(mount).unwrap_or(source);
+                        cb.install_trusted(b, Some(mount), source)?
+                    }
+                    None => cb.install(b, Some(mount), source)?,
+                };
             }
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             let items = cb.define_batches(&refs).map_err(|mut ds| {
@@ -918,8 +951,23 @@ pub fn define_into(
             for set in &notes {
                 cb.restore_notes(set).map_err(|d| vec![d])?;
             }
+            for (kind, name, id) in migration.iter().flat_map(|m| &m.fresh_notes) {
+                cb.repoint_note(*kind, name, *id).map_err(|d| vec![d])?;
+            }
             for l in &locks {
-                cb.restore_lock(l.kind, &l.name, l.at, &l.locked_at, &l.source)
+                let fresh = migration.is_some_and(|m| {
+                    m.fresh_locks
+                        .iter()
+                        .any(|(k, n)| *k == l.kind && *n == l.name)
+                });
+                let at = if fresh {
+                    cb.current_member(l.kind, &l.name)
+                        .map_err(|d| vec![d])?
+                        .unwrap_or(l.at)
+                } else {
+                    l.at
+                };
+                cb.restore_lock(l.kind, &l.name, at, &l.locked_at, &l.source)
                     .map_err(|d| vec![d])?;
             }
             Ok(items.items)

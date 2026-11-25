@@ -19,4 +19,5 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 alang-llvm = { path = "../alang-llvm" }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json = { workspace = true }

@@ -265,3 +265,26 @@ fn restore_notes_rolls_back_on_a_bad_note() {
         "the id sequence is untouched"
     );
 }
+
+#[test]
+fn repoint_note_marks_one_note_fresh_and_keeps_its_text() {
+    let mut c = cb();
+    c.define("(def f (fn (x) x))").unwrap();
+    let a = c.note_add("f", "one").unwrap();
+    let b = c.note_add("f", "two").unwrap();
+    c.update("f", "(def f (fn (x) (+ x 1)))").unwrap();
+    assert!(c.notes("f").unwrap().iter().all(|n| n.stale));
+    let before = c.notes("f").unwrap();
+    c.repoint_note(Kind::Term, "f", a).unwrap();
+    let after = c.notes("f").unwrap();
+    assert!(!after[0].stale && after[1].stale);
+    assert_eq!(
+        (&after[0].text, &after[0].created, after[1].at),
+        (&before[0].text, &before[0].created, before[1].at)
+    );
+    assert_eq!(
+        code(c.repoint_note(Kind::Term, "f", b + 1)),
+        "notes.unknown_id"
+    );
+    assert_eq!(code(c.repoint_note(Kind::Term, "g", a)), "store.not_found");
+}

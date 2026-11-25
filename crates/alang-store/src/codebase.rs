@@ -2069,6 +2069,12 @@ impl Codebase {
         })
     }
 
+    /// The member `name` of `kind` points at now, if it is a current name. A spec row is
+    /// named `target/prop`; an assumption by its term's name.
+    pub fn current_member(&self, kind: Kind, name: &str) -> Result<Option<MemberRef>, Diagnostic> {
+        get_name(&self.conn, kind, name)
+    }
+
     /// The stored source of the current `name` of `kind`: full names and no directives, as
     /// `update` accepts it and as hashes see it. `view` shows it with short names instead; parse
     /// this one. A spec row's source is that one property's spec.

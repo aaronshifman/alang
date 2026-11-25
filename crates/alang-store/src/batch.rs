@@ -209,6 +209,15 @@ fn global_names(c: &Core, out: &mut BTreeSet<String>) {
             global_names(scrut, out);
             arms.iter().for_each(|a| global_names(&a.body, out));
         }
+        Core::Handle {
+            body, clauses, ret, ..
+        } => {
+            global_names(body, out);
+            clauses.iter().for_each(|c| global_names(c, out));
+            if let Some(r) = ret {
+                global_names(r, out);
+            }
+        }
     }
 }
 

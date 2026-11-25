@@ -97,12 +97,13 @@ pub(crate) fn unify_error(
     }
 }
 
-const BUILTIN_ONLY: &str = "arrows in an operation's arguments or result, and in data fields, \
-                            allow only built-in effects; handle the user effect inside the function";
+const BUILTIN_ONLY: &str = "this arrow allows only built-in effects (as arrows written without ! \
+                            in operation types and data fields do); handle the user effect inside \
+                            the function";
 
-/// `allowed` is the closed row of every built-in effect, the row of an arrow written without `!`
-/// inside an operation's type or a data field (U2), and `found` has a user effect, which no such
-/// arrow allows.
+/// `allowed` is the closed row of every built-in effect (the row of an arrow written without `!`
+/// inside an operation's type or a data field (U2), or one the user wrote), and `found` has a
+/// user effect, which no such arrow allows.
 fn builtin_only(tvs: &Tvs, allowed: &Ty, found: &Ty) -> bool {
     let (l, u, tail) = tvs.row_parts(allowed);
     l == Labels::ALL && u.is_empty() && tail.is_none() && !tvs.row_parts(found).1.is_empty()
@@ -276,4 +277,41 @@ pub(crate) fn ctor_arity(name: &str, expected: usize, actual: usize, path: &AstP
     .expected(expected.to_string())
     .actual(actual.to_string())
     .hint("constructors must be applied to all their fields; use (fn ...) for partial application")
+}
+
+/// `merge_nested` failed on `t`: one row of it has two labels of the same effect whose arguments
+/// differ (H2, U3).
+pub(crate) fn duplicate_labels(tvs: &Tvs, t: &Ty, err: UnifyError, path: &AstPath) -> Diagnostic {
+    let UnifyError::Mismatch(x, y) = err else {
+        return unify_error(tvs, t, t, err, path);
+    };
+    let ts = type_text(&tvs.to_surface(t, &mut Namer::new()));
+    let (xs, ys) = tvs.show_pair(&x, &y);
+    Diagnostic::new(
+        "type.effect_mismatch",
+        format!(
+            "a row in {ts} has the same effect twice with different arguments ({xs} is not {ys})"
+        ),
+    )
+    .at_path(path)
+    .actual(ts)
+    .hint(
+        "a row holds one label per effect, so a handler inside this code and the code around it \
+         must agree on the effect's arguments, e.g. both (State Int); give them the same \
+         arguments, or use two different effects",
+    )
+}
+
+/// Evaluating something performs the user effects `user`, which nothing can handle there (H8).
+pub(crate) fn unhandled_effect(what: &str, user: &[ULabel], path: &AstPath) -> Diagnostic {
+    let mut names: Vec<&str> = user.iter().map(|u| u.name.as_str()).collect();
+    names.dedup();
+    Diagnostic::new(
+        "type.unhandled_effect",
+        format!(
+            "evaluating {what} performs {}, which no handler handles there",
+            names.join(", ")
+        ),
+    )
+    .at_path(path)
 }

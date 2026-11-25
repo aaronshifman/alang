@@ -10,7 +10,9 @@ use crate::core::{CPat, Core, CoreArm, LocalId};
 use crate::effects::{Labels, RowLabels};
 use crate::env::Env;
 use crate::env::OPAQUE_TYPES;
-use crate::errors::{ctor_arity, duplicate_binding, effect_error, unify_error, unknown_name};
+use crate::errors::{
+    ctor_arity, duplicate_binding, duplicate_labels, effect_error, unify_error, unknown_name,
+};
 use crate::print::{Namer, type_text};
 use crate::ty::{Scheme, TvId, Tvs, Ty, subst_gen};
 use crate::unify::UnifyError;
@@ -293,7 +295,16 @@ impl<'e> Checker<'e> {
         }
     }
 
-    fn new_local(&mut self, name: &str, scheme: Scheme) -> LocalId {
+    /// How many locals are in scope; pass it to `truncate_locals` to leave a scope.
+    pub(crate) fn locals_mark(&self) -> usize {
+        self.locals.len()
+    }
+
+    pub(crate) fn truncate_locals(&mut self, mark: usize) {
+        self.locals.truncate(mark);
+    }
+
+    pub(crate) fn new_local(&mut self, name: &str, scheme: Scheme) -> LocalId {
         let id = self.local_schemes.len() as LocalId;
         self.local_schemes.push(scheme);
         self.local_names.push(name.to_string());
@@ -531,8 +542,7 @@ impl<'e> Checker<'e> {
                     path,
                 )
             }
-            // V7: replaced in Task 4
-            Expr::Handle(_) => Err(crate::annot::not_yet(4, path)),
+            Expr::Handle(h) => self.handle(h, expected, path),
             Expr::Splice(inner) => {
                 let t = self.tvs.fresh(self.level);
                 let code = Ty::app("Code", vec![t.clone()]);
@@ -781,6 +791,10 @@ impl<'e> Checker<'e> {
         let r = self.synth(value, None, path);
         self.level -= 1;
         let (vc, vt) = r?;
+        let env = self.env;
+        self.tvs
+            .merge_nested(env, &vt)
+            .map_err(|e| duplicate_labels(&self.tvs, &vt, e, path))?;
         if !is_value(value) {
             let level = self.level;
             self.tvs.lower_levels(&vt, level);

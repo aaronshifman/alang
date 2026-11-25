@@ -1,6 +1,6 @@
 #![allow(clippy::result_large_err)]
 
-use alang_syntax::parse_program;
+use alang_syntax::{parse_expr, parse_program};
 use alang_types::*;
 
 const STATE: &str = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))\n";
@@ -356,4 +356,222 @@ fn type_declaration_errors_follow_source_order() {
         .map(|d| d.path.unwrap_or_default())
         .collect();
     assert_eq!(paths, vec!["E/op[1]/sig/arg[0]", "D/ctor[0]/field[0]"]);
+}
+
+#[test]
+fn a_name_of_the_wrong_kind_is_unknown_not_recursive() {
+    // `R` in type position is no edge to the effect `R`: the error is the unknown type.
+    let ds = diags("(effect R (op : (-> R Int)))");
+    let codes: Vec<&str> = ds.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, vec!["resolve.unknown_type"], "{ds:?}");
+    assert!(
+        ds[0].hint.as_deref().unwrap_or("").contains("(! [R] T)"),
+        "{:?}",
+        ds[0]
+    );
+}
+
+// Task 4: typing `handle`.
+
+#[test]
+fn a_handler_removes_its_label() {
+    assert_eq!(
+        types(&format!(
+            "{ASK}(def twice (fn () (+ (ask) (ask))))\n\
+                        (def run (fn (n) (handle (twice) (ask (k) (k n)))))"
+        )),
+        pairs(&[
+            ("twice", "(-> Unit (! [Ask] Int))"),
+            ("run", "(-> Int Int)")
+        ])
+    );
+}
+
+#[test]
+fn other_effects_flow_out_of_the_body() {
+    assert_eq!(
+        types(&format!(
+            "{ASK}(def run (fn (n) (handle (println (show (ask))) (ask (k) (k n)))))"
+        )),
+        pairs(&[("run", "(-> Int (! [io exn] Unit))")])
+    );
+}
+
+#[test]
+fn resume_returns_the_handler_result_and_return_maps_the_body_result() {
+    assert_eq!(
+        types(&format!(
+            "{STATE}(def run (fn (s0) (handle (let ((x (get))) (put (+ x 1)))\n\
+                         (get (k) (fn (s) ((k s) s)))\n\
+                         (put (v k) (fn (s) ((k unit) v)))\n\
+                         (return (x) (fn (s) s)))))"
+        )),
+        // `resume` has the handle's row (spec §3.3), and so does the function the clauses return.
+        pairs(&[("run", "(forall (a e) (-> a (! e (-> Int (! e Int)))))")])
+    );
+}
+
+#[test]
+fn clauses_run_in_the_outer_context() {
+    // The clause performs Ask, which an outer handler handles.
+    assert_eq!(
+        types(&format!(
+            "{ASK}{STATE}(def f (fn () (handle (get) (get (k) (k (ask))) (put (v k) (k unit)))))"
+        )),
+        pairs(&[("f", "(-> Unit (! [Ask] Int))")])
+    );
+}
+
+#[test]
+fn nested_handlers_of_one_effect_need_equal_arguments() {
+    assert_eq!(
+        types(&format!(
+            "{STATE}(def f (fn () (handle (handle (get) (get (k) (k 1)) (put (v k) (k unit)))\n\
+                         (get (k) (k 2)) (put (v k) (k unit)))))"
+        )),
+        pairs(&[("f", "(-> Unit Int)")])
+    );
+    assert_eq!(
+        errors(&format!(
+            "{STATE}(def f (fn () (handle (handle (put true) (get (k) (k true)) (put (v k) (k unit)))\n\
+                          (get (k) (k (put 1))) (put (v k) (k unit)))))"
+        ))[0]
+            .0,
+        "type.mismatch"
+    );
+}
+
+#[test]
+fn handler_clause_errors_name_the_operation() {
+    let e = |body: &str| errors(&format!("{STATE}{ASK}(def f (fn () {body}))"));
+    assert_eq!(
+        e("(handle 1 (get (k) (k 1)))"),
+        pairs(&[("type.handler_ops", "f/body/fn-body")])
+    ); // put missing
+    assert_eq!(
+        e("(handle 1 (get (k) (k 1)) (get (k) (k 1)) (put (v k) (k unit)))"),
+        pairs(&[("type.handler_ops", "f/body/fn-body/clause[1]")])
+    );
+    assert_eq!(
+        e("(handle 1 (get (k) (k 1)) (put (v k) (k unit)) (ask (k) (k 1)))"),
+        pairs(&[("type.handler_ops", "f/body/fn-body/clause[2]")])
+    );
+    assert_eq!(
+        e("(handle 1 (get (x k) (k 1)) (put (v k) (k unit)))"),
+        pairs(&[("type.handler_ops", "f/body/fn-body/clause[0]")])
+    );
+    assert_eq!(
+        e("(handle 1 (return (x) x))"),
+        pairs(&[("type.handler_ops", "f/body/fn-body")])
+    );
+}
+
+#[test]
+fn the_missing_operation_is_in_the_hint() {
+    let src = format!("{STATE}(def f (fn () (handle 1 (get (k) (k 1)))))");
+    let ds = check_program(&Env::new(), &parse_program(&src).unwrap()).unwrap_err();
+    assert!(
+        ds[0].hint.as_deref().unwrap_or("").contains("put"),
+        "{:?}",
+        ds[0]
+    );
+}
+
+#[test]
+fn a_recursive_call_in_a_clause_is_not_structural() {
+    // Under a clause (a lambda body), a recursive call is a div site (H17).
+    assert_eq!(
+        types(&format!(
+            "{ASK}(data (List a) (Nil) (Cons a (List a)))\n\
+                        (def f (fn (xs) (match xs ((Nil) 0) ((Cons y ys) (handle (ask) (ask (k) (k (f ys))))))))"
+        )),
+        pairs(&[("f", "(forall (a) (-> (List a) (! [div] Int)))")])
+    );
+}
+
+#[test]
+fn handler_clause_binders_and_unknown_operations() {
+    let e = |body: &str| errors(&format!("{STATE}(def f (fn () {body}))"));
+    assert_eq!(
+        e("(handle 1 (get (k) (k 1)) (putt (v k) (k unit)))"),
+        pairs(&[("resolve.unknown_var", "f/body/fn-body/clause[1]")])
+    );
+    // A clause's binders are monomorphic and typed by the operation.
+    assert_eq!(
+        e("(handle 1 (get (k) (k 1)) (put (v k) (k (+ v true))))"),
+        pairs(&[(
+            "type.mismatch",
+            "f/body/fn-body/clause[1]/clause-body/arg[0]/arg[1]"
+        )])
+    );
+}
+
+#[test]
+fn handle_is_core_handle_with_clauses_in_operation_order() {
+    let checked = run(&format!(
+        "{STATE}(def f (fn () (handle (get) (put (v k) (k unit)) (get (k) (k 1)) (return (x) x))))"
+    ))
+    .unwrap();
+    let Core::Lam { body, .. } = &checked.defs[0].body else {
+        panic!("{:?}", checked.defs[0].body)
+    };
+    let Core::Handle {
+        effect,
+        inst,
+        clauses,
+        ret,
+        ..
+    } = &**body
+    else {
+        panic!("{body:?}")
+    };
+    assert_eq!(effect, "State");
+    assert_eq!(inst, &vec![Ty::int()]);
+    // get: Lam(k) body; put: Lam(v) Lam(k) body.
+    assert!(matches!(&clauses[0], Core::Lam { body, .. } if !matches!(**body, Core::Lam { .. })));
+    assert!(matches!(&clauses[1], Core::Lam { body, .. } if matches!(**body, Core::Lam { .. })));
+    assert!(ret.is_some());
+}
+
+#[test]
+fn one_label_per_name_holds_in_every_nested_row() {
+    // `g`'s row is the handle body's `[(State Bool) | e]`; `put 1` then gives `e` a
+    // `(State Int)`. Two State labels with different arguments in one row are refused.
+    let src = format!(
+        "{STATE}(def f (fn (g) (let ((x (handle (g unit) (get (k) (k true)) (put (v k) (k unit))))) (put 1))))"
+    );
+    assert_eq!(errors(&src), pairs(&[("type.effect_mismatch", "f")]));
+    // The same at a local generalized `let`, and in an evaluated expression.
+    let src = format!(
+        "{STATE}(def h (fn () (let ((f (fn (g) (let ((x (handle (g unit) (get (k) (k true)) (put (v k) (k unit))))) (put 1))))) 0)))"
+    );
+    assert_eq!(
+        errors(&src),
+        pairs(&[("type.effect_mismatch", "h/body/fn-body/bind[0]")])
+    );
+    let env = stored(STATE);
+    let e = parse_expr(
+        "(fn (g) (let ((x (handle (g unit) (get (k) (k true)) (put (v k) (k unit))))) (put 1)))",
+    )
+    .unwrap();
+    assert_eq!(
+        check_expr(&env, &e).unwrap_err()[0].code,
+        "type.effect_mismatch"
+    );
+}
+
+#[test]
+fn a_caf_may_not_perform() {
+    assert_eq!(
+        errors(&format!("{ASK}(def x (ask))")),
+        pairs(&[("type.unhandled_effect", "x/body")])
+    );
+}
+
+#[test]
+fn an_evaluated_expression_may_not_perform() {
+    let env = stored(ASK);
+    let d = check_expr(&env, &parse_expr("(ask)").unwrap()).unwrap_err();
+    assert_eq!(d[0].code, "type.unhandled_effect");
+    assert!(check_expr(&env, &parse_expr("(fn () (ask))").unwrap()).is_ok());
 }

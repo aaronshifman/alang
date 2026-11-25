@@ -217,6 +217,41 @@ impl Tvs {
         Ok(out)
     }
 
+    /// One label per name in every row nested in `t` (arguments, results, data arguments and
+    /// label arguments), not only the top one: same-named labels' arguments are unified (H2).
+    /// Run before a type is zonked for good (generalization), so that `zonk` keeping the first
+    /// of two same-named labels loses nothing. Repeats until nothing more is bound, as a merge
+    /// can make another row's labels equal.
+    pub(crate) fn merge_nested(&mut self, info: &dyn ConInfo, t: &Ty) -> Result<(), UnifyError> {
+        loop {
+            let before = self.zonk(t);
+            self.merge_pass(info, t)?;
+            if self.zonk(t) == before {
+                return Ok(());
+            }
+        }
+    }
+
+    fn merge_pass(&mut self, info: &dyn ConInfo, t: &Ty) -> Result<(), UnifyError> {
+        let head = self.resolve(t);
+        match &head {
+            Ty::Con(_, xs) => xs.iter().try_for_each(|x| self.merge_pass(info, x)),
+            Ty::Fun(a, e, r) => {
+                self.merge_pass(info, a)?;
+                self.merge_pass(info, e)?;
+                self.merge_pass(info, r)
+            }
+            Ty::Row(..) => {
+                let (_, user, _) = self.row_parts(&head);
+                for x in user.iter().flat_map(|u| &u.args) {
+                    self.merge_pass(info, x)?;
+                }
+                self.merge_duplicates(info, user).map(|_| ())
+            }
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::RowGen(_) => Ok(()),
+        }
+    }
+
     /// Unifies the arguments of each name present in both `a` and `b`.
     pub(crate) fn unify_common(
         &mut self,

@@ -152,6 +152,19 @@ impl<'a> Finalizer<'a> {
             }
             Core::Quote(e) => Core::Quote(Box::new(self.core(*e))),
             Core::Splice(e) => Core::Splice(Box::new(self.core(*e))),
+            Core::Handle {
+                effect,
+                inst,
+                body,
+                clauses,
+                ret,
+            } => Core::Handle {
+                effect,
+                inst: self.tys(inst),
+                body: Box::new(self.core(*body)),
+                clauses: clauses.into_iter().map(|c| self.core(c)).collect(),
+                ret: ret.map(|r| Box::new(self.core(*r))),
+            },
             Core::If(a, b, c) => Core::If(
                 Box::new(self.core(*a)),
                 Box::new(self.core(*b)),

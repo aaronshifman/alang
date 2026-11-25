@@ -14,6 +14,7 @@ mod env;
 mod errors;
 mod exhaust;
 mod finalize;
+mod handle;
 mod infer;
 mod prelude;
 mod print;

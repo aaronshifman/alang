@@ -248,6 +248,13 @@ impl Ctx<'_> {
             }
             Core::Quote(e) => HCore::Quote(bx(self.core(e, stack)?)),
             Core::Splice(e) => HCore::Splice(bx(self.core(e, stack)?)),
+            // V7: replaced in Task 7 (`HCore::Handle`); effects can't be stored until then.
+            Core::Handle { effect, .. } => {
+                return Err(HashError::Unresolved {
+                    kind: "effect",
+                    name: effect.clone(),
+                });
+            }
         })
     }
 

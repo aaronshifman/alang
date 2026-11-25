@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use alang_syntax::{AstPath, DefDecl, Diagnostic, Expr, Pattern, TopLevel};
 
 use crate::annot::{Holes, VarKind, annotation};
-use crate::errors::{not_first_order, not_sendable};
+use crate::errors::{duplicate_labels, not_first_order, not_sendable, unhandled_effect};
 use crate::print::{Namer, type_text};
 
 use crate::core::Core;
@@ -108,8 +108,18 @@ fn check_expr_watch(
     if !errs.is_empty() {
         return Err(errs);
     }
+    let rpath = AstPath::root(root);
+    ck.tvs
+        .merge_nested(env, &ty)
+        .map_err(|e| vec![duplicate_labels(&ck.tvs, &ty, e, &rpath)])?;
     // What evaluating the expression does; the rest of its row is closed before generalizing.
-    let (effects, _, tail) = ck.tvs.row_parts(&ck.eff);
+    let (effects, user, tail) = ck.tvs.row_parts(&ck.eff);
+    if !user.is_empty() {
+        return Err(vec![
+            unhandled_effect("this expression", &user, &rpath)
+                .hint("wrap the expression in (handle …), with a clause for each operation"),
+        ]);
+    }
     if let Some(t) = tail {
         let _ = ck.tvs.unify(env, &t, &Ty::pure_row());
     }
@@ -661,13 +671,40 @@ fn close_group(
     ck.level = saved_level;
     for (_, d) in members {
         if let Some(row) = ck.eval_rows.remove(&d.name) {
-            let (labels, _, tail) = ck.tvs.row_parts(&row);
+            let (labels, user, tail) = ck.tvs.row_parts(&row);
             if let Some(t) = tail {
                 let _ = ck.tvs.unify(env, &t, &Ty::pure_row());
             }
-            if !failed.contains(&d.name) {
-                ck.effects_done.insert(d.name.clone(), labels);
+            if failed.contains(&d.name) {
+                continue;
             }
+            // A CAF runs on first use, under whatever handler is installed then (H8).
+            if !user.is_empty() {
+                errs.push(
+                    unhandled_effect(
+                        &format!("`{}`", d.name),
+                        &user,
+                        &AstPath::root(d.name.clone()).body(),
+                    )
+                    .hint("make it a function, or handle the effect inside it with (handle …)"),
+                );
+            }
+            ck.effects_done.insert(d.name.clone(), labels);
+        }
+    }
+    // One label per name in every row of each member's type, before it is closed or
+    // generalized (H2): `zonk` keeps only the first of two same-named labels.
+    for p in pending
+        .iter()
+        .filter(|p| members.iter().any(|(_, d)| d.name == p.name))
+    {
+        if let Err(e) = ck.tvs.merge_nested(env, &p.ty) {
+            errs.push(duplicate_labels(
+                &ck.tvs,
+                &p.ty,
+                e,
+                &AstPath::root(p.name.clone()),
+            ));
         }
     }
     let (values, non_values): (Vec<_>, Vec<_>) =

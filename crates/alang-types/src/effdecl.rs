@@ -34,6 +34,9 @@ fn check_effect(env: &mut Env, d: &EffectDecl, errs: &mut Vec<Diagnostic>) {
         return;
     }
     check_head(d, errs);
+    // Declared first, so that its own name in an operation's type is known to be an effect
+    // (the hint of `resolve.unknown_type` says so).
+    register(env, d, vec![]);
     let ops = check_ops(env, d, errs);
     register(env, d, ops);
 }
@@ -264,9 +267,9 @@ impl Decl<'_> {
         }
     }
 
-    /// The type and effect names the declaration mentions.
-    fn mentions(&self) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
+    /// The names the declaration mentions: in type position (`Con`), and as row labels.
+    fn mentions(&self) -> Mentions {
+        let mut out = Mentions::default();
         match self {
             Decl::Data(d) => {
                 for c in &d.ctors {
@@ -287,15 +290,34 @@ impl Decl<'_> {
         }
         out
     }
+
+    /// Whether `m` refers to this declaration with the right kind: a data type in type
+    /// position, an effect as a row label. A name of the wrong kind makes no edge, so it is
+    /// reported where it is used (`resolve.unknown_type`, `type.unknown_effect`), not as a cycle.
+    fn mentioned_by(&self, m: &Mentions) -> bool {
+        match self {
+            Decl::Data(d) => m.types.contains(&d.name),
+            Decl::Effect(e) => m.labels.contains(&e.name),
+        }
+    }
+}
+
+/// Names a declaration mentions, by position.
+#[derive(Default)]
+struct Mentions {
+    /// Type constructor names (`Con`).
+    types: BTreeSet<String>,
+    /// User row label names.
+    labels: BTreeSet<String>,
 }
 
 /// The type and effect names in `t`; with `eff_rows` false, the labels of `(! ROW T)` are left
 /// out.
-fn type_names(t: &SType, eff_rows: bool, out: &mut BTreeSet<String>) {
+fn type_names(t: &SType, eff_rows: bool, out: &mut Mentions) {
     match t {
         SType::Var(_) => {}
         SType::Con(n, args) => {
-            out.insert(n.clone());
+            out.types.insert(n.clone());
             args.iter().for_each(|a| type_names(a, eff_rows, out));
         }
         SType::Fun(args, r) => {
@@ -313,10 +335,10 @@ fn type_names(t: &SType, eff_rows: bool, out: &mut BTreeSet<String>) {
     }
 }
 
-fn row_names(r: &alang_syntax::EffRow, eff_rows: bool, out: &mut BTreeSet<String>) {
+fn row_names(r: &alang_syntax::EffRow, eff_rows: bool, out: &mut Mentions) {
     for l in &r.labels {
         if let EffLabel::User(n, args) = l {
-            out.insert(n.clone());
+            out.labels.insert(n.clone());
             args.iter().for_each(|a| type_names(a, eff_rows, out));
         }
     }
@@ -367,7 +389,7 @@ pub(crate) fn check_type_decls(env: &mut Env, forms: &[TopLevel]) -> Vec<Diagnos
         .map(|d| {
             let m = d.mentions();
             (0..decls.len())
-                .filter(|&j| m.contains(decls[j].name()))
+                .filter(|&j| decls[j].mentioned_by(&m))
                 .collect()
         })
         .collect();

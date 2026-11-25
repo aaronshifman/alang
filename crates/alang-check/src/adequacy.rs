@@ -201,6 +201,10 @@ fn baseline(
     .hint(hint))
 }
 
+/// How mutants are scored (which run, which are dropped). Part of the cache key, so bump it
+/// when that changes. 2: mutants of an assumed-total subject carry the assumption.
+const SCORING_VERSION: u32 = 2;
+
 fn spec_key(props: &[PropInfo]) -> Hash {
     let mut ms: Vec<MemberRef> = props.iter().map(|p| p.member).collect();
     ms.sort();
@@ -223,7 +227,7 @@ fn fingerprint(cfg: &AdequacyConfig) -> Option<String> {
         Seed::Random => return None,
     };
     Some(format!(
-        "ops={OPERATORS_VERSION};max={};seed={seed}",
+        "ops={OPERATORS_VERSION};scoring={SCORING_VERSION};max={};seed={seed}",
         cfg.max_mutants
     ))
 }
@@ -288,6 +292,13 @@ pub fn adequacy(
     };
     let env = cb.env()?;
     let is_spec = props[0].kind == Kind::Spec;
+    // A mutant of a definition assumed total carries the claim (re-affirmed in scratch below):
+    // without it, every mutant of a non-structural recursion gains `div`, no longer fits a pure
+    // spec, and is dropped unscored. A mutant that really diverges is killed by the budget.
+    let assumed = cb
+        .assumptions()?
+        .iter()
+        .any(|a| a.name == subject_name && !a.stale);
     let all = mutants(&env, &def);
     let chosen = picked(all.len(), cfg.max_mutants);
     let mut seen: BTreeSet<MemberRef> = BTreeSet::new();
@@ -310,21 +321,33 @@ pub fn adequacy(
         let src = TopLevel::Def(m.def.clone()).to_sexpr().to_string();
         // One scratch per mutant, so each hold of the write lock is short.
         let tried = cb.scratch(|cb| -> Result<Tried, Diagnostic> {
-            let u = match cb.update(&subject_name, &src) {
-                Ok(u) => u,
-                // An infrastructure failure (say, a locked database) is not a mutant that does
-                // not fit: dropping it would inflate the score.
-                Err(ds) => {
-                    return match ds.into_iter().find(|d| d.code.starts_with("internal")) {
-                        Some(d) => Err(d),
-                        None => Ok(Tried::Dropped),
-                    };
-                }
+            // An infrastructure failure (say, a locked database) is not a mutant that does not
+            // fit: dropping it would inflate the score.
+            let fits = |r: Result<_, Vec<Diagnostic>>| match r {
+                Ok(u) => Ok(Some(u)),
+                Err(ds) => match ds.into_iter().find(|d| d.code.starts_with("internal")) {
+                    Some(d) => Err(d),
+                    None => Ok(None),
+                },
             };
+            let Some(u) = fits(cb.update(&subject_name, &src))? else {
+                return Ok(Tried::Dropped);
+            };
+            let mut todo = u.todo;
+            if assumed {
+                let Some(r) = fits(cb.update(&subject_name, &format!("(assume-total {subject_name})")))?
+                else {
+                    return Ok(Tried::Dropped);
+                };
+                // Re-affirming re-checks the dependents, so what still needs work is what the
+                // store holds now.
+                todo.extend(r.todo);
+                todo.retain(|t| cb.in_stored_todo(t.kind, &t.name).unwrap_or(true));
+            }
             // The mutant does not fit when the subject or a property being checked needs work.
             // Other dependents needing work do not matter: a more general mutant can break a
             // caller and still be exactly what the spec should rule out.
-            if u.todo.iter().any(|t| {
+            if todo.iter().any(|t| {
                 (t.kind == Kind::Term && t.name == subject_name)
                     || props.iter().any(|p| p.kind == t.kind && p.name == t.name)
             }) {

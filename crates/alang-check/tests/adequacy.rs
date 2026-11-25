@@ -402,3 +402,24 @@ fn locks_adequacy_and_drift_work_in_a_namespace() {
     assert!(approved.contains("shapes.sorted?"), "{approved}");
     assert!(!approved.contains("geo."), "{approved}");
 }
+
+/// A mutant of an `(assume-total …)`ed definition carries the claim: re-affirming it is what
+/// lets the mutant keep the spec's pure type, so its mutants run instead of all being dropped
+/// as not fitting (and one that really diverges is killed by the step budget).
+#[test]
+fn mutants_of_an_assumed_definition_carry_the_assumption() {
+    let mut c = cb("(spec range : (-> Int Int (! [] (List Int)))
+  (prop len (fn (xs) (eq (length (range 0 (length xs))) (length xs))))
+  (prop empty (fn (n) (eq (range n n) (Nil))))
+  (prop head (fn (xs) (eq (range 5 (+ 6 (length xs))) (Cons 5 (range 6 (+ 6 (length xs))))))))
+(def range (fn (lo hi) (if (>= lo hi) (Nil) (Cons lo (range (+ lo 1) hi)))))
+(assume-total range)");
+    let before = c.assumptions().unwrap();
+    let a = adequacy(&mut c, "range", None, &AdequacyConfig::default()).unwrap();
+    accounted(&c, &a);
+    // Every mutant that still type-checks runs: only the equivalent ones are dropped.
+    assert!(a.run >= 10, "{a:#?}");
+    assert_eq!(a.killed, a.run, "{a:#?}");
+    // The image is untouched: the claim is still about the original.
+    assert_eq!(c.assumptions().unwrap(), before);
+}

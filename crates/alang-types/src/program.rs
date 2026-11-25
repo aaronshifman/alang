@@ -2,10 +2,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use alang_syntax::{AstPath, DataDecl, DefDecl, Diagnostic, Expr, Pattern, TopLevel};
+use alang_syntax::{AstPath, DefDecl, Diagnostic, Expr, Pattern, TopLevel};
 
 use crate::annot::{Holes, VarKind, annotation};
-use crate::data::check_data_batch;
 use crate::errors::{not_first_order, not_sendable};
 use crate::print::{Namer, type_text};
 
@@ -201,20 +200,8 @@ fn check_batch(
     for n in env.assumed.clone() {
         env.assume_total(&n);
     }
-    let datas: Vec<DataDecl> = forms
-        .iter()
-        .filter_map(|f| match f {
-            TopLevel::Data(d) => Some(d.clone()),
-            TopLevel::Def(_) | TopLevel::Effect(_) => None,
-        })
-        .collect();
-    let mut errs = check_data_batch(&mut env, &datas);
-    // V7: replaced in Task 3
-    for f in forms {
-        if let TopLevel::Effect(e) = f {
-            errs.push(crate::annot::not_yet(3, &AstPath::root(e.name.clone())));
-        }
-    }
+    // Data types and effects, in dependency order (H4).
+    let mut errs = crate::effdecl::check_type_decls(&mut env, forms);
 
     // Definition names.
     let mut seen = HashSet::new();
@@ -237,7 +224,10 @@ fn check_batch(
                 .at_path(&path)
                 .hint("built-ins cannot be redefined; choose another name"),
             );
-        } else if env.globals.contains_key(&d.name) || !seen.insert(d.name.clone()) {
+        } else if env.globals.contains_key(&d.name)
+            || env.ops.contains_key(&d.name)
+            || !seen.insert(d.name.clone())
+        {
             errs.push(
                 Diagnostic::new(
                     "resolve.duplicate_def",

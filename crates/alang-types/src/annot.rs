@@ -7,7 +7,7 @@ use alang_syntax::{AstPath, Diagnostic, EffLabel, EffRow, Type as SType};
 use crate::effects::Labels;
 use crate::env::{Env, TypeInfo};
 use crate::suggest::suggest;
-use crate::ty::{Scheme, SchemeVar, Ty, map_labels};
+use crate::ty::{Scheme, SchemeVar, Ty, ULabel, map_labels, normalize_labels};
 
 /// Where a variable name is used in a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +141,7 @@ pub fn convert_type(
             let rpath = path.result();
             let (last_row, res) = match &**res {
                 SType::Eff(r, inner) => (
-                    convert_row(r, lookup_var, &rpath.child("row"))?,
+                    convert_row(env, r, lookup_var, hole, &rpath.child("row"))?,
                     convert_type(env, inner, lookup_var, hole, &rpath.result())?,
                 ),
                 other => (
@@ -187,29 +187,78 @@ pub(crate) fn not_yet(task: u32, path: &AstPath) -> Diagnostic {
 }
 
 fn convert_row(
+    env: &Env,
     r: &EffRow,
     lookup_var: &dyn Fn(&str, VarKind) -> Option<Ty>,
+    hole: &mut dyn FnMut() -> Ty,
     path: &AstPath,
 ) -> Result<Ty, Diagnostic> {
     let mut labels = Labels::EMPTY;
-    for l in &r.labels {
-        // V7: replaced in Task 3
-        let EffLabel::Builtin(l) = l else {
-            return Err(not_yet(3, path));
-        };
-        let Some(one) = Labels::from_name(l) else {
-            return Err(
-                Diagnostic::new("type.unknown_effect", format!("unknown effect `{l}`"))
+    let mut user: Vec<ULabel> = Vec::new();
+    for (i, l) in r.labels.iter().enumerate() {
+        match l {
+            EffLabel::Builtin(l) => {
+                let Some(one) = Labels::from_name(l) else {
+                    return Err(Diagnostic::new(
+                        "type.unknown_effect",
+                        format!("unknown effect `{l}`"),
+                    )
                     .at_path(path)
-                    .hint("the effects are io, st, exn, div and async"),
-            );
-        };
-        labels = labels.union(one);
+                    .hint("the effects are io, st, exn, div and async"));
+                };
+                labels = labels.union(one);
+            }
+            EffLabel::User(n, args) => {
+                let Some(info) = env.effect(n) else {
+                    let d = Diagnostic::new("type.unknown_effect", format!("unknown effect `{n}`"))
+                        .at_path(path);
+                    return Err(
+                        match suggest(n, env.effect_decls.keys().map(String::as_str)) {
+                            Some(s) => d.hint(format!("did you mean `{s}`?")),
+                            None => d.hint(
+                                "the built-in effects are io, st, exn, div and async; declare \
+                                 others with (effect NAME (OP : (-> ARG ... RESULT)) ...)",
+                            ),
+                        },
+                    );
+                };
+                if info.params.len() != args.len() {
+                    let shape = if info.params.is_empty() {
+                        n.clone()
+                    } else {
+                        format!("({n} {})", info.params.join(" "))
+                    };
+                    return Err(Diagnostic::new(
+                        "type.kind_mismatch",
+                        format!(
+                            "effect `{n}` takes {} type argument(s), got {}",
+                            info.params.len(),
+                            args.len()
+                        ),
+                    )
+                    .at_path(path)
+                    .expected(info.params.len().to_string())
+                    .actual(args.len().to_string())
+                    .hint(format!("write the label as {shape}")));
+                }
+                let lpath = path.indexed("label", i);
+                let args = args
+                    .iter()
+                    .enumerate()
+                    .map(|(j, a)| convert_type(env, a, lookup_var, hole, &lpath.arg(j)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                user.push(ULabel {
+                    name: n.clone(),
+                    args,
+                });
+            }
+        }
     }
+    // Labels in one written row are unique by name (the parser checks).
     match &r.tail {
-        None => Ok(Ty::closed_row(labels)),
+        None => Ok(Ty::Row(labels, normalize_labels(user), None)),
         Some(v) => match lookup_var(v, VarKind::Row) {
-            Some(t) => Ok(Ty::open_row(labels, t)),
+            Some(t) => Ok(Ty::open_row_with(labels, user, t)),
             None => Err(Diagnostic::new(
                 "type.unbound_type_var",
                 format!("row variable `{v}` is not in scope"),

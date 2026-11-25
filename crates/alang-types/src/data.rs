@@ -24,7 +24,7 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
     let mut accepted: Vec<&DataDecl> = Vec::new();
     for d in decls {
         let path = AstPath::root(d.name.clone());
-        if env.types.contains_key(&d.name) {
+        if env.types.contains_key(&d.name) || env.effect_decls.contains_key(&d.name) {
             errs.push(
                 Diagnostic::new(
                     "resolve.duplicate_type",

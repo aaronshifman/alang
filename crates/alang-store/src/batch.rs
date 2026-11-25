@@ -188,7 +188,8 @@ fn global_names(c: &Core, out: &mut BTreeSet<String>) {
         Core::Global { name, .. } => {
             out.insert(name.clone());
         }
-        Core::Lit(_) | Core::Local { .. } | Core::Builtin { .. } => {}
+        // V7: replaced in Task 7 (an operation refers to its effect, not to a global).
+        Core::Lit(_) | Core::Local { .. } | Core::Builtin { .. } | Core::Op { .. } => {}
         Core::Ctor { args, .. } => args.iter().for_each(|a| global_names(a, out)),
         Core::App(a, b) => {
             global_names(a, out);

@@ -69,6 +69,27 @@ pub struct DataInfo {
     pub negative: bool,
 }
 
+/// One operation of a user effect (H5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpInfo {
+    pub name: String,
+    /// Argument types (n of them; empty for `(-> R)`), in terms of the effect's parameters
+    /// `Gen(i)`.
+    pub params: Vec<Ty>,
+    pub result: Ty,
+    /// `forall p… ρ ρ1…ρ(n-1). A1 -[ρ1]-> … An -[E p… | ρ]-> R`; with no arguments,
+    /// `Unit -[E p… | ρ]-> R`.
+    pub scheme: Scheme,
+}
+
+/// A user effect declaration (`(effect (E p…) (op : (-> A… R))…)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectInfo {
+    pub name: String,
+    pub params: Vec<String>,
+    pub ops: Vec<OpInfo>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeInfo {
     Builtin { arity: usize },
@@ -116,6 +137,10 @@ pub struct Env {
     /// Definitions assumed total (`assume-total`, plan A11) in the batch being checked: users
     /// see their result spines, and what evaluating them does, without `div`.
     pub assumed: BTreeSet<String>,
+    /// User effects by full name.
+    pub effect_decls: BTreeMap<String, EffectInfo>,
+    /// Operation full name → (effect name, operation index).
+    pub ops: BTreeMap<String, (String, usize)>,
 }
 
 impl Env {
@@ -132,6 +157,8 @@ impl Env {
             globals: BTreeMap::new(),
             effects: BTreeMap::new(),
             assumed: BTreeSet::new(),
+            effect_decls: BTreeMap::new(),
+            ops: BTreeMap::new(),
         };
         crate::prelude::add_prelude(&mut env);
         env.builtins = crate::builtins::builtin_schemes(&env);
@@ -159,6 +186,16 @@ impl Env {
             TypeInfo::Data(d) => Some(d),
             TypeInfo::Builtin { .. } => None,
         }
+    }
+
+    pub fn effect(&self, name: &str) -> Option<&EffectInfo> {
+        self.effect_decls.get(name)
+    }
+
+    /// The operation named `name`: its effect and its index there.
+    pub fn op(&self, name: &str) -> Option<(&EffectInfo, usize)> {
+        let (effect, index) = self.ops.get(name)?;
+        Some((self.effect(effect)?, *index))
     }
 
     pub fn ctor(&self, name: &str) -> Option<&CtorInfo> {

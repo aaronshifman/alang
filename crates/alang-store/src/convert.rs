@@ -162,6 +162,13 @@ impl Ctx<'_> {
                 name: name.clone(),
                 inst: self.tys(inst)?,
             },
+            // V7: replaced in Task 7 (`HCore::Op`); effects can't be stored until then.
+            Core::Op { effect, .. } => {
+                return Err(HashError::Unresolved {
+                    kind: "effect",
+                    name: effect.clone(),
+                });
+            }
             Core::Ctor {
                 type_name,
                 index,

@@ -37,6 +37,13 @@ pub enum Core {
         inst: Vec<Ty>,
         args: Vec<Core>,
     },
+    /// An operation of a user effect, as a value (H5). `inst` instantiates the effect's
+    /// parameters.
+    Op {
+        effect: String,
+        index: usize,
+        inst: Vec<Ty>,
+    },
     App(Box<Core>, Box<Core>),
     Lam {
         param: LocalId,

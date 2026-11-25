@@ -402,6 +402,19 @@ impl<'e> Checker<'e> {
                 ty,
             ));
         }
+        if let Some((effect, index)) = env.op(name) {
+            // An operation is a value: referring to it performs nothing (H5).
+            let scheme = &effect.ops[index].scheme;
+            let (ty, inst) = self.tvs.instantiate_from(scheme, self.level, name);
+            return Ok((
+                Core::Op {
+                    effect: effect.name.clone(),
+                    index,
+                    inst,
+                },
+                ty,
+            ));
+        }
         if let Some(scheme) = env.builtins.get(name) {
             let (ty, inst) = self.tvs.instantiate_from(scheme, self.level, name);
             if let Some((_, var)) = HEAP_READS.iter().find(|(n, _)| *n == name) {

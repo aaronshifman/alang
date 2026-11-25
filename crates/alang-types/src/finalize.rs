@@ -92,6 +92,15 @@ impl<'a> Finalizer<'a> {
                 name,
                 inst: self.tys(inst),
             },
+            Core::Op {
+                effect,
+                index,
+                inst,
+            } => Core::Op {
+                effect,
+                index,
+                inst: self.tys(inst),
+            },
             Core::Ctor {
                 name,
                 type_name,

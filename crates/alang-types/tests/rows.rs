@@ -389,9 +389,9 @@ fn a_tail_bound_by_label_arguments_is_read_again() {
         Some(sigma),
     );
     // Unifying E's arguments binds ρ, the tail of `a`; the binding must not be lost.
-    if tvs.unify(&env, &a, &b).is_ok() {
-        assert_eq!(tvs.zonk(&a), tvs.zonk(&b));
-    }
+    tvs.unify(&env, &a, &b)
+        .expect("the rows unify: E's arguments bind ρ, G's arguments bind τ");
+    assert_eq!(tvs.zonk(&a), tvs.zonk(&b));
 }
 
 #[test]

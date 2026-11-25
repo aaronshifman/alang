@@ -8,6 +8,7 @@ mod annot;
 mod builtins;
 mod core;
 mod data;
+mod effdecl;
 mod effects;
 mod env;
 mod errors;
@@ -30,8 +31,9 @@ pub use annot::{
 pub use builtins::{BUILTINS, SENDABLE, STRUCTURAL, builtin_schemes};
 pub use core::{CPat, Core, CoreArm, LocalId};
 pub use data::{check_data_batch, mark_negative};
+pub use effdecl::check_effect_batch;
 pub use effects::{Labels, RowLabels, holds_mutable, property_effects, strip_div};
-pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, OPAQUE_TYPES, TypeInfo};
+pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, EffectInfo, Env, OPAQUE_TYPES, OpInfo, TypeInfo};
 pub use prelude::PRELUDE;
 pub use print::{Namer, type_text};
 pub use program::{

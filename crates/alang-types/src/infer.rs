@@ -113,6 +113,15 @@ pub(crate) struct Checker<'e> {
     pub closed_rows: HashSet<String>,
     /// Heap reads not decided yet.
     pub heap_reads: Vec<HeapRead>,
+    /// A lambda a caller wants to know about (`check_program_watching`).
+    pub watch: Option<Watch>,
+}
+
+/// The lambda at path `at` (as text), and once it is checked: the definition it is in, its
+/// type and its body's row.
+pub(crate) struct Watch {
+    pub at: String,
+    pub found: Option<(String, Ty, Ty)>,
 }
 
 pub(crate) fn lit_ty(l: &Lit) -> Ty {
@@ -164,6 +173,7 @@ impl<'e> Checker<'e> {
             lambda_arity: HashMap::new(),
             closed_rows: HashSet::new(),
             heap_reads: Vec::new(),
+            watch: None,
         }
     }
 
@@ -683,6 +693,11 @@ impl<'e> Checker<'e> {
             .collect();
         // The body runs when the innermost arrow is applied: its effects are that arrow's row.
         let body_eff = rows.last().expect("one row per param").clone();
+        if let Some(w) = &mut self.watch
+            && w.at == path.to_string()
+        {
+            w.found = Some((self.current_def.clone(), fty.clone(), body_eff.clone()));
+        }
         let saved = std::mem::replace(&mut self.eff, body_eff);
         let r = self.synth(body, Some(&ret), &path.fn_body());
         self.eff = saved;

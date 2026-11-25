@@ -34,7 +34,10 @@ pub use effects::{Labels, holds_mutable, property_effects, strip_div};
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, OPAQUE_TYPES, TypeInfo};
 pub use prelude::PRELUDE;
 pub use print::{Namer, type_text};
-pub use program::{Checked, CheckedDef, check_expr, check_expr_at, check_program};
+pub use program::{
+    Checked, CheckedDef, Watched, check_expr, check_expr_at, check_expr_watching, check_program,
+    check_program_watching,
+};
 pub use property::{Sizes, ctor_fields, generatable, ints, property_params};
 pub use refines::{Position, Refined, elaborate_refines};
 pub use suggest::suggest;

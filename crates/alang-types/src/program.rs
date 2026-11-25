@@ -13,7 +13,7 @@ use crate::core::Core;
 use crate::effects::Labels;
 use crate::env::Env;
 use crate::finalize::Finalizer;
-use crate::infer::{Checker, Owner, TvRef, is_value};
+use crate::infer::{Checker, Owner, TvRef, Watch, is_value};
 use crate::ty::{Scheme, SchemeVar, Ty, subst_scheme};
 
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
@@ -25,7 +25,72 @@ pub fn check_expr(env: &Env, e: &Expr) -> Result<CheckedDef, Vec<Diagnostic>> {
 /// `check_expr`, with diagnostic paths rooted at `root` (a spec's property is rooted at
 /// `target/prop/body`).
 pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<Diagnostic>> {
+    check_expr_watch(env, e, root, None).map(|(c, _)| c)
+}
+
+/// What checking found out about a watched lambda (`check_expr_watching`,
+/// `check_program_watching`). The debugger checks an expression as a thunk inside the frame's
+/// code and watches the thunk: its row is what the expression may do.
+#[derive(Debug, Clone)]
+pub struct Watched {
+    /// The labels of the row of its innermost arrow: what its body may do when it is applied.
+    /// An open tail (a row variable or skolem) is dropped.
+    pub labels: Labels,
+    /// Its type, as the enclosing definition's scheme is typed: `Gen(i)` for the
+    /// definition-wide type parameters (`CheckedDef.tyvars`), `RowGen(j)` for the definition's
+    /// quantified row variables; other free row variables are closed, and other free type
+    /// variables are `Unit`.
+    pub ty: Ty,
+}
+
+/// `check_expr_at`, also returning what was found about the lambda at `at`. None when no
+/// lambda is at `at`.
+pub fn check_expr_watching(
+    env: &Env,
+    e: &Expr,
+    root: &str,
+    at: &AstPath,
+) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
+    check_expr_watch(env, e, root, Some(at))
+}
+
+/// Starts watching the lambda at `at`, if any.
+fn watch(ck: &mut Checker, at: Option<&AstPath>) {
+    ck.watch = at.map(|p| Watch {
+        at: p.to_string(),
+        found: None,
+    });
+}
+
+/// `fin.finish` for definition `def`, with what was found about the watched lambda when it is
+/// in `def`.
+fn finish_watched(
+    ck: &Checker,
+    fin: Finalizer,
+    core: Core,
+    def: &str,
+) -> (Core, Vec<SchemeVar>, Option<Watched>) {
+    let found = ck
+        .watch
+        .as_ref()
+        .and_then(|w| w.found.as_ref())
+        .filter(|(d, _, _)| d == def);
+    let (body, tyvars, ty) = fin.finish(core, found.map(|(_, t, _)| t));
+    let watched = found.zip(ty).map(|((_, _, row), ty)| Watched {
+        labels: ck.tvs.row_parts(row).0,
+        ty,
+    });
+    (body, tyvars, watched)
+}
+
+fn check_expr_watch(
+    env: &Env,
+    e: &Expr,
+    root: &str,
+    at: Option<&AstPath>,
+) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
     let mut ck = Checker::new(env);
+    watch(&mut ck, at);
     ck.current_def = root.to_string();
     ck.level = 1;
     ck.eff = ck.tvs.fresh_row(1);
@@ -53,8 +118,8 @@ pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<
     let top_rows: Vec<Ty> = qr.into_iter().map(Ty::Var).collect();
     let fin = Finalizer::new(&ck.tvs, &ck.local_schemes, &top, &top_rows);
     let ty = fin.scheme_ty(&ty);
-    let (body, tyvars) = fin.finish(core);
-    Ok(CheckedDef {
+    let (body, tyvars, watched) = finish_watched(&ck, fin, core, root);
+    let def = CheckedDef {
         name: root.to_string(),
         scheme: Scheme {
             vars: scheme.vars,
@@ -64,7 +129,8 @@ pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<
         tyvars,
         effects,
         body,
-    })
+    };
+    Ok((def, watched))
 }
 
 /// A checked top-level definition.
@@ -105,6 +171,24 @@ struct Pending {
 /// Checks a batch of top-level forms against `env`. All or nothing: on any error, every
 /// diagnostic is returned and nothing is added.
 pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagnostic>> {
+    check_batch(env, forms, None).map(|(c, _)| c)
+}
+
+/// `check_program`, also returning what was found about the lambda at `at`, as
+/// `check_expr_watching` does.
+pub fn check_program_watching(
+    env: &Env,
+    forms: &[TopLevel],
+    at: &AstPath,
+) -> Result<(Checked, Option<Watched>), Vec<Diagnostic>> {
+    check_batch(env, forms, Some(at))
+}
+
+fn check_batch(
+    env: &Env,
+    forms: &[TopLevel],
+    at: Option<&AstPath>,
+) -> Result<(Checked, Option<Watched>), Vec<Diagnostic>> {
     let mut env = env.clone();
     // Assumptions about definitions outside the batch apply from the start.
     for n in env.assumed.clone() {
@@ -155,6 +239,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
 
     let env = env;
     let mut ck = Checker::new(&env);
+    watch(&mut ck, at);
     let mut failed: HashSet<String> = HashSet::new();
     let mut pending: Vec<Pending> = Vec::new();
 
@@ -392,6 +477,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
     pending.sort_by_key(|p| p.order);
     let mut out_env = env.clone();
     let mut checked = Vec::new();
+    let mut watched = None;
     for p in pending {
         let vars = ck.batch[&p.name].vars.clone();
         let top: Vec<(Ty, SchemeVar)> = p.top.iter().cloned().zip(vars.iter().cloned()).collect();
@@ -401,7 +487,8 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
             rows: p.top_rows.len() as u32,
             ty: fin.scheme_ty(&p.ty),
         };
-        let (body, tyvars) = fin.finish(p.core);
+        let (body, tyvars, w) = finish_watched(&ck, fin, p.core, &p.name);
+        watched = watched.or(w);
         out_env.globals.insert(p.name.clone(), scheme.clone());
         if !p.effects.is_empty() {
             out_env.effects.insert(p.name.clone(), p.effects);
@@ -418,10 +505,13 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
             body,
         });
     }
-    Ok(Checked {
-        env: out_env,
-        defs: checked,
-    })
+    Ok((
+        Checked {
+            env: out_env,
+            defs: checked,
+        },
+        watched,
+    ))
 }
 
 /// Checks one strongly connected component of unannotated definitions (A8, step 1): values are

@@ -8,6 +8,7 @@ use std::time::Duration;
 use alang_interp::debug::*;
 use alang_interp::*;
 use alang_store::{Codebase, ProbeAt};
+use alang_types::Labels;
 use common::*;
 
 /// Evaluates `expr` in frame `frame` (from the innermost) of the paused task, the way the
@@ -80,10 +81,18 @@ fn effects_are_refused() {
     let (cb, mut s, _, e) = session_cb("(def g (fn (n) (+ 0 (ref-get n))))", "(g (ref 1))");
     s.set_break(member(&cb, "g"), true).unwrap();
     s.step(Mode::Continue).unwrap(); // in g: n is a Ref made before the eval
-    for x in ["(println \"x\")", "(ref-set! n 2)", "(now-ms)"] {
+    // io and async are refused statically, from the expression's row (A16).
+    for (x, label) in [("(println \"x\")", "`io`"), ("(now-ms)", "`async`")] {
         let r = eval_at(&cb, &e, &mut s, 0, x);
-        assert!(matches!(r, Err(DebugError::Effect(_))), "{x}: {r:?}");
+        assert!(
+            matches!(&r, Err(DebugError::Diagnostics(ds))
+                if ds[0].code == "debug.eval_effect" && ds[0].message.contains(label)),
+            "{x}: {r:?}"
+        );
     }
+    // st is allowed statically; writing to a Ref made before the eval is refused as it runs.
+    let r = eval_at(&cb, &e, &mut s, 0, "(ref-set! n 2)");
+    assert!(matches!(r, Err(DebugError::Effect(_))), "{r:?}");
     // Local state is allowed.
     assert_eq!(
         eval_at(
@@ -476,6 +485,15 @@ fn a_closure_from_the_paused_heap_that_does_io_is_refused() {
     s.set_break(member(&cb, "ap"), true).unwrap();
     let r = s.step(Mode::Continue).unwrap();
     assert_eq!(r.stdout, "");
+    // `h`'s row is `ap`'s row variable: open, with no labels, so the expression passes the
+    // static check, and the print is refused only when it is reached.
+    let site = s.frame_site(None, 0).unwrap();
+    let (mh, mi) = site.member.unwrap();
+    let cx = cb.eval_context().unwrap();
+    let p = cb
+        .debug_probe(&cx, ProbeAt::Member(mh, mi), site.node, "(h 2)")
+        .unwrap();
+    assert!(p.effects.is_empty(), "{:?}", p.effects);
     let r = eval_at(&cb, &e, &mut s, 0, "(h 2)");
     assert!(matches!(r, Err(DebugError::Effect(_))), "{r:?}");
     let r = s.step(Mode::Continue).unwrap();
@@ -493,6 +511,14 @@ fn async_and_writes_to_old_arrays_are_refused() {
     for x in [
         "(scope (fn (sc) 1))",
         "(scope (fn (sc) (await (spawn sc (fn () 1)))))",
+    ] {
+        let r = eval_at(&cb, &e, &mut s, 0, x);
+        assert!(
+            matches!(&r, Err(DebugError::Diagnostics(ds)) if ds[0].code == "debug.eval_effect"),
+            "{x}: {r:?}"
+        );
+    }
+    for x in [
         // `a` is an `(Array a)` for a skolem `a`: write its own element back.
         "(array-set! a 0 (array-get a 0))",
         "(array-push! a (array-get a 1))",
@@ -512,4 +538,80 @@ fn async_and_writes_to_old_arrays_are_refused() {
         "2"
     );
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
+}
+
+#[test]
+fn a_static_refusal_names_every_refused_label_and_runs_nothing() {
+    let (cb, mut s, _, e) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let Err(DebugError::Diagnostics(ds)) = eval_at(
+        &cb,
+        &e,
+        &mut s,
+        0,
+        "(let ((u (println \"a\"))) (+ n (now-ms)))",
+    ) else {
+        panic!()
+    };
+    assert_eq!(ds[0].code, "debug.eval_effect", "{ds:?}");
+    assert_eq!(ds[0].path.as_deref(), Some("expr"), "{ds:?}");
+    assert!(ds[0].message.contains("`io` and `async`"), "{ds:?}");
+    assert!(
+        ds[0]
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("[io exn async]"),
+        "{ds:?}"
+    );
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!(r.stdout, "", "nothing was printed");
+}
+
+#[test]
+fn exn_div_and_local_st_are_allowed() {
+    // `down` recurses on an Int, so it has `div`.
+    let (cb, mut s, _, e) = session_cb(
+        "(def down (fn (k) (if (< k 1) 0 (down (- k 1)))))\n(def g (fn (n) (* n 2)))",
+        "(g 3)",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let site = s.frame_site(None, 0).unwrap();
+    let (mh, mi) = site.member.unwrap();
+    let cx = cb.eval_context().unwrap();
+    for (x, label, value) in [
+        ("(down n)", Labels::DIV, "0"),
+        ("(if (< n 0) (panic \"no\") n)", Labels::EXN, "3"),
+        ("(ref-get (ref n))", Labels::ST, "3"),
+    ] {
+        let p = cb
+            .debug_probe(&cx, ProbeAt::Member(mh, mi), site.node, x)
+            .unwrap();
+        assert!(p.effects.contains(label), "{x}: {}", p.effects);
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, x).unwrap(), value, "{x}");
+    }
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 6"]);
+}
+
+#[test]
+fn a_probe_s_type_shows_effect_rows() {
+    let (cb, mut s, _, _) = session_cb("(def ap (fn (h x) (h x)))", "(ap (fn (v) (+ v 1)) 2)");
+    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let site = s.frame_site(None, 0).unwrap();
+    let (mh, mi) = site.member.unwrap();
+    let cx = cb.eval_context().unwrap();
+    let ty = |x: &str| {
+        cb.debug_probe(&cx, ProbeAt::Member(mh, mi), site.node, x)
+            .unwrap()
+            .type_text
+    };
+    assert_eq!(ty("(fn (k) (ref (+ k 1)))"), "(-> Int (! [st] (Ref Int)))");
+    assert_eq!(ty("(fn (k) (/ 1 k))"), "(-> Int (! [exn] Int))");
+    // A parameter's type: its row is the definition's row variable, which occurs once here, so
+    // it is elided, as `typeof` prints types.
+    assert_eq!(ty("h"), "(-> a b)");
+    assert_eq!(ty("(h x)"), "b");
 }

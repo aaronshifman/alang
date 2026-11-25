@@ -43,7 +43,7 @@ impl Labels {
             .collect()
     }
 
-    pub fn union(self, other: Labels) -> Labels {
+    pub const fn union(self, other: Labels) -> Labels {
         Labels(self.0 | other.0)
     }
 

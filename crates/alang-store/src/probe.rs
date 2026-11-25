@@ -4,7 +4,10 @@
 use alang_syntax::{
     AstPath, DefDecl, Diagnostic, Expr, Form, Lit, TopLevel, parse_eval, parse_forms,
 };
-use alang_types::{CheckedDef, check_expr_at, check_program, type_text};
+use alang_types::{
+    CheckedDef, Labels, Scheme, Ty, Watched, check_expr_at, check_expr_watching, check_program,
+    check_program_watching, type_text,
+};
 
 use crate::codebase::Codebase;
 use crate::context::EvalContext;
@@ -28,9 +31,14 @@ pub struct Probe {
     /// The binders in scope, outermost first (the lambdas' order), with their source names and
     /// whether EXPR uses each.
     pub scope: Vec<(Binder, String, bool)>,
-    /// EXPR's type, as `typeof` prints types. EXPR is not generalized (it is a lambda's
-    /// argument in the probe), so a type variable nothing constrains prints as `Unit`.
+    /// EXPR's type, as `typeof` prints types (with effect rows). EXPR is not generalized (it
+    /// is a thunk's body in the probe), so a type variable nothing constrains prints as `Unit`.
     pub type_text: String,
+    /// The labels of EXPR's effect row: what evaluating it may do. A tail the row may have
+    /// (effects of a function in scope that the checker cannot name, such as a parameter's
+    /// row variable) is not included; those are caught when they happen (`Machine.pure`).
+    /// Never `io` or `async`: `debug_probe` refuses those.
+    pub effects: Labels,
 }
 
 /// The name the probe binds EXPR to. `%` is not valid in source, so it clashes with nothing.
@@ -42,12 +50,6 @@ const STALE: &str = "this frame's definition no longer type-checks against the c
 /// Added when only the probe fails, at a path outside EXPR: EXPR's type conflicts with a
 /// later use of a local (a monomorphic local narrowed by EXPR, say).
 const CONFLICT: &str = "the expression conflicts with how this frame's definition uses its locals";
-
-/// The group the evaluated expression's types are printed in: it is in no group, so any
-/// hash does (its types name no member of a group being hashed).
-fn entry_group() -> Hash {
-    Hash::of(b"")
-}
 
 /// What the frame's member is checked as.
 #[derive(Clone)]
@@ -194,20 +196,62 @@ fn explain(
         .collect()
 }
 
-/// In the probe `hdef` (checked from `root`), the inserted application at `steps`: its
-/// `%debug` parameter's type and EXPR's HIR.
-fn find_probe_value(
-    hdef: &HDef,
-    root: Expr,
-    steps: &[Seg],
-) -> Result<(HTy, HCore), Vec<Diagnostic>> {
+/// Effects `debug_eval` never runs, whatever the objects involved (debugger plan A16): the
+/// labels the sub-run's dynamic check (`Machine::check_pure`) refuses for every argument. `st`
+/// is not here: a write is refused only to an object that existed before the sub-run.
+const REFUSED: Labels = Labels::IO.union(Labels::ASYNC);
+
+/// Refuses an expression whose row has a label `debug_eval` never runs (A16).
+fn refuse_effects(effects: Labels) -> Result<(), Vec<Diagnostic>> {
+    let bad = Labels::NAMED
+        .iter()
+        .filter(|(_, l)| REFUSED.contains(*l) && effects.contains(*l))
+        .map(|(n, _)| format!("`{n}`"))
+        .collect::<Vec<_>>();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    Err(one(
+        Diagnostic::new(
+            "debug.eval_effect",
+            format!(
+                "the expression may perform {}; debug_eval only runs expressions without io or async",
+                bad.join(" and ")
+            ),
+        )
+        .at_path(&AstPath::root("expr"))
+        .hint(format!(
+            "its effects are {effects}; exn, div, and st on state the expression makes itself are allowed"
+        )),
+    ))
+}
+
+/// EXPR's type, as `typeof` prints types (rows included), from the type of the thunk it is
+/// checked in (`thunk`, typed as `checked`'s scheme is). The frame's type variables are in
+/// scope, so it is not quantified over them.
+fn expr_type_text(checked: &CheckedDef, thunk: Ty) -> String {
+    let Ty::Fun(_, _, ty) = thunk else {
+        return "?".into();
+    };
+    let s = Scheme {
+        // `Gen` indices are definition-wide (`CheckedDef.tyvars`), not only the scheme's.
+        vars: checked.tyvars.clone(),
+        rows: checked.scheme.rows,
+        ty: *ty,
+    };
+    type_text(&unquantified(s.to_surface()))
+}
+
+/// In the probe `hdef` (checked from `root`), the inserted application at `steps`: the
+/// thunk's HIR (its argument).
+fn find_probe_value(hdef: &HDef, root: Expr, steps: &[Seg]) -> Result<HCore, Vec<Diagnostic>> {
     let pm = SourceMap::build(DEBUG, AstPath::root(DEBUG), root, &hdef.body)
         .map_err(|why| one(internal(format!("the probe has no source map: {why}"))))?;
     let nodes = hdef.body.preorder();
     (0..pm.len() as NodeId)
         .find_map(|k| match nodes[k as usize] {
             HCore::App(f, a) if pm.steps(k) == steps => match &**f {
-                HCore::Lam { param_ty, .. } => Some((param_ty.clone(), (**a).clone())),
+                HCore::Lam { .. } => Some((**a).clone()),
                 _ => None,
             },
             _ => None,
@@ -217,10 +261,14 @@ fn find_probe_value(
 
 impl Codebase {
     /// Checks `expr` at node `node` of the frame's member (A13): the member's source is
-    /// re-checked with the node's expression `E` replaced by `((fn (%debug) E) EXPR)` (a
-    /// lambda rather than a `let`, so the checked code records EXPR's type). EXPR's names are
-    /// resolved as if the binders in scope were locals. Errors come back at `expr/…` paths
-    /// (see `explain`), unless the member itself no longer checks, which their hint says.
+    /// re-checked with the node's expression `E` replaced by `((fn (%debug) E) (fn () EXPR))`.
+    /// The lambda (rather than a `let`) makes the checked code record EXPR's type. The thunk
+    /// gives EXPR a row of its own: checked in place, EXPR's effects would be the member's,
+    /// which is checked at its exact scheme (so a pure definition would refuse any effect).
+    /// The thunk's row is EXPR's effects, refused here when they include io or async (A16).
+    /// EXPR's names are resolved as if the binders in scope were locals. Errors come back at
+    /// `expr/…` paths (see `explain`), unless the member itself no longer checks, which their
+    /// hint says.
     pub fn debug_probe(
         &self,
         cx: &EvalContext,
@@ -228,10 +276,10 @@ impl Codebase {
         node: NodeId,
         expr: &str,
     ) -> Result<Probe, Vec<Diagnostic>> {
-        let (map, original, group) = match at {
+        let (map, original) = match at {
             ProbeAt::Member(h, i) => {
                 let map = self.source_map(&h, i).map_err(one)?;
-                (map, self.checkable(cx, h, i)?, h)
+                (map, self.checkable(cx, h, i)?)
             }
             ProbeAt::Entry(src, def) => {
                 let map = SourceMap::for_expr(src, def).map_err(one)?;
@@ -242,7 +290,7 @@ impl Codebase {
                     root: "expr".into(),
                     reroots: Vec::new(),
                 };
-                (map, code, entry_group())
+                (map, code)
             }
         };
         if node as usize >= map.len() {
@@ -259,11 +307,12 @@ impl Codebase {
 
         // The probe: the member with EXPR inserted at the frame's node.
         let mut code = original.clone();
-        let expr_path = path_at(code.root_path(), &steps).arg(0).to_string();
+        let thunk_path = path_at(code.root_path(), &steps).arg(0);
+        let expr_path = thunk_path.fn_body().to_string();
         let inserted = replace_at(code.root_mut(), &steps, |orig| {
             Expr::App(
                 Box::new(Expr::Fn(vec![DEBUG.to_string()], Box::new(orig))),
-                vec![e],
+                vec![Expr::Fn(Vec::new(), Box::new(e))],
             )
         });
         if !inserted {
@@ -272,12 +321,20 @@ impl Codebase {
                 map.name()
             ))));
         }
-        let checked = check(cx, &code).map_err(|ds| {
-            let stale = check(cx, &original).is_err();
+        let (checked, thunk_info) = check(cx, &code, Some(&thunk_path)).map_err(|ds| {
+            let stale = check(cx, &original, None).is_err();
             explain(ds, &expr_path, &original.reroots(), stale)
         })?;
+        let thunk_info =
+            thunk_info.ok_or_else(|| one(internal("the probe's thunk was not checked")))?;
+        let effects = thunk_info.labels;
+        refuse_effects(effects)?;
+        let type_text = expr_type_text(&checked, thunk_info.ty);
         let hdef = cx.convert(&checked).map_err(one)?;
-        let (ty, value) = find_probe_value(&hdef, code.root_mut().clone(), &steps)?;
+        let thunk = find_probe_value(&hdef, code.root_mut().clone(), &steps)?;
+        // EXPR is the thunk's body. The thunk is applied (to `()`, as a zero-argument call
+        // is), so the scope's de Bruijn indices stay as they are inside it.
+        let value = HCore::App(Box::new(thunk), Box::new(HCore::Lit(Lit::Unit)));
 
         let m = scope.len() as u32;
         let scope: Vec<(Binder, String, bool)> = scope
@@ -297,32 +354,21 @@ impl Codebase {
                 body: Box::new(body),
             };
         }
-        let type_text = {
-            let shown = HDef {
-                scheme: HScheme {
-                    first_order: hdef.tyvars.clone(),
-                    sendable: vec![false; hdef.tyvars.len()],
-                    ty,
-                },
-                tyvars: Vec::new(),
-                body: HCore::Lit(Lit::Unit),
-            };
-            cx.scheme_of(&shown, group)
-                .map(|s| type_text(&unquantified(s.to_surface())))
-                .unwrap_or_else(|| "?".into())
-        };
         Ok(Probe {
             def: HDef {
                 scheme: HScheme {
                     first_order: Vec::new(),
                     sendable: Vec::new(),
+                    rows: 0,
                     ty: unit,
                 },
                 tyvars: hdef.tyvars,
+                effects: vec![],
                 body,
             },
             scope,
             type_text,
+            effects,
         })
     }
 
@@ -351,7 +397,7 @@ impl Codebase {
                     && let Some(def) = self.term_group(&hash).map_err(one)?.get(idx as usize)
                     && let Some(s) = cx.scheme_of(def, hash)
                 {
-                    d.ann = Some(s.to_surface());
+                    d.ann = Some(s.to_surface_exact());
                 }
                 Ok(Checkable::Def(d))
             }
@@ -381,19 +427,33 @@ impl Codebase {
     }
 }
 
-/// Checks the probe.
-fn check(cx: &EvalContext, code: &Checkable) -> Result<CheckedDef, Vec<Diagnostic>> {
+/// Checks the probe (or the unchanged member), with what was found about the lambda at `at`
+/// when it is given and there is one.
+fn check(
+    cx: &EvalContext,
+    code: &Checkable,
+    at: Option<&AstPath>,
+) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
+    let env = cx.env();
     match code {
         Checkable::Def(d) => {
-            let d = DefDecl {
+            let forms = [TopLevel::Def(DefDecl {
                 name: format!("{}{DEBUG}", d.name),
                 ..d.clone()
+            })];
+            let (mut c, watched) = match at {
+                Some(at) => check_program_watching(env, &forms, at)?,
+                None => (check_program(env, &forms)?, None),
             };
-            let mut c = check_program(cx.env(), &[TopLevel::Def(d)])?;
-            c.defs
+            let def = c
+                .defs
                 .pop()
-                .ok_or_else(|| one(internal("checking a definition gave none")))
+                .ok_or_else(|| one(internal("checking a definition gave none")))?;
+            Ok((def, watched))
         }
-        Checkable::Expr { expr, root, .. } => check_expr_at(cx.env(), expr, root),
+        Checkable::Expr { expr, root, .. } => match at {
+            Some(at) => check_expr_watching(env, expr, root, at),
+            None => Ok((check_expr_at(env, expr, root)?, None)),
+        },
     }
 }

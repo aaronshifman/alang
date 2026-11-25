@@ -103,6 +103,12 @@ pub fn replay(
                     p.target.as_deref().unwrap_or_default()
                 )));
             }
+            // Check never runs an effectful implementation, so there is no trial to replay.
+            Implementation::Effectful { reason, .. } => {
+                return Err(no_failure(format!(
+                    "`{property}` cannot have failed: it is not run ({reason})"
+                )));
+            }
         },
     };
     let record = cb

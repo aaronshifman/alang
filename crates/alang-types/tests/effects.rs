@@ -427,3 +427,45 @@ fn references_within_a_group_carry_a_non_value_s_effects() {
         pairs(&[("type.effect_mismatch", "k/body/fn-body")])
     );
 }
+
+#[test]
+fn a_caf_s_effects_reach_through_a_value_member_of_its_group() {
+    // Forcing `v` forces `x`, which forces `w`, which prints.
+    let src = "(def w (let ((u (println \"a\"))) (fn (z) (+ z v))))\n\
+               (def x w)\n\
+               (def v (let ((y x)) 1))\n\
+               (def k (fn () v))\n\
+               (def kx (fn () x))";
+    let ts = types(src);
+    let get = |n: &str| ts.iter().find(|(m, _)| m == n).unwrap().1.clone();
+    assert_eq!(get("k"), "(-> Unit (! [io exn] Int))");
+    // `w`'s function forces `v` when it is called.
+    assert_eq!(
+        get("kx"),
+        "(-> Unit (! [io exn] (-> Int (! [io exn] Int))))"
+    );
+    let checked = run(src).unwrap();
+    let eff = |n: &str| checked.defs.iter().find(|d| d.name == n).unwrap().effects;
+    assert_eq!(eff("x"), Labels::IO.union(Labels::EXN));
+    assert_eq!(eff("v"), Labels::IO.union(Labels::EXN));
+}
+
+#[test]
+fn a_row_on_a_gadt_constructor_s_own_arrows_is_misplaced() {
+    assert_eq!(
+        errors("(data (E t) (Lit : (-> Int (! [io] (E Int)))))"),
+        pairs(&[("type.misplaced_effect", "E/ctor[0]/sig/result")])
+    );
+    assert_eq!(
+        errors("(data (E t) (Two : (forall (a) (-> a (-> Int (! [] (E Int)))))))"),
+        pairs(&[("type.misplaced_effect", "E/ctor[0]/sig/body/result/result")])
+    );
+    // A field that is itself a function keeps its row (A5).
+    assert_eq!(
+        types(
+            "(data (E t) (Fld : (-> (-> Int (! [] Int)) (E Int))))\n\
+             (def call : (-> (E Int) Int) (fn (e) (match e ((Fld f) (f 1)))))"
+        ),
+        pairs(&[("call", "(-> (E Int) Int)")])
+    );
+}

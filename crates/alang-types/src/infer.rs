@@ -82,10 +82,9 @@ pub(crate) struct Checker<'e> {
     pub eff: Ty,
     /// The context rows of enclosing stages, innermost last: `quote` pushes, `splice` pops.
     outer_effs: Vec<Ty>,
-    /// Evaluation rows of the current group's definitions, still being inferred, each with
-    /// whether the definition is a non-value (A6).
-    pub eval_rows: HashMap<String, (Ty, bool)>,
-    /// References to non-value members of the current group, each with the row it requires to
+    /// Evaluation rows of the current group's definitions, still being inferred (A6).
+    pub eval_rows: HashMap<String, Ty>,
+    /// References to members of the current group, each with the row it requires to
     /// hold the member's evaluation labels, which `close_group` adds once they are known.
     pub group_refs: Vec<(Ty, String, AstPath)>,
     /// Evaluation labels of finished definitions of this batch (A6).
@@ -166,22 +165,19 @@ impl<'e> Checker<'e> {
 
     /// Evaluation effects of a reference to the global `name` (A6).
     fn global_effects(&mut self, name: &str, path: &AstPath) -> Result<(), Diagnostic> {
-        match self.eval_rows.get(name) {
-            // A non-value member of the current group, whose labels are not known yet. Sharing
-            // its row would make a cycle through the member (`(def g (... (fn () g)))`), so the
-            // context gets a level-0 row instead (never generalized within the group, so every
-            // copy shares it), and `close_group` adds the member's labels to it.
-            Some((_, true)) => {
-                let shared = self.tvs.fresh_row(0);
-                self.unify_effect(&shared, path)?;
-                self.group_refs
-                    .push((shared, name.to_string(), path.clone()));
-                return Ok(());
-            }
-            // A value member: unifying with its row would tie a function's latent row to its
-            // callers, and a value's evaluation does nothing.
-            Some((_, false)) => return Ok(()),
-            None => {}
+        // A member of the current group, whose labels are not known yet. Sharing its row would
+        // make a cycle through the member (`(def g (... (fn () g)))`), so the context gets a
+        // level-0 row instead (never generalized within the group, so every copy shares it),
+        // and `close_group` adds the member's labels to it. Value members count too: forcing
+        // one can force an effectful CAF of the group (`(def x w)`). Only labels are copied,
+        // and a lambda's evaluation row is not its latent row (its body runs under the
+        // arrow's own row), so this never ties a function's latent row to its callers.
+        if self.eval_rows.contains_key(name) {
+            let shared = self.tvs.fresh_row(0);
+            self.unify_effect(&shared, path)?;
+            self.group_refs
+                .push((shared, name.to_string(), path.clone()));
+            return Ok(());
         }
         let labels = self
             .effects_done
@@ -272,6 +268,8 @@ impl<'e> Checker<'e> {
         if let Some(scheme) = self.batch.get(name).cloned() {
             let (ty, inst) = self.tvs.instantiate_from(&scheme, self.level, name);
             let arity = self.lambda_arity.get(name).copied().unwrap_or(1);
+            // Sound because applying an n-parameter lambda to fewer than n arguments only builds
+            // a closure, so its outer arrows' rows are pure and each use may pick fresh ones.
             let ty = self.tvs.refresh_spine(&ty, arity - 1, self.level);
             self.record_use(Owner::Global(name.to_string()), &inst, path);
             self.global_effects(name, path)?;

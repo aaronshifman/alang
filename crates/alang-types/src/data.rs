@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use alang_syntax::Type as SType;
 use alang_syntax::{AstPath, CtorDecl, DataDecl, Diagnostic};
 
 use crate::annot::{Holes, VarKind, annotation, convert_type};
@@ -130,6 +131,10 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                 }
                 CtorDecl::Gadt { sig, .. } => {
                     let spath = cpath.sig();
+                    if let Some(e) = ctor_arrow_effect(sig, &spath) {
+                        errs.push(e);
+                        continue;
+                    }
                     let s = match annotation(env, sig, &spath, Holes::Closed(Labels::ALL)) {
                         Ok(a) if a.rows.iter().any(Option::is_some) => {
                             errs.push(
@@ -231,4 +236,30 @@ fn field_first_order(env: &Env, t: &Ty) -> bool {
         Ty::Con(n, xs) => env.con_first_order(n) && xs.iter().all(|x| field_first_order(env, x)),
         Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => true,
     }
+}
+
+/// A `!` on a GADT constructor signature's own arrows (building a value runs nothing, so
+/// they are pure). Fields that are function types keep their rows (A5).
+fn ctor_arrow_effect(sig: &SType, path: &AstPath) -> Option<Diagnostic> {
+    let (mut t, mut path) = (sig, path.clone());
+    while let SType::Forall(_, inner) = t {
+        t = inner;
+        path = path.body();
+    }
+    while let SType::Fun(_, res) = t {
+        path = path.result();
+        if let SType::Eff(..) = &**res {
+            return Some(
+                Diagnostic::new(
+                    "type.misplaced_effect",
+                    "a data constructor's arrows cannot have an effect row: building a value \
+                     runs nothing",
+                )
+                .at_path(&path)
+                .hint("drop the (! ...) around the constructor's result"),
+            );
+        }
+        t = res;
+    }
+    None
 }

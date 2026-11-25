@@ -219,7 +219,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         // Each member's evaluation row (A6).
         for (_, d) in &members {
             let r = ck.tvs.fresh_row(0);
-            ck.eval_rows.insert(d.name.clone(), (r, !is_value(&d.body)));
+            ck.eval_rows.insert(d.name.clone(), r);
         }
 
         // 1. Unannotated members, one sub-component at a time (edges among them only), against
@@ -241,7 +241,7 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         {
             ck.level = 1;
             ck.current_def = d.name.clone();
-            ck.eff = ck.eval_rows[&d.name].0.clone();
+            ck.eff = ck.eval_rows[&d.name].clone();
             let skolems: Vec<Ty> = s
                 .vars
                 .iter()
@@ -441,7 +441,7 @@ fn check_inferred(
     let mut scc_failed = false;
     for ((_, d), v) in members.iter().zip(&vars) {
         ck.current_def = d.name.clone();
-        ck.eff = ck.eval_rows[&d.name].0.clone();
+        ck.eff = ck.eval_rows[&d.name].clone();
         ck.top_splice = true;
         match ck.synth(&d.body, Some(v), &AstPath::root(d.name.clone()).body()) {
             Ok((c, _)) => cores.push(c),
@@ -516,9 +516,10 @@ fn close_group(
     errs: &mut Vec<Diagnostic>,
 ) {
     let env = ck.env;
-    // References to non-value members require their labels: add them until nothing changes
+    // References to members require their labels: add them until nothing changes
     // (adding labels to a context can grow another member's evaluation row).
     let refs = std::mem::take(&mut ck.group_refs);
+    let (saved_eff, saved_level) = (ck.eff.clone(), ck.level);
     let mut bad: HashSet<usize> = HashSet::new();
     loop {
         let mut changed = false;
@@ -526,7 +527,7 @@ fn close_group(
             if bad.contains(&i) {
                 continue;
             }
-            let want = ck.tvs.row_parts(&ck.eval_rows[name].0).0;
+            let want = ck.tvs.row_parts(&ck.eval_rows[name]).0;
             if ck.tvs.row_parts(shared).0.contains(want) {
                 continue;
             }
@@ -544,8 +545,10 @@ fn close_group(
             break;
         }
     }
+    ck.eff = saved_eff;
+    ck.level = saved_level;
     for (_, d) in members {
-        if let Some((row, _)) = ck.eval_rows.remove(&d.name) {
+        if let Some(row) = ck.eval_rows.remove(&d.name) {
             let (labels, tail) = ck.tvs.row_parts(&row);
             if let Some(t) = tail {
                 let _ = ck.tvs.unify(env, &t, &Ty::pure_row());
@@ -579,7 +582,8 @@ fn close_group(
                 Diagnostic::new(
                     "type.value_restriction",
                     format!(
-                        "`{}` has type {ts}, whose effects depend on another definition's row                          variable, but its body is not a value, so it cannot be generalized",
+                        "`{}` has type {ts}, whose effects depend on another definition's row \
+                         variable, but its body is not a value, so it cannot be generalized",
                         d.name
                     ),
                 )

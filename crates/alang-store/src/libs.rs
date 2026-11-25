@@ -7,7 +7,8 @@ use rusqlite::{Connection, params};
 use alang_syntax::{Diagnostic, Form};
 
 use crate::codebase::{
-    Codebase, Moved, Source, TodoItem, add_todo, merge_moves, move_cap, propagate, stored_form,
+    Codebase, Moved, Source, TodoItem, add_todo, merge_moves, move_cap, propagate,
+    recheck_dependents, stored_form,
 };
 use crate::db::{DbResult, Kind, MemberRef, hash_of, internal, names, todos};
 use crate::hash::Hash;
@@ -597,7 +598,7 @@ impl Codebase {
         // What user code would call each code name, while the names are still bound.
         let mut gone = BTreeMap::new();
         for ((kind, n), (m, _)) in &old {
-            if !kind.is_prop() {
+            if !kind.is_lockable() {
                 gone.insert(
                     (*kind, n.clone()),
                     mention(&self.conn, *kind, n, *m).map_err(one)?,
@@ -619,8 +620,8 @@ impl Codebase {
                         old_type: oty.clone(),
                         new_type: nty.clone(),
                     });
-                    // Properties have no dependents.
-                    if !kind.is_prop() {
+                    // Properties and assumptions have no dependents.
+                    if !kind.is_lockable() {
                         moved.push(Moved {
                             kind: *kind,
                             name: n.clone(),
@@ -645,12 +646,27 @@ impl Codebase {
         let mut todo = Vec::new();
         let cap = move_cap(&self.conn).map_err(one)?;
         propagate(&self.conn, &mut moved, &mut todo, cap, &mounts).map_err(one)?;
+        // A dropped assumption about a definition that stayed: its users lose the claim (plan
+        // A11). A changed or removed definition's users were handled above, and an assumption
+        // kept or added is re-checked when the install defines it.
+        let mut seeds = Vec::new();
+        for ((kind, n), (om, _)) in &old {
+            if *kind == Kind::Assumption && !new.contains_key(&(*kind, n.clone())) {
+                let at = crate::assume::target(&self.conn, *om).map_err(one)?;
+                if new.get(&(Kind::Term, n.clone())).map(|(m, _)| *m) == Some(at) {
+                    seeds.push(at);
+                }
+            }
+        }
+        if !seeds.is_empty() {
+            recheck_dependents(&self.conn, &seeds, &mut moved, &mut todo).map_err(one)?;
+        }
         for t in &mut todo {
             t.reason = format!("lib.upgraded: {}", t.reason);
             crate::db::set_todo(&self.conn, t.kind, &t.name, &t.reason).map_err(one)?;
         }
         for (kind, n) in &up.removed {
-            if kind.is_prop() {
+            if kind.is_lockable() {
                 continue;
             }
             let g = &gone[&(*kind, n.clone())];
@@ -1276,7 +1292,8 @@ impl Codebase {
                     continue;
                 }
                 count += 1;
-                if kind.is_prop() {
+                // Code cannot name a property or an assumption.
+                if kind.is_lockable() {
                     continue;
                 }
                 // Built while the name is still bound.

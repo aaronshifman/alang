@@ -1220,6 +1220,44 @@ fn locks_round_trip_through_export() {
 }
 
 #[test]
+fn a_locked_assumption_survives_export_and_import() {
+    let dir = temp_dir("assume-export");
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(namespace geo)\n(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assume-total down)",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = alang(&["lock", "--codebase", db, "geo.down"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let tree = dir.join("tree");
+    let o = alang(&["export", "--codebase", db, tree.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        std::fs::read_to_string(tree.join("assumptions/geo/down.al")).unwrap(),
+        "(namespace geo)\n(assume-total down)\n"
+    );
+    let locks = std::fs::read_to_string(tree.join("locks.txt")).unwrap();
+    assert!(locks.starts_with("assumption geo.down "), "{locks}");
+    let db2 = dir.join("c2.db");
+    let db2 = db2.to_str().unwrap();
+    let o = alang(&["import", "--codebase", db2, tree.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    // The imported definition already has the assumed type.
+    for line in ["(assume-total geo.down)", "geo.down : (-> Int Int)"] {
+        assert!(stdout(&o).contains(line), "{}", stdout(&o));
+    }
+    // Same hashes: the lock is restored as locked, and the claim applies.
+    let shown = stdout(&alang(&["locks", "--codebase", db2]));
+    assert!(shown.starts_with("assumption geo.down locked "), "{shown}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn check_exhaustive_shows_the_evidence() {
     let dir = temp_dir("check-exhaustive");
     let src = dir.join("prog.alang");

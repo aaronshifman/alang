@@ -754,7 +754,7 @@ pub fn parse_locks(text: &str) -> Result<Vec<LockLine>, String> {
         };
         let kind = Kind::ALL
             .into_iter()
-            .find(|x| x.as_str() == *k && x.is_prop())
+            .find(|x| x.as_str() == *k && x.is_lockable())
             .ok_or_else(bad)?;
         let hash = Hash::from_hex(h).ok_or_else(bad)?;
         let idx: u32 = idx.parse().map_err(|_| bad())?;
@@ -1290,6 +1290,15 @@ mod tests {
         // The same name as a spec row and as a law is fine.
         let both = format!("{line}spec a {h} 1 2026-11-24T10:15:00Z \"s\"\n");
         assert_eq!(parse_locks(&both).unwrap().len(), 2);
+        // An assumption's lock (plan A11) reads back as one.
+        let a = parse_locks(&format!(
+            "assumption a {h} 0 2026-11-24T10:15:00Z \"(assume-total a)\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            (a[0].kind, a[0].source.as_str()),
+            (Kind::Assumption, "(assume-total a)")
+        );
     }
 
     /// `b` with every note's staleness cleared: notes read from disk are never stale.

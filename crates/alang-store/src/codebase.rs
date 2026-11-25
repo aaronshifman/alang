@@ -5,9 +5,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use alang_syntax::{
-    AstPath, CtorDecl, Diagnostic, Directives, Form, TopLevel, Type as SType, is_ctor_name,
-    is_valid_symbol, is_var_name, last_segment, namespace_of, parse_batch, parse_forms,
-    parse_program, parse_type, prop_name, segments,
+    AssumeDecl, AstPath, CtorDecl, Diagnostic, Directives, Form, TopLevel, Type as SType,
+    is_ctor_name, is_valid_symbol, is_var_name, last_segment, namespace_of, parse_batch,
+    parse_forms, parse_program, parse_type, prop_name, segments,
 };
 use alang_types::{
     BUILTIN_TYPES, Checked, Env, Tvs, Ty, VarKind, check_program, convert_type, type_text,
@@ -1431,6 +1431,10 @@ impl Codebase {
             refuse_read_only(&self.conn, n).map_err(one)?;
         }
         refuse_locked_rename(&self.conn, kind, old).map_err(one)?;
+        // A definition's assumption moves with it, and a locked one may not change its source.
+        if kind == Kind::Term {
+            refuse_locked_rename(&self.conn, Kind::Assumption, old).map_err(one)?;
+        }
         let valid = is_valid_symbol(new)
             && match kind {
                 Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
@@ -1503,6 +1507,14 @@ impl Codebase {
             )
             .at_path(&AstPath::root(new))));
         }
+        if kind == Kind::Term && get_name(&tx, Kind::Assumption, new).map_err(one)?.is_some() {
+            return Err(one(Diagnostic::new(
+                "store.name_exists",
+                format!("an assumption about `{new}` exists, though `{new}` is not defined"),
+            )
+            .at_path(&AstPath::root(new))
+            .hint(format!("remove it with unassume `{new}` first"))));
+        }
         if kind == Kind::Term
             && !spec_rows(&tx, old).map_err(one)?.is_empty()
             && !spec_rows(&tx, new).map_err(one)?.is_empty()
@@ -1559,6 +1571,33 @@ impl Codebase {
                 rename_todo(&tx, Kind::Spec, &row, &new_row).map_err(one)?;
                 rename_lock(&tx, Kind::Spec, &row, &new_row).map_err(one)?;
                 rename_lock_source(&tx, Kind::Spec, &new_row, kind, old, new)?;
+            }
+            // So does its assumption: the group names the member, so its hash stays.
+            if let Some(am) = get_name(&tx, Kind::Assumption, old).map_err(one)? {
+                let src = AssumeDecl {
+                    name: new.to_string(),
+                }
+                .to_sexpr()
+                .to_string();
+                set_name(
+                    &tx,
+                    Kind::Assumption,
+                    old,
+                    None,
+                    &format!("rename to {new}"),
+                )
+                .map_err(one)?;
+                set_name(
+                    &tx,
+                    Kind::Assumption,
+                    new,
+                    Some((am, &src)),
+                    &format!("rename from {old}"),
+                )
+                .map_err(one)?;
+                rename_todo(&tx, Kind::Assumption, old, new).map_err(one)?;
+                // Unlocked (refused above), but a stale lock at `new` must not adopt it.
+                rename_lock(&tx, Kind::Assumption, old, new).map_err(one)?;
             }
         }
         // Every other current binding whose source mentions `old` free: terms can be mentioned
@@ -2184,11 +2223,11 @@ impl Codebase {
     }
 
     /// Every current name with its source as `view` shows it (a `(namespace …)` header and short
-    /// names): data types, terms, laws, then specs (one form per specified definition), each
-    /// sorted by name. Names under a mounted library (for a spec, its target) are left out: export
-    /// writes each library as a bundle instead (plan D16). Fails with `export.todo_pending` while
-    /// todo has entries, because those names point at old, unnamed members that source text
-    /// cannot express.
+    /// names): data types, terms, laws, assumptions, then specs (one form per specified
+    /// definition), each sorted by name. Names under a mounted library (for a spec, its target)
+    /// are left out: export writes each library as a bundle instead (plan D16). Fails with
+    /// `export.todo_pending` while todo has entries, because those names point at old, unnamed
+    /// members that source text cannot express.
     pub fn sources(&self) -> Result<Vec<Source>, Diagnostic> {
         let pending = todos(&self.conn)?;
         if !pending.is_empty() {
@@ -2202,7 +2241,7 @@ impl Codebase {
         let scope = Scope::from_env(&load_view(&self.conn, &[])?.env);
         let mounted = crate::libs::mounted_filter(&self.conn)?;
         let mut out = Vec::new();
-        for kind in [Kind::Data, Kind::Term, Kind::Law] {
+        for kind in [Kind::Data, Kind::Term, Kind::Law, Kind::Assumption] {
             for (name, _) in names(&self.conn, kind)? {
                 if mounted(&name) {
                     continue;

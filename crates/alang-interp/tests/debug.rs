@@ -472,26 +472,101 @@ fn frames_at_a_fault_are_intact() {
 
 #[test]
 fn frames_list_every_live_task() {
-    let (_, mut s, _) = session_cb(
+    // The child sleeps first, so the entry task is parked in `await` when the child reaches f.
+    let (cb, mut s, _) = session_cb(
         F,
-        "(scope (fn (sc) (let ((t (spawn sc (fn () (f 1))))) (+ 0 (await t)))))",
+        "(scope (fn (sc) (let ((t (spawn sc (fn () (let ((z (sleep 10))) (f 1)))))) \
+         (let ((u (string-append \"a\" \"b\"))) (let ((n (await t))) (+ n (string-length u)))))))",
     );
-    // Step until the spawned task runs.
-    for _ in 0..50 {
-        let r = s.step(Mode::Step).unwrap();
-        match &r.stop {
-            Stop::Paused(l) if l.task == 1 => break,
-            Stop::Paused(_) => {}
-            _ => panic!("{r:?}"),
-        }
-    }
+    s.set_break(member(&cb, "f"), true).unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!(
+        at(&r),
+        "in f: (if (< x 2) x (+ (f (- x 1)) 1)) (task 1, spawned in `expr`)"
+    );
     let ts = s.frames().unwrap();
     let tasks: Vec<(u32, Option<&str>, bool)> = ts
         .iter()
         .map(|t| (t.task, t.spawned_in.as_deref(), t.current))
         .collect();
     assert_eq!(tasks, [(0, None, false), (1, Some("expr"), true)]);
-    assert!(!ts[0].frames.is_empty() && !ts[1].frames.is_empty());
+    // The entry task's top frame waits at the await (its pc rewound), between statements:
+    // the string it still owns is shown.
+    let top = &ts[0].frames[0];
+    assert_eq!(top.location.render(), "in expr: (await t)");
+    assert!(
+        top.locals
+            .contains(&("u".to_string(), "\"ab\"".to_string())),
+        "{:?}",
+        top.locals
+    );
+    assert!(!ts[1].frames.is_empty());
+}
+
+#[test]
+fn closures_show_captured_locals_only() {
+    // The lambda captures x but not y.
+    let (cb, mut s, _) = session_cb(
+        "(def g (fn (n) (* n 2)))\n\
+         (def f (fn (x y) (let ((h (fn (z) (+ 0 (g (+ x z)))))) (+ y (h 1)))))",
+        "(+ 0 (f 5 7))",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let ts = s.frames().unwrap();
+    let lam = &ts[0].frames[1];
+    assert_eq!(lam.location.render(), "in f: (g (+ x z))");
+    assert_eq!(
+        lam.locals,
+        [
+            ("x".to_string(), "5".to_string()),
+            ("z".to_string(), "1".to_string())
+        ]
+    );
+}
+
+#[test]
+fn a_frame_keeps_its_innermost_32_locals() {
+    // x and a1 … a33: 34 binders in scope at the call.
+    let lets: String = (1..=33)
+        .map(|i| format!("(a{i} (+ x {i}))"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let defs = format!("(def g (fn (n) n))\n(def f (fn (x) (let ({lets}) (+ 0 (g a33)))))");
+    let (cb, mut s, _) = session_cb(&defs, "(+ 0 (f 0))");
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let names: Vec<String> = s.frames().unwrap()[0].frames[1]
+        .locals
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect();
+    let want: Vec<String> = (2..=33).map(|i| format!("a{i}")).collect();
+    assert_eq!(names, want);
+}
+
+#[test]
+fn frames_at_a_returned_stop_are_at_the_call() {
+    let (cb, mut s, _) = session_cb(
+        "(def g (fn (n) (* n 2)))\n(def f (fn (x) (let ((y (g x))) (+ y 1))))",
+        "(f 5)",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    assert_eq!(steps(&mut s, &[Mode::Finish]), ["returned 10 in f: (g x)"]);
+    let top = &s.frames().unwrap()[0].frames[0];
+    assert_eq!(top.location.render(), "in f: (g x)");
+    // y is not bound yet.
+    assert_eq!(top.locals, [("x".to_string(), "5".to_string())]);
+}
+
+#[test]
+fn an_ended_session_has_no_frames_or_breakpoints() {
+    let (cb, mut s, _) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
+    let g = member(&cb, "g");
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
+    assert_eq!(s.frames().unwrap_err(), DebugError::Ended);
+    assert_eq!(s.set_break(g, true).unwrap_err(), DebugError::Ended);
 }
 
 #[test]
@@ -507,4 +582,6 @@ fn deep_stacks_are_elided_in_the_middle() {
     assert_eq!((t.frames.len(), t.elided), (64, 103 - 64));
     assert_eq!(t.frames[0].location.render(), "in bottom: z");
     assert_eq!(t.frames[63].location.render(), "in expr: (down 100)");
+    let idx: Vec<usize> = [0, 47, 48, 63].iter().map(|&i| t.frames[i].index).collect();
+    assert_eq!(idx, [0, 47, 48 + 39, 102]);
 }

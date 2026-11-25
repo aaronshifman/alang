@@ -100,9 +100,13 @@ pub struct TaskFrames {
 }
 
 /// A frame: where it is, and the locals in scope there by source name (`<moved>`: a reference
-/// the frame no longer owns), outermost first.
+/// the frame no longer owns), outermost first. At a `Returned` stop the caller's frame is at its
+/// call node, so the variable the call's value is about to be bound to is not listed yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameInfo {
+    /// The frame's depth from the task's innermost frame (0), elided frames counted: what
+    /// `debug_eval` addresses it by (A18).
+    pub index: usize,
     pub location: Location,
     pub locals: Vec<(String, String)>,
 }
@@ -222,9 +226,9 @@ impl Session {
         Ok(true)
     }
 
-    /// Every live task's frames (A11, A12). A run whose final fault reached the root without the
-    /// hook seeing it raised (`Stop::Fault { last: true }` from a scope's close) has no frames
-    /// left: its thread has exited, and this is `Ended`.
+    /// Every live task's frames, in task order (A11, A12). `Ended` once the program has ended
+    /// (`Value`, `Exited`), and after a final fault that reached the root without the hook seeing
+    /// it raised (`Stop::Fault { last: true }` from a scope's close): its thread has exited.
     pub fn frames(&mut self) -> Result<Vec<TaskFrames>, DebugError> {
         self.ask(Cmd::Frames)
     }

@@ -2,14 +2,16 @@
 
 use std::rc::Rc;
 
-use alang_store::NO_NODE;
+use alang_lower::{Fun, Var};
+use alang_store::{Binder, NO_NODE, NodeId, SourceMap};
 
-use super::hook::{DebugHook, Top, at};
+use super::hook::{DebugHook, Point, at, show_budget};
 use super::{FrameInfo, TaskFrames};
-use crate::budget::{Budget, Config};
+use crate::budget::Budget;
 use crate::machine::{Frame, Machine};
 use crate::structural::show_bounded;
-use crate::value::Decoded;
+use crate::tasks::{State, TaskId, Wait};
+use crate::value::{Decoded, Word};
 
 /// Frames kept per task: the innermost and the outermost (A12).
 const INNER_FRAMES: usize = 48;
@@ -18,97 +20,195 @@ const OUTER_FRAMES: usize = 16;
 const MAX_LOCALS: usize = 32;
 /// The most bytes of a local's value shown.
 const LOCAL_BYTES: usize = 200;
-/// The steps showing every local of one `frames` call may take.
-const SHOW_STEPS: u64 = 100_000;
 
 /// A local whose reference the frame no longer owns.
 const MOVED: &str = "<moved>";
 
-impl DebugHook {
-    /// Every live task's frames, the paused task's first innermost.
-    pub(super) fn frames(&self, m: &mut Machine) -> Vec<TaskFrames> {
-        let mut budget = Budget::new(&Config {
-            max_steps: SHOW_STEPS,
-            ..Config::default()
-        });
-        let prog = m.prog;
-        // Every function on a stack, so the rest reads the machine without changing it.
-        let funs: Vec<_> = m
-            .frames
-            .iter()
-            .chain(m.tasks.iter().flat_map(|t| &t.frames))
-            .map(|fr| fr.fun)
-            .collect();
-        for f in funs {
-            m.liveness
-                .entry(f)
-                .or_insert_with(|| Rc::new(alang_lower::liveness(&prog.funs[f as usize])));
+/// A binder in scope at a frame's node that the frame holds.
+#[expect(dead_code, reason = "debug_eval (Task 10) passes binders by var")]
+pub(super) struct Local {
+    pub(super) binder: Binder,
+    pub(super) name: String,
+    pub(super) var: Var,
+    /// `None`: a reference the frame no longer owns (moved or freed).
+    pub(super) word: Option<Word>,
+}
+
+/// Whether frame `i` (from the innermost) of a task with `n` frames is outside the elided gap.
+fn kept(n: usize, i: usize) -> bool {
+    let elided = n.saturating_sub(INNER_FRAMES + OUTER_FRAMES);
+    i < INNER_FRAMES || i >= INNER_FRAMES + elided
+}
+
+/// Task `t`'s frames, outermost first: the machine's while it runs, its own otherwise.
+fn task_frames<'m>(m: &'m Machine, t: TaskId) -> &'m [Frame] {
+    if t == m.cur {
+        &m.frames
+    } else {
+        &m.tasks[t as usize].frames
+    }
+}
+
+/// Where the top frame `fr` of task `t` is when no stop put it there. A task parked on a
+/// `Retry` (its pc rewound to the waiting statement), or runnable but not running (it yielded
+/// after a statement, was woken from a `Retry`, or has not started), is between statements, at
+/// the one it runs next. Otherwise (running, waiting on a group, unwinding) it is inside the
+/// statement before its pc.
+pub(super) fn resting_point(m: &Machine, t: TaskId, fr: &Frame) -> Point {
+    let task = &m.tasks[t as usize];
+    let fun = &m.prog.funs[fr.fun as usize];
+    let between = task.unwinding.is_none()
+        && task.resume.is_none()
+        && match task.state {
+            State::Parked(Wait::Retry(..)) => true,
+            State::Runnable => t != m.cur,
+            State::Parked(_) | State::Done => false,
+        };
+    if between {
+        let o = &fun.blocks[fr.block as usize].origins;
+        Point {
+            node: o[fr.pc.min(o.len() - 1)],
+            finished: true,
         }
-        let m: &Machine = m;
-        (0..m.tasks.len() as u32)
-            .filter_map(|t| {
-                let current = t == m.cur;
-                let frames = if current {
-                    &m.frames
-                } else {
-                    &m.tasks[t as usize].frames
-                };
-                // A task that has ended has no frames.
-                (!frames.is_empty()).then(|| self.task_frames(m, t, current, frames, &mut budget))
+    } else {
+        inside(fun, fr)
+    }
+}
+
+/// A frame paused inside the statement before its pc (a call, or a faulting primitive).
+fn inside(fun: &Fun, fr: &Frame) -> Point {
+    Point {
+        node: fun.origin_before(fr.block, fr.pc),
+        finished: false,
+    }
+}
+
+/// The references `fr` owns at `p`. `liveness` of its function must be cached in `m`.
+pub(super) fn owned(m: &Machine, fr: &Frame, p: Point) -> Vec<Var> {
+    let fun = &m.prog.funs[fr.fun as usize];
+    let live = &m.liveness[&fr.fun];
+    if p.finished {
+        alang_lower::owned_between(fun, live, fr.block, fr.pc)
+    } else {
+        alang_lower::owned_at(fun, live, fr.block, fr.pc)
+    }
+}
+
+/// Caches `liveness` of each function in `frames`.
+pub(super) fn cache_liveness(m: &mut Machine, frames: &[(TaskId, usize)]) {
+    let prog = m.prog;
+    for &(t, i) in frames {
+        let fs = task_frames(m, t);
+        let f = fs[fs.len() - 1 - i].fun;
+        m.liveness
+            .entry(f)
+            .or_insert_with(|| Rc::new(alang_lower::liveness(&prog.funs[f as usize])));
+    }
+}
+
+/// The binders in scope at `node` of `map` that `fr` (a frame of `fun`) holds, outermost first;
+/// binders it does not hold (not captured by this closure) are absent.
+pub(super) fn locals(
+    fun: &Fun,
+    map: &SourceMap,
+    node: NodeId,
+    fr: &Frame,
+    owned: &[Var],
+) -> Vec<Local> {
+    map.scope(map.outermost(node))
+        .into_iter()
+        .filter_map(|(binder, name)| {
+            let &(var, _) = fun.binders.iter().find(|(_, b)| *b == binder)?;
+            let w = fr.locals[var as usize];
+            let word = match w.decode() {
+                Decoded::Ptr(_) if !owned.contains(&var) => None,
+                _ => Some(w),
+            };
+            Some(Local {
+                binder,
+                name,
+                var,
+                word,
             })
-            .collect()
+        })
+        .collect()
+}
+
+impl DebugHook {
+    /// Every live task's frames, in task order. The paused task's locals are shown first, so
+    /// they get the show budget first.
+    pub(super) fn frames(&self, m: &mut Machine) -> Vec<TaskFrames> {
+        let mut order: Vec<TaskId> = (0..m.tasks.len() as TaskId).collect();
+        order.sort_by_key(|t| *t != m.cur);
+        let window: Vec<(TaskId, usize)> = order
+            .iter()
+            .flat_map(|&t| {
+                let n = task_frames(m, t).len();
+                (0..n).filter(move |&i| kept(n, i)).map(move |i| (t, i))
+            })
+            .collect();
+        cache_liveness(m, &window);
+        let m: &Machine = m;
+        let mut budget = show_budget();
+        let mut out: Vec<TaskFrames> = order
+            .into_iter()
+            // A task that has ended has no frames.
+            .filter(|&t| !task_frames(m, t).is_empty())
+            .map(|t| self.task(m, t, &mut budget))
+            .collect();
+        out.sort_by_key(|tf| tf.task);
+        out
     }
 
-    /// Task `t`'s `frames` (outermost first), innermost first and elided in the middle.
-    fn task_frames(
-        &self,
-        m: &Machine,
-        t: u32,
-        current: bool,
-        frames: &[Frame],
-        budget: &mut Budget,
-    ) -> TaskFrames {
+    /// Task `t`'s frames, innermost first and elided in the middle.
+    fn task(&self, m: &Machine, t: TaskId, budget: &mut Budget) -> TaskFrames {
+        let current = t == m.cur;
         let spawned_in = (t != 0).then(|| m.tasks[t as usize].site.clone());
+        let frames = task_frames(m, t);
         let n = frames.len();
-        let elided = n.saturating_sub(INNER_FRAMES + OUTER_FRAMES);
-        let mut infos = Vec::new();
-        // Innermost first.
-        for (i, fr) in frames.iter().rev().enumerate() {
-            if i >= INNER_FRAMES && i < INNER_FRAMES + elided {
-                continue;
-            }
-            let fun = &m.prog.funs[fr.fun as usize];
-            // The paused task's top frame is where it stopped; others are inside a call.
-            let top = if current && i == 0 {
-                self.top
-            } else {
-                Top {
-                    node: fun.origin_before(fr.block, fr.pc),
-                    finished: false,
-                }
-            };
-            infos.push(self.frame(m, t, spawned_in.clone(), fr, top, budget));
-        }
+        let infos = frames
+            .iter()
+            .rev()
+            .enumerate()
+            .filter(|&(i, _)| kept(n, i))
+            .map(|(i, fr)| {
+                let p = self.frame_point(m, t, i, fr);
+                self.frame(m, t, i, fr, p, budget)
+            })
+            .collect();
         TaskFrames {
             task: t,
             spawned_in,
             current,
             frames: infos,
-            elided,
+            elided: n.saturating_sub(INNER_FRAMES + OUTER_FRAMES),
         }
     }
 
-    /// Frame `fr` of task `t`, at `top`.
+    /// Where frame `i` (from the innermost) of task `t` is: the paused stop for the paused
+    /// task's top frame, the task's resting point for another task's top frame, and inside a
+    /// call for every frame below a top one.
+    pub(super) fn frame_point(&self, m: &Machine, t: TaskId, i: usize, fr: &Frame) -> Point {
+        match (i, t == m.cur) {
+            (0, true) => self.top,
+            (0, false) => resting_point(m, t, fr),
+            _ => inside(&m.prog.funs[fr.fun as usize], fr),
+        }
+    }
+
+    /// Frame `fr` (`index` from the innermost) of task `t` at `p`, formatted.
     fn frame(
         &self,
         m: &Machine,
-        t: u32,
-        spawned_in: Option<String>,
+        t: TaskId,
+        index: usize,
         fr: &Frame,
-        Top { node, finished }: Top,
+        p: Point,
         budget: &mut Budget,
     ) -> FrameInfo {
         let fun = &m.prog.funs[fr.fun as usize];
+        let spawned_in = (t != 0).then(|| m.tasks[t as usize].site.clone());
+        let node = p.node;
         let map = self
             .maps
             .of(fun)
@@ -117,32 +217,29 @@ impl DebugHook {
         let location = at(t, spawned_in, map, node, name);
         let Some(map) = map else {
             return FrameInfo {
+                index,
                 location,
                 locals: Vec::new(),
             };
         };
-        let live = &m.liveness[&fr.fun];
-        let owned = if finished {
-            alang_lower::owned_between(fun, live, fr.block, fr.pc)
-        } else {
-            alang_lower::owned_at(fun, live, fr.block, fr.pc)
-        };
-        let mut locals: Vec<(String, String)> = map
-            .scope(map.outermost(node))
+        let owned = owned(m, fr, p);
+        let mut locals: Vec<(String, String)> = locals(fun, map, node, fr, &owned)
             .into_iter()
-            .filter_map(|(binder, name)| {
-                let &(v, _) = fun.binders.iter().find(|(_, b)| *b == binder)?;
-                let w = fr.locals[v as usize];
-                let shown = match w.decode() {
-                    Decoded::Ptr(_) if !owned.contains(&v) => MOVED.to_string(),
-                    _ => show_bounded(&m.heap, m.prog, w, LOCAL_BYTES, budget)
+            .map(|l| {
+                let shown = match l.word {
+                    None => MOVED.to_string(),
+                    Some(w) => show_bounded(&m.heap, m.prog, w, LOCAL_BYTES, budget)
                         .unwrap_or_else(|_| "…".into()),
                 };
-                Some((name, shown))
+                (l.name, shown)
             })
             .collect();
         let extra = locals.len().saturating_sub(MAX_LOCALS);
         locals.drain(..extra);
-        FrameInfo { location, locals }
+        FrameInfo {
+            index,
+            location,
+            locals,
+        }
     }
 }

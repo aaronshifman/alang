@@ -1832,3 +1832,211 @@ fn an_assumption_and_its_pure_user_survive_export_and_import() {
     assert_eq!(c.assumptions().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A codebase in a fresh temp dir with `defs` defined in it.
+fn debug_codebase(tag: &str, defs: &str) -> (PathBuf, String) {
+    let dir = temp_dir(tag);
+    let src = dir.join("defs.al");
+    std::fs::write(&src, defs).unwrap();
+    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    (dir, db)
+}
+
+/// `alang args…` with `input` piped to its stdin (closed after it).
+fn alang_with_stdin(args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(ALANG)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// The `code` of each JSON diagnostic line on stderr.
+fn codes(o: &Output) -> Vec<String> {
+    stderr(o)
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value =
+                serde_json::from_str(l).unwrap_or_else(|_| panic!("not JSON: {l}"));
+            v["code"].as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+const DEBUG_DEFS: &str = "(def g (fn (n) (* n 2)))
+(def f (fn (x) (let ((y (+ x 1))) (+ 0 (g y)))))
+(def small (fn (n) (< n 4)))
+(law all_small (fn (n) (if (< n 0) true (small n))))
+(def loud (fn (x) (let ((u (println \"hi\"))) (/ 10 x))))";
+
+#[test]
+fn debug_repl_steps_breaks_prints_and_quits() {
+    let (dir, db) = debug_codebase("debug-repl", DEBUG_DEFS);
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "(+ 0 (f 5))"],
+        "b g\nc\nbt\np (+ n 1)\nc\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in expr: (+ 0 (f 5))\n\
+         breakpoint on g\n\
+         in g: (* n 2)\n\
+         #0 in g: (* n 2)\n    n = 6\n\
+         #1 in f: (g y)\n    x = 5\n    y = 6\n\
+         #2 in expr: (f 5)\n\
+         => 7\n\
+         => 12\n"
+    );
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_repl_steps_finishes_and_evaluates_in_other_frames() {
+    let (dir, db) = debug_codebase("debug-frames", DEBUG_DEFS);
+    // `b -g` removes the breakpoint; `p@1` evaluates in the caller's frame; `f` reports what
+    // the frame returned and where it returned to.
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "(+ 0 (f 5))"],
+        "s\ns\nb g\nb small\nc\np@1 (g y)\nb -g\nf\nc\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in expr: (+ 0 (f 5))\n\
+         in expr: (f 5)\n\
+         in f: (let ((y (+ x 1))) (+ 0 (g y)))\n\
+         breakpoint on g\n\
+         breakpoint on small (the program never reaches it)\n\
+         in g: (* n 2)\n\
+         => 12\n\
+         no breakpoint on g\n\
+         returned 12\n\
+         in f: (g y)\n\
+         => 12\n"
+    );
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_repl_reports_a_fault_with_its_backtrace() {
+    let (dir, db) = debug_codebase("debug-fault", DEBUG_DEFS);
+    // The fault ends the run; its frames stay to inspect until `q`. The run faulted: status 1.
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "(+ 1 (loud 0))"],
+        "c\nbt\np x\ns\nq\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in expr: (+ 1 (loud 0))\n\
+         hi\n\
+         error[eval.div_by_zero]: division by zero\n\
+         in loud: (/ 10 x)\n\
+         \x20 in expr: (loud 0)\n\
+         #0 in loud: (/ 10 x)\n    x = 0\n    u = unit\n\
+         #1 in expr: (loud 0)\n\
+         => 0\n"
+    );
+    // Stepping after the final fault is an error; the REPL goes on to `q`.
+    assert_eq!(codes(&o), vec!["debug.ended"]);
+    status(&o, 1);
+    // A fault that ends the session at once (nothing left to step) is status 1 too.
+    let o = alang_with_stdin(&["debug", "--codebase", &db, "(/ 1 0)"], "c\n");
+    assert!(
+        stdout(&o).contains("error[eval.div_by_zero]"),
+        "{}",
+        stdout(&o)
+    );
+    status(&o, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_repl_replays_a_failing_check() {
+    let (dir, db) = debug_codebase("debug-replay", DEBUG_DEFS);
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "--replay", "all_small"],
+        "bt\np (small n)\nc\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in all_small: (if (< n 0) true (small n))\n\
+         #0 in all_small: (if (< n 0) true (small n))\n    n = 4\n\
+         => false\n\
+         => false\n"
+    );
+    status(&o, 0);
+    let o = alang_with_stdin(&["debug", "--codebase", &db, "--replay", "nope"], "");
+    assert_eq!(codes(&o), vec!["store.not_found"]);
+    status(&o, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_repl_errors_let_it_continue_and_eof_ends_it() {
+    let (dir, db) = debug_codebase("debug-errors", DEBUG_DEFS);
+    // A type error, an unknown command, an unknown name and a missing expression each print a
+    // diagnostic; the REPL goes on. EOF (no `q`) ends the session.
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "(f 1)"],
+        "p (+ 1 true)\nfrob\nb nope\np\n\ns\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in expr: (f 1)\nin f: (let ((y (+ x 1))) (+ 0 (g y)))\n"
+    );
+    let cs = codes(&o);
+    assert_eq!(cs.len(), 4, "{cs:?}");
+    assert!(cs[0].starts_with("type."), "{cs:?}");
+    assert_eq!(
+        cs[1..],
+        ["cli.debug_command", "store.not_found", "cli.debug_command"]
+    );
+    status(&o, 0);
+    // The limits pass through; a start that does not type-check is status 1.
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "--max-steps", "5", "(f 1)"],
+        "c\n",
+    );
+    assert!(
+        stdout(&o).contains("error[eval.budget_exceeded]"),
+        "{}",
+        stdout(&o)
+    );
+    status(&o, 1);
+    let o = alang_with_stdin(&["debug", "--codebase", &db, "(+ 1 true)"], "");
+    assert!(codes(&o)[0].starts_with("type."), "{}", stderr(&o));
+    status(&o, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_usage_errors_are_status_2() {
+    let (dir, db) = debug_codebase("debug-usage", DEBUG_DEFS);
+    for args in [
+        vec!["debug", "--codebase", &db],
+        vec!["debug", "--codebase", &db, "1", "--replay", "all_small"],
+        vec!["debug", "--codebase", &db, "1", "2"],
+        vec!["debug", "--codebase", &db, "1", "--implementation", "f"],
+        vec!["debug", "--codebase", &db, "1", "--max-steps", "x"],
+        vec!["eval", "--codebase", &db, "1", "--max-steps", "5"],
+        vec!["check", "--codebase", &db, "--replay", "all_small"],
+    ] {
+        let o = alang_with_stdin(&args, "");
+        status(&o, 2);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -6,6 +6,8 @@
 //! alang serve  --codebase <file>
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> '<expr>'
+//! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
+//!              [--max-steps n] [--timeout-ms n]
 //! alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
 //! alang check  --codebase <file> --adequacy [--target <def>] <name>
 //! alang lock   --codebase <file> <name>
@@ -54,6 +56,8 @@ const USAGE: &str = "usage:
   alang serve  --codebase <file>
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> '<expr>'
+  alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
+               [--max-steps n] [--timeout-ms n]
   alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
   alang check  --codebase <file> --adequacy [--target <def>] <name>
   alang lock   --codebase <file> <name>
@@ -81,6 +85,12 @@ const USAGE: &str = "usage:
 `alang migrate` copies an image made by an older alang into a new file in the current format,
 by export and import; the old file is left untouched. Properties the effect rules now refuse
 come along in `todo`.
+
+`debug` runs an expression paused (or, with `--replay`, a property's most recent failing
+check, paused at its entry) and reads commands from stdin, one per line: `s` step, `n` next,
+`f` finish, `c` continue, `b NAME` / `b -NAME` set / remove a breakpoint, `bt` frames and
+locals, `p EXPR` / `p@K EXPR` evaluate in frame 0 / K, `q` quit (as does end of input). Errors
+are diagnostics on stderr and the REPL goes on. It exits with 1 if the run faulted.
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless
@@ -135,6 +145,14 @@ struct Args {
     name: Option<String>,
     /// `--version <v>` (`lib pack`).
     version: Option<String>,
+    /// `--replay <property>` (`debug`).
+    replay: Option<String>,
+    /// `--implementation <name>` (`debug --replay`).
+    implementation: Option<String>,
+    /// `--max-steps <n>` (`debug`).
+    max_steps: Option<u64>,
+    /// `--timeout-ms <n>` (`debug`).
+    timeout_ms: Option<u64>,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -187,6 +205,20 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--keep" if flags => a.keep = true,
             "--name" if flags => a.name = Some(value(arg)?),
             "--version" if flags => a.version = Some(value(arg)?),
+            "--replay" if flags => a.replay = Some(value(arg)?),
+            "--implementation" if flags => a.implementation = Some(value(arg)?),
+            "--max-steps" | "--timeout-ms" if flags => {
+                let v = value(arg)?;
+                let n = Some(
+                    v.parse()
+                        .map_err(|_| format!("`{arg}` needs a number, not `{v}`"))?,
+                );
+                if arg == "--max-steps" {
+                    a.max_steps = n;
+                } else {
+                    a.timeout_ms = n;
+                }
+            }
             s if flags && s.starts_with("--") => return Err(format!("unknown flag `{s}`")),
             _ => a.positional.push(arg.clone()),
         }
@@ -330,6 +362,259 @@ fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
         v["type"].as_str().unwrap_or_default()
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// What the `debug` REPL takes, for the hint on a command it does not know.
+const DEBUG_COMMANDS: &str = "commands: s (step), n (next), f (finish), c (continue), b NAME / \
+b -NAME (set / remove a breakpoint), bt (frames), p EXPR / p@K EXPR (evaluate in frame 0 / K), \
+q (quit)";
+
+/// A `debug` REPL: a thin client over the `debug_*` tools, on one worker for its whole life.
+struct Repl {
+    w: Worker,
+    session: u64,
+    /// The session is gone (its program finished, or a final fault ended it outright).
+    ended: bool,
+    /// The run ended with a fault, inspected or not: the REPL exits with 1.
+    faulted: bool,
+}
+
+/// A command the REPL does not understand.
+fn bad_command(message: String) -> Vec<Diagnostic> {
+    vec![Diagnostic::new("cli.debug_command", message).hint(DEBUG_COMMANDS)]
+}
+
+/// Prints `text` as the program wrote it, ending it with a newline so the REPL's next line
+/// starts on its own.
+fn program_output(text: &str, out: &mut dyn Write) {
+    let _ = out.write_all(text.as_bytes());
+    if !text.ends_with('\n') {
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+}
+
+impl Repl {
+    fn call(&self, tool: &'static str, input: serde_json::Value) -> Reply {
+        self.w
+            .call_blocking(move |st| alang_mcp::tools::dispatch(st, tool, input))
+    }
+
+    /// Prints a stop (after the program's output): its location (`returned V` first after a
+    /// `finish`), `=> V`, `exit N`, or `error[CODE]: MESSAGE` with the location and the callers.
+    /// Notes whether the session has ended or the run faulted.
+    fn report(&mut self, r: &serde_json::Value) {
+        if let Some(s) = r["stdout"].as_str() {
+            program_output(s, &mut std::io::stdout());
+        }
+        if let Some(s) = r["stderr"].as_str() {
+            program_output(s, &mut std::io::stderr());
+        }
+        let at = |l: &serde_json::Value| l["at"].as_str().map(|s| println!("{s}"));
+        if let Some(f) = r.get("fault") {
+            println!(
+                "error[{}]: {}",
+                f["code"].as_str().unwrap_or_default(),
+                f["message"].as_str().unwrap_or_default()
+            );
+            at(&r["location"]);
+            // The backtrace's first line is the location itself.
+            for line in r["backtrace"].as_array().into_iter().flatten().skip(1) {
+                println!("  {}", line.as_str().unwrap_or_default());
+            }
+            self.faulted |= r["final"].as_bool().unwrap_or(false);
+        } else if let Some(v) = r.get("value") {
+            println!("=> {}", v.as_str().unwrap_or_default());
+        } else if let Some(n) = r.get("exit_code") {
+            println!("exit {n}");
+        } else {
+            if let Some(v) = r["returned"].as_str() {
+                println!("returned {v}");
+            }
+            at(&r["location"]);
+        }
+        self.ended |= r["ended"].as_bool().unwrap_or(false);
+    }
+
+    /// Prints `debug_frames`: `#K at` and one `    name = value` line per local, under a
+    /// `task N (spawned in `S`):` heading per task when there are several.
+    fn frames(v: &serde_json::Value) {
+        let tasks = v["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let several = tasks.len() > 1;
+        for t in tasks {
+            if several {
+                match t["spawned_in"].as_str() {
+                    Some(s) => println!("task {} (spawned in `{s}`):", t["task"]),
+                    None => println!("task {}:", t["task"]),
+                }
+            }
+            let mut next = 0;
+            for f in t["frames"].as_array().into_iter().flatten() {
+                let k = f["frame"].as_u64().unwrap_or_default();
+                if k > next {
+                    println!("… {} more frames", k - next);
+                }
+                next = k + 1;
+                let l = &f["location"];
+                // Under a heading, the task suffix would only repeat it.
+                let at = match (several, l["text"].as_str()) {
+                    (false, _) => l["at"].as_str().unwrap_or_default().to_string(),
+                    (true, Some(text)) => {
+                        format!("in {}: {text}", l["name"].as_str().unwrap_or_default())
+                    }
+                    (true, None) => format!("in {}", l["name"].as_str().unwrap_or_default()),
+                };
+                println!("#{k} {at}");
+                for local in f["locals"].as_array().into_iter().flatten() {
+                    println!(
+                        "    {} = {}",
+                        local["name"].as_str().unwrap_or_default(),
+                        local["value"].as_str().unwrap_or_default()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Runs one command line. Returns whether the REPL should stop.
+    fn command(&mut self, line: &str) -> Result<bool, Vec<Diagnostic>> {
+        let (cmd, rest) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(c, r)| (c, r.trim()));
+        let session = self.session;
+        let mode = match cmd {
+            "s" => Some("step"),
+            "n" => Some("next"),
+            "f" => Some("finish"),
+            "c" => Some("continue"),
+            _ => None,
+        };
+        let bare = |c: &str| {
+            if rest.is_empty() {
+                Ok(())
+            } else {
+                Err(bad_command(format!("`{c}` takes no argument")))
+            }
+        };
+        if let Some(mode) = mode {
+            bare(cmd)?;
+            let r = self.call("debug_step", json!({ "session": session, "mode": mode }))?;
+            self.report(&r);
+            return Ok(false);
+        }
+        match cmd {
+            "q" => {
+                bare(cmd)?;
+                Ok(true)
+            }
+            "bt" => {
+                bare(cmd)?;
+                Self::frames(&self.call("debug_frames", json!({ "session": session }))?);
+                Ok(false)
+            }
+            "b" => {
+                let (name, enable) = match rest.strip_prefix('-') {
+                    Some(n) => (n.trim(), false),
+                    None => (rest, true),
+                };
+                if name.is_empty() || name.contains(char::is_whitespace) {
+                    return Err(bad_command(
+                        "`b` takes one name (`b -NAME` removes it)".into(),
+                    ));
+                }
+                let r = self.call(
+                    "debug_break",
+                    json!({ "session": session, "name": name, "enable": enable }),
+                )?;
+                let reach = if r["reachable"].as_bool() == Some(false) {
+                    " (the program never reaches it)"
+                } else {
+                    ""
+                };
+                if enable {
+                    println!("breakpoint on {name}{reach}");
+                } else {
+                    println!("no breakpoint on {name}");
+                }
+                Ok(false)
+            }
+            p if p == "p" || p.starts_with("p@") => {
+                let frame: usize = match p.strip_prefix("p@") {
+                    None => 0,
+                    Some(k) => k.parse().map_err(|_| {
+                        bad_command(format!("`{p}`: the frame after `p@` must be a number"))
+                    })?,
+                };
+                if rest.is_empty() {
+                    return Err(bad_command(format!("`{p}` needs an expression")));
+                }
+                let v = self.call(
+                    "debug_eval",
+                    json!({ "session": session, "frame": frame, "expr": rest }),
+                )?;
+                println!("=> {}", v["value"].as_str().unwrap_or_default());
+                Ok(false)
+            }
+            other => Err(bad_command(format!("unknown command `{other}`"))),
+        }
+    }
+}
+
+/// `alang debug`: starts a session on `target` (`{expr}` or `{replay}`), prints where it
+/// paused, then runs commands from stdin until `q`, the end of input, or the session ending.
+/// Exits with 1 if the run faulted (a final fault, inspected afterwards or not).
+fn debug(
+    codebase: PathBuf,
+    mut target: serde_json::Value,
+    max_steps: Option<u64>,
+    timeout_ms: Option<u64>,
+) -> Result<ExitCode, ExitCode> {
+    use std::io::{BufRead, IsTerminal};
+    if let Some(n) = max_steps {
+        target["max_steps"] = json!(n);
+    }
+    if let Some(n) = timeout_ms {
+        target["timeout_ms"] = json!(n);
+    }
+    let w = open_existing(codebase)?;
+    let r: Reply = w.call_blocking(move |st| alang_mcp::tools::dispatch(st, "debug_start", target));
+    let r = r.map_err(|ds| fail(&ds))?;
+    let mut repl = Repl {
+        w,
+        session: r["session"].as_u64().unwrap_or_default(),
+        ended: false,
+        faulted: false,
+    };
+    repl.report(&r);
+    let stdin = std::io::stdin();
+    let prompt = stdin.is_terminal();
+    let mut lines = stdin.lock().lines();
+    while !repl.ended {
+        if prompt {
+            eprint!("(debug) ");
+            let _ = std::io::stderr().flush();
+        }
+        let Some(Ok(line)) = lines.next() else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match repl.command(line) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(ds) => print_diagnostics(&ds),
+        }
+    }
+    if !repl.ended
+        && let Err(ds) = repl.call("debug_end", json!({ "session": repl.session }))
+    {
+        print_diagnostics(&ds);
+    }
+    Ok(if repl.faulted {
+        ExitCode::from(ERROR)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 /// One line per check result: `name: status` with a pass's evidence (and, for random trials,
@@ -1092,6 +1377,16 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             "only `lib` takes `--as`, `--dry-run`, `--force`, `--keep`, `--name` and `--version`",
         ));
     }
+    if (a.replay.is_some()
+        || a.implementation.is_some()
+        || a.max_steps.is_some()
+        || a.timeout_ms.is_some())
+        && cmd.as_str() != "debug"
+    {
+        return Err(usage(
+            "only `debug` takes `--replay`, `--implementation`, `--max-steps` and `--timeout-ms`",
+        ));
+    }
     if cmd == "migrate" {
         if a.codebase.is_some()
             || a.main.is_some()
@@ -1148,6 +1443,30 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
             eval(codebase, a.positional[0].clone())
+        }
+        "debug" => {
+            only_codebase(&a)?;
+            let target = match (a.positional.as_slice(), a.replay) {
+                ([expr], None) => {
+                    if a.implementation.is_some() {
+                        return Err(usage("`--implementation` needs `--replay`"));
+                    }
+                    json!({ "expr": expr })
+                }
+                ([], Some(property)) => {
+                    let mut r = json!({ "property": property });
+                    if let Some(i) = a.implementation {
+                        r["implementation"] = json!(i);
+                    }
+                    json!({ "replay": r })
+                }
+                _ => {
+                    return Err(usage(
+                        "`debug` takes either an expression or `--replay <property>`",
+                    ));
+                }
+            };
+            debug(codebase, target, a.max_steps, a.timeout_ms)
         }
         "build" => {
             no_extra(&a, 0)?;

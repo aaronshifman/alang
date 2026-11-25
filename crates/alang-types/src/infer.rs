@@ -117,10 +117,10 @@ pub(crate) struct Checker<'e> {
     pub watch: Option<Watch>,
 }
 
-/// The lambda at path `at` (as text), and once it is checked: the definition it is in, its
-/// type and its body's row.
+/// The lambda at path `at`, and once it is checked: the definition it is in, its type and its
+/// body's row.
 pub(crate) struct Watch {
-    pub at: String,
+    pub at: AstPath,
     pub found: Option<(String, Ty, Ty)>,
 }
 
@@ -694,7 +694,7 @@ impl<'e> Checker<'e> {
         // The body runs when the innermost arrow is applied: its effects are that arrow's row.
         let body_eff = rows.last().expect("one row per param").clone();
         if let Some(w) = &mut self.watch
-            && w.at == path.to_string()
+            && &w.at == path
         {
             w.found = Some((self.current_def.clone(), fty.clone(), body_eff.clone()));
         }

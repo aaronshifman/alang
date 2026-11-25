@@ -106,7 +106,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         // Without arguments there is nothing to hold for.
         holding: hold && args.is_some(),
         out,
-        reported: [0; 4],
+        reported: Reported::default(),
     };
     let mut m = Machine::new(&prog, &mut io, &config, &mut budget);
     let args = RefCell::new(args);
@@ -166,9 +166,19 @@ pub(crate) struct DebugHook {
     /// Pause until the last argument is applied (replay).
     holding: bool,
     out: Rc<RefCell<CapturedIo>>,
-    /// Output already reported: the lengths of the captured stdout and stderr, and the bytes
-    /// of each dropped past `max_stdout`.
-    reported: [usize; 4],
+    /// Output already reported.
+    reported: Reported,
+}
+
+/// How much of the captured output a report has covered.
+#[derive(Clone, Copy, Default)]
+struct Reported {
+    /// Lengths of the captured stdout and stderr.
+    stdout: usize,
+    stderr: usize,
+    /// Bytes of each dropped past `max_stdout`.
+    stdout_dropped: usize,
+    stderr_dropped: usize,
 }
 
 impl DebugHook {
@@ -177,13 +187,13 @@ impl DebugHook {
     /// counting the bytes dropped since the last report.
     fn report(&mut self, stop: Stop) -> Report {
         let out = self.out.borrow();
-        let [o, e, od, ed] = self.reported;
-        let now = [
-            out.stdout.len(),
-            out.stderr.len(),
-            out.dropped(),
-            out.dropped_stderr(),
-        ];
+        let was = self.reported;
+        let now = Reported {
+            stdout: out.stdout.len(),
+            stderr: out.stderr.len(),
+            stdout_dropped: out.dropped_stdout(),
+            stderr_dropped: out.dropped_stderr(),
+        };
         self.reported = now;
         let text = |s: &str, from: usize, dropped: usize| {
             let mut t = s[from..].to_string();
@@ -194,8 +204,16 @@ impl DebugHook {
         };
         Report {
             stop,
-            stdout: text(&out.stdout, o, now[2] - od),
-            stderr: text(&out.stderr, e, now[3] - ed),
+            stdout: text(
+                &out.stdout,
+                was.stdout,
+                now.stdout_dropped - was.stdout_dropped,
+            ),
+            stderr: text(
+                &out.stderr,
+                was.stderr,
+                now.stderr_dropped - was.stderr_dropped,
+            ),
         }
     }
 

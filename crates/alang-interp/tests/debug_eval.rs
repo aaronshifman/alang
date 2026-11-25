@@ -615,3 +615,46 @@ fn a_probe_s_type_shows_effect_rows() {
     assert_eq!(ty("h"), "(-> a b)");
     assert_eq!(ty("(h x)"), "b");
 }
+
+#[test]
+fn calling_a_parameter_with_its_own_row_and_st_together_is_explained() {
+    let (cb, mut s, _, e) = session_cb("(def ap (fn (h) (h 1)))", "(ap (fn (x) (+ x 1)))");
+    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    for x in [
+        "(let ((r (ref 1))) (h (ref-get r)))",
+        "(let ((v (h 1))) (ref-get (ref v)))",
+    ] {
+        let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, x) else {
+            panic!("{x}")
+        };
+        assert_eq!(ds[0].code, "type.effect_mismatch", "{x}: {ds:?}");
+        assert!(
+            ds[0].path.as_deref().unwrap_or("").starts_with("expr"),
+            "{ds:?}"
+        );
+        let hint = ds[0].hint.as_deref().unwrap_or("");
+        assert!(hint.contains("only known at run time"), "{x}: {ds:?}");
+        assert!(hint.contains("separately"), "{x}: {ds:?}");
+    }
+    // Each on its own runs.
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(h 1)").unwrap(), "2");
+    assert_eq!(
+        eval_at(&cb, &e, &mut s, 0, "(ref-get (ref 2))").unwrap(),
+        "2"
+    );
+}
+
+#[test]
+fn an_effect_is_refused_statically_at_the_entry() {
+    let (cb, mut s, _, e) = session_cb("(def g (fn (n) n))", "(+ 0 (g 1))");
+    // Paused at the entry's first stop: frame 0 is the entry expression's.
+    assert!(s.frame_site(None, 0).unwrap().member.is_none());
+    let r = eval_at(&cb, &e, &mut s, 0, "(println \"x\")");
+    assert!(
+        matches!(&r, Err(DebugError::Diagnostics(ds))
+            if ds[0].code == "debug.eval_effect" && ds[0].message.contains("`io`")),
+        "{r:?}"
+    );
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(g 4)").unwrap(), "4");
+}

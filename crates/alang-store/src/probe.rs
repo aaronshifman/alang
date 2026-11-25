@@ -167,6 +167,17 @@ fn resolve_in_scope(
     }
 }
 
+/// Said instead of the checker's hint when EXPR's row conflicts with a bare row variable: EXPR
+/// both calls a function whose effects are a row variable of the frame's definition (a
+/// parameter, say) and does something else (st, exn). That variable is rigid in the probe, so
+/// the two cannot be combined in one row.
+const OPEN_ROW: &str = "the effects of this frame's function parameters are only known at run time, so debug_eval cannot combine calling one with other effects (st, exn) in one expression; evaluate them separately";
+
+/// Whether `row` (as a diagnostic prints it) is a bare row variable, with no labels: `e`.
+fn bare_row(row: Option<&str>) -> bool {
+    row.is_some_and(|r| !r.is_empty() && !r.starts_with('['))
+}
+
 /// The probe's diagnostics `ds`, as the user should see them. Those inside EXPR (at
 /// `expr_path`) are EXPR's, at `expr/…`. The others are EXPR's too when the unchanged member
 /// still checks (`stale` false): they are put at `expr`, saying EXPR conflicts with the
@@ -182,6 +193,11 @@ fn explain(
             let p = d.path.clone().unwrap_or_default();
             if let Some(q) = reprefix(&p, expr_path, "expr") {
                 d.path = Some(q);
+                if d.code == "type.effect_mismatch"
+                    && (bare_row(d.expected.as_deref()) || bare_row(d.actual.as_deref()))
+                {
+                    d.hint = Some(OPEN_ROW.into());
+                }
                 return d;
             }
             if !stale {

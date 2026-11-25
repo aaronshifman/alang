@@ -108,8 +108,8 @@ impl CapturedIo {
         s
     }
 
-    /// The bytes dropped past the limit.
-    pub fn dropped(&self) -> usize {
+    /// The bytes of output dropped past the limit.
+    pub fn dropped_stdout(&self) -> usize {
         self.out_dropped
     }
 

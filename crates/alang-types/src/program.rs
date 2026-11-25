@@ -39,7 +39,8 @@ pub struct Watched {
     /// Its type, as the enclosing definition's scheme is typed: `Gen(i)` for the
     /// definition-wide type parameters (`CheckedDef.tyvars`), `RowGen(j)` for the definition's
     /// quantified row variables; other free row variables are closed, and other free type
-    /// variables are `Unit`.
+    /// variables are `Unit`. Inside a GADT arm, a type the arm knows to be concrete may show
+    /// as the skolem it refines (this only affects display).
     pub ty: Ty,
 }
 
@@ -57,7 +58,7 @@ pub fn check_expr_watching(
 /// Starts watching the lambda at `at`, if any.
 fn watch(ck: &mut Checker, at: Option<&AstPath>) {
     ck.watch = at.map(|p| Watch {
-        at: p.to_string(),
+        at: p.clone(),
         found: None,
     });
 }
@@ -75,12 +76,18 @@ fn finish_watched(
         .as_ref()
         .and_then(|w| w.found.as_ref())
         .filter(|(d, _, _)| d == def);
-    let (body, tyvars, ty) = fin.finish(core, found.map(|(_, t, _)| t));
-    let watched = found.zip(ty).map(|((_, _, row), ty)| Watched {
+    let Some((_, lam, row)) = found else {
+        let (body, tyvars) = fin.finish(core);
+        return (body, tyvars, None);
+    };
+    let (body, tyvars, ty) = fin.finish_with(core, lam);
+    // `row_parts` panics on a non-row; this is always a row `lambda` built (`fresh_row`), and
+    // unification only binds a row variable to a row.
+    let watched = Watched {
         labels: ck.tvs.row_parts(row).0,
         ty,
-    });
-    (body, tyvars, watched)
+    };
+    (body, tyvars, Some(watched))
 }
 
 fn check_expr_watch(

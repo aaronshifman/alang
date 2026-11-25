@@ -156,12 +156,11 @@ fn serve(st: &mut State, own: &mpsc::Sender<Msg>, job: Job, reply: ReplyTo) {
         }
         Answer::Later(work) => {
             let own = own.clone();
-            // Shared, so that the reply can still be sent if the thread can't start (a failed
-            // spawn drops its closure).
-            let reply = Arc::new(std::sync::Mutex::new(Some(reply)));
-            let theirs = reply.clone();
+            // The reply is handed over once the thread has started, so that it can still be
+            // sent if the thread can't start (a failed spawn drops its closure).
+            let (handoff, theirs) = mpsc::sync_channel::<ReplyTo>(1);
             let spawned = st.pool.spawn(move || {
-                let Some(reply) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                let Ok(reply) = theirs.recv() else {
                     return;
                 };
                 match catch_unwind(AssertUnwindSafe(work))
@@ -177,12 +176,16 @@ fn serve(st: &mut State, own: &mpsc::Sender<Msg>, job: Job, reply: ReplyTo) {
                     }
                 }
             });
-            if let Err(e) = spawned
-                && let Some(reply) = reply.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                // The call's log line is lost: `route` logs pooled work when it ends, and this
-                // work never ran.
-                let _ = reply.send(Err(internal(format!("cannot start a run: {e}"))));
+            match spawned {
+                // The buffer holds it, so this never blocks.
+                Ok(()) => {
+                    let _ = handoff.send(reply);
+                }
+                Err(e) => {
+                    // The call's log line is lost: `route` logs pooled work when it ends, and
+                    // this work never ran.
+                    let _ = reply.send(Err(internal(format!("cannot start a run: {e}"))));
+                }
             }
         }
     }

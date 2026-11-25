@@ -251,6 +251,9 @@ fn a_halted_eval_answers_eval_cancelled_with_its_output_so_far() {
         })
     });
     f.running(1);
+    // A slot is held before the run's pre-run halt check: a halt landing in between would
+    // cancel it before it prints. Give the run time to print and reach its sleep.
+    std::thread::sleep(Duration::from_millis(200));
     h.request();
     let ds = t.join().unwrap().unwrap_err();
     assert_eq!(ds[0].code, "eval.cancelled");

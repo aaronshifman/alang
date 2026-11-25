@@ -498,7 +498,7 @@ async fn a_cancelled_eval_stops_and_the_session_carries_on() {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the cancelled eval kept running"
+            "no eval log line within 20 s (the eval kept running, or was never sent)"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

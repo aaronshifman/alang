@@ -337,7 +337,8 @@ pub(crate) fn run(
     let stdin = std::io::stdin();
     let prompt = stdin.is_terminal();
     let mut input = stdin.lock();
-    let mut read_failed = false;
+    // Stdin failed, or the session vanished (idle, stale, evicted): the REPL could not finish.
+    let mut aborted = false;
     let mut buf = Vec::new();
     while !repl.ended {
         if prompt {
@@ -353,7 +354,7 @@ pub(crate) fn run(
                     "cli.read",
                     format!("cannot read a command from stdin: {e}"),
                 )]);
-                read_failed = true;
+                aborted = true;
                 break;
             }
         }
@@ -375,6 +376,7 @@ pub(crate) fn run(
                 && gone(&cmd, repl.faulted, ds)
             {
                 repl.ended = true;
+                aborted = true;
             }
             r
         });
@@ -384,18 +386,23 @@ pub(crate) fn run(
             Err(ds) => print_diagnostics(&for_cli(ds)),
         }
     }
-    // The session's thread lives in the worker's registry, not in the worker: dropping the worker
-    // would not end it, so a session still open is ended here, explicitly.
+    // A session still open is ended here, explicitly: the worker thread is not joined, so the
+    // process could exit before its drop ends the session.
     if !repl.ended
         && let Err(ds) = repl.call("debug_end", json!({ "session": repl.session }))
     {
         print_diagnostics(&for_cli(ds));
     }
-    Ok(if repl.faulted || read_failed {
+    Ok(exit_status(repl.faulted, aborted))
+}
+
+/// 1 if the run faulted or the REPL was cut short (stdin failed, the session vanished), else 0.
+fn exit_status(faulted: bool, aborted: bool) -> ExitCode {
+    if faulted || aborted {
         ExitCode::from(ERROR)
     } else {
         ExitCode::SUCCESS
-    })
+    }
 }
 
 #[cfg(test)]
@@ -404,6 +411,13 @@ mod tests {
 
     fn d(code: &str) -> Vec<Diagnostic> {
         vec![Diagnostic::new(code, "m")]
+    }
+
+    #[test]
+    fn a_fault_or_an_aborted_repl_is_status_1() {
+        assert_eq!(exit_status(false, false), ExitCode::SUCCESS);
+        assert_eq!(exit_status(true, false), ExitCode::from(ERROR));
+        assert_eq!(exit_status(false, true), ExitCode::from(ERROR));
     }
 
     #[test]

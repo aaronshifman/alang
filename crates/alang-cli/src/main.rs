@@ -96,8 +96,8 @@ check, paused at its entry) and reads commands from stdin, one per line: `s` ste
 locals, `p EXPR` / `p@K EXPR` evaluate in frame 0 / K, `q` quit (as does end of input). Errors
 are diagnostics on stderr and the REPL goes on. The program's output is printed before each
 stop (ending in a newline); its stderr shares stderr with the diagnostics. `debug` exits with 0,
-or 1 if the run faulted (or the session could not start); the program's `exit n` is printed as
-`exit n`, not passed on.
+or 1 if the run faulted, the session could not start, stdin could not be read, or the session
+vanished (idle, stale or evicted); the program's `exit n` is printed as `exit n`, not passed on.
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless

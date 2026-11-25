@@ -194,12 +194,13 @@ impl Prepared {
             name: n.clone(),
             hash: *h,
             idx: *i,
+            // The environment's scheme: an assumption in the batch applies to it (plan A11).
             type_text: self
                 .checked
-                .defs
-                .iter()
-                .find(|d| &d.name == n)
-                .map(|d| type_text(&d.scheme.to_surface()))
+                .env
+                .globals
+                .get(n)
+                .map(|s| type_text(&s.to_surface()))
                 .unwrap_or_default(),
             notes: 0,
             matched_notes: Vec::new(),
@@ -210,11 +211,18 @@ impl Prepared {
 
 /// Checks and hashes `forms` against the current namespace minus the names they define.
 pub(crate) fn prepare(conn: &Connection, forms: Vec<TopLevel>) -> Res<Prepared> {
+    prepare_assuming(conn, forms, &[])
+}
+
+/// `prepare`, with the definitions `assumed` (in the batch or stored) taken to terminate, as
+/// the batch's `(assume-total …)` forms say (plan A11).
+fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String]) -> Res<Prepared> {
     let exclude: Vec<(Kind, String)> = forms
         .iter()
         .map(|f| (kind_of(f), f.name().to_string()))
         .collect();
-    let view = load_view(conn, &exclude).map_err(one)?;
+    let mut view = load_view(conn, &exclude).map_err(one)?;
+    view.env.assumed = assumed.iter().cloned().collect();
     let checked = check_program(&view.env, &forms)?;
     let batch = hash_batch(&checked, &forms, &view).map_err(|e| one(hash_error(e)))?;
     Ok(Prepared {
@@ -1195,6 +1203,19 @@ impl Codebase {
                 );
             }
         }
+        // An assumption names a definition of the batch or a stored one.
+        for a in &assumes {
+            let in_batch = code
+                .iter()
+                .any(|f| kind_of(f) == Kind::Term && f.name() == a.name);
+            if !in_batch
+                && get_name(&self.conn, Kind::Term, &a.name)
+                    .map_err(one)?
+                    .is_none()
+            {
+                errs.push(crate::assume::unknown(&a.name));
+            }
+        }
         if !errs.is_empty() {
             return Err(errs);
         }
@@ -1202,10 +1223,28 @@ impl Codebase {
         let mut items = Vec::new();
         let mut refines = Vec::new();
         if !code.is_empty() || (props.is_empty() && assumes.is_empty()) {
-            let p = prepare(&tx, code)?;
+            // The batch's assumptions apply to its own code (plan A11).
+            let assumed: Vec<String> = assumes.iter().map(|a| a.name.clone()).collect();
+            let p = prepare_assuming(&tx, code, &assumed)?;
             store(&tx, &p).map_err(one)?;
             bind(&tx, &p, "define").map_err(one)?;
             items = p.items();
+        }
+        // After the code they are about, before the properties that may rely on them. A todo
+        // the re-check makes stays stored, as in `update`.
+        let (mut moved, mut todo) = (Vec::new(), Vec::new());
+        for a in &assumes {
+            let m = crate::assume::define_assumption(&tx, &a.name, &mut moved, &mut todo)
+                .map_err(one)?;
+            items.push(Item {
+                kind: Kind::Assumption,
+                name: a.name.clone(),
+                hash: m.hash,
+                idx: m.idx,
+                type_text: String::new(),
+                notes: 0,
+                matched_notes: Vec::new(),
+            });
         }
         if !props.is_empty() {
             let view = load_view(&tx, &[]).map_err(one)?;
@@ -1238,33 +1277,6 @@ impl Codebase {
                     .map_err(one)?;
                 }
                 items.push(p.item());
-            }
-        }
-        // After the code they are about. A todo the re-check makes stays stored, as in `update`.
-        let (mut moved, mut todo) = (Vec::new(), Vec::new());
-        for a in &assumes {
-            let m = crate::assume::define_assumption(&tx, &a.name, &mut moved, &mut todo)
-                .map_err(one)?;
-            items.push(Item {
-                kind: Kind::Assumption,
-                name: a.name.clone(),
-                hash: m.hash,
-                idx: m.idx,
-                type_text: String::new(),
-                notes: 0,
-                matched_notes: Vec::new(),
-            });
-        }
-        if !assumes.is_empty() {
-            // The assumptions may have changed the batch's own types, and moved its members.
-            let view = load_view(&tx, &[]).map_err(one)?;
-            for i in items.iter_mut().filter(|i| i.kind == Kind::Term) {
-                if let Some(m) = view.terms.get(&i.name) {
-                    (i.hash, i.idx) = (m.hash, m.idx);
-                }
-                if let Some(s) = view.env.globals.get(&i.name) {
-                    i.type_text = type_text(&s.to_surface());
-                }
             }
         }
         tx.commit().map_err(|e| one(internal(e)))?;

@@ -342,3 +342,91 @@ fn upgrading_a_library_that_drops_an_assumed_definition_puts_its_users_in_todo()
     assert!(t[0].reason.starts_with("lib.removed"), "{}", t[0].reason);
     assert!(c.assumptions().unwrap().is_empty());
 }
+
+const PURE_USER: &str = "(def use-down : (-> Int (! [] Int)) (fn (n) (+ 1 (down n))))";
+
+#[test]
+fn an_assumption_applies_within_its_own_batch() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let d = c
+        .define(&format!(
+            "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assume-total down)\n{PURE_USER}"
+        ))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(ty(&c, "use-down"), "(-> Int Int)");
+    let down = d
+        .items
+        .iter()
+        .find(|i| i.name == "down" && i.kind == Kind::Term)
+        .unwrap();
+    assert_eq!(down.type_text, "(-> Int Int)");
+    // The stored type and hash are unchanged (A11): unassume puts div back.
+    let e = c.unassume("down").unwrap();
+    assert!(e.todo.iter().any(|t| t.name == "use-down"), "{e:?}");
+}
+
+#[test]
+fn an_assumption_about_a_stored_term_applies_to_code_in_its_batch() {
+    let mut c = with_down();
+    c.define(&format!("(assume-total down)\n{PURE_USER}"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(ty(&c, "use-down"), "(-> Int Int)");
+}
+
+#[test]
+fn a_spec_with_a_closed_row_sees_an_assumption_in_its_batch() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let d = c
+        .define(
+            "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assume-total down)\n\
+             (spec down : (-> Int (! [] Int)) (prop zero (fn (n) (eq (down 0) 0))))",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(d.items.iter().any(|i| i.kind == Kind::Spec));
+}
+
+#[test]
+fn an_assumption_about_nothing_in_the_batch_or_store_is_still_unknown() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let e = c.define("(assume-total nope)\n(def k 1)").unwrap_err();
+    assert_eq!(e[0].code, "effect.assume_unknown");
+    assert!(c.ls("k").unwrap().is_empty());
+}
+
+#[test]
+fn a_library_with_an_assumption_and_a_pure_user_packs_and_installs() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!(
+        "(namespace mylib)\n(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assume-total down)\n{PURE_USER}"
+    ))
+    .unwrap();
+    let b = c.pack("mylib", None, Some("1.0.0")).unwrap();
+    let mut d = Codebase::open_in_memory().unwrap();
+    d.install(&b, Some("lib.m"), "test")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(ty(&d, "lib.m.use-down"), "(-> Int Int)");
+}
+
+#[test]
+fn define_reports_every_item_with_the_batch_assumption_applied() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let d = c
+        .define(
+            "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assume-total down)\n\
+             (law same (fn (n) (eq (down n) (down n))))",
+        )
+        .unwrap();
+    for i in &d.items {
+        let now = c
+            .ls(&i.name)
+            .unwrap()
+            .into_iter()
+            .find(|j| j.kind == i.kind && j.name == i.name)
+            .unwrap();
+        assert_eq!(
+            (i.hash, i.idx, &i.type_text),
+            (now.hash, now.idx, &now.type_text)
+        );
+        assert!(!i.type_text.contains("div"), "{i:?}");
+    }
+}

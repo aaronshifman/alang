@@ -438,3 +438,22 @@ fn import_reports_what_it_put_in_todo() {
         "{out}"
     );
 }
+
+#[test]
+fn a_current_image_with_an_assumption_and_a_pure_user_migrates() {
+    let dir = temp("assume");
+    let old = dir.join("old.alang");
+    {
+        let mut c = Codebase::open(&old).unwrap();
+        c.define(
+            "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assume-total down)\n\
+             (def use-down : (-> Int (! [] Int)) (fn (n) (+ 1 (down n))))",
+        )
+        .unwrap();
+    }
+    let new = dir.join("new.alang");
+    migrate_ok(&old, &new);
+    let c = Codebase::open(&new).unwrap();
+    assert_eq!(c.assumptions().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

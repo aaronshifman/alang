@@ -106,6 +106,10 @@ struct Pending {
 /// diagnostic is returned and nothing is added.
 pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagnostic>> {
     let mut env = env.clone();
+    // Assumptions about definitions outside the batch apply from the start.
+    for n in env.assumed.clone() {
+        env.assume_total(&n);
+    }
     let datas: Vec<DataDecl> = forms
         .iter()
         .filter_map(|f| match f {
@@ -402,6 +406,10 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         if !p.effects.is_empty() {
             out_env.effects.insert(p.name.clone(), p.effects);
         }
+        // The checked definition keeps its own rows (A11); the environment applies the claim.
+        if out_env.assumed.contains(&p.name) {
+            out_env.assume_total(&p.name);
+        }
         checked.push(CheckedDef {
             name: p.name,
             scheme,
@@ -631,6 +639,24 @@ fn close_group(
             ty: fin.scheme_ty(&p.ty),
         };
         ck.batch.insert(d.name.clone(), scheme);
+    }
+    // Later groups see an assumed member as `Env::assume_total` shows a stored one (A11). Its
+    // own scheme and evaluation labels, in `pending`, are unchanged.
+    for (_, d) in members {
+        if !env.assumed.contains(&d.name) || failed.contains(&d.name) {
+            continue;
+        }
+        if let Some(s) = ck.batch.get(&d.name) {
+            let zonked = Scheme {
+                ty: ck.tvs.zonk(&s.ty),
+                ..s.clone()
+            };
+            ck.batch
+                .insert(d.name.clone(), crate::effects::strip_div(&zonked));
+        }
+        if let Some(l) = ck.effects_done.get_mut(&d.name) {
+            *l = l.minus(Labels::DIV);
+        }
     }
 }
 

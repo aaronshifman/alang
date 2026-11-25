@@ -238,17 +238,7 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     // An assumption that applies removes `div` from its term's rows (plan A11), and from what
     // evaluating it does; the stored type and hash are unchanged.
     for name in crate::assume::active(conn)? {
-        if let Some(s) = env.globals.get(&name) {
-            let stripped = alang_types::strip_div(s);
-            env.globals.insert(name.clone(), stripped);
-        }
-        if let Some(l) = env.effects.get(&name).map(|l| l.minus(Labels::DIV)) {
-            if l.is_empty() {
-                env.effects.remove(&name);
-            } else {
-                env.effects.insert(name, l);
-            }
-        }
+        env.assume_total(&name);
     }
     Ok(View {
         env,

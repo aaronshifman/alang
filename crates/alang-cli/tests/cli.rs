@@ -1808,3 +1808,27 @@ fn assumptions_lists_each_claim_with_its_state() {
     assert_eq!(o.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const ASSUMED: &str = "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assume-total down)\n\
+                       (def use-down : (-> Int (! [] Int)) (fn (n) (+ 1 (down n))))\n";
+
+#[test]
+fn an_assumption_and_its_pure_user_survive_export_and_import() {
+    let dir = temp_dir("assume-roundtrip");
+    let src = dir.join("a.al");
+    std::fs::write(&src, ASSUMED).unwrap();
+    let db = dir.join("a.db").to_str().unwrap().to_string();
+    let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let tree = dir.join("tree").to_str().unwrap().to_string();
+    let o = alang(&["export", "--codebase", &db, &tree]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let db2 = dir.join("b.db").to_str().unwrap().to_string();
+    let o = alang(&["import", "--codebase", &db2, &tree]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let c = alang_store::Codebase::open(&db2).unwrap();
+    let ls = c.ls("use-down").unwrap();
+    assert_eq!(ls[0].type_text, "(-> Int Int)");
+    assert_eq!(c.assumptions().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

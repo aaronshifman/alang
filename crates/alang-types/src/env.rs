@@ -1,6 +1,6 @@
 //! What is known when checking a batch of definitions: types, constructors, built-ins, globals.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::effects::Labels;
 use crate::ty::{Scheme, Ty};
@@ -112,6 +112,9 @@ pub struct Env {
     pub globals: BTreeMap<String, Scheme>,
     /// Evaluation labels of non-value globals, only when non-empty.
     pub effects: BTreeMap<String, Labels>,
+    /// Definitions assumed total (`assume-total`, plan A11) in the batch being checked: users
+    /// see their result spines, and what evaluating them does, without `div`.
+    pub assumed: BTreeSet<String>,
 }
 
 impl Env {
@@ -127,10 +130,27 @@ impl Env {
             builtins: BTreeMap::new(),
             globals: BTreeMap::new(),
             effects: BTreeMap::new(),
+            assumed: BTreeSet::new(),
         };
         crate::prelude::add_prelude(&mut env);
         env.builtins = crate::builtins::builtin_schemes(&env);
         env
+    }
+
+    /// Applies the assumption that `name` terminates to its entry, if it has one: `div` leaves
+    /// its result spine and its evaluation labels. Its stored scheme is not changed.
+    pub fn assume_total(&mut self, name: &str) {
+        if let Some(s) = self.globals.get(name) {
+            let stripped = crate::effects::strip_div(s);
+            self.globals.insert(name.to_string(), stripped);
+        }
+        if let Some(l) = self.effects.get(name).map(|l| l.minus(Labels::DIV)) {
+            if l.is_empty() {
+                self.effects.remove(name);
+            } else {
+                self.effects.insert(name.to_string(), l);
+            }
+        }
     }
 
     pub fn data(&self, name: &str) -> Option<&DataInfo> {

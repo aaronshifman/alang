@@ -100,8 +100,8 @@ or 1 if the run faulted, the session could not start, stdin could not be read, o
 vanished (idle, stale or evicted); the program's `exit n` is printed as `exit n`, not passed on.
 
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
-`eval` and `build` need an existing one. `check` runs specs and laws and exits with 1 unless
-every property passed. `--exhaustive` runs each property on every input up to a size that
+`eval` and `build` need an existing one. `check` runs specs and laws (without a name, not those
+of installed libraries) and exits with 1 unless every property passed. `--exhaustive` runs each property on every input up to a size that
 grows until the time (30 s) runs out.
 
 `lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is. `lock` on a definition also locks its `(assume-total NAME)` claim. `assumptions` lists those claims, one `NAME<TAB>current|stale` line each, with `<TAB>locked` or `<TAB>drifted` when locked.

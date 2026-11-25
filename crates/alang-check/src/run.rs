@@ -138,15 +138,18 @@ pub struct CheckResult {
 pub enum Scope {
     /// Runs the properties without a cached result. Results known without a run (cached ones,
     /// `Unimplemented`, `TypeMismatch` and `Effectful`) are omitted; `todo` lists the last three.
+    /// Like `Touched` and `All`, it leaves out properties inside mounted libraries: those are
+    /// the library's own, read-only and checked where it is built, and an image holds many
+    /// (std); only `Named` reaches them.
     Stale,
     /// After a mutation of these names: runs what `Stale` runs, and also reports the results
     /// known without a run of each property whose owner (a spec's target, or the law) or own
     /// name is listed.
     Touched(Vec<String>),
-    /// Every property: known results as they are, the rest run.
+    /// Every property outside mounted libraries: known results as they are, the rest run.
     All,
-    /// A spec's properties (by the definition's name), one property (`target/prop`), or a law;
-    /// reported like `All`.
+    /// A spec's properties (by the definition's name), one property (`target/prop`), or a law,
+    /// library ones included; reported like `All`.
     Named(String),
 }
 
@@ -340,7 +343,11 @@ fn with_implementations<'a>(
 fn select(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
     let props = cb.props()?;
     let Scope::Named(n) = scope else {
-        return Ok(props);
+        let mounts: Vec<String> = cb.libs()?.into_iter().map(|l| l.mount + ".").collect();
+        return Ok(props
+            .into_iter()
+            .filter(|p| !mounts.iter().any(|m| p.name.starts_with(m.as_str())))
+            .collect());
     };
     let chosen: Vec<PropInfo> = props
         .into_iter()

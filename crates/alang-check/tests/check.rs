@@ -498,3 +498,34 @@ fn properties_over_a_namespaced_type_are_checked() {
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].status, Status::Passed, "{:?}", r[0]);
 }
+
+/// A mounted library's properties are its own: `define`'s checks (`Stale`, `Touched`) and a
+/// check of everything (`All`) leave them out, so a big library (std) neither floods the output
+/// nor eats the time budget of the user's properties. `Named` still checks them.
+#[test]
+fn library_properties_run_only_when_named() {
+    let mut lib = Codebase::open_in_memory().unwrap();
+    lib.define(
+        "(namespace m)
+(def one 1)
+(spec one : Int (prop is-one (fn () (eq one 1))))",
+    )
+    .unwrap();
+    let b = lib.pack("m", Some("m"), Some("1.0.0")).unwrap();
+    let mut c = cb(&format!("(def rev (fn (xs) (rev-ref xs)))\n{REV_SPEC}"));
+    c.install(&b, None, "test").unwrap();
+    let names = |rs: Vec<alang_check::CheckResult>| -> Vec<String> {
+        rs.into_iter().map(|r| r.property).collect()
+    };
+    assert_eq!(names(run(&mut c, Scope::Stale)), ["rev/matches"]);
+    assert_eq!(
+        names(run(&mut c, Scope::Touched(vec!["rev".into()]))),
+        ["rev/matches"]
+    );
+    assert_eq!(names(run(&mut c, Scope::All)), ["rev/matches"]);
+    let r = run(&mut c, Scope::Named("lib.m.one".into()));
+    assert_eq!(
+        (r[0].property.as_str(), r[0].status),
+        ("lib.m.one/is-one", Status::Passed)
+    );
+}

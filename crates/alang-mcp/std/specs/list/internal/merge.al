@@ -1,0 +1,2 @@
+(namespace list.internal)
+(spec merge : (forall (k a) (-> (List (Pair k a)) (List (Pair k a)) (! [] (List (Pair k a))))) (prop nil-left (fn (ps) (eq (merge (Nil) ps) ps))) (prop nil-right (fn (ps) (eq (merge ps (Nil)) ps))) (prop sorted (fn (ps qs) (eq (merge (insertion-sort-by-key ps) (insertion-sort-by-key qs)) (insertion-sort-by-key (append ps qs))))) (prop ties (fn (ps qs) (let ((ps (map coarse ps)) (qs (map coarse qs))) (eq (merge (insertion-sort-by-key ps) (insertion-sort-by-key qs)) (insertion-sort-by-key (append ps qs)))))))

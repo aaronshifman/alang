@@ -1,0 +1,17 @@
+== list.range
+total: lo rises by one on every call and the recursion stops once lo >= hi, so there are max(0, hi - lo) calls. lo + 1 cannot overflow, since lo < hi on every recursive call.
+
+== list.internal.merge
+total: every recursive call drops the head of one of its two lists, so the sum of their lengths shrinks by one per call.
+
+== list.internal.merge-sort
+total: only lists of two or more elements recurse, on their first `half` (length / 2 rounded down, at least 1) elements and the rest, both strictly shorter than the list.
+
+== list.sort
+Orders by the builtin `compare`: structural, so constructors order by their position in the data declaration, then by their fields left to right. Stable merge sort, O(n log n). For another order, use `sort-by` with a key (e.g. `(sort-by (fn (x) (- -1 x)) xs)` sorts Ints descending without overflow).
+
+== list.sort-by
+Stable: elements with equal keys keep their input order. The key function is called exactly once per element, left to right, before any comparison.
+
+== list.nth
+0-based. Returns (None) for a negative index or one at or past the end; walks the list, so it is O(i).

@@ -23,7 +23,11 @@ const CREATED: &str = "2026-11-25T00:00:00Z";
 
 /// Every `(assume-total …)` in std, relative to `lib.std.` (plan A15). Each needs a `total:`
 /// note saying why the function terminates.
-const ASSUMPTIONS: &[&str] = &[];
+const ASSUMPTIONS: &[&str] = &[
+    "list.internal.merge",
+    "list.internal.merge-sort",
+    "list.range",
+];
 
 /// Exported terms that may keep `div`, relative to `lib.std.`, with the reason (plan A15).
 const DIVERGENT: &[(&str, &str)] = &[];
@@ -37,7 +41,11 @@ const LAW_TARGETS: &[(&str, &str)] = &[];
 
 /// Subjects, relative to `lib.std.`, where no mutant runs (nothing to mutate), with the reason
 /// (plan A14). Any other subject with no mutant run fails the gate.
-const NO_MUTANTS: &[(&str, &str)] = &[];
+const NO_MUTANTS: &[(&str, &str)] = &[(
+    "list.sort-by",
+    "decorate, merge-sort, undecorate: no literal, condition or operator, and every variable \
+     or argument swap changes its type; the algorithm is internal.merge-sort, which has a spec",
+)];
 
 fn dir(sub: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(sub)

@@ -1,0 +1,2 @@
+(namespace list)
+(spec unzip : (forall (a b) (-> (List (Pair a b)) (! [] (Pair (List a) (List b))))) (prop example (fn () (eq (unzip (Cons (Pair 1 7) (Cons (Pair 2 8) (Nil)))) (Pair (Cons 1 (Cons 2 (Nil))) (Cons 7 (Cons 8 (Nil))))))) (prop lengths (fn (ps) (match (unzip ps) ((Pair xs ys) (if (eq (length xs) (length ps)) (eq (length ys) (length ps)) false))))) (prop rezips (fn (ps) (eq (match (unzip ps) ((Pair xs ys) (zip xs ys))) ps))))

@@ -1,0 +1,282 @@
+; std.list: the immutable singly linked list and its operations.
+; HOFs take the function first (plan A9) and call it left to right.
+(namespace std.list)
+
+(data (List a) (Nil) (Cons a (List a)))
+
+; ---------------------------------------------------------------- length, append, reverse
+
+(spec length : (forall (a) (-> (List a) (! [] Int)))
+  (prop nil (fn () (eq (length (the (List Int) (Nil))) 0)))
+  (prop cons (fn (x xs) (eq (length (Cons x xs)) (+ 1 (length xs)))))
+  (prop three (fn () (eq (length (Cons 7 (Cons 8 (Cons 9 (Nil))))) 3))))
+(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))
+
+(spec append : (forall (a) (-> (List a) (List a) (! [] (List a))))
+  (prop nil (fn (ys) (eq (append (Nil) ys) ys)))
+  (prop nil-right (fn (xs) (eq (append xs (Nil)) xs)))
+  (prop cons (fn (x xs ys) (eq (append (Cons x xs) ys) (Cons x (append xs ys)))))
+  (prop length-adds (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys)))))
+  (prop example (fn () (eq (append (Cons 1 (Cons 2 (Nil))) (Cons 3 (Nil)))
+                           (Cons 1 (Cons 2 (Cons 3 (Nil))))))))
+(def append (fn (xs ys) (match xs ((Nil) ys) ((Cons x r) (Cons x (append r ys))))))
+
+(spec reverse : (forall (a) (-> (List a) (! [] (List a))))
+  (prop nil (fn () (eq (reverse (the (List Int) (Nil))) (Nil))))
+  (prop involutive (fn (xs) (eq (reverse (reverse xs)) xs)))
+  (prop cons (fn (x xs) (eq (reverse (Cons x xs)) (append (reverse xs) (Cons x (Nil))))))
+  (prop example (fn () (eq (reverse (Cons 1 (Cons 2 (Cons 3 (Nil)))))
+                           (Cons 3 (Cons 2 (Cons 1 (Nil))))))))
+(def reverse (fn (xs) (fold (fn (acc x) (Cons x acc)) (Nil) xs)))
+
+; ---------------------------------------------------------------- map, filter, folds
+
+(spec map : (forall (a b e) (-> (-> a (! e b)) (List a) (! e (List b))))
+  (prop nil (fn () (eq (map (fn (x) (+ x 1)) (Nil)) (Nil))))
+  (prop cons (fn (x xs) (eq (map (fn (y) (* y 2)) (Cons x xs))
+                            (Cons (* x 2) (map (fn (y) (* y 2)) xs)))))
+  (prop length (fn (xs) (eq (length (map (fn (y) (- y 1)) xs)) (length xs)))))
+(def map (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (let ((y (f x))) (Cons y (map f r)))))))
+
+(spec filter : (forall (a e) (-> (-> a (! e Bool)) (List a) (! e (List a))))
+  (prop nil (fn () (eq (filter (fn (y) (> y 0)) (Nil)) (Nil))))
+  (prop cons (fn (x xs) (eq (filter (fn (y) (> y 0)) (Cons x xs))
+                            (if (> x 0)
+                                (Cons x (filter (fn (y) (> y 0)) xs))
+                                (filter (fn (y) (> y 0)) xs)))))
+  (prop example (fn () (eq (filter (fn (y) (> y 1)) (Cons 1 (Cons 2 (Cons 0 (Cons 3 (Nil))))))
+                           (Cons 2 (Cons 3 (Nil)))))))
+(def filter (fn (p xs) (match xs ((Nil) (Nil))
+  ((Cons x r) (if (p x) (Cons x (filter p r)) (filter p r))))))
+
+(spec fold : (forall (a b e) (-> (-> b a (! e b)) b (List a) (! e b)))
+  (prop nil (fn (z) (eq (fold (fn (acc x) (- acc x)) z (Nil)) z)))
+  (prop cons (fn (z x xs) (eq (fold (fn (acc y) (- acc y)) z (Cons x xs))
+                              (fold (fn (acc y) (- acc y)) (- z x) xs))))
+  (prop example (fn () (eq (fold (fn (acc y) (- acc y)) 10 (Cons 1 (Cons 2 (Nil)))) 7))))
+(def fold (fn (f acc xs) (match xs ((Nil) acc) ((Cons x r) (fold f (f acc x) r)))))
+
+(spec fold-right : (forall (a b e) (-> (-> a b (! e b)) b (List a) (! e b)))
+  (prop nil (fn (z) (eq (fold-right (fn (x acc) (- x acc)) z (Nil)) z)))
+  (prop cons (fn (z x xs) (eq (fold-right (fn (y acc) (- y acc)) z (Cons x xs))
+                              (- x (fold-right (fn (y acc) (- y acc)) z xs)))))
+  (prop example (fn () (eq (fold-right (fn (y acc) (- y acc)) 10 (Cons 1 (Cons 2 (Nil)))) 9))))
+(def fold-right (fn (f z xs) (match xs ((Nil) z) ((Cons x r) (f x (fold-right f z r))))))
+; Inside a spec its subject is used at Int, so laws state what needs another instance.
+(law fold-right-rebuilds (fn (xs) (eq (fold-right (fn (x acc) (Cons x acc)) (Nil) xs) xs)))
+
+; ---------------------------------------------------------------- indexing
+
+(spec nth : (forall (a) (-> (List a) Int (! [] (Option a))))
+  (prop at (fn (xs x ys) (eq (nth (append xs (Cons x ys)) (length xs)) (Some x))))
+  (prop negative (fn (xs n) (eq (nth xs (if (< n 0) n (- -1 n))) (None))))
+  (prop past-end (fn (xs ys) (eq (nth xs (+ (length xs) (length ys))) (None))))
+  (prop example (fn () (eq (nth (Cons 4 (Cons 5 (Cons 6 (Nil)))) 1) (Some 5)))))
+; A negative i never reaches 0 before the list ends, so it needs no test of its own.
+(def nth (fn (xs i) (match xs ((Nil) (None)) ((Cons x r) (if (eq i 0) (Some x) (nth r (- i 1)))))))
+
+(spec take : (forall (a) (-> (List a) Int (! [] (List a))))
+  (prop with-drop (fn (xs n) (eq (append (take xs n) (drop xs n)) xs)))
+  (prop length (fn (xs n) (eq (length (take xs n))
+                              (if (<= n 0) 0 (if (< n (length xs)) n (length xs))))))
+  (prop non-positive (fn (xs n) (eq (take xs (if (> n 0) (- 0 n) n)) (Nil))))
+  (prop whole (fn (xs ys) (eq (take xs (+ (length xs) (length ys))) xs)))
+  (prop example (fn () (eq (take (Cons 1 (Cons 2 (Cons 3 (Nil)))) 2) (Cons 1 (Cons 2 (Nil)))))))
+(def take (fn (xs n) (if (<= n 0) (Nil)
+  (match xs ((Nil) (Nil)) ((Cons x r) (Cons x (take r (- n 1))))))))
+
+(spec drop : (forall (a) (-> (List a) Int (! [] (List a))))
+  (prop with-take (fn (xs n) (eq (append (take xs n) (drop xs n)) xs)))
+  (prop length (fn (xs n) (eq (length (drop xs n))
+                              (- (length xs) (if (<= n 0) 0 (if (< n (length xs)) n (length xs)))))))
+  (prop non-positive (fn (xs n) (eq (drop xs (if (> n 0) (- 0 n) n)) xs)))
+  (prop past-end (fn (xs ys) (eq (drop xs (+ (length xs) (length ys))) (Nil))))
+  (prop example (fn () (eq (drop (Cons 1 (Cons 2 (Cons 3 (Nil)))) 2) (Cons 3 (Nil))))))
+(def drop (fn (xs n) (if (<= n 0) xs
+  (match xs ((Nil) (Nil)) ((Cons _ r) (drop r (- n 1)))))))
+
+; ---------------------------------------------------------------- zip, unzip, range
+
+; n when n <= 0, else -n: a value a short length can be added to without overflow.
+(def internal.low (fn (n) (if (> n 0) (- 0 n) n)))
+
+(spec zip : (forall (a b) (-> (List a) (List b) (! [] (List (Pair a b)))))
+  (prop length (fn (xs ys) (eq (length (zip xs ys))
+                               (if (< (length xs) (length ys)) (length xs) (length ys)))))
+  (prop unzips (fn (xs ys)
+    (let ((m (if (< (length xs) (length ys)) (length xs) (length ys))))
+      (eq (unzip (zip xs ys)) (Pair (take xs m) (take ys m))))))
+  (prop example (fn () (eq (zip (Cons 1 (Cons 2 (Nil))) (Cons 7 (Cons 8 (Cons 9 (Nil)))))
+                           (Cons (Pair 1 7) (Cons (Pair 2 8) (Nil)))))))
+(def zip (fn (xs ys) (match xs ((Nil) (Nil))
+  ((Cons x r) (match ys ((Nil) (Nil)) ((Cons y s) (Cons (Pair x y) (zip r s))))))))
+
+(spec unzip : (forall (a b) (-> (List (Pair a b)) (! [] (Pair (List a) (List b)))))
+  (prop rezips (fn (ps) (eq (match (unzip ps) ((Pair xs ys) (zip xs ys))) ps)))
+  (prop lengths (fn (ps) (match (unzip ps) ((Pair xs ys)
+    (if (eq (length xs) (length ps)) (eq (length ys) (length ps)) false)))))
+  (prop example (fn () (eq (unzip (Cons (Pair 1 7) (Cons (Pair 2 8) (Nil))))
+                           (Pair (Cons 1 (Cons 2 (Nil))) (Cons 7 (Cons 8 (Nil))))))))
+(def unzip (fn (ps) (match ps ((Nil) (Pair (Nil) (Nil)))
+  ((Cons p r) (match p ((Pair x y) (match (unzip r) ((Pair xs ys) (Pair (Cons x xs) (Cons y ys))))))))))
+
+; Lengths come from generated lists, so the ranges stay small; `low` keeps lo + length from
+; overflowing (the `top` example covers the high end).
+(spec range : (-> Int Int (! [] (List Int)))
+  (prop length (fn (n xs) (let ((lo (internal.low n)))
+    (eq (length (range lo (+ lo (length xs)))) (length xs)))))
+  (prop empty (fn (n xs) (let ((lo (internal.low n))) (eq (range (+ lo (length xs)) lo) (Nil)))))
+  (prop cons (fn (n xs) (let ((lo (internal.low n)) (hi (+ (internal.low n) (+ 1 (length xs)))))
+    (eq (range lo hi) (Cons lo (range (+ lo 1) hi))))))
+  (prop at (fn (n xs ys) (let ((lo (internal.low n)) (hi (+ (internal.low n) (+ (length xs) (+ 1 (length ys))))))
+    (eq (nth (range lo hi) (length xs)) (Some (+ lo (length xs)))))))
+  (prop example (fn () (eq (range -1 2) (Cons -1 (Cons 0 (Cons 1 (Nil)))))))
+  (prop top (fn () (eq (range 4611686018427387902 4611686018427387903)
+                       (Cons 4611686018427387902 (Nil))))))
+; total: lo rises by one per call until it reaches hi (no overflow: lo < hi on each call).
+(def range (fn (lo hi) (if (>= lo hi) (Nil) (Cons lo (range (+ lo 1) hi)))))
+(assume-total range)
+
+; ---------------------------------------------------------------- searching
+
+(spec any : (forall (a e) (-> (-> a (! e Bool)) (List a) (! e Bool)))
+  (prop nil (fn () (eq (any (fn (y) (> y 0)) (Nil)) false)))
+  (prop cons (fn (x xs) (eq (any (fn (y) (> y 0)) (Cons x xs))
+                            (if (> x 0) true (any (fn (y) (> y 0)) xs)))))
+  (prop examples (fn () (if (any (fn (y) (> y 2)) (Cons 1 (Cons 3 (Nil))))
+                            (not (any (fn (y) (> y 5)) (Cons 1 (Cons 3 (Nil)))))
+                            false))))
+(def any (fn (p xs) (match xs ((Nil) false) ((Cons x r) (if (p x) true (any p r))))))
+
+(spec all : (forall (a e) (-> (-> a (! e Bool)) (List a) (! e Bool)))
+  (prop nil (fn () (eq (all (fn (y) (> y 0)) (Nil)) true)))
+  (prop cons (fn (x xs) (eq (all (fn (y) (> y 0)) (Cons x xs))
+                            (if (> x 0) (all (fn (y) (> y 0)) xs) false))))
+  (prop examples (fn () (if (all (fn (y) (> y 0)) (Cons 1 (Cons 3 (Nil))))
+                            (not (all (fn (y) (> y 2)) (Cons 1 (Cons 3 (Nil)))))
+                            false))))
+(def all (fn (p xs) (match xs ((Nil) true) ((Cons x r) (if (p x) (all p r) false)))))
+
+(spec find : (forall (a e) (-> (-> a (! e Bool)) (List a) (! e (Option a))))
+  (prop nil (fn () (eq (find (fn (y) (> y 0)) (Nil)) (None))))
+  (prop cons (fn (x xs) (eq (find (fn (y) (> y 0)) (Cons x xs))
+                            (if (> x 0) (Some x) (find (fn (y) (> y 0)) xs)))))
+  (prop skips (fn (xs ys) (let ((no (filter (fn (y) (<= y 0)) xs)))
+    (eq (find (fn (y) (> y 0)) (append no ys)) (find (fn (y) (> y 0)) ys)))))
+  (prop first (fn () (eq (find (fn (y) (> y 1)) (Cons 1 (Cons 3 (Cons 2 (Nil))))) (Some 3)))))
+(def find (fn (p xs) (match xs ((Nil) (None)) ((Cons x r) (if (p x) (Some x) (find p r))))))
+
+; ---------------------------------------------------------------- concat, partition
+
+(spec concat : (forall (a) (-> (List (List a)) (! [] (List a))))
+  (prop nil (fn () (eq (concat (the (List (List Int)) (Nil))) (Nil))))
+  (prop cons (fn (xs xss) (eq (concat (Cons xs xss)) (append xs (concat xss)))))
+  (prop example (fn () (eq (concat (Cons (Cons 1 (Nil)) (Cons (Nil) (Cons (Cons 2 (Cons 3 (Nil))) (Nil)))))
+                           (Cons 1 (Cons 2 (Cons 3 (Nil))))))))
+(def concat (fn (xss) (match xss ((Nil) (Nil)) ((Cons xs r) (append xs (concat r))))))
+
+(spec concat-map : (forall (a b e) (-> (-> a (! e (List b))) (List a) (! e (List b))))
+  (prop is-concat-of-map (fn (xs) (eq (concat-map (fn (x) (Cons x (Cons (* x 2) (Nil)))) xs)
+                                      (concat (map (fn (x) (Cons x (Cons (* x 2) (Nil)))) xs)))))
+  (prop example (fn () (eq (concat-map (fn (x) (range 0 x)) (Cons 2 (Cons 0 (Cons 1 (Nil)))))
+                           (Cons 0 (Cons 1 (Cons 0 (Nil))))))))
+(def concat-map (fn (f xs) (match xs ((Nil) (Nil))
+  ((Cons x r) (let ((ys (f x))) (append ys (concat-map f r)))))))
+
+(spec partition : (forall (a e) (-> (-> a (! e Bool)) (List a) (! e (Pair (List a) (List a)))))
+  (prop filters (fn (xs) (eq (partition (fn (y) (> y 0)) xs)
+                             (Pair (filter (fn (y) (> y 0)) xs) (filter (fn (y) (not (> y 0))) xs)))))
+  (prop example (fn () (eq (partition (fn (y) (> y 1)) (Cons 1 (Cons 2 (Cons 0 (Cons 3 (Nil))))))
+                           (Pair (Cons 2 (Cons 3 (Nil))) (Cons 1 (Cons 0 (Nil))))))))
+(def partition (fn (p xs) (match xs ((Nil) (Pair (Nil) (Nil)))
+  ((Cons x r) (let ((keep (p x))) (match (partition p r) ((Pair ys ns)
+    (if keep (Pair (Cons x ys) ns) (Pair ys (Cons x ns))))))))))
+
+; ---------------------------------------------------------------- sorting
+
+; Models (structural, so obviously right): insertion sort by `compare`, and a stable
+; insertion sort of (Pair key x) on keys only. Inserting before the first element that is not
+; smaller keeps earlier elements first among equal keys.
+(def internal.insert (fn (x xs) (match xs ((Nil) (Cons x (Nil)))
+  ((Cons y r) (if (<= (compare x y) 0) (Cons x xs) (Cons y (internal.insert x r)))))))
+(def internal.insertion-sort (fn (xs) (match xs ((Nil) (Nil))
+  ((Cons x r) (internal.insert x (internal.insertion-sort r))))))
+(def internal.insert-by-key (fn (p ps) (match ps ((Nil) (Cons p (Nil)))
+  ((Cons q r) (match p ((Pair k _) (match q ((Pair j _)
+    (if (<= (compare k j) 0) (Cons p ps) (Cons q (internal.insert-by-key p r)))))))))))
+(def internal.insertion-sort-by-key (fn (ps) (match ps ((Nil) (Nil))
+  ((Cons p r) (internal.insert-by-key p (internal.insertion-sort-by-key r))))))
+(def internal.sorted? (fn (xs) (match xs ((Nil) true)
+  ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (<= (compare x y) 0) (internal.sorted? r) false)))))))
+
+; Collapses keys to 0 or 1 so generated (Pair key x) lists have many equal keys.
+(def internal.coarse (fn (p) (match p ((Pair k x) (Pair (if (< k 0) 0 1) x)))))
+
+; Half the length, rounded down, without division (which would add exn).
+(spec internal.half : (forall (a) (-> (List a) (! [] Int)))
+  (prop doubles (fn (xs) (let ((h (internal.half xs)) (n (length xs)))
+    (if (eq (+ h h) n) true (eq (+ (+ h h) 1) n)))))
+  (prop examples (fn () (if (eq (internal.half (Cons 1 (Nil))) 0)
+                            (eq (internal.half (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Nil)))))) 2)
+                            false))))
+(def internal.half (fn (xs) (match xs ((Nil) 0)
+  ((Cons _ r) (match r ((Nil) 0) ((Cons _ s) (+ 1 (internal.half s))))))))
+
+; Merges two key-sorted lists of (Pair key x), comparing keys only; on equal keys the left
+; list's element comes first (what makes merge sort stable).
+(spec internal.merge : (forall (k a) (-> (List (Pair k a)) (List (Pair k a)) (! [] (List (Pair k a)))))
+  (prop sorted (fn (ps qs) (eq (internal.merge (internal.insertion-sort-by-key ps)
+                                               (internal.insertion-sort-by-key qs))
+                               (internal.insertion-sort-by-key (append ps qs)))))
+  (prop ties (fn (ps qs)
+    (let ((ps (map internal.coarse ps)) (qs (map internal.coarse qs)))
+      (eq (internal.merge (internal.insertion-sort-by-key ps) (internal.insertion-sort-by-key qs))
+          (internal.insertion-sort-by-key (append ps qs))))))
+  (prop nil-right (fn (ps) (eq (internal.merge ps (Nil)) ps)))
+  (prop nil-left (fn (ps) (eq (internal.merge (Nil) ps) ps))))
+; total: every call drops the head of one of the two lists.
+(def internal.merge (fn (xs ys) (match xs ((Nil) ys)
+  ((Cons x r) (match ys ((Nil) xs)
+    ((Cons y s) (match x ((Pair k _) (match y ((Pair j _)
+      (if (<= (compare k j) 0)
+          (Cons x (internal.merge r ys))
+          (Cons y (internal.merge xs s)))))))))))))
+(assume-total internal.merge)
+
+(spec internal.merge-sort : (forall (k a) (-> (List (Pair k a)) (! [] (List (Pair k a)))))
+  (prop is-insertion-sort (fn (ps) (eq (internal.merge-sort ps) (internal.insertion-sort-by-key ps))))
+  (prop stable (fn (ps) (let ((ps (map internal.coarse ps)))
+    (eq (internal.merge-sort ps) (internal.insertion-sort-by-key ps))))))
+; total: lists of two or more split into two strictly shorter halves.
+(def internal.merge-sort (fn (ps) (match ps ((Nil) ps)
+  ((Cons _ r) (match r ((Nil) ps)
+    ((Cons _ _) (let ((h (internal.half ps)))
+      (internal.merge (internal.merge-sort (take ps h)) (internal.merge-sort (drop ps h))))))))))
+(assume-total internal.merge-sort)
+
+(spec sort-by : (forall (a k e) (-> (-> a (! e k)) (List a) (! e (List a))))
+  (prop stable (fn (xs) (eq (sort-by (fn (x) (if (< x 0) 0 1)) xs)
+                            (append (filter (fn (x) (< x 0)) xs) (filter (fn (x) (>= x 0)) xs)))))
+  (prop identity (fn (xs) (eq (sort-by (fn (x) x) xs) (sort xs))))
+  (prop descending (fn (xs) (eq (sort-by (fn (x) (- -1 x)) xs) (reverse (sort xs)))))
+  (prop example (fn () (eq (sort-by (fn (x) (- 0 (* x x))) (Cons 1 (Cons -3 (Cons 2 (Cons 3 (Cons -1 (Nil)))))))
+                           (Cons -3 (Cons 3 (Cons 2 (Cons 1 (Cons -1 (Nil))))))))))
+
+(def sort-by (fn (key xs)
+  (map (fn (p) (match p ((Pair _ x) x)))
+       (internal.merge-sort (map (fn (x) (Pair (key x) x)) xs)))))
+
+(spec sort : (forall (a) (-> (List a) (! [] (List a))))
+  (prop sorted (fn (xs) (internal.sorted? (sort xs))))
+  (prop length (fn (xs) (eq (length (sort xs)) (length xs))))
+  (prop permutation (fn (xs) (eq (sort xs) (sort (reverse xs)))))
+  (prop is-insertion-sort (fn (xs) (eq (sort xs) (internal.insertion-sort xs))))
+  (prop example (fn () (eq (sort (Cons 3 (Cons 1 (Cons 2 (Cons 1 (Nil))))))
+                           (Cons 1 (Cons 1 (Cons 2 (Cons 3 (Nil)))))))))
+(def sort (fn (xs) (sort-by (fn (x) x) xs)))
+(refines sort-agrees sort internal.insertion-sort)
+; sort-by is stable on keys of any type; here (Pair key x) sorted on the key.
+(law sort-by-is-stable (fn (ps) (eq (sort-by (fn (p) (match p ((Pair k _) k))) ps)
+                                    (internal.insertion-sort-by-key ps))))
+(law sort-by-ties (fn (ps) (let ((ps (map internal.coarse ps)))
+  (eq (sort-by (fn (p) (match p ((Pair k _) k))) ps) (internal.insertion-sort-by-key ps)))))

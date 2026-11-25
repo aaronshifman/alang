@@ -1,0 +1,2 @@
+(namespace list)
+(spec sort : (forall (a) (-> (List a) (! [] (List a)))) (prop example (fn () (eq (sort (Cons 3 (Cons 1 (Cons 2 (Cons 1 (Nil)))))) (Cons 1 (Cons 1 (Cons 2 (Cons 3 (Nil)))))))) (prop is-insertion-sort (fn (xs) (eq (sort xs) (insertion-sort xs)))) (prop length (fn (xs) (eq (length (sort xs)) (length xs)))) (prop permutation (fn (xs) (eq (sort xs) (sort (reverse xs))))) (prop sorted (fn (xs) (sorted? (sort xs)))))

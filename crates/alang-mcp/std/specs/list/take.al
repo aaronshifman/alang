@@ -1,0 +1,2 @@
+(namespace list)
+(spec take : (forall (a) (-> (List a) Int (! [] (List a)))) (prop example (fn () (eq (take (Cons 1 (Cons 2 (Cons 3 (Nil)))) 2) (Cons 1 (Cons 2 (Nil)))))) (prop length (fn (xs n) (eq (length (take xs n)) (if (<= n 0) 0 (if (< n (length xs)) n (length xs)))))) (prop non-positive (fn (xs n) (eq (take xs (if (> n 0) (- 0 n) n)) (Nil)))) (prop whole (fn (xs ys) (eq (take xs (+ (length xs) (length ys))) xs))) (prop with-drop (fn (xs n) (eq (append (take xs n) (drop xs n)) xs))))

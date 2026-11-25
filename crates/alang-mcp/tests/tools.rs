@@ -226,13 +226,16 @@ fn queries() {
     assert_eq!(f.ok("view", json!({"name": old}))["item"]["hash"], old);
     assert_eq!(f.err("view", json!({"name": "nope"})), "store.not_found");
 
-    assert_eq!(
-        names(&f.ok("dependents", json!({"name": "List"}))["items"]),
-        ["length"]
-    );
+    // This `List` is structurally std's, so it shares that type's member, and std's list
+    // functions depend on it too.
+    let deps = names(&f.ok("dependents", json!({"name": "List"}))["items"]);
+    assert!(deps.iter().any(|n| n == "lib.std.list.map"), "{deps:?}");
+    let own: Vec<&String> = deps.iter().filter(|n| !n.starts_with("lib.")).collect();
+    assert_eq!(own, ["length"]);
+    // Every name of that member is listed.
     assert_eq!(
         names(&f.ok("dependencies", json!({"name": "length"}))["items"]),
-        ["List"]
+        ["List", "lib.std.list.List"]
     );
     assert_eq!(
         names(&f.ok("find", json!({"pattern": "(-> Int Int)"}))["items"]),
@@ -1222,6 +1225,19 @@ fn library_parameters_are_documented() {
     }
 }
 
+/// `assumptions` without std's own claims (`lib.std.…`, listed too), which these tests are
+/// not about.
+fn own_assumptions(f: &Fx) -> Value {
+    let mut a = f.ok("assumptions", json!({}));
+    let rows = a["assumptions"].as_array_mut().unwrap();
+    assert!(
+        rows.iter().any(|r| r["name"] == "lib.std.list.range"),
+        "{rows:?}"
+    );
+    rows.retain(|r| !r["name"].as_str().unwrap().starts_with("lib."));
+    a
+}
+
 const DOWN: &str = "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))";
 
 #[test]
@@ -1234,7 +1250,7 @@ fn assumptions_and_unassume_round_trip() {
     assert_eq!(d["items"][0]["kind"], "assumption", "{d}");
     assert_eq!(ty(&f), json!("(-> Int Int)"));
     assert_eq!(
-        f.ok("assumptions", json!({})),
+        own_assumptions(&f),
         json!({"assumptions": [{"name": "down", "stale": false, "lock": null}]})
     );
     // `update` re-affirms it.
@@ -1245,7 +1261,7 @@ fn assumptions_and_unassume_round_trip() {
     let u = f.ok("unassume", json!({ "name": "down" }));
     assert_eq!(u, json!({"moved": [], "todo": []}));
     assert_eq!(ty(&f), json!("(-> Int (! [div] Int))"));
-    assert_eq!(f.ok("assumptions", json!({})), json!({"assumptions": []}));
+    assert_eq!(own_assumptions(&f), json!({"assumptions": []}));
     assert_eq!(
         f.err("unassume", json!({ "name": "down" })),
         "store.not_found"
@@ -1267,7 +1283,7 @@ fn a_stale_or_locked_assumption_is_listed_so() {
     })
     .unwrap();
     assert_eq!(
-        f.ok("assumptions", json!({})),
+        own_assumptions(&f),
         json!({"assumptions": [{"name": "down", "stale": false, "lock": "locked"}]})
     );
     // The assumption is an item of its own; viewing it shows its lock.
@@ -1288,7 +1304,7 @@ fn a_stale_or_locked_assumption_is_listed_so() {
         "update",
         json!({ "name": "down", "source": "(def down (fn (n) (if (<= n 1) 0 (down (- n 1)))))" }),
     );
-    let a = f.ok("assumptions", json!({}));
+    let a = own_assumptions(&f);
     assert_eq!(a["assumptions"][0]["stale"], true, "{a}");
 }
 

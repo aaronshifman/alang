@@ -1786,12 +1786,25 @@ fn assumptions_lists_each_claim_with_its_state() {
     let db = db.to_str().unwrap();
     let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
     assert!(o.status.success(), "{}", stderr(&o));
+    // std's own claims (lib.std.…) are listed too; this test is about the user's.
+    let own = |o: &Output| -> String {
+        stdout(o)
+            .lines()
+            .filter(|l| !l.starts_with("lib."))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
     let o = alang(&["assumptions", "--codebase", db]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert_eq!(stdout(&o), "down\tcurrent\n");
+    assert!(
+        stdout(&o).contains("lib.std.list.range\tcurrent\n"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(own(&o), "down\tcurrent\n");
     assert!(alang(&["lock", "--codebase", db, "down"]).status.success());
     assert_eq!(
-        stdout(&alang(&["assumptions", "--codebase", db])),
+        own(&alang(&["assumptions", "--codebase", db])),
         "down\tcurrent\tlocked\n"
     );
     assert_eq!(
@@ -1825,7 +1838,14 @@ fn an_assumption_and_its_pure_user_survive_export_and_import() {
     let c = alang_store::Codebase::open(&db2).unwrap();
     let ls = c.ls("use-down").unwrap();
     assert_eq!(ls[0].type_text, "(-> Int Int)");
-    assert_eq!(c.assumptions().unwrap().len(), 1);
+    let own: Vec<String> = c
+        .assumptions()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.name)
+        .filter(|n| !n.starts_with("lib."))
+        .collect();
+    assert_eq!(own, ["down"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

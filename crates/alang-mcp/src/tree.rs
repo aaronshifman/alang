@@ -861,6 +861,79 @@ pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Di
     Ok(out)
 }
 
+/// What `alang export` writes of a codebase.
+pub struct Snapshot {
+    pub sources: Vec<Source>,
+    pub notes: Vec<NoteSet>,
+    pub locks: Vec<alang_store::Lock>,
+    /// Every mounted library, nested ones included.
+    pub libs: Vec<alang_store::Lib>,
+    /// Each top-level mount, packed as it stands (plan D16); nested ones travel inside it.
+    pub bundles: Vec<(String, Bundle)>,
+}
+
+impl Snapshot {
+    /// Gathers what `export` writes of `cb`. Fails with `export.todo_pending` while `todo` has
+    /// entries. Reads only, so it also works on an image opened with `open_legacy`.
+    pub fn of(cb: &alang_store::Codebase) -> Result<Snapshot, Vec<Diagnostic>> {
+        let one = |d| vec![d];
+        let sources = cb.sources().map_err(one)?;
+        let notes = cb.all_notes().map_err(one)?;
+        let locks = cb.locks().map_err(one)?;
+        let libs = cb.libs().map_err(one)?;
+        let mut bundles = Vec::new();
+        for l in &libs {
+            let nested = libs
+                .iter()
+                .any(|o| l.mount.starts_with(&format!("{}.", o.mount)));
+            if !nested {
+                bundles.push((
+                    l.mount.clone(),
+                    cb.pack(&l.mount, Some(&l.name), Some(&l.version))?,
+                ));
+            }
+        }
+        Ok(Snapshot {
+            sources,
+            notes,
+            locks,
+            libs,
+            bundles,
+        })
+    }
+
+    pub fn lock_lines(&self) -> Vec<LockLine> {
+        self.locks
+            .iter()
+            .map(|l| LockLine {
+                kind: l.kind,
+                name: l.name.clone(),
+                at: l.at,
+                locked_at: l.locked_at.clone(),
+                source: l.source.clone(),
+            })
+            .collect()
+    }
+
+    /// Writes the snapshot as an export tree at `dir` (see `write_tree`).
+    pub fn write(&self, dir: &Path) -> Result<(), Vec<Diagnostic>> {
+        let mounts: Vec<String> = self.bundles.iter().map(|(m, _)| m.clone()).collect();
+        check_mount_collisions(&mounts)?;
+        write_tree(
+            &self.sources,
+            &self.notes,
+            &self.lock_lines(),
+            dir,
+            &|tmp| {
+                for (mount, b) in &self.bundles {
+                    write_mount(b, tmp, mount)?;
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
 /// How `define_into` treats what it imports.
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {

@@ -644,77 +644,9 @@ fn find(codebase: PathBuf, pattern: String, docs: bool) -> Result<ExitCode, Exit
     Ok(ExitCode::SUCCESS)
 }
 
-/// What `export` writes of a codebase.
-struct Snapshot {
-    sources: Vec<alang_store::Source>,
-    notes: Vec<alang_store::NoteSet>,
-    locks: Vec<alang_store::Lock>,
-    /// Every mounted library, nested ones included.
-    libs: Vec<alang_store::Lib>,
-    /// Each top-level mount, packed as it stands (plan D16); nested ones travel inside it.
-    bundles: Vec<(String, alang_store::Bundle)>,
-}
-
-impl Snapshot {
-    fn lock_lines(&self) -> Vec<tree::LockLine> {
-        self.locks
-            .iter()
-            .map(|l| tree::LockLine {
-                kind: l.kind,
-                name: l.name.clone(),
-                at: l.at,
-                locked_at: l.locked_at.clone(),
-                source: l.source.clone(),
-            })
-            .collect()
-    }
-
-    /// Writes the snapshot as an export tree at `dir` (see `tree::write_tree`).
-    fn write(&self, dir: &Path) -> Result<(), ExitCode> {
-        let mounts: Vec<String> = self.bundles.iter().map(|(m, _)| m.clone()).collect();
-        tree::check_mount_collisions(&mounts).map_err(|ds| fail(&ds))?;
-        tree::write_tree(
-            &self.sources,
-            &self.notes,
-            &self.lock_lines(),
-            dir,
-            &|tmp| {
-                for (mount, b) in &self.bundles {
-                    tree::write_mount(b, tmp, mount)?;
-                }
-                Ok(())
-            },
-        )
-        .map_err(|ds| fail(&ds))
-    }
-}
-
-/// Gathers what `export` writes of `cb`. Fails with `export.todo_pending` while `todo` has
-/// entries. Reads only, so it also works on an image opened with `open_legacy`.
-fn snapshot(cb: &alang_store::Codebase) -> Result<Snapshot, ExitCode> {
-    let sources = cb.sources().map_err(|d| fail(&[d]))?;
-    let notes = cb.all_notes().map_err(|d| fail(&[d]))?;
-    let locks = cb.locks().map_err(|d| fail(&[d]))?;
-    let libs = cb.libs().map_err(|d| fail(&[d]))?;
-    let mut bundles = Vec::new();
-    for l in &libs {
-        let nested = libs
-            .iter()
-            .any(|o| l.mount.starts_with(&format!("{}.", o.mount)));
-        if !nested {
-            let b = cb
-                .pack(&l.mount, Some(&l.name), Some(&l.version))
-                .map_err(|ds| fail(&ds))?;
-            bundles.push((l.mount.clone(), b));
-        }
-    }
-    Ok(Snapshot {
-        sources,
-        notes,
-        locks,
-        libs,
-        bundles,
-    })
+/// Gathers what `export` writes of `cb` (see `tree::Snapshot::of`).
+fn snapshot(cb: &alang_store::Codebase) -> Result<tree::Snapshot, ExitCode> {
+    tree::Snapshot::of(cb).map_err(|ds| fail(&ds))
 }
 
 fn no_codebase(codebase: &Path) -> ExitCode {
@@ -731,7 +663,7 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     let cb = alang_store::Codebase::open(&codebase).map_err(|d| fail(&[d]))?;
     let snap = snapshot(&cb)?;
     drop(cb);
-    snap.write(&dir)?;
+    snap.write(&dir).map_err(|ds| fail(&ds))?;
     println!("exported {} names to {}", snap.sources.len(), dir.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -748,8 +680,43 @@ fn refuse_existing(codebase: &Path) -> Result<(), ExitCode> {
     Ok(())
 }
 
+fn io_error(code: &str, what: String, e: std::io::Error) -> ExitCode {
+    fail(&[Diagnostic::new(code, format!("{what}: {e}"))])
+}
+
+/// Moves the finished file `tmp` to `codebase`, never replacing a file that appeared there in
+/// the meantime: a hard link fails if the target exists. Where hard links are unsupported, it
+/// checks again and renames.
+fn link_into_place(tmp: &Path, codebase: &Path) -> Result<(), ExitCode> {
+    match std::fs::hard_link(tmp, codebase) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(tmp);
+            refuse_existing(codebase)
+        }
+        Err(_) => {
+            let r = refuse_existing(codebase).and_then(|()| {
+                std::fs::rename(tmp, codebase).map_err(|e| {
+                    io_error(
+                        "import.io",
+                        format!("cannot create `{}`", codebase.display()),
+                        e,
+                    )
+                })
+            });
+            if r.is_err() {
+                let _ = std::fs::remove_file(tmp);
+            }
+            r
+        }
+    }
+}
+
 /// Builds the codebase file `codebase` from the export tree at `dir`, through a temporary file
-/// next to it that is renamed into place only when everything is in.
+/// next to it (claimed, never replaced) that is moved into place only when everything is in.
 fn import_into(
     codebase: &Path,
     dir: &Path,
@@ -764,20 +731,34 @@ fn import_into(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codebase".into());
     let tmp = codebase.with_file_name(format!("{base}.tmp-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    // An empty file opens as a new image.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| {
+            io_error(
+                "import.io",
+                format!("cannot create the temporary file `{}`", tmp.display()),
+                e,
+            )
+        })?;
     let items =
         tree::define_into(&tmp, dir, mounts, sources, notes, locks, opts).map_err(|ds| {
             let _ = std::fs::remove_file(&tmp);
             fail(&ds)
         })?;
-    std::fs::rename(&tmp, codebase).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        fail(&[Diagnostic::new(
-            "import.io",
-            format!("cannot create `{}`: {e}", codebase.display()),
-        )])
-    })?;
+    link_into_place(&tmp, codebase)?;
     Ok(items)
+}
+
+/// Prints one `todo KIND NAME: REASON` line per entry in `codebase`'s todo.
+fn print_todo(codebase: &Path) -> Result<(), ExitCode> {
+    let cb = alang_store::Codebase::open(codebase).map_err(|d| fail(&[d]))?;
+    for t in cb.todo().map_err(|d| fail(&[d]))? {
+        println!("todo {} {}: {}", t.kind.as_str(), t.name, t.reason);
+    }
+    Ok(())
 }
 
 fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
@@ -786,6 +767,7 @@ fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     for i in &items {
         println!("{}", item_line(i));
     }
+    print_todo(&codebase)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -842,14 +824,24 @@ fn migrate(old: PathBuf, new: PathBuf) -> Result<ExitCode, ExitCode> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codebase".into());
-    let dir = new.with_file_name(format!("{base}.migrate-{}", std::process::id()));
+    // The work directory is claimed, so a directory that is not ours is never removed.
+    let dir = new.with_file_name(format!("{base}.migrate"));
+    std::fs::create_dir(&dir).map_err(|e| {
+        io_error(
+            "export.io",
+            format!(
+                "cannot create the work directory `{}` (remove it if no migration is running)",
+                dir.display()
+            ),
+            e,
+        )
+    })?;
     let imported = snap
         .write(&dir)
+        .map_err(|ds| fail(&ds))
         .and_then(|()| import_into(&new, &dir, tree::ImportOptions { migration: Some(m) }));
     let _ = std::fs::remove_dir_all(&dir);
     imported?;
-    let cb = alang_store::Codebase::open(&new).map_err(|d| fail(&[d]))?;
-    let todo = cb.todo().map_err(|d| fail(&[d]))?;
     println!(
         "migrated {} names ({} libraries) from {} to {}",
         snap.sources.len(),
@@ -857,9 +849,7 @@ fn migrate(old: PathBuf, new: PathBuf) -> Result<ExitCode, ExitCode> {
         old.display(),
         new.display()
     );
-    for t in &todo {
-        println!("todo {} {}: {}", t.kind.as_str(), t.name, t.reason);
-    }
+    print_todo(&new)?;
     Ok(ExitCode::SUCCESS)
 }
 

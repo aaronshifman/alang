@@ -226,3 +226,202 @@ fn usage_needs_two_paths() {
     let out = alang(&["migrate", "only-one.alang"]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// Runs `sql` against the legacy image at `p`.
+fn edit(p: &Path, sql: &str) {
+    rusqlite::Connection::open(p)
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+fn migrate_ok(old: &Path, new: &Path) -> String {
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_drifted_lock_stays_drifted_and_a_stale_note_stays_stale() {
+    let d = temp("drifted");
+    let old = legacy_image(&d);
+    // Both point at another member than the name's current one (geo.total's).
+    edit(
+        &old,
+        "UPDATE locks SET at_hash = (SELECT hash FROM names WHERE name = 'geo.total');
+         UPDATE notes SET at_hash = (SELECT hash FROM names WHERE name = 'geo.total');",
+    );
+    let o = Codebase::open_legacy(&old).unwrap();
+    assert_eq!(o.locks().unwrap()[0].state, LockState::Drifted);
+    assert!(o.notes("geo.area").unwrap()[0].stale);
+    drop(o);
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let n = Codebase::open(&new).unwrap();
+    assert_eq!(n.locks().unwrap()[0].state, LockState::Drifted);
+    assert!(n.notes("geo.area").unwrap()[0].stale);
+}
+
+#[test]
+fn a_fresh_note_inside_a_library_is_re_pointed() {
+    let d = temp("libnote");
+    let old = legacy_image(&d);
+    edit(
+        &old,
+        "INSERT INTO notes SELECT 'term', 'lib.std.version', 1, 'The version.', \
+         '2026-11-24T21:51:33Z', hash, idx FROM names WHERE name = 'lib.std.version';
+         INSERT INTO notes SELECT 'term', 'lib.std.version', 2, 'Old.', \
+         '2026-11-24T21:51:33Z', hash, idx FROM names WHERE name = 'geo.total';
+         INSERT INTO note_seq VALUES ('term', 'lib.std.version', 3);",
+    );
+    let o = Codebase::open_legacy(&old).unwrap();
+    let on = o.notes("lib.std.version").unwrap();
+    assert_eq!((on[0].stale, on[1].stale), (false, true));
+    drop(o);
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let n = Codebase::open(&new).unwrap();
+    let nn = n.notes("lib.std.version").unwrap();
+    assert_eq!((nn[0].stale, nn[1].stale), (false, true), "{nn:?}");
+}
+
+/// Every file under `dir`, by relative path, with each 64-digit hex hash replaced by `#`.
+fn tree_modulo_hashes(dir: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                out.push((rel, normalise(&std::fs::read_to_string(&p).unwrap())));
+            }
+        }
+    }
+    fn normalise(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < b.len() {
+            let run = b[i..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+                .count();
+            if run == 64 {
+                out.push('#');
+                i += 64;
+            } else if run > 0 {
+                out.push_str(&s[i..i + run]);
+                i += run;
+            } else {
+                let c = s[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+        out
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn the_migrated_export_equals_the_old_export_modulo_hashes() {
+    let d = temp("diff");
+    let old = legacy_image(&d);
+    // Without the IO law, nothing lands in todo, so the new image exports.
+    edit(
+        &old,
+        "DELETE FROM names WHERE kind = 'law' AND name = 'geo.loud';",
+    );
+    let new = d.join("new.alang");
+    let out = migrate_ok(&old, &new);
+    assert!(!out.contains("\ntodo "), "{out}");
+    let new_tree = d.join("new-tree");
+    let o = alang(&[
+        "export",
+        "--codebase",
+        new.to_str().unwrap(),
+        new_tree.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // `alang export` refuses an old image; migrate exports it by this same code path.
+    let old_tree = d.join("old-tree");
+    let cb = Codebase::open_legacy(&old).unwrap();
+    alang_mcp::tree::Snapshot::of(&cb)
+        .unwrap()
+        .write(&old_tree)
+        .unwrap();
+    let (a, b) = (tree_modulo_hashes(&old_tree), tree_modulo_hashes(&new_tree));
+    assert!(a.iter().any(|(p, _)| p == "locks.txt"), "{a:?}");
+    assert!(a.iter().any(|(p, _)| p.ends_with("lib.toml")), "{a:?}");
+    assert_eq!(a, b);
+}
+
+#[test]
+fn migrate_will_not_touch_an_existing_work_directory() {
+    let d = temp("workdir");
+    let old = legacy_image(&d);
+    let new = d.join("new.alang");
+    let work = d.join("new.alang.migrate");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("mine.txt"), b"user data").unwrap();
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("export.io") && err.contains("new.alang.migrate"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(work.join("mine.txt")).unwrap(), b"user data");
+    assert_eq!(files(&d), ["new.alang.migrate", "old.alang"]);
+}
+
+#[test]
+fn import_reports_what_it_put_in_todo() {
+    let d = temp("import-todo");
+    let db = d.join("a.alang");
+    let src = d.join("a.al");
+    std::fs::write(&src, "(def x 1)\n").unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        db.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let tree = d.join("tree");
+    let o = alang(&[
+        "export",
+        "--codebase",
+        db.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::create_dir_all(tree.join("laws")).unwrap();
+    std::fs::write(
+        tree.join("laws/loud.al"),
+        "(law loud (fn (x) (let ((u (println \"c\"))) (eq x x))))\n",
+    )
+    .unwrap();
+    let b = d.join("b.alang");
+    let o = alang(&[
+        "import",
+        "--codebase",
+        b.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(out.contains("x : Int\n"), "{out}");
+    assert!(
+        out.contains("todo law loud: spec.effectful_property"),
+        "{out}"
+    );
+}

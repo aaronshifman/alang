@@ -24,6 +24,7 @@ const CREATED: &str = "2026-11-25T00:00:00Z";
 /// Every `(assume-total …)` in std, relative to `lib.std.` (plan A15). Each needs a `total:`
 /// note saying why the function terminates.
 const ASSUMPTIONS: &[&str] = &[
+    "array.array-to-list",
     "int.gcd",
     "int.internal.pow-up",
     "list.internal.merge",
@@ -95,6 +96,8 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("map.internal.ops-stay-valid", "map.internal.node"),
     ("map.internal.ops-stay-valid", "map.internal.rotate-l"),
     ("map.internal.ops-stay-valid", "map.internal.rotate-r"),
+    ("path.parts-examples", "path.internal.drop-empty"),
+    ("path.parts-examples", "path.internal.rev-parts"),
     ("string.lines-is-model", "string.internal.lines-go"),
     ("string.split-is-model", "string.internal.split-go"),
     (
@@ -106,6 +109,16 @@ const LAW_TARGETS: &[(&str, &str)] = &[
 /// Subjects, relative to `lib.std.`, where no mutant runs (nothing to mutate), with the reason
 /// (plan A14). Any other subject with no mutant run fails the gate.
 const NO_MUTANTS: &[(&str, &str)] = &[
+    (
+        "array.array-fold",
+        "a fold over array-to-list: no literal, condition or operator, and every variable or \
+         argument swap changes its type; array-to-list and list.fold have specs",
+    ),
+    (
+        "array.array-map",
+        "array-from-list of a map over array-to-list: no literal, condition or operator, and \
+         every variable or argument swap changes its type; all three have specs",
+    ),
     (
         "list.sort-by",
         "decorate, merge-sort, undecorate: no literal, condition or operator, and every variable \

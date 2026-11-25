@@ -1,0 +1,2 @@
+(namespace path)
+(law parts-examples (fn () (if (all (fn (p) (match p ((Pair s r) (eq (path-name s) r)))) (Cons (Pair "/" "") (Cons (Pair "a/b//" "b") (Cons (Pair "//x" "x") (Cons (Pair "é" "é") (Nil)))))) (all (fn (p) (match p ((Pair s r) (eq (path-parent s) r)))) (Cons (Pair "///" (None)) (Cons (Pair "a/" (None)) (Cons (Pair "//a//" (Some "/")) (Cons (Pair "x//y//z//" (Some "x//y")) (Cons (Pair "x/y" (Some "x")) (Nil))))))) false)))

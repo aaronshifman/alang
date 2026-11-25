@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @0c51b1dc079e30c1ae66143378d49d45d4989f479865f0935a7bb1a92409f1a6.0
+Ignores trailing slashes: (path-parent "a/b/") is (Some "a"). (None) when no / is left before the last component ("a", "a/", "") and for the root "/"; (path-parent "/a") is (Some "/"). The result is a prefix of the argument (repeated slashes inside are kept: (path-parent "x//y/z") is (Some "x//y")), so it does not resolve "..": normalize first if that matters.

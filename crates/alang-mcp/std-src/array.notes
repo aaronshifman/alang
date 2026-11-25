@@ -1,0 +1,14 @@
+== array.array-to-list
+total: a map over (range 0 (array-length a)), so one array-get per index and nothing else. The div comes only from array-get reading a value of a type variable out of the heap (it might be a function that loops when called); array-to-list never calls an element.
+
+== array.array-from-list
+Returns (None) exactly for an empty list: there is no empty array of a fresh element type (array-new needs an element to fill with). The array is new on every call. O(n) (array-push! per element).
+
+== array.array-map
+(array-map f a) calls f once per element, left to right, and returns a new array ((None) exactly when a is empty); a is not changed. The elements are read into a list first, so f sees them as they were at the call even if it mutates a. Cost: about 150000 elements fit in eval's default budget of 10000000 steps (pass a larger max_steps for more).
+
+== array.array-fold
+Left fold: (array-fold f init a) is (f (... (f init a[0]) ...) a[n-1]). The elements are read into a list first (array-to-list), so f sees them as they were at the call. Cost: array-fold (like array-to-list, array-fill and array-from-list) handles about 200000 elements within eval's default budget of 10000000 steps.
+
+== array.array-fill
+Sets every element of a to x in place, returning unit. The same x is stored at every index: filling with an Array or Ref shares that one object.

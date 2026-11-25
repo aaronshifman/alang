@@ -1,6 +1,7 @@
 //! The std library bundle embedded in this binary (namespaces spec §5.7). `std/` is generated
 //! from the sources in `std-src/` by `tests/std.rs` (`ALANG_STD_REGEN=1`); never edit `std/` by
-//! hand. `build.rs` lists every file under `std/` for embedding.
+//! hand. The one hand-edited field is `version` in `std/lib.toml`, which `tests/std.rs` packs
+//! with. `build.rs` lists every file under `std/` for embedding.
 
 use std::path::Path;
 
@@ -46,7 +47,10 @@ pub fn std_bundle() -> Bundle {
                     notes: notes_of,
                 });
             }
-            [dir, rest @ ..] if kind_of_dir(dir).is_some() => {
+            [dir, rest @ ..] => {
+                let Some(kind) = kind_of_dir(dir) else {
+                    panic!("std/{path} is not part of a bundle")
+                };
                 let name = tree::rel_to_name(rest).unwrap_or_else(|e| panic!("std/{path}: {e}"));
                 // `read_bundle` takes the file's trailing newline off; so does this.
                 let source = match text.strip_suffix('\n') {
@@ -54,12 +58,12 @@ pub fn std_bundle() -> Bundle {
                     None => text,
                 };
                 sources.push(Source {
-                    kind: kind_of_dir(dir).unwrap(),
+                    kind,
                     name,
                     source: source.to_string(),
                 });
             }
-            _ => panic!("std/{path} is not part of a bundle"),
+            [] => unreachable!("`split` yields at least one part"),
         }
     }
     // Sorted as `read_tree` and `read_notes` sort them.

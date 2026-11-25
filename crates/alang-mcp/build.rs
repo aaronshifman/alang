@@ -30,6 +30,7 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
 fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&manifest).join("std");
+    // On a directory, cargo scans every file nested under it for changes.
     println!("cargo:rerun-if-changed=std");
     let mut files = Vec::new();
     walk(&root, "", &mut files);

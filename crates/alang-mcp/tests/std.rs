@@ -35,6 +35,10 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[];
 /// (law, target) pairs, relative to `lib.std.`, whose adequacy is also measured (plan A14).
 const LAW_TARGETS: &[(&str, &str)] = &[];
 
+/// Subjects, relative to `lib.std.`, where no mutant runs (nothing to mutate), with the reason
+/// (plan A14). Any other subject with no mutant run fails the gate.
+const NO_MUTANTS: &[(&str, &str)] = &[];
+
 fn dir(sub: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(sub)
 }
@@ -77,6 +81,14 @@ fn build_bundle() -> Bundle {
         .map(|e| e.unwrap().path())
         .collect();
     files.sort();
+    for p in &files {
+        let ext = p.extension().and_then(|e| e.to_str());
+        assert!(
+            matches!(ext, Some("al" | "notes")),
+            "{}: std-src holds only `.al` and `.notes` files",
+            p.display()
+        );
+    }
     let read = |p: &Path| std::fs::read_to_string(p).unwrap();
     let modules: Vec<String> = files
         .iter()
@@ -161,10 +173,39 @@ fn bundle_matches_sources() {
         eprintln!("regenerated std/; rebuild and re-run without ALANG_STD_REGEN");
         return;
     }
+    let embedded = std_bundle();
     assert!(
-        built == std_bundle(),
-        "std/ is stale: run ALANG_STD_REGEN=1 cargo test -p alang-mcp --test std bundle_matches_sources"
+        built == embedded,
+        "std/ is stale: run ALANG_STD_REGEN=1 cargo test -p alang-mcp --test std \
+         bundle_matches_sources\n{}",
+        bundle_diff(&built, &embedded)
     );
+}
+
+/// What differs between the bundle `std-src/` builds and the embedded one: the names whose
+/// sources or note sets differ (or exist on one side only), and both manifests.
+fn bundle_diff(built: &Bundle, embedded: &Bundle) -> String {
+    fn differing<T: PartialEq>(a: &[T], b: &[T], key: impl Fn(&T) -> String) -> Vec<String> {
+        let keys: BTreeSet<String> = a.iter().chain(b).map(&key).collect();
+        keys.into_iter()
+            .filter(|k| {
+                let in_a = a.iter().find(|x| key(x) == *k);
+                let in_b = b.iter().find(|x| key(x) == *k);
+                in_a != in_b
+            })
+            .collect()
+    }
+    let src_key = |s: &alang_store::Source| format!("{} {}", s.kind.as_str(), s.name);
+    let note_key = |n: &alang_store::NoteSet| format!("{} {}", n.kind.as_str(), n.name);
+    format!(
+        "sources differing: {:?}\nnote sets differing: {:?}\nmanifest built:    {:?}\n\
+         manifest embedded: {:?}\ndeps equal: {}",
+        differing(&built.sources, &embedded.sources, src_key),
+        differing(&built.notes, &embedded.notes, note_key),
+        built.manifest,
+        embedded.manifest,
+        built.deps == embedded.deps,
+    )
 }
 
 #[test]
@@ -175,7 +216,7 @@ fn the_version_is_the_manifests() {
         .stored_source(Kind::Term, "lib.std.version")
         .unwrap()
         .unwrap();
-    assert!(src.contains(&format!("\"{v}\"")), "{src}");
+    assert_eq!(src, format!("(def lib.std.version \"{v}\")"));
 }
 
 #[test]
@@ -246,7 +287,10 @@ fn exported_pure_terms_have_specs() {
             missing.push(t.name.clone());
         }
     }
-    assert!(missing.is_empty(), "no spec: {missing:#?}");
+    assert!(
+        missing.is_empty(),
+        "no spec (or a spec without properties): {missing:#?}"
+    );
 }
 
 #[test]
@@ -272,6 +316,7 @@ fn assumptions_and_div_are_inventoried() {
         .collect();
     let want: BTreeSet<String> = ASSUMPTIONS.iter().map(|s| s.to_string()).collect();
     assert_eq!(got, want, "update ASSUMPTIONS (plan A15)");
+    let mut divergent = BTreeSet::new();
     for t in exported_terms(&c) {
         if has_label(&t.type_text, "div") {
             assert!(
@@ -280,18 +325,40 @@ fn assumptions_and_div_are_inventoried() {
                 t.name,
                 t.type_text
             );
+            divergent.insert(rel(&t.name).to_string());
         }
     }
+    let stale: Vec<&str> = DIVERGENT
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| !divergent.contains(*n))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale DIVERGENT entries (not an exported term, or no `div` in its type): {stale:?}"
+    );
 }
 
 #[test]
 fn small_domains_are_exhaustive() {
     big_stack(|| {
         let mut c = image();
-        let targets: BTreeSet<String> = spec_targets(&c)
-            .into_iter()
-            .filter(|n| n.starts_with("lib.std.char.") || n.starts_with("lib.std.int."))
-            .collect();
+        let mut targets: BTreeSet<String> = BTreeSet::new();
+        for m in ["char", "int"] {
+            let prefix = format!("lib.std.{m}.");
+            let of: Vec<String> = spec_targets(&c)
+                .into_iter()
+                .filter(|n| n.starts_with(&prefix))
+                .collect();
+            // Not vacuous: once the module is authored, it has specs to enumerate.
+            if dir("std-src").join(format!("{m}.al")).exists() {
+                assert!(
+                    !of.is_empty(),
+                    "std-src/{m}.al exists but `{prefix}` has no spec"
+                );
+            }
+            targets.extend(of);
+        }
         let cfg = CheckConfig {
             exhaustive: true,
             time: Duration::from_secs(5),
@@ -337,6 +404,7 @@ fn adequacy_has_no_unlisted_survivors() {
             ..AdequacyConfig::default()
         };
         let mut used = BTreeSet::new();
+        let mut no_mutants = BTreeSet::new();
         let mut failures = Vec::new();
         for (name, target) in runs {
             let a = adequacy(&mut c, &name, target.as_deref(), &cfg)
@@ -345,7 +413,14 @@ fn adequacy_has_no_unlisted_survivors() {
                 failures.push(format!("{name}: {} unrun, {} capped", a.unrun, a.capped));
             }
             if a.run == 0 {
-                failures.push(format!("{name}: no mutant ran ({:?})", a.warning));
+                if NO_MUTANTS.iter().any(|(s, _)| *s == rel(&a.subject)) {
+                    no_mutants.insert(rel(&a.subject).to_string());
+                } else {
+                    failures.push(format!(
+                        "{name}: no mutant ran ({:?}); list it in NO_MUTANTS if that is right",
+                        a.warning
+                    ));
+                }
             }
             for s in &a.survived {
                 match SURVIVORS.iter().position(|(subj, path, diff, _)| {
@@ -365,6 +440,13 @@ fn adequacy_has_no_unlisted_survivors() {
             for (i, (subj, path, _, _)) in SURVIVORS.iter().enumerate() {
                 if !used.contains(&i) {
                     failures.push(format!("stale SURVIVORS entry: {subj} at {path}"));
+                }
+            }
+            for (subj, _) in NO_MUTANTS {
+                if !no_mutants.contains(*subj) {
+                    failures.push(format!(
+                        "stale NO_MUTANTS entry: {subj} (mutants ran, or no such spec)"
+                    ));
                 }
             }
         }

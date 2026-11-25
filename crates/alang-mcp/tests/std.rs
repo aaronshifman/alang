@@ -38,8 +38,8 @@ const ASSUMPTIONS: &[&str] = &[
 /// Exported terms that may keep `div`, relative to `lib.std.`, with the reason (plan A15).
 const DIVERGENT: &[(&str, &str)] = &[(
     "fs.walk-dir",
-    "recurses into every directory, and file-info follows symlinks, so a symlink cycle \
-     never ends",
+    "recurses on paths, not structure; termination rests on the file system (symlink \
+     cycles end in an ELOOP error), which the checker cannot see",
 )];
 
 /// Mutants allowed to survive (plan A14): (subject relative to `lib.std.`, mutant path,
@@ -617,17 +617,31 @@ fn adequacy_has_no_unlisted_survivors() {
     });
 }
 
+/// Removes a temporary directory when dropped, even when the test panics.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The std.fs shells against a real directory, through the MCP worker as an agent calls them
 /// (they have no specs: properties may not do io).
 #[test]
 fn fs_shells_work() {
-    let dir = std::env::temp_dir().join(format!("alang-std-fs-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let tmp = TempDir(
+        std::env::temp_dir().join(format!("alang-std-fs_shells_work-{}", std::process::id())),
+    );
+    let dir = &tmp.0;
+    let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir.join("tree/b/c")).unwrap();
     std::fs::create_dir_all(dir.join("tree/empty")).unwrap();
     for f in ["tree/z.txt", "tree/a.txt", "tree/b/y", "tree/b/c/x"] {
         std::fs::write(dir.join(f), "").unwrap();
     }
+    // A dangling symlink is listed as a non-directory.
+    std::os::unix::fs::symlink("nowhere", dir.join("tree/b/dangling")).unwrap();
     let w = Worker::open(dir.join("code.db")).unwrap();
     let eval = |expr: String| -> Value {
         let input = json!({"expr": format!("(use std.fs) {expr}")});
@@ -635,6 +649,8 @@ fn fs_shells_work() {
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
     let d = dir.to_str().unwrap().to_string();
+    // Paths are pasted into alang string literals unescaped.
+    assert!(!d.contains(['\\', '"']), "temp dir needs escaping: {d}");
     let f = format!("{d}/lines.txt");
     let r = eval(format!(
         "(match (write-lines \"{f}\" (Cons \"one\" (Cons \"two\" (Nil)))) \
@@ -658,19 +674,28 @@ fn fs_shells_work() {
     let r = eval(format!("(read-lines \"{d}/tree\")"));
     assert_eq!(r["value"], "(Err (IsDirectory))", "{r}");
     let r = eval(format!("(walk-dir \"{d}/tree/\")"));
-    let want: Vec<String> = ["a.txt", "b/c/x", "b/y", "z.txt"]
+    let want: Vec<String> = ["a.txt", "b/c/x", "b/dangling", "b/y", "z.txt"]
         .iter()
         .map(|p| format!("(Cons \"{d}/tree/{p}\" "))
         .collect();
     assert_eq!(
         r["value"],
-        format!("(Ok {}(Nil))))))", want.concat()),
+        format!("(Ok {}(Nil)))))))", want.concat()),
         "{r}"
     );
     let r = eval(format!("(walk-dir \"{d}/tree/empty\")"));
     assert_eq!(r["value"], "(Ok (Nil))", "{r}");
     let r = eval(format!("(walk-dir \"{d}/missing\")"));
-    assert_eq!(r["value"], "(Err (NotFound))", "{r}");
+    assert_eq!(
+        r["value"],
+        format!("(Err (Pair \"{d}/missing\" (NotFound)))"),
+        "{r}"
+    );
+    let r = eval(format!("(walk-dir \"{d}/tree/a.txt\")"));
+    let v = r["value"].as_str().unwrap();
+    assert!(
+        v.starts_with(&format!("(Err (Pair \"{d}/tree/a.txt\" (Other ")),
+        "{r}"
+    );
     drop(w);
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -55,24 +55,28 @@
 ; O(length of dir) per call (starts-with and ends-with read the whole string), so the walk
 ; pays that once per directory instead of once per entry.
 (spec internal.under : (-> String (! [exn] String))
-  (prop is-path-join (fn (d m) (let ((n (replace m "/" "_")))
-    (if (eq n "") true (eq (string-append (internal.under d) n) (path-join d n))))))
+  (prop is-path-join (fn (d m b) (let ((d2 (if b (string-append d "/") d)) (n (replace m "/" "_")))
+    (if (eq n "") true (eq (string-append (internal.under d2) n) (path-join d2 n))))))
   (prop examples (fn () (all (fn (x) (match x ((Pair d r) (eq (internal.under d) r))))
     (Cons (Pair "" "") (Cons (Pair "a" "a/") (Cons (Pair "a/" "a/") (Cons (Pair "/" "/")
     (Cons (Pair "/x/y" "/x/y/") (Nil))))))))))
 (def internal.under (fn (dir) (if (eq dir "") "" (if (ends-with dir "/") dir (string-append dir "/")))))
 
 ; The non-directories under dir (a directory), path-joined to dir, prepended to acc in reverse
-; walk order; the first list-dir or file-info error stops the walk. Recurses into every
-; directory, following symlinks (file-info does), so it has div.
+; walk order. A name that list-dir gave but file-info reports as NotFound (a dangling symlink,
+; or a file removed meanwhile) counts as a non-directory, as in Python's os.walk. Any other
+; list-dir or file-info error stops the walk, paired with the path that failed. It recurses on
+; paths, not on structure, so it has div: termination rests on the file system (a symlink
+; cycle ends in an ELOOP error), which the checker cannot see.
 (def internal.walk (fn (dir acc) (match (list-dir dir)
-  ((Err e) (Err e))
+  ((Err e) (Err (Pair dir e)))
   ((Ok names) (internal.entries (internal.under dir) (array-to-list names) acc)))))
 (def internal.entries (fn (base names acc) (match names
   ((Nil) (Ok acc))
   ((Cons n rest) (let ((p (string-append base n)))
     (match (file-info p)
-      ((Err e) (Err e))
+      ((Err (NotFound)) (internal.entries base rest (Cons p acc)))
+      ((Err e) (Err (Pair p e)))
       ((Ok (FileInfo _ is-dir _))
         (if is-dir
             (match (internal.walk p acc)

@@ -242,7 +242,9 @@ fn tasks_spawned_into_a_cancelled_scope_start_cancelled() {
 }
 
 /// A fault message's task suffix and suppressed count: (site, more).
-fn shape(msg: &str) -> (Option<String>, Option<usize>) {
+type Shape = (Option<String>, Option<usize>);
+
+fn shape(msg: &str) -> Shape {
     let site = msg
         .split("(in a task spawned in `")
         .nth(1)
@@ -255,8 +257,9 @@ fn shape(msg: &str) -> (Option<String>, Option<usize>) {
 }
 
 /// Native and interpreter agree on the fault code, its task suffix and its suppressed count
-/// (interpreter under 20 seeds), and native stdout never has "late" or "after" in it.
-fn fault_parity(src: &str, code: &str) {
+/// (interpreter under 20 seeds), and native stdout never has "late" or "after" in it. Returns the
+/// shape they agree on.
+fn fault_parity(src: &str, code: &str) -> Shape {
     let c = codebase(src);
     let mut want = None;
     for seed in 0..20 {
@@ -293,6 +296,7 @@ fn fault_parity(src: &str, code: &str) {
             );
         }
     }
+    want.unwrap()
 }
 
 /// The interpreter's fault propagation tests (C2 Task 10), natively: a child's fault cancels its
@@ -318,9 +322,12 @@ fn child_faults_fail_their_scope() {
         "eval.div_by_zero",
     );
     // Two faults: one reported, one counted.
-    fault_parity(
-        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (panic \"a\")))) (b (spawn s (fn () (panic \"b\"))))) unit))))) unit)))",
-        "eval.panic",
+    assert_eq!(
+        fault_parity(
+            "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (panic \"a\")))) (b (spawn s (fn () (panic \"b\"))))) unit))))) unit)))",
+            "eval.panic",
+        ),
+        (Some("main".to_string()), Some(1))
     );
     // A sibling awaiting the faulted task is cancelled, not re-faulted (no extra count).
     fault_parity(
@@ -406,7 +413,7 @@ fn timeout_and_race() {
     let m = faults_alike(src, "task.not_sendable");
     assert!(m.contains("`race`'s thunk"), "{m}");
     let b = build_main(&codebase(src));
-    for threads in [1, 8] {
+    for threads in [1, 2, 8] {
         let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
         assert_eq!((r.stdout.as_str(), r.code), ("", 101), "{threads}");
     }
@@ -448,7 +455,8 @@ fn timeout_and_race_as_values_and_in_initializers() {
 }
 
 /// Fault parity over more shapes of program (C4 plan, Task 6): each agrees with the interpreter
-/// on code, task suffix and suppressed count, prints nothing after the fault, and leaks nothing.
+/// on code, task suffix and suppressed count, which must be the row's (site, more); prints nothing
+/// after the fault, and leaks nothing.
 #[test]
 fn fault_parity_table() {
     if !have_clang() {
@@ -462,6 +470,7 @@ fn fault_parity_table() {
                (scope (fn (s3) (await (spawn s3 (fn () (panic \"deep\")))))))))))))))))) unit)))"
                 .to_string(),
             "eval.panic",
+            (Some("main"), None),
         ),
         // In a with-mutex callback inside a task.
         (
@@ -469,6 +478,7 @@ fn fault_parity_table() {
                (with-mutex m (fn (v) (Pair v (/ 1 v))))))))))) unit)))"
                 .to_string(),
             "eval.div_by_zero",
+            (Some("main"), None),
         ),
         // While siblings block in send, in recv, and on another task's global.
         (
@@ -479,9 +489,10 @@ fn fault_parity_table() {
                      (b (spawn s (fn () (let ((u (recv d))) {late})))) \
                      (e (spawn s (fn () (let ((u g)) {late})))) \
                      (f (spawn s (fn () (let ((u g)) {late})))) \
-                     (h (spawn s (fn () (let ((u (sleep 50))) (panic \"boom\")))))) unit))))) unit)))"
+                     (h (spawn s (fn () (let ((u (sleep 200))) (panic \"boom\")))))) unit))))) unit)))"
             ),
             "eval.panic",
+            (Some("main"), None),
         ),
         // `cancel` of a task blocked in `await` of another blocked task: awaiting it faults.
         (
@@ -489,20 +500,42 @@ fn fault_parity_table() {
                 "(def main (fn () (let ((c (the (Chan Int) (chan 0))) \
                    (x (scope (fn (s) (let ((a (spawn s (fn () (recv c)))) \
                      (b (spawn s (fn () (let ((u (await a))) {late})))) \
-                     (y (sleep 50)) (v (cancel b))) (await b)))))) unit)))"
+                     (y (sleep 200)) (v (cancel b))) (await b)))))) unit)))"
             ),
             "task.cancelled",
+            (None, None),
         ),
         // In a race child while the other child waits in a nested scope.
         (
             format!(
-                "(def main (fn () (let ((x (race (fn () (let ((u (sleep 50))) (panic \"r\"))) \
+                "(def main (fn () (let ((x (race (fn () (let ((u (sleep 200))) (panic \"r\"))) \
                    (fn () (scope (fn (s) (await (spawn s (fn () (let ((u (sleep 3000))) {late})))))))))) unit)))"
             ),
             "eval.panic",
+            (Some("main"), None),
+        ),
+        // Two siblings fault in a nested scope while a third blocks in recv: one fault is
+        // reported through both scopes, the other counted. Neither faulting task has a yield
+        // point, so the first fault can't cancel the second before it is raised.
+        (
+            format!(
+                "(def main (fn () (let ((c (the (Chan Int) (chan 0))) \
+                   (x (scope (fn (s) (await (spawn s (fn () (scope (fn (t) \
+                     (let ((r (spawn t (fn () (let ((u (recv c))) {late})))) \
+                           (a (spawn t (fn () (panic \"a\")))) \
+                           (b (spawn t (fn () (panic \"b\"))))) \
+                       (let ((u (sleep 200))) {late}))))))))))) unit)))"
+            ),
+            "eval.panic",
+            (Some("main"), Some(1)),
         ),
     ];
-    for (src, code) in &table {
-        fault_parity(src, code);
+    for (src, code, want) in &table {
+        let (site, more) = want;
+        assert_eq!(
+            fault_parity(src, code),
+            (site.map(str::to_string), *more),
+            "{src}"
+        );
     }
 }

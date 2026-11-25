@@ -13,6 +13,8 @@ type R<T> = Result<T, HashError>;
 
 // V7: replaced in Task 7
 const EFFECTS_NOT_STORED: &str = "effects are not stored yet (V7 Task 7)";
+// V7: replaced in Task 7
+const ROW_PARAMS_NOT_STORED: &str = "data types with row parameters are not stored yet (V7 Task 7)";
 
 /// `name` without the namespace `ns` it is in (unchanged when `ns` is the root or doesn't
 /// prefix it: an old dotted constructor under a root type).
@@ -110,6 +112,10 @@ impl Ctx<'_> {
     /// A data type's hashed form. Constructor names are relative to the type's namespace and an
     /// empty type is tagged with its last segment, so where a type lives doesn't change its hash.
     pub fn data(&self, d: &DataInfo) -> R<HData> {
+        // V7: replaced in Task 7 (`HData.row_params` becomes a mask, H10).
+        if d.row_params.contains(&true) {
+            return Err(HashError::NotYet(ROW_PARAMS_NOT_STORED));
+        }
         let ns = namespace_of(&d.name);
         let ctors = d
             .ctors

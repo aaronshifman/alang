@@ -15,7 +15,7 @@ use crate::errors::{
     unify_error, unknown_name,
 };
 use crate::print::{Namer, type_text};
-use crate::ty::{Scheme, TvId, Tvs, Ty, subst_gen};
+use crate::ty::{Scheme, TvId, Tvs, Ty, subst_scheme};
 use crate::unify::UnifyError;
 
 /// The binding a quantified type variable belongs to.
@@ -873,13 +873,21 @@ impl<'e> Checker<'e> {
             return Err(ctor_arity(name, info.fields.len(), args.len(), path));
         }
         let (_, inst) = self.tvs.instantiate(&info.scheme, self.level);
+        // Row parameters (H10) get fresh row variables; Core records type arguments only.
+        let rows: Vec<Ty> = (0..info.scheme.rows)
+            .map(|_| self.tvs.fresh_row(self.level))
+            .collect();
         let mut cargs = Vec::new();
         for (i, (a, f)) in args.iter().zip(&info.fields).enumerate() {
-            cargs.push(self.synth(a, Some(&subst_gen(f, &inst)), &path.arg(i))?.0);
+            let field = subst_scheme(f, &inst, &rows);
+            cargs.push(self.synth(a, Some(&field), &path.arg(i))?.0);
         }
         let ty = Ty::Con(
             info.type_name.clone(),
-            info.result.iter().map(|r| subst_gen(r, &inst)).collect(),
+            info.result
+                .iter()
+                .map(|r| subst_scheme(r, &inst, &rows))
+                .collect(),
         );
         let core = Core::Ctor {
             name: name.to_string(),
@@ -1023,9 +1031,16 @@ impl<'e> Checker<'e> {
                         }
                     })
                     .collect();
+                // Row parameters never refine and are never existential (H10).
+                let rows: Vec<Ty> = (0..info.scheme.rows)
+                    .map(|_| self.tvs.fresh_row(level))
+                    .collect();
                 let result_ty = Ty::Con(
                     info.type_name.clone(),
-                    info.result.iter().map(|r| subst_gen(r, &inst)).collect(),
+                    info.result
+                        .iter()
+                        .map(|r| subst_scheme(r, &inst, &rows))
+                        .collect(),
                 );
                 if refines {
                     // Refinement happens only through the constructor's own type arguments. A
@@ -1052,7 +1067,8 @@ impl<'e> Checker<'e> {
                 }
                 let mut out = Vec::new();
                 for (i, (fp, ft)) in fields.iter().zip(&info.fields).enumerate() {
-                    out.push(self.pattern(fp, &subst_gen(ft, &inst), &path.field(i), bound)?);
+                    let field = subst_scheme(ft, &inst, &rows);
+                    out.push(self.pattern(fp, &field, &path.field(i), bound)?);
                 }
                 Ok(CPat::Ctor {
                     name: name.clone(),

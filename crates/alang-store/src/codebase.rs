@@ -2268,7 +2268,7 @@ impl Codebase {
             pat = *body;
         }
         let view = load_view(&self.conn, &[]).map_err(one)?;
-        let vars = var_kinds(&pat);
+        let vars = var_kinds(&view.env, &pat);
         let path = AstPath::root("pattern");
         if let Some((v, _)) = vars
             .iter()

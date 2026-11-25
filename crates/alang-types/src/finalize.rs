@@ -208,6 +208,9 @@ fn map_ty(t: &Ty, map: &HashMap<TvRef, u32>, rows: Option<&HashMap<TvRef, u32>>)
             };
             Ty::arrow(map_ty(a, map, rows), e, map_ty(r, map, rows))
         }
+        // A data type's row argument (an arrow's row is handled above): erased with the rest
+        // (H16).
+        Ty::Row(..) if rows.is_none() => Ty::pure_row(),
         Ty::Row(l, u, None) => Ty::Row(*l, map_labels(u, |x| map_ty(x, map, rows)), None),
         Ty::Row(l, u, Some(tail)) => {
             let u = map_labels(u, |x| map_ty(x, map, rows));

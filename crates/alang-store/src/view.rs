@@ -224,6 +224,8 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
             TypeInfo::Data(DataInfo {
                 name,
                 params,
+                // V7: replaced in Task 8 (from the `row_params` mask, H10).
+                row_params: vec![false; d.params as usize],
                 ctors,
                 first_order: row.first_order,
                 negative: false,

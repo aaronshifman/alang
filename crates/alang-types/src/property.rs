@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::env::{CtorInfo, Env};
-use crate::ty::{Tvs, Ty, subst_gen};
+use crate::ty::{Tvs, Ty, subst_scheme};
 
 /// The parameter types of a property of type `t`, or `None` if `t` does not end in `Bool`. With
 /// `has_self`, the first parameter (a spec's implementation under test) is skipped. Quantified
@@ -45,9 +45,13 @@ pub fn ints(t: &Ty) -> Ty {
 pub fn ctor_fields(env: &Env, ctor: &CtorInfo, args: &[Ty]) -> Option<Vec<Ty>> {
     let mut tvs = Tvs::new();
     let vars: Vec<Ty> = (0..ctor.scheme.vars.len()).map(|_| tvs.fresh(1)).collect();
+    let rows: Vec<Ty> = (0..ctor.scheme.rows).map(|_| tvs.fresh_row(1)).collect();
     let result = Ty::Con(
         ctor.type_name.clone(),
-        ctor.result.iter().map(|r| subst_gen(r, &vars)).collect(),
+        ctor.result
+            .iter()
+            .map(|r| subst_scheme(r, &vars, &rows))
+            .collect(),
     );
     tvs.unify(
         env,
@@ -58,7 +62,7 @@ pub fn ctor_fields(env: &Env, ctor: &CtorInfo, args: &[Ty]) -> Option<Vec<Ty>> {
     Some(
         ctor.fields
             .iter()
-            .map(|f| ints(&tvs.zonk(&subst_gen(f, &vars))))
+            .map(|f| ints(&tvs.zonk(&subst_scheme(f, &vars, &rows))))
             .collect(),
     )
 }

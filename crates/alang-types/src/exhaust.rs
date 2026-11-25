@@ -122,6 +122,8 @@ fn match_ty(p: &Ty, t: &Ty, sub: &mut [Option<Ty>]) -> bool {
             }
         },
         (_, Ty::Var(_) | Ty::Skolem(..)) => true,
+        // A row argument (H10): rows never decide which constructors can occur.
+        (Ty::Row(..) | Ty::RowGen(_), _) => true,
         (Ty::Con(n, ps), Ty::Con(m, ts)) => {
             n == m && ps.len() == ts.len() && ps.iter().zip(ts).all(|(p, t)| match_ty(p, t, sub))
         }
@@ -134,6 +136,7 @@ fn match_ty(p: &Ty, t: &Ty, sub: &mut [Option<Ty>]) -> bool {
 fn compatible(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (Ty::Var(_) | Ty::Skolem(..), _) | (_, Ty::Var(_) | Ty::Skolem(..)) => true,
+        (Ty::Row(..), _) | (_, Ty::Row(..)) => true,
         (Ty::Con(n, xs), Ty::Con(m, ys)) => {
             n == m && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| compatible(x, y))
         }

@@ -29,11 +29,20 @@ impl CtorInfo {
     /// distinct scheme variables (a GADT constructor such as `Lit : (-> Int (Expr Int))`).
     pub fn refines(&self) -> bool {
         let mut seen = Vec::new();
+        let mut seen_rows = Vec::new();
         !self.result.iter().all(|r| match r {
             Ty::Gen(i) if !seen.contains(i) => {
                 seen.push(*i);
                 true
             }
+            // A row parameter (H10): rows never refine.
+            Ty::Row(l, u, Some(tail)) if l.is_empty() && u.is_empty() => match **tail {
+                Ty::RowGen(j) if !seen_rows.contains(&j) => {
+                    seen_rows.push(j);
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         })
     }
@@ -61,12 +70,51 @@ pub struct DataInfo {
     pub name: String,
     pub params: Vec<String>,
     pub ctors: Vec<CtorInfo>,
+    /// One per parameter: whether it is an effect row (H10), inferred from its uses. Type
+    /// parameters are a constructor scheme's `Gen(0..)` and row parameters its `RowGen(0..)`,
+    /// each in parameter order.
+    pub row_params: Vec<bool>,
     /// No constructor field contains a function, assuming the parameters are first-order.
     pub first_order: bool,
     /// A type of its own recursive group occurs in a negative position of one of its
     /// constructors' fields, so matching it can tie a recursive knot (`div`). Derived from the
     /// constructors by `data::mark_negative`, never stored or hashed.
     pub negative: bool,
+}
+
+impl DataInfo {
+    /// The scheme variable of each parameter: `Gen(i)` for the i-th type parameter, or the row
+    /// `[| RowGen(j)]` for the j-th row parameter. A plain constructor's result arguments.
+    pub fn param_vars(&self) -> Vec<Ty> {
+        param_vars(&self.row_params)
+    }
+
+    /// The parameter position of the scheme variable `Gen(i)`.
+    pub fn gen_param(&self, i: u32) -> Option<usize> {
+        self.row_params
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !**row)
+            .nth(i as usize)
+            .map(|(p, _)| p)
+    }
+}
+
+/// `DataInfo::param_vars` for parameters of these kinds.
+pub(crate) fn param_vars(row_params: &[bool]) -> Vec<Ty> {
+    let (mut gens, mut rows) = (0, 0);
+    row_params
+        .iter()
+        .map(|row| {
+            if *row {
+                rows += 1;
+                Ty::open_row(Labels::EMPTY, Ty::RowGen(rows - 1))
+            } else {
+                gens += 1;
+                Ty::Gen(gens - 1)
+            }
+        })
+        .collect()
 }
 
 /// One operation of a user effect (H5).

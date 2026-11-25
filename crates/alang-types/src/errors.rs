@@ -99,7 +99,8 @@ pub(crate) fn unify_error(
 
 const BUILTIN_ONLY: &str = "this arrow allows only built-in effects (as arrows written without ! \
                             in operation types and data fields do); handle the user effect inside \
-                            the function";
+                            the function, or, for a data field, add a row parameter: \
+                            `(data (T e) … (! e …))`";
 
 /// `allowed` is the closed row of every built-in effect (the row of an arrow written without `!`
 /// inside an operation's type or a data field (U2), or one the user wrote), and `found` has a

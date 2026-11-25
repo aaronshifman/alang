@@ -36,33 +36,41 @@ pub struct Annotation {
 }
 
 /// Every variable name `t` uses, with how it is used, in order of first occurrence. A name used
-/// both ways appears once per kind.
-pub fn var_kinds(t: &SType) -> Vec<(String, VarKind)> {
+/// both ways appears once per kind. A variable given to a data type at one of its row parameters
+/// (`e` in `(Handler e)`, H10) is used as a row.
+pub fn var_kinds(env: &Env, t: &SType) -> Vec<(String, VarKind)> {
     fn push(n: &str, k: VarKind, out: &mut Vec<(String, VarKind)>) {
         if !out.iter().any(|(m, j)| m == n && *j == k) {
             out.push((n.to_string(), k));
         }
     }
-    fn go(t: &SType, out: &mut Vec<(String, VarKind)>) {
+    fn go(env: &Env, t: &SType, out: &mut Vec<(String, VarKind)>) {
         match t {
             SType::Var(n) => push(n, VarKind::Type, out),
-            SType::Con(_, args) => args.iter().for_each(|a| go(a, out)),
+            SType::Con(n, args) => {
+                for (i, a) in args.iter().enumerate() {
+                    match a {
+                        SType::Var(v) if row_param(env, n, i) => push(v, VarKind::Row, out),
+                        _ => go(env, a, out),
+                    }
+                }
+            }
             SType::Fun(args, r) => {
-                args.iter().for_each(|a| go(a, out));
-                go(r, out);
+                args.iter().for_each(|a| go(env, a, out));
+                go(env, r, out);
             }
-            SType::Forall(_, b) => go(b, out),
+            SType::Forall(_, b) => go(env, b, out),
             SType::Eff(r, b) => {
-                row(r, out);
-                go(b, out);
+                row(env, r, out);
+                go(env, b, out);
             }
-            SType::Row(r) => row(r, out),
+            SType::Row(r) => row(env, r, out),
         }
     }
-    fn row(r: &EffRow, out: &mut Vec<(String, VarKind)>) {
+    fn row(env: &Env, r: &EffRow, out: &mut Vec<(String, VarKind)>) {
         for l in &r.labels {
             if let EffLabel::User(_, args) = l {
-                args.iter().for_each(|a| go(a, out));
+                args.iter().for_each(|a| go(env, a, out));
             }
         }
         if let Some(v) = &r.tail {
@@ -70,8 +78,15 @@ pub fn var_kinds(t: &SType) -> Vec<(String, VarKind)> {
         }
     }
     let mut out = Vec::new();
-    go(t, &mut out);
+    go(env, t, &mut out);
     out
+}
+
+/// Whether parameter `i` of the type named `n` is a row (H10).
+fn row_param(env: &Env, n: &str, i: usize) -> bool {
+    env.data(n)
+        .and_then(|d| d.row_params.get(i).copied())
+        .unwrap_or(false)
 }
 
 /// Converts a `forall`-free surface type. `lookup_var` resolves variable names by kind; `hole`
@@ -125,7 +140,32 @@ pub fn convert_type(
             let args = args
                 .iter()
                 .enumerate()
-                .map(|(i, a)| convert_type(env, a, lookup_var, hole, &path.arg(i)))
+                .map(|(i, a)| {
+                    let apath = path.arg(i);
+                    if !row_param(env, n, i) {
+                        return convert_type(env, a, lookup_var, hole, &apath);
+                    }
+                    // A row argument is always a `Row` node, `[| e]` for a bare variable.
+                    let tail_only = |v: &String| EffRow {
+                        labels: vec![],
+                        tail: Some(v.clone()),
+                    };
+                    match a {
+                        SType::Var(v) => {
+                            convert_row(env, &tail_only(v), lookup_var, hole, &apath)
+                        }
+                        SType::Row(r) => convert_row(env, r, lookup_var, hole, &apath),
+                        _ => Err(Diagnostic::new(
+                            "type.kind_mismatch",
+                            format!(
+                                "`{n}` takes an effect row as argument {}, but this is a type",
+                                i + 1
+                            ),
+                        )
+                        .at_path(&apath)
+                        .hint("write a row, such as [], [io] or [io (State Int) | e]")),
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             // An alias (another name of a structurally identical data type) is that type.
             let name = match info {
@@ -177,18 +217,17 @@ pub fn convert_type(
         )
         .at_path(path)
         .hint("write it as (-> A (! [io] B))")),
-        // V7: replaced in Task 5
-        SType::Row(_) => Err(not_yet(5, path)),
+        // A row where a type belongs: the argument of a type that takes a type there (row
+        // arguments are converted by the `Con` case above).
+        SType::Row(_) => Err(Diagnostic::new(
+            "type.kind_mismatch",
+            "an effect row is written where a type is expected",
+        )
+        .at_path(path)
+        .hint(
+            "only a data type's row parameter takes a row, as `e` in              (data (Handler e) (H (-> Int (! e Int))))",
+        )),
     }
-}
-
-/// The checker's answer to effects and handlers until the V7 task that implements them.
-pub(crate) fn not_yet(task: u32, path: &AstPath) -> Diagnostic {
-    Diagnostic::new(
-        "internal",
-        format!("effects and handlers are not supported yet (V7 Task {task})"),
-    )
-    .at_path(path)
 }
 
 fn convert_row(
@@ -322,7 +361,7 @@ pub fn annotation(
         body = inner;
         body_path = body_path.body();
     }
-    let kinds = var_kinds(body);
+    let kinds = var_kinds(env, body);
     for (i, n) in names.iter().enumerate() {
         let used = |k: VarKind| kinds.iter().any(|(m, j)| m == n && *j == k);
         if used(VarKind::Type) && used(VarKind::Row) {

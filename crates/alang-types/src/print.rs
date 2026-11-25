@@ -129,26 +129,45 @@ fn within_next(e: &Ty, next: &Ty) -> bool {
     }
 }
 
+/// Whether a type argument is a row: a data type's row argument (H10), which is always a `Row`
+/// node once zonked, or a bare `RowGen` in a hand-built scheme.
+fn is_row_arg(t: &Ty) -> bool {
+    matches!(t, Ty::Row(..) | Ty::RowGen(_))
+}
+
 /// Counts the occurrences of each row tail in `t`, leaving out the rows `flatten` hides
 /// (`within_next`).
 fn count_rows(t: &Ty, flatten: bool, out: &mut HashMap<Key, usize>) {
     match t {
-        Ty::Con(_, xs) => xs.iter().for_each(|x| count_rows(x, flatten, out)),
+        Ty::Con(_, xs) => {
+            for x in xs {
+                if is_row_arg(x) {
+                    count_row(x, flatten, out);
+                } else {
+                    count_rows(x, flatten, out);
+                }
+            }
+        }
         Ty::Fun(a, e, r) => {
             count_rows(a, flatten, out);
             // A hidden row shows nothing, its user labels' arguments included.
             if !(flatten && within_next(e, r)) {
-                let (_, user, tail) = row_of(e);
-                for x in user.iter().flat_map(|u| &u.args) {
-                    count_rows(x, flatten, out);
-                }
-                if let Some(tail) = tail {
-                    *out.entry(key_of(tail)).or_default() += 1;
-                }
+                count_row(e, flatten, out);
             }
             count_rows(r, flatten, out);
         }
         _ => {}
+    }
+}
+
+/// Counts a row's tail, and the row tails in its labels' arguments.
+fn count_row(e: &Ty, flatten: bool, out: &mut HashMap<Key, usize>) {
+    let (_, user, tail) = row_of(e);
+    for x in user.iter().flat_map(|u| &u.args) {
+        count_rows(x, flatten, out);
+    }
+    if let Some(tail) = tail {
+        *out.entry(key_of(tail)).or_default() += 1;
     }
 }
 
@@ -211,6 +230,22 @@ impl Printer<'_> {
             return None;
         }
         Some(EffRow { labels, tail })
+    }
+
+    /// A data type's row argument (H10). It is never left out: an empty row is `[]`, and a bare
+    /// tail is the row variable, written as a type variable (`(Handler e)`), as the parser reads
+    /// it, so printed source round-trips. Labels with a tail that occurs once elide the tail, as
+    /// an arrow's row does.
+    fn row_arg(&mut self, x: &Ty) -> SType {
+        if let (labels, [], Some(tail)) = row_of(x)
+            && labels.is_empty()
+        {
+            return SType::Var(self.row_tail_name(tail));
+        }
+        SType::Row(self.row(x).unwrap_or(EffRow {
+            labels: vec![],
+            tail: None,
+        }))
     }
 }
 
@@ -376,7 +411,18 @@ fn surface_of(t: &Ty, p: &mut Printer) -> SType {
                 .unwrap_or_else(|| panic!("Gen({i}) has no name; use to_surface_with_params"))
                 .clone(),
         ),
-        Ty::Con(n, xs) => SType::Con(n.clone(), xs.iter().map(|x| surface_of(x, p)).collect()),
+        Ty::Con(n, xs) => SType::Con(
+            n.clone(),
+            xs.iter()
+                .map(|x| {
+                    if is_row_arg(x) {
+                        p.row_arg(x)
+                    } else {
+                        surface_of(x, p)
+                    }
+                })
+                .collect(),
+        ),
         Ty::Fun(..) => {
             let mut args = Vec::new();
             let mut cur = t;

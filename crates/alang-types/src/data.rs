@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use alang_syntax::Type as SType;
-use alang_syntax::{AstPath, CtorDecl, DataDecl, Diagnostic};
+use alang_syntax::{AstPath, CtorDecl, DataDecl, Diagnostic, EffLabel, EffRow};
 
 use crate::annot::{Holes, VarKind, annotation, convert_type};
 use crate::effects::Labels;
-use crate::env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo};
+use crate::env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo, param_vars};
 use crate::ty::{Scheme, SchemeVar, Ty};
 use crate::unify::ConInfo;
 
@@ -51,6 +51,7 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
             TypeInfo::Data(DataInfo {
                 name: d.name.clone(),
                 params: d.params.clone(),
+                row_params: vec![false; d.params.len()],
                 ctors: vec![],
                 first_order: true,
                 negative: false,
@@ -59,30 +60,41 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
         accepted.push(d);
     }
 
-    // Pass 2: constructors.
-    for d in &accepted {
+    // Pass 2: parameter kinds (H10), over the whole batch.
+    let bad_ctors = infer_kinds(env, &accepted, &mut errs);
+
+    // Pass 3: constructors.
+    for (di, d) in accepted.iter().enumerate() {
         let path = AstPath::root(d.name.clone());
-        let result = Ty::Con(
-            d.name.clone(),
-            (0..d.params.len() as u32).map(Ty::Gen).collect(),
-        );
+        let row_params = env
+            .data(&d.name)
+            .map(|i| i.row_params.clone())
+            .unwrap_or_default();
+        let has_rows = row_params.contains(&true);
+        let result_args = param_vars(&row_params);
+        let result = Ty::Con(d.name.clone(), result_args.clone());
         let scheme_vars: Vec<SchemeVar> = d
             .params
             .iter()
-            .map(|p| SchemeVar {
+            .zip(&row_params)
+            .filter(|(_, row)| !**row)
+            .map(|(p, _)| SchemeVar {
                 name: p.clone(),
                 first_order: false,
                 sendable: false,
             })
             .collect();
-        // Data types have no row parameters: a row variable in a field is unbound.
-        let lookup = |n: &str, k: VarKind| match k {
-            VarKind::Type => d
-                .params
-                .iter()
-                .position(|p| p == n)
-                .map(|i| Ty::Gen(i as u32)),
-            VarKind::Row => None,
+        let n_rows = row_params.iter().filter(|r| **r).count() as u32;
+        // A type parameter is `Gen` and a row parameter `RowGen`, each numbered among its kind.
+        let lookup = |n: &str, k: VarKind| {
+            let p = d.params.iter().position(|p| p == n)?;
+            let row = row_params.get(p).copied().unwrap_or(false);
+            let index = row_params[..p].iter().filter(|r| **r == row).count() as u32;
+            match (k, row) {
+                (VarKind::Type, false) => Some(Ty::Gen(index)),
+                (VarKind::Row, true) => Some(Ty::RowGen(index)),
+                _ => None,
+            }
         };
         let mut ctors = Vec::new();
         for (i, c) in d.ctors.iter().enumerate() {
@@ -90,6 +102,9 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
             let name = match c {
                 CtorDecl::Plain { name, .. } | CtorDecl::Gadt { name, .. } => name,
             };
+            if bad_ctors.contains(&(di, i)) {
+                continue;
+            }
             if env.ctors.contains_key(name) {
                 errs.push(
                     Diagnostic::new(
@@ -121,14 +136,24 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                     }
                     let scheme = Scheme {
                         vars: scheme_vars.clone(),
-                        rows: 0,
+                        rows: n_rows,
                         ty: Ty::fun_n(tys.clone(), result.clone()),
                     };
-                    (
-                        tys,
-                        (0..d.params.len() as u32).map(Ty::Gen).collect::<Vec<_>>(),
-                        scheme,
-                    )
+                    (tys, result_args.clone(), scheme)
+                }
+                CtorDecl::Gadt { .. } if has_rows => {
+                    errs.push(
+                        Diagnostic::new(
+                            "type.kind_mismatch",
+                            format!(
+                                "constructor `{name}` has a signature, but `{}` has a row parameter",
+                                d.name
+                            ),
+                        )
+                        .at_path(&cpath)
+                        .hint("row parameters work with plain constructors only"),
+                    );
+                    continue;
                 }
                 CtorDecl::Gadt { sig, .. } => {
                     let spath = cpath.sig();
@@ -200,10 +225,10 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
         }
     }
 
-    // Pass 3: first-order-ness, as a greatest fixpoint over the batch.
+    // Pass 4: first-order-ness, as a greatest fixpoint over the batch.
     let batch: Vec<String> = accepted.iter().map(|d| d.name.clone()).collect();
     compute_first_order(env, &batch);
-    // Pass 4: negativity (derived, so a stored type gets the same flag when loaded).
+    // Pass 5: negativity (derived, so a stored type gets the same flag when loaded).
     mark_negative(env, &batch);
     errs
 }
@@ -213,6 +238,8 @@ fn compute_first_order(env: &mut Env, batch: &[String]) {
         let mut changed = false;
         for name in batch {
             let still_fo = match env.data(name) {
+                // A row parameter is only ever some function's row (H10).
+                Some(d) if d.first_order && d.row_params.contains(&true) => false,
                 Some(d) if d.first_order => d.ctors.iter().all(|c| {
                     !c.existentials().contains(&true)
                         && c.fields.iter().all(|f| field_first_order(env, f))
@@ -329,14 +356,10 @@ enum Occurrence<'a> {
 }
 
 /// Whether a constructor is an ordinary one, whose scheme variables are exactly the data
-/// type's parameters (so a field's `Gen(i)` is parameter `i`).
-fn plain_ctor(c: &CtorInfo, params: usize) -> bool {
-    c.scheme.vars.len() == params
-        && c.result.len() == params
-        && c.result
-            .iter()
-            .enumerate()
-            .all(|(i, r)| *r == Ty::Gen(i as u32))
+/// type's parameters (so a field's `Gen(i)` is the i-th type parameter, `DataInfo::gen_param`).
+fn plain_ctor(c: &CtorInfo, d: &DataInfo) -> bool {
+    c.scheme.vars.len() == d.row_params.iter().filter(|r| !**r).count()
+        && c.result == d.param_vars()
 }
 
 /// Sets `negative` on each of `names` (data types in `env`): a type of its own recursive group
@@ -371,7 +394,7 @@ pub fn mark_negative(env: &mut Env, names: &[String]) {
         .iter()
         .map(|n| {
             let d = env.data(n).expect("reachable types are data types");
-            let gadt = d.ctors.iter().any(|c| !plain_ctor(c, d.params.len()));
+            let gadt = d.ctors.iter().any(|c| !plain_ctor(c, d));
             (n.clone(), vec![(gadt, gadt); d.params.len()])
         })
         .collect();
@@ -380,11 +403,11 @@ pub fn mark_negative(env: &mut Env, names: &[String]) {
         for n in &reach {
             let d = env.data(n).expect("reachable types are data types");
             let mut v = variances[n].clone();
-            for c in d.ctors.iter().filter(|c| plain_ctor(c, d.params.len())) {
+            for c in d.ctors.iter().filter(|c| plain_ctor(c, d)) {
                 for f in &c.fields {
                     occurrences(&variances, f, false, &mut |o, neg| {
                         if let Occurrence::Gen(i) = o
-                            && let Some(slot) = v.get_mut(i as usize)
+                            && let Some(slot) = d.gen_param(i).and_then(|p| v.get_mut(p))
                         {
                             if neg {
                                 slot.1 = true;
@@ -470,5 +493,241 @@ fn cons_of(t: &Ty, on: &mut dyn FnMut(&str)) {
         }
         Ty::Row(_, u, _) => u.iter().flat_map(|u| &u.args).for_each(|x| cons_of(x, on)),
         Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::RowGen(_) => {}
+    }
+}
+
+/// One use of a data parameter in a constructor: which parameter, whether it is used as a row,
+/// and where it is written.
+struct Use {
+    param: usize,
+    row: bool,
+    path: AstPath,
+}
+
+/// The most parameters a data type with a row parameter may have: its hashed form records which
+/// are rows in a 32-bit mask (H10).
+const MAX_ROW_PARAMS: usize = 32;
+
+/// Infers the kind of every parameter of `decls` (already registered in `env`) and records it
+/// in `DataInfo::row_params` (H10). A parameter is a row when it is used as one anywhere: as a
+/// row tail, or as the argument of a type application at a row parameter's position (of this
+/// batch, a fixpoint, or of a type already in `env`). Returns the constructors to skip,
+/// `(declaration, constructor)`: those that use a parameter whose uses disagree, which is
+/// reported once, at the first use that disagrees with the parameter's first use.
+fn infer_kinds(
+    env: &mut Env,
+    decls: &[&DataDecl],
+    errs: &mut Vec<Diagnostic>,
+) -> HashSet<(usize, usize)> {
+    let mut kinds: BTreeMap<String, Vec<bool>> = decls
+        .iter()
+        .map(|d| (d.name.clone(), vec![false; d.params.len()]))
+        .collect();
+    let uses_of = |kinds: &BTreeMap<String, Vec<bool>>, d: &DataDecl| -> Vec<Vec<Use>> {
+        let row_at = |n: &str, i: usize| match kinds.get(n) {
+            Some(k) => k.get(i).copied().unwrap_or(false),
+            None => env
+                .data(n)
+                .and_then(|d| d.row_params.get(i).copied())
+                .unwrap_or(false),
+        };
+        let path = AstPath::root(d.name.clone());
+        d.ctors
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut w = Walk {
+                    params: &d.params,
+                    bound: Vec::new(),
+                    row_at: &row_at,
+                    out: Vec::new(),
+                };
+                let cpath = path.ctor(i);
+                match c {
+                    CtorDecl::Plain { fields, .. } => {
+                        for (j, f) in fields.iter().enumerate() {
+                            w.ty(f, &cpath.field(j));
+                        }
+                    }
+                    CtorDecl::Gadt { sig, .. } => w.ty(sig, &cpath.sig()),
+                }
+                w.out
+            })
+            .collect()
+    };
+    loop {
+        let mut changed = false;
+        for d in decls {
+            let rows: Vec<usize> = uses_of(&kinds, d)
+                .into_iter()
+                .flatten()
+                .filter(|u| u.row)
+                .map(|u| u.param)
+                .collect();
+            let k = kinds.get_mut(&d.name).expect("every declaration has kinds");
+            for p in rows {
+                if !k[p] {
+                    k[p] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut bad = HashSet::new();
+    for (di, d) in decls.iter().enumerate() {
+        let path = AstPath::root(d.name.clone());
+        let k = &kinds[&d.name];
+        if let Some(p) = (MAX_ROW_PARAMS..k.len()).find(|p| k[*p]) {
+            errs.push(
+                Diagnostic::new(
+                    "type.kind_mismatch",
+                    format!(
+                        "`{}` has {} parameters and parameter `{}` is a row: at most \
+                         {MAX_ROW_PARAMS} parameters when one is a row",
+                        d.name,
+                        k.len(),
+                        d.params[p]
+                    ),
+                )
+                .at_path(&path.param(p))
+                .hint("group parameters into a data type, or make the row an earlier parameter"),
+            );
+            bad.extend((0..d.ctors.len()).map(|c| (di, c)));
+            continue;
+        }
+        let uses = uses_of(&kinds, d);
+        for (p, name) in d.params.iter().enumerate() {
+            let mut first: Option<bool> = None;
+            let mut clash = false;
+            for u in uses.iter().flatten().filter(|u| u.param == p) {
+                match first {
+                    None => first = Some(u.row),
+                    Some(r) if r != u.row => {
+                        let (now, before) = if u.row {
+                            ("an effect row", "a type")
+                        } else {
+                            ("a type", "an effect row")
+                        };
+                        errs.push(
+                            Diagnostic::new(
+                                "type.kind_mismatch",
+                                format!(
+                                    "parameter `{name}` of `{}` is used as {now} here, but as \
+                                     {before} before",
+                                    d.name
+                                ),
+                            )
+                            .at_path(&u.path)
+                            .hint(
+                                "a data parameter is either a type or an effect row; use \
+                                 another parameter for the other",
+                            ),
+                        );
+                        clash = true;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if clash {
+                for (c, us) in uses.iter().enumerate() {
+                    if us.iter().any(|u| u.param == p) {
+                        bad.insert((di, c));
+                    }
+                }
+            }
+        }
+    }
+    for (n, k) in kinds {
+        if let Some(TypeInfo::Data(d)) = env.types.get_mut(&n) {
+            d.row_params = k;
+        }
+    }
+    bad
+}
+
+/// Collects the uses of a declaration's parameters in one written type.
+struct Walk<'a> {
+    params: &'a [String],
+    /// Variables bound by a `forall` in a constructor's signature, which shadow parameters.
+    bound: Vec<String>,
+    /// Whether parameter `i` of the type named is a row.
+    row_at: &'a dyn Fn(&str, usize) -> bool,
+    out: Vec<Use>,
+}
+
+impl Walk<'_> {
+    fn param(&self, v: &str) -> Option<usize> {
+        if self.bound.iter().any(|b| b == v) {
+            return None;
+        }
+        self.params.iter().position(|p| p == v)
+    }
+
+    fn push(&mut self, v: &str, row: bool, path: &AstPath) {
+        if let Some(param) = self.param(v) {
+            self.out.push(Use {
+                param,
+                row,
+                path: path.clone(),
+            });
+        }
+    }
+
+    /// The paths match `convert_type`'s, so a clash is reported where conversion would be.
+    fn ty(&mut self, t: &SType, path: &AstPath) {
+        match t {
+            SType::Var(v) => self.push(v, false, path),
+            SType::Con(n, args) => {
+                for (i, a) in args.iter().enumerate() {
+                    match a {
+                        SType::Var(v) if (self.row_at)(n, i) => self.push(v, true, &path.arg(i)),
+                        _ => self.ty(a, &path.arg(i)),
+                    }
+                }
+            }
+            SType::Fun(args, res) => {
+                for (i, a) in args.iter().enumerate() {
+                    self.ty(a, &path.arg(i));
+                }
+                let rpath = path.result();
+                match &**res {
+                    SType::Eff(r, inner) => {
+                        self.row(r, &rpath.child("row"));
+                        self.ty(inner, &rpath.result());
+                    }
+                    other => self.ty(other, &rpath),
+                }
+            }
+            SType::Forall(vs, body) => {
+                let n = self.bound.len();
+                self.bound.extend(vs.iter().cloned());
+                self.ty(body, &path.body());
+                self.bound.truncate(n);
+            }
+            SType::Eff(r, inner) => {
+                self.row(r, &path.child("row"));
+                self.ty(inner, &path.result());
+            }
+            SType::Row(r) => self.row(r, path),
+        }
+    }
+
+    fn row(&mut self, r: &EffRow, path: &AstPath) {
+        for (i, l) in r.labels.iter().enumerate() {
+            if let EffLabel::User(_, args) = l {
+                let lpath = path.indexed("label", i);
+                for (j, a) in args.iter().enumerate() {
+                    self.ty(a, &lpath.arg(j));
+                }
+            }
+        }
+        if let Some(v) = &r.tail {
+            self.push(v, true, path);
+        }
     }
 }

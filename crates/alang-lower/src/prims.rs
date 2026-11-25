@@ -130,6 +130,54 @@ impl Prim {
         )
     }
 
+    /// Whether the primitive's row has `io` (V3 spec §3): it touches the world outside the run.
+    /// A splice may not reach one (`splice.io`, C5 plan A6), and neither may `debug_eval`.
+    pub fn is_io(self) -> bool {
+        use Prim::*;
+        matches!(
+            self,
+            Print
+                | Println
+                | Eprint
+                | Eprintln
+                | ReadLine
+                | ReadFile
+                | WriteFile
+                | AppendFile
+                | ListDir
+                | FileInfo
+                | Args
+                | EnvVar
+                | Cwd
+                | WallMs
+                | Exit
+        )
+    }
+
+    /// Whether the primitive's row has `async` (V3 spec §3): tasks, channels, mutexes and the
+    /// virtual clock.
+    pub fn is_async(self) -> bool {
+        use Prim::*;
+        matches!(
+            self,
+            Scope
+                | Spawn
+                | Await
+                | Cancel
+                | Timeout
+                | Race
+                | Yield
+                | Chan
+                | Send
+                | Recv
+                | Close
+                | Mutex
+                | WithMutex
+                | Sleep
+                | NowMs
+        )
+    }
+
     /// Whether a call to the primitive can unwind natively: it is a yield point (cancellation
     /// is delivered there) or it can raise a task-local fault (C4 plan, B2). The rest only
     /// raise run-ending faults (out of memory, internal), so native code calls them without a
@@ -195,5 +243,33 @@ mod tests {
             assert_eq!(p.arity(), params, "arity of `{name}`");
         }
         assert_eq!(PRIMS.len(), alang_types::BUILTINS.len());
+    }
+
+    /// The labels written in a built-in's type: every `(! [...] ...)` row's labels.
+    fn labels(ty: &str) -> Vec<&str> {
+        ty.split("(! [")
+            .skip(1)
+            .flat_map(|r| r.split([']', '|']).next().unwrap_or("").split_whitespace())
+            .collect()
+    }
+
+    /// The runtime's effect predicates are exactly the builtins whose V3 row has `io` or `async`
+    /// (C5 plan, A5), so a future builtin can't drift.
+    #[test]
+    fn is_io_and_is_async_are_the_builtin_rows() {
+        for (name, prim, _) in PRIMS {
+            let ty = alang_types::BUILTINS
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("`{name}` has no type"))
+                .1;
+            let ls = labels(ty);
+            assert_eq!(prim.is_io(), ls.contains(&"io"), "io: `{name}`: {ty}");
+            assert_eq!(
+                prim.is_async(),
+                ls.contains(&"async"),
+                "async: `{name}`: {ty}"
+            );
+        }
     }
 }

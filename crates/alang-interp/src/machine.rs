@@ -1613,54 +1613,17 @@ impl<'p> Machine<'p, '_, '_> {
 
 /// Why `debug_eval` never runs `prim`, if it doesn't. These are exactly the built-ins whose V3
 /// row has `io` ("performs io") or `async` ("is async"), the labels `debug_probe` refuses
-/// statically (a test checks the correspondence). The dynamic check is the backstop for
+/// statically (`Prim::is_io` and `is_async` are pinned to those rows by a test). The dynamic check is the backstop for
 /// effects the static one cannot see: calls through function values whose rows are open (a
 /// closure in the paused heap reached through a parameter). The other labels: `exn` and `div`
 /// are allowed; `st` is allowed except writes to old objects (`check_pure`).
 fn always_impure(prim: Prim) -> Option<&'static str> {
-    use Prim::*;
-    match prim {
-        Print | Println | Eprint | Eprintln | ReadLine | ReadFile | WriteFile | AppendFile
-        | ListDir | FileInfo | Args | EnvVar | Cwd | WallMs | Exit => Some("performs io"),
-        Sleep | NowMs | Scope | Spawn | Await | Cancel | Timeout | Race | Yield | Chan | Send
-        | Recv | Close | Mutex | WithMutex => Some("is async"),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod pure_tests {
-    use alang_lower::PRIMS;
-    use alang_types::BUILTINS;
-
-    use super::always_impure;
-
-    /// The labels written in a built-in's type: every `(! [...] …)` row's labels.
-    fn labels(ty: &str) -> Vec<&str> {
-        ty.split("(! [")
-            .skip(1)
-            .flat_map(|r| r.split([']', '|']).next().unwrap_or("").split_whitespace())
-            .collect()
-    }
-
-    #[test]
-    fn the_dynamic_refusals_are_the_io_and_async_built_ins() {
-        for (name, prim, _) in PRIMS {
-            let ty = BUILTINS
-                .iter()
-                .find(|(n, _)| n == name)
-                .unwrap_or_else(|| panic!("`{name}` has no type"))
-                .1;
-            let ls = labels(ty);
-            let want = if ls.contains(&"io") {
-                Some("performs io")
-            } else if ls.contains(&"async") {
-                Some("is async")
-            } else {
-                None
-            };
-            assert_eq!(always_impure(*prim), want, "`{name}`: {ty}");
-        }
+    if prim.is_io() {
+        Some("performs io")
+    } else if prim.is_async() {
+        Some("is async")
+    } else {
+        None
     }
 }
 

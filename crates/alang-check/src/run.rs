@@ -377,7 +377,7 @@ impl Scope {
 }
 
 /// Whether `scope` reports a result of `p` known without running it (a cached result, or
-/// `Unimplemented`/`TypeMismatch`), rather than omitting it.
+/// `Unimplemented`/`TypeMismatch`/`Effectful`), rather than omitting it.
 fn reports_known(scope: &Scope, p: &PropInfo) -> bool {
     match scope {
         Scope::Stale => false,

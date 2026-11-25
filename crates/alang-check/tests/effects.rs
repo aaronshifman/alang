@@ -73,3 +73,15 @@ fn stale_checks_skip_an_effectful_property() {
     // As for `type_mismatch`, `todo` lists it; a stale check does not run it.
     assert!(run(&mut c, Scope::Stale).is_empty());
 }
+
+#[test]
+fn an_implementation_whose_evaluation_prints_is_reported_not_run() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(spec f : (-> Int Int) (prop same (fn (x) (eq (f x) (f x)))))\n\
+         (def f (let ((u (println \"x\"))) (fn (x) (+ x 0))))",
+    )
+    .unwrap();
+    let r = run(&mut c, Scope::Named("f".into()));
+    assert_eq!((r[0].status, r[0].trials), (Status::Effectful, 0), "{r:?}");
+}

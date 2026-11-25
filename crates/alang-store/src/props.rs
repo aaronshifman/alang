@@ -199,13 +199,15 @@ pub(crate) fn prepare_props(
     lenient: bool,
 ) -> Res<Vec<PreparedProp>> {
     let mut ps = prepare_all(view, form)?;
+    let mut state = StateIndex::new(conn);
     for p in &mut ps {
-        if p.effectful.is_none() && p.effects.contains(Labels::ST) {
+        if p.effectful.is_none() && touches_state(p.effects) {
             let mut refs = term_refs(&p.group.members[0], p.group.hash);
             refs.remove(&p.member());
-            if let Some(caf) = shared_state(conn, refs).map_err(|d| vec![d])? {
+            if let Some(holder) = state.holder(refs).map_err(|d| vec![d])? {
+                let caf = member_name(conn, Kind::Term, holder).map_err(|d| vec![d])?;
                 p.effectful = Some(shared_state_refusal(
-                    &p.name, None, p.effects, &caf, &p.path,
+                    &p.name, None, false, p.effects, &caf, &p.path,
                 ));
             }
         }
@@ -239,8 +241,14 @@ fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
     }
 }
 
+/// Where a law's or spec property's diagnostics point (named `target/prop` or by the law):
+/// its body. Define time and the derived `Effectful` verdict share it.
+fn body_root(name: &str) -> String {
+    format!("{name}/body")
+}
+
 fn prepare_law(view: &View, l: &LawDecl) -> Res<PreparedProp> {
-    let root = format!("{}/body", l.name);
+    let root = body_root(&l.name);
     let checked = check_expr_at(&view.env, &l.body, &root)?;
     finish(
         view,
@@ -270,7 +278,7 @@ fn prepare_refines(view: &View, r: &RefinesDecl) -> Res<PreparedProp> {
 
 fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedProp> {
     let name = prop_name(&s.name, &p.name);
-    let root = format!("{name}/body");
+    let root = body_root(&name);
     let wrapped = with_self(&s.name, &s.ty, &p.body);
     let checked = check_expr_at(&view.env, &wrapped, &root).map_err(|ds| {
         let ds = reroot(
@@ -369,67 +377,180 @@ fn finish(
     })
 }
 
-/// The first top-level definition reachable from `starts` (themselves included, then through
-/// stored term dependencies) whose evaluation has `st`: state created once, when it is first
-/// used, and shared by every trial that reaches it (spec §5's non-local `st`). A definition
-/// whose evaluation has `st` is a non-value that allocates, or refers to one; the name is the
-/// one that refers to no other such definition, so it is the definition that holds the state.
-pub(crate) fn shared_state(
-    conn: &Connection,
-    starts: impl IntoIterator<Item = MemberRef>,
-) -> DbResult<Option<String>> {
-    let mut seen: HashSet<MemberRef> = HashSet::new();
-    let mut queue: std::collections::VecDeque<MemberRef> = starts.into_iter().collect();
-    let mut groups: HashMap<Hash, Vec<HDef>> = HashMap::new();
-    let mut stateful: Vec<MemberRef> = Vec::new();
-    while let Some(m) = queue.pop_front() {
-        if !seen.insert(m) || member(conn, m)?.is_none_or(|r| r.kind != Kind::Term) {
-            continue;
-        }
-        if let std::collections::hash_map::Entry::Vacant(e) = groups.entry(m.hash) {
-            e.insert(load_term_group(conn, m.hash)?);
-        }
-        let def = groups[&m.hash]
-            .get(m.idx as usize)
-            .ok_or_else(|| internal(format!("member {}/{} is missing", m.hash, m.idx)))?;
-        if labels(&def.effects)?.contains(Labels::ST) {
-            stateful.push(m);
-        }
-        queue.extend(dependencies(conn, m)?);
-    }
-    let mut holder = stateful.first().copied();
-    for &m in &stateful {
-        let deps = dependencies(conn, m)?;
-        if !deps.iter().any(|d| *d != m && stateful.contains(d)) {
-            holder = Some(m);
-            break;
-        }
-    }
-    holder.map(|m| member_name(conn, Kind::Term, m)).transpose()
+/// Whether a property with effects `labels` can reach state: only then can it share a
+/// top-level definition's.
+fn touches_state(labels: Labels) -> bool {
+    labels.contains(Labels::ST) || labels.contains(Labels::ASYNC)
 }
 
-/// `spec.effectful_property` for a property with effects `labels` that shares the state of the
-/// top-level definition `caf` across trials (through `implementation`, if given).
+/// A top-level definition whose evaluation has `st` or `async` holds state (a `Ref`, `Array`,
+/// `Mutex` or `Chan`, or a closure over one) made once per run, when it is first used, and seen
+/// by every trial that reaches it (spec §5's non-local `st`). Such a definition is a non-value
+/// that allocates, or refers to one.
+///
+/// `StateIndex` answers, for a member, which holder it reaches through stored term
+/// dependencies. Each member's labels and dependencies are loaded once, and answers are
+/// memoized per strongly connected component, so one index serves every property of a call.
+pub(crate) struct StateIndex<'c> {
+    conn: &'c Connection,
+    nodes: HashMap<MemberRef, StateNode>,
+    groups: HashMap<Hash, Vec<HDef>>,
+    /// The holder each finished member reaches, if any.
+    reach: HashMap<MemberRef, Option<MemberRef>>,
+}
+
+struct StateNode {
+    stateful: bool,
+    deps: Vec<MemberRef>,
+}
+
+impl<'c> StateIndex<'c> {
+    pub(crate) fn new(conn: &'c Connection) -> Self {
+        StateIndex {
+            conn,
+            nodes: HashMap::new(),
+            groups: HashMap::new(),
+            reach: HashMap::new(),
+        }
+    }
+
+    fn load(&mut self, m: MemberRef) -> DbResult<()> {
+        if self.nodes.contains_key(&m) {
+            return Ok(());
+        }
+        let node = if member(self.conn, m)?.is_some_and(|r| r.kind == Kind::Term) {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.groups.entry(m.hash) {
+                e.insert(load_term_group(self.conn, m.hash)?);
+            }
+            let def = self.groups[&m.hash]
+                .get(m.idx as usize)
+                .ok_or_else(|| internal(format!("member {}/{} is missing", m.hash, m.idx)))?;
+            StateNode {
+                stateful: touches_state(labels(&def.effects)?),
+                deps: dependencies(self.conn, m)?,
+            }
+        } else {
+            StateNode {
+                stateful: false,
+                deps: Vec::new(),
+            }
+        };
+        self.nodes.insert(m, node);
+        Ok(())
+    }
+
+    /// The first holder reachable from `starts` (themselves included).
+    pub(crate) fn holder(
+        &mut self,
+        starts: impl IntoIterator<Item = MemberRef>,
+    ) -> DbResult<Option<MemberRef>> {
+        for m in starts {
+            if let Some(h) = self.reach_from(m)? {
+                return Ok(Some(h));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The holder `root` reaches: the one a dependency reaches if any (the definition that
+    /// really holds the state, not an alias of it), else `root`'s component's own. Tarjan's
+    /// algorithm, iterative, so long dependency chains cannot overflow the stack; components
+    /// finish dependencies first.
+    fn reach_from(&mut self, root: MemberRef) -> DbResult<Option<MemberRef>> {
+        if let Some(r) = self.reach.get(&root) {
+            return Ok(*r);
+        }
+        let mut index: HashMap<MemberRef, (usize, usize)> = HashMap::new();
+        let mut stack: Vec<MemberRef> = Vec::new();
+        let mut on_stack: HashSet<MemberRef> = HashSet::new();
+        let mut calls: Vec<(MemberRef, usize)> = Vec::new();
+        self.load(root)?;
+        index.insert(root, (0, 0));
+        stack.push(root);
+        on_stack.insert(root);
+        calls.push((root, 0));
+        while let Some(&(v, i)) = calls.last() {
+            if let Some(&w) = self.nodes[&v].deps.get(i) {
+                calls.last_mut().expect("nonempty").1 += 1;
+                if w == v || self.reach.contains_key(&w) {
+                    continue;
+                }
+                if let Some(&(wi, _)) = index.get(&w) {
+                    if on_stack.contains(&w) {
+                        let e = index.get_mut(&v).expect("indexed");
+                        e.1 = e.1.min(wi);
+                    }
+                    continue;
+                }
+                self.load(w)?;
+                let n = index.len();
+                index.insert(w, (n, n));
+                stack.push(w);
+                on_stack.insert(w);
+                calls.push((w, 0));
+                continue;
+            }
+            calls.pop();
+            let (vi, vl) = index[&v];
+            if let Some(&(u, _)) = calls.last() {
+                let e = index.get_mut(&u).expect("indexed");
+                e.1 = e.1.min(vl);
+            }
+            if vl != vi {
+                continue;
+            }
+            let at = stack.iter().rposition(|m| *m == v).expect("on the stack");
+            let comp: Vec<MemberRef> = stack.split_off(at);
+            for m in &comp {
+                on_stack.remove(m);
+            }
+            let outside = comp
+                .iter()
+                .flat_map(|m| self.nodes[m].deps.iter())
+                .filter(|d| !comp.contains(d))
+                .find_map(|d| self.reach.get(d).copied().flatten());
+            let own = comp.iter().copied().find(|m| self.nodes[m].stateful);
+            let r = outside.or(own);
+            for m in comp {
+                self.reach.insert(m, r);
+            }
+        }
+        Ok(self.reach[&root])
+    }
+}
+
+/// `spec.effectful_property` for a property with effects `labels` that reaches the state of
+/// the top-level definition `caf` (through `implementation`, if given; `own` when `caf` is the
+/// implementation itself).
 fn shared_state_refusal(
     name: &str,
     implementation: Option<&str>,
+    own: bool,
     labels: Labels,
     caf: &str,
     path: &AstPath,
 ) -> Diagnostic {
     let through = implementation.map_or(String::new(), |i| format!(", run against `{i}`,"));
+    let hint = if own {
+        format!(
+            "move the `(ref …)` inside `{caf}`'s `fn`, so that every call makes its own; \
+             every trial must start fresh"
+        )
+    } else {
+        format!(
+            "every trial must start fresh: build the Ref (or Mutex or Chan) inside the property, \
+             or pass it in as an argument instead of reaching `{caf}`"
+        )
+    };
     Diagnostic::new(
         "spec.effectful_property",
         format!(
-            "`{name}`{through} has effects {labels}: it shares state across trials through \
-             `{caf}`, a top-level definition evaluated once"
+            "`{name}`{through} has effects {labels}: it reaches state held by `{caf}`, a \
+             top-level definition evaluated once per run"
         ),
     )
     .at_path(path)
-    .hint(format!(
-        "every trial must start fresh: build the Ref inside the property, or pass it in as an \
-         argument instead of reaching `{caf}`"
-    ))
+    .hint(hint)
 }
 
 /// `spec.effectful_property` unless running a property with effects `labels` and generated
@@ -444,28 +565,30 @@ pub(crate) fn effect_rule(
     params: &[Ty],
     path: &AstPath,
 ) -> Result<(), Diagnostic> {
-    let why = if labels.contains(Labels::IO) {
+    let io = labels.contains(Labels::IO);
+    let why = if io {
         "a property may not do IO"
     } else if labels.contains(Labels::ST) && params.iter().any(|p| holds_mutable(env, p)) {
         "its state reaches a generated input, which can hold a Ref or Array"
     } else {
         return Ok(());
     };
-    let (message, hint) = match implementation {
-        None => (
-            format!("`{name}` has effects {labels}: {why}"),
-            "properties run many times during checks, so they must be repeatable: keep IO out \
-             of the property and test the pure function behind it (split the computation from \
-             the printing or reading), and build any Ref or Array it uses inside it"
-                .to_string(),
+    let message = match implementation {
+        None => format!("`{name}` has effects {labels}: {why}"),
+        Some(imp) => format!("`{name}`, run against `{imp}`, has effects {labels}: {why}"),
+    };
+    let hint = match (io, implementation) {
+        (true, None) => "properties run many times during checks, so they must be repeatable: \
+             keep IO out of the property and test the pure function behind it (split the \
+             computation from the printing or reading)"
+            .to_string(),
+        (true, Some(imp)) => format!(
+            "split `{imp}` into a pure core that the spec describes and a caller that does the \
+             IO, or drop the property"
         ),
-        Some(imp) => (
-            format!("`{name}`, run against `{imp}`, has effects {labels}: {why}"),
-            format!(
-                "split `{imp}` into a pure core that the spec describes and a caller that does \
-                 the IO, or drop the property"
-            ),
-        ),
+        (false, _) => "don't mutate a generated input: copy it into a fresh Array inside the \
+             property (or the implementation), or take an immutable type"
+            .to_string(),
     };
     Err(Diagnostic::new("spec.effectful_property", message)
         .at_path(path)
@@ -836,7 +959,7 @@ fn implementation_in(conn: &Connection, view: &View, p: &PropInfo) -> DbResult<I
         return Ok(Implementation::Law);
     };
     let base = target_implementation(conn, view, target)?;
-    with_effects(conn, view, p, base)
+    with_effects(conn, view, &mut StateIndex::new(conn), p, base)
 }
 
 /// What the properties of `target`'s spec are checked against, before the effect rule (which
@@ -868,6 +991,7 @@ fn target_implementation(conn: &Connection, view: &View, target: &str) -> DbResu
 fn with_effects(
     conn: &Connection,
     view: &View,
+    state: &mut StateIndex,
     p: &PropInfo,
     base: Implementation,
 ) -> DbResult<Implementation> {
@@ -887,19 +1011,29 @@ fn with_effects(
     let Ok(prop) = def_scheme(def, p.member.hash, &view.data_names) else {
         return Ok(base);
     };
-    let eval = labels(&def.effects)?;
+    // Running the property evaluates the implementation first (a CAF's body runs on first
+    // use), so its evaluation labels count too: they are `env.effects`, loaded from its member.
+    let imp_eval = view
+        .env
+        .effects
+        .get(target)
+        .copied()
+        .unwrap_or(Labels::EMPTY);
+    let eval = labels(&def.effects)?.union(imp_eval);
     let effects = property_effects(&view.env, &prop, eval, Some(scheme));
     let params = property_params(&ints(&prop.ty), true).unwrap_or_default();
-    let path = AstPath::root(format!("{}/body", p.name));
+    let path = AstPath::root(body_root(&p.name));
     let mut verdict = effect_rule(&view.env, &p.name, Some(target), effects, &params, &path);
-    if verdict.is_ok() && effects.contains(Labels::ST) {
+    if verdict.is_ok() && touches_state(effects) {
         let mut starts = term_refs(def, p.member.hash);
         starts.remove(&p.member);
         starts.insert(*m);
-        if let Some(caf) = shared_state(conn, starts)? {
+        if let Some(holder) = state.holder(starts)? {
+            let caf = member_name(conn, Kind::Term, holder)?;
             verdict = Err(shared_state_refusal(
                 &p.name,
                 Some(target),
+                holder == *m,
                 effects,
                 &caf,
                 &path,
@@ -910,7 +1044,13 @@ fn with_effects(
         Ok(()) => base,
         Err(d) => Implementation::Effectful {
             member: *m,
-            reason: format!("{}: {}; {}", d.code, d.message, d.hint.unwrap_or_default()),
+            reason: format!(
+                "{}: {} (at {}); {}",
+                d.code,
+                d.message,
+                d.path.unwrap_or_default(),
+                d.hint.unwrap_or_default()
+            ),
         },
     })
 }
@@ -943,6 +1083,7 @@ impl Codebase {
     pub fn implementations(&self, props: &[PropInfo]) -> Result<Vec<Implementation>, Diagnostic> {
         let view = load_view(&self.conn, &[])?;
         let mut known: HashMap<&str, Implementation> = HashMap::new();
+        let mut state = StateIndex::new(&self.conn);
         props
             .iter()
             .map(|p| match &p.target {
@@ -956,7 +1097,7 @@ impl Codebase {
                             imp
                         }
                     };
-                    with_effects(&self.conn, &view, p, base)
+                    with_effects(&self.conn, &view, &mut state, p, base)
                 }
             })
             .collect()
@@ -1011,6 +1152,7 @@ impl Codebase {
         let mut failing: BTreeMap<(Kind, String), Vec<String>> = BTreeMap::new();
         let mut known: HashMap<String, Implementation> = HashMap::new();
         let mut effectful: HashSet<String> = HashSet::new();
+        let mut state = StateIndex::new(&self.conn);
         for p in self.props()? {
             let (owner, implementation) = match &p.target {
                 None => {
@@ -1029,7 +1171,7 @@ impl Codebase {
                     if first {
                         known.insert(t.clone(), target_implementation(&self.conn, &view, t)?);
                     }
-                    match with_effects(&self.conn, &view, &p, known[t].clone())? {
+                    match with_effects(&self.conn, &view, &mut state, &p, known[t].clone())? {
                         Implementation::Missing => {
                             if first {
                                 out.push(TodoItem {

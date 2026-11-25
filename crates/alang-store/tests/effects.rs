@@ -444,3 +444,157 @@ fn a_law_whose_helper_starts_sharing_state_goes_to_todo() {
         .expect("the law is in todo");
     assert!(law.reason.contains("`ints`"), "{}", law.reason);
 }
+
+/// The reason an implementation makes the first property of `target`'s spec effectful, or
+/// `None` when it does not.
+fn effectful_reason(c: &Codebase, target: &str) -> Option<String> {
+    let props = c.props().unwrap();
+    let p = props
+        .iter()
+        .find(|p| p.target.as_deref() == Some(target))
+        .unwrap();
+    let one = c.implementation(p).unwrap();
+    let all = c.implementations(std::slice::from_ref(p)).unwrap();
+    assert_eq!(all, vec![one.clone()]);
+    match one {
+        Implementation::Effectful { reason, .. } => Some(reason),
+        _ => None,
+    }
+}
+
+const SAME_F: &str = "(spec f : (-> Int Int) (prop same (fn (x) (eq (f x) (f x)))))";
+
+#[test]
+fn an_implementation_whose_evaluation_does_io_is_effectful() {
+    for body in [
+        "(let ((u (println \"x\"))) (fn (x) (+ x 0)))",
+        "(let ((t (wall-ms unit))) (fn (x) (+ x 0)))",
+    ] {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define(&format!("{SAME_F}\n(def f {body})")).unwrap();
+        let reason = effectful_reason(&c, "f").unwrap_or_else(|| panic!("{body} is not effectful"));
+        assert!(reason.contains("may not do IO"), "{reason}");
+    }
+}
+
+#[test]
+fn an_alias_of_an_io_caf_is_effectful() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!(
+        "(def g (let ((u (println \"x\"))) (fn (x) (+ x 0))))\n(def f g)\n{SAME_F}"
+    ))
+    .unwrap();
+    assert!(effectful_reason(&c, "f").is_some());
+}
+
+#[test]
+fn an_implementation_that_becomes_an_io_caf_through_an_update_is_effectful() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!("(def g (fn (x) (+ x 0)))\n(def f g)\n{SAME_F}"))
+        .unwrap();
+    assert!(effectful_reason(&c, "f").is_none());
+    c.update("g", "(def g (let ((u (println \"x\"))) (fn (x) (+ x 0))))")
+        .unwrap();
+    assert!(effectful_reason(&c, "f").is_some());
+    assert!(
+        c.todo()
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "f" && t.reason.starts_with("spec.effectful_property"))
+    );
+}
+
+#[test]
+fn state_reaching_an_input_gets_its_own_hint() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let d = define_err(
+        &mut c,
+        "(law arr (fn (a) (eq (array-length a) (array-length a))))",
+    );
+    let hint = d.hint.unwrap_or_default();
+    assert!(hint.contains("don't mutate a generated input"), "{hint}");
+    assert!(hint.contains("fresh Array"), "{hint}");
+}
+
+#[test]
+fn shared_state_is_held_by_a_definition_evaluated_once_per_run() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(SHARED).unwrap();
+    let d = define_err(&mut c, "(law ticks (fn (x) (eq (tick x) (tick x))))");
+    assert!(
+        d.message.contains(
+            "reaches state held by `counter`, a top-level definition evaluated once per run"
+        ),
+        "{}",
+        d.message
+    );
+}
+
+#[test]
+fn an_implementation_holding_its_own_ref_is_told_to_move_it_inside() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!(
+        "(def f (let ((r (ref 0))) (fn (x) (let ((u (ref-set! r x))) (ref-get r)))))\n{SAME_F}"
+    ))
+    .unwrap();
+    let reason = effectful_reason(&c, "f").expect("effectful");
+    assert!(
+        reason.contains("move the `(ref …)` inside `f`'s `fn`"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_global_mutex_is_shared_state() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def lock : (Mutex Int) (mutex 0))").unwrap();
+    let d = define_err(
+        &mut c,
+        "(law locked (fn (x) (eq (with-mutex lock (fn (v) (Pair (+ v x) v))) (with-mutex lock (fn (v) (Pair v v))))))",
+    );
+    assert_eq!(d.code, "spec.effectful_property");
+    assert!(d.message.contains("`lock`"), "{}", d.message);
+}
+
+#[test]
+fn an_effectful_implementation_points_where_define_would() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!(
+        "(def f (let ((u (println \"x\"))) (fn (x) (+ x 0))))\n{SAME_F}"
+    ))
+    .unwrap();
+    let reason = effectful_reason(&c, "f").expect("effectful");
+    // A property that does the IO itself is refused at define, at the same path.
+    let d = define_err(
+        &mut c,
+        "(spec h : (-> Int Int) (prop same (fn (x) (let ((u (println \"x\"))) (eq (h x) x)))))",
+    );
+    assert_eq!(d.path.as_deref(), Some("h/same/body"));
+    assert!(reason.contains("at f/same/body"), "{reason}");
+}
+
+#[test]
+fn shared_state_is_found_through_a_recursive_group_and_an_alias_chain() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(SHARED).unwrap();
+    c.define(
+        "(def ev (fn (n) (if (< n 1) (tick 0) (od (- n 1)))))\n\
+         (def od (fn (n) (if (< n 1) 1 (ev (- n 1)))))\n\
+         (def ints2 ints)\n(def ints3 ints2)",
+    )
+    .unwrap();
+    let d = define_err(&mut c, "(law rec (fn (x) (eq (ev 2) (od 3))))");
+    assert!(d.message.contains("`counter`"), "{}", d.message);
+    let d = define_err(
+        &mut c,
+        "(law alias (fn (x) (let ((u (ref-set! ints3 x))) (eq x x))))",
+    );
+    assert!(d.message.contains("`ints`"), "{}", d.message);
+    // A pure recursive group is fine.
+    c.define(
+        "(def ev2 (fn (n) (if (< n 1) true (od2 (- n 1)))))\n\
+         (def od2 (fn (n) (if (< n 1) false (ev2 (- n 1)))))\n\
+         (law fine (fn (x) (let ((r (ref (ev2 2)))) (ref-get r))))",
+    )
+    .unwrap();
+}

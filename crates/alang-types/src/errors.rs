@@ -120,13 +120,14 @@ pub(crate) fn effect_error(
     let UnifyError::EffectMismatch(..) = err else {
         // Two labels of one effect whose arguments differ (one label per name, H2).
         if let UnifyError::Mismatch(x, y) = &err {
-            let (allowed, found) = shown_rows(tvs, ctx, row);
-            let (xs, ys) = tvs.show_pair(x, y);
+            let mut n = Namer::new();
+            let (allowed, found) = shown_rows_in(tvs, ctx, row, &mut n);
+            let (xs, ys) = tvs.show_pair_in(x, y, &mut n);
             return Diagnostic::new(
                 "type.effect_mismatch",
                 format!(
                     "this has effects {found}, but only {allowed} is allowed here: the same \
-                     effect with different arguments ({xs} is not {ys})"
+                     effect with different arguments ({xs} and {ys} differ)"
                 ),
             )
             .at_path(path)
@@ -163,17 +164,21 @@ pub(crate) fn effect_error(
 /// out, as `to_surface` leaves out a row variable that occurs once (A17): `[div]`, not
 /// `[div | e]`. Rigid (annotated) row variables are always shown.
 fn shown_rows(tvs: &Tvs, a: &Ty, b: &Ty) -> (String, String) {
+    shown_rows_in(tvs, a, b, &mut Namer::new())
+}
+
+/// `shown_rows`, with names shared with other text of the same message.
+fn shown_rows_in(tvs: &Tvs, a: &Ty, b: &Ty, n: &mut Namer) -> (String, String) {
     let (pa, pb) = (tvs.row_parts(a), tvs.row_parts(b));
     type Parts = (Labels, Vec<ULabel>, Option<Ty>);
     let lone = |p: &Parts, other: &Parts| matches!(&p.2, Some(t @ Ty::Var(_)) if other.2.as_ref() != Some(t));
-    let mut n = Namer::new();
     let mut show = |row: &Ty, p: &Parts, other: &Parts| {
         if lone(p, other) && p.1.is_empty() {
             p.0.to_string()
         } else if lone(p, other) {
-            tvs.row_text(&Ty::Row(p.0, p.1.clone(), None), &mut n)
+            tvs.row_text(&Ty::Row(p.0, p.1.clone(), None), n)
         } else {
-            tvs.row_text(row, &mut n)
+            tvs.row_text(row, n)
         }
     };
     let sa = show(a, &pa, &pb);
@@ -301,12 +306,14 @@ pub(crate) fn duplicate_labels(tvs: &Tvs, t: &Ty, err: UnifyError, path: &AstPat
     let UnifyError::Mismatch(x, y) = err else {
         return unify_error(tvs, t, t, err, path);
     };
-    let ts = type_text(&tvs.to_surface(t, &mut Namer::new()));
-    let (xs, ys) = tvs.show_pair(&x, &y);
+    let mut n = Namer::new();
+    let ts = type_text(&tvs.to_surface(t, &mut n));
+    let (xs, ys) = tvs.show_pair_in(&x, &y, &mut n);
     Diagnostic::new(
         "type.effect_mismatch",
         format!(
-            "a row in {ts} has the same effect twice with different arguments ({xs} is not {ys})"
+            "a row in {ts} has the same effect twice with different arguments ({xs} and {ys} \
+             differ)"
         ),
     )
     .at_path(path)
@@ -325,23 +332,26 @@ const ONE_LABEL_PER_NAME: &str = "a row holds one label per effect, so a handler
 pub(crate) fn handle_label_conflict(
     tvs: &Tvs,
     effect: &str,
-    row: &Ty,
     err: UnifyError,
     path: &AstPath,
 ) -> Diagnostic {
-    let UnifyError::Mismatch(x, y) = err else {
-        return unify_error(tvs, row, row, err, path);
-    };
-    let (xs, ys) = tvs.show_pair(&x, &y);
-    Diagnostic::new(
-        "type.effect_mismatch",
-        format!(
-            "this handle's `{effect}` and the `{effect}` around it have different arguments \
-             ({xs} is not {ys})"
+    let msg = match err {
+        UnifyError::Mismatch(x, y) => {
+            let (xs, ys) = tvs.show_pair(&x, &y);
+            format!(
+                "this handle's `{effect}` and the `{effect}` around it have different arguments \
+                 ({xs} and {ys} differ)"
+            )
+        }
+        // Arguments that cannot be made equal for another reason (an infinite type, say).
+        _ => format!(
+            "this handle's `{effect}` and the `{effect}` around it have arguments that cannot \
+             be made equal"
         ),
-    )
-    .at_path(path)
-    .hint(ONE_LABEL_PER_NAME)
+    };
+    Diagnostic::new("type.effect_mismatch", msg)
+        .at_path(path)
+        .hint(ONE_LABEL_PER_NAME)
 }
 
 /// Evaluating something performs the user effects `user`, which nothing can handle there (H8).

@@ -19,7 +19,7 @@ enum Key {
 /// Assigns names to variables, skolems and scheme parameters. One `Namer` per printed message, so
 /// that related types (expected and actual, say) use the same names. A name is never handed out
 /// twice, so distinct things always print differently.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Namer {
     names: HashMap<Key, String>,
     used: HashSet<String>,
@@ -248,18 +248,25 @@ impl Tvs {
     /// printed curried. Either may be a row (unifying rows, or labels' arguments, can fail on
     /// one): a row is printed as a row, `[io | e]`.
     pub fn show_pair(&self, a: &Ty, b: &Ty) -> (String, String) {
+        self.show_pair_in(a, b, &mut Namer::new())
+    }
+
+    /// `show_pair` with names shared with other text of the same message.
+    pub fn show_pair_in(&self, a: &Ty, b: &Ty, namer: &mut Namer) -> (String, String) {
         let (a, b) = (self.zonk(a), self.zonk(b));
-        let shown = self.pair_texts(&a, &b, true);
+        // The flattened attempt names on a copy, so a curried retry starts from `namer` as given.
+        let mut trial = namer.clone();
+        let shown = self.pair_texts(&a, &b, true, &mut trial);
         if shown.0 == shown.1 && a != b {
-            return self.pair_texts(&a, &b, false);
+            return self.pair_texts(&a, &b, false, namer);
         }
+        *namer = trial;
         shown
     }
 
-    fn pair_texts(&self, a: &Ty, b: &Ty, flatten: bool) -> (String, String) {
-        let mut namer = Namer::new();
-        name_skolems(a, &mut namer);
-        name_skolems(b, &mut namer);
+    fn pair_texts(&self, a: &Ty, b: &Ty, flatten: bool, namer: &mut Namer) -> (String, String) {
+        name_skolems(a, namer);
+        name_skolems(b, namer);
         let mut counts = HashMap::new();
         for t in [a, b] {
             if self.is_row(t) {
@@ -273,7 +280,7 @@ impl Tvs {
                 count_rows(t, flatten, &mut counts);
             }
         }
-        let mut p = Printer::new(&mut namer, Mode::Display, flatten, counts);
+        let mut p = Printer::new(namer, Mode::Display, flatten, counts);
         let mut show = |t: &Ty| {
             if self.is_row(t) {
                 p.row(t)

@@ -658,3 +658,47 @@ fn rows_print_as_rows_in_expected_actual_pairs() {
     let (a, b) = tvs.show_pair(&row, &Ty::closed_row(Labels::EMPTY));
     assert_eq!((a.as_str(), b.as_str()), ("[io (State Int)]", "[]"));
 }
+
+/// Every variable a printed scheme quantifies occurs in its type.
+fn no_unused_quantifier(scheme: &str) {
+    let Some(rest) = scheme.strip_prefix("(forall (") else {
+        return;
+    };
+    let (vars, ty) = rest.split_once(')').unwrap();
+    let words: Vec<&str> = ty
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for v in vars.split_whitespace() {
+        assert!(words.contains(&v), "`{v}` is unused in {scheme}");
+    }
+}
+
+#[test]
+fn merging_labels_happens_before_quantifying() {
+    let hb = "(handle (get) (get (k) (k true)) (put (v k) (k unit)))";
+    assert_eq!(
+        types(&format!("{STATE}(def f (fn (z) (let ((x {hb})) (put z))))")),
+        pairs(&[("f", "(-> Bool (! [(State Bool)] Unit))")])
+    );
+    assert_eq!(
+        types(&format!(
+            "{STATE}(def f (fn (z) (let ((x (handle ((fn (w) w) (get)) (get (k) (k z)) (put (v k) (k unit))))) (put true))))"
+        )),
+        pairs(&[("f", "(-> Bool (! [(State Bool)] Unit))")])
+    );
+    let ts = types(&format!(
+        "{STATE}(def f (fn (g z) (let ((x (handle (g unit) (get (k) (k z)) (put (v k) (k unit))))) (put z))))"
+    ));
+    no_unused_quantifier(&ts[0].1);
+}
+
+#[test]
+fn a_caf_with_a_handle_conflict_reports_only_the_conflict() {
+    // The clause forwards to an outer State Int, which a CAF cannot have: the conflict explains it.
+    let ds = diags(&format!(
+        "{STATE}(def x (handle (get) (get (k) (let ((u (put 7))) (k true))) (put (v k) (k unit))))"
+    ));
+    let codes: Vec<&str> = ds.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, vec!["type.effect_mismatch"], "{ds:?}");
+}

@@ -292,19 +292,19 @@ impl<'e> Checker<'e> {
     /// One label per name in each recorded `handle` body row (H2): a label the context gained
     /// after the `handle` was checked (code after it, or a clause) must agree with the handled
     /// one, as it would have had to if it came first. A failing row is reported once, and
-    /// forgotten; with `all` false, only the first failure is returned.
-    /// Each failure comes with the definition it is in.
-    pub fn check_handle_rows(&mut self, all: bool) -> Vec<(String, Diagnostic)> {
+    /// forgotten; with `all` false, only the first failure is returned. Only the rows recorded
+    /// from index `from` on are checked. Each failure comes with the definition it is in.
+    pub fn check_handle_rows(&mut self, from: usize, all: bool) -> Vec<(String, Diagnostic)> {
         let env = self.env;
         let mut errs = Vec::new();
-        let mut i = 0;
+        let mut i = from;
         while i < self.handle_rows.len() {
             let user = self.tvs.row_parts(&self.handle_rows[i].row).1;
             match self.tvs.merge_duplicates(env, user) {
                 Ok(_) => i += 1,
                 Err(e) => {
                     let h = self.handle_rows.remove(i);
-                    let d = handle_label_conflict(&self.tvs, &h.effect, &h.row, e, &h.path);
+                    let d = handle_label_conflict(&self.tvs, &h.effect, e, &h.path);
                     errs.push((h.def, d));
                     if !all {
                         break;
@@ -825,12 +825,14 @@ impl<'e> Checker<'e> {
         value: &Expr,
         path: &AstPath,
     ) -> Result<(Core, Scheme, Vec<Ty>), Diagnostic> {
+        let handles = self.handle_rows.len();
         self.level += 1;
         let r = self.synth(value, None, path);
         self.level -= 1;
         let (vc, vt) = r?;
         // A handle's own conflict first: it is the more precise location.
-        if let Some((_, d)) = self.check_handle_rows(false).into_iter().next() {
+        // The handles inside the value: only their rows can be generalized here.
+        if let Some((_, d)) = self.check_handle_rows(handles, false).into_iter().next() {
             return Err(d);
         }
         let env = self.env;

@@ -110,7 +110,7 @@ fn check_expr_watch(
     }
     let rpath = AstPath::root(root);
     let errs: Vec<Diagnostic> = ck
-        .check_handle_rows(true)
+        .check_handle_rows(0, true)
         .into_iter()
         .map(|(_, d)| d)
         .collect();
@@ -577,6 +577,28 @@ fn check_inferred(
         }
     }
     ck.level = 0;
+    // One label per name (H2) before anything is quantified: a merge binds variables, which
+    // must not happen to one already chosen as a quantifier. `close_group` repeats both checks
+    // as a backstop (and for annotated members).
+    if !scc_failed {
+        let conflicts = ck.check_handle_rows(0, true);
+        scc_failed = !conflicts.is_empty();
+        errs.extend(conflicts.into_iter().map(|(_, d)| d));
+    }
+    if !scc_failed {
+        let env = ck.env;
+        for ((_, d), v) in members.iter().zip(&vars) {
+            if let Err(e) = ck.tvs.merge_nested(env, v) {
+                errs.push(duplicate_labels(
+                    &ck.tvs,
+                    v,
+                    e,
+                    &AstPath::root(d.name.clone()),
+                ));
+                scc_failed = true;
+            }
+        }
+    }
     if scc_failed {
         for (_, d) in members {
             fail(ck, failed, &d.name);
@@ -677,6 +699,13 @@ fn close_group(
     }
     ck.eff = saved_eff;
     ck.level = saved_level;
+    // One label per name in every `handle` body row of the group's (unfailed) definitions,
+    // whatever the order the labels arrived in (H2). Annotated members get their first check here.
+    ck.handle_rows.retain(|h| !failed.contains(&h.def));
+    let conflicts = ck.check_handle_rows(0, true);
+    ck.handle_rows.clear();
+    let conflicted: HashSet<String> = conflicts.iter().map(|(d, _)| d.clone()).collect();
+    errs.extend(conflicts.into_iter().map(|(_, d)| d));
     for (_, d) in members {
         if let Some(row) = ck.eval_rows.remove(&d.name) {
             let (labels, user, tail) = ck.tvs.row_parts(&row);
@@ -686,8 +715,9 @@ fn close_group(
             if failed.contains(&d.name) {
                 continue;
             }
-            // A CAF runs on first use, under whatever handler is installed then (H8).
-            if !user.is_empty() {
+            // A CAF runs on first use, under whatever handler is installed then (H8). A
+            // handle conflict in it is the error that explains a forwarded label.
+            if !user.is_empty() && !conflicted.contains(&d.name) {
                 errs.push(
                     unhandled_effect(
                         &format!("`{}`", d.name),
@@ -700,13 +730,6 @@ fn close_group(
             ck.effects_done.insert(d.name.clone(), labels);
         }
     }
-    // One label per name in every `handle` body row of the group's (unfailed) definitions,
-    // whatever the order the labels arrived in (H2).
-    ck.handle_rows.retain(|h| !failed.contains(&h.def));
-    let conflicts = ck.check_handle_rows(true);
-    ck.handle_rows.clear();
-    let conflicted: HashSet<String> = conflicts.iter().map(|(d, _)| d.clone()).collect();
-    errs.extend(conflicts.into_iter().map(|(_, d)| d));
     // One label per name in every row of each member's type, before it is closed or
     // generalized (H2): `zonk` keeps only the first of two same-named labels.
     for p in pending

@@ -10,7 +10,7 @@ use alang_syntax::{AstPath, Diagnostic, Handle};
 use crate::core::{Core, LocalId};
 use crate::effects::{Labels, RowLabels};
 use crate::env::EffectInfo;
-use crate::errors::{duplicate_binding, handle_label_conflict, unknown_name};
+use crate::errors::{duplicate_binding, effect_error, handle_label_conflict, unknown_name};
 use crate::infer::{Checker, HandleRow};
 use crate::ty::{Scheme, Ty, ULabel, subst_gen};
 
@@ -60,9 +60,10 @@ impl Checker<'_> {
             None => self
                 .tvs
                 .extend_row(env, label.clone(), rho.clone())
+                // The effect is not in ρ, so a failure is a conflict among ρ's other labels.
                 .map_err(|e| {
                     let row = Ty::open_row_with(Labels::EMPTY, vec![label.clone()], rho.clone());
-                    handle_label_conflict(&self.tvs, &effect.name, &row, e, path)
+                    effect_error(&self.tvs, &rho, &row, e, path)
                 })?,
         };
         let saved = std::mem::replace(&mut self.eff, body_eff);
@@ -111,7 +112,7 @@ impl Checker<'_> {
         if let Some(o) = outer {
             self.tvs
                 .merge_duplicates(env, vec![label, o])
-                .map_err(|e| handle_label_conflict(&self.tvs, &effect.name, &full, e, path))?;
+                .map_err(|e| handle_label_conflict(&self.tvs, &effect.name, e, path))?;
         }
         self.handle_rows.push(HandleRow {
             row: full,

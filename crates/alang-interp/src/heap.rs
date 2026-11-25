@@ -112,6 +112,26 @@ impl Heap {
         }
     }
 
+    /// Turns slot reuse off (or back on), returning the old setting. A debugger's sub-run turns
+    /// it off so that every object it makes is above the `watermark`.
+    pub fn set_no_reuse(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.no_reuse, on)
+    }
+
+    /// The number of slots ever handed out: with reuse off, every object made from now on has a
+    /// slot at or above it.
+    pub fn watermark(&self) -> usize {
+        self.objs.len()
+    }
+
+    /// The slot `w` points to, or `None` for an immediate.
+    pub fn slot(w: Word) -> Option<usize> {
+        match w.decode() {
+            Decoded::Ptr(i) => Some(i),
+            _ => None,
+        }
+    }
+
     /// A new object holding one reference.
     pub fn alloc(&mut self, obj: Obj) -> Word {
         self.live += 1;
@@ -156,7 +176,7 @@ impl Heap {
         }
     }
 
-    fn slot(&mut self, w: Word) -> Result<Option<&mut Slot>, Fault> {
+    fn slot_mut(&mut self, w: Word) -> Result<Option<&mut Slot>, Fault> {
         match w.decode() {
             Decoded::Ptr(i) => match self.objs.get_mut(i) {
                 Some(Some(o)) => Ok(Some(o)),
@@ -175,7 +195,7 @@ impl Heap {
 
     /// Adds `n` references at once, saturating like `inc`.
     pub fn inc_by(&mut self, w: Word, n: u32) -> Result<(), Fault> {
-        if let Some(o) = self.slot(w)? {
+        if let Some(o) = self.slot_mut(w)? {
             o.count = o.count.saturating_add(n);
         }
         Ok(())
@@ -184,7 +204,7 @@ impl Heap {
     /// Test-only: sets an object's reference count.
     #[cfg(test)]
     fn set_count(&mut self, w: Word, n: u32) {
-        self.slot(w).unwrap().unwrap().count = n;
+        self.slot_mut(w).unwrap().unwrap().count = n;
     }
 
     /// Drops a reference. Objects whose count reaches zero are freed, and so are their
@@ -192,7 +212,7 @@ impl Heap {
     pub fn dec(&mut self, w: Word) -> Result<(), Fault> {
         let mut work = vec![w];
         while let Some(w) = work.pop() {
-            let Some(o) = self.slot(w)? else { continue };
+            let Some(o) = self.slot_mut(w)? else { continue };
             if o.count == u32::MAX {
                 continue; // immortal
             }

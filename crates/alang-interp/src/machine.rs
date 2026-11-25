@@ -236,36 +236,40 @@ pub fn run_applied(
     budget: &mut Budget,
     args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
 ) -> (Result<Outcome, Fault>, Heap) {
-    let mut m = Machine {
-        prog,
-        heap: if config.no_reuse {
-            Heap::with_no_reuse()
-        } else {
-            Heap::new()
-        },
-        globals: vec![GState::Uninit; prog.globals.len()],
-        frames: Vec::new(),
-        budget,
-        max_alloc: config.max_alloc,
-        max_heap_words: config.max_heap_words,
-        max_depth: config.max_depth,
-        io,
-        next_id: 1,
-        tasks: Vec::new(),
-        cur: 0,
-        runnable: Vec::new(),
-        timers: BTreeSet::new(),
-        deadlines: BTreeSet::new(),
-        rng: Rng::new(config.seed),
-        clock: Clock::new(config.real_clock),
-        groups: Vec::new(),
-        waiters: HashMap::new(),
-        live: 0,
-        max_tasks: config.max_tasks,
-        liveness: HashMap::new(),
-    };
-    let r = m.run(args);
+    let mut m = Machine::new(prog, io, config, budget);
+    let r = m.run_with(&mut NoHook, args);
     (r, m.heap)
+}
+
+/// What a debugger sees of a run. Every method is called only when `ACTIVE`, so the ordinary
+/// instance (`NoHook`) costs nothing.
+pub(crate) trait Hook {
+    const ACTIVE: bool;
+    /// Before each step. `m.at_instruction()` says whether the step will run the current
+    /// task's top frame's next statement or terminator. An `Err` ends the run with it.
+    fn before(&mut self, m: &mut Machine) -> Result<(), Fault>;
+    /// After each step that did not end the run.
+    fn after(&mut self, m: &mut Machine) -> Result<(), Fault>;
+    /// A fault, located, before it unwinds anything. An `Err` ends the run with it.
+    fn fault(&mut self, m: &mut Machine, f: &Fault) -> Result<(), Fault>;
+    /// Before argument `i` of `n` is applied (`run_applied`).
+    fn applying(&mut self, _m: &mut Machine, _i: usize, _n: usize) {}
+}
+
+/// The hook of an ordinary run: nothing.
+pub(crate) struct NoHook;
+
+impl Hook for NoHook {
+    const ACTIVE: bool = false;
+    fn before(&mut self, _: &mut Machine) -> Result<(), Fault> {
+        Ok(())
+    }
+    fn after(&mut self, _: &mut Machine) -> Result<(), Fault> {
+        Ok(())
+    }
+    fn fault(&mut self, _: &mut Machine, _: &Fault) -> Result<(), Fault> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -299,6 +303,9 @@ pub(crate) struct Frame {
     pub(crate) pc: usize,
     pub(crate) locals: Vec<Word>,
     pub(crate) ret: Ret,
+    /// Unique among the run's frames: a debugger tells a tail call's new frame from the old.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) serial: u64,
 }
 
 /// What one step asks of the run loop.
@@ -357,6 +364,8 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) max_tasks: usize,
     /// `alang_lower::liveness` of each function unwinding has met, for `owned_at`.
     pub(crate) liveness: HashMap<FunId, Rc<Vec<BTreeSet<Var>>>>,
+    /// The serial the next frame gets.
+    pub(crate) next_serial: u64,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -382,57 +391,142 @@ fn index(len: usize, i: i64) -> Result<usize, Fault> {
     })
 }
 
-impl<'p> Machine<'p, '_, '_> {
-    fn run(
-        &mut self,
-        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
-    ) -> Result<Outcome, Fault> {
-        self.run_unlocated(args).map_err(|f| self.located(f))
+impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
+    pub(crate) fn new(
+        prog: &'p Program,
+        io: &'io mut dyn Io,
+        config: &Config,
+        budget: &'b mut Budget,
+    ) -> Machine<'p, 'io, 'b> {
+        Machine {
+            prog,
+            heap: if config.no_reuse {
+                Heap::with_no_reuse()
+            } else {
+                Heap::new()
+            },
+            globals: vec![GState::Uninit; prog.globals.len()],
+            frames: Vec::new(),
+            budget,
+            max_alloc: config.max_alloc,
+            max_heap_words: config.max_heap_words,
+            max_depth: config.max_depth,
+            io,
+            next_id: 1,
+            tasks: Vec::new(),
+            cur: 0,
+            runnable: Vec::new(),
+            timers: BTreeSet::new(),
+            deadlines: BTreeSet::new(),
+            rng: Rng::new(config.seed),
+            clock: Clock::new(config.real_clock),
+            groups: Vec::new(),
+            waiters: HashMap::new(),
+            live: 0,
+            max_tasks: config.max_tasks,
+            liveness: HashMap::new(),
+            next_serial: 0,
+        }
     }
 
-    fn run_unlocated(
+    /// Runs the entry, then applies its value to `args` (see `run_applied`), reporting to `h`.
+    pub(crate) fn run_with<H: Hook>(
         &mut self,
+        h: &mut H,
+        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+    ) -> Result<Outcome, Fault> {
+        self.run(h, args)
+    }
+}
+
+impl<'p> Machine<'p, '_, '_> {
+    fn run<H: Hook>(
+        &mut self,
+        h: &mut H,
+        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+    ) -> Result<Outcome, Fault> {
+        self.run_unlocated(h, args).map_err(|f| self.located(f))
+    }
+
+    fn run_unlocated<H: Hook>(
+        &mut self,
+        h: &mut H,
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
     ) -> Result<Outcome, Fault> {
         // The entry task; applied arguments run in it too.
         self.tasks.push(Task::new("expr".into()));
         self.live = 1;
-        self.push(self.prog.entry, &[], Ret::Root)?;
-        let mut v = match self.drive()? {
+        if let Err(f) = self.push(self.prog.entry, &[], Ret::Root) {
+            return Err(self.report(h, f));
+        }
+        let mut v = match self.drive(h)? {
             Outcome::Value(w) => w,
             o => return Ok(o),
         };
-        let args = args(&mut self.heap)?;
+        let args = match args(&mut self.heap) {
+            Ok(a) => a,
+            Err(f) => return Err(self.report(h, f)),
+        };
         for (i, &a) in args.iter().enumerate() {
-            let r = self
+            if H::ACTIVE {
+                h.applying(self, i, args.len());
+            }
+            let r = match self
                 .closure_fun(v)
                 .and_then(|f| self.push(f, &[v, a], Ret::Root))
-                .and_then(|()| self.drive());
+            {
+                Ok(()) => self.drive(h),
+                Err(f) => Err(self.report(h, f)),
+            };
             v = match r {
                 Ok(Outcome::Value(w)) => w,
                 // The arguments not applied yet are released, as a call would have.
                 r => {
                     for &b in &args[i + 1..] {
-                        self.heap.dec(b)?;
+                        if let Err(f) = self.heap.dec(b) {
+                            return Err(self.report(h, f));
+                        }
                     }
                     return r;
                 }
             };
         }
         // A normal end: release the globals.
-        self.release_globals()?;
+        if let Err(f) = self.release_globals() {
+            return Err(self.report(h, f));
+        }
         Ok(Outcome::Value(v))
+    }
+
+    /// `f` located and shown to `h`, as it leaves the run (or `h`'s own fault, if it ends the
+    /// run differently). Off the per-step path.
+    #[cold]
+    fn report<H: Hook>(&mut self, h: &mut H, f: Fault) -> Fault {
+        let f = self.located(f);
+        if H::ACTIVE
+            && let Err(g) = h.fault(self, &f)
+        {
+            return g;
+        }
+        f
     }
 
     /// Steps, switching tasks at yield points, until the root frame returns or the program
     /// exits. A task-local fault unwinds its task (C2 plan, R8); one that unwinds the entry
-    /// ends the run, after the globals are released, with `unwound` set.
-    fn drive(&mut self) -> Result<Outcome, Fault> {
+    /// ends the run, after the globals are released, with `unwound` set. Every fault is shown
+    /// to `h` once, when it is raised.
+    fn drive<H: Hook>(&mut self, h: &mut H) -> Result<Outcome, Fault> {
         loop {
+            if H::ACTIVE {
+                h.before(self)?;
+            }
             let step = match self.step() {
                 Ok(s) => s,
                 Err(f) => {
                     let f = self.located(f);
+                    if H::ACTIVE {
+                        h.fault(self, &f)?;
+                    }
                     if f.ends_run() {
                         return Err(f);
                     }
@@ -440,32 +534,50 @@ impl<'p> Machine<'p, '_, '_> {
                     Step::Go
                 }
             };
-            match step {
-                Step::Go => {}
+            let scheduled = match step {
+                Step::Go => Ok(()),
                 Step::Yield => {
                     self.ready(self.cur);
-                    self.schedule()?;
+                    self.schedule()
                 }
                 Step::Park(w) => {
                     self.park(w);
-                    self.schedule()?;
+                    self.schedule()
                 }
-                Step::TaskDone => self.schedule()?,
+                Step::TaskDone => self.schedule(),
                 Step::Exit(n) => return Ok(Outcome::Exited(n)),
                 Step::Finished(w) => {
                     debug_assert_eq!(self.cur, 0, "only the entry task returns to the root");
                     return Ok(Outcome::Value(w));
                 }
+                // The hook saw this fault when it was raised.
                 Step::Failed(mut f) => {
-                    self.release_globals()?;
+                    if let Err(g) = self.release_globals() {
+                        return Err(self.report(h, g));
+                    }
                     f.unwound = true;
                     return Err(f);
                 }
+            };
+            if let Err(f) = scheduled {
+                return Err(self.report(h, f));
+            }
+            if H::ACTIVE {
+                h.after(self)?;
             }
             if self.heap.words() > self.max_heap_words {
-                return Err(heap_full(self.heap.words(), self.max_heap_words));
+                let f = heap_full(self.heap.words(), self.max_heap_words);
+                return Err(self.report(h, f));
             }
         }
+    }
+
+    /// Whether the next step runs the current task's top frame's next statement or terminator
+    /// (not a resumption, not an unwinding step).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn at_instruction(&self) -> bool {
+        let t = self.task();
+        t.resume.is_none() && t.unwinding.is_none() && !self.frames.is_empty()
     }
 
     fn release_globals(&mut self) -> Result<(), Fault> {
@@ -547,18 +659,20 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// A new frame running `fun` on `args`.
-    pub(crate) fn new_frame(&self, fun: FunId, args: &[Word], ret: Ret) -> Frame {
+    pub(crate) fn new_frame(&mut self, fun: FunId, args: &[Word], ret: Ret) -> Frame {
         let f = &self.prog.funs[fun as usize];
         let mut locals = vec![Word::UNIT; f.vars as usize];
         for (p, a) in f.params.iter().zip(args) {
             locals[*p as usize] = *a;
         }
+        self.next_serial += 1;
         Frame {
             fun,
             block: 0,
             pc: 0,
             locals,
             ret,
+            serial: self.next_serial,
         }
     }
 
@@ -1456,5 +1570,125 @@ impl<'p> Machine<'p, '_, '_> {
         } else {
             PrimResult::Value(v)
         })
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use std::time::Duration;
+
+    use alang_store::Codebase;
+    use alang_types::check_expr;
+
+    use super::*;
+
+    struct Count {
+        before: usize,
+        after: usize,
+        faults: usize,
+    }
+    impl Hook for Count {
+        const ACTIVE: bool = true;
+        fn before(&mut self, m: &mut Machine) -> Result<(), Fault> {
+            if m.at_instruction() {
+                self.before += 1;
+            }
+            Ok(())
+        }
+        fn after(&mut self, _m: &mut Machine) -> Result<(), Fault> {
+            self.after += 1;
+            Ok(())
+        }
+        fn fault(&mut self, _m: &mut Machine, _f: &Fault) -> Result<(), Fault> {
+            self.faults += 1;
+            Ok(())
+        }
+    }
+
+    /// `expr` lowered against a codebase holding `defs`.
+    fn lowered(defs: &str, expr: &str) -> Program {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(defs).unwrap();
+        let cx = cb.eval_context().unwrap();
+        let e = alang_syntax::parse_expr(expr).unwrap();
+        let e = cx.resolve_expr(&Default::default(), &e).unwrap();
+        let checked = check_expr(cx.env(), &e).unwrap();
+        alang_lower::lower(&cb, &cx.convert(&checked).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_hook_sees_every_instruction_step_and_every_fault() {
+        let prog = lowered("(def f (fn (x) (/ 10 x)))", "(f 0)");
+        let cfg = Config::default();
+        let mut budget = Budget::new(&cfg);
+        let mut io = CapturedIo::default();
+        let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+        let mut h = Count {
+            before: 0,
+            after: 0,
+            faults: 0,
+        };
+        let r = m.run_with(&mut h, &|_| Ok(Vec::new()));
+        assert_eq!(r.unwrap_err().code, "eval.div_by_zero");
+        assert_eq!(h.faults, 1);
+        assert!(h.before > 3 && h.after >= h.before - 1);
+    }
+
+    #[test]
+    fn a_hook_sees_a_deadlock() {
+        let prog = lowered("", "(let ((c (chan 0))) (recv c))");
+        let cfg = Config::default();
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+        let mut h = Count {
+            before: 0,
+            after: 0,
+            faults: 0,
+        };
+        let r = m.run_with(&mut h, &|_| Ok(Vec::new()));
+        assert_eq!(r.unwrap_err().code, "deadlock");
+        assert_eq!(h.faults, 1);
+    }
+
+    #[test]
+    fn frames_get_fresh_serials() {
+        let prog = lowered("(def f (fn (n) (if (< n 1) 0 (f (- n 1)))))", "(f 3)");
+        let cfg = Config::default();
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+        struct Serials(Vec<u64>);
+        impl Hook for Serials {
+            const ACTIVE: bool = true;
+            fn before(&mut self, m: &mut Machine) -> Result<(), Fault> {
+                if let Some(fr) = m.frames.last()
+                    && self.0.last() != Some(&fr.serial)
+                {
+                    self.0.push(fr.serial);
+                }
+                Ok(())
+            }
+            fn after(&mut self, _: &mut Machine) -> Result<(), Fault> {
+                Ok(())
+            }
+            fn fault(&mut self, _: &mut Machine, _: &Fault) -> Result<(), Fault> {
+                Ok(())
+            }
+        }
+        let mut h = Serials(Vec::new());
+        m.run_with(&mut h, &|_| Ok(Vec::new())).unwrap();
+        // The entry, then `f` four times by tail call: each a new frame.
+        assert_eq!(h.0.len(), 5, "{:?}", h.0);
+        assert!(h.0.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn budget_shift_moves_the_deadline() {
+        let cfg = Config {
+            timeout: Duration::from_millis(10),
+            ..Config::default()
+        };
+        let mut b = Budget::new(&cfg);
+        b.shift(Duration::from_secs(60));
+        assert!(b.remaining() > Duration::from_secs(59));
     }
 }

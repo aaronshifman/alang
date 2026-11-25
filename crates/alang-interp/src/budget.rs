@@ -116,6 +116,7 @@ impl Fault {
 }
 
 /// Counts steps, and checks the deadline every 4096 steps.
+#[derive(Clone)]
 pub struct Budget {
     steps: u64,
     max: u64,
@@ -145,6 +146,11 @@ impl Budget {
             return Err(self.timeout_fault());
         }
         Ok(())
+    }
+
+    /// Moves the deadline `d` later: time spent paused in a debugger does not count.
+    pub fn shift(&mut self, d: Duration) {
+        self.deadline += d;
     }
 
     /// The time left before the deadline.

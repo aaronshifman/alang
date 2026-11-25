@@ -55,13 +55,21 @@ impl Halt {
     }
 
     /// Whether a request is pending, clearing it. A debug session's interrupt is one per step.
+    /// A debug interrupt's `Halt` must never also be a `Config.halt`: a `take` would swallow a
+    /// cancellation.
     pub fn take(&self) -> bool {
         self.0.flag.swap(false, Ordering::SeqCst)
     }
 
     /// Sleeps for `d`, or less if a halt is requested meanwhile. Returns whether one was.
     pub fn sleep(&self, d: Duration) -> bool {
-        let end = Instant::now() + d;
+        let Some(end) = Instant::now().checked_add(d) else {
+            let mut g = lock(&self.0.lock);
+            while !self.is_requested() {
+                g = self.0.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            return true;
+        };
         let mut g = lock(&self.0.lock);
         loop {
             if self.is_requested() {
@@ -128,7 +136,7 @@ impl Slots {
     }
 
     /// Waits for a free slot in arrival order. Returns `None`, leaving the queue, if `halt`
-    /// is requested first.
+    /// is requested first, and at once if it is already requested.
     pub fn acquire(&self, halt: &Halt) -> Option<Slot> {
         self.wait_turn(halt).then(|| Slot {
             slots: self.clone(),

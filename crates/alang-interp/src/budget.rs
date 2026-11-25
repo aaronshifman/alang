@@ -125,7 +125,7 @@ impl Fault {
     }
 }
 
-/// Counts steps, and checks the deadline every 4096 steps.
+/// Counts steps, and checks the deadline and the halt every 4096 steps.
 #[derive(Clone)]
 pub struct Budget {
     steps: u64,
@@ -160,11 +160,17 @@ impl Budget {
         Ok(())
     }
 
-    /// Fails if the run was halted or is past its deadline.
-    pub fn poll(&self) -> Result<(), Fault> {
+    /// Fails if the run was halted.
+    pub fn halted(&self) -> Result<(), Fault> {
         if self.halt.as_ref().is_some_and(Halt::is_requested) {
             return Err(cancelled_fault());
         }
+        Ok(())
+    }
+
+    /// Fails if the run was halted or is past its deadline.
+    pub fn poll(&self) -> Result<(), Fault> {
+        self.halted()?;
         if Instant::now() > self.deadline {
             return Err(self.timeout_fault());
         }

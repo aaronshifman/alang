@@ -464,7 +464,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.tasks.push(Task::new("expr".into()));
         self.live = 1;
         // A halt requested before the run cancels it before the first step.
-        if let Err(f) = self.budget.poll() {
+        if let Err(f) = self.budget.halted() {
             return Err(self.report(h, f));
         }
         if let Err(f) = self.push(self.prog.entry, &[], Ret::Root) {
@@ -1613,10 +1613,11 @@ impl<'p> Machine<'p, '_, '_> {
 
 /// Why `debug_eval` never runs `prim`, if it doesn't. These are exactly the built-ins whose V3
 /// row has `io` ("performs io") or `async` ("is async"), the labels `debug_probe` refuses
-/// statically (`Prim::is_io` and `is_async` are pinned to those rows by a test). The dynamic check is the backstop for
-/// effects the static one cannot see: calls through function values whose rows are open (a
-/// closure in the paused heap reached through a parameter). The other labels: `exn` and `div`
-/// are allowed; `st` is allowed except writes to old objects (`check_pure`).
+/// statically (`Prim::is_io` and `is_async` are pinned to those rows by a test). The dynamic
+/// check is the backstop for effects the static one cannot see: calls through function values
+/// whose rows are open (a closure in the paused heap reached through a parameter). The other
+/// labels: `exn` and `div` are allowed; `st` is allowed except writes to old objects
+/// (`check_pure`).
 fn always_impure(prim: Prim) -> Option<&'static str> {
     if prim.is_io() {
         Some("performs io")

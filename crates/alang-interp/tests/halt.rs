@@ -30,7 +30,7 @@ fn a_halt_ends_a_pure_loop_with_the_output_so_far() {
         halt: Some(h.clone()),
         ..Config::default()
     };
-    halt_after(&h, 200);
+    halt_after(&h, 1000);
     let start = Instant::now();
     let ds = eval(&c, "(let ((u (println \"before\"))) (spin 0))", &config).unwrap_err();
     assert!(start.elapsed() < Duration::from_secs(30));

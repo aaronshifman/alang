@@ -140,6 +140,8 @@ pub fn prepare_extension(
         skip: base.members.keys().copied().collect(),
     };
     let mut col = collect(cb, entry).map_err(|d| vec![d])?;
+    // Before the first substitution, so base splices are not substituted only to be dropped.
+    col.terms.retain(|k, _| !ex.skip.contains(k));
     ex.resolve(&mut col, entry, true)?;
     let prog = lower_extension(base, &col, entry, LowerOptions { allow_quote: true })
         .map_err(|e| vec![lower_diagnostic(phase, e)])?;

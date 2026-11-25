@@ -311,10 +311,7 @@ fn codebase(src: &str) -> Codebase {
 }
 
 fn lower_in(cb: &Codebase, expr: &str) -> Program {
-    let cx = cb.eval_context().unwrap();
-    let d = check_expr(cx.env(), &parse_expr(expr).unwrap()).unwrap();
-    let h = cx.convert(&d).unwrap();
-    let p = lower(cb, &h).unwrap();
+    let p = lower(cb, &convert_expr(cb, expr)).unwrap();
     p.validate().unwrap_or_else(|e| panic!("{e}\n{p:#?}"));
     p
 }
@@ -491,5 +488,34 @@ fn an_extension_quoting_a_base_member_keeps_its_code_ref() {
     col.terms.retain(|k, _| !base.members.contains_key(k));
     let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
     assert_eq!(&ext.code_refs[..], &base.code_refs[..]);
+    ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
+}
+
+#[test]
+fn an_extension_reuses_prelude_ids_and_keeps_empty_types() {
+    let cb = codebase("(data Void)\n(def f (fn (x) (+ x 1)))");
+    let void = cb.view("Void").unwrap().item.hash;
+    let opts = LowerOptions { allow_quote: true };
+    // The base's table has `Void` (no constructors, so the Program records nothing for it).
+    let base_entry = convert_expr(&cb, "(f 2)");
+    let mut col = collect(&cb, &base_entry).unwrap();
+    col.add_data(&cb, void).unwrap();
+    let base = lower_collected(&col, &base_entry, opts).unwrap();
+    // `Some` is used only by the extension; `Void` is in its table again.
+    let entry = convert_expr(&cb, "(Some (f 1))");
+    let mut col = collect(&cb, &entry).unwrap();
+    col.add_data(&cb, void).unwrap();
+    let ext = lower_extension(&base, &col, &entry, opts).unwrap();
+    assert_eq!(&ext.funs[..base.funs.len()], &base.funs[..]);
+    assert_eq!(&ext.globals[..base.globals.len()], &base.globals[..]);
+    assert_eq!(ext.ctors, base.ctors);
+    assert_eq!(ext.prelude, base.prelude);
+    let some = base.prelude[PreludeCtor::Some as usize];
+    let built = ext.funs[ext.entry as usize]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .any(|s| matches!(s, Stmt::Let(_, Op::Alloc { ctor, .. }) if *ctor == some));
+    assert!(built, "{:#?}", ext.funs[ext.entry as usize]);
     ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
 }

@@ -1,7 +1,7 @@
 //! The hashed IR → Low IR: top-level functions and CAFs, ANF with join points, known calls and
 //! curry wrappers, and closure conversion. `matchc` compiles `match`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alang_store::{HCore, HDef, Hash, TermRef, TyRef};
 use alang_syntax::Lit;
@@ -32,46 +32,29 @@ pub fn lower_collected(
     entry: &HDef,
     opts: LowerOptions,
 ) -> Result<Program, LowerError> {
-    let mut l = Lowerer::new(collected, opts);
-    l.declare();
-    l.define_all()?;
-    let cx = DefCtx {
-        group: None,
-        origin: None,
-        name: "expr".into(),
-        nodes: Nodes::of_body(&entry.body),
-    };
-    let f = l.body_fun(&cx, &entry.body)?;
-    let id = l.reserve();
-    l.funs[id as usize] = Some(f);
-    let mut p = l.finish(id)?;
+    let mut p = Lowerer::new(collected, opts).program(entry, "expr")?;
     crate::rc::insert(&mut p);
     Ok(p)
 }
 
+/// The name (and `Fun.def`) of an extension's entry function. It differs from the base's
+/// `expr`, whose nodes are numbered in another expression.
+pub const EXTENSION_ENTRY: &str = "expr%debug";
+
 /// Lowers `entry` on top of `base`: every function, global, constructor and code reference of
 /// `base` keeps its id, and only what `entry` needs beyond `base` is added (after `base`'s).
 /// `collected` must contain what `entry` reaches; members already in `base.members` are not
-/// lowered again. The result's entry is `entry`'s function.
+/// lowered again. The result's entry is `entry`'s function, named `EXTENSION_ENTRY`.
+///
+/// Curry wrappers are not shared with `base`: a partial application the extension makes has a
+/// different function id than an equal one `base` made (both behave the same).
 pub fn lower_extension(
     base: &Program,
     collected: &Collected,
     entry: &HDef,
     opts: LowerOptions,
 ) -> Result<Program, LowerError> {
-    let mut l = Lowerer::extending(base, collected, opts);
-    l.declare();
-    l.define_all()?;
-    let cx = DefCtx {
-        group: None,
-        origin: None,
-        name: "expr".into(),
-        nodes: Nodes::of_body(&entry.body),
-    };
-    let f = l.body_fun(&cx, &entry.body)?;
-    let id = l.reserve();
-    l.funs[id as usize] = Some(f);
-    let mut p = l.finish(id)?;
+    let mut p = Lowerer::extending(base, collected, opts).program(entry, EXTENSION_ENTRY)?;
     // `base`'s functions are already reference-counted.
     for f in &mut p.funs[base.funs.len()..] {
         crate::rc::insert_fun(f);
@@ -193,8 +176,9 @@ pub(crate) struct Lowerer<'a> {
     sigs: HashMap<FunId, Sig>,
     wrappers: HashMap<(Callee, usize), FunId>,
     lambdas: u32,
-    /// Functions below this id belong to the program being extended (see `lower_extension`).
-    first: FunId,
+    /// The members of the program being extended (see `lower_extension`): already lowered,
+    /// so `declare` and `define_all` leave them alone.
+    inherited: HashSet<(Hash, u32)>,
 }
 
 /// A known function's name, origin and arity.
@@ -277,7 +261,7 @@ impl<'a> Lowerer<'a> {
             sigs: HashMap::new(),
             wrappers: HashMap::new(),
             lambdas: 0,
-            first: 0,
+            inherited: HashSet::new(),
         }
     }
 
@@ -305,8 +289,10 @@ impl<'a> Lowerer<'a> {
             known: base.members.iter().map(|(k, l)| (*k, *l)).collect(),
             sigs,
             wrappers: HashMap::new(),
+            // Only names lambda functions (`NAME/fnK`), so that the extension's don't repeat
+            // base names; ids come from `reserve`.
             lambdas: base.funs.len() as u32,
-            first: base.funs.len() as FunId,
+            inherited: base.members.keys().copied().collect(),
         }
     }
 
@@ -320,7 +306,7 @@ impl<'a> Lowerer<'a> {
         let c = self.c;
         for ((h, i), m) in &c.terms {
             // Already lowered in the program being extended.
-            if self.known.contains_key(&(*h, *i)) {
+            if self.inherited.contains(&(*h, *i)) {
                 continue;
             }
             let arity = lambdas(&m.def.body);
@@ -344,11 +330,8 @@ impl<'a> Lowerer<'a> {
     fn define_all(&mut self) -> Result<(), LowerError> {
         let c = self.c;
         for ((h, i), m) in &c.terms {
-            let fid = match self.known[&(*h, *i)] {
-                Lowered::Fun { id, .. } => id,
-                Lowered::Caf(g) => self.globals[g as usize].init,
-            };
-            if fid < self.first {
+            // Already lowered in the program being extended.
+            if self.inherited.contains(&(*h, *i)) {
                 continue;
             }
             let nodes = if c.expanded.contains(&(*h, *i)) {
@@ -395,6 +378,23 @@ impl<'a> Lowerer<'a> {
         body_mark(&mut fb, cx, body);
         self.expr(&mut fb, cx, &mut Vec::new(), body, Cont::Tail)?;
         fb.finish()
+    }
+
+    /// Lowers the collected definitions and then `entry` as the program's entry function
+    /// `name` (before reference counting).
+    fn program(mut self, entry: &HDef, name: &str) -> Result<Program, LowerError> {
+        self.declare();
+        self.define_all()?;
+        let cx = DefCtx {
+            group: None,
+            origin: None,
+            name: name.into(),
+            nodes: Nodes::of_body(&entry.body),
+        };
+        let f = self.body_fun(&cx, &entry.body)?;
+        let id = self.reserve();
+        self.funs[id as usize] = Some(f);
+        self.finish(id)
     }
 
     fn finish(self, entry: FunId) -> Result<Program, LowerError> {

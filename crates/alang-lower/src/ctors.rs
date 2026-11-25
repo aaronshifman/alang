@@ -7,8 +7,10 @@ use alang_store::{HData, Hash, TyRef};
 use crate::LowerError;
 use crate::ir::{CtorId, CtorInfo, Program};
 
-/// Ids are assigned in (group hash, member, constructor index) order, so within one type they
-/// follow declaration order. `compare` therefore orders constructors by declaration.
+/// Ids are assigned in (group hash, member, constructor index) order, so each type's ids are
+/// contiguous and follow declaration order. `compare` therefore orders constructors by
+/// declaration. A table extended with `add` keeps this within each type; the types it adds come
+/// after the existing ones.
 pub struct Ctors {
     pub infos: Vec<CtorInfo>,
     /// See `Program::prelude`.
@@ -43,8 +45,9 @@ impl Ctors {
         }
     }
 
-    /// Appends ids for the types of `data` not yet in the table, in `new`'s order (the
-    /// prelude's group last). Existing ids never change.
+    /// Appends ids for the types of `data` not yet in the table, after every existing id, in
+    /// `new`'s order (the prelude's group last), each type's contiguous and in declaration order.
+    /// Existing ids never change.
     pub fn add(&mut self, data: &BTreeMap<Hash, Vec<HData>>) {
         let ph = alang_store::prelude_hash();
         let ordered = data

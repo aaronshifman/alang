@@ -17,7 +17,7 @@ mod validate;
 pub use collect::{Collected, Member, Source, collect};
 pub use ctors::Ctors;
 pub use ir::*;
-pub use lower::{LowerOptions, lower, lower_collected};
+pub use lower::{LowerOptions, lower, lower_collected, lower_extension};
 pub use prelude::{PRELUDE_CTORS, PreludeCtor};
 pub use prims::PRIMS;
 pub use rc::{liveness, owned_at, owned_between};

@@ -447,3 +447,49 @@ fn lowered_code_is_unchanged_apart_from_debug_information() {
     );
     assert_eq!(f.blocks[0].term, Term::Ret(2));
 }
+
+/// `expr` checked and converted against `cb`.
+fn convert_expr(cb: &Codebase, expr: &str) -> HDef {
+    let cx = cb.eval_context().unwrap();
+    let d = check_expr(cx.env(), &parse_expr(expr).unwrap()).unwrap();
+    cx.convert(&d).unwrap()
+}
+
+#[test]
+fn an_extension_keeps_every_existing_id() {
+    let cb = codebase(
+        "(data T (A) (B Int))\n(def f (fn (x) (B x)))\n(def k (+ 1 1))\n(data U (C))\n\
+         (def g (fn (t) (match t ((A) (C)) ((B _) (C)))))",
+    );
+    let base = lower_in(&cb, "(f k)");
+    let entry = convert_expr(&cb, "(g (f k))");
+    let col = collect(&cb, &entry).unwrap();
+    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    assert_eq!(&ext.funs[..base.funs.len()], &base.funs[..]);
+    assert_eq!(&ext.ctors[..base.ctors.len()], &base.ctors[..]);
+    assert_eq!(&ext.globals[..base.globals.len()], &base.globals[..]);
+    assert_eq!(ext.prelude, base.prelude);
+    for (k, l) in &base.members {
+        assert_eq!(ext.members.get(k), Some(l));
+    }
+    assert!(ext.members.len() > base.members.len());
+    // `k` is shared, not lowered again; `U` is new, after the base's constructors.
+    assert_eq!(base.globals.len(), 1);
+    assert_eq!(ext.globals.len(), 1);
+    assert!(ext.ctors[base.ctors.len()..].iter().any(|c| c.name == "C"));
+    assert!(ext.entry as usize >= base.funs.len());
+    ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
+}
+
+#[test]
+fn an_extension_quoting_a_base_member_keeps_its_code_ref() {
+    let cb = codebase("(def f (fn (x) (+ x 1)))\n(def q (quote (f 1)))");
+    let base = lower_in(&cb, "q");
+    let entry = convert_expr(&cb, "(quote (f 2))");
+    // The base members are not in what the extension collected (as `prepare_extension` leaves it).
+    let mut col = collect(&cb, &entry).unwrap();
+    col.terms.retain(|k, _| !base.members.contains_key(k));
+    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    assert_eq!(&ext.code_refs[..], &base.code_refs[..]);
+    ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
+}

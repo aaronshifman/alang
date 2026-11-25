@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use alang_lower::{Collected, LowerError, LowerOptions, Program, collect, lower_collected};
+use alang_lower::{
+    Collected, LowerError, LowerOptions, Program, collect, lower_collected, lower_extension,
+};
 use alang_store::{Codebase, EvalContext, HCore, HDef, Hash, TermRef};
 use alang_syntax::{AstPath, DefDecl, Diagnostic, Lit, TopLevel};
 use alang_types::{Labels, Scheme, check_program};
@@ -96,6 +98,7 @@ pub fn prepare_with_data(
         io,
         done: &mut cache.done,
         active: Vec::new(),
+        skip: HashSet::new(),
     };
     let mut col = collect(cb, entry).map_err(|d| vec![d])?;
     for h in extra {
@@ -106,6 +109,40 @@ pub fn prepare_with_data(
         allow_quote: phase == Phase::Eval,
     };
     let prog = lower_collected(&col, entry, opts).map_err(|e| vec![lower_diagnostic(phase, e)])?;
+    prog.validate()
+        .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
+    Ok(prog)
+}
+
+/// `prepare` for `entry` as an extension of `base` (see `lower_extension`): `base`'s members
+/// are neither expanded nor lowered again. Always `Phase::Eval`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_extension(
+    cb: &Codebase,
+    cx: &EvalContext,
+    base: &Program,
+    entry: &HDef,
+    config: &Config,
+    budget: &mut Budget,
+    io: &mut CapturedIo,
+    cache: &mut Expansions,
+) -> Result<Program, Vec<Diagnostic>> {
+    let phase = Phase::Eval;
+    let mut ex = Expander {
+        cb,
+        cx,
+        phase,
+        config,
+        budget,
+        io,
+        done: &mut cache.done,
+        active: Vec::new(),
+        skip: base.members.keys().copied().collect(),
+    };
+    let mut col = collect(cb, entry).map_err(|d| vec![d])?;
+    ex.resolve(&mut col, entry, true)?;
+    let prog = lower_extension(base, &col, entry, LowerOptions { allow_quote: true })
+        .map_err(|e| vec![lower_diagnostic(phase, e)])?;
     prog.validate()
         .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
     Ok(prog)
@@ -124,6 +161,9 @@ struct Expander<'a> {
     done: &'a mut HashMap<Key, HDef>,
     /// The splice definitions being expanded, outermost first.
     active: Vec<Key>,
+    /// Members of the program being extended (`prepare_extension`): already expanded and
+    /// lowered there, so the top-level `resolve` drops them.
+    skip: HashSet<Key>,
 }
 
 fn is_splice(d: &HDef) -> bool {
@@ -145,6 +185,7 @@ impl Expander<'_> {
         loop {
             self.substitute(col)?;
             if all {
+                col.terms.retain(|k, _| !self.skip.contains(k));
                 prune(col, entry);
             }
             let next = if all {

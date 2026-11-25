@@ -20,7 +20,7 @@ mod value;
 pub use budget::{Budget, Config, Fault, Site};
 pub use code::{Code, CodeTerm, source, to_expr};
 pub use eval::{EvalOutcome, Evaluated, eval, eval_with};
-pub use expand::{Expansions, Phase, prepare, prepare_with_data};
+pub use expand::{Expansions, Phase, prepare, prepare_extension, prepare_with_data};
 pub use heap::{Chan, Heap, Obj};
 pub use locate::locate;
 pub use machine::{CapturedIo, Io, Outcome, ProcessIo, run, run_applied};

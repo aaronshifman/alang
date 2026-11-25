@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use alang_store::{HData, Hash, TyRef};
 
 use crate::LowerError;
-use crate::ir::{CtorId, CtorInfo};
+use crate::ir::{CtorId, CtorInfo, Program};
 
 /// Ids are assigned in (group hash, member, constructor index) order, so within one type they
 /// follow declaration order. `compare` therefore orders constructors by declaration.
@@ -20,31 +20,59 @@ impl Ctors {
     /// Ids follow (group hash, member, constructor index) order, except that the prelude's
     /// group comes last, so user constructor ids don't depend on it.
     pub fn new(data: &BTreeMap<Hash, Vec<HData>>) -> Ctors {
+        let mut c = Ctors {
+            infos: Vec::new(),
+            prelude: Vec::new(),
+            types: HashMap::new(),
+        };
+        c.add(data);
+        c
+    }
+
+    /// The table `p` was lowered with. A `Program` does not record types without
+    /// constructors; `add` gives them their (empty) entry again.
+    pub fn from_program(p: &Program) -> Ctors {
+        let mut types: HashMap<(Hash, u32), Vec<CtorId>> = HashMap::new();
+        for (id, c) in p.ctors.iter().enumerate() {
+            types.entry(c.ty).or_default().push(id as CtorId);
+        }
+        Ctors {
+            infos: p.ctors.clone(),
+            prelude: p.prelude.clone(),
+            types,
+        }
+    }
+
+    /// Appends ids for the types of `data` not yet in the table, in `new`'s order (the
+    /// prelude's group last). Existing ids never change.
+    pub fn add(&mut self, data: &BTreeMap<Hash, Vec<HData>>) {
         let ph = alang_store::prelude_hash();
-        let mut infos = Vec::new();
-        let mut types = HashMap::new();
         let ordered = data
             .iter()
             .filter(|(h, _)| **h != ph)
             .chain(data.get_key_value(&ph));
         for (h, group) in ordered {
             for (i, d) in group.iter().enumerate() {
+                if self.types.contains_key(&(*h, i as u32)) {
+                    continue;
+                }
                 let mut ids = Vec::new();
                 for k in &d.ctors {
-                    ids.push(infos.len() as CtorId);
-                    infos.push(CtorInfo {
+                    ids.push(self.infos.len() as CtorId);
+                    self.infos.push(CtorInfo {
                         ty: (*h, i as u32),
                         name: k.name.clone(),
                         arity: k.fields.len() as u32,
                     });
                 }
-                types.insert((*h, i as u32), ids);
+                self.types.insert((*h, i as u32), ids);
             }
         }
         // Empty only when the prelude group is absent (hand-built tests); the store builds the
         // group from the same table, so a missing name is an internal invariant failure.
-        let prelude = if data.contains_key(&ph) {
-            crate::PRELUDE_CTORS
+        if self.prelude.is_empty() && data.contains_key(&ph) {
+            let infos = &self.infos;
+            self.prelude = crate::PRELUDE_CTORS
                 .iter()
                 .map(|n| {
                     infos
@@ -53,14 +81,7 @@ impl Ctors {
                         .map(|i| i as CtorId)
                         .unwrap_or_else(|| panic!("the prelude group has no constructor {n}"))
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Ctors {
-            infos,
-            prelude,
-            types,
+                .collect();
         }
     }
 

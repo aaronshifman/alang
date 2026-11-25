@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use alang_check::val::{Val, args_json};
 use alang_check::{CheckConfig, Replay, Scope, Status, check};
 use alang_interp::debug::{IDLE, Maps, Mode, Report, Session, Start, Stop};
 use alang_store::Codebase;
@@ -26,7 +27,7 @@ fn start(cb: &Codebase, r: &Replay) -> (Session, Report) {
     Session::start(Start {
         hold: !r.args.is_empty(),
         args: Some(r.args_builder()),
-        prog: Arc::new(r.prog.clone()),
+        prog: r.prog.clone(),
         maps: Arc::new(maps),
         config: r.config.clone(),
         idle: IDLE,
@@ -114,7 +115,14 @@ fn an_explicit_implementation_is_used() {
     .unwrap();
     check_all(&mut cb);
     let r = alang_check::replay(&cb, "recip/agrees", Some("recip")).unwrap();
-    assert!(r.implementation.is_some());
+    let recip = cb.eval_context().unwrap().resolver().term("recip").unwrap();
+    let imp = r.implementation.unwrap();
+    assert_eq!((imp.hash, imp.idx), recip);
+    // Naming the spec's current definition is the same replay as the default.
+    let d = alang_check::replay(&cb, "recip/agrees", None).unwrap();
+    assert_eq!(d.implementation, r.implementation);
+    assert_eq!(d.args, r.args);
+    assert_eq!(d.fault, r.fault);
     // An implementation never checked against the property has no failure.
     cb.define("(def other (fn (n) n))").unwrap();
     let e = alang_check::replay(&cb, "recip/agrees", Some("other"))
@@ -125,6 +133,101 @@ fn an_explicit_implementation_is_used() {
         .err()
         .unwrap();
     assert_eq!(e[0].code, "store.not_found");
+    assert!(
+        e[0].hint.as_deref().is_some_and(|h| h.contains("`ls`")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_law_takes_no_implementation() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(def small (fn (n) (< n 4)))\n(law all_small (fn (n) (small n)))")
+        .unwrap();
+    check_all(&mut cb);
+    let e = alang_check::replay(&cb, "all_small", Some("small"))
+        .err()
+        .unwrap();
+    assert_eq!(e[0].code, "debug.no_failure");
+    assert!(e[0].message.contains("is a law"), "{}", e[0].message);
+}
+
+#[test]
+fn a_definition_that_does_not_conform_has_no_failure() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(def g (fn (n) true))\n\
+         (spec g : (-> Int Int) (prop p (fn (n) (eq (g n) n))))",
+    )
+    .unwrap();
+    check_all(&mut cb);
+    let e = alang_check::replay(&cb, "g/p", None).err().unwrap();
+    assert_eq!(e[0].code, "debug.no_failure");
+    assert!(
+        e[0].message.contains("does not conform"),
+        "{}",
+        e[0].message
+    );
+}
+
+#[test]
+fn a_two_input_law_pauses_with_both_inputs_bound() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(law near (fn (a b) (< a (+ b 5))))").unwrap();
+    check_all(&mut cb);
+    let r = alang_check::replay(&cb, "near", None).unwrap();
+    let sources: Vec<String> = r.args.iter().map(|v| v.source()).collect();
+    assert_eq!(sources.len(), 2);
+    let (mut s, first) = start(&cb, &r);
+    let Stop::Paused(l) = &first.stop else {
+        panic!("{first:?}")
+    };
+    assert_eq!(l.render(), "in near: (< a (+ b 5))");
+    assert_eq!(
+        s.frames().unwrap()[0].frames[0].locals,
+        [
+            ("a".to_string(), sources[0].clone()),
+            ("b".to_string(), sources[1].clone())
+        ]
+    );
+    assert_eq!(
+        s.step(Mode::Continue).unwrap().stop,
+        Stop::Value("false".into())
+    );
+}
+
+#[test]
+fn the_records_own_input_is_replayed_not_the_newest_remembered() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(def f (fn (n) n))\n\
+         (spec f : (-> Int Int) (prop p (fn (n) (< (f n) 10))))",
+    )
+    .unwrap();
+    check_all(&mut cb);
+    let prop = cb.props().unwrap()[0].member;
+    // Two failing inputs remembered, 20 the newer.
+    let older = cb.counterexamples(prop).unwrap();
+    assert_eq!(older.len(), 1);
+    cb.remember_counterexample(prop, &args_json(&[Val::Int(20)]))
+        .unwrap();
+    // Now only the older one fails, and the re-check records it.
+    cb.update("f", "(def f (fn (n) (if (eq n 10) 10 0)))")
+        .unwrap();
+    let results = check_all(&mut cb);
+    assert_eq!(results[0].status, Status::Failed, "{results:?}");
+    let recorded = results[0].counterexample.clone().unwrap();
+    assert_eq!(recorded, ["10"]);
+    let r = alang_check::replay(&cb, "f/p", None).unwrap();
+    assert_eq!(
+        r.args.iter().map(|v| v.source()).collect::<Vec<_>>(),
+        recorded
+    );
+    let (mut s, _) = start(&cb, &r);
+    assert_eq!(
+        s.step(Mode::Continue).unwrap().stop,
+        Stop::Value("false".into())
+    );
 }
 
 #[test]
@@ -181,4 +284,41 @@ fn constructor_arguments_are_built_with_the_programs_ids() {
         s.step(Mode::Continue).unwrap().stop,
         Stop::Value("false".into())
     );
+}
+
+#[test]
+fn an_interleaving_dependent_failure_replays_under_the_trials_scheduler() {
+    // Four tasks race to send; law `first-K` holds when task K sends first, so under any one
+    // interleaving three of them fail. Each must fail again on replay: the session's scheduler
+    // must make the trial's choices, not ones seeded by the record's input-generator seed.
+    let law = |k: u32| {
+        let spawns: String = (1..=4)
+            .map(|i| format!("(t{i} (spawn s (fn () (let ((y (yield))) (send c {i})))))"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "(law first-{k} (fn (u) (let ((c (chan 4))) (scope (fn (s) \
+             (let ({spawns} (a (await t1)) (b (await t2)) (d (await t3)) (e (await t4))) \
+               (match (recv c) ((Some v) (eq v {k})) ((None) false))))))))"
+        )
+    };
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let src: Vec<String> = (1..=4).map(law).collect();
+    cb.define(&src.join("\n")).unwrap();
+    let results = check_all(&mut cb);
+    let failed: Vec<&str> = results
+        .iter()
+        .filter(|r| r.status == Status::Failed)
+        .map(|r| r.property.as_str())
+        .collect();
+    assert_eq!(failed.len(), 3, "{results:?}");
+    for name in failed {
+        let r = alang_check::replay(&cb, name, None).unwrap();
+        let (mut s, _) = start(&cb, &r);
+        assert_eq!(
+            s.step(Mode::Continue).unwrap().stop,
+            Stop::Value("false".into()),
+            "{name}"
+        );
+    }
 }

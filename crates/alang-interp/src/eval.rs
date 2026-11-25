@@ -1,6 +1,9 @@
 //! Evaluating an expression against a codebase: parse → check → convert → lower → run.
 
-use alang_store::Codebase;
+use std::time::Instant;
+
+use alang_lower::Program;
+use alang_store::{Codebase, HDef};
 use alang_syntax::{AstPath, Diagnostic, parse_eval};
 use alang_types::{check_expr, type_text};
 
@@ -42,6 +45,39 @@ pub fn eval_with(
     cache: &mut Expansions,
     io: Option<&mut dyn Io>,
 ) -> Result<Evaluated, Vec<Diagnostic>> {
+    prepare_eval(cb, src, config, cache)?
+        .run(io)
+        .map_err(|f| f.locate(cb))
+}
+
+/// An expression checked, expanded and lowered against a codebase: eval's snapshot (C5 plan,
+/// A2). It never reads the codebase again, so it can run on any thread while the codebase
+/// changes.
+pub struct Prepared {
+    pub prog: Program,
+    pub type_text: String,
+    config: Config,
+    /// The one budget for everything: the splices drew from it, and the run continues it.
+    budget: Budget,
+    /// When preparing ended: time from then until `run` is queue time, not running time.
+    ready: Instant,
+    /// The entry, for locating a fault (`Failed::locate`).
+    src: String,
+    def: HDef,
+}
+
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Prepared>();
+};
+
+/// The first half of `eval_with`: parse, check, expand splices (with `cache`) and lower.
+pub fn prepare_eval(
+    cb: &Codebase,
+    src: &str,
+    config: &Config,
+    cache: &mut Expansions,
+) -> Result<Prepared, Vec<Diagnostic>> {
     let (directives, e) = parse_eval(src).map_err(|d| vec![d])?;
     let cx = cb.eval_context().map_err(|d| vec![d])?;
     let e = cx.resolve_expr(&directives, &e)?;
@@ -60,69 +96,124 @@ pub fn eval_with(
         &mut CapturedIo::with_limit(0),
         cache,
     )?;
-    let mut captured = CapturedIo::with_limit(config.max_stdout);
-    let (r, mut heap) = match io {
-        Some(io) => run(&prog, io, config, &mut budget),
-        None => run(&prog, &mut captured, config, &mut budget),
-    };
-    let mut io = captured;
-    let stderr = io.take_stderr();
-    let outcome = match r {
-        Ok(Outcome::Value(w)) => {
-            let s = show(&heap, &prog, w, &mut budget).map_err(|f| {
-                vec![fault_diagnostic(
-                    &f,
-                    &io.stdout,
-                    locate(cb, Some((src, &def)), &f),
-                )]
-            })?;
-            heap.dec(w).map_err(|f| {
-                vec![fault_diagnostic(
-                    &f,
-                    &io.stdout,
-                    locate(cb, Some((src, &def)), &f),
-                )]
-            })?;
-            if config.check_leaks && heap.live() != 0 {
-                return Err(vec![
-                    Diagnostic::new(
-                        "internal",
-                        format!("{} objects are still alive after evaluation", heap.live()),
-                    )
-                    .hint("a reference-counting bug, or a cycle through a Ref or Array"),
-                ]);
-            }
-            EvalOutcome::Value(s)
-        }
-        Ok(Outcome::Exited(n)) => EvalOutcome::Exited(n),
-        Err(f) => {
-            if config.check_leaks && f.unwound && heap.live() != 0 {
-                return Err(vec![
-                    Diagnostic::new(
-                        "internal",
-                        format!(
-                            "{} objects are still alive after a fault unwound",
-                            heap.live()
-                        ),
-                    )
-                    .hint(
-                        "a reference-counting bug in unwinding, or a cycle through a Ref or Array",
-                    ),
-                ]);
-            }
-            return Err(vec![fault_diagnostic(
-                &f,
-                &io.stdout,
-                locate(cb, Some((src, &def)), &f),
-            )]);
-        }
-    };
-    Ok(Evaluated {
-        outcome,
+    Ok(Prepared {
+        prog,
         type_text,
-        stdout: io.into_text(),
-        stderr,
+        config: config.clone(),
+        budget,
+        ready: Instant::now(),
+        src: src.to_string(),
+        def,
     })
+}
+
+/// A prepared eval that did not finish with a value or an exit. A fault is located only by
+/// `locate`, with a codebase: the run itself may have none.
+#[derive(Debug)]
+pub struct Failed(Failure);
+
+#[derive(Debug)]
+enum Failure {
+    /// Finished diagnostics, which need no codebase.
+    Done(Vec<Diagnostic>),
+    /// A fault, still to be located.
+    Fault(Box<Faulted>),
+}
+
+/// A fault, the output written before it, and the entry it ran from.
+#[derive(Debug)]
+struct Faulted {
+    fault: Fault,
+    stdout: String,
+    src: String,
+    def: HDef,
+}
+
+impl Failed {
+    /// The diagnostics, with a fault located (its path and backtrace) against `cb`.
+    pub fn locate(self, cb: &Codebase) -> Vec<Diagnostic> {
+        match self.0 {
+            Failure::Done(ds) => ds,
+            Failure::Fault(f) => vec![fault_diagnostic(
+                &f.fault,
+                &f.stdout,
+                locate(cb, Some((&f.src, &f.def)), &f.fault),
+            )],
+        }
+    }
+}
+
+impl Prepared {
+    /// The second half of `eval_with`: runs the program and shows its value. `io: None` captures
+    /// the output into `Evaluated.stdout`; `Some(io)` sends it there. Time since preparing ended
+    /// does not count against the timeout.
+    pub fn run(self, io: Option<&mut dyn Io>) -> Result<Evaluated, Failed> {
+        let Prepared {
+            prog,
+            type_text,
+            config,
+            mut budget,
+            ready,
+            src,
+            def,
+        } = self;
+        budget.shift(ready.elapsed());
+        let mut captured = CapturedIo::with_limit(config.max_stdout);
+        let (r, mut heap) = match io {
+            Some(io) => run(&prog, io, &config, &mut budget),
+            None => run(&prog, &mut captured, &config, &mut budget),
+        };
+        let mut io = captured;
+        let stderr = io.take_stderr();
+        let fault = |fault: Fault, stdout: &str| {
+            Failed(Failure::Fault(Box::new(Faulted {
+                fault,
+                stdout: stdout.to_string(),
+                src: src.clone(),
+                def: def.clone(),
+            })))
+        };
+        let outcome = match r {
+            Ok(Outcome::Value(w)) => {
+                let s = show(&heap, &prog, w, &mut budget).map_err(|f| fault(f, &io.stdout))?;
+                heap.dec(w).map_err(|f| fault(f, &io.stdout))?;
+                if config.check_leaks && heap.live() != 0 {
+                    return Err(Failed(Failure::Done(vec![
+                        Diagnostic::new(
+                            "internal",
+                            format!("{} objects are still alive after evaluation", heap.live()),
+                        )
+                        .hint("a reference-counting bug, or a cycle through a Ref or Array"),
+                    ])));
+                }
+                EvalOutcome::Value(s)
+            }
+            Ok(Outcome::Exited(n)) => EvalOutcome::Exited(n),
+            Err(f) => {
+                if config.check_leaks && f.unwound && heap.live() != 0 {
+                    return Err(Failed(Failure::Done(vec![
+                        Diagnostic::new(
+                            "internal",
+                            format!(
+                                "{} objects are still alive after a fault unwound",
+                                heap.live()
+                            ),
+                        )
+                        .hint(
+                            "a reference-counting bug in unwinding, or a cycle through a Ref or Array",
+                        ),
+                    ])));
+                }
+                return Err(fault(f, &io.stdout));
+            }
+        };
+        Ok(Evaluated {
+            outcome,
+            type_text,
+            stdout: io.into_text(),
+            stderr,
+        })
+    }
 }
 
 /// At most this many bytes of output go in a fault's hint: the last ones.

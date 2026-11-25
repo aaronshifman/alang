@@ -212,3 +212,60 @@ fn resolver_errors_point_at_the_expression() {
         ("resolve.unknown_namespace", Some("expr"))
     );
 }
+
+#[test]
+fn a_prepared_eval_runs_on_another_thread_against_its_snapshot() {
+    let mut c = cb("(def x 1)");
+    let p = prepare_eval(
+        &c,
+        "(+ x 1)",
+        &Config::default(),
+        &mut Expansions::default(),
+    )
+    .unwrap();
+    assert_eq!(p.type_text, "Int");
+    // The image changes after preparing; the prepared program does not.
+    c.update("x", "(def x 41)").unwrap();
+    let e = std::thread::spawn(move || p.run(None).map_err(|_| "failed"))
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.outcome, EvalOutcome::Value("2".into()));
+}
+
+#[test]
+fn time_waiting_to_run_is_not_running_time() {
+    let c = cb("(def count (fn (n) (if (< n 1) 0 (count (- n 1)))))");
+    // The wait is well over the timeout, and the run (milliseconds) well under it.
+    let config = Config {
+        timeout: Duration::from_secs(2),
+        ..Config::default()
+    };
+    let p = prepare_eval(&c, "(count 200000)", &config, &mut Expansions::default()).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let e = p
+        .run(None)
+        .unwrap_or_else(|f| panic!("{:#?}", f.locate(&c)));
+    assert_eq!(e.outcome, EvalOutcome::Value("0".into()));
+}
+
+#[test]
+fn a_fault_from_a_run_elsewhere_is_located_as_eval_locates_it() {
+    let c = cb(
+        "(def boom (fn (x) (let ((u (println \"before\"))) (/ x 0))))\n\
+                (def outer (fn (x) (+ 1 (boom x))))",
+    );
+    let config = Config::default();
+    let want = eval(&c, "(outer 1)", &config).unwrap_err();
+    let p = prepare_eval(&c, "(outer 1)", &config, &mut Expansions::default()).unwrap();
+    let failed = std::thread::spawn(move || p.run(None).err())
+        .join()
+        .unwrap()
+        .expect("the run faults");
+    let got = failed.locate(&c);
+    assert_eq!(got, want);
+    assert_eq!(want[0].code, "eval.div_by_zero");
+    assert!(want[0].path.is_some(), "{want:#?}");
+    let hint = want[0].hint.as_deref().unwrap();
+    assert!(hint.contains("boom") && hint.contains("before"), "{hint}");
+}

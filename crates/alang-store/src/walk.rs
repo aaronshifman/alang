@@ -2,16 +2,18 @@
 //! with each one replaced. Resolution, printing and namespace renames are built on it.
 
 use alang_syntax::{
-    Arm, AssumeDecl, CtorDecl, DataDecl, DefDecl, Diagnostic, Expr, Form, LawDecl, Pattern,
-    PropDecl, RefinesDecl, SpecDecl, TopLevel, Type,
+    Arm, AssumeDecl, Clause, CtorDecl, DataDecl, DefDecl, Diagnostic, EffLabel, EffRow, EffectDecl,
+    Expr, Form, Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl, RetClause, SpecDecl,
+    TopLevel, Type,
 };
 
 /// Where a name occurs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Site<'a> {
-    /// A definition in an expression: a name no local binder in scope binds.
+    /// A definition in an expression: a name no local binder in scope binds. Also the operation
+    /// a handler clause handles.
     Term,
-    /// A data type in a type.
+    /// A data type in a type, or a user effect in a row.
     Type,
     /// A constructor in an expression or pattern.
     Ctor,
@@ -19,10 +21,12 @@ pub(crate) enum Site<'a> {
     Local,
     /// The name a `def` defines.
     DefBinder,
-    /// The name a `data` defines.
+    /// The name a `data` or an `effect` defines.
     DataBinder,
     /// A constructor a `data` declares, with the data type's name as written.
     CtorBinder(&'a str),
+    /// An operation an `effect` declares, with the effect's name as written.
+    OpBinder(&'a str),
 }
 
 /// Called for each name with its site and the local binders in scope (innermost last). It returns
@@ -74,7 +78,33 @@ impl Walk<'_, '_> {
                 Type::Fun(out, Box::new(self.ty(r)))
             }
             Type::Forall(vs, b) => Type::Forall(vs.clone(), Box::new(self.ty(b))),
-            Type::Eff(r, b) => Type::Eff(r.clone(), Box::new(self.ty(b))),
+            Type::Eff(r, b) => {
+                let r = self.row(r);
+                Type::Eff(r, Box::new(self.ty(b)))
+            }
+            Type::Row(r) => Type::Row(self.row(r)),
+        }
+    }
+
+    /// A row's user effects are `Type` sites; builtin labels and the tail are not names.
+    fn row(&mut self, r: &EffRow) -> EffRow {
+        let mut labels = Vec::new();
+        for l in &r.labels {
+            labels.push(match l {
+                EffLabel::Builtin(_) => l.clone(),
+                EffLabel::User(n, args) => {
+                    let n = self.name(Site::Type, n);
+                    let mut out = Vec::new();
+                    for a in args {
+                        out.push(self.ty(a));
+                    }
+                    EffLabel::User(n, out)
+                }
+            });
+        }
+        EffRow {
+            labels,
+            tail: r.tail.clone(),
         }
     }
 
@@ -159,7 +189,40 @@ impl Walk<'_, '_> {
             }
             Expr::Quote(x) => Expr::Quote(Box::new(self.expr(x))),
             Expr::Splice(x) => Expr::Splice(Box::new(self.expr(x))),
+            Expr::Handle(h) => Expr::Handle(Box::new(self.handle(h))),
         }
+    }
+
+    /// A clause's operation is a `Term` site (never shadowed: it names an operation), and its
+    /// binders shadow in its body, as `fn` parameters do.
+    fn handle(&mut self, h: &Handle) -> Handle {
+        let body = self.expr(&h.body);
+        let mut clauses = Vec::new();
+        for c in &h.clauses {
+            let op = self.name(Site::Term, &c.op);
+            let mark = self.locals.len();
+            let mut params = Vec::new();
+            for p in &c.params {
+                params.push(self.local(p));
+            }
+            let resume = self.local(&c.resume);
+            let body = self.expr(&c.body);
+            self.locals.truncate(mark);
+            clauses.push(Clause {
+                op,
+                params,
+                resume,
+                body,
+            });
+        }
+        let ret = h.ret.as_ref().map(|r| {
+            let mark = self.locals.len();
+            let param = self.local(&r.param);
+            let body = self.expr(&r.body);
+            self.locals.truncate(mark);
+            RetClause { param, body }
+        });
+        Handle { body, clauses, ret }
     }
 }
 
@@ -202,6 +265,22 @@ impl Walk<'_, '_> {
                     name,
                     params: d.params.clone(),
                     ctors,
+                })
+            }
+            TopLevel::Effect(e) => {
+                let name = w.name(Site::DataBinder, &e.name);
+                let mut ops = Vec::new();
+                for o in &e.ops {
+                    let op = w.name(Site::OpBinder(&e.name), &o.name);
+                    ops.push(OpDecl {
+                        name: op,
+                        sig: w.ty(&o.sig),
+                    });
+                }
+                TopLevel::Effect(EffectDecl {
+                    name,
+                    params: e.params.clone(),
+                    ops,
                 })
             }
         }
@@ -435,6 +514,40 @@ mod tests {
         assert_eq!(
             up.to_sexpr().to_string(),
             "(def f : (ns.T ns.Int) (match x ((ns.A y) (ns.B y))))"
+        );
+    }
+
+    #[test]
+    fn effects_handlers_and_user_labels_are_visited() {
+        assert_eq!(
+            sites("(effect (State s) (get : (-> s)) (put : (-> s (Box s))))"),
+            vec![
+                "DataBinder State 0",
+                "OpBinder(\"State\") get 0",
+                "OpBinder(\"State\") put 0",
+                "Type Box 0",
+            ]
+        );
+        assert_eq!(
+            sites(
+                "(def f : (-> (H [(State Int) | e]) (! [io Log] Int)) \
+                 (fn (h) (handle (g h) (put (v k) (k v)) (return (x) (r x)))))"
+            ),
+            vec![
+                "DefBinder f 0",
+                "Type H 0",
+                "Type State 0",
+                "Type Int 0",
+                "Type Log 0",
+                "Type Int 0",
+                "Local h 0",
+                "Term g 1",
+                "Term put 1",
+                "Local v 1",
+                "Local k 2",
+                "Local x 1",
+                "Term r 2",
+            ]
         );
     }
 

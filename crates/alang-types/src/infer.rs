@@ -508,6 +508,8 @@ impl<'e> Checker<'e> {
                     path,
                 )
             }
+            // V7: replaced in Task 4
+            Expr::Handle(_) => Err(crate::annot::not_yet(4, path)),
             Expr::Splice(inner) => {
                 let t = self.tvs.fresh(self.level);
                 let code = Ty::app("Code", vec![t.clone()]);

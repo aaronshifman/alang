@@ -205,10 +205,16 @@ fn check_batch(
         .iter()
         .filter_map(|f| match f {
             TopLevel::Data(d) => Some(d.clone()),
-            TopLevel::Def(_) => None,
+            TopLevel::Def(_) | TopLevel::Effect(_) => None,
         })
         .collect();
     let mut errs = check_data_batch(&mut env, &datas);
+    // V7: replaced in Task 3
+    for f in forms {
+        if let TopLevel::Effect(e) = f {
+            errs.push(crate::annot::not_yet(3, &AstPath::root(e.name.clone())));
+        }
+    }
 
     // Definition names.
     let mut seen = HashSet::new();
@@ -217,7 +223,7 @@ fn check_batch(
         .iter()
         .filter_map(|f| match f {
             TopLevel::Def(d) => Some(d),
-            TopLevel::Data(_) => None,
+            TopLevel::Data(_) | TopLevel::Effect(_) => None,
         })
         .enumerate()
     {
@@ -920,6 +926,26 @@ pub(crate) fn free_globals(e: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet
             }
         }
         Expr::The(_, e) | Expr::Quote(e) | Expr::Splice(e) => free_globals(e, bound, out),
+        Expr::Handle(h) => {
+            free_globals(&h.body, bound, out);
+            // An operation clause names its operation, a global.
+            for c in &h.clauses {
+                if !bound.contains(&c.op) {
+                    out.insert(c.op.clone());
+                }
+                let mark = bound.len();
+                bound.extend(c.params.iter().cloned());
+                bound.push(c.resume.clone());
+                free_globals(&c.body, bound, out);
+                bound.truncate(mark);
+            }
+            if let Some(r) = &h.ret {
+                let mark = bound.len();
+                bound.push(r.param.clone());
+                free_globals(&r.body, bound, out);
+                bound.truncate(mark);
+            }
+        }
     }
 }
 

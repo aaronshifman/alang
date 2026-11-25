@@ -61,7 +61,8 @@ pub fn hash_batch(
         .iter()
         .filter_map(|f| match f {
             TopLevel::Data(d) => Some(d.name.clone()),
-            TopLevel::Def(_) => None,
+            // V7: replaced in Task 7 (the checker refuses effects until Task 3).
+            TopLevel::Def(_) | TopLevel::Effect(_) => None,
         })
         .collect();
     let mut data_map: HashMap<String, (Hash, u32)> = HashMap::new();

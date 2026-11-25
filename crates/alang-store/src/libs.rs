@@ -1220,12 +1220,13 @@ fn isolated_forms(
         let r = map_form(f, &mut |site, n, _| {
             let (kind, what) = match site {
                 Site::Local => return Ok(n.to_string()),
-                Site::DefBinder | Site::DataBinder | Site::CtorBinder(_) => {
+                Site::DefBinder | Site::DataBinder | Site::CtorBinder(_) | Site::OpBinder(_) => {
                     let full = prefix(n);
                     if new_name {
                         let what = match site {
                             Site::DataBinder => "type",
                             Site::CtorBinder(_) => "constructor",
+                            Site::OpBinder(_) => "operation",
                             _ => "definition",
                         };
                         crate::resolve::reserved(&full, what)?;

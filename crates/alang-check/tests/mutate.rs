@@ -13,7 +13,7 @@ fn setup(src: &str) -> (Env, DefDecl) {
         .rev()
         .find_map(|f| match f {
             TopLevel::Def(d) => Some(d),
-            TopLevel::Data(_) => None,
+            TopLevel::Data(_) | TopLevel::Effect(_) => None,
         })
         .unwrap();
     (c.env().unwrap(), def)

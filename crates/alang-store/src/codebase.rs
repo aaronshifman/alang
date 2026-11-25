@@ -129,9 +129,24 @@ fn one(d: Diagnostic) -> Vec<Diagnostic> {
 
 pub(crate) fn kind_of(f: &TopLevel) -> Kind {
     match f {
-        TopLevel::Data(_) => Kind::Data,
+        // V7: replaced in Task 8 (`Kind::Effect`); `refuse_effects` keeps effects out until then.
+        TopLevel::Data(_) | TopLevel::Effect(_) => Kind::Data,
         TopLevel::Def(_) => Kind::Term,
     }
+}
+
+/// Effects can't be stored yet.
+// V7: replaced in Task 8
+fn refuse_effects(code: &[TopLevel]) -> Res<()> {
+    let errs: Vec<Diagnostic> = code
+        .iter()
+        .filter(|f| matches!(f, TopLevel::Effect(_)))
+        .map(|f| {
+            internal("effects and handlers are not supported yet (V7 Task 8)")
+                .at_path(&AstPath::root(f.name()))
+        })
+        .collect();
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
 fn hash_error(e: HashError) -> Diagnostic {
@@ -1262,6 +1277,7 @@ impl Codebase {
                 other => props.push(other),
             }
         }
+        refuse_effects(&code)?;
         check_binders(&code)?;
         check_prop_names(&self.conn, &props, &code)?;
         let mut errs = Vec::new();
@@ -1408,6 +1424,7 @@ impl Codebase {
             Form::AssumeTotal(a) => return self.reaffirm(&a.name),
             other => return self.update_props(name, other),
         };
+        refuse_effects(std::slice::from_ref(&form))?;
         let kind = kind_of(&form);
         let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let Some(old) = get_name(&tx, kind, name).map_err(one)? else {

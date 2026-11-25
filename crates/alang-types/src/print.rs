@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use alang_syntax::{EffRow, Type as SType};
+use alang_syntax::{EffLabel, EffRow, Type as SType};
 
 use crate::effects::Labels;
 use crate::ty::{Scheme, TvId, Tvs, Ty, letter_name};
@@ -187,7 +187,11 @@ impl Printer<'_> {
             Some(t) => Some(self.row_tail_name(t)),
             None => None,
         };
-        let labels: Vec<String> = labels.names().into_iter().map(str::to_string).collect();
+        let labels: Vec<EffLabel> = labels
+            .names()
+            .into_iter()
+            .map(|n| EffLabel::Builtin(n.to_string()))
+            .collect();
         if self.mode == Mode::Display && labels.is_empty() && tail.is_none() {
             return None;
         }

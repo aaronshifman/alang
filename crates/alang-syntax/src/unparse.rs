@@ -42,6 +42,17 @@ impl Type {
                 body.to_sexpr(),
             ]),
             Type::Eff(row, t) => Sexpr::List(vec![sym("!"), row.to_sexpr(), t.to_sexpr()]),
+            Type::Row(row) => row.to_sexpr(),
+        }
+    }
+}
+
+impl EffLabel {
+    pub fn to_sexpr(&self) -> Sexpr {
+        match self {
+            EffLabel::Builtin(n) => sym(n),
+            EffLabel::User(n, args) if args.is_empty() => sym(n),
+            EffLabel::User(n, args) => head_and(sym(n), args.iter().map(Type::to_sexpr)),
         }
     }
 }
@@ -51,7 +62,7 @@ impl EffRow {
         match (&self.tail, self.labels.is_empty()) {
             (Some(v), true) => sym(v),
             _ => {
-                let mut items: Vec<Sexpr> = self.labels.iter().map(|l| sym(l)).collect();
+                let mut items: Vec<Sexpr> = self.labels.iter().map(EffLabel::to_sexpr).collect();
                 if let Some(v) = &self.tail {
                     items.push(sym("|"));
                     items.push(sym(v));
@@ -114,13 +125,63 @@ impl Expr {
             Expr::The(t, e) => Sexpr::List(vec![sym("the"), t.to_sexpr(), e.to_sexpr()]),
             Expr::Quote(e) => Sexpr::List(vec![sym("quote"), e.to_sexpr()]),
             Expr::Splice(e) => Sexpr::List(vec![sym("splice"), e.to_sexpr()]),
+            Expr::Handle(h) => h.to_sexpr(),
         }
+    }
+}
+
+/// A handler clause: `(HEAD (BINDER ...) BODY)`.
+fn clause_sexpr<'a>(
+    head: &str,
+    binders: impl IntoIterator<Item = &'a String>,
+    body: &Expr,
+) -> Sexpr {
+    Sexpr::List(vec![
+        sym(head),
+        Sexpr::List(binders.into_iter().map(|b| sym(b)).collect()),
+        body.to_sexpr(),
+    ])
+}
+
+impl Handle {
+    pub fn to_sexpr(&self) -> Sexpr {
+        let clauses = self
+            .clauses
+            .iter()
+            .map(|c| clause_sexpr(&c.op, c.params.iter().chain(once(&c.resume)), &c.body));
+        let ret = self
+            .ret
+            .iter()
+            .map(|r| clause_sexpr("return", once(&r.param), &r.body));
+        head_and(
+            sym("handle"),
+            once(self.body.to_sexpr()).chain(clauses).chain(ret),
+        )
+    }
+}
+
+/// `NAME` or `(NAME p ...)`: the head of a `data` or `effect` form.
+fn decl_head(name: &str, params: &[Name]) -> Sexpr {
+    if params.is_empty() {
+        sym(name)
+    } else {
+        head_and(sym(name), params.iter().map(|p| sym(p)))
     }
 }
 
 impl TopLevel {
     pub fn to_sexpr(&self) -> Sexpr {
         match self {
+            TopLevel::Effect(e) => {
+                let ops = e
+                    .ops
+                    .iter()
+                    .map(|o| Sexpr::List(vec![sym(&o.name), sym(":"), o.sig.to_sexpr()]));
+                head_and(
+                    sym("effect"),
+                    once(decl_head(&e.name, &e.params)).chain(ops),
+                )
+            }
             TopLevel::Def(d) => {
                 let mut v = vec![sym("def"), sym(&d.name)];
                 if let Some(t) = &d.ann {
@@ -131,11 +192,7 @@ impl TopLevel {
                 Sexpr::List(v)
             }
             TopLevel::Data(d) => {
-                let head = if d.params.is_empty() {
-                    sym(&d.name)
-                } else {
-                    head_and(sym(&d.name), d.params.iter().map(|p| sym(p)))
-                };
+                let head = decl_head(&d.name, &d.params);
                 let ctors = d.ctors.iter().map(|c| match c {
                     CtorDecl::Plain { name, fields } => {
                         head_and(sym(name), fields.iter().map(Type::to_sexpr))

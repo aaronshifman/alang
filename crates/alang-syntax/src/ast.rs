@@ -6,6 +6,7 @@ pub type Name = String;
 pub enum TopLevel {
     Data(DataDecl),
     Def(DefDecl),
+    Effect(EffectDecl),
 }
 
 impl TopLevel {
@@ -13,8 +14,24 @@ impl TopLevel {
         match self {
             TopLevel::Data(d) => &d.name,
             TopLevel::Def(d) => &d.name,
+            TopLevel::Effect(e) => &e.name,
         }
     }
+}
+
+/// `(effect NAME OP…)` / `(effect (NAME P…) OP…)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectDecl {
+    pub name: Name,
+    pub params: Vec<Name>,
+    pub ops: Vec<OpDecl>,
+}
+
+/// `(op : (-> ARG… RESULT))`. `sig` is always `Type::Fun` (the parser checks).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpDecl {
+    pub name: Name,
+    pub sig: Type,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,13 +65,33 @@ pub enum Type {
     /// `(! ROW T)`: the effects of the innermost arrow whose result this is. Only valid as the
     /// result of `->` (the checker reports `type.misplaced_effect` elsewhere).
     Eff(EffRow, Box<Type>),
+    /// A row as a type application's argument: `(Handler [io | e])`.
+    Row(EffRow),
 }
 
-/// An effect row as written: `[]`, `[io st]`, `[io st | e]`, or a bare row variable `e`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One label of a row as written.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EffLabel {
+    /// `io`, `st`, … (an unknown one is `type.unknown_effect`).
+    Builtin(Name),
+    /// `Log` or `(State Int)`: a user effect and its type arguments.
+    User(Name, Vec<Type>),
+}
+
+impl EffLabel {
+    /// The label's name: the builtin label, or the user effect's name.
+    pub fn name(&self) -> &str {
+        match self {
+            EffLabel::Builtin(n) | EffLabel::User(n, _) => n,
+        }
+    }
+}
+
+/// An effect row as written: `[]`, `[io st]`, `[io (State Int) | e]`, or a bare row variable `e`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct EffRow {
-    /// In source order, no duplicates.
-    pub labels: Vec<Name>,
+    /// In source order, no duplicate names.
+    pub labels: Vec<EffLabel>,
     /// The row variable after `|` (or the whole row when there are no labels).
     pub tail: Option<Name>,
 }
@@ -92,6 +129,32 @@ pub enum Expr {
     The(Box<Type>, Box<Expr>),
     Quote(Box<Expr>),
     Splice(Box<Expr>),
+    /// `(handle BODY CLAUSE… [(return (x) EXPR)])` (boxed: keeps `Expr` small).
+    Handle(Box<Handle>),
+}
+
+/// `(handle BODY CLAUSE… [(return (x) EXPR)])`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Handle {
+    pub body: Expr,
+    pub clauses: Vec<Clause>,
+    pub ret: Option<RetClause>,
+}
+
+/// `(OP (A… K) EXPR)`: `K` binds the resumption.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clause {
+    pub op: Name,
+    pub params: Vec<Name>,
+    pub resume: Name,
+    pub body: Expr,
+}
+
+/// `(return (x) EXPR)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetClause {
+    pub param: Name,
+    pub body: Expr,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 use alang_syntax::{
-    AssumeDecl, EffRow, Sexpr, Type, assume_from, parse_expr, parse_type, read_all,
+    AssumeDecl, EffLabel, EffRow, Sexpr, Type, assume_from, parse_expr, parse_type, read_all,
 };
 
 fn ty(src: &str) -> Type {
@@ -10,7 +10,10 @@ fn ty(src: &str) -> Type {
 
 fn row(labels: &[&str], tail: Option<&str>) -> EffRow {
     EffRow {
-        labels: labels.iter().map(|s| s.to_string()).collect(),
+        labels: labels
+            .iter()
+            .map(|s| EffLabel::Builtin(s.to_string()))
+            .collect(),
         tail: tail.map(str::to_string),
     }
 }
@@ -98,7 +101,11 @@ fn malformed_rows_are_bad_rows() {
         "(-> Int (! [io |] Int))",
         "(-> Int (! [io | e f] Int))",
         "(-> Int (! [io io] Int))",
-        "(-> Int (! [Io] Int))",
+        // `Io` is a user effect (V7); twice, or applied with a lowercase head, it is malformed.
+        "(-> Int (! [Io Io] Int))",
+        "(-> Int (! [Io (Io Int)] Int))",
+        "(-> Int (! [(io Int)] Int))",
+        "(-> Int (! [(State)] Int))",
         "(-> Int (! (io) Int))",
         "(-> Int (! [io]))",
     ] {
@@ -112,8 +119,13 @@ fn brackets_outside_rows_are_misplaced() {
         parse_expr("(f [x])").unwrap_err().code,
         "parse.misplaced_bracket"
     );
+    // `(List [a])` is a row argument (V7); whether `List` takes a row is the checker's business.
     assert_eq!(
-        parse_type("(List [a])").unwrap_err().code,
+        parse_type("(-> [a] Int)").unwrap_err().code,
+        "parse.misplaced_bracket"
+    );
+    assert_eq!(
+        parse_type("(-> Int (! [io] [a]))").unwrap_err().code,
         "parse.misplaced_bracket"
     );
 }

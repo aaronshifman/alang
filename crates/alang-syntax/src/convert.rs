@@ -9,7 +9,7 @@ use crate::sexpr::Sexpr;
 /// Reserved words: never usable as variable names.
 pub const KEYWORDS: &[&str] = &[
     "fn", "let", "if", "match", "the", "quote", "splice", "data", "def", "forall", "->", ":", "_",
-    "true", "false", "unit",
+    "true", "false", "unit", "effect", "handle",
 ];
 
 /// `Int` is 63-bit because of the tagged value representation.
@@ -105,13 +105,21 @@ pub fn type_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
                 let args = args
                     .iter()
                     .enumerate()
-                    .map(|(i, a)| type_from(a, &path.arg(i)))
+                    .map(|(i, a)| type_arg_from(a, &path.arg(i)))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Type::Con(h.clone(), args))
             }
             _ => Err(bad()),
         },
         _ => Err(bad()),
+    }
+}
+
+/// An argument of a type application: a type, or a row written `[…]` (`(Handler [io | e])`).
+fn type_arg_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
+    match s {
+        Sexpr::Bracket(_) => Ok(Type::Row(row_from(s, path)?)),
+        _ => type_from(s, path),
     }
 }
 
@@ -122,7 +130,10 @@ fn bad_row(shape: &str, path: &AstPath) -> Diagnostic {
         format!("not a valid effect row: expected {shape}"),
     )
     .at_path(path)
-    .hint("write [], [io st], [io st | e] or a row variable e; labels are io st exn div async")
+    .hint(
+        "write [], [io st], [io (State Int) | e] or a row variable e; builtin labels are io st exn \
+         div async, and user effects are written Log or (State Int)",
+    )
 }
 
 #[inline(never)]
@@ -135,8 +146,9 @@ fn misplaced_bracket(path: &AstPath) -> Diagnostic {
 }
 
 /// `[]`, `[l ...]`, `[l ... | v]` (at least one label before `|`), or a bare row variable `v`.
-/// Labels are lowercase symbols, each at most once; which labels exist is the checker's
-/// business (`type.unknown_effect`).
+/// A label is a lowercase symbol (a builtin label), an uppercase symbol (a user effect) or a list
+/// `(Effect ARG ...)` (a user effect applied to types). Each name appears at most once; which
+/// labels exist is the checker's business (`type.unknown_effect`).
 fn row_from(s: &Sexpr, path: &AstPath) -> Result<EffRow, Diagnostic> {
     let shape = "[LABEL ...], [LABEL ... | VAR] or VAR";
     match s {
@@ -145,9 +157,10 @@ fn row_from(s: &Sexpr, path: &AstPath) -> Result<EffRow, Diagnostic> {
             tail: Some(v.clone()),
         }),
         Sexpr::Bracket(items) => {
-            let mut labels: Vec<String> = Vec::new();
+            let mut labels: Vec<EffLabel> = Vec::new();
             let mut tail = None;
             let mut it = items.iter();
+            let fresh = |labels: &[EffLabel], n: &str| labels.iter().all(|l| l.name() != n);
             while let Some(x) = it.next() {
                 match x {
                     Sexpr::Symbol(bar) if bar == "|" => {
@@ -159,9 +172,26 @@ fn row_from(s: &Sexpr, path: &AstPath) -> Result<EffRow, Diagnostic> {
                         }
                         tail = Some(v.clone());
                     }
-                    Sexpr::Symbol(l) if is_type_var(l) && !labels.contains(l) => {
-                        labels.push(l.clone())
+                    Sexpr::Symbol(l) if is_type_var(l) && fresh(&labels, l) => {
+                        labels.push(EffLabel::Builtin(l.clone()))
                     }
+                    Sexpr::Symbol(l) if is_ctor_name(l) && fresh(&labels, l) => {
+                        labels.push(EffLabel::User(l.clone(), vec![]))
+                    }
+                    Sexpr::List(parts) => match parts.as_slice() {
+                        [Sexpr::Symbol(l), args @ ..]
+                            if is_ctor_name(l) && !args.is_empty() && fresh(&labels, l) =>
+                        {
+                            let lpath = path.indexed("label", labels.len());
+                            let args = args
+                                .iter()
+                                .enumerate()
+                                .map(|(j, a)| type_from(a, &lpath.arg(j)))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            labels.push(EffLabel::User(l.clone(), args));
+                        }
+                        _ => return Err(bad_row(shape, path)),
+                    },
                     _ => return Err(bad_row(shape, path)),
                 }
             }
@@ -280,6 +310,7 @@ fn list_expr(items: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnost
         [Sexpr::Symbol(h), rest @ ..] if h == "the" => the_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "quote" => quote_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "splice" => splice_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "handle" => handle_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if is_ctor_name(h) => ctor_from(h, rest, path, d),
         [head, rest @ ..] => app_from(head, rest, path, d),
     }
@@ -297,6 +328,96 @@ fn splice_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
         [e] => Ok(Expr::Splice(bx(expr_at(e, &path.spliced(), d + 1)?))),
         _ => Err(bad_form("splice", "(splice EXPR)", path)),
     }
+}
+
+const CLAUSE_SHAPE: &str = "(OP (ARG ... resume) EXPR)";
+const RETURN_SHAPE: &str = "(return (x) EXPR)";
+
+/// A handler clause's binder: a variable name or `_`.
+fn binder_name(s: &Sexpr) -> Option<&str> {
+    match s {
+        Sexpr::Symbol(n) if is_var_name(n) || n == "_" => Some(n),
+        _ => None,
+    }
+}
+
+/// `(handle BODY CLAUSE ... [(return (x) EXPR)])`. A clause `(OP (A1 ... An K) EXPR)` desugars
+/// to n + 1 nested lambdas, so its body is that many levels down.
+fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    let [body, items @ ..] = rest else {
+        return Err(bad_form(
+            "handle",
+            "(handle BODY (OP (ARG ... resume) EXPR) ... [(return (x) EXPR)])",
+            path,
+        ));
+    };
+    if items.len() > MAX_WIDTH {
+        return Err(too_large(
+            format!("this `handle` has {} clauses", items.len()),
+            path,
+        ));
+    }
+    let body = expr_at(body, &path.handled(), d + 1)?;
+    let mut clauses = Vec::new();
+    let mut ret = None;
+    for (i, item) in items.iter().enumerate() {
+        let parts = match item {
+            Sexpr::List(parts) => match parts.as_slice() {
+                [Sexpr::Symbol(op), Sexpr::List(names), e] => Some((op.as_str(), names, e)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let is_return = matches!(parts, Some(("return", ..)));
+        if is_return {
+            let rpath = path.ret();
+            let Some((_, names, e)) = parts else {
+                unreachable!("a return clause has parts")
+            };
+            let [x] = names.as_slice() else {
+                return Err(bad_form("return", RETURN_SHAPE, &rpath));
+            };
+            let (Some(x), true) = (binder_name(x), i + 1 == items.len()) else {
+                return Err(bad_form("return", RETURN_SHAPE, &rpath));
+            };
+            ret = Some(RetClause {
+                param: x.to_string(),
+                body: expr_at(e, &rpath.clause_body(), d + 1)?,
+            });
+            continue;
+        }
+        let cpath = path.clause(i);
+        let bad = || bad_form("handle", CLAUSE_SHAPE, &cpath);
+        let Some((op, names, e)) = parts else {
+            return Err(bad());
+        };
+        if !is_var_name(op) || names.is_empty() {
+            return Err(bad());
+        }
+        let mut binders: Vec<String> = Vec::with_capacity(names.len());
+        for (j, n) in names.iter().enumerate() {
+            let Some(n) = binder_name(n) else {
+                return Err(bad());
+            };
+            if n != "_" && binders.iter().any(|b| b == n) {
+                return Err(Diagnostic::new(
+                    "resolve.duplicate_binding",
+                    format!("`{n}` is bound twice"),
+                )
+                .at_path(&cpath.param(j)));
+            }
+            binders.push(n.to_string());
+        }
+        let resume = binders.pop().expect("a clause has its resumption");
+        let body = expr_at(e, &cpath.clause_body(), d + 1 + names.len())?;
+        clauses.push(Clause {
+            op: op.to_string(),
+            params: binders,
+            resume,
+            body,
+        });
+    }
+    Ok(Expr::Handle(Box::new(Handle { body, clauses, ret })))
 }
 
 fn ctor_from(name: &str, args: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
@@ -797,7 +918,7 @@ pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
     let bad_top = || {
         Diagnostic::new("parse.bad_toplevel", "expected a top-level form")
             .at_path(&form_path)
-            .expected("(def NAME [: TYPE] EXPR) or (data HEAD CTOR ...)")
+            .expected("(def NAME [: TYPE] EXPR), (data HEAD CTOR ...) or (effect HEAD OP ...)")
             .actual(s.to_string())
     };
     let Sexpr::List(items) = s else {
@@ -805,6 +926,9 @@ pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
     };
     match items.as_slice() {
         [Sexpr::Symbol(k), Sexpr::Symbol(name), rest @ ..] if k == "def" => {
+            if KEYWORDS.contains(&name.as_str()) {
+                return Err(reserved_name(name, &form_path));
+            }
             if !is_var_name(name) {
                 return Err(Diagnostic::new(
                     "parse.bad_name",
@@ -831,14 +955,30 @@ pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
             }
         }
         [Sexpr::Symbol(k), head, ctors @ ..] if k == "data" => data_from(head, ctors, &form_path),
+        [Sexpr::Symbol(k), head, ops @ ..] if k == "effect" => effect_from(head, ops, &form_path),
         _ => Err(bad_top()),
     }
 }
 
-fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLevel, Diagnostic> {
-    let shape = "(data NAME CTOR ...) or (data (NAME a ...) CTOR ...)";
-    let (name, params) = match head {
-        Sexpr::Symbol(n) if is_ctor_name(n) => (n.clone(), vec![]),
+#[inline(never)]
+fn reserved_name(name: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.reserved_word",
+        format!("`{name}` is a keyword and cannot name a definition"),
+    )
+    .at_path(path)
+    .hint("choose another name")
+}
+
+/// The head of a `data` or `effect` form: `NAME` or `(NAME a ...)`.
+fn decl_head(
+    head: &Sexpr,
+    form: &str,
+    shape: &str,
+    form_path: &AstPath,
+) -> Result<(Name, Vec<Name>), Diagnostic> {
+    match head {
+        Sexpr::Symbol(n) if is_ctor_name(n) => Ok((n.clone(), vec![])),
         Sexpr::List(items) => match items.as_slice() {
             [Sexpr::Symbol(n), ps @ ..] if is_ctor_name(n) && !ps.is_empty() => {
                 let mut params = Vec::new();
@@ -850,12 +990,87 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
                         }
                     }
                 }
-                (n.clone(), params)
+                Ok((n.clone(), params))
             }
-            _ => return Err(bad_form("data", shape, form_path)),
+            _ => Err(bad_form(form, shape, form_path)),
         },
-        _ => return Err(bad_form("data", shape, form_path)),
+        _ => Err(bad_form(form, shape, form_path)),
+    }
+}
+
+/// `(effect NAME OP ...)` or `(effect (NAME p ...) OP ...)`, each `OP` being
+/// `(op : (-> ARG ... RESULT))`.
+fn effect_from(head: &Sexpr, ops: &[Sexpr], form_path: &AstPath) -> Result<TopLevel, Diagnostic> {
+    let shape = "(effect NAME OP ...) or (effect (NAME a ...) OP ...)";
+    let lower = match head {
+        Sexpr::List(items) => items.first(),
+        h => Some(h),
     };
+    if let Some(Sexpr::Symbol(n)) = lower
+        && !is_ctor_name(n)
+    {
+        return Err(bad_name(
+            n,
+            "effect",
+            "effect names start with an uppercase letter, as data type names do",
+            form_path,
+        ));
+    }
+    let (name, params) = decl_head(head, "effect", shape, form_path)?;
+    let path = AstPath::root(name.clone());
+    if ops.len() > MAX_WIDTH {
+        return Err(too_large(
+            format!("`{name}` has {} operations", ops.len()),
+            &path,
+        ));
+    }
+    let op_shape = "(OP : (-> ARG ... RESULT))";
+    let mut out = Vec::new();
+    for (i, o) in ops.iter().enumerate() {
+        let opath = path.op(i);
+        let bad = || {
+            bad_form("effect", op_shape, &opath)
+                .hint("operations are monomorphic beyond the effect's parameters")
+        };
+        let Sexpr::List(parts) = o else {
+            return Err(bad());
+        };
+        let [Sexpr::Symbol(op), Sexpr::Symbol(colon), sig] = parts.as_slice() else {
+            return Err(bad());
+        };
+        if colon != ":" {
+            return Err(bad());
+        }
+        if op == "return" {
+            return Err(bad_name(
+                op,
+                "operation",
+                "`return` names a handler's return clause; choose another name",
+                &opath,
+            ));
+        }
+        if !is_var_name(op) {
+            return Err(bad_name(op, "operation", VAR_HINT, &opath));
+        }
+        let sig = type_from(sig, &opath.sig())?;
+        if !matches!(sig, Type::Fun(..)) {
+            return Err(bad());
+        }
+        out.push(OpDecl {
+            name: op.clone(),
+            sig,
+        });
+    }
+    Ok(TopLevel::Effect(EffectDecl {
+        name,
+        params,
+        ops: out,
+    }))
+}
+
+fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLevel, Diagnostic> {
+    let shape = "(data NAME CTOR ...) or (data (NAME a ...) CTOR ...)";
+    let (name, params) = decl_head(head, "data", shape, form_path)?;
     let path = AstPath::root(name.clone());
     if ctors.len() > MAX_WIDTH {
         return Err(too_large(

@@ -118,6 +118,32 @@ impl AstPath {
     pub fn var(&self, i: usize) -> Self {
         self.indexed("var", i)
     }
+
+    /// The body of a `handle`.
+    pub fn handled(&self) -> Self {
+        self.child("handled")
+    }
+
+    /// Operation clause `i` of a `handle`. Its binders are `clause[i]/param[j]`, with the
+    /// resumption last.
+    pub fn clause(&self, i: usize) -> Self {
+        self.indexed("clause", i)
+    }
+
+    /// The body of a handler clause (an operation clause or the return clause).
+    pub fn clause_body(&self) -> Self {
+        self.child("clause-body")
+    }
+
+    /// The return clause of a `handle`; its binder is `return/param[0]`.
+    pub fn ret(&self) -> Self {
+        self.child("return")
+    }
+
+    /// Operation `i` of an effect declaration; its type is `op[i]/sig`.
+    pub fn op(&self, i: usize) -> Self {
+        self.indexed("op", i)
+    }
 }
 
 impl fmt::Display for AstPath {
@@ -166,11 +192,17 @@ mod tests {
             .ctor(5)
             .sig()
             .result()
-            .var(6);
+            .var(6)
+            .handled()
+            .clause(7)
+            .clause_body()
+            .ret()
+            .op(8);
         assert_eq!(
             p.to_string(),
             "d/body/type/param[0]/fn-body/head/arg[1]/bind[2]/let-body/cond/then/else/scrutinee/\
-             arm[3]/pat/rhs/ann/expr/quoted/spliced/field[4]/ctor[5]/sig/result/var[6]"
+             arm[3]/pat/rhs/ann/expr/quoted/spliced/field[4]/ctor[5]/sig/result/var[6]/handled/\
+             clause[7]/clause-body/return/op[8]"
         );
     }
 

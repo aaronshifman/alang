@@ -1,8 +1,8 @@
 //! Renaming references in stored source, so that re-checks keep resolving after a rename.
 
 use alang_syntax::{
-    Arm, AssumeDecl, CtorDecl, DataDecl, DefDecl, Expr, Form, LawDecl, Pattern, PropDecl,
-    RefinesDecl, SpecDecl, TopLevel, Type,
+    Arm, AssumeDecl, Clause, CtorDecl, DataDecl, DefDecl, EffLabel, EffRow, EffectDecl, Expr, Form,
+    Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl, RetClause, SpecDecl, TopLevel, Type,
 };
 
 use crate::db::Kind;
@@ -11,7 +11,8 @@ use crate::db::Kind;
 /// shadowing), including `form`'s own name. Returns `None` if a local binder would capture `new`.
 pub(crate) fn rename_term(form: &TopLevel, old: &str, new: &str) -> Option<TopLevel> {
     match form {
-        TopLevel::Data(_) => Some(form.clone()),
+        // An effect's operations are named by the effect, not renamed as definitions.
+        TopLevel::Data(_) | TopLevel::Effect(_) => Some(form.clone()),
         TopLevel::Def(d) => {
             let mut captured = false;
             let body = var_expr(&d.body, old, new, &mut Vec::new(), &mut captured);
@@ -89,6 +90,32 @@ fn var_expr(e: &Expr, old: &str, new: &str, bound: &mut Vec<String>, captured: &
         Expr::The(t, x) => Expr::The(t.clone(), Box::new(go(x, bound))),
         Expr::Quote(x) => Expr::Quote(Box::new(go(x, bound))),
         Expr::Splice(x) => Expr::Splice(Box::new(go(x, bound))),
+        Expr::Handle(h) => {
+            let body = go(&h.body, bound);
+            let clauses = h
+                .clauses
+                .iter()
+                .map(|c| {
+                    let mark = bound.len();
+                    bound.extend(c.params.iter().cloned());
+                    bound.push(c.resume.clone());
+                    let body = go(&c.body, bound);
+                    bound.truncate(mark);
+                    Clause { body, ..c.clone() }
+                })
+                .collect();
+            let ret = h.ret.as_ref().map(|r| {
+                let mark = bound.len();
+                bound.push(r.param.clone());
+                let body = go(&r.body, bound);
+                bound.truncate(mark);
+                RetClause {
+                    param: r.param.clone(),
+                    body,
+                }
+            });
+            Expr::Handle(Box::new(Handle { body, clauses, ret }))
+        }
     }
 }
 
@@ -131,6 +158,22 @@ pub(crate) fn rename_type(form: &TopLevel, old: &str, new: &str) -> TopLevel {
             ann: d.ann.as_ref().map(|t| ty(t, old, new)),
             body: type_expr(&d.body, old, new),
         }),
+        TopLevel::Effect(e) => TopLevel::Effect(EffectDecl {
+            name: if e.name == old {
+                new.to_string()
+            } else {
+                e.name.clone()
+            },
+            params: e.params.clone(),
+            ops: e
+                .ops
+                .iter()
+                .map(|o| OpDecl {
+                    name: o.name.clone(),
+                    sig: ty(&o.sig, old, new),
+                })
+                .collect(),
+        }),
     }
 }
 
@@ -146,7 +189,26 @@ fn ty(t: &Type, old: &str, new: &str) -> Type {
             Box::new(ty(r, old, new)),
         ),
         Type::Forall(vs, b) => Type::Forall(vs.clone(), Box::new(ty(b, old, new))),
-        Type::Eff(r, b) => Type::Eff(r.clone(), Box::new(ty(b, old, new))),
+        Type::Eff(r, b) => Type::Eff(row(r, old, new), Box::new(ty(b, old, new))),
+        Type::Row(r) => Type::Row(row(r, old, new)),
+    }
+}
+
+/// A row's user effects are type-level names, renamed like data types.
+fn row(r: &EffRow, old: &str, new: &str) -> EffRow {
+    EffRow {
+        labels: r
+            .labels
+            .iter()
+            .map(|l| match l {
+                EffLabel::Builtin(_) => l.clone(),
+                EffLabel::User(n, args) => EffLabel::User(
+                    if n == old { new.to_string() } else { n.clone() },
+                    args.iter().map(|a| ty(a, old, new)).collect(),
+                ),
+            })
+            .collect(),
+        tail: r.tail.clone(),
     }
 }
 
@@ -174,6 +236,21 @@ fn type_expr(e: &Expr, old: &str, new: &str) -> Expr {
         Expr::The(t, x) => Expr::The(Box::new(ty(t, old, new)), Box::new(go(x))),
         Expr::Quote(x) => Expr::Quote(Box::new(go(x))),
         Expr::Splice(x) => Expr::Splice(Box::new(go(x))),
+        Expr::Handle(h) => Expr::Handle(Box::new(Handle {
+            body: go(&h.body),
+            clauses: h
+                .clauses
+                .iter()
+                .map(|c| Clause {
+                    body: go(&c.body),
+                    ..c.clone()
+                })
+                .collect(),
+            ret: h.ret.as_ref().map(|r| RetClause {
+                param: r.param.clone(),
+                body: go(&r.body),
+            }),
+        })),
     }
 }
 

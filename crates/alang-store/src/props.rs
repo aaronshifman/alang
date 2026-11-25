@@ -154,6 +154,11 @@ fn int_instance(ty: &SType) -> SType {
             },
             Box::new(int_instance(b)),
         ),
+        // V7: a row argument, tested at the empty tail like any row.
+        SType::Row(r) => SType::Row(EffRow {
+            labels: r.labels.clone(),
+            tail: None,
+        }),
     }
 }
 

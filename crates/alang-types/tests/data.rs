@@ -7,7 +7,7 @@ fn decls(src: &str) -> Vec<DataDecl> {
         .into_iter()
         .map(|t| match t {
             TopLevel::Data(d) => d,
-            TopLevel::Def(_) => panic!("only data in these tests"),
+            TopLevel::Def(_) | TopLevel::Effect(_) => panic!("only data in these tests"),
         })
         .collect()
 }

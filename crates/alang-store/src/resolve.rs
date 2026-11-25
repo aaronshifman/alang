@@ -307,8 +307,9 @@ fn ctor_name(c: &CtorDecl) -> &str {
 
 /// A constructor binder `n` in the data type `data` (both as written in a batch in namespace
 /// `ns`): a plain name goes into the type's namespace; a namespaced one is relative to `ns`, like
-/// any binder, and must land in the type's namespace.
-fn ctor_binder(ns: &str, data: &str, n: &str) -> Result<String, Diagnostic> {
+/// any binder, and must land in the type's namespace. An effect's operations follow the same
+/// rule (`what` names the binder in the message).
+fn ctor_binder(ns: &str, data: &str, n: &str, what: &str) -> Result<String, Diagnostic> {
     let data = qualify(ns, data);
     let data_ns = namespace_of(&data);
     if segments(n).len() == 1 {
@@ -320,7 +321,7 @@ fn ctor_binder(ns: &str, data: &str, n: &str) -> Result<String, Diagnostic> {
     }
     Err(Diagnostic::new(
         "resolve.ctor_namespace",
-        format!("the constructor `{full}` must be in the namespace of its type `{data}`"),
+        format!("the {what} `{full}` must be in the namespace of its type `{data}`"),
     )
     .hint(format!("write it as `{}`", last_segment(n))))
 }
@@ -376,7 +377,8 @@ pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, V
                     checked(n, "type name")?;
                     (in_namespace(ns, n, qualify(ns, n))?, "type")
                 }
-                Site::CtorBinder(data) => (ctor_binder(ns, data, n)?, "constructor"),
+                Site::CtorBinder(data) => (ctor_binder(ns, data, n, "constructor")?, "constructor"),
+                Site::OpBinder(eff) => (ctor_binder(ns, eff, n, "operation")?, "operation"),
                 _ => return Ok(n.to_string()),
             };
             if new_name {
@@ -409,6 +411,13 @@ fn form_binders(f: &Form, out: &mut Vec<(NameKind, String)>) {
             out.push((NameKind::Type, d.name.clone()));
             for c in &d.ctors {
                 out.push((NameKind::Ctor, ctor_name(c).to_string()));
+            }
+        }
+        // An effect is a type-level name; its operations are terms (H4).
+        Form::Top(TopLevel::Effect(e)) => {
+            out.push((NameKind::Type, e.name.clone()));
+            for o in &e.ops {
+                out.push((NameKind::Term, o.name.clone()));
             }
         }
         Form::Spec(_) | Form::Law(_) | Form::Refines(_) | Form::AssumeTotal(_) => {}
@@ -613,10 +622,12 @@ impl<'a> Resolver<'a> {
                 Site::Type => short(NameKind::Type, n, locals),
                 Site::Ctor => short(NameKind::Ctor, n, locals),
                 Site::DefBinder | Site::DataBinder => relative(n),
-                Site::CtorBinder(data) if namespace_of(n) == namespace_of(data) => {
+                Site::CtorBinder(data) | Site::OpBinder(data)
+                    if namespace_of(n) == namespace_of(data) =>
+                {
                     last_segment(n).to_string()
                 }
-                Site::CtorBinder(_) | Site::Local => n.to_string(),
+                Site::CtorBinder(_) | Site::OpBinder(_) | Site::Local => n.to_string(),
             })
         })
         .expect("shortening never fails");
@@ -635,7 +646,7 @@ pub(crate) fn relativize(scope: &Scope, ns: &str, form: &Form) -> Result<Form, V
             Site::Term => Some(NameKind::Term),
             Site::Type => Some(NameKind::Type),
             Site::Ctor => Some(NameKind::Ctor),
-            Site::DefBinder | Site::DataBinder | Site::CtorBinder(_) => None,
+            Site::DefBinder | Site::DataBinder | Site::CtorBinder(_) | Site::OpBinder(_) => None,
         };
         if let Some(r) = crate::libs::relative(ns, n) {
             return Ok(r.to_string());

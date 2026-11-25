@@ -124,6 +124,29 @@ fn children<'a>(
             out
         }
         Expr::The(_, x) => vec![(&**x, path.expr(), same())],
+        // The handled body, then each clause body (its binders in scope), then the return body.
+        Expr::Handle(h) => {
+            let mut out = vec![(&h.body, path.handled(), same())];
+            for (i, c) in h.clauses.iter().enumerate() {
+                let mut sc = same();
+                sc.extend(
+                    c.params
+                        .iter()
+                        .chain(std::iter::once(&c.resume))
+                        .filter(|p| p.as_str() != "_")
+                        .cloned(),
+                );
+                out.push((&c.body, path.clause(i).clause_body(), sc));
+            }
+            if let Some(r) = &h.ret {
+                let mut sc = same();
+                if r.param != "_" {
+                    sc.push(r.param.clone());
+                }
+                out.push((&r.body, path.ret().clause_body(), sc));
+            }
+            out
+        }
     }
 }
 
@@ -159,6 +182,19 @@ fn child_mut(e: &mut Expr, i: usize) -> &mut Expr {
             }
         }
         Expr::The(_, x) => x,
+        Expr::Handle(h) => {
+            if i == 0 {
+                &mut h.body
+            } else if i <= h.clauses.len() {
+                &mut h.clauses[i - 1].body
+            } else {
+                &mut h
+                    .ret
+                    .as_mut()
+                    .expect("`children` gives a return body last")
+                    .body
+            }
+        }
         Expr::Lit(_) | Expr::Var(_) | Expr::Quote(_) | Expr::Splice(_) => {
             unreachable!("`children` gives these no children")
         }

@@ -161,6 +161,32 @@ impl Walk<'_> {
                 self.expr(inner, &path.spliced());
                 self.nested -= 1;
             }
+            // The handled body runs where the `handle` is; clause bodies and the return clause
+            // are lambda bodies (H6, H17).
+            Expr::Handle(h) => {
+                self.expr(&h.body, &path.handled());
+                for (i, c) in h.clauses.iter().enumerate() {
+                    let mark = self.scope.len();
+                    self.scope.extend(
+                        c.params
+                            .iter()
+                            .chain(std::iter::once(&c.resume))
+                            .map(|p| (p.clone(), Local::Other)),
+                    );
+                    self.nested += 1;
+                    self.expr(&c.body, &path.clause(i).clause_body());
+                    self.nested -= 1;
+                    self.scope.truncate(mark);
+                }
+                if let Some(r) = &h.ret {
+                    let mark = self.scope.len();
+                    self.scope.push((r.param.clone(), Local::Other));
+                    self.nested += 1;
+                    self.expr(&r.body, &path.ret().clause_body());
+                    self.nested -= 1;
+                    self.scope.truncate(mark);
+                }
+            }
         }
     }
 

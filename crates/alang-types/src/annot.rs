@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use alang_syntax::{AstPath, Diagnostic, EffRow, Type as SType};
+use alang_syntax::{AstPath, Diagnostic, EffLabel, EffRow, Type as SType};
 
 use crate::effects::Labels;
 use crate::env::{Env, TypeInfo};
@@ -53,11 +53,22 @@ pub fn var_kinds(t: &SType) -> Vec<(String, VarKind)> {
             }
             SType::Forall(_, b) => go(b, out),
             SType::Eff(r, b) => {
-                if let Some(v) = &r.tail {
-                    push(v, VarKind::Row, out);
-                }
+                row(r, out);
                 go(b, out);
             }
+            SType::Row(r) => row(r, out),
+        }
+    }
+    fn row(r: &EffRow, out: &mut Vec<(String, VarKind)>) {
+        for l in &r.labels {
+            if let EffLabel::User(_, args) = l {
+                args.iter().for_each(|a| go(a, out));
+            }
+        }
+        if let Some(v) = &r.tail
+            && !out.iter().any(|(m, j)| m == v && *j == VarKind::Row)
+        {
+            out.push((v.clone(), VarKind::Row));
         }
     }
     let mut out = Vec::new();
@@ -163,7 +174,18 @@ pub fn convert_type(
         )
         .at_path(path)
         .hint("write it as (-> A (! [io] B))")),
+        // V7: replaced in Task 5
+        SType::Row(_) => Err(not_yet(5, path)),
     }
+}
+
+/// The checker's answer to effects and handlers until the V7 task that implements them.
+pub(crate) fn not_yet(task: u32, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "internal",
+        format!("effects and handlers are not supported yet (V7 Task {task})"),
+    )
+    .at_path(path)
 }
 
 fn convert_row(
@@ -173,6 +195,10 @@ fn convert_row(
 ) -> Result<Ty, Diagnostic> {
     let mut labels = Labels::EMPTY;
     for l in &r.labels {
+        // V7: replaced in Task 3
+        let EffLabel::Builtin(l) = l else {
+            return Err(not_yet(3, path));
+        };
         let Some(one) = Labels::from_name(l) else {
             return Err(
                 Diagnostic::new("type.unknown_effect", format!("unknown effect `{l}`"))

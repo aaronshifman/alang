@@ -222,7 +222,8 @@ fn every_builtin_has_an_explicit_row() {
         let SType::Eff(row, _) = *res else {
             panic!("`{name}` has no explicit row")
         };
-        assert_eq!(row.labels, *want, "{name}");
+        let names: Vec<&str> = row.labels.iter().map(|l| l.name()).collect();
+        assert_eq!(names, *want, "{name}");
     }
 }
 

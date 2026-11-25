@@ -1,0 +1,106 @@
+use alang_syntax::*;
+
+fn round_trip(src: &str) {
+    let forms = parse_forms(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    let printed: Vec<String> = forms.iter().map(|f| f.to_sexpr().to_string()).collect();
+    assert_eq!(printed.join("\n"), src);
+}
+
+#[test]
+fn effect_declarations_parse_and_print() {
+    round_trip("(effect Ask (ask : (-> Int)))");
+    round_trip("(effect (State s) (get : (-> s)) (put : (-> s Unit)))");
+    let forms = parse_forms("(effect (State s) (get : (-> s)) (put : (-> s Unit)))").unwrap();
+    let Form::Top(TopLevel::Effect(e)) = &forms[0] else {
+        panic!("{forms:?}")
+    };
+    assert_eq!(e.name, "State");
+    assert_eq!(e.params, vec!["s".to_string()]);
+    assert_eq!(
+        e.ops.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+        ["get", "put"]
+    );
+}
+
+#[test]
+fn handle_parses_and_prints() {
+    round_trip("(def run (fn (n) (handle (twice) (ask (k) (k n)))))");
+    round_trip(
+        "(def run (fn (s) (handle (go) (get (k) (k s)) (put (v k) (k unit)) (return (x) (Pair x s)))))",
+    );
+    let e = parse_expr("(handle (go) (put (v k) (k unit)) (return (x) x))").unwrap();
+    let Expr::Handle(h) = e else { panic!() };
+    assert_eq!(h.clauses[0].op, "put");
+    assert_eq!(h.clauses[0].params, vec!["v".to_string()]);
+    assert_eq!(h.clauses[0].resume, "k");
+    assert_eq!(h.ret.as_ref().unwrap().param, "x");
+}
+
+#[test]
+fn rows_take_user_labels_and_types_take_row_arguments() {
+    round_trip("(def f : (-> Int (! [io (State Int) Log | e] Int)) (fn (x) x))");
+    round_trip("(data (Handler e) (H (-> Int (! e Int))))");
+    round_trip("(def h : (Handler [(State Int)]) (H (fn (x) x)))");
+    let t = parse_type("(-> Int (! [io (State Int) | e] Int))").unwrap();
+    let Type::Fun(_, r) = t else { panic!() };
+    let Type::Eff(row, _) = *r else { panic!() };
+    assert_eq!(
+        row.labels,
+        vec![
+            EffLabel::Builtin("io".into()),
+            EffLabel::User("State".into(), vec![Type::Con("Int".into(), vec![])]),
+        ]
+    );
+    assert_eq!(row.tail.as_deref(), Some("e"));
+}
+
+#[test]
+fn malformed_handlers_are_reported_where_they_are_written() {
+    let code = |src: &str| parse_forms(src).unwrap_err()[0].code.clone();
+    assert_eq!(code("(effect (State s) (get (-> s)))"), "parse.bad_form");
+    assert_eq!(
+        code("(effect State (get : (forall (a) (-> a))))"),
+        "parse.bad_form"
+    );
+    assert_eq!(code("(effect State (return : (-> Int)))"), "parse.bad_name");
+    assert_eq!(code("(effect state (get : (-> Int)))"), "parse.bad_name");
+    assert_eq!(code("(def f (handle 1 (ask () 1)))"), "parse.bad_form"); // a clause needs its resumption
+    assert_eq!(
+        code("(def f (handle 1 (return (x) x) (ask (k) 1)))"),
+        "parse.bad_form"
+    ); // return goes last
+    assert_eq!(
+        code("(def f (handle 1 (return (x y) x)))"),
+        "parse.bad_form"
+    );
+    assert_eq!(code("(def handle 1)"), "parse.reserved_word");
+    let d = &parse_forms("(def f (handle 1 (ask () 1)))").unwrap_err()[0];
+    assert_eq!(d.path.as_deref(), Some("f/body/clause[0]"));
+}
+
+#[test]
+fn clause_binders_are_distinct_and_paths_name_them() {
+    let d = &parse_forms("(def f (handle 1 (put (v v k) k)))").unwrap_err()[0];
+    assert_eq!(d.code, "resolve.duplicate_binding");
+    assert_eq!(d.path.as_deref(), Some("f/body/clause[0]/param[1]"));
+    // `_` may repeat, as in `fn`.
+    parse_forms("(def f (handle 1 (put (_ _ k) k)))").unwrap();
+    let d = &parse_forms("(def f (handle 1 (return (x) x) (return (y) y)))").unwrap_err()[0];
+    assert_eq!(d.path.as_deref(), Some("f/body/return"));
+    let d = &parse_forms("(effect (State s) (get : (-> s)) (put : Int))").unwrap_err()[0];
+    assert_eq!(d.code, "parse.bad_form");
+    assert_eq!(d.path.as_deref(), Some("State/op[1]"));
+}
+
+#[test]
+fn a_row_argument_is_a_row_type() {
+    let t = parse_type("(Handler [io | e])").unwrap();
+    let Type::Con(_, args) = t else { panic!() };
+    assert_eq!(
+        args,
+        vec![Type::Row(EffRow {
+            labels: vec![EffLabel::Builtin("io".into())],
+            tail: Some("e".into()),
+        })]
+    );
+}

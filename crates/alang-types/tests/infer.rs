@@ -11,7 +11,7 @@ fn env() -> Env {
         .into_iter()
         .map(|t| match t {
             TopLevel::Data(d) => d,
-            TopLevel::Def(_) => unreachable!(),
+            TopLevel::Def(_) | TopLevel::Effect(_) => unreachable!(),
         })
         .collect();
     let mut env = Env::new();

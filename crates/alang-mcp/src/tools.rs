@@ -21,10 +21,11 @@ use crate::worker::{Reply, State};
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct DefineParams {
-    /// One or more top-level forms (`(data …)`, `(def …)`, `(spec …)`, `(law …)`), all new
-    /// names. They may refer to each other and to anything already defined. Optional leading
-    /// `(namespace NS)` and `(use NS)` directives put the new names in `NS` and say where to
-    /// look up names. Use `update` to change an existing name.
+    /// One or more top-level forms (`(data …)`, `(def …)`, `(spec …)`, `(law …)`,
+    /// `(refines …)`, `(assume-total NAME)`), all new names (an assumption may be defined again
+    /// to re-affirm it). They may refer to each other and to anything already defined.
+    /// Optional leading `(namespace NS)` and `(use NS)` directives put the new names in `NS`
+    /// and say where to look up names. Use `update` to change an existing name.
     pub source: String,
 }
 
@@ -34,11 +35,11 @@ pub struct UpdateParams {
     /// The full current name of the data type, definition or law to replace, e.g. `geo.area`;
     /// for a spec, the name of its target.
     pub name: String,
-    /// Exactly one form, `(data …)`, `(def …)`, `(spec …)` or `(law …)`, that defines `name`
-    /// (a spec names its target). An optional leading `(namespace NS)` must be `name`'s
-    /// namespace, and `(use NS)` directives say where else to look up names. Dependents are
-    /// re-checked against it; those that no longer check, or whose type changes, go to the todo
-    /// list.
+    /// Exactly one form, `(data …)`, `(def …)`, `(spec …)`, `(law …)` or `(assume-total NAME)`
+    /// (re-affirms NAME's assumption), that defines `name` (a spec names its target). An
+    /// optional leading `(namespace NS)` must be `name`'s namespace, and `(use NS)` directives
+    /// say where else to look up names. Dependents are re-checked against it; those that no
+    /// longer check, or whose type changes, go to the todo list.
     pub source: String,
 }
 
@@ -146,6 +147,13 @@ pub struct RenameNamespaceParams {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct TodoParams {}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct UnassumeParams {
+    /// The definition whose `(assume-total NAME)` claim to remove, e.g. `geo.down`.
+    pub name: String,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -623,7 +631,7 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
         let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
         out["checks"] = checks_json(&checks);
     }
-    if v.item.kind.is_prop()
+    if v.item.kind.is_lockable()
         && let Some(l) = st.cb.lock_view(v.item.kind, &v.item.name).map_err(one)?
     {
         out["lock"] = lock_json(&l);
@@ -724,6 +732,29 @@ pub fn rename_namespace(st: &mut State, p: RenameNamespaceParams) -> Reply {
 pub fn todo(st: &mut State, _p: TodoParams) -> Reply {
     let items = st.cb.todo().map_err(one)?;
     Ok(json!({ "items": items.iter().map(todo_json).collect::<Vec<_>>() }))
+}
+
+pub fn assumptions(st: &mut State, _p: TodoParams) -> Reply {
+    let rows = st.cb.assumptions().map_err(one)?;
+    Ok(json!({
+        "assumptions": rows
+            .iter()
+            .map(|a| json!({
+                "name": a.name,
+                "stale": a.stale,
+                "lock": a.lock.map(|l| l.as_str()),
+            }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+pub fn unassume(st: &mut State, p: UnassumeParams) -> Reply {
+    let u = st.cb.unassume(&p.name)?;
+    st.cache.clear();
+    Ok(json!({
+        "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
+        "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
+    }))
 }
 
 pub fn notes(st: &mut State, p: NotesParams) -> Reply {
@@ -874,6 +905,8 @@ pub const TOOLS: &[&str] = &[
     "rename_namespace",
     "todo",
     "check",
+    "assumptions",
+    "unassume",
     "notes",
     "note_add",
     "note_edit",
@@ -946,6 +979,8 @@ fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
         "rename_namespace" => run(st, tool, &input, rename_namespace),
         "todo" => run(st, tool, &input, todo),
         "check" => run(st, tool, &input, check),
+        "assumptions" => run(st, tool, &input, assumptions),
+        "unassume" => run(st, tool, &input, unassume),
 
         "notes" => run(st, tool, &input, notes),
         "note_add" => run(st, tool, &input, note_add),

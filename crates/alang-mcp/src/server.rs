@@ -42,28 +42,29 @@ Expressions:
   Zero-argument forms mean a Unit argument: (fn () e) takes unit, (f) is (f unit), (-> R) is (-> Unit R).
 Types: Int (63-bit) Float Bool Char String Unit (Array a) (Ref a) (Code a), your data types like (List a),
   functions (-> A B R), and prenex (forall (a b) T). There are no type classes.
+Effects: a function type ends in a row of what calling it may do: println : (-> String (! [io exn] Unit)). Rows are inferred; [] means pure, and a pure arrow shows no `!`: inc above is (-> Int Int).
+  A row variable that occurs once in a type is not shown; a shared one passes effects through: (fn (f x) (f x)) : (forall (a b e) (-> (-> a (! e b)) a (! e b))). Labels: io (console, files, env, exit, wall-ms),
+  st (ref, array-*), exn (panic, / %, bad indices), div (may not terminate), async (scope, tasks, chans, mutex, sleep, now-ms). In annotations an arrow without ! constrains nothing (in a data field: every effect); (! [] B) is pure, (! [io] B) exactly io, (! [io | e] B) io plus the row e (declared in the forall).
+  div: a recursive call is total only on a strict subterm of a parameter, bound by a match on it (length is total). Other recursion (partial, passed as a value, inside a nested fn), reading a value that may hold a function from a Ref/Array/Chan/Task/Mutex, and matching a data type with itself in a field's function argument add div: (def down (fn (n) (if (<= n 0) 0 (down (- n 1))))) : (-> Int (! [div] Int)). If down does terminate, (assume-total down) removes its div: a stored `assumption` item, re-affirmed by define/update, lockable by a human like a property, stale once down changes; `assumptions` lists them, `unassume` removes one.
 Prelude data types (always defined; their names can't be reused in any namespace):
   (Option a): (None) (Some a)     (Either a b): (Left a) (Right b)     (Pair a b): (Pair a b)
-  (Result a b): (Ok a) (Err b)    FileInfo: (FileInfo size is-dir mtime-ms)
-  IoError: (NotFound) (PermissionDenied) (AlreadyExists) (IsDirectory) (Other String)
+  (Result a b): (Ok a) (Err b)    FileInfo: (FileInfo size is-dir mtime-ms)    IoError: (NotFound) (PermissionDenied) (AlreadyExists) (IsDirectory) (Other String)
 Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c inside a quote; a def whose
   whole body is (splice e) is expanded before it runs, at eval time and at build time:
-  (def two (quote 2))
-  (def four (splice (quote (+ (splice two) (splice two)))))      ; four evaluates to 4
+  (def two (quote 2))   (def four (splice (quote (+ (splice two) (splice two)))))   ; four evaluates to 4
 Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->float float->int not;
   eq compare hash show (any type without functions in it); string-append string-length string-char-at
   substring char->int int->char char->string; array-new array-length array-get array-set! array-push!;
   ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
-  read-line : (-> Unit (Option String)); read-file : (-> String (Result String IoError));
-  write-file append-file : (-> String String (Result Unit IoError)); list-dir : (-> String (Result (Array String) IoError));
-  file-info : (-> String (Result FileInfo IoError)); sleep : (-> Int Unit) (ms); now-ms wall-ms : (-> Unit Int);
-  args : (-> Unit (Array String)); env-var : (-> String (Option String)); cwd : (-> Unit String). In eval, read-line returns (None), and eprint output comes back as `stderr`.
+  read-line : (-> Unit (! [io exn] (Option String))); read-file : (-> String (! [io exn] (Result String IoError)));
+  write-file append-file : (-> String String (! [io exn] (Result Unit IoError))); list-dir : (-> String (! [io exn] (Result (Array String) IoError)));
+  file-info : (-> String (! [io exn] (Result FileInfo IoError))); sleep : (-> Int (! [exn async] Unit)) (ms); now-ms : (-> Unit (! [async] Int)); wall-ms : (-> Unit (! [io] Int));
+  args : (-> Unit (! [io] (Array String))); env-var : (-> String (! [io exn] (Option String))); cwd : (-> Unit (! [io exn] String)). In eval, read-line returns (None), and eprint output comes back as `stderr`.
 Concurrency (native builds run it on all cores): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
-  task spawned into s has ended; spawn : (-> Scope (-> Unit a) (Task a)); await; cancel; yield; timeout : (-> Int (-> Unit a) (Option a));
-  race : (-> (-> Unit a) (-> Unit b) (Either a b)); chan n, send, recv ((None) once closed and empty), close; mutex v and
+  task spawned into s has ended; spawn : (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))); await; cancel; yield; timeout : (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a)));
+  race : (-> (-> Unit (! e a)) (-> Unit (! e b)) (! [exn async | e] (Either a b))); chan n, send, recv ((None) once closed and empty), close; mutex v and
   (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual: sleep doesn't wait, and time only passes when every task waits.
-A program's entry point has type (-> Unit Unit):
-  (def main (fn () (println "hello")))
+A program's entry point has type (-> Unit Unit), e.g. (def main (fn () (println "hello"))).
 Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define, eval or typeof source with (namespace geo)
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
@@ -75,19 +76,18 @@ Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
      Specs first: (spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) (sorted? (sort xs)))))
      states sort's type and properties before sort exists; (law name (fn (x ...) BOOL)) relates several defs; (refines name F M [via ABS] [when INV]) states that F agrees with the model M (via maps F's representation where types differ, when filters inputs; define/update report `refines`, the mapped positions).
-     Properties run on generated inputs (type variables at Int) and may not do IO or share a top-level Ref (spec.effectful_property: test the pure core, build state inside); define/update report `checks`, failures shrink to a counterexample and go to `todo`. Each result has its `evidence`, weakest first: example (no inputs; one run), sampled (random trials), exhaustive (every input up to size `bound`; `complete`: every input there is).
+     Properties run on generated inputs (type variables at Int) and may not do io, use st where a generated input can hold a Ref/Array, or share a top-level Ref (spec.effectful_property: test the pure core, build state inside); define/update report `checks`, failures shrink to a counterexample and go to `todo`. Each result has its `evidence`, weakest first: example (no inputs; one run), sampled (random trials), exhaustive (every input up to size `bound`; `complete`: every input there is).
      Locked properties (view shows lock) state a human's intent: you cannot change or remove them, only add new ones; a helper change marks them drifted for the human.
   2. `eval` expressions against them, e.g. (length (Cons 1 (Nil))) or (ev (IsZero (Lit 0))); `typeof` checks without running.
      eval's limits: 10000000 steps and 5 s by default (`max_steps`, `timeout_ms`), a heap of about 50000000 words, and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
   3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; the ones that break go to `todo`.
   4. `build` a definition of type (-> Unit Unit) into a native executable.
   Explore with `ls`, `view`, `find` (by type, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (pass `seed` to re-run; `exhaustive: true` re-checks passes on every input by size until time runs out: use it on properties you rely on; `unchecked` = out of time or blocked by `todo`).
-Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view`
-  and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
+Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
-  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, eval.*, build.*, mcp.*, internal).
-  Paths locate the error in the definition's syntax tree. A failed call changes nothing.
+  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing.
+  An image made before effect rows is refused with store.needs_migration: `alang migrate OLD NEW` (CLI) copies it into a new file to use instead.
 Calls are processed one at a time; pipelined requests may run in any order, so wait for each reply before the next."#;
 
 /// The note on ordering that ends every tool's description.
@@ -146,7 +146,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(def …)`, `(spec …)`, `(law …)` or `(refines …)`, all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"term\"|\"spec\"|\"law\", \"name\", \"hash\", \"index\", \"type\"}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\": [\"argument N\"|\"result\"]}]}.", one_at_a_time!()),
+        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(def …)`, `(spec …)`, `(law …)`, `(refines …)` or `(assume-total NAME)` (a claim that the existing definition NAME terminates: it removes `div` from NAME's row; defining it again re-affirms it), all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"term\"|\"spec\"|\"law\"|\"assumption\", \"name\", \"hash\", \"index\", \"type\"}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\": [\"argument N\"|\"result\"]}]}.", one_at_a_time!()),
         input_schema = schema::<tools::DefineParams>()
     )]
     async fn define(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -154,7 +154,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Replace an existing data type, definition, spec or law (including a `(refines …)`) by name with one new form. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes, go on the todo list. Locked spec properties and laws are refused with `spec.locked`. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\"}]}.", one_at_a_time!()),
+        description = concat!("Replace an existing data type, definition, spec or law (including a `(refines …)`) by name with one new form; `(assume-total NAME)` re-affirms NAME's existing assumption for its current version. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes, go on the todo list. Locked spec properties and laws are refused with `spec.locked`; an assumption about a changed definition goes to todo (`effect.assumption_stale`) and no longer applies. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::UpdateParams>()
     )]
     async fn update(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -251,11 +251,27 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. It also lists `spec.unimplemented`, `spec.type_mismatch`, `spec.effectful_property` and `spec.failed` entries (a spec without an implementation, a definition that does not fit its spec, a property that would do IO, itself or through the definition it specifies, a failing property), which a `define` can create too. Fix `spec.unimplemented` with `define`, and the rest with `update`. `spec.locked_drift`: a locked property's helper moved; revert the helper, or leave it for a human to re-approve (`alang lock`). `update` can't fix it. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type), with the reason. It also lists `spec.unimplemented`, `spec.type_mismatch`, `spec.effectful_property` and `spec.failed` entries (a spec without an implementation, a definition that does not fit its spec, a property that would do IO, itself or through the definition it specifies, a failing property), which a `define` can create too. Fix `spec.unimplemented` with `define`, and the rest with `update`. `effect.assumption_stale`: an (assume-total NAME) claim was made for an older NAME; re-affirm it with define (or update) once you have checked that NAME still terminates, or remove it with `unassume`. `spec.locked_drift`: a locked property's helper moved; revert the helper, or leave it for a human to re-approve (`alang lock`). `update` can't fix it. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::TodoParams>()
     )]
     async fn todo(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         self.run("todo", args).await
+    }
+
+    #[tool(
+        description = concat!("List every (assume-total NAME) claim: a human-auditable statement that NAME terminates, which removes `div` from its row (and so from its callers'). `stale`: NAME changed since, so the claim no longer applies (re-affirm with define or update). `lock`: a human approved it (locked), and it has since been re-affirmed (drifted); a locked claim can't be removed. Result: {\"assumptions\": [{\"name\", \"stale\", \"lock\": \"locked\"|\"drifted\"|null}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::TodoParams>()
+    )]
+    async fn assumptions(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("assumptions", args).await
+    }
+
+    #[tool(
+        description = concat!("Remove NAME's (assume-total NAME) claim, so any `div` it removed comes back, and re-check NAME's dependents: those that still check move, the rest go to todo. Refused with `spec.locked` when a human locked the claim, with `lib.read_only` under a library mount, and with `store.not_found` when there is none. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::UnassumeParams>()
+    )]
+    async fn unassume(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("unassume", args).await
     }
 
     #[tool(

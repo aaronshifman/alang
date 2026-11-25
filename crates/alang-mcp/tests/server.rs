@@ -194,10 +194,35 @@ async fn the_instructions_examples_work() {
         ("(Nil)", "(forall (a) (List a))"),
         ("(Cons 1 (Nil))", "(List Int)"),
         ("(quote 2)", "(Code Int)"),
+        (
+            "(fn (f x) (f x))",
+            "(forall (a b e) (-> (-> a (! e b)) a (! e b)))",
+        ),
     ] {
         let r = f.ok("typeof", json!({ "expr": shown(expr) })).await;
         assert_eq!(r["type"], ty, "{expr}");
     }
+    for (expr, ty) in [
+        ("inc", "(-> Int Int)"),
+        ("length", "(forall (a) (-> (List a) Int))"),
+    ] {
+        let r = f.ok("typeof", json!({ "expr": expr })).await;
+        assert_eq!(r["type"], ty, "{expr}");
+    }
+    shown("inc above is (-> Int Int)");
+    shown("(length is total)");
+    // The effects example: div, then the claim that removes it.
+    let down = "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))";
+    f.ok("define", json!({ "source": shown(down) })).await;
+    let ty = f.ok("typeof", json!({ "expr": "down" })).await;
+    assert_eq!(ty["type"], *shown("(-> Int (! [div] Int))"));
+    f.ok("define", json!({ "source": shown("(assume-total down)") }))
+        .await;
+    let ty = f.ok("typeof", json!({ "expr": "down" })).await;
+    assert_eq!(ty["type"], "(-> Int Int)");
+    let a = f.ok("assumptions", json!({})).await;
+    assert_eq!(a["assumptions"][0]["name"], "down", "{a}");
+    f.ok("unassume", json!({ "name": "down" })).await;
     let r = f.eval("(main)").await;
     assert_eq!(r["stdout"], "hello\n");
     assert_eq!(r["type"], "Unit");
@@ -317,6 +342,104 @@ fn the_instructions_explain_the_evidence_levels() {
         "`exhaustive: true`",
         "`bound`",
         "`complete`",
+    ] {
+        assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+}
+
+/// The type after its prenex `forall`, as the instructions show builtin types.
+fn without_forall(ty: &str) -> &str {
+    let Some(rest) = ty.strip_prefix("(forall (") else {
+        return ty;
+    };
+    let close = rest.find(')').unwrap();
+    rest[close + 1..].trim_start().strip_suffix(')').unwrap()
+}
+
+/// The balanced S-expression at the start of `s`.
+fn balanced(s: &str) -> &str {
+    let mut depth = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &s[..=i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced: {s}")
+}
+
+/// Every `NAME ... : TYPE` the instructions show for a builtin is its real type, rows included.
+#[test]
+fn builtin_types_shown_are_their_real_types() {
+    let builtin = |t: &str| alang_types::BUILTINS.iter().any(|(n, _)| *n == t);
+    let mut shown_types = Vec::new();
+    for (at, _) in INSTRUCTIONS.match_indices(" : (") {
+        let ty = balanced(&INSTRUCTIONS[at + 3..]);
+        for name in INSTRUCTIONS[..at]
+            .split_whitespace()
+            .rev()
+            .take_while(|t| builtin(t))
+        {
+            shown_types.push((name, ty));
+        }
+    }
+    let names: Vec<&str> = shown_types.iter().map(|(n, _)| *n).collect();
+    for n in [
+        "println",
+        "read-line",
+        "write-file",
+        "append-file",
+        "sleep",
+        "now-ms",
+        "wall-ms",
+        "spawn",
+        "timeout",
+        "race",
+    ] {
+        assert!(names.contains(&n), "{n} not shown with a type: {names:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("alang-mcp-builtin-types-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = Worker::open(dir.join("code.db")).unwrap();
+    for (name, ty) in shown_types {
+        let name_s = name.to_string();
+        let r = w
+            .call_blocking(move |st| tools::dispatch(st, "typeof", json!({ "expr": name_s })))
+            .unwrap();
+        let real = r["type"].as_str().unwrap();
+        assert_eq!(
+            without_forall(real),
+            ty,
+            "{name}: the instructions show {ty}, but it is {real}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_instructions_explain_effects_and_migration() {
+    for s in [
+        "(! [io exn]",
+        "[] means pure",
+        "occurs once",
+        "(! [] B)",
+        "(! [io | e] B)",
+        "div",
+        "assume-total",
+        "`assumptions`",
+        "`unassume`",
+        "lockable",
+        "spec.effectful_property",
+        "effect.*",
+        "store.needs_migration",
+        "alang migrate",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }

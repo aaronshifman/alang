@@ -171,6 +171,7 @@ fn an_agent_session_over_stdio() {
     let mut tools = names(&list["tools"]);
     tools.sort_unstable();
     let mut want = vec![
+        "assumptions",
         "build",
         "check",
         "define",
@@ -192,6 +193,7 @@ fn an_agent_session_over_stdio() {
         "rename_namespace",
         "todo",
         "typeof",
+        "unassume",
         "update",
         "view",
     ];

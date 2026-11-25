@@ -1776,3 +1776,35 @@ fn import_refuses_a_tampered_library_and_leaves_nothing() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn assumptions_lists_each_claim_with_its_state() {
+    let dir = temp_dir("assumptions");
+    let src = dir.join("down.al");
+    std::fs::write(
+        &src,
+        "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assume-total down)\n",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = alang(&["assumptions", "--codebase", db]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "down\tcurrent\n");
+    assert!(alang(&["lock", "--codebase", db, "down"]).status.success());
+    assert_eq!(
+        stdout(&alang(&["assumptions", "--codebase", db])),
+        "down\tcurrent\tlocked\n"
+    );
+    assert_eq!(
+        alang(&["assumptions", "--codebase", db, "extra"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let o = alang(&["assumptions"]);
+    assert_eq!(o.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

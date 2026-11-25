@@ -1221,3 +1221,108 @@ fn library_parameters_are_documented() {
         }
     }
 }
+
+const DOWN: &str = "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))";
+
+#[test]
+fn assumptions_and_unassume_round_trip() {
+    let f = fx();
+    f.ok("define", json!({ "source": DOWN }));
+    let ty = |f: &Fx| f.ok("typeof", json!({ "expr": "down" }))["type"].clone();
+    assert_eq!(ty(&f), json!("(-> Int (! [div] Int))"));
+    let d = f.ok("define", json!({ "source": "(assume-total down)" }));
+    assert_eq!(d["items"][0]["kind"], "assumption", "{d}");
+    assert_eq!(ty(&f), json!("(-> Int Int)"));
+    assert_eq!(
+        f.ok("assumptions", json!({})),
+        json!({"assumptions": [{"name": "down", "stale": false, "lock": null}]})
+    );
+    // `update` re-affirms it.
+    f.ok(
+        "update",
+        json!({ "name": "down", "source": "(assume-total down)" }),
+    );
+    let u = f.ok("unassume", json!({ "name": "down" }));
+    assert_eq!(u, json!({"moved": [], "todo": []}));
+    assert_eq!(ty(&f), json!("(-> Int (! [div] Int))"));
+    assert_eq!(f.ok("assumptions", json!({})), json!({"assumptions": []}));
+    assert_eq!(
+        f.err("unassume", json!({ "name": "down" })),
+        "store.not_found"
+    );
+    assert_eq!(f.err("unassume", json!({})), "mcp.bad_params");
+}
+
+#[test]
+fn a_stale_or_locked_assumption_is_listed_so() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": format!("{DOWN}\n(def use (fn (n) (+ 1 (down n))))") }),
+    );
+    f.ok("define", json!({ "source": "(assume-total down)" }));
+    f.w.call_blocking(|st| {
+        st.cb.lock("down").map_err(|d| vec![d])?;
+        Ok(json!(null))
+    })
+    .unwrap();
+    assert_eq!(
+        f.ok("assumptions", json!({})),
+        json!({"assumptions": [{"name": "down", "stale": false, "lock": "locked"}]})
+    );
+    // The assumption is an item of its own; viewing it shows its lock.
+    let ls = f.ok("ls", json!({}));
+    let item = ls["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "assumption")
+        .unwrap_or_else(|| panic!("{ls}"))
+        .clone();
+    let v = f.ok("view", json!({ "name": item["hash"] }));
+    assert_eq!(v["item"]["kind"], "assumption", "{v}");
+    assert_eq!(v["lock"]["state"], "locked", "{v}");
+    assert_eq!(f.err("unassume", json!({ "name": "down" })), "spec.locked");
+    // A new body makes the claim stale.
+    f.ok(
+        "update",
+        json!({ "name": "down", "source": "(def down (fn (n) (if (<= n 1) 0 (down (- n 1)))))" }),
+    );
+    let a = f.ok("assumptions", json!({}));
+    assert_eq!(a["assumptions"][0]["stale"], true, "{a}");
+}
+
+#[test]
+fn an_io_law_is_refused_and_an_effectful_implementation_reports_effectful() {
+    let f = fx();
+    assert_eq!(
+        f.err(
+            "define",
+            json!({ "source": "(law loud (fn (x) (let ((u (println \"hi\"))) (eq x x))))" })
+        ),
+        "spec.effectful_property"
+    );
+    let r = f.ok(
+        "define",
+        json!({ "source": "(spec f : (-> Int Int) (prop same (fn (x) (eq (f x) (f x)))))\n\
+                           (def f (fn (x) (let ((u (println \"f\"))) x)))" }),
+    );
+    let c = r["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["property"] == "f/same")
+        .unwrap_or_else(|| panic!("{r}"))
+        .clone();
+    assert_eq!(c["status"], "effectful", "{r}");
+    let r = f.ok("check", json!({ "name": "f" }));
+    assert_eq!(r["checks"][0]["status"], "effectful", "{r}");
+    let t = f.ok("todo", json!({}));
+    assert!(
+        t["items"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("spec.effectful_property"),
+        "{t}"
+    );
+}

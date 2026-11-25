@@ -11,6 +11,7 @@
 //! alang lock   --codebase <file> <name>
 //! alang unlock --codebase <file> <name>
 //! alang locks  --codebase <file>
+//! alang assumptions --codebase <file>
 //! alang notes  --codebase <file> <name>
 //! alang note   add  --codebase <file> <name> <text-file|->
 //! alang note   edit --codebase <file> <name> <id> <text-file|->
@@ -58,6 +59,7 @@ const USAGE: &str = "usage:
   alang lock   --codebase <file> <name>
   alang unlock --codebase <file> <name>
   alang locks  --codebase <file>
+  alang assumptions --codebase <file>
   alang notes  --codebase <file> <name>
   alang note   add  --codebase <file> <name> <text-file|->
   alang note   edit --codebase <file> <name> <id> <text-file|->
@@ -85,7 +87,7 @@ come along in `todo`.
 every property passed. `--exhaustive` runs each property on every input up to a size that
 grows until the time (30 s) runs out.
 
-`lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is.
+`lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is. `lock` on a definition also locks its `(assume-total NAME)` claim. `assumptions` lists those claims, one `NAME<TAB>current|stale` line each, with `<TAB>locked` or `<TAB>drifted` when locked.
 
 `export` writes one source file per name under <dir> (for git; a namespaced name under a `(namespace …)` header with short names), and notes as
 Markdown under <dir>/docs, and locks in <dir>/locks.txt; each installed library goes to
@@ -459,6 +461,31 @@ fn locks(codebase: PathBuf) -> Result<ExitCode, ExitCode> {
                     l.state.as_str(),
                     l.locked_at
                 ))
+                .collect::<Vec<_>>()
+        ))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    for line in v.as_array().into_iter().flatten() {
+        println!("{}", line.as_str().unwrap_or_default());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn assumptions(codebase: PathBuf) -> Result<ExitCode, ExitCode> {
+    let w = open_existing(codebase)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let rows = st.cb.assumptions().map_err(|d| vec![d])?;
+        Ok(json!(
+            rows.iter()
+                .map(|a| {
+                    let mut line =
+                        format!("{}\t{}", a.name, if a.stale { "stale" } else { "current" });
+                    if let Some(l) = a.lock {
+                        line.push('\t');
+                        line.push_str(l.as_str());
+                    }
+                    line
+                })
                 .collect::<Vec<_>>()
         ))
     });
@@ -1162,6 +1189,11 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             no_extra(&a, 0)?;
             only_codebase(&a)?;
             locks(codebase)
+        }
+        "assumptions" => {
+            no_extra(&a, 0)?;
+            only_codebase(&a)?;
+            assumptions(codebase)
         }
         "export" => {
             no_extra(&a, 1)?;

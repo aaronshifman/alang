@@ -40,8 +40,9 @@ it later. Claude Code starts it when a session needs it.
 Every tool call is logged as one JSON line to `interactions.jsonl` next to the codebase file.
 
 The tools are `define`, `update`, `eval`, `typeof`, `view`, `ls`, `find`, `dependents`,
-`dependencies`, `history`, `rename`, `rename_namespace`, `check`, `todo`, `notes`, `note_add`,
-`note_edit`, `note_delete`, `build`, `libs`, `lib_install`, `lib_upgrade` and `lib_remove`.
+`dependencies`, `history`, `rename`, `rename_namespace`, `check`, `todo`, `assumptions`,
+`unassume`, `notes`, `note_add`, `note_edit`, `note_delete`, `build`, `libs`, `lib_install`,
+`lib_upgrade` and `lib_remove`.
 
 **Don't write to an image from the CLI while an MCP session has it open.** The server keeps
 state in memory, such as its cache of expanded splices, that a write from another process
@@ -67,7 +68,8 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | `alang find [--docs] <pattern>` | Search definitions by type, or note text with `--docs`. |
 | `alang notes <name>` | Print a name's notes. |
 | `alang note add\|edit\|rm …` | Add, replace or delete a note (text from a file or `-`). |
-| `alang lock <name>` / `unlock <name>` / `locks` | Approve, un-approve and list locked specs and laws (see below). |
+| `alang lock <name>` / `unlock <name>` / `locks` | Approve, un-approve and list locked specs, laws and assumptions (see below). |
+| `alang assumptions` | List every `(assume-total NAME)` claim: `NAME<TAB>current` or `NAME<TAB>stale`, with `<TAB>locked` or `<TAB>drifted` when locked. |
 | `alang export <dir>` | Write the codebase as source files, notes, locks and library bundles, for git. Refuses while `todo` has entries. |
 | `alang import <dir>` | Build a new codebase file from an exported directory. |
 | `alang lib install\|upgrade\|remove\|ls\|pack\|unmount …` | Manage libraries (bundles made by `lib pack`, or `builtin` for std). |
@@ -77,9 +79,9 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 ## Locks
 
 Locks record a human's approval of a property. `alang lock <name>` locks a definition's spec
-properties (or one property, `name/prop`, or a law) as they are now. Agents can then add new
-properties but can't change or remove locked ones. When a helper a locked property depends on
-changes, the lock is marked drifted and shows up in `todo` as `spec.locked_drift`; the human
+properties and its `(assume-total name)` claim (or one property, `name/prop`, or a law) as they
+are now. Agents can then add new properties but can't change or remove locked ones. When a
+helper a locked property depends on changes, the lock is marked drifted and shows up in `todo` as `spec.locked_drift`; the human
 reviews it and runs `alang lock` again to re-approve, or `alang unlock` to drop it.
 `alang locks` lists every lock with its state.
 

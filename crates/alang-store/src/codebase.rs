@@ -1431,10 +1431,6 @@ impl Codebase {
             refuse_read_only(&self.conn, n).map_err(one)?;
         }
         refuse_locked_rename(&self.conn, kind, old).map_err(one)?;
-        // A definition's assumption moves with it, and a locked one may not change its source.
-        if kind == Kind::Term {
-            refuse_locked_rename(&self.conn, Kind::Assumption, old).map_err(one)?;
-        }
         let valid = is_valid_symbol(new)
             && match kind {
                 Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
@@ -1596,8 +1592,9 @@ impl Codebase {
                 )
                 .map_err(one)?;
                 rename_todo(&tx, Kind::Assumption, old, new).map_err(one)?;
-                // Unlocked (refused above), but a stale lock at `new` must not adopt it.
+                // Its lock goes with it, as a spec row's does, still approving the same member.
                 rename_lock(&tx, Kind::Assumption, old, new).map_err(one)?;
+                rename_lock_source(&tx, Kind::Assumption, new, kind, old, new)?;
             }
         }
         // Every other current binding whose source mentions `old` free: terms can be mentioned

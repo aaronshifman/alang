@@ -206,19 +206,29 @@ fn renaming_a_term_moves_its_assumption() {
 }
 
 #[test]
-fn a_locked_assumption_refuses_renaming_its_term() {
+fn a_locked_assumption_follows_its_terms_rename_and_stays_locked() {
     let mut c = with_down();
     c.define("(assume-total down)").unwrap();
     c.lock("down").unwrap();
-    let e = c.rename(Kind::Term, "down", "fall").unwrap_err();
-    assert_eq!(e[0].code, "spec.locked");
-    assert!(
-        e[0].message.contains("would be renamed"),
-        "{}",
-        e[0].message
+    c.rename(Kind::Term, "down", "fall").unwrap();
+    let a = c.assumptions().unwrap();
+    assert_eq!(
+        (a[0].name.as_str(), a[0].stale, a[0].lock),
+        ("fall", false, Some(LockState::Locked))
     );
-    assert_eq!(c.assumptions().unwrap()[0].name, "down");
-    assert_eq!(ty(&c, "down"), "(-> Int Int)");
+    let l = c.locks().unwrap();
+    let l = l.iter().find(|l| l.kind == Kind::Assumption).unwrap();
+    assert_eq!(
+        (l.name.as_str(), l.source.as_str()),
+        ("fall", "(assume-total fall)")
+    );
+    assert_eq!(c.lock_state(Kind::Assumption, "down").unwrap(), None);
+    assert_eq!(ty(&c, "fall"), "(-> Int Int)");
+    // Still locked under its new name.
+    assert_eq!(c.unassume("fall").unwrap_err()[0].code, "spec.locked");
+    // An undefined name is still not found.
+    let e = c.rename(Kind::Term, "down", "rise").unwrap_err();
+    assert_eq!(e[0].code, "store.not_found");
 }
 
 #[test]

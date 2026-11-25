@@ -217,17 +217,18 @@ fn spec_key(props: &[PropInfo]) -> Hash {
 }
 
 /// What a cached result depends on besides the properties, the subject and the trials: the
-/// mutant cap, the operator set and the seed. `None` for a random seed, which is never cached.
+/// mutant cap, the operator set, the seed, and whether the subject is assumed total (its
+/// mutants then carry the claim). `None` for a random seed, which is never cached.
 /// Like P0's check cache, it deliberately leaves out the per-trial interpreter limits
 /// (`cfg.check.trial`), and also `max_size`, `shrink_limit` and the time budget.
-fn fingerprint(cfg: &AdequacyConfig) -> Option<String> {
+fn fingerprint(cfg: &AdequacyConfig, assumed: bool) -> Option<String> {
     let seed = match cfg.check.seed {
         Seed::Derived => "derived".to_string(),
         Seed::Fixed(s) => format!("fixed:{s}"),
         Seed::Random => return None,
     };
     Some(format!(
-        "ops={OPERATORS_VERSION};scoring={SCORING_VERSION};max={};seed={seed}",
+        "ops={OPERATORS_VERSION};scoring={SCORING_VERSION};max={};seed={seed};assumed={assumed}",
         cfg.max_mutants
     ))
 }
@@ -266,8 +267,15 @@ pub fn adequacy(
         hash: original.item.hash,
         idx: original.item.idx,
     };
+    // A mutant of a definition assumed total carries the claim (re-affirmed in scratch below):
+    // without it, every mutant of a non-structural recursion gains `div`, no longer fits a pure
+    // spec, and is dropped unscored. A mutant that really diverges is killed by the budget.
+    let assumed = cb
+        .assumptions()?
+        .iter()
+        .any(|a| a.name == subject_name && !a.stale);
     let key = spec_key(&props);
-    let config = fingerprint(cfg);
+    let config = fingerprint(cfg, assumed);
     if let Some(config) = &config
         && let Some((trials, json)) = cb.adequacy_record(key, original_m, config)?
         && trials >= cfg.check.trials
@@ -292,13 +300,6 @@ pub fn adequacy(
     };
     let env = cb.env()?;
     let is_spec = props[0].kind == Kind::Spec;
-    // A mutant of a definition assumed total carries the claim (re-affirmed in scratch below):
-    // without it, every mutant of a non-structural recursion gains `div`, no longer fits a pure
-    // spec, and is dropped unscored. A mutant that really diverges is killed by the budget.
-    let assumed = cb
-        .assumptions()?
-        .iter()
-        .any(|a| a.name == subject_name && !a.stale);
     let all = mutants(&env, &def);
     let chosen = picked(all.len(), cfg.max_mutants);
     let mut seen: BTreeSet<MemberRef> = BTreeSet::new();

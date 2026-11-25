@@ -423,3 +423,18 @@ fn mutants_of_an_assumed_definition_carry_the_assumption() {
     // The image is untouched: the claim is still about the original.
     assert_eq!(c.assumptions().unwrap(), before);
 }
+
+/// Whether the subject is assumed total changes which mutants fit (they carry the claim), so a
+/// result cached without the claim is not served once it is made.
+#[test]
+fn an_assumption_misses_the_cache() {
+    let mut c = cb(&strong());
+    adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    c.define("(assume-total sort)").unwrap();
+    let cfg = AdequacyConfig {
+        time: Duration::ZERO,
+        ..AdequacyConfig::default()
+    };
+    let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
+    assert!(a.unrun > 0, "served from the cache: {a:#?}");
+}

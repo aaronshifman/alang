@@ -1341,7 +1341,8 @@ fn view_shows_what_a_splice_definition_expands_to() {
     assert_eq!(v["expanded"], "(+ 2 2)", "{v}");
     assert!(v.get("expanded_error").is_none(), "{v}");
 
-    // An update clears the expansion cache, so view expands again.
+    // A new version of what the splice uses gives a new expansion: updating `two` gives `four`
+    // a new hash.
     f.ok(
         "update",
         json!({"name": "two", "source": "(def two (quote 3))"}),
@@ -1365,4 +1366,65 @@ fn view_shows_what_a_splice_definition_expands_to() {
     let v = f.ok("view", json!({"name": "plain"}));
     assert!(v.get("expanded").is_none(), "{v}");
     assert!(v.get("expanded_error").is_none(), "{v}");
+}
+
+/// `view`s `name` (filling the worker's expansion cache), then evals `expr` on the same worker
+/// and on a fresh one over the same image: the cached expansion must give what expanding anew
+/// gives, and `want`.
+fn view_then_eval(source: &str, name: &str, expanded: &str, expr: &str, want: &str) {
+    let f = fx();
+    f.ok("define", json!({ "source": source }));
+    let v = f.ok("view", json!({ "name": name }));
+    assert_eq!(v["expanded"], expanded, "{v}");
+    let cached = f.ok("eval", json!({ "expr": expr }));
+    assert_eq!(cached["value"], want, "{cached}");
+    let fresh = Worker::open(f.dir.join("code.db")).unwrap();
+    let expr = expr.to_string();
+    let anew = fresh
+        .call_blocking(move |st| tools::dispatch(st, "eval", json!({ "expr": expr })))
+        .unwrap_or_else(|ds| panic!("{ds:#?}"));
+    assert_eq!(cached, anew);
+}
+
+#[test]
+fn a_viewed_expansion_is_what_eval_runs() {
+    view_then_eval(
+        "(def two (quote 2))\n(def four (splice (quote (+ (splice two) (splice two)))))",
+        "four",
+        "(+ 2 2)",
+        "(+ four 1)",
+        "5",
+    );
+}
+
+#[test]
+fn a_viewed_expansion_in_a_group_is_what_eval_runs() {
+    let src = "(def ev : (-> Int Int) (splice (quote (fn (n) (if (<= n 0) 1 (od (- n 1)))))))\n\
+               (def od (fn (n) (if (<= n 0) 0 (ev (- n 1)))))";
+    // `ev` and `od` are one group: one hash, two members.
+    let f = fx();
+    let items = f.ok("define", json!({ "source": src }))["items"].clone();
+    assert_eq!(items[0]["hash"], items[1]["hash"], "{items}");
+    drop(f);
+    view_then_eval(
+        src,
+        "ev",
+        // A generated binder prints with a fresh name.
+        "(fn (v%1) (if (<= v%1 0) 1 (od (- v%1 1))))",
+        "(+ (ev 4) (od 4))",
+        "1",
+    );
+}
+
+#[test]
+fn a_viewed_expansion_in_a_namespace_is_what_eval_runs() {
+    view_then_eval(
+        "(namespace geo)\n(def one 1)\n(def two (quote 2))\n\
+         (def four (splice (quote (+ one (splice two)))))",
+        "geo.four",
+        // The generated code names `one` in full.
+        "(+ geo.one 2)",
+        "(+ geo.four 1)",
+        "4",
+    );
 }

@@ -130,8 +130,8 @@ fn run_with(
 }
 
 /// `k`'s splice spins for about 110 000 steps before it would print, so a check that only
-/// stopped io as it happened would exceed `static_only`'s step budget first (the first assertion below checks this): `splice.io` from
-/// these proves the refusal is static.
+/// stopped io as it happened would exceed `static_only`'s step budget first (the first assertion
+/// below checks this): `splice.io` from these proves the refusal is static.
 fn spins_then(io: &str) -> String {
     format!(
         "(def spin (fn (n) (if (< n 1) 0 (spin (- n 1)))))\n\

@@ -1,37 +1,74 @@
-//! The std library bundle embedded in this binary (namespaces spec §5.7). N3 fills it in; for
-//! now it is a skeleton. Every file under `std/` must be listed in `FILES` (a test checks).
+//! The std library bundle embedded in this binary (namespaces spec §5.7). `std/` is generated
+//! from the sources in `std-src/` by `tests/std.rs` (`ALANG_STD_REGEN=1`); never edit `std/` by
+//! hand. `build.rs` lists every file under `std/` for embedding.
 
 use std::path::Path;
 
-use alang_store::{Bundle, Kind, Manifest, Source};
+use alang_store::{Bundle, Kind, Manifest, NoteSet, Source};
 use alang_syntax::Diagnostic;
 
-/// (kind, name relative to the library, text) of every source file.
-const FILES: &[(Kind, &str, &str)] = &[(
-    Kind::Term,
-    "version",
-    include_str!("../std/terms/version.al"),
-)];
-const MANIFEST: &str = include_str!("../std/lib.toml");
+use crate::tree;
+
+/// Every file of the generated bundle under `std/`, as (path relative to `std/`, contents).
+const FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/std_files.rs"));
 
 /// What `bundle_arg` takes for the embedded std, and the source its `libs` row records.
 pub const BUILTIN: &str = "builtin";
 
-/// The embedded std bundle. Panics only if the embedded files are malformed, which the tests
-/// rule out.
+/// The kind whose directory (`tree::kind_dir`) is `dir`.
+fn kind_of_dir(dir: &str) -> Option<Kind> {
+    Kind::ALL.into_iter().find(|k| tree::kind_dir(*k) == dir)
+}
+
+/// The embedded std bundle, read as `tree::read_bundle` reads the `std/` directory. Panics only
+/// if the embedded files are malformed, which the tests rule out.
 pub fn std_bundle() -> Bundle {
-    Bundle {
-        manifest: Manifest::parse(MANIFEST).expect("the embedded lib.toml parses"),
-        sources: FILES
-            .iter()
-            .map(|(kind, name, text)| Source {
-                kind: *kind,
-                name: name.to_string(),
+    let mut manifest = None;
+    let mut sources = Vec::new();
+    let mut notes = Vec::new();
+    for (path, text) in FILES {
+        let parts: Vec<&str> = path.split('/').collect();
+        match parts.as_slice() {
+            [tree::MARKER] => {}
+            [tree::MANIFEST] => {
+                let m = Manifest::parse(&text.replace("\r\n", "\n"));
+                manifest = Some(m.expect("the embedded lib.toml parses"));
+            }
+            [tree::DOCS, dir, rest @ ..] => {
+                let kind = kind_of_dir(dir).unwrap_or_else(|| panic!("std/{path}: unknown kind"));
+                let name =
+                    tree::doc_rel_to_name(rest).unwrap_or_else(|e| panic!("std/{path}: {e}"));
+                let notes_of = tree::parse_notes(&text.replace("\r\n", "\n"))
+                    .unwrap_or_else(|e| panic!("std/{path}: {e}"));
+                notes.push(NoteSet {
+                    kind,
+                    name,
+                    notes: notes_of,
+                });
+            }
+            [dir, rest @ ..] if kind_of_dir(dir).is_some() => {
+                let name = tree::rel_to_name(rest).unwrap_or_else(|e| panic!("std/{path}: {e}"));
                 // `read_bundle` takes the file's trailing newline off; so does this.
-                source: text.strip_suffix('\n').unwrap_or(text).to_string(),
-            })
-            .collect(),
-        notes: Vec::new(),
+                let source = match text.strip_suffix('\n') {
+                    Some(t) => t.strip_suffix('\r').unwrap_or(t),
+                    None => text,
+                };
+                sources.push(Source {
+                    kind: kind_of_dir(dir).unwrap(),
+                    name,
+                    source: source.to_string(),
+                });
+            }
+            _ => panic!("std/{path} is not part of a bundle"),
+        }
+    }
+    // Sorted as `read_tree` and `read_notes` sort them.
+    sources.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+    notes.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+    Bundle {
+        manifest: manifest.expect("std/lib.toml is embedded"),
+        sources,
+        notes,
         deps: Vec::new(),
     }
 }

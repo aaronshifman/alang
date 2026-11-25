@@ -119,6 +119,12 @@ pub fn rel_to_name(parts: &[&str]) -> Result<String, String> {
     rel_to_name_ext(parts, EXT)
 }
 
+/// The name for a note sidecar's path relative to `docs/<kind dir>/`, which must be exactly the
+/// path `write_into` gives that name's sidecar.
+pub fn doc_rel_to_name(parts: &[&str]) -> Result<String, String> {
+    rel_to_name_ext(parts, DOC_EXT)
+}
+
 /// A name's notes as a sidecar file. Each note is a `## #ID CREATED @HASH.IDX` header followed by
 /// its text, with a blank line between notes. A text line that starts with `## #` or `\` gets a
 /// leading `\`.

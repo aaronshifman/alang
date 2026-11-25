@@ -194,15 +194,15 @@ pub fn show(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<St
     show_limited(h, prog, w, None, budget)
 }
 
-/// `show`, cut to at most `max_chars` bytes (at a char boundary) and then `…`.
+/// `show`, cut to at most `max_bytes` bytes (at a char boundary) and then `…`.
 pub fn show_bounded(
     h: &Heap,
     prog: &Program,
     w: Word,
-    max_chars: usize,
+    max_bytes: usize,
     budget: &mut Budget,
 ) -> Result<String, Fault> {
-    show_limited(h, prog, w, Some(max_chars), budget)
+    show_limited(h, prog, w, Some(max_bytes), budget)
 }
 
 /// Whether `out` is past `max`; if so, cuts it there and appends `…`.
@@ -223,7 +223,7 @@ fn show_limited(
     h: &Heap,
     prog: &Program,
     w: Word,
-    max_chars: Option<usize>,
+    max_bytes: Option<usize>,
     budget: &mut Budget,
 ) -> Result<String, Fault> {
     enum Item {
@@ -247,7 +247,7 @@ fn show_limited(
     let mut out = String::new();
     let mut stack = vec![Item::Val(w)];
     while let Some(item) = stack.pop() {
-        if cut(&mut out, max_chars) {
+        if cut(&mut out, max_bytes) {
             return Ok(out);
         }
         budget.charge()?;
@@ -298,7 +298,7 @@ fn show_limited(
             },
         }
     }
-    cut(&mut out, max_chars);
+    cut(&mut out, max_bytes);
     Ok(out)
 }
 

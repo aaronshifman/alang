@@ -72,6 +72,8 @@ pub struct Fault {
     pub def: String,
     /// The definition that spawned the faulting task, when it was not the entry.
     pub task: Option<String>,
+    /// The faulting task's id, when it was not the entry (set with `task`).
+    pub task_id: Option<u32>,
     /// The fault reached the entry by unwinding every task, so the heap holds only what the
     /// globals keep (nothing, once they are released). `eval` checks leaks then, too.
     pub unwound: bool,
@@ -90,6 +92,7 @@ impl Fault {
             fun: String::new(),
             def: String::new(),
             task: None,
+            task_id: None,
             unwound: false,
             trace: Vec::new(),
             elided: 0,

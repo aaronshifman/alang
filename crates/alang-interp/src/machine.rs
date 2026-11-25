@@ -617,6 +617,7 @@ impl<'p> Machine<'p, '_, '_> {
             (f.trace, f.elided) = self.trace(&self.frames);
             if f.task.is_none() && self.cur != 0 {
                 f.task = Some(self.task().site.clone());
+                f.task_id = Some(self.cur);
             }
         }
         f
@@ -998,6 +999,7 @@ impl<'p> Machine<'p, '_, '_> {
                     (f.origin, f.fun, f.def) = (origin, fun, def);
                     (f.trace, f.elided) = self.trace(std::slice::from_ref(&fr));
                     f.task = Some(self.task().site.clone());
+                    f.task_id = Some(self.cur);
                     self.end_task(self.cur, Finish::Faulted(f))?;
                     return Ok(Step::TaskDone);
                 }

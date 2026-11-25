@@ -15,7 +15,7 @@ use alang_syntax::Diagnostic;
 use crate::budget::{Config, Fault};
 use crate::heap::Heap;
 use crate::value::Word;
-use hook::{Cmd, Event};
+use hook::{Cmd, Reply};
 
 pub use maps::Maps;
 
@@ -120,47 +120,67 @@ pub struct Start {
 /// A program running paused on its own thread.
 pub struct Session {
     cmds: Sender<Cmd>,
-    events: Receiver<Event>,
     thread: Option<JoinHandle<()>>,
     prog: Arc<Program>,
     ended: bool,
+}
+
+// Sessions live in the MCP worker's registry, which other threads hand requests to.
+const _: () = {
+    const fn send<T: Send>() {}
+    send::<Session>();
+};
+
+/// A report of a session that could not run.
+fn internal(message: &str) -> Report {
+    Report {
+        stop: Stop::Fault {
+            code: "internal".into(),
+            message: message.into(),
+            location: None,
+            backtrace: Vec::new(),
+            last: true,
+        },
+        stdout: String::new(),
+        stderr: String::new(),
+    }
 }
 
 impl Session {
     /// Runs until the first stop (or the end).
     pub fn start(s: Start) -> (Session, Report) {
         let (cmds, cmd_rx) = mpsc::channel();
-        let (event_tx, events) = mpsc::channel();
+        let (first, first_rx) = mpsc::channel();
         let prog = s.prog.clone();
         let thread = std::thread::Builder::new()
             .name("alang-debug".into())
             .stack_size(64 << 20)
-            .spawn(move || hook::run(s, cmd_rx, event_tx))
-            .expect("the debug session's thread starts");
+            .spawn(move || hook::run(s, cmd_rx, first));
         let mut session = Session {
             cmds,
-            events,
-            thread: Some(thread),
+            thread: None,
             prog,
-            ended: false,
+            ended: true,
         };
-        let report = session.wait().unwrap_or_else(|_| Report {
-            stop: Stop::Fault {
-                code: "internal".into(),
-                message: "the debug session's thread stopped".into(),
-                location: None,
-                backtrace: Vec::new(),
-                last: true,
-            },
-            stdout: String::new(),
-            stderr: String::new(),
-        });
+        let Ok(thread) = thread else {
+            return (
+                session,
+                internal("the debug session's thread did not start"),
+            );
+        };
+        session.thread = Some(thread);
+        session.ended = false;
+        let report = match session.answer(first_rx) {
+            Ok(r) => session.stopped(r),
+            Err(_) => internal("the debug session's thread stopped"),
+        };
         (session, report)
     }
 
     /// Runs to the next stop `mode` asks for.
     pub fn step(&mut self, mode: Mode) -> Result<Report, DebugError> {
-        self.call(Cmd::Step(mode))
+        let r = self.ask(|reply| Cmd::Step(mode, reply))?;
+        Ok(self.stopped(r))
     }
 
     /// Ends the session and stops its thread.
@@ -182,29 +202,33 @@ impl Session {
         &self.prog
     }
 
-    fn call(&mut self, cmd: Cmd) -> Result<Report, DebugError> {
-        if self.ended || self.cmds.send(cmd).is_err() {
+    /// Sends the command `cmd` builds around its reply channel, and waits for the answer.
+    fn ask<T>(&mut self, cmd: impl FnOnce(Reply<T>) -> Cmd) -> Result<T, DebugError> {
+        if self.ended {
+            return Err(DebugError::Ended);
+        }
+        let (reply, answer) = mpsc::channel();
+        if self.cmds.send(cmd(reply)).is_err() {
             self.end();
             return Err(DebugError::Ended);
         }
-        self.wait()
+        self.answer(answer)
     }
 
-    /// The session thread's answer to the last command.
-    fn wait(&mut self) -> Result<Report, DebugError> {
-        match self.events.recv() {
-            Ok(Event::Stopped(r)) => {
-                if matches!(r.stop, Stop::Value(_) | Stop::Exited(_)) {
-                    self.end();
-                }
-                Ok(r)
-            }
-            Ok(Event::Error(e)) => Err(e),
-            Err(_) => {
-                self.end();
-                Err(DebugError::Ended)
-            }
+    /// The answer on `rx`; a thread that dropped it without one has ended.
+    fn answer<T>(&mut self, rx: Receiver<Result<T, DebugError>>) -> Result<T, DebugError> {
+        rx.recv().unwrap_or_else(|_| {
+            self.end();
+            Err(DebugError::Ended)
+        })
+    }
+
+    /// `r`, ending the session when the program has ended.
+    fn stopped(&mut self, r: Report) -> Report {
+        if matches!(r.stop, Stop::Value(_) | Stop::Exited(_)) {
+            self.end();
         }
+        r
     }
 }
 

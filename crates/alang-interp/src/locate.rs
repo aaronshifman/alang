@@ -23,17 +23,13 @@ pub fn locate(
     // One map per member (and one for the entry), built on first use; `None` when it can't be.
     let mut maps: HashMap<Option<(Hash, u32)>, Option<SourceMap>> = HashMap::new();
     let mut path = None;
-    let mut text = String::from("backtrace:");
-    for (i, site) in f.trace.iter().enumerate() {
-        if i == TRACE_INNER && f.elided > 0 {
-            let _ = write!(text, "\n  … {} more frames", f.elided);
-        }
+    let lines = trace_lines(f, |i, site| {
         let map = maps
             .entry(site.member)
             .or_insert_with(|| build(cb, entry, site))
             .as_ref()
             .filter(|m| (site.node as usize) < m.len());
-        let line = match map {
+        match map {
             Some(m) => {
                 if i == 0 {
                     path = Some(m.path(site.node));
@@ -41,10 +37,26 @@ pub fn locate(
                 m.location(site.node)
             }
             None => format!("in {}", name(cb, site)),
-        };
+        }
+    });
+    let mut text = String::from("backtrace:");
+    for line in lines {
         let _ = write!(text, "\n  {line}");
     }
     (path, Some(text))
+}
+
+/// A line for each site of `f.trace` (`line(i, site)`), with `… N more frames` where the
+/// elided sites were.
+pub(crate) fn trace_lines(f: &Fault, mut line: impl FnMut(usize, &Site) -> String) -> Vec<String> {
+    let mut lines = Vec::with_capacity(f.trace.len() + 1);
+    for (i, site) in f.trace.iter().enumerate() {
+        if i == TRACE_INNER && f.elided > 0 {
+            lines.push(format!("… {} more frames", f.elided));
+        }
+        lines.push(line(i, site));
+    }
+    lines
 }
 
 fn build(cb: &Codebase, entry: Option<(&str, &HDef)>, site: &Site) -> Option<SourceMap> {

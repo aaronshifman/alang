@@ -12,24 +12,24 @@ use alang_store::{NO_NODE, NodeId, SourceMap};
 
 use super::{DebugError, Location, Maps, Mode, Report, Start, Stop};
 use crate::budget::{Budget, Config, Fault};
-use crate::machine::{CapturedIo, Hook, Io, Machine, Outcome, Ret, TRACE_INNER};
+use crate::locate::trace_lines;
+use crate::machine::{CapturedIo, Hook, Io, Machine, Outcome, Ret};
 use crate::structural::{show, show_bounded};
 use crate::tasks::TaskId;
 
-/// What the worker asks of a paused session.
+/// Where the answer to one command goes.
+pub(crate) type Reply<T> = Sender<Result<T, DebugError>>;
+
+/// What the worker asks of a paused session. Each command carries its own reply channel, so
+/// an inspection command is one variant and one arm of `DebugHook::pause`.
 pub(crate) enum Cmd {
-    Step(Mode),
+    /// Resume; the reply is the next stop.
+    Step(Mode, Reply<Report>),
     End,
 }
 
-/// What a session answers.
-pub(crate) enum Event {
-    Stopped(Report),
-    Error(DebugError),
-}
-
 /// The most bytes of a value `finish` reports.
-const RETURNED_CHARS: usize = 10_000;
+const RETURNED_BYTES: usize = 10_000;
 /// The steps showing that value may take.
 const SHOW_STEPS: u64 = 100_000;
 
@@ -55,8 +55,9 @@ impl Io for SharedIo {
     }
 }
 
-/// The session thread: runs the program under a `DebugHook`, then reports how it ended.
-pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, events: Sender<Event>) {
+/// The session thread: runs the program under a `DebugHook`, answering `first` with the first
+/// stop, then reports how the run ended.
+pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
     let Start {
         prog,
         maps,
@@ -71,7 +72,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, events: Sender<Event>) {
     let mut hook = DebugHook {
         maps,
         cmds,
-        events,
+        reply: Some(first),
         idle,
         mode: Mode::Step,
         from: (0, 0, 0),
@@ -79,7 +80,8 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, events: Sender<Event>) {
         pending_return: false,
         breaks: HashSet::new(),
         passed: HashMap::new(),
-        holding: hold,
+        // Without arguments there is nothing to hold for.
+        holding: hold && args.is_some(),
         out,
         reported: (0, 0),
     };
@@ -92,26 +94,26 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, events: Sender<Event>) {
     let stop = match r {
         Ok(Outcome::Value(w)) => match show(&m.heap, &prog, w, &mut *m.budget) {
             Ok(s) => Stop::Value(s),
-            Err(f) => Stop::Fault {
-                code: f.code.into(),
-                message: f.message,
-                location: None,
-                backtrace: Vec::new(),
-                last: true,
-            },
+            Err(f) => hook.fault_stop(&m, &f, true),
         },
         Ok(Outcome::Exited(n)) => Stop::Exited(n),
-        // Ended by the worker, or a fault the hook already reported.
-        Err(_) => return,
+        // Ended by the worker (or idle).
+        Err(f) if f.code == "debug.ended" => return,
+        // A fault the hook saw as resumable can still end the run: a child's fault installed
+        // in an owner unwinding out of its scope reaches the root without being raised again.
+        Err(f) => hook.fault_stop(&m, &f, true),
     };
     let report = hook.report(stop);
-    let _ = hook.events.send(Event::Stopped(report));
+    if let Some(r) = hook.reply.take() {
+        let _ = r.send(Ok(report));
+    }
 }
 
 pub(crate) struct DebugHook {
     maps: Arc<Maps>,
     cmds: Receiver<Cmd>,
-    events: Sender<Event>,
+    /// Where the next stop goes: the reply of the step command that resumed the run.
+    reply: Option<Reply<Report>>,
     idle: Duration,
     mode: Mode,
     /// Where the current step started: task, frame count, top frame serial.
@@ -122,6 +124,9 @@ pub(crate) struct DebugHook {
     pending_return: bool,
     breaks: HashSet<FunId>,
     /// Per task: the frame serial, block, pc and the last mark index already passed there.
+    /// A parked `Retry` (await, sleep, send, recv, a global another task computes) rewinds the
+    /// pc, so `before` sees the same instruction again; its marks must not stop twice. (Jumps
+    /// only go forward to join blocks, so nothing else revisits a pc in one frame.)
     passed: HashMap<TaskId, (u64, BlockId, usize, usize)>,
     /// Pause until the last argument is applied (replay).
     holding: bool,
@@ -147,21 +152,19 @@ impl DebugHook {
     /// resume; only inspection and `End` are served.
     fn pause(&mut self, m: &mut Machine, stop: Stop, last: bool) -> Result<(), Fault> {
         let report = self.report(stop);
-        self.events
-            .send(Event::Stopped(report))
-            .map_err(|_| ended())?;
+        let reply = self.reply.take().ok_or_else(ended)?;
+        reply.send(Ok(report)).map_err(|_| ended())?;
         loop {
             let paused = Instant::now();
             let cmd = self.cmds.recv_timeout(self.idle);
             // Time spent paused does not count against the run's deadline (A12).
             m.budget.shift(paused.elapsed());
             match cmd {
-                Ok(Cmd::Step(_)) if last => {
-                    self.events
-                        .send(Event::Error(DebugError::Ended))
-                        .map_err(|_| ended())?;
+                Ok(Cmd::Step(_, reply)) if last => {
+                    let _ = reply.send(Err(DebugError::Ended));
                 }
-                Ok(Cmd::Step(mode)) => {
+                Ok(Cmd::Step(mode, reply)) => {
+                    self.reply = Some(reply);
                     self.resume(m, mode);
                     return Ok(());
                 }
@@ -182,13 +185,42 @@ impl DebugHook {
         });
     }
 
-    /// Where `fun`'s frame is when it is at `node` (`NO_NODE`: somewhere unknown).
+    /// Where `fun`'s frame in the current task is when it is at `node` (`NO_NODE`: somewhere
+    /// unknown).
     fn location(&self, m: &Machine, fun: &Fun, node: NodeId) -> Location {
         let map = self
             .maps
             .of(fun)
             .filter(|map| node != NO_NODE && (node as usize) < map.len());
-        at(m, map, node, || self.maps.fun_name(fun), None)
+        let name = map.map_or_else(|| self.maps.fun_name(fun), |s| s.name().to_string());
+        at(m.cur, task_site(m), map, node, name)
+    }
+
+    /// `f` as a stop: its innermost site's location and its backtrace.
+    fn fault_stop(&self, m: &Machine, f: &Fault, last: bool) -> Stop {
+        let backtrace = trace_lines(f, |_, site| {
+            match self.maps.with_node(site.member, site.node) {
+                Some(map) => map.location(site.node),
+                None => format!("in {}", self.maps.name(site.member)),
+            }
+        });
+        // A fault re-raised from another task (await, a scope's close) keeps that task's id.
+        let (task, spawned_in) = match f.task_id {
+            Some(t) => (t, f.task.clone()),
+            None => (m.cur, task_site(m)),
+        };
+        let location = f.trace.first().map(|site| {
+            let map = self.maps.with_node(site.member, site.node);
+            let name = map.map_or_else(|| self.maps.name(site.member), |s| s.name().to_string());
+            at(task, spawned_in.clone(), map, site.node, name)
+        });
+        Stop::Fault {
+            code: f.code.into(),
+            message: f.message.clone(),
+            location,
+            backtrace,
+            last,
+        }
     }
 
     /// The paused stop at `location`: `Returned` when a `finish` is still to be reported.
@@ -204,19 +236,23 @@ impl DebugHook {
     }
 }
 
-/// A location in task `m.cur` at `node` of `map` (or just `name`, without one). `spawned_in`
-/// overrides the task's own site (a fault re-raised from another task keeps its own).
+/// The definition that spawned the current task (`None` for the entry task).
+fn task_site(m: &Machine) -> Option<String> {
+    (m.cur != 0).then(|| m.task().site.clone())
+}
+
+/// A location in `task` at `node` of `map` (or just `name`, without one).
 fn at(
-    m: &Machine,
+    task: TaskId,
+    spawned_in: Option<String>,
     map: Option<&SourceMap>,
     node: NodeId,
-    name: impl FnOnce() -> String,
-    spawned_in: Option<String>,
+    name: String,
 ) -> Location {
     Location {
-        task: m.cur,
-        spawned_in: spawned_in.or_else(|| (m.cur != 0).then(|| m.task().site.clone())),
-        name: map.map_or_else(name, |s| s.name().to_string()),
+        task,
+        spawned_in,
+        name,
         path: map.map(|s| s.path(node).to_string()),
         text: map.map(|s| s.text(node)),
     }
@@ -240,6 +276,11 @@ impl Hook for DebugHook {
         let lo = marks.partition_point(|k| (k.pc as usize) < pc);
         let hi = lo + marks[lo..].partition_point(|k| k.pc as usize == pc);
         if lo == hi {
+            return Ok(());
+        }
+        // Nothing here can stop: pass every mark at once.
+        if matches!(self.mode, Mode::Finish | Mode::Continue) && self.breaks.is_empty() {
+            self.passed.insert(t, (serial, block, pc, hi - 1));
             return Ok(());
         }
         let maps = self.maps.clone();
@@ -302,7 +343,7 @@ impl Hook for DebugHook {
                     max_steps: SHOW_STEPS,
                     ..Config::default()
                 });
-                let value = show_bounded(&m.heap, prog, w, RETURNED_CHARS, &mut budget)
+                let value = show_bounded(&m.heap, prog, w, RETURNED_BYTES, &mut budget)
                     .unwrap_or_else(|_| "…".into());
                 let location = self.location(m, fun, node);
                 self.pause(
@@ -326,34 +367,14 @@ impl Hook for DebugHook {
     fn fault(&mut self, m: &mut Machine, f: &Fault) -> Result<(), Fault> {
         let last = f.ends_run() || m.cur == 0;
         self.pending_return = false;
-        let mut backtrace = Vec::with_capacity(f.trace.len() + 1);
-        for (i, site) in f.trace.iter().enumerate() {
-            if i == TRACE_INNER && f.elided > 0 {
-                backtrace.push(format!("… {} more frames", f.elided));
-            }
-            backtrace.push(match self.maps.with_node(site.member, site.node) {
-                Some(map) => map.location(site.node),
-                None => format!("in {}", self.maps.name(site.member)),
-            });
+        let stop = self.fault_stop(m, f, last);
+        self.pause(m, stop, last)?;
+        // The faulting task unwinds: none of its frames will return, so a `finish` from here
+        // goes to the next stop instead.
+        if self.mode == Mode::Finish {
+            self.mode = Mode::Step;
         }
-        let location = f.trace.first().map(|site| {
-            let map = self.maps.with_node(site.member, site.node);
-            at(
-                m,
-                map,
-                site.node,
-                || self.maps.name(site.member),
-                f.task.clone(),
-            )
-        });
-        let stop = Stop::Fault {
-            code: f.code.into(),
-            message: f.message.clone(),
-            location,
-            backtrace,
-            last,
-        };
-        self.pause(m, stop, last)
+        Ok(())
     }
 
     fn applying(&mut self, _m: &mut Machine, i: usize, n: usize) {

@@ -838,7 +838,7 @@ fn recheck_props(
     let view = load_view(conn, &[])?;
     for (n, m) in group_names {
         let form = stored_prop_form(conn, kind, n)?;
-        match prepare_props(&view, &form, false) {
+        match prepare_props(conn, &view, &form, false) {
             Err(ds) => {
                 if let Some(d) = ds.iter().find(|d| d.code == "internal") {
                     return Err(d.clone());
@@ -1153,7 +1153,7 @@ impl Codebase {
             let view = load_view(&tx, &[]).map_err(one)?;
             let mut prepared = Vec::new();
             for f in &props {
-                match prepare_props(&view, f, self.lenient) {
+                match prepare_props(&tx, &view, f, self.lenient) {
                     Ok(ps) => prepared.extend(ps),
                     Err(ds) => errs.extend(ds),
                 }
@@ -1307,7 +1307,7 @@ impl Codebase {
         };
         refuse_locked_drops(&tx, kind, name, &old, &kept).map_err(one)?;
         let view = load_view(&tx, &[]).map_err(one)?;
-        let prepared = prepare_props(&view, &form, false)?;
+        let prepared = prepare_props(&tx, &view, &form, false)?;
         let new_rows: Vec<(String, MemberRef, String)> = prepared
             .iter()
             .map(|p| (p.name.clone(), p.member(), p.source.clone()))

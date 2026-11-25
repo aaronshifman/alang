@@ -356,3 +356,91 @@ fn a_lenient_import_stores_an_effectful_property_with_a_todo() {
         t.reason
     );
 }
+
+const SHARED: &str = "(def ints : (Ref Int) (ref 0))\n\
+     (def counter (let ((r (ref 0))) (fn (u) (let ((v (ref-set! r (+ (ref-get r) u)))) (ref-get r)))))\n\
+     (def tick (fn (x) (+ x (counter 1))))";
+
+#[test]
+fn a_property_touching_a_global_ref_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(SHARED).unwrap();
+    let d = define_err(
+        &mut c,
+        "(law bump (fn (x) (let ((u (ref-set! ints x))) (eq (ref-get ints) x))))",
+    );
+    assert_eq!(d.code, "spec.effectful_property");
+    assert!(d.message.contains("`ints`"), "{}", d.message);
+    let hint = d.hint.as_deref().unwrap_or_default();
+    assert!(hint.contains("inside the property"), "{hint}");
+}
+
+#[test]
+fn a_property_reaching_a_shared_closure_through_a_helper_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(SHARED).unwrap();
+    let d = define_err(&mut c, "(law ticks (fn (x) (eq (tick x) (tick x))))");
+    assert_eq!(d.code, "spec.effectful_property");
+    assert!(d.message.contains("`counter`"), "{}", d.message);
+}
+
+#[test]
+fn an_implementation_bumping_a_global_counter_is_effectful() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(SHARED).unwrap();
+    c.define(
+        "(spec f : (-> Int Int) (prop same (fn (x) (eq (f x) (f x)))))\n\
+         (def f (fn (x) (tick x)))",
+    )
+    .unwrap();
+    let props = c.props().unwrap();
+    let Implementation::Effectful { reason, .. } = c.implementation(&props[0]).unwrap() else {
+        panic!("not effectful");
+    };
+    assert!(reason.contains("`counter`"), "{reason}");
+    let todo = c.todo().unwrap();
+    assert!(
+        todo.iter()
+            .any(|t| t.name == "f" && t.reason.starts_with("spec.effectful_property")),
+        "{todo:?}"
+    );
+}
+
+#[test]
+fn a_property_with_its_own_ref_and_a_local_allocating_helper_is_allowed() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(SHARED).unwrap();
+    c.define(
+        "(def fresh (fn (x) (let ((r (ref x))) (ref-get r))))\n\
+         (law own (fn (x) (let ((r (ref x))) (eq (ref-get r) (fresh x)))))",
+    )
+    .unwrap();
+    c.define(
+        "(spec g : (-> Int Int) (prop same (fn (x) (eq (g x) x))))\n\
+         (def g (fn (x) (fresh x)))",
+    )
+    .unwrap();
+    let props = c.props().unwrap();
+    let g = props.iter().find(|p| p.name == "g/same").unwrap();
+    assert!(matches!(
+        c.implementation(g).unwrap(),
+        Implementation::Term(_)
+    ));
+}
+
+#[test]
+fn a_law_whose_helper_starts_sharing_state_goes_to_todo() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(SHARED).unwrap();
+    c.define("(def h (fn (x) (let ((r (ref x))) (ref-get r))))\n(law same (fn (x) (eq (h x) x)))")
+        .unwrap();
+    let up = c
+        .update("h", "(def h (fn (x) (let ((u (ref-set! ints x))) x)))")
+        .unwrap();
+    let law = up
+        .todo
+        .iter()
+        .find(|t| t.name == "same")
+        .expect("the law is in todo");
+    assert!(law.reason.contains("`ints`"), "{}", law.reason);
+}

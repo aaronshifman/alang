@@ -25,7 +25,7 @@ use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::refs::term_refs;
 use crate::resolve::{Scope, display_source};
-use crate::view::{View, def_scheme, labels, load_term_group, load_view};
+use crate::view::{View, def_scheme, labels, load_term_group, load_view, member_name};
 
 type Res<T> = Result<T, Vec<Diagnostic>>;
 
@@ -45,6 +45,10 @@ pub(crate) struct PreparedProp {
     /// The effect rule's `spec.effectful_property` refusal. Only a lenient import keeps a
     /// property that has one (and stores it with a todo entry).
     pub effectful: Option<Diagnostic>,
+    /// What running it does (`property_effects`, without an implementation).
+    pub effects: Labels,
+    /// Where its diagnostics point: the body.
+    pub path: AstPath,
 }
 
 impl PreparedProp {
@@ -188,8 +192,24 @@ fn reroot(ds: Vec<Diagnostic>, from: &str, to: &str) -> Vec<Diagnostic> {
 /// Checks, validates and hashes the properties `form` (a spec or a law) defines, against `view`.
 /// With `lenient` (import), a property the effect rule refuses is still prepared, with the
 /// refusal in `effectful`.
-pub(crate) fn prepare_props(view: &View, form: &Form, lenient: bool) -> Res<Vec<PreparedProp>> {
-    let ps = prepare_all(view, form)?;
+pub(crate) fn prepare_props(
+    conn: &Connection,
+    view: &View,
+    form: &Form,
+    lenient: bool,
+) -> Res<Vec<PreparedProp>> {
+    let mut ps = prepare_all(view, form)?;
+    for p in &mut ps {
+        if p.effectful.is_none() && p.effects.contains(Labels::ST) {
+            let mut refs = term_refs(&p.group.members[0], p.group.hash);
+            refs.remove(&p.member());
+            if let Some(caf) = shared_state(conn, refs).map_err(|d| vec![d])? {
+                p.effectful = Some(shared_state_refusal(
+                    &p.name, None, p.effects, &caf, &p.path,
+                ));
+            }
+        }
+    }
     let refused: Vec<Diagnostic> = ps.iter().filter_map(|p| p.effectful.clone()).collect();
     if lenient || refused.is_empty() {
         Ok(ps)
@@ -344,7 +364,72 @@ fn finish(
         tag,
         mapped: None,
         effectful,
+        effects,
+        path,
     })
+}
+
+/// The first top-level definition reachable from `starts` (themselves included, then through
+/// stored term dependencies) whose evaluation has `st`: state created once, when it is first
+/// used, and shared by every trial that reaches it (spec §5's non-local `st`). A definition
+/// whose evaluation has `st` is a non-value that allocates, or refers to one; the name is the
+/// one that refers to no other such definition, so it is the definition that holds the state.
+pub(crate) fn shared_state(
+    conn: &Connection,
+    starts: impl IntoIterator<Item = MemberRef>,
+) -> DbResult<Option<String>> {
+    let mut seen: HashSet<MemberRef> = HashSet::new();
+    let mut queue: std::collections::VecDeque<MemberRef> = starts.into_iter().collect();
+    let mut groups: HashMap<Hash, Vec<HDef>> = HashMap::new();
+    let mut stateful: Vec<MemberRef> = Vec::new();
+    while let Some(m) = queue.pop_front() {
+        if !seen.insert(m) || member(conn, m)?.is_none_or(|r| r.kind != Kind::Term) {
+            continue;
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = groups.entry(m.hash) {
+            e.insert(load_term_group(conn, m.hash)?);
+        }
+        let def = groups[&m.hash]
+            .get(m.idx as usize)
+            .ok_or_else(|| internal(format!("member {}/{} is missing", m.hash, m.idx)))?;
+        if labels(&def.effects)?.contains(Labels::ST) {
+            stateful.push(m);
+        }
+        queue.extend(dependencies(conn, m)?);
+    }
+    let mut holder = stateful.first().copied();
+    for &m in &stateful {
+        let deps = dependencies(conn, m)?;
+        if !deps.iter().any(|d| *d != m && stateful.contains(d)) {
+            holder = Some(m);
+            break;
+        }
+    }
+    holder.map(|m| member_name(conn, Kind::Term, m)).transpose()
+}
+
+/// `spec.effectful_property` for a property with effects `labels` that shares the state of the
+/// top-level definition `caf` across trials (through `implementation`, if given).
+fn shared_state_refusal(
+    name: &str,
+    implementation: Option<&str>,
+    labels: Labels,
+    caf: &str,
+    path: &AstPath,
+) -> Diagnostic {
+    let through = implementation.map_or(String::new(), |i| format!(", run against `{i}`,"));
+    Diagnostic::new(
+        "spec.effectful_property",
+        format!(
+            "`{name}`{through} has effects {labels}: it shares state across trials through \
+             `{caf}`, a top-level definition evaluated once"
+        ),
+    )
+    .at_path(path)
+    .hint(format!(
+        "every trial must start fresh: build the Ref inside the property, or pass it in as an \
+         argument instead of reaching `{caf}`"
+    ))
 }
 
 /// `spec.effectful_property` unless running a property with effects `labels` and generated
@@ -806,15 +891,28 @@ fn with_effects(
     let effects = property_effects(&view.env, &prop, eval, Some(scheme));
     let params = property_params(&ints(&prop.ty), true).unwrap_or_default();
     let path = AstPath::root(format!("{}/body", p.name));
-    Ok(
-        match effect_rule(&view.env, &p.name, Some(target), effects, &params, &path) {
-            Ok(()) => base,
-            Err(d) => Implementation::Effectful {
-                member: *m,
-                reason: format!("{}: {}; {}", d.code, d.message, d.hint.unwrap_or_default()),
-            },
+    let mut verdict = effect_rule(&view.env, &p.name, Some(target), effects, &params, &path);
+    if verdict.is_ok() && effects.contains(Labels::ST) {
+        let mut starts = term_refs(def, p.member.hash);
+        starts.remove(&p.member);
+        starts.insert(*m);
+        if let Some(caf) = shared_state(conn, starts)? {
+            verdict = Err(shared_state_refusal(
+                &p.name,
+                Some(target),
+                effects,
+                &caf,
+                &path,
+            ));
+        }
+    }
+    Ok(match verdict {
+        Ok(()) => base,
+        Err(d) => Implementation::Effectful {
+            member: *m,
+            reason: format!("{}: {}; {}", d.code, d.message, d.hint.unwrap_or_default()),
         },
-    )
+    })
 }
 
 impl Codebase {

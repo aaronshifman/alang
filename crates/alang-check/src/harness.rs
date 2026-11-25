@@ -26,7 +26,7 @@ pub enum Trial {
 }
 
 /// A constructor id in a program's table, by data type and the environment's constructor name.
-type CtorIds = HashMap<((Hash, u32), String), u32>;
+pub(crate) type CtorIds = HashMap<((Hash, u32), String), u32>;
 
 pub struct Harness {
     prog: Program,
@@ -127,6 +127,11 @@ impl Harness {
         })
     }
 
+    /// The lowered program and its constructor table, for running it elsewhere (replay).
+    pub(crate) fn into_parts(self) -> (Program, CtorIds) {
+        (self.prog, self.ctors)
+    }
+
     /// Runs the property on `args`, within its own budget and before `deadline`.
     pub fn run(&self, args: &[Val], deadline: Instant) -> Trial {
         let mut cfg = self.config.clone();
@@ -164,7 +169,7 @@ impl Harness {
 }
 
 /// `v` as an owned word in `heap`, with constructors numbered by the program's table `ctors`.
-fn word(heap: &mut Heap, ctors: &CtorIds, v: &Val) -> Result<Word, Fault> {
+pub(crate) fn word(heap: &mut Heap, ctors: &CtorIds, v: &Val) -> Result<Word, Fault> {
     Ok(match v {
         Val::Unit => Word::UNIT,
         Val::Bool(b) => Word::bool(*b),

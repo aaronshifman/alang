@@ -615,7 +615,7 @@ fn code(f: &str) -> &str {
 
 /// The types `p`'s inputs are generated at (type variables at `Int`), or `None` when its types
 /// are out of date.
-fn param_types(
+pub(crate) fn param_types(
     cb: &Codebase,
     cx: &EvalContext,
     p: &PropInfo,
@@ -636,6 +636,21 @@ fn param_types(
             .map(ints)
             .collect(),
     ))
+}
+
+/// The data groups a harness for inputs of types `tys` is lowered with, so that every
+/// constructor an input can hold is in the program.
+pub(crate) fn extra_data(cx: &EvalContext, tys: &[Ty]) -> Vec<Hash> {
+    let mut names = BTreeSet::new();
+    for t in tys {
+        data_names(cx.env(), t, &mut names);
+    }
+    names
+        .iter()
+        .filter_map(|n| cx.resolver().data(n).map(|(h, _)| h))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// The trials a full check of a property with inputs `tys` runs. A property without real
@@ -665,18 +680,8 @@ fn run_prop(
             0,
         ));
     };
-    let env = cx.env();
-    let g = Gen::new(env, cx.resolver(), &tys);
-    let mut names = BTreeSet::new();
-    for t in &tys {
-        data_names(env, t, &mut names);
-    }
-    let extra: Vec<Hash> = names
-        .iter()
-        .filter_map(|n| cx.resolver().data(n).map(|(h, _)| h))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let g = Gen::new(cx.env(), cx.resolver(), &tys);
+    let extra = extra_data(cx, &tys);
     let seed = match cfg.seed {
         Seed::Derived => derived_seed(p.member, implementation),
         Seed::Fixed(s) => s,

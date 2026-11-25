@@ -9,6 +9,7 @@ mod evidence;
 pub mod generate;
 mod harness;
 pub mod mutate;
+mod replay;
 pub mod rng;
 mod run;
 pub mod shrink;
@@ -16,5 +17,6 @@ pub mod vacuity;
 pub mod val;
 
 pub use evidence::Evidence;
+pub use replay::{Replay, replay};
 pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, Warning, cached, cached_all, check};
 pub use val::Val;

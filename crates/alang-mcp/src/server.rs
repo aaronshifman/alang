@@ -1,11 +1,12 @@
 //! The MCP server: one rmcp tool per entry in [`tools::TOOLS`], each forwarding to the worker
-//! through [`tools::dispatch`]. Every tool replies with one text block holding
+//! through [`tools::route`]. Every tool replies with one text block holding
 //! `{"ok": RESULT-or-null, "errors": [DIAGNOSTIC ...]}`; a reply with errors is marked `isError`.
 
 use std::path::PathBuf;
 
 use std::sync::Arc;
 
+use alang_interp::Halt;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     handler::server::{common::schema_for_input, router::tool::ToolRouter, tool::ToolCallContext},
@@ -120,7 +121,7 @@ fn reply(r: Reply) -> CallToolResult {
 }
 
 /// The published input schema for a tool whose arguments are `T`. Tools take their arguments
-/// as a raw JSON object, so that `dispatch` (not rmcp) parses them: bad arguments then come back
+/// as a raw JSON object, so that `route` (not rmcp) parses them: bad arguments then come back
 /// as `mcp.bad_params` in the usual body, and are logged.
 fn schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
     schema_for_input::<T>().unwrap_or_else(|e| panic!("bad input schema: {e}"))
@@ -140,7 +141,7 @@ impl AlangServer {
         let input = Value::Object(args);
         Ok(reply(
             self.worker
-                .call(move |st| tools::dispatch(st, &tool, input))
+                .request(move |st| tools::route(st, &tool, input, Halt::new()))
                 .await,
         ))
     }
@@ -397,7 +398,7 @@ impl AlangServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AlangServer {
-    /// Known tools go through the router; an unknown name goes to `dispatch` too, so that it is
+    /// Known tools go through the router; an unknown name goes to `route` too, so that it is
     /// answered with `mcp.unknown_tool` in the usual body, and logged.
     async fn call_tool(
         &self,

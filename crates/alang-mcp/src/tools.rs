@@ -1,13 +1,13 @@
 //! The tools, as pure functions from parameters to JSON. Each runs on the worker with the
-//! codebase in hand; `dispatch` maps a tool name and raw JSON input to one of them, and logs the
-//! call.
+//! codebase in hand; `route` maps a tool name and raw JSON input to one of them, and logs the
+//! call. `eval` answers later: it prepares on the worker and runs on the pool.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use alang_check::{CheckConfig, CheckResult, Evidence, Scope, Seed, Status};
-use alang_interp::{Config, EvalOutcome, eval_with, expansion};
+use alang_interp::{Config, EvalOutcome, Evaluated, Halt, Prepared, expansion, prepare_eval};
 use alang_store::{HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem};
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::{check_expr, type_text};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::debug;
-use crate::worker::{Reply, State};
+use crate::worker::{Answer, Done, Reply, State, crashed};
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -740,7 +740,36 @@ pub(crate) fn run_seed(p: &Option<SeedParam>) -> Result<Option<u64>, Vec<Diagnos
     }
 }
 
-pub fn eval(st: &mut State, p: EvalParams) -> Reply {
+/// Prepares `eval` here, on the worker, and hands its run to the pool (C5 plan A1, A2): the
+/// prepared program is the snapshot of the codebase as of this request. A fault is located back
+/// on the worker (B6).
+pub fn eval(st: &mut State, p: EvalParams, halt: &Halt) -> Answer {
+    let (prepared, seed) = match prepare(st, &p, halt) {
+        Ok(x) => x,
+        Err(ds) => return Answer::Now(Err(ds)),
+    };
+    let (slots, halt) = (st.pool.slots().clone(), halt.clone());
+    Answer::Later(Box::new(move || {
+        let Some(_slot) = slots.acquire(&halt) else {
+            return Done::Reply(Err(one(Diagnostic::new(
+                "eval.cancelled",
+                "evaluation was cancelled before it started",
+            ))));
+        };
+        match prepared.run(None) {
+            Ok(e) => Done::Reply(Ok(eval_json(&e, seed))),
+            Err(failed) => Done::OnWorker(Box::new(move |st| Err(failed.locate(&st.cb)))),
+        }
+    }))
+}
+
+/// `eval`'s config, from its parameters and `halt`, and its prepared program; and the seed, if
+/// one was given (it is echoed).
+fn prepare(
+    st: &mut State,
+    p: &EvalParams,
+    halt: &Halt,
+) -> Result<(Prepared, Option<u64>), Vec<Diagnostic>> {
     bounded("expr", &p.expr)?;
     let mut config = limits(p.max_steps, p.timeout_ms, Config::default());
     let seed = run_seed(&p.seed)?;
@@ -748,19 +777,24 @@ pub fn eval(st: &mut State, p: EvalParams) -> Reply {
         config.seed = s;
     }
     config.real_clock = p.clock == Some(ClockParam::Real);
-    let e = eval_with(&st.cb, &p.expr, &config, &mut st.cache, None)?;
+    config.halt = Some(halt.clone());
+    let prepared = prepare_eval(&st.cb, &p.expr, &config, &mut st.cache)?;
+    Ok((prepared, seed))
+}
+
+fn eval_json(e: &Evaluated, seed: Option<u64>) -> Value {
     let mut out = json!({ "type": e.type_text, "stdout": e.stdout });
     if !e.stderr.is_empty() {
         out["stderr"] = json!(e.stderr);
     }
-    match e.outcome {
+    match &e.outcome {
         EvalOutcome::Value(v) => out["value"] = json!(v),
         EvalOutcome::Exited(n) => out["exit_code"] = json!(n),
     }
     if let Some(s) = seed {
         out["seed"] = json!(s.to_string());
     }
-    Ok(out)
+    out
 }
 
 pub fn type_of(st: &mut State, p: TypeofParams) -> Reply {
@@ -1105,43 +1139,121 @@ pub const TOOLS: &[&str] = &[
     "libs",
 ];
 
-fn run<P: DeserializeOwned>(
-    st: &mut State,
-    tool: &str,
-    input: &Value,
-    f: fn(&mut State, P) -> Reply,
-) -> Reply {
+/// `input` as `tool`'s parameters (`mcp.bad_params` if they don't parse).
+fn params<P: DeserializeOwned>(tool: &str, input: &Value) -> Result<P, Vec<Diagnostic>> {
     // A tool called with no arguments gets an empty object.
     let input = match input {
         Value::Null => json!({}),
         v => v.clone(),
     };
-    let p = serde_json::from_value(input).map_err(|e| {
+    serde_json::from_value(input).map_err(|e| {
         one(Diagnostic::new(
             "mcp.bad_params",
             format!("bad parameters for `{tool}`: {e}"),
         ))
-    })?;
-    f(st, p)
+    })
 }
 
-/// Runs the tool `tool` on `input`, and records the call in the interaction log. A panic in the
-/// tool becomes an `internal` error, which is logged like any other.
-pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
+/// A short tool: it replies at once.
+fn run<P: DeserializeOwned>(
+    st: &mut State,
+    tool: &str,
+    input: &Value,
+    f: fn(&mut State, P) -> Reply,
+) -> Answer {
+    Answer::Now(params(tool, input).and_then(|p| f(st, p)))
+}
+
+/// A tool that may hand work to the pool, and honours `halt`.
+fn run_answer<P: DeserializeOwned>(
+    st: &mut State,
+    tool: &str,
+    input: &Value,
+    halt: &Halt,
+    f: fn(&mut State, P, &Halt) -> Answer,
+) -> Answer {
+    match params(tool, input) {
+        Ok(p) => f(st, p, halt),
+        Err(ds) => Answer::Now(Err(ds)),
+    }
+}
+
+/// Runs the tool `tool` on `input` as the server does: a short tool replies at once; `eval`
+/// prepares here and hands its run to the pool (C5 plan A1). `halt` is the request's
+/// cancellation. Each call takes the next `seq`, and is logged when its reply is final (A8): a
+/// pooled reply on its pool thread, a last step on the worker after it runs (B6). A panic in
+/// the tool, its pooled work or its last step becomes an `internal` error, logged like any
+/// other.
+pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
+    st.seq += 1;
+    let seq = st.seq;
     let start = Instant::now();
-    let reply = catch_unwind(AssertUnwindSafe(|| call(st, tool, &input))).unwrap_or_else(|p| {
-        // The expansion cache may be half-updated.
-        st.changed();
-        Err(one(Diagnostic::new(
-            "internal",
-            format!(
-                "the server recovered from a crash: {}",
-                crate::worker::panic_message(&*p)
-            ),
-        )))
-    });
-    crate::log::record(&st.dir, tool, &input, &reply, start.elapsed().as_millis());
-    reply
+    let answer =
+        catch_unwind(AssertUnwindSafe(|| call(st, tool, &input, &halt))).unwrap_or_else(|p| {
+            // The expansion cache may be half-updated.
+            st.changed();
+            Answer::Now(Err(crashed(&*p)))
+        });
+    let work = match answer {
+        Answer::Now(reply) => {
+            crate::log::record(
+                &st.dir,
+                seq,
+                tool,
+                &input,
+                &reply,
+                start.elapsed().as_millis(),
+            );
+            return Answer::Now(reply);
+        }
+        Answer::Later(work) => work,
+    };
+    let (dir, tool) = (st.dir.clone(), tool.to_string());
+    Answer::Later(Box::new(move || {
+        let done =
+            catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|p| Done::Reply(Err(crashed(&*p))));
+        match done {
+            Done::Reply(reply) => {
+                // Logged before the reply is sent, so a sequential client's lines are in order.
+                crate::log::record(
+                    &dir,
+                    seq,
+                    &tool,
+                    &input,
+                    &reply,
+                    start.elapsed().as_millis(),
+                );
+                Done::Reply(reply)
+            }
+            Done::OnWorker(last) => Done::OnWorker(Box::new(move |st| {
+                let reply = catch_unwind(AssertUnwindSafe(|| last(st))).unwrap_or_else(|p| {
+                    st.changed();
+                    Err(crashed(&*p))
+                });
+                crate::log::record(
+                    &dir,
+                    seq,
+                    &tool,
+                    &input,
+                    &reply,
+                    start.elapsed().as_millis(),
+                );
+                reply
+            })),
+        }
+    }))
+}
+
+/// `route`, with pooled work and its last step run in place: for tests, the CLI and the debug
+/// REPL, which call it from inside a worker job.
+pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
+    match route(st, tool, input, Halt::new()) {
+        Answer::Now(r) => r,
+        Answer::Later(work) => match work() {
+            Done::Reply(r) => r,
+            Done::OnWorker(last) => last(st),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1149,12 +1261,17 @@ fn panics(_st: &mut State, _p: TodoParams) -> Reply {
     panic!("a test panic")
 }
 
-fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
+#[cfg(test)]
+fn panics_later(_st: &mut State, _p: TodoParams, _halt: &Halt) -> Answer {
+    Answer::Later(Box::new(|| panic!("a pooled test panic")))
+}
+
+fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
     let input = input.clone();
     match tool {
         "define" => run(st, tool, &input, define),
         "update" => run(st, tool, &input, update),
-        "eval" => run(st, tool, &input, eval),
+        "eval" => run_answer(st, tool, &input, halt, eval),
         "typeof" => run(st, tool, &input, type_of),
         "view" => run(st, tool, &input, view),
         "dependents" => run(st, tool, &input, dependents),
@@ -1185,11 +1302,13 @@ fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
         "libs" => run(st, tool, &input, libs),
         #[cfg(test)]
         "__panic" => run(st, tool, &input, panics),
-        _ => Err(one(Diagnostic::new(
+        #[cfg(test)]
+        "__panic_later" => run_answer(st, tool, &input, halt, panics_later),
+        _ => Answer::Now(Err(one(Diagnostic::new(
             "mcp.unknown_tool",
             format!("there is no tool `{tool}`"),
         )
-        .hint(format!("the tools are: {}", TOOLS.join(", "))))),
+        .hint(format!("the tools are: {}", TOOLS.join(", ")))))),
     }
 }
 
@@ -1237,8 +1356,33 @@ mod tests {
         let log = std::fs::read_to_string(dir.join(crate::log::FILE)).unwrap();
         let line: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
         assert_eq!(line["tool"], "__panic");
+        assert_eq!(line["seq"], 1);
         assert_eq!(line["errors"], json!(["internal"]));
         // The worker carries on.
+        let r = w.call_blocking(|st| dispatch(st, "todo", json!({})));
+        assert_eq!(r.unwrap(), json!({"items": []}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panic_in_pooled_work_is_logged() {
+        let dir =
+            std::env::temp_dir().join(format!("alang-mcp-panic-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = Worker::open(dir.join("code.db")).unwrap();
+        let r = w.request_blocking(|st| route(st, "__panic_later", json!({}), Halt::new()));
+        let ds = r.unwrap_err();
+        assert_eq!(ds[0].code, "internal");
+        assert!(
+            ds[0].message.contains("a pooled test panic"),
+            "{}",
+            ds[0].message
+        );
+        let log = std::fs::read_to_string(dir.join(crate::log::FILE)).unwrap();
+        let line: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(line["tool"], "__panic_later");
+        assert_eq!(line["errors"], json!(["internal"]));
         let r = w.call_blocking(|st| dispatch(st, "todo", json!({})));
         assert_eq!(r.unwrap(), json!({"items": []}));
         let _ = std::fs::remove_dir_all(&dir);

@@ -24,9 +24,14 @@ fn bounded(v: &Value) -> Value {
     }
 }
 
-/// Appends one JSON line per tool call to `<dir>/interactions.jsonl`. Logging failures are
-/// ignored (the agent's request must not fail because the log could not be written).
-pub fn record(dir: &Path, tool: &str, input: &Value, reply: &Reply, millis: u128) {
+/// One writer at a time: lines from concurrent runs never interleave (C5 plan, A8).
+static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Appends one JSON line per tool call to `<dir>/interactions.jsonl`, when its reply is final.
+/// `seq` is the call's arrival number (C5 plan, A8): lines are in completion order. Logging
+/// failures are ignored (the agent's request must not fail because the log could not be
+/// written).
+pub fn record(dir: &Path, seq: u64, tool: &str, input: &Value, reply: &Reply, millis: u128) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -37,12 +42,16 @@ pub fn record(dir: &Path, tool: &str, input: &Value, reply: &Reply, millis: u128
     };
     let line = json!({
         "ts": ts as u64,
+        "seq": seq,
         "tool": tool,
         "input": bounded(input),
         "result": result,
         "errors": errors,
         "duration_ms": millis as u64,
     });
+    let mut text = line.to_string();
+    text.push('\n');
+    let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -50,5 +59,5 @@ pub fn record(dir: &Path, tool: &str, input: &Value, reply: &Reply, millis: u128
     else {
         return;
     };
-    let _ = writeln!(f, "{line}");
+    let _ = f.write_all(text.as_bytes());
 }

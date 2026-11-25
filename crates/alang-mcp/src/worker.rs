@@ -1,14 +1,17 @@
 //! One thread owns the codebase. Requests are closures run there one at a time (one writer),
-//! on a large stack (deep source recurses in the checker), each under `catch_unwind`.
+//! on a large stack (deep source recurses in the checker), each under `catch_unwind`. A request
+//! may answer later: its work then runs on the eval pool (C5 plan A1, B6), off the worker, and
+//! may send a last step back to the worker's queue.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use alang_interp::Expansions;
 
 use crate::debug::Sessions;
+use crate::pool::Pool;
 use alang_store::Codebase;
 use alang_syntax::Diagnostic;
 use serde_json::Value;
@@ -33,6 +36,10 @@ pub struct State {
     /// Bumped by every change to the image ([`State::changed`]); a debug session started at
     /// another generation is stale (A20).
     pub generation: u64,
+    /// The eval pool: where `Answer::Later` work runs.
+    pub pool: Pool,
+    /// The number of requests the worker has taken: the last one's `seq` (C5 plan, A8).
+    pub seq: u64,
 }
 
 /// The environment variable that sets [`State::check_time`], in milliseconds.
@@ -61,11 +68,57 @@ impl State {
     }
 }
 
-type Job = Box<dyn FnOnce(&mut State) -> Reply + Send>;
+/// What a request's job on the worker gives back (C5 plan A1).
+pub enum Answer {
+    /// The reply.
+    Now(Reply),
+    /// The reply comes from this, on a pool thread; the worker takes the next request.
+    Later(Deferred),
+}
+
+/// Work a request hands to the pool: it runs off the worker.
+pub type Deferred = Box<dyn FnOnce() -> Done + Send>;
+
+/// How pooled work ends (C5 plan B6).
+pub enum Done {
+    /// The reply.
+    Reply(Reply),
+    /// A last step that needs the codebase (locating a fault): it goes to the back of the
+    /// worker's queue, and its value is the reply.
+    OnWorker(Box<dyn FnOnce(&mut State) -> Reply + Send>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// The eval pool's size (default: `ALANG_EVAL_THREADS`, else `pool::default_slots`).
+    pub eval_slots: Option<usize>,
+}
+
+type Job = Box<dyn FnOnce(&mut State) -> Answer + Send>;
+type ReplyTo = tokio::sync::oneshot::Sender<Reply>;
+
+/// What the worker's queue carries.
+enum Msg {
+    Job(Job, ReplyTo),
+    /// The last `Worker` handle is gone: the worker thread ends.
+    Stop,
+}
+
+/// The handles' shared sender. The worker (and pooled work sending a last step back) holds
+/// senders of its own, so the queue never closes by itself: the last handle stops it.
+struct Inner {
+    tx: mpsc::Sender<Msg>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Stop);
+    }
+}
 
 #[derive(Clone)]
 pub struct Worker {
-    tx: mpsc::Sender<(Job, tokio::sync::oneshot::Sender<Reply>)>,
+    inner: Arc<Inner>,
 }
 
 /// The worker thread's stack: the checker needs about 4 MB per 1000 levels of nesting.
@@ -83,10 +136,55 @@ fn internal(msg: impl Into<String>) -> Vec<Diagnostic> {
     vec![Diagnostic::new("internal", msg)]
 }
 
+/// The `internal` reply for a caught panic.
+pub(crate) fn crashed(p: &(dyn std::any::Any + Send)) -> Vec<Diagnostic> {
+    internal(format!(
+        "the server recovered from a crash: {}",
+        panic_message(p)
+    ))
+}
+
+/// Runs `job` on the worker. `route` catches a tool's panics itself (so that they are logged);
+/// this catches the rest.
+fn serve(st: &mut State, own: &mpsc::Sender<Msg>, job: Job, reply: ReplyTo) {
+    let answer = catch_unwind(AssertUnwindSafe(|| job(st)))
+        .unwrap_or_else(|p| Answer::Now(Err(crashed(&*p))));
+    match answer {
+        Answer::Now(r) => {
+            let _ = reply.send(r);
+        }
+        Answer::Later(work) => {
+            let own = own.clone();
+            // If the thread can't start, `reply` is dropped and the caller gets "the worker
+            // dropped the request".
+            let _ = st.pool.spawn(move || {
+                match catch_unwind(AssertUnwindSafe(work))
+                    .unwrap_or_else(|p| Done::Reply(Err(crashed(&*p))))
+                {
+                    Done::Reply(r) => {
+                        let _ = reply.send(r);
+                    }
+                    Done::OnWorker(last) => {
+                        // If the worker has stopped, `reply` is dropped with the message.
+                        let job: Job = Box::new(move |st| Answer::Now(last(st)));
+                        let _ = own.send(Msg::Job(job, reply));
+                    }
+                }
+            });
+        }
+    }
+}
+
 impl Worker {
     /// Opens (or creates) the codebase at `path` on the worker thread.
     pub fn open(path: PathBuf) -> Result<Worker, Diagnostic> {
-        let (tx, rx) = mpsc::channel::<(Job, tokio::sync::oneshot::Sender<Reply>)>();
+        Worker::open_with(path, Options::default())
+    }
+
+    /// `open`, with `opts`.
+    pub fn open_with(path: PathBuf, opts: Options) -> Result<Worker, Diagnostic> {
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let own = tx.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("alang-worker".into())
@@ -119,6 +217,8 @@ impl Worker {
                             check_time: check_time_from_env(),
                             debug: Sessions::default(),
                             generation: 0,
+                            pool: Pool::new(opts.eval_slots),
+                            seq: 0,
                         }
                     }
                     Err(d) => {
@@ -126,42 +226,131 @@ impl Worker {
                         return;
                     }
                 };
-                for (job, reply) in rx {
-                    // `dispatch` catches a tool's panic itself (so that it is logged); this
-                    // catches the rest.
-                    let r = catch_unwind(AssertUnwindSafe(|| job(&mut st))).unwrap_or_else(|p| {
-                        Err(internal(format!(
-                            "the server recovered from a crash: {}",
-                            panic_message(&*p)
-                        )))
-                    });
-                    let _ = reply.send(r);
+                for msg in rx {
+                    match msg {
+                        Msg::Job(job, reply) => serve(&mut st, &own, job, reply),
+                        Msg::Stop => break,
+                    }
                 }
             })
             .map_err(|e| Diagnostic::new("internal", format!("cannot start the worker: {e}")))?;
         ready_rx
             .recv()
             .map_err(|_| Diagnostic::new("internal", "the worker died"))??;
-        Ok(Worker { tx })
+        Ok(Worker {
+            inner: Arc::new(Inner { tx }),
+        })
+    }
+
+    fn send(&self, f: Job) -> Result<tokio::sync::oneshot::Receiver<Reply>, Vec<Diagnostic>> {
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        self.inner
+            .tx
+            .send(Msg::Job(f, rtx))
+            .map_err(|_| internal("the worker is gone"))?;
+        Ok(rrx)
+    }
+
+    /// Runs `f` on the worker and waits for its reply, which may come later from the pool.
+    pub async fn request(&self, f: impl FnOnce(&mut State) -> Answer + Send + 'static) -> Reply {
+        self.send(Box::new(f))?
+            .await
+            .unwrap_or_else(|_| Err(internal("the worker dropped the request")))
+    }
+
+    /// Blocking variant of `request`, for tests and the CLI.
+    pub fn request_blocking(&self, f: impl FnOnce(&mut State) -> Answer + Send + 'static) -> Reply {
+        self.send(Box::new(f))?
+            .blocking_recv()
+            .unwrap_or_else(|_| Err(internal("the worker dropped the request")))
     }
 
     /// Runs `f` on the worker and waits for its reply.
     pub async fn call(&self, f: impl FnOnce(&mut State) -> Reply + Send + 'static) -> Reply {
-        let (rtx, rrx) = tokio::sync::oneshot::channel();
-        if self.tx.send((Box::new(f), rtx)).is_err() {
-            return Err(internal("the worker is gone"));
-        }
-        rrx.await
-            .unwrap_or_else(|_| Err(internal("the worker dropped the request")))
+        self.request(move |st| Answer::Now(f(st))).await
     }
 
     /// Blocking variant for tests and the CLI.
     pub fn call_blocking(&self, f: impl FnOnce(&mut State) -> Reply + Send + 'static) -> Reply {
-        let (rtx, rrx) = tokio::sync::oneshot::channel();
-        if self.tx.send((Box::new(f), rtx)).is_err() {
-            return Err(internal("the worker is gone"));
-        }
-        rrx.blocking_recv()
-            .unwrap_or_else(|_| Err(internal("the worker dropped the request")))
+        self.request_blocking(move |st| Answer::Now(f(st)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    thread_local! {
+        /// Dropped when its thread ends: a test's view of the worker thread's life.
+        static ALIVE: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("alang-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A receiver that disconnects when `w`'s thread ends.
+    fn watch(w: &Worker) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        w.call_blocking(move |_| {
+            ALIVE.with(|a| *a.borrow_mut() = Some(tx));
+            Ok(Value::Null)
+        })
+        .unwrap();
+        rx
+    }
+
+    #[test]
+    fn the_worker_thread_ends_with_its_last_handle() {
+        let dir = temp("stop");
+        let w = Worker::open(dir.join("code.db")).unwrap();
+        let alive = watch(&w);
+        let other = w.clone();
+        drop(w);
+        // A handle remains: the worker still answers.
+        assert_eq!(
+            alive.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert_eq!(
+            other.call_blocking(|_| Ok(Value::Bool(true))).unwrap(),
+            true
+        );
+        drop(other);
+        assert_eq!(
+            alive.recv_timeout(Duration::from_secs(30)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn later_work_replies_from_the_pool_or_from_the_worker() {
+        let dir = temp("later");
+        let w = Worker::open(dir.join("code.db")).unwrap();
+        let r = w.request_blocking(|_| Answer::Later(Box::new(|| Done::Reply(Ok(Value::from(1))))));
+        assert_eq!(r.unwrap(), 1);
+        let r = w.request_blocking(|st| {
+            st.generation = 7;
+            Answer::Later(Box::new(|| {
+                Done::OnWorker(Box::new(|st| Ok(Value::from(st.generation))))
+            }))
+        });
+        assert_eq!(r.unwrap(), 7);
+        // A panic in pooled work is an `internal` reply, and the worker carries on.
+        let r = w.request_blocking(|_| Answer::Later(Box::new(|| panic!("pooled"))));
+        assert!(r.unwrap_err()[0].message.contains("pooled"));
+        let alive = watch(&w);
+        drop(w);
+        assert_eq!(
+            alive.recv_timeout(Duration::from_secs(30)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

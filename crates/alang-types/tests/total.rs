@@ -310,6 +310,62 @@ fn a_positive_recursive_type_is_not_negative() {
     assert_eq!(type_of(src, "head"), "(-> Stream Int)");
 }
 
+// For negativity only, a mutable cell's parameter counts as covariant: a knot through the heap
+// needs a stored function, and reading one from the heap already has div.
+#[test]
+fn a_self_reference_inside_a_ref_is_not_negative() {
+    // `Option` is the built-in `(data (Option a) (None) (Some a))`.
+    let src = "(data Node (Node Int (Ref (Option Node))))\n\
+         (def val (fn (n) (match n ((Node v _) v))))";
+    assert_eq!(type_of(src, "val"), "(-> Node Int)");
+    for cell in ["Array", "Chan", "Mutex"] {
+        let src = format!(
+            "(data Node (Node Int ({cell} Node)))\n(def val (fn (n) (match n ((Node v _) v))))"
+        );
+        assert_eq!(type_of(&src, "val"), "(-> Node Int)", "{cell}");
+    }
+}
+
+#[test]
+fn a_self_reference_under_an_arrow_inside_a_ref_is_negative() {
+    let src = "(data N (N (Ref (-> N Int))))\n(def k (fn (n) (match n ((N _) 0))))";
+    assert_eq!(type_of(src, "k"), "(-> N (! [div] Int))");
+}
+
+#[test]
+fn the_negative_match_mismatch_explains_itself() {
+    let ds = check_program(
+        &Env::new(),
+        &parse_program(
+            "(data Rec (R (-> Rec (! [] Int))))\n\
+             (def b : (-> Rec (! [] Int)) (fn (r) (match r ((R _) 0))))",
+        )
+        .unwrap(),
+    )
+    .expect_err("a closed [] row lacks div");
+    assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:?}");
+    assert!(
+        ds[0].hint.as_deref().is_some_and(
+            |h| h.contains("`Rec` is a negative data type") && h.contains("assume-total")
+        ),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn reading_functions_through_with_mutex_or_await_diverges() {
+    let src = "(def lock (fn (m) (with-mutex m (fn (g) (Pair g (g 1))))))\n\
+         (def wait (fn (t) ((await t) 1)))";
+    for (name, ty) in types(src) {
+        assert!(ty.contains("div"), "{name} : {ty}");
+    }
+    let src = "(def lock (fn (m) (with-mutex m (fn (n) (Pair n (+ n 1))))))\n\
+         (def wait (fn (t) (+ 1 (await t))))";
+    for (name, ty) in types(src) {
+        assert!(!ty.contains("div"), "{name} : {ty}");
+    }
+}
+
 // Totality checker corner cases.
 #[test]
 fn partial_application_of_a_member_diverges() {

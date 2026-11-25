@@ -271,14 +271,12 @@ fn ctor_arrow_effect(sig: &SType, path: &AstPath) -> Option<Diagnostic> {
 /// negative).
 type Variance = (bool, bool);
 
-/// Built-in type constructors' parameter variances. Mutable or shared cells are invariant: a
-/// value goes in and comes out.
-fn builtin_variance(name: &str) -> Variance {
-    match name {
-        "Ref" | "Array" | "Chan" | "Mutex" => (true, true),
-        _ => (true, false),
-    }
-}
+/// Built-in type constructors' parameter variances, for the negativity check only. Every one is
+/// covariant, mutable or shared cells (`Ref`, `Array`, `Chan`, `Mutex`) included, though a value
+/// goes in and comes out: a knot through the heap needs a stored function, and reading one back
+/// already has `div` (`Checker::decide_heap_reads`). An arrow inside a cell keeps its own
+/// polarity, so `(Ref (-> N Int))` in `N` is still negative.
+const BUILTIN_VARIANCE: Variance = (true, false);
 
 /// Calls `on_con(name, negative)` for every type constructor occurring in `t`, and
 /// `on_gen(i, negative)` for every `Gen(i)`, where `negative` says the occurrence is left of an
@@ -301,7 +299,7 @@ fn occurrences(
             for (i, x) in xs.iter().enumerate() {
                 let (pos, neg) = match variances.get(n) {
                     Some(v) => v.get(i).copied().unwrap_or((true, true)),
-                    None if BUILTIN_TYPES.iter().any(|(b, _)| b == n) => builtin_variance(n),
+                    None if BUILTIN_TYPES.iter().any(|(b, _)| b == n) => BUILTIN_VARIANCE,
                     None => (true, true),
                 };
                 if pos {

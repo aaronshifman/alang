@@ -130,3 +130,41 @@ fn a_stored_negative_data_type_is_negative_when_loaded() {
     assert_eq!(c.ls("w").unwrap()[0].type_text, "(-> Rec (! [div] Int))");
     assert_eq!(c.ls("hd").unwrap()[0].type_text, "(-> Stream Int)");
 }
+
+const CELLS: &str = "(def ints : (Ref Int) (ref 0))\n\
+     (def cell : (Ref (-> Int (! [st] Int))) (ref (fn (x) x)))";
+
+#[test]
+fn a_caller_moves_with_div_when_its_callee_reads_a_function_from_the_heap() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(CELLS).unwrap();
+    c.define("(def f (fn (x) (let ((u (ref-get ints))) (+ x 1))))\n(def g (fn (x) (f x)))")
+        .unwrap();
+    assert_eq!(c.ls("g").unwrap()[0].type_text, "(-> Int (! [st] Int))");
+    let up = c
+        .update("f", "(def f (fn (x) (let ((u (ref-get cell))) (+ x 1))))")
+        .unwrap();
+    assert!(up.todo.is_empty(), "{:?}", up.todo);
+    assert!(up.moved.iter().any(|m| m.name == "g"), "{:?}", up.moved);
+    assert_eq!(c.ls("g").unwrap()[0].type_text, "(-> Int (! [st div] Int))");
+}
+
+#[test]
+fn a_closed_caller_goes_to_todo_when_its_callee_reads_a_function_from_the_heap() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(CELLS).unwrap();
+    c.define(
+        "(def f (fn (x) (let ((u (ref-get ints))) (+ x 1))))\n\
+         (def g : (-> Int (! [st] Int)) (fn (x) (f x)))",
+    )
+    .unwrap();
+    let up = c
+        .update("f", "(def f (fn (x) (let ((u (ref-get cell))) (+ x 1))))")
+        .unwrap();
+    let g = up
+        .todo
+        .iter()
+        .find(|t| t.name == "g")
+        .expect("g is in todo");
+    assert!(g.reason.contains("type.effect_mismatch"), "{}", g.reason);
+}

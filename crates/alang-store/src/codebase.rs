@@ -223,13 +223,114 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
         .collect();
     let mut view = load_view(conn, &exclude).map_err(one)?;
     view.env.assumed = assumed.iter().cloned().collect();
-    let checked = check_program(&view.env, &forms)?;
-    let batch = hash_batch(&checked, &forms, &view).map_err(|e| one(hash_error(e)))?;
+    // Data types first, then the code against them, so a batch type that is structurally one
+    // already stored (or another of the batch) is that type (`share_data`). If the data types
+    // alone do not check, the whole batch is checked at once, for the usual diagnostics.
+    let (data, code): (Vec<TopLevel>, Vec<TopLevel>) = forms
+        .iter()
+        .cloned()
+        .partition(|f| matches!(f, TopLevel::Data(_)));
+    let staged = match check_program(&view.env, &data) {
+        Ok(cd) => hash_batch(&cd, &data, &view).ok().map(|hd| (cd, hd)),
+        Err(_) => None,
+    };
+    let Some((checked_data, hashed_data)) = staged else {
+        let checked = check_program(&view.env, &forms)?;
+        let batch = hash_batch(&checked, &forms, &view).map_err(|e| one(hash_error(e)))?;
+        return Ok(Prepared {
+            forms,
+            checked,
+            batch,
+        });
+    };
+    share_data(&mut view, checked_data.env, &hashed_data);
+    let checked = check_program(&view.env, &code)?;
+    let mut batch = hash_batch(&checked, &code, &view).map_err(|e| one(hash_error(e)))?;
+    batch.data_names = hashed_data.data_names;
+    batch.data_groups = hashed_data.data_groups;
     Ok(Prepared {
         forms,
         checked,
         batch,
     })
+}
+
+/// Puts a batch's checked data types (`env`, hashed as `hashed`) into `view` as if stored.
+/// Structurally identical data types share a member (names are not hashed), so a batch type
+/// whose member the view already knows by a current name, or that another batch type with a
+/// name earlier in sort order shares, becomes an alias of that type, as `load_view`
+/// does for stored names: the batch's code then has the very type its other users have.
+fn share_data(view: &mut View, mut env: alang_types::Env, hashed: &HashedBatch) {
+    let mut names: Vec<&(String, Hash, u32)> = hashed.data_names.iter().collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    let mut aliases: Vec<(String, MemberRef, Vec<String>)> = Vec::new();
+    for (n, h, i) in names {
+        let m = MemberRef { hash: *h, idx: *i };
+        match view.data_names.get(&m) {
+            // Only a current name: an old version (`Name#hash`) is not what the batch means.
+            Some(c) if !c.contains('#') => {
+                let Some(alang_types::TypeInfo::Data(d)) = env.types.remove(n) else {
+                    continue;
+                };
+                let ctors: Vec<String> = d.ctors.iter().map(|c| c.name.clone()).collect();
+                for c in &ctors {
+                    env.ctors.remove(c);
+                }
+                // `alias` qualifies constructor names relative to the type's namespace.
+                let ns = alang_syntax::namespace_of(n);
+                let rel = ctors
+                    .iter()
+                    .map(
+                        |c| match c.strip_prefix(ns).and_then(|r| r.strip_prefix('.')) {
+                            Some(r) if !ns.is_empty() => r.to_string(),
+                            _ => c.clone(),
+                        },
+                    )
+                    .collect();
+                renamed.insert(n.clone(), c.clone());
+                aliases.push((n.clone(), m, rel));
+            }
+            _ => {
+                view.data_names.insert(m, n.clone());
+                view.data.insert(n.clone(), m);
+            }
+        }
+    }
+    // A batch type that mentions an aliased one names its canonical type.
+    if !renamed.is_empty() {
+        for info in env.types.values_mut() {
+            if let alang_types::TypeInfo::Data(d) = info {
+                for c in &mut d.ctors {
+                    c.fields = c.fields.iter().map(|t| rename_cons(t, &renamed)).collect();
+                    c.result = c.result.iter().map(|t| rename_cons(t, &renamed)).collect();
+                    c.scheme.ty = rename_cons(&c.scheme.ty, &renamed);
+                }
+            }
+        }
+    }
+    view.env = env;
+    for (n, m, ctors) in aliases {
+        view.alias(&n, m, &ctors);
+    }
+}
+
+/// `t` with the data types named in `map` renamed.
+fn rename_cons(t: &alang_types::Ty, map: &HashMap<String, String>) -> alang_types::Ty {
+    use alang_types::Ty;
+    match t {
+        Ty::Con(n, args) => Ty::Con(
+            map.get(n).cloned().unwrap_or_else(|| n.clone()),
+            args.iter().map(|a| rename_cons(a, map)).collect(),
+        ),
+        Ty::Fun(a, e, r) => Ty::Fun(
+            Box::new(rename_cons(a, map)),
+            Box::new(rename_cons(e, map)),
+            Box::new(rename_cons(r, map)),
+        ),
+        Ty::Row(l, tail) => Ty::Row(*l, tail.as_ref().map(|t| Box::new(rename_cons(t, map)))),
+        other => other.clone(),
+    }
 }
 
 /// Fails with `store.too_deep` (or `internal`, for any other decoding failure) unless every

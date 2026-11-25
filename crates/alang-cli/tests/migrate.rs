@@ -457,3 +457,39 @@ fn a_current_image_with_an_assumption_and_a_pure_user_migrates() {
     assert_eq!(c.assumptions().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The guide's own `List` is structurally std's `List`, so it shares that type's member. An
+/// image that passes one to a std function migrates: the import checks the user's `List` as
+/// std's type, as the image did (std's names are the library's, user code prints its own).
+#[test]
+fn a_users_list_shared_with_std_migrates() {
+    let d = temp("shared-list");
+    let old = d.join("old.alang");
+    let o = old.to_str().unwrap();
+    let a = d.join("a.al");
+    std::fs::write(&a, "(data (List a) (Nil) (Cons a (List a)))\n").unwrap();
+    let b = d.join("b.al");
+    std::fs::write(
+        &b,
+        "(def four (lib.std.list.length (Cons 1 (Cons 2 (Nil)))))\n",
+    )
+    .unwrap();
+    for f in [&a, &b] {
+        let out = alang(&["define", "--codebase", o, f.to_str().unwrap()]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let c = Codebase::open(&new).unwrap();
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+    assert_eq!(
+        c.view("lib.std.list.length").unwrap().item.type_text,
+        "(forall (a) (-> (List a) Int))"
+    );
+    let out = alang(&["eval", "--codebase", new.to_str().unwrap(), "four"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2 : Int");
+}

@@ -226,31 +226,16 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     // Derived from the constructors, as when the types were checked from source.
     let loaded: Vec<String> = closure.iter().map(|m| data_names[m].clone()).collect();
     alang_types::mark_negative(&mut env, &loaded);
-    // Structurally identical data types share a member (names are not hashed), which the
-    // environment knows by one name. Its other current names are aliases of that type: they
-    // and their constructors resolve to it, so code written with either name works.
-    let mut aliases: Vec<(String, MemberRef)> = Vec::new();
+    let mut aliases: Vec<(String, MemberRef, Vec<String>)> = Vec::new();
     for (n, m) in &cur_data {
-        let canonical = &data_names[m];
-        if canonical == n {
-            continue;
+        if data_names[m] != *n {
+            let ctors = data_groups[&m.hash][m.idx as usize]
+                .ctors
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            aliases.push((n.clone(), *m, ctors));
         }
-        let Some(info) = env.types.get(canonical).cloned() else {
-            continue;
-        };
-        let ctor_name = ctor_namer(n);
-        for (i, c) in data_groups[&m.hash][m.idx as usize]
-            .ctors
-            .iter()
-            .enumerate()
-        {
-            env.ctors
-                .entry(ctor_name(&c.name))
-                .or_insert_with(|| (canonical.clone(), i));
-        }
-        drop(ctor_name);
-        env.types.entry(n.clone()).or_insert(info);
-        aliases.push((n.clone(), *m));
     }
     for (n, m) in &cur_terms {
         let def = &term_groups[&m.hash][m.idx as usize];
@@ -266,16 +251,44 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     for name in crate::assume::active(conn)? {
         env.assume_total(&name);
     }
-    Ok(View {
+    let mut view = View {
         env,
-        data: data_names
-            .iter()
-            .map(|(m, n)| (n.clone(), *m))
-            .chain(aliases)
-            .collect(),
+        data: data_names.iter().map(|(m, n)| (n.clone(), *m)).collect(),
         terms: cur_terms.into_iter().collect(),
         data_names,
-    })
+    };
+    for (n, m, ctors) in aliases {
+        view.alias(&n, m, &ctors);
+    }
+    Ok(view)
+}
+
+impl View {
+    /// Makes `name` another name of data member `m`, which the environment knows by its
+    /// canonical name: structurally identical data types share a member (names are not
+    /// hashed), so `name` and its constructors (`ctors`, relative to `name`'s namespace)
+    /// resolve to that type, and code written with either name works. Does nothing when `m` is
+    /// not in the environment.
+    pub(crate) fn alias(&mut self, name: &str, m: MemberRef, ctors: &[String]) {
+        let Some(canonical) = self.data_names.get(&m).cloned() else {
+            return;
+        };
+        if canonical == name {
+            return;
+        }
+        let Some(info) = self.env.types.get(&canonical).cloned() else {
+            return;
+        };
+        let ctor_name = ctor_namer(name);
+        for (i, c) in ctors.iter().enumerate() {
+            self.env
+                .ctors
+                .entry(ctor_name(c))
+                .or_insert_with(|| (canonical.clone(), i));
+        }
+        self.env.types.entry(name.to_string()).or_insert(info);
+        self.data.entry(name.to_string()).or_insert(m);
+    }
 }
 
 /// The scheme of `def` (a member of term group `group`), with type variables named `a`, `b`, …

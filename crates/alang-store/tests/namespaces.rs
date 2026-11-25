@@ -1096,4 +1096,42 @@ fn every_name_of_a_shared_data_member_works() {
     let env = c.env().unwrap();
     assert!(env.types.contains_key("bb.Box") && env.ctors.contains_key("bb.Box"));
     assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+    // Export and import: every source in one batch, where both types are new.
+    let srcs = c.sources().unwrap();
+    let texts: Vec<&str> = srcs.iter().map(|s| s.source.as_str()).collect();
+    let mut c2 = cb();
+    c2.define_batches(&texts).unwrap();
+    assert!(c2.todo().unwrap().is_empty(), "{:?}", c2.todo().unwrap());
+    for n in ["aa.Box", "bb.Box", "one", "two"] {
+        assert_eq!(
+            c2.view(n).unwrap().item.hash,
+            c.view(n).unwrap().item.hash,
+            "{n}"
+        );
+    }
+}
+
+/// A batch type that is structurally a stored one is that type within the batch too, so the
+/// batch's code can pass its values to the stored type's users.
+#[test]
+fn a_batch_type_shares_a_stored_types_member_at_once() {
+    let mut c = cb();
+    c.define(
+        "(namespace aa)\n(data (List a) (Nil) (Cons a (List a)))\n\
+         (def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))",
+    )
+    .unwrap();
+    c.define(
+        "(data (List a) (Nil) (Cons a (List a)))\n\
+         (data Wrap (Wrap (List Int)))\n\
+         (def three (aa.length (Cons 1 (Cons 2 (Cons 3 (Nil))))))\n\
+         (def unwrap (fn (w) (match w ((Wrap xs) (aa.length xs)))))\n\
+         (def four (+ 1 (unwrap (Wrap (Cons 1 (Nil))))))",
+    )
+    .unwrap();
+    assert_eq!(
+        c.view("List").unwrap().item.hash,
+        c.view("aa.List").unwrap().item.hash
+    );
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
 }

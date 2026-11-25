@@ -1,6 +1,7 @@
 //! Paused debug sessions (debugger spec §3): a program runs on its own thread with a
 //! `DebugHook` that pauses before source nodes and serves commands while paused.
 
+mod evaluate;
 mod hook;
 mod inspect;
 mod maps;
@@ -11,12 +12,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use alang_lower::{Lowered, Program};
-use alang_store::Hash;
+use alang_store::{Binder, Hash, NodeId};
 use alang_syntax::Diagnostic;
 
 use crate::budget::{Config, Fault};
 use crate::heap::Heap;
 use crate::value::Word;
+use evaluate::EvalRequest;
 use hook::{Cmd, Reply};
 
 pub use maps::Maps;
@@ -117,6 +119,14 @@ pub struct Report {
     pub stop: Stop,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// Where a frame is, for typing an expression there (`Codebase::debug_probe`): its member
+/// (`None`: the evaluated expression) and its node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSite {
+    pub member: Option<(Hash, u32)>,
+    pub node: NodeId,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -231,6 +241,32 @@ impl Session {
     /// it raised (`Stop::Fault { last: true }` from a scope's close): its thread has exited.
     pub fn frames(&mut self) -> Result<Vec<TaskFrames>, DebugError> {
         self.ask(Cmd::Frames)
+    }
+
+    /// Where frame `frame` (from the innermost) of `task` (default: the paused task) is: what
+    /// `debug_eval` needs to type an expression there (A18).
+    pub fn frame_site(&mut self, task: Option<u32>, frame: usize) -> Result<FrameSite, DebugError> {
+        self.ask(|reply| Cmd::Site(task, frame, reply))
+    }
+
+    /// Runs `ext` (a `lower_extension` of `program()` whose entry is a `Probe`'s def) applied to
+    /// the frame's binders `scope` (the probe's), in the paused heap (A14), refusing effects
+    /// (A15). Returns the value, printed (at most 10 000 bytes). The session is left as it
+    /// was; the sub-run's steps do not count against it.
+    pub fn eval(
+        &mut self,
+        task: Option<u32>,
+        frame: usize,
+        ext: Program,
+        scope: Vec<(Binder, String, bool)>,
+    ) -> Result<String, DebugError> {
+        let req = Box::new(EvalRequest {
+            task,
+            frame,
+            ext,
+            scope,
+        });
+        self.ask(|reply| Cmd::Eval(req, reply))
     }
 
     /// Ends the session and stops its thread.

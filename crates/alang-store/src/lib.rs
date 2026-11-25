@@ -16,6 +16,7 @@ mod libs;
 mod locks;
 mod notes;
 mod prelude;
+mod probe;
 mod props;
 mod refs;
 mod rename;
@@ -39,6 +40,7 @@ pub use libs::{Bundle, Changed, DepEntry, Lib, Listing, Manifest, Removed, Upgra
 pub use locks::{Lock, LockState, LockView};
 pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
 pub use prelude::prelude_hash;
+pub use probe::{Probe, ProbeAt};
 pub use props::{Implementation, PropInfo};
 pub use srcmap::{SourceMap, abbreviate};
 pub use view::ctor_namer;

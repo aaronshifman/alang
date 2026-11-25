@@ -1,99 +1,13 @@
 //! Paused debug sessions: start, step, next, finish and continue, breakpoints and frames
 //! (debugger spec §3).
-use std::sync::Arc;
+mod common;
+
 use std::time::Duration;
 
 use alang_interp::debug::*;
 use alang_interp::*;
 use alang_store::Codebase;
-
-/// A session over `expr` in a codebase with `defs`.
-fn session(defs: &str, expr: &str) -> (Session, Report) {
-    session_with(defs, expr, long(), IDLE)
-}
-
-/// `session` with its own run limits and idle timeout.
-fn session_with(defs: &str, expr: &str, config: Config, idle: Duration) -> (Session, Report) {
-    let (_, s, r) = session_in(codebase(defs), expr, config, idle);
-    (s, r)
-}
-
-/// `session`, also returning the codebase.
-fn session_cb(defs: &str, expr: &str) -> (Codebase, Session, Report) {
-    session_in(codebase(defs), expr, long(), IDLE)
-}
-
-/// The default run limits with a timeout no test reaches.
-fn long() -> Config {
-    Config {
-        timeout: Duration::from_secs(300),
-        ..Config::default()
-    }
-}
-
-fn codebase(defs: &str) -> Codebase {
-    let mut cb = Codebase::open_in_memory().unwrap();
-    cb.define(defs).unwrap();
-    cb
-}
-
-/// A session over `expr` in `cb`.
-fn session_in(
-    cb: Codebase,
-    expr: &str,
-    config: Config,
-    idle: Duration,
-) -> (Codebase, Session, Report) {
-    let cx = cb.eval_context().unwrap();
-    let (d, e) = alang_syntax::parse_eval(expr).unwrap();
-    let e = cx.resolve_expr(&d, &e).unwrap();
-    let def = cx
-        .convert(&alang_types::check_expr(cx.env(), &e).unwrap())
-        .unwrap();
-    let prog = prepare(
-        &cb,
-        &cx,
-        &def,
-        Phase::Eval,
-        &config,
-        &mut Budget::new(&config),
-        &mut CapturedIo::default(),
-        &mut Expansions::default(),
-    )
-    .unwrap();
-    let maps = Maps::build(&cb, &prog, Some((expr, &def)));
-    drop(cx);
-    let (s, r) = Session::start(Start {
-        prog: Arc::new(prog),
-        maps: Arc::new(maps),
-        config,
-        args: None,
-        hold: false,
-        idle,
-    });
-    (cb, s, r)
-}
-
-fn at(r: &Report) -> String {
-    match &r.stop {
-        Stop::Paused(l) => l.render(),
-        Stop::Returned { value, location } => format!(
-            "returned {} {}",
-            value.as_deref().unwrap_or("-"),
-            location.render()
-        ),
-        Stop::Value(v) => format!("value {v}"),
-        Stop::Exited(n) => format!("exit {n}"),
-        Stop::Fault { code, location, .. } => format!(
-            "fault {code} {}",
-            location.as_ref().map(|l| l.render()).unwrap_or_default()
-        ),
-    }
-}
-
-fn steps(s: &mut Session, modes: &[Mode]) -> Vec<String> {
-    modes.iter().map(|m| at(&s.step(*m).unwrap())).collect()
-}
+use common::*;
 
 const F: &str = "(def f (fn (x) (if (< x 2) x (+ (f (- x 1)) 1))))";
 
@@ -311,13 +225,9 @@ fn finish_from_a_task_s_first_frame_reports_no_value_at_the_next_stop() {
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
 }
 
-fn member(cb: &Codebase, name: &str) -> (alang_store::Hash, u32) {
-    cb.eval_context().unwrap().resolver().term(name).unwrap()
-}
-
 #[test]
 fn a_breakpoint_stops_on_every_entry() {
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         "(def g (fn (n) (* n 2)))\n(def f (fn (x) (+ (g x) (g 1))))",
         "(f 5)",
     );
@@ -331,7 +241,7 @@ fn a_breakpoint_stops_on_every_entry() {
 
 #[test]
 fn a_disabled_breakpoint_no_longer_stops() {
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         "(def g (fn (n) (* n 2)))\n(def f (fn (x) (+ (g x) (g 1))))",
         "(f 5)",
     );
@@ -344,7 +254,7 @@ fn a_disabled_breakpoint_no_longer_stops() {
 
 #[test]
 fn a_breakpoint_stops_on_tail_recursive_entries() {
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         "(def count (fn (n acc) (if (< n 1) acc (count (- n 1) (+ acc 1)))))",
         "(count 2 0)",
     );
@@ -359,7 +269,7 @@ fn a_breakpoint_stops_on_tail_recursive_entries() {
 
 #[test]
 fn a_breakpoint_on_a_constant_stops_in_its_initializer() {
-    let (cb, mut s, _) = session_cb("(def k (+ 1 2))\n(def f (fn (x) (+ x k)))", "(f 1)");
+    let (cb, mut s, _, _) = session_cb("(def k (+ 1 2))\n(def f (fn (x) (+ x k)))", "(f 1)");
     assert!(s.set_break(member(&cb, "k"), true).unwrap());
     assert_eq!(
         steps(&mut s, &[Mode::Continue, Mode::Continue]),
@@ -369,7 +279,7 @@ fn a_breakpoint_on_a_constant_stops_in_its_initializer() {
 
 #[test]
 fn breakpoints_on_namespaced_and_library_members() {
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         "(namespace geo)\n(def area (fn (w h) (* w h)))",
         "(geo.area 2 3)",
     );
@@ -381,7 +291,7 @@ fn breakpoints_on_namespaced_and_library_members() {
     let bundle = lib.pack("mylib", None, Some("1.0.0")).unwrap();
     let mut cb = Codebase::open_in_memory().unwrap();
     cb.install(&bundle, None, "test").unwrap();
-    let (cb, mut s, _) = session_in(cb, "(+ 0 (tri 2))", long(), IDLE);
+    let (cb, mut s, _, _) = session_in(cb, "(+ 0 (tri 2))", long(), IDLE);
     assert!(s.set_break(member(&cb, "lib.mylib.tri"), true).unwrap());
     assert_eq!(
         steps(&mut s, &[Mode::Continue, Mode::Continue]),
@@ -391,7 +301,7 @@ fn breakpoints_on_namespaced_and_library_members() {
 
 #[test]
 fn a_breakpoint_on_an_unreached_member_is_accepted() {
-    let (cb, mut s, _) = session_cb("(def g (fn (n) n))\n(def h (fn (n) (+ n 1)))", "(g 1)");
+    let (cb, mut s, _, _) = session_cb("(def g (fn (n) n))\n(def h (fn (n) (+ n 1)))", "(g 1)");
     assert!(!s.set_break(member(&cb, "h"), true).unwrap());
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 1"]);
 }
@@ -399,7 +309,7 @@ fn a_breakpoint_on_an_unreached_member_is_accepted() {
 #[test]
 fn frames_show_locations_and_locals_by_source_name() {
     // Non-tail calls throughout, so every frame is still there.
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         "(def g (fn (n) (* n 2)))\n(def f (fn (x) (let ((y (+ x 1))) (+ 0 (g y)))))",
         "(+ 0 (f 5))",
     );
@@ -429,7 +339,7 @@ fn frames_show_locations_and_locals_by_source_name() {
 
 #[test]
 fn large_values_are_cut() {
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         "(data L (N) (C Int L))\n(def up (fn (n acc) (if (< n 1) acc (up (- n 1) (C n acc)))))\n(def g (fn (l) l))",
         "(g (up 500 (N)))",
     );
@@ -442,7 +352,7 @@ fn large_values_are_cut() {
 #[test]
 fn a_moved_pointer_local_is_not_read() {
     // `s` is consumed by the call to g (its last use), so f's frame no longer owns it.
-    let (cb, mut sess, _) = session_cb(
+    let (cb, mut sess, _, _) = session_cb(
         "(def g (fn (t) (string-length t)))\n(def f (fn (s) (+ 0 (g s))))",
         "(+ 0 (f \"abc\"))",
     );
@@ -461,7 +371,7 @@ fn a_moved_pointer_local_is_not_read() {
 
 #[test]
 fn frames_at_a_fault_are_intact() {
-    let (_, mut s, _) = session_cb("(def d (fn (x) (/ 10 x)))", "(+ 0 (d 0))");
+    let (_, mut s, _, _) = session_cb("(def d (fn (x) (/ 10 x)))", "(+ 0 (d 0))");
     let r = s.step(Mode::Continue).unwrap();
     assert!(matches!(r.stop, Stop::Fault { last: true, .. }), "{r:?}");
     let ts = s.frames().unwrap();
@@ -473,7 +383,7 @@ fn frames_at_a_fault_are_intact() {
 #[test]
 fn frames_list_every_live_task() {
     // The child sleeps first, so the entry task is parked in `await` when the child reaches f.
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         F,
         "(scope (fn (sc) (let ((t (spawn sc (fn () (let ((z (sleep 10))) (f 1)))))) \
          (let ((u (string-append \"a\" \"b\"))) (let ((n (await t))) (+ n (string-length u)))))))",
@@ -506,7 +416,7 @@ fn frames_list_every_live_task() {
 #[test]
 fn closures_show_captured_locals_only() {
     // The lambda captures x but not y.
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         "(def g (fn (n) (* n 2)))\n\
          (def f (fn (x y) (let ((h (fn (z) (+ 0 (g (+ x z)))))) (+ y (h 1)))))",
         "(+ 0 (f 5 7))",
@@ -533,7 +443,7 @@ fn a_frame_keeps_its_innermost_32_locals() {
         .collect::<Vec<_>>()
         .join(" ");
     let defs = format!("(def g (fn (n) n))\n(def f (fn (x) (let ({lets}) (+ 0 (g a33)))))");
-    let (cb, mut s, _) = session_cb(&defs, "(+ 0 (f 0))");
+    let (cb, mut s, _, _) = session_cb(&defs, "(+ 0 (f 0))");
     s.set_break(member(&cb, "g"), true).unwrap();
     s.step(Mode::Continue).unwrap();
     let names: Vec<String> = s.frames().unwrap()[0].frames[1]
@@ -547,7 +457,7 @@ fn a_frame_keeps_its_innermost_32_locals() {
 
 #[test]
 fn frames_at_a_returned_stop_are_at_the_call() {
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         "(def g (fn (n) (* n 2)))\n(def f (fn (x) (let ((y (g x))) (+ y 1))))",
         "(f 5)",
     );
@@ -562,7 +472,7 @@ fn frames_at_a_returned_stop_are_at_the_call() {
 
 #[test]
 fn an_ended_session_has_no_frames_or_breakpoints() {
-    let (cb, mut s, _) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
+    let (cb, mut s, _, _) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
     let g = member(&cb, "g");
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
     assert_eq!(s.frames().unwrap_err(), DebugError::Ended);
@@ -571,7 +481,7 @@ fn an_ended_session_has_no_frames_or_breakpoints() {
 
 #[test]
 fn deep_stacks_are_elided_in_the_middle() {
-    let (cb, mut s, _) = session_cb(
+    let (cb, mut s, _, _) = session_cb(
         "(def bottom (fn (z) z))\n(def down (fn (n) (if (< n 1) (+ 0 (bottom 0)) (+ 0 (down (- n 1))))))",
         "(+ 0 (down 100))",
     );

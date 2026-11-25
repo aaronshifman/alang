@@ -25,11 +25,9 @@ const LOCAL_BYTES: usize = 200;
 const MOVED: &str = "<moved>";
 
 /// A binder in scope at a frame's node that the frame holds.
-#[expect(dead_code, reason = "debug_eval (Task 10) passes binders by var")]
 pub(super) struct Local {
     pub(super) binder: Binder,
     pub(super) name: String,
-    pub(super) var: Var,
     /// `None`: a reference the frame no longer owns (moved or freed).
     pub(super) word: Option<Word>,
 }
@@ -41,7 +39,7 @@ fn kept(n: usize, i: usize) -> bool {
 }
 
 /// Task `t`'s frames, outermost first: the machine's while it runs, its own otherwise.
-fn task_frames<'m>(m: &'m Machine, t: TaskId) -> &'m [Frame] {
+pub(super) fn task_frames<'m>(m: &'m Machine, t: TaskId) -> &'m [Frame] {
     if t == m.cur {
         &m.frames
     } else {
@@ -124,12 +122,7 @@ pub(super) fn locals(
                 Decoded::Ptr(_) if !owned.contains(&var) => None,
                 _ => Some(w),
             };
-            Some(Local {
-                binder,
-                name,
-                var,
-                word,
-            })
+            Some(Local { binder, name, word })
         })
         .collect()
 }

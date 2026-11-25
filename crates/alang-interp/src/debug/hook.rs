@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use alang_lower::{BlockId, Fun, FunId, Var};
 use alang_store::{NO_NODE, NodeId, SourceMap};
 
+use super::evaluate::EvalRequest;
 use super::inspect::resting_point;
-use super::{DebugError, Location, Maps, Mode, Report, Start, Stop, TaskFrames};
+use super::{DebugError, FrameSite, Location, Maps, Mode, Report, Start, Stop, TaskFrames};
 use crate::budget::{Budget, Config, Fault};
 use crate::locate::trace_lines;
 use crate::machine::{CapturedIo, Hook, Io, Machine, Outcome, Ret};
@@ -30,6 +31,10 @@ pub(crate) enum Cmd {
     Break(FunId, bool, Reply<()>),
     /// Every live task's frames.
     Frames(Reply<Vec<TaskFrames>>),
+    /// Where a frame is, for typing an expression there: task (default: the paused one), frame.
+    Site(Option<u32>, usize, Reply<FrameSite>),
+    /// Evaluates a probe in a frame.
+    Eval(Box<EvalRequest>, Reply<String>),
     End,
 }
 
@@ -83,6 +88,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
     let mut io = SharedIo(out.clone());
     let mut budget = Budget::new(&config);
     let mut hook = DebugHook {
+        config: config.clone(),
         maps,
         cmds,
         reply: Some(first),
@@ -135,6 +141,8 @@ pub(super) struct Point {
 }
 
 pub(crate) struct DebugHook {
+    /// The run's limits; `debug_eval`'s sub-runs get the same.
+    pub(super) config: Config,
     pub(super) maps: Arc<Maps>,
     cmds: Receiver<Cmd>,
     /// Where the next stop goes: the reply of the step command that resumed the run.
@@ -205,6 +213,16 @@ impl DebugHook {
                 }
                 Ok(Cmd::Frames(reply)) => {
                     let _ = reply.send(Ok(self.frames(m)));
+                }
+                Ok(Cmd::Site(task, frame, reply)) => {
+                    let _ = reply.send(self.site(m, task, frame));
+                }
+                Ok(Cmd::Eval(req, reply)) => {
+                    let started = Instant::now();
+                    let r = self.eval(m, *req);
+                    // An eval runs while the program is paused.
+                    m.budget.shift(started.elapsed());
+                    let _ = reply.send(r);
                 }
                 Ok(Cmd::End) | Err(_) => return Err(ended()),
             }

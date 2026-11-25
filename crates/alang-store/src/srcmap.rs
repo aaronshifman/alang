@@ -20,7 +20,7 @@ const TEXT_WIDTH: usize = 40;
 
 /// One step from a surface expression to a child, named as its path segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Seg {
+pub(crate) enum Seg {
     Head,
     Arg(u32),
     FnBody,
@@ -200,6 +200,46 @@ fn step(e: &Expr, seg: Seg) -> Option<&Expr> {
         (Expr::Splice(e), Seg::Spliced) => e,
         _ => return None,
     })
+}
+
+/// `step`, for changing the child.
+fn step_mut(e: &mut Expr, seg: Seg) -> Option<&mut Expr> {
+    Some(match (e, seg) {
+        (Expr::App(f, _), Seg::Head) => f,
+        (Expr::App(_, args) | Expr::Ctor(_, args), Seg::Arg(i)) => args.get_mut(i as usize)?,
+        (Expr::Fn(_, b), Seg::FnBody) => b,
+        (Expr::Let(bs, _), Seg::Bind(i)) => &mut bs.get_mut(i as usize)?.1,
+        (Expr::Let(_, b), Seg::LetBody) => b,
+        (Expr::If(c, _, _), Seg::Cond) => c,
+        (Expr::If(_, t, _), Seg::Then) => t,
+        (Expr::If(_, _, e), Seg::Else) => e,
+        (Expr::Match(s, _), Seg::Scrutinee) => s,
+        (Expr::Match(_, arms), Seg::Rhs(i)) => &mut arms.get_mut(i as usize)?.rhs,
+        (Expr::The(_, e), Seg::Expr) => e,
+        (Expr::Quote(e), Seg::Quoted) => e,
+        (Expr::Splice(e), Seg::Spliced) => e,
+        _ => return None,
+    })
+}
+
+/// Replaces the expression `steps` lead to from `e` with `f` of it. False when they lead
+/// nowhere.
+pub(crate) fn replace_at(e: &mut Expr, steps: &[Seg], f: impl FnOnce(Expr) -> Expr) -> bool {
+    let mut cur = e;
+    for &seg in steps {
+        match step_mut(cur, seg) {
+            Some(c) => cur = c,
+            None => return false,
+        }
+    }
+    let old = std::mem::replace(cur, Expr::Lit(Lit::Unit));
+    *cur = f(old);
+    true
+}
+
+/// The path `steps` lead to from `root`.
+pub(crate) fn path_at(root: AstPath, steps: &[Seg]) -> AstPath {
+    steps.iter().fold(root, |p, s| apply(p, *s))
 }
 
 fn apply(p: AstPath, seg: Seg) -> AstPath {
@@ -504,6 +544,12 @@ impl SourceMap {
                 .fold(self.root_path.clone(), |p, s| apply(p, *s)),
             None => self.root_path.clone(),
         }
+    }
+
+    /// The steps from the walked root expression to node `n`'s surface expression (through a
+    /// spec property's wrapper, unlike `path`).
+    pub(crate) fn steps(&self, n: NodeId) -> Vec<Seg> {
+        steps_to(&self.surf, self.nodes[n as usize].surf)
     }
 
     /// The surface expression node `n` came from.

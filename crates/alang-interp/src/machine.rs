@@ -365,6 +365,9 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) liveness: HashMap<FunId, Rc<Vec<BTreeSet<Var>>>>,
     /// The serial the next frame gets.
     pub(crate) next_serial: u64,
+    /// `debug_eval`'s sub-run (A15): effects fault, and so do st writes to objects in slots
+    /// below this watermark (those that existed before the sub-run). `None` in ordinary runs.
+    pub(crate) pure: Option<usize>,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -425,6 +428,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             max_tasks: config.max_tasks,
             liveness: HashMap::new(),
             next_serial: 0,
+            pure: None,
         }
     }
 
@@ -578,7 +582,7 @@ impl<'p> Machine<'p, '_, '_> {
         t.resume.is_none() && t.unwinding.is_none() && !self.frames.is_empty()
     }
 
-    fn release_globals(&mut self) -> Result<(), Fault> {
+    pub(crate) fn release_globals(&mut self) -> Result<(), Fault> {
         for g in std::mem::take(&mut self.globals) {
             if let GState::Done(w) = g {
                 self.heap.dec(w)?;
@@ -742,6 +746,9 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn op(&mut self, dst: Var, op: &'p Op) -> Result<Step, Fault> {
+        if let (Some(old), Op::Prim { prim, args }) = (self.pure, op) {
+            self.check_pure(*prim, args, old)?;
+        }
         let v = match op {
             Op::Const(c) => self.constant(c),
             Op::Alloc { ctor, fields } => {
@@ -886,6 +893,33 @@ impl<'p> Machine<'p, '_, '_> {
         };
         self.set(dst, v);
         Ok(Step::Go)
+    }
+
+    /// Refuses `prim` in a pure sub-run (A15): io and async primitives always, st writes to an
+    /// object in a slot below `old`.
+    #[cold]
+    fn check_pure(&self, prim: Prim, args: &[Var], old: usize) -> Result<(), Fault> {
+        use Prim::*;
+        let refused = match prim {
+            Print | Println | Eprint | Eprintln | ReadLine | ReadFile | WriteFile | AppendFile
+            | ListDir | FileInfo | Args | EnvVar | Cwd | WallMs | Exit => Some("performs io"),
+            Sleep | NowMs | Scope | Spawn | Await | Cancel | Timeout | Race | Yield | Chan
+            | Send | Recv | Close | Mutex | WithMutex => Some("is async"),
+            ArraySet | ArrayPush | RefSet => Heap::slot(self.get(args[0]))
+                .is_some_and(|i| i < old)
+                .then_some("writes to state made outside the expression"),
+            _ => None,
+        };
+        match refused {
+            Some(why) => Err(Fault::new(
+                "debug.eval_effect",
+                format!(
+                    "`{}` {why}; debug_eval only runs pure expressions",
+                    prim.name()
+                ),
+            )),
+            None => Ok(()),
+        }
     }
 
     fn term(&mut self, t: &'p Term) -> Result<Step, Fault> {

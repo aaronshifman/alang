@@ -175,6 +175,21 @@ pub(crate) fn with_self(target: &str, ty: &SType, body: &Expr) -> Expr {
     )
 }
 
+/// The expression a stored property form is checked as, and the root its check is at: a law's
+/// body, a `refines` law's elaboration, or a spec's (single) property wrapped by `with_self`.
+pub(crate) fn property_expr(env: &Env, form: &Form) -> Res<(Expr, String)> {
+    match form {
+        Form::Law(l) => Ok((l.body.clone(), format!("{}/body", l.name))),
+        Form::Refines(r) => Ok((elaborate_refines(env, r)?.expr, r.name.clone())),
+        Form::Spec(s) if s.props.len() == 1 => {
+            let p = &s.props[0];
+            let root = format!("{}/body", prop_name(&s.name, &p.name));
+            Ok((with_self(&s.name, &s.ty, &p.body), root))
+        }
+        _ => Err(vec![internal("not a stored property's form")]),
+    }
+}
+
 /// Replaces the path prefix `from` (a whole number of segments) with `to`.
 fn reroot(ds: Vec<Diagnostic>, from: &str, to: &str) -> Vec<Diagnostic> {
     ds.into_iter()

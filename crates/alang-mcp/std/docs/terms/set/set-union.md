@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @ba90d54585bdba2b661358e484e1e476f833b1a6bcd66d5b6a22a0220828d630.0
-Folds b's elements into a: O(m log (n + m)) for m elements in b, so pass the smaller set second. set-diff also walks b; set-inter walks a.
+## #1 2026-11-25T00:00:00Z @1d11614ec3ad18878aed8047a83fdf2ed290e5ab42dd6d5153b477f48d766db3.0
+(set-union a b) walks b, adding each of its m elements to a: O(m log (n + m)), so pass the smaller set second.

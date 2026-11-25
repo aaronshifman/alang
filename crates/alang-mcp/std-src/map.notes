@@ -1,5 +1,5 @@
 == map.Map
-A weight-balanced binary search tree (Adams; delta 3, ratio 2), keys ordered by the builtin `compare`; each node stores its subtree's size. Build maps with map-empty, map-put and map-from-list rather than the constructors: an arbitrary MapNode tree is not a valid map. `eq` (and `compare`, `hash`, `show`) on maps is structural on the tree, so two maps with the same bindings built in a different order can differ under `eq`; compare (map-to-list a) with (map-to-list b) instead.
+A weight-balanced binary search tree (Adams; delta 3, ratio 2), keys ordered by the builtin `compare`; each node stores its subtree's size. Build maps with map-empty, map-put and map-from-list rather than the constructors: an arbitrary MapNode tree is not a valid map. `eq` (and `compare`, `hash`, `show`) on maps is structural on the tree, so two maps with the same bindings built in a different order can differ under `eq`; compare (map-to-list a) with (map-to-list b) instead. map-put and map-update on a key already bound keep the stored key and change only the value; a key holding an Array or Ref is ordered by its contents when it goes in, so mutating it afterwards breaks the map's ordering (use immutable keys).
 
 == map.map-update
 (map-update f m k) calls f once, with (Some v) when k is bound to v and (None) when it is not; (Some w) binds k to w, (None) removes k. map-put and map-remove are map-update with a constant f. O(log n).
@@ -8,4 +8,4 @@ A weight-balanced binary search tree (Adams; delta 3, ratio 2), keys ordered by 
 Calls f in ascending key order: (map-fold f init m) is (f (... (f init k1 v1) ...) kn vn). map-to-list, map-keys and map-values are folds, so they are ascending too.
 
 == map.map-from-list
-A later pair for the same key wins: (map-from-list (Cons (Pair 1 "a") (Cons (Pair 1 "b") (Nil)))) binds 1 to "b". O(n log n).
+A later pair for the same key wins: (map-from-list (Cons (Pair 1 "a") (Cons (Pair 1 "b") (Nil)))) binds 1 to "b". O(n log n). Each put costs about 1000 to 1500 interpreter steps at a few thousand keys, so within eval's default budget of 10000000 steps map-from-list builds a map of about 6000 pairs given in ascending key order (the most rotations) or about 8500 in scrambled order; pass a larger max_steps for more.

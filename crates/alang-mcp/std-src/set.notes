@@ -2,4 +2,10 @@
 A std.map from the elements to unit, so elements are ordered by the builtin `compare` and add, remove and has are O(log n). `eq` (and `compare`, `hash`, `show`) on sets is structural on the tree, so two sets with the same elements built in a different order can differ under `eq`; compare (set-to-list a) with (set-to-list b) instead.
 
 == set.set-union
-Folds b's elements into a: O(m log (n + m)) for m elements in b, so pass the smaller set second. set-diff also walks b; set-inter walks a.
+(set-union a b) walks b, adding each of its m elements to a: O(m log (n + m)), so pass the smaller set second.
+
+== set.set-inter
+(set-inter a b) walks a, keeping the elements b has: O(n log m) for n elements in a and m in b, so pass the smaller set first.
+
+== set.set-diff
+(set-diff a b) walks b, removing each of its m elements from a: O(m log n), so it is cheapest when b is small.

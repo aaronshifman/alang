@@ -78,8 +78,10 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "map.map-update",
         "lib.std.map.map-update/body/fn-body/arm[1]/rhs/let-body/else/else/arm[1]/rhs/arg[1]",
         "- k2\n+ k",
-        "equivalent: the branch runs only when (compare k k2) is 0, and compare is 0 only on \
-         equal values (it orders even -0.0 and 0.0 apart), so k and k2 are the same value",
+        "equivalent for immutable keys: the branch runs only when (compare k k2) is 0, which \
+         is exactly when (eq k k2). They differ only for an Array or Ref key (compared by \
+         contents, with identity): the stored k2 is kept, as the map.Map note says. \
+         Properties cannot generate an Array or Ref, so no property can tell them apart",
     ),
 ];
 
@@ -87,7 +89,6 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
 const LAW_TARGETS: &[(&str, &str)] = &[
     ("int.pow-is-repeated-multiplication", "int.internal.pow-up"),
     ("map.internal.ops-stay-valid", "map.internal.balance"),
-    ("map.internal.ops-stay-valid", "map.internal.balance-l"),
     ("map.internal.ops-stay-valid", "map.internal.glue"),
     ("map.internal.ops-stay-valid", "map.internal.heavy"),
     ("map.internal.ops-stay-valid", "map.internal.min-view"),

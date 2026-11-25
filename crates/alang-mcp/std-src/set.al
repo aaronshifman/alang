@@ -14,7 +14,8 @@
   ((Cons y r) (let ((c (compare x y)))
     (if (< c 0) (Cons x xs) (if (eq c 0) xs (Cons y (internal.insert x r)))))))))
 (def internal.sorted-dedup (fn (xs) (fold (fn (acc x) (internal.insert x acc)) (Nil) xs)))
-(def internal.member (fn (x xs) (any (fn (y) (eq y x)) xs)))
+; Elements are told apart by `compare`, as in the set.
+(def internal.member (fn (x xs) (any (fn (y) (eq (compare y x) 0)) xs)))
 (def internal.ascending (fn (xs) (match xs ((Nil) true)
   ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (< (compare x y) 0) (internal.ascending r) false)))))))
 ; std.map.internal.valid is private to std.map: here a valid set lists its elements strictly
@@ -41,7 +42,7 @@
 (spec set-remove : (forall (a) (-> (Set a) a (! [] (Set a))))
   (prop present (fn (xs x ys) (let ((zs (append xs (Cons x ys))))
     (internal.agrees (set-remove (set-from-list zs) x)
-                     (filter (fn (y) (not (eq y x))) (internal.sorted-dedup zs)))))))
+                     (filter (fn (y) (not (eq (compare y x) 0))) (internal.sorted-dedup zs)))))))
 (def set-remove (fn (s x) (match s ((SetOf m) (SetOf (map-remove m x))))))
 
 (spec set-has : (forall (a) (-> (Set a) a (! [] Bool)))

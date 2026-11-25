@@ -9,15 +9,16 @@
 
 ; ---------------------------------------------------------------- models for the properties
 
-; Sorted association lists: the model of a map. Each is plain structural recursion.
+; Sorted association lists: the model of a map. Each is plain structural recursion, and keys
+; are told apart by `compare`, as in the map.
 (def internal.alist-put (fn (xs k v) (match xs ((Nil) (Cons (Pair k v) (Nil)))
   ((Cons p r) (match p ((Pair j w) (let ((c (compare k j)))
     (if (< c 0) (Cons (Pair k v) xs)
       (if (eq c 0) (Cons (Pair k v) r) (Cons p (internal.alist-put r k v)))))))))))
 (def internal.alist-remove (fn (xs k) (match xs ((Nil) xs)
-  ((Cons p r) (match p ((Pair j _) (if (eq k j) r (Cons p (internal.alist-remove r k)))))))))
+  ((Cons p r) (match p ((Pair j _) (if (eq (compare k j) 0) r (Cons p (internal.alist-remove r k)))))))))
 (def internal.alist-get (fn (xs k) (match xs ((Nil) (None))
-  ((Cons p r) (match p ((Pair j w) (if (eq k j) (Some w) (internal.alist-get r k))))))))
+  ((Cons p r) (match p ((Pair j w) (if (eq (compare k j) 0) (Some w) (internal.alist-get r k))))))))
 (def internal.alist-from-list (fn (kvs)
   (fold (fn (xs p) (match p ((Pair k v) (internal.alist-put xs k v)))) (Nil) kvs)))
 (def internal.alist-update (fn (f xs k) (match (f (internal.alist-get xs k))
@@ -30,12 +31,16 @@
 (def internal.count (fn (m) (match m ((MapLeaf) 0)
   ((MapNode _ _ _ l r) (+ 1 (+ (internal.count l) (internal.count r)))))))
 (def internal.shaped (fn (m) (match m ((MapLeaf) true)
-  ((MapNode s _ _ l r) (let ((sl (internal.count l)) (sr (internal.count r)))
-    (if (eq s (+ 1 (+ sl sr)))
-        (if (if (<= (+ sl sr) 1) true (if (<= sl (* 3 sr)) (<= sr (* 3 sl)) false))
-            (if (internal.shaped l) (internal.shaped r) false)
-            false)
-        false))))))
+  ((MapNode s _ _ l r) (let ((sl (internal.count l))
+                             (sr (internal.count r))
+                             (sized (eq s (+ 1 (+ sl sr))))
+                             (few (<= (+ sl sr) 1))
+                             (left-ok (<= sl (* 3 sr)))
+                             (right-ok (<= sr (* 3 sl))))
+    (all (fn (b) b) (Cons sized
+                    (Cons (if few true (if left-ok right-ok false))
+                    (Cons (internal.shaped l)
+                    (Cons (internal.shaped r) (Nil)))))))))))
 (def internal.inorder (fn (m acc) (match m ((MapLeaf) acc)
   ((MapNode _ k _ l r) (internal.inorder l (Cons k (internal.inorder r acc)))))))
 (def internal.ascending (fn (ks) (match ks ((Nil) true)
@@ -81,41 +86,42 @@
 
 ; ---------------------------------------------------------------- balancing (Adams)
 
-; Adams' single-insert/delete balance with delta = 3, ratio = 2. The rotations take the heavy
-; side already taken apart, so every match below has only reachable arms (an arm no input
-; reaches would hide its mutants).
+; Adams' single-insert/delete balance with delta = 3, ratio = 2.
 (def internal.node (fn (k v l r) (MapNode (+ 1 (+ (map-size l) (map-size r))) k v l r)))
 ; Whether a side of size a outweighs one of size b: a > 3 * b, unless the sides hold one
 ; binding between them (a > 3 * b with a + b >= 2 is the same as a > 3 * b with a >= 2).
-(def internal.heavy (fn (a b) (if (< a 2) false (> a (* 3 b)))))
-; k v l over r = (MapNode _ k2 v2 rl rr), r too heavy: a single rotation when rl is small
-; next to rr (rl < 2 * rr), else a double one through rl.
-(def internal.rotate-l (fn (k v l k2 v2 rl rr) (match rl
-  ((MapNode _ k3 v3 rll rlr)
-    (if (< (map-size rl) (* 2 (map-size rr)))
-        (internal.node k2 v2 (internal.node k v l rl) rr)
-        (internal.node k3 v3 (internal.node k v l rll) (internal.node k2 v2 rlr rr))))
-  ; rl is empty only when r holds 2 and l none (r is balanced and outweighs l).
-  ((MapLeaf) (internal.node k2 v2 (internal.node k v (MapLeaf) (MapLeaf)) rr)))))
-; The mirror image: l = (MapNode _ k2 v2 ll lr) too heavy over k v r.
-(def internal.rotate-r (fn (k2 v2 ll lr k v r) (match lr
-  ((MapNode _ k3 v3 lrl lrr)
-    (if (< (map-size lr) (* 2 (map-size ll)))
-        (internal.node k2 v2 ll (internal.node k v lr r))
-        (internal.node k3 v3 (internal.node k2 v2 ll lrl) (internal.node k v lrr r))))
-  ((MapLeaf) (internal.node k2 v2 ll (internal.node k v (MapLeaf) (MapLeaf)))))))
-; The left half of balance: l too heavy rotates right, else a plain node.
-(def internal.balance-l (fn (k v l r) (match l
-  ((MapNode _ k2 v2 ll lr) (if (internal.heavy (map-size l) (map-size r))
-                               (internal.rotate-r k2 v2 ll lr k v r)
-                               (internal.node k v l r)))
-  ((MapLeaf) (internal.node k v l r)))))
-; A node from l and r that were balanced before one of them gained or lost one binding.
-(def internal.balance (fn (k v l r) (match r
-  ((MapNode _ k2 v2 rl rr) (if (internal.heavy (map-size r) (map-size l))
-                               (internal.rotate-l k v l k2 v2 rl rr)
-                               (internal.balance-l k v l r)))
-  ((MapLeaf) (internal.balance-l k v l r)))))
+; The usual answer, no, takes one comparison.
+(def internal.heavy (fn (a b) (if (> a (* 3 b)) (>= a 2) false)))
+; k v l r with r too heavy: a single rotation when r's left rl is small next to its right rr
+; (rl < 2 * rr), else a double one through rl.
+(def internal.rotate-l (fn (k v l r) (match r
+  ((MapNode _ k2 v2 rl rr) (match rl
+    ((MapNode _ k3 v3 rll rlr)
+      (if (< (map-size rl) (* 2 (map-size rr)))
+          (internal.node k2 v2 (internal.node k v l rl) rr)
+          (internal.node k3 v3 (internal.node k v l rll) (internal.node k2 v2 rlr rr))))
+    ; rl is empty only when r holds 2 and l none (r is balanced and outweighs l). The leaves
+    ; are literal so that swapping l and rl (both empty here) is not a mutant.
+    ((MapLeaf) (internal.node k2 v2 (internal.node k v (MapLeaf) (MapLeaf)) rr))))
+  ; Unreachable: r outweighs l, so it is not empty. A constant body has no mutants.
+  ((MapLeaf) (MapLeaf)))))
+; The mirror image: l too heavy.
+(def internal.rotate-r (fn (k v l r) (match l
+  ((MapNode _ k2 v2 ll lr) (match lr
+    ((MapNode _ k3 v3 lrl lrr)
+      (if (< (map-size lr) (* 2 (map-size ll)))
+          (internal.node k2 v2 ll (internal.node k v lr r))
+          (internal.node k3 v3 (internal.node k2 v2 ll lrl) (internal.node k v lrr r))))
+    ; Literal leaves, as in rotate-l.
+    ((MapLeaf) (internal.node k2 v2 ll (internal.node k v (MapLeaf) (MapLeaf))))))
+  ; Unreachable, as in rotate-l.
+  ((MapLeaf) (MapLeaf)))))
+; A node from l and r that were balanced before one of them gained or lost one binding. The
+; sizes are read once: balance runs at every level of every update.
+(def internal.balance (fn (k v l r) (let ((sl (map-size l)) (sr (map-size r)))
+  (if (internal.heavy sr sl) (internal.rotate-l k v l r)
+    (if (internal.heavy sl sr) (internal.rotate-r k v l r)
+      (MapNode (+ 1 (+ sl sr)) k v l r))))))
 ; The least binding of m and m without it.
 (def internal.min-view (fn (m) (match m ((MapLeaf) (None))
   ((MapNode _ k v l r) (match (internal.min-view l)
@@ -155,15 +161,11 @@
 ; ---------------------------------------------------------------- update, put, remove
 
 (spec map-update : (forall (k v e) (-> (-> (Option v) (! e (Option v))) (Map k v) k (! e (Map k v))))
-  ; f takes Some to Some or None, and None to Some.
-  (prop present (fn (as k v bs) (let ((kvs (append as (Cons (Pair k v) bs)))
-                                      (f (fn (o) (match o ((Some v) (if (> v 0) (Some (- v 1)) (None))) ((None) (Some 7))))))
-    (internal.agrees (map-update f (map-from-list kvs) k)
-                     (internal.alist-update f (internal.alist-from-list kvs) k)))))
   ; f takes None to None (and Some to Some).
   (prop keeps (fn (kvs k) (let ((f (fn (o) (match o ((Some v) (Some (+ v 1))) ((None) (None))))))
     (internal.agrees (map-update f (map-from-list kvs) k)
                      (internal.alist-update f (internal.alist-from-list kvs) k)))))
+  ; f takes Some to Some or None, and None to Some; small keys make k present half the time.
   (prop small (fn (kvs k) (let ((kvs (internal.small kvs)) (k (% k 5))
                                 (f (fn (o) (match o ((Some v) (if (> v 0) (Some (- v 1)) (None))) ((None) (Some 7))))))
     (internal.agrees (map-update f (map-from-list kvs) k)
@@ -226,20 +228,24 @@
 ; ---------------------------------------------------------------- balancing, under mutation
 
 ; The balancing helpers have no specs of their own; the gate mutates each of them under this
-; law (LAW_TARGETS). It checks the boundary shapes, then puts the generated bindings (and
-; the same keys ascending, which rotates on almost every put), removes about half of them and
-; ks, and checks that every map on the way is valid and holds the model's bindings.
+; law (LAW_TARGETS). It puts the generated bindings (and the same keys ascending, which
+; rotates on almost every put), removes about half of them and ks, and checks that every map
+; on the way is valid and holds the model's bindings. When ks is empty (about one trial in
+; ten) it also checks the exact boundary shapes, which are the same on every trial.
 (law internal.ops-stay-valid (fn (kvs ks)
   (let ((m (map-from-list kvs))
         (xs (internal.alist-from-list kvs))
         (gone (append ks (map (fn (p) (match p ((Pair k _) k)))
                               (filter (fn (p) (match p ((Pair _ v) (< v 0)))) kvs))))
         (up (map (fn (p) (match p ((Pair k _) (Pair k k)))) xs))
-        (n (map-from-list up)))
-    (if (all (fn (c) (match c ((Pair ops pre) (eq (internal.preorder (internal.run ops)) pre))))
-             (internal.shapes))
-    (if (internal.agrees m xs)
-    (if (internal.agrees (fold map-remove m gone) (fold internal.alist-remove xs gone))
-    (if (internal.agrees n up)
-        (internal.agrees (fold map-remove n gone) (fold internal.alist-remove up gone))
-        false) false) false) false))))
+        (n (map-from-list up))
+        (shapes (match ks
+                  ((Nil) (all (fn (c) (match c ((Pair ops pre) (eq (internal.preorder (internal.run ops)) pre))))
+                              (internal.shapes)))
+                  (_ true))))
+    (all (fn (b) b) (Cons shapes
+                    (Cons (internal.agrees m xs)
+                    (Cons (internal.agrees (fold map-remove m gone) (fold internal.alist-remove xs gone))
+                    (Cons (internal.agrees n up)
+                    (Cons (internal.agrees (fold map-remove n gone) (fold internal.alist-remove up gone))
+                    (Nil))))))))))

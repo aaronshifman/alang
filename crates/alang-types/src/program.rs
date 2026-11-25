@@ -6,7 +6,8 @@ use alang_syntax::{AstPath, DefDecl, Diagnostic, Expr, Pattern, TopLevel};
 
 use crate::annot::{Holes, VarKind, annotation};
 use crate::errors::{
-    duplicate_labels, not_first_order, not_sendable, unhandled_effect, user_effect_in_task,
+    duplicate_labels, not_first_order, not_sendable, unhandled_effect, unify_error,
+    user_effect_in_task,
 };
 use crate::print::{Namer, type_text};
 
@@ -129,6 +130,9 @@ fn check_expr_watch(
     ck.tvs
         .merge_nested(env, &ty)
         .map_err(|e| vec![duplicate_labels(&ck.tvs, &ty, e, &rpath)])?;
+    ck.tvs
+        .collapse_links(env, 0, &[ty.clone(), ck.eff.clone()])
+        .map_err(|(e, task, call, at)| vec![unify_error(&ck.tvs, &task, &call, e, &at)])?;
     // What evaluating the expression does; the rest of its row is closed before generalizing.
     let (effects, user, tail) = ck.tvs.row_parts(&ck.eff);
     if !user.is_empty() {
@@ -680,7 +684,6 @@ fn close_group(
 ) {
     let env = ck.env;
     let names: HashSet<String> = members.iter().map(|(_, d)| d.name.clone()).collect();
-    task_row_fixpoint(ck, &names, failed, errs);
     // Heap reads are decided before any row is closed or quantified.
     errs.extend(ck.decide_heap_reads(None));
     // References to members require their labels: add them until nothing changes
@@ -721,6 +724,19 @@ fn close_group(
     ck.handle_rows.clear();
     let conflicted: HashSet<String> = conflicts.iter().map(|(d, _)| d.clone()).collect();
     errs.extend(conflicts.into_iter().map(|(_, d)| d));
+    // Links whose rows are about to be quantified become sharing (H24).
+    let tys: Vec<Ty> = pending
+        .iter()
+        .filter(|p| names.contains(&p.name))
+        .map(|p| p.ty.clone())
+        .chain(names.iter().filter_map(|n| ck.eval_rows.get(n).cloned()))
+        .collect();
+    if let Err((e, task, call, at)) = ck.tvs.collapse_links(env, 0, &tys) {
+        errs.push(unify_error(&ck.tvs, &task, &call, e, &at));
+    }
+    // Then flags found late (collapsing can flag an annotation's row skolem) reach the
+    // group's uses.
+    task_row_fixpoint(ck, &names, failed, errs);
     for (_, d) in members {
         if let Some(row) = ck.eval_rows.remove(&d.name) {
             let (labels, user, tail) = ck.tvs.row_parts(&row);
@@ -859,7 +875,6 @@ fn task_row_fixpoint(
     failed: &HashSet<String>,
     errs: &mut Vec<Diagnostic>,
 ) {
-    let env = ck.env;
     let uses: Vec<crate::infer::Use> = ck
         .uses
         .iter()
@@ -869,50 +884,37 @@ fn task_row_fixpoint(
     if uses.is_empty() {
         return;
     }
-    let flag_of = |ck: &Checker, u: &crate::infer::Use, k: Option<u32>| TaskFlag {
-        origin: owner_name(ck, &u.owner),
-        shared: k.is_none(),
-    };
     loop {
         for u in &uses {
-            for (j, k) in scheme_of(ck, &u.owner).task_rows.clone() {
-                let links: Vec<Ty> = k
-                    .and_then(|k| u.rows.get(k as usize))
-                    .cloned()
-                    .into_iter()
-                    .collect();
-                let flag = flag_of(ck, u, k);
-                let Some(row) = u.rows.get(j as usize) else {
-                    continue;
-                };
-                // A violation is reported below.
-                if ck.tvs.require_task_row(row, &flag, &links).is_ok() {
-                    let _ = ck.tvs.flush_links(env);
+            let flag = TaskFlag {
+                origin: owner_name(ck, &u.owner),
+            };
+            for j in scheme_of(ck, &u.owner).task_rows.clone() {
+                if let Some(row) = u.rows.get(j as usize) {
+                    // A violation is reported below. Schemes hold no links (H24), so this
+                    // queues no inclusion.
+                    let _ = ck.tvs.require_task_row(row, &flag, &[]);
                 }
             }
         }
+        let flagged: Vec<(Owner, u32)> = ck
+            .row_owners
+            .iter()
+            .filter(|(r, _)| {
+                ck.tvs.is_task_row(&match **r {
+                    TvRef::Var(v) => Ty::Var(v),
+                    TvRef::Skolem(id) => Ty::Skolem(id, String::new()),
+                })
+            })
+            .flat_map(|(_, owners)| owners.iter().cloned())
+            .collect();
         let mut changed = false;
-        for (r, owners) in ck.row_owners.clone() {
-            let t = match r {
-                TvRef::Var(v) => Ty::Var(v),
-                TvRef::Skolem(id) => Ty::Skolem(id, String::new()),
-            };
-            if !ck.tvs.is_task_row(&t) {
-                continue;
-            }
-            for (owner, j, rows) in owners {
-                let pair = ck
-                    .tvs
-                    .task_rows_of(&rows)
-                    .into_iter()
-                    .find(|(i, _)| *i == j)
-                    .unwrap_or((j, None));
-                let sc = scheme_mut(ck, &owner);
-                if !sc.task_rows.iter().any(|(i, _)| *i == j) {
-                    sc.task_rows.push(pair);
-                    sc.task_rows.sort();
-                    changed = true;
-                }
+        for (owner, j) in flagged {
+            let sc = scheme_mut(ck, &owner);
+            if !sc.task_rows.contains(&j) {
+                sc.task_rows.push(j);
+                sc.task_rows.sort();
+                changed = true;
             }
         }
         if !changed {
@@ -920,14 +922,14 @@ fn task_row_fixpoint(
         }
     }
     for u in &uses {
-        for (j, k) in scheme_of(ck, &u.owner).task_rows.clone() {
-            if let Some(label) = u
+        for j in scheme_of(ck, &u.owner).task_rows.clone() {
+            if let Some((label, rigid)) = u
                 .rows
                 .get(j as usize)
                 .and_then(|r| ck.tvs.task_row_violation(r))
             {
                 let origin = owner_name(ck, &u.owner);
-                errs.push(user_effect_in_task(&origin, &label, k.is_none(), &u.path));
+                errs.push(user_effect_in_task(&origin, &label, rigid, &u.path));
             }
         }
     }

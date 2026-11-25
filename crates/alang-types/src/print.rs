@@ -363,13 +363,12 @@ impl Scheme {
             .enumerate()
             .map(|(i, v)| namer.claim(Key::Gen(i as u32), &v.name))
             .collect();
-        let ty = self.shared_ty();
-        name_skolems(&ty, &mut namer);
+        name_skolems(&self.ty, &mut namer);
         let flatten = mode == Mode::Display;
         let mut counts = HashMap::new();
-        count_rows(&ty, flatten, &mut counts);
+        count_rows(&self.ty, flatten, &mut counts);
         let mut p = Printer::new(&mut namer, mode, flatten, counts);
-        let body = surface_of(&ty, &mut p);
+        let body = surface_of(&self.ty, &mut p);
         names.extend(p.shown_row_gens);
         if names.is_empty() {
             body

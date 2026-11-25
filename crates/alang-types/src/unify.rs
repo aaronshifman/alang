@@ -3,7 +3,9 @@
 use std::rc::Rc;
 
 use crate::effects::{Labels, RowLabels};
-use crate::ty::{TaskFlag, TvId, Tvs, Ty, ULabel};
+use alang_syntax::AstPath;
+
+use crate::ty::{Link, TaskFlag, TvId, Tvs, Ty, ULabel};
 
 /// What unification needs to know about type constructors.
 pub trait ConInfo {
@@ -43,12 +45,12 @@ pub enum UnifyError {
     /// The innermost pair of effect rows that could not be made equal (zonked).
     EffectMismatch(Ty, Ty),
     /// A task row (H9) would hold the user label `label`: the thunk of `origin` runs on another
-    /// task, where no handler is installed. `shared`: the row is also the call's own (an
-    /// annotated wrapper, H23), so the label may come from the context.
+    /// task, where no handler is installed. With `rigid`, `label` names a rigid row variable
+    /// (that can't be required to hold no user label) instead.
     UserEffectInTask {
         origin: String,
         label: String,
-        shared: bool,
+        rigid: bool,
     },
 }
 
@@ -399,7 +401,6 @@ impl Tvs {
                 self.vars[v.0 as usize].links = links;
                 return Err(e);
             }
-            self.vars[v.0 as usize].links = links;
         }
         let level = self.vars[v.0 as usize].level;
         let row = if matches!(&row, Ty::Row(_, u, _) if !u.is_empty()) {
@@ -434,32 +435,27 @@ impl Tvs {
         &mut self,
         row: &Ty,
         flag: &TaskFlag,
-        links: &[Ty],
+        links: &[Link],
     ) -> Result<(), UnifyError> {
-        if let Some(label) = self.task_row_violation(row) {
+        if let Some((label, rigid)) = self.task_row_violation(row) {
             return Err(UnifyError::UserEffectInTask {
                 origin: flag.origin.clone(),
                 label,
-                shared: flag.shared,
+                rigid,
             });
         }
         let (labels, _, tail) = self.row_parts(row);
         let mut rigid = None;
         match &tail {
             Some(Ty::Var(t)) => {
-                // A link whose row ends in `t` already holds whatever `t` will.
-                let fresh: Vec<Ty> = links
-                    .iter()
-                    .filter(|l| self.row_parts(l).2.as_ref() != Some(&Ty::Var(*t)))
-                    .cloned()
-                    .collect();
-                let slot = &mut self.vars[t.0 as usize];
-                if slot.task_row.is_none() {
-                    slot.task_row = Some(flag.clone());
+                let t = *t;
+                if self.vars[t.0 as usize].task_row.is_none() {
+                    self.vars[t.0 as usize].task_row = Some(flag.clone());
                 }
-                for l in fresh {
-                    if !slot.links.contains(&l) {
-                        slot.links.push(l);
+                // A link whose row ends in `t` already holds whatever `t` will.
+                for l in links {
+                    if self.row_parts(&l.target).2 != Some(Ty::Var(t)) {
+                        self.link(t, l.target.clone(), l.at.clone());
                     }
                 }
             }
@@ -472,24 +468,82 @@ impl Tvs {
             }
             _ => {}
         }
-        for l in links {
-            if !labels.is_empty() || rigid.is_some() {
-                self.pending_links.push((labels, rigid.clone(), l.clone()));
+        if !labels.is_empty() || rigid.is_some() {
+            for l in links {
+                self.pending_links
+                    .push((labels, rigid.clone(), l.target.clone()));
             }
         }
         Ok(())
     }
 
-    /// The label that keeps `row` from being a task row: a user label, or the name of a rigid
-    /// tail that can't be flagged.
-    pub(crate) fn task_row_violation(&self, row: &Ty) -> Option<String> {
+    /// What keeps `row` from being a task row: a user label, or (`true`) the name of a rigid tail
+    /// that can't be flagged.
+    pub(crate) fn task_row_violation(&self, row: &Ty) -> Option<(String, bool)> {
         let (_, user, tail) = self.row_parts(row);
         match (user.first(), tail) {
-            (Some(u), _) => Some(u.name.clone()),
+            (Some(u), _) => Some((u.name.clone(), false)),
             (None, Some(Ty::Skolem(id, name))) if !self.skolems[id as usize].flaggable => {
-                Some(name)
+                Some((name, true))
             }
             _ => None,
+        }
+    }
+
+    /// Collapses the links that would otherwise be lost when the rows of `tys` created deeper
+    /// than `level` are quantified (H24): a link with its task row among them, or with its call
+    /// row among them while the task row lives on outside. Collapsing unifies the task row with
+    /// the call row (V3's sharing), which may make other rows quantified or task rows, so it
+    /// repeats until nothing changes. A link whose task row is neither (a thunk that reaches no
+    /// type, as at a direct `spawn` of a literal thunk) is left: its labels are already included.
+    /// On failure, the error, the two rows and where the link was made.
+    pub(crate) fn collapse_links(
+        &mut self,
+        info: &dyn ConInfo,
+        level: u32,
+        tys: &[Ty],
+    ) -> Result<(), (UnifyError, Ty, Ty, AstPath)> {
+        loop {
+            let vars = &self.vars;
+            self.linked.retain(|v| {
+                let slot = &vars[v.0 as usize];
+                slot.binding.is_none() && !slot.links.is_empty()
+            });
+            if self.linked.is_empty() {
+                return Ok(());
+            }
+            let mut quantified = Vec::new();
+            for t in tys {
+                self.free_row_vars(t, &mut quantified);
+            }
+            quantified.retain(|v| self.level(*v) > level);
+            let found = self.linked.iter().find_map(|&e| {
+                let e_in = quantified.contains(&e);
+                let e_outside = self.level(e) <= level;
+                self.vars[e.0 as usize]
+                    .links
+                    .iter()
+                    .position(|l| {
+                        let call_in = matches!(
+                            self.row_parts(&l.target).2,
+                            Some(Ty::Var(t)) if quantified.contains(&t)
+                        );
+                        e_in || (call_in && e_outside)
+                    })
+                    .map(|i| (e, i))
+            });
+            let Some((e, i)) = found else {
+                return Ok(());
+            };
+            let l = self.vars[e.0 as usize].links.remove(i);
+            // A link to a row ending in `e` itself holds already.
+            if self.row_parts(&l.target).2 == Some(Ty::Var(e)) {
+                continue;
+            }
+            let task = Ty::Var(e);
+            if let Err(err) = self.unify(info, &task, &l.target) {
+                return Err((err, task, l.target, l.at));
+            }
         }
     }
 

@@ -3,6 +3,8 @@
 use std::ops::Deref;
 use std::rc::Rc;
 
+use alang_syntax::AstPath;
+
 use crate::effects::Labels;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -125,33 +127,13 @@ pub struct Scheme {
     pub vars: Vec<SchemeVar>,
     /// How many `RowGen`s the body uses.
     pub rows: u32,
-    /// The task rows (H9, H23): `(j, k)` says `RowGen(j)` is the row of a thunk that runs on
-    /// another task, so it may hold no user label, and that its labels are included in
-    /// `RowGen(k)` (the row of the call that starts the task). `None`: no link, the thunk's
-    /// row is shared with the call's (an annotation). Sorted by `j`, one entry per `j`.
-    pub task_rows: Vec<(u32, Option<u32>)>,
+    /// The `RowGen`s that are task rows (H9): rows of thunks that run on another task, which
+    /// may hold no user label. Sorted, unique. A scheme never holds a link (H24).
+    pub task_rows: Vec<u32>,
     pub ty: Ty,
 }
 
 impl Scheme {
-    /// The type with each linked call row shown as its task row (H23): one shared variable, as
-    /// V3 wrote `spawn`. Sound, and less general than the links.
-    pub fn shared_ty(&self) -> Ty {
-        if self.task_rows.iter().all(|(_, k)| k.is_none()) {
-            return self.ty.clone();
-        }
-        let gens: Vec<Ty> = (0..self.vars.len() as u32).map(Ty::Gen).collect();
-        let rows: Vec<Ty> = (0..self.rows)
-            .map(
-                |i| match self.task_rows.iter().find(|(_, k)| *k == Some(i)) {
-                    Some((j, _)) => Ty::RowGen(*j),
-                    None => Ty::RowGen(i),
-                },
-            )
-            .collect();
-        subst_scheme(&self.ty, &gens, &rows)
-    }
-
     pub fn mono(ty: Ty) -> Scheme {
         Scheme {
             vars: vec![],
@@ -255,18 +237,24 @@ pub(crate) struct VarSlot {
     /// runs on another task.
     pub(crate) task_row: Option<TaskFlag>,
     /// Rows that must include this row's labels (H23): a task row's thunk effects are the
-    /// starting call's. Only task rows have links.
-    pub(crate) links: Vec<Ty>,
+    /// starting call's. Only task rows have links, and only during inference (H24).
+    pub(crate) links: Vec<Link>,
 }
 
-/// The flag on a task row (H9, H23).
+/// The flag on a task row (H9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskFlag {
     /// The binding whose thunk it is, for messages.
     pub(crate) origin: String,
-    /// The row is shared with the call's own row rather than linked (an annotated wrapper), so
-    /// the context's user labels reach it too.
-    pub(crate) shared: bool,
+}
+
+/// A task row's inclusion in the row of the call that starts the task (H23).
+#[derive(Debug, Clone)]
+pub(crate) struct Link {
+    /// The call row (a variable when made; it may be bound since).
+    pub(crate) target: Ty,
+    /// Where the call is, for a diagnostic when the link collapses (H24).
+    pub(crate) at: AstPath,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +296,8 @@ pub struct Tvs {
     /// Inclusions a task row's binding requires (H23), made once the unification that bound it
     /// is done: the row's labels, its rigid tail (if any), and the row that must include them.
     pub(crate) pending_links: Vec<(Labels, Option<Ty>, Ty)>,
+    /// Row variables that were given links, some maybe bound since (`collapse_links`).
+    pub(crate) linked: Vec<TvId>,
 }
 
 /// Refinement state saved when a match arm starts and restored when it ends.
@@ -532,26 +522,19 @@ impl Tvs {
         }
     }
 
-    /// `Scheme::task_rows` for the quantified rows `rows` (in `RowGen` order): each task row,
-    /// with the first row it is linked to whose tail is another of `rows`.
-    pub(crate) fn task_rows_of(&self, rows: &[Ty]) -> Vec<(u32, Option<u32>)> {
-        (0..rows.len())
-            .filter(|j| self.is_task_row(&rows[*j]))
-            .map(|j| {
-                let links: &[Ty] = match &rows[j] {
-                    Ty::Var(v) => &self.vars[v.0 as usize].links,
-                    _ => &[],
-                };
-                let target = links.iter().find_map(|t| {
-                    let tail = self.row_parts(t).2?;
-                    rows.iter()
-                        .position(|r| *r == tail)
-                        .filter(|k| *k != j)
-                        .map(|k| k as u32)
-                });
-                (j as u32, target)
-            })
+    /// The positions of the task rows in `rows`, a scheme's quantified rows in `RowGen` order.
+    pub(crate) fn task_rows_of(&self, rows: &[Ty]) -> Vec<u32> {
+        (0..rows.len() as u32)
+            .filter(|j| self.is_task_row(&rows[*j as usize]))
             .collect()
+    }
+
+    /// Links `task` (an unbound task row) to the call row `target` (H23), made at `at`.
+    pub(crate) fn link(&mut self, task: TvId, target: Ty, at: AstPath) {
+        self.vars[task.0 as usize].links.push(Link { target, at });
+        if !self.linked.contains(&task) {
+            self.linked.push(task);
+        }
     }
 
     pub fn var_sendable(&self, v: TvId) -> bool {
@@ -604,18 +587,13 @@ impl Tvs {
             })
             .collect();
         let rows: Vec<Ty> = (0..s.rows).map(|_| self.fresh_row(level)).collect();
-        for (j, k) in &s.task_rows {
+        for j in &s.task_rows {
             let Ty::Var(id) = &rows[*j as usize] else {
                 unreachable!("a fresh row is a variable")
             };
-            let slot = &mut self.vars[id.0 as usize];
-            slot.task_row = Some(TaskFlag {
+            self.vars[id.0 as usize].task_row = Some(TaskFlag {
                 origin: origin.to_string(),
-                shared: k.is_none(),
             });
-            if let Some(k) = k {
-                slot.links.push(rows[*k as usize].clone());
-            }
         }
         (inst, rows)
     }

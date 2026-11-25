@@ -167,13 +167,14 @@ pub const SENDABLE: &[(&str, &[&str])] = &[
 
 /// Built-ins whose row variables are task rows (H9), by variable name: the thunk runs on
 /// another task (C2 `start_group`), where no user handler is installed. `scope` and
-/// `with-mutex` run their callbacks on the current task.
+/// `with-mutex` run their callbacks on the current task. A call instantiates the thunk row
+/// apart from the call's row, linked to it (H23, `Checker::lookup`).
 pub const TASK_ROWS: &[(&str, &[&str])] =
     &[("spawn", &["e"]), ("timeout", &["e"]), ("race", &["e"])];
 
 /// `t` with `RowGen(j)` replaced by `RowGen(k)` in the rows of its result spine, but not in its
-/// arguments.
-fn split_spine(t: &Ty, j: u32, k: u32) -> Ty {
+/// arguments: a `TASK_ROWS` built-in's thunk row apart from its call's row (H23).
+pub(crate) fn split_spine(t: &Ty, j: u32, k: u32) -> Ty {
     match t {
         Ty::Fun(a, e, r) => {
             let e = match &**e {
@@ -222,12 +223,7 @@ pub fn builtin_schemes(env: &Env) -> BTreeMap<String, Scheme> {
                         .position(|r| r.as_deref() == Some(*n))
                         .unwrap_or_else(|| panic!("TASK_ROWS names a missing row of `{name}`"))
                         as u32;
-                    // The call's rows get their own variable, which the thunks' row is linked
-                    // to (H23).
-                    let k = s.rows;
-                    s.rows += 1;
-                    s.ty = split_spine(&s.ty, j, k);
-                    s.task_rows.push((j, Some(k)));
+                    s.task_rows.push(j);
                 }
                 s.task_rows.sort();
             }

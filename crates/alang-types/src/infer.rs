@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use alang_syntax::{Arm, AstPath, Diagnostic, Expr, Lit, Pattern, Type as SType};
 
 use crate::annot::{VarKind, convert_type};
-use crate::builtins::HEAP_READS;
+use crate::builtins::{HEAP_READS, TASK_ROWS, split_spine};
 use crate::core::{CPat, Core, CoreArm, LocalId};
 use crate::effects::{Labels, RowLabels};
 use crate::env::Env;
@@ -86,9 +86,9 @@ pub(crate) struct Checker<'e> {
     pub batch: HashMap<String, Scheme>,
     /// Quantified variables and skolems → (owner, index in the owner's scheme).
     pub owners: HashMap<TvRef, Vec<(Owner, u32)>>,
-    /// Quantified row variables and annotation row skolems → (owner, `RowGen` index, all of the
-    /// owner's quantified rows): where a task-row flag found late goes (H9).
-    pub row_owners: HashMap<TvRef, Vec<(Owner, u32, Vec<Ty>)>>,
+    /// Quantified row variables and annotation row skolems → (owner, `RowGen` index): where a
+    /// task-row flag found late goes (H9).
+    pub row_owners: HashMap<TvRef, Vec<(Owner, u32)>>,
     pub uses: Vec<Use>,
     /// Variables usable in `the`: the enclosing definition annotation's skolems, type and row.
     pub scoped_tyvars: Vec<(String, Ty, VarKind)>,
@@ -381,14 +381,38 @@ impl<'e> Checker<'e> {
         }
     }
 
+    /// Instantiates `spawn`, `timeout` or `race` with each thunk row apart from the call's row
+    /// and linked to it (H23): the thunk's effects reach the caller, but the caller's user
+    /// effects don't reach the thunk.
+    fn instantiate_task_builtin(
+        &mut self,
+        scheme: &Scheme,
+        name: &str,
+        path: &AstPath,
+    ) -> (Ty, Vec<Ty>) {
+        let mut split = scheme.clone();
+        for &j in &scheme.task_rows {
+            split.ty = split_spine(&split.ty, j, split.rows);
+            split.rows += 1;
+        }
+        let (ty, inst, rows) = self.tvs.instantiate_with_rows(&split, self.level, name);
+        for (i, &j) in scheme.task_rows.iter().enumerate() {
+            let Ty::Var(task) = rows[j as usize] else {
+                unreachable!("a fresh row is a variable")
+            };
+            let call = rows[scheme.rows as usize + i].clone();
+            self.tvs.link(task, call, path.clone());
+        }
+        (ty, inst)
+    }
+
     /// Records the owner of each quantified row of a generalized binding (H9).
     pub fn record_row_owners(&mut self, owner: Owner, rows: &[Ty]) {
         for (j, t) in rows.iter().enumerate() {
-            self.row_owners.entry(tv_ref(t)).or_default().push((
-                owner.clone(),
-                j as u32,
-                rows.to_vec(),
-            ));
+            self.row_owners
+                .entry(tv_ref(t))
+                .or_default()
+                .push((owner.clone(), j as u32));
         }
     }
 
@@ -483,7 +507,11 @@ impl<'e> Checker<'e> {
             ));
         }
         if let Some(scheme) = env.builtins.get(name) {
-            let (ty, inst) = self.tvs.instantiate_from(scheme, self.level, name);
+            let (ty, inst) = if TASK_ROWS.iter().any(|(n, _)| *n == name) {
+                self.instantiate_task_builtin(scheme, name, path)
+            } else {
+                self.tvs.instantiate_from(scheme, self.level, name)
+            };
             if let Some((_, var)) = HEAP_READS.iter().find(|(n, _)| *n == name) {
                 let i = scheme
                     .vars
@@ -866,6 +894,9 @@ impl<'e> Checker<'e> {
         if let Some(d) = self.decide_heap_reads(Some(self.level)).into_iter().next() {
             return Err(d);
         }
+        self.tvs
+            .collapse_links(env, self.level, std::slice::from_ref(&vt))
+            .map_err(|(e, task, call, at)| unify_error(&self.tvs, &task, &call, e, &at))?;
         let q = self.tvs.quantifiable(&vt, self.level);
         let qr = self.tvs.quantifiable_rows(&vt, self.level);
         let scheme = self.tvs.close_over(&vt, &q, &qr);

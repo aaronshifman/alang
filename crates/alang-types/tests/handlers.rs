@@ -780,16 +780,10 @@ fn a_pure_thunk_may_start_a_task_under_a_handler() {
 }
 
 #[test]
-fn an_inferred_wrapper_links_its_thunk_row() {
+fn a_wrapper_shares_its_thunk_row_with_its_callers() {
+    // Links never reach a scheme (H24): a wrapper's thunk row is its call's row, as in V3, so
+    // it can't be called where a user effect is in scope, even with a pure thunk.
     let go = "(def go (fn (s f) (spawn s f)))\n";
-    types(&format!(
-        "{ASK}{go}(def ok (fn () (handle (+ (ask) (scope (fn (s) (await (go s (fn () 1)))))) (ask (k) (k 1)))))"
-    ));
-    let e = errors(&format!(
-        "{ASK}{go}(def bad (fn () (handle (scope (fn (s) (await (go s (fn () (ask)))))) (ask (k) (k 1)))))"
-    ));
-    assert_eq!(e[0].0, "type.unhandled_effect");
-    // Printed as V3 did: one shared row.
     assert_eq!(
         types(go),
         pairs(&[(
@@ -797,6 +791,17 @@ fn an_inferred_wrapper_links_its_thunk_row() {
             "(forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))"
         )])
     );
+    let src = format!(
+        "{ASK}{go}(def ok (fn () (handle (+ (ask) (scope (fn (s) (await (go s (fn () 1)))))) (ask (k) (k 1)))))"
+    );
+    assert_eq!(errors(&src)[0].0, "type.unhandled_effect");
+    assert!(
+        hint_of(&src, "type.unhandled_effect").contains("call spawn, timeout or race directly")
+    );
+    let e = errors(&format!(
+        "{ASK}{go}(def bad (fn () (handle (scope (fn (s) (await (go s (fn () (ask)))))) (ask (k) (k 1)))))"
+    ));
+    assert_eq!(e[0].0, "type.unhandled_effect");
 }
 
 #[test]
@@ -815,13 +820,50 @@ fn a_thunks_builtin_effects_reach_the_caller() {
 }
 
 #[test]
-fn an_annotated_wrapper_shares_its_row_and_says_so() {
+fn an_annotated_wrapper_behaves_as_an_inferred_one() {
     let src = format!(
         "{ASK}(def go : (forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))\n\
            (fn (s f) (spawn s f)))\n\
          (def f (fn () (handle (+ (ask) (scope (fn (s) (await (go s (fn () 1)))))) (ask (k) (k 1)))))"
     );
-    assert!(hint_of(&src, "type.unhandled_effect").contains("drop the annotation"));
+    let hint = hint_of(&src, "type.unhandled_effect");
+    assert!(
+        hint.contains("call spawn, timeout or race directly"),
+        "{hint}"
+    );
+    assert!(!hint.contains("annotation"), "{hint}");
+}
+
+/// Each of these loses a thunk's io if a link outlives inference (H24, Task 6 review).
+#[test]
+fn a_link_never_loses_a_thunks_effects() {
+    let cases = [
+        // The link's call row is generalized (a local wrapper) while the thunk row is outer.
+        "(def outer (fn (s t) (let ((go (fn (u) (spawn s t)))) (go unit))))\n\
+         (def use : (-> Scope (! [exn async] (Task Unit))) (fn (s) (outer s (fn () (println \"x\")))))",
+        // The call row is closed by an annotation while the thunk row is quantified.
+        "(def run-pure : (forall (y) (-> (-> Int (! [exn async] y)) (! [exn async] y))) (fn (g) (g 0)))\n\
+         (def go (fn (s f) (run-pure (fn (u) (spawn s f)))))\n\
+         (def leak (fn () (scope (fn (s) (await (go s (fn () (println \"hi\"))))))))",
+        // A local wrapper generalizes the call row and the thunk row together.
+        "(def f (fn (s h) (let ((go (fn (t) (let ((u (h))) (spawn s t))))) (go (fn () (println \"x\"))))))\n\
+         (def g : (-> Scope (! [exn async] (Task Unit))) (fn (s) (f s (fn () unit))))",
+        // Two links from one thunk row.
+        "(def go (fn (s f) (let ((x (spawn s f))) (fn () (spawn s f)))))\n\
+         (def use : (-> Scope (! [io exn async] (-> Unit (! [exn async] (Task Unit))))) (fn (s) (go s (fn () (println \"x\")))))",
+        // A recursive group.
+        "(def go (fn (s f n) (if (eq n 0) (spawn s f) (let ((z (user s f))) (spawn s f)))))\n\
+         (def user (fn (s t) (the (-> Unit (! [exn async div] (Task Int))) (fn () (go s t 0)))))\n\
+         (def bad : (-> Scope (! [exn async div] (Task Int))) (fn (s) (go s (fn () (let ((u (println \"x\"))) 1)) 0)))",
+    ];
+    for src in cases {
+        let e = errors(src);
+        assert!(
+            e.iter()
+                .any(|(c, _)| c == "type.effect_mismatch" || c == "type.unhandled_effect"),
+            "{src}: {e:?}"
+        );
+    }
 }
 
 #[test]

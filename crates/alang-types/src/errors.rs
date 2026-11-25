@@ -87,8 +87,8 @@ pub(crate) fn unify_error(
         UnifyError::UserEffectInTask {
             origin,
             label,
-            shared,
-        } => user_effect_in_task(&origin, &label, shared, path),
+            rigid,
+        } => user_effect_in_task(&origin, &label, rigid, path),
         UnifyError::Escape(s) => {
             let ts = type_text(&tvs.to_surface(&s, &mut Namer::new()));
             Diagnostic::new(
@@ -360,30 +360,35 @@ pub(crate) fn handle_label_conflict(
         .hint(ONE_LABEL_PER_NAME)
 }
 
-/// Evaluating something performs the user effects `user`, which nothing can handle there (H8).
-/// A user label reached a task row (H9): the thunk of `origin` runs on another task.
+/// A task row (H9) would hold the user label `label` (or, with `rigid`, is the rigid row
+/// variable `label`): the thunk of `origin` runs on another task.
 pub(crate) fn user_effect_in_task(
     origin: &str,
     label: &str,
-    shared: bool,
+    rigid: bool,
     path: &AstPath,
 ) -> Diagnostic {
-    let hint = if shared {
-        "handle the effect inside the thunk: (fn () (handle … )), or drop the annotation so the \
-         thunk's row is inferred separately"
+    let message = if rigid {
+        format!(
+            "`{origin}`'s thunk runs on another task, but its effects are the row variable \
+             `{label}`, which may hold user effects no handler there handles"
+        )
     } else {
-        "handle the effect inside the thunk: (fn () (handle … ))"
-    };
-    Diagnostic::new(
-        "type.unhandled_effect",
         format!(
             "`{origin}`'s thunk runs on another task, where no handler for {label} is installed"
-        ),
-    )
-    .at_path(path)
-    .hint(hint)
+        )
+    };
+    // A wrapper's thunk row is its call's row (H24), so the label may come from the caller.
+    Diagnostic::new("type.unhandled_effect", message)
+        .at_path(path)
+        .hint(
+            "handle the effect inside the thunk: (fn () (handle … )); a function that starts a \
+             task with a thunk it was given shares its callers' effects with the thunk, so call \
+             spawn, timeout or race directly where a user effect is in scope",
+        )
 }
 
+/// Evaluating something performs the user effects `user`, which nothing can handle there (H8).
 pub(crate) fn unhandled_effect(what: &str, user: &[ULabel], path: &AstPath) -> Diagnostic {
     let mut names: Vec<&str> = user.iter().map(|u| u.name.as_str()).collect();
     names.sort();

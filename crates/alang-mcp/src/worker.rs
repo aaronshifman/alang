@@ -38,7 +38,7 @@ pub struct State {
     pub generation: u64,
     /// The eval pool: where `Answer::Later` work runs.
     pub pool: Pool,
-    /// The number of requests the worker has taken: the last one's `seq` (C5 plan, A8).
+    /// The number of tool calls routed so far: the last one's `seq` (C5 plan, A8).
     pub seq: u64,
 }
 
@@ -91,6 +91,7 @@ pub enum Done {
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// The eval pool's size (default: `ALANG_EVAL_THREADS`, else `pool::default_slots`).
+    /// `Some(0)` counts as unset: it falls back the same way.
     pub eval_slots: Option<usize>,
 }
 
@@ -155,9 +156,14 @@ fn serve(st: &mut State, own: &mpsc::Sender<Msg>, job: Job, reply: ReplyTo) {
         }
         Answer::Later(work) => {
             let own = own.clone();
-            // If the thread can't start, `reply` is dropped and the caller gets "the worker
-            // dropped the request".
-            let _ = st.pool.spawn(move || {
+            // Shared, so that the reply can still be sent if the thread can't start (a failed
+            // spawn drops its closure).
+            let reply = Arc::new(std::sync::Mutex::new(Some(reply)));
+            let theirs = reply.clone();
+            let spawned = st.pool.spawn(move || {
+                let Some(reply) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                    return;
+                };
                 match catch_unwind(AssertUnwindSafe(work))
                     .unwrap_or_else(|p| Done::Reply(Err(crashed(&*p))))
                 {
@@ -171,6 +177,13 @@ fn serve(st: &mut State, own: &mpsc::Sender<Msg>, job: Job, reply: ReplyTo) {
                     }
                 }
             });
+            if let Err(e) = spawned
+                && let Some(reply) = reply.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                // The call's log line is lost: `route` logs pooled work when it ends, and this
+                // work never ran.
+                let _ = reply.send(Err(internal(format!("cannot start a run: {e}"))));
+            }
         }
     }
 }

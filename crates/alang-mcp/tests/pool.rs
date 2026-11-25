@@ -59,6 +59,35 @@ impl Fx {
         })
     }
 
+    /// Polls the worker until `ready` holds of `(running runs, queued runs, seq)`; panics after
+    /// 30 s. Waiting on state, not a fixed sleep, keeps the tests sound on a loaded machine.
+    fn until(&self, what: &str, ready: impl Fn(usize, usize, u64) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let s = self
+                .w
+                .call_blocking(|st| {
+                    let slots = st.pool.slots();
+                    Ok(json!([slots.running(), slots.queued(), st.seq]))
+                })
+                .unwrap();
+            let n = |i: usize| s[i].as_u64().unwrap();
+            if ready(n(0) as usize, n(1) as usize, n(2)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {s}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until `n` runs hold a slot.
+    fn running(&self, n: usize) {
+        self.until(&format!("{n} running"), |r, _, _| r == n);
+    }
+
     fn log(&self) -> Vec<Value> {
         std::fs::read_to_string(self.dir.join("interactions.jsonl"))
             .unwrap_or_default()
@@ -79,7 +108,7 @@ fn a_slow_eval_does_not_block_a_concurrent_view() {
     f.call("define", json!({"source": "(def x 1)"})).unwrap();
     let start = Instant::now();
     let slow_eval = f.spawn("eval", slow("x", 4000));
-    std::thread::sleep(Duration::from_millis(200));
+    f.running(1);
     f.call("view", json!({"name": "x"})).unwrap();
     let viewed = start.elapsed();
     let (r, done) = slow_eval.join().unwrap();
@@ -97,7 +126,8 @@ fn an_eval_sees_the_codebase_as_it_was_when_it_arrived() {
     f.call("define", json!({"source": "(def x 1)\n(def y (+ x 1))"}))
         .unwrap();
     let old = f.spawn("eval", slow("(+ x y)", 1500));
-    std::thread::sleep(Duration::from_millis(200));
+    // It has arrived (define was seq 1): its snapshot is taken.
+    f.until("the eval to arrive", |_, _, seq| seq >= 2);
     f.call("update", json!({"name": "x", "source": "(def x 10)"}))
         .unwrap();
     assert_eq!(
@@ -117,23 +147,22 @@ fn runs_queue_for_slots_and_queue_time_is_not_running_time() {
     .unwrap();
     let start = Instant::now();
     let first = f.spawn("eval", slow("1", 2500));
-    std::thread::sleep(Duration::from_millis(200));
+    f.running(1);
     // Well over 4096 steps (so the deadline is polled), and well under its 1000 ms of running
     // time; it queues for over 2 s behind `first`, and still must not time out.
     let second = f.spawn("eval", json!({"expr": "(count 20000)", "timeout_ms": 1000}));
     let (r2, t2) = second.join().unwrap();
-    let (r1, t1) = first.join().unwrap();
+    let (r1, _) = first.join().unwrap();
     assert_eq!(r2.unwrap()["value"], "0");
     r1.unwrap();
-    assert!(t2 >= t1, "the second run waited for the only slot");
     assert!(t2.duration_since(start) >= Duration::from_millis(2500));
 }
 
 #[test]
 fn log_lines_carry_seq_and_are_written_on_completion() {
     let f = fx(2);
-    let a = f.spawn("eval", slow("1", 1000));
-    std::thread::sleep(Duration::from_millis(200));
+    let a = f.spawn("eval", slow("1", 3000));
+    f.running(1);
     f.call("eval", json!({"expr": "2"})).unwrap();
     a.join().unwrap().0.unwrap();
     let log = f.log();

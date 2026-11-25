@@ -29,7 +29,8 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// `n` slots, else `ALANG_EVAL_THREADS`, else [`default_slots`].
+    /// `n` slots, else `ALANG_EVAL_THREADS`, else [`default_slots`]. `Some(0)` counts as `None`:
+    /// it falls back the same way.
     pub fn new(n: Option<usize>) -> Pool {
         let n = n
             .filter(|n| *n > 0)

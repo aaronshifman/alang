@@ -1178,6 +1178,29 @@ fn run_answer<P: DeserializeOwned>(
     }
 }
 
+/// A routed call, for its log line (C5 plan, A8).
+struct Call {
+    dir: PathBuf,
+    seq: u64,
+    tool: String,
+    input: Value,
+    start: Instant,
+}
+
+impl Call {
+    /// Logs the call with its final reply.
+    fn log(&self, reply: &Reply) {
+        crate::log::record(
+            &self.dir,
+            self.seq,
+            &self.tool,
+            &self.input,
+            reply,
+            self.start.elapsed().as_millis(),
+        );
+    }
+}
+
 /// Runs the tool `tool` on `input` as the server does: a short tool replies at once; `eval`
 /// prepares here and hands its run to the pool (C5 plan A1). `halt` is the request's
 /// cancellation. Each call takes the next `seq`, and is logged when its reply is final (A8): a
@@ -1186,7 +1209,6 @@ fn run_answer<P: DeserializeOwned>(
 /// other.
 pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
     st.seq += 1;
-    let seq = st.seq;
     let start = Instant::now();
     let answer =
         catch_unwind(AssertUnwindSafe(|| call(st, tool, &input, &halt))).unwrap_or_else(|p| {
@@ -1194,50 +1216,38 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
             st.changed();
             Answer::Now(Err(crashed(&*p)))
         });
+    let call = Call {
+        dir: st.dir.clone(),
+        seq: st.seq,
+        tool: tool.to_string(),
+        input,
+        start,
+    };
     let work = match answer {
         Answer::Now(reply) => {
-            crate::log::record(
-                &st.dir,
-                seq,
-                tool,
-                &input,
-                &reply,
-                start.elapsed().as_millis(),
-            );
+            call.log(&reply);
             return Answer::Now(reply);
         }
         Answer::Later(work) => work,
     };
-    let (dir, tool) = (st.dir.clone(), tool.to_string());
     Answer::Later(Box::new(move || {
         let done =
             catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|p| Done::Reply(Err(crashed(&*p))));
         match done {
             Done::Reply(reply) => {
                 // Logged before the reply is sent, so a sequential client's lines are in order.
-                crate::log::record(
-                    &dir,
-                    seq,
-                    &tool,
-                    &input,
-                    &reply,
-                    start.elapsed().as_millis(),
-                );
+                call.log(&reply);
                 Done::Reply(reply)
             }
             Done::OnWorker(last) => Done::OnWorker(Box::new(move |st| {
                 let reply = catch_unwind(AssertUnwindSafe(|| last(st))).unwrap_or_else(|p| {
+                    // Deliberate even though today's last steps only read the codebase: a
+                    // future one may write the cache (as C5b's merge will), and a panic may
+                    // leave it half-updated.
                     st.changed();
                     Err(crashed(&*p))
                 });
-                crate::log::record(
-                    &dir,
-                    seq,
-                    &tool,
-                    &input,
-                    &reply,
-                    start.elapsed().as_millis(),
-                );
+                call.log(&reply);
                 reply
             })),
         }
@@ -1245,7 +1255,9 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
 }
 
 /// `route`, with pooled work and its last step run in place: for tests, the CLI and the debug
-/// REPL, which call it from inside a worker job.
+/// REPL, which call it from inside a worker job. An inline eval still takes a pool slot, here
+/// on the worker thread, so it waits while pooled runs hold every slot (tests and the CLI only:
+/// the server routes).
 pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
     match route(st, tool, input, Halt::new()) {
         Answer::Now(r) => r,

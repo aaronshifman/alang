@@ -67,7 +67,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | `alang migrate OLD NEW` | Copy an image made by an older alang into a new file in the current format (the old file is untouched). |
 | `alang serve` | Run the MCP server on stdio. Creates the codebase if missing. |
 | `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
-| `alang eval '<expr>'` | Type-check and run an expression in the interpreter. |
+| `alang eval [--seed n] [--real-clock] '<expr>'` | Type-check and run an expression in the interpreter. `--seed` picks the interleaving of spawned tasks (default 0); `--real-clock` makes `sleep` really wait. |
 | `alang check [name] [--trials n] [--seed s\|random] [--exhaustive]` | Run specs and laws; exits 1 unless every property passed. |
 | `alang check --adequacy [--target <def>] <name>` | Mutation-test a passing spec or law; exits 1 unless every mutant was killed. |
 | `alang build --main <name> -o <out>` | Compile a `(-> Unit Unit)` definition to a native executable. |

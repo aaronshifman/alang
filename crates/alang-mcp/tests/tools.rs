@@ -1428,3 +1428,84 @@ fn a_viewed_expansion_in_a_namespace_is_what_eval_runs() {
         "4",
     );
 }
+
+const RACE: &str = "(def two (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (print \"a\"))))
+                                                    (b (spawn s (fn () (print \"b\")))))
+                                                unit)))))";
+
+#[test]
+fn eval_seeds_choose_interleavings_reproducibly() {
+    let f = fx();
+    f.ok("define", json!({"source": RACE}));
+    let out =
+        |seed: Value| f.ok("eval", json!({"expr": "(two unit)", "seed": seed}))["stdout"].clone();
+    let seen: std::collections::BTreeSet<String> = (0..32)
+        .map(|s| out(json!(s)).as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(seen, ["ab".to_string(), "ba".to_string()].into());
+    for s in [0, 7, 31] {
+        assert_eq!(out(json!(s)), out(json!(s.to_string())));
+    }
+    let r = f.ok(
+        "eval",
+        json!({"expr": "(two unit)", "seed": "18446744073709551615"}),
+    );
+    assert_eq!(r["seed"], "18446744073709551615");
+    let r = f.ok("eval", json!({"expr": "1", "seed": 3}));
+    assert_eq!(r["seed"], "3");
+    assert!(f.ok("eval", json!({"expr": "1"})).get("seed").is_none());
+    for bad in [
+        json!("random"),
+        json!(-1),
+        json!(1.5),
+        json!("-1"),
+        json!("18446744073709551616"),
+        json!(true),
+    ] {
+        assert_eq!(
+            f.err("eval", json!({"expr": "1", "seed": bad})),
+            "mcp.bad_params",
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn eval_clock_is_virtual_by_default_and_real_on_request() {
+    let f = fx();
+    let t = std::time::Instant::now();
+    f.ok("eval", json!({"expr": "(sleep 60000)"}));
+    assert!(t.elapsed() < std::time::Duration::from_secs(20));
+    let t = std::time::Instant::now();
+    f.ok("eval", json!({"expr": "(sleep 300)", "clock": "real"}));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(300));
+    assert_eq!(
+        f.err(
+            "eval",
+            json!({"expr": "(sleep 60000)", "clock": "real", "timeout_ms": 300})
+        ),
+        "eval.timeout"
+    );
+    assert_eq!(
+        f.err("eval", json!({"expr": "1", "clock": "wall"})),
+        "mcp.bad_params"
+    );
+}
+
+#[test]
+fn eval_clamps_its_limits_from_below() {
+    let f = fx();
+    f.ok("define", json!({"source": "(def spin (fn (n) (spin n)))"}));
+    // `0` would be no budget at all; it is clamped to 1, which still runs out.
+    assert_eq!(
+        f.err("eval", json!({"expr": "(spin 0)", "max_steps": 0})),
+        "eval.budget_exceeded"
+    );
+    assert_eq!(
+        f.err(
+            "eval",
+            json!({"expr": "(sleep 1000)", "clock": "real", "timeout_ms": 0})
+        ),
+        "eval.timeout"
+    );
+}

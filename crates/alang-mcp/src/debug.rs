@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use alang_interp::debug::{
     DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop, TaskFrames,
@@ -17,8 +17,8 @@ use alang_types::check_expr;
 use serde_json::{Value, json};
 
 use crate::tools::{
-    DebugBreakParams, DebugEvalParams, DebugSessionParams, DebugStartParams, DebugStepParams,
-    StepMode, bounded, one,
+    self, ClockParam, DebugBreakParams, DebugEvalParams, DebugSessionParams, DebugStartParams,
+    DebugStepParams, StepMode, bounded, one, run_seed,
 };
 use crate::worker::{Reply, State};
 
@@ -27,10 +27,6 @@ pub const MAX_SESSIONS: usize = 4;
 /// How many ended ids are remembered, so calls on them get `debug.ended`, not
 /// `debug.no_session`.
 const REMEMBERED: usize = 64;
-/// The largest `max_steps` a session may ask for.
-pub const MAX_STEPS: u64 = 1_000_000_000;
-/// The largest `timeout_ms` a session may ask for (running time; paused time does not count).
-pub const MAX_TIMEOUT_MS: u64 = 60_000;
 
 /// The open debug sessions, by id.
 #[derive(Default)]
@@ -277,23 +273,29 @@ fn frames_json(tasks: &[TaskFrames]) -> Value {
     json!({ "tasks": tasks })
 }
 
-/// The session limits: eval's defaults, clamped (A12).
-fn limits(p: &DebugStartParams, mut config: Config) -> Config {
-    let d = Config::default();
-    config.max_steps = p.max_steps.unwrap_or(d.max_steps).clamp(1, MAX_STEPS);
-    let ms = p
-        .timeout_ms
-        .unwrap_or(d.timeout.as_millis() as u64)
-        .clamp(1, MAX_TIMEOUT_MS);
-    config.timeout = Duration::from_millis(ms);
+/// The session limits (eval's defaults, clamped as eval's are: A12), and the seed if one was
+/// given.
+fn session_config(p: &DebugStartParams, seed: Option<u64>, config: Config) -> Config {
+    let mut config = tools::limits(p.max_steps, p.timeout_ms, config);
+    if let Some(s) = seed {
+        config.seed = s;
+    }
     config
 }
 
 pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
+    if p.clock == Some(ClockParam::Real) {
+        return Err(diag(
+            "mcp.bad_params",
+            "a debug session runs on the virtual clock: time would pass while it is paused",
+            "leave `clock` out; to run on the real clock, use `eval` with `clock: \"real\"`",
+        ));
+    }
+    let seed = run_seed(&p.seed)?;
     let (prog, maps, config, args, hold, entry) = match (&p.expr, &p.replay) {
         (Some(expr), None) => {
             bounded("expr", expr)?;
-            let config = limits(&p, Config::default());
+            let config = session_config(&p, seed, Config::default());
             let (d, e) = parse_eval(expr).map_err(one)?;
             let cx = st.cb.eval_context().map_err(one)?;
             let e = cx.resolve_expr(&d, &e)?;
@@ -323,7 +325,7 @@ pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
         (None, Some(r)) => {
             let replay = alang_check::replay(&st.cb, &r.property, r.implementation.as_deref())?;
             // The trial's limits, but eval's budget (the replay is paused, not a trial).
-            let config = limits(&p, replay.config.clone());
+            let config = session_config(&p, seed, replay.config.clone());
             let maps = Maps::build(&st.cb, &replay.prog, None);
             (
                 replay.prog.clone(),

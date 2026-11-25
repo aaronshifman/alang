@@ -2108,3 +2108,66 @@ fn debug_repl_skips_a_line_that_is_not_utf8() {
     status(&o, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn eval_takes_a_seed_and_a_real_clock() {
+    let dir = temp_dir("eval-flags");
+    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let src = dir.join("z.alang");
+    std::fs::write(
+        &src,
+        "(def z 0)
+(def two (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (print \"a\"))))
+                                      (b (spawn s (fn () (print \"b\")))))
+                                  unit)))))",
+    )
+    .unwrap();
+    assert_eq!(
+        alang(&["define", "--codebase", &db, src.to_str().unwrap()])
+            .status
+            .code(),
+        Some(0)
+    );
+    let o = alang(&["eval", "--codebase", &db, "--seed", "5", "(+ z 1)"]);
+    assert_eq!(stdout(&o), "1 : Int\n", "{}", stderr(&o));
+    // The seed picks the interleaving: some seed prints `ba`, and it does so every time.
+    let run = |s: &str| {
+        stdout(&alang(&[
+            "eval",
+            "--codebase",
+            &db,
+            "--seed",
+            s,
+            "(two unit)",
+        ]))
+    };
+    let seen: std::collections::BTreeSet<String> = (0..16).map(|s| run(&s.to_string())).collect();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let t = std::time::Instant::now();
+    let o = alang(&["eval", "--codebase", &db, "--real-clock", "(sleep 300)"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(300));
+    for bad in [
+        &["eval", "--codebase", &db, "--seed", "x", "z"][..],
+        &["eval", "--codebase", &db, "--seed", "-1", "z"],
+        &["eval", "--codebase", &db, "--seed", "random", "z"],
+        &["eval", "--codebase", &db, "--trials", "3", "z"],
+        &["eval", "--codebase", &db, "--main", "z", "z"],
+        &["todo", "--codebase", &db, "--real-clock"],
+        &["check", "--codebase", &db, "--real-clock"],
+        &[
+            "build",
+            "--codebase",
+            &db,
+            "--main",
+            "z",
+            "-o",
+            "x",
+            "--real-clock",
+        ],
+    ] {
+        let o = alang(bad);
+        assert_eq!(o.status.code(), Some(2), "{bad:?}: {}", stderr(&o));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

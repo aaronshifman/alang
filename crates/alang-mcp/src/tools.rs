@@ -52,13 +52,32 @@ pub struct EvalParams {
     /// names.
     pub expr: String,
     /// The most interpreter steps to run before failing with `eval.budget_exceeded`
-    /// (default 10000000).
+    /// (default 10000000, at most 1000000000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<u64>,
     /// The most wall-clock milliseconds to run before failing with `eval.timeout`
-    /// (default 5000).
+    /// (default 5000, at most 60000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Chooses the scheduler's interleaving: a non-negative integer, as a number or (above
+    /// 2^53) a string of digits. The same seed gives the same run (default 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<SeedParam>,
+    /// `virtual` (default): time stands still while tasks run and jumps to the next timer when
+    /// all wait, so `sleep` costs nothing. `real`: wall time, so `sleep` really waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<ClockParam>,
+}
+
+/// Which clock a run's `sleep`, `now-ms`, `wall-ms` and `timeout` read.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "lowercase")]
+pub enum ClockParam {
+    /// Time stands still while tasks run and jumps to the next timer when all wait (default).
+    Virtual,
+    /// Wall time: `sleep` really waits.
+    Real,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -262,6 +281,13 @@ pub struct DebugStartParams {
     /// 5000, clamped to 1..=60000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Chooses the scheduler's interleaving, as `eval`'s `seed` does (default 0; a replay
+    /// keeps its trial's seed unless one is given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<SeedParam>,
+    /// Only `virtual`: a session runs on the virtual clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<ClockParam>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -468,7 +494,7 @@ pub struct CheckParams {
     pub exhaustive: Option<bool>,
 }
 
-/// A seed as given: a number, or text (`"random"` or digits).
+/// A seed as given: a number, or text (digits, or for `check` `"random"`).
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(crate = "rmcp::schemars")]
@@ -677,15 +703,51 @@ fn check_adequacy(st: &mut State, p: &CheckParams) -> Reply {
     Ok(json!({ "adequacy": out }))
 }
 
+/// The largest `max_steps` a run (an eval or a debug session) may ask for.
+pub const MAX_STEPS: u64 = 1_000_000_000;
+/// The largest `timeout_ms` a run may ask for (for a debug session, running time: paused time
+/// does not count).
+pub const MAX_TIMEOUT_MS: u64 = 60_000;
+
+/// `config` with a run's requested limits, clamped to `1..=MAX_STEPS` and
+/// `1..=MAX_TIMEOUT_MS`; a limit not asked for is eval's default.
+pub(crate) fn limits(
+    max_steps: Option<u64>,
+    timeout_ms: Option<u64>,
+    mut config: Config,
+) -> Config {
+    let d = Config::default();
+    config.max_steps = max_steps.unwrap_or(d.max_steps).clamp(1, MAX_STEPS);
+    let ms = timeout_ms
+        .unwrap_or(d.timeout.as_millis() as u64)
+        .clamp(1, MAX_TIMEOUT_MS);
+    config.timeout = Duration::from_millis(ms);
+    config
+}
+
+/// A run's seed, if one was given: an integer, as a number or a string of digits.
+pub(crate) fn run_seed(p: &Option<SeedParam>) -> Result<Option<u64>, Vec<Diagnostic>> {
+    match p {
+        None => Ok(None),
+        Some(SeedParam::Int(n)) => Ok(Some(*n)),
+        Some(SeedParam::Text(s)) => s.parse().map(Some).map_err(|_| {
+            one(Diagnostic::new(
+                "mcp.bad_params",
+                format!("`seed` must be a non-negative integer, not `{s}`"),
+            )
+            .hint("pass a number, or a string of digits for one above 2^53"))
+        }),
+    }
+}
+
 pub fn eval(st: &mut State, p: EvalParams) -> Reply {
     bounded("expr", &p.expr)?;
-    let mut config = Config::default();
-    if let Some(n) = p.max_steps {
-        config.max_steps = n;
+    let mut config = limits(p.max_steps, p.timeout_ms, Config::default());
+    let seed = run_seed(&p.seed)?;
+    if let Some(s) = seed {
+        config.seed = s;
     }
-    if let Some(ms) = p.timeout_ms {
-        config.timeout = Duration::from_millis(ms);
-    }
+    config.real_clock = p.clock == Some(ClockParam::Real);
     let e = eval_with(&st.cb, &p.expr, &config, &mut st.cache, None)?;
     let mut out = json!({ "type": e.type_text, "stdout": e.stdout });
     if !e.stderr.is_empty() {
@@ -694,6 +756,9 @@ pub fn eval(st: &mut State, p: EvalParams) -> Reply {
     match e.outcome {
         EvalOutcome::Value(v) => out["value"] = json!(v),
         EvalOutcome::Exited(n) => out["exit_code"] = json!(n),
+    }
+    if let Some(s) = seed {
+        out["seed"] = json!(s.to_string());
     }
     Ok(out)
 }
@@ -1142,6 +1207,21 @@ mod tests {
         let p = catch_unwind(|| panic!("x"));
         assert_eq!(checks_or_unchecked(p)[0]["status"], "unchecked");
         assert_eq!(checks_or_unchecked(Ok(Ok(vec![]))), json!([]));
+    }
+
+    #[test]
+    fn run_limits_are_clamped() {
+        // An eval asking for 600 s gets 60 s (C5 B7); waiting that out would take a minute.
+        let c = limits(Some(u64::MAX), Some(600_000), Config::default());
+        assert_eq!(c.max_steps, MAX_STEPS);
+        assert_eq!(c.timeout, Duration::from_millis(MAX_TIMEOUT_MS));
+        let c = limits(Some(0), Some(0), Config::default());
+        assert_eq!((c.max_steps, c.timeout), (1, Duration::from_millis(1)));
+        let c = limits(None, None, Config::default());
+        let d = Config::default();
+        assert_eq!((c.max_steps, c.timeout), (d.max_steps, d.timeout));
+        let c = limits(Some(7), Some(300), Config::default());
+        assert_eq!((c.max_steps, c.timeout), (7, Duration::from_millis(300)));
     }
 
     #[test]

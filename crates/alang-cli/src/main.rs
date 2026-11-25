@@ -5,7 +5,7 @@
 //! alang migrate <old-file> <new-file>
 //! alang serve  --codebase <file>
 //! alang define --codebase <file> <source-file>
-//! alang eval   --codebase <file> '<expr>'
+//! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
 //!              [--max-steps n] [--timeout-ms n]
 //! alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
@@ -59,7 +59,7 @@ const USAGE: &str = "usage:
   alang migrate <old-file> <new-file>
   alang serve  --codebase <file>
   alang define --codebase <file> <source-file>
-  alang eval   --codebase <file> '<expr>'
+  alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
                [--max-steps n] [--timeout-ms n]
   alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
@@ -160,6 +160,8 @@ struct Args {
     max_steps: Option<u64>,
     /// `--timeout-ms <n>` (`debug`).
     timeout_ms: Option<u64>,
+    /// `--real-clock` was given (`eval` runs on wall time).
+    real_clock: bool,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -192,6 +194,7 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--main" if flags => a.main = Some(value(arg)?),
             "--docs" if flags => a.docs = true,
             "--exhaustive" if flags => a.exhaustive = true,
+            "--real-clock" if flags => a.real_clock = true,
             "-o" if flags => a.out = Some(value(arg)?.into()),
             "--trials" if flags => {
                 let v = value(arg)?;
@@ -345,17 +348,27 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn eval(codebase: PathBuf, expr: String) -> Result<ExitCode, ExitCode> {
+fn eval(
+    codebase: PathBuf,
+    expr: String,
+    seed: Option<String>,
+    real_clock: bool,
+) -> Result<ExitCode, ExitCode> {
+    let seed = match seed {
+        None => 0,
+        Some(s) => s
+            .parse()
+            .map_err(|_| usage(&format!("`--seed` needs a non-negative integer, not `{s}`")))?,
+    };
+    let config = Config {
+        seed,
+        real_clock,
+        ..Config::default()
+    };
     let w = open_existing(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
         let mut io = ProcessIo { args: Vec::new() };
-        let e = eval_with(
-            &st.cb,
-            &expr,
-            &Config::default(),
-            &mut st.cache,
-            Some(&mut io),
-        )?;
+        let e = eval_with(&st.cb, &expr, &config, &mut st.cache, Some(&mut io))?;
         let mut out = json!({ "type": e.type_text });
         match e.outcome {
             EvalOutcome::Value(v) => out["value"] = json!(v),
@@ -1146,6 +1159,9 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             "only `debug` takes `--replay`, `--implementation`, `--max-steps` and `--timeout-ms`",
         ));
     }
+    if a.real_clock && cmd != "eval" {
+        return Err(usage("only `eval` takes `--real-clock`"));
+    }
     if cmd == "migrate" {
         if a.codebase.is_some()
             || a.main.is_some()
@@ -1200,8 +1216,10 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         }
         "eval" => {
             no_extra(&a, 1)?;
-            only_codebase(&a)?;
-            eval(codebase, a.positional[0].clone())
+            if a.main.is_some() || a.out.is_some() || a.trials.is_some() {
+                return Err(usage("`eval` takes no `--main`, `-o` or `--trials`"));
+            }
+            eval(codebase, a.positional[0].clone(), a.seed, a.real_clock)
         }
         "debug" => {
             only_codebase(&a)?;

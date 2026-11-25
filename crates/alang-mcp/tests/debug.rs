@@ -485,3 +485,42 @@ fn an_unknown_breakpoint_name_gets_suggestions() {
     let d = f.call("view", json!({ "name": "gg" })).unwrap_err();
     assert_eq!(e[0].hint, d[0].hint);
 }
+
+#[test]
+fn debug_start_takes_a_seed_but_no_real_clock() {
+    let race = "(def two (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (print \"a\"))))
+                                                    (b (spawn s (fn () (print \"b\")))))
+                                                unit)))))";
+    let f = fx(race);
+    // The seed reaches the session: each seed's run prints what eval prints with it, and
+    // these seeds print both orders.
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..8u64 {
+        let want = f.ok("eval", json!({ "expr": "(two unit)", "seed": seed }))["stdout"].clone();
+        seen.insert(want.to_string());
+        let r = f.ok(
+            "debug_start",
+            json!({ "expr": "(two unit)", "seed": seed.to_string() }),
+        );
+        let id = r["session"].as_u64().unwrap_or_else(|| panic!("{r}"));
+        let r = f.step(id, "continue").unwrap();
+        assert_eq!(r["stdout"], want, "seed {seed}: {r}");
+    }
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(
+        f.err(
+            "debug_start",
+            json!({ "expr": "(two unit)", "clock": "real" })
+        ),
+        "mcp.bad_params"
+    );
+    assert_eq!(
+        f.err("debug_start", json!({ "expr": "(two unit)", "seed": -3 })),
+        "mcp.bad_params"
+    );
+    // `virtual` is allowed: it is the only clock.
+    f.ok(
+        "debug_start",
+        json!({ "expr": "(two unit)", "clock": "virtual" }),
+    );
+}

@@ -1,0 +1,17 @@
+== fs.io-error-message
+(io-error-message p e) is p, ": ", then "not found", "permission denied", "already exists", "is a directory", or MSG for (Other MSG). It is what read-file-string puts in its Err; use it to report any IoError of a file builtin with the path that caused it.
+
+== fs.read-lines
+io-shell: read-file, then std.string.lines on the text. Lines split on \n with one trailing \r dropped from each (so \r\n files work), and a final \n adds no empty line. Errors are read-file's IoError, unchanged ((Err (IsDirectory)) for a directory, (Err (NotFound)) for a missing file). Linear in the file size (lines walks byte offsets): about 100 kB fit in eval's default budget of 10000000 steps.
+
+== fs.write-lines
+io-shell: write-file of (std.string.unlines xs): every line followed by \n, so the file ends in \n unless xs is Nil (then the file is empty). Creates or truncates the file; read-lines gives xs back when no line contains \n or ends with \r. The parent directory must exist.
+
+== fs.append-lines
+io-shell: append-file of (std.string.unlines xs): every line followed by \n, appended to the file (created if missing). Appending to a file that does not end in \n joins its last line with the first new one.
+
+== fs.read-file-string
+io-shell: read-file with the error turned into a message for people: (Err "P: not found") and so on, made by io-error-message with the path as given. Use read-file to match on the IoError instead.
+
+== fs.walk-dir
+io-shell: list-dir and file-info, recursively. (walk-dir d) is (Ok ps): every non-directory under d at any depth (files, and symlinks to files), each path-joined to d as given (so relative when d is), sorted by bytes (sort). Directories themselves are not listed; an empty tree gives (Ok (Nil)). The first list-dir or file-info error stops the walk and is returned as is, without the path (walk-dir on a file is an (Other …) error, on a missing path (NotFound); a dangling symlink inside makes file-info fail, so the walk fails). file-info follows symlinks, so a symlink to a directory is walked into and a symlink cycle never ends: that is why its row has div (listed in the std gate's DIVERGENT). st comes from reading list-dir's Array (array-to-list). About 10000 files fit in eval's default budget of 10000000 steps (most of it sorting); pass a larger max_steps for more.

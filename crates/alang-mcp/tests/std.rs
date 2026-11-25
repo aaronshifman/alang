@@ -16,7 +16,9 @@ use std::time::Duration;
 use alang_check::adequacy::{AdequacyConfig, adequacy};
 use alang_check::{CheckConfig, Evidence, Scope, Status, check};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
+use alang_mcp::{Worker, tools};
 use alang_store::{Bundle, Codebase, Item, Kind, Manifest};
+use serde_json::{Value, json};
 
 /// The fixed stamp of every std note, so a rebuild is byte-identical (plan A2).
 const CREATED: &str = "2026-11-25T00:00:00Z";
@@ -34,7 +36,11 @@ const ASSUMPTIONS: &[&str] = &[
 ];
 
 /// Exported terms that may keep `div`, relative to `lib.std.`, with the reason (plan A15).
-const DIVERGENT: &[(&str, &str)] = &[];
+const DIVERGENT: &[(&str, &str)] = &[(
+    "fs.walk-dir",
+    "recurses into every directory, and file-info follows symlinks, so a symlink cycle \
+     never ends",
+)];
 
 /// Mutants allowed to survive (plan A14): (subject relative to `lib.std.`, mutant path,
 /// diff as adequacy prints it, reason).
@@ -609,4 +615,62 @@ fn adequacy_has_no_unlisted_survivors() {
         }
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     });
+}
+
+/// The std.fs shells against a real directory, through the MCP worker as an agent calls them
+/// (they have no specs: properties may not do io).
+#[test]
+fn fs_shells_work() {
+    let dir = std::env::temp_dir().join(format!("alang-std-fs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tree/b/c")).unwrap();
+    std::fs::create_dir_all(dir.join("tree/empty")).unwrap();
+    for f in ["tree/z.txt", "tree/a.txt", "tree/b/y", "tree/b/c/x"] {
+        std::fs::write(dir.join(f), "").unwrap();
+    }
+    let w = Worker::open(dir.join("code.db")).unwrap();
+    let eval = |expr: String| -> Value {
+        let input = json!({"expr": format!("(use std.fs) {expr}")});
+        w.call_blocking(move |st| tools::dispatch(st, "eval", input))
+            .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
+    };
+    let d = dir.to_str().unwrap().to_string();
+    let f = format!("{d}/lines.txt");
+    let r = eval(format!(
+        "(match (write-lines \"{f}\" (Cons \"one\" (Cons \"two\" (Nil)))) \
+           ((Ok _) (match (append-lines \"{f}\" (Cons \"three\" (Nil))) \
+             ((Ok _) (read-lines \"{f}\")) ((Err e) (Err e)))) \
+           ((Err e) (Err e)))"
+    ));
+    assert_eq!(
+        r["value"], "(Ok (Cons \"one\" (Cons \"two\" (Cons \"three\" (Nil)))))",
+        "{r}"
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\ntwo\nthree\n");
+    let r = eval(format!("(read-file-string \"{f}\")"));
+    assert_eq!(r["value"], "(Ok \"one\\ntwo\\nthree\\n\")", "{r}");
+    let r = eval(format!("(read-file-string \"{d}/missing\")"));
+    assert_eq!(
+        r["value"],
+        format!("(Err \"{d}/missing: not found\")"),
+        "{r}"
+    );
+    let r = eval(format!("(read-lines \"{d}/tree\")"));
+    assert_eq!(r["value"], "(Err (IsDirectory))", "{r}");
+    let r = eval(format!("(walk-dir \"{d}/tree/\")"));
+    let want: Vec<String> = ["a.txt", "b/c/x", "b/y", "z.txt"]
+        .iter()
+        .map(|p| format!("(Cons \"{d}/tree/{p}\" "))
+        .collect();
+    assert_eq!(
+        r["value"],
+        format!("(Ok {}(Nil))))))", want.concat()),
+        "{r}"
+    );
+    let r = eval(format!("(walk-dir \"{d}/tree/empty\")"));
+    assert_eq!(r["value"], "(Ok (Nil))", "{r}");
+    let r = eval(format!("(walk-dir \"{d}/missing\")"));
+    assert_eq!(r["value"], "(Err (NotFound))", "{r}");
+    drop(w);
+    let _ = std::fs::remove_dir_all(&dir);
 }

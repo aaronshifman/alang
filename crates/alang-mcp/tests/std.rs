@@ -74,11 +74,26 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "- (<= a b)\n+ (< a b)",
         "equivalent: the branches differ only when a = b, where both return the same Int",
     ),
+    (
+        "map.map-update",
+        "lib.std.map.map-update/body/fn-body/arm[1]/rhs/let-body/else/else/arm[1]/rhs/arg[1]",
+        "- k2\n+ k",
+        "equivalent: the branch runs only when (compare k k2) is 0, and compare is 0 only on \
+         equal values (it orders even -0.0 and 0.0 apart), so k and k2 are the same value",
+    ),
 ];
 
 /// (law, target) pairs, relative to `lib.std.`, whose adequacy is also measured (plan A14).
 const LAW_TARGETS: &[(&str, &str)] = &[
     ("int.pow-is-repeated-multiplication", "int.internal.pow-up"),
+    ("map.internal.ops-stay-valid", "map.internal.balance"),
+    ("map.internal.ops-stay-valid", "map.internal.balance-l"),
+    ("map.internal.ops-stay-valid", "map.internal.glue"),
+    ("map.internal.ops-stay-valid", "map.internal.heavy"),
+    ("map.internal.ops-stay-valid", "map.internal.min-view"),
+    ("map.internal.ops-stay-valid", "map.internal.node"),
+    ("map.internal.ops-stay-valid", "map.internal.rotate-l"),
+    ("map.internal.ops-stay-valid", "map.internal.rotate-r"),
     ("string.lines-is-model", "string.internal.lines-go"),
     ("string.split-is-model", "string.internal.split-go"),
     (
@@ -94,6 +109,20 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "list.sort-by",
         "decorate, merge-sort, undecorate: no literal, condition or operator, and every variable \
          or argument swap changes its type; the algorithm is internal.merge-sort, which has a spec",
+    ),
+    (
+        "map.map-empty",
+        "(MapLeaf): a nullary constructor, nothing to mutate",
+    ),
+    (
+        "map.map-from-list",
+        "a fold of map-put from (MapLeaf): no literal, condition or operator, and every \
+         variable or argument swap changes its type; map-put has a spec",
+    ),
+    (
+        "map.map-remove",
+        "map-update with the constant (None): no literal, condition or operator, and every \
+         variable or argument swap changes its type; map-update has a spec",
     ),
     (
         "result.result-bind",
@@ -112,6 +141,34 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "two arms, each using only its own binders: swapping arm bodies leaves a variable \
          unbound and no other operator applies; parametricity fixes the function (Ok v can \
          only stay (Ok v), Err x only become (Err (f x)))",
+    ),
+    (
+        "set.set-add",
+        "unwraps the set and calls map-put on its map: no literal, condition or operator, and every variable or argument swap changes its type; map-put has a spec",
+    ),
+    (
+        "set.set-empty",
+        "(SetOf map-empty): no literal, condition or operator, nothing to swap",
+    ),
+    (
+        "set.set-from-list",
+        "a fold of set-add from set-empty: no literal, condition or operator, and every variable or argument swap changes its type; set-add has a spec",
+    ),
+    (
+        "set.set-has",
+        "unwraps the set and calls map-has on its map: no literal, condition or operator, and every variable or argument swap changes its type; map-has has a spec",
+    ),
+    (
+        "set.set-remove",
+        "unwraps the set and calls map-remove on its map: no literal, condition or operator, and every variable or argument swap changes its type; map-remove has a spec",
+    ),
+    (
+        "set.set-size",
+        "unwraps the set and calls map-size on its map: no literal, condition or operator, and every variable or argument swap changes its type; map-size has a spec",
+    ),
+    (
+        "set.set-to-list",
+        "unwraps the set and calls map-keys on its map: no literal, condition or operator, and every variable or argument swap changes its type; map-keys has a spec",
     ),
     (
         "string.from-int",

@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @70e2b257c1880806890cd49406181bdb22fa98699175fe11f76c6f9907bb4377.0
+A std.map from the elements to unit, so elements are ordered by the builtin `compare` and add, remove and has are O(log n). `eq` (and `compare`, `hash`, `show`) on sets is structural on the tree, so two sets with the same elements built in a different order can differ under `eq`; compare (set-to-list a) with (set-to-list b) instead.

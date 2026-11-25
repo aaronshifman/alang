@@ -213,6 +213,8 @@ pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagn
         .copied()
         .filter(|(_, d)| !failed.contains(&d.name))
         .collect();
+    // Totality (A10): the references that may not terminate, each of which adds `div`.
+    ck.div_sites = crate::total::div_sites(&order.iter().map(|(_, d)| *d).collect::<Vec<_>>());
     let deps = dependencies(&order);
     for scc in sccs(&deps) {
         let members: Vec<(usize, &DefDecl)> = scc.iter().map(|&i| order[i]).collect();
@@ -740,7 +742,7 @@ fn value_restriction_annotated(name: &str, path: &AstPath) -> Diagnostic {
 }
 
 /// Names referenced by `e` that are not bound inside it.
-fn free_globals(e: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
+pub(crate) fn free_globals(e: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
     match e {
         Expr::Lit(_) => {}
         Expr::Var(n) => {
@@ -796,7 +798,7 @@ fn pattern_vars(p: &Pattern, out: &mut Vec<String>) {
 
 /// Tarjan's algorithm. `deps[i]` lists what `i` depends on. Components come out dependencies
 /// first, each sorted.
-fn sccs(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn sccs(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
     struct St<'a> {
         deps: &'a [Vec<usize>],
         index: Vec<Option<usize>>,

@@ -62,7 +62,10 @@ fn mutual_recursion_and_source_order() {
             "(def even? (fn (n) (if (eq n 0) true (odd? (- n 1)))))\n\
              (def odd? (fn (n) (if (eq n 0) false (even? (- n 1)))))"
         ),
-        pairs(&[("even?", "(-> Int Bool)"), ("odd?", "(-> Int Bool)")])
+        pairs(&[
+            ("even?", "(-> Int (! [div] Bool))"),
+            ("odd?", "(-> Int (! [div] Bool))")
+        ])
     );
     assert_eq!(
         types("(def a (b 1))\n(def b (fn (x) x))"),

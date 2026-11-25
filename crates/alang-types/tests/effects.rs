@@ -395,29 +395,36 @@ fn a_non_value_s_rows_are_closed_before_later_definitions_see_it() {
 #[test]
 fn a_recursive_call_under_an_effectful_higher_order_function_checks() {
     // `node`'s row must equal `[exn async | node's row]`: labels are a set, so it has both.
+    // The recursion is on `Int`, under a lambda, so it is not structural: `div` too.
     assert_eq!(
         types(
             "(def node (fn (d) (if (<= d 0) 1 \
                (scope (fn (s) (await (spawn s (fn () (node (- d 1))))))))))"
         ),
-        pairs(&[("node", "(-> Int (! [exn async] Int))")])
+        pairs(&[("node", "(-> Int (! [exn div async] Int))")])
     );
 }
 
 #[test]
 fn references_within_a_group_carry_a_non_value_s_effects() {
-    // A CAF that reaches itself through a thunk.
+    // A CAF that reaches itself through a thunk (which may not terminate: `div`).
     let checked = run("(def g : Int (scope (fn (s) (await (spawn s (fn () g))))))").unwrap();
-    assert_eq!(checked.defs[0].effects, Labels::EXN.union(Labels::ASYNC));
+    assert_eq!(
+        checked.defs[0].effects,
+        Labels::EXN.union(Labels::ASYNC).union(Labels::DIV)
+    );
     // A CAF and a function that refers to it.
     let src = "(def table (mk 3))\n\
                (def mk (fn (n) (if (<= n 0) 0 (let ((u (println \"x\"))) table))))";
     assert_eq!(
         types(src),
-        pairs(&[("table", "Int"), ("mk", "(-> Int (! [io exn] Int))")])
+        pairs(&[("table", "Int"), ("mk", "(-> Int (! [io exn div] Int))")])
     );
     let checked = run(src).unwrap();
-    assert_eq!(checked.defs[0].effects, Labels::IO.union(Labels::EXN));
+    assert_eq!(
+        checked.defs[0].effects,
+        Labels::IO.union(Labels::EXN).union(Labels::DIV)
+    );
     // A function that refers to an effectful CAF of its group can't claim to be pure.
     assert_eq!(
         errors(
@@ -430,7 +437,8 @@ fn references_within_a_group_carry_a_non_value_s_effects() {
 
 #[test]
 fn a_caf_s_effects_reach_through_a_value_member_of_its_group() {
-    // Forcing `v` forces `x`, which forces `w`, which prints.
+    // Forcing `v` forces `x`, which forces `w`, which prints. The group's references to its
+    // non-lambda members are never structural, so they all have `div` too (A10).
     let src = "(def w (let ((u (println \"a\"))) (fn (z) (+ z v))))\n\
                (def x w)\n\
                (def v (let ((y x)) 1))\n\
@@ -438,16 +446,17 @@ fn a_caf_s_effects_reach_through_a_value_member_of_its_group() {
                (def kx (fn () x))";
     let ts = types(src);
     let get = |n: &str| ts.iter().find(|(m, _)| m == n).unwrap().1.clone();
-    assert_eq!(get("k"), "(-> Unit (! [io exn] Int))");
+    assert_eq!(get("k"), "(-> Unit (! [io exn div] Int))");
     // `w`'s function forces `v` when it is called.
     assert_eq!(
         get("kx"),
-        "(-> Unit (! [io exn] (-> Int (! [io exn] Int))))"
+        "(-> Unit (! [io exn div] (-> Int (! [io exn div] Int))))"
     );
     let checked = run(src).unwrap();
     let eff = |n: &str| checked.defs.iter().find(|d| d.name == n).unwrap().effects;
-    assert_eq!(eff("x"), Labels::IO.union(Labels::EXN));
-    assert_eq!(eff("v"), Labels::IO.union(Labels::EXN));
+    let caf = Labels::IO.union(Labels::EXN).union(Labels::DIV);
+    assert_eq!(eff("x"), caf);
+    assert_eq!(eff("v"), caf);
 }
 
 #[test]

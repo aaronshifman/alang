@@ -89,7 +89,7 @@ pub(crate) struct Checker<'e> {
     pub group_refs: Vec<(Ty, String, AstPath)>,
     /// Evaluation labels of finished definitions of this batch (A6).
     pub effects_done: HashMap<String, Labels>,
-    /// Paths (as text) of references that may not terminate: each adds `div` (Task 7 fills it).
+    /// Paths (as text) of references that may not terminate: each adds `div` (`total.rs`).
     pub div_sites: HashSet<String>,
     /// The parameter count of each batch definition whose body is a syntactic lambda (at least
     /// one). A use refreshes the rows of its partial applications, which are pure.
@@ -272,10 +272,12 @@ impl<'e> Checker<'e> {
             // a closure, so its outer arrows' rows are pure and each use may pick fresh ones.
             let ty = self.tvs.refresh_spine(&ty, arity - 1, self.level);
             self.record_use(Owner::Global(name.to_string()), &inst, path);
-            self.global_effects(name, path)?;
-            if !self.div_sites.is_empty() && self.div_sites.contains(&path.to_string()) {
-                self.add_labels(Labels::DIV, path)?;
+            if self.div_sites.contains(&path.to_string()) {
+                self.add_labels(Labels::DIV, path).map_err(|d| {
+                    d.hint("this reference may recurse forever (it is not a call on a strict subterm of a parameter), so it has `div`; recurse structurally, drop `!` from the annotation, or add (assume-total NAME)")
+                })?;
             }
+            self.global_effects(name, path)?;
             return Ok((
                 Core::Global {
                     name: name.to_string(),

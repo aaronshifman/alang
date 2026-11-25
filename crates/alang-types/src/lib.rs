@@ -20,6 +20,7 @@ mod program;
 mod property;
 mod refines;
 mod suggest;
+mod total;
 mod ty;
 mod unify;
 

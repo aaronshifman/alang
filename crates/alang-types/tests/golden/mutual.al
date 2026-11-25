@@ -1,7 +1,7 @@
 ; Mutual recursion, use before definition, and annotations.
-;=> even? : (-> Int Bool)
+;=> even? : (-> Int (! [div] Bool))
 (def even? (fn (n) (if (eq n 0) true (odd? (- n 1)))))
-;=> odd? : (-> Int Bool)
+;=> odd? : (-> Int (! [div] Bool))
 (def odd? (fn (n) (if (eq n 0) false (even? (- n 1)))))
 ;=> early : Int
 (def early (late 3))

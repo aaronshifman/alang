@@ -8,7 +8,7 @@ use alang_syntax::Diagnostic;
 use super::hook::{DebugHook, Point};
 use super::inspect::{cache_liveness, locals, owned, task_frames};
 use super::{DebugError, FrameSite};
-use crate::budget::{Fault, Site};
+use crate::budget::{Budget, Fault, Site};
 use crate::heap::Heap;
 use crate::locate::trace_lines;
 use crate::machine::{CapturedIo, Frame, GState, Machine, NoHook, Outcome};
@@ -184,7 +184,9 @@ impl DebugHook {
         };
 
         let ext = r.ext;
-        let mut budget = (*m.budget).clone();
+        // Each eval gets the run's limits afresh (not what is left of the run's budget), so a
+        // session that ran out of steps or time can still be inspected.
+        let mut budget = Budget::new(&self.config);
         let mut io = CapturedIo::with_limit(0);
         let mut sub = Machine::new(&ext, &mut io, &self.config, &mut budget);
         sub.heap = std::mem::take(&mut m.heap);

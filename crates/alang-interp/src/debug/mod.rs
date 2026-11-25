@@ -262,8 +262,9 @@ impl Session {
     /// Runs `ext` (a `lower_extension` of `program()` whose entry is a `Probe`'s def) applied to
     /// the binders `scope` (the probe's) of the frame at `site` (from `frame_site`), in the
     /// paused heap (A14), refusing effects (A15). Returns the value, printed (at most 10 000
-    /// bytes). `BadFrame` if the session has moved on from `site`. The session is left as it
-    /// was and the sub-run's steps do not count against it; but a sub-run cut short by its
+    /// bytes). `BadFrame` if the session has moved on from `site`. The sub-run has the
+    /// session's limits afresh (so it works after the run ran out of steps or time). The
+    /// session is left as it was and the sub-run's steps do not count against it; but a sub-run cut short by its
     /// step budget or the heap limit leaves the objects its frames held allocated until the
     /// session ends.
     pub fn eval(

@@ -170,15 +170,19 @@ fn a_debug_session_over_mcp() {
         f.ok("debug_end", json!({ "session": id3 })),
         json!({ "ended": true })
     );
-    assert_eq!(f.err("debug_end", json!({ "session": id3 })), "debug.ended");
+    let e = f.call("debug_end", json!({ "session": id3 })).unwrap_err();
+    assert_eq!(e[0].code, "debug.ended");
+    assert!(e[0].message.contains("`debug_end`"), "{}", e[0].message);
 }
 
 #[test]
 fn at_most_four_sessions_stay_open() {
     let f = fx(DEFS);
     let ids: Vec<u64> = (0..5).map(|i| f.start(&format!("(f {i})"))).collect();
-    // Starting the fifth ended the least recently used: the first.
-    assert_eq!(f.step(ids[0], "step").unwrap_err()[0].code, "debug.ended");
+    // Starting the fifth ended the least recently used: the first. The error says why.
+    let e = f.step(ids[0], "step").unwrap_err();
+    assert_eq!(e[0].code, "debug.ended");
+    assert!(e[0].message.contains("to make room"), "{}", e[0].message);
     for id in &ids[1..] {
         let r = f.step(*id, "step").unwrap();
         assert!(r["location"]["at"].is_string(), "{r}");
@@ -211,6 +215,19 @@ fn assumptions_make_sessions_stale() {
         json!({ "name": "down", "source": "(assume-total down)" }),
     );
     assert_eq!(f.step(id, "step").unwrap_err()[0].code, "debug.stale");
+    // Ending a stale session succeeds: it has ended.
+    let id = f.start("(down 3)");
+    f.ok("unassume", json!({ "name": "down" }));
+    assert_eq!(
+        f.ok("debug_end", json!({ "session": id })),
+        json!({ "ended": true })
+    );
+    let e = f
+        .call("debug_step", json!({ "session": id, "mode": "step" }))
+        .unwrap_err();
+    assert_eq!(e[0].code, "debug.ended");
+    assert!(e[0].message.contains("`debug_end`"), "{}", e[0].message);
+    f.ok("define", json!({ "source": "(assume-total down)" }));
     let id = f.start("(down 3)");
     f.ok("unassume", json!({ "name": "down" }));
     assert_eq!(
@@ -401,4 +418,70 @@ fn a_run_s_last_fault_ends_its_session() {
         f.err("debug_frames", json!({ "session": id })),
         "debug.ended"
     );
+}
+
+#[test]
+fn the_timeout_bounds_a_step_and_evals_get_fresh_limits() {
+    let f = fx("(def spin (fn (n) (spin (+ n 1))))");
+    let r = f.ok(
+        "debug_start",
+        json!({ "expr": "(spin 0)", "timeout_ms": 200, "max_steps": 1_000_000_000u64 }),
+    );
+    let id = r["session"].as_u64().unwrap();
+    let t = std::time::Instant::now();
+    let r = f.step(id, "continue").unwrap();
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(60),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(r["fault"]["code"], "eval.timeout", "{r}");
+    assert_eq!(r["final"], true, "{r}");
+    let e = f.step(id, "step").unwrap_err();
+    assert_eq!(e[0].code, "debug.ended");
+    assert!(e[0].message.contains("final fault"), "{}", e[0].message);
+    // The run is out of time, but an eval has its own.
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "(+ n 1)" }),
+    );
+    assert!(v["value"].as_str().unwrap().parse::<u64>().is_ok(), "{v}");
+}
+
+#[test]
+fn a_replay_shows_only_the_property_s_frame() {
+    // The check harness applies the property in tail position and the replay holds until the
+    // last argument is applied, so its frame is never on the stack while paused: debug_eval's
+    // "check harness" refusal is a guard that no session reaches.
+    let f = fx(DEFS);
+    let r = f.ok(
+        "debug_start",
+        json!({ "replay": { "property": "all_small" } }),
+    );
+    let id = r["session"].as_u64().unwrap();
+    let fr = f.ok("debug_frames", json!({ "session": id }));
+    assert_eq!(
+        fr["tasks"][0]["frames"].as_array().unwrap().len(),
+        1,
+        "{fr}"
+    );
+    assert_eq!(
+        f.err(
+            "debug_eval",
+            json!({ "session": id, "frame": 1, "expr": "1" })
+        ),
+        "mcp.bad_params"
+    );
+}
+
+#[test]
+fn an_unknown_breakpoint_name_gets_suggestions() {
+    let f = fx(DEFS);
+    let id = f.start("(f 1)");
+    let e = f
+        .call("debug_break", json!({ "session": id, "name": "gg" }))
+        .unwrap_err();
+    assert_eq!(e[0].code, "store.not_found");
+    let d = f.call("view", json!({ "name": "gg" })).unwrap_err();
+    assert_eq!(e[0].hint, d[0].hint);
 }

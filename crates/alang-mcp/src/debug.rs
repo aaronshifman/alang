@@ -37,15 +37,20 @@ pub const MAX_TIMEOUT_MS: u64 = 60_000;
 pub struct Sessions {
     /// The last id handed out (ids start at 1).
     next: u64,
+    /// Bumped on every use: orders sessions by how recently they were used.
+    tick: u64,
     open: BTreeMap<u64, Open>,
-    /// Ids that ended recently, oldest first.
-    ended: VecDeque<u64>,
+    /// Ids that ended recently, oldest first, with why.
+    ended: VecDeque<(u64, &'static str)>,
 }
 
 struct Open {
     session: Session,
     /// The image generation the session was started at.
     generation: u64,
+    /// The registry's tick when the session was last used (least recently used ends first).
+    tick: u64,
+    /// When it was last used (an idle session's thread ends on its own).
     used: Instant,
     /// The evaluated expression (source and HIR), for typing `debug_eval` in its frames; None
     /// for a replay, whose entry is the check harness.
@@ -53,64 +58,81 @@ struct Open {
     config: Config,
 }
 
+/// Why a session ended, as `debug.ended` says.
+const EVICTED: &str = "it was ended to make room for a newer session (at most 4 are open; the least recently used ends)";
+const IDLE_END: &str = "it was idle for 10 minutes";
+const STALE: &str = "the codebase changed since it started";
+const FINISHED: &str = "its program finished";
+const ENDED: &str = "it was ended with `debug_end`";
+/// A step after a fault that ends the run (the session is still open for inspection).
+const FINAL: &str = "its run ended with a final fault; `debug_frames` and `debug_eval` still work until `debug_end`";
+
 fn diag(code: &str, message: impl Into<String>, hint: &str) -> Vec<Diagnostic> {
     one(Diagnostic::new(code, message).hint(hint))
 }
 
-fn ended(id: u64) -> Vec<Diagnostic> {
+fn ended(id: u64, why: &str) -> Vec<Diagnostic> {
     diag(
         "debug.ended",
-        format!("debug session {id} has ended"),
+        format!("debug session {id} has ended: {why}"),
         "start a new one with `debug_start`",
     )
 }
 
 impl Sessions {
-    fn remember(&mut self, id: u64) {
-        self.ended.push_back(id);
-        while self.ended.len() > REMEMBERED {
-            self.ended.pop_front();
-        }
-    }
-
-    /// Ends session `id` (if open) and remembers that it ended.
-    fn retire(&mut self, id: u64) {
+    /// Ends session `id` (if open) and remembers why.
+    fn retire(&mut self, id: u64, why: &'static str) {
         if let Some(mut o) = self.open.remove(&id) {
             o.session.end();
-            self.remember(id);
+            self.ended.push_back((id, why));
+            while self.ended.len() > REMEMBERED {
+                self.ended.pop_front();
+            }
         }
     }
 
-    /// Registers a new session and returns its id, making room first.
-    fn add(&mut self, o: Open) -> u64 {
-        self.next += 1;
-        let id = self.next;
-        if o.session.is_ended() {
-            self.remember(id);
-            return id;
-        }
-        // Sessions idle past the timeout have ended on their own.
-        let idle: Vec<u64> = self
+    /// Makes room for one more session before it starts, so that no more than
+    /// [`MAX_SESSIONS`] programs (and their heaps) are ever alive: ends the sessions that have
+    /// ended or gone idle, then the least recently used.
+    fn make_room(&mut self) {
+        let gone: Vec<(u64, &'static str)> = self
             .open
             .iter()
-            .filter(|(_, o)| o.session.is_ended() || o.used.elapsed() >= IDLE)
-            .map(|(id, _)| *id)
+            .filter_map(|(id, o)| {
+                if o.session.is_ended() {
+                    Some((*id, FINISHED))
+                } else if o.used.elapsed() >= IDLE {
+                    Some((*id, IDLE_END))
+                } else {
+                    None
+                }
+            })
             .collect();
-        for id in idle {
-            self.retire(id);
+        for (id, why) in gone {
+            self.retire(id, why);
         }
         while self.open.len() >= MAX_SESSIONS {
-            let lru = self
+            match self
                 .open
                 .iter()
-                .min_by_key(|(_, o)| o.used)
-                .map(|(id, _)| *id);
-            match lru {
-                Some(id) => self.retire(id),
+                .min_by_key(|(_, o)| o.tick)
+                .map(|(id, _)| *id)
+            {
+                Some(id) => self.retire(id, EVICTED),
                 None => break,
             }
         }
+    }
+
+    /// Registers a session (after [`Sessions::make_room`]) and returns its id.
+    fn add(&mut self, mut o: Open) -> u64 {
+        self.next += 1;
+        self.tick += 1;
+        let id = self.next;
+        o.tick = self.tick;
         self.open.insert(id, o);
+        // A program that ended at once is remembered as such.
+        self.tidy(id);
         id
     }
 
@@ -119,51 +141,66 @@ impl Sessions {
     fn get(&mut self, id: u64, generation: u64) -> Result<&mut Open, Vec<Diagnostic>> {
         match self.open.get(&id) {
             Some(o) if o.generation != generation => {
-                self.retire(id);
+                self.retire(id, STALE);
                 Err(diag(
                     "debug.stale",
                     format!("the codebase changed since debug session {id} started; it has ended"),
                     "start a new session with `debug_start`",
                 ))
             }
+            Some(o) if o.used.elapsed() >= IDLE => {
+                // Its thread has ended on its own.
+                self.retire(id, IDLE_END);
+                Err(ended(id, IDLE_END))
+            }
             Some(_) => {
+                self.tick += 1;
+                let tick = self.tick;
                 let o = self.open.get_mut(&id).expect("just found");
+                o.tick = tick;
                 o.used = Instant::now();
                 Ok(o)
             }
-            None if self.ended.contains(&id) => Err(ended(id)),
-            None => Err(diag(
-                "debug.no_session",
-                format!("there is no debug session {id}"),
-                "`debug_start` returns a session id",
-            )),
+            None => match self.ended.iter().find(|(e, _)| *e == id) {
+                Some((_, why)) => Err(ended(id, why)),
+                None => Err(diag(
+                    "debug.no_session",
+                    format!("there is no debug session {id}"),
+                    "`debug_start` returns a session id",
+                )),
+            },
         }
+    }
+
+    /// After a call on session `id`: forgets it if its program has ended (its thread is gone),
+    /// and turns a session error into diagnostics (A17).
+    fn settle<T>(&mut self, id: u64, r: Result<T, DebugError>) -> Result<T, Vec<Diagnostic>> {
+        let gone = self.open.get(&id).is_none_or(|o| o.session.is_ended());
+        self.tidy(id);
+        r.map_err(|e| match e {
+            DebugError::Ended => ended(id, if gone { FINISHED } else { FINAL }),
+            DebugError::BadFrame(m) => {
+                diag("mcp.bad_params", m, "`debug_frames` lists the frames")
+            }
+            DebugError::Unavailable(m) => diag(
+                "debug.unavailable",
+                m,
+                "the frame no longer holds that local; evaluate in a frame that does",
+            ),
+            DebugError::Effect(m) => diag(
+                "debug.eval_effect",
+                m,
+                "`debug_eval` runs only expressions without io or async, which write no existing Ref or Array",
+            ),
+            DebugError::Diagnostics(ds) => ds,
+        })
     }
 
     /// Forgets session `id` if its program has ended (its thread is gone).
     fn tidy(&mut self, id: u64) {
         if self.open.get(&id).is_some_and(|o| o.session.is_ended()) {
-            self.retire(id);
+            self.retire(id, FINISHED);
         }
-    }
-}
-
-/// A session error as diagnostics (A17).
-fn debug_error(id: u64, e: DebugError) -> Vec<Diagnostic> {
-    match e {
-        DebugError::Ended => ended(id),
-        DebugError::BadFrame(m) => diag("mcp.bad_params", m, "`debug_frames` lists the frames"),
-        DebugError::Unavailable(m) => diag(
-            "debug.unavailable",
-            m,
-            "the frame no longer holds that local; evaluate in a frame that does",
-        ),
-        DebugError::Effect(m) => diag(
-            "debug.eval_effect",
-            m,
-            "`debug_eval` runs only expressions without io or async, which write no existing Ref or Array",
-        ),
-        DebugError::Diagnostics(ds) => ds,
     }
 }
 
@@ -312,6 +349,7 @@ pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
             ));
         }
     };
+    st.debug.make_room();
     let (session, mut report) = Session::start(Start {
         prog,
         maps: Arc::new(maps),
@@ -326,6 +364,7 @@ pub fn start(st: &mut State, p: DebugStartParams) -> Reply {
     let id = st.debug.add(Open {
         session,
         generation: st.generation,
+        tick: 0,
         used: Instant::now(),
         entry,
         config: config.clone(),
@@ -349,32 +388,35 @@ pub fn step(st: &mut State, p: DebugStepParams) -> Reply {
     let o = st.debug.get(p.session, st.generation)?;
     let r = o.session.step(mode);
     let done = o.session.is_ended();
-    st.debug.tidy(p.session);
-    Ok(report_json(r.map_err(|e| debug_error(p.session, e))?, done))
+    let r = st.debug.settle(p.session, r)?;
+    Ok(report_json(r, done))
 }
 
 pub fn set_break(st: &mut State, p: DebugBreakParams) -> Reply {
     let o = st.debug.get(p.session, st.generation)?;
     let cx = st.cb.eval_context().map_err(one)?;
-    let member = cx.resolver().term(&p.name).ok_or_else(|| {
-        diag(
-            "store.not_found",
-            format!("no definition is named `{}`", p.name),
-            "breakpoints take a definition's current full name, as `view` does",
-        )
-    })?;
+    let Some(member) = cx.resolver().term(&p.name) else {
+        // The store's own not-found error, with its suggestions; or a name that is not a
+        // definition's.
+        return Err(match st.cb.view(&p.name) {
+            Err(d) => one(d),
+            Ok(_) => diag(
+                "store.not_found",
+                format!("`{}` is not a definition's current name", p.name),
+                "breakpoints take a definition's current full name, as `view` shows it",
+            ),
+        });
+    };
     let enable = p.enable.unwrap_or(true);
     let r = o.session.set_break(member, enable);
-    st.debug.tidy(p.session);
-    let reachable = r.map_err(|e| debug_error(p.session, e))?;
+    let reachable = st.debug.settle(p.session, r)?;
     Ok(json!({ "name": p.name, "enabled": enable, "reachable": reachable }))
 }
 
 pub fn frames(st: &mut State, p: DebugSessionParams) -> Reply {
     let o = st.debug.get(p.session, st.generation)?;
     let r = o.session.frames();
-    st.debug.tidy(p.session);
-    Ok(frames_json(&r.map_err(|e| debug_error(p.session, e))?))
+    Ok(frames_json(&st.debug.settle(p.session, r)?))
 }
 
 pub fn eval(st: &mut State, p: DebugEvalParams) -> Reply {
@@ -386,29 +428,26 @@ pub fn eval(st: &mut State, p: DebugEvalParams) -> Reply {
         generation,
         ..
     } = st;
-    let id = p.session;
-    let o = debug.get(id, *generation)?;
+    let o = debug.get(p.session, *generation)?;
     let r = (|| {
-        let site = o
-            .session
-            .frame_site(p.task, p.frame)
-            .map_err(|e| debug_error(id, e))?;
+        let site = o.session.frame_site(p.task, p.frame)?;
         let at = match (site.member, &o.entry) {
             (Some((h, i)), _) => ProbeAt::Member(h, i),
             (None, Some((src, def))) => ProbeAt::Entry(src, def),
             (None, None) => {
-                return Err(diag(
-                    "mcp.bad_params",
-                    format!(
-                        "frame {} is the check harness, which has no source",
-                        p.frame
-                    ),
-                    "evaluate in a frame of the property or what it calls",
-                ));
+                return Err(DebugError::BadFrame(format!(
+                    "frame {} is the check harness, which has no source; evaluate in a frame of \
+                     the property or what it calls",
+                    p.frame
+                )));
             }
         };
-        let cx = cb.eval_context().map_err(one)?;
-        let probe = cb.debug_probe(&cx, at, site.node, &p.expr)?;
+        let cx = cb
+            .eval_context()
+            .map_err(|d| DebugError::Diagnostics(one(d)))?;
+        let probe = cb
+            .debug_probe(&cx, at, site.node, &p.expr)
+            .map_err(DebugError::Diagnostics)?;
         let base = o.session.program().clone();
         let ext = prepare_extension(
             cb,
@@ -419,23 +458,24 @@ pub fn eval(st: &mut State, p: DebugEvalParams) -> Reply {
             &mut Budget::new(&o.config),
             &mut CapturedIo::default(),
             cache,
-        )?;
-        let value = o
-            .session
-            .eval(site, ext, probe.scope)
-            .map_err(|e| debug_error(id, e))?;
+        )
+        .map_err(DebugError::Diagnostics)?;
+        let value = o.session.eval(site, ext, probe.scope)?;
         Ok(json!({
             "value": value,
             "type": probe.type_text,
             "effects": probe.effects.names(),
         }))
     })();
-    debug.tidy(id);
-    r
+    debug.settle(p.session, r)
 }
 
+/// Ends the session. A session the codebase changed under ends here too, without an error.
 pub fn end(st: &mut State, p: DebugSessionParams) -> Reply {
-    st.debug.get(p.session, st.generation)?;
-    st.debug.retire(p.session);
+    if st.debug.open.contains_key(&p.session) {
+        st.debug.retire(p.session, ENDED);
+    } else {
+        st.debug.get(p.session, st.generation)?;
+    }
     Ok(json!({ "ended": true }))
 }

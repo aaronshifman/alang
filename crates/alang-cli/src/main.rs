@@ -1010,6 +1010,7 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
             }
             ("unmount", _) => {
                 st.cb.unmount(&args[0]).map_err(one)?;
+                st.changed();
                 vec![format!("unmounted {}", args[0])]
             }
             _ => unreachable!("subcommands are checked above"),

@@ -432,9 +432,28 @@ fn an_eval_out_of_steps_leaves_the_session_running() {
 }
 
 #[test]
+fn an_eval_after_the_run_ran_out_of_steps_has_its_own() {
+    let config = Config {
+        max_steps: 5_000,
+        ..long()
+    };
+    let (cb, mut s, _, e) = session_opts(
+        "(def spin (fn (n) (spin (+ n 1))))",
+        "(spin 0)",
+        with_config(config),
+    );
+    let r = s.step(Mode::Continue).unwrap();
+    assert!(
+        matches!(&r.stop, Stop::Fault { code, last: true, .. } if code == "eval.budget_exceeded"),
+        "{r:?}"
+    );
+    let v = eval_at(&cb, &e, &mut s, 0, "(+ n 1)").unwrap();
+    assert!(v.parse::<u64>().is_ok(), "{v}");
+}
+
+#[test]
 fn an_eval_after_a_long_pause_still_has_the_run_s_time() {
-    // Guards the pause loop's ordering: the pause is shifted off the deadline before each
-    // command runs, because an eval's sub-run copies the session's budget as it starts.
+    // An eval's sub-run has the session's limits afresh, however long the session paused.
     // `(count 20000 0)` runs well past one deadline check (every 4096 steps).
     let config = Config {
         timeout: Duration::from_secs(1),

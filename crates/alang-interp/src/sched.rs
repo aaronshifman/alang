@@ -202,10 +202,10 @@ impl Machine<'_, '_, '_> {
             let want = Duration::from_millis(at - now);
             let left = self.budget.remaining();
             if want > left {
-                std::thread::sleep(left);
+                self.budget.sleep(left)?;
                 return Err(self.budget.timeout_fault());
             }
-            std::thread::sleep(want);
+            self.budget.sleep(want)?;
         }
         Ok(())
     }

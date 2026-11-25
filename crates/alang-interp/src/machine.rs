@@ -463,6 +463,10 @@ impl<'p> Machine<'p, '_, '_> {
         // The entry task; applied arguments run in it too.
         self.tasks.push(Task::new("expr".into()));
         self.live = 1;
+        // A halt requested before the run cancels it before the first step.
+        if let Err(f) = self.budget.poll() {
+            return Err(self.report(h, f));
+        }
         if let Err(f) = self.push(self.prog.entry, &[], Ret::Root) {
             return Err(self.report(h, f));
         }

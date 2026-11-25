@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use alang_store::{Hash, NodeId};
 
+use crate::control::Halt;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub max_steps: u64,
@@ -31,6 +33,9 @@ pub struct Config {
     pub real_clock: bool,
     /// The most tasks alive at once, counting the entry (spec §7.1).
     pub max_tasks: usize,
+    /// Asked from outside to stop (an MCP cancellation): the run ends with `eval.cancelled`
+    /// (C5 plan, A3, A4).
+    pub halt: Option<Halt>,
 }
 
 impl Default for Config {
@@ -47,6 +52,7 @@ impl Default for Config {
             seed: 0,
             real_clock: false,
             max_tasks: 10_000,
+            halt: None,
         }
     }
 }
@@ -111,6 +117,7 @@ impl Fault {
             "internal"
                 | "eval.budget_exceeded"
                 | "eval.timeout"
+                | "eval.cancelled"
                 | "eval.out_of_memory"
                 | "eval.too_many_tasks"
                 | "deadlock"
@@ -125,6 +132,7 @@ pub struct Budget {
     max: u64,
     deadline: Instant,
     timeout: Duration,
+    halt: Option<Halt>,
 }
 
 impl Budget {
@@ -134,6 +142,7 @@ impl Budget {
             max: cfg.max_steps,
             deadline: Instant::now() + cfg.timeout,
             timeout: cfg.timeout,
+            halt: cfg.halt.clone(),
         }
     }
 
@@ -145,10 +154,34 @@ impl Budget {
                 format!("evaluation took more than {} steps", self.max),
             ));
         }
-        if self.steps.is_multiple_of(4096) && Instant::now() > self.deadline {
+        if self.steps.is_multiple_of(4096) {
+            self.poll()?;
+        }
+        Ok(())
+    }
+
+    /// Fails if the run was halted or is past its deadline.
+    pub fn poll(&self) -> Result<(), Fault> {
+        if self.halt.as_ref().is_some_and(Halt::is_requested) {
+            return Err(cancelled_fault());
+        }
+        if Instant::now() > self.deadline {
             return Err(self.timeout_fault());
         }
         Ok(())
+    }
+
+    /// Sleeps `d` of real time (the real clock's waits). A halt ends it early, with
+    /// `eval.cancelled`.
+    pub fn sleep(&self, d: Duration) -> Result<(), Fault> {
+        match &self.halt {
+            Some(h) if h.sleep(d) => Err(cancelled_fault()),
+            Some(_) => Ok(()),
+            None => {
+                std::thread::sleep(d);
+                Ok(())
+            }
+        }
     }
 
     /// Moves the deadline `d` later: time spent paused in a debugger does not count.
@@ -167,4 +200,9 @@ impl Budget {
             format!("evaluation took longer than {:?}", self.timeout),
         )
     }
+}
+
+/// The fault of a run halted from outside (spec §7.2).
+pub fn cancelled_fault() -> Fault {
+    Fault::new("eval.cancelled", "evaluation was cancelled")
 }

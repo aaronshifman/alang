@@ -18,7 +18,7 @@ mod tasks;
 mod unwind;
 mod value;
 
-pub use budget::{Budget, Config, Fault, Site};
+pub use budget::{Budget, Config, Fault, Site, cancelled_fault};
 pub use code::{Code, CodeTerm, source, to_expr};
 pub use control::{Halt, RUN_STACK, Slot, Slots};
 pub use eval::{EvalOutcome, Evaluated, eval, eval_with};

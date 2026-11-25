@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use alang_check::{CheckConfig, CheckResult, Evidence, Scope, Seed, Status};
-use alang_interp::{Config, EvalOutcome, eval_with};
-use alang_store::{Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem};
+use alang_interp::{Config, EvalOutcome, eval_with, expansion};
+use alang_store::{HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem};
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::{check_expr, type_text};
 use rmcp::schemars::JsonSchema;
@@ -734,6 +734,23 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
         && let Some(l) = st.cb.lock_view(v.item.kind, &v.item.name).map_err(one)?
     {
         out["lock"] = lock_json(&l);
+    }
+    if v.item.kind == Kind::Term {
+        let key = (v.item.hash, v.item.idx);
+        let group = st.cb.term_group(&key.0).map_err(one)?;
+        if group
+            .get(key.1 as usize)
+            .is_some_and(|d| matches!(d.body, HCore::Splice(_)))
+        {
+            match expansion(&st.cb, key, &Config::default(), &mut st.cache) {
+                Ok(src) => out["expanded"] = json!(src),
+                Err(ds) => {
+                    if let Some(d) = ds.first() {
+                        out["expanded_error"] = json!({ "code": d.code, "message": d.message });
+                    }
+                }
+            }
+        }
     }
     if let Some(s) = v.notes {
         out["notes"] = json!(s.marker());

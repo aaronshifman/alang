@@ -353,3 +353,27 @@ fn an_expanded_splice_definition_points_every_origin_at_its_splice() {
     // The expanded body is a real application, so it emitted code with origins.
     assert!(f.blocks.iter().flat_map(|b| &b.origins).any(|o| *o == 0));
 }
+
+#[test]
+fn expansion_returns_the_generated_source_and_caches_it() {
+    let c = cb("(def two (quote 2))\n\
+                (def count (fn (n) (if (< n 1) 0 (count (- n 1)))))\n\
+                (def four : Int (splice (let ((u (count 10000))) (quote (+ (splice two) (splice two))))))");
+    let item = c.view("four").unwrap().item;
+    let key = (item.hash, item.idx);
+    let full = Config {
+        timeout: std::time::Duration::from_secs(60),
+        ..Config::default()
+    };
+    let mut cache = Expansions::default();
+    assert_eq!(expansion(&c, key, &full, &mut cache).unwrap(), "(+ 2 2)");
+    // Cached: the splice does not run again, so a budget it would exceed is no obstacle.
+    let tight = Config {
+        max_steps: 50_000,
+        ..Config::default()
+    };
+    assert_eq!(expansion(&c, key, &tight, &mut cache).unwrap(), "(+ 2 2)");
+    cache.clear();
+    let ds = expansion(&c, key, &tight, &mut cache).unwrap_err();
+    assert_eq!(ds[0].code, "eval.budget_exceeded", "{ds:#?}");
+}

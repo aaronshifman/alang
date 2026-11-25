@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use alang_lower::{
-    Collected, LowerError, LowerOptions, Program, collect, lower_collected, lower_extension,
+    Collected, LowerError, LowerOptions, Member, Program, collect, lower_collected, lower_extension,
 };
 use alang_store::{Codebase, EvalContext, HCore, HDef, Hash, TermRef};
 use alang_syntax::{AstPath, DefDecl, Diagnostic, Lit, TopLevel};
@@ -43,7 +43,8 @@ type Key = (Hash, u32);
 /// does not change; whoever owns one clears it after any change.
 #[derive(Default)]
 pub struct Expansions {
-    done: HashMap<Key, HDef>,
+    /// Each expansion, with the generated code's source (for `expansion`).
+    done: HashMap<Key, (HDef, String)>,
 }
 
 impl Expansions {
@@ -154,6 +155,47 @@ pub fn prepare_extension(
     Ok(prog)
 }
 
+/// The source of the code that the splice definition `key` generates: from `cache`, or by
+/// expanding it now (as `Phase::Eval`, on a fresh budget from `config`), which adds it to `cache`.
+pub fn expansion(
+    cb: &Codebase,
+    key: (Hash, u32),
+    config: &Config,
+    cache: &mut Expansions,
+) -> Result<String, Vec<Diagnostic>> {
+    if let Some((_, src)) = cache.done.get(&key) {
+        return Ok(src.clone());
+    }
+    let cx = cb.eval_context().map_err(|d| vec![d])?;
+    let one = |d| vec![d];
+    let def = cb
+        .term_group(&key.0)
+        .map_err(one)?
+        .into_iter()
+        .nth(key.1 as usize)
+        .ok_or_else(|| vec![Diagnostic::new("internal", "no such member")])?;
+    if !is_splice(&def) {
+        return Err(vec![Diagnostic::new("internal", "not a splice definition")]);
+    }
+    // `expand` reads only the member itself from `col`.
+    let mut col = Collected::default();
+    let name = cb.term_name(&key.0, key.1).map_err(one)?;
+    col.terms.insert(key, Member { name, def });
+    let mut ex = Expander {
+        cb,
+        cx: &cx,
+        phase: Phase::Eval,
+        splice_config: config.for_splice(),
+        budget: &mut Budget::new(config),
+        io: &mut CapturedIo::with_limit(0),
+        done: &mut cache.done,
+        active: Vec::new(),
+        skip: HashSet::new(),
+    };
+    ex.expand(&col, key)?;
+    Ok(cache.done[&key].1.clone())
+}
+
 struct Expander<'a> {
     cb: &'a Codebase,
     cx: &'a EvalContext,
@@ -165,7 +207,7 @@ struct Expander<'a> {
     /// Where the splices' output would go: splices can't print, so it receives nothing.
     io: &'a mut CapturedIo,
     /// Expanded splice definitions (the caller's cache).
-    done: &'a mut HashMap<Key, HDef>,
+    done: &'a mut HashMap<Key, (HDef, String)>,
     /// The splice definitions being expanded, outermost first.
     active: Vec<Key>,
     /// Members of the program being extended (`prepare_extension`): already expanded and
@@ -229,7 +271,7 @@ impl Expander<'_> {
                 return Ok(());
             }
             for k in pending {
-                let def = self.done[&k].clone();
+                let def = self.done[&k].0.clone();
                 let more = collect(self.cb, &def).map_err(|d| vec![d])?;
                 col.terms.get_mut(&k).expect("pending is in col").def = def;
                 col.expanded.insert(k);
@@ -296,7 +338,7 @@ impl Expander<'_> {
                 .at_path(&AstPath::root(name)),
             ]);
         };
-        let def = recheck(
+        let done = recheck(
             self.cx,
             self.phase,
             &name,
@@ -306,7 +348,7 @@ impl Expander<'_> {
             self.budget,
         )
         .map_err(|d| vec![d])?;
-        self.done.insert(key, def);
+        self.done.insert(key, done);
         Ok(())
     }
 
@@ -570,7 +612,7 @@ fn recheck(
     term: &Code,
     prog: &Program,
     budget: &mut Budget,
-) -> Result<HDef, Diagnostic> {
+) -> Result<(HDef, String), Diagnostic> {
     let blame = |f: Fault| fault_diagnostic(&f, "", (None, None)).at_path(&AstPath::root(name));
     let decl = DefDecl {
         name: format!("{name}%splice"),
@@ -578,6 +620,7 @@ fn recheck(
         ann: Some(scheme.to_surface_exact()),
         body: to_expr(term, prog, budget).map_err(blame)?,
     };
+    let generated = decl.body.to_sexpr().to_string();
     let checked = match check_program(cx.env(), &[TopLevel::Def(decl)]) {
         Ok(c) => c,
         Err(ds) => {
@@ -606,7 +649,7 @@ fn recheck(
         .at_path(&AstPath::root(name))
         .hint(format!("generated code: {src}")));
     }
-    cx.convert(&checked.defs[0])
+    Ok((cx.convert(&checked.defs[0])?, generated))
 }
 
 fn lower_diagnostic(phase: Phase, e: LowerError) -> Diagnostic {

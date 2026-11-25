@@ -1326,3 +1326,43 @@ fn an_io_law_is_refused_and_an_effectful_implementation_reports_effectful() {
         "{t}"
     );
 }
+
+#[test]
+fn view_shows_what_a_splice_definition_expands_to() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def two (quote 2))\n\
+                          (def four (splice (quote (+ (splice two) (splice two)))))\n\
+                          (def k : Int (splice (let ((u (println \"gen\"))) (quote 1))))\n\
+                          (def plain (+ 1 2))"}),
+    );
+    let v = f.ok("view", json!({"name": "four"}));
+    assert_eq!(v["expanded"], "(+ 2 2)", "{v}");
+    assert!(v.get("expanded_error").is_none(), "{v}");
+
+    // An update clears the expansion cache, so view expands again.
+    f.ok(
+        "update",
+        json!({"name": "two", "source": "(def two (quote 3))"}),
+    );
+    let v = f.ok("view", json!({"name": "four"}));
+    assert_eq!(v["expanded"], "(+ 3 3)", "{v}");
+
+    // A splice that can't be expanded shows why.
+    let v = f.ok("view", json!({"name": "k"}));
+    assert_eq!(v["expanded_error"]["code"], "splice.io", "{v}");
+    assert!(
+        v["expanded_error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("io"),
+        "{v}"
+    );
+    assert!(v.get("expanded").is_none(), "{v}");
+
+    // A plain definition has neither.
+    let v = f.ok("view", json!({"name": "plain"}));
+    assert!(v.get("expanded").is_none(), "{v}");
+    assert!(v.get("expanded_error").is_none(), "{v}");
+}

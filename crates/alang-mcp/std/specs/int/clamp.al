@@ -1,0 +1,2 @@
+(namespace int)
+(spec clamp : (-> Int Int Int (! [] Int)) (prop examples (fn () (if (eq (clamp -5 0 10) 0) (if (eq (clamp 15 0 10) 10) (eq (clamp 5 0 10) 5) false) false))) (prop inside (fn (x lo hi) (if (<= lo x) (if (<= x hi) (eq (clamp x lo hi) x) true) true))) (prop inverted (fn (x lo hi) (if (> lo hi) (eq (clamp x lo hi) lo) true))) (prop within (fn (x lo hi) (if (<= lo hi) (let ((c (clamp x lo hi))) (if (<= lo c) (<= c hi) false)) true))))

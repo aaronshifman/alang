@@ -24,6 +24,8 @@ const CREATED: &str = "2026-11-25T00:00:00Z";
 /// Every `(assume-total …)` in std, relative to `lib.std.` (plan A15). Each needs a `total:`
 /// note saying why the function terminates.
 const ASSUMPTIONS: &[&str] = &[
+    "int.gcd",
+    "int.internal.pow-up",
     "list.internal.merge",
     "list.internal.merge-sort",
     "list.range",
@@ -34,18 +36,76 @@ const DIVERGENT: &[(&str, &str)] = &[];
 
 /// Mutants allowed to survive (plan A14): (subject relative to `lib.std.`, mutant path,
 /// diff as adequacy prints it, reason).
-const SURVIVORS: &[(&str, &str, &str, &str)] = &[];
+const SURVIVORS: &[(&str, &str, &str, &str)] = &[
+    (
+        "int.abs",
+        "lib.std.int.abs/body/fn-body/cond",
+        "- (< x 0)\n+ (<= x 0)",
+        "equivalent: the branches differ only at x = 0, where (- 0 x) is 0 = x",
+    ),
+    (
+        "int.abs",
+        "lib.std.int.abs/body/fn-body/cond/arg[1]",
+        "- 0\n+ 1",
+        "equivalent: (< x 1) differs from (< x 0) only at x = 0, where (- 0 x) is 0 = x",
+    ),
+    (
+        "int.clamp",
+        "lib.std.int.clamp/body/fn-body",
+        "- (lib.std.int.max lo (lib.std.int.min x hi))\n+ (lib.std.int.max (lib.std.int.min x hi) lo)",
+        "equivalent: max is commutative (it returns one argument, at least both; its spec)",
+    ),
+    (
+        "int.clamp",
+        "lib.std.int.clamp/body/fn-body/arg[1]",
+        "- (lib.std.int.min x hi)\n+ (lib.std.int.min hi x)",
+        "equivalent: min is commutative (it returns one argument, at most both; its spec)",
+    ),
+    (
+        "int.max",
+        "lib.std.int.max/body/fn-body/cond",
+        "- (>= a b)\n+ (> a b)",
+        "equivalent: the branches differ only when a = b, where both return the same Int",
+    ),
+    (
+        "int.min",
+        "lib.std.int.min/body/fn-body/cond",
+        "- (<= a b)\n+ (< a b)",
+        "equivalent: the branches differ only when a = b, where both return the same Int",
+    ),
+];
 
 /// (law, target) pairs, relative to `lib.std.`, whose adequacy is also measured (plan A14).
-const LAW_TARGETS: &[(&str, &str)] = &[];
+const LAW_TARGETS: &[(&str, &str)] =
+    &[("int.pow-is-repeated-multiplication", "int.internal.pow-up")];
 
 /// Subjects, relative to `lib.std.`, where no mutant runs (nothing to mutate), with the reason
 /// (plan A14). Any other subject with no mutant run fails the gate.
-const NO_MUTANTS: &[(&str, &str)] = &[(
-    "list.sort-by",
-    "decorate, merge-sort, undecorate: no literal, condition or operator, and every variable \
-     or argument swap changes its type; the algorithm is internal.merge-sort, which has a spec",
-)];
+const NO_MUTANTS: &[(&str, &str)] = &[
+    (
+        "list.sort-by",
+        "decorate, merge-sort, undecorate: no literal, condition or operator, and every variable \
+         or argument swap changes its type; the algorithm is internal.merge-sort, which has a spec",
+    ),
+    (
+        "result.result-bind",
+        "two arms, each using only its own binders: swapping arm bodies leaves a variable \
+         unbound and no other operator applies; parametricity fixes the function (an Ok gives \
+         no x, an Err gives no a, so Ok v must be (f v) and Err x must stay Err x)",
+    ),
+    (
+        "result.result-map",
+        "two arms, each using only its own binders: swapping arm bodies leaves a variable \
+         unbound and no other operator applies; parametricity fixes the function (Ok v can \
+         only become (Ok (f v)), Err x only (Err x))",
+    ),
+    (
+        "result.result-map-err",
+        "two arms, each using only its own binders: swapping arm bodies leaves a variable \
+         unbound and no other operator applies; parametricity fixes the function (Ok v can \
+         only stay (Ok v), Err x only become (Err (f x)))",
+    ),
+];
 
 fn dir(sub: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(sub)

@@ -166,7 +166,7 @@ fn an_agent_session_over_stdio() {
     assert!(init["instructions"].as_str().unwrap().contains("alang"));
     s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
 
-    // 2. tools/list has all 18 tools.
+    // 2. tools/list has every tool.
     let list = s.request("tools/list", json!({}));
     let mut tools = names(&list["tools"]);
     tools.sort_unstable();
@@ -174,6 +174,12 @@ fn an_agent_session_over_stdio() {
         "assumptions",
         "build",
         "check",
+        "debug_break",
+        "debug_end",
+        "debug_eval",
+        "debug_frames",
+        "debug_start",
+        "debug_step",
         "define",
         "dependencies",
         "dependents",
@@ -667,6 +673,36 @@ fn an_effects_session() {
     // 5. Effects are erased: running is unchanged.
     let v = s.ok("eval", json!({ "expr": "(shout (Cons \"a\" (Nil)))" }));
     assert_eq!(v["stdout"], "a\n", "{v}");
+
+    // 6. A debug session: paused at the start, a breakpoint, then on to the end.
+    let r = s.ok("debug_start", json!({ "expr": "(countdown 2)" }));
+    assert_eq!(r["location"]["at"], "in expr: (countdown 2)", "{r}");
+    let id = r["session"].clone();
+    let b = s.ok("debug_break", json!({ "session": id, "name": "countdown" }));
+    assert_eq!(b["reachable"], true, "{b}");
+    let r = s.ok("debug_step", json!({ "session": id, "mode": "continue" }));
+    assert!(
+        r["location"]["at"]
+            .as_str()
+            .unwrap()
+            .starts_with("in countdown: "),
+        "{r}"
+    );
+    let fr = s.ok("debug_frames", json!({ "session": id }));
+    assert_eq!(
+        fr["tasks"][0]["frames"][0]["locals"],
+        json!([{"name": "n", "value": "2"}]),
+        "{fr}"
+    );
+    s.ok(
+        "debug_break",
+        json!({ "session": id, "name": "countdown", "enable": false }),
+    );
+    let r = s.ok("debug_step", json!({ "session": id, "mode": "continue" }));
+    assert_eq!(r["value"], "0", "{r}");
+    assert_eq!(r["ended"], true, "{r}");
+    let b = s.call("debug_step", json!({ "session": id, "mode": "step" }));
+    assert_eq!(b["errors"][0]["code"], "debug.ended", "{b}");
 
     drop(s.stdin.take());
     assert_eq!(s.child.wait().unwrap().code(), Some(0));

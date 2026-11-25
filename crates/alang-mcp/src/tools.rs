@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::debug;
 use crate::worker::{Reply, State};
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -242,7 +243,100 @@ pub struct LibRemoveParams {
     pub force: bool,
 }
 
-fn one(d: Diagnostic) -> Vec<Diagnostic> {
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugStartParams {
+    /// An expression to run paused, as `eval` would run it (with optional `(namespace NS)` and
+    /// `(use NS)` directives). Give exactly one of `expr` and `replay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<String>,
+    /// Replay a property's most recent failing check, paused at the property's entry with the
+    /// counterexample bound. Give exactly one of `expr` and `replay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayParams>,
+    /// The most interpreter steps the session may run, paused time aside (default 10000000,
+    /// clamped to 1..=1000000000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u64>,
+    /// The most milliseconds the session may run, not counting time spent paused (default
+    /// 5000, clamped to 1..=60000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct ReplayParams {
+    /// A law, or a spec property as `target/prop`, whose last check failed.
+    pub property: String,
+    /// For a spec property: the definition it failed against (default: the spec's current
+    /// implementation). A law takes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation: Option<String>,
+}
+
+/// How far `debug_step` runs.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(crate = "rmcp::schemars")]
+pub enum StepMode {
+    /// To the next point where a source expression (a call, `let`, `if`, `match`, a function
+    /// body) begins, in any task.
+    Step,
+    /// Like `step`, but runs through the calls the current expression makes.
+    Next,
+    /// Until the current frame returns; reports the value it returned.
+    Finish,
+    /// Until a breakpoint, a fault or the end.
+    Continue,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugStepParams {
+    /// The session id from `debug_start`.
+    pub session: u64,
+    pub mode: StepMode,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugBreakParams {
+    /// The session id from `debug_start`.
+    pub session: u64,
+    /// The current full name of a definition (`geo.area`, `lib.std.…`): the session stops on
+    /// every entry to it.
+    pub name: String,
+    /// `false` removes the breakpoint (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugSessionParams {
+    /// The session id from `debug_start`.
+    pub session: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugEvalParams {
+    /// The session id from `debug_start`.
+    pub session: u64,
+    /// The frame to evaluate in, counted from the task's innermost frame (0), as `debug_frames`
+    /// numbers them (`frame`).
+    pub frame: usize,
+    /// The task whose frame it is (default: the task the session is paused in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u32>,
+    /// A pure expression over the frame's locals and the current definitions. It may raise
+    /// exceptions, loop and use local state, but not do io or async, or write to a Ref or
+    /// Array that existed before it (`debug.eval_effect`).
+    pub expr: String,
+}
+
+pub(crate) fn one(d: Diagnostic) -> Vec<Diagnostic> {
     vec![d]
 }
 
@@ -250,7 +344,7 @@ fn one(d: Diagnostic) -> Vec<Diagnostic> {
 pub const MAX_SOURCE: usize = 1 << 20;
 
 /// Refuses source longer than [`MAX_SOURCE`] with `mcp.too_large`.
-fn bounded(what: &str, src: &str) -> Result<(), Vec<Diagnostic>> {
+pub(crate) fn bounded(what: &str, src: &str) -> Result<(), Vec<Diagnostic>> {
     if src.len() > MAX_SOURCE {
         return Err(one(Diagnostic::new(
             "mcp.too_large",
@@ -457,7 +551,7 @@ fn mutation_checks(st: &mut State, scope: Scope) -> Value {
 pub fn define(st: &mut State, p: DefineParams) -> Reply {
     bounded("source", &p.source)?;
     let d = st.cb.define(&p.source)?;
-    st.cache.clear();
+    st.changed();
     let mut out = items_json(&d.items);
     let scope = Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
     out["checks"] = mutation_checks(st, scope);
@@ -478,7 +572,7 @@ fn refines_json(rs: &[alang_store::Refinement]) -> Value {
 pub fn update(st: &mut State, p: UpdateParams) -> Reply {
     bounded("source", &p.source)?;
     let u = st.cb.update(&p.name, &p.source)?;
-    st.cache.clear();
+    st.changed();
     let scope = Scope::touched(
         u.moved
             .iter()
@@ -719,13 +813,13 @@ pub fn rename(st: &mut State, p: RenameParams) -> Reply {
         Kind::Term
     };
     st.cb.rename(kind, &p.old, &p.new)?;
-    st.cache.clear();
+    st.changed();
     Ok(json!({}))
 }
 
 pub fn rename_namespace(st: &mut State, p: RenameNamespaceParams) -> Reply {
     let moved = st.cb.rename_namespace(&p.old, &p.new)?;
-    st.cache.clear();
+    st.changed();
     Ok(json!({
         "moved": moved
             .iter()
@@ -755,7 +849,7 @@ pub fn assumptions(st: &mut State, _p: AssumptionsParams) -> Reply {
 
 pub fn unassume(st: &mut State, p: UnassumeParams) -> Reply {
     let u = st.cb.unassume(&p.name)?;
-    st.cache.clear();
+    st.changed();
     Ok(json!({
         "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
         "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
@@ -797,7 +891,7 @@ fn lib_json(l: &Lib) -> Value {
 pub fn lib_install(st: &mut State, p: LibInstallParams) -> Reply {
     let (b, source) = crate::stdlib::bundle_arg(&p.bundle, &st.dir)?;
     let rows = st.cb.install(&b, p.mount.as_deref(), &source)?;
-    st.cache.clear();
+    st.changed();
     Ok(json!({ "installed": rows.iter().map(lib_json).collect::<Vec<_>>() }))
 }
 
@@ -805,14 +899,14 @@ pub fn lib_upgrade(st: &mut State, p: LibUpgradeParams) -> Reply {
     let (b, source) = crate::stdlib::bundle_arg(&p.bundle, &st.dir)?;
     let u = st.cb.upgrade(&p.mount, &b, &source, p.dry_run)?;
     if !p.dry_run {
-        st.cache.clear();
+        st.changed();
     }
     Ok(upgrade_json(&u))
 }
 
 pub fn lib_remove(st: &mut State, p: LibRemoveParams) -> Reply {
     let r = st.cb.remove_lib(&p.mount, p.force)?;
-    st.cache.clear();
+    st.changed();
     Ok(json!({
         "removed": r.names,
         "todo": r.todo.iter().map(todo_json).collect::<Vec<_>>(),
@@ -912,6 +1006,12 @@ pub const TOOLS: &[&str] = &[
     "check",
     "assumptions",
     "unassume",
+    "debug_start",
+    "debug_step",
+    "debug_break",
+    "debug_frames",
+    "debug_eval",
+    "debug_end",
     "notes",
     "note_add",
     "note_edit",
@@ -949,7 +1049,7 @@ pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
     let start = Instant::now();
     let reply = catch_unwind(AssertUnwindSafe(|| call(st, tool, &input))).unwrap_or_else(|p| {
         // The expansion cache may be half-updated.
-        st.cache.clear();
+        st.changed();
         Err(one(Diagnostic::new(
             "internal",
             format!(
@@ -986,7 +1086,12 @@ fn call(st: &mut State, tool: &str, input: &Value) -> Reply {
         "check" => run(st, tool, &input, check),
         "assumptions" => run(st, tool, &input, assumptions),
         "unassume" => run(st, tool, &input, unassume),
-
+        "debug_start" => run(st, tool, &input, debug::start),
+        "debug_step" => run(st, tool, &input, debug::step),
+        "debug_break" => run(st, tool, &input, debug::set_break),
+        "debug_frames" => run(st, tool, &input, debug::frames),
+        "debug_eval" => run(st, tool, &input, debug::eval),
+        "debug_end" => run(st, tool, &input, debug::end),
         "notes" => run(st, tool, &input, notes),
         "note_add" => run(st, tool, &input, note_add),
         "note_edit" => run(st, tool, &input, note_edit),

@@ -278,7 +278,7 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
     let w = open(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
         let d = st.cb.define(&source)?;
-        st.cache.clear();
+        st.changed();
         let mut lines: Vec<String> = d.items.iter().map(item_line).collect();
         // The definitions are committed; a failing check must not turn that into an error.
         let scope = alang_check::Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
@@ -962,7 +962,7 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
         let lines: Vec<String> = match (sub.as_str(), bundle) {
             ("install", Some((b, source))) => {
                 let rows = st.cb.install(&b, mount_as.as_deref(), &source)?;
-                st.cache.clear();
+                st.changed();
                 rows.iter()
                     .map(|l| format!("{} {} {}", l.mount, l.name, l.version))
                     .collect()
@@ -970,13 +970,13 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
             ("upgrade", Some((b, source))) => {
                 let u = st.cb.upgrade(&args[0], &b, &source, dry_run)?;
                 if !dry_run {
-                    st.cache.clear();
+                    st.changed();
                 }
                 vec![alang_mcp::tools::upgrade_json(&u).to_string()]
             }
             ("remove", _) => {
                 let r = st.cb.remove_lib(&args[0], force)?;
-                st.cache.clear();
+                st.changed();
                 let mut lines = vec![format!("removed {} names", r.names)];
                 lines.extend(
                     r.todo

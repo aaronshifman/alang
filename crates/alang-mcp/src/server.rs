@@ -275,6 +275,54 @@ impl AlangServer {
     }
 
     #[tool(
+        description = concat!("Start a debug session: run `expr` in the interpreter (as `eval` does), or with `replay: {property, implementation?}` re-run a property's most recent failing check with its counterexample (`debug.no_failure` if it has none), paused where the first source expression begins (for a replay: inside the property, its inputs bound). Then use `debug_step`, `debug_break`, `debug_frames`, `debug_eval` and `debug_end` with the session id. Limits: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000; time spent paused does not count); a session idle for 10 minutes ends; at most 4 are open, and starting a fifth ends the least recently used. Any change to the codebase (define, update, rename, unassume, libraries…) makes open sessions stale: their next call fails with `debug.stale`. Result: {\"session\", \"limits\": {\"max_steps\", \"timeout_ms\"}, ...a stop as `debug_step` reports it}.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugStartParams>()
+    )]
+    async fn debug_start(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_start", args).await
+    }
+
+    #[tool(
+        description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: frames and eval still work, stepping fails with `debug.ended`). Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugStepParams>()
+    )]
+    async fn debug_step(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_step", args).await
+    }
+
+    #[tool(
+        description = concat!("Set (or with `enable: false` clear) a breakpoint on a definition by its current full name: the session stops on every entry to it, in every step mode. `reachable`: false when the running program never uses it. Result: {\"name\", \"enabled\", \"reachable\"}.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugBreakParams>()
+    )]
+    async fn debug_break(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_break", args).await
+    }
+
+    #[tool(
+        description = concat!("Show a paused session's tasks and their frames, innermost first, each with its location and its locals by source name, printed as alang values (at most 200 characters; `<moved>`: the frame no longer holds it). At most 64 frames per task: `elided` counts those left out between the innermost and outermost. Result: {\"tasks\": [{\"task\", \"current\", \"spawned_in\"?, \"elided\"?, \"frames\": [{\"frame\", \"location\", \"locals\": [{\"name\", \"value\"}]}]}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugSessionParams>()
+    )]
+    async fn debug_frames(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_frames", args).await
+    }
+
+    #[tool(
+        description = concat!("Evaluate an expression in a paused session's frame (`frame` 0 is the innermost of `task`, by default the paused task), with that frame's locals and the current definitions in scope, in the paused program's memory, on a copy of its budget; the session is left as it was. It must be pure: io and async are refused (`debug.eval_effect`), and so is writing to a Ref or Array that existed before it. A local the frame no longer holds is `debug.unavailable`. Result: {\"value\", \"type\", \"effects\": [label]}.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugEvalParams>()
+    )]
+    async fn debug_eval(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_eval", args).await
+    }
+
+    #[tool(
+        description = concat!("End a debug session; later calls on it fail with `debug.ended`. Result: {\"ended\": true}.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugSessionParams>()
+    )]
+    async fn debug_end(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_end", args).await
+    }
+
+    #[tool(
         description = concat!("Read the notes on a current name, oldest first. A note is stale when the name has moved to a new version since the note was written or last edited, either because it was updated or because something it depends on was (dependents move with their dependencies); re-check it, then `note_edit` it. Result: {\"notes\": [{\"id\", \"created\", \"at\", \"stale\", \"text\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::NotesParams>()
     )]

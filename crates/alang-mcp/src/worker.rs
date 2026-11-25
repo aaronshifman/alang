@@ -7,6 +7,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use alang_interp::Expansions;
+
+use crate::debug::Sessions;
 use alang_store::Codebase;
 use alang_syntax::Diagnostic;
 use serde_json::Value;
@@ -26,6 +28,11 @@ pub struct State {
     /// machine never turns a verdict into `unchecked`. It also sets the budget of an adequacy
     /// run.
     pub check_time: Option<Duration>,
+    /// The open debug sessions.
+    pub debug: Sessions,
+    /// Bumped by every change to the image ([`State::changed`]); a debug session started at
+    /// another generation is stale (A20).
+    pub generation: u64,
 }
 
 /// The environment variable that sets [`State::check_time`], in milliseconds.
@@ -44,6 +51,13 @@ impl State {
     /// `default`, or the override in [`State::check_time`].
     pub fn check_budget(&self, default: Duration) -> Duration {
         self.check_time.unwrap_or(default)
+    }
+
+    /// Records a change to the image (or a cache that can no longer be trusted): drops the
+    /// expansion cache and makes every open debug session stale.
+    pub fn changed(&mut self) {
+        self.cache.clear();
+        self.generation += 1;
     }
 }
 
@@ -103,6 +117,8 @@ impl Worker {
                             dir,
                             path: path.clone(),
                             check_time: check_time_from_env(),
+                            debug: Sessions::default(),
+                            generation: 0,
                         }
                     }
                     Err(d) => {

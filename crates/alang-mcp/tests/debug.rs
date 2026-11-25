@@ -1,0 +1,383 @@
+//! The debug session tools (debugger spec §3, plan Task 13), called through `tools::dispatch` on
+//! the worker as the server does.
+#![allow(clippy::result_large_err)]
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use alang_mcp::{Reply, Worker, tools};
+use serde_json::{Value, json};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+/// A fresh codebase in a temporary directory, removed when dropped.
+struct Fx {
+    dir: PathBuf,
+    w: Worker,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn fx(defs: &str) -> Fx {
+    let dir = std::env::temp_dir().join(format!(
+        "alang-mcp-debug-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = Worker::open(dir.join("code.db")).unwrap();
+    // A generous check budget, so a slow machine never turns a verdict into `unchecked`.
+    w.call_blocking(|st| {
+        st.check_time = Some(std::time::Duration::from_secs(60));
+        Ok(Value::Null)
+    })
+    .unwrap();
+    let f = Fx { dir, w };
+    if !defs.is_empty() {
+        f.ok("define", json!({ "source": defs }));
+    }
+    f
+}
+
+impl Fx {
+    fn call(&self, tool: &str, input: Value) -> Reply {
+        let tool = tool.to_string();
+        self.w
+            .call_blocking(move |st| tools::dispatch(st, &tool, input))
+    }
+
+    fn ok(&self, tool: &str, input: Value) -> Value {
+        self.call(tool, input)
+            .unwrap_or_else(|ds| panic!("{tool}: {ds:#?}"))
+    }
+
+    fn err(&self, tool: &str, input: Value) -> String {
+        match self.call(tool, input) {
+            Ok(v) => panic!("{tool}: expected an error, got {v}"),
+            Err(ds) => ds[0].code.clone(),
+        }
+    }
+
+    fn start(&self, expr: &str) -> u64 {
+        let r = self.ok("debug_start", json!({ "expr": expr }));
+        r["session"].as_u64().unwrap_or_else(|| panic!("{r}"))
+    }
+
+    fn step(&self, id: u64, mode: &str) -> Reply {
+        self.call("debug_step", json!({ "session": id, "mode": mode }))
+    }
+}
+
+const DEFS: &str = "(def g (fn (n) (* n 2)))
+(def f (fn (x) (let ((y (+ x 1))) (+ 0 (g y)))))
+(def small (fn (n) (< n 4)))
+(law all_small (fn (n) (if (< n 0) true (small n))))";
+
+#[test]
+fn a_debug_session_over_mcp() {
+    let f = fx(DEFS);
+    let r = f.ok("debug_start", json!({ "expr": "(+ 0 (f 5))" }));
+    let id = r["session"].as_u64().unwrap();
+    assert_eq!(r["location"]["at"], "in expr: (+ 0 (f 5))", "{r}");
+    assert_eq!(r["location"]["task"], 0);
+    let b = f.ok("debug_break", json!({ "session": id, "name": "g" }));
+    assert_eq!(
+        b,
+        json!({ "name": "g", "enabled": true, "reachable": true })
+    );
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["location"]["at"], "in g: (* n 2)", "{r}");
+    let fr = f.ok("debug_frames", json!({ "session": id }));
+    assert_eq!(fr["tasks"][0]["current"], true, "{fr}");
+    assert_eq!(fr["tasks"][0]["frames"][1]["frame"], 1, "{fr}");
+    assert_eq!(
+        fr["tasks"][0]["frames"][1]["locals"],
+        json!([{"name": "x", "value": "5"}, {"name": "y", "value": "6"}]),
+        "{fr}"
+    );
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 1, "expr": "(g y)" }),
+    );
+    assert_eq!(v["value"], "12", "{v}");
+    assert_eq!(v["type"], "Int", "{v}");
+    assert_eq!(
+        f.err(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(println \"x\")" })
+        ),
+        "debug.eval_effect"
+    );
+    // A type error in the expression is the checker's own.
+    assert!(
+        f.err(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(+ n true)" })
+        )
+        .starts_with("type.")
+    );
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["value"], "12", "{r}");
+    assert_eq!(r["ended"], true, "{r}");
+    assert_eq!(f.step(id, "step").unwrap_err()[0].code, "debug.ended");
+    assert_eq!(
+        f.err("debug_frames", json!({ "session": id })),
+        "debug.ended"
+    );
+
+    // Staleness.
+    let id2 = f.start("(f 1)");
+    f.ok("define", json!({ "source": "(def h 1)" }));
+    assert_eq!(f.step(id2, "step").unwrap_err()[0].code, "debug.stale");
+    // A stale session has ended.
+    assert_eq!(f.step(id2, "step").unwrap_err()[0].code, "debug.ended");
+
+    // Replay.
+    let r = f.ok(
+        "debug_start",
+        json!({ "replay": { "property": "all_small" } }),
+    );
+    assert_eq!(
+        r["location"]["at"], "in all_small: (if (< n 0) true (small n))",
+        "{r}"
+    );
+    let id3 = r["session"].as_u64().unwrap();
+    let fr = f.ok("debug_frames", json!({ "session": id3 }));
+    assert_eq!(
+        fr["tasks"][0]["frames"][0]["locals"],
+        json!([{"name": "n", "value": "4"}]),
+        "{fr}"
+    );
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id3, "frame": 0, "expr": "(small n)" }),
+    );
+    assert_eq!(v["value"], "false", "{v}");
+    assert_eq!(
+        f.err("debug_start", json!({ "replay": { "property": "nope" } })),
+        "store.not_found"
+    );
+    assert_eq!(
+        f.err("debug_end", json!({ "session": 999 })),
+        "debug.no_session"
+    );
+    assert_eq!(
+        f.ok("debug_end", json!({ "session": id3 })),
+        json!({ "ended": true })
+    );
+    assert_eq!(f.err("debug_end", json!({ "session": id3 })), "debug.ended");
+}
+
+#[test]
+fn at_most_four_sessions_stay_open() {
+    let f = fx(DEFS);
+    let ids: Vec<u64> = (0..5).map(|i| f.start(&format!("(f {i})"))).collect();
+    // Starting the fifth ended the least recently used: the first.
+    assert_eq!(f.step(ids[0], "step").unwrap_err()[0].code, "debug.ended");
+    for id in &ids[1..] {
+        let r = f.step(*id, "step").unwrap();
+        assert!(r["location"]["at"].is_string(), "{r}");
+    }
+    // Using a session keeps it: ids[1] was used before ids[2..], so a sixth ends ids[1]...
+    // unless ids[1] is used again first. Use it, then start a sixth: ids[2] goes.
+    f.step(ids[1], "step").unwrap();
+    let sixth = f.start("(f 6)");
+    assert_eq!(f.step(ids[2], "step").unwrap_err()[0].code, "debug.ended");
+    for id in [ids[1], ids[3], ids[4], sixth] {
+        assert!(f.step(id, "step").is_ok(), "session {id}");
+    }
+    // A session that ends frees its slot without ending another.
+    assert_eq!(f.step(sixth, "continue").unwrap()["ended"], true);
+    let seventh = f.start("(f 7)");
+    for id in [ids[1], ids[3], ids[4], seventh] {
+        assert!(f.step(id, "step").is_ok(), "session {id}");
+    }
+}
+
+#[test]
+fn assumptions_make_sessions_stale() {
+    let f = fx("(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))");
+    let id = f.start("(down 3)");
+    f.ok("define", json!({ "source": "(assume-total down)" }));
+    assert_eq!(f.step(id, "step").unwrap_err()[0].code, "debug.stale");
+    let id = f.start("(down 3)");
+    f.ok(
+        "update",
+        json!({ "name": "down", "source": "(assume-total down)" }),
+    );
+    assert_eq!(f.step(id, "step").unwrap_err()[0].code, "debug.stale");
+    let id = f.start("(down 3)");
+    f.ok("unassume", json!({ "name": "down" }));
+    assert_eq!(
+        f.err("debug_frames", json!({ "session": id })),
+        "debug.stale"
+    );
+}
+
+#[test]
+fn other_mutations_make_sessions_stale() {
+    let f = fx(DEFS);
+    let stale_after = |tool: &str, input: Value| {
+        let id = f.start("(f 1)");
+        f.ok(tool, input);
+        assert_eq!(
+            f.err("debug_step", json!({ "session": id, "mode": "step" })),
+            "debug.stale",
+            "after {tool}"
+        );
+    };
+    stale_after(
+        "update",
+        json!({ "name": "g", "source": "(def g (fn (n) (* n 3)))" }),
+    );
+    stale_after("rename", json!({ "old": "g", "new": "g2" }));
+    f.ok(
+        "define",
+        json!({ "source": "(namespace geo)\n(def area 1)" }),
+    );
+    stale_after("rename_namespace", json!({ "old": "geo", "new": "shapes" }));
+    stale_after("lib_remove", json!({ "mount": "lib.std", "force": true }));
+    stale_after("lib_install", json!({ "bundle": "builtin" }));
+    // Reading tools leave sessions alone.
+    let id = f.start("(f 1)");
+    f.ok("ls", json!({}));
+    f.ok("eval", json!({ "expr": "(f 1)" }));
+    f.ok("note_add", json!({ "name": "f", "text": "doubles" }));
+    f.ok("check", json!({ "name": "all_small" }));
+    assert!(f.step(id, "step").is_ok());
+}
+
+#[test]
+fn a_replay_session_goes_stale() {
+    let f = fx(DEFS);
+    let r = f.ok(
+        "debug_start",
+        json!({ "replay": { "property": "all_small" } }),
+    );
+    let id = r["session"].as_u64().unwrap();
+    f.ok(
+        "update",
+        json!({ "name": "small", "source": "(def small (fn (n) (< n 5)))" }),
+    );
+    assert_eq!(f.step(id, "continue").unwrap_err()[0].code, "debug.stale");
+}
+
+#[test]
+fn limits_are_clamped() {
+    let f = fx(DEFS);
+    let r = f.ok(
+        "debug_start",
+        json!({ "expr": "(f 1)", "max_steps": u64::MAX, "timeout_ms": u64::MAX }),
+    );
+    assert_eq!(
+        r["limits"],
+        json!({ "max_steps": 1_000_000_000u64, "timeout_ms": 60_000 }),
+        "{r}"
+    );
+    let id = r["session"].as_u64().unwrap();
+    assert_eq!(f.step(id, "continue").unwrap()["value"], "4");
+    // Defaults are eval's.
+    let r = f.ok("debug_start", json!({ "expr": "(f 1)" }));
+    assert_eq!(
+        r["limits"],
+        json!({ "max_steps": 10_000_000, "timeout_ms": 5000 }),
+        "{r}"
+    );
+    // A small budget runs out like eval's.
+    let r = f.ok("debug_start", json!({ "expr": "(f 1)", "max_steps": 0 }));
+    assert_eq!(r["limits"]["max_steps"], 1, "{r}");
+    let id = r["session"].as_u64().unwrap();
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["fault"]["code"], "eval.budget_exceeded", "{r}");
+    assert_eq!(r["final"], true, "{r}");
+}
+
+#[test]
+fn bad_parameters() {
+    let f = fx(DEFS);
+    let id = f.start("(f 1)");
+    assert_eq!(
+        f.err("debug_step", json!({ "session": id, "mode": "jump" })),
+        "mcp.bad_params"
+    );
+    assert_eq!(
+        f.err(
+            "debug_eval",
+            json!({ "session": id, "frame": 99, "expr": "1" })
+        ),
+        "mcp.bad_params"
+    );
+    assert_eq!(
+        f.err(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "task": 7, "expr": "1" })
+        ),
+        "mcp.bad_params"
+    );
+    assert_eq!(
+        f.err(
+            "debug_eval",
+            json!({ "session": id, "frame": -1, "expr": "1" })
+        ),
+        "mcp.bad_params"
+    );
+    // Exactly one of `expr` and `replay`.
+    assert_eq!(f.err("debug_start", json!({})), "mcp.bad_params");
+    assert_eq!(
+        f.err(
+            "debug_start",
+            json!({ "expr": "1", "replay": { "property": "all_small" } })
+        ),
+        "mcp.bad_params"
+    );
+    assert_eq!(
+        f.err("debug_break", json!({ "session": id, "name": "nope" })),
+        "store.not_found"
+    );
+    // The session is unharmed.
+    assert!(f.step(id, "step").is_ok());
+    // A breakpoint can be turned off.
+    let b = f.ok(
+        "debug_break",
+        json!({ "session": id, "name": "g", "enable": false }),
+    );
+    assert_eq!(b["enabled"], false);
+}
+
+#[test]
+fn output_and_faults_are_reported() {
+    let f = fx("(def loud (fn (x) (let ((u (println \"hi\"))) (/ 10 x))))");
+    let id = f.start("(loud 0)");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["stdout"], "hi\n", "{r}");
+    assert_eq!(r["fault"]["code"], "eval.div_by_zero", "{r}");
+    assert_eq!(r["final"], true, "{r}");
+    assert!(
+        r["location"]["at"].as_str().unwrap().starts_with("in loud"),
+        "{r}"
+    );
+    assert!(r["backtrace"].is_array(), "{r}");
+    // A final fault leaves the frames to inspect.
+    let fr = f.ok("debug_frames", json!({ "session": id }));
+    assert_eq!(
+        fr["tasks"][0]["frames"][0]["locals"][0]["name"], "x",
+        "{fr}"
+    );
+    assert_eq!(f.step(id, "step").unwrap_err()[0].code, "debug.ended");
+    // `finish` reports the returned value.
+    let f = fx(DEFS);
+    let id = f.start("(+ 0 (f 5))");
+    f.ok("debug_break", json!({ "session": id, "name": "g" }));
+    f.step(id, "continue").unwrap();
+    let r = f.step(id, "finish").unwrap();
+    assert_eq!(r["returned"], "12", "{r}");
+    assert!(
+        r["location"]["at"].as_str().unwrap().starts_with("in f"),
+        "{r}"
+    );
+}

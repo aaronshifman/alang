@@ -478,3 +478,54 @@ fn a_row_on_a_gadt_constructor_s_own_arrows_is_misplaced() {
         pairs(&[("call", "(-> (E Int) Int)")])
     );
 }
+
+#[test]
+fn a_call_whose_row_shares_the_context_s_rigid_tail_needs_only_inclusion() {
+    // The callee's latent row `e` is part of the context `[io | e]`: the call is allowed
+    // without asking `e = [io | e]`.
+    assert_eq!(
+        types(
+            "(def opn : (forall (e) (-> (-> Int (! e Int)) (! [io | e] Int))) (fn (f) (f 1)))\n\
+             (def two : (forall (e) (-> (-> Int (! e Int)) (! [io exn | e] Int))) (fn (f) (f 1)))\n\
+             (def cell : (forall (e) (-> (Ref (-> Int (! [div | e] Int))) (! [st div | e] Int)))\n\
+               (fn (r) ((ref-get r) 1)))"
+        ),
+        pairs(&[
+            (
+                "opn",
+                "(forall (e) (-> (-> Int (! e Int)) (! [io | e] Int)))"
+            ),
+            (
+                "two",
+                "(forall (e) (-> (-> Int (! e Int)) (! [io exn | e] Int)))"
+            ),
+            (
+                "cell",
+                "(forall (e) (-> (Ref (-> Int (! [div | e] Int))) (! [st div | e] Int)))"
+            ),
+        ])
+    );
+}
+
+#[test]
+fn a_call_with_a_label_the_context_lacks_is_still_an_effect_mismatch() {
+    assert_eq!(
+        errors(
+            "(def opn : (forall (e) (-> (-> Int (! [exn | e] Int)) (! [io | e] Int))) (fn (f) (f 1)))"
+        ),
+        pairs(&[("type.effect_mismatch", "opn/body/fn-body")])
+    );
+}
+
+#[test]
+fn a_function_passed_as_an_argument_keeps_its_row_invariant() {
+    // `g`'s row `e` is included in `[io | e]`, but an argument's row is unified, not
+    // included: inclusion applies only to the effects of a call.
+    assert_eq!(
+        errors(
+            "(def k : (forall (e) (-> (-> (-> Int (! [io | e] Int)) Int) (-> Int (! e Int)) Int))\n\
+               (fn (h g) (h g)))"
+        ),
+        pairs(&[("type.effect_mismatch", "k/body/fn-body/arg[0]")])
+    );
+}

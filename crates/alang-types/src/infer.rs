@@ -163,9 +163,20 @@ impl<'e> Checker<'e> {
         }
     }
 
-    /// Requires the context to allow `row`'s effects.
+    /// Requires the context to allow `row`'s effects. This asks for inclusion, not equality:
+    /// a row `[L1 | t]` whose tail is the context's own rigid tail (`[L2 | t]`) is allowed when
+    /// `L1 ⊆ L2`, with nothing bound (unifying would need `t = [L2 \ L1 | t]`). Every other
+    /// shape is unified, which binds flexible tails and reports a label the context lacks.
+    /// Only effects that *happen* here come through this; rows inside types stay invariant.
     fn unify_effect(&mut self, row: &Ty, path: &AstPath) -> Result<(), Diagnostic> {
         let ctx = self.eff.clone();
+        if let ((l1, Some(Ty::Skolem(a, _))), (l2, Some(Ty::Skolem(b, _)))) =
+            (self.tvs.row_parts(row), self.tvs.row_parts(&ctx))
+            && a == b
+            && l2.contains(l1)
+        {
+            return Ok(());
+        }
         self.tvs
             .unify(self.env, &ctx, row)
             .map_err(|e| effect_error(&self.tvs, &ctx, row, e, path))

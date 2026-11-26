@@ -1,0 +1,7 @@
+(data (List a) (Nil) (Cons a (List a)))
+(effect Ask (ask : (-> Int)))
+(effect Tell (tell : (-> Int Unit)))
+(def map-f (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons (f x) (map-f f r))))))
+(def main (fn () (let ((a (println (show (handle (let ((u (map-f tell (Cons 1 (Cons 2 (Cons 3 (Nil))))))) 0) (tell (n k) (+ n (k unit)))))))
+                       (b (println (show (let ((f ask)) (handle (+ (f) (f)) (ask (k) (k 5))))))))
+                   unit)))

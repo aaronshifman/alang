@@ -1,0 +1,6 @@
+(effect (State s) (get : (-> s)) (put : (-> s Unit)))
+(def incr (fn () (put (+ (get) 1))))
+(def count-to (fn (n) (if (<= n 0) (get) (let ((u (incr))) (count-to (- n 1))))))
+(def run-state (fn (s0 f) ((handle (f) (get (k) (fn (s) ((k s) s))) (put (v k) (fn (s) ((k unit) v))) (return (x) (fn (s) x))) s0)))
+(def main (fn () (let ((a (println (show (run-state 0 (fn () (count-to 10))))))
+                       (b (println (show (run-state 5 (fn () (let ((u (put 7))) (+ (get) (get))))))))) unit)))

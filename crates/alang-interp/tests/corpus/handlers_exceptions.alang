@@ -1,0 +1,7 @@
+(effect (Fail e) (fail : (-> e Unit)))
+(def safe-div (fn (a b) (if (eq b 0) (let ((u (fail "div by zero"))) 0) (/ a b))))
+(def try (fn (f) (handle (Some (f)) (fail (msg k) (None)))))
+(def show-opt (fn (o) (match o ((None) "none") ((Some x) (show x)))))
+(def main (fn () (let ((a (println (show-opt (try (fn () (safe-div 10 2))))))
+                       (b (println (show-opt (try (fn () (safe-div 1 0)))))))
+                   unit)))

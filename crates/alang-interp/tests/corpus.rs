@@ -42,7 +42,7 @@ fn corpus() {
         assert_eq!(e.stdout, expected, "{}", path.display());
         ran += 1;
     }
-    assert_eq!(ran, 11);
+    assert_eq!(ran, 19);
 }
 
 /// Not a correctness test: times `eval` of every corpus program (after defining it once), so
@@ -56,6 +56,11 @@ fn corpus_eval_timing() {
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "alang"))
+        // The performance gate compares the pre-V7 programs only (V7 H36).
+        .filter(|p| {
+            !p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("handlers_"))
+        })
         .collect();
     entries.sort();
     let cfg = Config {

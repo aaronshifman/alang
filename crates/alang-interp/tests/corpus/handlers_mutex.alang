@@ -1,0 +1,8 @@
+(effect Stop (stop : (-> Unit)))
+(def bump (fn (m) (with-mutex m (fn (n) (let ((u (stop))) (Pair (+ n 1) unit))))))
+(def main (fn () (let ((m (mutex 0))
+                       (a (handle (bump m) (stop (k) unit)))
+                       (b (with-mutex m (fn (n) (Pair n n))))
+                       (c (handle (bump m) (stop (k) (k unit))))
+                       (d (with-mutex m (fn (n) (Pair n n)))))
+                   (println (string-append (show b) (string-append " " (show d)))))))

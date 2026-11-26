@@ -1,0 +1,3 @@
+(effect Ask (ask : (-> Int)))
+(def loop (fn (i acc) (if (>= i 10000) acc (loop (+ i 1) (+ acc (handle (ask) (ask (k) (k i))))))))
+(def main (fn () (println (show (loop 0 0)))))

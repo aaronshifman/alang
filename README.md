@@ -26,6 +26,10 @@ or check code.
 Native builds (`alang build`, the MCP `build` tool) need clang, LLVM 17 or newer, with a
 working C toolchain. alang uses the first `clang` on `PATH`, or the binary named by `ALANG_CLANG`.
 
+The native runtime's sanitizer checks (`ALANG_SANITIZE`) need Linux: TSan and ASan don't run
+on macOS 26. `scripts/sanitize-linux.sh [PROGRAM.alang ...]` runs them in Docker: the
+sanitizer tests, then each program's `main` built with both sanitizers and run under 8 workers.
+
 ### Upgrading
 
 Images made before user effects (V7, image format 2) are refused with `store.needs_migration`

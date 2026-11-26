@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Runs the native runtime's sanitizer checks in Linux, in Docker: alang-llvm's sanitizer tests
+# (ThreadSanitizer and AddressSanitizer), then each PROGRAM.alang given (its `main`) built with
+# ALANG_SANITIZE=thread and =address and run RUNS times (default 3) under ALANG_THREADS=8.
+# ALANG_CHECK_LEAKS is passed through to those runs. Exits non-zero if anything fails or a
+# sanitizer reports.
+#
+#   scripts/sanitize-linux.sh [PROGRAM.alang ...]
+#
+# The image (alang-san) is built from scripts/sanitize.Dockerfile on first use; build output is
+# cached in the Docker volume alang-san-target (override with ALANG_SAN_VOLUME).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+image=${ALANG_SAN_IMAGE:-alang-san}
+volume=${ALANG_SAN_VOLUME:-alang-san-target}
+docker image inspect "$image" >/dev/null 2>&1 \
+    || docker build -t "$image" -f "$root/scripts/sanitize.Dockerfile" "$root/scripts"
+progs=() mounts=()
+for p in "$@"; do
+    d=$(cd "$(dirname "$p")" && pwd)
+    i=${#progs[@]}
+    mounts+=(-v "$d/$(basename "$p"):/progs/$i.alang:ro")
+    progs+=("$(basename "$p" .alang)")
+done
+exec docker run --rm -v "$root:/src:ro" -v "$volume:/target" "${mounts[@]+"${mounts[@]}"}" \
+    -e ALANG_CHECK_LEAKS="${ALANG_CHECK_LEAKS:-}" -e RUNS="${RUNS:-3}" -e NAMES="${progs[*]+${progs[*]}}" \
+    "$image" bash -c '
+set -u
+export CARGO_TARGET_DIR=/target
+fail=0
+cd /src
+for t in "stress thread_sanitizer" "stress address_sanitizer" "stress sanitized_builds_link" \
+         "handlers handlers_run_clean_under_thread_sanitizer"; do
+    set -- $t
+    echo "== test $1 $2"
+    cargo test --locked -q -p alang-llvm --test "$1" "$2" -- --exact 2>&1 | tail -n 30 \
+        | tee /tmp/test.log
+    grep -q "test result: ok. 1 passed" /tmp/test.log || fail=1
+done
+cargo build --locked -q -p alang-cli
+read -r -a names <<< "$NAMES"
+for i in "${!names[@]}"; do
+    n=${names[$i]} db=/tmp/$i.db
+    /target/debug/alang define --codebase "$db" "/progs/$i.alang" >/dev/null \
+        || { echo "$n: define failed"; fail=1; continue; }
+    for k in thread address; do
+        ALANG_SANITIZE=$k /target/debug/alang build --codebase "$db" --main main -o "/tmp/$i-$k" \
+            >/dev/null || { echo "$n $k: build failed"; fail=1; continue; }
+        for r in $(seq 1 "$RUNS"); do
+            ALANG_THREADS=8 timeout 600 "/tmp/$i-$k" >/tmp/out 2>/tmp/err; c=$?
+            s=$(grep -c Sanitizer /tmp/err || true)
+            echo "$n $k run $r: exit $c, sanitizer lines $s, stdout $(head -c 40 /tmp/out | tr "\n" " ")"
+            if [ "$c" != 0 ] || [ "$s" != 0 ]; then fail=1; head -n 60 /tmp/err; fi
+        done
+    done
+done
+[ "$fail" = 0 ] && echo "== all clean" || echo "== FAILED"
+exit "$fail"
+'

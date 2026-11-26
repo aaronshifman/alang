@@ -445,12 +445,15 @@ pub(crate) fn mention(
 ) -> DbResult<Mention> {
     let refs = match kind {
         Kind::Term => vec![(NameKind::Term, name.to_string())],
-        Kind::Data => {
+        // An effect's operations are terms (H4), named like constructors.
+        Kind::Data | Kind::Effect => {
             let mut refs = vec![(NameKind::Type, name.to_string())];
             let form = Form::Top(stored_form(conn, kind, name)?);
             map_form(&form, &mut |site, n, _| {
-                if let Site::CtorBinder(_) = site {
-                    refs.push((NameKind::Ctor, n.to_string()));
+                match site {
+                    Site::CtorBinder(_) => refs.push((NameKind::Ctor, n.to_string())),
+                    Site::OpBinder(_) => refs.push((NameKind::Term, n.to_string())),
+                    _ => {}
                 }
                 Ok(n.to_string())
             })
@@ -505,7 +508,9 @@ pub(crate) fn users_of(
                 continue;
             }
             let form = match row.kind {
-                Kind::Data | Kind::Term => Form::Top(stored_form(conn, row.kind, &n)?),
+                Kind::Data | Kind::Effect | Kind::Term => {
+                    Form::Top(stored_form(conn, row.kind, &n)?)
+                }
                 Kind::Spec | Kind::Law | Kind::Assumption => stored_prop_form(conn, row.kind, &n)?,
             };
             if mentions(&form, &gone.refs)? {
@@ -999,7 +1004,7 @@ impl Codebase {
         let mut spec_targets: BTreeSet<&str> = BTreeSet::new();
         for (kind, n) in &own {
             let (shown, form) = match kind {
-                Kind::Data | Kind::Term => (
+                Kind::Data | Kind::Effect | Kind::Term => (
                     n.as_str(),
                     Form::Top(stored_form(&self.conn, *kind, n).map_err(one)?),
                 ),
@@ -1483,7 +1488,7 @@ mod tests {
         for s in &b.sources {
             let full_name = format!("mylib.{}", s.name);
             let stored = match s.kind {
-                Kind::Data | Kind::Term => {
+                Kind::Data | Kind::Effect | Kind::Term => {
                     Form::Top(stored_form(&c.conn, s.kind, &full_name).unwrap())
                 }
                 Kind::Law | Kind::Assumption => {

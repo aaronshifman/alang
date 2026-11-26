@@ -297,7 +297,7 @@ fn exit_status(n: i64) -> u8 {
 /// The line `define` and `import` print for an item.
 fn item_line(i: &alang_store::Item) -> String {
     match i.kind {
-        Kind::Data => i.type_text.clone(),
+        Kind::Data | Kind::Effect => i.type_text.clone(),
         Kind::Term | Kind::Spec | Kind::Law => format!("{} : {}", i.name, i.type_text),
         Kind::Assumption => format!("(assume-total {})", i.name),
     }

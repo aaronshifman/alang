@@ -18,7 +18,8 @@ use rusqlite::Connection;
 use crate::batch::{HashError, HashedBatch, hash_batch};
 use crate::context::EvalContext;
 use crate::db::*;
-use crate::decode::{decode_data_group, decode_term_group};
+use crate::decode::{decode_data_group, decode_effect, decode_term_group};
+use crate::effect::load_effect;
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
 use crate::libs::{all_libs, refuse_mount_overlap, refuse_read_only, refuse_read_only_in};
@@ -31,7 +32,10 @@ use crate::props::{
     bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part, shown_prop_type,
     spec_display, spec_rows, spec_target, store_prop, stored_prop_form,
 };
-use crate::refs::{data_refs, erase_rows, normalize_data, normalize_scheme, term_refs};
+use crate::refs::{
+    data_effect_refs, data_refs, effect_member, effect_refs, erase_rows, normalize_data,
+    normalize_effect, normalize_scheme, term_effect_refs, term_refs,
+};
 use crate::rename::{rename_in_prop, rename_term, rename_type};
 use crate::resolve::{Resolver, Scope, binder_names, display_source, qualify_binders, reserved};
 use crate::suggest_name;
@@ -129,24 +133,28 @@ fn one(d: Diagnostic) -> Vec<Diagnostic> {
 
 pub(crate) fn kind_of(f: &TopLevel) -> Kind {
     match f {
-        // V7: replaced in Task 8 (`Kind::Effect`); `refuse_effects` keeps effects out until then.
-        TopLevel::Data(_) | TopLevel::Effect(_) => Kind::Data,
+        TopLevel::Data(_) => Kind::Data,
+        TopLevel::Effect(_) => Kind::Effect,
         TopLevel::Def(_) => Kind::Term,
     }
 }
 
-/// Effects can't be stored yet.
-// V7: replaced in Task 8
-fn refuse_effects(code: &[TopLevel]) -> Res<()> {
-    let errs: Vec<Diagnostic> = code
-        .iter()
-        .filter(|f| matches!(f, TopLevel::Effect(_)))
-        .map(|f| {
-            internal("effects and handlers are not supported yet (V7 Task 8)")
-                .at_path(&AstPath::root(f.name()))
-        })
-        .collect();
-    if errs.is_empty() { Ok(()) } else { Err(errs) }
+/// `effect (State s)`: how `ls` shows an effect (H19), with the parameter names its source
+/// declares (hashes don't keep them).
+fn effect_head(name: &str, params: &[String]) -> String {
+    if params.is_empty() {
+        format!("effect {name}")
+    } else {
+        format!("effect ({name} {})", params.join(" "))
+    }
+}
+
+/// The parameter names `form` (an effect) declares.
+fn effect_params(form: &TopLevel) -> Vec<String> {
+    match form {
+        TopLevel::Effect(e) => e.params.clone(),
+        TopLevel::Data(_) | TopLevel::Def(_) => Vec::new(),
+    }
 }
 
 fn hash_error(e: HashError, forms: &[TopLevel]) -> Diagnostic {
@@ -191,9 +199,22 @@ pub(crate) struct Prepared {
 
 impl Prepared {
     pub fn new_ref(&self, kind: Kind, name: &str) -> MemberRef {
+        if kind == Kind::Effect {
+            let (_, hash, _) = self
+                .batch
+                .effect_groups
+                .iter()
+                .find(|(n, ..)| n == name)
+                .expect("the batch defines this effect");
+            return MemberRef {
+                hash: *hash,
+                idx: 0,
+            };
+        }
         let names = match kind {
             Kind::Data => &self.batch.data_names,
             Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => &self.batch.term_names,
+            Kind::Effect => unreachable!("handled above"),
         };
         let (_, hash, idx) = names
             .iter()
@@ -224,6 +245,23 @@ impl Prepared {
             notes: 0,
             matched_notes: Vec::new(),
         });
+        let effects = self.batch.effect_groups.iter().map(|(n, h, _)| Item {
+            kind: Kind::Effect,
+            name: n.clone(),
+            hash: *h,
+            idx: 0,
+            type_text: effect_head(
+                n,
+                &self
+                    .forms
+                    .iter()
+                    .find(|f| f.name() == n)
+                    .map(effect_params)
+                    .unwrap_or_default(),
+            ),
+            notes: 0,
+            matched_notes: Vec::new(),
+        });
         let terms = self.batch.term_names.iter().map(|(n, h, i)| Item {
             kind: Kind::Term,
             name: n.clone(),
@@ -240,7 +278,7 @@ impl Prepared {
             notes: 0,
             matched_notes: Vec::new(),
         });
-        data.chain(terms).collect()
+        data.chain(effects).chain(terms).collect()
     }
 }
 
@@ -309,6 +347,11 @@ fn check_decodes(conn: &Connection, p: &Prepared) -> DbResult<()> {
             errs.extend(decode_term_group(&g.bytes).err());
         }
     }
+    for (_, h, bytes) in &p.batch.effect_groups {
+        if group(conn, h)?.is_none() {
+            errs.extend(decode_effect(bytes).err());
+        }
+    }
     if let Some(e) = errs.into_iter().next() {
         if e.0 == "nesting too deep" {
             let names: Vec<&str> = p.forms.iter().map(|f| f.name()).collect();
@@ -341,6 +384,33 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
     for g in &p.batch.term_groups {
         insert_group(conn, Kind::Term, &g.hash, &g.bytes)?;
     }
+    // An effect is its own group of one member (H11). Twins (H25) share it: the member row
+    // keeps the first name it was stored under, as for any shared member.
+    for (name, h, bytes) in &p.batch.effect_groups {
+        insert_group(conn, Kind::Effect, h, bytes)?;
+        let m = MemberRef { hash: *h, idx: 0 };
+        insert_member(
+            conn,
+            m,
+            &MemberRow {
+                kind: Kind::Effect,
+                display_name: name.clone(),
+                source: p.source_of(name),
+                first_order: false,
+            },
+        )?;
+        let e = decode_effect(bytes).map_err(|e| internal(e.0))?;
+        let refs = effect_refs(&e, *h);
+        for r in refs
+            .members
+            .into_iter()
+            .chain(refs.effects.into_iter().map(effect_member))
+        {
+            if r != m {
+                insert_dep(conn, m, r)?;
+            }
+        }
+    }
     for (name, h, i) in &p.batch.data_names {
         let m = MemberRef { hash: *h, idx: *i };
         let fo = p.checked.env.data(name).is_some_and(|d| d.first_order);
@@ -360,7 +430,9 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
             .iter()
             .find(|g| g.hash == *h)
             .expect("group is in the batch");
-        for r in data_refs(&g.members[*i as usize], *h) {
+        let d = &g.members[*i as usize];
+        let effects = data_effect_refs(d, *h).into_iter().map(effect_member);
+        for r in data_refs(d, *h).into_iter().chain(effects) {
             if r != m {
                 insert_dep(conn, m, r)?;
             }
@@ -384,7 +456,9 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
             .iter()
             .find(|g| g.hash == *h)
             .expect("group is in the batch");
-        for r in term_refs(&g.members[*i as usize], *h) {
+        let d = &g.members[*i as usize];
+        let effects = term_effect_refs(d, *h).into_iter().map(effect_member);
+        for r in term_refs(d, *h).into_iter().chain(effects) {
             if r != m {
                 insert_dep(conn, m, r)?;
             }
@@ -404,10 +478,21 @@ pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec
         .batch
         .data_names
         .iter()
-        .map(|n| (Kind::Data, n))
-        .chain(p.batch.term_names.iter().map(|n| (Kind::Term, n)));
-    for (kind, (name, h, i)) in all {
-        let new = MemberRef { hash: *h, idx: *i };
+        .map(|(n, h, i)| (Kind::Data, n, *h, *i))
+        .chain(
+            p.batch
+                .effect_groups
+                .iter()
+                .map(|(n, h, _)| (Kind::Effect, n, *h, 0)),
+        )
+        .chain(
+            p.batch
+                .term_names
+                .iter()
+                .map(|(n, h, i)| (Kind::Term, n, *h, *i)),
+        );
+    for (kind, name, h, i) in all {
+        let new = MemberRef { hash: h, idx: i };
         let old = get_name(conn, kind, name)?;
         let source = p.source_of(name);
         clear_todo(conn, kind, name)?;
@@ -435,6 +520,9 @@ fn check_binders(forms: &[TopLevel]) -> Res<()> {
             names.extend(d.ctors.iter().map(|c| match c {
                 CtorDecl::Plain { name, .. } | CtorDecl::Gadt { name, .. } => name.as_str(),
             }));
+        }
+        if let TopLevel::Effect(e) = f {
+            names.extend(e.ops.iter().map(|o| o.name.as_str()));
         }
         for n in names.into_iter().filter(|n| n.contains('#')) {
             errs.push(hash_in_name(n, f.name()));
@@ -478,7 +566,7 @@ pub(crate) fn stored_form(conn: &Connection, kind: Kind, name: &str) -> DbResult
 /// shows its one property, under its target's namespace.
 fn display_form(conn: &Connection, scope: &Scope, kind: Kind, name: &str) -> DbResult<String> {
     Ok(match kind {
-        Kind::Data | Kind::Term => {
+        Kind::Data | Kind::Effect | Kind::Term => {
             display_source(scope, name, &Form::Top(stored_form(conn, kind, name)?))
         }
         Kind::Spec => display_source(
@@ -637,6 +725,17 @@ fn same_type(
             normalize_data(&o[old.idx as usize], old.hash, map)
                 == normalize_data(&g.members[new.idx as usize], new.hash, map)
         }
+        Kind::Effect => {
+            let o = load_effect(conn, old.hash)?;
+            let (_, _, bytes) = p
+                .batch
+                .effect_groups
+                .iter()
+                .find(|(_, h, _)| *h == new.hash)
+                .expect("group is in the batch");
+            let n = decode_effect(bytes).map_err(|e| internal(e.0))?;
+            normalize_effect(&o, old.hash, map) == normalize_effect(&n, new.hash, map)
+        }
         Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => {
             let o = load_term_group(conn, old.hash)?;
             let g = p
@@ -684,25 +783,42 @@ pub(crate) fn add_todo(
     Ok(())
 }
 
-/// The members `p`'s groups refer to outside themselves.
-fn batch_refs(p: &Prepared) -> Vec<MemberRef> {
+/// Every member `p`'s groups refer to, effects included (as their member 0).
+fn all_batch_refs(p: &Prepared) -> Vec<MemberRef> {
     let mut out = Vec::new();
     for g in &p.batch.data_groups {
         for m in &g.members {
             out.extend(data_refs(m, g.hash));
+            out.extend(data_effect_refs(m, g.hash).into_iter().map(effect_member));
         }
     }
     for g in &p.batch.term_groups {
         for m in &g.members {
             out.extend(term_refs(m, g.hash));
+            out.extend(term_effect_refs(m, g.hash).into_iter().map(effect_member));
         }
     }
+    for (_, h, bytes) in &p.batch.effect_groups {
+        // The batch's own groups decode (`check_decodes` runs before anything is stored).
+        if let Ok(e) = decode_effect(bytes) {
+            let refs = effect_refs(&e, *h);
+            out.extend(refs.members);
+            out.extend(refs.effects.into_iter().map(effect_member));
+        }
+    }
+    out
+}
+
+/// The members `p`'s groups refer to outside themselves.
+fn batch_refs(p: &Prepared) -> Vec<MemberRef> {
+    let mut out = all_batch_refs(p);
     let own: HashSet<Hash> = p
         .batch
         .data_groups
         .iter()
         .map(|g| g.hash)
         .chain(p.batch.term_groups.iter().map(|g| g.hash))
+        .chain(p.batch.effect_groups.iter().map(|(_, h, _)| *h))
         .collect();
     out.retain(|m| !own.contains(&m.hash));
     out
@@ -987,7 +1103,9 @@ fn propagate_from(
                         }
                     } else {
                         let reason = match kind {
-                            Kind::Data => "its definition would change with the new definitions",
+                            Kind::Data | Kind::Effect => {
+                                "its definition would change with the new definitions"
+                            }
                             Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => {
                                 "its type would change with the new definitions"
                             }
@@ -1055,17 +1173,7 @@ fn absorbed(conn: &Connection, kind: Kind, p: &Prepared) -> DbResult<Vec<String>
             replaced.push(m);
         }
     }
-    let mut stack: Vec<MemberRef> = Vec::new();
-    for g in &p.batch.data_groups {
-        for m in &g.members {
-            stack.extend(data_refs(m, g.hash));
-        }
-    }
-    for g in &p.batch.term_groups {
-        for m in &g.members {
-            stack.extend(term_refs(m, g.hash));
-        }
-    }
+    let mut stack: Vec<MemberRef> = all_batch_refs(p);
     let mut reachable = HashSet::new();
     while let Some(m) = stack.pop() {
         if reachable.insert(m) {
@@ -1140,8 +1248,11 @@ fn renamed_form(
     old: &str,
     new: &str,
     binding: &str,
+    ops: &[(String, String)],
 ) -> Result<TopLevel, Diagnostic> {
     match kind {
+        Kind::Effect => map_top(form, &mut effect_renamer(old, new, ops, binding))
+            .map_err(|mut ds| ds.remove(0)),
         Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => {
             rename_term(form, old, new).ok_or_else(|| {
                 Diagnostic::new(
@@ -1158,6 +1269,41 @@ fn renamed_form(
     }
 }
 
+/// The renaming of the effect `old` to `new`, whose operations move as `ops` (old full name,
+/// new full name) say, for `walk`: an effect moved to another namespace takes its operations
+/// along, as a namespace move takes constructors. A local that would capture a moved operation
+/// is `store.rename_capture` in `binding`.
+fn effect_renamer<'a>(
+    old: &'a str,
+    new: &'a str,
+    ops: &'a [(String, String)],
+    binding: &'a str,
+) -> impl FnMut(Site<'_>, &str, &[String]) -> Result<String, Diagnostic> + 'a {
+    move |site, name, locals| {
+        Ok(match site {
+            Site::Type | Site::DataBinder if name == old => new.to_string(),
+            Site::Term | Site::OpBinder(_) => match ops.iter().find(|(o, _)| o == name) {
+                Some((_, to)) => {
+                    if locals.iter().any(|l| l == to) {
+                        return Err(Diagnostic::new(
+                            "store.rename_capture",
+                            format!(
+                                "renaming `{old}` to `{new}` moves `{name}` to `{to}`, which a \
+                                 local `{to}` in `{binding}` would capture"
+                            ),
+                        )
+                        .at_path(&AstPath::root(binding))
+                        .hint("choose a name that is not used as a local there"));
+                    }
+                    to.clone()
+                }
+                None => name.to_string(),
+            },
+            _ => name.to_string(),
+        })
+    }
+}
+
 /// `form` (a spec or law) with `kind`'s name `old` renamed to `new`, or `store.rename_capture`
 /// naming `binding` if a binder there (a local, or the spec's own name) would capture `new`.
 fn renamed_prop(
@@ -1166,7 +1312,12 @@ fn renamed_prop(
     old: &str,
     new: &str,
     binding: &str,
+    ops: &[(String, String)],
 ) -> Result<Form, Diagnostic> {
+    if kind == Kind::Effect {
+        return map_form(form, &mut effect_renamer(old, new, ops, binding))
+            .map_err(|mut ds| ds.remove(0));
+    }
     rename_in_prop(form, kind, old, new).ok_or_else(|| {
         Diagnostic::new(
             "store.rename_capture",
@@ -1184,11 +1335,11 @@ fn rename_lock_source(
     kind: Kind,
     row: &str,
     renamed: Kind,
-    old: &str,
-    new: &str,
+    (old, new): (&str, &str),
+    ops: &[(String, String)],
 ) -> Res<()> {
     rewrite_lock_source(conn, kind, row, |form| {
-        renamed_prop(form, renamed, old, new, row).map_err(one)
+        renamed_prop(form, renamed, old, new, row, ops).map_err(one)
     })
 }
 
@@ -1211,6 +1362,45 @@ fn rewrite_lock_source(
         set_lock_source(conn, kind, row, &r).map_err(one)?;
     }
     Ok(())
+}
+
+/// The moves of the operations of the effect `old` when it is renamed to `new`: each operation's
+/// full name in `old`'s namespace and in `new`'s. Fails with `store.name_exists` when one would
+/// land on a definition, a law or another effect's operation.
+fn effect_op_moves(conn: &Connection, old: &str, new: &str) -> Res<Vec<(String, String)>> {
+    let TopLevel::Effect(e) = stored_form(conn, Kind::Effect, old).map_err(one)? else {
+        return Err(one(internal(format!("`{old}` is not an effect"))));
+    };
+    let (from, to) = (namespace_of(old), namespace_of(new));
+    let moves: Vec<(String, String)> = e
+        .ops
+        .iter()
+        .map(|o| {
+            let short = crate::convert::relative(from, &o.name);
+            (o.name.clone(), alang_syntax::qualify(to, &short))
+        })
+        .collect();
+    if from == to {
+        return Ok(moves);
+    }
+    let env = load_view(conn, &[]).map_err(one)?.env;
+    for (_, n) in &moves {
+        let taken = env.globals.contains_key(n)
+            || env.ops.contains_key(n)
+            || get_name(conn, Kind::Law, n).map_err(one)?.is_some();
+        if taken {
+            return Err(one(Diagnostic::new(
+                "store.name_exists",
+                format!("`{old}`'s operation would become `{n}`, which is already defined"),
+            )
+            .at_path(&AstPath::root(new))
+            .hint(
+                "an effect's operations move with it; rename or move that name first",
+            )));
+        }
+        reserved(n, "operation").map_err(|d| one(d.at_path(&AstPath::root(old))))?;
+    }
+    Ok(moves)
 }
 
 impl Codebase {
@@ -1297,7 +1487,6 @@ impl Codebase {
                 other => props.push(other),
             }
         }
-        refuse_effects(&code)?;
         check_binders(&code)?;
         check_prop_names(&self.conn, &props, &code)?;
         let mut errs = Vec::new();
@@ -1444,7 +1633,6 @@ impl Codebase {
             Form::AssumeTotal(a) => return self.reaffirm(&a.name),
             other => return self.update_props(name, other),
         };
-        refuse_effects(std::slice::from_ref(&form))?;
         let kind = kind_of(&form);
         let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let Some(old) = get_name(&tx, kind, name).map_err(one)? else {
@@ -1574,7 +1762,7 @@ impl Codebase {
         let valid = is_valid_symbol(new)
             && match kind {
                 Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
-                Kind::Data => {
+                Kind::Data | Kind::Effect => {
                     is_ctor_name(new)
                         && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new)
                         && !alang_types::PRELUDE.iter().any(|(n, _)| *n == new)
@@ -1593,7 +1781,7 @@ impl Codebase {
                 .at_path(&AstPath::root(old))
                 .hint(match kind {
                     Kind::Term => "definition names start with a lowercase letter or symbol and may not be built-ins",
-                    Kind::Data => "type names start with an uppercase letter and may not be built-in or prelude types",
+                    Kind::Data | Kind::Effect => "type and effect names start with an uppercase letter and may not be built-in or prelude types",
                     Kind::Spec | Kind::Law | Kind::Assumption => "specs, laws and assumptions are renamed along with the definitions they mention",
                 }),
             ));
@@ -1601,7 +1789,7 @@ impl Codebase {
         // A namespaced name may not end in a built-in name (as `define` refuses).
         if let Some(what) = match kind {
             Kind::Term => Some("definition"),
-            Kind::Data => Some("type"),
+            Kind::Data | Kind::Effect => Some("type"),
             Kind::Spec | Kind::Law | Kind::Assumption => None,
         } {
             reserved(new, what).map_err(|d| one(d.at_path(&AstPath::root(old))))?;
@@ -1629,13 +1817,28 @@ impl Codebase {
             }
             return Err(one(d));
         };
-        if get_name(&tx, kind, new).map_err(one)?.is_some() {
-            return Err(one(Diagnostic::new(
-                "store.name_exists",
-                format!("`{new}` is already defined"),
-            )
-            .at_path(&AstPath::root(new))));
+        // Data types and effects share the type namespace (H4).
+        let same_namespace: &[Kind] = if kind.is_type_level() {
+            &[Kind::Data, Kind::Effect]
+        } else {
+            std::slice::from_ref(&kind)
+        };
+        for &k in same_namespace {
+            if get_name(&tx, k, new).map_err(one)?.is_some() {
+                return Err(one(Diagnostic::new(
+                    "store.name_exists",
+                    format!("`{new}` is already defined"),
+                )
+                .at_path(&AstPath::root(new))));
+            }
         }
+        // An effect's operations live in its namespace: moving it moves them (old full name,
+        // new full name), and they must not land on a name that is taken.
+        let ops = if kind == Kind::Effect {
+            effect_op_moves(&tx, old, new)?
+        } else {
+            Vec::new()
+        };
         if kind == Kind::Term && get_name(&tx, Kind::Law, new).map_err(one)?.is_some() {
             return Err(one(Diagnostic::new(
                 "store.name_exists",
@@ -1676,7 +1879,7 @@ impl Codebase {
             }
         }
         let own = stored_form(&tx, kind, old).map_err(one)?;
-        let own = renamed_form(&own, kind, old, new, old).map_err(one)?;
+        let own = renamed_form(&own, kind, old, new, old, &ops).map_err(one)?;
         set_name(&tx, kind, old, None, &format!("rename to {new}")).map_err(one)?;
         set_name(
             &tx,
@@ -1692,7 +1895,7 @@ impl Codebase {
         if kind == Kind::Term {
             for (row, pm) in spec_rows(&tx, old).map_err(one)? {
                 let form = stored_prop_form(&tx, Kind::Spec, &row).map_err(one)?;
-                let form = renamed_prop(&form, kind, old, new, &row).map_err(one)?;
+                let form = renamed_prop(&form, kind, old, new, &row, &ops).map_err(one)?;
                 let new_row = prop_name(new, prop_part(&row));
                 set_name(&tx, Kind::Spec, &row, None, &format!("rename to {new_row}"))
                     .map_err(one)?;
@@ -1706,7 +1909,7 @@ impl Codebase {
                 .map_err(one)?;
                 rename_todo(&tx, Kind::Spec, &row, &new_row).map_err(one)?;
                 rename_lock(&tx, Kind::Spec, &row, &new_row).map_err(one)?;
-                rename_lock_source(&tx, Kind::Spec, &new_row, kind, old, new)?;
+                rename_lock_source(&tx, Kind::Spec, &new_row, kind, (old, new), &ops)?;
             }
             // So does its assumption: the group names the member, so its hash stays.
             if let Some(am) = get_name(&tx, Kind::Assumption, old).map_err(one)? {
@@ -1734,15 +1937,17 @@ impl Codebase {
                 rename_todo(&tx, Kind::Assumption, old, new).map_err(one)?;
                 // Its lock goes with it, as a spec row's does, still approving the same member.
                 rename_lock(&tx, Kind::Assumption, old, new).map_err(one)?;
-                rename_lock_source(&tx, Kind::Assumption, new, kind, old, new)?;
+                rename_lock_source(&tx, Kind::Assumption, new, kind, (old, new), &ops)?;
             }
         }
         // Every other current binding whose source mentions `old` free: terms can be mentioned
-        // by terms, specs and laws; data types by everything.
+        // by terms, specs and laws; data types and effects by everything.
         let scopes: &[Kind] = match kind {
             Kind::Term => &[Kind::Term, Kind::Spec, Kind::Law],
             // An assumption names only its term.
-            Kind::Data => &[Kind::Data, Kind::Term, Kind::Spec, Kind::Law],
+            Kind::Data | Kind::Effect => {
+                &[Kind::Data, Kind::Effect, Kind::Term, Kind::Spec, Kind::Law]
+            }
             Kind::Spec | Kind::Law | Kind::Assumption => &[],
         };
         for &k in scopes {
@@ -1751,13 +1956,13 @@ impl Codebase {
                     continue;
                 }
                 let (src, renamed) = if k.is_prop() {
-                    rename_lock_source(&tx, k, &n, kind, old, new)?;
+                    rename_lock_source(&tx, k, &n, kind, (old, new), &ops)?;
                     let form = stored_prop_form(&tx, k, &n).map_err(one)?;
-                    let r = renamed_prop(&form, kind, old, new, &n).map_err(one)?;
+                    let r = renamed_prop(&form, kind, old, new, &n, &ops).map_err(one)?;
                     (form.to_sexpr().to_string(), r.to_sexpr().to_string())
                 } else {
                     let form = stored_form(&tx, k, &n).map_err(one)?;
-                    let r = renamed_form(&form, kind, old, new, &n).map_err(one)?;
+                    let r = renamed_form(&form, kind, old, new, &n, &ops).map_err(one)?;
                     (form.to_sexpr().to_string(), r.to_sexpr().to_string())
                 };
                 if renamed != src {
@@ -1849,7 +2054,7 @@ impl Codebase {
         // but check rather than trust that.
         for (kind, from, to, _) in &moves {
             let what = match kind {
-                Kind::Data => "type",
+                Kind::Data | Kind::Effect => "type",
                 Kind::Term => "definition",
                 Kind::Law => "law",
                 Kind::Spec | Kind::Assumption => continue,
@@ -1865,7 +2070,7 @@ impl Codebase {
         };
         for (kind, _, to, _) in &moves {
             let clashes: &[Kind] = match kind {
-                Kind::Data => &[Kind::Data],
+                Kind::Data | Kind::Effect => &[Kind::Data, Kind::Effect],
                 Kind::Term => &[Kind::Term, Kind::Law],
                 Kind::Spec => &[Kind::Spec, Kind::Law],
                 Kind::Law => &[Kind::Law, Kind::Term, Kind::Spec],
@@ -1875,6 +2080,7 @@ impl Codebase {
                 if get_name(&tx, k, to).map_err(one)?.is_some() {
                     let what = match k {
                         Kind::Data => "a data type",
+                        Kind::Effect => "an effect",
                         Kind::Term => "a definition",
                         Kind::Spec => "a spec property",
                         Kind::Law => "a law",
@@ -1904,19 +2110,27 @@ impl Codebase {
                 .hint("both namespaces have a spec for it; update one of them first")));
             }
         }
-        // Constructors aren't names of their own, so check them against the environment.
-        let ctors: HashSet<String> = load_view(&tx, &[])
-            .map_err(one)?
-            .env
-            .ctors
-            .into_keys()
-            .collect();
+        // Constructors and operations aren't names of their own, so check them against the
+        // environment. An operation shares the term namespace (H4).
+        let env = load_view(&tx, &[]).map_err(one)?.env;
+        let ctors: HashSet<&String> = env.ctors.keys().collect();
         for c in &ctors {
             if let Some(to) = moved_name(c) {
                 if ctors.contains(&to) {
                     return Err(one(taken(&to, "a constructor")));
                 }
                 reserved(&to, "constructor").map_err(one)?;
+            }
+        }
+        for o in env.ops.keys() {
+            if let Some(to) = moved_name(o) {
+                if env.ops.contains_key(&to) {
+                    return Err(one(taken(&to, "an operation")));
+                }
+                if env.globals.contains_key(&to) {
+                    return Err(one(taken(&to, "a definition")));
+                }
+                reserved(&to, "operation").map_err(one)?;
             }
         }
         // Every current binding's source, rewritten from the old names. Full names under `old`
@@ -2023,8 +2237,10 @@ impl Codebase {
         if let Some(m) = get_name(&self.conn, Kind::Term, name)? {
             return Ok((Kind::Term, m, Some(name.to_string())));
         }
-        if let Some(m) = get_name(&self.conn, Kind::Data, name)? {
-            return Ok((Kind::Data, m, Some(name.to_string())));
+        for kind in [Kind::Data, Kind::Effect] {
+            if let Some(m) = get_name(&self.conn, kind, name)? {
+                return Ok((kind, m, Some(name.to_string())));
+            }
         }
         for kind in [Kind::Spec, Kind::Law] {
             if let Some(m) = get_name(&self.conn, kind, name)? {
@@ -2116,7 +2332,7 @@ impl Codebase {
                 .unwrap_or_default(),
             Kind::Spec | Kind::Law => load_term_group(&self.conn, m.hash)?
                 .get(m.idx as usize)
-                .and_then(|d| def_scheme(d, m.hash, &view.data_names).ok())
+                .and_then(|d| def_scheme(d, m.hash, view.ty_names()).ok())
                 .map(|s| shown_prop_type(kind, &s))
                 .unwrap_or_default(),
             Kind::Assumption => String::new(),
@@ -2131,6 +2347,15 @@ impl Codebase {
                     }
                 };
                 data_head(&name, arity)
+            }
+            Kind::Effect => {
+                let params = if current {
+                    effect_params(&stored_form(&self.conn, kind, &name)?)
+                } else {
+                    let n = load_effect(&self.conn, m.hash)?.params;
+                    (0..n as usize).map(alang_types::letter_name).collect()
+                };
+                effect_head(&name, &params)
             }
         };
         Ok(Item {
@@ -2390,7 +2615,13 @@ impl Codebase {
         let scope = Scope::from_env(&load_view(&self.conn, &[])?.env);
         let mounted = crate::libs::mounted_filter(&self.conn)?;
         let mut out = Vec::new();
-        for kind in [Kind::Data, Kind::Term, Kind::Law, Kind::Assumption] {
+        for kind in [
+            Kind::Data,
+            Kind::Effect,
+            Kind::Term,
+            Kind::Law,
+            Kind::Assumption,
+        ] {
             for (name, _) in names(&self.conn, kind)? {
                 if mounted(&name) {
                     continue;

@@ -1072,7 +1072,7 @@ fn with_effects(
         .get(p.member.idx as usize)
         .ok_or_else(|| internal(format!("`{}` has no member", p.name)))?;
     // A property whose types left the view is stale; its stored todo entry blocks it.
-    let Ok(prop) = def_scheme(def, p.member.hash, &view.data_names) else {
+    let Ok(prop) = def_scheme(def, p.member.hash, view.ty_names()) else {
         return Ok(base);
     };
     // Running the property evaluates the implementation first (a CAF's body runs on first

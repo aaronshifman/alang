@@ -21,15 +21,18 @@ pub enum Kind {
     Law,
     /// `(assume-total NAME)`, named after the definition it is about (plan A11).
     Assumption,
+    /// A user effect (V7, H13): its own group of one member, following the data paths.
+    Effect,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Data,
         Kind::Term,
         Kind::Spec,
         Kind::Law,
         Kind::Assumption,
+        Kind::Effect,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -39,12 +42,19 @@ impl Kind {
             Kind::Spec => "spec",
             Kind::Law => "law",
             Kind::Assumption => "assumption",
+            Kind::Effect => "effect",
         }
     }
 
     /// Specs' properties and laws: stored as definition groups, but in their own namespaces.
     pub fn is_prop(self) -> bool {
         matches!(self, Kind::Spec | Kind::Law)
+    }
+
+    /// Data types and effects: type-level names, which share the type namespace and follow the
+    /// same paths through rename, view, listing, export and libraries (H13).
+    pub fn is_type_level(self) -> bool {
+        matches!(self, Kind::Data | Kind::Effect)
     }
 
     /// Spec properties, laws and assumptions: the rows a human can lock.
@@ -59,6 +69,7 @@ impl Kind {
             "spec" => Ok(Kind::Spec),
             "law" => Ok(Kind::Law),
             "assumption" => Ok(Kind::Assumption),
+            "effect" => Ok(Kind::Effect),
             _ => Err(internal(format!("unknown kind `{s}`"))),
         }
     }

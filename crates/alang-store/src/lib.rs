@@ -54,7 +54,7 @@ pub use view::ctor_namer;
 /// where a full one is needed), or else the closest current name.
 pub(crate) fn suggest_name(conn: &rusqlite::Connection, name: &str) -> Option<String> {
     let mut all: Vec<String> = Vec::new();
-    for kind in [db::Kind::Data, db::Kind::Term] {
+    for kind in [db::Kind::Data, db::Kind::Effect, db::Kind::Term] {
         all.extend(db::names(conn, kind).ok()?.into_iter().map(|(n, _)| n));
     }
     all.sort();

@@ -114,7 +114,7 @@ fn unknown_id(name: &str, id: u32) -> Diagnostic {
 /// The kind and current member of `name`, which must be a current definition or type name.
 /// Specs and laws take no notes: their source is their documentation.
 fn current(conn: &Connection, name: &str) -> DbResult<(Kind, MemberRef)> {
-    for kind in [Kind::Term, Kind::Data] {
+    for kind in [Kind::Term, Kind::Data, Kind::Effect] {
         if let Some(m) = get_name(conn, kind, name)? {
             return Ok((kind, m));
         }
@@ -295,7 +295,7 @@ impl Codebase {
         load(&self.conn, kind, name, cur)
     }
 
-    /// Every current name that has notes, data types first, then terms, each sorted by name
+    /// Every current name that has notes, data types first, then effects, then terms, each sorted by name
     /// (the order of `sources`). Like `sources`, it leaves out names under a mounted library.
     pub fn all_notes(&self) -> Result<Vec<NoteSet>, Diagnostic> {
         let mounted = crate::libs::mounted_filter(&self.conn)?;
@@ -308,7 +308,7 @@ impl Codebase {
     /// `all_notes`.
     pub(crate) fn all_notes_unfiltered(&self) -> Result<Vec<NoteSet>, Diagnostic> {
         let mut out = Vec::new();
-        for kind in [Kind::Data, Kind::Term] {
+        for kind in [Kind::Data, Kind::Effect, Kind::Term] {
             for (name, cur) in crate::db::names(&self.conn, kind)? {
                 let notes = load(&self.conn, kind, &name, cur)?;
                 if !notes.is_empty() {

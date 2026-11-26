@@ -128,7 +128,6 @@ fn data_closures_and_cafs() {
 }
 
 #[test]
-#[ignore = "needs Task 8"]
 fn main_may_not_perform_a_user_effect() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define("(effect Ask (ask : (-> Int)))").unwrap();

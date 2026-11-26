@@ -18,6 +18,7 @@ pub fn kind_dir(kind: Kind) -> &'static str {
         Kind::Spec => "specs",
         Kind::Law => "laws",
         Kind::Assumption => "assumptions",
+        Kind::Effect => "effects",
     }
 }
 
@@ -638,6 +639,7 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
         Kind::Spec => "spec",
         Kind::Law => "law` or `refines",
         Kind::Assumption => "assume-total",
+        Kind::Effect => "effect",
     };
     Err(vec![Diagnostic::new(
         "import.name_mismatch",

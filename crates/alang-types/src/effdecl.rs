@@ -199,7 +199,7 @@ fn check_ops(env: &Env, d: &EffectDecl, errs: &mut Vec<Diagnostic>) -> Vec<OpInf
         };
         ops.push(OpInfo {
             name: o.name.clone(),
-            scheme: op_scheme(&vars, &label, &params, &result),
+            scheme: scheme_of(&vars, &label, &params, &result),
             params,
             result,
         });
@@ -207,9 +207,28 @@ fn check_ops(env: &Env, d: &EffectDecl, errs: &mut Vec<Diagnostic>) -> Vec<OpInf
     ops
 }
 
+/// The scheme of an operation of the effect `effect` (whose type parameters are named `params`)
+/// with argument types `op_params` and result `result`, in terms of `Gen(i)` for parameter i
+/// (H5). The store rebuilds stored effects with it.
+pub fn op_scheme(effect: &str, params: &[String], op_params: &[Ty], result: &Ty) -> Scheme {
+    let vars: Vec<SchemeVar> = params
+        .iter()
+        .map(|p| SchemeVar {
+            name: p.clone(),
+            first_order: false,
+            sendable: false,
+        })
+        .collect();
+    let label = ULabel {
+        name: effect.to_string(),
+        args: (0..params.len() as u32).map(Ty::Gen).collect(),
+    };
+    scheme_of(&vars, &label, op_params, result)
+}
+
 /// H5: `forall p… ρ1…ρ(n-1) ρ. A1 -[ρ1]-> … An -[E p… | ρ]-> R`, or `Unit -[E p… | ρ]-> R` with
 /// no arguments. The row variables are numbered in order of first occurrence.
-fn op_scheme(vars: &[SchemeVar], label: &ULabel, params: &[Ty], result: &Ty) -> Scheme {
+fn scheme_of(vars: &[SchemeVar], label: &ULabel, params: &[Ty], result: &Ty) -> Scheme {
     let args: Vec<Ty> = if params.is_empty() {
         vec![Ty::unit()]
     } else {

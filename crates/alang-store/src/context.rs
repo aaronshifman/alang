@@ -78,6 +78,6 @@ impl EvalContext {
     /// checker sees it in `env()`: data types under their current names, or `Name#hash` for old
     /// versions still in the view. `None` if it mentions a data type the view does not contain.
     pub fn scheme_of(&self, def: &HDef, group: Hash) -> Option<Scheme> {
-        def_scheme(def, group, &self.view.data_names).ok()
+        def_scheme(def, group, self.view.ty_names()).ok()
     }
 }

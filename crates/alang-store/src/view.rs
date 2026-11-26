@@ -4,15 +4,19 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 
 use alang_syntax::{namespace_of, qualify};
-use alang_types::{CtorInfo, DataInfo, Env, Labels, Scheme, SchemeVar, Ty, TypeInfo, letter_name};
+use alang_types::{
+    CtorInfo, DataInfo, EffectInfo, Env, Labels, OpInfo, Scheme, SchemeVar, Ty, TypeInfo, ULabel,
+    letter_name, op_scheme,
+};
 use rusqlite::Connection;
 
 use crate::batch::{HashedBatch, Resolve};
 use crate::db::{DbResult, Kind, MemberRef, internal, member, names};
 use crate::decode::{decode_data_group, decode_term_group};
+use crate::effect::load_effect;
 use crate::hash::Hash;
 use crate::hir::*;
-use crate::refs::{data_refs, ty_refs};
+use crate::refs::{data_effect_refs, data_refs, effect_refs, ty_effect_refs, ty_refs};
 
 /// The current namespace as the checker sees it.
 pub(crate) struct View {
@@ -23,6 +27,11 @@ pub(crate) struct View {
     pub terms: HashMap<String, MemberRef>,
     /// Each data member in `env` → its name there.
     pub data_names: HashMap<MemberRef, String>,
+    /// Every effect name in `env` → its effect (its group; the member is index 0): current
+    /// names, aliases included, and `Name#hash` for unnamed versions.
+    pub effects: HashMap<String, Hash>,
+    /// Each effect in `env` → its canonical name, the one its `EffectInfo` and labels carry.
+    pub effect_names: HashMap<Hash, String>,
 }
 
 impl Resolve for View {
@@ -32,6 +41,26 @@ impl Resolve for View {
 
     fn term(&self, name: &str) -> Option<(Hash, u32)> {
         self.terms.get(name).map(|m| (m.hash, m.idx))
+    }
+
+    fn effect(&self, name: &str) -> Option<Hash> {
+        self.effects.get(name).copied()
+    }
+}
+
+/// The names `to_ty` gives stored references: data members and effects.
+#[derive(Clone, Copy)]
+pub(crate) struct TyNames<'a> {
+    pub data: &'a HashMap<MemberRef, String>,
+    pub effects: &'a HashMap<Hash, String>,
+}
+
+impl View {
+    pub(crate) fn ty_names(&self) -> TyNames<'_> {
+        TyNames {
+            data: &self.data_names,
+            effects: &self.effect_names,
+        }
     }
 }
 
@@ -49,14 +78,14 @@ pub(crate) fn load_term_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HDe
         Kind::Term => &bytes[..],
         Kind::Spec | Kind::Law => crate::props::strip_prop_tag(kind, &bytes)
             .ok_or_else(|| internal(format!("group {hash} lacks its property tag")))?,
-        Kind::Data | Kind::Assumption => {
+        Kind::Data | Kind::Assumption | Kind::Effect => {
             return Err(internal(format!("group {hash} is not a definition group")));
         }
     };
     decode_term_group(body).map_err(|e| internal(e.0))
 }
 
-fn load_bytes(conn: &Connection, hash: Hash) -> DbResult<(Kind, Vec<u8>)> {
+pub(crate) fn load_bytes(conn: &Connection, hash: Hash) -> DbResult<(Kind, Vec<u8>)> {
     let (kind, bytes) =
         crate::db::group(conn, &hash)?.ok_or_else(|| internal(format!("missing group {hash}")))?;
     if Hash::of(&bytes) != hash {
@@ -122,12 +151,19 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         .into_iter()
         .filter(|(n, _)| !excluded(Kind::Term, n))
         .collect();
+    let cur_effects: Vec<(String, MemberRef)> = names(conn, Kind::Effect)?
+        .into_iter()
+        .filter(|(n, _)| !excluded(Kind::Effect, n))
+        .collect();
 
     let mut data_groups: HashMap<Hash, Vec<HData>> = HashMap::new();
     let mut term_groups: HashMap<Hash, Vec<HDef>> = HashMap::new();
 
-    // Every data type reachable from the current names.
+    let mut effect_groups: HashMap<Hash, HEffect> = HashMap::new();
+
+    // Every data type and effect reachable from the current names.
     let mut work: Vec<MemberRef> = cur_data.iter().map(|(_, m)| *m).collect();
+    let mut effect_work: Vec<Hash> = cur_effects.iter().map(|(_, m)| m.hash).collect();
     for (_, m) in &cur_terms {
         if let Entry::Vacant(e) = term_groups.entry(m.hash) {
             e.insert(load_term_group(conn, m.hash)?);
@@ -138,19 +174,35 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         let mut refs = BTreeSet::new();
         ty_refs(&def.scheme.ty, m.hash, &mut refs);
         work.extend(refs);
+        effect_work.extend(ty_effect_refs(&def.scheme.ty, m.hash));
     }
     let mut closure: BTreeSet<MemberRef> = BTreeSet::new();
-    while let Some(m) = work.pop() {
-        if !closure.insert(m) {
-            continue;
+    let mut effect_closure: BTreeSet<Hash> = BTreeSet::new();
+    loop {
+        if let Some(m) = work.pop() {
+            if !closure.insert(m) {
+                continue;
+            }
+            if let Entry::Vacant(e) = data_groups.entry(m.hash) {
+                e.insert(load_data_group(conn, m.hash)?);
+            }
+            let d = data_groups[&m.hash]
+                .get(m.idx as usize)
+                .ok_or_else(|| internal("member index out of range"))?;
+            work.extend(data_refs(d, m.hash));
+            effect_work.extend(data_effect_refs(d, m.hash));
+        } else if let Some(h) = effect_work.pop() {
+            if !effect_closure.insert(h) {
+                continue;
+            }
+            let e = load_effect(conn, h)?;
+            let refs = effect_refs(&e, h);
+            work.extend(refs.members);
+            effect_work.extend(refs.effects);
+            effect_groups.insert(h, e);
+        } else {
+            break;
         }
-        if let Entry::Vacant(e) = data_groups.entry(m.hash) {
-            e.insert(load_data_group(conn, m.hash)?);
-        }
-        let d = data_groups[&m.hash]
-            .get(m.idx as usize)
-            .ok_or_else(|| internal("member index out of range"))?;
-        work.extend(data_refs(d, m.hash));
     }
 
     // Names: current ones, else `Name#hash`.
@@ -170,6 +222,26 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
             data_names.insert(*m, unnamed(conn, *m)?);
         }
     }
+    // An effect's canonical name is its lexicographically smallest current name (H25), so it
+    // doesn't depend on the order names were bound in, and survives export and import; its
+    // other current names are aliases with the same `EffectInfo`. `names` is sorted, so the
+    // first name seen is the smallest, as `member_name` picks it.
+    let mut aliases: HashMap<Hash, Vec<String>> = HashMap::new();
+    for (n, m) in &cur_effects {
+        aliases.entry(m.hash).or_default().push(n.clone());
+    }
+    let mut effect_names: HashMap<Hash, String> = HashMap::new();
+    for h in &effect_closure {
+        let name = match aliases.get(h).and_then(|ns| ns.first()) {
+            Some(n) => n.clone(),
+            None => unnamed(conn, MemberRef { hash: *h, idx: 0 })?,
+        };
+        effect_names.insert(*h, name);
+    }
+    let tn = TyNames {
+        data: &data_names,
+        effects: &effect_names,
+    };
 
     let mut env = Env::new();
     for m in &closure {
@@ -183,12 +255,12 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
             let fields = c
                 .fields
                 .iter()
-                .map(|f| to_ty(f, m.hash, &data_names))
+                .map(|f| to_ty(f, m.hash, tn))
                 .collect::<DbResult<Vec<_>>>()?;
             let result = c
                 .result
                 .iter()
-                .map(|r| to_ty(r, m.hash, &data_names))
+                .map(|r| to_ty(r, m.hash, tn))
                 .collect::<DbResult<Vec<_>>>()?;
             let scheme = Scheme {
                 vars: (0..c.vars)
@@ -230,6 +302,25 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
             }),
         );
     }
+    let mut effects: HashMap<String, Hash> = HashMap::new();
+    for h in &effect_closure {
+        let info = effect_info(&effect_groups[h], *h, &effect_names[h], tn)?;
+        let names: Vec<String> = match aliases.get(h) {
+            Some(ns) => ns.clone(),
+            None => vec![info.name.clone()],
+        };
+        // Every name of the effect (the canonical one first) maps to the one `EffectInfo`, and
+        // its operations, under each name's namespace, to the canonical effect (H25).
+        for n in names {
+            let op_name = ctor_namer(&n);
+            for (i, o) in effect_groups[h].ops.iter().enumerate() {
+                env.ops.insert(op_name(&o.name), (info.name.clone(), i));
+            }
+            drop(op_name);
+            effects.insert(n.clone(), *h);
+            env.effect_decls.insert(n, info.clone());
+        }
+    }
     // Derived from the constructors, as when the types were checked from source.
     let loaded: Vec<String> = closure.iter().map(|m| data_names[m].clone()).collect();
     alang_types::mark_negative(&mut env, &loaded);
@@ -246,8 +337,7 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     }
     for (n, m) in &cur_terms {
         let def = &term_groups[&m.hash][m.idx as usize];
-        env.globals
-            .insert(n.clone(), def_scheme(def, m.hash, &data_names)?);
+        env.globals.insert(n.clone(), def_scheme(def, m.hash, tn)?);
         let effects = labels(&def.effects)?;
         if !effects.is_empty() {
             env.effects.insert(n.clone(), effects);
@@ -263,6 +353,8 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         data: data_names.iter().map(|(m, n)| (n.clone(), *m)).collect(),
         terms: cur_terms.into_iter().collect(),
         data_names,
+        effects,
+        effect_names,
     };
     for (n, m, ctors) in aliases {
         view.alias(&n, m, &ctors);
@@ -456,13 +548,36 @@ fn rename_cons(t: &alang_types::Ty, map: &HashMap<String, String>) -> alang_type
     }
 }
 
+/// The checker's view of the stored effect `e` (group `group`), named `name`: its operations
+/// are named in `name`'s namespace, with H5's schemes.
+fn effect_info(e: &HEffect, group: Hash, name: &str, names: TyNames) -> DbResult<EffectInfo> {
+    let params: Vec<String> = (0..e.params).map(|i| letter_name(i as usize)).collect();
+    let op_name = ctor_namer(name);
+    let mut ops = Vec::new();
+    for o in &e.ops {
+        let ps = o
+            .params
+            .iter()
+            .map(|t| to_ty(t, group, names))
+            .collect::<DbResult<Vec<_>>>()?;
+        let result = to_ty(&o.result, group, names)?;
+        ops.push(OpInfo {
+            name: op_name(&o.name),
+            scheme: op_scheme(name, &params, &ps, &result),
+            params: ps,
+            result,
+        });
+    }
+    Ok(EffectInfo {
+        name: name.to_string(),
+        params,
+        ops,
+    })
+}
+
 /// The scheme of `def` (a member of term group `group`), with type variables named `a`, `b`, …
 /// and data types named as in the view. Fails if it mentions a data type outside the view.
-pub(crate) fn def_scheme(
-    def: &HDef,
-    group: Hash,
-    names: &HashMap<MemberRef, String>,
-) -> DbResult<Scheme> {
+pub(crate) fn def_scheme(def: &HDef, group: Hash, names: TyNames) -> DbResult<Scheme> {
     let vars = def
         .scheme
         .first_order
@@ -493,7 +608,7 @@ pub(crate) fn labels(names: &[String]) -> DbResult<Labels> {
     })
 }
 
-fn to_ty(t: &HTy, group: Hash, names: &HashMap<MemberRef, String>) -> DbResult<Ty> {
+fn to_ty(t: &HTy, group: Hash, names: TyNames) -> DbResult<Ty> {
     Ok(match t {
         HTy::Gen(i) => Ty::Gen(*i),
         HTy::RowGen(j) => Ty::RowGen(*j),
@@ -502,21 +617,36 @@ fn to_ty(t: &HTy, group: Hash, names: &HashMap<MemberRef, String>) -> DbResult<T
             to_ty(e, group, names)?,
             to_ty(r, group, names)?,
         ),
-        // V7: replaced in Task 8 (effect names come from the view).
-        HTy::Row(_, user, _) if !user.is_empty() => {
-            return Err(internal("a stored row has a user effect label"));
-        }
-        HTy::Row(ls, _, tail) => {
+        HTy::Row(ls, user, tail) => {
             let l = labels(ls)?;
+            // Stored labels are sorted by hash; the checker's by name. Distinct hashes have
+            // distinct names in the view, so no two collide.
+            let mut user =
+                user.iter()
+                    .map(|u| {
+                        let name =
+                            names.effects.get(&u.effect).cloned().ok_or_else(|| {
+                                internal("reference to an effect outside the view")
+                            })?;
+                        let args = u
+                            .args
+                            .iter()
+                            .map(|a| to_ty(a, group, names))
+                            .collect::<DbResult<Vec<_>>>()?;
+                        Ok(ULabel { name, args })
+                    })
+                    .collect::<DbResult<Vec<_>>>()?;
+            user.sort_by(|a, b| a.name.cmp(&b.name));
             match tail {
-                None => Ty::Row(l, Vec::new(), None),
-                Some(t) => Ty::open_row(l, to_ty(t, group, names)?),
+                None => Ty::Row(l, user, None),
+                Some(t) => Ty::open_row_with(l, user, to_ty(t, group, names)?),
             }
         }
         HTy::Con(r, args) => {
             let name = match r {
                 TyRef::Builtin(n) => n.clone(),
                 TyRef::Data { group, index } => names
+                    .data
                     .get(&MemberRef {
                         hash: *group,
                         idx: *index,
@@ -524,6 +654,7 @@ fn to_ty(t: &HTy, group: Hash, names: &HashMap<MemberRef, String>) -> DbResult<T
                     .cloned()
                     .ok_or_else(|| internal("reference to a data type outside the view"))?,
                 TyRef::Local(i) => names
+                    .data
                     .get(&MemberRef {
                         hash: group,
                         idx: *i,

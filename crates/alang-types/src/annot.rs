@@ -296,14 +296,35 @@ fn convert_row(
                     .enumerate()
                     .map(|(j, a)| convert_type(env, a, lookup_var, hole, &lpath.arg(j)))
                     .collect::<Result<Vec<_>, _>>()?;
-                user.push(ULabel {
-                    name: n.clone(),
-                    args,
-                });
+                // The label is the effect's own name: in the store, two names can be one effect
+                // (H25), and the checker must see one. Two of them in one row are one label.
+                match user.iter().find(|u| u.name == info.name) {
+                    Some(u) if u.args == args => {}
+                    Some(_) => {
+                        return Err(Diagnostic::new(
+                            "type.effect_mismatch",
+                            format!(
+                                "`{n}` is the effect `{}`, which this row already names with \
+                                 other arguments",
+                                info.name
+                            ),
+                        )
+                        .at_path(path)
+                        .hint(
+                            "a row names each effect once, and its names are one effect: give \
+                             them the same arguments, or drop one",
+                        ));
+                    }
+                    None => user.push(ULabel {
+                        name: info.name.clone(),
+                        args,
+                    }),
+                }
             }
         }
     }
-    // Labels in one written row are unique by name (the parser checks).
+    // Labels in one written row are unique by name (the parser checks), and aliases of one
+    // effect were merged above.
     match &r.tail {
         None => Ok(Ty::Row(labels, normalize_labels(user), None)),
         Some(v) => match lookup_var(v, VarKind::Row) {

@@ -32,7 +32,7 @@ pub use annot::{
 pub use builtins::{BUILTINS, SENDABLE, STRUCTURAL, TASK_ROWS, builtin_schemes};
 pub use core::{CPat, Core, CoreArm, LocalId};
 pub use data::{check_data_batch, mark_negative};
-pub use effdecl::check_effect_batch;
+pub use effdecl::{check_effect_batch, op_scheme};
 pub use effects::{
     Labels, RowLabels, holds_mutable, property_effects, strip_div, user_spine_labels,
 };

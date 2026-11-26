@@ -100,10 +100,19 @@ impl Scope {
         let base = Env::new();
         let fixed_types: BTreeSet<String> = base.types.keys().cloned().collect();
         let fixed_ctors: BTreeSet<String> = base.ctors.keys().cloned().collect();
-        let terms = env.globals.keys().filter(current).cloned().collect();
+        // An effect is a type-level name and its operations are terms (H4); an alias's
+        // operations are named under the alias.
+        let terms = env
+            .globals
+            .keys()
+            .chain(env.ops.keys())
+            .filter(current)
+            .cloned()
+            .collect();
         let types = env
             .types
             .keys()
+            .chain(env.effect_decls.keys())
             .filter(current)
             .filter(|n| !fixed_types.contains(*n))
             .cloned()

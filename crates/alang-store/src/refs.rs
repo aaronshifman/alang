@@ -106,21 +106,30 @@ pub(crate) fn term_refs(d: &HDef, group: Hash) -> BTreeSet<MemberRef> {
     term_walk(d, group, Refs::default()).members
 }
 
+/// An effect's one member: index 0 of its own group (H11). Dependencies on an effect are on it.
+pub(crate) fn effect_member(hash: Hash) -> MemberRef {
+    MemberRef { hash, idx: 0 }
+}
+
+/// The effects a type mentions (in-group references resolved against `group`).
+pub(crate) fn ty_effect_refs(t: &HTy, group: Hash) -> BTreeSet<Hash> {
+    let mut out = Refs::with_effects();
+    ty_walk(t, group, &mut out);
+    out.effects
+}
+
 /// The effects a data type's fields mention (H13).
-#[allow(dead_code)] // V7: replaced in Task 8 (used by its deps rows).
 pub(crate) fn data_effect_refs(d: &HData, group: Hash) -> BTreeSet<Hash> {
     data_walk(d, group, Refs::with_effects()).effects
 }
 
 /// The effects a definition performs, handles or mentions in its types (H13).
-#[allow(dead_code)] // V7: replaced in Task 8 (used by its deps rows).
 pub(crate) fn term_effect_refs(d: &HDef, group: Hash) -> BTreeSet<Hash> {
     term_walk(d, group, Refs::with_effects()).effects
 }
 
 /// What an effect's operations mention: data types and other effects (H13). An effect is its
 /// own group, so nothing in it is `Local`.
-#[allow(dead_code)] // V7: replaced in Task 8 (used by its deps rows).
 pub(crate) fn effect_refs(e: &HEffect, group: Hash) -> Refs {
     let mut out = Refs::with_effects();
     for o in &e.ops {
@@ -297,6 +306,30 @@ pub(crate) fn normalize_data(d: &HData, group: Hash, map: &HashMap<MemberRef, Me
                     .iter()
                     .map(|t| normalize_ty(t, group, map))
                     .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// `e` (stored as group `group`) with its references normalized as `normalize_ty` does.
+pub(crate) fn normalize_effect(
+    e: &HEffect,
+    group: Hash,
+    map: &HashMap<MemberRef, MemberRef>,
+) -> HEffect {
+    HEffect {
+        params: e.params,
+        ops: e
+            .ops
+            .iter()
+            .map(|o| HOp {
+                name: o.name.clone(),
+                params: o
+                    .params
+                    .iter()
+                    .map(|t| normalize_ty(t, group, map))
+                    .collect(),
+                result: normalize_ty(&o.result, group, map),
             })
             .collect(),
     }

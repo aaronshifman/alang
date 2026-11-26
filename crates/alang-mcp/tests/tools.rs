@@ -1167,7 +1167,7 @@ fn a_new_image_has_the_std_library() {
     assert_eq!(libs["libs"][0]["source"], "builtin", "{libs}");
     assert_eq!(
         f.ok("eval", json!({"expr": "version"}))["value"],
-        "\"0.1.0\""
+        "\"0.2.0\""
     );
     // `builtin` is the embedded std; installing it over the existing one is refused.
     assert_eq!(

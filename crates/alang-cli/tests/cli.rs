@@ -1489,7 +1489,7 @@ fn lib_pack_install_upgrade_remove() {
     assert!(out.contains("term four: lib.removed"), "{out}");
     let o = alang(&["lib", "ls", "--codebase", &user]);
     assert!(
-        stdout(&o).starts_with("lib.std std 0.1.0 "),
+        stdout(&o).starts_with("lib.std std 0.2.0 "),
         "{}",
         stdout(&o)
     );
@@ -1540,7 +1540,7 @@ fn lib_install_builtin() {
     status(&o, 0);
     let out = stdout(&o);
     assert!(
-        out.starts_with("lib.std std 0.1.0 ") && out.ends_with(" builtin\n"),
+        out.starts_with("lib.std std 0.2.0 ") && out.ends_with(" builtin\n"),
         "{out}"
     );
     assert_eq!(out.lines().count(), 1, "{out}");
@@ -1558,14 +1558,62 @@ fn lib_install_builtin() {
         "vendor.std",
     ]);
     status(&o, 0);
-    assert_eq!(stdout(&o), "vendor.std std 0.1.0\n");
+    assert_eq!(stdout(&o), "vendor.std std 0.2.0\n");
     let o = alang(&["eval", "--codebase", &db, "vendor.std.version"]);
-    assert_eq!(stdout(&o), "\"0.1.0\" : String\n");
+    assert_eq!(stdout(&o), "\"0.2.0\" : String\n");
     // And upgrades to it change nothing.
     let o = alang(&["lib", "upgrade", "--codebase", &db, "lib.std", "builtin"]);
     status(&o, 0);
     let report: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!(report["changed"], serde_json::json!([]), "{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `alang lib upgrade lib.std builtin` takes an image with std 0.1.0 to the embedded std, and
+/// its dependents move with it (N3 spec; plan Task 10).
+#[test]
+fn lib_upgrade_builtin_from_std_0_1_0() {
+    let dir = temp_dir("lib-upgrade-std").canonicalize().unwrap();
+    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let old = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../alang-mcp/tests/fixtures/std-0.1.0")
+        .to_string_lossy()
+        .into_owned();
+    let src = dir.join("banner.al");
+    std::fs::write(&src, "(def banner (string-append \"v\" lib.std.version))").unwrap();
+    // A new image has the embedded std; take it back to 0.1.0 first.
+    status(
+        &alang(&["define", "--codebase", &db, &src.to_string_lossy()]),
+        0,
+    );
+    status(
+        &alang(&["lib", "upgrade", "--codebase", &db, "lib.std", &old]),
+        0,
+    );
+    let o = alang(&["eval", "--codebase", &db, "banner"]);
+    assert_eq!(stdout(&o), "\"v0.1.0\" : String\n");
+    let o = alang(&["lib", "upgrade", "--codebase", &db, "lib.std", "builtin"]);
+    status(&o, 0);
+    let report: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(report["changed"][0]["name"], "lib.std.version", "{report}");
+    assert_eq!(report["moved"][0]["name"], "banner", "{report}");
+    assert_eq!(report["removed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["todo"], serde_json::json!([]), "{report}");
+    let o = alang(&["lib", "ls", "--codebase", &db]);
+    assert!(
+        stdout(&o).starts_with("lib.std std 0.2.0 "),
+        "{}",
+        stdout(&o)
+    );
+    let o = alang(&["eval", "--codebase", &db, "banner"]);
+    assert_eq!(stdout(&o), "\"v0.2.0\" : String\n");
+    let o = alang(&[
+        "eval",
+        "--codebase",
+        &db,
+        "(lib.std.list.length (Cons 1 (Cons 2 (Nil))))",
+    ]);
+    assert_eq!(stdout(&o), "2 : Int\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1732,7 +1780,7 @@ fn export_and_import_keep_a_library_at_another_mount() {
     assert_eq!(lib_rows(&db2), lib_rows(&db));
     assert_eq!(lib_rows(&db2).len(), 2);
     let o = alang(&["eval", "--codebase", &db2, "v"]);
-    assert_eq!(stdout(&o), "\"0.1.0\" : String\n");
+    assert_eq!(stdout(&o), "\"0.2.0\" : String\n");
     assert_eq!(snapshot(&db), snapshot(&db2));
     let tree2 = dir.join("src2");
     status(

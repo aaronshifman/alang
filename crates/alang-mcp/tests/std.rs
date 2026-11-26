@@ -814,3 +814,57 @@ fn unknown_std_names_are_hinted() {
     );
     drop(w);
 }
+
+/// An image made with std 0.1.0 upgrades to the embedded std (N3 spec; plan Task 10): its
+/// dependents move to the new members, and the new modules are usable afterwards.
+#[test]
+fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
+    let tmp = TempDir(std::env::temp_dir().join(format!(
+        "alang-std-an_image_with_std_0_1_0_upgrades-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tmp.0);
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    let path = tmp.0.join("code.db");
+    let p = path.clone();
+    big_stack(move || {
+        let old = alang_mcp::tree::read_bundle(&dir("tests/fixtures/std-0.1.0")).unwrap();
+        assert_eq!(old.manifest.version, "0.1.0");
+        let mut c = Codebase::open(&p).unwrap();
+        c.install(&old, None, BUILTIN).unwrap();
+        c.define("(def banner (string-append \"v\" lib.std.version))")
+            .unwrap();
+        // A dry run changes nothing.
+        let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
+        assert_eq!(c.libs().unwrap()[0].version, "0.1.0");
+        let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
+        assert_eq!(u, dry);
+        assert_eq!(c.libs().unwrap()[0].version, "0.2.0");
+        assert!(u.removed.is_empty(), "{:?}", u.removed);
+        assert!(
+            u.changed.iter().any(|ch| ch.name == "lib.std.version"),
+            "{:?}",
+            u.changed
+        );
+        assert!(
+            u.added.iter().any(|(_, n)| n == "lib.std.list.map"),
+            "{:?}",
+            u.added
+        );
+        assert!(u.moved.iter().any(|m| m.name == "banner"), "{:?}", u.moved);
+        assert!(u.todo.is_empty(), "{:?}", u.todo);
+        // Then the new std is usable.
+        c.define("(use std.list) (def three (length (Cons 1 (Cons 2 (Cons 3 (Nil))))))")
+            .unwrap();
+    });
+    // An existing image is opened as it is: no second std install.
+    let w = Worker::open(path).unwrap();
+    let eval = |expr: &str| -> Value {
+        let input = json!({"expr": expr});
+        w.call_blocking(move |st| tools::dispatch(st, "eval", input))
+            .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
+    };
+    assert_eq!(eval("banner")["value"], "\"v0.2.0\"");
+    assert_eq!(eval("three")["value"], "3");
+    drop(w);
+}

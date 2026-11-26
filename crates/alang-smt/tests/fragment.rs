@@ -250,16 +250,6 @@ fn more_shapes() {
     assert_eq!(why, "uses an existential constructor Ex in wrap");
 }
 
-/// Runs `f` on a thread with the stack the walk needs (`alang_smt::STACK`).
-fn on_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new()
-        .stack_size(alang_smt::STACK)
-        .spawn(f)
-        .unwrap()
-        .join()
-        .unwrap()
-}
-
 /// The largest `n` for which `make(n)` defines (it is near the parser's nesting limit).
 fn deepest(make: impl Fn(usize) -> String) -> (Codebase, usize) {
     let mut n = alang_syntax::MAX_DEPTH;
@@ -274,7 +264,7 @@ fn deepest(make: impl Fn(usize) -> String) -> (Codebase, usize) {
 
 #[test]
 fn bodies_nested_to_the_parser_limit_fit_the_stack() {
-    on_stack(|| {
+    alang_smt::on_stack(|| {
         let lets = |n: usize| {
             let mut s = String::from("(law deep (fn (n) ");
             for i in 0..n {

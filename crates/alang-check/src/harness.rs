@@ -113,12 +113,9 @@ impl Harness {
             *pos += 1;
         }
         let mut ctors = CtorIds::new();
-        for (name, (type_name, index)) in &cx.env().ctors {
-            let Some(ty) = cx.resolver().data(type_name) else {
-                continue;
-            };
-            if let Some(id) = by_pos.get(&(ty, *index)) {
-                ctors.insert((ty, name.clone()), *id);
+        for (ty, name, index) in crate::smtval::env_ctors(cx) {
+            if let Some(id) = by_pos.get(&(ty, index)) {
+                ctors.insert((ty, name.to_string()), *id);
             }
         }
         Ok(Harness {

@@ -31,3 +31,15 @@ pub fn test_solver() -> Option<SolverSpec> {
         ),
     }
 }
+
+/// Runs `f` on a thread with a [`STACK`]-sized stack, as mono, the encoder and model handling
+/// need, and returns its result; a panic in `f` is resumed here, message intact.
+#[doc(hidden)]
+pub fn on_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(f)
+        .expect("a thread can be spawned")
+        .join()
+        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+}

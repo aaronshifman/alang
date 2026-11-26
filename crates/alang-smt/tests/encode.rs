@@ -67,16 +67,6 @@ fn attempt(c: &Codebase, law: &str) -> Result<mono::Program, NotAttempted> {
     mono::property(c, p.member, &p.name, imp)
 }
 
-/// Runs `f` on a thread with the stack mono and the encoder need (`alang_smt::STACK`).
-fn on_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new()
-        .stack_size(alang_smt::STACK)
-        .spawn(f)
-        .unwrap()
-        .join()
-        .unwrap()
-}
-
 /// A query whose solving takes seconds: factoring a 62-bit semiprime by bit-blasting.
 const HARD: &str = "(declare-const |ha| (_ BitVec 63)) (declare-const |hb| (_ BitVec 63))
 (assert (= (bvmul |ha| |hb|) (_ bv4611685975477714963 63)))
@@ -88,7 +78,7 @@ const EASY: Duration = Duration::from_secs(30);
 
 #[test]
 fn encoding_is_byte_identical_across_runs() {
-    on_stack(|| {
+    alang_smt::on_stack(|| {
         let c =
             cb("(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))");
         let p = attempt(&c, "len-append").unwrap();
@@ -106,7 +96,7 @@ fn names_are_quoted_and_escaped() {
 
 #[test]
 fn the_shape_of_an_encoding() {
-    on_stack(|| {
+    alang_smt::on_stack(|| {
         let c =
             cb("(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))");
         let p = attempt(&c, "len-append").unwrap();
@@ -159,7 +149,7 @@ fn the_shape_of_an_encoding() {
 
 #[test]
 fn the_printer_reproduces_every_body() {
-    on_stack(|| {
+    alang_smt::on_stack(|| {
         let c = cb(CORPUS_LAWS);
         for prop in c.props().unwrap() {
             let p = attempt(&c, &prop.name).unwrap();
@@ -180,7 +170,7 @@ fn the_printer_reproduces_every_body() {
 
 #[test]
 fn literals_compare_and_chars() {
-    on_stack(|| {
+    alang_smt::on_stack(|| {
         let c = cb("(def big (fn (n) (+ n -1)))
 (law ch (fn (c) (eq (compare c #\\a) (char->int c))))
 (law neg (fn (n) (eq (big n) (compare n 3))))");
@@ -206,7 +196,7 @@ fn literals_compare_and_chars() {
 
 #[test]
 fn only_value_sorts_are_declared() {
-    on_stack(|| {
+    alang_smt::on_stack(|| {
         let c = cb(CORPUS_LAWS);
         let p = attempt(&c, "vh").unwrap();
         let e = encode::encode(&p, Options::default());
@@ -222,7 +212,7 @@ fn only_value_sorts_are_declared() {
 
 #[test]
 fn mutual_data_and_compare_helpers() {
-    on_stack(|| {
+    alang_smt::on_stack(|| {
         let c = cb(CORPUS_LAWS);
         let e = encode::encode(&attempt(&c, "tree-cmp").unwrap(), Options::default());
         let d = &e.decls;
@@ -304,7 +294,7 @@ fn the_solver_accepts_every_encoded_program() {
     let Some(spec) = alang_smt::test_solver() else {
         return;
     };
-    on_stack(move || {
+    alang_smt::on_stack(move || {
         let mut s = Solver::start(&spec).unwrap();
         let c = cb(CORPUS_LAWS);
         let props = c.props().unwrap();
@@ -333,7 +323,7 @@ fn false_and_sabotaged_laws_are_satisfiable_when_negated() {
     let Some(spec) = alang_smt::test_solver() else {
         return;
     };
-    on_stack(move || {
+    alang_smt::on_stack(move || {
         let mut s = Solver::start(&spec).unwrap();
         let c = cb("(law empty (fn (xs) (eq (length xs) 0)))
 (law small (fn (c) (< (char->int c) 1114111)))
@@ -357,7 +347,7 @@ fn a_cancelled_query_does_not_take_the_next_one_down() {
     let Some(spec) = alang_smt::test_solver() else {
         return;
     };
-    on_stack(move || {
+    alang_smt::on_stack(move || {
         let mut s = Solver::start(&spec).unwrap();
         let c = cb(CORPUS_LAWS);
         // Compare's recursive helpers in scope, and a query that surely times out: z3 5.4.1
@@ -389,7 +379,7 @@ fn deepest(make: impl Fn(usize) -> String) -> (Codebase, usize) {
 #[test]
 fn bodies_nested_to_the_parser_limit_encode() {
     let solver = alang_smt::test_solver();
-    on_stack(move || {
+    alang_smt::on_stack(move || {
         let lets = |n: usize| {
             let mut s = String::from("(law deep (fn (n) ");
             for i in 0..n {
@@ -443,7 +433,7 @@ fn a_sat_query_that_unfolds_recursion_does_not_take_the_next_one_down() {
     let Some(spec) = alang_smt::test_solver() else {
         return;
     };
-    on_stack(move || {
+    alang_smt::on_stack(move || {
         let mut s = Solver::start(&spec).unwrap();
         let c = cb("(data Tree (Node Int Forest))
 (data Forest (FNil) (FCons Tree Forest))

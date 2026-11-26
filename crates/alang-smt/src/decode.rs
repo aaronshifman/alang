@@ -10,6 +10,8 @@
 //! conversion, printing) need more in debug builds: run them on a [`crate::STACK`] thread, as
 //! the prover runs everything that handles models.
 
+use std::collections::HashMap;
+
 use alang_store::Hash;
 
 use crate::encode::Encoded;
@@ -36,11 +38,30 @@ pub enum SVal {
     },
 }
 
+/// A scope's bindings: few are searched, many are hashed.
+enum Binds<'s> {
+    Few(Vec<(&'s str, &'s Sexp)>),
+    Many(HashMap<&'s str, &'s Sexp>),
+}
+
+/// Scopes with more bindings than this are hashed.
+const FEW: usize = 8;
+
 /// A scope of `let` aliases: its bindings (values are decoded in the scope they were bound in,
 /// the parent, since SMT-LIB `let` binds in parallel) and the enclosing scope.
 struct Scope<'s> {
     parent: Option<usize>,
-    binds: Vec<(&'s str, &'s Sexp)>,
+    binds: Binds<'s>,
+}
+
+impl<'s> Scope<'s> {
+    fn get(&self, a: &str) -> Option<&'s Sexp> {
+        match &self.binds {
+            // The first binding of a name wins, as in the hashed case below.
+            Binds::Few(v) => v.iter().find(|(n, _)| *n == a).map(|(_, s)| *s),
+            Binds::Many(m) => m.get(a).copied(),
+        }
+    }
 }
 
 /// The decoder's work: decode a term at a type in a scope, or build a constructor from the
@@ -58,6 +79,35 @@ enum Task<'s> {
         index: u32,
         arity: usize,
     },
+}
+
+/// `v`'s text, cut to about 80 characters for error messages.
+fn short(v: &Sexp) -> String {
+    const MAX: usize = 80;
+    let s = v.to_string();
+    match s.char_indices().nth(MAX) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s,
+    }
+}
+
+/// `t` as messages name it: `Int`, `List<Int>`.
+fn ty_name(p: &Program, t: &MTy) -> String {
+    match t {
+        MTy::Int => "Int".into(),
+        MTy::Bool => "Bool".into(),
+        MTy::Char => "Char".into(),
+        MTy::Unit => "Unit".into(),
+        MTy::Data(d) => p
+            .datas
+            .get(*d)
+            .map_or_else(|| format!("data instance {d}"), |x| x.display.clone()),
+    }
+}
+
+/// Whether atom `a` is a literal, never an alias.
+fn literal(a: &str) -> bool {
+    a.starts_with('#') || a == "true" || a == "false"
 }
 
 /// A model value of type `t`. Accepts `#b…`, `#x…`, `(_ bvN W)`, `true`/`false`, `|unit|`,
@@ -84,10 +134,11 @@ pub fn decode(p: &Program, e: &Encoded, t: &MTy, v: &Sexp) -> Result<SVal, Strin
             }
             Task::Decode { v, t, scope, depth } => (v, t, scope, depth),
         };
+        let not_a = |v: &Sexp| format!("{} is not a {}", short(v), ty_name(p, &t));
         // Look through lets and aliases to the term itself.
         loop {
             match v {
-                Sexp::Atom(a) => match lookup(&scopes, scope, a) {
+                Sexp::Atom(a) if !literal(a) => match lookup(&scopes, scope, a) {
                     Some((value, at)) => {
                         v = value;
                         scope = at;
@@ -96,21 +147,31 @@ pub fn decode(p: &Program, e: &Encoded, t: &MTy, v: &Sexp) -> Result<SVal, Strin
                 },
                 Sexp::List(items) if items.first().and_then(Sexp::atom) == Some("let") => {
                     let [_, Sexp::List(binds), body] = &items[..] else {
-                        return Err(format!("a malformed let: {v}"));
+                        return Err(format!("a malformed let: {}", short(v)));
                     };
-                    let mut s = Scope {
-                        parent: scope,
-                        binds: Vec::with_capacity(binds.len()),
-                    };
+                    let mut pairs = Vec::with_capacity(binds.len());
                     for b in binds {
-                        match b {
-                            Sexp::List(nv) if nv.len() == 2 && nv[0].atom().is_some() => {
-                                s.binds.push((nv[0].atom().unwrap_or_default(), &nv[1]))
-                            }
-                            _ => return Err(format!("a malformed let binding: {b}")),
-                        }
+                        let Sexp::List(nv) = b else {
+                            return Err(format!("a malformed let binding: {}", short(b)));
+                        };
+                        let [Sexp::Atom(name), value] = &nv[..] else {
+                            return Err(format!("a malformed let binding: {}", short(b)));
+                        };
+                        pairs.push((name.as_str(), value));
                     }
-                    scopes.push(s);
+                    let binds = if pairs.len() > FEW {
+                        let mut m = HashMap::with_capacity(pairs.len());
+                        for (n, x) in pairs {
+                            m.entry(n).or_insert(x);
+                        }
+                        Binds::Many(m)
+                    } else {
+                        Binds::Few(pairs)
+                    };
+                    scopes.push(Scope {
+                        parent: scope,
+                        binds,
+                    });
                     scope = Some(scopes.len() - 1);
                     v = body;
                 }
@@ -118,45 +179,41 @@ pub fn decode(p: &Program, e: &Encoded, t: &MTy, v: &Sexp) -> Result<SVal, Strin
             }
         }
         match t {
-            MTy::Int => done.push(SVal::Int(int(v)?)),
+            MTy::Int => done.push(SVal::Int(int(v).ok_or_else(|| not_a(v))?)),
             MTy::Char => {
-                let n = bits(v, 21)?;
+                let n = bits(v, 21).ok_or_else(|| not_a(v))?;
                 let c = u32::try_from(n)
                     .ok()
                     .and_then(char::from_u32)
-                    .ok_or_else(|| format!("{v} is not a Unicode scalar value"))?;
+                    .ok_or_else(|| format!("{} is not a Unicode scalar value", short(v)))?;
                 done.push(SVal::Char(c));
             }
             MTy::Bool => match v.atom() {
                 Some("true") => done.push(SVal::Bool(true)),
                 Some("false") => done.push(SVal::Bool(false)),
-                _ => return Err(format!("{v} is not a Bool")),
+                _ => return Err(not_a(v)),
             },
             MTy::Unit => match strip_as(v).atom() {
                 Some("unit") => done.push(SVal::Unit),
-                _ => return Err(format!("{v} is not unit")),
+                _ => return Err(not_a(v)),
             },
             MTy::Data(d) => {
-                let data = p
-                    .datas
-                    .get(d)
-                    .ok_or_else(|| format!("no data instance {d}"))?;
+                let (Some(data), Some((_, names))) = (p.datas.get(d), e.data_names.get(d)) else {
+                    return Err(format!("internal: no data instance {d}"));
+                };
                 if !data.sort {
                     return Err(format!("{} is not a value sort", data.display));
                 }
-                let names = &e.data_names[d].1;
                 let (head, args): (&Sexp, &[Sexp]) = match v {
                     Sexp::List(items) if items.first().and_then(Sexp::atom) != Some("as") => {
                         match items.split_first() {
                             Some((h, rest)) => (h, rest),
-                            None => return Err("an empty list is not a value".into()),
+                            None => return Err(not_a(v)),
                         }
                     }
                     _ => (strip_as(v), &[]),
                 };
-                let name = strip_as(head)
-                    .atom()
-                    .ok_or_else(|| format!("{v} is not a constructor application"))?;
+                let name = strip_as(head).atom().ok_or_else(|| not_a(v))?;
                 let pos = names
                     .iter()
                     .position(|n| n == name)
@@ -164,9 +221,10 @@ pub fn decode(p: &Program, e: &Encoded, t: &MTy, v: &Sexp) -> Result<SVal, Strin
                 let ctor = &data.ctors[pos];
                 if args.len() != ctor.fields.len() {
                     return Err(format!(
-                        "`{name}` takes {} fields, not {}",
+                        "`{name}` takes {} fields, not {}: {}",
                         ctor.fields.len(),
-                        args.len()
+                        args.len(),
+                        short(v)
                     ));
                 }
                 nodes += 1;
@@ -206,7 +264,7 @@ fn lookup<'s>(
 ) -> Option<(&'s Sexp, Option<usize>)> {
     while let Some(i) = scope {
         let s = &scopes[i];
-        if let Some((_, v)) = s.binds.iter().find(|(n, _)| *n == a) {
+        if let Some(v) = s.get(a) {
             return Some((v, s.parent));
         }
         scope = s.parent;
@@ -223,23 +281,22 @@ fn strip_as(v: &Sexp) -> &Sexp {
 }
 
 /// A 63-bit bit-vector as alang's Int: two's complement, sign-extended from bit 62.
-fn int(v: &Sexp) -> Result<i64, String> {
+fn int(v: &Sexp) -> Option<i64> {
     let n = bits(v, 63)?;
     // Shift bit 62 into the sign bit, then back with an arithmetic shift.
-    Ok(((n << 1) as i64) >> 1)
+    Some(((n << 1) as i64) >> 1)
 }
 
 /// The unsigned value of a bit-vector of width `w` (at most 63): `#b` with exactly `w` digits,
-/// `#x` whose value fits in `w` bits, or `(_ bvN w)`.
-fn bits(v: &Sexp, w: u32) -> Result<u64, String> {
-    let bad = || format!("{v} is not a {w}-bit bit-vector");
+/// `#x` with at most ceil(w/4) digits whose value fits in `w` bits, or `(_ bvN w)`.
+fn bits(v: &Sexp, w: u32) -> Option<u64> {
     let n = match v {
         Sexp::Atom(a) if a.starts_with("#b") => {
             let d = &a[2..];
             if d.len() != w as usize || !d.bytes().all(|b| b == b'0' || b == b'1') {
-                return Err(bad());
+                return None;
             }
-            u64::from_str_radix(d, 2).map_err(|_| bad())?
+            u64::from_str_radix(d, 2).ok()?
         }
         Sexp::Atom(a) if a.starts_with("#x") => {
             let d = &a[2..];
@@ -248,28 +305,25 @@ fn bits(v: &Sexp, w: u32) -> Result<u64, String> {
                 || d.len() > w.div_ceil(4) as usize
                 || !d.bytes().all(|b| b.is_ascii_hexdigit())
             {
-                return Err(bad());
+                return None;
             }
-            u64::from_str_radix(d, 16).map_err(|_| bad())?
+            u64::from_str_radix(d, 16).ok()?
         }
         Sexp::List(items) => match &items[..] {
             [Sexp::Atom(u), Sexp::Atom(bv), Sexp::Atom(width)]
                 if u == "_" && width.parse::<u32>().ok() == Some(w) =>
             {
-                let d = bv.strip_prefix("bv").ok_or_else(bad)?;
+                let d = bv.strip_prefix("bv")?;
                 if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(bad());
+                    return None;
                 }
-                d.parse::<u64>().map_err(|_| bad())?
+                d.parse::<u64>().ok()?
             }
-            _ => return Err(bad()),
+            _ => return None,
         },
-        _ => return Err(bad()),
+        _ => return None,
     };
-    if n >> w != 0 {
-        return Err(bad());
-    }
-    Ok(n)
+    (n >> w == 0).then_some(n)
 }
 
 #[cfg(test)]
@@ -383,6 +437,35 @@ mod tests {
         assert_eq!(scalar(MTy::Unit, "(as |unit| |T:Unit|)"), Ok(SVal::Unit));
         assert!(scalar(MTy::Bool, "#b1").is_err());
         assert!(scalar(MTy::Unit, "unit2").is_err());
+        // Strings are never values here; aliases can stand for Bools.
+        assert!(scalar(MTy::Bool, "\"true\"").is_err());
+        assert!(scalar(MTy::Int, "\"5\"").is_err());
+        assert_eq!(
+            scalar(MTy::Bool, "(let ((a!1 false)) a!1)"),
+            Ok(SVal::Bool(false))
+        );
+    }
+
+    #[test]
+    fn oversized_bit_vectors_and_error_text() {
+        assert!(scalar(MTy::Char, "(_ bv2097152 21)").is_err());
+        assert!(scalar(MTy::Char, "(_ bv1 22)").is_err());
+        let long = format!("(foo {})", "x ".repeat(100));
+        let err = scalar(MTy::Int, &long).unwrap_err();
+        assert!(err.ends_with("… is not a Int"), "{err}");
+        assert!(err.chars().count() < 100, "{err}");
+        let (p, e) = list_program();
+        let err = decode(&p, &e, &MTy::Data(0), &sx("true")).unwrap_err();
+        assert!(err.contains("List<Int>"), "{err}");
+    }
+
+    #[test]
+    fn wide_lets_are_hashed() {
+        let binds: String = (0..20).map(|i| format!("(k{i} (_ bv{i} 63)) ")).collect();
+        assert_eq!(
+            scalar(MTy::Int, &format!("(let ({binds}) k17)")),
+            Ok(SVal::Int(17))
+        );
     }
 
     fn list(xs: &[i64]) -> SVal {

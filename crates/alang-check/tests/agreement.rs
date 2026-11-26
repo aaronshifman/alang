@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use alang_check::generate::Gen;
 use alang_check::rng::Rng;
-use alang_check::smtval::to_val;
+use alang_check::smtval::CtorNames;
 use alang_smt::{Answer, Query, Solver, decode, encode, mono};
-use alang_store::Codebase;
+use alang_store::{Codebase, EvalContext};
 use alang_syntax::{INT_MAX, INT_MIN};
 use alang_types::Ty;
 
@@ -219,20 +219,26 @@ const ROWS: &[&str] = &[
 /// Generous: these queries are easy, the limit only guards against a hang under load.
 const EASY: Duration = Duration::from_secs(30);
 
-/// Runs `f` on a thread with the stack mono and the encoder need (`alang_smt::STACK`).
-fn on_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new()
-        .stack_size(alang_smt::STACK)
-        .spawn(f)
-        .unwrap()
-        .join()
-        .unwrap()
-}
-
 fn codebase() -> Codebase {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(DEFS).unwrap_or_else(|d| panic!("{d:?}"));
     c
+}
+
+/// What every row needs: the codebase, its environment, and its constructor names.
+struct Env {
+    c: Codebase,
+    cx: EvalContext,
+    names: CtorNames,
+}
+
+impl Env {
+    fn new() -> Env {
+        let c = codebase();
+        let cx = c.eval_context().unwrap_or_else(|e| panic!("{e:?}"));
+        let names = CtorNames::new(&cx);
+        Env { c, cx, names }
+    }
 }
 
 fn interp(c: &Codebase, src: &str) -> String {
@@ -244,22 +250,40 @@ fn interp(c: &Codebase, src: &str) -> String {
     }
 }
 
-/// The closed expression `src` as the solver evaluates it, shown as alang source.
-/// The closed expression `src`, monomorphised and encoded.
-fn program(c: &Codebase, src: &str) -> (mono::Program, encode::Encoded) {
-    let cx = c.eval_context().unwrap();
-    // The same front end as `eval`: parse, resolve, check, convert.
-    let (directives, e) = alang_syntax::parse_eval(src).unwrap();
-    let e = cx.resolve_expr(&directives, &e).unwrap();
-    let def = cx.convert(&cx.check_expr(&e).unwrap()).unwrap();
-    let p = mono::closed(c, &def).unwrap_or_else(|n| panic!("{src}: not in the fragment: {}", n.0));
+/// The closed expression `src`, monomorphised and encoded. The front end mirrors
+/// `alang_interp::eval`'s (`prepare_eval`): parse, resolve, check, convert.
+fn program(env: &Env, src: &str) -> (mono::Program, encode::Encoded) {
+    let (directives, e) = alang_syntax::parse_eval(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    let e = env
+        .cx
+        .resolve_expr(&directives, &e)
+        .unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    let checked = env
+        .cx
+        .check_expr(&e)
+        .unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    let def = env
+        .cx
+        .convert(&checked)
+        .unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    let p = mono::closed(&env.c, &def)
+        .unwrap_or_else(|n| panic!("{src}: not in the fragment: {}", n.0));
     let enc = encode::encode(&p, Default::default());
     (p, enc)
 }
 
-fn smt(c: &Codebase, s: &mut Solver, src: &str) -> String {
-    let cx = c.eval_context().unwrap();
-    let (p, enc) = program(c, src);
+/// Evaluates `src` in the interpreter and in the solver. `Err` describes a disagreement: the
+/// row, both texts, the solver's raw value and the encoding.
+fn agree(env: &Env, s: &mut Solver, src: &str) -> Result<(), String> {
+    let want = interp(&env.c, src);
+    let (p, enc) = program(env, src);
+    let report = |what: String, raw: Option<&alang_smt::Sexp>| {
+        let raw = raw.map_or_else(|| "-".to_string(), |r| r.to_string());
+        format!(
+            "row {src}: {what}\n  interpreter: {want}\n  solver value: {raw}\n  encoding:\n{}",
+            enc.decls
+        )
+    };
     let r = s.query(
         &Query {
             script: enc.decls.clone(),
@@ -267,22 +291,52 @@ fn smt(c: &Codebase, s: &mut Solver, src: &str) -> String {
         },
         EASY,
     );
-    assert_eq!(r.answer, Answer::Sat, "{src}");
-    let v = decode::decode(&p, &enc, &p.ret, &r.values.unwrap()[0])
-        .unwrap_or_else(|m| panic!("{src}: {m}"));
-    let text = to_val(&cx, &v).unwrap().source();
+    let raw = match (&r.answer, r.values.as_deref()) {
+        (Answer::Sat, Some([v])) => v,
+        _ => return Err(report(format!("answer {:?}", r.answer), None)),
+    };
+    let text = decode::decode(&p, &enc, &p.ret, raw)
+        .and_then(|v| env.names.to_val(&v))
+        .map_err(|m| report(format!("cannot decode: {m}"), Some(raw)))?
+        .source();
+    if text != want {
+        return Err(report(format!("solver says {text}"), Some(raw)));
+    }
     if p.ret == mono::MTy::Bool {
-        // The solver's reasoning, not only its evaluator, agrees (A12).
+        // The solver's reasoning, not only its evaluator, agrees with the interpreter (A12).
         let r = s.query(
             &Query {
-                script: format!("{}(assert (not (= {} {})))\n", enc.decls, enc.entry, text),
+                script: format!("{}(assert (not (= {} {want})))\n", enc.decls, enc.entry),
                 values: vec![],
             },
             EASY,
         );
-        assert_eq!(r.answer, Answer::Unsat, "{src}");
+        if r.answer != Answer::Unsat {
+            return Err(report(
+                format!("(not (= prop {want})) is {:?}, not unsat", r.answer),
+                Some(raw),
+            ));
+        }
     }
-    text
+    Ok(())
+}
+
+/// Runs every row and fails listing every disagreement.
+fn all_agree(env: &Env, s: &mut Solver, rows: impl IntoIterator<Item = String>) {
+    let mut failures = Vec::new();
+    let mut n = 0;
+    for row in rows {
+        n += 1;
+        if let Err(m) = agree(env, s, &row) {
+            failures.push(m);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {n} rows disagree:\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
 }
 
 #[test]
@@ -290,12 +344,10 @@ fn interpreter_and_solver_agree_on_the_corpus() {
     let Some(spec) = alang_smt::test_solver() else {
         return;
     };
-    on_stack(move || {
-        let mut s = Solver::start(&spec).unwrap();
-        let c = codebase();
-        for row in ROWS {
-            assert_eq!(smt(&c, &mut s, row), interp(&c, row), "row {row}");
-        }
+    alang_smt::on_stack(move || {
+        let mut s = Solver::start(&spec).unwrap_or_else(|e| panic!("{e}"));
+        let env = Env::new();
+        all_agree(&env, &mut s, ROWS.iter().map(|r| r.to_string()));
     });
 }
 
@@ -309,41 +361,38 @@ fn interpreter_and_solver_agree_on_generated_inputs() {
     let Some(spec) = alang_smt::test_solver() else {
         return;
     };
-    on_stack(move || {
-        let mut s = Solver::start(&spec).unwrap();
-        let c = codebase();
-        let cx = c.eval_context().unwrap();
-        let list = |t: Ty| con("List", vec![t]);
-        let pair_ic = con("Pair", vec![Ty::int(), Ty::char()]);
-        let roots = vec![
-            list(pair_ic.clone()),
-            con("Shape", vec![]),
-            con("Option", vec![Ty::bool()]),
-            con("Tree", vec![]),
-            list(Ty::int()),
-            Ty::int(),
-        ];
-        let g = Gen::new(cx.env(), cx.resolver(), &roots);
+    alang_smt::on_stack(move || {
+        let mut s = Solver::start(&spec).unwrap_or_else(|e| panic!("{e}"));
+        let env = Env::new();
+        let list_pair = con("List", vec![con("Pair", vec![Ty::int(), Ty::char()])]);
+        let shape = con("Shape", vec![]);
+        let option_bool = con("Option", vec![Ty::bool()]);
+        let tree = con("Tree", vec![]);
+        let list_int = con("List", vec![Ty::int()]);
+        let int = Ty::int();
+        let roots = [&list_pair, &shape, &option_bool, &tree, &list_int, &int].map(Ty::clone);
+        let g = Gen::new(env.cx.env(), env.cx.resolver(), &roots);
+        // `n` values of type `t` from seed `i`, as source.
         let gen_args = |t: &Ty, n: usize, i: u64| -> Vec<String> {
             let mut rng = Rng::new(i);
             (0..n)
                 .map(|k| {
                     let size = ((i as u32) * 7 + k as u32) % 31;
-                    g.value(&mut rng, t, size).unwrap().source()
+                    g.value(&mut rng, t, size)
+                        .unwrap_or_else(|e| panic!("generating {t:?}: {e}"))
+                        .source()
                 })
                 .collect()
         };
-        let mut agree = |row: String| {
-            assert_eq!(smt(&c, &mut s, &row), interp(&c, &row), "row {row}");
-        };
+        let mut rows = Vec::new();
         // Structural compare and eq on generated data.
-        for t in &roots[..4] {
+        for t in [&list_pair, &shape, &option_bool, &tree] {
             for i in 0..64 {
                 let ab = gen_args(t, 2, i);
-                agree(format!("(compare {} {})", ab[0], ab[1]));
-                agree(format!("(eq {} {})", ab[0], ab[1]));
+                rows.push(format!("(compare {} {})", ab[0], ab[1]));
+                rows.push(format!("(eq {} {})", ab[0], ab[1]));
                 // A value against itself: equal, compare 0.
-                agree(format!("(compare {} {})", ab[0], ab[0]));
+                rows.push(format!("(compare {} {})", ab[0], ab[0]));
             }
         }
         // Int arithmetic on generated Ints and on every pair of edge values.
@@ -359,27 +408,24 @@ fn interpreter_and_solver_agree_on_generated_inputs() {
             rows
         };
         for i in 0..64 {
-            let ab = gen_args(&Ty::int(), 2, i);
-            for row in int_rows(&ab[0], &ab[1]) {
-                agree(row);
-            }
+            let ab = gen_args(&int, 2, i);
+            rows.extend(int_rows(&ab[0], &ab[1]));
         }
         let edges = [INT_MIN, INT_MIN + 1, -2, -1, 0, 1, 2, INT_MAX - 1, INT_MAX];
         for a in edges {
             for b in edges {
-                for row in int_rows(&a.to_string(), &b.to_string()) {
-                    agree(row);
-                }
+                rows.extend(int_rows(&a.to_string(), &b.to_string()));
             }
         }
         // Recursive functions on generated data.
         for i in 0..64 {
-            let t = gen_args(&roots[3], 1, i);
-            agree(format!("(tsize {})", t[0]));
-            let xs = gen_args(&roots[4], 1, i);
-            agree(format!("(is-even {})", xs[0]));
-            agree(format!("(second {})", xs[0]));
+            let t = gen_args(&tree, 1, i);
+            rows.push(format!("(tsize {})", t[0]));
+            let xs = gen_args(&list_int, 1, i);
+            rows.push(format!("(is-even {})", xs[0]));
+            rows.push(format!("(second {})", xs[0]));
         }
+        all_agree(&env, &mut s, rows);
     });
 }
 
@@ -402,10 +448,10 @@ fn the_solver_agrees_on_char_validity() {
     let Some(spec) = alang_smt::test_solver() else {
         return;
     };
-    on_stack(move || {
-        let mut s = Solver::start(&spec).unwrap();
-        let c = codebase();
-        let (p, enc) = program(&c, "(Cons #\\a (Nil))");
+    alang_smt::on_stack(move || {
+        let mut s = Solver::start(&spec).unwrap_or_else(|e| panic!("{e}"));
+        let env = Env::new();
+        let (p, enc) = program(&env, "(Cons #\\a (Nil))");
         let valid_char = enc.valid(&mono::MTy::Char).unwrap();
         let ch = |n: u32| format!("(_ bv{n} 21)");
         for n in [0xD800, 0xDFFF, 0x110000, 0x1FFFFF] {

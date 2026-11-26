@@ -611,6 +611,12 @@ impl Emitter {
             "define i64 @alang_apply(i64 %c, i64 %a) #0 {\n  %f = call ptr @rt_closure_fn(i32 -1, i64 %c)\n  \
              %r = call tailcc i64 %f(i64 %c, i64 %a)\n  ret i64 %r\n}\n\n",
         );
+        // The same for a primitive's callback (scope bodies, mutex callbacks): a continuation
+        // called there is blamed on the primitive's caller.
+        m.push_str(
+            "define i64 @alang_apply_at(i32 %fid, i64 %c, i64 %a) #0 {\n  %f = call ptr @rt_closure_fn(i32 %fid, i64 %c)\n  \
+             %r = call tailcc i64 %f(i64 %c, i64 %a)\n  ret i64 %r\n}\n\n",
+        );
         m.push_str(HANDLERS);
         m.push_str(DECLS);
         for (_, prim, n) in alang_lower::PRIMS {

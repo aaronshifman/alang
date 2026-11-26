@@ -315,6 +315,17 @@ impl Machine<'_, '_, '_> {
         self.task_mut().unwinding = unwinding;
         match mark.then {
             Then::Unwind => Ok(Step::Go),
+            Then::Scope(g) => match raise {
+                None => self.group_wait(g),
+                // As a fault of the body: its value goes, and the scope drains on the way out.
+                Some(f) => {
+                    if let Some(v) = self.groups[g as usize].pending.take() {
+                        self.heap.dec(v)?;
+                    }
+                    self.task_mut().unwinding = Some(Unwind::Fault(f));
+                    self.drain(g)
+                }
+            },
             Then::Stmt => match raise {
                 None => Ok(Step::Go),
                 Some(f) => {

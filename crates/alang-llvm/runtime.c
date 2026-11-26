@@ -126,8 +126,10 @@ void alang_resume(void) { abort(); }
 /* tests/rt/handlers.c applies closures itself. */
 #ifndef ALANG_OWN_APPLY
 W alang_apply(W c, W a) { (void)c; (void)a; abort(); }
+W alang_apply_at(int32_t fid, W c, W a) { (void)fid; (void)c; (void)a; abort(); }
 #else
 W alang_apply(W c, W a);
+W alang_apply_at(int32_t fid, W c, W a);
 #endif
 #else
 extern const char *const alang_ctor_names[];
@@ -141,6 +143,9 @@ extern _Atomic int64_t *const alang_global_states[];
 extern const int64_t alang_global_count;
 extern W alang_entry(void);
 extern W alang_apply(W c, W a); /* calls closure `c` on `a`, consuming both */
+/* alang_apply for a primitive's callback: a continuation called there is blamed on `fid`, the
+ * primitive's caller, as in the interpreter. */
+extern W alang_apply_at(int32_t fid, W c, W a);
 /* Each user effect's name, and its operations' names (V7, for messages). */
 extern const char *const alang_effect_names[];
 extern const char *const *const alang_effect_ops[];
@@ -745,8 +750,8 @@ static void *fiber_init(Stack *s, void *arg, void (*entry)(void)) {
 
 /* A stack of `size` bytes with a PROT_NONE guard page at its low end; the OS commits pages as they
  * are touched. Task-size and root-size stacks come from their pool when it has one; the two sizes
- * are pooled apart. */
-static Stack *stack_get(size_t size) {
+ * are pooled apart. A failed mapping is blamed on `fid` and names `what`. */
+static Stack *stack_take(size_t size, int32_t fid, const char *what) {
     if (size == TASK_STACK || size == ROOT_STACK) {
         Stack **pool = size == TASK_STACK ? &stack_pool : &root_pool;
         pthread_mutex_lock(&stack_mx);
@@ -761,11 +766,12 @@ static Stack *stack_get(size_t size) {
     Stack *s = malloc(sizeof *s);
     if (!s) OOM(-1);
     s->base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE_, -1, 0);
-    if (s->base == MAP_FAILED) rt_fault(-1, "eval.out_of_memory", "mapping a task stack of %zu bytes failed", size);
+    if (s->base == MAP_FAILED) rt_fault(fid, "eval.out_of_memory", "mapping a %s of %zu bytes failed", what, size);
     mprotect(s->base, (size_t)getpagesize(), PROT_NONE);
     s->size = size;
     return s;
 }
+static Stack *stack_get(size_t size) { return stack_take(size, -1, "task stack"); }
 static void stack_put(Stack *s) {
     if (s->size == TASK_STACK || s->size == ROOT_STACK) {
         int task = s->size == TASK_STACK;
@@ -1611,11 +1617,11 @@ W rt_p_scope(int32_t fid, W f) {
     rt_inc(f);
     rt_inc(s);
     ScopeGuard sg __attribute__((cleanup(scope_unwind))) = { s, fid, 1 };
-    W v = alang_apply(f, s); /* consumes f and one reference to s */
+    W v = alang_apply_at(fid, f, s); /* consumes f and one reference to s */
     Task *me = cur_task();
-    /* A drop point (H29) before the wait, natively only: a continuation the body dropped may hold
-     * a mutex one of the scope's tasks waits for, and a native mutex stays held until the drop
-     * runs (the interpreter's never blocks). A drop's fault unwinds as a fault of the body. */
+    /* A drop point (H29) before the wait, as in the interpreter (Ret::Scope): a continuation the
+     * body dropped may hold a mutex one of the scope's tasks waits for, and a native mutex stays
+     * held until the drop runs. A drop's fault unwinds as a fault of the body. */
     if (run_drops(me)) {
         rt_dec(v);
         raise_unwind(cur_task());
@@ -2033,7 +2039,7 @@ W rt_p_with_mutex(int32_t fid, W m, W f) {
     cur_task()->lock_depth++;
     rt_inc(f);
     MutexGuard mg __attribute__((cleanup(mutex_unwind))) = { o, 1 };
-    W p = alang_apply(f, v);
+    W p = alang_apply_at(fid, f, v);
     mg.armed = 0;
     cur_task()->lock_depth--;
     W a = rt_field(fid, p, 0), b = rt_field(fid, p, 1);
@@ -2138,10 +2144,15 @@ W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const 
  * (A14). */
 #define BODY_CACHE 8
 
-/* A body's stack: root-size in the root task, so recursion in a body goes as deep as in main, and
- * task-size elsewhere (A1), from the worker's cache first, so a `handle` in a loop takes no lock. */
-static Stack *body_stack_get(Task *t) {
-    if (t == &root_task) return stack_get(ROOT_STACK);
+/* Whether a root-size body stack is out (at most one at a time). */
+static _Atomic int root_body_out;
+/* A body's stack. In the root task it is root-size while no other root-size body is alive, so
+ * recursion in a body (typically the one handle main runs under) goes as deep as in main, and
+ * many suspended bodies (generators) don't run out of address space (H34, Task 16 review).
+ * Otherwise it is task-size (A1), from the worker's cache first, so a `handle` in a loop takes no
+ * lock. */
+static Stack *body_stack_get(Task *t, int32_t fid) {
+    if (t == &root_task && !atomic_exchange(&root_body_out, 1)) return stack_take(ROOT_STACK, fid, "body stack");
     Worker *w = thr()->worker;
     if (w && w->body_stacks) {
         Stack *s = w->body_stacks;
@@ -2149,10 +2160,15 @@ static Stack *body_stack_get(Task *t) {
         w->nbody--;
         return s;
     }
-    return stack_get(TASK_STACK);
+    return stack_take(TASK_STACK, fid, "body stack");
 }
 /* Into the cache of whichever worker frees it, or the global pool (off the workers, too). */
 static void body_stack_put(Stack *s) {
+    if (s->size == ROOT_STACK) {
+        stack_put(s);
+        atomic_store(&root_body_out, 0);
+        return;
+    }
     Worker *w = thr()->worker;
     if (s->size == TASK_STACK && w && w->nbody < BODY_CACHE) {
         s->next = w->body_stacks;
@@ -2319,7 +2335,7 @@ Handler *rt_handle_enter(int32_t fid, int64_t effect, W body, W *cl, int64_t n, 
     h->clauses = c;
     h->ret = ret;
     h->body_thunk = body;
-    h->body.stack = body_stack_get(t);
+    h->body.stack = body_stack_get(t, fid);
     h->body.sp = fiber_init(h->body.stack, h, body_start);
 #ifdef ALANG_TSAN
     h->body.tsan = __tsan_create_fiber(0);

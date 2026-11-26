@@ -87,6 +87,9 @@ pub(crate) enum Then {
     Stmt,
     /// The task was unwinding: it goes on unwinding.
     Unwind,
+    /// A scope's body returned (its value is the group's `pending`): the scope waits for its
+    /// tasks, or, if the drop faulted, the scope unwinds as if its body had faulted (H29).
+    Scope(GroupId),
     /// The task's end (the entry's, if `root`): its frames are gone. `Some`: it returned this
     /// value (or a rejected result's fault); `None`: it unwound (the reason is `saved`).
     End {

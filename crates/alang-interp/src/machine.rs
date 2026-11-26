@@ -18,7 +18,7 @@ use crate::conc::not_sendable;
 use crate::heap::{Heap, Obj};
 use crate::os::{self, IoErr};
 use crate::structural;
-use crate::tasks::{Clock, Group, GroupId, Key, Rng, Task, TaskId, Unwind, Wait};
+use crate::tasks::{Clock, Group, GroupId, Key, Rng, Task, TaskId, Then, Unwind, Wait};
 use crate::value::{Decoded, Word};
 
 /// A fault's trace keeps this many innermost sites ...
@@ -1194,6 +1194,11 @@ impl<'p> Machine<'p, '_, '_> {
                 let grp = &mut self.groups[g as usize];
                 grp.pending = Some(v);
                 grp.dst = d;
+                // A drop point (H29) before the wait: a continuation the body dropped may hold a
+                // mutex one of the scope's tasks needs (natively, it stays held until the drop).
+                if self.start_drop(Then::Scope(g))? {
+                    return Ok(Step::Go);
+                }
                 self.group_wait(g)
             }
             Ret::Mutex(m, d) => self.mutex_return(m, d, v),

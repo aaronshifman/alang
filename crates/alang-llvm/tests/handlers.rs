@@ -28,27 +28,38 @@ fn a_native_handler_resumes() {
 }
 
 #[test]
-fn a_million_tail_resumptive_performs_run_in_constant_native_stack() {
+fn ten_million_tail_resumptive_performs_run_in_constant_native_stack() {
     if !have_clang() {
         return;
     }
-    // In a spawned task (64 MiB stack) under one handler: growth on the handler side would
-    // overflow (C2). Also under 2 and 8 workers, where the task migrates between performs. The
-    // interpreter runs it in Task 14's test (handlers.rs), with a budget larger than the default
-    // that `agrees` uses, so here only the native output is checked.
-    let c = codebase(&format!(
-        "{ASK}(def spin (fn (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc (ask))))))\n\
-                         (def main (fn () (println (show (scope (fn (s) (await (spawn s (fn () (handle (spin 1000000 0) (ask (k) (k 1))))))))))))"
-    ));
-    let b = build_main(&c);
+    // In a spawned task (64 MiB stack) under one handler: growth on the handler side of even
+    // one small frame per perform would overflow (C2), as the non-tail control `(+ 0 (k 1))`
+    // shows. Also under 2 and 8 workers, where the task migrates between performs. The
+    // interpreter runs the tail version in Task 14's test (handlers.rs), with a budget larger
+    // than the default that `agrees` uses, so here only the native output is checked.
+    let prog = |clause: &str| {
+        let c = codebase(&format!(
+            "{ASK}(def spin (fn (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc (ask))))))\n\
+             (def main (fn () (println (show (scope (fn (s) (await (spawn s (fn () \
+             (handle (spin 10000000 0) (ask (k) {clause})))))))))))"
+        ));
+        build_main(&c)
+    };
+    let b = prog("(k 1)");
     for threads in [1, 2, 8] {
         let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
         assert_eq!(
             (r.stdout.as_str(), r.stderr.as_str(), r.code),
-            ("1000000\n", "", 0),
+            ("10000000\n", "", 0),
             "{threads}"
         );
     }
+    let r = run_with_timeout(&prog("(+ 0 (k 1))").path, 1, &here(), LIMIT);
+    assert!(
+        r.stderr.starts_with("error[eval.stack_overflow]"),
+        "the non-tail control: {}",
+        r.stderr
+    );
 }
 
 #[test]
@@ -135,6 +146,23 @@ fn faults_pass_through_handlers_and_a_running_continuation_is_not_resumed() {
         ),
         "eval.resumed_twice",
     );
+}
+
+#[test]
+fn a_resume_through_a_primitives_callback_is_blamed_on_its_caller() {
+    if !have_clang() {
+        return;
+    }
+    // with-mutex calls k (already resumed) from C: blamed on main, as in the interpreter, not on
+    // `expr` (Task 16 review).
+    let m = faults_alike(
+        &format!(
+            "{ASK}(def main (fn () (let ((m (mutex 0)) (x (handle (let ((y (ask))) (Pair y y)) \
+             (ask (k) (let ((a (k 1)) (b (with-mutex m k))) a))))) unit)))"
+        ),
+        "eval.resumed_twice",
+    );
+    assert!(m.ends_with("(in `main`)\n"), "{m}");
 }
 
 #[test]
@@ -374,6 +402,48 @@ fn a_scope_runs_its_bodys_drops_before_it_waits() {
              (println (show (with-mutex m (fn (n) (Pair n n))))))))"
         )),
         "0\n"
+    );
+}
+
+#[test]
+fn a_scopes_drop_point_cancels_a_dropped_bodys_tasks_in_both_backends() {
+    if !have_clang() {
+        return;
+    }
+    // The outer scope's body drops `held`'s continuation, whose open scope has a task that
+    // prints after 10 ms. Both backends run that drop before the outer scope waits (H29), so the
+    // task is cancelled before it prints (Task 16 review).
+    assert_eq!(
+        agrees(&format!(
+            "{ASK}{KK}(def held (fn () (handle (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 10))) \
+             (println \"inner ran\")))))) (ask)))) (ask (k) (Kk k)) (return (x) (Done x)))))\n\
+             (def main (fn () (let ((v (scope (fn (s) (let ((t (spawn s (fn () (sleep 50)))) \
+             (a (match (held) ((Kk f) 1) ((Done x) x)))) a))))) (println \"end\"))))"
+        )),
+        "end\n"
+    );
+}
+
+#[test]
+fn main_holds_two_hundred_thousand_suspended_bodies() {
+    if !have_clang() {
+        return;
+    }
+    // Only one root-size body stack is out at a time; the rest are task-size, so suspended
+    // generators in main don't run out of address space (Task 16 review). Native only: the
+    // interpreter's default step budget is too small for 200,000 of them.
+    let c = codebase(&format!(
+        "{ASK}{KK}(data (L a) (Nil) (Cons a (L a)))\n\
+         (def one (fn () (handle (+ (ask) 1) (ask (k) (Kk k)) (return (x) (Done x)))))\n\
+         (def mk (fn (n acc) (if (<= n 0) acc (mk (- n 1) (Cons (one) acc)))))\n\
+         (def finish (fn (xs acc) (match xs ((Nil) acc) ((Cons g r) (finish r (+ acc (match g \
+         ((Kk f) (match (f 1) ((Done x) x) ((Kk h) 0))) ((Done x) x))))))))\n\
+         (def main (fn () (println (show (finish (mk 200000 (Nil)) 0)))))"
+    ));
+    let r = run_with_timeout(&build_main(&c).path, 1, &here(), LIMIT);
+    assert_eq!(
+        (r.stdout.as_str(), r.stderr.as_str(), r.code),
+        ("400000\n", "", 0)
     );
 }
 

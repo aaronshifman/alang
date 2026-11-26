@@ -13,6 +13,10 @@ void fiber_main(void *arg) { (void)arg; abort(); } /* no task fiber is started h
 /* A closure's function is a C function of the closure and its argument, consuming both. */
 typedef W (*CFn)(W clo, W arg);
 W alang_apply(W c, W a) { return ((CFn)AS(Clo, c)->fn)(c, a); }
+W alang_apply_at(int32_t fid, W c, W a) {
+    (void)fid;
+    return alang_apply(c, a);
+}
 static W mk_fn(CFn f) { return rt_alloc_closure(-1, (void *)f, 0); }
 
 #define CHECK(c)                                                         \

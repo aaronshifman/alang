@@ -21,6 +21,8 @@ pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
     }
 }
 
+const HASH_HINT: &str = "a `#` literal is #\\a (a char), #x\"00ff\" (bytes), #nan, #inf or #-inf";
+
 fn is_delim(c: char) -> bool {
     c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';')
 }
@@ -110,7 +112,7 @@ impl Reader<'_> {
                 Err(self.err("parse.unbalanced", format!("unexpected '{c}'"), start))
             }
             Some('"') => self.read_string(start),
-            Some('#') => self.read_char(start),
+            Some('#') => self.read_hash(start),
             Some(_) => self.read_atom(start),
         }
     }
@@ -179,21 +181,37 @@ impl Reader<'_> {
         }
     }
 
-    fn read_char(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
+    /// `#\c` (a char), `#x"…"` (bytes, later), or `#nan`, `#inf`, `#-inf`.
+    fn read_hash(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
         self.bump(); // '#'
-        match self.bump() {
-            Some('\\') => {}
-            None => {
-                return Err(self.err("parse.unexpected_eof", "unterminated `#` literal", start));
+        match self.peek() {
+            None => Err(self.err("parse.unexpected_eof", "unterminated `#` literal", start)),
+            Some('\\') => {
+                self.bump();
+                self.read_char_body(start)
             }
             Some(_) => {
-                return Err(self.err(
-                    "parse.bad_literal",
-                    "`#` must start a character literal like #\\a",
-                    start,
-                ));
+                let at = self.pos;
+                while self.peek().is_some_and(|c| !is_delim(c)) {
+                    self.bump();
+                }
+                match &self.src[at..self.pos] {
+                    "nan" => Ok(Sexpr::Float(f64::NAN)),
+                    "inf" => Ok(Sexpr::Float(f64::INFINITY)),
+                    "-inf" => Ok(Sexpr::Float(f64::NEG_INFINITY)),
+                    tok => Err(self
+                        .err(
+                            "parse.bad_literal",
+                            format!("`#{tok}` is not a literal"),
+                            start,
+                        )
+                        .hint(HASH_HINT)),
+                }
             }
         }
+    }
+
+    fn read_char_body(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
         let Some(first) = self.bump() else {
             return Err(self.err(
                 "parse.unexpected_eof",
@@ -254,11 +272,13 @@ impl Reader<'_> {
         } else if looks_like_float(digits) {
             match tok.parse::<f64>() {
                 Ok(x) if x.is_finite() => Ok(Sexpr::Float(x)),
-                _ => Err(self.err(
-                    "parse.bad_literal",
-                    format!("bad float literal `{tok}`"),
-                    start,
-                )),
+                _ => Err(self
+                    .err(
+                        "parse.bad_literal",
+                        format!("bad float literal `{tok}`"),
+                        start,
+                    )
+                    .hint("write infinity as #inf or #-inf")),
             }
         } else {
             Err(self
@@ -376,5 +396,38 @@ mod tests {
         ] {
             assert!(!is_valid_symbol(bad), "{bad:?} should be invalid");
         }
+    }
+
+    #[test]
+    fn reads_non_finite_floats() {
+        let forms = read_all("(#nan #inf #-inf)").unwrap();
+        let Sexpr::List(xs) = &forms[0] else { panic!() };
+        let bits: Vec<u64> = xs
+            .iter()
+            .map(|x| match x {
+                Sexpr::Float(f) => f.to_bits(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            bits,
+            [
+                f64::NAN.to_bits(),
+                f64::INFINITY.to_bits(),
+                f64::NEG_INFINITY.to_bits()
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_hash_literals_are_bad_literals() {
+        for bad in ["#t", "#nope", "#-nan", "#NaN", "#infinity", "#(", "#x"] {
+            let d = read_all(bad).unwrap_err();
+            assert_eq!(d.code, "parse.bad_literal", "{bad}");
+            assert!(d.hint.as_deref().unwrap().contains("#nan"), "{bad}");
+        }
+        let d = read_all("1.0e999").unwrap_err();
+        assert_eq!(d.code, "parse.bad_literal");
+        assert!(d.hint.as_deref().unwrap().contains("#inf"));
     }
 }

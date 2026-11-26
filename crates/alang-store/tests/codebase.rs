@@ -931,3 +931,17 @@ fn groups_the_decoder_would_reject_are_not_stored() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn non_finite_float_literals_round_trip_through_the_store() {
+    let mut c = cb();
+    c.define("(def n #nan)\n(def i #inf)\n(def m #-inf)")
+        .unwrap();
+    for (name, text) in [("n", "#nan"), ("i", "#inf"), ("m", "#-inf")] {
+        let v = c.view(name).unwrap();
+        assert_eq!(v.source, format!("(def {name} {text})"));
+        let mut d = cb();
+        d.define(&v.source).unwrap();
+        assert_eq!(d.view(name).unwrap().item.hash, v.item.hash, "{name}");
+    }
+}

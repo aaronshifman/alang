@@ -29,9 +29,15 @@ impl Sexpr {
     }
 }
 
-/// Shortest round-tripping decimal form, always containing a `.` so the reader sees a float.
+/// Shortest round-tripping decimal form, always containing a `.` so the reader sees a float;
+/// `#nan`, `#inf` and `#-inf` for the non-finite values (every NaN prints as `#nan`).
 pub fn format_float(x: f64) -> String {
-    assert!(x.is_finite(), "non-finite float literal");
+    if x.is_nan() {
+        return "#nan".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "#inf" } else { "#-inf" }.into();
+    }
     let s = format!("{x:?}");
     if s.contains('.') {
         s
@@ -114,5 +120,17 @@ mod tests {
         assert_eq!(format_float(1.5e-7), "1.5e-7");
         assert_eq!(format_float(-0.0), "-0.0");
         assert_eq!(format_float(0.1), "0.1");
+    }
+
+    #[test]
+    fn non_finite_floats_print_as_hash_literals() {
+        assert_eq!(format_float(f64::NAN), "#nan");
+        assert_eq!(format_float(-f64::NAN), "#nan");
+        assert_eq!(format_float(f64::INFINITY), "#inf");
+        assert_eq!(format_float(f64::NEG_INFINITY), "#-inf");
+        assert_eq!(
+            Sexpr::List(vec![Sexpr::Float(f64::NAN)]).to_string(),
+            "(#nan)"
+        );
     }
 }

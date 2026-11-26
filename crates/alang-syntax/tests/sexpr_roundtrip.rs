@@ -17,6 +17,17 @@ fn symbol() -> impl Strategy<Value = String> {
         .prop_filter("valid symbol", |s| is_valid_symbol(s))
 }
 
+/// Structural equality with floats compared by bits, so `#nan` equals itself.
+fn same(a: &Sexpr, b: &Sexpr) -> bool {
+    match (a, b) {
+        (Sexpr::Float(x), Sexpr::Float(y)) => x.to_bits() == y.to_bits(),
+        (Sexpr::List(x), Sexpr::List(y)) | (Sexpr::Bracket(x), Sexpr::Bracket(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q))
+        }
+        _ => a == b,
+    }
+}
+
 fn sexpr() -> impl Strategy<Value = Sexpr> {
     let int = prop_oneof![
         Just(i64::MIN),
@@ -28,9 +39,7 @@ fn sexpr() -> impl Strategy<Value = Sexpr> {
     let leaf = prop_oneof![
         symbol().prop_map(Sexpr::Symbol),
         int.prop_map(Sexpr::Int),
-        any::<f64>()
-            .prop_filter("finite", |x| x.is_finite())
-            .prop_map(Sexpr::Float),
+        any::<f64>().prop_map(|x| Sexpr::Float(if x.is_nan() { f64::NAN } else { x })),
         any::<String>().prop_map(Sexpr::Str),
         any::<char>().prop_map(Sexpr::Char),
     ];
@@ -46,7 +55,7 @@ proptest! {
     fn print_then_read_is_identity(e in sexpr()) {
         let printed = e.to_string();
         let back = read_all(&printed).unwrap();
-        prop_assert_eq!(&back, &vec![e]);
+        prop_assert!(back.len() == 1 && same(&back[0], &e), "{:?} vs {:?}", back, e);
         // Canonical text is a fixpoint: print(read(s)) == s.
         prop_assert_eq!(back[0].to_string(), printed);
     }
@@ -54,6 +63,10 @@ proptest! {
     #[test]
     fn program_print_then_read_is_identity(forms in prop::collection::vec(sexpr(), 0..5)) {
         let printed = forms.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("\n");
-        prop_assert_eq!(read_all(&printed).unwrap(), forms);
+        let back = read_all(&printed).unwrap();
+        prop_assert!(
+            back.len() == forms.len() && back.iter().zip(&forms).all(|(p, q)| same(p, q)),
+            "{:?} vs {:?}", back, forms
+        );
     }
 }

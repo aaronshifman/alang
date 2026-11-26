@@ -12,7 +12,11 @@ pub use path::AstPath;
 
 mod sexpr;
 
-pub use sexpr::Sexpr;
+pub use sexpr::{Sexpr, format_float};
+
+mod floattext;
+
+pub use floattext::parse_float_text;
 mod reader;
 
 pub use reader::{MAX_DEPTH, is_valid_symbol, read_all};

@@ -70,7 +70,14 @@ impl Enc {
             }
             Lit::Float(x) => {
                 self.u8(1);
-                self.buf.extend_from_slice(&x.to_bits().to_le_bytes());
+                // Every NaN hashes alike (B1 spec §3): the reader only makes `f64::NAN`, but a
+                // splice can produce any NaN.
+                let bits = if x.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    x.to_bits()
+                };
+                self.buf.extend_from_slice(&bits.to_le_bytes());
             }
             Lit::Str(s) => {
                 self.u8(2);

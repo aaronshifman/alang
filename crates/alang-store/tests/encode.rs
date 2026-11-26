@@ -60,6 +60,34 @@ fn floats_are_encoded_by_bits() {
 }
 
 #[test]
+fn every_nan_literal_encodes_the_same() {
+    let d = |x: f64| HDef {
+        scheme: HScheme {
+            first_order: vec![],
+            sendable: vec![],
+            rows: 0,
+            ty: HTy::Con(TyRef::Builtin("Float".into()), vec![]),
+        },
+        tyvars: vec![],
+        effects: vec![],
+        body: HCore::Lit(Lit::Float(x)),
+    };
+    let canonical = encode_term_group(&[d(f64::NAN)]);
+    for bits in [
+        0xFFF8_0000_0000_0000u64,
+        0x7FF0_0000_0000_0001,
+        0x7FF8_0000_0000_0001,
+    ] {
+        assert_eq!(
+            encode_term_group(&[d(f64::from_bits(bits))]),
+            canonical,
+            "{bits:x}"
+        );
+    }
+    assert_ne!(encode_term_group(&[d(f64::INFINITY)]), canonical);
+}
+
+#[test]
 fn placeholder_mode_hides_local_indices() {
     let refer = |i: u32| HData {
         params: 0,

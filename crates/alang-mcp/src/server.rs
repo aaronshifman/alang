@@ -70,8 +70,8 @@ Namespaces: names may be dotted (geo.area); a data type's constructors share its
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
   is private to geo. Tools that take a name (view, update, rename, dependents, notes, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float).
-Libraries: `libs` lists them (every new image has lib.std; `lib_install` with bundle `builtin` adds it if missing); `lib_install`/`lib_upgrade`/`lib_remove` manage them. Library names (lib.NAME.…) are read-only (`lib.read_only`); a library's
-  own dependencies (lib.NAME.lib.…) are hidden from short names. After `lib_upgrade`, fix `todo` entries (`lib.upgraded`, `lib.removed`). `ls`/`find` hide libraries and internal names unless given `namespace` or include_libs.
+Libraries: `libs` lists them; `lib_install`/`lib_upgrade`/`lib_remove` manage them (bundle `builtin` = the std this server embeds; every new image has it). Names under lib.NAME are read-only (`lib.read_only`); lib.NAME.lib.… are hidden from short names. After `lib_upgrade`, fix `todo` (`lib.upgraded`, `lib.removed`).
+  std (lib.std): list option result string char int map set array path fs task. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get…; an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
 
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).

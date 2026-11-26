@@ -1221,6 +1221,36 @@ fn re_tagging_the_same_state_records_the_new_version() {
 }
 
 #[test]
+fn an_upgrade_to_another_library_is_refused() {
+    let mut c = user();
+    let before = (c.libs().unwrap(), c.ls("").unwrap());
+    let mut dev = cb();
+    dev.define("(namespace mylib)\n(def twice (fn (n) (* 2 n)))")
+        .unwrap();
+    let other = dev.pack("mylib", Some("other"), Some("2")).unwrap();
+    // Also when its state is the library's own (the no-op path).
+    let mut renamed = lib_v("(* 2 n)", "", "1");
+    renamed.manifest.name = "other".to_string();
+    for b in [&other, &renamed] {
+        for dry_run in [true, false] {
+            let ds = c.upgrade("lib.mylib", b, "t", dry_run).unwrap_err();
+            assert_eq!(ds[0].code, "lib.different_library", "{ds:?}");
+            assert_eq!(
+                ds[0].message,
+                "the bundle is the library `other`, but `lib.mylib` holds `mylib`"
+            );
+            assert_eq!(
+                ds[0].hint.as_deref(),
+                Some(
+                    "install it at another mount, or remove `lib.mylib` first and then install it"
+                )
+            );
+            assert_eq!((c.libs().unwrap(), c.ls("").unwrap()), before);
+        }
+    }
+}
+
+#[test]
 fn the_no_op_path_still_validates_the_bundle() {
     let mut c = user();
     let before = c.libs().unwrap();

@@ -547,7 +547,8 @@ impl Codebase {
     /// Moves the library at the top-level `mount` to bundle `b` (namespaces spec §5.5, plan D7):
     /// its names are swapped in place, and the code outside every mount that used a changed
     /// member is propagated as after an `update`. With `dry_run`, nothing is kept and only the
-    /// report is returned.
+    /// report is returned. A bundle of another library (its manifest names another library than
+    /// the mount's row) is refused with `lib.different_library`.
     ///
     /// A bundle at the mount's state, with its dependencies at theirs, changes no name and
     /// reports nothing; only the `libs` rows take its name, version and source (unless
@@ -564,6 +565,18 @@ impl Codebase {
         let one = |d| vec![d];
         check_bundle(b).map_err(one)?;
         let row = top_level(&self.conn, mount).map_err(one)?;
+        if row.name != b.manifest.name {
+            return Err(one(Diagnostic::new(
+                "lib.different_library",
+                format!(
+                    "the bundle is the library `{}`, but `{mount}` holds `{}`",
+                    b.manifest.name, row.name
+                ),
+            )
+            .hint(format!(
+                "install it at another mount, or remove `{mount}` first and then install it"
+            ))));
+        }
         if row.state == b.manifest.state && self.same_deps(mount, b).map_err(one)? {
             if !dry_run {
                 self.atomically(|cb| retag(&cb.conn, mount, b, source).map_err(one))?;

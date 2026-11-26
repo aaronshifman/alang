@@ -1139,6 +1139,11 @@ fn library_tools() {
     };
     assert_eq!(mounts(&libs), vec!["lib.geo", "lib.std"], "{libs}");
     assert_eq!(f.ok("eval", json!({"expr": "big"}))["value"], "18.0");
+    // A bundle of another library is not an upgrade.
+    assert_eq!(
+        f.err("lib_upgrade", json!({"mount": "lib.std", "bundle": "geo2"})),
+        "lib.different_library"
+    );
     // Remove needs force while `big` uses it.
     assert_eq!(
         f.err("lib_remove", json!({"mount": "lib.geo"})),

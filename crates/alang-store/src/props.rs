@@ -23,7 +23,7 @@ use crate::decode::decode_term_group;
 use crate::group::{HashedGroup, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::HDef;
-use crate::refs::term_refs;
+use crate::refs::{effect_member, term_effect_refs, term_refs};
 use crate::resolve::{Scope, display_source, with_std_hints};
 use crate::view::{View, def_scheme, labels, load_term_group, load_view, member_name};
 
@@ -678,7 +678,10 @@ pub(crate) fn store_prop(conn: &Connection, p: &PreparedProp) -> DbResult<()> {
             first_order: false,
         },
     )?;
-    for r in term_refs(&p.group.members[0], h) {
+    // A property that performs or handles an effect depends on it (H13), as code does.
+    let def = &p.group.members[0];
+    let effects = term_effect_refs(def, h).into_iter().map(effect_member);
+    for r in term_refs(def, h).into_iter().chain(effects) {
         if r != m {
             insert_dep(conn, m, r)?;
         }
@@ -761,6 +764,22 @@ pub(crate) fn spec_display(
 }
 
 /// Rejects spec and law forms whose names are taken, in the codebase or earlier in the batch.
+/// The operations of the stored effects and of the effects in `code`, by full name.
+fn op_names(conn: &Connection, code: &[TopLevel]) -> DbResult<Vec<String>> {
+    let mut out = Vec::new();
+    for (n, _) in crate::db::names(conn, Kind::Effect)? {
+        if let TopLevel::Effect(e) = crate::codebase::stored_form(conn, Kind::Effect, &n)? {
+            out.extend(e.ops.into_iter().map(|o| o.name));
+        }
+    }
+    for f in code {
+        if let TopLevel::Effect(e) = f {
+            out.extend(e.ops.iter().map(|o| o.name.clone()));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLevel]) -> Res<()> {
     let mut errs = Vec::new();
     let mut seen: Vec<(Kind, &str)> = Vec::new();
@@ -841,6 +860,23 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
                 Diagnostic::new(
                     "store.name_exists",
                     format!("a definition named `{name}` exists"),
+                )
+                .at_path(&path)
+                .hint("choose another name for the law"),
+            );
+            continue;
+        }
+        // Operations share the term namespace with definitions, and so with laws (H4).
+        if kind == Kind::Law
+            && (op_names(conn, code)
+                .map_err(|d| vec![d])?
+                .iter()
+                .any(|o| o == name))
+        {
+            errs.push(
+                Diagnostic::new(
+                    "store.name_exists",
+                    format!("an effect operation named `{name}` exists"),
                 )
                 .at_path(&path)
                 .hint("choose another name for the law"),

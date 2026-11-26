@@ -10,7 +10,7 @@ use crate::convert::Ctx;
 use crate::effect::{effect_to_hir, hash_effect};
 use crate::group::{HashedGroup, hash_data_group, hash_term_group};
 use crate::hash::Hash;
-use crate::hir::{HData, HDef};
+use crate::hir::{HData, HDef, HEffect};
 
 /// Where names from outside the batch live: `(group, index)` of a data type or definition, and
 /// the hash of an effect (its group; its member is index 0).
@@ -85,6 +85,8 @@ pub struct HashedBatch {
     /// `(name, hash, bytes)` for each effect the batch defines, in source order. Each is its
     /// own group, with one member (index 0).
     pub effect_groups: Vec<(String, Hash, Vec<u8>)>,
+    /// The hashed form of each effect in `effect_groups`, in the same order.
+    pub effect_hir: Vec<HEffect>,
 }
 
 /// Hashes a checked batch. `forms` are the batch's top-level forms (for the order of its data
@@ -114,7 +116,7 @@ pub fn hash_batch(
         .collect();
     let mut data_map: HashMap<String, (Hash, u32)> = HashMap::new();
     let mut effect_map: HashMap<String, Hash> = HashMap::new();
-    let mut effect_bytes: HashMap<String, (Hash, Vec<u8>)> = HashMap::new();
+    let mut effect_bytes: HashMap<String, (Hash, Vec<u8>, HEffect)> = HashMap::new();
     let term_map_empty: HashMap<String, (Hash, u32)> = HashMap::new();
     let mut data_groups = Vec::new();
 
@@ -168,9 +170,10 @@ pub fn hash_batch(
                 mentioned: &mentioned,
                 external,
             };
-            let (hash, bytes) = hash_effect(&effect_to_hir(&ctx, info)?);
+            let hir = effect_to_hir(&ctx, info)?;
+            let (hash, bytes) = hash_effect(&hir);
             effect_map.insert(name.clone(), hash);
-            effect_bytes.insert(name.clone(), (hash, bytes));
+            effect_bytes.insert(name.clone(), (hash, bytes, hir));
             continue;
         }
         let mut names: Vec<String> = comp.iter().map(|&i| data_names[i].clone()).collect();
@@ -245,6 +248,13 @@ pub fn hash_batch(
     }
 
     distinct_effects(mentioned.borrow().iter())?;
+    let effects: Vec<(String, Hash, Vec<u8>, HEffect)> = effect_names
+        .iter()
+        .map(|n| {
+            let (h, b, e) = effect_bytes.remove(n).expect("every effect is hashed");
+            (n.clone(), h, b, e)
+        })
+        .collect();
 
     Ok(HashedBatch {
         data_names: data_names
@@ -255,13 +265,11 @@ pub fn hash_batch(
             .iter()
             .map(|n| (n.clone(), term_map[n].0, term_map[n].1))
             .collect(),
-        effect_groups: effect_names
+        effect_groups: effects
             .iter()
-            .map(|n| {
-                let (h, b) = effect_bytes.remove(n).expect("every effect is hashed");
-                (n.clone(), h, b)
-            })
+            .map(|(n, h, b, _)| (n.clone(), *h, b.clone()))
             .collect(),
+        effect_hir: effects.into_iter().map(|(.., e)| e).collect(),
         data_groups,
         term_groups,
     })

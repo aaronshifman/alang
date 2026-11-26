@@ -5,7 +5,10 @@ use alang_syntax::{
     Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl, RetClause, SpecDecl, TopLevel, Type,
 };
 
+use alang_syntax::{AstPath, Diagnostic};
+
 use crate::db::Kind;
+use crate::walk::Site;
 
 /// Renames the definition `old` to `new` wherever `form` refers to it (respecting local
 /// shadowing), including `form`'s own name. Returns `None` if a local binder would capture `new`.
@@ -251,6 +254,41 @@ fn type_expr(e: &Expr, old: &str, new: &str) -> Expr {
                 body: go(&r.body),
             }),
         })),
+    }
+}
+
+/// The renaming of the effect `old` to `new`, whose operations move as `ops` (old full name,
+/// new full name) say, for `walk`: an effect moved to another namespace takes its operations
+/// along, as a namespace move takes constructors. A local that would capture a moved operation
+/// is `store.rename_capture` in `binding`.
+pub(crate) fn effect_renamer<'a>(
+    old: &'a str,
+    new: &'a str,
+    ops: &'a [(String, String)],
+    binding: &'a str,
+) -> impl FnMut(Site<'_>, &str, &[String]) -> Result<String, Diagnostic> + 'a {
+    move |site, name, locals| {
+        Ok(match site {
+            Site::Type | Site::DataBinder if name == old => new.to_string(),
+            Site::Term | Site::OpBinder(_) => match ops.iter().find(|(o, _)| o == name) {
+                Some((_, to)) => {
+                    if locals.iter().any(|l| l == to) {
+                        return Err(Diagnostic::new(
+                            "store.rename_capture",
+                            format!(
+                                "renaming `{old}` to `{new}` moves `{name}` to `{to}`, which a \
+                                 local `{to}` in `{binding}` would capture"
+                            ),
+                        )
+                        .at_path(&AstPath::root(binding))
+                        .hint("choose a name that is not used as a local there"));
+                    }
+                    to.clone()
+                }
+                None => name.to_string(),
+            },
+            _ => name.to_string(),
+        })
     }
 }
 

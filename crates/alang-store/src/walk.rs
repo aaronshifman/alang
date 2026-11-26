@@ -193,13 +193,16 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// A clause's operation is a `Term` site (never shadowed: it names an operation), and its
-    /// binders shadow in its body, as `fn` parameters do.
+    /// A clause's operation is a `Term` site that no local shadows or captures (it names an
+    /// operation, never a variable), so it is visited with no locals in scope. Its binders
+    /// shadow in its body, as `fn` parameters do.
     fn handle(&mut self, h: &Handle) -> Handle {
         let body = self.expr(&h.body);
         let mut clauses = Vec::new();
         for c in &h.clauses {
+            let outer = std::mem::take(&mut self.locals);
             let op = self.name(Site::Term, &c.op);
+            self.locals = outer;
             let mark = self.locals.len();
             let mut params = Vec::new();
             for p in &c.params {
@@ -542,7 +545,7 @@ mod tests {
                 "Type Int 0",
                 "Local h 0",
                 "Term g 1",
-                "Term put 1",
+                "Term put 0",
                 "Local v 1",
                 "Local k 2",
                 "Local x 1",

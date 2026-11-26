@@ -704,6 +704,7 @@ impl Codebase {
             member(&self.conn, m)?.ok_or_else(|| internal(format!("no member {hash}:{idx}")))?;
         let name = match row.kind {
             Kind::Data => return Err(no_map(&row.display_name, "it is a data type")),
+            Kind::Effect => return Err(no_map(&row.display_name, "it is an effect")),
             k => member_name(&self.conn, k, m)?,
         };
         let defs = self.term_group(hash)?;

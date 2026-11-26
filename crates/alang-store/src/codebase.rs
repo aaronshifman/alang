@@ -36,7 +36,7 @@ use crate::refs::{
     data_effect_refs, data_refs, effect_member, effect_refs, erase_rows, normalize_data,
     normalize_effect, normalize_scheme, term_effect_refs, term_refs,
 };
-use crate::rename::{rename_in_prop, rename_term, rename_type};
+use crate::rename::{effect_renamer, rename_in_prop, rename_term, rename_type};
 use crate::resolve::{Resolver, Scope, binder_names, display_source, qualify_binders, reserved};
 use crate::suggest_name;
 use crate::view::{
@@ -386,7 +386,7 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
     }
     // An effect is its own group of one member (H11). Twins (H25) share it: the member row
     // keeps the first name it was stored under, as for any shared member.
-    for (name, h, bytes) in &p.batch.effect_groups {
+    for ((name, h, bytes), e) in p.batch.effect_groups.iter().zip(&p.batch.effect_hir) {
         insert_group(conn, Kind::Effect, h, bytes)?;
         let m = MemberRef { hash: *h, idx: 0 };
         insert_member(
@@ -399,8 +399,7 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
                 first_order: false,
             },
         )?;
-        let e = decode_effect(bytes).map_err(|e| internal(e.0))?;
-        let refs = effect_refs(&e, *h);
+        let refs = effect_refs(e, *h);
         for r in refs
             .members
             .into_iter()
@@ -727,14 +726,15 @@ fn same_type(
         }
         Kind::Effect => {
             let o = load_effect(conn, old.hash)?;
-            let (_, _, bytes) = p
+            let n = p
                 .batch
                 .effect_groups
                 .iter()
-                .find(|(_, h, _)| *h == new.hash)
+                .zip(&p.batch.effect_hir)
+                .find(|((_, h, _), _)| *h == new.hash)
+                .map(|(_, e)| e)
                 .expect("group is in the batch");
-            let n = decode_effect(bytes).map_err(|e| internal(e.0))?;
-            normalize_effect(&o, old.hash, map) == normalize_effect(&n, new.hash, map)
+            normalize_effect(&o, old.hash, map) == normalize_effect(n, new.hash, map)
         }
         Kind::Term | Kind::Spec | Kind::Law | Kind::Assumption => {
             let o = load_term_group(conn, old.hash)?;
@@ -798,13 +798,10 @@ fn all_batch_refs(p: &Prepared) -> Vec<MemberRef> {
             out.extend(term_effect_refs(m, g.hash).into_iter().map(effect_member));
         }
     }
-    for (_, h, bytes) in &p.batch.effect_groups {
-        // The batch's own groups decode (`check_decodes` runs before anything is stored).
-        if let Ok(e) = decode_effect(bytes) {
-            let refs = effect_refs(&e, *h);
-            out.extend(refs.members);
-            out.extend(refs.effects.into_iter().map(effect_member));
-        }
+    for ((_, h, _), e) in p.batch.effect_groups.iter().zip(&p.batch.effect_hir) {
+        let refs = effect_refs(e, *h);
+        out.extend(refs.members);
+        out.extend(refs.effects.into_iter().map(effect_member));
     }
     out
 }
@@ -862,7 +859,9 @@ fn stale_cycle(conn: &Connection, p: &Prepared, old: &[MemberRef]) -> DbResult<O
 
 /// The most group moves one propagation may make before it is taken to be looping.
 pub(crate) fn move_cap(conn: &Connection) -> DbResult<usize> {
-    let n = names(conn, Kind::Data)?.len() + names(conn, Kind::Term)?.len();
+    let n = names(conn, Kind::Data)?.len()
+        + names(conn, Kind::Effect)?.len()
+        + names(conn, Kind::Term)?.len();
     Ok(10 * n + 100)
 }
 
@@ -1269,41 +1268,6 @@ fn renamed_form(
     }
 }
 
-/// The renaming of the effect `old` to `new`, whose operations move as `ops` (old full name,
-/// new full name) say, for `walk`: an effect moved to another namespace takes its operations
-/// along, as a namespace move takes constructors. A local that would capture a moved operation
-/// is `store.rename_capture` in `binding`.
-fn effect_renamer<'a>(
-    old: &'a str,
-    new: &'a str,
-    ops: &'a [(String, String)],
-    binding: &'a str,
-) -> impl FnMut(Site<'_>, &str, &[String]) -> Result<String, Diagnostic> + 'a {
-    move |site, name, locals| {
-        Ok(match site {
-            Site::Type | Site::DataBinder if name == old => new.to_string(),
-            Site::Term | Site::OpBinder(_) => match ops.iter().find(|(o, _)| o == name) {
-                Some((_, to)) => {
-                    if locals.iter().any(|l| l == to) {
-                        return Err(Diagnostic::new(
-                            "store.rename_capture",
-                            format!(
-                                "renaming `{old}` to `{new}` moves `{name}` to `{to}`, which a \
-                                 local `{to}` in `{binding}` would capture"
-                            ),
-                        )
-                        .at_path(&AstPath::root(binding))
-                        .hint("choose a name that is not used as a local there"));
-                    }
-                    to.clone()
-                }
-                None => name.to_string(),
-            },
-            _ => name.to_string(),
-        })
-    }
-}
-
 /// `form` (a spec or law) with `kind`'s name `old` renamed to `new`, or `store.rename_capture`
 /// naming `binding` if a binder there (a local, or the spec's own name) would capture `new`.
 fn renamed_prop(
@@ -1364,6 +1328,27 @@ fn rewrite_lock_source(
     Ok(())
 }
 
+/// `store.name_exists` for each operation of `f` (if it is an effect) that a law is named: they
+/// share the term namespace with definitions, and so with laws (H4).
+fn op_law_clashes(conn: &Connection, f: &TopLevel) -> DbResult<Vec<Diagnostic>> {
+    let mut out = Vec::new();
+    if let TopLevel::Effect(e) = f {
+        for o in &e.ops {
+            if get_name(conn, Kind::Law, &o.name)?.is_some() {
+                out.push(
+                    Diagnostic::new(
+                        "store.name_exists",
+                        format!("a law named `{}` exists", o.name),
+                    )
+                    .at_path(&AstPath::root(f.name()))
+                    .hint("choose another name for the operation"),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The moves of the operations of the effect `old` when it is renamed to `new`: each operation's
 /// full name in `old`'s namespace and in `new`'s. Fails with `store.name_exists` when one would
 /// land on a definition, a law or another effect's operation.
@@ -1372,6 +1357,10 @@ fn effect_op_moves(conn: &Connection, old: &str, new: &str) -> Res<Vec<(String, 
         return Err(one(internal(format!("`{old}` is not an effect"))));
     };
     let (from, to) = (namespace_of(old), namespace_of(new));
+    if from == to {
+        // Its operations stay where they are.
+        return Ok(Vec::new());
+    }
     let moves: Vec<(String, String)> = e
         .ops
         .iter()
@@ -1380,9 +1369,6 @@ fn effect_op_moves(conn: &Connection, old: &str, new: &str) -> Res<Vec<(String, 
             (o.name.clone(), alang_syntax::qualify(to, &short))
         })
         .collect();
-    if from == to {
-        return Ok(moves);
-    }
     let env = load_view(conn, &[]).map_err(one)?.env;
     for (_, n) in &moves {
         let taken = env.globals.contains_key(n)
@@ -1518,6 +1504,7 @@ impl Codebase {
                     .hint("choose another name for the definition"),
                 );
             }
+            errs.extend(op_law_clashes(&self.conn, f).map_err(one)?);
         }
         // An assumption names a definition of the batch or a stored one.
         for a in &assumes {
@@ -1634,6 +1621,10 @@ impl Codebase {
             other => return self.update_props(name, other),
         };
         let kind = kind_of(&form);
+        let clashes = op_law_clashes(&self.conn, &form).map_err(one)?;
+        if !clashes.is_empty() {
+            return Err(clashes);
+        }
         let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let Some(old) = get_name(&tx, kind, name).map_err(one)? else {
             return Err(one(
@@ -1805,15 +1796,19 @@ impl Codebase {
         let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let Some(m) = get_name(&tx, kind, old).map_err(one)? else {
             let mut d = not_found(&tx, old);
-            let other = match kind {
-                Kind::Term => Kind::Data,
-                _ => Kind::Term,
+            let what = |k: Kind| match k {
+                Kind::Term => "a definition",
+                Kind::Data => "a data type",
+                Kind::Effect => "an effect",
+                Kind::Spec => "a spec property",
+                Kind::Law => "a law",
+                Kind::Assumption => "an assumption",
             };
-            if get_name(&tx, other, old).map_err(one)?.is_some() {
-                d = d.hint(match kind {
-                    Kind::Term => format!("`{old}` is a data type, not a definition"),
-                    _ => format!("`{old}` is a definition, not a data type"),
-                });
+            for other in [Kind::Term, Kind::Data, Kind::Effect] {
+                if other != kind && get_name(&tx, other, old).map_err(one)?.is_some() {
+                    d = d.hint(format!("`{old}` is {}, not {}", what(other), what(kind)));
+                    break;
+                }
             }
             return Err(one(d));
         };
@@ -2129,6 +2124,9 @@ impl Codebase {
                 }
                 if env.globals.contains_key(&to) {
                     return Err(one(taken(&to, "a definition")));
+                }
+                if get_name(&tx, Kind::Law, &to).map_err(one)?.is_some() {
+                    return Err(one(taken(&to, "a law")));
                 }
                 reserved(&to, "operation").map_err(one)?;
             }

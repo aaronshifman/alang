@@ -207,7 +207,7 @@ fn rows_for(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String, Member
 /// `store.not_found` for a name with nothing to lock: one bound to a data type or a
 /// definition without a spec says so, rather than claiming nothing has that name.
 fn nothing_to_lock(conn: &Connection, name: &str) -> Diagnostic {
-    let exists = [Kind::Term, Kind::Data]
+    let exists = [Kind::Term, Kind::Data, Kind::Effect]
         .into_iter()
         .any(|k| get_name(conn, k, name).ok().flatten().is_some());
     if !exists {
@@ -464,7 +464,7 @@ fn mentions(source: &str, name: &str) -> bool {
     })
 }
 
-/// The current names of the members in `ms`: every Term/Data name bound to the member (only
+/// The current names of the members in `ms`: every Term/Data/Effect name bound to the member (only
 /// those `source` mentions when there are several), or its first-stored display name when it has
 /// no current name.
 fn current_names(
@@ -475,7 +475,7 @@ fn current_names(
     let mut out = BTreeSet::new();
     for m in ms {
         let mut bound = Vec::new();
-        for kind in [Kind::Term, Kind::Data] {
+        for kind in [Kind::Term, Kind::Data, Kind::Effect] {
             for (n, r) in names_pointing_to(conn, kind, &m.hash)? {
                 if r == *m {
                     bound.push(n);

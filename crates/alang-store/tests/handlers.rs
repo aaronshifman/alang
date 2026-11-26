@@ -139,7 +139,7 @@ fn an_effect_and_its_operations_are_renamed_and_moved_like_a_data_type() {
 }
 
 #[test]
-fn an_effect_cannot_be_removed_while_used() {
+fn a_used_effect_has_its_users_as_dependents() {
     // The store has no removal of single names; what one relies on is the dependency edge,
     // which every user of an effect has, as a user of a data type does.
     let mut cb = Codebase::open_in_memory().unwrap();
@@ -274,4 +274,234 @@ fn effects_and_operations_resolve_in_their_namespace_and_show_short() {
     // A root definition names them in full.
     cb.define("(def g : (-> Unit (! [(st.State Int)] Int)) (fn () (st.get)))")
         .unwrap();
+}
+
+const HANDLE_STATE: &str = "(handle (get) (get (k) (k n)) (put (v k) (k unit)))";
+
+#[test]
+fn properties_that_handle_an_effect_are_rechecked_when_it_changes() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(STATE).unwrap();
+    cb.define("(def run (fn (n) (+ n 0)))").unwrap();
+    cb.define(&format!("(law handled (fn (n) (eq {HANDLE_STATE} n)))"))
+        .unwrap();
+    cb.define(&format!(
+        "(spec run : (-> Int Int) (prop p (fn (n) (eq (run n) {HANDLE_STATE}))))"
+    ))
+    .unwrap();
+    let users: Vec<(Kind, String)> = cb
+        .dependents("State")
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.kind, i.name))
+        .collect();
+    assert_eq!(
+        users,
+        vec![
+            (Kind::Law, "handled".to_string()),
+            (Kind::Spec, "run/p".to_string())
+        ]
+    );
+    cb.update(
+        "State",
+        "(effect (State s) (get : (-> s)) (put : (-> s Unit)) (reset : (-> Unit)))",
+    )
+    .unwrap();
+    let todo = todo_names(&cb);
+    for name in ["handled", "run/p"] {
+        assert!(
+            todo.iter()
+                .any(|(n, r)| n == name && r.contains("type.handler_ops") && r.contains("reset")),
+            "{name}: {todo:?}"
+        );
+    }
+}
+
+#[test]
+fn renaming_an_effect_in_place_leaves_a_parameter_named_like_an_operation_alone() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(STATE).unwrap();
+    cb.define("(def run (fn (put) (handle (get) (get (k) (k put)) (put (v k) (k unit)))))")
+        .unwrap();
+    cb.rename(Kind::Effect, "State", "Counter").unwrap();
+    assert!(cb.view("Counter").is_ok());
+}
+
+#[test]
+fn a_handler_clause_moves_with_its_effect_even_under_a_local_of_the_new_name() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("(namespace st)\n{STATE}")).unwrap();
+    cb.define("(def g (fn (put) (handle (st.get) (st.get (k) (k put)) (st.put (v k) (k unit)))))")
+        .unwrap();
+    // `st.put` becomes `put`: the clause names the operation, which no local captures.
+    cb.rename(Kind::Effect, "st.State", "State").unwrap();
+    let src = cb.stored_source(Kind::Term, "g").unwrap().unwrap();
+    assert_eq!(
+        src,
+        "(def g (fn (put) (handle (get) (get (k) (k put)) (put (v k) (k unit)))))"
+    );
+    cb.update("g", &src).unwrap();
+    // An expression use would be captured, and is refused.
+    cb.define("(namespace st)\n(effect Box (take : (-> Int)))")
+        .unwrap();
+    cb.define("(def h (fn (take) (+ take (st.take))))").unwrap();
+    let e = cb.rename(Kind::Effect, "st.Box", "Box").unwrap_err();
+    assert_eq!(e[0].code, "store.rename_capture", "{e:?}");
+}
+
+#[test]
+fn operations_and_laws_share_names_with_definitions() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(law ask (eq 1 1))").unwrap();
+    let e = cb.define("(effect Ask (ask : (-> Int)))").unwrap_err();
+    assert_eq!(e[0].code, "store.name_exists", "{e:?}");
+    cb.define(STATE).unwrap();
+    let e = cb.define("(law get (eq 1 1))").unwrap_err();
+    assert_eq!(e[0].code, "store.name_exists", "{e:?}");
+    let e = cb
+        .update(
+            "State",
+            "(effect (State s) (get : (-> s)) (put : (-> s Unit)) (ask : (-> Unit)))",
+        )
+        .unwrap_err();
+    assert_eq!(e[0].code, "store.name_exists", "{e:?}");
+}
+
+#[test]
+fn moving_operations_onto_taken_names_is_refused() {
+    let setup = |extra: &str| {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(&format!("(namespace st)\n{STATE}")).unwrap();
+        cb.define(&format!("(namespace dst)\n{extra}")).unwrap();
+        cb
+    };
+    for extra in [
+        "(def put 1)",
+        "(effect Spare (get : (-> Int)))",
+        "(law put (eq 1 1))",
+    ] {
+        let mut cb = setup(extra);
+        let e = cb
+            .rename(Kind::Effect, "st.State", "dst.State")
+            .unwrap_err();
+        assert_eq!(e[0].code, "store.name_exists", "{extra}: {e:?}");
+        let e = cb.rename_namespace("st", "dst").unwrap_err();
+        assert_eq!(e[0].code, "store.name_exists", "{extra}: {e:?}");
+        assert!(cb.view("st.State").is_ok(), "nothing moved");
+    }
+}
+
+fn twins(cb: &mut Codebase) {
+    cb.define("(namespace a)\n(effect Ask (ask : (-> Int)))")
+        .unwrap();
+    cb.define("(namespace b)\n(effect Ask (ask : (-> Int)))")
+        .unwrap();
+}
+
+#[test]
+fn updating_one_twin_leaves_the_other_twins_users_alone() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    twins(&mut cb);
+    cb.define("(def fa (fn () (a.ask)))\n(def fb (fn () (b.ask)))")
+        .unwrap();
+    let fb = cb.view("fb").unwrap().item.hash;
+    let shared = cb.view("b.Ask").unwrap().item.hash;
+    let u = cb
+        .update(
+            "a.Ask",
+            "(effect Ask (ask : (-> Int)) (tell : (-> Int Unit)))",
+        )
+        .unwrap();
+    assert!(u.todo.is_empty(), "{:?}", u.todo);
+    assert_eq!(cb.view("b.Ask").unwrap().item.hash, shared);
+    assert_ne!(cb.view("a.Ask").unwrap().item.hash, shared);
+    assert_eq!(cb.view("fb").unwrap().item.hash, fb);
+    assert_eq!(
+        cb.view("fb").unwrap().item.type_text,
+        "(-> Unit (! [b.Ask] Int))"
+    );
+    assert!(!u.moved.iter().any(|m| m.name == "fb"), "{:?}", u.moved);
+    assert!(u.moved.iter().any(|m| m.name == "fa"), "{:?}", u.moved);
+}
+
+#[test]
+fn renaming_the_canonical_twin_changes_the_display_but_no_hash() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    twins(&mut cb);
+    cb.define("(def g (fn () (a.ask)))").unwrap();
+    assert_eq!(
+        cb.view("g").unwrap().item.type_text,
+        "(-> Unit (! [a.Ask] Int))"
+    );
+    let before: Vec<_> = ["g", "a.Ask", "b.Ask"]
+        .iter()
+        .map(|n| cb.view(n).unwrap().item.hash)
+        .collect();
+    cb.rename(Kind::Effect, "a.Ask", "c.Ask").unwrap();
+    // `b.Ask` is now the smallest name.
+    assert_eq!(
+        cb.view("g").unwrap().item.type_text,
+        "(-> Unit (! [b.Ask] Int))"
+    );
+    assert_eq!(
+        cb.stored_source(Kind::Term, "g").unwrap().unwrap(),
+        "(def g (fn () (c.ask)))"
+    );
+    let after: Vec<_> = ["g", "c.Ask", "b.Ask"]
+        .iter()
+        .map(|n| cb.view(n).unwrap().item.hash)
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn aliases_are_one_effect_in_a_data_row_argument() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    twins(&mut cb);
+    cb.define("(data (Handler e) (H (-> Int (! e Int))))")
+        .unwrap();
+    cb.define("(def h : (-> Unit (Handler [b.Ask])) (fn () (H (fn (x) (a.ask)))))")
+        .unwrap();
+    assert_eq!(
+        cb.view("h").unwrap().item.type_text,
+        "(-> Unit (Handler [a.Ask]))"
+    );
+}
+
+#[test]
+fn aliases_with_different_arguments_in_one_row_are_refused() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(namespace a)\n(effect (S s) (get : (-> s)))")
+        .unwrap();
+    cb.define("(namespace b)\n(effect (S s) (get : (-> s)))")
+        .unwrap();
+    let e = cb
+        .define("(def f : (-> Unit (! [(a.S Int) (b.S Bool)] Int)) (fn () 1))")
+        .unwrap_err();
+    assert_eq!(e[0].code, "type.effect_mismatch", "{e:?}");
+}
+
+#[test]
+fn data_types_and_effects_depend_on_each_other() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(effect Ask (ask : (-> Int)))\n(data D (MkD (-> Int (! [Ask] Int))))")
+        .unwrap();
+    cb.define("(data Cfg (Cfg Int))\n(effect Read (read : (-> Cfg)))")
+        .unwrap();
+    let deps = |n: &str| -> Vec<(Kind, String)> {
+        cb.dependencies(n)
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.kind, i.name))
+            .collect()
+    };
+    assert_eq!(deps("D"), vec![(Kind::Effect, "Ask".to_string())]);
+    assert_eq!(deps("Read"), vec![(Kind::Data, "Cfg".to_string())]);
+    let users: Vec<String> = cb
+        .dependents("Cfg")
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    assert_eq!(users, vec!["Read".to_string()]);
 }

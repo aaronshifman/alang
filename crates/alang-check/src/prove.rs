@@ -184,12 +184,6 @@ impl Prover {
             Ok(prog) => prog,
             Err(mono::NotAttempted(why)) => return Attempt::NotAttempted(why),
         };
-        // A1: a division site is admitted only once its definedness obligation is unsat. Until
-        // obligations are checked, any site declines the property: `bvsdiv` by zero is defined
-        // in SMT, so a proof over it could hide a division-by-zero fault.
-        if let Some(site) = prog.sites.first() {
-            return Attempt::NotAttempted(format!("possible division by zero at {}", site.path));
-        }
         let Prover { cfg, solver } = self;
         let solver = match solver_in(solver, cfg.solver.as_deref()) {
             Ok(s) => s,
@@ -209,6 +203,19 @@ impl Prover {
                 sabotage: cfg.sabotage,
             },
         );
+        // A1: a division site is admitted only once its definedness obligation is unsat:
+        // `bvsdiv` by zero is defined in SMT, so a proof over it could hide a fault. Each
+        // obligation gets an equal share of what remains (A17).
+        let obligations = query::definedness(&prog, &enc);
+        for (i, o) in obligations.iter().enumerate() {
+            let share = remaining() / (obligations.len() - i) as u32;
+            if solver.query(&o.query, share).answer != Answer::Unsat {
+                return Attempt::NotAttempted(format!(
+                    "possible division by zero at {}",
+                    prog.sites[o.site].path
+                ));
+            }
+        }
         let job = Job {
             cb,
             names,

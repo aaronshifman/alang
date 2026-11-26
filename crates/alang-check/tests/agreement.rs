@@ -351,6 +351,42 @@ fn interpreter_and_solver_agree_on_the_corpus() {
     });
 }
 
+/// Every row's division sites are safe (A1): the rows never divide by zero, so each
+/// obligation is `unsat`. That the rows' sites (and those of gcd and safe-div, which they
+/// reach) are checked at all is asserted too.
+#[test]
+fn every_corpus_division_is_proved_defined() {
+    let Some(spec) = alang_smt::test_solver() else {
+        return;
+    };
+    alang_smt::on_stack(move || {
+        let mut s = Solver::start(&spec).unwrap_or_else(|e| panic!("{e}"));
+        let env = Env::new();
+        let mut failures = Vec::new();
+        let mut sites = 0;
+        for row in ROWS {
+            let (p, enc) = program(&env, row);
+            for o in alang_smt::query::definedness(&p, &enc) {
+                sites += 1;
+                let r = s.query(&o.query, EASY);
+                if r.answer != Answer::Unsat {
+                    failures.push(format!(
+                        "row {row}: site {} is {:?}",
+                        p.sites[o.site].path, r.answer
+                    ));
+                }
+            }
+        }
+        assert!(sites >= 30, "only {sites} sites");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        // and a closed division by zero is caught
+        let (p, enc) = program(&env, "(+ 1 (/ 1 (- 2 (* 2 1))))");
+        let os = alang_smt::query::definedness(&p, &enc);
+        assert_eq!(os.len(), 1);
+        assert_eq!(s.query(&os[0].query, EASY).answer, Answer::Sat);
+    });
+}
+
 /// `name`'s type `args…`.
 fn con(name: &str, args: Vec<Ty>) -> Ty {
     Ty::Con(name.into(), args)

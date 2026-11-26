@@ -167,3 +167,27 @@ fn probe(
     .unwrap();
     (site, ext, probe.scope)
 }
+
+#[test]
+fn a_halted_debug_eval_does_not_wait_for_a_slot() {
+    let slots = Slots::new(1);
+    let (cb, mut s, _, entry) = session_opts(
+        "(def g (fn (n) n))",
+        "(g 1)",
+        Opts {
+            slots: Some(slots.clone()),
+            ..Opts::default()
+        },
+    );
+    let _held = slots.acquire(&Halt::new()).unwrap();
+    let (site, ext, scope) = probe(&cb, &mut s, &entry, "(+ 1 2)");
+    let halt = Halt::new();
+    halt.request();
+    match s.eval(site, ext, scope, halt) {
+        Err(DebugError::Diagnostics(ds)) => assert_eq!(ds[0].code, "eval.cancelled", "{ds:?}"),
+        other => panic!("{other:?}"),
+    }
+    // Still paused, and still holding no slot.
+    assert_eq!(slots.running(), 1);
+    assert!(s.frames().is_ok());
+}

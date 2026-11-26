@@ -600,6 +600,23 @@ impl PoolFx {
         r["session"].clone()
     }
 
+    /// Waits (at most 30 s) until at least `n` runs hold an eval slot: a session thread that
+    /// is actually running, not just a call that is in flight.
+    fn until_running(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let running = self
+                .w
+                .call_blocking(|st| Ok(json!(st.pool.slots().running())))
+                .unwrap();
+            if running.as_u64().unwrap() as usize >= n {
+                return;
+            }
+            assert!(Instant::now() < deadline, "only {running} running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Waits (at most 30 s) until session `id` answers `debug.busy`.
     fn until_busy(&self, id: &Value) {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -643,6 +660,7 @@ fn a_running_step_leaves_the_worker_free_and_the_session_busy() {
         Halt::new(),
     );
     f.until_busy(&id);
+    f.until_running(1);
     let t = Instant::now();
     f.call("ls", json!({})).unwrap();
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
@@ -684,6 +702,7 @@ fn a_cancelled_step_pauses_the_session() {
         h.clone(),
     );
     f.until_busy(&id);
+    f.until_running(1);
     h.request();
     let r = step.join().unwrap().unwrap();
     assert_eq!(r["interrupted"], true, "{r}");
@@ -719,6 +738,7 @@ fn a_cancelled_debug_eval_leaves_the_session_paused() {
         h.clone(),
     );
     f.until_busy(&id);
+    f.until_running(1);
     h.request();
     assert_eq!(eval.join().unwrap().unwrap_err()[0].code, "eval.cancelled");
     let r = f
@@ -741,6 +761,7 @@ fn evicting_a_busy_session_does_not_block() {
             Halt::new(),
         ));
         f.until_busy(&id);
+        f.until_running(ids.len() + 1);
         ids.push(id);
     }
     let t = Instant::now();
@@ -781,6 +802,7 @@ fn ending_a_session_halts_its_running_debug_eval() {
         Halt::new(),
     );
     f.until_busy(&id);
+    f.until_running(1);
     assert_eq!(
         f.call("debug_end", json!({ "session": id })).unwrap()["ended"],
         true

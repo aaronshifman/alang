@@ -169,7 +169,9 @@ pub struct Start {
     /// plan, A7).
     pub slots: Option<Slots>,
     /// Requested from outside to pause a running step at its next stop. It must not also be
-    /// `config.halt` (the hook takes it).
+    /// `config.halt` (the hook takes it). A request no stop took (one made while paused, or
+    /// during a step that ended or faulted first) carries over: the next step pauses at its first
+    /// stop. The MCP tools clear it at the end of each call.
     pub interrupt: Halt,
 }
 

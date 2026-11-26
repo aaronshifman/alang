@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use alang_lower::{BlockId, Fun, FunId, Var};
 use alang_store::{NO_NODE, NodeId, SourceMap};
+use alang_syntax::Diagnostic;
 
 use super::evaluate::EvalRequest;
 use super::inspect::resting_point;
@@ -142,6 +143,8 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         last: true,
         ..hook.report(stop)
     };
+    // The slot is free before the reply arrives: a finished run holds none.
+    drop(hook.slot.take());
     if let Some(r) = hook.reply.take() {
         let _ = r.send(Ok(report));
     }
@@ -285,9 +288,15 @@ impl DebugHook {
                     let _ = reply.send(self.site(m, task, frame));
                 }
                 Ok(Cmd::Eval(req, reply)) => {
-                    // The sub-run holds a slot while it runs.
-                    if let Some(s) = &mut self.slot {
-                        s.resume();
+                    // The sub-run holds a slot while it runs; a halted one waits for none.
+                    if let Some(s) = &mut self.slot
+                        && !s.resume_or(&req.halt)
+                    {
+                        let _ = reply.send(Err(DebugError::Diagnostics(vec![Diagnostic::new(
+                            "eval.cancelled",
+                            "evaluation was cancelled before it started",
+                        )])));
+                        continue;
                     }
                     let r = self.eval(m, *req);
                     if let Some(s) = &mut self.slot {

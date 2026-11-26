@@ -11,12 +11,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use alang_interp::debug::{
     DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop, TaskFrames,
 };
-use alang_interp::{Budget, CapturedIo, Config, Halt, Phase, prepare, prepare_extension};
+use alang_interp::{Budget, CapturedIo, Config, Halt, Link, Phase, prepare, prepare_extension};
 use alang_store::{HDef, ProbeAt};
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::check_expr;
@@ -33,8 +33,6 @@ pub const MAX_SESSIONS: usize = 4;
 /// How many ended ids are remembered, so calls on them get `debug.ended`, not
 /// `debug.no_session`.
 const REMEMBERED: usize = 64;
-/// How often a request's cancellation is looked for while its step runs.
-const POLL: Duration = Duration::from_millis(50);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -57,7 +55,8 @@ pub struct Cell {
     /// `None` until `debug_start`'s run has started it.
     session: Mutex<Option<Session>>,
     /// A pooled call (start, step, eval) is in flight: other calls get `debug.busy`. Only the
-    /// worker sets it, so a cell the worker sees idle has no one else holding `session`.
+    /// worker sets it, so a cell the worker sees idle has no one else holding `session` (an
+    /// ending cell has already left the registry).
     busy: AtomicBool,
     /// `debug_end` (or eviction) came while busy: the in-flight call ends the session.
     ending: AtomicBool,
@@ -66,10 +65,10 @@ pub struct Cell {
 }
 
 impl Cell {
-    fn new(busy: bool) -> Arc<Cell> {
+    fn new() -> Arc<Cell> {
         Arc::new(Cell {
             session: Mutex::new(None),
-            busy: AtomicBool::new(busy),
+            busy: AtomicBool::new(false),
             ending: AtomicBool::new(false),
             interrupt: Halt::new(),
         })
@@ -108,19 +107,42 @@ impl Cell {
     }
 }
 
-/// A pooled call's hold on a busy cell. `finish` (or a panic, dropping it) clears `busy` before
-/// the reply is sent, so the client's next call never sees a stale busy.
+/// A pooled call's hold on a busy cell. The worker makes it when it marks the cell busy, and
+/// moves it into the call's pooled work. `finish` clears `busy` before the reply is sent, so
+/// the client's next call never sees a stale busy; dropping it unfinished (a panic, or work
+/// whose thread never started) does the same.
 struct Running {
     cell: Arc<Cell>,
     done: bool,
 }
 
 impl Running {
-    fn new(cell: &Arc<Cell>) -> Running {
-        Running {
+    /// Marks `cell` busy; `None` if it already was. Only the worker calls it, so the
+    /// check-and-set has no race.
+    fn claim(cell: &Arc<Cell>) -> Option<Running> {
+        (!cell.busy.swap(true, SeqCst)).then(|| Running {
             cell: cell.clone(),
             done: false,
-        }
+        })
+    }
+
+    /// The in-flight call: `f` on the cell's session while `links` hold, then unlinks and
+    /// finishes. Gives `f`'s value, whether the session's program has ended, and whether this
+    /// call ended the session (`debug_end` or eviction came meanwhile).
+    fn run<T>(
+        mut self,
+        links: Vec<Link>,
+        f: impl FnOnce(&mut Option<Session>) -> T,
+    ) -> (T, bool, bool) {
+        let (r, done) = {
+            let mut s = self.cell.lock();
+            let r = f(&mut s);
+            (r, s.as_ref().is_none_or(|s| s.is_ended()))
+        };
+        // Unlinked: no cancellation of the request reaches the interrupt any more.
+        drop(links);
+        let ended = self.finish();
+        (r, done, ended)
     }
 
     /// Clears `busy`; ends the session if `debug_end` or eviction came meanwhile, returning
@@ -145,40 +167,6 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.finish();
-    }
-}
-
-/// Until the guard drops, a cancellation of the request (`halt`) interrupts the session.
-fn forward(halt: Halt, interrupt: Halt) -> Forward {
-    let live = Arc::new(Mutex::new(true));
-    let done = Halt::new();
-    let (l, d) = (live.clone(), done.clone());
-    // Without the thread a cancellation is not forwarded; the step still ends by its budget.
-    let _ = std::thread::Builder::new()
-        .name("alang-debug-cancel".into())
-        .spawn(move || {
-            while !d.is_requested() {
-                if halt.sleep(POLL) {
-                    // Not after the guard dropped: the call's step is over.
-                    if *lock(&l) {
-                        interrupt.request();
-                    }
-                    return;
-                }
-            }
-        });
-    Forward { live, done }
-}
-
-struct Forward {
-    live: Arc<Mutex<bool>>,
-    done: Halt,
-}
-
-impl Drop for Forward {
-    fn drop(&mut self) {
-        *lock(&self.live) = false;
-        self.done.request();
     }
 }
 
@@ -465,11 +453,12 @@ fn session_config(p: &DebugStartParams, seed: Option<u64>, config: Config) -> Co
     config
 }
 
-/// What `debug_start` runs, prepared on the worker (without its slots and interrupt), and the
-/// entry.
+/// What `debug_start` runs, prepared on the worker: it takes the pool's slots and pauses on
+/// `interrupt`. And the entry.
 fn prepare_start(
     st: &mut State,
     p: &DebugStartParams,
+    interrupt: &Halt,
 ) -> Result<(Start, Option<Entry>), Vec<Diagnostic>> {
     if p.clock == Some(ClockParam::Real) {
         return Err(diag(
@@ -507,8 +496,8 @@ fn prepare_start(
                 args: None,
                 hold: false,
                 idle: IDLE,
-                slots: None,
-                interrupt: Halt::new(),
+                slots: Some(st.pool.slots().clone()),
+                interrupt: interrupt.clone(),
             };
             Ok((start, Some((expr.clone(), def))))
         }
@@ -524,8 +513,8 @@ fn prepare_start(
                 args: Some(replay.args_builder()),
                 hold: !replay.args.is_empty(),
                 idle: IDLE,
-                slots: None,
-                interrupt: Halt::new(),
+                slots: Some(st.pool.slots().clone()),
+                interrupt: interrupt.clone(),
             };
             Ok((start, None))
         }
@@ -540,13 +529,14 @@ fn prepare_start(
 /// Prepares the session on the worker and registers it, busy; its run to the first stop
 /// happens off the worker (C5 plan, A7). A cancellation interrupts that run.
 pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
-    let (mut start, entry) = match prepare_start(st, &p) {
+    let cell = Cell::new();
+    let (start, entry) = match prepare_start(st, &p, &cell.interrupt) {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
     let config = start.config.clone();
     st.debug.make_room();
-    let cell = Cell::new(true);
+    let running = Running::claim(&cell).expect("a new cell is idle");
     let id = st.debug.add(Open {
         cell: cell.clone(),
         generation: st.generation,
@@ -555,17 +545,14 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         entry,
         config: config.clone(),
     });
-    start.slots = Some(st.pool.slots().clone());
-    start.interrupt = cell.interrupt.clone();
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
-        let mut running = Running::new(&cell);
-        let fwd = forward(halt, cell.interrupt.clone());
-        let (session, report) = Session::start(start);
-        drop(fwd);
-        let done = session.is_ended();
-        *cell.lock() = Some(session);
-        let ended = running.finish();
+        let link = halt.link(&cell.interrupt);
+        let (report, done, ended) = running.run(vec![link], |slot| {
+            let (session, report) = Session::start(start);
+            *slot = Some(session);
+            report
+        });
         let mut out = report_json(report, done || ended);
         out["session"] = json!(id);
         out["limits"] = json!({
@@ -590,20 +577,16 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
         Ok(o) => o.cell.clone(),
         Err(ds) => return Answer::Now(Err(ds)),
     };
-    // Only the worker sets it, so this check-and-set has no race.
-    if cell.busy.swap(true, SeqCst) {
+    let Some(running) = Running::claim(&cell) else {
         return Answer::Now(Err(busy()));
-    }
+    };
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
-        let mut running = Running::new(&cell);
-        let fwd = forward(halt, cell.interrupt.clone());
-        let (r, done) = match cell.lock().as_mut() {
-            Some(s) => (s.step(mode), s.is_ended()),
-            None => (Err(DebugError::Ended), true),
-        };
-        drop(fwd);
-        let ended = running.finish();
+        let link = halt.link(&cell.interrupt);
+        let (r, done, ended) = running.run(vec![link], |s| match s {
+            Some(s) => s.step(mode),
+            None => Err(DebugError::Ended),
+        });
         Done::Reply(
             r.map(|r| report_json(r, done || ended))
                 .map_err(|e| session_error(id, done, e)),
@@ -651,26 +634,35 @@ pub fn frames(st: &mut State, p: DebugSessionParams) -> Reply {
 
 /// Types the expression in the frame and lowers it on the worker; its sub-run happens off the
 /// worker. A cancellation halts the sub-run (`eval.cancelled`); the session stays paused.
+/// `debug_end` and eviction halt it too, and the reply says so.
 pub fn eval(st: &mut State, p: DebugEvalParams, halt: &Halt) -> Answer {
     let (cell, run) = match eval_prepare(st, &p) {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
+    // Idle until now: `eval_prepare` checked.
+    let Some(running) = Running::claim(&cell) else {
+        return Answer::Now(Err(busy()));
+    };
     let (id, halt) = (p.session, halt.clone());
-    // Idle until now (`eval_prepare` checked), and only the worker sets it.
-    cell.busy.store(true, SeqCst);
     Answer::Later(Box::new(move || {
-        let mut running = Running::new(&cell);
-        // The sub-run watches the request's halt; `debug_end` and eviction interrupt the
-        // session, which halts the sub-run too (this request's halt is its own).
-        let fwd = forward(cell.interrupt.clone(), halt.clone());
-        let (r, done) = match cell.lock().as_mut() {
-            Some(s) => (run(s, halt), s.is_ended()),
-            None => (Err(DebugError::Ended), true),
-        };
-        drop(fwd);
-        running.finish();
-        Done::Reply(r.map_err(|e| session_error(id, done, e)))
+        // The sub-run's own halt: the request's cancellation and the session's interrupt both
+        // request it, and neither is requested by it.
+        let sub = Halt::new();
+        let links = vec![halt.link(&sub), cell.interrupt.link(&sub)];
+        let (r, done, ended) = running.run(links, |s| match s {
+            Some(s) => run(s, sub),
+            None => Err(DebugError::Ended),
+        });
+        Done::Reply(r.map_err(|e| match session_error(id, done, e) {
+            mut ds if ended && ds.first().is_some_and(|d| d.code == "eval.cancelled") => {
+                ds[0].message =
+                    "the session was ended while this ran (debug_end or eviction)".into();
+                ds[0].hint = Some("start a new session with `debug_start`".into());
+                ds
+            }
+            ds => ds,
+        }))
     }))
 }
 

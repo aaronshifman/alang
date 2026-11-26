@@ -23,8 +23,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct HaltInner {
     flag: AtomicBool,
-    lock: Mutex<()>,
+    /// The halts a request also requests ([`Halt::link`]), by link id.
+    lock: Mutex<Links>,
     cv: Condvar,
+}
+
+#[derive(Default)]
+struct Links {
+    next: u64,
+    to: Vec<(u64, Halt)>,
 }
 
 /// A request, from another thread, that a run stop. Clones share one flag. Once requested it
@@ -43,11 +50,34 @@ impl Halt {
         Halt::default()
     }
 
-    /// Asks the run to stop, and wakes it if it sleeps in [`Halt::sleep`].
+    /// Asks the run to stop, and wakes it if it sleeps in [`Halt::sleep`]. Every halt linked
+    /// from this one is requested too.
     pub fn request(&self) {
         self.0.flag.store(true, Ordering::SeqCst);
-        let _g = lock(&self.0.lock);
+        let g = lock(&self.0.lock);
         self.0.cv.notify_all();
+        for (_, to) in &g.to {
+            to.request();
+        }
+    }
+
+    /// Until the guard drops, a request of `self` also requests `to` (at once, if `self` is
+    /// already requested). Links must not form a cycle.
+    pub fn link(&self, to: &Halt) -> Link {
+        let mut g = lock(&self.0.lock);
+        let id = g.next;
+        g.next += 1;
+        // Checked under the lock `request` takes after setting the flag: no request is missed.
+        if self.is_requested() {
+            drop(g);
+            to.request();
+        } else {
+            g.to.push((id, to.clone()));
+        }
+        Link {
+            from: self.clone(),
+            id,
+        }
     }
 
     pub fn is_requested(&self) -> bool {
@@ -86,6 +116,19 @@ impl Halt {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+}
+
+/// A [`Halt::link`]; dropping it unlinks. After the drop returns, no request of the source
+/// reaches the target any more.
+pub struct Link {
+    from: Halt,
+    id: u64,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        lock(&self.from.0.lock).to.retain(|(i, _)| *i != self.id);
     }
 }
 
@@ -194,11 +237,17 @@ impl Slot {
 
     /// Takes a slot again, waiting in line like `acquire`. It cannot be refused.
     pub fn resume(&mut self) {
+        let got = self.resume_or(&Halt::new());
+        debug_assert!(got);
+    }
+
+    /// `resume`, unless `halt` is requested first (then the slot stays given back): whether it
+    /// holds the slot.
+    pub fn resume_or(&mut self, halt: &Halt) -> bool {
         if !self.held {
-            let got = self.slots.wait_turn(&Halt::new());
-            debug_assert!(got);
-            self.held = true;
+            self.held = self.slots.wait_turn(halt);
         }
+        self.held
     }
 }
 
@@ -224,6 +273,52 @@ mod tests {
         assert!(c.take());
         assert!(!h.is_requested());
         assert!(!h.take());
+    }
+
+    #[test]
+    fn a_link_forwards_requests_until_it_drops() {
+        let (a, b) = (Halt::new(), Halt::new());
+        let l = a.link(&b);
+        a.request();
+        assert!(b.is_requested());
+        // Dropped: a request no longer reaches the target.
+        let c = Halt::new();
+        let d = Halt::new();
+        let l2 = c.link(&d);
+        drop(l2);
+        c.request();
+        assert!(!d.is_requested());
+        drop(l);
+        // Linked from a halt already requested: the target is requested at once.
+        let e = Halt::new();
+        let _l3 = a.link(&e);
+        assert!(e.is_requested());
+        // One source, several targets; a request wakes a target's sleeper.
+        let (s, t1, t2) = (Halt::new(), Halt::new(), Halt::new());
+        let (_x, _y) = (s.link(&t1), s.link(&t2));
+        let t = t2.clone();
+        let sleeper = std::thread::spawn(move || t.sleep(Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(50));
+        s.request();
+        assert!(sleeper.join().unwrap());
+        assert!(t1.is_requested());
+    }
+
+    #[test]
+    fn a_halted_resume_leaves_the_slot_given_back() {
+        let slots = Slots::new(1);
+        let mut a = slots.acquire(&Halt::new()).unwrap();
+        a.suspend();
+        let b = slots.acquire(&Halt::new()).unwrap();
+        let h = Halt::new();
+        h.request();
+        assert!(!a.resume_or(&h));
+        assert_eq!(slots.running(), 1);
+        drop(b);
+        assert!(a.resume_or(&Halt::new()));
+        assert_eq!(slots.running(), 1);
+        drop(a);
+        assert_eq!(slots.running(), 0);
     }
 
     #[test]

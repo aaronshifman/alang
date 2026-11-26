@@ -29,9 +29,13 @@ const HELD: &str = "(def held (fn () (handle (scope (fn (s) (let ((t (spawn s (f
     (ask (k) (Kk k)) (return (x) (Done x)))))\n";
 
 fn run(defs: &str, expr: &str) -> Result<String, alang_syntax::Diagnostic> {
+    run_with(defs, expr, &cfg())
+}
+
+fn run_with(defs: &str, expr: &str, cfg: &Config) -> Result<String, alang_syntax::Diagnostic> {
     let mut cb = Codebase::open_in_memory().unwrap();
     cb.define(defs).unwrap_or_else(|d| panic!("{d:#?}"));
-    match eval(&cb, expr, &cfg()) {
+    match eval(&cb, expr, cfg) {
         Ok(e) => match e.outcome {
             EvalOutcome::Value(v) => Ok(format!("{}{v}", e.stdout)),
             o => panic!("{o:?}"),
@@ -143,7 +147,11 @@ fn a_million_tail_resumptive_performs_run_in_constant_stack() {
     let src =
         format!("{ASK}(def spin (fn (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc (ask))))))");
     let e = "(scope (fn (s) (await (spawn s (fn () (handle (spin 1000000 0) (ask (k) (k 1))))))))";
-    assert_eq!(run(&src, e).unwrap(), "1000000");
+    let shallow = Config {
+        max_depth: 1000,
+        ..cfg()
+    };
+    assert_eq!(run_with(&src, e, &shallow).unwrap(), "1000000");
 }
 
 #[test]
@@ -221,4 +229,67 @@ fn the_entry_waits_for_tasks_a_suspended_scope_holds() {
     );
     // The result itself holds it: the entry's value waits until the sleeping task ends.
     assert_eq!(run(&src, "(held)").unwrap(), "(Kk <function>)");
+}
+
+/// `stash` captures a continuation in the task that runs it and leaves it in a Ref.
+const STASH: &str = "(def body (fn () (+ (ask) 1)))\n\
+    (def stash (fn (r) (handle (body) (ask (k) (let ((u (ref-set! r (Kk k)))) (Done 0))) \
+    (return (x) (Done x)))))\n\
+    (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n";
+
+#[test]
+fn a_continuation_whose_task_has_ended_is_abandoned_when_dropped() {
+    // g's initializer runs in the spawned task, so that task owns the continuation g holds.
+    // It has ended when main overwrites g's contents, dropping the last reference (H29:
+    // abandoned in place).
+    let src = format!("{ASK}{KK}{STASH}");
+    let e = "(scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
+             (u (ref-set! g (Done 1)))) 0)))";
+    // The spawned task faults reading g (C3 A7), and its scope re-raises that fault, so no
+    // program on this path ends with a value. Once main got g, the drop was abandoned rather
+    // than faulting `internal`, and check_leaks (an unwound fault) finds nothing left.
+    let d = run(&src, e).unwrap_err();
+    assert_eq!(d.code, "task.not_sendable", "{d:?}");
+    assert!(d.message.contains("`g` holds a Ref"), "{}", d.message);
+}
+
+#[test]
+fn an_abandoned_continuation_gives_back_its_mutex() {
+    // As above, but the abandoned segment is inside a with-mutex callback on mm: main can take
+    // mm afterwards, and its contents are unchanged (R6).
+    let src = format!(
+        "{ASK}{KK}(def mm (mutex 0))\n\
+         (def bodym (fn () (with-mutex mm (fn (n) (let ((u (ask))) (Pair (+ n 1) unit))))))\n\
+         (def stash (fn (r) (handle (bodym) (ask (k) (let ((u (ref-set! r (Kk k)))) (Done 0))) \
+         (return (x) (Done 0)))))\n\
+         (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n"
+    );
+    let e = "(scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
+             (u (ref-set! g (Done 1)))) (with-mutex mm (fn (n) (Pair n n))))))";
+    // Main takes mm after the abandon (a lock fault would show instead); then the scope
+    // re-raises the spawned task's fault, as above.
+    let d = run(&src, e).unwrap_err();
+    assert_eq!(d.code, "task.not_sendable", "{d:?}");
+    assert!(d.message.contains("`g` holds a Ref"), "{}", d.message);
+}
+
+#[test]
+fn a_tail_resume_does_not_count_the_frame_it_replaces() {
+    // At the resume: the entry and the clause (popped by the tail call), then the segment's
+    // two frames (the thunk and body): 3 frames, not 4.
+    let src = format!("{ASK}(def body (fn () (+ (ask) 1)))");
+    let three = Config {
+        max_depth: 3,
+        ..cfg()
+    };
+    let e = "(handle (+ 1 (body)) (ask (k) (k 1)))";
+    assert_eq!(run_with(&src, e, &three).unwrap(), "3");
+    let two = Config {
+        max_depth: 2,
+        ..cfg()
+    };
+    assert_eq!(
+        run_with(&src, e, &two).unwrap_err().code,
+        "eval.stack_overflow"
+    );
 }

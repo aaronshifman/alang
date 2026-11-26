@@ -876,7 +876,13 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Op::CallClosure { clo, arg } => {
                 let (c, a) = (self.get(*clo), self.get(*arg));
-                self.call_value(c, a, Ret::Var(dst), DropAt::Stmt)?;
+                // A closure first: a continuation goes through `call_value`.
+                if let Some(Obj::Closure { fun, .. }) = self.heap.get(c) {
+                    let fun = *fun;
+                    self.push(fun, &[c, a], Ret::Var(dst))?;
+                } else {
+                    self.call_value(c, a, Ret::Var(dst), DropAt::Stmt)?;
+                }
                 return Ok(Step::Go);
             }
             Op::MakeClosure { fun, captured } => {
@@ -1142,6 +1148,11 @@ impl<'p> Machine<'p, '_, '_> {
 
     fn ret(&mut self, v: Word) -> Result<Step, Fault> {
         let fr = self.frames.pop().expect("a frame is running");
+        // The common case, without `deliver`'s dispatch.
+        if let Ret::Var(d) = fr.ret {
+            self.set(d, v);
+            return Ok(Step::Go);
+        }
         self.deliver(&fr, fr.ret, v)
     }
 
@@ -1956,7 +1967,9 @@ impl Machine<'_, '_, '_> {
                     "a continuation belongs to the task that captured it",
                 )),
                 ContSlot::Suspended { frames, .. }
-                    if self.frames.len() + frames.len() > self.max_depth =>
+                    // A tail resume pops the resuming frame first, so it doesn't count.
+                    if self.frames.len() - usize::from(ret.is_none()) + frames.len()
+                        > self.max_depth =>
                 {
                     Some(Fault::new(
                         "eval.stack_overflow",
@@ -2261,8 +2274,8 @@ mod hook_tests {
     }
 
     #[test]
-    fn a_drop_whose_owner_has_ended_is_internal() {
-        // The backstop of H29 (I1): the owner always runs its drops before it ends.
+    fn a_drop_whose_owner_has_ended_is_abandoned_in_place() {
+        // H29: no task is left to unwind it in, so its segment is released where it is.
         let prog = lowered("", "1");
         let cfg = Config::default();
         let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
@@ -2279,10 +2292,17 @@ mod hook_tests {
         let k = m.heap.alloc(Obj::Cont(0));
         m.heap.dec(k).unwrap();
         assert_eq!(m.heap.dropped, [0]);
-        let f = m.route_drops().unwrap_err();
-        assert_eq!(f.code, "internal");
-        // A live owner gets it.
+        m.route_drops().unwrap();
+        assert!(matches!(m.conts[0], ContSlot::Resumed));
+        assert_eq!(m.free_conts, [0]);
+        assert!(m.tasks[1].pending_drops.is_empty());
+        // A live owner gets its drop.
         m.tasks[1].state = crate::tasks::State::Runnable;
+        m.conts[0] = ContSlot::Suspended {
+            frames: Vec::new(),
+            dst: 0,
+            owner: 1,
+        };
         m.heap.dropped.push(0);
         m.route_drops().unwrap();
         assert_eq!(m.tasks[1].pending_drops, [0]);

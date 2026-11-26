@@ -135,12 +135,13 @@ impl Machine<'_, '_, '_> {
                     self.result = Some(Err(f));
                     Ok(Step::Park(Wait::Orphans))
                 }
-                Some(Unwind::Fault(f)) => Ok(Step::Failed(f)),
+                Some(Unwind::Fault(f)) => Ok(Step::Failed(self.located(f))),
                 _ => Err(Fault::internal("the entry task was cancelled")),
             };
         }
+        // A fault a drop installed (C3) is located here, with the task that ends.
         let fin = match why {
-            Some(Unwind::Fault(f)) => Finish::Faulted(f),
+            Some(Unwind::Fault(f)) => Finish::Faulted(self.located(f)),
             _ => Finish::Cancelled,
         };
         self.end_task(self.cur, fin)?;
@@ -184,7 +185,9 @@ impl Machine<'_, '_, '_> {
 
     /// Moves every queued drop to its owner's `pending_drops` (H29, I1), so a drop runs in the
     /// task that captured the continuation. A continuation already resumed has nothing to
-    /// drop, and its slot is free again.
+    /// drop, and its slot is free again. One whose owner has ended (it left the task through a
+    /// CAF holding a Ref or Array whose contents another task overwrote) is abandoned in place:
+    /// there is no task left to unwind it in.
     pub(crate) fn route_drops(&mut self) -> Result<(), Fault> {
         while let Some(id) = self.heap.dropped.pop() {
             match &self.conts[id as usize] {
@@ -192,12 +195,58 @@ impl Machine<'_, '_, '_> {
                 ContSlot::Suspended { owner, .. } => {
                     let owner = *owner;
                     if self.tasks[owner as usize].state == State::Done {
-                        return Err(Fault::internal(
-                            "a continuation was dropped after the task that captured it ended",
-                        ));
+                        // Its releases may queue more drops, which this loop routes too.
+                        self.abandon_slot(id as usize)?;
+                        self.free_conts.push(id);
+                    } else {
+                        self.tasks[owner as usize].pending_drops.push(id);
                     }
-                    self.tasks[owner as usize].pending_drops.push(id);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Abandons continuation `id` if it is suspended (H29, H30): its segment's frames release
+    /// what they own, innermost first, and so do their handler records and scope groups. A
+    /// with-mutex callback in it gives its lock back (the owner's count, as unwinding does); a
+    /// CAF initializer in it is abandoned, so a later read starts it again; a scope in it is
+    /// closed and its tasks cancelled. Nothing is drained and nothing waits.
+    fn abandon_slot(&mut self, id: usize) -> Result<(), Fault> {
+        let ContSlot::Suspended { frames, owner, .. } =
+            std::mem::replace(&mut self.conts[id], ContSlot::Resumed)
+        else {
+            return Ok(());
+        };
+        for fr in frames.iter().rev() {
+            self.release_frame(fr)?;
+            match fr.ret {
+                Ret::Handle(k) => {
+                    let (c, _) = self.free_handle(k)?;
+                    if let Some(c) = c {
+                        self.heap.dec(c)?;
+                    }
+                }
+                Ret::Scope(g, _) => {
+                    self.cancel_children(g);
+                    let grp = &mut self.groups[g as usize];
+                    grp.open = false;
+                    let pending = grp.pending.take();
+                    let handles = std::mem::take(&mut grp.handles);
+                    for w in pending.into_iter().chain(handles) {
+                        self.heap.dec(w)?;
+                    }
+                }
+                Ret::Mutex(..) => {
+                    let t = &mut self.tasks[owner as usize];
+                    t.lock_depth = t.lock_depth.saturating_sub(1);
+                }
+                // At the end of a run the globals are already released.
+                Ret::Global(g, _) if (g as usize) < self.globals.len() => {
+                    self.globals[g as usize] = GState::Uninit;
+                    self.wake(Key::Global(g));
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -341,32 +390,7 @@ impl Machine<'_, '_, '_> {
     /// scope groups. No scope is drained: no task waits any more.
     pub(crate) fn abandon_conts(&mut self) -> Result<(), Fault> {
         for id in 0..self.conts.len() {
-            let ContSlot::Suspended { frames, .. } =
-                std::mem::replace(&mut self.conts[id], ContSlot::Resumed)
-            else {
-                continue;
-            };
-            for fr in frames.iter().rev() {
-                self.release_frame(fr)?;
-                match fr.ret {
-                    Ret::Handle(k) => {
-                        let (c, _) = self.free_handle(k)?;
-                        if let Some(c) = c {
-                            self.heap.dec(c)?;
-                        }
-                    }
-                    Ret::Scope(g, _) => {
-                        let grp = &mut self.groups[g as usize];
-                        grp.open = false;
-                        let pending = grp.pending.take();
-                        let handles = std::mem::take(&mut grp.handles);
-                        for w in pending.into_iter().chain(handles) {
-                            self.heap.dec(w)?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            self.abandon_slot(id)?;
         }
         self.heap.dropped.clear();
         for t in &mut self.tasks {
@@ -384,7 +408,9 @@ impl Machine<'_, '_, '_> {
         }
         if !self.group_done(g) {
             // A drop must not park while its task holds a mutex (H29, C3, Q7): it faults
-            // instead, and the scope's tasks, already cancelled, end on their own.
+            // instead, and the scope's tasks, already cancelled, end on their own. Nobody
+            // waits for them any more, so a later fault of one of them is lost: it is not
+            // counted in the group's `suppressed`, and nothing reports it.
             if !self.task().drops.is_empty() && self.task().lock_depth > 0 {
                 self.groups[g as usize].open = false;
                 let f = Fault::new(

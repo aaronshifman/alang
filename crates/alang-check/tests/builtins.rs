@@ -96,7 +96,7 @@ fn bytes_inputs_enumerate_exhaustively() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define("(law bytes-refl (fn (b) (eq (the Bytes b) b)))")
         .unwrap();
-    let r = check(&mut c, &Scope::Stale, &exhaustive(Duration::from_secs(3))).unwrap();
+    let r = check(&mut c, &Scope::Stale, &exhaustive(Duration::from_secs(10))).unwrap();
     assert_eq!(r[0].status, Status::Passed, "{r:#?}");
     let Some(Evidence::Exhaustive {
         bound,

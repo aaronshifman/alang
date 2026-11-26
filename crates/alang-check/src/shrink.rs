@@ -167,7 +167,8 @@ fn pass(g: &Gen, p: Pass, t: &Ty, v: &Val, max: usize) -> Vec<Val> {
 
 /// Smaller candidates for `v` of type `t`, most promising first: structural ones (smallest
 /// value, subterms, shorter strings, byte strings and arrays, anywhere inside), then scalar ones
-/// (ints, floats and bytes nearer zero, anywhere inside). Each pass is capped, so the list stays bounded.
+/// (ints, floats and bytes nearer zero, anywhere inside). Each pass is capped, so the list stays
+/// bounded.
 pub fn candidates(g: &Gen, t: &Ty, v: &Val) -> Vec<Val> {
     let mut out = pass(g, Pass::Structural, t, v, PASS_CAP);
     out.extend(pass(g, Pass::Scalar, t, v, PASS_CAP));

@@ -169,7 +169,7 @@ fn sendable_accept_table() {
         "(def t (fn () (race (fn () 1) (fn () \"x\"))))",
         "(def t (fn () (let ((c (chan 0)) (u (close c))) (recv c))))",
         "(def t (fn () (let ((y (yield))) (scope (fn (s) (cancel (spawn s (fn () unit))))))))",
-        // Bytes is immutable, like String.
+        // Bytes is sendable (immutable, like String) and first-order (`eq` accepts it).
         "(def t (fn (b) (mutex (the Bytes b))))",
         "(def t (fn (b) (eq (the Bytes b) b)))",
     ];

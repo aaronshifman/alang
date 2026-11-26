@@ -381,6 +381,29 @@ mod tests {
     }
 
     #[test]
+    fn bytes_are_immutable_leaves_sized_by_their_length() {
+        let mut h = Heap::new();
+        let e = h.alloc(Obj::Bytes(vec![]));
+        assert_eq!(h.words(), 1);
+        let b = h.alloc(Obj::Bytes(vec![0xff; 80]));
+        assert_eq!(h.words(), 12);
+        assert_eq!(Obj::Bytes(vec![0; 9]).words(), 3);
+        // Not mutable, so sendable, alone and inside a constructor.
+        assert!(!h.mutable_reachable(b));
+        let c = h.alloc(Obj::Ctor {
+            tag: 0,
+            fields: vec![b, e],
+        });
+        assert!(!h.mutable_reachable(c));
+        // A leaf: it holds no references, and freeing its parent frees it.
+        let mut kids = Vec::new();
+        Obj::Bytes(vec![1, 2, 3]).children(&mut kids);
+        assert!(kids.is_empty());
+        h.dec(c).unwrap();
+        assert_eq!((h.live(), h.words()), (0, 0));
+    }
+
+    #[test]
     fn no_reuse_never_hands_out_a_freed_slot() {
         let mut h = Heap::with_no_reuse();
         let a = h.alloc(Obj::Float(1.0));

@@ -188,9 +188,12 @@ fn owned_at_matches_forward_ownership_with_handlers() {
                 (def g get)\n\
                 (def p put)\n\
                 (def run (fn (s) (handle (put (+ (get) 1)) (put (v k) (k unit)) (get (k) (k s)))))\n\
-                (def f (fn (x) (let ((y (get))) (+ x y))))";
-    let expr = "(handle (let ((r (run 1)) (u (p 3))) (+ (f 1) (g))) (get (k) (k 2)) (put (v k) (k unit)) \
-                (return (x) (+ x 1)))";
+                (def f (fn (x) (let ((y (get))) (+ x y))))\n\
+                (effect Two (two : (-> Int Int Int)))\n\
+                (def q (fn (c s) (if c (put s) (put s))))\n\
+                (def m (fn (o) (match o ((None) 0) ((Some z) (handle (two z z) (two (a b k) (k (+ a b))))))))";
+    let expr = "(handle (let ((r (run 1)) (u (p 3)) (w (q true 4))) (+ (+ (f 1) (g)) (m (Some 2)))) \
+                (get (k) (k 2)) (put (v k) (k unit)) (return (x) (+ x 1)))";
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(defs).unwrap();
     let cx = c.eval_context().unwrap();
@@ -208,5 +211,5 @@ fn owned_at_matches_forward_ownership_with_handlers() {
             .filter(|s| matches!(s, Stmt::Let(_, Op::Handle { .. } | Op::Perform { .. })))
             .count();
     }
-    assert!(seen >= 6, "{seen} handles and performs");
+    assert!(seen >= 9, "{seen} handles and performs");
 }

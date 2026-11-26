@@ -672,6 +672,52 @@ fn handles_are_marked_where_they_begin() {
             .any(|p| p == "run/body/fn-body/clause[1]/clause-body"),
         "{marked:?}"
     );
+    // Every stop of the handler program is marked somewhere (as `srcmap.rs` checks the corpus).
+    let nodes: std::collections::HashSet<u32> = p
+        .funs
+        .iter()
+        .filter(|f| f.origin == Some((gh, gi)))
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.marks))
+        .map(|mk| mk.node)
+        .collect();
+    let stops: Vec<u32> = (0..m.len() as u32).filter(|n| m.is_stop(*n)).collect();
+    assert!(stops.len() > 3, "{stops:?}");
+    for n in stops {
+        assert!(nodes.contains(&n), "stop {n} ({}) has no mark", m.path(n));
+    }
+}
+
+#[test]
+fn an_extension_keeps_the_base_effects_and_appends_new_ones() {
+    let cb = codebase(&format!(
+        "{STATE}{RUN}\n(effect Ask (ask : (-> Int)))\n(effect Two (two : (-> Int Int Int)))"
+    ));
+    let base = lower_in(&cb, "(run 1)");
+    let entry = convert_expr(
+        &cb,
+        "(+ (handle (ask) (ask (k) (k 1))) (handle (two 1 2) (two (a b k) (k (+ a b)))))",
+    );
+    let mut col = collect(&cb, &entry).unwrap();
+    col.terms.retain(|k, _| !base.members.contains_key(k));
+    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    assert_eq!(&ext.effects[..base.effects.len()], &base.effects[..]);
+    for (m, f) in &base.applies {
+        assert_eq!(ext.applies.get(m), Some(f), "%apply{m}");
+    }
+    let names: Vec<&str> = ext.effects[base.effects.len()..]
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(
+        names.contains(&"Ask") && names.contains(&"Two"),
+        "{names:?}"
+    );
+    assert!(
+        ext.applies.contains_key(&3),
+        "two's clause takes 3 arguments"
+    );
+    ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
 }
 
 #[test]
@@ -704,6 +750,16 @@ fn handle_inside_quote_is_refused() {
     let e = lower(&c, &h).unwrap_err();
     assert!(
         matches!(e, LowerError::Unsupported { what, .. } if what.contains("handle")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_bare_operation_inside_quote_is_refused() {
+    let (c, h) = setup("(effect Ask (ask : (-> Int)))", "(quote (ask))");
+    let e = lower(&c, &h).unwrap_err();
+    assert!(
+        matches!(e, LowerError::Unsupported { what, .. } if what.contains("operation")),
         "{e:?}"
     );
 }

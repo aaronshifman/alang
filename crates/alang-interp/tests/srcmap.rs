@@ -91,14 +91,17 @@ fn every_reachable_member_of_the_corpus_has_a_total_map() {
                     .flat_map(|f| f.blocks.iter().flat_map(|b| &b.marks))
                     .map(|mk| mk.node)
                     .collect();
-                // Every marked application, `if` and `match` is a stop (which `let`s stop is the
+                // Every marked application, `if`, `match` and `handle` is a stop (which `let`s stop is the
                 // map's choice)...
                 for f in &funs {
                     for mk in f.blocks.iter().flat_map(|b| &b.marks) {
                         if !mk.body
                             && matches!(
                                 pre[mk.node as usize],
-                                HCore::App(..) | HCore::If(..) | HCore::Match { .. }
+                                HCore::App(..)
+                                    | HCore::If(..)
+                                    | HCore::Match { .. }
+                                    | HCore::Handle { .. }
                             )
                         {
                             assert!(

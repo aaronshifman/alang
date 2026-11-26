@@ -524,3 +524,68 @@ fn data_types_and_effects_depend_on_each_other() {
         .collect();
     assert_eq!(users, vec!["Read".to_string()]);
 }
+
+/// An import that needs the effects-first split (a user of both twins) and in which an effect
+/// reaches two data twins, a term using the constructors of the larger-named one.
+fn split_with_a_data_twin() -> Vec<String> {
+    vec![
+        "(namespace a)\n(effect Ask (ask : (-> Int)))".into(),
+        "(namespace b)\n(effect Ask (ask : (-> Int)))".into(),
+        "(def f (fn () (handle (a.ask) (b.ask (k) (k 1)))))".into(),
+        STATE.into(),
+        "(namespace x)\n(data T (MkT Int))".into(),
+        "(namespace x)\n(effect UsesX (usex : (-> T)))".into(),
+        "(namespace y)\n(data T (MkT Int))".into(),
+        "(namespace y)\n(effect UsesY (usey : (-> T)))".into(),
+        "(namespace y)\n(def g (fn () (MkT 1)))".into(),
+    ]
+}
+
+#[test]
+fn an_import_with_a_user_of_both_twins_is_split_and_imports() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let mut texts = split_with_a_data_twin();
+    texts.pop();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    // The ordinary batch refuses it; the import splits it.
+    assert_eq!(
+        cb.define_batches(&refs).unwrap_err()[0].code,
+        "store.duplicate_effect"
+    );
+    cb.import_batches(&refs).unwrap();
+    assert_eq!(
+        cb.view("a.Ask").unwrap().item.hash,
+        cb.view("b.Ask").unwrap().item.hash
+    );
+    assert!(cb.view("f").is_ok());
+}
+
+#[test]
+fn a_split_import_whose_second_batch_fails_leaves_nothing() {
+    // H25's known limit: after the split, the rest cannot use the constructors of a data twin
+    // of the first batch that is not the canonical one.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let groups = cb.group_count().unwrap();
+    let texts = split_with_a_data_twin();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let e = cb.import_batches(&refs).unwrap_err();
+    assert_eq!(e[0].code, "resolve.unknown_ctor", "{e:?}");
+    assert!(e[0].message.contains("y.MkT"), "{}", e[0].message);
+    assert!(cb.view("State").is_err(), "the first batch was undone");
+    assert!(cb.view("a.Ask").is_err());
+    assert_eq!(cb.group_count().unwrap(), groups);
+    assert!(cb.todo().unwrap().is_empty());
+}
+
+#[test]
+fn an_import_without_twin_users_is_one_batch_so_data_twins_keep_their_constructors() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let texts = [
+        "(namespace a)\n(data T (MkT Int))",
+        "(namespace b)\n(data T (MkT Int))",
+        "(namespace b)\n(effect E (e : (-> T)))",
+        "(namespace b)\n(def g (fn () (MkT 1)))",
+    ];
+    cb.import_batches(&texts).unwrap();
+    assert!(cb.view("b.g").is_ok());
+}

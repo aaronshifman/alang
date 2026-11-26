@@ -1737,3 +1737,61 @@ fn a_library_with_twin_effects_and_a_user_of_both_installs() {
         c.view("lib.m.f").unwrap().item.hash
     );
 }
+
+#[test]
+fn a_library_whose_effect_reaches_its_data_installs_at_two_mounts() {
+    let mut dev = cb();
+    dev.define(
+        "(namespace m)\n(data T (MkT Int))\n(effect E (e : (-> T)))\n(def g (fn () (MkT 1)))",
+    )
+    .unwrap();
+    let b = dev.pack("m", None, Some("1")).unwrap();
+    let mut c = installed(&b, None);
+    c.install(&b, Some("vendor.m2"), "test").unwrap();
+    assert_eq!(
+        c.view("lib.m.g").unwrap().item.hash,
+        c.view("vendor.m2.g").unwrap().item.hash
+    );
+}
+
+#[test]
+fn the_state_hash_covers_effects_nothing_uses_and_their_names() {
+    let state = |src: &str| {
+        let mut c = cb();
+        c.define(&format!("(namespace m)\n(def one 1)\n{src}"))
+            .unwrap();
+        c.pack("m", None, Some("1")).unwrap().manifest.state
+    };
+    let base = state("");
+    let with = state("(effect Ask (ask : (-> Int)))");
+    let renamed = state("(effect Tell (ask : (-> Int)))");
+    let op_renamed = state("(effect Ask (tell : (-> Int)))");
+    assert_ne!(base, with);
+    assert_ne!(with, renamed);
+    assert_ne!(with, op_renamed);
+}
+
+#[test]
+fn an_upgrade_that_removes_a_used_effect_sends_its_users_to_todo() {
+    let mut c = installed(&st_lib(STATE, "1"), None);
+    c.define(RUN).unwrap();
+    c.define("(def peek (fn () (lib.st.get)))").unwrap();
+    let mut dev = cb();
+    dev.define("(namespace st)\n(def incr (fn () 1))").unwrap();
+    let v2 = dev.pack("st", None, Some("2")).unwrap();
+    let u = c.upgrade("lib.st", &v2, "test", false).unwrap();
+    assert!(
+        u.removed
+            .contains(&(Kind::Effect, "lib.st.State".to_string())),
+        "{:?}",
+        u.removed
+    );
+    for n in ["run", "peek"] {
+        let t = u
+            .todo
+            .iter()
+            .find(|t| t.name == n)
+            .unwrap_or_else(|| panic!("{n}: {:?}", u.todo));
+        assert!(t.reason.starts_with("lib.removed: "), "{n}: {}", t.reason);
+    }
+}

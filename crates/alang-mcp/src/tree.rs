@@ -963,11 +963,12 @@ pub struct Migration {
 }
 
 /// Creates a codebase at `path` holding `sources`, each file one batch with its own directives,
-/// all defined together (effects first, by `import_batches`), with `notes` restored onto their names. First it installs each of
-/// `mounts` (read by `read_mounts` from the export at `dir`) at its mount, by mount, recording
-/// the bundle's directory (made absolute) as its source (plan D16). An error pathed `source[i]` gets the path of
-/// file `i`. The work runs on a thread with the worker's large stack, and the codebase is closed
-/// before this returns.
+/// all defined together by `import_batches` (which splits off the effects only when two of them
+/// share a hash and a user mentions both), with `notes` restored onto their names. First it
+/// installs each of `mounts` (read by `read_mounts` from the export at `dir`) at its mount, by
+/// mount, recording the bundle's directory (made absolute) as its source (plan D16). An error
+/// pathed `source[i]` gets the path of file `i`. The work runs on a thread with the worker's
+/// large stack, and the codebase is closed before this returns.
 ///
 /// The import is lenient (plan A12): a property the effect rule refuses is stored, in `todo`.
 /// Under `opts.migration`, each mount is installed with its recorded source and its state

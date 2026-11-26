@@ -1313,7 +1313,7 @@ impl Codebase {
         }
         let forms = isolated_forms(&self.conn, mount, b)?;
         if !forms.is_empty() {
-            self.define_effects_first(forms)?;
+            self.define_or_split(forms)?;
         }
         if let Some(set) = b.notes.iter().find(|s| under("lib", &s.name)) {
             return Err(one(bad_bundle(format!(

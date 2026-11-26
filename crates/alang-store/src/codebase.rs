@@ -1441,9 +1441,10 @@ impl Codebase {
         self.lenient = on;
     }
 
-    /// Adds new names: data types and definitions that may refer to each other and to anything
-    /// already named, and specs and laws about them. Code is added first, so properties may use
-    /// definitions from the same batch. The source may start with `(namespace …)` and `(use …)`.
+    /// Adds new names: data types, effects and definitions that may refer to each other and to
+    /// anything already named, and specs and laws about them. Code is added first, so properties
+    /// may use definitions from the same batch. The source may start with `(namespace …)` and
+    /// `(use …)`.
     pub fn define(&mut self, source: &str) -> Res<Defined> {
         self.define_batches(&[source])
     }
@@ -1451,64 +1452,71 @@ impl Codebase {
     /// `define` for several sources at once, each with its own directives (an imported tree has
     /// one per file). Each can use the names any of them define.
     pub fn define_batches(&mut self, sources: &[&str]) -> Res<Defined> {
-        let forms = resolve_sources(&self.conn, sources)?;
-        // Not in `define_forms`: install defines under a mount it hasn't recorded yet.
-        let libs = all_libs(&self.conn).map_err(one)?;
-        for f in &forms {
-            refuse_read_only_in(&libs, f.name()).map_err(one)?;
-        }
+        let forms = self.resolve_writable(sources)?;
         self.define_forms(forms)
     }
 
-    /// `define_batches` for `import` and `migrate`: the effects, and the data types they reach,
-    /// are defined first, so that the rest see structurally identical effects as one (H25). A
-    /// first-batch form that mentions two such effects is still `store.duplicate_effect`.
+    /// `define_batches` for `import` and `migrate`, which may hold two effects with one hash and
+    /// a user of both: see `define_or_split`.
     pub fn import_batches(&mut self, sources: &[&str]) -> Res<Defined> {
+        let forms = self.resolve_writable(sources)?;
+        self.atomically(|cb| cb.define_or_split(forms))
+    }
+
+    /// The forms of `sources`, resolved together, refusing names under a mounted library. Not in
+    /// `define_forms`: install defines under a mount it hasn't recorded yet.
+    fn resolve_writable(&self, sources: &[&str]) -> Res<Vec<Form>> {
         let forms = resolve_sources(&self.conn, sources)?;
         let libs = all_libs(&self.conn).map_err(one)?;
         for f in &forms {
             refuse_read_only_in(&libs, f.name()).map_err(one)?;
         }
-        self.atomically(|cb| cb.define_effects_first(forms))
+        Ok(forms)
     }
 
-    /// `define_forms` in two batches: first the effects and every data type or effect they
-    /// reach, then the rest. One batch when there are no effects. The caller's savepoint must
-    /// cover it.
-    pub(crate) fn define_effects_first(&mut self, forms: Vec<Form>) -> Res<Defined> {
-        let type_refs = |t: &TopLevel| -> Vec<String> {
-            let mut out = Vec::new();
-            let _ = map_form(&Form::Top(t.clone()), &mut |site, n, _| {
-                if site == Site::Type {
-                    out.push(n.to_string());
+    /// `define_forms` as one batch. Only if that is `store.duplicate_effect` (a user of two
+    /// effects with one hash, H25) is the attempt undone and the forms defined in two batches:
+    /// first the effects and every data type or effect they reach, then the rest, which then see
+    /// the two effects as one. The caller's savepoint must cover it.
+    ///
+    /// Known limits of the split: a form of the first batch that mentions two such effects is
+    /// still `store.duplicate_effect`; and the rest cannot use the constructors of a data type
+    /// of the first batch whose structural twin is already stored under a smaller name
+    /// (`resolve.unknown_ctor`), because data twins do not alias their constructors.
+    pub(crate) fn define_or_split(&mut self, forms: Vec<Form>) -> Res<Defined> {
+        let duplicate = |ds: &[Diagnostic]| ds.iter().any(|d| d.code == "store.duplicate_effect");
+        match self.atomically(|cb| cb.define_forms(forms.clone())) {
+            Err(ds) if duplicate(&ds) => {}
+            r => return r,
+        }
+        let types: HashMap<&str, &Form> = forms
+            .iter()
+            .filter(|f| matches!(f, Form::Top(TopLevel::Data(_) | TopLevel::Effect(_))))
+            .map(|f| (f.name(), f))
+            .collect();
+        let mut first: HashSet<&str> = HashSet::new();
+        let mut work: Vec<&str> = forms
+            .iter()
+            .filter(|f| matches!(f, Form::Top(TopLevel::Effect(_))))
+            .map(|f| f.name())
+            .collect();
+        while let Some(n) = work.pop() {
+            let Some((&key, &form)) = types.get_key_value(n) else {
+                continue;
+            };
+            if !first.insert(key) {
+                continue;
+            }
+            let _ = map_form(form, &mut |site, n, _| {
+                if site == Site::Type
+                    && let Some((&k, _)) = types.get_key_value(n)
+                {
+                    work.push(k);
                 }
                 Ok(n.to_string())
             });
-            out
-        };
-        let mut first: HashSet<String> = HashSet::new();
-        let mut work: Vec<String> = forms
-            .iter()
-            .filter(|f| matches!(f, Form::Top(TopLevel::Effect(_))))
-            .map(|f| f.name().to_string())
-            .collect();
-        while let Some(n) = work.pop() {
-            if !first.insert(n.clone()) {
-                continue;
-            }
-            let found = forms.iter().find_map(|f| match f {
-                Form::Top(t @ (TopLevel::Data(_) | TopLevel::Effect(_))) if t.name() == n => {
-                    Some(t)
-                }
-                _ => None,
-            });
-            if let Some(t) = found {
-                work.extend(type_refs(t));
-            }
         }
-        if first.is_empty() {
-            return self.define_forms(forms);
-        }
+        let first: HashSet<String> = first.into_iter().map(str::to_string).collect();
         let (early, rest): (Vec<Form>, Vec<Form>) = forms.into_iter().partition(|f| {
             matches!(f, Form::Top(TopLevel::Data(_) | TopLevel::Effect(_)))
                 && first.contains(f.name())

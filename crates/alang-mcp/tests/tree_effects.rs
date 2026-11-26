@@ -10,11 +10,27 @@ const STATE: &str = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))";
 const RUN: &str = "(def run (fn (s) (handle (get) (get (k) (k s)) (put (v k) (k unit)))))";
 const INCR: &str = "(def incr (fn () (put (+ (get) 1))))";
 
-fn temp(tag: &str) -> PathBuf {
+/// A fresh temporary directory, removed when dropped.
+struct Temp(PathBuf);
+
+impl std::ops::Deref for Temp {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp(tag: &str) -> Temp {
     let d = std::env::temp_dir().join(format!("alang-tree-effects-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Temp(d)
 }
 
 fn export(cb: &Codebase, dir: &Path) {
@@ -171,4 +187,22 @@ fn a_bundle_with_an_effect_round_trips_through_disk_and_installs() {
     assert_eq!(cb.notes("lib.st.State").unwrap().len(), 1);
     cb.define("(def run (fn (s) (handle (lib.st.incr) (get (k) (k s)) (put (v k) (k unit)))))")
         .unwrap();
+}
+
+#[test]
+fn data_reached_by_an_effect_keeps_its_constructors_when_it_has_a_twin() {
+    // One batch: no user mentions two effects with one hash, so nothing is split.
+    let d = temp("data-twin");
+    let mut cb = Codebase::open(d.join("old.alang")).unwrap();
+    cb.define("(namespace a)\n(data T (MkT Int))").unwrap();
+    cb.define(
+        "(namespace b)\n(data T (MkT Int))\n(effect E (e : (-> T)))\n(def g (fn () (MkT 1)))",
+    )
+    .unwrap();
+    let out = d.join("tree");
+    export(&cb, &out);
+    let new = import(&out, &d.join("new.alang")).unwrap();
+    for n in ["a.T", "b.T", "b.E", "b.g"] {
+        assert_eq!(hash(&cb, n), hash(&new, n), "{n}");
+    }
 }

@@ -1233,3 +1233,59 @@ fn under_a_handle_a_recursive_reference_still_shares_builtins() {
         pairs(&[("walk", "(-> Int (! [io exn div] Int))")])
     );
 }
+
+/// Display printing flattens an effectful multi-argument arrow across a partial application
+/// whose row is part of the full call's, user labels included (compared by name and
+/// arguments), and the printed form reads back as the same type: the same text again, and the
+/// same exact form but for the holes flattening leaves.
+#[test]
+fn effectful_multi_argument_arrows_with_user_labels_print_flat() {
+    let src = format!(
+        "{STATE}(def twice (fn (f) (let ((u (put 1))) (f 1 2))))\n\
+         (def h : (forall (e) (-> (-> Int Int (! [(State Int) | e] Int)) (! [(State Int) | e] Int))) (fn (f) (f 1 2)))\n\
+         (def apart : (forall (e) (-> (-> Int (! [(State Int) | e] (-> Int (! e Int)))) (! [(State Int) | e] (-> Int (! e Int))))) (fn (f) (f 1)))\n\
+         (def other : (forall (e) (-> (-> Int (! [(State Bool) | e] (-> Int (! [(State Int) | e] Int)))) (! [(State Int) | e] Int))) (fn (f) (let ((u (put 1))) 1)))"
+    );
+    let checked = run(&src).unwrap();
+    let cases = [
+        (
+            "twice",
+            "(forall (a e) (-> (-> Int Int (! [(State Int) | e] a)) (! [(State Int) | e] a)))",
+            "(forall (a e e1) (-> (-> Int (! e (-> Int (! [(State Int) | e1] a)))) (! [(State Int) | e1] a)))",
+        ),
+        (
+            "h",
+            "(forall (e) (-> (-> Int Int (! [(State Int) | e] Int)) (! [(State Int) | e] Int)))",
+            "(forall (e e1) (-> (-> Int (! e (-> Int (! [(State Int) | e1] Int)))) (! [(State Int) | e1] Int)))",
+        ),
+        // The partial application has a user label the full call lacks.
+        (
+            "apart",
+            "(forall (e) (-> (-> Int (! [(State Int) | e] (-> Int (! e Int)))) (! [(State Int) | e] (-> Int (! e Int)))))",
+            "(forall (e) (-> (-> Int (! [(State Int) | e] (-> Int (! e Int)))) (! [(State Int) | e] (-> Int (! e Int)))))",
+        ),
+        // The same label name with different arguments.
+        (
+            "other",
+            "(forall (e) (-> (-> Int (! [(State Bool) | e] (-> Int (! [(State Int) | e] Int)))) (! [(State Int) | e] Int)))",
+            "(forall (e) (-> (-> Int (! [(State Bool) | e] (-> Int (! [(State Int) | e] Int)))) (! [(State Int) | e] Int)))",
+        ),
+    ];
+    for (name, shown, exact_back) in cases {
+        let d = checked.defs.iter().find(|d| d.name == name).unwrap();
+        let text = type_text(&d.scheme.to_surface());
+        assert_eq!(text, shown, "{name}");
+        let back = annotation_scheme(
+            &checked.env,
+            &alang_syntax::parse_type(&text).unwrap(),
+            &alang_syntax::AstPath::root("t"),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {text}: {e:?}"));
+        assert_eq!(type_text(&back.to_surface()), text, "{name}");
+        assert_eq!(type_text(&back.to_surface_exact()), exact_back, "{name}");
+        if shown == exact_back {
+            // Nothing flattened, so nothing became a hole.
+            assert_eq!(back.ty, d.scheme.ty, "{name}");
+        }
+    }
+}

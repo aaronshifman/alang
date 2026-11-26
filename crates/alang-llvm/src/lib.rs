@@ -87,7 +87,9 @@ fn build_inner(
     let def = cx.convert(&checked).map_err(|d| vec![d])?;
     let config = Config::default();
     let mut budget = Budget::new(&config);
-    let mut splice_output = CapturedIo::default();
+    // `prepare` takes an io for the splices it runs, but they run without io (`splice.io`), so
+    // nothing ever reaches it.
+    let mut unused_io = CapturedIo::default();
     let prog = prepare(
         cb,
         &cx,
@@ -95,7 +97,7 @@ fn build_inner(
         Phase::Build,
         &config,
         &mut budget,
-        &mut splice_output,
+        &mut unused_io,
         cache,
     )?;
     let ll = emit(&prog).map_err(|m| vec![Diagnostic::new("internal", m)])?;

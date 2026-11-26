@@ -243,8 +243,11 @@ fn bits(v: &Sexp, w: u32) -> Result<u64, String> {
         }
         Sexp::Atom(a) if a.starts_with("#x") => {
             let d = &a[2..];
-            // The width check is skipped (63 and 21 aren't multiples of 4): the value must fit.
-            if d.is_empty() || d.len() > 16 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // 63 and 21 aren't multiples of 4: at most ceil(w/4) digits, and the value must fit.
+            if d.is_empty()
+                || d.len() > w.div_ceil(4) as usize
+                || !d.bytes().all(|b| b.is_ascii_hexdigit())
+            {
                 return Err(bad());
             }
             u64::from_str_radix(d, 16).map_err(|_| bad())?
@@ -361,7 +364,13 @@ mod tests {
             Ok(SVal::Char('\u{D7FF}'))
         );
         assert_eq!(scalar(MTy::Char, "#x41"), Ok(SVal::Char('A')));
-        for bad in [b(0xD800), b(0xDFFF), b(0x110000), "#x200000".into()] {
+        for bad in [
+            b(0xD800),
+            b(0xDFFF),
+            b(0x110000),
+            "#x200000".into(),
+            "#x0000041".into(),
+        ] {
             assert!(scalar(MTy::Char, &bad).is_err(), "{bad}");
         }
     }

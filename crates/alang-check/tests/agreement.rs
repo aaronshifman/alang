@@ -33,7 +33,14 @@ const DEFS: &str = "(data (List a) (Nil) (Cons a (List a)))
 (def abs (fn (x) (if (< x 0) (- 0 x) x)))
 (def gcd (fn (a b) (if (eq b 0) (abs a) (gcd b (% a b)))))
 (assume-total gcd)
-(def safe-div (fn (a b) (if (eq b 0) 0 (/ a b))))";
+(def safe-div (fn (a b) (if (eq b 0) 0 (/ a b))))
+(data Flag (Off Unit) (On Unit Int))
+(def base 40)
+(def mid (+ base 1))
+(def top (* mid 2))
+(def fst (fn (p) (match p ((Pair a _) a))))
+(data geo.Shape (geo.Circle Int) (geo.Square Int))
+(def geo.mk (fn (n) (if (< n 0) (geo.Circle n) (geo.Square n))))";
 
 /// Rows: closed expressions. Int edges use INT_MIN = -4611686018427387904,
 /// INT_MAX = 4611686018427387903. Chars are written as themselves (the reader has no
@@ -183,6 +190,30 @@ const ROWS: &[&str] = &[
     "(safe-div 7 0)",
     "(safe-div -7 2)",
     "(% (safe-div 9 2) -3)",
+    // compare and eq on GADT values
+    "(compare (Lit 1) (Add (Lit 0) (Lit 0)))",
+    "(compare (Add (Lit 2) (Lit 0)) (Add (Lit 1) (Lit 9)))",
+    "(compare (BoolE true) (Same (Lit 0) (Lit 0)))",
+    "(compare (If (BoolE true) (Lit 1) (Lit 2)) (If (BoolE true) (Lit 1) (Lit 3)))",
+    "(eq (Add (Lit 1) (Lit 2)) (Add (Lit 1) (Lit 2)))",
+    "(eq (Same (Lit 1) (Lit 2)) (Same (Lit 2) (Lit 1)))",
+    // compare on data with Unit fields
+    "(compare (Off unit) (On unit 0))",
+    "(compare (On unit 3) (On unit 2))",
+    "(compare (Off unit) (Off unit))",
+    "(compare (Pair unit 1) (Pair unit 2))",
+    "(eq (On unit 1) (On unit 1))",
+    // a CAF chain
+    "top",
+    "(+ top mid)",
+    // a polymorphic function at two instances in one term
+    "(+ (fst (Pair 1 #\\a)) (char->int (fst (Pair #\\b true))))",
+    "(if (fst (Pair true 0)) (fst (Pair 5 unit)) 0)",
+    // a namespaced type, with scalar results (its shown constructors are env names)
+    "(compare (geo.mk 7) (geo.mk 6))",
+    "(compare (geo.mk -1) (geo.mk 1))",
+    "(eq (geo.mk 3) (geo.mk 3))",
+    "(match (geo.mk -5) ((geo.Circle r) r) ((geo.Square s) (* s 10)))",
 ];
 
 /// Generous: these queries are easy, the limit only guards against a hang under load.
@@ -214,7 +245,8 @@ fn interp(c: &Codebase, src: &str) -> String {
 }
 
 /// The closed expression `src` as the solver evaluates it, shown as alang source.
-fn smt(c: &Codebase, s: &mut Solver, src: &str) -> String {
+/// The closed expression `src`, monomorphised and encoded.
+fn program(c: &Codebase, src: &str) -> (mono::Program, encode::Encoded) {
     let cx = c.eval_context().unwrap();
     // The same front end as `eval`: parse, resolve, check, convert.
     let (directives, e) = alang_syntax::parse_eval(src).unwrap();
@@ -222,6 +254,12 @@ fn smt(c: &Codebase, s: &mut Solver, src: &str) -> String {
     let def = cx.convert(&cx.check_expr(&e).unwrap()).unwrap();
     let p = mono::closed(c, &def).unwrap_or_else(|n| panic!("{src}: not in the fragment: {}", n.0));
     let enc = encode::encode(&p, Default::default());
+    (p, enc)
+}
+
+fn smt(c: &Codebase, s: &mut Solver, src: &str) -> String {
+    let cx = c.eval_context().unwrap();
+    let (p, enc) = program(c, src);
     let r = s.query(
         &Query {
             script: enc.decls.clone(),
@@ -310,7 +348,7 @@ fn interpreter_and_solver_agree_on_generated_inputs() {
         }
         // Int arithmetic on generated Ints and on every pair of edge values.
         let int_rows = |a: &str, b: &str| {
-            let mut rows: Vec<String> = ["+", "-", "*", "<"]
+            let mut rows: Vec<String> = ["+", "-", "*", "<", "<=", ">", ">="]
                 .iter()
                 .map(|op| format!("({op} {a} {b})"))
                 .collect();
@@ -341,6 +379,82 @@ fn interpreter_and_solver_agree_on_generated_inputs() {
             let xs = gen_args(&roots[4], 1, i);
             agree(format!("(is-even {})", xs[0]));
             agree(format!("(second {})", xs[0]));
+        }
+    });
+}
+
+/// Whether the solver proves `(= TERM expected)`, i.e. `(not …)` is `unsat`, over `decls`.
+fn holds(s: &mut Solver, decls: &str, term: &str, expected: bool) {
+    let r = s.query(
+        &Query {
+            script: format!("{decls}(assert (not (= {term} {expected})))\n"),
+            values: vec![],
+        },
+        EASY,
+    );
+    assert_eq!(r.answer, Answer::Unsat, "{term} should be {expected}");
+}
+
+/// A10's validity predicates, checked by the solver itself on constants built in SMT: the
+/// encoder's Char bound and surrogate gap, and a data predicate over its fields.
+#[test]
+fn the_solver_agrees_on_char_validity() {
+    let Some(spec) = alang_smt::test_solver() else {
+        return;
+    };
+    on_stack(move || {
+        let mut s = Solver::start(&spec).unwrap();
+        let c = codebase();
+        let (p, enc) = program(&c, "(Cons #\\a (Nil))");
+        let valid_char = enc.valid(&mono::MTy::Char).unwrap();
+        let ch = |n: u32| format!("(_ bv{n} 21)");
+        for n in [0xD800, 0xDFFF, 0x110000, 0x1FFFFF] {
+            holds(
+                &mut s,
+                &enc.decls,
+                &format!("({valid_char} {})", ch(n)),
+                false,
+            );
+        }
+        for n in [0, 0xD7FF, 0xE000, 0x10FFFF] {
+            holds(
+                &mut s,
+                &enc.decls,
+                &format!("({valid_char} {})", ch(n)),
+                true,
+            );
+        }
+        // `valid:List<Char>` looks inside the list.
+        let mono::MTy::Data(d) = p.ret else {
+            panic!("{:?}", p.ret)
+        };
+        let valid_list = enc.valid(&p.ret).unwrap();
+        let (_, ctors) = &enc.data_names[d];
+        let pos = |name: &str| {
+            p.datas[d]
+                .ctors
+                .iter()
+                .position(|c| c.name == name)
+                .unwrap()
+        };
+        let sym = |name: &str| encode::symbol(&ctors[pos(name)]);
+        let list = |cs: &[u32]| {
+            cs.iter().rev().fold(sym("Nil"), |rest, &n| {
+                format!("({} {} {rest})", sym("Cons"), ch(n))
+            })
+        };
+        for (cs, ok) in [
+            (&[][..], true),
+            (&[0x61, 0x10FFFF, 0][..], true),
+            (&[0x61, 0xD800][..], false),
+            (&[0x110000][..], false),
+        ] {
+            holds(
+                &mut s,
+                &enc.decls,
+                &format!("({valid_list} {})", list(cs)),
+                ok,
+            );
         }
     });
 }

@@ -176,11 +176,6 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         let d = &data_groups[&m.hash][m.idx as usize];
         let name = data_names[m].clone();
         let row = member(conn, *m)?.ok_or_else(|| internal("missing member row"))?;
-        if d.row_params != 0 || d.ctors.iter().any(|c| c.row_vars != 0) {
-            return Err(internal(format!(
-                "data type {name} has row parameters: it was made by a newer alang"
-            )));
-        }
         let ctor_name = ctor_namer(&name);
         let mut ctors = Vec::new();
         for (i, c) in d.ctors.iter().enumerate() {
@@ -203,7 +198,7 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
                         sendable: false,
                     })
                     .collect(),
-                rows: 0,
+                rows: c.row_vars,
                 task_rows: vec![],
                 ty: Ty::fun_n(fields.clone(), Ty::Con(name.clone(), result.clone())),
             };
@@ -225,8 +220,10 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
             TypeInfo::Data(DataInfo {
                 name,
                 params,
-                // V7: replaced in Task 8 (from the `row_params` mask, H10).
-                row_params: vec![false; d.params as usize],
+                // Bit i of the mask: parameter i is a row (H10).
+                row_params: (0..d.params)
+                    .map(|i| i < 32 && d.row_params >> i & 1 == 1)
+                    .collect(),
                 ctors,
                 first_order: row.first_order,
                 negative: false,
@@ -482,8 +479,7 @@ pub(crate) fn def_scheme(
     Ok(Scheme {
         vars,
         rows: def.scheme.rows,
-        // V7 Task 7: `HScheme` stores task rows.
-        task_rows: vec![],
+        task_rows: def.scheme.task_rows.clone(),
         ty,
     })
 }
@@ -506,7 +502,11 @@ fn to_ty(t: &HTy, group: Hash, names: &HashMap<MemberRef, String>) -> DbResult<T
             to_ty(e, group, names)?,
             to_ty(r, group, names)?,
         ),
-        HTy::Row(ls, tail) => {
+        // V7: replaced in Task 8 (effect names come from the view).
+        HTy::Row(_, user, _) if !user.is_empty() => {
+            return Err(internal("a stored row has a user effect label"));
+        }
+        HTy::Row(ls, _, tail) => {
             let l = labels(ls)?;
             match tail {
                 None => Ty::Row(l, Vec::new(), None),

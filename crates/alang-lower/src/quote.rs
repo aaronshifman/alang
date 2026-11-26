@@ -107,6 +107,13 @@ impl Lowerer<'_> {
                     def: cx.name.clone(),
                 });
             }
+            // V7 Phase B
+            HCore::Op { .. } | HCore::Handle { .. } => {
+                return Err(LowerError::Unsupported {
+                    what: "handlers run once V7 Phase B lands",
+                    def: cx.name.clone(),
+                });
+            }
         })
     }
 

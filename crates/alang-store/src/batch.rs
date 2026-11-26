@@ -6,14 +6,19 @@ use alang_syntax::TopLevel;
 use alang_types::{Checked, Core, Ty};
 
 use crate::convert::Ctx;
+use crate::effect::{effect_to_hir, hash_effect};
 use crate::group::{HashedGroup, hash_data_group, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
 
-/// Where names from outside the batch live: `(group, index)` of a data type or definition.
+/// Where names from outside the batch live: `(group, index)` of a data type or definition, and
+/// the hash of an effect (its group; its member is index 0).
 pub trait Resolve {
     fn data(&self, name: &str) -> Option<(Hash, u32)>;
     fn term(&self, name: &str) -> Option<(Hash, u32)>;
+    fn effect(&self, _name: &str) -> Option<Hash> {
+        None
+    }
 }
 
 /// A resolver that knows nothing (for self-contained batches).
@@ -37,9 +42,6 @@ pub enum HashError {
     Unfinalized,
     /// `forms` and `checked` disagree: `forms` names something `checked` does not contain.
     Inconsistent(String),
-    // V7: replaced in Task 7
-    /// Something the store cannot hold yet: effects and handlers until V7 Task 7.
-    NotYet(&'static str),
 }
 
 /// A hashed batch: its groups in dependency order, and where each name it defines lives.
@@ -51,6 +53,9 @@ pub struct HashedBatch {
     pub data_names: Vec<(String, Hash, u32)>,
     /// `(name, group, index)` for each definition the batch defines, in source order.
     pub term_names: Vec<(String, Hash, u32)>,
+    /// `(name, hash, bytes)` for each effect the batch defines, in source order. Each is its
+    /// own group, with one member (index 0).
+    pub effect_groups: Vec<(String, Hash, Vec<u8>)>,
 }
 
 /// Hashes a checked batch. `forms` are the batch's top-level forms (for the order of its data
@@ -64,33 +69,76 @@ pub fn hash_batch(
         .iter()
         .filter_map(|f| match f {
             TopLevel::Data(d) => Some(d.name.clone()),
-            // V7: replaced in Task 7 (the checker refuses effects until Task 3).
             TopLevel::Def(_) | TopLevel::Effect(_) => None,
         })
         .collect();
+    let effect_names: Vec<String> = forms
+        .iter()
+        .filter_map(|f| match f {
+            TopLevel::Effect(e) => Some(e.name.clone()),
+            TopLevel::Def(_) | TopLevel::Data(_) => None,
+        })
+        .collect();
     let mut data_map: HashMap<String, (Hash, u32)> = HashMap::new();
+    let mut effect_map: HashMap<String, Hash> = HashMap::new();
+    let mut effect_bytes: HashMap<String, (Hash, Vec<u8>)> = HashMap::new();
     let term_map_empty: HashMap<String, (Hash, u32)> = HashMap::new();
     let mut data_groups = Vec::new();
 
-    // Data types, one strongly connected component at a time.
-    let data_deps: Vec<Vec<usize>> = data_names
+    // Data types and effects, one strongly connected component at a time (H11): nodes
+    // `0..data_names.len()` are data types, the rest effects. An effect is never in a cycle
+    // (H4), so it is always hashed before anything that mentions it.
+    let nodes: Vec<&String> = data_names.iter().chain(&effect_names).collect();
+    let type_deps: Vec<Vec<usize>> = nodes
         .iter()
-        .map(|n| {
+        .enumerate()
+        .map(|(i, n)| {
             let mut refs = BTreeSet::new();
-            if let Some(d) = checked.env.data(n) {
-                for c in &d.ctors {
-                    c.fields
+            if i < data_names.len() {
+                if let Some(d) = checked.env.data(n) {
+                    for c in &d.ctors {
+                        c.fields
+                            .iter()
+                            .chain(&c.result)
+                            .for_each(|t| type_names(t, &mut refs));
+                    }
+                }
+            } else if let Some(e) = checked.env.effect(n) {
+                for o in &e.ops {
+                    o.params
                         .iter()
-                        .chain(&c.result)
+                        .chain([&o.result])
                         .for_each(|t| type_names(t, &mut refs));
                 }
             }
             refs.iter()
-                .filter_map(|r| data_names.iter().position(|m| m == r))
+                .filter_map(|r| nodes.iter().position(|m| *m == r))
                 .collect()
         })
         .collect();
-    for comp in sccs(&data_deps) {
+    for comp in sccs(&type_deps) {
+        if let Some(&e) = comp.iter().find(|&&i| i >= data_names.len()) {
+            let name = nodes[e];
+            if comp.len() > 1 || type_deps[e].contains(&e) {
+                return Err(HashError::Inconsistent(format!("recursive effect {name}")));
+            }
+            let info = checked
+                .env
+                .effect(name)
+                .ok_or_else(|| HashError::Inconsistent(name.clone()))?;
+            let ctx = Ctx {
+                data_local: &[],
+                term_local: &[],
+                data: &data_map,
+                terms: &term_map_empty,
+                effects: &effect_map,
+                external,
+            };
+            let (hash, bytes) = hash_effect(&effect_to_hir(&ctx, info)?);
+            effect_map.insert(name.clone(), hash);
+            effect_bytes.insert(name.clone(), (hash, bytes));
+            continue;
+        }
         let mut names: Vec<String> = comp.iter().map(|&i| data_names[i].clone()).collect();
         names.sort();
         let members = {
@@ -99,6 +147,7 @@ pub fn hash_batch(
                 term_local: &[],
                 data: &data_map,
                 terms: &term_map_empty,
+                effects: &effect_map,
                 external,
             };
             names
@@ -144,6 +193,7 @@ pub fn hash_batch(
                 term_local: &names,
                 data: &data_map,
                 terms: &term_map,
+                effects: &effect_map,
                 external,
             };
             members_idx
@@ -167,6 +217,13 @@ pub fn hash_batch(
             .iter()
             .map(|n| (n.clone(), term_map[n].0, term_map[n].1))
             .collect(),
+        effect_groups: effect_names
+            .iter()
+            .map(|n| {
+                let (h, b) = effect_bytes.remove(n).expect("every effect is hashed");
+                (n.clone(), h, b)
+            })
+            .collect(),
         data_groups,
         term_groups,
     })
@@ -178,11 +235,22 @@ fn type_names(t: &Ty, out: &mut BTreeSet<String>) {
             out.insert(n.clone());
             args.iter().for_each(|a| type_names(a, out));
         }
-        Ty::Fun(a, _, r) => {
+        Ty::Fun(a, e, r) => {
             type_names(a, out);
+            type_names(e, out);
             type_names(r, out);
         }
-        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => {}
+        // A user label names its effect, and its arguments may name data types and effects.
+        Ty::Row(_, user, tail) => {
+            for l in user {
+                out.insert(l.name.clone());
+                l.args.iter().for_each(|a| type_names(a, out));
+            }
+            if let Some(t) = tail {
+                type_names(t, out);
+            }
+        }
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::RowGen(_) => {}
     }
 }
 
@@ -191,7 +259,7 @@ fn global_names(c: &Core, out: &mut BTreeSet<String>) {
         Core::Global { name, .. } => {
             out.insert(name.clone());
         }
-        // V7: replaced in Task 7 (an operation refers to its effect, not to a global).
+        // An operation refers to its effect, not to a global.
         Core::Lit(_) | Core::Local { .. } | Core::Builtin { .. } | Core::Op { .. } => {}
         Core::Ctor { args, .. } => args.iter().for_each(|a| global_names(a, out)),
         Core::App(a, b) => {

@@ -144,6 +144,18 @@ impl Refs {
             | HCore::Lit(_)
             | HCore::Var { .. }
             | HCore::Builtin { .. } => {}
+            // V7 Phase B
+            HCore::Op { .. } => {}
+            // V7 Phase B
+            HCore::Handle {
+                body, clauses, ret, ..
+            } => {
+                self.core(body);
+                clauses
+                    .iter()
+                    .chain(ret.as_deref())
+                    .for_each(|c| self.core(c));
+            }
         }
     }
 

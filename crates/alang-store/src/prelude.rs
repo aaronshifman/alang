@@ -38,6 +38,7 @@ fn prelude() -> &'static Prelude {
             term_local: &[],
             data: &none,
             terms: &none,
+            effects: &HashMap::new(),
             external: &NoExternal,
         };
         let infos: Vec<_> = PRELUDE

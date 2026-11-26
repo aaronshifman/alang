@@ -134,7 +134,7 @@ fn with_hint(mut d: Diagnostic, hint: &str) -> Diagnostic {
 fn uses(h: &HCore, depth: u32, j: u32) -> bool {
     match h {
         HCore::Var { index, .. } => *index == depth + j,
-        HCore::Lit(_) | HCore::Ref { .. } | HCore::Builtin { .. } => false,
+        HCore::Lit(_) | HCore::Ref { .. } | HCore::Builtin { .. } | HCore::Op { .. } => false,
         HCore::Ctor { args, .. } => args.iter().any(|a| uses(a, depth, j)),
         HCore::App(f, a) => uses(f, depth, j) || uses(a, depth, j),
         HCore::Lam { body, .. } => uses(body, depth + 1, j),
@@ -147,6 +147,14 @@ fn uses(h: &HCore, depth: u32, j: u32) -> bool {
                     .any(|(p, b)| uses(b, depth + pattern_binders(p), j))
         }
         HCore::Quote(b) | HCore::Splice(b) => uses(b, depth, j),
+        // Clauses and the return clause are lambda chains, which count their own binders.
+        HCore::Handle {
+            body, clauses, ret, ..
+        } => {
+            uses(body, depth, j)
+                || clauses.iter().any(|c| uses(c, depth, j))
+                || ret.as_deref().is_some_and(|r| uses(r, depth, j))
+        }
     }
 }
 
@@ -396,6 +404,7 @@ impl Codebase {
                     first_order: Vec::new(),
                     sendable: Vec::new(),
                     rows: 0,
+                    task_rows: Vec::new(),
                     ty: unit,
                 },
                 tyvars: hdef.tyvars,

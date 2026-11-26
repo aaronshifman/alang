@@ -100,7 +100,12 @@ fn renumber_ty(t: &mut HTy, idx: &[u32]) {
             renumber_ty(e, idx);
             renumber_ty(r, idx);
         }
-        HTy::Row(_, tail) => {
+        // Effect hashes are never `Local` (an effect is its own group); label arguments may
+        // refer to the group.
+        HTy::Row(_, user, tail) => {
+            user.iter_mut()
+                .flat_map(|l| l.args.iter_mut())
+                .for_each(|a| renumber_ty(a, idx));
             if let Some(t) = tail {
                 renumber_ty(t, idx);
             }
@@ -120,7 +125,11 @@ fn renumber_core(c: &mut HCore, idx: &[u32]) {
             target: TermRef::Local(i),
             ..
         } => *i = idx[*i as usize],
-        HCore::Lit(_) | HCore::Var { .. } | HCore::Ref { .. } | HCore::Builtin { .. } => {}
+        HCore::Lit(_)
+        | HCore::Var { .. }
+        | HCore::Ref { .. }
+        | HCore::Builtin { .. }
+        | HCore::Op { .. } => {}
         HCore::Ctor { args, .. } => args.iter_mut().for_each(|a| renumber_core(a, idx)),
         HCore::App(a, b) => {
             renumber_core(a, idx);
@@ -142,6 +151,15 @@ fn renumber_core(c: &mut HCore, idx: &[u32]) {
             renumber_core(scrut, idx);
             arms.iter_mut().for_each(|(_, b)| renumber_core(b, idx));
         }
+        HCore::Handle {
+            body, clauses, ret, ..
+        } => {
+            renumber_core(body, idx);
+            clauses.iter_mut().for_each(|c| renumber_core(c, idx));
+            if let Some(r) = ret {
+                renumber_core(r, idx);
+            }
+        }
     }
 }
 
@@ -150,7 +168,10 @@ fn ty_has_local(t: &HTy) -> bool {
         HTy::Gen(_) | HTy::RowGen(_) => false,
         HTy::Con(r, args) => matches!(r, TyRef::Local(_)) || args.iter().any(ty_has_local),
         HTy::Fun(a, e, r) => ty_has_local(a) || ty_has_local(e) || ty_has_local(r),
-        HTy::Row(_, tail) => tail.as_deref().is_some_and(ty_has_local),
+        HTy::Row(_, user, tail) => {
+            user.iter().flat_map(|l| &l.args).any(ty_has_local)
+                || tail.as_deref().is_some_and(ty_has_local)
+        }
     }
 }
 
@@ -168,9 +189,11 @@ fn no_local_tys(c: &HCore) -> bool {
     let tys_ok = |ts: &[HTy]| !ts.iter().any(ty_has_local);
     match c {
         HCore::Lit(_) | HCore::If(..) | HCore::App(..) | HCore::Quote(_) | HCore::Splice(_) => true,
-        HCore::Var { inst, .. } | HCore::Ref { inst, .. } | HCore::Builtin { inst, .. } => {
-            tys_ok(inst)
-        }
+        HCore::Var { inst, .. }
+        | HCore::Ref { inst, .. }
+        | HCore::Builtin { inst, .. }
+        | HCore::Op { inst, .. }
+        | HCore::Handle { inst, .. } => tys_ok(inst),
         HCore::Ctor { ty, inst, .. } => !matches!(ty, TyRef::Local(_)) && tys_ok(inst),
         HCore::Lam { param_ty, .. } => !ty_has_local(param_ty),
         HCore::Let { .. } => true,

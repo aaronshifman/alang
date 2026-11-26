@@ -546,6 +546,11 @@ impl<'a> Lowerer<'a> {
                 what: "splice",
                 def: cx.name.clone(),
             }),
+            // V7 Phase B
+            HCore::Op { .. } | HCore::Handle { .. } => Err(LowerError::Unsupported {
+                what: "handlers run once V7 Phase B lands",
+                def: cx.name.clone(),
+            }),
         }
     }
 

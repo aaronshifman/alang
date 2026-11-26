@@ -13,6 +13,11 @@ pub(crate) const TERM_DOMAIN: &str = "alang/term-group/v2";
 /// decoded, for `alang migrate`.
 pub(crate) const DATA_DOMAIN_V1: &str = "alang/data-group/v1";
 pub(crate) const TERM_DOMAIN_V1: &str = "alang/term-group/v1";
+/// An effect's group starts with these raw bytes (not a length-prefixed string), so its hash can
+/// never equal a data or term group's (H11).
+pub const EFFECT_DOMAIN: &[u8] = b"alang-effect\0";
+/// Set in a scheme's `rows` count when a list of task rows follows (H9).
+pub(crate) const TASK_ROWS_BIT: u32 = 1 << 31;
 
 pub(crate) struct Enc {
     pub buf: Vec<u8>,
@@ -132,11 +137,22 @@ impl Enc {
                 self.ty(e);
                 self.ty(r);
             }
-            HTy::Row(labels, tail) => {
-                self.u8(3);
+            HTy::Row(labels, user, tail) => {
+                // A row without user labels keeps its old encoding (tag 3); with them, tag 5
+                // adds the labels sorted by effect hash (H11).
+                self.u8(if user.is_empty() { 3 } else { 5 });
                 self.len(labels.len());
                 for l in labels {
                     self.str(l);
+                }
+                if !user.is_empty() {
+                    let mut user: Vec<&HLabel> = user.iter().collect();
+                    user.sort_by_key(|l| l.effect);
+                    self.len(user.len());
+                    for l in user {
+                        self.hash(&l.effect);
+                        self.tys(&l.args);
+                    }
                 }
                 match tail {
                     None => self.u8(0),
@@ -285,6 +301,39 @@ impl Enc {
                 self.u8(11);
                 self.core(e);
             }
+            HCore::Op {
+                effect,
+                index,
+                inst,
+            } => {
+                self.u8(12);
+                self.hash(effect);
+                self.u32(*index);
+                self.tys(inst);
+            }
+            HCore::Handle {
+                effect,
+                inst,
+                body,
+                clauses,
+                ret,
+            } => {
+                self.u8(13);
+                self.hash(effect);
+                self.tys(inst);
+                self.core(body);
+                self.len(clauses.len());
+                for c in clauses {
+                    self.core(c);
+                }
+                match ret {
+                    None => self.u8(0),
+                    Some(r) => {
+                        self.u8(1);
+                        self.core(r);
+                    }
+                }
+            }
         }
     }
 
@@ -310,7 +359,17 @@ impl Enc {
 
     pub fn def(&mut self, d: &HDef) {
         self.flags(&d.scheme.first_order, &d.scheme.sendable);
-        self.u32(d.scheme.rows);
+        // Task rows only when there are some, so schemes without them keep their bytes (H9).
+        if d.scheme.task_rows.is_empty() {
+            self.u32(d.scheme.rows);
+        } else {
+            debug_assert!(d.scheme.rows & TASK_ROWS_BIT == 0);
+            self.u32(d.scheme.rows | TASK_ROWS_BIT);
+            self.len(d.scheme.task_rows.len());
+            for j in &d.scheme.task_rows {
+                self.u32(*j);
+            }
+        }
         self.ty(&d.scheme.ty);
         self.bools(&d.tyvars);
         self.len(d.effects.len());
@@ -319,6 +378,25 @@ impl Enc {
         }
         self.core(&d.body);
     }
+
+    pub fn effect(&mut self, e: &HEffect) {
+        self.u32(e.params);
+        self.len(e.ops.len());
+        for o in &e.ops {
+            self.str(&o.name);
+            self.tys(&o.params);
+            self.ty(&o.result);
+        }
+    }
+}
+
+/// An effect's group bytes (H11): `EFFECT_DOMAIN`, then the declaration. Its hash is
+/// `Hash::of` these bytes, and its one member is index 0.
+pub fn encode_effect(e: &HEffect) -> Vec<u8> {
+    let mut enc = Enc::new(false);
+    enc.buf.extend_from_slice(EFFECT_DOMAIN);
+    enc.effect(e);
+    enc.buf
 }
 
 pub fn encode_data_group(members: &[HData]) -> Vec<u8> {

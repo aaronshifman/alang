@@ -48,6 +48,7 @@ fn single_member_groups() {
             first_order: vec![],
             sendable: vec![],
             rows: 0,
+            task_rows: vec![],
             ty: HTy::Con(TyRef::Builtin("Int".into()), vec![]),
         },
         tyvars: vec![],

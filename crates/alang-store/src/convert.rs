@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use alang_syntax::{last_segment, namespace_of};
-use alang_types::{BUILTIN_TYPES, CPat, CheckedDef, Core, DataInfo, LocalId, Ty};
+use alang_types::{BUILTIN_TYPES, CPat, CheckedDef, Core, DataInfo, LocalId, Ty, ULabel};
 
 use crate::batch::{HashError, Resolve};
 use crate::hash::Hash;
@@ -11,14 +11,9 @@ use crate::hir::*;
 
 type R<T> = Result<T, HashError>;
 
-// V7: replaced in Task 7
-const EFFECTS_NOT_STORED: &str = "effects are not stored yet (V7 Task 7)";
-// V7: replaced in Task 7
-const ROW_PARAMS_NOT_STORED: &str = "data types with row parameters are not stored yet (V7 Task 7)";
-
 /// `name` without the namespace `ns` it is in (unchanged when `ns` is the root or doesn't
 /// prefix it: an old dotted constructor under a root type).
-fn relative(ns: &str, name: &str) -> String {
+pub(crate) fn relative(ns: &str, name: &str) -> String {
     if ns.is_empty() {
         return name.to_string();
     }
@@ -36,6 +31,8 @@ pub(crate) struct Ctx<'a> {
     /// Data types and definitions hashed earlier in this batch.
     pub data: &'a HashMap<String, (Hash, u32)>,
     pub terms: &'a HashMap<String, (Hash, u32)>,
+    /// Effects hashed earlier in this batch.
+    pub effects: &'a HashMap<String, Hash>,
     pub external: &'a dyn Resolve,
 }
 
@@ -65,6 +62,33 @@ impl Ctx<'_> {
         Ok(TyRef::Data { group, index })
     }
 
+    /// An effect is its own group, always hashed before its users (H11): never `Local`.
+    fn effect_ref(&self, name: &str) -> R<Hash> {
+        self.effects
+            .get(name)
+            .copied()
+            .or_else(|| self.external.effect(name))
+            .ok_or_else(|| HashError::Unresolved {
+                kind: "effect",
+                name: name.to_string(),
+            })
+    }
+
+    /// User labels, sorted by effect hash (H11).
+    fn labels(&self, user: &[ULabel]) -> R<Vec<HLabel>> {
+        let mut out = user
+            .iter()
+            .map(|l| {
+                Ok(HLabel {
+                    effect: self.effect_ref(&l.name)?,
+                    args: self.tys(&l.args)?,
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        out.sort_by_key(|l| l.effect);
+        Ok(out)
+    }
+
     fn term_ref(&self, name: &str) -> R<TermRef> {
         if let Some(i) = self.term_local.iter().position(|n| n == name) {
             return Ok(TermRef::Local(i as u32));
@@ -90,10 +114,9 @@ impl Ctx<'_> {
                 Box::new(self.ty(e)?),
                 Box::new(self.ty(r)?),
             ),
-            // V7: replaced in Task 7 (user labels get their own encoding, H11).
-            Ty::Row(_, user, _) if !user.is_empty() => return Err(HashError::Unfinalized),
-            Ty::Row(l, _, tail) => HTy::Row(
+            Ty::Row(l, user, tail) => HTy::Row(
                 l.names().into_iter().map(str::to_string).collect(),
+                self.labels(user)?,
                 tail.as_deref()
                     .map(|t| self.ty(t).map(Box::new))
                     .transpose()?,
@@ -105,17 +128,28 @@ impl Ctx<'_> {
         })
     }
 
-    fn tys(&self, ts: &[Ty]) -> R<Vec<HTy>> {
+    pub fn tys(&self, ts: &[Ty]) -> R<Vec<HTy>> {
         ts.iter().map(|t| self.ty(t)).collect()
     }
 
     /// A data type's hashed form. Constructor names are relative to the type's namespace and an
     /// empty type is tagged with its last segment, so where a type lives doesn't change its hash.
     pub fn data(&self, d: &DataInfo) -> R<HData> {
-        // V7: replaced in Task 7 (`HData.row_params` becomes a mask, H10).
-        if d.row_params.contains(&true) {
-            return Err(HashError::NotYet(ROW_PARAMS_NOT_STORED));
+        // Bit i set: parameter i is a row (H10). The checker allows a row parameter only below
+        // position 32.
+        let mut mask = 0u32;
+        for (i, row) in d.row_params.iter().enumerate() {
+            if *row {
+                let bit = u32::try_from(i)
+                    .ok()
+                    .and_then(|i| 1u32.checked_shl(i))
+                    .ok_or_else(|| {
+                        HashError::Inconsistent(format!("row parameter {i} of {}", d.name))
+                    })?;
+                mask |= bit;
+            }
         }
+        let row_vars = d.row_params.iter().filter(|r| **r).count() as u32;
         let ns = namespace_of(&d.name);
         let ctors = d
             .ctors
@@ -124,7 +158,7 @@ impl Ctx<'_> {
                 Ok(HCtor {
                     name: relative(ns, &c.name),
                     vars: c.scheme.vars.len() as u32,
-                    row_vars: 0,
+                    row_vars,
                     fields: self.tys(&c.fields)?,
                     result: self.tys(&c.result)?,
                 })
@@ -132,7 +166,7 @@ impl Ctx<'_> {
             .collect::<R<Vec<_>>>()?;
         Ok(HData {
             params: d.params.len() as u32,
-            row_params: 0,
+            row_params: mask,
             tag: d
                 .ctors
                 .is_empty()
@@ -147,6 +181,7 @@ impl Ctx<'_> {
                 first_order: d.scheme.vars.iter().map(|v| v.first_order).collect(),
                 sendable: d.scheme.vars.iter().map(|v| v.sendable).collect(),
                 rows: d.scheme.rows,
+                task_rows: d.scheme.task_rows.clone(),
                 ty: self.ty(&d.scheme.ty)?,
             },
             tyvars: d.tyvars.iter().map(|v| v.first_order).collect(),
@@ -171,8 +206,15 @@ impl Ctx<'_> {
                 name: name.clone(),
                 inst: self.tys(inst)?,
             },
-            // V7: replaced in Task 7 (`HCore::Op`); effects can't be stored until then.
-            Core::Op { .. } => return Err(HashError::NotYet(EFFECTS_NOT_STORED)),
+            Core::Op {
+                effect,
+                index,
+                inst,
+            } => HCore::Op {
+                effect: self.effect_ref(effect)?,
+                index: *index as u32,
+                inst: self.tys(inst)?,
+            },
             Core::Ctor {
                 type_name,
                 index,
@@ -252,8 +294,26 @@ impl Ctx<'_> {
             }
             Core::Quote(e) => HCore::Quote(bx(self.core(e, stack)?)),
             Core::Splice(e) => HCore::Splice(bx(self.core(e, stack)?)),
-            // V7: replaced in Task 7 (`HCore::Handle`); effects can't be stored until then.
-            Core::Handle { .. } => return Err(HashError::NotYet(EFFECTS_NOT_STORED)),
+            // Clauses and the return clause are lambda chains: they bind like `Core::Lam` (H6).
+            Core::Handle {
+                effect,
+                inst,
+                body,
+                clauses,
+                ret,
+            } => HCore::Handle {
+                effect: self.effect_ref(effect)?,
+                inst: self.tys(inst)?,
+                body: bx(self.core(body, stack)?),
+                clauses: clauses
+                    .iter()
+                    .map(|c| self.core(c, stack))
+                    .collect::<R<Vec<_>>>()?,
+                ret: ret
+                    .as_deref()
+                    .map(|r| self.core(r, stack).map(Box::new))
+                    .transpose()?,
+            },
         })
     }
 

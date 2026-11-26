@@ -270,3 +270,199 @@ fn de_bruijn_indices_distinguish_shadowed_lets() {
     let outer = hash("(def f (let ((x 1)) (let ((y (+ x 1))) x)))");
     assert_ne!(term(&shadowed, "f"), term(&outer, "f"));
 }
+
+#[test]
+fn v1_groups_reencode_to_the_same_bytes() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(include_str!("fixtures/legacy-v1.sql"))
+        .unwrap();
+    let mut s = c.prepare("SELECT kind, bytes FROM groups").unwrap();
+    let rows: Vec<(String, Vec<u8>)> = s
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!rows.is_empty());
+    let (mut data, mut terms) = (0, 0);
+    for (kind, bytes) in rows {
+        match kind.as_str() {
+            "data" => {
+                data += 1;
+                assert_eq!(
+                    encode_data_group(&decode_data_group(&bytes).unwrap()),
+                    bytes
+                )
+            }
+            "term" => {
+                terms += 1;
+                assert_eq!(
+                    encode_term_group(&decode_term_group(&bytes).unwrap()),
+                    bytes
+                )
+            }
+            _ => {} // spec/law/assumption groups carry a tag prefix; covered by migrate's test (Task 10)
+        }
+    }
+    assert!(
+        data > 0 && terms > 0,
+        "{data} data groups, {terms} term groups"
+    );
+}
+
+const ASK: &str = "(effect Ask (ask : (-> Int)))\n";
+
+fn effect(b: &HashedBatch, name: &str) -> Hash {
+    b.effect_groups
+        .iter()
+        .find(|(n, ..)| n == name)
+        .map(|(_, h, _)| *h)
+        .unwrap()
+}
+
+fn member_of<'a>(b: &'a HashedBatch, name: &str) -> &'a HDef {
+    let (h, i) = term(b, name);
+    let g = b.term_groups.iter().find(|g| g.hash == h).unwrap();
+    &g.members[i as usize]
+}
+
+#[test]
+fn effects_are_hashed_under_their_domain_and_referenced_by_hash() {
+    let b = hash(&format!(
+        "{ASK}(def f (fn () (handle (+ (ask) 1) (ask (k) (k 41)))))\n(def g (fn () (ask)))"
+    ));
+    assert_eq!(b.effect_groups.len(), 1);
+    let (name, h, bytes) = &b.effect_groups[0];
+    assert_eq!(name, "Ask");
+    assert_eq!(*h, Hash::of(bytes));
+    assert!(bytes.starts_with(b"alang-effect\0"));
+    let e = decode_effect(bytes).unwrap();
+    assert_eq!(e.params, 0);
+    assert_eq!(e.ops.len(), 1);
+    assert_eq!(e.ops[0].name, "ask");
+    let HCore::Lam { body, .. } = &member_of(&b, "f").body else {
+        panic!()
+    };
+    let HCore::Handle {
+        effect: eh,
+        clauses,
+        ret,
+        ..
+    } = &**body
+    else {
+        panic!("{body:?}")
+    };
+    assert_eq!(eh, h);
+    assert_eq!(clauses.len(), 1);
+    assert!(ret.is_none());
+    // `g`'s type mentions the label by the effect's hash.
+    let g = member_of(&b, "g");
+    let HTy::Fun(_, row, _) = &g.scheme.ty else {
+        panic!()
+    };
+    let HTy::Row(_, user, _) = &**row else {
+        panic!("{row:?}")
+    };
+    assert_eq!(user.iter().map(|l| l.effect).collect::<Vec<_>>(), vec![*h]);
+    // Every group decodes back.
+    for g in &b.term_groups {
+        assert_eq!(decode_term_group(&g.bytes).unwrap(), g.members);
+    }
+}
+
+#[test]
+fn an_effects_hash_is_its_operations_not_its_name() {
+    let a = hash(ASK);
+    let b = hash("(effect Tell (ask : (-> Int)))");
+    let c = hash("(effect Ask (ask : (-> Bool)))");
+    let d = hash("(effect geo.Ask (geo.ask : (-> Int)))");
+    assert_eq!(effect(&a, "Ask"), effect(&b, "Tell"));
+    assert_ne!(effect(&a, "Ask"), effect(&c, "Ask"));
+    assert_eq!(effect(&a, "Ask"), effect(&d, "geo.Ask"));
+}
+
+#[test]
+fn data_and_effects_are_hashed_in_dependency_order() {
+    // D's field mentions Ask, whose operation mentions Foo: the order is Foo, Ask, D,
+    // whatever the source order.
+    let src = "(data D (D (-> Int (! [Ask] Int))))\n\
+               (effect Ask (ask : (-> Foo)))\n\
+               (data Foo (Foo Int))\n\
+               (def mk (D (fn (x) x)))";
+    let b = hash(src);
+    let ask = effect(&b, "Ask");
+    let (d, _) = data(&b, "D");
+    let g = b.data_groups.iter().find(|g| g.hash == d).unwrap();
+    let HTy::Fun(_, row, _) = &g.members[0].ctors[0].fields[0] else {
+        panic!()
+    };
+    let HTy::Row(_, user, _) = &**row else {
+        panic!()
+    };
+    assert_eq!(user[0].effect, ask);
+    let e = decode_effect(&b.effect_groups[0].2).unwrap();
+    let HTy::Con(TyRef::Data { group, .. }, _) = &e.ops[0].result else {
+        panic!("{:?}", e.ops[0].result)
+    };
+    assert_eq!(*group, data(&b, "Foo").0);
+    // A user label's arguments are dependencies too.
+    let b = hash(
+        "(data D (D (-> Int (! [(St Foo)] Int))))\n\
+         (effect (St s) (get : (-> s)))\n\
+         (data Foo (Foo Int))",
+    );
+    assert_eq!(b.data_groups.len(), 2);
+}
+
+struct WithEffects(FromBatch, HashMap<String, Hash>);
+
+impl Resolve for WithEffects {
+    fn data(&self, name: &str) -> Option<(Hash, u32)> {
+        self.0.data(name)
+    }
+
+    fn term(&self, name: &str) -> Option<(Hash, u32)> {
+        self.0.term(name)
+    }
+
+    fn effect(&self, name: &str) -> Option<Hash> {
+        self.1.get(name).copied()
+    }
+}
+
+#[test]
+fn effects_outside_the_batch_resolve_through_the_resolver() {
+    let user = "(def g (fn () (handle (ask) (ask (k) (k 1)))))";
+    let together = hash(&format!("{ASK}{user}"));
+    let first_forms = parse_program(ASK).unwrap();
+    let first_checked = check_program(&Env::new(), &first_forms).unwrap();
+    let first = hash_batch(&first_checked, &first_forms, &NoExternal).unwrap();
+    let forms = parse_program(user).unwrap();
+    let checked = check_program(&first_checked.env, &forms).unwrap();
+    assert_eq!(
+        hash_batch(&checked, &forms, &NoExternal).unwrap_err(),
+        HashError::Unresolved {
+            kind: "effect",
+            name: "Ask".into()
+        }
+    );
+    let ext = WithEffects(
+        FromBatch(HashMap::new(), HashMap::new()),
+        [("Ask".to_string(), effect(&first, "Ask"))].into(),
+    );
+    let second = hash_batch(&checked, &forms, &ext).unwrap();
+    assert!(second.effect_groups.is_empty());
+    assert_eq!(term(&second, "g"), term(&together, "g"));
+}
+
+#[test]
+fn task_rows_and_row_parameters_are_hashed() {
+    let b = hash("(def go (fn (s f) (spawn s f)))");
+    assert_eq!(member_of(&b, "go").scheme.task_rows.len(), 1);
+    let b = hash("(data (Handler e) (H (-> Int (! e Int))))");
+    let (h, i) = data(&b, "Handler");
+    let g = b.data_groups.iter().find(|g| g.hash == h).unwrap();
+    let d = &g.members[i as usize];
+    assert_eq!((d.params, d.row_params), (1, 0b1));
+    assert_eq!((d.ctors[0].vars, d.ctors[0].row_vars), (0, 1));
+    assert_eq!(decode_data_group(&g.bytes).unwrap(), g.members);
+}

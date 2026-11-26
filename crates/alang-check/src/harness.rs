@@ -84,6 +84,7 @@ impl Harness {
                 first_order: vec![],
                 sendable: vec![],
                 rows: 0,
+                task_rows: vec![],
                 ty: builtin("Bool"),
             },
             tyvars: vec![],

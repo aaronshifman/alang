@@ -66,6 +66,7 @@ impl EvalContext {
             term_local: &[],
             data: &none,
             terms: &none,
+            effects: &HashMap::new(),
             external: &self.view,
         };
         ctx.def(d)

@@ -21,56 +21,107 @@ fn data_ref(r: &TyRef, group: Hash) -> Option<MemberRef> {
     }
 }
 
+/// What a member refers to: data types and definitions (`members`), and effects by hash
+/// (`effects`; an effect's member is index 0 of its own group).
+#[derive(Debug, Default)]
+pub(crate) struct Refs {
+    pub members: BTreeSet<MemberRef>,
+    pub effects: BTreeSet<Hash>,
+}
+
+/// The data types `t` refers to (in-group references resolved against `group`).
 pub(crate) fn ty_refs(t: &HTy, group: Hash, out: &mut BTreeSet<MemberRef>) {
+    let mut r = Refs::default();
+    ty_walk(t, group, &mut r);
+    out.extend(r.members);
+}
+
+fn ty_walk(t: &HTy, group: Hash, out: &mut Refs) {
     match t {
         HTy::Gen(_) | HTy::RowGen(_) => {}
         HTy::Con(r, args) => {
-            out.extend(data_ref(r, group));
-            args.iter().for_each(|a| ty_refs(a, group, out));
+            out.members.extend(data_ref(r, group));
+            args.iter().for_each(|a| ty_walk(a, group, out));
         }
         HTy::Fun(a, e, r) => {
-            ty_refs(a, group, out);
-            ty_refs(e, group, out);
-            ty_refs(r, group, out);
+            ty_walk(a, group, out);
+            ty_walk(e, group, out);
+            ty_walk(r, group, out);
         }
-        HTy::Row(_, tail) => {
+        HTy::Row(_, user, tail) => {
+            for l in user {
+                out.effects.insert(l.effect);
+                tys_walk(&l.args, group, out);
+            }
             if let Some(t) = tail {
-                ty_refs(t, group, out);
+                ty_walk(t, group, out);
             }
         }
     }
 }
 
-/// The data types a data type refers to (in-group references resolved against `group`).
-pub(crate) fn data_refs(d: &HData, group: Hash) -> BTreeSet<MemberRef> {
-    let mut out = BTreeSet::new();
+fn data_walk(d: &HData, group: Hash) -> Refs {
+    let mut out = Refs::default();
     for c in &d.ctors {
         c.fields
             .iter()
             .chain(&c.result)
-            .for_each(|t| ty_refs(t, group, &mut out));
+            .for_each(|t| ty_walk(t, group, &mut out));
     }
     out
 }
 
-/// Every member a definition refers to: definitions, and data types in any of its types.
-pub(crate) fn term_refs(d: &HDef, group: Hash) -> BTreeSet<MemberRef> {
-    let mut out = BTreeSet::new();
-    ty_refs(&d.scheme.ty, group, &mut out);
+fn term_walk(d: &HDef, group: Hash) -> Refs {
+    let mut out = Refs::default();
+    ty_walk(&d.scheme.ty, group, &mut out);
     core_refs(&d.body, group, &mut out);
     out
 }
 
-fn tys_refs(ts: &[HTy], group: Hash, out: &mut BTreeSet<MemberRef>) {
-    ts.iter().for_each(|t| ty_refs(t, group, out));
+/// The data types a data type refers to (in-group references resolved against `group`).
+pub(crate) fn data_refs(d: &HData, group: Hash) -> BTreeSet<MemberRef> {
+    data_walk(d, group).members
 }
 
-fn core_refs(c: &HCore, group: Hash, out: &mut BTreeSet<MemberRef>) {
+/// Every member a definition refers to: definitions, and data types in any of its types.
+pub(crate) fn term_refs(d: &HDef, group: Hash) -> BTreeSet<MemberRef> {
+    term_walk(d, group).members
+}
+
+/// The effects a data type's fields mention (H13).
+#[allow(dead_code)] // V7: used by Task 8's deps rows.
+pub(crate) fn data_effect_refs(d: &HData, group: Hash) -> BTreeSet<Hash> {
+    data_walk(d, group).effects
+}
+
+/// The effects a definition performs, handles or mentions in its types (H13).
+#[allow(dead_code)] // V7: used by Task 8's deps rows.
+pub(crate) fn term_effect_refs(d: &HDef, group: Hash) -> BTreeSet<Hash> {
+    term_walk(d, group).effects
+}
+
+/// What an effect's operations mention: data types and other effects (H13). An effect is its
+/// own group, so nothing in it is `Local`.
+#[allow(dead_code)] // V7: used by Task 8's deps rows.
+pub(crate) fn effect_refs(e: &HEffect, group: Hash) -> Refs {
+    let mut out = Refs::default();
+    for o in &e.ops {
+        tys_walk(&o.params, group, &mut out);
+        ty_walk(&o.result, group, &mut out);
+    }
+    out
+}
+
+fn tys_walk(ts: &[HTy], group: Hash, out: &mut Refs) {
+    ts.iter().for_each(|t| ty_walk(t, group, out));
+}
+
+fn core_refs(c: &HCore, group: Hash, out: &mut Refs) {
     match c {
         HCore::Lit(_) => {}
-        HCore::Var { inst, .. } | HCore::Builtin { inst, .. } => tys_refs(inst, group, out),
+        HCore::Var { inst, .. } | HCore::Builtin { inst, .. } => tys_walk(inst, group, out),
         HCore::Ref { target, inst } => {
-            out.insert(match target {
+            out.members.insert(match target {
                 TermRef::Def { group, index } => MemberRef {
                     hash: *group,
                     idx: *index,
@@ -80,11 +131,11 @@ fn core_refs(c: &HCore, group: Hash, out: &mut BTreeSet<MemberRef>) {
                     idx: *i,
                 },
             });
-            tys_refs(inst, group, out);
+            tys_walk(inst, group, out);
         }
         HCore::Ctor { ty, inst, args, .. } => {
-            out.extend(data_ref(ty, group));
-            tys_refs(inst, group, out);
+            out.members.extend(data_ref(ty, group));
+            tys_walk(inst, group, out);
             args.iter().for_each(|a| core_refs(a, group, out));
         }
         HCore::App(a, b) => {
@@ -92,7 +143,7 @@ fn core_refs(c: &HCore, group: Hash, out: &mut BTreeSet<MemberRef>) {
             core_refs(b, group, out);
         }
         HCore::Lam { param_ty, body } => {
-            ty_refs(param_ty, group, out);
+            ty_walk(param_ty, group, out);
             core_refs(body, group, out);
         }
         HCore::Let { value, body, .. } => {
@@ -110,19 +161,38 @@ fn core_refs(c: &HCore, group: Hash, out: &mut BTreeSet<MemberRef>) {
             arms,
         } => {
             core_refs(scrut, group, out);
-            ty_refs(scrut_ty, group, out);
+            ty_walk(scrut_ty, group, out);
             for (p, b) in arms {
                 pat_refs(p, group, out);
                 core_refs(b, group, out);
             }
         }
         HCore::Quote(e) | HCore::Splice(e) => core_refs(e, group, out),
+        HCore::Op { effect, inst, .. } => {
+            out.effects.insert(*effect);
+            tys_walk(inst, group, out);
+        }
+        HCore::Handle {
+            effect,
+            inst,
+            body,
+            clauses,
+            ret,
+        } => {
+            out.effects.insert(*effect);
+            tys_walk(inst, group, out);
+            core_refs(body, group, out);
+            clauses.iter().for_each(|c| core_refs(c, group, out));
+            if let Some(r) = ret {
+                core_refs(r, group, out);
+            }
+        }
     }
 }
 
-fn pat_refs(p: &HPat, group: Hash, out: &mut BTreeSet<MemberRef>) {
+fn pat_refs(p: &HPat, group: Hash, out: &mut Refs) {
     if let HPat::Ctor { ty, fields, .. } = p {
-        out.extend(data_ref(ty, group));
+        out.members.extend(data_ref(ty, group));
         fields.iter().for_each(|f| pat_refs(f, group, out));
     }
 }
@@ -138,10 +208,27 @@ pub(crate) fn normalize_ty(t: &HTy, group: Hash, map: &HashMap<MemberRef, Member
             Box::new(normalize_ty(e, group, map)),
             Box::new(normalize_ty(r, group, map)),
         ),
-        HTy::Row(ls, tail) => HTy::Row(
-            ls.clone(),
-            tail.as_ref().map(|t| Box::new(normalize_ty(t, group, map))),
-        ),
+        // An effect is member 0 of its own group; `map` may move it to a new version.
+        HTy::Row(ls, user, tail) => {
+            let mut user: Vec<HLabel> = user
+                .iter()
+                .map(|l| HLabel {
+                    effect: map
+                        .get(&MemberRef {
+                            hash: l.effect,
+                            idx: 0,
+                        })
+                        .map_or(l.effect, |m| m.hash),
+                    args: l.args.iter().map(|a| normalize_ty(a, group, map)).collect(),
+                })
+                .collect();
+            user.sort_by_key(|l| l.effect);
+            HTy::Row(
+                ls.clone(),
+                user,
+                tail.as_ref().map(|t| Box::new(normalize_ty(t, group, map))),
+            )
+        }
         HTy::Con(r, args) => {
             let r = match data_ref(r, group) {
                 Some(m) => {
@@ -197,6 +284,7 @@ pub(crate) fn normalize_scheme(
         first_order: s.first_order.clone(),
         sendable: s.sendable.clone(),
         rows: s.rows,
+        task_rows: s.task_rows.clone(),
         ty: normalize_ty(&s.ty, group, map),
     }
 }
@@ -207,10 +295,10 @@ pub(crate) fn erase_rows(s: &HScheme) -> HScheme {
     fn erase(t: &HTy) -> HTy {
         match t {
             HTy::Gen(i) => HTy::Gen(*i),
-            HTy::RowGen(_) | HTy::Row(..) => HTy::Row(vec![], None),
+            HTy::RowGen(_) | HTy::Row(..) => HTy::Row(vec![], vec![], None),
             HTy::Fun(a, _, r) => HTy::Fun(
                 Box::new(erase(a)),
-                Box::new(HTy::Row(vec![], None)),
+                Box::new(HTy::Row(vec![], vec![], None)),
                 Box::new(erase(r)),
             ),
             HTy::Con(r, args) => HTy::Con(r.clone(), args.iter().map(erase).collect()),
@@ -220,6 +308,7 @@ pub(crate) fn erase_rows(s: &HScheme) -> HScheme {
         first_order: s.first_order.clone(),
         sendable: s.sendable.clone(),
         rows: 0,
+        task_rows: vec![],
         ty: erase(&s.ty),
     }
 }
@@ -241,6 +330,7 @@ mod tests {
                 first_order: vec![],
                 sendable: vec![],
                 rows: 0,
+                task_rows: vec![],
                 ty: con(TyRef::Data {
                     group: other,
                     index: 2,
@@ -276,6 +366,50 @@ mod tests {
                 },
                 MemberRef { hash: g, idx: 1 }
             ]
+        );
+    }
+
+    #[test]
+    fn effects_are_reported_apart_from_members() {
+        let g = Hash([9; 32]);
+        let (e1, e2, d) = (Hash([1; 32]), Hash([2; 32]), Hash([3; 32]));
+        let row = HTy::Row(
+            vec![],
+            vec![HLabel {
+                effect: e1,
+                args: vec![con(TyRef::Data { group: d, index: 0 })],
+            }],
+            None,
+        );
+        let def = HDef {
+            scheme: HScheme {
+                first_order: vec![],
+                sendable: vec![],
+                rows: 0,
+                task_rows: vec![],
+                ty: HTy::Fun(Box::new(HTy::Gen(0)), Box::new(row), Box::new(HTy::Gen(0))),
+            },
+            tyvars: vec![],
+            effects: vec![],
+            body: HCore::Handle {
+                effect: e2,
+                inst: vec![],
+                body: Box::new(HCore::Op {
+                    effect: e2,
+                    index: 0,
+                    inst: vec![],
+                }),
+                clauses: vec![],
+                ret: None,
+            },
+        };
+        assert_eq!(
+            term_refs(&def, g).into_iter().collect::<Vec<_>>(),
+            vec![MemberRef { hash: d, idx: 0 }]
+        );
+        assert_eq!(
+            term_effect_refs(&def, g).into_iter().collect::<Vec<_>>(),
+            vec![e1, e2]
         );
     }
 

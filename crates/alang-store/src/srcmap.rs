@@ -167,6 +167,8 @@ fn hir_kind(h: &HCore) -> &'static str {
         HCore::Match { .. } => "a match",
         HCore::Quote(_) => "a quote",
         HCore::Splice(_) => "a splice",
+        HCore::Op { .. } => "an operation",
+        HCore::Handle { .. } => "a handle",
     }
 }
 
@@ -336,7 +338,10 @@ impl SourceMap {
                 (Item::Unit, HCore::Lit(Lit::Unit)) => true,
                 (
                     Item::Expr(Expr::Var(_)),
-                    HCore::Var { .. } | HCore::Ref { .. } | HCore::Builtin { .. },
+                    HCore::Var { .. }
+                    | HCore::Ref { .. }
+                    | HCore::Builtin { .. }
+                    | HCore::Op { .. },
                 ) => true,
                 (Item::Expr(Expr::Ctor(_, args)), HCore::Ctor { args: hargs, .. })
                     if args.len() == hargs.len() =>
@@ -610,7 +615,10 @@ impl SourceMap {
             (Expr::Lit(_), HCore::Lit(_))
                 | (
                     Expr::Var(_),
-                    HCore::Var { .. } | HCore::Ref { .. } | HCore::Builtin { .. }
+                    HCore::Var { .. }
+                        | HCore::Ref { .. }
+                        | HCore::Builtin { .. }
+                        | HCore::Op { .. }
                 )
                 | (Expr::Ctor(..), HCore::Ctor { .. })
                 | (Expr::App(..), HCore::App(..))

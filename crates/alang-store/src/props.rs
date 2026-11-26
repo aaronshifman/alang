@@ -380,6 +380,7 @@ fn finish(
         term_local: &[],
         data: &none,
         terms: &none,
+        effects: &HashMap::new(),
         external: view,
     };
     let def = ctx

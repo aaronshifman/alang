@@ -475,6 +475,16 @@ fn stage0_refs(e: &HCore, group: Option<Hash>, level: u32, out: &mut Vec<Key>) {
         HCore::Quote(b) => stage0_refs(b, group, level + 1, out),
         HCore::Splice(b) => stage0_refs(b, group, level.saturating_sub(1), out),
         HCore::Lit(_) | HCore::Var { .. } | HCore::Builtin { .. } => {}
+        // V7 Phase B
+        HCore::Op { .. } => {}
+        // V7 Phase B
+        HCore::Handle {
+            body, clauses, ret, ..
+        } => [&**body]
+            .into_iter()
+            .chain(clauses)
+            .chain(ret.as_deref())
+            .for_each(|c| go(c, out)),
     }
 }
 
@@ -531,6 +541,16 @@ fn refs(e: &HCore, group: Option<Hash>, out: &mut Vec<Key>) {
         }
         HCore::Quote(b) | HCore::Splice(b) => go(b, out),
         HCore::Lit(_) | HCore::Var { .. } | HCore::Builtin { .. } => {}
+        // V7 Phase B
+        HCore::Op { .. } => {}
+        // V7 Phase B
+        HCore::Handle {
+            body, clauses, ret, ..
+        } => [&**body]
+            .into_iter()
+            .chain(clauses)
+            .chain(ret.as_deref())
+            .for_each(|c| go(c, out)),
     }
 }
 
@@ -584,6 +604,22 @@ fn globalize(e: &HCore, group: Hash) -> HCore {
         },
         HCore::Quote(b) => HCore::Quote(Box::new(go(b))),
         HCore::Splice(b) => HCore::Splice(Box::new(go(b))),
+        // V7 Phase B
+        HCore::Op { .. } => e.clone(),
+        // V7 Phase B
+        HCore::Handle {
+            effect,
+            inst,
+            body,
+            clauses,
+            ret,
+        } => HCore::Handle {
+            effect: *effect,
+            inst: inst.clone(),
+            body: Box::new(go(body)),
+            clauses: clauses.iter().map(go).collect(),
+            ret: ret.as_deref().map(|r| Box::new(go(r))),
+        },
     }
 }
 

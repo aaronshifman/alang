@@ -7,9 +7,10 @@ fn sample_def() -> HDef {
             first_order: vec![true],
             sendable: vec![false],
             rows: 0,
+            task_rows: vec![],
             ty: HTy::Fun(
                 Box::new(HTy::Gen(0)),
-                Box::new(HTy::Row(vec![], None)),
+                Box::new(HTy::Row(vec![], vec![], None)),
                 Box::new(HTy::Con(TyRef::Builtin("Bool".into()), vec![])),
             ),
         },
@@ -48,6 +49,7 @@ fn floats_are_encoded_by_bits() {
             first_order: vec![],
             sendable: vec![],
             rows: 0,
+            task_rows: vec![],
             ty: HTy::Con(TyRef::Builtin("Float".into()), vec![]),
         },
         tyvars: vec![],
@@ -112,6 +114,7 @@ fn decoding_inverts_encoding() {
             first_order: vec![],
             sendable: vec![],
             rows: 0,
+            task_rows: vec![],
             ty: HTy::Con(TyRef::Data { group, index: 0 }, vec![]),
         },
         tyvars: vec![false, true],
@@ -193,7 +196,7 @@ fn legitimately_deep_values_round_trip() {
     for _ in 0..1000 {
         ty = HTy::Fun(
             Box::new(HTy::Gen(0)),
-            Box::new(HTy::Row(vec![], None)),
+            Box::new(HTy::Row(vec![], vec![], None)),
             Box::new(ty),
         );
     }
@@ -202,6 +205,7 @@ fn legitimately_deep_values_round_trip() {
             first_order: vec![false],
             sendable: vec![false],
             rows: 0,
+            task_rows: vec![],
             ty,
         },
         tyvars: vec![],
@@ -219,9 +223,10 @@ fn sendable_flags_round_trip_and_leave_old_encodings_alone() {
             first_order: vec![true, false],
             sendable,
             rows: 0,
+            task_rows: vec![],
             ty: HTy::Fun(
                 Box::new(HTy::Gen(0)),
-                Box::new(HTy::Row(vec![], None)),
+                Box::new(HTy::Row(vec![], vec![], None)),
                 Box::new(HTy::Gen(1)),
             ),
         },
@@ -249,6 +254,7 @@ fn rows_round_trip() {
         Box::new(HTy::Gen(0)),
         Box::new(HTy::Row(
             vec!["io".into(), "exn".into()],
+            vec![],
             Some(Box::new(HTy::RowGen(0))),
         )),
         Box::new(HTy::Con(TyRef::Builtin("Bool".into()), vec![])),
@@ -256,4 +262,180 @@ fn rows_round_trip() {
     d.effects = vec!["st".into()];
     let bytes = encode_term_group(std::slice::from_ref(&d));
     assert_eq!(decode_term_group(&bytes).unwrap(), vec![d]);
+}
+
+#[test]
+fn rows_without_user_labels_encode_as_before() {
+    // Pinned bytes: tag 3, one label "io", closed.
+    let mut d = sample_def();
+    d.scheme.ty = HTy::Fun(
+        Box::new(HTy::Gen(0)),
+        Box::new(HTy::Row(vec!["io".into()], vec![], None)),
+        Box::new(HTy::Gen(0)),
+    );
+    let mut want = vec![2u8, 0, 0, 0, 0, 0];
+    want.extend_from_slice(&[3u8, 1, 0, 0, 0, 2, 0, 0, 0]);
+    want.extend_from_slice(b"io");
+    want.push(0);
+    let bytes = encode_term_group(&[d]);
+    assert!(
+        bytes.windows(want.len()).any(|w| w == want),
+        "{bytes:?} does not contain {want:?}"
+    );
+}
+
+fn sorted_def(mut d: HDef, ty: &HTy) -> HDef {
+    d.scheme.ty = ty.clone();
+    d
+}
+
+#[test]
+fn user_labels_round_trip_and_sort_by_hash() {
+    let (h1, h2) = (Hash([1; 32]), Hash([2; 32]));
+    let row = HTy::Row(
+        vec!["io".into()],
+        vec![
+            HLabel {
+                effect: h2,
+                args: vec![],
+            },
+            HLabel {
+                effect: h1,
+                args: vec![HTy::Gen(0)],
+            },
+        ],
+        Some(Box::new(HTy::RowGen(0))),
+    );
+    let def = HDef {
+        scheme: HScheme {
+            first_order: vec![false],
+            sendable: vec![false],
+            rows: 1,
+            task_rows: vec![0],
+            ty: HTy::Fun(Box::new(HTy::Gen(0)), Box::new(row), Box::new(HTy::Gen(0))),
+        },
+        tyvars: vec![false],
+        effects: vec![],
+        body: HCore::Lit(Lit::Unit),
+    };
+    let g = encode_term_group(std::slice::from_ref(&def));
+    let back = decode_term_group(&g).unwrap();
+    // Encoding canonicalizes the order (by effect hash).
+    let HTy::Fun(_, r, _) = &back[0].scheme.ty else {
+        panic!()
+    };
+    let HTy::Row(_, user, _) = &**r else { panic!() };
+    assert_eq!(
+        user.iter().map(|l| l.effect).collect::<Vec<_>>(),
+        vec![h1, h2]
+    );
+    assert_eq!(back[0].scheme.task_rows, vec![0]);
+    // The order labels are given in does not change the bytes.
+    assert_eq!(
+        encode_term_group(&[sorted_def(def.clone(), &back[0].scheme.ty)]),
+        g
+    );
+    // Task rows are encoded only when present: without them the bytes differ.
+    let mut plain = sorted_def(def, &back[0].scheme.ty);
+    plain.scheme.task_rows = vec![];
+    let p = encode_term_group(std::slice::from_ref(&plain));
+    assert_ne!(p, g);
+    assert_eq!(decode_term_group(&p).unwrap(), vec![plain]);
+}
+
+#[test]
+fn op_and_handle_round_trip() {
+    let e = Hash([7; 32]);
+    let body = HCore::Handle {
+        effect: e,
+        inst: vec![],
+        body: Box::new(HCore::App(
+            Box::new(HCore::Op {
+                effect: e,
+                index: 0,
+                inst: vec![],
+            }),
+            Box::new(HCore::Lit(Lit::Unit)),
+        )),
+        clauses: vec![HCore::Lam {
+            param_ty: HTy::Gen(0),
+            body: Box::new(HCore::Var {
+                index: 0,
+                inst: vec![],
+            }),
+        }],
+        ret: None,
+    };
+    let def = HDef {
+        scheme: HScheme {
+            first_order: vec![],
+            sendable: vec![],
+            rows: 0,
+            task_rows: vec![],
+            ty: HTy::Gen(0),
+        },
+        tyvars: vec![],
+        effects: vec![],
+        body,
+    };
+    assert_eq!(
+        decode_term_group(&encode_term_group(std::slice::from_ref(&def))).unwrap(),
+        vec![def.clone()]
+    );
+    // With a return clause, too.
+    let mut with_ret = def;
+    if let HCore::Handle { ret, .. } = &mut with_ret.body {
+        *ret = Some(Box::new(HCore::Lam {
+            param_ty: HTy::Gen(0),
+            body: Box::new(HCore::Var {
+                index: 0,
+                inst: vec![],
+            }),
+        }));
+    }
+    assert_eq!(
+        decode_term_group(&encode_term_group(std::slice::from_ref(&with_ret))).unwrap(),
+        vec![with_ret]
+    );
+}
+
+#[test]
+fn effects_hash_under_their_own_domain() {
+    let eff = HEffect {
+        params: 1,
+        ops: vec![
+            HOp {
+                name: "get".into(),
+                params: vec![],
+                result: HTy::Gen(0),
+            },
+            HOp {
+                name: "put".into(),
+                params: vec![HTy::Gen(0)],
+                result: HTy::Con(TyRef::Builtin("Unit".into()), vec![]),
+            },
+        ],
+    };
+    let bytes = encode_effect(&eff);
+    assert!(bytes.starts_with(b"alang-effect\0"));
+    assert_eq!(decode_effect(&bytes).unwrap(), eff);
+    assert!(decode_effect(&bytes[..bytes.len() - 1]).is_err());
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(decode_effect(&trailing).is_err());
+    assert!(decode_effect(&encode_term_group(&[sample_def()])).is_err());
+}
+
+#[test]
+fn data_row_parameters_are_a_mask() {
+    let d = HData {
+        params: 2,
+        row_params: 0b10,
+        tag: None,
+        ctors: vec![],
+    };
+    assert_eq!(
+        decode_data_group(&encode_data_group(std::slice::from_ref(&d))).unwrap(),
+        vec![d]
+    );
 }

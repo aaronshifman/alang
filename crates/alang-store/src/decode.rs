@@ -4,7 +4,9 @@ use alang_syntax::Lit;
 
 use alang_types::Labels;
 
-use crate::encode::{DATA_DOMAIN, DATA_DOMAIN_V1, TERM_DOMAIN, TERM_DOMAIN_V1};
+use crate::encode::{
+    DATA_DOMAIN, DATA_DOMAIN_V1, EFFECT_DOMAIN, TASK_ROWS_BIT, TERM_DOMAIN, TERM_DOMAIN_V1,
+};
 use crate::hash::Hash;
 use crate::hir::*;
 
@@ -136,7 +138,7 @@ impl<'a> Dec<'a> {
             1 => HTy::Con(self.ty_ref()?, self.many(Self::ty)?),
             2 if self.legacy => HTy::Fun(
                 Box::new(self.ty()?),
-                Box::new(HTy::Row(vec![], None)),
+                Box::new(HTy::Row(vec![], vec![], None)),
                 Box::new(self.ty()?),
             ),
             2 => HTy::Fun(
@@ -144,14 +146,19 @@ impl<'a> Dec<'a> {
                 Box::new(self.ty()?),
                 Box::new(self.ty()?),
             ),
-            3 if !self.legacy => {
+            tag @ (3 | 5) if !self.legacy => {
                 let labels = self.labels()?;
+                let user = if tag == 5 {
+                    self.user_labels()?
+                } else {
+                    vec![]
+                };
                 let tail = match self.u8()? {
                     0 => None,
                     1 => Some(Box::new(self.ty()?)),
                     t => return Err(bad_tag("row tail", t)),
                 };
-                HTy::Row(labels, tail)
+                HTy::Row(labels, user, tail)
             }
             4 if !self.legacy => HTy::RowGen(self.u32()?),
             t => return Err(bad_tag("type", t)),
@@ -169,6 +176,21 @@ impl<'a> Dec<'a> {
             return Err(DecodeError("bad row".into()));
         }
         Ok(names)
+    }
+
+    /// A row's user labels: at least one (else the row is tag 3), sorted by effect hash, each
+    /// effect at most once.
+    fn user_labels(&mut self) -> R<Vec<HLabel>> {
+        let user = self.many(|d| {
+            Ok(HLabel {
+                effect: d.hash()?,
+                args: d.many(Self::ty)?,
+            })
+        })?;
+        if user.is_empty() || user.windows(2).any(|w| w[0].effect >= w[1].effect) {
+            return Err(DecodeError("bad row".into()));
+        }
+        Ok(user)
     }
 
     fn pat(&mut self) -> R<HPat> {
@@ -233,6 +255,22 @@ impl<'a> Dec<'a> {
             },
             10 => HCore::Quote(b(self)?),
             11 => HCore::Splice(b(self)?),
+            12 if !self.legacy => HCore::Op {
+                effect: self.hash()?,
+                index: self.u32()?,
+                inst: self.many(Self::ty)?,
+            },
+            13 if !self.legacy => HCore::Handle {
+                effect: self.hash()?,
+                inst: self.many(Self::ty)?,
+                body: b(self)?,
+                clauses: self.many(Self::core)?,
+                ret: match self.u8()? {
+                    0 => None,
+                    1 => Some(b(self)?),
+                    t => return Err(bad_tag("return clause", t)),
+                },
+            },
             t => return Err(bad_tag("expression", t)),
         })
     }
@@ -269,6 +307,19 @@ impl<'a> Dec<'a> {
     fn def(&mut self) -> R<HDef> {
         let (first_order, sendable) = self.many(Self::flag)?.into_iter().unzip();
         let rows = if self.legacy { 0 } else { self.u32()? };
+        let (rows, task_rows) = if rows & TASK_ROWS_BIT == 0 {
+            (rows, vec![])
+        } else {
+            let task_rows = self.many(Self::u32)?;
+            let rows = rows & !TASK_ROWS_BIT;
+            // Sorted, unique, and each a quantified row.
+            let bad = task_rows.windows(2).any(|w| w[0] >= w[1])
+                || task_rows.last().is_none_or(|j| *j >= rows);
+            if bad {
+                return Err(DecodeError("bad task rows".into()));
+            }
+            (rows, task_rows)
+        };
         let ty = self.ty()?;
         let tyvars = self.many(Self::bool)?;
         let effects = if self.legacy { vec![] } else { self.labels()? };
@@ -277,6 +328,7 @@ impl<'a> Dec<'a> {
                 first_order,
                 sendable,
                 rows,
+                task_rows,
                 ty,
             },
             tyvars,
@@ -312,10 +364,38 @@ impl<'a> Dec<'a> {
             )))
         }
     }
+
+    fn effect(&mut self) -> R<HEffect> {
+        Ok(HEffect {
+            params: self.u32()?,
+            ops: self.many(|d| {
+                Ok(HOp {
+                    name: d.str()?,
+                    params: d.many(Self::ty)?,
+                    result: d.ty()?,
+                })
+            })?,
+        })
+    }
 }
 
 fn bad_tag(what: &str, t: u8) -> DecodeError {
     DecodeError(format!("unknown {what} tag {t}"))
+}
+
+/// Inverts `encode_effect`.
+pub fn decode_effect(bytes: &[u8]) -> Result<HEffect, DecodeError> {
+    let Some(rest) = bytes.strip_prefix(EFFECT_DOMAIN) else {
+        return Err(DecodeError("not an effect group".into()));
+    };
+    let mut d = Dec {
+        bytes: rest,
+        pos: 0,
+        depth: 0,
+        legacy: false,
+    };
+    let v = d.effect()?;
+    d.finish(v)
 }
 
 pub fn decode_data_group(bytes: &[u8]) -> Result<Vec<HData>, DecodeError> {

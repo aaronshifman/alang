@@ -33,8 +33,16 @@ pub enum HTy {
     Con(TyRef, Vec<HTy>),
     /// Argument, effect row, result.
     Fun(Box<HTy>, Box<HTy>, Box<HTy>),
-    /// An effect row: label names in canonical order (`Labels::names`), and a tail.
-    Row(Vec<String>, Option<Box<HTy>>),
+    /// An effect row: builtin label names in canonical order (`Labels::names`), user labels
+    /// (sorted by effect hash when encoded, H11), and a tail.
+    Row(Vec<String>, Vec<HLabel>, Option<Box<HTy>>),
+}
+
+/// A user effect label in a row: the effect's hash and its type arguments (H11).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HLabel {
+    pub effect: Hash,
+    pub args: Vec<HTy>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +54,8 @@ pub struct HScheme {
     pub sendable: Vec<bool>,
     /// Number of quantified row variables; `RowGen(i)` in `ty`.
     pub rows: u32,
+    /// The `RowGen`s that are task rows (H9), sorted. Encoded only when non-empty.
+    pub task_rows: Vec<u32>,
     pub ty: HTy,
 }
 
@@ -54,8 +64,8 @@ pub struct HCtor {
     pub name: String,
     /// Number of the constructor scheme's variables; `Gen(i)` in `fields`/`result`.
     pub vars: u32,
-    /// Number of the constructor scheme's row variables. Always 0 until data types get row
-    /// parameters (V7); encoded so that adding them needs no new format.
+    /// Number of the constructor scheme's row variables: the type's row parameters (H10),
+    /// `RowGen(j)` in `fields`/`result`.
     pub row_vars: u32,
     pub fields: Vec<HTy>,
     pub result: Vec<HTy>,
@@ -64,8 +74,8 @@ pub struct HCtor {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HData {
     pub params: u32,
-    /// Number of row parameters. Always 0 until V7; encoded so that adding them needs no new
-    /// format.
+    /// Which parameters are rows, as a bit mask: bit i set means parameter i is a row (H10). 0
+    /// for a type without row parameters, so its bytes are unchanged.
     pub row_params: u32,
     /// The type's name, recorded only when it has no constructors; otherwise nothing
     /// distinguishes empty types.
@@ -114,6 +124,38 @@ pub enum HCore {
     },
     Quote(Box<HCore>),
     Splice(Box<HCore>),
+    /// An operation of a user effect, as a value (H5). `inst` instantiates the effect's
+    /// parameters.
+    Op {
+        effect: Hash,
+        index: u32,
+        inst: Vec<HTy>,
+    },
+    /// A deep handler (H6): `clauses` has one lambda chain per operation, in operation order;
+    /// `ret` is `Lam(x) body`, or `None` for the identity.
+    Handle {
+        effect: Hash,
+        inst: Vec<HTy>,
+        body: Box<HCore>,
+        clauses: Vec<HCore>,
+        ret: Option<Box<HCore>>,
+    },
+}
+
+/// One operation of a stored effect: its name (relative to the effect's namespace), argument
+/// types and result, with `Gen(i)` the effect's parameter i.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HOp {
+    pub name: String,
+    pub params: Vec<HTy>,
+    pub result: HTy,
+}
+
+/// A stored effect declaration (H11): its own group, with one member.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HEffect {
+    pub params: u32,
+    pub ops: Vec<HOp>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,8 +208,9 @@ impl HCore {
     /// Every node, parent first, children in evaluation-walk order: constructor arguments;
     /// an application's function, then its argument; a lambda's body; a let's value, then its
     /// body; if's condition, then, else; match's scrutinee, then each arm's body; a quote's or
-    /// splice's inner expression. A node's index here is its `NodeId`. Iterative: member bodies
-    /// can be deep.
+    /// splice's inner expression; a handle's body, then each clause in operation order, then
+    /// its return clause. A node's index here is its `NodeId`. Iterative: member bodies can be
+    /// deep.
     pub fn preorder(&self) -> Vec<&HCore> {
         let mut out = Vec::new();
         let mut stack = vec![self];
@@ -185,7 +228,18 @@ impl HCore {
                     stack.extend(arms.iter().map(|(_, b)| b));
                 }
                 HCore::Quote(b) | HCore::Splice(b) => stack.push(b),
-                HCore::Lit(_) | HCore::Var { .. } | HCore::Ref { .. } | HCore::Builtin { .. } => {}
+                HCore::Handle {
+                    body, clauses, ret, ..
+                } => {
+                    stack.push(body);
+                    stack.extend(clauses.iter());
+                    stack.extend(ret.as_deref());
+                }
+                HCore::Lit(_)
+                | HCore::Var { .. }
+                | HCore::Ref { .. }
+                | HCore::Builtin { .. }
+                | HCore::Op { .. } => {}
             }
             stack[at..].reverse();
         }
@@ -241,6 +295,47 @@ mod tests {
             ]
         );
         assert!(std::ptr::eq(e.preorder()[0], &e));
+    }
+
+    #[test]
+    fn preorder_visits_a_handles_body_then_clauses_then_return() {
+        let lit = |n| HCore::Lit(Lit::Int(n));
+        let lam = |b| HCore::Lam {
+            param_ty: HTy::Gen(0),
+            body: Box::new(b),
+        };
+        let e = HCore::Handle {
+            effect: Hash([1; 32]),
+            inst: vec![],
+            body: Box::new(HCore::Op {
+                effect: Hash([1; 32]),
+                index: 0,
+                inst: vec![],
+            }),
+            clauses: vec![lam(lit(1)), lam(lit(2))],
+            ret: Some(Box::new(lam(lit(3)))),
+        };
+        let order: Vec<String> = e
+            .preorder()
+            .iter()
+            .map(|n| format!("{n:?}").chars().take(8).collect())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "Handle {", "Op { eff", "Lam { pa", "Lit(Int(", "Lam { pa", "Lit(Int(", "Lam { pa",
+                "Lit(Int("
+            ]
+        );
+        let lits: Vec<_> = e
+            .preorder()
+            .into_iter()
+            .filter_map(|n| match n {
+                HCore::Lit(Lit::Int(i)) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lits, [1, 2, 3]);
     }
 
     #[test]

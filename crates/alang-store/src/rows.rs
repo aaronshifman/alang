@@ -150,7 +150,7 @@ impl Codebase {
     /// copies every page in one step. Writes to the copy never reach the image; what a check
     /// wrote is merged back with [`Codebase::merge_cache`]. The copy includes this connection's
     /// uncommitted writes, so take it outside any transaction. If another connection holds a
-    /// lock on the image, this fails at once rather than waiting.
+    /// lock on the image, this fails once the busy timeout runs out, rather than retrying forever.
     pub fn snapshot(&self) -> Result<Codebase, Diagnostic> {
         debug_assert!(self.conn.is_autocommit(), "a snapshot inside a transaction");
         let mut conn = Connection::open_in_memory().map_err(internal)?;

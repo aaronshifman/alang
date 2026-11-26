@@ -432,7 +432,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Move an installed library to a new bundle (a directory, or `builtin` for the std library built into this server) of the same library (its lib.toml `name`; another is refused with `lib.different_library`). Users of changed names are re-checked: those still checking move, the rest go to todo with reason `lib.upgraded: …`; users of removed names get `lib.removed: …`. `dry_run` changes nothing. Result: {\"changed\": [{\"kind\", \"name\", \"old_type\", \"new_type\"}], \"added\": [{\"kind\", \"name\"}], \"removed\": [{\"kind\", \"name\"}], \"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        description = concat!("Move an installed library to a new bundle (a directory, or `builtin` for the std library built into this server) of the same library (its lib.toml `name`; another is refused with `lib.different_library`). Users of changed names are re-checked: those still checking move, the rest go to todo with reason `lib.upgraded: …`; users of removed names get `lib.removed: …`, which a later upgrade that brings the name back clears (re-checking them as for a changed name). `dry_run` changes nothing. Result: {\"changed\": [{\"kind\", \"name\", \"old_type\", \"new_type\"}], \"added\": [{\"kind\", \"name\"}], \"removed\": [{\"kind\", \"name\"}], \"moved\": [{\"kind\", \"name\", \"old\", \"new\"}], \"todo\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::LibUpgradeParams>()
     )]
     async fn lib_upgrade(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

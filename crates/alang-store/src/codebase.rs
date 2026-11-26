@@ -760,31 +760,40 @@ pub(crate) fn propagate(
     cap: usize,
     frozen: &[String],
 ) -> DbResult<()> {
-    propagate_reviving(conn, moved, todo, cap, frozen, &[])
+    propagate_reviving(conn, moved, todo, cap, frozen, Vec::new(), &[])
 }
 
-/// `propagate`, also re-checking the groups in todo that use a member of `revived`: members a
-/// name is bound to again without having moved (a library name that an upgrade removed and a
-/// later one restores), whose users leave todo if they check.
+/// `propagate`, first re-checking the groups `revive` (each a kind and some of the names bound
+/// to one group): users of a library name that an upgrade removed and a later one restores.
+/// They leave todo if they check, move if only their dependencies' members changed, and go to
+/// todo with the usual reason otherwise; one that still names something unbound keeps its
+/// todo entry as it is. `renames` map old members to the members that replace them (for the
+/// type comparison) without re-checking the old members' other dependents.
 pub(crate) fn propagate_reviving(
     conn: &Connection,
     moved: &mut Vec<Moved>,
     todo: &mut Vec<TodoItem>,
     cap: usize,
     frozen: &[String],
-    revived: &[MemberRef],
+    revive: Vec<Group>,
+    renames: &[(MemberRef, MemberRef)],
 ) -> DbResult<()> {
-    let map: HashMap<MemberRef, MemberRef> = moved
+    let mut map: HashMap<MemberRef, MemberRef> = moved
         .iter()
         .filter_map(|m| m.old.filter(|o| *o != m.new).map(|o| (o, m.new)))
         .collect();
     let work = map
         .iter()
         .flat_map(|(o, n)| [(*o, false), (*n, true)])
-        .chain(revived.iter().map(|m| (*m, true)))
         .collect();
-    propagate_from(conn, work, map, moved, todo, cap, frozen)
+    for (o, n) in renames {
+        map.entry(*o).or_insert(*n);
+    }
+    propagate_from(conn, revive, work, map, moved, todo, cap, frozen)
 }
+
+/// A kind and names bound to one group of that kind, re-checked together.
+pub(crate) type Group = (Kind, Vec<(String, MemberRef)>);
 
 /// Re-checks the current dependents of `seeds`, which did not move themselves: an assumption
 /// about them was added or removed, so their callers' rows may change (plan A11).
@@ -798,6 +807,7 @@ pub(crate) fn recheck_dependents(
     let work = seeds.iter().map(|m| (*m, false)).collect();
     propagate_from(
         conn,
+        Vec::new(),
         work,
         HashMap::new(),
         moved,
@@ -807,10 +817,13 @@ pub(crate) fn recheck_dependents(
     )
 }
 
-/// `propagate` from a work list of `(member, whether only its dependents in todo are
-/// re-checked)`, with `map` from old members to the new members that replace them.
+/// `propagate` from the groups `revive` (see `propagate_reviving`), then a work list of
+/// `(member, whether only its dependents in todo are re-checked)`, with `map` from old members
+/// to the new members that replace them.
+#[allow(clippy::too_many_arguments)]
 fn propagate_from(
     conn: &Connection,
+    revive: Vec<Group>,
     mut work: VecDeque<(MemberRef, bool)>,
     mut map: HashMap<MemberRef, MemberRef>,
     moved: &mut Vec<Moved>,
@@ -820,16 +833,34 @@ fn propagate_from(
 ) -> DbResult<()> {
     let mut moves = 0usize;
     let mut counts: HashMap<(Kind, String), usize> = HashMap::new();
-    while let Some((changed, todo_only)) = work.pop_front() {
-        for dep in dependents(conn, changed)? {
-            // Property groups are tagged apart from code (`prop_tag`), so a member's row kind
-            // is the kind of every name bound to its group.
-            let Some(row) = member(conn, dep)? else {
-                continue;
+    let mut revive = revive.into_iter();
+    loop {
+        let (groups, todo_only, reviving) = if let Some(g) = revive.next() {
+            (vec![Recheck::Group(g)], false, true)
+        } else if let Some((changed, todo_only)) = work.pop_front() {
+            let deps = dependents(conn, changed)?;
+            (
+                deps.into_iter().map(Recheck::Dependent).collect(),
+                todo_only,
+                false,
+            )
+        } else {
+            break;
+        };
+        for g in groups {
+            let (kind, group_names) = match g {
+                Recheck::Group(g) => g,
+                Recheck::Dependent(dep) => {
+                    // Property groups are tagged apart from code (`prop_tag`), so a member's row
+                    // kind is the kind of every name bound to its group.
+                    let Some(row) = member(conn, dep)? else {
+                        continue;
+                    };
+                    let mut group_names = names_pointing_to(conn, row.kind, &dep.hash)?;
+                    group_names.retain(|(n, _)| !frozen.iter().any(|m| crate::libs::under(m, n)));
+                    (row.kind, group_names)
+                }
             };
-            let kind = row.kind;
-            let mut group_names = names_pointing_to(conn, kind, &dep.hash)?;
-            group_names.retain(|(n, _)| !frozen.iter().any(|m| crate::libs::under(m, n)));
             if group_names.is_empty() {
                 continue;
             }
@@ -872,6 +903,11 @@ fn propagate_from(
                 Err(ds) => {
                     if let Some(d) = ds.iter().find(|d| d.code == "internal") {
                         return Err(d.clone());
+                    }
+                    // A revived user that still names something unbound (another removed name)
+                    // keeps the reason it has.
+                    if reviving && ds.iter().any(|d| d.code.starts_with("resolve.unknown_")) {
+                        continue;
                     }
                     add_todo(conn, todo, kind, &group_names, &describe(&ds))?;
                 }
@@ -928,6 +964,12 @@ fn propagate_from(
         }
     }
     Ok(())
+}
+
+/// What `propagate_from` re-checks: the dependents of a member, or one given group.
+enum Recheck {
+    Dependent(MemberRef),
+    Group(Group),
 }
 
 /// Re-checks the properties (`kind` Spec or Law) bound to a member whose dependency moved.

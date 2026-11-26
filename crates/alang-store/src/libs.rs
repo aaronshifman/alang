@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 use alang_syntax::{Diagnostic, Form};
 
 use crate::codebase::{
-    Codebase, Moved, Source, TodoItem, add_todo, merge_moves, move_cap, propagate_reviving,
+    Codebase, Group, Moved, Source, TodoItem, add_todo, merge_moves, move_cap, propagate_reviving,
     recheck_dependents, stored_form,
 };
 use crate::db::{DbResult, Kind, MemberRef, hash_of, internal, names, todos};
@@ -521,13 +521,21 @@ fn removed_reason(name: &str, mount: &str) -> String {
     format!("lib.removed: `{name}` was removed from `{mount}`")
 }
 
-/// The member `(kind, name)` was bound to when it was last unbound, if it ever was.
-fn last_unbound(conn: &Connection, kind: Kind, name: &str) -> DbResult<Option<MemberRef>> {
-    Ok(crate::db::log(conn, name)?
-        .into_iter()
-        .rev()
-        .find(|e| e.kind == kind && e.new.is_none())
-        .and_then(|e| e.old))
+/// What `Codebase::revived` finds: groups to re-check, and old members with their new ones.
+type Revived = (Vec<Group>, Vec<(MemberRef, MemberRef)>);
+
+/// Every member `(kind, name)` was bound to when it was unbound.
+fn unbound_members(conn: &Connection, kind: Kind, name: &str) -> DbResult<Vec<MemberRef>> {
+    let mut out = Vec::new();
+    for e in crate::db::log(conn, name)? {
+        if let (Some(old), None) = (e.old, e.new)
+            && e.kind == kind
+            && !out.contains(&old)
+        {
+            out.push(old);
+        }
+    }
+    Ok(out)
 }
 
 /// Sets the name, version and source of the rows of `mount` and its nested mounts to `b`'s.
@@ -613,6 +621,61 @@ impl Codebase {
         Ok(true)
     }
 
+    /// The users of code names an earlier upgrade removed from `mount` that `added` brings back:
+    /// the todo entries whose reason is that removal's, as groups to re-check (each with the
+    /// other names bound to its group, except those in todo for another reason), and every
+    /// member such a name was unbound at mapped to its new one.
+    fn revived(
+        &self,
+        mount: &str,
+        added: &[(Kind, String)],
+        new: &Snapshot,
+        mounts: &[String],
+    ) -> DbResult<Revived> {
+        let mut reasons = BTreeSet::new();
+        let mut renames = Vec::new();
+        for (kind, n) in added {
+            if kind.is_lockable() {
+                continue;
+            }
+            reasons.insert(removed_reason(n, mount));
+            let now = new[&(*kind, n.clone())].0;
+            for was in unbound_members(&self.conn, *kind, n)? {
+                if was != now {
+                    renames.push((was, now));
+                }
+            }
+        }
+        let pending: BTreeMap<(Kind, String), String> = todos(&self.conn)?
+            .into_iter()
+            .map(|(k, n, r)| ((k, n), r))
+            .collect();
+        let mut groups: Vec<Group> = Vec::new();
+        for ((kind, n), r) in &pending {
+            if !reasons.contains(r) {
+                continue;
+            }
+            let Some(m) = crate::db::get_name(&self.conn, *kind, n)? else {
+                continue;
+            };
+            if groups
+                .iter()
+                .any(|(k, g)| k == kind && g.iter().any(|(_, gm)| gm.hash == m.hash))
+            {
+                continue;
+            }
+            let mut names = crate::db::names_pointing_to(&self.conn, *kind, &m.hash)?;
+            names.retain(|(gn, _)| {
+                !mounts.iter().any(|mt| under(mt, gn))
+                    && pending
+                        .get(&(*kind, gn.clone()))
+                        .is_none_or(|gr| reasons.contains(gr))
+            });
+            groups.push((*kind, names));
+        }
+        Ok((groups, renames))
+    }
+
     /// `upgrade` without its own savepoint: the caller's covers it, and must roll back on `Err`.
     fn upgrade_in(
         &mut self,
@@ -670,36 +733,13 @@ impl Codebase {
             .into_iter()
             .map(|l| l.mount)
             .collect();
-        // A code name an earlier upgrade removed that comes back: its users' `lib.removed`
-        // entries give way to the usual propagation. Back as the member they use, they are
-        // re-checked and leave todo if they check; back as another member, they move to it like
-        // the users of a changed name, or go to todo with the reason that gives.
-        let pending = todos(&self.conn).map_err(one)?;
-        let mut revived = Vec::new();
-        for (kind, n) in &up.added {
-            let reason = removed_reason(n, mount);
-            if kind.is_lockable() || !pending.iter().any(|(_, _, r)| *r == reason) {
-                continue;
-            }
-            let Some(was) = last_unbound(&self.conn, *kind, n).map_err(one)? else {
-                continue;
-            };
-            let now = new[&(*kind, n.clone())].0;
-            if was == now {
-                revived.push(now);
-            } else {
-                moved.push(Moved {
-                    kind: *kind,
-                    name: n.clone(),
-                    old: Some(was),
-                    new: now,
-                });
-            }
-        }
+        let (revive, renames) = self.revived(mount, &up.added, &new, &mounts).map_err(one)?;
         let mut todo = Vec::new();
         let cap = move_cap(&self.conn).map_err(one)?;
-        propagate_reviving(&self.conn, &mut moved, &mut todo, cap, &mounts, &revived)
-            .map_err(one)?;
+        propagate_reviving(
+            &self.conn, &mut moved, &mut todo, cap, &mounts, revive, &renames,
+        )
+        .map_err(one)?;
         // A dropped assumption about a definition that stayed: its users lose the claim (plan
         // A11). A changed or removed definition's users were handled above, and an assumption
         // kept or added is re-checked when the install defines it.

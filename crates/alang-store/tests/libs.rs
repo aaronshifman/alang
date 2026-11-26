@@ -1075,7 +1075,7 @@ fn reverting_an_upgrade_clears_the_todo_it_caused() {
     assert_eq!(c.libs().unwrap()[0].version, "1");
 }
 
-/// `mylib` at version 1 without `unbox`.
+/// `mylib` at version 2, without `unbox`.
 fn lib_without_unbox() -> Bundle {
     let mut dev = cb();
     dev.define("(namespace mylib.internal)\n(def dbl (fn (n) (* 2 n)))")
@@ -1088,7 +1088,7 @@ fn lib_without_unbox() -> Bundle {
     dev.pack("mylib", None, Some("2")).unwrap()
 }
 
-/// `mylib` at version 1 with `unbox` defined as `unbox_def`.
+/// `mylib` at `version`, with `unbox` defined as `unbox_def`.
 fn lib_with_unbox(unbox_def: &str, version: &str) -> Bundle {
     let mut dev = cb();
     dev.define("(namespace mylib.internal)\n(def dbl (fn (n) (* 2 n)))")
@@ -1119,6 +1119,100 @@ fn reverting_a_removal_clears_its_lib_removed_todo() {
     assert!(u.moved.is_empty(), "{u:?}");
     assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
     assert_eq!(c.view("boxed").unwrap().item.hash, boxed);
+}
+
+#[test]
+fn a_dry_run_of_a_reverted_removal_changes_nothing() {
+    let mut c = user();
+    c.upgrade("lib.mylib", &lib_without_unbox(), "t", false)
+        .unwrap();
+    let before = c.todo().unwrap();
+    c.upgrade("lib.mylib", &lib_v("(* 2 n)", "", "1"), "t", true)
+        .unwrap();
+    assert_eq!(c.todo().unwrap(), before);
+}
+
+/// `c` with `mylib` at `lib.mylib` and `lib.other`, `ua` and `ub` using each one's `unbox`
+/// (`ub` through `ub_body`), and `unbox` removed from both.
+fn two_mounts(ub_body: &str) -> Codebase {
+    let mut c = installed(&lib_v("(* 2 n)", "", "1"), None);
+    c.install(&lib_v("(* 2 n)", "", "1"), Some("lib.other"), "t")
+        .unwrap();
+    c.define(&format!(
+        "(def ua (lib.mylib.unbox (lib.mylib.MkBox 3)))\n(def ub {ub_body})"
+    ))
+    .unwrap();
+    for mount in ["lib.mylib", "lib.other"] {
+        c.upgrade(mount, &lib_without_unbox(), "t", false).unwrap();
+    }
+    c
+}
+
+fn stored_todo(c: &Codebase) -> Vec<(String, String)> {
+    c.todo()
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.name, t.reason))
+        .collect()
+}
+
+#[test]
+fn a_reverted_removal_leaves_another_mounts_users_alone() {
+    let other = (
+        "ub".to_string(),
+        "lib.removed: `lib.other.unbox` was removed from `lib.other`".to_string(),
+    );
+    // `ub` shares no group with `ua`, and when it does (the same code under another mount).
+    for ub in [
+        "(+ 0 (lib.other.unbox (lib.other.MkBox 3)))",
+        "(lib.other.unbox (lib.other.MkBox 3))",
+    ] {
+        for dry_run in [true, false] {
+            let mut c = two_mounts(ub);
+            let u = c
+                .upgrade("lib.mylib", &lib_v("(* 2 n)", "", "1"), "t", dry_run)
+                .unwrap();
+            assert!(u.todo.is_empty(), "{ub}: {u:?}");
+            if !dry_run {
+                assert_eq!(stored_todo(&c), std::slice::from_ref(&other), "{ub}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_user_of_a_name_still_removed_keeps_its_reason() {
+    // `both` uses `unbox` and `twice`; both go, only `unbox` comes back.
+    let mut c = installed(&lib_v("(* 2 n)", "", "1"), None);
+    c.define("(def both (twice (unbox (MkBox 3))))").unwrap();
+    let mut dev = cb();
+    dev.define("(namespace mylib)\n(data Box (MkBox Int))")
+        .unwrap();
+    c.upgrade(
+        "lib.mylib",
+        &dev.pack("mylib", None, Some("2")).unwrap(),
+        "t",
+        false,
+    )
+    .unwrap();
+    let before = stored_todo(&c);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(before[0].1.starts_with("lib.removed: "), "{before:?}");
+    let mut dev = cb();
+    dev.define(
+        "(namespace mylib)\n(data Box (MkBox Int))\n(def unbox (fn (b) (match b ((MkBox n) n))))",
+    )
+    .unwrap();
+    c.upgrade(
+        "lib.mylib",
+        &dev.pack("mylib", None, Some("3")).unwrap(),
+        "t",
+        false,
+    )
+    .unwrap();
+    let after = stored_todo(&c);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(after[0].1.starts_with("lib.removed: "), "{after:?}");
 }
 
 #[test]

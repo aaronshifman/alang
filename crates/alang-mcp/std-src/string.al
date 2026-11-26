@@ -290,7 +290,8 @@
                         (if (eq (from-int -42) "-42")
                             (eq (from-int internal.int-min) "-4611686018427387904")
                             false) false))))
-(def from-int (fn (n) (show n)))
+; Annotated: inferred, (show n) would take any type.
+(def from-int : (-> Int String) (fn (n) (show n)))
 
 ; n folded onto 0.. (n < 0 maps to -1 - n), so it never overflows when negated.
 (def internal.natural (fn (n) (if (< n 0) (- -1 n) n)))

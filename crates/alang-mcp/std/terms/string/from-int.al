@@ -1,2 +1,2 @@
 (namespace string)
-(def from-int (fn (n) (show n)))
+(def from-int : (-> Int String) (fn (n) (show n)))

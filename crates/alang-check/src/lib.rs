@@ -14,6 +14,7 @@ mod replay;
 pub mod rng;
 mod run;
 pub mod shrink;
+pub mod smtval;
 pub mod vacuity;
 pub mod val;
 

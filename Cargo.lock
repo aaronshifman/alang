@@ -20,6 +20,7 @@ version = "0.1.0"
 dependencies = [
  "alang-interp",
  "alang-lower",
+ "alang-smt",
  "alang-store",
  "alang-syntax",
  "alang-types",

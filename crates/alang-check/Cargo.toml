@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 alang-interp = { path = "../alang-interp" }
 alang-lower = { path = "../alang-lower" }
+alang-smt = { path = "../alang-smt" }
 alang-store = { path = "../alang-store" }
 alang-syntax = { path = "../alang-syntax" }
 alang-types = { path = "../alang-types" }

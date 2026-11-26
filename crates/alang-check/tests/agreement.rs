@@ -1,0 +1,346 @@
+//! The encoding-agreement suite (spec §8, plan A12): the trust base of `proved`. Every row is a
+//! closed first-order term evaluated by the interpreter and by the solver; they must agree.
+//! A disagreement is an encoder (or decoder) bug: fix the encoding, never the row.
+
+use std::time::Duration;
+
+use alang_check::generate::Gen;
+use alang_check::rng::Rng;
+use alang_check::smtval::to_val;
+use alang_smt::{Answer, Query, Solver, decode, encode, mono};
+use alang_store::Codebase;
+use alang_syntax::{INT_MAX, INT_MIN};
+use alang_types::Ty;
+
+const DEFS: &str = "(data (List a) (Nil) (Cons a (List a)))
+(data Shape (Dot) (Circle Int) (Rect Int Int))
+(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool)))
+  (Add : (-> (Expr Int) (Expr Int) (Expr Int))) (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a))))
+  (Same : (-> (Expr Int) (Expr Int) (Expr Bool))))
+(def ev : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((BoolE b) b) ((Add x y) (+ (ev x) (ev y)))
+  ((If c a b) (if (ev c) (ev a) (ev b))) ((Same x y) (eq (ev x) (ev y))))))
+(def ev-int : (-> (Expr Int) Int) (fn (e) (match e ((Lit n) n) ((Add x y) (+ (ev-int x) (ev-int y))) ((If c a b) (if (ev c) (ev-int a) (ev-int b))))))
+(data Tree (Node Int Forest))
+(data Forest (FNil) (FCons Tree Forest))
+(def tsize (fn (t) (match t ((Node _ f) (+ 1 (fsize f))))))
+(def fsize (fn (f) (match f ((FNil) 0) ((FCons t r) (+ (tsize t) (fsize r))))))
+(def is-even (fn (n) (match n ((Nil) true) ((Cons _ r) (is-odd r)))))
+(def is-odd (fn (n) (match n ((Nil) false) ((Cons _ r) (is-even r)))))
+(def second (fn (xs) (match xs ((Cons _ (Cons y _)) y) (_ -1))))
+(def pick (fn (xs) (match xs ((Cons 0 _) 100) ((Cons _ (Cons -4611686018427387904 _)) 200) ((Cons n (Nil)) n) (_ 300))))
+(def lits (fn (c b) (match c (#\\a (if b 1 2)) (#\\z 3) (_ (match b (true 4) (false 5))))))
+(def order (fn (p) (match p ((Pair (Pair a b) (Cons c (Cons d _))) (- (- a b) (- c d))) (_ 0))))
+(def abs (fn (x) (if (< x 0) (- 0 x) x)))
+(def gcd (fn (a b) (if (eq b 0) (abs a) (gcd b (% a b)))))
+(assume-total gcd)
+(def safe-div (fn (a b) (if (eq b 0) 0 (/ a b))))";
+
+/// Rows: closed expressions. Int edges use INT_MIN = -4611686018427387904,
+/// INT_MAX = 4611686018427387903. Chars are written as themselves (the reader has no
+/// code-point escape), so the boundary rows splice them in with `\u{…}`.
+const ROWS: &[&str] = &[
+    // Int edges and wrapping
+    "4611686018427387903",
+    "-4611686018427387904",
+    "(+ 4611686018427387903 1)",
+    "(- -4611686018427387904 1)",
+    "(- 0 -4611686018427387904)",
+    "(* 4611686018427387903 2)",
+    "(* -4611686018427387904 -1)",
+    "(* 3037000499 3037000499)",
+    "(* 2147483648 2147483648)",
+    "(* -4611686018427387904 2)",
+    "(* 4611686018427387903 4611686018427387903)",
+    "(* -3 5)",
+    // / and % in every sign combination, and the overflow case
+    "(/ 7 2)",
+    "(/ -7 2)",
+    "(/ 7 -2)",
+    "(/ -7 -2)",
+    "(% 7 2)",
+    "(% -7 2)",
+    "(% 7 -2)",
+    "(% -7 -2)",
+    "(/ -4611686018427387904 -1)",
+    "(% -4611686018427387904 -1)",
+    "(/ -4611686018427387904 1)",
+    "(/ -4611686018427387904 2)",
+    "(% -4611686018427387904 3)",
+    "(/ 4611686018427387903 -1)",
+    "(/ 4611686018427387903 -4611686018427387904)",
+    "(% 4611686018427387903 -4611686018427387904)",
+    "(/ -4611686018427387904 -4611686018427387904)",
+    "(/ 0 -5)",
+    "(% 0 -5)",
+    "(/ 6 3)",
+    "(% -6 3)",
+    "(< -4611686018427387904 4611686018427387903)",
+    "(< 4611686018427387903 -4611686018427387904)",
+    "(<= -1 -1)",
+    "(> -1 -4611686018427387904)",
+    "(>= -1 0)",
+    "(compare -4611686018427387904 4611686018427387903)",
+    "(compare -1 0)",
+    "(compare 7 7)",
+    // Char bounds and unsigned compare
+    "(char->int #\\a)",
+    "(char->int (the Char #\\\u{10FFFF}))",
+    "(char->int #\\\u{D7FF})",
+    "(char->int #\\\u{E000})",
+    "(char->int #\\\u{0})",
+    "(compare #\\a #\\b)",
+    "(compare #\\\u{E000} #\\\u{D7FF})",
+    "(compare #\\\u{10FFFF} #\\a)",
+    "(compare #\\\u{0} #\\\u{10FFFF})",
+    "(< (char->int #\\\u{10FFFF}) 0)",
+    "#\\\u{10FFFF}",
+    "#\\\u{E000}",
+    "(eq #\\\u{D7FF} #\\\u{E000})",
+    // Bool and Unit
+    "(compare false true)",
+    "(compare true false)",
+    "(compare true true)",
+    "(compare unit unit)",
+    "(eq unit unit)",
+    "(not (eq true false))",
+    "unit",
+    // ADTs, nested and literal patterns, binder order
+    "(match (Cons 1 (Cons 2 (Nil))) ((Cons a (Cons b _)) (- a b)) (_ 0))",
+    "(match (Cons 1 (Cons 2 (Cons 3 (Nil)))) ((Cons a (Cons b (Cons c _))) (- (- a b) c)) (_ 0))",
+    "(second (Cons 1 (Nil)))",
+    "(second (Cons 1 (Cons 2 (Nil))))",
+    "(match (Rect 3 4) ((Dot) 0) ((Circle r) r) ((Rect w h) (- w h)))",
+    "(match (Circle 3) ((Rect w h) (- w h)) (_ 9))",
+    "(match (Pair 3 4) ((Pair a b) (- a b)))",
+    "(order (Pair (Pair 10 3) (Cons 5 (Cons 1 (Nil)))))",
+    "(order (Pair (Pair 10 3) (Cons 5 (Nil))))",
+    "(pick (Cons 0 (Cons -4611686018427387904 (Nil))))",
+    "(pick (Cons 7 (Cons -4611686018427387904 (Nil))))",
+    "(pick (Cons 7 (Nil)))",
+    "(pick (Cons 7 (Cons 4611686018427387903 (Nil))))",
+    "(pick (Nil))",
+    "(lits #\\a true)",
+    "(lits #\\a false)",
+    "(lits #\\z true)",
+    "(lits #\\q true)",
+    "(lits #\\q false)",
+    "(match 5 (0 1) (5 2) (_ 3))",
+    "(match -4611686018427387904 (-4611686018427387904 1) (_ 2))",
+    "(match (Some (Some 3)) ((Some (None)) 1) ((Some (Some n)) n) ((None) 0))",
+    "(match (Cons unit (Nil)) ((Cons unit (Nil)) 1) (_ 2))",
+    // GADTs, including instances that drop constructors
+    "(ev (If (Same (Lit 1) (Add (Lit 0) (Lit 1))) (Add (Lit 40) (Lit 2)) (Lit 0)))",
+    "(ev (Same (Lit 1) (Lit 2)))",
+    "(ev (If (BoolE false) (BoolE false) (Same (Lit 3) (Lit 3))))",
+    "(ev-int (If (Same (Lit 2) (Lit 2)) (Lit 7) (Lit 8)))",
+    "(ev-int (Add (Lit 4611686018427387903) (Lit 1)))",
+    "(If (BoolE true) (Lit 1) (Lit 2))",
+    // eq / compare on nested data, in constructor declaration order
+    "(compare (Circle 5) (Rect 0 0))",
+    "(compare (Rect 1 9) (Rect 2 0))",
+    "(compare (Rect 2 0) (Rect 1 9))",
+    "(compare (Rect 1 9) (Rect 1 10))",
+    "(compare (Dot) (Circle 0))",
+    "(compare (Rect 0 0) (Dot))",
+    "(compare (Circle -1) (Circle 1))",
+    "(compare (Cons 1 (Nil)) (Cons 1 (Cons 0 (Nil))))",
+    "(compare (Cons -1 (Nil)) (Cons 1 (Nil)))",
+    "(compare (Nil) (Cons 1 (Nil)))",
+    "(compare (Cons -4611686018427387904 (Nil)) (Cons 4611686018427387903 (Nil)))",
+    "(eq (Cons (Pair 1 #\\x) (Nil)) (Cons (Pair 1 #\\x) (Nil)))",
+    "(eq (Cons (Pair 1 #\\x) (Nil)) (Cons (Pair 1 #\\y) (Nil)))",
+    "(compare (Pair 1 #\\x) (Pair 1 #\\y))",
+    "(compare (Pair 2 #\\a) (Pair 1 #\\z))",
+    "(compare (Pair #\\\u{10FFFF} 0) (Pair #\\a 0))",
+    "(compare (Some 0) (None))",
+    "(compare (None) (Some 0))",
+    "(compare (Some false) (Some true))",
+    "(eq (Some (Cons 1 (Nil))) (Some (Cons 1 (Nil))))",
+    "(compare (Node 1 (FCons (Node 2 (FNil)) (FNil))) (Node 1 (FNil)))",
+    "(compare (Node 1 (FNil)) (Node 0 (FCons (Node 2 (FNil)) (FNil))))",
+    "(eq (Node 1 (FCons (Node 2 (FNil)) (FNil))) (Node 1 (FCons (Node 2 (FNil)) (FNil))))",
+    // mutual recursion (functions and data)
+    "(tsize (Node 1 (FCons (Node 2 (FNil)) (FCons (Node 3 (FNil)) (FNil)))))",
+    "(is-even (Cons 1 (Cons 2 (Cons 3 (Nil)))))",
+    "(is-odd (Cons 1 (Cons 2 (Cons 3 (Nil)))))",
+    "(is-even (Nil))",
+    // let, if, values out
+    "(let ((x 5) (y (* x x))) (if (> y 20) (Cons y (Nil)) (Nil)))",
+    "(let ((x 1)) (let ((x 2) (y x)) (- x y)))",
+    "(Pair (Cons #\\z (Nil)) (Some unit))",
+    "(Cons (Pair -4611686018427387904 #\\\u{10FFFF}) (Nil))",
+    "(Node 1 (FCons (Node 2 (FNil)) (FNil)))",
+    // division under definedness (Task 5b's rows): std's gcd, abs and a guarded division
+    "(gcd 12 18)",
+    "(gcd -12 18)",
+    "(gcd 12 -18)",
+    "(gcd 0 0)",
+    "(gcd -4611686018427387904 0)",
+    "(gcd -4611686018427387904 -1)",
+    "(gcd 4611686018427387903 -4611686018427387904)",
+    "(abs -4611686018427387904)",
+    "(safe-div -4611686018427387904 -1)",
+    "(safe-div 7 0)",
+    "(safe-div -7 2)",
+    "(% (safe-div 9 2) -3)",
+];
+
+/// Generous: these queries are easy, the limit only guards against a hang under load.
+const EASY: Duration = Duration::from_secs(30);
+
+/// Runs `f` on a thread with the stack mono and the encoder need (`alang_smt::STACK`).
+fn on_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(alang_smt::STACK)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn codebase() -> Codebase {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(DEFS).unwrap_or_else(|d| panic!("{d:?}"));
+    c
+}
+
+fn interp(c: &Codebase, src: &str) -> String {
+    let r = alang_interp::eval(c, src, &alang_interp::Config::default())
+        .unwrap_or_else(|d| panic!("{src}: {d:?}"));
+    match r.outcome {
+        alang_interp::EvalOutcome::Value(v) => v,
+        o => panic!("{src}: {o:?}"),
+    }
+}
+
+/// The closed expression `src` as the solver evaluates it, shown as alang source.
+fn smt(c: &Codebase, s: &mut Solver, src: &str) -> String {
+    let cx = c.eval_context().unwrap();
+    // The same front end as `eval`: parse, resolve, check, convert.
+    let (directives, e) = alang_syntax::parse_eval(src).unwrap();
+    let e = cx.resolve_expr(&directives, &e).unwrap();
+    let def = cx.convert(&cx.check_expr(&e).unwrap()).unwrap();
+    let p = mono::closed(c, &def).unwrap_or_else(|n| panic!("{src}: not in the fragment: {}", n.0));
+    let enc = encode::encode(&p, Default::default());
+    let r = s.query(
+        &Query {
+            script: enc.decls.clone(),
+            values: vec![enc.entry.clone()],
+        },
+        EASY,
+    );
+    assert_eq!(r.answer, Answer::Sat, "{src}");
+    let v = decode::decode(&p, &enc, &p.ret, &r.values.unwrap()[0])
+        .unwrap_or_else(|m| panic!("{src}: {m}"));
+    let text = to_val(&cx, &v).unwrap().source();
+    if p.ret == mono::MTy::Bool {
+        // The solver's reasoning, not only its evaluator, agrees (A12).
+        let r = s.query(
+            &Query {
+                script: format!("{}(assert (not (= {} {})))\n", enc.decls, enc.entry, text),
+                values: vec![],
+            },
+            EASY,
+        );
+        assert_eq!(r.answer, Answer::Unsat, "{src}");
+    }
+    text
+}
+
+#[test]
+fn interpreter_and_solver_agree_on_the_corpus() {
+    let Some(spec) = alang_smt::test_solver() else {
+        return;
+    };
+    on_stack(move || {
+        let mut s = Solver::start(&spec).unwrap();
+        let c = codebase();
+        for row in ROWS {
+            assert_eq!(smt(&c, &mut s, row), interp(&c, row), "row {row}");
+        }
+    });
+}
+
+/// `name`'s type `args…`.
+fn con(name: &str, args: Vec<Ty>) -> Ty {
+    Ty::Con(name.into(), args)
+}
+
+#[test]
+fn interpreter_and_solver_agree_on_generated_inputs() {
+    let Some(spec) = alang_smt::test_solver() else {
+        return;
+    };
+    on_stack(move || {
+        let mut s = Solver::start(&spec).unwrap();
+        let c = codebase();
+        let cx = c.eval_context().unwrap();
+        let list = |t: Ty| con("List", vec![t]);
+        let pair_ic = con("Pair", vec![Ty::int(), Ty::char()]);
+        let roots = vec![
+            list(pair_ic.clone()),
+            con("Shape", vec![]),
+            con("Option", vec![Ty::bool()]),
+            con("Tree", vec![]),
+            list(Ty::int()),
+            Ty::int(),
+        ];
+        let g = Gen::new(cx.env(), cx.resolver(), &roots);
+        let gen_args = |t: &Ty, n: usize, i: u64| -> Vec<String> {
+            let mut rng = Rng::new(i);
+            (0..n)
+                .map(|k| {
+                    let size = ((i as u32) * 7 + k as u32) % 31;
+                    g.value(&mut rng, t, size).unwrap().source()
+                })
+                .collect()
+        };
+        let mut agree = |row: String| {
+            assert_eq!(smt(&c, &mut s, &row), interp(&c, &row), "row {row}");
+        };
+        // Structural compare and eq on generated data.
+        for t in &roots[..4] {
+            for i in 0..64 {
+                let ab = gen_args(t, 2, i);
+                agree(format!("(compare {} {})", ab[0], ab[1]));
+                agree(format!("(eq {} {})", ab[0], ab[1]));
+                // A value against itself: equal, compare 0.
+                agree(format!("(compare {} {})", ab[0], ab[0]));
+            }
+        }
+        // Int arithmetic on generated Ints and on every pair of edge values.
+        let int_rows = |a: &str, b: &str| {
+            let mut rows: Vec<String> = ["+", "-", "*", "<"]
+                .iter()
+                .map(|op| format!("({op} {a} {b})"))
+                .collect();
+            if b != "0" {
+                rows.push(format!("(/ {a} {b})"));
+                rows.push(format!("(% {a} {b})"));
+            }
+            rows
+        };
+        for i in 0..64 {
+            let ab = gen_args(&Ty::int(), 2, i);
+            for row in int_rows(&ab[0], &ab[1]) {
+                agree(row);
+            }
+        }
+        let edges = [INT_MIN, INT_MIN + 1, -2, -1, 0, 1, 2, INT_MAX - 1, INT_MAX];
+        for a in edges {
+            for b in edges {
+                for row in int_rows(&a.to_string(), &b.to_string()) {
+                    agree(row);
+                }
+            }
+        }
+        // Recursive functions on generated data.
+        for i in 0..64 {
+            let t = gen_args(&roots[3], 1, i);
+            agree(format!("(tsize {})", t[0]));
+            let xs = gen_args(&roots[4], 1, i);
+            agree(format!("(is-even {})", xs[0]));
+            agree(format!("(second {})", xs[0]));
+        }
+    });
+}

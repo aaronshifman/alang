@@ -1289,3 +1289,74 @@ fn effectful_multi_argument_arrows_with_user_labels_print_flat() {
         }
     }
 }
+
+/// The type of `name` in `src`, which must check.
+fn type_of(src: &str, name: &str) -> String {
+    types(src)
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("{src}: no {name}"))
+        .1
+}
+
+const LOG: &str = "(effect Log (log : (-> Int)))\n";
+
+#[test]
+fn a_copied_latent_row_keeps_its_tail_variable() {
+    // H39 review, hole8: `a` calls its argument `f`, so `a`'s row ends in `f`'s row variable.
+    // A use of `a` under a handle must include that variable, not only `a`'s labels, or `b`
+    // drops `f`'s effects and `main` runs `log` unhandled.
+    let src = format!(
+        "{FAIL}{LOG}(def a (fn (f n) (if (<= n 0) (f unit) (handle (b f (- n 1)) (fail (k) 0)))))\n\
+         (def b (fn (f n) (handle (a f n) (fail (k) 0))))\n\
+         (def main (fn () (b (fn (u) (log)) 2)))"
+    );
+    assert_eq!(
+        type_of(&src, "b"),
+        "(forall (e) (-> (-> Unit (! [div | e] Int)) Int (! [div | e] Int)))"
+    );
+    assert_eq!(type_of(&src, "main"), "(-> Unit (! [div Log] Int))");
+    // hole5: the same through a member that also asks, handled by `main`.
+    let src = format!(
+        "{FAIL}{ASK}{LOG}(def a (fn (f n) (let ((z (ask))) (if (<= n 0) (f unit) (b f (- n 1))))))\n\
+         (def b (fn (f n) (handle (a f n) (fail (k) 0))))\n\
+         (def main (fn () (handle (b (fn (u) (log)) 2) (ask (k) (k 1)))))"
+    );
+    assert_eq!(type_of(&src, "main"), "(-> Unit (! [div Log] Int))");
+    // hole3: a builtin leaks the same way.
+    let src = format!(
+        "{FAIL}{ASK}(def a (fn (f n) (let ((z (ask))) (if (<= n 0) (f unit) (b f (- n 1))))))\n\
+         (def b (fn (f n) (handle (a f n) (fail (k) 0))))\n\
+         (def main (fn () (handle (b (fn (u) (let ((p (println \"hi\"))) 1)) 2) (ask (k) (k 1)))))"
+    );
+    assert_eq!(type_of(&src, "main"), "(-> Unit (! [io exn div] Int))");
+}
+
+#[test]
+fn a_copied_latent_row_of_an_annotated_member_keeps_its_tail_variable() {
+    // hole1 and hole2: `m`'s annotated row is `[div | e]`; `w` uses it under a handle. `m`
+    // calls `w` with its own rigid `e`, which reaches `w`'s monomorphic type and is closed, so
+    // `w` takes only a pure `f`: an effectful argument is refused, never dropped.
+    let m = "(def m : (forall (e) (-> (-> Unit (! e Int)) Int (! [div | e] Int))) \
+             (fn (f n) (if (<= n 0) (f unit) (w f n))))\n\
+             (def w (fn (f n) (match (handle (Some (m f (- n 1))) (fail (k) (None))) ((None) 0) ((Some x) (+ x 1)))))\n";
+    assert_eq!(
+        type_of(&format!("{FAIL}{m}"), "w"),
+        "(-> (-> Unit Int) Int (! [div] Int))"
+    );
+    assert_eq!(
+        errors(&format!(
+            "{FAIL}{ASK}{m}(def main (fn () (w (fn (u) (ask)) 3)))"
+        )),
+        pairs(&[("type.effect_mismatch", "main/body/fn-body/arg[0]/fn-body")])
+    );
+    assert_eq!(
+        errors(&format!(
+            "{FAIL}{m}(def main (fn () (w (fn (u) (let ((p (println \"hi\"))) 1)) 3)))"
+        )),
+        pairs(&[(
+            "type.effect_mismatch",
+            "main/body/fn-body/arg[0]/fn-body/bind[0]"
+        )])
+    );
+}

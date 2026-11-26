@@ -683,18 +683,26 @@ fn check_inferred(
     }
 }
 
-/// Makes the copy of a member's latent row at a use include the row's tail (H39): the labels
-/// it lacks go into its flexible tail, bound on its own as for evaluation rows, and arguments
-/// of a label both name are unified. A tail that became rigid must end the copy too (as
-/// `include_row` requires). Then the copy's builtin labels go back into the tail, so builtins
-/// are shared as before and only user labels are included one way. Whether anything was added.
+/// Makes the copy of a member's latent row at a use include the row (H39): `copy ⊇ tail`, as
+/// row subsumption. Arguments of a label both name are unified. Then, by the two rows' final
+/// tails:
+/// - the copy's tail is flexible: it is bound to `[missing | the row's final tail]`, so the copy
+///   holds the row's tail *variable* (a parameter's row, an instance's row) and not only its
+///   labels, while the row gets none of the copy's extra labels;
+/// - the copy's tail is closed or rigid and the row's is flexible: the row can't stay open
+///   under it, so the row's tail becomes the copy's tail, with the copy's builtins the row
+///   lacks (builtins are shared, as before H39; user labels are not). A label the copy lacks
+///   is `type.effect_mismatch`;
+/// - both are fixed: they must be the same, with nothing missing.
+///
+/// Whether anything was bound.
 fn include_latent(
     ck: &mut Checker,
     tail: &Ty,
     copy: &Ty,
     path: &AstPath,
 ) -> Result<bool, Diagnostic> {
-    let (want, want_user, rigid) = ck.tvs.row_parts(tail);
+    let (_, want_user, _) = ck.tvs.row_parts(tail);
     let (_, have_user, _) = ck.tvs.row_parts(copy);
     for w in &want_user {
         if let Some(h) = have_user.iter().find(|h| h.name == w.name) {
@@ -703,34 +711,43 @@ fn include_latent(
             }
         }
     }
+    let (want, want_user, want_tail) = ck.tvs.row_parts(tail);
     let (have, have_user, copy_tail) = ck.tvs.row_parts(copy);
+    let want = RowLabels::new(want, want_user);
     let have = RowLabels::new(have, have_user);
-    let missing = RowLabels::new(want, want_user).minus(&have);
-    let rigid = match rigid {
-        Some(t @ Ty::Skolem(..)) => Some(t),
-        _ => None,
-    };
-    if missing.is_empty() && (rigid.is_none() || copy_tail == rigid) {
+    let missing = want.minus(&have);
+    if missing.is_empty() && (want_tail.is_none() || copy_tail == want_tail) {
         return Ok(false);
     }
-    match (rigid, copy_tail) {
-        (Some(sk), _) => {
-            ck.eff = copy.clone();
-            ck.level = 0;
-            ck.unify_effect(&have.union(&missing).into_row(Some(sk)), path)?;
-        }
-        (None, Some(Ty::Var(v))) => {
-            let level = ck.tvs.level(v);
-            let rest = ck.tvs.fresh_row(level);
-            ck.eff = Ty::Var(v);
+    match (copy_tail, want_tail) {
+        (Some(Ty::Var(c)), want_tail) => {
+            let level = ck.tvs.level(c);
+            let rest = match want_tail {
+                Some(t) => t,
+                None => ck.tvs.fresh_row(level),
+            };
+            ck.eff = Ty::Var(c);
             ck.level = level;
             ck.unify_effect(&missing.into_row(Some(rest)), path)?;
         }
-        (None, _) => {
+        (copy_tail, Some(Ty::Var(t))) if missing.is_empty() => {
+            let level = ck.tvs.level(t);
+            ck.eff = Ty::Var(t);
+            ck.level = level;
+            // Only builtins are shared back (H39): a user label the copy has and the row
+            // lacks (a `handle` around the use) stays out of the row.
+            let back = have.builtin.minus(want.builtin);
+            ck.unify_effect(&RowLabels::new(back, vec![]).into_row(copy_tail), path)?;
+        }
+        (_, want_tail) => {
+            // Reports the mismatch: the copy can't take what it lacks.
             ck.eff = copy.clone();
             ck.level = 0;
-            let rest = ck.tvs.fresh_row(0);
-            ck.unify_effect(&missing.into_row(Some(rest)), path)?;
+            let rest = match want_tail {
+                Some(t) => t,
+                None => ck.tvs.fresh_row(0),
+            };
+            ck.unify_effect(&have.union(&missing).into_row(Some(rest)), path)?;
         }
     }
     Ok(true)
@@ -870,13 +887,25 @@ fn close_group(
     // group's uses.
     task_row_fixpoint(ck, &names, failed, errs);
     // Collapsing can grow a member's own latent row (when it is a task row): its uses must
-    // still include it (H39). Copies only grow, so this is a backstop.
-    for (i, (tail, copy, path)) in latent.iter().enumerate() {
-        if !bad_latent.contains(&i)
-            && let Err(e) = include_latent(ck, tail, copy, path)
-                .and_then(|_| share_builtins(ck, tail, copy, path))
-        {
-            errs.push(e);
+    // still include it (H39). Repeated until nothing changes, as above.
+    loop {
+        let mut changed = false;
+        for (i, (tail, copy, path)) in latent.iter().enumerate() {
+            if bad_latent.contains(&i) {
+                continue;
+            }
+            match include_latent(ck, tail, copy, path)
+                .and_then(|a| Ok(share_builtins(ck, tail, copy, path)? | a))
+            {
+                Ok(c) => changed |= c,
+                Err(e) => {
+                    errs.push(e);
+                    bad_latent.insert(i);
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
     ck.eff = saved_eff;

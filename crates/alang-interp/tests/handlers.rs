@@ -293,3 +293,20 @@ fn a_tail_resume_does_not_count_the_frame_it_replaces() {
         "eval.stack_overflow"
     );
 }
+
+/// H39 review, hole8: `a`'s row ends in its argument's row; a use of `a` under a `handle`
+/// must keep that row, so `main`'s `log` is in its type and an unhandled `main` is refused
+/// by the checker instead of faulting at run time.
+const HOLE8: &str = "(effect Fail (fail : (-> Unit)))\n(effect Log (log : (-> Int)))\n\
+    (def a (fn (f n) (if (<= n 0) (f unit) (handle (b f (- n 1)) (fail (k) 0)))))\n\
+    (def b (fn (f n) (handle (a f n) (fail (k) 0))))\n\
+    (def main (fn () (b (fn (u) (log)) 2)))\n";
+
+#[test]
+fn an_argument_performed_under_a_handle_around_a_recursive_call_is_not_dropped() {
+    assert_eq!(
+        run(HOLE8, "(main)").unwrap_err().code,
+        "type.unhandled_effect"
+    );
+    assert_eq!(run(HOLE8, "(handle (main) (log (k) (k 5)))").unwrap(), "5");
+}

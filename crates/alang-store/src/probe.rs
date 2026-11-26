@@ -18,6 +18,7 @@ use crate::props::property_expr;
 use crate::srcmap::{Seg, SourceMap, path_at, replace_at};
 
 /// Where a frame is: in a stored member, or in the evaluated expression (its source and HIR).
+#[derive(Clone, Copy)]
 pub enum ProbeAt<'a> {
     Member(Hash, u32),
     Entry(&'a str, &'a HDef),
@@ -39,6 +40,24 @@ pub struct Probe {
     /// row variable) is not included; those are caught when they happen (`Machine.guard`).
     /// Never `io` or `async`: `debug_probe` refuses those.
     pub effects: Labels,
+}
+
+/// A probe's type error that involves the frame definition's own type variables, which are
+/// rigid in the probe (A13): `Codebase::debug_polymorphic`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Polymorphic {
+    /// The frame's definition, as its stored source names it.
+    pub def: String,
+    /// Its quantified type variables that the error mentions.
+    pub vars: Vec<String>,
+    /// The locals in scope whose type mentions one of `vars`, outermost first.
+    pub locals: Vec<String>,
+}
+
+/// The identifiers in printed type `t`: `(-> a (List b))` gives `->`, `a`, `List`, `b`.
+fn type_words(t: &str) -> impl Iterator<Item = &str> {
+    t.split(|c: char| c.is_whitespace() || "()[]{},|".contains(c))
+        .filter(|w| !w.is_empty())
 }
 
 /// The name the probe binds EXPR to. `%` is not valid in source, so it clashes with nothing.
@@ -385,6 +404,66 @@ impl Codebase {
             scope,
             type_text,
             effects,
+        })
+    }
+
+    /// Why `d`, a `debug_probe` error at the same frame, may surprise: it mentions a type
+    /// variable the frame's definition is quantified over (a skolem in the probe, A13), though
+    /// at run time the frame has a concrete instance of it. The variables, and the locals in
+    /// scope whose type mentions them. `None` when it mentions none, or the frame is not in a
+    /// definition.
+    pub fn debug_polymorphic(
+        &self,
+        cx: &EvalContext,
+        at: ProbeAt,
+        node: NodeId,
+        d: &Diagnostic,
+    ) -> Option<Polymorphic> {
+        let ProbeAt::Member(h, i) = at else {
+            return None;
+        };
+        let Ok(Checkable::Def(def)) = self.checkable(cx, h, i) else {
+            return None;
+        };
+        let Some(alang_syntax::Type::Forall(quantified, _)) = &def.ann else {
+            return None;
+        };
+        let mentions = |t: &str, v: &str| type_words(t).any(|w| w == v);
+        let vars: Vec<String> = quantified
+            .iter()
+            .filter(|v| {
+                [&d.expected, &d.actual]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| mentions(t, v))
+            })
+            .cloned()
+            .collect();
+        if vars.is_empty() {
+            return None;
+        }
+        // Each local's type, as `debug_eval` of its name reports it. An inner binder shadows
+        // an outer one of the same name, so each name is probed once.
+        let map = self.source_map(&h, i).ok()?;
+        if node as usize >= map.len() {
+            return None;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for (_, n) in map.scope(map.outermost(node)) {
+            names.retain(|m| *m != n);
+            names.push(n);
+        }
+        let locals = names
+            .into_iter()
+            .filter(|n| {
+                self.debug_probe(cx, at, node, n)
+                    .is_ok_and(|p| vars.iter().any(|v| mentions(&p.type_text, v)))
+            })
+            .collect();
+        Some(Polymorphic {
+            def: def.name,
+            vars,
+            locals,
         })
     }
 

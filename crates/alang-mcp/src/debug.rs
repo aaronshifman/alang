@@ -17,7 +17,7 @@ use alang_interp::debug::{
     DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop, TaskFrames,
 };
 use alang_interp::{Budget, CapturedIo, Config, Halt, Link, Phase, prepare, prepare_extension};
-use alang_store::{HDef, ProbeAt};
+use alang_store::{HDef, Polymorphic, ProbeAt};
 use alang_syntax::{Diagnostic, parse_eval};
 use serde_json::{Value, json};
 
@@ -714,7 +714,23 @@ fn eval_prepare(
             .map_err(|d| DebugError::Diagnostics(one(d)))?;
         let probe = cb
             .debug_probe(&cx, at, site.node, &p.expr)
-            .map_err(DebugError::Diagnostics)?;
+            .map_err(|mut ds| {
+                for d in ds.iter_mut().filter(|d| d.code == "type.mismatch") {
+                    if let Some(poly) = cb.debug_polymorphic(&cx, at, site.node, d) {
+                        let held = s.frames().ok().and_then(|ts| {
+                            let t = ts.into_iter().find(|t| t.task == site.task)?;
+                            t.frames.into_iter().find(|f| f.index == site.frame)
+                        });
+                        let hint =
+                            polymorphic_hint(&poly, &held.map(|f| f.locals).unwrap_or_default());
+                        d.hint = Some(match d.hint.take() {
+                            Some(h) => format!("{hint}; {h}"),
+                            None => hint,
+                        });
+                    }
+                }
+                DebugError::Diagnostics(ds)
+            })?;
         let base = s.program().clone();
         let ext = prepare_extension(
             cb,
@@ -736,6 +752,39 @@ fn eval_prepare(
     });
     let run = debug.settle(p.session, r)?;
     Ok((cell, run))
+}
+
+/// The hint for a probe's type mismatch on the frame's own type variables: the type
+/// `debug_eval` checks with is the paused definition's, and what the locals hold (`held`, as
+/// `debug_frames` prints them).
+fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)]) -> String {
+    let tick = |xs: &[String]| xs.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>();
+    let (def, vars) = (&poly.def, tick(&poly.vars).join(", "));
+    let advice = "read values with `debug_frames`, or break in a caller where the type is concrete";
+    // The innermost binding of a name is the one in scope.
+    let value = |n: &str| held.iter().rev().find(|(m, _)| m == n).map(|(_, v)| v);
+    match poly.locals.as_slice() {
+        [] => format!(
+            "{vars} is a type variable of `{def}`, and debug_eval checks the expression as \
+             `{def}`'s code is checked, for every type; {advice}"
+        ),
+        [x] => {
+            let v = value(x).map_or(String::new(), |v| format!("; its value here is `{v}`"));
+            format!("`{x}` is polymorphic in `{def}` ({vars}){v}; {advice}")
+        }
+        xs => {
+            let vs: Vec<String> = xs
+                .iter()
+                .filter_map(|x| value(x).map(|v| format!("`{x}` = `{v}`")))
+                .collect();
+            let vs = match vs.is_empty() {
+                true => String::new(),
+                false => format!("; their values here are {}", vs.join(", ")),
+            };
+            let xs = tick(xs).join(", ");
+            format!("{xs} are polymorphic in `{def}` ({vars}){vs}; {advice}")
+        }
+    }
 }
 
 /// Ends the session. A session the codebase changed under ends here too, without an error. A

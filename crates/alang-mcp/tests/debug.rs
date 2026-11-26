@@ -840,3 +840,45 @@ fn a_cancelled_debug_start_ends_its_session() {
     f.call("debug_frames", json!({ "session": r["session"] }))
         .unwrap();
 }
+
+/// In a polymorphic frame a local's type is a type variable (A13: the definition is checked at
+/// its scheme), so `(+ x 1)` is refused though `x` holds 3. The refusal says why, and what `x`
+/// holds.
+#[test]
+fn a_mismatch_on_a_polymorphic_local_says_why() {
+    let f = fx("(def id (fn (x) x))");
+    let id = f.start("(id 3)");
+    f.ok("debug_break", json!({ "session": id, "name": "id" }));
+    f.step(id, "continue").unwrap();
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "x" }),
+    );
+    assert_eq!(v, json!({ "value": "3", "type": "a", "effects": [] }));
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(+ x 1)" }),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.mismatch", "{ds:#?}");
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    for part in ["`x`", "`id`", "`a`", "`3`", "debug_frames"] {
+        assert!(hint.contains(part), "{part} not in {hint}");
+    }
+    // A mismatch that involves no type variable gets no such hint.
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(+ 1 true)" }),
+        )
+        .unwrap_err();
+    assert!(
+        !ds[0]
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("polymorphic"),
+        "{ds:#?}"
+    );
+}

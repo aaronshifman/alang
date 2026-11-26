@@ -1,0 +1,2 @@
+(namespace task)
+(spec first-of : (forall (a e) (-> (List (-> Unit (! e a))) (! [exn async | e] (Option a)))) (prop example (fn () (eq (first-of (Cons (fn () 4) (Nil))) (Some 4)))) (prop nil (fn () (eq (first-of (the (List (-> Unit Int)) (Nil))) (None)))) (prop one (fn (x) (eq (first-of (Cons (fn () x) (Nil))) (Some x)))) (prop some-value (fn (x xs) (match (first-of (map (fn (y) (fn () y)) (Cons x xs))) ((Some y) (any (fn (z) (eq z y)) (Cons x xs))) ((None) false)))))

@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @0e766a8cba0562ecdd41374058a431de559aa109fcc826fda9e0ccfcc8085379.0
+total: Nil and a singleton do not recurse; a list of two or more makes one race between its head and race-all on its tail, which is strictly shorter, so k thunks make k - 1 nested races. Each thunk is called at most once; it is the caller's thunks that must terminate (their row e is kept as given). The div comes only from the recursion through race's thunk, which the checker cannot see is structural. first-of is race-all.

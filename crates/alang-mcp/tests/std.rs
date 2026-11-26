@@ -33,14 +33,23 @@ const ASSUMPTIONS: &[&str] = &[
     "list.internal.merge-sort",
     "list.range",
     "string.internal.chars-from",
+    "task.internal.race-all",
+    "task.par-map",
 ];
 
 /// Exported terms that may keep `div`, relative to `lib.std.`, with the reason (plan A15).
-const DIVERGENT: &[(&str, &str)] = &[(
-    "fs.walk-dir",
-    "recurses on paths, not structure; termination rests on the file system (symlink \
-     cycles end in an ELOOP error), which the checker cannot see",
-)];
+const DIVERGENT: &[(&str, &str)] = &[
+    (
+        "fs.walk-dir",
+        "recurses on paths, not structure; termination rests on the file system (symlink \
+         cycles end in an ELOOP error), which the checker cannot see",
+    ),
+    (
+        "task.worker-pool",
+        "its workers receive until the input channel is closed and empty, so an input that \
+         is never closed never ends; closing it is the caller's job, out of the checker's sight",
+    ),
+];
 
 /// Mutants allowed to survive (plan A14): (subject relative to `lib.std.`, mutant path,
 /// diff as adequacy prints it, reason).
@@ -90,6 +99,42 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          contents, with identity): the stored k2 is kept, as the map.Map note says. \
          Properties cannot generate an Array or Ref, so no property can tell them apart",
     ),
+    (
+        "task.internal.start",
+        "lib.std.task.internal.start/body/fn-body/arg[2]/arg[1]",
+        "- (lib.std.int.max n 1)\n+ (lib.std.int.max 1 n)",
+        "equivalent: max is commutative (it returns one argument, at least both; its spec)",
+    ),
+    (
+        "task.par-map",
+        "lib.std.task.par-map/body/fn-body/let-body/bind[0]/arg[0]",
+        "- (lib.std.int.min n (lib.std.list.length xs))\n+ (lib.std.int.min (lib.std.list.length xs) n)",
+        "equivalent: min is commutative (it returns one argument, at most both; its spec)",
+    ),
+    (
+        "task.par-map",
+        "lib.std.task.par-map/body/fn-body/let-body/bind[0]/arg[1]/fn-body/arm[0]/rhs/arg[0]",
+        "- i\n+ p",
+        "equivalent: each result is then tagged with (Pair i x) instead of i, and the sort \
+         key is that pair. compare orders pairs by their first field first and stops at the \
+         first difference; the indices i are distinct, so the order is the same and x is \
+         never compared. The tags are dropped after sorting",
+    ),
+    (
+        "task.par-map",
+        "lib.std.task.par-map/body/fn-body/let-body/bind[0]/arg[2]/arg[0]/arg[0]/arg[0]",
+        "- 0\n+ -1",
+        "equivalent: the indices run from -1 instead of 0; they are only a sort key, still \
+         distinct and in input order, and are dropped after sorting",
+    ),
+    (
+        "task.par-map",
+        "lib.std.task.par-map/body/fn-body/let-body/let-body/arg[1]/arg[0]/fn-body/arm[0]/rhs",
+        "- i\n+ p",
+        "equivalent: the sort key becomes the whole (Pair i y) instead of i. compare orders \
+         pairs by their first field first and stops at the first difference; the indices i \
+         are distinct, so the order is the same and y is never compared",
+    ),
 ];
 
 /// (law, target) pairs, relative to `lib.std.`, whose adequacy is also measured (plan A14).
@@ -110,6 +155,14 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "string.string-find-is-first-boundary",
         "string.internal.find-from",
     ),
+    ("task.first-of-shortest-wins", "task.internal.race-all"),
+    (
+        "task.par-map-keeps-input-order",
+        "task.internal.closed-chan",
+    ),
+    ("task.par-map-keeps-input-order", "task.internal.drain"),
+    ("task.par-map-keeps-input-order", "task.internal.feed"),
+    ("task.worker-pool-runs-n-workers", "task.internal.start"),
 ];
 
 /// Subjects, relative to `lib.std.`, where no mutant runs (nothing to mutate), with the reason
@@ -193,6 +246,21 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     (
         "string.from-int",
         "(show n): no literal, condition or operator, and no other argument to swap in",
+    ),
+    (
+        "task.first-of",
+        "(internal.race-all ts): nothing to mutate; the algorithm is internal.race-all, \
+         mutated through first-of-shortest-wins (LAW_TARGETS)",
+    ),
+    (
+        "task.internal.closed-chan",
+        "chan, feed, close: no literal, condition or operator, and every variable or \
+         argument swap changes its type",
+    ),
+    (
+        "task.internal.feed",
+        "a fold of send from unit: no literal, condition or operator, and every variable or \
+         argument swap changes its type",
     ),
 ];
 

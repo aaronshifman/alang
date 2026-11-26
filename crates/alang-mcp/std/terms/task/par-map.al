@@ -1,0 +1,2 @@
+(namespace task)
+(def par-map : (forall (a b e) (-> Int (-> a (! e b)) (List a) (! [exn async div | e] (List b)))) (fn (n f xs) (let ((out (chan (length xs)))) (let ((u (worker-pool (min n (length xs)) (fn (p) (match p ((Pair i x) (Pair i (f x))))) (closed-chan (zip (range 0 (length xs)) xs)) out))) (map (fn (p) (match p ((Pair _ y) y))) (sort-by (fn (p) (match p ((Pair i _) i))) (drain out)))))))

@@ -1,0 +1,2 @@
+(namespace task.internal)
+(spec work : (forall (a b e) (-> (-> a (! e b)) (Chan a) (Chan b) (! [exn async div | e] Unit))) (prop example (fn () (let ((out (chan 2))) (let ((u (work (fn (x) (- x 1)) (closed-chan (Cons 5 (Cons 7 (Nil)))) out)) (v (close out))) (eq (drain out) (Cons 4 (Cons 6 (Nil)))))))) (prop in-order (fn (xs) (let ((out (chan (length xs)))) (let ((u (work (fn (x) (* x 3)) (closed-chan xs) out)) (v (close out))) (eq (drain out) (map (fn (x) (* x 3)) xs)))))))

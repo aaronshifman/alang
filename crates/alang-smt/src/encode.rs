@@ -568,6 +568,12 @@ impl Encoded {
     pub fn valid(&self, t: &MTy) -> Option<String> {
         self.names.valid(t)
     }
+
+    /// Constructor `k` (in `MData::ctors` order) of instance `d`, quoted: applied to its
+    /// fields as `(C f…)`, or alone when it has none.
+    pub fn ctor(&self, d: DataId, k: usize) -> &str {
+        self.names.ctor(d, k)
+    }
 }
 
 fn param_names(prefix: &str, n: usize) -> Vec<String> {
@@ -589,7 +595,11 @@ fn typed_params(prefix: &str, params: &[MTy], n: &Names) -> String {
 /// result is callee first: each component's successors are in it or earlier. Each component
 /// is sorted. `edges[v]` are `v`'s successors. Recursive, but over at most the instance caps
 /// (A4: 64 data, 256 functions).
-fn sccs(n: usize, edges: &[Vec<usize>], keep: &dyn Fn(usize) -> bool) -> Vec<Vec<usize>> {
+pub(crate) fn sccs(
+    n: usize,
+    edges: &[Vec<usize>],
+    keep: &dyn Fn(usize) -> bool,
+) -> Vec<Vec<usize>> {
     struct T<'e> {
         edges: &'e [Vec<usize>],
         index: Vec<Option<usize>>,
@@ -690,7 +700,7 @@ fn emit_group(out: &mut String, defs: &[Def], recursive: bool) {
 }
 
 /// Whether component `c` is recursive: more than one member, or a self-edge.
-fn recursive(c: &[usize], edges: &[Vec<usize>]) -> bool {
+pub(crate) fn recursive(c: &[usize], edges: &[Vec<usize>]) -> bool {
     c.len() > 1 || edges[c[0]].contains(&c[0])
 }
 
@@ -939,7 +949,7 @@ impl Enc<'_> {
 }
 
 /// Each data instance's field references, sorted and deduplicated.
-fn data_edges(p: &Program) -> Vec<Vec<DataId>> {
+pub(crate) fn data_edges(p: &Program) -> Vec<Vec<DataId>> {
     p.datas
         .iter()
         .map(|d| {

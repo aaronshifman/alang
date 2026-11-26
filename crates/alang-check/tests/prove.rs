@@ -368,3 +368,102 @@ fn an_implementation_that_breaks_its_spec_is_refuted() {
     .unwrap();
     assert_eq!(v.outcome, alang_interp::EvalOutcome::Value("false".into()));
 }
+
+#[test]
+fn induction_proves_list_and_tree_laws() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(data Tree (Leaf) (Node Tree Int Tree))
+(def size (fn (t) (match t ((Leaf) 0) ((Node l _ r) (+ (+ (size l) 1) (size r))))))
+(def mirror (fn (t) (match t ((Leaf) (Leaf)) ((Node l x r) (Node (mirror r) x (mirror l))))))
+(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))
+(law append-assoc (fn (a b d) (eq (append (append a b) d) (append a (append b d)))))
+(law mirror-size (fn (t) (eq (size (mirror t)) (size t))))");
+    for (l, input) in [
+        ("len-append", "a"),
+        ("append-assoc", "a"),
+        ("mirror-size", "t"),
+    ] {
+        let p = prove_one(&mut c, l, cfg());
+        assert_eq!(p.status, ProofStatus::Proved, "{l}: {p:?}");
+        assert_eq!(p.method, Some(format!("induction on {input}")), "{l}");
+        assert_eq!(p.reason, None, "{l}");
+    }
+}
+
+#[test]
+fn induction_over_mutually_recursive_data() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(data Tree (Node Int Forest))
+(data Forest (FNil) (FCons Tree Forest))
+(def tsize (fn (t) (match t ((Node _ f) (+ 1 (fsize f))))))
+(def fsize (fn (f) (match f ((FNil) 0) ((FCons t r) (+ (tsize t) (fsize r))))))
+(def fappend (fn (f g) (match f ((FNil) g) ((FCons t r) (FCons t (fappend r g))))))
+(law fsize-append (fn (f g) (eq (fsize (fappend f g)) (+ (fsize f) (fsize g)))))");
+    let p = prove_one(&mut c, "fsize-append", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+}
+
+#[test]
+fn induction_over_a_gadt_uses_only_its_possible_constructors() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // At `Expr Int` there is no BoolE or Same case; `If`'s condition, an `Expr Bool`, is split.
+    let mut c = cb(
+        "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool)))
+  (Add : (-> (Expr Int) (Expr Int) (Expr Int))) (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a))))
+  (Same : (-> (Expr Int) (Expr Int) (Expr Bool))))
+(def ev : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((BoolE b) b) ((Add x y) (+ (ev x) (ev y)))
+  ((If c a b) (if (ev c) (ev a) (ev b))) ((Same x y) (eq (ev x) (ev y))))))
+(def ev-int : (-> (Expr Int) Int) (fn (e) (match e ((Lit n) n) ((Add x y) (+ (ev-int x) (ev-int y))) ((If c a b) (if (ev c) (ev-int a) (ev-int b))))))
+(def swap : (-> (Expr Int) (Expr Int)) (fn (e) (match e ((Lit n) (Lit n)) ((Add x y) (Add (swap y) (swap x))) ((If c a b) (If c (swap a) (swap b))))))
+(law ev-swap (fn (e) (eq (ev-int (swap e)) (ev-int e))))",
+    );
+    let p = prove_one(&mut c, "ev-swap", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.method.as_deref(), Some("induction on e"));
+}
+
+#[test]
+fn a_true_law_needing_a_lemma_is_unknown_not_refuted() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(
+        "(def rev (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev r) (Cons x (Nil)))))))
+(law rev-rev (fn (xs) (eq (rev (rev xs)) xs)))",
+    );
+    let p = prove_one(
+        &mut c,
+        "rev-rev",
+        ProveConfig {
+            time: Duration::from_secs(3),
+            ..cfg()
+        },
+    );
+    assert!(
+        matches!(p.status, ProofStatus::Unknown | ProofStatus::Timeout),
+        "{p:?}"
+    );
+    assert!(
+        alang_check::cached(&c, "rev-rev").unwrap()[0]
+            .counterexample
+            .is_none()
+    );
+    // The last reason is the induction's: its Cons case needs a lemma.
+    let why = p.reason.as_deref().unwrap();
+    assert!(why.starts_with("induction on xs: case Cons: "), "{why}");
+    // Nothing is remembered either: a later check doesn't replay a counterexample.
+    let member = c
+        .props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "rev-rev")
+        .unwrap()
+        .member;
+    assert!(c.counterexamples(member).unwrap().is_empty());
+}

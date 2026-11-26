@@ -1,11 +1,11 @@
-//! Query construction: the plain query (the negated property over free inputs) and the
-//! definedness obligations of division sites (A1).
+//! Query construction: the plain query (the negated property over free inputs), structural
+//! induction's cases (A19) and the definedness obligations of division sites (A1).
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use crate::encode::{Encoded, Printer, ZERO};
-use crate::mono::{FunId, MExpr, MTy, Program, SiteId};
+use crate::encode::{Encoded, Printer, ZERO, data_edges, recursive, sccs, symbol};
+use crate::mono::{DataId, FunId, MExpr, MTy, Program, SiteId};
 use crate::solver::Query;
 
 /// The input constants `|x0|…`, as the encoder names the property's parameters.
@@ -214,6 +214,219 @@ fn zero(
     out.push_str(&text);
 }
 
+/// The most cases nested splitting may make for one induction (A19).
+pub const MAX_CASES: usize = 16;
+
+/// The value-sort data SCC holding instance `d`, if it is recursive (more than one member, or a
+/// field of `d`'s own instance).
+fn recursive_scc(p: &Program, d: DataId) -> Option<Vec<DataId>> {
+    let edges = data_edges(p);
+    sccs(p.datas.len(), &edges, &|x| p.datas[x].sort)
+        .into_iter()
+        .find(|c| c.contains(&d))
+        .filter(|c| recursive(c, &edges))
+}
+
+/// Inputs whose type is a data instance in a recursive data SCC, in parameter order (A19).
+pub fn candidates(p: &Program) -> Vec<usize> {
+    (0..p.params.len())
+        .filter(|&i| matches!(p.params[i], MTy::Data(d) if recursive_scc(p, d).is_some()))
+        .collect()
+}
+
+/// One case of an induction (A19).
+#[derive(Debug, Clone)]
+pub struct Case {
+    /// The case's constructor's stored name (the outermost one, when a field is split too).
+    pub ctor: String,
+    /// No hypotheses: no fresh constant has the input's own instance.
+    pub base: bool,
+    /// [`Encoded::decls`], the other inputs and the fresh fields declared valid, the
+    /// hypotheses, and the negated property at the case's term; no values (a `sat` is never a
+    /// counterexample, spec §5.2).
+    pub query: Query,
+}
+
+/// One query per case of induction on input `i` (A19), in constructor order; empty unless `i`
+/// is one of [`candidates`].
+///
+/// A case is a constructor of input `i`'s instance with fresh constants `|c{n}f{k}|` (case
+/// `n`, its `k`th fresh constant, left to right and depth first) for its fields. A field whose
+/// type is another member of the instance's SCC is split once more, by its constructors, while
+/// the total case count stays ≤ [`MAX_CASES`] (fields considered in constructor then field
+/// order); otherwise it stays a free constant. Each fresh constant `h` of exactly input `i`'s
+/// instance gets the ground hypothesis `(|prop| x_0 … h … x_n)` and, when there are other
+/// inputs, `(forall ((|y_j| S_j)…) (=> (and (valid y_j)…) (|prop| y_0 … h … y_n)))`, the
+/// hypothesis as general as possible.
+pub fn induction(p: &Program, e: &Encoded, i: usize) -> Vec<Case> {
+    let Some(MTy::Data(d)) = p.params.get(i).cloned() else {
+        return Vec::new();
+    };
+    let Some(scc) = recursive_scc(p, d) else {
+        return Vec::new();
+    };
+    let ctors = &p.datas[d].ctors;
+    // Which fields are split: greedily, while the total stays within the cap.
+    let mut counts = vec![1usize; ctors.len()];
+    let split: Vec<Vec<bool>> = ctors
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            c.fields
+                .iter()
+                .map(|t| match t {
+                    MTy::Data(f) if *f != d && scc.contains(f) => {
+                        let m = p.datas[*f].ctors.len();
+                        let total: usize = counts.iter().sum();
+                        let ok = total - counts[k] + counts[k] * m <= MAX_CASES;
+                        if ok {
+                            counts[k] *= m;
+                        }
+                        ok
+                    }
+                    _ => false,
+                })
+                .collect()
+        })
+        .collect();
+    let xs = inputs(e);
+    let mut cases = Vec::new();
+    for (k, c) in ctors.iter().enumerate() {
+        // An odometer over the split fields' constructor choices.
+        let radix: Vec<usize> = c
+            .fields
+            .iter()
+            .zip(&split[k])
+            .filter(|(_, s)| **s)
+            .map(|(t, _)| match t {
+                MTy::Data(f) => p.datas[*f].ctors.len(),
+                _ => unreachable!("only data fields are split"),
+            })
+            .collect();
+        let mut choice = vec![0usize; radix.len()];
+        loop {
+            cases.push(case(p, e, &xs, i, d, k, &split[k], &choice, cases.len()));
+            // The next choice, least significant last; done when it wraps.
+            let mut j = choice.len();
+            loop {
+                if j == 0 {
+                    break;
+                }
+                j -= 1;
+                choice[j] += 1;
+                if choice[j] < radix[j] {
+                    break;
+                }
+                choice[j] = 0;
+            }
+            if choice.iter().all(|&x| x == 0) {
+                break;
+            }
+        }
+    }
+    cases
+}
+
+/// Case `n` of induction on input `i` (of instance `d`): constructor `k`, with the fields
+/// marked in `split` taking the constructors in `choice` (in field order).
+#[allow(clippy::too_many_arguments)]
+fn case(
+    p: &Program,
+    e: &Encoded,
+    xs: &[String],
+    i: usize,
+    d: DataId,
+    k: usize,
+    split: &[bool],
+    choice: &[usize],
+    n: usize,
+) -> Case {
+    let mut fresh: Vec<(String, MTy)> = Vec::new();
+    let mut new = |t: &MTy| {
+        let x = symbol(&format!("c{n}f{}", fresh.len()));
+        fresh.push((x.clone(), t.clone()));
+        x
+    };
+    let apply = |head: &str, args: Vec<String>| {
+        if args.is_empty() {
+            head.to_string()
+        } else {
+            format!("({head} {})", args.join(" "))
+        }
+    };
+    let c = &p.datas[d].ctors[k];
+    let mut choices = choice.iter();
+    let fields: Vec<String> = c
+        .fields
+        .iter()
+        .zip(split)
+        .map(|(t, s)| match (t, s) {
+            (MTy::Data(f), true) => {
+                let j = *choices.next().expect("a choice per split field");
+                let sub = p.datas[*f].ctors[j].fields.iter().map(&mut new).collect();
+                apply(e.ctor(*f, j), sub)
+            }
+            _ => new(t),
+        })
+        .collect();
+    let term = apply(e.ctor(d, k), fields);
+
+    let mut script = e.decls.clone();
+    let declare = |script: &mut String, x: &str, sort: &str, valid: Option<&String>| {
+        let _ = writeln!(script, "(declare-const {x} {sort})");
+        if let Some(v) = valid {
+            let _ = writeln!(script, "(assert ({v} {x}))");
+        }
+    };
+    for (j, (x, (sort, valid))) in xs.iter().zip(&e.inputs).enumerate() {
+        if j != i {
+            declare(&mut script, x, sort, valid.as_ref());
+        }
+    }
+    for (x, t) in &fresh {
+        declare(&mut script, x, &e.sort(t), e.valid(t).as_ref());
+    }
+    // The property's call with `at` for input `i` and `others` for the rest.
+    let call = |at: &str, others: &[String]| {
+        let args: Vec<&str> = (0..xs.len())
+            .map(|j| if j == i { at } else { others[j].as_str() })
+            .collect();
+        format!("({} {})", e.entry, args.join(" "))
+    };
+    let ys: Vec<String> = (0..xs.len()).map(|j| symbol(&format!("y{j}"))).collect();
+    let bound: Vec<String> = (0..xs.len())
+        .filter(|&j| j != i)
+        .map(|j| format!("({} {})", ys[j], e.inputs[j].0))
+        .collect();
+    let guards: Vec<String> = (0..xs.len())
+        .filter(|&j| j != i)
+        .filter_map(|j| e.inputs[j].1.as_ref().map(|v| format!("({v} {})", ys[j])))
+        .collect();
+    let mut base = true;
+    for (h, _) in fresh.iter().filter(|(_, t)| *t == MTy::Data(d)) {
+        base = false;
+        let _ = writeln!(script, "(assert {})", call(h, xs));
+        if !bound.is_empty() {
+            let body = call(h, &ys);
+            let body = match guards.len() {
+                0 => body,
+                1 => format!("(=> {} {body})", guards[0]),
+                _ => format!("(=> (and {}) {body})", guards.join(" ")),
+            };
+            let _ = writeln!(script, "(assert (forall ({}) {body}))", bound.join(" "));
+        }
+    }
+    let _ = writeln!(script, "(assert (not {}))", call(&term, xs));
+    Case {
+        ctor: c.name.clone(),
+        base,
+        query: Query {
+            script,
+            values: Vec::new(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +608,157 @@ mod tests {
                 .join("\n")
         };
         assert_eq!(strip(&enc.decls), strip(&enc.opaque_decls));
+    }
+
+    const LIST: &str = "(data (List a) (Nil) (Cons a (List a)))
+(def append (fn (xs ys) (match xs ((Nil) ys) ((Cons x r) (Cons x (append r ys))))))
+(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))\n";
+
+    /// Law `law` in `LIST` + `src`, and its induction cases on input `i`.
+    fn cases_of(src: &str, law: &'static str, i: usize) -> (Program, Vec<Case>) {
+        let src: &'static str = Box::leak(format!("{LIST}{src}").into_boxed_str());
+        let (prog, enc) = program_of(src, law);
+        let cases = crate::on_stack(|| induction(&prog, &enc, i));
+        (prog, cases)
+    }
+
+    /// The case script's lines after the declarations.
+    fn tail(c: &Case, decls: usize) -> Vec<&str> {
+        c.query.script.lines().skip(decls).collect()
+    }
+
+    #[test]
+    fn candidates_are_inputs_of_recursive_data_in_parameter_order() {
+        let src = format!(
+            "{LIST}(data P (P Int))\n(data T (L) (N T T))\n(law l (fn (n p t xs) (eq (+ (length xs) (match p ((P k) k))) (match t ((L) n) ((N _ _) n)))))"
+        );
+        let (prog, _) = program_of(Box::leak(src.into_boxed_str()), "l");
+        assert_eq!(candidates(&prog), [2, 3]);
+        let (prog, enc) = program_of("(law l (fn (n) (eq n n)))", "l");
+        assert!(candidates(&prog).is_empty());
+        assert!(induction(&prog, &enc, 0).is_empty());
+    }
+
+    #[test]
+    fn a_case_has_fresh_fields_hypotheses_and_the_negated_term() {
+        let (_, cs) = cases_of(
+            "(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))",
+            "len-append",
+            0,
+        );
+        let (_, enc) = program_of(
+            Box::leak(format!("{LIST}(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))").into_boxed_str()),
+            "len-append",
+        );
+        let d = enc.decls.lines().count();
+        assert_eq!(cs.len(), 2);
+        assert_eq!((cs[0].ctor.as_str(), cs[0].base), ("Nil", true));
+        assert_eq!((cs[1].ctor.as_str(), cs[1].base), ("Cons", false));
+        for c in &cs {
+            assert!(c.query.script.starts_with(&enc.decls));
+            assert!(c.query.values.is_empty(), "a sat is never decoded");
+        }
+        assert_eq!(
+            tail(&cs[0], d),
+            [
+                "(declare-const |x1| |T:List<Int>|)",
+                "(assert (not (|prop| |T:List<Int>.Nil| |x1|)))",
+            ]
+        );
+        assert_eq!(
+            tail(&cs[1], d),
+            [
+                "(declare-const |x1| |T:List<Int>|)",
+                "(declare-const |c1f0| (_ BitVec 63))",
+                "(declare-const |c1f1| |T:List<Int>|)",
+                "(assert (|prop| |c1f1| |x1|))",
+                "(assert (forall ((|y1| |T:List<Int>|)) (|prop| |c1f1| |y1|)))",
+                "(assert (not (|prop| (|T:List<Int>.Cons| |c1f0| |c1f1|) |x1|)))",
+            ]
+        );
+    }
+
+    #[test]
+    fn hypotheses_are_guarded_by_validity_and_fresh_chars_asserted_valid() {
+        let src =
+            "(law l (fn (c xs) (if (eq c #\\a) true (eq (length (Cons c xs)) (+ 1 (length xs))))))";
+        let (_, cs) = cases_of(src, "l", 1);
+        let (_, enc) = program_of(Box::leak(format!("{LIST}{src}").into_boxed_str()), "l");
+        let d = enc.decls.lines().count();
+        assert_eq!(
+            tail(&cs[1], d),
+            [
+                "(declare-const |x0| (_ BitVec 21))",
+                "(assert (|valid:Char| |x0|))",
+                "(declare-const |c1f0| (_ BitVec 21))",
+                "(assert (|valid:Char| |c1f0|))",
+                "(declare-const |c1f1| |T:List<Char>|)",
+                "(assert (|valid:T:List<Char>| |c1f1|))",
+                "(assert (|prop| |x0| |c1f1|))",
+                "(assert (forall ((|y0| (_ BitVec 21))) (=> (|valid:Char| |y0|) (|prop| |y0| |c1f1|))))",
+                "(assert (not (|prop| |x0| (|T:List<Char>.Cons| |c1f0| |c1f1|))))",
+            ]
+        );
+    }
+
+    #[test]
+    fn fields_of_other_scc_members_are_split_once_within_the_cap() {
+        let (_, cs) = cases_of(
+            "(data Tree (Node Int Forest))
+(data Forest (FNil) (FCons Tree Forest))
+(def fsize (fn (f) (match f ((FNil) 0) ((FCons _ r) (+ 1 (fsize r))))))
+(law l (fn (f) (>= (fsize f) 0)))",
+            "l",
+            0,
+        );
+        assert_eq!(cs.len(), 2);
+        let s = &cs[1].query.script;
+        // The Tree field is split into its one constructor; both Forests get hypotheses.
+        assert!(
+            s.ends_with(
+                "(assert (|prop| |c1f1|))\n(assert (|prop| |c1f2|))\n\
+                 (assert (not (|prop| (|T:Forest.FCons| (|T:Tree.Node| |c1f0| |c1f1|) |c1f2|))))\n"
+            ),
+            "{s}"
+        );
+        // A: A0 | A1 B B, B with five constructors: the first B field splits (6 cases), the
+        // second would make 26 > 16 and stays a free constant.
+        let (_, cs) = cases_of(
+            "(data A (A0) (A1 B B))
+(data B (B0 A) (B1 A) (B2 A) (B3 A) (B4 A))
+(def a-ok (fn (a) (match a ((A0) true) ((A1 _ _) true))))
+(law l (fn (a) (a-ok a)))",
+            "l",
+            0,
+        );
+        let ctors: Vec<&str> = cs.iter().map(|c| c.ctor.as_str()).collect();
+        assert_eq!(ctors, ["A0", "A1", "A1", "A1", "A1", "A1"]);
+        assert!(cs[0].base);
+        assert!(cs[1..].iter().all(|c| !c.base));
+        for (n, c) in cs.iter().enumerate().skip(1) {
+            let j = n - 1;
+            assert!(
+                c.query.script.ends_with(&format!(
+                    "(assert (|prop| |c{n}f0|))\n(assert (not (|prop| (|T:A.A1| (|T:B.B{j}| |c{n}f0|) |c{n}f1|))))\n"
+                )),
+                "{}",
+                c.query.script
+            );
+        }
+    }
+
+    #[test]
+    fn a_false_step_is_sat_and_asks_for_no_model() {
+        let Some(spec) = crate::test_solver() else {
+            return;
+        };
+        let (_, cs) = cases_of("(law short (fn (xs) (< (length xs) 3)))", "short", 0);
+        let mut s = crate::Solver::start(&spec).unwrap();
+        let t = std::time::Duration::from_secs(20);
+        let base = s.query(&cs[0].query, t);
+        assert_eq!(base.answer, crate::Answer::Unsat);
+        let step = s.query(&cs[1].query, t);
+        assert_eq!(step.answer, crate::Answer::Sat);
+        assert_eq!(step.values, None);
     }
 }

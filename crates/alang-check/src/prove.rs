@@ -1,5 +1,6 @@
-//! Proving properties with an SMT solver (V5): the plain query, the mandatory replay of every
-//! `sat` model in the interpreter, and the mismatch report when the two disagree.
+//! Proving properties with an SMT solver (V5): the plain query, structural induction when it is
+//! undecided (A19), the mandatory replay of every plain `sat` model in the interpreter, and the
+//! mismatch report when the two disagree.
 //!
 //! mono, the encoder, model decoding and deep [`Val`]s recurse, so everything here runs on a
 //! thread with an [`alang_smt::STACK`]-sized stack: [`prove_one`] (and `check` with `prove`,
@@ -232,11 +233,100 @@ impl Prover {
             enc: &enc,
             query: query::plain(&enc),
         };
-        // A17: without an induction candidate, the plain query gets all that remains.
-        let budget = remaining();
+        // A17: the obligations' extra slot is everything after them. Of that, the plain query
+        // gets a quarter when there is an induction candidate, else all of it; the candidates'
+        // cases share what the plain query leaves.
+        let candidates = query::candidates(&prog);
+        let budget = if candidates.is_empty() {
+            remaining()
+        } else {
+            remaining() / 4
+        };
         let reply = solver.query(&job.query, budget);
-        job.plain_outcome(cfg, solver.label(), reply, budget)
+        let timed_out = reply.answer == Answer::Timeout;
+        let last = match job.plain_outcome(cfg, solver.label(), reply, budget) {
+            Attempt::Unknown(why) | Attempt::Timeout(why) if !candidates.is_empty() => why,
+            done => return done,
+        };
+        let inputs = param_names(cb, p, prog.params.len());
+        // Each candidate's cases are built only when it is tried.
+        let tries = candidates
+            .into_iter()
+            .map(|i| (inputs[i].clone(), query::induction(&prog, &enc, i)));
+        match induct(
+            tries,
+            |q, t| solver.query(q, t).answer,
+            remaining,
+            timed_out,
+            last,
+        ) {
+            Ok(method) => Attempt::Proved {
+                method,
+                solver: solver.label().to_string(),
+                assumed: prog.assumed.clone(),
+            },
+            Err(not) => not,
+        }
     }
+}
+
+/// A17: a property that is not proved is a timeout only when some query timed out and less
+/// than this remains of its budget.
+const TIMEOUT_MARGIN: Duration = Duration::from_millis(50);
+
+/// Structural induction (spec §5.2, A19) after a plain query that was not decided (`timed_out`
+/// says whether it timed out, `last` is its reason). `tries` are the candidates in order, each
+/// as its input's name and its cases; `run` answers a query within a timeout, and each case
+/// gets all that `remaining` says is left (A17).
+///
+/// A candidate whose every case is `unsat` proves the property: `Ok("induction on NAME")`.
+/// Otherwise the first case that isn't moves on to the next candidate, with the reason
+/// `induction on NAME: case C: sat|unknown|timeout`. A `sat` is never a counterexample (spec
+/// §5.2: the hypotheses may just be too weak), so its model is never asked for, and the result
+/// is never a refutation: with no candidate proved it is `Timeout` when some query timed out
+/// and less than [`TIMEOUT_MARGIN`] remains, else `Unknown`, with the last reason (A17).
+fn induct(
+    tries: impl IntoIterator<Item = (String, Vec<query::Case>)>,
+    mut run: impl FnMut(&Query, Duration) -> Answer,
+    remaining: impl Fn() -> Duration,
+    mut timed_out: bool,
+    mut last: String,
+) -> Result<String, Attempt> {
+    'candidates: for (name, cases) in tries {
+        // A candidate always has cases; none would prove nothing.
+        let mut proved = !cases.is_empty();
+        for case in cases {
+            let budget = remaining();
+            let answer = if budget.is_zero() {
+                Answer::Timeout
+            } else {
+                run(&case.query, budget)
+            };
+            let what = match answer {
+                Answer::Unsat => continue,
+                Answer::Sat => "sat",
+                Answer::Unknown(_) => "unknown",
+                Answer::Timeout => {
+                    timed_out = true;
+                    "timeout"
+                }
+            };
+            last = format!("induction on {name}: case {}: {what}", case.ctor);
+            proved = false;
+            if remaining().is_zero() {
+                break 'candidates;
+            }
+            break;
+        }
+        if proved {
+            return Ok(format!("induction on {name}"));
+        }
+    }
+    Err(if timed_out && remaining() < TIMEOUT_MARGIN {
+        Attempt::Timeout(last)
+    } else {
+        Attempt::Unknown(last)
+    })
 }
 
 /// cvc5's per-query limit is a command-line flag, so each new limit restarts it: its shares
@@ -584,5 +674,130 @@ mod tests {
         // Unparseable or too short: `input N`.
         assert_eq!(source_params("(law"), None);
         assert_eq!(with_fallback(&[], 2), ["input 1", "input 2"]);
+    }
+
+    /// A case whose query's script is `answer`, so a fake solver can read its answer off it.
+    fn case(ctor: &str, answer: &str) -> query::Case {
+        query::Case {
+            ctor: ctor.into(),
+            base: false,
+            query: Query {
+                script: answer.into(),
+                values: Vec::new(),
+            },
+        }
+    }
+
+    /// Answers a query from its script, recording each one.
+    fn fake(asked: &mut Vec<String>) -> impl FnMut(&Query, Duration) -> Answer + '_ {
+        |q, _| {
+            asked.push(q.script.clone());
+            assert!(q.values.is_empty(), "an induction case asks for no model");
+            match q.script.as_str() {
+                "unsat" => Answer::Unsat,
+                "sat" => Answer::Sat,
+                "timeout" => Answer::Timeout,
+                _ => Answer::Unknown("incomplete".into()),
+            }
+        }
+    }
+
+    const PLENTY: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn every_case_unsat_proves_by_induction_on_that_input() {
+        let mut asked = Vec::new();
+        let tries = vec![
+            (
+                "xs".to_string(),
+                vec![case("Nil", "unsat"), case("Cons", "sat")],
+            ),
+            (
+                "ys".to_string(),
+                vec![case("Nil", "unsat"), case("Cons", "unsat")],
+            ),
+        ];
+        let r = induct(tries, fake(&mut asked), || PLENTY, true, "plain".into());
+        assert_eq!(r.unwrap(), "induction on ys");
+        assert_eq!(asked, ["unsat", "sat", "unsat", "unsat"]);
+    }
+
+    #[test]
+    fn an_induction_sat_is_unknown_never_a_refutation() {
+        let mut asked = Vec::new();
+        let tries = vec![(
+            "xs".to_string(),
+            vec![
+                case("Nil", "unsat"),
+                case("Cons", "sat"),
+                case("More", "unsat"),
+            ],
+        )];
+        let r = induct(tries, fake(&mut asked), || PLENTY, false, "plain".into());
+        match r {
+            Err(Attempt::Unknown(why)) => assert_eq!(why, "induction on xs: case Cons: sat"),
+            other => panic!("{other:?}"),
+        }
+        // The candidate is abandoned at its first undecided case.
+        assert_eq!(asked, ["unsat", "sat"]);
+    }
+
+    #[test]
+    fn the_last_reason_wins_and_a_timeout_needs_a_spent_budget() {
+        let mut asked = Vec::new();
+        let tries = vec![
+            ("a".to_string(), vec![case("Leaf", "timeout")]),
+            (
+                "b".to_string(),
+                vec![case("Leaf", "unsat"), case("Node", "unknown")],
+            ),
+        ];
+        // Time is left: unknown, with the last reason, though a query timed out.
+        let r = induct(
+            tries.clone(),
+            fake(&mut asked),
+            || PLENTY,
+            false,
+            "plain".into(),
+        );
+        match r {
+            Err(Attempt::Unknown(why)) => assert_eq!(why, "induction on b: case Node: unknown"),
+            other => panic!("{other:?}"),
+        }
+        // No time left: a timeout, and no query is sent once nothing remains.
+        asked.clear();
+        let r = induct(
+            tries,
+            fake(&mut asked),
+            || Duration::ZERO,
+            false,
+            "plain".into(),
+        );
+        match r {
+            Err(Attempt::Timeout(why)) => assert_eq!(why, "induction on a: case Leaf: timeout"),
+            other => panic!("{other:?}"),
+        }
+        assert!(asked.is_empty(), "{asked:?}");
+        // The plain query's timeout counts, and its reason stands when nothing is tried.
+        let r = induct(
+            Vec::new(),
+            fake(&mut asked),
+            || Duration::ZERO,
+            true,
+            "plain".into(),
+        );
+        match r {
+            Err(Attempt::Timeout(why)) => assert_eq!(why, "plain"),
+            other => panic!("{other:?}"),
+        }
+        // A candidate without cases proves nothing.
+        let r = induct(
+            vec![("a".to_string(), Vec::new())],
+            fake(&mut asked),
+            || PLENTY,
+            false,
+            "plain".into(),
+        );
+        assert!(matches!(r, Err(Attempt::Unknown(_))), "{r:?}");
     }
 }

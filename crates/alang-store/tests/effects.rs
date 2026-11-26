@@ -42,7 +42,7 @@ fn a_new_image_is_stamped_with_the_current_version() {
     let d = temp("new");
     let p = d.join("new.alang");
     Codebase::open(&p).unwrap();
-    assert_eq!(user_version(&p), 2);
+    assert_eq!(user_version(&p), 3);
     // And it opens again.
     Codebase::open(&p).unwrap();
 }

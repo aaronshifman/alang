@@ -154,6 +154,68 @@ pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
 /// these names would clash with it.
 const LATE_BUILTIN_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex", "Bytes"];
 
+/// Built-in terms added by B1, after images may have been written. A current top-level term
+/// with one of these names would clash with it, so `alang migrate` refuses such an image up front
+/// (B1 spec §11); a namespaced name (`geo.round`) never equals one. A fixed list rather than
+/// `alang_types::BUILTINS`, which gains these names over B1's tasks.
+const LATE_BUILTIN_TERMS: &[&str] = &[
+    "sqrt",
+    "floor",
+    "ceil",
+    "round",
+    "trunc",
+    "exp",
+    "log",
+    "log2",
+    "log10",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "pow",
+    "atan2",
+    "is-nan",
+    "is-infinite",
+    "is-finite",
+    "string->float",
+    "bit-and",
+    "bit-or",
+    "bit-xor",
+    "bit-not",
+    "bit-count",
+    "shift-left",
+    "shift-right",
+    "shift-right-logical",
+    "random-seed",
+    "bytes-length",
+    "bytes-get",
+    "bytes-slice",
+    "bytes-append",
+    "string->bytes",
+    "bytes->string",
+    "bytes-from-array",
+    "bytes-to-array",
+    "read-file-bytes",
+    "write-file-bytes",
+];
+
+/// The current term names that are late built-in terms, sorted.
+pub(crate) fn late_builtin_term_conflicts(conn: &Connection) -> DbResult<Vec<String>> {
+    let marks = vec!["?"; LATE_BUILTIN_TERMS.len()].join(", ");
+    let sql = format!("SELECT name FROM names WHERE kind = ? AND name IN ({marks}) ORDER BY name");
+    let kind = Kind::Term.as_str();
+    let mut stmt = conn.prepare(&sql).map_err(internal)?;
+    stmt.query_map(
+        rusqlite::params_from_iter(std::iter::once(kind).chain(LATE_BUILTIN_TERMS.iter().copied())),
+        |r| r.get::<_, String>(0),
+    )
+    .map_err(internal)?
+    .map(|n| n.map_err(internal))
+    .collect()
+}
+
 /// `Err` when a current data type has the name of a late built-in type. Cheap (one query), so
 /// it runs on every open.
 fn check_builtin_type_conflicts(conn: &Connection) -> DbResult<()> {

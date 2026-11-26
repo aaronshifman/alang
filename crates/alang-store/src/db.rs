@@ -174,9 +174,9 @@ CREATE TABLE IF NOT EXISTS libs (
   state BLOB NOT NULL, source TEXT NOT NULL);
 ";
 
-/// The image format: 1 = effect rows (V3), 2 = user effects (V7). Images in an older format
-/// (0 and 1) need `alang migrate`.
-pub(crate) const IMAGE_VERSION: i64 = 2;
+/// The image format: 1 = effect rows (V3), 2 = user effects (V7), 3 = Bytes literals (B1).
+/// Images in an older format (0 to 2) need `alang migrate`.
+pub(crate) const IMAGE_VERSION: i64 = 3;
 
 pub(crate) fn needs_migration(found: i64) -> Diagnostic {
     Diagnostic::new(

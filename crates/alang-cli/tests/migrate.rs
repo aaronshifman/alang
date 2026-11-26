@@ -1,5 +1,6 @@
 //! `alang migrate`: copying an image made by an older alang into the current format: format 0
-//! (before effect rows, V3 plan A15) and format 1 (before user effects, V7 plan H12).
+//! (before effect rows, V3 plan A15), format 1 (before user effects, V7 plan H12) and format 2
+//! (before Bytes literals, B1).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -498,7 +499,7 @@ fn a_users_list_shared_with_std_migrates() {
 #[test]
 fn twin_effects_and_a_user_of_both_survive_migrate() {
     // V7 Task 9: structurally identical effects share a member and keep both names. The image is
-    // current (format 2): migrate accepts it and copies it, as for any other current image.
+    // current (format 3): migrate accepts it and copies it, as for any other current image.
     let dir = temp("twin-effects");
     let old = dir.join("old.alang");
     let hashes = |c: &Codebase| -> Vec<String> {
@@ -678,8 +679,148 @@ fn a_reserved_qualified_name_in_an_old_image_is_named_by_migrate() {
 
 #[test]
 fn migrate_refuses_an_image_from_a_newer_alang() {
-    let ds = v1_migrate_fails("newer", "PRAGMA user_version = 3;");
+    let ds = v1_migrate_fails("newer", "PRAGMA user_version = 4;");
     assert_eq!(ds[0]["code"], "store.newer_image", "{ds:?}");
     let msg = ds[0]["message"].as_str().unwrap();
-    assert!(msg.contains("format 3") && msg.contains("up to 2"), "{msg}");
+    assert!(msg.contains("format 4") && msg.contains("up to 3"), "{msg}");
+}
+
+/// A format-2 image (before B1's Bytes literals) at `dir/old.alang`: a current image without
+/// Bytes literals, stamped with format 2. It has a data type, a term using it, a namespaced term,
+/// a spec and a law, besides std; `sql` runs on it afterwards.
+fn v2_image(dir: &Path, sql: &str) -> PathBuf {
+    let p = dir.join("old.alang");
+    let src = dir.join("v2.al");
+    std::fs::write(
+        &src,
+        "(data Shape (Circle Int) (Square Int))\n\
+         (def area (fn (s) (match s ((Circle r) (* 3 (* r r))) ((Square w) (* w w)))))\n\
+         (def side 2)\n(def other 3)\n\
+         (def geo.round (fn (x) (+ x 1)))\n\
+         (spec area : (-> Shape Int) (prop non-neg (fn (w) (>= (area (Square w)) 0))))\n\
+         (law square-sym (fn (x) (eq (area (Square x)) (area (Square (- 0 x))))))\n",
+    )
+    .unwrap();
+    let out = alang(&[
+        "define",
+        "--codebase",
+        p.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_file(&src).unwrap();
+    let c = rusqlite::Connection::open(&p).unwrap();
+    c.execute_batch("PRAGMA user_version = 2;").unwrap();
+    c.execute_batch(sql).unwrap();
+    p
+}
+
+#[test]
+fn a_v2_image_migrates_with_every_hash_unchanged() {
+    let d = temp("v2");
+    let old = v2_image(&d, "");
+    let e = Codebase::open(&old).err().expect("a v2 image is refused");
+    assert_eq!(e.code, "store.needs_migration");
+    assert!(e.message.contains("format 2, now 3"), "{}", e.message);
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let o = Codebase::open_legacy(&old).unwrap();
+    let n = Codebase::open(&new).unwrap();
+    for kind in Kind::ALL {
+        assert_eq!(
+            names_of(&o, kind),
+            names_of(&n, kind),
+            "{kind:?} names and hashes survive"
+        );
+    }
+    for name in ["area", "geo.round", "lib.std.list.length"] {
+        assert!(names_of(&n, Kind::Term).iter().any(|(n, _, _)| n == name));
+    }
+    assert!(
+        names_of(&n, Kind::Data)
+            .iter()
+            .any(|(n, _, _)| n == "Shape")
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_an_image_whose_names_are_now_builtins() {
+    // B1 spec §11: `round` and `bit-and` are now built-ins. The term groups' bytes don't contain
+    // their names, so renaming in SQL gives the image an older alang would have made.
+    let d = temp("v2-builtins");
+    let old = v2_image(
+        &d,
+        "UPDATE names SET name = 'round', source = '(def round 2)' WHERE kind = 'term' AND name = 'side';
+         UPDATE members SET display_name = 'round', source = '(def round 2)' WHERE display_name = 'side';
+         UPDATE names SET name = 'bit-and', source = '(def bit-and 3)' WHERE kind = 'term' AND name = 'other';
+         UPDATE members SET display_name = 'bit-and', source = '(def bit-and 3)' WHERE display_name = 'other';",
+    );
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let ds: Vec<serde_json::Value> = err
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {err}")))
+        .collect();
+    assert_eq!(ds.len(), 1, "{err}");
+    assert_eq!(ds[0]["code"], "store.prelude_conflict", "{err}");
+    let msg = ds[0]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("term `bit-and`, term `round`") && msg.contains("are now built-ins"),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("geo.round"),
+        "namespaced names don't clash: {msg}"
+    );
+    let hint = ds[0]["hint"].as_str().unwrap();
+    assert!(hint.contains("alang that wrote this image"), "{hint}");
+    assert!(!new.exists(), "a failed migrate leaves no new image");
+    assert_eq!(files(&d), ["old.alang"], "no temporaries are left");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_names_a_single_builtin_clash_in_the_singular() {
+    let d = temp("v2-builtin");
+    let old = v2_image(
+        &d,
+        "UPDATE names SET name = 'round', source = '(def round 2)' WHERE kind = 'term' AND name = 'side';
+         UPDATE members SET display_name = 'round', source = '(def round 2)' WHERE display_name = 'side';",
+    );
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("define term `round`, which is now a built-in"),
+        "{err}"
+    );
+    assert_eq!(files(&d), ["old.alang"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_namespaced_name_that_is_now_a_builtin_migrates() {
+    // Every v2 image here has `geo.round`, and std has `lib.std.int.pow`-like names; a
+    // namespaced name never clashes with a built-in, so `num.pow` doesn't either.
+    let d = temp("v2-namespaced");
+    let old = v2_image(
+        &d,
+        "UPDATE names SET name = 'num.pow', source = '(def num.pow 2)' WHERE kind = 'term' AND name = 'side';
+         UPDATE members SET display_name = 'num.pow', source = '(def num.pow 2)' WHERE display_name = 'side';",
+    );
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let n = Codebase::open(&new).unwrap();
+    let terms = names_of(&n, Kind::Term);
+    assert!(terms.iter().any(|(n, _, _)| n == "geo.round"));
+    assert!(terms.iter().any(|(n, _, _)| n == "num.pow"));
+    let _ = std::fs::remove_dir_all(&d);
 }

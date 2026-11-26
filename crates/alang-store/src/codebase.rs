@@ -1505,6 +1505,12 @@ impl Codebase {
         })
     }
 
+    /// The current top-level term names that are now built-ins (B1), sorted: `alang migrate`
+    /// refuses an image with any. Works on an `open_legacy` codebase.
+    pub fn late_builtin_conflicts(&self) -> Result<Vec<String>, Diagnostic> {
+        crate::prelude::late_builtin_term_conflicts(&self.conn)
+    }
+
     pub fn open_in_memory() -> Result<Codebase, Diagnostic> {
         let conn = Connection::open_in_memory().map_err(internal)?;
         Self::wait_when_busy(&conn)?;

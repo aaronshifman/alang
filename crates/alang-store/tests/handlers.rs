@@ -571,6 +571,16 @@ fn a_split_import_whose_second_batch_fails_leaves_nothing() {
     let e = cb.import_batches(&refs).unwrap_err();
     assert_eq!(e[0].code, "resolve.unknown_ctor", "{e:?}");
     assert!(e[0].message.contains("y.MkT"), "{}", e[0].message);
+    // And why the import was split.
+    let why = e.last().unwrap();
+    assert_eq!(why.code, "store.duplicate_effect", "{e:?}");
+    assert!(
+        why.message.contains("two batches")
+            && why.message.contains("a.Ask")
+            && why.message.contains("b.Ask"),
+        "{}",
+        why.message
+    );
     assert!(cb.view("State").is_err(), "the first batch was undone");
     assert!(cb.view("a.Ask").is_err());
     assert_eq!(cb.group_count().unwrap(), groups);

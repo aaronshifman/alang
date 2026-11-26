@@ -1484,11 +1484,33 @@ impl Codebase {
     /// of the first batch whose structural twin is already stored under a smaller name
     /// (`resolve.unknown_ctor`), because data twins do not alias their constructors.
     pub(crate) fn define_or_split(&mut self, forms: Vec<Form>) -> Res<Defined> {
-        let duplicate = |ds: &[Diagnostic]| ds.iter().any(|d| d.code == "store.duplicate_effect");
-        match self.atomically(|cb| cb.define_forms(forms.clone())) {
-            Err(ds) if duplicate(&ds) => {}
+        let duplicate = |d: &Diagnostic| d.code == "store.duplicate_effect";
+        let why: Vec<Diagnostic> = match self.atomically(|cb| cb.define_forms(forms.clone())) {
+            Err(ds) if ds.iter().any(duplicate) => ds.into_iter().filter(duplicate).collect(),
             r => return r,
-        }
+        };
+        // If the split fails too, say why the import was split: its errors may not mention the
+        // twin effects at all.
+        let explain = |mut ds: Vec<Diagnostic>| {
+            if !ds.iter().any(duplicate) {
+                ds.extend(why.iter().map(|d| {
+                    let mut d = d.clone();
+                    d.message = format!(
+                        "this import was defined in two batches, effects first, because {}",
+                        d.message
+                    );
+                    d.hint = Some(
+                        "the errors before this one come from the split; using one name for both \
+                         effects lets the import be defined as one batch"
+                            .into(),
+                    );
+                    d
+                }));
+            }
+            ds
+        };
+        // Keyed by bare name across data types and effects: safe, because resolve refuses a
+        // data type and an effect with the same name (`resolve.duplicate_type`).
         let types: HashMap<&str, &Form> = forms
             .iter()
             .filter(|f| matches!(f, Form::Top(TopLevel::Data(_) | TopLevel::Effect(_))))
@@ -1521,9 +1543,9 @@ impl Codebase {
             matches!(f, Form::Top(TopLevel::Data(_) | TopLevel::Effect(_)))
                 && first.contains(f.name())
         });
-        let mut out = self.define_forms(early)?;
+        let mut out = self.define_forms(early).map_err(explain)?;
         if !rest.is_empty() {
-            let more = self.define_forms(rest)?;
+            let more = self.define_forms(rest).map_err(explain)?;
             out.items.extend(more.items);
             out.refines.extend(more.refines);
         }

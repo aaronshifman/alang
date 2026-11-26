@@ -372,3 +372,32 @@ fn bodies_nested_to_the_parser_limit_encode() {
         }
     });
 }
+
+#[test]
+fn a_sat_query_that_unfolds_recursion_does_not_take_the_next_one_down() {
+    let Some(spec) = alang_smt::test_solver() else {
+        return;
+    };
+    on_stack(move || {
+        let mut s = Solver::start(&spec).unwrap();
+        let c = cb("(data Tree (Node Int Forest))
+(data Forest (FNil) (FCons Tree Forest))
+(def tsize (fn (t) (match t ((Node _ f) (+ 1 (fsize f))))))
+(def fsize (fn (f) (match f ((FNil) 0) ((FCons t r) (+ (tsize t) (fsize r))))))
+(law small (fn (t) (not (> (tsize t) 1))))");
+        // False (a tree of two nodes): sat, found by unfolding tsize/fsize. z3 5.4.1 used to
+        // crash on the next check-sat once this scope was popped.
+        let e = encode::encode(&attempt(&c, "small").unwrap(), Options::default());
+        assert_eq!(
+            ask(&mut s, negated(&e), Duration::from_secs(5)),
+            Answer::Sat
+        );
+        let a = ask(
+            &mut s,
+            "(declare-const y Bool) (assert y)".into(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(a, Answer::Sat);
+        assert_eq!(s.starts(), 1, "the same process answered both");
+    });
+}

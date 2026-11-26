@@ -33,10 +33,11 @@ pub struct Encoded {
     /// Per [`DataId`]: the mangled name of the data instance and of each of its constructors
     /// (in `MData::ctors` order), unquoted, as `Sexp` atoms hold them, for decoding.
     /// Instances that are not value sorts (`MData::sort == false`) are listed but never
-    /// declared.
+    /// declared: callers must check `MData::sort` before naming one in a query.
     pub data_names: Vec<(String, Vec<String>)>,
     /// Per [`DataId`]: the instance's sort text, and its `valid:` predicate if any (for
-    /// induction). Only value-sort instances are declared.
+    /// induction). Entries for instances that are not value sorts (`MData::sort == false`)
+    /// name a datatype that is never declared: callers must check `MData::sort` first.
     pub sorts: Vec<(String, Option<String>)>,
     /// The symbol tables, for [`Encoded::printer`].
     names: Names,

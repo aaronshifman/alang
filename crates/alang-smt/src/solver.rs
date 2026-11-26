@@ -1,5 +1,6 @@
 //! The solver process (A11, A20): a long-lived z3 or cvc5 speaking SMT-LIB2 over pipes, one
-//! self-contained `push`/`pop` query at a time, with a watchdog that kills it when it overruns.
+//! self-contained query at a time (each ends with `(reset)`), with a watchdog that kills it
+//! when it overruns.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -303,7 +304,7 @@ fn read_output(stdout: std::process::ChildStdout, tx: Sender<Sexp>) {
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// The watchdog's slack beyond the solver's own timeout (A11).
 const GRACE: Duration = Duration::from_millis(500);
-/// How long follow-up commands (`get-info`, `pop`) may take, and the least `get-value` gets.
+/// How long follow-up commands (`get-info`, `reset`) may take, and the least `get-value` gets.
 const FOLLOW_UP: Duration = Duration::from_secs(2);
 /// cvc5's per-check limit before any query has set one.
 const DEFAULT_BUDGET_MS: u64 = 2000;
@@ -313,6 +314,8 @@ pub struct Solver {
     spec: SolverSpec,
     label: String,
     proc: Option<Proc>,
+    /// Processes started so far (1 after `start`).
+    starts: u32,
 }
 
 impl Solver {
@@ -323,7 +326,15 @@ impl Solver {
             spec: spec.clone(),
             label,
             proc: Some(proc),
+            starts: 1,
         })
+    }
+
+    /// How many processes this solver has started (1 after [`Solver::start`]); a restart
+    /// after a kill, crash or error adds one.
+    #[doc(hidden)]
+    pub fn starts(&self) -> u32 {
+        self.starts
     }
 
     /// `z3 5.4.1`.
@@ -349,7 +360,10 @@ impl Solver {
         if self.proc.is_none() {
             // A restart's handshake comes on top of `timeout`, and can take up to START_TIMEOUT.
             match Proc::spawn(&self.spec, ms) {
-                Ok((p, _)) => self.proc = Some(p),
+                Ok((p, _)) => {
+                    self.proc = Some(p);
+                    self.starts += 1;
+                }
                 Err(why) => return answer(Answer::Unknown(format!("internal: {why}"))),
             }
         }
@@ -394,8 +408,14 @@ impl Solver {
             self.stop();
             return reply;
         }
-        // A failed pop kills the process (the next query restarts it) but keeps the verdict.
-        let _ = self.run("(pop 1)", deadline(FOLLOW_UP));
+        // `(reset)`, not `(pop 1)`: z3 5.4.1 also segfaults on the next check-sat after a `sat`
+        // whose search unfolded recursive functions once that scope is popped; a reset avoids
+        // it. It clears options too, so the A11 setup is sent again. A failed reset kills the
+        // process (the next query restarts it) but keeps the verdict.
+        let _ = self.run(
+            "(reset)\n(set-option :print-success false)",
+            deadline(FOLLOW_UP),
+        );
         reply
     }
 

@@ -347,6 +347,7 @@ impl Solver {
             self.stop();
         }
         if self.proc.is_none() {
+            // A restart's handshake comes on top of `timeout`, and can take up to START_TIMEOUT.
             match Proc::spawn(&self.spec, ms) {
                 Ok((p, _)) => self.proc = Some(p),
                 Err(why) => return answer(Answer::Unknown(format!("internal: {why}"))),

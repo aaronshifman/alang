@@ -1,9 +1,15 @@
 //! S-expressions as SMT solvers print them: atoms, `|quoted|` symbols, `"strings"` and lists.
 //!
-//! Reading and printing use explicit stacks, not recursion, so a model of a long list (a
-//! `(Cons … (Cons …))` nested thousands deep) cannot overflow a thread's stack.
+//! Reading and printing use explicit stacks, not recursion, and the reader caps nesting at
+//! [`MAX_DEPTH`], so a model of a long list (a `(Cons … (Cons …))` chain) is either read safely
+//! or refused: it can never overflow a thread's stack, here or in recursive code (such as the
+//! drop glue or a decoder) that walks what was read.
 
 use std::collections::VecDeque;
+
+/// The deepest list nesting the reader accepts; deeper input is an error. It keeps recursive
+/// walks of a read value (dropping it, decoding it) well within a 2 MiB thread stack.
+pub const MAX_DEPTH: usize = 5000;
 
 /// One s-expression read from solver output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +136,9 @@ impl Reader {
                     None => return Ok(i),
                 },
                 '(' => {
+                    if self.stack.len() == MAX_DEPTH {
+                        return Err(format!("lists nested deeper than {MAX_DEPTH}"));
+                    }
                     self.stack.push(Vec::new());
                     i += 1;
                 }
@@ -256,8 +265,8 @@ mod tests {
 
     #[test]
     fn deep_nesting_reads_and_prints_without_recursion() {
-        let n = 200_000;
-        let text = format!("{}nil{}", "(cons 1 ".repeat(n), ")".repeat(n));
+        let chain = |n: usize| format!("{}nil{}", "(cons 1 ".repeat(n), ")".repeat(n));
+        let text = chain(MAX_DEPTH);
         let (e, _) = read(&text).unwrap().unwrap();
         assert_eq!(e.to_string(), text);
         let mut depth = 0;
@@ -266,8 +275,13 @@ mod tests {
             depth += 1;
             at = &items[2];
         }
-        assert_eq!(depth, n);
-        // Dropping is recursive; leak the value rather than test the drop glue here.
-        std::mem::forget(e);
+        assert_eq!(depth, MAX_DEPTH);
+        // Past the cap, the reader refuses, however deep the input goes.
+        for n in [MAX_DEPTH + 1, 200_000] {
+            let e = read(&chain(n)).unwrap_err();
+            assert!(e.contains("nested deeper than"), "{e}");
+            let mut r = Reader::default();
+            assert!(r.feed(&chain(n)).is_err());
+        }
     }
 }

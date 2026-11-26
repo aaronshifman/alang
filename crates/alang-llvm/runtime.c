@@ -823,8 +823,10 @@ static void dq_push(Deque *q, void *x) {
         a = n;
     }
     atomic_store_explicit(&a->buf[b % a->size], x, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&q->bottom, b + 1, memory_order_relaxed);
+    /* A release store, not a release fence and a relaxed store: the two order the same, but
+     * ThreadSanitizer does not model standalone fences, so only this shows it the edge from the
+     * pusher's writes to `x` to a thief's acquire load of `bottom`. */
+    atomic_store_explicit(&q->bottom, b + 1, memory_order_release);
 }
 /* Owner only: the newest item, or NULL. */
 static void *dq_take(Deque *q) {
@@ -1016,6 +1018,7 @@ struct Worker {
     uint64_t rng;     /* victim choice (xorshift) */
     unsigned tick;
     void *tsan;       /* the worker thread's own TSan fiber (NULL without TSan) */
+    void *alt;        /* its signal stack (alt_stack): held here, so it stays reachable */
     Stack *body_stacks; /* cached task-size body stacks (H34), at most BODY_CACHE */
     int nbody;
 };
@@ -1348,11 +1351,14 @@ __attribute__((noreturn)) static void fiber_end(Task *t) {
     abort(); /* a retired fiber is never resumed */
 }
 
-/* A guard-page fault on a fiber's stack is handled on this thread's own signal stack. */
-static void alt_stack(void) {
+/* A guard-page fault on a fiber's stack is handled on this thread's own signal stack. Workers
+ * never exit, so it lives as long as the process; the worker holds it, so LeakSanitizer sees it
+ * reachable and does not report it as a leak. */
+static void alt_stack(Worker *w) {
     size_t n = 1 << 16;
     void *p = malloc(n);
     if (!p) OOM(-1);
+    w->alt = p;
     stack_t ss = {.ss_sp = p, .ss_size = n, .ss_flags = 0};
     if (sigaltstack(&ss, NULL) != 0) {
         fprintf(stderr, "error[internal]: cannot install a signal stack\n");
@@ -1369,7 +1375,7 @@ static void *worker_main(void *arg) {
 #ifdef ALANG_TSAN
     w->tsan = __tsan_get_current_fiber();
 #endif
-    alt_stack();
+    alt_stack(w);
     for (;;) {
         Task *t = next_task(w);
         w->cur = t;

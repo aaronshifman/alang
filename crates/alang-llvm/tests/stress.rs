@@ -212,48 +212,52 @@ fn sanitized_builds_link() {
 
 /// With ALANG_SANITIZE=thread the stress programs run clean under ThreadSanitizer. Skipped where
 /// a trivial sanitized binary doesn't run (macOS 26 with Apple clang 17 segfaults on hello
-/// world; plan amendment A13): meant for Linux CI.
+/// world; plan amendment A13): meant for Linux CI (scripts/sanitize-linux.sh).
 #[test]
 fn thread_sanitizer() {
-    if !have_clang() || !sanitizer_works("thread") {
-        eprintln!("warning: ThreadSanitizer does not run here; skipping");
+    runs_clean_under("thread");
+}
+
+/// With ALANG_SANITIZE=address the stress programs run clean under AddressSanitizer, its leak
+/// check included. Skipped where it doesn't run, as above.
+#[test]
+fn address_sanitizer() {
+    runs_clean_under("address");
+}
+
+fn runs_clean_under(kind: &str) {
+    if !have_clang() || !sanitizer_works(kind) {
+        eprintln!("warning: -fsanitize={kind} does not run here; skipping");
         return;
     }
-    for name in ["pingpong", "counter", "tree", "caf"] {
+    let corpus = ["pingpong", "counter", "tree", "caf"].map(|name| {
         let p = here().join(format!("../alang-interp/tests/concurrent/{name}.alang"));
-        let expected = std::fs::read_to_string(p.with_extension("out")).unwrap();
-        let b = build_sanitized(&codebase(&std::fs::read_to_string(&p).unwrap()), "thread");
-        let r = run_with_timeout(&b.path, 8, &here(), LIMIT);
-        assert_eq!(
-            (r.stdout.as_str(), r.code),
-            (expected.as_str(), 0),
-            "{name}: {}",
-            r.stderr
-        );
-        assert!(
-            !r.stderr.contains("ThreadSanitizer"),
-            "{name}: {}",
-            r.stderr
-        );
-    }
+        let src = std::fs::read_to_string(&p).unwrap();
+        (
+            name,
+            src,
+            std::fs::read_to_string(p.with_extension("out")).unwrap(),
+        )
+    });
     // V7 (Task 17): handlers in many tasks, and parks inside a body and a clause.
-    for (name, src, out) in [
-        ("handlers_in_many_tasks", many_handlers(), "328350000\n"),
-        ("parks", PARKS.to_string(), "50\n"),
-    ] {
-        let b = build_sanitized(&codebase(&src), "thread");
+    let v7 = [
+        (
+            "handlers_in_many_tasks",
+            many_handlers(),
+            "328350000\n".to_string(),
+        ),
+        ("parks", PARKS.to_string(), "50\n".to_string()),
+    ];
+    for (name, src, out) in corpus.into_iter().chain(v7) {
+        let b = build_sanitized(&codebase(&src), kind);
         let r = run_with_timeout(&b.path, 8, &here(), LIMIT);
         assert_eq!(
             (r.stdout.as_str(), r.code),
-            (out, 0),
+            (out.as_str(), 0),
             "{name}: {}",
             r.stderr
         );
-        assert!(
-            !r.stderr.contains("ThreadSanitizer"),
-            "{name}: {}",
-            r.stderr
-        );
+        assert!(!r.stderr.contains("Sanitizer"), "{name}: {}", r.stderr);
     }
 }
 

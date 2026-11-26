@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use alang_check::ProofStatus;
-use alang_check::prove::{ProveConfig, prove_one};
+use alang_check::prove::{ProveConfig, attempt_one, prove_one};
 use alang_smt::{Answer, Solver, encode, mono, query};
 use alang_store::Codebase;
 use common::{cb, cfg};
@@ -44,9 +44,10 @@ fn declined_at(c: &mut Codebase, name: &str, at: &str) -> String {
     reason
 }
 
-/// The reason `name` is not attempted for, under `cfg`.
+/// The reason `name` is not attempted for, under `cfg`: the attempt alone, since sampling
+/// would fail most of these first (they divide by zero), and `check` then does not attempt them.
 fn declined(c: &mut Codebase, name: &str, cfg: ProveConfig) -> String {
-    let p = prove_one(c, name, cfg);
+    let p = attempt_one(c, name, cfg);
     assert_eq!(p.status, ProofStatus::NotAttempted, "{name}: {p:?}");
     p.reason.unwrap()
 }

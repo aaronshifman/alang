@@ -3,10 +3,11 @@
 //! mismatch report when the two disagree.
 //!
 //! mono, the encoder, model decoding and deep [`Val`]s recurse, so everything here runs on a
-//! thread with an [`alang_smt::STACK`]-sized stack: [`prove_one`] (and `check` with `prove`,
-//! A1) spawns one with [`alang_smt::on_stack`] and runs the whole property there, codebase,
-//! harness and solver included. A [`Codebase`] is `Send` but not `Sync`, so the solver-side work
-//! cannot be sent alone to a worker thread while the caller keeps the codebase.
+//! thread with an [`alang_smt::STACK`]-sized stack: `check` with `prove` (A1, and so
+//! [`prove_one`]) spawns one with [`alang_smt::on_stack`] and runs the whole call there,
+//! codebase, harness and solver included. A [`Codebase`] is `Send` but not `Sync`, so the
+//! solver-side work cannot be sent alone to a worker thread while the caller keeps the
+//! codebase.
 
 mod induct;
 mod names;
@@ -21,18 +22,15 @@ use alang_smt::{
 use alang_store::{Codebase, MemberRef, PropInfo};
 use alang_syntax::Diagnostic;
 
-use crate::generate::Gen;
 use crate::harness::{Harness, Trial};
-use crate::run::{
-    CheckConfig, Status, extra_data, param_types, recordable, result, runnable, shrink_failure,
-    to_record, verdict,
-};
+use crate::run::{CheckConfig, Scope, extra_data, param_types, runnable};
 use crate::smtval::CtorNames;
-use crate::val::{Val, args_json};
+use crate::val::Val;
 
 use induct::{AfterPlain, Induction, after_plain, induct};
 pub(crate) use names::param_names;
-pub(crate) use report::{dump_suffix, inputs_text};
+use report::dump_suffix;
+pub(crate) use report::inputs_text;
 
 /// The outcome of proving one property (A13).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +122,8 @@ pub(crate) enum Attempt {
         method: String,
         solver: String,
         assumed: Vec<(String, MemberRef)>,
+        /// The plain query: what a mismatch report saves (A18).
+        query: Query,
     },
     /// A replayed failing input, before shrinking, and its trial.
     Refuted {
@@ -174,6 +174,36 @@ impl Prover {
             Some(Ok(s)) => Some(s.label()),
             _ => None,
         }
+    }
+
+    /// The solver's label, starting it if it has not been; `None` when there is no solver
+    /// (A15: then a cached proof's label is not compared).
+    pub(crate) fn label(&mut self) -> Option<String> {
+        solver_in(&mut self.solver, self.cfg.solver.as_deref())
+            .ok()
+            .map(|s| s.label().to_string())
+    }
+
+    /// The mismatch message (A18) for a proof of `p` that a concrete input, `inputs` (alang
+    /// source), fails: `query` is the proof's plain query, saved as a dump says.
+    pub(crate) fn contradiction(
+        &self,
+        cb: &Codebase,
+        p: &PropInfo,
+        inputs: &[String],
+        query: &Query,
+    ) -> String {
+        format!(
+            "the solver proved it, but it is false when run at ({}), so the SMT encoding is wrong (an alang bug); proof abandoned{}",
+            inputs_text(cb, p, inputs),
+            dump_suffix(
+                &self.cfg,
+                &p.name,
+                "the solver proved it, but a concrete input fails it",
+                query,
+                &[]
+            )
+        )
     }
 
     /// Tries to prove `p` (against `implementation`, for a spec): mono, then the definedness
@@ -270,6 +300,7 @@ impl Prover {
                 method,
                 solver: solver.label().to_string(),
                 assumed: prog.assumed.clone(),
+                query: job.query.clone(),
             },
             Induction::Unknown(why) => Attempt::Unknown(why),
             Induction::Timeout(why) => Attempt::Timeout(why),
@@ -322,6 +353,7 @@ impl Job<'_> {
                 method: "smt".into(),
                 solver: label.to_string(),
                 assumed: self.prog.assumed.clone(),
+                query: self.query.clone(),
             },
             Answer::Sat => self.replay(cfg, &reply.values.unwrap_or_default()),
             Answer::Unknown(why) => Attempt::Unknown(why),
@@ -372,8 +404,18 @@ impl Job<'_> {
             Trial::Fail(_) => Attempt::Refuted { args, trial },
             Trial::Pass => Attempt::Mismatch(format!(
                 "the solver's counterexample ({}) passes when run, so the SMT encoding is wrong (an alang bug); proof abandoned{}",
-                inputs_text(self.cb, self.p, &args),
-                dump_suffix(cfg, &self.p.name, &self.query, values)
+                inputs_text(
+                    self.cb,
+                    self.p,
+                    &args.iter().map(Val::source).collect::<Vec<_>>()
+                ),
+                dump_suffix(
+                    cfg,
+                    &self.p.name,
+                    "the solver's counterexample passes when run",
+                    &self.query,
+                    values
+                )
             )),
             Trial::Budget(_) => Attempt::Unknown(
                 "the solver's counterexample ran out of budget when replayed".into(),
@@ -392,17 +434,89 @@ fn proof(status: ProofStatus, solver: Option<String>, reason: Option<String>) ->
     }
 }
 
-/// The least time `prove_one` gives a replay, a shrink trial, and shrinking as a whole, so a
+/// The proof field an attempt `a` gives, the running solver's label being `label`.
+pub(crate) fn proof_of(a: &Attempt, label: Option<&str>) -> Proof {
+    let label = label.map(str::to_string);
+    match a {
+        Attempt::Proved {
+            method,
+            solver,
+            assumed,
+            ..
+        } => {
+            let mut assumptions: Vec<String> = assumed.iter().map(|(n, _)| n.clone()).collect();
+            assumptions.sort();
+            assumptions.dedup();
+            Proof {
+                status: ProofStatus::Proved,
+                method: Some(method.clone()),
+                solver: Some(solver.clone()),
+                assumptions,
+                reason: None,
+            }
+        }
+        Attempt::Refuted { .. } => Proof {
+            method: Some("smt".into()),
+            ..proof(ProofStatus::Refuted, label, None)
+        },
+        Attempt::Mismatch(m) | Attempt::Unknown(m) => {
+            proof(ProofStatus::Unknown, label, Some(m.clone()))
+        }
+        Attempt::Timeout(m) => proof(ProofStatus::Timeout, label, Some(m.clone())),
+        Attempt::NotAttempted(m) => proof(ProofStatus::NotAttempted, None, Some(m.clone())),
+        Attempt::NoSolver(m) => proof(ProofStatus::NoSolver, None, Some(m.clone())),
+    }
+}
+
+/// The least time `prove_one` gives its call and each trial (a replay, a shrink trial), so a
 /// loaded machine does not cut them short.
 const SLACK: Duration = Duration::from_secs(60);
 
-/// Proves the property or law `name` alone, without sampling it first: the harness is built
-/// as `check` builds it, and a refutation is shrunk, remembered and recorded as `check`
-/// records a failure, so `cached` shows it. For tests; A16 wires proving into `check`.
+/// Checks the property or law `name` alone with proving: `check` with `Scope::Named` and
+/// `prove`, so it is sampled first (or its cached record used) and its result recorded as
+/// `check` records it. Returns the result's proof field, or, for a result without one, a
+/// `NotAttempted` proof with the reason. For tests.
 #[doc(hidden)]
 pub fn prove_one(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Proof {
+    let slack = cfg.time.max(SLACK);
+    let mut check = CheckConfig {
+        time: cfg.time.saturating_add(slack),
+        prove: Some(cfg),
+        ..CheckConfig::default()
+    };
+    check.trial.timeout = check.trial.timeout.max(slack);
+    let rs = match crate::run::check(cb, &Scope::Named(name.to_string()), &check) {
+        Ok(rs) => rs,
+        Err(d) => {
+            return proof(
+                ProofStatus::Unknown,
+                None,
+                Some(format!("{}: {}", d.code, d.message)),
+            );
+        }
+    };
+    match rs.into_iter().find(|r| r.property == name) {
+        Some(r) => r.proof.unwrap_or_else(|| {
+            let why = r
+                .fault
+                .unwrap_or_else(|| format!("it is {}", r.status.as_str()));
+            proof(ProofStatus::NotAttempted, None, Some(why))
+        }),
+        None => proof(
+            ProofStatus::Unknown,
+            None,
+            Some(format!("`{name}` is not a property or a law")),
+        ),
+    }
+}
+
+/// Attempts the property or law `name` without sampling it, and records nothing: the
+/// attempt's own verdict, for tests of what an attempt decides about a property that
+/// sampling would fail first (one that divides by zero, say). A refutation is not shrunk.
+#[doc(hidden)]
+pub fn attempt_one(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Proof {
     alang_smt::on_stack(move || {
-        prove_here(cb, name, cfg).unwrap_or_else(|d| {
+        attempt_here(cb, name, cfg).unwrap_or_else(|d| {
             proof(
                 ProofStatus::Unknown,
                 None,
@@ -412,7 +526,7 @@ pub fn prove_one(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Proof {
     })
 }
 
-fn prove_here(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, Diagnostic> {
+fn attempt_here(cb: &Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, Diagnostic> {
     let not_attempted = |why: String| Ok(proof(ProofStatus::NotAttempted, None, Some(why)));
     let p = cb
         .props()?
@@ -429,71 +543,32 @@ fn prove_here(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, 
         }
     };
     let cx = cb.eval_context()?;
-    let names = CtorNames::new(&cx);
-    let slack = cfg.time.max(SLACK);
-    let mut check = CheckConfig::default();
-    check.trial.timeout = check.trial.timeout.max(slack);
     let Some(tys) = param_types(cb, &cx, &p)? else {
         return not_attempted("its types are out of date; see `todo`".into());
     };
-    let extra = extra_data(&cx, &tys);
-    let harness = match Harness::new(cb, &cx, p.member, implementation, &extra, &check.trial) {
-        Ok(h) => h,
-        // As in `run_prop`: a property that does not lower fails (A16: not attempted).
-        Err(ds) => {
-            let fault = ds.first().map(|d| format!("{}: {}", d.code, d.message));
-            let r = result(&p, Status::Failed, fault, 0, 0);
-            if recordable(&r) {
-                cb.record_check(&to_record(&p, implementation, &r))?;
-            }
-            return not_attempted("it fails when run".into());
-        }
+    let mut trial = CheckConfig::default().trial;
+    trial.timeout = trial.timeout.max(cfg.time.max(SLACK));
+    let Ok(harness) = Harness::new(
+        cb,
+        &cx,
+        p.member,
+        implementation,
+        &extra_data(&cx, &tys),
+        &trial,
+    ) else {
+        return not_attempted("it fails when run".into());
     };
-    let mut prover = Prover::new(cfg.clone());
     let deadline = Instant::now() + cfg.time;
-    let a = prover.attempt(cb, &names, &p, implementation, &harness, deadline);
-    let label = prover.running_label().map(str::to_string);
-    Ok(match a {
-        Attempt::Proved {
-            method,
-            solver,
-            assumed,
-        } => {
-            let mut assumptions: Vec<String> = assumed.into_iter().map(|(n, _)| n).collect();
-            assumptions.sort();
-            assumptions.dedup();
-            Proof {
-                status: ProofStatus::Proved,
-                method: Some(method),
-                solver: Some(solver),
-                assumptions,
-                reason: None,
-            }
-        }
-        Attempt::Refuted { args, trial } => {
-            let g = Gen::new(cx.env(), cx.resolver(), &tys);
-            let until = Instant::now() + slack;
-            let (small, last) = shrink_failure(&g, &tys, &harness, args, trial, &check, until);
-            let (status, fault) = verdict(last);
-            cb.remember_counterexample(p.member, &args_json(&small))?;
-            // Seed 0, no trials and the default (sampled) evidence are placeholders: nothing
-            // was sampled here. In `check`, a refutation carries sampling's (A16).
-            let mut r = result(&p, status, fault, 0, 0);
-            r.counterexample = Some(small.iter().map(Val::source).collect());
-            if recordable(&r) {
-                cb.record_check(&to_record(&p, implementation, &r))?;
-            }
-            Proof {
-                method: Some("smt".into()),
-                ..proof(ProofStatus::Refuted, label, None)
-            }
-        }
-        Attempt::Mismatch(m) => proof(ProofStatus::Unknown, label, Some(m)),
-        Attempt::Unknown(m) => proof(ProofStatus::Unknown, label, Some(m)),
-        Attempt::Timeout(m) => proof(ProofStatus::Timeout, label, Some(m)),
-        Attempt::NotAttempted(m) => proof(ProofStatus::NotAttempted, None, Some(m)),
-        Attempt::NoSolver(m) => proof(ProofStatus::NoSolver, None, Some(m)),
-    })
+    let mut prover = Prover::new(cfg);
+    let a = prover.attempt(
+        cb,
+        &CtorNames::new(&cx),
+        &p,
+        implementation,
+        &harness,
+        deadline,
+    );
+    Ok(proof_of(&a, prover.running_label()))
 }
 
 #[cfg(test)]

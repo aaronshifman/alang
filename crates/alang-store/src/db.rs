@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS checks (
   status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL, counterexample TEXT, fault TEXT, discarded INTEGER,
   evidence TEXT NOT NULL DEFAULT 'sampled', bound INTEGER, complete INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (prop_hash, prop_idx, impl_hash, impl_idx));
+CREATE TABLE IF NOT EXISTS proofs (prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL, method TEXT NOT NULL, solver TEXT NOT NULL, encoding INTEGER NOT NULL, assumptions TEXT NOT NULL, PRIMARY KEY (prop_hash, prop_idx, impl_hash, impl_idx));
 CREATE TABLE IF NOT EXISTS counterexamples (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, args TEXT NOT NULL,
   PRIMARY KEY (prop_hash, prop_idx, args));
@@ -683,7 +684,7 @@ pub(crate) fn log(conn: &Connection, name: &str) -> DbResult<Vec<LogEntry>> {
 }
 
 /// How an implementation is keyed in `checks`: an empty hash for none.
-fn impl_key(implementation: Option<MemberRef>) -> (Vec<u8>, u32) {
+pub(crate) fn impl_key(implementation: Option<MemberRef>) -> (Vec<u8>, u32) {
     match implementation {
         Some(m) => (m.hash.0.to_vec(), m.idx),
         None => (Vec::new(), 0),

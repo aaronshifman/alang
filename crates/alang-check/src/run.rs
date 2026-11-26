@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alang_interp::Config;
 use alang_store::{
-    CheckRecord, Codebase, EvalContext, Hash, Implementation, Kind, LockState, MemberRef, PropInfo,
+    Assumption, CheckRecord, Codebase, EvalContext, Hash, Implementation, Kind, LockState,
+    MemberRef, PropInfo,
 };
 use alang_syntax::Diagnostic;
 use alang_types::{Ty, ints, property_params, subst_gen};
@@ -16,8 +17,11 @@ use crate::enumerate::Enumerator;
 use crate::evidence::Evidence;
 use crate::generate::{Gen, data_names};
 use crate::harness::{Harness, Trial};
+use crate::proofcache;
+use crate::prove::{Attempt, Proof, ProofStatus, ProveConfig, Prover, inputs_text, proof_of};
 use crate::rng::Rng;
 use crate::shrink::shrink;
+use crate::smtval::CtorNames;
 use crate::vacuity::{precondition, unused_subject};
 use crate::val::{Val, args_from_json, args_json};
 
@@ -46,6 +50,9 @@ pub struct CheckConfig {
     /// Each trial's interpreter limits. A requested `trial.halt` ends the whole call early, as if
     /// its time ran out: what finished is reported and cached, the rest is `Unchecked`.
     pub trial: Config,
+    /// Also try to prove each property with an SMT solver (V5, A16). `None` (the default)
+    /// never starts a solver; cached proofs are shown either way.
+    pub prove: Option<ProveConfig>,
 }
 
 impl Default for CheckConfig {
@@ -62,6 +69,7 @@ impl Default for CheckConfig {
                 timeout: Duration::from_secs(1),
                 ..Config::default()
             },
+            prove: None,
         }
     }
 }
@@ -133,6 +141,9 @@ pub struct CheckResult {
     /// How the verdict was reached; `None` when nothing ran (unchecked, unimplemented,
     /// type_mismatch, effectful, or a property that could not be lowered or generated).
     pub evidence: Option<Evidence>,
+    /// The proof, or why there is none (A13): set when the evidence is `Proved`, and whenever
+    /// `prove` was asked for and the property ran or has a cached record.
+    pub proof: Option<Proof>,
 }
 
 /// Which properties a check covers. Only `Named` reaches properties inside mounted libraries:
@@ -172,6 +183,7 @@ pub(crate) fn result(
         warnings: Vec::new(),
         drifted: false,
         evidence: None,
+        proof: None,
     }
 }
 
@@ -193,6 +205,7 @@ fn from_record(p: &PropInfo, r: &CheckRecord) -> CheckResult {
         // it was fresh.
         evidence: (r.status == "passed" || r.counterexample.is_some() || r.trials > 0)
             .then(|| record_evidence(r)),
+        proof: None,
     }
 }
 
@@ -437,13 +450,15 @@ fn settled(cb: &Codebase, cx: &EvalContext, p: &PropInfo, e: Evidence) -> Result
 
 /// Whether `p`, with the cached result `cached`, runs now: when there is no cached result, a
 /// seed is given, or the cached pass is weaker than this check could make it. The parameter
-/// types (for an example's single trial) are only looked up when that might be so.
+/// types (for an example's single trial) are only looked up when that might be so. A pass
+/// with a valid proof (`proved`) needs no run.
 fn needs_run(
     cb: &Codebase,
     cx: &EvalContext,
     p: &PropInfo,
     cfg: &CheckConfig,
     cached: &Option<CheckRecord>,
+    proved: bool,
 ) -> Result<bool, Diagnostic> {
     let Some(r) = cached else {
         return Ok(true);
@@ -451,7 +466,7 @@ fn needs_run(
     if cfg.seed != Seed::Derived {
         return Ok(true);
     }
-    if r.status != "passed" {
+    if r.status != "passed" || proved {
         return Ok(false);
     }
     let e = record_evidence(r);
@@ -505,19 +520,58 @@ pub(crate) fn verdict(t: Trial) -> (Status, Option<String>) {
 ///
 /// A record is keyed by the property and implementation members only, not by `cfg.trial`'s
 /// interpreter limits: a result found under one step limit is reused under another.
+///
+/// A pass with a valid cached proof shows as `proved`, with no solver (A15). With `cfg.prove`,
+/// each property without one is also proved (A16): the whole call runs on an
+/// [`alang_smt::STACK`]-sized thread, with one solver started when first needed.
 pub fn check(
     cb: &mut Codebase,
     scope: &Scope,
     cfg: &CheckConfig,
 ) -> Result<Vec<CheckResult>, Diagnostic> {
+    match &cfg.prove {
+        None => check_with(cb, scope, cfg, None),
+        Some(pc) => {
+            let pc = pc.clone();
+            alang_smt::on_stack(move || check_with(cb, scope, cfg, Some(Prover::new(pc))))
+        }
+    }
+}
+
+/// One `check` call's proving: its solver, and the constructor names its models are read with.
+struct Proving {
+    prover: Prover,
+    names: CtorNames,
+}
+
+fn check_with(
+    cb: &mut Codebase,
+    scope: &Scope,
+    cfg: &CheckConfig,
+    prover: Option<Prover>,
+) -> Result<Vec<CheckResult>, Diagnostic> {
     let deadline = Instant::now() + cfg.time;
     let selected = select(cb, scope)?;
     let cx = cb.eval_context()?;
-    /// What is done with one property: a result known without a run, nothing, or a run.
+    let active = proofcache::active(cb)?;
+    let mut proving = prover.map(|prover| Proving {
+        prover,
+        names: CtorNames::new(&cx),
+    });
+    /// What is done with one property: a result known without a run, nothing, or a run (a
+    /// sampling run when `sample`, else the cached record; then an attempt, with `prove`).
     enum Plan<'a> {
         Known(CheckResult),
         Skip,
-        Run(&'a PropInfo, Option<MemberRef>, Option<CheckRecord>),
+        Run {
+            p: &'a PropInfo,
+            implementation: Option<MemberRef>,
+            cached: Option<CheckRecord>,
+            sample: bool,
+            /// A valid proof by another solver than the running one: proved again, and
+            /// forgotten if that fails (A15).
+            relabel: bool,
+        },
     }
     let mut plan = Vec::new();
     for (p, imp) in with_implementations(cb, &selected)? {
@@ -541,58 +595,294 @@ pub fn check(
             }
         };
         let cached = cached_run(cb, p, implementation)?;
-        plan.push(if needs_run(cb, &cx, p, cfg, &cached)? {
-            Plan::Run(p, implementation, cached)
+        let proof = proofcache::valid(cb, &active, p, implementation)?;
+        let relabel = match (&proof, &mut proving) {
+            (Some(row), Some(pv)) => pv
+                .prover
+                .label()
+                .is_some_and(|l| row.solver.as_deref() != Some(l.as_str())),
+            _ => false,
+        };
+        let proved = proof.is_some() && !relabel;
+        let sample = needs_run(cb, &cx, p, cfg, &cached, proved)?;
+        // With `prove`, a property without a valid proof is attempted even when its cached
+        // record needs no run: one the scope reports, or one an attempt could change.
+        let attempt = proving.is_some()
+            && !proved
+            && (reports_known(scope, p)
+                || cached.as_ref().is_some_and(|c| {
+                    c.status == "passed" || (c.status == "failed" && c.fault.is_none())
+                }));
+        plan.push(if sample || attempt {
+            Plan::Run {
+                p,
+                implementation,
+                cached,
+                sample,
+                relabel,
+            }
         } else {
             match &cached {
                 Some(r) if reports_known(scope, p) => {
-                    Plan::Known(annotate(cb, p, from_record(p, r)))
+                    let r = shown(cb, &active, p, implementation, from_record(p, r))?;
+                    Plan::Known(annotate(cb, p, r))
                 }
                 _ => Plan::Skip,
             }
         });
     }
     // Under `exhaustive`, deepening runs until its deadline, so the time is shared among the
-    // properties that run.
-    let mut left = plan.iter().filter(|w| matches!(w, Plan::Run(..))).count();
+    // properties that are sampled.
+    let mut left = plan
+        .iter()
+        .filter(|w| matches!(w, Plan::Run { sample: true, .. }))
+        .count();
     let mut out = Vec::new();
     for work in plan {
-        let (p, implementation, cached) = match work {
+        let (p, implementation, cached, sample, relabel) = match work {
             Plan::Known(r) => {
                 out.push(r);
                 continue;
             }
             Plan::Skip => continue,
-            Plan::Run(p, implementation, cached) => (p, implementation, cached),
+            Plan::Run {
+                p,
+                implementation,
+                cached,
+                sample,
+                relabel,
+            } => (p, implementation, cached, sample, relabel),
         };
-        let until = if cfg.exhaustive {
-            share(deadline, left)
-        } else {
-            deadline
-        };
-        left -= 1;
-        let r = if stopped(deadline, &cfg.trial) {
-            result(p, Status::Unchecked, None, 0, 0)
-        } else {
-            run_prop(cb, &cx, p, implementation, cfg, until)?
-        };
-        // The strongest evidence is what is kept and shown.
-        let r = match cached.as_ref().filter(|c| weaker(&r, c)) {
-            Some(c) => from_record(p, c),
-            None => {
-                if recordable(&r) {
-                    cb.record_check(&to_record(p, implementation, &r))?;
+        let r = if sample {
+            let until = if cfg.exhaustive {
+                share(deadline, left)
+            } else {
+                deadline
+            };
+            left -= 1;
+            let r = if stopped(deadline, &cfg.trial) {
+                result(p, Status::Unchecked, None, 0, 0)
+            } else {
+                run_prop(cb, &cx, p, implementation, cfg, until)?
+            };
+            // The strongest evidence is what is kept and shown.
+            match cached.as_ref().filter(|c| weaker(&r, c)) {
+                Some(c) => from_record(p, c),
+                None => {
+                    if recordable(&r) {
+                        cb.record_check(&to_record(p, implementation, &r))?;
+                    }
+                    r
                 }
-                r
+            }
+        } else {
+            match &cached {
+                Some(c) => from_record(p, c),
+                None => result(p, Status::Unchecked, None, 0, 0),
             }
         };
+        let r = match &mut proving {
+            Some(pv) => {
+                let job = Attempting {
+                    cx: &cx,
+                    p,
+                    implementation,
+                    cfg,
+                    deadline,
+                    relabel,
+                };
+                job.prove(cb, pv, r)?
+            }
+            None => r,
+        };
+        let r = shown(cb, &active, p, implementation, r)?;
         out.push(annotate(cb, p, r));
     }
     Ok(out)
 }
 
+const SMT_MISMATCH: &str = "check.smt_mismatch";
+
+/// A result's proof field when there is no attempt to report: `status`, for `reason`.
+fn unproved(status: ProofStatus, reason: impl Into<String>) -> Proof {
+    Proof {
+        status,
+        method: None,
+        solver: None,
+        assumptions: Vec::new(),
+        reason: Some(reason.into()),
+    }
+}
+
+/// One property's attempt within a `check` call.
+struct Attempting<'a> {
+    cx: &'a EvalContext,
+    p: &'a PropInfo,
+    implementation: Option<MemberRef>,
+    cfg: &'a CheckConfig,
+    deadline: Instant,
+    relabel: bool,
+}
+
+impl Attempting<'_> {
+    /// A16: proves the property after sampling (or its cached record) gave `r`, and combines
+    /// the two. A refutation of a pass makes it a failure, recorded as sampling's would be; a
+    /// proof is recorded; a mismatch keeps `r`'s verdict, with a warning.
+    fn prove(
+        &self,
+        cb: &mut Codebase,
+        pv: &mut Proving,
+        mut r: CheckResult,
+    ) -> Result<CheckResult, Diagnostic> {
+        let Attempting {
+            cx,
+            p,
+            implementation,
+            cfg,
+            deadline,
+            ..
+        } = *self;
+        let false_failure = r.status == Status::Failed && r.fault.is_none();
+        match r.status {
+            Status::Passed => {}
+            Status::Failed if false_failure => {}
+            Status::Failed | Status::BudgetExceeded => {
+                let why = "it fails when run";
+                return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
+            }
+            _ => return Ok(r),
+        }
+        let Some(tys) = param_types(cb, cx, p)? else {
+            let why = "its types are out of date; see `todo`";
+            return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
+        };
+        let extra = extra_data(cx, &tys);
+        let Ok(harness) = Harness::new(cb, cx, p.member, implementation, &extra, &cfg.trial) else {
+            let why = "it fails when run";
+            return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
+        };
+        let a = pv
+            .prover
+            .attempt(cb, &pv.names, p, implementation, &harness, deadline);
+        let mut proof = proof_of(&a, pv.prover.running_label());
+        match a {
+            Attempt::Proved {
+                method,
+                solver,
+                assumed,
+                query,
+            } => {
+                if false_failure {
+                    // A16/A18: a proof of a property that a concrete input fails.
+                    let inputs = r.counterexample.clone().unwrap_or_default();
+                    let m = pv.prover.contradiction(cb, p, &inputs, &query);
+                    proof = Proof {
+                        solver: Some(solver),
+                        ..unproved(ProofStatus::Unknown, m.clone())
+                    };
+                    mismatch(&mut r, m);
+                    cb.forget_proof(p.member, implementation)?;
+                } else {
+                    proofcache::store(cb, p, implementation, &method, &solver, &assumed)?;
+                }
+            }
+            Attempt::Refuted { args, trial } if !false_failure => {
+                let g = Gen::new(cx.env(), cx.resolver(), &tys);
+                let (small, last) = shrink_failure(&g, &tys, &harness, args, trial, cfg, deadline);
+                let (status, fault) = verdict(last);
+                cb.remember_counterexample(p.member, &args_json(&small))?;
+                // Seed, trials, discards and evidence stay sampling's (A16).
+                r.status = status;
+                r.fault = fault;
+                r.counterexample = Some(small.iter().map(Val::source).collect());
+                if recordable(&r) {
+                    cb.record_check(&to_record(p, implementation, &r))?;
+                }
+            }
+            Attempt::Mismatch(m) => mismatch(&mut r, m),
+            _ => {}
+        }
+        self.finish(cb, r, proof)
+    }
+
+    /// `r` with `proof`; a relabelled proof that was not proved again is forgotten (A15).
+    fn finish(
+        &self,
+        cb: &mut Codebase,
+        mut r: CheckResult,
+        proof: Proof,
+    ) -> Result<CheckResult, Diagnostic> {
+        if self.relabel && proof.status != ProofStatus::Proved {
+            cb.forget_proof(self.p.member, self.implementation)?;
+        }
+        r.proof = Some(proof);
+        Ok(r)
+    }
+}
+
+/// Adds the mismatch warning `m` (A18) to `r`.
+fn mismatch(r: &mut CheckResult, m: String) {
+    r.warnings.push(Warning {
+        code: SMT_MISMATCH.into(),
+        message: m,
+    });
+}
+
+/// `r` with its valid cached proof (see [`with_proof`]); a contradicted proof is forgotten.
+fn shown(
+    cb: &mut Codebase,
+    active: &[Assumption],
+    p: &PropInfo,
+    implementation: Option<MemberRef>,
+    r: CheckResult,
+) -> Result<CheckResult, Diagnostic> {
+    let (r, contradicted) = with_proof(cb, active, p, implementation, r)?;
+    if contradicted {
+        cb.forget_proof(p.member, implementation)?;
+    }
+    Ok(r)
+}
+
+/// `r` with the valid cached proof of `p` against `implementation`, if any (A16): a pass is
+/// `proved`, with the proof's details. A `false` failure contradicts the proof: it gets a
+/// mismatch warning and an `unknown` proof, and `true` says the row should be forgotten.
+fn with_proof(
+    cb: &Codebase,
+    active: &[Assumption],
+    p: &PropInfo,
+    implementation: Option<MemberRef>,
+    mut r: CheckResult,
+) -> Result<(CheckResult, bool), Diagnostic> {
+    let false_failure = r.status == Status::Failed && r.fault.is_none();
+    if r.status != Status::Passed && !false_failure {
+        return Ok((r, false));
+    }
+    let Some(proof) = proofcache::valid(cb, active, p, implementation)? else {
+        return Ok((r, false));
+    };
+    if !false_failure {
+        r.evidence = Some(Evidence::Proved);
+        r.proof = Some(proof);
+        return Ok((r, false));
+    }
+    let inputs = r.counterexample.clone().unwrap_or_default();
+    let m = format!(
+        "a cached proof ({} with {}) says it holds, but it is false when run at ({}), so the SMT encoding is wrong (an alang bug); proof abandoned",
+        proof.method.as_deref().unwrap_or("smt"),
+        proof.solver.as_deref().unwrap_or("a solver"),
+        inputs_text(cb, p, &inputs)
+    );
+    r.proof = Some(Proof {
+        solver: proof.solver,
+        ..unproved(ProofStatus::Unknown, m.clone())
+    });
+    mismatch(&mut r, m);
+    Ok((r, true))
+}
+
 /// The cached results for `name` (a spec's definition, a property or a law), without running
-/// anything: `Unchecked` where there is none, or where its owner needs work first.
+/// anything: `Unchecked` where there is none, or where its owner needs work first. A pass with
+/// a valid cached proof is `proved`.
 pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic> {
     known(cb, &select(cb, &Scope::Named(name.to_string()))?)
 }
@@ -603,6 +893,7 @@ pub fn cached_all(cb: &Codebase) -> Result<Vec<CheckResult>, Diagnostic> {
 }
 
 fn known(cb: &Codebase, selected: &[PropInfo]) -> Result<Vec<CheckResult>, Diagnostic> {
+    let active = proofcache::active(cb)?;
     let mut out = Vec::new();
     for (p, imp) in with_implementations(cb, selected)? {
         let Some(imp) = imp else {
@@ -624,6 +915,8 @@ fn known(cb: &Codebase, selected: &[PropInfo]) -> Result<Vec<CheckResult>, Diagn
             Some(r) => from_record(p, &r),
             None => result(p, Status::Unchecked, None, 0, 0),
         };
+        // Read-only: a contradicted proof is reported but not forgotten here.
+        let (r, _) = with_proof(cb, &active, p, implementation, r)?;
         out.push(annotate(cb, p, r));
     }
     Ok(out)
@@ -921,6 +1214,7 @@ fn run_prop(
         warnings: Vec::new(),
         drifted: false,
         evidence: Some(sampled),
+        proof: None,
     })
 }
 

@@ -15,8 +15,9 @@ use crate::run::{CheckConfig, Scope, Seed, Status, check, halted, stopped};
 #[derive(Debug, Clone)]
 pub struct AdequacyConfig {
     /// The checks each mutant runs (trials, sizes, per-trial limits, seed). Its `time` is
-    /// ignored: each mutant gets what is left of `time` below. A requested `check.trial.halt`
-    /// ends the call early, as if its time ran out.
+    /// ignored: each mutant gets what is left of `time` below. Its `prove` is ignored
+    /// too: a proof says nothing about a mutant (spec §6), so adequacy never starts a solver.
+    /// A requested `check.trial.halt` ends the call early, as if its time ran out.
     pub check: CheckConfig,
     /// The most mutants to try. When there are more, that many are picked at an even stride
     /// over the whole ordered list, and the rest are counted in `Adequacy::capped`.
@@ -188,6 +189,7 @@ fn baseline(
     for p in props {
         let ccfg = CheckConfig {
             time: deadline.saturating_duration_since(Instant::now()),
+            prove: None,
             ..cfg.check.clone()
         };
         for r in check(cb, &Scope::Named(p.name.clone()), &ccfg)? {
@@ -446,6 +448,7 @@ pub fn adequacy(
             for p in &props {
                 let ccfg = CheckConfig {
                     time: deadline.saturating_duration_since(Instant::now()),
+                    prove: None,
                     ..cfg.check.clone()
                 };
                 for r in check(cb, &Scope::Named(p.name.clone()), &ccfg)? {

@@ -10,6 +10,7 @@ pub mod generate;
 mod harness;
 mod merge;
 pub mod mutate;
+mod proofcache;
 pub mod prove;
 mod replay;
 pub mod rng;

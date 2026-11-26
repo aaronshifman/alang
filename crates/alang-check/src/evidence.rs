@@ -1,5 +1,5 @@
 //! How strong a property's evidence is. Weakest first: `example` (no inputs; one run), `sampled`
-//! (random trials), `exhaustive` (every input up to a size), `proved` (reserved for V5).
+//! (random trials), `exhaustive` (every input up to a size), `proved` (by an SMT solver, V5).
 
 use crate::run::{CheckResult, Status};
 
@@ -12,7 +12,7 @@ pub enum Evidence {
     /// Every input of size at most `bound` ran; `complete` when those are all the inputs there
     /// are. For a failure, `bound` is the counterexample's size.
     Exhaustive { bound: u32, complete: bool },
-    /// Reserved for V5 (SMT); never produced yet.
+    /// Proved by an SMT solver (V5); the result's `proof` has the details.
     Proved,
 }
 
@@ -82,11 +82,31 @@ impl Evidence {
 
 impl CheckResult {
     /// The status, with a pass's evidence: `passed (exhaustive ≤4)`, `failed`, `unchecked`, …
+    /// A proved pass reads `passed (proved)`, `passed (proved by induction on xs)` or
+    /// `passed (proved, assuming total: f, g)` (A13).
     pub fn status_text(&self) -> String {
         match (self.status, self.evidence) {
+            (Status::Passed, Some(Evidence::Proved)) => format!("passed ({})", self.proved_text()),
             (Status::Passed, Some(e)) => format!("passed ({})", e.label(self.trials)),
             (s, _) => s.as_str().to_string(),
         }
+    }
+
+    /// `proved`, then ` by induction on xs` for an induction, then `, assuming total: f, g`.
+    fn proved_text(&self) -> String {
+        let mut s = String::from("proved");
+        let Some(p) = &self.proof else {
+            return s;
+        };
+        if let Some(m) = p.method.as_deref().filter(|m| *m != "smt") {
+            s.push_str(" by ");
+            s.push_str(m);
+        }
+        if !p.assumptions.is_empty() {
+            s.push_str(", assuming total: ");
+            s.push_str(&p.assumptions.join(", "));
+        }
+        s
     }
 }
 
@@ -157,5 +177,52 @@ mod tests {
             "exhaustive, complete"
         );
         assert_eq!(Evidence::Example.label(1), "example");
+    }
+
+    #[test]
+    fn proved_texts() {
+        use crate::prove::{Proof, ProofStatus};
+        let proved = |method: &str, assumptions: &[&str]| CheckResult {
+            evidence: Some(Evidence::Proved),
+            proof: Some(Proof {
+                status: ProofStatus::Proved,
+                method: Some(method.into()),
+                solver: Some("z3 5.4.1".into()),
+                assumptions: assumptions.iter().map(|s| s.to_string()).collect(),
+                reason: None,
+            }),
+            ..crate::run::result(&law(), Status::Passed, None, 0, 100)
+        };
+        assert_eq!(proved("smt", &[]).status_text(), "passed (proved)");
+        assert_eq!(
+            proved("induction on xs", &[]).status_text(),
+            "passed (proved by induction on xs)"
+        );
+        assert_eq!(
+            proved("smt", &["f", "g"]).status_text(),
+            "passed (proved, assuming total: f, g)"
+        );
+        assert_eq!(
+            proved("induction on xs", &["f"]).status_text(),
+            "passed (proved by induction on xs, assuming total: f)"
+        );
+        // Without details (never made by `check`), just `proved`.
+        let bare = CheckResult {
+            proof: None,
+            ..proved("smt", &[])
+        };
+        assert_eq!(bare.status_text(), "passed (proved)");
+    }
+
+    fn law() -> alang_store::PropInfo {
+        alang_store::PropInfo {
+            name: "l".into(),
+            kind: alang_store::Kind::Law,
+            member: alang_store::MemberRef {
+                hash: alang_store::Hash([0; 32]),
+                idx: 0,
+            },
+            target: None,
+        }
     }
 }

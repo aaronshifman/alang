@@ -1,12 +1,13 @@
 //! Proving properties with the solver (V5): proofs, refutations with replayed counterexamples,
-//! mismatches, and the statuses of properties that are not proved.
+//! mismatches, the statuses of properties that are not proved, and proving inside `check`:
+//! cached proofs, assumptions, invalidation and the fallback to sampled evidence.
 
 mod common;
 
 use std::time::Duration;
 
-use alang_check::ProofStatus;
 use alang_check::prove::{ProveConfig, prove_one};
+use alang_check::{CheckConfig, CheckResult, Evidence, ProofStatus, Scope, Status};
 use common::{cb, cfg};
 
 #[test]
@@ -160,9 +161,12 @@ fn a_wrong_encoding_is_a_mismatch_not_a_proof_or_refutation() {
     assert!(text.contains("(assert (not (|prop| |x0|)))"), "{text}");
     assert!(text.contains("(check-sat)"), "{text}");
     assert!(text.contains("; |x0| = "), "{text}");
-    // Nothing was recorded: a mismatch is never cached.
+    // A mismatch is never cached: what is recorded is sampling's pass, and no proof.
     let rs = alang_check::cached(&c, "add-comm").unwrap();
-    assert_eq!(rs[0].status, alang_check::Status::Unchecked);
+    assert_eq!(rs[0].status, alang_check::Status::Passed);
+    assert_eq!(rs[0].evidence, Some(alang_check::Evidence::Sampled));
+    let member = c.props().unwrap()[0].member;
+    assert!(c.proof_record(member, None).unwrap().is_none());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -517,4 +521,467 @@ fn a_false_law_the_plain_query_misses_is_never_proved() {
             .member;
         assert!(c.counterexamples(member).unwrap().is_empty());
     }
+}
+
+// ---- proving inside `check` (Task 7): evidence, caching, assumptions, invalidation ----
+
+/// A `check` with proving: a generous call budget, `t` per property.
+fn prove_cfg(t: Duration) -> CheckConfig {
+    CheckConfig {
+        time: Duration::from_secs(120),
+        prove: Some(ProveConfig {
+            time: t,
+            ..ProveConfig::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn named(c: &mut alang_store::Codebase, name: &str, cfg: &CheckConfig) -> CheckResult {
+    let rs = alang_check::check(c, &Scope::Named(name.into()), cfg).unwrap();
+    rs.into_iter().find(|r| r.property == name).unwrap()
+}
+
+fn member(c: &alang_store::Codebase, name: &str) -> alang_store::MemberRef {
+    c.props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap()
+        .member
+}
+
+#[test]
+fn proofs_are_cached_and_shown_without_the_solver() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(law max-comm (fn (a b) (eq (max a b) (max b a))))");
+    let r = named(&mut c, "max-comm", &prove_cfg(Duration::from_secs(20)));
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.status_text(), "passed (proved)");
+    let label = r.proof.as_ref().unwrap().solver.clone().unwrap();
+    let row = c
+        .proof_record(member(&c, "max-comm"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.method.as_str(), row.solver.as_str()),
+        ("smt", label.as_str())
+    );
+    assert_eq!(row.assumptions, "[]");
+    // No solver at all now (`prove: None` never makes one): the cached proof still shows, in
+    // plain check and in cached(), with its details.
+    let plain = alang_check::check(&mut c, &Scope::All, &Default::default()).unwrap();
+    let r = plain.iter().find(|r| r.property == "max-comm").unwrap();
+    assert_eq!(r.evidence, Some(Evidence::Proved));
+    assert_eq!(r.proof.as_ref().unwrap().solver.as_deref(), Some(&*label));
+    assert_eq!(
+        alang_check::cached(&c, "max-comm").unwrap()[0].evidence,
+        Some(Evidence::Proved)
+    );
+    // A mutation's check (Touched, `prove: None`) shows it too.
+    c.define("(def unrelated 1)").unwrap();
+    let touched = Scope::touched([(alang_store::Kind::Law, "max-comm")]);
+    let rs = alang_check::check(&mut c, &touched, &Default::default()).unwrap();
+    assert_eq!(rs[0].status_text(), "passed (proved)");
+    // The sampled record underneath is untouched: still sampling's evidence.
+    let rec = c
+        .check_record(member(&c, "max-comm"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.evidence, "sampled");
+}
+
+#[test]
+fn assumptions_are_recorded_and_unassume_drops_the_proof() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // std's division-based gcd (S-6), assumed total.
+    let mut c = cb("(def gcd (fn (a b) (if (eq b 0) (abs a) (gcd b (% a b)))))
+(assume-total gcd)
+(law gcd-same (fn (a) (eq (gcd a 0) (abs a))))");
+    let r = named(&mut c, "gcd-same", &prove_cfg(Duration::from_secs(20)));
+    assert_eq!(
+        r.status_text(),
+        "passed (proved, assuming total: gcd)",
+        "{r:?}"
+    );
+    let row = c
+        .proof_record(member(&c, "gcd-same"), None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.assumptions.starts_with(r#"[["gcd",""#),
+        "{}",
+        row.assumptions
+    );
+    c.unassume("gcd").unwrap();
+    let after = alang_check::cached_all(&c).unwrap();
+    assert!(
+        after
+            .iter()
+            .filter(|r| r.property == "gcd-same")
+            .all(|r| r.evidence != Some(Evidence::Proved)),
+        "{after:?}"
+    );
+    // The same claim made again revalidates the proof (A15), with no solver.
+    c.define("(assume-total gcd)").unwrap();
+    let r = named(&mut c, "gcd-same", &Default::default());
+    assert_eq!(
+        r.status_text(),
+        "passed (proved, assuming total: gcd)",
+        "{r:?}"
+    );
+}
+
+#[test]
+fn changing_a_dependency_drops_the_proof() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(law max-comm (fn (a b) (eq (max a b) (max b a))))");
+    let r = named(&mut c, "max-comm", &prove_cfg(Duration::from_secs(20)));
+    assert_eq!(r.evidence, Some(Evidence::Proved));
+    c.update("max", "(def max (fn (a b) (if (<= a b) b a)))")
+        .unwrap();
+    assert_ne!(
+        alang_check::cached(&c, "max-comm").unwrap()[0].evidence,
+        Some(Evidence::Proved)
+    );
+    let r = named(&mut c, "max-comm", &Default::default());
+    assert_eq!(r.evidence, Some(Evidence::Sampled), "{r:?}");
+}
+
+#[test]
+fn an_old_encoding_version_is_not_trusted() {
+    // No solver needed: validity is the row alone.
+    let mut c = cb("(law max-comm (fn (a b) (eq (max a b) (max b a))))");
+    alang_check::check(&mut c, &Scope::All, &Default::default()).unwrap();
+    let m = member(&c, "max-comm");
+    let row = |encoding| alang_store::ProofRecord {
+        prop: m,
+        implementation: None,
+        method: "smt".into(),
+        solver: "z3 0".into(),
+        encoding,
+        assumptions: "[]".into(),
+    };
+    c.record_proof(&row(alang_smt::ENCODING_VERSION - 1))
+        .unwrap();
+    assert_ne!(
+        alang_check::cached(&c, "max-comm").unwrap()[0].evidence,
+        Some(Evidence::Proved)
+    );
+    c.record_proof(&row(alang_smt::ENCODING_VERSION)).unwrap();
+    let r = &alang_check::cached(&c, "max-comm").unwrap()[0];
+    assert_eq!(r.evidence, Some(Evidence::Proved));
+    assert_eq!(r.proof.as_ref().unwrap().solver.as_deref(), Some("z3 0"));
+}
+
+#[test]
+fn fallback_leaves_sampled_evidence_unchanged() {
+    // For each reason: out of the fragment, unknown, timeout, no solver.
+    // (z3 proves polynomial identities such as `*` associativity at once, so the timeout is the
+    // 63-bit division identity, which it cannot prove in a minute.)
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let src =
+        "(def rev (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev r) (Cons x (Nil)))))))
+(law rev-rev (fn (xs) (eq (rev (rev xs)) xs)))
+(law div-mod (fn (a b) (if (eq b 0) true (eq (+ (* (/ a b) b) (% a b)) a))))
+(law show-same (fn (n) (eq (char->int #\\a) (char->int #\\a))))
+(def name-len (fn (s) (string-length s)))
+(law strs (fn (s) (eq (name-len s) (name-len s))))";
+    let strip = |mut r: CheckResult| {
+        r.proof = None;
+        r
+    };
+    let generous = || CheckConfig {
+        time: Duration::from_secs(120),
+        ..Default::default()
+    };
+    let base: Vec<_> = {
+        let mut c = cb(src);
+        alang_check::check(&mut c, &Scope::All, &generous())
+            .unwrap()
+            .into_iter()
+            .map(strip)
+            .collect()
+    };
+    for (prove, want, statuses) in [
+        (
+            ProveConfig {
+                time: Duration::from_millis(1),
+                ..ProveConfig::default()
+            },
+            "div-mod",
+            // A loaded machine may run out of time in a division obligation already.
+            &[ProofStatus::Timeout, ProofStatus::NotAttempted][..],
+        ),
+        (
+            ProveConfig {
+                solver: Some("/nonexistent/z3".into()),
+                ..ProveConfig::default()
+            },
+            "rev-rev",
+            &[ProofStatus::NoSolver],
+        ),
+        (
+            ProveConfig {
+                time: Duration::from_secs(3),
+                ..ProveConfig::default()
+            },
+            "strs",
+            &[ProofStatus::NotAttempted],
+        ),
+        (
+            ProveConfig {
+                time: Duration::from_secs(3),
+                ..ProveConfig::default()
+            },
+            "rev-rev",
+            &[ProofStatus::Unknown, ProofStatus::Timeout],
+        ),
+    ] {
+        let mut c = cb(src);
+        let rs = alang_check::check(
+            &mut c,
+            &Scope::All,
+            &CheckConfig {
+                prove: Some(prove),
+                ..generous()
+            },
+        )
+        .unwrap();
+        let r = rs.iter().find(|r| r.property == want).unwrap();
+        let p = r.proof.as_ref().unwrap();
+        assert!(statuses.contains(&p.status), "{want}: {p:?}");
+        let unproved: Vec<_> = rs
+            .into_iter()
+            .filter(|r| r.evidence != Some(Evidence::Proved))
+            .map(strip)
+            .collect();
+        for r in unproved {
+            assert_eq!(
+                Some(&r),
+                base.iter().find(|b| b.property == r.property),
+                "{}",
+                r.property
+            );
+        }
+        // Nothing unproved is cached as a proof.
+        assert!(c.proof_record(member(&c, want), None).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_broken_encoder_is_a_mismatch_and_a_fallback() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(law add-comm (fn (a) (eq (+ a 1) (+ 1 a))))");
+    let r = named(
+        &mut c,
+        "add-comm",
+        &CheckConfig {
+            prove: Some(ProveConfig {
+                sabotage: true,
+                time: Duration::from_secs(20),
+                ..ProveConfig::default()
+            }),
+            ..prove_cfg(Duration::from_secs(20))
+        },
+    );
+    assert_eq!(r.status, Status::Passed);
+    assert_eq!(r.evidence, Some(Evidence::Sampled));
+    let w = r
+        .warnings
+        .iter()
+        .find(|w| w.code == "check.smt_mismatch")
+        .unwrap_or_else(|| panic!("{r:?}"));
+    let p = r.proof.as_ref().unwrap();
+    assert_eq!(p.status, ProofStatus::Unknown);
+    assert_eq!(p.reason.as_deref(), Some(w.message.as_str()));
+    assert!(
+        w.message.starts_with("the solver's counterexample (a = "),
+        "{w:?}"
+    );
+    assert!(
+        c.proof_record(member(&c, "add-comm"), None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_proof_of_a_property_a_concrete_input_fails_is_a_mismatch() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // False everywhere, so sampling fails it at once; with `+` encoded as `-` it reads
+    // (= (- a 1) (- a 1)), which the solver proves.
+    let mut c = cb("(law off-by-two (fn (a) (eq (+ a 1) (- a 1))))");
+    let r = named(
+        &mut c,
+        "off-by-two",
+        &CheckConfig {
+            prove: Some(ProveConfig {
+                sabotage: true,
+                time: Duration::from_secs(20),
+                ..ProveConfig::default()
+            }),
+            ..prove_cfg(Duration::from_secs(20))
+        },
+    );
+    // Sampling's verdict stands.
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    assert_eq!(r.fault, None);
+    assert_eq!(r.evidence, Some(Evidence::Sampled));
+    let w = r
+        .warnings
+        .iter()
+        .find(|w| w.code == "check.smt_mismatch")
+        .unwrap_or_else(|| panic!("{r:?}"));
+    let p = r.proof.as_ref().unwrap();
+    assert_eq!(p.status, ProofStatus::Unknown);
+    assert_eq!(p.reason.as_deref(), Some(w.message.as_str()));
+    assert!(
+        w.message.starts_with(
+            "the solver proved it, but it is false when run at (a = 0), so the SMT encoding is wrong (an alang bug); proof abandoned; "
+        ),
+        "{w:?}"
+    );
+    assert!(
+        c.proof_record(member(&c, "off-by-two"), None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_cached_proof_that_a_failing_input_contradicts_is_a_mismatch_and_forgotten() {
+    // No solver needed: a (planted) proof row of a law that fails when run.
+    let mut c = cb("(law small (fn (n) (< n 5)))");
+    let r = named(&mut c, "small", &Default::default());
+    assert_eq!(r.status, Status::Failed);
+    let m = member(&c, "small");
+    c.record_proof(&alang_store::ProofRecord {
+        prop: m,
+        implementation: None,
+        method: "smt".into(),
+        solver: "z3 0".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+    })
+    .unwrap();
+    let shows_mismatch = |r: &CheckResult| {
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_ne!(r.evidence, Some(Evidence::Proved));
+        let w = r
+            .warnings
+            .iter()
+            .find(|w| w.code == "check.smt_mismatch")
+            .unwrap_or_else(|| panic!("{r:?}"));
+        assert!(
+            w.message.starts_with(
+                "a cached proof (smt with z3 0) says it holds, but it is false when run at (n = 5)"
+            ),
+            "{w:?}"
+        );
+        assert_eq!(r.proof.as_ref().unwrap().status, ProofStatus::Unknown);
+    };
+    // cached() reports it without changing anything; check forgets the row.
+    shows_mismatch(&alang_check::cached(&c, "small").unwrap()[0]);
+    assert!(c.proof_record(m, None).unwrap().is_some());
+    shows_mismatch(&named(&mut c, "small", &Default::default()));
+    assert!(c.proof_record(m, None).unwrap().is_none());
+    let r = named(&mut c, "small", &Default::default());
+    assert!(r.warnings.is_empty(), "{r:?}");
+    assert_eq!(r.proof, None);
+}
+
+#[test]
+fn a_proof_by_another_solver_is_proved_again() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let src =
+        "(def rev (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev r) (Cons x (Nil)))))))
+(law rev-rev (fn (xs) (eq (rev (rev xs)) xs)))
+(law max-comm (fn (a b) (eq (max a b) (max b a))))";
+    let mut c = cb(src);
+    alang_check::check(&mut c, &Scope::All, &Default::default()).unwrap();
+    let old = |m| alang_store::ProofRecord {
+        prop: m,
+        implementation: None,
+        method: "smt".into(),
+        solver: "z3 0.0".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+    };
+    let (mc, rr) = (member(&c, "max-comm"), member(&c, "rev-rev"));
+    c.record_proof(&old(mc)).unwrap();
+    c.record_proof(&old(rr)).unwrap();
+    // Without proving, both rows count.
+    for r in alang_check::check(&mut c, &Scope::All, &Default::default()).unwrap() {
+        assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    }
+    // With proving, both are proved again: max-comm's row is replaced with the running
+    // solver's label; rev-rev (which needs a lemma) is not proved, so its row is dropped.
+    let rs = alang_check::check(&mut c, &Scope::All, &prove_cfg(Duration::from_secs(3))).unwrap();
+    let mcr = rs.iter().find(|r| r.property == "max-comm").unwrap();
+    let label = mcr.proof.as_ref().unwrap().solver.clone().unwrap();
+    assert_ne!(label, "z3 0.0");
+    assert_eq!(c.proof_record(mc, None).unwrap().unwrap().solver, label);
+    let rrr = rs.iter().find(|r| r.property == "rev-rev").unwrap();
+    assert_eq!(rrr.evidence, Some(Evidence::Sampled), "{rrr:?}");
+    assert!(
+        matches!(
+            rrr.proof.as_ref().unwrap().status,
+            ProofStatus::Unknown | ProofStatus::Timeout
+        ),
+        "{rrr:?}"
+    );
+    assert!(c.proof_record(rr, None).unwrap().is_none());
+}
+
+#[test]
+fn a_refutation_in_check_turns_a_sampled_pass_into_a_failure() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // One trial: sampling misses INT_MIN, where abs wraps.
+    let law = "(law abs-nonneg (fn (n) (>= (abs n) 0)))";
+    let one = |cfg: CheckConfig| CheckConfig { trials: 1, ..cfg };
+    let sampled = named(&mut cb(law), "abs-nonneg", &one(Default::default()));
+    assert_eq!(sampled.status, Status::Passed, "{sampled:?}");
+    let mut c = cb(law);
+    let r = named(
+        &mut c,
+        "abs-nonneg",
+        &one(prove_cfg(Duration::from_secs(20))),
+    );
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    assert_eq!(r.fault, None);
+    assert_eq!(
+        r.counterexample.as_deref(),
+        Some(&["-4611686018427387904".to_string()][..])
+    );
+    // Sampling's trials and evidence; the proof says how it was found.
+    assert_eq!((r.seed, r.trials), (sampled.seed, sampled.trials));
+    assert_eq!(r.evidence, Some(Evidence::Sampled));
+    let p = r.proof.as_ref().unwrap();
+    assert_eq!(p.status, ProofStatus::Refuted);
+    assert_eq!(p.method.as_deref(), Some("smt"));
+    // Recorded and remembered like a sampled failure.
+    let cached = &alang_check::cached(&c, "abs-nonneg").unwrap()[0];
+    assert_eq!(cached.status, Status::Failed);
+    assert_eq!(cached.counterexample, r.counterexample);
+    assert_eq!(
+        c.counterexamples(member(&c, "abs-nonneg")).unwrap().len(),
+        1
+    );
 }

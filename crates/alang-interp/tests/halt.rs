@@ -93,6 +93,27 @@ fn the_real_clock_timeout_still_applies() {
 }
 
 #[test]
+fn a_timeout_keeps_the_output_so_far() {
+    let c = cb("(def z 0)");
+    let config = Config {
+        real_clock: true,
+        timeout: Duration::from_millis(300),
+        ..Config::default()
+    };
+    let ds = eval(
+        &c,
+        "(let ((u (println \"before\"))) (sleep 60000))",
+        &config,
+    )
+    .unwrap_err();
+    assert_eq!(ds[0].code, "eval.timeout", "{ds:#?}");
+    assert!(
+        ds[0].hint.as_deref().unwrap_or("").contains("before"),
+        "{ds:#?}"
+    );
+}
+
+#[test]
 fn a_cancelled_fault_ends_the_run() {
     assert!(alang_interp::Fault::new("eval.cancelled", "x").ends_run());
 }

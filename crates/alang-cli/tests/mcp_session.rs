@@ -708,3 +708,184 @@ fn an_effects_session() {
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two spawned tasks print `a` and `b`; the seed picks their order (Task 6's `RACE`).
+const RACE: &str = "(def two (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (print \"a\"))))
+                                                    (b (spawn s (fn () (print \"b\")))))
+                                                unit)))))";
+
+impl Session {
+    /// Sends a `tools/call` with an explicit id and does not wait for its reply.
+    fn send_call(&mut self, id: u64, tool: &str, args: Value) {
+        self.calls.push(tool.to_string());
+        self.send(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": tool, "arguments": args }
+        }));
+    }
+
+    /// Reads replies (messages with an id) until one with `id` arrives, returning every reply
+    /// read, in arrival order.
+    fn replies_until(&mut self, id: u64) -> Vec<Value> {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut got = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|e| panic!("no reply with id {id}: {e}; got {got:?}"));
+            if let Some(msg) = reply(&line) {
+                let done = msg["id"] == json!(id);
+                got.push(msg);
+                if done {
+                    return got;
+                }
+            }
+        }
+    }
+
+    /// Every reply that arrives within `wait`.
+    fn replies_within(&mut self, wait: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + wait;
+        let mut got = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => got.extend(reply(&line)),
+                Err(mpsc::RecvTimeoutError::Timeout) => return got,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the server closed stdout"),
+            }
+        }
+    }
+}
+
+/// A server message that answers a request (it has an id and a result or an error).
+fn reply(line: &str) -> Option<Value> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    let msg: Value = serde_json::from_str(line)
+        .unwrap_or_else(|e| panic!("not JSON from the server: {e}: {line}"));
+    (msg.get("id").is_some() && (msg.get("result").is_some() || msg.get("error").is_some()))
+        .then_some(msg)
+}
+
+/// A tool reply's parsed `{"ok", "errors"}` body.
+fn body(msg: &Value) -> Value {
+    assert!(msg.get("error").is_none(), "a JSON-RPC error: {msg}");
+    let text = msg["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a reply with no text: {msg}"));
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn pipelined_evals_snapshots_and_a_cancellation() {
+    let dir = std::env::temp_dir().join(format!("alang-mcp-pool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::start(&dir.join("app.alang"));
+    s.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-pool-test", "version": "0" }
+        }),
+    );
+    s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    // 1. `x`, and the seed-dependent race.
+    s.ok("define", json!({ "source": format!("(def x 1)\n{RACE}") }));
+
+    // 2. A slow eval on the real clock, then (without waiting for it) an update and a view.
+    // The pool runs the eval off the worker, so the worker answers the other two meanwhile.
+    // rmcp hands each request to its own task, so requests sent back to back may reach the
+    // worker in either order (`seq` records the order they did): short gaps keep these three
+    // in send order.
+    let gap = || std::thread::sleep(Duration::from_millis(300));
+    s.send_call(
+        10,
+        "eval",
+        json!({ "expr": "(let ((u (sleep 3000))) x)", "clock": "real", "timeout_ms": 60000 }),
+    );
+    gap();
+    s.send_call(11, "update", json!({ "name": "x", "source": "(def x 2)" }));
+    gap();
+    s.send_call(12, "view", json!({ "name": "x" }));
+
+    // 3. 11 and 12 answer before 10, and 10 sees `x` as it was when it arrived.
+    let got = s.replies_until(10);
+    let ids: Vec<&Value> = got.iter().map(|m| &m["id"]).collect();
+    assert_eq!(ids, [&json!(11), &json!(12), &json!(10)], "{got:?}");
+    assert_eq!(body(&got[0])["errors"], json!([]), "{got:?}");
+    let view = body(&got[1]);
+    assert_eq!(view["errors"], json!([]), "{view}");
+    assert_eq!(view["ok"]["source"], "(def x 2)", "{view}");
+    let slow = body(&got[2]);
+    assert_eq!(slow["errors"], json!([]), "{slow}");
+    assert_eq!(slow["ok"]["value"], "1", "{slow}");
+    s.next_id = 100;
+    assert_eq!(s.ok("eval", json!({ "expr": "x" }))["value"], "2");
+
+    // 4. A cancelled eval: rmcp never answers it, and the session carries on.
+    s.send_call(
+        20,
+        "eval",
+        json!({ "expr": "(sleep 60000)", "clock": "real", "timeout_ms": 60000 }),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    s.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": 20, "reason": "the test changed its mind" }
+    }));
+    s.send_call(21, "eval", json!({ "expr": "(+ 1 1)" }));
+    let mut got = s.replies_until(21);
+    assert_eq!(body(got.last().unwrap())["ok"]["value"], "2", "{got:?}");
+    got.extend(s.replies_within(Duration::from_secs(1)));
+    assert!(
+        got.iter().all(|m| m["id"] != json!(20)),
+        "the cancelled eval was answered: {got:?}"
+    );
+
+    // 5. The same seed, the same interleaving.
+    let race = |s: &mut Session| s.ok("eval", json!({ "expr": "(two unit)", "seed": 3 }));
+    let first = race(&mut s);
+    let second = race(&mut s);
+    assert_eq!(first["stdout"], second["stdout"], "{first} {second}");
+    assert_eq!(first["seed"], "3", "{first}");
+
+    // 6. Closing stdin ends the session.
+    drop(s.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(st) = s.child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = s.child.kill();
+            panic!("the server did not exit after stdin closed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+
+    // One line per call, the cancelled eval included; by `seq`, the calls in send order.
+    let log = std::fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
+    let mut lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), s.calls.len(), "{log}");
+    let cancelled: Vec<&Value> = lines
+        .iter()
+        .filter(|l| l["errors"] == json!(["eval.cancelled"]))
+        .collect();
+    assert_eq!(cancelled.len(), 1, "{log}");
+    assert_eq!(cancelled[0]["tool"], "eval", "{log}");
+    lines.sort_by_key(|l| l["seq"].as_u64().unwrap_or_else(|| panic!("no seq: {l}")));
+    let tools: Vec<&str> = lines.iter().map(|l| l["tool"].as_str().unwrap()).collect();
+    assert_eq!(tools, s.calls, "{log}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

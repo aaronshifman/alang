@@ -279,7 +279,10 @@ fn random_seed() -> u64 {
 /// What `p` is run against, or the verdict that needs no run: `Unimplemented`, `TypeMismatch`
 /// or `Effectful`. Those depend on the spec's declared type or the implementation's rows, which
 /// a property's hash does not (its type variables are tested at `Int`), so they are never cached.
-fn runnable(p: &PropInfo, imp: &Implementation) -> Result<Option<MemberRef>, CheckResult> {
+pub(crate) fn runnable(
+    p: &PropInfo,
+    imp: &Implementation,
+) -> Result<Option<MemberRef>, CheckResult> {
     match imp {
         Implementation::Law => Ok(None),
         Implementation::Term(m) => Ok(Some(*m)),
@@ -627,7 +630,7 @@ fn known(cb: &Codebase, selected: &[PropInfo]) -> Result<Vec<CheckResult>, Diagn
 }
 
 /// The fault code of a trial's fault: the text before the first `:`.
-pub(crate) fn code(f: &str) -> &str {
+fn code(f: &str) -> &str {
     f.split(':').next().unwrap_or(f)
 }
 

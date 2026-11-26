@@ -583,15 +583,7 @@ mod tests {
         let v = decode(&p, &e, &t, &sx(&aliased_chain(n))).unwrap();
         assert_eq!(depth(&v), n);
         // Dropping is safe here; cloning and comparing need a bigger stack (module docs).
-        let v = std::thread::Builder::new()
-            .stack_size(crate::STACK)
-            .spawn(move || {
-                assert_eq!(v.clone(), v);
-                v
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        crate::on_stack(|| assert_eq!(v.clone(), v));
         drop(v);
         // Exactly MAX_DEPTH constructors (MAX_DEPTH - 1 conses and Nil) decode; one more fails.
         let ok = deep_list(MAX_DEPTH - 1);

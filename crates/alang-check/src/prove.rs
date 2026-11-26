@@ -2,8 +2,8 @@
 //! `sat` model in the interpreter, and the mismatch report when the two disagree.
 //!
 //! mono, the encoder, model decoding and deep [`Val`]s recurse, so everything here runs on a
-//! thread with an [`alang_smt::STACK`]-sized stack: [`prove_one`] (and, from Task 7, `check`
-//! with `prove`) spawns one with [`on_stack`] and runs the whole property there, codebase,
+//! thread with an [`alang_smt::STACK`]-sized stack: [`prove_one`] (and `check` with `prove`,
+//! A1) spawns one with [`alang_smt::on_stack`] and runs the whole property there, codebase,
 //! harness and solver included. A [`Codebase`] is `Send` but not `Sync`, so the solver-side work
 //! cannot be sent alone to a worker thread while the caller keeps the codebase.
 
@@ -11,14 +11,15 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use alang_smt::{Answer, Query, Sexp, Solver, SolverSpec, decode, encode, mono, query};
-use alang_store::{Codebase, EvalContext, Implementation, MemberRef, PropInfo};
+use alang_smt::{Answer, Query, Reply, Sexp, Solver, SolverSpec, decode, encode, mono, query};
+use alang_store::{Codebase, MemberRef, PropInfo};
 use alang_syntax::{Diagnostic, Expr, Form};
 
 use crate::generate::Gen;
 use crate::harness::{Harness, Trial};
 use crate::run::{
-    CheckConfig, extra_data, param_types, recordable, result, shrink_failure, to_record, verdict,
+    CheckConfig, Status, extra_data, param_types, recordable, result, runnable, shrink_failure,
+    to_record, verdict,
 };
 use crate::smtval::CtorNames;
 use crate::val::{Val, args_json};
@@ -80,16 +81,20 @@ pub struct ProveConfig {
     pub dump: Option<PathBuf>,
 }
 
+/// The per-property budget for an `ALANG_SMT_TIME_MS` value: a positive integer of
+/// milliseconds, else 2000 ms (A17).
+fn time_from(setting: Option<&str>) -> Duration {
+    setting
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map_or(DEFAULT_TIME, Duration::from_millis)
+}
+
 impl Default for ProveConfig {
-    /// `time` from `ALANG_SMT_TIME_MS` when it is a positive integer, else 2000 ms.
+    /// `time` from `ALANG_SMT_TIME_MS` (see [`time_from`]).
     fn default() -> Self {
-        let time = std::env::var(TIME_ENV)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&ms| ms > 0)
-            .map_or(DEFAULT_TIME, Duration::from_millis);
         ProveConfig {
-            time,
+            time: time_from(std::env::var(TIME_ENV).ok().as_deref()),
             solver: None,
             sabotage: false,
             dump: None,
@@ -139,30 +144,33 @@ fn start(choice: Option<&str>) -> Result<Solver, String> {
     }
 }
 
+/// The solver in `slot`, starting it (from `choice`, A20) the first time.
+fn solver_in<'s>(
+    slot: &'s mut Option<Result<Solver, String>>,
+    choice: Option<&str>,
+) -> Result<&'s mut Solver, String> {
+    match slot.get_or_insert_with(|| start(choice)) {
+        Ok(s) => Ok(s),
+        Err(why) => Err(why.clone()),
+    }
+}
+
 impl Prover {
     pub(crate) fn new(cfg: ProveConfig) -> Prover {
         Prover { cfg, solver: None }
     }
 
-    fn solver(&mut self) -> Result<&mut Solver, String> {
-        let s = self
-            .solver
-            .get_or_insert_with(|| start(self.cfg.solver.as_deref()));
-        match s {
-            Ok(s) => Ok(s),
-            Err(why) => Err(why.clone()),
+    /// The solver's label if it has been started; never starts it.
+    pub(crate) fn running_label(&self) -> Option<&str> {
+        match &self.solver {
+            Some(Ok(s)) => Some(s.label()),
+            _ => None,
         }
     }
 
-    /// The running solver's label, starting it if need be; None without a solver.
-    pub(crate) fn label(&mut self) -> Option<String> {
-        self.solver().ok().map(|s| s.label().to_string())
-    }
-
-    /// Tries to prove `p` (against `implementation`, for a spec) before `deadline`, within the
-    /// per-property budget. `harness` runs `p` as `check` does; `names` are `cx`'s constructor
-    /// names. Must run on a [`alang_smt::STACK`]-sized stack (see the module docs).
-    #[allow(clippy::too_many_arguments)]
+    /// Tries to prove `p` (against `implementation`, for a spec) within the per-property
+    /// budget and before the call's `deadline`. `harness` runs `p` as `check` does; `names` are
+    /// the call's constructor names. Must run on an [`alang_smt::STACK`]-sized stack.
     pub(crate) fn attempt(
         &mut self,
         cb: &Codebase,
@@ -176,33 +184,74 @@ impl Prover {
             Ok(prog) => prog,
             Err(mono::NotAttempted(why)) => return Attempt::NotAttempted(why),
         };
-        let time = self.cfg.time;
-        let options = encode::Options {
-            sabotage: self.cfg.sabotage,
-        };
-        let solver = match self.solver() {
+        // A1: a division site is admitted only once its definedness obligation is unsat. Until
+        // obligations are checked, any site declines the property: `bvsdiv` by zero is defined
+        // in SMT, so a proof over it could hide a division-by-zero fault.
+        if let Some(site) = prog.sites.first() {
+            return Attempt::NotAttempted(format!("possible division by zero at {}", site.path));
+        }
+        let Prover { cfg, solver } = self;
+        let solver = match solver_in(solver, cfg.solver.as_deref()) {
             Ok(s) => s,
             Err(why) => return Attempt::NoSolver(why),
         };
-        let budget = time.min(deadline.saturating_duration_since(Instant::now()));
-        if budget.is_zero() {
+        // The whole property's deadline (A17): its budget, capped by the call's.
+        let until = Instant::now()
+            .checked_add(cfg.time)
+            .map_or(deadline, |t| t.min(deadline));
+        let remaining = || until.saturating_duration_since(Instant::now());
+        if remaining().is_zero() {
             return Attempt::Timeout("out of time for this call".into());
         }
-        let enc = encode::encode(&prog, options);
-        // Task 6 gives the plain query a quarter of the budget when there is an induction
-        // candidate; until then it gets all of it.
-        let q = query::plain(&enc);
-        let reply = solver.query(&q, budget);
+        let enc = encode::encode(
+            &prog,
+            encode::Options {
+                sabotage: cfg.sabotage,
+            },
+        );
+        let job = Job {
+            cb,
+            names,
+            p,
+            harness,
+            prog: &prog,
+            enc: &enc,
+            query: query::plain(&enc),
+        };
+        // A17: without an induction candidate, the plain query gets all that remains.
+        let budget = remaining();
+        let reply = solver.query(&job.query, budget);
+        job.plain_outcome(cfg, solver.label(), reply, budget)
+    }
+}
+
+/// One encoded property and what its models are replayed with.
+struct Job<'a> {
+    cb: &'a Codebase,
+    names: &'a CtorNames,
+    p: &'a PropInfo,
+    harness: &'a Harness,
+    prog: &'a mono::Program,
+    enc: &'a encode::Encoded,
+    query: Query,
+}
+
+impl Job<'_> {
+    /// What the plain query's `reply`, given `budget`, says about the property.
+    fn plain_outcome(
+        &self,
+        cfg: &ProveConfig,
+        label: &str,
+        reply: Reply,
+        budget: Duration,
+    ) -> Attempt {
         match reply.answer {
             Answer::Unsat => Attempt::Proved {
                 method: "smt".into(),
-                solver: solver.label().to_string(),
-                assumed: prog.assumed.clone(),
+                solver: label.to_string(),
+                assumed: self.prog.assumed.clone(),
             },
-            Answer::Sat => {
-                let values = reply.values.unwrap_or_default();
-                self.replay(cb, names, p, harness, &prog, &enc, &q, &values)
-            }
+            Answer::Sat => self.replay(cfg, &reply.values.unwrap_or_default()),
             Answer::Unknown(why) => Attempt::Unknown(why),
             Answer::Timeout => Attempt::Timeout(format!(
                 "the solver ran out of time ({} ms)",
@@ -211,32 +260,23 @@ impl Prover {
         }
     }
 
-    /// Replays a `sat` model in the interpreter (spec §5.1): a real failure refutes `p`; a
-    /// pass means the encoding is wrong (A18).
-    #[allow(clippy::too_many_arguments)]
-    fn replay(
-        &self,
-        cb: &Codebase,
-        names: &CtorNames,
-        p: &PropInfo,
-        harness: &Harness,
-        prog: &mono::Program,
-        enc: &encode::Encoded,
-        q: &Query,
-        values: &[Sexp],
-    ) -> Attempt {
-        if values.len() != prog.params.len() {
+    /// Replays a `sat` model in the interpreter (spec §5.1): a real failure refutes the
+    /// property; a pass means the encoding is wrong (A18).
+    fn replay(&self, cfg: &ProveConfig, values: &[Sexp]) -> Attempt {
+        let params = &self.prog.params;
+        if values.len() != params.len() {
             return Attempt::Unknown(format!(
                 "internal: cannot decode the solver's model: {} values for {} inputs",
                 values.len(),
-                prog.params.len()
+                params.len()
             ));
         }
-        let args = match prog
-            .params
+        let args = match params
             .iter()
             .zip(values)
-            .map(|(t, v)| decode::decode(prog, enc, t, v).and_then(|s| names.to_val(&s)))
+            .map(|(t, v)| {
+                decode::decode(self.prog, self.enc, t, v).and_then(|s| self.names.to_val(&s))
+            })
             .collect::<Result<Vec<Val>, String>>()
         {
             Ok(args) => args,
@@ -247,60 +287,56 @@ impl Prover {
                 ));
             }
         };
-        let trial = harness.run(&args, Instant::now() + harness.trial_timeout());
+        // Replay is mandatory (spec §5.1), so it is deliberately not capped by the call's
+        // deadline: only by the trial's own limits.
+        let trial = self
+            .harness
+            .run(&args, Instant::now() + self.harness.trial_timeout());
         match trial {
+            // A checker bug, not a verdict on the property: never a refutation.
+            Trial::Fail(Some(f)) if f.split(':').next() == Some("internal") => Attempt::Unknown(
+                format!("internal: the solver's counterexample did not run: {f}"),
+            ),
             Trial::Fail(_) => Attempt::Refuted { args, trial },
-            Trial::Pass => Attempt::Mismatch(self.mismatch(cb, p, &args, q, values)),
+            Trial::Pass => Attempt::Mismatch(format!(
+                "the solver's counterexample ({}) passes when run, so the SMT encoding is wrong (an alang bug); proof abandoned{}",
+                inputs_text(self.cb, self.p, &args),
+                dump_suffix(cfg, &self.p.name, &self.query, values)
+            )),
             Trial::Budget(_) => Attempt::Unknown(
                 "the solver's counterexample ran out of budget when replayed".into(),
             ),
         }
     }
+}
 
-    /// A18's message for a model of `p` that passes when run, saving the query when a dump
-    /// directory is set.
-    fn mismatch(
-        &self,
-        cb: &Codebase,
-        p: &PropInfo,
-        args: &[Val],
-        q: &Query,
-        values: &[Sexp],
-    ) -> String {
-        let inputs = param_names(cb, p, args.len())
-            .iter()
-            .zip(args)
-            .map(|(n, v)| format!("{n} = {}", v.source()))
-            .collect::<Vec<_>>();
-        let inputs = if inputs.is_empty() {
-            "no inputs".to_string()
-        } else {
-            inputs.join(", ")
-        };
-        let mut msg = format!(
-            "the solver's counterexample ({inputs}) passes when run, so the SMT encoding is wrong (an alang bug); proof abandoned"
-        );
-        let dir = self.cfg.dump.clone().or_else(|| {
-            std::env::var_os(DUMP_ENV)
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from)
-        });
-        match dir {
-            Some(dir) => match dump(&dir, &p.name, q, values) {
-                Ok(path) => {
-                    let _ = write!(msg, "; SMT saved to {}", path.display());
-                }
-                Err(e) => {
-                    let _ = write!(
-                        msg,
-                        "; the SMT could not be saved in {}: {e}",
-                        dir.display()
-                    );
-                }
-            },
-            None => msg.push_str("; set ALANG_SMT_DUMP=DIR to save it"),
-        }
-        msg
+/// `p`'s inputs `args` as `name = value, …` (A18), or `no inputs`.
+pub(crate) fn inputs_text(cb: &Codebase, p: &PropInfo, args: &[Val]) -> String {
+    if args.is_empty() {
+        return "no inputs".into();
+    }
+    param_names(cb, p, args.len())
+        .iter()
+        .zip(args)
+        .map(|(n, v)| format!("{n} = {}", v.source()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The end of a mismatch message (A18): where query `q` and its model `values` were saved,
+/// when a dump directory is set (`cfg.dump`, else `ALANG_SMT_DUMP`), or how to save them.
+pub(crate) fn dump_suffix(cfg: &ProveConfig, property: &str, q: &Query, values: &[Sexp]) -> String {
+    let dir = cfg.dump.clone().or_else(|| {
+        std::env::var_os(DUMP_ENV)
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+    });
+    match dir {
+        Some(dir) => match dump(&dir, property, q, values) {
+            Ok(path) => format!("; SMT saved to {}", path.display()),
+            Err(e) => format!("; the SMT could not be saved in {}: {e}", dir.display()),
+        },
+        None => "; set ALANG_SMT_DUMP=DIR to save it".into(),
     }
 }
 
@@ -329,8 +365,7 @@ fn dump(dir: &Path, property: &str, q: &Query, values: &[Sexp]) -> std::io::Resu
 }
 
 /// The names of `p`'s `n` inputs, from its stored source (a law's `fn`, or a spec row's
-/// `prop`'s `fn`, whose parameters are only the inputs: the subject is not one of them),
-/// falling back to `input N` (1-based) where there is none.
+/// `prop`'s `fn`, whose parameters are only the inputs: the subject is not one of them).
 pub(crate) fn param_names(cb: &Codebase, p: &PropInfo, n: usize) -> Vec<String> {
     let named = cb
         .stored_source(p.kind, &p.name)
@@ -338,6 +373,11 @@ pub(crate) fn param_names(cb: &Codebase, p: &PropInfo, n: usize) -> Vec<String> 
         .flatten()
         .and_then(|src| source_params(&src))
         .unwrap_or_default();
+    with_fallback(&named, n)
+}
+
+/// `n` input names from `named`, with `input N` (1-based) for one missing or written `_`.
+fn with_fallback(named: &[String], n: usize) -> Vec<String> {
     (0..n)
         .map(|i| match named.get(i) {
             Some(x) if x != "_" => x.clone(),
@@ -346,7 +386,7 @@ pub(crate) fn param_names(cb: &Codebase, p: &PropInfo, n: usize) -> Vec<String> 
         .collect()
 }
 
-/// The parameters of the property function in one stored form.
+/// The parameters of the property function in one stored form, if it is a `fn`.
 fn source_params(src: &str) -> Option<Vec<String>> {
     let forms = alang_syntax::parse_forms(src).ok()?;
     let mut e = match forms.first()? {
@@ -363,19 +403,6 @@ fn source_params(src: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Runs `f` on a scoped thread with an [`alang_smt::STACK`]-sized stack, so it may borrow the
-/// caller's (`Send`) codebase; a panic in `f` is resumed here.
-pub(crate) fn on_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(alang_smt::STACK)
-            .spawn_scoped(s, f)
-            .expect("a thread can be spawned")
-            .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p))
-    })
-}
-
 fn proof(status: ProofStatus, solver: Option<String>, reason: Option<String>) -> Proof {
     Proof {
         status,
@@ -386,17 +413,21 @@ fn proof(status: ProofStatus, solver: Option<String>, reason: Option<String>) ->
     }
 }
 
+/// The least time `prove_one` gives a replay, a shrink trial, and shrinking as a whole, so a
+/// loaded machine does not cut them short.
+const SLACK: Duration = Duration::from_secs(60);
+
 /// Proves the property or law `name` alone, without sampling it first: the harness is built
 /// as `check` builds it, and a refutation is shrunk, remembered and recorded as `check`
-/// records a failure, so `cached` shows it. For tests until `check` takes `prove` (Task 7).
+/// records a failure, so `cached` shows it. For tests; A16 wires proving into `check`.
 #[doc(hidden)]
 pub fn prove_one(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Proof {
-    on_stack(move || {
+    alang_smt::on_stack(move || {
         prove_here(cb, name, cfg).unwrap_or_else(|d| {
             proof(
                 ProofStatus::Unknown,
                 None,
-                Some(format!("internal: {}: {}", d.code, d.message)),
+                Some(format!("{}: {}", d.code, d.message)),
             )
         })
     })
@@ -409,30 +440,40 @@ fn prove_here(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, 
         .into_iter()
         .find(|p| p.name == name)
         .ok_or_else(|| Diagnostic::new("store.not_found", format!("no property `{name}`")))?;
-    let implementation = match cb.implementation(&p)? {
-        Implementation::Law => None,
-        Implementation::Term(m) => Some(m),
-        other => return not_attempted(format!("it cannot run: {other:?}")),
+    let implementation = match runnable(&p, &cb.implementation(&p)?) {
+        Ok(m) => m,
+        Err(r) => {
+            return not_attempted(
+                r.fault
+                    .unwrap_or_else(|| format!("it is {}", r.status.as_str())),
+            );
+        }
     };
-    let cx: EvalContext = cb.eval_context()?;
+    let cx = cb.eval_context()?;
     let names = CtorNames::new(&cx);
-    let check = CheckConfig::default();
+    let slack = cfg.time.max(SLACK);
+    let mut check = CheckConfig::default();
+    check.trial.timeout = check.trial.timeout.max(slack);
     let Some(tys) = param_types(cb, &cx, &p)? else {
         return not_attempted("its types are out of date; see `todo`".into());
     };
     let extra = extra_data(&cx, &tys);
     let harness = match Harness::new(cb, &cx, p.member, implementation, &extra, &check.trial) {
         Ok(h) => h,
+        // As in `run_prop`: a property that does not lower fails (A16: not attempted).
         Err(ds) => {
-            let why = ds
-                .first()
-                .map_or_else(String::new, |d| format!("{}: {}", d.code, d.message));
-            return not_attempted(format!("it does not lower: {why}"));
+            let fault = ds.first().map(|d| format!("{}: {}", d.code, d.message));
+            let r = result(&p, Status::Failed, fault, 0, 0);
+            if recordable(&r) {
+                cb.record_check(&to_record(&p, implementation, &r))?;
+            }
+            return not_attempted("it fails when run".into());
         }
     };
     let mut prover = Prover::new(cfg.clone());
     let deadline = Instant::now() + cfg.time;
     let a = prover.attempt(cb, &names, &p, implementation, &harness, deadline);
+    let label = prover.running_label().map(str::to_string);
     Ok(match a {
         Attempt::Proved {
             method,
@@ -452,10 +493,12 @@ fn prove_here(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, 
         }
         Attempt::Refuted { args, trial } => {
             let g = Gen::new(cx.env(), cx.resolver(), &tys);
-            let until = Instant::now() + check.time;
+            let until = Instant::now() + slack;
             let (small, last) = shrink_failure(&g, &tys, &harness, args, trial, &check, until);
             let (status, fault) = verdict(last);
             cb.remember_counterexample(p.member, &args_json(&small))?;
+            // Seed 0, no trials and the default (sampled) evidence are placeholders: nothing
+            // was sampled here. In `check`, a refutation carries sampling's (A16).
             let mut r = result(&p, status, fault, 0, 0);
             r.counterexample = Some(small.iter().map(Val::source).collect());
             if recordable(&r) {
@@ -463,13 +506,43 @@ fn prove_here(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, 
             }
             Proof {
                 method: Some("smt".into()),
-                ..proof(ProofStatus::Refuted, prover.label(), None)
+                ..proof(ProofStatus::Refuted, label, None)
             }
         }
-        Attempt::Mismatch(m) => proof(ProofStatus::Unknown, prover.label(), Some(m)),
-        Attempt::Unknown(m) => proof(ProofStatus::Unknown, prover.label(), Some(m)),
-        Attempt::Timeout(m) => proof(ProofStatus::Timeout, prover.label(), Some(m)),
+        Attempt::Mismatch(m) => proof(ProofStatus::Unknown, label, Some(m)),
+        Attempt::Unknown(m) => proof(ProofStatus::Unknown, label, Some(m)),
+        Attempt::Timeout(m) => proof(ProofStatus::Timeout, label, Some(m)),
         Attempt::NotAttempted(m) => proof(ProofStatus::NotAttempted, None, Some(m)),
         Attempt::NoSolver(m) => proof(ProofStatus::NoSolver, None, Some(m)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_setting_is_a_positive_integer_of_milliseconds() {
+        assert_eq!(time_from(None), DEFAULT_TIME);
+        assert_eq!(time_from(Some("500")), Duration::from_millis(500));
+        assert_eq!(time_from(Some(" 7 ")), Duration::from_millis(7));
+        for bad in ["0", "-5", "", "2s", "1.5"] {
+            assert_eq!(time_from(Some(bad)), DEFAULT_TIME, "{bad}");
+        }
+    }
+
+    #[test]
+    fn input_names_come_from_the_fn_with_fallbacks() {
+        let ps = source_params("(law l (fn (a _ c) true))").unwrap();
+        assert_eq!(ps, ["a", "_", "c"]);
+        assert_eq!(with_fallback(&ps, 3), ["a", "input 2", "c"]);
+        let ps = source_params("(spec f : (-> Int Int) (prop p (fn (x) (eq (f x) x))))").unwrap();
+        assert_eq!(ps, ["x"]);
+        // An example has no `fn`, so no names (and no inputs to name).
+        assert_eq!(source_params("(law ex true)"), None);
+        assert!(with_fallback(&[], 0).is_empty());
+        // Unparseable or too short: `input N`.
+        assert_eq!(source_params("(law"), None);
+        assert_eq!(with_fallback(&[], 2), ["input 1", "input 2"]);
+    }
 }

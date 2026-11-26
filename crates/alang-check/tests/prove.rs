@@ -203,6 +203,7 @@ fn a_dump_name_replaces_slashes_and_dots() {
             ..cfg()
         },
     );
+    assert_eq!(p.status, ProofStatus::Unknown, "{p:?}");
     let reason = p.reason.unwrap();
     // A spec row's input names come from its prop's `fn`.
     assert!(
@@ -313,4 +314,99 @@ fn a_call_out_of_time_is_a_timeout() {
     );
     assert_eq!(p.status, ProofStatus::Timeout, "{p:?}");
     assert_eq!(p.reason.as_deref(), Some("out of time for this call"));
+}
+
+#[test]
+fn a_division_is_not_attempted_until_its_definedness_is_checked() {
+    // Declined before the solver starts, so this needs none.
+    let mut c = cb("(law div-ok (fn (n) (let ((x (/ 1 n))) true)))");
+    let p = prove_one(
+        &mut c,
+        "div-ok",
+        ProveConfig {
+            solver: Some("/nonexistent/z3".into()),
+            ..cfg()
+        },
+    );
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    assert!(
+        p.reason
+            .as_deref()
+            .unwrap()
+            .starts_with("possible division by zero at div-ok"),
+        "{p:?}"
+    );
+}
+
+#[test]
+fn chars_inside_data_are_valid_in_models() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(
+        "(law head-bound (fn (cs) (match cs ((Cons c _) (<= (char->int c) 1114111)) (_ true))))
+(law head-not-z (fn (cs) (match cs ((Cons #\\z _) false) (_ true))))",
+    );
+    let p = prove_one(&mut c, "head-bound", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    let p = prove_one(&mut c, "head-not-z", cfg());
+    assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
+    let rs = alang_check::cached(&c, "head-not-z").unwrap();
+    assert_eq!(
+        rs[0].counterexample.as_deref(),
+        Some(&["(Cons #\\z (Nil))".to_string()][..])
+    );
+}
+
+#[test]
+fn each_spec_row_names_its_own_inputs() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def plus (fn (a b) (+ a b)))
+(spec plus : (-> Int Int Int)
+  (prop right-one (fn (n) (eq (plus n 1) (+ 1 n))))
+  (prop comm (fn (m k) (eq (plus m k) (plus k m)))))");
+    let sabotaged = || ProveConfig {
+        sabotage: true,
+        ..cfg()
+    };
+    let p = prove_one(&mut c, "plus/right-one", sabotaged());
+    assert_eq!(p.status, ProofStatus::Unknown, "{p:?}");
+    let reason = p.reason.unwrap();
+    assert!(
+        reason.starts_with("the solver's counterexample (n = "),
+        "{reason}"
+    );
+    let p = prove_one(&mut c, "plus/comm", sabotaged());
+    assert_eq!(p.status, ProofStatus::Unknown, "{p:?}");
+    let reason = p.reason.unwrap();
+    assert!(
+        reason.starts_with("the solver's counterexample (m = "),
+        "{reason}"
+    );
+    assert!(reason.contains(", k = "), "{reason}");
+}
+
+#[test]
+fn an_implementation_that_breaks_its_spec_is_refuted() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def bad-max (fn (a b) a))
+(spec bad-max : (-> Int Int Int) (prop upper (fn (a b) (>= (bad-max a b) b))))");
+    let p = prove_one(&mut c, "bad-max/upper", cfg());
+    assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
+    let rs = alang_check::cached(&c, "bad-max/upper").unwrap();
+    assert_eq!(rs[0].status, alang_check::Status::Failed);
+    let cx = rs[0].counterexample.as_ref().unwrap();
+    assert_eq!(cx.len(), 2);
+    // pasteable: the implementation fails the property there
+    let v = alang_interp::eval(
+        &c,
+        &format!("(>= (bad-max {} {}) {})", cx[0], cx[1], cx[1]),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(v.outcome, alang_interp::EvalOutcome::Value("false".into()));
 }

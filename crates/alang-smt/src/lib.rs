@@ -33,14 +33,17 @@ pub fn test_solver() -> Option<SolverSpec> {
     }
 }
 
-/// Runs `f` on a thread with a [`STACK`]-sized stack, as mono, the encoder and model handling
-/// need, and returns its result; a panic in `f` is resumed here, message intact.
-#[doc(hidden)]
-pub fn on_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new()
-        .stack_size(STACK)
-        .spawn(f)
-        .expect("a thread can be spawned")
-        .join()
-        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+/// Runs `f` on a scoped thread with a [`STACK`]-sized stack, as mono, the encoder and model
+/// handling need, and returns its result. Being scoped, `f` may borrow from the caller (a
+/// `Codebase` is `Send` but not `Sync`, so callers lend it as `&mut`). A panic in `f` is
+/// resumed here, message intact.
+pub fn on_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn_scoped(s, f)
+            .expect("a thread can be spawned")
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
 }

@@ -552,8 +552,7 @@ pub(crate) fn not_found(conn: &Connection, name: &str) -> Diagnostic {
 pub(crate) fn stored_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<TopLevel> {
     let src = name_source(conn, kind, name)?
         .ok_or_else(|| internal(format!("`{name}` has no source")))?;
-    let forms = parse_program(&src)
-        .map_err(|ds| internal(format!("stored source does not parse: {ds:?}")))?;
+    let forms = parse_program(&src).map_err(|ds| unparsable(kind, name, &ds))?;
     forms
         .into_iter()
         .next()

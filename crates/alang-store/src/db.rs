@@ -170,8 +170,9 @@ CREATE TABLE IF NOT EXISTS libs (
   state BLOB NOT NULL, source TEXT NOT NULL);
 ";
 
-/// The image format: 1 = effect rows (V3). Images without it (0) need `alang migrate`.
-pub(crate) const IMAGE_VERSION: i64 = 1;
+/// The image format: 1 = effect rows (V3), 2 = user effects (V7). Images in an older format
+/// (0 and 1) need `alang migrate`.
+pub(crate) const IMAGE_VERSION: i64 = 2;
 
 pub(crate) fn needs_migration(found: i64) -> Diagnostic {
     Diagnostic::new(
@@ -182,6 +183,27 @@ pub(crate) fn needs_migration(found: i64) -> Diagnostic {
         ),
     )
     .hint("the old file is left untouched; open the new one afterwards")
+}
+
+/// A stored source of `(kind, name)` that no longer parses. One that uses a word reserved
+/// since it was stored (V7's `handle` and `effect`) is how an older image fails to migrate, so it
+/// keeps the parser's code and says what to do; anything else is internal.
+pub(crate) fn unparsable(kind: Kind, name: &str, ds: &[Diagnostic]) -> Diagnostic {
+    match ds.iter().find(|d| d.code == "parse.reserved_word") {
+        Some(d) => Diagnostic::new(
+            "parse.reserved_word",
+            format!(
+                "the stored {} `{name}` no longer parses: {}",
+                kind.as_str(),
+                d.message
+            ),
+        )
+        .hint(
+            "it was stored by an older alang, before this word was reserved: rename or update \
+             it with that alang so it no longer uses the word, then migrate again",
+        ),
+        None => internal(format!("stored source does not parse: {ds:?}")),
+    }
 }
 
 fn user_version(conn: &Connection) -> DbResult<i64> {

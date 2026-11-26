@@ -496,7 +496,8 @@ fn a_users_list_shared_with_std_migrates() {
 
 #[test]
 fn twin_effects_and_a_user_of_both_survive_migrate() {
-    // V7 Task 9: structurally identical effects share a member and keep both names.
+    // V7 Task 9: structurally identical effects share a member and keep both names. The image is
+    // current (format 2): migrate accepts it and copies it, as for any other current image.
     let dir = temp("twin-effects");
     let old = dir.join("old.alang");
     let hashes = |c: &Codebase| -> Vec<String> {
@@ -521,4 +522,86 @@ fn twin_effects_and_a_user_of_both_survive_migrate() {
     let c = Codebase::open(&new).unwrap();
     assert_eq!(hashes(&c), before);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const LEGACY_V1: &str = include_str!("../../alang-store/tests/fixtures/legacy-v1.sql");
+
+/// Every current name of `kind`, with its member.
+fn names_of(c: &Codebase, kind: Kind) -> Vec<(String, String, u32)> {
+    c.ls("")
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.kind == kind)
+        .map(|i| (i.name, i.hash.to_string(), i.idx))
+        .collect()
+}
+
+#[test]
+fn a_v1_image_migrates_with_every_hash_unchanged() {
+    let d = temp("v1");
+    let old = d.join("old.alang");
+    rusqlite::Connection::open(&old)
+        .unwrap()
+        .execute_batch(LEGACY_V1)
+        .unwrap();
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let o = Codebase::open_legacy(&old).unwrap();
+    let n = Codebase::open(&new).unwrap();
+    for kind in Kind::ALL {
+        let a = names_of(&o, kind);
+        let b = names_of(&n, kind);
+        assert_eq!(a, b, "{kind:?} names and hashes survive");
+    }
+    assert!(
+        names_of(&n, Kind::Term)
+            .iter()
+            .any(|(n, _, _)| n == "lonely")
+    );
+    // Locks and notes come along (the fixture has one of each), still fresh.
+    let (ol, nl) = (o.locks().unwrap(), n.locks().unwrap());
+    assert!(!nl.is_empty());
+    assert_eq!(nl.len(), ol.len());
+    assert_eq!(nl[0].state, LockState::Locked);
+    assert_eq!((&nl[0].name, &nl[0].at), (&ol[0].name, &ol[0].at));
+    let nn = n.notes("geo.area").unwrap();
+    assert_eq!(nn.len(), 1);
+    assert!(!nn[0].stale);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_reserved_name_in_an_old_image_is_named_by_migrate() {
+    let d = temp("v1-reserved");
+    let old = d.join("old.alang");
+    let c = rusqlite::Connection::open(&old).unwrap();
+    c.execute_batch(LEGACY_V1).unwrap();
+    // H4: `handle` is now a keyword. The term's group bytes don't contain its name, so renaming in SQL
+    // gives exactly the image an older alang would have made for `(def handle 1)`.
+    c.execute_batch(
+        "UPDATE names SET name = 'handle', source = '(def handle 1)' WHERE kind = 'term' AND name = 'lonely';
+         UPDATE members SET display_name = 'handle', source = '(def handle 1)' WHERE display_name = 'lonely';",
+    )
+    .unwrap();
+    drop(c);
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("parse.reserved_word") && err.contains("handle"),
+        "{err}"
+    );
+    // Not an internal error: it names the definition and what to do about it.
+    assert!(!err.contains("\"internal\""), "{err}");
+    assert!(err.contains("stored term `handle`"), "{err}");
+    assert!(err.contains("older alang"), "{err}");
+    assert!(!new.exists(), "a failed migrate leaves no new image");
+    assert_eq!(files(&d), ["old.alang"], "no temporaries are left");
+    let _ = std::fs::remove_dir_all(&d);
 }

@@ -599,3 +599,25 @@ fn an_import_without_twin_users_is_one_batch_so_data_twins_keep_their_constructo
     cb.import_batches(&texts).unwrap();
     assert!(cb.view("b.g").is_ok());
 }
+
+const LEGACY_V1: &str = include_str!("fixtures/legacy-v1.sql");
+
+#[test]
+fn a_v1_image_needs_migration() {
+    let d = std::env::temp_dir().join(format!("alang-v1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("old.alang");
+    rusqlite::Connection::open(&p)
+        .unwrap()
+        .execute_batch(LEGACY_V1)
+        .unwrap();
+    let before = std::fs::read(&p).unwrap();
+    let e = Codebase::open(&p).err().expect("a v1 image is refused");
+    assert_eq!(e.code, "store.needs_migration");
+    assert!(e.message.contains("format 1, now 2"), "{}", e.message);
+    assert!(e.message.contains("alang migrate"), "{}", e.message);
+    assert!(Codebase::open_legacy(&p).is_ok());
+    assert_eq!(std::fs::read(&p).unwrap(), before, "neither open writes");
+    let _ = std::fs::remove_dir_all(&d);
+}

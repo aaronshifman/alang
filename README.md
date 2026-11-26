@@ -27,9 +27,12 @@ working C toolchain. alang uses the first `clang` on `PATH`, or the binary named
 
 ### Upgrading
 
-Images made before effect rows (V3) are refused with `store.needs_migration` until you copy them
-into the current format with `alang migrate OLD NEW`. The old file is left untouched; open the
-new one afterwards.
+Images made before user effects (V7, image format 2) are refused with `store.needs_migration`
+until you copy them into the current format with `alang migrate OLD NEW`. The old file is left
+untouched; open the new one afterwards. Names keep their hashes where the hashing is unchanged.
+Images made before effect rows (V3) are re-hashed. A name that now uses a reserved word
+(`effect` and `handle` since V7) fails the migration with `parse.reserved_word`. Rename it with
+the alang that made the image, then migrate again.
 
 ## Using it from Claude Code
 

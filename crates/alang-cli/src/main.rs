@@ -88,7 +88,8 @@ const USAGE: &str = "usage:
 
 `alang migrate` copies an image made by an older alang into a new file in the current format,
 by export and import; the old file is left untouched. Properties the effect rules now refuse
-come along in `todo`.
+come along in `todo`. A definition that uses a word reserved since (`effect`, `handle`) fails
+with `parse.reserved_word`: rename it with the alang that made the image first.
 
 `debug` runs an expression paused (or, with `--replay`, a property's most recent failing
 check, paused at its entry) and reads commands from stdin, one per line: `s` step, `n` next,

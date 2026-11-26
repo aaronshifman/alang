@@ -724,8 +724,7 @@ pub(crate) fn spec_rows(conn: &Connection, target: &str) -> DbResult<Vec<(String
 pub(crate) fn stored_prop_form(conn: &Connection, kind: Kind, name: &str) -> DbResult<Form> {
     let src = name_source(conn, kind, name)?
         .ok_or_else(|| internal(format!("`{name}` has no source")))?;
-    let forms = parse_forms(&src)
-        .map_err(|ds| internal(format!("stored source does not parse: {ds:?}")))?;
+    let forms = parse_forms(&src).map_err(|ds| unparsable(kind, name, &ds))?;
     forms
         .into_iter()
         .next()

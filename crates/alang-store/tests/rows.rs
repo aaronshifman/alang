@@ -264,3 +264,24 @@ fn a_merge_is_all_or_nothing() {
     cb.define("(def after-panic 1)").unwrap();
     assert!(cb.view("after-panic").is_ok());
 }
+
+#[test]
+fn an_unchanged_adequacy_row_takes_the_incoming_one_even_with_fewer_trials() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.record_adequacy(Hash([9; 32]), m(8), "cfg", 200, "{\"old\":1}")
+        .unwrap();
+    // The image still has what the copy started from: the copy's result replaces it, as an
+    // inline run would have.
+    let delta = CacheDelta {
+        adequacy: vec![Written {
+            before: Some(ade(200, "{\"old\":1}")),
+            after: ade(50, "{\"new\":1}"),
+        }],
+        ..CacheDelta::default()
+    };
+    merge(&mut cb, &delta, false);
+    assert_eq!(
+        cb.adequacy_record(Hash([9; 32]), m(8), "cfg").unwrap(),
+        Some((50, "{\"new\":1}".to_string()))
+    );
+}

@@ -2,16 +2,16 @@
 //! check on, and merging what a check wrote on the snapshot back into the image (C5b).
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
-use rusqlite::backup::Backup;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
+use rusqlite::backup::{Backup, StepResult};
 
 use alang_syntax::Diagnostic;
 
 use crate::codebase::Codebase;
 use crate::db::{
-    CheckRecord, DbResult, MemberRef, add_counterexample, get_check, hash_of, internal, put_check,
+    CHECK_FIELDS, CheckRecord, DbResult, MemberRef, add_counterexample, check_at, get_adequacy,
+    get_check, impl_of, internal, member_at, put_adequacy, put_check,
 };
 use crate::hash::Hash;
 
@@ -53,6 +53,7 @@ pub struct CacheDelta {
 }
 
 impl CacheDelta {
+    /// Whether the check wrote nothing new: there is nothing to merge.
     pub fn is_empty(&self) -> bool {
         self.checks.is_empty() && self.counterexamples.is_empty() && self.adequacy.is_empty()
     }
@@ -105,90 +106,24 @@ fn changed<T: Clone + PartialEq>(before: Option<&T>, after: &T) -> Option<Writte
     })
 }
 
-/// An implementation as `checks` keys it: an empty hash for none (see `db::impl_key`).
-fn impl_of(hash: Vec<u8>, idx: u32) -> DbResult<Option<MemberRef>> {
-    if hash.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(MemberRef {
-        hash: hash_of(hash)?,
-        idx,
-    }))
-}
-
 fn all_checks(conn: &Connection) -> DbResult<Vec<CheckRecord>> {
     let mut stmt = conn
-        .prepare(
-            "SELECT prop_hash, prop_idx, impl_hash, impl_idx, status, trials, seed, counterexample,
-                    fault, discarded, evidence, bound, complete
-             FROM checks ORDER BY rowid",
-        )
+        .prepare(&format!(
+            "SELECT prop_hash, prop_idx, impl_hash, impl_idx, {CHECK_FIELDS} FROM checks ORDER BY rowid"
+        ))
         .map_err(internal)?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, u32>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get::<_, u32>(3)?,
-                CheckRecord {
-                    // Filled in below, once the hashes are checked.
-                    prop: MemberRef {
-                        hash: Hash([0; 32]),
-                        idx: 0,
-                    },
-                    implementation: None,
-                    status: r.get(4)?,
-                    trials: r.get(5)?,
-                    seed: r.get::<_, i64>(6)? as u64,
-                    counterexample: r.get(7)?,
-                    fault: r.get(8)?,
-                    discarded: r.get(9)?,
-                    evidence: r.get(10)?,
-                    bound: r.get(11)?,
-                    complete: r.get(12)?,
-                },
-            ))
-        })
-        .map_err(internal)?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (ph, pi, ih, ii, mut rec) = row.map_err(internal)?;
-        rec.prop = MemberRef {
-            hash: hash_of(ph)?,
-            idx: pi,
-        };
-        rec.implementation = impl_of(ih, ii)?;
-        out.push(rec);
-    }
-    Ok(out)
+    stmt.query_map([], |r| check_at(r, 4, member_at(r, 0)?, impl_of(r, 2)?))
+        .and_then(|rows| rows.collect())
+        .map_err(internal)
 }
 
 fn all_counterexamples(conn: &Connection) -> DbResult<Vec<(MemberRef, String)>> {
     let mut stmt = conn
         .prepare("SELECT prop_hash, prop_idx, args FROM counterexamples ORDER BY rowid")
         .map_err(internal)?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, u32>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(internal)?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (h, i, args) = row.map_err(internal)?;
-        out.push((
-            MemberRef {
-                hash: hash_of(h)?,
-                idx: i,
-            },
-            args,
-        ));
-    }
-    Ok(out)
+    stmt.query_map([], |r| Ok((member_at(r, 0)?, r.get(2)?)))
+        .and_then(|rows| rows.collect())
+        .map_err(internal)
 }
 
 fn all_adequacy(conn: &Connection) -> DbResult<Vec<AdequacyRow>> {
@@ -197,83 +132,34 @@ fn all_adequacy(conn: &Connection) -> DbResult<Vec<AdequacyRow>> {
             "SELECT spec_key, impl_hash, impl_idx, config, trials, result FROM adequacy ORDER BY rowid",
         )
         .map_err(internal)?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, u32>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, u32>(4)?,
-                r.get::<_, String>(5)?,
-            ))
+    stmt.query_map([], |r| {
+        Ok(AdequacyRow {
+            spec_key: Hash(r.get(0)?),
+            subject: member_at(r, 1)?,
+            config: r.get(3)?,
+            trials: r.get(4)?,
+            result: r.get(5)?,
         })
-        .map_err(internal)?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (k, h, i, config, trials, result) = row.map_err(internal)?;
-        out.push(AdequacyRow {
-            spec_key: hash_of(k)?,
-            subject: MemberRef {
-                hash: hash_of(h)?,
-                idx: i,
-            },
-            config,
-            trials,
-            result,
-        });
-    }
-    Ok(out)
-}
-
-fn get_adequacy(conn: &Connection, key: &AdequacyRow) -> DbResult<Option<AdequacyRow>> {
-    conn.query_row(
-        "SELECT trials, result FROM adequacy
-         WHERE spec_key = ?1 AND impl_hash = ?2 AND impl_idx = ?3 AND config = ?4",
-        params![
-            &key.spec_key.0[..],
-            &key.subject.hash.0[..],
-            key.subject.idx,
-            key.config
-        ],
-        |r| {
-            Ok(AdequacyRow {
-                trials: r.get(0)?,
-                result: r.get(1)?,
-                ..key.clone()
-            })
-        },
-    )
-    .optional()
+    })
+    .and_then(|rows| rows.collect())
     .map_err(internal)
-}
-
-fn put_adequacy(conn: &Connection, a: &AdequacyRow) -> DbResult<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO adequacy (spec_key, impl_hash, impl_idx, config, trials, result)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            &a.spec_key.0[..],
-            &a.subject.hash.0[..],
-            a.subject.idx,
-            a.config,
-            a.trials,
-            a.result
-        ],
-    )
-    .map_err(internal)?;
-    Ok(())
 }
 
 impl Codebase {
     /// A copy of the image in memory, to check on off the worker (C5b): SQLite's backup API
     /// copies every page in one step. Writes to the copy never reach the image; what a check
-    /// wrote is merged back with [`Codebase::merge_cache`].
+    /// wrote is merged back with [`Codebase::merge_cache`]. The copy includes this connection's
+    /// uncommitted writes, so take it outside any transaction. If another connection holds a
+    /// lock on the image, this fails at once rather than waiting.
     pub fn snapshot(&self) -> Result<Codebase, Diagnostic> {
+        debug_assert!(self.conn.is_autocommit(), "a snapshot inside a transaction");
         let mut conn = Connection::open_in_memory().map_err(internal)?;
-        Backup::new(&self.conn, &mut conn)
-            .and_then(|b| b.run_to_completion(i32::MAX, Duration::ZERO, None))
+        let step = Backup::new(&self.conn, &mut conn)
+            .and_then(|b| b.step(-1))
             .map_err(internal)?;
+        if step != StepResult::Done {
+            return Err(internal("the image is busy; try again"));
+        }
         Ok(Codebase {
             conn,
             lenient: false,
@@ -319,13 +205,22 @@ impl Codebase {
             add_counterexample(&tx, *prop, args)?;
         }
         for w in &delta.adequacy {
-            let take = match get_adequacy(&tx, &w.after)? {
+            let a = &w.after;
+            let current =
+                get_adequacy(&tx, a.spec_key, a.subject, &a.config)?.map(|(trials, result)| {
+                    AdequacyRow {
+                        trials,
+                        result,
+                        ..a.clone()
+                    }
+                });
+            let take = match current {
                 None => true,
                 Some(c) if Some(&c) == w.before.as_ref() => true,
-                Some(c) => c.trials <= w.after.trials,
+                Some(c) => c.trials <= a.trials,
             };
             if take {
-                put_adequacy(&tx, &w.after)?;
+                put_adequacy(&tx, a.spec_key, a.subject, &a.config, a.trials, &a.result)?;
             }
         }
         tx.commit().map_err(internal)

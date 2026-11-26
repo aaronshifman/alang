@@ -77,32 +77,75 @@ fn the_stronger_pass_wins_whichever_side_it_is_on() {
     }
 }
 
+fn status(s: &str) -> CheckRecord {
+    CheckRecord {
+        status: s.into(),
+        fault: Some("eval.budget_exceeded: out of steps".into()),
+        ..pass(Evidence::Sampled, 4)
+    }
+}
+
 #[test]
-fn a_disagreeing_verdict_is_the_newer_one_with_a_note() {
+fn a_counterexample_beats_a_pass_and_anything_else_goes_to_the_newer_row() {
+    let passes = [
+        pass(Evidence::Example, 1),
+        pass(EX9, 30),
+        pass(Evidence::Proved, 0),
+    ];
+    let failed_without = CheckRecord {
+        counterexample: None,
+        ..fail()
+    };
+    for p in &passes {
+        // A failure with a counterexample stays, whichever side it is on.
+        assert!(prefer_incoming(p, &fail()), "{p:?}");
+        assert!(!prefer_incoming(&fail(), p), "{p:?}");
+        // Without one, the newer row wins.
+        assert!(prefer_incoming(p, &status("budget_exceeded")));
+        assert!(prefer_incoming(&status("budget_exceeded"), p));
+        assert!(prefer_incoming(p, &failed_without));
+        assert!(prefer_incoming(&failed_without, p));
+    }
+    // Two non-passes: the newer row.
+    assert!(prefer_incoming(&fail(), &status("budget_exceeded")));
+    assert!(prefer_incoming(&status("budget_exceeded"), &fail()));
+}
+
+/// Absorbs one incoming row over `current`, returning the row kept and the notes.
+fn meet(current: &CheckRecord, incoming: &CheckRecord) -> (CheckRecord, usize) {
     let mut cb = Codebase::open_in_memory().unwrap();
-    cb.record_check(&pass(EX9, 30)).unwrap();
+    cb.record_check(current).unwrap();
     let delta = CacheDelta {
         checks: vec![Written {
             before: None,
-            after: fail(),
+            after: incoming.clone(),
         }],
         ..CacheDelta::default()
     };
     let notes = absorb(&mut cb, &delta).unwrap();
-    assert_eq!(cb.check_record(m(1), None).unwrap(), Some(fail()));
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].code, "internal");
-    // Agreeing rows: no note.
-    let delta = CacheDelta {
-        checks: vec![Written {
-            before: None,
-            after: pass(Evidence::Sampled, 100),
-        }],
-        ..CacheDelta::default()
-    };
-    cb.record_check(&pass(EX4, 30)).unwrap();
-    assert!(absorb(&mut cb, &delta).unwrap().is_empty());
-    assert_eq!(cb.check_record(m(1), None).unwrap(), Some(pass(EX4, 30)));
+    assert!(notes.iter().all(|n| n.code == "internal"), "{notes:?}");
+    (cb.check_record(m(1), None).unwrap().unwrap(), notes.len())
+}
+
+#[test]
+fn a_counterexample_contradicting_a_pass_is_kept_with_a_note() {
+    // Incoming failure over a pass, and a pass over a cached failure: the failure stays.
+    assert_eq!(meet(&pass(EX9, 30), &fail()), (fail(), 1));
+    assert_eq!(meet(&fail(), &pass(EX9, 30)), (fail(), 1));
+    // A budget verdict meeting a pass: the newer row, no note.
+    assert_eq!(
+        meet(&pass(EX9, 30), &status("budget_exceeded")),
+        (status("budget_exceeded"), 0)
+    );
+    assert_eq!(
+        meet(&status("budget_exceeded"), &pass(EX9, 30)),
+        (pass(EX9, 30), 0)
+    );
+    // Agreeing passes: the stronger, no note.
+    assert_eq!(
+        meet(&pass(EX4, 30), &pass(Evidence::Sampled, 100)),
+        (pass(EX4, 30), 0)
+    );
 }
 
 fn law_member(cb: &Codebase, name: &str) -> MemberRef {
@@ -205,11 +248,23 @@ fn adequacy_on_a_snapshot_merges_only_its_result() {
         "{delta:#?}"
     );
     absorb(&mut cb, &delta).unwrap();
-    assert_eq!(
-        cb.cache_rows().unwrap().adequacy,
-        snap.cache_rows().unwrap().adequacy
-    );
-    // The image reuses it: a second run on the image is served from the cache, unchanged.
+    let rows = cb.cache_rows().unwrap().adequacy;
+    assert_eq!(rows, snap.cache_rows().unwrap().adequacy);
+    // The image reuses it: a second run on the image is served from the merged row. To tell a
+    // cache hit from a re-run, the row now holds a sentinel no real run produces.
+    let row = &rows[0];
+    let sentinel = alang_check::adequacy::Adequacy {
+        killed: 999,
+        ..a.clone()
+    };
+    cb.record_adequacy(
+        row.spec_key,
+        row.subject,
+        &row.config,
+        row.trials,
+        &serde_json::to_string(&sentinel).unwrap(),
+    )
+    .unwrap();
     let again = adequacy(&mut cb, "sort", None, &acfg).unwrap();
-    assert_eq!((again.killed, again.run), (a.killed, a.run));
+    assert_eq!(again.killed, 999, "{again:#?}");
 }

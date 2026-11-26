@@ -3,12 +3,10 @@
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use rusqlite::{OptionalExtension, params};
-
 use alang_syntax::Diagnostic;
 
 use crate::codebase::{Codebase, not_found};
-use crate::db::{Kind, MemberRef, dependencies, get_name, internal};
+use crate::db::{Kind, MemberRef, dependencies, get_adequacy, get_name, internal, put_adequacy};
 use crate::hash::Hash;
 
 impl Codebase {
@@ -93,14 +91,7 @@ impl Codebase {
         subject: MemberRef,
         config: &str,
     ) -> Result<Option<(u32, String)>, Diagnostic> {
-        self.conn
-            .query_row(
-                "SELECT trials, result FROM adequacy WHERE spec_key = ?1 AND impl_hash = ?2 AND impl_idx = ?3 AND config = ?4",
-                params![&spec_key.0[..], &subject.hash.0[..], subject.idx, config],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(internal)
+        get_adequacy(&self.conn, spec_key, subject, config)
     }
 
     /// Caches the adequacy result for `(spec_key, subject)` under `config`, replacing any earlier
@@ -113,13 +104,7 @@ impl Codebase {
         trials: u32,
         result: &str,
     ) -> Result<(), Diagnostic> {
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO adequacy (spec_key, impl_hash, impl_idx, config, trials, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![&spec_key.0[..], &subject.hash.0[..], subject.idx, config, trials, result],
-            )
-            .map_err(internal)?;
-        Ok(())
+        put_adequacy(&self.conn, spec_key, subject, config, trials, result)
     }
 }
 

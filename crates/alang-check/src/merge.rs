@@ -1,5 +1,6 @@
 //! Merging what a check wrote on a snapshot back into the image (C5b): of two rows for the same
-//! property and implementation, the stronger evidence wins.
+//! property and implementation, a counterexample beats a pass, and of two passes the stronger
+//! evidence wins.
 
 use alang_store::{CacheDelta, CheckRecord, Codebase};
 use alang_syntax::Diagnostic;
@@ -13,12 +14,32 @@ fn rank(r: &CheckRecord) -> ((u8, u32), u32) {
     )
 }
 
+fn passed(r: &CheckRecord) -> bool {
+    r.status == "passed"
+}
+
+/// A failure with a counterexample: an input the property is false on.
+fn refuted(r: &CheckRecord) -> bool {
+    r.status == "failed" && r.counterexample.is_some()
+}
+
+/// Whether one of the two rows is a pass and the other a failure with a counterexample. Rows
+/// are keyed by hashes only, not trials, seed or limits, so this can happen: the pass may have
+/// run fewer trials or another seed.
+fn contradicts(a: &CheckRecord, b: &CheckRecord) -> bool {
+    (passed(a) && refuted(b)) || (refuted(a) && passed(b))
+}
+
 /// Whether `incoming` replaces `current`, a row for the same key that another check wrote
-/// meanwhile. Of two passes, the stronger evidence (then more trials) wins: proved, then
-/// exhaustive (complete, then the larger bound), sampled, example. A tie, or any pair with a
-/// non-pass, goes to the newer row, `incoming`.
+/// meanwhile. A failure with a counterexample beats a pass, whichever side it is on. Of two
+/// passes, the stronger evidence (then more trials) wins: proved, then exhaustive (complete,
+/// then the larger bound), sampled, example. A tie, or any other pair, goes to the newer row,
+/// `incoming`.
 pub fn prefer_incoming(current: &CheckRecord, incoming: &CheckRecord) -> bool {
-    if current.status == "passed" && incoming.status == "passed" {
+    if contradicts(current, incoming) {
+        return refuted(incoming);
+    }
+    if passed(current) && passed(incoming) {
         return rank(incoming) >= rank(current);
     }
     true
@@ -26,19 +47,20 @@ pub fn prefer_incoming(current: &CheckRecord, incoming: &CheckRecord) -> bool {
 
 /// Merges `delta`, what a check wrote on a snapshot of `cb`, into `cb` in one savepoint (see
 /// [`Codebase::merge_cache`] and [`prefer_incoming`]). Returns an `internal` note for each key
-/// where a pass and a non-pass met: deterministic checks never disagree, so it is worth a look
-/// (unless a seed was given). The newer verdict is kept.
+/// where a counterexample met a pass; the failure is kept.
 pub fn absorb(cb: &mut Codebase, delta: &CacheDelta) -> Result<Vec<Diagnostic>, Diagnostic> {
     let mut notes = Vec::new();
     cb.merge_cache(delta, |current, incoming| {
-        if (current.status == "passed") != (incoming.status == "passed") {
+        if contradicts(current, incoming) {
+            let implementation = current
+                .implementation
+                .map_or_else(|| "none".to_string(), |i| i.hash.short());
             notes.push(Diagnostic::new(
                 "internal",
                 format!(
-                    "two checks of property {} disagree ({} meanwhile, {} here); the newer result is kept",
+                    "property {} (implementation {implementation}): a counterexample contradicts \
+                     a pass, which may have used fewer trials or another seed; the failure is kept",
                     current.prop.hash.short(),
-                    current.status,
-                    incoming.status
                 ),
             ));
         }

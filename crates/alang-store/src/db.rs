@@ -2,7 +2,7 @@
 //! `Savepoint` dereferences to one.
 
 use alang_syntax::Diagnostic;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::hash::Hash;
 
@@ -690,6 +690,48 @@ fn impl_key(implementation: Option<MemberRef>) -> (Vec<u8>, u32) {
     }
 }
 
+/// The inverse of [`impl_key`]: the implementation in columns `at` (hash) and `at + 1` (idx).
+pub(crate) fn impl_of(r: &Row, at: usize) -> rusqlite::Result<Option<MemberRef>> {
+    if r.get::<_, Vec<u8>>(at)?.is_empty() {
+        return Ok(None);
+    }
+    member_at(r, at).map(Some)
+}
+
+/// The member in columns `at` (hash) and `at + 1` (idx).
+pub(crate) fn member_at(r: &Row, at: usize) -> rusqlite::Result<MemberRef> {
+    Ok(MemberRef {
+        hash: Hash(r.get(at)?),
+        idx: r.get(at + 1)?,
+    })
+}
+
+/// The `checks` columns after the key, in the order [`check_at`] reads them.
+pub(crate) const CHECK_FIELDS: &str =
+    "status, trials, seed, counterexample, fault, discarded, evidence, bound, complete";
+
+/// A `checks` row for `(prop, implementation)` whose [`CHECK_FIELDS`] start at column `at`.
+pub(crate) fn check_at(
+    r: &Row,
+    at: usize,
+    prop: MemberRef,
+    implementation: Option<MemberRef>,
+) -> rusqlite::Result<CheckRecord> {
+    Ok(CheckRecord {
+        prop,
+        implementation,
+        status: r.get(at)?,
+        trials: r.get(at + 1)?,
+        seed: r.get::<_, i64>(at + 2)? as u64,
+        counterexample: r.get(at + 3)?,
+        fault: r.get(at + 4)?,
+        discarded: r.get(at + 5)?,
+        evidence: r.get(at + 6)?,
+        bound: r.get(at + 7)?,
+        complete: r.get(at + 8)?,
+    })
+}
+
 pub(crate) fn get_check(
     conn: &Connection,
     prop: MemberRef,
@@ -697,25 +739,12 @@ pub(crate) fn get_check(
 ) -> DbResult<Option<CheckRecord>> {
     let (ih, ii) = impl_key(implementation);
     conn.query_row(
-        "SELECT status, trials, seed, counterexample, fault, discarded, evidence, bound, complete
-         FROM checks
-         WHERE prop_hash = ?1 AND prop_idx = ?2 AND impl_hash = ?3 AND impl_idx = ?4",
+        &format!(
+            "SELECT {CHECK_FIELDS} FROM checks
+             WHERE prop_hash = ?1 AND prop_idx = ?2 AND impl_hash = ?3 AND impl_idx = ?4"
+        ),
         params![&prop.hash.0[..], prop.idx, ih, ii],
-        |r| {
-            Ok(CheckRecord {
-                prop,
-                implementation,
-                status: r.get(0)?,
-                trials: r.get(1)?,
-                seed: r.get::<_, i64>(2)? as u64,
-                counterexample: r.get(3)?,
-                fault: r.get(4)?,
-                discarded: r.get(5)?,
-                evidence: r.get(6)?,
-                bound: r.get(7)?,
-                complete: r.get(8)?,
-            })
-        },
+        |r| check_at(r, 0, prop, implementation),
     )
     .optional()
     .map_err(internal)
@@ -767,6 +796,48 @@ pub(crate) fn add_counterexample(conn: &Connection, prop: MemberRef, args: &str)
     conn.execute(
         "INSERT OR IGNORE INTO counterexamples (prop_hash, prop_idx, args) VALUES (?1, ?2, ?3)",
         params![&prop.hash.0[..], prop.idx, args],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// The cached adequacy result for `(spec_key, subject)` under `config`: its trials and JSON.
+pub(crate) fn get_adequacy(
+    conn: &Connection,
+    spec_key: Hash,
+    subject: MemberRef,
+    config: &str,
+) -> DbResult<Option<(u32, String)>> {
+    conn.query_row(
+        "SELECT trials, result FROM adequacy
+         WHERE spec_key = ?1 AND impl_hash = ?2 AND impl_idx = ?3 AND config = ?4",
+        params![&spec_key.0[..], &subject.hash.0[..], subject.idx, config],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(internal)
+}
+
+/// Caches an adequacy result, replacing any under the same `(spec_key, subject, config)`.
+pub(crate) fn put_adequacy(
+    conn: &Connection,
+    spec_key: Hash,
+    subject: MemberRef,
+    config: &str,
+    trials: u32,
+    result: &str,
+) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO adequacy (spec_key, impl_hash, impl_idx, config, trials, result)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            &spec_key.0[..],
+            &subject.hash.0[..],
+            subject.idx,
+            config,
+            trials,
+            result
+        ],
     )
     .map_err(internal)?;
     Ok(())

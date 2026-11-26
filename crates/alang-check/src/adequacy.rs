@@ -44,6 +44,15 @@ pub struct Survivor {
     pub diff: String,
 }
 
+/// Which mutant: where it changed the subject and how. Two runs over the same subject (a spec's
+/// and a law's) generate the same mutants, so this matches them up across runs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MutantId {
+    pub path: String,
+    /// `- before\n+ after`, as in `Survivor::diff`.
+    pub diff: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Adequacy {
     /// The spec's definition or the law.
@@ -51,6 +60,10 @@ pub struct Adequacy {
     /// The definition that was mutated.
     pub subject: String,
     pub killed: u32,
+    /// The `killed` mutants, in the order they ran. A mutant in neither this nor `survived` was
+    /// dropped, unrun or capped: this run says nothing about it.
+    #[serde(default)]
+    pub killed_mutants: Vec<MutantId>,
     pub run: u32,
     pub survived: Vec<Survivor>,
     /// Mutants not tried because time ran out.
@@ -203,8 +216,9 @@ fn baseline(
 
 /// How mutants are scored (which run, which are dropped). Part of the cache key, so bump it
 /// when that changes. 2: mutants of an assumed-total subject carry the assumption. 3: a
-/// survivor whose properties reach a definition it broke is dropped.
-const SCORING_VERSION: u32 = 3;
+/// survivor whose properties reach a definition it broke is dropped. 4: results list the killed
+/// mutants (`killed_mutants`).
+const SCORING_VERSION: u32 = 4;
 
 fn spec_key(props: &[PropInfo]) -> Hash {
     let mut ms: Vec<MemberRef> = props.iter().map(|p| p.member).collect();
@@ -341,6 +355,7 @@ pub fn adequacy(
         name: name.to_string(),
         subject: subject_name.clone(),
         killed: 0,
+        killed_mutants: Vec::new(),
         run: 0,
         survived: Vec::new(),
         unrun: 0,
@@ -457,6 +472,10 @@ pub fn adequacy(
                 out.run += 1;
                 if killed {
                     out.killed += 1;
+                    out.killed_mutants.push(MutantId {
+                        path: m.path.clone(),
+                        diff: format!("- {}\n+ {}", m.from, m.to),
+                    });
                 } else {
                     out.survived.push(Survivor {
                         operator: m.operator.to_string(),

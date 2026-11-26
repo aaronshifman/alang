@@ -55,6 +55,37 @@ fn accounted(c: &Codebase, a: &Adequacy) {
         "{a:#?}"
     );
     assert_eq!(a.warning.is_some(), a.run == 0, "{a:#?}");
+    assert_eq!(a.killed_mutants.len(), a.killed as usize, "{a:#?}");
+    for k in &a.killed_mutants {
+        assert!(
+            !a.survived
+                .iter()
+                .any(|s| s.path == k.path && s.diff == k.diff),
+            "{k:?} both killed and survived: {a:#?}"
+        );
+    }
+}
+
+/// Runs over one subject are combined by mutant identity (the std gate), so a result names the
+/// mutants it killed, not just how many: a mutant a run dropped is in neither list.
+#[test]
+fn killed_mutants_are_named() {
+    let mut c = cb(&weak());
+    let weak_run = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    accounted(&c, &weak_run);
+    let s = &weak_run.survived[0];
+    let mut c = cb(&strong());
+    let strong_run = adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    accounted(&c, &strong_run);
+    assert!(strong_run.survived.is_empty(), "{strong_run:#?}");
+    // The weak spec's survivor is among the strong spec's kills, under the same identity.
+    assert!(
+        strong_run
+            .killed_mutants
+            .iter()
+            .any(|k| k.path == s.path && k.diff == s.diff),
+        "{strong_run:#?}"
+    );
 }
 
 #[test]

@@ -66,6 +66,7 @@ fn every_nan_literal_encodes_the_same() {
             first_order: vec![],
             sendable: vec![],
             rows: 0,
+            task_rows: vec![],
             ty: HTy::Con(TyRef::Builtin("Float".into()), vec![]),
         },
         tyvars: vec![],

@@ -109,7 +109,12 @@ impl Obj {
             Obj::Ref(w) | Obj::Mutex(w) => out.push(*w),
             Obj::Task { result, .. } => out.extend(result.iter().copied()),
             Obj::Chan(c) => out.extend(c.buf.iter().copied()),
-            Obj::Str(_) | Obj::Bytes(_) | Obj::Float(_) | Obj::Code(_) | Obj::Scope(_) | Obj::Cont(_) => {}
+            Obj::Str(_)
+            | Obj::Bytes(_)
+            | Obj::Float(_)
+            | Obj::Code(_)
+            | Obj::Scope(_)
+            | Obj::Cont(_) => {}
         }
     }
 }

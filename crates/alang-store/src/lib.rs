@@ -22,6 +22,7 @@ mod props;
 mod refs;
 mod rename;
 mod resolve;
+mod rows;
 mod scratch;
 mod srcmap;
 mod view;
@@ -47,6 +48,7 @@ pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
 pub use prelude::prelude_hash;
 pub use probe::{Polymorphic, Probe, ProbeAt};
 pub use props::{Implementation, PropInfo};
+pub use rows::{AdequacyRow, CacheDelta, CacheRows, Written};
 pub use srcmap::{EffectOps, SourceMap, abbreviate};
 pub use view::ctor_namer;
 

@@ -8,6 +8,7 @@ pub mod enumerate;
 mod evidence;
 pub mod generate;
 mod harness;
+mod merge;
 pub mod mutate;
 mod replay;
 pub mod rng;
@@ -17,6 +18,7 @@ pub mod vacuity;
 pub mod val;
 
 pub use evidence::Evidence;
+pub use merge::{absorb, prefer_incoming};
 pub use replay::{Replay, replay};
 pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, Warning, cached, cached_all, check};
 pub use val::Val;

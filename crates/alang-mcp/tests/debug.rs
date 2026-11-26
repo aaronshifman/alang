@@ -524,3 +524,272 @@ fn debug_start_takes_a_seed_but_no_real_clock() {
         json!({ "expr": "(two unit)", "clock": "virtual" }),
     );
 }
+
+// Debug sessions as pooled runs (C5 plan, A7), routed as the server routes them: their runs
+// leave the worker. Timings are generous: other processes load the machine.
+
+use std::time::{Duration, Instant};
+
+use alang_interp::Halt;
+use alang_mcp::Options;
+
+/// A worker with `slots` eval slots; calls are routed (pooled work runs off the worker).
+struct PoolFx {
+    dir: PathBuf,
+    w: Worker,
+}
+
+impl Drop for PoolFx {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn pool_fx(slots: usize) -> PoolFx {
+    let dir = std::env::temp_dir().join(format!(
+        "alang-mcp-debug-pool-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = Worker::open_with(
+        dir.join("code.db"),
+        Options {
+            eval_slots: Some(slots),
+        },
+    )
+    .unwrap();
+    PoolFx { dir, w }
+}
+
+impl PoolFx {
+    fn call(&self, tool: &str, input: Value) -> Reply {
+        self.call_halt(tool, input, Halt::new())
+    }
+
+    fn call_halt(&self, tool: &str, input: Value, halt: Halt) -> Reply {
+        let tool = tool.to_string();
+        self.w
+            .request_blocking(move |st| tools::route(st, &tool, input, halt))
+    }
+
+    /// `call_halt` on another thread; join the handle for its reply.
+    fn spawn(&self, tool: &str, input: Value, halt: Halt) -> std::thread::JoinHandle<Reply> {
+        let (w, tool) = (self.w.clone(), tool.to_string());
+        std::thread::spawn(move || {
+            w.request_blocking(move |st| tools::route(st, &tool, input, halt))
+        })
+    }
+
+    fn code(&self, tool: &str, input: Value) -> String {
+        match self.call(tool, input) {
+            Ok(v) => panic!("{tool}: expected an error, got {v}"),
+            Err(ds) => ds[0].code.clone(),
+        }
+    }
+
+    /// A session spinning forever once continued, with limits no test reaches.
+    fn spin_session(&self) -> Value {
+        let r = self
+            .call(
+                "debug_start",
+                json!({ "expr": "(spin 0)", "max_steps": 1_000_000_000u64, "timeout_ms": 60000 }),
+            )
+            .unwrap();
+        r["session"].clone()
+    }
+
+    /// Waits (at most 30 s) until session `id` answers `debug.busy`.
+    fn until_busy(&self, id: &Value) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match self.call("debug_frames", json!({ "session": id })) {
+                Err(ds) if ds[0].code == "debug.busy" => return,
+                r => assert!(Instant::now() < deadline, "never busy: {r:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+const SPIN: &str = "(def spin (fn (n) (spin (+ n 1))))\n(def g (fn (n) n))";
+
+#[test]
+fn a_paused_session_does_not_starve_evals() {
+    let f = pool_fx(1);
+    f.call("define", json!({ "source": SPIN })).unwrap();
+    let r = f.call("debug_start", json!({ "expr": "(g 1)" })).unwrap();
+    let id = r["session"].clone();
+    assert!(id.is_u64(), "{r}");
+    // The only slot is free while the session is paused.
+    let r = f.call("eval", json!({ "expr": "(+ 1 1)" })).unwrap();
+    assert_eq!(r["value"], "2");
+    // And a step takes it back.
+    let r = f
+        .call("debug_step", json!({ "session": id, "mode": "continue" }))
+        .unwrap();
+    assert_eq!(r["value"], "1", "{r}");
+}
+
+#[test]
+fn a_running_step_leaves_the_worker_free_and_the_session_busy() {
+    let f = pool_fx(2);
+    f.call("define", json!({ "source": SPIN })).unwrap();
+    let id = f.spin_session();
+    let step = f.spawn(
+        "debug_step",
+        json!({ "session": id, "mode": "continue" }),
+        Halt::new(),
+    );
+    f.until_busy(&id);
+    let t = Instant::now();
+    f.call("ls", json!({})).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    for (tool, input) in [
+        ("debug_frames", json!({ "session": id })),
+        ("debug_break", json!({ "session": id, "name": "g" })),
+        ("debug_step", json!({ "session": id, "mode": "step" })),
+        (
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "1" }),
+        ),
+    ] {
+        assert_eq!(f.code(tool, input), "debug.busy", "{tool}");
+    }
+    // debug_end on a busy session interrupts it; the step's reply then says it ended.
+    let t = Instant::now();
+    assert_eq!(
+        f.call("debug_end", json!({ "session": id })).unwrap()["ended"],
+        true
+    );
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    let r = step.join().unwrap().unwrap();
+    assert_eq!(r["ended"], true, "{r}");
+    assert_eq!(
+        f.code("debug_step", json!({ "session": id, "mode": "step" })),
+        "debug.ended"
+    );
+}
+
+#[test]
+fn a_cancelled_step_pauses_the_session() {
+    let f = pool_fx(2);
+    f.call("define", json!({ "source": SPIN })).unwrap();
+    let id = f.spin_session();
+    let h = Halt::new();
+    let step = f.spawn(
+        "debug_step",
+        json!({ "session": id, "mode": "continue" }),
+        h.clone(),
+    );
+    f.until_busy(&id);
+    h.request();
+    let r = step.join().unwrap().unwrap();
+    assert_eq!(r["interrupted"], true, "{r}");
+    assert!(
+        r["location"]["at"].as_str().unwrap().starts_with("in spin"),
+        "{r}"
+    );
+    assert!(r.get("ended").is_none(), "{r}");
+    // The session is usable: not busy, and it steps.
+    f.call("debug_frames", json!({ "session": id })).unwrap();
+    let r = f
+        .call("debug_step", json!({ "session": id, "mode": "step" }))
+        .unwrap();
+    assert!(r.get("interrupted").is_none(), "{r}");
+    assert!(r["location"].is_object(), "{r}");
+}
+
+#[test]
+fn a_cancelled_debug_eval_leaves_the_session_paused() {
+    let f = pool_fx(2);
+    f.call("define", json!({ "source": SPIN })).unwrap();
+    let r = f
+        .call(
+            "debug_start",
+            json!({ "expr": "(g 1)", "max_steps": 1_000_000_000u64, "timeout_ms": 60000 }),
+        )
+        .unwrap();
+    let id = r["session"].clone();
+    let h = Halt::new();
+    let eval = f.spawn(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "(spin 0)" }),
+        h.clone(),
+    );
+    f.until_busy(&id);
+    h.request();
+    assert_eq!(eval.join().unwrap().unwrap_err()[0].code, "eval.cancelled");
+    let r = f
+        .call("debug_step", json!({ "session": id, "mode": "continue" }))
+        .unwrap();
+    assert_eq!(r["value"], "1", "{r}");
+}
+
+#[test]
+fn evicting_a_busy_session_does_not_block() {
+    use alang_mcp::debug::MAX_SESSIONS;
+    let f = pool_fx(MAX_SESSIONS + 1);
+    f.call("define", json!({ "source": SPIN })).unwrap();
+    let (mut ids, mut steps) = (Vec::new(), Vec::new());
+    for _ in 0..MAX_SESSIONS {
+        let id = f.spin_session();
+        steps.push(f.spawn(
+            "debug_step",
+            json!({ "session": id, "mode": "continue" }),
+            Halt::new(),
+        ));
+        f.until_busy(&id);
+        ids.push(id);
+    }
+    let t = Instant::now();
+    let r = f.call("debug_start", json!({ "expr": "(g 1)" })).unwrap();
+    assert!(r["session"].is_u64(), "{r}");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    // The first (least recently used) session was ended; its step reply says so.
+    let first = steps.remove(0).join().unwrap().unwrap();
+    assert_eq!(first["ended"], true, "{first}");
+    assert_eq!(
+        f.code("debug_frames", json!({ "session": ids[0] })),
+        "debug.ended"
+    );
+    // End the rest, so the test doesn't wait for their budgets.
+    for id in &ids[1..] {
+        f.call("debug_end", json!({ "session": id })).unwrap();
+    }
+    for s in steps {
+        assert_eq!(s.join().unwrap().unwrap()["ended"], true);
+    }
+}
+
+#[test]
+fn ending_a_session_halts_its_running_debug_eval() {
+    let f = pool_fx(2);
+    f.call("define", json!({ "source": SPIN })).unwrap();
+    let r = f
+        .call(
+            "debug_start",
+            json!({ "expr": "(g 1)", "max_steps": 1_000_000_000u64, "timeout_ms": 60000 }),
+        )
+        .unwrap();
+    let id = r["session"].clone();
+    let t = Instant::now();
+    let eval = f.spawn(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "(spin 0)" }),
+        Halt::new(),
+    );
+    f.until_busy(&id);
+    assert_eq!(
+        f.call("debug_end", json!({ "session": id })).unwrap()["ended"],
+        true
+    );
+    // Halted, not run to its 60 s budget.
+    assert_eq!(eval.join().unwrap().unwrap_err()[0].code, "eval.cancelled");
+    assert!(t.elapsed() < Duration::from_secs(40), "{:?}", t.elapsed());
+    assert_eq!(
+        f.code("debug_frames", json!({ "session": id })),
+        "debug.ended"
+    );
+}

@@ -11,19 +11,23 @@ use alang_store::{Codebase, HDef};
 /// The evaluated expression a session runs: its source and HIR.
 pub type Entry = (String, HDef);
 
-/// How a test session runs: its run limits and idle timeout.
+/// How a test session runs: its run limits, idle timeout, pool gate and interrupt.
 #[derive(Clone)]
 pub struct Opts {
     pub config: Config,
     pub idle: Duration,
+    pub slots: Option<Slots>,
+    pub interrupt: Halt,
 }
 
 impl Default for Opts {
-    /// Limits no test reaches (`long()`) and the real idle timeout.
+    /// Limits no test reaches (`long()`), the real idle timeout, no pool gate.
     fn default() -> Opts {
         Opts {
             config: long(),
             idle: IDLE,
+            slots: None,
+            interrupt: Halt::new(),
         }
     }
 }
@@ -68,7 +72,12 @@ pub fn codebase(defs: &str) -> Codebase {
 
 /// A session over `expr` in `cb`.
 pub fn session_in(cb: Codebase, expr: &str, opts: Opts) -> (Codebase, Session, Report, Entry) {
-    let Opts { config, idle } = opts;
+    let Opts {
+        config,
+        idle,
+        slots,
+        interrupt,
+    } = opts;
     let cx = cb.eval_context().unwrap();
     let (d, e) = alang_syntax::parse_eval(expr).unwrap();
     let e = cx.resolve_expr(&d, &e).unwrap();
@@ -95,6 +104,8 @@ pub fn session_in(cb: Codebase, expr: &str, opts: Opts) -> (Codebase, Session, R
         args: None,
         hold: false,
         idle,
+        slots,
+        interrupt,
     });
     (cb, s, r, (expr.to_string(), def))
 }

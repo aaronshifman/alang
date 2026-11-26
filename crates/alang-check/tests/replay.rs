@@ -31,6 +31,8 @@ fn start(cb: &Codebase, r: &Replay) -> (Session, Report) {
         maps: Arc::new(maps),
         config: r.config.clone(),
         idle: IDLE,
+        slots: None,
+        interrupt: alang_interp::Halt::new(),
     })
 }
 

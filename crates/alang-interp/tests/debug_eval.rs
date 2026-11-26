@@ -41,7 +41,7 @@ fn eval_at(
         &mut Expansions::default(),
     )
     .map_err(DebugError::Diagnostics)?;
-    s.eval(site, ext, probe.scope)
+    s.eval(site, ext, probe.scope, Halt::new())
 }
 
 #[test]
@@ -355,7 +355,7 @@ fn a_site_the_session_has_moved_on_from_is_refused() {
     )
     .unwrap();
     s.step(Mode::Continue).unwrap(); // into h: frame 0 is now h's
-    let r = s.eval(site, ext, probe.scope);
+    let r = s.eval(site, ext, probe.scope, Halt::new());
     assert!(
         matches!(&r, Err(DebugError::BadFrame(m)) if m.contains("changed")),
         "{r:?}"
@@ -402,7 +402,7 @@ fn a_program_that_is_not_an_extension_is_refused() {
         )
         .unwrap()
     });
-    let r = s.eval(site, ext, Vec::new());
+    let r = s.eval(site, ext, Vec::new(), Halt::new());
     assert!(
         matches!(&r, Err(DebugError::Diagnostics(ds)) if ds[0].code == "internal"),
         "{r:?}"

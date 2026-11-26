@@ -320,16 +320,24 @@ impl AlangServer {
         description = concat!("Start a debug session: run `expr` in the interpreter (as `eval` does), or with `replay: {property, implementation?}` re-run a property's most recent failing check with its counterexample (`debug.no_failure` if it has none), paused where the first source expression begins (for a replay: inside the property, its inputs bound). Then use `debug_step`, `debug_break`, `debug_frames`, `debug_eval` and `debug_end` with the session id. Limits: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000; time spent paused does not count); `seed` picks the interleaving as `eval`'s does, and the clock is always virtual; a session idle for 10 minutes ends; at most 4 are open, and starting a fifth ends the least recently used. Any change to the codebase (define, update, rename, unassume, libraries…), or an `internal` error the server recovered from, makes open sessions stale: their next call fails with `debug.stale`. Result: {\"session\", \"limits\": {\"max_steps\", \"timeout_ms\"}, ...a stop as `debug_step` reports it}.", one_at_a_time!()),
         input_schema = schema::<tools::DebugStartParams>()
     )]
-    async fn debug_start(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
-        self.run("debug_start", args).await
+    async fn debug_start(
+        &self,
+        args: JsonObject,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run_cancellable("debug_start", args, cx).await
     }
 
     #[tool(
         description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: stepping fails with `debug.ended`, while frames and eval still work unless the reply also says \"ended\": true). Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", one_at_a_time!()),
         input_schema = schema::<tools::DebugStepParams>()
     )]
-    async fn debug_step(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
-        self.run("debug_step", args).await
+    async fn debug_step(
+        &self,
+        args: JsonObject,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run_cancellable("debug_step", args, cx).await
     }
 
     #[tool(
@@ -352,8 +360,12 @@ impl AlangServer {
         description = concat!("Evaluate an expression in a paused session's frame (`frame` 0 is the innermost of `task`, by default the paused task), with that frame's locals and the current definitions in scope, in the paused program's memory, with the session's step and time limits afresh (so it works after the run ran out of either); the session is left as it was. It must be pure: io and async are refused (`debug.eval_effect`), and so is writing to a Ref or Array that existed before it. A local the frame no longer holds is `debug.unavailable`. Result: {\"value\", \"type\", \"effects\": [label]}.", one_at_a_time!()),
         input_schema = schema::<tools::DebugEvalParams>()
     )]
-    async fn debug_eval(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
-        self.run("debug_eval", args).await
+    async fn debug_eval(
+        &self,
+        args: JsonObject,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run_cancellable("debug_eval", args, cx).await
     }
 
     #[tool(

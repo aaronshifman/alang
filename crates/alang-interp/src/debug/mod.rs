@@ -16,6 +16,7 @@ use alang_store::{Binder, Hash, NodeId};
 use alang_syntax::Diagnostic;
 
 use crate::budget::{Config, Fault};
+use crate::control::{Halt, RUN_STACK, Slots};
 use crate::heap::Heap;
 use crate::value::Word;
 use evaluate::EvalRequest;
@@ -123,6 +124,9 @@ pub struct Report {
     /// eval) can be asked of it any more and the session has ended. Set with `Value`, `Exited`,
     /// and a final fault the hook did not see raised (a scope's close, showing the value).
     pub last: bool,
+    /// The step was interrupted (`Start::interrupt`): it paused at the first stop it reached,
+    /// whatever its mode.
+    pub interrupted: bool,
 }
 
 /// Where a frame is, for typing an expression there (`Codebase::debug_probe`): its member
@@ -161,6 +165,12 @@ pub struct Start {
     /// the property has none, so its first stop is the run's first stop).
     pub hold: bool,
     pub idle: Duration,
+    /// The eval pool's gate: the session takes a slot while it runs, never while paused (C5
+    /// plan, A7).
+    pub slots: Option<Slots>,
+    /// Requested from outside to pause a running step at its next stop. It must not also be
+    /// `config.halt` (the hook takes it).
+    pub interrupt: Halt,
 }
 
 /// A program running paused on its own thread.
@@ -190,6 +200,7 @@ fn internal(message: &str) -> Report {
         stdout: String::new(),
         stderr: String::new(),
         last: true,
+        interrupted: false,
     }
 }
 
@@ -201,7 +212,7 @@ impl Session {
         let prog = s.prog.clone();
         let thread = std::thread::Builder::new()
             .name("alang-debug".into())
-            .stack_size(64 << 20)
+            .stack_size(RUN_STACK)
             .spawn(move || hook::run(s, cmd_rx, first));
         let mut session = Session {
             cmds,
@@ -266,14 +277,20 @@ impl Session {
     /// session's limits afresh (so it works after the run ran out of steps or time). The
     /// session is left as it was and the sub-run's steps do not count against it; but a sub-run cut short by its
     /// step budget or the heap limit leaves the objects its frames held allocated until the
-    /// session ends.
+    /// session ends. `halt` stops the sub-run (`eval.cancelled`); the session stays paused.
     pub fn eval(
         &mut self,
         site: FrameSite,
         ext: Program,
         scope: Vec<(Binder, String, bool)>,
+        halt: Halt,
     ) -> Result<String, DebugError> {
-        let req = Box::new(EvalRequest { site, ext, scope });
+        let req = Box::new(EvalRequest {
+            site,
+            ext,
+            scope,
+            halt,
+        });
         self.ask(|reply| Cmd::Eval(req, reply))
     }
 

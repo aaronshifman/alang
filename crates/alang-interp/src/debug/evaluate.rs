@@ -8,7 +8,8 @@ use alang_syntax::Diagnostic;
 use super::hook::{DebugHook, Point};
 use super::inspect::{cache_liveness, locals, owned, task_frames};
 use super::{DebugError, FrameSite};
-use crate::budget::{Budget, Fault, Site};
+use crate::budget::{Budget, Config, Fault, Site};
+use crate::control::Halt;
 use crate::heap::Heap;
 use crate::locate::trace_lines;
 use crate::machine::{CapturedIo, Frame, GState, Guard, Machine, NoHook, Outcome};
@@ -25,6 +26,8 @@ pub(crate) struct EvalRequest {
     pub(crate) site: FrameSite,
     pub(crate) ext: Program,
     pub(crate) scope: Vec<(Binder, String, bool)>,
+    /// Stops the sub-run (the request's cancellation).
+    pub(crate) halt: Halt,
 }
 
 /// Task `task` (default: the paused one) and the depth of its frame `frame` from the innermost,
@@ -185,10 +188,14 @@ impl DebugHook {
 
         let ext = r.ext;
         // Each eval gets the run's limits afresh (not what is left of the run's budget), so a
-        // session that ran out of steps or time can still be inspected.
-        let mut budget = Budget::new(&self.config);
+        // session that ran out of steps or time can still be inspected. The request can halt it.
+        let config = Config {
+            halt: Some(r.halt),
+            ..self.config.clone()
+        };
+        let mut budget = Budget::new(&config);
         let mut io = CapturedIo::with_limit(0);
-        let mut sub = Machine::new(&ext, &mut io, &self.config, &mut budget);
+        let mut sub = Machine::new(&ext, &mut io, &config, &mut budget);
         sub.heap = std::mem::take(&mut m.heap);
         // Fresh objects never take an old slot, so a slot below the watermark is an object
         // the paused program made.

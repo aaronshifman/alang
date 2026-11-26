@@ -14,6 +14,7 @@ use super::evaluate::EvalRequest;
 use super::inspect::resting_point;
 use super::{DebugError, FrameSite, Location, Maps, Mode, Report, Start, Stop, TaskFrames};
 use crate::budget::{Budget, Config, Fault};
+use crate::control::{Halt, Slot};
 use crate::locate::trace_lines;
 use crate::machine::{CapturedIo, Hook, Io, Machine, Outcome, Ret, truncation_marker};
 use crate::structural::{show, show_bounded};
@@ -83,7 +84,14 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         args,
         hold,
         idle,
+        slots,
+        interrupt,
     } = s;
+    // Held while the machine runs; `pause` gives it back while waiting for a command.
+    let slot = slots.map(|s| {
+        s.acquire(&Halt::new())
+            .expect("an unrequested halt never refuses")
+    });
     let out = Rc::new(RefCell::new(CapturedIo::with_limit(config.max_stdout)));
     let mut io = SharedIo(out.clone());
     let mut budget = Budget::new(&config);
@@ -107,6 +115,9 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         holding: hold && args.is_some(),
         out,
         reported: Reported::default(),
+        slot,
+        interrupt,
+        interrupted: false,
     };
     let mut m = Machine::new(&prog, &mut io, &config, &mut budget);
     let args = RefCell::new(args);
@@ -172,6 +183,12 @@ pub(crate) struct DebugHook {
     out: Rc<RefCell<CapturedIo>>,
     /// Output already reported.
     reported: Reported,
+    /// The eval pool slot the run holds (C5 plan, A7): given back while paused.
+    slot: Option<Slot>,
+    /// Requested from outside: pause at the next stop, whatever the mode.
+    interrupt: Halt,
+    /// The next report is of a stop the interrupt made.
+    interrupted: bool,
 }
 
 /// How much of the captured output a report has covered.
@@ -219,6 +236,7 @@ impl DebugHook {
                 now.stderr_dropped - was.stderr_dropped,
             ),
             last: false,
+            interrupted: std::mem::take(&mut self.interrupted),
         }
     }
 
@@ -227,6 +245,10 @@ impl DebugHook {
     fn pause(&mut self, m: &mut Machine, stop: Stop, last: bool) -> Result<(), Fault> {
         let report = self.report(stop);
         let reply = self.reply.take().ok_or_else(ended)?;
+        // A paused session holds no slot (C5 plan, A7), already when its report arrives.
+        if let Some(s) = &mut self.slot {
+            s.suspend();
+        }
         reply.send(Ok(report)).map_err(|_| ended())?;
         let mut since = Instant::now();
         loop {
@@ -239,6 +261,11 @@ impl DebugHook {
                     let _ = reply.send(Err(DebugError::Ended));
                 }
                 Ok(Cmd::Step(mode, reply)) => {
+                    // Running again: wait in line for a slot. The wait is not running time.
+                    if let Some(s) = &mut self.slot {
+                        s.resume();
+                        not_running(m, &mut since);
+                    }
                     self.reply = Some(reply);
                     self.resume(m, mode);
                     return Ok(());
@@ -258,7 +285,15 @@ impl DebugHook {
                     let _ = reply.send(self.site(m, task, frame));
                 }
                 Ok(Cmd::Eval(req, reply)) => {
-                    let _ = reply.send(self.eval(m, *req));
+                    // The sub-run holds a slot while it runs.
+                    if let Some(s) = &mut self.slot {
+                        s.resume();
+                    }
+                    let r = self.eval(m, *req);
+                    if let Some(s) = &mut self.slot {
+                        s.suspend();
+                    }
+                    let _ = reply.send(r);
                 }
                 Ok(Cmd::End) | Err(_) => return Err(ended()),
             }
@@ -381,9 +416,12 @@ impl Hook for DebugHook {
         if lo == hi {
             return Ok(());
         }
-        // Nothing here can stop (only a broken function's body mark stops these modes): pass
-        // every mark at once.
-        if matches!(self.mode, Mode::Finish | Mode::Continue) && !self.breaks.contains(&fid) {
+        // Nothing here can stop (only a broken function's body mark, or an interrupt, stops
+        // these modes): pass every mark at once.
+        if matches!(self.mode, Mode::Finish | Mode::Continue)
+            && !self.breaks.contains(&fid)
+            && !self.interrupt.is_requested()
+        {
             self.passed.insert(t, (serial, block, pc, hi - 1));
             return Ok(());
         }
@@ -411,8 +449,12 @@ impl Hook for DebugHook {
                     }
                     Mode::Finish | Mode::Continue => false,
                 };
+            // An interrupt pauses at the first stop, whatever the mode (C5 plan, A7, B9).
+            let interrupted = self.interrupt.is_requested() && self.interrupt.take();
+            let want = want || interrupted;
             self.passed.insert(t, (serial, block, pc, k));
             if want {
+                self.interrupted = interrupted;
                 self.top = Point {
                     node,
                     finished: true,

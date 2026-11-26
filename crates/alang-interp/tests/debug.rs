@@ -194,6 +194,7 @@ fn an_idle_session_ends() {
     let opts = Opts {
         config,
         idle: Duration::from_millis(100),
+        ..Opts::default()
     };
     let (_, mut s, _, _) = session_opts(F, "(f 2)", opts);
     std::thread::sleep(Duration::from_millis(300));

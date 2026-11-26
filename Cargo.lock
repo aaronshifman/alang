@@ -89,6 +89,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "alang-smt"
+version = "0.1.0"
+dependencies = [
+ "alang-store",
+ "alang-syntax",
+]
+
+[[package]]
 name = "alang-store"
 version = "0.1.0"
 dependencies = [

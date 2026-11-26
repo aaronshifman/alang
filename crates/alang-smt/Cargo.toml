@@ -1,0 +1,8 @@
+[package]
+name = "alang-smt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+alang-store = { path = "../alang-store" }
+alang-syntax = { path = "../alang-syntax" }

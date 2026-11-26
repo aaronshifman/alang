@@ -387,6 +387,13 @@ impl Solver {
             }
             _ => return answer(self.bad("check-sat", &got)),
         };
+        if reply.answer == Answer::Timeout {
+            // z3 5.4.1 can crash on the command after a cancelled check-sat that involved
+            // recursive functions (a segfault once the next query arrives), so a cancelled
+            // process is replaced rather than reused. Queries are self-contained (A11).
+            self.stop();
+            return reply;
+        }
         // A failed pop kills the process (the next query restarts it) but keeps the verdict.
         let _ = self.run("(pop 1)", deadline(FOLLOW_UP));
         reply

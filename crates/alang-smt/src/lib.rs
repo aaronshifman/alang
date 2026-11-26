@@ -1,6 +1,7 @@
 //! Proving properties with an external SMT solver (V5): the solver process, the fragment check
 //! and monomorphisation, the SMT-LIB2 encoding, model decoding and query construction.
 
+pub mod encode;
 pub mod mono;
 pub mod sexp;
 pub mod solver;

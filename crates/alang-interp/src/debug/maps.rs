@@ -11,6 +11,8 @@ pub struct Maps {
     /// Every member's name, including those without a map.
     names: HashMap<(Hash, u32), String>,
     entry: Option<SourceMap>,
+    /// Why a member's map (or, under `None`, the entry's) could not be built.
+    failed: HashMap<Option<(Hash, u32)>, String>,
 }
 
 impl Maps {
@@ -26,13 +28,15 @@ impl Maps {
             .collect();
         let mut members = HashMap::new();
         let mut names = HashMap::new();
+        let mut failed = HashMap::new();
         for (h, idx) in keys {
             match cb.source_map(&h, idx) {
                 Ok(m) => {
                     names.insert((h, idx), m.name().to_string());
                     members.insert((h, idx), m);
                 }
-                Err(_) => {
+                Err(d) => {
+                    failed.insert(Some((h, idx)), d.message);
                     let name = cb
                         .term_name(&h, idx)
                         .unwrap_or_else(|_| format!("#{}", h.short()));
@@ -40,11 +44,25 @@ impl Maps {
                 }
             }
         }
+        let entry = match entry.map(|(src, def)| SourceMap::for_expr(src, def, cb)) {
+            Some(Ok(m)) => Some(m),
+            Some(Err(d)) => {
+                failed.insert(None, d.message);
+                None
+            }
+            None => None,
+        };
         Maps {
             members,
             names,
-            entry: entry.and_then(|(src, def)| SourceMap::for_expr(src, def, cb).ok()),
+            entry,
+            failed,
         }
+    }
+
+    /// Why `member`'s map (`None`: the entry's) could not be built, if it could not.
+    pub(crate) fn failure(&self, member: Option<(Hash, u32)>) -> Option<&str> {
+        self.failed.get(&member).map(String::as_str)
     }
 
     /// The map of `member`'s body (`None`: the evaluated expression's).

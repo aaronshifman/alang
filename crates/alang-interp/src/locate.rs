@@ -20,23 +20,23 @@ pub fn locate(
     if f.trace.is_empty() {
         return (None, None);
     }
-    // One map per member (and one for the entry), built on first use; `None` when it can't be.
-    let mut maps: HashMap<Option<(Hash, u32)>, Option<SourceMap>> = HashMap::new();
+    // One map per member (and one for the entry), built on first use; why, when it can't be.
+    let mut maps: HashMap<Option<(Hash, u32)>, Result<SourceMap, String>> = HashMap::new();
     let mut path = None;
     let lines = trace_lines(f, |i, site| {
         let map = maps
             .entry(site.member)
-            .or_insert_with(|| build(cb, entry, site))
-            .as_ref()
-            .filter(|m| (site.node as usize) < m.len());
+            .or_insert_with(|| build(cb, entry, site));
         match map {
-            Some(m) => {
+            Ok(m) if (site.node as usize) < m.len() => {
                 if i == 0 {
                     path = Some(m.path(site.node));
                 }
                 m.location(site.node)
             }
-            None => format!("in {}", name(cb, site)),
+            Ok(_) => format!("in {}", name(cb, site)),
+            Err(why) if why.is_empty() => format!("in {}", name(cb, site)),
+            Err(why) => format!("in {} (no source map: {why})", name(cb, site)),
         }
     });
     let mut text = String::from("backtrace:");
@@ -59,11 +59,15 @@ pub(crate) fn trace_lines(f: &Fault, mut line: impl FnMut(usize, &Site) -> Strin
     lines
 }
 
-fn build(cb: &Codebase, entry: Option<(&str, &HDef)>, site: &Site) -> Option<SourceMap> {
-    match site.member {
-        Some((h, idx)) => cb.source_map(&h, idx).ok(),
-        None => entry.and_then(|(src, def)| SourceMap::for_expr(src, def, cb).ok()),
-    }
+/// The map `site` is numbered in, or why there is none. A frame of the entry with no entry
+/// source given has none, and says nothing more.
+fn build(cb: &Codebase, entry: Option<(&str, &HDef)>, site: &Site) -> Result<SourceMap, String> {
+    let r = match (site.member, entry) {
+        (Some((h, idx)), _) => cb.source_map(&h, idx),
+        (None, Some((src, def))) => SourceMap::for_expr(src, def, cb),
+        (None, None) => return Err(String::new()),
+    };
+    r.map_err(|d| d.message)
 }
 
 /// A frame's name when its member has no map: the member's current name, or `expr`.

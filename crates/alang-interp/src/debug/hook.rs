@@ -329,7 +329,14 @@ impl DebugHook {
             .of(fun)
             .filter(|map| node != NO_NODE && (node as usize) < map.len());
         let name = map.map_or_else(|| self.maps.fun_name(fun), |s| s.name().to_string());
-        at(m.cur, task_site(m), map, node, name)
+        let mut loc = at(m.cur, task_site(m), map, node, name);
+        if map.is_none()
+            && (fun.origin.is_some() || fun.def == "expr")
+            && let Some(why) = self.maps.failure(fun.origin)
+        {
+            loc.text = Some(format!("(no source map: {why})"));
+        }
+        loc
     }
 
     /// `f` as a stop: its innermost site's location and its backtrace.
@@ -337,7 +344,12 @@ impl DebugHook {
         let backtrace = trace_lines(f, |_, site| {
             match self.maps.with_node(site.member, site.node) {
                 Some(map) => map.location(site.node),
-                None => format!("in {}", self.maps.name(site.member)),
+                None => match self.maps.failure(site.member) {
+                    Some(why) => {
+                        format!("in {} (no source map: {why})", self.maps.name(site.member))
+                    }
+                    None => format!("in {}", self.maps.name(site.member)),
+                },
             }
         });
         // A fault re-raised from another task (await, a scope's close) keeps that task's id.

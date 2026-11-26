@@ -3,8 +3,8 @@
 //! Nothing here is stored or hashed.
 
 use alang_syntax::{
-    AstPath, Diagnostic, Expr, Form, Handle, Lit, Name, Pattern, Sexpr, TopLevel, parse_eval,
-    parse_forms, prop_name,
+    AstPath, Diagnostic, Expr, Form, Handle, Lit, Name, Pattern, Sexpr, TopLevel, last_segment,
+    parse_eval, parse_forms, prop_name,
 };
 use alang_types::elaborate_refines;
 
@@ -50,23 +50,28 @@ pub(crate) enum Seg {
 /// only the effect's hash, and nothing hashed may record the source order.
 pub trait EffectOps {
     /// The operations of effect `effect`, in operation order, named relative to the effect's
-    /// namespace (as `HOp.name`). `None` when no such effect is stored.
-    fn op_names(&self, effect: &Hash) -> Option<Vec<String>>;
+    /// namespace (as `HOp.name`, always one segment). An `Err` says why they can't be had: no
+    /// such group, a group that is not an effect, or one that does not decode.
+    fn op_names(&self, effect: &Hash) -> Result<Vec<String>, Diagnostic>;
 }
 
 impl EffectOps for Codebase {
-    fn op_names(&self, effect: &Hash) -> Option<Vec<String>> {
-        let e = load_effect(&self.conn, *effect).ok()?;
-        Some(e.ops.into_iter().map(|o| o.name).collect())
+    fn op_names(&self, effect: &Hash) -> Result<Vec<String>, Diagnostic> {
+        let e = load_effect(&self.conn, *effect)?;
+        Ok(e.ops.into_iter().map(|o| o.name).collect())
     }
 }
 
-/// No effects are stored: maps of code with no multi-clause `handle`.
+/// An `EffectOps` that knows no effect: for maps of code built without a codebase (tests, and
+/// HIR with no `handle` of more than one clause). Every lookup is an `Err`.
 pub struct NoEffects;
 
 impl EffectOps for NoEffects {
-    fn op_names(&self, _: &Hash) -> Option<Vec<String>> {
-        None
+    fn op_names(&self, effect: &Hash) -> Result<Vec<String>, Diagnostic> {
+        Err(internal(format!(
+            "no effects are available to look up #{}",
+            effect.short()
+        )))
     }
 }
 
@@ -316,24 +321,15 @@ fn apply(p: AstPath, seg: Seg) -> AstPath {
 }
 
 /// For each HIR clause of a `handle` of an effect with operations `ops` (operation order), the
-/// index of the source clause that handles it. A source clause names its operation as written
-/// (`get`, `st.get`, `lib.st.get`, or an alias's `b.get`), so it handles the operation whose
-/// relative name it equals or ends with after a `.`, the longest such name winning.
+/// index of the source clause that handles it. An operation's name is one segment relative to
+/// its effect's namespace (`ctor_binder` in resolve.rs puts every operation there), so a source
+/// clause, written `get`, `st.get`, `lib.st.get` or an alias's `b.get`, handles the operation
+/// named by its last segment.
 fn clause_order(ops: &[String], h: &Handle) -> Result<Vec<usize>, String> {
     let mut order = vec![usize::MAX; ops.len()];
     for (i, c) in h.clauses.iter().enumerate() {
-        let best = ops
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| {
-                c.op == **o
-                    || c.op
-                        .strip_suffix(o.as_str())
-                        .is_some_and(|p| p.ends_with('.'))
-            })
-            .max_by_key(|(_, o)| o.len())
-            .map(|(j, _)| j);
-        match best {
+        let name = last_segment(&c.op);
+        match ops.iter().position(|o| o == name) {
             Some(j) if order[j] == usize::MAX => order[j] = i,
             Some(j) => {
                 return Err(format!(
@@ -499,28 +495,44 @@ impl SourceMap {
                         ret,
                         ..
                     },
-                ) if sh.clauses.len() == clauses.len() && sh.ret.is_some() == ret.is_some() => {
+                ) => {
+                    let at = path_of(&root_path, &surf, s);
+                    if sh.clauses.len() != clauses.len() {
+                        return Err(format!(
+                            "at {at}: the source's handle has {} operation clauses but the code's has {}",
+                            sh.clauses.len(),
+                            clauses.len()
+                        ));
+                    }
+                    if sh.ret.is_some() != ret.is_some() {
+                        let (src, code) = if sh.ret.is_some() {
+                            ("has", "has none")
+                        } else {
+                            ("has none", "has one")
+                        };
+                        return Err(format!(
+                            "at {at}: the source's handle {src} return clause but the code's {code}"
+                        ));
+                    }
                     stop = true;
                     let order = if clauses.len() == 1 {
                         vec![0]
                     } else {
-                        let at = || path_of(&root_path, &surf, s);
-                        let ops = effects.op_names(effect).ok_or_else(|| {
+                        let ops = effects.op_names(effect).map_err(|d| {
                             format!(
-                                "at {}: the handled effect #{} is not stored",
-                                at(),
-                                effect.short()
+                                "at {at}: the handled effect #{} can't be read: {}",
+                                effect.short(),
+                                d.message
                             )
                         })?;
                         if ops.len() != clauses.len() {
                             return Err(format!(
-                                "at {}: the code has {} clauses but its effect has {} operations",
-                                at(),
+                                "at {at}: the code has {} clauses but its effect has {} operations",
                                 clauses.len(),
                                 ops.len()
                             ));
                         }
-                        clause_order(&ops, sh).map_err(|why| format!("at {}: {why}", at()))?
+                        clause_order(&ops, sh).map_err(|why| format!("at {at}: {why}"))?
                     };
                     let c = sub(&mut surf, s, Seg::Handled);
                     kids.push(Work::new(hb, Item::Expr(&sh.body), c, id));
@@ -1305,12 +1317,22 @@ mod tests {
         assert_eq!(m.path(5).to_string(), "expr/clause[1]/clause-body");
         // Without the effect's operations, the clauses can't be paired.
         let e = super::SourceMap::for_expr(src, &def, &super::NoEffects).unwrap_err();
-        assert!(e.message.contains("is not stored"), "{}", e.message);
+        assert!(
+            e.message.contains("can't be read") && e.message.contains("no effects are available"),
+            "the cause survives: {}",
+            e.message
+        );
+        // A hash that names a term, not an effect, says so.
+        use super::EffectOps;
+        cb.define("(def t 1)").unwrap();
+        let (th, _) = cb.eval_context().unwrap().resolver().term("t").unwrap();
+        let why = cb.op_names(&th).unwrap_err();
+        assert!(why.message.contains("is not an effect"), "{}", why.message);
     }
 
     #[test]
-    fn clause_order_pairs_by_relative_operation_name() {
-        let ops = ["get".to_string(), "put".to_string(), "x.get".to_string()];
+    fn clause_order_pairs_by_last_segment() {
+        let ops = ["get".to_string(), "put".to_string(), "reset".to_string()];
         let order = |src: &str| {
             let alang_syntax::Expr::Handle(h) = alang_syntax::parse_expr(src).unwrap() else {
                 panic!("{src}")
@@ -1318,16 +1340,153 @@ mod tests {
             super::clause_order(&ops, &h)
         };
         assert_eq!(
-            order("(handle 1 (lib.st.put (v k) 1) (lib.x.get (k) 2) (get (k) 3))"),
-            Ok(vec![2, 0, 1]),
-            "the longest matching name wins"
+            order("(handle 1 (lib.st.put (v k) 1) (b.reset (k) 2) (get (k) 3))"),
+            Ok(vec![2, 0, 1])
         );
         let dup = order("(handle 1 (get (k) 1) (st.get (k) 2) (put (v k) 3))").unwrap_err();
         assert!(dup.contains("both handle operation `get`"), "{dup}");
-        let unknown = order("(handle 1 (get (k) 1) (sput (v k) 2) (x.get (k) 3))").unwrap_err();
+        let unknown = order("(handle 1 (get (k) 1) (sput (v k) 2) (reset (k) 3))").unwrap_err();
         assert!(unknown.contains("`sput`"), "{unknown}");
-        let missing = order("(handle 1 (get (k) 1) (x.get (k) 3))").unwrap_err();
+        let missing = order("(handle 1 (get (k) 1) (reset (k) 3))").unwrap_err();
         assert!(missing.contains("`put`"), "{missing}");
+    }
+
+    const RUN: &str =
+        "(def run (fn (s) (handle (put (+ (get) 1)) (put (v k) (k unit)) (get (k) (k s)))))";
+
+    fn term_map(cb: &super::Codebase, name: &str) -> super::SourceMap {
+        let (h, i) = cb.eval_context().unwrap().resolver().term(name).unwrap();
+        cb.source_map(&h, i).unwrap_or_else(|d| panic!("{d:#?}"))
+    }
+
+    /// The node whose path is `path`.
+    fn node_at(m: &super::SourceMap, path: &str) -> u32 {
+        (0..m.len() as u32)
+            .find(|n| m.path(*n).to_string() == path)
+            .unwrap_or_else(|| panic!("no node at {path}"))
+    }
+
+    #[test]
+    fn mismatched_clause_counts_and_return_clauses_are_named() {
+        let (cb, _) = map_of(&format!("{STATE}{RUN}"), "run");
+        let (h, i) = cb.eval_context().unwrap().resolver().term("run").unwrap();
+        let body = &cb.term_group(&h).unwrap()[i as usize].body;
+        let build = |src: &str| {
+            let e = alang_syntax::parse_expr(src).unwrap();
+            super::SourceMap::build("run", alang_syntax::AstPath::root("run"), e, body, &cb)
+                .unwrap_err()
+        };
+        let e = build("(fn (s) (handle (put (+ (get) 1)) (get (k) (k s))))");
+        assert!(
+            e.contains("has 1 operation clauses but the code's has 2"),
+            "{e}"
+        );
+        let e = build(
+            "(fn (s) (handle (put (+ (get) 1)) (put (v k) (k unit)) (get (k) (k s)) (return (x) x)))",
+        );
+        assert!(
+            e.contains("has return clause but the code's has none"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_alias_twin_pairs_its_clauses() {
+        let mut cb = super::Codebase::open_in_memory().unwrap();
+        cb.define(&format!("(namespace a)\n{STATE}")).unwrap();
+        cb.define(&format!("(namespace b)\n{STATE}")).unwrap();
+        cb.define(
+            "(def run (fn (s) (handle (b.put (+ (b.get) 1)) (b.put (v k) (k unit)) (b.get (k) (k s)))))",
+        )
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+        let m = term_map(&cb, "run");
+        let n = node_at(&m, "run/body/fn-body/clause[0]/clause-body");
+        assert_eq!(scope_names(&m, n), ["s", "v", "k"]);
+    }
+
+    #[test]
+    fn a_renamed_or_moved_effect_keeps_the_map() {
+        let mut cb = super::Codebase::open_in_memory().unwrap();
+        cb.define(&format!("{STATE}{RUN}")).unwrap();
+        cb.rename(crate::Kind::Effect, "State", "st.Store").unwrap();
+        let m = term_map(&cb, "run");
+        let n = node_at(&m, "run/body/fn-body/clause[1]/clause-body");
+        assert_eq!(scope_names(&m, n), ["s", "k"]);
+        assert_eq!(m.text(n), "(k s)");
+    }
+
+    #[test]
+    fn a_member_of_a_replaced_effect_still_maps() {
+        let mut cb = super::Codebase::open_in_memory().unwrap();
+        cb.define(&format!("{STATE}{RUN}")).unwrap();
+        let (h, i) = cb.eval_context().unwrap().resolver().term("run").unwrap();
+        // run now refers to an effect hash no name has: it goes to todo, but its member stays.
+        let _ = cb.update(
+            "State",
+            "(effect (State s) (get : (-> s)) (put : (-> s Unit)) (reset : (-> Unit)))",
+        );
+        let m = cb.source_map(&h, i).unwrap_or_else(|d| panic!("{d:#?}"));
+        node_at(&m, "run/body/fn-body/clause[0]/clause-body");
+    }
+
+    #[test]
+    fn laws_and_spec_properties_with_handles_map() {
+        let mut cb = super::Codebase::open_in_memory().unwrap();
+        cb.define(&format!(
+            "{STATE}(def id (fn (x) x))\n\
+             (law l (fn (n) (eq (handle (get) (put (v k) (k unit)) (get (k) (k (id n)))) n)))\n\
+             (spec id2 : (-> Int Int) (prop p (fn (n) (eq (handle (id2 (get)) (put (v k) (k unit)) (get (k) (k n))) n))))\n\
+             (def id2 (fn (x) x))"
+        ))
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+        let mut seen = Vec::new();
+        for p in cb.props().unwrap() {
+            let m = cb
+                .source_map(&p.member.hash, p.member.idx)
+                .unwrap_or_else(|d| panic!("{}: {d:#?}", p.name));
+            let n = node_at(
+                &m,
+                &format!("{}/body/fn-body/arg[0]/clause[1]/clause-body", p.name),
+            );
+            seen.push((p.name.clone(), scope_names(&m, n).last().cloned().unwrap()));
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("id2/p".to_string(), "k".to_string()),
+                ("l".to_string(), "k".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_probe_inside_a_clause_sees_its_binders() {
+        let (cb, m) = map_of(&format!("{STATE}{RUN}"), "run");
+        let n = node_at(&m, "run/body/fn-body/clause[1]/clause-body");
+        let mut root = m.expr(0).clone();
+        let steps = m.steps(n);
+        assert!(super::replace_at(&mut root, &steps, |_| {
+            alang_syntax::Expr::Lit(alang_syntax::Lit::Int(9))
+        }));
+        let alang_syntax::Expr::Fn(_, b) = &root else {
+            panic!()
+        };
+        let alang_syntax::Expr::Handle(h) = &**b else {
+            panic!()
+        };
+        assert_eq!(
+            h.clauses[1].body,
+            alang_syntax::Expr::Lit(alang_syntax::Lit::Int(9))
+        );
+        let (gh, gi) = cb.eval_context().unwrap().resolver().term("run").unwrap();
+        let cx = cb.eval_context().unwrap();
+        let p = cb
+            .debug_probe(&cx, crate::ProbeAt::Member(gh, gi), n, "(+ s 1)")
+            .unwrap_or_else(|d| panic!("{d:#?}"));
+        assert_eq!(p.type_text, "Int");
+        let names: Vec<&str> = p.scope.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert_eq!(names, ["s", "k"]);
     }
 
     #[test]

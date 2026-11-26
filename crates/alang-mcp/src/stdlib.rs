@@ -129,45 +129,66 @@ mod tests {
         assert_eq!(u, alang_store::Upgrade::default());
     }
 
-    use alang_types::{Labels, Ty};
+    use alang_types::{Labels, Ty, ULabel};
 
-    /// A row's labels and tail (`RowGen` index).
-    fn split(r: &Ty) -> (Labels, Option<u32>) {
-        let (labels, tail) = match r {
-            Ty::Row(l, t) => (*l, t.as_deref()),
-            t => (Labels::EMPTY, Some(t)),
+    /// A row's builtin labels, user labels and tail (`RowGen` index).
+    fn split(r: &Ty) -> (Labels, &[ULabel], Option<u32>) {
+        let (labels, user, tail) = match r {
+            Ty::Row(l, u, t) => (*l, u.as_slice(), t.as_deref()),
+            t => (Labels::EMPTY, &[][..], Some(t)),
         };
         match tail {
-            Some(Ty::RowGen(i)) => (labels, Some(*i)),
-            None => (labels, None),
+            Some(Ty::RowGen(i)) => (labels, user, Some(*i)),
+            None => (labels, user, None),
             Some(other) => panic!("not a row tail: {other:?}"),
         }
     }
 
+    /// Whether a type argument is a data type's row argument.
+    fn is_row_arg(t: &Ty) -> bool {
+        matches!(t, Ty::Row(..) | Ty::RowGen(_))
+    }
+
     /// Whether display printing flattens across the row `e` of an arrow returning `next`: the
-    /// same tail as `next`'s row, and no label it lacks (the printer's rule, restated).
+    /// same tail as `next`'s row, and no label it lacks, builtin or user (the printer's rule,
+    /// restated).
     fn flattens(e: &Ty, next: &Ty) -> bool {
         let Ty::Fun(_, next_e, _) = next else {
             return false;
         };
-        let ((l, t), (nl, nt)) = (split(e), split(next_e));
-        t.is_some() && t == nt && nl.contains(l)
+        let ((l, u, t), (nl, nu, nt)) = (split(e), split(next_e));
+        t.is_some() && t == nt && nl.contains(l) && u.iter().all(|x| nu.contains(x))
     }
 
     /// How often each row tail occurs in `t`, rows display printing flattens across apart.
     fn tails(t: &Ty, out: &mut HashMap<u32, usize>) {
         match t {
-            Ty::Con(_, xs) => xs.iter().for_each(|x| tails(x, out)),
+            Ty::Con(_, xs) => xs.iter().for_each(|x| {
+                if is_row_arg(x) {
+                    row_tails(x, out);
+                } else {
+                    tails(x, out);
+                }
+            }),
             Ty::Fun(a, e, r) => {
                 tails(a, out);
-                if let (_, Some(i)) = split(e)
-                    && !flattens(e, r)
-                {
-                    *out.entry(i).or_default() += 1;
+                if !flattens(e, r) {
+                    row_tails(e, out);
                 }
                 tails(r, out);
             }
             _ => {}
+        }
+    }
+
+    /// A row's tail, and the tails in its user labels' arguments.
+    fn row_tails(e: &Ty, out: &mut HashMap<u32, usize>) {
+        let (_, user, tail) = split(e);
+        for x in user.iter().flat_map(|u| &u.args) {
+            tails(x, out);
+        }
+        if let Some(i) = tail {
+            *out.entry(i).or_default() += 1;
         }
     }
 
@@ -206,7 +227,15 @@ mod tests {
             match (t, b) {
                 (Ty::Gen(i), Ty::Gen(j)) => Self::pair(&mut self.gens, *i, *j),
                 (Ty::Con(n, xs), Ty::Con(m, ys)) => {
-                    n == m && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.ty(x, y))
+                    n == m
+                        && xs.len() == ys.len()
+                        && xs.iter().zip(ys).all(|(x, y)| {
+                            if is_row_arg(x) {
+                                self.row(x, y, false)
+                            } else {
+                                self.ty(x, y)
+                            }
+                        })
                 }
                 (Ty::Fun(a, e, r), Ty::Fun(a2, e2, r2)) => {
                     self.ty(a, a2) && self.row(e, e2, flattens(e, r)) && self.ty(r, r2)
@@ -215,25 +244,45 @@ mod tests {
             }
         }
 
+        /// The same user labels by name, with corresponding arguments.
+        fn user_labels(&mut self, u: &[ULabel], u2: &[ULabel]) -> bool {
+            let sorted = |u: &[ULabel]| {
+                let mut v: Vec<ULabel> = u.to_vec();
+                v.sort_by(|a, b| a.name.cmp(&b.name));
+                v
+            };
+            let (u, u2) = (sorted(u), sorted(u2));
+            u.len() == u2.len()
+                && u.iter().zip(&u2).all(|(x, y)| {
+                    x.name == y.name
+                        && x.args.len() == y.args.len()
+                        && x.args.iter().zip(&y.args).all(|(a, b)| self.ty(a, b))
+                })
+        }
+
         /// A tail that occurs more than once, or none.
         fn shown(tail: Option<u32>, counts: &HashMap<u32, usize>) -> Option<u32> {
             tail.filter(|i| counts.get(i).is_some_and(|c| *c > 1))
         }
 
         fn row(&mut self, e: &Ty, b: &Ty, flattened: bool) -> bool {
-            let (l, t) = split(e);
-            let (l2, t2) = split(b);
+            let (l, u, t) = split(e);
+            let (l2, u2, t2) = split(b);
             let t = if flattened {
                 t
             } else {
                 Self::shown(t, &self.counts.0)
             };
-            let hole = l2.is_empty() && t2.is_some() && Self::shown(t2, &self.counts.1).is_none();
-            if hole && (flattened || (l.is_empty() && t.is_none())) {
+            let hole = l2.is_empty()
+                && u2.is_empty()
+                && t2.is_some()
+                && Self::shown(t2, &self.counts.1).is_none();
+            if hole && (flattened || (l.is_empty() && u.is_empty() && t.is_none())) {
                 return true;
             }
             let t2 = Self::shown(t2, &self.counts.1);
             l == l2
+                && self.user_labels(u, u2)
                 && match (t, t2) {
                     (None, None) => true,
                     (Some(i), Some(j)) => Self::pair(&mut self.rows, i, j),

@@ -406,8 +406,10 @@ fn resume_returns_the_handler_result_and_return_maps_the_body_result() {
                          (put (v k) (fn (s) ((k unit) v)))\n\
                          (return (x) (fn (s) s)))))"
         )),
-        // `resume` has the handle's row (spec §3.3), and so does the function the clauses return.
-        pairs(&[("run", "(forall (a e) (-> a (! e (-> Int (! e Int)))))")])
+        // `resume` has the handle's row (spec §3.3), and so does the function the clauses return:
+        // one row, so display prints the multi-argument form (exactly, `(-> a (! e (-> Int (! e
+        // Int))))`).
+        pairs(&[("run", "(forall (a) (-> a Int Int))")])
     );
 }
 

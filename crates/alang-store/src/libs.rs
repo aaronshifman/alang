@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 use alang_syntax::{Diagnostic, Form};
 
 use crate::codebase::{
-    Codebase, Moved, Source, TodoItem, add_todo, merge_moves, move_cap, propagate,
+    Codebase, Moved, Source, TodoItem, add_todo, merge_moves, move_cap, propagate_reviving,
     recheck_dependents, stored_form,
 };
 use crate::db::{DbResult, Kind, MemberRef, hash_of, internal, names, todos};
@@ -516,6 +516,20 @@ pub(crate) fn users_of(
     Ok(out)
 }
 
+/// The todo reason of a user of `name`, which was removed from the library at `mount` (plan D9).
+fn removed_reason(name: &str, mount: &str) -> String {
+    format!("lib.removed: `{name}` was removed from `{mount}`")
+}
+
+/// The member `(kind, name)` was bound to when it was last unbound, if it ever was.
+fn last_unbound(conn: &Connection, kind: Kind, name: &str) -> DbResult<Option<MemberRef>> {
+    Ok(crate::db::log(conn, name)?
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == kind && e.new.is_none())
+        .and_then(|e| e.old))
+}
+
 /// Sets the name, version and source of the rows of `mount` and its nested mounts to `b`'s.
 fn retag(conn: &Connection, mount: &str, b: &Bundle, source: &str) -> DbResult<()> {
     conn.execute(
@@ -643,9 +657,36 @@ impl Codebase {
             .into_iter()
             .map(|l| l.mount)
             .collect();
+        // A code name an earlier upgrade removed that comes back: its users' `lib.removed`
+        // entries give way to the usual propagation. Back as the member they use, they are
+        // re-checked and leave todo if they check; back as another member, they move to it like
+        // the users of a changed name, or go to todo with the reason that gives.
+        let pending = todos(&self.conn).map_err(one)?;
+        let mut revived = Vec::new();
+        for (kind, n) in &up.added {
+            let reason = removed_reason(n, mount);
+            if kind.is_lockable() || !pending.iter().any(|(_, _, r)| *r == reason) {
+                continue;
+            }
+            let Some(was) = last_unbound(&self.conn, *kind, n).map_err(one)? else {
+                continue;
+            };
+            let now = new[&(*kind, n.clone())].0;
+            if was == now {
+                revived.push(now);
+            } else {
+                moved.push(Moved {
+                    kind: *kind,
+                    name: n.clone(),
+                    old: Some(was),
+                    new: now,
+                });
+            }
+        }
         let mut todo = Vec::new();
         let cap = move_cap(&self.conn).map_err(one)?;
-        propagate(&self.conn, &mut moved, &mut todo, cap, &mounts).map_err(one)?;
+        propagate_reviving(&self.conn, &mut moved, &mut todo, cap, &mounts, &revived)
+            .map_err(one)?;
         // A dropped assumption about a definition that stayed: its users lose the claim (plan
         // A11). A changed or removed definition's users were handled above, and an assumption
         // kept or added is re-checked when the install defines it.
@@ -670,7 +711,7 @@ impl Codebase {
                 continue;
             }
             let g = &gone[&(*kind, n.clone())];
-            let reason = format!("lib.removed: `{n}` was removed from `{mount}`");
+            let reason = removed_reason(n, mount);
             for (uk, un) in users_of(&self.conn, g, &mounts).map_err(one)? {
                 add_todo(&self.conn, &mut todo, uk, &[(un, g.member)], &reason).map_err(one)?;
             }
@@ -1341,7 +1382,7 @@ impl Codebase {
             unbind_mount(&cb.conn, mount, "lib remove").map_err(one)?;
             let mut todo = Vec::new();
             for (uk, un, n, m) in users {
-                let reason = format!("lib.removed: `{n}` was removed from `{mount}`");
+                let reason = removed_reason(&n, mount);
                 add_todo(&cb.conn, &mut todo, uk, &[(un, m)], &reason).map_err(one)?;
             }
             Ok(Removed { names: count, todo })

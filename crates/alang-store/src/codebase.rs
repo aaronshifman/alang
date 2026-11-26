@@ -760,6 +760,20 @@ pub(crate) fn propagate(
     cap: usize,
     frozen: &[String],
 ) -> DbResult<()> {
+    propagate_reviving(conn, moved, todo, cap, frozen, &[])
+}
+
+/// `propagate`, also re-checking the groups in todo that use a member of `revived`: members a
+/// name is bound to again without having moved (a library name that an upgrade removed and a
+/// later one restores), whose users leave todo if they check.
+pub(crate) fn propagate_reviving(
+    conn: &Connection,
+    moved: &mut Vec<Moved>,
+    todo: &mut Vec<TodoItem>,
+    cap: usize,
+    frozen: &[String],
+    revived: &[MemberRef],
+) -> DbResult<()> {
     let map: HashMap<MemberRef, MemberRef> = moved
         .iter()
         .filter_map(|m| m.old.filter(|o| *o != m.new).map(|o| (o, m.new)))
@@ -767,6 +781,7 @@ pub(crate) fn propagate(
     let work = map
         .iter()
         .flat_map(|(o, n)| [(*o, false), (*n, true)])
+        .chain(revived.iter().map(|m| (*m, true)))
         .collect();
     propagate_from(conn, work, map, moved, todo, cap, frozen)
 }

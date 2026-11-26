@@ -1075,6 +1075,111 @@ fn reverting_an_upgrade_clears_the_todo_it_caused() {
     assert_eq!(c.libs().unwrap()[0].version, "1");
 }
 
+/// `mylib` at version 1 without `unbox`.
+fn lib_without_unbox() -> Bundle {
+    let mut dev = cb();
+    dev.define("(namespace mylib.internal)\n(def dbl (fn (n) (* 2 n)))")
+        .unwrap();
+    dev.define(
+        "(namespace mylib)\n(data Box (MkBox Int))\n(def twice (fn (n) (internal.dbl n)))\n\
+         (law twice-dbl (fn (n) (eq (twice n) (internal.dbl n))))",
+    )
+    .unwrap();
+    dev.pack("mylib", None, Some("2")).unwrap()
+}
+
+/// `mylib` at version 1 with `unbox` defined as `unbox_def`.
+fn lib_with_unbox(unbox_def: &str, version: &str) -> Bundle {
+    let mut dev = cb();
+    dev.define("(namespace mylib.internal)\n(def dbl (fn (n) (* 2 n)))")
+        .unwrap();
+    dev.define(&format!(
+        "(namespace mylib)\n(data Box (MkBox Int))\n{unbox_def}\n\
+         (def twice (fn (n) (internal.dbl n)))\n\
+         (law twice-dbl (fn (n) (eq (twice n) (internal.dbl n))))"
+    ))
+    .unwrap();
+    dev.pack("mylib", None, Some(version)).unwrap()
+}
+
+#[test]
+fn reverting_a_removal_clears_its_lib_removed_todo() {
+    let mut c = user();
+    let boxed = c.view("boxed").unwrap().item.hash;
+    let u = c
+        .upgrade("lib.mylib", &lib_without_unbox(), "t", false)
+        .unwrap();
+    let todo: Vec<&str> = u.todo.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(todo, ["boxed"]);
+    // `unbox` comes back as the same member.
+    let u = c
+        .upgrade("lib.mylib", &lib_v("(* 2 n)", "", "1"), "t", false)
+        .unwrap();
+    assert!(u.todo.is_empty(), "{u:?}");
+    assert!(u.moved.is_empty(), "{u:?}");
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+    assert_eq!(c.view("boxed").unwrap().item.hash, boxed);
+}
+
+#[test]
+fn a_removed_name_that_comes_back_changed_is_propagated() {
+    // A different member of the same type: its users move to it and leave todo.
+    let mut c = user();
+    let boxed = c.view("boxed").unwrap().item.hash;
+    c.upgrade("lib.mylib", &lib_without_unbox(), "t", false)
+        .unwrap();
+    let u = c
+        .upgrade(
+            "lib.mylib",
+            &lib_with_unbox("(def unbox (fn (b) (match b ((MkBox n) (+ n 0)))))", "3"),
+            "t",
+            false,
+        )
+        .unwrap();
+    assert!(u.todo.is_empty(), "{u:?}");
+    let moved: Vec<&str> = u.moved.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(moved, ["boxed"]);
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+    assert_ne!(c.view("boxed").unwrap().item.hash, boxed);
+    // A different type: the removal reason gives way to the propagation's.
+    let mut c = user();
+    c.upgrade("lib.mylib", &lib_without_unbox(), "t", false)
+        .unwrap();
+    let u = c
+        .upgrade(
+            "lib.mylib",
+            &lib_with_unbox("(def unbox (fn (b) (match b ((MkBox n) (< 0 n)))))", "3"),
+            "t",
+            false,
+        )
+        .unwrap();
+    let todo: Vec<(&str, &str)> = u
+        .todo
+        .iter()
+        .map(|t| (t.name.as_str(), t.reason.as_str()))
+        .collect();
+    assert_eq!(
+        todo,
+        [(
+            "boxed",
+            "lib.upgraded: its type would change with the new definitions"
+        )]
+    );
+    let stored: Vec<(String, String)> = c
+        .todo()
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.name, t.reason))
+        .collect();
+    assert_eq!(
+        stored,
+        [(
+            "boxed".to_string(),
+            "lib.upgraded: its type would change with the new definitions".to_string()
+        )]
+    );
+}
+
 #[test]
 fn a_failing_dry_run_returns_its_error_and_changes_nothing() {
     let mut c = user();

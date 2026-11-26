@@ -178,6 +178,15 @@
     (if (< c 0) (internal.balance k2 v2 (map-update f l k) r)
       (if (> c 0) (internal.balance k2 v2 l (map-update f r k))
         (match (f (Some v2)) ((None) (internal.glue l r)) ((Some v) (MapNode s k2 v l r))))))))))
+; A key already bound keeps the stored key (the map.Map note). An Array key is told apart from
+; an equal one by mutating the new one afterwards; the spec cannot, as its keys are Ints, so
+; the gate also mutates map-update under this law (LAW_TARGETS).
+(law map-update-keeps-stored-key (fn (x) (let ((a (array-new 1 x)) (b (array-new 1 x)))
+  (let ((m (map-update (fn (o) (Some 2)) (map-put map-empty a 1) b)))
+    (let ((u (array-set! b 0 (+ x 1))))
+      (match (map-to-list m)
+        ((Cons (Pair k v) r) (if (eq v 2) (if (eq r (Nil)) (eq (array-get k 0) x) false) false))
+        ((Nil) false)))))))
 
 (spec map-put : (forall (k v) (-> (Map k v) k v (! [] (Map k v))))
   (prop model (fn (kvs k v) (internal.agrees (map-put (map-from-list kvs) k v)

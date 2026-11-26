@@ -91,15 +91,6 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: the branches differ only when a = b, where both return the same Int",
     ),
     (
-        "map.map-update",
-        "lib.std.map.map-update/body/fn-body/arm[1]/rhs/let-body/else/else/arm[1]/rhs/arg[1]",
-        "- k2\n+ k",
-        "equivalent for immutable keys: the branch runs only when (compare k k2) is 0, which \
-         is exactly when (eq k k2). They differ only for an Array or Ref key (compared by \
-         contents, with identity): the stored k2 is kept, as the map.Map note says. \
-         Properties cannot generate an Array or Ref, so no property can tell them apart",
-    ),
-    (
         "task.internal.start",
         "lib.std.task.internal.start/body/fn-body/arg[2]/arg[1]",
         "- (lib.std.int.max n 1)\n+ (lib.std.int.max 1 n)",
@@ -138,7 +129,9 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// (law, target) pairs, relative to `lib.std.`, whose adequacy is also measured (plan A14).
+/// (law, target) pairs, relative to `lib.std.`, whose adequacy is also measured (plan A14). A
+/// target is usually internal, with no spec; one that has a spec too (its spec cannot reach some
+/// behaviour, say) is mutated under both, and a mutant survives only if it survives both.
 const LAW_TARGETS: &[(&str, &str)] = &[
     ("int.pow-is-repeated-multiplication", "int.internal.pow-up"),
     ("map.internal.ops-stay-valid", "map.internal.balance"),
@@ -148,6 +141,7 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("map.internal.ops-stay-valid", "map.internal.node"),
     ("map.internal.ops-stay-valid", "map.internal.rotate-l"),
     ("map.internal.ops-stay-valid", "map.internal.rotate-r"),
+    ("map.map-update-keeps-stored-key", "map.map-update"),
     ("path.parts-examples", "path.internal.drop-empty"),
     ("path.parts-examples", "path.internal.rev-parts"),
     ("string.lines-is-model", "string.internal.lines-go"),
@@ -606,10 +600,6 @@ fn adequacy_has_no_unlisted_survivors() {
         for (law, target) in LAW_TARGETS {
             let law = format!("lib.std.{law}");
             let target = format!("lib.std.{target}");
-            assert!(
-                !specced.contains(&target),
-                "LAW_TARGETS: `{target}` has a spec of its own; it is mutated as a spec target"
-            );
             if law.starts_with(&only) || target.starts_with(&only) {
                 runs.push((law, Some(target)));
             }
@@ -623,6 +613,11 @@ fn adequacy_has_no_unlisted_survivors() {
         let mut used = BTreeSet::new();
         let mut no_mutants = BTreeSet::new();
         let mut failures = Vec::new();
+        // Per subject: the runs that mutated it, and the mutants that survived every one of
+        // them as (path, diff) -> (run names, operator).
+        type Survivors = std::collections::BTreeMap<(String, String), (Vec<String>, String)>;
+        let mut by_subject: std::collections::BTreeMap<String, (usize, Survivors)> =
+            Default::default();
         for (name, target) in runs {
             let a = adequacy(&mut c, &name, target.as_deref(), &cfg)
                 .unwrap_or_else(|d| panic!("{name}: {d:?}"));
@@ -639,16 +634,45 @@ fn adequacy_has_no_unlisted_survivors() {
                     ));
                 }
             }
-            for s in &a.survived {
-                match SURVIVORS.iter().position(|(subj, path, diff, _)| {
-                    *subj == rel(&a.subject) && *path == s.path && *diff == s.diff
-                }) {
+            let here: Survivors = a
+                .survived
+                .iter()
+                .map(|s| {
+                    let key = (s.path.clone(), s.diff.clone());
+                    (key, (vec![name.clone()], s.operator.clone()))
+                })
+                .collect();
+            let entry = by_subject
+                .entry(rel(&a.subject).to_string())
+                .or_insert((0, Survivors::new()));
+            entry.1 = if entry.0 == 0 {
+                here
+            } else {
+                // A mutant another run killed is killed.
+                std::mem::take(&mut entry.1)
+                    .into_iter()
+                    .filter_map(|(k, (mut ns, op))| {
+                        here.get(&k).map(|(n, _)| {
+                            ns.extend(n.iter().cloned());
+                            (k, (ns, op))
+                        })
+                    })
+                    .collect()
+            };
+            entry.0 += 1;
+        }
+        for (subject, (_, survivors)) in &by_subject {
+            for ((path, diff), (names, op)) in survivors {
+                match SURVIVORS
+                    .iter()
+                    .position(|(subj, p, d, _)| subj == subject && p == path && d == diff)
+                {
                     Some(i) => {
                         used.insert(i);
                     }
                     None => failures.push(format!(
-                        "{name}: survived {} at {}\n{}",
-                        s.operator, s.path, s.diff
+                        "{}: survived {op} at {path}\n{diff}",
+                        names.join(", ")
                     )),
                 }
             }

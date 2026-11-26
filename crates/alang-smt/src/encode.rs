@@ -2,7 +2,8 @@
 //! the generated `compare:`/`tag:`/`valid:` helpers and `|prop|`, as deterministic text.
 //!
 //! Expressions are printed by a [`Printer`] (a stack of binder names and a counter for locals),
-//! which query construction reuses to build formulas over the same binders.
+//! which query construction reuses to build formulas over the same binders: its
+//! [`Printer::let_in`] and [`Printer::match_chain`] take the body or arm printer as a callback.
 //!
 //! The printer recurses over expressions, so [`encode`] (like `mono::property`) must run on a
 //! thread with a [`crate::STACK`]-sized stack.
@@ -42,19 +43,40 @@ pub struct Encoded {
     /// The symbol tables, for [`Encoded::printer`].
     names: Names,
     options: Options,
+    /// Each function's number of parameters, and the property's.
+    fun_arity: Vec<usize>,
+    prop_arity: usize,
+}
+
+/// A constructor's symbols, quoted.
+#[derive(Debug, Clone)]
+struct CtorSyms {
+    /// Unquoted, for decoding.
+    raw: String,
+    sym: String,
+    selectors: Vec<String>,
+}
+
+/// A data instance's symbols, quoted (A9).
+#[derive(Debug, Clone)]
+struct DataSyms {
+    /// Unquoted, for decoding.
+    raw: String,
+    /// The sort.
+    sym: String,
+    ctors: Vec<CtorSyms>,
+    /// `|valid:INST|` when the instance holds a Char, transitively (A10).
+    valid: Option<String>,
+    compare: String,
+    tag: String,
 }
 
 /// The symbol tables: every global name, mangled and deduplicated (A9).
 #[derive(Debug, Clone)]
 struct Names {
-    /// Per DataId: the instance name (unquoted), its constructors and their selectors.
-    datas: Vec<String>,
-    ctors: Vec<Vec<String>>,
-    selectors: Vec<Vec<Vec<String>>>,
-    /// Per FunId, unquoted.
+    datas: Vec<DataSyms>,
+    /// Per FunId, quoted.
     funs: Vec<String>,
-    /// Per DataId: whether the instance holds a Char (transitively).
-    has_char: Vec<bool>,
 }
 
 /// `text` as a quoted SMT-LIB symbol, with `|` → `%7C` and `\` → `%5C` (A9).
@@ -70,6 +92,7 @@ fn mangle(text: &str) -> String {
 struct Alloc(HashSet<String>);
 
 impl Alloc {
+    /// `base`, mangled, or with the first free `~N` suffix. Unquoted.
     fn fresh(&mut self, base: &str) -> String {
         let base = mangle(base);
         if self.0.insert(base.clone()) {
@@ -109,68 +132,82 @@ fn and(parts: &[String]) -> String {
     }
 }
 
+/// Which instances hold a Char, transitively: a fixpoint over the fields.
+fn holds_char(p: &Program) -> Vec<bool> {
+    let mut has = vec![false; p.datas.len()];
+    loop {
+        let mut changed = false;
+        for (d, data) in p.datas.iter().enumerate() {
+            if has[d] {
+                continue;
+            }
+            let holds = data.ctors.iter().flat_map(|c| &c.fields).any(|t| match t {
+                MTy::Char => true,
+                MTy::Data(e) => has[*e],
+                _ => false,
+            });
+            if holds {
+                has[d] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return has;
+        }
+    }
+}
+
 impl Names {
     fn new(p: &Program) -> Names {
         let mut a = Alloc(HashSet::new());
         for reserved in ["T:Unit", "unit", "prop"] {
             a.fresh(reserved);
         }
-        let datas: Vec<String> = p
+        let raws: Vec<String> = p
             .datas
             .iter()
             .map(|d| a.fresh(&format!("T:{}", d.display)))
             .collect();
-        let mut ctors = Vec::new();
-        let mut selectors = Vec::new();
-        for (d, inst) in p.datas.iter().zip(&datas) {
-            let mut cs = Vec::new();
-            let mut ss = Vec::new();
-            for c in &d.ctors {
-                let cn = a.fresh(&format!("{inst}.{}", c.name));
-                ss.push(
-                    (0..c.fields.len())
-                        .map(|k| a.fresh(&format!("{cn}.{k}")))
-                        .collect(),
-                );
-                cs.push(cn);
-            }
-            ctors.push(cs);
-            selectors.push(ss);
-        }
+        let has_char = holds_char(p);
+        let datas = p
+            .datas
+            .iter()
+            .zip(raws)
+            .zip(has_char)
+            .map(|((d, raw), has_char)| {
+                let ctors = d
+                    .ctors
+                    .iter()
+                    .map(|c| {
+                        let craw = a.fresh(&format!("{raw}.{}", c.name));
+                        let selectors = (0..c.fields.len())
+                            .map(|k| format!("|{}|", a.fresh(&format!("{craw}.{k}"))))
+                            .collect();
+                        CtorSyms {
+                            sym: format!("|{craw}|"),
+                            raw: craw,
+                            selectors,
+                        }
+                    })
+                    .collect();
+                // Helper names derive from the unique instance name under a prefix no data,
+                // constructor or function name has, so they cannot clash.
+                DataSyms {
+                    sym: format!("|{raw}|"),
+                    valid: has_char.then(|| format!("|valid:{raw}|")),
+                    compare: format!("|compare:{raw}|"),
+                    tag: format!("|tag:{raw}|"),
+                    ctors,
+                    raw,
+                }
+            })
+            .collect();
         let funs = p
             .funs
             .iter()
-            .map(|f| a.fresh(&format!("f:{}", f.display)))
+            .map(|f| format!("|{}|", a.fresh(&format!("f:{}", f.display))))
             .collect();
-        // Which instances hold a Char: a fixpoint over the fields.
-        let mut has_char = vec![false; p.datas.len()];
-        loop {
-            let mut changed = false;
-            for (d, data) in p.datas.iter().enumerate() {
-                if has_char[d] {
-                    continue;
-                }
-                let holds = data.ctors.iter().flat_map(|c| &c.fields).any(|t| match t {
-                    MTy::Char => true,
-                    MTy::Data(e) => has_char[*e],
-                    _ => false,
-                });
-                if holds {
-                    has_char[d] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        Names {
-            datas,
-            ctors,
-            selectors,
-            funs,
-            has_char,
-        }
+        Names { datas, funs }
     }
 
     fn sort(&self, t: &MTy) -> String {
@@ -179,32 +216,25 @@ impl Names {
             MTy::Bool => "Bool".into(),
             MTy::Char => BV21.into(),
             MTy::Unit => UNIT_SORT.into(),
-            MTy::Data(d) => symbol(&self.datas[*d]),
+            MTy::Data(d) => self.datas[*d].sym.clone(),
         }
     }
 
     fn valid(&self, t: &MTy) -> Option<String> {
         match t {
             MTy::Char => Some(VALID_CHAR.into()),
-            MTy::Data(d) if self.has_char[*d] => Some(symbol(&format!("valid:{}", self.datas[*d]))),
+            MTy::Data(d) => self.datas[*d].valid.clone(),
             _ => None,
         }
     }
 
-    fn compare_fn(&self, d: DataId) -> String {
-        symbol(&format!("compare:{}", self.datas[d]))
+    fn ctor(&self, d: DataId, k: usize) -> &str {
+        &self.datas[d].ctors[k].sym
     }
 
-    fn tag_fn(&self, d: DataId) -> String {
-        symbol(&format!("tag:{}", self.datas[d]))
-    }
-
-    fn ctor(&self, d: DataId, k: usize) -> String {
-        symbol(&self.ctors[d][k])
-    }
-
-    fn selector(&self, d: DataId, k: usize, f: usize) -> String {
-        symbol(&self.selectors[d][k][f])
+    /// Field `f` of constructor `k` of `d`, applied to `x`.
+    fn select(&self, d: DataId, k: usize, f: usize, x: &str) -> String {
+        format!("({} {x})", self.datas[d].ctors[k].selectors[f])
     }
 
     fn tester(&self, d: DataId, k: usize, x: &str) -> String {
@@ -219,16 +249,23 @@ fn compare_text(n: &Names, t: &MTy, a: &str, b: &str) -> String {
         MTy::Char => format!("(ite (bvult {a} {b}) {M1} (ite (= {a} {b}) {ZERO} {ONE}))"),
         MTy::Bool => format!("(ite (= {a} {b}) {ZERO} (ite {b} {M1} {ONE}))"),
         MTy::Unit => ZERO.into(),
-        MTy::Data(d) => format!("({} {a} {b})", n.compare_fn(*d)),
+        MTy::Data(d) => format!("({} {a} {b})", n.datas[*d].compare),
     }
 }
 
+/// A term cheap and safe to repeat: a symbol or a literal.
 fn is_atom(s: &str) -> bool {
     !s.starts_with('(') || s.starts_with("(_ bv")
 }
 
+/// The callback that prints an arm's right-hand side in [`Printer::match_chain`].
+pub type ArmPrinter<'f, 'a> = dyn FnMut(&mut Printer<'a>, &MExpr, &mut String) + 'f;
+/// The callback that prints a let's body in [`Printer::let_in`].
+pub type BodyPrinter<'f, 'a> = dyn FnMut(&mut Printer<'a>, &mut String) + 'f;
+
 /// Prints expressions of one body: the names of the binders in scope (innermost last, so
 /// `Var(i)` is `names[len - 1 - i]`) and a counter for fresh locals `|lK|`.
+#[derive(Debug)]
 pub struct Printer<'a> {
     n: &'a Names,
     o: Options,
@@ -274,6 +311,17 @@ impl<'a> Printer<'a> {
         out
     }
 
+    /// Whether `pat` matches every value of its type: [`Printer::arm_test`] is `true`.
+    pub fn irrefutable(&self, pat: &MPat) -> bool {
+        match pat {
+            MPat::Wild | MPat::Bind | MPat::Unit => true,
+            MPat::Int(_) | MPat::Bool(_) | MPat::Char(_) => false,
+            MPat::Ctor(d, _, subs) => {
+                self.n.datas[*d].ctors.len() == 1 && subs.iter().all(|s| self.irrefutable(s))
+            }
+        }
+    }
+
     /// A8: the condition for `pat` to match the term `s` (`true` when it always does).
     pub fn arm_test(&self, pat: &MPat, s: &str) -> String {
         let mut parts = Vec::new();
@@ -289,6 +337,62 @@ impl<'a> Printer<'a> {
         paths.into_iter().map(|path| (self.local(), path)).collect()
     }
 
+    /// `(let ((|lK| v)) BODY)`, with `|lK|` bound as `Var(0)` while `body` prints BODY.
+    pub fn let_in(&mut self, v: &MExpr, out: &mut String, body: &mut BodyPrinter<'_, 'a>) {
+        let l = self.local();
+        let _ = write!(out, "(let (({l} ");
+        self.write(v, out);
+        out.push_str(")) ");
+        self.bind(l);
+        body(self, out);
+        self.unbind(1);
+        out.push(')');
+    }
+
+    /// A8: the scrutinee let-bound to a fresh local (not a binder: `Var`s don't see it), then
+    /// `(ite TEST_0 ARM_0 (ite … ARM_last))`. Each arm's pattern binders are let-bound and in
+    /// scope while `rhs` prints its right-hand side. The last arm, and any irrefutable one,
+    /// has no test; arms after an irrefutable one are unreachable and left out.
+    pub fn match_chain(
+        &mut self,
+        scrut: &MExpr,
+        arms: &[(MPat, MExpr)],
+        out: &mut String,
+        rhs: &mut ArmPrinter<'_, 'a>,
+    ) {
+        let s = self.local();
+        let _ = write!(out, "(let (({s} ");
+        self.write(scrut, out);
+        out.push_str(")) ");
+        let mut open = 0;
+        for (i, (pat, e)) in arms.iter().enumerate() {
+            let last = i + 1 == arms.len() || self.irrefutable(pat);
+            if !last {
+                let _ = write!(out, "(ite {} ", self.arm_test(pat, &s));
+                open += 1;
+            }
+            let binds = self.arm_binders(pat, &s);
+            if binds.is_empty() {
+                rhs(self, e, out);
+            } else {
+                let list: Vec<String> = binds.iter().map(|(n, p)| format!("({n} {p})")).collect();
+                let _ = write!(out, "(let ({}) ", list.join(" "));
+                let k = binds.len();
+                for (name, _) in binds {
+                    self.bind(name);
+                }
+                rhs(self, e, out);
+                self.unbind(k);
+                out.push(')');
+            }
+            if last {
+                break;
+            }
+            out.push(' ');
+        }
+        out.push_str(&")".repeat(open + 1));
+    }
+
     fn tests(&self, pat: &MPat, s: &str, out: &mut Vec<String>) {
         match pat {
             MPat::Wild | MPat::Bind | MPat::Unit => {}
@@ -296,10 +400,12 @@ impl<'a> Printer<'a> {
             MPat::Bool(b) => out.push(format!("(= {s} {b})")),
             MPat::Char(c) => out.push(format!("(= {s} {})", char_lit(*c))),
             MPat::Ctor(d, k, subs) => {
-                out.push(self.n.tester(*d, *k, s));
+                // An instance's constructors are exhaustive, so a sole one needs no test.
+                if self.n.datas[*d].ctors.len() > 1 {
+                    out.push(self.n.tester(*d, *k, s));
+                }
                 for (f, sub) in subs.iter().enumerate() {
-                    let path = format!("({} {s})", self.n.selector(*d, *k, f));
-                    self.tests(sub, &path, out);
+                    self.tests(sub, &self.n.select(*d, *k, f, s), out);
                 }
             }
         }
@@ -310,12 +416,21 @@ impl<'a> Printer<'a> {
             MPat::Bind => out.push(s),
             MPat::Ctor(d, k, subs) => {
                 for (f, sub) in subs.iter().enumerate() {
-                    let path = format!("({} {s})", self.n.selector(*d, *k, f));
-                    self.binder_paths(sub, path, out);
+                    self.binder_paths(sub, self.n.select(*d, *k, f, &s), out);
                 }
             }
             _ => {}
         }
+    }
+
+    /// `s` itself when it is an atom; else a fresh local, with its binding added to `binds`.
+    fn operand(&mut self, s: String, binds: &mut Vec<String>) -> String {
+        if is_atom(&s) {
+            return s;
+        }
+        let l = self.local();
+        binds.push(format!("({l} {s})"));
+        l
     }
 
     fn args(&mut self, head: &str, args: &[MExpr], out: &mut String) {
@@ -346,8 +461,8 @@ impl<'a> Printer<'a> {
             }
             MExpr::Call(f, args) => {
                 self.calls.insert(*f);
-                let head = symbol(&self.n.funs[*f]);
-                self.args(&head, args, out);
+                let n = self.n;
+                self.args(&n.funs[*f], args, out);
             }
             MExpr::Prim(op, args) => {
                 let head = match op {
@@ -365,41 +480,25 @@ impl<'a> Printer<'a> {
                 self.args(head, args, out);
             }
             MExpr::Div(op, _, a, b) => {
-                out.push_str(match op {
-                    DivOp::Div => "(bvsdiv ",
-                    DivOp::Rem => "(bvsrem ",
-                });
-                self.write(a, out);
-                out.push(' ');
-                self.write(b, out);
-                out.push(')');
+                let head = match op {
+                    DivOp::Div => "bvsdiv",
+                    DivOp::Rem => "bvsrem",
+                };
+                self.binary(head, a, b, out);
             }
-            MExpr::Eq(_, a, b) => {
-                out.push_str("(= ");
-                self.write(a, out);
-                out.push(' ');
-                self.write(b, out);
-                out.push(')');
-            }
+            MExpr::Eq(_, a, b) => self.binary("=", a, b, out),
             MExpr::Compare(t, a, b) => {
-                if let MTy::Data(d) = t {
-                    self.compares.insert(*d);
-                }
                 let a = self.expr(a);
                 let b = self.expr(b);
-                let inline = matches!(t, MTy::Int | MTy::Char | MTy::Bool);
+                if let MTy::Data(d) = t {
+                    self.compares.insert(*d);
+                    out.push_str(&compare_text(self.n, t, &a, &b));
+                    return;
+                }
+                // The inline scalar compares repeat their operands.
                 let mut binds = Vec::new();
-                let mut atom = |s: String, me: &mut Self| {
-                    if !inline || is_atom(&s) {
-                        s
-                    } else {
-                        let l = me.local();
-                        binds.push(format!("({l} {s})"));
-                        l
-                    }
-                };
-                let a = atom(a, self);
-                let b = atom(b, self);
+                let a = self.operand(a, &mut binds);
+                let b = self.operand(b, &mut binds);
                 let body = compare_text(self.n, t, &a, &b);
                 if binds.is_empty() {
                     out.push_str(&body);
@@ -408,19 +507,10 @@ impl<'a> Printer<'a> {
                 }
             }
             MExpr::Ctor(d, k, args) => {
-                let head = self.n.ctor(*d, *k);
-                self.args(&head, args, out);
+                let n = self.n;
+                self.args(n.ctor(*d, *k), args, out);
             }
-            MExpr::Let(_, v, body) => {
-                let l = self.local();
-                let _ = write!(out, "(let (({l} ");
-                self.write(v, out);
-                out.push_str(")) ");
-                self.bind(l);
-                self.write(body, out);
-                self.unbind(1);
-                out.push(')');
-            }
+            MExpr::Let(_, v, body) => self.let_in(v, out, &mut |pr, out| pr.write(body, out)),
             MExpr::If(c, t, f) => {
                 out.push_str("(ite ");
                 self.write(c, out);
@@ -431,44 +521,16 @@ impl<'a> Printer<'a> {
                 out.push(')');
             }
             MExpr::Match(_, scrut, arms) => {
-                let s = self.local();
-                let _ = write!(out, "(let (({s} ");
-                self.write(scrut, out);
-                out.push_str(")) ");
-                let mut open = 0;
-                for (i, (pat, rhs)) in arms.iter().enumerate() {
-                    let test = self.arm_test(pat, &s);
-                    let last = i + 1 == arms.len() || test == "true";
-                    if !last {
-                        let _ = write!(out, "(ite {test} ");
-                        open += 1;
-                    }
-                    self.arm(pat, rhs, &s, out);
-                    if last {
-                        break;
-                    }
-                    out.push(' ');
-                }
-                out.push_str(&")".repeat(open + 1));
+                self.match_chain(scrut, arms, out, &mut |pr, e, out| pr.write(e, out))
             }
         }
     }
 
-    /// An arm's body with its binders let-bound.
-    fn arm(&mut self, pat: &MPat, rhs: &MExpr, s: &str, out: &mut String) {
-        let binds = self.arm_binders(pat, s);
-        if binds.is_empty() {
-            self.write(rhs, out);
-            return;
-        }
-        let list: Vec<String> = binds.iter().map(|(n, p)| format!("({n} {p})")).collect();
-        let _ = write!(out, "(let ({}) ", list.join(" "));
-        let n = binds.len();
-        for (name, _) in binds {
-            self.bind(name);
-        }
-        self.write(rhs, out);
-        self.unbind(n);
+    fn binary(&mut self, head: &str, a: &MExpr, b: &MExpr, out: &mut String) {
+        let _ = write!(out, "({head} ");
+        self.write(a, out);
+        out.push(' ');
+        self.write(b, out);
         out.push(')');
     }
 }
@@ -476,10 +538,10 @@ impl<'a> Printer<'a> {
 impl Encoded {
     /// A printer for the body of function `fun` (None = the property body), with its
     /// parameters (`|p0|…`, or the inputs `|x0|…`) in scope.
-    pub fn printer<'a>(&'a self, p: &'a Program, fun: Option<FunId>) -> Printer<'a> {
+    pub fn printer(&self, fun: Option<FunId>) -> Printer<'_> {
         let params = match fun {
-            Some(f) => param_names("p", p.funs[f].params.len()),
-            None => param_names("x", p.params.len()),
+            Some(f) => param_names("p", self.fun_arity[f]),
+            None => param_names("x", self.prop_arity),
         };
         Printer::new(&self.names, self.options, params)
     }
@@ -499,8 +561,21 @@ fn param_names(prefix: &str, n: usize) -> Vec<String> {
     (0..n).map(|i| symbol(&format!("{prefix}{i}"))).collect()
 }
 
-/// Strongly connected components of the graph on `0..n` (only nodes where `keep` holds), callee
-/// first; each component sorted. `edges[v]` are `v`'s successors.
+/// `(|p0| S0) …` for `params`.
+fn typed_params(prefix: &str, params: &[MTy], n: &Names) -> String {
+    param_names(prefix, params.len())
+        .into_iter()
+        .zip(params)
+        .map(|(x, t)| format!("({x} {})", n.sort(t)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Strongly connected components of the graph on `0..n` (only nodes where `keep` holds).
+/// Tarjan's algorithm completes a component only after every component it reaches, so the
+/// result is callee first: each component's successors are in it or earlier. Each component
+/// is sorted. `edges[v]` are `v`'s successors. Recursive, but over at most the instance caps
+/// (A4: 64 data, 256 functions).
 fn sccs(n: usize, edges: &[Vec<usize>], keep: &dyn Fn(usize) -> bool) -> Vec<Vec<usize>> {
     struct T<'e> {
         edges: &'e [Vec<usize>],
@@ -562,7 +637,7 @@ fn sccs(n: usize, edges: &[Vec<usize>], keep: &dyn Fn(usize) -> bool) -> Vec<Vec
     t.out
 }
 
-/// One definition in a (possibly recursive) group: name, `((x S)…)` text, result sort, body.
+/// One definition in a (possibly recursive) group: name, `(x S)…` text, result sort, body.
 struct Def {
     name: String,
     params: String,
@@ -606,29 +681,232 @@ fn recursive(c: &[usize], edges: &[Vec<usize>]) -> bool {
     c.len() > 1 || edges[c[0]].contains(&c[0])
 }
 
-/// `p` as SMT-LIB2 text (A7–A10). Recursive over expressions: run it on a thread with a
-/// [`crate::STACK`]-sized stack.
-pub fn encode(p: &Program, o: Options) -> Encoded {
-    let n = Names::new(p);
-
-    // Print every body first: it records the calls and compares each needs.
-    let mut fun_edges = Vec::with_capacity(p.funs.len());
-    let mut fun_bodies = Vec::with_capacity(p.funs.len());
-    let mut compares = BTreeSet::new();
-    for fun in &p.funs {
-        let mut pr = Printer::new(&n, o, param_names("p", fun.params.len()));
-        fun_bodies.push(pr.expr(&fun.body));
-        compares.extend(pr.compares);
-        fun_edges.push(pr.calls.into_iter().collect());
+/// `(ite ((_ is C0) x) arm(0) (ite … arm(last)))` over instance `d`'s constructors; the last
+/// constructor needs no test, since an instance's constructors are exhaustive.
+fn ite_chain(n: &Names, d: DataId, x: &str, mut arm: impl FnMut(usize) -> String) -> String {
+    let k = n.datas[d].ctors.len();
+    debug_assert!(
+        k > 0,
+        "value sorts have constructors (mono refuses empty ones)"
+    );
+    let mut s = arm(k - 1);
+    for i in (0..k - 1).rev() {
+        s = format!("(ite {} {} {s})", n.tester(d, i, x), arm(i));
     }
-    let mut pr = Printer::new(&n, o, param_names("x", p.params.len()));
-    let prop_body = pr.expr(&p.body);
-    compares.extend(pr.compares);
+    s
+}
 
-    // Data: value sorts only, by field references.
-    let is_sort = |d: usize| p.datas[d].sort;
-    let data_edges: Vec<Vec<usize>> = p
-        .datas
+/// The encoder's state: the program, its names, and the text so far.
+struct Enc<'a> {
+    p: &'a Program,
+    n: &'a Names,
+    out: String,
+    /// Each data instance's field references (`edges[d]`, sorted and deduplicated).
+    data_edges: Vec<Vec<DataId>>,
+    /// Value-sort data SCCs, callee first.
+    data_sccs: Vec<Vec<DataId>>,
+}
+
+/// Each function's printed body, the functions each calls, and the entry's body, plus every
+/// data instance some body compares.
+struct Bodies {
+    funs: Vec<String>,
+    calls: Vec<Vec<FunId>>,
+    prop: String,
+    compares: BTreeSet<DataId>,
+}
+
+fn print_bodies(p: &Program, n: &Names, o: Options) -> Bodies {
+    let mut b = Bodies {
+        funs: Vec::with_capacity(p.funs.len()),
+        calls: Vec::with_capacity(p.funs.len()),
+        prop: String::new(),
+        compares: BTreeSet::new(),
+    };
+    for fun in &p.funs {
+        let mut pr = Printer::new(n, o, param_names("p", fun.params.len()));
+        b.funs.push(pr.expr(&fun.body));
+        b.compares.extend(pr.compares);
+        b.calls.push(pr.calls.into_iter().collect());
+    }
+    let mut pr = Printer::new(n, o, param_names("x", p.params.len()));
+    b.prop = pr.expr(&p.body);
+    b.compares.extend(pr.compares);
+    b
+}
+
+impl Enc<'_> {
+    /// `(declare-datatypes …)` per value-sort SCC.
+    fn datatypes(&mut self) {
+        let _ = writeln!(
+            self.out,
+            "(declare-datatypes (({UNIT_SORT} 0)) ((({UNIT}))))"
+        );
+        for c in &self.data_sccs {
+            let heads: Vec<String> = c
+                .iter()
+                .map(|d| format!("({} 0)", self.n.datas[*d].sym))
+                .collect();
+            let bodies: Vec<String> = c
+                .iter()
+                .map(|&d| {
+                    let ctors: Vec<String> = self.p.datas[d]
+                        .ctors
+                        .iter()
+                        .zip(&self.n.datas[d].ctors)
+                        .map(|(ct, syms)| {
+                            let mut s = format!("({}", syms.sym);
+                            for (sel, t) in syms.selectors.iter().zip(&ct.fields) {
+                                let _ = write!(s, " ({sel} {})", self.n.sort(t));
+                            }
+                            s.push(')');
+                            s
+                        })
+                        .collect();
+                    format!("({})", ctors.join(" "))
+                })
+                .collect();
+            let _ = writeln!(
+                self.out,
+                "(declare-datatypes ({}) ({}))",
+                heads.join(" "),
+                bodies.join(" ")
+            );
+        }
+    }
+
+    /// A10: `|valid:Char|`, always, and `valid:` per Char-holding SCC. Holding a Char is
+    /// uniform across an SCC (its members reach each other), so the first member decides.
+    fn validity(&mut self) {
+        let _ = writeln!(
+            self.out,
+            "(define-fun {VALID_CHAR} ((|c| {BV21})) Bool (and (bvule |c| (_ bv1114111 21)) \
+             (not (and (bvuge |c| (_ bv55296 21)) (bvule |c| (_ bv57343 21))))))"
+        );
+        let (p, n) = (self.p, self.n);
+        for c in &self.data_sccs {
+            let holds = n.datas[c[0]].valid.is_some();
+            debug_assert!(c.iter().all(|d| n.datas[*d].valid.is_some() == holds));
+            if !holds {
+                continue;
+            }
+            let defs: Vec<Def> = c
+                .iter()
+                .map(|&d| {
+                    let body = ite_chain(n, d, "|x|", |k| {
+                        let parts: Vec<String> = p.datas[d].ctors[k]
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(f, ft)| {
+                                n.valid(ft)
+                                    .map(|v| format!("({v} {})", n.select(d, k, f, "|x|")))
+                            })
+                            .collect();
+                        and(&parts)
+                    });
+                    Def {
+                        name: n.datas[d].valid.clone().expect("holds a Char"),
+                        params: format!("(|x| {})", n.datas[d].sym),
+                        ret: "Bool".into(),
+                        body,
+                    }
+                })
+                .collect();
+            emit_group(&mut self.out, &defs, recursive(c, &self.data_edges));
+        }
+    }
+
+    /// A7: `tag:` and `compare:` for every instance in `compares` (closed under fields, so
+    /// uniform across an SCC).
+    fn compares(&mut self, compares: &BTreeSet<DataId>) {
+        let (p, n) = (self.p, self.n);
+        for c in &self.data_sccs {
+            let needed = compares.contains(&c[0]);
+            debug_assert!(c.iter().all(|d| compares.contains(d) == needed));
+            if !needed {
+                continue;
+            }
+            for &d in c {
+                let chain = ite_chain(n, d, "|x|", |k| int_lit(p.datas[d].ctors[k].index as i64));
+                let _ = writeln!(
+                    self.out,
+                    "(define-fun {} ((|x| {})) {BV63} {chain})",
+                    n.datas[d].tag, n.datas[d].sym
+                );
+            }
+            let defs: Vec<Def> = c
+                .iter()
+                .map(|&d| {
+                    // Fields left to right: the first non-zero compare decides.
+                    let same = ite_chain(n, d, "|a|", |k| {
+                        let fields = &p.datas[d].ctors[k].fields;
+                        let mut rest = String::new();
+                        for (f, ft) in fields.iter().enumerate().rev() {
+                            let cmp = compare_text(
+                                n,
+                                ft,
+                                &n.select(d, k, f, "|a|"),
+                                &n.select(d, k, f, "|b|"),
+                            );
+                            rest = if rest.is_empty() {
+                                cmp
+                            } else {
+                                let ck = format!("|c{f}|");
+                                format!("(let (({ck} {cmp})) (ite (= {ck} {ZERO}) {rest} {ck}))")
+                            };
+                        }
+                        if rest.is_empty() { ZERO.into() } else { rest }
+                    });
+                    let tag = &n.datas[d].tag;
+                    Def {
+                        name: n.datas[d].compare.clone(),
+                        params: format!("(|a| {0}) (|b| {0})", n.datas[d].sym),
+                        ret: BV63.into(),
+                        body: format!(
+                            "(let ((|ta| ({tag} |a|)) (|tb| ({tag} |b|))) \
+                             (ite (= |ta| |tb|) {same} (ite (bvslt |ta| |tb|) {M1} {ONE})))"
+                        ),
+                    }
+                })
+                .collect();
+            emit_group(&mut self.out, &defs, recursive(c, &self.data_edges));
+        }
+    }
+
+    /// Functions per call-graph SCC, callee first.
+    fn functions(&mut self, bodies: &mut [String], calls: &[Vec<FunId>]) {
+        for c in sccs(self.p.funs.len(), calls, &|_| true) {
+            let defs: Vec<Def> = c
+                .iter()
+                .map(|&f| {
+                    let fun = &self.p.funs[f];
+                    Def {
+                        name: self.n.funs[f].clone(),
+                        params: typed_params("p", &fun.params, self.n),
+                        ret: self.n.sort(&fun.ret),
+                        body: std::mem::take(&mut bodies[f]),
+                    }
+                })
+                .collect();
+            emit_group(&mut self.out, &defs, recursive(&c, calls));
+        }
+    }
+
+    /// `(define-fun |prop| ((|x0| S0) …) RET body)`.
+    fn entry(&mut self, entry: &str, body: &str) {
+        let _ = writeln!(
+            self.out,
+            "(define-fun {entry} ({}) {} {body})",
+            typed_params("x", &self.p.params, self.n),
+            self.n.sort(&self.p.ret)
+        );
+    }
+}
+
+/// Each data instance's field references, sorted and deduplicated.
+fn data_edges(p: &Program) -> Vec<Vec<DataId>> {
+    p.datas
         .iter()
         .map(|d| {
             let mut es: Vec<usize> = d
@@ -644,199 +922,95 @@ pub fn encode(p: &Program, o: Options) -> Encoded {
             es.dedup();
             es
         })
-        .collect();
-    let data_sccs = sccs(p.datas.len(), &data_edges, &is_sort);
+        .collect()
+}
 
-    // Compares need the data they contain, transitively.
+/// `compares` closed under field references: comparing a type compares its fields' types.
+fn close(mut compares: BTreeSet<DataId>, edges: &[Vec<DataId>]) -> BTreeSet<DataId> {
     let mut work: Vec<DataId> = compares.iter().copied().collect();
     while let Some(d) = work.pop() {
-        for &e in &data_edges[d] {
+        for &e in &edges[d] {
             if compares.insert(e) {
                 work.push(e);
             }
         }
     }
+    compares
+}
 
-    let mut out = String::new();
-    let _ = writeln!(out, "(declare-datatypes (({UNIT_SORT} 0)) ((({UNIT}))))");
-    for c in &data_sccs {
-        let heads: Vec<String> = c
-            .iter()
-            .map(|d| format!("({} 0)", symbol(&n.datas[*d])))
-            .collect();
-        let bodies: Vec<String> = c
-            .iter()
-            .map(|&d| {
-                let ctors: Vec<String> = p.datas[d]
-                    .ctors
-                    .iter()
-                    .enumerate()
-                    .map(|(k, ct)| {
-                        let mut s = format!("({}", n.ctor(d, k));
-                        for (f, t) in ct.fields.iter().enumerate() {
-                            let _ = write!(s, " ({} {})", n.selector(d, k, f), n.sort(t));
-                        }
-                        s.push(')');
-                        s
-                    })
-                    .collect();
-                format!("({})", ctors.join(" "))
-            })
-            .collect();
-        let _ = writeln!(
-            out,
-            "(declare-datatypes ({}) ({}))",
-            heads.join(" "),
-            bodies.join(" ")
-        );
-    }
-
-    // Char validity (A10).
-    let mentions_char = p.params.contains(&MTy::Char)
-        || p.funs.iter().any(|f| f.params.contains(&MTy::Char))
-        || (0..p.datas.len()).any(|d| p.datas[d].sort && n.has_char[d]);
-    if mentions_char {
-        let _ = writeln!(
-            out,
-            "(define-fun {VALID_CHAR} ((|c| {BV21})) Bool (and (bvule |c| (_ bv1114111 21)) \
-             (not (and (bvuge |c| (_ bv55296 21)) (bvule |c| (_ bv57343 21))))))"
-        );
-    }
-    for c in &data_sccs {
-        if !n.has_char[c[0]] {
-            continue;
-        }
-        let defs: Vec<Def> = c
-            .iter()
-            .map(|&d| {
-                let t = MTy::Data(d);
-                let chain = ite_chain(&n, d, "|x|", |k| {
-                    let parts: Vec<String> = p.datas[d].ctors[k]
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(f, ft)| {
-                            n.valid(ft)
-                                .map(|v| format!("({v} ({} |x|))", n.selector(d, k, f)))
-                        })
-                        .collect();
-                    and(&parts)
-                });
-                Def {
-                    name: n.valid(&t).expect("holds a Char"),
-                    params: format!("(|x| {})", n.sort(&t)),
-                    ret: "Bool".into(),
-                    body: chain,
-                }
-            })
-            .collect();
-        emit_group(&mut out, &defs, recursive(c, &data_edges));
-    }
-
-    // tag: and compare: (A7).
-    for c in &data_sccs {
-        if !compares.contains(&c[0]) {
-            continue;
-        }
-        for &d in c {
-            let chain = ite_chain(&n, d, "|x|", |k| int_lit(p.datas[d].ctors[k].index as i64));
-            let _ = writeln!(
-                out,
-                "(define-fun {} ((|x| {})) {BV63} {chain})",
-                n.tag_fn(d),
-                n.sort(&MTy::Data(d))
-            );
-        }
-        let defs: Vec<Def> = c
-            .iter()
-            .map(|&d| {
-                let same = ite_chain(&n, d, "|a|", |k| {
-                    let fields = &p.datas[d].ctors[k].fields;
-                    let mut rest = String::new();
-                    for (f, ft) in fields.iter().enumerate().rev() {
-                        let sel = n.selector(d, k, f);
-                        let cmp =
-                            compare_text(&n, ft, &format!("({sel} |a|)"), &format!("({sel} |b|)"));
-                        rest = if rest.is_empty() {
-                            cmp
-                        } else {
-                            let ck = format!("|c{f}|");
-                            format!("(let (({ck} {cmp})) (ite (= {ck} {ZERO}) {rest} {ck}))")
-                        };
-                    }
-                    if rest.is_empty() { ZERO.into() } else { rest }
-                });
-                let tag = n.tag_fn(d);
-                Def {
-                    name: n.compare_fn(d),
-                    params: format!("(|a| {0}) (|b| {0})", n.sort(&MTy::Data(d))),
-                    ret: BV63.into(),
-                    body: format!(
-                        "(let ((|ta| ({tag} |a|)) (|tb| ({tag} |b|))) \
-                         (ite (= |ta| |tb|) {same} (ite (bvslt |ta| |tb|) {M1} {ONE})))"
-                    ),
-                }
-            })
-            .collect();
-        emit_group(&mut out, &defs, recursive(c, &data_edges));
-    }
-
-    // Functions, callee first.
-    for c in sccs(p.funs.len(), &fun_edges, &|_| true) {
-        let defs: Vec<Def> = c
-            .iter()
-            .map(|&f| {
-                let fun = &p.funs[f];
-                Def {
-                    name: symbol(&n.funs[f]),
-                    params: typed_params("p", &fun.params, &n),
-                    ret: n.sort(&fun.ret),
-                    body: std::mem::take(&mut fun_bodies[f]),
-                }
-            })
-            .collect();
-        emit_group(&mut out, &defs, recursive(&c, &fun_edges));
-    }
-
+/// `p` as SMT-LIB2 text (A7–A10). Recursive over expressions: run it on a thread with a
+/// [`crate::STACK`]-sized stack.
+pub fn encode(p: &Program, o: Options) -> Encoded {
+    let n = Names::new(p);
+    // Print every body first: that records the calls and compares each needs.
+    let mut bodies = print_bodies(p, &n, o);
+    let edges = data_edges(p);
+    let mut enc = Enc {
+        p,
+        n: &n,
+        out: String::new(),
+        data_sccs: sccs(p.datas.len(), &edges, &|d| p.datas[d].sort),
+        data_edges: edges,
+    };
+    let compares = close(std::mem::take(&mut bodies.compares), &enc.data_edges);
+    enc.datatypes();
+    enc.validity();
+    enc.compares(&compares);
+    enc.functions(&mut bodies.funs, &bodies.calls);
     let entry = symbol("prop");
-    let _ = writeln!(
-        out,
-        "(define-fun {entry} ({}) {} {prop_body})",
-        typed_params("x", &p.params, &n),
-        n.sort(&p.ret)
-    );
+    enc.entry(&entry, &bodies.prop);
+    let decls = enc.out;
 
     Encoded {
-        decls: out,
+        decls,
         entry,
         inputs: p.params.iter().map(|t| (n.sort(t), n.valid(t))).collect(),
-        data_names: (0..p.datas.len())
-            .map(|d| (n.datas[d].clone(), n.ctors[d].clone()))
+        data_names: n
+            .datas
+            .iter()
+            .map(|d| {
+                (
+                    d.raw.clone(),
+                    d.ctors.iter().map(|c| c.raw.clone()).collect(),
+                )
+            })
             .collect(),
-        sorts: (0..p.datas.len())
-            .map(|d| (n.sort(&MTy::Data(d)), n.valid(&MTy::Data(d))))
+        sorts: n
+            .datas
+            .iter()
+            .map(|d| (d.sym.clone(), d.valid.clone()))
             .collect(),
+        fun_arity: p.funs.iter().map(|f| f.params.len()).collect(),
+        prop_arity: p.params.len(),
         names: n,
         options: o,
     }
 }
 
-/// `((|p0| S0) …)`'s inside for `params`.
-fn typed_params(prefix: &str, params: &[MTy], n: &Names) -> String {
-    params
-        .iter()
-        .enumerate()
-        .map(|(i, t)| format!("({} {})", symbol(&format!("{prefix}{i}")), n.sort(t)))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// `(ite ((_ is C0) x) arm(0) (ite … arm(last)))` over instance `d`'s constructors.
-fn ite_chain(n: &Names, d: DataId, x: &str, mut arm: impl FnMut(usize) -> String) -> String {
-    let k = n.ctors[d].len();
-    let mut s = arm(k - 1);
-    for i in (0..k - 1).rev() {
-        s = format!("(ite {} {} {s})", n.tester(d, i, x), arm(i));
+    #[test]
+    fn clashing_names_get_numbered_suffixes() {
+        let mut a = Alloc(HashSet::new());
+        assert_eq!(a.fresh("T:A"), "T:A");
+        assert_eq!(a.fresh("T:A"), "T:A~2");
+        assert_eq!(a.fresh("T:A"), "T:A~3");
+        // Clashes are decided after mangling.
+        assert_eq!(a.fresh("a|b"), "a%7Cb");
+        assert_eq!(a.fresh("a%7Cb"), "a%7Cb~2");
+        assert_eq!(a.fresh("T:A~2"), "T:A~2~2");
     }
-    s
+
+    #[test]
+    fn sccs_are_callee_first() {
+        // 0 → 1 ⇄ 2 → 3, 4 alone.
+        let edges = vec![vec![1], vec![2], vec![1, 3], vec![], vec![]];
+        assert_eq!(
+            sccs(5, &edges, &|_| true),
+            [vec![3], vec![1, 2], vec![0], vec![4]]
+        );
+        assert_eq!(sccs(5, &edges, &|v| v != 3), [vec![1, 2], vec![0], vec![4]]);
+    }
 }

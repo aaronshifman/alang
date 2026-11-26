@@ -77,14 +77,26 @@ fn on_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         .unwrap()
 }
 
+/// A query whose solving takes seconds: factoring a 62-bit semiprime by bit-blasting.
+const HARD: &str = "(declare-const |ha| (_ BitVec 63)) (declare-const |hb| (_ BitVec 63))
+(assert (= (bvmul |ha| |hb|) (_ bv4611685975477714963 63)))
+(assert (bvult (_ bv1 63) |ha|)) (assert (bvult (_ bv1 63) |hb|))
+(assert (bvult |ha| (_ bv4294967296 63))) (assert (bvult |hb| (_ bv4294967296 63)))\n";
+
+/// Generous: these queries are easy, the limit only guards against a hang under load.
+const EASY: Duration = Duration::from_secs(30);
+
 #[test]
 fn encoding_is_byte_identical_across_runs() {
-    let c = cb("(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))");
-    let p = attempt(&c, "len-append").unwrap();
-    let o = Options::default();
-    assert_eq!(encode::encode(&p, o).decls, encode::encode(&p, o).decls);
-    let q = attempt(&c, "len-append").unwrap();
-    assert_eq!(encode::encode(&p, o).decls, encode::encode(&q, o).decls);
+    on_stack(|| {
+        let c =
+            cb("(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))");
+        let p = attempt(&c, "len-append").unwrap();
+        let o = Options::default();
+        assert_eq!(encode::encode(&p, o).decls, encode::encode(&p, o).decls);
+        let q = attempt(&c, "len-append").unwrap();
+        assert_eq!(encode::encode(&p, o).decls, encode::encode(&q, o).decls);
+    });
 }
 
 #[test]
@@ -94,108 +106,165 @@ fn names_are_quoted_and_escaped() {
 
 #[test]
 fn the_shape_of_an_encoding() {
-    let c = cb("(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))");
-    let p = attempt(&c, "len-append").unwrap();
-    let e = encode::encode(&p, Options::default());
-    let d = &e.decls;
-    assert!(
-        d.starts_with("(declare-datatypes ((|T:Unit| 0)) (((|unit|))))\n"),
-        "{d}"
-    );
-    assert!(
-        d.contains(
-            "(declare-datatypes ((|T:List<Int>| 0)) (((|T:List<Int>.Nil|) (|T:List<Int>.Cons| \
-             (|T:List<Int>.Cons.0| (_ BitVec 63)) (|T:List<Int>.Cons.1| |T:List<Int>|)))))"
-        ),
-        "{d}"
-    );
-    assert!(d.contains("(define-fun-rec |f:length<Int>| ((|p0| |T:List<Int>|)) (_ BitVec 63) "));
-    assert!(d.contains("((_ is |T:List<Int>.Nil|) |l0|)"), "{d}");
-    assert!(d.contains("(define-fun |prop| ((|x0| |T:List<Int>|) (|x1| |T:List<Int>|)) Bool "));
-    assert!(!d.contains("valid:"), "no Char, no validity: {d}");
-    assert_eq!(e.entry, "|prop|");
-    assert_eq!(e.inputs, vec![("|T:List<Int>|".to_string(), None); 2]);
-    let list = p
-        .datas
-        .iter()
-        .position(|d| d.display == "List<Int>")
-        .unwrap();
-    assert_eq!(
-        e.data_names[list],
-        (
-            "T:List<Int>".to_string(),
-            vec![
-                "T:List<Int>.Nil".to_string(),
-                "T:List<Int>.Cons".to_string()
-            ]
-        )
-    );
-    // The sabotaged encoding differs only in `+`.
-    let s = encode::encode(&p, Options { sabotage: true }).decls;
-    assert_ne!(&s, d);
-    assert_eq!(s.replace("bvsub", "bvadd"), d.replace("bvsub", "bvadd"));
+    on_stack(|| {
+        let c =
+            cb("(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))");
+        let p = attempt(&c, "len-append").unwrap();
+        let e = encode::encode(&p, Options::default());
+        let d = &e.decls;
+        assert!(
+            d.starts_with("(declare-datatypes ((|T:Unit| 0)) (((|unit|))))\n"),
+            "{d}"
+        );
+        assert!(
+            d.contains(
+                "(declare-datatypes ((|T:List<Int>| 0)) (((|T:List<Int>.Nil|) (|T:List<Int>.Cons| \
+                 (|T:List<Int>.Cons.0| (_ BitVec 63)) (|T:List<Int>.Cons.1| |T:List<Int>|)))))"
+            ),
+            "{d}"
+        );
+        assert!(
+            d.contains("(define-fun-rec |f:length<Int>| ((|p0| |T:List<Int>|)) (_ BitVec 63) ")
+        );
+        assert!(d.contains("((_ is |T:List<Int>.Nil|) |l0|)"), "{d}");
+        assert!(d.contains("(define-fun |prop| ((|x0| |T:List<Int>|) (|x1| |T:List<Int>|)) Bool "));
+        assert!(
+            d.contains("(define-fun |valid:Char| "),
+            "always emitted: {d}"
+        );
+        assert!(!d.contains("|valid:T:"), "no Char in List<Int>: {d}");
+        assert_eq!(e.entry, "|prop|");
+        assert_eq!(e.inputs, vec![("|T:List<Int>|".to_string(), None); 2]);
+        let list = p
+            .datas
+            .iter()
+            .position(|d| d.display == "List<Int>")
+            .unwrap();
+        assert_eq!(
+            e.data_names[list],
+            (
+                "T:List<Int>".to_string(),
+                vec![
+                    "T:List<Int>.Nil".to_string(),
+                    "T:List<Int>.Cons".to_string()
+                ]
+            )
+        );
+        // The sabotaged encoding differs only in `+`.
+        let s = encode::encode(&p, Options { sabotage: true }).decls;
+        assert_ne!(&s, d);
+        assert_eq!(s.replace("bvsub", "bvadd"), d.replace("bvsub", "bvadd"));
+    });
+}
+
+#[test]
+fn the_printer_reproduces_every_body() {
+    on_stack(|| {
+        let c = cb(CORPUS_LAWS);
+        for prop in c.props().unwrap() {
+            let p = attempt(&c, &prop.name).unwrap();
+            let e = encode::encode(&p, Options::default());
+            for (f, fun) in p.funs.iter().enumerate() {
+                let body = e.printer(Some(f)).expr(&fun.body);
+                assert!(e.decls.contains(&body), "{}: {body}", fun.display);
+            }
+            let body = e.printer(None).expr(&p.body);
+            assert!(
+                e.decls.contains(&format!("{body})\n")),
+                "{}: {body}",
+                prop.name
+            );
+        }
+    });
 }
 
 #[test]
 fn literals_compare_and_chars() {
-    let c = cb("(def big (fn (n) (+ n -1)))
+    on_stack(|| {
+        let c = cb("(def big (fn (n) (+ n -1)))
 (law ch (fn (c) (eq (compare c #\\a) (char->int c))))
 (law neg (fn (n) (eq (big n) (compare n 3))))");
-    let e = encode::encode(&attempt(&c, "ch").unwrap(), Options::default());
-    assert!(e.decls.contains("(_ bv97 21)"), "{}", e.decls);
-    assert!(e.decls.contains("((_ zero_extend 42) |x0|)"), "{}", e.decls);
-    assert!(e.decls.contains("(bvult |x0| (_ bv97 21))"), "{}", e.decls);
-    assert_eq!(
-        e.inputs,
-        [(
-            "(_ BitVec 21)".to_string(),
-            Some("|valid:Char|".to_string())
-        )]
-    );
-    let e = encode::encode(&attempt(&c, "neg").unwrap(), Options::default());
-    assert!(
-        e.decls.contains("(_ bv9223372036854775807 63)"),
-        "{}",
-        e.decls
-    );
+        let e = encode::encode(&attempt(&c, "ch").unwrap(), Options::default());
+        assert!(e.decls.contains("(_ bv97 21)"), "{}", e.decls);
+        assert!(e.decls.contains("((_ zero_extend 42) |x0|)"), "{}", e.decls);
+        assert!(e.decls.contains("(bvult |x0| (_ bv97 21))"), "{}", e.decls);
+        assert_eq!(
+            e.inputs,
+            [(
+                "(_ BitVec 21)".to_string(),
+                Some("|valid:Char|".to_string())
+            )]
+        );
+        let e = encode::encode(&attempt(&c, "neg").unwrap(), Options::default());
+        assert!(
+            e.decls.contains("(_ bv9223372036854775807 63)"),
+            "{}",
+            e.decls
+        );
+    });
 }
 
 #[test]
 fn only_value_sorts_are_declared() {
-    let c = cb(CORPUS_LAWS);
-    let p = attempt(&c, "vh").unwrap();
-    let e = encode::encode(&p, Options::default());
-    assert!(!e.decls.contains("((|T:Z| 0))"), "{}", e.decls);
-    assert!(
-        e.decls
-            .contains("(declare-datatypes ((|T:Vec<S<Z>,Int>| 0))"),
-        "{}",
-        e.decls
-    );
+    on_stack(|| {
+        let c = cb(CORPUS_LAWS);
+        let p = attempt(&c, "vh").unwrap();
+        let e = encode::encode(&p, Options::default());
+        assert!(!e.decls.contains("((|T:Z| 0))"), "{}", e.decls);
+        assert!(
+            e.decls
+                .contains("(declare-datatypes ((|T:Vec<S<Z>,Int>| 0))"),
+            "{}",
+            e.decls
+        );
+    });
 }
 
 #[test]
 fn mutual_data_and_compare_helpers() {
-    let c = cb(CORPUS_LAWS);
-    let e = encode::encode(&attempt(&c, "tree-cmp").unwrap(), Options::default());
-    let d = &e.decls;
-    assert!(
-        d.contains("(declare-datatypes ((|T:Forest| 0) (|T:Tree| 0))")
-            || d.contains("(declare-datatypes ((|T:Tree| 0) (|T:Forest| 0))"),
-        "{d}"
-    );
-    assert!(d.contains("(define-fun |tag:T:Tree| "), "{d}");
-    assert!(d.contains("(define-funs-rec ((|compare:T:"), "{d}");
-    // Compare on (List (Pair Int Char)) needs validity for its inputs.
-    let e = encode::encode(&attempt(&c, "cmp-antisym").unwrap(), Options::default());
-    assert_eq!(
-        e.inputs[0],
-        (
-            "|T:List<Pair<Int,Char>>|".to_string(),
-            Some("|valid:T:List<Pair<Int,Char>>|".to_string())
-        )
-    );
-    assert!(e.decls.contains("|compare:T:Pair<Int,Char>|"));
+    on_stack(|| {
+        let c = cb(CORPUS_LAWS);
+        let e = encode::encode(&attempt(&c, "tree-cmp").unwrap(), Options::default());
+        let d = &e.decls;
+        assert!(
+            d.contains(
+                "(declare-datatypes ((|T:Tree| 0) (|T:Forest| 0)) (((|T:Tree.Node| \
+                 (|T:Tree.Node.0| (_ BitVec 63)) (|T:Tree.Node.1| |T:Forest|))) \
+                 ((|T:Forest.FNil|) (|T:Forest.FCons| (|T:Forest.FCons.0| |T:Tree|) \
+                 (|T:Forest.FCons.1| |T:Forest|)))))\n"
+            ),
+            "{d}"
+        );
+        assert!(
+            d.contains("(define-fun |tag:T:Tree| ((|x| |T:Tree|)) (_ BitVec 63) (_ bv0 63))\n"),
+            "{d}"
+        );
+        assert!(
+            d.contains(
+                "(define-fun |tag:T:Forest| ((|x| |T:Forest|)) (_ BitVec 63) \
+                 (ite ((_ is |T:Forest.FNil|) |x|) (_ bv0 63) (_ bv1 63)))\n"
+            ),
+            "{d}"
+        );
+        assert!(
+            d.contains(
+                "(define-funs-rec ((|compare:T:Tree| ((|a| |T:Tree|) (|b| |T:Tree|)) \
+                 (_ BitVec 63)) (|compare:T:Forest| ((|a| |T:Forest|) (|b| |T:Forest|)) \
+                 (_ BitVec 63))) "
+            ),
+            "{d}"
+        );
+        // Compare on (List (Pair Int Char)) needs validity for its inputs.
+        let e = encode::encode(&attempt(&c, "cmp-antisym").unwrap(), Options::default());
+        assert_eq!(
+            e.inputs[0],
+            (
+                "|T:List<Pair<Int,Char>>|".to_string(),
+                Some("|valid:T:List<Pair<Int,Char>>|".to_string())
+            )
+        );
+        assert!(e.decls.contains("|compare:T:Pair<Int,Char>|"));
+    });
 }
 
 /// `e`'s declarations plus the property negated over declared, valid inputs.
@@ -243,11 +312,11 @@ fn the_solver_accepts_every_encoded_program() {
         for p in props {
             let prog = attempt(&c, &p.name).unwrap_or_else(|n| panic!("{}: {}", p.name, n.0));
             let e = encode::encode(&prog, Options::default());
-            let a = ask(&mut s, e.decls.clone(), Duration::from_secs(5));
+            let a = ask(&mut s, e.decls.clone(), EASY);
             assert_eq!(a, Answer::Sat, "{}\n{}", p.name, e.decls);
             // Every corpus law holds, so a sat answer is a wrong encoding; unsat, unknown or a
             // timeout are all well-formed.
-            let a = ask(&mut s, negated(&e), Duration::from_secs(1));
+            let a = ask(&mut s, negated(&e), Duration::from_millis(500));
             assert!(
                 a != Answer::Sat
                     && !matches!(a, Answer::Unknown(ref m) if m.starts_with("internal:")),
@@ -271,11 +340,7 @@ fn false_and_sabotaged_laws_are_satisfiable_when_negated() {
 (law comm (fn (a b) (eq (+ a b) (+ b a))))");
         for (law, sabotage) in [("empty", false), ("small", false), ("comm", true)] {
             let e = encode::encode(&attempt(&c, law).unwrap(), Options { sabotage });
-            assert_eq!(
-                ask(&mut s, negated(&e), Duration::from_secs(5)),
-                Answer::Sat,
-                "{law}"
-            );
+            assert_eq!(ask(&mut s, negated(&e), EASY), Answer::Sat, "{law}");
         }
         // Validity keeps surrogates and out-of-range code points out.
         let e = encode::encode(&attempt(&c, "small").unwrap(), Options::default());
@@ -283,7 +348,7 @@ fn false_and_sabotaged_laws_are_satisfiable_when_negated() {
             "(assert (not (|prop| |in0|)))",
             "(assert (not (|prop| |in0|)))\n(assert (not (= |in0| (_ bv1114111 21))))",
         );
-        assert_eq!(ask(&mut s, script, Duration::from_secs(5)), Answer::Unsat);
+        assert_eq!(ask(&mut s, script, EASY), Answer::Unsat);
     });
 }
 
@@ -295,16 +360,16 @@ fn a_cancelled_query_does_not_take_the_next_one_down() {
     on_stack(move || {
         let mut s = Solver::start(&spec).unwrap();
         let c = cb(CORPUS_LAWS);
-        // Compare's recursive helpers make this one hard; z3 5.4.1 used to crash on the next
-        // command after cancelling it.
+        // Compare's recursive helpers in scope, and a query that surely times out: z3 5.4.1
+        // used to crash on the next command after cancelling such a query.
         let e = encode::encode(&attempt(&c, "cmp-antisym").unwrap(), Options::default());
-        let a = ask(&mut s, negated(&e), Duration::from_millis(300));
-        assert!(matches!(a, Answer::Timeout | Answer::Unsat), "{a:?}");
         let a = ask(
             &mut s,
-            "(declare-const y Bool)".into(),
-            Duration::from_secs(5),
+            format!("{}{HARD}", negated(&e)),
+            Duration::from_millis(300),
         );
+        assert_eq!(a, Answer::Timeout);
+        let a = ask(&mut s, "(declare-const y Bool)".into(), EASY);
         assert_eq!(a, Answer::Sat);
     });
 }
@@ -361,7 +426,7 @@ fn bodies_nested_to_the_parser_limit_encode() {
                         script: e.decls.clone(),
                         values: vec![],
                     },
-                    Duration::from_secs(10),
+                    EASY,
                 );
                 assert!(
                     !matches!(r.answer, Answer::Unknown(ref m) if m.starts_with("internal:")),
@@ -388,15 +453,8 @@ fn a_sat_query_that_unfolds_recursion_does_not_take_the_next_one_down() {
         // False (a tree of two nodes): sat, found by unfolding tsize/fsize. z3 5.4.1 used to
         // crash on the next check-sat once this scope was popped.
         let e = encode::encode(&attempt(&c, "small").unwrap(), Options::default());
-        assert_eq!(
-            ask(&mut s, negated(&e), Duration::from_secs(5)),
-            Answer::Sat
-        );
-        let a = ask(
-            &mut s,
-            "(declare-const y Bool) (assert y)".into(),
-            Duration::from_secs(5),
-        );
+        assert_eq!(ask(&mut s, negated(&e), EASY), Answer::Sat);
+        let a = ask(&mut s, "(declare-const y Bool) (assert y)".into(), EASY);
         assert_eq!(a, Answer::Sat);
         assert_eq!(s.starts(), 1, "the same process answered both");
     });

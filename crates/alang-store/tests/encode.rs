@@ -439,3 +439,192 @@ fn data_row_parameters_are_a_mask() {
         vec![d]
     );
 }
+
+// Hand-built bytes for the decoder's refusals. Each negative case has a well-formed twin
+// that decodes, so it fails for the reason named.
+
+fn le(n: u32) -> Vec<u8> {
+    n.to_le_bytes().to_vec()
+}
+
+fn term_bytes(domain: &str, def: &[u8]) -> Vec<u8> {
+    let mut b = le(domain.len() as u32);
+    b.extend_from_slice(domain.as_bytes());
+    b.extend(le(1));
+    b.extend_from_slice(def);
+    b
+}
+
+const UNIT: [u8; 2] = [0, 5];
+
+/// A current-format definition: no flags, `rows` (with any task rows), `ty`, no type
+/// parameters or effects, and `body`.
+fn def_bytes(rows: &[u8], ty: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut b = le(0);
+    b.extend_from_slice(rows);
+    b.extend_from_slice(ty);
+    b.extend(le(0));
+    b.extend(le(0));
+    b.extend_from_slice(body);
+    term_bytes("alang/term-group/v2", &b)
+}
+
+/// A v1-domain (pre-rows) definition: no flags, `ty`, no type parameters, `body`.
+fn legacy_def_bytes(ty: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut b = le(0);
+    b.extend_from_slice(ty);
+    b.extend(le(0));
+    b.extend_from_slice(body);
+    term_bytes("alang/term-group/v1", &b)
+}
+
+/// A closed tag-5 row with no builtin labels and these user labels (no arguments).
+fn user_row(hashes: &[u8]) -> Vec<u8> {
+    let mut b = vec![5];
+    b.extend(le(0));
+    b.extend(le(hashes.len() as u32));
+    for h in hashes {
+        b.extend([*h; 32]);
+        b.extend(le(0));
+    }
+    b.push(0);
+    b
+}
+
+fn gen0() -> Vec<u8> {
+    let mut b = vec![0];
+    b.extend(le(0));
+    b
+}
+
+fn op(h: u8) -> Vec<u8> {
+    let mut b = vec![12];
+    b.extend([h; 32]);
+    b.extend(le(0));
+    b.extend(le(0));
+    b
+}
+
+fn handle(ret_tag: u8) -> Vec<u8> {
+    let mut b = vec![13];
+    b.extend([7; 32]);
+    b.extend(le(0));
+    b.extend(UNIT);
+    b.extend(le(0));
+    b.push(ret_tag);
+    b
+}
+
+#[test]
+fn the_decoder_refuses_bad_user_labels() {
+    assert!(decode_term_group(&def_bytes(&le(0), &user_row(&[1, 2]), &UNIT)).is_ok());
+    for (what, hashes) in [
+        ("no labels", &[][..]),
+        ("unsorted", &[2, 1][..]),
+        ("duplicate", &[1, 1][..]),
+    ] {
+        let bytes = def_bytes(&le(0), &user_row(hashes), &UNIT);
+        assert!(decode_term_group(&bytes).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn the_decoder_refuses_bad_task_rows() {
+    let rows = |n: u32, list: &[u32]| {
+        let mut b = le(n | 1 << 31);
+        b.extend(le(list.len() as u32));
+        list.iter().for_each(|j| b.extend(le(*j)));
+        b
+    };
+    assert!(decode_term_group(&def_bytes(&rows(2, &[0, 1]), &gen0(), &UNIT)).is_ok());
+    for (what, r) in [
+        ("empty list", rows(2, &[])),
+        ("unsorted", rows(2, &[1, 0])),
+        ("out of range", rows(2, &[2])),
+    ] {
+        assert!(
+            decode_term_group(&def_bytes(&r, &gen0(), &UNIT)).is_err(),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn the_decoder_refuses_a_bad_return_clause_tag() {
+    assert!(decode_term_group(&def_bytes(&le(0), &gen0(), &handle(0))).is_ok());
+    assert!(decode_term_group(&def_bytes(&le(0), &gen0(), &handle(2))).is_err());
+}
+
+#[test]
+fn legacy_groups_have_no_user_labels_operations_or_handlers() {
+    assert!(decode_term_group(&def_bytes(&le(0), &user_row(&[1]), &UNIT)).is_ok());
+    assert!(decode_term_group(&def_bytes(&le(0), &gen0(), &op(1))).is_ok());
+    assert!(decode_term_group(&legacy_def_bytes(&gen0(), &UNIT)).is_ok());
+    for (what, bytes) in [
+        ("tag 5", legacy_def_bytes(&user_row(&[1]), &UNIT)),
+        ("tag 12", legacy_def_bytes(&gen0(), &op(1))),
+        ("tag 13", legacy_def_bytes(&gen0(), &handle(0))),
+    ] {
+        assert!(decode_term_group(&bytes).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn the_decoder_refuses_bad_row_parameter_masks() {
+    let ctor = |row_vars| HCtor {
+        name: "H".into(),
+        vars: 0,
+        row_vars,
+        fields: vec![],
+        result: vec![],
+    };
+    let data = |params, row_params, row_vars| HData {
+        params,
+        row_params,
+        tag: None,
+        ctors: vec![ctor(row_vars)],
+    };
+    let ok = data(2, 0b10, 1);
+    assert_eq!(
+        decode_data_group(&encode_data_group(std::slice::from_ref(&ok))).unwrap(),
+        vec![ok]
+    );
+    assert!(decode_data_group(&encode_data_group(&[data(1, 0b10, 1)])).is_err());
+    assert!(decode_data_group(&encode_data_group(&[data(2, 0b10, 0)])).is_err());
+}
+
+#[test]
+fn the_decoder_refuses_bad_effects() {
+    let op = |name: &str| HOp {
+        name: name.into(),
+        params: vec![],
+        result: HTy::Gen(0),
+    };
+    let none = HEffect {
+        params: 1,
+        ops: vec![],
+    };
+    let twice = HEffect {
+        params: 1,
+        ops: vec![op("get"), op("get")],
+    };
+    assert!(decode_effect(&encode_effect(&none)).is_err());
+    assert!(decode_effect(&encode_effect(&twice)).is_err());
+}
+
+#[test]
+fn task_rows_are_encoded_sorted_and_unique() {
+    let mut d = sample_def();
+    d.scheme.rows = 2;
+    d.scheme.task_rows = vec![1, 0, 1];
+    let back = decode_term_group(&encode_term_group(&[d])).unwrap();
+    assert_eq!(back[0].scheme.task_rows, vec![0, 1]);
+}
+
+#[test]
+#[should_panic(expected = "too many row variables")]
+fn a_row_count_that_collides_with_the_task_row_bit_is_not_encoded() {
+    let mut d = sample_def();
+    d.scheme.rows = 1 << 31;
+    encode_term_group(&[d]);
+}

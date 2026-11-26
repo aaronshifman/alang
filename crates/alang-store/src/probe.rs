@@ -147,7 +147,8 @@ fn uses(h: &HCore, depth: u32, j: u32) -> bool {
                     .any(|(p, b)| uses(b, depth + pattern_binders(p), j))
         }
         HCore::Quote(b) | HCore::Splice(b) => uses(b, depth, j),
-        // Clauses and the return clause are lambda chains, which count their own binders.
+        // V7 Phase B: clauses and the return clause are lambda chains, which count their own
+        // binders.
         HCore::Handle {
             body, clauses, ret, ..
         } => {

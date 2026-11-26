@@ -411,6 +411,19 @@ fn data_and_effects_are_hashed_in_dependency_order() {
          (data Foo (Foo Int))",
     );
     assert_eq!(b.data_groups.len(), 2);
+    let (d, _) = data(&b, "D");
+    let g = b.data_groups.iter().find(|g| g.hash == d).unwrap();
+    let HTy::Fun(_, row, _) = &g.members[0].ctors[0].fields[0] else {
+        panic!()
+    };
+    let HTy::Row(_, user, _) = &**row else {
+        panic!()
+    };
+    assert_eq!(user[0].effect, effect(&b, "St"));
+    let HTy::Con(TyRef::Data { group, .. }, _) = &user[0].args[0] else {
+        panic!("{:?}", user[0].args)
+    };
+    assert_eq!(*group, data(&b, "Foo").0);
 }
 
 struct WithEffects(FromBatch, HashMap<String, Hash>);
@@ -465,4 +478,64 @@ fn task_rows_and_row_parameters_are_hashed() {
     assert_eq!((d.params, d.row_params), (1, 0b1));
     assert_eq!((d.ctors[0].vars, d.ctors[0].row_vars), (0, 1));
     assert_eq!(decode_data_group(&g.bytes).unwrap(), g.members);
+}
+
+fn hash_err(src: &str, env: &Env, ext: &dyn Resolve) -> HashError {
+    let forms = parse_program(src).unwrap();
+    let checked = check_program(env, &forms).unwrap_or_else(|d| panic!("{src}: {d:?}"));
+    hash_batch(&checked, &forms, ext).unwrap_err()
+}
+
+fn duplicate(a: &str, b: &str) -> HashError {
+    HashError::DuplicateEffect {
+        names: [a.to_string(), b.to_string()],
+    }
+}
+
+const TWO_ASKS: &str = "(effect Ask (ask : (-> Int)))\n(effect geo.Ask (geo.ask : (-> Int)))\n";
+
+#[test]
+fn two_names_of_one_effect_used_together_are_refused() {
+    // H25: the checker sees two effects, but handlers could not tell them apart.
+    let src = format!("{TWO_ASKS}(def both (fn () (+ (ask) (geo.ask))))");
+    assert_eq!(
+        hash_err(&src, &Env::new(), &NoExternal),
+        duplicate("Ask", "geo.Ask")
+    );
+}
+
+#[test]
+fn two_names_of_one_effect_defined_together_are_refused() {
+    // Defining both in one batch counts as mentioning them together, used or not.
+    assert_eq!(
+        hash_err(TWO_ASKS, &Env::new(), &NoExternal),
+        duplicate("Ask", "geo.Ask")
+    );
+    let src = format!("{TWO_ASKS}(def one (fn () (ask)))");
+    assert_eq!(
+        hash_err(&src, &Env::new(), &NoExternal),
+        duplicate("Ask", "geo.Ask")
+    );
+}
+
+#[test]
+fn an_effect_defined_beside_its_twin_from_outside_is_refused() {
+    let first_forms = parse_program(ASK).unwrap();
+    let first_checked = check_program(&Env::new(), &first_forms).unwrap();
+    let first = hash_batch(&first_checked, &first_forms, &NoExternal).unwrap();
+    let ext = WithEffects(
+        FromBatch(HashMap::new(), HashMap::new()),
+        [("Ask".to_string(), effect(&first, "Ask"))].into(),
+    );
+    let src = "(effect geo.Ask (geo.ask : (-> Int)))\n(def both (fn () (+ (ask) (geo.ask))))";
+    assert_eq!(
+        hash_err(src, &first_checked.env, &ext),
+        duplicate("Ask", "geo.Ask")
+    );
+    // Defining one and mentioning only its outside twin is still "together".
+    let src = "(effect geo.Ask (geo.ask : (-> Int)))\n(def one (fn () (ask)))";
+    assert_eq!(
+        hash_err(src, &first_checked.env, &ext),
+        duplicate("Ask", "geo.Ask")
+    );
 }

@@ -27,13 +27,33 @@ fn data_ref(r: &TyRef, group: Hash) -> Option<MemberRef> {
 pub(crate) struct Refs {
     pub members: BTreeSet<MemberRef>,
     pub effects: BTreeSet<Hash>,
+    /// Whether to collect `effects` at all: most callers want only members.
+    want_effects: bool,
+}
+
+impl Refs {
+    fn with_effects() -> Refs {
+        Refs {
+            want_effects: true,
+            ..Refs::default()
+        }
+    }
+
+    fn effect(&mut self, h: Hash) {
+        if self.want_effects {
+            self.effects.insert(h);
+        }
+    }
 }
 
 /// The data types `t` refers to (in-group references resolved against `group`).
 pub(crate) fn ty_refs(t: &HTy, group: Hash, out: &mut BTreeSet<MemberRef>) {
-    let mut r = Refs::default();
+    let mut r = Refs {
+        members: std::mem::take(out),
+        ..Refs::default()
+    };
     ty_walk(t, group, &mut r);
-    out.extend(r.members);
+    *out = r.members;
 }
 
 fn ty_walk(t: &HTy, group: Hash, out: &mut Refs) {
@@ -50,7 +70,7 @@ fn ty_walk(t: &HTy, group: Hash, out: &mut Refs) {
         }
         HTy::Row(_, user, tail) => {
             for l in user {
-                out.effects.insert(l.effect);
+                out.effect(l.effect);
                 tys_walk(&l.args, group, out);
             }
             if let Some(t) = tail {
@@ -60,8 +80,7 @@ fn ty_walk(t: &HTy, group: Hash, out: &mut Refs) {
     }
 }
 
-fn data_walk(d: &HData, group: Hash) -> Refs {
-    let mut out = Refs::default();
+fn data_walk(d: &HData, group: Hash, mut out: Refs) -> Refs {
     for c in &d.ctors {
         c.fields
             .iter()
@@ -71,8 +90,7 @@ fn data_walk(d: &HData, group: Hash) -> Refs {
     out
 }
 
-fn term_walk(d: &HDef, group: Hash) -> Refs {
-    let mut out = Refs::default();
+fn term_walk(d: &HDef, group: Hash, mut out: Refs) -> Refs {
     ty_walk(&d.scheme.ty, group, &mut out);
     core_refs(&d.body, group, &mut out);
     out
@@ -80,31 +98,31 @@ fn term_walk(d: &HDef, group: Hash) -> Refs {
 
 /// The data types a data type refers to (in-group references resolved against `group`).
 pub(crate) fn data_refs(d: &HData, group: Hash) -> BTreeSet<MemberRef> {
-    data_walk(d, group).members
+    data_walk(d, group, Refs::default()).members
 }
 
 /// Every member a definition refers to: definitions, and data types in any of its types.
 pub(crate) fn term_refs(d: &HDef, group: Hash) -> BTreeSet<MemberRef> {
-    term_walk(d, group).members
+    term_walk(d, group, Refs::default()).members
 }
 
 /// The effects a data type's fields mention (H13).
-#[allow(dead_code)] // V7: used by Task 8's deps rows.
+#[allow(dead_code)] // V7: replaced in Task 8 (used by its deps rows).
 pub(crate) fn data_effect_refs(d: &HData, group: Hash) -> BTreeSet<Hash> {
-    data_walk(d, group).effects
+    data_walk(d, group, Refs::with_effects()).effects
 }
 
 /// The effects a definition performs, handles or mentions in its types (H13).
-#[allow(dead_code)] // V7: used by Task 8's deps rows.
+#[allow(dead_code)] // V7: replaced in Task 8 (used by its deps rows).
 pub(crate) fn term_effect_refs(d: &HDef, group: Hash) -> BTreeSet<Hash> {
-    term_walk(d, group).effects
+    term_walk(d, group, Refs::with_effects()).effects
 }
 
 /// What an effect's operations mention: data types and other effects (H13). An effect is its
 /// own group, so nothing in it is `Local`.
-#[allow(dead_code)] // V7: used by Task 8's deps rows.
+#[allow(dead_code)] // V7: replaced in Task 8 (used by its deps rows).
 pub(crate) fn effect_refs(e: &HEffect, group: Hash) -> Refs {
-    let mut out = Refs::default();
+    let mut out = Refs::with_effects();
     for o in &e.ops {
         tys_walk(&o.params, group, &mut out);
         ty_walk(&o.result, group, &mut out);
@@ -169,7 +187,7 @@ fn core_refs(c: &HCore, group: Hash, out: &mut Refs) {
         }
         HCore::Quote(e) | HCore::Splice(e) => core_refs(e, group, out),
         HCore::Op { effect, inst, .. } => {
-            out.effects.insert(*effect);
+            out.effect(*effect);
             tys_walk(inst, group, out);
         }
         HCore::Handle {
@@ -179,7 +197,7 @@ fn core_refs(c: &HCore, group: Hash, out: &mut Refs) {
             clauses,
             ret,
         } => {
-            out.effects.insert(*effect);
+            out.effect(*effect);
             tys_walk(inst, group, out);
             core_refs(body, group, out);
             clauses.iter().for_each(|c| core_refs(c, group, out));
@@ -223,6 +241,11 @@ pub(crate) fn normalize_ty(t: &HTy, group: Hash, map: &HashMap<MemberRef, Member
                 })
                 .collect();
             user.sort_by_key(|l| l.effect);
+            // Two labels that `map` makes one effect merge when their arguments agree (H25).
+            // Ones that don't are both kept: this function has no error path, and its result is
+            // only compared, never encoded, so the old and new versions then compare unequal
+            // and the change is treated as a real one.
+            user.dedup();
             HTy::Row(
                 ls.clone(),
                 user,

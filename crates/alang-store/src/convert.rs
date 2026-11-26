@@ -74,19 +74,26 @@ impl Ctx<'_> {
             })
     }
 
-    /// User labels, sorted by effect hash (H11).
+    /// User labels, sorted by effect hash (H11). Two names of one effect in one row are
+    /// refused (H25; `hash_batch` refuses them first).
     fn labels(&self, user: &[ULabel]) -> R<Vec<HLabel>> {
         let mut out = user
             .iter()
             .map(|l| {
-                Ok(HLabel {
+                let label = HLabel {
                     effect: self.effect_ref(&l.name)?,
                     args: self.tys(&l.args)?,
-                })
+                };
+                Ok((label, &l.name))
             })
             .collect::<R<Vec<_>>>()?;
-        out.sort_by_key(|l| l.effect);
-        Ok(out)
+        out.sort_by_key(|(l, _)| l.effect);
+        if let Some(w) = out.windows(2).find(|w| w[0].0.effect == w[1].0.effect) {
+            let mut names = [w[0].1.clone(), w[1].1.clone()];
+            names.sort();
+            return Err(HashError::DuplicateEffect { names });
+        }
+        Ok(out.into_iter().map(|(l, _)| l).collect())
     }
 
     fn term_ref(&self, name: &str) -> R<TermRef> {

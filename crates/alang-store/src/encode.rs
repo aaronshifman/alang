@@ -360,13 +360,20 @@ impl Enc {
     pub fn def(&mut self, d: &HDef) {
         self.flags(&d.scheme.first_order, &d.scheme.sendable);
         // Task rows only when there are some, so schemes without them keep their bytes (H9).
-        if d.scheme.task_rows.is_empty() {
+        // Sorted and unique, as the decoder requires.
+        assert!(
+            d.scheme.rows < TASK_ROWS_BIT,
+            "too many row variables to encode"
+        );
+        let mut task_rows = d.scheme.task_rows.clone();
+        task_rows.sort_unstable();
+        task_rows.dedup();
+        if task_rows.is_empty() {
             self.u32(d.scheme.rows);
         } else {
-            debug_assert!(d.scheme.rows & TASK_ROWS_BIT == 0);
             self.u32(d.scheme.rows | TASK_ROWS_BIT);
-            self.len(d.scheme.task_rows.len());
-            for j in &d.scheme.task_rows {
+            self.len(task_rows.len());
+            for j in &task_rows {
                 self.u32(*j);
             }
         }

@@ -276,6 +276,21 @@ impl<'a> Dec<'a> {
     }
 
     fn data(&mut self) -> R<HData> {
+        let d = self.data_inner()?;
+        // Mask bits only for parameters that exist, and every constructor quantifies exactly
+        // the row parameters (H10).
+        let in_range = d.params >= 32 || d.row_params >> d.params == 0;
+        if !in_range
+            || d.ctors
+                .iter()
+                .any(|c| c.row_vars != d.row_params.count_ones())
+        {
+            return Err(DecodeError("bad row parameters".into()));
+        }
+        Ok(d)
+    }
+
+    fn data_inner(&mut self) -> R<HData> {
         let legacy = self.legacy;
         Ok(HData {
             params: self.u32()?,
@@ -365,8 +380,9 @@ impl<'a> Dec<'a> {
         }
     }
 
+    /// An effect has at least one operation, each named once.
     fn effect(&mut self) -> R<HEffect> {
-        Ok(HEffect {
+        let e = HEffect {
             params: self.u32()?,
             ops: self.many(|d| {
                 Ok(HOp {
@@ -375,7 +391,13 @@ impl<'a> Dec<'a> {
                     result: d.ty()?,
                 })
             })?,
-        })
+        };
+        let mut names: Vec<&str> = e.ops.iter().map(|o| o.name.as_str()).collect();
+        names.sort_unstable();
+        if names.is_empty() || names.windows(2).any(|w| w[0] == w[1]) {
+            return Err(DecodeError("bad effect".into()));
+        }
+        Ok(e)
     }
 }
 

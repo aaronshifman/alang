@@ -222,7 +222,7 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
                 params,
                 // Bit i of the mask: parameter i is a row (H10).
                 row_params: (0..d.params)
-                    .map(|i| i < 32 && d.row_params >> i & 1 == 1)
+                    .map(|i| i < 32 && (d.row_params >> i) & 1 == 1)
                     .collect(),
                 ctors,
                 first_order: row.first_order,

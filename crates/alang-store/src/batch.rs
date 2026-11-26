@@ -1,6 +1,7 @@
 //! Hashing a whole checked batch.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use alang_syntax::TopLevel;
 use alang_types::{Checked, Core, Ty};
@@ -42,6 +43,57 @@ pub enum HashError {
     Unfinalized,
     /// `forms` and `checked` disagree: `forms` names something `checked` does not contain.
     Inconsistent(String),
+    /// Two effect names the batch defines or mentions together that the checker sees as
+    /// different effects but that hash the same (H25): handlers could not tell them apart.
+    /// Sorted.
+    DuplicateEffect { names: [String; 2] },
+}
+
+/// The hint of `store.duplicate_effect` (H25).
+pub(crate) const DUPLICATE_EFFECT_HINT: &str =
+    "they are the same effect by content: use one name, or make their operations differ";
+
+/// A resolver that records the effect names it resolves, so `hash_batch` can check that the
+/// effects a batch mentions are distinct by hash (H25).
+struct Recording<'a> {
+    inner: &'a dyn Resolve,
+    effects: RefCell<BTreeMap<String, Hash>>,
+}
+
+impl Resolve for Recording<'_> {
+    fn data(&self, name: &str) -> Option<(Hash, u32)> {
+        self.inner.data(name)
+    }
+
+    fn term(&self, name: &str) -> Option<(Hash, u32)> {
+        self.inner.term(name)
+    }
+
+    fn effect(&self, name: &str) -> Option<Hash> {
+        let h = self.inner.effect(name)?;
+        self.effects.borrow_mut().insert(name.to_string(), h);
+        Some(h)
+    }
+}
+
+/// Fails if two of `names` share a hash (H25).
+fn distinct_effects<'a>(
+    names: impl IntoIterator<Item = (&'a String, &'a Hash)>,
+) -> Result<(), HashError> {
+    let mut by_hash: BTreeMap<Hash, &String> = BTreeMap::new();
+    for (n, h) in names {
+        match by_hash.get(h) {
+            Some(other) if *other != n => {
+                let mut names = [(*other).clone(), n.clone()];
+                names.sort();
+                return Err(HashError::DuplicateEffect { names });
+            }
+            _ => {
+                by_hash.insert(*h, n);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A hashed batch: its groups in dependency order, and where each name it defines lives.
@@ -65,6 +117,11 @@ pub fn hash_batch(
     forms: &[TopLevel],
     external: &dyn Resolve,
 ) -> Result<HashedBatch, HashError> {
+    let recording = Recording {
+        inner: external,
+        effects: RefCell::new(BTreeMap::new()),
+    };
+    let external: &dyn Resolve = &recording;
     let data_names: Vec<String> = forms
         .iter()
         .filter_map(|f| match f {
@@ -168,6 +225,14 @@ pub fn hash_batch(
         data_groups.push(group);
     }
 
+    // Effects the batch defines are defined together, so they must differ by hash (H25).
+    distinct_effects(
+        effect_names
+            .iter()
+            .map(|n| (n, &effect_map[n]))
+            .chain(recording.effects.borrow().iter()),
+    )?;
+
     // Definitions, likewise.
     let term_names: Vec<String> = checked.defs.iter().map(|d| d.name.clone()).collect();
     let term_deps: Vec<Vec<usize>> = checked
@@ -207,6 +272,14 @@ pub fn hash_batch(
         }
         term_groups.push(group);
     }
+
+    // ... and so must every effect it mentions (H25).
+    distinct_effects(
+        effect_names
+            .iter()
+            .map(|n| (n, &effect_map[n]))
+            .chain(recording.effects.borrow().iter()),
+    )?;
 
     Ok(HashedBatch {
         data_names: data_names

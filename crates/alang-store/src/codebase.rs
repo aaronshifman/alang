@@ -149,8 +149,28 @@ fn refuse_effects(code: &[TopLevel]) -> Res<()> {
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
-fn hash_error(e: HashError) -> Diagnostic {
-    internal(format!("{e:?}"))
+fn hash_error(e: HashError, forms: &[TopLevel]) -> Diagnostic {
+    match e {
+        HashError::DuplicateEffect { names } => {
+            // At the later of the two that the batch defines, else at the batch's first form.
+            let at = forms
+                .iter()
+                .rev()
+                .find(|f| names.iter().any(|n| n == f.name()))
+                .or(forms.first())
+                .map_or("", |f| f.name());
+            Diagnostic::new(
+                "store.duplicate_effect",
+                format!(
+                    "effects `{}` and `{}` are the same effect by content",
+                    names[0], names[1]
+                ),
+            )
+            .at_path(&AstPath::root(at))
+            .hint(crate::batch::DUPLICATE_EFFECT_HINT)
+        }
+        e => internal(format!("{e:?}")),
+    }
 }
 
 fn data_head(name: &str, params: usize) -> String {
@@ -252,7 +272,7 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
     let Some((checked_data, hashed_data)) = staged else {
         let checked = check_program(&view.env, &forms)
             .map_err(|ds| crate::resolve::with_std_hints(&view.env, ds))?;
-        let batch = hash_batch(&checked, &forms, &view).map_err(|e| one(hash_error(e)))?;
+        let batch = hash_batch(&checked, &forms, &view).map_err(|e| one(hash_error(e, &forms)))?;
         return Ok(Prepared {
             forms,
             checked,
@@ -264,7 +284,7 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
     crate::view::share_data(&mut view, checked_data.env, &hashed_data, &mounts);
     let checked = check_program(&view.env, &code)
         .map_err(|ds| crate::resolve::with_std_hints(&view.env, ds))?;
-    let mut batch = hash_batch(&checked, &code, &view).map_err(|e| one(hash_error(e)))?;
+    let mut batch = hash_batch(&checked, &code, &view).map_err(|e| one(hash_error(e, &forms)))?;
     batch.data_names = hashed_data.data_names;
     batch.data_groups = hashed_data.data_groups;
     Ok(Prepared {

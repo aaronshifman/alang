@@ -11,7 +11,7 @@ use alang_check::{CheckConfig, CheckResult, Evidence, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, Evaluated, Halt, Prepared, expansion, prepare_eval};
 use alang_store::{HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem};
 use alang_syntax::{Diagnostic, parse_eval};
-use alang_types::{check_expr, type_text};
+use alang_types::type_text;
 use rmcp::schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -840,7 +840,7 @@ pub fn type_of(st: &mut State, p: TypeofParams) -> Reply {
     let (d, e) = parse_eval(&p.expr).map_err(one)?;
     let cx = st.cb.eval_context().map_err(one)?;
     let e = cx.resolve_expr(&d, &e)?;
-    let checked = check_expr(cx.env(), &e)?;
+    let checked = cx.check_expr(&e)?;
     Ok(json!({ "type": type_text(&checked.scheme.to_surface()) }))
 }
 

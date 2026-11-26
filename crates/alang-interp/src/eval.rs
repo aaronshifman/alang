@@ -5,7 +5,7 @@ use std::time::Instant;
 use alang_lower::Program;
 use alang_store::{Codebase, HDef};
 use alang_syntax::{AstPath, Diagnostic, parse_eval};
-use alang_types::{check_expr, type_text};
+use alang_types::type_text;
 
 use crate::budget::{Budget, Config, Fault};
 use crate::expand::{Expansions, Phase, prepare};
@@ -82,7 +82,7 @@ pub fn prepare_eval(
     let (directives, e) = parse_eval(src).map_err(|d| vec![d])?;
     let cx = cb.eval_context().map_err(|d| vec![d])?;
     let e = cx.resolve_expr(&directives, &e)?;
-    let checked = check_expr(cx.env(), &e)?;
+    let checked = cx.check_expr(&e)?;
     let type_text = type_text(&checked.scheme.to_surface());
     let def = cx.convert(&checked).map_err(|d| vec![d])?;
     // One budget for everything: expanding splices, running the program and showing its value.

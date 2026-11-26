@@ -753,3 +753,45 @@ fn fs_shells_work() {
     );
     drop(w);
 }
+
+/// An unknown name std has is hinted at the std name and the `use` that reaches it, through
+/// every MCP tool that checks code (plan Task 9); written as the hint says, it works.
+#[test]
+fn unknown_std_names_are_hinted() {
+    let tmp = TempDir(std::env::temp_dir().join(format!(
+        "alang-std-unknown_std_names_are_hinted-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tmp.0);
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    let w = Worker::open(tmp.0.join("code.db")).unwrap();
+    let call = |tool: &'static str, input: Value| {
+        w.call_blocking(move |st| tools::dispatch(st, tool, input))
+    };
+    let hint = |tool: &'static str, input: Value| -> String {
+        let ds = call(tool, input).expect_err(tool);
+        assert_eq!(ds[0].code, "resolve.unknown_var", "{ds:#?}");
+        ds[0].hint.clone().unwrap_or_default()
+    };
+    let want = "std has `lib.std.string.split`: add `(use std.string)` and write `split`";
+    let bad = "(def g (fn (s) (string-split s \",\")))";
+    assert_eq!(hint("define", json!({"source": bad})), want);
+    assert_eq!(
+        hint("typeof", json!({"expr": "(string-split \"a,b\" \",\")"})),
+        want
+    );
+    assert_eq!(
+        hint("eval", json!({"expr": "(string-split \"a,b\" \",\")"})),
+        want
+    );
+    call(
+        "define",
+        json!({"source": "(use std.string) (def g (fn (s) (split s \",\")))"}),
+    )
+    .unwrap_or_else(|ds| panic!("define: {ds:#?}"));
+    assert_eq!(hint("update", json!({"name": "g", "source": bad})), want);
+    let r =
+        call("eval", json!({"expr": "(g \"a,b\")"})).unwrap_or_else(|ds| panic!("eval: {ds:#?}"));
+    assert_eq!(r["value"], "(Cons \"a\" (Cons \"b\" (Nil)))", "{r}");
+    drop(w);
+}

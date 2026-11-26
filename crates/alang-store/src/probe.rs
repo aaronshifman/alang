@@ -5,8 +5,8 @@ use alang_syntax::{
     AstPath, DefDecl, Diagnostic, Expr, Form, Lit, TopLevel, parse_eval, parse_forms,
 };
 use alang_types::{
-    CheckedDef, Labels, Scheme, Ty, Watched, check_expr_at, check_expr_watching, check_program,
-    check_program_watching, type_text,
+    CheckedDef, Env, Labels, Scheme, Ty, Watched, check_expr_at, check_expr_watching,
+    check_program, check_program_watching, type_text,
 };
 
 use crate::codebase::Codebase;
@@ -451,6 +451,14 @@ fn check(
     at: Option<&AstPath>,
 ) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
     let env = cx.env();
+    check_unhinted(env, code, at).map_err(|ds| crate::resolve::with_std_hints(env, ds))
+}
+
+fn check_unhinted(
+    env: &Env,
+    code: &Checkable,
+    at: Option<&AstPath>,
+) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
     match code {
         Checkable::Def(d) => {
             let forms = [TopLevel::Def(DefDecl {

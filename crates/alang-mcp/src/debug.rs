@@ -19,7 +19,6 @@ use alang_interp::debug::{
 use alang_interp::{Budget, CapturedIo, Config, Halt, Link, Phase, prepare, prepare_extension};
 use alang_store::{HDef, ProbeAt};
 use alang_syntax::{Diagnostic, parse_eval};
-use alang_types::check_expr;
 use serde_json::{Value, json};
 
 use crate::tools::{
@@ -477,7 +476,7 @@ fn prepare_start(
             let (d, e) = parse_eval(expr).map_err(one)?;
             let cx = st.cb.eval_context().map_err(one)?;
             let e = cx.resolve_expr(&d, &e)?;
-            let checked = check_expr(cx.env(), &e)?;
+            let checked = cx.check_expr(&e)?;
             let def = cx.convert(&checked).map_err(one)?;
             // Splices expand as eval's do.
             let prog = prepare(

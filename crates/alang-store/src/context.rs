@@ -50,6 +50,13 @@ impl EvalContext {
             .map_err(at_expr)
     }
 
+    /// Checks `e`, resolved by `resolve_expr`, as an `eval`/`typeof` expression. Unknown names
+    /// std has are hinted at the std name (`alang_types::check_expr` plus that).
+    pub fn check_expr(&self, e: &Expr) -> Result<CheckedDef, Vec<Diagnostic>> {
+        alang_types::check_expr(self.env(), e)
+            .map_err(|ds| crate::resolve::with_std_hints(self.env(), ds))
+    }
+
     /// Converts an expression checked against `env()` (an anonymous, non-recursive definition)
     /// to the hashed IR.
     pub fn convert(&self, d: &CheckedDef) -> Result<HDef, Diagnostic> {

@@ -235,7 +235,8 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
         Err(_) => None,
     };
     let Some((checked_data, hashed_data)) = staged else {
-        let checked = check_program(&view.env, &forms)?;
+        let checked = check_program(&view.env, &forms)
+            .map_err(|ds| crate::resolve::with_std_hints(&view.env, ds))?;
         let batch = hash_batch(&checked, &forms, &view).map_err(|e| one(hash_error(e)))?;
         return Ok(Prepared {
             forms,
@@ -246,7 +247,8 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
     let mounts = crate::view::mounts(conn).map_err(one)?;
     // Diagnostics about the code name a shared type by its canonical name.
     crate::view::share_data(&mut view, checked_data.env, &hashed_data, &mounts);
-    let checked = check_program(&view.env, &code)?;
+    let checked = check_program(&view.env, &code)
+        .map_err(|ds| crate::resolve::with_std_hints(&view.env, ds))?;
     let mut batch = hash_batch(&checked, &code, &view).map_err(|e| one(hash_error(e)))?;
     batch.data_names = hashed_data.data_names;
     batch.data_groups = hashed_data.data_groups;

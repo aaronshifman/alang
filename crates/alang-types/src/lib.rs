@@ -40,6 +40,6 @@ pub use program::{
 };
 pub use property::{Sizes, ctor_fields, generatable, ints, property_params};
 pub use refines::{Position, Refined, elaborate_refines};
-pub use suggest::suggest;
+pub use suggest::{edit_distance, suggest};
 pub use ty::{LocalMark, Scheme, SchemeVar, TvId, Tvs, Ty, letter_name, subst_gen, subst_scheme};
 pub use unify::{ConInfo, UnifyError};

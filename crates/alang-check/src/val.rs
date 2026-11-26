@@ -13,6 +13,7 @@ pub enum Val {
     Float(f64),
     Char(char),
     Str(String),
+    Bytes(Vec<u8>),
     Array(Vec<Val>),
     /// A constructor of the data type `ty` (group, member), by name.
     Ctor {
@@ -42,6 +43,7 @@ impl Val {
             Val::Float(x) => alang_interp::structural::float_text(*x),
             Val::Char(c) => Sexpr::Char(*c).to_string(),
             Val::Str(s) => Sexpr::Str(s.clone()).to_string(),
+            Val::Bytes(b) => alang_syntax::bytes_text(b),
             Val::Array(xs) => list("array", xs),
             Val::Ctor { name, args, .. } => list(name, args),
         }
@@ -55,6 +57,7 @@ impl Val {
             Val::Float(x) => json!({ "float": x.to_bits() }),
             Val::Char(c) => json!({ "char": c.to_string() }),
             Val::Str(s) => json!({ "str": s }),
+            Val::Bytes(b) => json!({ "bytes": hex(b) }),
             Val::Array(xs) => json!({ "array": xs.iter().map(Val::to_json).collect::<Vec<_>>() }),
             Val::Ctor { ty, name, args } => json!({
                 "ctor": name,
@@ -106,8 +109,26 @@ impl Val {
         if let Some(s) = v.get("str") {
             return s.as_str().map(|s| Val::Str(s.to_string()));
         }
+        if let Some(h) = v.get("bytes") {
+            return unhex(h.as_str()?).map(Val::Bytes);
+        }
         v.get("array").and_then(many).map(Val::Array)
     }
+}
+
+fn hex(bs: &[u8]) -> String {
+    bs.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The bytes `hex` wrote; `None` unless `s` is an even number of hex digits.
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// A property's inputs as remembered in the codebase.
@@ -118,4 +139,35 @@ pub fn args_json(args: &[Val]) -> String {
 pub fn args_from_json(s: &str) -> Option<Vec<Val>> {
     let v: Value = serde_json::from_str(s).ok()?;
     v.as_array()?.iter().map(Val::from_json).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_round_trip_through_json_and_show_as_literals() {
+        for bs in [vec![], vec![0x00, 0xab, 0xff, 0x10]] {
+            let v = Val::Bytes(bs);
+            assert_eq!(Val::from_json(&v.to_json()), Some(v.clone()));
+            let args = args_json(std::slice::from_ref(&v));
+            assert_eq!(args_from_json(&args), Some(vec![v]));
+        }
+        let v = Val::Bytes(vec![0x01, 0xAB]);
+        assert_eq!(v.to_json(), json!({ "bytes": "01ab" }));
+        assert_eq!(v.source(), "#x\"01ab\"");
+        assert_eq!(
+            Val::from_json(&json!({ "bytes": "01AB" })),
+            Some(Val::Bytes(vec![0x01, 0xab]))
+        );
+        for bad in [
+            json!({ "bytes": "0" }),
+            json!({ "bytes": "+1" }),
+            json!({ "bytes": "zz" }),
+            json!({ "bytes": 5 }),
+            json!({ "bytes": "é" }),
+        ] {
+            assert_eq!(Val::from_json(&bad), None, "{bad}");
+        }
+    }
 }

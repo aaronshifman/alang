@@ -25,6 +25,8 @@ pub enum Obj {
         fields: Vec<Word>,
     },
     Str(String),
+    /// An immutable byte string (B1): a leaf, like `Str`.
+    Bytes(Vec<u8>),
     Float(f64),
     Array(Vec<Word>),
     Ref(Word),
@@ -83,13 +85,14 @@ pub struct Heap {
 
 impl Obj {
     /// This object's approximate size in words: a header, plus its fields or elements, or its
-    /// bytes / 8 for a string.
+    /// bytes / 8 for a string or byte string.
     pub fn words(&self) -> usize {
         1 + match self {
             Obj::Ctor { fields: ws, .. } | Obj::Array(ws) | Obj::Closure { captured: ws, .. } => {
                 ws.len()
             }
             Obj::Str(s) => s.len().div_ceil(8),
+            Obj::Bytes(b) => b.len().div_ceil(8),
             Obj::Float(_) | Obj::Ref(_) | Obj::Task { .. } | Obj::Mutex(_) => 1,
             Obj::Code(_) => 3,
             Obj::Scope(_) | Obj::Cont(_) => 0,
@@ -106,7 +109,7 @@ impl Obj {
             Obj::Ref(w) | Obj::Mutex(w) => out.push(*w),
             Obj::Task { result, .. } => out.extend(result.iter().copied()),
             Obj::Chan(c) => out.extend(c.buf.iter().copied()),
-            Obj::Str(_) | Obj::Float(_) | Obj::Code(_) | Obj::Scope(_) | Obj::Cont(_) => {}
+            Obj::Str(_) | Obj::Bytes(_) | Obj::Float(_) | Obj::Code(_) | Obj::Scope(_) | Obj::Cont(_) => {}
         }
     }
 }

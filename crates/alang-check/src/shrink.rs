@@ -98,6 +98,23 @@ fn pass(g: &Gen, p: Pass, t: &Ty, v: &Val, max: usize) -> Vec<Val> {
                     .map(|c| Val::Str(c.into_iter().collect())),
             );
         }
+        Val::Bytes(bs) if structural => {
+            out.extend(shorter(bs).into_iter().map(Val::Bytes));
+        }
+        Val::Bytes(bs) => {
+            // Each of the first bytes lower: to 0, halved, one less.
+            for (i, &b) in bs.iter().enumerate().take(16) {
+                let mut seen = Vec::new();
+                for c in [0, b / 2, b.wrapping_sub(1)] {
+                    if c < b && !seen.contains(&c) {
+                        seen.push(c);
+                        let mut ys = bs.clone();
+                        ys[i] = c;
+                        out.push(Val::Bytes(ys));
+                    }
+                }
+            }
+        }
         Val::Array(xs) => {
             if structural {
                 out.extend(shorter(xs).into_iter().map(Val::Array));
@@ -149,8 +166,8 @@ fn pass(g: &Gen, p: Pass, t: &Ty, v: &Val, max: usize) -> Vec<Val> {
 }
 
 /// Smaller candidates for `v` of type `t`, most promising first: structural ones (smallest
-/// value, subterms, shorter strings and arrays, anywhere inside), then scalar ones (ints and
-/// floats nearer zero, anywhere inside). Each pass is capped, so the list stays bounded.
+/// value, subterms, shorter strings, byte strings and arrays, anywhere inside), then scalar ones
+/// (ints, floats and bytes nearer zero, anywhere inside). Each pass is capped, so the list stays bounded.
 pub fn candidates(g: &Gen, t: &Ty, v: &Val) -> Vec<Val> {
     let mut out = pass(g, Pass::Structural, t, v, PASS_CAP);
     out.extend(pass(g, Pass::Scalar, t, v, PASS_CAP));
@@ -305,6 +322,43 @@ mod tests {
             &mut |a| matches!(&a[0], Val::Str(s) if s.contains('x')),
         );
         assert_eq!(out, vec![Val::Str("x".into())]);
+    }
+
+    #[test]
+    fn bytes_shrink_shorter_then_lower() {
+        let e = Env::new();
+        let g = Gen::new(&e, &AnyData, &roots());
+        let v = Val::Bytes(vec![0x80, 0x05]);
+        let structural = pass(&g, Pass::Structural, &Ty::bytes(), &v, PASS_CAP);
+        assert_eq!(structural[0], Val::Bytes(vec![]));
+        assert!(structural.contains(&Val::Bytes(vec![0x05])));
+        let scalar = pass(&g, Pass::Scalar, &Ty::bytes(), &v, PASS_CAP);
+        let b = |xs: &[u8]| Val::Bytes(xs.to_vec());
+        assert_eq!(
+            scalar,
+            [
+                b(&[0x00, 0x05]),
+                b(&[0x40, 0x05]),
+                b(&[0x7f, 0x05]),
+                b(&[0x80, 0x00]),
+                b(&[0x80, 0x02]),
+                b(&[0x80, 0x04]),
+            ]
+        );
+        // A zero byte offers nothing, and 1 offers only 0.
+        assert_eq!(
+            pass(&g, Pass::Scalar, &Ty::bytes(), &b(&[0, 1]), PASS_CAP),
+            [b(&[0, 0])]
+        );
+        // Shrinking a failing input finds the byte that matters.
+        let out = shrink(
+            &g,
+            &[Ty::bytes()],
+            vec![b(&[9, 0xff, 3])],
+            1000,
+            &mut |a| matches!(&a[0], Val::Bytes(bs) if bs.iter().any(|&x| x > 0x10)),
+        );
+        assert_eq!(out, vec![b(&[0x11])]);
     }
 
     #[test]

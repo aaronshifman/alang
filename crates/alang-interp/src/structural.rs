@@ -71,6 +71,9 @@ pub fn compare(
                 } else {
                     match (h.get(a), h.get(b)) {
                         (Some(Obj::Str(x)), Some(Obj::Str(y))) => x.as_bytes().cmp(y.as_bytes()),
+                        (Some(Obj::Bytes(x)), Some(Obj::Bytes(y))) => {
+                            x.as_slice().cmp(y.as_slice())
+                        }
                         (Some(Obj::Float(x)), Some(Obj::Float(y))) => x.total_cmp(y),
                         (Some(Obj::Array(x)), Some(Obj::Array(y))) => {
                             stack.push(Item::Len(x.len(), y.len()));
@@ -151,6 +154,12 @@ pub fn hash(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<i6
                     f.word(6);
                     f.word(s.len() as u64);
                     f.bytes(s.as_bytes());
+                }
+                Some(Obj::Bytes(bs)) => {
+                    // Tag 11, not String's 6: `#x"61"` and `"a"` hash differently.
+                    f.word(11);
+                    f.word(bs.len() as u64);
+                    f.bytes(bs);
                 }
                 Some(Obj::Float(x)) => {
                     f.word(7);
@@ -275,6 +284,7 @@ fn show_limited(
                     open(&mut stack, fields, ")");
                 }
                 Some(Obj::Str(s)) => out.push_str(&Sexpr::Str(s.clone()).to_string()),
+                Some(Obj::Bytes(bs)) => out.push_str(&alang_syntax::bytes_text(bs)),
                 Some(Obj::Float(x)) => out.push_str(&float_text(*x)),
                 Some(Obj::Array(xs)) => {
                     out.push_str("(array");
@@ -448,6 +458,38 @@ mod tests {
         let nz = h.alloc(Obj::Float(-0.0));
         assert!(!eq(&h, &prog(), z, nz, &mut budget()).unwrap());
         assert!(eq(&h, &prog(), a, b, &mut budget()).unwrap());
+    }
+
+    #[test]
+    fn bytes_compare_hash_and_show() {
+        use Ordering::*;
+        let mut h = Heap::new();
+        let prog = prog();
+        let mut b = budget();
+        let mk = |h: &mut Heap, xs: &[u8]| h.alloc(Obj::Bytes(xs.to_vec()));
+        let e = mk(&mut h, &[]);
+        let a = mk(&mut h, &[0x01]);
+        let a2 = mk(&mut h, &[0x01]);
+        let ab = mk(&mut h, &[0x01, 0x00]);
+        let hi = mk(&mut h, &[0xff]);
+        let s = h.alloc(Obj::Str("a".into()));
+        let x61 = mk(&mut h, &[0x61]);
+        assert_eq!(compare(&h, &prog, e, a, &mut b).unwrap(), Less);
+        assert_eq!(compare(&h, &prog, a, ab, &mut b).unwrap(), Less); // a proper prefix first
+        assert_eq!(compare(&h, &prog, ab, hi, &mut b).unwrap(), Less); // unsigned: 0xff is high
+        assert_eq!(compare(&h, &prog, hi, ab, &mut b).unwrap(), Greater);
+        assert!(eq(&h, &prog, a, a2, &mut b).unwrap());
+        assert!(!eq(&h, &prog, a, ab, &mut b).unwrap());
+        assert_eq!(
+            hash(&h, &prog, a, &mut b).unwrap(),
+            hash(&h, &prog, a2, &mut b).unwrap()
+        );
+        assert_ne!(
+            hash(&h, &prog, x61, &mut b).unwrap(),
+            hash(&h, &prog, s, &mut b).unwrap()
+        );
+        assert_eq!(show(&h, &prog, ab, &mut b).unwrap(), "#x\"0100\"");
+        assert_eq!(show(&h, &prog, e, &mut b).unwrap(), "#x\"\"");
     }
 
     #[test]

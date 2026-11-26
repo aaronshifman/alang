@@ -11,6 +11,8 @@ use crate::val::Val;
 
 pub const EDGE_INTS: [i64; 5] = [0, 1, -1, INT_MIN, INT_MAX];
 const EDGE_FLOATS: [f64; 5] = [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+/// The bytes generated more often than chance, and the ones byte strings are enumerated over.
+pub const EDGE_BYTES: [u8; 5] = [0x00, 0x01, 0x7f, 0x80, 0xff];
 /// Non-ASCII characters, so byte-offset string handling gets exercised.
 const WIDE_CHARS: [char; 5] = ['é', 'ß', 'λ', '中', '😀'];
 
@@ -94,6 +96,20 @@ impl<'a> Gen<'a> {
                 "String" => {
                     let len = rng.range(0, s) as usize;
                     Ok(Val::Str((0..len).map(|_| self.char(rng)).collect()))
+                }
+                "Bytes" => {
+                    let len = rng.range(0, s) as usize;
+                    Ok(Val::Bytes(
+                        (0..len)
+                            .map(|_| {
+                                if rng.chance(1, 4) {
+                                    EDGE_BYTES[rng.below(5) as usize]
+                                } else {
+                                    rng.below(256) as u8
+                                }
+                            })
+                            .collect(),
+                    ))
                 }
                 "Array" => {
                     // Elements with no finite value leave only the empty array.
@@ -192,6 +208,7 @@ impl<'a> Gen<'a> {
                 "Float" => Some(Val::Float(0.0)),
                 "Char" => Some(Val::Char('a')),
                 "String" => Some(Val::Str(String::new())),
+                "Bytes" => Some(Val::Bytes(Vec::new())),
                 "Array" => Some(Val::Array(Vec::new())),
                 _ => {
                     let ty = self.resolve.data(n)?;
@@ -244,6 +261,7 @@ mod tests {
             list(Ty::int()),
             list(Ty::string()),
             list(Ty::float()),
+            list(Ty::bytes()),
             Ty::app("Expr", vec![Ty::int()]),
             Ty::app("Expr", vec![Ty::bool()]),
             Ty::app("Tree", vec![Ty::int()]),
@@ -497,6 +515,31 @@ mod tests {
             "(Lit 0)"
         );
         assert_eq!(g.minimal(&Ty::string()).unwrap(), Val::Str(String::new()));
+        assert_eq!(g.minimal(&Ty::bytes()), Some(Val::Bytes(Vec::new())));
+    }
+
+    #[test]
+    fn bytes_stay_within_the_size_and_include_edges() {
+        let e = Env::new();
+        let g = Gen::new(&e, &AnyData, &roots());
+        let mut rng = Rng::new(5);
+        let (mut edges, mut others, mut longest) = (0, 0, 0);
+        for _ in 0..200 {
+            let Val::Bytes(bs) = g.value(&mut rng, &Ty::bytes(), 10).unwrap() else {
+                panic!()
+            };
+            assert!(bs.len() <= 10, "{bs:?}");
+            longest = longest.max(bs.len());
+            for b in bs {
+                if EDGE_BYTES.contains(&b) {
+                    edges += 1;
+                } else {
+                    others += 1;
+                }
+            }
+        }
+        assert_eq!(longest, 10);
+        assert!(edges > 0 && others > 0, "{edges} edges, {others} others");
     }
 
     #[test]
@@ -508,6 +551,7 @@ mod tests {
             Ty::app("List", vec![Ty::float()]),
             Ty::app("Array", vec![Ty::char()]),
             Ty::app("Expr", vec![Ty::bool()]),
+            Ty::app("List", vec![Ty::bytes()]),
         ] {
             let args: Vec<Val> = (0..10).map(|_| g.value(&mut rng, &t, 8).unwrap()).collect();
             let back = crate::val::args_from_json(&crate::val::args_json(&args)).unwrap();

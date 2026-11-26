@@ -124,7 +124,7 @@ fn data_parts(t: &Ty, out: &mut Vec<Ty>) {
     if let Ty::Con(n, args) = t {
         match n.as_str() {
             "Array" => data_parts(&args[0], out),
-            "Int" | "Float" | "Bool" | "Char" | "String" | "Unit" | "Ref" | "Code" => {}
+            "Int" | "Float" | "Bool" | "Char" | "String" | "Bytes" | "Unit" | "Ref" | "Code" => {}
             _ => out.push(t.clone()),
         }
     }
@@ -193,7 +193,9 @@ impl<'e> Sizes<'e> {
             Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) => Some(0),
             Ty::Fun(..) | Ty::Row(..) | Ty::RowGen(_) => None,
             Ty::Con(n, _) => match n.as_str() {
-                "Int" | "Float" | "Bool" | "Char" | "String" | "Unit" | "Array" => Some(0),
+                "Int" | "Float" | "Bool" | "Char" | "String" | "Bytes" | "Unit" | "Array" => {
+                    Some(0)
+                }
                 "Ref" | "Code" => None,
                 _ => self.heights.get(&ints(t)).copied().flatten(),
             },

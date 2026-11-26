@@ -105,6 +105,10 @@ impl Ty {
         Ty::con("String")
     }
 
+    pub fn bytes() -> Ty {
+        Ty::con("Bytes")
+    }
+
     pub fn unit() -> Ty {
         Ty::con("Unit")
     }

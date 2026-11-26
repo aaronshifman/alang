@@ -12,7 +12,7 @@ pub use path::AstPath;
 
 mod sexpr;
 
-pub use sexpr::{Sexpr, format_float};
+pub use sexpr::{Sexpr, bytes_text, format_float};
 
 mod floattext;
 

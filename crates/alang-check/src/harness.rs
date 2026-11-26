@@ -185,6 +185,7 @@ pub(crate) fn word(heap: &mut Heap, ctors: &CtorIds, v: &Val) -> Result<Word, Fa
         Val::Char(c) => Word::char(*c),
         Val::Float(x) => heap.alloc(Obj::Float(*x)),
         Val::Str(s) => heap.alloc(Obj::Str(s.clone())),
+        Val::Bytes(b) => heap.alloc(Obj::Bytes(b.clone())),
         Val::Array(xs) => {
             let ws = xs
                 .iter()

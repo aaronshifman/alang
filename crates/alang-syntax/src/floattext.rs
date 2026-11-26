@@ -1,5 +1,6 @@
-//! The text `string->float` accepts (B1 spec §3): a float literal as the reader reads it, an
-//! integer, an exponent without a fraction, or `nan`, `inf`, `-inf`. The native runtime's
+//! The text `string->float` accepts (B1 spec §3): the reader's float syntax without its
+//! finiteness check (so `1e999` is `inf`), an integer, an exponent without a fraction, or `nan`,
+//! `inf`, `-inf`. The native runtime's
 //! `float_grammar` (added later) mirrors `is_float_text` exactly.
 
 fn digits(s: &str) -> bool {

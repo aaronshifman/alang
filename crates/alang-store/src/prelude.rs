@@ -152,7 +152,7 @@ pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
 
 /// Built-in types added after images may have been written (C2). A current data type with one of
 /// these names would clash with it.
-const LATE_BUILTIN_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex"];
+const LATE_BUILTIN_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex", "Bytes"];
 
 /// `Err` when a current data type has the name of a late built-in type. Cheap (one query), so
 /// it runs on every open.

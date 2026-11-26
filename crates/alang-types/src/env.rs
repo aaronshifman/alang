@@ -159,6 +159,7 @@ pub const BUILTIN_TYPES: &[(&str, usize)] = &[
     ("Bool", 0),
     ("Char", 0),
     ("String", 0),
+    ("Bytes", 0),
     ("Unit", 0),
     ("Array", 1),
     ("Ref", 1),

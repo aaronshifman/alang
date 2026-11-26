@@ -223,3 +223,24 @@ fn opening_an_image_with_a_concurrency_type_name_fails() {
     assert!(d.message.contains("`Chan`"), "{}", d.message);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn opening_an_image_with_a_bytes_type_name_fails() {
+    let (dir, path) = temp_path("bytes");
+    {
+        let mut c = Codebase::open(&path).unwrap();
+        c.define("(data Blob (Blob Int))").unwrap();
+    }
+    // Simulate an image written before `Bytes` was a built-in type.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE names SET name = 'Bytes' WHERE name = 'Blob'", [])
+        .unwrap();
+    drop(conn);
+    let d = match Codebase::open(&path) {
+        Ok(_) => panic!("opened an image that defines `Bytes`"),
+        Err(d) => d,
+    };
+    assert_eq!(d.code, "store.prelude_conflict");
+    assert!(d.message.contains("`Bytes`"), "{}", d.message);
+    let _ = std::fs::remove_dir_all(&dir);
+}

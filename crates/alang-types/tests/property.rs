@@ -52,6 +52,8 @@ fn generatable_types() {
     let ok = |t: Ty| assert_eq!(generatable(&e, std::slice::from_ref(&t)), Ok(()), "{t:?}");
     ok(list(Ty::int()));
     ok(Ty::app("Array", vec![list(Ty::string())]));
+    ok(Ty::bytes());
+    ok(list(Ty::bytes()));
     ok(Ty::app("Tree", vec![Ty::app("Tree", vec![Ty::int()])]));
     ok(Ty::app("Rose", vec![Ty::int()]));
     ok(Ty::con("A"));

@@ -24,6 +24,9 @@ use crate::val::Val;
 /// The characters strings are enumerated over; a char's size is its index.
 pub const ALPHABET: [char; 5] = ['a', 'b', ' ', '0', 'é'];
 
+/// The bytes byte strings are enumerated over; a byte's size is its index.
+pub const BYTE_ALPHABET: [u8; 5] = crate::generate::EDGE_BYTES;
+
 /// Every float in a scope, all of size 0.
 pub const EDGE_FLOATS: [f64; 7] = [
     0.0,
@@ -60,6 +63,13 @@ fn char_size(c: char) -> u32 {
         .map_or(u32::MAX, |i| i as u32)
 }
 
+fn byte_size(b: u8) -> u32 {
+    BYTE_ALPHABET
+        .iter()
+        .position(|a| *a == b)
+        .map_or(u32::MAX, |i| i as u32)
+}
+
 fn len32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -74,6 +84,7 @@ fn above(sizes: impl Iterator<Item = u32>) -> u32 {
 /// - an int `i`: `|i|`, except `INT_MIN` and `INT_MAX`, which have size 1;
 /// - a char: its index in [`ALPHABET`];
 /// - a string: the larger of its length and 1 + its largest char's size (0 when empty);
+/// - a byte string: likewise, with a byte's size its index in [`BYTE_ALPHABET`];
 /// - an array: the larger of its length and 1 + its largest element's size (0 when empty);
 /// - a constructor: 1 + its largest field's size (0 without fields).
 pub fn size(v: &Val) -> u32 {
@@ -83,6 +94,7 @@ pub fn size(v: &Val) -> u32 {
         Val::Int(n) => u32::try_from(n.unsigned_abs()).unwrap_or(u32::MAX),
         Val::Char(c) => char_size(*c),
         Val::Str(s) => above(s.chars().map(char_size)).max(len32(s.chars().count())),
+        Val::Bytes(bs) => above(bs.iter().map(|b| byte_size(*b))).max(len32(bs.len())),
         Val::Array(xs) => above(xs.iter().map(size)).max(len32(xs.len())),
         Val::Ctor { args, .. } => above(args.iter().map(size)),
     }
@@ -220,7 +232,7 @@ impl<'g> Enumerator<'g> {
         match n.as_str() {
             "Unit" | "Bool" | "Float" => Some(0),
             "Char" => Some(len32(ALPHABET.len()) - 1),
-            "Int" | "String" => None,
+            "Int" | "String" | "Bytes" => None,
             "Array" if self.generator.finite(&args[0]) => None,
             "Array" => Some(0),
             _ => {
@@ -321,6 +333,7 @@ impl<'g> Enumerator<'g> {
                 .map(|c| vec![Val::Char(*c)])
                 .unwrap_or_default(),
             "String" => return self.strings(k),
+            "Bytes" => return self.byte_strings(k),
             "Array" => return self.arrays(&args[0], k),
             _ => return self.data(n, t, k),
         };
@@ -331,22 +344,40 @@ impl<'g> Enumerator<'g> {
     /// The strings of size `k`: of length `k` over the chars of size < `k`, or shorter with a
     /// char of size `k - 1`. Shorter strings first, then in alphabet order.
     fn strings(&self, k: u32) -> Result<Vec<Val>, Stop> {
-        let mut out = Vec::new();
         let make = |ix: &[usize]| Val::Str(ix.iter().map(|&i| ALPHABET[i]).collect());
+        self.sequences(k, ALPHABET.len(), &make)
+    }
+
+    /// The byte strings of size `k`, as [`Self::strings`] over [`BYTE_ALPHABET`].
+    fn byte_strings(&self, k: u32) -> Result<Vec<Val>, Stop> {
+        let make = |ix: &[usize]| Val::Bytes(ix.iter().map(|&i| BYTE_ALPHABET[i]).collect());
+        self.sequences(k, BYTE_ALPHABET.len(), &make)
+    }
+
+    /// The sequences of size `k` over `symbols` symbols, each symbol's size its index: of length
+    /// `k` over the symbols of size < `k`, or shorter with a symbol of size `k - 1`. Shorter
+    /// sequences first, then in symbol order. `make` builds one from its symbol indices.
+    fn sequences(
+        &self,
+        k: u32,
+        symbols: usize,
+        make: &dyn Fn(&[usize]) -> Val,
+    ) -> Result<Vec<Val>, Stop> {
+        let mut out = Vec::new();
         let k = k as usize;
         if k == 0 {
-            self.fill(&mut out, |f| f(&[]), &make)?;
+            self.fill(&mut out, |f| f(&[]), make)?;
             return Ok(out);
         }
-        let chars = k.min(ALPHABET.len());
+        let chars = k.min(symbols);
         for len in 1..=k {
             if len == k {
-                self.fill(&mut out, |f| each_index(&vec![0..chars; len], f), &make)?;
-            } else if k <= ALPHABET.len() {
+                self.fill(&mut out, |f| each_index(&vec![0..chars; len], f), make)?;
+            } else if k <= symbols {
                 self.fill(
                     &mut out,
                     |f| each_exact(&vec![k - 1; len], &vec![k; len], f),
-                    &make,
+                    make,
                 )?;
             }
         }
@@ -571,6 +602,7 @@ mod tests {
             Ty::int(),
             Ty::char(),
             Ty::string(),
+            Ty::bytes(),
             Ty::float(),
             list(Ty::int()),
             list(Ty::string()),
@@ -658,6 +690,27 @@ mod tests {
                 "\"\"", "\"a\"", "\"b\"", "\"aa\"", "\"ab\"", "\"ba\"", "\"bb\""
             ]
         );
+        // Byte strings: the same order as strings, over the edge bytes.
+        let bytes: Vec<String> = en
+            .scope(&Ty::bytes(), 2)
+            .unwrap()
+            .iter()
+            .map(Val::source)
+            .collect();
+        assert_eq!(
+            bytes,
+            [
+                "#x\"\"",
+                "#x\"00\"",
+                "#x\"01\"",
+                "#x\"0000\"",
+                "#x\"0001\"",
+                "#x\"0100\"",
+                "#x\"0101\""
+            ]
+        );
+        assert_eq!(size(&Val::Bytes(vec![0xff])), 5);
+        assert_eq!(size(&Val::Bytes(vec![0x02])), u32::MAX);
         assert_eq!(en.scope(&Ty::float(), 0).unwrap().len(), 7);
         assert_eq!(count(&en, &tys[0], 1), 3);
         assert_eq!(count(&en, &tys[0], 2), 7);
@@ -719,6 +772,7 @@ mod tests {
         assert_eq!(en.last_size(&con("Color")), Some(0));
         assert_eq!(en.last_size(&option(option(Ty::bool()))), Some(2));
         assert_eq!(en.last_size(&Ty::int()), None);
+        assert_eq!(en.last_size(&Ty::bytes()), None);
         assert_eq!(en.last_size(&list(Ty::int())), None);
         assert_eq!(en.last_size(&con("Ex")), None);
         // A finite type has no values past its last size, and some at it.

@@ -2,6 +2,7 @@
 
 use crate::reader::is_valid_symbol;
 use std::fmt;
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sexpr {
@@ -92,9 +93,26 @@ fn write_seq(f: &mut fmt::Formatter<'_>, open: &str, items: &[Sexpr], close: &st
     f.write_str(close)
 }
 
+/// The canonical Bytes literal: `#x"…"`, two lowercase hex digits per byte.
+pub fn bytes_text(bs: &[u8]) -> String {
+    let mut s = String::with_capacity(4 + 2 * bs.len());
+    s.push_str("#x\"");
+    for b in bs {
+        let _ = write!(s, "{b:02x}");
+    }
+    s.push('"');
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_print_as_lowercase_hex_literals() {
+        assert_eq!(bytes_text(&[]), "#x\"\"");
+        assert_eq!(bytes_text(&[0, 0xAB, 0x10]), "#x\"00ab10\"");
+    }
 
     #[test]
     fn prints_canonically() {

@@ -190,20 +190,43 @@ pub(crate) fn needs_migration(found: i64) -> Diagnostic {
 /// keeps the parser's code and says what to do; anything else is internal.
 pub(crate) fn unparsable(kind: Kind, name: &str, ds: &[Diagnostic]) -> Diagnostic {
     match ds.iter().find(|d| d.code == "parse.reserved_word") {
-        Some(d) => Diagnostic::new(
-            "parse.reserved_word",
-            format!(
-                "the stored {} `{name}` no longer parses: {}",
-                kind.as_str(),
-                d.message
-            ),
-        )
-        .hint(
-            "it was stored by an older alang, before this word was reserved: rename or update \
-             it with that alang so it no longer uses the word, then migrate again",
-        ),
+        Some(d) => {
+            let mut out = Diagnostic::new(
+                "parse.reserved_word",
+                format!(
+                    "the stored {} `{name}` no longer parses: {}",
+                    kind.as_str(),
+                    d.message
+                ),
+            )
+            .hint(OLDER_ALANG_HINT);
+            out.path = d.path.clone();
+            out
+        }
         None => internal(format!("stored source does not parse: {ds:?}")),
     }
+}
+
+/// What to do about a word reserved since an old image stored it (`unparsable`, and `alang
+/// migrate`'s import).
+pub const OLDER_ALANG_HINT: &str = "it was stored by an older alang, before this word was \
+     reserved: rename or update it with that alang so it no longer uses the word, then migrate \
+     again";
+
+/// `alang migrate` refuses an image made by a newer alang, whose format it can't read.
+pub(crate) fn refuse_newer(conn: &Connection) -> DbResult<()> {
+    let found = user_version(conn)?;
+    if found > IMAGE_VERSION {
+        return Err(Diagnostic::new(
+            "store.newer_image",
+            format!(
+                "this image was made by a newer alang (image format {found}; this alang reads \
+                 formats up to {IMAGE_VERSION})"
+            ),
+        )
+        .hint("open or migrate it with that alang or a later one"));
+    }
+    Ok(())
 }
 
 fn user_version(conn: &Connection) -> DbResult<i64> {

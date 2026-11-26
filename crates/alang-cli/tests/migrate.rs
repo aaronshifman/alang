@@ -1,4 +1,5 @@
-//! `alang migrate`: copying an image made before effect rows into the current format (plan A15).
+//! `alang migrate`: copying an image made by an older alang into the current format: format 0
+//! (before effect rows, V3 plan A15) and format 1 (before user effects, V7 plan H12).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -604,4 +605,81 @@ fn a_reserved_name_in_an_old_image_is_named_by_migrate() {
     assert!(!new.exists(), "a failed migrate leaves no new image");
     assert_eq!(files(&d), ["old.alang"], "no temporaries are left");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Migrates the v1 fixture after `sql`, expecting it to fail and leave only the old image; the
+/// diagnostics on stderr, parsed.
+fn v1_migrate_fails(tag: &str, sql: &str) -> Vec<serde_json::Value> {
+    let d = temp(tag);
+    let old = d.join("old.alang");
+    let c = rusqlite::Connection::open(&old).unwrap();
+    c.execute_batch(LEGACY_V1).unwrap();
+    c.execute_batch(sql).unwrap();
+    drop(c);
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(files(&d), ["old.alang"], "a failed migrate leaves nothing");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(&d);
+    err.lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {err}")))
+        .collect()
+}
+
+#[test]
+fn a_reserved_parameter_name_in_an_old_image_is_located_by_migrate() {
+    let src = "(def geo.fastarea (fn (handle) (geo.area handle)))";
+    let ds = v1_migrate_fails(
+        "v1-reserved-param",
+        &format!(
+            "UPDATE names SET source = '{src}' WHERE name = 'geo.fastarea';
+             UPDATE members SET source = '{src}' WHERE display_name = 'geo.fastarea';"
+        ),
+    );
+    let d = &ds[0];
+    assert_eq!(d["code"], "parse.reserved_word", "{ds:?}");
+    assert_eq!(d["path"], "geo.fastarea/body/param[0]", "{ds:?}");
+    let msg = d["message"].as_str().unwrap();
+    assert!(
+        msg.contains("geo.fastarea") && msg.contains("`handle`"),
+        "{msg}"
+    );
+    assert!(
+        d["hint"].as_str().unwrap().contains("older alang"),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn a_reserved_qualified_name_in_an_old_image_is_named_by_migrate() {
+    // `geo.handle` is stored qualified, so it exports; it is the import of `(def handle 1)`
+    // under `(namespace geo)` that refuses it.
+    let ds = v1_migrate_fails(
+        "v1-reserved-qualified",
+        "UPDATE names SET name = 'geo.handle', source = '(def geo.handle 1)' \
+           WHERE kind = 'term' AND name = 'lonely';
+         UPDATE members SET display_name = 'geo.handle', source = '(def geo.handle 1)' \
+           WHERE display_name = 'lonely';",
+    );
+    let d = ds
+        .iter()
+        .find(|d| d["code"] == "parse.reserved_word")
+        .unwrap_or_else(|| panic!("{ds:?}"));
+    assert!(
+        d["message"].as_str().unwrap().contains("`handle`"),
+        "{ds:?}"
+    );
+    assert!(
+        d["hint"].as_str().unwrap().contains("older alang"),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn migrate_refuses_an_image_from_a_newer_alang() {
+    let ds = v1_migrate_fails("newer", "PRAGMA user_version = 3;");
+    assert_eq!(ds[0]["code"], "store.newer_image", "{ds:?}");
+    let msg = ds[0]["message"].as_str().unwrap();
+    assert!(msg.contains("format 3") && msg.contains("up to 2"), "{msg}");
 }

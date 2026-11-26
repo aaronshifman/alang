@@ -29,10 +29,12 @@ working C toolchain. alang uses the first `clang` on `PATH`, or the binary named
 
 Images made before user effects (V7, image format 2) are refused with `store.needs_migration`
 until you copy them into the current format with `alang migrate OLD NEW`. The old file is left
-untouched; open the new one afterwards. Names keep their hashes where the hashing is unchanged.
-Images made before effect rows (V3) are re-hashed. A name that now uses a reserved word
-(`effect` and `handle` since V7) fails the migration with `parse.reserved_word`. Rename it with
-the alang that made the image, then migrate again.
+untouched; open the new one afterwards. Images made before effect rows (V3) are re-hashed. From
+a format 1 image, every name keeps its hash, except a wrapper of `spawn`, `timeout` or `race`
+whose scheme quantifies the thunk's effect row: it gets a new hash. A definition that uses a
+word reserved since (`effect` and `handle` in V7), as its name or as a local name, fails the
+migration with `parse.reserved_word`. Rename or update it with the alang that made the image,
+then migrate again.
 
 ## Using it from Claude Code
 

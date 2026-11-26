@@ -174,7 +174,11 @@ fn resolve_clauses<'e>(
             "this handle has no operation clause, so it handles no effect",
         )
         .at_path(path)
-        .hint("add a clause (OP (ARG… resume) EXPR) for each operation of the effect to handle"));
+        .hint(
+            "add a clause (OP (ARG… resume) EXPR) for each operation of the effect to handle; \
+             `handle` is a keyword since V7, so a call to a function named `handle` needs that \
+             function renamed with the alang that made the image",
+        ));
     }
     let mut effect: Option<&EffectInfo> = None;
     let mut slots: Vec<usize> = Vec::new();

@@ -74,7 +74,7 @@ fn names_are_checked() {
     assert_eq!(parse("(refines m F g)").unwrap_err().code, "parse.bad_name");
     assert_eq!(
         parse("(refines m f fn)").unwrap_err().code,
-        "parse.bad_name"
+        "parse.reserved_word"
     );
     assert_eq!(
         parse("(refines m f g via A)").unwrap_err().code,

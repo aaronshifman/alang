@@ -807,7 +807,18 @@ fn import_into(
     dir: &Path,
     opts: tree::ImportOptions,
 ) -> Result<Vec<alang_store::Item>, ExitCode> {
-    let sources = tree::read_tree(dir).map_err(|ds| fail(&ds))?;
+    // A name reserved since an old image stored it (`geo.handle` exports as `handle`) can only
+    // be renamed by the alang that made that image.
+    let migrating = opts.migration.is_some();
+    let hinted = |mut ds: Vec<Diagnostic>| {
+        if migrating {
+            for d in ds.iter_mut().filter(|d| d.code == "parse.reserved_word") {
+                d.hint = Some(alang_store::OLDER_ALANG_HINT.into());
+            }
+        }
+        fail(&ds)
+    };
+    let sources = tree::read_tree(dir).map_err(hinted)?;
     let notes = tree::read_notes(dir, &sources).map_err(|ds| fail(&ds))?;
     let locks = tree::read_locks(dir).map_err(|ds| fail(&ds))?;
     let mounts = tree::read_mounts(dir).map_err(|ds| fail(&ds))?;
@@ -831,7 +842,7 @@ fn import_into(
     let items =
         tree::define_into(&tmp, dir, mounts, sources, notes, locks, opts).map_err(|ds| {
             let _ = std::fs::remove_file(&tmp);
-            fail(&ds)
+            hinted(ds)
         })?;
     link_into_place(&tmp, codebase)?;
     Ok(items)

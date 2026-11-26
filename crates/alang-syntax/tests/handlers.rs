@@ -137,3 +137,51 @@ fn malformed_return_clauses_and_keyword_binders() {
     assert_eq!(d.code, "parse.reserved_word");
     assert_eq!(d.path.as_deref(), Some("f/body/return/param[0]"));
 }
+
+/// Every place that binds or names something reports a keyword as `parse.reserved_word`, at the
+/// keyword: an image made before `effect` and `handle` were reserved fails to migrate with that
+/// one code.
+#[test]
+fn a_keyword_anywhere_a_name_is_bound_is_a_reserved_word() {
+    for (src, path) in [
+        ("(def f (fn (handle) handle))", "f/body/param[0]"),
+        ("(def f (fn (x effect) x))", "f/body/param[1]"),
+        ("(def f (let ((effect 1)) 2))", "f/body/bind[0]"),
+        ("(def f (let ((x 1) (handle 2)) x))", "f/body/bind[1]"),
+        (
+            "(def f (fn (x) (match x (handle 1))))",
+            "f/body/fn-body/arm[0]/pat",
+        ),
+        ("(law handle (fn (n) (eq n n)))", "form[0]"),
+        (
+            "(law l (fn (handle) (eq handle handle)))",
+            "l/body/param[0]",
+        ),
+        ("(spec handle : Int (prop p (fn (n) true)))", "form[0]"),
+        ("(spec f : Int (prop effect (fn (n) true)))", "f/prop[0]"),
+        ("(assume-total handle)", "form[0]"),
+        ("(refines r handle g)", "form[0]"),
+        (
+            "(def f : (forall (effect) (-> effect effect)) (fn (x) x))",
+            "f/type/var[0]",
+        ),
+        ("(data (T handle) (MkT Int))", "T/param[0]"),
+        ("(def f : (-> Int handle) (fn (x) x))", "f/type/result"),
+        (
+            "(def f : (-> Int (! [io | handle] Int)) (fn (x) x))",
+            "f/type/result/row",
+        ),
+        ("(effect E (handle : (-> Int)))", "E/op[0]"),
+        ("(def f (handle 1 (effect (k) 1)))", "f/body/clause[0]"),
+    ] {
+        let d = &parse_forms(src).unwrap_err()[0];
+        assert_eq!(d.code, "parse.reserved_word", "{src}: {d:?}");
+        assert!(
+            d.message.contains("`handle`") || d.message.contains("`effect`"),
+            "{src}: {d:?}"
+        );
+        assert_eq!(d.path.as_deref(), Some(path), "{src}: {d:?}");
+    }
+    // `_` stays a binder where it was one.
+    parse_forms("(def f (fn (_) (let ((_ 1)) 2)))").unwrap();
+}

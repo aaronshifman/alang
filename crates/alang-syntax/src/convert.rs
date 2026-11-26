@@ -12,6 +12,23 @@ pub const KEYWORDS: &[&str] = &[
     "true", "false", "unit", "effect", "handle",
 ];
 
+/// A keyword other than `_`, which some binders allow. Where a name is expected, a keyword is
+/// `parse.reserved_word` (see `reserved`), not that site's usual code: an image made before a
+/// word was reserved (V7's `effect` and `handle`) then fails to migrate with that one code.
+fn is_keyword(n: &str) -> bool {
+    n != "_" && KEYWORDS.contains(&n)
+}
+
+/// `parse.reserved_word`: the keyword `n` cannot `what` ("be bound", "name a law", …).
+#[inline(never)]
+fn reserved(n: &str, what: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.reserved_word",
+        format!("`{n}` is a keyword and cannot {what}"),
+    )
+    .at_path(path)
+}
+
 /// `Int` is 63-bit because of the tagged value representation.
 pub const INT_MIN: i64 = -(1 << 62);
 pub const INT_MAX: i64 = (1 << 62) - 1;
@@ -47,6 +64,11 @@ fn duplicate_namespace(path: &AstPath) -> Diagnostic {
 }
 
 fn bad_type_var(v: &Sexpr, path: &AstPath) -> Diagnostic {
+    if let Sexpr::Symbol(n) = v
+        && is_keyword(n)
+    {
+        return reserved(n, "be a type variable", path);
+    }
     Diagnostic::new("parse.bad_type_var", "expected a lowercase type variable")
         .at_path(path)
         .actual(v.to_string())
@@ -61,6 +83,7 @@ pub fn type_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
     match s {
         Sexpr::Symbol(n) if is_ctor_name(n) => Ok(Type::Con(n.clone(), vec![])),
         Sexpr::Symbol(n) if is_type_var(n) => Ok(Type::Var(n.clone())),
+        Sexpr::Symbol(n) if is_keyword(n) => Err(reserved(n, "be a type variable", path)),
         Sexpr::Bracket(_) => Err(misplaced_bracket(path)),
         Sexpr::List(items) => match items.as_slice() {
             [Sexpr::Symbol(h), rest @ ..] if h == "!" => {
@@ -156,6 +179,7 @@ fn row_from(s: &Sexpr, path: &AstPath) -> Result<EffRow, Diagnostic> {
             labels: vec![],
             tail: Some(v.clone()),
         }),
+        Sexpr::Symbol(v) if is_keyword(v) => Err(reserved(v, "be a row variable", path)),
         Sexpr::Bracket(items) => {
             let mut labels: Vec<EffLabel> = Vec::new();
             let mut tail = None;
@@ -167,6 +191,9 @@ fn row_from(s: &Sexpr, path: &AstPath) -> Result<EffRow, Diagnostic> {
                         let (Some(Sexpr::Symbol(v)), None) = (it.next(), it.next()) else {
                             return Err(bad_row(shape, path));
                         };
+                        if is_keyword(v) {
+                            return Err(reserved(v, "be a row variable", path));
+                        }
                         if labels.is_empty() || !is_type_var(v) {
                             return Err(bad_row(shape, path));
                         }
@@ -192,6 +219,9 @@ fn row_from(s: &Sexpr, path: &AstPath) -> Result<EffRow, Diagnostic> {
                         }
                         _ => return Err(bad_row(shape, path)),
                     },
+                    Sexpr::Symbol(l) if is_keyword(l) => {
+                        return Err(reserved(l, "be an effect label", path));
+                    }
                     _ => return Err(bad_row(shape, path)),
                 }
             }
@@ -342,11 +372,7 @@ fn binder<'a>(
 ) -> Result<&'a str, Diagnostic> {
     match s {
         Sexpr::Symbol(n) if is_var_name(n) || n == "_" => Ok(n),
-        Sexpr::Symbol(n) if KEYWORDS.contains(&n.as_str()) => Err(Diagnostic::new(
-            "parse.reserved_word",
-            format!("`{n}` is a keyword and cannot be bound"),
-        )
-        .at_path(path)),
+        Sexpr::Symbol(n) if is_keyword(n) => Err(reserved(n, "be bound", path)),
         _ => Err(bad()),
     }
 }
@@ -406,6 +432,9 @@ fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
         let [Sexpr::Symbol(op), Sexpr::List(names), e] = parts.as_slice() else {
             return Err(bad());
         };
+        if is_keyword(op) {
+            return Err(reserved(op, "name an operation", &cpath));
+        }
         if !is_var_name(op) || names.is_empty() {
             return Err(bad());
         }
@@ -482,6 +511,18 @@ fn the_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic
     }
 }
 
+/// `parse.reserved_word` for a keyword, `parse.bad_param` otherwise. Out of line: `fn_from`
+/// is on the recursion's path, so its frame stays small.
+#[inline(never)]
+fn bad_param(p: &Sexpr, path: &AstPath) -> Diagnostic {
+    match p {
+        Sexpr::Symbol(n) if is_keyword(n) => reserved(n, "be bound", path),
+        _ => Diagnostic::new("parse.bad_param", "expected a parameter name")
+            .at_path(path)
+            .actual(p.to_string()),
+    }
+}
+
 /// `(fn (p1 ... pN) body)` desugars to N nested lambdas.
 fn fn_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     let [Sexpr::List(params), body] = rest else {
@@ -491,13 +532,7 @@ fn fn_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic>
     for (i, p) in params.iter().enumerate() {
         match p {
             Sexpr::Symbol(n) if is_var_name(n) || n == "_" => names.push(n.clone()),
-            _ => {
-                return Err(
-                    Diagnostic::new("parse.bad_param", "expected a parameter name")
-                        .at_path(&path.param(i))
-                        .actual(p.to_string()),
-                );
-            }
+            _ => return Err(bad_param(p, &path.param(i))),
         }
     }
     let depth = d + names.len().max(1);
@@ -519,7 +554,9 @@ fn let_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic
         let bpath = path.bind(i);
         let pair = match b {
             Sexpr::List(pair) => match pair.as_slice() {
-                [Sexpr::Symbol(n), e] if is_var_name(n) || n == "_" => Some((n, e)),
+                [Sexpr::Symbol(n), e] if is_var_name(n) || n == "_" || is_keyword(n) => {
+                    Some((n, e))
+                }
                 _ => None,
             },
             _ => None,
@@ -527,6 +564,9 @@ fn let_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic
         let Some((n, e)) = pair else {
             return Err(bad_form("let", shape, &bpath));
         };
+        if is_keyword(n) {
+            return Err(reserved(n, "be bound", &bpath));
+        }
         out.push((n.clone(), expr_at(e, &bpath, d + 1 + i)?));
     }
     Ok(Expr::Let(
@@ -576,11 +616,7 @@ pub fn pattern_from(s: &Sexpr, path: &AstPath) -> Result<Pattern, Diagnostic> {
             "unit" => Ok(Pattern::Lit(Lit::Unit)),
             _ if is_ctor_name(n) => Err(bare_ctor(n, path)),
             _ if is_var_name(n) => Ok(Pattern::Var(n.clone())),
-            _ => Err(Diagnostic::new(
-                "parse.reserved_word",
-                format!("`{n}` is a keyword and cannot be bound"),
-            )
-            .at_path(path)),
+            _ => Err(reserved(n, "be bound", path)),
         },
         Sexpr::Int(n) => Ok(Pattern::Lit(Lit::Int(check_int(*n, path)?))),
         Sexpr::Str(v) => Ok(Pattern::Lit(Lit::Str(v.clone()))),
@@ -768,6 +804,9 @@ fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     if colon != ":" || props.is_empty() {
         return Err(bad_form("spec", shape, &form_path));
     }
+    if is_keyword(name) {
+        return Err(reserved_name(name, &form_path));
+    }
     if !is_var_name(name) {
         return Err(bad_name(name, "definition", VAR_HINT, &form_path));
     }
@@ -791,6 +830,9 @@ fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
         };
         if k != "prop" {
             return Err(bad_form("prop", pshape, &ppath));
+        }
+        if is_keyword(pname) {
+            return Err(reserved(pname, "name a property", &ppath).hint("choose another name"));
         }
         if !is_var_name(pname) || pname.contains('/') {
             return Err(bad_name(
@@ -852,10 +894,16 @@ pub fn refines_from(s: &Sexpr, index: usize) -> Result<RefinesDecl, Diagnostic> 
         }
         _ => return Err(bad()),
     };
+    if is_keyword(name) {
+        return Err(reserved(name, "name a law", &form_path).hint("choose another name"));
+    }
     if !is_var_name(name) {
         return Err(bad_name(name, "law", VAR_HINT, &form_path));
     }
     for n in [Some(*imp), Some(*model), via, when].into_iter().flatten() {
+        if is_keyword(n) {
+            return Err(reserved(n, "name a definition", &form_path));
+        }
         if !is_var_name(n) {
             return Err(bad_name(n, "definition", VAR_HINT, &form_path));
         }
@@ -882,6 +930,9 @@ pub fn assume_from(s: &Sexpr, index: usize) -> Result<AssumeDecl, Diagnostic> {
     if k != "assume-total" {
         return Err(bad());
     }
+    if is_keyword(name) {
+        return Err(reserved(name, "name a definition", &form_path));
+    }
     if !is_var_name(name) {
         return Err(bad_name(name, "definition", VAR_HINT, &form_path));
     }
@@ -893,6 +944,9 @@ fn law_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     let [Sexpr::Symbol(name), body] = rest else {
         return Err(bad_form("law", "(law NAME EXPR)", &form_path));
     };
+    if is_keyword(name) {
+        return Err(reserved(name, "name a law", &form_path).hint("choose another name"));
+    }
     if !is_var_name(name) {
         return Err(bad_name(name, "law", VAR_HINT, &form_path));
     }
@@ -939,7 +993,7 @@ pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
     };
     match items.as_slice() {
         [Sexpr::Symbol(k), Sexpr::Symbol(name), rest @ ..] if k == "def" => {
-            if KEYWORDS.contains(&name.as_str()) {
+            if is_keyword(name) {
                 return Err(reserved_name(name, &form_path));
             }
             if !is_var_name(name) {
@@ -975,12 +1029,7 @@ pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
 
 #[inline(never)]
 fn reserved_name(name: &str, path: &AstPath) -> Diagnostic {
-    Diagnostic::new(
-        "parse.reserved_word",
-        format!("`{name}` is a keyword and cannot name a definition"),
-    )
-    .at_path(path)
-    .hint("choose another name")
+    reserved(name, "name a definition", path).hint("choose another name")
 }
 
 /// The head of a `data` or `effect` form: `NAME` or `(NAME a ...)`.
@@ -1061,6 +1110,9 @@ fn effect_from(head: &Sexpr, ops: &[Sexpr], form_path: &AstPath) -> Result<TopLe
                 "`return` names a handler's return clause; choose another name",
                 &opath,
             ));
+        }
+        if is_keyword(op) {
+            return Err(reserved(op, "name an operation", &opath).hint("choose another name"));
         }
         if !is_var_name(op) {
             return Err(bad_name(op, "operation", VAR_HINT, &opath));

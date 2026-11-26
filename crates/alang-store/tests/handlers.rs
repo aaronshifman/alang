@@ -604,7 +604,7 @@ const LEGACY_V1: &str = include_str!("fixtures/legacy-v1.sql");
 
 #[test]
 fn a_v1_image_needs_migration() {
-    let d = std::env::temp_dir().join(format!("alang-v1-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("alang-v1-needs-migration-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let p = d.join("old.alang");
@@ -620,4 +620,14 @@ fn a_v1_image_needs_migration() {
     assert!(Codebase::open_legacy(&p).is_ok());
     assert_eq!(std::fs::read(&p).unwrap(), before, "neither open writes");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_handle_with_no_clauses_says_handle_is_a_keyword() {
+    // An old image's call `(handle s)` to a function named `handle` now parses as a handle.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let e = cb.define("(def f (fn (s) (handle s)))").unwrap_err();
+    assert_eq!(e[0].code, "type.handler_ops", "{e:?}");
+    let hint = e[0].hint.as_deref().unwrap();
+    assert!(hint.contains("keyword since V7"), "{hint}");
 }

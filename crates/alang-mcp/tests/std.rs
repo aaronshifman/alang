@@ -131,7 +131,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
 
 /// (law, target) pairs, relative to `lib.std.`, whose adequacy is also measured (plan A14). A
 /// target is usually internal, with no spec; one that has a spec too (its spec cannot reach some
-/// behaviour, say) is mutated under both, and a mutant survives only if it survives both.
+/// behaviour, say) is mutated under both, and a mutant survives when some run left it alive and
+/// no run killed it.
 const LAW_TARGETS: &[(&str, &str)] = &[
     ("int.pow-is-repeated-multiplication", "int.internal.pow-up"),
     ("map.internal.ops-stay-valid", "map.internal.balance"),
@@ -498,6 +499,72 @@ fn exported_pure_terms_have_specs() {
     );
 }
 
+/// The variables a type's leading `forall` binds (type and row variables alike); 0 without one.
+fn forall_arity(t: &str) -> usize {
+    match t.strip_prefix("(forall (") {
+        Some(rest) => rest[..rest.find(')').expect("a closed forall list")]
+            .split_whitespace()
+            .count(),
+        None => 0,
+    }
+}
+
+/// The type in a spec's source: the balanced form after `(spec NAME : `.
+fn spec_type(src: &str) -> &str {
+    let at = src.find("(spec ").expect("a spec form");
+    let rest = &src[at..];
+    let start = rest.find(" : ").expect("a spec type") + 3;
+    let rest = &rest[start..];
+    let mut depth = 0usize;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[..=i];
+                }
+            }
+            c if c.is_whitespace() && depth == 0 => return &rest[..i],
+            _ => {}
+        }
+    }
+    rest
+}
+
+/// A definition more general than its spec (say an unannotated `(show n)` named from-int, which
+/// infers `(forall (a) (-> a String))` under a spec at Int) passes the spec but exports the
+/// wrong type: every specced definition binds no more variables than its spec does.
+#[test]
+fn definitions_are_no_more_general_than_their_specs() {
+    let c = image();
+    let mut bad = Vec::new();
+    for t in spec_targets(&c) {
+        let src = c.spec_source(&t).unwrap().unwrap();
+        let want = spec_type(&src);
+        let item = c
+            .ls(&t)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.name == t && i.kind == Kind::Term)
+            .unwrap_or_else(|| panic!("`{t}` has a spec but is not a term"));
+        if forall_arity(&item.type_text) > forall_arity(want) {
+            bad.push(format!("{t} : {}, spec {want}", item.type_text));
+        }
+    }
+    assert!(bad.is_empty(), "more general than the spec: {bad:#?}");
+    assert_eq!(forall_arity("(forall (a) (-> a String))"), 1);
+    assert_eq!(forall_arity("(-> Int (! [] String))"), 0);
+    assert_eq!(
+        spec_type("(namespace x)\n(spec f : (-> Int (! [] String)) (prop p (fn () true)))"),
+        "(-> Int (! [] String))"
+    );
+    assert_eq!(
+        spec_type("(spec version : String (prop p (fn () true)))"),
+        "String"
+    );
+}
+
 #[test]
 fn assumptions_and_div_are_inventoried() {
     let c = image();
@@ -601,6 +668,13 @@ fn adequacy_has_no_unlisted_survivors() {
             let law = format!("lib.std.{law}");
             let target = format!("lib.std.{target}");
             if law.starts_with(&only) || target.starts_with(&only) {
+                // A specced target is scored by its spec too: without that run, mutants only
+                // the spec kills would show up as survivors of the law.
+                if specced.contains(&target)
+                    && !runs.iter().any(|(n, t)| *n == target && t.is_none())
+                {
+                    runs.push((target.clone(), None));
+                }
                 runs.push((law, Some(target)));
             }
         }
@@ -613,11 +687,17 @@ fn adequacy_has_no_unlisted_survivors() {
         let mut used = BTreeSet::new();
         let mut no_mutants = BTreeSet::new();
         let mut failures = Vec::new();
-        // Per subject: the runs that mutated it, and the mutants that survived every one of
-        // them as (path, diff) -> (run names, operator).
-        type Survivors = std::collections::BTreeMap<(String, String), (Vec<String>, String)>;
-        let mut by_subject: std::collections::BTreeMap<String, (usize, Survivors)> =
-            Default::default();
+        // Per subject: the mutants some run left alive, as (path, diff) -> (run names,
+        // operator), and the mutants some run killed. Runs can drop different mutants unscored
+        // (that depends on their properties), so absent from one run's survivors is not
+        // killed: a mutant survives when some run left it alive and none killed it.
+        type Key = (String, String);
+        #[derive(Default)]
+        struct Scored {
+            survived: std::collections::BTreeMap<Key, (Vec<String>, String)>,
+            killed: BTreeSet<Key>,
+        }
+        let mut by_subject: std::collections::BTreeMap<String, Scored> = Default::default();
         for (name, target) in runs {
             let a = adequacy(&mut c, &name, target.as_deref(), &cfg)
                 .unwrap_or_else(|d| panic!("{name}: {d:?}"));
@@ -634,35 +714,26 @@ fn adequacy_has_no_unlisted_survivors() {
                     ));
                 }
             }
-            let here: Survivors = a
-                .survived
-                .iter()
-                .map(|s| {
-                    let key = (s.path.clone(), s.diff.clone());
-                    (key, (vec![name.clone()], s.operator.clone()))
-                })
-                .collect();
-            let entry = by_subject
-                .entry(rel(&a.subject).to_string())
-                .or_insert((0, Survivors::new()));
-            entry.1 = if entry.0 == 0 {
-                here
-            } else {
-                // A mutant another run killed is killed.
-                std::mem::take(&mut entry.1)
-                    .into_iter()
-                    .filter_map(|(k, (mut ns, op))| {
-                        here.get(&k).map(|(n, _)| {
-                            ns.extend(n.iter().cloned());
-                            (k, (ns, op))
-                        })
-                    })
-                    .collect()
-            };
-            entry.0 += 1;
+            let entry = by_subject.entry(rel(&a.subject).to_string()).or_default();
+            entry.killed.extend(
+                a.killed_mutants
+                    .iter()
+                    .map(|k| (k.path.clone(), k.diff.clone())),
+            );
+            for s in &a.survived {
+                entry
+                    .survived
+                    .entry((s.path.clone(), s.diff.clone()))
+                    .or_insert_with(|| (Vec::new(), s.operator.clone()))
+                    .0
+                    .push(name.clone());
+            }
         }
-        for (subject, (_, survivors)) in &by_subject {
-            for ((path, diff), (names, op)) in survivors {
+        for (subject, scored) in &by_subject {
+            for ((path, diff), (names, op)) in &scored.survived {
+                if scored.killed.contains(&(path.clone(), diff.clone())) {
+                    continue;
+                }
                 match SURVIVORS
                     .iter()
                     .position(|(subj, p, d, _)| subj == subject && p == path && d == diff)
@@ -890,5 +961,22 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
     };
     assert_eq!(eval("banner")["value"], "\"v0.2.0\"");
     assert_eq!(eval("three")["value"], "3");
+    // Exactly one library, the embedded std: same version and the same content state.
+    let libs = w
+        .call_blocking(|st| tools::dispatch(st, "libs", json!({})))
+        .unwrap_or_else(|ds| panic!("libs: {ds:#?}"));
+    let b = std_bundle();
+    assert_eq!(
+        libs["libs"],
+        json!([{
+            "mount": "lib.std",
+            "name": "std",
+            "version": "0.2.0",
+            "state": b.manifest.state.to_string(),
+            "source": BUILTIN,
+        }]),
+        "{libs:#}"
+    );
+    assert_eq!(b.manifest.version, "0.2.0");
     drop(w);
 }

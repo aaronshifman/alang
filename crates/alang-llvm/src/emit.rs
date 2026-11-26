@@ -50,10 +50,18 @@ fn prim_symbol(p: Prim) -> String {
 }
 
 /// Whether a statement is emitted as an `invoke` with a cleanup landing pad (C4 plan, B2):
-/// every non-tail call, and every primitive that is a yield point or raises a task-local fault.
+/// every non-tail call, every primitive that is a yield point or raises a task-local fault, and
+/// `handle` and `perform` (V7: both run code that may fault, and both are drop points).
 fn may_unwind(st: &Stmt) -> bool {
     match st {
-        Stmt::Let(_, Op::Call { .. } | Op::CallClosure { .. } | Op::Global(_)) => true,
+        Stmt::Let(
+            _,
+            Op::Call { .. }
+            | Op::CallClosure { .. }
+            | Op::Global(_)
+            | Op::Handle { .. }
+            | Op::Perform { .. },
+        ) => true,
         Stmt::Let(_, Op::Prim { prim, .. }) => prim.may_unwind(),
         _ => false,
     }
@@ -106,6 +114,22 @@ struct Emitter {
     pads: String,
 }
 
+/// The most words any `handle` (its clauses) or `perform` (its arguments) of `f` passes by
+/// memory: the size of the function's `%hargs` buffer, an entry-block alloca that the runtime
+/// copies out of at once, so every site shares it.
+fn hargs_len(f: &Fun) -> usize {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .map(|st| match st {
+            Stmt::Let(_, Op::Handle { clauses, .. }) => clauses.len(),
+            Stmt::Let(_, Op::Perform { args, .. }) => args.len(),
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 impl Emitter {
     fn t(&mut self) -> String {
         self.tmp += 1;
@@ -149,6 +173,7 @@ impl Emitter {
             }
         }
         let mut unreachable = false;
+        let hargs = hargs_len(f);
         for (bi, b) in f.blocks.iter().enumerate() {
             let _ = writeln!(self.out, "b{bi}:");
             for (k, param) in b.params.iter().enumerate() {
@@ -165,6 +190,9 @@ impl Emitter {
                         let _ = writeln!(self.out, "  %v{param} = add i64 0, 0");
                     }
                 }
+            }
+            if bi == 0 && hargs > 0 {
+                let _ = writeln!(self.out, "  %hargs = alloca [{hargs} x i64], align 8");
             }
             for (j, st) in b.stmts.iter().enumerate() {
                 let site = may_unwind(st).then_some(Site { block: bi, stmt: j });
@@ -317,9 +345,32 @@ impl Emitter {
                 Self::call(o, v, &format!("tailcc i64 @global{g}(i32 {fid})"), site);
             }
             Op::Code { .. } => return Err("quoted code cannot run in a native binary".into()),
-            // V7: Task 16
-            Op::Handle { .. } | Op::Perform { .. } => {
-                return Err("handlers are native from V7 Task 16".into());
+            // V7 (H34): the clauses (or arguments) go by memory; the runtime copies them.
+            Op::Handle {
+                effect,
+                body,
+                clauses,
+                ret,
+            } => {
+                let cl = self.hargs(o, clauses);
+                let r = ret.map_or("0".to_string(), |r| format!("%v{r}"));
+                let callee = format!(
+                    "tailcc i64 @alang_handle(i32 {fid}, i64 {effect}, i64 %v{body}, {cl}, i64 {}, i64 {r})",
+                    clauses.len()
+                );
+                Self::call(o, v, &callee, site);
+            }
+            Op::Perform {
+                effect,
+                index,
+                args,
+            } => {
+                let a = self.hargs(o, args);
+                let callee = format!(
+                    "i64 @rt_perform(i32 {fid}, i64 {effect}, i64 {index}, i64 {}, {a})",
+                    args.len()
+                );
+                Self::call(o, v, &callee, site);
             }
             Op::Prim { prim, args } => {
                 let a = Self::args(args);
@@ -330,6 +381,21 @@ impl Emitter {
         }
         self.out.push_str(o);
         Ok(())
+    }
+
+    /// Stores `vs` into `%hargs` and returns the pointer operand (`ptr null` when empty).
+    fn hargs(&mut self, o: &mut String, vs: &[Var]) -> String {
+        if vs.is_empty() {
+            return "ptr null".into();
+        }
+        for (i, x) in vs.iter().enumerate() {
+            let p = self.t();
+            let _ = writeln!(
+                o,
+                "  {p} = getelementptr inbounds i64, ptr %hargs, i64 {i}\n  store i64 %v{x}, ptr {p}"
+            );
+        }
+        "ptr %hargs".into()
     }
 
     /// Emits a terminator; returns whether it needs the shared `unr` block.
@@ -487,6 +553,31 @@ impl Emitter {
             p.funs.iter().map(|f| f.def.clone()).collect(),
         );
         let _ = writeln!(m, "@alang_fun_count = constant i64 {}", p.funs.len());
+        // User effects' names and their operations' names, for the unhandled-effect backstop.
+        table(
+            &mut m,
+            "alang_effect_names",
+            "en",
+            p.effects.iter().map(|e| e.name.clone()).collect(),
+        );
+        for (i, e) in p.effects.iter().enumerate() {
+            table(
+                &mut m,
+                &format!("alang_effect_ops{i}"),
+                &format!("eo{i}_"),
+                e.ops.iter().map(|(n, _)| n.clone()).collect(),
+            );
+        }
+        let eo: Vec<String> = (0..p.effects.len())
+            .map(|i| format!("ptr @alang_effect_ops{i}"))
+            .collect();
+        let _ = writeln!(
+            m,
+            "@alang_effect_ops = constant [{} x ptr] {}\n@alang_effect_count = constant i64 {}",
+            eo.len(),
+            init(&eo),
+            p.effects.len()
+        );
         let gv: Vec<String> = (0..p.globals.len()).map(|i| format!("ptr @g{i}")).collect();
         let gs: Vec<String> = (0..p.globals.len())
             .map(|i| format!("ptr @gs{i}"))
@@ -520,6 +611,7 @@ impl Emitter {
             "define i64 @alang_apply(i64 %c, i64 %a) #0 {\n  %f = call ptr @rt_closure_fn(i32 -1, i64 %c)\n  \
              %r = call tailcc i64 %f(i64 %c, i64 %a)\n  ret i64 %r\n}\n\n",
         );
+        m.push_str(HANDLERS);
         m.push_str(DECLS);
         for (_, prim, n) in alang_lower::PRIMS {
             let params: Vec<&str> = std::iter::repeat_n("i64", *n).collect();
@@ -546,6 +638,50 @@ fn init(items: &[String]) -> String {
     }
 }
 
+/// V7 (H34, C2): `handle` and calling a continuation enter the runtime (which switches fibers
+/// and returns once the body switches back), then dispatch on what the body posted. The dispatch
+/// ends in `musttail` calls of the return clause or the operation's clause, so neither leaves a
+/// frame on the handler side: a clause that tail-calls its resumption runs in constant stack.
+/// `@alang_resume` is what `rt_closure_fn` gives for a continuation.
+const HANDLERS: &str = "define internal tailcc i64 @alang_handle(i32 %fid, i64 %effect, i64 %body, ptr %cl, i64 %n, i64 %ret) #0 {
+  %h = call ptr @rt_handle_enter(i32 %fid, i64 %effect, i64 %body, ptr %cl, i64 %n, i64 %ret)
+  %r = musttail call tailcc i64 @alang_dispatch(i32 %fid, ptr %h)
+  ret i64 %r
+}
+
+define tailcc i64 @alang_resume(i64 %k, i64 %v) #0 {
+  %h = call ptr @rt_resume_enter(i64 %k, i64 %v)
+  %r = musttail call tailcc i64 @alang_dispatch(i32 -1, ptr %h)
+  ret i64 %r
+}
+
+define internal tailcc i64 @alang_dispatch(i32 %fid, ptr %h) #0 {
+  %s = call i64 @rt_status(ptr %h)
+  switch i64 %s, label %unwound [ i64 0, label %returned i64 1, label %performed ]
+returned:
+  %c = call i64 @rt_take_ret(ptr %h)
+  %v = call i64 @rt_take_return(ptr %h)
+  %id = icmp eq i64 %c, 0
+  br i1 %id, label %plain, label %clause
+plain:
+  ret i64 %v
+clause:
+  %f = call ptr @rt_closure_fn(i32 %fid, i64 %c)
+  %r = musttail call tailcc i64 %f(i64 %c, i64 %v)
+  ret i64 %r
+performed:
+  %k = call i64 @rt_take_k(ptr %h)
+  %c2 = call i64 @rt_take_clause(ptr %h)
+  %f2 = call ptr @rt_closure_fn(i32 %fid, i64 %c2)
+  %r2 = musttail call tailcc i64 %f2(i64 %c2, i64 %k)
+  ret i64 %r2
+unwound:
+  call void @rt_unwound(ptr %h)
+  unreachable
+}
+
+";
+
 const DECLS: &str = "declare void @rt_inc(i64)
 declare void @rt_dec(i64)
 declare i64 @rt_str_lit(i32, ptr, i64)
@@ -560,5 +696,14 @@ declare i64 @rt_ctor_tag(i32, i64)
 declare i64 @rt_payload(i64)
 declare void @rt_unreachable(i32) noreturn
 declare i64 @rt_global(i32, ptr, ptr, ptr, ptr)
+declare ptr @rt_handle_enter(i32, i64, i64, ptr, i64, i64)
+declare ptr @rt_resume_enter(i64, i64)
+declare i64 @rt_perform(i32, i64, i64, i64, ptr)
+declare i64 @rt_status(ptr)
+declare i64 @rt_take_ret(ptr)
+declare i64 @rt_take_return(ptr)
+declare i64 @rt_take_k(ptr)
+declare i64 @rt_take_clause(ptr)
+declare void @rt_unwound(ptr) noreturn
 declare i32 @__gcc_personality_v0(...)
 ";

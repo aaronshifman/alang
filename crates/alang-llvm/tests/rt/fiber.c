@@ -40,7 +40,7 @@ int main(void) {
     thr_register();
     for (long i = 0; i < 2; i++) {
         st[i] = stack_get(TASK_STACK);
-        fsp[i] = fiber_init(st[i], (void *)i);
+        fsp[i] = fiber_init(st[i], (void *)i, fiber_start);
     }
     double keep = 2.5;
     long k = 7;

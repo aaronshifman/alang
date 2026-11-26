@@ -1,0 +1,492 @@
+#![allow(clippy::result_large_err)]
+//! V7 (H34): native effect handlers on body fibers, against the interpreter. Every run checks
+//! leaks (ALANG_CHECK_LEAKS=1, support::run_with_env).
+
+mod support;
+use support::*;
+
+const ASK: &str = "(effect Ask (ask : (-> Int)))\n";
+/// A continuation in data (a row parameter): `Kk` resumes, `Done` is a finished body.
+const KK: &str = "(data (Kk e) (Kk (-> Int (! e (Kk e)))) (Done Int))\n";
+const STOP: &str = "(effect Stop (stop : (-> Unit)))\n\
+    (def bump (fn (m) (with-mutex m (fn (n) (let ((u (stop))) (Pair (+ n 1) unit))))))\n";
+/// A suspended body that holds an open scope with a long-sleeping task.
+const HELD: &str = "(def held (fn () (handle (scope (fn (s) (let ((t (spawn s (fn () (sleep 1000))))) (ask)))) \
+    (ask (k) (Kk k)) (return (x) (Done x)))))\n";
+
+#[test]
+fn a_native_handler_resumes() {
+    if !have_clang() {
+        return;
+    }
+    assert_eq!(
+        agrees(&format!(
+            "{ASK}(def main (fn () (println (show (handle (+ (ask) (ask)) (ask (k) (k 21)))))))"
+        )),
+        "42\n"
+    );
+}
+
+#[test]
+fn a_million_tail_resumptive_performs_run_in_constant_native_stack() {
+    if !have_clang() {
+        return;
+    }
+    // In a spawned task (64 MiB stack) under one handler: growth on the handler side would
+    // overflow (C2). Also under 2 and 8 workers, where the task migrates between performs. The
+    // interpreter runs it in Task 14's test (handlers.rs), with a budget larger than the default
+    // that `agrees` uses, so here only the native output is checked.
+    let c = codebase(&format!(
+        "{ASK}(def spin (fn (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc (ask))))))\n\
+                         (def main (fn () (println (show (scope (fn (s) (await (spawn s (fn () (handle (spin 1000000 0) (ask (k) (k 1))))))))))))"
+    ));
+    let b = build_main(&c);
+    for threads in [1, 2, 8] {
+        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+        assert_eq!(
+            (r.stdout.as_str(), r.stderr.as_str(), r.code),
+            ("1000000\n", "", 0),
+            "{threads}"
+        );
+    }
+}
+
+#[test]
+fn a_task_parks_inside_a_handled_body_and_a_clause_and_resumes_elsewhere() {
+    if !have_clang() {
+        return;
+    }
+    // Each perform's clause sleeps (a park), and the body sleeps between performs: under 8
+    // workers the task resumes on other threads, on its body fiber and its main fiber.
+    assert_eq!(
+        agrees(&format!(
+            "{ASK}(def go (fn (n acc) (if (<= n 0) acc (let ((u (sleep 1))) (go (- n 1) (+ acc (ask)))))))\n\
+                         (def main (fn () (println (show (scope (fn (s) (let ((ts (spawn s (fn () (handle (go 50 0) (ask (k) (let ((u (sleep 1))) (k 1)))))))) (await ts))))))))"
+        )),
+        "50\n"
+    );
+}
+
+#[test]
+fn native_faults_match_for_handlers() {
+    if !have_clang() {
+        return;
+    }
+    faults_alike(
+        &format!(
+            "{ASK}(def main (fn () (let ((x (handle (ask) (ask (k) (+ (k 1) (k 2)))))) unit)))"
+        ),
+        "eval.resumed_twice",
+    );
+}
+
+/// The first perform call's effect operand (`invoke i64 @rt_perform(i32 F, i64 E, …)`) set to 99,
+/// an effect no handler installs. Declarations spell `@rt_perform(i32,` with no space.
+fn retarget_perform(ll: &str) -> String {
+    let at = ll.find("@rt_perform(i32 ").expect("a perform call");
+    let from = at + ll[at..].find(", i64 ").unwrap() + ", i64 ".len();
+    let to = from + ll[from..].find(',').unwrap();
+    format!("{}99{}", &ll[..from], &ll[to..])
+}
+
+#[test]
+fn the_backstop_fires_on_an_edited_program() {
+    if !have_clang() {
+        return;
+    }
+    let c = codebase(&format!(
+        "{ASK}(def main (fn () (let ((x (handle (ask) (ask (k) (k 1))))) unit)))"
+    ));
+    let b = build_main_edited(&c, retarget_perform);
+    let r = run_with_timeout(&b.path, 1, &here(), LIMIT);
+    assert!(
+        r.stderr.starts_with("error[eval.unhandled_effect]"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn faults_pass_through_handlers_and_a_running_continuation_is_not_resumed() {
+    if !have_clang() {
+        return;
+    }
+    faults_alike(
+        &format!("{ASK}(def main (fn () (let ((x (handle (/ 1 0) (ask (k) (k 1))))) unit)))"),
+        "eval.div_by_zero",
+    );
+    faults_alike(
+        &format!(
+            "{ASK}(def main (fn () (let ((x (handle (+ (ask) 1) (ask (k) (panic \"clause\"))))) unit)))"
+        ),
+        "eval.panic",
+    );
+    faults_alike(
+        &format!(
+            "{ASK}(def main (fn () (let ((x (handle (let ((r (ref (fn (x) x)))) (handle (let ((u (ask))) ((ref-get r) 0)) \
+             (ask (k) (let ((u (ref-set! r k))) (k 1))))) (ask (k) (k 0))))) unit)))"
+        ),
+        "eval.resumed_twice",
+    );
+    // A tail resume twice.
+    faults_alike(
+        &format!(
+            "{ASK}(def main (fn () (let ((x (handle (ask) (ask (k) (let ((a (k 1))) (k 2)))))) unit)))"
+        ),
+        "eval.resumed_twice",
+    );
+}
+
+#[test]
+fn a_clause_may_not_yield_while_a_suspended_body_holds_a_mutex() {
+    if !have_clang() {
+        return;
+    }
+    faults_alike(
+        &format!(
+            "{STOP}(def main (fn () (let ((m (mutex 0)) (x (handle (bump m) (stop (k) (let ((u (sleep 1))) (k unit)))))) unit)))"
+        ),
+        "mutex.yield_while_locked",
+    );
+}
+
+#[test]
+fn a_dropped_body_releases_its_mutex_before_the_next_with_mutex() {
+    if !have_clang() {
+        return;
+    }
+    // The drop runs at with-mutex's yield point, before its lock check (Q2); the contents are
+    // unchanged (R6), and a resumed body stores its value.
+    assert_eq!(
+        agrees(&format!(
+            "{STOP}(def main (fn () (let ((m (mutex 0)) (a (handle (bump m) (stop (k) unit))) \
+             (b (with-mutex m (fn (n) (Pair n n)))) (c (handle (bump m) (stop (k) (k unit)))) \
+             (d (with-mutex m (fn (n) (Pair n n))))) (println (show (+ (* b 10) d))))))"
+        )),
+        "1\n"
+    );
+}
+
+#[test]
+fn a_continuation_is_not_sendable() {
+    if !have_clang() {
+        return;
+    }
+    faults_alike(
+        &format!(
+            "{ASK}(def main (fn () (let ((x (handle (ask) (ask (k) (scope (fn (s) (await (spawn s (fn () (k 1)))))))))) unit)))"
+        ),
+        "task.not_sendable",
+    );
+    faults_alike(
+        &format!(
+            "{ASK}(def main (fn () (let ((x (handle (ask) (ask (k) (let ((c (chan 1)) (u (send c k))) 0))))) unit)))"
+        ),
+        "task.not_sendable",
+    );
+}
+
+#[test]
+fn cancelling_a_task_unwinds_its_suspended_continuation() {
+    if !have_clang() {
+        return;
+    }
+    assert_eq!(
+        agrees(&format!(
+            "{ASK}(def worker (fn (c) (handle (+ (ask) 1) (ask (k) (match (recv c) ((None) 0) ((Some v) (k v)))))))\n\
+             (def main (fn () (let ((c (the (Chan Int) (chan 0))) \
+             (u (scope (fn (s) (let ((t (spawn s (fn () (worker c)))) (y (sleep 20)) (v (cancel t))) unit))))) \
+             (println \"7\"))))"
+        )),
+        "7\n"
+    );
+}
+
+#[test]
+fn a_drop_that_would_park_under_a_held_mutex_faults() {
+    if !have_clang() {
+        return;
+    }
+    // r's continuation holds an open scope; its last reference goes inside a with-mutex
+    // callback, and the drop runs at the inner `handle`: draining that scope would park (C3).
+    faults_alike(
+        &format!(
+            "{ASK}{KK}{HELD}(def main (fn () (let ((m (mutex 0)) (r (ref (held))) \
+             (x (with-mutex m (fn (n) (let ((u (ref-set! r (Done 0)))) (Pair n (handle 1 (ask (k) (k 1))))))))) unit)))"
+        ),
+        "mutex.yield_while_locked",
+    );
+}
+
+#[test]
+fn a_drop_queued_at_a_tasks_end_runs_in_that_task() {
+    if !have_clang() {
+        return;
+    }
+    // The task's result holds a continuation (not sendable, so it is released at the task's
+    // end) whose body holds a mutex: its drop unwinds in the task, not in main (I1).
+    faults_alike(
+        &format!(
+            "{ASK}{KK}(def main (fn () (let ((x (scope (fn (s) (let ((m (mutex 0))) (await (spawn s (fn () (handle (with-mutex m \
+             (fn (n) (let ((u (ask))) (Pair n (Done n))))) (ask (k) (Kk k))))))))))) unit)))"
+        ),
+        "task.not_sendable",
+    );
+}
+
+#[test]
+fn a_continuation_resumed_by_another_task_faults() {
+    if !have_clang() {
+        return;
+    }
+    // g's initializer runs in a spawned task, which faults reading it (C3 A7); main reads g
+    // after waiting for that initializer, and resuming it faults.
+    let m = faults_alike(
+        &format!(
+            "{ASK}{KK}(def g (let ((u (sleep 5))) (handle (+ (ask) 1) (ask (k) (Kk k)) (return (x) (Done x)))))\n\
+             (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (match g ((Kk f) 0) ((Done x) x))))) (y (sleep 1))) \
+             (match g ((Kk f) (match (f 1) ((Kk h) 0) ((Done x) x))) ((Done x) x))))))) unit)))"
+        ),
+        "task.not_sendable",
+    );
+    assert!(
+        m.contains("belongs to the task") || m.contains("`g` holds a Ref"),
+        "{m}"
+    );
+}
+
+#[test]
+fn continuations_left_at_the_end_are_released() {
+    if !have_clang() {
+        return;
+    }
+    // The leak check is the assertion: in a global, in a dropped value, and after an unwound
+    // fault.
+    let src =
+        format!("{ASK}{KK}(def g (handle (+ (ask) 1) (ask (k) (Kk k)) (return (x) (Done x))))\n");
+    assert_eq!(
+        agrees(&format!(
+            "{src}(def main (fn () (let ((a (handle (+ (ask) 1) (ask (k) (Kk k)) (return (x) (Done x))))) \
+             (println (show (match g ((Kk f) 1) ((Done x) x)))))))"
+        )),
+        "1\n"
+    );
+    faults_alike(
+        &format!(
+            "{src}(def main (fn () (let ((x (match g ((Kk f) (/ 1 0)) ((Done x) x)))) unit)))"
+        ),
+        "eval.div_by_zero",
+    );
+}
+
+#[test]
+fn the_entry_waits_for_tasks_a_suspended_scope_holds() {
+    if !have_clang() {
+        return;
+    }
+    assert_eq!(
+        agrees(&format!(
+            "{ASK}{KK}{HELD}(def main (fn () (println (show (match (held) ((Kk f) 1) ((Done x) x))))))"
+        )),
+        "1\n"
+    );
+}
+
+/// `stash` captures a continuation in the task that runs it and leaves it in a Ref.
+const STASH: &str = "(def body (fn () (+ (ask) 1)))\n\
+    (def stash (fn (r) (handle (body) (ask (k) (let ((u (ref-set! r (Kk k)))) (Done 0))) \
+    (return (x) (Done x)))))\n\
+    (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n";
+
+#[test]
+fn a_continuation_whose_task_has_ended_is_abandoned_when_dropped() {
+    if !have_clang() {
+        return;
+    }
+    // g's initializer runs in the spawned task, so that task owns the continuation g holds.
+    // Main overwrites g's contents, dropping the last reference: the drop goes to the owner
+    // while it runs, or is abandoned in place once it has ended (H29). Either way the spawned
+    // task's fault is the outcome and the leak check finds nothing.
+    let m = faults_alike(
+        &format!(
+            "{ASK}{KK}{STASH}(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
+             (u (ref-set! g (Done 1)))) 0))))) unit)))"
+        ),
+        "task.not_sendable",
+    );
+    assert!(m.contains("`g` holds a Ref"), "{m}");
+}
+
+#[test]
+fn an_abandoned_continuation_gives_back_its_mutex() {
+    if !have_clang() {
+        return;
+    }
+    // As above, but the abandoned segment is inside a with-mutex callback on mm: main can take
+    // mm afterwards (it is released, not left held), or is cancelled by the scope's fault.
+    let m = faults_alike(
+        &format!(
+            "{ASK}{KK}(def mm (mutex 0))\n\
+             (def bodym (fn () (with-mutex mm (fn (n) (let ((u (ask))) (Pair (+ n 1) unit))))))\n\
+             (def stash (fn (r) (handle (bodym) (ask (k) (let ((u (ref-set! r (Kk k)))) (Done 0))) \
+             (return (x) (Done 0)))))\n\
+             (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n\
+             (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
+             (u (ref-set! g (Done 1)))) (with-mutex mm (fn (n) (Pair n n)))))))) unit)))"
+        ),
+        "task.not_sendable",
+    );
+    assert!(m.contains("`g` holds a Ref"), "{m}");
+}
+
+#[test]
+fn an_unwinding_tasks_drain_wakes_a_child_blocked_on_a_suspended_lock() {
+    if !have_clang() {
+        return;
+    }
+    // The clause holds m through its suspended body (lock_depth 1), spawns a child that blocks
+    // natively on m, spins a little and faults. The unwind drains the scope with the lock still
+    // held by the suspended body: the child's cancellation must wake it from its mutex wait, or
+    // the drain deadlocks (H31). The body is dropped at the task's end, releasing m.
+    faults_alike(
+        &format!(
+            "{STOP}(def spin (fn (n) (if (<= n 0) 0 (spin (- n 1)))))\n\
+             (def main (fn () (let ((m (mutex 0)) \
+             (x (scope (fn (s) (handle (bump m) (stop (k) (let ((t (spawn s (fn () (with-mutex m (fn (n) (Pair n n)))))) \
+             (w (spin 300000)) (z (/ 1 0))) unit))))))) unit)))"
+        ),
+        "eval.div_by_zero",
+    );
+}
+
+#[test]
+fn a_scope_runs_its_bodys_drops_before_it_waits() {
+    if !have_clang() {
+        return;
+    }
+    // The clause drops the body, which holds m, and spawns a task that takes m. A native mutex
+    // stays held until the drop runs, so the scope's wait for its tasks is a drop point: without
+    // it the task waits for m forever (the interpreter's with-mutex never blocks).
+    assert_eq!(
+        agrees(&format!(
+            "{STOP}(def main (fn () (let ((m (mutex 0)) (x (scope (fn (s) (handle (bump m) (stop (k) \
+             (let ((t (spawn s (fn () (with-mutex m (fn (n) (Pair n n))))))) unit))))))) \
+             (println (show (with-mutex m (fn (n) (Pair n n))))))))"
+        )),
+        "0\n"
+    );
+}
+
+#[test]
+fn recursion_in_a_body_goes_as_deep_as_outside_it() {
+    if !have_clang() {
+        return;
+    }
+    // A body in the root task gets a root-size stack, and one in a spawned task a task-size one
+    // (I4): two million frames fit in main's, not in a task's. Native only: the interpreter's
+    // frame limit is a million.
+    let deep = format!("{ASK}(def deep (fn (n) (if (<= n 0) 0 (+ 1 (deep (- n 1))))))\n");
+    let c = codebase(&format!(
+        "{deep}(def main (fn () (println (show (handle (+ (ask) (deep 2000000)) (ask (k) (k 1)))))))"
+    ));
+    let r = run_with_timeout(&build_main(&c).path, 2, &here(), LIMIT);
+    assert_eq!(
+        (r.stdout.as_str(), r.stderr.as_str(), r.code),
+        ("2000001\n", "", 0)
+    );
+    let c = codebase(&format!(
+        "{deep}(def main (fn () (println (show (scope (fn (s) (await (spawn s (fn () \
+         (handle (+ (ask) (deep 2000000)) (ask (k) (k 1))))))))))))"
+    ));
+    let r = run_with_timeout(&build_main(&c).path, 2, &here(), LIMIT);
+    assert!(
+        r.stderr.starts_with("error[eval.stack_overflow]"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn deep_and_nested_handlers_agree() {
+    if !have_clang() {
+        return;
+    }
+    // A perform skips an inner handler of another effect, and each resumption re-attaches the
+    // whole chain.
+    assert_eq!(
+        agrees(&format!(
+            "{ASK}(effect Tell (tell : (-> Int Unit)))\n\
+             (def main (fn () (println (show (handle (handle (+ (ask) (let ((u (tell 5))) (ask))) \
+             (tell (n k) (+ n (k unit)))) (ask (k) (k 100)))))))"
+        )),
+        "205\n"
+    );
+}
+
+#[test]
+fn handlers_run_clean_under_thread_sanitizer() {
+    // Parks inside a body and inside a clause under 8 workers (I6). The build alone compiles the
+    // runtime's TSan fiber annotations for body fibers, wherever clang can build with TSan; the
+    // run is skipped where a trivial TSan binary doesn't run (macOS 26, plan amendment A13).
+    if !have_clang() || !sanitizer_works("thread", false) {
+        eprintln!("warning: clang cannot build with ThreadSanitizer; skipping");
+        return;
+    }
+    let src = format!(
+        "{ASK}(def go (fn (n acc) (if (<= n 0) acc (let ((u (sleep 1))) (go (- n 1) (+ acc (ask)))))))\n\
+         (def main (fn () (println (show (scope (fn (s) (let ((ts (spawn s (fn () (handle (go 20 0) (ask (k) (let ((u (sleep 1))) (k 1)))))))) (await ts))))))))"
+    );
+    let b = build_sanitized(&codebase(&src), "thread");
+    if !sanitizer_works("thread", true) {
+        eprintln!("warning: ThreadSanitizer does not run here; skipping the run");
+        return;
+    }
+    let r = run_with_timeout(&b.path, 8, &here(), LIMIT);
+    assert_eq!((r.stdout.as_str(), r.code), ("20\n", 0), "{}", r.stderr);
+    assert!(!r.stderr.contains("ThreadSanitizer"), "{}", r.stderr);
+}
+
+/// Whether a trivial program builds with `-fsanitize=kind` and, when `run`, runs (see stress.rs).
+fn sanitizer_works(kind: &str, run: bool) -> bool {
+    let Some(clang) = alang_llvm::find_clang() else {
+        return false;
+    };
+    let dir = std::env::temp_dir().join(format!("alang-hsan-{kind}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let src = dir.join("probe.c");
+    let exe = dir.join("probe");
+    let within = |cmd: &mut std::process::Command| -> bool {
+        let Ok(mut child) = cmd
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(s)) => return s.success(),
+                Ok(None) if start.elapsed() < std::time::Duration::from_secs(10) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+    };
+    let ok = std::fs::write(&src, "int main(void) { return 0; }\n").is_ok()
+        && within(
+            std::process::Command::new(clang)
+                .arg(format!("-fsanitize={kind}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe),
+        )
+        && (!run || within(&mut std::process::Command::new(&exe)));
+    let _ = std::fs::remove_dir_all(&dir);
+    ok
+}

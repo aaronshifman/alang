@@ -84,3 +84,17 @@ fn unwinding_through_c_frames() {
         rt_test("unwind", &["-arch", "x86_64"], &["arch", "-x86_64"]);
     }
 }
+
+#[test]
+fn handler_fibers_switch_unwind_and_drop() {
+    rt_test("handlers", &[], &[]);
+    // The x86_64 trampoline and catch point too, under Rosetta when it is installed.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && Command::new("arch")
+            .args(["-x86_64", "/usr/bin/true"])
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        rt_test("handlers", &["-arch", "x86_64"], &["arch", "-x86_64"]);
+    }
+}

@@ -26,8 +26,8 @@ static __attribute__((noinline)) void middle(void) {
     inner();
 }
 /* The stop function's catch, overridden here: record, and return to main for good. */
-static void test_caught(Task *t, _Unwind_Action actions, struct _Unwind_Context *ctx) {
-    (void)t;
+static void test_caught(Fiber *f, _Unwind_Action actions, struct _Unwind_Context *ctx) {
+    if (f != &ft.main) abort();
     caught = 1;
     caught_at_end = (actions & _UA_END_OF_STACK) != 0;
     caught_in = (uintptr_t)_Unwind_GetRegionStart(ctx);
@@ -36,7 +36,7 @@ static void test_caught(Task *t, _Unwind_Action actions, struct _Unwind_Context 
 }
 /* As in the runtime's fiber_main: the catch point is the frame of a callee of fiber_main. */
 static __attribute__((noinline)) void task_body(Task *t) {
-    t->catch_fp = (uintptr_t)__builtin_frame_address(0);
+    t->main.catch_fp = (uintptr_t)__builtin_frame_address(0);
     middle();
 }
 void fiber_main(void *arg) {
@@ -53,7 +53,8 @@ int main(void) {
     thr_register();
     on_caught = test_caught;
     st = stack_get(TASK_STACK);
-    ft.sp = fiber_init(st, &ft);
+    ft.fib = &ft.main; /* raise_unwind unwinds the task's running fiber, its own here */
+    ft.sp = fiber_init(st, &ft, fiber_start);
     ctx_switch(&main_sp, ft.sp); /* runs until cleanup_migrate switches out */
     if (cleaned != 1 + 10 || caught) { fprintf(stderr, "first leg: %d %d\n", cleaned, caught); return 1; }
     pthread_t th;

@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,7 +65,9 @@ static void unlock(Lock *l) { atomic_store_explicit(&l->v, 0, memory_order_relea
 
 /* ---- objects -------------------------------------------------------------------------- */
 typedef struct { uint32_t rc; uint16_t tag : 14, mut : 1, shared : 1; uint16_t arity; } Hdr;
-enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX };
+enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX, T_CONT };
+/* A continuation (V7, H34): defined with the handlers, below. */
+typedef struct ContO ContO;
 typedef struct { Hdr h; W f[]; } Ctor;
 typedef struct { Hdr h; int64_t len; char b[]; } Str;
 typedef struct { Hdr h; double x; } Flt;
@@ -84,11 +87,12 @@ typedef struct { Hdr h; Lock lock; int state; W result; Fault *fault; Task *task
  * `cancelled`, its tasks are cancelled, new ones included (R16); once `closing`, its owner is
  * leaving it. `first` is the Task.gidx of the first task to end (-1: none yet), `fault` the first
  * fault (owned) and `suppressed` how many later ones it stands for. `handles` are a timeout's or
- * race's task handles (owned; 0 if unused). All under `lock`. */
+ * race's task handles (owned; 0 if unused). Once `abandoned` (a dropped continuation's scope that
+ * could not wait, H29), nobody waits for its tasks and `owner` may be gone. All under `lock`. */
 enum { G_SCOPE, G_TIMEOUT, G_RACE };
 typedef struct {
     Hdr h; Lock lock;
-    int kind, open, waiting, cancelled, closing, first;
+    int kind, open, waiting, cancelled, closing, first, abandoned;
     int64_t pending;
     Task *owner, *kids;
     Fault *fault;
@@ -114,8 +118,17 @@ static const char *const alang_ctor_names[1];
 static const int32_t alang_prelude_ctors[13];
 static const int64_t alang_fun_count = 0;
 static const char *const alang_fun_defs[1];
+static const char *const alang_effect_names[1];
+static const char *const *const alang_effect_ops[1];
+static const int64_t alang_effect_count = 0;
 W alang_entry(void) { abort(); }
+void alang_resume(void) { abort(); }
+/* tests/rt/handlers.c applies closures itself. */
+#ifndef ALANG_OWN_APPLY
 W alang_apply(W c, W a) { (void)c; (void)a; abort(); }
+#else
+W alang_apply(W c, W a);
+#endif
 #else
 extern const char *const alang_ctor_names[];
 extern const int32_t alang_ctor_arity[];
@@ -128,6 +141,13 @@ extern _Atomic int64_t *const alang_global_states[];
 extern const int64_t alang_global_count;
 extern W alang_entry(void);
 extern W alang_apply(W c, W a); /* calls closure `c` on `a`, consuming both */
+/* Each user effect's name, and its operations' names (V7, for messages). */
+extern const char *const alang_effect_names[];
+extern const char *const *const alang_effect_ops[];
+extern const int64_t alang_effect_count;
+/* `tailcc i64 (i64 k, i64 v)`, emitted: what calling a continuation calls (H34). C only takes
+ * its address. */
+extern void alang_resume(void);
 #endif
 
 /* ---- program output ------------------------------------------------------------------- */
@@ -274,6 +294,8 @@ typedef struct Thr {
     W *mstack; size_t msp, mcap;      /* mark_shared's stack */
     _Atomic int64_t live;             /* objects allocated minus freed by this thread */
     Worker *worker;                   /* NULL off the worker threads */
+    Task *stand_in;                   /* the current task off the workers: the retired root while
+                                       * run_to_end releases the globals (H34) */
     struct Thr *next;                 /* the registry, for live_total */
 } Thr;
 static _Thread_local Thr thr_tls;
@@ -306,7 +328,7 @@ static void *obj_new(int32_t fid, uint16_t tag, uint16_t arity, size_t bytes) {
     if (!h) rt_fault(fid, "eval.out_of_memory", "allocating %zu bytes failed", bytes);
     h->rc = 1;
     h->tag = tag;
-    h->mut = (tag == T_ARRAY || tag == T_REF);
+    h->mut = (tag == T_ARRAY || tag == T_REF || tag == T_CONT); /* a continuation is not sendable (U5) */
     h->shared = 0;
     h->arity = arity;
     live_add(1);
@@ -356,8 +378,10 @@ static void dpush(Thr *t, W w) {
     t->dstack[t->dsp++] = w;
 }
 
+static int cont_zero(ContO *k);
 /* Drops a reference; objects that reach zero are freed, then their children, iteratively. The
- * fast path (the count stays above zero) never touches the thread state. */
+ * fast path (the count stays above zero) never touches the thread state. A suspended continuation
+ * that reaches zero is not freed but queued for its unwind-drop (H29). */
 void rt_dec(W w) {
     if (!IS_PTR(w)) return;
     Hdr *h = HDR(w);
@@ -398,11 +422,15 @@ void rt_dec(W w) {
             break;
         }
         case T_MUTEX: dpush(t, ((MutexO *)h)->v); break;
+        case T_CONT:
+            if (cont_zero((ContO *)h)) goto next; /* kept until its drop has run */
+            break;
         default:
             for (int i = 0; i < h->arity; i++) dpush(t, ((Ctor *)h)->f[i]);
         }
         free(h);
         live_add_to(t, -1);
+    next:
         for (;;) {
             if (t->dsp == base) return;
             h = HDR(t->dstack[--t->dsp]);
@@ -437,7 +465,8 @@ static void mark_shared(W w) {
         case T_TASK:
         case T_SCOPE:
         case T_CHAN:
-        case T_MUTEX: break;
+        case T_MUTEX:
+        case T_CONT: break; /* never reached: a continuation is never shared */
         case T_ARRAY: {
             Arr *a = (Arr *)h;
             for (int64_t i = 0; i < a->len; i++) mpush(t, a->buf[i]);
@@ -497,9 +526,15 @@ W rt_field(int32_t fid, W o, int64_t i) {
     return v;
 }
 
+static void *cont_fn(int32_t fid);
+/* The function to call `c` with: a closure's own (tested first), or alang_resume for a
+ * continuation (H34). */
 void *rt_closure_fn(int32_t fid, W c) {
-    if (!IS_PTR(c) || HDR(c)->tag != T_CLOSURE) INTERNAL(fid, "calling a non-closure");
-    return AS(Clo, c)->fn;
+    if (IS_PTR(c)) {
+        if (HDR(c)->tag == T_CLOSURE) return AS(Clo, c)->fn;
+        if (HDR(c)->tag == T_CONT) return cont_fn(fid);
+    }
+    INTERNAL(fid, "calling a non-closure");
 }
 
 int64_t rt_ctor_tag(int32_t fid, W w) {
@@ -614,11 +649,14 @@ W rt_p_exit(int32_t fid, W n) {
 /* ---- fibers ---------------------------------------------------------------------------- */
 /* A fiber's context is its saved stack pointer; ctx_switch saves the callee-saved registers on
  * the current stack, stores sp in *save, switches to `to` and restores the registers saved there.
- * fiber_start, a fiber's outermost frame, says in its CFI that its return address is undefined:
- * the end of the stack, for the unwinder. */
+ * fiber_start (a task's fiber) and body_start (a handled body's fiber, V7), a fiber's outermost
+ * frame, say in their CFI that their return address is undefined: the end of the stack, for the
+ * unwinder. */
 void ctx_switch(void **save, void *to);
 void fiber_start(void);
 void fiber_main(void *arg);
+void body_start(void);
+void body_main(void *arg);
 #ifdef __APPLE__
 #define ASM_SYM(x) "_" #x
 #else
@@ -643,6 +681,10 @@ __asm__(".text\n.p2align 2\n.globl " ASM_SYM(ctx_switch) "\n" ASM_SYM(ctx_switch
         ".globl " ASM_SYM(fiber_start) "\n" ASM_SYM(fiber_start) ":\n"
         "  .cfi_startproc\n  .cfi_undefined x30\n"
         "  mov x0, x19\n  bl " ASM_SYM(fiber_main) "\n  brk #1\n"
+        "  .cfi_endproc\n"
+        ".globl " ASM_SYM(body_start) "\n" ASM_SYM(body_start) ":\n"
+        "  .cfi_startproc\n  .cfi_undefined x30\n"
+        "  mov x0, x19\n  bl " ASM_SYM(body_main) "\n  brk #1\n"
         "  .cfi_endproc\n");
 #elif defined(__x86_64__)
 __asm__(".text\n.globl " ASM_SYM(ctx_switch) "\n" ASM_SYM(ctx_switch) ":\n"
@@ -652,6 +694,10 @@ __asm__(".text\n.globl " ASM_SYM(ctx_switch) "\n" ASM_SYM(ctx_switch) ":\n"
         ".globl " ASM_SYM(fiber_start) "\n" ASM_SYM(fiber_start) ":\n"
         "  .cfi_startproc\n  .cfi_undefined rip\n"
         "  movq %r12, %rdi\n  call " ASM_SYM(fiber_main) "\n  ud2\n"
+        "  .cfi_endproc\n"
+        ".globl " ASM_SYM(body_start) "\n" ASM_SYM(body_start) ":\n"
+        "  .cfi_startproc\n  .cfi_undefined rip\n"
+        "  movq %r12, %rdi\n  call " ASM_SYM(body_main) "\n  ud2\n"
         "  .cfi_endproc\n");
 #else
 #error "alang native fibers support aarch64 and x86_64"
@@ -660,31 +706,33 @@ __asm__(".text\n.globl " ASM_SYM(ctx_switch) "\n" ASM_SYM(ctx_switch) ":\n"
 #define ROOT_STACK ((size_t)1 << 30)  /* the root task: main's depth is unchanged (A1) */
 #define TASK_STACK ((size_t)64 << 20) /* a spawned task (A1) */
 #define STACK_POOL 64
+#define ROOT_POOL 4 /* root-size body stacks (H34): a `handle` in a loop in main maps none */
 typedef struct Stack {
     char *base;
     size_t size;
     struct Stack *next;
 } Stack;
-static Stack *stack_pool;
-static int stack_pooled;
+static Stack *stack_pool, *root_pool;
+static int stack_pooled, root_pooled;
 static pthread_mutex_t stack_mx = PTHREAD_MUTEX_INITIALIZER;
 
-/* The initial frame of a new fiber: its first switch "returns" into fiber_start with `arg`
- * in a callee-saved register (x19 / r12), which fiber_start passes to fiber_main. */
+/* The initial frame of a new fiber: its first switch "returns" into `entry` (fiber_start or
+ * body_start) with `arg` in a callee-saved register (x19 / r12), which it passes to fiber_main or
+ * body_main. */
 #if defined(__aarch64__)
-static void *fiber_init(Stack *s, void *arg) {
+static void *fiber_init(Stack *s, void *arg, void (*entry)(void)) {
     uint64_t *sp = (uint64_t *)(((uintptr_t)(s->base + s->size) & ~(uintptr_t)15) - 160);
     memset(sp, 0, 160);
-    sp[0] = (uint64_t)(uintptr_t)arg;          /* x19 */
-    sp[11] = (uint64_t)(uintptr_t)fiber_start; /* x30 */
+    sp[0] = (uint64_t)(uintptr_t)arg;    /* x19 */
+    sp[11] = (uint64_t)(uintptr_t)entry; /* x30 */
     return sp;
 }
 #else
-/* ctx_switch's `ret` pops fiber_start's address and leaves rsp % 16 == 0 (the aligned top), so
- * fiber_start's call enters fiber_main with rsp % 16 == 8, as the SysV ABI requires. */
-static void *fiber_init(Stack *s, void *arg) {
+/* ctx_switch's `ret` pops the entry's address and leaves rsp % 16 == 0 (the aligned top), so the
+ * entry's call enters fiber_main with rsp % 16 == 8, as the SysV ABI requires. */
+static void *fiber_init(Stack *s, void *arg, void (*entry)(void)) {
     uint64_t *sp = (uint64_t *)((uintptr_t)(s->base + s->size) & ~(uintptr_t)15);
-    *--sp = (uint64_t)(uintptr_t)fiber_start;
+    *--sp = (uint64_t)(uintptr_t)entry;
     *--sp = 0; /* rbp */
     *--sp = 0; /* rbx */
     *--sp = (uint64_t)(uintptr_t)arg; /* r12 */
@@ -696,14 +744,16 @@ static void *fiber_init(Stack *s, void *arg) {
 #endif
 
 /* A stack of `size` bytes with a PROT_NONE guard page at its low end; the OS commits pages as they
- * are touched. Task stacks come from the pool when it has one. */
+ * are touched. Task-size and root-size stacks come from their pool when it has one; the two sizes
+ * are pooled apart. */
 static Stack *stack_get(size_t size) {
-    if (size == TASK_STACK) {
+    if (size == TASK_STACK || size == ROOT_STACK) {
+        Stack **pool = size == TASK_STACK ? &stack_pool : &root_pool;
         pthread_mutex_lock(&stack_mx);
-        Stack *p = stack_pool;
+        Stack *p = *pool;
         if (p) {
-            stack_pool = p->next;
-            stack_pooled--;
+            *pool = p->next;
+            if (size == TASK_STACK) stack_pooled--; else root_pooled--;
         }
         pthread_mutex_unlock(&stack_mx);
         if (p) return p;
@@ -717,12 +767,14 @@ static Stack *stack_get(size_t size) {
     return s;
 }
 static void stack_put(Stack *s) {
-    if (s->size == TASK_STACK) {
+    if (s->size == TASK_STACK || s->size == ROOT_STACK) {
+        int task = s->size == TASK_STACK;
         pthread_mutex_lock(&stack_mx);
-        if (stack_pooled < STACK_POOL) {
-            s->next = stack_pool;
-            stack_pool = s;
-            stack_pooled++;
+        if (task ? stack_pooled < STACK_POOL : root_pooled < ROOT_POOL) {
+            Stack **pool = task ? &stack_pool : &root_pool;
+            s->next = *pool;
+            *pool = s;
+            if (task) stack_pooled++; else root_pooled++;
             s = NULL;
         }
         pthread_mutex_unlock(&stack_mx);
@@ -803,6 +855,55 @@ static int dq_empty(Deque *q) {
 /* Every program runs as the root task, a fiber on a 1 GiB stack, scheduled over `nworkers`
  * worker threads (ALANG_THREADS, default: the number of cores). The OS main thread only starts
  * the workers and waits for the root to retire. */
+
+/* One of a task's fibers (V7, H34): its own (Task.main), or a handled body's (Handler.body). */
+typedef struct Fiber {
+    Stack *stack;                 /* a body's stack (a task's own is Task.stack) */
+    void *sp;                     /* a body's initial context */
+    uintptr_t catch_fp;           /* run_task's or body_run's frame: where an unwind of it stops */
+    struct _Unwind_Exception exc; /* each fiber unwinds with its own */
+    int dropping;                 /* unwinding for a drop: DROP_DROP or DROP_ABANDON (H29) */
+    void *tsan;                   /* its TSan fiber (NULL without TSan) */
+} Fiber;
+/* A drop unwinds a dropped continuation's body in its owner (DROP_DROP); a drop whose owner has
+ * ended abandons it in place (DROP_ABANDON): nothing drains or waits (H29). */
+enum { DROP_NONE, DROP_DROP, DROP_ABANDON };
+/* A `handle`'s record (H34), malloc'd. While attached it is on its task's chain (Task.handlers,
+ * innermost first, through `parent`); while its body is suspended it is owned by a continuation.
+ * Its side is the fiber that ran `handle` or last resumed the body: `parent`'s body fiber, or the
+ * task's own when `parent` is NULL. `side` points at where that fiber's context is saved. */
+typedef struct Handler {
+    int64_t effect;          /* Program.effects index */
+    int64_t n;               /* clauses */
+    W *clauses;              /* owned, operation order (a copy: the emitter's alloca dies) */
+    W ret;                   /* owned return clause, or 0 (the identity) */
+    W body_thunk;            /* owned until body_run applies it */
+    Fiber body;              /* the body's fiber */
+    void **side;
+    struct Handler *parent;  /* the next handler out while attached */
+    int status;              /* H_RETURN, H_PERFORM, H_UNWOUND, H_DROPPED */
+    /* the message across a switch: a perform's operation, arguments (malloc'd) and
+     * continuation, or the body's value */
+    int64_t index, nargs;
+    W *args;
+    W k, value;
+} Handler;
+enum { H_RETURN, H_PERFORM, H_UNWOUND, H_DROPPED };
+enum { K_SUSPENDED, K_RESUMED, K_DROPPING };
+/* A continuation (T_CONT, mutable so never sendable): the suspended chain from `inner` (the
+ * performing body's handler) out to `outer` (the handler it performed to), owned by the task that
+ * captured it, which it keeps alive (Task.refs). `sp` is the performing body's context; `value`
+ * the resumption's argument; `dnext` links it on a task's queued drops. */
+struct ContO {
+    Hdr h;
+    struct Handler *outer, *inner;
+    struct Task *owner;
+    void *sp;
+    int state, abandon;
+    W value;
+    struct ContO *dnext;
+};
+
 struct Task {
     void *sp;              /* saved context while switched out */
     Stack *stack;          /* NULL until the task first runs */
@@ -826,15 +927,21 @@ struct Task {
     W handle;              /* owned TaskO */
     W scope;               /* owned ScopeO it was spawned into */
     Task *parent;          /* the spawner, kept alive by `refs` (A12) */
-    _Atomic int32_t refs;  /* 1 until retired, plus 1 per child */
+    _Atomic int32_t refs;  /* 1 until retired, plus 1 per child and per continuation it owns */
     int32_t site;          /* fid of the spawn, for fault messages */
     Task *anext, *aprev;   /* the live-task list, in spawn order, under tasks_lock */
-    void *tsan;            /* its TSan fiber while it has a stack (NULL without TSan) */
     int unw;               /* UNW_NONE, or what it is unwinding with */
     Fault *fault;          /* UNW_FAULT's payload (owned) */
     W result;              /* a spawned task's value, owned until published */
-    uintptr_t catch_fp;    /* run_task's frame: the stop function's catch point */
-    struct _Unwind_Exception exc;
+    /* V7 (H34). The scheduler saves whichever fiber the task is on in `sp`. */
+    Fiber main;            /* its own fiber (its TSan fiber while it has a stack) */
+    Fiber *fib;            /* the fiber it runs on */
+    Handler *handlers;     /* the attached handlers, innermost first */
+    ContO *_Atomic drops;  /* dropped continuations to unwind at its next drop point (H29) */
+    ContO *drops_tail;
+    Lock dlock;            /* guards drops and ended: other tasks queue drops on a live owner */
+    int ended;             /* its last drop has run: later drops of its continuations abandon */
+    int32_t resume_fid;    /* the function that called a continuation (rt_closure_fn) */
 };
 enum { UNW_NONE, UNW_CANCEL, UNW_FAULT };
 /* Wait queues, each under the lock of what it waits on. */
@@ -894,6 +1001,8 @@ struct Worker {
     uint64_t rng;     /* victim choice (xorshift) */
     unsigned tick;
     void *tsan;       /* the worker thread's own TSan fiber (NULL without TSan) */
+    Stack *body_stacks; /* cached task-size body stacks (H34), at most BODY_CACHE */
+    int nbody;
 };
 
 /* Every context switch goes through here: the scheduler to a task (worker_main), and a task back
@@ -1093,9 +1202,9 @@ static void task_unref(Task *t) {
  * main thread may be waiting for it. */
 static void retire(Task *t) {
 #ifdef ALANG_TSAN
-    __tsan_destroy_fiber(t->tsan);
+    __tsan_destroy_fiber(t->main.tsan);
 #endif
-    t->tsan = NULL;
+    t->main.tsan = NULL;
     stack_put(t->stack);
     t->stack = NULL;
     live_list_remove(t);
@@ -1111,35 +1220,51 @@ static void run_spawned(Task *t);
 static void task_finish(Task *t);
 
 /* ---- unwinding (C4 plan, B1) -------------------------------------------------------------- */
-/* A task-local fault or a cancellation unwinds the task's fiber with _Unwind_ForcedUnwind: every
- * frame's cleanup runs (alang landing pads, C cleanup attributes), and at the first frame above
- * run_task's frame pointer (run_task's or fiber_main's, see unwind_stop) the task ends. */
-/* tests/rt/unwind.c only: inspects the catch, then replaces fiber_end */
-static void (*on_caught)(Task *, _Unwind_Action, struct _Unwind_Context *);
+/* A task-local fault or a cancellation unwinds the task's running fiber with
+ * _Unwind_ForcedUnwind: every frame's cleanup runs (alang landing pads, C cleanup attributes), and
+ * at the first frame above the fiber's catch point (see unwind_stop) the task ends, or, on a
+ * handled body's fiber (V7), the unwind goes on from the handler's side (body_unwound). A drop
+ * unwinds a dropped continuation's body fibers the same way (H29, H34). */
+/* tests/rt/{unwind,handlers}.c only: inspects the catch (then may replace what follows) */
+static void (*on_caught)(Fiber *, _Unwind_Action, struct _Unwind_Context *);
 __attribute__((noreturn)) static void fiber_end(Task *t);
-/* Stops at the first frame above run_task's frame pointer (catch_fp). _Unwind_GetCFA is the
- * frame's true CFA under libgcc, which stops at run_task's own frame (it has no cleanups), and the
- * frame's SP under libunwind (Apple, LLVM), which stops at fiber_main's: its SP is run_task's CFA.
- * Either way the catch is at a real frame with unwind info, before fiber_start ends the stack. The
- * unwinder's own frames stay on the fiber stack, which is retired with it. Reaching the end of the
- * stack without a match cannot happen; if it did, it is treated as caught. */
+__attribute__((noreturn)) static void body_unwound(Handler *h);
+static Task *cur_task(void);
+static int run_drops(Task *t);
+/* Stops at the first frame above the fiber's catch_fp: run_task's frame pointer, or body_run's.
+ * _Unwind_GetCFA is the frame's true CFA under libgcc, which stops at run_task's own frame (it has
+ * no cleanups), and the frame's SP under libunwind (Apple, LLVM), which stops at fiber_main's: its
+ * SP is run_task's CFA. Either way the catch is at a real frame with unwind info, before
+ * fiber_start ends the stack (body_run, body_main and body_start likewise). The unwinder's own
+ * frames stay on the fiber stack, which is retired with it. Reaching the end of the stack without
+ * a match cannot happen; if it did, it is treated as caught. */
 static _Unwind_Reason_Code unwind_stop(int version, _Unwind_Action actions, _Unwind_Exception_Class cls,
                                        struct _Unwind_Exception *e, struct _Unwind_Context *ctx, void *param) {
     (void)version;
     (void)cls;
     (void)e;
-    Task *t = param;
-    if ((actions & _UA_END_OF_STACK) || (uintptr_t)_Unwind_GetCFA(ctx) > t->catch_fp) {
-        if (on_caught) on_caught(t, actions, ctx);
-        fiber_end(t);
+    Fiber *f = param;
+    if ((actions & _UA_END_OF_STACK) || (uintptr_t)_Unwind_GetCFA(ctx) > f->catch_fp) {
+        if (on_caught) on_caught(f, actions, ctx);
+        Task *t = cur_task(); /* the unwind may have parked in a cleanup and moved (A14) */
+        if (f == &t->main) fiber_end(t);
+        body_unwound((Handler *)(void *)((char *)f - offsetof(Handler, body)));
     }
     return _URC_NO_REASON;
 }
+/* Unwinds the task's running fiber, with that fiber's own exception object. */
 __attribute__((noreturn, noinline)) static void raise_unwind(Task *t) {
-    memset(&t->exc, 0, sizeof t->exc);
-    t->exc.exception_class = 0x414C414E47000000ULL; /* "ALANG" */
-    _Unwind_ForcedUnwind(&t->exc, unwind_stop, t);
+    Fiber *f = t->fib;
+    memset(&f->exc, 0, sizeof f->exc);
+    f->exc.exception_class = 0x414C414E47000000ULL; /* "ALANG" */
+    _Unwind_ForcedUnwind(&f->exc, unwind_stop, f);
     die(-1, "internal", "unwinding failed");
+}
+/* Unwinds the running fiber for a drop (H29): only its frames' releases run, and at its catch
+ * the drop goes on to the next body fiber out (body_unwound). */
+__attribute__((noreturn)) static void raise_drop(Task *t, int mode) {
+    t->fib->dropping = mode;
+    raise_unwind(t);
 }
 __attribute__((noreturn)) static void raise_fault(Task *t, Fault *f) {
     t->unw = UNW_FAULT;
@@ -1160,7 +1285,7 @@ static int cancel_pending(Task *t) { return atomic_load(&t->cancel) && t->unw ==
 /* Runs the task's body. Its frame pointer is the stop function's catch point, so an unwind is
  * caught at this frame or at fiber_main's, never at the trampoline; it holds no cleanups. */
 static __attribute__((noinline)) void run_task(Task *t) {
-    t->catch_fp = (uintptr_t)__builtin_frame_address(0);
+    t->main.catch_fp = (uintptr_t)__builtin_frame_address(0);
     if (t == &root_task) {
         W r = alang_entry();
         rt_dec(r);
@@ -1175,8 +1300,23 @@ void fiber_main(void *arg) {
 }
 #endif
 static Fault *root_fault; /* the root's fault, reported by run_to_end once every task retired (B5) */
-/* The task is done, normally or unwound: its outcome is published and it switches out for good. */
+/* The task is done, normally or unwound: the drops queued until now run (H29, point 3), then its
+ * outcome is published and it switches out for good. A drop queued after `ended` is set is
+ * abandoned by whichever task drops it (H29, the ended-owner case). */
 __attribute__((noreturn)) static void fiber_end(Task *t) {
+    for (;;) {
+        run_drops(t);
+        t = cur_task(); /* a drop may have parked (A14) */
+        lock(&t->dlock);
+        int more = t->drops != NULL;
+        if (!more) t->ended = 1;
+        unlock(&t->dlock);
+        if (!more) break;
+    }
+    if (t->unw != UNW_NONE && t->result) { /* a drop's fault replaced the value */
+        rt_dec(t->result);
+        t->result = 0;
+    }
     if (t == &root_task) {
         if (t->unw == UNW_FAULT) root_fault = t->fault;
         else if (t->unw == UNW_CANCEL) die(-1, "internal", "the main task was cancelled");
@@ -1216,12 +1356,14 @@ static void *worker_main(void *arg) {
         w->cur = t;
         if (!t->stack) {
             t->stack = stack_get(t == &root_task ? ROOT_STACK : TASK_STACK);
-            t->sp = fiber_init(t->stack, t);
+            t->sp = fiber_init(t->stack, t, fiber_start);
+            t->fib = &t->main;
 #ifdef ALANG_TSAN
-            t->tsan = __tsan_create_fiber(0);
+            t->main.tsan = __tsan_create_fiber(0);
 #endif
         }
-        switch_to(&w->sched_sp, t->sp, t->tsan);
+        /* The fiber the task switched out on: its own, or a handled body's (I4). */
+        switch_to(&w->sched_sp, t->sp, t->fib->tsan);
         w->cur = NULL;
         switch (w->after) {
         case AFTER_UNLOCK:
@@ -1274,9 +1416,11 @@ static void start_runtime(void) {
 }
 
 /* ---- CAFs ------------------------------------------------------------------------------- */
+/* The running task: the worker's, or off the workers the stand-in (H34), if any. */
 static Task *cur_task(void) {
-    Worker *w = thr()->worker;
-    return w ? w->cur : NULL;
+    Thr *me = thr();
+    Worker *w = me->worker;
+    return w ? w->cur : me->stand_in;
 }
 /* Where the current task was spawned, or INT32_MIN in the root task and off the workers. */
 static int32_t task_site(void) {
@@ -1318,11 +1462,14 @@ void rt_fault(int32_t fid, const char *code, const char *fmt, ...) {
 }
 
 /* ---- tasks and scopes ------------------------------------------------------------------- */
-/* Called first by every yielding primitive (A9): the with-mutex lock rule (spec 4.4), then
- * cancellation (spec 6.1), in the interpreter's order. */
+/* Called first by every yielding primitive (A9): a drop point (H29: the queued drops run first),
+ * then the with-mutex lock rule (spec 4.4), then cancellation (spec 6.1), in the interpreter's
+ * order. */
 static void yield_point(int32_t fid) {
     Task *t = cur_task();
     if (!t) return;
+    if (run_drops(t)) raise_unwind(cur_task());
+    t = cur_task();
     if (t->lock_depth > 0)
         rt_fault(fid, "mutex.yield_while_locked",
                  "a with-mutex callback reached a yield point (IO, sleep, yield, await, send, recv, "
@@ -1396,18 +1543,44 @@ static Fault *group_fault_locked(ScopeO *g) {
 }
 /* Undoes a scope whose body unwinds (a C cleanup, armed while the body runs): its tasks are
  * cancelled and waited for (interpreter: drain). A fault of one of them replaces a cancellation;
- * a fault the owner is already unwinding stays, and the child's is counted in its message. */
+ * a fault the owner is already unwinding stays, and the child's is counted in its message.
+ * Unwinding a dropped continuation (H29), it does not wait when the drop is an abandon, nor when
+ * waiting would park while the task holds a mutex: that faults with mutex.yield_while_locked
+ * instead (C3, Q7). Then nobody waits for the scope's tasks, already cancelled: it is abandoned. */
 typedef struct { W s; int32_t fid; int armed; } ScopeGuard;
 static void scope_unwind(ScopeGuard *sg) {
     if (!sg->armed) return;
     ScopeO *g = AS(ScopeO, sg->s);
+    Task *me = cur_task();
+    int mode = me->fib->dropping;
     lock(&g->lock);
+    if (mode == DROP_ABANDON || (mode == DROP_DROP && me->lock_depth > 0 && g->pending > 0)) {
+        if (!g->closing) {
+            g->closing = 1;
+            cancel_children_locked(g);
+        }
+        g->open = 0;
+        g->abandoned = 1;
+        unlock(&g->lock);
+        if (mode == DROP_DROP) {
+            if (me->unw == UNW_FAULT) {
+                me->fault = with_suppressed(me->fault, 1);
+            } else {
+                static const char m[] = "a with-mutex callback reached a yield point: dropping a continuation "
+                                        "had to wait for the tasks of a scope it held";
+                me->fault = fault_new("mutex.yield_while_locked", sg->fid, task_site(), m, sizeof m - 1);
+                me->unw = UNW_FAULT;
+            }
+        }
+        rt_dec(sg->s);
+        return;
+    }
     group_drain_locked(g, "the tasks of a scope it is leaving", sg->fid);
     Fault *f = g->fault; /* raw: the count goes on whichever fault stays */
     g->fault = NULL;
     int64_t n = g->suppressed;
     unlock(&g->lock);
-    Task *me = cur_task(); /* the drain may have parked */
+    me = cur_task(); /* the drain may have parked */
     if (f && me->unw != UNW_FAULT) {
         me->unw = UNW_FAULT;
         me->fault = with_suppressed(f, n);
@@ -1439,8 +1612,16 @@ W rt_p_scope(int32_t fid, W f) {
     rt_inc(s);
     ScopeGuard sg __attribute__((cleanup(scope_unwind))) = { s, fid, 1 };
     W v = alang_apply(f, s); /* consumes f and one reference to s */
-    sg.armed = 0;
     Task *me = cur_task();
+    /* A drop point (H29) before the wait, natively only: a continuation the body dropped may hold
+     * a mutex one of the scope's tasks waits for, and a native mutex stays held until the drop
+     * runs (the interpreter's never blocks). A drop's fault unwinds as a fault of the body. */
+    if (run_drops(me)) {
+        rt_dec(v);
+        raise_unwind(cur_task());
+    }
+    sg.armed = 0;
+    me = cur_task();
     lock(&g->lock);
     while (g->pending > 0 && !g->fault && !cancel_pending(me)) {
         scope_park(g, "the tasks it started", fid);
@@ -1594,8 +1775,9 @@ static void task_finish(Task *t) {
         if (!g->fault) g->fault = fault_copy(t->fault);
         else if (!fault_eq(g->fault, t->fault)) g->suppressed++;
         cancel_children_locked(g);
-        /* The owner can't leave its group before pending is 0 and we hold g->lock: alive (B6). */
-        if (g->kind == G_SCOPE) request_cancel(g->owner);
+        /* The owner can't leave its group before pending is 0 and we hold g->lock: alive (B6),
+         * unless the group was abandoned (H29), when it may be gone. */
+        if (g->kind == G_SCOPE && !g->abandoned) request_cancel(g->owner);
     } else if (g->kind == G_RACE) {
         cancel_children_locked(g);
     }
@@ -1622,7 +1804,7 @@ static void task_finish(Task *t) {
     if (t->gnext) t->gnext->gprev = t->gprev;
     t->gnext = t->gprev = NULL;
     /* A scope's owner waits for all its tasks; a timeout's or race's for any end. */
-    if ((--g->pending == 0 || g->kind != G_SCOPE) && g->waiting) wake(g->owner);
+    if ((--g->pending == 0 || g->kind != G_SCOPE) && g->waiting && !g->abandoned) wake(g->owner);
     unlock(&g->lock);
     rt_dec(t->handle);
     rt_dec(t->scope);
@@ -1818,7 +2000,10 @@ static void mutex_release(MutexO *o, int store, W a) {
 typedef struct { MutexO *o; int armed; } MutexGuard;
 static void mutex_unwind(MutexGuard *mg) {
     if (!mg->armed) return;
-    cur_task()->lock_depth--;
+    /* An abandoned continuation's lock was its ended owner's: it is released, and the task
+     * abandoning it keeps its own count (H29). */
+    Task *me = cur_task();
+    if (me->fib->dropping != DROP_ABANDON) me->lock_depth--;
     mutex_release(mg->o, 0, 0);
 }
 /* `(with-mutex m f)`: `f` gets a shared reference to the contents and returns `(Pair new out)`;
@@ -1944,6 +2129,342 @@ W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const 
     }
 }
 
+/* ---- effect handlers (V7, H34) ------------------------------------------------------------ */
+/* A `handle` runs its body on a fiber of its own; a perform switches from the body back to the
+ * handler's side, and a resume switches into the body again. The dispatch after a switch back is
+ * emitted tailcc IR (alang_handle, alang_resume, alang_dispatch) ending in musttail calls, so the
+ * handler side leaves no frame behind (C2). Every C helper here returns before the next switch.
+ * After every switch the task may run on another worker: thr() and cur_task() are fetched again
+ * (A14). */
+#define BODY_CACHE 8
+
+/* A body's stack: root-size in the root task, so recursion in a body goes as deep as in main, and
+ * task-size elsewhere (A1), from the worker's cache first, so a `handle` in a loop takes no lock. */
+static Stack *body_stack_get(Task *t) {
+    if (t == &root_task) return stack_get(ROOT_STACK);
+    Worker *w = thr()->worker;
+    if (w && w->body_stacks) {
+        Stack *s = w->body_stacks;
+        w->body_stacks = s->next;
+        w->nbody--;
+        return s;
+    }
+    return stack_get(TASK_STACK);
+}
+/* Into the cache of whichever worker frees it, or the global pool (off the workers, too). */
+static void body_stack_put(Stack *s) {
+    Worker *w = thr()->worker;
+    if (s->size == TASK_STACK && w && w->nbody < BODY_CACHE) {
+        s->next = w->body_stacks;
+        w->body_stacks = s;
+        w->nbody++;
+        return;
+    }
+    stack_put(s);
+}
+
+/* The fiber `h`'s side runs on while `h` is attached. */
+static Fiber *side_of(Task *t, Handler *h) { return h->parent ? &h->parent->body : &t->main; }
+/* Detaches `h`, whose body is running, and switches to its side, saving the body's context in
+ * `*save`. */
+static void to_side(Task *t, Handler *h, void **save) {
+    Fiber *to = side_of(t, h);
+    t->handlers = h->parent;
+    t->fib = to;
+    switch_to(save, *h->side, to->tsan);
+}
+
+/* Everything a handler record owns, released; its body's fiber is done. */
+static void handler_free(Handler *h) {
+    for (int64_t i = 0; i < h->n; i++) rt_dec(h->clauses[i]);
+    free(h->clauses);
+    if (h->ret) rt_dec(h->ret);
+    if (h->body_thunk) rt_dec(h->body_thunk);
+    for (int64_t i = 0; i < h->nargs; i++) rt_dec(h->args[i]);
+    free(h->args);
+    if (h->k) rt_dec(h->k);
+    body_stack_put(h->body.stack);
+#ifdef ALANG_TSAN
+    __tsan_destroy_fiber(h->body.tsan);
+#endif
+    free(h);
+}
+
+/* A continuation's object is freed: it no longer keeps its owner alive. */
+static void cont_free(ContO *k) {
+    task_unref(k->owner);
+    free(k);
+    live_add(-1);
+}
+/* Under t->dlock. */
+static void queue_drop(Task *t, ContO *k) {
+    k->dnext = NULL;
+    if (t->drops_tail) t->drops_tail->dnext = k;
+    else atomic_store_explicit(&t->drops, k, memory_order_release);
+    t->drops_tail = k;
+}
+/* rt_dec of a continuation reached zero (H29). A resumed one is freed (returns 0). A suspended one
+ * is queued on its owner while the owner runs, so the drop runs in the task that captured it
+ * (I1); once its owner has ended, it is abandoned in place by the task that dropped it, at that
+ * task's next drop point (the ended-owner case). Nothing runs now: rt_dec never raises. */
+static int cont_zero(ContO *k) {
+    if (k->state != K_SUSPENDED) {
+        task_unref(k->owner);
+        return 0;
+    }
+    Task *o = k->owner;
+    lock(&o->dlock);
+    if (!o->ended) {
+        queue_drop(o, k);
+        unlock(&o->dlock);
+        return 1;
+    }
+    unlock(&o->dlock);
+    Task *c = cur_task();
+    if (!c) die(-1, "internal", "a continuation was dropped outside any task");
+    k->abandon = 1;
+    lock(&c->dlock);
+    queue_drop(c, k);
+    unlock(&c->dlock);
+    return 1;
+}
+static ContO *take_drop(Task *t) {
+    if (!atomic_load_explicit(&t->drops, memory_order_acquire)) return NULL;
+    lock(&t->dlock);
+    ContO *k = t->drops;
+    if (k) {
+        atomic_store_explicit(&t->drops, k->dnext, memory_order_relaxed);
+        if (!k->dnext) t->drops_tail = NULL;
+    }
+    unlock(&t->dlock);
+    return k;
+}
+/* Unwinds the dropped continuation `k`'s body fibers, innermost first: its chain is attached with
+ * this context as the outer handler's side, and the performing body, switched into, raises a drop
+ * (rt_perform). Each body fiber's catch passes the drop out to the next (body_unwound,
+ * rt_unwound, which frees the inner handlers); the outermost switches back here, and its handler
+ * is freed here. */
+static void drop_one(Task *t, ContO *k) {
+    void *here;
+    Handler *outer = k->outer;
+    k->state = K_DROPPING;
+    outer->parent = t->handlers;
+    outer->side = &here;
+    t->handlers = k->inner;
+    t->fib = &k->inner->body;
+    switch_to(&here, k->sp, k->inner->body.tsan);
+    handler_free(outer);
+    cont_free(k);
+}
+/* A drop point (H29): runs the task's queued drops. Returns 1 when they left a fault where there
+ * was none (a scope's child faulted while it drained, or C3); the caller releases what it consumes
+ * and raises it. */
+static int run_drops(Task *t) {
+    if (!atomic_load_explicit(&t->drops, memory_order_relaxed)) return 0;
+    int none = t->unw == UNW_NONE;
+    for (ContO *k; (k = take_drop(t));) {
+        drop_one(t, k);
+        t = cur_task();
+    }
+    return none && t->unw == UNW_FAULT;
+}
+
+/* A body's outermost C frames. body_run's frame pointer is its fiber's catch point, so it holds no
+ * cleanups (unwind_stop). Its value goes to the side, and the fiber is done. */
+static __attribute__((noinline)) void body_run(Handler *h) {
+    h->body.catch_fp = (uintptr_t)__builtin_frame_address(0);
+    W b = h->body_thunk;
+    h->body_thunk = 0;
+    W v = alang_apply(b, UNIT);
+    Task *t = cur_task();
+    h->status = H_RETURN;
+    h->value = v;
+    to_side(t, h, &h->body.sp);
+}
+void body_main(void *arg) {
+    body_run(arg);
+    abort(); /* a finished body is never resumed */
+}
+/* A body fiber's unwind reached its catch: a task's unwind (a fault or a cancel) goes on from the
+ * side after the queued drops have run (H29, point 4); a drop goes on to the next fiber out. */
+__attribute__((noreturn)) static void body_unwound(Handler *h) {
+    Task *t = cur_task();
+    if (!h->body.dropping) {
+        run_drops(t);
+        t = cur_task();
+    }
+    h->status = h->body.dropping ? H_DROPPED : H_UNWOUND;
+    to_side(t, h, &h->body.sp);
+    abort(); /* an unwound body is never resumed */
+}
+
+/* `handle` (alang_handle): attaches a new handler of `effect` with the `n` clauses at `cl` (copied)
+ * and return clause `ret` (0: none), and runs `body` on its own fiber. Returns the handler once the
+ * body switches back, for alang_dispatch. A drop point. Consumes body, the clauses and ret. */
+Handler *rt_handle_enter(int32_t fid, int64_t effect, W body, W *cl, int64_t n, W ret) {
+    Task *t = cur_task();
+    if (run_drops(t)) {
+        rt_dec(body);
+        for (int64_t i = 0; i < n; i++) rt_dec(cl[i]);
+        if (ret) rt_dec(ret);
+        raise_unwind(cur_task());
+    }
+    t = cur_task();
+    Handler *h = calloc(1, sizeof *h);
+    W *c = n ? malloc((size_t)n * sizeof(W)) : NULL;
+    if (!h || (n && !c)) OOM(fid);
+    if (n) memcpy(c, cl, (size_t)n * sizeof(W));
+    h->effect = effect;
+    h->n = n;
+    h->clauses = c;
+    h->ret = ret;
+    h->body_thunk = body;
+    h->body.stack = body_stack_get(t);
+    h->body.sp = fiber_init(h->body.stack, h, body_start);
+#ifdef ALANG_TSAN
+    h->body.tsan = __tsan_create_fiber(0);
+#endif
+    void *here;
+    h->parent = t->handlers;
+    t->handlers = h;
+    h->side = &here;
+    t->fib = &h->body;
+    switch_to(&here, h->body.sp, h->body.tsan);
+    return h;
+}
+
+/* `(op args…)` of `effect`: suspends the running body up to the nearest handler of `effect`
+ * into a new continuation, and posts the operation to that handler's side. Returns the value it
+ * is resumed with, or unwinds when it is dropped. A drop point. Consumes the n args. */
+W rt_perform(int32_t fid, int64_t effect, int64_t index, int64_t n, W *args) {
+    Task *t = cur_task();
+    if (run_drops(t)) {
+        for (int64_t i = 0; i < n; i++) rt_dec(args[i]);
+        raise_unwind(cur_task());
+    }
+    t = cur_task();
+    Handler *h = t->handlers;
+    while (h && h->effect != effect) h = h->parent;
+    if (!h) { /* the backstop (H30): checked programs can't reach it */
+        for (int64_t i = 0; i < n; i++) rt_dec(args[i]);
+        int known = effect >= 0 && effect < alang_effect_count;
+        rt_fault(fid, "eval.unhandled_effect", "no handler for `%s` of `%s` is installed",
+                 known ? alang_effect_ops[effect][index] : "?", known ? alang_effect_names[effect] : "?");
+    }
+    ContO *k = obj_new(fid, T_CONT, 0, sizeof(ContO));
+    W *a = n ? malloc((size_t)n * sizeof(W)) : NULL;
+    if (n && !a) OOM(fid);
+    if (n) memcpy(a, args, (size_t)n * sizeof(W));
+    k->outer = h;
+    k->inner = t->handlers;
+    k->owner = t;
+    atomic_fetch_add(&t->refs, 1);
+    k->sp = NULL;
+    k->state = K_SUSPENDED;
+    k->abandon = 0;
+    k->value = 0;
+    k->dnext = NULL;
+    h->status = H_PERFORM;
+    h->index = index;
+    h->nargs = n;
+    h->args = a;
+    h->k = (W)(intptr_t)k;
+    to_side(t, h, &k->sp);
+    t = cur_task();
+    /* Resumed (the resumer keeps k alive until we switch back), or dropped (queued until its drop
+     * is done). */
+    if (k->state == K_DROPPING) raise_drop(t, k->abandon ? DROP_ABANDON : DROP_DROP);
+    return k->value;
+}
+
+/* rt_closure_fn on a continuation: alang_resume, blamed on the caller (H30). Never raises. */
+static void *cont_fn(int32_t fid) {
+    Task *t = cur_task();
+    if (t) t->resume_fid = fid;
+    return (void *)alang_resume;
+}
+
+/* `(k v)` (alang_resume): re-attaches k's chain on the running fiber's and switches into its body
+ * with `v`. Returns the handler that switched back (k's outer one), for alang_dispatch. A drop
+ * point. Consumes k and v. */
+Handler *rt_resume_enter(W kw, W v) {
+    Task *t = cur_task();
+    int32_t fid = t->resume_fid; /* first: the drops may resume other code */
+    t->resume_fid = -1;
+    if (run_drops(t)) {
+        rt_dec(kw);
+        rt_dec(v);
+        raise_unwind(cur_task());
+    }
+    t = cur_task();
+    ContO *k = AS(ContO, kw);
+    if (k->state != K_SUSPENDED) {
+        rt_dec(kw);
+        rt_dec(v);
+        rt_fault(fid, "eval.resumed_twice", "this continuation was already resumed: a resumption runs at most once");
+    }
+    if (k->owner != t) { /* reachable through a CAF only (H28, Q3) */
+        rt_dec(kw);
+        rt_dec(v);
+        rt_fault(fid, "task.not_sendable", "a continuation belongs to the task that captured it");
+    }
+    void *here;
+    Handler *outer = k->outer;
+    outer->parent = t->handlers;
+    outer->side = &here;
+    t->handlers = k->inner;
+    k->value = v;
+    k->state = K_RESUMED;
+    t->fib = &k->inner->body;
+    switch_to(&here, k->sp, k->inner->body.tsan);
+    rt_dec(kw);
+    return outer;
+}
+
+/* What `h`'s body posted when it switched back. */
+int64_t rt_status(Handler *h) { return h->status; }
+/* H_RETURN: the return clause (0: the identity), taken out of `h`. */
+W rt_take_ret(Handler *h) {
+    W c = h->ret;
+    h->ret = 0;
+    return c;
+}
+/* H_RETURN: the body's value; the handler is freed. */
+W rt_take_return(Handler *h) {
+    W v = h->value;
+    h->value = 0;
+    handler_free(h);
+    return v;
+}
+/* H_PERFORM: the continuation, taken out of `h`, which it now owns. */
+W rt_take_k(Handler *h) {
+    W k = h->k;
+    h->k = 0;
+    return k;
+}
+/* H_PERFORM: the operation's clause applied to its arguments (all but the resumption: these
+ * applications only build closures and return). */
+W rt_take_clause(Handler *h) {
+    W c = h->clauses[h->index];
+    rt_inc(c);
+    W *a = h->args;
+    int64_t n = h->nargs;
+    h->args = NULL;
+    h->nargs = 0;
+    for (int64_t i = 0; i < n; i++) c = alang_apply(c, a[i]);
+    free(a);
+    return c;
+}
+/* H_UNWOUND or H_DROPPED: frees the handler, then goes on unwinding the running fiber, with the
+ * task's fault or cancellation, or the drop. */
+__attribute__((noreturn)) void rt_unwound(Handler *h) {
+    Task *t = cur_task();
+    int drop = h->status == H_DROPPED, mode = h->body.dropping;
+    handler_free(h);
+    if (drop) raise_drop(t, mode);
+    raise_unwind(t);
+}
+
 /* ---- process -------------------------------------------------------------------------- */
 static int g_argc;
 static struct timespec t0;
@@ -1969,11 +2490,20 @@ __attribute__((noreturn)) static void run_to_end(void) {
     pthread_mutex_unlock(&out_mx);
     const char *chk = getenv("ALANG_CHECK_LEAKS");
     if (chk && strcmp(chk, "1") == 0) {
+        /* Continuations the globals hold are abandoned (H30): their bodies are force-unwound on
+         * this thread, with the retired root standing in as the current task. */
+        thr()->stand_in = &root_task;
+        root_task.fib = &root_task.main;
+        root_task.handlers = NULL;
+#ifdef ALANG_TSAN
+        root_task.main.tsan = __tsan_get_current_fiber();
+#endif
         for (int64_t i = 0; i < alang_global_count; i++)
             {
             int64_t st = atomic_load(alang_global_states[i]);
             if (st == CAF_DONE || st == CAF_DONE_MAIN) rt_dec(*alang_global_vals[i]);
         }
+        run_drops(&root_task);
         if (live_total() != 0) {
             fprintf(stderr, "error[internal]: %lld objects leaked\n", (long long)live_total());
             exit(101);
@@ -3190,6 +3720,7 @@ W rt_p_show(int32_t fid, W w0) {
         case T_SCOPE: puts_(&out, "<scope>"); continue;
         case T_CHAN: puts_(&out, "<chan>"); continue;
         case T_MUTEX: puts_(&out, "<mutex>"); continue;
+        case T_CONT: puts_(&out, "<function>"); continue;
         case T_ARRAY: puts_(&out, "(array"); items = AS(Arr, w)->buf; n = AS(Arr, w)->len; break;
         case T_REF: puts_(&out, "(ref"); items = &AS(RefO, w)->v; n = 1; break;
         default: puts_(&out, "("); puts_(&out, alang_ctor_names[h->tag]); items = AS(Ctor, w)->f; n = h->arity;

@@ -68,11 +68,6 @@ fn corpus_matches_the_interpreter() {
     for p in paths
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "alang"))
-        // V7: Task 16 (handlers are not native yet).
-        .filter(|p| {
-            !p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("handlers_"))
-        })
     {
         let c = codebase(&std::fs::read_to_string(&p).unwrap());
         let expected = std::fs::read_to_string(p.with_extension("out")).unwrap();
@@ -85,7 +80,7 @@ fn corpus_matches_the_interpreter() {
         );
         ran += 1;
     }
-    assert_eq!(ran, 11);
+    assert_eq!(ran, 19);
 }
 
 /// Each fault has the same code in both backends.

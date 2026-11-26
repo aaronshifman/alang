@@ -722,7 +722,8 @@ pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
     root.shorten_form(form).0.to_sexpr().to_string()
 }
 
-/// Where std is mounted in every image.
+/// Where std is mounted in every image. Hints are only given for std there: a std mounted
+/// anywhere else (or a library's own copy under `lib.X.lib.std`) is not suggested.
 const STD: &str = "lib.std.";
 
 /// The kind of name a checker diagnostic says is unknown, if it is one of those.
@@ -754,19 +755,29 @@ fn private_std(name: &str) -> bool {
     name.starts_with(STD) && (owner(name).is_some() || transitive(name))
 }
 
+/// std's current public names of `kind` in `env`: the candidates `std_hint` picks from.
+fn std_names(env: &Env, kind: NameKind) -> Vec<&str> {
+    let keys: Box<dyn Iterator<Item = &String>> = match kind {
+        NameKind::Term => Box::new(env.globals.keys()),
+        NameKind::Type => Box::new(env.types.keys()),
+        NameKind::Ctor => Box::new(env.ctors.keys()),
+    };
+    keys.map(String::as_str)
+        .filter(|n| n.starts_with(STD) && !n.contains('#') && !private_std(n))
+        .collect()
+}
+
 /// `ds`, the checker's diagnostics against `env`, with each `resolve.unknown_*` whose name std
 /// has (or nearly has) hinted at the std name and the `use` that reaches it. A checker hint at a
-/// private std name is dropped: following it would only give `resolve.private`.
+/// private std name on one of those is dropped: following it would only give `resolve.private`.
 pub(crate) fn with_std_hints(env: &Env, ds: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    if !ds.iter().any(|d| unknown_kind(&d.code).is_some()) {
-        return ds;
-    }
-    let scope = Scope::from_env(env);
     ds.into_iter()
         .map(|mut d| {
-            let hint = unknown_kind(&d.code)
-                .zip(unknown_in(&d))
-                .and_then(|(k, x)| std_hint(&scope, k, x, d.hint.as_deref()));
+            let Some(kind) = unknown_kind(&d.code) else {
+                return d;
+            };
+            let hint =
+                unknown_in(&d).and_then(|x| std_hint(&std_names(env, kind), x, d.hint.as_deref()));
             if hint.is_some()
                 || d.hint
                     .as_deref()
@@ -780,61 +791,77 @@ pub(crate) fn with_std_hints(env: &Env, ds: Vec<Diagnostic>) -> Vec<Diagnostic> 
         .collect()
 }
 
-/// A hint naming the std names of `kind` that `unknown` probably meant, or `None` to keep the
-/// diagnostic's `current` hint. Candidates are std's current public names (no `internal`
-/// segment, none of std's own dependencies). Matches, in order, at most 3:
-/// 1. a qualified `unknown` whose last segment is a std name's (`strng.split`), closest
-///    namespace first. A bare one is not tried: a std name ending in it would have resolved.
-/// 2. `M-REST` or `M.REST` where std has `M.REST` (`string-split`);
-/// 3. the closest std name by spelling, unless `current` already suggests a better non-std
-///    name (a mistyped local, say).
-pub(crate) fn std_hint(
-    names: &Scope,
-    kind: NameKind,
-    unknown: &str,
-    current: Option<&str>,
-) -> Option<String> {
-    let cands: Vec<&str> = names
-        .names(kind)
-        .all
-        .iter()
-        .map(String::as_str)
-        .filter(|n| n.starts_with(STD) && *n != unknown && !private_std(n))
-        .collect();
-    let mut hits: Vec<&str> = Vec::new();
-    let ns = namespace_of(unknown);
-    if !ns.is_empty() {
-        let last = last_segment(unknown);
-        let mut same: Vec<&str> = cands
+/// A hint naming the std names among `cands` (`std_names`) that `unknown` probably meant, or
+/// `None` to keep the diagnostic's `current` hint. Matches, deduplicated, at most 3:
+/// 1. `M.REST` where std has `M.M-REST`, std's own naming (`map.get` → `lib.std.map.map-get`);
+/// 2. `M-REST` or `M.REST` where std has `M.REST` (`string-split`).
+///
+/// Then the near misses, only when `current` is not already a better non-std suggestion (a
+/// builtin, a user name, a mistyped local); with one, an exact match above follows it:
+/// 3. a qualified `unknown` whose last segment is a std name's in a module spelled within 2
+///    of its namespace (`strng.split`). A bare one is not tried: a std name ending in it
+///    would have resolved.
+/// 4. `M.REST` or `M-REST` for a std module `M`, with `REST` misspelled (`list.mapp`);
+/// 5. the closest std name by spelling.
+pub(crate) fn std_hint(cands: &[&str], unknown: &str, current: Option<&str>) -> Option<String> {
+    let cands: Vec<&str> = cands.iter().copied().filter(|c| *c != unknown).collect();
+    // The short names of std module `m`'s candidates, as written after `(use std.m)`.
+    let in_module = |m: &str| -> Vec<&str> {
+        let prefix = format!("{STD}{m}.");
+        cands
             .iter()
-            .copied()
-            .filter(|c| last_segment(c) == last)
-            .collect();
-        same.sort_by_key(|c| {
-            let module = namespace_of(c).strip_prefix(STD).unwrap_or("");
-            alang_types::edit_distance(ns, module)
-        });
-        hits.extend(same);
-    }
-    for sep in ['-', '.'] {
-        if let Some((m, rest)) = unknown.split_once(sep)
-            && let Some(c) = cands.iter().find(|c| {
-                c.strip_prefix(STD)
-                    .and_then(|r| r.strip_prefix(m))
-                    .and_then(|r| r.strip_prefix('.'))
-                    == Some(rest)
-            })
-        {
-            hits.push(c);
+            .filter_map(|c| c.strip_prefix(&prefix))
+            .filter(|r| segments(r).len() == 1)
+            .collect()
+    };
+    let splits: Vec<(&str, &str)> = ['.', '-']
+        .into_iter()
+        .filter_map(|sep| unknown.split_once(sep))
+        .collect();
+    let mut hits: Vec<String> = Vec::new();
+    for &(m, rest) in &splits {
+        let shorts = in_module(m);
+        let dashed = format!("{m}-{rest}");
+        if shorts.contains(&dashed.as_str()) {
+            hits.push(format!("{STD}{m}.{dashed}"));
         }
     }
-    if current.is_none_or(|h| h.starts_with(&format!("did you mean `{STD}")))
-        && let Some(c) = alang_types::suggest(unknown, cands.iter().copied())
-    {
-        hits.push(c);
+    for &(m, rest) in &splits {
+        if in_module(m).contains(&rest) {
+            hits.push(format!("{STD}{m}.{rest}"));
+        }
+    }
+    let better = current.is_some_and(|h| suggested(h).is_none_or(|n| !n.starts_with(STD)));
+    if !better {
+        let ns = namespace_of(unknown);
+        if !ns.is_empty() {
+            let mut same: Vec<(usize, &str)> = cands
+                .iter()
+                .filter(|c| last_segment(c) == last_segment(unknown))
+                .map(|c| {
+                    let module = namespace_of(c).strip_prefix(STD).unwrap_or("");
+                    (alang_types::edit_distance(ns, module), *c)
+                })
+                .filter(|(d, _)| *d <= 2 && *d < ns.chars().count())
+                .collect();
+            same.sort();
+            hits.extend(same.into_iter().map(|(_, c)| c.to_string()));
+        }
+        for &(m, rest) in &splits {
+            let shorts = in_module(m);
+            let dashed = format!("{m}-{rest}");
+            for q in [rest, dashed.as_str()] {
+                if let Some(c) = alang_types::suggest(q, shorts.iter().copied()) {
+                    hits.push(format!("{STD}{m}.{c}"));
+                }
+            }
+        }
+        if let Some(c) = alang_types::suggest(unknown, cands.iter().copied()) {
+            hits.push(c.to_string());
+        }
     }
     let mut seen = BTreeSet::new();
-    hits.retain(|h| seen.insert(*h));
+    hits.retain(|h| seen.insert(h.clone()));
     hits.truncate(3);
     if hits.is_empty() {
         return None;
@@ -849,7 +876,11 @@ pub(crate) fn std_hint(
             )
         })
         .collect();
-    Some(format!("std has {}", each.join("; ")))
+    let std = format!("std has {}", each.join("; "));
+    Some(match current {
+        Some(h) if better => format!("{h} Or {std}"),
+        _ => std,
+    })
 }
 
 #[cfg(test)]
@@ -1306,81 +1337,129 @@ mod tests {
         assert!(found("o").is_empty());
     }
 
-    /// A small fake std: what `std_hint` sees in an image with std installed.
-    fn fake_std() -> Scope {
-        scope(
-            &[
-                "lib.std.list.map",
-                "lib.std.list.length",
-                "lib.std.string.split",
-                "lib.std.string.internal.split-at",
-                "lib.std.lib.dep.split",
-                "app.size",
-            ],
-            &["lib.std.map.Map"],
-            &[],
-        )
-    }
+    /// A small fake std, as `std_names` gives it for terms.
+    const FAKE_STD: &[&str] = &[
+        "lib.std.list.append",
+        "lib.std.list.length",
+        "lib.std.list.map",
+        "lib.std.map.map-get",
+        "lib.std.array.array-map",
+        "lib.std.string.split",
+    ];
 
     fn hint(x: &str, current: Option<&str>) -> Option<String> {
-        std_hint(&fake_std(), NameKind::Term, x, current)
+        std_hint(FAKE_STD, x, current)
+    }
+
+    fn one(n: &str, module: &str, short: &str) -> String {
+        format!("std has `{n}`: add `(use {module})` and write `{short}`")
     }
 
     #[test]
     fn std_hints_name_the_std_name_and_its_use() {
-        let split = "std has `lib.std.string.split`: add `(use std.string)` and write `split`";
-        assert_eq!(hint("string-split", None).as_deref(), Some(split));
-        assert_eq!(hint("strng.split", None).as_deref(), Some(split));
+        let split = one("lib.std.string.split", "std.string", "split");
+        assert_eq!(hint("string-split", None), Some(split.clone()));
+        assert_eq!(hint("string.split", None), Some(split.clone()));
+        assert_eq!(hint("strng.split", None), Some(split.clone()));
+        assert_eq!(hint("string.splitt", None), Some(split.clone()));
+        assert_eq!(hint("string-splt", None), Some(split));
         assert_eq!(
-            hint("lenght", Some("did you mean `lib.std.list.length`?")).as_deref(),
-            Some("std has `lib.std.list.length`: add `(use std.list)` and write `length`")
+            hint("lenght", Some("did you mean `lib.std.list.length`?")),
+            Some(one("lib.std.list.length", "std.list", "length"))
         );
         assert_eq!(
-            std_hint(&fake_std(), NameKind::Type, "Mapp", None).as_deref(),
-            Some("std has `lib.std.map.Map`: add `(use std.map)` and write `Map`")
+            hint("list.mapp", None),
+            Some(one("lib.std.list.map", "std.list", "map"))
         );
+        // std's own `M-REST` naming comes first.
+        assert_eq!(
+            hint("map.get", None),
+            Some(one("lib.std.map.map-get", "std.map", "map-get"))
+        );
+        assert_eq!(
+            hint("map.gett", None),
+            Some(one("lib.std.map.map-get", "std.map", "map-get"))
+        );
+        assert_eq!(
+            hint("array.map", None),
+            Some(one("lib.std.array.array-map", "std.array", "array-map"))
+        );
+    }
+
+    #[test]
+    fn std_hints_for_types_and_constructors() {
+        let types = ["lib.std.map.Map"];
+        assert_eq!(
+            std_hint(&types, "Mapp", None),
+            Some(one("lib.std.map.Map", "std.map", "Map"))
+        );
+        let ctors = ["lib.std.list.Cons", "lib.std.list.Nil"];
+        assert_eq!(
+            std_hint(&ctors, "list.Cnos", None),
+            Some(one("lib.std.list.Cons", "std.list", "Cons"))
+        );
+    }
+
+    #[test]
+    fn a_name_two_rules_find_is_hinted_once() {
+        // `string.split` is both std's `M.REST` and a last-segment match in `string`.
+        let h = hint("string.split", None).unwrap();
+        assert_eq!(h.matches("lib.std.string.split").count(), 1, "{h}");
     }
 
     #[test]
     fn std_hints_leave_other_unknowns_alone() {
         // Nothing in std is near it.
         assert_eq!(hint("frobnicate", None), None);
-        // Internal names and std's own dependencies are never suggested.
-        assert_eq!(hint("split-at", None), None);
-        assert_eq!(hint("string.split-at", None), None);
-        assert_eq!(
-            hint("dep.split", None).map(|h| h.contains("lib.dep")),
-            Some(false)
-        );
         // A full std name is not suggested to itself.
+        assert_eq!(hint("lib.std.list.map", None), None);
+        // A namespace far from every std module that has the last segment.
+        assert_eq!(hint("string.append", None), None);
+        assert_eq!(hint("utl.split", None), None);
+        // A better non-std suggestion (a builtin, a user name, a mistyped local) is kept.
+        assert_eq!(hint("lenght", Some("did you mean `lenhgt`?")), None);
         assert_eq!(
-            std_hint(&fake_std(), NameKind::Term, "lib.std.list.map", None),
+            hint("strng.split", Some("did you mean `util.split`?")),
             None
         );
-        // Another kind's names are not candidates.
-        assert_eq!(std_hint(&fake_std(), NameKind::Ctor, "Mapp", None), None);
-        // A closer non-std suggestion (a mistyped local, say) is kept.
-        assert_eq!(hint("lenght", Some("did you mean `lenhgt`?")), None);
-        // A bare name: a std name ending in it would have resolved, so the last-segment rule
-        // does not fire for it.
-        assert_eq!(hint("size", None), None);
+        // ... and an exact std match follows it.
+        assert_eq!(
+            hint("string.split", Some("did you mean `string-split2`?")),
+            Some(format!(
+                "did you mean `string-split2`? Or {}",
+                one("lib.std.string.split", "std.string", "split")
+            ))
+        );
+    }
+
+    #[test]
+    fn std_names_are_std_public_current_names_of_one_kind() {
+        let mut env = Env::new();
+        let s = alang_types::Scheme::mono(alang_types::Ty::Con("Int".into(), vec![]));
+        for n in [
+            "lib.std.string.split",
+            "lib.std.string.internal.split-at",
+            "lib.std.lib.dep.split",
+            "lib.std.list.map#abc",
+            "app.split",
+        ] {
+            env.globals.insert(n.to_string(), s.clone());
+        }
+        assert_eq!(std_names(&env, NameKind::Term), ["lib.std.string.split"]);
+        assert!(std_names(&env, NameKind::Ctor).is_empty());
     }
 
     #[test]
     fn std_hints_closest_namespace_first_and_at_most_three() {
-        let s = scope(
-            &[
-                "lib.std.array.map",
-                "lib.std.list.map",
-                "lib.std.option.map",
-                "lib.std.result.map",
-                "lib.std.set.map",
-            ],
-            &[],
-            &[],
-        );
-        let h = std_hint(&s, NameKind::Term, "optoin.map", None).unwrap();
-        assert!(h.starts_with("std has `lib.std.option.map`"), "{h}");
+        let cands = [
+            "lib.std.lst.map",
+            "lib.std.list.map",
+            "lib.std.lis.map",
+            "lib.std.lit.map",
+            "lib.std.list2.map",
+        ];
+        let h = std_hint(&cands, "listt.map", None).unwrap();
+        assert!(h.starts_with("std has `lib.std.list.map`"), "{h}");
         assert_eq!(h.matches("; ").count(), 2, "{h}");
     }
 
@@ -1389,46 +1468,51 @@ mod tests {
         let mut c = crate::Codebase::open_in_memory().unwrap();
         c.define("(namespace lib.std.string.internal)\n(def split-at (fn (s) s))")
             .unwrap();
-        c.define("(namespace lib.std.list)\n(def length (fn (xs) 0))\n(def map (fn (f xs) xs))")
-            .unwrap();
+        c.define(
+            "(namespace lib.std.list)\n(def length (fn (xs) 0))\n(def map (fn (f xs) xs))\n\
+             (def append (fn (xs ys) xs))",
+        )
+        .unwrap();
         c.define("(namespace lib.std.string)\n(def split (fn (s sep) s))")
+            .unwrap();
+        c.define("(namespace util)\n(def splat (fn (s) s))")
             .unwrap();
         let mut err = |src: &str| -> Diagnostic {
             let ds = c.define(src).unwrap_err();
             assert_eq!(ds.len(), 1, "{ds:?}");
             ds.into_iter().next().unwrap()
         };
+        let split = one("lib.std.string.split", "std.string", "split");
         let d = err("(def f (fn (s) (string-split s \",\")))");
         assert_eq!(d.code, "resolve.unknown_var");
-        let h = d.hint.unwrap();
-        assert!(h.contains("`lib.std.string.split`"), "{h}");
-        assert!(h.contains("`(use std.string)`"), "{h}");
-        let h = err("(def f (fn (xs) (lenght xs)))").hint.unwrap();
-        assert!(
-            h.contains("`lib.std.list.length`") && h.contains("`(use std.list)`"),
-            "{h}"
+        assert_eq!(d.hint, Some(split.clone()));
+        assert_eq!(
+            err("(def f (fn (xs) (lenght xs)))").hint,
+            Some(one("lib.std.list.length", "std.list", "length"))
         );
-        let h = err("(def f (fn (s) (strng.split s \",\")))").hint.unwrap();
-        assert!(h.contains("`lib.std.string.split`"), "{h}");
-        // No std candidate: today's hint, exactly.
+        assert_eq!(
+            err("(def f (fn (s) (strng.split s \",\")))").hint,
+            Some(split.clone())
+        );
+        // No std candidate, or a better one elsewhere: the checker's hint, exactly.
         let d = err("(def f (fn (items) (length itms)))");
         assert_eq!(d.hint.as_deref(), Some("did you mean `items`?"));
+        let d = err("(def f (string.append \"a\" \"b\"))");
+        assert_eq!(d.hint.as_deref(), Some("did you mean `string-append`?"));
+        let d = err("(def f (utl.splat \"a\"))");
+        assert_eq!(d.hint.as_deref(), Some("did you mean `util.splat`?"));
         // The checker would suggest the internal name; it is dropped.
         let d = err("(def f (fn (s) (split-ta s)))");
         assert_eq!(d.hint, None);
+        // A law's body.
+        let d = err("(law l (eq (string-split \"a\" \",\") \"a\"))");
+        assert_eq!(d.hint, Some(split.clone()));
         // The same through an eval/typeof check.
         let cx = c.eval_context().unwrap();
         let e = alang_syntax::parse_expr("(string-split \"a\" \",\")").unwrap();
         let ds = cx
             .check_expr(&cx.resolve_expr(&Directives::default(), &e).unwrap())
             .unwrap_err();
-        assert!(
-            ds[0]
-                .hint
-                .as_deref()
-                .unwrap()
-                .contains("`(use std.string)`"),
-            "{ds:?}"
-        );
+        assert_eq!(ds[0].hint, Some(split), "{ds:?}");
     }
 }

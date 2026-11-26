@@ -24,7 +24,7 @@ use crate::group::{HashedGroup, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::refs::term_refs;
-use crate::resolve::{Scope, display_source};
+use crate::resolve::{Scope, display_source, with_std_hints};
 use crate::view::{View, def_scheme, labels, load_term_group, load_view, member_name};
 
 type Res<T> = Result<T, Vec<Diagnostic>>;
@@ -266,7 +266,8 @@ fn body_root(name: &str) -> String {
 
 fn prepare_law(view: &View, l: &LawDecl) -> Res<PreparedProp> {
     let root = body_root(&l.name);
-    let checked = check_expr_at(&view.env, &l.body, &root)?;
+    let checked =
+        check_expr_at(&view.env, &l.body, &root).map_err(|ds| with_std_hints(&view.env, ds))?;
     finish(
         view,
         Kind::Law,
@@ -279,7 +280,7 @@ fn prepare_law(view: &View, l: &LawDecl) -> Res<PreparedProp> {
 }
 
 fn prepare_refines(view: &View, r: &RefinesDecl) -> Res<PreparedProp> {
-    let refined = elaborate_refines(&view.env, r)?;
+    let refined = elaborate_refines(&view.env, r).map_err(|ds| with_std_hints(&view.env, ds))?;
     let mut p = finish(
         view,
         Kind::Law,
@@ -299,7 +300,7 @@ fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedPro
     let wrapped = with_self(&s.name, &s.ty, &p.body);
     let checked = check_expr_at(&view.env, &wrapped, &root).map_err(|ds| {
         let ds = reroot(
-            ds,
+            with_std_hints(&view.env, ds),
             &format!("{root}/fn-body/bind[0]/ann"),
             &format!("{}/type", s.name),
         );

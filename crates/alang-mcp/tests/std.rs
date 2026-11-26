@@ -793,5 +793,19 @@ fn unknown_std_names_are_hinted() {
     let r =
         call("eval", json!({"expr": "(g \"a,b\")"})).unwrap_or_else(|ds| panic!("eval: {ds:#?}"));
     assert_eq!(r["value"], "(Cons \"a\" (Cons \"b\" (Nil)))", "{r}");
+    // A law's and a spec property's bodies.
+    let law = "(law l (eq (string-split \"a\" \",\") (Nil)))";
+    assert_eq!(hint("define", json!({"source": law})), want);
+    let spec = "(spec g : (-> String (List String)) \
+                (prop p (fn () (eq (g \"a\") (string-split \"a\" \",\")))))";
+    assert_eq!(hint("define", json!({"source": spec})), want);
+    // A debug session's expression, and a probe in one.
+    let expr = "(string-split \"a,b\" \",\")";
+    assert_eq!(hint("debug_start", json!({"expr": expr})), want);
+    let r = call("debug_start", json!({"expr": "(g \"a,b\")"}))
+        .unwrap_or_else(|ds| panic!("debug_start: {ds:#?}"));
+    let id = r["session"].as_u64().unwrap();
+    let probe = json!({"session": id, "frame": 0, "expr": expr});
+    assert_eq!(hint("debug_eval", probe), want);
     drop(w);
 }

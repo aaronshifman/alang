@@ -11,7 +11,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use alang_smt::{Answer, Query, Reply, Sexp, Solver, SolverSpec, decode, encode, mono, query};
+use alang_smt::{
+    Answer, Flavour, Query, Reply, Sexp, Solver, SolverSpec, decode, encode, mono, query,
+};
 use alang_store::{Codebase, MemberRef, PropInfo};
 use alang_syntax::{Diagnostic, Expr, Form};
 
@@ -204,17 +206,22 @@ impl Prover {
             },
         );
         // A1: a division site is admitted only once its definedness obligation is unsat:
-        // `bvsdiv` by zero is defined in SMT, so a proof over it could hide a fault. Each
-        // obligation gets an equal share of what remains (A17).
+        // `bvsdiv` by zero is defined in SMT, so a proof over it could hide a fault.
         let obligations = query::definedness(&prog, &enc);
+        let n = obligations.len();
         for (i, o) in obligations.iter().enumerate() {
-            let share = remaining() / (obligations.len() - i) as u32;
-            if solver.query(&o.query, share).answer != Answer::Unsat {
-                return Attempt::NotAttempted(format!(
-                    "possible division by zero at {}",
-                    prog.sites[o.site].path
-                ));
-            }
+            // A1 + A17: an equal share of what remains, the plain query counting as one more.
+            let share = share(solver.flavour(), remaining() / (n - i + 1) as u32);
+            let cause = match solver.query(&o.query, share).answer {
+                Answer::Unsat => continue,
+                Answer::Sat => String::new(),
+                Answer::Timeout => " (the solver ran out of time)".into(),
+                Answer::Unknown(why) => format!(" (the solver could not decide: {why})"),
+            };
+            return Attempt::NotAttempted(format!(
+                "possible division by zero at {}{cause}",
+                prog.sites[o.site].path
+            ));
         }
         let job = Job {
             cb,
@@ -229,6 +236,22 @@ impl Prover {
         let budget = remaining();
         let reply = solver.query(&job.query, budget);
         job.plain_outcome(cfg, solver.label(), reply, budget)
+    }
+}
+
+/// cvc5's per-query limit is a command-line flag, so each new limit restarts it: its shares
+/// are rounded down to this bucket.
+const CVC5_BUCKET: Duration = Duration::from_millis(100);
+
+/// The timeout an obligation's `share` of the budget becomes for `flavour`: itself for z3;
+/// for cvc5, rounded down to a multiple of [`CVC5_BUCKET`], and at least one bucket.
+fn share(flavour: Flavour, share: Duration) -> Duration {
+    match flavour {
+        Flavour::Z3 => share,
+        Flavour::Cvc5 => {
+            let b = CVC5_BUCKET.as_millis();
+            Duration::from_millis(((share.as_millis() / b).max(1) * b) as u64)
+        }
     }
 }
 
@@ -527,6 +550,16 @@ fn prove_here(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cvc5_shares_are_whole_buckets() {
+        let ms = Duration::from_millis;
+        assert_eq!(share(Flavour::Z3, ms(437)), ms(437));
+        assert_eq!(share(Flavour::Cvc5, ms(437)), ms(400));
+        assert_eq!(share(Flavour::Cvc5, ms(40)), ms(100));
+        assert_eq!(share(Flavour::Cvc5, Duration::ZERO), ms(100));
+        assert_eq!(share(Flavour::Cvc5, ms(500)), ms(500));
+    }
 
     #[test]
     fn the_time_setting_is_a_positive_integer_of_milliseconds() {

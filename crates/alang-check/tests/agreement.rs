@@ -351,6 +351,28 @@ fn interpreter_and_solver_agree_on_the_corpus() {
     });
 }
 
+/// Checks every definedness obligation of every row is `unsat` (the rows never divide by
+/// zero), failing with each one that is not; returns how many there were.
+fn all_defined<'r>(env: &Env, s: &mut Solver, rows: impl IntoIterator<Item = &'r str>) -> usize {
+    let mut failures = Vec::new();
+    let mut sites = 0;
+    for row in rows {
+        let (p, enc) = program(env, row);
+        for o in alang_smt::query::definedness(&p, &enc) {
+            sites += 1;
+            let r = s.query(&o.query, EASY);
+            if r.answer != Answer::Unsat {
+                failures.push(format!(
+                    "row {row}: site {} is {:?}",
+                    p.sites[o.site].path, r.answer
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    sites
+}
+
 /// Every row's division sites are safe (A1): the rows never divide by zero, so each
 /// obligation is `unsat`. That the rows' sites (and those of gcd and safe-div, which they
 /// reach) are checked at all is asserted too.
@@ -362,23 +384,8 @@ fn every_corpus_division_is_proved_defined() {
     alang_smt::on_stack(move || {
         let mut s = Solver::start(&spec).unwrap_or_else(|e| panic!("{e}"));
         let env = Env::new();
-        let mut failures = Vec::new();
-        let mut sites = 0;
-        for row in ROWS {
-            let (p, enc) = program(&env, row);
-            for o in alang_smt::query::definedness(&p, &enc) {
-                sites += 1;
-                let r = s.query(&o.query, EASY);
-                if r.answer != Answer::Unsat {
-                    failures.push(format!(
-                        "row {row}: site {} is {:?}",
-                        p.sites[o.site].path, r.answer
-                    ));
-                }
-            }
-        }
+        let sites = all_defined(&env, &mut s, ROWS.iter().copied());
         assert!(sites >= 30, "only {sites} sites");
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
         // and a closed division by zero is caught
         let (p, enc) = program(&env, "(+ 1 (/ 1 (- 2 (* 2 1))))");
         let os = alang_smt::query::definedness(&p, &enc);
@@ -461,7 +468,10 @@ fn interpreter_and_solver_agree_on_generated_inputs() {
             rows.push(format!("(is-even {})", xs[0]));
             rows.push(format!("(second {})", xs[0]));
         }
-        all_agree(&env, &mut s, rows);
+        all_agree(&env, &mut s, rows.iter().cloned());
+        // The generated divisions skip a zero divisor, so each is proved defined.
+        let sites = all_defined(&env, &mut s, rows.iter().map(String::as_str));
+        assert!(sites >= 2 * 81, "only {sites} sites");
     });
 }
 

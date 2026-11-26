@@ -26,6 +26,14 @@ pub struct Options {
 pub struct Encoded {
     /// Datatypes, functions, compare/tag/valid helpers and `|prop|`, in dependency order.
     pub decls: String,
+    /// [`Encoded::decls`] with each recursive function group as `declare-fun`s (signatures
+    /// only), for the definedness obligations (A1). `bvsdiv` by zero is total in SMT, so a
+    /// recursive definition whose body divides by zero can be inconsistent (`f(0) = (not
+    /// f(0))` via `1/0 = -1`), which would make every query over it vacuously `unsat`. Left
+    /// uninterpreted, the obligations over-approximate, so they stay sound; once every site is
+    /// safe the real definitions agree with the program. Non-recursive functions, datatypes,
+    /// the structurally recursive compare/tag/valid helpers and the entry are unchanged.
+    pub opaque_decls: String,
     /// `|prop|`.
     pub entry: String,
     /// Each input's SMT sort text and, when its type holds a Char, its validity predicate
@@ -107,7 +115,8 @@ impl Alloc {
 
 const BV63: &str = "(_ BitVec 63)";
 const BV21: &str = "(_ BitVec 21)";
-const ZERO: &str = "(_ bv0 63)";
+/// The 63-bit zero.
+pub(crate) const ZERO: &str = "(_ bv0 63)";
 const ONE: &str = "(_ bv1 63)";
 const M1: &str = "(_ bv9223372036854775807 63)";
 const UNIT_SORT: &str = "|T:Unit|";
@@ -539,11 +548,15 @@ impl Encoded {
     /// A printer for the body of function `fun` (None = the property body), with its
     /// parameters (`|p0|…`, or the inputs `|x0|…`) in scope.
     pub fn printer(&self, fun: Option<FunId>) -> Printer<'_> {
-        let params = match fun {
+        Printer::new(&self.names, self.options, self.param_names(fun))
+    }
+
+    /// The parameter names of function `fun`'s body (`|p0|…`), or of the property's (`|x0|…`).
+    pub fn param_names(&self, fun: Option<FunId>) -> Vec<String> {
+        match fun {
             Some(f) => param_names("p", self.fun_arity[f]),
             None => param_names("x", self.prop_arity),
-        };
-        Printer::new(&self.names, self.options, params)
+        }
     }
 
     /// The SMT sort of `t`.
@@ -874,8 +887,9 @@ impl Enc<'_> {
         }
     }
 
-    /// Functions per call-graph SCC, callee first.
-    fn functions(&mut self, bodies: &mut [String], calls: &[Vec<FunId>]) {
+    /// Functions per call-graph SCC, callee first. `opaque` gets the same text, except that a
+    /// recursive group's members are `declare-fun`s (see [`Encoded::opaque_decls`]).
+    fn functions(&mut self, bodies: &mut [String], calls: &[Vec<FunId>], opaque: &mut String) {
         for c in sccs(self.p.funs.len(), calls, &|_| true) {
             let defs: Vec<Def> = c
                 .iter()
@@ -889,7 +903,27 @@ impl Enc<'_> {
                     }
                 })
                 .collect();
-            emit_group(&mut self.out, &defs, recursive(&c, calls));
+            let rec = recursive(&c, calls);
+            let start = self.out.len();
+            emit_group(&mut self.out, &defs, rec);
+            if rec {
+                for (&f, d) in c.iter().zip(&defs) {
+                    let sorts: Vec<String> = self.p.funs[f]
+                        .params
+                        .iter()
+                        .map(|t| self.n.sort(t))
+                        .collect();
+                    let _ = writeln!(
+                        opaque,
+                        "(declare-fun {} ({}) {})",
+                        d.name,
+                        sorts.join(" "),
+                        d.ret
+                    );
+                }
+            } else {
+                opaque.push_str(&self.out[start..]);
+            }
         }
     }
 
@@ -956,13 +990,17 @@ pub fn encode(p: &Program, o: Options) -> Encoded {
     enc.datatypes();
     enc.validity();
     enc.compares(&compares);
-    enc.functions(&mut bodies.funs, &bodies.calls);
+    let mut opaque = enc.out.clone();
+    enc.functions(&mut bodies.funs, &bodies.calls, &mut opaque);
     let entry = symbol("prop");
+    let start = enc.out.len();
     enc.entry(&entry, &bodies.prop);
+    opaque.push_str(&enc.out[start..]);
     let decls = enc.out;
 
     Encoded {
         decls,
+        opaque_decls: opaque,
         entry,
         inputs: p.params.iter().map(|t| (n.sort(t), n.valid(t))).collect(),
         data_names: n

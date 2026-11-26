@@ -4,15 +4,13 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use crate::encode::{Encoded, Printer, symbol};
-use crate::mono::{MExpr, MTy, Program, SiteId};
+use crate::encode::{Encoded, Printer, ZERO};
+use crate::mono::{FunId, MExpr, MTy, Program, SiteId};
 use crate::solver::Query;
 
 /// The input constants `|x0|…`, as the encoder names the property's parameters.
 pub fn inputs(e: &Encoded) -> Vec<String> {
-    (0..e.inputs.len())
-        .map(|i| symbol(&format!("x{i}")))
-        .collect()
+    e.param_names(None)
 }
 
 /// Declares the inputs, asserts their validity and the negated property: `values` = inputs.
@@ -38,7 +36,10 @@ pub fn plain(e: &Encoded) -> Query {
 /// One per division site (A1): `unsat` means the site can't divide by zero.
 #[derive(Debug, Clone)]
 pub struct Obligation {
+    /// The site, an index into [`Program::sites`].
     pub site: SiteId,
+    /// [`Encoded::opaque_decls`], the body's parameters declared valid, and `(assert Z_s)`;
+    /// no values.
     pub query: Query,
 }
 
@@ -58,20 +59,25 @@ pub struct Obligation {
 ///   each arm's right-hand side.
 ///
 /// Every operand is evaluated strictly, so a disjunct for an operand is reached whenever its
-/// expression is; only `if` and `match` choose, and `Z` follows them. Recursive over the body:
-/// run it on a [`crate::STACK`]-sized stack.
+/// expression is; only `if` and `match` choose, and `Z` follows them. Recursive functions are
+/// uninterpreted here ([`Encoded::opaque_decls`]), so the check over-approximates whatever their
+/// definitions say. Recursive over the body: run it on a [`crate::STACK`]-sized stack.
 pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
     (0..p.sites.len())
         .map(|s| {
             let fun = p.sites[s].fun;
-            let (prefix, params, body) = match fun {
-                Some(f) => ("p", &p.funs[f].params, &p.funs[f].body),
-                None => ("x", &p.params, &p.body),
+            let (params, body) = match fun {
+                Some(f) => (&p.funs[f].params, &p.funs[f].body),
+                None => (&p.params, &p.body),
             };
-            let mut script = e.decls.clone();
-            declare(&mut script, e, prefix, params);
+            let mut script = e.opaque_decls.clone();
+            declare(&mut script, e, fun, params);
             let mut inside = HashSet::new();
-            contains(body, s, &mut inside);
+            assert!(
+                contains(body, s, &mut inside),
+                "site {s} ({}) is not in its body",
+                p.sites[s].path
+            );
             let mut pr = e.printer(fun);
             let mut z = String::new();
             zero(&mut pr, body, s, &inside, &mut z);
@@ -87,20 +93,14 @@ pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
         .collect()
 }
 
-/// Declares `|PREFIX0|…` of sorts `params` and asserts each one's validity (A10).
-fn declare(script: &mut String, e: &Encoded, prefix: &str, params: &[MTy]) {
-    for (i, t) in params.iter().enumerate() {
-        let x = symbol(&format!("{prefix}{i}"));
+/// Declares `fun`'s parameters (of types `params`) and asserts each one's validity (A10).
+fn declare(script: &mut String, e: &Encoded, fun: Option<FunId>, params: &[MTy]) {
+    for (x, t) in e.param_names(fun).iter().zip(params) {
         let _ = writeln!(script, "(declare-const {x} {})", e.sort(t));
         if let Some(v) = e.valid(t) {
             let _ = writeln!(script, "(assert ({v} {x}))");
         }
     }
-}
-
-/// The address of `e`, as [`contains`] records it.
-fn key(e: &MExpr) -> *const MExpr {
-    e
 }
 
 /// Records in `inside` every node of `e` that contains site `s`; returns whether `e` does.
@@ -125,7 +125,7 @@ fn contains(e: &MExpr, s: SiteId, inside: &mut HashSet<*const MExpr>) -> bool {
         }
     };
     if here {
-        inside.insert(key(e));
+        inside.insert(e as *const MExpr);
     }
     here
 }
@@ -147,7 +147,7 @@ fn zero(
     inside: &HashSet<*const MExpr>,
     out: &mut String,
 ) {
-    let has = |x: &MExpr| inside.contains(&key(x));
+    let has = |x: &MExpr| inside.contains(&(x as *const MExpr));
     if !has(e) {
         out.push_str("false");
         return;
@@ -214,17 +214,14 @@ fn zero(
     out.push_str(&text);
 }
 
-/// The 63-bit zero.
-const ZERO: &str = "(_ bv0 63)";
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{encode, mono};
     use alang_store::Codebase;
 
-    /// The plain query of law `law` in `src`.
-    fn plain_of(src: &'static str, law: &'static str) -> Query {
+    /// Law `law` in `src`, monomorphised and encoded.
+    fn program_of(src: &'static str, law: &'static str) -> (Program, Encoded) {
         crate::on_stack(move || {
             let mut c = Codebase::open_in_memory().unwrap();
             c.define(src).unwrap();
@@ -235,8 +232,14 @@ mod tests {
                 .find(|p| p.name == law)
                 .unwrap();
             let prog = mono::property(&c, p.member, &p.name, None).unwrap();
-            plain(&encode::encode(&prog, Default::default()))
+            let enc = encode::encode(&prog, Default::default());
+            (prog, enc)
         })
+    }
+
+    /// The plain query of law `law` in `src`.
+    fn plain_of(src: &'static str, law: &'static str) -> Query {
+        plain(&program_of(src, law).1)
     }
 
     #[test]
@@ -265,29 +268,12 @@ mod tests {
             q.script
         );
     }
-}
-
-#[cfg(test)]
-mod definedness_tests {
-    use super::*;
-    use crate::{encode, mono};
-    use alang_store::Codebase;
 
     /// Law `law` in `src`, monomorphised, and its obligations.
     fn obligations_of(src: &'static str, law: &'static str) -> (Program, Vec<Obligation>) {
-        crate::on_stack(move || {
-            let mut c = Codebase::open_in_memory().unwrap();
-            c.define(src).unwrap();
-            let p = c
-                .props()
-                .unwrap()
-                .into_iter()
-                .find(|p| p.name == law)
-                .unwrap();
-            let prog = mono::property(&c, p.member, &p.name, None).unwrap();
-            let os = definedness(&prog, &encode::encode(&prog, Default::default()));
-            (prog, os)
-        })
+        let (prog, enc) = program_of(src, law);
+        let os = crate::on_stack(|| definedness(&prog, &enc));
+        (prog, os)
     }
 
     /// The obligation's last line, its assertion.
@@ -373,5 +359,41 @@ mod definedness_tests {
         assert!(p.sites[0].fun.is_some());
         assert!(!os[0].query.script.contains("(declare-const"));
         assert_eq!(assertion(&os[0]), "(assert (= (_ bv3 63) (_ bv0 63)))");
+    }
+
+    #[test]
+    fn obligations_leave_recursive_functions_uninterpreted() {
+        let src = "(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))
+(def two (fn (n) (+ n 2)))
+(data (List a) (Nil) (Cons a (List a)))
+(law l (fn (xs) (eq (/ 10 (two (length xs))) 1)))";
+        let (_, enc) = program_of(src, "l");
+        let (_, os) = obligations_of(src, "l");
+        // The plain query keeps the definitions.
+        assert!(
+            enc.decls.contains("(define-fun-rec |f:length<Int>| "),
+            "{}",
+            enc.decls
+        );
+        for o in &os {
+            let script = &o.query.script;
+            assert!(!script.contains("define-fun-rec") && !script.contains("define-funs-rec"));
+            assert!(
+                script.contains("(declare-fun |f:length<Int>| (|T:List<Int>|) (_ BitVec 63))"),
+                "{script}"
+            );
+            // Non-recursive functions and the entry keep their definitions.
+            assert!(script.contains("(define-fun |f:two| "), "{script}");
+            assert!(script.contains("(define-fun |prop| "), "{script}");
+        }
+        // Everything else is the same text.
+        let strip = |s: &str| {
+            s.lines()
+                .filter(|l| !l.contains("|f:length<Int>| (("))
+                .filter(|l| !l.starts_with("(declare-fun |f:length"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(strip(&enc.decls), strip(&enc.opaque_decls));
     }
 }

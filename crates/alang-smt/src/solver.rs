@@ -337,6 +337,11 @@ impl Solver {
         self.starts
     }
 
+    /// Which solver this is.
+    pub fn flavour(&self) -> Flavour {
+        self.spec.flavour
+    }
+
     /// `z3 5.4.1`.
     pub fn label(&self) -> &str {
         &self.label

@@ -1460,6 +1460,68 @@ impl Codebase {
         self.define_forms(forms)
     }
 
+    /// `define_batches` for `import` and `migrate`: the effects, and the data types they reach,
+    /// are defined first, so that the rest see structurally identical effects as one (H25). A
+    /// first-batch form that mentions two such effects is still `store.duplicate_effect`.
+    pub fn import_batches(&mut self, sources: &[&str]) -> Res<Defined> {
+        let forms = resolve_sources(&self.conn, sources)?;
+        let libs = all_libs(&self.conn).map_err(one)?;
+        for f in &forms {
+            refuse_read_only_in(&libs, f.name()).map_err(one)?;
+        }
+        self.atomically(|cb| cb.define_effects_first(forms))
+    }
+
+    /// `define_forms` in two batches: first the effects and every data type or effect they
+    /// reach, then the rest. One batch when there are no effects. The caller's savepoint must
+    /// cover it.
+    pub(crate) fn define_effects_first(&mut self, forms: Vec<Form>) -> Res<Defined> {
+        let type_refs = |t: &TopLevel| -> Vec<String> {
+            let mut out = Vec::new();
+            let _ = map_form(&Form::Top(t.clone()), &mut |site, n, _| {
+                if site == Site::Type {
+                    out.push(n.to_string());
+                }
+                Ok(n.to_string())
+            });
+            out
+        };
+        let mut first: HashSet<String> = HashSet::new();
+        let mut work: Vec<String> = forms
+            .iter()
+            .filter(|f| matches!(f, Form::Top(TopLevel::Effect(_))))
+            .map(|f| f.name().to_string())
+            .collect();
+        while let Some(n) = work.pop() {
+            if !first.insert(n.clone()) {
+                continue;
+            }
+            let found = forms.iter().find_map(|f| match f {
+                Form::Top(t @ (TopLevel::Data(_) | TopLevel::Effect(_))) if t.name() == n => {
+                    Some(t)
+                }
+                _ => None,
+            });
+            if let Some(t) = found {
+                work.extend(type_refs(t));
+            }
+        }
+        if first.is_empty() {
+            return self.define_forms(forms);
+        }
+        let (early, rest): (Vec<Form>, Vec<Form>) = forms.into_iter().partition(|f| {
+            matches!(f, Form::Top(TopLevel::Data(_) | TopLevel::Effect(_)))
+                && first.contains(f.name())
+        });
+        let mut out = self.define_forms(early)?;
+        if !rest.is_empty() {
+            let more = self.define_forms(rest)?;
+            out.items.extend(more.items);
+            out.refines.extend(more.refines);
+        }
+        Ok(out)
+    }
+
     /// `define` for forms whose binders and references are already full names: no directives,
     /// no resolution.
     pub(crate) fn define_forms(&mut self, forms: Vec<Form>) -> Res<Defined> {

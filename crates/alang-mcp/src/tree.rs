@@ -611,15 +611,7 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
     let ok = match batch.forms.as_slice() {
         [f] => {
             let k = match f {
-                // V7: replaced in Task 9
-                Form::Top(TopLevel::Effect(_)) => {
-                    return Err(vec![Diagnostic::new(
-                        "internal",
-                        format!(
-                            "in `{shown}`: effects and handlers are not supported yet (V7 Task 9)"
-                        ),
-                    )]);
-                }
+                Form::Top(TopLevel::Effect(_)) => Kind::Effect,
                 Form::Top(TopLevel::Data(_)) => Kind::Data,
                 Form::Top(TopLevel::Def(_)) => Kind::Term,
                 Form::Spec(_) => Kind::Spec,
@@ -823,7 +815,7 @@ pub fn read_locks(dir: &Path) -> Result<Vec<LockLine>, Vec<Diagnostic>> {
 pub fn read_notes(dir: &Path, sources: &[Source]) -> Result<Vec<NoteSet>, Vec<Diagnostic>> {
     let mut out = Vec::new();
     let mut errs = Vec::new();
-    for kind in [Kind::Data, Kind::Term] {
+    for kind in [Kind::Data, Kind::Term, Kind::Effect] {
         let root = dir.join(DOCS).join(kind_dir(kind));
         if !root.exists() {
             continue;
@@ -971,7 +963,7 @@ pub struct Migration {
 }
 
 /// Creates a codebase at `path` holding `sources`, each file one batch with its own directives,
-/// all defined together, with `notes` restored onto their names. First it installs each of
+/// all defined together (effects first, by `import_batches`), with `notes` restored onto their names. First it installs each of
 /// `mounts` (read by `read_mounts` from the export at `dir`) at its mount, by mount, recording
 /// the bundle's directory (made absolute) as its source (plan D16). An error pathed `source[i]` gets the path of
 /// file `i`. The work runs on a thread with the worker's large stack, and the codebase is closed
@@ -1024,7 +1016,7 @@ pub fn define_into(
                 };
             }
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            let items = cb.define_batches(&refs).map_err(|mut ds| {
+            let items = cb.import_batches(&refs).map_err(|mut ds| {
                 for d in &mut ds {
                     let i = d.path.as_deref().and_then(|p| {
                         p.strip_prefix("source[")?

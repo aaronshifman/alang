@@ -493,3 +493,32 @@ fn a_users_list_shared_with_std_migrates() {
     let out = alang(&["eval", "--codebase", new.to_str().unwrap(), "four"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2 : Int");
 }
+
+#[test]
+fn twin_effects_and_a_user_of_both_survive_migrate() {
+    // V7 Task 9: structurally identical effects share a member and keep both names.
+    let dir = temp("twin-effects");
+    let old = dir.join("old.alang");
+    let hashes = |c: &Codebase| -> Vec<String> {
+        ["a.Ask", "b.Ask", "f"]
+            .iter()
+            .map(|n| c.view(n).unwrap().item.hash.to_string())
+            .collect()
+    };
+    let before = {
+        let mut c = Codebase::open(&old).unwrap();
+        c.define("(namespace a)\n(effect Ask (ask : (-> Int)))")
+            .unwrap();
+        c.define("(namespace b)\n(effect Ask (ask : (-> Int)))")
+            .unwrap();
+        c.define("(def f (fn () (handle (a.ask) (b.ask (k) (k 1)))))")
+            .unwrap();
+        hashes(&c)
+    };
+    assert_eq!(before[0], before[1], "one member");
+    let new = dir.join("new.alang");
+    migrate_ok(&old, &new);
+    let c = Codebase::open(&new).unwrap();
+    assert_eq!(hashes(&c), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}

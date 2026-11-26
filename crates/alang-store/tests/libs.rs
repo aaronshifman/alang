@@ -1656,3 +1656,84 @@ fn a_trusted_install_records_the_state_its_contents_hash_to() {
         "lib.bad_bundle"
     );
 }
+
+const STATE: &str = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))";
+const RUN: &str = "(def run (fn (s) (handle (lib.st.incr) (get (k) (k s)) (put (v k) (k unit)))))";
+
+fn st_lib(effect: &str, version: &str) -> Bundle {
+    let mut dev = cb();
+    dev.define(&format!(
+        "(namespace st)\n{effect}\n(def incr (fn () (put (+ (get) 1))))"
+    ))
+    .unwrap();
+    dev.pack("st", None, Some(version)).unwrap()
+}
+
+#[test]
+fn a_library_effect_installs_under_the_mount_and_is_handled_by_its_users() {
+    let mut dev = cb();
+    dev.define(&format!("(namespace st)\n{STATE}")).unwrap();
+    let b = st_lib(STATE, "1");
+    assert!(
+        b.sources
+            .iter()
+            .any(|s| s.kind == Kind::Effect && s.name == "State")
+    );
+    let mut c = installed(&b, None);
+    assert_eq!(
+        dev.view("st.State").unwrap().item.hash,
+        c.view("lib.st.State").unwrap().item.hash
+    );
+    assert_eq!(c.view("lib.st.State").unwrap().item.kind, Kind::Effect);
+    c.define(RUN).unwrap();
+    c.define("(def run2 (fn (s) (handle (lib.st.get) (lib.st.get (k) (k s)) (lib.st.put (v k) (k unit)))))")
+        .unwrap();
+    // The state hash covers the effect: changing it changes the state.
+    let other = st_lib(
+        "(effect (State s) (get : (-> s)) (put : (-> s Unit)) (reset : (-> Unit)))",
+        "2",
+    );
+    assert_ne!(other.manifest.state, b.manifest.state);
+}
+
+#[test]
+fn upgrading_a_library_whose_effect_gained_an_operation_sends_handlers_to_todo() {
+    let mut c = installed(&st_lib(STATE, "1"), None);
+    c.define(RUN).unwrap();
+    let v2 = st_lib(
+        "(effect (State s) (get : (-> s)) (put : (-> s Unit)) (reset : (-> Unit)))",
+        "2",
+    );
+    let u = c.upgrade("lib.st", &v2, "test", false).unwrap();
+    let t = u
+        .todo
+        .iter()
+        .find(|t| t.name == "run")
+        .expect("run goes to todo");
+    assert!(
+        t.reason.contains("type.handler_ops") && t.reason.contains("reset"),
+        "{}",
+        t.reason
+    );
+}
+
+#[test]
+fn a_library_with_twin_effects_and_a_user_of_both_installs() {
+    let mut dev = cb();
+    dev.define("(namespace m.a)\n(effect Ask (ask : (-> Int)))")
+        .unwrap();
+    dev.define("(namespace m.b)\n(effect Ask (ask : (-> Int)))")
+        .unwrap();
+    dev.define("(namespace m)\n(def f (fn () (handle (a.ask) (b.ask (k) (k 1)))))")
+        .unwrap();
+    let b = dev.pack("m", None, Some("1")).unwrap();
+    let c = installed(&b, None);
+    assert_eq!(
+        c.view("lib.m.a.Ask").unwrap().item.hash,
+        c.view("lib.m.b.Ask").unwrap().item.hash
+    );
+    assert_eq!(
+        dev.view("m.f").unwrap().item.hash,
+        c.view("lib.m.f").unwrap().item.hash
+    );
+}

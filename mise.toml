@@ -1,2 +1,12 @@
 [tools]
 rust = "1.97.1"
+
+# SMT solver for V5's `proved` evidence (ALANG_SMT defaults to `z3` on PATH).
+[tools."github:Z3Prover/z3"]
+version = "z3-5.4.1"
+
+[tools."github:Z3Prover/z3".platforms]
+macos-arm64 = { asset_pattern = "z3-*-arm64-osx-*.zip" }
+macos-x64 = { asset_pattern = "z3-*-x64-osx-*.zip" }
+linux-arm64 = { asset_pattern = "z3-*-arm64-glibc-*.zip" }
+linux-x64 = { asset_pattern = "z3-*-x64-glibc-*.zip" }

@@ -109,11 +109,11 @@ pub(crate) struct Checker<'e> {
     /// References to members of the current group, each with the row it requires to
     /// hold the member's evaluation labels, which `close_group` adds once they are known.
     pub group_refs: Vec<(Ty, String, AstPath)>,
-    /// Calls' view of a group member's latent row (H39): each use of a member gets its
-    /// innermost arrow's row as `[labels now | copy]`, a pinned copy of the row's flexible
-    /// tail. `close_group` adds the tail's final labels to the copy, so the member's effects
-    /// reach the context of the use, but labels of that context (a `handle` around the call)
-    /// don't reach the member's own row. `(member's tail, copy, path)`.
+    /// Uses of group members whose context held a user label (H39): the use's innermost
+    /// arrow's row is `[labels then | copy]`. `close_group` makes the copy include the tail's
+    /// final labels, and adds the copy's builtins back to the tail, so only user labels of
+    /// the use's context (a `handle` around the call) stay out of the member's own row.
+    /// `(member's tail, copy, path)`.
     pub latent_refs: Vec<(Ty, Ty, AstPath)>,
     /// Evaluation labels of finished definitions of this batch (A6).
     pub effects_done: HashMap<String, Labels>,
@@ -241,36 +241,35 @@ impl<'e> Checker<'e> {
         self.unify_effect(&row, path)
     }
 
-    /// A use of the group member `name` (a lambda with `lambda_arity`), at the type `ty`: its
-    /// innermost arrow's row becomes `[its labels | copy]`, where `copy` is a fresh pinned row
-    /// that `close_group` makes include the row's flexible tail (H39). Including instead of
-    /// sharing is subsumption on a latent row, which is covariant, so the use may only do more:
-    /// a `handle` around a recursive call adds its label to the call's context, which must not
-    /// make the member perform it. The labels known now stay in the type, so their arguments
-    /// are generalized and instantiated with it; the copy is pinned, so no `let` generalizes
-    /// it before the labels arrive. A closed or rigid row is shared as before.
+    /// A use of the group member `name` (a lambda with `lambda_arity`), at the type `ty` (H39).
+    /// When the context at the use holds a user label (the use is under a `handle`, or in code
+    /// that performs a user effect), the innermost arrow's row becomes `[its labels | copy]`,
+    /// where `copy` is a fresh pinned row that `close_group` makes include the row's flexible
+    /// tail, and whose builtin labels it adds back to that tail. So builtins are shared as
+    /// before, and only the user labels of the use's context stay out of the member's row: a
+    /// `handle` around a recursive call must not make the member perform its label. Including
+    /// is subsumption on a latent row, which is covariant. With no user label in the context
+    /// (every V3 program), or a closed or rigid row, the row is shared exactly as before.
     fn copy_latent_row(&mut self, name: &str, ty: Ty, path: &AstPath) -> Ty {
         let Some(&arity) = self.lambda_arity.get(name) else {
             return ty;
         };
-        if !self.eval_rows.contains_key(name) {
+        if !self.eval_rows.contains_key(name) || self.tvs.row_parts(&self.eff).1.is_empty() {
             return ty;
         }
-        let copy = self.tvs.fresh_row(self.level);
-        let Ty::Var(c) = &copy else {
-            unreachable!("fresh_row is a variable")
-        };
-        let c = *c;
-        let Some((_, row)) = self.tvs.replace_spine_row(&ty, arity - 1, &copy) else {
+        let Some(row) = self.tvs.spine_row(&ty, arity - 1) else {
             return ty;
         };
         let (labels, user, tail) = self.tvs.row_parts(&row);
         let Some(tail @ Ty::Var(_)) = tail else {
             return ty;
         };
-        self.tvs.pin(c);
+        let copy = self.tvs.fresh_row(self.level);
+        if let Ty::Var(c) = &copy {
+            self.tvs.pin(*c);
+        }
         let with = Ty::open_row_with(labels, user, copy.clone());
-        let (ty, _) = self
+        let ty = self
             .tvs
             .replace_spine_row(&ty, arity - 1, &with)
             .expect("the spine was walked above");

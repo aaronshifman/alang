@@ -1198,3 +1198,36 @@ fn a_handle_of_a_parameterised_effect_around_a_recursive_call_removes_its_label(
         "(forall (a) (-> (List a) (! [(Yield a)] Int)))"
     );
 }
+
+#[test]
+fn a_recursive_reference_in_an_uncalled_effectful_lambda_keeps_its_v3_scheme() {
+    // No user label in the context: the member's row is shared with it, as before H39, so `f`
+    // keeps the lambda's `io exn` (the strings are 246c45d's).
+    assert_eq!(
+        types("(def f (fn (n) (let ((g (fn () (let ((u (println \"x\"))) (f n))))) 0)))"),
+        pairs(&[("f", "(forall (a) (-> a (! [io exn div] Int)))")])
+    );
+    assert_eq!(
+        types(
+            "(def f (fn (n) (if (<= n 0) 0 (let ((g (fn () (let ((u (println \"x\"))) (f (- n 1)))))) 1))))\n\
+             (def h (fn () (f 2)))"
+        ),
+        pairs(&[
+            ("f", "(-> Int (! [io exn div] Int))"),
+            ("h", "(-> Unit (! [io exn div] Int))"),
+        ])
+    );
+}
+
+#[test]
+fn under_a_handle_a_recursive_reference_still_shares_builtins() {
+    // The reference is in a lambda that fails and prints, never called: its context holds
+    // `Fail`, so the use includes `walk`'s row. `Fail` stays out of `walk`'s row, but the
+    // lambda's `io exn` are shared with it, as a builtin always was.
+    assert_eq!(
+        types(&format!(
+            "{FAIL}(def walk (fn (n) (if (<= n 0) 0 (handle (let ((g (fn () (let ((u (fail)) (v (println \"x\"))) (walk (- n 1)))))) 0) (fail (k) 0)))))"
+        )),
+        pairs(&[("walk", "(-> Int (! [io exn div] Int))")])
+    );
+}

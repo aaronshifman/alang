@@ -686,7 +686,8 @@ fn check_inferred(
 /// Makes the copy of a member's latent row at a use include the row's tail (H39): the labels
 /// it lacks go into its flexible tail, bound on its own as for evaluation rows, and arguments
 /// of a label both name are unified. A tail that became rigid must end the copy too (as
-/// `include_row` requires). Whether anything was added.
+/// `include_row` requires). Then the copy's builtin labels go back into the tail, so builtins
+/// are shared as before and only user labels are included one way. Whether anything was added.
 fn include_latent(
     ck: &mut Checker,
     tail: &Ty,
@@ -735,6 +736,36 @@ fn include_latent(
     Ok(true)
 }
 
+/// The builtin labels of a use's copy that its member's latent row lacks go into the row (H39):
+/// builtins stay shared. Whether anything was added.
+fn share_builtins(
+    ck: &mut Checker,
+    tail: &Ty,
+    copy: &Ty,
+    path: &AstPath,
+) -> Result<bool, Diagnostic> {
+    let (have, _, _) = ck.tvs.row_parts(tail);
+    let back = ck.tvs.row_parts(copy).0.minus(have);
+    if back.is_empty() {
+        return Ok(false);
+    }
+    match ck.tvs.row_parts(tail).2 {
+        Some(Ty::Var(v)) => {
+            let level = ck.tvs.level(v);
+            let rest = ck.tvs.fresh_row(level);
+            ck.eff = Ty::Var(v);
+            ck.level = level;
+            ck.unify_effect(&Ty::open_row(back, rest), path)?;
+        }
+        _ => {
+            ck.eff = tail.clone();
+            ck.level = 0;
+            ck.add_labels(back, path)?;
+        }
+    }
+    Ok(true)
+}
+
 /// Ends a group: its evaluation rows become label sets, and its free rows are closed
 /// (non-values, A9) or quantified (values). Later groups then see final schemes.
 ///
@@ -765,7 +796,9 @@ fn close_group(
             if bad_latent.contains(&i) {
                 continue;
             }
-            match include_latent(ck, tail, copy, path) {
+            match include_latent(ck, tail, copy, path)
+                .and_then(|a| Ok(share_builtins(ck, tail, copy, path)? | a))
+            {
                 Ok(c) => changed |= c,
                 Err(e) => {
                     errs.push(e);
@@ -841,6 +874,7 @@ fn close_group(
     for (i, (tail, copy, path)) in latent.iter().enumerate() {
         if !bad_latent.contains(&i)
             && let Err(e) = include_latent(ck, tail, copy, path)
+                .and_then(|_| share_builtins(ck, tail, copy, path))
         {
             errs.push(e);
         }

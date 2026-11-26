@@ -23,7 +23,8 @@
   (let ((u (internal.feed c xs)) (v (close c))) c))))
 ; How long thunk t takes on the virtual clock, paired with its value.
 (def internal.timed (fn (t) (let ((t0 (now-ms))) (let ((x (t))) (Pair (- (now-ms) t0) x)))))
-; A worker count from a generated Int: -1 to 4, so n <= 0 comes up too.
+; A worker count from a generated Int: -1 to 4 (-5 for INT_MIN, whose abs is itself), so
+; n <= 0 comes up too.
 (def internal.workers (fn (n) (- (% (abs n) 6) 1)))
 ; ceil(k / max(n, 1)): the rounds max(n, 1) workers need for k jobs of equal length.
 (def internal.rounds (fn (n k) (let ((m (max n 1))) (/ (+ k (- m 1)) m))))
@@ -126,6 +127,12 @@
 (law with-timeout-waits-for-quick (fn (ms d x y) (let ((t (+ 1 (abs (% ms 50)))))
   (eq (internal.timed (fn () (with-timeout (+ t (+ 1 (abs (% d 10)))) y (fn () (internal.after t x)))))
       (Pair t x)))))
+; A thunk that overruns is cancelled: it never gets past its sleep, even given the time.
+(law with-timeout-cancels-overrun (fn (ms d x y) (let ((t (+ 1 (abs (% ms 20)))) (done (mutex 0)))
+  (let ((r (with-timeout t y (fn () (let ((u (sleep (+ t (+ 1 (abs (% d 5)))))))
+             (let ((v (with-mutex done (fn (c) (Pair (+ c 1) unit))))) x)))))
+        (u (sleep 30)))
+    (if (eq r y) (eq (with-mutex done (fn (c) (Pair c c))) 0) false)))))
 
 ; ---------------------------------------------------------------- first-of
 

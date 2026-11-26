@@ -125,7 +125,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "lib.std.task.par-map/body/fn-body/let-body/bind[0]/arg[2]/arg[0]/arg[0]/arg[0]",
         "- 0\n+ -1",
         "equivalent: the indices run from -1 instead of 0; they are only a sort key, still \
-         distinct and in input order, and are dropped after sorting",
+         distinct and in input order, and are dropped after sorting. zip drops range's extra \
+         last index, so the channel's contents (k pairs) and capacity are unchanged",
     ),
     (
         "task.par-map",
@@ -156,12 +157,7 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "string.internal.find-from",
     ),
     ("task.first-of-shortest-wins", "task.internal.race-all"),
-    (
-        "task.par-map-keeps-input-order",
-        "task.internal.closed-chan",
-    ),
     ("task.par-map-keeps-input-order", "task.internal.drain"),
-    ("task.par-map-keeps-input-order", "task.internal.feed"),
     ("task.worker-pool-runs-n-workers", "task.internal.start"),
 ];
 
@@ -251,16 +247,6 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "task.first-of",
         "(internal.race-all ts): nothing to mutate; the algorithm is internal.race-all, \
          mutated through first-of-shortest-wins (LAW_TARGETS)",
-    ),
-    (
-        "task.internal.closed-chan",
-        "chan, feed, close: no literal, condition or operator, and every variable or \
-         argument swap changes its type",
-    ),
-    (
-        "task.internal.feed",
-        "a fold of send from unit: no literal, condition or operator, and every variable or \
-         argument swap changes its type",
     ),
 ];
 

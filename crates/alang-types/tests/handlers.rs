@@ -938,3 +938,13 @@ fn a_wrappers_callers_are_not_task_rows() {
          (def ok (fn () (handle (+ (ask) (scope (fn (s) (let ((t (f s))) 0)))) (ask (k) (k 1)))))"
     ));
 }
+
+#[test]
+fn a_task_row_inside_a_data_argument_keeps_its_flag() {
+    let e = errors(&format!(
+        "{ASK}(data (Sink e) (Sink (-> (-> Unit (! e Int)) (! [exn async | e] (Task Int)))))\n\
+         (def mk (fn (s) (Sink (fn (t) (spawn s t)))))\n\
+         (def bad (fn (s) (handle (match (mk s) ((Sink g) (let ((t (g (fn () (ask))))) 0))) (ask (k) (k 1)))))"
+    ));
+    assert!(e.iter().any(|(c, _)| c == "type.unhandled_effect"), "{e:?}");
+}

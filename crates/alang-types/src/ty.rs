@@ -157,8 +157,8 @@ impl Scheme {
     }
 }
 
-/// The `RowGen`s that occur inside some arrow's argument type in `t` (nested arrows and data
-/// arguments included).
+/// The `RowGen`s that occur inside some arrow's argument type in `t` (nested arrows
+/// included), or anywhere in a data type's or user label's arguments.
 pub(crate) fn argument_rows(t: &Ty) -> Vec<u32> {
     fn go(t: &Ty, in_arg: bool, out: &mut Vec<u32>) {
         match t {
@@ -167,11 +167,13 @@ pub(crate) fn argument_rows(t: &Ty) -> Vec<u32> {
                 go(e, in_arg, out);
                 go(r, in_arg, out);
             }
-            Ty::Con(_, xs) => xs.iter().for_each(|x| go(x, in_arg, out)),
+            // A data type or effect may hold its argument in an argument position of a field
+            // or operation, so every such argument counts (conservatively).
+            Ty::Con(_, xs) => xs.iter().for_each(|x| go(x, true, out)),
             Ty::Row(_, u, tail) => {
                 u.iter()
                     .flat_map(|u| &u.args)
-                    .for_each(|x| go(x, in_arg, out));
+                    .for_each(|x| go(x, true, out));
                 if let Some(tail) = tail {
                     go(tail, in_arg, out);
                 }

@@ -21,6 +21,15 @@ pub fn have_clang() -> bool {
     ok
 }
 
+/// A sanitizer test can't run here: it is skipped with `msg`, unless ALANG_REQUIRE_SANITIZERS=1
+/// (scripts/sanitize-linux.sh sets it), where a skip is a failure.
+pub fn sanitizer_skip(msg: &str) {
+    if std::env::var("ALANG_REQUIRE_SANITIZERS").is_ok_and(|v| v == "1") {
+        panic!("ALANG_REQUIRE_SANITIZERS=1, but {msg}");
+    }
+    eprintln!("warning: {msg}; skipping");
+}
+
 /// A built program in a temporary directory, removed when dropped.
 pub struct Binary {
     dir: PathBuf,

@@ -168,7 +168,10 @@ fn sanitizer_probe(kind: &str, run: bool) -> bool {
     let Some(clang) = alang_llvm::find_clang() else {
         return false;
     };
-    let dir = std::env::temp_dir().join(format!("alang-san-{kind}-{}", std::process::id()));
+    // Unique per call: sanitizer tests probe in parallel within one process.
+    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("alang-san-{kind}-{}-{n}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let src = dir.join("probe.c");
     let exe = dir.join("probe");
@@ -202,7 +205,7 @@ fn sanitized_builds_link() {
             .unwrap();
     for kind in ["thread", "address"] {
         if !sanitizer_probe(kind, false) {
-            eprintln!("warning: clang cannot build with -fsanitize={kind}; skipping");
+            sanitizer_skip(&format!("clang cannot build with -fsanitize={kind}"));
             continue;
         }
         let b = build_sanitized(&codebase(&src), kind);
@@ -227,7 +230,7 @@ fn address_sanitizer() {
 
 fn runs_clean_under(kind: &str) {
     if !have_clang() || !sanitizer_works(kind) {
-        eprintln!("warning: -fsanitize={kind} does not run here; skipping");
+        sanitizer_skip(&format!("-fsanitize={kind} does not run here"));
         return;
     }
     let corpus = ["pingpong", "counter", "tree", "caf"].map(|name| {
@@ -257,7 +260,12 @@ fn runs_clean_under(kind: &str) {
             "{name}: {}",
             r.stderr
         );
-        assert!(!r.stderr.contains("Sanitizer"), "{name}: {}", r.stderr);
+        // Any report, and ASan's warning that false positives may follow.
+        assert!(
+            !r.stderr.contains("Sanitizer") && !r.stderr.contains("ASan is ignoring"),
+            "{name}: {}",
+            r.stderr
+        );
     }
 }
 

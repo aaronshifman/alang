@@ -2,13 +2,14 @@
 # Runs the native runtime's sanitizer checks in Linux, in Docker: alang-llvm's sanitizer tests
 # (ThreadSanitizer and AddressSanitizer), then each PROGRAM.alang given (its `main`) built with
 # ALANG_SANITIZE=thread and =address and run RUNS times (default 3) under ALANG_THREADS=8.
-# ALANG_CHECK_LEAKS is passed through to those runs. Exits non-zero if anything fails or a
-# sanitizer reports.
+# ALANG_CHECK_LEAKS and ASAN_OPTIONS are passed through to those runs. Exits non-zero if anything
+# fails or a sanitizer reports.
 #
 #   scripts/sanitize-linux.sh [PROGRAM.alang ...]
 #
-# The image (alang-san) is built from scripts/sanitize.Dockerfile on first use; build output is
-# cached in the Docker volume alang-san-target (override with ALANG_SAN_VOLUME).
+# A sanitizer test that would skip fails instead (ALANG_REQUIRE_SANITIZERS=1). The image
+# (alang-san) is built from scripts/sanitize.Dockerfile on first use (`docker rmi alang-san` after
+# editing it); build output is cached in the Docker volume alang-san-target (ALANG_SAN_VOLUME).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 image=${ALANG_SAN_IMAGE:-alang-san}
@@ -17,13 +18,15 @@ docker image inspect "$image" >/dev/null 2>&1 \
     || docker build -t "$image" -f "$root/scripts/sanitize.Dockerfile" "$root/scripts"
 progs=() mounts=()
 for p in "$@"; do
+    [ -f "$p" ] || { echo "no such file: $p" >&2; exit 2; }
     d=$(cd "$(dirname "$p")" && pwd)
     i=${#progs[@]}
     mounts+=(-v "$d/$(basename "$p"):/progs/$i.alang:ro")
-    progs+=("$(basename "$p" .alang)")
+    progs+=("$(basename "$p" .alang | tr -c 'A-Za-z0-9_.\n-' _)")
 done
 exec docker run --rm -v "$root:/src:ro" -v "$volume:/target" "${mounts[@]+"${mounts[@]}"}" \
-    -e ALANG_CHECK_LEAKS="${ALANG_CHECK_LEAKS:-}" -e RUNS="${RUNS:-3}" -e NAMES="${progs[*]+${progs[*]}}" \
+    -e ALANG_CHECK_LEAKS="${ALANG_CHECK_LEAKS:-}" -e RUNS="${RUNS:-3}" \
+    -e ALANG_REQUIRE_SANITIZERS=1 -e ASAN_OPTIONS="${ASAN_OPTIONS:-}" -e NAMES="${progs[*]+${progs[*]}}" \
     "$image" bash -c '
 set -u
 export CARGO_TARGET_DIR=/target
@@ -37,7 +40,7 @@ for t in "stress thread_sanitizer" "stress address_sanitizer" "stress sanitized_
         | tee /tmp/test.log
     grep -q "test result: ok. 1 passed" /tmp/test.log || fail=1
 done
-cargo build --locked -q -p alang-cli
+cargo build --locked -q -p alang-cli || { echo "alang-cli: build failed"; exit 1; }
 read -r -a names <<< "$NAMES"
 for i in "${!names[@]}"; do
     n=${names[$i]} db=/tmp/$i.db
@@ -50,6 +53,7 @@ for i in "${!names[@]}"; do
             ALANG_THREADS=8 timeout 600 "/tmp/$i-$k" >/tmp/out 2>/tmp/err; c=$?
             s=$(grep -c Sanitizer /tmp/err || true)
             echo "$n $k run $r: exit $c, sanitizer lines $s, stdout $(head -c 40 /tmp/out | tr "\n" " ")"
+            grep -q "ASan is ignoring" /tmp/err && s=$((s + 1))
             if [ "$c" != 0 ] || [ "$s" != 0 ]; then fail=1; head -n 60 /tmp/err; fi
         done
     done

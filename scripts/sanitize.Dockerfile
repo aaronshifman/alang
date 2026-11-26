@@ -6,4 +6,3 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/clang-19 /usr/local/bin/clang \
     && clang --version
-RUN rustup component add rustfmt clippy

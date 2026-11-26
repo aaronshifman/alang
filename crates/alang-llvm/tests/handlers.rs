@@ -610,7 +610,7 @@ fn handlers_run_clean_under_thread_sanitizer() {
     // runtime's TSan fiber annotations for body fibers, wherever clang can build with TSan; the
     // run is skipped where a trivial TSan binary doesn't run (macOS 26, plan amendment A13).
     if !have_clang() || !sanitizer_works("thread", false) {
-        eprintln!("warning: clang cannot build with ThreadSanitizer; skipping");
+        sanitizer_skip("clang cannot build with ThreadSanitizer");
         return;
     }
     let src = format!(
@@ -619,7 +619,7 @@ fn handlers_run_clean_under_thread_sanitizer() {
     );
     let b = build_sanitized(&codebase(&src), "thread");
     if !sanitizer_works("thread", true) {
-        eprintln!("warning: ThreadSanitizer does not run here; skipping the run");
+        sanitizer_skip("ThreadSanitizer does not run here");
         return;
     }
     let r = run_with_timeout(&b.path, 8, &here(), LIMIT);

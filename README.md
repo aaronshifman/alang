@@ -8,7 +8,8 @@ CLI. Definitions run in an interpreter (`eval`) or compile to native executables
 (`build`). Specs, laws and `refines` state properties that are checked on generated inputs
 (sampled, or exhaustively up to a size), and a human can lock them so agents can't weaken them.
 There are namespaces, read-only libraries (every new image gets `lib.std`), and structured
-concurrency (scopes, tasks, channels, mutexes).
+concurrency (scopes, tasks, channels, mutexes), and effects you declare yourself, with
+handlers.
 
 To learn the language itself, run `alang guide`: it prints the same instructions the MCP server
 gives an agent.
@@ -58,6 +59,56 @@ The tools are `define`, `update`, `eval`, `typeof`, `view`, `ls`, `find`, `depen
 **Don't write to an image from the CLI while an MCP session has it open.** The server keeps
 state in memory, such as its cache of expanded splices, that a write from another process
 doesn't invalidate. Close the session first, or restart the server afterwards.
+
+## Effects and handlers
+
+`(effect …)` declares an effect and its operations. Calling an operation adds the effect's label
+to the caller's row, as `println` adds `io`. `(handle BODY CLAUSE …)` runs BODY. When BODY calls an
+operation, the matching clause runs instead, and its last parameter is the continuation: calling
+it resumes BODY at the operation, with its argument as the operation's result.
+
+```lisp
+(effect (State s) (get : (-> s)) (put : (-> s Unit)))
+(def incr (fn () (put (+ (get) 1))))          ; (-> Unit (! [(State Int)] Unit))
+(def counter (fn ()
+  ((handle (let ((u (incr))) (get))
+     (get (k) (fn (s) ((k s) s)))
+     (put (v k) (fn (s) ((k unit) v)))
+     (return (x) (fn (s) x)))                 ; optional; the identity by default
+   41)))                                      ; (counter) is 42
+```
+
+The rules:
+
+- **Handlers are deep.** A resumed body runs under the same handler, so its later operations
+  reach the same clauses. The innermost handler of an effect handles it.
+- **A continuation resumes at most once.** A second resume faults with `eval.resumed_twice`. A
+  continuation that is never resumed is dropped, and the body's frames are unwound.
+- **User effects don't cross tasks.** The thunks of `spawn`, `timeout` and `race` run on another
+  task, out of reach of the caller's handlers, so they may not perform a user effect; handle it
+  inside the thunk. `scope` and `with-mutex` callbacks run on the current task and may.
+- **What runs must handle everything.** `main`, an evaluated expression (`eval`, `debug_start`),
+  a property and a top-level value (a CAF) may not leave a user effect unhandled.
+
+Only declared effects can be handled; `io`, `st`, `exn`, `div` and `async` can't. `debug_eval`
+refuses an expression that performs one it doesn't handle itself, because it runs apart
+from the paused program's handlers.
+
+The new error codes:
+
+| Code | Meaning |
+| --- | --- |
+| `type.unhandled_effect` | `main`, an evaluated expression, a property, a CAF or a task thunk has a user effect left in its row. |
+| `type.handler_ops` | A `handle` is missing an operation, names one twice or names a foreign one, or an effect has no operations. After an `update` of the effect, its handlers go to `todo` with this code. |
+| `eval.resumed_twice` | A continuation was resumed a second time. |
+
+Two things to know:
+
+- **Cycles leak.** A clause that stores its continuation in a `Ref` that the continuation itself
+  captures makes a reference cycle, and the cycle is never freed. Natively, `ALANG_CHECK_LEAKS=1`
+  reports it at exit. The interpreter's leak check does not.
+- **The cost.** Natively a `handle` costs about 290 ns, mostly in setting up the body's fiber.
+  Code without handlers pays nothing for them.
 
 ## The CLI
 

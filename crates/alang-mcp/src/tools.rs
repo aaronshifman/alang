@@ -358,8 +358,9 @@ pub struct DebugEvalParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u32>,
     /// A pure expression over the frame's locals and the current definitions. It may raise
-    /// exceptions, loop and use local state, but not do io or async, or write to a Ref or
-    /// Array that existed before it (`debug.eval_effect`).
+    /// exceptions, loop and use local state, but not do io or async, perform a declared effect
+    /// (unless it handles it itself), or write to a Ref or Array that existed before it
+    /// (`debug.eval_effect`).
     pub expr: String,
 }
 
@@ -962,7 +963,11 @@ pub fn history(st: &mut State, p: HistoryParams) -> Reply {
 
 pub fn rename(st: &mut State, p: RenameParams) -> Reply {
     let kind = if alang_syntax::is_ctor_name(&p.old) {
-        Kind::Data
+        // An effect's name is capitalised too; the stored kind tells it from a data type.
+        match st.cb.view(&p.old) {
+            Ok(v) if v.item.kind == Kind::Effect => Kind::Effect,
+            _ => Kind::Data,
+        }
     } else {
         Kind::Term
     };

@@ -1530,3 +1530,17 @@ fn eval_clamps_its_limits_from_below() {
         "eval.timeout"
     );
 }
+
+#[test]
+fn rename_moves_an_effect() {
+    let f = fx();
+    f.ok("define", json!({"source": "(effect Ask (ask : (-> Int)))"}));
+    assert_eq!(
+        f.ok("rename", json!({"old": "Ask", "new": "q.Ask"})),
+        json!({})
+    );
+    let v = f.ok("view", json!({"name": "q.Ask"}));
+    assert_eq!(v["item"]["kind"], "effect", "{v}");
+    assert!(v["source"].as_str().unwrap().contains("(effect Ask"), "{v}");
+    assert_eq!(f.err("view", json!({"name": "Ask"})), "store.not_found");
+}

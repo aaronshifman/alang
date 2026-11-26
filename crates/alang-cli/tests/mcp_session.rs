@@ -915,3 +915,111 @@ fn pipelined_evals_snapshots_and_a_cancellation() {
     assert_eq!(tools, calls, "{log}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const STATE: &str = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))";
+
+/// `run s thunk` runs `thunk` with the state starting at `s`, returning its result.
+const RUN: &str = "(def run (fn (s0 thunk)
+  ((handle (thunk)
+     (get (k) (fn (s) ((k s) s)))
+     (put (v k) (fn (s) ((k unit) v)))
+     (return (x) (fn (s) x)))
+   s0)))";
+
+/// An agent defines an effect and a handler, runs it, meets `type.unhandled_effect` where a
+/// user effect is left, and changes the effect to see the handler go to `todo` (spec §5).
+#[test]
+fn a_handlers_session() {
+    let dir = std::env::temp_dir().join(format!("alang-mcp-handlers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::start(&dir.join("app.alang"));
+    s.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-handlers-test", "version": "0" }
+        }),
+    );
+    s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let first_code = |b: &Value| {
+        b["errors"][0]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    // 1. The effect, a handler, and a counter that performs it.
+    let d = s.ok(
+        "define",
+        json!({ "source": format!("{STATE}\n{RUN}\n(def incr (fn () (put (+ (get) 1))))") }),
+    );
+    assert_eq!(names(&d["items"]), ["State", "run", "incr"], "{d}");
+
+    // 2. Handled, it runs.
+    let v = s.ok(
+        "eval",
+        json!({ "expr": "(run 1 (fn () (let ((u (incr))) (get))))" }),
+    );
+    assert_eq!(v["value"], "2", "{v}");
+    assert_eq!(v["type"], "Int", "{v}");
+
+    // 3. Unhandled, it is refused before it runs, with a hint to wrap it in `handle`.
+    let b = s.call("eval", json!({ "expr": "(get)" }));
+    assert_eq!(first_code(&b), "type.unhandled_effect", "{b}");
+    let hint = b["errors"][0]["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("handle"), "{b}");
+    let b = s.call("debug_start", json!({ "expr": "(get)" }));
+    assert_eq!(first_code(&b), "type.unhandled_effect", "{b}");
+
+    // 4. A `main` that performs is refused by build (before any compiling).
+    s.ok(
+        "define",
+        json!({ "source": "(def main (fn () (println (show (+ 1 (get))))))" }),
+    );
+    let out = dir.join("main");
+    let b = s.call(
+        "build",
+        json!({ "main": "main", "output": out.to_str().unwrap() }),
+    );
+    assert_eq!(first_code(&b), "type.unhandled_effect", "{b}");
+    assert!(!out.exists());
+
+    // 5. The effect as stored: its declaration, and its line in `ls`.
+    let v = s.ok("view", json!({ "name": "State" }));
+    assert_eq!(v["source"], STATE, "{v}");
+    assert_eq!(v["item"]["kind"], "effect", "{v}");
+    let ls = s.ok("ls", json!({}));
+    let state = ls["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "State")
+        .unwrap_or_else(|| panic!("no State in {ls}"));
+    assert_eq!(state["type"], "effect (State s)", "{ls}");
+
+    // 6. A third operation: the handler no longer covers the effect and goes to todo, naming it.
+    let u = s.ok(
+        "update",
+        json!({
+            "name": "State",
+            "source": "(effect (State s) (get : (-> s)) (put : (-> s Unit)) (reset : (-> Unit)))"
+        }),
+    );
+    let run = u["todo"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "run")
+        .unwrap_or_else(|| panic!("run is not in todo: {u}"));
+    let reason = run["reason"].as_str().unwrap();
+    assert!(reason.contains("type.handler_ops"), "{reason}");
+    assert!(reason.contains("reset"), "{reason}");
+    let todo = s.ok("todo", json!({}));
+    assert!(names(&todo["items"]).contains(&"run"), "{todo}");
+
+    drop(s.stdin.take());
+    assert_eq!(s.child.wait().unwrap().code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

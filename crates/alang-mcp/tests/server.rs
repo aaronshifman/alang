@@ -414,7 +414,9 @@ fn builtin_types_shown_are_their_real_types() {
     let builtin = |t: &str| alang_types::BUILTINS.iter().any(|(n, _)| *n == t);
     // What precedes ` : (` when it is not a builtin: constructor signatures, annotations, and
     // the ends of the examples whose types are shown. Anything else is a typo.
-    let not_builtin = ["(Lit", "(IsZero", "inc", "ev", "sort", "x))", "1)))))"];
+    let not_builtin = [
+        "(Lit", "(IsZero", "inc", "ev", "sort", "x))", "1)))))", "(get", "(put",
+    ];
     let mut shown_types = Vec::new();
     for (at, _) in INSTRUCTIONS.match_indices(" : (") {
         let ty = balanced(&INSTRUCTIONS[at + 3..]);
@@ -492,6 +494,22 @@ fn the_instructions_explain_effects() {
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }
+}
+
+#[test]
+fn the_instructions_explain_handlers() {
+    for s in [
+        "(effect (State s)",
+        "(handle ",
+        "(return (x)",
+        "deep",
+        "type.unhandled_effect",
+        "type.handler_ops",
+        "eval.resumed_twice",
+    ] {
+        assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+    assert!(INSTRUCTIONS.lines().count() <= 65);
 }
 
 /// Dropping `call_tool`'s future sends `notifications/cancelled` (rmcp's client), which halts

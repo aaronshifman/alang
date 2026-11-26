@@ -101,7 +101,7 @@ macro_rules! one_at_a_time {
 /// The note on ordering that ends the description of a tool that runs off the worker (C5 plan).
 macro_rules! off_the_queue {
     () => {
-        " It runs off the queue: other calls proceed meanwhile, and it sees the codebase as of its arrival (later changes don't affect it). Cancelling the request stops it."
+        " It runs off the queue: other calls proceed meanwhile, and it sees the codebase as of its arrival (later changes don't affect it). Cancelling the request stops its run (a debug session pauses instead, still usable)."
     };
 }
 
@@ -336,7 +336,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: stepping fails with `debug.ended`, while frames and eval still work unless the reply also says \"ended\": true). Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop. A cancelled step pauses at the next stop, with \"interrupted\": true. While the previous command on the session runs, calls on it get `debug.busy`; `debug_end` interrupts and ends a busy session. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", off_the_queue!()),
+        description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: stepping fails with `debug.ended`, while frames and eval still work unless the reply also says \"ended\": true). Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop. Cancelling a step pauses the session at the next stop (the reply is dropped: see where with `debug_frames`; in-process replies carry \"interrupted\": true). While the previous command on the session runs, calls on it get `debug.busy`; `debug_end` interrupts and ends a busy session. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", off_the_queue!()),
         input_schema = schema::<tools::DebugStepParams>()
     )]
     async fn debug_step(

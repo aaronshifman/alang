@@ -181,6 +181,11 @@ impl Tvs {
                 // Bound one after the other, so the second check sees the first binding.
                 (Some(vx), Some(vy)) => {
                     let r = self.fresh_row(self.level(vx).min(self.level(vy)));
+                    if (self.is_pinned(vx) || self.is_pinned(vy))
+                        && let Ty::Var(t) = r
+                    {
+                        self.pin(t);
+                    }
                     self.bind_row(vx, only_b.into_row(Some(r.clone())))?;
                     self.bind_row(vy, only_a.into_row(Some(r)))?;
                     true
@@ -423,6 +428,12 @@ impl Tvs {
             row
         };
         self.lower_levels(&row, level);
+        // A pinned row's labels arrive through its tail (H37).
+        if self.vars[v.0 as usize].pinned
+            && let Some(Ty::Var(t)) = self.row_parts(&row).2
+        {
+            self.pin(t);
+        }
         self.vars[v.0 as usize].binding = Some(Rc::new(row));
         Ok(())
     }
@@ -516,10 +527,10 @@ impl Tvs {
             for t in tys {
                 self.free_row_vars(t, &mut quantified);
             }
-            quantified.retain(|v| self.level(*v) > level);
+            quantified.retain(|v| self.gen_level(*v) > level);
             let found = self.linked.iter().find_map(|&e| {
                 let e_in = quantified.contains(&e);
-                let e_outside = self.level(e) <= level;
+                let e_outside = self.gen_level(e) <= level;
                 self.vars[e.0 as usize]
                     .links
                     .iter()
@@ -536,7 +547,8 @@ impl Tvs {
                 // A task row created deeper than `level` that was not collapsed reaches no type
                 // that outlives this generalization: its labels are included, and it can't grow.
                 let vars = &self.vars;
-                self.linked.retain(|v| vars[v.0 as usize].level <= level);
+                self.linked
+                    .retain(|v| vars[v.0 as usize].pinned || vars[v.0 as usize].level <= level);
                 return Ok(());
             };
             let l = self.vars[e.0 as usize].links.remove(i);

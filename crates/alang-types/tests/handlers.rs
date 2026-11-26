@@ -948,3 +948,108 @@ fn a_task_row_inside_a_data_argument_keeps_its_flag() {
     ));
     assert!(e.iter().any(|(c, _)| c == "type.unhandled_effect"), "{e:?}");
 }
+
+const Y: &str = "(effect (Yield a) (emit : (-> a Unit)))\n";
+
+#[test]
+fn a_recursive_definition_keeps_its_label_arguments_polymorphic() {
+    // The operation before the reference, after it, and a bare reference.
+    assert_eq!(
+        types(&format!(
+            "{Y}(def e5 (fn (x n) (if (<= n 0) unit (let ((u (emit x))) (e5 x (- n 1))))))\n\
+             (def e11 (fn (x n) (if (<= n 0) unit (let ((u (e11 x (- n 1)))) (emit x)))))\n\
+             (def e9 (fn (x n) (if (<= n 0) (emit x) (let ((g e9)) unit))))"
+        )),
+        pairs(&[
+            ("e5", "(forall (a) (-> a Int (! [div (Yield a)] Unit)))"),
+            ("e11", "(forall (a) (-> a Int (! [div (Yield a)] Unit)))"),
+            ("e9", "(forall (a) (-> a Int (! [div (Yield a)] Unit)))"),
+        ])
+    );
+}
+
+#[test]
+fn walks_and_mutual_recursion_keep_label_arguments_polymorphic() {
+    assert_eq!(
+        types(&format!(
+            "(data (Tree a) (Leaf) (Node (Tree a) a (Tree a)))\n{Y}\
+             (def walk (fn (t) (match t ((Leaf) unit) ((Node l x r) (let ((u (walk l)) (v (emit x))) (walk r))))))"
+        )),
+        pairs(&[("walk", "(forall (a) (-> (Tree a) (! [(Yield a)] Unit)))")])
+    );
+    let ts = types(&format!(
+        "{Y}(def ev (fn (x n) (if (<= n 0) (emit x) (od x (- n 1)))))\n\
+         (def od (fn (x n) (if (<= n 0) unit (let ((u (ev x (- n 1)))) (emit x)))))"
+    ));
+    assert_eq!(ts.len(), 2);
+    for (name, t) in &ts {
+        assert!(
+            t.starts_with("(forall (a)") && t.contains("(Yield a)"),
+            "{name}: {t}"
+        );
+    }
+}
+
+#[test]
+fn closed_and_annotated_contexts_are_unchanged() {
+    // A closed context row: no false effect_mismatch.
+    assert_eq!(
+        types("(def c : (-> Int (! [div] Int)) (fn (n) (if (<= n 0) 0 (c (- n 1)))))"),
+        pairs(&[("c", "(-> Int (! [div] Int))")])
+    );
+    // An annotated row with a user label.
+    assert_eq!(
+        types(&format!(
+            "{Y}(def e8 : (forall (a) (-> a Int (! [div (Yield a)] Unit))) \
+             (fn (x n) (if (<= n 0) (emit x) (e8 x (- n 1)))))"
+        )),
+        pairs(&[("e8", "(forall (a) (-> a Int (! [div (Yield a)] Unit)))")])
+    );
+    // A closed annotation that leaves the label out is still refused, at the same code.
+    assert_eq!(
+        errors(&format!(
+            "{Y}(def e7 : (-> Int Int (! [div] Unit)) (fn (x n) (if (<= n 0) (emit x) (e7 x (- n 1)))))"
+        ))[0]
+            .0,
+        "type.effect_mismatch"
+    );
+}
+
+#[test]
+fn a_generator_over_a_list_checks_unannotated() {
+    assert_eq!(
+        types(&format!(
+            "(data (List a) (Nil) (Cons a (List a)))\n{Y}\
+             (def each (fn (xs) (match xs ((Nil) unit) ((Cons x r) (let ((u (emit x))) (each r))))))"
+        ))
+        .into_iter()
+        .find(|(n, _)| n == "each")
+        .unwrap()
+        .1,
+        "(forall (a) (-> (List a) (! [(Yield a)] Unit)))"
+    );
+}
+
+#[test]
+fn a_recursive_generator_is_used_at_two_types() {
+    let ts = types(&format!(
+        "{Y}(def e5 (fn (x n) (if (<= n 0) unit (let ((u (emit x))) (e5 x (- n 1))))))\n\
+         (def i (fn () (handle (e5 1 3) (emit (v k) (k unit)))))\n\
+         (def b (fn () (handle (e5 true 3) (emit (v k) (k unit)))))"
+    ));
+    assert_eq!(
+        ts[1],
+        ("i".to_string(), "(-> Unit (! [div] Unit))".to_string())
+    );
+    assert_eq!(
+        ts[2],
+        ("b".to_string(), "(-> Unit (! [div] Unit))".to_string())
+    );
+    // Inside the group the definition is monomorphic, as any recursive one is.
+    assert_eq!(
+        types(&format!(
+            "{Y}(def f (fn (x n) (if (<= n 0) (emit x) (f true (- n 1)))))"
+        )),
+        pairs(&[("f", "(-> Bool Int (! [div (Yield Bool)] Unit))")])
+    );
+}

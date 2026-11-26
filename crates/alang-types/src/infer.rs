@@ -202,7 +202,7 @@ impl<'e> Checker<'e> {
     /// `L1 ⊆ L2`, with nothing bound (unifying would need `t = [L2 \ L1 | t]`). Every other
     /// shape is unified, which binds flexible tails and reports a label the context lacks.
     /// Only effects that *happen* here come through this; rows inside types stay invariant.
-    fn unify_effect(&mut self, row: &Ty, path: &AstPath) -> Result<(), Diagnostic> {
+    pub(crate) fn unify_effect(&mut self, row: &Ty, path: &AstPath) -> Result<(), Diagnostic> {
         let ctx = self.eff.clone();
         if let ((l1, u1, Some(Ty::Skolem(a, _))), (l2, u2, Some(Ty::Skolem(b, _)))) =
             (self.tvs.row_parts(row), self.tvs.row_parts(&ctx))
@@ -237,17 +237,20 @@ impl<'e> Checker<'e> {
     /// Evaluation effects of a reference to the global `name` (A6).
     fn global_effects(&mut self, name: &str, path: &AstPath) -> Result<(), Diagnostic> {
         // A member of the current group, whose labels are not known yet. Sharing its row would
-        // make a cycle through the member (`(def g (... (fn () g)))`), so the context gets a
-        // level-0 row instead (never generalized within the group, so every copy shares it),
-        // and `close_group` adds the member's labels to it. Value members count too: forcing
-        // one can force an effectful CAF of the group (`(def x w)`). Only labels are copied,
-        // and a lambda's evaluation row is not its latent row (its body runs under the
-        // arrow's own row), so this never ties a function's latent row to its callers.
+        // make a cycle through the member (`(def g (... (fn () g)))`), so the context's
+        // flexible tail is pinned instead (H37: never generalized within the group, so every
+        // copy shares it), and `close_group` adds the member's labels to the context. Pinning
+        // keeps levels, so a user label's arguments in the context stay generalizable. Value
+        // members count too: forcing one can force an effectful CAF of the group (`(def x w)`).
+        // Only labels are copied, and a lambda's evaluation row is not its latent row (its body
+        // runs under the arrow's own row), so this never ties a function's latent row to its
+        // callers.
         if self.eval_rows.contains_key(name) {
-            let shared = self.tvs.fresh_row(0);
-            self.unify_effect(&shared, path)?;
+            if let Some(Ty::Var(v)) = self.tvs.row_parts(&self.eff).2 {
+                self.tvs.pin(v);
+            }
             self.group_refs
-                .push((shared, name.to_string(), path.clone()));
+                .push((self.eff.clone(), name.to_string(), path.clone()));
             return Ok(());
         }
         let labels = self
@@ -271,7 +274,7 @@ impl<'e> Checker<'e> {
         for r in reads {
             let tail = self.tvs.row_parts(&r.row).2;
             let tail_level = match &tail {
-                Some(Ty::Var(v)) => Some(self.tvs.level(*v)),
+                Some(Ty::Var(v)) => Some(self.tvs.gen_level(*v)),
                 _ => None,
             };
             if let Some(l) = level

@@ -282,6 +282,11 @@ pub(crate) struct VarSlot {
     /// Rows that must include this row's labels (H23): a task row's thunk effects are the
     /// starting call's. Only task rows have links, and only during inference (H24).
     pub(crate) links: Vec<Link>,
+    /// A pinned row variable (H37): the context row of a reference to a member of the group
+    /// being checked, whose labels `close_group` adds later. It keeps its level, so the labels
+    /// unified into it keep theirs, but it is never generalized (`gen_level` is 0), so every
+    /// copy of it shares the labels added later. The flag passes to the tail it is bound to.
+    pub(crate) pinned: bool,
 }
 
 /// The flag on a task row (H9).
@@ -341,6 +346,8 @@ pub struct Tvs {
     pub(crate) pending_links: Vec<(Labels, Option<Ty>, Ty)>,
     /// Row variables that were given links, some maybe bound since (`collapse_links`).
     pub(crate) linked: Vec<TvId>,
+    /// Row variables that were pinned (H37), some maybe bound since (`unpin_all`).
+    pub(crate) pinned: Vec<TvId>,
 }
 
 /// Refinement state saved when a match arm starts and restored when it ends.
@@ -370,6 +377,7 @@ impl Tvs {
             row: false,
             task_row: None,
             links: Vec::new(),
+            pinned: false,
         });
         Ty::Var(id)
     }
@@ -385,6 +393,7 @@ impl Tvs {
             row: true,
             task_row: None,
             links: Vec::new(),
+            pinned: false,
         });
         Ty::Var(id)
     }
@@ -480,6 +489,38 @@ impl Tvs {
 
     pub fn level(&self, v: TvId) -> u32 {
         self.vars[v.0 as usize].level
+    }
+
+    /// The level that decides whether `v` is generalized: 0 for a pinned row variable (H37),
+    /// which is never generalized, and its level otherwise.
+    pub fn gen_level(&self, v: TvId) -> u32 {
+        let slot = &self.vars[v.0 as usize];
+        if slot.pinned { 0 } else { slot.level }
+    }
+
+    /// Pins the unbound row variable `v` (H37).
+    pub(crate) fn pin(&mut self, v: TvId) {
+        let slot = &mut self.vars[v.0 as usize];
+        if !slot.pinned {
+            slot.pinned = true;
+            self.pinned.push(v);
+        }
+    }
+
+    pub(crate) fn is_pinned(&self, v: TvId) -> bool {
+        self.vars[v.0 as usize].pinned
+    }
+
+    /// Ends pinning (H37, at a group's close): every pinned variable that is still unbound gets
+    /// level 0, as the shared row it stands in for had, and loses its flag.
+    pub(crate) fn unpin_all(&mut self) {
+        for v in std::mem::take(&mut self.pinned) {
+            let slot = &mut self.vars[v.0 as usize];
+            if slot.binding.is_none() {
+                slot.level = 0;
+            }
+            slot.pinned = false;
+        }
     }
 
     pub fn var_first_order(&self, v: TvId) -> bool {
@@ -746,11 +787,13 @@ impl Tvs {
         }
     }
 
-    /// Unbound row variables of `t` created deeper than `level`.
+    /// Unbound row variables of `t` created deeper than `level`, never a pinned one (H37).
     pub fn quantifiable_rows(&self, t: &Ty, level: u32) -> Vec<TvId> {
         let mut out = Vec::new();
         self.free_row_vars(t, &mut out);
-        out.into_iter().filter(|v| self.level(*v) > level).collect()
+        out.into_iter()
+            .filter(|v| self.gen_level(*v) > level)
+            .collect()
     }
 
     /// Unbound variables of `t` created deeper than `level`, in order of first occurrence.

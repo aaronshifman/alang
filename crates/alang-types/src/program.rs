@@ -694,17 +694,33 @@ fn close_group(
     let mut bad: HashSet<usize> = HashSet::new();
     loop {
         let mut changed = false;
-        for (i, (shared, name, path)) in refs.iter().enumerate() {
+        for (i, (context, name, path)) in refs.iter().enumerate() {
             if bad.contains(&i) {
                 continue;
             }
             let want = ck.tvs.row_parts(&ck.eval_rows[name]).0;
-            if ck.tvs.row_parts(shared).0.contains(want) {
+            let (have, _, tail) = ck.tvs.row_parts(context);
+            if have.contains(want) {
                 continue;
             }
-            ck.eff = shared.clone();
-            ck.level = 0;
-            match ck.add_labels(want, path) {
+            // The missing labels go into the context's flexible tail (pinned, H37), bound on
+            // its own so that nothing else in the context changes level. With no flexible tail
+            // the context can't take them: unifying it with them reports the mismatch.
+            let added = match tail {
+                Some(Ty::Var(v)) => {
+                    let level = ck.tvs.level(v);
+                    let rest = ck.tvs.fresh_row(level);
+                    ck.eff = Ty::Var(v);
+                    ck.level = level;
+                    ck.unify_effect(&Ty::open_row(want.minus(have), rest), path)
+                }
+                _ => {
+                    ck.eff = context.clone();
+                    ck.level = 0;
+                    ck.add_labels(want, path)
+                }
+            };
+            match added {
                 Ok(()) => changed = true,
                 Err(e) => {
                     errs.push(e);
@@ -718,6 +734,9 @@ fn close_group(
     }
     ck.eff = saved_eff;
     ck.level = saved_level;
+    // Nothing of the group is generalized from here on but its final schemes: the pinned rows
+    // become the level-0 rows they stand in for (H37).
+    ck.tvs.unpin_all();
     // One label per name in every `handle` body row of the group's (unfailed) definitions,
     // whatever the order the labels arrived in (H2). Annotated members get their first check here.
     ck.handle_rows.retain(|h| !failed.contains(&h.def));

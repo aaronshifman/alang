@@ -253,3 +253,210 @@ fn more_shapes() {
     let why = mono::closed(&c, &closed_def(&c, "(wrap 1)")).unwrap_err().0;
     assert_eq!(why, "uses an existential constructor Ex in wrap");
 }
+
+/// Runs `f` on a thread with the stack the walk needs (`alang_smt::STACK`).
+fn on_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(alang_smt::STACK)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// The largest `n` for which `make(n)` defines (it is near the parser's nesting limit).
+fn deepest(make: impl Fn(usize) -> String) -> (Codebase, usize) {
+    let mut n = alang_syntax::MAX_DEPTH;
+    loop {
+        let mut c = Codebase::open_in_memory().unwrap();
+        if c.define(&make(n)).is_ok() {
+            return (c, n);
+        }
+        n -= 8;
+    }
+}
+
+#[test]
+fn bodies_nested_to_the_parser_limit_fit_the_stack() {
+    on_stack(|| {
+        let lets = |n: usize| {
+            let mut s = String::from("(law deep (fn (n) ");
+            for i in 0..n {
+                let prev = if i == 0 {
+                    "n".to_string()
+                } else {
+                    format!("x{}", i - 1)
+                };
+                s.push_str(&format!("(let ((x{i} (+ {prev} 1))) "));
+            }
+            s.push_str("(eq n n)");
+            s.push_str(&")".repeat(n + 2));
+            s
+        };
+        let ifs = |n: usize| {
+            let mut s = String::from("(law deep (fn (n) (eq ");
+            for i in 0..n {
+                s.push_str(&format!("(if (eq n {i}) (/ n 1) "));
+            }
+            s.push('0');
+            s.push_str(&")".repeat(n));
+            s.push_str(" n)))");
+            s
+        };
+        let plus = |n: usize| {
+            let mut s = String::from("(law deep (fn (n) (eq ");
+            s.push_str(&"(+ 1 ".repeat(n));
+            s.push('n');
+            s.push_str(&")".repeat(n));
+            s.push_str(" n)))");
+            s
+        };
+        let mut depths = Vec::new();
+        for make in [&lets as &dyn Fn(usize) -> String, &ifs, &plus] {
+            let (c, n) = deepest(make);
+            depths.push(n);
+            attempt(&c, "deep").unwrap_or_else(|e| panic!("{e:?}"));
+        }
+        // Each is within a few levels of the parser's limit.
+        assert!(depths.iter().all(|d| *d >= 1000), "{depths:?}");
+    });
+}
+
+#[test]
+fn empty_types_may_be_gadt_indices() {
+    let c = cb("(data Z)
+(data (S n))
+(data (Vec n a) (VNil : (forall (a) (Vec Z a))) (VCons : (forall (n a) (-> a (Vec n a) (Vec (S n) a)))))
+(def vhead : (forall (n a) (-> (Vec (S n) a) a)) (fn (v) (match v ((VCons x _) x))))
+(law vh (fn (x) (eq (vhead (VCons x (VNil))) x)))");
+    let p = attempt(&c, "vh").unwrap();
+    let z = p.datas.iter().find(|d| d.display == "Z").unwrap();
+    assert!(z.ctors.is_empty(), "Z is only an index");
+    let v = p
+        .datas
+        .iter()
+        .find(|d| d.display == "Vec<S<Z>,Int>")
+        .unwrap();
+    assert_eq!(
+        v.ctors.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+        ["VCons"]
+    );
+    // As a value sort, an empty type is still refused.
+    let c = cb(
+        "(data Z)\n(data (Maybe a) (No) (Yes a))\n(def no-z : (-> Int (Maybe Z)) (fn (n) (No)))",
+    );
+    let why = mono::closed(&c, &closed_def(&c, "(no-z 1)")).unwrap_err().0;
+    assert_eq!(why, "uses the empty type Z in no-z");
+}
+
+#[test]
+fn assumptions_through_wrappers_groups_and_updates() {
+    let c = cb("(assume-total spin)
+(def wrap-spin (fn (n) (+ (spin n) 1)))
+(law w (fn (n) (eq (wrap-spin n) 1)))");
+    let p = attempt(&c, "w").unwrap();
+    assert_eq!(
+        p.assumed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>(),
+        ["spin"]
+    );
+
+    // A mutual group with only one member assumed.
+    let c = cb("(def ev2 (fn (a) (if (eq a 0) true (od2 (- a 1)))))
+(def od2 (fn (a) (if (eq a 0) false (ev2 (- a 1)))))
+(assume-total ev2)
+(law g (fn (n) (ev2 n)))");
+    assert_eq!(attempt(&c, "g").unwrap_err().0, "may not terminate: od2");
+
+    // An assumed member calling an unassumed divergent one.
+    let c = cb("(def outer (fn (n) (if (eq n 0) (spin n) (outer (- n 1)))))
+(assume-total outer)
+(law o (fn (n) (eq (outer n) 0)))");
+    assert_eq!(attempt(&c, "o").unwrap_err().0, "may not terminate: spin");
+
+    // A stale assumption: the assumed definition changed since.
+    let mut c = cb("(assume-total spin)\n(law l2 (fn (n) (eq (spin n) 0)))");
+    assert!(attempt(&c, "l2").is_ok());
+    c.update("spin", "(def spin (fn (n) (if (eq n 1) 1 (spin (- n 1)))))")
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    assert!(c.assumptions().unwrap().iter().all(|a| a.stale));
+    assert_eq!(attempt(&c, "l2").unwrap_err().0, "may not terminate: spin");
+}
+
+#[test]
+fn binders_are_numbered_innermost_first() {
+    let c = cb("(data (Two a b) (Two a b))
+(law pm (fn (a b) (eq (match (Two b a) ((Two x y) (- (- y x) a))) 0)))
+(law pl (fn (a b) (let ((p (+ a 1)) (q (- p b))) (eq q a))))");
+    let p = attempt(&c, "pm").unwrap();
+    let body = format!("{:?}", p.body);
+    assert!(
+        body.contains("Ctor(0, 0, [Var(0), Var(1)])"),
+        "the scrutinee (Two b a): {body}"
+    );
+    assert!(
+        body.contains(
+            "[(Ctor(0, 0, [Bind, Bind]), Prim(Sub, [Prim(Sub, [Var(0), Var(1)]), Var(3)]))]"
+        ),
+        "the arm (- (- y x) a): {body}"
+    );
+    let p = attempt(&c, "pl").unwrap();
+    assert_eq!(
+        format!("{:?}", p.body),
+        "Let(Int, Prim(Add, [Var(1), Int(1)]), Let(Int, Prim(Sub, [Var(0), Var(1)]), Eq(Int, Var(0), Var(3))))"
+    );
+}
+
+#[test]
+fn function_values_and_quotes_are_refused() {
+    let c = cb("(def fid (fn (x) x))
+(def fcaf fid)
+(def qq (fn (n) (eq (quote 1) (quote 1))))
+(law lq (fn (n) (eq (fcaf n) n)))
+(law lam (fn (n) (eq ((fn (x) x) n) n)))
+(law qlaw (fn (n) (qq n)))");
+    let why = |l| attempt(&c, l).unwrap_err().0;
+    assert_eq!(why("lq"), "uses a function value in lq");
+    assert_eq!(why("lam"), "uses a function value in lam");
+    assert_eq!(why("qlaw"), "uses quote/splice in qq");
+}
+
+#[test]
+fn division_sites_in_spec_properties_have_paths() {
+    let c = cb("(spec halve : (-> Int Int) (prop halving (fn (n) (eq (halve n) (/ n 2)))))");
+    let p = attempt(&c, "halve/halving").unwrap();
+    let paths: Vec<&str> = p.sites.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(
+        paths[0].starts_with("halve/halving/") && paths[0].ends_with(": (/ n 2)"),
+        "{paths:?}"
+    );
+    assert_eq!(paths[1], "halve/body/fn-body: (/ n 2)");
+}
+
+#[test]
+fn dead_gadt_arms_are_dropped() {
+    let c = cb("(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool)))
+  (Add : (-> (Expr Int) (Expr Int) (Expr Int))) (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a)))))
+(def ev : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((BoolE b) b) ((Add x y) (+ (ev x) (ev y))) ((If c a b) (if (ev c) (ev a) (ev b))))))
+(law ev-int (fn (e) (eq (ev e) (ev e))))");
+    let p = attempt(&c, "ev-int").unwrap();
+    let arms = |display: &str| {
+        let f = p.funs.iter().find(|f| f.display == display).unwrap();
+        let MExpr::Match(_, _, arms) = &f.body else {
+            panic!("{:?}", f.body)
+        };
+        arms.iter()
+            .map(|(pat, _)| match pat {
+                mono::MPat::Ctor(_, k, _) => *k,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // Positions in each instance's own constructor list: Expr<Int> is [Lit, Add, If],
+    // Expr<Bool> is [BoolE, If].
+    assert_eq!(arms("ev<Int>"), [0, 1, 2]);
+    assert_eq!(arms("ev<Bool>"), [0, 1]);
+}

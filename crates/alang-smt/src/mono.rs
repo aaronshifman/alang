@@ -176,6 +176,9 @@ fn unsupported(who: &str) -> NotAttempted {
 
 /// A property (A2–A6): `name` names the property itself in reasons. `implementation` is a spec
 /// property's subject, substituted for its `self` parameter (A6).
+///
+/// The walk recurses over the body (several KiB per nesting level in debug builds), so call it
+/// on a thread with a [`crate::STACK`]-sized stack (256 MiB, `alang_interp::RUN_STACK`).
 pub fn property(
     cb: &Codebase,
     prop: MemberRef,
@@ -213,6 +216,7 @@ pub fn property(
         match e {
             HCore::Lam { param_ty, body } => {
                 let t = m.ty(param_ty, &b.subst, None, name)?;
+                m.sort(&t, name)?;
                 scope.push(Entry::Val(t.clone()));
                 params.push(t);
                 e = body;
@@ -240,6 +244,9 @@ pub fn property(
 
 /// A closed expression (`cx.convert`ed), for the agreement suite: the same checks except its own
 /// effects (A1: closed rows may use `/`), with no params.
+///
+/// The walk recurses over the body (several KiB per nesting level in debug builds), so call it
+/// on a thread with a [`crate::STACK`]-sized stack (256 MiB, `alang_interp::RUN_STACK`).
 #[doc(hidden)]
 pub fn closed(cb: &Codebase, def: &HDef) -> Result<Program, NotAttempted> {
     let mut m = Mono::new(cb)?;
@@ -251,6 +258,7 @@ pub fn closed(cb: &Codebase, def: &HDef) -> Result<Program, NotAttempted> {
         &def.body,
     );
     let (body, ret) = m.expr(&mut b, &def.body, &mut Vec::new())?;
+    m.sort(&ret, "expr")?;
     m.finish(Vec::new(), ret, body)
 }
 
@@ -381,10 +389,8 @@ struct Mono<'a> {
     names: HashMap<MemberRef, String>,
     datas: Vec<MData>,
     data_ix: HashMap<(Hash, u32, Vec<MTy>), DataId>,
-    /// Data instances whose finite values are already established.
-    inhabited: usize,
-    /// Nesting of data instance creation (the finite-values check runs at the outermost).
-    data_depth: usize,
+    /// Data instances established as value sorts (A4: constructors and finite values).
+    sorts: Vec<bool>,
     funs: Vec<MFun>,
     fun_ix: HashMap<(MemberRef, Vec<MTy>), FunId>,
     /// Instances registered while walking the current body, to fill after it (depth first).
@@ -416,8 +422,7 @@ impl<'a> Mono<'a> {
             names: HashMap::new(),
             datas: Vec::new(),
             data_ix: HashMap::new(),
-            inhabited: 0,
-            data_depth: 0,
+            sorts: Vec::new(),
             funs: Vec::new(),
             fun_ix: HashMap::new(),
             fresh: Vec::new(),
@@ -660,17 +665,8 @@ impl<'a> Mono<'a> {
             ctors: Vec::new(),
         });
         self.data_ix.insert((h, i, args.clone()), id);
-        self.data_depth += 1;
-        let ctors = self.ctors(h, hd, &args, who);
-        self.data_depth -= 1;
-        let ctors = ctors?;
-        if ctors.is_empty() {
-            return Err(no(format!("uses the empty type {display} in {who}")));
-        }
-        self.datas[id].ctors = ctors;
-        if self.data_depth == 0 {
-            self.finite_values(who)?;
-        }
+        self.sorts.push(false);
+        self.datas[id].ctors = self.ctors(h, hd, &args, who)?;
         Ok(id)
     }
 
@@ -774,25 +770,53 @@ impl<'a> Mono<'a> {
         })
     }
 
-    /// A4: every data instance has a finite value (some constructor whose fields all do).
-    fn finite_values(&mut self, who: &str) -> R<()> {
-        let n = self.datas.len();
-        let mut ok = vec![false; n];
-        ok[..self.inhabited].fill(true);
+    /// A4 for a type used as a value sort (an input, parameter, result, let, scrutinee or
+    /// constructed value): it and every data instance its fields reach have constructors, and
+    /// each has a finite value. A data instance that is only a type argument (a GADT index such
+    /// as `Z` in `Vec<Z,Int>`) is never a sort, so it may be empty.
+    fn sort(&mut self, t: &MTy, who: &str) -> R<()> {
+        let MTy::Data(root) = t else { return Ok(()) };
+        if self.sorts[*root] {
+            return Ok(());
+        }
+        // The instances the fields reach, root first, stopping at established ones.
+        let mut seen = vec![*root];
+        let mut i = 0;
+        while i < seen.len() {
+            let d = seen[i];
+            i += 1;
+            if self.datas[d].ctors.is_empty() {
+                return Err(no(format!(
+                    "uses the empty type {} in {who}",
+                    self.datas[d].display
+                )));
+            }
+            for c in &self.datas[d].ctors {
+                for f in &c.fields {
+                    if let MTy::Data(x) = f
+                        && !self.sorts[*x]
+                        && !seen.contains(x)
+                    {
+                        seen.push(*x);
+                    }
+                }
+            }
+        }
+        let mut ok: HashMap<DataId, bool> = seen.iter().map(|d| (*d, false)).collect();
         loop {
             let mut changed = false;
-            for d in self.inhabited..n {
+            for d in &seen {
                 if ok[d] {
                     continue;
                 }
-                let finite = self.datas[d].ctors.iter().any(|c| {
+                let finite = self.datas[*d].ctors.iter().any(|c| {
                     c.fields.iter().all(|f| match f {
-                        MTy::Data(x) => ok[*x],
+                        MTy::Data(x) => self.sorts[*x] || ok[x],
                         _ => true,
                     })
                 });
                 if finite {
-                    ok[d] = true;
+                    ok.insert(*d, true);
                     changed = true;
                 }
             }
@@ -800,13 +824,15 @@ impl<'a> Mono<'a> {
                 break;
             }
         }
-        if let Some(d) = (self.inhabited..n).find(|d| !ok[*d]) {
+        if let Some(d) = seen.iter().find(|d| !ok[*d]) {
             return Err(no(format!(
                 "uses {}, which has no finite values, in {who}",
-                self.datas[d].display
+                self.datas[*d].display
             )));
         }
-        self.inhabited = n;
+        for d in seen {
+            self.sorts[d] = true;
+        }
         Ok(())
     }
 
@@ -888,6 +914,7 @@ impl<'a> Mono<'a> {
                     return r;
                 }
                 let (v, t) = self.expr(b, value, scope)?;
+                self.sort(&t, &b.who)?;
                 scope.push(Entry::Val(t.clone()));
                 let r = self.expr(b, body, scope);
                 scope.pop();
@@ -910,6 +937,7 @@ impl<'a> Mono<'a> {
             } => {
                 let (s, st) = self.expr(b, scrut, scope)?;
                 let want = self.ty(scrut_ty, &b.subst, None, &b.who)?;
+                self.sort(&want, &b.who)?;
                 if st != want {
                     return Err(cannot_follow(&b.who));
                 }
@@ -1032,6 +1060,7 @@ impl<'a> Mono<'a> {
             targs.push(self.ty(r, &subst, Some(*group), &b.who)?);
         }
         let d = self.data(*group, *di, targs, &b.who)?;
+        self.sort(&MTy::Data(d), &b.who)?;
         let pos = self.datas[d]
             .ctors
             .iter()
@@ -1221,10 +1250,13 @@ impl<'a> Mono<'a> {
             let HTy::Fun(p, _, r) = t else {
                 return Err(cannot_follow(&name));
             };
-            params.push(self.ty(p, &inst, None, &name)?);
+            let pt = self.ty(p, &inst, None, &name)?;
+            self.sort(&pt, &name)?;
+            params.push(pt);
             t = r;
         }
         let ret = self.ty(t, &inst, None, &name)?;
+        self.sort(&ret, &name)?;
         let f = self.funs.len();
         self.funs.push(MFun {
             member: m,

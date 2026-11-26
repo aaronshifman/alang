@@ -9,6 +9,12 @@ pub use mono::{NotAttempted, Program};
 pub use sexp::Sexp;
 pub use solver::{Answer, Flavour, Query, Reply, Solver, SolverSpec};
 
+/// The stack size the recursive walks (`mono::property`, `mono::closed`) need for bodies nested to
+/// the parser's limit (`alang_syntax::MAX_DEPTH`): run them on a thread this big. It is
+/// `alang_interp::RUN_STACK` (256 MiB), the repo's convention for running code off the worker;
+/// alang-smt does not depend on alang-interp, so the size is repeated here. Keep them equal.
+pub const STACK: usize = 256 << 20;
+
 /// Bump when the encoding changes meaning: every cached proof is then re-proved (spec §6).
 pub const ENCODING_VERSION: u32 = 1;
 

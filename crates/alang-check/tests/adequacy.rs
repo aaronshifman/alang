@@ -495,3 +495,28 @@ fn a_mutant_that_breaks_the_laws_path_does_not_survive() {
         "{a:#?}"
     );
 }
+
+/// A law's target with a spec of its own: a mutant that no longer conforms to that spec (here a
+/// narrower type) is dropped from the law's run, as it is from the spec's, so the two runs score
+/// the same mutants and can be combined.
+#[test]
+fn a_law_drops_mutants_that_break_its_targets_spec() {
+    const SRC: &str = "(def first (fn (x y) x))
+(law same (fn (x) (eq (first x x) x)))";
+    // Without a spec, (fn (x y) y) fits and the law cannot tell it apart.
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(SRC).unwrap();
+    let a = adequacy(&mut c, "same", Some("first"), &AdequacyConfig::default()).unwrap();
+    accounted(&c, &a);
+    assert!(a.survived.iter().any(|s| s.diff == "- x\n+ y"), "{a:#?}");
+    // With one at (forall (a b) (-> a b a)), that mutant's type (-> a b b) does not conform.
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!(
+        "{SRC}\n(spec first : (forall (a b) (-> a b (! [] a))) (prop p (fn (x y) (eq (first x y) x))))"
+    ))
+    .unwrap();
+    let a = adequacy(&mut c, "same", Some("first"), &AdequacyConfig::default()).unwrap();
+    accounted(&c, &a);
+    assert!(!a.survived.iter().any(|s| s.diff == "- x\n+ y"), "{a:#?}");
+    assert!(a.dropped >= 1, "{a:#?}");
+}

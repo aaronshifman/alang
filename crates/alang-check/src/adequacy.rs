@@ -217,7 +217,8 @@ fn baseline(
 /// How mutants are scored (which run, which are dropped). Part of the cache key, so bump it
 /// when that changes. 2: mutants of an assumed-total subject carry the assumption. 3: a
 /// survivor whose properties reach a definition it broke is dropped. 4: results list the killed
-/// mutants (`killed_mutants`).
+/// mutants (`killed_mutants`); a law's mutant that no longer conforms to its target's own spec is
+/// dropped.
 const SCORING_VERSION: u32 = 4;
 
 fn spec_key(props: &[PropInfo]) -> Hash {
@@ -348,6 +349,14 @@ pub fn adequacy(
     };
     let env = cb.env()?;
     let is_spec = props[0].kind == Kind::Spec;
+    // A law's target can have a spec of its own. A mutant that no longer conforms to it (a
+    // narrower type, or a new effect such as div) could never stand as the definition, so it
+    // does not fit here either, just as it is dropped from the spec's run.
+    let has_spec = is_spec
+        || cb
+            .props()?
+            .iter()
+            .any(|p| p.kind == Kind::Spec && p.target.as_deref() == Some(subject_name.as_str()));
     let all = mutants(&env, &def);
     let chosen = picked(all.len(), cfg.max_mutants);
     let mut seen: BTreeSet<MemberRef> = BTreeSet::new();
@@ -411,7 +420,7 @@ pub fn adequacy(
             if mm == original_m || !seen.insert(mm) {
                 return Ok(Tried::Dropped);
             }
-            if is_spec {
+            if has_spec {
                 let p = cb
                     .props()?
                     .into_iter()

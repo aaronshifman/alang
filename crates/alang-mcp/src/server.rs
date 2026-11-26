@@ -52,7 +52,7 @@ Prelude data types (always defined; their names can't be reused in any namespace
   (Option a): (None) (Some a)     (Either a b): (Left a) (Right b)     (Pair a b): (Pair a b)
   (Result a b): (Ok a) (Err b)    FileInfo: (FileInfo size is-dir mtime-ms)    IoError: (NotFound) (PermissionDenied) (AlreadyExists) (IsDirectory) (Other String)
 Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c inside a quote; a def whose
-  whole body is (splice e) is expanded before it runs, at eval time and at build time:
+  whole body is (splice e) is expanded before it runs, at eval time and at build time; a splice may not do io (`splice.io`): to see what one generates, `view` its definition (`expanded`), eval its argument expression (Code prints as (quote …)), or step through it with debug_start. Example:
   (def two (quote 2))   (def four (splice (quote (+ (splice two) (splice two)))))   ; four evaluates to 4
 Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->float float->int not;
   eq compare hash show (any type without functions in it); string-append string-length string-char-at
@@ -65,7 +65,7 @@ Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->flo
 Concurrency (native builds run it on all cores): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
   task spawned into s has ended; spawn : (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))); await; cancel; yield; timeout : (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a)));
   race : (-> (-> Unit (! e a)) (-> Unit (! e b)) (! [exn async | e] (Either a b))); chan n, send, recv ((None) once closed and empty), close; mutex v and
-  (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual: sleep doesn't wait, and time only passes when every task waits.
+  (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual (sleep doesn't wait; time passes only when every task waits) unless `clock: "real"`; `seed` (an integer) picks the interleaving.
 Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define, eval or typeof source with (namespace geo)
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
@@ -87,14 +87,21 @@ Workflow:
      `debug_eval {frame, expr}` (pure only: io/async are refused, `debug.eval_effect`; exn, div and st on its own refs are fine), `debug_end`. Faults, in eval too, name their location and a backtrace. Any change to the codebase makes open sessions stale (`debug.stale`).
   Explore with `ls`, `view`, `find` (by type, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (pass `seed` to re-run; `exhaustive: true` re-checks passes on every input by size until time runs out: use it on properties you rely on; `unchecked` = out of time or blocked by `todo`).
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
-Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time; pipelined requests may run in any order, so wait for each reply before the next. Each error is structured:
+Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval and debug runs, which run off the queue: each sees the codebase as of its arrival, and other calls don't wait for it. Pipelined requests may run in any order, so wait for each reply before the next. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
   Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
 
-/// The note on ordering that ends every tool's description.
+/// The note on ordering that ends the description of every tool answered on the worker.
 macro_rules! one_at_a_time {
     () => {
         " Calls are processed one at a time; pipelined requests may run in any order, so wait for each reply before sending the next."
+    };
+}
+
+/// The note on ordering that ends the description of a tool that runs off the worker (C5 plan).
+macro_rules! off_the_queue {
+    () => {
+        " It runs off the queue: other calls proceed meanwhile, and it sees the codebase as of its arrival (later changes don't affect it). Cancelling the request stops it."
     };
 }
 
@@ -200,7 +207,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Type-check and run an expression against the current definitions, in the interpreter, with budgets: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000), a heap of about 50000000 words, and 1 MiB of captured output (the rest is dropped, with a marker). `seed` (an integer, default 0) picks the scheduler's interleaving of spawned tasks, reproducibly; `clock` is `virtual` (default: `sleep` costs no time) or `real`. Result: {\"value\": printed value, \"type\", \"stdout\"}, or {\"exit_code\", \"type\", \"stdout\"} if it called `exit`, with {\"seed\": \"<digits>\"} when one was given. A splice that would perform io is refused with `splice.io`. A runtime fault is an `eval.*` error.", one_at_a_time!()),
+        description = concat!("Type-check and run an expression against the current definitions, in the interpreter, with budgets: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000), a heap of about 50000000 words, and 1 MiB of captured output (the rest is dropped, with a marker). `seed` (an integer, default 0) picks the scheduler's interleaving of spawned tasks, reproducibly; `clock` is `virtual` (default: `sleep` costs no time) or `real`. Result: {\"value\": printed value, \"type\", \"stdout\"}, or {\"exit_code\", \"type\", \"stdout\"} if it called `exit`, with {\"seed\": \"<digits>\"} when one was given. A splice that would perform io is refused with `splice.io`. A runtime fault is an `eval.*` error.", off_the_queue!()),
         input_schema = schema::<tools::EvalParams>()
     )]
     async fn eval(
@@ -317,7 +324,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Start a debug session: run `expr` in the interpreter (as `eval` does), or with `replay: {property, implementation?}` re-run a property's most recent failing check with its counterexample (`debug.no_failure` if it has none), paused where the first source expression begins (for a replay: inside the property, its inputs bound). Then use `debug_step`, `debug_break`, `debug_frames`, `debug_eval` and `debug_end` with the session id. Limits: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000; time spent paused does not count); `seed` picks the interleaving as `eval`'s does, and the clock is always virtual; a session idle for 10 minutes ends; at most 4 are open, and starting a fifth ends the least recently used. Any change to the codebase (define, update, rename, unassume, libraries…), or an `internal` error the server recovered from, makes open sessions stale: their next call fails with `debug.stale`. Result: {\"session\", \"limits\": {\"max_steps\", \"timeout_ms\"}, ...a stop as `debug_step` reports it}.", one_at_a_time!()),
+        description = concat!("Start a debug session: run `expr` in the interpreter (as `eval` does), or with `replay: {property, implementation?}` re-run a property's most recent failing check with its counterexample (`debug.no_failure` if it has none), paused where the first source expression begins (for a replay: inside the property, its inputs bound). Then use `debug_step`, `debug_break`, `debug_frames`, `debug_eval` and `debug_end` with the session id. Limits: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000; time spent paused does not count); `seed` picks the interleaving as `eval`'s does, and the clock is always virtual; a session idle for 10 minutes ends; at most 4 are open, and starting a fifth ends the least recently used. Any change to the codebase (define, update, rename, unassume, libraries…), or an `internal` error the server recovered from, makes open sessions stale: their next call fails with `debug.stale`. Result: {\"session\", \"limits\": {\"max_steps\", \"timeout_ms\"}, ...a stop as `debug_step` reports it}.", off_the_queue!()),
         input_schema = schema::<tools::DebugStartParams>()
     )]
     async fn debug_start(
@@ -329,7 +336,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: stepping fails with `debug.ended`, while frames and eval still work unless the reply also says \"ended\": true). Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", one_at_a_time!()),
+        description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: stepping fails with `debug.ended`, while frames and eval still work unless the reply also says \"ended\": true). Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop. A cancelled step pauses at the next stop, with \"interrupted\": true. While the previous command on the session runs, calls on it get `debug.busy`; `debug_end` interrupts and ends a busy session. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", off_the_queue!()),
         input_schema = schema::<tools::DebugStepParams>()
     )]
     async fn debug_step(
@@ -341,7 +348,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Set (or with `enable: false` clear) a breakpoint on a definition by its current full name: the session stops on every entry to it, in every step mode. `reachable`: false when the running program never uses it. Result: {\"name\", \"enabled\", \"reachable\"}.", one_at_a_time!()),
+        description = concat!("Set (or with `enable: false` clear) a breakpoint on a definition by its current full name: the session stops on every entry to it, in every step mode. `reachable`: false when the running program never uses it. Result: {\"name\", \"enabled\", \"reachable\"}. `debug.busy` while the previous command on the session runs.", one_at_a_time!()),
         input_schema = schema::<tools::DebugBreakParams>()
     )]
     async fn debug_break(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -349,7 +356,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a paused session's tasks and their frames, innermost first, each with its location and its locals by source name, printed as alang values (at most 200 characters; `<moved>`: the frame no longer holds it). At most 64 frames per task: `elided` counts those left out between the innermost and outermost. Result: {\"tasks\": [{\"task\", \"current\", \"spawned_in\"?, \"elided\"?, \"frames\": [{\"frame\", \"location\", \"locals\": [{\"name\", \"value\"}]}]}]}.", one_at_a_time!()),
+        description = concat!("Show a paused session's tasks and their frames, innermost first, each with its location and its locals by source name, printed as alang values (at most 200 characters; `<moved>`: the frame no longer holds it). At most 64 frames per task: `elided` counts those left out between the innermost and outermost. Result: {\"tasks\": [{\"task\", \"current\", \"spawned_in\"?, \"elided\"?, \"frames\": [{\"frame\", \"location\", \"locals\": [{\"name\", \"value\"}]}]}]}. `debug.busy` while the previous command on the session runs.", one_at_a_time!()),
         input_schema = schema::<tools::DebugSessionParams>()
     )]
     async fn debug_frames(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -357,7 +364,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Evaluate an expression in a paused session's frame (`frame` 0 is the innermost of `task`, by default the paused task), with that frame's locals and the current definitions in scope, in the paused program's memory, with the session's step and time limits afresh (so it works after the run ran out of either); the session is left as it was. It must be pure: io and async are refused (`debug.eval_effect`), and so is writing to a Ref or Array that existed before it. A local the frame no longer holds is `debug.unavailable`. Result: {\"value\", \"type\", \"effects\": [label]}.", one_at_a_time!()),
+        description = concat!("Evaluate an expression in a paused session's frame (`frame` 0 is the innermost of `task`, by default the paused task), with that frame's locals and the current definitions in scope, in the paused program's memory, with the session's step and time limits afresh (so it works after the run ran out of either); the session is left as it was. It must be pure: io and async are refused (`debug.eval_effect`), and so is writing to a Ref or Array that existed before it. A local the frame no longer holds is `debug.unavailable`. Result: {\"value\", \"type\", \"effects\": [label]}. `debug.busy` while the previous command on the session runs.", off_the_queue!()),
         input_schema = schema::<tools::DebugEvalParams>()
     )]
     async fn debug_eval(
@@ -369,7 +376,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("End a debug session; later calls on it fail with `debug.ended`. Result: {\"ended\": true}.", one_at_a_time!()),
+        description = concat!("End a debug session; later calls on it fail with `debug.ended`. A session whose command is still running is interrupted and ended. Result: {\"ended\": true}.", one_at_a_time!()),
         input_schema = schema::<tools::DebugSessionParams>()
     )]
     async fn debug_end(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

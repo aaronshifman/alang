@@ -324,9 +324,30 @@ fn the_instructions_state_the_limits_and_the_call_order() {
         "heap",
         "1 MiB",
         "at eval time and at build time",
-        "one at a time",
+        "off the queue",
+        "as of its arrival",
+        "`seed` (an integer)",
+        "clock: \"real\"",
+        "at most 1000000000 and 60 s",
+        "`splice.io`",
+        "`expanded`",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_tool_description_states_the_call_order() {
+    let f = fx().await;
+    let tools = f.client.list_all_tools().await.unwrap();
+    let pooled = ["eval", "debug_start", "debug_step", "debug_eval"];
+    for t in &tools {
+        let d = t.description.as_deref().unwrap_or("");
+        if pooled.contains(&t.name.as_ref()) {
+            assert!(d.contains("runs off the queue"), "{}: {d}", t.name);
+        } else {
+            assert!(d.contains("one at a time"), "{}: {d}", t.name);
+        }
     }
 }
 

@@ -807,5 +807,10 @@ fn unknown_std_names_are_hinted() {
     let id = r["session"].as_u64().unwrap();
     let probe = json!({"session": id, "frame": 0, "expr": expr});
     assert_eq!(hint("debug_eval", probe), want);
+    // An exact match is the whole hint: no near misses from the real std after it.
+    assert_eq!(
+        hint("eval", json!({"expr": "(map.get 1 (map-empty))"})),
+        "std has `lib.std.map.map-get`: add `(use std.map)` and write `map-get`"
+    );
     drop(w);
 }

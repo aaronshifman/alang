@@ -796,11 +796,14 @@ pub(crate) fn with_std_hints(env: &Env, ds: Vec<Diagnostic>) -> Vec<Diagnostic> 
 /// 1. `M.REST` where std has `M.M-REST`, std's own naming (`map.get` → `lib.std.map.map-get`);
 /// 2. `M-REST` or `M.REST` where std has `M.REST` (`string-split`).
 ///
-/// Then the near misses, only when `current` is not already a better non-std suggestion (a
-/// builtin, a user name, a mistyped local); with one, an exact match above follows it:
+/// Then the near misses, only when nothing above matched and `current` is not already a better
+/// non-std suggestion (a builtin, a user name, a mistyped local); with one, an exact match
+/// above follows it:
 /// 3. a qualified `unknown` whose last segment is a std name's in a module spelled within 2
-///    of its namespace (`strng.split`). A bare one is not tried: a std name ending in it
-///    would have resolved.
+///    of its namespace (within 1 for a namespace of 3 chars or fewer; `strng.split`). A bare
+///    one is not tried: a std name ending in it would have resolved.
+///
+/// Rules 1-4 read `unknown` without a leading `lib.std.` or `std.` (`std.string-split`).
 /// 4. `M.REST` or `M-REST` for a std module `M`, with `REST` misspelled (`list.mapp`);
 /// 5. the closest std name by spelling.
 pub(crate) fn std_hint(cands: &[&str], unknown: &str, current: Option<&str>) -> Option<String> {
@@ -814,9 +817,14 @@ pub(crate) fn std_hint(cands: &[&str], unknown: &str, current: Option<&str>) -> 
             .filter(|r| segments(r).len() == 1)
             .collect()
     };
+    // Rules 1-4 read the name relative to std: `std.` is what the hint's `use` says to write.
+    let written = unknown
+        .strip_prefix(STD)
+        .or_else(|| unknown.strip_prefix("std."))
+        .unwrap_or(unknown);
     let splits: Vec<(&str, &str)> = ['.', '-']
         .into_iter()
-        .filter_map(|sep| unknown.split_once(sep))
+        .filter_map(|sep| written.split_once(sep))
         .collect();
     let mut hits: Vec<String> = Vec::new();
     for &(m, rest) in &splits {
@@ -832,17 +840,19 @@ pub(crate) fn std_hint(cands: &[&str], unknown: &str, current: Option<&str>) -> 
         }
     }
     let better = current.is_some_and(|h| suggested(h).is_none_or(|n| !n.starts_with(STD)));
-    if !better {
-        let ns = namespace_of(unknown);
+    if !better && hits.is_empty() {
+        let ns = namespace_of(written);
         if !ns.is_empty() {
+            // A short namespace is close to too many modules at distance 2 (`set` to `int`).
+            let near = if ns.chars().count() <= 3 { 1 } else { 2 };
             let mut same: Vec<(usize, &str)> = cands
                 .iter()
-                .filter(|c| last_segment(c) == last_segment(unknown))
+                .filter(|c| last_segment(c) == last_segment(written))
                 .map(|c| {
                     let module = namespace_of(c).strip_prefix(STD).unwrap_or("");
                     (alang_types::edit_distance(ns, module), *c)
                 })
-                .filter(|(d, _)| *d <= 2 && *d < ns.chars().count())
+                .filter(|(d, _)| *d <= near && *d < ns.chars().count())
                 .collect();
             same.sort();
             hits.extend(same.into_iter().map(|(_, c)| c.to_string()));
@@ -869,7 +879,8 @@ pub(crate) fn std_hint(cands: &[&str], unknown: &str, current: Option<&str>) -> 
     let each: Vec<String> = hits
         .iter()
         .map(|n| {
-            let module = &namespace_of(n)["lib.".len()..];
+            let ns = namespace_of(n);
+            let module = ns.strip_prefix("lib.").unwrap_or(ns);
             format!(
                 "`{n}`: add `(use {module})` and write `{}`",
                 last_segment(n)
@@ -1343,7 +1354,9 @@ mod tests {
         "lib.std.list.length",
         "lib.std.list.map",
         "lib.std.map.map-get",
+        "lib.std.map.map-put",
         "lib.std.array.array-map",
+        "lib.std.int.min",
         "lib.std.string.split",
     ];
 
@@ -1380,6 +1393,19 @@ mod tests {
             hint("map.gett", None),
             Some(one("lib.std.map.map-get", "std.map", "map-get"))
         );
+        // Written relative to std, as the hint's `use` suggests.
+        for x in [
+            "std.strng.split",
+            "std.string.splt",
+            "std.string-split",
+            "lib.std.string-split",
+        ] {
+            assert_eq!(
+                hint(x, None),
+                Some(one("lib.std.string.split", "std.string", "split")),
+                "{x}"
+            );
+        }
         assert_eq!(
             hint("array.map", None),
             Some(one("lib.std.array.array-map", "std.array", "array-map"))
@@ -1416,6 +1442,12 @@ mod tests {
         // A namespace far from every std module that has the last segment.
         assert_eq!(hint("string.append", None), None);
         assert_eq!(hint("utl.split", None), None);
+        // A short namespace must be within 1 of the module.
+        assert_eq!(hint("set.min", None), None);
+        assert_eq!(
+            hint("it.min", None),
+            Some(one("lib.std.int.min", "std.int", "min"))
+        );
         // A better non-std suggestion (a builtin, a user name, a mistyped local) is kept.
         assert_eq!(hint("lenght", Some("did you mean `lenhgt`?")), None);
         assert_eq!(
@@ -1506,6 +1538,10 @@ mod tests {
         assert_eq!(d.hint, None);
         // A law's body.
         let d = err("(law l (eq (string-split \"a\" \",\") \"a\"))");
+        assert_eq!(d.hint, Some(split.clone()));
+        // A refines' implementations.
+        let d = err("(refines r string-split lib.std.string.split)");
+        assert_eq!(d.code, "resolve.unknown_var", "{d:?}");
         assert_eq!(d.hint, Some(split.clone()));
         // The same through an eval/typeof check.
         let cx = c.eval_context().unwrap();

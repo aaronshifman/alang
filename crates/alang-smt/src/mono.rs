@@ -2,7 +2,7 @@
 //! pure, total and first-order, and rewritten into a small typed first-order IR with one copy of
 //! each function and data type per instance. The IR is what the encoder (Task 3) works from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use alang_store::{
@@ -21,10 +21,13 @@ pub type SiteId = usize;
 /// A fragment type: a builtin scalar or a data instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MTy {
+    /// alang's 63-bit signed integer.
     Int,
     Bool,
+    /// A Unicode scalar value.
     Char,
     Unit,
+    /// A data instance.
     Data(DataId),
 }
 
@@ -48,6 +51,11 @@ pub struct MData {
     pub display: String,
     /// Only the constructors of this instance (A4), in declaration order.
     pub ctors: Vec<MCtor>,
+    /// Whether the instance is a value sort (A4): an input, parameter, result, let, scrutinee or
+    /// constructed value has it, or a field of one does. When false it is only a type argument
+    /// (a GADT index such as `Z` in `Vec<Z,Int>`, or a phantom), may have no constructors, and
+    /// is never declared.
+    pub sort: bool,
 }
 
 /// A whitelisted builtin that cannot fault (A3).
@@ -108,12 +116,16 @@ pub enum MExpr {
 /// left to right, as `pattern_binders` counts them.
 #[derive(Debug, Clone)]
 pub enum MPat {
+    /// `_`: matches anything, binds nothing.
     Wild,
+    /// A variable: matches anything and binds it.
     Bind,
+    /// A literal: matches that value.
     Int(i64),
     Bool(bool),
     Char(char),
     Unit,
+    /// A constructor (its position in `MData::ctors`) and its field patterns.
     Ctor(DataId, usize, Vec<MPat>),
 }
 
@@ -186,10 +198,8 @@ pub fn property(
     implementation: Option<MemberRef>,
 ) -> Result<Program, NotAttempted> {
     let mut m = Mono::new(cb)?;
-    let defs = m.terms(prop.hash)?;
-    let def = defs
-        .get(prop.idx as usize)
-        .ok_or_else(|| no("internal: property member index out of range"))?;
+    let (defs, i) = m.def(prop)?;
+    let def = &defs[i];
     m.effects(prop, def, name)?;
     let mut b = Body::new(
         Some(prop),
@@ -226,11 +236,13 @@ pub fn property(
                 tparams,
                 value,
                 body,
-            } if tparams.is_empty() && m.alias(&scope, value).is_some() => {
-                let alias = m.alias(&scope, value).expect("checked");
-                scope.push(alias);
-                e = body;
-            }
+            } if tparams.is_empty() => match m.alias(&scope, value) {
+                Some(alias) => {
+                    scope.push(alias);
+                    e = body;
+                }
+                None => break,
+            },
             _ => break,
         }
     }
@@ -328,6 +340,16 @@ enum Builtin {
     Compare,
 }
 
+impl Builtin {
+    /// The number of arguments it takes.
+    fn arity(&self) -> usize {
+        match self {
+            Builtin::Prim(_, n) => *n,
+            Builtin::Div(_) | Builtin::Eq | Builtin::Compare => 2,
+        }
+    }
+}
+
 fn builtin(name: &str) -> Option<Builtin> {
     use Builtin as B;
     Some(match name {
@@ -348,7 +370,8 @@ fn builtin(name: &str) -> Option<Builtin> {
     })
 }
 
-/// The canonical label order (`Labels::NAMED`); other labels (V7) sort after, by name.
+/// The canonical label order; keep in sync with `alang_types::Labels::NAMED`. Other labels (V7)
+/// sort after, by name.
 fn label_rank(l: &str) -> usize {
     ["io", "st", "exn", "div", "async"]
         .iter()
@@ -382,6 +405,7 @@ fn arity(e: &HCore) -> usize {
     n
 }
 
+/// The walk's state: loaded groups, the instance tables being built, and what A1/A2 record.
 struct Mono<'a> {
     cb: &'a Codebase,
     term_groups: HashMap<Hash, Rc<Vec<HDef>>>,
@@ -401,7 +425,11 @@ struct Mono<'a> {
     sites: Vec<Site>,
     /// `div` members whose label may come from a callee in another group (A2): decided at the
     /// end, when the reached callees are known.
+    /// A `div` here is never accepted: deferring it only lets the reason name the member the
+    /// label comes from rather than a caller that inherited it.
     div_pending: Vec<(MemberRef, String)>,
+    /// Members whose effects were checked (once per member, not per instance).
+    effects_done: HashSet<MemberRef>,
     /// Each member's reached callees in other groups.
     reached: HashMap<MemberRef, Vec<MemberRef>>,
 }
@@ -430,6 +458,7 @@ impl<'a> Mono<'a> {
             assumed: Vec::new(),
             sites: Vec::new(),
             div_pending: Vec::new(),
+            effects_done: HashSet::new(),
             reached: HashMap::new(),
         })
     }
@@ -480,10 +509,14 @@ impl<'a> Mono<'a> {
 
     /// A2 for member `m`, named `who` in reasons.
     fn effects(&mut self, m: MemberRef, def: &HDef, who: &str) -> R<()> {
+        if !self.effects_done.insert(m) {
+            return Ok(());
+        }
         for l in labels(def) {
             match l.as_str() {
                 "io" => return Err(no(format!("does io in {who}"))),
                 "st" => return Err(no(format!("uses st in {who}"))),
+                // A1: only `/` and `%`, which get definedness obligations.
                 "exn" => {}
                 "div" => {
                     if let Some(n) = self.active.get(&m) {
@@ -529,25 +562,26 @@ impl<'a> Mono<'a> {
             self.fill(f)?;
             stack.extend(self.fresh.drain(..).rev());
         }
+        // The first pending member with no divergent reached callee is where `div` comes
+        // from; there is one while groups are SCCs, but name the first pending one regardless.
         let pending = std::mem::take(&mut self.div_pending);
-        let mut first = None;
-        for (m, who) in &pending {
-            let callees = self.reached.get(m).cloned().unwrap_or_default();
-            let mut inherited = false;
-            for c in callees {
-                if self.diverges(c)? {
-                    inherited = true;
-                    break;
+        if let Some((_, first)) = pending.first() {
+            for (m, who) in &pending {
+                let mut inherited = false;
+                for c in self.reached.get(m).cloned().unwrap_or_default() {
+                    if self.diverges(c)? {
+                        inherited = true;
+                        break;
+                    }
+                }
+                if !inherited {
+                    return Err(no(format!("may not terminate: {who}")));
                 }
             }
-            if !inherited {
-                return Err(no(format!("may not terminate: {who}")));
-            }
-            first.get_or_insert(who);
+            return Err(no(format!("may not terminate: {first}")));
         }
-        if let Some(who) = first {
-            // Unreachable while groups are SCCs (some pending member calls no divergent one).
-            return Err(no(format!("may not terminate: {who}")));
+        for (d, sort) in self.datas.iter_mut().zip(&self.sorts) {
+            d.sort = *sort;
         }
         let mut assumed = self.assumed;
         assumed.sort();
@@ -590,6 +624,7 @@ impl<'a> Mono<'a> {
         Ok(())
     }
 
+    /// `t` as A9 displays it (`Int`, `List<Int>`).
     fn display(&self, t: &MTy) -> String {
         match t {
             MTy::Int => "Int".into(),
@@ -600,6 +635,7 @@ impl<'a> Mono<'a> {
         }
     }
 
+    /// `name`, plus `<args>` when there are any.
     fn with_args(&self, name: &str, args: &[MTy]) -> String {
         if args.is_empty() {
             return name.to_string();
@@ -663,6 +699,7 @@ impl<'a> Mono<'a> {
             args: args.clone(),
             display: display.clone(),
             ctors: Vec::new(),
+            sort: false,
         });
         self.data_ix.insert((h, i, args.clone()), id);
         self.sorts.push(false);
@@ -860,6 +897,7 @@ impl<'a> Mono<'a> {
         }
     }
 
+    /// A literal and its type; String and Float literals are outside the fragment.
     fn lit(&self, l: &Lit, who: &str) -> R<(MExpr, MTy)> {
         Ok(match l {
             Lit::Int(n) => (MExpr::Int(*n), MTy::Int),
@@ -873,6 +911,7 @@ impl<'a> Mono<'a> {
         })
     }
 
+    /// Converts `e`, returning the expression and its synthesised type (A5).
     fn expr(&mut self, b: &mut Body, e: &HCore, scope: &mut Vec<Entry>) -> R<(MExpr, MTy)> {
         match e {
             HCore::Lit(l) => self.lit(l, &b.who),
@@ -1086,11 +1125,7 @@ impl<'a> Mono<'a> {
                 let Some(op) = builtin(name) else {
                     return Err(no(format!("uses `{name}` in {}", b.who)));
                 };
-                let n = match op {
-                    Builtin::Prim(_, n) => n,
-                    _ => 2,
-                };
-                if args.len() != n {
+                if args.len() != op.arity() {
                     return Err(fn_value(&b.who));
                 }
                 let (es, ts) = self.args(b, args, scope)?;
@@ -1163,6 +1198,7 @@ impl<'a> Mono<'a> {
         }
     }
 
+    /// Converts each argument, left to right: the expressions and their types.
     fn args(
         &mut self,
         b: &mut Body,
@@ -1179,7 +1215,9 @@ impl<'a> Mono<'a> {
         Ok((es, ts))
     }
 
-    /// A call of member `m` (A3: exactly its arity) at the instance `inst` gives.
+    /// A call of member `m` (A3: exactly its arity) at the instance `inst` gives. The arguments
+    /// are walked before the arity check, so an offending argument (a lambda passed to `map`) is
+    /// the first offender, not the call.
     fn call(
         &mut self,
         b: &mut Body,
@@ -1287,9 +1325,11 @@ impl<'a> Mono<'a> {
                     (nodes, self.cb.source_map(&m.hash, m.idx).ok())
                 });
                 match (nodes.get(&(node as *const HCore)), map) {
-                    (Some(n), Some(map)) if (*n as usize) < map.len() => {
-                        format!("{}: {}", map.path(*n), map.text(*n))
-                    }
+                    (Some(n), Some(map)) if (*n as usize) < map.len() => format!(
+                        "{}: {}",
+                        short_path(map.name(), &map.path(*n).to_string()),
+                        map.text(*n)
+                    ),
                     _ => b.who.clone(),
                 }
             }
@@ -1297,4 +1337,29 @@ impl<'a> Mono<'a> {
         self.sites.push(Site { fun: b.fun, path });
         self.sites.len() - 1
     }
+}
+
+/// Longest site path kept whole; past it, [`short_path`] abbreviates.
+const PATH_WIDTH: usize = 200;
+
+/// `path` (an AST path under member `name`), abbreviated past [`PATH_WIDTH`] to the name, its
+/// first 3 and last 3 segments: `name/body/fn-body/then/…/else/else/else`.
+#[doc(hidden)]
+pub fn short_path(name: &str, path: &str) -> String {
+    if path.len() <= PATH_WIDTH {
+        return path.to_string();
+    }
+    let rest = path
+        .strip_prefix(name)
+        .and_then(|r| r.strip_prefix('/'))
+        .unwrap_or(path);
+    let segs: Vec<&str> = rest.split('/').collect();
+    if segs.len() <= 6 {
+        return path.to_string();
+    }
+    format!(
+        "{name}/{}/…/{}",
+        segs[..3].join("/"),
+        segs[segs.len() - 3..].join("/")
+    )
 }

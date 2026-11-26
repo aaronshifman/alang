@@ -109,21 +109,9 @@ fn effects_other_than_exn_are_refused() {
 fn division_is_admitted_and_its_sites_are_recorded_with_paths() {
     let c = cb("(law halves (fn (n) (eq (halve n) (/ n 2))))");
     let p = attempt(&c, "halves").unwrap();
-    assert_eq!(p.sites.len(), 2);
-    assert!(
-        p.sites
-            .iter()
-            .any(|s| s.fun.is_none() && s.path.starts_with("halves")),
-        "{:?}",
-        p.sites
-    );
-    assert!(
-        p.sites
-            .iter()
-            .any(|s| s.fun.is_some() && s.path.starts_with("halve")),
-        "{:?}",
-        p.sites
-    );
+    // The property body's site, then `halve`'s.
+    let funs: Vec<bool> = p.sites.iter().map(|s| s.fun.is_some()).collect();
+    assert_eq!(funs, [false, true]);
     let paths: Vec<&str> = p.sites.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(
         paths,
@@ -212,10 +200,17 @@ fn data_reasons() {
 
 #[test]
 fn programs_are_deterministic() {
-    let c = cb("(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))");
-    let a = format!("{:?}", attempt(&c, "len-append").unwrap());
-    let b = format!("{:?}", attempt(&c, "len-append").unwrap());
-    assert_eq!(a, b);
+    let c = cb("(law len-append (fn (a b) (eq (length (append a b)) (+ (length a) (length b)))))
+(law halves (fn (n) (eq (halve n) (/ n 2))))
+(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool)))
+  (Add : (-> (Expr Int) (Expr Int) (Expr Int))) (If : (forall (a) (-> (Expr Bool) (Expr a) (Expr a) (Expr a)))))
+(def ev : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((BoolE b) b) ((Add x y) (+ (ev x) (ev y))) ((If c a b) (if (ev c) (ev a) (ev b))))))
+(law ev-int (fn (e) (eq (ev e) (ev e))))");
+    for law in ["len-append", "halves", "ev-int"] {
+        let a = format!("{:?}", attempt(&c, law).unwrap());
+        let b = format!("{:?}", attempt(&c, law).unwrap());
+        assert_eq!(a, b, "{law}");
+    }
 }
 
 #[test]
@@ -237,6 +232,7 @@ fn more_shapes() {
 (def ev-len (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (od-len r))))))
 (def od-len (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (ev-len r))))))
 (def k 5)
+;; Polymorphic recursion: depth<Int> calls depth<List<Int>>, … without end.
 (def depth : (forall (a) (-> (Nest a) Int)) (fn (n) (match n ((Flat _) 0) ((Deep m) (+ 1 (depth m))))))
 (def wrap (fn (n) (Ex n)))
 (def calls-spin (fn (n) (+ (spin n) k)))
@@ -272,7 +268,7 @@ fn deepest(make: impl Fn(usize) -> String) -> (Codebase, usize) {
         if c.define(&make(n)).is_ok() {
             return (c, n);
         }
-        n -= 8;
+        n = n.checked_sub(8).expect("some depth defines");
     }
 }
 
@@ -296,9 +292,10 @@ fn bodies_nested_to_the_parser_limit_fit_the_stack() {
         let ifs = |n: usize| {
             let mut s = String::from("(law deep (fn (n) (eq ");
             for i in 0..n {
-                s.push_str(&format!("(if (eq n {i}) (/ n 1) "));
+                s.push_str(&format!("(if (eq n {i}) {i} "));
             }
-            s.push('0');
+            // One division site, at the innermost leaf.
+            s.push_str("(/ n 1)");
             s.push_str(&")".repeat(n));
             s.push_str(" n)))");
             s
@@ -312,11 +309,19 @@ fn bodies_nested_to_the_parser_limit_fit_the_stack() {
             s
         };
         let mut depths = Vec::new();
+        let mut sites = Vec::new();
         for make in [&lets as &dyn Fn(usize) -> String, &ifs, &plus] {
             let (c, n) = deepest(make);
             depths.push(n);
-            attempt(&c, "deep").unwrap_or_else(|e| panic!("{e:?}"));
+            let p = attempt(&c, "deep").unwrap_or_else(|e| panic!("{e:?}"));
+            sites.extend(p.sites);
         }
+        // The deep site's path is abbreviated: the name, 3 segments, …, 3 segments, the text.
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            sites[0].path,
+            "deep/body/fn-body/arg[0]/…/else/else/else: (/ n 1)"
+        );
         // Each is within a few levels of the parser's limit.
         assert!(depths.iter().all(|d| *d >= 1000), "{depths:?}");
     });
@@ -332,6 +337,7 @@ fn empty_types_may_be_gadt_indices() {
     let p = attempt(&c, "vh").unwrap();
     let z = p.datas.iter().find(|d| d.display == "Z").unwrap();
     assert!(z.ctors.is_empty(), "Z is only an index");
+    assert!(!z.sort, "Z is never a value sort");
     let v = p
         .datas
         .iter()

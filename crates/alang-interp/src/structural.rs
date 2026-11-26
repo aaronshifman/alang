@@ -332,6 +332,8 @@ mod tests {
             code_refs: vec![],
             entry: 0,
             members: Default::default(),
+            effects: vec![],
+            applies: Default::default(),
         }
     }
 

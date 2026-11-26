@@ -107,10 +107,10 @@ impl Lowerer<'_> {
                     def: cx.name.clone(),
                 });
             }
-            // V7 Phase B
+            // Pending user decision Q1: `Code` has no handlers yet.
             HCore::Op { .. } | HCore::Handle { .. } => {
                 return Err(LowerError::Unsupported {
-                    what: "handlers run once V7 Phase B lands",
+                    what: "`handle` or an effect operation inside `quote`",
                     def: cx.name.clone(),
                 });
             }

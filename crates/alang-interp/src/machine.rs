@@ -850,6 +850,10 @@ impl<'p> Machine<'p, '_, '_> {
                 }
             },
             Op::Code { op, args } => self.code(op, &self.gets(args))?,
+            // V7: Task 14
+            Op::Handle { .. } | Op::Perform { .. } => {
+                return Err(Fault::internal("handlers run from V7 Task 14"));
+            }
             Op::Prim {
                 prim: Prim::Scope,
                 args,

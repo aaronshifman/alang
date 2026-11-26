@@ -10,7 +10,6 @@ use alang_types::elaborate_refines;
 
 use crate::codebase::Codebase;
 use crate::db::{Kind, MemberRef, internal, member};
-use crate::effect::load_effect;
 use crate::hash::Hash;
 use crate::hir::{Binder, HCore, HDef, NO_NODE, NodeId, pattern_binders};
 use crate::props::with_self;
@@ -57,8 +56,8 @@ pub trait EffectOps {
 
 impl EffectOps for Codebase {
     fn op_names(&self, effect: &Hash) -> Result<Vec<String>, Diagnostic> {
-        let e = load_effect(&self.conn, *effect)?;
-        Ok(e.ops.into_iter().map(|o| o.name).collect())
+        let (_, ops) = self.effect_ops(effect)?;
+        Ok(ops.into_iter().map(|(name, _)| name).collect())
     }
 }
 

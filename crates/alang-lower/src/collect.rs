@@ -14,6 +14,9 @@ pub trait Source {
     fn term_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic>;
     /// A data type's current name, or `Name#hash`.
     fn data_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic>;
+    /// A user effect's current name (or `Name#hash`), and each operation's name and argument
+    /// count, in operation order.
+    fn effect(&self, hash: &Hash) -> Result<(String, Vec<(String, u32)>), Diagnostic>;
 }
 
 impl Source for Codebase {
@@ -31,6 +34,10 @@ impl Source for Codebase {
 
     fn data_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic> {
         Codebase::data_name(self, hash, idx)
+    }
+
+    fn effect(&self, hash: &Hash) -> Result<(String, Vec<(String, u32)>), Diagnostic> {
+        Codebase::effect_ops(self, hash)
     }
 }
 
@@ -52,6 +59,9 @@ pub struct Collected {
     /// Members whose body was replaced by their splice's expansion (their origins all point at
     /// the splice).
     pub expanded: BTreeSet<(Hash, u32)>,
+    /// Every user effect a reachable operation or `handle` names: its name, and each
+    /// operation's name and argument count (V7).
+    pub effects: BTreeMap<Hash, (String, Vec<(String, u32)>)>,
 }
 
 impl Collected {
@@ -63,6 +73,14 @@ impl Collected {
                 self.data_names.insert((h, i), src.data_name(&h, i)?);
             }
             e.insert(group);
+        }
+        Ok(())
+    }
+
+    /// Loads the effect `h`, unless it is already here.
+    pub fn add_effect(&mut self, src: &dyn Source, h: Hash) -> Result<(), Diagnostic> {
+        if let Entry::Vacant(e) = self.effects.entry(h) {
+            e.insert(src.effect(&h)?);
         }
         Ok(())
     }
@@ -78,6 +96,9 @@ pub fn collect(src: &dyn Source, entry: &HDef) -> Result<Collected, Diagnostic> 
     loop {
         for h in std::mem::take(&mut refs.data) {
             c.add_data(src, h)?;
+        }
+        for h in std::mem::take(&mut refs.effects) {
+            c.add_effect(src, h)?;
         }
         let Some(h) = refs.terms.pop() else { break };
         if c.terms.contains_key(&(h, 0)) {
@@ -100,6 +121,7 @@ pub fn collect(src: &dyn Source, entry: &HDef) -> Result<Collected, Diagnostic> 
 struct Refs {
     terms: Vec<Hash>,
     data: Vec<Hash>,
+    effects: Vec<Hash>,
 }
 
 impl Refs {
@@ -144,12 +166,15 @@ impl Refs {
             | HCore::Lit(_)
             | HCore::Var { .. }
             | HCore::Builtin { .. } => {}
-            // V7 Phase B
-            HCore::Op { .. } => {}
-            // V7 Phase B
+            HCore::Op { effect, .. } => self.effects.push(*effect),
             HCore::Handle {
-                body, clauses, ret, ..
+                effect,
+                body,
+                clauses,
+                ret,
+                ..
             } => {
+                self.effects.push(*effect);
                 self.core(body);
                 clauses
                     .iter()

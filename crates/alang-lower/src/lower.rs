@@ -1,7 +1,7 @@
 //! The hashed IR → Low IR: top-level functions and CAFs, ANF with join points, known calls and
 //! curry wrappers, and closure conversion. `matchc` compiles `match`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use alang_store::{HCore, HDef, Hash, TermRef, TyRef};
 use alang_syntax::Lit;
@@ -66,6 +66,8 @@ pub fn lower_extension(
 enum Callee {
     Fun(FunId),
     Prim(Prim),
+    /// Operation `index` of a user effect: a saturated call performs it (V7).
+    Op(EffectId, u32),
 }
 
 /// Where an expression's value goes.
@@ -179,6 +181,11 @@ pub(crate) struct Lowerer<'a> {
     /// The members of the program being extended (see `lower_extension`): already lowered,
     /// so `declare` and `define_all` leave them alone.
     inherited: HashSet<(Hash, u32)>,
+    /// The user effects lowered code performs or handles, by `EffectId` (V7).
+    effects: Vec<EffectInfo>,
+    effect_ids: HashMap<Hash, EffectId>,
+    /// `%apply{m}`, by m (see `Program.applies`).
+    applies: BTreeMap<u32, FunId>,
 }
 
 /// A known function's name, origin and arity.
@@ -262,6 +269,9 @@ impl<'a> Lowerer<'a> {
             wrappers: HashMap::new(),
             lambdas: 0,
             inherited: HashSet::new(),
+            effects: Vec::new(),
+            effect_ids: HashMap::new(),
+            applies: BTreeMap::new(),
         }
     }
 
@@ -293,6 +303,14 @@ impl<'a> Lowerer<'a> {
             // base names; ids come from `reserve`.
             lambdas: base.funs.len() as u32,
             inherited: base.members.keys().copied().collect(),
+            effects: base.effects.clone(),
+            effect_ids: base
+                .effects
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.hash, i as EffectId))
+                .collect(),
+            applies: base.applies.clone(),
         }
     }
 
@@ -397,7 +415,16 @@ impl<'a> Lowerer<'a> {
         self.finish(id)
     }
 
-    fn finish(self, entry: FunId) -> Result<Program, LowerError> {
+    fn finish(mut self, entry: FunId) -> Result<Program, LowerError> {
+        // The interpreter calls a clause of n arguments through `%apply{n + 1}`.
+        let ms: BTreeSet<u32> = self
+            .effects
+            .iter()
+            .flat_map(|e| e.ops.iter().map(|(_, n)| n + 1))
+            .collect();
+        for m in ms {
+            self.apply(m)?;
+        }
         let funs = self
             .funs
             .into_iter()
@@ -416,7 +443,58 @@ impl<'a> Lowerer<'a> {
             code_refs: self.code_refs,
             entry,
             members,
+            effects: self.effects,
+            applies: self.applies,
         })
+    }
+
+    /// The id of the user effect `h`, adding it to the program's effects if it is new.
+    fn effect_id(&mut self, h: &Hash) -> Result<EffectId, LowerError> {
+        if let Some(id) = self.effect_ids.get(h) {
+            return Ok(*id);
+        }
+        let (name, ops) = self.c.effects.get(h).cloned().ok_or_else(|| {
+            LowerError::Internal(format!("effect {} was not collected", h.short()))
+        })?;
+        let id = self.effects.len() as EffectId;
+        self.effects.push(EffectInfo {
+            hash: *h,
+            name,
+            ops,
+        });
+        self.effect_ids.insert(*h, id);
+        Ok(id)
+    }
+
+    /// The argument count n of operation `index` of `effect`.
+    fn op_arity(&self, effect: EffectId, index: u32) -> Result<u32, LowerError> {
+        self.effects[effect as usize]
+            .ops
+            .get(index as usize)
+            .map(|o| o.1)
+            .ok_or_else(|| LowerError::Internal(format!("operation {index} is out of range")))
+    }
+
+    /// `%apply{m}` (memoized): parameters `[clo, x1 … xm]`; it applies `clo` to x1 … xm in
+    /// turn. It belongs to no definition.
+    fn apply(&mut self, m: u32) -> Result<FunId, LowerError> {
+        if let Some(id) = self.applies.get(&m) {
+            return Ok(*id);
+        }
+        let id = self.reserve();
+        self.applies.insert(m, id);
+        let mut fb = FnBuilder::new(&format!("%apply{m}"), "", None);
+        let mut v = fb.param();
+        let xs: Vec<Var> = (0..m).map(|_| fb.param()).collect();
+        let (last, init) = xs
+            .split_last()
+            .ok_or_else(|| LowerError::Internal("%apply0".into()))?;
+        for x in init {
+            v = fb.emit(Op::CallClosure { clo: v, arg: *x });
+        }
+        fb.terminate(Term::TailCallClosure { clo: v, arg: *last });
+        self.funs[id as usize] = Some(fb.finish()?);
+        Ok(id)
     }
 
     pub(crate) fn value(
@@ -457,7 +535,11 @@ impl<'a> Lowerer<'a> {
         if cx.nodes.marks()
             && matches!(
                 e,
-                HCore::App(..) | HCore::Let { .. } | HCore::If(..) | HCore::Match { .. }
+                HCore::App(..)
+                    | HCore::Let { .. }
+                    | HCore::If(..)
+                    | HCore::Match { .. }
+                    | HCore::Handle { .. }
             )
         {
             fb.mark(node, false);
@@ -497,7 +579,7 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(deliver(fb, v, cont))
             }
-            HCore::App(..) | HCore::Ref { .. } | HCore::Builtin { .. } => {
+            HCore::App(..) | HCore::Ref { .. } | HCore::Builtin { .. } | HCore::Op { .. } => {
                 self.app(fb, cx, scope, e, cont)
             }
             HCore::Lam { .. } => {
@@ -546,11 +628,31 @@ impl<'a> Lowerer<'a> {
                 what: "splice",
                 def: cx.name.clone(),
             }),
-            // V7 Phase B
-            HCore::Op { .. } | HCore::Handle { .. } => Err(LowerError::Unsupported {
-                what: "handlers run once V7 Phase B lands",
-                def: cx.name.clone(),
-            }),
+            HCore::Handle {
+                effect,
+                body,
+                clauses,
+                ret,
+                ..
+            } => {
+                let effect = self.effect_id(effect)?;
+                let body = self.thunk(fb, cx, scope, body)?;
+                let clauses = clauses
+                    .iter()
+                    .map(|c| self.closure(fb, cx, scope, c))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let ret = ret
+                    .as_deref()
+                    .map(|r| self.closure(fb, cx, scope, r))
+                    .transpose()?;
+                let v = fb.emit(Op::Handle {
+                    effect,
+                    body,
+                    clauses,
+                    ret,
+                });
+                Ok(deliver(fb, v, cont))
+            }
         }
     }
 
@@ -674,6 +776,11 @@ impl<'a> Lowerer<'a> {
                     .ok_or_else(|| LowerError::Internal(format!("unknown builtin `{name}`")))?;
                 (Some(Callee::Prim(p)), p.arity(), None)
             }
+            HCore::Op { effect, index, .. } => {
+                let e = self.effect_id(effect)?;
+                let n = self.op_arity(e, *index)?;
+                (Some(Callee::Op(e, *index)), (n as usize).max(1), None)
+            }
             _ => (None, 0, Some(self.value(fb, cx, scope, head)?)),
         };
         let mut rest: &[&HCore] = &args;
@@ -706,6 +813,14 @@ impl<'a> Lowerer<'a> {
                         prim: p,
                         args: vals,
                     }),
+                    Callee::Op(effect, index) => {
+                        let args = self.perform_args(effect, index, vals)?;
+                        fb.emit(Op::Perform {
+                            effect,
+                            index,
+                            args,
+                        })
+                    }
                 }
             }
             (None, Some(v)) => v,
@@ -740,6 +855,12 @@ impl<'a> Lowerer<'a> {
                 (name.clone(), name, origin, arity)
             }
             Callee::Prim(p) => (p.name().to_string(), String::new(), None, p.arity()),
+            Callee::Op(e, i) => {
+                let info = &self.effects[e as usize];
+                let (op, n) = &info.ops[i as usize];
+                let name = format!("{}.{op}", info.name);
+                (name, String::new(), None, (*n as usize).max(1))
+            }
         };
         let mut fb = FnBuilder::new(&format!("{name}/curry{k}"), &def, origin);
         let env = fb.param();
@@ -760,6 +881,15 @@ impl<'a> Lowerer<'a> {
                     let v = fb.emit(Op::Prim { prim: p, args });
                     fb.terminate(Term::Ret(v));
                 }
+                Callee::Op(effect, index) => {
+                    let args = self.perform_args(effect, index, args)?;
+                    let v = fb.emit(Op::Perform {
+                        effect,
+                        index,
+                        args,
+                    });
+                    fb.terminate(Term::Ret(v));
+                }
             }
         } else {
             let next = self.wrapper(callee, k + 1)?;
@@ -771,6 +901,21 @@ impl<'a> Lowerer<'a> {
         }
         self.funs[id as usize] = Some(fb.finish()?);
         Ok(id)
+    }
+
+    /// A saturated operation's `Perform` arguments: none for a zero-argument operation, whose
+    /// one (`Unit`) argument is dropped.
+    fn perform_args(
+        &self,
+        effect: EffectId,
+        index: u32,
+        args: Vec<Var>,
+    ) -> Result<Vec<Var>, LowerError> {
+        Ok(if self.op_arity(effect, index)? == 0 {
+            Vec::new()
+        } else {
+            args
+        })
     }
 
     /// Closure conversion. A lambda becomes a function of (closure, argument) whose captured
@@ -785,7 +930,34 @@ impl<'a> Lowerer<'a> {
         let HCore::Lam { body, .. } = lam else {
             return Err(LowerError::Internal("closure of a non-lambda".into()));
         };
-        let free = free_vars(lam);
+        self.closure_of(fb, cx, scope, free_vars(lam), body, Some(lam))
+    }
+
+    /// A thunk of `body` (a `handle`'s body): a closure, as of a lambda around `body`, whose
+    /// function ignores its argument. The argument binds nothing, so `body`'s de Bruijn
+    /// indices are unchanged.
+    fn thunk(
+        &mut self,
+        fb: &mut FnBuilder,
+        cx: &DefCtx,
+        scope: &[Bound],
+        body: &HCore,
+    ) -> Result<Var, LowerError> {
+        self.closure_of(fb, cx, scope, free_vars(body), body, None)
+    }
+
+    /// The closure of a function of (closure, argument) that captures `free` (indices into
+    /// `scope`) and evaluates `body`, with the argument bound to `lam`'s binder (none for a
+    /// thunk).
+    fn closure_of(
+        &mut self,
+        fb: &mut FnBuilder,
+        cx: &DefCtx,
+        scope: &[Bound],
+        free: BTreeSet<u32>,
+        body: &HCore,
+        lam: Option<&HCore>,
+    ) -> Result<Var, LowerError> {
         let captured: Vec<Var> = free
             .iter()
             .map(|i| lookup(scope, *i))
@@ -813,7 +985,9 @@ impl<'a> Lowerer<'a> {
             inner.bind(var, site);
             iscope[depth - 1 - *i as usize] = Bound { var, site };
         }
-        bind(&mut inner, &mut iscope, x, cx.nodes.site(lam, 0, 0));
+        if let Some(lam) = lam {
+            bind(&mut inner, &mut iscope, x, cx.nodes.site(lam, 0, 0));
+        }
         body_mark(&mut inner, cx, body);
         self.expr(&mut inner, cx, &mut iscope, body, Cont::Tail)?;
         self.funs[id as usize] = Some(inner.finish()?);

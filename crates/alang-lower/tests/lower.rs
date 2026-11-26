@@ -519,3 +519,191 @@ fn an_extension_reuses_prelude_ids_and_keeps_empty_types() {
     assert!(built, "{:#?}", ext.funs[ext.entry as usize]);
     ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
 }
+
+const STATE: &str = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))\n";
+const RUN: &str =
+    "(def run (fn (s) (handle (put (+ (get) 1)) (put (v k) (k unit)) (get (k) (k s)))))";
+
+fn performs(f: &Fun) -> Vec<(u32, usize)> {
+    ops(f)
+        .into_iter()
+        .filter_map(|o| match o {
+            Op::Perform { index, args, .. } => Some((*index, args.len())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_handle_is_one_statement_over_closures() {
+    let p = lowered(&format!("{STATE}{RUN}"), "(run 1)");
+    let (_, f) = fun(&p, "run");
+    let hs: Vec<&Op> = ops(f)
+        .into_iter()
+        .filter(|o| matches!(o, Op::Handle { .. }))
+        .collect();
+    assert_eq!(hs.len(), 1);
+    let Op::Handle {
+        effect,
+        clauses,
+        ret,
+        ..
+    } = hs[0]
+    else {
+        unreachable!()
+    };
+    let e = &p.effects[*effect as usize];
+    assert_eq!(e.name, "State");
+    assert_eq!(e.ops, [("get".to_string(), 0), ("put".to_string(), 1)]);
+    assert_eq!(clauses.len(), 2);
+    assert!(ret.is_none());
+    // The body performs inline: get with no argument, then put with one.
+    let body = p
+        .funs
+        .iter()
+        .find(|g| g.def == "run" && !performs(g).is_empty())
+        .unwrap();
+    assert_eq!(performs(body), [(0, 0), (1, 1)]);
+    // A clause is called through %apply{n + 1}.
+    for m in [1u32, 2] {
+        let a = &p.funs[p.applies[&m] as usize];
+        assert_eq!(a.params.len(), m as usize + 1, "%apply{m}");
+    }
+}
+
+#[test]
+fn an_operation_used_as_a_value_is_a_curry_wrapper_that_performs() {
+    let p = lowered(
+        &format!("{STATE}(def p put)"),
+        "(handle (p 3) (get (k) (k 0)) (put (v k) (k unit)))",
+    );
+    let w = p
+        .funs
+        .iter()
+        .find(|f| f.name == "State.put/curry0")
+        .expect("a wrapper");
+    assert_eq!(performs(w), [(1, 1)]);
+    assert!(w.origin.is_none() && w.def.is_empty());
+}
+
+#[test]
+fn a_zero_argument_operation_wrapper_drops_its_unit() {
+    let p = lowered(
+        &format!("{STATE}(def g get)"),
+        "(handle (g) (get (k) (k 0)) (put (v k) (k unit)))",
+    );
+    let w = p
+        .funs
+        .iter()
+        .find(|f| f.name == "State.get/curry0")
+        .expect("a wrapper");
+    assert_eq!(performs(w), [(0, 0)]);
+    let x = w.params[1];
+    assert!(
+        w.blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|s| *s == Stmt::Dec(x)),
+        "{w:#?}"
+    );
+}
+
+#[test]
+fn a_return_clause_is_a_closure() {
+    let p = lowered(
+        STATE,
+        "(handle 1 (get (k) (k 0)) (put (v k) (k unit)) (return (x) (+ x 1)))",
+    );
+    let (_, f) = fun(&p, "expr");
+    assert!(
+        ops(f)
+            .iter()
+            .any(|o| matches!(o, Op::Handle { ret: Some(_), .. }))
+    );
+}
+
+#[test]
+fn a_frame_paused_inside_perform_owns_what_a_call_would() {
+    let p = lowered(
+        &format!("{STATE}(def f (fn (x) (let ((y (get))) (+ x y))))"),
+        "(handle (f 1) (get (k) (k 2)) (put (v k) (k unit)))",
+    );
+    let (_, f) = fun(&p, "f");
+    let live = liveness(f);
+    let (b, j) = f
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(b, bl)| {
+            bl.stmts
+                .iter()
+                .position(|s| matches!(s, Stmt::Let(_, Op::Perform { .. })))
+                .map(|j| (b, j))
+        })
+        .unwrap();
+    let Stmt::Let(y, _) = f.blocks[b].stmts[j] else {
+        unreachable!()
+    };
+    let owned = owned_at(f, &live, b as BlockId, j + 1);
+    assert!(owned.contains(&f.params[0]), "x is still owned: {owned:?}");
+    assert!(
+        !owned.contains(&y),
+        "the perform's result is not defined yet"
+    );
+}
+
+#[test]
+fn handles_are_marked_where_they_begin() {
+    let (c, h) = setup(&format!("{STATE}{RUN}"), "(run 1)");
+    let p = lower(&c, &h).unwrap();
+    let (gh, gi) = c.eval_context().unwrap().resolver().term("run").unwrap();
+    let m = c.source_map(&gh, gi).unwrap();
+    let marked: Vec<String> = p
+        .funs
+        .iter()
+        .filter(|f| f.origin == Some((gh, gi)))
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.marks))
+        .map(|mk| m.path(mk.node).to_string())
+        .collect();
+    assert!(marked.iter().any(|p| p == "run/body/fn-body"), "{marked:?}");
+    assert!(
+        marked
+            .iter()
+            .any(|p| p == "run/body/fn-body/clause[1]/clause-body"),
+        "{marked:?}"
+    );
+}
+
+#[test]
+fn validation_checks_the_new_operations() {
+    let mut p = lowered(&format!("{STATE}{RUN}"), "(run 1)");
+    let fi = p
+        .funs
+        .iter()
+        .position(|f| ops(f).iter().any(|o| matches!(o, Op::Perform { .. })))
+        .unwrap();
+    for b in &mut p.funs[fi].blocks {
+        for s in &mut b.stmts {
+            if let Stmt::Let(_, Op::Perform { index, .. }) = s {
+                *index = 7;
+            }
+        }
+    }
+    assert!(
+        p.validate().unwrap_err().contains("operation"),
+        "an out-of-range operation is refused"
+    );
+}
+
+#[test]
+fn handle_inside_quote_is_refused() {
+    let (c, h) = setup(
+        "(effect Ask (ask : (-> Int)))",
+        "(quote (handle (ask) (ask (k) (k 1))))",
+    );
+    let e = lower(&c, &h).unwrap_err();
+    assert!(
+        matches!(e, LowerError::Unsupported { what, .. } if what.contains("handle")),
+        "{e:?}"
+    );
+}

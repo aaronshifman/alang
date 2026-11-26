@@ -16,7 +16,9 @@
 //!   - every captured variable of `MakeClosure`;
 //!   - `Ret x`;
 //!   - every argument of `TailCall`, and `clo` and `arg` of `TailCallClosure`;
-//!   - every argument of `Jump`.
+//!   - every argument of `Jump`;
+//!   - `Handle`'s `body`, `clauses` and `ret` (V7);
+//!   - every argument of `Perform` (V7).
 //! - **Borrowing uses** leave the reference with the variable:
 //!   - `Field`'s `obj`;
 //!   - every argument of `Prim`;
@@ -25,6 +27,8 @@
 //! - **No op both borrows and consumes the same variable.**
 //! - **Results are always owned:**
 //!   - `Call`, `CallClosure`, `Alloc` and `MakeClosure` return a fresh reference.
+//!   - `Handle` returns the handle's value and `Perform` the value the resumption is given,
+//!     both owned.
 //!   - `Field` returns a new reference: the runtime increments the field.
 //!   - `Global` returns a new reference, and the global keeps its own.
 //!   - `Const` of `Str`/`Float` allocates a fresh object.
@@ -49,6 +53,8 @@
 //!   globals, the heap is empty, unless the program created a cycle through a `Ref` or `Array`,
 //!   which is a documented v1 leak.
 //! - **No leak check after `exit` or a fault.** Frames are abandoned, so nothing is checked.
+//! - **A frame paused inside a `Perform`** owns exactly what `owned_at` says, as a frame paused
+//!   inside a `Call` does: the arguments are consumed and the result is undefined.
 
 use std::collections::BTreeMap;
 
@@ -60,6 +66,17 @@ pub type BlockId = u32;
 pub type FunId = u32;
 pub type GlobalId = u32;
 pub type CtorId = u32;
+pub type EffectId = u32;
+
+/// A user effect the program performs or handles (V7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectInfo {
+    pub hash: Hash,
+    /// The effect's current name, or `Name#hash` (for messages).
+    pub name: String,
+    /// Each operation's name (relative, as `HOp.name`) and argument count n, in operation order.
+    pub ops: Vec<(String, u32)>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Const {
@@ -183,6 +200,23 @@ pub enum Op {
     /// Builds a Code value (quoted code); interpreter-only.
     Code {
         op: CodeOp,
+        args: Vec<Var>,
+    },
+    /// Runs `body` (a thunk: a closure whose function ignores its argument) under a handler of
+    /// `effect`. `clauses[i]` handles operation i: a curried closure of n_i + 1 arguments, the
+    /// resumption last. `ret` maps the body's value (`None`: the identity). Consumes all of
+    /// them; the result is the handle's value.
+    Handle {
+        effect: EffectId,
+        body: Var,
+        clauses: Vec<Var>,
+        ret: Option<Var>,
+    },
+    /// Performs operation `index` of `effect` on `args` (n of them, none for `(-> R)`), consuming
+    /// them. The result is the value the resumption is given.
+    Perform {
+        effect: EffectId,
+        index: u32,
         args: Vec<Var>,
     },
 }
@@ -411,6 +445,12 @@ pub struct Program {
     /// Every lowered definition's function or global, by `(group, index)`; `lower_extension`
     /// builds on it.
     pub members: BTreeMap<(Hash, u32), Lowered>,
+    /// The user effects the program performs or handles, by `EffectId` (V7).
+    pub effects: Vec<EffectInfo>,
+    /// `%apply{m}`, for each m = n + 1 of an operation in `effects`: parameters `[clo, x1 … xm]`;
+    /// it applies `clo` to x1 … xm in turn (m - 1 `CallClosure`s, then a `TailCallClosure`).
+    /// The interpreter calls a clause through it (H28). Keyed by m.
+    pub applies: BTreeMap<u32, FunId>,
 }
 
 /// What a definition was lowered to.
@@ -431,9 +471,16 @@ impl Op {
             | Op::Call { args: xs, .. }
             | Op::MakeClosure { captured: xs, .. }
             | Op::Prim { args: xs, .. }
-            | Op::Code { args: xs, .. } => xs.clone(),
+            | Op::Code { args: xs, .. }
+            | Op::Perform { args: xs, .. } => xs.clone(),
             Op::Field { obj, .. } => vec![*obj],
             Op::CallClosure { clo, arg } => vec![*clo, *arg],
+            Op::Handle {
+                body, clauses, ret, ..
+            } => std::iter::once(*body)
+                .chain(clauses.iter().copied())
+                .chain(*ret)
+                .collect(),
         }
     }
 }

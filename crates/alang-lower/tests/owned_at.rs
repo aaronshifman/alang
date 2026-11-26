@@ -32,8 +32,15 @@ fn consumed(op: &Op) -> Vec<Var> {
     match op {
         Op::Alloc { fields: xs, .. }
         | Op::Call { args: xs, .. }
-        | Op::MakeClosure { captured: xs, .. } => xs.clone(),
+        | Op::MakeClosure { captured: xs, .. }
+        | Op::Perform { args: xs, .. } => xs.clone(),
         Op::CallClosure { clo, arg } => vec![*clo, *arg],
+        Op::Handle {
+            body, clauses, ret, ..
+        } => std::iter::once(*body)
+            .chain(clauses.iter().copied())
+            .chain(*ret)
+            .collect(),
         _ => vec![],
     }
 }
@@ -173,4 +180,33 @@ fn owned_at_matches_forward_ownership_on_the_corpus() {
         }
     }
     assert!(funs > 0 && total > 0, "the corpus checked nothing");
+}
+
+#[test]
+fn owned_at_matches_forward_ownership_with_handlers() {
+    let defs = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))\n\
+                (def g get)\n\
+                (def p put)\n\
+                (def run (fn (s) (handle (put (+ (get) 1)) (put (v k) (k unit)) (get (k) (k s)))))\n\
+                (def f (fn (x) (let ((y (get))) (+ x y))))";
+    let expr = "(handle (let ((r (run 1)) (u (p 3))) (+ (f 1) (g))) (get (k) (k 2)) (put (v k) (k unit)) \
+                (return (x) (+ x 1)))";
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(defs).unwrap();
+    let cx = c.eval_context().unwrap();
+    let d = check_expr(cx.env(), &parse_expr(expr).unwrap()).unwrap();
+    let h = cx.convert(&d).unwrap();
+    let p = lower(&c, &h).unwrap();
+    p.validate().unwrap();
+    let mut seen = 0;
+    for f in &p.funs {
+        check_fun(f);
+        seen += f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .filter(|s| matches!(s, Stmt::Let(_, Op::Handle { .. } | Op::Perform { .. })))
+            .count();
+    }
+    assert!(seen >= 6, "{seen} handles and performs");
 }

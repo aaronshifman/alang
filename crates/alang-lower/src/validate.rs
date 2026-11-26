@@ -22,6 +22,17 @@ impl Program {
                 return Err(format!("the initializer of `{}` takes parameters", g.name));
             }
         }
+        // A clause of n arguments is called through `%apply{n + 1}`.
+        for e in &self.effects {
+            for (op, n) in &e.ops {
+                let m = n + 1;
+                let a = self.applies.get(&m).ok_or_else(|| {
+                    format!("`{}.{op}` needs `%apply{m}`, which is missing", e.name)
+                })?;
+                self.check_arity(*a, m as usize + 1)
+                    .map_err(|err| format!("`%apply{m}`: {err}"))?;
+            }
+        }
         for f in &self.funs {
             self.check_fun(f)
                 .map_err(|e| format!("in `{}`: {e}", f.name))?;
@@ -159,6 +170,41 @@ impl Program {
             Op::Code { op, args } if !op.arity(args.len()) => {
                 Err(format!("{op:?} cannot take {} arguments", args.len()))
             }
+            Op::Handle {
+                effect, clauses, ..
+            } => {
+                let e = self.effect(*effect)?;
+                if clauses.len() == e.ops.len() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "a handler of `{}` has {} clauses for {} operations",
+                        e.name,
+                        clauses.len(),
+                        e.ops.len()
+                    ))
+                }
+            }
+            Op::Perform {
+                effect,
+                index,
+                args,
+            } => {
+                let e = self.effect(*effect)?;
+                let (name, n) = e
+                    .ops
+                    .get(*index as usize)
+                    .ok_or_else(|| format!("operation {index} of `{}` is out of range", e.name))?;
+                if *n as usize == args.len() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "operation `{}.{name}` takes {n} arguments, not {}",
+                        e.name,
+                        args.len()
+                    ))
+                }
+            }
             Op::Code { op, .. } => match op.code_ref() {
                 Some(k) if k as usize >= self.code_refs.len() => {
                     Err(format!("code reference {k} is out of range"))
@@ -206,6 +252,12 @@ impl Program {
             }
             _ => Ok(()),
         }
+    }
+
+    fn effect(&self, e: EffectId) -> Result<&EffectInfo, String> {
+        self.effects
+            .get(e as usize)
+            .ok_or_else(|| format!("effect {e} is out of range"))
     }
 
     fn check_ctor(&self, c: CtorId, fields: usize) -> Result<(), String> {
@@ -342,6 +394,8 @@ mod tests {
             code_refs: vec![],
             entry: 0,
             members: Default::default(),
+            effects: vec![],
+            applies: Default::default(),
         }
     }
 

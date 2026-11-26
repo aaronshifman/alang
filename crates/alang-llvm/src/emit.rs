@@ -317,6 +317,10 @@ impl Emitter {
                 Self::call(o, v, &format!("tailcc i64 @global{g}(i32 {fid})"), site);
             }
             Op::Code { .. } => return Err("quoted code cannot run in a native binary".into()),
+            // V7: Task 16
+            Op::Handle { .. } | Op::Perform { .. } => {
+                return Err("handlers are native from V7 Task 16".into());
+            }
             Op::Prim { prim, args } => {
                 let a = Self::args(args);
                 let sep = if a.is_empty() { "" } else { ", " };

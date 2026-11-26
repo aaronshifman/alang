@@ -18,8 +18,15 @@ fn consumed(op: &Op) -> Vec<Var> {
     match op {
         Op::Alloc { fields: xs, .. }
         | Op::Call { args: xs, .. }
-        | Op::MakeClosure { captured: xs, .. } => xs.clone(),
+        | Op::MakeClosure { captured: xs, .. }
+        | Op::Perform { args: xs, .. } => xs.clone(),
         Op::CallClosure { clo, arg } => vec![*clo, *arg],
+        Op::Handle {
+            body, clauses, ret, ..
+        } => std::iter::once(*body)
+            .chain(clauses.iter().copied())
+            .chain(*ret)
+            .collect(),
         Op::Const(_) | Op::Field { .. } | Op::Global(_) | Op::Prim { .. } | Op::Code { .. } => {
             vec![]
         }

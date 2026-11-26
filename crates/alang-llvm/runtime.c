@@ -32,6 +32,15 @@
 #include <sanitizer/tsan_interface.h>
 #endif
 #endif
+/* Under AddressSanitizer (ALANG_SANITIZE=address) every fiber switch is announced to ASan too, so
+ * it knows which stack is running: otherwise a noreturn call or an unwind on a fiber stack finds
+ * it outside the thread's stack ("ASan is ignoring requested __asan_handle_no_return"). */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ALANG_ASAN 1
+#include <sanitizer/common_interface_defs.h>
+#endif
+#endif
 
 typedef int64_t W;
 
@@ -873,6 +882,10 @@ typedef struct Fiber {
     struct _Unwind_Exception exc; /* each fiber unwinds with its own */
     uintptr_t catch_fp;           /* run_task's or body_run's frame: where an unwind of it stops */
     void *tsan;                   /* its TSan fiber (NULL without TSan) */
+#ifdef ALANG_ASAN
+    const void *asan_lo;          /* its stack's bounds, for ASan */
+    size_t asan_size;
+#endif
     int dropping;                 /* unwinding for a drop: DROP_DROP or DROP_ABANDON (H29) */
 } Fiber;
 /* A drop unwinds a dropped continuation's body in its owner (DROP_DROP); a drop whose owner has
@@ -957,7 +970,7 @@ struct Task {
     ContO *_Atomic drops;  /* dropped continuations to unwind at its next drop point (H29) */
     ContO *drops_tail;
 };
-#if defined(__APPLE__) && defined(__LP64__)
+#if defined(__APPLE__) && defined(__LP64__) && !defined(ALANG_ASAN) /* ASan adds stack bounds */
 _Static_assert(sizeof(Task) <= 320, "a Task past 320 bytes makes spawning measurably slower (H36)");
 #endif
 enum { UNW_NONE, UNW_CANCEL, UNW_FAULT };
@@ -1017,22 +1030,59 @@ struct Worker {
     Lock *after_lock; /* for AFTER_UNLOCK */
     uint64_t rng;     /* victim choice (xorshift) */
     unsigned tick;
-    void *tsan;       /* the worker thread's own TSan fiber (NULL without TSan) */
+    Fiber sched;      /* the worker thread's own fiber: its TSan fiber and stack bounds */
     void *alt;        /* its signal stack (alt_stack): held here, so it stays reachable */
     Stack *body_stacks; /* cached task-size body stacks (H34), at most BODY_CACHE */
     int nbody;
 };
 
-/* Every context switch goes through here: the scheduler to a task (worker_main), and a task back
- * to its scheduler (park, yield_now, fiber_main's retire). `tsan_to` is the target's TSan fiber. */
-static void switch_to(void **save, void *to, void *tsan_to) {
-#ifdef ALANG_TSAN
-    __tsan_switch_to_fiber(tsan_to, 0);
+/* Every context switch goes through here: the scheduler to a task (worker_main), a task back to
+ * its scheduler (park, yield_now, fiber_end), and between a task's fibers (V7). `f` is the target
+ * fiber, announced to the sanitizers; `last` when the running fiber is never resumed. */
+static inline void switch_fiber(void **save, void *to, Fiber *f, int last) {
+#ifdef ALANG_ASAN
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(last ? NULL : &fake, f->asan_lo, f->asan_size);
 #else
-    (void)tsan_to;
+    (void)last;
 #endif
+#ifdef ALANG_TSAN
+    __tsan_switch_to_fiber(f->tsan, 0);
+#endif
+    (void)f;
     ctx_switch(save, to);
+#ifdef ALANG_ASAN
+    __sanitizer_finish_switch_fiber(fake, NULL, NULL);
+#endif
 }
+static void switch_to(void **save, void *to, Fiber *f) { switch_fiber(save, to, f, 0); }
+/* A new fiber's first act: it is running now (ASan). */
+static inline void fiber_entered(void) {
+#ifdef ALANG_ASAN
+    __sanitizer_finish_switch_fiber(NULL, NULL, NULL);
+#endif
+}
+#ifdef ALANG_ASAN
+/* The running thread's stack bounds, for its Fiber. */
+static void asan_thread_stack(Fiber *f) {
+    pthread_t me = pthread_self();
+#if defined(__APPLE__)
+    size_t n = pthread_get_stacksize_np(me);
+    f->asan_lo = (char *)pthread_get_stackaddr_np(me) - n;
+    f->asan_size = n;
+#else
+    pthread_attr_t a;
+    void *lo = NULL;
+    size_t n = 0;
+    if (pthread_getattr_np(me, &a) == 0) {
+        pthread_attr_getstack(&a, &lo, &n);
+        pthread_attr_destroy(&a);
+    }
+    f->asan_lo = lo;
+    f->asan_size = n;
+#endif
+}
+#endif
 static Worker *workers;
 static int nworkers;
 static Task root_task;
@@ -1092,7 +1142,7 @@ static void park(Lock *l, const char *what, int32_t fid) {
     t->wait_fid = fid;
     w->after = AFTER_UNLOCK;
     w->after_lock = l;
-    switch_to(&t->sp, w->sched_sp, w->tsan);
+    switch_to(&t->sp, w->sched_sp, &w->sched);
     t->wait_what = NULL; /* resumed, maybe on another worker: never reuse `w` (A14) */
     atomic_store(&t->permit, 0); /* consumed; whatever woke us is re-checked by the caller */
 }
@@ -1101,7 +1151,7 @@ static void yield_now(void) {
     Worker *w = thr()->worker;
     w->after = AFTER_YIELD;
     Task *t = w->cur;
-    switch_to(&t->sp, w->sched_sp, w->tsan);
+    switch_to(&t->sp, w->sched_sp, &w->sched);
 }
 
 static Task *take_injected(void) {
@@ -1312,6 +1362,7 @@ static __attribute__((noinline)) void run_task(Task *t) {
     }
 }
 void fiber_main(void *arg) {
+    fiber_entered();
     Task *t = arg;
     run_task(t);
     fiber_end(t);
@@ -1347,7 +1398,7 @@ __attribute__((noreturn)) static void fiber_end(Task *t) {
     }
     Worker *w = thr()->worker; /* fetched now: the task may have moved (A14) */
     w->after = AFTER_RETIRE;
-    switch_to(&t->sp, w->sched_sp, w->tsan);
+    switch_fiber(&t->sp, w->sched_sp, &w->sched, 1);
     abort(); /* a retired fiber is never resumed */
 }
 
@@ -1373,7 +1424,10 @@ static void *worker_main(void *arg) {
     thr_register();
     thr()->worker = w;
 #ifdef ALANG_TSAN
-    w->tsan = __tsan_get_current_fiber();
+    w->sched.tsan = __tsan_get_current_fiber();
+#endif
+#ifdef ALANG_ASAN
+    asan_thread_stack(&w->sched);
 #endif
     alt_stack(w);
     for (;;) {
@@ -1386,9 +1440,13 @@ static void *worker_main(void *arg) {
 #ifdef ALANG_TSAN
             t->main.tsan = __tsan_create_fiber(0);
 #endif
+#ifdef ALANG_ASAN
+            t->main.asan_lo = t->stack->base;
+            t->main.asan_size = t->stack->size;
+#endif
         }
         /* The fiber the task switched out on: its own, or a handled body's (I4). */
-        switch_to(&w->sched_sp, t->sp, t->fib->tsan);
+        switch_to(&w->sched_sp, t->sp, t->fib);
         w->cur = NULL;
         switch (w->after) {
         case AFTER_UNLOCK:
@@ -2077,7 +2135,9 @@ W rt_p_with_mutex(int32_t fid, W m, W f) {
 }
 enum { CAF_UNINIT = 0, CAF_DONE = 1, CAF_DONE_MAIN = 2 };
 /* A global being computed: by `owner`, which had spawned no task with an id >= `first` yet. */
-typedef struct { Task *owner; uint64_t first; Lock lock; WaitQ waiters; } CafInit;
+typedef struct CafInit { Task *owner; uint64_t first; Lock lock; WaitQ waiters; struct CafInit *next; } CafInit;
+/* Every init record, kept until exit (rt_global), so LeakSanitizer sees them reachable. */
+static CafInit *_Atomic caf_inits;
 /* Whether `t` descends from a task that `a` spawned with an id >= `first`, i.e. while `a` was
  * computing a global (mirrors the interpreter's `spawned_while`). Parents stay alive (A12). */
 static int spawned_while(Task *a, uint64_t first, Task *t) {
@@ -2117,6 +2177,9 @@ W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const 
             ci->first = atomic_load(&next_id);
             int64_t expect = CAF_UNINIT;
             if (!atomic_compare_exchange_strong(state, &expect, (int64_t)(intptr_t)ci)) { free(ci); continue; }
+            ci->next = atomic_load_explicit(&caf_inits, memory_order_relaxed);
+            while (!atomic_compare_exchange_weak_explicit(&caf_inits, &ci->next, ci, memory_order_relaxed,
+                                                          memory_order_relaxed)) {}
             CafGuard cg __attribute__((cleanup(caf_unwind))) = { state, ci, 1 };
             W v = init();
             cg.armed = 0;
@@ -2204,11 +2267,11 @@ static void body_stack_put(Stack *s) {
 static Fiber *side_of(Task *t, Handler *h) { return h->parent ? &h->parent->body : &t->main; }
 /* Detaches `h`, whose body is running, and switches to its side, saving the body's context in
  * `*save`. */
-static void to_side(Task *t, Handler *h, void **save) {
+static void to_side(Task *t, Handler *h, void **save, int last) {
     Fiber *to = side_of(t, h);
     t->handlers = h->parent;
     t->fib = to;
-    switch_to(save, *h->side, to->tsan);
+    switch_fiber(save, *h->side, to, last);
 }
 
 /* Everything a handler record owns, released; its body's fiber is done. */
@@ -2289,7 +2352,7 @@ static void drop_one(Task *t, ContO *k) {
     outer->side = &here;
     t->handlers = k->inner;
     t->fib = &k->inner->body;
-    switch_to(&here, k->sp, k->inner->body.tsan);
+    switch_to(&here, k->sp, &k->inner->body);
     handler_free(outer);
     cont_free(k);
 }
@@ -2316,9 +2379,10 @@ static __attribute__((noinline)) void body_run(Handler *h) {
     Task *t = cur_task();
     h->status = H_RETURN;
     h->value = v;
-    to_side(t, h, &h->sp);
+    to_side(t, h, &h->sp, 1);
 }
 void body_main(void *arg) {
+    fiber_entered();
     body_run(arg);
     abort(); /* a finished body is never resumed */
 }
@@ -2331,7 +2395,7 @@ __attribute__((noreturn)) static void body_unwound(Handler *h) {
         t = cur_task();
     }
     h->status = h->body.dropping ? H_DROPPED : H_UNWOUND;
-    to_side(t, h, &h->sp);
+    to_side(t, h, &h->sp, 1);
     abort(); /* an unwound body is never resumed */
 }
 
@@ -2361,12 +2425,16 @@ Handler *rt_handle_enter(int32_t fid, int64_t effect, W body, W *cl, int64_t n, 
 #ifdef ALANG_TSAN
     h->body.tsan = __tsan_create_fiber(0);
 #endif
+#ifdef ALANG_ASAN
+    h->body.asan_lo = h->stack->base;
+    h->body.asan_size = h->stack->size;
+#endif
     void *here;
     h->parent = t->handlers;
     t->handlers = h;
     h->side = &here;
     t->fib = &h->body;
-    switch_to(&here, h->sp, h->body.tsan);
+    switch_to(&here, h->sp, &h->body);
     return h;
 }
 
@@ -2407,7 +2475,7 @@ W rt_perform(int32_t fid, int64_t effect, int64_t index, int64_t n, W *args) {
     h->nargs = n;
     h->args = a;
     h->k = (W)(intptr_t)k;
-    to_side(t, h, &k->sp);
+    to_side(t, h, &k->sp, 0);
     t = cur_task();
     /* Resumed (the resumer keeps k alive until we switch back), or dropped (queued until its drop
      * is done). */
@@ -2454,7 +2522,7 @@ Handler *rt_resume_enter(W kw, W v) {
     k->value = v;
     k->state = K_RESUMED;
     t->fib = &k->inner->body;
-    switch_to(&here, k->sp, k->inner->body.tsan);
+    switch_to(&here, k->sp, &k->inner->body);
     rt_dec(kw);
     return outer;
 }
@@ -2535,6 +2603,9 @@ __attribute__((noreturn)) static void run_to_end(void) {
         root_task.handlers = NULL;
 #ifdef ALANG_TSAN
         root_task.main.tsan = __tsan_get_current_fiber();
+#endif
+#ifdef ALANG_ASAN
+        asan_thread_stack(&root_task.main);
 #endif
         for (int64_t i = 0; i < alang_global_count; i++)
             {

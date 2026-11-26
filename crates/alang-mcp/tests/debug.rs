@@ -815,3 +815,28 @@ fn ending_a_session_halts_its_running_debug_eval() {
         "debug.ended"
     );
 }
+
+#[test]
+fn a_cancelled_debug_start_ends_its_session() {
+    // A cancelled request's reply is dropped, so its client never learns the session's id: the
+    // session must not stay open, holding one of the four places.
+    let f = pool_fx(2);
+    f.call("define", json!({ "source": SPIN })).unwrap();
+    let h = Halt::new();
+    h.request();
+    let r = f
+        .call_halt("debug_start", json!({ "expr": "(g 1)" }), h)
+        .unwrap();
+    assert_eq!(r["ended"], true, "{r}");
+    let id = r["session"].clone();
+    let err = f
+        .call("debug_frames", json!({ "session": id }))
+        .unwrap_err();
+    assert_eq!(err[0].code, "debug.ended", "{err:?}");
+    assert!(err[0].message.contains("cancelled"), "{}", err[0].message);
+    // An uncancelled start keeps its session.
+    let r = f.call("debug_start", json!({ "expr": "(g 1)" })).unwrap();
+    assert!(r.get("ended").is_none(), "{r}");
+    f.call("debug_frames", json!({ "session": r["session"] }))
+        .unwrap();
+}

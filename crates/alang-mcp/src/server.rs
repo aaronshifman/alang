@@ -87,7 +87,7 @@ Workflow:
      `debug_eval {frame, expr}` (pure only: io/async are refused, `debug.eval_effect`; exn, div and st on its own refs are fine), `debug_end`. Faults, in eval too, name their location and a backtrace. Any change to the codebase makes open sessions stale (`debug.stale`).
   Explore with `ls`, `view`, `find` (by type, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (pass `seed` to re-run; `exhaustive: true` re-checks passes on every input by size until time runs out: use it on properties you rely on; `unchecked` = out of time or blocked by `todo`).
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
-Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval and debug runs, which run off the queue: each sees the codebase as of its arrival, and other calls don't wait for it. Pipelined requests may run in any order, so wait for each reply before the next. Each error is structured:
+Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval and debug runs, which run off the queue: each sees the codebase as of its arrival at the server, and other calls don't wait for it. Pipelined requests may reach the server in any order, so wait for a reply before sending a call that depends on it. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
   Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
 
@@ -101,7 +101,7 @@ macro_rules! one_at_a_time {
 /// The note on ordering that ends the description of a tool that runs off the worker (C5 plan).
 macro_rules! off_the_queue {
     () => {
-        " It runs off the queue: other calls proceed meanwhile, and it sees the codebase as of its arrival (later changes don't affect it). Cancelling the request stops its run (a debug session pauses instead, still usable)."
+        " It runs off the queue: other calls proceed meanwhile, and it sees the codebase as of its arrival (a later change doesn't alter a run in progress; it does make an open debug session stale). Cancelling the request stops its run (a debug step or eval pauses the session instead, still usable; a cancelled `debug_start` ends its session)."
     };
 }
 

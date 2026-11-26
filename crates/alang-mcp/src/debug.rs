@@ -200,6 +200,8 @@ const IDLE_END: &str = "it was idle for 10 minutes";
 const STALE: &str = "the codebase changed since it started";
 const FINISHED: &str = "its program finished";
 const ENDED: &str = "it was ended with `debug_end`";
+/// A `debug_start` whose request was cancelled: its reply, with the id, never reached the client.
+const CANCELLED: &str = "the `debug_start` that started it was cancelled";
 /// A step after a fault that ends the run (the session is still open for inspection).
 const FINAL: &str = "its run ended with a final fault; `debug_frames` and `debug_eval` still work until `debug_end`";
 
@@ -527,7 +529,8 @@ fn prepare_start(
 }
 
 /// Prepares the session on the worker and registers it, busy; its run to the first stop
-/// happens off the worker (C5 plan, A7). A cancellation interrupts that run.
+/// happens off the worker (C5 plan, A7). A cancellation interrupts that run, and then ends the
+/// session on the worker: a cancelled request's reply is dropped, so no one knows its id.
 pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
     let cell = Cell::new();
     let (start, entry) = match prepare_start(st, &p, &cell.interrupt) {
@@ -559,7 +562,15 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
             "max_steps": config.max_steps,
             "timeout_ms": config.timeout.as_millis() as u64,
         });
-        Done::Reply(Ok(out))
+        if !halt.is_requested() {
+            return Done::Reply(Ok(out));
+        }
+        // Retired, not just ended: a later call on the id says why.
+        Done::OnWorker(Box::new(move |st| {
+            st.debug.retire(id, CANCELLED);
+            out["ended"] = json!(true);
+            Ok(out)
+        }))
     }))
 }
 

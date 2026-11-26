@@ -1,6 +1,7 @@
 //! The tools, as pure functions from parameters to JSON. Each runs on the worker with the
 //! codebase in hand; `route` maps a tool name and raw JSON input to one of them, and logs the
-//! call. `eval` answers later: it prepares on the worker and runs on the pool.
+//! call. `eval`, `debug_start`, `debug_step` and `debug_eval` answer later: each prepares on the
+//! worker and runs off it (`eval` on the pool, a debug command on its session's thread).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -748,6 +749,7 @@ pub fn eval(st: &mut State, p: EvalParams, halt: &Halt) -> Answer {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
+    let capped = Capped::of(&p);
     let (slots, halt) = (st.pool.slots().clone(), halt.clone());
     Answer::Later(Box::new(move || {
         let Some(_slot) = slots.acquire(&halt) else {
@@ -758,9 +760,45 @@ pub fn eval(st: &mut State, p: EvalParams, halt: &Halt) -> Answer {
         };
         match prepared.run(None) {
             Ok(e) => Done::Reply(Ok(eval_json(&e, seed))),
-            Err(failed) => Done::OnWorker(Box::new(move |st| Err(failed.locate(&st.cb)))),
+            Err(failed) => {
+                Done::OnWorker(Box::new(move |st| Err(capped.note(failed.locate(&st.cb)))))
+            }
         }
     }))
+}
+
+/// Which of an eval's requested limits were clamped to their caps (C5 B7).
+#[derive(Clone, Copy, Default)]
+struct Capped {
+    steps: bool,
+    time: bool,
+}
+
+impl Capped {
+    fn of(p: &EvalParams) -> Capped {
+        Capped {
+            steps: p.max_steps.is_some_and(|n| n > MAX_STEPS),
+            time: p.timeout_ms.is_some_and(|n| n > MAX_TIMEOUT_MS),
+        }
+    }
+
+    /// `ds`, with a note on the cap leading the hint of a budget or timeout fault whose limit
+    /// was clamped: the agent asked for more than it got. Any hint already there (a backtrace,
+    /// the output before the fault) follows, so the output stays last.
+    fn note(self, mut ds: Vec<Diagnostic>) -> Vec<Diagnostic> {
+        for d in &mut ds {
+            let note = match d.code.as_str() {
+                "eval.budget_exceeded" if self.steps => format!("max_steps is at most {MAX_STEPS}"),
+                "eval.timeout" if self.time => format!("timeout_ms is at most {MAX_TIMEOUT_MS}"),
+                _ => continue,
+            };
+            d.hint = Some(match d.hint.take() {
+                Some(h) => format!("{note}\n\n{h}"),
+                None => note,
+            });
+        }
+        ds
+    }
 }
 
 /// `eval`'s config, from its parameters and `halt`, and its prepared program; and the seed, if
@@ -1201,8 +1239,9 @@ impl Call {
     }
 }
 
-/// Runs the tool `tool` on `input` as the server does: a short tool replies at once; `eval`
-/// prepares here and hands its run to the pool (C5 plan A1). `halt` is the request's
+/// Runs the tool `tool` on `input` as the server does: a short tool replies at once; `eval`,
+/// `debug_start`, `debug_step` and `debug_eval` prepare here and hand their run off the worker
+/// (C5 plan A1: `eval` to the pool, a debug command to its session). `halt` is the request's
 /// cancellation. Each call takes the next `seq`, and is logged when its reply is final (A8): a
 /// pooled reply on its pool thread, a last step on the worker after it runs (B6). A panic in
 /// the tool, its pooled work or its last step becomes an `internal` error, logged like any
@@ -1353,6 +1392,48 @@ mod tests {
         assert_eq!((c.max_steps, c.timeout), (d.max_steps, d.timeout));
         let c = limits(Some(7), Some(300), Config::default());
         assert_eq!((c.max_steps, c.timeout), (7, Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn a_clamped_limit_is_noted_on_its_fault() {
+        // Running into either cap for real takes too long (a minute, or a billion steps).
+        let p = |max_steps, timeout_ms| EvalParams {
+            expr: String::new(),
+            max_steps,
+            timeout_ms,
+            seed: None,
+            clock: None,
+        };
+        let faults = || {
+            vec![
+                Diagnostic::new("eval.budget_exceeded", "out of steps")
+                    .hint("in f\n\noutput before the fault:\nhi\n"),
+                Diagnostic::new("eval.timeout", "out of time"),
+                Diagnostic::new("eval.division_by_zero", "boom"),
+            ]
+        };
+        let hints = |c: Capped| -> Vec<Option<String>> {
+            c.note(faults()).into_iter().map(|d| d.hint).collect()
+        };
+        let both = hints(Capped::of(&p(
+            Some(MAX_STEPS + 1),
+            Some(MAX_TIMEOUT_MS + 1),
+        )));
+        assert_eq!(
+            both,
+            [
+                Some(
+                    "max_steps is at most 1000000000\n\nin f\n\noutput before the fault:\nhi\n"
+                        .to_string()
+                ),
+                Some("timeout_ms is at most 60000".to_string()),
+                None,
+            ]
+        );
+        // At the cap, or not asked for, nothing was clamped.
+        let none = hints(Capped::of(&p(Some(MAX_STEPS), None)));
+        let plain: Vec<_> = faults().into_iter().map(|d| d.hint).collect();
+        assert_eq!(none, plain);
     }
 
     #[test]

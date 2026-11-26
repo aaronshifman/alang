@@ -802,8 +802,10 @@ fn pipelined_evals_snapshots_and_a_cancellation() {
     // 2. A slow eval on the real clock, then (without waiting for it) an update and a view.
     // The pool runs the eval off the worker, so the worker answers the other two meanwhile.
     // rmcp hands each request to its own task, so requests sent back to back may reach the
-    // worker in either order (`seq` records the order they did): short gaps keep these three
-    // in send order.
+    // worker in either order (`seq` records the order they did). The gaps make send order
+    // likely, but under load it isn't guaranteed, so nothing below depends on it: each result
+    // is checked against the order the log's `seq` says the three arrived in.
+    let pipelined = s.calls.len();
     let gap = || std::thread::sleep(Duration::from_millis(300));
     s.send_call(
         10,
@@ -815,17 +817,37 @@ fn pipelined_evals_snapshots_and_a_cancellation() {
     gap();
     s.send_call(12, "view", json!({ "name": "x" }));
 
-    // 3. 11 and 12 answer before 10, and 10 sees `x` as it was when it arrived.
+    // 3. 11 and 12 answer before 10 (in either order: 10 sleeps 3 s of real time), and each
+    // sees `x` as it was when it arrived.
     let got = s.replies_until(10);
-    let ids: Vec<&Value> = got.iter().map(|m| &m["id"]).collect();
-    assert_eq!(ids, [&json!(11), &json!(12), &json!(10)], "{got:?}");
-    assert_eq!(body(&got[0])["errors"], json!([]), "{got:?}");
-    let view = body(&got[1]);
+    let mut ids: Vec<u64> = got.iter().map(|m| m["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids.pop(), Some(10), "{got:?}");
+    ids.sort();
+    assert_eq!(ids, [11, 12], "{got:?}");
+    let by_id = |id: u64| body(got.iter().find(|m| m["id"] == json!(id)).unwrap());
+    assert_eq!(by_id(11)["errors"], json!([]), "{got:?}");
+    // Each call is logged before its reply is sent, so the three are in the log by now.
+    let log = std::fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
+    let seq = |tool: &str| -> u64 {
+        log.lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|l| l["tool"] == tool)
+            .unwrap_or_else(|| panic!("no {tool} in {log}"))["seq"]
+            .as_u64()
+            .unwrap()
+    };
+    let updated = seq("update");
+    let x_then = |seq: u64| if seq > updated { "2" } else { "1" };
+    let view = by_id(12);
     assert_eq!(view["errors"], json!([]), "{view}");
-    assert_eq!(view["ok"]["source"], "(def x 2)", "{view}");
-    let slow = body(&got[2]);
+    assert_eq!(
+        view["ok"]["source"],
+        format!("(def x {})", x_then(seq("view"))),
+        "{view} {log}"
+    );
+    let slow = by_id(10);
     assert_eq!(slow["errors"], json!([]), "{slow}");
-    assert_eq!(slow["ok"]["value"], "1", "{slow}");
+    assert_eq!(slow["ok"]["value"], x_then(seq("eval")), "{slow} {log}");
     s.next_id = 100;
     assert_eq!(s.ok("eval", json!({ "expr": "x" }))["value"], "2");
 
@@ -871,7 +893,8 @@ fn pipelined_evals_snapshots_and_a_cancellation() {
     };
     assert_eq!(status.code(), Some(0));
 
-    // One line per call, the cancelled eval included; by `seq`, the calls in send order.
+    // One line per call, the cancelled eval included; by `seq`, the calls in send order (but
+    // for the three pipelined ones, in the order they arrived).
     let log = std::fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
     let mut lines: Vec<Value> = log
         .lines()
@@ -885,7 +908,10 @@ fn pipelined_evals_snapshots_and_a_cancellation() {
     assert_eq!(cancelled.len(), 1, "{log}");
     assert_eq!(cancelled[0]["tool"], "eval", "{log}");
     lines.sort_by_key(|l| l["seq"].as_u64().unwrap_or_else(|| panic!("no seq: {l}")));
-    let tools: Vec<&str> = lines.iter().map(|l| l["tool"].as_str().unwrap()).collect();
-    assert_eq!(tools, s.calls, "{log}");
+    let mut tools: Vec<&str> = lines.iter().map(|l| l["tool"].as_str().unwrap()).collect();
+    let mut calls: Vec<&str> = s.calls.iter().map(String::as_str).collect();
+    tools[pipelined..pipelined + 3].sort();
+    calls[pipelined..pipelined + 3].sort();
+    assert_eq!(tools, calls, "{log}");
     let _ = std::fs::remove_dir_all(&dir);
 }

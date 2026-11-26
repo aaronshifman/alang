@@ -368,6 +368,25 @@ fn operations_and_laws_share_names_with_definitions() {
 }
 
 #[test]
+fn a_law_and_an_operation_of_the_same_name_in_one_batch_are_refused() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let e = cb
+        .define(&format!("{STATE}\n(law put (eq 1 1))"))
+        .unwrap_err();
+    assert_eq!(e[0].code, "store.name_exists", "{e:?}");
+    assert!(cb.view("State").is_err(), "nothing was defined");
+}
+
+#[test]
+fn a_namespaced_law_does_not_clash_with_an_operation_of_another_namespace() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("(namespace b)\n{STATE}")).unwrap();
+    cb.define("(namespace a)\n(law put (eq 1 1))").unwrap();
+    assert!(cb.view("a.put").is_ok());
+    assert!(cb.view("b.State").is_ok());
+}
+
+#[test]
 fn moving_operations_onto_taken_names_is_refused() {
     let setup = |extra: &str| {
         let mut cb = Codebase::open_in_memory().unwrap();

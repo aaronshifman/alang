@@ -763,7 +763,6 @@ pub(crate) fn spec_display(
     Ok(spec_form(conn, target)?.map(|s| display_source(scope, target, &Form::Spec(s))))
 }
 
-/// Rejects spec and law forms whose names are taken, in the codebase or earlier in the batch.
 /// The operations of the stored effects and of the effects in `code`, by full name.
 fn op_names(conn: &Connection, code: &[TopLevel]) -> DbResult<Vec<String>> {
     let mut out = Vec::new();
@@ -780,6 +779,7 @@ fn op_names(conn: &Connection, code: &[TopLevel]) -> DbResult<Vec<String>> {
     Ok(out)
 }
 
+/// Rejects spec and law forms whose names are taken, in the codebase or earlier in the batch.
 pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLevel]) -> Res<()> {
     let mut errs = Vec::new();
     let mut seen: Vec<(Kind, &str)> = Vec::new();
@@ -805,6 +805,12 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             _ => None,
         })
         .collect();
+    // Operations share the term namespace with definitions, and so with laws (H4).
+    let ops = if batch_laws.is_empty() {
+        Vec::new()
+    } else {
+        op_names(conn, code).map_err(|d| vec![d])?
+    };
     let builtins = Env::new().builtins;
     for f in forms {
         let (kind, name) = match f {
@@ -866,13 +872,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             );
             continue;
         }
-        // Operations share the term namespace with definitions, and so with laws (H4).
-        if kind == Kind::Law
-            && (op_names(conn, code)
-                .map_err(|d| vec![d])?
-                .iter()
-                .any(|o| o == name))
-        {
+        if kind == Kind::Law && ops.iter().any(|o| o == name) {
             errs.push(
                 Diagnostic::new(
                     "store.name_exists",

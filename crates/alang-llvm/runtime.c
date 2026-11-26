@@ -532,14 +532,17 @@ W rt_field(int32_t fid, W o, int64_t i) {
 }
 
 static void *cont_fn(int32_t fid);
+/* rt_closure_fn's other cases, out of line, so that its closure path stays a leaf with no frame,
+ * as before V7: every call of a closure goes through it (H34, H36). */
+static __attribute__((noinline, cold)) void *closure_fn_slow(int32_t fid, W c) {
+    if (IS_PTR(c) && HDR(c)->tag == T_CONT) return cont_fn(fid);
+    INTERNAL(fid, "calling a non-closure");
+}
 /* The function to call `c` with: a closure's own (tested first), or alang_resume for a
  * continuation (H34). */
 void *rt_closure_fn(int32_t fid, W c) {
-    if (IS_PTR(c)) {
-        if (HDR(c)->tag == T_CLOSURE) return AS(Clo, c)->fn;
-        if (HDR(c)->tag == T_CONT) return cont_fn(fid);
-    }
-    INTERNAL(fid, "calling a non-closure");
+    if (__builtin_expect(IS_PTR(c) && HDR(c)->tag == T_CLOSURE, 1)) return AS(Clo, c)->fn;
+    return closure_fn_slow(fid, c);
 }
 
 int64_t rt_ctor_tag(int32_t fid, W w) {
@@ -862,14 +865,13 @@ static int dq_empty(Deque *q) {
  * worker threads (ALANG_THREADS, default: the number of cores). The OS main thread only starts
  * the workers and waits for the root to retire. */
 
-/* One of a task's fibers (V7, H34): its own (Task.main), or a handled body's (Handler.body). */
+/* One of a task's fibers (V7, H34): its own (Task.main), or a handled body's (Handler.body).
+ * Kept small, without padding: it is part of every Task (H36). */
 typedef struct Fiber {
-    Stack *stack;                 /* a body's stack (a task's own is Task.stack) */
-    void *sp;                     /* a body's initial context */
-    uintptr_t catch_fp;           /* run_task's or body_run's frame: where an unwind of it stops */
     struct _Unwind_Exception exc; /* each fiber unwinds with its own */
-    int dropping;                 /* unwinding for a drop: DROP_DROP or DROP_ABANDON (H29) */
+    uintptr_t catch_fp;           /* run_task's or body_run's frame: where an unwind of it stops */
     void *tsan;                   /* its TSan fiber (NULL without TSan) */
+    int dropping;                 /* unwinding for a drop: DROP_DROP or DROP_ABANDON (H29) */
 } Fiber;
 /* A drop unwinds a dropped continuation's body in its owner (DROP_DROP); a drop whose owner has
  * ended abandons it in place (DROP_ABANDON): nothing drains or waits (H29). */
@@ -885,6 +887,8 @@ typedef struct Handler {
     W ret;                   /* owned return clause, or 0 (the identity) */
     W body_thunk;            /* owned until body_run applies it */
     Fiber body;              /* the body's fiber */
+    Stack *stack;            /* the body fiber's stack */
+    void *sp;                /* the body fiber's initial context */
     void **side;
     struct Handler *parent;  /* the next handler out while attached */
     int status;              /* H_RETURN, H_PERFORM, H_UNWOUND, H_DROPPED */
@@ -915,8 +919,10 @@ struct Task {
     Stack *stack;          /* NULL until the task first runs */
     uint64_t id;           /* the root is 0 */
     int32_t lock_depth;    /* with-mutex nesting (§4.4) */
+    int32_t resume_fid;    /* V7: the function that called a continuation (rt_closure_fn) */
     const char *wait_what; /* while parked: what for, and where (deadlock reports) */
     int32_t wait_fid;
+    Lock dlock;            /* V7: guards drops and ended: other tasks queue drops on a live owner */
     Task *wnext;           /* wait-queue link, under that queue's lock */
     WaitQ *inq;            /* the wait queue it is on, or NULL (under that queue's lock) */
     Task *rnext;           /* injection-queue link, under sched_mx: a lockless wake (cancel)
@@ -929,6 +935,7 @@ struct Task {
     W receiving;           /* the channel it is registered on as a receiver, or 0 */
     Task *gnext, *gprev;   /* its group's running tasks (ScopeO.kids), under the group's lock */
     int gidx;              /* its index in its group (a race's 0 or 1), for ScopeO.first */
+    int ended;             /* V7: its last drop has run: later drops of its continuations abandon */
     W thunk;               /* owned until the task starts */
     W handle;              /* owned TaskO */
     W scope;               /* owned ScopeO it was spawned into */
@@ -937,18 +944,20 @@ struct Task {
     int32_t site;          /* fid of the spawn, for fault messages */
     Task *anext, *aprev;   /* the live-task list, in spawn order, under tasks_lock */
     int unw;               /* UNW_NONE, or what it is unwinding with */
+    int captured;          /* V7: it has owned a continuation: other tasks may queue drops on it */
     Fault *fault;          /* UNW_FAULT's payload (owned) */
     W result;              /* a spawned task's value, owned until published */
-    /* V7 (H34). The scheduler saves whichever fiber the task is on in `sp`. */
-    Fiber main;            /* its own fiber (its TSan fiber while it has a stack) */
+    /* V7 (H34). The scheduler saves whichever fiber the task is on in `sp`. The V7 ints sit in
+     * the padding above: a Task past 320 bytes makes spawning measurably slower (H36). */
     Fiber *fib;            /* the fiber it runs on */
+    Fiber main;            /* its own fiber (its TSan fiber while it has a stack) */
     Handler *handlers;     /* the attached handlers, innermost first */
     ContO *_Atomic drops;  /* dropped continuations to unwind at its next drop point (H29) */
     ContO *drops_tail;
-    Lock dlock;            /* guards drops and ended: other tasks queue drops on a live owner */
-    int ended;             /* its last drop has run: later drops of its continuations abandon */
-    int32_t resume_fid;    /* the function that called a continuation (rt_closure_fn) */
 };
+#if defined(__APPLE__) && defined(__LP64__)
+_Static_assert(sizeof(Task) <= 320, "a Task past 320 bytes makes spawning measurably slower (H36)");
+#endif
 enum { UNW_NONE, UNW_CANCEL, UNW_FAULT };
 /* Wait queues, each under the lock of what it waits on. */
 static void wq_push(WaitQ *q, Task *t) {
@@ -1310,7 +1319,11 @@ static Fault *root_fault; /* the root's fault, reported by run_to_end once every
  * outcome is published and it switches out for good. A drop queued after `ended` is set is
  * abandoned by whichever task drops it (H29, the ended-owner case). */
 __attribute__((noreturn)) static void fiber_end(Task *t) {
-    for (;;) {
+    /* Only a task that has owned a continuation can have drops queued by another task, or have
+     * `ended` read by one (cont_zero): one that never did skips the lock (code without handlers
+     * pays nothing here, H36). Its own queue (an abandon it dropped) is checked without the lock:
+     * only it writes that. */
+    for (; t->captured || atomic_load_explicit(&t->drops, memory_order_relaxed);) {
         run_drops(t);
         t = cur_task(); /* a drop may have parked (A14) */
         lock(&t->dlock);
@@ -1474,8 +1487,10 @@ void rt_fault(int32_t fid, const char *code, const char *fmt, ...) {
 static void yield_point(int32_t fid) {
     Task *t = cur_task();
     if (!t) return;
-    if (run_drops(t)) raise_unwind(cur_task());
-    t = cur_task();
+    if (atomic_load_explicit(&t->drops, memory_order_relaxed)) {
+        if (run_drops(t)) raise_unwind(cur_task());
+        t = cur_task(); /* a drop may have parked (A14) */
+    }
     if (t->lock_depth > 0)
         rt_fault(fid, "mutex.yield_while_locked",
                  "a with-mutex callback reached a yield point (IO, sleep, yield, await, send, recv, "
@@ -2199,7 +2214,7 @@ static void handler_free(Handler *h) {
     for (int64_t i = 0; i < h->nargs; i++) rt_dec(h->args[i]);
     free(h->args);
     if (h->k) rt_dec(h->k);
-    body_stack_put(h->body.stack);
+    body_stack_put(h->stack);
 #ifdef ALANG_TSAN
     __tsan_destroy_fiber(h->body.tsan);
 #endif
@@ -2295,7 +2310,7 @@ static __attribute__((noinline)) void body_run(Handler *h) {
     Task *t = cur_task();
     h->status = H_RETURN;
     h->value = v;
-    to_side(t, h, &h->body.sp);
+    to_side(t, h, &h->sp);
 }
 void body_main(void *arg) {
     body_run(arg);
@@ -2310,7 +2325,7 @@ __attribute__((noreturn)) static void body_unwound(Handler *h) {
         t = cur_task();
     }
     h->status = h->body.dropping ? H_DROPPED : H_UNWOUND;
-    to_side(t, h, &h->body.sp);
+    to_side(t, h, &h->sp);
     abort(); /* an unwound body is never resumed */
 }
 
@@ -2335,8 +2350,8 @@ Handler *rt_handle_enter(int32_t fid, int64_t effect, W body, W *cl, int64_t n, 
     h->clauses = c;
     h->ret = ret;
     h->body_thunk = body;
-    h->body.stack = body_stack_get(t, fid);
-    h->body.sp = fiber_init(h->body.stack, h, body_start);
+    h->stack = body_stack_get(t, fid);
+    h->sp = fiber_init(h->stack, h, body_start);
 #ifdef ALANG_TSAN
     h->body.tsan = __tsan_create_fiber(0);
 #endif
@@ -2345,7 +2360,7 @@ Handler *rt_handle_enter(int32_t fid, int64_t effect, W body, W *cl, int64_t n, 
     t->handlers = h;
     h->side = &here;
     t->fib = &h->body;
-    switch_to(&here, h->body.sp, h->body.tsan);
+    switch_to(&here, h->sp, h->body.tsan);
     return h;
 }
 
@@ -2374,6 +2389,7 @@ W rt_perform(int32_t fid, int64_t effect, int64_t index, int64_t n, W *args) {
     k->outer = h;
     k->inner = t->handlers;
     k->owner = t;
+    t->captured = 1;
     atomic_fetch_add(&t->refs, 1);
     k->sp = NULL;
     k->state = K_SUSPENDED;

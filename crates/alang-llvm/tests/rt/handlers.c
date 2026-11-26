@@ -118,7 +118,7 @@ int main(void) {
     Handler *h = rt_handle_enter(0, 0, mk_fn(body_ret), clauses1(), 1, 0);
     CHECK(rt_status(h) == H_RETURN);
     CHECK(tk.handlers == NULL && tk.fib == &tk.main);
-    Stack *s1 = h->body.stack;
+    Stack *s1 = h->stack;
     CHECK(rt_take_ret(h) == 0);
     CHECK(rt_take_return(h) == mk_int(7));
     CHECK(wk.nbody == 1 && wk.body_stacks == s1);
@@ -126,7 +126,7 @@ int main(void) {
     /* 2, and 5: the cached stack is reused */
     W cl[1] = { mk_fn(clause_arg) };
     h = rt_handle_enter(0, 0, mk_fn(body_perf), cl, 1, 0);
-    CHECK(h->body.stack == s1 && wk.nbody == 0);
+    CHECK(h->stack == s1 && wk.nbody == 0);
     CHECK(rt_status(h) == H_PERFORM && h->index == 0 && h->nargs == 1 && h->args[0] == mk_int(5));
     CHECK(tk.handlers == NULL && tk.fib == &tk.main); /* detached */
     W k = rt_take_k(h);

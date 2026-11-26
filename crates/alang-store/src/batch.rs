@@ -53,29 +53,6 @@ pub enum HashError {
 pub(crate) const DUPLICATE_EFFECT_HINT: &str =
     "they are the same effect by content: use one name, or make their operations differ";
 
-/// A resolver that records the effect names it resolves, so `hash_batch` can check that the
-/// effects a batch mentions are distinct by hash (H25).
-struct Recording<'a> {
-    inner: &'a dyn Resolve,
-    effects: RefCell<BTreeMap<String, Hash>>,
-}
-
-impl Resolve for Recording<'_> {
-    fn data(&self, name: &str) -> Option<(Hash, u32)> {
-        self.inner.data(name)
-    }
-
-    fn term(&self, name: &str) -> Option<(Hash, u32)> {
-        self.inner.term(name)
-    }
-
-    fn effect(&self, name: &str) -> Option<Hash> {
-        let h = self.inner.effect(name)?;
-        self.effects.borrow_mut().insert(name.to_string(), h);
-        Some(h)
-    }
-}
-
 /// Fails if two of `names` share a hash (H25).
 fn distinct_effects<'a>(
     names: impl IntoIterator<Item = (&'a String, &'a Hash)>,
@@ -117,11 +94,10 @@ pub fn hash_batch(
     forms: &[TopLevel],
     external: &dyn Resolve,
 ) -> Result<HashedBatch, HashError> {
-    let recording = Recording {
-        inner: external,
-        effects: RefCell::new(BTreeMap::new()),
-    };
-    let external: &dyn Resolve = &recording;
+    // Every effect name a user resolves: definitions, data fields and other effects'
+    // operations (an effect's declaration never names itself, H4). Two of them with one hash
+    // are refused (H25); twins the batch defines but no user mentions together are fine.
+    let mentioned: RefCell<BTreeMap<String, Hash>> = RefCell::new(BTreeMap::new());
     let data_names: Vec<String> = forms
         .iter()
         .filter_map(|f| match f {
@@ -189,6 +165,7 @@ pub fn hash_batch(
                 data: &data_map,
                 terms: &term_map_empty,
                 effects: &effect_map,
+                mentioned: &mentioned,
                 external,
             };
             let (hash, bytes) = hash_effect(&effect_to_hir(&ctx, info)?);
@@ -205,6 +182,7 @@ pub fn hash_batch(
                 data: &data_map,
                 terms: &term_map_empty,
                 effects: &effect_map,
+                mentioned: &mentioned,
                 external,
             };
             names
@@ -224,14 +202,6 @@ pub fn hash_batch(
         }
         data_groups.push(group);
     }
-
-    // Effects the batch defines are defined together, so they must differ by hash (H25).
-    distinct_effects(
-        effect_names
-            .iter()
-            .map(|n| (n, &effect_map[n]))
-            .chain(recording.effects.borrow().iter()),
-    )?;
 
     // Definitions, likewise.
     let term_names: Vec<String> = checked.defs.iter().map(|d| d.name.clone()).collect();
@@ -259,6 +229,7 @@ pub fn hash_batch(
                 data: &data_map,
                 terms: &term_map,
                 effects: &effect_map,
+                mentioned: &mentioned,
                 external,
             };
             members_idx
@@ -273,13 +244,7 @@ pub fn hash_batch(
         term_groups.push(group);
     }
 
-    // ... and so must every effect it mentions (H25).
-    distinct_effects(
-        effect_names
-            .iter()
-            .map(|n| (n, &effect_map[n]))
-            .chain(recording.effects.borrow().iter()),
-    )?;
+    distinct_effects(mentioned.borrow().iter())?;
 
     Ok(HashedBatch {
         data_names: data_names

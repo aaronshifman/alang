@@ -39,6 +39,7 @@ fn prelude() -> &'static Prelude {
             data: &none,
             terms: &none,
             effects: &HashMap::new(),
+            mentioned: &Default::default(),
             external: &NoExternal,
         };
         let infos: Vec<_> = PRELUDE

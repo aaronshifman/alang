@@ -505,13 +505,17 @@ fn two_names_of_one_effect_used_together_are_refused() {
 }
 
 #[test]
-fn two_names_of_one_effect_defined_together_are_refused() {
-    // Defining both in one batch counts as mentioning them together, used or not.
-    assert_eq!(
-        hash_err(TWO_ASKS, &Env::new(), &NoExternal),
-        duplicate("Ask", "geo.Ask")
-    );
-    let src = format!("{TWO_ASKS}(def one (fn () (ask)))");
+fn twins_defined_together_without_a_user_of_both_share_one_hash() {
+    // Defining both is not a use (H25, as amended): import defines every effect together.
+    for src in [
+        TWO_ASKS.to_string(),
+        format!("{TWO_ASKS}(def one (fn () (ask)))"),
+    ] {
+        let b = hash(&src);
+        assert_eq!(effect(&b, "Ask"), effect(&b, "geo.Ask"), "{src}");
+    }
+    // Users across the batch count together: one def per twin is refused.
+    let src = format!("{TWO_ASKS}(def one (fn () (ask)))\n(def other (fn () (geo.ask)))");
     assert_eq!(
         hash_err(&src, &Env::new(), &NoExternal),
         duplicate("Ask", "geo.Ask")
@@ -519,7 +523,24 @@ fn two_names_of_one_effect_defined_together_are_refused() {
 }
 
 #[test]
-fn an_effect_defined_beside_its_twin_from_outside_is_refused() {
+fn a_data_field_or_an_operation_that_mentions_both_twins_is_refused() {
+    let field = format!("{TWO_ASKS}(data D (D (-> Int (! [Ask geo.Ask] Int))))");
+    assert_eq!(
+        hash_err(&field, &Env::new(), &NoExternal),
+        duplicate("Ask", "geo.Ask")
+    );
+    let op = format!(
+        "{TWO_ASKS}(data (H e) (H (-> Int (! e Int))))\n\
+         (effect Both (both : (-> (H [Ask geo.Ask]) Int)))"
+    );
+    assert_eq!(
+        hash_err(&op, &Env::new(), &NoExternal),
+        duplicate("Ask", "geo.Ask")
+    );
+}
+
+#[test]
+fn a_twin_defined_beside_one_from_outside_counts_only_when_both_are_used() {
     let first_forms = parse_program(ASK).unwrap();
     let first_checked = check_program(&Env::new(), &first_forms).unwrap();
     let first = hash_batch(&first_checked, &first_forms, &NoExternal).unwrap();
@@ -532,10 +553,8 @@ fn an_effect_defined_beside_its_twin_from_outside_is_refused() {
         hash_err(src, &first_checked.env, &ext),
         duplicate("Ask", "geo.Ask")
     );
-    // Defining one and mentioning only its outside twin is still "together".
+    // The defined twin is not mentioned by any user: accepted.
     let src = "(effect geo.Ask (geo.ask : (-> Int)))\n(def one (fn () (ask)))";
-    assert_eq!(
-        hash_err(src, &first_checked.env, &ext),
-        duplicate("Ask", "geo.Ask")
-    );
+    let b = hash_with(src, &first_checked.env, &ext);
+    assert_eq!(effect(&b, "geo.Ask"), effect(&first, "Ask"));
 }

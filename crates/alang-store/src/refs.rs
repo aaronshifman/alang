@@ -228,9 +228,14 @@ pub(crate) fn normalize_ty(t: &HTy, group: Hash, map: &HashMap<MemberRef, Member
         ),
         // An effect is member 0 of its own group; `map` may move it to a new version.
         HTy::Row(ls, user, tail) => {
-            let mut user: Vec<HLabel> = user
-                .iter()
-                .map(|l| HLabel {
+            // Two labels that `map` makes one effect merge when their arguments agree (H25),
+            // wherever they are in the row (`HTy` isn't `Ord`, so not by sorting). Ones that
+            // don't are both kept: this function has no error path, and its result is only
+            // compared, never encoded, so the old and new versions then compare unequal and the
+            // change is treated as a real one.
+            let mut merged: Vec<HLabel> = Vec::new();
+            for l in user {
+                let l = HLabel {
                     effect: map
                         .get(&MemberRef {
                             hash: l.effect,
@@ -238,14 +243,13 @@ pub(crate) fn normalize_ty(t: &HTy, group: Hash, map: &HashMap<MemberRef, Member
                         })
                         .map_or(l.effect, |m| m.hash),
                     args: l.args.iter().map(|a| normalize_ty(a, group, map)).collect(),
-                })
-                .collect();
-            user.sort_by_key(|l| l.effect);
-            // Two labels that `map` makes one effect merge when their arguments agree (H25).
-            // Ones that don't are both kept: this function has no error path, and its result is
-            // only compared, never encoded, so the old and new versions then compare unequal
-            // and the change is treated as a real one.
-            user.dedup();
+                };
+                if !merged.contains(&l) {
+                    merged.push(l);
+                }
+            }
+            merged.sort_by_key(|l| l.effect);
+            let user = merged;
             HTy::Row(
                 ls.clone(),
                 user,
@@ -433,6 +437,25 @@ mod tests {
         assert_eq!(
             term_effect_refs(&def, g).into_iter().collect::<Vec<_>>(),
             vec![e1, e2]
+        );
+    }
+
+    #[test]
+    fn normalization_merges_equal_labels_anywhere_in_a_row() {
+        let (a, b) = (Hash([1; 32]), Hash([2; 32]));
+        let l = |e, i| HLabel {
+            effect: e,
+            args: vec![HTy::Gen(i)],
+        };
+        // `b` becomes `a`: [A(x), A(y), A(x)] merges to [A(x), A(y)].
+        let map: HashMap<MemberRef, MemberRef> =
+            [(MemberRef { hash: b, idx: 0 }, MemberRef { hash: a, idx: 0 })]
+                .into_iter()
+                .collect();
+        let row = HTy::Row(vec![], vec![l(a, 0), l(b, 1), l(b, 0)], None);
+        assert_eq!(
+            normalize_ty(&row, Hash([0; 32]), &map),
+            HTy::Row(vec![], vec![l(a, 0), l(a, 1)], None)
         );
     }
 

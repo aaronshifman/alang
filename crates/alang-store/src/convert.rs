@@ -1,6 +1,7 @@
 //! alang-types' checked forms → the hashed IR: names to references, locals to de Bruijn indices.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 
 use alang_syntax::{last_segment, namespace_of};
 use alang_types::{BUILTIN_TYPES, CPat, CheckedDef, Core, DataInfo, LocalId, Ty, ULabel};
@@ -33,6 +34,9 @@ pub(crate) struct Ctx<'a> {
     pub terms: &'a HashMap<String, (Hash, u32)>,
     /// Effects hashed earlier in this batch.
     pub effects: &'a HashMap<String, Hash>,
+    /// Every effect name resolved so far, with its hash (H25: `hash_batch` checks they are
+    /// distinct by hash).
+    pub mentioned: &'a RefCell<BTreeMap<String, Hash>>,
     pub external: &'a dyn Resolve,
 }
 
@@ -64,14 +68,17 @@ impl Ctx<'_> {
 
     /// An effect is its own group, always hashed before its users (H11): never `Local`.
     fn effect_ref(&self, name: &str) -> R<Hash> {
-        self.effects
+        let h = self
+            .effects
             .get(name)
             .copied()
             .or_else(|| self.external.effect(name))
             .ok_or_else(|| HashError::Unresolved {
                 kind: "effect",
                 name: name.to_string(),
-            })
+            })?;
+        self.mentioned.borrow_mut().insert(name.to_string(), h);
+        Ok(h)
     }
 
     /// User labels, sorted by effect hash (H11). Two names of one effect in one row are

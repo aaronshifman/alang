@@ -381,6 +381,7 @@ fn finish(
         data: &none,
         terms: &none,
         effects: &HashMap::new(),
+        mentioned: &Default::default(),
         external: view,
     };
     let def = ctx

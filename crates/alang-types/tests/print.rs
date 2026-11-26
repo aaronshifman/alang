@@ -128,3 +128,89 @@ fn to_surface_with_params_names_gen() {
     let t = tvs.to_surface_with_params(&field, &["elem".to_string()], &mut Namer::new());
     assert_eq!(type_text(&t), "(List elem)");
 }
+
+/// `[labels | e]`.
+fn row(labels: Labels, e: &Ty) -> Ty {
+    Ty::open_row(labels, e.clone())
+}
+
+#[test]
+fn effectful_multi_argument_arrows_print_flat() {
+    let mut tvs = Tvs::new();
+    let e = tvs.fresh_row(1);
+    let int = Ty::int;
+    let io = Labels::IO;
+    let none = Labels::EMPTY;
+    // A partial application whose row is the full call's, as calling a callback with every
+    // argument infers it.
+    let t = Ty::arrow(int(), row(none, &e), Ty::arrow(int(), row(none, &e), int()));
+    assert_eq!(show(&tvs, &t), "(-> Int Int (! e Int))");
+    // Three arguments, and labels on the last row.
+    let t = Ty::arrow(
+        int(),
+        row(none, &e),
+        Ty::arrow(int(), row(none, &e), Ty::arrow(int(), row(io, &e), int())),
+    );
+    assert_eq!(show(&tvs, &t), "(-> Int Int Int (! [io | e] Int))");
+    // Labels the full call's row has too.
+    let t = Ty::arrow(int(), row(io, &e), Ty::arrow(int(), row(io, &e), int()));
+    assert_eq!(show(&tvs, &t), "(-> Int Int (! [io | e] Int))");
+    // As a callback.
+    let cb = Ty::arrow(int(), row(none, &e), Ty::arrow(int(), row(none, &e), int()));
+    assert_eq!(
+        show(&tvs, &Ty::arrow(cb, row(Labels::EXN, &e), int())),
+        "(-> (-> Int Int (! e Int)) (! [exn | e] Int))"
+    );
+}
+
+#[test]
+fn arrows_whose_partial_application_does_more_stay_curried() {
+    let mut tvs = Tvs::new();
+    let e = tvs.fresh_row(1);
+    let e2 = tvs.fresh_row(1);
+    let int = Ty::int;
+    let none = Labels::EMPTY;
+    // A label only the partial application has.
+    let t = Ty::arrow(
+        int(),
+        row(Labels::IO, &e),
+        Ty::arrow(int(), row(none, &e), int()),
+    );
+    assert_eq!(show(&tvs, &t), "(-> Int (! [io | e] (-> Int (! e Int))))");
+    // A different row variable (shown, as it occurs twice).
+    let t = Ty::arrow(
+        Ty::arrow(int(), row(none, &e2), int()),
+        row(none, &e),
+        Ty::arrow(
+            int(),
+            row(none, &e2),
+            Ty::arrow(int(), row(none, &e), int()),
+        ),
+    );
+    assert_eq!(
+        show(&tvs, &t),
+        "(-> (-> Int (! e Int)) (! e1 (-> Int (! e (-> Int (! e1 Int))))))"
+    );
+    // A closed row.
+    let t = Ty::arrow(
+        int(),
+        Ty::closed_row(Labels::IO),
+        Ty::arrow(int(), Ty::closed_row(Labels::IO), int()),
+    );
+    assert_eq!(show(&tvs, &t), "(-> Int (! [io] (-> Int (! [io] Int))))");
+}
+
+#[test]
+fn exact_printing_still_shows_every_row() {
+    let mut tvs = Tvs::new();
+    let e = tvs.fresh_row(1);
+    let t = Ty::arrow(
+        Ty::int(),
+        row(Labels::EMPTY, &e),
+        Ty::arrow(Ty::int(), row(Labels::EMPTY, &e), Ty::int()),
+    );
+    assert_eq!(
+        type_text(&tvs.to_surface_exact(&t, &mut Namer::new())),
+        "(-> Int (! e (-> Int (! e Int))))"
+    );
+}

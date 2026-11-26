@@ -70,7 +70,8 @@ pub fn type_text(t: &SType) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// For people: row variables that occur once are elided, and so is an empty row.
+    /// For people: row variables that occur once are elided, and so is an empty row; arrows
+    /// flatten across a row that is part of the next arrow's (`within_next`).
     Display,
     /// For round trips through `annotation`: every row is printed.
     Exact,
@@ -102,6 +103,24 @@ fn row_of(e: &Ty) -> (Labels, Option<&Ty>) {
         Ty::Row(l, tail) => (*l, tail.as_deref()),
         t @ (Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_)) => (Labels::EMPTY, Some(t)),
         other => panic!("an arrow's effect is not a row: {other:?}"),
+    }
+}
+
+/// Whether the arrow row `e` is part of the row of the arrow `next` that its arrow returns: the
+/// same tail, and no label `next`'s row lacks. Such an arrow does nothing applied to its arguments
+/// one at a time that it does not do applied to all of them, which is how inference types a
+/// callback called with every argument. Display flattens across it to the multi-argument form
+/// `(-> A B (! ROW C))`, whose partial applications the parser leaves open (holes), just as for a
+/// pure arrow.
+fn within_next(e: &Ty, next: &Ty) -> bool {
+    let Ty::Fun(_, next_e, _) = next else {
+        return false;
+    };
+    match (row_of(e), row_of(next_e)) {
+        ((labels, Some(tail)), (next_labels, Some(next_tail))) => {
+            key_of(tail) == key_of(next_tail) && next_labels.contains(labels)
+        }
+        _ => false,
     }
 }
 
@@ -291,6 +310,10 @@ fn surface_of(t: &Ty, p: &mut Printer) -> SType {
                     unreachable!("the loop only continues on arrows")
                 };
                 args.push(surface_of(a, p));
+                if p.mode == Mode::Display && within_next(e, r) {
+                    cur = r;
+                    continue;
+                }
                 match p.row(e) {
                     None if matches!(**r, Ty::Fun(..)) => cur = r,
                     None => return SType::Fun(args, Box::new(surface_of(r, p))),

@@ -596,3 +596,28 @@ fn a_function_argument_with_too_many_effects_says_so() {
         Some("the function passed here may do [io], but the parameter's type allows only []")
     );
 }
+
+#[test]
+fn callbacks_called_with_every_argument_print_flat() {
+    assert_eq!(
+        types(&format!(
+            "{LIST}(def fold (fn (f acc xs) (match xs ((Nil) acc) ((Cons x r) (fold f (f acc x) r)))))\n\
+             (def loud (fn (f) (let ((u (println \"x\"))) (f 1 2))))\n\
+             (def h : (forall (e) (-> (-> Int Int (! [exn | e] Int)) (! [exn | e] Int))) (fn (f) (f 1 2)))"
+        )),
+        pairs(&[
+            (
+                "fold",
+                "(forall (a b e) (-> (-> a b (! e a)) a (List b) (! e a)))"
+            ),
+            (
+                "loud",
+                "(forall (a e) (-> (-> Int Int (! [io exn | e] a)) (! [io exn | e] a)))"
+            ),
+            (
+                "h",
+                "(forall (e) (-> (-> Int Int (! [exn | e] Int)) (! [exn | e] Int)))"
+            ),
+        ])
+    );
+}

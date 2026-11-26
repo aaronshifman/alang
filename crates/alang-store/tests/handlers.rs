@@ -222,7 +222,7 @@ fn an_annotated_row_may_name_an_alias_of_the_effect_it_performs() {
         .unwrap();
     cb.define("(def g : (-> Unit (! [b.Ask] Int)) (fn () (a.ask)))")
         .unwrap();
-    // The canonical name (the smallest live one) is shown.
+    // The canonical name (outside library mounts, then the smallest) is shown.
     assert_eq!(
         cb.view("g").unwrap().item.type_text,
         "(-> Unit (! [a.Ask] Int))"
@@ -474,6 +474,33 @@ fn renaming_the_canonical_twin_changes_the_display_but_no_hash() {
 }
 
 #[test]
+fn a_users_twin_of_a_library_effect_is_its_canonical_name() {
+    // As for a shared data member (N3's `name_rank`): a name outside every mount wins, though
+    // `lib.q.Ask` sorts before `zz.Ask`.
+    let mut dev = Codebase::open_in_memory().unwrap();
+    dev.define("(namespace q)\n(effect Ask (ask : (-> Int)))\n(def f (fn () (ask)))")
+        .unwrap();
+    let b = dev.pack("q", None, Some("1")).unwrap();
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.install(&b, None, "test").unwrap();
+    assert_eq!(
+        cb.view("lib.q.f").unwrap().item.type_text,
+        "(-> Unit (! [lib.q.Ask] Int))"
+    );
+    cb.define("(namespace zz)\n(effect Ask (ask : (-> Int)))")
+        .unwrap();
+    assert_eq!(
+        cb.view("lib.q.f").unwrap().item.type_text,
+        "(-> Unit (! [zz.Ask] Int))"
+    );
+    cb.define("(def g (fn () (lib.q.ask)))").unwrap();
+    assert_eq!(
+        cb.view("g").unwrap().item.type_text,
+        "(-> Unit (! [zz.Ask] Int))"
+    );
+}
+
+#[test]
 fn aliases_are_one_effect_in_a_data_row_argument() {
     let mut cb = Codebase::open_in_memory().unwrap();
     twins(&mut cb);
@@ -561,28 +588,42 @@ fn an_import_with_a_user_of_both_twins_is_split_and_imports() {
 }
 
 #[test]
-fn a_split_import_whose_second_batch_fails_leaves_nothing() {
-    // H25's known limit: after the split, the rest cannot use the constructors of a data twin
-    // of the first batch that is not the canonical one.
+fn a_split_import_can_use_the_constructors_of_a_data_twin() {
+    // H25's old known limit (2) is gone: since N3 the view aliases a data twin's constructors,
+    // so after the split the rest can build `y.T` with `y.MkT` though `x.T` is canonical.
     let mut cb = Codebase::open_in_memory().unwrap();
-    let groups = cb.group_count().unwrap();
     let texts = split_with_a_data_twin();
     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-    let e = cb.import_batches(&refs).unwrap_err();
-    assert_eq!(e[0].code, "resolve.unknown_ctor", "{e:?}");
-    assert!(e[0].message.contains("y.MkT"), "{}", e[0].message);
+    cb.import_batches(&refs).unwrap();
+    assert_eq!(cb.view("y.g").unwrap().item.type_text, "(-> Unit x.T)");
+}
+
+#[test]
+fn a_split_import_whose_second_batch_fails_leaves_nothing() {
+    // One batch checks `h` (two distinct effects), then refuses the twins; split, the second
+    // batch sees one effect with two arguments in one row.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let groups = cb.group_count().unwrap();
+    let texts = [
+        "(namespace a)\n(effect (S s) (get : (-> s)))",
+        "(namespace b)\n(effect (S s) (get : (-> s)))",
+        STATE,
+        "(def h : (-> Unit (! [(a.S Int) (b.S Bool)] Int)) (fn () 1))",
+    ];
+    let e = cb.import_batches(&texts).unwrap_err();
+    assert_eq!(e[0].code, "type.effect_mismatch", "{e:?}");
     // And why the import was split.
     let why = e.last().unwrap();
     assert_eq!(why.code, "store.duplicate_effect", "{e:?}");
     assert!(
         why.message.contains("two batches")
-            && why.message.contains("a.Ask")
-            && why.message.contains("b.Ask"),
+            && why.message.contains("a.S")
+            && why.message.contains("b.S"),
         "{}",
         why.message
     );
     assert!(cb.view("State").is_err(), "the first batch was undone");
-    assert!(cb.view("a.Ask").is_err());
+    assert!(cb.view("a.S").is_err());
     assert_eq!(cb.group_count().unwrap(), groups);
     assert!(cb.todo().unwrap().is_empty());
 }

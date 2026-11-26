@@ -222,12 +222,14 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
             data_names.insert(*m, unnamed(conn, *m)?);
         }
     }
-    // An effect's canonical name is its lexicographically smallest current name (H25), so it
-    // doesn't depend on the order names were bound in, and survives export and import; its
-    // other current names are aliases with the same `EffectInfo`. `names` is sorted, so the
-    // first name seen is the smallest, as `member_name` picks it.
+    // An effect's canonical name is its first current name by `name_rank`, as for a shared
+    // data member (H25): a name outside every library mount, then the smallest. So it doesn't
+    // depend on the order names were bound in, and `member_name` picks it too. Its other
+    // current names are aliases with the same `EffectInfo`.
+    let mut effects_by_rank: Vec<&(String, MemberRef)> = cur_effects.iter().collect();
+    effects_by_rank.sort_by_cached_key(|(n, _)| rank(n));
     let mut aliases: HashMap<Hash, Vec<String>> = HashMap::new();
-    for (n, m) in &cur_effects {
+    for (n, m) in effects_by_rank {
         aliases.entry(m.hash).or_default().push(n.clone());
     }
     let mut effect_names: HashMap<Hash, String> = HashMap::new();

@@ -62,7 +62,7 @@ pub(crate) fn trace_lines(f: &Fault, mut line: impl FnMut(usize, &Site) -> Strin
 fn build(cb: &Codebase, entry: Option<(&str, &HDef)>, site: &Site) -> Option<SourceMap> {
     match site.member {
         Some((h, idx)) => cb.source_map(&h, idx).ok(),
-        None => entry.and_then(|(src, def)| SourceMap::for_expr(src, def).ok()),
+        None => entry.and_then(|(src, def)| SourceMap::for_expr(src, def, cb).ok()),
     }
 }
 

@@ -47,7 +47,7 @@ pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
 pub use prelude::prelude_hash;
 pub use probe::{Polymorphic, Probe, ProbeAt};
 pub use props::{Implementation, PropInfo};
-pub use srcmap::{SourceMap, abbreviate};
+pub use srcmap::{EffectOps, NoEffects, SourceMap, abbreviate};
 pub use view::ctor_namer;
 
 /// A "did you mean" hint for `name`: the current names ending in `.name` (a short name written

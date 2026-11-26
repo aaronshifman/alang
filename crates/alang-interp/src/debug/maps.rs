@@ -43,7 +43,7 @@ impl Maps {
         Maps {
             members,
             names,
-            entry: entry.and_then(|(src, def)| SourceMap::for_expr(src, def).ok()),
+            entry: entry.and_then(|(src, def)| SourceMap::for_expr(src, def, cb).ok()),
         }
     }
 

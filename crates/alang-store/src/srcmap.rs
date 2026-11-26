@@ -3,13 +3,14 @@
 //! Nothing here is stored or hashed.
 
 use alang_syntax::{
-    AstPath, Diagnostic, Expr, Form, Lit, Name, Pattern, Sexpr, TopLevel, parse_eval, parse_forms,
-    prop_name,
+    AstPath, Diagnostic, Expr, Form, Handle, Lit, Name, Pattern, Sexpr, TopLevel, parse_eval,
+    parse_forms, prop_name,
 };
 use alang_types::elaborate_refines;
 
 use crate::codebase::Codebase;
 use crate::db::{Kind, MemberRef, internal, member};
+use crate::effect::load_effect;
 use crate::hash::Hash;
 use crate::hir::{Binder, HCore, HDef, NO_NODE, NodeId, pattern_binders};
 use crate::props::with_self;
@@ -36,6 +37,37 @@ pub(crate) enum Seg {
     Expr,
     Quoted,
     Spliced,
+    /// A `handle`'s body.
+    Handled,
+    /// `clause[i]/clause-body`: the body of a `handle`'s operation clause `i` (source order).
+    Clause(u32),
+    /// `return/clause-body`: the body of a `handle`'s return clause.
+    Ret,
+}
+
+/// The operation names of stored effects. `SourceMap::build` needs them to pair a `handle`'s
+/// HIR clauses (in operation order) with its source clauses (in source order): the HIR holds
+/// only the effect's hash, and nothing hashed may record the source order.
+pub trait EffectOps {
+    /// The operations of effect `effect`, in operation order, named relative to the effect's
+    /// namespace (as `HOp.name`). `None` when no such effect is stored.
+    fn op_names(&self, effect: &Hash) -> Option<Vec<String>>;
+}
+
+impl EffectOps for Codebase {
+    fn op_names(&self, effect: &Hash) -> Option<Vec<String>> {
+        let e = load_effect(&self.conn, *effect).ok()?;
+        Some(e.ops.into_iter().map(|o| o.name).collect())
+    }
+}
+
+/// No effects are stored: maps of code with no multi-clause `handle`.
+pub struct NoEffects;
+
+impl EffectOps for NoEffects {
+    fn op_names(&self, _: &Hash) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// A surface expression reached by the walk: its parent's index (`NO_PARENT` for the root)
@@ -95,6 +127,16 @@ enum Item<'a> {
         body: &'a Expr,
         i: usize,
     },
+    /// Lambda `i` of a handler clause's chain (H6): `names` are the clause's binders (the
+    /// arguments, then the resumption; the return clause's one binder), and `body` is at `seg`
+    /// from the `handle`. The lambdas are at the `handle`'s own path, as a `fn`'s are at the
+    /// `fn`'s.
+    Clause {
+        names: Vec<&'a str>,
+        body: &'a Expr,
+        seg: Seg,
+        i: usize,
+    },
     /// Let `i` of `(let bs body)`.
     Lets {
         bs: &'a [(Name, Expr)],
@@ -143,12 +185,12 @@ fn surface_kind(item: &Item) -> &'static str {
             Expr::The(..) => "a the",
             Expr::Quote(_) => "a quote",
             Expr::Splice(_) => "a splice",
-            // V7 Phase B: source maps step into handle bodies and clauses (Task 12).
             Expr::Handle(_) => "a handle",
         },
         Item::Spine { .. } => "an application",
         Item::Unit => "the unit argument of an application",
         Item::Lams { .. } => "a fn",
+        Item::Clause { .. } => "a handler clause",
         Item::Lets { .. } => "a let",
     }
 }
@@ -202,6 +244,9 @@ fn step(e: &Expr, seg: Seg) -> Option<&Expr> {
         (Expr::The(_, e), Seg::Expr) => e,
         (Expr::Quote(e), Seg::Quoted) => e,
         (Expr::Splice(e), Seg::Spliced) => e,
+        (Expr::Handle(h), Seg::Handled) => &h.body,
+        (Expr::Handle(h), Seg::Clause(i)) => &h.clauses.get(i as usize)?.body,
+        (Expr::Handle(h), Seg::Ret) => &h.ret.as_ref()?.body,
         _ => return None,
     })
 }
@@ -222,6 +267,9 @@ fn step_mut(e: &mut Expr, seg: Seg) -> Option<&mut Expr> {
         (Expr::The(_, e), Seg::Expr) => e,
         (Expr::Quote(e), Seg::Quoted) => e,
         (Expr::Splice(e), Seg::Spliced) => e,
+        (Expr::Handle(h), Seg::Handled) => &mut h.body,
+        (Expr::Handle(h), Seg::Clause(i)) => &mut h.clauses.get_mut(i as usize)?.body,
+        (Expr::Handle(h), Seg::Ret) => &mut h.ret.as_mut()?.body,
         _ => return None,
     })
 }
@@ -261,6 +309,50 @@ fn apply(p: AstPath, seg: Seg) -> AstPath {
         Seg::Expr => p.expr(),
         Seg::Quoted => p.quoted(),
         Seg::Spliced => p.spliced(),
+        Seg::Handled => p.handled(),
+        Seg::Clause(i) => p.clause(i as usize).clause_body(),
+        Seg::Ret => p.ret().clause_body(),
+    }
+}
+
+/// For each HIR clause of a `handle` of an effect with operations `ops` (operation order), the
+/// index of the source clause that handles it. A source clause names its operation as written
+/// (`get`, `st.get`, `lib.st.get`, or an alias's `b.get`), so it handles the operation whose
+/// relative name it equals or ends with after a `.`, the longest such name winning.
+fn clause_order(ops: &[String], h: &Handle) -> Result<Vec<usize>, String> {
+    let mut order = vec![usize::MAX; ops.len()];
+    for (i, c) in h.clauses.iter().enumerate() {
+        let best = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                c.op == **o
+                    || c.op
+                        .strip_suffix(o.as_str())
+                        .is_some_and(|p| p.ends_with('.'))
+            })
+            .max_by_key(|(_, o)| o.len())
+            .map(|(j, _)| j);
+        match best {
+            Some(j) if order[j] == usize::MAX => order[j] = i,
+            Some(j) => {
+                return Err(format!(
+                    "clauses {} and {i} both handle operation `{}`",
+                    order[j], ops[j]
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "clause {i} names `{}`, which is not an operation of its effect ({})",
+                    c.op,
+                    ops.join(", ")
+                ));
+            }
+        }
+    }
+    match order.iter().position(|&i| i == usize::MAX) {
+        Some(j) => Err(format!("no clause handles operation `{}`", ops[j])),
+        None => Ok(order),
     }
 }
 
@@ -282,11 +374,13 @@ fn path_of(root: &AstPath, surf: &[Surf], s: u32) -> AstPath {
 impl SourceMap {
     /// Pairs `hir` (a member's body) with `root`, the surface expression it was checked from at
     /// `root_path`. An `Err` says where they disagree.
+    /// `effects` names the operations of the effects its `handle`s handle.
     pub fn build(
         name: &str,
         root_path: AstPath,
         root: Expr,
         hir: &HCore,
+        effects: &dyn EffectOps,
     ) -> Result<SourceMap, String> {
         let mut surf = vec![Surf {
             parent: NO_PARENT,
@@ -367,6 +461,88 @@ impl SourceMap {
                     } else {
                         let c = sub(&mut surf, s, Seg::Arg(*k as u32 - 1));
                         kids.push(Work::new(ha, Item::Expr(&args[k - 1]), c, id));
+                    }
+                    true
+                }
+                (
+                    Item::Clause {
+                        names,
+                        body,
+                        seg,
+                        i,
+                    },
+                    HCore::Lam { body: hb, .. },
+                ) => {
+                    let name = names[*i];
+                    let mut kid = if i + 1 < names.len() {
+                        let item = Item::Clause {
+                            names: names.clone(),
+                            body,
+                            seg: *seg,
+                            i: i + 1,
+                        };
+                        Work::new(hb, item, s, id)
+                    } else {
+                        let c = sub(&mut surf, s, *seg);
+                        Work::new(hb, Item::Expr(body), c, id)
+                    };
+                    kid.enters = vec![(binder(id), name.to_string())];
+                    kids.push(kid);
+                    true
+                }
+                (
+                    Item::Expr(Expr::Handle(sh)),
+                    HCore::Handle {
+                        effect,
+                        body: hb,
+                        clauses,
+                        ret,
+                        ..
+                    },
+                ) if sh.clauses.len() == clauses.len() && sh.ret.is_some() == ret.is_some() => {
+                    stop = true;
+                    let order = if clauses.len() == 1 {
+                        vec![0]
+                    } else {
+                        let at = || path_of(&root_path, &surf, s);
+                        let ops = effects.op_names(effect).ok_or_else(|| {
+                            format!(
+                                "at {}: the handled effect #{} is not stored",
+                                at(),
+                                effect.short()
+                            )
+                        })?;
+                        if ops.len() != clauses.len() {
+                            return Err(format!(
+                                "at {}: the code has {} clauses but its effect has {} operations",
+                                at(),
+                                clauses.len(),
+                                ops.len()
+                            ));
+                        }
+                        clause_order(&ops, sh).map_err(|why| format!("at {}: {why}", at()))?
+                    };
+                    let c = sub(&mut surf, s, Seg::Handled);
+                    kids.push(Work::new(hb, Item::Expr(&sh.body), c, id));
+                    for (hc, &i) in clauses.iter().zip(&order) {
+                        let cl = &sh.clauses[i];
+                        let names = cl.params.iter().chain([&cl.resume]).map(String::as_str);
+                        let item = Item::Clause {
+                            names: names.collect(),
+                            body: &cl.body,
+                            seg: Seg::Clause(i as u32),
+                            i: 0,
+                        };
+                        kids.push(Work::new(hc, item, s, id));
+                    }
+                    if let (Some(rc), Some(hr)) = (&sh.ret, ret) {
+                        let item = Item::Clause {
+                            names: vec![rc.param.as_str()],
+                            body: &rc.body,
+                            seg: Seg::Ret,
+                            i: 0,
+                        };
+                        kids.push(Work::new(hr, item, s, id));
                     }
                     true
                 }
@@ -506,8 +682,9 @@ impl SourceMap {
         root_path: AstPath,
         root: Expr,
         hir: &HCore,
+        effects: &dyn EffectOps,
     ) -> Result<SourceMap, String> {
-        let mut m = SourceMap::build(name, root_path, root, hir)?;
+        let mut m = SourceMap::build(name, root_path, root, hir, effects)?;
         m.wrapped = true;
         // The wrapper's nodes come first in preorder (the let's value precedes its body).
         for n in 0..m.nodes.len() {
@@ -520,9 +697,13 @@ impl SourceMap {
     }
 
     /// The map of an evaluated expression `src` (an `eval` source) checked to `def`.
-    pub fn for_expr(src: &str, def: &HDef) -> Result<SourceMap, Diagnostic> {
+    pub fn for_expr(
+        src: &str,
+        def: &HDef,
+        effects: &dyn EffectOps,
+    ) -> Result<SourceMap, Diagnostic> {
         let (_, e) = parse_eval(src)?;
-        SourceMap::build("expr", AstPath::root("expr"), e, &def.body)
+        SourceMap::build("expr", AstPath::root("expr"), e, &def.body, effects)
             .map_err(|why| no_map("expr", why))
     }
 
@@ -628,6 +809,7 @@ impl SourceMap {
                 | (Expr::Match(..), HCore::Match { .. })
                 | (Expr::Quote(_), HCore::Quote(_))
                 | (Expr::Splice(_), HCore::Splice(_))
+                | (Expr::Handle(_), HCore::Handle { .. } | HCore::Lam { .. })
         ) || matches!((self.expr(n), h), (Expr::App(_, args), HCore::Lit(Lit::Unit)) if args.is_empty())
     }
 }
@@ -754,9 +936,9 @@ impl Codebase {
             }
         };
         let built = if wrapped {
-            SourceMap::build_property(&name, root_path, expr, &def.body)
+            SourceMap::build_property(&name, root_path, expr, &def.body, self)
         } else {
-            SourceMap::build(&name, root_path, expr, &def.body)
+            SourceMap::build(&name, root_path, expr, &def.body, self)
         };
         built.map_err(|why| no_map(&name, why))
     }
@@ -930,7 +1112,7 @@ mod tests {
             alang_types::check_expr(cx.env(), &cx.resolve_expr(&Default::default(), &e).unwrap())
                 .unwrap();
         let def = cx.convert(&checked).unwrap();
-        let m = super::SourceMap::for_expr("(id 3)", &def).unwrap();
+        let m = super::SourceMap::for_expr("(id 3)", &def, &cb).unwrap();
         assert_eq!(m.location(0), "in expr: (id 3)");
     }
 
@@ -1018,9 +1200,134 @@ mod tests {
         let (h, i) = cb.eval_context().unwrap().resolver().term("f").unwrap();
         let body = &cb.term_group(&h).unwrap()[i as usize].body;
         let e = alang_syntax::parse_expr("(fn (x) (x 1))").unwrap();
-        let err =
-            super::SourceMap::build("f", alang_syntax::AstPath::root("f"), e, body).unwrap_err();
+        let err = super::SourceMap::build("f", alang_syntax::AstPath::root("f"), e, body, &cb)
+            .unwrap_err();
         assert!(err.contains("f/fn-body"), "{err}");
+    }
+
+    const STATE: &str = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))\n";
+
+    fn paths(m: &super::SourceMap) -> Vec<String> {
+        (0..m.len() as u32).map(|n| m.path(n).to_string()).collect()
+    }
+
+    fn scope_names(m: &super::SourceMap, n: u32) -> Vec<String> {
+        m.scope(n).into_iter().map(|(_, n)| n).collect()
+    }
+
+    #[test]
+    fn a_handle_maps_its_body_clauses_in_operation_order_and_its_return_clause() {
+        // The clauses are written put first; the HIR has them in operation order (get, put).
+        let (_, m) = map_of(
+            &format!(
+                "{STATE}(def run (fn (s) (handle (put (+ (get) 1)) (put (v k) (k unit)) \
+                 (get (k) (k s)) (return (x) s))))"
+            ),
+            "run",
+        );
+        let h = "run/body/fn-body";
+        let want: Vec<String> = [
+            "run/body",                    // 0 Lam s
+            h,                             // 1 Handle
+            "/handled",                    // 2 (put …)
+            "/handled/head",               // 3 put
+            "/handled/arg[0]",             // 4 (+ (get) 1)
+            "/handled/arg[0]",             // 5 its inner App
+            "/handled/arg[0]/head",        // 6 +
+            "/handled/arg[0]/arg[0]",      // 7 (get)
+            "/handled/arg[0]/arg[0]/head", // 8 get
+            "/handled/arg[0]/arg[0]",      // 9 its unit
+            "/handled/arg[0]/arg[1]",      // 10 1
+            h,                             // 11 get's Lam k
+            "/clause[1]/clause-body",      // 12 (k s)
+            "/clause[1]/clause-body/head",
+            "/clause[1]/clause-body/arg[0]",
+            h,                        // 15 put's Lam v
+            h,                        // 16 put's Lam k
+            "/clause[0]/clause-body", // 17 (k unit)
+            "/clause[0]/clause-body/head",
+            "/clause[0]/clause-body/arg[0]",
+            h,                     // 20 return's Lam x
+            "/return/clause-body", // 21 s
+        ]
+        .iter()
+        .map(|p| {
+            if p.starts_with('/') {
+                format!("{h}{p}")
+            } else {
+                p.to_string()
+            }
+        })
+        .collect();
+        assert_eq!(paths(&m), want);
+        assert_eq!(scope_names(&m, 12), ["s", "k"]);
+        assert_eq!(scope_names(&m, 17), ["s", "v", "k"]);
+        assert_eq!(scope_names(&m, 21), ["s", "x"]);
+        assert_eq!(scope_names(&m, 2), ["s"], "the body sees no clause binder");
+        let stops: Vec<u32> = (0..m.len() as u32).filter(|n| m.is_stop(*n)).collect();
+        assert_eq!(stops, [1, 2, 4, 7, 12, 17], "a handle is a stop");
+        assert_eq!(m.text(12), "(k s)");
+        assert!(matches!(m.expr(15), alang_syntax::Expr::Handle(_)));
+        assert_eq!(m.outermost(16), 1, "clause lambdas share the handle's path");
+    }
+
+    #[test]
+    fn clauses_written_with_qualified_operation_names_are_paired() {
+        let mut cb = super::Codebase::open_in_memory().unwrap();
+        cb.define(&format!("(namespace st)\n{STATE}")).unwrap();
+        cb.define(
+            "(def run (fn (s) (handle (st.get) (st.put (v k) (k unit)) (st.get (k) (k s)))))",
+        )
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+        let (h, i) = cb.eval_context().unwrap().resolver().term("run").unwrap();
+        let m = cb.source_map(&h, i).unwrap_or_else(|d| panic!("{d:#?}"));
+        let p = paths(&m);
+        // 0 Lam, 1 Handle, 2–4 (st.get), 5 get's Lam k, 6–8 (k s), 9–10 put's Lams, 11–13.
+        assert_eq!(p[6], "run/body/fn-body/clause[1]/clause-body");
+        assert_eq!(p[11], "run/body/fn-body/clause[0]/clause-body");
+        assert_eq!(scope_names(&m, 11), ["s", "v", "k"]);
+    }
+
+    #[test]
+    fn an_evaluated_handle_has_a_map() {
+        let mut cb = super::Codebase::open_in_memory().unwrap();
+        cb.define(STATE).unwrap();
+        let src = "(handle (get) (put (v k) (k unit)) (get (k) (k 1)))";
+        let cx = cb.eval_context().unwrap();
+        let (_, e) = alang_syntax::parse_eval(src).unwrap();
+        let checked =
+            alang_types::check_expr(cx.env(), &cx.resolve_expr(&Default::default(), &e).unwrap())
+                .unwrap();
+        let def = cx.convert(&checked).unwrap();
+        let m = super::SourceMap::for_expr(src, &def, &cb).unwrap();
+        assert_eq!(m.len(), def.body.preorder().len());
+        // 0 Handle, 1–3 (get), 4 get's Lam k, 5 (k 1).
+        assert_eq!(m.path(5).to_string(), "expr/clause[1]/clause-body");
+        // Without the effect's operations, the clauses can't be paired.
+        let e = super::SourceMap::for_expr(src, &def, &super::NoEffects).unwrap_err();
+        assert!(e.message.contains("is not stored"), "{}", e.message);
+    }
+
+    #[test]
+    fn clause_order_pairs_by_relative_operation_name() {
+        let ops = ["get".to_string(), "put".to_string(), "x.get".to_string()];
+        let order = |src: &str| {
+            let alang_syntax::Expr::Handle(h) = alang_syntax::parse_expr(src).unwrap() else {
+                panic!("{src}")
+            };
+            super::clause_order(&ops, &h)
+        };
+        assert_eq!(
+            order("(handle 1 (lib.st.put (v k) 1) (lib.x.get (k) 2) (get (k) 3))"),
+            Ok(vec![2, 0, 1]),
+            "the longest matching name wins"
+        );
+        let dup = order("(handle 1 (get (k) 1) (st.get (k) 2) (put (v k) 3))").unwrap_err();
+        assert!(dup.contains("both handle operation `get`"), "{dup}");
+        let unknown = order("(handle 1 (get (k) 1) (sput (v k) 2) (x.get (k) 3))").unwrap_err();
+        assert!(unknown.contains("`sput`"), "{unknown}");
+        let missing = order("(handle 1 (get (k) 1) (x.get (k) 3))").unwrap_err();
+        assert!(missing.contains("`put`"), "{missing}");
     }
 
     #[test]
@@ -1040,7 +1347,14 @@ mod tests {
                 body: Box::new(h),
             };
         }
-        let m = super::SourceMap::build("big", alang_syntax::AstPath::root("big"), e, &h).unwrap();
+        let m = super::SourceMap::build(
+            "big",
+            alang_syntax::AstPath::root("big"),
+            e,
+            &h,
+            &super::NoEffects,
+        )
+        .unwrap();
         assert_eq!(m.len(), 2 * n as usize + 1);
         let last = m.len() as u32 - 1;
         assert_eq!(m.scope(last).len(), n as usize);

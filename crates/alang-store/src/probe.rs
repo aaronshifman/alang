@@ -147,8 +147,7 @@ fn uses(h: &HCore, depth: u32, j: u32) -> bool {
                     .any(|(p, b)| uses(b, depth + pattern_binders(p), j))
         }
         HCore::Quote(b) | HCore::Splice(b) => uses(b, depth, j),
-        // V7 Phase B: clauses and the return clause are lambda chains, which count their own
-        // binders.
+        // Clauses and the return clause are lambda chains, which count their own binders.
         HCore::Handle {
             body, clauses, ret, ..
         } => {
@@ -289,8 +288,13 @@ fn expr_type_text(checked: &CheckedDef, thunk: Ty) -> String {
 
 /// In the probe `hdef` (checked from `root`), the inserted application at `steps`: the
 /// thunk's HIR (its argument).
-fn find_probe_value(hdef: &HDef, root: Expr, steps: &[Seg]) -> Result<HCore, Vec<Diagnostic>> {
-    let pm = SourceMap::build(DEBUG, AstPath::root(DEBUG), root, &hdef.body)
+fn find_probe_value(
+    cb: &Codebase,
+    hdef: &HDef,
+    root: Expr,
+    steps: &[Seg],
+) -> Result<HCore, Vec<Diagnostic>> {
+    let pm = SourceMap::build(DEBUG, AstPath::root(DEBUG), root, &hdef.body, cb)
         .map_err(|why| one(internal(format!("the probe has no source map: {why}"))))?;
     let nodes = hdef.body.preorder();
     (0..pm.len() as NodeId)
@@ -327,7 +331,7 @@ impl Codebase {
                 (map, self.checkable(cx, h, i)?)
             }
             ProbeAt::Entry(src, def) => {
-                let map = SourceMap::for_expr(src, def).map_err(one)?;
+                let map = SourceMap::for_expr(src, def, self).map_err(one)?;
                 let (d, e) = parse_eval(src).map_err(one)?;
                 let expr = cx.resolve_expr(&d, &e)?;
                 let code = Checkable::Expr {
@@ -376,7 +380,7 @@ impl Codebase {
         refuse_effects(effects)?;
         let type_text = expr_type_text(&checked, thunk_info.ty);
         let hdef = cx.convert(&checked).map_err(one)?;
-        let thunk = find_probe_value(&hdef, code.root_mut().clone(), &steps)?;
+        let thunk = find_probe_value(self, &hdef, code.root_mut().clone(), &steps)?;
         // EXPR is the thunk's body. The thunk is applied (to `()`, as a zero-argument call
         // is), so the scope's de Bruijn indices stay as they are inside it.
         let value = HCore::App(Box::new(thunk), Box::new(HCore::Lit(Lit::Unit)));

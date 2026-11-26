@@ -103,20 +103,21 @@ fn deep_code_is_refused_not_a_crash() {
 
 #[test]
 fn printing_shared_code_is_charged_to_the_budget() {
-    // Each level shares its subterm twice, so the printed code doubles in size per level.
+    // Each level shares its subterm twice, so the printed code doubles in size per level: 2^24
+    // nodes, past the step budget, while building it takes a few hundred steps. Whether the walk
+    // is charged is a matter of steps, not time: the timeout is set far out so that a walk that
+    // is not charged ends in `eval.timeout` (or a value), never in `eval.budget_exceeded`, and a
+    // loaded machine cannot fail the test (a 3 s wall-clock bound here used to).
     let c =
         cb("(def dbl (fn (n c) (if (eq n 0) c (dbl (- n 1) (quote (+ (splice c) (splice c)))))))");
-    let start = std::time::Instant::now();
-    let d = err(&c, "(eq (dbl 24 (quote 1)) (dbl 24 (quote 1)))");
-    assert!(
-        d.code == "eval.budget_exceeded" || d.code == "eval.timeout",
-        "{d:?}"
-    );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(3),
-        "{:?}",
-        start.elapsed()
-    );
+    let config = Config {
+        timeout: std::time::Duration::from_secs(600),
+        ..Config::default()
+    };
+    let d = eval(&c, "(eq (dbl 24 (quote 1)) (dbl 24 (quote 1)))", &config)
+        .unwrap_err()
+        .remove(0);
+    assert_eq!(d.code, "eval.budget_exceeded", "{d:?}");
 }
 
 #[test]

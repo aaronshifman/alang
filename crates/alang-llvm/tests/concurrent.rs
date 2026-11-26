@@ -322,29 +322,22 @@ fn primitives_without_landing_pads_cannot_raise() {
     }
 }
 
+/// Sleeping tasks overlap: each task counts itself in, sleeps, then reads the count, so the sum
+/// of the reads is 64 only if all eight were asleep at once. A sleep that held its worker would
+/// let the first task (under one worker) wake to a count of 1. An ordering check rather than a
+/// wall-clock bound: a loaded machine (a slow process start, late timers) used to fail the bound.
 #[test]
 fn sleeping_tasks_overlap() {
     if !have_clang() {
         return;
     }
     let src = "(def spawn-n (fn (s n f) (if (<= n 0) unit (let ((t (spawn s f))) (spawn-n s (- n 1) f)))))\n\
-        (def main (fn () (let ((c (chan 100)) \
-          (u (scope (fn (s) (spawn-n s 8 (fn () (let ((v (sleep 500))) (send c 1))))))) \
+        (def main (fn () (let ((c (chan 100)) (m (mutex 0)) \
+          (u (scope (fn (s) (spawn-n s 8 (fn () (let ((i (with-mutex m (fn (n) (Pair (+ n 1) unit)))) \
+            (v (sleep 1000)) (k (with-mutex m (fn (n) (Pair n n))))) (send c k))))))) \
           (v (close c))) (println (show (total c 0))))))";
-    let src = format!("{PIPES}{src}");
-    agrees(&src);
-    let b = build_main(&codebase(&src));
-    for threads in [1, 8] {
-        let t = std::time::Instant::now();
-        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
-        assert_eq!(r.stdout, "8\n");
-        // serial would be 4000 ms; the margin absorbs a loaded machine
-        assert!(
-            t.elapsed() < std::time::Duration::from_millis(3500),
-            "{threads}: {:?}",
-            t.elapsed()
-        );
-    }
+    // `agrees` runs it natively under 1, 2 and 8 workers.
+    assert_eq!(agrees(&format!("{PIPES}{src}")), "64\n");
 }
 
 #[test]

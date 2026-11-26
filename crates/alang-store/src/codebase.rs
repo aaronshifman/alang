@@ -167,18 +167,22 @@ fn hash_error(e: HashError, forms: &[TopLevel]) -> Diagnostic {
                 .find(|f| names.iter().any(|n| n == f.name()))
                 .or(forms.first())
                 .map_or("", |f| f.name());
-            Diagnostic::new(
-                "store.duplicate_effect",
-                format!(
-                    "effects `{}` and `{}` are the same effect by content",
-                    names[0], names[1]
-                ),
-            )
-            .at_path(&AstPath::root(at))
-            .hint(crate::batch::DUPLICATE_EFFECT_HINT)
+            duplicate_effect(&names).at_path(&AstPath::root(at))
         }
         e => internal(format!("{e:?}")),
     }
+}
+
+/// `store.duplicate_effect` (H25): two effect names, sorted, that are one effect by content.
+fn duplicate_effect(names: &[String; 2]) -> Diagnostic {
+    Diagnostic::new(
+        "store.duplicate_effect",
+        format!(
+            "effects `{}` and `{}` are the same effect by content",
+            names[0], names[1]
+        ),
+    )
+    .hint(crate::batch::DUPLICATE_EFFECT_HINT)
 }
 
 fn data_head(name: &str, params: usize) -> String {
@@ -1040,6 +1044,18 @@ fn propagate_from(
                 }
                 continue;
             }
+            // Two effects this group's handlers tell apart that are now one (H25): re-checked,
+            // it would run under the merged meaning, often with the same type.
+            if let Some(names) = merged_effects(conn, &group_names, &map, moved)? {
+                let d = duplicate_effect(&names);
+                let reason = format!(
+                    "{}; {}",
+                    describe(std::slice::from_ref(&d)),
+                    crate::batch::DUPLICATE_EFFECT_HINT
+                );
+                add_todo(conn, todo, kind, &group_names, &reason)?;
+                continue;
+            }
             if kind.is_prop() {
                 recheck_props(conn, kind, &group_names, moved, todo)?;
                 continue;
@@ -1115,6 +1131,70 @@ fn propagate_from(
         }
     }
     Ok(())
+}
+
+/// Two effect names, sorted, whose effects a member of `group` depends on as different effects
+/// but which are now one effect (H25): an update or upgrade made them structurally equal. The
+/// group's source is unchanged, so a re-check would resolve both names to one effect, and a
+/// handler for one would catch the other's operations.
+///
+/// An old effect dependency is followed through `map` (this propagation's moves), else to the
+/// current binding of the name it was stored under once no name binds it (an earlier update's
+/// twin, for a user still in todo). Its name is the effect name `moved` took from it, else a
+/// name that binds it and did not move onto it, else the name it was stored under.
+fn merged_effects(
+    conn: &Connection,
+    group: &[(String, MemberRef)],
+    map: &HashMap<MemberRef, MemberRef>,
+    moved: &[Moved],
+) -> DbResult<Option<[String; 2]>> {
+    let effect_moves = || moved.iter().filter(|mv| mv.kind == Kind::Effect);
+    for (_, m) in group {
+        let mut seen: HashMap<MemberRef, (MemberRef, String)> = HashMap::new();
+        for e in dependencies(conn, *m)? {
+            let Some(row) = member(conn, e)? else {
+                continue;
+            };
+            if row.kind != Kind::Effect {
+                continue;
+            }
+            let mut image = e;
+            for _ in 0..=map.len() {
+                match map.get(&image) {
+                    Some(n) if *n != image => image = *n,
+                    _ => break,
+                }
+            }
+            let bound = names_pointing_to(conn, Kind::Effect, &image.hash)?;
+            if bound.is_empty()
+                && let Some(now) = get_name(conn, Kind::Effect, &row.display_name)?
+            {
+                image = now;
+            }
+            let name = match effect_moves().find(|mv| mv.old == Some(e)) {
+                Some(mv) => mv.name.clone(),
+                None => names_pointing_to(conn, Kind::Effect, &e.hash)?
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .find(|n| {
+                        !effect_moves().any(|mv| &mv.name == n && mv.new == e && mv.old != Some(e))
+                    })
+                    .unwrap_or(row.display_name),
+            };
+            match seen.get(&image) {
+                Some((other, other_name)) if *other != e && *other_name != name => {
+                    let mut names = [other_name.clone(), name];
+                    names.sort();
+                    return Ok(Some(names));
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(image, (e, name));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// What `propagate_from` re-checks: the dependents of a member, or one given group.

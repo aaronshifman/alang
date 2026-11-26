@@ -672,3 +672,196 @@ fn a_handle_with_no_clauses_says_handle_is_a_keyword() {
     let hint = e[0].hint.as_deref().unwrap();
     assert!(hint.contains("keyword since V7"), "{hint}");
 }
+
+/// `a.Ask`, and `b.Ask` with a parameter, so the two differ; `u` handles both, and `only_b`
+/// uses only `b.Ask`.
+fn soon_twins(cb: &mut Codebase) {
+    cb.define("(namespace a)\n(effect Ask (ask : (-> Int)))")
+        .unwrap();
+    cb.define("(namespace b)\n(effect (Ask p) (ask : (-> Int)))")
+        .unwrap();
+    assert_ne!(
+        cb.view("a.Ask").unwrap().item.hash,
+        cb.view("b.Ask").unwrap().item.hash
+    );
+    cb.define("(def u (fn () (handle (handle (a.ask) (b.ask (k) (k 10))) (a.ask (k) (k 1)))))")
+        .unwrap();
+    cb.define("(def only-b (fn () (handle (b.ask) (b.ask (k) (k 10)))))")
+        .unwrap();
+}
+
+#[test]
+fn an_update_that_makes_two_effects_twins_sends_their_joint_users_to_todo() {
+    // H25: after the update `a.Ask` and `b.Ask` are one effect, so `u`'s inner `b.ask` handler
+    // would catch `a.ask` (10, not 1) with an unchanged type. It must not move silently.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    soon_twins(&mut cb);
+    let u_before = cb.view("u").unwrap();
+    let only_b = cb.view("only-b").unwrap().item.hash;
+    let up = cb.update("b.Ask", "(effect Ask (ask : (-> Int)))").unwrap();
+    assert_eq!(
+        cb.view("a.Ask").unwrap().item.hash,
+        cb.view("b.Ask").unwrap().item.hash
+    );
+    let t = up
+        .todo
+        .iter()
+        .find(|t| t.name == "u")
+        .expect("u is in todo");
+    assert!(
+        t.reason.starts_with("store.duplicate_effect: ")
+            && t.reason.contains("`a.Ask`")
+            && t.reason.contains("`b.Ask`"),
+        "{}",
+        t.reason
+    );
+    assert!(
+        t.reason.contains(
+            "they are the same effect by content: use one name, or make their operations differ"
+        ),
+        "{}",
+        t.reason
+    );
+    assert!(!up.moved.iter().any(|m| m.name == "u"), "{:?}", up.moved);
+    assert!(
+        todo_names(&cb)
+            .iter()
+            .any(|(n, r)| n == "u" && r == &t.reason)
+    );
+    // `u` keeps its old member, which still tells the two effects apart.
+    let u_after = cb.view("u").unwrap();
+    assert_eq!(u_after.item.hash, u_before.item.hash);
+    assert_eq!(u_after.source, u_before.source);
+    // A user of only one of them moves as usual.
+    assert!(
+        up.moved.iter().any(|m| m.name == "only-b"),
+        "{:?}",
+        up.moved
+    );
+    assert!(!up.todo.iter().any(|t| t.name == "only-b"), "{:?}", up.todo);
+    assert_ne!(cb.view("only-b").unwrap().item.hash, only_b);
+}
+
+#[test]
+fn a_property_of_two_effects_that_an_update_makes_twins_goes_to_todo() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    soon_twins(&mut cb);
+    cb.define(
+        "(law nested (fn (n) (eq (handle (handle (a.ask) (b.ask (k) (k 10))) (a.ask (k) (k n))) n)))",
+    )
+    .unwrap();
+    cb.define(
+        "(spec only-b : (-> Unit Int) (prop ten (fn (n) (eq (handle (handle (a.ask) (b.ask (k) (k 10))) (a.ask (k) (k n))) n))))",
+    )
+    .unwrap();
+    let up = cb.update("b.Ask", "(effect Ask (ask : (-> Int)))").unwrap();
+    for name in ["nested", "only-b/ten"] {
+        let t = up
+            .todo
+            .iter()
+            .find(|t| t.name == name && t.kind.is_prop())
+            .unwrap_or_else(|| panic!("{name} is in todo: {:?}", up.todo));
+        assert!(
+            t.reason.starts_with("store.duplicate_effect: "),
+            "{name}: {}",
+            t.reason
+        );
+    }
+    assert!(
+        !up.moved.iter().any(|m| m.name == "nested"),
+        "{:?}",
+        up.moved
+    );
+}
+
+#[test]
+fn a_joint_user_of_new_twins_stays_in_todo_when_another_dependency_moves() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    soon_twins(&mut cb);
+    cb.define("(def one (fn () 1))").unwrap();
+    cb.update(
+        "u",
+        "(def u (fn () (handle (handle (a.ask) (b.ask (k) (k 10))) (a.ask (k) (k (one))))))",
+    )
+    .unwrap();
+    let u = cb.view("u").unwrap().item.hash;
+    cb.update("b.Ask", "(effect Ask (ask : (-> Int)))").unwrap();
+    // The twin's old member is unbound now; the re-check finds it by the name it had.
+    let up = cb.update("one", "(def one (fn () 2))").unwrap();
+    let t = up
+        .todo
+        .iter()
+        .find(|t| t.name == "u")
+        .expect("u stays in todo");
+    assert!(
+        t.reason.starts_with("store.duplicate_effect: "),
+        "{}",
+        t.reason
+    );
+    assert!(!up.moved.iter().any(|m| m.name == "u"), "{:?}", up.moved);
+    assert_eq!(cb.view("u").unwrap().item.hash, u);
+}
+
+#[test]
+fn a_user_of_both_twins_defined_after_they_merged_moves_normally() {
+    // It was checked under the merged meaning, so nothing changes for it.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    twins(&mut cb);
+    cb.define("(def one (fn () 1))").unwrap();
+    cb.define("(def f (fn () (handle (handle (a.ask) (b.ask (k) (k 10))) (a.ask (k) (k (one))))))")
+        .unwrap();
+    let up = cb.update("one", "(def one (fn () 2))").unwrap();
+    assert!(up.todo.is_empty(), "{:?}", up.todo);
+    assert!(up.moved.iter().any(|m| m.name == "f"), "{:?}", up.moved);
+}
+
+#[test]
+fn an_upgrade_that_makes_a_library_effect_a_users_twin_sends_their_joint_users_to_todo() {
+    let lib = |src: &str, v: &str| {
+        let mut dev = Codebase::open_in_memory().unwrap();
+        dev.define(&format!("(namespace q)\n{src}")).unwrap();
+        dev.pack("q", None, Some(v)).unwrap()
+    };
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.install(&lib("(effect (Ask p) (ask : (-> Int)))", "1"), None, "test")
+        .unwrap();
+    cb.define("(namespace zz)\n(effect Ask (ask : (-> Int)))")
+        .unwrap();
+    cb.define(
+        "(def u (fn () (handle (handle (zz.ask) (lib.q.ask (k) (k 10))) (zz.ask (k) (k 1)))))",
+    )
+    .unwrap();
+    cb.define("(def only-q (fn () (handle (lib.q.ask) (lib.q.ask (k) (k 10)))))")
+        .unwrap();
+    let u = cb.view("u").unwrap().item.hash;
+    let up = cb
+        .upgrade(
+            "lib.q",
+            &lib("(effect Ask (ask : (-> Int)))", "2"),
+            "test",
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        cb.view("lib.q.Ask").unwrap().item.hash,
+        cb.view("zz.Ask").unwrap().item.hash
+    );
+    let t = up
+        .todo
+        .iter()
+        .find(|t| t.name == "u")
+        .expect("u is in todo");
+    assert!(
+        t.reason
+            .contains("store.duplicate_effect: effects `lib.q.Ask` and `zz.Ask`"),
+        "{}",
+        t.reason
+    );
+    assert!(!up.moved.iter().any(|m| m.name == "u"), "{:?}", up.moved);
+    assert_eq!(cb.view("u").unwrap().item.hash, u);
+    assert!(
+        up.moved.iter().any(|m| m.name == "only-q"),
+        "{:?}",
+        up.moved
+    );
+}

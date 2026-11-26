@@ -61,10 +61,12 @@ impl EffectOps for Codebase {
     }
 }
 
-/// An `EffectOps` that knows no effect: for maps of code built without a codebase (tests, and
-/// HIR with no `handle` of more than one clause). Every lookup is an `Err`.
-pub struct NoEffects;
+/// An `EffectOps` that knows no effect, for this module's tests: maps of code built without a
+/// codebase. Every lookup is an `Err`.
+#[cfg(test)]
+struct NoEffects;
 
+#[cfg(test)]
 impl EffectOps for NoEffects {
     fn op_names(&self, effect: &Hash) -> Result<Vec<String>, Diagnostic> {
         Err(internal(format!(

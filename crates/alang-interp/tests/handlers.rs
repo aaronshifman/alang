@@ -310,3 +310,23 @@ fn an_argument_performed_under_a_handle_around_a_recursive_call_is_not_dropped()
     );
     assert_eq!(run(HOLE8, "(handle (main) (log (k) (k 5)))").unwrap(), "5");
 }
+
+#[test]
+fn an_update_that_makes_two_effects_twins_leaves_their_joint_user_meaning_what_it_did() {
+    // H25: `u` goes to todo at its old member, which still tells `a.Ask` and `b.Ask` apart.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(namespace a)\n(effect Ask (ask : (-> Int)))")
+        .unwrap();
+    cb.define("(namespace b)\n(effect (Ask p) (ask : (-> Int)))")
+        .unwrap();
+    cb.define("(def u (fn () (handle (handle (a.ask) (b.ask (k) (k 10))) (a.ask (k) (k 1)))))")
+        .unwrap();
+    let value = |cb: &Codebase| match eval(cb, "(u)", &cfg()).unwrap().outcome {
+        EvalOutcome::Value(v) => v.to_string(),
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(value(&cb), "1");
+    let up = cb.update("b.Ask", "(effect Ask (ask : (-> Int)))").unwrap();
+    assert!(up.todo.iter().any(|t| t.name == "u"), "{:?}", up.todo);
+    assert_eq!(value(&cb), "1");
+}

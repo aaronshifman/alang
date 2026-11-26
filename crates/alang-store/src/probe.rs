@@ -46,9 +46,9 @@ pub struct Probe {
 /// rigid in the probe (A13): `Codebase::debug_polymorphic`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Polymorphic {
-    /// The frame's definition, as its stored source names it.
+    /// The frame's definition, as `debug_frames` locations name it.
     pub def: String,
-    /// Its quantified type variables that the error mentions.
+    /// Its quantified type variables that are one side of the clash.
     pub vars: Vec<String>,
     /// The locals in scope whose type mentions one of `vars`, outermost first.
     pub locals: Vec<String>,
@@ -422,26 +422,40 @@ impl Codebase {
         let ProbeAt::Member(h, i) = at else {
             return None;
         };
+        // Only EXPR's own errors: not those of a member that no longer checks.
+        if d.code != "type.mismatch" || reprefix(d.path.as_deref()?, "expr", "").is_none() {
+            return None;
+        }
         let Ok(Checkable::Def(def)) = self.checkable(cx, h, i) else {
             return None;
         };
-        let Some(alang_syntax::Type::Forall(quantified, _)) = &def.ann else {
-            return None;
+        // The definition's quantified variables (`annotation` flattens leading `forall`s).
+        let mut quantified = Vec::new();
+        let mut t = def.ann.as_ref()?;
+        while let alang_syntax::Type::Forall(vs, body) = t {
+            quantified.extend(vs.iter().cloned());
+            t = body;
+        }
+        // The two types that clashed. A side that is a bare variable is a skolem (a
+        // unification variable would have been bound); one merely mentioned inside a type
+        // may be a unification variable that prints with the same name.
+        let (e, a) = (d.expected.as_deref()?, d.actual.as_deref()?);
+        let rest = d
+            .message
+            .strip_prefix(&format!("expected {e}, found {a}"))?;
+        let (x, y) = match rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')')) {
+            Some(pair) => pair.split_once(" is not ")?,
+            None if rest.is_empty() => (e, a),
+            None => return None,
         };
-        let mentions = |t: &str, v: &str| type_words(t).any(|w| w == v);
         let vars: Vec<String> = quantified
-            .iter()
-            .filter(|v| {
-                [&d.expected, &d.actual]
-                    .into_iter()
-                    .flatten()
-                    .any(|t| mentions(t, v))
-            })
-            .cloned()
+            .into_iter()
+            .filter(|v| v == x || v == y)
             .collect();
         if vars.is_empty() {
             return None;
         }
+        let mentions = |t: &str, v: &str| type_words(t).any(|w| w == v);
         // Each local's type, as `debug_eval` of its name reports it. An inner binder shadows
         // an outer one of the same name, so each name is probed once.
         let map = self.source_map(&h, i).ok()?;
@@ -461,7 +475,7 @@ impl Codebase {
             })
             .collect();
         Some(Polymorphic {
-            def: def.name,
+            def: map.name().to_string(),
             vars,
             locals,
         })

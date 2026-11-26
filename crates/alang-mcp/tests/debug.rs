@@ -881,4 +881,39 @@ fn a_mismatch_on_a_polymorphic_local_says_why() {
             .contains("polymorphic"),
         "{ds:#?}"
     );
+    // Nor does one whose unification variable merely prints as `a`.
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(+ 1 (fn (y) y))" }),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.mismatch", "{ds:#?}");
+    assert!(
+        !ds[0]
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("polymorphic"),
+        "{ds:#?}"
+    );
+
+    // Several locals of the variable's type.
+    let f = fx("(def either (fn (x y) (if true x y)))");
+    let id = f.start("(either 1 2)");
+    f.ok("debug_break", json!({ "session": id, "name": "either" }));
+    f.step(id, "continue").unwrap();
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(+ x 1)" }),
+        )
+        .unwrap_err();
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.starts_with(
+            "`x`, `y` are polymorphic in `either` (`a`); their values here are `x` = `1`, `y` = `2`"
+        ),
+        "{hint}"
+    );
 }

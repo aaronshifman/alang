@@ -715,14 +715,18 @@ fn eval_prepare(
         let probe = cb
             .debug_probe(&cx, at, site.node, &p.expr)
             .map_err(|mut ds| {
-                for d in ds.iter_mut().filter(|d| d.code == "type.mismatch") {
+                let mut held = None;
+                for d in ds.iter_mut() {
                     if let Some(poly) = cb.debug_polymorphic(&cx, at, site.node, d) {
-                        let held = s.frames().ok().and_then(|ts| {
-                            let t = ts.into_iter().find(|t| t.task == site.task)?;
-                            t.frames.into_iter().find(|f| f.index == site.frame)
+                        // The frame's locals, as `debug_frames` prints them.
+                        let held = held.get_or_insert_with(|| {
+                            let ts = s.frames().unwrap_or_default();
+                            let t = ts.into_iter().find(|t| t.task == site.task);
+                            t.and_then(|t| t.frames.into_iter().find(|f| f.index == site.frame))
+                                .map(|f| f.locals)
+                                .unwrap_or_default()
                         });
-                        let hint =
-                            polymorphic_hint(&poly, &held.map(|f| f.locals).unwrap_or_default());
+                        let hint = polymorphic_hint(&poly, held);
                         d.hint = Some(match d.hint.take() {
                             Some(h) => format!("{hint}; {h}"),
                             None => hint,
@@ -761,13 +765,24 @@ fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)]) -> String {
     let tick = |xs: &[String]| xs.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>();
     let (def, vars) = (&poly.def, tick(&poly.vars).join(", "));
     let advice = "read values with `debug_frames`, or break in a caller where the type is concrete";
-    // The innermost binding of a name is the one in scope.
-    let value = |n: &str| held.iter().rev().find(|(m, _)| m == n).map(|(_, v)| v);
+    // The innermost binding of a name is the one in scope; a moved or unprintable one is
+    // left out.
+    let value = |n: &str| {
+        let v = &held.iter().rev().find(|(m, _)| m == n)?.1;
+        (v != "<moved>" && v != "…").then_some(v)
+    };
     match poly.locals.as_slice() {
-        [] => format!(
-            "{vars} is a type variable of `{def}`, and debug_eval checks the expression as \
-             `{def}`'s code is checked, for every type; {advice}"
-        ),
+        [] => {
+            let (are, s) = match poly.vars.len() {
+                1 => ("is a type variable", ""),
+                _ => ("are type variables", "s"),
+            };
+            format!(
+                "{vars} {are} of `{def}`: debug_eval types the expression as `{def}` itself is \
+                 typed, for every instance of the variable{s}, so a value of that type can't be \
+                 used at a concrete type here; {advice}"
+            )
+        }
         [x] => {
             let v = value(x).map_or(String::new(), |v| format!("; its value here is `{v}`"));
             format!("`{x}` is polymorphic in `{def}` ({vars}){v}; {advice}")

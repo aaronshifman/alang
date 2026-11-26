@@ -171,9 +171,11 @@ impl Prover {
         }
     }
 
-    /// Tries to prove `p` (against `implementation`, for a spec) within the per-property
-    /// budget and before the call's `deadline`. `harness` runs `p` as `check` does; `names` are
-    /// the call's constructor names. Must run on an [`alang_smt::STACK`]-sized stack.
+    /// Tries to prove `p` (against `implementation`, for a spec): mono, then the definedness
+    /// obligations, then the plain query, then induction on each candidate input, all within
+    /// the per-property budget and the call's `deadline` (A17). `harness` replays a plain
+    /// query's model as `check` runs `p`; `names` are the call's constructor names. Must run on
+    /// an [`alang_smt::STACK`]-sized stack.
     pub(crate) fn attempt(
         &mut self,
         cb: &Codebase,
@@ -192,6 +194,7 @@ impl Prover {
             Ok(s) => s,
             Err(why) => return Attempt::NoSolver(why),
         };
+        let flavour = solver.flavour();
         // The whole property's deadline (A17): its budget, capped by the call's.
         let until = Instant::now()
             .checked_add(cfg.time)
@@ -211,8 +214,9 @@ impl Prover {
         let obligations = query::definedness(&prog, &enc);
         let n = obligations.len();
         for (i, o) in obligations.iter().enumerate() {
-            // A1 + A17: an equal share of what remains, the plain query counting as one more.
-            let share = share(solver.flavour(), remaining() / (n - i + 1) as u32);
+            // A1 + A17: an equal share of what remains, everything after the obligations (the
+            // plain query and induction) counting as one more.
+            let share = limit_for(flavour, remaining() / (n - i + 1) as u32);
             let cause = match solver.query(&o.query, share).answer {
                 Answer::Unsat => continue,
                 Answer::Sat => String::new(),
@@ -233,70 +237,118 @@ impl Prover {
             enc: &enc,
             query: query::plain(&enc),
         };
-        // A17: the obligations' extra slot is everything after them. Of that, the plain query
-        // gets a quarter when there is an induction candidate, else all of it; the candidates'
-        // cases share what the plain query leaves.
-        let candidates = query::candidates(&prog);
+        // The plain query gets all that remains, or, when there is an induction candidate, a
+        // quarter of it up to PLAIN_CAP: a true recursive law usually needs induction, and the
+        // plain query then just runs out its time. The candidates split the rest (`induct`).
+        let candidates = query::candidates(&prog, &enc);
         let budget = if candidates.is_empty() {
             remaining()
         } else {
-            remaining() / 4
+            (remaining() / 4).min(PLAIN_CAP)
         };
+        let budget = limit_for(flavour, budget);
         let reply = solver.query(&job.query, budget);
-        let timed_out = reply.answer == Answer::Timeout;
-        let last = match job.plain_outcome(cfg, solver.label(), reply, budget) {
-            Attempt::Unknown(why) | Attempt::Timeout(why) if !candidates.is_empty() => why,
-            done => return done,
+        let answer = reply.answer.clone();
+        let outcome = job.plain_outcome(cfg, solver.label(), reply, budget);
+        let (timed_out, last) = match after_plain(&answer, outcome, !candidates.is_empty()) {
+            AfterPlain::Done(a) => return a,
+            AfterPlain::Induct { timed_out, last } => (timed_out, last),
         };
         let inputs = param_names(cb, p, prog.params.len());
         // Each candidate's cases are built only when it is tried.
         let tries = candidates
             .into_iter()
             .map(|i| (inputs[i].clone(), query::induction(&prog, &enc, i)));
-        match induct(
-            tries,
-            |q, t| solver.query(q, t).answer,
-            remaining,
-            timed_out,
-            last,
-        ) {
-            Ok(method) => Attempt::Proved {
+        let run = |q: &Query, t: Duration| solver.query(q, limit_for(flavour, t)).answer;
+        match induct(tries, run, remaining, timed_out, last) {
+            Induction::Proved(method) => Attempt::Proved {
                 method,
                 solver: solver.label().to_string(),
                 assumed: prog.assumed.clone(),
             },
-            Err(not) => not,
+            Induction::Unknown(why) => Attempt::Unknown(why),
+            Induction::Timeout(why) => Attempt::Timeout(why),
         }
     }
 }
+
+/// The most the plain query gets when there is an induction candidate.
+const PLAIN_CAP: Duration = Duration::from_millis(500);
 
 /// A17: a property that is not proved is a timeout only when some query timed out and less
 /// than this remains of its budget.
 const TIMEOUT_MARGIN: Duration = Duration::from_millis(50);
 
-/// Structural induction (spec §5.2, A19) after a plain query that was not decided (`timed_out`
-/// says whether it timed out, `last` is its reason). `tries` are the candidates in order, each
-/// as its input's name and its cases; `run` answers a query within a timeout, and each case
-/// gets all that `remaining` says is left (A17).
+/// What follows the plain query.
+#[derive(Debug)]
+enum AfterPlain {
+    /// The plain query's outcome stands.
+    Done(Attempt),
+    /// Induction runs, after a plain query that timed out (or not) with reason `last`.
+    Induct { timed_out: bool, last: String },
+}
+
+/// Induction follows only when the solver's own `answer` was undecided (unknown or timeout) and
+/// there are candidates. A plain `sat` keeps its `outcome` whatever the replay made of it: a
+/// refutation, a mismatch, or an inconclusive replay (a model that can't be decoded, an
+/// internal fault, a replay out of budget), which says nothing that induction could settle.
+fn after_plain(answer: &Answer, outcome: Attempt, candidates: bool) -> AfterPlain {
+    let undecided = matches!(answer, Answer::Unknown(_) | Answer::Timeout);
+    match outcome {
+        Attempt::Unknown(last) | Attempt::Timeout(last) if undecided && candidates => {
+            AfterPlain::Induct {
+                timed_out: *answer == Answer::Timeout,
+                last,
+            }
+        }
+        done => AfterPlain::Done(done),
+    }
+}
+
+/// How an induction ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Induction {
+    /// `induction on NAME`.
+    Proved(String),
+    /// Not proved; the last reason.
+    Unknown(String),
+    /// Not proved, a query timed out, and the budget is spent; the last reason.
+    Timeout(String),
+}
+
+/// Structural induction (spec §5.2, A19) after a plain query that the solver left undecided
+/// (`timed_out` says whether it timed out, `last` is its reason). `tries` are the candidates in
+/// order, each as its input's name and its cases; `run` answers a query within a timeout.
 ///
-/// A candidate whose every case is `unsat` proves the property: `Ok("induction on NAME")`.
-/// Otherwise the first case that isn't moves on to the next candidate, with the reason
-/// `induction on NAME: case C: sat|unknown|timeout`. A `sat` is never a counterexample (spec
-/// §5.2: the hypotheses may just be too weak), so its model is never asked for, and the result
-/// is never a refutation: with no candidate proved it is `Timeout` when some query timed out
-/// and less than [`TIMEOUT_MARGIN`] remains, else `Unknown`, with the last reason (A17).
-fn induct(
-    tries: impl IntoIterator<Item = (String, Vec<query::Case>)>,
+/// The time `remaining` is split fairly: each candidate gets what remains divided by the
+/// candidates left, and its cases share that, each getting all of the candidate's time still
+/// left. A candidate whose every case is `unsat` proves the property. Otherwise its first case
+/// that isn't moves on to the next candidate, with the reason
+/// `induction on NAME: case LABEL: sat|unknown|timeout`. A `sat` is never a counterexample
+/// (spec §5.2: the hypotheses may just be too weak), so no model is asked for and the result
+/// is never a refutation. With no candidate proved it is a timeout when some query timed out
+/// and less than [`TIMEOUT_MARGIN`] remains, else unknown, with the last reason (A17).
+fn induct<T>(
+    tries: T,
     mut run: impl FnMut(&Query, Duration) -> Answer,
     remaining: impl Fn() -> Duration,
     mut timed_out: bool,
     mut last: String,
-) -> Result<String, Attempt> {
-    'candidates: for (name, cases) in tries {
+) -> Induction
+where
+    T: IntoIterator<Item = (String, Vec<query::Case>)>,
+    T::IntoIter: ExactSizeIterator,
+{
+    let tries = tries.into_iter();
+    let n = tries.len();
+    'candidates: for (k, (name, cases)) in tries.enumerate() {
+        let slot = Instant::now() + remaining() / (n - k) as u32;
         // A candidate always has cases; none would prove nothing.
         let mut proved = !cases.is_empty();
         for case in cases {
-            let budget = remaining();
+            let budget = slot
+                .saturating_duration_since(Instant::now())
+                .min(remaining());
             let answer = if budget.is_zero() {
                 Answer::Timeout
             } else {
@@ -311,7 +363,7 @@ fn induct(
                     "timeout"
                 }
             };
-            last = format!("induction on {name}: case {}: {what}", case.ctor);
+            last = format!("induction on {name}: case {}: {what}", case.label);
             proved = false;
             if remaining().is_zero() {
                 break 'candidates;
@@ -319,28 +371,29 @@ fn induct(
             break;
         }
         if proved {
-            return Ok(format!("induction on {name}"));
+            return Induction::Proved(format!("induction on {name}"));
         }
     }
-    Err(if timed_out && remaining() < TIMEOUT_MARGIN {
-        Attempt::Timeout(last)
+    if timed_out && remaining() < TIMEOUT_MARGIN {
+        Induction::Timeout(last)
     } else {
-        Attempt::Unknown(last)
-    })
+        Induction::Unknown(last)
+    }
 }
 
-/// cvc5's per-query limit is a command-line flag, so each new limit restarts it: its shares
+/// cvc5's per-query limit is a command-line flag, so each new limit restarts it: its limits
 /// are rounded down to this bucket.
 const CVC5_BUCKET: Duration = Duration::from_millis(100);
 
-/// The timeout an obligation's `share` of the budget becomes for `flavour`: itself for z3;
-/// for cvc5, rounded down to a multiple of [`CVC5_BUCKET`], and at least one bucket.
-fn share(flavour: Flavour, share: Duration) -> Duration {
+/// The timeout a query given `budget` runs with on `flavour`: the budget itself for z3; for
+/// cvc5, rounded down to a multiple of [`CVC5_BUCKET`], and at least one bucket, so with less
+/// than a bucket left it can exceed what remains by up to one bucket.
+fn limit_for(flavour: Flavour, budget: Duration) -> Duration {
     match flavour {
-        Flavour::Z3 => share,
+        Flavour::Z3 => budget,
         Flavour::Cvc5 => {
             let b = CVC5_BUCKET.as_millis();
-            Duration::from_millis(((share.as_millis() / b).max(1) * b) as u64)
+            Duration::from_millis(((budget.as_millis() / b).max(1) * b) as u64)
         }
     }
 }
@@ -642,13 +695,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cvc5_shares_are_whole_buckets() {
+    fn cvc5_limits_are_whole_buckets() {
         let ms = Duration::from_millis;
-        assert_eq!(share(Flavour::Z3, ms(437)), ms(437));
-        assert_eq!(share(Flavour::Cvc5, ms(437)), ms(400));
-        assert_eq!(share(Flavour::Cvc5, ms(40)), ms(100));
-        assert_eq!(share(Flavour::Cvc5, Duration::ZERO), ms(100));
-        assert_eq!(share(Flavour::Cvc5, ms(500)), ms(500));
+        assert_eq!(limit_for(Flavour::Z3, ms(437)), ms(437));
+        assert_eq!(limit_for(Flavour::Cvc5, ms(437)), ms(400));
+        assert_eq!(limit_for(Flavour::Cvc5, ms(40)), ms(100));
+        assert_eq!(limit_for(Flavour::Cvc5, Duration::ZERO), ms(100));
+        assert_eq!(limit_for(Flavour::Cvc5, ms(500)), ms(500));
     }
 
     #[test]
@@ -676,10 +729,12 @@ mod tests {
         assert_eq!(with_fallback(&[], 2), ["input 1", "input 2"]);
     }
 
-    /// A case whose query's script is `answer`, so a fake solver can read its answer off it.
-    fn case(ctor: &str, answer: &str) -> query::Case {
+    /// A case labelled `label` whose query's script is `answer`, so a fake solver can read its
+    /// answer off it.
+    fn case(label: &str, answer: &str) -> query::Case {
         query::Case {
-            ctor: ctor.into(),
+            ctor: label.trim_matches(['(', ')']).into(),
+            label: label.into(),
             base: false,
             query: Query {
                 script: answer.into(),
@@ -704,81 +759,82 @@ mod tests {
 
     const PLENTY: Duration = Duration::from_secs(10);
 
+    fn tries(spec: &[(&str, &[(&str, &str)])]) -> Vec<(String, Vec<query::Case>)> {
+        spec.iter()
+            .map(|(name, cases)| {
+                let cases = cases.iter().map(|(l, a)| case(l, a)).collect();
+                (name.to_string(), cases)
+            })
+            .collect()
+    }
+
     #[test]
     fn every_case_unsat_proves_by_induction_on_that_input() {
         let mut asked = Vec::new();
-        let tries = vec![
-            (
-                "xs".to_string(),
-                vec![case("Nil", "unsat"), case("Cons", "sat")],
-            ),
-            (
-                "ys".to_string(),
-                vec![case("Nil", "unsat"), case("Cons", "unsat")],
-            ),
-        ];
-        let r = induct(tries, fake(&mut asked), || PLENTY, true, "plain".into());
-        assert_eq!(r.unwrap(), "induction on ys");
+        let t = tries(&[
+            ("xs", &[("(Nil)", "unsat"), ("(Cons _ _)", "sat")]),
+            ("ys", &[("(Nil)", "unsat"), ("(Cons _ _)", "unsat")]),
+        ]);
+        let r = induct(t, fake(&mut asked), || PLENTY, true, "plain".into());
+        assert_eq!(r, Induction::Proved("induction on ys".into()));
         assert_eq!(asked, ["unsat", "sat", "unsat", "unsat"]);
     }
 
     #[test]
     fn an_induction_sat_is_unknown_never_a_refutation() {
         let mut asked = Vec::new();
-        let tries = vec![(
-            "xs".to_string(),
-            vec![
-                case("Nil", "unsat"),
-                case("Cons", "sat"),
-                case("More", "unsat"),
+        let t = tries(&[(
+            "e",
+            &[
+                ("(Lit _)", "unsat"),
+                ("(If (BoolE _) _ _)", "sat"),
+                ("(If (Same _ _) _ _)", "unsat"),
             ],
-        )];
-        let r = induct(tries, fake(&mut asked), || PLENTY, false, "plain".into());
-        match r {
-            Err(Attempt::Unknown(why)) => assert_eq!(why, "induction on xs: case Cons: sat"),
-            other => panic!("{other:?}"),
-        }
+        )]);
+        let r = induct(t, fake(&mut asked), || PLENTY, false, "plain".into());
+        assert_eq!(
+            r,
+            Induction::Unknown("induction on e: case (If (BoolE _) _ _): sat".into())
+        );
         // The candidate is abandoned at its first undecided case.
         assert_eq!(asked, ["unsat", "sat"]);
     }
 
     #[test]
-    fn the_last_reason_wins_and_a_timeout_needs_a_spent_budget() {
+    fn with_time_left_the_last_reason_is_unknown_though_a_query_timed_out() {
         let mut asked = Vec::new();
-        let tries = vec![
-            ("a".to_string(), vec![case("Leaf", "timeout")]),
-            (
-                "b".to_string(),
-                vec![case("Leaf", "unsat"), case("Node", "unknown")],
-            ),
-        ];
-        // Time is left: unknown, with the last reason, though a query timed out.
-        let r = induct(
-            tries.clone(),
-            fake(&mut asked),
-            || PLENTY,
-            false,
-            "plain".into(),
+        let t = tries(&[
+            ("a", &[("(Leaf)", "timeout")]),
+            ("b", &[("(Leaf)", "unsat"), ("(Node _ _)", "unknown")]),
+        ]);
+        let r = induct(t, fake(&mut asked), || PLENTY, false, "plain".into());
+        assert_eq!(
+            r,
+            Induction::Unknown("induction on b: case (Node _ _): unknown".into())
         );
-        match r {
-            Err(Attempt::Unknown(why)) => assert_eq!(why, "induction on b: case Node: unknown"),
-            other => panic!("{other:?}"),
-        }
-        // No time left: a timeout, and no query is sent once nothing remains.
-        asked.clear();
+    }
+
+    #[test]
+    fn with_no_time_left_a_timeout_sends_no_query() {
+        let mut asked = Vec::new();
+        let t = tries(&[("a", &[("(Leaf)", "unsat")]), ("b", &[("(Leaf)", "unsat")])]);
         let r = induct(
-            tries,
+            t,
             fake(&mut asked),
             || Duration::ZERO,
             false,
             "plain".into(),
         );
-        match r {
-            Err(Attempt::Timeout(why)) => assert_eq!(why, "induction on a: case Leaf: timeout"),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            r,
+            Induction::Timeout("induction on a: case (Leaf): timeout".into())
+        );
         assert!(asked.is_empty(), "{asked:?}");
-        // The plain query's timeout counts, and its reason stands when nothing is tried.
+    }
+
+    #[test]
+    fn the_plain_querys_timeout_counts_and_its_reason_stands_alone() {
+        let mut asked = Vec::new();
         let r = induct(
             Vec::new(),
             fake(&mut asked),
@@ -786,18 +842,78 @@ mod tests {
             true,
             "plain".into(),
         );
-        match r {
-            Err(Attempt::Timeout(why)) => assert_eq!(why, "plain"),
+        assert_eq!(r, Induction::Timeout("plain".into()));
+    }
+
+    #[test]
+    fn a_candidate_without_cases_proves_nothing() {
+        let mut asked = Vec::new();
+        let t = tries(&[("a", &[])]);
+        let r = induct(t, fake(&mut asked), || PLENTY, false, "plain".into());
+        assert_eq!(r, Induction::Unknown("plain".into()));
+    }
+
+    #[test]
+    fn each_candidate_gets_a_fair_share_of_what_remains() {
+        let mut budgets = Vec::new();
+        let t = tries(&[
+            ("a", &[("(Leaf)", "sat")]),
+            ("b", &[("(Leaf)", "sat")]),
+            ("c", &[("(Leaf)", "sat")]),
+            ("d", &[("(Leaf)", "sat")]),
+        ]);
+        let run = |_: &Query, t: Duration| {
+            budgets.push(t);
+            Answer::Sat
+        };
+        induct(t, run, || PLENTY, false, "plain".into());
+        // With a constant 10 s left: 10/4, 10/3, 10/2, 10/1 (less the time the loop takes).
+        let want = [2500, 3333, 5000, 10000];
+        for (got, want) in budgets.iter().zip(want) {
+            let got = got.as_millis();
+            assert!(got <= want && got + 500 >= want, "{budgets:?}");
+        }
+        assert_eq!(budgets.len(), 4);
+    }
+
+    #[test]
+    fn induction_follows_only_an_undecided_solver_answer() {
+        let induct_after = |answer: Answer, outcome: Attempt, candidates: bool| {
+            matches!(
+                after_plain(&answer, outcome, candidates),
+                AfterPlain::Induct { .. }
+            )
+        };
+        // A sat whose replay was inconclusive keeps that outcome, unchanged.
+        let undecoded = "internal: cannot decode the solver's model: oops";
+        match after_plain(&Answer::Sat, Attempt::Unknown(undecoded.into()), true) {
+            AfterPlain::Done(Attempt::Unknown(why)) => assert_eq!(why, undecoded),
             other => panic!("{other:?}"),
         }
-        // A candidate without cases proves nothing.
-        let r = induct(
-            vec![("a".to_string(), Vec::new())],
-            fake(&mut asked),
-            || PLENTY,
-            false,
-            "plain".into(),
-        );
-        assert!(matches!(r, Err(Attempt::Unknown(_))), "{r:?}");
+        let out_of_budget = "the solver's counterexample ran out of budget when replayed";
+        assert!(!induct_after(
+            Answer::Sat,
+            Attempt::Unknown(out_of_budget.into()),
+            true
+        ));
+        // Undecided answers induct when there are candidates, and keep their reason.
+        match after_plain(&Answer::Timeout, Attempt::Timeout("slow".into()), true) {
+            AfterPlain::Induct { timed_out, last } => {
+                assert!(timed_out);
+                assert_eq!(last, "slow");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(induct_after(
+            Answer::Unknown("incomplete".into()),
+            Attempt::Unknown("incomplete".into()),
+            true
+        ));
+        // Without candidates the plain outcome stands.
+        assert!(!induct_after(
+            Answer::Timeout,
+            Attempt::Timeout("slow".into()),
+            false
+        ));
     }
 }

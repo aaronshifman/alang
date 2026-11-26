@@ -54,6 +54,8 @@ pub struct Encoded {
     /// Each function's number of parameters, and the property's.
     fun_arity: Vec<usize>,
     prop_arity: usize,
+    /// Per [`DataId`]: its value-sort data SCC (sorted), when that SCC is recursive.
+    recursive_sccs: Vec<Option<Vec<DataId>>>,
 }
 
 /// A constructor's symbols, quoted.
@@ -574,6 +576,12 @@ impl Encoded {
     pub fn ctor(&self, d: DataId, k: usize) -> &str {
         self.names.ctor(d, k)
     }
+
+    /// The value-sort data SCC holding instance `d` (sorted), if it is recursive: more than
+    /// one member, or a field of `d`'s own instance (A19's induction candidates).
+    pub fn recursive_scc(&self, d: DataId) -> Option<&[DataId]> {
+        self.recursive_sccs[d].as_deref()
+    }
 }
 
 fn param_names(prefix: &str, n: usize) -> Vec<String> {
@@ -595,11 +603,7 @@ fn typed_params(prefix: &str, params: &[MTy], n: &Names) -> String {
 /// result is callee first: each component's successors are in it or earlier. Each component
 /// is sorted. `edges[v]` are `v`'s successors. Recursive, but over at most the instance caps
 /// (A4: 64 data, 256 functions).
-pub(crate) fn sccs(
-    n: usize,
-    edges: &[Vec<usize>],
-    keep: &dyn Fn(usize) -> bool,
-) -> Vec<Vec<usize>> {
+fn sccs(n: usize, edges: &[Vec<usize>], keep: &dyn Fn(usize) -> bool) -> Vec<Vec<usize>> {
     struct T<'e> {
         edges: &'e [Vec<usize>],
         index: Vec<Option<usize>>,
@@ -700,7 +704,7 @@ fn emit_group(out: &mut String, defs: &[Def], recursive: bool) {
 }
 
 /// Whether component `c` is recursive: more than one member, or a self-edge.
-pub(crate) fn recursive(c: &[usize], edges: &[Vec<usize>]) -> bool {
+fn recursive(c: &[usize], edges: &[Vec<usize>]) -> bool {
     c.len() > 1 || edges[c[0]].contains(&c[0])
 }
 
@@ -949,7 +953,7 @@ impl Enc<'_> {
 }
 
 /// Each data instance's field references, sorted and deduplicated.
-pub(crate) fn data_edges(p: &Program) -> Vec<Vec<DataId>> {
+fn data_edges(p: &Program) -> Vec<Vec<DataId>> {
     p.datas
         .iter()
         .map(|d| {
@@ -996,6 +1000,16 @@ pub fn encode(p: &Program, o: Options) -> Encoded {
         data_sccs: sccs(p.datas.len(), &edges, &|d| p.datas[d].sort),
         data_edges: edges,
     };
+    let mut recursive_sccs = vec![None; p.datas.len()];
+    for c in enc
+        .data_sccs
+        .iter()
+        .filter(|c| recursive(c, &enc.data_edges))
+    {
+        for &d in c {
+            recursive_sccs[d] = Some(c.clone());
+        }
+    }
     let compares = close(std::mem::take(&mut bodies.compares), &enc.data_edges);
     enc.datatypes();
     enc.validity();
@@ -1028,6 +1042,7 @@ pub fn encode(p: &Program, o: Options) -> Encoded {
             .iter()
             .map(|d| (d.sym.clone(), d.valid.clone()))
             .collect(),
+        recursive_sccs,
         fun_arity: p.funs.iter().map(|f| f.params.len()).collect(),
         prop_arity: p.params.len(),
         names: n,

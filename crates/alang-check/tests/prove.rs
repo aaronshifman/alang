@@ -385,7 +385,7 @@ fn induction_proves_list_and_tree_laws() {
         ("append-assoc", "a"),
         ("mirror-size", "t"),
     ] {
-        let p = prove_one(&mut c, l, cfg());
+        let p = prove_one(&mut c, l, induction());
         assert_eq!(p.status, ProofStatus::Proved, "{l}: {p:?}");
         assert_eq!(p.method, Some(format!("induction on {input}")), "{l}");
         assert_eq!(p.reason, None, "{l}");
@@ -403,7 +403,7 @@ fn induction_over_mutually_recursive_data() {
 (def fsize (fn (f) (match f ((FNil) 0) ((FCons t r) (+ (tsize t) (fsize r))))))
 (def fappend (fn (f g) (match f ((FNil) g) ((FCons t r) (FCons t (fappend r g))))))
 (law fsize-append (fn (f g) (eq (fsize (fappend f g)) (+ (fsize f) (fsize g)))))");
-    let p = prove_one(&mut c, "fsize-append", cfg());
+    let p = prove_one(&mut c, "fsize-append", induction());
     assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
 }
 
@@ -423,7 +423,7 @@ fn induction_over_a_gadt_uses_only_its_possible_constructors() {
 (def swap : (-> (Expr Int) (Expr Int)) (fn (e) (match e ((Lit n) (Lit n)) ((Add x y) (Add (swap y) (swap x))) ((If c a b) (If c (swap a) (swap b))))))
 (law ev-swap (fn (e) (eq (ev-int (swap e)) (ev-int e))))",
     );
-    let p = prove_one(&mut c, "ev-swap", cfg());
+    let p = prove_one(&mut c, "ev-swap", induction());
     assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
     assert_eq!(p.method.as_deref(), Some("induction on e"));
 }
@@ -456,7 +456,10 @@ fn a_true_law_needing_a_lemma_is_unknown_not_refuted() {
     );
     // The last reason is the induction's: its Cons case needs a lemma.
     let why = p.reason.as_deref().unwrap();
-    assert!(why.starts_with("induction on xs: case Cons: "), "{why}");
+    assert!(
+        why.starts_with("induction on xs: case (Cons _ _): "),
+        "{why}"
+    );
     // Nothing is remembered either: a later check doesn't replay a counterexample.
     let member = c
         .props()
@@ -466,4 +469,52 @@ fn a_true_law_needing_a_lemma_is_unknown_not_refuted() {
         .unwrap()
         .member;
     assert!(c.counterexamples(member).unwrap().is_empty());
+}
+
+/// The induction tests' budget: the plain query gets its 500 ms cap, the cases the rest.
+fn induction() -> ProveConfig {
+    ProveConfig {
+        time: Duration::from_secs(4),
+        ..cfg()
+    }
+}
+
+#[test]
+fn a_false_law_the_plain_query_misses_is_never_proved() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // False at 40 elements: the plain query's 375 ms are usually too short to build one, and
+    // the induction's Cons case is then sat, which is neither a proof nor a counterexample:
+    // nothing is recorded or remembered. A plain refutation is fine too; a proof never is.
+    let mut c = cb("(law short (fn (xs) (< (length xs) 40)))");
+    let p = prove_one(
+        &mut c,
+        "short",
+        ProveConfig {
+            time: Duration::from_millis(1500),
+            ..cfg()
+        },
+    );
+    assert_ne!(p.status, ProofStatus::Proved, "{p:?}");
+    if p.status != ProofStatus::Refuted {
+        let why = p.reason.as_deref().unwrap();
+        assert!(
+            why.starts_with("induction on xs: case (Cons _ _): "),
+            "{p:?}"
+        );
+        assert!(
+            alang_check::cached(&c, "short").unwrap()[0]
+                .counterexample
+                .is_none()
+        );
+        let member = c
+            .props()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "short")
+            .unwrap()
+            .member;
+        assert!(c.counterexamples(member).unwrap().is_empty());
+    }
 }

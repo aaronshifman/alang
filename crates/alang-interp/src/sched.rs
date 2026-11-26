@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::budget::Fault;
-use crate::machine::{Machine, Step};
+use crate::machine::{DropAt, Machine, Step};
 use crate::tasks::{GroupId, Key, State, Task, TaskId, Unwind, Wait};
 
 impl Machine<'_, '_, '_> {
@@ -16,7 +16,12 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks the rule for reaching a yield point (spec §4.4). `Some` replaces the operation.
+    /// A drop point first (V7 H29): a drop releases what it held, a mutex included, before the
+    /// lock is checked.
     pub(crate) fn yield_point(&mut self) -> Result<Option<Step>, Fault> {
+        if self.drop_point(DropAt::Stmt)? {
+            return Ok(Some(Step::Go));
+        }
         if self.task().lock_depth > 0 {
             return Err(Fault::new(
                 "mutex.yield_while_locked",
@@ -62,7 +67,7 @@ impl Machine<'_, '_, '_> {
     pub(crate) fn park(&mut self, w: Wait) {
         match w {
             Wait::Retry(..) => self.frame().pc -= 1,
-            Wait::Group(_) | Wait::Drain(_) => {}
+            Wait::Group(_) | Wait::Drain(_) | Wait::Orphans => {}
         }
         let key = w.key();
         if key != Key::Timer {
@@ -96,7 +101,7 @@ impl Machine<'_, '_, '_> {
     /// Makes a parked task runnable. Wakes may be spurious: every wait re-checks its condition.
     pub(crate) fn wake_task(&mut self, t: TaskId) {
         if let State::Parked(w) = self.tasks[t as usize].state {
-            if matches!(w, Wait::Group(_) | Wait::Drain(_)) {
+            if matches!(w, Wait::Group(_) | Wait::Drain(_) | Wait::Orphans) {
                 self.tasks[t as usize].resume = Some(w);
             }
             self.ready(t);
@@ -118,6 +123,12 @@ impl Machine<'_, '_, '_> {
             Wait::Retry(..) => Ok(Step::Go),
             Wait::Group(g) => self.group_wait(g),
             Wait::Drain(g) => self.drain(g),
+            Wait::Orphans if self.live == 1 => match self.result.take() {
+                Some(Ok(v)) => Ok(Step::Finished(v)),
+                Some(Err(f)) => Ok(Step::Failed(f)),
+                None => Err(Fault::internal("the entry waited without its value")),
+            },
+            Wait::Orphans => Ok(Step::Park(Wait::Orphans)),
         }
     }
 
@@ -175,7 +186,7 @@ impl Machine<'_, '_, '_> {
             if !self.runnable.is_empty() {
                 let i = self.rng.below(self.runnable.len());
                 let t = self.runnable.swap_remove(i);
-                self.switch_to(t);
+                self.switch_to(t)?;
                 return Ok(());
             }
             let next = [self.timers.first(), self.deadlines.first()]
@@ -210,14 +221,19 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    fn switch_to(&mut self, t: TaskId) {
+    /// Switches to task `t`. Drops queued while the current task ran are routed to their
+    /// owners first, so another task never runs them (H29, I1).
+    fn switch_to(&mut self, t: TaskId) -> Result<(), Fault> {
+        self.route_drops()?;
+        debug_assert!(self.heap.dropped.is_empty(), "every drop is routed");
         if t == self.cur {
-            return;
+            return Ok(());
         }
         let mine = std::mem::take(&mut self.frames);
         self.tasks[self.cur as usize].frames = mine;
         self.frames = std::mem::take(&mut self.tasks[t as usize].frames);
         self.cur = t;
+        Ok(())
     }
 
     /// Every task is parked and no timer is pending (spec §5.5): one line per blocked task.

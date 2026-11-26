@@ -6,8 +6,8 @@ use std::io::Write;
 use std::rc::Rc;
 
 use alang_lower::{
-    BlockId, CodeOp, CodeRef, Const, FunId, GlobalId, Op, PreludeCtor, Prim, Program, Stmt, Term,
-    Var,
+    BlockId, CodeOp, CodeRef, Const, EffectId, FunId, GlobalId, Op, PreludeCtor, Prim, Program,
+    Stmt, Term, Var,
 };
 use alang_store::{Hash, NO_NODE};
 use alang_syntax::{INT_MAX, INT_MIN, Lit};
@@ -18,7 +18,7 @@ use crate::conc::not_sendable;
 use crate::heap::{Heap, Obj};
 use crate::os::{self, IoErr};
 use crate::structural;
-use crate::tasks::{Clock, Finish, Group, GroupId, Key, Rng, Task, TaskId, Unwind, Wait};
+use crate::tasks::{Clock, Group, GroupId, Key, Rng, Task, TaskId, Unwind, Wait};
 use crate::value::{Decoded, Word};
 
 /// A fault's trace keeps this many innermost sites ...
@@ -258,6 +258,19 @@ pub(crate) trait Hook {
     fn fault(&mut self, m: &mut Machine, f: &Fault) -> Result<(), Fault>;
     /// Before argument `i` of `n` is applied (`run_applied`).
     fn applying(&mut self, _m: &mut Machine, _i: usize, _n: usize) {}
+    /// Frames of the current task moved by the step just taken (V7 H32): after the step,
+    /// before `after`.
+    fn moved(&mut self, _m: &Machine, _ev: Moved) {}
+}
+
+/// Frames a `perform`, a resume or a drop moved (V7 H32, spec §4.2's pops and pushes), by
+/// serial, bottom first. Recorded only for a hook (`Machine.track_moves`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Moved {
+    /// A `perform` detached these frames into a continuation.
+    Detached(Vec<u64>),
+    /// A resume attached them again; or, `dropping`, a drop attached them to unwind them.
+    Attached { serials: Vec<u64>, dropping: bool },
 }
 
 /// The hook of an ordinary run: nothing.
@@ -299,6 +312,44 @@ pub(crate) enum Ret {
     /// A `with-mutex` callback: its `Pair` updates this mutex; the second component goes into
     /// the caller's variable.
     Mutex(Word, Var),
+    /// The bottom frame of a handled body: handler record `Machine.handles[k]` (V7 H28).
+    Handle(u32),
+}
+
+/// A `handle`'s handler, from `Op::Handle` until its body returns or unwinds (V7 H28, H29).
+pub(crate) struct HandleRec {
+    pub(crate) effect: EffectId,
+    /// Owned: the clause closures (operation order), and the return clause.
+    pub(crate) clauses: Vec<Word>,
+    pub(crate) ret_clause: Option<Word>,
+    /// Where the handle's value goes: the frame that ran `handle`, then whoever resumed the body
+    /// last. `None` while the body is suspended in a continuation (or being dropped).
+    pub(crate) ret: Option<Ret>,
+}
+
+/// A continuation's slot: `Machine.conts`, indexed by `Obj::Cont(id)` (V7 H28).
+pub(crate) enum ContSlot {
+    /// The detached segment, bottom (the `Ret::Handle` frame) first; the top frame waits for
+    /// the operation's result in `dst`. `owner` is the task that captured it (H29).
+    Suspended {
+        frames: Vec<Frame>,
+        dst: Var,
+        owner: TaskId,
+    },
+    /// Resumed once already, or dropped or abandoned (H29): any further resume faults.
+    Resumed,
+}
+
+/// Where a call of a function value runs, when the value is a continuation: a resume is a drop
+/// point (H29) unless the caller has just passed one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropAt {
+    /// Inside the top frame's statement (its pc is past it): a drop rewinds the pc.
+    Stmt,
+    /// Inside the top frame's terminator: a drop leaves the pc as it is.
+    Term,
+    /// Not a drop point.
+    Not,
 }
 
 pub(crate) struct Frame {
@@ -381,6 +432,19 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) next_serial: u64,
     /// The primitives this run refuses (`check_guard`). `None` in ordinary runs.
     pub(crate) guard: Option<Guard>,
+    /// Handler records, by `Ret::Handle` index; `None` is free (V7 H28).
+    pub(crate) handles: Vec<Option<HandleRec>>,
+    pub(crate) free_handles: Vec<u32>,
+    /// Continuations, by `Obj::Cont` id (V7 H28).
+    pub(crate) conts: Vec<ContSlot>,
+    /// Slots of continuations whose object is freed and that are resumed or dropped.
+    pub(crate) free_conts: Vec<u32>,
+    /// Record `moves` for a hook (`run_with`, when `H::ACTIVE`).
+    pub(crate) track_moves: bool,
+    pub(crate) moves: Vec<Moved>,
+    /// The entry's value (or the fault it unwound with) while it waits for orphaned tasks
+    /// (`Wait::Orphans`).
+    pub(crate) result: Option<Result<Word, Fault>>,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -442,6 +506,13 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             liveness: HashMap::new(),
             next_serial: 0,
             guard: config.splice.then_some(Guard::Splice),
+            handles: Vec::new(),
+            free_handles: Vec::new(),
+            conts: Vec::new(),
+            free_conts: Vec::new(),
+            track_moves: false,
+            moves: Vec::new(),
+            result: None,
         }
     }
 
@@ -451,6 +522,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
         h: &mut H,
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
     ) -> Result<Outcome, Fault> {
+        self.track_moves = H::ACTIVE;
         self.run(h, args)
     }
 }
@@ -491,10 +563,7 @@ impl<'p> Machine<'p, '_, '_> {
             if H::ACTIVE {
                 h.applying(self, i, args.len());
             }
-            let r = match self
-                .closure_fun(v)
-                .and_then(|f| self.push(f, &[v, a], Ret::Root))
-            {
+            let r = match self.call_value(v, a, Ret::Root, DropAt::Not) {
                 Ok(()) => self.drive(h),
                 Err(f) => Err(self.report(h, f)),
             };
@@ -511,8 +580,9 @@ impl<'p> Machine<'p, '_, '_> {
                 }
             };
         }
-        // A normal end: release the globals.
-        if let Err(f) = self.release_globals() {
+        // A normal end: release the globals, then settle every continuation still suspended
+        // (H30), so the heap holds only what the result holds.
+        if let Err(f) = self.release_globals().and_then(|()| self.abandon_conts()) {
             return Err(self.report(h, f));
         }
         Ok(Outcome::Value(v))
@@ -545,6 +615,7 @@ impl<'p> Machine<'p, '_, '_> {
                 Err(f) => {
                     let f = self.located(f);
                     if H::ACTIVE {
+                        self.deliver_moves(h);
                         h.fault(self, &f)?;
                     }
                     if f.ends_run() {
@@ -554,6 +625,9 @@ impl<'p> Machine<'p, '_, '_> {
                     Step::Go
                 }
             };
+            if H::ACTIVE {
+                self.deliver_moves(h);
+            }
             let scheduled = match step {
                 Step::Go => Ok(()),
                 Step::Yield => {
@@ -572,7 +646,7 @@ impl<'p> Machine<'p, '_, '_> {
                 }
                 // The hook saw this fault when it was raised.
                 Step::Failed(mut f) => {
-                    if let Err(g) = self.release_globals() {
+                    if let Err(g) = self.release_globals().and_then(|()| self.abandon_conts()) {
                         return Err(self.report(h, g));
                     }
                     f.unwound = true;
@@ -589,6 +663,13 @@ impl<'p> Machine<'p, '_, '_> {
                 let f = heap_full(self.heap.words(), self.max_heap_words);
                 return Err(self.report(h, f));
             }
+        }
+    }
+
+    /// Hands the frames moved by the last step to `h` (H32).
+    fn deliver_moves<H: Hook>(&mut self, h: &mut H) {
+        for ev in std::mem::take(&mut self.moves) {
+            h.moved(self, ev);
         }
     }
 
@@ -795,8 +876,7 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Op::CallClosure { clo, arg } => {
                 let (c, a) = (self.get(*clo), self.get(*arg));
-                let f = self.closure_fun(c)?;
-                self.push(f, &[c, a], Ret::Var(dst))?;
+                self.call_value(c, a, Ret::Var(dst), DropAt::Stmt)?;
                 return Ok(Step::Go);
             }
             Op::MakeClosure { fun, captured } => {
@@ -850,9 +930,34 @@ impl<'p> Machine<'p, '_, '_> {
                 }
             },
             Op::Code { op, args } => self.code(op, &self.gets(args))?,
-            // V7: Task 14
-            Op::Handle { .. } | Op::Perform { .. } => {
-                return Err(Fault::internal("handlers run from V7 Task 14"));
+            Op::Handle {
+                effect,
+                body,
+                clauses,
+                ret,
+            } => {
+                if self.drop_point(DropAt::Stmt)? {
+                    return Ok(Step::Go);
+                }
+                let rec = HandleRec {
+                    effect: *effect,
+                    clauses: self.gets(clauses),
+                    ret_clause: ret.map(|r| self.get(r)),
+                    ret: Some(Ret::Var(dst)),
+                };
+                let body = self.get(*body);
+                return self.handle(rec, body);
+            }
+            Op::Perform {
+                effect,
+                index,
+                args,
+            } => {
+                if self.drop_point(DropAt::Stmt)? {
+                    return Ok(Step::Go);
+                }
+                let args = self.gets(args);
+                return self.perform(dst, *effect, *index, args);
             }
             Op::Prim {
                 prim: Prim::Scope,
@@ -963,7 +1068,15 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Term::TailCallClosure { clo, arg } => {
                 let (c, a) = (self.get(*clo), self.get(*arg));
-                let f = self.closure_fun(c)?;
+                let f = match self.heap.get(c) {
+                    Some(Obj::Closure { fun, .. }) => *fun,
+                    Some(Obj::Cont(_)) => {
+                        // The checks run before the frame is popped (H28).
+                        self.resume_cont(c, a, None, DropAt::Term)?;
+                        return Ok(Step::Go);
+                    }
+                    _ => return Err(Fault::internal("calling a non-closure")),
+                };
                 let ret = self.frames.pop().expect("a frame is running").ret;
                 self.push(f, &[c, a], ret)?;
                 Ok(Step::Go)
@@ -1029,15 +1142,14 @@ impl<'p> Machine<'p, '_, '_> {
 
     fn ret(&mut self, v: Word) -> Result<Step, Fault> {
         let fr = self.frames.pop().expect("a frame is running");
-        match fr.ret {
-            Ret::Root => {
-                if self.live != 1 {
-                    return Err(Fault::internal(
-                        "the entry returned while tasks were running",
-                    ));
-                }
-                Ok(Step::Finished(v))
-            }
+        self.deliver(&fr, fr.ret, v)
+    }
+
+    /// Delivers `v`, the value of frame `fr` (popped), to `ret`.
+    fn deliver(&mut self, fr: &Frame, ret: Ret, v: Word) -> Result<Step, Fault> {
+        match ret {
+            // The entry's end: drops first, then (once no task is left) the outcome.
+            Ret::Root => self.task_end(true, Ok(v)),
             Ret::Var(d) => {
                 self.set(d, v);
                 Ok(Step::Go)
@@ -1054,18 +1166,18 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Ret::Task => {
                 if self.heap.mutable_reachable(v) {
+                    // Released before the task's end, so a continuation it held drops in this
+                    // task (H29).
                     self.heap.dec(v)?;
                     let mut f = not_sendable("a task's result");
-                    let (origin, fun, def) = self.blame(std::slice::from_ref(&fr));
+                    let (origin, fun, def) = self.blame(std::slice::from_ref(fr));
                     (f.origin, f.fun, f.def) = (origin, fun, def);
-                    (f.trace, f.elided) = self.trace(std::slice::from_ref(&fr));
+                    (f.trace, f.elided) = self.trace(std::slice::from_ref(fr));
                     f.task = Some(self.task().site.clone());
                     f.task_id = Some(self.cur);
-                    self.end_task(self.cur, Finish::Faulted(f))?;
-                    return Ok(Step::TaskDone);
+                    return self.task_end(false, Err(f));
                 }
-                self.finish_task(v)?;
-                Ok(Step::TaskDone)
+                self.task_end(false, Ok(v))
             }
             Ret::Scope(g, d) => {
                 let grp = &mut self.groups[g as usize];
@@ -1074,6 +1186,20 @@ impl<'p> Machine<'p, '_, '_> {
                 self.group_wait(g)
             }
             Ret::Mutex(m, d) => self.mutex_return(m, d, v),
+            // The handled body returned: the handler is gone, and the return clause (or the
+            // identity) gives the handle's value.
+            Ret::Handle(k) => {
+                let (ret_clause, to) = self.free_handle(k)?;
+                let to =
+                    to.ok_or_else(|| Fault::internal("a running handled body has no return"))?;
+                match ret_clause {
+                    Some(c) => {
+                        self.call_value(c, v, to, DropAt::Not)?;
+                        Ok(Step::Go)
+                    }
+                    None => self.deliver(fr, to, v),
+                }
+            }
         }
     }
 
@@ -1634,6 +1760,299 @@ impl<'p> Machine<'p, '_, '_> {
     }
 }
 
+/// Handlers and continuations (V7 H28): `handle`, `perform`, and calls of function values,
+/// which may resume a continuation.
+impl Machine<'_, '_, '_> {
+    /// Calls function value `f` on `a`, consuming both, with its value going to `ret`: a
+    /// closure's function is pushed; a continuation is resumed (`resume_cont`).
+    pub(crate) fn call_value(
+        &mut self,
+        f: Word,
+        a: Word,
+        ret: Ret,
+        at: DropAt,
+    ) -> Result<(), Fault> {
+        match self.heap.get(f) {
+            Some(Obj::Closure { fun, .. }) => {
+                let fun = *fun;
+                self.push(fun, &[f, a], ret)
+            }
+            Some(Obj::Cont(_)) => self.resume_cont(f, a, Some(ret), at),
+            _ => Err(Fault::internal("calling a non-closure")),
+        }
+    }
+
+    /// `Op::Handle`: installs `rec` and runs `body` (a thunk) under it.
+    fn handle(&mut self, rec: HandleRec, body: Word) -> Result<Step, Fault> {
+        let k = match self.free_handles.pop() {
+            Some(k) => {
+                self.handles[k as usize] = Some(rec);
+                k
+            }
+            None => {
+                self.handles.push(Some(rec));
+                (self.handles.len() - 1) as u32
+            }
+        };
+        if let Err(f) = self.call_value(body, Word::UNIT, Ret::Handle(k), DropAt::Not) {
+            // The body was released; so is the handler.
+            let (c, _) = self.free_handle(k)?;
+            if let Some(c) = c {
+                self.heap.dec(c)?;
+            }
+            return Err(f);
+        }
+        Ok(Step::Go)
+    }
+
+    /// Frees handler record `k`, releasing its operation clauses. Returns its return clause
+    /// (owned) and where the handle's value goes.
+    pub(crate) fn free_handle(&mut self, k: u32) -> Result<(Option<Word>, Option<Ret>), Fault> {
+        let rec = self
+            .handles
+            .get_mut(k as usize)
+            .and_then(Option::take)
+            .ok_or_else(|| Fault::internal(format!("handler record {k} is not in use")))?;
+        self.free_handles.push(k);
+        for c in rec.clauses {
+            self.heap.dec(c)?;
+        }
+        Ok((rec.ret_clause, rec.ret))
+    }
+
+    /// `Op::Perform`: detaches the frames up to the nearest handler of `effect` into a
+    /// continuation, and runs the operation's clause where the `handle` was (H28).
+    fn perform(
+        &mut self,
+        dst: Var,
+        effect: EffectId,
+        index: u32,
+        args: Vec<Word>,
+    ) -> Result<Step, Fault> {
+        let handles = &self.handles;
+        let found = self.frames.iter().rposition(|f| match f.ret {
+            Ret::Handle(k) => handles[k as usize]
+                .as_ref()
+                .is_some_and(|r| r.effect == effect),
+            _ => false,
+        });
+        let release = |m: &mut Self, args: &[Word]| -> Result<(), Fault> {
+            for a in args {
+                m.heap.dec(*a)?;
+            }
+            Ok(())
+        };
+        let Some(at) = found else {
+            release(self, &args)?;
+            let info = &self.prog.effects[effect as usize];
+            let op = info.ops.get(index as usize).map_or("?", |o| o.0.as_str());
+            if let Some(Guard::Pure(_)) = self.guard {
+                return Err(Fault::new(
+                    "debug.eval_effect",
+                    format!(
+                        "`{op}` performs `{}`; debug_eval runs apart from the program's handlers",
+                        info.name
+                    ),
+                ));
+            }
+            return Err(Fault::new(
+                "eval.unhandled_effect",
+                format!("no handler for `{op}` of `{}` is installed", info.name),
+            ));
+        };
+        // The clause's `%apply` frame replaces the segment: check its depth while the frames
+        // are still in place.
+        if at + 1 > self.max_depth {
+            release(self, &args)?;
+            return Err(Fault::new(
+                "eval.stack_overflow",
+                format!("the call stack is deeper than {} frames", self.max_depth),
+            ));
+        }
+        let Ret::Handle(k) = self.frames[at].ret else {
+            unreachable!("found by its Ret::Handle")
+        };
+        let n = args.len() as u32;
+        let apply = *self
+            .prog
+            .applies
+            .get(&(n + 1))
+            .ok_or_else(|| Fault::internal(format!("no %apply{}", n + 1)))?;
+        let rec = self.handles[k as usize]
+            .as_mut()
+            .expect("found by its record");
+        let ret = rec
+            .ret
+            .take()
+            .ok_or_else(|| Fault::internal("an attached handler has no return"))?;
+        let c = *rec
+            .clauses
+            .get(index as usize)
+            .ok_or_else(|| Fault::internal("an operation index out of range"))?;
+        let seg = self.frames.split_off(at);
+        if self.track_moves {
+            self.moves
+                .push(Moved::Detached(seg.iter().map(|f| f.serial).collect()));
+        }
+        let slot = ContSlot::Suspended {
+            frames: seg,
+            dst,
+            owner: self.cur,
+        };
+        let id = match self.free_conts.pop() {
+            Some(id) => {
+                self.conts[id as usize] = slot;
+                id
+            }
+            None => {
+                self.conts.push(slot);
+                (self.conts.len() - 1) as u32
+            }
+        };
+        let kw = self.heap.alloc(Obj::Cont(id));
+        self.heap.inc(c)?;
+        let mut a = Vec::with_capacity(args.len() + 2);
+        a.push(c);
+        a.extend(args);
+        a.push(kw);
+        self.push(apply, &a, ret)?;
+        Ok(Step::Go)
+    }
+
+    /// Resumes continuation `kw` with `v`, consuming both; the handle's value then goes to
+    /// `ret`, or (`None`, a tail call) to the top frame's, which is popped once the checks
+    /// pass. A drop point (`at`). Every check runs before anything moves (H28).
+    pub(crate) fn resume_cont(
+        &mut self,
+        kw: Word,
+        v: Word,
+        ret: Option<Ret>,
+        at: DropAt,
+    ) -> Result<(), Fault> {
+        if at != DropAt::Not && !self.frames.is_empty() && self.drop_point(at)? {
+            // The statement or terminator runs again after the drop.
+            return Ok(());
+        }
+        let Some(Obj::Cont(id)) = self.heap.get(kw) else {
+            return Err(Fault::internal("resuming a non-continuation"));
+        };
+        let id = *id as usize;
+        let refused = if let Some(Guard::Pure(old)) = self.guard
+            && Heap::slot(kw).is_some_and(|i| i < old)
+        {
+            Some(Fault::new(
+                "debug.eval_effect",
+                "the expression resumes a continuation of the paused program; debug_eval \
+                 runs apart from the program's handlers",
+            ))
+        } else {
+            match &self.conts[id] {
+                ContSlot::Resumed => Some(Fault::new(
+                    "eval.resumed_twice",
+                    "this continuation was already resumed: a resumption runs at most once",
+                )),
+                ContSlot::Suspended { owner, .. } if *owner != self.cur => Some(Fault::new(
+                    "task.not_sendable",
+                    "a continuation belongs to the task that captured it",
+                )),
+                ContSlot::Suspended { frames, .. }
+                    if self.frames.len() + frames.len() > self.max_depth =>
+                {
+                    Some(Fault::new(
+                        "eval.stack_overflow",
+                        format!("the call stack is deeper than {} frames", self.max_depth),
+                    ))
+                }
+                ContSlot::Suspended { .. } => None,
+            }
+        };
+        if let Some(f) = refused {
+            self.heap.dec(kw)?;
+            self.heap.dec(v)?;
+            if ret.is_none() {
+                // Paused inside the terminator, its operands consumed.
+                self.pause_in_term();
+            }
+            return Err(f);
+        }
+        let ContSlot::Suspended {
+            frames: mut seg,
+            dst,
+            ..
+        } = std::mem::replace(&mut self.conts[id], ContSlot::Resumed)
+        else {
+            unreachable!("checked above")
+        };
+        let ret = match ret {
+            Some(r) => r,
+            None => self.frames.pop().expect("a frame is running").ret,
+        };
+        let Ret::Handle(b) = seg[0].ret else {
+            return Err(Fault::internal(
+                "a continuation's bottom frame is not a handled body",
+            ));
+        };
+        self.handles[b as usize]
+            .as_mut()
+            .ok_or_else(|| Fault::internal("a suspended body lost its handler"))?
+            .ret = Some(ret);
+        seg.last_mut().expect("a segment has frames").locals[dst as usize] = v;
+        if self.track_moves {
+            self.moves.push(Moved::Attached {
+                serials: seg.iter().map(|f| f.serial).collect(),
+                dropping: false,
+            });
+        }
+        self.frames.append(&mut seg);
+        self.heap.dec(kw)
+    }
+
+    /// Leaves the top frame paused inside its terminator (pc past the block's end), after the
+    /// terminator's consuming operands were released: `owned_in` then excludes them.
+    pub(crate) fn pause_in_term(&mut self) {
+        let prog = self.prog;
+        let fr = self.frame();
+        fr.pc = prog.funs[fr.fun as usize].blocks[fr.block as usize]
+            .stmts
+            .len()
+            + 1;
+    }
+}
+
+/// The references a frame of `fun` at `(block, pc)` owns (`finished`: stopped between
+/// statements; see `alang_lower::owned_at` and `owned_between`). A pc past the block's end is
+/// a frame paused inside its terminator (a tail resume that faulted, H28): everything the
+/// statements left, except the terminator's consuming operands, which were released.
+pub(crate) fn owned_in(
+    fun: &alang_lower::Fun,
+    live: &[BTreeSet<Var>],
+    block: BlockId,
+    pc: usize,
+    finished: bool,
+) -> Vec<Var> {
+    let b = &fun.blocks[block as usize];
+    if pc <= b.stmts.len() {
+        return if finished {
+            alang_lower::owned_between(fun, live, block, pc)
+        } else {
+            alang_lower::owned_at(fun, live, block, pc)
+        };
+    }
+    let mut owned = alang_lower::owned_between(fun, live, block, b.stmts.len());
+    let consumed: Vec<Var> = match &b.term {
+        Term::TailCallClosure { clo, arg } => vec![*clo, *arg],
+        Term::TailCall { args, .. } | Term::Jump { args, .. } => args.clone(),
+        Term::Ret(x) => vec![*x],
+        _ => Vec::new(),
+    };
+    for c in consumed {
+        if let Some(i) = owned.iter().position(|v| *v == c) {
+            owned.remove(i);
+        }
+    }
+    owned
+}
+
 /// Why `debug_eval` never runs `prim`, if it doesn't. These are exactly the built-ins whose V3
 /// row has `io` ("performs io") or `async` ("is async"), the labels `debug_probe` refuses
 /// statically (`Prim::is_io` and `is_async` are pinned to those rows by a test). The dynamic
@@ -1757,6 +2176,116 @@ mod hook_tests {
         // The entry, then `f` four times by tail call: each a new frame.
         assert_eq!(h.0.len(), 5, "{:?}", h.0);
         assert!(h.0.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    const ASK: &str = "(effect Ask (ask : (-> Int)))";
+
+    #[test]
+    fn a_perform_with_no_handler_faults_with_a_trace() {
+        // Checked programs can't reach it (H8): retarget the perform at an effect nobody handles.
+        let mut prog = lowered(ASK, "(handle (ask) (ask (k) (k 1)))");
+        let mut other = prog.effects[0].clone();
+        other.name = "Other".into();
+        prog.effects.push(other);
+        for f in &mut prog.funs {
+            for b in &mut f.blocks {
+                for st in &mut b.stmts {
+                    if let Stmt::Let(_, Op::Perform { effect, .. }) = st {
+                        *effect = 1;
+                    }
+                }
+            }
+        }
+        let cfg = Config::default();
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+        let f = m.run_with(&mut NoHook, &|_| Ok(Vec::new())).unwrap_err();
+        assert_eq!(f.code, "eval.unhandled_effect");
+        assert_eq!(f.message, "no handler for `ask` of `Other` is installed");
+        assert!(!f.trace.is_empty());
+    }
+
+    struct Moves(Vec<Moved>);
+    impl Hook for Moves {
+        const ACTIVE: bool = true;
+        fn before(&mut self, _: &mut Machine) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn after(&mut self, _: &mut Machine) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn fault(&mut self, _: &mut Machine, _: &Fault) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn moved(&mut self, _: &Machine, ev: Moved) {
+            self.0.push(ev);
+        }
+    }
+
+    fn moves(expr: &str) -> Vec<Moved> {
+        let prog = lowered(ASK, expr);
+        let cfg = Config::default();
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+        let mut h = Moves(Vec::new());
+        m.run_with(&mut h, &|_| Ok(Vec::new())).unwrap();
+        h.0
+    }
+
+    #[test]
+    fn a_hook_sees_detach_attach_and_drop() {
+        let ms = moves("(handle (+ (ask) (ask)) (ask (k) (k 1)))");
+        let kinds: Vec<&str> = ms
+            .iter()
+            .map(|m| match m {
+                Moved::Detached(_) => "detached",
+                Moved::Attached {
+                    dropping: false, ..
+                } => "attached",
+                Moved::Attached { dropping: true, .. } => "dropping",
+            })
+            .collect();
+        assert_eq!(kinds, ["detached", "attached", "detached", "attached"]);
+        let bottoms: Vec<u64> = ms
+            .iter()
+            .map(|m| match m {
+                Moved::Detached(s) | Moved::Attached { serials: s, .. } => s[0],
+            })
+            .collect();
+        assert!(bottoms.iter().all(|b| *b == bottoms[0]), "{ms:?}");
+        let ms = moves("(handle (+ (ask) 1) (ask (k) 0))");
+        assert!(
+            matches!(&ms[..], [Moved::Detached(d), Moved::Attached { serials, dropping: true }] if d == serials),
+            "{ms:?}"
+        );
+    }
+
+    #[test]
+    fn a_drop_whose_owner_has_ended_is_internal() {
+        // The backstop of H29 (I1): the owner always runs its drops before it ends.
+        let prog = lowered("", "1");
+        let cfg = Config::default();
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+        m.tasks.push(Task::new("expr".into()));
+        let mut ended = Task::new("t".into());
+        ended.state = crate::tasks::State::Done;
+        m.tasks.push(ended);
+        m.conts.push(ContSlot::Suspended {
+            frames: Vec::new(),
+            dst: 0,
+            owner: 1,
+        });
+        let k = m.heap.alloc(Obj::Cont(0));
+        m.heap.dec(k).unwrap();
+        assert_eq!(m.heap.dropped, [0]);
+        let f = m.route_drops().unwrap_err();
+        assert_eq!(f.code, "internal");
+        // A live owner gets it.
+        m.tasks[1].state = crate::tasks::State::Runnable;
+        m.heap.dropped.push(0);
+        m.route_drops().unwrap();
+        assert_eq!(m.tasks[1].pending_drops, [0]);
     }
 
     #[test]

@@ -284,7 +284,8 @@ fn show_limited(
                     out.push_str("(ref");
                     open(&mut stack, &[*x], ")");
                 }
-                Some(Obj::Closure { .. }) => out.push_str("<function>"),
+                // A continuation is a function value too, as natively (runtime.c `<function>`).
+                Some(Obj::Closure { .. } | Obj::Cont(_)) => out.push_str("<function>"),
                 Some(Obj::Task { .. }) => out.push_str("<task>"),
                 Some(Obj::Scope(_)) => out.push_str("<scope>"),
                 Some(Obj::Chan(_)) => out.push_str("<chan>"),
@@ -382,6 +383,8 @@ mod tests {
             captured: vec![],
         });
         assert_eq!(show(&h, &prog(), c, &mut budget()).unwrap(), "<function>");
+        let k = h.alloc(Obj::Cont(0));
+        assert_eq!(show(&h, &prog(), k, &mut budget()).unwrap(), "<function>");
         let inf = h.alloc(Obj::Float(f64::INFINITY));
         assert_eq!(show(&h, &prog(), inf, &mut budget()).unwrap(), "inf");
     }

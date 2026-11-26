@@ -25,6 +25,8 @@ pub(crate) enum Key {
     Chan(usize),
     /// A CAF another task is initializing.
     Global(u32),
+    /// The tasks of a scope a suspended continuation holds: the entry waits for them (H30).
+    Orphans,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -36,6 +38,9 @@ pub(crate) enum Wait {
     Group(GroupId),
     /// Unwinding out of a scope, waiting for its tasks to unwind (not cancellable).
     Drain(GroupId),
+    /// The entry returned while other tasks still run: the tasks of a scope a suspended
+    /// continuation holds (H30, Q4). Its value is in `Machine.result`.
+    Orphans,
 }
 
 impl Wait {
@@ -44,6 +49,7 @@ impl Wait {
             Wait::Retry(_, what) => what,
             Wait::Group(_) => "the tasks it started",
             Wait::Drain(_) => "the tasks of a scope it is leaving",
+            Wait::Orphans => "the tasks of a scope a suspended continuation holds",
         }
     }
 
@@ -51,6 +57,7 @@ impl Wait {
         match self {
             Wait::Retry(k, _) => k,
             Wait::Group(g) | Wait::Drain(g) => Key::Group(g),
+            Wait::Orphans => Key::Orphans,
         }
     }
 }
@@ -60,6 +67,32 @@ impl Wait {
 pub(crate) enum Unwind {
     Cancel,
     Fault(Fault),
+    /// Dropping a suspended continuation (H29): its segment unwinds above `DropMark.base`.
+    Drop,
+}
+
+/// A drop in progress (H29): the dropped segment's frames are those above `base`. When the
+/// unwind is back at `base`, the mark pops, `saved` is restored and `then` says what follows.
+pub(crate) struct DropMark {
+    pub base: usize,
+    /// How the task was unwinding when the drop began (`None`: it was not).
+    pub saved: Option<Unwind>,
+    pub then: Then,
+}
+
+/// What follows a drop.
+pub(crate) enum Then {
+    /// A drop point inside the top frame's statement at its (rewound) pc, or inside its
+    /// terminator (pc at the end of the block): the statement runs again.
+    Stmt,
+    /// The task was unwinding: it goes on unwinding.
+    Unwind,
+    /// The task's end (the entry's, if `root`): its frames are gone. `Some`: it returned this
+    /// value (or a rejected result's fault); `None`: it unwound (the reason is `saved`).
+    End {
+        root: bool,
+        result: Option<Box<Result<Word, Fault>>>,
+    },
 }
 
 /// How a task ended. A value is in its handle (`Obj::Task.result`).
@@ -145,6 +178,10 @@ pub(crate) struct Task {
     pub outcome: Option<Finish>,
     /// The channel this task is registered on as a receiver.
     pub receiving: Option<Word>,
+    /// The drops in progress, innermost last (H29).
+    pub drops: Vec<DropMark>,
+    /// The ids of dropped continuations this task captured, to run at its next drop point.
+    pub pending_drops: Vec<u32>,
 }
 
 impl Task {
@@ -164,6 +201,8 @@ impl Task {
             unwinding: None,
             outcome: None,
             receiving: None,
+            drops: Vec::new(),
+            pending_drops: Vec::new(),
         }
     }
 }

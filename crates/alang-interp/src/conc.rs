@@ -7,7 +7,7 @@ use alang_lower::{PreludeCtor, Var};
 
 use crate::budget::Fault;
 use crate::heap::{Chan, Obj};
-use crate::machine::{Machine, PrimResult, Ret, Step};
+use crate::machine::{DropAt, Machine, PrimResult, Ret, Step};
 use crate::tasks::{Finish, Group, GroupId, GroupKind, Key, State, Task, TaskId, Unwind, Wait};
 use crate::unwind::with_suppressed;
 use crate::value::{Decoded, Word};
@@ -44,8 +44,8 @@ impl Machine<'_, '_, '_> {
         let g = self.new_group(GroupKind::Scope);
         let s = self.heap.alloc(Obj::Scope(g));
         self.heap.inc(f)?;
-        let fun = self.closure_fun(f)?;
-        self.push(fun, &[f, s], Ret::Scope(g, dst))?;
+        // The yield point just before was the drop point.
+        self.call_value(f, s, Ret::Scope(g, dst), DropAt::Not)?;
         Ok(Step::Go)
     }
 
@@ -238,6 +238,9 @@ impl Machine<'_, '_, '_> {
         self.live -= 1;
         self.heap.dec(handle)?;
         self.wake(Key::Task(t));
+        if self.live == 1 {
+            self.wake(Key::Orphans);
+        }
         if let Some(g) = group {
             if let Finish::Faulted(f) = &fin {
                 let grp = &mut self.groups[g as usize];
@@ -472,8 +475,7 @@ impl Machine<'_, '_, '_> {
         };
         self.heap.inc(v)?;
         self.heap.inc(f)?;
-        let fun = self.closure_fun(f)?;
-        self.push(fun, &[f, v], Ret::Mutex(m, dst))?;
+        self.call_value(f, v, Ret::Mutex(m, dst), DropAt::Not)?;
         self.task_mut().lock_depth += 1;
         Ok(Step::Go)
     }

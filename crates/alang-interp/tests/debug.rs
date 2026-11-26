@@ -522,3 +522,137 @@ fn deep_stacks_are_elided_in_the_middle() {
     let idx: Vec<usize> = [0, 47, 48, 63].iter().map(|&i| t.frames[i].index).collect();
     assert_eq!(idx, [0, 47, 48 + 39, 102]);
 }
+
+const ASKER: &str = "(effect Ask (ask : (-> Int)))\n(def two (fn () (+ (ask) (ask))))";
+
+#[test]
+fn next_over_a_perform_stops_in_the_clause() {
+    let (mut s, _) = session(ASKER, "(handle (two) (ask (k) (k 5)))");
+    use Mode::*;
+    let r = steps(&mut s, &[Step, Step, Step, Next]);
+    // into two, then (ask): next over it pauses in the clause, a return to the handle.
+    assert!(r[3].contains("(k 5)"), "{r:?}");
+}
+
+#[test]
+fn finish_follows_its_frame_across_a_suspension() {
+    let (mut s, _) = session(ASKER, "(+ 0 (handle (two) (ask (k) (k 5))))");
+    use Mode::*;
+    let r = steps(&mut s, &[Step, Step, Step, Finish]);
+    assert!(r.last().unwrap().starts_with("returned 10 in "), "{r:?}");
+}
+
+#[test]
+fn a_finish_whose_frame_is_dropped_ends_at_the_next_stop() {
+    // The second handle is the drop point after the clause, and its body the next stop.
+    let (mut s, _) = session(
+        ASKER,
+        "(+ (handle (two) (ask (k) 5)) (handle 1 (ask (k) (k 1))))",
+    );
+    use Mode::*;
+    let r = steps(&mut s, &[Step, Step, Step, Finish]);
+    // two's frame was in the dropped segment: Returned without a value (Attached { dropping }).
+    assert!(r.last().unwrap().starts_with("returned - in "), "{r:?}");
+}
+
+#[test]
+fn frames_and_backtraces_inside_a_clause() {
+    let (cb, mut s, _, _) = session_cb(ASKER, "(+ 0 (handle (two) (ask (k) (+ (k 5) (/ 1 0)))))");
+    use Mode::*;
+    // Step to the first (ask), then next into the clause: the frames are the clause's and the
+    // entry's, not two's.
+    let r = steps(&mut s, &[Step, Step, Step, Step, Next]);
+    assert!(r[3].ends_with("(ask)") && r[4].contains("(k 5)"), "{r:?}");
+    let fs = s.frames().unwrap();
+    let names: Vec<&str> = fs[0]
+        .frames
+        .iter()
+        .map(|f| f.location.name.as_str())
+        .collect();
+    assert_eq!(names, ["expr", "expr"], "{fs:?}");
+    // A local holding a continuation shows as a function.
+    assert!(
+        fs[0].frames[0]
+            .locals
+            .contains(&("k".to_string(), "<function>".to_string())),
+        "{fs:?}"
+    );
+    let r = s.step(Continue).unwrap();
+    let Stop::Fault { backtrace, .. } = &r.stop else {
+        panic!("{r:?}")
+    };
+    assert!(
+        backtrace[0].contains("(/ 1 0)") && backtrace.iter().any(|l| l.contains("(handle")),
+        "{backtrace:?}"
+    );
+    let _ = cb;
+}
+
+#[test]
+fn debug_eval_refuses_a_user_effect() {
+    let (cb, mut s, _, entry) = session_cb(ASKER, "(handle (two) (ask (k) (k 5)))");
+    let e = eval_at(&cb, &entry, &mut s, 0, "(ask)").unwrap_err();
+    assert!(format!("{e:?}").contains("debug.eval_effect"), "{e:?}");
+}
+
+/// `debug_eval` of `expr` in frame `frame` of the paused task, as `tests/debug_eval.rs` does it.
+fn eval_at(
+    cb: &Codebase,
+    entry: &Entry,
+    s: &mut Session,
+    frame: usize,
+    expr: &str,
+) -> Result<String, DebugError> {
+    let site = s.frame_site(None, frame)?;
+    let cx = cb.eval_context().unwrap();
+    let at = match site.member {
+        Some((h, i)) => alang_store::ProbeAt::Member(h, i),
+        None => alang_store::ProbeAt::Entry(&entry.0, &entry.1),
+    };
+    let probe = cb
+        .debug_probe(&cx, at, site.node, expr)
+        .map_err(DebugError::Diagnostics)?;
+    let cfg = Config::default();
+    let ext = prepare_extension(
+        cb,
+        &cx,
+        s.program(),
+        &probe.def,
+        &cfg,
+        &mut Budget::new(&cfg),
+        &mut CapturedIo::default(),
+        &mut Expansions::default(),
+    )
+    .map_err(DebugError::Diagnostics)?;
+    s.eval(site, ext, probe.scope, Halt::new())
+}
+
+#[test]
+fn debug_eval_faults_on_a_perform_its_row_could_not_show() {
+    // `g`'s row is ap's row variable, so the probe passes; the perform has no handler in the
+    // sub-run (the backstop of Q6).
+    let (cb, mut s, _, entry) = session_cb(
+        &format!("{ASKER}\n(def ap (fn (g) (+ 0 (g 1))))"),
+        "(handle (ap (fn (x) (+ x (ask)))) (ask (k) (k 5)))",
+    );
+    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let e = eval_at(&cb, &entry, &mut s, 0, "(g 2)");
+    assert!(
+        matches!(&e, Err(DebugError::Effect(m)) if m.contains("Ask")),
+        "{e:?}"
+    );
+    // A handle inside the expression runs.
+    assert_eq!(
+        eval_at(
+            &cb,
+            &entry,
+            &mut s,
+            0,
+            "(handle (+ 1 (ask)) (ask (k) (k 10)))"
+        )
+        .unwrap(),
+        "11"
+    );
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 6"]);
+}

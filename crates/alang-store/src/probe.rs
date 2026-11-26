@@ -269,6 +269,29 @@ fn refuse_effects(effects: Labels) -> Result<(), Vec<Diagnostic>> {
     ))
 }
 
+/// Refuses an expression that may perform a user effect (V7 H32, Q6): the sub-run can't reach
+/// the program's handlers.
+fn refuse_user_effects(user: &[String]) -> Result<(), Vec<Diagnostic>> {
+    if user.is_empty() {
+        return Ok(());
+    }
+    let names = user
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Err(one(
+        Diagnostic::new(
+            "debug.eval_effect",
+            format!(
+                "the expression may perform {names}; debug_eval runs apart from the program's handlers"
+            ),
+        )
+        .at_path(&AstPath::root("expr"))
+        .hint("evaluate a part that doesn't perform it, or handle it inside the expression with (handle …)"),
+    ))
+}
+
 /// EXPR's type, as `typeof` prints types (rows included), from the type of the thunk it is
 /// checked in (`thunk`, typed as `checked`'s scheme is). The frame's type variables are in
 /// scope, so it is not quantified over them.
@@ -378,6 +401,7 @@ impl Codebase {
             thunk_info.ok_or_else(|| one(internal("the probe's thunk was not checked")))?;
         let effects = thunk_info.labels;
         refuse_effects(effects)?;
+        refuse_user_effects(&thunk_info.user)?;
         let type_text = expr_type_text(&checked, thunk_info.ty);
         let hdef = cx.convert(&checked).map_err(one)?;
         let thunk = find_probe_value(self, &hdef, code.root_mut().clone(), &steps)?;

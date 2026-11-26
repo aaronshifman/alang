@@ -17,7 +17,7 @@ use super::{DebugError, FrameSite, Location, Maps, Mode, Report, Start, Stop, Ta
 use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
 use crate::locate::trace_lines;
-use crate::machine::{CapturedIo, Hook, Io, Machine, Outcome, Ret, truncation_marker};
+use crate::machine::{CapturedIo, Hook, Io, Machine, Moved, Outcome, Ret, truncation_marker};
 use crate::structural::{show, show_bounded};
 use crate::tasks::TaskId;
 
@@ -105,6 +105,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         mode: Mode::Step,
         from: (0, 0, 0),
         finish_into: None,
+        finish_parked: false,
         pending_return: false,
         breaks: HashSet::new(),
         top: Point {
@@ -171,6 +172,9 @@ pub(crate) struct DebugHook {
     from: (TaskId, usize, u64),
     /// `finish`: the caller's variable the finishing frame returns into, if it returns into one.
     finish_into: Option<Var>,
+    /// `finish`: the finishing frame is in a suspended continuation (H32), so the depth of the
+    /// task's frames says nothing about it until it is attached again.
+    finish_parked: bool,
     /// `finish` ended without a value: the next stop reports `Returned`.
     pending_return: bool,
     breaks: HashSet<FunId>,
@@ -313,12 +317,10 @@ impl DebugHook {
     fn resume(&mut self, m: &Machine, mode: Mode) {
         self.mode = mode;
         self.pending_return = false;
+        self.finish_parked = false;
         let top = m.frames.last();
         self.from = (m.cur, m.frames.len(), top.map_or(0, |f| f.serial));
-        self.finish_into = top.and_then(|f| match f.ret {
-            Ret::Var(d) | Ret::Global(_, d) => Some(d),
-            _ => None,
-        });
+        self.finish_into = top.and_then(|f| returns_into(m, f.ret));
     }
 
     /// Where `fun`'s frame in the current task is when it is at `node` (`NO_NODE`: somewhere
@@ -381,6 +383,19 @@ impl DebugHook {
         } else {
             Stop::Paused(location)
         }
+    }
+}
+
+/// The caller's variable a frame returning to `ret` puts its value in, if it is one: through a
+/// handled body's handler, when it has no return clause (V7 H32).
+fn returns_into(m: &Machine, ret: Ret) -> Option<Var> {
+    match ret {
+        Ret::Var(d) | Ret::Global(_, d) => Some(d),
+        Ret::Handle(k) => match m.handles.get(k as usize)?.as_ref()? {
+            rec if rec.ret_clause.is_none() => returns_into(m, rec.ret?),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -489,7 +504,7 @@ impl Hook for DebugHook {
     }
 
     fn after(&mut self, m: &mut Machine) -> Result<(), Fault> {
-        if self.mode != Mode::Finish {
+        if self.mode != Mode::Finish || self.finish_parked {
             return Ok(());
         }
         let (t, depth, _) = self.from;
@@ -561,5 +576,53 @@ impl Hook for DebugHook {
 
     fn applying(&mut self, _m: &mut Machine, i: usize, n: usize) {
         self.holding = i + 1 < n;
+    }
+
+    /// `finish` follows its frame by serial across a suspension, and `next` from a frame that
+    /// performs stops in the clause (H32).
+    fn moved(&mut self, m: &Machine, ev: Moved) {
+        let (t, _, serial) = self.from;
+        if m.cur != t {
+            return;
+        }
+        if self.mode == Mode::Next {
+            // A perform returns to the `handle`, whose clause runs in the frames the segment
+            // left (`%apply`'s, at the top now): next stops there, as if the clause had taken
+            // the place of the frame next started from. With a one-frame segment the clause is
+            // as deep as that frame was, so the depth `next` compares with moves up by one.
+            if let Moved::Detached(serials) = &ev
+                && serials.contains(&serial)
+            {
+                self.from.1 = m.frames.len() + 1;
+            }
+            return;
+        }
+        if self.mode != Mode::Finish {
+            return;
+        }
+        match ev {
+            Moved::Detached(serials) if serials.contains(&serial) => self.finish_parked = true,
+            Moved::Attached {
+                serials,
+                dropping: false,
+            } if serials.contains(&serial) => {
+                if let Some(i) = m.frames.iter().rposition(|f| f.serial == serial) {
+                    self.from.1 = i + 1;
+                    self.finish_into = returns_into(m, m.frames[i].ret);
+                }
+                self.finish_parked = false;
+            }
+            // The frame is unwound by a drop: it never returns. The finish ends at the next
+            // stop, as when a task's first frame finishes.
+            Moved::Attached {
+                serials,
+                dropping: true,
+            } if serials.contains(&serial) => {
+                self.finish_parked = false;
+                self.mode = Mode::Step;
+                self.pending_return = true;
+            }
+            _ => {}
+        }
     }
 }

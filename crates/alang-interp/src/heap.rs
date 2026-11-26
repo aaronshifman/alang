@@ -44,6 +44,9 @@ pub enum Obj {
     Chan(Box<Chan>),
     /// A mutex and its contents.
     Mutex(Word),
+    /// A continuation: the machine's slot id (`Machine.conts`, V7 H28). Its segment's frames
+    /// are machine state, like a task's frames, so it has no children. It is never sendable.
+    Cont(u32),
 }
 
 #[derive(Debug)]
@@ -73,6 +76,9 @@ pub struct Heap {
     /// sub-run), so freed slots are kept for later. A heap made with `with_no_reuse` keeps
     /// none: it never reuses a slot.
     reclaim: bool,
+    /// The ids of continuations freed since the machine last routed them to their owners
+    /// (V7 H29): dropping one unwinds its segment later, at a drop point of its task.
+    pub(crate) dropped: Vec<u32>,
 }
 
 impl Obj {
@@ -86,7 +92,7 @@ impl Obj {
             Obj::Str(s) => s.len().div_ceil(8),
             Obj::Float(_) | Obj::Ref(_) | Obj::Task { .. } | Obj::Mutex(_) => 1,
             Obj::Code(_) => 3,
-            Obj::Scope(_) => 0,
+            Obj::Scope(_) | Obj::Cont(_) => 0,
             Obj::Chan(_) => 3,
         }
     }
@@ -100,7 +106,7 @@ impl Obj {
             Obj::Ref(w) | Obj::Mutex(w) => out.push(*w),
             Obj::Task { result, .. } => out.extend(result.iter().copied()),
             Obj::Chan(c) => out.extend(c.buf.iter().copied()),
-            Obj::Str(_) | Obj::Float(_) | Obj::Code(_) | Obj::Scope(_) => {}
+            Obj::Str(_) | Obj::Float(_) | Obj::Code(_) | Obj::Scope(_) | Obj::Cont(_) => {}
         }
     }
 }
@@ -153,7 +159,7 @@ impl Heap {
         self.live += 1;
         self.words += obj.words();
         let mutable = match &obj {
-            Obj::Ref(_) | Obj::Array(_) => true,
+            Obj::Ref(_) | Obj::Array(_) | Obj::Cont(_) => true,
             Obj::Ctor { fields: ws, .. } | Obj::Closure { captured: ws, .. } => {
                 ws.iter().any(|w| self.mutable_reachable(*w))
             }
@@ -245,6 +251,9 @@ impl Heap {
                 }
                 self.live -= 1;
                 self.words = self.words.saturating_sub(obj.words());
+                if let Obj::Cont(id) = obj {
+                    self.dropped.push(id);
+                }
                 obj.children(&mut work);
             }
         }
@@ -472,6 +481,32 @@ mod tests {
         assert!(h.mutable_reachable(deep));
         let m = h.alloc(Obj::Mutex(Word::int(0)));
         assert!(!h.mutable_reachable(m), "a mutex is meant to be shared");
+        let k = h.alloc(Obj::Cont(0));
+        let holds_k = h.alloc(Obj::Ctor {
+            tag: 0,
+            fields: vec![k],
+        });
+        assert!(
+            h.mutable_reachable(holds_k),
+            "a continuation is never sendable"
+        );
+    }
+
+    #[test]
+    fn a_freed_continuation_is_queued_to_drop() {
+        let mut h = Heap::new();
+        let k = h.alloc(Obj::Cont(7));
+        assert_eq!(h.words(), 1);
+        h.inc(k).unwrap();
+        h.dec(k).unwrap();
+        assert!(h.dropped.is_empty());
+        let c = h.alloc(Obj::Ctor {
+            tag: 0,
+            fields: vec![k],
+        });
+        h.dec(c).unwrap();
+        assert_eq!(h.dropped, [7]);
+        assert_eq!(h.live(), 0);
     }
 
     #[test]

@@ -38,6 +38,8 @@ pub struct Watched {
     /// The labels of the row of its innermost arrow: what its body may do when it is applied.
     /// An open tail (a row variable or skolem) is dropped.
     pub labels: Labels,
+    /// The names of the user effect labels of that row, in row order, without repeats (V7).
+    pub user: Vec<String>,
     /// Its type, as the enclosing definition's scheme is typed: `Gen(i)` for the
     /// definition-wide type parameters (`CheckedDef.tyvars`), `RowGen(j)` for the definition's
     /// quantified row variables; other free row variables are closed, and other free type
@@ -85,8 +87,16 @@ fn finish_watched(
     let (body, tyvars, ty) = fin.finish_with(core, lam);
     // `row_parts` panics on a non-row; this is always a row `lambda` built (`fresh_row`), and
     // unification only binds a row variable to a row.
+    let (labels, user, _) = ck.tvs.row_parts(row);
+    let mut names: Vec<String> = Vec::new();
+    for u in user {
+        if !names.contains(&u.name) {
+            names.push(u.name);
+        }
+    }
     let watched = Watched {
-        labels: ck.tvs.row_parts(row).0,
+        labels,
+        user: names,
         ty,
     };
     (body, tyvars, Some(watched))

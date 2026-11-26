@@ -8,7 +8,7 @@ use alang_store::{Binder, NO_NODE, NodeId, SourceMap};
 use super::hook::{DebugHook, Point, at, show_budget};
 use super::{FrameInfo, TaskFrames};
 use crate::budget::Budget;
-use crate::machine::{Frame, Machine};
+use crate::machine::{Frame, Machine, owned_in};
 use crate::structural::show_bounded;
 use crate::tasks::{State, TaskId, Wait};
 use crate::value::{Decoded, Word};
@@ -85,11 +85,7 @@ fn inside(fun: &Fun, fr: &Frame) -> Point {
 pub(super) fn owned(m: &Machine, fr: &Frame, p: Point) -> Vec<Var> {
     let fun = &m.prog.funs[fr.fun as usize];
     let live = &m.liveness[&fr.fun];
-    if p.finished {
-        alang_lower::owned_between(fun, live, fr.block, fr.pc)
-    } else {
-        alang_lower::owned_at(fun, live, fr.block, fr.pc)
-    }
+    owned_in(fun, live, fr.block, fr.pc, p.finished)
 }
 
 /// Caches `liveness` of each function in `frames`.

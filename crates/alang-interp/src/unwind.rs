@@ -1,11 +1,18 @@
 //! Unwinding a cancelled or faulted task (spec §6.1, §6.3): its frames are popped one per step,
 //! each releasing exactly the references it owns, and scopes on the way wait for their tasks.
+//!
+//! Dropping a suspended continuation (V7 H29) unwinds the same way: its segment is pushed back
+//! on its owner's stack at a drop point and popped frame by frame (`begin_drop`), and the task
+//! carries on when the unwind is back where the drop began (`end_drop`).
 
 use std::rc::Rc;
 
+use alang_lower::{Op, Stmt, Term};
+
 use crate::budget::Fault;
-use crate::machine::{Frame, GState, Machine, Ret, Step};
-use crate::tasks::{Finish, GroupId, Key, TaskId, Unwind, Wait};
+use crate::machine::{ContSlot, DropAt, Frame, GState, Machine, Moved, Ret, Step, owned_in};
+use crate::tasks::{DropMark, Finish, GroupId, Key, State, TaskId, Then, Unwind, Wait};
+use crate::value::Word;
 
 /// `f`, noting how many other faults were dropped in its favour.
 pub(crate) fn with_suppressed(mut f: Fault, n: usize) -> Fault {
@@ -43,7 +50,8 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Releases what `fr` owns (`alang_lower::owned_at`).
+    /// Releases what `fr` owns (`alang_lower::owned_at`; `owned_in` for a frame paused inside
+    /// its terminator).
     fn release_frame(&mut self, fr: &Frame) -> Result<(), Fault> {
         let prog = self.prog;
         let fun = &prog.funs[fr.fun as usize];
@@ -52,20 +60,33 @@ impl Machine<'_, '_, '_> {
             .entry(fr.fun)
             .or_insert_with(|| Rc::new(alang_lower::liveness(fun)))
             .clone();
-        for v in alang_lower::owned_at(fun, &live, fr.block, fr.pc) {
+        for v in owned_in(fun, &live, fr.block, fr.pc, false) {
             self.heap.dec(fr.locals[v as usize])?;
         }
         Ok(())
     }
 
-    /// Pops one frame of the unwinding current task.
+    /// Pops one frame of the unwinding current task; or, back where a drop began, ends it.
     pub(crate) fn unwind_step(&mut self) -> Result<Step, Fault> {
+        if self
+            .task()
+            .drops
+            .last()
+            .is_some_and(|d| d.base == self.frames.len())
+        {
+            return self.end_drop();
+        }
         let fr = self
             .frames
             .pop()
             .ok_or_else(|| Fault::internal("an unwinding task has no frames"))?;
         self.release_frame(&fr)?;
-        match fr.ret {
+        self.unwind_ret(fr.ret)
+    }
+
+    /// Unwinding past a frame that returns to `ret`.
+    fn unwind_ret(&mut self, ret: Ret) -> Result<Step, Fault> {
+        match ret {
             Ret::Var(_) => Ok(Step::Go),
             Ret::Global(g, _) => {
                 // The initializer was abandoned: a later read starts it again.
@@ -79,19 +100,279 @@ impl Machine<'_, '_, '_> {
                 Ok(Step::Go)
             }
             Ret::Scope(g, _) => self.drain(g),
-            Ret::Task => {
-                let fin = match self.task_mut().unwinding.take() {
-                    Some(Unwind::Fault(f)) => Finish::Faulted(f),
-                    _ => Finish::Cancelled,
+            Ret::Task => self.unwound_end(false),
+            Ret::Root => self.unwound_end(true),
+            // A handled body's bottom frame: the handler goes, and the unwind goes on into
+            // whoever ran the `handle` or resumed the body (`None`: the bottom of a dropped
+            // segment). A drop point (H29, 4).
+            Ret::Handle(k) => {
+                let (c, to) = self.free_handle(k)?;
+                if let Some(c) = c {
+                    self.heap.dec(c)?;
+                }
+                let step = match to {
+                    Some(r) => self.unwind_ret(r)?,
+                    None => Step::Go,
                 };
-                self.end_task(self.cur, fin)?;
-                Ok(Step::TaskDone)
+                if matches!(step, Step::Go) && self.task().unwinding.is_some() {
+                    self.start_drop(Then::Unwind)?;
+                }
+                Ok(step)
             }
-            Ret::Root => match self.task_mut().unwinding.take() {
+        }
+    }
+
+    /// The end of a task that unwound: drops first (H29, 4), then how it ended.
+    fn unwound_end(&mut self, root: bool) -> Result<Step, Fault> {
+        if self.start_drop(Then::End { root, result: None })? {
+            return Ok(Step::Go);
+        }
+        let why = self.task_mut().unwinding.take();
+        if root {
+            return match why {
+                // A scope a drop left undrained (C3) has tasks still ending: wait for them.
+                Some(Unwind::Fault(f)) if self.live != 1 => {
+                    self.result = Some(Err(f));
+                    Ok(Step::Park(Wait::Orphans))
+                }
                 Some(Unwind::Fault(f)) => Ok(Step::Failed(f)),
                 _ => Err(Fault::internal("the entry task was cancelled")),
-            },
+            };
         }
+        let fin = match why {
+            Some(Unwind::Fault(f)) => Finish::Faulted(f),
+            _ => Finish::Cancelled,
+        };
+        self.end_task(self.cur, fin)?;
+        Ok(Step::TaskDone)
+    }
+
+    /// The end of a task whose first frame returned (the entry's, if `root`): `Ok` its value,
+    /// `Err` the fault that rejected it. Drops queued by its last `dec`s run first, in the task
+    /// (H29, 3).
+    pub(crate) fn task_end(
+        &mut self,
+        root: bool,
+        result: Result<Word, Fault>,
+    ) -> Result<Step, Fault> {
+        self.route_drops()?;
+        if !self.task().pending_drops.is_empty() {
+            self.start_drop(Then::End {
+                root,
+                result: Some(Box::new(result)),
+            })?;
+            return Ok(Step::Go);
+        }
+        match (root, result) {
+            (true, r) if self.live != 1 => {
+                // Tasks of a scope a suspended continuation holds still run (H30, Q4).
+                self.result = Some(r);
+                Ok(Step::Park(Wait::Orphans))
+            }
+            (true, Ok(v)) => Ok(Step::Finished(v)),
+            (true, Err(f)) => Ok(Step::Failed(f)),
+            (false, Ok(v)) => {
+                self.finish_task(v)?;
+                Ok(Step::TaskDone)
+            }
+            (false, Err(f)) => {
+                self.end_task(self.cur, Finish::Faulted(f))?;
+                Ok(Step::TaskDone)
+            }
+        }
+    }
+
+    /// Moves every queued drop to its owner's `pending_drops` (H29, I1), so a drop runs in the
+    /// task that captured the continuation. A continuation already resumed has nothing to
+    /// drop, and its slot is free again.
+    pub(crate) fn route_drops(&mut self) -> Result<(), Fault> {
+        while let Some(id) = self.heap.dropped.pop() {
+            match &self.conts[id as usize] {
+                ContSlot::Resumed => self.free_conts.push(id),
+                ContSlot::Suspended { owner, .. } => {
+                    let owner = *owner;
+                    if self.tasks[owner as usize].state == State::Done {
+                        return Err(Fault::internal(
+                            "a continuation was dropped after the task that captured it ended",
+                        ));
+                    }
+                    self.tasks[owner as usize].pending_drops.push(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A drop point inside the top frame's statement or terminator (H29, 2). Whether a drop
+    /// began: the statement then runs again once it is done.
+    pub(crate) fn drop_point(&mut self, at: DropAt) -> Result<bool, Fault> {
+        self.route_drops()?;
+        if self.task().pending_drops.is_empty() || at == DropAt::Not {
+            return Ok(false);
+        }
+        if at == DropAt::Stmt {
+            self.frame().pc -= 1;
+        }
+        self.start_drop(Then::Stmt)
+    }
+
+    /// Starts the current task's next pending drop, if it has one, with `then` to follow.
+    pub(crate) fn start_drop(&mut self, then: Then) -> Result<bool, Fault> {
+        self.route_drops()?;
+        if self.task().pending_drops.is_empty() {
+            return Ok(false);
+        }
+        let id = self.task_mut().pending_drops.remove(0);
+        let ContSlot::Suspended { frames: seg, .. } =
+            std::mem::replace(&mut self.conts[id as usize], ContSlot::Resumed)
+        else {
+            return Err(Fault::internal("a pending drop is not suspended"));
+        };
+        // The object is gone: nothing names the slot any more.
+        self.free_conts.push(id);
+        if self.track_moves {
+            self.moves.push(Moved::Attached {
+                serials: seg.iter().map(|f| f.serial).collect(),
+                dropping: true,
+            });
+        }
+        let base = self.frames.len();
+        self.frames.extend(seg);
+        let t = self.task_mut();
+        let saved = t.unwinding.take();
+        t.drops.push(DropMark { base, saved, then });
+        t.unwinding = Some(Unwind::Drop);
+        Ok(true)
+    }
+
+    /// The unwind is back where the top drop began: pops its mark and goes on as it says. The
+    /// drop's own fault (a child's, found while draining a scope, or C3's) is raised at the
+    /// drop point, or merged into the unwind it interrupted.
+    fn end_drop(&mut self) -> Result<Step, Fault> {
+        let t = self.task_mut();
+        let mark = t.drops.pop().expect("checked by the caller");
+        let fault = match t.unwinding.take() {
+            Some(Unwind::Fault(f)) => Some(f),
+            _ => None,
+        };
+        let (unwinding, raise) = match (mark.saved, fault) {
+            (saved, None) => (saved, None),
+            (None, Some(f)) => (None, Some(f)),
+            (Some(Unwind::Fault(own)), Some(_)) => {
+                (Some(Unwind::Fault(with_suppressed(own, 1))), None)
+            }
+            (Some(Unwind::Cancel | Unwind::Drop), Some(f)) => (Some(Unwind::Fault(f)), None),
+        };
+        self.task_mut().unwinding = unwinding;
+        match mark.then {
+            Then::Unwind => Ok(Step::Go),
+            Then::Stmt => match raise {
+                None => Ok(Step::Go),
+                Some(f) => {
+                    self.raise_at_stmt()?;
+                    Err(f)
+                }
+            },
+            Then::End { root, result: None } => self.unwound_end(root),
+            Then::End {
+                root,
+                result: Some(result),
+            } => {
+                let result = match (*result, raise) {
+                    (r, None) => r,
+                    (Ok(v), Some(f)) => {
+                        self.heap.dec(v)?;
+                        Err(self.located(f))
+                    }
+                    (Err(own), Some(_)) => Err(with_suppressed(own, 1)),
+                };
+                self.task_end(root, result)
+            }
+        }
+    }
+
+    /// A drop that began at a drop point faulted: the statement faults instead, as if it had
+    /// (H29). Its pc is advanced again and its consuming operands are released first, so the
+    /// frame is paused inside it and owns what `owned_at` says.
+    fn raise_at_stmt(&mut self) -> Result<(), Fault> {
+        let prog = self.prog;
+        let (fun, block, pc) = {
+            let fr = self.frame();
+            (fr.fun, fr.block, fr.pc)
+        };
+        let b = &prog.funs[fun as usize].blocks[block as usize];
+        let consumed: Vec<u32> = match b.stmts.get(pc) {
+            Some(Stmt::Let(_, op)) => {
+                self.frame().pc += 1;
+                match op {
+                    Op::Handle {
+                        body, clauses, ret, ..
+                    } => std::iter::once(*body)
+                        .chain(clauses.iter().copied())
+                        .chain(*ret)
+                        .collect(),
+                    Op::Perform { args, .. } => args.clone(),
+                    Op::CallClosure { clo, arg } => vec![*clo, *arg],
+                    // A yield point's primitive borrows its arguments.
+                    _ => Vec::new(),
+                }
+            }
+            Some(_) => return Err(Fault::internal("a drop point at an inc or dec")),
+            None => {
+                let Term::TailCallClosure { clo, arg } = &b.term else {
+                    return Err(Fault::internal(
+                        "a drop point at a terminator that resumes nothing",
+                    ));
+                };
+                self.pause_in_term();
+                vec![*clo, *arg]
+            }
+        };
+        let fr = self.frames.last().expect("a frame is running");
+        let words: Vec<Word> = consumed.iter().map(|v| fr.locals[*v as usize]).collect();
+        for w in words {
+            self.heap.dec(w)?;
+        }
+        Ok(())
+    }
+
+    /// Settles every continuation still suspended at the end of a run (H30): each segment's
+    /// frames release what they own, innermost first, and so do their handler records and
+    /// scope groups. No scope is drained: no task waits any more.
+    pub(crate) fn abandon_conts(&mut self) -> Result<(), Fault> {
+        for id in 0..self.conts.len() {
+            let ContSlot::Suspended { frames, .. } =
+                std::mem::replace(&mut self.conts[id], ContSlot::Resumed)
+            else {
+                continue;
+            };
+            for fr in frames.iter().rev() {
+                self.release_frame(fr)?;
+                match fr.ret {
+                    Ret::Handle(k) => {
+                        let (c, _) = self.free_handle(k)?;
+                        if let Some(c) = c {
+                            self.heap.dec(c)?;
+                        }
+                    }
+                    Ret::Scope(g, _) => {
+                        let grp = &mut self.groups[g as usize];
+                        grp.open = false;
+                        let pending = grp.pending.take();
+                        let handles = std::mem::take(&mut grp.handles);
+                        for w in pending.into_iter().chain(handles) {
+                            self.heap.dec(w)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.heap.dropped.clear();
+        for t in &mut self.tasks {
+            t.pending_drops.clear();
+        }
+        Ok(())
     }
 
     /// Leaving scope `g` while unwinding: cancel its tasks and wait for them (not cancellable).
@@ -102,6 +383,22 @@ impl Machine<'_, '_, '_> {
             self.cancel_children(g);
         }
         if !self.group_done(g) {
+            // A drop must not park while its task holds a mutex (H29, C3, Q7): it faults
+            // instead, and the scope's tasks, already cancelled, end on their own.
+            if !self.task().drops.is_empty() && self.task().lock_depth > 0 {
+                self.groups[g as usize].open = false;
+                let f = Fault::new(
+                    "mutex.yield_while_locked",
+                    "a with-mutex callback reached a yield point: dropping a continuation \
+                     had to wait for the tasks of a scope it held",
+                );
+                let t = self.task_mut();
+                t.unwinding = Some(match t.unwinding.take() {
+                    Some(Unwind::Fault(own)) => Unwind::Fault(with_suppressed(own, 1)),
+                    _ => Unwind::Fault(f),
+                });
+                return Ok(Step::Go);
+            }
             return Ok(Step::Park(Wait::Drain(g)));
         }
         let grp = &mut self.groups[g as usize];

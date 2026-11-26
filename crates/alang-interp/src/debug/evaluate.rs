@@ -197,6 +197,9 @@ impl DebugHook {
         let mut io = CapturedIo::with_limit(0);
         let mut sub = Machine::new(&ext, &mut io, &config, &mut budget);
         sub.heap = std::mem::take(&mut m.heap);
+        // Continuation ids name the session's slots or the sub-run's (V7): the paused
+        // program's queued drops wait for it, and the sub-run's own are settled by its end.
+        let queued = std::mem::take(&mut sub.heap.dropped);
         // Fresh objects never take an old slot, so a slot below the watermark is an object
         // the paused program made.
         let old_reuse = sub.heap.set_no_reuse(true);
@@ -236,6 +239,7 @@ impl DebugHook {
         let released = sub.release_globals();
         sub.heap.set_no_reuse(old_reuse);
         m.heap = std::mem::take(&mut sub.heap);
+        m.heap.dropped = queued;
         shown
             .and_then(|s| released.map(|()| s))
             .map_err(|f| self.eval_fault(f))

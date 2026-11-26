@@ -129,22 +129,53 @@ mod tests {
         assert_eq!(u, alang_store::Upgrade::default());
     }
 
-    /// How often each row tail (`RowGen`) occurs in `t`.
-    fn tails(t: &alang_types::Ty, out: &mut HashMap<u32, usize>) {
-        use alang_types::Ty;
+    use alang_types::{Labels, Ty};
+
+    /// A row's labels and tail (`RowGen` index).
+    fn split(r: &Ty) -> (Labels, Option<u32>) {
+        let (labels, tail) = match r {
+            Ty::Row(l, t) => (*l, t.as_deref()),
+            t => (Labels::EMPTY, Some(t)),
+        };
+        match tail {
+            Some(Ty::RowGen(i)) => (labels, Some(*i)),
+            None => (labels, None),
+            Some(other) => panic!("not a row tail: {other:?}"),
+        }
+    }
+
+    /// Whether display printing flattens across the row `e` of an arrow returning `next`: the
+    /// same tail as `next`'s row, and no label it lacks (the printer's rule, restated).
+    fn flattens(e: &Ty, next: &Ty) -> bool {
+        let Ty::Fun(_, next_e, _) = next else {
+            return false;
+        };
+        let ((l, t), (nl, nt)) = (split(e), split(next_e));
+        t.is_some() && t == nt && nl.contains(l)
+    }
+
+    /// How often each row tail occurs in `t`, rows display printing flattens across apart.
+    fn tails(t: &Ty, out: &mut HashMap<u32, usize>) {
         match t {
             Ty::Con(_, xs) => xs.iter().for_each(|x| tails(x, out)),
-            Ty::Fun(a, e, r) => [a, e, r].into_iter().for_each(|x| tails(x, out)),
-            Ty::Row(_, Some(t)) => tails(t, out),
-            Ty::RowGen(i) => *out.entry(*i).or_default() += 1,
+            Ty::Fun(a, e, r) => {
+                tails(a, out);
+                if let (_, Some(i)) = split(e)
+                    && !flattens(e, r)
+                {
+                    *out.entry(i).or_default() += 1;
+                }
+                tails(r, out);
+            }
             _ => {}
         }
     }
 
-    /// Whether the scheme types `t` and `back` (read back from `t`'s display text) are the same
+    /// Whether the scheme type `t` and `back` (read back from `t`'s display text) are the same
     /// type: the same shape and labels, with their variables in one-to-one correspondence. A row
-    /// variable that occurs once means no more than its labels, and a row of `back` that is only
-    /// such a variable is a hole (a row the text left out), which stands for any row.
+    /// variable that occurs once (counting as `tails` does) means no more than its labels. A
+    /// hole in `back` (a row of no labels whose variable occurs once) stands only where display
+    /// leaves a row out: a row with no labels and no shown variable, or one it flattens across.
     struct Same {
         counts: (HashMap<u32, usize>, HashMap<u32, usize>),
         gens: HashMap<u32, u32>,
@@ -152,7 +183,7 @@ mod tests {
     }
 
     impl Same {
-        fn new(t: &alang_types::Ty, back: &alang_types::Ty) -> Same {
+        fn new(t: &Ty, back: &Ty) -> Same {
             let mut counts = (HashMap::new(), HashMap::new());
             tails(t, &mut counts.0);
             tails(back, &mut counts.1);
@@ -171,40 +202,37 @@ mod tests {
             *map.entry(from).or_insert(to) == to
         }
 
-        fn ty(&mut self, t: &alang_types::Ty, b: &alang_types::Ty) -> bool {
-            use alang_types::Ty;
+        fn ty(&mut self, t: &Ty, b: &Ty) -> bool {
             match (t, b) {
                 (Ty::Gen(i), Ty::Gen(j)) => Self::pair(&mut self.gens, *i, *j),
                 (Ty::Con(n, xs), Ty::Con(m, ys)) => {
                     n == m && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.ty(x, y))
                 }
                 (Ty::Fun(a, e, r), Ty::Fun(a2, e2, r2)) => {
-                    self.ty(a, a2) && self.row(e, e2) && self.ty(r, r2)
+                    self.ty(a, a2) && self.row(e, e2, flattens(e, r)) && self.ty(r, r2)
                 }
                 _ => false,
             }
         }
 
-        fn row(&mut self, e: &alang_types::Ty, b: &alang_types::Ty) -> bool {
-            use alang_types::{Labels, Ty};
-            let split = |r: &Ty, counts: &HashMap<u32, usize>| -> (Labels, Option<u32>) {
-                let (labels, tail) = match r {
-                    Ty::Row(l, t) => (*l, t.as_deref()),
-                    t => (Labels::EMPTY, Some(t)),
-                };
-                let tail = match tail {
-                    Some(Ty::RowGen(i)) => Some(*i),
-                    None => None,
-                    Some(other) => panic!("not a row tail: {other:?}"),
-                };
-                (labels, tail.filter(|i| counts[i] > 1))
+        /// A tail that occurs more than once, or none.
+        fn shown(tail: Option<u32>, counts: &HashMap<u32, usize>) -> Option<u32> {
+            tail.filter(|i| counts.get(i).is_some_and(|c| *c > 1))
+        }
+
+        fn row(&mut self, e: &Ty, b: &Ty, flattened: bool) -> bool {
+            let (l, t) = split(e);
+            let (l2, t2) = split(b);
+            let t = if flattened {
+                t
+            } else {
+                Self::shown(t, &self.counts.0)
             };
-            let (l, t) = split(e, &self.counts.0);
-            let back_is_hole = matches!(b, Ty::Row(l, Some(_)) if l.is_empty());
-            let (l2, t2) = split(b, &self.counts.1);
-            if back_is_hole && t2.is_none() {
+            let hole = l2.is_empty() && t2.is_some() && Self::shown(t2, &self.counts.1).is_none();
+            if hole && (flattened || (l.is_empty() && t.is_none())) {
                 return true;
             }
+            let t2 = Self::shown(t2, &self.counts.1);
             l == l2
                 && match (t, t2) {
                     (None, None) => true,
@@ -214,22 +242,42 @@ mod tests {
         }
     }
 
-    /// Every std signature, as `view` and `ls` print it, reads back through the parser as the
-    /// same type and prints the same again. Callbacks called with every argument print in the
-    /// multi-argument form.
+    /// Every std signature, as `view` and `ls` print it, and a few that exercise the
+    /// multi-argument form, read back through the parser as the same type and print the same
+    /// again. Callbacks called with every argument print in the multi-argument form.
     #[test]
     fn std_signatures_round_trip_through_the_parser() {
         use alang_syntax::{AstPath, parse_type};
         use alang_types::{annotation_scheme, type_text};
         let mut c = alang_store::Codebase::open_in_memory().unwrap();
         c.install(&std_bundle(), None, BUILTIN).unwrap();
+        let mine = [
+            ("loud", "(fn (f) (let ((u (println \"x\"))) (f 1 2)))"),
+            ("thrice", "(fn (f) (f 1 2 3))"),
+            ("chain", "(fn (f) (+ (f 1 2) ((f 3) 4)))"),
+            (
+                "later",
+                "(fn (x) (let ((u (println \"x\"))) (fn (y) (+ x y))))",
+            ),
+            (
+                "apart",
+                ": (forall (e1 e2) (-> (-> Int (! e1 (-> Int (! e2 Int)))) (! e1 (-> Int (! e2 Int))))) (fn (f) (f 1))",
+            ),
+            (
+                "h",
+                ": (forall (e) (-> (-> Int Int (! [exn | e] Int)) (! [exn | e] Int))) (fn (f) (f 1 2))",
+            ),
+        ];
+        for (n, body) in mine {
+            c.define(&format!("(def {n} {body})")).unwrap();
+        }
         let env = c.env().unwrap();
         let mut n = 0;
-        for (name, scheme) in env
+        let names = env
             .globals
             .iter()
-            .filter(|(n, _)| n.starts_with("lib.std."))
-        {
+            .filter(|(n, _)| n.starts_with("lib.std.") || mine.iter().any(|(m, _)| m == n));
+        for (name, scheme) in names {
             let text = type_text(&scheme.to_surface());
             let back = annotation_scheme(&env, &parse_type(&text).unwrap(), &AstPath::root("t"))
                 .unwrap_or_else(|d| panic!("{name}: {text}: {d:?}"));
@@ -248,6 +296,15 @@ mod tests {
             shown("lib.std.list.fold"),
             "(forall (a b e) (-> (-> a b (! e a)) a (lib.std.list.List b) (! e a)))"
         );
+        assert_eq!(
+            shown("loud"),
+            "(forall (a e) (-> (-> Int Int (! [io exn | e] a)) (! [io exn | e] a)))"
+        );
+        assert_eq!(
+            shown("apart"),
+            "(forall (e e1) (-> (-> Int (! e (-> Int (! e1 Int)))) (! e (-> Int (! e1 Int)))))"
+        );
+        assert_eq!(shown("later"), "(-> Int (! [io exn] (-> Int Int)))");
     }
 
     #[test]

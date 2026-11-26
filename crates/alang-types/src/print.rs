@@ -80,7 +80,9 @@ enum Mode {
 struct Printer<'n> {
     namer: &'n mut Namer,
     mode: Mode,
-    /// How often each row tail occurs in everything this printer prints.
+    /// Whether arrows flatten across a row that is part of the next arrow's (`within_next`).
+    flatten: bool,
+    /// How often each row tail occurs in everything this printer prints (rows it hides apart).
     counts: HashMap<Key, usize>,
     /// `RowGen` names in the order they were first printed (for the `forall`).
     shown_row_gens: Vec<String>,
@@ -107,11 +109,11 @@ fn row_of(e: &Ty) -> (Labels, Option<&Ty>) {
 }
 
 /// Whether the arrow row `e` is part of the row of the arrow `next` that its arrow returns: the
-/// same tail, and no label `next`'s row lacks. Such an arrow does nothing applied to its arguments
-/// one at a time that it does not do applied to all of them, which is how inference types a
-/// callback called with every argument. Display flattens across it to the multi-argument form
-/// `(-> A B (! ROW C))`, whose partial applications the parser leaves open (holes), just as for a
-/// pure arrow.
+/// same tail, and no label `next`'s row lacks, so a partial application's effects are a subset of
+/// the full call's. This is how inference types a callback called with every argument. Display
+/// flattens across such a row to the multi-argument form `(-> A B (! ROW C))`, whose partial
+/// applications the parser leaves open (holes), as it does for a pure arrow. The row is not
+/// counted as an occurrence of its tail, since it is not shown.
 fn within_next(e: &Ty, next: &Ty) -> bool {
     let Ty::Fun(_, next_e, _) = next else {
         return false;
@@ -124,26 +126,36 @@ fn within_next(e: &Ty, next: &Ty) -> bool {
     }
 }
 
-/// Counts the occurrences of each row tail in `t`.
-fn count_rows(t: &Ty, out: &mut HashMap<Key, usize>) {
+/// Counts the occurrences of each row tail in `t`, leaving out the rows `flatten` hides
+/// (`within_next`).
+fn count_rows(t: &Ty, flatten: bool, out: &mut HashMap<Key, usize>) {
     match t {
-        Ty::Con(_, xs) => xs.iter().for_each(|x| count_rows(x, out)),
+        Ty::Con(_, xs) => xs.iter().for_each(|x| count_rows(x, flatten, out)),
         Ty::Fun(a, e, r) => {
-            count_rows(a, out);
-            if let (_, Some(tail)) = row_of(e) {
+            count_rows(a, flatten, out);
+            if let (_, Some(tail)) = row_of(e)
+                && !(flatten && within_next(e, r))
+            {
                 *out.entry(key_of(tail)).or_default() += 1;
             }
-            count_rows(r, out);
+            count_rows(r, flatten, out);
         }
         _ => {}
     }
 }
 
 impl Printer<'_> {
-    fn new(namer: &mut Namer, mode: Mode, counts: HashMap<Key, usize>) -> Printer<'_> {
+    /// `flatten` only applies to `Mode::Display`.
+    fn new(
+        namer: &mut Namer,
+        mode: Mode,
+        flatten: bool,
+        counts: HashMap<Key, usize>,
+    ) -> Printer<'_> {
         Printer {
             namer,
             mode,
+            flatten: flatten && mode == Mode::Display,
             counts,
             shown_row_gens: vec![],
         }
@@ -197,9 +209,10 @@ impl Tvs {
     fn surface(&self, t: &Ty, namer: &mut Namer, mode: Mode) -> SType {
         let t = self.zonk(t);
         name_skolems(&t, namer);
+        let flatten = mode == Mode::Display;
         let mut counts = HashMap::new();
-        count_rows(&t, &mut counts);
-        surface_of(&t, &mut Printer::new(namer, mode, counts))
+        count_rows(&t, flatten, &mut counts);
+        surface_of(&t, &mut Printer::new(namer, mode, flatten, counts))
     }
 
     /// Like `to_surface`, for a type that mentions `Gen(i)` (a constructor field, say): `Gen(i)`
@@ -211,19 +224,29 @@ impl Tvs {
         self.to_surface(t, namer)
     }
 
-    /// Texts of two types printed with shared variable names, for expected/actual pairs.
+    /// Texts of two types printed with shared variable names, for expected/actual pairs. Two
+    /// different types that would print alike flattened (their partial applications differ) are
+    /// printed curried.
     pub fn show_pair(&self, a: &Ty, b: &Ty) -> (String, String) {
         let (a, b) = (self.zonk(a), self.zonk(b));
+        let shown = Self::pair_texts(&a, &b, true);
+        if shown.0 == shown.1 && a != b {
+            return Self::pair_texts(&a, &b, false);
+        }
+        shown
+    }
+
+    fn pair_texts(a: &Ty, b: &Ty, flatten: bool) -> (String, String) {
         let mut namer = Namer::new();
-        name_skolems(&a, &mut namer);
-        name_skolems(&b, &mut namer);
+        name_skolems(a, &mut namer);
+        name_skolems(b, &mut namer);
         let mut counts = HashMap::new();
-        count_rows(&a, &mut counts);
-        count_rows(&b, &mut counts);
-        let mut p = Printer::new(&mut namer, Mode::Display, counts);
+        count_rows(a, flatten, &mut counts);
+        count_rows(b, flatten, &mut counts);
+        let mut p = Printer::new(&mut namer, Mode::Display, flatten, counts);
         (
-            type_text(&surface_of(&a, &mut p)),
-            type_text(&surface_of(&b, &mut p)),
+            type_text(&surface_of(a, &mut p)),
+            type_text(&surface_of(b, &mut p)),
         )
     }
 
@@ -231,7 +254,7 @@ impl Tvs {
     pub fn row_text(&self, row: &Ty, namer: &mut Namer) -> String {
         let z = self.zonk(row);
         name_skolems(&z, namer);
-        let mut p = Printer::new(namer, Mode::Exact, HashMap::new());
+        let mut p = Printer::new(namer, Mode::Exact, false, HashMap::new());
         p.row(&z)
             .expect("exact rows always show")
             .to_sexpr()
@@ -259,9 +282,10 @@ impl Scheme {
             .map(|(i, v)| namer.claim(Key::Gen(i as u32), &v.name))
             .collect();
         name_skolems(&self.ty, &mut namer);
+        let flatten = mode == Mode::Display;
         let mut counts = HashMap::new();
-        count_rows(&self.ty, &mut counts);
-        let mut p = Printer::new(&mut namer, mode, counts);
+        count_rows(&self.ty, flatten, &mut counts);
+        let mut p = Printer::new(&mut namer, mode, flatten, counts);
         let body = surface_of(&self.ty, &mut p);
         names.extend(p.shown_row_gens);
         if names.is_empty() {
@@ -310,7 +334,7 @@ fn surface_of(t: &Ty, p: &mut Printer) -> SType {
                     unreachable!("the loop only continues on arrows")
                 };
                 args.push(surface_of(a, p));
-                if p.mode == Mode::Display && within_next(e, r) {
+                if p.flatten && within_next(e, r) {
                     cur = r;
                     continue;
                 }

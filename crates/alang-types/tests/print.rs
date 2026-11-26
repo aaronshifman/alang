@@ -142,19 +142,19 @@ fn effectful_multi_argument_arrows_print_flat() {
     let io = Labels::IO;
     let none = Labels::EMPTY;
     // A partial application whose row is the full call's, as calling a callback with every
-    // argument infers it.
+    // argument infers it. Only the full call's row counts as shown, so `e` occurs once.
     let t = Ty::arrow(int(), row(none, &e), Ty::arrow(int(), row(none, &e), int()));
-    assert_eq!(show(&tvs, &t), "(-> Int Int (! e Int))");
+    assert_eq!(show(&tvs, &t), "(-> Int Int Int)");
     // Three arguments, and labels on the last row.
     let t = Ty::arrow(
         int(),
         row(none, &e),
         Ty::arrow(int(), row(none, &e), Ty::arrow(int(), row(io, &e), int())),
     );
-    assert_eq!(show(&tvs, &t), "(-> Int Int Int (! [io | e] Int))");
+    assert_eq!(show(&tvs, &t), "(-> Int Int Int (! [io] Int))");
     // Labels the full call's row has too.
     let t = Ty::arrow(int(), row(io, &e), Ty::arrow(int(), row(io, &e), int()));
-    assert_eq!(show(&tvs, &t), "(-> Int Int (! [io | e] Int))");
+    assert_eq!(show(&tvs, &t), "(-> Int Int (! [io] Int))");
     // As a callback.
     let cb = Ty::arrow(int(), row(none, &e), Ty::arrow(int(), row(none, &e), int()));
     assert_eq!(
@@ -213,4 +213,40 @@ fn exact_printing_still_shows_every_row() {
         type_text(&tvs.to_surface_exact(&t, &mut Namer::new())),
         "(-> Int (! e (-> Int (! e Int))))"
     );
+}
+
+#[test]
+fn a_row_hidden_by_flattening_does_not_count_as_shown() {
+    // `e` occurs only in the chain: once shown, so it is elided like any other.
+    let mut tvs = Tvs::new();
+    let e = tvs.fresh_row(1);
+    let t = Ty::arrow(
+        Ty::int(),
+        row(Labels::EMPTY, &e),
+        Ty::arrow(Ty::int(), row(Labels::EMPTY, &e), Ty::int()),
+    );
+    let t = Ty::fun(t, Ty::int());
+    assert_eq!(show(&tvs, &t), "(-> (-> Int Int Int) Int)");
+}
+
+#[test]
+fn show_pair_prints_curried_what_would_print_alike_flat() {
+    let mut tvs = Tvs::new();
+    let e = tvs.fresh_row(1);
+    let int = Ty::int;
+    let tail = Ty::arrow(int(), row(Labels::EMPTY, &e), int());
+    let shared = Ty::arrow(int(), row(Labels::EMPTY, &e), tail.clone());
+    let pure = Ty::arrow(int(), Ty::pure_row(), tail);
+    let (x, y) = tvs.show_pair(&shared, &pure);
+    assert_ne!(x, y);
+    assert_eq!(
+        (x.as_str(), y.as_str()),
+        (
+            "(-> Int (! e (-> Int (! e Int))))",
+            "(-> Int Int (! e Int))"
+        )
+    );
+    // Types that print apart flat stay flat.
+    let (x, y) = tvs.show_pair(&shared, &Ty::int());
+    assert_eq!((x.as_str(), y.as_str()), ("(-> Int Int Int)", "Int"));
 }

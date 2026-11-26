@@ -1113,3 +1113,88 @@ fn a_sub_component_uses_a_generator_of_its_group_at_two_types() {
         ])
     );
 }
+
+const FAIL: &str = "(effect Fail (fail : (-> Unit)))\n";
+
+#[test]
+fn a_handle_around_a_recursive_call_removes_its_label() {
+    // nest4: `walk` handles `Fail` around its own recursive call, so it doesn't perform it.
+    assert_eq!(
+        types(&format!(
+            "{FAIL}(def walk (fn (n) (if (<= n 0) 0 (match (handle (Some (walk (- n 1))) (fail (k) (None))) ((None) 0) ((Some x) (+ x 1))))))\n\
+             (def main (fn () (println (show (walk 200000)))))"
+        )),
+        pairs(&[
+            ("walk", "(-> Int (! [div] Int))"),
+            ("main", "(-> Unit (! [io exn div] Unit))"),
+        ])
+    );
+}
+
+#[test]
+fn a_handle_around_a_mutually_recursive_call_removes_its_label() {
+    // `ev` handles `Fail` around its call to `od`; `od` fails and calls `ev` unhandled.
+    assert_eq!(
+        types(&format!(
+            "{FAIL}(def ev (fn (n) (if (<= n 0) 0 (handle (od (- n 1)) (fail (k) 0)))))\n\
+             (def od (fn (n) (if (<= n 0) (let ((u (fail))) 0) (ev (- n 1)))))"
+        )),
+        pairs(&[
+            ("ev", "(-> Int (! [div] Int))"),
+            ("od", "(-> Int (! [div Fail] Int))"),
+        ])
+    );
+}
+
+#[test]
+fn a_recursive_definition_that_also_fails_outside_the_handle_keeps_its_label() {
+    // Inside the handle the call is covered; the `fail` outside it is not.
+    assert_eq!(
+        types(&format!(
+            "{FAIL}(def walk (fn (n) (if (<= n 0) (let ((u (fail))) 0) \
+             (match (handle (Some (walk (- n 1))) (fail (k) (None))) ((None) 0) ((Some x) (+ x 1))))))"
+        )),
+        pairs(&[("walk", "(-> Int (! [div Fail] Int))")])
+    );
+    // So is a recursive call outside the handle, through a let-bound alias.
+    assert_eq!(
+        types(&format!(
+            "{FAIL}(def f (fn (n) (if (<= n 0) (let ((u (fail))) 0) (let ((g f)) (g (- n 1))))))\n\
+             (def h (fn () (f 3)))"
+        )),
+        pairs(&[
+            ("f", "(-> Int (! [div Fail] Int))"),
+            ("h", "(-> Unit (! [div Fail] Int))"),
+        ])
+    );
+}
+
+#[test]
+fn a_handle_of_a_parameterised_effect_around_a_recursive_call_removes_its_label() {
+    // `(Yield a)` handled around the recursive call: `each` emits nothing to its caller.
+    assert_eq!(
+        types(&format!(
+            "(data (List a) (Nil) (Cons a (List a)))\n{Y}\
+             (def each (fn (xs) (match xs ((Nil) 0) \
+              ((Cons x r) (handle (let ((u (emit x))) (each r)) (emit (y k) (+ 1 (k unit))))))))"
+        ))
+        .into_iter()
+        .find(|(n, _)| n == "each")
+        .unwrap()
+        .1,
+        "(forall (a) (-> (List a) Int))"
+    );
+    // Emitting outside the handle keeps the label, with its argument polymorphic.
+    assert_eq!(
+        types(&format!(
+            "(data (List a) (Nil) (Cons a (List a)))\n{Y}\
+             (def each (fn (xs) (match xs ((Nil) 0) \
+              ((Cons x r) (let ((v (emit x))) (handle (each r) (emit (y k) (k unit))))))))"
+        ))
+        .into_iter()
+        .find(|(n, _)| n == "each")
+        .unwrap()
+        .1,
+        "(forall (a) (-> (List a) (! [(Yield a)] Int)))"
+    );
+}

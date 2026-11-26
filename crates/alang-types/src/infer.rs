@@ -109,6 +109,12 @@ pub(crate) struct Checker<'e> {
     /// References to members of the current group, each with the row it requires to
     /// hold the member's evaluation labels, which `close_group` adds once they are known.
     pub group_refs: Vec<(Ty, String, AstPath)>,
+    /// Calls' view of a group member's latent row (H39): each use of a member gets its
+    /// innermost arrow's row as `[labels now | copy]`, a pinned copy of the row's flexible
+    /// tail. `close_group` adds the tail's final labels to the copy, so the member's effects
+    /// reach the context of the use, but labels of that context (a `handle` around the call)
+    /// don't reach the member's own row. `(member's tail, copy, path)`.
+    pub latent_refs: Vec<(Ty, Ty, AstPath)>,
     /// Evaluation labels of finished definitions of this batch (A6).
     pub effects_done: HashMap<String, Labels>,
     /// Paths (as text) of references that may not terminate: each adds `div` (`total.rs`).
@@ -187,6 +193,7 @@ impl<'e> Checker<'e> {
             outer_effs: Vec::new(),
             eval_rows: HashMap::new(),
             group_refs: Vec::new(),
+            latent_refs: Vec::new(),
             effects_done: HashMap::new(),
             div_sites: HashSet::new(),
             lambda_arity: HashMap::new(),
@@ -232,6 +239,43 @@ impl<'e> Checker<'e> {
         }
         let row = Ty::open_row(labels, self.tvs.fresh_row(self.level));
         self.unify_effect(&row, path)
+    }
+
+    /// A use of the group member `name` (a lambda with `lambda_arity`), at the type `ty`: its
+    /// innermost arrow's row becomes `[its labels | copy]`, where `copy` is a fresh pinned row
+    /// that `close_group` makes include the row's flexible tail (H39). Including instead of
+    /// sharing is subsumption on a latent row, which is covariant, so the use may only do more:
+    /// a `handle` around a recursive call adds its label to the call's context, which must not
+    /// make the member perform it. The labels known now stay in the type, so their arguments
+    /// are generalized and instantiated with it; the copy is pinned, so no `let` generalizes
+    /// it before the labels arrive. A closed or rigid row is shared as before.
+    fn copy_latent_row(&mut self, name: &str, ty: Ty, path: &AstPath) -> Ty {
+        let Some(&arity) = self.lambda_arity.get(name) else {
+            return ty;
+        };
+        if !self.eval_rows.contains_key(name) {
+            return ty;
+        }
+        let copy = self.tvs.fresh_row(self.level);
+        let Ty::Var(c) = &copy else {
+            unreachable!("fresh_row is a variable")
+        };
+        let c = *c;
+        let Some((_, row)) = self.tvs.replace_spine_row(&ty, arity - 1, &copy) else {
+            return ty;
+        };
+        let (labels, user, tail) = self.tvs.row_parts(&row);
+        let Some(tail @ Ty::Var(_)) = tail else {
+            return ty;
+        };
+        self.tvs.pin(c);
+        let with = Ty::open_row_with(labels, user, copy.clone());
+        let (ty, _) = self
+            .tvs
+            .replace_spine_row(&ty, arity - 1, &with)
+            .expect("the spine was walked above");
+        self.latent_refs.push((tail, copy, path.clone()));
+        ty
     }
 
     /// Evaluation effects of a reference to the global `name` (A6).
@@ -470,6 +514,7 @@ impl<'e> Checker<'e> {
             // Sound because applying an n-parameter lambda to fewer than n arguments only builds
             // a closure, so its outer arrows' rows are pure and each use may pick fresh ones.
             let ty = self.tvs.refresh_spine(&ty, arity - 1, self.level);
+            let ty = self.copy_latent_row(name, ty, path);
             self.record_use(Owner::Global(name.to_string()), &inst, rows, path);
             if self.div_sites.contains(&path.to_string()) {
                 self.add_labels(Labels::DIV, path).map_err(|d| {

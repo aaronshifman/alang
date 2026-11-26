@@ -12,7 +12,7 @@ use crate::errors::{
 use crate::print::{Namer, type_text};
 
 use crate::core::Core;
-use crate::effects::Labels;
+use crate::effects::{Labels, RowLabels};
 use crate::env::Env;
 use crate::finalize::Finalizer;
 use crate::infer::{Checker, Owner, TvRef, Watch, is_value};
@@ -683,6 +683,58 @@ fn check_inferred(
     }
 }
 
+/// Makes the copy of a member's latent row at a use include the row's tail (H39): the labels
+/// it lacks go into its flexible tail, bound on its own as for evaluation rows, and arguments
+/// of a label both name are unified. A tail that became rigid must end the copy too (as
+/// `include_row` requires). Whether anything was added.
+fn include_latent(
+    ck: &mut Checker,
+    tail: &Ty,
+    copy: &Ty,
+    path: &AstPath,
+) -> Result<bool, Diagnostic> {
+    let (want, want_user, rigid) = ck.tvs.row_parts(tail);
+    let (_, have_user, _) = ck.tvs.row_parts(copy);
+    for w in &want_user {
+        if let Some(h) = have_user.iter().find(|h| h.name == w.name) {
+            for (a, b) in h.args.iter().zip(&w.args) {
+                ck.unify_at(a, b, path)?;
+            }
+        }
+    }
+    let (have, have_user, copy_tail) = ck.tvs.row_parts(copy);
+    let have = RowLabels::new(have, have_user);
+    let missing = RowLabels::new(want, want_user).minus(&have);
+    let rigid = match rigid {
+        Some(t @ Ty::Skolem(..)) => Some(t),
+        _ => None,
+    };
+    if missing.is_empty() && (rigid.is_none() || copy_tail == rigid) {
+        return Ok(false);
+    }
+    match (rigid, copy_tail) {
+        (Some(sk), _) => {
+            ck.eff = copy.clone();
+            ck.level = 0;
+            ck.unify_effect(&have.union(&missing).into_row(Some(sk)), path)?;
+        }
+        (None, Some(Ty::Var(v))) => {
+            let level = ck.tvs.level(v);
+            let rest = ck.tvs.fresh_row(level);
+            ck.eff = Ty::Var(v);
+            ck.level = level;
+            ck.unify_effect(&missing.into_row(Some(rest)), path)?;
+        }
+        (None, _) => {
+            ck.eff = copy.clone();
+            ck.level = 0;
+            let rest = ck.tvs.fresh_row(0);
+            ck.unify_effect(&missing.into_row(Some(rest)), path)?;
+        }
+    }
+    Ok(true)
+}
+
 /// Ends a group: its evaluation rows become label sets, and its free rows are closed
 /// (non-values, A9) or quantified (values). Later groups then see final schemes.
 ///
@@ -702,10 +754,25 @@ fn close_group(
     // References to members require their labels: add them until nothing changes
     // (adding labels to a context can grow another member's evaluation row).
     let refs = std::mem::take(&mut ck.group_refs);
+    let latent = std::mem::take(&mut ck.latent_refs);
     let (saved_eff, saved_level) = (ck.eff.clone(), ck.level);
     let mut bad: HashSet<usize> = HashSet::new();
+    let mut bad_latent: HashSet<usize> = HashSet::new();
     loop {
         let mut changed = false;
+        // Uses of members include their latent rows' final labels (H39).
+        for (i, (tail, copy, path)) in latent.iter().enumerate() {
+            if bad_latent.contains(&i) {
+                continue;
+            }
+            match include_latent(ck, tail, copy, path) {
+                Ok(c) => changed |= c,
+                Err(e) => {
+                    errs.push(e);
+                    bad_latent.insert(i);
+                }
+            }
+        }
         for (i, (context, name, path)) in refs.iter().enumerate() {
             if bad.contains(&i) {
                 continue;
@@ -744,7 +811,7 @@ fn close_group(
             break;
         }
     }
-    ck.eff = saved_eff;
+    ck.eff = saved_eff.clone();
     ck.level = saved_level;
     // Nothing of the group is generalized from here on but its final schemes: the pinned rows
     // become the level-0 rows they stand in for (H37).
@@ -769,6 +836,17 @@ fn close_group(
     // Then flags found late (collapsing can flag an annotation's row skolem) reach the
     // group's uses.
     task_row_fixpoint(ck, &names, failed, errs);
+    // Collapsing can grow a member's own latent row (when it is a task row): its uses must
+    // still include it (H39). Copies only grow, so this is a backstop.
+    for (i, (tail, copy, path)) in latent.iter().enumerate() {
+        if !bad_latent.contains(&i)
+            && let Err(e) = include_latent(ck, tail, copy, path)
+        {
+            errs.push(e);
+        }
+    }
+    ck.eff = saved_eff;
+    ck.level = saved_level;
     for (_, d) in members {
         if let Some(row) = ck.eval_rows.remove(&d.name) {
             let (labels, user, tail) = ck.tvs.row_parts(&row);

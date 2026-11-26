@@ -742,6 +742,19 @@ impl Tvs {
         }
     }
 
+    /// The row of the arrow `n` arrows down `t`'s spine (0 = the outermost), with `with` in its
+    /// place: `(new type, old row)`. None when the spine is shorter.
+    pub fn replace_spine_row(&self, t: &Ty, n: usize, with: &Ty) -> Option<(Ty, Ty)> {
+        match self.resolve(t) {
+            Ty::Fun(a, e, r) if n == 0 => Some((Ty::Fun(a, Box::new(with.clone()), r), *e)),
+            Ty::Fun(a, e, r) => {
+                let (r, old) = self.replace_spine_row(&r, n - 1, with)?;
+                Some((Ty::Fun(a, e, Box::new(r)), old))
+            }
+            _ => None,
+        }
+    }
+
     /// Unbound *type* variables of `t`, in order of first occurrence.
     pub fn free_vars(&self, t: &Ty, out: &mut Vec<TvId>) {
         match &*self.head(t) {

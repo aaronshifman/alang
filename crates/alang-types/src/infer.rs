@@ -903,6 +903,8 @@ impl<'e> Checker<'e> {
         let q = self.tvs.quantifiable(&vt, self.level);
         let qr = self.tvs.quantifiable_rows(&vt, self.level);
         let scheme = self.tvs.close_over(&vt, &q, &qr);
+        // Its unquantified pinned rows live on in the environment, at this level (H37).
+        self.tvs.lower_pinned(&vt, self.level);
         Ok((
             vc,
             scheme,

@@ -511,6 +511,20 @@ impl Tvs {
         self.vars[v.0 as usize].pinned
     }
 
+    /// Lowers the unbound pinned row variables of `t` to `level` (H37): a generalization at
+    /// `level` leaves them unquantified, so they stay free in the environment through its scheme
+    /// and must not be deeper than it, or the escape and floor checks, and a later sibling's
+    /// generalization, would trust a level the environment does not have.
+    pub(crate) fn lower_pinned(&mut self, t: &Ty, level: u32) {
+        let mut rows = Vec::new();
+        self.free_row_vars(t, &mut rows);
+        for v in rows {
+            if self.is_pinned(v) && self.level(v) > level {
+                self.lower_levels(&Ty::Var(v), level);
+            }
+        }
+    }
+
     /// Ends pinning (H37, at a group's close): every pinned variable that is still unbound gets
     /// level 0, as the shared row it stands in for had, and loses its flag.
     pub(crate) fn unpin_all(&mut self) {

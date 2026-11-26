@@ -981,13 +981,13 @@ fn walks_and_mutual_recursion_keep_label_arguments_polymorphic() {
         "{Y}(def ev (fn (x n) (if (<= n 0) (emit x) (od x (- n 1)))))\n\
          (def od (fn (x n) (if (<= n 0) unit (let ((u (ev x (- n 1)))) (emit x)))))"
     ));
-    assert_eq!(ts.len(), 2);
-    for (name, t) in &ts {
-        assert!(
-            t.starts_with("(forall (a)") && t.contains("(Yield a)"),
-            "{name}: {t}"
-        );
-    }
+    assert_eq!(
+        ts,
+        pairs(&[
+            ("ev", "(forall (a) (-> a Int (! [div (Yield a)] Unit)))"),
+            ("od", "(forall (a) (-> a Int (! [div (Yield a)] Unit)))"),
+        ])
+    );
 }
 
 #[test]
@@ -1051,5 +1051,65 @@ fn a_recursive_generator_is_used_at_two_types() {
             "{Y}(def f (fn (x n) (if (<= n 0) (emit x) (f true (- n 1)))))"
         )),
         pairs(&[("f", "(-> Bool Int (! [div (Yield Bool)] Unit))")])
+    );
+}
+
+const SHOWABLE: &str =
+    "(data Showable (MkShowable : (forall (a) (-> a (-> a String) Showable))))\n";
+
+#[test]
+fn a_pinned_row_left_by_a_let_is_at_the_lets_level() {
+    // `g`'s row is pinned (it refers to `f`) and stays free in `g`'s scheme. An existential
+    // reaching it from inside a match arm escapes the arm, as when the row was level 0.
+    assert_eq!(
+        errors(&format!(
+            "{Y}{SHOWABLE}(def f (fn (s n)\n\
+               (let ((g (fn (u) (let ((z f)) (u unit)))))\n\
+                 (match s ((MkShowable x sh) (let ((d (fn (q) (g (fn (w) (emit x)))))) 0))))))"
+        ))[0]
+            .0,
+        "type.skolem_escape"
+    );
+    assert_eq!(
+        errors(&format!(
+            "{Y}{SHOWABLE}(data (P a b) (MkP a b))\n\
+             (def f (fn (s n) (let ((g (fn (u) (let ((z f)) (u unit)))))\n\
+               (MkP (match s ((MkShowable x sh) (let ((d (fn (q) (g (fn (w) (emit x)))))) 0)))\n\
+                    (let ((h (fn (q) (g (fn (w) unit))))) 0)))))"
+        ))[0]
+            .0,
+        "type.skolem_escape"
+    );
+    // A label argument that reached `g`'s pinned row is free in the environment, so `h`
+    // can't generalize it.
+    assert_eq!(
+        errors(&format!(
+            "{Y}(def f (fn (x n)\n\
+               (let ((g (fn (u) (let ((z f)) (u unit)))))\n\
+                 (let ((h (fn (y) (g (fn (w) (emit y))))))\n\
+                   (let ((a (handle (h 1) (emit (v k) (k unit))))\n\
+                         (b (handle (h true) (emit (v k) (k unit))))) g)))))"
+        ))[0]
+            .0,
+        "type.mismatch"
+    );
+}
+
+#[test]
+fn a_sub_component_uses_a_generator_of_its_group_at_two_types() {
+    // Deliberate (H37): `a` is generalized before the annotated `m` closes the group, so `b`
+    // may use it at Int and at Bool. The level-0 row of the old fix refused this.
+    assert_eq!(
+        types(&format!(
+            "{Y}(def a (fn (x n) (if (<= n 0) (emit x) (let ((u (m n))) unit))))\n\
+             (def b (fn (n) (let ((u (handle (a 1 n) (emit (v k) (k unit)))))\n\
+               (handle (a true n) (emit (v k) (k unit))))))\n\
+             (def m : (-> Int (! [div] Unit)) (fn (n) (b n)))"
+        )),
+        pairs(&[
+            ("a", "(forall (a) (-> a Int (! [div (Yield a)] Unit)))"),
+            ("b", "(-> Int (! [div] Unit))"),
+            ("m", "(-> Int (! [div] Unit))"),
+        ])
     );
 }

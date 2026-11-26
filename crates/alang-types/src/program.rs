@@ -632,6 +632,8 @@ fn check_inferred(
             let q = ck.tvs.quantifiable(v, 0);
             let qr = ck.tvs.quantifiable_rows(v, 0);
             let scheme = ck.tvs.close_over(v, &q, &qr);
+            // Later sub-components see the scheme with its pinned rows free, at level 0 (H37).
+            ck.tvs.lower_pinned(v, 0);
             let top: Vec<Ty> = q.into_iter().map(Ty::Var).collect();
             ck.record_owners(Owner::Global(d.name.clone()), &top);
             ck.batch.insert(d.name.clone(), scheme);

@@ -12,8 +12,13 @@ const LISTS: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
 /// Builds `src` and runs it under 8 workers and 1 worker (with the leak check), expecting `out`
 /// on stdout, nothing on stderr, and exit status 0.
 fn expect(src: &str, out: &str) {
+    expect_under(src, out, &[8, 1]);
+}
+
+/// `expect` under each of `workers`.
+fn expect_under(src: &str, out: &str, workers: &[usize]) {
     let b = build_main(&codebase(src));
-    for threads in [8, 1] {
+    for &threads in workers {
         let t = std::time::Instant::now();
         let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
         eprintln!("{threads} workers: {:?}", t.elapsed());
@@ -231,6 +236,25 @@ fn thread_sanitizer() {
             r.stderr
         );
     }
+    // V7 (Task 17): handlers in many tasks, and parks inside a body and a clause.
+    for (name, src, out) in [
+        ("handlers_in_many_tasks", many_handlers(), "328350000\n"),
+        ("parks", PARKS.to_string(), "50\n"),
+    ] {
+        let b = build_sanitized(&codebase(&src), "thread");
+        let r = run_with_timeout(&b.path, 8, &here(), LIMIT);
+        assert_eq!(
+            (r.stdout.as_str(), r.code),
+            (out, 0),
+            "{name}: {}",
+            r.stderr
+        );
+        assert!(
+            !r.stderr.contains("ThreadSanitizer"),
+            "{name}: {}",
+            r.stderr
+        );
+    }
 }
 
 /// Cancellation storms: 20,000 parked tasks cancelled at once, and 2,000 timeouts expiring, all
@@ -266,4 +290,192 @@ fn cancellation_storms() {
             );
         }
     }
+}
+
+// V7 (Task 17): handlers mixed with tasks and cancellation, under 1, 2 and 8 workers.
+
+const ASK: &str = "(effect Ask (ask : (-> Int)))\n";
+
+/// `handlers_generators`' `collect` and `each`.
+const GENERATORS: &str = "(effect (Yield a) (emit : (-> a Unit)))\n\
+    (def each (fn (xs) (match xs ((Nil) unit) ((Cons x r) (let ((u (emit x))) (each r))))))\n\
+    (def collect (fn (f) (handle (let ((u (f))) (Nil)) (emit (x k) (Cons (* x x) (k unit))))))\n";
+
+/// A task that parks inside a handled body and inside its clause (handlers.rs).
+const PARKS: &str = "(effect Ask (ask : (-> Int)))\n\
+    (def go (fn (n acc) (if (<= n 0) acc (let ((u (sleep 1))) (go (- n 1) (+ acc (ask)))))))\n\
+    (def main (fn () (println (show (scope (fn (s) (let ((ts (spawn s (fn () (handle (go 50 0) \
+    (ask (k) (let ((u (sleep 1))) (k 1)))))))) (await ts))))))))";
+
+/// 1,000 tasks, each collecting the squares of 0..100 under its own handler (U6).
+fn many_handlers() -> String {
+    format!(
+        "{LISTS}{GENERATORS}(def main (fn () (println (show (scope (fn (s) (sum (await-all \
+         (spawn-all s (fn (x) (sum (collect (fn () (each (range 0 100)))))) (range 0 1000))))))))))"
+    )
+}
+
+#[test]
+fn handlers_in_many_tasks() {
+    if !have_clang() {
+        return;
+    }
+    expect_under(&many_handlers(), "328350000\n", &[1, 2, 8]);
+}
+
+/// `handlers_loop`, with `n` handles instead of 10,000.
+fn handle_loop(n: u64) -> String {
+    format!(
+        "{ASK}(def loop (fn (i acc) (if (>= i {n}) acc (loop (+ i 1) (+ acc (handle (ask) (ask (k) (k i))))))))\n\
+         (def main (fn () (println (show (loop 0 0)))))"
+    )
+}
+
+#[test]
+fn handle_churn() {
+    if !have_clang() {
+        return;
+    }
+    expect_under(&handle_loop(1_000_000), "499999500000\n", &[1, 2, 8]);
+}
+
+#[test]
+fn cancelling_tasks_with_suspended_continuations() {
+    if !have_clang() {
+        return;
+    }
+    // 2,000 tasks each park in a clause on `recv`, holding their `k` (as `handlers_cancel`), and
+    // are all cancelled: every suspended body is unwound, leak-free (`run_with_timeout` sets
+    // ALANG_CHECK_LEAKS=1). `started` is buffered, as in `cancellation_storms`.
+    expect_under(
+        &format!(
+            "{ASK}(data (List a) (Nil) (Cons a (List a)))\n\
+             (def spawn-n (fn (s n f) (if (<= n 0) (Nil) (Cons (spawn s f) (spawn-n s (- n 1) f)))))\n\
+             (def cancel-all (fn (ts) (match ts ((Nil) unit) ((Cons t r) (let ((u (cancel t))) (cancel-all r))))))\n\
+             (def take (fn (c n) (if (<= n 0) unit (let ((x (recv c))) (take c (- n 1))))))\n\
+             (def worker (fn (c started) (handle (+ (ask) 1) (ask (k) (let ((v (send started 1))) \
+             (match (recv c) ((None) 0) ((Some v) (k v))))))))\n\
+             (def main (fn () (let ((block (the (Chan Int) (chan 0))) (started (chan 2000)) \
+             (u (scope (fn (s) (let ((ts (spawn-n s 2000 (fn () (worker block started)))) \
+             (w (take started 2000))) (cancel-all ts)))))) (println \"done\"))))"
+        ),
+        "done\n",
+        &[1, 2, 8],
+    );
+}
+
+#[test]
+fn deep_handler_chains() {
+    if !have_clang() {
+        return;
+    }
+    // 200 nested handlers, each clause forwarding to the next one out: natively 201 body fibers,
+    // and every perform walks the chain.
+    expect_under(
+        &format!(
+            "{ASK}(def nest (fn (d) (if (<= d 0) (ask) (handle (nest (- d 1)) (ask (k) (k (+ 1 (ask))))))))\n\
+             (def main (fn () (println (show (handle (nest 200) (ask (k) (k 0)))))))"
+        ),
+        "200\n",
+        &[1, 2, 8],
+    );
+}
+
+#[test]
+fn handlers_tasks_and_cancellation_mixed() {
+    if !have_clang() {
+        return;
+    }
+    // Task 16's review probes, against the interpreter. 300 tasks each nest a handler whose body
+    // holds a scope with a sleeping task, hold a continuation (in a Ref) across a yield and then
+    // across a sleep, and are cancelled mid-flight ... The review's `c2` stashed it in a Ref its
+    // clause captured: cancelled at the clause's yield, that Ref, the continuation and its
+    // handler record (which owns the clause) form a cycle, which leaks as cycles do (H31), and
+    // natively the leak check counts it.
+    assert_eq!(
+        agrees(&format!(
+            "{ASK}(data (L a) (Nil) (Cons a (L a)))\n\
+             (data (Kk e) (Kk (-> Int (! e (Kk e)))) (Done Int))\n\
+             (def inner (fn (i) (handle (scope (fn (s) (let ((t (spawn s (fn () (sleep (* 3 i))))) (z (yield))) (+ (ask) 1)))) \
+             (ask (k) (let ((u (sleep i))) (k 1))))))\n\
+             (def w (fn (i) (let ((x (handle (+ (ask) (inner (% i 7))) (ask (k) (let ((q (ref (Kk k))) (y (yield))) (Kk k))) \
+             (return (v) (Done v)))) (z (sleep (% i 5)))) (match x ((Done v) v) ((Kk f) 0)))))\n\
+             (def spawnall (fn (s n acc) (if (<= n 0) acc (spawnall s (- n 1) (Cons (spawn s (fn () (w n))) acc)))))\n\
+             (def cancelall (fn (xs) (match xs ((Nil) unit) ((Cons t r) (let ((u (cancel t)) (y (yield))) (cancelall r))))))\n\
+             (def main (fn () (let ((u (scope (fn (s) (let ((ts (spawnall s 300 (Nil))) (y (sleep 3))) (cancelall ts)))))) \
+             (println \"done\"))))"
+        )),
+        "done\n"
+    );
+    // ... and 50 tasks, each with two nested handlers that yield inside a clause, spawned from
+    // inside a handled body whose clause sleeps.
+    assert_eq!(
+        agrees(&format!(
+            "{ASK}(effect Tell (tell : (-> Int Unit)))\n\
+             (def sumask (fn (n acc) (if (<= n 0) acc (sumask (- n 1) (+ acc (ask))))))\n\
+             (def kid (fn (v) (handle (handle (+ (sumask 100 0) (let ((u (tell v))) (ask))) (tell (x k) (+ x (k unit)))) \
+             (ask (k) (let ((y (yield))) (k v))))))\n\
+             (def body (fn (s n) (if (<= n 0) (ask) (let ((t (spawn s (fn () (kid n)))) (a (ask)) (r (body s (- n 1))) (w (await t))) \
+             (+ (+ a r) w)))))\n\
+             (def main (fn () (println (show (handle (scope (fn (s) (body s 50))) (ask (k) (let ((u (sleep 1))) (k 1000))))))))"
+        )),
+        format!("{}\n", 51 * 1000 + (1..=50).map(|v| 102 * v).sum::<i64>())
+    );
+}
+
+/// `handle` in a loop (spec §7, recorded, not gated): 1,000,000 handles natively under one
+/// worker, and 100,000 through the interpreter, each less the same loop without a handle. Run
+/// with `cargo test --release -p alang-llvm --test stress -- --ignored --nocapture handle_in_a_loop_timing`.
+#[test]
+#[ignore]
+fn handle_in_a_loop_timing() {
+    if !have_clang() {
+        return;
+    }
+    let control = |n: u64| {
+        format!(
+            "(def loop (fn (i acc) (if (>= i {n}) acc (loop (+ i 1) (+ acc i)))))\n\
+             (def main (fn () (println (show (loop 0 0)))))"
+        )
+    };
+    let best_native = |src: &str| {
+        let b = build_main(&codebase(src));
+        (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let r = run_with_timeout(&b.path, 1, &here(), LIMIT);
+                assert_eq!(r.code, 0, "{}", r.stderr);
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let n = 1_000_000u64;
+    let (h, c) = (best_native(&handle_loop(n)), best_native(&control(n)));
+    println!(
+        "native: {n} handles in {h:?} (control loop {c:?}): {:.1} ns per handle",
+        (h.as_nanos() as f64 - c.as_nanos() as f64) / n as f64
+    );
+    let config = alang_interp::Config {
+        max_steps: 1_000_000_000,
+        timeout: std::time::Duration::from_secs(600),
+        ..alang_interp::Config::default()
+    };
+    let best_interp = |src: &str| {
+        let c = codebase(src);
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                alang_interp::eval(&c, "(main unit)", &config).unwrap();
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let n = 100_000u64;
+    let (h, c) = (best_interp(&handle_loop(n)), best_interp(&control(n)));
+    println!(
+        "interpreter: {n} handles in {h:?} (control loop {c:?}): {:.1} ns per handle",
+        (h.as_nanos() as f64 - c.as_nanos() as f64) / n as f64
+    );
 }

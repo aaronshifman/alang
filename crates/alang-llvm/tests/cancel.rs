@@ -539,3 +539,77 @@ fn fault_parity_table() {
         );
     }
 }
+
+// V7 (Task 17): unwinding and cancellation with suspended continuations.
+
+const ASK: &str = "(effect Ask (ask : (-> Int)))\n";
+/// A continuation in data: `Kk` resumes, `Done` is a finished body.
+const KK: &str = "(data (Kk e) (Kk (-> Int (! e (Kk e)))) (Done Int))\n";
+/// A suspended body (`(+ (ask) 1)`, waiting in its `ask`).
+const SUSPENDED: &str =
+    "(def held (fn () (handle (+ (ask) 1) (ask (k) (Kk k)) (return (x) (Done x)))))\n";
+
+/// As `root_faults_unwind_and_leak_nothing`, with a suspended continuation held by every frame
+/// the fault unwinds: the unwind drops it, and the leak check finds nothing.
+#[test]
+fn root_faults_unwind_suspended_continuations_and_leak_nothing() {
+    if !have_clang() {
+        return;
+    }
+    let g = "(def g (fn (n c xs) (if (<= n 0) (panic (string-append \"b\" \"oom\")) \
+             (Cons (show n) (g (- n 1) c (Cons \"x\" xs))))))\n";
+    let m = faults_alike(
+        &format!(
+            "{LIST}{ASK}{KK}{SUSPENDED}{g}(def main (fn () (let ((s \"keep\") (l (g 50 (held) (Nil)))) (println s))))"
+        ),
+        "eval.panic",
+    );
+    assert_eq!(m, "error[eval.panic]: boom (in `g`)\n");
+    // The same in a spawned task, whose fault fails the scope.
+    faults_alike(
+        &format!(
+            "{LIST}{ASK}{KK}{SUSPENDED}{g}(def main (fn () (let ((x (scope (fn (s) (await (spawn s (fn () (g 50 (held) (Nil))))))))) unit)))"
+        ),
+        "eval.panic",
+    );
+    // A fault inside a with-mutex callback while a suspended continuation is held in the frame
+    // that called it.
+    faults_alike(
+        &format!(
+            "{ASK}{KK}{SUSPENDED}(def main (fn () (let ((c (held)) (m (mutex \"a\")) \
+             (x (with-mutex m (fn (s) (Pair s (/ 1 0)))))) unit)))"
+        ),
+        "eval.div_by_zero",
+    );
+}
+
+/// A `timeout` whose thunk handles `Ask` itself and is cut off while its body is suspended: in
+/// the clause's sleep, in a sleep inside the handled body, and with the continuation stashed in
+/// a Ref while the clause sleeps (a Ref the clause closure doesn't capture: through one it
+/// does, the record and the Ref form a cycle, which leaks natively as cycles do, H31). The
+/// cancellation unwinds the body; nothing prints "late".
+#[test]
+fn a_timeout_cuts_off_a_suspended_handler() {
+    if !have_clang() {
+        return;
+    }
+    let show = |e: &str| format!("{ASK}{KK}{SLOW}(def main (fn () (println (show {e}))))");
+    for thunk in [
+        "(handle (+ (ask) 1) (ask (k) (let ((u (sleep 600000))) (k 1))))",
+        "(handle (+ (ask) (noisy 600000 1)) (ask (k) (k 1)))",
+        "(handle (+ (ask) 1) (ask (k) (let ((r (ref k)) (w (noisy 600000 1))) 0)))",
+    ] {
+        assert_eq!(
+            agrees(&show(&format!("(timeout 10 (fn () {thunk}))"))),
+            "(None)\n",
+            "{thunk}"
+        );
+    }
+    // One that finishes before the deadline wins.
+    assert_eq!(
+        agrees(&show(
+            "(timeout 5000 (fn () (handle (+ (ask) 1) (ask (k) (let ((u (sleep 1))) (k 1))))))"
+        )),
+        "(Some 2)\n"
+    );
+}

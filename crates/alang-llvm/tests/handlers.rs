@@ -78,17 +78,191 @@ fn a_task_parks_inside_a_handled_body_and_a_clause_and_resumes_elsewhere() {
     );
 }
 
+// The fault-parity table (Task 17, spec §7). One test per row; each wraps its body as
+// `(def main (fn () (let ((x BODY)) unit)))`, or prints for the rows that agree. `faults_alike`
+// runs the interpreter, then 1 and 8 workers, and asks for one stderr line (so the leak check,
+// which runs before the fault is printed, found nothing); `agrees` runs 1, 2 and 8 workers,
+// several times each, with the leak check and an empty stderr.
+
+fn fault_row(prelude: &str, body: &str, code: &str) -> String {
+    faults_alike(
+        &format!("{prelude}(def main (fn () (let ((x {body})) unit)))"),
+        code,
+    )
+}
+
 #[test]
-fn native_faults_match_for_handlers() {
+fn fault_row_1_a_second_resume() {
     if !have_clang() {
         return;
     }
-    faults_alike(
-        &format!(
-            "{ASK}(def main (fn () (let ((x (handle (ask) (ask (k) (+ (k 1) (k 2)))))) unit)))"
-        ),
+    fault_row(
+        ASK,
+        "(handle (ask) (ask (k) (+ (k 1) (k 2))))",
         "eval.resumed_twice",
     );
+    // The same with the second resume in tail position.
+    fault_row(
+        ASK,
+        "(handle (ask) (ask (k) (let ((a (k 1))) (k 2))))",
+        "eval.resumed_twice",
+    );
+}
+
+#[test]
+fn fault_row_2_resuming_a_running_continuation() {
+    if !have_clang() {
+        return;
+    }
+    // Task 14's `resuming_a_running_continuation_faults`: the inner body calls its own `k`.
+    fault_row(
+        ASK,
+        "(handle (let ((r (ref (fn (x) x)))) (handle (let ((u (ask))) ((ref-get r) 0)) \
+         (ask (k) (let ((u (ref-set! r k))) (k 1))))) (ask (k) (k 0)))",
+        "eval.resumed_twice",
+    );
+}
+
+#[test]
+fn fault_row_3_a_fault_in_a_body_passes_through_its_handler() {
+    if !have_clang() {
+        return;
+    }
+    fault_row(ASK, "(handle (/ 1 0) (ask (k) (k 1)))", "eval.div_by_zero");
+}
+
+#[test]
+fn fault_row_4_a_fault_in_a_clause_drops_the_body() {
+    if !have_clang() {
+        return;
+    }
+    let m = fault_row(
+        ASK,
+        "(handle (+ (ask) 1) (ask (k) (panic \"clause\")))",
+        "eval.panic",
+    );
+    assert!(m.starts_with("error[eval.panic]: clause"), "{m}");
+}
+
+#[test]
+fn fault_row_5_a_clause_may_not_yield_while_its_body_holds_a_mutex() {
+    if !have_clang() {
+        return;
+    }
+    fault_row(
+        STOP,
+        "(let ((m (mutex 0))) (handle (bump m) (stop (k) (let ((u (sleep 1))) (k unit)))))",
+        "mutex.yield_while_locked",
+    );
+}
+
+#[test]
+fn fault_row_6_a_continuation_does_not_cross_to_a_spawned_task() {
+    if !have_clang() {
+        return;
+    }
+    fault_row(
+        ASK,
+        "(handle (ask) (ask (k) (scope (fn (s) (await (spawn s (fn () (k 1))))))))",
+        "task.not_sendable",
+    );
+}
+
+#[test]
+fn fault_row_7_a_continuation_is_not_sent() {
+    if !have_clang() {
+        return;
+    }
+    fault_row(
+        ASK,
+        "(handle (ask) (ask (k) (let ((c (chan 1)) (u (send c k))) 0)))",
+        "task.not_sendable",
+    );
+}
+
+#[test]
+fn fault_row_8_unwind_drop_releases_a_held_mutex() {
+    if !have_clang() {
+        return;
+    }
+    let src =
+        std::fs::read_to_string(here().join("../alang-interp/tests/corpus/handlers_mutex.alang"))
+            .unwrap();
+    assert_eq!(agrees(&src), "0 1\n");
+}
+
+/// A body that opens a scope holding a task which would print after ten minutes, then performs.
+const SLEEPER: &str = "(scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 600000))) \
+    (println \"late\")))))) (ask))))";
+
+#[test]
+fn fault_row_9_unwind_drop_cancels_an_open_scope() {
+    if !have_clang() {
+        return;
+    }
+    // The clause drops `k`: the drop drains the body's scope, cancelling the sleeper, so nothing
+    // prints "late" (in the interpreter's virtual time it would) and nothing waits ten minutes
+    // (natively the run would hit LIMIT).
+    assert_eq!(
+        agrees(&format!(
+            "{ASK}(def main (fn () (let ((x (handle {SLEEPER} (ask (k) 7)))) (println (show x)))))"
+        )),
+        "7\n"
+    );
+}
+
+#[test]
+fn fault_row_10_a_drop_during_a_faults_unwind() {
+    if !have_clang() {
+        return;
+    }
+    // The clause keeps `k` in a Ref and panics: the unwind releases the Ref, and the drop that
+    // follows cancels the body's scope. One stderr line: no leak, no "late".
+    let m = fault_row(
+        ASK,
+        &format!("(handle {SLEEPER} (ask (k) (let ((r (ref k))) (panic \"clause\"))))"),
+        "eval.panic",
+    );
+    assert!(m.starts_with("error[eval.panic]: clause"), "{m}");
+    // The same with the body also inside a with-mutex callback, under the scope: the drop
+    // unwinds the callback (releasing the lock) before it drains the scope.
+    let m = fault_row(
+        STOP,
+        "(let ((m (mutex 0))) (handle (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 600000))) \
+         (println \"late\")))))) (bump m)))) (stop (k) (let ((r (ref k))) (panic \"clause\")))))",
+        "eval.panic",
+    );
+    assert!(m.starts_with("error[eval.panic]: clause"), "{m}");
+}
+
+/// The interpreter's handler corpus (Task 15), natively under 1, 2 and 8 workers, several runs
+/// each, leak-checked (differential.rs runs it once under the default workers).
+#[test]
+fn the_handler_corpus_agrees_under_one_two_and_eight_workers() {
+    if !have_clang() {
+        return;
+    }
+    let dir = here().join("../alang-interp/tests/corpus");
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "alang")
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("handlers_"))
+        })
+        .collect();
+    paths.sort();
+    for p in &paths {
+        let want = std::fs::read_to_string(p.with_extension("out")).unwrap();
+        assert_eq!(
+            agrees(&std::fs::read_to_string(p).unwrap()),
+            want,
+            "{}",
+            p.display()
+        );
+    }
+    assert_eq!(paths.len(), 8);
 }
 
 /// The first perform call's effect operand (`invoke i64 @rt_perform(i32 F, i64 E, …)`) set to 99,
@@ -118,37 +292,6 @@ fn the_backstop_fires_on_an_edited_program() {
 }
 
 #[test]
-fn faults_pass_through_handlers_and_a_running_continuation_is_not_resumed() {
-    if !have_clang() {
-        return;
-    }
-    faults_alike(
-        &format!("{ASK}(def main (fn () (let ((x (handle (/ 1 0) (ask (k) (k 1))))) unit)))"),
-        "eval.div_by_zero",
-    );
-    faults_alike(
-        &format!(
-            "{ASK}(def main (fn () (let ((x (handle (+ (ask) 1) (ask (k) (panic \"clause\"))))) unit)))"
-        ),
-        "eval.panic",
-    );
-    faults_alike(
-        &format!(
-            "{ASK}(def main (fn () (let ((x (handle (let ((r (ref (fn (x) x)))) (handle (let ((u (ask))) ((ref-get r) 0)) \
-             (ask (k) (let ((u (ref-set! r k))) (k 1))))) (ask (k) (k 0))))) unit)))"
-        ),
-        "eval.resumed_twice",
-    );
-    // A tail resume twice.
-    faults_alike(
-        &format!(
-            "{ASK}(def main (fn () (let ((x (handle (ask) (ask (k) (let ((a (k 1))) (k 2)))))) unit)))"
-        ),
-        "eval.resumed_twice",
-    );
-}
-
-#[test]
 fn a_resume_through_a_primitives_callback_is_blamed_on_its_caller() {
     if !have_clang() {
         return;
@@ -166,19 +309,6 @@ fn a_resume_through_a_primitives_callback_is_blamed_on_its_caller() {
 }
 
 #[test]
-fn a_clause_may_not_yield_while_a_suspended_body_holds_a_mutex() {
-    if !have_clang() {
-        return;
-    }
-    faults_alike(
-        &format!(
-            "{STOP}(def main (fn () (let ((m (mutex 0)) (x (handle (bump m) (stop (k) (let ((u (sleep 1))) (k unit)))))) unit)))"
-        ),
-        "mutex.yield_while_locked",
-    );
-}
-
-#[test]
 fn a_dropped_body_releases_its_mutex_before_the_next_with_mutex() {
     if !have_clang() {
         return;
@@ -192,25 +322,6 @@ fn a_dropped_body_releases_its_mutex_before_the_next_with_mutex() {
              (d (with-mutex m (fn (n) (Pair n n))))) (println (show (+ (* b 10) d))))))"
         )),
         "1\n"
-    );
-}
-
-#[test]
-fn a_continuation_is_not_sendable() {
-    if !have_clang() {
-        return;
-    }
-    faults_alike(
-        &format!(
-            "{ASK}(def main (fn () (let ((x (handle (ask) (ask (k) (scope (fn (s) (await (spawn s (fn () (k 1)))))))))) unit)))"
-        ),
-        "task.not_sendable",
-    );
-    faults_alike(
-        &format!(
-            "{ASK}(def main (fn () (let ((x (handle (ask) (ask (k) (let ((c (chan 1)) (u (send c k))) 0))))) unit)))"
-        ),
-        "task.not_sendable",
     );
 }
 

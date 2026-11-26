@@ -593,3 +593,61 @@ fn environment_matches_the_interpreter() {
     };
     assert_eq!(out, format!("{first}\n(None)\n"));
 }
+
+/// The native corpus time (V7 H36): each original corpus program built once, then run 20 times
+/// with `ALANG_THREADS=1` from the interpreter crate, after one untimed warm-up run. Run with
+/// `cargo test --release -p alang-llvm --test differential -- --ignored --nocapture native_corpus_timing`.
+#[test]
+#[ignore]
+fn native_corpus_timing() {
+    if !have_clang() {
+        return;
+    }
+    let dir = interp_dir().join("tests/corpus");
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "alang"))
+        // The gate compares the pre-V7 programs only.
+        .filter(|p| {
+            !p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("handlers_"))
+        })
+        .collect();
+    paths.sort();
+    let d = std::env::temp_dir().join(format!("alang-diff-timing-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let mut bins = Vec::new();
+    for p in &paths {
+        let c = codebase(&std::fs::read_to_string(p).unwrap());
+        let out = d.join(p.file_stem().unwrap());
+        build(&c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+        bins.push((p.clone(), out));
+    }
+    let run = |bin: &Path| {
+        let o = Command::new(bin)
+            .current_dir(interp_dir())
+            .env("ALANG_THREADS", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", bin.display());
+    };
+    for (_, bin) in &bins {
+        run(bin);
+    }
+    let mut total = std::time::Duration::ZERO;
+    for (p, bin) in &bins {
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            run(bin);
+        }
+        let t = start.elapsed();
+        total += t;
+        println!("{:>10.1} ms  {}", t.as_secs_f64() * 1000.0, p.display());
+    }
+    println!(
+        "{:>10.1} ms  native corpus total (20 runs each)",
+        total.as_secs_f64() * 1000.0
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

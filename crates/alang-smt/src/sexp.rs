@@ -1,4 +1,9 @@
 //! S-expressions as SMT solvers print them: atoms, `|quoted|` symbols, `"strings"` and lists.
+//!
+//! Reading and printing use explicit stacks, not recursion, so a model of a long list (a
+//! `(Cons … (Cons …))` nested thousands deep) cannot overflow a thread's stack.
+
+use std::collections::VecDeque;
 
 /// One s-expression read from solver output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,24 +30,35 @@ impl Sexp {
 impl std::fmt::Display for Sexp {
     /// Writes the expression back as SMT-LIB text (atoms needing it get bars back).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Sexp::Atom(a) => {
-                if a.is_empty() || a.chars().any(ends_atom) {
-                    write!(f, "|{a}|")
-                } else {
-                    f.write_str(a)
+        // Each entry is a list being printed and the index of its next item.
+        let mut stack: Vec<(&[Sexp], usize)> = Vec::new();
+        let mut next = Some(self);
+        loop {
+            if let Some(e) = next.take() {
+                match e {
+                    Sexp::Atom(a) if a.is_empty() || a.chars().any(ends_atom) => {
+                        write!(f, "|{a}|")?
+                    }
+                    Sexp::Atom(a) => f.write_str(a)?,
+                    Sexp::Str(s) => write!(f, "\"{}\"", s.replace('"', "\"\""))?,
+                    Sexp::List(items) => {
+                        f.write_str("(")?;
+                        stack.push((items, 0));
+                    }
                 }
             }
-            Sexp::Str(s) => write!(f, "\"{}\"", s.replace('"', "\"\"")),
-            Sexp::List(items) => {
-                f.write_str("(")?;
-                for (i, e) in items.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
-                    }
-                    write!(f, "{e}")?;
+            let Some((items, i)) = stack.last_mut() else {
+                return Ok(());
+            };
+            if *i == items.len() {
+                f.write_str(")")?;
+                stack.pop();
+            } else {
+                if *i > 0 {
+                    f.write_str(" ")?;
                 }
-                f.write_str(")")
+                next = Some(&items[*i]);
+                *i += 1;
             }
         }
     }
@@ -52,18 +68,115 @@ fn ends_atom(c: char) -> bool {
     c.is_whitespace() || matches!(c, '(' | ')' | '"' | ';' | '|')
 }
 
-/// Skips whitespace and `;` comments.
-fn skip(s: &str) -> &str {
-    let mut s = s;
-    loop {
-        let t = s.trim_start();
-        if let Some(c) = t.strip_prefix(';') {
-            match c.find('\n') {
-                Some(i) => s = &c[i + 1..],
-                None => return "",
+/// An incremental reader: text is fed in pieces (such as lines of solver output), and complete
+/// top-level expressions come out as they finish. Only an unfinished token is ever re-scanned.
+#[derive(Debug, Default)]
+pub struct Reader {
+    /// The lists still open, outermost first.
+    stack: Vec<Vec<Sexp>>,
+    /// The start of a token (atom, string, quoted symbol or comment) the input cut off.
+    carry: String,
+    done: VecDeque<Sexp>,
+}
+
+impl Reader {
+    /// Reads `text`, continuing whatever the previous pieces left open. Err on a stray `)`,
+    /// after which the reader starts afresh.
+    pub fn feed(&mut self, text: &str) -> Result<(), String> {
+        let mut s = std::mem::take(&mut self.carry);
+        s.push_str(text);
+        match self.scan(&s, false) {
+            Ok(i) => {
+                self.carry = s[i..].to_string();
+                Ok(())
             }
-        } else {
-            return t;
+            Err(m) => {
+                self.stack.clear();
+                Err(m)
+            }
+        }
+    }
+
+    /// The next complete top-level expression, if any.
+    pub fn next_sexp(&mut self) -> Option<Sexp> {
+        self.done.pop_front()
+    }
+
+    fn finish(&mut self, e: Sexp) {
+        match self.stack.last_mut() {
+            Some(top) => top.push(e),
+            None => self.done.push_back(e),
+        }
+    }
+
+    /// Scans `s` and returns how much of it was used: the rest is an unfinished token or, when
+    /// `one` is set, the text after the first complete top-level expression.
+    fn scan(&mut self, s: &str, one: bool) -> Result<usize, String> {
+        let mut i = 0;
+        loop {
+            if one && !self.done.is_empty() {
+                return Ok(i);
+            }
+            let t = &s[i..];
+            let ws = t.len() - t.trim_start().len();
+            i += ws;
+            let t = &s[i..];
+            let Some(c) = t.chars().next() else {
+                return Ok(i);
+            };
+            match c {
+                ';' => match t.find('\n') {
+                    Some(j) => i += j + 1,
+                    None => return Ok(i),
+                },
+                '(' => {
+                    self.stack.push(Vec::new());
+                    i += 1;
+                }
+                ')' => {
+                    let items = self.stack.pop().ok_or("unexpected `)`")?;
+                    self.finish(Sexp::List(items));
+                    i += 1;
+                }
+                '"' => {
+                    let mut out = String::new();
+                    let mut j = 1;
+                    loop {
+                        let Some(k) = t[j..].find('"') else {
+                            return Ok(i);
+                        };
+                        out.push_str(&t[j..j + k]);
+                        j += k + 1;
+                        match t[j..].chars().next() {
+                            // `""` is an escaped quote.
+                            Some('"') => {
+                                out.push('"');
+                                j += 1;
+                            }
+                            // At the end of the input the string may yet continue with `"`.
+                            None => return Ok(i),
+                            Some(_) => break,
+                        }
+                    }
+                    self.finish(Sexp::Str(out));
+                    i += j;
+                }
+                '|' => match t[1..].find('|') {
+                    Some(k) => {
+                        self.finish(Sexp::Atom(t[1..1 + k].into()));
+                        i += k + 2;
+                    }
+                    None => return Ok(i),
+                },
+                _ => match t.find(ends_atom) {
+                    Some(k) => {
+                        self.finish(Sexp::Atom(t[..k].into()));
+                        i += k;
+                    }
+                    // The atom may continue in input not yet read.
+                    None => return Ok(i),
+                },
+            }
         }
     }
 }
@@ -71,63 +184,9 @@ fn skip(s: &str) -> &str {
 /// Reads one complete s-expression from the front of `s`: `Ok(Some((sexp, rest)))`, `Ok(None)`
 /// when `s` holds only whitespace/comments or an incomplete expression, `Err` on a stray `)`.
 pub fn read(s: &str) -> Result<Option<(Sexp, &str)>, String> {
-    let s = skip(s);
-    let Some(c) = s.chars().next() else {
-        return Ok(None);
-    };
-    match c {
-        ')' => Err("unexpected `)`".into()),
-        '(' => {
-            let mut items = Vec::new();
-            let mut rest = &s[1..];
-            loop {
-                rest = skip(rest);
-                if rest.is_empty() {
-                    return Ok(None);
-                }
-                if let Some(r) = rest.strip_prefix(')') {
-                    return Ok(Some((Sexp::List(items), r)));
-                }
-                match read(rest)? {
-                    Some((e, r)) => {
-                        items.push(e);
-                        rest = r;
-                    }
-                    None => return Ok(None),
-                }
-            }
-        }
-        '"' => {
-            let mut out = String::new();
-            let mut rest = &s[1..];
-            loop {
-                let Some(i) = rest.find('"') else {
-                    return Ok(None);
-                };
-                out.push_str(&rest[..i]);
-                rest = &rest[i + 1..];
-                if let Some(r) = rest.strip_prefix('"') {
-                    // `""` inside a string is an escaped quote, but only once the next
-                    // character is known: at the end of the input the string may continue.
-                    out.push('"');
-                    rest = r;
-                } else if rest.is_empty() {
-                    return Ok(None);
-                } else {
-                    return Ok(Some((Sexp::Str(out), rest)));
-                }
-            }
-        }
-        '|' => match s[1..].find('|') {
-            Some(i) => Ok(Some((Sexp::Atom(s[1..1 + i].into()), &s[i + 2..]))),
-            None => Ok(None),
-        },
-        _ => match s.find(ends_atom) {
-            Some(i) => Ok(Some((Sexp::Atom(s[..i].into()), &s[i..]))),
-            // The atom may continue in input not yet read.
-            None => Ok(None),
-        },
-    }
+    let mut r = Reader::default();
+    let i = r.scan(s, true)?;
+    Ok(r.done.pop_front().map(|e| (e, &s[i..])))
 }
 
 #[cfg(test)]
@@ -170,5 +229,45 @@ mod tests {
     fn displays_as_smt_text() {
         let (e, _) = read("((x #b01) (|a b| \"q\"\"\")) ").unwrap().unwrap();
         assert_eq!(e.to_string(), "((x #b01) (|a b| \"q\"\"\"))");
+    }
+
+    #[test]
+    fn a_reader_joins_pieces_cut_anywhere() {
+        let text = "(:a \"x\"\"y\") ; c\n(b |q r| (c 1)) done ";
+        for cut in 0..text.len() {
+            let mut r = Reader::default();
+            r.feed(&text[..cut]).unwrap();
+            r.feed(&text[cut..]).unwrap();
+            let got: Vec<String> = std::iter::from_fn(|| r.next_sexp())
+                .map(|e| e.to_string())
+                .collect();
+            assert_eq!(
+                got,
+                ["(:a \"x\"\"y\")", "(b |q r| (c 1))", "done"],
+                "cut {cut}"
+            );
+        }
+        let mut r = Reader::default();
+        assert!(r.feed("a)").is_err());
+        r.feed("(b)\n").unwrap();
+        assert_eq!(r.next_sexp(), Some(Sexp::Atom("a".into())));
+        assert_eq!(r.next_sexp().unwrap().to_string(), "(b)");
+    }
+
+    #[test]
+    fn deep_nesting_reads_and_prints_without_recursion() {
+        let n = 200_000;
+        let text = format!("{}nil{}", "(cons 1 ".repeat(n), ")".repeat(n));
+        let (e, _) = read(&text).unwrap().unwrap();
+        assert_eq!(e.to_string(), text);
+        let mut depth = 0;
+        let mut at = &e;
+        while let Sexp::List(items) = at {
+            depth += 1;
+            at = &items[2];
+        }
+        assert_eq!(depth, n);
+        // Dropping is recursive; leak the value rather than test the drop glue here.
+        std::mem::forget(e);
     }
 }

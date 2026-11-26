@@ -3,11 +3,11 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use crate::sexp::{self, Sexp};
+use crate::sexp::{Reader, Sexp};
 
 /// Which solver a [`SolverSpec`] names; it decides the command line and the timeout option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,24 +27,29 @@ impl SolverSpec {
     /// A20: `choice` overrides `ALANG_SMT`. Ok(None) for `none`; Err(why) when nothing usable.
     ///
     /// Unset (or empty) and `z3` mean `z3` on `PATH`, `cvc5` means `cvc5` on `PATH`, and an
-    /// absolute path means that file. The flavour comes from `<path> --version`.
+    /// absolute path means that file. The flavour comes from `<path> --version`. Messages name
+    /// where the value came from: `ALANG_SMT`, or the solver override.
     pub fn resolve(choice: Option<&str>) -> Result<Option<SolverSpec>, String> {
         let env = std::env::var("ALANG_SMT").ok();
-        let choice = choice.or(env.as_deref()).map(str::trim).unwrap_or("");
-        let path = match choice {
+        let (setting, value) = match choice {
+            Some(c) => ("the solver override", c),
+            None => ("ALANG_SMT", env.as_deref().unwrap_or("")),
+        };
+        let value = value.trim();
+        let path = match value {
             "none" => return Ok(None),
-            "" | "z3" => on_path("z3")?,
-            "cvc5" => on_path("cvc5")?,
+            "" | "z3" => on_path("z3").map_err(|e| format!("{e} ({setting}: z3)"))?,
+            "cvc5" => on_path("cvc5").map_err(|e| format!("{e} ({setting}: cvc5)"))?,
             p if Path::new(p).is_absolute() => {
                 let path = PathBuf::from(p);
                 if !path.is_file() {
-                    return Err(format!("ALANG_SMT={p} does not exist"));
+                    return Err(format!("{setting} names {p}, which does not exist"));
                 }
                 path
             }
             other => {
                 return Err(format!(
-                    "ALANG_SMT={other} is not z3, cvc5, none or an absolute path"
+                    "{setting} is `{other}`, which is not z3, cvc5, none or an absolute path"
                 ));
             }
         };
@@ -53,13 +58,14 @@ impl SolverSpec {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .map_err(|e| format!("cannot run {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot run {} (from {setting}): {e}", path.display()))?;
         let flavour = flavour_of(&String::from_utf8_lossy(&out.stdout))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            .map_err(|e| format!("{} (from {setting}): {e}", path.display()))?;
         Ok(Some(SolverSpec { path, flavour }))
     }
 }
 
+/// The first file called `name` in a `PATH` directory.
 fn on_path(name: &str) -> Result<PathBuf, String> {
     std::env::var_os("PATH")
         .iter()
@@ -71,10 +77,10 @@ fn on_path(name: &str) -> Result<PathBuf, String> {
 
 /// The flavour named by a solver's `--version` output.
 fn flavour_of(text: &str) -> Result<Flavour, String> {
-    if text.contains("Z3") {
-        Ok(Flavour::Z3)
-    } else if text.contains("cvc5") {
+    if text.contains("cvc5") {
         Ok(Flavour::Cvc5)
+    } else if text.contains("Z3") {
+        Ok(Flavour::Z3)
     } else {
         Err("not a supported solver".into())
     }
@@ -126,17 +132,26 @@ enum Fail {
     Error(String),
 }
 
-/// A running solver process.
+/// `now + d`, or `None` (no deadline) when that is past what an `Instant` can hold.
+fn deadline(d: Duration) -> Option<Instant> {
+    Instant::now().checked_add(d)
+}
+
+/// A running solver process. Its stdin belongs to a writer thread and its stdout to a reader
+/// thread, so `exec` only ever waits on a channel with a timeout: a solver that stops reading
+/// or writing is caught by the watchdog, and killing the child unblocks both threads.
 struct Proc {
     child: Child,
-    stdin: ChildStdin,
+    input: Sender<String>,
     out: Receiver<Sexp>,
-    /// The cvc5 `--tlimit-per` it was started with (0 for z3).
+    /// The cvc5 `--tlimit-per` it was started with.
     budget_ms: u64,
 }
 
 impl Proc {
-    fn spawn(spec: &SolverSpec, budget_ms: u64) -> Result<Proc, String> {
+    /// Starts the solver and sets it up (A11): no `success` replies, then its name and
+    /// version, returned as the label (`z3 5.4.1`).
+    fn spawn(spec: &SolverSpec, budget_ms: u64) -> Result<(Proc, String), String> {
         let mut child = Command::new(&spec.path)
             .args(args(spec.flavour, budget_ms))
             .stdin(Stdio::piped())
@@ -146,60 +161,62 @@ impl Proc {
             .map_err(|e| format!("cannot start {}: {e}", spec.path.display()))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let (input, commands) = mpsc::channel::<String>();
         let (tx, out) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut buf = String::new();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let eof = !matches!(reader.read_line(&mut line), Ok(n) if n > 0);
-                buf.push_str(&line);
-                if eof {
-                    // Terminate a trailing atom so it is read.
-                    buf.push('\n');
-                }
-                loop {
-                    match sexp::read(&buf) {
-                        Ok(Some((e, rest))) => {
-                            let used = buf.len() - rest.len();
-                            buf.drain(..used);
-                            if tx.send(e).is_err() {
-                                return;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(m) => {
-                            // Report it as an error and drop the offending text.
-                            let _ = tx.send(Sexp::List(vec![
-                                Sexp::Atom("error".into()),
-                                Sexp::Str(format!("unparseable output: {m}")),
-                            ]));
-                            buf.clear();
-                            break;
-                        }
+        let threads = std::thread::Builder::new()
+            .name("alang-smt-writer".into())
+            .spawn(move || {
+                let mut stdin = stdin;
+                for text in commands {
+                    if stdin
+                        .write_all(text.as_bytes())
+                        .and_then(|()| stdin.flush())
+                        .is_err()
+                    {
+                        // Dropping `commands` makes the next send fail: the solver is gone.
+                        return;
                     }
                 }
-                if eof {
-                    return;
-                }
-            }
-        });
-        Ok(Proc {
+            })
+            .and_then(|_| {
+                std::thread::Builder::new()
+                    .name("alang-smt-reader".into())
+                    .spawn(move || read_output(stdout, tx))
+            });
+        let mut proc = Proc {
             child,
-            stdin,
+            input,
             out,
             budget_ms,
-        })
+        };
+        if let Err(e) = threads {
+            proc.kill();
+            return Err(format!("cannot start a solver thread: {e}"));
+        }
+        let reply = proc.exec(
+            "(set-option :print-success false)\n(get-info :name)\n(get-info :version)",
+            deadline(START_TIMEOUT),
+        );
+        let label = match reply {
+            Ok(got) => label_of(&got),
+            Err(Fail::Timeout) => Err("it did not answer".into()),
+            Err(Fail::Died) => Err("it exited".into()),
+            Err(Fail::Error(m)) => Err(m),
+        };
+        match label {
+            Ok(label) => Ok((proc, label)),
+            Err(why) => {
+                proc.kill();
+                Err(format!("cannot start {}: {why}", spec.path.display()))
+            }
+        }
     }
 
     /// Sends `cmds` and a sync marker, and collects every response before the marker.
-    fn exec(&mut self, cmds: &str, deadline: Instant) -> Result<Vec<Sexp>, Fail> {
-        let text = format!("{cmds}\n(echo \"@sync\")\n");
+    fn exec(&mut self, cmds: &str, deadline: Option<Instant>) -> Result<Vec<Sexp>, Fail> {
         if self
-            .stdin
-            .write_all(text.as_bytes())
-            .and_then(|()| self.stdin.flush())
+            .input
+            .send(format!("{cmds}\n(echo \"@sync\")\n"))
             .is_err()
         {
             return Err(Fail::Died);
@@ -207,14 +224,22 @@ impl Proc {
         let mut got = Vec::new();
         let mut error = None;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let e = match self.out.recv_timeout(left) {
+            let e = match deadline {
+                Some(d) => self
+                    .out
+                    .recv_timeout(d.saturating_duration_since(Instant::now())),
+                None => self.out.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let e = match e {
                 Ok(e) => e,
                 Err(RecvTimeoutError::Timeout) => return Err(Fail::Timeout),
-                Err(RecvTimeoutError::Disconnected) => return Err(Fail::Died),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(error.map_or(Fail::Died, Fail::Error));
+                }
             };
             match &e {
                 Sexp::Atom(a) | Sexp::Str(a) if a == "@sync" => break,
+                Sexp::Atom(a) if a == "success" => {}
                 Sexp::Atom(a) if a == "unsupported" => {
                     error.get_or_insert_with(|| "unsupported".to_string());
                 }
@@ -241,11 +266,44 @@ impl Proc {
     }
 }
 
+/// The reader thread: sends each complete expression on stdout, and hangs up at EOF.
+fn read_output(stdout: std::process::ChildStdout, tx: Sender<Sexp>) {
+    let mut stdout = BufReader::new(stdout);
+    let mut reader = Reader::default();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let eof = !matches!(stdout.read_until(b'\n', &mut line), Ok(n) if n > 0);
+        let mut fed = reader.feed(&String::from_utf8_lossy(&line));
+        if eof && fed.is_ok() {
+            // Terminate a trailing atom so it is read.
+            fed = reader.feed("\n");
+        }
+        while let Some(e) = reader.next_sexp() {
+            if tx.send(e).is_err() {
+                return;
+            }
+        }
+        if let Err(m) = fed {
+            let error = Sexp::List(vec![
+                Sexp::Atom("error".into()),
+                Sexp::Str(format!("unparseable output: {m}")),
+            ]);
+            if tx.send(error).is_err() {
+                return;
+            }
+        }
+        if eof {
+            return;
+        }
+    }
+}
+
 /// How long the start-up handshake may take.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// The watchdog's slack beyond the solver's own timeout (A11).
 const GRACE: Duration = Duration::from_millis(500);
-/// How long follow-up commands (`get-value`, `get-info`, `pop`) may take.
+/// How long follow-up commands (`get-info`, `pop`) may take, and the least `get-value` gets.
 const FOLLOW_UP: Duration = Duration::from_secs(2);
 /// cvc5's per-check limit before any query has set one.
 const DEFAULT_BUDGET_MS: u64 = 2000;
@@ -260,28 +318,12 @@ pub struct Solver {
 impl Solver {
     /// Spawns the solver and reads its name and version (A11). Err(why) when it can't start.
     pub fn start(spec: &SolverSpec) -> Result<Solver, String> {
-        let mut proc = Proc::spawn(spec, DEFAULT_BUDGET_MS)?;
-        let reply = proc.exec(
-            "(set-option :print-success false)\n(get-info :name)\n(get-info :version)",
-            Instant::now() + START_TIMEOUT,
-        );
-        let label = match reply {
-            Ok(got) => label_of(&got),
-            Err(Fail::Timeout) => Err("it did not answer".into()),
-            Err(Fail::Died) => Err("it exited".into()),
-            Err(Fail::Error(m)) => Err(m),
-        };
-        match label {
-            Ok(label) => Ok(Solver {
-                spec: spec.clone(),
-                label,
-                proc: Some(proc),
-            }),
-            Err(why) => {
-                proc.kill();
-                Err(format!("cannot start {}: {why}", spec.path.display()))
-            }
-        }
+        let (proc, label) = Proc::spawn(spec, DEFAULT_BUDGET_MS)?;
+        Ok(Solver {
+            spec: spec.clone(),
+            label,
+            proc: Some(proc),
+        })
     }
 
     /// `z3 5.4.1`.
@@ -295,7 +337,9 @@ impl Solver {
             answer,
             values: None,
         };
-        let ms = (timeout.as_millis() as u64).max(1);
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         // cvc5 takes its limit on the command line, so a different budget needs a new process.
         if self.spec.flavour == Flavour::Cvc5
             && self.proc.as_ref().is_some_and(|p| p.budget_ms != ms)
@@ -304,7 +348,7 @@ impl Solver {
         }
         if self.proc.is_none() {
             match Proc::spawn(&self.spec, ms) {
-                Ok(p) => self.proc = Some(p),
+                Ok((p, _)) => self.proc = Some(p),
                 Err(why) => return answer(Answer::Unknown(format!("internal: {why}"))),
             }
         }
@@ -313,7 +357,8 @@ impl Solver {
             Flavour::Cvc5 => String::new(),
         };
         let cmds = format!("(push 1)\n{}\n{timeout_opt}(check-sat)", q.script);
-        let got = match self.run(&cmds, Instant::now() + timeout + GRACE) {
+        let end = deadline(timeout.saturating_add(GRACE));
+        let got = match self.run(&cmds, end) {
             Ok(got) => got,
             Err(a) => return answer(a),
         };
@@ -322,7 +367,7 @@ impl Solver {
                 if q.values.is_empty() {
                     answer(Answer::Sat)
                 } else {
-                    match self.values(&q.values) {
+                    match self.values(&q.values, end) {
                         Ok(values) => Reply {
                             answer: Answer::Sat,
                             values: Some(values),
@@ -333,21 +378,21 @@ impl Solver {
             }
             [Sexp::Atom(a)] if a == "unsat" => answer(Answer::Unsat),
             [Sexp::Atom(a)] if a == "unknown" => {
-                match self.run("(get-info :reason-unknown)", Instant::now() + FOLLOW_UP) {
+                // The verdict is in; a failure to explain it is not a timeout.
+                match self.run("(get-info :reason-unknown)", deadline(FOLLOW_UP)) {
                     Ok(got) => answer(unknown_reason(&got)),
-                    Err(a) => return answer(a),
+                    Err(_) => return answer(Answer::Unknown("no reason given".into())),
                 }
             }
             _ => return answer(self.bad("check-sat", &got)),
         };
-        match self.run("(pop 1)", Instant::now() + FOLLOW_UP) {
-            Ok(_) => reply,
-            Err(a) => answer(a),
-        }
+        // A failed pop kills the process (the next query restarts it) but keeps the verdict.
+        let _ = self.run("(pop 1)", deadline(FOLLOW_UP));
+        reply
     }
 
     /// Runs commands on the live process; any failure kills it and becomes an answer.
-    fn run(&mut self, cmds: &str, deadline: Instant) -> Result<Vec<Sexp>, Answer> {
+    fn run(&mut self, cmds: &str, deadline: Option<Instant>) -> Result<Vec<Sexp>, Answer> {
         let proc = self.proc.as_mut().expect("a running solver");
         match proc.exec(cmds, deadline) {
             Ok(got) => Ok(got),
@@ -362,24 +407,29 @@ impl Solver {
         }
     }
 
-    /// The values of `terms` in the current model.
-    fn values(&mut self, terms: &[String]) -> Result<Vec<Sexp>, Answer> {
+    /// The values of `terms` in the current model. A big model takes a while to print, so
+    /// this may use what is left of the query's deadline, and at least [`FOLLOW_UP`].
+    fn values(&mut self, terms: &[String], end: Option<Instant>) -> Result<Vec<Sexp>, Answer> {
         let got = self.run(
             &format!("(get-value ({}))", terms.join(" ")),
-            Instant::now() + FOLLOW_UP,
+            end.zip(deadline(FOLLOW_UP)).map(|(a, b)| a.max(b)),
         )?;
-        let pairs = match got.as_slice() {
-            [Sexp::List(pairs)] if pairs.len() == terms.len() => pairs,
-            _ => return Err(self.bad("get-value", &got)),
-        };
-        let mut values = Vec::with_capacity(pairs.len());
-        for pair in pairs {
-            match pair {
-                Sexp::List(tv) if tv.len() == 2 => values.push(tv[1].clone()),
-                _ => return Err(self.bad("get-value", &got)),
-            }
+        let shaped = matches!(got.as_slice(), [Sexp::List(pairs)]
+            if pairs.len() == terms.len()
+                && pairs.iter().all(|p| matches!(p, Sexp::List(tv) if tv.len() == 2)));
+        if !shaped {
+            return Err(self.bad("get-value", &got));
         }
-        Ok(values)
+        let Some(Sexp::List(pairs)) = got.into_iter().next() else {
+            unreachable!("checked above")
+        };
+        Ok(pairs
+            .into_iter()
+            .filter_map(|p| match p {
+                Sexp::List(tv) => tv.into_iter().nth(1),
+                _ => None,
+            })
+            .collect())
     }
 
     /// Kills the process, if any; the next query starts a new one.
@@ -389,7 +439,7 @@ impl Solver {
         }
     }
 
-    /// An unparseable response:the process is in an unknown state, so it is replaced.
+    /// An unexpected response leaves the process in an unknown state, so it is replaced.
     fn bad(&mut self, what: &str, got: &[Sexp]) -> Answer {
         self.stop();
         let text: Vec<String> = got.iter().map(Sexp::to_string).collect();
@@ -414,6 +464,7 @@ fn info<'a>(got: &'a [Sexp], key: &str) -> Option<&'a Sexp> {
     })
 }
 
+/// An atom's or string's text, or any other expression as SMT text.
 fn text(e: &Sexp) -> String {
     match e {
         Sexp::Atom(s) | Sexp::Str(s) => s.clone(),
@@ -438,9 +489,10 @@ fn unknown_reason(got: &[Sexp]) -> Answer {
     let reason = info(got, ":reason-unknown")
         .map(text)
         .unwrap_or_else(|| "no reason given".into());
+    let lower = reason.to_lowercase();
     if ["timeout", "canceled", "resource"]
         .iter()
-        .any(|w| reason.contains(w))
+        .any(|w| lower.contains(w))
     {
         Answer::Timeout
     } else {
@@ -451,6 +503,7 @@ fn unknown_reason(got: &[Sexp]) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sexp;
 
     #[test]
     fn detects_the_flavour_from_version_text() {
@@ -485,8 +538,23 @@ mod tests {
         assert_eq!(reason("(:reason-unknown \"timeout\")"), Answer::Timeout);
         assert_eq!(reason("(:reason-unknown canceled)"), Answer::Timeout);
         assert_eq!(
+            reason("(:reason-unknown \"Resource out\")"),
+            Answer::Timeout
+        );
+        assert_eq!(
             reason("(:reason-unknown \"(incomplete quantifiers)\")"),
             Answer::Unknown("(incomplete quantifiers)".into())
         );
+    }
+
+    #[test]
+    fn resolve_names_the_setting() {
+        let e = SolverSpec::resolve(Some("/nonexistent/z3")).unwrap_err();
+        assert!(
+            e.starts_with("the solver override names /nonexistent/z3"),
+            "{e}"
+        );
+        let e = SolverSpec::resolve(Some("relative/z3")).unwrap_err();
+        assert!(e.contains("not z3, cvc5, none or an absolute path"), "{e}");
     }
 }

@@ -63,10 +63,11 @@ fn reads_multi_line_values_of_several_terms() {
 #[test]
 fn queries_do_not_leak_into_each_other() {
     let Some(mut s) = solver() else { return };
-    s.query(
+    let r = s.query(
         &q("(declare-const x Int) (assert (= x 1))", &[]),
         Duration::from_secs(5),
     );
+    assert_eq!(r.answer, Answer::Sat);
     // x is gone after the pop, so declaring it again is fine and the old assertion is gone.
     let r = s.query(
         &q("(declare-const x Int) (assert (= x 2))", &[]),
@@ -157,4 +158,133 @@ fn the_watchdog_kills_a_solver_that_overruns() {
             .answer,
         Answer::Sat
     );
+}
+
+#[test]
+fn an_unknown_for_another_reason_reports_it() {
+    let Some(mut s) = solver() else { return };
+    // Without model-based instantiation z3 cannot conclude `sat` for a quantified formula.
+    // The option outlives the query, so this test has a solver to itself.
+    let r = s.query(
+        &q(
+            "(set-option :smt.mbqi false) (declare-fun f (Int) Int)
+             (assert (forall ((x Int)) (> (f x) 0)))",
+            &[],
+        ),
+        Duration::from_secs(5),
+    );
+    assert_eq!(r.answer, Answer::Unknown("(incomplete quantifiers)".into()));
+}
+
+#[test]
+fn a_restarted_solver_reports_values() {
+    let Some(mut s) = solver() else { return };
+    let hard = "(declare-const a (_ BitVec 63)) (declare-const b (_ BitVec 63))
+                (assert (= (bvmul a b) (_ bv4611685975477714963 63)))
+                (assert (bvult (_ bv1 63) a)) (assert (bvult (_ bv1 63) b))
+                (assert (bvult a (_ bv4294967296 63))) (assert (bvult b (_ bv4294967296 63)))
+                (check-sat)";
+    assert_eq!(
+        s.query(&q(hard, &[]), Duration::from_millis(50)).answer,
+        Answer::Timeout
+    );
+    let r = s.query(
+        &q("(declare-const y Bool) (assert y)", &["y"]),
+        Duration::from_secs(5),
+    );
+    assert_eq!(r.answer, Answer::Sat);
+    assert_eq!(r.values.unwrap(), [Sexp::Atom("true".into())]);
+}
+
+#[test]
+fn a_deep_model_reads_without_overflow() {
+    let Some(mut s) = solver() else { return };
+    let r = s.query(
+        &q(
+            "(declare-datatypes ((L 0)) (((nil) (cons (hd Int) (tl L)))))
+             (define-fun-rec build ((n Int)) L (ite (<= n 0) nil (cons n (build (- n 1)))))
+             (declare-const l L) (assert (= l (build 10000)))",
+            &["l"],
+        ),
+        Duration::from_secs(30),
+    );
+    assert_eq!(r.answer, Answer::Sat);
+    // z3 prints the list through thousands of nested `let`s; count its conses without
+    // recursing.
+    let values = r.values.unwrap();
+    let mut conses = 0;
+    let mut todo: Vec<&Sexp> = values.iter().collect();
+    while let Some(e) = todo.pop() {
+        match e {
+            Sexp::Atom(a) if a == "cons" => conses += 1,
+            Sexp::List(items) => todo.extend(items),
+            _ => {}
+        }
+    }
+    assert_eq!(conses, 10000);
+}
+
+/// A fake z3: a shell script that answers the handshake, and answers `check-sat` and
+/// `get-value` as a `; MODE-…` comment in the query asks.
+fn fake_solver() -> alang_smt::SolverSpec {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-z3.sh");
+    let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "Z3 version 0.0 - fake"; exit 0; fi
+mode=""
+while IFS= read -r line; do
+  case "$line" in
+    *MODE-*) mode="${line#*MODE-}";;
+    *'(get-info :name)'*) echo '(:name "Z3")';;
+    *'(get-info :version)'*) echo '(:version "0.0")';;
+    *'(check-sat)'*)
+      case "$mode" in
+        unsupported) echo unsupported; echo '; this is not supported';;
+        maybe) echo maybe;;
+        *) echo sat;;
+      esac;;
+    *'(get-value'*)
+      case "$mode" in
+        shape) echo '(x)';;
+        *) echo '((x 1))';;
+      esac;;
+    *'(echo "@sync")'*) echo '@sync';;
+  esac
+done
+"#;
+    std::fs::write(&path, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let spec = alang_smt::SolverSpec::resolve(Some(path.to_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec.flavour, alang_smt::Flavour::Z3);
+    spec
+}
+
+#[test]
+fn unsupported_and_misshapen_replies_are_internal_unknowns() {
+    let mut s = Solver::start(&fake_solver()).expect("the fake solver starts");
+    assert_eq!(s.label(), "z3 0.0");
+    let ask = |s: &mut Solver, mode: &str| {
+        s.query(
+            &q(&format!("; MODE-{mode}\n(assert true)"), &["x"]),
+            Duration::from_secs(5),
+        )
+    };
+    let r = ask(&mut s, "ok");
+    assert_eq!(r.answer, Answer::Sat);
+    assert_eq!(r.values.unwrap(), [Sexp::Atom("1".into())]);
+    for (mode, want) in [
+        ("unsupported", "internal: unsupported"),
+        ("maybe", "internal: unexpected check-sat response `maybe`"),
+        ("shape", "internal: unexpected get-value response `(x)`"),
+    ] {
+        assert_eq!(
+            ask(&mut s, mode).answer,
+            Answer::Unknown(want.into()),
+            "{mode}"
+        );
+        // Each failure replaces the process; the next query gets a fresh one.
+        assert_eq!(ask(&mut s, "ok").answer, Answer::Sat, "after {mode}");
+    }
 }

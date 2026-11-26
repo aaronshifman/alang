@@ -10,6 +10,7 @@ pub mod generate;
 mod harness;
 mod merge;
 pub mod mutate;
+pub mod prove;
 mod replay;
 pub mod rng;
 mod run;
@@ -21,6 +22,7 @@ pub mod val;
 
 pub use evidence::Evidence;
 pub use merge::{absorb, prefer_incoming};
+pub use prove::{Proof, ProofStatus, ProveConfig};
 pub use replay::{Replay, replay};
 pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, Warning, cached, cached_all, check};
 pub use val::Val;

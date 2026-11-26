@@ -154,7 +154,7 @@ pub enum Scope {
     Named(String),
 }
 
-fn result(
+pub(crate) fn result(
     p: &PropInfo,
     status: Status,
     fault: Option<String>,
@@ -196,7 +196,11 @@ fn from_record(p: &PropInfo, r: &CheckRecord) -> CheckResult {
     }
 }
 
-fn to_record(p: &PropInfo, implementation: Option<MemberRef>, r: &CheckResult) -> CheckRecord {
+pub(crate) fn to_record(
+    p: &PropInfo,
+    implementation: Option<MemberRef>,
+    r: &CheckResult,
+) -> CheckRecord {
     CheckRecord {
         prop: p.member,
         implementation,
@@ -401,7 +405,7 @@ const NEEDS_WORK: &str = "it needs work first; see todo";
 /// Whether `r` is a verdict worth caching. `Unchecked` is not one; neither is a wall-clock
 /// timeout (not deterministic), a cancellation, or an `internal` fault (a checker bug, not a
 /// verdict).
-fn recordable(r: &CheckResult) -> bool {
+pub(crate) fn recordable(r: &CheckResult) -> bool {
     r.status != Status::Unchecked
         && !r.fault.as_deref().is_some_and(|f| {
             f.starts_with("eval.timeout")
@@ -479,7 +483,7 @@ fn share(deadline: Instant, left: usize) -> Instant {
 }
 
 /// The status and fault of a trial that did not pass.
-fn verdict(t: Trial) -> (Status, Option<String>) {
+pub(crate) fn verdict(t: Trial) -> (Status, Option<String>) {
     match t {
         Trial::Fail(f) => (Status::Failed, f),
         Trial::Budget(f) => (Status::BudgetExceeded, Some(f)),
@@ -623,7 +627,7 @@ fn known(cb: &Codebase, selected: &[PropInfo]) -> Result<Vec<CheckResult>, Diagn
 }
 
 /// The fault code of a trial's fault: the text before the first `:`.
-fn code(f: &str) -> &str {
+pub(crate) fn code(f: &str) -> &str {
     f.split(':').next().unwrap_or(f)
 }
 
@@ -900,35 +904,7 @@ fn run_prop(
         r.evidence = Some(sampled);
         return Ok(r);
     };
-    // Each try of a budget failure costs a whole budget, so it is reported as found. Otherwise
-    // a candidate is accepted only if it fails the same way: `false` for `false`, or the same
-    // fault code. Once the deadline passes (between candidates, or cutting one off), shrinking
-    // stops: every accepted run finished, so the input shrunk so far is a valid failure.
-    let (small, last) = if matches!(first, Trial::Budget(_)) {
-        (args, first)
-    } else {
-        let want = match &first {
-            Trial::Fail(Some(f)) => Some(code(f).to_string()),
-            _ => None,
-        };
-        let mut last = first.clone();
-        let small = shrink(&g, &tys, args, cfg.shrink_limit, &mut |a| {
-            if stopped(deadline, &cfg.trial) {
-                return false;
-            }
-            let t = harness.run(a, deadline);
-            let ok = match (&t, &want) {
-                (Trial::Fail(None), None) => true,
-                (Trial::Fail(Some(f)), Some(w)) => code(f) == w,
-                _ => false,
-            };
-            if ok {
-                last = t;
-            }
-            ok
-        });
-        (small, last)
-    };
+    let (small, last) = shrink_failure(&g, &tys, &harness, args, first, cfg, deadline);
     let (status, fault) = verdict(last);
     cb.remember_counterexample(p.member, &args_json(&small))?;
     Ok(CheckResult {
@@ -943,4 +919,46 @@ fn run_prop(
         drifted: false,
         evidence: Some(sampled),
     })
+}
+
+/// Shrinks the failing input `args`, whose run gave `first`, within `cfg.shrink_limit` tries
+/// and before `deadline`: the smallest failing input found, and its trial.
+///
+/// Each try of a budget failure costs a whole budget, so it is reported as found. Otherwise a
+/// candidate is accepted only if it fails the same way: `false` for `false`, or the same fault
+/// code. Once the deadline passes or a halt comes (between candidates, or cutting one off),
+/// shrinking stops: every accepted run finished, so the input shrunk so far is a valid failure.
+pub(crate) fn shrink_failure(
+    g: &Gen,
+    tys: &[Ty],
+    harness: &Harness,
+    args: Vec<Val>,
+    first: Trial,
+    cfg: &CheckConfig,
+    deadline: Instant,
+) -> (Vec<Val>, Trial) {
+    if matches!(first, Trial::Budget(_)) {
+        return (args, first);
+    }
+    let want = match &first {
+        Trial::Fail(Some(f)) => Some(code(f).to_string()),
+        _ => None,
+    };
+    let mut last = first;
+    let small = shrink(g, tys, args, cfg.shrink_limit, &mut |a| {
+        if stopped(deadline, &cfg.trial) {
+            return false;
+        }
+        let t = harness.run(a, deadline);
+        let ok = match (&t, &want) {
+            (Trial::Fail(None), None) => true,
+            (Trial::Fail(Some(f)), Some(w)) => code(f) == w,
+            _ => false,
+        };
+        if ok {
+            last = t;
+        }
+        ok
+    });
+    (small, last)
 }

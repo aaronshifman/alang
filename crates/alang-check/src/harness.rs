@@ -130,6 +130,11 @@ impl Harness {
         (self.prog, self.ctors)
     }
 
+    /// One trial's wall-clock limit (its interpreter config's timeout).
+    pub(crate) fn trial_timeout(&self) -> std::time::Duration {
+        self.config.timeout
+    }
+
     /// Runs the property on `args`, within its own budget and before `deadline`.
     pub fn run(&self, args: &[Val], deadline: Instant) -> Trial {
         let mut cfg = self.config.clone();

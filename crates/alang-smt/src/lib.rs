@@ -4,6 +4,7 @@
 pub mod decode;
 pub mod encode;
 pub mod mono;
+pub mod query;
 pub mod sexp;
 pub mod solver;
 

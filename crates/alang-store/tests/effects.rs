@@ -198,7 +198,7 @@ fn a_property_reading_the_seed_gets_the_seed_hint() {
         d.hint.as_deref(),
         Some(
             "a property can't read entropy: take the seed as a generated argument, \
-             (fn (seed …) …), and pass it to std.random"
+             (fn (seed …) …), and pass it on"
         ),
         "{d:#?}"
     );

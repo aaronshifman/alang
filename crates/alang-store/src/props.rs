@@ -422,7 +422,7 @@ fn finish(
 
 /// The hint of a property refused for io that reads `random-seed` (B1, A11).
 const SEED_HINT: &str = "a property can't read entropy: take the seed as a generated argument, \
-     (fn (seed …) …), and pass it to std.random";
+     (fn (seed …) …), and pass it on";
 
 /// Whether `c` mentions the builtin `name` anywhere. A mention need not run (it may sit in a
 /// lambda never called), so callers pair this with the effects that say it can.

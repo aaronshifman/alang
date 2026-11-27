@@ -45,6 +45,7 @@ pub(crate) fn valid(
         solver: Some(row.solver),
         assumptions,
         reason: None,
+        callees: Vec::new(),
     }))
 }
 

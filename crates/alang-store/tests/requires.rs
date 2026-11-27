@@ -751,4 +751,8 @@ fn a_requires_row_needs_a_spec_with_inputs() {
         "a requires row needs a spec with inputs; `k` takes none"
     );
     assert_eq!(ds[0].path.as_deref(), Some("k/r/body"));
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some("remove the requires row; a spec with no inputs has nothing to filter")
+    );
 }

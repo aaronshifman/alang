@@ -83,7 +83,7 @@ impl Evidence {
 impl CheckResult {
     /// The status, with a pass's evidence: `passed (exhaustive ≤4)`, `failed`, `unchecked`, …
     /// A proved pass reads `passed (proved)`, `passed (proved by induction on xs)` or
-    /// `passed (proved, assuming total: f, g)` (A13).
+    /// `passed (proved, assuming total: f, g)` (A13), or with `, modular via f` (V6 A8).
     pub fn status_text(&self) -> String {
         match (self.status, self.evidence) {
             (Status::Passed, Some(Evidence::Proved)) => format!("passed ({})", self.proved_text()),
@@ -92,7 +92,8 @@ impl CheckResult {
         }
     }
 
-    /// `proved`, then ` by induction on xs` for an induction, then `, assuming total: f, g`.
+    /// `proved`, then ` by induction on xs` for an induction, then `, modular via f, g` for a
+    /// modular proof (V6 A8), then `, assuming total: f, g`.
     fn proved_text(&self) -> String {
         let mut s = String::from("proved");
         let Some(p) = &self.proof else {
@@ -101,6 +102,10 @@ impl CheckResult {
         if let Some(m) = p.method.as_deref().filter(|m| *m != "smt") {
             s.push_str(" by ");
             s.push_str(m);
+        }
+        if !p.callees.is_empty() {
+            s.push_str(", modular via ");
+            s.push_str(&p.callees.join(", "));
         }
         if !p.assumptions.is_empty() {
             s.push_str(", assuming total: ");
@@ -182,7 +187,7 @@ mod tests {
     #[test]
     fn proved_texts() {
         use crate::prove::{Proof, ProofStatus};
-        let proved = |method: &str, assumptions: &[&str]| CheckResult {
+        let modular = |method: &str, callees: &[&str], assumptions: &[&str]| CheckResult {
             evidence: Some(Evidence::Proved),
             proof: Some(Proof {
                 status: ProofStatus::Proved,
@@ -190,9 +195,11 @@ mod tests {
                 solver: Some("z3 5.4.1".into()),
                 assumptions: assumptions.iter().map(|s| s.to_string()).collect(),
                 reason: None,
+                callees: callees.iter().map(|s| s.to_string()).collect(),
             }),
             ..crate::run::result(&law(), Status::Passed, None, 0, 100)
         };
+        let proved = |method: &str, assumptions: &[&str]| modular(method, &[], assumptions);
         assert_eq!(proved("smt", &[]).status_text(), "passed (proved)");
         assert_eq!(
             proved("induction on xs", &[]).status_text(),
@@ -205,6 +212,14 @@ mod tests {
         assert_eq!(
             proved("induction on xs", &["f"]).status_text(),
             "passed (proved by induction on xs, assuming total: f)"
+        );
+        assert_eq!(
+            modular("smt", &["append", "length"], &[]).status_text(),
+            "passed (proved, modular via append, length)"
+        );
+        assert_eq!(
+            modular("induction on xs", &["append"], &["f"]).status_text(),
+            "passed (proved by induction on xs, modular via append, assuming total: f)"
         );
         // Without details (never made by `check`), just `proved`.
         let bare = CheckResult {

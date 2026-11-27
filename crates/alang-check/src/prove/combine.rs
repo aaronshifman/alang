@@ -89,6 +89,7 @@ fn unproved(status: ProofStatus, reason: impl Into<String>) -> Proof {
         solver: None,
         assumptions: Vec::new(),
         reason: Some(reason.into()),
+        callees: Vec::new(),
     }
 }
 
@@ -170,6 +171,7 @@ impl Attempting<'_> {
                 solver,
                 assumed,
                 query,
+                callees,
             } => {
                 if refutable {
                     // A16/A18: a proof of a property that a concrete input fails.
@@ -183,7 +185,8 @@ impl Attempting<'_> {
                     cb.forget_proof(p.member, implementation)?;
                 } else {
                     // A sabotaged encoding (a test of mismatches) proves nothing worth keeping.
-                    if !pv.prover.sabotaged() {
+                    // A modular proof (V6) is not stored before its own table (Task 4).
+                    if !pv.prover.sabotaged() && callees.is_empty() {
                         proofcache::store(cb, p, implementation, &method, &solver, &assumed)?;
                     }
                     r.evidence = Some(Evidence::Proved);

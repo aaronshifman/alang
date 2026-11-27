@@ -24,7 +24,8 @@ pub struct Options {
 /// An encoded program.
 #[derive(Debug, Clone)]
 pub struct Encoded {
-    /// Datatypes, functions, compare/tag/valid helpers and `|prop|`, in dependency order.
+    /// Datatypes, compare/tag/valid helpers, abstracted callees' `declare-fun`s (V6 A10),
+    /// functions, the axioms and `|prop|`, in dependency order.
     pub decls: String,
     /// [`Encoded::decls`] with each recursive function group as `declare-fun`s (signatures
     /// only), for the definedness obligations (A1). `bvsdiv` by zero is total in SMT, so a
@@ -32,7 +33,8 @@ pub struct Encoded {
     /// f(0))` via `1/0 = -1`), which would make every query over it vacuously `unsat`. Left
     /// uninterpreted, the obligations over-approximate, so they stay sound; once every site is
     /// safe the real definitions agree with the program. Non-recursive functions, datatypes,
-    /// the structurally recursive compare/tag/valid helpers and the entry are unchanged.
+    /// the structurally recursive compare/tag/valid helpers, abstracted callees, axioms and
+    /// the entry are unchanged.
     pub opaque_decls: String,
     /// `|prop|`.
     pub entry: String,
@@ -739,22 +741,159 @@ struct Enc<'a> {
 struct Bodies {
     funs: Vec<String>,
     calls: Vec<Vec<FunId>>,
+    /// Each axiom's `(assert …)` line (V6 A10).
+    axioms: Vec<String>,
     prop: String,
     compares: BTreeSet<DataId>,
+}
+
+/// V6 A10: `(assert (forall ((|a{i}_{j}| S_j)…) (=> (and (valid …)…) BODY)))` for an axiom
+/// with inputs `xs` of types `params` and printed body `body` (inline, never a helper's call,
+/// so the solver's triggers see the real terms), annotated `(! … :pattern (T)…)` with
+/// `triggers` when there are any; `(assert BODY)` without inputs.
+fn axiom_text(n: &Names, xs: &[String], params: &[MTy], body: &str, triggers: &[String]) -> String {
+    if xs.is_empty() {
+        return format!("(assert {body})");
+    }
+    let bound: Vec<String> = xs
+        .iter()
+        .zip(params)
+        .map(|(x, t)| format!("({x} {})", n.sort(t)))
+        .collect();
+    let guards: Vec<String> = xs
+        .iter()
+        .zip(params)
+        .filter_map(|(x, t)| n.valid(t).map(|v| format!("({v} {x})")))
+        .collect();
+    let mut body = if guards.is_empty() {
+        body.to_string()
+    } else {
+        format!("(=> {} {body})", and(&guards))
+    };
+    if !triggers.is_empty() {
+        let pats: Vec<String> = triggers.iter().map(|t| format!(":pattern ({t})")).collect();
+        body = format!("(! {body} {})", pats.join(" "));
+    }
+    format!("(assert (forall ({}) {body}))", bound.join(" "))
+}
+
+/// The trigger terms of an axiom (V6 A10): each application of an abstracted callee in `body`
+/// whose arguments are built from the axiom's inputs (no let or match binder), constructors,
+/// literals and calls alone, and mention every input, printed over the inputs `xs`, deduplicated, in walk
+/// order. Without them z3 infers its own, and for an equation over a recursive function (say
+/// `(= (length (append a b)) (+ (length a) (length b)))`) it adds the multi-pattern
+/// `{(length a), (length b)}`, which fires on every `length` term the search unfolds.
+fn triggers(p: &Program, n: &Names, o: Options, xs: &[String], body: &MExpr) -> Vec<String> {
+    fn walk(p: &Program, e: &MExpr, depth: u32, out: &mut Vec<MExpr>) {
+        let kids: Vec<(&MExpr, u32)> = match e {
+            MExpr::Int(_) | MExpr::Bool(_) | MExpr::Char(_) | MExpr::Unit | MExpr::Var(_) => {
+                Vec::new()
+            }
+            MExpr::Call(f, args) => {
+                if p.funs[*f].opaque
+                    && let Some(args) = args
+                        .iter()
+                        .map(|a| shifted(a, depth))
+                        .collect::<Option<Vec<_>>>()
+                {
+                    out.push(MExpr::Call(*f, args));
+                }
+                args.iter().map(|a| (a, depth)).collect()
+            }
+            MExpr::Prim(_, args) | MExpr::Ctor(_, _, args) => {
+                args.iter().map(|a| (a, depth)).collect()
+            }
+            MExpr::Div(_, _, a, b) | MExpr::Eq(_, a, b) | MExpr::Compare(_, a, b) => {
+                vec![(a, depth), (b, depth)]
+            }
+            MExpr::Let(_, v, b) => vec![(v, depth), (b, depth + 1)],
+            MExpr::If(c, t, f) => vec![(c, depth), (t, depth), (f, depth)],
+            MExpr::Match(_, s, arms) => {
+                let mut k = vec![(&**s, depth)];
+                for (pat, rhs) in arms {
+                    k.push((rhs, depth + binders(pat)));
+                }
+                k
+            }
+        };
+        for (k, d) in kids {
+            walk(p, k, d, out);
+        }
+    }
+    /// `e` (under `depth` binders of the axiom's body) over the inputs alone, or `None` when it
+    /// mentions or introduces a binder.
+    fn shifted(e: &MExpr, depth: u32) -> Option<MExpr> {
+        let s = |x: &MExpr| shifted(x, depth);
+        let all = |xs: &[MExpr]| xs.iter().map(s).collect::<Option<Vec<_>>>();
+        Some(match e {
+            MExpr::Var(i) => MExpr::Var(i.checked_sub(depth)?),
+            MExpr::Int(_) | MExpr::Bool(_) | MExpr::Char(_) | MExpr::Unit => e.clone(),
+            MExpr::Call(f, a) => MExpr::Call(*f, all(a)?),
+            MExpr::Ctor(d, k, a) => MExpr::Ctor(*d, *k, all(a)?),
+            // Interpreted operators (z3 refuses them in a pattern), and binders.
+            _ => return None,
+        })
+    }
+    fn binders(pat: &MPat) -> u32 {
+        match pat {
+            MPat::Bind => 1,
+            MPat::Ctor(_, _, subs) => subs.iter().map(binders).sum(),
+            _ => 0,
+        }
+    }
+    fn vars(e: &MExpr, seen: &mut BTreeSet<u32>) {
+        match e {
+            MExpr::Var(i) => {
+                seen.insert(*i);
+            }
+            MExpr::Call(_, a) | MExpr::Ctor(_, _, a) => a.iter().for_each(|x| vars(x, seen)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(p, body, 0, &mut found);
+    let mut out: Vec<String> = Vec::new();
+    for t in found {
+        let mut seen = BTreeSet::new();
+        vars(&t, &mut seen);
+        if seen.len() != xs.len() {
+            continue;
+        }
+        let text = Printer::new(n, o, xs.to_vec()).expr(&t);
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
 }
 
 fn print_bodies(p: &Program, n: &Names, o: Options) -> Bodies {
     let mut b = Bodies {
         funs: Vec::with_capacity(p.funs.len()),
         calls: Vec::with_capacity(p.funs.len()),
+        axioms: Vec::with_capacity(p.axioms.len()),
         prop: String::new(),
         compares: BTreeSet::new(),
     };
     for fun in &p.funs {
+        // An opaque function is declared, never defined (V6 A10).
+        if fun.opaque {
+            b.funs.push(String::new());
+            b.calls.push(Vec::new());
+            continue;
+        }
         let mut pr = Printer::new(n, o, param_names("p", fun.params.len()));
         b.funs.push(pr.expr(&fun.body));
         b.compares.extend(pr.compares);
         b.calls.push(pr.calls.into_iter().collect());
+    }
+    for (i, ax) in p.axioms.iter().enumerate() {
+        let xs = param_names(&format!("a{i}_"), ax.params.len());
+        let mut pr = Printer::new(n, o, xs.clone());
+        let body = pr.expr(&ax.body);
+        b.compares.extend(pr.compares);
+        let ts = triggers(p, n, o, &xs, &ax.body);
+        b.axioms.push(axiom_text(n, &xs, &ax.params, &body, &ts));
     }
     let mut pr = Printer::new(n, o, param_names("x", p.params.len()));
     b.prop = pr.expr(&p.body);
@@ -904,7 +1043,21 @@ impl Enc<'_> {
     /// Functions per call-graph SCC, callee first. `opaque` gets the same text, except that a
     /// recursive group's members are `declare-fun`s (see [`Encoded::opaque_decls`]).
     fn functions(&mut self, bodies: &mut [String], calls: &[Vec<FunId>], opaque: &mut String) {
-        for c in sccs(self.p.funs.len(), calls, &|_| true) {
+        // Abstracted callees first (V6 A10): signatures only, in both texts.
+        let start = self.out.len();
+        for (f, fun) in self.p.funs.iter().enumerate().filter(|(_, f)| f.opaque) {
+            let sorts: Vec<String> = fun.params.iter().map(|t| self.n.sort(t)).collect();
+            let _ = writeln!(
+                self.out,
+                "(declare-fun {} ({}) {})",
+                self.n.funs[f],
+                sorts.join(" "),
+                self.n.sort(&fun.ret)
+            );
+        }
+        opaque.push_str(&self.out[start..]);
+        let p = self.p;
+        for c in sccs(p.funs.len(), calls, &|f| !p.funs[f].opaque) {
             let defs: Vec<Def> = c
                 .iter()
                 .map(|&f| {
@@ -1016,6 +1169,11 @@ pub fn encode(p: &Program, o: Options) -> Encoded {
     enc.compares(&compares);
     let mut opaque = enc.out.clone();
     enc.functions(&mut bodies.funs, &bodies.calls, &mut opaque);
+    // V6 A10: the axioms, after every function, before the entry, in both texts.
+    for a in &bodies.axioms {
+        let _ = writeln!(enc.out, "{a}");
+        let _ = writeln!(opaque, "{a}");
+    }
     let entry = symbol("prop");
     let start = enc.out.len();
     enc.entry(&entry, &bodies.prop);

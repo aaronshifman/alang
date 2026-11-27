@@ -2,12 +2,12 @@
 //! pure, total and first-order, and rewritten into a small typed first-order IR with one copy of
 //! each function and data type per instance. The IR is what the encoder (`encode.rs`) works from.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use alang_store::{
-    Codebase, HCore, HCtor, HData, HDef, HPat, HTy, Hash, MemberRef, NodeId, SourceMap, TermRef,
-    TyRef,
+    Codebase, HCore, HCtor, HData, HDef, HPat, HTy, Hash, MemberRef, NodeId, PropInfo, SourceMap,
+    TermRef, TyRef,
 };
 use alang_syntax::{Diagnostic, Lit};
 
@@ -86,6 +86,8 @@ pub struct Site {
     /// `PATH: TEXT` from the member's source map (`halve/body/fn-body: (/ n 2)`), or the
     /// member's name when it has none.
     pub path: String,
+    /// In an axiom's body (V6 A10): proved safe already, so it has no obligation.
+    pub in_axiom: bool,
 }
 
 /// A first-order expression.
@@ -138,6 +140,20 @@ pub struct MFun {
     pub display: String,
     pub params: Vec<MTy>,
     pub ret: MTy,
+    /// `MExpr::Unit` for an opaque function.
+    pub body: MExpr,
+    /// An abstracted callee (V6 A10): declared, never defined; its props are axioms.
+    pub opaque: bool,
+}
+
+/// A callee's proved prop as an axiom (V6 A10): its inputs, and its body with `self` bound to
+/// the (opaque) callee, of type Bool.
+#[derive(Debug, Clone)]
+pub struct Axiom {
+    pub prop: MemberRef,
+    /// `target/prop`.
+    pub name: String,
+    pub params: Vec<MTy>,
     pub body: MExpr,
 }
 
@@ -154,6 +170,10 @@ pub struct Program {
     pub sites: Vec<Site>,
     /// Assumed-total members reached (A2), sorted by name, deduplicated.
     pub assumed: Vec<(String, MemberRef)>,
+    /// The abstracted callees' props (V6 A10), in the order they were reached.
+    pub axioms: Vec<Axiom>,
+    /// The abstracted callees (V6 A6): `(term_name, member)`, sorted, deduplicated.
+    pub abstracted: Vec<(String, MemberRef)>,
 }
 
 /// Why a property is not attempted: the reason text, e.g. `uses String in lib.std.string.split`.
@@ -186,8 +206,33 @@ fn unsupported(who: &str) -> NotAttempted {
     no(format!("uses an unsupported construct in {who}"))
 }
 
+/// What mono may use of a callee's spec (V6): its interface, and its requires rows.
+pub trait Specs {
+    /// The props usable as axioms for `callee` (A6: already validated), or `None` to inline
+    /// it. Asked at most once per callee per program, and only about a callee A6's other
+    /// conditions allow (not the subject, not in a mutually recursive group or a requires
+    /// row's group, called at its all-`Int` instance from outside its own group).
+    fn interface(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>>;
+    /// `callee`'s current requires rows, `(row name, member)`; empty when it has none.
+    fn requires(&mut self, callee: MemberRef) -> Vec<(String, MemberRef)>;
+}
+
+/// No specs: V5's behaviour (everything inlined, no call sites).
+pub struct NoSpecs;
+
+impl Specs for NoSpecs {
+    fn interface(&mut self, _: MemberRef) -> Option<Vec<PropInfo>> {
+        None
+    }
+
+    fn requires(&mut self, _: MemberRef) -> Vec<(String, MemberRef)> {
+        Vec::new()
+    }
+}
+
 /// A property (A2–A6): `name` names the property itself in reasons. `implementation` is a spec
-/// property's subject, substituted for its `self` parameter (A6).
+/// property's subject, substituted for its `self` parameter (A6). Every callee is inlined
+/// ([`NoSpecs`]).
 ///
 /// The walk recurses over the body (several KiB per nesting level in debug builds), so call it
 /// on a thread with a [`crate::STACK`]-sized stack (256 MiB, `alang_interp::RUN_STACK`).
@@ -197,61 +242,23 @@ pub fn property(
     name: &str,
     implementation: Option<MemberRef>,
 ) -> Result<Program, NotAttempted> {
-    let mut m = Mono::new(cb)?;
-    let (defs, i) = m.def(prop)?;
-    let def = &defs[i];
-    m.effects(prop, def, name)?;
-    let mut b = Body::new(
-        Some(prop),
-        None,
-        name,
-        ints(def.scheme.first_order.len()),
-        &def.body,
-    );
-    let mut scope = Vec::new();
-    let mut e = &def.body;
-    if let Some(imp) = implementation {
-        let HCore::Lam { body, .. } = e else {
-            return Err(cannot_follow(name));
-        };
-        let idefs = m.terms(imp.hash)?;
-        let idef = idefs
-            .get(imp.idx as usize)
-            .ok_or_else(|| no("internal: implementation member index out of range"))?;
-        scope.push(Entry::Alias(imp, ints(idef.scheme.first_order.len())));
-        e = body;
-    }
-    let mut params = Vec::new();
-    loop {
-        match e {
-            HCore::Lam { param_ty, body } => {
-                let t = m.ty(param_ty, &b.subst, None, name)?;
-                m.sort(&t, name)?;
-                scope.push(Entry::Val(t.clone()));
-                params.push(t);
-                e = body;
-            }
-            // The spec wrapper binds the subject again before the inputs (`with_self`).
-            HCore::Let {
-                tparams,
-                value,
-                body,
-            } if tparams.is_empty() => match m.alias(&scope, value) {
-                Some(alias) => {
-                    scope.push(alias);
-                    e = body;
-                }
-                None => break,
-            },
-            _ => break,
-        }
-    }
-    let (body, ret) = m.expr(&mut b, e, &mut scope)?;
-    if ret != MTy::Bool {
-        return Err(cannot_follow(name));
-    }
-    m.reached.entry(prop).or_default().extend(b.callees);
-    m.finish(params, ret, body)
+    property_with(cb, prop, name, implementation, &mut NoSpecs)
+}
+
+/// [`property`], with `specs` deciding which callees are abstracted (V6 A6): such a callee is
+/// an opaque function ([`MFun::opaque`]) and its interface's props are [`Program::axioms`].
+/// Same stack requirement as [`property`].
+pub fn property_with(
+    cb: &Codebase,
+    prop: MemberRef,
+    name: &str,
+    implementation: Option<MemberRef>,
+    specs: &mut dyn Specs,
+) -> Result<Program, NotAttempted> {
+    let mut m = Mono::new(cb, specs)?;
+    m.subject = implementation;
+    let (params, body) = m.prop_body(prop, name, implementation, false)?;
+    m.finish(params, MTy::Bool, body)
 }
 
 /// A closed expression (`cx.convert`ed), for the agreement suite: the same checks except its own
@@ -261,7 +268,8 @@ pub fn property(
 /// on a thread with a [`crate::STACK`]-sized stack (256 MiB, `alang_interp::RUN_STACK`).
 #[doc(hidden)]
 pub fn closed(cb: &Codebase, def: &HDef) -> Result<Program, NotAttempted> {
-    let mut m = Mono::new(cb)?;
+    let mut none = NoSpecs;
+    let mut m = Mono::new(cb, &mut none)?;
     let mut b = Body::new(
         None,
         None,
@@ -299,6 +307,8 @@ struct Body<'d> {
     located: Option<(HashMap<*const HCore, NodeId>, Option<SourceMap>)>,
     /// Members of other groups this body calls.
     callees: Vec<MemberRef>,
+    /// An axiom's body (V6 A10): its division sites need no obligation.
+    axiom: bool,
 }
 
 impl<'d> Body<'d> {
@@ -317,6 +327,7 @@ impl<'d> Body<'d> {
             root,
             located: None,
             callees: Vec::new(),
+            axiom: false,
         }
     }
 
@@ -421,8 +432,17 @@ fn arity(e: &HCore) -> usize {
 }
 
 /// The walk's state: loaded groups, the instance tables being built, and what A1/A2 record.
-struct Mono<'a> {
+struct Mono<'a, 'p> {
     cb: &'a Codebase,
+    /// Which callees are abstracted (V6 A6).
+    specs: &'p mut dyn Specs,
+    /// The property's subject: never abstracted.
+    subject: Option<MemberRef>,
+    /// Each callee's interface, as `specs` gave it (None: inlined), asked once per callee.
+    interfaces: HashMap<MemberRef, Option<Vec<PropInfo>>>,
+    /// Abstracted callees whose axioms are still to walk, first reached first.
+    axioms_todo: VecDeque<(MemberRef, PropInfo)>,
+    axioms: Vec<Axiom>,
     term_groups: HashMap<Hash, Rc<Vec<HDef>>>,
     data_groups: HashMap<Hash, Rc<Vec<HData>>>,
     names: HashMap<MemberRef, String>,
@@ -449,8 +469,8 @@ struct Mono<'a> {
     reached: HashMap<MemberRef, Vec<MemberRef>>,
 }
 
-impl<'a> Mono<'a> {
-    fn new(cb: &'a Codebase) -> R<Self> {
+impl<'a, 'p> Mono<'a, 'p> {
+    fn new(cb: &'a Codebase, specs: &'p mut dyn Specs) -> R<Self> {
         let active = cb
             .assumptions()
             .map_err(internal)?
@@ -460,6 +480,11 @@ impl<'a> Mono<'a> {
             .collect();
         Ok(Mono {
             cb,
+            specs,
+            subject: None,
+            interfaces: HashMap::new(),
+            axioms_todo: VecDeque::new(),
+            axioms: Vec::new(),
             term_groups: HashMap::new(),
             data_groups: HashMap::new(),
             names: HashMap::new(),
@@ -594,13 +619,94 @@ impl<'a> Mono<'a> {
         Ok(false)
     }
 
-    /// Fills the function instances still to do (depth first, in first-reference order), then
-    /// settles `div` and assembles the program.
+    /// The property `prop`'s inputs and Bool body (A2–A6), `name` naming it in reasons;
+    /// `implementation` is bound to its `self` (A6). An `axiom`'s body (V6 A10) is walked the
+    /// same way, with the abstracted callee as its `self`.
+    fn prop_body(
+        &mut self,
+        prop: MemberRef,
+        name: &str,
+        implementation: Option<MemberRef>,
+        axiom: bool,
+    ) -> R<(Vec<MTy>, MExpr)> {
+        let (defs, i) = self.def(prop)?;
+        let def = &defs[i];
+        self.effects(prop, def, name)?;
+        let mut b = Body::new(
+            Some(prop),
+            None,
+            name,
+            ints(def.scheme.first_order.len()),
+            &def.body,
+        );
+        b.axiom = axiom;
+        let mut scope = Vec::new();
+        let mut e = &def.body;
+        if let Some(imp) = implementation {
+            let HCore::Lam { body, .. } = e else {
+                return Err(cannot_follow(name));
+            };
+            let idefs = self.terms(imp.hash)?;
+            let idef = idefs
+                .get(imp.idx as usize)
+                .ok_or_else(|| no("internal: implementation member index out of range"))?;
+            scope.push(Entry::Alias(imp, ints(idef.scheme.first_order.len())));
+            e = body;
+        }
+        let mut params = Vec::new();
+        loop {
+            match e {
+                HCore::Lam { param_ty, body } => {
+                    let t = self.ty(param_ty, &b.subst, None, name)?;
+                    self.sort(&t, name)?;
+                    scope.push(Entry::Val(t.clone()));
+                    params.push(t);
+                    e = body;
+                }
+                // The spec wrapper binds the subject again before the inputs (`with_self`).
+                HCore::Let {
+                    tparams,
+                    value,
+                    body,
+                } if tparams.is_empty() => match self.alias(&scope, value) {
+                    Some(alias) => {
+                        scope.push(alias);
+                        e = body;
+                    }
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        let (body, ret) = self.expr(&mut b, e, &mut scope)?;
+        if ret != MTy::Bool {
+            return Err(cannot_follow(name));
+        }
+        self.reached.entry(prop).or_default().extend(b.callees);
+        Ok((params, body))
+    }
+
+    /// Fills the function instances still to do (depth first, in first-reference order) and
+    /// walks the axioms still to do (V6 A10), alternately until neither has any left (an axiom
+    /// may reach new functions, and they new axioms), then settles `div` and assembles the
+    /// program.
     fn finish(mut self, params: Vec<MTy>, ret: MTy, body: MExpr) -> R<Program> {
-        let mut stack: Vec<FunId> = self.fresh.drain(..).rev().collect();
-        while let Some(f) = stack.pop() {
-            self.fill(f)?;
-            stack.extend(self.fresh.drain(..).rev());
+        loop {
+            let mut stack: Vec<FunId> = self.fresh.drain(..).rev().collect();
+            while let Some(f) = stack.pop() {
+                self.fill(f)?;
+                stack.extend(self.fresh.drain(..).rev());
+            }
+            let Some((callee, q)) = self.axioms_todo.pop_front() else {
+                break;
+            };
+            let (aparams, abody) = self.prop_body(q.member, &q.name, Some(callee), true)?;
+            self.axioms.push(Axiom {
+                prop: q.member,
+                name: q.name,
+                params: aparams,
+                body: abody,
+            });
         }
         // The first pending member with no divergent reached callee is where `div` comes
         // from; there is one while groups are SCCs, but name the first pending one regardless.
@@ -623,6 +729,15 @@ impl<'a> Mono<'a> {
         for (d, sort) in self.datas.iter_mut().zip(&self.sorts) {
             d.sort = *sort;
         }
+        let mut abstracted = Vec::new();
+        for f in 0..self.funs.len() {
+            if self.funs[f].opaque {
+                let m = self.funs[f].member;
+                abstracted.push((self.term_name(m)?, m));
+            }
+        }
+        abstracted.sort();
+        abstracted.dedup();
         let mut assumed = self.assumed;
         assumed.sort();
         assumed.dedup();
@@ -634,6 +749,8 @@ impl<'a> Mono<'a> {
             body,
             sites: self.sites,
             assumed,
+            axioms: self.axioms,
+            abstracted,
         })
     }
 
@@ -1318,7 +1435,8 @@ impl<'a> Mono<'a> {
             }
             Inst::Stored(_) => return Err(cannot_follow(&b.who)),
         };
-        let f = self.instance(m, def, inst)?;
+        let opaque = self.abstracts(b, m, g.len(), &inst)?;
+        let f = self.instance(m, def, inst, opaque)?;
         if self.funs[f].params != ts {
             return Err(cannot_follow(&b.who));
         }
@@ -1329,9 +1447,42 @@ impl<'a> Mono<'a> {
         Ok((MExpr::Call(f, es), ret))
     }
 
-    /// Function instance `(m, inst)`, registered (with its signature) on first sight.
-    fn instance(&mut self, m: MemberRef, def: &HDef, inst: Vec<MTy>) -> R<FunId> {
+    /// Whether a call of `m` (whose group has `group_len` members) at `inst`, from body `b`,
+    /// is abstracted (V6 A6): `m` is not the subject, the call is not inside `m`'s own group,
+    /// `m`'s group has one member and is not a requires row's, the instance is all-`Int`,
+    /// and `specs` gives `m` an interface. The first time, `m`'s axioms are queued.
+    fn abstracts(&mut self, b: &Body, m: MemberRef, group_len: usize, inst: &[MTy]) -> R<bool> {
+        if Some(m) == self.subject
+            || Some(m.hash) == b.group()
+            || group_len != 1
+            || inst.iter().any(|t| *t != MTy::Int)
+        {
+            return Ok(false);
+        }
+        if let Some(props) = self.interfaces.get(&m) {
+            return Ok(props.is_some());
+        }
+        // A requires row (V6 A1) is always inlined: never asked about, whatever its name.
+        let props = if self.cb.is_requires_group(&m.hash).map_err(internal)? {
+            None
+        } else {
+            self.specs.interface(m).filter(|ps| !ps.is_empty())
+        };
+        if let Some(ps) = &props {
+            self.axioms_todo.extend(ps.iter().map(|q| (m, q.clone())));
+        }
+        let abstracted = props.is_some();
+        self.interfaces.insert(m, props);
+        Ok(abstracted)
+    }
+
+    /// Function instance `(m, inst)`, registered (with its signature) on first sight; an
+    /// `opaque` one (V6 A10) has no body to fill. One instance is never both.
+    fn instance(&mut self, m: MemberRef, def: &HDef, inst: Vec<MTy>, opaque: bool) -> R<FunId> {
         if let Some(f) = self.fun_ix.get(&(m, inst.clone())) {
+            if self.funs[*f].opaque != opaque {
+                return Err(cannot_follow(&self.funs[*f].display));
+            }
             return Ok(*f);
         }
         if self.funs.len() >= MAX_FUNS {
@@ -1359,9 +1510,12 @@ impl<'a> Mono<'a> {
             params,
             ret,
             body: MExpr::Unit,
+            opaque,
         });
         self.fun_ix.insert((m, inst), f);
-        self.fresh.push(f);
+        if !opaque {
+            self.fresh.push(f);
+        }
         Ok(f)
     }
 
@@ -1390,7 +1544,11 @@ impl<'a> Mono<'a> {
                 }
             }
         };
-        self.sites.push(Site { fun: b.fun, path });
+        self.sites.push(Site {
+            fun: b.fun,
+            path,
+            in_axiom: b.axiom,
+        });
         self.sites.len() - 1
     }
 }

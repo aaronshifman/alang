@@ -365,6 +365,8 @@ mod tests {
             body: MExpr::Ctor(0, 0, vec![]),
             sites: vec![],
             assumed: vec![],
+            axioms: vec![],
+            abstracted: vec![],
         };
         let e = crate::encode::encode(&p, Default::default());
         (p, e)

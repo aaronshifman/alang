@@ -64,6 +64,9 @@ pub struct Obligation {
 /// definitions say. Recursive over the body: run it on a [`crate::STACK`]-sized stack.
 pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
     (0..p.sites.len())
+        // An axiom's divisions are safe (V6 A10): it was proved, and the real callee
+        // satisfies it.
+        .filter(|&s| !p.sites[s].in_axiom)
         .map(|s| {
             let fun = p.sites[s].fun;
             let (params, body) = match fun {

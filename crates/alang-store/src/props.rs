@@ -631,10 +631,13 @@ fn prepare_requires(
         )]);
     };
     if arity == 0 {
-        return Err(vec![bad_requires(
-            format!("a requires row needs a spec with inputs; `{target}` takes none"),
-            &root,
-        )]);
+        return Err(vec![
+            bad_requires(
+                format!("a requires row needs a spec with inputs; `{target}` takes none"),
+                &root,
+            )
+            .hint("remove the requires row; a spec with no inputs has nothing to filter"),
+        ]);
     }
     match &r.body {
         Expr::Fn(params, _) if params.len() == arity => {}

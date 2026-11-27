@@ -5,7 +5,7 @@ use std::time::Duration;
 use alang_smt::encode::{self, Options};
 use alang_smt::mono::{self, NotAttempted};
 use alang_smt::{Answer, Query, Solver};
-use alang_store::Codebase;
+use alang_store::{Codebase, Kind, MemberRef, PropInfo};
 
 const BASE: &str = "(data (List a) (Nil) (Cons a (List a)))
 (def append (fn (xs ys) (match xs ((Nil) ys) ((Cons x r) (Cons x (append r ys))))))
@@ -448,5 +448,230 @@ fn a_sat_query_that_unfolds_recursion_does_not_take_the_next_one_down() {
         let a = ask(&mut s, "(declare-const y Bool) (assert y)".into(), EASY);
         assert_eq!(a, Answer::Sat);
         assert_eq!(s.starts(), 1, "the same process answered both");
+    });
+}
+
+/// A callee interface provider for tests (V6 A6): each listed callee's interface is the listed
+/// props, every other callee is inlined; it records every callee mono asks about.
+struct Fixed {
+    props: Vec<(MemberRef, Vec<PropInfo>)>,
+    asked: Vec<MemberRef>,
+}
+
+impl mono::Specs for Fixed {
+    fn interface(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
+        self.asked.push(callee);
+        self.props
+            .iter()
+            .find(|(c, _)| *c == callee)
+            .map(|(_, ps)| ps.clone())
+    }
+
+    fn requires(&mut self, _: MemberRef) -> Vec<(String, MemberRef)> {
+        Vec::new()
+    }
+}
+
+fn term(c: &Codebase, name: &str) -> MemberRef {
+    c.current_member(Kind::Term, name).unwrap().unwrap()
+}
+
+fn prop(c: &Codebase, name: &str) -> PropInfo {
+    c.props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap()
+}
+
+/// `law` (or a spec property, against its implementation) with `specs` as the provider.
+fn with_specs(c: &Codebase, law: &str, specs: &mut Fixed) -> Result<mono::Program, NotAttempted> {
+    let p = prop(c, law);
+    let imp = match c.implementation(&p).unwrap() {
+        alang_store::Implementation::Term(m) => Some(m),
+        _ => None,
+    };
+    mono::property_with(c, p.member, &p.name, imp, specs)
+}
+
+const LEN_SUM: &str = "(spec append : (forall (a) (-> (List a) (List a) (List a)))
+  (prop len-sum (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys))))))
+(law twice (fn (xs) (eq (length (append xs xs)) (+ (length xs) (length xs)))))";
+
+#[test]
+fn an_abstracted_callee_is_declared_and_its_props_asserted() {
+    let spec = alang_smt::test_solver();
+    alang_smt::on_stack(move || {
+        let c = cb(LEN_SUM);
+        let append = term(&c, "append");
+        let len_sum = prop(&c, "append/len-sum");
+        let specs = || Fixed {
+            props: vec![(append, vec![len_sum.clone()])],
+            asked: Vec::new(),
+        };
+        let p = with_specs(&c, "twice", &mut specs()).unwrap();
+        assert_eq!(p.abstracted, [("append".to_string(), append)]);
+        assert_eq!(p.axioms.len(), 1);
+        assert_eq!(p.axioms[0].prop, len_sum.member);
+        assert_eq!(p.axioms[0].name, "append/len-sum");
+        assert_eq!(p.axioms[0].params.len(), 2);
+        let opaque: Vec<&str> = p
+            .funs
+            .iter()
+            .filter(|f| f.opaque)
+            .map(|f| f.display.as_str())
+            .collect();
+        assert_eq!(opaque, ["append<Int>"]);
+        let e = encode::encode(&p, Options::default());
+        let declared = "(declare-fun |f:append<Int>| (|T:List<Int>| |T:List<Int>|) |T:List<Int>|)";
+        assert!(e.decls.contains(declared), "{}", e.decls);
+        assert!(e.opaque_decls.contains(declared), "{}", e.opaque_decls);
+        assert!(!e.decls.contains("|f:append<Int>| (("), "{}", e.decls);
+        let axiom = "(assert (forall ((|a0_0| |T:List<Int>|) (|a0_1| |T:List<Int>|)) ";
+        assert!(e.decls.contains(axiom), "{}", e.decls);
+        assert!(e.opaque_decls.contains(axiom), "{}", e.opaque_decls);
+        // Triggered by the callee's application: z3's own choice adds the multi-pattern
+        // `{length a, length b}`, which loops on every `length` term.
+        assert!(
+            e.decls
+                .contains(":pattern ((|f:append<Int>| |a0_0| |a0_1|))"),
+            "{}",
+            e.decls
+        );
+        // After the functions, before the entry.
+        let at = |s: &str| e.decls.find(s).unwrap();
+        assert!(at(declared) < at("(define-fun-rec |f:length<Int>|"));
+        assert!(at("(define-fun-rec |f:length<Int>|") < at(axiom));
+        assert!(at(axiom) < at("(define-fun |prop|"));
+        // Byte-identical across encodes and across programs.
+        assert_eq!(e.decls, encode::encode(&p, Options::default()).decls);
+        let q = with_specs(&c, "twice", &mut specs()).unwrap();
+        assert_eq!(e.decls, encode::encode(&q, Options::default()).decls);
+        let Some(spec) = spec else { return };
+        let mut s = Solver::start(&spec).unwrap();
+        // Well-formed: an answer, never an error. (A model of a quantified axiom over an
+        // uninterpreted function and a recursive one is often beyond z3: sat or a timeout.)
+        let a = ask(&mut s, e.decls.clone(), Duration::from_secs(2));
+        assert!(
+            matches!(a, Answer::Sat | Answer::Timeout),
+            "{a:?}\n{}",
+            e.decls
+        );
+        // The axiom alone proves it: append's body is not in the program.
+        assert_eq!(ask(&mut s, negated(&e), EASY), Answer::Unsat);
+    });
+}
+
+#[test]
+fn without_an_interface_nothing_is_abstracted() {
+    alang_smt::on_stack(|| {
+        let c = cb(LEN_SUM);
+        let mut none = Fixed {
+            props: Vec::new(),
+            asked: Vec::new(),
+        };
+        let p = with_specs(&c, "twice", &mut none).unwrap();
+        assert!(p.abstracted.is_empty() && p.axioms.is_empty());
+        assert!(p.funs.iter().all(|f| !f.opaque));
+        assert_eq!(
+            encode::encode(&p, Options::default()).decls,
+            encode::encode(&attempt(&c, "twice").unwrap(), Options::default()).decls
+        );
+        assert!(none.asked.contains(&term(&c, "append")), "{:?}", none.asked);
+    });
+}
+
+#[test]
+fn only_eligible_callees_are_asked_about() {
+    alang_smt::on_stack(|| {
+        let c = cb("(data Nat (Z) (S Nat))
+(def ev? (fn (n) (match n ((Z) true) ((S m) (od? m)))))
+(def od? (fn (n) (match n ((Z) false) ((S m) (ev? m)))))
+(def dbl (fn (n) (+ n n)))
+(spec dbl : (-> Int Int) (requires pos (fn (n) (> n 0))) (prop grow (fn (n) (> (dbl n) (- n 1)))))
+(law mix (fn (n) (if (ev? (Z)) (eq (length (Cons true (Nil))) (length (Cons n (Nil)))) false)))");
+        let mut rec = Fixed {
+            props: Vec::new(),
+            asked: Vec::new(),
+        };
+        // The subject and the requires row (the guard's call) are never asked about.
+        with_specs(&c, "dbl/grow", &mut rec).unwrap();
+        assert!(rec.asked.is_empty(), "{:?}", rec.asked);
+        // A group of two, and a non-Int instance, are not; `length` at Int is.
+        let mut rec = Fixed {
+            props: Vec::new(),
+            asked: Vec::new(),
+        };
+        with_specs(&c, "mix", &mut rec).unwrap();
+        assert_eq!(rec.asked, [term(&c, "length")]);
+    });
+}
+
+#[test]
+fn a_requires_row_is_never_abstracted_even_if_offered() {
+    alang_smt::on_stack(|| {
+        let c = cb("(def dbl (fn (n) (+ n n)))
+(spec dbl : (-> Int Int) (requires pos (fn (n) (> n 0)))
+  (prop grow (fn (n) (> (dbl n) n))))
+(law uses (fn (n) (> (dbl n) n)))");
+        let pos = c.requires("dbl").unwrap().remove(0);
+        let grow = prop(&c, "dbl/grow");
+        // `dbl` is abstracted in `uses`, so its axiom (guarded by `pos`) calls the requires row,
+        // which stays inlined although the provider offers it an interface.
+        let dbl = term(&c, "dbl");
+        let mut offered = Fixed {
+            props: vec![(pos.member, vec![grow.clone()]), (dbl, vec![grow.clone()])],
+            asked: Vec::new(),
+        };
+        let p = with_specs(&c, "uses", &mut offered).unwrap();
+        assert_eq!(p.abstracted, [("dbl".to_string(), dbl)]);
+        assert!(p.funs.iter().any(|f| f.member == pos.member && !f.opaque));
+        assert!(!offered.asked.contains(&pos.member));
+    });
+}
+
+#[test]
+fn an_axioms_divisions_have_no_obligations() {
+    alang_smt::on_stack(|| {
+        let c = cb("(def half (fn (n) (/ n 2)))
+(spec half : (-> Int Int) (prop scaled (fn (n d) (eq (* 0 (/ (half n) d)) 0))))
+(law uses (fn (n) (<= (half n) (half n))))");
+        let half = term(&c, "half");
+        let mut specs = Fixed {
+            props: vec![(half, vec![prop(&c, "half/scaled")])],
+            asked: Vec::new(),
+        };
+        let p = with_specs(&c, "uses", &mut specs).unwrap();
+        assert_eq!(p.abstracted, [("half".to_string(), half)]);
+        // The axiom's `/` is a site, marked as an axiom's; `half`'s own is never walked.
+        assert_eq!(p.sites.len(), 1, "{:?}", p.sites);
+        assert!(p.sites[0].in_axiom);
+        let e = encode::encode(&p, Options::default());
+        assert!(alang_smt::query::definedness(&p, &e).is_empty());
+    });
+}
+
+#[test]
+fn a_callee_reached_from_an_axiom_brings_its_own_axioms() {
+    alang_smt::on_stack(|| {
+        let c = cb("(def h (fn (n) (+ n 1)))
+(def g (fn (n) (h n)))
+(spec g : (-> Int Int) (prop via-h (fn (n) (eq (g n) (h n)))))
+(spec h : (-> Int Int) (prop succ (fn (n) (eq (h n) (+ n 1)))))
+(law uses (fn (n) (eq (g n) (+ n 1))))");
+        let (g, h) = (term(&c, "g"), term(&c, "h"));
+        let mut specs = Fixed {
+            props: vec![
+                (g, vec![prop(&c, "g/via-h")]),
+                (h, vec![prop(&c, "h/succ")]),
+            ],
+            asked: Vec::new(),
+        };
+        let p = with_specs(&c, "uses", &mut specs).unwrap();
+        assert_eq!(p.abstracted, [("g".to_string(), g), ("h".to_string(), h)]);
+        let names: Vec<&str> = p.axioms.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["g/via-h", "h/succ"]);
+        // Each callee is asked about once.
+        assert_eq!(specs.asked, [g, h]);
     });
 }

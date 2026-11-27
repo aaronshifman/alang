@@ -1,6 +1,7 @@
 //! Proving properties with an SMT solver (V5): the plain query, structural induction when it is
 //! undecided (A19), the mandatory replay of every plain `sat` model in the interpreter, and the
-//! mismatch report when the two disagree.
+//! mismatch report when the two disagree. V6: a property is first proved modularly, against its
+//! callees' proved props instead of their bodies (`interfaces.rs`), then as V5 inlines them.
 //!
 //! mono, the encoder, model decoding and deep [`Val`]s recurse, so everything here runs on a
 //! thread with an [`alang_smt::STACK`]-sized stack: `check` with `prove` (A1, and so
@@ -11,6 +12,7 @@
 
 pub(crate) mod combine;
 mod induct;
+mod interfaces;
 mod names;
 mod report;
 
@@ -27,11 +29,13 @@ use alang_store::{Codebase, MemberRef, PropInfo};
 use alang_syntax::Diagnostic;
 
 use crate::harness::{Harness, Trial};
+use crate::proofcache;
 use crate::run::{CheckConfig, Scope, Unlowered, harness_for, runnable};
 use crate::smtval::CtorNames;
 use crate::val::Val;
 
 use induct::{AfterPlain, Induction, after_plain, induct};
+use interfaces::{Interfaces, Memo};
 pub(crate) use names::param_names;
 use report::dump_suffix;
 pub(crate) use report::inputs_text;
@@ -48,6 +52,9 @@ pub struct Proof {
     pub assumptions: Vec<String>,
     /// Why it was not proved (not_attempted/unknown/timeout/no_solver), or the mismatch.
     pub reason: Option<String>,
+    /// The callees whose proved props it used instead of their bodies (V6 A8), sorted and
+    /// deduplicated: empty unless the proof is modular.
+    pub callees: Vec<String>,
 }
 
 impl Proof {
@@ -145,6 +152,8 @@ pub(crate) enum Attempt {
         assumed: Vec<(String, MemberRef)>,
         /// The plain query: what a mismatch report saves (A18).
         query: Query,
+        /// The abstracted callees' names (V6 A8), sorted: empty unless the proof is modular.
+        callees: Vec<String>,
     },
     /// A replayed failing input, before shrinking, and its trial.
     Refuted {
@@ -271,6 +280,12 @@ impl Prover {
     ///
     /// A requested halt makes it [`Attempt::Cancelled`] at once: before it starts, between
     /// queries, and within one (the solver polls the halt while it waits).
+    ///
+    /// V6 A7: when some callee has a valid interface (A6), the modular program (those callees
+    /// abstracted, their proved props as axioms) is attempted first, with half of the budget.
+    /// Its proof is `Proved` with `callees`; a refutation (a replayed real failure) and a halt
+    /// stand; anything else (an interface too weak, so a model that passes when replayed, or
+    /// not attempted, unknown, a timeout) falls back to V5's inlined attempt with what remains.
     pub(crate) fn attempt(
         &mut self,
         cb: &Codebase,
@@ -283,33 +298,96 @@ impl Prover {
         if self.halted() {
             return Attempt::Cancelled;
         }
+        // The whole property's deadline (A17): its budget, capped by the call's.
+        let until = Instant::now()
+            .checked_add(self.cfg.time)
+            .map_or(deadline, |t| t.min(deadline));
+        if let Some(prog) = modular(cb, p, implementation) {
+            let now = Instant::now();
+            let half = now + until.saturating_duration_since(now) / 2;
+            match self.attempt_program(
+                &ToProve {
+                    cb,
+                    names,
+                    p,
+                    harness,
+                    prog: &prog,
+                },
+                half,
+            ) {
+                Attempt::Proved {
+                    method,
+                    solver,
+                    assumed,
+                    query,
+                    ..
+                } => {
+                    return Attempt::Proved {
+                        method,
+                        solver,
+                        assumed,
+                        query,
+                        callees: prog.abstracted.iter().map(|(n, _)| n.clone()).collect(),
+                    };
+                }
+                a @ (Attempt::Refuted { .. } | Attempt::Cancelled | Attempt::NoSolver(_)) => {
+                    return a;
+                }
+                // Too weak (a model that passes when run), or undecided: inline instead.
+                Attempt::Mismatch(_)
+                | Attempt::NotAttempted(_)
+                | Attempt::Unknown(_)
+                | Attempt::Timeout(_) => {}
+            }
+        }
         let prog = match mono::property(cb, p.member, &p.name, implementation) {
             Ok(prog) => prog,
             Err(mono::NotAttempted(why)) => return Attempt::NotAttempted(why),
         };
+        self.attempt_program(
+            &ToProve {
+                cb,
+                names,
+                p,
+                harness,
+                prog: &prog,
+            },
+            until,
+        )
+    }
+
+    /// One monomorphised program's attempt (V5): the definedness obligations, the plain query,
+    /// then induction on each candidate input, all by `until`.
+    fn attempt_program(&mut self, job: &ToProve<'_>, until: Instant) -> Attempt {
+        let ToProve {
+            cb,
+            names,
+            p,
+            harness,
+            prog,
+        } = *job;
+        if self.halted() {
+            return Attempt::Cancelled;
+        }
         let Prover { cfg, solver, halt } = self;
         let solver = match solver_in(solver, cfg.solver.as_deref(), halt.as_ref()) {
             Ok(s) => s,
             Err(why) => return Attempt::NoSolver(why),
         };
         let flavour = solver.flavour();
-        // The whole property's deadline (A17): its budget, capped by the call's.
-        let until = Instant::now()
-            .checked_add(cfg.time)
-            .map_or(deadline, |t| t.min(deadline));
         let remaining = || until.saturating_duration_since(Instant::now());
         if remaining().is_zero() {
             return Attempt::Timeout(CALL_OUT_OF_TIME.into());
         }
         let enc = encode::encode(
-            &prog,
+            prog,
             encode::Options {
                 sabotage: cfg.sabotage,
             },
         );
         // A1: a division site is admitted only once its definedness obligation is unsat:
         // `bvsdiv` by zero is defined in SMT, so a proof over it could hide a fault.
-        let obligations = query::definedness(&prog, &enc);
+        let obligations = query::definedness(prog, &enc);
         let n = obligations.len();
         for (i, o) in obligations.iter().enumerate() {
             // A1 + A17: an equal share of what remains, everything after the obligations (the
@@ -332,14 +410,14 @@ impl Prover {
             names,
             p,
             harness,
-            prog: &prog,
+            prog,
             enc: &enc,
             query: query::plain(&enc),
         };
         // The plain query gets all that remains, or, when there is an induction candidate, a
         // quarter of it up to PLAIN_CAP: a true recursive law usually needs induction, and the
         // plain query then just runs out its time. The candidates split the rest (`induct`).
-        let candidates = query::candidates(&prog, &enc);
+        let candidates = query::candidates(prog, &enc);
         let budget = if candidates.is_empty() {
             remaining()
         } else {
@@ -357,7 +435,7 @@ impl Prover {
         // Each candidate's cases are built only when it is tried.
         let tries = candidates
             .into_iter()
-            .map(|i| (inputs[i].clone(), query::induction(&prog, &enc, i)));
+            .map(|i| (inputs[i].clone(), query::induction(prog, &enc, i)));
         let run = |q: &Query, t: Duration| solver.query(q, limit_for(flavour, t)).answer;
         match induct(tries, run, remaining, timed_out, last) {
             Induction::Proved(method) => Attempt::Proved {
@@ -365,6 +443,7 @@ impl Prover {
                 solver: solver.label().to_string(),
                 assumed: prog.assumed.clone(),
                 query: job.query.clone(),
+                callees: Vec::new(),
             },
             Induction::Unknown(why) => Attempt::Unknown(why),
             Induction::Timeout(why) => Attempt::Timeout(why),
@@ -393,6 +472,31 @@ fn limit_for(flavour: Flavour, budget: Duration) -> Duration {
     }
 }
 
+/// A property's program to attempt, and what its models are replayed with.
+struct ToProve<'a> {
+    cb: &'a Codebase,
+    names: &'a CtorNames,
+    p: &'a PropInfo,
+    harness: &'a Harness,
+    prog: &'a mono::Program,
+}
+
+/// `p`'s modular program (V6 A6): its callees with valid interfaces abstracted, or `None` when
+/// none has one (then the attempt is V5's alone) or mono declines it.
+fn modular(
+    cb: &Codebase,
+    p: &PropInfo,
+    implementation: Option<MemberRef>,
+) -> Option<mono::Program> {
+    let active = proofcache::active(cb).ok()?;
+    // Task 4: the call's memo, passed in.
+    let mut memo = Memo::default();
+    let mut ifs = Interfaces::new(cb, &active, vec![(p.member, implementation)], &mut memo);
+    mono::property_with(cb, p.member, &p.name, implementation, &mut ifs)
+        .ok()
+        .filter(|prog| !prog.abstracted.is_empty())
+}
+
 /// One encoded property and what its models are replayed with.
 struct Job<'a> {
     cb: &'a Codebase,
@@ -419,6 +523,7 @@ impl Job<'_> {
                 solver: label.to_string(),
                 assumed: self.prog.assumed.clone(),
                 query: self.query.clone(),
+                callees: Vec::new(),
             },
             Answer::Sat => self.replay(cfg, &reply.values.unwrap_or_default()),
             Answer::Unknown(why) => Attempt::Unknown(why),
@@ -470,6 +575,11 @@ impl Job<'_> {
             Trial::Fail(_) => Attempt::Refuted { args, trial },
             // The call's halt cut the replay short: it says nothing about the property.
             Trial::Budget(f) if f.split(':').next() == Some("eval.cancelled") => Attempt::Cancelled,
+            // V6 A7: the abstracted callees' interfaces are too weak, not the encoding wrong;
+            // the attempt falls back to inlining them, so nothing is reported or saved.
+            Trial::Pass if !self.prog.abstracted.is_empty() => Attempt::Mismatch(
+                "a model of the callees' proved props passes when run: they are too weak".into(),
+            ),
             Trial::Pass => Attempt::Mismatch(format!(
                 "the solver's counterexample ({}) passes when run, so the SMT encoding is wrong (an alang bug); proof abandoned{}",
                 inputs_text(
@@ -499,6 +609,7 @@ fn proof(status: ProofStatus, solver: Option<String>, reason: Option<String>) ->
         solver,
         assumptions: Vec::new(),
         reason,
+        callees: Vec::new(),
     }
 }
 
@@ -527,6 +638,7 @@ pub(crate) fn proof_of(a: &Attempt, label: Option<&str>) -> Proof {
             method,
             solver,
             assumed,
+            callees,
             ..
         } => Proof {
             status: ProofStatus::Proved,
@@ -534,6 +646,7 @@ pub(crate) fn proof_of(a: &Attempt, label: Option<&str>) -> Proof {
             solver: Some(solver.clone()),
             assumptions: assumption_names(assumed.iter().map(|(n, _)| n.as_str())),
             reason: None,
+            callees: callees.clone(),
         },
         Attempt::Refuted { .. } => Proof {
             method: Some("smt".into()),

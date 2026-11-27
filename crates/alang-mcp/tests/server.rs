@@ -340,7 +340,7 @@ fn the_instructions_state_the_limits_and_the_call_order() {
 async fn every_tool_description_states_the_call_order() {
     let f = fx().await;
     let tools = f.client.list_all_tools().await.unwrap();
-    let pooled = ["eval", "debug_start", "debug_step", "debug_eval"];
+    let pooled = ["eval", "check", "debug_start", "debug_step", "debug_eval"];
     for t in &tools {
         let d = t.description.as_deref().unwrap_or("");
         if pooled.contains(&t.name.as_ref()) {

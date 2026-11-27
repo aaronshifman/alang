@@ -796,7 +796,7 @@ fn run_prop(
             {
                 match pre.run(args, deepen_until) {
                     Trial::Fail(None) => discarded += 1,
-                    p if cut(&p, deepen_until) => return None,
+                    pt if cut(&pt, deepen_until) => return None,
                     _ => {}
                 }
             }
@@ -884,7 +884,7 @@ fn run_prop(
             {
                 match pre.run(&args, deadline) {
                     Trial::Fail(None) => discarded += 1,
-                    p if out_of_time(&p) => return Ok(unchecked()),
+                    pt if out_of_time(&pt) => return Ok(unchecked()),
                     _ => {}
                 }
             }

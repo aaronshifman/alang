@@ -705,7 +705,8 @@ impl CheckJob {
     }
 
     /// What the reply `out` of a halted check says about the halt: `None` when the halt cut
-    /// nothing short (it came after the check had done all it would).
+    /// nothing short (it came after the check had done all it would). A bounded exhaustive pass
+    /// does not count as cut: the deadline ends deepening the same way.
     fn cancelled(&self, out: &Value) -> Option<Value> {
         let message = match self {
             // An unchecked result without a fault is one the deadline or the halt cut short.

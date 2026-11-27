@@ -46,8 +46,8 @@ impl Ctors {
     }
 
     /// Appends ids for the types of `data` not yet in the table, after every existing id, in
-    /// `new`'s order (the prelude's groups last: main, then net), each type's contiguous and in declaration order.
-    /// Existing ids never change.
+    /// `new`'s order (the prelude's groups last: main, then net), each type's contiguous and in
+    /// declaration order. Existing ids never change.
     pub fn add(&mut self, data: &BTreeMap<Hash, Vec<HData>>) {
         let ph = alang_store::prelude_hash();
         let nph = alang_store::net_prelude_hash();

@@ -1965,9 +1965,14 @@ impl Machine<'_, '_, '_> {
             TcpListen => {
                 let host = self.str(a[0])?.to_string();
                 let port = self.port(a[1])?;
+                let ips = match net::resolve(&host) {
+                    Ok(ips) => ips,
+                    Err(e) => return Ok(self.net_result(Err(e))),
+                };
+                // The limit is checked just before a socket is made: a bad host is still
+                // HostNotFound at the limit.
                 self.sock_room()?;
-                let r = net::resolve(&host).and_then(|ips| {
-                    let s = net::listen(std::net::SocketAddr::new(ips[0], port))?;
+                let r = net::listen(std::net::SocketAddr::new(ips[0], port)).and_then(|s| {
                     let local = net::local_addr(&s)?;
                     let id = self.heap.add_sock(Sock {
                         socket: Some(s),

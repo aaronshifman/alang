@@ -60,9 +60,23 @@ pub enum Obj {
 pub struct Sock {
     /// `None` once closed (`tcp-close`, `listener-close`).
     pub socket: Option<socket2::Socket>,
-    /// The addresses, cached when the socket is made, so a closed socket prints the same.
+    /// The addresses, cached when the socket is made, so a closed socket prints the same. A
+    /// Conn has a peer; a Listener has none.
     pub local: std::net::SocketAddr,
     pub peer: Option<std::net::SocketAddr>,
+}
+
+impl Sock {
+    /// The entry of a connect in progress (plan A15, A19): no object refers to it, so its
+    /// addresses are never read. `local` is the placeholder `0.0.0.0:0` and `peer` is `None`
+    /// until the connect succeeds and both are set, before its `Obj::Conn` is made.
+    pub fn connecting(socket: socket2::Socket) -> Sock {
+        Sock {
+            socket: Some(socket),
+            local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            peer: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -98,7 +112,9 @@ pub struct Heap {
     /// The sockets the run owns, indexed by `Obj::Conn`/`Obj::Listener` (`None` is a free
     /// entry). Dropping the heap closes every one.
     socks: Vec<Option<Sock>>,
+    /// Freed entries, reused like `free` (and set aside like it while `no_reuse` is on).
     free_socks: Vec<u32>,
+    set_aside_socks: Vec<u32>,
     /// The entries holding an open socket.
     open: usize,
 }
@@ -163,9 +179,11 @@ impl Heap {
     pub fn set_no_reuse(&mut self, on: bool) -> bool {
         if on && !self.no_reuse {
             self.set_aside.append(&mut self.free);
+            self.set_aside_socks.append(&mut self.free_socks);
             self.reclaim = true;
         } else if !on {
             self.free.append(&mut self.set_aside);
+            self.free_socks.append(&mut self.set_aside_socks);
             self.reclaim = false;
         }
         std::mem::replace(&mut self.no_reuse, on)
@@ -356,13 +374,18 @@ impl Heap {
         }
     }
 
-    /// Closes the socket and frees its entry.
+    /// Closes the socket and frees its entry. Like a heap slot, a freed entry is not handed
+    /// out again while `no_reuse` is on.
     pub fn drop_sock(&mut self, id: u32) {
         self.close_sock(id);
         if let Some(e) = self.socks.get_mut(id as usize)
             && e.take().is_some()
         {
-            self.free_socks.push(id);
+            if !self.no_reuse {
+                self.free_socks.push(id);
+            } else if self.reclaim {
+                self.set_aside_socks.push(id);
+            }
         }
     }
 
@@ -519,6 +542,20 @@ mod tests {
         assert_eq!(h.open_socks(), 1);
         h.dec(w).unwrap();
         assert_eq!((h.open_socks(), h.live()), (0, 0));
+        // With reuse off, a freed entry is not handed out again.
+        let mut n = Heap::with_no_reuse();
+        let a = n.add_sock(Sock::connecting(socket2::Socket::from(
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        )));
+        n.drop_sock(a);
+        assert_eq!(n.open_socks(), 0);
+        let b = n.add_sock(Sock {
+            socket: None,
+            local,
+            peer: None,
+        });
+        assert_ne!(a, b);
+        assert!(n.sock(a).is_none());
     }
 
     #[test]

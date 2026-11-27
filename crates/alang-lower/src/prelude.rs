@@ -1,5 +1,6 @@
 //! The prelude constructors that primitives build (spec §3.1). `Program::prelude[c as usize]`
-//! is constructor `c`'s id, over both prelude groups (main, then net: N4 plan A4); `runtime.c` indexes `alang_prelude_ctors` with the same order.
+//! is constructor `c`'s id, over both prelude groups (main, then net: N4 plan A4); `runtime.c`
+//! indexes `alang_prelude_ctors` with the same order.
 
 /// In this order; `runtime.c`'s `P_*` enum must match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -8,7 +8,7 @@ use alang_syntax::Sexpr;
 
 use crate::budget::{Budget, Fault};
 use crate::code;
-use crate::heap::{Heap, Obj};
+use crate::heap::{Heap, Obj, Sock};
 use crate::net;
 use crate::value::{Decoded, Word};
 
@@ -307,11 +307,16 @@ fn show_limited(
                 Some(Obj::Mutex(_)) => out.push_str("<mutex>"),
                 // The addresses cached when the socket was made (N4 plan A2).
                 Some(Obj::Conn(id)) => match h.sock(*id) {
-                    Some(s) => out.push_str(&format!(
+                    Some(Sock {
+                        local,
+                        peer: Some(peer),
+                        ..
+                    }) => out.push_str(&format!(
                         "<conn {} -> {}>",
-                        net::addr_text(s.local),
-                        s.peer.map(net::addr_text).unwrap_or_default()
+                        net::addr_text(*local),
+                        net::addr_text(*peer)
                     )),
+                    Some(_) => return Err(Fault::internal("show reached a Conn without a peer")),
                     None => return Err(Fault::internal("show reached a freed socket")),
                 },
                 Some(Obj::Listener(id)) => match h.sock(*id) {
@@ -465,6 +470,18 @@ mod tests {
         assert_eq!(text(c), "<conn 127.0.0.1:80 -> [::1]:9>");
         assert_eq!(text(l), "<listener 127.0.0.1:80>");
         assert!(eq(&h, &prog(), c, l, &mut budget()).is_err());
+        assert!(compare(&h, &prog(), l, c, &mut budget()).is_err());
+        // A Conn always has a peer (ConnAddrs says the same).
+        let lone = h.add_sock(crate::Sock {
+            socket: None,
+            local,
+            peer: None,
+        });
+        let bad = h.alloc(Obj::Conn(lone));
+        assert_eq!(
+            show(&h, &prog(), bad, &mut budget()).unwrap_err().code,
+            "internal"
+        );
         assert!(hash(&h, &prog(), c, &mut budget()).is_err());
     }
 

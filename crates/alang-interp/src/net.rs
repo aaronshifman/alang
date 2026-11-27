@@ -21,7 +21,15 @@ pub enum NetErr {
 
 impl From<std::io::Error> for NetErr {
     /// Plan A10's errno table; any other error is `(NetOther "<strerror> (os error N)")`.
+    /// Callers handle `WouldBlock` (park) and `Interrupted` (retry) first: neither is a NetError.
     fn from(e: std::io::Error) -> NetErr {
+        debug_assert!(
+            !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ),
+            "{e} reached NetErr::from"
+        );
         match e.raw_os_error() {
             Some(libc::ECONNREFUSED) => NetErr::Refused,
             Some(libc::ECONNRESET | libc::ECONNABORTED | libc::EPIPE) => NetErr::Reset,
@@ -81,7 +89,8 @@ pub fn addr_text(a: SocketAddr) -> String {
     }
 }
 
-/// A non-blocking, close-on-exec listener on `a` (plan A12).
+/// A non-blocking, close-on-exec listener on `a` (plan A12). On Apple platforms socket2's
+/// `Socket::new` also sets `SO_NOSIGPIPE`, which accepted sockets inherit (plan A13).
 pub fn listen(a: SocketAddr) -> Result<Socket, NetErr> {
     let s = Socket::new(Domain::for_address(a), Type::STREAM, None)?; // socket2 sets CLOEXEC
     s.set_reuse_address(true)?;
@@ -94,28 +103,42 @@ pub fn listen(a: SocketAddr) -> Result<Socket, NetErr> {
     Ok(s)
 }
 
-/// Starts a non-blocking connect: `Ok(Ok(s))` connected, `Ok(Err(s))` in progress
-/// (EINPROGRESS; wait for writability, then `finish_connect`).
-pub fn start_connect(a: SocketAddr) -> Result<Result<Socket, Socket>, NetErr> {
+/// How a non-blocking connect started.
+#[derive(Debug)]
+pub enum Connect {
+    /// Connected at once.
+    Done(Socket),
+    /// In progress (EINPROGRESS): wait for writability, then `finish_connect`.
+    Pending(Socket),
+}
+
+/// Starts a non-blocking, close-on-exec connect to `a` (plan A13). On Apple platforms
+/// socket2's `Socket::new` sets `SO_NOSIGPIPE`.
+pub fn start_connect(a: SocketAddr) -> Result<Connect, NetErr> {
     let s = Socket::new(Domain::for_address(a), Type::STREAM, None)?;
     s.set_nonblocking(true)?;
     match s.connect(&a.into()) {
-        Ok(()) => Ok(Ok(s)),
+        Ok(()) => Ok(Connect::Done(s)),
         Err(e)
             if e.raw_os_error() == Some(libc::EINPROGRESS)
                 || e.kind() == std::io::ErrorKind::WouldBlock =>
         {
-            Ok(Err(s))
+            Ok(Connect::Pending(s))
         }
         Err(e) => Err(e.into()),
     }
 }
 
-/// After writability: SO_ERROR.
-pub fn finish_connect(s: &Socket) -> Result<(), NetErr> {
-    match s.take_error()? {
-        Some(e) => Err(e.into()),
-        None => Ok(()),
+/// After a wake for writability: `Ok(true)` connected, `Ok(false)` still in progress (a
+/// spurious wake: park again), or the connect's error (SO_ERROR).
+pub fn finish_connect(s: &Socket) -> Result<bool, NetErr> {
+    if let Some(e) = s.take_error()? {
+        return Err(e.into());
+    }
+    match s.peer_addr() {
+        Ok(_) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -139,6 +162,49 @@ mod tests {
         assert_eq!(e(libc::EADDRINUSE), NetErr::AddrInUse);
         let other = std::io::Error::from_raw_os_error(libc::EACCES).to_string();
         assert_eq!(e(libc::EACCES), NetErr::Other(other));
+    }
+
+    #[test]
+    fn a_loopback_connect_finishes() {
+        let l = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let a = local_addr(&l).unwrap();
+        let s = match start_connect(a).unwrap() {
+            Connect::Done(s) => return drop(s),
+            Connect::Pending(s) => s,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !finish_connect(&s).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the connect never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_refused_connect_is_refused() {
+        // Bind a port, then free it: nothing listens there.
+        let a = {
+            let l = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            local_addr(&l).unwrap()
+        };
+        let s = match start_connect(a) {
+            Err(e) => return assert_eq!(e, NetErr::Refused),
+            Ok(Connect::Done(_)) => panic!("connected to a closed port"),
+            Ok(Connect::Pending(s)) => s,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match finish_connect(&s) {
+                Err(e) => return assert_eq!(e, NetErr::Refused),
+                Ok(true) => panic!("connected to a closed port"),
+                Ok(false) => {
+                    assert!(std::time::Instant::now() < deadline, "no error arrived");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
     }
 
     #[test]

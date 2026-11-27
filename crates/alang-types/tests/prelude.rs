@@ -25,7 +25,7 @@ fn env_has_the_prelude_types_and_constructors() {
 
 #[test]
 fn prelude_sources_are_canonical() {
-    for (name, src) in PRELUDE {
+    for (name, src) in PRELUDE.iter().chain(PRELUDE_NET) {
         let forms = parse_program(src).unwrap();
         assert_eq!(print_program(&forms).trim_end(), *src, "{name}");
     }

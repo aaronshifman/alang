@@ -359,7 +359,7 @@ fn instructions_name_every_builtin_and_prelude_type() {
             "INSTRUCTIONS omit `{name}`"
         );
     }
-    for (name, _) in alang_types::PRELUDE {
+    for (name, _) in alang_types::PRELUDE.iter().chain(alang_types::PRELUDE_NET) {
         assert!(
             alang_mcp::INSTRUCTIONS.contains(name),
             "INSTRUCTIONS omit `{name}`"

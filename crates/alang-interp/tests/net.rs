@@ -77,12 +77,14 @@ fn listening_twice_on_one_port_is_addr_in_use() {
     assert_eq!(v, "\"(AddrInUse)\"");
 }
 
+// net.bad_size is tested in Task 2 (it needs a Conn).
 #[test]
 fn bad_ports_and_sizes_fault() {
     assert_eq!(fault("(tcp-listen \"127.0.0.1\" 65536)"), "net.bad_port");
     assert_eq!(fault("(tcp-connect \"127.0.0.1\" -1)"), "net.bad_port");
 }
 
+// Closed after close is tested in Task 2 (it needs tcp-accept).
 #[test]
 fn a_closed_listener_says_closed_and_close_is_idempotent() {
     let v = value(
@@ -110,4 +112,36 @@ fn show_refuses_sockets() {
     )
     .unwrap_err();
     assert!(ds[0].code.starts_with("type."), "{ds:#?}");
+}
+
+#[test]
+fn eval_shows_an_ipv6_listener_bracketed() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    }
+    let v = value("(tcp-listen \"::1\" 0)");
+    assert!(
+        v.starts_with("(Ok <listener [::1]:") && v.ends_with(">)"),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_bad_host_is_not_found_even_at_the_socket_limit() {
+    let c = Codebase::open_in_memory().unwrap();
+    let cfg = Config {
+        max_sockets: 0,
+        ..cfg(0)
+    };
+    let v = match eval(&c, "(tcp-listen \"no such host\" 0)", &cfg)
+        .unwrap()
+        .outcome
+    {
+        EvalOutcome::Value(v) => v,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(v, "(Err (HostNotFound))");
+    let ds = eval(&c, "(tcp-listen \"127.0.0.1\" 0)", &cfg).unwrap_err();
+    assert_eq!(ds[0].code, "eval.too_many_sockets", "{ds:#?}");
 }

@@ -155,10 +155,12 @@ fn installed(conn: &Connection) -> DbResult<bool> {
     Ok(true)
 }
 
-/// Makes sure the prelude is stored. An image that already has it is not written to (so
-/// read-only and concurrently locked images open). Otherwise current names are checked for
-/// clashes first, so a refused open leaves the image untouched, and then every row is written in
-/// one transaction.
+/// Makes sure the prelude (both groups) is stored. An image that already has it is not written
+/// to (so read-only and concurrently locked images open). Otherwise current names are checked
+/// for clashes first, so a refused open leaves the image untouched, and then every row is
+/// written in one transaction. That includes an image that has the main group but not the net
+/// group (made before N4) until N4 Task 6's format 4 refuses such an image in `init` first; a
+/// read-only one fails to open meanwhile.
 pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
     check_builtin_type_conflicts(conn)?;
     if installed(conn)? {
@@ -460,8 +462,9 @@ fn install(conn: &Connection) -> DbResult<()> {
 }
 
 /// `Err` when a current name is a prelude type, or a current type has a prelude constructor's
-/// name (an image written before the prelude existed). Only run when the prelude is first
-/// installed, so its cost is paid once per image.
+/// name (an image written before the prelude, or its net group, existed). Only run when a
+/// prelude group is first installed (until N4 Task 6, also on an image made before N4, which
+/// lacks the net group), so its cost is paid once per image.
 ///
 /// It compares stored `HCtor.name`s, which are relative to their type's namespace for types
 /// hashed after namespaces existed: a constructor `geo.Nil` of `geo.T` is stored as `Nil`.

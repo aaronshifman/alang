@@ -9,8 +9,10 @@ use alang_check::{CheckConfig, Scope, Status, check};
 use alang_interp::{Config, Halt};
 use alang_store::{Codebase, MemberRef};
 
-/// True, and no sample finds otherwise, but the solver must factor a 62-bit semiprime
-/// (2147483647 * 2147483629) to refute it: z3 takes over a minute.
+/// False, at a = 2147483647, b = 2147483629 (their product is the 62-bit semiprime), but
+/// sampling never finds that: to refute it the solver must factor, and z3 takes over a minute.
+/// The tests that halt an attempt on it depend on z3 being that slow (as do three in
+/// alang-mcp's tests/prove.rs); a z3 that factors it quickly would refute it first.
 const HARD: &str = "(law no-factors (fn (a b)
   (not (if (< 1 a) (if (< 1 b) (if (< a 4294967296) (if (< b 4294967296)
     (eq (* a b) 4611685975477714963) false) false) false) false))))";

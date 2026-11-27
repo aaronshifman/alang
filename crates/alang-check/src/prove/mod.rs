@@ -50,6 +50,14 @@ pub struct Proof {
     pub reason: Option<String>,
 }
 
+impl Proof {
+    /// Whether the call's halt cut this attempt short: a `timeout` with reason `cancelled`,
+    /// never cached.
+    pub fn is_cancelled(&self) -> bool {
+        self.status == ProofStatus::Timeout && self.reason.as_deref() == Some(CANCELLED)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofStatus {
     Proved,
@@ -123,7 +131,7 @@ pub(crate) struct Prover {
 }
 
 /// The reason of an attempt cut short by the call's halt: a `timeout` proof, never cached.
-pub const CANCELLED: &str = "cancelled";
+pub(crate) const CANCELLED: &str = "cancelled";
 
 /// What one attempt gave.
 #[derive(Debug)]

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use alang_check::adequacy::AdequacyConfig;
-use alang_check::prove::CANCELLED as CANCELLED_PROOF;
+
 use alang_check::{CheckConfig, CheckResult, Evidence, Proof, ProofStatus, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, Evaluated, Halt, Prepared, expansion, prepare_eval};
 use alang_store::{
@@ -662,15 +662,19 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
 /// The call-level `check.no_solver` note (info, V5 A20) when `prove` found no solver for some
 /// result: each such result's `proof` says so too.
 fn no_solver_note(rs: &[CheckResult]) -> Option<Value> {
-    let why = rs
-        .iter()
-        .filter_map(|r| r.proof.as_ref())
-        .find(|p| p.status == ProofStatus::NoSolver)?
-        .reason
-        .clone()
-        .unwrap_or_else(|| "no SMT solver".into());
-    let d = Diagnostic::new("check.no_solver", format!("nothing was proved: {why}"))
-        .hint("set ALANG_SMT to z3's path, or install it (mise install / brew install z3)");
+    let none = |r: &CheckResult| {
+        r.proof
+            .as_ref()
+            .is_some_and(|p| p.status == ProofStatus::NoSolver)
+    };
+    if !rs.iter().any(none) {
+        return None;
+    }
+    let d = Diagnostic::new(
+        "check.no_solver",
+        "no SMT solver: no proof could be attempted this call (cached proofs still count)",
+    )
+    .hint("set ALANG_SMT to z3's path, or install it (mise install / brew install z3)");
     let mut v = json!(d);
     v["severity"] = json!("info");
     Some(v)
@@ -769,46 +773,36 @@ impl CheckJob {
         self
     }
 
-    /// What the reply `out` of a halted check says about the halt: `None` when the halt cut
-    /// nothing short (it came after the check had done all it would). A bounded exhaustive pass
-    /// does not count as cut: the deadline ends deepening the same way. A proof attempt the
-    /// halt cut short (a `timeout` proof with reason `cancelled`) counts.
-    fn cancelled(&self, out: &Value) -> Option<Value> {
-        let message = match self {
-            CheckJob::Props { .. } => {
-                let cs = out["checks"].as_array().map_or(&[][..], Vec::as_slice);
+    /// Runs the check on `cb`, writing its results to `cb`'s cache. With the reply, what it says
+    /// if the check was halted: `None` when the halt cut nothing short (it came after the check
+    /// had done all it would). A bounded exhaustive pass does not count as cut: the deadline
+    /// ends deepening the same way. A proof attempt the halt cut short counts.
+    fn run(&self, cb: &mut Codebase) -> (Reply, Option<&'static str>) {
+        match self {
+            CheckJob::Props { scope, cfg } => {
+                let rs = match alang_check::check(cb, scope, cfg) {
+                    Ok(rs) => rs,
+                    Err(d) => return (Err(one(d)), None),
+                };
                 // An unchecked result without a fault is one the deadline or the halt cut short.
-                if cs
+                let cut = if rs
                     .iter()
-                    .any(|c| c["status"] == "unchecked" && c["fault"].is_null())
+                    .any(|r| r.status == Status::Unchecked && r.fault.is_none())
                 {
                     Some(
                         "the check was cancelled; the properties it finished are reported and cached",
                     )
-                } else if cs.iter().any(|c| {
-                    c["proof"]["status"] == ProofStatus::Timeout.as_str()
-                        && c["proof"]["reason"] == CANCELLED_PROOF
-                }) {
+                } else if rs
+                    .iter()
+                    .any(|r| r.proof.as_ref().is_some_and(Proof::is_cancelled))
+                {
                     Some(
                         "the check was cancelled while proving; its results are reported and \
                          cached, but the proofs it cut short are not",
                     )
                 } else {
                     None
-                }
-            }
-            CheckJob::Adequacy { .. } => (out["adequacy"]["unrun"].as_u64() > Some(0)).then_some(
-                "the check was cancelled; the mutants it ran are scored, the rest are unrun",
-            ),
-        }?;
-        Some(json!({ "code": "check.cancelled", "message": message }))
-    }
-
-    /// Runs the check on `cb`, writing its results to `cb`'s cache.
-    fn run(&self, cb: &mut Codebase) -> Reply {
-        match self {
-            CheckJob::Props { scope, cfg } => {
-                let rs = alang_check::check(cb, scope, cfg).map_err(one)?;
+                };
                 let named = |keep: &dyn Fn(Status) -> bool| {
                     rs.iter()
                         .filter(|r| keep(r.status))
@@ -828,11 +822,16 @@ impl CheckJob {
                 if let Some(note) = no_solver_note(&rs) {
                     out["notes"] = json!([note]);
                 }
-                Ok(out)
+                (Ok(out), cut)
             }
             CheckJob::Adequacy { name, target, cfg } => {
-                let a = alang_check::adequacy::adequacy(cb, name, target.as_deref(), cfg)
-                    .map_err(one)?;
+                let a = match alang_check::adequacy::adequacy(cb, name, target.as_deref(), cfg) {
+                    Ok(a) => a,
+                    Err(d) => return (Err(one(d)), None),
+                };
+                let cut = (a.unrun > 0).then_some(
+                    "the check was cancelled; the mutants it ran are scored, the rest are unrun",
+                );
                 let mut out = json!({
                     "name": a.name, "subject": a.subject,
                     "score": { "killed": a.killed, "run": a.run },
@@ -843,7 +842,7 @@ impl CheckJob {
                 if let Some(w) = a.warning {
                     out["warning"] = json!({ "code": "check.no_mutants", "message": w });
                 }
-                Ok(json!({ "adequacy": out }))
+                (Ok(json!({ "adequacy": out })), cut)
             }
         }
     }
@@ -887,13 +886,13 @@ pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
             Ok(r) => r,
             Err(d) => return Done::Reply(Err(one(d))),
         };
-        let mut reply = job.run(&mut snap);
+        let (mut reply, cut) = job.run(&mut snap);
         // rmcp drops a cancelled request's reply, but the log keeps it.
         if halt.is_requested()
             && let Ok(out) = &mut reply
-            && let Some(c) = job.cancelled(out)
+            && let Some(message) = cut
         {
-            out["cancelled"] = c;
+            out["cancelled"] = json!({ "code": "check.cancelled", "message": message });
         }
         let delta = match snap.cache_rows() {
             Ok(r) => r.since(&before),

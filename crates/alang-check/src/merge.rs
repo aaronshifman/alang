@@ -2,10 +2,14 @@
 //! property and implementation, a counterexample beats a pass, and of two passes the stronger
 //! evidence wins.
 
+use std::collections::BTreeSet;
+
 use alang_store::{CacheDelta, CheckRecord, Codebase};
 use alang_syntax::Diagnostic;
 
 use crate::evidence::Evidence;
+use crate::prove::combine::false_failure;
+use crate::run::Status;
 
 fn rank(r: &CheckRecord) -> ((u8, u32), u32) {
     (
@@ -48,6 +52,11 @@ pub fn prefer_incoming(current: &CheckRecord, incoming: &CheckRecord) -> bool {
 /// Merges `delta`, what a check wrote on a snapshot of `cb`, into `cb` in one savepoint (see
 /// [`Codebase::merge_cache`] and [`prefer_incoming`]). Returns an `internal` note for each key
 /// where a counterexample met a pass; the failure is kept.
+///
+/// Then, for each key the delta touched, a proof next to a `false` failure (a refutation, which
+/// may have met a concurrently merged proof) is forgotten, as a check forgets a contradicted
+/// proof (A16). This runs after the merge's savepoint, not inside it: if it fails, the merge
+/// stands and the proof stays, and reading the result still reports the contradiction.
 pub fn absorb(cb: &mut Codebase, delta: &CacheDelta) -> Result<Vec<Diagnostic>, Diagnostic> {
     let mut notes = Vec::new();
     cb.merge_cache(delta, |current, incoming| {
@@ -66,5 +75,31 @@ pub fn absorb(cb: &mut Codebase, delta: &CacheDelta) -> Result<Vec<Diagnostic>, 
         }
         prefer_incoming(current, incoming)
     })?;
+    forget_contradicted(cb, delta)?;
     Ok(notes)
+}
+
+/// Forgets the proof of each key in `delta`'s checks and proofs whose checks row in `cb` is a
+/// `false` failure (A16).
+fn forget_contradicted(cb: &mut Codebase, delta: &CacheDelta) -> Result<(), Diagnostic> {
+    let keys: BTreeSet<_> = delta
+        .checks
+        .iter()
+        .map(|w| (w.after.prop, w.after.implementation))
+        .chain(
+            delta
+                .proofs
+                .iter()
+                .map(|w| (w.after.prop, w.after.implementation)),
+        )
+        .collect();
+    for (prop, implementation) in keys {
+        let refuted = cb
+            .check_record(prop, implementation)?
+            .is_some_and(|r| false_failure(Status::parse(&r.status), r.fault.as_deref()));
+        if refuted && cb.proof_record(prop, implementation)?.is_some() {
+            cb.forget_proof(prop, implementation)?;
+        }
+    }
+    Ok(())
 }

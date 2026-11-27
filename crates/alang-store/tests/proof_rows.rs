@@ -139,3 +139,24 @@ fn a_proof_row_and_an_implementations_row_are_separate_keys() {
     assert_eq!(cb.proof_record(m(1), None).unwrap(), Some(law));
     assert_eq!(cb.proof_record(m(1), Some(m(9))).unwrap(), None);
 }
+
+#[test]
+fn a_replacement_does_not_revive_a_proof_the_image_forgot_meanwhile() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.record_proof(&proof(m(1), "p")).unwrap();
+    let mut snap = cb.snapshot().unwrap();
+    let before = snap.cache_rows().unwrap();
+    // The snapshot replaces P with P2 while another check forgets P in the image.
+    snap.record_proof(&proof(m(1), "p2")).unwrap();
+    cb.forget_proof(m(1), None).unwrap();
+    let delta = snap.cache_rows().unwrap().since(&before);
+    assert_eq!(
+        delta.proofs,
+        vec![Written {
+            before: Some(proof(m(1), "p")),
+            after: proof(m(1), "p2"),
+        }]
+    );
+    merge(&mut cb, &delta);
+    assert_eq!(cb.proof_record(m(1), None).unwrap(), None);
+}

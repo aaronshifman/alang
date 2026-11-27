@@ -1,7 +1,7 @@
 //! V5 on C5b: a refutation merged next to a proof of the same property keeps the failure, and
-//! reading the result reports the contradiction (A16).
+//! the merge forgets the contradicted proof (A16), whichever was merged first.
 
-use alang_check::{ProofStatus, Status, absorb, cached};
+use alang_check::{Status, absorb, cached};
 use alang_store::{CacheDelta, CheckRecord, Codebase, MemberRef, ProofRecord, Written};
 
 const LAW: &str = "(law refl (fn (n) (eq n n)))";
@@ -50,23 +50,14 @@ fn proof(prop: MemberRef) -> ProofRecord {
     }
 }
 
-/// The failure stands, the proof is still there, and reading reports the contradiction.
+/// The failure stands and the contradicted proof is gone, so reading shows a plain failure.
 fn assert_failure_kept(cb: &Codebase, p: MemberRef) {
     assert_eq!(cb.check_record(p, None).unwrap(), Some(refuted(p)));
-    assert_eq!(cb.proof_record(p, None).unwrap(), Some(proof(p)));
+    assert_eq!(cb.proof_record(p, None).unwrap(), None);
     let rs = cached(cb, "refl").unwrap();
     assert_eq!(rs[0].status, Status::Failed, "{rs:#?}");
-    assert!(
-        rs[0]
-            .warnings
-            .iter()
-            .any(|w| w.code == "check.smt_mismatch"),
-        "{rs:#?}"
-    );
-    assert_eq!(
-        rs[0].proof.as_ref().map(|p| p.status),
-        Some(ProofStatus::Unknown)
-    );
+    assert!(rs[0].proof.is_none(), "{rs:#?}");
+    assert!(rs[0].warnings.is_empty(), "{rs:#?}");
 }
 
 #[test]

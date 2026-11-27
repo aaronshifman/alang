@@ -1,5 +1,6 @@
-//! The check cache's rows (`checks`, `counterexamples`, `adequacy`, `proofs`), a snapshot of the image to
-//! check on, and merging what a check wrote on the snapshot back into the image (C5b).
+//! The check cache's rows (`checks`, `counterexamples`, `adequacy`, `proofs`), a snapshot of
+//! the image to check on, and merging what a check wrote on the snapshot back into the image
+//! (C5b).
 
 use std::collections::{HashMap, HashSet};
 

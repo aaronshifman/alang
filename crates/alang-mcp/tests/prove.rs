@@ -131,8 +131,12 @@ fn only(r: &Value) -> Value {
 
 const EASY: &str = "(law adds-zero (fn (n) (eq (+ n 0) n)))";
 
-/// True, and no sample finds otherwise, but the solver must factor a 62-bit semiprime
-/// (2147483647 * 2147483629) to refute it: z3 takes over a minute (alang-check's halt_prove).
+/// False, at a = 2147483647, b = 2147483629 (their product is the 62-bit semiprime), but
+/// sampling never finds that: to refute it the solver must factor, and z3 takes over a minute
+/// (as in alang-check's halt_prove). Three tests depend on z3 being that slow:
+/// `a_slow_prove_does_not_block_a_concurrent_view`, `a_cancelled_prove_says_so_and_caches_no_proof`
+/// and `a_proof_forgotten_on_the_snapshot_is_forgotten_in_the_image`. A z3 that factors it
+/// quickly would refute it there instead.
 const HARD: &str = "(law no-factors (fn (a b)
   (not (if (< 1 a) (if (< 1 b) (if (< a 4294967296) (if (< b 4294967296)
     (eq (* a b) 4611685975477714963) false) false) false) false))))";
@@ -219,7 +223,7 @@ fn a_slow_prove_does_not_block_a_concurrent_view() {
     let f = fx(2);
     f.call("define", json!({"source": format!("(def x 1)\n{HARD}")}))
         .unwrap();
-    f.budgets(5, slow_prove());
+    f.budgets(3, slow_prove());
     let start = Instant::now();
     let proving = f.spawn("check", json!({"name": "no-factors", "prove": true}));
     f.running(1);
@@ -231,7 +235,7 @@ fn a_slow_prove_does_not_block_a_concurrent_view() {
     let r = r.unwrap();
     assert!(viewed < proved, "the view waited for the prove");
     assert!(
-        proved.duration_since(start) >= Duration::from_secs(3),
+        proved.duration_since(start) >= Duration::from_secs(2),
         "the prove was not slow: {r}"
     );
     let c = only(&r);
@@ -251,10 +255,11 @@ fn a_cancelled_prove_says_so_and_caches_no_proof() {
         return;
     };
     let f = fx(1);
-    // Defining samples it: the cached pass needs no re-run, so the halt lands in the solver.
+    // A long budget for define's own check too, so that its sampled pass is surely cached:
+    // the prove below then needs no re-run, and the halt lands in the solver.
+    f.budgets(30, slow_prove());
     let d = f.call("define", json!({"source": HARD})).unwrap();
     assert_eq!(d["checks"][0]["status"], "passed", "{d}");
-    f.budgets(30, slow_prove());
     let h = Halt::new();
     let t = f.spawn_with(
         "check",
@@ -291,22 +296,23 @@ fn a_cancelled_prove_says_so_and_caches_no_proof() {
 const REFL: &str = "(law int-refl (fn (n) (eq n n)))";
 
 #[test]
-fn a_merged_proof_wins_over_a_concurrent_sampled_or_exhaustive_pass() {
+fn a_later_merged_pass_keeps_a_concurrent_proof() {
     let Some(_) = alang_smt::test_solver() else {
         return;
     };
     let f = fx(2);
     f.call("define", json!({"source": REFL})).unwrap();
-    f.budgets(3, None);
-    // Its snapshot has no proof; it merges its exhaustive pass after the proof is merged.
+    f.budgets(6, None);
+    // Its snapshot has no proof; it merges its exhaustive pass once its 6 s run out, after the
+    // proof is merged.
     let slow = f.spawn("check", json!({"name": "int-refl", "exhaustive": true}));
     f.running(1);
     let proving = f.spawn("check", json!({"name": "int-refl", "prove": true}));
-    let (rp, tp) = proving.join().unwrap();
-    let (rx, tx) = slow.join().unwrap();
-    assert!(tp < tx, "the prove finished last");
-    let p = only(&rp.unwrap());
+    let p = only(&proving.join().unwrap().0.unwrap());
     assert_eq!(p["evidence"], "proved", "{p}");
+    // The proof is in the image before the exhaustive reply.
+    assert!(f.proof_row("int-refl").is_some());
+    let rx = slow.join().unwrap().0;
     assert_eq!(only(&rx.unwrap())["evidence"], "exhaustive");
     // The exhaustive pass's merge kept the proof: the pass shows as proved.
     let plain = only(&f.call("check", json!({"name": "int-refl"})).unwrap());
@@ -403,10 +409,13 @@ fn no_solver_is_a_call_level_info_note() {
         (&json!("check.no_solver"), &json!("info")),
         "{r}"
     );
-    assert!(
-        n["message"].as_str().unwrap().contains("ALANG_SMT=none"),
+    assert_eq!(
+        n["message"],
+        "no SMT solver: no proof could be attempted this call (cached proofs still count)",
         "{r}"
     );
+    // The why is in each result's proof.
+    assert_eq!(c["proof"]["reason"], "no SMT solver: ALANG_SMT=none", "{r}");
     let hint = n["hint"].as_str().unwrap();
     for needed in ["ALANG_SMT", "mise install", "brew install z3"] {
         assert!(hint.contains(needed), "{hint}");
@@ -414,4 +423,32 @@ fn no_solver_is_a_call_level_info_note() {
     // Without `prove` there is no note.
     let plain = f.call("check", json!({"name": "adds-zero"})).unwrap();
     assert!(plain.get("notes").is_none(), "{plain}");
+}
+
+#[test]
+fn update_never_proves() {
+    let Some(_) = alang_smt::test_solver() else {
+        return;
+    };
+    let f = fx(1);
+    f.call(
+        "define",
+        json!({"source": "(def double (fn (n) (+ n n)))
+(spec double : (-> Int Int) (prop twice (fn (n) (eq (double n) (* 2 n)))))"}),
+    )
+    .unwrap();
+    // Proving settings are in place and a solver runs, but a mutation's checks never prove.
+    f.budgets(30, slow_prove());
+    let r = f
+        .call(
+            "update",
+            json!({"name": "double", "source": "(def double (fn (n) (* n 2)))"}),
+        )
+        .unwrap();
+    let checks = r["checks"].as_array().unwrap();
+    assert!(!checks.is_empty(), "{r}");
+    for c in checks {
+        assert_eq!(c["status"], "passed", "{r}");
+        assert!(c.get("proof").is_none(), "{r}");
+    }
 }

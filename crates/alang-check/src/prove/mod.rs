@@ -25,17 +25,17 @@ use alang_interp::Halt;
 use alang_smt::{
     Answer, Flavour, Query, Reply, Sexp, Solver, SolverSpec, Stop, decode, encode, mono, query,
 };
-use alang_store::{Codebase, MemberRef, PropInfo};
+use alang_store::{Codebase, Hash, MemberRef, PropInfo};
 use alang_syntax::Diagnostic;
 
 use crate::harness::{Harness, Trial};
-use crate::proofcache;
+use crate::proofcache::Cache;
 use crate::run::{CheckConfig, Scope, Unlowered, harness_for, runnable};
 use crate::smtval::CtorNames;
 use crate::val::Val;
 
 use induct::{AfterPlain, Induction, after_plain, induct};
-use interfaces::{Interfaces, Memo};
+pub(crate) use interfaces::{Interfaces, Memo, Pair};
 pub(crate) use names::param_names;
 use report::dump_suffix;
 pub(crate) use report::inputs_text;
@@ -267,14 +267,7 @@ impl Prover {
         query: &Query,
         callees: &[String],
     ) -> String {
-        let why = if callees.is_empty() {
-            "the SMT encoding is wrong (an alang bug)".to_string()
-        } else {
-            format!(
-                "one of the proofs it rests on (props of {}) or the SMT encoding is wrong (an alang bug)",
-                callees.join(", ")
-            )
-        };
+        let why = culprit(callees);
         format!(
             "the solver proved it, but it is false when run at ({}), so {why}; proof abandoned{}",
             inputs_text(cb, p, inputs),
@@ -304,10 +297,12 @@ impl Prover {
     /// when replayed, or not attempted, unknown, a timeout) falls back to V5's inlined attempt
     /// with what remains. `inline_only` skips the modular attempt: a re-proof of another
     /// solver's V5 proof (A15) must be V5's, so that it is stored again under this solver.
+    /// `cache` is the call's: the callees' validity is decided with its memo.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attempt(
         &mut self,
         cb: &Codebase,
+        cache: &mut Cache,
         names: &CtorNames,
         p: &PropInfo,
         implementation: Option<MemberRef>,
@@ -324,7 +319,7 @@ impl Prover {
             .map_or(deadline, |t| t.min(deadline));
         let mut spent = None;
         if let Some(prog) = (!inline_only)
-            .then(|| modular(cb, p, implementation))
+            .then(|| modular(cb, cache, p, implementation))
             .flatten()
         {
             let now = Instant::now();
@@ -483,6 +478,35 @@ impl Prover {
     }
 }
 
+/// The key of a modular proof of the encoded program `enc` (V6 A9): the hash of its plain
+/// query, which holds everything the proof rests on (datatypes, inlined functions, the
+/// abstracted callees' signatures and axioms, the property), and so changes exactly when the
+/// query could.
+pub(crate) fn modular_key(enc: &encode::Encoded) -> Hash {
+    modular_key_of(&query::plain(enc).script)
+}
+
+/// [`modular_key`] of a plain query's `script`.
+pub(crate) fn modular_key_of(script: &str) -> Hash {
+    let mut bytes = b"alang-modular\0".to_vec();
+    bytes.extend_from_slice(&alang_smt::ENCODING_VERSION.to_le_bytes());
+    bytes.extend_from_slice(script.as_bytes());
+    Hash::of(&bytes)
+}
+
+/// Why a proof that a concrete input contradicts is wrong: the encoding, or for a modular
+/// proof (`callees` non-empty) perhaps one of the callees' proofs it rests on.
+pub(crate) fn culprit(callees: &[String]) -> String {
+    if callees.is_empty() {
+        "the SMT encoding is wrong (an alang bug)".to_string()
+    } else {
+        format!(
+            "one of the proofs it rests on (props of {}) or the SMT encoding is wrong (an alang bug)",
+            callees.join(", ")
+        )
+    }
+}
+
 /// The most a modular attempt gets (V6 A7, A17): half of the budget, up to this, so that a
 /// too-weak interface (which z3 rarely answers `sat` for) leaves the inlined attempt its time.
 pub const MODULAR_CAP: Duration = Duration::from_secs(4);
@@ -517,16 +541,16 @@ struct ToProve<'a> {
 }
 
 /// `p`'s modular program (V6 A6): its callees with valid interfaces abstracted, or `None` when
-/// none has one (then the attempt is V5's alone) or mono declines it.
+/// none has one (then the attempt is V5's alone) or mono declines it. Its chain is `p` alone,
+/// as when its cached proof's validity is decided (A9), so a proof of it has the key that
+/// validity looks up.
 fn modular(
     cb: &Codebase,
+    cache: &mut Cache,
     p: &PropInfo,
     implementation: Option<MemberRef>,
 ) -> Option<mono::Program> {
-    let active = proofcache::active(cb).ok()?;
-    // Task 4: the call's memo, passed in.
-    let mut memo = Memo::default();
-    let mut ifs = Interfaces::new(cb, &active, vec![(p.member, implementation)], &mut memo);
+    let mut ifs = cache.interfaces(cb, vec![(p.member, implementation)]);
     mono::property_with(cb, p.member, &p.name, implementation, &mut ifs)
         .ok()
         .filter(|prog| !prog.abstracted.is_empty())
@@ -784,8 +808,10 @@ fn attempt_here(cb: &Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, Di
     };
     let mut prover = Prover::new(cfg);
     let names = CtorNames::new(&cx);
+    let mut cache = Cache::load(cb)?;
     let a = prover.attempt(
         cb,
+        &mut cache,
         &names,
         &p,
         implementation,

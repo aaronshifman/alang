@@ -3,15 +3,16 @@
 
 use std::time::{Duration, Instant};
 
-use alang_store::{Assumption, Codebase, EvalContext, MemberRef, PropInfo};
+use alang_store::{Codebase, EvalContext, MemberRef, PropInfo};
 use alang_syntax::Diagnostic;
 
 use super::{
-    Attempt, CALL_OUT_OF_TIME, CANCELLED, Proof, ProofStatus, Prover, inputs_text, proof_of,
+    Attempt, CALL_OUT_OF_TIME, CANCELLED, Proof, ProofStatus, Prover, culprit, inputs_text,
+    proof_of,
 };
 use crate::evidence::Evidence;
 use crate::generate::Gen;
-use crate::proofcache;
+use crate::proofcache::{Cache, Row, Valid};
 use crate::run::{
     CheckConfig, CheckResult, Lowered, Status, Unlowered, Warning, halted, harness_for, recordable,
     shrink_failure, to_record, verdict,
@@ -48,10 +49,13 @@ fn is_false_failure(r: &CheckResult) -> bool {
 
 /// What planning knows of a property's cached proof.
 pub(crate) struct PlanProof {
-    /// The valid proof (A15), without comparing its solver.
-    pub(crate) valid: Option<Proof>,
+    /// The valid proof (A15, V6 A9), without comparing its solver.
+    pub(crate) valid: Option<Valid>,
     /// `valid` was found by another solver than the running one: prove it again (A15).
     pub(crate) relabel: bool,
+    /// The call cache's epoch it was decided at: once the call stores or forgets a proof, it
+    /// is decided again, since a modular proof's validity rests on others' (A9).
+    pub(crate) epoch: u64,
 }
 
 impl PlanProof {
@@ -65,20 +69,25 @@ impl PlanProof {
 /// compared with the running solver's label, which starts the solver (A15).
 pub(crate) fn plan_proof(
     cb: &Codebase,
-    active: &[Assumption],
+    cache: &mut Cache,
     p: &PropInfo,
     implementation: Option<MemberRef>,
     proving: Option<&mut Proving>,
 ) -> Result<PlanProof, Diagnostic> {
-    let valid = proofcache::valid(cb, active, p, implementation)?;
+    let epoch = cache.epoch();
+    let valid = cache.valid(cb, p, implementation)?;
     let relabel = match (&valid, proving) {
         (Some(row), Some(pv)) => pv
             .prover
             .label()
-            .is_some_and(|l| row.solver.as_deref() != Some(l.as_str())),
+            .is_some_and(|l| row.proof.solver.as_deref() != Some(l.as_str())),
         _ => false,
     };
-    Ok(PlanProof { valid, relabel })
+    Ok(PlanProof {
+        valid,
+        relabel,
+        epoch,
+    })
 }
 
 /// A result's proof field when there is no attempt to report: `status`, for `reason`.
@@ -103,8 +112,11 @@ pub(crate) struct Attempting<'a> {
     pub(crate) implementation: Option<MemberRef>,
     pub(crate) cfg: &'a CheckConfig,
     pub(crate) deadline: Instant,
-    /// The cached proof is another solver's: forgotten if this attempt says it fails.
-    pub(crate) relabel: bool,
+    /// The row of the cached proof when it is another solver's (A15): forgotten if this
+    /// attempt says it fails. Another solver's V5 row is proved again inline only, so that it
+    /// is stored again as V5's; a modular row (V6 A9) is proved as any property is, modular
+    /// first, so that it is stored again at its key under the running solver's label.
+    pub(crate) relabel: Option<Row>,
 }
 
 impl Attempting<'_> {
@@ -117,6 +129,7 @@ impl Attempting<'_> {
         &self,
         cb: &mut Codebase,
         pv: &mut Proving,
+        cache: &mut Cache,
         mut r: CheckResult,
         lowered: Option<Lowered>,
     ) -> Result<CheckResult, Diagnostic> {
@@ -134,14 +147,14 @@ impl Attempting<'_> {
             _ if refutable => {}
             Status::Failed | Status::BudgetExceeded => {
                 let why = "it fails when run";
-                return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
+                return self.finish(cb, cache, r, unproved(ProofStatus::NotAttempted, why));
             }
             _ => return Ok(r),
         }
         // Halted (between properties, or while this one was sampled): no attempt is made.
         let cancelled = || unproved(ProofStatus::Timeout, CANCELLED);
         if halted(&cfg.trial) {
-            return self.finish(cb, r, cancelled());
+            return self.finish(cb, cache, r, cancelled());
         }
         let low = match lowered {
             Some(low) => low,
@@ -149,26 +162,27 @@ impl Attempting<'_> {
                 Ok(low) => low,
                 Err(Unlowered::OutOfDate) => {
                     let why = "its types are out of date; see `todo`";
-                    return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
+                    return self.finish(cb, cache, r, unproved(ProofStatus::NotAttempted, why));
                 }
                 // Lowering may evaluate (expansions), which the halt cuts short.
                 Err(Unlowered::Failed(_)) if halted(&cfg.trial) => {
-                    return self.finish(cb, r, cancelled());
+                    return self.finish(cb, cache, r, cancelled());
                 }
                 Err(Unlowered::Failed(_)) => {
                     let why = "it fails when run";
-                    return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
+                    return self.finish(cb, cache, r, unproved(ProofStatus::NotAttempted, why));
                 }
             },
         };
         let a = pv.prover.attempt(
             cb,
+            cache,
             &pv.names,
             p,
             implementation,
             &low.harness,
             deadline,
-            self.relabel,
+            self.relabel == Some(Row::Plain),
         );
         let mut proof = proof_of(&a, pv.prover.running_label());
         match a {
@@ -188,12 +202,16 @@ impl Attempting<'_> {
                         ..unproved(ProofStatus::Unknown, m.clone())
                     };
                     mismatch(&mut r, m);
-                    cb.forget_proof(p.member, implementation)?;
+                    cache.forget(cb, p, implementation, Row::Plain)?;
+                    if let Some(row @ Row::Modular(_)) = self.relabel {
+                        cache.forget(cb, p, implementation, row)?;
+                    }
                 } else {
                     // A sabotaged encoding (a test of mismatches) proves nothing worth keeping.
-                    // A modular proof (V6) is not stored before its own table (Task 4).
-                    if !pv.prover.sabotaged() && callees.is_empty() {
-                        proofcache::store(cb, p, implementation, &method, &solver, &assumed)?;
+                    // A modular proof (V6 A9) is stored by its query's key.
+                    if !pv.prover.sabotaged() {
+                        let job = (method.as_str(), solver.as_str(), &assumed[..], &callees[..]);
+                        cache.store(cb, p, implementation, job, &query.script)?;
                     }
                     r.evidence = Some(Evidence::Proved);
                 }
@@ -215,7 +233,7 @@ impl Attempting<'_> {
             Attempt::Mismatch(m) => mismatch(&mut r, m),
             _ => {}
         }
-        self.finish(cb, r, proof)
+        self.finish(cb, cache, r, proof)
     }
 
     /// `r` with `proof`. Another solver's proof (A15) is kept only when this attempt proves it
@@ -225,6 +243,7 @@ impl Attempting<'_> {
     fn finish(
         &self,
         cb: &mut Codebase,
+        cache: &mut Cache,
         mut r: CheckResult,
         proof: Proof,
     ) -> Result<CheckResult, Diagnostic> {
@@ -235,8 +254,8 @@ impl Attempting<'_> {
             ProofStatus::Timeout => !cut_short,
             ProofStatus::Unknown | ProofStatus::Refuted | ProofStatus::NotAttempted => true,
         };
-        if self.relabel && fails {
-            cb.forget_proof(self.p.member, self.implementation)?;
+        if let Some(row) = self.relabel.filter(|_| fails) {
+            cache.forget(cb, self.p, self.implementation, row)?;
         }
         r.proof = Some(proof);
         Ok(r)
@@ -251,18 +270,20 @@ fn mismatch(r: &mut CheckResult, m: String) {
     });
 }
 
-/// `r` shown with `proof`, its valid cached proof (see [`with_proof`]); a contradicted proof
-/// is forgotten.
+/// `r` shown with `valid`, its valid cached proof (see [`with_proof`]); a contradicted proof's
+/// row is forgotten.
 pub(crate) fn shown(
     cb: &mut Codebase,
+    cache: &mut Cache,
     p: &PropInfo,
     implementation: Option<MemberRef>,
     r: CheckResult,
-    proof: Option<Proof>,
+    valid: Option<Valid>,
 ) -> Result<CheckResult, Diagnostic> {
-    let (r, contradicted) = with_proof(cb, p, r, proof);
-    if contradicted {
-        cb.forget_proof(p.member, implementation)?;
+    let row = valid.as_ref().map(|v| v.row);
+    let (r, contradicted) = with_proof(cb, p, r, valid.map(|v| v.proof));
+    if let Some(row) = row.filter(|_| contradicted) {
+        cache.forget(cb, p, implementation, row)?;
     }
     Ok(r)
 }
@@ -289,10 +310,11 @@ pub(crate) fn with_proof(
     }
     let inputs = r.counterexample.clone().unwrap_or_default();
     let m = format!(
-        "a cached proof ({} with {}) says it holds, but it is false when run at ({}), so the SMT encoding is wrong (an alang bug); proof abandoned",
+        "a cached proof ({} with {}) says it holds, but it is false when run at ({}), so {}; proof abandoned",
         proof.method.as_deref().unwrap_or("smt"),
         proof.solver.as_deref().unwrap_or("a solver"),
-        inputs_text(cb, p, &inputs)
+        inputs_text(cb, p, &inputs),
+        culprit(&proof.callees)
     );
     r.proof = Some(Proof {
         solver: proof.solver,

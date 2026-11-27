@@ -1,20 +1,27 @@
 //! The callees' interfaces (V6 A6, A9): which of a callee's spec props mono may use as axioms,
-//! for one property's attempt.
+//! and whether a property's cached proof, V5's or modular, is valid now.
 //!
 //! A prop is usable when its proof against the callee is currently valid, and it is not on the
 //! ancestor chain (the props whose validity is being decided above this one), so a proof never
-//! rests on itself. In Task 3 a proof is valid only through V5's `proofs` row; Task 4 adds
-//! modular rows, whose validity runs mono with this provider again at a longer chain.
+//! rests on itself. A V5 row is valid through [`proofcache::plain_valid`]; a modular row is
+//! valid when mono, with this provider at the chain one longer, gives the very query it was
+//! proved by (its key), which decides the callees' validity in turn, down to [`MAX_DEPTH`].
 
 use std::collections::HashMap;
 
-use alang_smt::mono;
+use alang_smt::{encode, mono};
 use alang_store::{Assumption, Codebase, Kind, MemberRef, PropInfo};
+use alang_syntax::Diagnostic;
 
-use crate::proofcache;
+use super::{Proof, ProofStatus, modular_key};
+use crate::proofcache::{self, Row, Valid};
 
 /// A `(prop, implementation)` pair.
 pub(crate) type Pair = (MemberRef, Option<MemberRef>);
+
+/// The longest ancestor chain a modular row's validity is decided under (A9): deeper, a row is
+/// not valid (conservative: it is proved again).
+pub(crate) const MAX_DEPTH: usize = 4;
 
 /// The callees' interfaces for one property's attempt or validity check (A6, A9).
 pub(crate) struct Interfaces<'a> {
@@ -25,10 +32,17 @@ pub(crate) struct Interfaces<'a> {
     memo: &'a mut Memo,
 }
 
-/// Validity per (prop, impl, ancestors).
+/// Validity per (prop, impl, ancestors), for one `check`/`cached`/`cached_all` call: dropped
+/// whenever the call stores or forgets a proof ([`proofcache::Cache`]).
 #[derive(Default)]
 pub(crate) struct Memo {
-    valid: HashMap<(MemberRef, Option<MemberRef>, Vec<Pair>), bool>,
+    valid: HashMap<(MemberRef, Option<MemberRef>, Vec<Pair>), Option<Valid>>,
+}
+
+impl Memo {
+    pub(crate) fn clear(&mut self) {
+        self.valid.clear();
+    }
 }
 
 impl<'a> Interfaces<'a> {
@@ -46,16 +60,72 @@ impl<'a> Interfaces<'a> {
         }
     }
 
-    /// Whether `(q, imp)`'s proof is currently valid (A9). In Task 3, V5's `proofs` row only
-    /// ([`proofcache::valid`]); a store error counts as not valid.
+    /// Whether `(q, imp)`'s proof is currently valid (A9); a store error counts as not valid.
     pub(crate) fn valid(&mut self, q: &PropInfo, imp: Option<MemberRef>) -> bool {
+        matches!(self.validity(q, imp), Ok(Some(_)))
+    }
+
+    /// `(q, imp)`'s valid proof (A9), memoised: V5's row if it is valid; otherwise, when `q`
+    /// has modular rows and the chain is short enough, the modular row of the query mono gives
+    /// now with `q` on the chain, if that query abstracts a callee and its row is valid.
+    pub(crate) fn validity(
+        &mut self,
+        q: &PropInfo,
+        imp: Option<MemberRef>,
+    ) -> Result<Option<Valid>, Diagnostic> {
         let key = (q.member, imp, self.ancestors.clone());
         if let Some(v) = self.memo.valid.get(&key) {
-            return *v;
+            return Ok(v.clone());
         }
-        let v = matches!(proofcache::valid(self.cb, self.active, q, imp), Ok(Some(_)));
-        self.memo.valid.insert(key, v);
-        v
+        let v = match proofcache::plain_valid(self.cb, self.active, q, imp)? {
+            Some(proof) => Some(Valid {
+                proof,
+                row: Row::Plain,
+            }),
+            None => self.modular_validity(q, imp)?,
+        };
+        self.memo.valid.insert(key, v.clone());
+        Ok(v)
+    }
+
+    fn modular_validity(
+        &mut self,
+        q: &PropInfo,
+        imp: Option<MemberRef>,
+    ) -> Result<Option<Valid>, Diagnostic> {
+        if self.ancestors.len() >= MAX_DEPTH || !self.cb.has_modular_proofs_for(&q.name)? {
+            return Ok(None);
+        }
+        let mut chain = self.ancestors.clone();
+        chain.push((q.member, imp));
+        let mut below = Interfaces::new(self.cb, self.active, chain, self.memo);
+        let Ok(prog) = mono::property_with(self.cb, q.member, &q.name, imp, &mut below) else {
+            return Ok(None);
+        };
+        if prog.abstracted.is_empty() {
+            return Ok(None);
+        }
+        let enc = encode::encode(&prog, encode::Options { sabotage: false });
+        let key = modular_key(&enc);
+        let Some(row) = self.cb.modular_proof(key)? else {
+            return Ok(None);
+        };
+        let Some(assumptions) = proofcache::proved(row.encoding, &row.assumptions, self.active)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Valid {
+            proof: Proof {
+                status: ProofStatus::Proved,
+                method: Some(row.method),
+                solver: Some(row.solver),
+                assumptions,
+                reason: None,
+                // The query is the row's, so these are the callees it was proved with.
+                callees: prog.abstracted.into_iter().map(|(n, _)| n).collect(),
+            },
+            row: Row::Modular(key),
+        }))
     }
 
     /// `callee`'s current name, when it has one that names `callee` now (not `Name#hash`, and
@@ -104,7 +174,7 @@ impl mono::Specs for Interfaces<'_> {
 mod tests {
     use super::*;
     use alang_smt::mono::Specs;
-    use alang_store::ProofRecord;
+    use alang_store::{Hash, ProofRecord};
 
     /// A V5 proof row of `prop` against `imp`, as if proved.
     fn proved(cb: &mut Codebase, prop: MemberRef, imp: MemberRef) {
@@ -152,5 +222,137 @@ mod tests {
         let mut memo = Memo::default();
         let mut ifs = Interfaces::new(&cb, &active, vec![(up.member, Some(new))], &mut memo);
         assert_eq!(ifs.interface(new), None);
+    }
+
+    /// A provider that abstracts exactly the callees it is given, with the props it is given,
+    /// whether or not they are proved: to build the query a cyclic proof would have used.
+    struct Forced(Vec<(MemberRef, PropInfo)>);
+
+    impl Specs for Forced {
+        fn interface(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
+            let props: Vec<PropInfo> = self
+                .0
+                .iter()
+                .filter(|(c, _)| *c == callee)
+                .map(|(_, q)| q.clone())
+                .collect();
+            (!props.is_empty()).then_some(props)
+        }
+
+        fn requires(&mut self, _: MemberRef) -> Vec<(String, MemberRef)> {
+            Vec::new()
+        }
+    }
+
+    /// A modular row for `q` against `imp`, keyed by the query `forced` gives.
+    fn forged(cb: &mut Codebase, q: &PropInfo, imp: MemberRef, forced: Forced) -> Hash {
+        let mut forced = forced;
+        let prog = mono::property_with(cb, q.member, &q.name, Some(imp), &mut forced).unwrap();
+        assert_eq!(
+            prog.abstracted.len(),
+            1,
+            "{}: {:?}",
+            q.name,
+            prog.abstracted
+        );
+        let key = modular_key(&encode::encode(&prog, encode::Options { sabotage: false }));
+        cb.record_modular_proof(&alang_store::ModularRecord {
+            key,
+            prop_name: q.name.clone(),
+            method: "smt".into(),
+            solver: "z3 5.4.1".into(),
+            encoding: alang_smt::ENCODING_VERSION,
+            assumptions: "[]".into(),
+            callees: "[]".into(),
+        })
+        .unwrap();
+        key
+    }
+
+    #[test]
+    fn a_cycle_of_modular_rows_never_validates() {
+        // f/p's proof would rest on g/q (f calls g), and g/q's on f/p (q calls f): each modular
+        // row is forged with the other's prop as its axiom. Neither is valid (A9): deciding f/p
+        // puts it on the chain, so g/q's query there has no axiom from f/p, and is not its row.
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(
+            "(def g (fn (x) (+ x 1)))
+(def f (fn (x) (g x)))
+(spec f : (-> Int Int) (prop p (fn (x) (eq (f x) (+ x 1)))))
+(spec g : (-> Int Int) (prop q (fn (x) (eq (g x) (f x)))))",
+        )
+        .unwrap();
+        let f = cb.current_member(Kind::Term, "f").unwrap().unwrap();
+        let g = cb.current_member(Kind::Term, "g").unwrap().unwrap();
+        let p = cb.spec_props("f").unwrap().remove(0);
+        let q = cb.spec_props("g").unwrap().remove(0);
+        let kp = forged(&mut cb, &p, f, Forced(vec![(g, q.clone())]));
+        let kq = forged(&mut cb, &q, g, Forced(vec![(f, p.clone())]));
+        assert_ne!(kp, kq);
+        let mut cache = proofcache::Cache::load(&cb).unwrap();
+        assert_eq!(cache.valid(&cb, &p, Some(f)).unwrap(), None);
+        assert_eq!(cache.valid(&cb, &q, Some(g)).unwrap(), None);
+        // Not vacuous: the forged keys are the real ones. With g/q proved (a V5 row), f/p's
+        // modular row is valid, through g/q's axiom.
+        proved(&mut cb, q.member, g);
+        let mut cache = proofcache::Cache::load(&cb).unwrap();
+        let v = cache.valid(&cb, &p, Some(f)).unwrap().unwrap();
+        assert_eq!(
+            (v.row, v.proof.callees),
+            (Row::Modular(kp), vec!["g".to_string()])
+        );
+        assert_eq!(
+            cache.valid(&cb, &q, Some(g)).unwrap().unwrap().row,
+            Row::Plain
+        );
+        // And with f/p proved instead, g/q's is valid, through f/p's.
+        cb.forget_proof(q.member, Some(g)).unwrap();
+        proved(&mut cb, p.member, f);
+        let mut cache = proofcache::Cache::load(&cb).unwrap();
+        let v = cache.valid(&cb, &q, Some(g)).unwrap().unwrap();
+        assert_eq!(
+            (v.row, v.proof.callees),
+            (Row::Modular(kq), vec!["f".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_modular_row_deeper_than_the_depth_cap_is_not_valid() {
+        // A chain h0 -> h1 -> ... where each hi/ok's modular row rests on h(i+1)/ok, and the
+        // last is a V5 row. Deciding h0/ok puts MAX_DEPTH rows on the chain before the V5 one.
+        let mut cb = Codebase::open_in_memory().unwrap();
+        let n = MAX_DEPTH + 1;
+        let mut src = format!("(def h{n} (fn (x) (+ x 0)))\n");
+        for i in (0..n).rev() {
+            src += &format!("(def h{i} (fn (x) (h{} x)))\n", i + 1);
+        }
+        for i in 0..=n {
+            // Distinct bodies: props with equal bodies are one member, so one prop on the
+            // chain would exclude them all.
+            src += &format!(
+                "(spec h{i} : (-> Int Int) (prop ok (fn (x) (eq (- (h{i} x) {i}) (- x {i})))))\n"
+            );
+        }
+        cb.define(&src).unwrap();
+        let h = |cb: &Codebase, i: usize| {
+            let m = cb
+                .current_member(Kind::Term, &format!("h{i}"))
+                .unwrap()
+                .unwrap();
+            (m, cb.spec_props(&format!("h{i}")).unwrap().remove(0))
+        };
+        let (last, ok_last) = h(&cb, n);
+        proved(&mut cb, ok_last.member, last);
+        for i in 0..n {
+            let (m, ok) = h(&cb, i);
+            let (next, ok_next) = h(&cb, i + 1);
+            forged(&mut cb, &ok, m, Forced(vec![(next, ok_next)]));
+        }
+        // From h1 down, the chain fits: h1/ok is valid. From h0, it is one too deep.
+        let mut cache = proofcache::Cache::load(&cb).unwrap();
+        let (h1, ok1) = h(&cb, 1);
+        assert!(cache.valid(&cb, &ok1, Some(h1)).unwrap().is_some());
+        let (h0, ok0) = h(&cb, 0);
+        assert_eq!(cache.valid(&cb, &ok0, Some(h0)).unwrap(), None);
     }
 }

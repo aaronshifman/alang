@@ -782,7 +782,8 @@ fn axiom_text(n: &Names, xs: &[String], params: &[MTy], body: &str, triggers: &[
 /// constructors and calls of functions that stay applications (`kept`: opaque or recursive)
 /// alone, and mention every input, printed over the inputs `xs`, deduplicated, in walk order.
 /// A non-recursive `define-fun` is expanded by z3 (perhaps to an `ite`), which drops the
-/// pattern, so a call of one is no trigger term. Without them z3 infers its own, and for an equation over a recursive function (say
+/// pattern, so a call of one is no trigger term. Without them z3 infers its own, and for an
+/// equation over a recursive function (say
 /// `(= (length (append a b)) (+ (length a) (length b)))`) it adds the multi-pattern
 /// `{(length a), (length b)}`, which fires on every `length` term the search unfolds.
 fn triggers(

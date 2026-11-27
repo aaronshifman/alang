@@ -526,12 +526,17 @@ pub(crate) fn verdict(t: Trial) -> (Status, Option<String>) {
 /// each property without one is also proved (A16): the whole call runs on an
 /// [`alang_smt::STACK`]-sized thread with one solver, started by the first attempt or, before
 /// any, while planning, by the first valid cached proof whose solver must be compared (A15).
+/// Without `cfg.prove`, the call runs on such a thread too when the image has modular proofs
+/// (V6 A9): deciding their validity runs mono and the encoder.
 pub fn check(
     cb: &mut Codebase,
     scope: &Scope,
     cfg: &CheckConfig,
 ) -> Result<Vec<CheckResult>, Diagnostic> {
     match &cfg.prove {
+        None if cb.has_modular_proofs()? => {
+            alang_smt::on_stack(move || check_with(cb, scope, cfg, None))
+        }
         None => check_with(cb, scope, cfg, None),
         Some(pc) => {
             let pc = pc.clone();
@@ -550,7 +555,8 @@ fn check_with(
     let deadline = Instant::now() + cfg.time;
     let selected = select(cb, scope)?;
     let cx = cb.eval_context()?;
-    let active = proofcache::active(cb)?;
+    // One validity memo for the whole call (A9), dropped by every proof stored or forgotten.
+    let mut cache = proofcache::Cache::load(cb)?;
     let mut proving = prover.map(|prover| Proving::new(prover, &cx));
     /// What is done with one property: a result known without a run, nothing, or a run (a
     /// sampling run when `sample`, else the cached record; then an attempt when `attempt`).
@@ -588,7 +594,7 @@ fn check_with(
             }
         };
         let cached = cached_run(cb, p, implementation)?;
-        let proof = plan_proof(cb, &active, p, implementation, proving.as_mut())?;
+        let proof = plan_proof(cb, &mut cache, p, implementation, proving.as_mut())?;
         let sample = needs_run(cb, &cx, p, cfg, &cached, proof.proved())?;
         // With `prove`, a property without a valid proof is attempted, even when its cached
         // record needs no run: one the scope reports, or one an attempt could change.
@@ -612,7 +618,14 @@ fn check_with(
         } else {
             match &cached {
                 Some(r) if reports_known(scope, p) => {
-                    let r = shown(cb, p, implementation, from_record(p, r), proof.valid)?;
+                    let r = shown(
+                        cb,
+                        &mut cache,
+                        p,
+                        implementation,
+                        from_record(p, r),
+                        proof.valid,
+                    )?;
                     Plan::Known(annotate(cb, p, r))
                 }
                 _ => Plan::Skip,
@@ -642,6 +655,14 @@ fn check_with(
                 proof,
             } => (p, implementation, cached, sample, attempt, proof),
         };
+        // A proof stored or forgotten since planning (an earlier property's) may change this
+        // one's validity (V6 A9): decide it again. One now valid needs no attempt.
+        let proof = if proof.epoch == cache.epoch() {
+            proof
+        } else {
+            plan_proof(cb, &mut cache, p, implementation, proving.as_mut())?
+        };
+        let attempt = attempt && !proof.proved();
         let (r, lowered) = if sample {
             let until = if cfg.exhaustive {
                 share(deadline, left)
@@ -680,12 +701,16 @@ fn check_with(
                     implementation,
                     cfg,
                     deadline,
-                    relabel: proof.relabel,
+                    relabel: proof
+                        .valid
+                        .as_ref()
+                        .map(|v| v.row)
+                        .filter(|_| proof.relabel),
                 };
                 // The attempt's own outcome stands: a fresh proof is shown by it.
-                job.prove(cb, pv, r, lowered)?
+                job.prove(cb, pv, &mut cache, r, lowered)?
             }
-            _ => shown(cb, p, implementation, r, proof.valid)?,
+            _ => shown(cb, &mut cache, p, implementation, r, proof.valid)?,
         };
         out.push(annotate(cb, p, r));
     }
@@ -695,17 +720,24 @@ fn check_with(
 /// The cached results for `name` (a spec's definition, a property or a law), without running
 /// anything: `Unchecked` where there is none, or where its owner needs work first. A pass with
 /// a valid cached proof is `proved`.
+///
+/// Runs on the caller's thread, which must have an [`alang_smt::STACK`]-sized stack when the
+/// image may have modular proofs (V6 A9): their validity runs mono and the encoder, which
+/// recurse. The MCP worker, its only caller, runs on such a thread (`RUN_STACK`).
 pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic> {
     known(cb, &select(cb, &Scope::Named(name.to_string()))?)
 }
 
-/// The cached results of every property, without running anything (see [`cached`]).
+/// The cached results of every property, without running anything (see [`cached`]). Like
+/// [`cached`], it needs an [`alang_smt::STACK`]-sized stack when the image may have modular
+/// proofs.
 pub fn cached_all(cb: &Codebase) -> Result<Vec<CheckResult>, Diagnostic> {
     known(cb, &cb.props()?)
 }
 
 fn known(cb: &Codebase, selected: &[PropInfo]) -> Result<Vec<CheckResult>, Diagnostic> {
-    let active = proofcache::active(cb)?;
+    // One validity memo for the whole call (A9); nothing is stored or forgotten here.
+    let mut cache = proofcache::Cache::load(cb)?;
     let mut out = Vec::new();
     for (p, imp) in with_implementations(cb, selected)? {
         let Some(imp) = imp else {
@@ -728,7 +760,7 @@ fn known(cb: &Codebase, selected: &[PropInfo]) -> Result<Vec<CheckResult>, Diagn
             None => result(p, Status::Unchecked, None, 0, 0),
         };
         // Read-only: a contradicted proof is reported but not forgotten here.
-        let proof = proofcache::valid(cb, &active, p, implementation)?;
+        let proof = cache.valid(cb, p, implementation)?.map(|v| v.proof);
         let (r, _) = with_proof(cb, p, r, proof);
         out.push(annotate(cb, p, r));
     }

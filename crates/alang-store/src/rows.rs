@@ -1,6 +1,6 @@
-//! The check cache's rows (`checks`, `counterexamples`, `adequacy`, `proofs`), a snapshot of
-//! the image to check on, and merging what a check wrote on the snapshot back into the image
-//! (C5b).
+//! The check cache's rows (`checks`, `counterexamples`, `adequacy`, `proofs`,
+//! `modular_proofs`), a snapshot of the image to check on, and merging what a check wrote on
+//! the snapshot back into the image (C5b).
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +15,7 @@ use crate::db::{
     get_check, impl_of, internal, member_at, put_adequacy, put_check,
 };
 use crate::hash::Hash;
+use crate::modular::{ModularRecord, all_modular, delete_modular, get_modular, put_modular};
 use crate::proofs::{ProofRecord, all_proofs, delete_proof, get_proof, put_proof};
 
 /// A cached adequacy result: `spec_key`'s properties against mutants of `subject`.
@@ -37,6 +38,8 @@ pub struct CacheRows {
     pub counterexamples: Vec<(MemberRef, String)>,
     pub adequacy: Vec<AdequacyRow>,
     pub proofs: Vec<ProofRecord>,
+    /// Modular proofs (V6 A9), oldest first.
+    pub modular_proofs: Vec<ModularRecord>,
 }
 
 /// A row a check wrote, with the row it replaced (`None`: there was none).
@@ -57,6 +60,10 @@ pub struct CacheDelta {
     pub proofs: Vec<Written<ProofRecord>>,
     /// Proofs forgotten (a proof that failed or was contradicted, V5), as they were.
     pub forgotten_proofs: Vec<ProofRecord>,
+    /// Modular proofs recorded or replaced (V6 A9).
+    pub modular_proofs: Vec<Written<ModularRecord>>,
+    /// Modular proofs forgotten (contradicted, or failed when proved again), as they were.
+    pub forgotten_modular: Vec<ModularRecord>,
 }
 
 impl CacheDelta {
@@ -67,6 +74,8 @@ impl CacheDelta {
             && self.adequacy.is_empty()
             && self.proofs.is_empty()
             && self.forgotten_proofs.is_empty()
+            && self.modular_proofs.is_empty()
+            && self.forgotten_modular.is_empty()
     }
 }
 
@@ -85,10 +94,13 @@ fn proof_key(r: &ProofRecord) -> (MemberRef, Option<MemberRef>) {
 impl CacheRows {
     /// The rows of `self` that `before` lacks or holds differently. Other rows only `before`
     /// has are ignored, since checking never deletes them, except proofs: a check forgets a
-    /// proof that fails (V5), so a proof only `before` has is in `forgotten_proofs`.
+    /// proof that fails (V5), so a proof only `before` has is in `forgotten_proofs`; likewise a
+    /// modular proof (V6) is in `forgotten_modular`.
     pub fn since(&self, before: &CacheRows) -> CacheDelta {
         let old_proofs: HashMap<_, _> = before.proofs.iter().map(|r| (proof_key(r), r)).collect();
         let kept_proofs: HashSet<_> = self.proofs.iter().map(proof_key).collect();
+        let old_modular: HashMap<_, _> = before.modular_proofs.iter().map(|r| (r.key, r)).collect();
+        let kept_modular: HashSet<_> = self.modular_proofs.iter().map(|r| r.key).collect();
         let old_checks: HashMap<_, _> = before.checks.iter().map(|r| (check_key(r), r)).collect();
         let old_cx: HashSet<_> = before.counterexamples.iter().collect();
         let old_ade: HashMap<_, _> = before
@@ -122,6 +134,17 @@ impl CacheRows {
                 .proofs
                 .iter()
                 .filter(|r| !kept_proofs.contains(&proof_key(r)))
+                .cloned()
+                .collect(),
+            modular_proofs: self
+                .modular_proofs
+                .iter()
+                .filter_map(|r| changed(old_modular.get(&r.key).copied(), r))
+                .collect(),
+            forgotten_modular: before
+                .modular_proofs
+                .iter()
+                .filter(|r| !kept_modular.contains(&r.key))
                 .cloned()
                 .collect(),
         }
@@ -202,6 +225,7 @@ impl Codebase {
             counterexamples: all_counterexamples(&self.conn)?,
             adequacy: all_adequacy(&self.conn)?,
             proofs: all_proofs(&self.conn)?,
+            modular_proofs: all_modular(&self.conn)?,
         })
     }
 
@@ -213,6 +237,7 @@ impl Codebase {
     /// check wrote it), `prefer_incoming(current, incoming)` decides. Counterexamples are
     /// added (a union). An adequacy row written meanwhile is kept if it has more trials. A
     /// proof is recorded or forgotten unless the image's row for its key changed meanwhile.
+    /// Modular proofs (V6 A9) merge as proofs do, by their query key.
     /// A proof never overrides a `checks` row: a refutation merged next to a proof is a
     /// contradiction that reading the result reports (V5, A16).
     /// Rows of members that are no longer current are merged too: they are valid cache entries.
@@ -270,6 +295,16 @@ impl Codebase {
             let current = get_proof(&tx, gone.prop, gone.implementation)?;
             if current.as_ref() == Some(gone) {
                 delete_proof(&tx, gone.prop, gone.implementation)?;
+            }
+        }
+        for w in &delta.modular_proofs {
+            if get_modular(&tx, w.after.key)? == w.before {
+                put_modular(&tx, &w.after)?;
+            }
+        }
+        for gone in &delta.forgotten_modular {
+            if get_modular(&tx, gone.key)?.as_ref() == Some(gone) {
+                delete_modular(&tx, gone.key)?;
             }
         }
         tx.commit().map_err(internal)

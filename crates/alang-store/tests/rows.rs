@@ -2,7 +2,9 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use alang_store::{AdequacyRow, CacheDelta, CheckRecord, Codebase, Hash, MemberRef, Written};
+use alang_store::{
+    AdequacyRow, CacheDelta, CheckRecord, Codebase, Hash, MemberRef, ModularRecord, Written,
+};
 
 fn m(b: u8) -> MemberRef {
     MemberRef {
@@ -287,4 +289,127 @@ fn an_unchanged_adequacy_row_takes_the_incoming_one_even_with_fewer_trials() {
         cb.adequacy_record(Hash([9; 32]), m(8), "cfg").unwrap(),
         Some((50, "{\"new\":1}".to_string()))
     );
+}
+
+/// A modular proof row (V6 A9) for the key `Hash([k; 32])`, by `solver`.
+fn modular(k: u8, solver: &str) -> ModularRecord {
+    ModularRecord {
+        key: Hash([k; 32]),
+        prop_name: format!("p{k}"),
+        method: "smt".into(),
+        solver: solver.into(),
+        encoding: 1,
+        assumptions: "[]".into(),
+        callees: "[\"append\"]".into(),
+    }
+}
+
+#[test]
+fn recorded_replaced_and_forgotten_modular_proofs_are_in_the_delta() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    for k in 1..=3 {
+        cb.record_modular_proof(&modular(k, "z3 1")).unwrap();
+    }
+    let mut snap = cb.snapshot().unwrap();
+    let before = snap.cache_rows().unwrap();
+    assert_eq!(before.modular_proofs.len(), 3);
+    // 1 unchanged; 2 replaced; 3 forgotten; 4 new.
+    snap.record_modular_proof(&modular(2, "z3 2")).unwrap();
+    snap.forget_modular_proof(Hash([3; 32])).unwrap();
+    snap.record_modular_proof(&modular(4, "z3 2")).unwrap();
+    let delta = snap.cache_rows().unwrap().since(&before);
+    let mut written = delta.modular_proofs.clone();
+    written.sort_by_key(|w| w.after.key);
+    assert_eq!(
+        written,
+        vec![
+            Written {
+                before: Some(modular(2, "z3 1")),
+                after: modular(2, "z3 2"),
+            },
+            Written {
+                before: None,
+                after: modular(4, "z3 2"),
+            },
+        ]
+    );
+    assert_eq!(delta.forgotten_modular, vec![modular(3, "z3 1")]);
+    assert!(delta.proofs.is_empty() && delta.checks.is_empty());
+    assert!(!delta.is_empty());
+    // Merged into an image that did not change meanwhile, it is what the snapshot holds.
+    merge(&mut cb, &delta, false);
+    assert_eq!(cb.cache_rows().unwrap().modular_proofs.len(), 3);
+    assert_eq!(
+        cb.modular_proof(Hash([2; 32])).unwrap(),
+        Some(modular(2, "z3 2"))
+    );
+    assert_eq!(cb.modular_proof(Hash([3; 32])).unwrap(), None);
+    assert_eq!(
+        cb.modular_proof(Hash([4; 32])).unwrap(),
+        Some(modular(4, "z3 2"))
+    );
+}
+
+#[test]
+fn a_modular_forget_alone_is_not_an_empty_delta() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.record_modular_proof(&modular(1, "z3 1")).unwrap();
+    let mut snap = cb.snapshot().unwrap();
+    let before = snap.cache_rows().unwrap();
+    snap.forget_modular_proof(Hash([1; 32])).unwrap();
+    let delta = snap.cache_rows().unwrap().since(&before);
+    assert!(!delta.is_empty());
+    merge(&mut cb, &delta, false);
+    assert_eq!(cb.modular_proof(Hash([1; 32])).unwrap(), None);
+    assert!(!cb.has_modular_proofs().unwrap());
+}
+
+#[test]
+fn a_modular_proof_changed_meanwhile_keeps_the_images_row() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    // Another check proved 1 meanwhile: our new proof of it does not replace theirs.
+    cb.record_modular_proof(&modular(1, "theirs")).unwrap();
+    // Another check forgot 2 meanwhile: our replacement does not bring it back.
+    // Another check replaced 3 meanwhile: our forget does not drop theirs.
+    cb.record_modular_proof(&modular(3, "theirs")).unwrap();
+    let delta = CacheDelta {
+        modular_proofs: vec![
+            Written {
+                before: None,
+                after: modular(1, "ours"),
+            },
+            Written {
+                before: Some(modular(2, "old")),
+                after: modular(2, "ours"),
+            },
+        ],
+        forgotten_modular: vec![modular(3, "old"), modular(5, "old")],
+        ..CacheDelta::default()
+    };
+    merge(&mut cb, &delta, false);
+    assert_eq!(
+        cb.modular_proof(Hash([1; 32])).unwrap(),
+        Some(modular(1, "theirs"))
+    );
+    assert_eq!(cb.modular_proof(Hash([2; 32])).unwrap(), None);
+    assert_eq!(
+        cb.modular_proof(Hash([3; 32])).unwrap(),
+        Some(modular(3, "theirs"))
+    );
+    assert_eq!(cb.modular_proof(Hash([5; 32])).unwrap(), None);
+}
+
+#[test]
+fn a_modular_replacement_does_not_revive_a_row_the_image_forgot_meanwhile() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.record_modular_proof(&modular(1, "p")).unwrap();
+    let mut snap = cb.snapshot().unwrap();
+    let before = snap.cache_rows().unwrap();
+    // The snapshot replaces the row while another check forgets it in the image.
+    snap.record_modular_proof(&modular(1, "p2")).unwrap();
+    cb.forget_modular_proof(Hash([1; 32])).unwrap();
+    let delta = snap.cache_rows().unwrap().since(&before);
+    assert_eq!(delta.modular_proofs.len(), 1);
+    merge(&mut cb, &delta, false);
+    assert_eq!(cb.modular_proof(Hash([1; 32])).unwrap(), None);
 }

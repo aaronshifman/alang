@@ -1,13 +1,16 @@
-//! Cached proofs (A14, A15): a [`ProofRecord`] as a [`Proof`], and whether it still holds.
+//! Cached proofs (A14, A15): a [`ProofRecord`] as a [`Proof`], and whether it still holds;
+//! V6 (A9) adds modular proofs, cached by their query.
 //!
-//! A row is keyed by the property and implementation members, whose hashes cover all the code
-//! and data they reach. It is valid while its encoding is the current one and every assumption
-//! it rests on is still made, non-stale, for the same member. Validity needs no solver.
+//! A V5 row is keyed by the property and implementation members, whose hashes cover all the
+//! code and data they reach. A modular row is keyed by the hash of its query's text, so it
+//! holds while the callees' interfaces still give that exact query. Either is valid while its
+//! encoding is the current one and every assumption it rests on is still made, non-stale, for
+//! the same member. Validity needs no solver.
 
-use alang_store::{Assumption, Codebase, Hash, MemberRef, ProofRecord, PropInfo};
+use alang_store::{Assumption, Codebase, Hash, MemberRef, ModularRecord, ProofRecord, PropInfo};
 use alang_syntax::Diagnostic;
 
-use crate::prove::{Proof, ProofStatus, assumption_names};
+use crate::prove::{Interfaces, Memo, Pair, Proof, ProofStatus, assumption_names, modular_key_of};
 
 /// The assumptions `cb` makes now that are not stale: what a cached proof may rest on. Load
 /// once per `check`/`cached` call.
@@ -15,9 +18,125 @@ pub(crate) fn active(cb: &Codebase) -> Result<Vec<Assumption>, Diagnostic> {
     Ok(cb.assumptions()?.into_iter().filter(|a| !a.stale).collect())
 }
 
-/// The valid proof of `p` against `implementation` (A15), or `None`. The caller compares its
-/// `solver` with a running solver's label, which this never starts.
-pub(crate) fn valid(
+/// Which row a valid proof was read from: what forgetting it deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Row {
+    /// V5's `proofs` row of the (property, implementation) pair.
+    Plain,
+    /// A `modular_proofs` row (V6 A9), by its query's key.
+    Modular(Hash),
+}
+
+/// A valid cached proof, and the row it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Valid {
+    pub(crate) proof: Proof,
+    pub(crate) row: Row,
+}
+
+/// One `check`/`cached`/`cached_all` call's view of the proof cache: the assumptions made, and
+/// the validity memo (A9), which every proof stored or forgotten through it drops, since a
+/// proof's validity may rest on any other.
+pub(crate) struct Cache {
+    active: Vec<Assumption>,
+    memo: Memo,
+    /// How many proofs this call has stored or forgotten: a validity decided at another epoch
+    /// may be stale.
+    epoch: u64,
+}
+
+impl Cache {
+    pub(crate) fn load(cb: &Codebase) -> Result<Cache, Diagnostic> {
+        Ok(Cache {
+            active: active(cb)?,
+            memo: Memo::default(),
+            epoch: 0,
+        })
+    }
+
+    /// Changes whenever a proof is stored or forgotten through this cache.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn changed(&mut self) {
+        self.memo.clear();
+        self.epoch += 1;
+    }
+
+    /// The valid proof of `p` against `implementation` (A15, V6 A9), or `None`. The caller
+    /// compares its `solver` with a running solver's label, which this never starts. A modular
+    /// row's validity runs mono and the encoder: on an [`alang_smt::STACK`]-sized stack.
+    pub(crate) fn valid(
+        &mut self,
+        cb: &Codebase,
+        p: &PropInfo,
+        implementation: Option<MemberRef>,
+    ) -> Result<Option<Valid>, Diagnostic> {
+        self.interfaces(cb, Vec::new()).validity(p, implementation)
+    }
+
+    /// The callees' interfaces for deciding validity below `ancestors` (A6, A9).
+    pub(crate) fn interfaces<'a>(
+        &'a mut self,
+        cb: &'a Codebase,
+        ancestors: Vec<Pair>,
+    ) -> Interfaces<'a> {
+        Interfaces::new(cb, &self.active, ancestors, &mut self.memo)
+    }
+
+    /// Records a proof of `p` against `implementation` by `method` with `solver`, resting on
+    /// the assumptions `assumed` (`(name, at)`, A26). A modular proof (`callees` non-empty) is
+    /// recorded by the key of its plain query `script` (A9), replacing any row of that key (so
+    /// another solver's row gets this solver's label); any other in V5's table.
+    pub(crate) fn store(
+        &mut self,
+        cb: &mut Codebase,
+        p: &PropInfo,
+        implementation: Option<MemberRef>,
+        (method, solver, assumed, callees): (&str, &str, &[(String, MemberRef)], &[String]),
+        script: &str,
+    ) -> Result<(), Diagnostic> {
+        self.changed();
+        if callees.is_empty() {
+            return cb.record_proof(&ProofRecord {
+                prop: p.member,
+                implementation,
+                method: method.into(),
+                solver: solver.into(),
+                encoding: alang_smt::ENCODING_VERSION,
+                assumptions: render(assumed),
+            });
+        }
+        cb.record_modular_proof(&ModularRecord {
+            key: modular_key_of(script),
+            prop_name: p.name.clone(),
+            method: method.into(),
+            solver: solver.into(),
+            encoding: alang_smt::ENCODING_VERSION,
+            assumptions: render(assumed),
+            callees: serde_json::to_string(callees).expect("strings always serialise"),
+        })
+    }
+
+    /// Forgets `row`, a proof of `p` against `implementation`.
+    pub(crate) fn forget(
+        &mut self,
+        cb: &mut Codebase,
+        p: &PropInfo,
+        implementation: Option<MemberRef>,
+        row: Row,
+    ) -> Result<(), Diagnostic> {
+        self.changed();
+        match row {
+            Row::Plain => cb.forget_proof(p.member, implementation),
+            Row::Modular(key) => cb.forget_modular_proof(key),
+        }
+    }
+}
+
+/// The valid V5 proof of `p` against `implementation` (A15), or `None`.
+pub(crate) fn plain_valid(
     cb: &Codebase,
     active: &[Assumption],
     p: &PropInfo,
@@ -26,47 +145,33 @@ pub(crate) fn valid(
     let Some(row) = cb.proof_record(p.member, implementation)? else {
         return Ok(None);
     };
-    if row.encoding != alang_smt::ENCODING_VERSION {
-        return Ok(None);
-    }
-    let Some(assumed) = parse(&row.assumptions) else {
-        return Ok(None);
-    };
-    if !assumed
-        .iter()
-        .all(|(n, at)| active.iter().any(|a| a.name == *n && a.at == *at))
-    {
-        return Ok(None);
-    }
-    let assumptions = assumption_names(assumed.iter().map(|(n, _)| n.as_str()));
-    Ok(Some(Proof {
-        status: ProofStatus::Proved,
-        method: Some(row.method),
-        solver: Some(row.solver),
-        assumptions,
-        reason: None,
-        callees: Vec::new(),
-    }))
+    Ok(
+        proved(row.encoding, &row.assumptions, active).map(|assumptions| Proof {
+            status: ProofStatus::Proved,
+            method: Some(row.method),
+            solver: Some(row.solver),
+            assumptions,
+            reason: None,
+            callees: Vec::new(),
+        }),
+    )
 }
 
-/// Records a proof of `p` against `implementation` by `method` with `solver`, resting on the
-/// assumptions `assumed` (`(name, at)`, A26).
-pub(crate) fn store(
-    cb: &mut Codebase,
-    p: &PropInfo,
-    implementation: Option<MemberRef>,
-    method: &str,
-    solver: &str,
-    assumed: &[(String, MemberRef)],
-) -> Result<(), Diagnostic> {
-    cb.record_proof(&ProofRecord {
-        prop: p.member,
-        implementation,
-        method: method.into(),
-        solver: solver.into(),
-        encoding: alang_smt::ENCODING_VERSION,
-        assumptions: render(assumed),
-    })
+/// The display names of a row's assumptions, when the row (made under `encoding`, resting on
+/// `assumptions` as [`render`] wrote them) is valid now (A15): `None` when it is not.
+pub(crate) fn proved(
+    encoding: u32,
+    assumptions: &str,
+    active: &[Assumption],
+) -> Option<Vec<String>> {
+    if encoding != alang_smt::ENCODING_VERSION {
+        return None;
+    }
+    let assumed = parse(assumptions)?;
+    assumed
+        .iter()
+        .all(|(n, at)| active.iter().any(|a| a.name == *n && a.at == *at))
+        .then(|| assumption_names(assumed.iter().map(|(n, _)| n.as_str())))
 }
 
 /// `[["name","<hash hex>",idx],…]` (A14).

@@ -6,9 +6,12 @@ mod common;
 use std::time::{Duration, Instant};
 
 use alang_check::prove::{ProveConfig, prove_one};
-use alang_check::{CheckConfig, ProofStatus, Scope, Status, check};
+use alang_check::val::args_json;
+use alang_check::{
+    CheckConfig, CheckResult, Evidence, ProofStatus, Scope, Seed, Status, Val, absorb, check,
+};
 use alang_interp::{Config, Halt};
-use alang_store::{Codebase, MemberRef};
+use alang_store::{Codebase, MemberRef, ModularRecord};
 use common::{cb, cfg};
 
 const SPECS: &str = "(spec append : (forall (a) (-> (List a) (List a) (List a)))
@@ -57,9 +60,6 @@ fn a_caller_is_proved_through_its_callees_interface() {
     assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
     assert_eq!(p.callees, ["append"]);
     assert_eq!(p.method.as_deref(), Some("induction on xs"), "{p:?}");
-    // Task 3 never stores a modular proof (Task 4 adds its table).
-    let rev = c.current_member(alang_store::Kind::Term, "rev").unwrap();
-    assert_eq!(c.proof_record(member(&c, "rev/len"), rev).unwrap(), None);
 }
 
 #[test]
@@ -208,10 +208,10 @@ fn a_char_axiom_holds_only_for_valid_chars() {
     assert!(p.callees.is_empty(), "{p:?}");
 }
 
-#[test]
 /// A smoke test: the halt cuts the attempt short, cancelled and recorded nowhere. With the
 /// slow solver the modular attempt (append's axiom is valid) is the first query, so that is
 /// where the halt lands, but the result would look the same had it landed in the inlined one.
+#[test]
 fn a_halted_modular_attempt_is_cancelled_and_records_nothing() {
     if alang_smt::test_solver().is_none() {
         return;
@@ -397,4 +397,380 @@ fn a_timed_out_fallback_says_what_the_modular_attempt_took_which_is_capped() {
         .unwrap_or_else(|| panic!("{why}"));
     // At least its share less the 50 ms margin (A17), and well short of half the budget.
     assert!((3900..7000).contains(&ms), "{why}");
+}
+
+// Task 4: modular evidence, cached by its query (A9).
+
+/// `n`'s result from a plain `check` (no `prove`): what the cache says, with no solver.
+fn plain(c: &mut Codebase, n: &str) -> CheckResult {
+    check(c, &Scope::Named(n.into()), &CheckConfig::default())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.property == n)
+        .unwrap()
+}
+
+/// The only cached modular proof row.
+fn the_modular_row(c: &Codebase) -> ModularRecord {
+    let mut rows = c.cache_rows().unwrap().modular_proofs;
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    rows.remove(0)
+}
+
+/// `n`'s plain check shows its modular row, not a fresh proof: the row is relabelled first,
+/// and the result carries that label. (A plain check never makes a prover; the process-wide
+/// prover count would race with the other tests in this binary.)
+fn assert_cached(c: &mut Codebase, n: &str) {
+    let row = the_modular_row(c);
+    let marked = ModularRecord {
+        solver: "cached 0".into(),
+        ..row.clone()
+    };
+    c.record_modular_proof(&marked).unwrap();
+    let r = plain(c, n);
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof.unwrap().solver.as_deref(), Some("cached 0"));
+    assert_eq!(the_modular_row(c), marked, "a plain check writes no proof");
+    c.record_modular_proof(&row).unwrap();
+}
+
+/// rev/len proved modularly through append/len-sum, after append/len-sum is proved.
+fn rev_proved_modularly(c: &mut Codebase) {
+    assert_eq!(
+        prove_one(c, "append/len-sum", cfg()).status,
+        ProofStatus::Proved
+    );
+    let p = prove_one(c, "rev/len", generous());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.callees, ["append"], "{p:?}");
+}
+
+#[test]
+fn a_modular_proof_is_stored_by_its_query() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(SPECS);
+    rev_proved_modularly(&mut c);
+    let row = the_modular_row(&c);
+    assert_eq!(
+        (
+            row.prop_name.as_str(),
+            row.method.as_str(),
+            row.callees.as_str()
+        ),
+        ("rev/len", "induction on xs", "[\"append\"]"),
+        "{row:?}"
+    );
+    assert_eq!(row.encoding, alang_smt::ENCODING_VERSION);
+    // Not a V5 row: those are keyed by the implementations, which this proof does not rest on.
+    let rev = c.current_member(alang_store::Kind::Term, "rev").unwrap();
+    assert_eq!(c.proof_record(member(&c, "rev/len"), rev).unwrap(), None);
+    // A plain check shows it from the row (relabelled here so that the label says so).
+    let r = plain(&mut c, "rev/len");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof.unwrap().callees, ["append"]);
+    assert_cached(&mut c, "rev/len");
+    // So do `cached` and `cached_all`.
+    let r = &alang_check::cached(&c, "rev/len").unwrap()[0];
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    let all = alang_check::cached_all(&c).unwrap();
+    let r = all.iter().find(|r| r.property == "rev/len").unwrap();
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+}
+
+#[test]
+fn a_modular_proof_survives_a_reproved_callee_change() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(SPECS);
+    rev_proved_modularly(&mut c);
+    // A different, equivalent append: its own proof is gone, so rev/len drops to sampled.
+    c.update(
+        "append",
+        "(def append (fn (xs ys) (match xs ((Cons x r) (Cons x (append r ys))) ((Nil) ys))))",
+    )
+    .unwrap();
+    let r = plain(&mut c, "rev/len");
+    assert_eq!(r.status, Status::Passed, "{r:?}");
+    assert_eq!(r.evidence, Some(Evidence::Sampled), "{r:?}");
+    // Re-prove append only: rev/len is proved again without a solver call for it.
+    assert_eq!(
+        prove_one(&mut c, "append/len-sum", cfg()).status,
+        ProofStatus::Proved
+    );
+    let r = plain(&mut c, "rev/len");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof.unwrap().callees, ["append"]);
+    assert_cached(&mut c, "rev/len");
+    // Still the one row, from before the change.
+    the_modular_row(&c);
+}
+
+#[test]
+fn a_caller_drops_to_weaker_evidence_when_the_callees_props_fail() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(SPECS);
+    rev_proved_modularly(&mut c);
+    // A wrong append (drops ys): len-sum fails, so it is never re-proved.
+    c.update("append", "(def append (fn (xs ys) xs))").unwrap();
+    let p = prove_one(&mut c, "append/len-sum", cfg());
+    assert_ne!(p.status, ProofStatus::Proved, "{p:?}");
+    let r = plain(&mut c, "rev/len");
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof, None, "{r:?}");
+}
+
+#[test]
+fn a_fallback_proof_depends_on_implementations() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // two/shape needs append's body (len-sum is too weak for it): its proof is V5's, keyed by
+    // the implementations, so unlike a modular proof it does not survive a change to append.
+    let mut c = cb(&format!(
+        "{SPECS}
+(def two (fn (x) (append (Cons x (Nil)) (Cons x (Nil)))))
+(spec two : (-> Int (List Int)) (prop shape (fn (x) (eq (two x) (Cons x (Cons x (Nil)))))))"
+    ));
+    assert_eq!(
+        prove_one(&mut c, "append/len-sum", cfg()).status,
+        ProofStatus::Proved
+    );
+    let p = prove_one(&mut c, "two/shape", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert!(p.callees.is_empty(), "{p:?}");
+    assert!(c.cache_rows().unwrap().modular_proofs.is_empty());
+    let two = c.current_member(alang_store::Kind::Term, "two").unwrap();
+    assert!(
+        c.proof_record(member(&c, "two/shape"), two)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(plain(&mut c, "two/shape").evidence, Some(Evidence::Proved));
+    c.update(
+        "append",
+        "(def append (fn (xs ys) (match xs ((Cons x r) (Cons x (append r ys))) ((Nil) ys))))",
+    )
+    .unwrap();
+    // Re-proving append does not bring it back: it rests on append's old body.
+    assert_eq!(
+        prove_one(&mut c, "append/len-sum", cfg()).status,
+        ProofStatus::Proved
+    );
+    let r = plain(&mut c, "two/shape");
+    assert_eq!(r.status, Status::Passed, "{r:?}");
+    assert_eq!(r.evidence, Some(Evidence::Sampled), "{r:?}");
+    // Proving it again does.
+    let p = prove_one(&mut c, "two/shape", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(plain(&mut c, "two/shape").evidence, Some(Evidence::Proved));
+}
+
+#[test]
+fn proving_with_cached_modular_rows_merges_from_a_snapshot() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(SPECS);
+    assert_eq!(
+        prove_one(&mut c, "append/len-sum", cfg()).status,
+        ProofStatus::Proved
+    );
+    // Proved on a snapshot, as the MCP server checks off its worker (C5b).
+    let mut snap = c.snapshot().unwrap();
+    let before = snap.cache_rows().unwrap();
+    let p = prove_one(&mut snap, "rev/len", generous());
+    assert_eq!(p.callees, ["append"], "{p:?}");
+    let delta = snap.cache_rows().unwrap().since(&before);
+    assert_eq!(delta.modular_proofs.len(), 1, "{delta:#?}");
+    assert!(delta.modular_proofs[0].before.is_none());
+    assert!(c.cache_rows().unwrap().modular_proofs.is_empty());
+    let notes = absorb(&mut c, &delta).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(the_modular_row(&c), delta.modular_proofs[0].after);
+    let r = plain(&mut c, "rev/len");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof.unwrap().callees, ["append"]);
+    // Forgotten on another snapshot (the row's callee proof is gone there, and a re-proof by
+    // another solver failed), the forget merges too.
+    let mut snap = c.snapshot().unwrap();
+    let before = snap.cache_rows().unwrap();
+    snap.forget_modular_proof(delta.modular_proofs[0].after.key)
+        .unwrap();
+    let gone = snap.cache_rows().unwrap().since(&before);
+    assert_eq!(gone.forgotten_modular.len(), 1, "{gone:#?}");
+    absorb(&mut c, &gone).unwrap();
+    assert!(c.cache_rows().unwrap().modular_proofs.is_empty());
+}
+
+#[test]
+fn a_contradicted_modular_proof_is_forgotten() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // `f/one` is false only at 77777, which sampling misses; a (forged) proof row says it was
+    // proved against `f`, so its axiom proves `uses-f` modularly, and that proof is stored.
+    let mut c = cb("(def f (fn (x) (if (eq x 77777) 0 1)))
+(spec f : (-> Int Int) (prop one (fn (x) (eq (f x) 1))))
+(law uses-f (fn (x) (eq (f x) 1)))");
+    let f = c.current_member(alang_store::Kind::Term, "f").unwrap();
+    c.record_proof(&alang_store::ProofRecord {
+        prop: member(&c, "f/one"),
+        implementation: f,
+        method: "smt".into(),
+        solver: "z3 0".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+    })
+    .unwrap();
+    let p = prove_one(&mut c, "uses-f", generous());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.callees, ["f"], "{p:?}");
+    let row = the_modular_row(&c);
+    // Then a failing input is remembered, and a fresh sampling run (a fixed seed) finds it.
+    let uses = member(&c, "uses-f");
+    c.remember_counterexample(uses, &args_json(&[Val::Int(77777)]))
+        .unwrap();
+    let rerun = CheckConfig {
+        seed: Seed::Fixed(1),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::Named("uses-f".into()), &rerun).unwrap();
+    let r = rs.iter().find(|r| r.property == "uses-f").unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    let w = r
+        .warnings
+        .iter()
+        .find(|w| w.code == "check.smt_mismatch")
+        .unwrap_or_else(|| panic!("{r:?}"));
+    assert!(
+        w.message.starts_with("a cached proof (")
+            && w.message
+                .contains("says it holds, but it is false when run at (x = 77777)")
+            && w.message
+                .contains("one of the proofs it rests on (props of f)"),
+        "{w:?}"
+    );
+    assert_eq!(r.proof.as_ref().unwrap().status, ProofStatus::Unknown);
+    // The row is gone, by its key; the callee's (forged) row is not this proof's to forget.
+    assert_eq!(c.modular_proof(row.key).unwrap(), None);
+    assert!(c.proof_record(member(&c, "f/one"), f).unwrap().is_some());
+    let r = plain(&mut c, "uses-f");
+    assert!(r.warnings.is_empty(), "{r:?}");
+    assert_eq!(r.proof, None);
+}
+
+#[test]
+fn another_solvers_modular_proof_is_proved_again_and_relabelled() {
+    let Some(spec) = alang_smt::test_solver() else {
+        return;
+    };
+    let mut c = cb(SPECS);
+    rev_proved_modularly(&mut c);
+    let row = the_modular_row(&c);
+    let other = ModularRecord {
+        solver: "other 0.0.1".into(),
+        ..row.clone()
+    };
+    c.record_modular_proof(&other).unwrap();
+    // Without proving, it counts.
+    assert_eq!(plain(&mut c, "rev/len").evidence, Some(Evidence::Proved));
+    // With proving, it is proved again, modularly, and stored again under the running label,
+    // at the same key: it is not proved again by the next check.
+    let p = prove_one(&mut c, "rev/len", generous());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.callees, ["append"], "{p:?}");
+    let label = alang_smt::Solver::start(&spec).unwrap().label().to_string();
+    assert_eq!(
+        the_modular_row(&c),
+        ModularRecord {
+            solver: label.clone(),
+            ..row
+        }
+    );
+    let p = prove_one(&mut c, "rev/len", generous());
+    assert_eq!(p.solver.as_deref(), Some(label.as_str()), "{p:?}");
+    assert_eq!(p.callees, ["append"], "{p:?}");
+}
+
+#[test]
+fn a_proof_stored_during_a_call_is_seen_by_the_rest_of_it() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // A stray modular row of rev/len makes planning decide rev/len's modular validity, and so
+    // whether append/len-sum is valid, before append/len-sum is proved in the same call. Once it
+    // is, rev/len's attempt must see it: the call's memo is dropped on every store.
+    let mut c = cb(SPECS);
+    c.record_modular_proof(&ModularRecord {
+        key: alang_store::Hash([0; 32]),
+        prop_name: "rev/len".into(),
+        method: "smt".into(),
+        solver: "z3 0".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+        callees: "[]".into(),
+    })
+    .unwrap();
+    let all = CheckConfig {
+        time: Duration::from_secs(180),
+        prove: Some(generous()),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::All, &all).unwrap();
+    let names: Vec<&str> = rs.iter().map(|r| r.property.as_str()).collect();
+    assert_eq!(names, ["append/len-sum", "rev/len"], "{rs:#?}");
+    for r in &rs {
+        let p = r.proof.as_ref().unwrap();
+        assert_eq!(p.status, ProofStatus::Proved, "{r:?}");
+    }
+    assert_eq!(rs[1].proof.as_ref().unwrap().callees, ["append"], "{rs:#?}");
+}
+
+#[test]
+fn a_proof_forgotten_during_a_call_invalidates_the_rest_of_its_modular_proofs() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // `uses-f` is true, and proved modularly through f/one, whose (forged) proof row is wrong:
+    // f/one is false at 77777. A plain check that finds that forgets f/one's row; `uses-f`,
+    // planned before then, must not be shown proved through the axiom that row gave.
+    let mut c = cb("(def f (fn (x) (if (eq x 77777) 0 1)))
+(spec f : (-> Int Int) (prop one (fn (x) (eq (f x) 1))))
+(law uses-f (fn (x) (>= (f x) 0)))");
+    let f = c.current_member(alang_store::Kind::Term, "f").unwrap();
+    let one = member(&c, "f/one");
+    c.record_proof(&alang_store::ProofRecord {
+        prop: one,
+        implementation: f,
+        method: "smt".into(),
+        solver: "z3 0".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+    })
+    .unwrap();
+    let p = prove_one(&mut c, "uses-f", generous());
+    assert_eq!(p.callees, ["f"], "{p:?}");
+    let row = the_modular_row(&c);
+    c.remember_counterexample(one, &args_json(&[Val::Int(77777)]))
+        .unwrap();
+    let rerun = CheckConfig {
+        seed: Seed::Fixed(1),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::All, &rerun).unwrap();
+    let names: Vec<&str> = rs.iter().map(|r| r.property.as_str()).collect();
+    assert_eq!(names, ["f/one", "uses-f"], "{rs:#?}");
+    assert_eq!(rs[0].status, Status::Failed, "{rs:#?}");
+    assert!(c.proof_record(one, f).unwrap().is_none());
+    assert_eq!(rs[1].status, Status::Passed, "{rs:#?}");
+    assert_eq!(rs[1].evidence, Some(Evidence::Sampled), "{rs:#?}");
+    assert_eq!(rs[1].proof, None, "{rs:#?}");
+    // Not valid now, but not contradicted: the row stays, for when f/one is proved again.
+    assert_eq!(c.modular_proof(row.key).unwrap(), Some(row));
 }

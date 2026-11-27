@@ -2,7 +2,9 @@
 //! the merge forgets the contradicted proof (A16), whichever was merged first.
 
 use alang_check::{Status, absorb, cached};
-use alang_store::{CacheDelta, CheckRecord, Codebase, MemberRef, ProofRecord, Written};
+use alang_store::{
+    CacheDelta, CheckRecord, Codebase, Hash, MemberRef, ModularRecord, ProofRecord, Written,
+};
 
 const LAW: &str = "(law refl (fn (n) (eq n n)))";
 
@@ -101,4 +103,48 @@ fn a_proof_does_not_displace_a_concurrently_merged_refutation() {
     };
     absorb(&mut cb, &delta).unwrap();
     assert_failure_kept(&cb, p);
+}
+
+#[test]
+fn a_modular_proof_merged_next_to_a_refutation_is_forgotten() {
+    // V6 A9: a modular row is keyed by its query, so it is matched to the refuted property by
+    // name. A row of another property stays.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{LAW}\n(law other (fn (n) (eq (+ n 0) n)))"))
+        .unwrap();
+    let p = law(&cb);
+    cb.record_check(&refuted(p)).unwrap();
+    let row = |k: u8, name: &str| ModularRecord {
+        key: Hash([k; 32]),
+        prop_name: name.into(),
+        method: "smt".into(),
+        solver: "z3 test".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+        callees: "[\"f\"]".into(),
+    };
+    let delta = CacheDelta {
+        checks: vec![Written {
+            before: None,
+            after: pass(p),
+        }],
+        modular_proofs: vec![
+            Written {
+                before: None,
+                after: row(1, "refl"),
+            },
+            Written {
+                before: None,
+                after: row(2, "other"),
+            },
+        ],
+        ..CacheDelta::default()
+    };
+    absorb(&mut cb, &delta).unwrap();
+    assert_eq!(cb.check_record(p, None).unwrap(), Some(refuted(p)));
+    assert_eq!(cb.modular_proof(Hash([1; 32])).unwrap(), None);
+    assert_eq!(
+        cb.modular_proof(Hash([2; 32])).unwrap(),
+        Some(row(2, "other"))
+    );
 }

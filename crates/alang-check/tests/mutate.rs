@@ -147,6 +147,11 @@ fn boolean_string_arithmetic_and_not_operators() {
             .any(|l| l.starts_with("lit.bytes f/body/fn-body/else")),
         "{ls:#?}"
     );
+    assert_eq!(
+        ls.iter().filter(|l| l.starts_with("lit.bytes ")).count(),
+        2,
+        "{ls:#?}"
+    );
     let (env, d) = setup("(def t true)");
     assert_eq!(lines(&mutants(&env, &d)), ["lit.bool t/body false"]);
 }

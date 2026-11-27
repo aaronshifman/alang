@@ -1127,6 +1127,9 @@ fn bytes_builtins_match_the_interpreter() {
     }
     lines.push("(bytes-from-array (array-new 2 255))".into());
     lines.push("(bytes-from-array (array-new 0 255))".into());
+    // A sequence cut across an append joins up: `(Some "€")`, then one that stays invalid.
+    lines.push(r#"(bytes->string (bytes-append #x"e282" #x"ac"))"#.into());
+    lines.push(r#"(bytes->string (bytes-append #x"f09f98" #x"41"))"#.into());
     same_results(&lines);
 }
 

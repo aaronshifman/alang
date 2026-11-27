@@ -459,6 +459,35 @@ fn bytes_file_io() {
         val("", &format!(r#"(write-file-bytes {nul} #x"00")"#)),
         nul_err
     );
+    assert_eq!(
+        val("", r#"(write-file-bytes "/nonexistent/dir/x" #x"")"#),
+        "(Err (NotFound))"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn bytes_file_io_permission_denied() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("alang-rfbp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("ro.bin");
+    std::fs::write(&f, [0u8]).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&f).is_ok() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return; // running as root
+    }
+    let p = f.to_str().unwrap();
+    assert_eq!(
+        val("", &format!("(read-file-bytes {p:?})")),
+        "(Err (PermissionDenied))"
+    );
+    assert_eq!(
+        val("", &format!(r#"(write-file-bytes {p:?} #x"01")"#)),
+        "(Err (PermissionDenied))"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

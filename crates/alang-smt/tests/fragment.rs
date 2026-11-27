@@ -89,6 +89,7 @@ fn other_syntax_reasons() {
     assert_eq!(why("p3"), "uses a polymorphic let in p3");
     assert_eq!(why("p4"), "uses `int->char` in p4");
     assert_eq!(why("p5"), "uses Float in p5");
+    // p7 reaches the Bytes literal; p8's Bytes parameter is refused by its type first.
     assert_eq!(why("p7"), "uses Bytes in p7");
     assert_eq!(why("p8"), "uses Bytes in p8");
     assert!(attempt(&c, "p6").is_ok());

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::rc::Rc;
 
 use alang_lower::{
@@ -19,7 +20,9 @@ use crate::heap::{Heap, Obj, Sock};
 use crate::net::{self, NetErr};
 use crate::os::{self, IoErr};
 use crate::structural;
-use crate::tasks::{Clock, Dir, Group, GroupId, Key, Rng, Task, TaskId, Then, Unwind, Wait};
+use crate::tasks::{
+    Clock, Connecting, Dir, Group, GroupId, Key, Rng, State, Task, TaskId, Then, Unwind, Wait,
+};
 use crate::value::{Decoded, Word};
 
 /// The 63 bits of an Int, as a two's-complement pattern.
@@ -432,6 +435,9 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) max_tasks: usize,
     /// The most sockets open at once (N4 plan A19).
     pub(crate) max_sockets: usize,
+    /// Some task has parked on a socket in this run: only then does `schedule` look for
+    /// socket waiters (N4 plan A18).
+    pub(crate) net_parked: bool,
     /// `alang_lower::liveness` of each function unwinding has met, for `owned_at`.
     pub(crate) liveness: HashMap<FunId, Rc<Vec<BTreeSet<Var>>>>,
     /// The serial the next frame gets.
@@ -510,6 +516,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             live: 0,
             max_tasks: config.max_tasks,
             max_sockets: config.max_sockets,
+            net_parked: false,
             liveness: HashMap::new(),
             next_serial: 0,
             guard: config.splice.then_some(Guard::Splice),
@@ -1936,7 +1943,7 @@ impl<'p> Machine<'p, '_, '_> {
             Exit => return Ok(PrimResult::Exit(self.int(a[0])?)),
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
             NetResolve | TcpConnect | TcpListen | TcpAccept | TcpRead | TcpWrite | TcpShutdown
-            | TcpClose | ListenerClose | ConnAddrs | ListenerAddr => self.net_prim(p, a)?,
+            | TcpClose | ListenerClose | ConnAddrs | ListenerAddr => return self.net_prim(p, a),
         };
         Ok(if p.yields() {
             PrimResult::Yield(v)
@@ -1948,9 +1955,9 @@ impl<'p> Machine<'p, '_, '_> {
 
 /// The network builtins (N4). The OS side is `crate::net`; the sockets live in `Heap.socks`.
 impl Machine<'_, '_, '_> {
-    fn net_prim(&mut self, p: Prim, a: &[Word]) -> Result<Word, Fault> {
+    fn net_prim(&mut self, p: Prim, a: &[Word]) -> Result<PrimResult, Fault> {
         use Prim::*;
-        Ok(match p {
+        let v = match p {
             NetResolve => {
                 let host = self.str(a[0])?.to_string();
                 let r = net::resolve(&host).map(|ips| {
@@ -1967,7 +1974,7 @@ impl Machine<'_, '_, '_> {
                 let port = self.port(a[1])?;
                 let ips = match net::resolve(&host) {
                     Ok(ips) => ips,
-                    Err(e) => return Ok(self.net_result(Err(e))),
+                    Err(e) => return Ok(PrimResult::Yield(self.net_result(Err(e)))),
                 };
                 // The limit is checked just before a socket is made: a bad host is still
                 // HostNotFound at the limit.
@@ -2004,21 +2011,202 @@ impl Machine<'_, '_, '_> {
                 let local = self.heap.sock(id).ok_or_else(freed_socket)?.local;
                 self.addr_pair(local)
             }
-            TcpConnect => {
-                self.str(a[0])?;
-                self.port(a[1])?;
-                return Err(Fault::internal("tcp-connect lands in N4 Task 2"));
+            TcpConnect => return self.tcp_connect(a[0], a[1]),
+            TcpAccept => {
+                let id = self.sock_of(a[0], true)?;
+                match self.open_sock(id, Some(Dir::Read))? {
+                    Err(e) => self.net_result(Err(e)),
+                    Ok(()) => {
+                        self.sock_room()?;
+                        let r = self.heap.sock(id).and_then(|s| s.socket.as_ref());
+                        match r.ok_or_else(freed_socket)?.accept() {
+                            Ok((s, _)) => {
+                                let r = accepted(s).map(|s| {
+                                    let id = self.heap.add_sock(s);
+                                    self.heap.alloc(Obj::Conn(id))
+                                });
+                                self.net_result(r)
+                            }
+                            Err(e) if again(&e) => return Ok(park(id, Dir::Read, "tcp-accept")),
+                            Err(e) => self.net_result(Err(e.into())),
+                        }
+                    }
+                }
             }
             TcpRead => {
-                self.sock_of(a[0], false)?;
-                self.read_size(a[1])?;
-                return Err(Fault::internal("tcp-read lands in N4 Task 2"));
+                let id = self.sock_of(a[0], false)?;
+                let n = self.read_size(a[1])?;
+                match self.open_sock(id, Some(Dir::Read))? {
+                    Err(e) => self.net_result(Err(e)),
+                    Ok(()) => {
+                        let s = self.heap.sock(id).and_then(|s| s.socket.as_ref());
+                        let mut s = s.ok_or_else(freed_socket)?;
+                        let mut buf = vec![0u8; n];
+                        let r = loop {
+                            match std::io::Read::read(&mut s, &mut buf) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                                r => break r,
+                            }
+                        };
+                        match r {
+                            Ok(k) => {
+                                buf.truncate(k);
+                                let b = self.heap.alloc(Obj::Bytes(buf));
+                                self.net_result(Ok(b))
+                            }
+                            Err(e) if again(&e) => return Ok(park(id, Dir::Read, "tcp-read")),
+                            Err(e) => self.net_result(Err(e.into())),
+                        }
+                    }
+                }
             }
-            TcpAccept | TcpWrite | TcpShutdown => {
-                return Err(Fault::internal(format!("{} lands in N4 Task 2", p.name())));
+            TcpWrite => {
+                let id = self.sock_of(a[0], false)?;
+                match self.open_sock(id, Some(Dir::Write))? {
+                    Err(e) => self.net_result(Err(e)),
+                    Ok(()) => {
+                        let mut off = self.task().write_off.unwrap_or(0);
+                        let buf = self.bytes(a[1])?;
+                        let s = self.heap.sock(id).and_then(|s| s.socket.as_ref());
+                        let s = s.ok_or_else(freed_socket)?;
+                        // Ok(true): all sent; Ok(false): the buffer is full, park.
+                        let r: Result<bool, NetErr> = loop {
+                            if off >= buf.len() {
+                                break Ok(true);
+                            }
+                            match send(s, &buf[off..]) {
+                                Ok(0) => break Ok(false),
+                                Ok(k) => off += k,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                                Err(e) if again(&e) => break Ok(false),
+                                Err(e) => break Err(e.into()),
+                            }
+                        };
+                        match r {
+                            Ok(false) => {
+                                self.task_mut().write_off = Some(off);
+                                return Ok(park(id, Dir::Write, "tcp-write"));
+                            }
+                            Ok(true) => {
+                                self.task_mut().write_off = None;
+                                self.net_result(Ok(Word::UNIT))
+                            }
+                            Err(e) => {
+                                self.task_mut().write_off = None;
+                                self.net_result(Err(e))
+                            }
+                        }
+                    }
+                }
+            }
+            TcpShutdown => {
+                let id = self.sock_of(a[0], false)?;
+                let r = self.open_sock(id, None)?.and_then(|()| {
+                    let s = self.heap.sock(id).and_then(|s| s.socket.as_ref());
+                    let s = s.ok_or_else(|| NetErr::Other("a freed socket".into()))?;
+                    s.shutdown(std::net::Shutdown::Write)?;
+                    Ok(Word::UNIT)
+                });
+                self.net_result(r)
             }
             _ => return Err(Fault::internal("not a network primitive")),
+        };
+        Ok(if p.yields() {
+            PrimResult::Yield(v)
+        } else {
+            PrimResult::Value(v)
         })
+    }
+
+    /// Whether operation `dir` (`None`: one that takes no slot, `tcp-shutdown`) may use socket
+    /// `id`: `Closed` once it is closed, `Busy` while another task's operation is parked on
+    /// the slot (plan A14, A15). The waiters list may be stale, so the tasks' states decide.
+    fn open_sock(&self, id: u32, dir: Option<Dir>) -> Result<Result<(), NetErr>, Fault> {
+        let s = self.heap.sock(id).ok_or_else(freed_socket)?;
+        if s.socket.is_none() {
+            return Ok(Err(NetErr::Closed));
+        }
+        let Some(dir) = dir else { return Ok(Ok(())) };
+        let key = Key::Sock(id, dir);
+        let busy = self.waiters.get(&key).is_some_and(|ts| {
+            ts.iter().any(|&t| {
+                t != self.cur
+                    && matches!(self.tasks[t as usize].state, State::Parked(w) if w.key() == key)
+            })
+        });
+        Ok(if busy { Err(NetErr::Busy) } else { Ok(()) })
+    }
+
+    /// `tcp-connect` (plan A13): tries each resolved address in order, parking on a connect
+    /// in progress (`Task.connecting` owns its socket meanwhile, A15). The first success wins;
+    /// if every address fails, the last error.
+    fn tcp_connect(&mut self, host: Word, port: Word) -> Result<PrimResult, Fault> {
+        let host = self.str(host)?.to_string();
+        let port = self.port(port)?;
+        let (mut rest, mut last) = match self.task_mut().connecting.take() {
+            // Woken: the connect finished, failed, or (a spurious wake) is still in progress.
+            Some(c) => {
+                let s = self.heap.sock(c.id).and_then(|s| s.socket.as_ref());
+                let s = s.ok_or_else(|| Fault::internal("a connect lost its socket"))?;
+                match net::finish_connect(s).and_then(|done| Ok((done, conn_addrs(s)?))) {
+                    Ok((false, _)) => {
+                        let id = c.id;
+                        self.task_mut().connecting = Some(c);
+                        return Ok(park(id, Dir::Write, "tcp-connect"));
+                    }
+                    Ok((true, (local, peer))) => {
+                        let e = self.heap.sock_mut(c.id).ok_or_else(freed_socket)?;
+                        e.local = local;
+                        e.peer = Some(peer);
+                        let w = self.heap.alloc(Obj::Conn(c.id));
+                        let w = self.net_result(Ok(w));
+                        return Ok(PrimResult::Yield(w));
+                    }
+                    Err(e) => {
+                        self.heap.drop_sock(c.id);
+                        (c.rest, Some(e))
+                    }
+                }
+            }
+            None => match net::resolve(&host) {
+                Ok(ips) => {
+                    let addrs = ips.into_iter().map(|ip| SocketAddr::new(ip, port));
+                    (addrs.collect(), None)
+                }
+                Err(e) => {
+                    let w = self.net_result(Err(e));
+                    return Ok(PrimResult::Yield(w));
+                }
+            },
+        };
+        while !rest.is_empty() {
+            let addr = rest.remove(0);
+            self.sock_room()?;
+            match net::start_connect(addr) {
+                Ok(net::Connect::Done(s)) => match conn_addrs(&s) {
+                    Ok((local, peer)) => {
+                        let id = self.heap.add_sock(Sock {
+                            socket: Some(s),
+                            local,
+                            peer: Some(peer),
+                        });
+                        let w = self.heap.alloc(Obj::Conn(id));
+                        let w = self.net_result(Ok(w));
+                        return Ok(PrimResult::Yield(w));
+                    }
+                    Err(e) => last = Some(e),
+                },
+                Ok(net::Connect::Pending(s)) => {
+                    let id = self.heap.add_sock(Sock::connecting(s));
+                    self.task_mut().connecting = Some(Connecting { id, rest });
+                    return Ok(park(id, Dir::Write, "tcp-connect"));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        let e = last.unwrap_or(NetErr::HostNotFound);
+        let w = self.net_result(Err(e));
+        Ok(PrimResult::Yield(w))
     }
 
     /// The prelude's NetError for `e` (plan A1).
@@ -2106,6 +2294,48 @@ impl Machine<'_, '_, '_> {
 
 fn freed_socket() -> Fault {
     Fault::internal("a socket object outlived its entry")
+}
+
+/// Parks the current task until socket `id` is ready for `dir`; the statement runs again.
+fn park(id: u32, dir: Dir, what: &'static str) -> PrimResult {
+    PrimResult::Park(Wait::Retry(Key::Sock(id, dir), what))
+}
+
+/// The socket isn't ready: park and try again.
+fn again(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock
+}
+
+/// A connected socket's local and peer addresses.
+fn conn_addrs(s: &socket2::Socket) -> Result<(SocketAddr, SocketAddr), NetErr> {
+    let local = net::local_addr(s)?;
+    let peer = s
+        .peer_addr()?
+        .as_socket()
+        .ok_or_else(|| NetErr::Other("the peer has no IP address".into()))?;
+    Ok((local, peer))
+}
+
+/// The entry of a freshly accepted connection: non-blocking, with its addresses. On Apple
+/// platforms it inherits the listener's `SO_NOSIGPIPE` (plan A13).
+fn accepted(s: socket2::Socket) -> Result<Sock, NetErr> {
+    s.set_nonblocking(true)?;
+    let (local, peer) = conn_addrs(&s)?;
+    Ok(Sock {
+        socket: Some(s),
+        local,
+        peer: Some(peer),
+    })
+}
+
+/// Sends what the socket buffer takes. On Linux, `MSG_NOSIGNAL`: a write to a reset
+/// connection is `EPIPE`, not a signal (plan A13); Apple sockets have `SO_NOSIGPIPE`.
+fn send(s: &socket2::Socket, buf: &[u8]) -> std::io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::MSG_NOSIGNAL;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = 0;
+    s.send_with_flags(buf, flags)
 }
 
 /// Handlers and continuations (V7 H28): `handle`, `perform`, and calls of function values,

@@ -1,10 +1,11 @@
 //! Switching between tasks: parking, waking, timers and choosing who runs next (spec §7.1).
 
+use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 
 use crate::budget::Fault;
 use crate::machine::{DropAt, Machine, Step};
-use crate::tasks::{GroupId, Key, State, Task, TaskId, Unwind, Wait};
+use crate::tasks::{Dir, GroupId, Key, State, Task, TaskId, Unwind, Wait};
 
 impl Machine<'_, '_, '_> {
     pub(crate) fn task(&self) -> &Task {
@@ -70,6 +71,9 @@ impl Machine<'_, '_, '_> {
             Wait::Group(_) | Wait::Drain(_) | Wait::Orphans => {}
         }
         let key = w.key();
+        if matches!(key, Key::Sock(..)) {
+            self.net_parked = true;
+        }
         if key != Key::Timer {
             self.waiters.entry(key).or_default().push(self.cur);
         }
@@ -173,8 +177,18 @@ impl Machine<'_, '_, '_> {
     /// Chooses the next task, with the seeded generator, and switches to it. When none is
     /// runnable, one late timer fires, then time moves to the next timer of either kind; with
     /// no timer at all, every task is blocked.
+    ///
+    /// While a task waits on a socket (N4 plan A18), the sockets are polled: without waiting
+    /// when some task can run, otherwise in slices of at most 50 ms until a timer is due, the
+    /// run is halted or its deadline passes. Waiting on the network is not a deadlock, and the
+    /// virtual clock follows real time meanwhile (`Clock::net_tick`).
     pub(crate) fn schedule(&mut self) -> Result<(), Fault> {
         loop {
+            let net = self.net_parked && self.net_waiting();
+            self.clock.net_tick(net);
+            if net && !self.runnable.is_empty() {
+                self.poll_net(0)?;
+            }
             self.fire_timers();
             if self.clock.is_real() {
                 // R10 holds on the virtual clock only. On the real one, time passes while tasks
@@ -194,11 +208,92 @@ impl Machine<'_, '_, '_> {
                 .flatten()
                 .map(|e| e.0)
                 .min();
+            if net {
+                // Time passes for real while a task waits on the network (spec §4.2).
+                let left = self.budget.remaining().as_millis() as u64;
+                let slice = next
+                    .map(|at| at.saturating_sub(self.clock.now()))
+                    .unwrap_or(50)
+                    .min(50)
+                    .min(left);
+                self.budget.poll()?;
+                self.poll_net(slice)?;
+                continue;
+            }
             let Some(at) = next else {
                 return Err(self.deadlock());
             };
             self.wait_until(at)?;
         }
+    }
+
+    /// Whether some task waits on a socket. A waited-on socket that is closed (or gone) wakes
+    /// its waiters at once: the operation runs again and finds it closed.
+    fn net_waiting(&mut self) -> bool {
+        let (fds, dead) = self.sock_waits();
+        for k in dead {
+            self.wake(k);
+        }
+        !fds.is_empty()
+    }
+
+    /// The open sockets some task waits on, with the keys to wake (plan A18), and the keys of
+    /// waited-on sockets that have no descriptor.
+    fn sock_waits(&self) -> (Vec<(RawFd, Key)>, Vec<Key>) {
+        let (mut fds, mut dead) = (Vec::new(), Vec::new());
+        for (&key, ts) in &self.waiters {
+            let Key::Sock(id, _) = key else { continue };
+            let parked = ts.iter().any(
+                |&t| matches!(self.tasks[t as usize].state, State::Parked(w) if w.key() == key),
+            );
+            if !parked {
+                continue;
+            }
+            match self.heap.sock(id).and_then(|s| s.socket.as_ref()) {
+                Some(s) => fds.push((s.as_raw_fd(), key)),
+                None => dead.push(key),
+            }
+        }
+        (fds, dead)
+    }
+
+    /// Polls the waited-on sockets for up to `ms` and wakes the ready ones. `ms = 0` checks
+    /// without waiting.
+    fn poll_net(&mut self, ms: u64) -> Result<(), Fault> {
+        let (fds, dead) = self.sock_waits();
+        for k in dead {
+            self.wake(k);
+        }
+        if fds.is_empty() {
+            return Ok(());
+        }
+        let mut pfds: Vec<libc::pollfd> = fds
+            .iter()
+            .map(|&(fd, key)| libc::pollfd {
+                fd,
+                events: match key {
+                    Key::Sock(_, Dir::Write) => libc::POLLOUT,
+                    _ => libc::POLLIN,
+                },
+                revents: 0,
+            })
+            .collect();
+        let timeout = ms.min(i32::MAX as u64) as libc::c_int;
+        // SAFETY: `pfds` is a live, exclusively borrowed array of `pfds.len()` pollfds.
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(());
+            }
+            return Err(Fault::internal(format!("poll failed: {e}")));
+        }
+        for (p, &(_, key)) in pfds.iter().zip(&fds) {
+            if p.revents != 0 {
+                self.wake(key);
+            }
+        }
+        Ok(())
     }
 
     /// Lets time pass until `at`: the virtual clock jumps; the real one sleeps, but not past the

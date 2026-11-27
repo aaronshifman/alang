@@ -138,7 +138,9 @@ pub fn finish_connect(s: &Socket) -> Result<bool, NetErr> {
     match s.peer_addr() {
         Ok(_) => Ok(true),
         Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => Ok(false),
-        Err(e) => Err(e.into()),
+        // The connect can fail between the two calls: macOS then says EINVAL here, and the
+        // real error is in SO_ERROR.
+        Err(e) => Err(s.take_error()?.unwrap_or(e).into()),
     }
 }
 

@@ -31,9 +31,15 @@ impl Machine<'_, '_, '_> {
         let t = self.task_mut();
         t.unwinding = Some(u);
         t.sleep_until = None;
+        t.write_off = None;
+        let connecting = t.connecting.take();
         if let Some(at) = t.timer.take() {
             self.timers.remove(&(at, me));
             self.deadlines.remove(&(at, me));
+        }
+        // A connect in progress owns its socket (N4 plan A15): unwinding closes it.
+        if let Some(c) = connecting {
+            self.heap.drop_sock(c.id);
         }
         self.leave_channel(me);
     }

@@ -195,6 +195,19 @@ pub(crate) struct Task {
     pub drops: Vec<DropMark>,
     /// The ids of dropped continuations this task captured, to run at its next drop point.
     pub pending_drops: Vec<u32>,
+    /// A `tcp-connect` in progress (N4 plan A15): it owns its socket entry until it succeeds.
+    pub connecting: Option<Connecting>,
+    /// How much of a parked `tcp-write`'s bytes are sent (plan A15).
+    pub write_off: Option<usize>,
+}
+
+/// A `tcp-connect` parked while its socket connects.
+pub(crate) struct Connecting {
+    /// The connecting socket's `Heap.socks` entry, which no object refers to (plan A17).
+    pub id: u32,
+    /// The addresses still to try, in order, if this one fails. (An earlier address's error
+    /// isn't kept: this one's outcome replaces it.)
+    pub rest: Vec<std::net::SocketAddr>,
 }
 
 impl Task {
@@ -216,6 +229,8 @@ impl Task {
             receiving: None,
             drops: Vec::new(),
             pending_drops: Vec::new(),
+            connecting: None,
+            write_off: None,
         }
     }
 }
@@ -247,6 +262,9 @@ pub(crate) struct Clock {
     virt: u64,
     /// Wall time when the run started: the virtual clock's epoch (C2 plan, R12).
     epoch: i64,
+    /// While a task waits on the network, the real instant the virtual clock last caught up
+    /// with (N4 plan A18).
+    net_mark: Option<Instant>,
 }
 
 impl Clock {
@@ -256,6 +274,7 @@ impl Clock {
             start: Instant::now(),
             virt: 0,
             epoch: os::wall_ms(),
+            net_mark: None,
         }
     }
 
@@ -286,6 +305,26 @@ impl Clock {
     /// virtual clock stands still while paused anyway.
     pub fn shift(&mut self, d: Duration) {
         self.start = self.start.checked_add(d).unwrap_or(self.start);
+        if let Some(m) = self.net_mark {
+            self.net_mark = Some(m.checked_add(d).unwrap_or(m));
+        }
+    }
+
+    /// While a task waits on the network the virtual clock follows real time (spec §4.2, plan
+    /// A18): it advances by the whole milliseconds elapsed since the mark. Otherwise it jumps
+    /// between deadlines as before. The real clock is unaffected.
+    pub fn net_tick(&mut self, waiting: bool) {
+        if self.real || !waiting {
+            self.net_mark = None;
+            return;
+        }
+        let now = Instant::now();
+        let mark = *self.net_mark.get_or_insert(now);
+        let ms = now.saturating_duration_since(mark).as_millis() as u64;
+        if ms > 0 {
+            self.virt = self.virt.saturating_add(ms).min(INT_MAX as u64);
+            self.net_mark = Some(mark + Duration::from_millis(ms));
+        }
     }
 
     /// Moves the virtual clock forward to `t`, but not past `INT_MAX`.

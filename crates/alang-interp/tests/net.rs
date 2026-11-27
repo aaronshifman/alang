@@ -145,3 +145,208 @@ fn a_bad_host_is_not_found_even_at_the_socket_limit() {
     let ds = eval(&c, "(tcp-listen \"127.0.0.1\" 0)", &cfg).unwrap_err();
     assert_eq!(ds[0].code, "eval.too_many_sockets", "{ds:#?}");
 }
+
+// ---- Task 2: the parking operations ----
+
+/// An echo server on port 0 that serves one connection, and helpers.
+const ECHO: &str = "\
+(def port-of (fn (l) (match (listener-addr l) ((Pair h p) p))))\n\
+(def echo-one (fn (l) (match (tcp-accept l) ((Err e) unit) ((Ok c) (echo-loop c)))))\n\
+(def echo-loop (fn (c) (match (tcp-read c 4096) ((Err e) unit) ((Ok b) (if (eq (bytes-length b) 0) (let ((x (tcp-shutdown c))) unit) (match (tcp-write c b) ((Ok u) (echo-loop c)) ((Err e) unit)))))))\n\
+(def read-all (fn (c acc) (match (tcp-read c 4096) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok acc) (read-all c (bytes-append acc b)))))))\n\
+(def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))\n\
+(def count-all (fn (c n) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok n) (count-all c (+ n (bytes-length b))))))))\n\
+(def dbl (fn (b n) (if (eq n 0) b (dbl (bytes-append b b) (- n 1)))))\n";
+
+/// Binds `l` to a listener, `c` to a client conn and `sc` to the server side of it.
+const PAIR: &str = "(l (ok (tcp-listen \"127.0.0.1\" 0))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (sc (ok (tcp-accept l)))";
+
+fn seeds(src: &str, want: &str) {
+    for seed in 0..5 {
+        assert_eq!(value_with(ECHO, src, seed), want, "seed {seed}: {src}");
+    }
+}
+
+fn fault_with(defs: &str, src: &str, cfg: &Config) -> String {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(defs).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    match eval(&c, src, cfg) {
+        Err(ds) => ds[0].code.clone(),
+        Ok(e) => panic!("{src}: {:?}", e.outcome),
+    }
+}
+
+#[test]
+fn echo_with_half_close() {
+    seeds(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write c #x\"68656c6c6f\"))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
+        "(Ok #x\"68656c6c6f\")",
+    );
+}
+
+#[test]
+fn a_large_write_parks_and_keeps_its_progress() {
+    // 2 MiB is more than a loopback socket buffers, so the write parks part-way.
+    seeds(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (count-all (ok (tcp-accept l)) 0)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write c (dbl #x\"61\" 21)))) (h (ok (tcp-shutdown c)))) (await t))))",
+        "(Ok 2097152)",
+    );
+}
+
+#[test]
+fn a_peer_close_reads_as_eof() {
+    seeds(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (match (tcp-accept l) ((Ok c) (tcp-close c)) ((Err e) unit))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (tcp-read c 10))))",
+        "(Ok #x\"\")",
+    );
+}
+
+#[test]
+fn connecting_to_a_closed_port_is_refused() {
+    assert_eq!(
+        value_with(
+            ECHO,
+            "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (p (port-of l)) (u (listener-close l))) (tcp-connect \"127.0.0.1\" p))",
+            0
+        ),
+        "(Err (Refused))"
+    );
+}
+
+#[test]
+fn connecting_to_no_such_host_is_host_not_found() {
+    assert_eq!(
+        value("(tcp-connect \"no such host\" 80)"),
+        "(Err (HostNotFound))"
+    );
+}
+
+#[test]
+fn a_second_reader_is_busy_but_a_writer_is_not() {
+    seeds(
+        &format!(
+            "(scope (fn (s) (let ({PAIR} (a (spawn s (fn () (tcp-read sc 10)))) (u (sleep 50)) (b (tcp-read sc 10)) (w (tcp-write sc #x\"02\")) (x (ok (tcp-write c #x\"01\")))) (Pair b (Pair w (await a))))))"
+        ),
+        "(Pair (Err (Busy)) (Pair (Ok unit) (Ok #x\"01\")))",
+    );
+}
+
+#[test]
+fn a_second_accepter_is_busy() {
+    seeds(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (spawn s (fn () (match (tcp-accept l) ((Ok c) true) ((Err e) false))))) (u (sleep 50)) (b (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (Pair b (await a)))))",
+        "(Pair \"(Busy)\" true)",
+    );
+}
+
+#[test]
+fn closing_under_a_parked_read_says_closed() {
+    seeds(
+        &format!(
+            "(scope (fn (s) (let ({PAIR} (a (spawn s (fn () (tcp-read sc 10)))) (u (sleep 50)) (x (tcp-close sc)) (r (await a)) (w (tcp-write sc #x\"01\")) (v (tcp-close c))) (Pair r w))))"
+        ),
+        "(Pair (Err (Closed)) (Err (Closed)))",
+    );
+}
+
+#[test]
+fn closing_under_a_parked_accept_says_closed() {
+    seeds(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (spawn s (fn () (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e)))))) (u (sleep 50)) (x (listener-close l)) (r (await a)) (b (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e))))) (Pair r b))))",
+        "(Pair \"(Closed)\" \"(Closed)\")",
+    );
+}
+
+#[test]
+fn cancelling_a_parked_read_leaves_the_conn_usable() {
+    seeds(
+        &format!(
+            "(let ({PAIR} (r (timeout 100 (fn () (tcp-read sc 10)))) (w (ok (tcp-write c #x\"01\")))) (Pair r (tcp-read sc 10)))"
+        ),
+        "(Pair (None) (Ok #x\"01\"))",
+    );
+}
+
+#[test]
+fn cancelling_a_parked_accept_leaves_the_listener_usable() {
+    seeds(
+        "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (r (timeout 100 (fn () (match (tcp-accept l) ((Ok c) true) ((Err e) false))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (match (tcp-accept l) ((Ok x) true) ((Err e) false))) (v (tcp-close c))) (Pair r a))",
+        "(Pair (None) true)",
+    );
+}
+
+#[test]
+fn a_dropped_conn_reads_as_eof() {
+    seeds(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (let ((c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) unit)))) (sc (ok (tcp-accept l)))) (tcp-read sc 10))))",
+        "(Ok #x\"\")",
+    );
+}
+
+#[test]
+fn the_virtual_clock_follows_real_time_while_a_task_waits_on_the_network() {
+    let src = format!(
+        "(let ({PAIR} (t0 (now-ms)) (r (timeout 300 (fn () (tcp-read sc 10)))) (t1 (now-ms)) (v (tcp-close c))) (Pair r (>= (- t1 t0) 300)))"
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(value_with(ECHO, &src, 0), "(Pair (None) true)");
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(250) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+}
+
+#[test]
+fn sockets_close_when_the_eval_ends() {
+    use std::io::Read;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let v = value(&format!("(tcp-connect \"127.0.0.1\" {port})"));
+    assert!(
+        v.starts_with("(Ok <conn 127.0.0.1:") && v.ends_with(&format!(" -> 127.0.0.1:{port}>)")),
+        "{v}"
+    );
+    let (mut s, _) = l.accept().unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf)
+        .expect("the eval's socket was closed when it ended");
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn too_many_sockets_fault() {
+    let four = Config {
+        max_sockets: 4,
+        ..cfg(0)
+    };
+    let listen = "(ok (tcp-listen \"127.0.0.1\" 0))";
+    let src = format!(
+        "(let ((a {listen}) (b {listen}) (c {listen}) (d {listen}) (e {listen})) (Pair (Pair a b) (Pair (Pair c d) e)))"
+    );
+    assert_eq!(fault_with(ECHO, &src, &four), "eval.too_many_sockets");
+    // A connect and an accept count too.
+    let two = Config {
+        max_sockets: 2,
+        ..cfg(0)
+    };
+    let src = "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (sc (tcp-accept l))) (Pair c sc))";
+    assert_eq!(fault_with(ECHO, src, &two), "eval.too_many_sockets");
+    let one = Config {
+        max_sockets: 1,
+        ..cfg(0)
+    };
+    let src = "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (c (tcp-connect \"127.0.0.1\" (port-of l)))) (Pair l c))";
+    assert_eq!(fault_with(ECHO, src, &one), "eval.too_many_sockets");
+}
+
+#[test]
+fn bad_read_sizes_fault() {
+    for n in ["0", "1048577"] {
+        let src = format!(
+            "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (r (tcp-read c {n}))) (Pair l r))"
+        );
+        assert_eq!(fault_with(ECHO, &src, &cfg(0)), "net.bad_size", "{n}");
+    }
+}

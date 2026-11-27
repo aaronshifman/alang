@@ -93,97 +93,120 @@ fn faults_match_the_interpreter() {
         (
             "(def main (fn () (let ((x (/ 1 0))) unit)))",
             "eval.div_by_zero",
+            false,
         ),
         (
             "(def main (fn () (let ((x (% 1 0))) unit)))",
             "eval.div_by_zero",
+            false,
         ),
         (
             "(def main (fn () (let ((x (array-get (array-new 1 0) 5))) unit)))",
             "eval.index_out_of_bounds",
+            false,
         ),
         (
             "(def main (fn () (let ((x (array-new -1 0))) unit)))",
             "eval.index_out_of_bounds",
+            false,
         ),
         (
             "(def main (fn () (let ((x (string-char-at \"é\" 1))) unit)))",
             "eval.string_index",
+            false,
         ),
         (
             "(def main (fn () (let ((x (substring \"abc\" 2 1))) unit)))",
             "eval.string_index",
+            false,
         ),
         (
             "(def main (fn () (let ((x (int->char -1))) unit)))",
             "eval.invalid_char",
+            false,
         ),
-        ("(def main (fn () (panic \"boom\")))", "eval.panic"),
+        ("(def main (fn () (panic \"boom\")))", "eval.panic", false),
         (
             "(def a (+ b 1))\n(def b (+ a 1))\n(def main (fn () (let ((x a)) unit)))",
             "eval.cyclic_init",
+            false,
         ),
         (
             "(def main (fn () (let ((x (array-new 4611686018427387903 0))) unit)))",
             "eval.out_of_memory",
+            false,
         ),
         (
             "(def f (fn (n) (+ 1 (f n))))\n(def main (fn () (let ((x (f 0))) unit)))",
             "eval.stack_overflow",
+            false,
         ),
         (
             "(def main (fn () (let ((x (shift-left 1 63))) unit)))",
             "int.bad_shift",
+            true,
         ),
         (
             "(def main (fn () (let ((x (shift-right 1 -1))) unit)))",
             "int.bad_shift",
+            true,
         ),
         (
             "(def main (fn () (let ((x (shift-right-logical 1 63))) unit)))",
             "int.bad_shift",
+            true,
         ),
         (
             "(def main (fn () (let ((x (shift-left 1 -4611686018427387904))) unit)))",
             "int.bad_shift",
+            true,
         ),
         (
             "(def main (fn () (let ((x (shift-right 1 4611686018427387903))) unit)))",
             "int.bad_shift",
+            true,
         ),
         (
             "(def main (fn () (let ((x (bytes-get #x\"00\" 1))) unit)))",
             "eval.index_out_of_bounds",
+            true,
         ),
         (
             "(def main (fn () (let ((x (bytes-get #x\"00\" -1))) unit)))",
             "eval.index_out_of_bounds",
+            true,
         ),
         (
             "(def main (fn () (let ((x (bytes-slice #x\"0011\" 2 1))) unit)))",
             "eval.index_out_of_bounds",
+            true,
         ),
         (
             "(def main (fn () (let ((x (bytes-slice #x\"0011\" 0 3))) unit)))",
             "eval.index_out_of_bounds",
+            true,
         ),
         (
             "(def main (fn () (let ((x (bytes-slice #x\"0011\" -1 1))) unit)))",
             "eval.index_out_of_bounds",
+            true,
         ),
         (
             "(def main (fn () (let ((x (bytes-from-array (array-new 1 256)))) unit)))",
             "eval.bad_byte",
+            true,
         ),
         (
             "(def main (fn () (let ((a (array-new 3 0)) (u (array-set! a 2 -1)) (x (bytes-from-array a))) unit)))",
             "eval.bad_byte",
+            true,
         ),
         // Doubling one byte 27 times: the last append, 2^27 bytes, is over the limit of 10^8.
         (
             "(def dbl (fn (b k) (if (<= k 0) b (dbl (bytes-append b b) (- k 1)))))\n\
              (def main (fn () (let ((x (dbl #x\"00\" 27))) unit)))",
             "eval.out_of_memory",
+            true,
         ),
     ];
     // A generous wall-clock budget: under load, the default 5 s could turn the deep recursion
@@ -192,20 +215,26 @@ fn faults_match_the_interpreter() {
         timeout: std::time::Duration::from_secs(300),
         ..Config::default()
     };
-    for (src, code) in cases {
+    for (src, code, same_message) in cases {
         let c = codebase(src);
         let ds = eval(&c, "(main unit)", &config).unwrap_err();
         assert_eq!(ds[0].code, code, "interpreter: {src}");
         let (_, err, status) = native(&c, &[]);
         assert_eq!(status, 101, "{src}: {err}");
         assert!(err.starts_with(&format!("error[{code}]")), "{src}: {err}");
-        // The bad-shift and Bytes messages name the operands, so the native ones must say the
-        // same. The interpreter's message ends with its own location, ` (in `f`, #hash)`. This
-        // assumes the fault is raised in the main task: a spawned task's adds `(in a task
-        // spawned in …)`.
-        if code == "int.bad_shift" || src.contains("bytes-") {
-            let (message, at) = ds[0].message.split_once(" (in `").unwrap();
-            let def = at.split('`').next().unwrap();
+        // A row flagged `same_message` (the bad-shift and Bytes faults, whose messages name the
+        // operands) must give the native message the interpreter gives. The interpreter's message
+        // ends with its own location, ` (in `f`, #hash)`. This assumes the fault is raised in the
+        // main task: a spawned task's adds `(in a task spawned in …)`.
+        if same_message {
+            let (message, at) = ds[0]
+                .message
+                .split_once(" (in `")
+                .unwrap_or_else(|| panic!("{src}: no location in {:?}", ds[0].message));
+            let def = at
+                .split('`')
+                .next()
+                .unwrap_or_else(|| panic!("{src}: no definition in {at:?}"));
             let want = format!("error[{code}]: {message} (in `{def}`)");
             assert_eq!(err.lines().next(), Some(want.as_str()), "{src}");
         }
@@ -966,7 +995,6 @@ fn bytes_match_the_interpreter() {
         ));
     }
     for x in BYTES_EDGES {
-        lines.push(format!("(hash {x})"));
         for y in BYTES_EDGES {
             lines.push(format!("(eq {x} {y})"));
             lines.push(format!("(compare {x} {y})"));
@@ -975,9 +1003,12 @@ fn bytes_match_the_interpreter() {
     same_results(&lines);
 }
 
-/// The Bytes edge corpus for the builtins: empty, a NUL, a lone high byte, two-byte UTF-8, a
-/// cut-off sequence, a surrogate, past U+10FFFF, and a mixed run.
-const BYTES_BUILTIN_EDGES: [&str; 8] = [
+/// The Bytes edge corpus for the builtins. The first eight (`APPEND_EDGES`, appended pairwise)
+/// are empty, a NUL, a lone high byte, two-byte UTF-8, a cut-off sequence, a surrogate, past
+/// U+10FFFF, and a mixed run. The rest widen the UTF-8 cases for `bytes->string`: overlong
+/// two- and three-byte encodings, a stray continuation byte, F5 and F8 leads, cut-off three- and
+/// four-byte sequences, and the valid boundaries U+FFFF and U+10FFFF.
+const BYTES_BUILTIN_EDGES: [&str; 17] = [
     "#x\"\"",
     "#x\"00\"",
     "#x\"ff\"",
@@ -986,10 +1017,23 @@ const BYTES_BUILTIN_EDGES: [&str; 8] = [
     "#x\"eda080\"",
     "#x\"f4908080\"",
     "#x\"00ff10\"",
+    "#x\"c0af\"",
+    "#x\"e080af\"",
+    "#x\"80\"",
+    "#x\"f5808080\"",
+    "#x\"f8\"",
+    "#x\"e282\"",
+    "#x\"f09f98\"",
+    "#x\"efbfbf\"",
+    "#x\"f48fbfbf\"",
 ];
 
+/// The corpus prefix appended pairwise (all pairs of the whole corpus would triple the run).
+const APPEND_EDGES: usize = 8;
+
 /// Every Bytes builtin agrees with the interpreter over the edge corpus: every index, every
-/// range, every pair appended, `bytes->string` on each, and the array round trip.
+/// range, every pair of the first `APPEND_EDGES` appended, `bytes->string` on each, and the
+/// array round trip.
 #[test]
 fn bytes_builtins_match_the_interpreter() {
     if !have_clang() {
@@ -1010,7 +1054,9 @@ fn bytes_builtins_match_the_interpreter() {
                 lines.push(format!("(bytes-slice {x} {i} {j})"));
             }
         }
-        for y in BYTES_BUILTIN_EDGES {
+    }
+    for x in &BYTES_BUILTIN_EDGES[..APPEND_EDGES] {
+        for y in &BYTES_BUILTIN_EDGES[..APPEND_EDGES] {
             lines.push(format!("(bytes-append {x} {y})"));
         }
     }

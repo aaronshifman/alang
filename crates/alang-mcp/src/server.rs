@@ -56,7 +56,7 @@ Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c i
   (def two (quote 2))   (def four (splice (quote (+ (splice two) (splice two)))))   ; four evaluates to 4
 Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->float float->int not; eq compare hash show (any type without functions in it); string-append string-length string-char-at
   substring char->int int->char char->string; array-new array-length array-get array-set! array-push!; ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
-  Floats, bits, Bytes, seed: Float math (IEEE NaN/inf outside the domain; round is half away from zero): sqrt floor ceil round trunc exp log log2 log10 sin cos tan asin acos atan atan2, powf (Float power; std's int.pow is Int power), is-nan is-infinite is-finite; string->float : (-> String (Option Float)) reads -?D+(.D+)?([eE][+-]?D+)?, nan, inf, -inf; show prints #nan #inf #-inf, and eq/compare/hash see every NaN as one value, after #inf. Bitwise on the 63-bit two's-complement Int: bit-and bit-or bit-xor bit-not bit-count, shift-left (wraps like *) shift-right (arithmetic) shift-right-logical; a shift amount outside 0..=62 faults int.bad_shift. Bytes is immutable, works with eq/compare/hash/show and may cross tasks: bytes-length bytes-get (a byte 0..=255) bytes-slice (start, end exclusive; a bad index or range faults eval.index_out_of_bounds) bytes-append string->bytes (UTF-8) bytes->string : (-> Bytes (Option String)) (None unless valid UTF-8) bytes-from-array : (-> (Array Int) (! [st exn] Bytes)) (an element outside 0..=255 faults eval.bad_byte) bytes-to-array, and read-file-bytes/write-file-bytes below. random-seed : (-> Unit (! [io] Int)) reads 63 bits of OS entropy; properties may not do io, so generate seeds in properties: take the seed as a generated argument, (fn (seed …) …), and pass it on.
+  Float: math (IEEE NaN/inf outside the domain; round is half away from zero) sqrt floor ceil round trunc exp log log2 log10 sin cos tan asin acos atan atan2, powf (Float power; std's int.pow is Int power, an Option), is-nan is-infinite is-finite; string->float : (-> String (Option Float)) reads -?D+(.D+)?([eE][+-]?D+)?, nan, inf, -inf; show prints #nan #inf #-inf; eq/compare/hash see every NaN as one value, after #inf. Bits (63-bit two's-complement Int): bit-and bit-or bit-xor bit-not bit-count, shift-left (wraps like *) shift-right (arithmetic) shift-right-logical; a shift amount outside 0..=62 faults int.bad_shift. Bytes (immutable; may cross tasks): bytes-length, bytes-get (returns a byte 0..=255), bytes-slice (start, end exclusive), bytes-append, string->bytes (UTF-8), bytes->string : (-> Bytes (Option String)) (None unless valid UTF-8), bytes-from-array : (-> (Array Int) (! [st exn] Bytes)) (an element outside 0..=255 faults eval.bad_byte), bytes-to-array, read-file-bytes/write-file-bytes below; a bad index (bytes-get) or range (bytes-slice) faults eval.index_out_of_bounds. Seed: random-seed : (-> Unit (! [io] Int)) reads 63 bits of OS entropy; properties may not do io, so generate seeds in properties: take the seed as a generated argument, (fn (seed …) …), and pass it on.
   read-line : (-> Unit (! [io exn] (Option String))); read-file : (-> String (! [io exn] (Result String IoError))); write-file append-file : (-> String String (! [io exn] (Result Unit IoError)));
   read-file-bytes : (-> String (! [io exn] (Result Bytes IoError))) and write-file-bytes : (-> String Bytes (! [io exn] (Result Unit IoError))) are read-file and write-file without UTF-8; list-dir : (-> String (! [io exn] (Result (Array String) IoError)));
   file-info : (-> String (! [io exn] (Result FileInfo IoError))); sleep : (-> Int (! [exn async] Unit)) (ms); now-ms : (-> Unit (! [async] Int)); wall-ms : (-> Unit (! [io] Int));
@@ -88,7 +88,7 @@ Workflow:
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval, check and debug runs, which run off the queue: each sees the codebase as of its arrival at the server, and other calls don't wait for it. Pipelined requests may reach the server in any order, so wait for a reply before sending a call that depends on it. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
-  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
+  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, task.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
 
 /// The note on ordering that ends the description of every tool answered on the worker.
 macro_rules! one_at_a_time {
@@ -529,7 +529,18 @@ mod tests {
 
     #[test]
     fn instructions_mention_the_b1_builtins() {
-        for want in ["#x\"00ff\"", "#nan", "int.bad_shift", "random-seed", "powf"] {
+        for want in [
+            "#x\"00ff\"",
+            "#-inf  \"text\"",
+            "String Bytes Unit",
+            "int.bad_shift",
+            "int.*",
+            "task.*",
+            "random-seed",
+            "generate seeds in properties",
+            "powf (Float power",
+            "eval.bad_byte",
+        ] {
             assert!(INSTRUCTIONS.contains(want), "{want} missing");
         }
     }

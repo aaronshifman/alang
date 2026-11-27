@@ -538,10 +538,21 @@ fn a_cancelled_check_reports_and_caches_what_it_finished() {
     )
     .unwrap();
     check_time(&f, 30);
+    // `a-fast` finished before the halt: its complete pass is cached, so the cancelled check
+    // reports it without running it. (That a halted check records what finished while it ran
+    // is alang-check's `a_halt_keeps_the_properties_that_finished`.)
+    let fast = only(
+        &f.call("check", json!({"name": "a-fast", "exhaustive": true}))
+            .unwrap(),
+    );
+    assert_eq!(
+        (&fast["status"], &fast["complete"]),
+        (&json!("passed"), &json!(true)),
+        "{fast}"
+    );
     let h = Halt::new();
     let t = f.spawn_with("check", json!({"exhaustive": true}), h.clone());
     f.running(1);
-    std::thread::sleep(Duration::from_millis(500));
     let halted = Instant::now();
     h.request();
     let (r, done) = t.join().unwrap();
@@ -551,25 +562,35 @@ fn a_cancelled_check_reports_and_caches_what_it_finished() {
         "took {took:?} after the halt"
     );
     let r = r.unwrap();
-    assert_eq!(r["cancelled"]["code"], "check.cancelled", "{r}");
     assert_eq!(r["summary"]["failed"], json!([]), "{r}");
     let checks = r["checks"].as_array().unwrap();
-    let fast = checks.iter().find(|c| c["property"] == "a-fast").unwrap();
+    let by = |n: &str| checks.iter().find(|c| c["property"] == n).unwrap().clone();
+    let a = by("a-fast");
     assert_eq!(
-        (&fast["status"], &fast["complete"]),
-        (&json!("passed"), &json!(true)),
+        (&a["status"], &a["complete"], &a["trials"]),
+        (&json!("passed"), &json!(true), &fast["trials"]),
         "{r}"
     );
-    for c in checks {
-        assert!(c["status"] == "passed" || c["status"] == "unchecked", "{r}");
+    // `b-slow` is cut short: either no layer finished (unchecked, and the reply says it was
+    // cancelled), or the layers that did are a bounded pass, merged like any other result.
+    let b = by("b-slow");
+    let plain = only(&f.call("check", json!({"name": "b-slow"})).unwrap());
+    if b["status"] == "unchecked" {
+        assert_eq!(r["cancelled"]["code"], "check.cancelled", "{r}");
+        assert_ne!(plain["evidence"], "exhaustive", "{plain}");
+    } else {
+        assert_eq!(
+            (&b["status"], &b["evidence"], &b["complete"]),
+            (&json!("passed"), &json!("exhaustive"), &json!(false)),
+            "{r}"
+        );
+        assert!(r.get("cancelled").is_none(), "{r}");
+        assert_eq!(
+            (&plain["evidence"], &plain["trials"], &plain["bound"]),
+            (&b["evidence"], &b["trials"], &b["bound"]),
+            "{plain}"
+        );
     }
-    // What it finished was merged: a plain check is served from the cache.
-    let again = only(&f.call("check", json!({"name": "a-fast"})).unwrap());
-    assert_eq!(
-        (&again["status"], &again["trials"], &again["complete"]),
-        (&json!("passed"), &fast["trials"], &json!(true)),
-        "{again}"
-    );
     assert!(!cancelled_rows(&f));
 }
 

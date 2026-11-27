@@ -509,7 +509,9 @@ pub fn adequacy(
         }
     }
     if out.run == 0 {
-        out.warning = Some(if out.unrun > 0 {
+        out.warning = Some(if out.unrun > 0 && halted(&cfg.check.trial) {
+            "the check was cancelled before any mutant ran".to_string()
+        } else if out.unrun > 0 {
             "time ran out before any mutant ran; raise the time budget".to_string()
         } else if out.dropped > 0 {
             format!("no mutant of `{subject_name}` fit, so the score says nothing about the spec")

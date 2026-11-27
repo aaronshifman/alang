@@ -695,25 +695,34 @@ fn check_job(st: &State, p: CheckParams) -> Result<CheckJob, Vec<Diagnostic>> {
 }
 
 impl CheckJob {
-    /// Makes `halt` end the check early, as if its time ran out.
-    fn halted_by(&mut self, halt: &Halt) {
-        match self {
+    /// The job with `halt` ending it early, as if its time ran out.
+    fn with_halt(mut self, halt: &Halt) -> CheckJob {
+        match &mut self {
             CheckJob::Props { cfg, .. } => cfg.trial.halt = Some(halt.clone()),
             CheckJob::Adequacy { cfg, .. } => cfg.check.trial.halt = Some(halt.clone()),
         }
+        self
     }
 
-    /// What a reply says when a halt ended the check early.
-    fn cancelled(&self) -> Value {
+    /// What the reply `out` of a halted check says about the halt: `None` when the halt cut
+    /// nothing short (it came after the check had done all it would).
+    fn cancelled(&self, out: &Value) -> Option<Value> {
         let message = match self {
-            CheckJob::Props { .. } => {
-                "the check was cancelled; the properties it finished are reported and cached"
-            }
-            CheckJob::Adequacy { .. } => {
-                "the check was cancelled; the mutants it ran are scored, the rest are unrun"
-            }
-        };
-        json!({ "code": "check.cancelled", "message": message })
+            // An unchecked result without a fault is one the deadline or the halt cut short.
+            CheckJob::Props { .. } => out["checks"]
+                .as_array()
+                .is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| c["status"] == "unchecked" && c["fault"].is_null())
+                })
+                .then_some(
+                    "the check was cancelled; the properties it finished are reported and cached",
+                ),
+            CheckJob::Adequacy { .. } => (out["adequacy"]["unrun"].as_u64() > Some(0)).then_some(
+                "the check was cancelled; the mutants it ran are scored, the rest are unrun",
+            ),
+        }?;
+        Some(json!({ "code": "check.cancelled", "message": message }))
     }
 
     /// Runs the check on `cb`, writing its results to `cb`'s cache.
@@ -767,17 +776,16 @@ impl CheckJob {
 ///
 /// `halt` cancels a queued check (`check.cancelled`) and ends a running one early, as if its
 /// time ran out: what it finished is reported and merged as usual, and an `Ok` reply gets
-/// `cancelled`.
+/// `cancelled` when the halt cut something short.
 ///
 /// Known costs: the snapshot (SQLite's backup) is taken here, on the worker, in time
 /// proportional to the image's size; and each queued check holds its in-memory copy of the
 /// image until it gets a slot. There is deliberately no cache-only fast path.
 pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
-    let mut job = match check_job(st, p) {
-        Ok(j) => j,
+    let job = match check_job(st, p) {
+        Ok(j) => j.with_halt(halt),
         Err(ds) => return Answer::Now(Err(ds)),
     };
-    job.halted_by(halt);
     let mut snap = match st.cb.snapshot() {
         Ok(s) => s,
         Err(d) => return Answer::Now(Err(one(d))),
@@ -799,8 +807,9 @@ pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
         // rmcp drops a cancelled request's reply, but the log keeps it.
         if halt.is_requested()
             && let Ok(out) = &mut reply
+            && let Some(c) = job.cancelled(out)
         {
-            out["cancelled"] = job.cancelled();
+            out["cancelled"] = c;
         }
         let delta = match snap.cache_rows() {
             Ok(r) => r.since(&before),

@@ -410,23 +410,6 @@ fn recordable(r: &CheckResult) -> bool {
         })
 }
 
-/// Whether the call was asked to stop (`trial.halt`, an MCP cancellation). A halt is the
-/// deadline arriving early: wherever a check stops at its deadline, it stops at a halt too.
-pub(crate) fn halted(trial: &Config) -> bool {
-    trial.halt.as_ref().is_some_and(|h| h.is_requested())
-}
-
-/// Whether work due by `deadline` must stop: the deadline passed, or the call was halted.
-pub(crate) fn stopped(deadline: Instant, trial: &Config) -> bool {
-    Instant::now() >= deadline || halted(trial)
-}
-
-/// Whether a trial's fault `f` only says the trial was cut short: cancelled, or timed out once
-/// `at` has passed (a timeout before then is the property's own).
-fn cut_short(f: &str, at: Instant) -> bool {
-    code(f) == "eval.cancelled" || (code(f) == "eval.timeout" && Instant::now() >= at)
-}
-
 fn record_evidence(r: &CheckRecord) -> Evidence {
     Evidence::from_parts(&r.evidence, r.bound, r.complete)
 }
@@ -644,6 +627,23 @@ fn code(f: &str) -> &str {
     f.split(':').next().unwrap_or(f)
 }
 
+/// Whether the call was asked to stop (`trial.halt`, an MCP cancellation). A halt is the
+/// deadline arriving early: wherever a check stops at its deadline, it stops at a halt too.
+pub(crate) fn halted(trial: &Config) -> bool {
+    trial.halt.as_ref().is_some_and(|h| h.is_requested())
+}
+
+/// Whether work due by `deadline` must stop: the deadline passed, or the call was halted.
+pub(crate) fn stopped(deadline: Instant, trial: &Config) -> bool {
+    Instant::now() >= deadline || halted(trial)
+}
+
+/// Whether a trial's fault `f` only says the trial was cut short: cancelled, or timed out once
+/// `at` has passed (a timeout before then is the property's own).
+fn cut_short(f: &str, at: Instant) -> bool {
+    code(f) == "eval.cancelled" || (code(f) == "eval.timeout" && Instant::now() >= at)
+}
+
 /// The types `p`'s inputs are generated at (type variables at `Int`), or `None` when its types
 /// are out of date.
 pub(crate) fn param_types(
@@ -787,13 +787,20 @@ fn run_prop(
         // Discards are counted over the enumerated inputs, as over random ones.
         let outcome = deepen(&en, &tys, deepen_until, &mut |args| {
             let t = harness.run(args, deepen_until);
+            if cut(&t, deepen_until) {
+                return None;
+            }
+            // A cut precondition run cuts the trial too, so `discarded` is never undercounted.
             if t == Trial::Pass
                 && let Some(pre) = &pre
-                && pre.run(args, deepen_until) == Trial::Fail(None)
             {
-                discarded += 1;
+                match pre.run(args, deepen_until) {
+                    Trial::Fail(None) => discarded += 1,
+                    p if cut(&p, deepen_until) => return None,
+                    _ => {}
+                }
             }
-            (!cut(&t, deepen_until)).then_some(t)
+            Some(t)
         });
         match outcome {
             Deepened::Passed {
@@ -871,11 +878,15 @@ fn run_prop(
             if out_of_time(&t) {
                 return Ok(unchecked());
             }
+            // A cut precondition run cuts the trial too, so `discarded` is never undercounted.
             if t == Trial::Pass
                 && let Some(pre) = &pre
-                && pre.run(&args, deadline) == Trial::Fail(None)
             {
-                discarded += 1;
+                match pre.run(&args, deadline) {
+                    Trial::Fail(None) => discarded += 1,
+                    p if out_of_time(&p) => return Ok(unchecked()),
+                    _ => {}
+                }
             }
             if t != Trial::Pass {
                 failure = Some((args, t));

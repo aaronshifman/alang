@@ -21,7 +21,7 @@ pub enum Trial {
     Pass,
     /// `false`, or a fault (`code: message`).
     Fail(Option<String>),
-    /// Out of steps or time (`code: message`).
+    /// Out of steps or time, or cancelled (`code: message`).
     Budget(String),
 }
 
@@ -161,7 +161,12 @@ impl Harness {
             Ok(Outcome::Exited(n)) => {
                 Trial::Fail(Some(format!("eval.exit: the property called (exit {n})")))
             }
-            Err(f) if f.code == "eval.budget_exceeded" || f.code == "eval.timeout" => {
+            // A cancelled run is cut short like a timed-out one: it says nothing about the property.
+            Err(f)
+                if f.code == "eval.budget_exceeded"
+                    || f.code == "eval.timeout"
+                    || f.code == "eval.cancelled" =>
+            {
                 Trial::Budget(format!("{}: {}", f.code, f.message))
             }
             Err(f) => Trial::Fail(Some(format!("{}: {}", f.code, f.message))),
@@ -200,4 +205,32 @@ pub(crate) fn word(heap: &mut Heap, ctors: &CtorIds, v: &Val) -> Result<Word, Fa
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alang_interp::Halt;
+    use std::time::Duration;
+
+    #[test]
+    fn a_halted_run_is_cut_short_not_failed() {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define("(law small (fn (n) (< n 50)))").unwrap();
+        let cx = cb.eval_context().unwrap();
+        let p = cb.props().unwrap().remove(0);
+        let halt = Halt::new();
+        let config = Config {
+            halt: Some(halt.clone()),
+            ..Config::default()
+        };
+        let h = Harness::new(&cb, &cx, p.member, None, &[], &config).unwrap();
+        let later = Instant::now() + Duration::from_secs(60);
+        // A failing input: `false` while the halt is not requested.
+        assert_eq!(h.run(&[Val::Int(99)], later), Trial::Fail(None));
+        halt.request();
+        assert!(
+            matches!(h.run(&[Val::Int(99)], later), Trial::Budget(f) if f.starts_with("eval.cancelled")),
+        );
+    }
 }

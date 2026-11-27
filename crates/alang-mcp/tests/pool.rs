@@ -510,3 +510,101 @@ fn a_queued_check_cancelled_before_its_turn_never_runs() {
         .unwrap();
     assert_eq!(rows, false);
 }
+
+/// Whether any cached check row has a fault from a cancellation.
+fn cancelled_rows(f: &Fx) -> bool {
+    f.w.call_blocking(|st| {
+        let rows = st.cb.cache_rows().unwrap();
+        Ok(json!(rows.checks.iter().any(|r| {
+            r.fault
+                .as_deref()
+                .is_some_and(|f| f.starts_with("eval.cancelled"))
+        })))
+    })
+    .unwrap()
+        == json!(true)
+}
+
+#[test]
+fn a_cancelled_check_reports_and_caches_what_it_finished() {
+    let f = fx(1);
+    // Exhaustive checking finishes `a-fast` at once and runs `b-slow` until its time runs out:
+    // each of its trials counts down from 5000, so the enumeration never reaches its node limit.
+    f.call(
+        "define",
+        json!({"source": "(def count (fn (n) (if (< n 1) 0 (count (- n 1)))))
+(law a-fast (fn (b) (eq (not (not b)) b)))
+(law b-slow (fn (n) (eq (+ n (count 5000)) n)))"}),
+    )
+    .unwrap();
+    check_time(&f, 30);
+    let h = Halt::new();
+    let t = f.spawn_with("check", json!({"exhaustive": true}), h.clone());
+    f.running(1);
+    std::thread::sleep(Duration::from_millis(500));
+    let halted = Instant::now();
+    h.request();
+    let (r, done) = t.join().unwrap();
+    let took = done.duration_since(halted);
+    assert!(
+        took < Duration::from_secs(15),
+        "took {took:?} after the halt"
+    );
+    let r = r.unwrap();
+    assert_eq!(r["cancelled"]["code"], "check.cancelled", "{r}");
+    assert_eq!(r["summary"]["failed"], json!([]), "{r}");
+    let checks = r["checks"].as_array().unwrap();
+    let fast = checks.iter().find(|c| c["property"] == "a-fast").unwrap();
+    assert_eq!(
+        (&fast["status"], &fast["complete"]),
+        (&json!("passed"), &json!(true)),
+        "{r}"
+    );
+    for c in checks {
+        assert!(c["status"] == "passed" || c["status"] == "unchecked", "{r}");
+    }
+    // What it finished was merged: a plain check is served from the cache.
+    let again = only(&f.call("check", json!({"name": "a-fast"})).unwrap());
+    assert_eq!(
+        (&again["status"], &again["trials"], &again["complete"]),
+        (&json!("passed"), &fast["trials"], &json!(true)),
+        "{again}"
+    );
+    assert!(!cancelled_rows(&f));
+}
+
+#[test]
+fn a_cancelled_adequacy_is_not_cached() {
+    let f = fx(1);
+    f.call("define", json!({"source": SORT})).unwrap();
+    // Long enough that the halt lands while it runs.
+    check_time(&f, 30);
+    let h = Halt::new();
+    let t = f.spawn_with(
+        "check",
+        json!({"name": "sort", "adequacy": true, "trials": 100000}),
+        h.clone(),
+    );
+    f.running(1);
+    std::thread::sleep(Duration::from_millis(300));
+    let halted = Instant::now();
+    h.request();
+    let (r, done) = t.join().unwrap();
+    let took = done.duration_since(halted);
+    assert!(
+        took < Duration::from_secs(15),
+        "took {took:?} after the halt"
+    );
+    match r {
+        Err(ds) => assert_eq!(ds[0].code, "check.cancelled", "{ds:#?}"),
+        Ok(r) => {
+            assert_eq!(r["cancelled"]["code"], "check.cancelled", "{r}");
+            assert!(r["adequacy"]["unrun"].as_u64().unwrap() > 0, "{r}");
+        }
+    }
+    let rows =
+        f.w.call_blocking(|st| Ok(json!(st.cb.cache_rows().unwrap().adequacy.len())))
+            .unwrap();
+    assert_eq!(rows, 0);
+    assert!(!cancelled_rows(&f));
+}

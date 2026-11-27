@@ -43,7 +43,8 @@ pub struct CheckConfig {
     /// A property without inputs still runs once. Deepening gets the first 3/4 of a property's
     /// time; if not even size 0 finishes by then, the rest goes to random trials.
     pub exhaustive: bool,
-    /// Each trial's interpreter limits.
+    /// Each trial's interpreter limits. A requested `trial.halt` ends the whole call early, as if
+    /// its time ran out: what finished is reported and cached, the rest is `Unchecked`.
     pub trial: Config,
 }
 
@@ -398,13 +399,32 @@ fn reports_known(scope: &Scope, p: &PropInfo) -> bool {
 const NEEDS_WORK: &str = "it needs work first; see todo";
 
 /// Whether `r` is a verdict worth caching. `Unchecked` is not one; neither is a wall-clock
-/// timeout (not deterministic) or an `internal` fault (a checker bug, not a verdict).
+/// timeout (not deterministic), a cancellation, or an `internal` fault (a checker bug, not a
+/// verdict).
 fn recordable(r: &CheckResult) -> bool {
     r.status != Status::Unchecked
-        && !r
-            .fault
-            .as_deref()
-            .is_some_and(|f| f.starts_with("eval.timeout") || f.starts_with("internal"))
+        && !r.fault.as_deref().is_some_and(|f| {
+            f.starts_with("eval.timeout")
+                || f.starts_with("eval.cancelled")
+                || f.starts_with("internal")
+        })
+}
+
+/// Whether the call was asked to stop (`trial.halt`, an MCP cancellation). A halt is the
+/// deadline arriving early: wherever a check stops at its deadline, it stops at a halt too.
+pub(crate) fn halted(trial: &Config) -> bool {
+    trial.halt.as_ref().is_some_and(|h| h.is_requested())
+}
+
+/// Whether work due by `deadline` must stop: the deadline passed, or the call was halted.
+pub(crate) fn stopped(deadline: Instant, trial: &Config) -> bool {
+    Instant::now() >= deadline || halted(trial)
+}
+
+/// Whether a trial's fault `f` only says the trial was cut short: cancelled, or timed out once
+/// `at` has passed (a timeout before then is the property's own).
+fn cut_short(f: &str, at: Instant) -> bool {
+    code(f) == "eval.cancelled" || (code(f) == "eval.timeout" && Instant::now() >= at)
 }
 
 fn record_evidence(r: &CheckRecord) -> Evidence {
@@ -489,6 +509,10 @@ fn verdict(t: Trial) -> (Status, Option<String>) {
 /// enumeration, or when a seed is given; and records what ran. A pass weaker than the cached
 /// pass is not recorded: the cached one is kept and reported.
 ///
+/// A requested `cfg.trial.halt` ends the call early, as if its time ran out: the properties
+/// that finished are reported and recorded, the rest are `Unchecked`, and a trial the halt cut
+/// short is never a failure.
+///
 /// A record is keyed by the property and implementation members only, not by `cfg.trial`'s
 /// interpreter limits: a result found under one step limit is reused under another.
 pub fn check(
@@ -557,7 +581,7 @@ pub fn check(
             deadline
         };
         left -= 1;
-        let r = if Instant::now() >= deadline {
+        let r = if stopped(deadline, &cfg.trial) {
             result(p, Status::Unchecked, None, 0, 0)
         } else {
             run_prop(cb, &cx, p, implementation, cfg, until)?
@@ -706,9 +730,8 @@ fn run_prop(
         Ok(h) => h,
         Err(ds) => {
             let fault = ds.first().map(|d| format!("{}: {}", d.code, d.message));
-            if Instant::now() >= deadline
-                && fault.as_deref().is_some_and(|f| code(f) == "eval.timeout")
-            {
+            // Cut short by the deadline or a halt: it says nothing about the property.
+            if fault.as_deref().is_some_and(|f| cut_short(f, deadline)) {
                 return Ok(result(p, Status::Unchecked, None, seed, 0));
             }
             return Ok(result(p, Status::Failed, fault, seed, 0));
@@ -723,10 +746,8 @@ fn run_prop(
         .and_then(|d| Harness::from_body(cb, cx, d.body, implementation, &extra, &lower_cfg).ok());
     let mut discarded = 0u32;
     let unchecked = || result(p, Status::Unchecked, None, seed, 0);
-    // A trial cut short by a deadline (`at`) says nothing about the property.
-    let cut = |t: &Trial, at: Instant| {
-        matches!(t, Trial::Budget(f) if code(f) == "eval.timeout") && Instant::now() >= at
-    };
+    // A trial cut short by a deadline (`at`) or a halt says nothing about the property.
+    let cut = |t: &Trial, at: Instant| matches!(t, Trial::Budget(f) if cut_short(f, at));
     let out_of_time = |t: &Trial| cut(t, deadline);
     let trials = trials_for(&tys, cfg);
     // A property without real inputs is an example: one run is all there is.
@@ -743,7 +764,7 @@ fn run_prop(
         .filter_map(|s| args_from_json(s))
         .filter(|a| a.len() == tys.len())
     {
-        if Instant::now() >= deadline {
+        if stopped(deadline, &cfg.trial) {
             return Ok(unchecked());
         }
         let t = harness.run(&args, deadline);
@@ -821,7 +842,7 @@ fn run_prop(
     let mut ran = 0;
     if failure.is_none() {
         for i in 0..trials {
-            if Instant::now() >= deadline {
+            if stopped(deadline, &cfg.trial) {
                 return Ok(unchecked());
             }
             let size = if trials == 1 {
@@ -881,7 +902,7 @@ fn run_prop(
         };
         let mut last = first.clone();
         let small = shrink(&g, &tys, args, cfg.shrink_limit, &mut |a| {
-            if Instant::now() >= deadline {
+            if stopped(deadline, &cfg.trial) {
                 return false;
             }
             let t = harness.run(a, deadline);

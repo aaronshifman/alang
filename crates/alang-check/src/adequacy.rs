@@ -10,12 +10,13 @@ use alang_syntax::{Diagnostic, TopLevel, parse_program};
 use serde::{Deserialize, Serialize};
 
 use crate::mutate::{OPERATORS_VERSION, mutants};
-use crate::run::{CheckConfig, Scope, Seed, Status, check};
+use crate::run::{CheckConfig, Scope, Seed, Status, check, halted, stopped};
 
 #[derive(Debug, Clone)]
 pub struct AdequacyConfig {
     /// The checks each mutant runs (trials, sizes, per-trial limits, seed). Its `time` is
-    /// ignored: each mutant gets what is left of `time` below.
+    /// ignored: each mutant gets what is left of `time` below. A requested `check.trial.halt`
+    /// ends the call early, as if its time ran out.
     pub check: CheckConfig,
     /// The most mutants to try. When there are more, that many are picked at an even stride
     /// over the whole ordered list, and the rest are counted in `Adequacy::capped`.
@@ -199,6 +200,13 @@ fn baseline(
     if bad.is_empty() {
         return Ok(());
     }
+    // A property the halt left unchecked says nothing about the spec.
+    if out_of_time && halted(&cfg.check.trial) {
+        return Err(Diagnostic::new(
+            "check.cancelled",
+            "the check was cancelled before its mutants ran",
+        ));
+    }
     let hint = if out_of_time {
         "time ran out checking the spec on the current implementation; raise the time budget"
     } else {
@@ -302,6 +310,10 @@ enum Tried {
 /// Mutates `name`'s subject (its spec's definition, or `target` for a law) and reports which
 /// mutants its properties fail to kill. Nothing it does to the image persists, except the
 /// cached result.
+///
+/// A requested `cfg.check.trial.halt` ends it early, as if its time ran out: the mutants that
+/// ran are scored, the rest are `unrun`, and the incomplete result is not recorded. A halt
+/// before the properties passed on the unmutated subject is `check.cancelled`.
 pub fn adequacy(
     cb: &mut Codebase,
     name: &str,
@@ -373,7 +385,7 @@ pub fn adequacy(
         warning: None,
     };
     for m in chosen.into_iter().map(|i| &all[i]) {
-        if Instant::now() >= deadline {
+        if stopped(deadline, &cfg.check.trial) {
             out.unrun += 1;
             continue;
         }
@@ -448,7 +460,7 @@ pub fn adequacy(
                         | Status::Effectful => {
                             return Ok(Tried::Ran { killed: true });
                         }
-                        Status::Unchecked if Instant::now() >= deadline => {
+                        Status::Unchecked if stopped(deadline, &cfg.check.trial) => {
                             return Ok(Tried::Unrun);
                         }
                         // The subject and properties were healthy and the mutant left them so:

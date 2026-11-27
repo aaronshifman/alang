@@ -695,6 +695,27 @@ fn check_job(st: &State, p: CheckParams) -> Result<CheckJob, Vec<Diagnostic>> {
 }
 
 impl CheckJob {
+    /// Makes `halt` end the check early, as if its time ran out.
+    fn halted_by(&mut self, halt: &Halt) {
+        match self {
+            CheckJob::Props { cfg, .. } => cfg.trial.halt = Some(halt.clone()),
+            CheckJob::Adequacy { cfg, .. } => cfg.check.trial.halt = Some(halt.clone()),
+        }
+    }
+
+    /// What a reply says when a halt ended the check early.
+    fn cancelled(&self) -> Value {
+        let message = match self {
+            CheckJob::Props { .. } => {
+                "the check was cancelled; the properties it finished are reported and cached"
+            }
+            CheckJob::Adequacy { .. } => {
+                "the check was cancelled; the mutants it ran are scored, the rest are unrun"
+            }
+        };
+        json!({ "code": "check.cancelled", "message": message })
+    }
+
     /// Runs the check on `cb`, writing its results to `cb`'s cache.
     fn run(&self, cb: &mut Codebase) -> Reply {
         match self {
@@ -744,14 +765,19 @@ impl CheckJob {
 /// when the merge found a counterexample contradicting a concurrent pass (an error reply gets
 /// those notes appended).
 ///
+/// `halt` cancels a queued check (`check.cancelled`) and ends a running one early, as if its
+/// time ran out: what it finished is reported and merged as usual, and an `Ok` reply gets
+/// `cancelled`.
+///
 /// Known costs: the snapshot (SQLite's backup) is taken here, on the worker, in time
 /// proportional to the image's size; and each queued check holds its in-memory copy of the
 /// image until it gets a slot. There is deliberately no cache-only fast path.
 pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
-    let job = match check_job(st, p) {
+    let mut job = match check_job(st, p) {
         Ok(j) => j,
         Err(ds) => return Answer::Now(Err(ds)),
     };
+    job.halted_by(halt);
     let mut snap = match st.cb.snapshot() {
         Ok(s) => s,
         Err(d) => return Answer::Now(Err(one(d))),
@@ -769,7 +795,13 @@ pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
             Ok(r) => r,
             Err(d) => return Done::Reply(Err(one(d))),
         };
-        let reply = job.run(&mut snap);
+        let mut reply = job.run(&mut snap);
+        // rmcp drops a cancelled request's reply, but the log keeps it.
+        if halt.is_requested()
+            && let Ok(out) = &mut reply
+        {
+            out["cancelled"] = job.cancelled();
+        }
         let delta = match snap.cache_rows() {
             Ok(r) => r.since(&before),
             Err(d) => return Done::Reply(Err(one(d))),

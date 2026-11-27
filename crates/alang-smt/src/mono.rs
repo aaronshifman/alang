@@ -379,12 +379,13 @@ fn label_rank(l: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// A member's labels (A2): its own effects plus every label on its scheme's result spine.
+/// A member's builtin labels (A2): its own effects plus every builtin label on its scheme's
+/// result spine, in canonical order.
 fn labels(def: &HDef) -> Vec<String> {
     let mut out = def.effects.clone();
     let mut t = &def.scheme.ty;
     while let HTy::Fun(_, row, r) = t {
-        if let HTy::Row(ls, _) = &**row {
+        if let HTy::Row(ls, _, _) = &**row {
             out.extend(ls.iter().cloned());
         }
         t = r;
@@ -392,6 +393,20 @@ fn labels(def: &HDef) -> Vec<String> {
     out.sort_by(|a, b| label_rank(a).cmp(&label_rank(b)).then(a.cmp(b)));
     out.dedup();
     out
+}
+
+/// The first user effect (V7) on a member's result-spine rows, if any.
+fn user_label(def: &HDef) -> Option<Hash> {
+    let mut t = &def.scheme.ty;
+    while let HTy::Fun(_, row, r) = t {
+        if let HTy::Row(_, us, _) = &**row
+            && let Some(l) = us.first()
+        {
+            return Some(l.effect);
+        }
+        t = r;
+    }
+    None
 }
 
 /// The number of leading `Lam`s.
@@ -532,7 +547,32 @@ impl<'a> Mono<'a> {
                 other => return Err(no(format!("uses effect {other} in {who}"))),
             }
         }
+        // User effects (V7) sort after the builtin labels.
+        if let Some(e) = user_label(def) {
+            return Err(self.uses_effect(&e, who));
+        }
         Ok(())
+    }
+
+    /// `uses effect E in WHO`, E the effect's current name (or `effect#hash` without one).
+    fn uses_effect(&self, effect: &Hash, who: &str) -> NotAttempted {
+        let name = self
+            .cb
+            .effect_ops(effect)
+            .map(|(n, _)| n)
+            .unwrap_or_else(|_| format!("effect#{}", effect.short()));
+        no(format!("uses effect {name} in {who}"))
+    }
+
+    /// `uses a type with effect parameters (T) in WHO`.
+    fn effect_params(&self, h: Hash, i: u32, who: &str) -> NotAttempted {
+        let name = self
+            .cb
+            .data_name(&h, i)
+            .unwrap_or_else(|_| format!("{}:{i}", h.short()));
+        no(format!(
+            "uses a type with effect parameters ({name}) in {who}"
+        ))
     }
 
     /// Whether `body` (of group `own`) refers to a member of another group with unassumed `div`.
@@ -665,6 +705,13 @@ impl<'a> Mono<'a> {
                     (TyRef::Local(i), Some(g)) => (g, *i),
                     _ => return Err(cannot_follow(who)),
                 };
+                // A row argument (V7's row parameters) is never a fragment type.
+                if args
+                    .iter()
+                    .any(|a| matches!(a, HTy::Row(..) | HTy::RowGen(_)))
+                {
+                    return Err(self.effect_params(h, i, who));
+                }
                 let mut margs = Vec::with_capacity(args.len());
                 for a in args {
                     margs.push(self.ty(a, subst, group, who)?);
@@ -691,6 +738,9 @@ impl<'a> Mono<'a> {
         let hd = g
             .get(i as usize)
             .ok_or_else(|| no("internal: data member index out of range"))?;
+        if hd.row_params != 0 || hd.ctors.iter().any(|c| c.row_vars != 0) {
+            return Err(self.effect_params(h, i, who));
+        }
         let name = self.cb.data_name(&h, i).map_err(internal)?;
         let display = self.with_args(&name, &args);
         let id = self.datas.len();
@@ -1005,6 +1055,8 @@ impl<'a> Mono<'a> {
             HCore::Quote(_) | HCore::Splice(_) => {
                 Err(no(format!("uses quote/splice in {}", b.who)))
             }
+            HCore::Op { effect, .. } => Err(self.uses_effect(effect, &b.who)),
+            HCore::Handle { .. } => Err(no(format!("uses a handler in {}", b.who))),
             #[allow(unreachable_patterns)]
             _ => Err(unsupported(&b.who)),
         }
@@ -1087,6 +1139,9 @@ impl<'a> Mono<'a> {
             .get(*di as usize)
             .and_then(|d| d.ctors.get(index as usize))
             .ok_or_else(|| cannot_follow(&b.who))?;
+        if hc.row_vars != 0 || g[*di as usize].row_params != 0 {
+            return Err(self.effect_params(*group, *di, &b.who));
+        }
         if inst.len() != hc.vars as usize {
             return Err(cannot_follow(&b.who));
         }
@@ -1193,6 +1248,8 @@ impl<'a> Mono<'a> {
                 }
                 (Entry::Val(_), _) => Err(fn_value(&b.who)),
             },
+            // Performing an operation, or applying a handler's result.
+            HCore::Op { .. } | HCore::Handle { .. } => self.expr(b, head, scope),
             // Applying anything else (a lambda, say) applies a function value.
             _ => Err(fn_value(&b.who)),
         }

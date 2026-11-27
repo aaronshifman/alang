@@ -456,3 +456,53 @@ fn dead_gadt_arms_are_dropped() {
     assert_eq!(arms("ev<Int>"), [0, 1, 2]);
     assert_eq!(arms("ev<Bool>"), [0, 1]);
 }
+
+const ASK: &str = "(effect Ask (ask : (-> Int)))
+(def asks (fn (n) (+ n (ask))))
+(def run-ask (fn (n) (handle (asks n) (ask (k) (k 0)))))
+(data (Handler e) (H (-> Int (! e Int))))
+(def pure-h (fn () (H (fn (x) x))))";
+
+#[test]
+fn a_law_with_a_handler_is_not_attempted() {
+    let c = cb(&format!(
+        "{ASK}\n(law h1 (fn (n) (eq (handle (+ n (ask)) (ask (k) (k 0))) n)))"
+    ));
+    assert_eq!(attempt(&c, "h1").unwrap_err().0, "uses a handler in h1");
+}
+
+#[test]
+fn a_callee_that_handles_its_effect_inside_is_not_attempted() {
+    // `asks` has `Ask` in its row; `run-ask` handles it, so the law itself is pure.
+    let c = cb(&format!("{ASK}\n(law h2 (fn (n) (eq (run-ask n) n)))"));
+    assert_eq!(
+        attempt(&c, "h2").unwrap_err().0,
+        "uses a handler in run-ask"
+    );
+}
+
+#[test]
+fn a_user_effect_is_named() {
+    let c = cb(ASK);
+    // A law can't perform `ask` unhandled (`type.unhandled_effect`), and neither can a closed
+    // expression, so run the check on the member a law would reach: `asks` itself.
+    let asks = c
+        .current_member(alang_store::Kind::Term, "asks")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mono::property(&c, asks, "asks", None).unwrap_err().0,
+        "uses effect Ask in asks"
+    );
+}
+
+#[test]
+fn a_type_with_a_row_parameter_is_not_attempted() {
+    let c = cb(&format!(
+        "{ASK}\n(law h3 (fn (n) (match (pure-h) ((H f) true))))"
+    ));
+    assert_eq!(
+        attempt(&c, "h3").unwrap_err().0,
+        "uses a type with effect parameters (Handler) in pure-h"
+    );
+}

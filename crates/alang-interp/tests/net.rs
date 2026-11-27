@@ -206,6 +206,16 @@ fn cancelling_a_parked_write_leaves_the_conn_usable() {
 }
 
 #[test]
+fn closing_under_a_parked_write_says_closed_and_drops_its_progress() {
+    // The main task parks writing 8 MiB to a peer that doesn't read; another task closes the
+    // conn. The next write, on a fresh conn, must send its own byte from the start.
+    seeds(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (srv (spawn s (fn () (let ((s1 (ok (tcp-accept l))) (s2 (ok (tcp-accept l))) (r (read-all s2 #x\"\")) (z (tcp-close s1))) r)))) (c1 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (b (spawn s (fn () (let ((u (sleep 50))) (tcp-close c1))))) (r (tcp-write c1 (dbl #x\"61\" 23))) (c2 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (tcp-write c2 #x\"02\")) (h (tcp-shutdown c2)) (got (await srv))) (Pair r (Pair w got)))))",
+        "(Pair (Err (Closed)) (Pair (Ok unit) (Ok #x\"02\")))",
+    );
+}
+
+#[test]
 fn a_peer_close_reads_as_eof() {
     seeds(
         "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (match (tcp-accept l) ((Ok c) (tcp-close c)) ((Err e) unit))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (tcp-read c 10))))",
@@ -302,13 +312,19 @@ fn the_virtual_clock_follows_real_time_while_a_task_waits_on_the_network() {
     let src = format!(
         "(let ({PAIR} (t0 (now-ms)) (r (timeout 300 (fn () (tcp-read sc 10)))) (t1 (now-ms)) (v (tcp-close c))) (Pair r (>= (- t1 t0) 300)))"
     );
-    let start = std::time::Instant::now();
-    assert_eq!(value_with(ECHO, &src, 0), "(Pair (None) true)");
-    let took = start.elapsed();
-    assert!(
-        took >= Duration::from_millis(250) && took < Duration::from_secs(5),
-        "{took:?}"
-    );
+    for seed in 0..5 {
+        let start = std::time::Instant::now();
+        assert_eq!(
+            value_with(ECHO, &src, seed),
+            "(Pair (None) true)",
+            "seed {seed}"
+        );
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(250) && took < Duration::from_secs(5),
+            "seed {seed}: {took:?}"
+        );
+    }
 }
 
 #[test]

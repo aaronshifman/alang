@@ -2019,7 +2019,14 @@ impl Machine<'_, '_, '_> {
                     Ok(()) => {
                         self.sock_room()?;
                         let r = self.heap.sock(id).and_then(|s| s.socket.as_ref());
-                        match r.ok_or_else(freed_socket)?.accept() {
+                        let l = r.ok_or_else(freed_socket)?;
+                        let r = loop {
+                            match l.accept() {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                                r => break r,
+                            }
+                        };
+                        match r {
                             Ok((s, _)) => {
                                 let r = accepted(s).map(|s| {
                                     let id = self.heap.add_sock(s);
@@ -2063,7 +2070,11 @@ impl Machine<'_, '_, '_> {
             TcpWrite => {
                 let id = self.sock_of(a[0], false)?;
                 match self.open_sock(id, Some(Dir::Write))? {
-                    Err(e) => self.net_result(Err(e)),
+                    // Closed under a parked write: its progress is dropped with it.
+                    Err(e) => {
+                        self.task_mut().write_off = None;
+                        self.net_result(Err(e))
+                    }
                     Ok(()) => {
                         let mut off = self.task().write_off.unwrap_or(0);
                         let buf = self.bytes(a[1])?;
@@ -2148,13 +2159,23 @@ impl Machine<'_, '_, '_> {
             Some(c) => {
                 let s = self.heap.sock(c.id).and_then(|s| s.socket.as_ref());
                 let s = s.ok_or_else(|| Fault::internal("a connect lost its socket"))?;
-                match net::finish_connect(s).and_then(|done| Ok((done, conn_addrs(s)?))) {
-                    Ok((false, _)) => {
+                // The addresses are read only once the connect is done: a spurious wake (still
+                // in progress) parks again rather than failing this address. (Not unit-tested:
+                // a loopback connect can't be held in progress on demand.)
+                let r = net::finish_connect(s).and_then(|done| {
+                    if done {
+                        conn_addrs(s).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                });
+                match r {
+                    Ok(None) => {
                         let id = c.id;
                         self.task_mut().connecting = Some(c);
                         return Ok(park(id, Dir::Write, "tcp-connect"));
                     }
-                    Ok((true, (local, peer))) => {
+                    Ok(Some((local, peer))) => {
                         let e = self.heap.sock_mut(c.id).ok_or_else(freed_socket)?;
                         e.local = local;
                         e.peer = Some(peer);

@@ -46,14 +46,16 @@ impl Ctors {
     }
 
     /// Appends ids for the types of `data` not yet in the table, after every existing id, in
-    /// `new`'s order (the prelude's group last), each type's contiguous and in declaration order.
+    /// `new`'s order (the prelude's groups last: main, then net), each type's contiguous and in declaration order.
     /// Existing ids never change.
     pub fn add(&mut self, data: &BTreeMap<Hash, Vec<HData>>) {
         let ph = alang_store::prelude_hash();
+        let nph = alang_store::net_prelude_hash();
         let ordered = data
             .iter()
-            .filter(|(h, _)| **h != ph)
-            .chain(data.get_key_value(&ph));
+            .filter(|(h, _)| **h != ph && **h != nph)
+            .chain(data.get_key_value(&ph))
+            .chain(data.get_key_value(&nph));
         for (h, group) in ordered {
             for (i, d) in group.iter().enumerate() {
                 if self.types.contains_key(&(*h, i as u32)) {
@@ -71,16 +73,16 @@ impl Ctors {
                 self.types.insert((*h, i as u32), ids);
             }
         }
-        // Empty only when the prelude group is absent (hand-built tests); the store builds the
-        // group from the same table, so a missing name is an internal invariant failure.
-        if self.prelude.is_empty() && data.contains_key(&ph) {
+        // Empty only when the prelude groups are absent (hand-built tests); the store builds the
+        // groups from the same tables, so a missing name is an internal invariant failure.
+        if self.prelude.is_empty() && data.contains_key(&ph) && data.contains_key(&nph) {
             let infos = &self.infos;
             self.prelude = crate::PRELUDE_CTORS
                 .iter()
                 .map(|n| {
                     infos
                         .iter()
-                        .position(|c| c.ty.0 == ph && c.name == *n)
+                        .position(|c| (c.ty.0 == ph || c.ty.0 == nph) && c.name == *n)
                         .map(|i| i as CtorId)
                         .unwrap_or_else(|| panic!("the prelude group has no constructor {n}"))
                 })

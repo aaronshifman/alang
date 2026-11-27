@@ -168,11 +168,13 @@ pub const BUILTIN_TYPES: &[(&str, usize)] = &[
     ("Scope", 0),
     ("Chan", 1),
     ("Mutex", 1),
+    ("Conn", 0),
+    ("Listener", 0),
 ];
 
 /// Built-in types whose values have identity but no structure: eq, compare, hash and show
 /// reject them (they are not first-order).
-pub const OPAQUE_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex"];
+pub const OPAQUE_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex", "Conn", "Listener"];
 
 #[derive(Debug, Clone)]
 pub struct Env {

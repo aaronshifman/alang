@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use alang_syntax::{Diagnostic, last_segment, namespace_of};
-use alang_types::{Env, PRELUDE};
+use alang_types::{Env, PRELUDE, PRELUDE_NET};
 use rusqlite::Connection;
 
 use crate::batch::NoExternal;
@@ -21,8 +21,9 @@ use crate::hir::HData;
 use crate::view::{ctor_namer, load_data_group};
 
 struct Prelude {
-    group: HashedGroup<HData>,
-    /// Type name → its member, with its source and first-order flag.
+    /// The prelude's data groups: PRELUDE's, then PRELUDE_NET's (N4 plan A4).
+    groups: Vec<HashedGroup<HData>>,
+    /// Type name → its member, with its source and first-order flag, over every group.
     members: Vec<(&'static str, MemberRef, &'static str, bool)>,
 }
 
@@ -30,52 +31,65 @@ fn prelude() -> &'static Prelude {
     static P: OnceLock<Prelude> = OnceLock::new();
     P.get_or_init(|| {
         let env = Env::new();
-        let local: Vec<String> = PRELUDE.iter().map(|(n, _)| n.to_string()).collect();
-        let none = HashMap::new();
-        // `ty_ref` never asks `prelude()` for a member while it is being built: every PRELUDE
-        // name is in `data_local`, which it checks before `prelude_member`.
-        let ctx = Ctx {
-            data_local: &local,
-            term_local: &[],
-            data: &none,
-            terms: &none,
-            effects: &HashMap::new(),
-            mentioned: &Default::default(),
-            external: &NoExternal,
-        };
-        let infos: Vec<_> = PRELUDE
-            .iter()
-            .map(|(n, _)| env.data(n).expect("Env::new has the prelude"))
-            .collect();
-        let hdata = infos
-            .iter()
-            .map(|d| ctx.data(d).expect("the prelude converts"))
-            .collect();
-        let (group, idx) = hash_data_group(hdata);
-        let members = PRELUDE
-            .iter()
-            .zip(&infos)
-            .zip(idx)
-            .map(|(((name, src), info), i)| {
-                (
-                    *name,
-                    MemberRef {
-                        hash: group.hash,
-                        idx: i,
-                    },
-                    *src,
-                    info.first_order,
-                )
-            })
-            .collect();
-        Prelude { group, members }
+        let mut groups = Vec::new();
+        let mut members = Vec::new();
+        for table in [PRELUDE, PRELUDE_NET] {
+            let local: Vec<String> = table.iter().map(|(n, _)| n.to_string()).collect();
+            let none = HashMap::new();
+            // `ty_ref` never asks `prelude()` for a member while it is being built: every name
+            // a table's types mention is in its `data_local` (checked before `prelude_member`)
+            // or built in (PRELUDE_NET mentions only `String`).
+            let ctx = Ctx {
+                data_local: &local,
+                term_local: &[],
+                data: &none,
+                terms: &none,
+                effects: &HashMap::new(),
+                mentioned: &Default::default(),
+                external: &NoExternal,
+            };
+            let infos: Vec<_> = table
+                .iter()
+                .map(|(n, _)| env.data(n).expect("Env::new has the prelude"))
+                .collect();
+            let hdata = infos
+                .iter()
+                .map(|d| ctx.data(d).expect("the prelude converts"))
+                .collect();
+            let (group, idx) = hash_data_group(hdata);
+            members.extend(
+                table
+                    .iter()
+                    .zip(&infos)
+                    .zip(idx)
+                    .map(|(((name, src), info), i)| {
+                        (
+                            *name,
+                            MemberRef {
+                                hash: group.hash,
+                                idx: i,
+                            },
+                            *src,
+                            info.first_order,
+                        )
+                    }),
+            );
+            groups.push(group);
+        }
+        Prelude { groups, members }
     })
 }
 
-/// The hash of the prelude's data group. This is the crate's only public prelude surface:
-/// consumers load the group with `Codebase::data_group(&prelude_hash())`.
+/// The hash of the prelude's main data group (PRELUDE's types). Consumers load the group with
+/// `Codebase::data_group(&prelude_hash())`.
 pub fn prelude_hash() -> Hash {
-    prelude().group.hash
+    prelude().groups[0].hash
+}
+
+/// The hash of the prelude's net group (PRELUDE_NET: NetError), hashed apart from the main group
+/// so that adding it moved no existing hash (N4 plan A4).
+pub fn net_prelude_hash() -> Hash {
+    prelude().groups[1].hash
 }
 
 /// The member a prelude type name refers to.
@@ -117,23 +131,28 @@ pub(crate) fn prelude_members() -> impl Iterator<Item = (&'static str, MemberRef
     prelude().members.iter().map(|(n, m, ..)| (*n, *m))
 }
 
-/// Whether the group and all its member rows are already stored (read-only probe).
+/// Whether every prelude group and all its member rows are already stored (read-only probe).
 fn installed(conn: &Connection) -> DbResult<bool> {
     let p = prelude();
-    let hash = &p.group.hash.0[..];
-    let group: i64 = conn
-        .query_row("SELECT COUNT(*) FROM groups WHERE hash = ?1", [hash], |r| {
-            r.get(0)
-        })
-        .map_err(internal)?;
-    let members: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM members WHERE hash = ?1",
-            [hash],
-            |r| r.get(0),
-        )
-        .map_err(internal)?;
-    Ok(group == 1 && members == p.members.len() as i64)
+    for g in &p.groups {
+        let hash = &g.hash.0[..];
+        let group: i64 = conn
+            .query_row("SELECT COUNT(*) FROM groups WHERE hash = ?1", [hash], |r| {
+                r.get(0)
+            })
+            .map_err(internal)?;
+        let members: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM members WHERE hash = ?1",
+                [hash],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if group != 1 || members != g.members.len() as i64 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Makes sure the prelude is stored. An image that already has it is not written to (so
@@ -422,7 +441,9 @@ fn check_builtin_type_conflicts(conn: &Connection) -> DbResult<()> {
 
 fn install(conn: &Connection) -> DbResult<()> {
     let p = prelude();
-    insert_group(conn, Kind::Data, &p.group.hash, &p.group.bytes)?;
+    for g in &p.groups {
+        insert_group(conn, Kind::Data, &g.hash, &g.bytes)?;
+    }
     for (name, m, src, first_order) in &p.members {
         insert_member(
             conn,
@@ -447,9 +468,9 @@ fn install(conn: &Connection) -> DbResult<()> {
 pub(crate) fn check_conflicts(conn: &Connection) -> DbResult<()> {
     let p = prelude();
     let ctor_names: HashSet<&str> = p
-        .group
-        .members
+        .groups
         .iter()
+        .flat_map(|g| &g.members)
         .flat_map(|d| d.ctors.iter().map(|c| c.name.as_str()))
         .collect();
     let mut found = Vec::new();
@@ -522,7 +543,10 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut current: Vec<&str> = prelude_members().map(|(n, _)| n).collect();
+        let mut current: Vec<&str> = prelude_members()
+            .filter(|(_, m)| m.hash == prelude_hash())
+            .map(|(n, _)| n)
+            .collect();
         current.sort();
         assert_eq!(names, current);
         let past = MemberRef {

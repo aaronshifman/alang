@@ -15,10 +15,11 @@ use alang_syntax::{INT_MAX, INT_MIN, Lit};
 use crate::budget::{Budget, Config, Fault, Site};
 use crate::code::{Code, CodeTerm};
 use crate::conc::not_sendable;
-use crate::heap::{Heap, Obj};
+use crate::heap::{Heap, Obj, Sock};
+use crate::net::{self, NetErr};
 use crate::os::{self, IoErr};
 use crate::structural;
-use crate::tasks::{Clock, Group, GroupId, Key, Rng, Task, TaskId, Then, Unwind, Wait};
+use crate::tasks::{Clock, Dir, Group, GroupId, Key, Rng, Task, TaskId, Then, Unwind, Wait};
 use crate::value::{Decoded, Word};
 
 /// The 63 bits of an Int, as a two's-complement pattern.
@@ -429,6 +430,8 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     /// Tasks not done, counting the entry.
     pub(crate) live: usize,
     pub(crate) max_tasks: usize,
+    /// The most sockets open at once (N4 plan A19).
+    pub(crate) max_sockets: usize,
     /// `alang_lower::liveness` of each function unwinding has met, for `owned_at`.
     pub(crate) liveness: HashMap<FunId, Rc<Vec<BTreeSet<Var>>>>,
     /// The serial the next frame gets.
@@ -506,6 +509,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             waiters: HashMap::new(),
             live: 0,
             max_tasks: config.max_tasks,
+            max_sockets: config.max_sockets,
             liveness: HashMap::new(),
             next_serial: 0,
             guard: config.splice.then_some(Guard::Splice),
@@ -1931,6 +1935,8 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Exit => return Ok(PrimResult::Exit(self.int(a[0])?)),
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
+            NetResolve | TcpConnect | TcpListen | TcpAccept | TcpRead | TcpWrite | TcpShutdown
+            | TcpClose | ListenerClose | ConnAddrs | ListenerAddr => self.net_prim(p, a)?,
         };
         Ok(if p.yields() {
             PrimResult::Yield(v)
@@ -1938,6 +1944,163 @@ impl<'p> Machine<'p, '_, '_> {
             PrimResult::Value(v)
         })
     }
+}
+
+/// The network builtins (N4). The OS side is `crate::net`; the sockets live in `Heap.socks`.
+impl Machine<'_, '_, '_> {
+    fn net_prim(&mut self, p: Prim, a: &[Word]) -> Result<Word, Fault> {
+        use Prim::*;
+        Ok(match p {
+            NetResolve => {
+                let host = self.str(a[0])?.to_string();
+                let r = net::resolve(&host).map(|ips| {
+                    let xs = ips
+                        .into_iter()
+                        .map(|ip| self.string(net::ip_text(ip)))
+                        .collect();
+                    self.heap.alloc(Obj::Array(xs))
+                });
+                self.net_result(r)
+            }
+            TcpListen => {
+                let host = self.str(a[0])?.to_string();
+                let port = self.port(a[1])?;
+                self.sock_room()?;
+                let r = net::resolve(&host).and_then(|ips| {
+                    let s = net::listen(std::net::SocketAddr::new(ips[0], port))?;
+                    let local = net::local_addr(&s)?;
+                    let id = self.heap.add_sock(Sock {
+                        socket: Some(s),
+                        local,
+                        peer: None,
+                    });
+                    Ok(self.heap.alloc(Obj::Listener(id)))
+                });
+                self.net_result(r)
+            }
+            TcpClose | ListenerClose => {
+                let id = self.sock_of(a[0], p == ListenerClose)?;
+                self.heap.close_sock(id);
+                self.wake(Key::Sock(id, Dir::Read));
+                self.wake(Key::Sock(id, Dir::Write));
+                Word::UNIT
+            }
+            ConnAddrs => {
+                let id = self.sock_of(a[0], false)?;
+                let s = self.heap.sock(id).ok_or_else(freed_socket)?;
+                let (local, peer) = (s.local, s.peer);
+                let peer = peer.ok_or_else(|| Fault::internal("a Conn without a peer"))?;
+                let l = self.addr_pair(local);
+                let r = self.addr_pair(peer);
+                self.pctor(PreludeCtor::Pair, vec![l, r])
+            }
+            ListenerAddr => {
+                let id = self.sock_of(a[0], true)?;
+                let local = self.heap.sock(id).ok_or_else(freed_socket)?.local;
+                self.addr_pair(local)
+            }
+            TcpConnect => {
+                self.str(a[0])?;
+                self.port(a[1])?;
+                return Err(Fault::internal("tcp-connect lands in N4 Task 2"));
+            }
+            TcpRead => {
+                self.sock_of(a[0], false)?;
+                self.read_size(a[1])?;
+                return Err(Fault::internal("tcp-read lands in N4 Task 2"));
+            }
+            TcpAccept | TcpWrite | TcpShutdown => {
+                return Err(Fault::internal(format!("{} lands in N4 Task 2", p.name())));
+            }
+            _ => return Err(Fault::internal("not a network primitive")),
+        })
+    }
+
+    /// The prelude's NetError for `e` (plan A1).
+    fn net_error(&mut self, e: NetErr) -> Word {
+        let c = match e {
+            NetErr::Refused => PreludeCtor::Refused,
+            NetErr::Reset => PreludeCtor::Reset,
+            NetErr::Unreachable => PreludeCtor::Unreachable,
+            NetErr::HostNotFound => PreludeCtor::HostNotFound,
+            NetErr::AddrInUse => PreludeCtor::AddrInUse,
+            NetErr::NotAllowed => PreludeCtor::NotAllowed,
+            NetErr::Closed => PreludeCtor::Closed,
+            NetErr::Busy => PreludeCtor::Busy,
+            NetErr::Other(m) => {
+                let s = self.string(m);
+                return self.pctor(PreludeCtor::NetOther, vec![s]);
+            }
+        };
+        self.pctor(c, vec![])
+    }
+
+    /// `(Ok w)` or `(Err e)`; takes ownership of `w`.
+    fn net_result(&mut self, r: Result<Word, NetErr>) -> Word {
+        match r {
+            Ok(w) => self.pctor(PreludeCtor::Ok, vec![w]),
+            Err(e) => {
+                let e = self.net_error(e);
+                self.pctor(PreludeCtor::Err, vec![e])
+            }
+        }
+    }
+
+    /// A port argument: `net.bad_port` outside 0..=65535 (plan A11).
+    fn port(&self, w: Word) -> Result<u16, Fault> {
+        let p = self.int(w)?;
+        u16::try_from(p)
+            .map_err(|_| Fault::new("net.bad_port", format!("port {p} is outside 0..=65535")))
+    }
+
+    /// A `tcp-read` size: `net.bad_size` outside 1..=1048576 (plan A11).
+    fn read_size(&self, w: Word) -> Result<usize, Fault> {
+        let n = self.int(w)?;
+        if (1..=1 << 20).contains(&n) {
+            Ok(n as usize)
+        } else {
+            Err(Fault::new(
+                "net.bad_size",
+                format!("read size {n} is outside 1..=1048576"),
+            ))
+        }
+    }
+
+    /// `eval.too_many_sockets` if one more socket would take the run past its limit (A19).
+    fn sock_room(&self) -> Result<(), Fault> {
+        if self.heap.open_socks() >= self.max_sockets {
+            return Err(Fault::new(
+                "eval.too_many_sockets",
+                format!(
+                    "more than {} sockets would be open at once",
+                    self.max_sockets
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The `Heap.socks` id of a Conn (or, with `listener`, a Listener).
+    fn sock_of(&self, w: Word, listener: bool) -> Result<u32, Fault> {
+        match (self.heap.get(w), listener) {
+            (Some(Obj::Conn(id)), false) | (Some(Obj::Listener(id)), true) => Ok(*id),
+            _ => Err(Fault::internal(if listener {
+                "expected a Listener"
+            } else {
+                "expected a Conn"
+            })),
+        }
+    }
+
+    /// `(Pair host port)`, the host as address text (plan A9).
+    fn addr_pair(&mut self, a: std::net::SocketAddr) -> Word {
+        let h = self.string(net::ip_text(a.ip()));
+        self.pctor(PreludeCtor::Pair, vec![h, Word::int(a.port() as i64)])
+    }
+}
+
+fn freed_socket() -> Fault {
+    Fault::internal("a socket object outlived its entry")
 }
 
 /// Handlers and continuations (V7 H28): `handle`, `perform`, and calls of function values,

@@ -2021,7 +2021,10 @@ impl Codebase {
                 Kind::Data | Kind::Effect => {
                     is_ctor_name(new)
                         && !BUILTIN_TYPES.iter().any(|(n, _)| *n == new)
-                        && !alang_types::PRELUDE.iter().any(|(n, _)| *n == new)
+                        && !alang_types::PRELUDE
+                            .iter()
+                            .chain(alang_types::PRELUDE_NET)
+                            .any(|(n, _)| *n == new)
                 }
                 Kind::Spec | Kind::Law | Kind::Assumption => false,
             };

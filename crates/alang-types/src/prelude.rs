@@ -21,16 +21,25 @@ pub const PRELUDE: &[(&str, &str)] = &[
     ("FileInfo", "(data FileInfo (FileInfo Int Bool Int))"),
 ];
 
-/// Adds the prelude's types to `env`. Panics if the table is malformed: it is a constant, and
-/// the tests check it.
+/// N4's prelude type, in its own hashed group so that adding it moved no existing hash
+/// (N4 plan A4). Checked after PRELUDE; it may mention PRELUDE's types.
+pub const PRELUDE_NET: &[(&str, &str)] = &[(
+    "NetError",
+    "(data NetError (Refused) (Reset) (Unreachable) (HostNotFound) (AddrInUse) (NotAllowed) (Closed) (Busy) (NetOther String))",
+)];
+
+/// Adds the prelude's types to `env`: PRELUDE, then PRELUDE_NET, as two batches. Panics if a
+/// table is malformed: they are constants, and the tests check them.
 pub(crate) fn add_prelude(env: &mut Env) {
-    let decls: Vec<DataDecl> = PRELUDE
-        .iter()
-        .map(|(name, src)| match parse_program(src).as_deref() {
-            Ok([TopLevel::Data(d)]) => d.clone(),
-            r => panic!("prelude type `{name}` is not one data declaration: {r:?}"),
-        })
-        .collect();
-    let errs = check_data_batch(env, &decls);
-    assert!(errs.is_empty(), "the prelude has errors: {errs:?}");
+    for table in [PRELUDE, PRELUDE_NET] {
+        let decls: Vec<DataDecl> = table
+            .iter()
+            .map(|(name, src)| match parse_program(src).as_deref() {
+                Ok([TopLevel::Data(d)]) => d.clone(),
+                r => panic!("prelude type `{name}` is not one data declaration: {r:?}"),
+            })
+            .collect();
+        let errs = check_data_batch(env, &decls);
+        assert!(errs.is_empty(), "the prelude has errors: {errs:?}");
+    }
 }

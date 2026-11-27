@@ -129,7 +129,7 @@ typedef struct { Hdr h; Lock lock; int held; WaitQ waiters; W v; } MutexO;
  * and the C programs in tests/rt: the tables are empty and `main` is left out. */
 #ifdef ALANG_FMT_TEST
 static const char *const alang_ctor_names[1];
-static const int32_t alang_prelude_ctors[13];
+static const int32_t alang_prelude_ctors[22];
 static const int64_t alang_fun_count = 0;
 static const char *const alang_fun_defs[1];
 static const char *const alang_effect_names[1];
@@ -515,7 +515,8 @@ void rt_init_field(W o, int64_t i, W v) {
 /* Prelude constructors, in alang-lower's PreludeCtor order. */
 enum {
     P_NONE, P_SOME, P_LEFT, P_RIGHT, P_PAIR, P_OK, P_ERR, P_NOT_FOUND, P_PERMISSION_DENIED,
-    P_ALREADY_EXISTS, P_IS_DIRECTORY, P_OTHER, P_FILE_INFO
+    P_ALREADY_EXISTS, P_IS_DIRECTORY, P_OTHER, P_FILE_INFO, P_REFUSED, P_RESET, P_UNREACHABLE,
+    P_HOST_NOT_FOUND, P_ADDR_IN_USE, P_NOT_ALLOWED, P_CLOSED, P_BUSY, P_NET_OTHER
 };
 static W mk_ctor0(int p) { return mk_imm(K_CTOR, (uint64_t)alang_prelude_ctors[p]); }
 /* Takes ownership of `a`. */
@@ -3570,6 +3571,60 @@ W rt_p_random_seed(int32_t fid, W u) {
     uint64_t v;
     if (getentropy(&v, sizeof v) != 0) INTERNAL(fid, "cannot read OS entropy");
     return mk_int((int64_t)v);
+}
+/* ---- networking (N4) ---------------------------------------------------------------------- */
+/* N4 Task 1 stubs: replaced by the socket runtime in Task 3. Only the seven yielding prims are
+ * yield points. */
+W rt_p_net_resolve(int32_t fid, W h) {
+    yield_point(fid);
+    (void)h;
+    INTERNAL(fid, "net-resolve is not implemented natively yet");
+}
+W rt_p_tcp_connect(int32_t fid, W h, W p) {
+    yield_point(fid);
+    (void)h; (void)p;
+    INTERNAL(fid, "tcp-connect is not implemented natively yet");
+}
+W rt_p_tcp_listen(int32_t fid, W h, W p) {
+    yield_point(fid);
+    (void)h; (void)p;
+    INTERNAL(fid, "tcp-listen is not implemented natively yet");
+}
+W rt_p_tcp_accept(int32_t fid, W l) {
+    yield_point(fid);
+    (void)l;
+    INTERNAL(fid, "tcp-accept is not implemented natively yet");
+}
+W rt_p_tcp_read(int32_t fid, W c, W n) {
+    yield_point(fid);
+    (void)c; (void)n;
+    INTERNAL(fid, "tcp-read is not implemented natively yet");
+}
+W rt_p_tcp_write(int32_t fid, W c, W b) {
+    yield_point(fid);
+    (void)c; (void)b;
+    INTERNAL(fid, "tcp-write is not implemented natively yet");
+}
+W rt_p_tcp_shutdown(int32_t fid, W c) {
+    yield_point(fid);
+    (void)c;
+    INTERNAL(fid, "tcp-shutdown is not implemented natively yet");
+}
+W rt_p_tcp_close(int32_t fid, W c) {
+    (void)c;
+    INTERNAL(fid, "tcp-close is not implemented natively yet");
+}
+W rt_p_listener_close(int32_t fid, W l) {
+    (void)l;
+    INTERNAL(fid, "listener-close is not implemented natively yet");
+}
+W rt_p_conn_addrs(int32_t fid, W c) {
+    (void)c;
+    INTERNAL(fid, "conn-addrs is not implemented natively yet");
+}
+W rt_p_listener_addr(int32_t fid, W l) {
+    (void)l;
+    INTERNAL(fid, "listener-addr is not implemented natively yet");
 }
 W rt_p_args(int32_t fid, W u) {
     yield_point(fid);

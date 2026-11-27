@@ -227,6 +227,17 @@ const BUILTIN_ROWS: &[(&str, &[&str])] = &[
     ("now-ms", &["async"]),
     ("wall-ms", &["io"]),
     ("random-seed", &["io"]),
+    ("net-resolve", &["io", "exn"]),
+    ("tcp-connect", &["io", "exn"]),
+    ("tcp-listen", &["io", "exn"]),
+    ("tcp-accept", &["io", "exn"]),
+    ("tcp-read", &["io", "exn"]),
+    ("tcp-write", &["io", "exn"]),
+    ("tcp-shutdown", &["io", "exn"]),
+    ("tcp-close", &["io"]),
+    ("listener-close", &["io"]),
+    ("conn-addrs", &["io"]),
+    ("listener-addr", &["io"]),
     ("exit", &["io"]),
     ("panic", &["exn"]),
     ("scope", &["exn", "async"]),
@@ -265,6 +276,18 @@ fn every_builtin_has_an_explicit_row() {
         let names: Vec<&str> = row.labels.iter().map(|l| l.name()).collect();
         assert_eq!(names, *want, "{name}");
     }
+}
+
+#[test]
+fn conn_and_listener_are_opaque_and_sendable() {
+    for src in [
+        "(def f : (-> Conn Bool) (fn (c) (eq c c)))",
+        "(def g : (-> Listener String) (fn (l) (show l)))",
+    ] {
+        let errs = run(src).unwrap_err();
+        assert_eq!(errs[0].0, "type.not_first_order", "{src}: {errs:?}");
+    }
+    types("(def f (fn (s c) (spawn s (fn () (tcp-close c)))))");
 }
 
 #[test]

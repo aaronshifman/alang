@@ -152,6 +152,44 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("wall-ms", "(-> Unit (! [io] Int))"),
     // 63 bits of OS entropy (B1), to seed a generator; io, so properties and splices can't.
     ("random-seed", "(-> Unit (! [io] Int))"),
+    // Networking (N4). Sockets close when their last reference is dropped; tcp-close and
+    // listener-close close early. Hosts are names or IP literals; a port outside 0..=65535
+    // faults (net.bad_port), a read size outside 1..=1048576 faults (net.bad_size).
+    (
+        "net-resolve",
+        "(-> String (! [io exn] (Result (Array String) NetError)))",
+    ),
+    (
+        "tcp-connect",
+        "(-> String Int (! [io exn] (Result Conn NetError)))",
+    ),
+    (
+        "tcp-listen",
+        "(-> String Int (! [io exn] (Result Listener NetError)))",
+    ),
+    (
+        "tcp-accept",
+        "(-> Listener (! [io exn] (Result Conn NetError)))",
+    ),
+    (
+        "tcp-read",
+        "(-> Conn Int (! [io exn] (Result Bytes NetError)))",
+    ),
+    (
+        "tcp-write",
+        "(-> Conn Bytes (! [io exn] (Result Unit NetError)))",
+    ),
+    (
+        "tcp-shutdown",
+        "(-> Conn (! [io exn] (Result Unit NetError)))",
+    ),
+    ("tcp-close", "(-> Conn (! [io] Unit))"),
+    ("listener-close", "(-> Listener (! [io] Unit))"),
+    (
+        "conn-addrs",
+        "(-> Conn (! [io] (Pair (Pair String Int) (Pair String Int))))",
+    ),
+    ("listener-addr", "(-> Listener (! [io] (Pair String Int)))"),
     ("exit", "(forall (a) (-> Int (! [io] a)))"),
     ("panic", "(forall (a) (-> String (! [exn] a)))"),
     // Concurrency (spec 3.3-3.4). Variables listed in SENDABLE must be sendable. A thunk's

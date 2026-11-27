@@ -39,6 +39,9 @@ pub struct Config {
     pub halt: Option<Halt>,
     /// The run is a splice expanding (spec §7.3): io primitives fault with `splice.io`.
     pub splice: bool,
+    /// The most sockets open at once, counting connects in progress (N4 plan A19). Past it,
+    /// the run faults with `eval.too_many_sockets`.
+    pub max_sockets: usize,
 }
 
 impl Default for Config {
@@ -57,6 +60,7 @@ impl Default for Config {
             max_tasks: 10_000,
             halt: None,
             splice: false,
+            max_sockets: 1024,
         }
     }
 }

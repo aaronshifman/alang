@@ -89,8 +89,8 @@ impl Collected {
 /// Loads everything `entry` reaches.
 pub fn collect(src: &dyn Source, entry: &HDef) -> Result<Collected, Diagnostic> {
     let mut c = Collected::default();
-    let ph = alang_store::prelude_hash();
-    c.add_data(src, ph)?;
+    c.add_data(src, alang_store::prelude_hash())?;
+    c.add_data(src, alang_store::net_prelude_hash())?;
     let mut refs = Refs::default();
     refs.core(&entry.body);
     loop {

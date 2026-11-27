@@ -9,6 +9,7 @@ use alang_syntax::Sexpr;
 use crate::budget::{Budget, Fault};
 use crate::code;
 use crate::heap::{Heap, Obj};
+use crate::net;
 use crate::value::{Decoded, Word};
 
 /// A constructor value's id and fields, whether it is an immediate or on the heap.
@@ -304,6 +305,19 @@ fn show_limited(
                 Some(Obj::Scope(_)) => out.push_str("<scope>"),
                 Some(Obj::Chan(_)) => out.push_str("<chan>"),
                 Some(Obj::Mutex(_)) => out.push_str("<mutex>"),
+                // The addresses cached when the socket was made (N4 plan A2).
+                Some(Obj::Conn(id)) => match h.sock(*id) {
+                    Some(s) => out.push_str(&format!(
+                        "<conn {} -> {}>",
+                        net::addr_text(s.local),
+                        s.peer.map(net::addr_text).unwrap_or_default()
+                    )),
+                    None => return Err(Fault::internal("show reached a freed socket")),
+                },
+                Some(Obj::Listener(id)) => match h.sock(*id) {
+                    Some(s) => out.push_str(&format!("<listener {}>", net::addr_text(s.local))),
+                    None => return Err(Fault::internal("show reached a freed socket")),
+                },
                 Some(Obj::Code(t)) => {
                     out.push_str("(quote ");
                     out.push_str(&code::source(t, prog, budget)?);
@@ -426,6 +440,32 @@ mod tests {
         ] {
             assert_eq!(show(&h, &prog(), w, &mut budget()).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn show_prints_sockets_by_their_cached_addresses() {
+        let mut h = Heap::new();
+        let local = "127.0.0.1:80".parse().unwrap();
+        let peer = "[::1]:9".parse().unwrap();
+        let ids = [
+            h.add_sock(crate::Sock {
+                socket: None,
+                local,
+                peer: Some(peer),
+            }),
+            h.add_sock(crate::Sock {
+                socket: None,
+                local,
+                peer: None,
+            }),
+        ];
+        let c = h.alloc(Obj::Conn(ids[0]));
+        let l = h.alloc(Obj::Listener(ids[1]));
+        let text = |w| show(&h, &prog(), w, &mut budget()).unwrap();
+        assert_eq!(text(c), "<conn 127.0.0.1:80 -> [::1]:9>");
+        assert_eq!(text(l), "<listener 127.0.0.1:80>");
+        assert!(eq(&h, &prog(), c, l, &mut budget()).is_err());
+        assert!(hash(&h, &prog(), c, &mut budget()).is_err());
     }
 
     #[test]

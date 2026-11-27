@@ -99,6 +99,17 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("now-ms", Prim::NowMs, 1),
     ("wall-ms", Prim::WallMs, 1),
     ("random-seed", Prim::RandomSeed, 1),
+    ("net-resolve", Prim::NetResolve, 1),
+    ("tcp-connect", Prim::TcpConnect, 2),
+    ("tcp-listen", Prim::TcpListen, 2),
+    ("tcp-accept", Prim::TcpAccept, 1),
+    ("tcp-read", Prim::TcpRead, 2),
+    ("tcp-write", Prim::TcpWrite, 2),
+    ("tcp-shutdown", Prim::TcpShutdown, 1),
+    ("tcp-close", Prim::TcpClose, 1),
+    ("listener-close", Prim::ListenerClose, 1),
+    ("conn-addrs", Prim::ConnAddrs, 1),
+    ("listener-addr", Prim::ListenerAddr, 1),
     ("exit", Prim::Exit, 1),
     ("panic", Prim::Panic, 1),
     ("scope", Prim::Scope, 1),
@@ -169,6 +180,13 @@ impl Prim {
                 | Timeout
                 | Race
                 | WithMutex
+                | NetResolve
+                | TcpConnect
+                | TcpListen
+                | TcpAccept
+                | TcpRead
+                | TcpWrite
+                | TcpShutdown
         )
     }
 
@@ -196,6 +214,17 @@ impl Prim {
                 | WallMs
                 | RandomSeed
                 | Exit
+                | NetResolve
+                | TcpConnect
+                | TcpListen
+                | TcpAccept
+                | TcpRead
+                | TcpWrite
+                | TcpShutdown
+                | TcpClose
+                | ListenerClose
+                | ConnAddrs
+                | ListenerAddr
         )
     }
 
@@ -295,6 +324,10 @@ impl Prim {
                     | Exit
                     | Cancel
                     | RandomSeed
+                    | TcpClose
+                    | ListenerClose
+                    | ConnAddrs
+                    | ListenerAddr
             )
     }
 }

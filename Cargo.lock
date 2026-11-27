@@ -53,6 +53,8 @@ dependencies = [
  "alang-syntax",
  "alang-types",
  "getrandom",
+ "libc",
+ "socket2",
 ]
 
 [[package]]

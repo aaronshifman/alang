@@ -182,11 +182,42 @@ fn the_prelude_hash_is_pinned() {
 }
 
 #[test]
+fn the_net_prelude_hash_is_pinned() {
+    // Changing PRELUDE_NET changes the net group's hash in every image. Update this deliberately.
+    assert_eq!(
+        format!("{}", net_prelude_hash()),
+        "e92c19b006f3cf81466678c76e80bdce4d45aaafae7fa77a4585513231275533"
+    );
+}
+
+#[test]
+fn every_codebase_stores_net_error() {
+    let c = Codebase::open_in_memory().unwrap();
+    let g = c.data_group(&net_prelude_hash()).unwrap();
+    assert_eq!(g.len(), 1);
+    let ctors: Vec<String> = g[0].ctors.iter().map(|k| k.name.clone()).collect();
+    assert_eq!(ctors.len(), 9);
+    assert!(ctors.contains(&"HostNotFound".to_string()));
+    assert!(ctors.contains(&"NetOther".to_string()));
+}
+
+#[test]
+fn net_error_constructors_cannot_be_reused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let ds = c.define("(data T (Closed))").unwrap_err();
+    assert_eq!(ds[0].code, "resolve.duplicate_ctor", "{ds:#?}");
+    let ds = c.define("(namespace geo) (data T (Busy))").unwrap_err();
+    assert_eq!(ds[0].code, "resolve.reserved_name", "{ds:#?}");
+}
+
+#[test]
 fn a_type_cannot_be_renamed_to_a_prelude_name() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define("(data Foo (Foo Int))").unwrap();
     let builtin = c.rename(Kind::Data, "Foo", "Int").unwrap_err();
     let ds = c.rename(Kind::Data, "Foo", "Option").unwrap_err();
+    assert_eq!(ds[0].code, builtin[0].code);
+    let ds = c.rename(Kind::Data, "Foo", "NetError").unwrap_err();
     assert_eq!(ds[0].code, builtin[0].code);
     // The refused rename left the image working.
     c.define("(def one (fn () (Some 1)))").unwrap();

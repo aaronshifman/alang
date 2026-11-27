@@ -9,6 +9,8 @@ alang-store = { path = "../alang-store" }
 alang-syntax = { path = "../alang-syntax" }
 alang-types = { path = "../alang-types" }
 getrandom = "0.4"
+libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 alang-lower = { path = "../alang-lower" }

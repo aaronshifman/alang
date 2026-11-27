@@ -27,6 +27,16 @@ pub(crate) enum Key {
     Global(u32),
     /// The tasks of a scope a suspended continuation holds: the entry waits for them (H30).
     Orphans,
+    /// A socket (`Heap.socks` id) becoming readable or writable (N4 plan A18). Accept waits on
+    /// `Read`; a connect in progress on `Write`.
+    Sock(u32, Dir),
+}
+
+/// Which readiness a socket waiter needs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Dir {
+    Read,
+    Write,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

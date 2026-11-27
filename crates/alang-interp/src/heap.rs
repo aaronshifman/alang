@@ -49,6 +49,20 @@ pub enum Obj {
     /// A continuation: the machine's slot id (`Machine.conts`, V7 H28). Its segment's frames
     /// are machine state, like a task's frames, so it has no children. It is never sendable.
     Cont(u32),
+    /// A connection: its entry in `Heap.socks` (N4 plan A17). Freeing the object closes it.
+    Conn(u32),
+    /// A listener: its entry in `Heap.socks`.
+    Listener(u32),
+}
+
+/// An open (or closed) socket the heap owns (N4 plan A17). Dropping it closes the descriptor.
+#[derive(Debug)]
+pub struct Sock {
+    /// `None` once closed (`tcp-close`, `listener-close`).
+    pub socket: Option<socket2::Socket>,
+    /// The addresses, cached when the socket is made, so a closed socket prints the same.
+    pub local: std::net::SocketAddr,
+    pub peer: Option<std::net::SocketAddr>,
 }
 
 #[derive(Debug)]
@@ -81,6 +95,12 @@ pub struct Heap {
     /// The ids of continuations freed since the machine last routed them to their owners
     /// (V7 H29): dropping one unwinds its segment later, at a drop point of its task.
     pub(crate) dropped: Vec<u32>,
+    /// The sockets the run owns, indexed by `Obj::Conn`/`Obj::Listener` (`None` is a free
+    /// entry). Dropping the heap closes every one.
+    socks: Vec<Option<Sock>>,
+    free_socks: Vec<u32>,
+    /// The entries holding an open socket.
+    open: usize,
 }
 
 impl Obj {
@@ -96,6 +116,7 @@ impl Obj {
             Obj::Float(_) | Obj::Ref(_) | Obj::Task { .. } | Obj::Mutex(_) => 1,
             Obj::Code(_) => 3,
             Obj::Scope(_) | Obj::Cont(_) => 0,
+            Obj::Conn(_) | Obj::Listener(_) => 1,
             Obj::Chan(_) => 3,
         }
     }
@@ -114,7 +135,9 @@ impl Obj {
             | Obj::Float(_)
             | Obj::Code(_)
             | Obj::Scope(_)
-            | Obj::Cont(_) => {}
+            | Obj::Cont(_)
+            | Obj::Conn(_)
+            | Obj::Listener(_) => {}
         }
     }
 }
@@ -259,8 +282,10 @@ impl Heap {
                 }
                 self.live -= 1;
                 self.words = self.words.saturating_sub(obj.words());
-                if let Obj::Cont(id) = obj {
-                    self.dropped.push(id);
+                match obj {
+                    Obj::Cont(id) => self.dropped.push(id),
+                    Obj::Conn(id) | Obj::Listener(id) => self.drop_sock(id),
+                    _ => {}
                 }
                 obj.children(&mut work);
             }
@@ -294,6 +319,56 @@ impl Heap {
     /// The number of objects alive.
     pub fn live(&self) -> usize {
         self.live
+    }
+
+    /// Takes an entry for `s`, which may be open. Its id indexes `Obj::Conn`/`Obj::Listener`.
+    pub fn add_sock(&mut self, s: Sock) -> u32 {
+        if s.socket.is_some() {
+            self.open += 1;
+        }
+        match self.free_socks.pop() {
+            Some(id) => {
+                self.socks[id as usize] = Some(s);
+                id
+            }
+            None => {
+                self.socks.push(Some(s));
+                (self.socks.len() - 1) as u32
+            }
+        }
+    }
+
+    pub fn sock(&self, id: u32) -> Option<&Sock> {
+        self.socks.get(id as usize)?.as_ref()
+    }
+
+    pub fn sock_mut(&mut self, id: u32) -> Option<&mut Sock> {
+        self.socks.get_mut(id as usize)?.as_mut()
+    }
+
+    /// Closes the socket (its descriptor), keeping the entry and its cached addresses. A second
+    /// close does nothing.
+    pub fn close_sock(&mut self, id: u32) {
+        if let Some(s) = self.sock_mut(id)
+            && s.socket.take().is_some()
+        {
+            self.open -= 1;
+        }
+    }
+
+    /// Closes the socket and frees its entry.
+    pub fn drop_sock(&mut self, id: u32) {
+        self.close_sock(id);
+        if let Some(e) = self.socks.get_mut(id as usize)
+            && e.take().is_some()
+        {
+            self.free_socks.push(id);
+        }
+    }
+
+    /// The number of open sockets, counting a connect in progress (N4 plan A19).
+    pub fn open_socks(&self) -> usize {
+        self.open
     }
 
     /// A word for debugging and test messages.
@@ -406,6 +481,44 @@ mod tests {
         assert!(kids.is_empty());
         h.dec(c).unwrap();
         assert_eq!((h.live(), h.words()), (0, 0));
+    }
+
+    #[test]
+    fn freeing_a_socket_object_closes_and_frees_its_entry() {
+        let mut h = Heap::new();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = l.local_addr().unwrap();
+        let s = socket2::Socket::from(l);
+        let id = h.add_sock(Sock {
+            socket: Some(s),
+            local,
+            peer: None,
+        });
+        assert_eq!(h.open_socks(), 1);
+        let w = h.alloc(Obj::Listener(id));
+        assert!(!h.mutable_reachable(w), "sockets are sendable");
+        h.close_sock(id);
+        h.close_sock(id);
+        assert_eq!(h.open_socks(), 0);
+        assert_eq!(
+            h.sock(id).unwrap().local,
+            local,
+            "a closed socket keeps its addresses"
+        );
+        h.dec(w).unwrap();
+        assert!(h.sock(id).is_none());
+        // Dropping an open socket's object closes it.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let id2 = h.add_sock(Sock {
+            socket: Some(socket2::Socket::from(l)),
+            local,
+            peer: None,
+        });
+        assert_eq!(id2, id, "the freed entry is reused");
+        let w = h.alloc(Obj::Conn(id2));
+        assert_eq!(h.open_socks(), 1);
+        h.dec(w).unwrap();
+        assert_eq!((h.open_socks(), h.live()), (0, 0));
     }
 
     #[test]

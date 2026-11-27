@@ -245,6 +245,8 @@ while IFS= read -r line; do
       case "$mode" in
         unsupported) echo unsupported; echo '; this is not supported';;
         maybe) echo maybe;;
+        die-late) sleep 0.4; exit 1;;
+        die) exit 1;;
         *) echo sat;;
       esac;;
     *'(get-value'*)
@@ -330,4 +332,27 @@ fn a_stop_cancels_a_query_promptly_and_the_solver_recovers() {
             .answer,
         Answer::Sat
     );
+}
+
+/// z3 can crash when its own timeout cancels a check-sat: a death once the timeout has come
+/// is that timeout; a death before it is an internal unknown.
+#[test]
+fn a_death_after_the_timeout_is_a_timeout_and_before_it_is_unknown() {
+    let mut s = Solver::start(&fake_solver("death")).expect("the fake solver starts");
+    // The fake dies 400 ms into check-sat, past the 100 ms timeout and before the watchdog.
+    let r = s.query(
+        &q("; MODE-die-late\n(assert true)", &[]),
+        Duration::from_millis(100),
+    );
+    assert_eq!(r.answer, Answer::Timeout, "{r:?}");
+    let r = s.query(&q("; MODE-die\n(assert true)", &[]), Duration::from_secs(5));
+    assert_eq!(
+        r.answer,
+        Answer::Unknown("internal: the solver died".into()),
+        "{r:?}"
+    );
+    // Each death replaces the process.
+    let r = s.query(&q("(assert true)", &[]), Duration::from_secs(5));
+    assert_eq!(r.answer, Answer::Sat);
+    assert_eq!(s.starts(), 3);
 }

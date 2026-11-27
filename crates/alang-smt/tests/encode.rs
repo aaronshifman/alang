@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use alang_smt::encode::{self, Options};
 use alang_smt::mono::{self, NotAttempted};
-use alang_smt::{Answer, Query, Solver, SolverSpec};
+use alang_smt::{Answer, Query, Solver};
 use alang_store::Codebase;
 
 const BASE: &str = "(data (List a) (Nil) (Cons a (List a)))
@@ -289,31 +289,6 @@ fn ask(s: &mut Solver, script: String, timeout: Duration) -> Answer {
     .answer
 }
 
-fn internal(a: &Answer) -> bool {
-    matches!(a, Answer::Unknown(m) if m.starts_with("internal:"))
-}
-
-/// How many times a query is asked before an `internal: …` answer fails a test. z3 5.4.1 hits
-/// an assertion (theory_bv.cpp:1132, "UNEXPECTED CODE WAS REACHED") in about 1 of 50 runs of
-/// tree-cmp's negated query when its own `:timeout` cancels the search under load, at any
-/// budget; one retry was not enough under four concurrent test runs.
-const ATTEMPTS: usize = 3;
-
-/// `ask`, asked again on a fresh solver while the answer is `internal: …` (a z3 crash, or a
-/// handshake missed under load), up to [`ATTEMPTS`] times. A decided answer is never retried,
-/// so a wrong `sat` still fails; an `internal` answer every time is returned and fails the caller.
-fn ask_robust(spec: &SolverSpec, s: &mut Solver, script: String, timeout: Duration) -> Answer {
-    let mut a = ask(s, script.clone(), timeout);
-    for _ in 1..ATTEMPTS {
-        if !internal(&a) {
-            break;
-        }
-        *s = Solver::start(spec).unwrap_or_else(|e| panic!("{e}"));
-        a = ask(s, script.clone(), timeout);
-    }
-    a
-}
-
 #[test]
 fn the_solver_accepts_every_encoded_program() {
     let Some(spec) = alang_smt::test_solver() else {
@@ -327,14 +302,15 @@ fn the_solver_accepts_every_encoded_program() {
         for p in props {
             let prog = attempt(&c, &p.name).unwrap_or_else(|n| panic!("{}: {}", p.name, n.0));
             let e = encode::encode(&prog, Options::default());
-            let a = ask_robust(&spec, &mut s, e.decls.clone(), EASY);
+            let a = ask(&mut s, e.decls.clone(), EASY);
             assert_eq!(a, Answer::Sat, "{}\n{}", p.name, e.decls);
             // Every corpus law holds, so a sat answer is a wrong encoding; unsat, unknown or a
-            // timeout are all well-formed (a short timeout under load is not decided). Only an
-            // `internal` answer that survives a retry on a fresh solver fails.
-            let a = ask_robust(&spec, &mut s, negated(&e), Duration::from_millis(500));
+            // timeout are all well-formed. z3 5.4.1 sometimes crashes when its own timeout
+            // cancels this search under load; the solver reports that crash as the timeout.
+            let a = ask(&mut s, negated(&e), Duration::from_millis(500));
             assert!(
-                a != Answer::Sat && !internal(&a),
+                a != Answer::Sat
+                    && !matches!(a, Answer::Unknown(ref m) if m.starts_with("internal:")),
                 "{}: {a:?}\n{}",
                 p.name,
                 e.decls
@@ -355,11 +331,7 @@ fn false_and_sabotaged_laws_are_satisfiable_when_negated() {
 (law comm (fn (a b) (eq (+ a b) (+ b a))))");
         for (law, sabotage) in [("empty", false), ("small", false), ("comm", true)] {
             let e = encode::encode(&attempt(&c, law).unwrap(), Options { sabotage });
-            assert_eq!(
-                ask_robust(&spec, &mut s, negated(&e), EASY),
-                Answer::Sat,
-                "{law}"
-            );
+            assert_eq!(ask(&mut s, negated(&e), EASY), Answer::Sat, "{law}");
         }
         // Validity keeps surrogates and out-of-range code points out.
         let e = encode::encode(&attempt(&c, "small").unwrap(), Options::default());
@@ -367,7 +339,7 @@ fn false_and_sabotaged_laws_are_satisfiable_when_negated() {
             "(assert (not (|prop| |in0|)))",
             "(assert (not (|prop| |in0|)))\n(assert (not (= |in0| (_ bv1114111 21))))",
         );
-        assert_eq!(ask_robust(&spec, &mut s, script, EASY), Answer::Unsat);
+        assert_eq!(ask(&mut s, script, EASY), Answer::Unsat);
     });
 }
 

@@ -219,21 +219,6 @@ const ROWS: &[&str] = &[
 /// Generous: these queries are easy, the limit only guards against a hang under load.
 const EASY: Duration = Duration::from_secs(30);
 
-/// `s.query`, asked again while the answer is `internal: …` (a z3 crash, or a handshake missed
-/// under load; the solver restarts its process on the next query), up to 3 times: z3 5.4.1 can
-/// hit an internal assertion when a search is cancelled under load. A decided answer is never
-/// retried, so a disagreement still fails; an `internal` answer every time is kept.
-fn ask(s: &mut Solver, q: &Query, timeout: Duration) -> alang_smt::Reply {
-    let mut r = s.query(q, timeout);
-    for _ in 1..3 {
-        match &r.answer {
-            Answer::Unknown(m) if m.starts_with("internal:") => r = s.query(q, timeout),
-            _ => break,
-        }
-    }
-    r
-}
-
 fn codebase() -> Codebase {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(DEFS).unwrap_or_else(|d| panic!("{d:?}"));
@@ -299,8 +284,7 @@ fn agree(env: &Env, s: &mut Solver, src: &str) -> Result<(), String> {
             enc.decls
         )
     };
-    let r = ask(
-        s,
+    let r = s.query(
         &Query {
             script: enc.decls.clone(),
             values: vec![enc.entry.clone()],
@@ -320,8 +304,7 @@ fn agree(env: &Env, s: &mut Solver, src: &str) -> Result<(), String> {
     }
     if p.ret == mono::MTy::Bool {
         // The solver's reasoning, not only its evaluator, agrees with the interpreter (A12).
-        let r = ask(
-            s,
+        let r = s.query(
             &Query {
                 script: format!("{}(assert (not (= {} {want})))\n", enc.decls, enc.entry),
                 values: vec![],
@@ -377,7 +360,7 @@ fn all_defined<'r>(env: &Env, s: &mut Solver, rows: impl IntoIterator<Item = &'r
         let (p, enc) = program(env, row);
         for o in alang_smt::query::definedness(&p, &enc) {
             sites += 1;
-            let r = ask(s, &o.query, EASY);
+            let r = s.query(&o.query, EASY);
             if r.answer != Answer::Unsat {
                 failures.push(format!(
                     "row {row}: site {} is {:?}",
@@ -407,7 +390,7 @@ fn every_corpus_division_is_proved_defined() {
         let (p, enc) = program(&env, "(+ 1 (/ 1 (- 2 (* 2 1))))");
         let os = alang_smt::query::definedness(&p, &enc);
         assert_eq!(os.len(), 1);
-        assert_eq!(ask(&mut s, &os[0].query, EASY).answer, Answer::Sat);
+        assert_eq!(s.query(&os[0].query, EASY).answer, Answer::Sat);
     });
 }
 
@@ -494,8 +477,7 @@ fn interpreter_and_solver_agree_on_generated_inputs() {
 
 /// Whether the solver proves `(= TERM expected)`, i.e. `(not …)` is `unsat`, over `decls`.
 fn holds(s: &mut Solver, decls: &str, term: &str, expected: bool) {
-    let r = ask(
-        s,
+    let r = s.query(
         &Query {
             script: format!("{decls}(assert (not (= {term} {expected})))\n"),
             values: vec![],

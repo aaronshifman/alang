@@ -419,9 +419,13 @@ impl Solver {
         };
         let cmds = format!("(push 1)\n{}\n{timeout_opt}(check-sat)", q.script);
         let end = deadline(timeout.saturating_add(GRACE));
-        let got = match self.run(&cmds, end) {
+        let sent = Instant::now();
+        let got = match self.run_or_fail(&cmds, end) {
             Ok(got) => got,
-            Err(a) => return answer(a),
+            // A11: a death once the solver's own timeout has come is that timeout (see
+            // `unknown_reason`); a death before it stays an internal unknown.
+            Err(Fail::Died) if sent.elapsed() >= timeout => return answer(Answer::Timeout),
+            Err(fail) => return answer(answer_of(fail)),
         };
         let reply = match got.as_slice() {
             [Sexp::Atom(a)] if a == "sat" => {
@@ -467,19 +471,17 @@ impl Solver {
 
     /// Runs commands on the live process; any failure kills it and becomes an answer.
     fn run(&mut self, cmds: &str, deadline: Option<Instant>) -> Result<Vec<Sexp>, Answer> {
+        self.run_or_fail(cmds, deadline).map_err(answer_of)
+    }
+
+    /// [`Solver::run`], with the failure itself.
+    fn run_or_fail(&mut self, cmds: &str, deadline: Option<Instant>) -> Result<Vec<Sexp>, Fail> {
         let proc = self.proc.as_mut().expect("a running solver");
-        match proc.exec(cmds, deadline, self.cancel.as_ref()) {
-            Ok(got) => Ok(got),
-            Err(fail) => {
-                self.stop();
-                Err(match fail {
-                    Fail::Timeout => Answer::Timeout,
-                    Fail::Cancelled => Answer::Cancelled,
-                    Fail::Died => Answer::Unknown("internal: the solver died".into()),
-                    Fail::Error(m) => Answer::Unknown(format!("internal: {m}")),
-                })
-            }
+        let got = proc.exec(cmds, deadline, self.cancel.as_ref());
+        if got.is_err() {
+            self.stop();
         }
+        got
     }
 
     /// The values of `terms` in the current model. A big model takes a while to print, so
@@ -559,7 +561,23 @@ fn label_of(got: &[Sexp]) -> Result<String, String> {
     Ok(format!("{} {first}", text(name).to_lowercase()))
 }
 
-/// A11: a reason mentioning a timeout, cancellation or resource limit is a timeout.
+/// The answer a failed batch gives (A11): the watchdog's expiry is a timeout, and a death (EOF)
+/// is an internal unknown, except as [`Solver::query`] makes it a timeout (see
+/// [`unknown_reason`]).
+fn answer_of(fail: Fail) -> Answer {
+    match fail {
+        Fail::Timeout => Answer::Timeout,
+        Fail::Cancelled => Answer::Cancelled,
+        Fail::Died => Answer::Unknown("internal: the solver died".into()),
+        Fail::Error(m) => Answer::Unknown(format!("internal: {m}")),
+    }
+}
+
+/// A11: a reason mentioning a timeout, cancellation or resource limit is a timeout. So is a
+/// death while waiting for `check-sat`'s answer once the query's own timeout has passed: z3
+/// 5.4.1 sometimes crashes (`ASSERTION VIOLATION` in theory_bv.cpp) when its `:timeout`
+/// cancels a check-sat under load, and that crash is the timeout it was cancelling for. A
+/// death before that point says nothing about the query: it stays `internal: the solver died`.
 fn unknown_reason(got: &[Sexp]) -> Answer {
     let reason = info(got, ":reason-unknown")
         .map(text)

@@ -36,6 +36,7 @@ dependencies = [
  "alang-interp",
  "alang-llvm",
  "alang-mcp",
+ "alang-smt",
  "alang-store",
  "alang-syntax",
  "rusqlite",

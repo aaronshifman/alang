@@ -6,7 +6,7 @@ with GADTs. Code does not live in files: it lives in a codebase, a content-addre
 hashed definitions in one SQLite file, which you change through an MCP server or the `alang`
 CLI. Definitions run in an interpreter (`eval`) or compile to native executables through LLVM
 (`build`). Specs, laws and `refines` state properties that are checked on generated inputs
-(sampled, or exhaustively up to a size), and a human can lock them so agents can't weaken them.
+(sampled, exhaustively up to a size, or proved by an SMT solver), and a human can lock them so agents can't weaken them.
 There are namespaces, read-only libraries (every new image gets `lib.std`), and structured
 concurrency (scopes, tasks, channels, mutexes), and effects you declare yourself, with
 handlers.
@@ -128,7 +128,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | `alang serve` | Run the MCP server on stdio. Creates the codebase if missing. |
 | `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
 | `alang eval [--seed n] [--real-clock] '<expr>'` | Type-check and run an expression in the interpreter. `--seed` picks the interleaving of spawned tasks (default 0); `--real-clock` makes `sleep` really wait. |
-| `alang check [name] [--trials n] [--seed s\|random] [--exhaustive]` | Run specs and laws; exits 1 unless every property passed. |
+| `alang check [name] [--trials n] [--seed s\|random] [--exhaustive] [--prove]` | Run specs and laws; exits 1 unless every property passed. `--prove` also tries an SMT proof (see Proofs). |
 | `alang check --adequacy [--target <def>] <name>` | Mutation-test a passing spec or law; exits 1 unless every mutant was killed. |
 | `alang build --main <name> -o <out>` | Compile a `(-> Unit Unit)` definition to a native executable. |
 | `alang find [--docs] <pattern>` | Search definitions by type, or note text with `--docs`. |
@@ -141,6 +141,59 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | `alang lib install\|upgrade\|remove\|ls\|pack\|unmount …` | Manage libraries (bundles made by `lib pack`, or `builtin` for std). |
 
 `eval` and `build` need an existing codebase. `import` refuses an existing one.
+
+## Proofs
+
+`alang check --prove [name]` (MCP: `check` with `prove: true`) also tries to prove each property
+with an SMT solver, on top of the usual run. A proved property reads `passed (proved)`, the
+strongest evidence: example < sampled < exhaustive < proved. A property that can't be proved
+keeps its sampled (or exhaustive) evidence, and the CLI adds why, e.g.
+`len-pos: passed (sampled, 100 trials, seed …); proof: not_attempted (uses String in len-pos)`. The proof
+status is one of `proved`, `refuted`, `unknown`, `timeout`, `not_attempted` or `no_solver`.
+`--prove` composes with `--exhaustive`, not with `--adequacy`, and doesn't change the exit status
+rules or the call's time budget.
+
+**Installing a solver.** alang talks to z3 (or cvc5) over a pipe. `mise install` installs the z3
+version pinned in `mise.toml`; `brew install z3` works too. `ALANG_SMT` picks the solver: unset or
+`z3` (z3 on `PATH`), `cvc5`, an absolute path to either, or `none` to turn proving off. Without a
+solver every property says `no_solver` and keeps its sampled evidence.
+
+**What can be proved.** Everything the property reaches (its callees, transitively) must be:
+- pure: no io, `st`, async or user effects, and terminating, unless the function is claimed with
+  `(assume-total NAME)`;
+- first-order: no lambdas or closures, no partial application, no function-typed parameter,
+  field or `let`;
+- over Int, Bool, Char and Unit, and data types and GADTs built from them (no String, Float,
+  Array, Ref, …; no existential constructors);
+- built from literals, variables, calls, constructors, `let`, `if`, `match` and the builtins
+  `+ - * / % < <= > >= not eq compare char->int`. Int is 63-bit and wraps, as at run time.
+
+`/` and `%` are allowed only where the solver shows the divisor can't be zero on that path (given
+the enclosing `if`/`match` conditions). Otherwise the property is not attempted, with
+`possible division by zero at PATH`. Anything else outside the fragment is not attempted, and
+the reason names the first offender: `uses String in NAME`, `may not terminate: NAME`,
+`uses a function value in NAME`. Higher-order laws (over `map` or `fold` with a lambda) are out.
+
+**How.** First a plain query: the negated property over its inputs. `unsat` is a proof. A
+counterexample from the solver is replayed in the interpreter: if it fails, it's an ordinary
+counterexample (shrunk, shown as source; the property fails, `proof: refuted`). If it passes,
+the encoding is wrong (an alang bug): the result gets a `check.smt_mismatch` warning and keeps
+its sampled evidence; set `ALANG_SMT_DUMP=DIR` to save the query. If the plain query is
+undecided, structural induction is tried on each input of a recursive data type, in parameter
+order, one case per constructor, with the hypothesis over the other inputs left general. That
+reads `passed (proved by induction on xs)`. There is no lemma discovery: a law that needs one
+stays `unknown`. Each property gets 2000 ms of solver time (`ALANG_SMT_TIME_MS`).
+
+**Assumptions.** A proof that reaches an `(assume-total NAME)` function takes the claim at its
+word and says so: `passed (proved, assuming total: gcd)`. `unassume`, or changing the function
+so the claim goes stale, drops the proof.
+
+**Caching.** A proof is cached by content hash like any check result, with the solver, the
+encoding version and the assumptions it used. `define` and a plain `check` show a cached proof
+without running the solver; a change to anything the property reaches drops it, and the property
+falls back to its sampled evidence. `unknown`, timeouts, mismatches and `no_solver` are never
+cached. Proofs live only in the image's cache: `export` doesn't write them, so an imported image
+is proved again.
 
 ## Locks
 
@@ -161,6 +214,9 @@ approve its own properties.
 | --- | --- |
 | `ALANG_CLANG` | Path to the clang used for native builds (default: `clang` on `PATH`). |
 | `ALANG_CHECK_TIME_MS` | Time budget, in milliseconds, for property checks: those `define`/`update` run, `check`, and `check --adequacy` (CLI and server). |
+| `ALANG_SMT` | The SMT solver for `--prove`: `z3` (default, on `PATH`), `cvc5`, an absolute path to either, or `none`. |
+| `ALANG_SMT_TIME_MS` | Solver time per property, in milliseconds, for `--prove` (default 2000). |
+| `ALANG_SMT_DUMP` | A directory: when the SMT encoding disagrees with the interpreter (`check.smt_mismatch`), the query is saved there. |
 | `ALANG_SANITIZE` | `thread` or `address`: build native executables with that sanitizer. |
 | `ALANG_THREADS` | Worker threads in a native executable (1–1024; default: the number of cores). |
 | `ALANG_IO_THREADS` | File and stdin IO threads in a native executable (1–64; default 4). |

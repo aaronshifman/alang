@@ -8,7 +8,7 @@
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
 //!              [--max-steps n] [--timeout-ms n]
-//! alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
+//! alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive] [--prove]
 //! alang check  --codebase <file> --adequacy [--target <def>] <name>
 //! alang lock   --codebase <file> <name>
 //! alang unlock --codebase <file> <name>
@@ -62,7 +62,7 @@ const USAGE: &str = "usage:
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
                [--max-steps n] [--timeout-ms n]
-  alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
+  alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive] [--prove]
   alang check  --codebase <file> --adequacy [--target <def>] <name>
   alang lock   --codebase <file> <name>
   alang unlock --codebase <file> <name>
@@ -103,7 +103,9 @@ vanished (idle, stale or evicted); the program's `exit n` is printed as `exit n`
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one. `check` runs specs and laws (without a name, not
 those of installed libraries) and exits with 1 unless every property passed. `--exhaustive`
-runs each property on every input up to a size that grows until the time (30 s) runs out.
+runs each property on every input up to a size that grows until the time (30 s) runs out. `--prove`
+also tries to prove each property with an SMT solver (z3, or `ALANG_SMT`): a proved one
+prints `passed (proved)`; any other keeps its evidence and adds `; proof: STATUS (why)`.
 
 `lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is. `lock` on a definition also locks its `(assume-total NAME)` claim. `assumptions` lists those claims, one `NAME<TAB>current|stale` line each, with `<TAB>locked` or `<TAB>drifted` when locked.
 
@@ -141,6 +143,8 @@ struct Args {
     target: Option<String>,
     /// `--exhaustive` was given (`check` enumerates inputs by size).
     exhaustive: bool,
+    /// `--prove` was given (`check` also tries an SMT proof).
+    prove: bool,
     /// `--as <mount>` (`lib install`).
     mount_as: Option<String>,
     /// `--dry-run` was given (`lib upgrade` only reports).
@@ -195,6 +199,7 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--main" if flags => a.main = Some(value(arg)?),
             "--docs" if flags => a.docs = true,
             "--exhaustive" if flags => a.exhaustive = true,
+            "--prove" if flags => a.prove = true,
             "--real-clock" if flags => a.real_clock = true,
             "-o" if flags => a.out = Some(value(arg)?.into()),
             "--trials" if flags => {
@@ -394,7 +399,7 @@ fn eval(
 /// the seed), then the counterexample (with the seed that found it, or the size at which
 /// enumeration found it) or fault.
 fn check_line(r: &alang_check::CheckResult) -> String {
-    use alang_check::{Evidence, Status};
+    use alang_check::{Evidence, ProofStatus, Status};
     let mut s = format!("{}: {}", r.property, r.status_text());
     if r.status == Status::Passed && r.evidence == Some(Evidence::Sampled) {
         s.pop();
@@ -412,6 +417,13 @@ fn check_line(r: &alang_check::CheckResult) -> String {
     }
     if r.drifted {
         s.push_str(" [drifted: re-approve with `alang lock`]");
+    }
+    // `--prove` on a property it didn't prove: say why, after the evidence it kept.
+    if let Some(p) = r.proof.as_ref().filter(|p| p.status != ProofStatus::Proved) {
+        s.push_str(&format!("; proof: {}", p.status.as_str()));
+        if let Some(why) = &p.reason {
+            s.push_str(&format!(" ({why})"));
+        }
     }
     for w in &r.warnings {
         s.push_str(&format!("; warning {}: {}", w.code, w.message));
@@ -437,12 +449,14 @@ fn check(
     trials: Option<u32>,
     seed: Option<String>,
     exhaustive: bool,
+    prove: bool,
 ) -> Result<ExitCode, ExitCode> {
     use alang_check::{CheckConfig, Scope, Status};
     let mut cfg = CheckConfig {
         // Deepening runs until the time is up, so an exhaustive check gets MCP's 30 s, not 10 min.
         time: std::time::Duration::from_secs(if exhaustive { 30 } else { 600 }),
         exhaustive,
+        prove: prove.then(alang_check::ProveConfig::default),
         ..CheckConfig::default()
     };
     if let Some(n) = trials {
@@ -1149,6 +1163,12 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     if a.exhaustive && a.adequacy {
         return Err(usage("`--exhaustive` does not apply to `--adequacy`"));
     }
+    if a.prove && cmd.as_str() != "check" {
+        return Err(usage("only `check` takes `--prove`"));
+    }
+    if a.prove && a.adequacy {
+        return Err(usage("`--prove` does not apply to `--adequacy`"));
+    }
     if (a.mount_as.is_some()
         || a.dry_run
         || a.force
@@ -1289,6 +1309,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                 a.trials,
                 a.seed,
                 a.exhaustive,
+                a.prove,
             )
         }
         "lock" | "unlock" => {

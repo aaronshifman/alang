@@ -376,6 +376,9 @@ fn the_instructions_explain_the_evidence_levels() {
         "`exhaustive: true`",
         "`bound`",
         "`complete`",
+        "proved",
+        "`prove:true`",
+        "assume-total",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }

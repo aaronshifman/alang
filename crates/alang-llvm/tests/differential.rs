@@ -143,6 +143,14 @@ fn faults_match_the_interpreter() {
             "(def main (fn () (let ((x (shift-right-logical 1 63))) unit)))",
             "int.bad_shift",
         ),
+        (
+            "(def main (fn () (let ((x (shift-left 1 -4611686018427387904))) unit)))",
+            "int.bad_shift",
+        ),
+        (
+            "(def main (fn () (let ((x (shift-right 1 4611686018427387903))) unit)))",
+            "int.bad_shift",
+        ),
     ];
     // A generous wall-clock budget: under load, the default 5 s could turn the deep recursion
     // of the stack-overflow case into `eval.timeout`.
@@ -157,6 +165,13 @@ fn faults_match_the_interpreter() {
         let (_, err, status) = native(&c, &[]);
         assert_eq!(status, 101, "{src}: {err}");
         assert!(err.starts_with(&format!("error[{code}]")), "{src}: {err}");
+        // The bad-shift message names the amount, so the native one must say the same. The
+        // interpreter's message ends with its own location, ` (in `main`, #hash)`.
+        if code == "int.bad_shift" {
+            let message = ds[0].message.split(" (in `").next().unwrap();
+            let want = format!("error[{code}]: {message} (in `main`)");
+            assert_eq!(err.lines().next(), Some(want.as_str()), "{src}");
+        }
     }
 }
 

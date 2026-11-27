@@ -174,3 +174,27 @@ fn bitwise_properties_hold() {
     assert_eq!(r.len(), 6);
     assert!(r.iter().all(|x| x.status == Status::Passed), "{r:#?}");
 }
+
+/// `slice-length` folds i and j into 0..=n (the remainder before the absolute value, so a sampled
+/// INT_MIN can't wrap). `compare-like-arrays` builds its arrays inside the property, so its `st`
+/// touches no generated input.
+#[test]
+fn bytes_properties_hold() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(law utf8-round-trip (fn (s) (eq (bytes->string (string->bytes s)) (Some s))))\n\
+         (law append-adds-lengths (fn (a b) (eq (bytes-length (bytes-append a b)) (+ (bytes-length a) (bytes-length b)))))\n\
+         (law slice-has-its-width (fn (b i j) (let ((n (+ (bytes-length b) 1))) (let ((i (% i n)) (j (% j n)))\n\
+            (let ((i (if (< i 0) (- 0 i) i)) (j (if (< j 0) (- 0 j) j)))\n\
+            (if (<= i j) (eq (bytes-length (bytes-slice b i j)) (- j i)) true))))))\n\
+         (law compare-like-arrays (fn (a b) (eq (compare a b) (compare (bytes-to-array a) (bytes-to-array b)))))\n\
+         (law array-round-trip (fn (b) (eq (bytes-from-array (bytes-to-array b)) b)))",
+    )
+    .unwrap();
+    let r = run(&mut c, Scope::All);
+    assert_eq!(r.len(), 5);
+    assert!(
+        r.iter().all(|x| x.status == Status::Passed && x.trials > 0),
+        "{r:#?}"
+    );
+}

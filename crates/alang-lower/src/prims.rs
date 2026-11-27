@@ -64,6 +64,14 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("char->int", Prim::CharToInt, 1),
     ("int->char", Prim::IntToChar, 1),
     ("char->string", Prim::CharToString, 1),
+    ("bytes-length", Prim::BytesLength, 1),
+    ("bytes-get", Prim::BytesGet, 2),
+    ("bytes-slice", Prim::BytesSlice, 3),
+    ("bytes-append", Prim::BytesAppend, 2),
+    ("string->bytes", Prim::StringToBytes, 1),
+    ("bytes->string", Prim::BytesToString, 1),
+    ("bytes-from-array", Prim::BytesFromArray, 1),
+    ("bytes-to-array", Prim::BytesToArray, 1),
     ("array-new", Prim::ArrayNew, 2),
     ("array-length", Prim::ArrayLength, 1),
     ("array-get", Prim::ArrayGet, 2),
@@ -269,6 +277,11 @@ impl Prim {
                     | StringLength
                     | CharToInt
                     | CharToString
+                    | BytesLength
+                    | BytesAppend
+                    | StringToBytes
+                    | BytesToString
+                    | BytesToArray
                     | ArrayLength
                     | RefNew
                     | RefGet

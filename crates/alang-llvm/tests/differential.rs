@@ -151,6 +151,40 @@ fn faults_match_the_interpreter() {
             "(def main (fn () (let ((x (shift-right 1 4611686018427387903))) unit)))",
             "int.bad_shift",
         ),
+        (
+            "(def main (fn () (let ((x (bytes-get #x\"00\" 1))) unit)))",
+            "eval.index_out_of_bounds",
+        ),
+        (
+            "(def main (fn () (let ((x (bytes-get #x\"00\" -1))) unit)))",
+            "eval.index_out_of_bounds",
+        ),
+        (
+            "(def main (fn () (let ((x (bytes-slice #x\"0011\" 2 1))) unit)))",
+            "eval.index_out_of_bounds",
+        ),
+        (
+            "(def main (fn () (let ((x (bytes-slice #x\"0011\" 0 3))) unit)))",
+            "eval.index_out_of_bounds",
+        ),
+        (
+            "(def main (fn () (let ((x (bytes-slice #x\"0011\" -1 1))) unit)))",
+            "eval.index_out_of_bounds",
+        ),
+        (
+            "(def main (fn () (let ((x (bytes-from-array (array-new 1 256)))) unit)))",
+            "eval.bad_byte",
+        ),
+        (
+            "(def main (fn () (let ((a (array-new 3 0)) (u (array-set! a 2 -1)) (x (bytes-from-array a))) unit)))",
+            "eval.bad_byte",
+        ),
+        // Doubling one byte 27 times: the last append, 2^27 bytes, is over the limit of 10^8.
+        (
+            "(def dbl (fn (b k) (if (<= k 0) b (dbl (bytes-append b b) (- k 1)))))\n\
+             (def main (fn () (let ((x (dbl #x\"00\" 27))) unit)))",
+            "eval.out_of_memory",
+        ),
     ];
     // A generous wall-clock budget: under load, the default 5 s could turn the deep recursion
     // of the stack-overflow case into `eval.timeout`.
@@ -165,12 +199,14 @@ fn faults_match_the_interpreter() {
         let (_, err, status) = native(&c, &[]);
         assert_eq!(status, 101, "{src}: {err}");
         assert!(err.starts_with(&format!("error[{code}]")), "{src}: {err}");
-        // The bad-shift message names the amount, so the native one must say the same. The
-        // interpreter's message ends with its own location, ` (in `main`, #hash)`. This assumes
-        // the fault is raised in the main task: a spawned task's adds `(in a task spawned in …)`.
-        if code == "int.bad_shift" {
-            let message = ds[0].message.split(" (in `").next().unwrap();
-            let want = format!("error[{code}]: {message} (in `main`)");
+        // The bad-shift and Bytes messages name the operands, so the native ones must say the
+        // same. The interpreter's message ends with its own location, ` (in `f`, #hash)`. This
+        // assumes the fault is raised in the main task: a spawned task's adds `(in a task
+        // spawned in …)`.
+        if code == "int.bad_shift" || src.contains("bytes-") {
+            let (message, at) = ds[0].message.split_once(" (in `").unwrap();
+            let def = at.split('`').next().unwrap();
+            let want = format!("error[{code}]: {message} (in `{def}`)");
             assert_eq!(err.lines().next(), Some(want.as_str()), "{src}");
         }
     }
@@ -936,6 +972,54 @@ fn bytes_match_the_interpreter() {
             lines.push(format!("(compare {x} {y})"));
         }
     }
+    same_results(&lines);
+}
+
+/// The Bytes edge corpus for the builtins: empty, a NUL, a lone high byte, two-byte UTF-8, a
+/// cut-off sequence, a surrogate, past U+10FFFF, and a mixed run.
+const BYTES_BUILTIN_EDGES: [&str; 8] = [
+    "#x\"\"",
+    "#x\"00\"",
+    "#x\"ff\"",
+    "#x\"c3a9\"",
+    "#x\"c3\"",
+    "#x\"eda080\"",
+    "#x\"f4908080\"",
+    "#x\"00ff10\"",
+];
+
+/// Every Bytes builtin agrees with the interpreter over the edge corpus: every index, every
+/// range, every pair appended, `bytes->string` on each, and the array round trip.
+#[test]
+fn bytes_builtins_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines = Vec::new();
+    for x in BYTES_BUILTIN_EDGES {
+        let n = (x.len() - 4) / 2;
+        lines.push(format!("(bytes-length {x})"));
+        lines.push(format!("(bytes->string {x})"));
+        lines.push(format!("(bytes-to-array {x})"));
+        lines.push(format!("(bytes-from-array (bytes-to-array {x}))"));
+        for k in 0..n {
+            lines.push(format!("(bytes-get {x} {k})"));
+        }
+        for i in 0..=n {
+            for j in i..=n {
+                lines.push(format!("(bytes-slice {x} {i} {j})"));
+            }
+        }
+        for y in BYTES_BUILTIN_EDGES {
+            lines.push(format!("(bytes-append {x} {y})"));
+        }
+    }
+    for s in ["", "a", "é", "日本", "😀", "a\\nb"] {
+        lines.push(format!("(string->bytes \"{s}\")"));
+        lines.push(format!("(bytes->string (string->bytes \"{s}\"))"));
+    }
+    lines.push("(bytes-from-array (array-new 2 255))".into());
+    lines.push("(bytes-from-array (array-new 0 255))".into());
     same_results(&lines);
 }
 

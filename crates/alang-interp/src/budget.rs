@@ -10,7 +10,8 @@ use crate::control::Halt;
 pub struct Config {
     pub max_steps: u64,
     pub timeout: Duration,
-    /// The most elements an array (or bytes a string built by `string-append`) may hold.
+    /// The most elements an array (or bytes a string built by `string-append`, or a byte
+    /// string built by `bytes-append` or `bytes-from-array`) may hold.
     pub max_alloc: usize,
     /// The most frames the stack may hold.
     pub max_depth: usize,

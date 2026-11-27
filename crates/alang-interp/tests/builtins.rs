@@ -201,3 +201,111 @@ fn a_spliced_bytes_literal_keeps_its_value() {
         o => panic!("{o:?}"),
     }
 }
+
+/// The Bytes builtins: indices are byte offsets, `bytes-slice` is start to end exclusive,
+/// `bytes->string` is `None` on anything that isn't well-formed UTF-8 (a lone byte, a cut-off
+/// sequence, a surrogate, past U+10FFFF).
+#[test]
+fn bytes_builtins() {
+    for (src, want) in [
+        (r#"(bytes-length #x"00ff10")"#, "3"),
+        (r#"(bytes-length #x"")"#, "0"),
+        (r#"(bytes-get #x"00ff10" 1)"#, "255"),
+        (r#"(bytes-get #x"00ff10" 0)"#, "0"),
+        (r#"(bytes-slice #x"00ff10" 1 3)"#, r#"#x"ff10""#),
+        (r#"(bytes-slice #x"00ff10" 3 3)"#, r#"#x"""#),
+        (r#"(bytes-slice #x"" 0 0)"#, r#"#x"""#),
+        (r#"(bytes-append #x"00" #x"ff")"#, r#"#x"00ff""#),
+        (r#"(bytes-append #x"" #x"")"#, r#"#x"""#),
+        (r#"(string->bytes "é")"#, r#"#x"c3a9""#),
+        (r#"(string->bytes "")"#, r#"#x"""#),
+        (r#"(bytes->string #x"c3a9")"#, r#"(Some "é")"#),
+        (r#"(bytes->string #x"")"#, r#"(Some "")"#),
+        (r#"(bytes->string #x"61")"#, r#"(Some "a")"#),
+        (r#"(bytes->string #x"ff")"#, "(None)"),
+        (r#"(bytes->string #x"c3")"#, "(None)"),
+        (r#"(bytes->string #x"eda080")"#, "(None)"),
+        (r#"(bytes->string #x"f4908080")"#, "(None)"),
+        (r#"(bytes->string #x"c0af")"#, "(None)"),
+        ("(bytes-from-array (array-new 2 7))", r#"#x"0707""#),
+        ("(bytes-from-array (array-new 0 7))", r#"#x"""#),
+        ("(bytes-from-array (array-new 1 255))", r#"#x"ff""#),
+        (r#"(bytes-to-array #x"0aff")"#, "(array 10 255)"),
+        (r#"(bytes-to-array #x"")"#, "(array)"),
+    ] {
+        assert_eq!(value(src), want, "{src}");
+    }
+    for (src, code, msg) in [
+        (
+            r#"(bytes-get #x"00" 1)"#,
+            "eval.index_out_of_bounds",
+            "index 1 is out of bounds for length 1",
+        ),
+        (
+            r#"(bytes-get #x"00" -1)"#,
+            "eval.index_out_of_bounds",
+            "index -1 is out of bounds for length 1",
+        ),
+        (
+            r#"(bytes-slice #x"0011" 2 1)"#,
+            "eval.index_out_of_bounds",
+            "2..1 is not a range of bytes of length 2",
+        ),
+        (
+            r#"(bytes-slice #x"0011" 0 3)"#,
+            "eval.index_out_of_bounds",
+            "0..3 is not a range of bytes of length 2",
+        ),
+        (
+            r#"(bytes-slice #x"0011" -1 1)"#,
+            "eval.index_out_of_bounds",
+            "-1..1 is not a range of bytes of length 2",
+        ),
+        (
+            "(bytes-from-array (array-new 1 256))",
+            "eval.bad_byte",
+            "element 0 is 256, which is not a byte (0..=255)",
+        ),
+        (
+            "(let ((a (array-new 3 0))) (let ((u (array-set! a 2 -1))) (bytes-from-array a)))",
+            "eval.bad_byte",
+            "element 2 is -1, which is not a byte (0..=255)",
+        ),
+    ] {
+        let (c, m) = fault(src);
+        assert_eq!(c, code, "{src}");
+        assert!(m.starts_with(msg), "{src}: {m}");
+    }
+}
+
+/// `bytes-append` and `bytes-from-array` refuse a result over `max_alloc` bytes, like
+/// `string-append`; `bytes-to-array` one over `max_alloc` elements, like `array-new`.
+#[test]
+fn bytes_results_are_limited_like_strings_and_arrays() {
+    let c = Codebase::open_in_memory().unwrap();
+    let config = Config {
+        max_alloc: 3,
+        ..Config::default()
+    };
+    for (src, msg) in [
+        (
+            r#"(bytes-append #x"0011" #x"2233")"#,
+            "a byte string of 4 is larger than the limit of 3",
+        ),
+        (
+            r#"(bytes-to-array #x"00112233")"#,
+            "an array of 4 is larger than the limit of 3",
+        ),
+    ] {
+        let ds = eval(&c, src, &config).unwrap_err();
+        assert_eq!(ds[0].code, "eval.out_of_memory", "{src}");
+        assert!(ds[0].message.starts_with(msg), "{src}: {}", ds[0].message);
+    }
+    for src in [
+        r#"(bytes-append #x"0011" #x"22")"#,
+        r#"(bytes-to-array #x"001122")"#,
+        "(bytes-from-array (array-new 3 1))",
+    ] {
+        assert!(eval(&c, src, &config).is_ok(), "{src}");
+    }
+}

@@ -79,6 +79,16 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("char->int", "(-> Char (! [] Int))"),
     ("int->char", "(-> Int (! [exn] Char))"),
     ("char->string", "(-> Char (! [] String))"),
+    // Bytes (B1): immutable byte strings. Indices fault out of range; `bytes-slice` is start to
+    // end exclusive; bytes-from-array faults on an element outside 0..=255 (`eval.bad_byte`).
+    ("bytes-length", "(-> Bytes (! [] Int))"),
+    ("bytes-get", "(-> Bytes Int (! [exn] Int))"),
+    ("bytes-slice", "(-> Bytes Int Int (! [exn] Bytes))"),
+    ("bytes-append", "(-> Bytes Bytes (! [] Bytes))"),
+    ("string->bytes", "(-> String (! [] Bytes))"),
+    ("bytes->string", "(-> Bytes (! [] (Option String)))"),
+    ("bytes-from-array", "(-> (Array Int) (! [st exn] Bytes))"),
+    ("bytes-to-array", "(-> Bytes (! [st] (Array Int)))"),
     // Mutable arrays.
     (
         "array-new",

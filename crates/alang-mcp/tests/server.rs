@@ -443,6 +443,8 @@ fn builtin_types_shown_are_their_real_types() {
         [
             "append-file",
             "args",
+            "bytes->string",
+            "bytes-from-array",
             "cwd",
             "env-var",
             "file-info",

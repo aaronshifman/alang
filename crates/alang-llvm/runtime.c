@@ -571,7 +571,8 @@ int64_t rt_ctor_tag(int32_t fid, W w) {
 int64_t rt_payload(W w) { return IS_INT(w) ? int_of(w) : (int64_t)imm_payload(w); }
 
 /* ---- strings and floats --------------------------------------------------------------- */
-/* Not limited by MAX_ALLOC: like the interpreter, only string-append, array-new and array-push are. */
+/* Not limited by MAX_ALLOC: like the interpreter, only string-append, array-new and array-push
+ * are (and among Bytes, bytes-append, bytes-from-array and bytes-to-array). */
 static W mk_str(int32_t fid, const char *b, int64_t n) {
     Str *s = obj_new(fid, T_STR, 0, sizeof(Str) + (size_t)n + 1);
     s->len = n;
@@ -605,7 +606,7 @@ static Str *want_str(int32_t fid, W w) {
     if (!IS_PTR(w) || HDR(w)->tag != T_STR) INTERNAL(fid, "expected a String");
     return AS(Str, w);
 }
-static inline Byt *want_bytes(int32_t fid, W w) {
+static Byt *want_bytes(int32_t fid, W w) {
     if (!IS_PTR(w) || HDR(w)->tag != T_BYTES) INTERNAL(fid, "expected Bytes");
     return AS(Byt, w);
 }
@@ -2910,7 +2911,7 @@ W rt_p_ref_set(int32_t fid, W r, W v) {
     return UNIT;
 }
 
-/* ---- IO --------------------------------------------------------------------------------- */
+/* ---- bytes ---------------------------------------------------------------------------- */
 /* Whether b[0..n) is well-formed UTF-8 (no overlongs, no surrogates, at most U+10FFFF). */
 static int valid_utf8(const unsigned char *b, size_t n) {
     size_t i = 0;
@@ -2933,6 +2934,57 @@ static int valid_utf8(const unsigned char *b, size_t n) {
     }
     return 1;
 }
+W rt_p_bytes_length(int32_t fid, W a) { return mk_int(want_bytes(fid, a)->len); }
+W rt_p_bytes_get(int32_t fid, W a, W i) {
+    Byt *x = want_bytes(fid, a);
+    return mk_int(x->b[index_in(fid, x->len, want_int(fid, i))]);
+}
+W rt_p_bytes_slice(int32_t fid, W a, W i, W j) {
+    Byt *s = want_bytes(fid, a);
+    int64_t x = want_int(fid, i), y = want_int(fid, j);
+    if (x < 0 || y > s->len || x > y)
+        rt_fault(fid, "eval.index_out_of_bounds", "%lld..%lld is not a range of bytes of length %lld", (long long)x, (long long)y, (long long)s->len);
+    return mk_bytes(fid, s->b + x, y - x);
+}
+/* bytes-append and bytes-from-array are limited by MAX_ALLOC bytes like string-append, and
+ * bytes-to-array by MAX_ALLOC elements like array-new, so they fault at the interpreter's sizes. */
+W rt_p_bytes_append(int32_t fid, W a, W b) {
+    Byt *x = want_bytes(fid, a), *y = want_bytes(fid, b);
+    int64_t n = x->len + y->len;
+    if (n > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "a byte string of %lld is larger than the limit of %lld", (long long)n, MAX_ALLOC);
+    Byt *s = obj_new(fid, T_BYTES, 0, sizeof(Byt) + (size_t)n);
+    s->len = n;
+    if (x->len) memcpy(s->b, x->b, (size_t)x->len);
+    if (y->len) memcpy(s->b + x->len, y->b, (size_t)y->len);
+    return (W)(intptr_t)s;
+}
+W rt_p_string_to_bytes(int32_t fid, W a) { Str *s = want_str(fid, a); return mk_bytes(fid, s->b, s->len); }
+W rt_p_bytes_to_string(int32_t fid, W a) {
+    Byt *x = want_bytes(fid, a);
+    if (!valid_utf8(x->b, (size_t)x->len)) return mk_ctor0(P_NONE);
+    return mk_ctor1(fid, P_SOME, mk_str(fid, (const char *)x->b, x->len));
+}
+W rt_p_bytes_from_array(int32_t fid, W a) {
+    Arr *x = want_arr(fid, a);
+    if (x->len > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "a byte string of %lld is larger than the limit of %lld", (long long)x->len, MAX_ALLOC);
+    for (int64_t k = 0; k < x->len; k++) {
+        int64_t v = want_int(fid, x->buf[k]);
+        if (v < 0 || v > 255) rt_fault(fid, "eval.bad_byte", "element %lld is %lld, which is not a byte (0..=255)", (long long)k, (long long)v);
+    }
+    Byt *s = obj_new(fid, T_BYTES, 0, sizeof(Byt) + (size_t)x->len);
+    s->len = x->len;
+    for (int64_t k = 0; k < x->len; k++) s->b[k] = (unsigned char)int_of(x->buf[k]);
+    return (W)(intptr_t)s;
+}
+W rt_p_bytes_to_array(int32_t fid, W a) {
+    Byt *x = want_bytes(fid, a);
+    if (x->len > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "an array of %lld is larger than the limit of %lld", (long long)x->len, MAX_ALLOC);
+    W r = mk_array(fid, x->len);
+    for (int64_t k = 0; k < x->len; k++) AS(Arr, r)->buf[k] = mk_int(x->b[k]);
+    return r;
+}
+
+/* ---- IO --------------------------------------------------------------------------------- */
 
 /* ---- the blocking file pool (spec §5.3, A3) ----------------------------------------------- */
 /* File and stdin IO runs on ALANG_IO_THREADS pool threads (1..=64, default 4), so a task waiting

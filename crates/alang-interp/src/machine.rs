@@ -1381,6 +1381,13 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
+    fn bytes(&self, w: Word) -> Result<&[u8], Fault> {
+        match self.heap.get(w) {
+            Some(Obj::Bytes(bs)) => Ok(bs),
+            _ => Err(Fault::internal("expected Bytes")),
+        }
+    }
+
     fn array(&self, w: Word) -> Result<&Vec<Word>, Fault> {
         match self.heap.get(w) {
             Some(Obj::Array(xs)) => Ok(xs),
@@ -1653,6 +1660,77 @@ impl<'p> Machine<'p, '_, '_> {
             CharToString => {
                 let c = self.char(a[0])?;
                 self.string(c.to_string())
+            }
+            BytesLength => Word::int(self.bytes(a[0])?.len() as i64),
+            BytesGet => {
+                let i = self.int(a[1])?;
+                let bs = self.bytes(a[0])?;
+                Word::int(i64::from(bs[index(bs.len(), i)?]))
+            }
+            BytesSlice => {
+                let (i, j) = (self.int(a[1])?, self.int(a[2])?);
+                let bs = self.bytes(a[0])?;
+                let n = bs.len();
+                let ok = |k: i64| usize::try_from(k).ok().filter(|k| *k <= n);
+                let sub = match (ok(i), ok(j)) {
+                    (Some(i), Some(j)) if i <= j => bs[i..j].to_vec(),
+                    _ => {
+                        return Err(Fault::new(
+                            "eval.index_out_of_bounds",
+                            format!("{i}..{j} is not a range of bytes of length {n}"),
+                        ));
+                    }
+                };
+                self.heap.alloc(Obj::Bytes(sub))
+            }
+            BytesAppend => {
+                let (x, y) = (self.bytes(a[0])?, self.bytes(a[1])?);
+                let n = x.len().saturating_add(y.len());
+                if n > self.max_alloc {
+                    return Err(out_of_memory("a byte string", n, self.max_alloc));
+                }
+                self.reserve(n.div_ceil(8))?;
+                let v = [x, y].concat();
+                self.heap.alloc(Obj::Bytes(v))
+            }
+            StringToBytes => {
+                let v = self.str(a[0])?.as_bytes().to_vec();
+                self.heap.alloc(Obj::Bytes(v))
+            }
+            BytesToString => {
+                let s = String::from_utf8(self.bytes(a[0])?.to_vec()).ok();
+                let w = s.map(|s| self.string(s));
+                self.option(w)
+            }
+            BytesFromArray => {
+                let xs = self.array(a[0])?;
+                if xs.len() > self.max_alloc {
+                    return Err(out_of_memory("a byte string", xs.len(), self.max_alloc));
+                }
+                let mut v = Vec::with_capacity(xs.len());
+                for (k, w) in xs.iter().enumerate() {
+                    let Decoded::Int(n) = w.decode() else {
+                        return Err(Fault::internal("expected an Int"));
+                    };
+                    let b = u8::try_from(n).map_err(|_| {
+                        Fault::new(
+                            "eval.bad_byte",
+                            format!("element {k} is {n}, which is not a byte (0..=255)"),
+                        )
+                    })?;
+                    v.push(b);
+                }
+                self.reserve(v.len().div_ceil(8))?;
+                self.heap.alloc(Obj::Bytes(v))
+            }
+            BytesToArray => {
+                let bs = self.bytes(a[0])?;
+                if bs.len() > self.max_alloc {
+                    return Err(out_of_memory("an array", bs.len(), self.max_alloc));
+                }
+                self.reserve(bs.len())?;
+                let ws = bs.iter().map(|b| Word::int(i64::from(*b))).collect();
+                self.heap.alloc(Obj::Array(ws))
             }
             ArrayNew => {
                 let n = self.int(a[0])?;

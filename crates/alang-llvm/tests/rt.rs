@@ -47,6 +47,12 @@ fn header_bits_marking_and_atomic_rc() {
     rt_test("header", &[], &[]);
 }
 
+/// A23: every NaN is one value to the runtime's `eq`, `compare` and `hash`, whatever its bits.
+#[test]
+fn every_nan_is_one_value() {
+    rt_test("floats", &[], &[]);
+}
+
 #[test]
 fn the_runtime_is_thread_safe() {
     rt_test("threads", &[], &[]);

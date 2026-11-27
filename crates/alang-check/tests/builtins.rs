@@ -123,3 +123,31 @@ fn bytes_inputs_enumerate_exhaustively() {
         })
     );
 }
+
+#[test]
+fn float_properties_hold() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(law floor-ceil (fn (x) (if (is-finite x) (if (<=. (floor x) x) (<=. x (ceil x)) false) true)))\n\
+         (def fabs (fn (x) (if (<. x 0.0) (-. 0.0 x) x)))\n\
+         (law sqrt-square (fn (x) (if (if (is-finite x) (<. (fabs x) 1.0e150) false)\n\
+            (<=. (fabs (-. (sqrt (*. x x)) (fabs x))) (*. 1.0e-12 (fabs x))) true)))",
+    )
+    .unwrap();
+    let r = run(&mut c, Scope::All);
+    assert_eq!(r.len(), 2);
+    assert!(r.iter().all(|x| x.status == Status::Passed), "{r:#?}");
+}
+
+/// A NaN counterexample prints as `#nan`, which reads back as the failing input.
+#[test]
+fn a_nan_counterexample_pastes_back() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(law reflexive (fn (x) (<=. x x)))").unwrap();
+    let r = run(&mut c, Scope::All);
+    assert_eq!(r[0].status, Status::Failed, "{r:#?}");
+    let ce = &r[0].counterexample.as_ref().unwrap()[0];
+    assert_eq!(ce, "#nan");
+    let v = alang_interp::eval(&c, &format!("(<=. {ce} {ce})"), &Config::default()).unwrap();
+    assert_eq!(v.outcome, alang_interp::EvalOutcome::Value("false".into()));
+}

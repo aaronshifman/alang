@@ -2674,6 +2674,63 @@ W rt_p_float_to_int(int32_t fid, W a) {
     if (t < -4611686018427387904.0) return mk_int(INT_MIN63);
     return mk_int((int64_t)t);
 }
+/* Float math (B1): libm, IEEE results outside the domain. `round` is half away from zero. */
+#define F1(name, expr) W name(int32_t fid, W a) { double x = want_float(fid, a); return expr; }
+F1(rt_p_sqrt, mk_float(fid, sqrt(x)))
+F1(rt_p_floor, mk_float(fid, floor(x)))
+F1(rt_p_ceil, mk_float(fid, ceil(x)))
+F1(rt_p_round, mk_float(fid, round(x)))
+F1(rt_p_trunc, mk_float(fid, trunc(x)))
+F1(rt_p_exp, mk_float(fid, exp(x)))
+F1(rt_p_log, mk_float(fid, log(x)))
+F1(rt_p_log2, mk_float(fid, log2(x)))
+F1(rt_p_log10, mk_float(fid, log10(x)))
+F1(rt_p_sin, mk_float(fid, sin(x)))
+F1(rt_p_cos, mk_float(fid, cos(x)))
+F1(rt_p_tan, mk_float(fid, tan(x)))
+F1(rt_p_asin, mk_float(fid, asin(x)))
+F1(rt_p_acos, mk_float(fid, acos(x)))
+F1(rt_p_atan, mk_float(fid, atan(x)))
+F1(rt_p_is_nan, mk_bool(isnan(x)))
+F1(rt_p_is_infinite, mk_bool(isinf(x)))
+F1(rt_p_is_finite, mk_bool(isfinite(x)))
+#undef F1
+FOP(rt_p_powf, mk_float(fid, pow(x, y)))
+FOP(rt_p_atan2, mk_float(fid, atan2(x, y)))
+
+/* Mirrors alang_syntax's floattext `is_float_text`: -?D+(.D+)?([eE][+-]?D+)? */
+static int float_grammar(const char *s, int64_t n) {
+    int64_t i = 0, d;
+    if (i < n && s[i] == '-') i++;
+    for (d = i; i < n && s[i] >= '0' && s[i] <= '9'; i++) {}
+    if (i == d) return 0;
+    if (i < n && s[i] == '.') {
+        i++;
+        for (d = i; i < n && s[i] >= '0' && s[i] <= '9'; i++) {}
+        if (i == d) return 0;
+    }
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+        for (d = i; i < n && s[i] >= '0' && s[i] <= '9'; i++) {}
+        if (i == d) return 0;
+    }
+    return i == n;
+}
+/* `(Some x)` for float text (alang_syntax::parse_float_text), else `(None)`. strtod is correctly
+ * rounded and, since the runtime never calls setlocale, reads in the C locale; every Str is
+ * NUL-terminated, and the grammar stops strtod at its end. */
+W rt_p_string_to_float(int32_t fid, W a) {
+    Str *s = want_str(fid, a);
+    double x;
+    uint64_t nan_bits = 0x7FF8000000000000ULL; /* Rust's f64::NAN */
+    if (s->len == 3 && !memcmp(s->b, "nan", 3)) memcpy(&x, &nan_bits, 8);
+    else if (s->len == 3 && !memcmp(s->b, "inf", 3)) x = INFINITY;
+    else if (s->len == 4 && !memcmp(s->b, "-inf", 4)) x = -INFINITY;
+    else if (float_grammar(s->b, s->len)) x = strtod(s->b, NULL);
+    else return mk_ctor0(P_NONE);
+    return mk_ctor1(fid, P_SOME, mk_float(fid, x));
+}
 
 /* ---- strings and chars ---------------------------------------------------------------- */
 static int is_boundary(Str *s, int64_t i) {
@@ -3497,9 +3554,16 @@ static int ctor_parts(W w, uint32_t *tag, W **f, int64_t *n) {
     if (!IS_INT(w) && imm_kind(w) == K_CTOR) { *tag = (uint32_t)imm_payload(w); *f = NULL; *n = 0; return 1; }
     return 0;
 }
-static int64_t total_key(double x) {
-    int64_t i;
+/* A float as eq, compare and hash see it (A23): every NaN, whatever its sign or payload, is
+ * Rust's f64::NAN (positive, so it orders after inf); every other float keeps its bits. */
+static uint64_t canon_bits(double x) {
+    uint64_t i;
+    if (isnan(x)) return 0x7FF8000000000000ULL;
     memcpy(&i, &x, sizeof i);
+    return i;
+}
+static int64_t total_key(double x) {
+    int64_t i = (int64_t)canon_bits(x);
     return i ^ (int64_t)(((uint64_t)(i >> 63)) >> 1);
 }
 #define SIGN(x, y) ((x) < (y) ? -1 : (x) > (y) ? 1 : 0)
@@ -3578,7 +3642,7 @@ W rt_p_hash(int32_t fid, W w0) {
         Hdr *h = HDR(w);
         switch (h->tag) {
         case T_STR: fnv_word(&fnv, 6); fnv_word(&fnv, (uint64_t)AS(Str, w)->len); fnv_bytes(&fnv, AS(Str, w)->b, (size_t)AS(Str, w)->len); break;
-        case T_FLOAT: { uint64_t bits; memcpy(&bits, &AS(Flt, w)->x, 8); fnv_word(&fnv, 7); fnv_word(&fnv, bits); break; }
+        case T_FLOAT: fnv_word(&fnv, 7); fnv_word(&fnv, canon_bits(AS(Flt, w)->x)); break;
         case T_ARRAY: { Arr *a = AS(Arr, w); fnv_word(&fnv, 8); fnv_word(&fnv, (uint64_t)a->len); for (int64_t i = a->len - 1; i >= 0; i--) HPUSH(a->buf[i]); break; }
         case T_REF: fnv_word(&fnv, 9); HPUSH(AS(RefO, w)->v); break;
         case T_CLOSURE:
@@ -3745,8 +3809,8 @@ static int format_shortest(double x, char *buf, int *k_out) {
 /* Rust's `{:?}` for f64 (decimal when 1e-4 <= |x| < 1e16, otherwise exponent form), plus alang's
  * rule that a float always contains a '.'. `out` needs 32 bytes. */
 static void fmt_float(double x, char *out) {
-    if (isnan(x)) { strcpy(out, "nan"); return; }
-    if (isinf(x)) { strcpy(out, x > 0 ? "inf" : "-inf"); return; }
+    if (isnan(x)) { strcpy(out, "#nan"); return; }
+    if (isinf(x)) { strcpy(out, x > 0 ? "#inf" : "#-inf"); return; }
     if (x == 0) { strcpy(out, signbit(x) ? "-0.0" : "0.0"); return; }
     char dig[32];
     int k, nd = format_shortest(x, dig, &k);

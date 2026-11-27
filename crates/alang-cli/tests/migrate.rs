@@ -834,36 +834,60 @@ fn a_namespaced_pow_migrates() {
 #[test]
 fn migrate_refuses_namespaced_names_that_end_in_a_builtin() {
     // `resolve::reserved`: a namespaced name may not end in a built-in name, so the import would
-    // refuse each of these once B1's built-ins exist. Library names (std's) are left out.
+    // refuse each of these once B1's built-ins exist. Library names (std's) are left out. This
+    // alang refuses them too, so they are defined under other names and renamed in SQL.
     let d = temp("v2-namespaced-builtins");
     let old = v2_image_with(
         &d,
-        "(def geo.round (fn (x) (+ x 1)))\n\
-         (effect fx.Logger (log : (-> String Unit)) (note : (-> Unit)))\n\
-         (law geo.floor (fn (x) (eq x x)))\n\
+        "(def geo.rnd (fn (x) (+ x 1)))\n\
+         (effect fx.Logger (lgx : (-> String Unit)) (note : (-> Unit)))\n\
+         (law geo.flr (fn (x) (eq x x)))\n\
          (data geo.Blob (Bites Int))",
-        "",
+        "UPDATE names SET name = 'geo.round' WHERE kind = 'term' AND name = 'geo.rnd';
+         UPDATE names SET name = 'geo.floor' WHERE kind = 'law' AND name = 'geo.flr';",
     );
     // `Bytes` is a built-in type already, so no alang defines a constructor `geo.Bytes` today;
-    // an older one could. The constructor's name is in the group's bytes: patch it there.
+    // an older one could. Constructor and operation names are in their group's bytes.
     let c = rusqlite::Connection::open(&old).unwrap();
+    patch_group(&c, "data", "geo.Blob", b"Bites", b"Bytes");
+    patch_group(&c, "effect", "fx.Logger", b"lgx", b"log");
+    drop(c);
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains(
+            "define constructor `geo.Bytes` of `geo.Blob`, term `geo.round`, \
+             operation `fx.log` of `fx.Logger`, law `geo.floor`, which are now built-ins"
+        ),
+        "{msg}"
+    );
+    assert!(!msg.contains("note") && !msg.contains("lib.std"), "{msg}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Replaces the one occurrence of `from` in the bytes of the group named `(kind, name)` with
+/// `to` (the same length), and re-hashes it: every column holding the old hash then holds the
+/// new one. This makes the image an older alang would have written for the patched source.
+fn patch_group(c: &rusqlite::Connection, kind: &str, name: &str, from: &[u8], to: &[u8]) {
+    assert_eq!(from.len(), to.len());
     let (hash, bytes): (Vec<u8>, Vec<u8>) = c
         .query_row(
             "SELECT g.hash, g.bytes FROM groups g JOIN names n ON n.hash = g.hash \
-             WHERE n.kind = 'data' AND n.name = 'geo.Blob'",
-            [],
+             WHERE n.kind = ?1 AND n.name = ?2",
+            rusqlite::params![kind, name],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    let at = bytes.windows(5).position(|w| w == b"Bites").unwrap();
+    let hits: Vec<usize> = (0..=bytes.len() - from.len())
+        .filter(|&i| &bytes[i..i + from.len()] == from)
+        .collect();
+    assert_eq!(hits.len(), 1, "{name}: {hits:?}");
     let mut patched = bytes.clone();
-    patched[at..at + 5].copy_from_slice(b"Bytes");
+    patched[hits[0]..hits[0] + to.len()].copy_from_slice(to);
     c.execute(
         "UPDATE groups SET bytes = ?1 WHERE hash = ?2",
         rusqlite::params![patched, hash],
     )
     .unwrap();
-    // And re-hash it: every column holding the old hash now holds the new one.
     let new_hash = alang_store::Hash::of(&patched).0.to_vec();
     let tables: Vec<String> = c
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -888,17 +912,6 @@ fn migrate_refuses_namespaced_names_that_end_in_a_builtin() {
             .unwrap();
         }
     }
-    drop(c);
-    let msg = prelude_conflict(&d, &old);
-    assert!(
-        msg.contains(
-            "define constructor `geo.Bytes` of `geo.Blob`, term `geo.round`, \
-             operation `fx.log` of `fx.Logger`, law `geo.floor`, which are now built-ins"
-        ),
-        "{msg}"
-    );
-    assert!(!msg.contains("note") && !msg.contains("lib.std"), "{msg}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Migrates `old` into `dir/new.alang`, expecting the one up-front `store.prelude_conflict` and
@@ -927,9 +940,12 @@ fn migrate_refuses_an_effect_operation_that_is_now_a_builtin() {
     let d = temp("v2-builtin-op");
     let old = v2_image_with(
         &d,
-        "(effect Logger (log : (-> String Unit)) (note : (-> Unit)))",
+        "(effect Logger (lgx : (-> String Unit)) (note : (-> Unit)))",
         "",
     );
+    let c = rusqlite::Connection::open(&old).unwrap();
+    patch_group(&c, "effect", "Logger", b"lgx", b"log");
+    drop(c);
     let msg = prelude_conflict(&d, &old);
     assert!(
         msg.contains("define operation `log` of `Logger`, which is now a built-in"),

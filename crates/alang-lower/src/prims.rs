@@ -23,6 +23,27 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     (">=.", Prim::FGe, 2),
     ("int->float", Prim::IntToFloat, 1),
     ("float->int", Prim::FloatToInt, 1),
+    ("sqrt", Prim::Sqrt, 1),
+    ("floor", Prim::Floor, 1),
+    ("ceil", Prim::Ceil, 1),
+    ("round", Prim::Round, 1),
+    ("trunc", Prim::Trunc, 1),
+    ("exp", Prim::Exp, 1),
+    ("log", Prim::Log, 1),
+    ("log2", Prim::Log2, 1),
+    ("log10", Prim::Log10, 1),
+    ("sin", Prim::Sin, 1),
+    ("cos", Prim::Cos, 1),
+    ("tan", Prim::Tan, 1),
+    ("asin", Prim::Asin, 1),
+    ("acos", Prim::Acos, 1),
+    ("atan", Prim::Atan, 1),
+    ("powf", Prim::Powf, 2),
+    ("atan2", Prim::Atan2, 2),
+    ("is-nan", Prim::IsNan, 1),
+    ("is-infinite", Prim::IsInfinite, 1),
+    ("is-finite", Prim::IsFinite, 1),
+    ("string->float", Prim::StringToFloat, 1),
     ("not", Prim::Not, 1),
     ("eq", Prim::Eq, 2),
     ("compare", Prim::Compare, 2),
@@ -203,6 +224,27 @@ impl Prim {
                     | FGe
                     | IntToFloat
                     | FloatToInt
+                    | Sqrt
+                    | Floor
+                    | Ceil
+                    | Round
+                    | Trunc
+                    | Exp
+                    | Log
+                    | Log2
+                    | Log10
+                    | Sin
+                    | Cos
+                    | Tan
+                    | Asin
+                    | Acos
+                    | Atan
+                    | Powf
+                    | Atan2
+                    | IsNan
+                    | IsInfinite
+                    | IsFinite
+                    | StringToFloat
                     | Not
                     | Eq
                     | Compare

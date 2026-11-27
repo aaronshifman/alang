@@ -175,7 +175,11 @@ CREATE TABLE IF NOT EXISTS libs (
 ";
 
 /// The image format: 1 = effect rows (V3), 2 = user effects (V7), 3 = Bytes literals (B1).
-/// Images in an older format (0 to 2) need `alang migrate`.
+/// Images in an older format (0 to 2) need `alang migrate`. B1 also changed what `eq`,
+/// `compare`, `hash` and `show` do on floats (every NaN one value, A23; `#nan`/`#inf` text), which
+/// can flip a property's verdict; no check or adequacy cache key covers that, and none needs to:
+/// `migrate` exports and imports sources only, so no record made before B1 reaches a format 3
+/// image.
 pub(crate) const IMAGE_VERSION: i64 = 3;
 
 pub(crate) fn needs_migration(found: i64) -> Diagnostic {

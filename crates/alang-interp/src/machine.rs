@@ -1499,6 +1499,45 @@ impl<'p> Machine<'p, '_, '_> {
                 // `INT_MAX as f64` rounds up to 2^62.
                 Word::int((x.trunc() as i64).clamp(INT_MIN, INT_MAX))
             }
+            Sqrt | Floor | Ceil | Round | Trunc | Exp | Log | Log2 | Log10 | Sin | Cos | Tan
+            | Asin | Acos | Atan => {
+                let x = self.float(a[0])?;
+                let r = match p {
+                    Sqrt => x.sqrt(),
+                    Floor => x.floor(),
+                    Ceil => x.ceil(),
+                    Round => x.round(), // half away from zero, as C `round`
+                    Trunc => x.trunc(),
+                    Exp => x.exp(),
+                    Log => x.ln(),
+                    Log2 => x.log2(),
+                    Log10 => x.log10(),
+                    Sin => x.sin(),
+                    Cos => x.cos(),
+                    Tan => x.tan(),
+                    Asin => x.asin(),
+                    Acos => x.acos(),
+                    _ => x.atan(),
+                };
+                self.float_word(r)
+            }
+            Powf | Atan2 => {
+                let (x, y) = (self.float(a[0])?, self.float(a[1])?);
+                self.float_word(if p == Powf { x.powf(y) } else { x.atan2(y) })
+            }
+            IsNan | IsInfinite | IsFinite => {
+                let x = self.float(a[0])?;
+                Word::bool(match p {
+                    IsNan => x.is_nan(),
+                    IsInfinite => x.is_infinite(),
+                    _ => x.is_finite(),
+                })
+            }
+            StringToFloat => {
+                let x = alang_syntax::parse_float_text(self.str(a[0])?);
+                let w = x.map(|x| self.float_word(x));
+                self.option(w)
+            }
             Not => Word::bool(!self.bool(a[0])?),
             Eq => Word::bool(structural::eq(
                 &self.heap,

@@ -145,9 +145,9 @@ fn data_and_effects_are_checked_in_dependency_order_whatever_the_source_order() 
     assert_eq!(
         types(
             "(data H (MkH (-> Int (! [Log] Int))))\n\
-             (effect Log (log : (-> Msg Unit)))\n\
+             (effect Log (logs : (-> Msg Unit)))\n\
              (data Msg (MkMsg String))\n\
-             (def say (fn (s) (log (MkMsg s))))"
+             (def say (fn (s) (logs (MkMsg s))))"
         ),
         pairs(&[("say", "(-> String (! [Log] Unit))")])
     );
@@ -201,7 +201,7 @@ fn an_effect_may_not_take_a_known_type_or_effect_name() {
         errors("(effect Int (op : (-> Int)))"),
         pairs(&[("resolve.duplicate_type", "Int")])
     );
-    let env = stored("(data Box (MkBox Int))\n(effect Log (log : (-> String Unit)))");
+    let env = stored("(data Box (MkBox Int))\n(effect Log (logs : (-> String Unit)))");
     assert_eq!(
         errors_in(&env, "(effect Box (op : (-> Int)))"),
         pairs(&[("resolve.duplicate_type", "Box")])
@@ -218,18 +218,18 @@ fn an_effect_may_not_take_a_known_type_or_effect_name() {
 
 #[test]
 fn an_operation_clashes_with_stored_definitions_and_operations() {
-    let env = stored("(effect Log (log : (-> String Unit)))\n(def taken 1)");
+    let env = stored("(effect Log (logs : (-> String Unit)))\n(def taken 1)");
     assert_eq!(
         errors_in(&env, "(effect E (taken : (-> Int)))"),
         pairs(&[("resolve.duplicate_def", "E/op[0]")])
     );
     assert_eq!(
-        errors_in(&env, "(effect E (log : (-> Int)))"),
+        errors_in(&env, "(effect E (logs : (-> Int)))"),
         pairs(&[("resolve.duplicate_def", "E/op[0]")])
     );
     assert_eq!(
-        errors_in(&env, "(def log 1)"),
-        pairs(&[("resolve.duplicate_def", "log")])
+        errors_in(&env, "(def logs 1)"),
+        pairs(&[("resolve.duplicate_def", "logs")])
     );
 }
 
@@ -1299,17 +1299,17 @@ fn type_of(src: &str, name: &str) -> String {
         .1
 }
 
-const LOG: &str = "(effect Log (log : (-> Int)))\n";
+const LOG: &str = "(effect Log (logs : (-> Int)))\n";
 
 #[test]
 fn a_copied_latent_row_keeps_its_tail_variable() {
     // H39 review, hole8: `a` calls its argument `f`, so `a`'s row ends in `f`'s row variable.
     // A use of `a` under a handle must include that variable, not only `a`'s labels, or `b`
-    // drops `f`'s effects and `main` runs `log` unhandled.
+    // drops `f`'s effects and `main` runs `logs` unhandled.
     let src = format!(
         "{FAIL}{LOG}(def a (fn (f n) (if (<= n 0) (f unit) (handle (b f (- n 1)) (fail (k) 0)))))\n\
          (def b (fn (f n) (handle (a f n) (fail (k) 0))))\n\
-         (def main (fn () (b (fn (u) (log)) 2)))"
+         (def main (fn () (b (fn (u) (logs)) 2)))"
     );
     assert_eq!(
         type_of(&src, "b"),
@@ -1320,7 +1320,7 @@ fn a_copied_latent_row_keeps_its_tail_variable() {
     let src = format!(
         "{FAIL}{ASK}{LOG}(def a (fn (f n) (let ((z (ask))) (if (<= n 0) (f unit) (b f (- n 1))))))\n\
          (def b (fn (f n) (handle (a f n) (fail (k) 0))))\n\
-         (def main (fn () (handle (b (fn (u) (log)) 2) (ask (k) (k 1)))))"
+         (def main (fn () (handle (b (fn (u) (logs)) 2) (ask (k) (k 1)))))"
     );
     assert_eq!(type_of(&src, "main"), "(-> Unit (! [div Log] Int))");
     // hole3: a builtin leaks the same way.

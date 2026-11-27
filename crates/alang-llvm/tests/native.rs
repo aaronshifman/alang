@@ -219,7 +219,8 @@ int main(void) {
 "#;
 
 /// The runtime's `fmt_float` agrees with `Sexpr::Float(x).to_string()` (Rust's `{:?}` plus the
-/// `.0` rule) on every power of two ±3 ulps, a million random bit patterns and known hard cases.
+/// `.0` rule, and `#nan`/`#inf`/`#-inf`) on every power of two ±3 ulps, a million random bit
+/// patterns, NaNs of several payloads and known hard cases.
 #[test]
 #[allow(clippy::excessive_precision)] // the literals are the reviewer's, digit for digit
 fn fmt_float_matches_rust_on_a_million_doubles() {
@@ -267,7 +268,13 @@ fn fmt_float_matches_rust_on_a_million_doubles() {
     }
     let n = bits.len();
     bits.extend(bits.clone().into_iter().map(|b| b ^ (1 << 63)));
-    bits.retain(|b| f64::from_bits(*b).is_finite());
+    // Non-finite patterns stay in: every NaN (any sign or payload) prints `#nan` in both, and
+    // the infinities `#inf` and `#-inf`.
+    bits.extend([
+        0x7FF0_0000_0000_0001,
+        0xFFF8_0000_0000_0000,
+        0x7FFF_FFFF_FFFF_FFFF,
+    ]);
     assert!(bits.len() >= 1_000_000, "{n}");
 
     let dir = scratch();

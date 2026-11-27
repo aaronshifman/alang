@@ -454,6 +454,7 @@ fn builtin_types_shown_are_their_real_types() {
             "read-line",
             "sleep",
             "spawn",
+            "string->float",
             "timeout",
             "wall-ms",
             "write-file",

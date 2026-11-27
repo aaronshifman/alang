@@ -181,6 +181,10 @@ fn float_formatting_matches() {
         "2.9802322387695313e-8",
         "1658206780088562.25",
         "2.9802322387695312e-8",
+        "#nan",
+        "#inf",
+        "#-inf",
+        "(/. 0.0 0.0)",
     ];
     let body: Vec<String> = xs
         .iter()
@@ -255,6 +259,172 @@ fn same_output(src: &str) -> String {
         "{src}"
     );
     out
+}
+
+/// Runs each expression in `exprs` in both backends, printing `show` and `hash` of its result,
+/// in programs of at most 100 lines each, and asserts the same output.
+fn same_results(exprs: &[String]) {
+    for chunk in exprs.chunks(100) {
+        let body: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                format!(
+                    "(u{i} (let ((r {e})) (println (string-append \"{label} \" (string-append (show r) (string-append \" \" (show (hash r))))))))",
+                    label = e.replace('"', "\\\"")
+                )
+            })
+            .collect();
+        same_output(&format!(
+            "(def main (fn () (let ({}) unit)))",
+            body.join(" ")
+        ));
+    }
+}
+
+const FLOAT_EDGES: [&str; 16] = [
+    "0.0",
+    "-0.0",
+    "1.0",
+    "-1.0",
+    "0.5",
+    "2.5",
+    "-2.5",
+    "3.0",
+    "1.0e-310",
+    "-1.0e-310",
+    "1.0e300",
+    "#inf",
+    "#-inf",
+    "#nan",
+    "0.1",
+    "100.0",
+];
+
+/// Every one-argument float function agrees with the interpreter bit for bit (`show` and `hash`
+/// of each result) over the edge corpus.
+#[test]
+fn float_math_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let f1 = [
+        "sqrt",
+        "floor",
+        "ceil",
+        "round",
+        "trunc",
+        "exp",
+        "log",
+        "log2",
+        "log10",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "is-nan",
+        "is-infinite",
+        "is-finite",
+    ];
+    let mut lines = Vec::new();
+    for f in f1 {
+        for x in FLOAT_EDGES {
+            lines.push(format!("({f} {x})"));
+        }
+    }
+    same_results(&lines);
+}
+
+/// `powf` and `atan2` agree with the interpreter over pairs from the edge corpus.
+#[test]
+fn float_math2_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines = Vec::new();
+    for f in ["powf", "atan2"] {
+        for x in FLOAT_EDGES {
+            for y in ["0.0", "-0.0", "0.5", "2.0", "-1.0", "#inf", "#nan"] {
+                lines.push(format!("({f} {x} {y})"));
+            }
+        }
+    }
+    same_results(&lines);
+}
+
+/// `string->float` reads the same values (correctly rounded, in the C locale) and rejects the
+/// same text natively.
+#[test]
+fn string_to_float_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let lines: Vec<String> = [
+        "3",
+        "1e-3",
+        "-0",
+        "nan",
+        "inf",
+        "-inf",
+        "1e999",
+        "-1e999",
+        "1e-400",
+        "5e-324",
+        "2.2250738585072011e-308",
+        "2.4703282292062327e-324",
+        "0.1",
+        "007",
+        "1E3",
+        "2.5e+2",
+        "9007199254740993",
+        "1.00000000000000011102230246251565404236316680908203125",
+        "",
+        "+1",
+        "1.",
+        ".5",
+        "1e",
+        "1e+",
+        " 1",
+        "1 ",
+        "NaN",
+        "Inf",
+        "-nan",
+        "+inf",
+        "0x10",
+        "1_0",
+        "--1",
+        "1.2.3",
+        "-",
+        "1,5",
+    ]
+    .iter()
+    .map(|s| format!("(string->float \"{s}\")"))
+    .collect();
+    same_results(&lines);
+}
+
+/// A23: every NaN is one value to `eq`, `compare` and `hash` in both backends, ordered after
+/// `#inf`; `-0.0` and `0.0` stay distinct.
+#[test]
+fn every_nan_is_one_value_in_both_backends() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(
+        "(def main (fn () (let (\
+         (a (println (show (eq (/. 0.0 0.0) #nan))))\
+         (b (println (show (compare (/. 0.0 0.0) (-. 0.0 (/. 0.0 0.0))))))\
+         (c (println (show (compare #nan #inf))))\
+         (d (println (show (compare -0.0 0.0))))\
+         (e (println (show (eq (hash (/. 0.0 0.0)) (hash #nan)))))\
+         (f (println (show (eq (Some (sqrt -1.0)) (Some #nan)))))\
+         (g (println (show (compare (Some #-inf) (Some (/. 0.0 0.0))))))\
+         (h (println (show (<=. #nan #nan)))))\
+         unit)))",
+    );
+    assert_eq!(out, "true\n0\n1\n-1\ntrue\ntrue\n-1\nfalse\n");
 }
 
 fn io_dir(name: &str) -> std::path::PathBuf {

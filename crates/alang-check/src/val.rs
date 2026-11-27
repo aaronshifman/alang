@@ -24,8 +24,8 @@ pub enum Val {
 }
 
 impl Val {
-    /// The value as `show` prints it, so `nan`/`inf` and `(array ...)` are not always valid
-    /// source.
+    /// The value as `show` prints it: valid source (`#nan`, `#inf` and `#-inf` included),
+    /// except `(array …)`, which is not a literal.
     pub fn source(&self) -> String {
         let list = |head: &str, xs: &[Val]| {
             let mut s = format!("({head}");

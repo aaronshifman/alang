@@ -288,14 +288,18 @@ fn primitives_without_landing_pads_cannot_raise() {
             continue;
         }
         let sym = prim_sym(*prim);
-        // Float arithmetic is defined through the one-line FOP macro.
+        // Float arithmetic and math are defined through the one-line FOP and F1 macros.
         let start = rt
             .find(&format!("W rt_p_{sym}("))
             .or_else(|| rt.find(&format!("FOP(rt_p_{sym},")))
+            .or_else(|| rt.find(&format!("F1(rt_p_{sym},")))
             .unwrap_or_else(|| panic!("no rt_p_{sym} for `{name}`"));
         // A one-line definition ends with its line; any other at the first closing brace.
         let line = &rt[start..start + rt[start..].find('\n').unwrap()];
-        let body = if line.trim_end().ends_with('}') || line.starts_with("FOP(") {
+        let body = if line.trim_end().ends_with('}')
+            || line.starts_with("FOP(")
+            || line.starts_with("F1(")
+        {
             line
         } else {
             &rt[start..start + rt[start..].find("\n}").unwrap()]

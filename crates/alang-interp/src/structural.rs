@@ -23,8 +23,16 @@ fn ctor_parts(h: &Heap, w: Word) -> Option<(u32, &[Word])> {
     }
 }
 
+/// A float as `eq`, `compare` and `hash` see it (A23): every NaN, whatever its sign or payload,
+/// is the one positive quiet NaN, which `total_cmp` orders after `inf`. Every other float keeps
+/// its bits, so `-0.0` and `0.0` stay distinct.
+fn canon_float(x: f64) -> f64 {
+    if x.is_nan() { f64::NAN } else { x }
+}
+
 pub fn eq(h: &Heap, prog: &Program, a: Word, b: Word, budget: &mut Budget) -> Result<bool, Fault> {
-    // total_cmp is Equal exactly when the bits are equal, so this is `eq` by `to_bits` on floats.
+    // On canonical floats total_cmp is Equal exactly when the bits are equal, so this is `eq` by
+    // `to_bits` on floats, every NaN one value.
     Ok(compare(h, prog, a, b, budget)? == Ordering::Equal)
 }
 
@@ -74,7 +82,9 @@ pub fn compare(
                         (Some(Obj::Bytes(x)), Some(Obj::Bytes(y))) => {
                             x.as_slice().cmp(y.as_slice())
                         }
-                        (Some(Obj::Float(x)), Some(Obj::Float(y))) => x.total_cmp(y),
+                        (Some(Obj::Float(x)), Some(Obj::Float(y))) => {
+                            canon_float(*x).total_cmp(&canon_float(*y))
+                        }
                         (Some(Obj::Array(x)), Some(Obj::Array(y))) => {
                             stack.push(Item::Len(x.len(), y.len()));
                             for (p, q) in x.iter().zip(y).rev() {
@@ -163,7 +173,7 @@ pub fn hash(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<i6
                 }
                 Some(Obj::Float(x)) => {
                     f.word(7);
-                    f.word(x.to_bits());
+                    f.word(canon_float(*x).to_bits());
                 }
                 Some(Obj::Array(xs)) => {
                     f.word(8);
@@ -187,15 +197,9 @@ pub fn hash(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<i6
     Ok(((f.0 << 1) as i64) >> 1)
 }
 
-/// How `show` prints a float: `nan`, `inf`, `-inf`, or canonical syntax.
+/// How `show` prints a float: canonical syntax, `#nan`, `#inf` or `#-inf` included.
 pub fn float_text(x: f64) -> String {
-    if x.is_nan() {
-        "nan".into()
-    } else if x.is_infinite() {
-        if x > 0.0 { "inf".into() } else { "-inf".into() }
-    } else {
-        Sexpr::Float(x).to_string()
-    }
+    alang_syntax::format_float(x)
 }
 
 /// Canonical alang syntax for a value; closures print as `<function>`.
@@ -396,7 +400,7 @@ mod tests {
         let k = h.alloc(Obj::Cont(0));
         assert_eq!(show(&h, &prog(), k, &mut budget()).unwrap(), "<function>");
         let inf = h.alloc(Obj::Float(f64::INFINITY));
-        assert_eq!(show(&h, &prog(), inf, &mut budget()).unwrap(), "inf");
+        assert_eq!(show(&h, &prog(), inf, &mut budget()).unwrap(), "#inf");
     }
 
     #[test]
@@ -458,6 +462,34 @@ mod tests {
         let nz = h.alloc(Obj::Float(-0.0));
         assert!(!eq(&h, &prog(), z, nz, &mut budget()).unwrap());
         assert!(eq(&h, &prog(), a, b, &mut budget()).unwrap());
+    }
+
+    /// A23: NaNs of any sign or payload are one value to `eq`, `compare` and `hash`, after `inf`.
+    #[test]
+    fn every_nan_is_one_value() {
+        let mut h = Heap::new();
+        let mut b = budget();
+        let nan = h.alloc(Obj::Float(f64::NAN));
+        let neg = h.alloc(Obj::Float(-f64::NAN));
+        let payload = h.alloc(Obj::Float(f64::from_bits(0x7FF0_0000_0000_0001)));
+        let neg_payload = h.alloc(Obj::Float(f64::from_bits(0xFFF8_0000_0000_BEEF)));
+        let inf = h.alloc(Obj::Float(f64::INFINITY));
+        for w in [neg, payload, neg_payload] {
+            assert!(eq(&h, &prog(), nan, w, &mut b).unwrap());
+            assert_eq!(
+                compare(&h, &prog(), w, nan, &mut b).unwrap(),
+                Ordering::Equal
+            );
+            assert_eq!(
+                compare(&h, &prog(), inf, w, &mut b).unwrap(),
+                Ordering::Less
+            );
+            assert_eq!(
+                hash(&h, &prog(), w, &mut b).unwrap(),
+                hash(&h, &prog(), nan, &mut b).unwrap()
+            );
+            assert_eq!(show(&h, &prog(), w, &mut b).unwrap(), "#nan");
+        }
     }
 
     #[test]

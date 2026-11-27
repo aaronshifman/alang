@@ -44,10 +44,11 @@ fn irrefutable(p: &P) -> bool {
     matches!(p, P::Wild | P::Bind(_) | P::Lit(Lit::Unit))
 }
 
-/// Literal equality as the runtime's `eq` sees it (floats by bits).
+/// Literal equality as the runtime's `eq` sees it: floats by bits, every NaN one value (A23), so
+/// an arm on a splice's NaN of another payload is kept where the runtime's test would take it.
 fn same_lit(a: &Lit, b: &Lit) -> bool {
     match (a, b) {
-        (Lit::Float(x), Lit::Float(y)) => x.to_bits() == y.to_bits(),
+        (Lit::Float(x), Lit::Float(y)) => (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits(),
         _ => a == b,
     }
 }

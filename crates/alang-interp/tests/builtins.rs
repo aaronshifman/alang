@@ -1,0 +1,94 @@
+//! Per-builtin interpreter tests for B1. Floats are compared through `show` (shortest
+//! round-trip) and `hash` (bits).
+
+use alang_interp::{Config, EvalOutcome, eval};
+use alang_store::Codebase;
+
+fn value(src: &str) -> String {
+    let c = Codebase::open_in_memory().unwrap();
+    match eval(&c, src, &Config::default()).unwrap().outcome {
+        EvalOutcome::Value(v) => v,
+        o => panic!("{src}: {o:?}"),
+    }
+}
+
+#[test]
+fn float_functions() {
+    for (src, want) in [
+        ("(sqrt 2.0)", "1.4142135623730951"),
+        ("(sqrt -1.0)", "#nan"),
+        ("(floor -1.5)", "-2.0"),
+        ("(ceil -1.5)", "-1.0"),
+        ("(round 2.5)", "3.0"),
+        ("(round -2.5)", "-3.0"),
+        ("(round 0.49999999999999994)", "0.0"),
+        ("(trunc -1.7)", "-1.0"),
+        ("(exp 0.0)", "1.0"),
+        ("(log 0.0)", "#-inf"),
+        ("(log2 8.0)", "3.0"),
+        ("(log10 1000.0)", "3.0"),
+        ("(sin 0.0)", "0.0"),
+        ("(cos 0.0)", "1.0"),
+        ("(tan 0.0)", "0.0"),
+        ("(asin 2.0)", "#nan"),
+        ("(acos 1.0)", "0.0"),
+        ("(atan #inf)", "1.5707963267948966"),
+        ("(powf 2.0 10.0)", "1024.0"),
+        ("(atan2 1.0 1.0)", "0.7853981633974483"),
+        ("(/. 1.0 0.0)", "#inf"),
+        ("(is-nan #nan)", "true"),
+        ("(is-nan 1.0)", "false"),
+        ("(is-infinite #-inf)", "true"),
+        ("(is-finite #inf)", "false"),
+        ("(is-finite -0.0)", "true"),
+        ("(show #nan)", "\"#nan\""),
+        ("(show (-. 0.0 #inf))", "\"#-inf\""),
+    ] {
+        assert_eq!(value(src), want, "{src}");
+    }
+}
+
+#[test]
+fn string_to_float() {
+    for (s, want) in [
+        ("3", "(Some 3.0)"),
+        ("1e-3", "(Some 0.001)"),
+        ("-0", "(Some -0.0)"),
+        ("nan", "(Some #nan)"),
+        ("inf", "(Some #inf)"),
+        ("-inf", "(Some #-inf)"),
+        ("1e999", "(Some #inf)"),
+        ("", "(None)"),
+        (" 1", "(None)"),
+        ("+1", "(None)"),
+        ("1.", "(None)"),
+        ("NaN", "(None)"),
+    ] {
+        assert_eq!(value(&format!("(string->float \"{s}\")")), want, "{s:?}");
+    }
+}
+
+/// A23: every NaN is one value to `eq`, `compare` and `hash`, ordered after `#inf`; every other
+/// float still compares by bits, so `-0.0` and `0.0` stay distinct.
+#[test]
+fn every_nan_is_one_value() {
+    for (src, want) in [
+        ("(eq (/. 0.0 0.0) #nan)", "true"),
+        ("(eq #nan #nan)", "true"),
+        ("(compare (/. 0.0 0.0) (-. 0.0 (/. 0.0 0.0)))", "0"),
+        ("(compare #nan #inf)", "1"),
+        ("(compare #inf #nan)", "-1"),
+        ("(compare #-inf #nan)", "-1"),
+        ("(compare -0.0 0.0)", "-1"),
+        ("(eq -0.0 0.0)", "false"),
+        ("(eq (hash (/. 0.0 0.0)) (hash #nan))", "true"),
+        (
+            "(eq (hash (/. 0.0 0.0)) (hash (-. 0.0 (/. 0.0 0.0))))",
+            "true",
+        ),
+        ("(eq (Some (/. 0.0 0.0)) (Some #nan))", "true"),
+        ("(<=. #nan #nan)", "false"),
+    ] {
+        assert_eq!(value(src), want, "{src}");
+    }
+}

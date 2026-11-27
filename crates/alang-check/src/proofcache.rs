@@ -18,6 +18,19 @@ pub(crate) fn active(cb: &Codebase) -> Result<Vec<Assumption>, Diagnostic> {
     Ok(cb.assumptions()?.into_iter().filter(|a| !a.stale).collect())
 }
 
+/// A proof an attempt found, to store.
+pub(crate) struct Proved<'a> {
+    /// `smt`, or `induction on xs`.
+    pub(crate) method: &'a str,
+    pub(crate) solver: &'a str,
+    /// The assumptions it rests on, `(name, at)` (A26).
+    pub(crate) assumed: &'a [(String, MemberRef)],
+    /// The abstracted callees (V6): empty unless it is modular.
+    pub(crate) callees: &'a [String],
+    /// Its plain query's script, whose hash keys a modular proof (A9).
+    pub(crate) script: &'a str,
+}
+
 /// Which row a valid proof was read from: what forgetting it deletes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Row {
@@ -85,18 +98,23 @@ impl Cache {
         Interfaces::new(cb, &self.active, ancestors, &mut self.memo)
     }
 
-    /// Records a proof of `p` against `implementation` by `method` with `solver`, resting on
-    /// the assumptions `assumed` (`(name, at)`, A26). A modular proof (`callees` non-empty) is
-    /// recorded by the key of its plain query `script` (A9), replacing any row of that key (so
-    /// another solver's row gets this solver's label); any other in V5's table.
+    /// Records `proved`, a proof of `p` against `implementation`. A modular proof (`callees`
+    /// non-empty) is recorded by the key of its plain query (A9), replacing any row of that key
+    /// (so another solver's row gets this solver's label); any other in V5's table.
     pub(crate) fn store(
         &mut self,
         cb: &mut Codebase,
         p: &PropInfo,
         implementation: Option<MemberRef>,
-        (method, solver, assumed, callees): (&str, &str, &[(String, MemberRef)], &[String]),
-        script: &str,
+        proved: &Proved<'_>,
     ) -> Result<(), Diagnostic> {
+        let Proved {
+            method,
+            solver,
+            assumed,
+            callees,
+            script,
+        } = *proved;
         self.changed();
         if callees.is_empty() {
             return cb.record_proof(&ProofRecord {
@@ -146,7 +164,7 @@ pub(crate) fn plain_valid(
         return Ok(None);
     };
     Ok(
-        proved(row.encoding, &row.assumptions, active).map(|assumptions| Proof {
+        valid_assumptions(row.encoding, &row.assumptions, active).map(|assumptions| Proof {
             status: ProofStatus::Proved,
             method: Some(row.method),
             solver: Some(row.solver),
@@ -159,7 +177,7 @@ pub(crate) fn plain_valid(
 
 /// The display names of a row's assumptions, when the row (made under `encoding`, resting on
 /// `assumptions` as [`render`] wrote them) is valid now (A15): `None` when it is not.
-pub(crate) fn proved(
+pub(crate) fn valid_assumptions(
     encoding: u32,
     assumptions: &str,
     active: &[Assumption],

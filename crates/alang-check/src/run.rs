@@ -16,7 +16,7 @@ use crate::enumerate::Enumerator;
 use crate::evidence::Evidence;
 use crate::generate::{Gen, data_names};
 use crate::harness::{Harness, Trial};
-use crate::proofcache;
+use crate::proofcache::{self, Row};
 use crate::prove::combine::{
     Attempting, PlanProof, Proving, false_failure, plan_proof, shown, with_proof,
 };
@@ -559,7 +559,8 @@ fn check_with(
     let mut cache = proofcache::Cache::load(cb)?;
     let mut proving = prover.map(|prover| Proving::new(prover, &cx));
     /// What is done with one property: a result known without a run, nothing, or a run (a
-    /// sampling run when `sample`, else the cached record; then an attempt when `attempt`).
+    /// sampling run when `sample`, else the cached record; then an attempt when `eligible`
+    /// and it has no valid proof by then).
     enum Plan<'a> {
         Known(CheckResult),
         Skip,
@@ -568,7 +569,8 @@ fn check_with(
             implementation: Option<MemberRef>,
             cached: Option<CheckRecord>,
             sample: bool,
-            attempt: bool,
+            /// With `prove`: attempted unless a valid proof is found when it is reached.
+            eligible: bool,
             proof: PlanProof,
         },
     }
@@ -598,21 +600,24 @@ fn check_with(
         let sample = needs_run(cb, &cx, p, cfg, &cached, proof.proved())?;
         // With `prove`, a property without a valid proof is attempted, even when its cached
         // record needs no run: one the scope reports, or one an attempt could change.
-        let attempt = proving.is_some()
-            && !proof.proved()
+        let eligible = proving.is_some()
             && (sample
                 || reports_known(scope, p)
                 || cached.as_ref().is_some_and(|c| {
                     let status = Status::parse(&c.status);
                     status == Status::Passed || false_failure(status, c.fault.as_deref())
                 }));
-        plan.push(if sample || attempt {
+        // A valid modular proof rests on other proofs, which a store or forget earlier in this
+        // call may change (V6 A9): under `prove` it is decided again when it is reached, and
+        // attempted if it no longer holds.
+        let modular = matches!(proof.valid.as_ref().map(|v| v.row), Some(Row::Modular(_)));
+        plan.push(if sample || (eligible && (!proof.proved() || modular)) {
             Plan::Run {
                 p,
                 implementation,
                 cached,
                 sample,
-                attempt,
+                eligible,
                 proof,
             }
         } else {
@@ -640,7 +645,7 @@ fn check_with(
         .count();
     let mut out = Vec::new();
     for work in plan {
-        let (p, implementation, cached, sample, attempt, proof) = match work {
+        let (p, implementation, cached, sample, eligible, proof) = match work {
             Plan::Known(r) => {
                 out.push(r);
                 continue;
@@ -651,9 +656,9 @@ fn check_with(
                 implementation,
                 cached,
                 sample,
-                attempt,
+                eligible,
                 proof,
-            } => (p, implementation, cached, sample, attempt, proof),
+            } => (p, implementation, cached, sample, eligible, proof),
         };
         // A proof stored or forgotten since planning (an earlier property's) may change this
         // one's validity (V6 A9): decide it again. One now valid needs no attempt.
@@ -662,7 +667,11 @@ fn check_with(
         } else {
             plan_proof(cb, &mut cache, p, implementation, proving.as_mut())?
         };
-        let attempt = attempt && !proof.proved();
+        let attempt = eligible && !proof.proved();
+        // Kept for its modular proof's sake, still valid, and not one the scope reports.
+        if !sample && !attempt && !reports_known(scope, p) {
+            continue;
+        }
         let (r, lowered) = if sample {
             let until = if cfg.exhaustive {
                 share(deadline, left)

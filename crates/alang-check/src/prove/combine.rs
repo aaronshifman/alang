@@ -12,7 +12,7 @@ use super::{
 };
 use crate::evidence::Evidence;
 use crate::generate::Gen;
-use crate::proofcache::{Cache, Row, Valid};
+use crate::proofcache::{Cache, Proved, Row, Valid};
 use crate::run::{
     CheckConfig, CheckResult, Lowered, Status, Unlowered, Warning, halted, harness_for, recordable,
     shrink_failure, to_record, verdict,
@@ -210,8 +210,14 @@ impl Attempting<'_> {
                     // A sabotaged encoding (a test of mismatches) proves nothing worth keeping.
                     // A modular proof (V6 A9) is stored by its query's key.
                     if !pv.prover.sabotaged() {
-                        let job = (method.as_str(), solver.as_str(), &assumed[..], &callees[..]);
-                        cache.store(cb, p, implementation, job, &query.script)?;
+                        let proved = Proved {
+                            method: &method,
+                            solver: &solver,
+                            assumed: &assumed,
+                            callees: &callees,
+                            script: &query.script,
+                        };
+                        cache.store(cb, p, implementation, &proved)?;
                     }
                     r.evidence = Some(Evidence::Proved);
                 }

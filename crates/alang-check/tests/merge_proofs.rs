@@ -1,10 +1,11 @@
 //! V5 on C5b: a refutation merged next to a proof of the same property keeps the failure, and
 //! the merge forgets the contradicted proof (A16), whichever was merged first.
 
+mod common;
+
 use alang_check::{Status, absorb, cached};
-use alang_store::{
-    CacheDelta, CheckRecord, Codebase, Hash, MemberRef, ModularRecord, ProofRecord, Written,
-};
+use alang_store::{CacheDelta, CheckRecord, Codebase, Hash, MemberRef, ProofRecord, Written};
+use common::modular_row;
 
 const LAW: &str = "(law refl (fn (n) (eq n n)))";
 
@@ -114,15 +115,7 @@ fn a_modular_proof_merged_next_to_a_refutation_is_forgotten() {
         .unwrap();
     let p = law(&cb);
     cb.record_check(&refuted(p)).unwrap();
-    let row = |k: u8, name: &str| ModularRecord {
-        key: Hash([k; 32]),
-        prop_name: name.into(),
-        method: "smt".into(),
-        solver: "z3 test".into(),
-        encoding: alang_smt::ENCODING_VERSION,
-        assumptions: "[]".into(),
-        callees: "[\"f\"]".into(),
-    };
+    let row = modular_row;
     let delta = CacheDelta {
         checks: vec![Written {
             before: None,
@@ -146,5 +139,34 @@ fn a_modular_proof_merged_next_to_a_refutation_is_forgotten() {
     assert_eq!(
         cb.modular_proof(Hash([2; 32])).unwrap(),
         Some(row(2, "other"))
+    );
+}
+
+#[test]
+fn a_modular_proof_in_the_image_is_forgotten_by_a_merged_refutation() {
+    // The image-side twin of the test above: the row was in the image already, and the delta
+    // brings only the refuting check. The row goes by name; another property's row stays.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{LAW}\n(law other (fn (n) (eq (+ n 0) n)))"))
+        .unwrap();
+    let p = law(&cb);
+    cb.record_check(&pass(p)).unwrap();
+    cb.record_modular_proof(&modular_row(1, "refl")).unwrap();
+    cb.record_modular_proof(&modular_row(3, "refl")).unwrap();
+    cb.record_modular_proof(&modular_row(2, "other")).unwrap();
+    let delta = CacheDelta {
+        checks: vec![Written {
+            before: Some(pass(p)),
+            after: refuted(p),
+        }],
+        ..CacheDelta::default()
+    };
+    absorb(&mut cb, &delta).unwrap();
+    assert_eq!(cb.check_record(p, None).unwrap(), Some(refuted(p)));
+    assert_eq!(cb.modular_proof(Hash([1; 32])).unwrap(), None);
+    assert_eq!(cb.modular_proof(Hash([3; 32])).unwrap(), None);
+    assert_eq!(
+        cb.modular_proof(Hash([2; 32])).unwrap(),
+        Some(modular_row(2, "other"))
     );
 }

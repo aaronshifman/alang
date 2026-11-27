@@ -12,7 +12,7 @@ use alang_check::{
 };
 use alang_interp::{Config, Halt};
 use alang_store::{Codebase, MemberRef, ModularRecord};
-use common::{cb, cfg};
+use common::{cb, cfg, modular_row};
 
 const SPECS: &str = "(spec append : (forall (a) (-> (List a) (List a) (List a)))
   (prop len-sum (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys))))))
@@ -100,6 +100,7 @@ fn an_unproved_prop_is_never_an_axiom() {
         return;
     }
     // `one` is false at 77777 but sampling passes it; it is never proved, so never an axiom.
+    // Sampling with the derived seed is deterministic: it misses 77777 on every run.
     let mut c = cb("(def f (fn (x) (if (eq x 77777) 0 1)))
 (spec f : (-> Int Int) (prop one (fn (x) (eq (f x) 1))))
 (law uses-f (fn (x) (eq (f x) 1)))");
@@ -612,6 +613,8 @@ fn a_contradicted_modular_proof_is_forgotten() {
     if alang_smt::test_solver().is_none() {
         return;
     }
+    // Sampling with the derived seed is deterministic, and misses 77777 on every run; the
+    // fixed-seed rerun below finds it because a remembered counterexample is tried first.
     // `f/one` is false only at 77777, which sampling misses; a (forged) proof row says it was
     // proved against `f`, so its axiom proves `uses-f` modularly, and that proof is stored.
     let mut c = cb("(def f (fn (x) (if (eq x 77777) 0 1)))
@@ -707,16 +710,7 @@ fn a_proof_stored_during_a_call_is_seen_by_the_rest_of_it() {
     // whether append/len-sum is valid, before append/len-sum is proved in the same call. Once it
     // is, rev/len's attempt must see it: the call's memo is dropped on every store.
     let mut c = cb(SPECS);
-    c.record_modular_proof(&ModularRecord {
-        key: alang_store::Hash([0; 32]),
-        prop_name: "rev/len".into(),
-        method: "smt".into(),
-        solver: "z3 0".into(),
-        encoding: alang_smt::ENCODING_VERSION,
-        assumptions: "[]".into(),
-        callees: "[]".into(),
-    })
-    .unwrap();
+    c.record_modular_proof(&modular_row(0, "rev/len")).unwrap();
     let all = CheckConfig {
         time: Duration::from_secs(180),
         prove: Some(generous()),
@@ -738,7 +732,9 @@ fn a_proof_forgotten_during_a_call_invalidates_the_rest_of_its_modular_proofs() 
         return;
     }
     // `uses-f` is true, and proved modularly through f/one, whose (forged) proof row is wrong:
-    // f/one is false at 77777. A plain check that finds that forgets f/one's row; `uses-f`,
+    // f/one is false at 77777, which derived-seed sampling (deterministic) misses; the
+    // fixed-seed rerun finds it because a remembered counterexample is tried first.
+    // A plain check that finds that forgets f/one's row; `uses-f`,
     // planned before then, must not be shown proved through the axiom that row gave.
     let mut c = cb("(def f (fn (x) (if (eq x 77777) 0 1)))
 (spec f : (-> Int Int) (prop one (fn (x) (eq (f x) 1))))
@@ -773,4 +769,94 @@ fn a_proof_forgotten_during_a_call_invalidates_the_rest_of_its_modular_proofs() 
     assert_eq!(rs[1].proof, None, "{rs:#?}");
     // Not valid now, but not contradicted: the row stays, for when f/one is proved again.
     assert_eq!(c.modular_proof(row.key).unwrap(), Some(row));
+}
+
+#[test]
+fn a_refuted_callee_prop_is_no_axiom_even_before_its_proof_is_forgotten() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // As above: f/one is false only at 77777, which derived-seed sampling (deterministic)
+    // misses, and a forged proof row makes it an axiom that proves `uses-f` modularly.
+    let mut c = cb("(def f (fn (x) (if (eq x 77777) 0 1)))
+(spec f : (-> Int Int) (prop one (fn (x) (eq (f x) 1))))
+(law uses-f (fn (x) (>= (f x) 0)))");
+    let f = c.current_member(alang_store::Kind::Term, "f").unwrap();
+    let one = member(&c, "f/one");
+    c.record_proof(&alang_store::ProofRecord {
+        prop: one,
+        implementation: f,
+        method: "smt".into(),
+        solver: "z3 0".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+    })
+    .unwrap();
+    let p = prove_one(&mut c, "uses-f", generous());
+    assert_eq!(p.callees, ["f"], "{p:?}");
+    // A refutation of f/one is merged (say), but its proof row is not forgotten yet: f/one is
+    // no axiom, so `uses-f` is not shown proved through it, by `cached` or a plain check.
+    c.record_check(&alang_store::CheckRecord {
+        prop: one,
+        implementation: f,
+        status: "failed".into(),
+        trials: 1,
+        seed: 0,
+        counterexample: Some("[\"77777\"]".into()),
+        fault: None,
+        discarded: None,
+        evidence: "sampled".into(),
+        bound: None,
+        complete: false,
+    })
+    .unwrap();
+    assert!(c.proof_record(one, f).unwrap().is_some());
+    let r = &alang_check::cached(&c, "uses-f").unwrap()[0];
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    let r = plain(&mut c, "uses-f");
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof, None, "{r:?}");
+}
+
+#[test]
+fn a_modular_proof_is_decided_again_after_a_callee_prop_is_proved_in_the_same_call() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // rev/len's row rests on len-sum alone. In one call, append/nil-right is proved first,
+    // which adds an axiom: rev/len's query changes, its row is no longer valid, and it must be
+    // proved again (under the new key), not shown proved by the row planned before.
+    let mut c = cb(
+        "(spec append : (forall (a) (-> (List a) (List a) (List a)))
+  (prop len-sum (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys)))))
+  (prop nil-right (fn (xs) (eq (append xs (Nil)) xs))))
+(def rev (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev r) (Cons x (Nil)))))))
+(spec rev : (forall (a) (-> (List a) (List a))) (prop len (fn (xs) (eq (length (rev xs)) (length xs)))))",
+    );
+    rev_proved_modularly(&mut c);
+    let old = the_modular_row(&c);
+    let all = CheckConfig {
+        time: Duration::from_secs(180),
+        prove: Some(generous()),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::All, &all).unwrap();
+    let names: Vec<&str> = rs.iter().map(|r| r.property.as_str()).collect();
+    assert_eq!(
+        names,
+        ["append/len-sum", "append/nil-right", "rev/len"],
+        "{rs:#?}"
+    );
+    for r in &rs {
+        assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    }
+    assert_eq!(rs[2].proof.as_ref().unwrap().callees, ["append"], "{rs:#?}");
+    let rows = c.cache_rows().unwrap().modular_proofs;
+    assert_eq!(rows.len(), 2, "the old row and the new one: {rows:#?}");
+    assert!(rows.contains(&old));
+    let new = rows.iter().find(|r| r.key != old.key).unwrap();
+    assert_eq!(new.prop_name, "rev/len");
+    // The new row is the valid one: shown by a plain check.
+    let r = plain(&mut c, "rev/len");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
 }

@@ -13,8 +13,10 @@ use alang_smt::{encode, mono};
 use alang_store::{Assumption, Codebase, Kind, MemberRef, PropInfo};
 use alang_syntax::Diagnostic;
 
+use super::combine::false_failure;
 use super::{Proof, ProofStatus, modular_key};
 use crate::proofcache::{self, Row, Valid};
+use crate::run::Status;
 
 /// A `(prop, implementation)` pair.
 pub(crate) type Pair = (MemberRef, Option<MemberRef>);
@@ -110,7 +112,8 @@ impl<'a> Interfaces<'a> {
         let Some(row) = self.cb.modular_proof(key)? else {
             return Ok(None);
         };
-        let Some(assumptions) = proofcache::proved(row.encoding, &row.assumptions, self.active)
+        let Some(assumptions) =
+            proofcache::valid_assumptions(row.encoding, &row.assumptions, self.active)
         else {
             return Ok(None);
         };
@@ -128,6 +131,15 @@ impl<'a> Interfaces<'a> {
         }))
     }
 
+    /// Whether `q`'s checks row against `callee` is a `false` failure (A16); a store error
+    /// counts as refuted.
+    fn refuted(&self, q: &PropInfo, callee: MemberRef) -> bool {
+        match self.cb.check_record(q.member, Some(callee)) {
+            Ok(r) => r.is_some_and(|r| false_failure(Status::parse(&r.status), r.fault.as_deref())),
+            Err(_) => true,
+        }
+    }
+
     /// `callee`'s current name, when it has one that names `callee` now (not `Name#hash`, and
     /// not a name since rebound to another member).
     fn current_name(&self, callee: MemberRef) -> Option<String> {
@@ -137,15 +149,17 @@ impl<'a> Interfaces<'a> {
 }
 
 impl mono::Specs for Interfaces<'_> {
-    /// `callee`'s spec props whose proof against it is valid, minus any on the ancestor chain;
-    /// `None` when none are left, or `callee` has no current name.
+    /// `callee`'s spec props whose proof against it is valid, minus any on the ancestor chain
+    /// and any a concrete input refutes (a `false` failure in its checks row: a proof merged
+    /// next to that refutation is not yet forgotten, but is no axiom); `None` when none are
+    /// left, or `callee` has no current name.
     fn interface(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
         let name = self.current_name(callee)?;
         let props = self.cb.spec_props(&name).ok()?;
         let mut usable = Vec::new();
         for q in props {
             let ancestor = self.ancestors.iter().any(|(a, _)| *a == q.member);
-            if !ancestor && self.valid(&q, Some(callee)) {
+            if !ancestor && !self.refuted(&q, callee) && self.valid(&q, Some(callee)) {
                 usable.push(q);
             }
         }

@@ -94,18 +94,33 @@ fn forget_contradicted(cb: &mut Codebase, delta: &CacheDelta) -> Result<(), Diag
                 .map(|w| (w.after.prop, w.after.implementation)),
         )
         .collect();
+    // A modular row (V6 A9) is keyed by its query, not by the pair, so a refuted property's
+    // modular rows are found by its name: all of them go (deciding which is valid would need
+    // mono; dropping one that is not loses only a cache entry).
+    let mut props = None;
     for (prop, implementation) in keys {
         let refuted = cb
             .check_record(prop, implementation)?
             .is_some_and(|r| false_failure(Status::parse(&r.status), r.fault.as_deref()));
-        if refuted && cb.proof_record(prop, implementation)?.is_some() {
+        if !refuted {
+            continue;
+        }
+        if cb.proof_record(prop, implementation)?.is_some() {
             cb.forget_proof(prop, implementation)?;
         }
+        let props = match &mut props {
+            Some(ps) => ps,
+            None => props.insert(cb.props()?),
+        };
+        // Every name of the member: equal bodies are one member.
+        for p in props.iter().filter(|p| p.member == prop) {
+            if cb.has_modular_proofs_for(&p.name)? {
+                cb.forget_modular_proofs_for(&p.name)?;
+            }
+        }
     }
-    // A modular row (V6 A9) is keyed by its query, not by the pair: one the delta wrote is
-    // forgotten when its property, by name, is now a `false` failure against its current
-    // implementation (deciding whether the row is valid would need mono, so it is not asked).
-    let mut props = None;
+    // And a modular row the delta wrote goes when its property is now a `false` failure
+    // against its current implementation.
     for w in &delta.modular_proofs {
         let props = match &mut props {
             Some(ps) => ps,

@@ -127,6 +127,18 @@ impl Codebase {
     pub fn forget_modular_proof(&mut self, key: Hash) -> Result<(), Diagnostic> {
         delete_modular(&self.conn, key)
     }
+
+    /// Drops every cached modular proof of the property or law `prop_name`: what a refutation
+    /// of it contradicts, whichever query each was proved by.
+    pub fn forget_modular_proofs_for(&mut self, prop_name: &str) -> Result<(), Diagnostic> {
+        self.conn
+            .execute(
+                "DELETE FROM modular_proofs WHERE prop_name = ?1",
+                params![prop_name],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +181,14 @@ mod tests {
         assert!(c.has_modular_proofs().unwrap());
         c.forget_modular_proof(k).unwrap();
         assert_eq!(all_modular(&c.conn).unwrap(), vec![rec(2, "uses", "z3 1")]);
+        // Forgetting by name drops every row of that name, and no other.
+        c.record_modular_proof(&rec(3, "uses", "z3 1")).unwrap();
+        c.record_modular_proof(&rec(4, "rev/len", "z3 1")).unwrap();
+        c.forget_modular_proofs_for("uses").unwrap();
+        assert_eq!(
+            all_modular(&c.conn).unwrap(),
+            vec![rec(4, "rev/len", "z3 1")]
+        );
     }
 
     #[test]

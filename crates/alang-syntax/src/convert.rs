@@ -798,12 +798,12 @@ fn bad_name(name: &str, what: &str, hint: &str, path: &AstPath) -> Diagnostic {
 const VAR_HINT: &str = "these names may not start with an uppercase letter or be keywords";
 
 fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
-    let shape = "(spec NAME : TYPE (prop PNAME EXPR) ...)";
+    let shape = "(spec NAME : TYPE (prop PNAME EXPR) | (requires RNAME EXPR) ...)";
     let form_path = AstPath::root(format!("form[{index}]"));
-    let [Sexpr::Symbol(name), Sexpr::Symbol(colon), ty, props @ ..] = rest else {
+    let [Sexpr::Symbol(name), Sexpr::Symbol(colon), ty, rows @ ..] = rest else {
         return Err(bad_form("spec", shape, &form_path));
     };
-    if colon != ":" || props.is_empty() {
+    if colon != ":" || rows.is_empty() {
         return Err(bad_form("spec", shape, &form_path));
     }
     if is_keyword(name) {
@@ -814,53 +814,65 @@ fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     }
     let path = AstPath::root(name.clone());
     let ty = type_from(ty, &path.ty())?;
-    if props.len() > MAX_WIDTH {
+    if rows.len() > MAX_WIDTH {
         return Err(too_large(
-            format!("`{name}` has {} properties", props.len()),
+            format!("`{name}` has {} rows", rows.len()),
             &path,
         ));
     }
-    let mut out: Vec<PropDecl> = Vec::new();
-    for (i, p) in props.iter().enumerate() {
-        let ppath = path.indexed("prop", i);
-        let pshape = "(prop PNAME EXPR)";
-        let Sexpr::List(parts) = p else {
-            return Err(bad_form("prop", pshape, &ppath));
+    let mut props: Vec<PropDecl> = Vec::new();
+    let mut requires: Vec<RequiresDecl> = Vec::new();
+    for row in rows {
+        let rshape = "(prop PNAME EXPR) or (requires RNAME EXPR)";
+        // Each kind keeps its own row index, so a spec of props alone keeps V1's paths.
+        let fallback = path.indexed("prop", props.len());
+        let Sexpr::List(parts) = row else {
+            return Err(bad_form("prop", rshape, &fallback));
         };
-        let [Sexpr::Symbol(k), Sexpr::Symbol(pname), body] = parts.as_slice() else {
-            return Err(bad_form("prop", pshape, &ppath));
+        let [Sexpr::Symbol(k), Sexpr::Symbol(rname), body] = parts.as_slice() else {
+            return Err(bad_form("prop", rshape, &fallback));
         };
-        if k != "prop" {
-            return Err(bad_form("prop", pshape, &ppath));
+        let is_requires = match k.as_str() {
+            "prop" => false,
+            "requires" => true,
+            _ => return Err(bad_form("prop", rshape, &fallback)),
+        };
+        let rpath = if is_requires {
+            path.indexed("requires", requires.len())
+        } else {
+            fallback
+        };
+        if is_keyword(rname) {
+            return Err(reserved(rname, "name a property", &rpath).hint("choose another name"));
         }
-        if is_keyword(pname) {
-            return Err(reserved(pname, "name a property", &ppath).hint("choose another name"));
-        }
-        if !is_var_name(pname) || pname.contains('/') {
+        if !is_var_name(rname) || rname.contains('/') {
             return Err(bad_name(
-                pname,
+                rname,
                 "property",
                 "property names may not contain `/`, start with an uppercase letter or be keywords",
-                &ppath,
+                &rpath,
             ));
         }
-        if out.iter().any(|q| &q.name == pname) {
+        if props.iter().any(|q| &q.name == rname) || requires.iter().any(|q| &q.name == rname) {
             return Err(Diagnostic::new(
                 "resolve.duplicate_prop",
-                format!("the spec for `{name}` has two properties named `{pname}`"),
+                format!("the spec for `{name}` has two rows named `{rname}`"),
             )
-            .at_path(&ppath));
+            .at_path(&rpath));
         }
-        let body = expr_from(body, &AstPath::root(prop_name(name, pname)).body())?;
-        out.push(PropDecl {
-            name: pname.clone(),
-            body,
-        });
+        let body = expr_from(body, &AstPath::root(prop_name(name, rname)).body())?;
+        let rname = rname.clone();
+        if is_requires {
+            requires.push(RequiresDecl { name: rname, body });
+        } else {
+            props.push(PropDecl { name: rname, body });
+        }
     }
     Ok(Form::Spec(SpecDecl {
         name: name.clone(),
         ty,
-        props: out,
+        requires,
+        props,
     }))
 }
 

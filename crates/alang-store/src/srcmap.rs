@@ -941,6 +941,15 @@ impl Codebase {
                     true,
                 )
             }
+            // A requires row is checked as a definition of its body (`requires_def`).
+            (Kind::Spec, Some(Form::Spec(s))) if s.props.is_empty() && s.requires.len() == 1 => {
+                let r = &s.requires[0];
+                (
+                    AstPath::root(prop_name(&s.name, &r.name)).body(),
+                    r.body.clone(),
+                    false,
+                )
+            }
             _ => {
                 return Err(no_map(
                     &name,

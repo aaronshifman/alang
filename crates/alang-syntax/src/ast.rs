@@ -179,12 +179,22 @@ pub struct PropDecl {
     pub body: Expr,
 }
 
-/// `(spec NAME : TYPE (prop PNAME EXPR) ...)`: the type the definition `NAME` must have and the
-/// properties it must satisfy. Inside each property, `NAME` is the implementation under test.
+/// One named precondition of a spec: a pure, total function from the subject's inputs to `Bool`
+/// that callers must ensure and that filters the properties' generated inputs (V6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequiresDecl {
+    pub name: Name,
+    pub body: Expr,
+}
+
+/// `(spec NAME : TYPE ROW ...)`, each row `(prop PNAME EXPR)` or `(requires RNAME EXPR)`: the type
+/// the definition `NAME` must have, the preconditions its callers must ensure, and the properties
+/// it must satisfy. Inside each property, `NAME` is the implementation under test.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecDecl {
     pub name: Name,
     pub ty: Type,
+    pub requires: Vec<RequiresDecl>,
     pub props: Vec<PropDecl>,
 }
 

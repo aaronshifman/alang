@@ -239,14 +239,19 @@ impl Form {
     pub fn to_sexpr(&self) -> Sexpr {
         match self {
             Form::Top(t) => t.to_sexpr(),
-            Form::Spec(s) => head_and(
-                sym("spec"),
-                [sym(&s.name), sym(":"), s.ty.to_sexpr()].into_iter().chain(
-                    s.props
-                        .iter()
-                        .map(|p| Sexpr::List(vec![sym("prop"), sym(&p.name), p.body.to_sexpr()])),
-                ),
-            ),
+            Form::Spec(s) => {
+                head_and(
+                    sym("spec"),
+                    [sym(&s.name), sym(":"), s.ty.to_sexpr()]
+                        .into_iter()
+                        .chain(s.requires.iter().map(|r| {
+                            Sexpr::List(vec![sym("requires"), sym(&r.name), r.body.to_sexpr()])
+                        }))
+                        .chain(s.props.iter().map(|p| {
+                            Sexpr::List(vec![sym("prop"), sym(&p.name), p.body.to_sexpr()])
+                        })),
+                )
+            }
             Form::Law(l) => Sexpr::List(vec![sym("law"), sym(&l.name), l.body.to_sexpr()]),
             Form::Refines(r) => r.to_sexpr(),
             Form::AssumeTotal(a) => a.to_sexpr(),

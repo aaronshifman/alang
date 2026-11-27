@@ -2,7 +2,7 @@
 //! frame's own member source, so it sees exactly the scope and types it would have there.
 
 use alang_syntax::{
-    AstPath, DefDecl, Diagnostic, Expr, Form, Lit, TopLevel, parse_eval, parse_forms,
+    AstPath, DefDecl, Diagnostic, Expr, Form, Lit, TopLevel, parse_eval, parse_forms, prop_name,
 };
 use alang_types::{
     CheckedDef, Env, Labels, Scheme, Ty, Watched, check_expr_at, check_expr_watching,
@@ -14,7 +14,8 @@ use crate::context::EvalContext;
 use crate::db::{Kind, MemberRef, internal, member};
 use crate::hash::Hash;
 use crate::hir::{Binder, HCore, HDef, HScheme, HTy, NodeId, TyRef, pattern_binders};
-use crate::props::property_expr;
+use crate::props::{property_expr, requires_def};
+use crate::requires::requires_annotation;
 use crate::srcmap::{Seg, SourceMap, path_at, replace_at};
 
 /// Where a frame is: in a stored member, or in the evaluated expression (its source and HIR).
@@ -548,6 +549,18 @@ impl Codebase {
                     d.ann = Some(s.to_surface_exact());
                 }
                 Ok(Checkable::Def(d))
+            }
+            // A requires row is checked as a definition of its body (`requires_def`).
+            (Kind::Spec, Form::Spec(s)) if s.props.is_empty() && s.requires.len() == 1 => {
+                let ann = requires_annotation(&s.ty).ok_or_else(|| {
+                    one(internal("a stored requires row's spec is not a function"))
+                })?;
+                let r = &s.requires[0];
+                Ok(Checkable::Def(requires_def(
+                    &prop_name(&s.name, &r.name),
+                    ann,
+                    &r.body,
+                )))
             }
             (Kind::Law | Kind::Spec, form) => {
                 let (expr, root) = property_expr(cx.env(), &form)?;

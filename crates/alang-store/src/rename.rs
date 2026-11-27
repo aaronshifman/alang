@@ -2,7 +2,8 @@
 
 use alang_syntax::{
     Arm, AssumeDecl, Clause, CtorDecl, DataDecl, DefDecl, EffLabel, EffRow, EffectDecl, Expr, Form,
-    Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl, RetClause, SpecDecl, TopLevel, Type,
+    Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl, RequiresDecl, RetClause, SpecDecl,
+    TopLevel, Type,
 };
 
 use alang_syntax::{AstPath, Diagnostic};
@@ -306,6 +307,14 @@ pub(crate) fn rename_in_prop(form: &Form, kind: Kind, old: &str, new: &str) -> O
         (Form::Spec(s), Kind::Data) => Some(Form::Spec(SpecDecl {
             name: s.name.clone(),
             ty: ty(&s.ty, old, new),
+            requires: s
+                .requires
+                .iter()
+                .map(|r| RequiresDecl {
+                    name: r.name.clone(),
+                    body: type_expr(&r.body, old, new),
+                })
+                .collect(),
             props: s
                 .props
                 .iter()
@@ -363,10 +372,21 @@ pub(crate) fn rename_in_prop(form: &Form, kind: Kind, old: &str, new: &str) -> O
                     }
                 })
                 .collect();
+            // A requires row has no implementation parameter: the spec's name is not bound in
+            // it, so it is renamed as a definition's body is.
+            let requires = s
+                .requires
+                .iter()
+                .map(|r| RequiresDecl {
+                    name: r.name.clone(),
+                    body: var_expr(&r.body, old, new, &mut Vec::new(), &mut captured),
+                })
+                .collect();
             (!captured).then(|| {
                 Form::Spec(SpecDecl {
                     name: if own { new.to_string() } else { s.name.clone() },
                     ty: s.ty.clone(),
+                    requires,
                     props,
                 })
             })

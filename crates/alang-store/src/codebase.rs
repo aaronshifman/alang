@@ -1890,10 +1890,8 @@ impl Codebase {
         }
         check_updated_rows(&tx, &form)?;
         let kept: Vec<String> = match &form {
-            Form::Spec(s) => s
-                .props
-                .iter()
-                .map(|p| format!("{}/{}", s.name, p.name))
+            Form::Spec(s) => crate::props::row_names(s)
+                .map(|p| format!("{}/{}", s.name, p))
                 .collect(),
             _ => vec![name.to_string()],
         };
@@ -2515,11 +2513,15 @@ impl Codebase {
                 .filter(|_| current)
                 .map(|s| type_text(&s.to_surface()))
                 .unwrap_or_default(),
-            Kind::Spec | Kind::Law => load_term_group(&self.conn, m.hash)?
-                .get(m.idx as usize)
-                .and_then(|d| def_scheme(d, m.hash, view.ty_names()).ok())
-                .map(|s| shown_prop_type(kind, &s))
-                .unwrap_or_default(),
+            Kind::Spec | Kind::Law => {
+                let requires =
+                    kind == Kind::Spec && crate::requires::is_requires_group(&self.conn, &m.hash)?;
+                load_term_group(&self.conn, m.hash)?
+                    .get(m.idx as usize)
+                    .and_then(|d| def_scheme(d, m.hash, view.ty_names()).ok())
+                    .map(|s| shown_prop_type(kind, requires, &s))
+                    .unwrap_or_default()
+            }
             Kind::Assumption => String::new(),
             Kind::Data => {
                 let arity = match view.data_names.get(&m).and_then(|n| view.env.data(n)) {

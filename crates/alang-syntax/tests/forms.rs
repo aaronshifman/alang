@@ -64,3 +64,54 @@ fn parse_program_rejects_specs() {
     let ds = parse_program(SPEC).unwrap_err();
     assert_eq!(ds[0].code, "parse.bad_toplevel");
 }
+
+#[test]
+fn a_spec_with_requires_rows_round_trips_with_requires_first() {
+    let src = "(spec pred : (-> Int Int) (prop smaller (fn (n) (< (pred n) n))) \
+        (requires pos (fn (n) (> n 0))))";
+    let forms = parse_forms(src).unwrap();
+    let [Form::Spec(s)] = forms.as_slice() else {
+        panic!("{forms:?}")
+    };
+    let rs: Vec<&str> = s.requires.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(rs, ["pos"]);
+    assert_eq!(s.props.len(), 1);
+    let printed = forms[0].to_sexpr().to_string();
+    assert_eq!(
+        printed,
+        "(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))) \
+         (prop smaller (fn (n) (< (pred n) n))))"
+    );
+    assert_eq!(parse_forms(&printed).unwrap(), forms);
+}
+
+#[test]
+fn a_requires_only_spec_parses() {
+    let forms = parse_forms("(spec f : (-> Int Int) (requires r (fn (n) true)))").unwrap();
+    let [Form::Spec(s)] = forms.as_slice() else {
+        panic!("{forms:?}")
+    };
+    assert_eq!(s.requires.len(), 1);
+    assert!(s.props.is_empty());
+}
+
+#[test]
+fn bad_requires_rows_are_rejected() {
+    let err = |src: &str| parse_forms(src).unwrap_err().remove(0);
+    let d = err("(spec f : (-> Int Int) (ensures r (fn (n) true)))");
+    assert_eq!(d.code, "parse.bad_form");
+    assert!(
+        d.expected
+            .as_deref()
+            .unwrap_or("")
+            .contains("(requires RNAME EXPR)"),
+        "{d:?}"
+    );
+    let d = err("(spec f : (-> Int Int) (prop r (fn (n) true)) (requires r (fn (n) true)))");
+    assert_eq!(d.code, "resolve.duplicate_prop");
+    assert!(d.message.contains("two rows named `r`"), "{d:?}");
+    let d = err("(spec f : (-> Int Int) (requires r/x (fn (n) true)))");
+    assert_eq!(d.code, "parse.bad_name");
+    let d = err("(spec f : (-> Int Int) (requires r (fn (n) Nil)))");
+    assert_eq!(d.path.as_deref(), Some("f/r/body/fn-body"));
+}

@@ -6,13 +6,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alang_syntax::{
-    AstPath, Diagnostic, EffLabel, EffRow, Expr, Form, LawDecl, PropDecl, RefinesDecl, SpecDecl,
-    TopLevel, Type as SType, parse_forms, prop_name,
+    AstPath, DefDecl, Diagnostic, EffLabel, EffRow, Expr, Form, LawDecl, PropDecl, RefinesDecl,
+    RequiresDecl, SpecDecl, TopLevel, Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
     CheckedDef, Core, Env, Holes, Labels, Position, Scheme, Tvs, Ty, annotation, annotation_scheme,
-    check_expr_at, elaborate_refines, generatable, holds_mutable, ints, property_effects,
-    property_params, subst_gen, subst_scheme, type_text,
+    check_expr_at, check_program, elaborate_refines, generatable, holds_mutable, ints,
+    property_effects, property_params, subst_gen, subst_scheme, type_text,
 };
 use rusqlite::Connection;
 
@@ -24,6 +24,7 @@ use crate::group::{HashedGroup, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::refs::{effect_member, term_effect_refs, term_refs};
+use crate::requires::{REQUIRES_TAG, requires_annotation, requires_rows, spec_arrow};
 use crate::resolve::{Scope, display_source, with_std_hints};
 use crate::view::{View, def_scheme, labels, load_term_group, load_view, member_name};
 
@@ -49,6 +50,8 @@ pub(crate) struct PreparedProp {
     pub effects: Labels,
     /// Where its diagnostics point: the body.
     pub path: AstPath,
+    /// A spec's requires row (V6): no implementation parameter, so its type is shown whole.
+    pub requires: bool,
 }
 
 impl PreparedProp {
@@ -73,7 +76,7 @@ impl PreparedProp {
             name: self.name.clone(),
             hash: self.group.hash,
             idx: 0,
-            type_text: shown_prop_type(self.kind, &self.checked.scheme),
+            type_text: shown_prop_type(self.kind, self.requires, &self.checked.scheme),
             // Specs and laws take no notes.
             notes: 0,
             matched_notes: Vec::new(),
@@ -100,7 +103,9 @@ pub(crate) fn prop_tag(kind: Kind) -> &'static [u8] {
 /// A property group's bytes without their tag, or `None` if the tag is not one of `kind`'s.
 pub(crate) fn strip_prop_tag(kind: Kind, bytes: &[u8]) -> Option<&[u8]> {
     match kind {
-        Kind::Spec => bytes.strip_prefix(SPEC_TAG),
+        Kind::Spec => bytes
+            .strip_prefix(SPEC_TAG)
+            .or_else(|| bytes.strip_prefix(REQUIRES_TAG)),
         Kind::Law => bytes
             .strip_prefix(LAW_TAG)
             .or_else(|| bytes.strip_prefix(REFINES_TAG)),
@@ -109,10 +114,11 @@ pub(crate) fn strip_prop_tag(kind: Kind, bytes: &[u8]) -> Option<&[u8]> {
 }
 
 /// How a property's type is shown: a spec's property without its first parameter (the
-/// implementation under test, which the user never writes).
-pub(crate) fn shown_prop_type(kind: Kind, scheme: &Scheme) -> String {
+/// implementation under test, which the user never writes). A requires row has no such
+/// parameter and is shown whole.
+pub(crate) fn shown_prop_type(kind: Kind, requires: bool, scheme: &Scheme) -> String {
     let ty = match (&scheme.ty, kind) {
-        (Ty::Fun(_, _, rest), Kind::Spec) => (**rest).clone(),
+        (Ty::Fun(_, _, rest), Kind::Spec) if !requires => (**rest).clone(),
         (t, _) => t.clone(),
     };
     type_text(
@@ -258,6 +264,13 @@ fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
                 .map_err(|d| vec![d])?;
             let mut out = Vec::new();
             let mut errs = Vec::new();
+            // Requires rows first: a property's guard is built from their members (A3).
+            for r in &s.requires {
+                match prepare_requires(view, s, r) {
+                    Ok(pp) => out.push(pp),
+                    Err(ds) => errs.extend(ds),
+                }
+            }
             for p in &s.props {
                 match prepare_spec_prop(view, s, p) {
                     Ok(pp) => out.push(pp),
@@ -320,6 +333,7 @@ fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedPro
     let single = Form::Spec(SpecDecl {
         name: s.name.clone(),
         ty: s.ty.clone(),
+        requires: vec![],
         props: vec![p.clone()],
     });
     finish(
@@ -348,7 +362,7 @@ fn finish(
     let ints = vec![Ty::int(); checked.scheme.vars.len()];
     let ty = subst_gen(&checked.scheme.ty, &ints);
     let Some(params) = property_params(&ty, has_self) else {
-        let shown = shown_prop_type(kind, &checked.scheme);
+        let shown = shown_prop_type(kind, false, &checked.scheme);
         return Err(vec![
             Diagnostic::new(
                 "type.mismatch",
@@ -385,27 +399,7 @@ fn finish(
                 d
             }
         });
-    let none = HashMap::new();
-    let ctx = Ctx {
-        data_local: &[],
-        term_local: &[],
-        data: &none,
-        terms: &none,
-        effects: &HashMap::new(),
-        mentioned: &Default::default(),
-        external: view,
-    };
-    let def = ctx
-        .def(&checked)
-        .map_err(|e| vec![internal(format!("cannot convert `{name}`: {e:?}"))])?;
-    let (group, _) = hash_term_group(vec![def]);
-    let mut bytes = tag.to_vec();
-    bytes.extend_from_slice(&group.bytes);
-    let group = HashedGroup {
-        hash: Hash::of(&bytes),
-        members: group.members,
-        bytes,
-    };
+    let group = hash_prop(view, name, &checked, tag)?;
     Ok(PreparedProp {
         kind,
         name: name.to_string(),
@@ -417,6 +411,159 @@ fn finish(
         effectful,
         effects,
         path,
+        requires: false,
+    })
+}
+
+/// A checked property (or requires row) converted and hashed as a one-member group whose bytes
+/// start with `tag`.
+fn hash_prop(
+    view: &View,
+    name: &str,
+    checked: &CheckedDef,
+    tag: &'static [u8],
+) -> Res<HashedGroup<HDef>> {
+    let none = HashMap::new();
+    let ctx = Ctx {
+        data_local: &[],
+        term_local: &[],
+        data: &none,
+        terms: &none,
+        effects: &HashMap::new(),
+        mentioned: &Default::default(),
+        external: view,
+    };
+    let def = ctx
+        .def(checked)
+        .map_err(|e| vec![internal(format!("cannot convert `{name}`: {e:?}"))])?;
+    let (group, _) = hash_term_group(vec![def]);
+    let mut bytes = tag.to_vec();
+    bytes.extend_from_slice(&group.bytes);
+    Ok(HashedGroup {
+        hash: Hash::of(&bytes),
+        members: group.members,
+        bytes,
+    })
+}
+
+/// The definition a requires row `name` (`target/RNAME`) is checked as: its body annotated with
+/// `ANN` (A1). A definition rather than `(the ANN BODY)`, because a polymorphic spec's `ANN` has
+/// a `forall`, which only a definition's type may have. Its body's paths are `name/body/…`.
+pub(crate) fn requires_def(name: &str, ann: SType, body: &Expr) -> DefDecl {
+    DefDecl {
+        name: name.to_string(),
+        ann: Some(ann),
+        body: body.clone(),
+    }
+}
+
+/// A `spec.bad_requires` diagnostic (A2) at the row's body.
+fn bad_requires(message: String, root: &str) -> Diagnostic {
+    Diagnostic::new("spec.bad_requires", message)
+        .at_path(&AstPath::root(root.to_string()))
+        .hint("write it as (fn (x ...) BOOL-EXPR) over the spec's inputs, pure and total")
+}
+
+/// Whether a type diagnostic is about effects: the row of a requires row is closed (`[]`).
+fn is_effect_diagnostic(d: &Diagnostic) -> bool {
+    matches!(
+        d.code.as_str(),
+        "type.effect_mismatch" | "type.unhandled_effect" | "type.recursive_effect"
+    )
+}
+
+/// Checks and hashes one requires row of `s` (A1, A2): its body checked at `ANN` (`requires_def`),
+/// with no implementation parameter, tagged `REQUIRES_TAG`.
+fn prepare_requires(view: &View, s: &SpecDecl, r: &RequiresDecl) -> Res<PreparedProp> {
+    let name = prop_name(&s.name, &r.name);
+    let root = body_root(&name);
+    let row = &r.name;
+    let target = &s.name;
+    let Some((_, args)) = spec_arrow(&s.ty) else {
+        return Err(vec![bad_requires(
+            format!(
+                "the requires row `{row}` of `{target}` takes inputs, but `{target}` is not a \
+                 function (its type is {})",
+                type_text(&s.ty)
+            ),
+            &root,
+        )]);
+    };
+    let arity = args.len();
+    match &r.body {
+        Expr::Fn(params, _) if params.len() == arity => {}
+        Expr::Fn(params, _) => {
+            return Err(vec![bad_requires(
+                format!(
+                    "the requires row `{row}` of `{target}` takes {} inputs, but `{target}` \
+                     takes {arity}",
+                    params.len()
+                ),
+                &root,
+            )]);
+        }
+        _ => {
+            return Err(vec![bad_requires(
+                format!(
+                    "the requires row `{row}` of `{target}` must be a function (fn (x ...) COND) \
+                     of `{target}`'s {arity} inputs"
+                ),
+                &root,
+            )]);
+        }
+    }
+    let ann = requires_annotation(&s.ty).ok_or_else(|| vec![internal("no arrow")])?;
+    let def = TopLevel::Def(requires_def(&name, ann, &r.body));
+    let checked = check_program(&view.env, &[def]).map_err(|ds| {
+        with_std_hints(&view.env, ds)
+            .into_iter()
+            .map(|d| {
+                if !d.code.starts_with("type.") {
+                    return d;
+                }
+                let why = if is_effect_diagnostic(&d) {
+                    "must be pure and total"
+                } else {
+                    "must return Bool"
+                };
+                let mut out = bad_requires(
+                    format!(
+                        "the requires row `{row}` of `{target}` {why}: {}",
+                        d.message
+                    ),
+                    &root,
+                );
+                out.expected = d.expected.clone();
+                out.actual = d.actual.clone();
+                out
+            })
+            .collect::<Vec<_>>()
+    })?;
+    let checked = checked
+        .defs
+        .into_iter()
+        .next()
+        .ok_or_else(|| vec![internal("checking a requires row gave no definition")])?;
+    let path = AstPath::root(root.clone());
+    let single = Form::Spec(SpecDecl {
+        name: s.name.clone(),
+        ty: s.ty.clone(),
+        requires: vec![r.clone()],
+        props: vec![],
+    });
+    let group = hash_prop(view, &name, &checked, REQUIRES_TAG)?;
+    Ok(PreparedProp {
+        kind: Kind::Spec,
+        name,
+        source: single.to_sexpr().to_string(),
+        group,
+        checked,
+        tag: REQUIRES_TAG,
+        mapped: None,
+        effectful: None,
+        effects: Labels::EMPTY,
+        path,
+        requires: true,
     })
 }
 
@@ -756,6 +903,14 @@ pub(crate) fn bind_prop(
     }))
 }
 
+/// The names of every row of `s` (requires rows, then properties), without the target.
+pub(crate) fn row_names(s: &SpecDecl) -> impl Iterator<Item = &str> {
+    s.requires
+        .iter()
+        .map(|r| r.name.as_str())
+        .chain(s.props.iter().map(|p| p.name.as_str()))
+}
+
 /// The rows of the spec for `target`, `(row name, member)`, sorted by name.
 pub(crate) fn spec_rows(conn: &Connection, target: &str) -> DbResult<Vec<(String, MemberRef)>> {
     Ok(names(conn, Kind::Spec)?
@@ -775,7 +930,7 @@ pub(crate) fn stored_prop_form(conn: &Connection, kind: Kind, name: &str) -> DbR
         .ok_or_else(|| internal("empty stored source"))
 }
 
-/// The spec for `target` as one form with all of its properties (in name order), or `None`.
+/// The spec for `target` as one form with all of its rows (each kind in name order), or `None`.
 pub(crate) fn spec_form(conn: &Connection, target: &str) -> DbResult<Option<SpecDecl>> {
     let mut merged: Option<SpecDecl> = None;
     for (row, _) in spec_rows(conn, target)? {
@@ -790,6 +945,7 @@ pub(crate) fn spec_form(conn: &Connection, target: &str) -> DbResult<Option<Spec
                         "the rows of `{target}`'s spec disagree on its type"
                     )));
                 }
+                m.requires.extend(s.requires);
                 m.props.extend(s.props)
             }
         }
@@ -832,7 +988,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             Form::Spec(s) => Some(s),
             _ => None,
         })
-        .flat_map(|s| s.props.iter().map(|p| prop_name(&s.name, &p.name)))
+        .flat_map(|s| row_names(s).map(|p| prop_name(&s.name, p)))
         .collect();
     let batch_targets: Vec<&str> = forms
         .iter()
@@ -874,15 +1030,12 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             continue;
         }
         if let Form::Spec(s) = f
-            && let Some(p) = s.props.iter().find(|p| p.name.contains('#'))
+            && let Some(p) = row_names(s).find(|p| p.contains('#'))
         {
             errs.push(
-                Diagnostic::new(
-                    "store.invalid_name",
-                    format!("`{}` may not contain `#`", p.name),
-                )
-                .at_path(&path)
-                .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
+                Diagnostic::new("store.invalid_name", format!("`{p}` may not contain `#`"))
+                    .at_path(&path)
+                    .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
             );
             continue;
         }
@@ -960,8 +1113,8 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             .then(|| format!("a spec property named `{name}` exists")),
             Form::Spec(s) => {
                 let mut found = None;
-                for p in &s.props {
-                    let row = prop_name(&s.name, &p.name);
+                for p in row_names(s) {
+                    let row = prop_name(&s.name, p);
                     if get_name(conn, Kind::Law, &row)
                         .map_err(|d| vec![d])?
                         .is_some()
@@ -1012,16 +1165,13 @@ pub(crate) fn check_updated_rows(conn: &Connection, form: &Form) -> Res<()> {
     };
     let path = AstPath::root(s.name.clone());
     let mut errs = Vec::new();
-    for p in &s.props {
-        let row = prop_name(&s.name, &p.name);
-        if p.name.contains('#') {
+    for p in row_names(s) {
+        let row = prop_name(&s.name, p);
+        if p.contains('#') {
             errs.push(
-                Diagnostic::new(
-                    "store.invalid_name",
-                    format!("`{}` may not contain `#`", p.name),
-                )
-                .at_path(&path)
-                .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
+                Diagnostic::new("store.invalid_name", format!("`{p}` may not contain `#`"))
+                    .at_path(&path)
+                    .hint("`#` is reserved for old versions, which are shown as `Name#hash`"),
             );
         } else if get_name(conn, Kind::Law, &row)
             .map_err(|d| vec![d])?
@@ -1208,11 +1358,16 @@ fn with_effects(
 }
 
 impl Codebase {
-    /// Every current property: spec properties, then laws, each sorted by name.
+    /// Every current property: spec properties, then laws, each sorted by name. A spec's
+    /// requires rows are not properties (see `requires`).
     pub fn props(&self) -> Result<Vec<PropInfo>, Diagnostic> {
+        let reqs = requires_rows(&self.conn)?;
         let mut out = Vec::new();
         for kind in [Kind::Spec, Kind::Law] {
             for (name, member) in names(&self.conn, kind)? {
+                if kind == Kind::Spec && reqs.contains(&name) {
+                    continue;
+                }
                 let target = (kind == Kind::Spec).then(|| spec_target(&name).to_string());
                 out.push(PropInfo {
                     kind,
@@ -1223,6 +1378,31 @@ impl Codebase {
             }
         }
         Ok(out)
+    }
+
+    /// The current requires rows of `target`'s spec (V6), in name order.
+    pub fn requires(&self, target: &str) -> Result<Vec<PropInfo>, Diagnostic> {
+        self.spec_rows_of(target, true)
+    }
+
+    /// The current properties of `target`'s spec (its rows other than requires rows), in name
+    /// order.
+    pub fn spec_props(&self, target: &str) -> Result<Vec<PropInfo>, Diagnostic> {
+        self.spec_rows_of(target, false)
+    }
+
+    fn spec_rows_of(&self, target: &str, requires: bool) -> Result<Vec<PropInfo>, Diagnostic> {
+        let reqs = requires_rows(&self.conn)?;
+        Ok(spec_rows(&self.conn, target)?
+            .into_iter()
+            .filter(|(n, _)| reqs.contains(n) == requires)
+            .map(|(name, member)| PropInfo {
+                kind: Kind::Spec,
+                name,
+                member,
+                target: Some(target.to_string()),
+            })
+            .collect())
     }
 
     pub fn implementation(&self, p: &PropInfo) -> Result<Implementation, Diagnostic> {

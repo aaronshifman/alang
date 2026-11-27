@@ -3,8 +3,8 @@
 
 use alang_syntax::{
     Arm, AssumeDecl, Clause, CtorDecl, DataDecl, DefDecl, Diagnostic, EffLabel, EffRow, EffectDecl,
-    Expr, Form, Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl, RetClause, SpecDecl,
-    TopLevel, Type,
+    Expr, Form, Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl, RequiresDecl, RetClause,
+    SpecDecl, TopLevel, Type,
 };
 
 /// Where a name occurs.
@@ -306,7 +306,19 @@ impl Walk<'_, '_> {
                         body: self.expr(&p.body),
                     });
                 }
-                Form::Spec(SpecDecl { name, ty, props })
+                let mut requires = Vec::new();
+                for r in &s.requires {
+                    requires.push(RequiresDecl {
+                        name: r.name.clone(),
+                        body: self.expr(&r.body),
+                    });
+                }
+                Form::Spec(SpecDecl {
+                    name,
+                    ty,
+                    requires,
+                    props,
+                })
             }
             Form::Law(l) => {
                 let name = self.name(Site::DefBinder, &l.name);

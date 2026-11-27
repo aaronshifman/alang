@@ -22,6 +22,7 @@ mod proofs;
 mod props;
 mod refs;
 mod rename;
+mod requires;
 mod resolve;
 mod rows;
 mod scratch;

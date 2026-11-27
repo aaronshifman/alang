@@ -2313,7 +2313,7 @@ fn eintr<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
 /// the heap budget counts the length.
 fn recv(s: &socket2::Socket, n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(n);
-    let k = s.recv(buf.spare_capacity_mut())?;
+    let k = s.recv(&mut buf.spare_capacity_mut()[..n])?;
     // SAFETY: `recv` initialized the first `k` bytes of the spare capacity.
     unsafe { buf.set_len(k) };
     buf.shrink_to_fit();

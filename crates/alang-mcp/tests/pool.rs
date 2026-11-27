@@ -295,3 +295,195 @@ fn mutations_ignore_a_halt() {
         .request_blocking(move |st| tools::route(st, "define", json!({"source": "(def x 1)"}), h));
     assert!(r.is_ok(), "{r:?}");
 }
+
+// Checks run in the pool too, on a snapshot, and merge what they cached back (C5b, A6).
+
+/// Every check's budget is `secs`: an exhaustive check of a law over `Int` enumerates for all
+/// of it.
+fn check_time(f: &Fx, secs: u64) {
+    f.w.call_blocking(move |st| {
+        st.check_time = Some(Duration::from_secs(secs));
+        Ok(Value::Null)
+    })
+    .unwrap();
+}
+
+/// A law over `Int`: its exhaustive check never completes, so it takes its whole budget.
+const REFL: &str = "(law int-refl (fn (n) (eq n n)))";
+
+fn slow_check() -> Value {
+    json!({"name": "int-refl", "exhaustive": true})
+}
+
+/// The one result in a check's reply.
+fn only(r: &Value) -> Value {
+    let checks = r["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1, "{r}");
+    checks[0].clone()
+}
+
+#[test]
+fn a_slow_check_does_not_block_a_concurrent_view() {
+    let f = fx(2);
+    f.call("define", json!({"source": format!("(def x 1)\n{REFL}")}))
+        .unwrap();
+    check_time(&f, 3);
+    let checking = f.spawn("check", slow_check());
+    f.running(1);
+    f.call("view", json!({"name": "x"})).unwrap();
+    let viewed = Instant::now();
+    let (r, checked) = checking.join().unwrap();
+    let r = r.unwrap();
+    assert!(viewed < checked, "the view waited for the check");
+    let c = only(&r);
+    assert_eq!(
+        (&c["status"], &c["evidence"]),
+        (&json!("passed"), &json!("exhaustive")),
+        "{r}"
+    );
+    // Nothing changed while it ran.
+    assert!(r.get("stale").is_none(), "{r}");
+    assert!(r.get("notes").is_none(), "{r}");
+    // Logged when it finished.
+    let line = f.log().into_iter().find(|l| l["tool"] == "check").unwrap();
+    assert_eq!(line["input"], slow_check());
+    assert!(line["duration_ms"].as_u64().unwrap() >= 1000, "{line}");
+}
+
+#[test]
+fn a_check_merges_what_it_cached() {
+    let f = fx(2);
+    f.call("define", json!({"source": REFL})).unwrap();
+    check_time(&f, 1);
+    let first = only(&f.call("check", slow_check()).unwrap());
+    assert_eq!(first["evidence"], "exhaustive");
+    // On the image: a plain check gives the cached result, and the row is there.
+    let again = only(&f.call("check", json!({"name": "int-refl"})).unwrap());
+    assert_eq!(again["evidence"], "exhaustive", "{again}");
+    assert_eq!(again["trials"], first["trials"]);
+    assert_eq!(again["bound"], first["bound"]);
+    let rows =
+        f.w.call_blocking(|st| {
+            let rows = st.cb.cache_rows().unwrap();
+            Ok(json!(
+                rows.checks
+                    .iter()
+                    .filter(|r| r.evidence == "exhaustive")
+                    .count()
+            ))
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn a_change_during_a_check_marks_it_stale() {
+    let f = fx(2);
+    f.call("define", json!({"source": REFL})).unwrap();
+    check_time(&f, 3);
+    let checking = f.spawn("check", slow_check());
+    f.running(1);
+    // Its own check runs inline and writes the image's cache while the slow one runs.
+    let defined = f
+        .call(
+            "define",
+            json!({"source": "(law adds-zero (fn (n) (eq (+ n 0) n)))"}),
+        )
+        .unwrap();
+    let added = defined["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["property"] == "adds-zero")
+        .unwrap()
+        .clone();
+    assert_eq!(added["status"], "passed", "{defined}");
+    let r = checking.join().unwrap().0.unwrap();
+    assert_eq!(r["stale"], true, "{r}");
+    let slow = only(&r);
+    assert_eq!(slow["status"], "passed", "{r}");
+    // Both results are cached.
+    let refl = only(&f.call("check", json!({"name": "int-refl"})).unwrap());
+    assert_eq!(
+        (&refl["status"], &refl["evidence"], &refl["trials"]),
+        (&json!("passed"), &json!("exhaustive"), &slow["trials"]),
+        "{refl}"
+    );
+    let az = only(&f.call("check", json!({"name": "adds-zero"})).unwrap());
+    assert_eq!(
+        (&az["status"], &az["trials"]),
+        (&json!("passed"), &added["trials"]),
+        "{az}"
+    );
+    f.call("todo", json!({})).unwrap();
+}
+
+#[test]
+fn concurrent_checks_keep_the_stronger_evidence() {
+    let f = fx(2);
+    f.call("define", json!({"source": REFL})).unwrap();
+    check_time(&f, 3);
+    let slow = f.spawn("check", slow_check());
+    f.running(1);
+    // Finishes first and merges a sampled pass; the exhaustive pass then replaces it.
+    let sampled = f.spawn("check", json!({"name": "int-refl", "seed": 7}));
+    let (rs, ts) = sampled.join().unwrap();
+    let (rx, tx) = slow.join().unwrap();
+    assert!(ts < tx, "the sampled check finished last");
+    assert_eq!(only(&rs.unwrap())["evidence"], "sampled");
+    let exhaustive = only(&rx.unwrap());
+    assert_eq!(exhaustive["evidence"], "exhaustive");
+    let plain = only(&f.call("check", json!({"name": "int-refl"})).unwrap());
+    assert_eq!(plain["evidence"], "exhaustive", "{plain}");
+    assert_eq!(plain["trials"], exhaustive["trials"]);
+}
+
+const SORT: &str = "(data (List a) (Nil) (Cons a (List a)))
+(def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))
+(def sort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (insert x (sort r))))))
+(def sorted? (fn (xs) (match xs ((Nil) true) ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (<= x y) (sorted? r) false)))))))
+(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))
+(spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) (sorted? (sort xs)))))";
+
+#[test]
+fn adequacy_runs_in_the_pool_and_is_cached() {
+    let f = fx(2);
+    f.call("define", json!({"source": SORT})).unwrap();
+    let r = f
+        .call("check", json!({"name": "sort", "adequacy": true}))
+        .unwrap();
+    assert!(r["adequacy"]["score"]["run"].as_u64().unwrap() >= 1, "{r}");
+    let rows =
+        f.w.call_blocking(|st| Ok(json!(st.cb.cache_rows().unwrap().adequacy.len())))
+            .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn a_queued_check_cancelled_before_its_turn_never_runs() {
+    let f = fx(1);
+    f.call("define", json!({"source": REFL})).unwrap();
+    let first = f.spawn("eval", slow("1", 3000));
+    f.running(1);
+    let h = Halt::new();
+    let (w, hh) = (f.w.clone(), h.clone());
+    let t = std::thread::spawn(move || {
+        w.request_blocking(move |st| tools::route(st, "check", slow_check(), hh))
+    });
+    f.until("the check to queue", |_, q, _| q == 1);
+    h.request();
+    let ds = t.join().unwrap().unwrap_err();
+    assert_eq!(ds[0].code, "check.cancelled");
+    assert!(ds[0].message.contains("before it started"), "{ds:#?}");
+    first.join().unwrap().0.unwrap();
+    // It never ran: nothing exhaustive was cached.
+    let rows =
+        f.w.call_blocking(|st| {
+            let rows = st.cb.cache_rows().unwrap();
+            Ok(json!(
+                rows.checks.iter().any(|r| r.evidence == "exhaustive")
+            ))
+        })
+        .unwrap();
+    assert_eq!(rows, false);
+}

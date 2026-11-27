@@ -7,9 +7,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use alang_check::adequacy::AdequacyConfig;
 use alang_check::{CheckConfig, CheckResult, Evidence, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, Evaluated, Halt, Prepared, expansion, prepare_eval};
-use alang_store::{HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem};
+use alang_store::{
+    Codebase, HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem,
+};
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::type_text;
 use rmcp::schemars::JsonSchema;
@@ -618,7 +621,22 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
     Ok(out)
 }
 
-pub fn check(st: &mut State, p: CheckParams) -> Reply {
+/// What a `check` call runs: its validated parameters.
+enum CheckJob {
+    Props {
+        scope: Scope,
+        cfg: CheckConfig,
+    },
+    /// `check` with `adequacy: true`: mutates the implementation in a rolled-back scratch copy.
+    Adequacy {
+        name: String,
+        target: Option<String>,
+        cfg: AdequacyConfig,
+    },
+}
+
+/// `p` as the check to run, with its budget from `st`.
+fn check_job(st: &State, p: CheckParams) -> Result<CheckJob, Vec<Diagnostic>> {
     if p.adequacy == Some(true) {
         // Adequacy runs its own sampled checks of each mutant; enumeration does not apply.
         if p.exhaustive == Some(true) {
@@ -627,7 +645,22 @@ pub fn check(st: &mut State, p: CheckParams) -> Reply {
                 "`exhaustive` does not apply to `adequacy`",
             )));
         }
-        return check_adequacy(st, &p);
+        let Some(name) = p.name else {
+            return Err(one(Diagnostic::new(
+                "mcp.bad_params",
+                "`adequacy` needs `name`",
+            )));
+        };
+        let mut cfg = AdequacyConfig::default();
+        cfg.time = st.check_budget(cfg.time);
+        if let Some(n) = p.trials {
+            cfg.check.trials = n.clamp(1, 100_000);
+        }
+        return Ok(CheckJob::Adequacy {
+            name,
+            target: p.target,
+            cfg,
+        });
     }
     if p.target.is_some() {
         return Err(one(Diagnostic::new(
@@ -658,51 +691,101 @@ pub fn check(st: &mut State, p: CheckParams) -> Reply {
         Some(n) => Scope::Named(n),
         None => Scope::All,
     };
-    let rs = alang_check::check(&mut st.cb, &scope, &cfg).map_err(one)?;
-    let named = |keep: &dyn Fn(Status) -> bool| {
-        rs.iter()
-            .filter(|r| keep(r.status))
-            .map(|r| r.property.clone())
-            .collect::<Vec<_>>()
-    };
-    Ok(json!({
-        "checks": checks_json(&rs),
-        "summary": {
-            "passed": rs.iter().filter(|r| r.status == Status::Passed).count(),
-            "failed": named(&|s| matches!(s, Status::Failed | Status::BudgetExceeded | Status::TypeMismatch | Status::Effectful)),
-            "unchecked": named(&|s| s == Status::Unchecked),
-            "unimplemented": named(&|s| s == Status::Unimplemented),
-            "drifted": rs.iter().filter(|r| r.drifted).map(|r| r.property.clone()).collect::<Vec<_>>(),
-        },
-    }))
+    Ok(CheckJob::Props { scope, cfg })
 }
 
-/// `check` with `adequacy: true`: mutates the implementation in a rolled-back scratch copy.
-fn check_adequacy(st: &mut State, p: &CheckParams) -> Reply {
-    let Some(name) = p.name.clone() else {
-        return Err(one(Diagnostic::new(
-            "mcp.bad_params",
-            "`adequacy` needs `name`",
-        )));
+impl CheckJob {
+    /// Runs the check on `cb`, writing its results to `cb`'s cache.
+    fn run(&self, cb: &mut Codebase) -> Reply {
+        match self {
+            CheckJob::Props { scope, cfg } => {
+                let rs = alang_check::check(cb, scope, cfg).map_err(one)?;
+                let named = |keep: &dyn Fn(Status) -> bool| {
+                    rs.iter()
+                        .filter(|r| keep(r.status))
+                        .map(|r| r.property.clone())
+                        .collect::<Vec<_>>()
+                };
+                Ok(json!({
+                    "checks": checks_json(&rs),
+                    "summary": {
+                        "passed": rs.iter().filter(|r| r.status == Status::Passed).count(),
+                        "failed": named(&|s| matches!(s, Status::Failed | Status::BudgetExceeded | Status::TypeMismatch | Status::Effectful)),
+                        "unchecked": named(&|s| s == Status::Unchecked),
+                        "unimplemented": named(&|s| s == Status::Unimplemented),
+                        "drifted": rs.iter().filter(|r| r.drifted).map(|r| r.property.clone()).collect::<Vec<_>>(),
+                    },
+                }))
+            }
+            CheckJob::Adequacy { name, target, cfg } => {
+                let a = alang_check::adequacy::adequacy(cb, name, target.as_deref(), cfg)
+                    .map_err(one)?;
+                let mut out = json!({
+                    "name": a.name, "subject": a.subject,
+                    "score": { "killed": a.killed, "run": a.run },
+                    "survived": a.survived, "unrun": a.unrun,
+                    "dropped": a.dropped, "capped": a.capped,
+                });
+                // Coded like the CLI's `warning check.no_mutants:` line.
+                if let Some(w) = a.warning {
+                    out["warning"] = json!({ "code": "check.no_mutants", "message": w });
+                }
+                Ok(json!({ "adequacy": out }))
+            }
+        }
+    }
+}
+
+/// Runs `check` in the pool, on a snapshot of the codebase as of this request (C5b, plan A6),
+/// holding one slot for the whole check; what it cached is merged back on the worker
+/// ([`alang_check::absorb`]), keeping the stronger evidence where another check wrote the same
+/// row meanwhile. The reply describes the codebase as of the request's arrival: it has
+/// `"stale": true` when the codebase changed meanwhile, and `notes` (`internal` diagnostics)
+/// when the merge found a counterexample contradicting a concurrent pass.
+pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
+    let job = match check_job(st, p) {
+        Ok(j) => j,
+        Err(ds) => return Answer::Now(Err(ds)),
     };
-    let mut acfg = alang_check::adequacy::AdequacyConfig::default();
-    acfg.time = st.check_budget(acfg.time);
-    if let Some(n) = p.trials {
-        acfg.check.trials = n.clamp(1, 100_000);
-    }
-    let a = alang_check::adequacy::adequacy(&mut st.cb, &name, p.target.as_deref(), &acfg)
-        .map_err(one)?;
-    let mut out = json!({
-        "name": a.name, "subject": a.subject,
-        "score": { "killed": a.killed, "run": a.run },
-        "survived": a.survived, "unrun": a.unrun,
-        "dropped": a.dropped, "capped": a.capped,
-    });
-    // Coded like the CLI's `warning check.no_mutants:` line.
-    if let Some(w) = a.warning {
-        out["warning"] = json!({ "code": "check.no_mutants", "message": w });
-    }
-    Ok(json!({ "adequacy": out }))
+    let mut snap = match st.cb.snapshot() {
+        Ok(s) => s,
+        Err(d) => return Answer::Now(Err(one(d))),
+    };
+    let at = st.generation;
+    let (slots, halt) = (st.pool.slots().clone(), halt.clone());
+    Answer::Later(Box::new(move || {
+        let Some(_slot) = slots.acquire(&halt) else {
+            return Done::Reply(Err(one(Diagnostic::new(
+                "check.cancelled",
+                "the check was cancelled before it started",
+            ))));
+        };
+        let before = match snap.cache_rows() {
+            Ok(r) => r,
+            Err(d) => return Done::Reply(Err(one(d))),
+        };
+        let reply = job.run(&mut snap);
+        let delta = match snap.cache_rows() {
+            Ok(r) => r.since(&before),
+            Err(d) => return Done::Reply(Err(one(d))),
+        };
+        if reply.is_err() && delta.is_empty() {
+            return Done::Reply(reply);
+        }
+        // The merge does not call `st.changed()`: cache rows touch neither the expansion
+        // cache nor debug sessions.
+        Done::OnWorker(Box::new(move |st| {
+            let notes = alang_check::absorb(&mut st.cb, &delta).map_err(one)?;
+            let mut out = reply?;
+            if st.generation != at {
+                out["stale"] = json!(true);
+            }
+            if !notes.is_empty() {
+                out["notes"] = json!(notes);
+            }
+            Ok(out)
+        }))
+    }))
 }
 
 /// The largest `max_steps` a run (an eval or a debug session) may ask for.
@@ -1245,8 +1328,9 @@ impl Call {
 }
 
 /// Runs the tool `tool` on `input` as the server does: a short tool replies at once; `eval`,
-/// `debug_start`, `debug_step` and `debug_eval` prepare here and hand their run off the worker
-/// (C5 plan A1: `eval` to the pool, a debug command to its session). `halt` is the request's
+/// `check`, `debug_start`, `debug_step` and `debug_eval` prepare here and hand their run off
+/// the worker (C5 plan A1: `eval` to the pool, a debug command to its session; C5b: `check` to
+/// the pool, on a snapshot, its cache rows merged back on the worker). `halt` is the request's
 /// cancellation. Each call takes the next `seq`, and is logged when its reply is final (A8): a
 /// pooled reply on its pool thread, a last step on the worker after it runs (B6). A panic in
 /// the tool, its pooled work or its last step becomes an `internal` error, logged like any
@@ -1285,9 +1369,8 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
             }
             Done::OnWorker(last) => Done::OnWorker(Box::new(move |st| {
                 let reply = catch_unwind(AssertUnwindSafe(|| last(st))).unwrap_or_else(|p| {
-                    // Deliberate even though today's last steps only read the codebase: a
-                    // future one may write the cache (as C5b's merge will), and a panic may
-                    // leave it half-updated.
+                    // A last step may write the image (a check's merge, C5b), and a panic may
+                    // leave a cache half-updated.
                     st.changed();
                     Err(crashed(&*p))
                 });
@@ -1299,9 +1382,9 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
 }
 
 /// `route`, with pooled work and its last step run in place: for tests, the CLI and the debug
-/// REPL, which call it from inside a worker job. An inline eval still takes a pool slot, here
-/// on the worker thread, so it waits while pooled runs hold every slot (tests and the CLI only:
-/// the server routes).
+/// REPL, which call it from inside a worker job. An inline eval or check still takes a pool
+/// slot, here on the worker thread, so it waits while pooled runs hold every slot (tests and
+/// the CLI only: the server routes).
 pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
     match route(st, tool, input, Halt::new()) {
         Answer::Now(r) => r,
@@ -1338,7 +1421,7 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
         "rename" => run(st, tool, &input, rename),
         "rename_namespace" => run(st, tool, &input, rename_namespace),
         "todo" => run(st, tool, &input, todo),
-        "check" => run(st, tool, &input, check),
+        "check" => run_answer(st, tool, &input, halt, check),
         "assumptions" => run(st, tool, &input, assumptions),
         "unassume" => run(st, tool, &input, unassume),
         "debug_start" => run_answer(st, tool, &input, halt, debug::start),

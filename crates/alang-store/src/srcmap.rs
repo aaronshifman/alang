@@ -1016,19 +1016,17 @@ impl Codebase {
                 ));
             }
         };
-        let is_requires =
-            |h: &Hash| crate::requires::is_requires_group(&self.conn, h).unwrap_or(false);
+        let is_requires = |h: &Hash| crate::requires::is_requires_group(&self.conn, h);
         let guard = if wrapped {
-            crate::requires::guard_of(def, &is_requires)
+            crate::requires::guard_of(def, &is_requires)?
         } else {
             None
         };
         let built = if let Some(g) = guard {
             // The source is the user's: map the property without its guard, then add it.
-            let plain = crate::requires::unguarded(def, &is_requires)
-                .ok_or_else(|| internal("a guarded property has no unguarded form"))?;
+            let plain = g.unguarded(def);
             SourceMap::build_property(&name, root_path, expr, &plain.body, self)
-                .map(|m| m.guarded(g.inputs + 3, g.cond))
+                .map(|m| m.guarded(g.body_index(), g.cond))
         } else if wrapped {
             SourceMap::build_property(&name, root_path, expr, &def.body, self)
         } else {

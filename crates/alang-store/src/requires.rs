@@ -9,9 +9,9 @@
 use std::collections::HashSet;
 
 use alang_syntax::{DefDecl, EffRow, Expr, Lit, Type as SType};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::db::{DbResult, Kind, MemberRef, group, internal};
+use crate::db::{DbResult, Kind, MemberRef, internal};
 use crate::hash::Hash;
 use crate::hir::{HCore, HDef, HTy, TermRef, TyRef, pattern_binders};
 
@@ -104,7 +104,17 @@ pub(crate) fn requires_def(row: &str, ann: SType, body: &Expr) -> DefDecl {
 
 /// Whether the group `hash` is a requires row's (its bytes start with [`REQUIRES_TAG`]).
 pub(crate) fn is_requires_group(conn: &Connection, hash: &Hash) -> DbResult<bool> {
-    Ok(group(conn, hash)?.is_some_and(|(_, b)| b.starts_with(REQUIRES_TAG)))
+    let mut stmt = conn
+        .prepare_cached("SELECT substr(bytes, 1, ?2) = ?3 FROM groups WHERE hash = ?1")
+        .map_err(internal)?;
+    let found = stmt
+        .query_row(
+            params![&hash.0[..], REQUIRES_TAG.len() as i64, REQUIRES_TAG],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    Ok(found.unwrap_or(false))
 }
 
 /// A spec property's leading binders `(fn (self) (let ((self …)) (fn (x₁ … x_k) BODY)))`: `k`
@@ -223,6 +233,26 @@ fn guard_call(r: MemberRef, vars: usize, n: usize, k: usize) -> HCore {
     e
 }
 
+/// The preorder index of a spec property's BODY, below `k` input lambdas: after the self
+/// lambda, the annotation `let` and its value (`Var 0`), and the input lambdas.
+fn body_index(k: usize) -> usize {
+    k + 3
+}
+
+/// A spec property's BODY (see `inputs`), below its `k` input lambdas, mutably. `None` when
+/// `body` is not shaped so.
+fn body_mut(body: &mut HCore, k: usize) -> Option<&mut HCore> {
+    // The self lambda, the annotation let, then the k input lambdas.
+    let mut e = body;
+    for _ in 0..k + 2 {
+        e = match e {
+            HCore::Lam { body, .. } | HCore::Let { body, .. } => body,
+            _ => return None,
+        };
+    }
+    Some(e)
+}
+
 /// The hashed property `def` guarded by its spec's requires rows `reqs` (A3): `BODY` becomes
 /// `(if C BODY true)`, `C` being `(R₁ x…)` for one row and `(if (R₁ x…) (if (R₂ x…) … false)
 /// false)` for several. `reqs` are the rows' members, in name order, with their schemes'
@@ -242,35 +272,44 @@ pub(crate) fn guard(mut def: HDef, reqs: &[(MemberRef, usize)], n: usize) -> HDe
             Box::new(HCore::Lit(Lit::Bool(false))),
         );
     }
-    // Down to BODY: the self lambda, the annotation let, the k input lambdas.
-    let mut e = &mut def.body;
-    for _ in 0..k + 2 {
-        e = match e {
-            HCore::Lam { body, .. } | HCore::Let { body, .. } => body,
-            _ => unreachable!("`inputs` found the binders"),
-        };
+    if let Some(e) = body_mut(&mut def.body, k) {
+        let body = std::mem::replace(e, HCore::Lit(Lit::Unit));
+        *e = HCore::If(
+            Box::new(cond),
+            Box::new(body),
+            Box::new(HCore::Lit(Lit::Bool(true))),
+        );
     }
-    let body = std::mem::replace(e, HCore::Lit(Lit::Unit));
-    *e = HCore::If(
-        Box::new(cond),
-        Box::new(body),
-        Box::new(HCore::Lit(Lit::Bool(true))),
-    );
     def
+}
+
+/// `guard_condition` with a lookup that cannot fail.
+pub fn is_guard_condition(cond: &HCore, is_requires: &dyn Fn(&Hash) -> bool) -> bool {
+    let infallible = |h: &Hash| Ok::<bool, std::convert::Infallible>(is_requires(h));
+    match guard_condition(cond, &infallible) {
+        Ok(b) => b,
+        Err(never) => match never {},
+    }
 }
 
 /// Whether `cond` is a guard's condition (A3): a call of a requires row's member, or `(if
 /// CALL COND false)`. Requires rows cannot be named in source, so a property's own code never
 /// looks like one.
-pub fn is_guard_condition(cond: &HCore, is_requires: &dyn Fn(&Hash) -> bool) -> bool {
+fn guard_condition<E>(
+    cond: &HCore,
+    is_requires: &dyn Fn(&Hash) -> Result<bool, E>,
+) -> Result<bool, E> {
     match cond {
         HCore::If(a, b, c) if matches!(**c, HCore::Lit(Lit::Bool(false))) => {
-            is_guard_condition(a, is_requires) && is_guard_condition(b, is_requires)
+            Ok(guard_condition(a, is_requires)? && guard_condition(b, is_requires)?)
         }
-        e => matches!(
-            spine(e).0,
-            HCore::Ref { target: TermRef::Def { group, .. }, .. } if is_requires(group)
-        ),
+        e => match spine(e).0 {
+            HCore::Ref {
+                target: TermRef::Def { group, .. },
+                ..
+            } => is_requires(group),
+            _ => Ok(false),
+        },
     }
 }
 
@@ -284,15 +323,35 @@ pub(crate) struct Guard<'a> {
     pub body: &'a HCore,
 }
 
-/// The guard of the hashed spec property `def`, if it has one.
-pub(crate) fn guard_of<'a>(
+impl Guard<'_> {
+    /// The preorder index of the guard's `if`, which is where BODY is in the unguarded
+    /// property.
+    pub fn body_index(&self) -> usize {
+        body_index(self.inputs)
+    }
+
+    /// `def` (the property this guard is of) without it: the property as the user wrote it.
+    pub fn unguarded(&self, def: &HDef) -> HDef {
+        let mut out = def.clone();
+        if let Some(e) = body_mut(&mut out.body, self.inputs) {
+            *e = self.body.clone();
+        }
+        out
+    }
+}
+
+/// The guard of the hashed spec property `def`, if it has one; `is_requires` tells a requires
+/// row's group.
+pub(crate) fn guard_of<'a, E>(
     def: &'a HDef,
-    is_requires: &dyn Fn(&Hash) -> bool,
-) -> Option<Guard<'a>> {
-    let (k, e) = inputs(&def.body)?;
-    match e {
+    is_requires: &dyn Fn(&Hash) -> Result<bool, E>,
+) -> Result<Option<Guard<'a>>, E> {
+    let Some((k, e)) = inputs(&def.body) else {
+        return Ok(None);
+    };
+    Ok(match e {
         HCore::If(c, body, t)
-            if matches!(**t, HCore::Lit(Lit::Bool(true))) && is_guard_condition(c, is_requires) =>
+            if matches!(**t, HCore::Lit(Lit::Bool(true))) && guard_condition(c, is_requires)? =>
         {
             Some(Guard {
                 inputs: k,
@@ -301,21 +360,5 @@ pub(crate) fn guard_of<'a>(
             })
         }
         _ => None,
-    }
-}
-
-/// `def` without its guard (A3): the property as the user wrote it.
-pub(crate) fn unguarded(def: &HDef, is_requires: &dyn Fn(&Hash) -> bool) -> Option<HDef> {
-    let g = guard_of(def, is_requires)?;
-    let body = g.body.clone();
-    let mut out = def.clone();
-    let mut e = &mut out.body;
-    for _ in 0..g.inputs + 2 {
-        e = match e {
-            HCore::Lam { body, .. } | HCore::Let { body, .. } => body,
-            _ => unreachable!("`guard_of` found the binders"),
-        };
-    }
-    *e = body;
-    Some(out)
+    })
 }

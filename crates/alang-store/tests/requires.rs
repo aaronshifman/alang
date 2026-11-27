@@ -423,6 +423,8 @@ fn member(c: &Codebase, name: &str) -> alang_store::MemberRef {
 /// its subject on its first `n` inputs.
 fn subject_call(src: &str, row: &str, n: usize) -> bool {
     let mut c = cb();
+    c.define("(effect (State s) (get : (-> s)) (put : (-> s Unit)))")
+        .unwrap();
     c.define("(def map (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons (f x) (map f r))))))")
         .unwrap();
     c.define(src).unwrap_or_else(|d| panic!("{d:?}"));
@@ -478,6 +480,20 @@ fn the_calling_convention_is_exact() {
     ));
     assert!(subject_call(
         &format!("{f} (prop p (fn (x xs) (match xs ((Nil) true) ((Cons h t) (eq (f x) h))))))"),
+        "f/p",
+        1
+    ));
+    // Inside a handler clause: the clause's own binders (`v`, `k`) are counted.
+    assert!(subject_call(
+        &format!(
+            "{f} (prop p (fn (x) (handle (eq (get) x) (put (v k) (k unit)) (get (k) (k (f x)))))))"
+        ),
+        "f/p",
+        1
+    ));
+    // A `let` that shadows the subject: the call is not of the subject.
+    assert!(!subject_call(
+        &format!("{f} (prop p (fn (x) (let ((f (fn (y) y))) (eq (f x) x)))))"),
         "f/p",
         1
     ));
@@ -711,4 +727,28 @@ fn the_guard_does_not_depend_on_the_order_rows_are_written_in() {
         members.push(member(&c, "quot/p"));
     }
     assert_eq!(members[0], members[1]);
+    // Both rows guard it: not the one-row or the unguarded member.
+    for spec in [
+        format!("(spec quot : (-> Int Int Int) {} {prop})", rows[0]),
+        format!("(spec quot : (-> Int Int Int) {prop})"),
+    ] {
+        let mut c = cb();
+        c.define(QUOT).unwrap();
+        c.define(&spec).unwrap();
+        assert_ne!(member(&c, "quot/p"), members[0], "{spec}");
+    }
+}
+
+#[test]
+fn a_requires_row_needs_a_spec_with_inputs() {
+    let mut c = cb();
+    let ds = c
+        .define("(spec k : (-> Int) (requires r (fn () true)))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "spec.bad_requires", "{ds:?}");
+    assert_eq!(
+        ds[0].message,
+        "a requires row needs a spec with inputs; `k` takes none"
+    );
+    assert_eq!(ds[0].path.as_deref(), Some("k/r/body"));
 }

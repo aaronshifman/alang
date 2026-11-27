@@ -84,8 +84,9 @@ fn has_local(c: &HCore) -> bool {
 }
 
 /// `c` with its conditional `(if PRE BODY true)`, found under leading lambdas and lets,
-/// replaced by `PRE`. A requires guard (V6 A3) `(if C (if PRE B true) true)` is one
-/// precondition `(if C PRE false)`, so a guarded property keeps its own precondition's check.
+/// replaced by `PRE`. A requires guard (V6 A3) `(if C BODY true)` whose BODY has a precondition
+/// `PRE` (found the same way, under BODY's own lets) is one precondition `(if C PRE false)`, so a
+/// guarded property keeps its own precondition's check.
 fn pre_of(c: &HCore, is_requires: &dyn Fn(&Hash) -> bool) -> Option<HCore> {
     match c {
         HCore::Lam { param_ty, body } => Some(HCore::Lam {
@@ -104,11 +105,11 @@ fn pre_of(c: &HCore, is_requires: &dyn Fn(&Hash) -> bool) -> Option<HCore> {
         HCore::If(guard, body, otherwise)
             if matches!(**otherwise, HCore::Lit(Lit::Bool(true)))
                 && is_guard_condition(guard, is_requires)
-                && let Some(pre) = conditional(body) =>
+                && let Some(pre) = pre_of(body, is_requires) =>
         {
             Some(HCore::If(
                 guard.clone(),
-                Box::new(pre.clone()),
+                Box::new(pre),
                 Box::new(HCore::Lit(Lit::Bool(false))),
             ))
         }

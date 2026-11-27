@@ -917,6 +917,7 @@ fn sample(
     let pre = cb
         .term_group(&p.member.hash)?
         .get(p.member.idx as usize)
+        // A failed lookup only loses the guard merge: V1's precondition, still a sound one.
         .and_then(|d| precondition(d, &|h: &Hash| cb.is_requires_group(h).unwrap_or(false)))
         .and_then(|d| Harness::from_body(cb, cx, d.body, implementation, extra, lower_cfg).ok());
     let mut discarded = 0u32;

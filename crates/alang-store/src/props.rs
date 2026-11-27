@@ -233,12 +233,33 @@ pub(crate) fn prepare_props(
     form: &Form,
     lenient: bool,
 ) -> Res<Vec<PreparedProp>> {
-    let hidden = hidden_rows(conn, form).map_err(|d| vec![d])?;
-    let mut ps = prepare_all(view, form, &hidden)?;
-    let mut state = StateIndex::new(conn);
-    for p in &mut ps {
-        refuse_shared_state(conn, &mut state, p).map_err(|d| vec![d])?;
-    }
+    let ps = match form {
+        // One pipeline for specs, shared with propagation (`prepare_spec_rows`).
+        Form::Spec(s) => {
+            let mut out = Vec::new();
+            let mut errs = Vec::new();
+            for (_, row) in prepare_spec_rows(conn, view, s)? {
+                match row {
+                    Row::Ok(p) => out.push(*p),
+                    Row::Failed(ds) => errs.extend(ds),
+                    // Its requires row's own errors are reported.
+                    Row::Blocked(..) => {}
+                }
+            }
+            if !errs.is_empty() {
+                return Err(errs);
+            }
+            out
+        }
+        _ => {
+            let mut ps = prepare_all(view, form)?;
+            let mut state = StateIndex::new(conn);
+            for p in &mut ps {
+                refuse_shared_state(conn, &mut state, p).map_err(|d| vec![d])?;
+            }
+            ps
+        }
+    };
     let refused: Vec<Diagnostic> = ps.iter().filter_map(|p| p.effectful.clone()).collect();
     if lenient || refused.is_empty() {
         Ok(ps)
@@ -266,12 +287,9 @@ fn refuse_shared_state(
     Ok(())
 }
 
-/// The spec rows no hint may suggest while `form` is prepared (A2): every current requires
-/// row and every row `form` defines.
-fn hidden_rows(conn: &Connection, form: &Form) -> DbResult<HashSet<String>> {
-    let Form::Spec(s) = form else {
-        return Ok(HashSet::new());
-    };
+/// The spec rows no hint may suggest while `s` is prepared (A2): every current requires row and
+/// every row `s` defines.
+fn hidden_rows(conn: &Connection, s: &SpecDecl) -> DbResult<HashSet<String>> {
     let mut out = requires_rows(conn)?;
     out.extend(row_names(s).map(|r| prop_name(&s.name, r)));
     Ok(out)
@@ -290,13 +308,13 @@ pub(crate) enum Row {
 /// Each row of spec `s`, prepared against `view`, as `(row name, outcome)`: requires rows first
 /// (their members guard the properties, A3), then properties. A property that meets the
 /// calling convention (A4) is hashed with the guard of every requires row, in name order.
-fn prepare_spec(view: &View, s: &SpecDecl, hidden: &HashSet<String>) -> Vec<(String, Row)> {
+fn prepare_spec(conn: &Connection, view: &View, s: &SpecDecl) -> Vec<(String, Row)> {
     let mut out = Vec::new();
     let mut reqs: Vec<(String, MemberRef, usize)> = Vec::new();
     let mut failed: Option<(String, Vec<Diagnostic>)> = None;
     for r in &s.requires {
         let name = prop_name(&s.name, &r.name);
-        match prepare_requires(view, s, r, hidden) {
+        match prepare_requires(conn, view, s, r) {
             Ok(pp) => {
                 reqs.push((name.clone(), pp.member(), pp.checked.scheme.vars.len()));
                 out.push((name, Row::Ok(Box::new(pp))));
@@ -334,56 +352,34 @@ fn prepare_spec(view: &View, s: &SpecDecl, hidden: &HashSet<String>) -> Vec<(Str
     out
 }
 
-/// Each row of the spec `s` prepared on its own, as `propagate` re-checks a spec with requires
-/// rows (A3): `prepare_spec`, with the shared-state refusal `prepare_props` makes.
+/// Each row of the spec `s`, checked, validated and hashed on its own (`prepare_spec`), with
+/// the shared-state refusal in each prepared row's `effectful`: what `prepare_props` and
+/// `propagate` (A3) both prepare a spec with. `Err` when the spec's type itself is ill-formed.
 pub(crate) fn prepare_spec_rows(
     conn: &Connection,
     view: &View,
     s: &SpecDecl,
-) -> DbResult<Vec<(String, Row)>> {
-    let form = Form::Spec(s.clone());
-    let hidden = hidden_rows(conn, &form)?;
-    if let Err(ds) = annotation_scheme(&view.env, &s.ty, &AstPath::root(s.name.clone()).ty()) {
-        let ds = vec![ds];
-        return Ok(row_names(s)
-            .map(|r| (prop_name(&s.name, r), Row::Failed(ds.clone())))
-            .collect());
-    }
+) -> Res<Vec<(String, Row)>> {
+    annotation_scheme(&view.env, &s.ty, &AstPath::root(s.name.clone()).ty())
+        .map_err(|d| vec![d])?;
     let mut state = StateIndex::new(conn);
-    let mut rows = prepare_spec(view, s, &hidden);
+    let mut rows = prepare_spec(conn, view, s);
     for (_, row) in &mut rows {
         if let Row::Ok(p) = row {
-            refuse_shared_state(conn, &mut state, p)?;
-            if let Some(d) = &p.effectful {
-                *row = Row::Failed(vec![d.clone()]);
-            }
+            refuse_shared_state(conn, &mut state, p).map_err(|d| vec![d])?;
         }
     }
     Ok(rows)
 }
 
-fn prepare_all(view: &View, form: &Form, hidden: &HashSet<String>) -> Res<Vec<PreparedProp>> {
+/// Prepares a law (a spec goes through `prepare_spec_rows`).
+fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
     match form {
-        Form::Top(_) | Form::AssumeTotal(_) => Err(vec![internal(
-            "prepare_props takes a spec or a law, not code or an assumption",
-        )]),
         Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
         Form::Refines(r) => Ok(vec![prepare_refines(view, r)?]),
-        Form::Spec(s) => {
-            annotation_scheme(&view.env, &s.ty, &AstPath::root(s.name.clone()).ty())
-                .map_err(|d| vec![d])?;
-            let mut out = Vec::new();
-            let mut errs = Vec::new();
-            for (_, row) in prepare_spec(view, s, hidden) {
-                match row {
-                    Row::Ok(pp) => out.push(*pp),
-                    Row::Failed(ds) => errs.extend(ds),
-                    // Its requires row's own errors are reported.
-                    Row::Blocked(..) => {}
-                }
-            }
-            if errs.is_empty() { Ok(out) } else { Err(errs) }
-        }
+        Form::Spec(_) | Form::Top(_) | Form::AssumeTotal(_) => Err(vec![internal(
+            "prepare_all takes a law, not a spec, code or an assumption",
+        )]),
     }
 }
 
@@ -615,10 +611,10 @@ fn about_row(
 /// Checks and hashes one requires row of `s` (A1, A2): its body checked at `ANN`
 /// (`requires_def`), with no implementation parameter, tagged `REQUIRES_TAG`.
 fn prepare_requires(
+    conn: &Connection,
     view: &View,
     s: &SpecDecl,
     r: &RequiresDecl,
-    hidden: &HashSet<String>,
 ) -> Res<PreparedProp> {
     let name = prop_name(&s.name, &r.name);
     let root = body_root(&name);
@@ -634,6 +630,12 @@ fn prepare_requires(
             &root,
         )]);
     };
+    if arity == 0 {
+        return Err(vec![bad_requires(
+            format!("a requires row needs a spec with inputs; `{target}` takes none"),
+            &root,
+        )]);
+    }
     match &r.body {
         Expr::Fn(params, _) if params.len() == arity => {}
         Expr::Fn(params, _) => {
@@ -659,10 +661,15 @@ fn prepare_requires(
     let checked_as = checked_name(&name);
     let def = TopLevel::Def(requires_def(&name, ann, &r.body));
     let mut checked = check_program(&view.env, &[def]).map_err(|ds| {
+        // Only an error's hints need the rows no hint may suggest.
+        let hidden = match hidden_rows(conn, s) {
+            Ok(h) => h,
+            Err(d) => return vec![d],
+        };
         with_std_hints(&view.env, ds)
             .into_iter()
             .map(|d| {
-                let d = about_row(d, &checked_as, &name, target, hidden);
+                let d = about_row(d, &checked_as, &name, target, &hidden);
                 if !d.code.starts_with("type.") {
                     return d;
                 }

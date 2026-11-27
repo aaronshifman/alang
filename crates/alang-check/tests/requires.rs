@@ -107,12 +107,16 @@ fn a_filtered_property_is_proved_under_its_requires() {
 fn a_users_own_precondition_still_counts_under_a_guard() {
     let mut c = cb("(def id (fn (n) n))
 (spec id : (-> Int Int) (requires any (fn (n) true))
-  (prop rare (fn (n) (if (eq n 123456) (eq (id n) n) true))))");
-    let r = run(&mut c, "id/rare");
-    assert!(
-        r.warnings.iter().any(|w| w.code == "check.vacuous"),
-        "{r:?}"
-    );
+  (prop rare (fn (n) (if (eq n 123456) (eq (id n) n) true)))
+  (prop rare-let (fn (n) (let ((m n)) (if (eq m 123456) (eq (id n) m) true)))))");
+    for p in ["id/rare", "id/rare-let"] {
+        let r = run(&mut c, p);
+        assert!(r.discarded.unwrap() > 0, "{r:?}");
+        assert!(
+            r.warnings.iter().any(|w| w.code == "check.vacuous"),
+            "{r:?}"
+        );
+    }
 }
 
 #[test]

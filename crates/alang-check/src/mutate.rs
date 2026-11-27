@@ -21,7 +21,7 @@ use alang_types::{Env, TypeInfo};
 
 /// The version of the operator set below. Cached adequacy results are keyed by it, so bump it
 /// whenever an operator is added, removed or changes which mutants it makes (or their order).
-pub const OPERATORS_VERSION: u32 = 2;
+pub const OPERATORS_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mutant {
@@ -215,7 +215,7 @@ fn replaced(body: &Expr, route: &[usize], with: Expr) -> Expr {
 /// the condition of an `if`.
 fn at_node(env: &Env, e: &Expr, scope: &[String], is_cond: bool) -> Vec<(&'static str, Expr)> {
     let mut out: Vec<(&'static str, Expr)> = Vec::new();
-    // lit.int, lit.bool, lit.string
+    // lit.int, lit.bool, lit.string, lit.bytes
     if let Expr::Lit(Lit::Int(n)) = e {
         let mut seen = vec![*n];
         let cands = [
@@ -239,6 +239,16 @@ fn at_node(env: &Env, e: &Expr, scope: &[String], is_cond: bool) -> Vec<(&'stati
         && !s.is_empty()
     {
         out.push(("lit.string", Expr::Lit(Lit::Str(String::new()))));
+    }
+    // A Bytes literal becomes `#x""` and the literal with its first byte XOR-ed with 1; neither
+    // coincides with a non-empty original, and the empty literal has no mutants.
+    if let Expr::Lit(Lit::Bytes(b)) = e
+        && let Some((first, rest)) = b.split_first()
+    {
+        out.push(("lit.bytes", Expr::Lit(Lit::Bytes(Vec::new()))));
+        let mut flipped = vec![first ^ 1];
+        flipped.extend_from_slice(rest);
+        out.push(("lit.bytes", Expr::Lit(Lit::Bytes(flipped))));
     }
     // if.swap, if.const
     if let Expr::If(c, t, f) = e {

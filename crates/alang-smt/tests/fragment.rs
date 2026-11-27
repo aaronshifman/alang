@@ -80,13 +80,17 @@ fn other_syntax_reasons() {
 (law p3 (fn (n) (eq (let ((id (fn (x) x))) (id n)) n)))
 (law p4 (fn (n) (eq (int->char n) (int->char n))))
 (law p5 (fn (x) (eq x 1.5)))
-(law p6 (fn (n) (eq (add n 1) (+ 1 n))))");
+(law p6 (fn (n) (eq (add n 1) (+ 1 n))))
+(law p7 (fn (n) (let ((b #x\"00\")) (eq n n))))
+(law p8 (fn (b) (eq b #x\"00\")))");
     let why = |l| attempt(&c, l).unwrap_err().0;
     assert_eq!(why("p1"), "uses a function value in p1");
     assert_eq!(why("p2"), "uses a function value in p2");
     assert_eq!(why("p3"), "uses a polymorphic let in p3");
     assert_eq!(why("p4"), "uses `int->char` in p4");
     assert_eq!(why("p5"), "uses Float in p5");
+    assert_eq!(why("p7"), "uses Bytes in p7");
+    assert_eq!(why("p8"), "uses Bytes in p8");
     assert!(attempt(&c, "p6").is_ok());
 }
 

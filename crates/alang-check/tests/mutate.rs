@@ -132,6 +132,21 @@ fn boolean_string_arithmetic_and_not_operators() {
         !ls.iter()
             .any(|l| l.starts_with("lit.string s/body/fn-body/else"))
     );
+    // A Bytes literal mutates to `#x""` and to its first byte XOR-ed with 1; the empty one not at
+    // all.
+    let (env, d) = setup("(def f (fn (x) (if x #x\"10ff\" #x\"\")))");
+    let ls = lines(&mutants(&env, &d));
+    for want in [
+        "lit.bytes f/body/fn-body/then #x\"\"",
+        "lit.bytes f/body/fn-body/then #x\"11ff\"",
+    ] {
+        assert!(ls.contains(&want.to_string()), "{want} not in {ls:#?}");
+    }
+    assert!(
+        !ls.iter()
+            .any(|l| l.starts_with("lit.bytes f/body/fn-body/else")),
+        "{ls:#?}"
+    );
     let (env, d) = setup("(def t true)");
     assert_eq!(lines(&mutants(&env, &d)), ["lit.bool t/body false"]);
 }

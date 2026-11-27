@@ -947,7 +947,7 @@ impl<'a> Mono<'a> {
         }
     }
 
-    /// A literal and its type; String and Float literals are outside the fragment.
+    /// A literal and its type; String, Float and Bytes literals are outside the fragment.
     fn lit(&self, l: &Lit, who: &str) -> R<(MExpr, MTy)> {
         Ok(match l {
             Lit::Int(n) => (MExpr::Int(*n), MTy::Int),
@@ -956,8 +956,7 @@ impl<'a> Mono<'a> {
             Lit::Unit => (MExpr::Unit, MTy::Unit),
             Lit::Str(_) => return Err(no(format!("uses String in {who}"))),
             Lit::Float(_) => return Err(no(format!("uses Float in {who}"))),
-            #[allow(unreachable_patterns)]
-            _ => return Err(unsupported(who)),
+            Lit::Bytes(_) => return Err(no(format!("uses Bytes in {who}"))),
         })
     }
 

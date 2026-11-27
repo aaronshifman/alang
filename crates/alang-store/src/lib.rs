@@ -51,6 +51,7 @@ pub use prelude::prelude_hash;
 pub use probe::{Polymorphic, Probe, ProbeAt};
 pub use proofs::ProofRecord;
 pub use props::{Implementation, PropInfo};
+pub use requires::{calls_subject_on_inputs, is_guard_condition};
 pub use rows::{AdequacyRow, CacheDelta, CacheRows, Written};
 pub use srcmap::{EffectOps, SourceMap, abbreviate};
 pub use view::ctor_namer;

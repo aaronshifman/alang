@@ -8,10 +8,12 @@
 
 use std::collections::HashSet;
 
-use alang_syntax::{DefDecl, EffRow, Expr, Type as SType};
+use alang_syntax::{DefDecl, EffRow, Expr, Lit, Type as SType};
 use rusqlite::{Connection, params};
 
-use crate::db::{DbResult, Kind, internal};
+use crate::db::{DbResult, Kind, MemberRef, group, internal};
+use crate::hash::Hash;
+use crate::hir::{HCore, HDef, HTy, TermRef, TyRef, pattern_binders};
 
 pub(crate) const REQUIRES_TAG: &[u8] = b"alang-requires\0";
 
@@ -98,4 +100,222 @@ pub(crate) fn requires_def(row: &str, ann: SType, body: &Expr) -> DefDecl {
         ann: Some(ann),
         body: body.clone(),
     }
+}
+
+/// Whether the group `hash` is a requires row's (its bytes start with [`REQUIRES_TAG`]).
+pub(crate) fn is_requires_group(conn: &Connection, hash: &Hash) -> DbResult<bool> {
+    Ok(group(conn, hash)?.is_some_and(|(_, b)| b.starts_with(REQUIRES_TAG)))
+}
+
+/// A spec property's leading binders `(fn (self) (let ((self …)) (fn (x₁ … x_k) BODY)))`: `k`
+/// and `BODY`, or `None` when `body` is not shaped as `with_self` makes it.
+fn inputs(body: &HCore) -> Option<(usize, &HCore)> {
+    let HCore::Lam { body, .. } = body else {
+        return None;
+    };
+    let HCore::Let { value, body, .. } = &**body else {
+        return None;
+    };
+    if !matches!(**value, HCore::Var { index: 0, .. }) {
+        return None;
+    }
+    let mut k = 0;
+    let mut e = &**body;
+    while let HCore::Lam { body, .. } = e {
+        k += 1;
+        e = body;
+    }
+    Some((k, e))
+}
+
+/// `e` as an application spine: its head and arguments, in order.
+fn spine(mut e: &HCore) -> (&HCore, Vec<&HCore>) {
+    let mut args = Vec::new();
+    while let HCore::App(f, a) = e {
+        args.push(&**a);
+        e = f;
+    }
+    args.reverse();
+    (e, args)
+}
+
+/// Whether the hashed spec property `def` meets the calling convention for a spec of arity `n`
+/// (A4): with inputs `x₁ … x_k` (k ≥ n), its body contains a call of its subject on exactly
+/// `x₁ … xₙ`, in order. A spec of arity 0 has no inputs to filter, so never.
+pub fn calls_subject_on_inputs(def: &HDef, n: usize) -> bool {
+    let Some((k, body)) = inputs(&def.body) else {
+        return false;
+    };
+    if n == 0 || k < n {
+        return false;
+    }
+    let var = |e: &HCore, i: usize| matches!(e, HCore::Var { index, .. } if *index as usize == i);
+    // (node, binders introduced inside BODY above it)
+    let mut stack = vec![(body, 0usize)];
+    while let Some((e, d)) = stack.pop() {
+        match e {
+            HCore::App(f, a) => {
+                let (head, args) = spine(e);
+                if var(head, k + d)
+                    && args.len() == n
+                    && args
+                        .iter()
+                        .enumerate()
+                        .all(|(i, a)| var(a, k + d - (i + 1)))
+                {
+                    return true;
+                }
+                stack.push((f, d));
+                stack.push((a, d));
+            }
+            HCore::Lam { body, .. } => stack.push((body, d + 1)),
+            HCore::Let { value, body, .. } => {
+                stack.push((value, d));
+                stack.push((body, d + 1));
+            }
+            HCore::If(a, b, c) => stack.extend([(&**a, d), (&**b, d), (&**c, d)]),
+            HCore::Match { scrut, arms, .. } => {
+                stack.push((scrut, d));
+                for (p, b) in arms {
+                    stack.push((b, d + pattern_binders(p) as usize));
+                }
+            }
+            HCore::Ctor { args, .. } => stack.extend(args.iter().map(|a| (a, d))),
+            HCore::Quote(b) | HCore::Splice(b) => stack.push((b, d)),
+            // Clauses and the return clause are lambda chains, which count their own binders.
+            HCore::Handle {
+                body, clauses, ret, ..
+            } => {
+                stack.push((body, d));
+                stack.extend(clauses.iter().map(|c| (c, d)));
+                stack.extend(ret.as_deref().map(|r| (r, d)));
+            }
+            HCore::Lit(_)
+            | HCore::Var { .. }
+            | HCore::Ref { .. }
+            | HCore::Builtin { .. }
+            | HCore::Op { .. } => {}
+        }
+    }
+    false
+}
+
+/// `R x₁ … xₙ` at the property's BODY, where `x_i` is `Var(k - i)`; `R` instantiated at `Int`
+/// for each of its `vars` scheme variables (as the checker's harness references a member).
+fn guard_call(r: MemberRef, vars: usize, n: usize, k: usize) -> HCore {
+    let int = HTy::Con(TyRef::Builtin("Int".into()), vec![]);
+    let mut e = HCore::Ref {
+        target: TermRef::Def {
+            group: r.hash,
+            index: r.idx,
+        },
+        inst: vec![int; vars],
+    };
+    for i in 1..=n {
+        e = HCore::App(
+            Box::new(e),
+            Box::new(HCore::Var {
+                index: (k - i) as u32,
+                inst: vec![],
+            }),
+        );
+    }
+    e
+}
+
+/// The hashed property `def` guarded by its spec's requires rows `reqs` (A3): `BODY` becomes
+/// `(if C BODY true)`, `C` being `(R₁ x…)` for one row and `(if (R₁ x…) (if (R₂ x…) … false)
+/// false)` for several. `reqs` are the rows' members, in name order, with their schemes'
+/// variable counts. `def` must meet the calling convention (`calls_subject_on_inputs`).
+pub(crate) fn guard(mut def: HDef, reqs: &[(MemberRef, usize)], n: usize) -> HDef {
+    let Some((k, _)) = inputs(&def.body) else {
+        return def;
+    };
+    let Some((last, init)) = reqs.split_last() else {
+        return def;
+    };
+    let mut cond = guard_call(last.0, last.1, n, k);
+    for (r, vars) in init.iter().rev() {
+        cond = HCore::If(
+            Box::new(guard_call(*r, *vars, n, k)),
+            Box::new(cond),
+            Box::new(HCore::Lit(Lit::Bool(false))),
+        );
+    }
+    // Down to BODY: the self lambda, the annotation let, the k input lambdas.
+    let mut e = &mut def.body;
+    for _ in 0..k + 2 {
+        e = match e {
+            HCore::Lam { body, .. } | HCore::Let { body, .. } => body,
+            _ => unreachable!("`inputs` found the binders"),
+        };
+    }
+    let body = std::mem::replace(e, HCore::Lit(Lit::Unit));
+    *e = HCore::If(
+        Box::new(cond),
+        Box::new(body),
+        Box::new(HCore::Lit(Lit::Bool(true))),
+    );
+    def
+}
+
+/// Whether `cond` is a guard's condition (A3): a call of a requires row's member, or `(if
+/// CALL COND false)`. Requires rows cannot be named in source, so a property's own code never
+/// looks like one.
+pub fn is_guard_condition(cond: &HCore, is_requires: &dyn Fn(&Hash) -> bool) -> bool {
+    match cond {
+        HCore::If(a, b, c) if matches!(**c, HCore::Lit(Lit::Bool(false))) => {
+            is_guard_condition(a, is_requires) && is_guard_condition(b, is_requires)
+        }
+        e => matches!(
+            spine(e).0,
+            HCore::Ref { target: TermRef::Def { group, .. }, .. } if is_requires(group)
+        ),
+    }
+}
+
+/// A guarded property's guard (A3), as `guard` builds it.
+pub(crate) struct Guard<'a> {
+    /// The number of input lambdas (`k`).
+    pub inputs: usize,
+    /// The condition.
+    pub cond: &'a HCore,
+    /// The unguarded BODY.
+    pub body: &'a HCore,
+}
+
+/// The guard of the hashed spec property `def`, if it has one.
+pub(crate) fn guard_of<'a>(
+    def: &'a HDef,
+    is_requires: &dyn Fn(&Hash) -> bool,
+) -> Option<Guard<'a>> {
+    let (k, e) = inputs(&def.body)?;
+    match e {
+        HCore::If(c, body, t)
+            if matches!(**t, HCore::Lit(Lit::Bool(true))) && is_guard_condition(c, is_requires) =>
+        {
+            Some(Guard {
+                inputs: k,
+                cond: c,
+                body,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `def` without its guard (A3): the property as the user wrote it.
+pub(crate) fn unguarded(def: &HDef, is_requires: &dyn Fn(&Hash) -> bool) -> Option<HDef> {
+    let g = guard_of(def, is_requires)?;
+    let body = g.body.clone();
+    let mut out = def.clone();
+    let mut e = &mut out.body;
+    for _ in 0..g.inputs + 2 {
+        e = match e {
+            HCore::Lam { body, .. } | HCore::Let { body, .. } => body,
+            _ => unreachable!("`guard_of` found the binders"),
+        };
+    }
+    *e = body;
+    Some(out)
 }

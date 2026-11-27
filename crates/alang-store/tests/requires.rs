@@ -348,10 +348,21 @@ fn no_hint_suggests_a_spec_row() {
     assert_eq!(ds[0].code, "resolve.unknown_var", "{ds:?}");
     let hint = ds[0].hint.clone().unwrap_or_default();
     assert!(
-        !hint.contains("f/") && !hint.contains("#requires"),
+        !hint.contains("`f/s`") && !hint.contains("`f/r`") && !hint.contains("#requires"),
         "{ds:?}"
     );
     assert!(!ds[0].message.contains("#requires"), "{ds:?}");
+    // Nor a current requires row of another spec.
+    c.define("(spec g : (-> Int Int) (requires q (fn (a) true)))")
+        .unwrap();
+    let ds = c
+        .define("(spec f : (-> Int Int) (requires r (fn (a) (g/qq a))))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var", "{ds:?}");
+    assert!(
+        !ds[0].hint.clone().unwrap_or_default().contains("`g/q`"),
+        "{ds:?}"
+    );
 }
 
 #[test]
@@ -398,4 +409,306 @@ fn a_requires_row_survives_a_library_round_trip() {
         src.current_member(Kind::Spec, "mylib.dec/pos").unwrap(),
         c.current_member(Kind::Spec, "lib.mylib.dec/pos").unwrap()
     );
+}
+
+// ---- Task 2: the guard (A3, A4) ----
+
+const QUOT: &str = "(def quot (fn (a b) (/ a b)))";
+
+fn member(c: &Codebase, name: &str) -> alang_store::MemberRef {
+    c.current_member(Kind::Spec, name).unwrap().unwrap()
+}
+
+/// Whether spec row `row` (defined by `src` in a fresh codebase, without requires rows) calls
+/// its subject on its first `n` inputs.
+fn subject_call(src: &str, row: &str, n: usize) -> bool {
+    let mut c = cb();
+    c.define("(def map (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons (f x) (map f r))))))")
+        .unwrap();
+    c.define(src).unwrap_or_else(|d| panic!("{d:?}"));
+    let m = member(&c, row);
+    let g = c.term_group(&m.hash).unwrap();
+    alang_store::calls_subject_on_inputs(&g[m.idx as usize], n)
+}
+
+#[test]
+fn the_calling_convention_is_exact() {
+    let f = "(spec f : (-> Int Int)";
+    let g = "(spec g : (-> Int Int Int)";
+    assert!(subject_call(
+        &format!("{f} (prop p (fn (x) (eq (f x) x))))"),
+        "f/p",
+        1
+    ));
+    assert!(subject_call(
+        &format!("{g} (prop p (fn (x y z) (eq (g x y) z))))"),
+        "g/p",
+        2
+    ));
+    assert!(!subject_call(
+        &format!("{g} (prop p (fn (x y) (eq (g y x) 0))))"),
+        "g/p",
+        2
+    ));
+    assert!(!subject_call(
+        &format!("{g} (prop p (fn (x) (eq (g x x) 0))))"),
+        "g/p",
+        2
+    ));
+    assert!(!subject_call(
+        &format!("{f} (prop p (fn (x) (eq (f (+ x 1)) 0))))"),
+        "f/p",
+        1
+    ));
+    assert!(!subject_call(
+        &format!("{f} (prop p (fn (xs) (eq (map f xs) xs))))"),
+        "f/p",
+        1
+    ));
+    assert!(subject_call(
+        &format!("{f} (prop p (fn (x) (let ((y (f x))) (eq y y)))))"),
+        "f/p",
+        1
+    ));
+    // A `let` that shadows the input: the call is not on the input.
+    assert!(!subject_call(
+        &format!("{f} (prop p (fn (x) (let ((x 5)) (eq (f x) x)))))"),
+        "f/p",
+        1
+    ));
+    assert!(subject_call(
+        &format!("{f} (prop p (fn (x xs) (match xs ((Nil) true) ((Cons h t) (eq (f x) h))))))"),
+        "f/p",
+        1
+    ));
+}
+
+#[test]
+fn adding_a_requires_row_moves_only_guarded_properties() {
+    let mut c = cb();
+    c.define(QUOT).unwrap();
+    let props = "(prop bounded (fn (a b) (<= (quot a b) a))) \
+        (prop swapped (fn (a b) (<= (quot b a) b)))";
+    c.define(&format!("(spec quot : (-> Int Int Int) {props})"))
+        .unwrap();
+    let (bounded, swapped) = (member(&c, "quot/bounded"), member(&c, "quot/swapped"));
+    c.update(
+        "quot",
+        &format!(
+            "(spec quot : (-> Int Int Int) (requires nonzero (fn (a b) (not (eq b 0)))) {props})"
+        ),
+    )
+    .unwrap();
+    assert_ne!(member(&c, "quot/bounded"), bounded);
+    assert_eq!(member(&c, "quot/swapped"), swapped);
+    // The stored source stays the user's: the property's own row, no guard.
+    let src = c.spec_source("quot").unwrap().unwrap();
+    assert!(
+        src.contains("(prop bounded (fn (a b) (<= (quot a b) a)))"),
+        "{src}"
+    );
+    assert!(!src.contains("(if "), "{src}");
+    // Removing it again restores the unguarded member.
+    c.update("quot", &format!("(spec quot : (-> Int Int Int) {props})"))
+        .unwrap();
+    assert_eq!(member(&c, "quot/bounded"), bounded);
+}
+
+#[test]
+fn a_requires_row_cannot_weaken_a_locked_guarded_property() {
+    let mut c = cb();
+    c.define("(def pred (fn (n) (- n 1)))").unwrap();
+    c.define("(spec pred : (-> Int Int) (prop smaller (fn (n) (< (pred n) n))))")
+        .unwrap();
+    c.lock("pred/smaller").unwrap();
+    let before = member(&c, "pred/smaller");
+    let ds = c.update("pred", PRED).unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert_eq!(member(&c, "pred/smaller"), before);
+    assert!(c.requires("pred").unwrap().is_empty());
+}
+
+#[test]
+fn a_helper_of_a_requires_row_moves_the_guarded_properties() {
+    let spec = "(spec pred : (-> Int Int) (requires r (fn (n) (ok? n))) \
+        (prop smaller (fn (n) (< (pred n) n))) \
+        (prop other (fn (n) (eq (pred (+ n 0)) (pred (+ n 0))))))";
+    let mut c = cb();
+    c.define("(def ok? (fn (n) (> n 0)))\n(def pred (fn (n) (- n 1)))")
+        .unwrap();
+    c.define(spec).unwrap();
+    let (r, smaller, other) = (
+        member(&c, "pred/r"),
+        member(&c, "pred/smaller"),
+        member(&c, "pred/other"),
+    );
+    let up = c.update("ok?", "(def ok? (fn (n) (> n 1)))").unwrap();
+    assert!(up.todo.is_empty(), "{:?}", up.todo);
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+    assert_ne!(member(&c, "pred/r"), r);
+    assert_ne!(member(&c, "pred/smaller"), smaller);
+    assert_eq!(member(&c, "pred/other"), other);
+    // The same members as defining it afresh against the new helper.
+    let mut fresh = cb();
+    fresh
+        .define("(def ok? (fn (n) (> n 1)))\n(def pred (fn (n) (- n 1)))")
+        .unwrap();
+    fresh.define(spec).unwrap();
+    for row in ["pred/r", "pred/smaller", "pred/other"] {
+        assert_eq!(member(&c, row), member(&fresh, row), "{row}");
+    }
+}
+
+#[test]
+fn a_broken_requires_row_sends_its_guarded_properties_to_todo() {
+    let mut c = cb();
+    c.define("(def ok? (fn (n) (> n 0)))\n(def pred (fn (n) (- n 1)))")
+        .unwrap();
+    c.define(
+        "(spec pred : (-> Int Int) (requires r (fn (n) (ok? n))) \
+         (prop smaller (fn (n) (< (pred n) n))) \
+         (prop other (fn (n) (eq (pred (+ n 0)) (pred (+ n 0))))))",
+    )
+    .unwrap();
+    let other = member(&c, "pred/other");
+    // ok? now returns an Int: the requires row no longer checks.
+    c.update("ok?", "(def ok? (fn (n) n))").unwrap();
+    let todo: Vec<String> = c.todo().unwrap().into_iter().map(|t| t.name).collect();
+    assert!(todo.contains(&"pred/r".to_string()), "{todo:?}");
+    assert!(todo.contains(&"pred/smaller".to_string()), "{todo:?}");
+    assert!(!todo.contains(&"pred/other".to_string()), "{todo:?}");
+    assert_eq!(member(&c, "pred/other"), other);
+}
+
+const GUARDED: &str = "(spec quot : (-> Int Int Int) (requires nonzero (fn (a b) (not (eq b 0)))) \
+    (prop p (fn (a b) (eq (quot a b) (/ a b)))))";
+
+#[test]
+fn a_guarded_property_has_a_source_map() {
+    let mut c = cb();
+    c.define(QUOT).unwrap();
+    c.define(GUARDED).unwrap();
+    let m = member(&c, "quot/p");
+    let def = &c.term_group(&m.hash).unwrap()[m.idx as usize];
+    let nodes = def.body.preorder();
+    let map = c
+        .source_map(&m.hash, m.idx)
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    assert_eq!(map.len(), nodes.len());
+    let paths: Vec<String> = (0..map.len() as u32)
+        .map(|n| map.path(n).to_string())
+        .collect();
+    // The unguarded property's paths, with the guard's nodes at the body root.
+    let mut plain = cb();
+    plain.define(QUOT).unwrap();
+    plain
+        .define("(spec quot : (-> Int Int Int) (prop p (fn (a b) (eq (quot a b) (/ a b)))))")
+        .unwrap();
+    let pm = member(&plain, "quot/p");
+    let pmap = plain.source_map(&pm.hash, pm.idx).unwrap();
+    let plain_paths: Vec<String> = (0..pmap.len() as u32)
+        .map(|n| pmap.path(n).to_string())
+        .collect();
+    let guard = nodes
+        .iter()
+        .position(|h| matches!(h, alang_store::HCore::If(..)))
+        .unwrap();
+    // If, the guard's call (App App Ref Var Var), and the `true`.
+    let added = 7;
+    assert_eq!(paths.len(), plain_paths.len() + added);
+    assert_eq!(paths[..guard], plain_paths[..guard]);
+    assert!(
+        paths[guard..guard + 6].iter().all(|p| p == "quot/p/body"),
+        "{paths:?}"
+    );
+    assert_eq!(paths[guard + 6..paths.len() - 1], plain_paths[guard..]);
+    assert_eq!(paths.last().unwrap(), "quot/p/body");
+    for n in guard..guard + 6 {
+        assert!(!map.is_stop(n as u32), "guard node {n} is a stop");
+    }
+    assert!(!map.is_stop(paths.len() as u32 - 1));
+    // A division inside the body reports its own place and text (V5's site text).
+    let div = (0..map.len() as u32)
+        .find(|&n| map.text(n) == "(/ a b)")
+        .unwrap();
+    assert_eq!(map.path(div).to_string(), "quot/p/body/fn-body/arg[1]");
+    assert_eq!(
+        map.location(div),
+        pmap.location(
+            (0..pmap.len() as u32)
+                .find(|&n| pmap.text(n) == "(/ a b)")
+                .unwrap()
+        )
+    );
+}
+
+#[test]
+fn the_debugger_can_probe_a_guarded_property() {
+    let mut c = cb();
+    c.define(QUOT).unwrap();
+    c.define(GUARDED).unwrap();
+    let m = member(&c, "quot/p");
+    let def = &c.term_group(&m.hash).unwrap()[m.idx as usize];
+    let nodes = def.body.preorder();
+    let map = c.source_map(&m.hash, m.idx).unwrap();
+    let cx = c.eval_context().unwrap();
+    let probe = |node: u32| {
+        c.debug_probe(
+            &cx,
+            alang_store::ProbeAt::Member(m.hash, m.idx),
+            node,
+            "(+ a b)",
+        )
+        .unwrap_or_else(|d| panic!("node {node}: {d:#?}"))
+    };
+    // Inside the body.
+    let div = (0..map.len() as u32)
+        .find(|&n| map.text(n) == "(/ a b)")
+        .unwrap();
+    assert_eq!(probe(div).type_text, "Int");
+    // On the guard: reported at the body root, with the inputs in scope.
+    let guard = nodes
+        .iter()
+        .position(|h| matches!(h, alang_store::HCore::If(..)))
+        .unwrap() as u32;
+    for n in [guard, guard + 1, map.len() as u32 - 1] {
+        assert_eq!(map.path(n).to_string(), "quot/p/body");
+        let p = probe(n);
+        assert_eq!(p.type_text, "Int");
+        let names: Vec<&str> = p.scope.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert!(names.ends_with(&["a", "b"]), "{names:?}");
+    }
+}
+
+#[test]
+fn a_hint_still_suggests_a_real_name() {
+    let mut c = cb();
+    c.define("(def pred/helper (fn (n) (> n 0)))").unwrap();
+    let ds = c
+        .define("(spec pred : (-> Int Int) (requires r (fn (n) (pred/helpr n))))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var", "{ds:?}");
+    let hint = ds[0].hint.clone().unwrap_or_default();
+    assert!(hint.contains("pred/helper"), "{ds:?}");
+}
+
+#[test]
+fn the_guard_does_not_depend_on_the_order_rows_are_written_in() {
+    let rows = [
+        "(requires nonzero (fn (a b) (not (eq b 0))))",
+        "(requires nonneg (fn (a b) (>= a 0)))",
+    ];
+    let prop = "(prop p (fn (a b) (<= (quot a b) a)))";
+    let mut members = Vec::new();
+    for (x, y) in [(0, 1), (1, 0)] {
+        let mut c = cb();
+        c.define(QUOT).unwrap();
+        c.define(&format!(
+            "(spec quot : (-> Int Int Int) {} {prop} {})",
+            rows[x], rows[y]
+        ))
+        .unwrap();
+        members.push(member(&c, "quot/p"));
+    }
+    assert_eq!(members[0], members[1]);
 }

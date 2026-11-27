@@ -25,7 +25,8 @@ use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::refs::{effect_member, term_effect_refs, term_refs};
 use crate::requires::{
-    REQUIRES_TAG, RequiresShape, checked_name, requires_def, requires_rows, requires_shape,
+    REQUIRES_TAG, RequiresShape, calls_subject_on_inputs, checked_name, guard, requires_def,
+    requires_rows, requires_shape,
 };
 use crate::resolve::{Scope, display_source, with_std_hints};
 use crate::view::{View, def_scheme, labels, load_term_group, load_view, member_name};
@@ -232,19 +233,11 @@ pub(crate) fn prepare_props(
     form: &Form,
     lenient: bool,
 ) -> Res<Vec<PreparedProp>> {
-    let mut ps = prepare_all(view, form)?;
+    let hidden = hidden_rows(conn, form).map_err(|d| vec![d])?;
+    let mut ps = prepare_all(view, form, &hidden)?;
     let mut state = StateIndex::new(conn);
     for p in &mut ps {
-        if p.effectful.is_none() && touches_state(p.effects) {
-            let mut refs = term_refs(&p.group.members[0], p.group.hash);
-            refs.remove(&p.member());
-            if let Some(holder) = state.holder(refs).map_err(|d| vec![d])? {
-                let caf = member_name(conn, Kind::Term, holder).map_err(|d| vec![d])?;
-                p.effectful = Some(shared_state_refusal(
-                    &p.name, None, false, p.effects, &caf, &p.path,
-                ));
-            }
-        }
+        refuse_shared_state(conn, &mut state, p).map_err(|d| vec![d])?;
     }
     let refused: Vec<Diagnostic> = ps.iter().filter_map(|p| p.effectful.clone()).collect();
     if lenient || refused.is_empty() {
@@ -254,7 +247,122 @@ pub(crate) fn prepare_props(
     }
 }
 
-fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
+/// Sets `p.effectful` when `p` reaches a top-level definition's state (spec §5).
+fn refuse_shared_state(
+    conn: &Connection,
+    state: &mut StateIndex,
+    p: &mut PreparedProp,
+) -> DbResult<()> {
+    if p.effectful.is_none() && touches_state(p.effects) {
+        let mut refs = term_refs(&p.group.members[0], p.group.hash);
+        refs.remove(&p.member());
+        if let Some(holder) = state.holder(refs)? {
+            let caf = member_name(conn, Kind::Term, holder)?;
+            p.effectful = Some(shared_state_refusal(
+                &p.name, None, false, p.effects, &caf, &p.path,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The spec rows no hint may suggest while `form` is prepared (A2): every current requires
+/// row and every row `form` defines.
+fn hidden_rows(conn: &Connection, form: &Form) -> DbResult<HashSet<String>> {
+    let Form::Spec(s) = form else {
+        return Ok(HashSet::new());
+    };
+    let mut out = requires_rows(conn)?;
+    out.extend(row_names(s).map(|r| prop_name(&s.name, r)));
+    Ok(out)
+}
+
+/// One row of a spec, prepared on its own (`prepare_spec`).
+pub(crate) enum Row {
+    Ok(Box<PreparedProp>),
+    /// The row's own errors.
+    Failed(Vec<Diagnostic>),
+    /// A guarded property (A3) whose spec has a requires row that failed: the name of that
+    /// row and its errors.
+    Blocked(String, Vec<Diagnostic>),
+}
+
+/// Each row of spec `s`, prepared against `view`, as `(row name, outcome)`: requires rows first
+/// (their members guard the properties, A3), then properties. A property that meets the
+/// calling convention (A4) is hashed with the guard of every requires row, in name order.
+fn prepare_spec(view: &View, s: &SpecDecl, hidden: &HashSet<String>) -> Vec<(String, Row)> {
+    let mut out = Vec::new();
+    let mut reqs: Vec<(String, MemberRef, usize)> = Vec::new();
+    let mut failed: Option<(String, Vec<Diagnostic>)> = None;
+    for r in &s.requires {
+        let name = prop_name(&s.name, &r.name);
+        match prepare_requires(view, s, r, hidden) {
+            Ok(pp) => {
+                reqs.push((name.clone(), pp.member(), pp.checked.scheme.vars.len()));
+                out.push((name, Row::Ok(Box::new(pp))));
+            }
+            Err(ds) => {
+                if failed.is_none() {
+                    failed = Some((name.clone(), ds.clone()));
+                }
+                out.push((name, Row::Failed(ds)));
+            }
+        }
+    }
+    reqs.sort_by(|a, b| a.0.cmp(&b.0));
+    let reqs: Vec<(MemberRef, usize)> = reqs.into_iter().map(|(_, m, v)| (m, v)).collect();
+    let arity = requires_shape(&s.ty).map_or(0, |sh| sh.arity);
+    for p in &s.props {
+        let name = prop_name(&s.name, &p.name);
+        let row = match prepare_spec_prop(view, s, p) {
+            Err(ds) => Row::Failed(ds),
+            Ok(pp) if s.requires.is_empty() => Row::Ok(Box::new(pp)),
+            Ok(pp) if !calls_subject_on_inputs(&pp.group.members[0], arity) => {
+                Row::Ok(Box::new(pp))
+            }
+            Ok(mut pp) => match (&failed, pp.group.members.pop()) {
+                (Some((r, ds)), _) => Row::Blocked(r.clone(), ds.clone()),
+                (None, Some(def)) => {
+                    pp.group = hash_def(guard(def, &reqs, arity), pp.tag);
+                    Row::Ok(Box::new(pp))
+                }
+                (None, None) => Row::Failed(vec![internal("a property group has no member")]),
+            },
+        };
+        out.push((name, row));
+    }
+    out
+}
+
+/// Each row of the spec `s` prepared on its own, as `propagate` re-checks a spec with requires
+/// rows (A3): `prepare_spec`, with the shared-state refusal `prepare_props` makes.
+pub(crate) fn prepare_spec_rows(
+    conn: &Connection,
+    view: &View,
+    s: &SpecDecl,
+) -> DbResult<Vec<(String, Row)>> {
+    let form = Form::Spec(s.clone());
+    let hidden = hidden_rows(conn, &form)?;
+    if let Err(ds) = annotation_scheme(&view.env, &s.ty, &AstPath::root(s.name.clone()).ty()) {
+        let ds = vec![ds];
+        return Ok(row_names(s)
+            .map(|r| (prop_name(&s.name, r), Row::Failed(ds.clone())))
+            .collect());
+    }
+    let mut state = StateIndex::new(conn);
+    let mut rows = prepare_spec(view, s, &hidden);
+    for (_, row) in &mut rows {
+        if let Row::Ok(p) = row {
+            refuse_shared_state(conn, &mut state, p)?;
+            if let Some(d) = &p.effectful {
+                *row = Row::Failed(vec![d.clone()]);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn prepare_all(view: &View, form: &Form, hidden: &HashSet<String>) -> Res<Vec<PreparedProp>> {
     match form {
         Form::Top(_) | Form::AssumeTotal(_) => Err(vec![internal(
             "prepare_props takes a spec or a law, not code or an assumption",
@@ -266,17 +374,12 @@ fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
                 .map_err(|d| vec![d])?;
             let mut out = Vec::new();
             let mut errs = Vec::new();
-            // Requires rows first: a property's guard is built from their members (A3).
-            for r in &s.requires {
-                match prepare_requires(view, s, r) {
-                    Ok(pp) => out.push(pp),
-                    Err(ds) => errs.extend(ds),
-                }
-            }
-            for p in &s.props {
-                match prepare_spec_prop(view, s, p) {
-                    Ok(pp) => out.push(pp),
-                    Err(ds) => errs.extend(ds),
+            for (_, row) in prepare_spec(view, s, hidden) {
+                match row {
+                    Row::Ok(pp) => out.push(*pp),
+                    Row::Failed(ds) => errs.extend(ds),
+                    // Its requires row's own errors are reported.
+                    Row::Blocked(..) => {}
                 }
             }
             if errs.is_empty() { Ok(out) } else { Err(errs) }
@@ -438,14 +541,19 @@ fn hash_prop(
     let def = ctx
         .def(checked)
         .map_err(|e| vec![internal(format!("cannot convert `{name}`: {e:?}"))])?;
+    Ok(hash_def(def, tag))
+}
+
+/// `def` hashed as a one-member group whose bytes start with `tag`.
+fn hash_def(def: HDef, tag: &'static [u8]) -> HashedGroup<HDef> {
     let (group, _) = hash_term_group(vec![def]);
     let mut bytes = tag.to_vec();
     bytes.extend_from_slice(&group.bytes);
-    Ok(HashedGroup {
+    HashedGroup {
         hash: Hash::of(&bytes),
         members: group.members,
         bytes,
-    })
+    }
 }
 
 /// A `spec.bad_requires` diagnostic (A2) at the row's body.
@@ -476,8 +584,15 @@ fn is_result_path(path: &str, root: &str) -> bool {
 
 /// A diagnostic from checking `checked` (the definition a requires row is checked as), told
 /// about the row: paths under `checked` move to the row (`target/RNAME/…`) or, for its type, to
-/// the spec's type, and a hint naming the unwritable definition is dropped.
-fn about_row(mut d: Diagnostic, checked: &str, row: &str, target: &str) -> Diagnostic {
+/// the spec's type, and a hint naming the unwritable definition or a spec row in `hidden` is
+/// dropped (rows are never callable); any other suggestion is kept.
+fn about_row(
+    mut d: Diagnostic,
+    checked: &str,
+    row: &str,
+    target: &str,
+    hidden: &HashSet<String>,
+) -> Diagnostic {
     if let Some(p) = &d.path {
         let ty = format!("{checked}/type");
         d.path = Some(if let Some(rest) = p.strip_prefix(&ty) {
@@ -489,11 +604,9 @@ fn about_row(mut d: Diagnostic, checked: &str, row: &str, target: &str) -> Diagn
         });
     }
     d.message = d.message.replace(checked, row);
-    // Rows of a spec are never callable: no hint may suggest one.
-    if d.hint
-        .as_deref()
-        .is_some_and(|h| h.contains(checked) || h.contains(&format!("`{target}/")))
-    {
+    if d.hint.as_deref().is_some_and(|h| {
+        h.contains(checked) || hidden.iter().any(|r| h.contains(&format!("`{r}`")))
+    }) {
         d.hint = None;
     }
     d
@@ -501,7 +614,12 @@ fn about_row(mut d: Diagnostic, checked: &str, row: &str, target: &str) -> Diagn
 
 /// Checks and hashes one requires row of `s` (A1, A2): its body checked at `ANN`
 /// (`requires_def`), with no implementation parameter, tagged `REQUIRES_TAG`.
-fn prepare_requires(view: &View, s: &SpecDecl, r: &RequiresDecl) -> Res<PreparedProp> {
+fn prepare_requires(
+    view: &View,
+    s: &SpecDecl,
+    r: &RequiresDecl,
+    hidden: &HashSet<String>,
+) -> Res<PreparedProp> {
     let name = prop_name(&s.name, &r.name);
     let root = body_root(&name);
     let row = &r.name;
@@ -544,7 +662,7 @@ fn prepare_requires(view: &View, s: &SpecDecl, r: &RequiresDecl) -> Res<Prepared
         with_std_hints(&view.env, ds)
             .into_iter()
             .map(|d| {
-                let d = about_row(d, &checked_as, &name, target);
+                let d = about_row(d, &checked_as, &name, target, hidden);
                 if !d.code.starts_with("type.") {
                     return d;
                 }
@@ -573,7 +691,10 @@ fn prepare_requires(view: &View, s: &SpecDecl, r: &RequiresDecl) -> Res<Prepared
             .collect::<Vec<_>>()
     })?;
     // One definition in, one checked definition out.
-    let checked = checked.defs.swap_remove(0);
+    let checked = checked
+        .defs
+        .pop()
+        .ok_or_else(|| vec![internal("checking a requires row gave no definition")])?;
     let path = AstPath::root(root.clone());
     let single = Form::Spec(SpecDecl {
         name: s.name.clone(),
@@ -1423,6 +1544,12 @@ impl Codebase {
     /// order.
     pub fn spec_props(&self, target: &str) -> Result<Vec<PropInfo>, Diagnostic> {
         Ok(self.spec_rows(target)?.1)
+    }
+
+    /// Whether the stored group `hash` is a requires row's (V6 A1): what a guarded property's
+    /// guard calls (`alang_store::is_guard_condition`).
+    pub fn is_requires_group(&self, hash: &Hash) -> Result<bool, Diagnostic> {
+        crate::requires::is_requires_group(&self.conn, hash)
     }
 
     /// Every current row of `target`'s spec, split into its requires rows and its properties,

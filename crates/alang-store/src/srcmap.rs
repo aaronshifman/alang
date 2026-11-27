@@ -107,6 +107,9 @@ pub struct SourceMap {
     name: String,
     /// Whether `root` is a spec property wrapped by `with_self` (see `build_property`).
     wrapped: bool,
+    /// For a guarded property (V6 A3), the surface entry its guard's nodes have: a twin of
+    /// BODY's (the same steps, so they navigate and probe as BODY), reported at the root.
+    guard: Option<u32>,
     root_path: AstPath,
     /// The walked surface expression (a def's body, a property's elaboration, an eval expr).
     root: Expr,
@@ -680,6 +683,7 @@ impl SourceMap {
             name: name.to_string(),
             root_path,
             wrapped: false,
+            guard: None,
             root,
             surf,
             nodes,
@@ -709,6 +713,58 @@ impl SourceMap {
         Ok(m)
     }
 
+    /// `self` (the map of a guarded property's unguarded HIR, `build_property`) with the guard
+    /// (V6 A3) put back: the property's BODY root is node `at`; the guard is `(if cond BODY
+    /// true)`. The guard's nodes (the `if`, `cond`'s, the `true`) are at the property's root
+    /// path and are not stops; BODY's nodes keep their paths and scopes, renumbered.
+    fn guarded(mut self, at: usize, cond: &HCore) -> SourceMap {
+        let shift = 1 + cond.preorder().len() as NodeId;
+        let at_id = at as NodeId;
+        let renumber = |n: NodeId| {
+            if n != NO_NODE && n >= at_id {
+                n + shift
+            } else {
+                n
+            }
+        };
+        let body_surf = self.nodes[at].surf;
+        let twin = self.surf.len() as u32;
+        self.surf.push(self.surf[body_surf as usize]);
+        self.guard = Some(twin);
+        let node = |parent: NodeId, enters: Vec<(Binder, String)>| NodeInfo {
+            surf: twin,
+            parent,
+            enters,
+            stop: false,
+        };
+        let mut body: Vec<NodeInfo> = self.nodes.split_off(at);
+        let parent = body[0].parent;
+        for (i, n) in body.iter_mut().enumerate() {
+            n.parent = if i == 0 { at_id } else { renumber(n.parent) };
+            for (b, _) in &mut n.enters {
+                b.node = renumber(b.node);
+            }
+        }
+        // The `if` takes BODY's place under the last input lambda, and its binder.
+        let enters = std::mem::take(&mut body[0].enters);
+        self.nodes.push(node(parent, enters));
+        // `cond`'s nodes, in preorder, with their parents.
+        let mut stack = vec![(cond, at_id)];
+        while let Some((h, parent)) = stack.pop() {
+            let id = self.nodes.len() as NodeId;
+            self.nodes.push(node(parent, Vec::new()));
+            let kids: Vec<&HCore> = match h {
+                HCore::App(f, a) => vec![f, a],
+                HCore::If(a, b, c) => vec![a, b, c],
+                _ => Vec::new(),
+            };
+            stack.extend(kids.into_iter().rev().map(|k| (k, id)));
+        }
+        self.nodes.extend(body);
+        self.nodes.push(node(at_id, Vec::new()));
+        self
+    }
+
     /// The map of an evaluated expression `src` (an `eval` source) checked to `def`.
     pub fn for_expr(
         src: &str,
@@ -735,6 +791,9 @@ impl SourceMap {
 
     /// Node `n`'s path.
     pub fn path(&self, n: NodeId) -> AstPath {
+        if self.guard == Some(self.nodes[n as usize].surf) {
+            return self.root_path.clone();
+        }
         if !self.wrapped {
             return path_of(&self.root_path, &self.surf, self.nodes[n as usize].surf);
         }
@@ -957,7 +1016,20 @@ impl Codebase {
                 ));
             }
         };
-        let built = if wrapped {
+        let is_requires =
+            |h: &Hash| crate::requires::is_requires_group(&self.conn, h).unwrap_or(false);
+        let guard = if wrapped {
+            crate::requires::guard_of(def, &is_requires)
+        } else {
+            None
+        };
+        let built = if let Some(g) = guard {
+            // The source is the user's: map the property without its guard, then add it.
+            let plain = crate::requires::unguarded(def, &is_requires)
+                .ok_or_else(|| internal("a guarded property has no unguarded form"))?;
+            SourceMap::build_property(&name, root_path, expr, &plain.body, self)
+                .map(|m| m.guarded(g.inputs + 3, g.cond))
+        } else if wrapped {
             SourceMap::build_property(&name, root_path, expr, &def.body, self)
         } else {
             SourceMap::build(&name, root_path, expr, &def.body, self)

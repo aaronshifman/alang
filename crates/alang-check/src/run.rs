@@ -917,7 +917,7 @@ fn sample(
     let pre = cb
         .term_group(&p.member.hash)?
         .get(p.member.idx as usize)
-        .and_then(precondition)
+        .and_then(|d| precondition(d, &|h: &Hash| cb.is_requires_group(h).unwrap_or(false)))
         .and_then(|d| Harness::from_body(cb, cx, d.body, implementation, extra, lower_cfg).ok());
     let mut discarded = 0u32;
     let unchecked = || result(p, Status::Unchecked, None, seed, 0);

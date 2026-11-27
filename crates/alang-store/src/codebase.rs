@@ -1213,7 +1213,26 @@ fn recheck_props(
     todo: &mut Vec<TodoItem>,
 ) -> DbResult<()> {
     let view = load_view(conn, &[])?;
+    // A spec with requires rows is re-checked whole, once per target (A3).
+    let requires = if kind == Kind::Spec {
+        crate::requires::requires_rows(conn)?
+    } else {
+        HashSet::new()
+    };
+    let mut whole: HashSet<&str> = HashSet::new();
     for (n, m) in group_names {
+        if kind == Kind::Spec {
+            let target = spec_target(n);
+            if whole.contains(target) {
+                continue;
+            }
+            let rows = spec_rows(conn, target)?;
+            if rows.iter().any(|(r, _)| requires.contains(r)) {
+                whole.insert(target);
+                recheck_spec(conn, &view, target, &rows, moved, todo)?;
+                continue;
+            }
+        }
         let form = stored_prop_form(conn, kind, n)?;
         match prepare_props(conn, &view, &form, false) {
             Err(ds) => {
@@ -1235,6 +1254,55 @@ fn recheck_props(
                     todo.retain(|t| !(t.kind == kind && &t.name == n));
                     moved.extend(bind_prop(conn, p, "propagate")?);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Re-checks the whole spec of `target` (its current `rows`), which has requires rows (A3):
+/// every row that prepares binds (a move only when it changed); a row that fails, and every
+/// guarded property of a spec whose requires row fails, goes to todo with the reason.
+fn recheck_spec(
+    conn: &Connection,
+    view: &View,
+    target: &str,
+    rows: &[(String, MemberRef)],
+    moved: &mut Vec<Moved>,
+    todo: &mut Vec<TodoItem>,
+) -> DbResult<()> {
+    let spec = crate::props::spec_form(conn, target)?
+        .ok_or_else(|| internal(format!("`{target}` has spec rows but no spec")))?;
+    for (n, row) in crate::props::prepare_spec_rows(conn, view, &spec)? {
+        let Some((_, m)) = rows.iter().find(|(r, _)| *r == n) else {
+            return Err(internal(format!("`{n}` is not a row of `{target}`")));
+        };
+        let at = [(n.clone(), *m)];
+        match row {
+            crate::props::Row::Ok(p) => {
+                store_prop(conn, &p)?;
+                todo.retain(|t| !(t.kind == Kind::Spec && t.name == n));
+                moved.extend(bind_prop(conn, &p, "propagate")?);
+            }
+            crate::props::Row::Failed(ds) => {
+                if let Some(d) = ds.iter().find(|d| d.code == "internal") {
+                    return Err(d.clone());
+                }
+                let mut reason = describe(&ds);
+                if ds
+                    .first()
+                    .is_some_and(|d| d.code == "spec.effectful_property")
+                {
+                    reason.push_str(crate::props::locked_note(conn, Kind::Spec, &n)?);
+                }
+                add_todo(conn, todo, Kind::Spec, &at, &reason)?;
+            }
+            crate::props::Row::Blocked(r, ds) => {
+                let reason = format!(
+                    "its spec's requires row `{r}` no longer checks: {}",
+                    describe(&ds)
+                );
+                add_todo(conn, todo, Kind::Spec, &at, &reason)?;
             }
         }
     }

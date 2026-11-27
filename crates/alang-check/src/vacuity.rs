@@ -1,7 +1,7 @@
 //! Properties that cannot fail because of their subject, and conditional properties whose
 //! precondition is rarely true.
 
-use alang_store::{HCore, HDef, HPat, TermRef};
+use alang_store::{HCore, HDef, HPat, Hash, TermRef, is_guard_condition};
 use alang_syntax::Lit;
 
 /// How many variables a pattern binds (left to right, as the store numbers them).
@@ -84,12 +84,13 @@ fn has_local(c: &HCore) -> bool {
 }
 
 /// `c` with its conditional `(if PRE BODY true)`, found under leading lambdas and lets,
-/// replaced by `PRE`.
-fn pre_of(c: &HCore) -> Option<HCore> {
+/// replaced by `PRE`. A requires guard (V6 A3) `(if C (if PRE B true) true)` is one
+/// precondition `(if C PRE false)`, so a guarded property keeps its own precondition's check.
+fn pre_of(c: &HCore, is_requires: &dyn Fn(&Hash) -> bool) -> Option<HCore> {
     match c {
         HCore::Lam { param_ty, body } => Some(HCore::Lam {
             param_ty: param_ty.clone(),
-            body: Box::new(pre_of(body)?),
+            body: Box::new(pre_of(body, is_requires)?),
         }),
         HCore::Let {
             tparams,
@@ -98,22 +99,41 @@ fn pre_of(c: &HCore) -> Option<HCore> {
         } => Some(HCore::Let {
             tparams: tparams.clone(),
             value: value.clone(),
-            body: Box::new(pre_of(body)?),
+            body: Box::new(pre_of(body, is_requires)?),
         }),
-        // A literal BODY is no condition: `(if BAD false true)` is just `(not BAD)`.
+        HCore::If(guard, body, otherwise)
+            if matches!(**otherwise, HCore::Lit(Lit::Bool(true)))
+                && is_guard_condition(guard, is_requires)
+                && let Some(pre) = conditional(body) =>
+        {
+            Some(HCore::If(
+                guard.clone(),
+                Box::new(pre.clone()),
+                Box::new(HCore::Lit(Lit::Bool(false))),
+            ))
+        }
+        c => conditional(c).cloned(),
+    }
+}
+
+/// `PRE` of `(if PRE BODY true)`. A literal BODY is no condition: `(if BAD false true)` is
+/// just `(not BAD)`.
+fn conditional(c: &HCore) -> Option<&HCore> {
+    match c {
         HCore::If(pre, body, otherwise)
             if matches!(**otherwise, HCore::Lit(Lit::Bool(true)))
                 && !matches!(**body, HCore::Lit(Lit::Bool(_))) =>
         {
-            Some((**pre).clone())
+            Some(pre)
         }
         _ => None,
     }
 }
 
 /// For a conditional property, the same property computing only its precondition: same
-/// parameters, same scope, returning `PRE`. `None` for other properties.
-pub fn precondition(def: &HDef) -> Option<HDef> {
+/// parameters, same scope, returning `PRE`. `None` for other properties. `is_requires` tells
+/// a requires row's group (`Codebase::is_requires_group`), so a guard is recognised.
+pub fn precondition(def: &HDef, is_requires: &dyn Fn(&Hash) -> bool) -> Option<HDef> {
     if has_local(&def.body) {
         return None;
     }
@@ -121,6 +141,6 @@ pub fn precondition(def: &HDef) -> Option<HDef> {
         scheme: def.scheme.clone(),
         tyvars: def.tyvars.clone(),
         effects: def.effects.clone(),
-        body: pre_of(&def.body)?,
+        body: pre_of(&def.body, is_requires)?,
     })
 }

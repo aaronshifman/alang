@@ -71,7 +71,18 @@ fn obligation_answers(c: &mut Codebase, name: &str) -> Vec<Answer> {
             .map(|o| {
                 assert!(!o.query.script.contains("define-fun-rec"));
                 assert!(!o.query.script.contains("define-funs-rec"));
-                s.query(&o.query, Duration::from_secs(60)).answer
+                // Asked again, up to 3 times, while the answer is `internal: …` (a z3 crash
+                // under load; the solver restarts its process); a decided answer is kept.
+                let mut a = s.query(&o.query, Duration::from_secs(60)).answer;
+                for _ in 1..3 {
+                    match &a {
+                        Answer::Unknown(m) if m.starts_with("internal:") => {
+                            a = s.query(&o.query, Duration::from_secs(60)).answer
+                        }
+                        _ => break,
+                    }
+                }
+                a
             })
             .collect()
     })

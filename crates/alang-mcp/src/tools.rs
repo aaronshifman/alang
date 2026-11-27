@@ -1081,8 +1081,8 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
         let mut locks = Vec::new();
         // Every row of the spec, requires rows (V6) included.
         let t = v.item.name.as_str();
-        let mut rows = st.cb.requires(t).map_err(one)?;
-        rows.extend(st.cb.spec_props(t).map_err(one)?);
+        let (mut rows, props) = st.cb.spec_rows(t).map_err(one)?;
+        rows.extend(props);
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         for p in rows {
             if let Some(l) = st.cb.lock_view(p.kind, &p.name).map_err(one)? {

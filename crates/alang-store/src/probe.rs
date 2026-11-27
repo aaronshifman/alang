@@ -14,8 +14,8 @@ use crate::context::EvalContext;
 use crate::db::{Kind, MemberRef, internal, member};
 use crate::hash::Hash;
 use crate::hir::{Binder, HCore, HDef, HScheme, HTy, NodeId, TyRef, pattern_binders};
-use crate::props::{property_expr, requires_def};
-use crate::requires::requires_annotation;
+use crate::props::property_expr;
+use crate::requires::{requires_def, requires_shape, row_of_checked};
 use crate::srcmap::{Seg, SourceMap, path_at, replace_at};
 
 /// Where a frame is: in a stored member, or in the evaluated expression (its source and HIR).
@@ -105,7 +105,11 @@ impl Checkable {
     /// Path prefixes to rewrite in diagnostics about the member, most specific first.
     fn reroots(&self) -> Vec<(String, String)> {
         match self {
-            Checkable::Def(d) => vec![(format!("{}{DEBUG}", d.name), d.name.clone())],
+            // A requires row's definition reports at the row (`requires_def`).
+            Checkable::Def(d) => vec![(
+                format!("{}{DEBUG}", d.name),
+                row_of_checked(&d.name).unwrap_or(&d.name).to_string(),
+            )],
             Checkable::Expr { reroots, .. } => reroots.clone(),
         }
     }
@@ -552,13 +556,13 @@ impl Codebase {
             }
             // A requires row is checked as a definition of its body (`requires_def`).
             (Kind::Spec, Form::Spec(s)) if s.props.is_empty() && s.requires.len() == 1 => {
-                let ann = requires_annotation(&s.ty).ok_or_else(|| {
+                let shape = requires_shape(&s.ty).ok_or_else(|| {
                     one(internal("a stored requires row's spec is not a function"))
                 })?;
                 let r = &s.requires[0];
                 Ok(Checkable::Def(requires_def(
                     &prop_name(&s.name, &r.name),
-                    ann,
+                    shape.ann,
                     &r.body,
                 )))
             }

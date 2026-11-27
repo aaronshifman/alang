@@ -73,7 +73,14 @@ pub(crate) fn load_data_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HDa
 }
 
 pub(crate) fn load_term_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HDef>> {
+    Ok(load_term_group_tagged(conn, hash)?.0)
+}
+
+/// `load_term_group`, and whether the group is a requires row's (its bytes start with
+/// `REQUIRES_TAG`), from one read of its bytes.
+pub(crate) fn load_term_group_tagged(conn: &Connection, hash: Hash) -> DbResult<(Vec<HDef>, bool)> {
     let (kind, bytes) = load_bytes(conn, hash)?;
+    let requires = kind == Kind::Spec && bytes.starts_with(crate::requires::REQUIRES_TAG);
     let body = match kind {
         Kind::Term => &bytes[..],
         Kind::Spec | Kind::Law => crate::props::strip_prop_tag(kind, &bytes)
@@ -82,7 +89,10 @@ pub(crate) fn load_term_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HDe
             return Err(internal(format!("group {hash} is not a definition group")));
         }
     };
-    decode_term_group(body).map_err(|e| internal(e.0))
+    Ok((
+        decode_term_group(body).map_err(|e| internal(e.0))?,
+        requires,
+    ))
 }
 
 pub(crate) fn load_bytes(conn: &Connection, hash: Hash) -> DbResult<(Kind, Vec<u8>)> {

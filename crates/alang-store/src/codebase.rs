@@ -2514,10 +2514,8 @@ impl Codebase {
                 .map(|s| type_text(&s.to_surface()))
                 .unwrap_or_default(),
             Kind::Spec | Kind::Law => {
-                let requires =
-                    kind == Kind::Spec && crate::requires::is_requires_group(&self.conn, &m.hash)?;
-                load_term_group(&self.conn, m.hash)?
-                    .get(m.idx as usize)
+                let (defs, requires) = crate::view::load_term_group_tagged(&self.conn, m.hash)?;
+                defs.get(m.idx as usize)
                     .and_then(|d| def_scheme(d, m.hash, view.ty_names()).ok())
                     .map(|s| shown_prop_type(kind, requires, &s))
                     .unwrap_or_default()

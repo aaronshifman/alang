@@ -823,33 +823,52 @@ fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     let mut props: Vec<PropDecl> = Vec::new();
     let mut requires: Vec<RequiresDecl> = Vec::new();
     for row in rows {
-        let rshape = "(prop PNAME EXPR) or (requires RNAME EXPR)";
-        // Each kind keeps its own row index, so a spec of props alone keeps V1's paths.
-        let fallback = path.indexed("prop", props.len());
-        let Sexpr::List(parts) = row else {
-            return Err(bad_form("prop", rshape, &fallback));
+        // The row's kind, from its head symbol. Each kind keeps its own row index, so a spec of
+        // props alone keeps V1's paths and diagnostics.
+        let parts: &[Sexpr] = match row {
+            Sexpr::List(parts) => parts,
+            _ => &[],
         };
-        let [Sexpr::Symbol(k), Sexpr::Symbol(rname), body] = parts.as_slice() else {
-            return Err(bad_form("prop", rshape, &fallback));
+        let head = match parts.first() {
+            Some(Sexpr::Symbol(k)) => k.as_str(),
+            _ => "",
         };
-        let is_requires = match k.as_str() {
-            "prop" => false,
-            "requires" => true,
-            _ => return Err(bad_form("prop", rshape, &fallback)),
+        let (form, rshape, what, rpath) = match head {
+            "requires" => (
+                "requires",
+                "(requires RNAME EXPR)",
+                "requires row",
+                path.indexed("requires", requires.len()),
+            ),
+            "prop" => (
+                "prop",
+                "(prop PNAME EXPR)",
+                "property",
+                path.indexed("prop", props.len()),
+            ),
+            _ => {
+                return Err(bad_form(
+                    "prop",
+                    "(prop PNAME EXPR) or (requires RNAME EXPR)",
+                    &path.indexed("prop", props.len()),
+                ));
+            }
         };
-        let rpath = if is_requires {
-            path.indexed("requires", requires.len())
-        } else {
-            fallback
+        let [_, Sexpr::Symbol(rname), body] = parts else {
+            return Err(bad_form(form, rshape, &rpath));
         };
         if is_keyword(rname) {
-            return Err(reserved(rname, "name a property", &rpath).hint("choose another name"));
+            return Err(
+                reserved(rname, &format!("name a {what}"), &rpath).hint("choose another name")
+            );
         }
         if !is_var_name(rname) || rname.contains('/') {
             return Err(bad_name(
                 rname,
-                "property",
-                "property names may not contain `/`, start with an uppercase letter or be keywords",
+                what,
+                &format!(
+                    "{what} names may not contain `/`, start with an uppercase letter or be keywords"
+                ),
                 &rpath,
             ));
         }
@@ -862,7 +881,7 @@ fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
         }
         let body = expr_from(body, &AstPath::root(prop_name(name, rname)).body())?;
         let rname = rname.clone();
-        if is_requires {
+        if form == "requires" {
             requires.push(RequiresDecl { name: rname, body });
         } else {
             props.push(PropDecl { name: rname, body });

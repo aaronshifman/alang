@@ -115,3 +115,23 @@ fn bad_requires_rows_are_rejected() {
     let d = err("(spec f : (-> Int Int) (requires r (fn (n) Nil)))");
     assert_eq!(d.path.as_deref(), Some("f/r/body/fn-body"));
 }
+
+#[test]
+fn a_misshaped_requires_row_says_requires() {
+    let err = |src: &str| parse_forms(src).unwrap_err().remove(0);
+    let d = err("(spec f : (-> Int Int) (prop p (fn (n) true)) (requires r))");
+    assert_eq!(d.code, "parse.bad_form");
+    assert_eq!(d.message, "malformed `requires`");
+    assert_eq!(d.expected.as_deref(), Some("(requires RNAME EXPR)"));
+    assert_eq!(d.path.as_deref(), Some("f/requires[0]"));
+    let d = err("(spec f : (-> Int Int) (requires R (fn (n) true)))");
+    assert_eq!(d.code, "parse.bad_name");
+    assert!(d.message.contains("requires row"), "{d:?}");
+    let d = err("(spec f : (-> Int Int) (requires if (fn (n) true)))");
+    assert_eq!(d.code, "parse.reserved_word");
+    assert!(d.message.contains("requires row"), "{d:?}");
+    // A prop row keeps V1's diagnostics.
+    let d = err("(spec f : (-> Int Int) (prop p))");
+    assert_eq!(d.message, "malformed `prop`");
+    assert_eq!(d.expected.as_deref(), Some("(prop PNAME EXPR)"));
+}

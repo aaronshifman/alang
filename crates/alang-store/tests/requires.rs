@@ -338,3 +338,64 @@ fn a_requires_only_spec_raises_its_todos() {
     c.update("pred", "(def pred (fn (n) (- n 1)))").unwrap();
     assert!(todo_reasons(&c).is_empty(), "{:?}", todo_reasons(&c));
 }
+
+#[test]
+fn no_hint_suggests_a_spec_row() {
+    let mut c = cb();
+    let ds = c
+        .define("(spec f : (-> Int Int) (requires s (fn (a) true)) (requires r (fn (a) (f/s a))))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var", "{ds:?}");
+    let hint = ds[0].hint.clone().unwrap_or_default();
+    assert!(
+        !hint.contains("f/") && !hint.contains("#requires"),
+        "{ds:?}"
+    );
+    assert!(!ds[0].message.contains("#requires"), "{ds:?}");
+}
+
+#[test]
+fn other_type_errors_in_a_requires_row_are_ill_typed() {
+    let mut c = cb();
+    let ds = c
+        .define(
+            "(spec f : (-> (List Int) Int) \
+             (requires r (fn (xs) (match xs ((Nil) true)))))",
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "spec.bad_requires", "{ds:?}");
+    let m = &ds[0].message;
+    assert!(
+        m.starts_with("the requires row `r` of `f` is ill-typed: ") && m.contains("(at f/r/body"),
+        "{m}"
+    );
+    assert!(!m.contains("#requires"), "{m}");
+    assert_eq!(ds[0].path.as_deref(), Some("f/r/body"));
+    // A wrong result in a tail position is about the result.
+    let ds = c
+        .define("(spec g : (-> Int Int) (requires r (fn (n) (if (> n 0) 1 2))))")
+        .unwrap_err();
+    assert!(ds[0].message.contains("must return Bool"), "{ds:?}");
+}
+
+#[test]
+fn a_requires_row_survives_a_library_round_trip() {
+    let mut src = Codebase::open_in_memory().unwrap();
+    src.define(
+        "(namespace mylib)\n(def dec (fn (n) (- n 1)))\n\
+         (spec dec : (-> Int Int) (requires pos (fn (n) (> n 0))) \
+         (prop smaller (fn (n) (< (dec n) n))))",
+    )
+    .unwrap();
+    let b = src.pack("mylib", None, Some("1.0.0")).unwrap();
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.install(&b, None, "test").unwrap();
+    assert_eq!(
+        names(c.requires("lib.mylib.dec").unwrap()),
+        ["lib.mylib.dec/pos"]
+    );
+    assert_eq!(
+        src.current_member(Kind::Spec, "mylib.dec/pos").unwrap(),
+        c.current_member(Kind::Spec, "lib.mylib.dec/pos").unwrap()
+    );
+}

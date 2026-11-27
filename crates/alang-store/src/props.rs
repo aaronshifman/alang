@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alang_syntax::{
-    AstPath, DefDecl, Diagnostic, EffLabel, EffRow, Expr, Form, LawDecl, PropDecl, RefinesDecl,
+    AstPath, Diagnostic, EffLabel, EffRow, Expr, Form, LawDecl, PropDecl, RefinesDecl,
     RequiresDecl, SpecDecl, TopLevel, Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
@@ -24,7 +24,9 @@ use crate::group::{HashedGroup, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::refs::{effect_member, term_effect_refs, term_refs};
-use crate::requires::{REQUIRES_TAG, requires_annotation, requires_rows, spec_arrow};
+use crate::requires::{
+    REQUIRES_TAG, RequiresShape, checked_name, requires_def, requires_rows, requires_shape,
+};
 use crate::resolve::{Scope, display_source, with_std_hints};
 use crate::view::{View, def_scheme, labels, load_term_group, load_view, member_name};
 
@@ -446,41 +448,6 @@ fn hash_prop(
     })
 }
 
-/// The definition a requires row `name` (`target/RNAME`) is checked as: its body annotated with
-/// `ANN` (A1). A definition rather than `(the ANN BODY)`, because a polymorphic spec's `ANN` has
-/// a `forall`, which only a definition's type may have. Its body's paths are `name/body/…`.
-pub(crate) fn requires_def(name: &str, ann: SType, body: &Expr) -> DefDecl {
-    DefDecl {
-        name: name.to_string(),
-        ann: Some(ann),
-        body: body.clone(),
-    }
-}
-
-/// Refuses a requires row whose body names the row itself (`target/RNAME`), as a property's body
-/// naming itself is refused: `resolve.unknown_var` at the reference. Checking the row as a
-/// definition (`requires_def`) would otherwise put its own name in scope. The body is checked
-/// bare (where the name is unbound) only when it mentions the name at all.
-fn refuse_self_reference(view: &View, name: &str, body: &Expr, root: &str) -> Res<()> {
-    let mentions = body
-        .to_sexpr()
-        .to_string()
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
-        .any(|tok| tok == name);
-    if !mentions {
-        return Ok(());
-    }
-    let Err(ds) = check_expr_at(&view.env, body, root) else {
-        return Ok(());
-    };
-    let quoted = format!("`{name}`");
-    let own: Vec<Diagnostic> = with_std_hints(&view.env, ds)
-        .into_iter()
-        .filter(|d| d.code == "resolve.unknown_var" && d.message.contains(&quoted))
-        .collect();
-    if own.is_empty() { Ok(()) } else { Err(own) }
-}
-
 /// A `spec.bad_requires` diagnostic (A2) at the row's body.
 fn bad_requires(message: String, root: &str) -> Diagnostic {
     Diagnostic::new("spec.bad_requires", message)
@@ -496,14 +463,50 @@ fn is_effect_diagnostic(d: &Diagnostic) -> bool {
     )
 }
 
-/// Checks and hashes one requires row of `s` (A1, A2): its body checked at `ANN` (`requires_def`),
-/// with no implementation parameter, tagged `REQUIRES_TAG`.
+/// Whether `path` (under the row's body `root`) is the row's result: its function's body, or a
+/// tail position of it (a branch, a `let`'s body, a match arm's right-hand side).
+fn is_result_path(path: &str, root: &str) -> bool {
+    let Some(rest) = path.strip_prefix(&format!("{root}/fn-body")) else {
+        return false;
+    };
+    rest.split('/')
+        .filter(|s| !s.is_empty())
+        .all(|s| matches!(s, "then" | "else" | "let-body" | "rhs") || s.starts_with("arm["))
+}
+
+/// A diagnostic from checking `checked` (the definition a requires row is checked as), told
+/// about the row: paths under `checked` move to the row (`target/RNAME/…`) or, for its type, to
+/// the spec's type, and a hint naming the unwritable definition is dropped.
+fn about_row(mut d: Diagnostic, checked: &str, row: &str, target: &str) -> Diagnostic {
+    if let Some(p) = &d.path {
+        let ty = format!("{checked}/type");
+        d.path = Some(if let Some(rest) = p.strip_prefix(&ty) {
+            format!("{target}/type{rest}")
+        } else if let Some(rest) = p.strip_prefix(checked) {
+            format!("{row}{rest}")
+        } else {
+            p.clone()
+        });
+    }
+    d.message = d.message.replace(checked, row);
+    // Rows of a spec are never callable: no hint may suggest one.
+    if d.hint
+        .as_deref()
+        .is_some_and(|h| h.contains(checked) || h.contains(&format!("`{target}/")))
+    {
+        d.hint = None;
+    }
+    d
+}
+
+/// Checks and hashes one requires row of `s` (A1, A2): its body checked at `ANN`
+/// (`requires_def`), with no implementation parameter, tagged `REQUIRES_TAG`.
 fn prepare_requires(view: &View, s: &SpecDecl, r: &RequiresDecl) -> Res<PreparedProp> {
     let name = prop_name(&s.name, &r.name);
     let root = body_root(&name);
     let row = &r.name;
     let target = &s.name;
-    let Some((_, args)) = spec_arrow(&s.ty) else {
+    let Some(RequiresShape { arity, ann }) = requires_shape(&s.ty) else {
         return Err(vec![bad_requires(
             format!(
                 "the requires row `{row}` of `{target}` takes inputs, but `{target}` is not a \
@@ -513,7 +516,6 @@ fn prepare_requires(view: &View, s: &SpecDecl, r: &RequiresDecl) -> Res<Prepared
             &root,
         )]);
     };
-    let arity = args.len();
     match &r.body {
         Expr::Fn(params, _) if params.len() == arity => {}
         Expr::Fn(params, _) => {
@@ -536,39 +538,42 @@ fn prepare_requires(view: &View, s: &SpecDecl, r: &RequiresDecl) -> Res<Prepared
             )]);
         }
     }
-    let ann = requires_annotation(&s.ty).ok_or_else(|| vec![internal("no arrow")])?;
-    refuse_self_reference(view, &name, &r.body, &root)?;
+    let checked_as = checked_name(&name);
     let def = TopLevel::Def(requires_def(&name, ann, &r.body));
-    let checked = check_program(&view.env, &[def]).map_err(|ds| {
+    let mut checked = check_program(&view.env, &[def]).map_err(|ds| {
         with_std_hints(&view.env, ds)
             .into_iter()
             .map(|d| {
+                let d = about_row(d, &checked_as, &name, target);
                 if !d.code.starts_with("type.") {
                     return d;
                 }
-                let why = if is_effect_diagnostic(&d) {
-                    "must be pure and total"
+                let at = d.path.clone().unwrap_or_else(|| root.clone());
+                let (message, hint) = if is_effect_diagnostic(&d) {
+                    (format!("must be pure and total: {}", d.message), None)
+                } else if d.code == "type.mismatch" && is_result_path(&at, &root) {
+                    (format!("must return Bool: {}", d.message), None)
                 } else {
-                    "must return Bool"
+                    (
+                        format!("is ill-typed: {} (at {at})", d.message),
+                        d.hint.clone(),
+                    )
                 };
                 let mut out = bad_requires(
-                    format!(
-                        "the requires row `{row}` of `{target}` {why}: {}",
-                        d.message
-                    ),
+                    format!("the requires row `{row}` of `{target}` {message}"),
                     &root,
                 );
+                if hint.is_some() {
+                    out.hint = hint;
+                }
                 out.expected = d.expected.clone();
                 out.actual = d.actual.clone();
                 out
             })
             .collect::<Vec<_>>()
     })?;
-    let checked = checked
-        .defs
-        .into_iter()
-        .next()
-        .ok_or_else(|| vec![internal("checking a requires row gave no definition")])?;
+    // One definition in, one checked definition out.
+    let checked = checked.defs.swap_remove(0);
     let path = AstPath::root(root.clone());
     let single = Form::Spec(SpecDecl {
         name: s.name.clone(),
@@ -1386,7 +1391,11 @@ impl Codebase {
     /// Every current property: spec properties, then laws, each sorted by name. A spec's
     /// requires rows are not properties (see `requires`).
     pub fn props(&self) -> Result<Vec<PropInfo>, Diagnostic> {
-        let reqs = requires_rows(&self.conn)?;
+        self.props_without(&requires_rows(&self.conn)?)
+    }
+
+    /// `props`, given the requires rows (`requires_rows`) to leave out.
+    fn props_without(&self, reqs: &HashSet<String>) -> Result<Vec<PropInfo>, Diagnostic> {
         let mut out = Vec::new();
         for kind in [Kind::Spec, Kind::Law] {
             for (name, member) in names(&self.conn, kind)? {
@@ -1407,27 +1416,28 @@ impl Codebase {
 
     /// The current requires rows of `target`'s spec (V6), in name order.
     pub fn requires(&self, target: &str) -> Result<Vec<PropInfo>, Diagnostic> {
-        self.spec_rows_of(target, true)
+        Ok(self.spec_rows(target)?.0)
     }
 
     /// The current properties of `target`'s spec (its rows other than requires rows), in name
     /// order.
     pub fn spec_props(&self, target: &str) -> Result<Vec<PropInfo>, Diagnostic> {
-        self.spec_rows_of(target, false)
+        Ok(self.spec_rows(target)?.1)
     }
 
-    fn spec_rows_of(&self, target: &str, requires: bool) -> Result<Vec<PropInfo>, Diagnostic> {
+    /// Every current row of `target`'s spec, split into its requires rows and its properties,
+    /// each in name order.
+    pub fn spec_rows(&self, target: &str) -> Result<(Vec<PropInfo>, Vec<PropInfo>), Diagnostic> {
         let reqs = requires_rows(&self.conn)?;
         Ok(spec_rows(&self.conn, target)?
             .into_iter()
-            .filter(|(n, _)| reqs.contains(n) == requires)
             .map(|(name, member)| PropInfo {
                 kind: Kind::Spec,
                 name,
                 member,
                 target: Some(target.to_string()),
             })
-            .collect())
+            .partition(|p| reqs.contains(&p.name)))
     }
 
     pub fn implementation(&self, p: &PropInfo) -> Result<Implementation, Diagnostic> {
@@ -1505,12 +1515,14 @@ impl Codebase {
     /// stored entry explains it.
     pub(crate) fn check_todos(&self) -> Result<Vec<TodoItem>, Diagnostic> {
         let view = load_view(&self.conn, &[])?;
+        let reqs = requires_rows(&self.conn)?;
+        let props = self.props_without(&reqs)?;
         let mut out = Vec::new();
         let mut failing: BTreeMap<(Kind, String), Vec<String>> = BTreeMap::new();
         let mut known: HashMap<String, Implementation> = HashMap::new();
         let mut effectful: HashSet<String> = HashSet::new();
         let mut state = StateIndex::new(&self.conn);
-        for p in self.props()? {
+        for p in &props {
             let (owner, implementation) = match &p.target {
                 None => {
                     if in_todo(&self.conn, Kind::Law, &p.name)? {
@@ -1526,35 +1538,13 @@ impl Codebase {
                     }
                     let first = !known.contains_key(t);
                     if first {
-                        known.insert(t.clone(), target_implementation(&self.conn, &view, t)?);
+                        let imp = target_implementation(&self.conn, &view, t)?;
+                        out.extend(target_todo(t, &imp));
+                        known.insert(t.clone(), imp);
                     }
-                    match with_effects(&self.conn, &view, &mut state, &p, known[t].clone())? {
-                        Implementation::Missing => {
-                            if first {
-                                out.push(TodoItem {
-                                    kind: Kind::Spec,
-                                    name: t.clone(),
-                                    reason: format!(
-                                        "spec.unimplemented: `{t}` has a spec but no definition"
-                                    ),
-                                });
-                            }
-                            continue;
-                        }
-                        Implementation::Mismatch {
-                            expected, actual, ..
-                        } => {
-                            if first {
-                                out.push(TodoItem {
-                                    kind: Kind::Term,
-                                    name: t.clone(),
-                                    reason: format!(
-                                        "spec.type_mismatch: its spec wants {expected}, but it has type {actual}"
-                                    ),
-                                });
-                            }
-                            continue;
-                        }
+                    match with_effects(&self.conn, &view, &mut state, p, known[t].clone())? {
+                        // Reported once, above.
+                        Implementation::Missing | Implementation::Mismatch { .. } => continue,
                         // One entry per definition, naming the first such property.
                         Implementation::Effectful { reason, .. } => {
                             if effectful.insert(t.clone()) {
@@ -1578,41 +1568,28 @@ impl Codebase {
                 failing.entry(owner).or_default().push(p.name.clone());
             }
         }
-        // A spec with only requires rows has no property above, but its definition is still
-        // missing or mismatched (A15).
-        let mut only_requires: Vec<(String, String)> = requires_rows(&self.conn)?
-            .into_iter()
-            .map(|row| (spec_target(&row).to_string(), row))
-            .filter(|(t, _)| !known.contains_key(t))
+        // A spec with only requires rows has no property above, but its definition can still be
+        // missing or mismatched (A15). One entry per target, skipped as above when stale.
+        let with_props: HashSet<&str> = props.iter().filter_map(|p| p.target.as_deref()).collect();
+        let mut only_requires: Vec<(&str, &str)> = reqs
+            .iter()
+            .map(|row| (spec_target(row), row.as_str()))
+            .filter(|(t, _)| !with_props.contains(t))
             .collect();
         only_requires.sort();
+        let mut done: HashSet<&str> = HashSet::new();
         for (t, row) in only_requires {
-            if known.contains_key(&t)
-                || !self.spec_props(&t)?.is_empty()
-                || in_todo(&self.conn, Kind::Term, &t)?
-                || in_todo(&self.conn, Kind::Spec, &row)?
+            if done.contains(t)
+                || in_todo(&self.conn, Kind::Term, t)?
+                || in_todo(&self.conn, Kind::Spec, row)?
             {
                 continue;
             }
-            let imp = target_implementation(&self.conn, &view, &t)?;
-            known.insert(t.clone(), imp.clone());
-            match imp {
-                Implementation::Missing => out.push(TodoItem {
-                    kind: Kind::Spec,
-                    name: t.clone(),
-                    reason: format!("spec.unimplemented: `{t}` has a spec but no definition"),
-                }),
-                Implementation::Mismatch {
-                    expected, actual, ..
-                } => out.push(TodoItem {
-                    kind: Kind::Term,
-                    name: t.clone(),
-                    reason: format!(
-                        "spec.type_mismatch: its spec wants {expected}, but it has type {actual}"
-                    ),
-                }),
-                _ => {}
-            }
+            done.insert(t);
+            out.extend(target_todo(
+                t,
+                &target_implementation(&self.conn, &view, t)?,
+            ));
         }
         for ((kind, name), props) in failing {
             out.push(TodoItem {
@@ -1622,5 +1599,27 @@ impl Codebase {
             });
         }
         Ok(out)
+    }
+}
+
+/// The todo entry a spec's target gets from what its spec is checked against, before the effect
+/// rule: `spec.unimplemented` (on the spec) or `spec.type_mismatch` (on the definition).
+fn target_todo(t: &str, imp: &Implementation) -> Option<TodoItem> {
+    match imp {
+        Implementation::Missing => Some(TodoItem {
+            kind: Kind::Spec,
+            name: t.to_string(),
+            reason: format!("spec.unimplemented: `{t}` has a spec but no definition"),
+        }),
+        Implementation::Mismatch {
+            expected, actual, ..
+        } => Some(TodoItem {
+            kind: Kind::Term,
+            name: t.to_string(),
+            reason: format!(
+                "spec.type_mismatch: its spec wants {expected}, but it has type {actual}"
+            ),
+        }),
+        _ => None,
     }
 }

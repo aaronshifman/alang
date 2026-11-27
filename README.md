@@ -156,11 +156,11 @@ rules or the call's time budget.
 **Installing a solver.** alang talks to z3 (or cvc5) over a pipe. `mise install` installs the z3
 version pinned in `mise.toml`; `brew install z3` works too. `ALANG_SMT` picks the solver: unset or
 `z3` (z3 on `PATH`), `cvc5`, an absolute path to either, or `none` to turn proving off. Without a
-solver every property says `no_solver` and keeps its sampled evidence.
+solver every property says `no_solver` and keeps its sampled (or exhaustive) evidence.
 
 **What can be proved.** Everything the property reaches (its callees, transitively) must be:
-- pure: no io, `st`, async or user effects, and terminating, unless the function is claimed with
-  `(assume-total NAME)`;
+- pure: no io, `st`, async or user effects or handlers, and terminating, unless the function is
+  claimed with `(assume-total NAME)`;
 - first-order: no lambdas or closures, no partial application, no function-typed parameter,
   field or `let`;
 - over Int, Bool, Char and Unit, and data types and GADTs built from them (no String, Float,
@@ -168,21 +168,26 @@ solver every property says `no_solver` and keeps its sampled evidence.
 - built from literals, variables, calls, constructors, `let`, `if`, `match` and the builtins
   `+ - * / % < <= > >= not eq compare char->int`. Int is 63-bit and wraps, as at run time.
 
-`/` and `%` are allowed only where the solver shows the divisor can't be zero on that path (given
-the enclosing `if`/`match` conditions). Otherwise the property is not attempted, with
-`possible division by zero at PATH`. Anything else outside the fragment is not attempted, and
-the reason names the first offender: `uses String in NAME`, `may not terminate: NAME`,
-`uses a function value in NAME`. Higher-order laws (over `map` or `fold` with a lambda) are out.
+`/` and `%` are allowed only where the solver shows the divisor can't be zero on that path,
+given the `if`/`match` conditions inside the function that divides. Each function's check is over
+its own parameters: a guard in a caller or in the property doesn't count, and recursive callees
+are left uninterpreted. Otherwise, or when the solver can't decide (`unknown` or out of time),
+the property is not attempted, with `possible division by zero at PATH`. Anything else outside
+the fragment is not attempted, and the reason names the first offender: `uses String in NAME`,
+`may not terminate: NAME`, `uses a function value in NAME`. Higher-order laws (over `map` or
+`fold` with a lambda) are out.
 
 **How.** First a plain query: the negated property over its inputs. `unsat` is a proof. A
 counterexample from the solver is replayed in the interpreter: if it fails, it's an ordinary
 counterexample (shrunk, shown as source; the property fails, `proof: refuted`). If it passes,
 the encoding is wrong (an alang bug): the result gets a `check.smt_mismatch` warning and keeps
-its sampled evidence; set `ALANG_SMT_DUMP=DIR` to save the query. If the plain query is
-undecided, structural induction is tried on each input of a recursive data type, in parameter
-order, one case per constructor, with the hypothesis over the other inputs left general. That
-reads `passed (proved by induction on xs)`. There is no lemma discovery: a law that needs one
-stays `unknown`. Each property gets 2000 ms of solver time (`ALANG_SMT_TIME_MS`).
+its sampled (or exhaustive) evidence; set `ALANG_SMT_DUMP=DIR` to save the query. If the plain
+query is undecided, structural induction is tried on each input of a recursive data type, in
+parameter order, one case per constructor, with the hypothesis over the other inputs left
+general. That reads `passed (proved by induction on xs)`. There is no lemma discovery: a law
+that needs one stays `unknown`. Each property's attempt gets 2000 ms of wall-clock time
+(`ALANG_SMT_TIME_MS`), the division checks included, capped by what is left of the call's time
+budget.
 
 **Assumptions.** A proof that reaches an `(assume-total NAME)` function takes the claim at its
 word and says so: `passed (proved, assuming total: gcd)`. `unassume`, or changing the function
@@ -190,10 +195,13 @@ so the claim goes stale, drops the proof.
 
 **Caching.** A proof is cached by content hash like any check result, with the solver, the
 encoding version and the assumptions it used. `define` and a plain `check` show a cached proof
-without running the solver; a change to anything the property reaches drops it, and the property
-falls back to its sampled evidence. `unknown`, timeouts, mismatches and `no_solver` are never
-cached. Proofs live only in the image's cache: `export` doesn't write them, so an imported image
-is proved again.
+without running the solver, and `check --prove` without proving it again, unless its solver is
+a different one. A change to anything the property reaches gives it a new hash, so it is
+sampled afresh and has no proof. `unassume`, a stale assumption or a new encoding version (an
+alang upgrade) drops the proof without re-running anything: the property falls back to its
+cached sampled (or exhaustive) evidence. `unknown`, `timeout`, `not_attempted`, mismatches and
+`no_solver` are never cached. Proofs live only in the image's cache: `export` doesn't write
+them, so an imported image is proved again.
 
 ## Locks
 
@@ -214,9 +222,9 @@ approve its own properties.
 | --- | --- |
 | `ALANG_CLANG` | Path to the clang used for native builds (default: `clang` on `PATH`). |
 | `ALANG_CHECK_TIME_MS` | Time budget, in milliseconds, for property checks: those `define`/`update` run, `check`, and `check --adequacy` (CLI and server). |
-| `ALANG_SMT` | The SMT solver for `--prove`: `z3` (default, on `PATH`), `cvc5`, an absolute path to either, or `none`. |
-| `ALANG_SMT_TIME_MS` | Solver time per property, in milliseconds, for `--prove` (default 2000). |
-| `ALANG_SMT_DUMP` | A directory: when the SMT encoding disagrees with the interpreter (`check.smt_mismatch`), the query is saved there. |
+| `ALANG_SMT` | The SMT solver for `--prove` (and MCP `check` with `prove: true`): `z3` (default, on `PATH`), `cvc5`, an absolute path to either, or `none`. |
+| `ALANG_SMT_TIME_MS` | Wall-clock time per property's proof attempt, in milliseconds, for `--prove` and MCP `prove: true` (default 2000; capped by the call's budget). |
+| `ALANG_SMT_DUMP` | A directory: under `--prove` or MCP `prove: true`, when the SMT encoding disagrees with the interpreter (`check.smt_mismatch`), the query is saved there. |
 | `ALANG_SANITIZE` | `thread` or `address`: build native executables with that sanitizer. |
 | `ALANG_THREADS` | Worker threads in a native executable (1–1024; default: the number of cores). |
 | `ALANG_IO_THREADS` | File and stdin IO threads in a native executable (1–64; default 4). |

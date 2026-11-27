@@ -8,7 +8,8 @@
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
 //!              [--max-steps n] [--timeout-ms n]
-//! alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive] [--prove]
+//! alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
+//!              [--prove]
 //! alang check  --codebase <file> --adequacy [--target <def>] <name>
 //! alang lock   --codebase <file> <name>
 //! alang unlock --codebase <file> <name>
@@ -62,7 +63,8 @@ const USAGE: &str = "usage:
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
                [--max-steps n] [--timeout-ms n]
-  alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive] [--prove]
+  alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
+               [--prove]
   alang check  --codebase <file> --adequacy [--target <def>] <name>
   alang lock   --codebase <file> <name>
   alang unlock --codebase <file> <name>
@@ -103,9 +105,9 @@ vanished (idle, stale or evicted); the program's `exit n` is printed as `exit n`
 `--codebase=<file>` also works. `define` and `serve` create the codebase if it is missing;
 `eval` and `build` need an existing one. `check` runs specs and laws (without a name, not
 those of installed libraries) and exits with 1 unless every property passed. `--exhaustive`
-runs each property on every input up to a size that grows until the time (30 s) runs out. `--prove`
-also tries to prove each property with an SMT solver (z3, or `ALANG_SMT`): a proved one
-prints `passed (proved)`; any other keeps its evidence and adds `; proof: STATUS (why)`.
+runs each property on every input up to a size that grows until the time (30 s) runs out.
+`--prove` also tries to prove each property with an SMT solver (z3, or `ALANG_SMT`): a proved
+one prints `passed (proved)`; any other keeps its evidence and adds `; proof: STATUS (why)`.
 
 `lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is. `lock` on a definition also locks its `(assume-total NAME)` claim. `assumptions` lists those claims, one `NAME<TAB>current|stale` line each, with `<TAB>locked` or `<TAB>drifted` when locked.
 
@@ -396,8 +398,9 @@ fn eval(
 }
 
 /// One line per check result: `name: status` with a pass's evidence (and, for random trials,
-/// the seed), then the counterexample (with the seed that found it, or the size at which
-/// enumeration found it) or fault.
+/// the seed), then the counterexample (with what found it: the seed, the size at which
+/// enumeration found it, or the solver) or fault, a drift mark, and, under `--prove`, why a
+/// property was not proved; then any warnings.
 fn check_line(r: &alang_check::CheckResult) -> String {
     use alang_check::{Evidence, ProofStatus, Status};
     let mut s = format!("{}: {}", r.property, r.status_text());
@@ -406,7 +409,10 @@ fn check_line(r: &alang_check::CheckResult) -> String {
         s.push_str(&format!(", seed {})", r.seed));
     }
     if let Some(ce) = &r.counterexample {
+        // A refutation keeps sampling's seed and evidence (A16), but the solver found it.
+        let refuted = r.proof.as_ref().map(|p| p.status) == Some(ProofStatus::Refuted);
         let found = match r.evidence {
+            _ if refuted => "found by the solver".to_string(),
             Some(Evidence::Exhaustive { bound, .. }) => format!("exhaustive, size {bound}"),
             _ => format!("seed {}", r.seed),
         };

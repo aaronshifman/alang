@@ -7,7 +7,8 @@ const ALANG: &str = env!("CARGO_BIN_EXE_alang");
 
 const PROGRAM: &str = "(law add-commutes (fn (a b) (eq (+ a b) (+ b a))))
 (law and-commutes (fn (a b) (eq (if a b false) (if b a false))))
-(law strings (fn (s) (>= (string-length s) 0)))";
+(law strings (fn (s) (>= (string-length s) 0)))
+(law rare (fn (x) (not (eq x 123456789))))";
 
 /// A fresh codebase with [`PROGRAM`] defined in it, and its path.
 fn codebase(tag: &str) -> (PathBuf, String) {
@@ -22,16 +23,19 @@ fn codebase(tag: &str) -> (PathBuf, String) {
     (dir, db)
 }
 
-/// Runs `alang`, with `ALANG_SMT` set to `smt` when given (else inherited).
+/// Runs `alang`, with `ALANG_SMT` set to `smt` when given (else inherited), a pinned solver
+/// time and no query dumps.
 fn alang(args: &[&str], smt: Option<&str>) -> Output {
     let mut c = Command::new(ALANG);
-    c.args(args).env("ALANG_CHECK_TIME_MS", "60000");
+    c.args(args)
+        .env("ALANG_CHECK_TIME_MS", "60000")
+        .env("ALANG_SMT_TIME_MS", "2000")
+        .env_remove("ALANG_SMT_DUMP");
     if let Some(smt) = smt {
         c.env("ALANG_SMT", smt);
     }
     c.output().unwrap()
 }
-
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -78,7 +82,25 @@ fn prove_prints_proved_and_keeps_the_exit_status() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// With no solver, a property keeps its evidence and says `no_solver`; the exit status is unchanged.
+/// A counterexample sampling misses but the solver finds fails the check, and the line says
+/// the solver found it.
+#[test]
+fn prove_reports_a_refutation_found_by_the_solver() {
+    let Some(_) = alang_smt::test_solver() else {
+        return;
+    };
+    let (dir, db) = codebase("refuted");
+    let o = alang(&["check", "--codebase", &db, "--prove", "rare"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "rare: failed with 123456789 (found by the solver); proof: refuted\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With no solver, a property keeps its evidence and says `no_solver`; the exit status is
+/// unchanged.
 #[test]
 fn prove_without_a_solver_says_so() {
     let (dir, db) = codebase("no-solver");
@@ -100,35 +122,26 @@ fn prove_without_a_solver_says_so() {
 #[test]
 fn prove_usage_errors_are_status_2() {
     let (dir, db) = codebase("usage");
-    for args in [
-        vec![
-            "check",
-            "--codebase",
-            &db,
-            "--prove",
-            "--adequacy",
-            "add-commutes",
-        ],
-        vec!["eval", "--codebase", &db, "1", "--prove"],
+    for (args, says) in [
+        (
+            vec![
+                "check",
+                "--codebase",
+                &db,
+                "--prove",
+                "--adequacy",
+                "add-commutes",
+            ],
+            "`--prove` does not apply to `--adequacy`",
+        ),
+        (
+            vec!["eval", "--codebase", &db, "1", "--prove"],
+            "only `check` takes `--prove`",
+        ),
     ] {
         let o = alang(&args, Some("none"));
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains(says), "{args:?}: {}", stderr(&o));
     }
-    let o = alang(
-        &[
-            "check",
-            "--codebase",
-            &db,
-            "--prove",
-            "--adequacy",
-            "add-commutes",
-        ],
-        Some("none"),
-    );
-    assert!(
-        stderr(&o).contains("`--prove` does not apply to `--adequacy`"),
-        "{}",
-        stderr(&o)
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

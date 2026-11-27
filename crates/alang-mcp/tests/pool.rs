@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alang_interp::{Config, Halt, eval_with};
-use alang_mcp::{Options, Reply, Worker, tools};
+use alang_mcp::{Answer, Options, Reply, Worker, tools};
+use alang_syntax::Diagnostic;
 use serde_json::{Value, json};
 
 static N: AtomicUsize = AtomicUsize::new(0);
@@ -52,9 +53,19 @@ impl Fx {
 
     /// `call` on another thread; join the handle for its reply and when it came.
     fn spawn(&self, tool: &str, input: Value) -> std::thread::JoinHandle<(Reply, Instant)> {
+        self.spawn_with(tool, input, Halt::new())
+    }
+
+    /// `spawn`, cancelled by `halt`.
+    fn spawn_with(
+        &self,
+        tool: &str,
+        input: Value,
+        halt: Halt,
+    ) -> std::thread::JoinHandle<(Reply, Instant)> {
         let (w, tool) = (self.w.clone(), tool.to_string());
         std::thread::spawn(move || {
-            let r = w.request_blocking(move |st| tools::route(st, &tool, input, Halt::new()));
+            let r = w.request_blocking(move |st| tools::route(st, &tool, input, halt));
             (r, Instant::now())
         })
     }
@@ -380,7 +391,7 @@ fn a_check_merges_what_it_cached() {
 fn a_change_during_a_check_marks_it_stale() {
     let f = fx(2);
     f.call("define", json!({"source": REFL})).unwrap();
-    check_time(&f, 3);
+    check_time(&f, 5);
     let checking = f.spawn("check", slow_check());
     f.running(1);
     // Its own check runs inline and writes the image's cache while the slow one runs.
@@ -449,9 +460,18 @@ const SORT: &str = "(data (List a) (Nil) (Cons a (List a)))
 fn adequacy_runs_in_the_pool_and_is_cached() {
     let f = fx(2);
     f.call("define", json!({"source": SORT})).unwrap();
-    let r = f
-        .call("check", json!({"name": "sort", "adequacy": true}))
-        .unwrap();
+    // Routed as the server routes it: it must hand its work to the pool, not answer at once.
+    let r = f.w.request_blocking(|st| {
+        let input = json!({"name": "sort", "adequacy": true});
+        match tools::route(st, "check", input, Halt::new()) {
+            Answer::Later(work) => Answer::Later(work),
+            Answer::Now(r) => Answer::Now(Err(vec![Diagnostic::new(
+                "test",
+                format!("adequacy answered on the worker: {r:?}"),
+            )])),
+        }
+    });
+    let r = r.unwrap();
     assert!(r["adequacy"]["score"]["run"].as_u64().unwrap() >= 1, "{r}");
     let rows =
         f.w.call_blocking(|st| Ok(json!(st.cb.cache_rows().unwrap().adequacy.len())))
@@ -463,19 +483,22 @@ fn adequacy_runs_in_the_pool_and_is_cached() {
 fn a_queued_check_cancelled_before_its_turn_never_runs() {
     let f = fx(1);
     f.call("define", json!({"source": REFL})).unwrap();
-    let first = f.spawn("eval", slow("1", 3000));
+    // Were the check to run, it would soon finish and cache an exhaustive pass.
+    check_time(&f, 1);
+    // Holds the only slot far longer than the test needs; halted once the check is cancelled.
+    let busy = Halt::new();
+    let first = f.spawn_with("eval", slow("1", 10000), busy.clone());
     f.running(1);
     let h = Halt::new();
-    let (w, hh) = (f.w.clone(), h.clone());
-    let t = std::thread::spawn(move || {
-        w.request_blocking(move |st| tools::route(st, "check", slow_check(), hh))
-    });
+    let t = f.spawn_with("check", slow_check(), h.clone());
     f.until("the check to queue", |_, q, _| q == 1);
     h.request();
-    let ds = t.join().unwrap().unwrap_err();
+    let ds = t.join().unwrap().0.unwrap_err();
     assert_eq!(ds[0].code, "check.cancelled");
     assert!(ds[0].message.contains("before it started"), "{ds:#?}");
-    first.join().unwrap().0.unwrap();
+    busy.request();
+    let ds = first.join().unwrap().0.unwrap_err();
+    assert_eq!(ds[0].code, "eval.cancelled", "{ds:#?}");
     // It never ran: nothing exhaustive was cached.
     let rows =
         f.w.call_blocking(|st| {

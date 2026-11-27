@@ -741,7 +741,12 @@ impl CheckJob {
 /// ([`alang_check::absorb`]), keeping the stronger evidence where another check wrote the same
 /// row meanwhile. The reply describes the codebase as of the request's arrival: it has
 /// `"stale": true` when the codebase changed meanwhile, and `notes` (`internal` diagnostics)
-/// when the merge found a counterexample contradicting a concurrent pass.
+/// when the merge found a counterexample contradicting a concurrent pass (an error reply gets
+/// those notes appended).
+///
+/// Known costs: the snapshot (SQLite's backup) is taken here, on the worker, in time
+/// proportional to the image's size; and each queued check holds its in-memory copy of the
+/// image until it gets a slot. There is deliberately no cache-only fast path.
 pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
     let job = match check_job(st, p) {
         Ok(j) => j,
@@ -772,11 +777,19 @@ pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
         if reply.is_err() && delta.is_empty() {
             return Done::Reply(reply);
         }
-        // The merge does not call `st.changed()`: cache rows touch neither the expansion
-        // cache nor debug sessions.
+        // An `Ok` reply with nothing to merge still goes back to the worker, only to compute
+        // `stale` (the generation lives there): do not turn it into a `Done::Reply`. The merge
+        // does not call `st.changed()`: cache rows touch neither the expansion cache nor debug
+        // sessions.
         Done::OnWorker(Box::new(move |st| {
             let notes = alang_check::absorb(&mut st.cb, &delta).map_err(one)?;
-            let mut out = reply?;
+            let mut out = match reply {
+                Ok(out) => out,
+                Err(mut ds) => {
+                    ds.extend(notes);
+                    return Err(ds);
+                }
+            };
             if st.generation != at {
                 out["stale"] = json!(true);
             }

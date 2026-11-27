@@ -625,6 +625,67 @@ fn write_file_matches_the_interpreter() {
 }
 
 #[test]
+fn read_file_bytes_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let d = io_dir("rfb");
+    std::fs::write(d.join("ok.txt"), "héllo\n").unwrap();
+    std::fs::write(d.join("bad.txt"), [0xff, 0x00]).unwrap();
+    std::fs::write(d.join("empty.txt"), "").unwrap();
+    let p = |f: &str| d.join(f).to_str().unwrap().to_string();
+    let nul = "(string-append \"a\" (char->string (int->char 0)))";
+    let cases = [
+        format!("{:?}", p("ok.txt")),
+        format!("{:?}", p("missing.txt")),
+        format!("{:?}", p("bad.txt")),
+        format!("{:?}", p("empty.txt")),
+        format!("{:?}", d.to_str().unwrap()),
+        format!("{:?}", format!("{}/x", p("ok.txt"))),
+        nul.to_string(),
+    ];
+    let binds: String = cases
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("(b{i} (println (show (read-file-bytes {c}))))"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let src = format!("(def main (fn () (let ({binds}) unit)))");
+    let out = same_output(&src);
+    let enotdir = std::io::Error::from_raw_os_error(20).to_string();
+    let want = format!(
+        "(Ok #x\"68c3a96c6c6f0a\")\n(Err (NotFound))\n(Ok #x\"ff00\")\n(Ok #x\"\")\n(Err (IsDirectory))\n\
+         (Err (Other {enotdir:?}))\n(Err (Other \"file name contained an unexpected NUL byte\"))\n"
+    );
+    assert_eq!(out, want);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn write_file_bytes_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let d = io_dir("wfb");
+    let f = d.join("out.bin").to_str().unwrap().to_string();
+    let nul = "(string-append \"a\" (char->string (int->char 0)))";
+    let src = format!(
+        "(def main (fn () (let ((a (println (show (write-file-bytes {f:?} #x\"00ff0a\")))) \
+         (b (println (show (read-file-bytes {f:?})))) (c (println (show (write-file-bytes {f:?} #x\"61\")))) \
+         (g (println (show (read-file-bytes {f:?})))) \
+         (e (println (show (write-file-bytes {:?} #x\"\")))) (n (println (show (write-file-bytes {nul} #x\"\"))))) unit)))",
+        d.to_str().unwrap()
+    );
+    let out = same_output(&src);
+    assert_eq!(
+        out,
+        "(Ok unit)\n(Ok #x\"00ff0a\")\n(Ok unit)\n(Ok #x\"61\")\n(Err (IsDirectory))\n\
+         (Err (Other \"file name contained an unexpected NUL byte\"))\n"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn list_dir_and_file_info_match_the_interpreter() {
     if !have_clang() {
         return;

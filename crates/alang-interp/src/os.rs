@@ -33,18 +33,28 @@ fn utf8(bytes: Vec<u8>) -> Result<String, IoErr> {
 }
 
 pub fn read_file(path: &str) -> Result<String, IoErr> {
-    utf8(std::fs::read(path)?)
+    utf8(read_file_bytes(path)?)
+}
+
+/// A NUL in `path` is `(Other "file name contained an unexpected NUL byte")`, from std.
+pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, IoErr> {
+    Ok(std::fs::read(path)?)
 }
 
 /// Creates or truncates `path` (or appends to it) and writes `s`.
 pub fn write_file(path: &str, s: &str, append: bool) -> Result<(), IoErr> {
+    write_file_bytes(path, s.as_bytes(), append)
+}
+
+/// Creates or truncates `path` (or appends to it) and writes `b`.
+pub fn write_file_bytes(path: &str, b: &[u8], append: bool) -> Result<(), IoErr> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .append(append)
         .truncate(!append)
         .open(path)?;
-    f.write_all(s.as_bytes())?;
+    f.write_all(b)?;
     Ok(())
 }
 

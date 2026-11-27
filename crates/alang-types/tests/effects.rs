@@ -215,6 +215,8 @@ const BUILTIN_ROWS: &[(&str, &[&str])] = &[
     ("read-line", &["io", "exn"]),
     ("read-file", &["io", "exn"]),
     ("write-file", &["io", "exn"]),
+    ("read-file-bytes", &["io", "exn"]),
+    ("write-file-bytes", &["io", "exn"]),
     ("append-file", &["io", "exn"]),
     ("list-dir", &["io", "exn"]),
     ("file-info", &["io", "exn"]),

@@ -3237,39 +3237,57 @@ static W io_err(int32_t fid, int e) {
 }
 #define NUL_PATH "file name contained an unexpected NUL byte"
 
-W rt_p_read_file(int32_t fid, W p) {
-    yield_point(fid);
+/* read-file, or read-file-bytes when `raw`: the same request, without the UTF-8 check. */
+static W read_file(int32_t fid, W p, int raw) {
     Str *path = want_str(fid, p);
     if (has_nul(path)) return io_other(fid, NUL_PATH);
     pthread_mutex_lock(&out_mx);
     out_flush(); /* output so far is visible before a read that may block (a fifo, a terminal) */
     pthread_mutex_unlock(&out_mx);
     Req q = { .kind = REQ_READ_FILE, .path = path->b };
-    pool_run(&q, "read-file", fid);
+    pool_run(&q, raw ? "read-file-bytes" : "read-file", fid);
     if (q.oom) { free(q.buf); OOM(fid); }
+    const char *b = q.buf ? q.buf : "";
     W r;
     if (q.err) r = io_err(fid, q.err);
-    else if (!valid_utf8((const unsigned char *)(q.buf ? q.buf : ""), q.len)) r = io_other(fid, "invalid utf-8");
-    else r = mk_ctor1(fid, P_OK, mk_str(fid, q.buf ? q.buf : "", (int64_t)q.len));
+    else if (raw) r = mk_ctor1(fid, P_OK, mk_bytes(fid, b, (int64_t)q.len));
+    else if (!valid_utf8((const unsigned char *)b, q.len)) r = io_other(fid, "invalid utf-8");
+    else r = mk_ctor1(fid, P_OK, mk_str(fid, b, (int64_t)q.len));
     free(q.buf);
     return r;
 }
-static W write_file(int32_t fid, W p, W s, int append) {
-    Str *path = want_str(fid, p), *x = want_str(fid, s);
+W rt_p_read_file(int32_t fid, W p) {
+    yield_point(fid);
+    return read_file(fid, p, 0);
+}
+W rt_p_read_file_bytes(int32_t fid, W p) {
+    yield_point(fid);
+    return read_file(fid, p, 1);
+}
+/* Writes d[0..n): `d` is borrowed from a String or Bytes the parked task's frame keeps alive. */
+static W write_file(int32_t fid, W p, const void *d, int64_t n, int append, const char *what) {
+    Str *path = want_str(fid, p);
     if (has_nul(path)) return io_other(fid, NUL_PATH);
-    Req q = { .kind = append ? REQ_APPEND : REQ_WRITE, .path = path->b, .data = x->b, .dlen = (size_t)x->len };
-    pool_run(&q, append ? "append-file" : "write-file", fid);
+    Req q = { .kind = append ? REQ_APPEND : REQ_WRITE, .path = path->b, .data = d, .dlen = (size_t)n };
+    pool_run(&q, what, fid);
     if (q.err == -1) return io_other(fid, "failed to write whole buffer");
     if (q.err) return io_err(fid, q.err);
     return mk_ctor1(fid, P_OK, UNIT);
 }
 W rt_p_write_file(int32_t fid, W p, W s) {
     yield_point(fid);
-    return write_file(fid, p, s, 0);
+    Str *x = want_str(fid, s);
+    return write_file(fid, p, x->b, x->len, 0, "write-file");
 }
 W rt_p_append_file(int32_t fid, W p, W s) {
     yield_point(fid);
-    return write_file(fid, p, s, 1);
+    Str *x = want_str(fid, s);
+    return write_file(fid, p, x->b, x->len, 1, "append-file");
+}
+W rt_p_write_file_bytes(int32_t fid, W p, W b) {
+    yield_point(fid);
+    Byt *x = want_bytes(fid, b);
+    return write_file(fid, p, x->b, x->len, 0, "write-file-bytes");
 }
 static int cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 W rt_p_list_dir(int32_t fid, W p) {

@@ -176,6 +176,8 @@ pub enum Prim {
     ReadLine,
     ReadFile,
     WriteFile,
+    ReadFileBytes,
+    WriteFileBytes,
     AppendFile,
     ListDir,
     FileInfo,

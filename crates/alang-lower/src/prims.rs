@@ -87,6 +87,8 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("read-line", Prim::ReadLine, 1),
     ("read-file", Prim::ReadFile, 1),
     ("write-file", Prim::WriteFile, 2),
+    ("read-file-bytes", Prim::ReadFileBytes, 1),
+    ("write-file-bytes", Prim::WriteFileBytes, 2),
     ("append-file", Prim::AppendFile, 2),
     ("list-dir", Prim::ListDir, 1),
     ("file-info", Prim::FileInfo, 1),
@@ -148,6 +150,8 @@ impl Prim {
                 | ReadLine
                 | ReadFile
                 | WriteFile
+                | ReadFileBytes
+                | WriteFileBytes
                 | AppendFile
                 | ListDir
                 | FileInfo
@@ -181,6 +185,8 @@ impl Prim {
                 | ReadLine
                 | ReadFile
                 | WriteFile
+                | ReadFileBytes
+                | WriteFileBytes
                 | AppendFile
                 | ListDir
                 | FileInfo

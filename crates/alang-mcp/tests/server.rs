@@ -454,6 +454,7 @@ fn builtin_types_shown_are_their_real_types() {
             "race",
             "random-seed",
             "read-file",
+            "read-file-bytes",
             "read-line",
             "sleep",
             "spawn",
@@ -461,6 +462,7 @@ fn builtin_types_shown_are_their_real_types() {
             "timeout",
             "wall-ms",
             "write-file",
+            "write-file-bytes",
         ]
     );
     let dir = std::env::temp_dir().join(format!("alang-mcp-builtin-types-{}", std::process::id()));

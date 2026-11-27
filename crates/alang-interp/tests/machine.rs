@@ -405,6 +405,63 @@ fn write_and_append_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `read-file-bytes` and `write-file-bytes` are `read-file` and `write-file` without UTF-8: the
+/// same IoError mapping and NUL-in-path rule, and writing creates or truncates.
+#[test]
+fn bytes_file_io() {
+    let dir = std::env::temp_dir().join(format!("alang-rfb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("out.bin");
+    let p = f.to_str().unwrap();
+    assert_eq!(
+        val(
+            "",
+            &format!(
+                r#"(let ((w (write-file-bytes {p:?} #x"00ff0a"))) (Pair w (read-file-bytes {p:?})))"#
+            )
+        ),
+        r#"(Pair (Ok unit) (Ok #x"00ff0a"))"#
+    );
+    assert_eq!(std::fs::read(&f).unwrap(), [0x00, 0xff, 0x0a]);
+    assert_eq!(
+        val("", &format!(r#"(write-file-bytes {p:?} #x"61")"#)),
+        "(Ok unit)"
+    );
+    assert_eq!(std::fs::read(&f).unwrap(), [0x61]);
+    let bad = dir.join("bad.txt");
+    std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+    let b = bad.to_str().unwrap();
+    assert_eq!(
+        val("", &format!("(read-file-bytes {b:?})")),
+        r#"(Ok #x"fffe")"#
+    );
+    assert_eq!(
+        val("", &format!("(read-file {b:?})")),
+        "(Err (Other \"invalid utf-8\"))"
+    );
+    assert_eq!(
+        val("", "(read-file-bytes \"/nonexistent/alang\")"),
+        "(Err (NotFound))"
+    );
+    let d = dir.to_str().unwrap();
+    assert_eq!(
+        val("", &format!("(read-file-bytes {d:?})")),
+        "(Err (IsDirectory))"
+    );
+    assert_eq!(
+        val("", &format!(r#"(write-file-bytes {d:?} #x"")"#)),
+        "(Err (IsDirectory))"
+    );
+    let nul = "(string-append \"a\" (char->string (int->char 0)))";
+    let nul_err = "(Err (Other \"file name contained an unexpected NUL byte\"))";
+    assert_eq!(val("", &format!("(read-file-bytes {nul})")), nul_err);
+    assert_eq!(
+        val("", &format!(r#"(write-file-bytes {nul} #x"00")"#)),
+        nul_err
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn list_dir_and_file_info() {
     let dir = std::env::temp_dir().join(format!("alang-ld-{}", std::process::id()));

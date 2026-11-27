@@ -38,6 +38,7 @@
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define ALANG_ASAN 1
+#include <sanitizer/asan_interface.h>
 #include <sanitizer/common_interface_defs.h>
 #endif
 #endif
@@ -970,8 +971,12 @@ struct Task {
     ContO *_Atomic drops;  /* dropped continuations to unwind at its next drop point (H29) */
     ContO *drops_tail;
 };
-#if defined(__APPLE__) && defined(__LP64__) && !defined(ALANG_ASAN) /* ASan adds stack bounds */
+#if defined(__APPLE__) && defined(__LP64__)
+#ifdef ALANG_ASAN
+_Static_assert(sizeof(Task) <= 320 + 16, "a Task past 320 bytes, plus ASan's stack bounds");
+#else
 _Static_assert(sizeof(Task) <= 320, "a Task past 320 bytes makes spawning measurably slower (H36)");
+#endif
 #endif
 enum { UNW_NONE, UNW_CANCEL, UNW_FAULT };
 /* Wait queues, each under the lock of what it waits on. */
@@ -1042,6 +1047,9 @@ struct Worker {
 static inline void switch_fiber(void **save, void *to, Fiber *f, int last) {
 #ifdef ALANG_ASAN
     void *fake = NULL;
+    /* A final switch skips its frames' epilogues: their poison is cleared now, since the stack
+     * is pooled and reused. */
+    if (last) __asan_handle_no_return();
     __sanitizer_start_switch_fiber(last ? NULL : &fake, f->asan_lo, f->asan_size);
 #else
     (void)last;
@@ -1074,10 +1082,9 @@ static void asan_thread_stack(Fiber *f) {
     pthread_attr_t a;
     void *lo = NULL;
     size_t n = 0;
-    if (pthread_getattr_np(me, &a) == 0) {
-        pthread_attr_getstack(&a, &lo, &n);
-        pthread_attr_destroy(&a);
-    }
+    if (pthread_getattr_np(me, &a) != 0 || pthread_attr_getstack(&a, &lo, &n) != 0)
+        die(-1, "internal", "cannot read a thread's stack bounds");
+    pthread_attr_destroy(&a);
     f->asan_lo = lo;
     f->asan_size = n;
 #endif

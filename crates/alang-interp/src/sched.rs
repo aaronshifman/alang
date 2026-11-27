@@ -254,6 +254,13 @@ impl Machine<'_, '_, '_> {
                 None => dead.push(key),
             }
         }
+        // Waking in key order keeps a seed's interleaving independent of the map's order.
+        let order = |k: &Key| match *k {
+            Key::Sock(id, d) => (id, d as u8),
+            _ => (u32::MAX, 0),
+        };
+        fds.sort_by_key(|&(_, k)| order(&k));
+        dead.sort_by_key(order);
         (fds, dead)
     }
 

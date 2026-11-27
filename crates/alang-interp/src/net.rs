@@ -186,11 +186,12 @@ mod tests {
 
     #[test]
     fn a_refused_connect_is_refused() {
-        // Bind a port, then free it: nothing listens there.
-        let a = {
-            let l = listen("127.0.0.1:0".parse().unwrap()).unwrap();
-            local_addr(&l).unwrap()
-        };
+        // A port held by a connected socket, which nobody listens on, refuses (macOS lets a
+        // SYN to a bound, non-listening socket time out). The connection is held for the whole
+        // test, so no other socket can take the port.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let a = held.local_addr().unwrap();
         let s = match start_connect(a) {
             Err(e) => return assert_eq!(e, NetErr::Refused),
             Ok(Connect::Done(_)) => panic!("connected to a closed port"),

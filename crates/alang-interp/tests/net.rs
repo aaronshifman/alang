@@ -156,7 +156,8 @@ const ECHO: &str = "\
 (def read-all (fn (c acc) (match (tcp-read c 4096) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok acc) (read-all c (bytes-append acc b)))))))\n\
 (def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))\n\
 (def count-all (fn (c n) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok n) (count-all c (+ n (bytes-length b))))))))\n\
-(def dbl (fn (b n) (if (eq n 0) b (dbl (bytes-append b b) (- n 1)))))\n";
+(def dbl (fn (b n) (if (eq n 0) b (dbl (bytes-append b b) (- n 1)))))\n\
+(def count-last (fn (c n x) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) (Ok (Pair n x)) (count-last c (+ n k) (bytes-get b (- k 1)))))))))\n";
 
 /// Binds `l` to a listener, `c` to a client conn and `sc` to the server side of it.
 const PAIR: &str = "(l (ok (tcp-listen \"127.0.0.1\" 0))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (sc (ok (tcp-accept l)))";
@@ -194,6 +195,17 @@ fn a_large_write_parks_and_keeps_its_progress() {
 }
 
 #[test]
+fn cancelling_a_parked_write_leaves_the_conn_usable() {
+    // The server sleeps before it reads, so the 8 MiB write fills the buffers and parks; the
+    // timeout cancels it. The next write must start from its own first byte (`write_off` was
+    // cleared): the last byte the server sees is its 0x02.
+    seeds(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (u (sleep 400))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (r (timeout 200 (fn () (tcp-write c (dbl #x\"61\" 23))))) (w (tcp-write c #x\"02\")) (h (tcp-shutdown c)) (n (await t))) (Pair r (Pair w (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0))))))))",
+        "(Pair (None) (Pair (Ok unit) (Pair true 2)))",
+    );
+}
+
+#[test]
 fn a_peer_close_reads_as_eof() {
     seeds(
         "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (match (tcp-accept l) ((Ok c) (tcp-close c)) ((Err e) unit))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (tcp-read c 10))))",
@@ -202,15 +214,17 @@ fn a_peer_close_reads_as_eof() {
 }
 
 #[test]
-fn connecting_to_a_closed_port_is_refused() {
+fn connecting_to_a_port_nothing_listens_on_is_refused() {
+    // A port held by a connected socket, which nobody listens on, refuses (macOS lets a SYN
+    // to a bound, non-listening socket time out). Holding the connection keeps the port taken.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
     assert_eq!(
-        value_with(
-            ECHO,
-            "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (p (port-of l)) (u (listener-close l))) (tcp-connect \"127.0.0.1\" p))",
-            0
-        ),
+        value(&format!("(tcp-connect \"127.0.0.1\" {port})")),
         "(Err (Refused))"
     );
+    drop((held, l));
 }
 
 #[test]

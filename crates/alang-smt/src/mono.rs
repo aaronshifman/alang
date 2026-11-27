@@ -1,6 +1,6 @@
 //! The fragment check and monomorphisation (A1–A6): everything a property reaches, checked to be
 //! pure, total and first-order, and rewritten into a small typed first-order IR with one copy of
-//! each function and data type per instance. The IR is what the encoder (Task 3) works from.
+//! each function and data type per instance. The IR is what the encoder (`encode.rs`) works from.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1401,8 +1401,7 @@ const PATH_WIDTH: usize = 200;
 
 /// `path` (an AST path under member `name`), abbreviated past [`PATH_WIDTH`] to the name, its
 /// first 3 and last 3 segments: `name/body/fn-body/then/…/else/else/else`.
-#[doc(hidden)]
-pub fn short_path(name: &str, path: &str) -> String {
+fn short_path(name: &str, path: &str) -> String {
     if path.len() <= PATH_WIDTH {
         return path.to_string();
     }

@@ -47,3 +47,33 @@ pub fn on_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
             .unwrap_or_else(|p| std::panic::resume_unwind(p))
     })
 }
+
+/// A fake z3 that never answers a `check-sat` (A21): a shell script that answers the handshake
+/// and the `@sync` markers, then sleeps on the first query until it is killed. Tests that halt
+/// or time out an attempt use it so that they never depend on a real solver's speed. Written
+/// once per process; returns its absolute path, for `ALANG_SMT` or a solver override.
+#[doc(hidden)]
+pub fn test_slow_solver() -> String {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = std::env::temp_dir().join(format!("alang-slow-z3-{}.sh", std::process::id()));
+        // `exec`, so that killing the solver kills the sleep and closes its pipes at once.
+        let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "Z3 version 9.9.9 - fake"; exit 0; fi
+while IFS= read -r line; do
+  case "$line" in
+    *'(get-info :name)'*) echo '(:name "Z3")';;
+    *'(get-info :version)'*) echo '(:version "9.9.9")';;
+    *'(check-sat)'*) exec sleep 600;;
+    *'(echo "@sync")'*) echo '@sync';;
+  esac
+done
+"#;
+        std::fs::write(&path, script).expect("the slow solver's script is written");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("the slow solver's script is made executable");
+        path.to_str().expect("a UTF-8 temp path").to_string()
+    })
+    .clone()
+}

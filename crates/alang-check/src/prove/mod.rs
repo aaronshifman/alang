@@ -133,6 +133,9 @@ pub(crate) struct Prover {
 /// The reason of an attempt cut short by the call's halt: a `timeout` proof, never cached.
 pub(crate) const CANCELLED: &str = "cancelled";
 
+/// The reason of an attempt the call had no time left for (A17): a `timeout` proof, never cached.
+pub(crate) const CALL_OUT_OF_TIME: &str = "out of time for this call";
+
 /// What one attempt gave.
 #[derive(Debug)]
 pub(crate) enum Attempt {
@@ -296,7 +299,7 @@ impl Prover {
             .map_or(deadline, |t| t.min(deadline));
         let remaining = || until.saturating_duration_since(Instant::now());
         if remaining().is_zero() {
-            return Attempt::Timeout("out of time for this call".into());
+            return Attempt::Timeout(CALL_OUT_OF_TIME.into());
         }
         let enc = encode::encode(
             &prog,

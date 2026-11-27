@@ -177,7 +177,7 @@ const ROWS: &[&str] = &[
     "(Pair (Cons #\\z (Nil)) (Some unit))",
     "(Cons (Pair -4611686018427387904 #\\\u{10FFFF}) (Nil))",
     "(Node 1 (FCons (Node 2 (FNil)) (FNil)))",
-    // division under definedness (Task 5b's rows): std's gcd, abs and a guarded division
+    // division under definedness (S-6): std's gcd, abs and a guarded division
     "(gcd 12 18)",
     "(gcd -12 18)",
     "(gcd 12 -18)",

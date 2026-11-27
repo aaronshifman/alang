@@ -9,13 +9,9 @@ use alang_check::{CheckConfig, Scope, Status, check};
 use alang_interp::{Config, Halt};
 use alang_store::{Codebase, MemberRef};
 
-/// False, at a = 2147483647, b = 2147483629 (their product is the 62-bit semiprime), but
-/// sampling never finds that: to refute it the solver must factor, and z3 takes over a minute.
-/// The tests that halt an attempt on it depend on z3 being that slow (as do three in
-/// alang-mcp's tests/prove.rs); a z3 that factors it quickly would refute it first.
-const HARD: &str = "(law no-factors (fn (a b)
-  (not (if (< 1 a) (if (< 1 b) (if (< a 4294967296) (if (< b 4294967296)
-    (eq (* a b) 4611685975477714963) false) false) false) false))))";
+/// True and easily proved, but the tests that halt an attempt on it prove with
+/// `alang_smt::test_slow_solver`, whose queries never answer: the halt always lands in one.
+const SLOW: &str = "(law times-zero (fn (n) (eq (* n 0) 0)))";
 
 const EASY: &str = "(law adds-zero (fn (n) (eq (+ n 0) n)))";
 
@@ -36,6 +32,16 @@ fn member(c: &Codebase, name: &str) -> MemberRef {
 
 /// A check that proves with a minute for each property, halted by `halt`.
 fn cfg(halt: &Halt) -> CheckConfig {
+    cfg_with(halt, None)
+}
+
+/// [`cfg`], with the slow solver.
+fn slow(halt: &Halt) -> CheckConfig {
+    cfg_with(halt, Some(alang_smt::test_slow_solver()))
+}
+
+/// [`cfg`], with `solver` as the solver override.
+fn cfg_with(halt: &Halt, solver: Option<String>) -> CheckConfig {
     CheckConfig {
         time: Duration::from_secs(120),
         trial: Config {
@@ -45,6 +51,7 @@ fn cfg(halt: &Halt) -> CheckConfig {
         },
         prove: Some(ProveConfig {
             time: Duration::from_secs(60),
+            solver,
             ..ProveConfig::default()
         }),
         ..CheckConfig::default()
@@ -53,10 +60,7 @@ fn cfg(halt: &Halt) -> CheckConfig {
 
 #[test]
 fn a_halted_prove_returns_promptly_and_stores_no_proof() {
-    if alang_smt::test_solver().is_none() {
-        return;
-    }
-    let mut c = cb(HARD);
+    let mut c = cb(SLOW);
     // Sampled first, without proving, so that the halt below lands in the solver query.
     let plain = CheckConfig {
         time: Duration::from_secs(60),
@@ -72,7 +76,7 @@ fn a_halted_prove_returns_promptly_and_stores_no_proof() {
         later.request();
     });
     let start = Instant::now();
-    let rs = check(&mut c, &Scope::All, &cfg(&h)).unwrap();
+    let rs = check(&mut c, &Scope::All, &slow(&h)).unwrap();
     let took = start.elapsed();
     halter.join().unwrap();
     assert!(took < Duration::from_secs(10), "took {took:?}");
@@ -84,7 +88,7 @@ fn a_halted_prove_returns_promptly_and_stores_no_proof() {
     assert_eq!(proof.status, ProofStatus::Timeout, "{proof:?}");
     assert_eq!(proof.reason.as_deref(), Some("cancelled"), "{proof:?}");
     assert_eq!(
-        c.proof_record(member(&c, "no-factors"), None).unwrap(),
+        c.proof_record(member(&c, "times-zero"), None).unwrap(),
         None
     );
     assert_eq!(c.cache_rows().unwrap(), before);
@@ -130,13 +134,10 @@ fn a_prove_halted_before_it_starts_attempts_nothing() {
 
 #[test]
 fn a_halt_between_properties_leaves_the_rest_unchecked_and_unproved() {
-    if alang_smt::test_solver().is_none() {
-        return;
-    }
-    // Nothing cached: the hard law is sampled and then attempted until the halt; the easy one,
+    // Nothing cached: the slow law is sampled and then attempted until the halt; the easy one,
     // after it, is never run.
     let mut c = cb(&format!(
-        "{HARD}\n(law z-adds-zero (fn (n) (eq (+ n 0) n)))"
+        "{SLOW}\n(law z-adds-zero (fn (n) (eq (+ n 0) n)))"
     ));
     let h = Halt::new();
     let later = h.clone();
@@ -145,7 +146,7 @@ fn a_halt_between_properties_leaves_the_rest_unchecked_and_unproved() {
         later.request();
     });
     let start = Instant::now();
-    let rs = check(&mut c, &Scope::All, &cfg(&h)).unwrap();
+    let rs = check(&mut c, &Scope::All, &slow(&h)).unwrap();
     let took = start.elapsed();
     halter.join().unwrap();
     assert!(took < Duration::from_secs(15), "took {took:?}");
@@ -158,7 +159,7 @@ fn a_halt_between_properties_leaves_the_rest_unchecked_and_unproved() {
     }
     let easy = rs.iter().find(|r| r.property == "z-adds-zero").unwrap();
     assert_eq!(easy.status, Status::Unchecked, "{easy:#?}");
-    for name in ["no-factors", "z-adds-zero"] {
+    for name in ["times-zero", "z-adds-zero"] {
         assert_eq!(c.proof_record(member(&c, name), None).unwrap(), None);
     }
 }

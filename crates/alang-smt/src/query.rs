@@ -43,7 +43,7 @@ pub struct Obligation {
     pub query: Query,
 }
 
-/// The definedness obligations of `p`'s division sites, in site order (A1, Task 5b).
+/// The definedness obligations of `p`'s division sites, in site order (A1).
 ///
 /// Site `s` in body `B` (its function's body over that function's parameters `|p0|…`, or the
 /// property's over its inputs `|x0|…`, declared free and valid) asks `Z_s(B)`: "evaluating `B`

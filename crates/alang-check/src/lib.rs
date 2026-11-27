@@ -27,3 +27,7 @@ pub use prove::{Proof, ProofStatus, ProveConfig};
 pub use replay::{Replay, replay};
 pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, Warning, cached, cached_all, check};
 pub use val::Val;
+
+// Proving runs mono and the encoder on `alang_smt::STACK`-sized threads and the interpreter on
+// `RUN_STACK`-sized ones; alang-smt repeats the size, so the two must stay equal.
+const _: () = assert!(alang_smt::STACK == alang_interp::RUN_STACK);

@@ -502,7 +502,10 @@ pub struct CheckParams {
     /// first-order Int/Bool/Char/data code, with structural induction. A property that can't
     /// be proved keeps its sampled evidence. Each result then has `proof`: `status` (proved,
     /// refuted, unknown, timeout, not_attempted or no_solver), with `method`, `solver`,
-    /// `assumptions` (assume-total names it rests on) and `reason` where they apply. A proof is
+    /// `assumptions` (assume-total names it rests on) and `reason` where they apply.
+    /// `not_attempted`: `reason` names the first construct outside the fragment; `unknown`: the
+    /// solver could not decide; `timeout`: out of time (`cancelled` when halted). A
+    /// `check.smt_mismatch` warning is an alang bug: the sampled evidence stands. A proof is
     /// cached; a proved pass has `evidence: "proved"`. Does not apply to `adequacy`. Default
     /// false.
     #[serde(default, skip_serializing_if = "Option::is_none")]

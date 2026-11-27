@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use alang_store::{Assumption, Codebase, EvalContext, MemberRef, PropInfo};
 use alang_syntax::Diagnostic;
 
-use super::{Attempt, CANCELLED, Proof, ProofStatus, Prover, inputs_text, proof_of};
+use super::{
+    Attempt, CALL_OUT_OF_TIME, CANCELLED, Proof, ProofStatus, Prover, inputs_text, proof_of,
+};
 use crate::evidence::Evidence;
 use crate::generate::Gen;
 use crate::proofcache;
@@ -18,9 +20,6 @@ use crate::smtval::CtorNames;
 use crate::val::{Val, args_json};
 
 pub(crate) const SMT_MISMATCH: &str = "check.smt_mismatch";
-
-/// The reason of an attempt the call had no time left for (A17).
-const CALL_OUT_OF_TIME: &str = "out of time for this call";
 
 /// One `check` call's proving: its solver, and the constructor names its models are read with.
 pub(crate) struct Proving {
@@ -210,10 +209,10 @@ impl Attempting<'_> {
         self.finish(cb, r, proof)
     }
 
-    /// `r` with `proof`. Another solver's proof is forgotten when this attempt says it fails
-    /// (A15): unknown, refuted, a mismatch, or the solver's own timeout. It is kept when the
-    /// attempt says nothing about it: not attempted, no solver, or cut short by the call (its
-    /// deadline or its halt).
+    /// `r` with `proof`. Another solver's proof (A15) is kept only when this attempt proves it
+    /// again, finds no solver, or is cut short by the call (its deadline or its halt); any other
+    /// outcome forgets it: unknown, refuted, a mismatch, the solver's own timeout, or not
+    /// attempted (say, a definedness obligation the running solver cannot discharge).
     fn finish(
         &self,
         cb: &mut Codebase,
@@ -223,9 +222,9 @@ impl Attempting<'_> {
         let cut_short = matches!(proof.reason.as_deref(), Some(CALL_OUT_OF_TIME | CANCELLED))
             || self.deadline.saturating_duration_since(Instant::now()) < NEAR_DEADLINE;
         let fails = match proof.status {
-            ProofStatus::Unknown | ProofStatus::Refuted => true,
+            ProofStatus::Proved | ProofStatus::NoSolver => false,
             ProofStatus::Timeout => !cut_short,
-            ProofStatus::Proved | ProofStatus::NotAttempted | ProofStatus::NoSolver => false,
+            ProofStatus::Unknown | ProofStatus::Refuted | ProofStatus::NotAttempted => true,
         };
         if self.relabel && fails {
             cb.forget_proof(self.p.member, self.implementation)?;

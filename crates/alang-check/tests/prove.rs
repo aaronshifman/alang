@@ -523,7 +523,7 @@ fn a_false_law_the_plain_query_misses_is_never_proved() {
     }
 }
 
-// ---- proving inside `check` (Task 7): evidence, caching, assumptions, invalidation ----
+// ---- proving inside `check`: evidence, caching, assumptions, invalidation ----
 
 /// A `check` with proving: a generous call budget, `t` per property.
 fn prove_cfg(t: Duration) -> CheckConfig {
@@ -951,6 +951,55 @@ fn a_proof_by_another_solver_is_proved_again() {
         "{rrr:?}"
     );
     assert!(c.proof_record(rr, None).unwrap().is_none());
+}
+
+#[test]
+fn a_proof_by_another_solver_not_attempted_now_is_forgotten() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // Sampling never reaches the zero divisor; the running solver finds it (A1), so the law
+    // is not attempted, and another solver's proof of it is forgotten (A15).
+    let mut c = cb("(law rare-div (fn (n) (eq (if (eq n 12345678) (/ 1 (- n 12345678)) 0) 0)))");
+    alang_check::check(&mut c, &Scope::All, &Default::default()).unwrap();
+    let m = member(&c, "rare-div");
+    let old = alang_store::ProofRecord {
+        prop: m,
+        implementation: None,
+        method: "smt".into(),
+        solver: "z3 0.0.1".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+    };
+    c.record_proof(&old).unwrap();
+    // With no solver to compare it with, the proof stands.
+    let none = CheckConfig {
+        prove: Some(ProveConfig {
+            solver: Some("none".into()),
+            ..ProveConfig::default()
+        }),
+        ..prove_cfg(Duration::from_secs(20))
+    };
+    let r = named(&mut c, "rare-div", &none);
+    assert_eq!(
+        r.proof.as_ref().unwrap().status,
+        ProofStatus::Proved,
+        "{r:?}"
+    );
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert!(c.proof_record(m, None).unwrap().is_some());
+    let r = named(&mut c, "rare-div", &prove_cfg(Duration::from_secs(20)));
+    let p = r.proof.as_ref().unwrap();
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{r:?}");
+    assert!(
+        p.reason
+            .as_deref()
+            .unwrap()
+            .starts_with("possible division by zero at rare-div"),
+        "{r:?}"
+    );
+    assert_eq!(r.evidence, Some(Evidence::Sampled), "{r:?}");
+    assert!(c.proof_record(m, None).unwrap().is_none());
 }
 
 #[test]

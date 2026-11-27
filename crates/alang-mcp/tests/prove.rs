@@ -1,7 +1,9 @@
-//! MCP `check` with `prove` (V5 Task 8, spec §7): proving runs in the pool on a snapshot, like
+//! MCP `check` with `prove` (V5, spec §7): proving runs in the pool on a snapshot, like
 //! any check (C5b), and the proofs it records or forgets merge back into the image.
 //!
 //! Solver tests begin `let Some(_) = alang_smt::test_solver() else { return };` (A21).
+//! Tests that need a slow attempt prove with `alang_smt::test_slow_solver` instead, which never
+//! answers: they need no real solver, and never depend on its speed.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -131,20 +133,24 @@ fn only(r: &Value) -> Value {
 
 const EASY: &str = "(law adds-zero (fn (n) (eq (+ n 0) n)))";
 
-/// False, at a = 2147483647, b = 2147483629 (their product is the 62-bit semiprime), but
-/// sampling never finds that: to refute it the solver must factor, and z3 takes over a minute
-/// (as in alang-check's halt_prove). Three tests depend on z3 being that slow:
-/// `a_slow_prove_does_not_block_a_concurrent_view`, `a_cancelled_prove_says_so_and_caches_no_proof`
-/// and `a_proof_forgotten_on_the_snapshot_is_forgotten_in_the_image`. A z3 that factors it
-/// quickly would refute it there instead.
-const HARD: &str = "(law no-factors (fn (a b)
-  (not (if (< 1 a) (if (< 1 b) (if (< a 4294967296) (if (< b 4294967296)
-    (eq (* a b) 4611685975477714963) false) false) false) false))))";
+/// True and easily proved, but the tests that need a slow attempt prove it with
+/// [`hanging`]'s solver, which never answers (as in alang-check's halt_prove).
+const SLOW: &str = "(law times-zero (fn (n) (eq (* n 0) 0)))";
 
 /// Proving with a minute for each property (each still capped by the call's budget).
 fn slow_prove() -> Option<ProveConfig> {
     Some(ProveConfig {
         time: Duration::from_secs(60),
+        ..ProveConfig::default()
+    })
+}
+
+/// Proving with `time` for each property, by `alang_smt::test_slow_solver`: every query
+/// waits until the solver is killed (its timeout, the call's deadline, or a halt).
+fn hanging(time: Duration) -> Option<ProveConfig> {
+    Some(ProveConfig {
+        time,
+        solver: Some(alang_smt::test_slow_solver()),
         ..ProveConfig::default()
     })
 }
@@ -217,15 +223,12 @@ fn prove_does_not_apply_to_adequacy() {
 
 #[test]
 fn a_slow_prove_does_not_block_a_concurrent_view() {
-    let Some(_) = alang_smt::test_solver() else {
-        return;
-    };
     let f = fx(2);
-    f.call("define", json!({"source": format!("(def x 1)\n{HARD}")}))
+    f.call("define", json!({"source": format!("(def x 1)\n{SLOW}")}))
         .unwrap();
-    f.budgets(3, slow_prove());
+    f.budgets(3, hanging(Duration::from_secs(60)));
     let start = Instant::now();
-    let proving = f.spawn("check", json!({"name": "no-factors", "prove": true}));
+    let proving = f.spawn("check", json!({"name": "times-zero", "prove": true}));
     f.running(1);
     // Sampling is quick; give the attempt time to reach the solver.
     std::thread::sleep(Duration::from_millis(500));
@@ -246,24 +249,21 @@ fn a_slow_prove_does_not_block_a_concurrent_view() {
         "{r}"
     );
     assert!(r.get("cancelled").is_none(), "{r}");
-    assert_eq!(f.proof_row("no-factors"), None);
+    assert_eq!(f.proof_row("times-zero"), None);
 }
 
 #[test]
 fn a_cancelled_prove_says_so_and_caches_no_proof() {
-    let Some(_) = alang_smt::test_solver() else {
-        return;
-    };
     let f = fx(1);
     // A long budget for define's own check too, so that its sampled pass is surely cached:
     // the prove below then needs no re-run, and the halt lands in the solver.
-    f.budgets(30, slow_prove());
-    let d = f.call("define", json!({"source": HARD})).unwrap();
+    f.budgets(30, hanging(Duration::from_secs(60)));
+    let d = f.call("define", json!({"source": SLOW})).unwrap();
     assert_eq!(d["checks"][0]["status"], "passed", "{d}");
     let h = Halt::new();
     let t = f.spawn_with(
         "check",
-        json!({"name": "no-factors", "prove": true}),
+        json!({"name": "times-zero", "prove": true}),
         h.clone(),
     );
     f.running(1);
@@ -286,8 +286,8 @@ fn a_cancelled_prove_says_so_and_caches_no_proof() {
         "{r}"
     );
     assert_eq!(c["counterexample"], Value::Null, "{r}");
-    assert_eq!(f.proof_row("no-factors"), None);
-    let plain = only(&f.call("check", json!({"name": "no-factors"})).unwrap());
+    assert_eq!(f.proof_row("times-zero"), None);
+    let plain = only(&f.call("check", json!({"name": "times-zero"})).unwrap());
     assert_eq!(plain["evidence"], "sampled", "{plain}");
     assert!(plain.get("proof").is_none(), "{plain}");
 }
@@ -333,20 +333,17 @@ fn a_later_merged_pass_keeps_a_concurrent_proof() {
 
 #[test]
 fn a_proof_forgotten_on_the_snapshot_is_forgotten_in_the_image() {
-    let Some(_) = alang_smt::test_solver() else {
-        return;
-    };
     let f = fx(1);
-    f.call("define", json!({"source": HARD})).unwrap();
+    f.call("define", json!({"source": SLOW})).unwrap();
     // A valid proof by another solver: `prove` re-proves it with the running one (A15), the
-    // solver gives up after its own 300 ms, and the row is forgotten.
+    // solver runs out of its own 300 ms, and the row is forgotten.
     f.w.call_blocking(|st| {
         let p = st
             .cb
             .props()
             .unwrap()
             .into_iter()
-            .find(|p| p.name == "no-factors")
+            .find(|p| p.name == "times-zero")
             .unwrap();
         st.cb
             .record_proof(&ProofRecord {
@@ -361,23 +358,17 @@ fn a_proof_forgotten_on_the_snapshot_is_forgotten_in_the_image() {
         Ok(Value::Null)
     })
     .unwrap();
-    let shown = only(&f.call("check", json!({"name": "no-factors"})).unwrap());
+    let shown = only(&f.call("check", json!({"name": "times-zero"})).unwrap());
     assert_eq!(shown["evidence"], "proved", "{shown}");
-    f.budgets(
-        30,
-        Some(ProveConfig {
-            time: Duration::from_millis(300),
-            ..ProveConfig::default()
-        }),
-    );
+    f.budgets(30, hanging(Duration::from_millis(300)));
     let r = f
-        .call("check", json!({"name": "no-factors", "prove": true}))
+        .call("check", json!({"name": "times-zero", "prove": true}))
         .unwrap();
     let c = only(&r);
     assert_eq!(c["proof"]["status"], "timeout", "{r}");
     assert_ne!(c["proof"]["reason"], "cancelled", "{r}");
-    assert_eq!(f.proof_row("no-factors"), None, "{r}");
-    let plain = only(&f.call("check", json!({"name": "no-factors"})).unwrap());
+    assert_eq!(f.proof_row("times-zero"), None, "{r}");
+    let plain = only(&f.call("check", json!({"name": "times-zero"})).unwrap());
     assert_eq!(plain["evidence"], "sampled", "{plain}");
 }
 

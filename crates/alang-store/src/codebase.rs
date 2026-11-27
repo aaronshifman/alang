@@ -1512,12 +1512,11 @@ impl Codebase {
         crate::prelude::refuse_late_builtins(&self.conn)
     }
 
-    /// The current names that clash with anything built in since images may have been written
-    /// (B1's built-ins), described (``term `geo.round` ``): what `refuse_late_builtins` refuses,
-    /// plus, `with_libraries`, names under a library's mount, which would refuse the library's
-    /// install.
-    pub fn late_builtin_clashes(&self, with_libraries: bool) -> Result<Vec<String>, Diagnostic> {
-        crate::prelude::late_builtin_clashes(&self.conn, with_libraries)
+    /// Every current name, libraries' included, that clashes with anything built in since
+    /// images may have been written (B1's built-ins), described (``term `geo.round` (ends in
+    /// `round`)``, `` … in library `lib.geo` ``): what `refuse_late_builtins` refuses.
+    pub fn late_builtin_clashes(&self) -> Result<Vec<String>, Diagnostic> {
+        crate::prelude::late_builtin_clashes(&self.conn)
     }
 
     pub fn open_in_memory() -> Result<Codebase, Diagnostic> {

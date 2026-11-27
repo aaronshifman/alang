@@ -855,18 +855,22 @@ fn migrate_refuses_namespaced_names_that_end_in_a_builtin() {
     let msg = prelude_conflict(&d, &old);
     assert!(
         msg.contains(
-            "define constructor `geo.Bytes` of `geo.Blob`, term `geo.round`, \
-             operation `fx.log` of `fx.Logger`, law `geo.floor`, which are now built-ins"
+            "define constructor `geo.Bytes` of `geo.Blob` (ends in `Bytes`), \
+             term `geo.round` (ends in `round`), \
+             operation `fx.log` of `fx.Logger` (ends in `log`), \
+             law `geo.floor` (ends in `floor`), which end in a built-in name"
         ),
         "{msg}"
     );
-    assert!(!msg.contains("note") && !msg.contains("lib.std"), "{msg}");
+    assert!(!msg.contains("note"), "{msg}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Replaces the one occurrence of `from` in the bytes of the group named `(kind, name)` with
 /// `to` (the same length), and re-hashes it: every column holding the old hash then holds the
-/// new one. This makes the image an older alang would have written for the patched source.
+/// new one. This makes the image an older alang would have written for the patched source. The
+/// re-hash is needed, not tidiness: loading a group checks its bytes against its hash, so
+/// migrate's up-front check would otherwise fail with `internal` (a corrupt group).
 fn patch_group(c: &rusqlite::Connection, kind: &str, name: &str, from: &[u8], to: &[u8]) {
     assert_eq!(from.len(), to.len());
     let (hash, bytes): (Vec<u8>, Vec<u8>) = c
@@ -973,5 +977,112 @@ fn migrate_refuses_a_data_type_that_is_now_a_builtin_type() {
         msg.contains("define type `Bytes`, term `round`, which are now built-ins"),
         "{msg}"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_an_effect_named_like_a_builtin_type() {
+    // A top-level `(effect Bytes ...)` would be refused by the import (`resolve.duplicate_type`).
+    // An effect group's bytes don't contain its name, so renaming in SQL gives the image an older
+    // alang would have made.
+    let d = temp("v2-builtin-effect");
+    let old = v2_image_with(
+        &d,
+        "(effect Blobfx (ping : (-> Unit)))",
+        "UPDATE names SET name = 'Bytes', source = '(effect Bytes (ping : (-> Unit)))' \
+           WHERE kind = 'effect' AND name = 'Blobfx';
+         UPDATE members SET display_name = 'Bytes', source = '(effect Bytes (ping : (-> Unit)))' \
+           WHERE display_name = 'Blobfx';",
+    );
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains("define effect `Bytes`, which is now a built-in"),
+        "{msg}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_a_library_name_that_ends_in_a_builtin() {
+    // Migrate re-installs each library from the image's own bundle, and installing refuses a
+    // name ending in a built-in (`resolve::reserved`): a third-party `lib.geo.round` would fail
+    // late. Its user can't rename it, only upgrade or remove the library.
+    let d = temp("v2-builtin-lib");
+    let dev = d.join("dev.alang");
+    let src = d.join("geo.al");
+    std::fs::write(&src, "(namespace geo)\n(def rnd (fn (x) (+ x 1)))\n").unwrap();
+    let ok = |out: Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    ok(alang(&[
+        "define",
+        "--codebase",
+        dev.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]));
+    let bundle = d.join("bundle");
+    ok(alang(&[
+        "lib",
+        "pack",
+        "--codebase",
+        dev.to_str().unwrap(),
+        "geo",
+        bundle.to_str().unwrap(),
+        "--version",
+        "1.0.0",
+    ]));
+    let old = v2_image(&d, "PRAGMA user_version = 3;");
+    ok(alang(&[
+        "lib",
+        "install",
+        "--codebase",
+        old.to_str().unwrap(),
+        bundle.to_str().unwrap(),
+    ]));
+    // A term group's bytes don't contain its name: renaming in SQL is what an older alang would
+    // have installed from a bundle with `(def round ...)`.
+    edit(
+        &old,
+        "UPDATE names SET name = 'lib.geo.round', source = '(def lib.geo.round (fn (x) (+ x 1)))' \
+           WHERE kind = 'term' AND name = 'lib.geo.rnd';
+         UPDATE members SET display_name = 'lib.geo.round', \
+           source = '(def lib.geo.round (fn (x) (+ x 1)))' WHERE display_name = 'lib.geo.rnd';
+         PRAGMA user_version = 2;",
+    );
+    for f in [&dev, &src] {
+        std::fs::remove_file(f).unwrap();
+    }
+    std::fs::remove_dir_all(&bundle).unwrap();
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let ds: Vec<serde_json::Value> = err
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {err}")))
+        .collect();
+    assert_eq!(ds.len(), 1, "{err}");
+    assert_eq!(ds[0]["code"], "store.prelude_conflict", "{err}");
+    let msg = ds[0]["message"].as_str().unwrap();
+    assert!(
+        msg.contains(
+            "define term `lib.geo.round` (ends in `round`) in library `lib.geo`, \
+             which ends in a built-in name"
+        ),
+        "{msg}"
+    );
+    // std is installed in this image too, and none of its names clash.
+    assert!(!msg.contains("lib.std"), "{msg}");
+    let hint = ds[0]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("upgrade or remove library `lib.geo` with the alang that wrote this image"),
+        "{hint}"
+    );
+    assert!(!hint.contains("rename"), "{hint}");
+    assert_eq!(files(&d), ["old.alang"], "nothing is written");
     let _ = std::fs::remove_dir_all(&d);
 }

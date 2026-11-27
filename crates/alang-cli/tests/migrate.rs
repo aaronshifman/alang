@@ -702,7 +702,7 @@ fn v2_image_with(dir: &Path, extra: &str, sql: &str) -> PathBuf {
             "(data Shape (Circle Int) (Square Int))\n\
          (def area (fn (s) (match s ((Circle r) (* 3 (* r r))) ((Square w) (* w w)))))\n\
          (def side 2)\n(def other 3)\n\
-         (def geo.round (fn (x) (+ x 1)))\n\
+         (def geo.grow (fn (x) (+ x 1)))\n\
          (spec area : (-> Shape Int) (prop non-neg (fn (w) (>= (area (Square w)) 0))))\n\
          (law square-sym (fn (x) (eq (area (Square x)) (area (Square (- 0 x))))))\n\
          {extra}\n"
@@ -745,7 +745,7 @@ fn a_v2_image_migrates_with_every_hash_unchanged() {
             "{kind:?} names and hashes survive"
         );
     }
-    for name in ["area", "geo.round", "lib.std.list.length"] {
+    for name in ["area", "geo.grow", "lib.std.list.length"] {
         assert!(names_of(&n, Kind::Term).iter().any(|(n, _, _)| n == name));
     }
     assert!(
@@ -780,12 +780,8 @@ fn migrate_refuses_an_image_whose_names_are_now_builtins() {
     assert_eq!(ds[0]["code"], "store.prelude_conflict", "{err}");
     let msg = ds[0]["message"].as_str().unwrap();
     assert!(
-        msg.contains("term `bit-and`, term `round`") && msg.contains("are now built-ins"),
+        msg.contains("define term `bit-and`, term `round`, which are now built-ins"),
         "{msg}"
-    );
-    assert!(
-        !msg.contains("geo.round"),
-        "namespaced names don't clash: {msg}"
     );
     let hint = ds[0]["hint"].as_str().unwrap();
     assert!(hint.contains("alang that wrote this image"), "{hint}");
@@ -815,10 +811,10 @@ fn migrate_names_a_single_builtin_clash_in_the_singular() {
 }
 
 #[test]
-fn a_namespaced_name_that_is_now_a_builtin_migrates() {
-    // Every v2 image here has `geo.round`, and std has `lib.std.int.pow`-like names; a
-    // namespaced name never clashes with a built-in, so `num.pow` doesn't either.
-    let d = temp("v2-namespaced");
+fn a_namespaced_pow_migrates() {
+    // Float power is `powf`, so `pow` is not a B1 name: `num.pow` (like std's `lib.std.int.pow`)
+    // migrates.
+    let d = temp("v2-namespaced-pow");
     let old = v2_image(
         &d,
         "UPDATE names SET name = 'num.pow', source = '(def num.pow 2)' WHERE kind = 'term' AND name = 'side';
@@ -827,9 +823,81 @@ fn a_namespaced_name_that_is_now_a_builtin_migrates() {
     let new = d.join("new.alang");
     migrate_ok(&old, &new);
     let n = Codebase::open(&new).unwrap();
-    let terms = names_of(&n, Kind::Term);
-    assert!(terms.iter().any(|(n, _, _)| n == "geo.round"));
-    assert!(terms.iter().any(|(n, _, _)| n == "num.pow"));
+    assert!(
+        names_of(&n, Kind::Term)
+            .iter()
+            .any(|(n, _, _)| n == "num.pow")
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_namespaced_names_that_end_in_a_builtin() {
+    // `resolve::reserved`: a namespaced name may not end in a built-in name, so the import would
+    // refuse each of these once B1's built-ins exist. Library names (std's) are left out.
+    let d = temp("v2-namespaced-builtins");
+    let old = v2_image_with(
+        &d,
+        "(def geo.round (fn (x) (+ x 1)))\n\
+         (effect fx.Logger (log : (-> String Unit)) (note : (-> Unit)))\n\
+         (law geo.floor (fn (x) (eq x x)))\n\
+         (data geo.Blob (Bites Int))",
+        "",
+    );
+    // `Bytes` is a built-in type already, so no alang defines a constructor `geo.Bytes` today;
+    // an older one could. The constructor's name is in the group's bytes: patch it there.
+    let c = rusqlite::Connection::open(&old).unwrap();
+    let (hash, bytes): (Vec<u8>, Vec<u8>) = c
+        .query_row(
+            "SELECT g.hash, g.bytes FROM groups g JOIN names n ON n.hash = g.hash \
+             WHERE n.kind = 'data' AND n.name = 'geo.Blob'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let at = bytes.windows(5).position(|w| w == b"Bites").unwrap();
+    let mut patched = bytes.clone();
+    patched[at..at + 5].copy_from_slice(b"Bytes");
+    c.execute(
+        "UPDATE groups SET bytes = ?1 WHERE hash = ?2",
+        rusqlite::params![patched, hash],
+    )
+    .unwrap();
+    // And re-hash it: every column holding the old hash now holds the new one.
+    let new_hash = alang_store::Hash::of(&patched).0.to_vec();
+    let tables: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for t in tables {
+        let cols: Vec<String> = c
+            .prepare(&format!("SELECT name FROM pragma_table_info('{t}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for col in cols {
+            c.execute(
+                &format!("UPDATE \"{t}\" SET \"{col}\" = ?1 WHERE \"{col}\" = ?2"),
+                rusqlite::params![new_hash, hash],
+            )
+            .unwrap();
+        }
+    }
+    drop(c);
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains(
+            "define constructor `geo.Bytes` of `geo.Blob`, term `geo.round`, \
+             operation `fx.log` of `fx.Logger`, law `geo.floor`, which are now built-ins"
+        ),
+        "{msg}"
+    );
+    assert!(!msg.contains("note") && !msg.contains("lib.std"), "{msg}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

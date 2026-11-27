@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use alang_syntax::Diagnostic;
+use alang_syntax::{Diagnostic, last_segment, namespace_of, qualify};
 use alang_types::{Env, PRELUDE};
 use rusqlite::Connection;
 
@@ -155,10 +155,11 @@ pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
 /// these names would clash with it.
 const LATE_BUILTIN_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex", "Bytes"];
 
-/// Built-in terms added by B1, after images may have been written. A current top-level term
-/// with one of these names would clash with it, so `alang migrate` refuses such an image up front
-/// (B1 spec §11); a namespaced name (`geo.round`) never equals one. A fixed list rather than
-/// `alang_types::BUILTINS`, which gains these names over B1's tasks.
+/// Built-in terms added by B1, after images may have been written. A current top-level term with
+/// one of these names would clash with it, and a namespaced name ending in one (`geo.round`) is
+/// reserved (`resolve::reserved`), so `alang migrate` refuses such an image up front (B1 spec
+/// §11). A fixed list rather than `alang_types::BUILTINS`, which gains these names over B1's
+/// tasks.
 const LATE_BUILTIN_TERMS: &[&str] = &[
     "sqrt",
     "floor",
@@ -175,7 +176,7 @@ const LATE_BUILTIN_TERMS: &[&str] = &[
     "asin",
     "acos",
     "atan",
-    "pow",
+    "powf",
     "atan2",
     "is-nan",
     "is-infinite",
@@ -235,31 +236,96 @@ fn prelude_conflict(found: &[String], noun: &str, hint: &str) -> Diagnostic {
     .hint(hint)
 }
 
-/// `Err` when the image's current names clash with anything built in since it may have been
-/// written: a top-level data type named like a late built-in type, or a top-level term or
-/// top-level effect's operation named like a late built-in term. Its import would refuse them,
-/// so `alang migrate` refuses such an image before writing anything (B1 spec §11). Reads only.
-pub(crate) fn refuse_late_builtins(conn: &Connection) -> DbResult<()> {
-    let mut found: Vec<String> = current_names_in(conn, Kind::Data, LATE_BUILTIN_TYPES)?
+/// Whether `name` is a library's (under a mount): migrate re-installs libraries from their
+/// bundles, so their names are not the user's to rename.
+fn in_library(mounts: &[String], name: &str) -> bool {
+    mounts.iter().any(|m| crate::libs::under(m, name))
+}
+
+/// `resolve::reserved`'s rule for the late built-ins only: the namespaced name `full` ends in a
+/// late built-in term or type name.
+fn ends_in_late_builtin(full: &str) -> bool {
+    !namespace_of(full).is_empty() && {
+        let last = last_segment(full);
+        LATE_BUILTIN_TERMS.contains(&last) || LATE_BUILTIN_TYPES.contains(&last)
+    }
+}
+
+/// The current names that clash with anything built in since the image may have been written,
+/// each described (``term `round` ``). At the top level: a data type named like a late built-in
+/// type, or a term or an effect's operation named like a late built-in term. In a namespace, any
+/// type, constructor, term, effect, operation or law whose last segment is a late built-in's
+/// name, as `resolve::reserved` sees it. Names under a library's mount count only `with_libraries`.
+pub(crate) fn late_builtin_clashes(
+    conn: &Connection,
+    with_libraries: bool,
+) -> DbResult<Vec<String>> {
+    let mounts: Vec<String> = crate::libs::all_libs(conn)?
         .into_iter()
-        .map(|n| format!("type `{n}`"))
+        .map(|l| l.mount)
         .collect();
-    found.extend(
-        current_names_in(conn, Kind::Term, LATE_BUILTIN_TERMS)?
-            .into_iter()
-            .map(|n| format!("term `{n}`")),
-    );
-    // An operation is named in its effect's namespace, so a top-level effect's are top-level.
-    for (effect, m) in names(conn, Kind::Effect)? {
-        if !alang_syntax::namespace_of(&effect).is_empty() {
-            continue;
-        }
-        for op in load_effect(conn, m.hash)?.ops {
-            if LATE_BUILTIN_TERMS.contains(&op.name.as_str()) {
-                found.push(format!("operation `{}` of `{effect}`", op.name));
+    let mut found: Vec<String> = Vec::new();
+    for (kind, what) in [
+        (Kind::Data, "type"),
+        (Kind::Term, "term"),
+        (Kind::Effect, "effect"),
+        (Kind::Law, "law"),
+    ] {
+        for (name, m) in names(conn, kind)? {
+            if !with_libraries && in_library(&mounts, &name) {
+                continue;
+            }
+            let top_level_clash = namespace_of(&name).is_empty()
+                && match kind {
+                    Kind::Data => LATE_BUILTIN_TYPES.contains(&name.as_str()),
+                    Kind::Term => LATE_BUILTIN_TERMS.contains(&name.as_str()),
+                    _ => false,
+                };
+            if top_level_clash || ends_in_late_builtin(&name) {
+                found.push(format!("{what} `{name}`"));
+            }
+            // Constructors and operations are named in their type's or effect's namespace.
+            let ns = namespace_of(&name);
+            let parts: Vec<String> = match kind {
+                Kind::Data => load_data_group(conn, m.hash)?
+                    .get(m.idx as usize)
+                    .map(|d| d.ctors.iter().map(|c| c.name.clone()).collect())
+                    .unwrap_or_default(),
+                Kind::Effect => load_effect(conn, m.hash)?
+                    .ops
+                    .into_iter()
+                    .map(|o| o.name)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let part = if kind == Kind::Data {
+                "constructor"
+            } else {
+                "operation"
+            };
+            for p in parts {
+                let full = qualify(ns, &p);
+                let clash = if ns.is_empty() {
+                    kind == Kind::Effect && LATE_BUILTIN_TERMS.contains(&full.as_str())
+                } else {
+                    ends_in_late_builtin(&full)
+                };
+                if clash {
+                    found.push(format!("{part} `{full}` of `{name}`"));
+                }
             }
         }
     }
+    Ok(found)
+}
+
+/// `Err` when the image's current names, outside libraries, clash with anything built in since
+/// it may have been written (`late_builtin_clashes`). The import would refuse them, so `alang
+/// migrate` refuses such an image before writing anything (B1 spec §11). Library names are left
+/// out: migrate re-installs libraries from their bundles, and the bundles' authors rename them.
+/// Reads only.
+pub(crate) fn refuse_late_builtins(conn: &Connection) -> DbResult<()> {
+    let found = late_builtin_clashes(conn, false)?;
     if found.is_empty() {
         return Ok(());
     }

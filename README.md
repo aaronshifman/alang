@@ -32,9 +32,14 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 
 ### Upgrading
 
-Images made before user effects (V7, image format 2) are refused with `store.needs_migration`
-until you copy them into the current format with `alang migrate OLD NEW`. The old file is left
-untouched; open the new one afterwards. Images made before effect rows (V3) are re-hashed. From
+The current image format is 3 (the core builtins, B1: Bytes literals). Older images, format 2
+(user effects, V7) and before, are refused with `store.needs_migration` until you copy them into
+the current format with `alang migrate OLD NEW`. The old file is left untouched; open the new one
+afterwards. From a format 2 image every hash is unchanged. `migrate` refuses an image up front
+with `store.prelude_conflict` when a current name is now a builtin or ends in one: a top-level
+`round`, a namespaced `geo.round`, an effect operation `log`, a data type or effect `Bytes`, or
+such a name in a library. Rename them (or upgrade or remove the library) with the old alang
+first, then migrate. Images made before effect rows (V3) are re-hashed. From
 a format 1 image, every name keeps its hash, except a wrapper of `spawn`, `timeout` or `race`
 whose scheme quantifies the thunk's effect row: it gets a new hash. A definition that uses a
 word reserved since (`effect` and `handle` in V7), as its name or as a local name, fails the
@@ -114,6 +119,29 @@ Two things to know:
 - **The cost.** Natively a `handle` costs about 290 ns, mostly in setting up the body's fiber.
   Code without handlers pays nothing for them.
 
+## Builtins
+
+`alang guide` lists every builtin with its type. Besides Int, String, Char, array, ref, console
+and file operations, there are:
+
+- **Floats.** `+. -. *. /. <. <=. >. >=.`, `int->float`, `float->int`, and IEEE math (NaN or an
+  infinity outside the domain; `round` is half away from zero): `sqrt floor ceil round trunc exp
+  log log2 log10 sin cos tan asin acos atan atan2 powf` (`powf` is Float power; std's `int.pow`
+  is Int power), `is-nan is-infinite is-finite`, and `string->float : (-> String (Option
+  Float))`. The literals `#nan`, `#inf` and `#-inf` are how `show` prints them; `eq`, `compare`
+  and `hash` treat every NaN as one value, ordered after `#inf`.
+- **Bitwise ops** on the 63-bit two's-complement Int: `bit-and bit-or bit-xor bit-not bit-count
+  shift-left shift-right shift-right-logical`. A shift amount outside 0..=62 faults with
+  `int.bad_shift`.
+- **Bytes**, an immutable byte string with the literal `#x"00ff"` (`#x""` is empty). It works with
+  `eq`, `compare`, `hash` and `show`, and may cross tasks. `bytes-length bytes-get bytes-slice
+  bytes-append string->bytes bytes->string bytes-from-array bytes-to-array`, plus
+  `read-file-bytes` and `write-file-bytes`. `bytes->string` is `(None)` unless the bytes are valid
+  UTF-8. A bad index or range faults with `eval.index_out_of_bounds`, and an array element
+  outside 0..=255 given to `bytes-from-array` with `eval.bad_byte`.
+- **`random-seed : (-> Unit (! [io] Int))`**, 63 bits of OS entropy. Properties may not do io,
+  so a property that needs randomness takes its seed as a generated argument.
+
 ## The CLI
 
 Every command but `guide` and `migrate` takes `--codebase <file>` (or `--codebase=<file>`). Diagnostics go to
@@ -164,7 +192,7 @@ solver every property says `no_solver` and keeps its sampled (or exhaustive) evi
 - first-order: no lambdas or closures, no partial application, no function-typed parameter,
   field or `let`;
 - over Int, Bool, Char and Unit, and data types and GADTs built from them (no String, Float,
-  Array, Ref, …; no existential constructors);
+  Bytes, Array, Ref, …; no existential constructors);
 - built from literals, variables, calls, constructors, `let`, `if`, `match` and the builtins
   `+ - * / % < <= > >= not eq compare char->int`. Int is 63-bit and wraps, as at run time.
 

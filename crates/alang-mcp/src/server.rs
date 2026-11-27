@@ -35,13 +35,13 @@ Top-level forms (for `define` and `update`):
   (def inc : (-> Int Int) (fn (x) (+ x 1)))                        ; with a type annotation
   (def ev : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((IsZero x) (eq (ev x) 0)))))   ; a GADT match needs an annotation
 Expressions:
-  literals: 42  -7  1.5  "text"  #\a  true  false  unit
+  literals: 42  -7  1.5  #nan  #inf  #-inf  "text"  #x"00ff" (Bytes)  #\a  true  false  unit
   (fn (x y) (+ x y))   (let ((x 1) (y 2)) (* x y))   (if (< 1 2) "yes" "no")   (the Int 5)
   (match (Cons 1 (Nil)) ((Cons h _) h) ((Nil) 0))   ; patterns: _, a variable, a literal, (Ctor PAT ...)
   Constructors are always applied in parentheses: (Nil), (Cons 1 (Nil)). A bare Nil is an error.
   Functions are curried: (-> A B C) is (-> A (-> B C)), so ((fn (x y) (+ x y)) 1) is a function.
   Zero-argument forms mean a Unit argument: (fn () e) takes unit, (f) is (f unit), (-> R) is (-> Unit R).
-Types: Int (63-bit) Float Bool Char String Unit (Array a) (Ref a) (Code a), your data types like (List a),
+Types: Int (63-bit) Float Bool Char String Bytes Unit (Array a) (Ref a) (Code a), your data types like (List a),
   functions (-> A B R), and prenex (forall (a b) T). There are no type classes.
 Effects: a function type ends in a row of what calling it may do: println : (-> String (! [io exn] Unit)). Rows are inferred; [] means pure, and a pure arrow shows no `!`: inc above is (-> Int Int).
   A row variable that occurs once in a type is not shown; a shared one passes effects through: (fn (f x) (f x)) : (forall (a b e) (-> (-> a (! e b)) a (! e b))). Labels: io (console, files, env, exit, wall-ms, random-seed),
@@ -54,13 +54,12 @@ Prelude data types (always defined; their names can't be reused in any namespace
 Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c inside a quote; a def whose
   whole body is (splice e) is expanded before it runs, at eval time and at build time; a splice may not do io (`splice.io`): to see what one generates, `view` its definition (`expanded`), eval its argument expression (Code prints as (quote …)), or step through it with debug_start. Example:
   (def two (quote 2))   (def four (splice (quote (+ (splice two) (splice two)))))   ; four evaluates to 4
-Builtins: + - * / % < <= > >= (Int); bitwise on the 63-bit two's-complement Int: bit-and bit-or bit-xor bit-not bit-count, shift-left (wraps like *) shift-right (arithmetic) shift-right-logical, a shift amount outside 0..=62 faults int.bad_shift; +. -. *. /. <. <=. >. >=. (Float); int->float float->int not; Float math (IEEE NaN/inf outside the domain; round is half away from zero): sqrt floor ceil round trunc exp log log2 log10 sin cos tan asin acos atan powf atan2, is-nan is-infinite is-finite; string->float : (-> String (Option Float)) reads -?D+(.D+)?([eE][+-]?D+)?, nan, inf, -inf; show prints #nan #inf #-inf, and eq/compare/hash see every NaN as one value, after #inf;
-  eq compare hash show (any type without functions in it); string-append string-length string-char-at
-  substring char->int int->char char->string; Bytes (immutable, literal #x"00ff"): bytes-length bytes-get (0..=255) bytes-slice (start, end exclusive) bytes-append string->bytes (UTF-8) bytes->string : (-> Bytes (Option String)) (None unless valid UTF-8) bytes-from-array : (-> (Array Int) (! [st exn] Bytes)) (an element outside 0..=255 faults eval.bad_byte) bytes-to-array; array-new array-length array-get array-set! array-push!;
-  ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
-  read-line : (-> Unit (! [io exn] (Option String))); read-file : (-> String (! [io exn] (Result String IoError)));
-  write-file append-file : (-> String String (! [io exn] (Result Unit IoError))); read-file-bytes : (-> String (! [io exn] (Result Bytes IoError))) and write-file-bytes : (-> String Bytes (! [io exn] (Result Unit IoError))) are read-file and write-file without UTF-8; list-dir : (-> String (! [io exn] (Result (Array String) IoError)));
-  file-info : (-> String (! [io exn] (Result FileInfo IoError))); sleep : (-> Int (! [exn async] Unit)) (ms); now-ms : (-> Unit (! [async] Int)); wall-ms : (-> Unit (! [io] Int)); random-seed : (-> Unit (! [io] Int)) (63 bits of OS entropy);
+Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->float float->int not; eq compare hash show (any type without functions in it); string-append string-length string-char-at
+  substring char->int int->char char->string; array-new array-length array-get array-set! array-push!; ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
+  Floats, bits, Bytes, seed: Float math (IEEE NaN/inf outside the domain; round is half away from zero): sqrt floor ceil round trunc exp log log2 log10 sin cos tan asin acos atan atan2, powf (Float power; std's int.pow is Int power), is-nan is-infinite is-finite; string->float : (-> String (Option Float)) reads -?D+(.D+)?([eE][+-]?D+)?, nan, inf, -inf; show prints #nan #inf #-inf, and eq/compare/hash see every NaN as one value, after #inf. Bitwise on the 63-bit two's-complement Int: bit-and bit-or bit-xor bit-not bit-count, shift-left (wraps like *) shift-right (arithmetic) shift-right-logical; a shift amount outside 0..=62 faults int.bad_shift. Bytes is immutable, works with eq/compare/hash/show and may cross tasks: bytes-length bytes-get (a byte 0..=255) bytes-slice (start, end exclusive; a bad index or range faults eval.index_out_of_bounds) bytes-append string->bytes (UTF-8) bytes->string : (-> Bytes (Option String)) (None unless valid UTF-8) bytes-from-array : (-> (Array Int) (! [st exn] Bytes)) (an element outside 0..=255 faults eval.bad_byte) bytes-to-array, and read-file-bytes/write-file-bytes below. random-seed : (-> Unit (! [io] Int)) reads 63 bits of OS entropy; properties may not do io, so generate seeds in properties: take the seed as a generated argument, (fn (seed …) …), and pass it on.
+  read-line : (-> Unit (! [io exn] (Option String))); read-file : (-> String (! [io exn] (Result String IoError))); write-file append-file : (-> String String (! [io exn] (Result Unit IoError)));
+  read-file-bytes : (-> String (! [io exn] (Result Bytes IoError))) and write-file-bytes : (-> String Bytes (! [io exn] (Result Unit IoError))) are read-file and write-file without UTF-8; list-dir : (-> String (! [io exn] (Result (Array String) IoError)));
+  file-info : (-> String (! [io exn] (Result FileInfo IoError))); sleep : (-> Int (! [exn async] Unit)) (ms); now-ms : (-> Unit (! [async] Int)); wall-ms : (-> Unit (! [io] Int));
   args : (-> Unit (! [io] (Array String))); env-var : (-> String (! [io exn] (Option String))); cwd : (-> Unit (! [io exn] String)). In eval, read-line returns (None), and eprint output comes back as `stderr`.
 Concurrency (native builds run it on all cores): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
   task spawned into s has ended; spawn : (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))); await; cancel; yield; timeout : (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a)));
@@ -89,7 +88,7 @@ Workflow:
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval, check and debug runs, which run off the queue: each sees the codebase as of its arrival at the server, and other calls don't wait for it. Pipelined requests may reach the server in any order, so wait for a reply before sending a call that depends on it. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
-  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
+  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
 
 /// The note on ordering that ends the description of every tool answered on the worker.
 macro_rules! one_at_a_time {
@@ -526,6 +525,13 @@ mod tests {
     #[test]
     fn the_instructions_fit() {
         assert!(INSTRUCTIONS.lines().count() <= 65);
+    }
+
+    #[test]
+    fn instructions_mention_the_b1_builtins() {
+        for want in ["#x\"00ff\"", "#nan", "int.bad_shift", "random-seed", "powf"] {
+            assert!(INSTRUCTIONS.contains(want), "{want} missing");
+        }
     }
 
     #[test]

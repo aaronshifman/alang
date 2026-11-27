@@ -2178,7 +2178,7 @@ W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const 
             int64_t expect = CAF_UNINIT;
             if (!atomic_compare_exchange_strong(state, &expect, (int64_t)(intptr_t)ci)) { free(ci); continue; }
             ci->next = atomic_load_explicit(&caf_inits, memory_order_relaxed);
-            while (!atomic_compare_exchange_weak_explicit(&caf_inits, &ci->next, ci, memory_order_relaxed,
+            while (!atomic_compare_exchange_weak_explicit(&caf_inits, &ci->next, ci, memory_order_release,
                                                           memory_order_relaxed)) {}
             CafGuard cg __attribute__((cleanup(caf_unwind))) = { state, ci, 1 };
             W v = init();

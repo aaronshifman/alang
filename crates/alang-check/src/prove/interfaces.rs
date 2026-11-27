@@ -140,11 +140,9 @@ impl<'a> Interfaces<'a> {
         }
     }
 
-    /// `callee`'s current name, when it has one that names `callee` now (not `Name#hash`, and
-    /// not a name since rebound to another member).
+    /// `callee`'s current name (see [`current_name`]).
     fn current_name(&self, callee: MemberRef) -> Option<String> {
-        let name = self.cb.term_name(&callee.hash, callee.idx).ok()?;
-        (self.cb.current_member(Kind::Term, &name).ok()?? == callee).then_some(name)
+        current_name(self.cb, callee)
     }
 }
 
@@ -167,21 +165,32 @@ impl mono::Specs for Interfaces<'_> {
     }
 
     fn requires(&mut self, callee: MemberRef) -> Vec<(String, MemberRef)> {
-        let Some(name) = self.current_name(callee) else {
-            return Vec::new();
-        };
-        let rows = self.cb.requires(&name).unwrap_or_default();
-        rows.into_iter()
-            .map(|r| {
-                let row = r
-                    .name
-                    .strip_prefix(&format!("{name}/"))
-                    .unwrap_or(&r.name)
-                    .to_string();
-                (row, r.member)
-            })
-            .collect()
+        requires_of(self.cb, callee)
     }
+}
+
+/// `callee`'s current name, when it has one that names `callee` now (not `Name#hash`, and not
+/// a name since rebound to another member).
+fn current_name(cb: &Codebase, callee: MemberRef) -> Option<String> {
+    let name = cb.term_name(&callee.hash, callee.idx).ok()?;
+    (cb.current_member(Kind::Term, &name).ok()?? == callee).then_some(name)
+}
+
+/// `callee`'s current requires rows (V6 A1), `(row name, member)` in name order, the row
+/// name without the callee's (`pos`); none when it has no current name or a store error.
+pub(crate) fn requires_of(cb: &Codebase, callee: MemberRef) -> Vec<(String, MemberRef)> {
+    let Some(name) = current_name(cb, callee) else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}/");
+    cb.requires(&name)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            let row = r.name.strip_prefix(&prefix).unwrap_or(&r.name).to_string();
+            (row, r.member)
+        })
+        .collect()
 }
 
 #[cfg(test)]

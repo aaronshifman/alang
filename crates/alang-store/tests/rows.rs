@@ -3,7 +3,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use alang_store::{
-    AdequacyRow, CacheDelta, CheckRecord, Codebase, Hash, MemberRef, ModularRecord, Written,
+    AdequacyRow, CacheDelta, CheckRecord, Codebase, Hash, MemberRef, ModularRecord,
+    PreconditionRecord, Written,
 };
 
 fn m(b: u8) -> MemberRef {
@@ -412,4 +413,114 @@ fn a_modular_replacement_does_not_revive_a_row_the_image_forgot_meanwhile() {
     assert_eq!(delta.modular_proofs.len(), 1);
     merge(&mut cb, &delta, false);
     assert_eq!(cb.modular_proof(Hash([1; 32])).unwrap(), None);
+}
+
+/// A precondition-check row (V6 A12) of caller `Hash([c; 32])` under the key `Hash([k; 32])`.
+fn precondition(c: u8, k: u8, warnings: &str) -> PreconditionRecord {
+    PreconditionRecord {
+        caller: m(c),
+        key: Hash([k; 32]),
+        solver: "z3 1".into(),
+        encoding: 1,
+        warnings: warnings.into(),
+    }
+}
+
+#[test]
+fn precondition_checks_round_trip_and_are_in_the_delta() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    assert_eq!(cb.precondition_check(m(1), Hash([1; 32])).unwrap(), None);
+    cb.record_precondition_check(&precondition(1, 1, "[]"))
+        .unwrap();
+    cb.record_precondition_check(&precondition(2, 1, "[]"))
+        .unwrap();
+    assert_eq!(
+        cb.precondition_check(m(1), Hash([1; 32])).unwrap(),
+        Some(precondition(1, 1, "[]"))
+    );
+    // Keyed by caller and key: another key of the same caller is another row.
+    assert_eq!(cb.precondition_check(m(1), Hash([2; 32])).unwrap(), None);
+    let mut snap = cb.snapshot().unwrap();
+    let before = snap.cache_rows().unwrap();
+    assert_eq!(before.preconditions.len(), 2);
+    // 1 replaced; 2 unchanged; 3 new.
+    snap.record_precondition_check(&precondition(1, 1, "[\"w\"]"))
+        .unwrap();
+    snap.record_precondition_check(&precondition(3, 1, "[]"))
+        .unwrap();
+    let delta = snap.cache_rows().unwrap().since(&before);
+    let mut written = delta.preconditions.clone();
+    written.sort_by_key(|w| w.after.caller.hash);
+    assert_eq!(
+        written,
+        vec![
+            Written {
+                before: Some(precondition(1, 1, "[]")),
+                after: precondition(1, 1, "[\"w\"]"),
+            },
+            Written {
+                before: None,
+                after: precondition(3, 1, "[]"),
+            },
+        ]
+    );
+    assert!(!delta.is_empty());
+    assert!(delta.checks.is_empty() && delta.proofs.is_empty());
+    merge(&mut cb, &delta, false);
+    assert_eq!(cb.cache_rows().unwrap().preconditions.len(), 3);
+    assert_eq!(
+        cb.precondition_check(m(1), Hash([1; 32])).unwrap(),
+        Some(precondition(1, 1, "[\"w\"]"))
+    );
+}
+
+#[test]
+fn a_precondition_check_changed_meanwhile_keeps_the_images_row() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    // Another check wrote 1 meanwhile: ours, written over nothing, does not replace it.
+    cb.record_precondition_check(&precondition(1, 1, "[\"theirs\"]"))
+        .unwrap();
+    // Another check replaced 2 meanwhile: ours, written over the old row, does not either.
+    cb.record_precondition_check(&precondition(2, 1, "[\"theirs\"]"))
+        .unwrap();
+    let delta = CacheDelta {
+        preconditions: vec![
+            Written {
+                before: None,
+                after: precondition(1, 1, "[\"ours\"]"),
+            },
+            Written {
+                before: Some(precondition(2, 1, "[\"old\"]")),
+                after: precondition(2, 1, "[\"ours\"]"),
+            },
+            // A row the image never had: written.
+            Written {
+                before: None,
+                after: precondition(3, 1, "[\"ours\"]"),
+            },
+        ],
+        ..CacheDelta::default()
+    };
+    merge(&mut cb, &delta, false);
+    let warnings = |c: u8| {
+        cb.precondition_check(m(c), Hash([1; 32]))
+            .unwrap()
+            .map(|r| r.warnings)
+    };
+    assert_eq!(warnings(1).as_deref(), Some("[\"theirs\"]"));
+    assert_eq!(warnings(2).as_deref(), Some("[\"theirs\"]"));
+    assert_eq!(warnings(3).as_deref(), Some("[\"ours\"]"));
+}
+
+#[test]
+fn precondition_checks_are_not_exported() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(law refl (fn (x) (eq x x)))").unwrap();
+    c.record_precondition_check(&precondition(1, 1, "[]"))
+        .unwrap();
+    let srcs = c.sources().unwrap();
+    let mut d = Codebase::open_in_memory().unwrap();
+    d.import_batches(&srcs.iter().map(|s| s.source.as_str()).collect::<Vec<_>>())
+        .unwrap();
+    assert!(d.cache_rows().unwrap().preconditions.is_empty());
 }

@@ -35,7 +35,7 @@ use crate::smtval::CtorNames;
 use crate::val::Val;
 
 use induct::{AfterPlain, Induction, after_plain, induct};
-pub(crate) use interfaces::{Interfaces, Memo, Pair};
+pub(crate) use interfaces::{Interfaces, Memo, Pair, requires_of};
 pub(crate) use names::param_names;
 use report::dump_suffix;
 pub(crate) use report::inputs_text;
@@ -241,6 +241,35 @@ impl Prover {
     /// Whether this prover encodes `+` wrongly (A22): its proofs are never stored.
     pub(crate) fn sabotaged(&self) -> bool {
         self.cfg.sabotage
+    }
+
+    /// The per-property budget (A17), which a precondition query (V6 A12) gets too.
+    pub(crate) fn time(&self) -> Duration {
+        self.cfg.time
+    }
+
+    /// The encoding options this prover's queries are built with (A22).
+    pub(crate) fn options(&self) -> encode::Options {
+        encode::Options {
+            sabotage: self.cfg.sabotage,
+        }
+    }
+
+    /// Asks `q` within `budget` (rounded as [`limit_for`] does), starting the solver the first
+    /// time: the reply, or the no-solver reason (A20).
+    pub(crate) fn ask(&mut self, q: &Query, budget: Duration) -> Result<Reply, String> {
+        let solver = solver_in(
+            &mut self.solver,
+            self.cfg.solver.as_deref(),
+            self.halt.as_ref(),
+        )?;
+        let limit = limit_for(solver.flavour(), budget);
+        Ok(solver.query(q, limit))
+    }
+
+    /// [`dump_suffix`] under this prover's settings.
+    pub(crate) fn dump_suffix(&self, name: &str, what: &str, q: &Query, values: &[Sexp]) -> String {
+        dump_suffix(&self.cfg, name, what, q, values)
     }
 
     /// The solver's label, starting it if it has not been; `None` when there is no solver

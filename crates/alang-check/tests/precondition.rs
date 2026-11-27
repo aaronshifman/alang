@@ -1,0 +1,298 @@
+//! Call-site precondition checks (V6 A11, A12): under `prove`, every call in a checked
+//! implementation's own body to a callee with `requires` rows is asked of the solver, each
+//! `sat` model replayed in the interpreter, and the results cached by caller and requires.
+
+mod common;
+
+use std::time::Duration;
+
+use alang_check::prove::ProveConfig;
+use alang_check::{CheckConfig, CheckResult, Scope};
+use alang_store::Codebase;
+use common::{cb, cfg};
+
+const LIB: &str = "(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))) (prop smaller (fn (n) (< (pred n) n))))";
+
+const BACK: &str = "(def back (fn (n) (pred n)))
+(spec back : (-> Int Int) (prop any (fn (n) (eq (back n) (back n)))))";
+
+fn check_with(c: &mut Codebase, n: &str, prove: Option<ProveConfig>) -> Vec<CheckResult> {
+    let cfg = CheckConfig {
+        time: Duration::from_secs(120),
+        prove,
+        ..Default::default()
+    };
+    alang_check::check(c, &Scope::Named(n.into()), &cfg).unwrap()
+}
+
+fn prove_all(c: &mut Codebase, n: &str) -> Vec<CheckResult> {
+    check_with(c, n, Some(cfg()))
+}
+
+/// A solver that never answers, with a short per-query budget.
+fn slow() -> ProveConfig {
+    ProveConfig {
+        solver: Some(alang_smt::test_slow_solver()),
+        time: Duration::from_millis(300),
+        ..cfg()
+    }
+}
+
+fn warnings(rs: &[CheckResult], code: &str) -> Vec<String> {
+    rs.iter()
+        .flat_map(|r| &r.warnings)
+        .filter(|w| w.code == code)
+        .map(|w| w.message.clone())
+        .collect()
+}
+
+#[test]
+fn a_violating_call_is_warned_with_a_replayed_model() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!("{LIB}\n{BACK}"));
+    let rs = prove_all(&mut c, "back");
+    let ws = warnings(&rs, "spec.precondition");
+    assert_eq!(ws.len(), 1, "{rs:?}");
+    assert!(
+        ws[0].contains("`back` calls `pred`") && ws[0].contains("pred/pos"),
+        "{}",
+        ws[0]
+    );
+    assert!(ws[0].contains(" at back/body/"), "{}", ws[0]);
+    // The model's argument, replayed: an Int the row rejects (≤ 0).
+    let arg = ws[0]
+        .split(" with (")
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .unwrap_or_else(|| panic!("no argument values: {}", ws[0]));
+    let n: i64 = arg
+        .parse()
+        .unwrap_or_else(|_| panic!("not an Int: {arg} in {}", ws[0]));
+    assert!(n <= 0, "{}", ws[0]);
+    assert!(warnings(&rs, "check.smt_mismatch").is_empty(), "{rs:?}");
+    // It is a warning on the caller's result, never an error: the result still passes.
+    let r = rs.iter().find(|r| r.property == "back/any").unwrap();
+    assert_eq!(r.status, alang_check::Status::Passed, "{r:?}");
+    assert!(r.warnings.iter().any(|w| w.code == "spec.precondition"));
+}
+
+#[test]
+fn every_argument_is_shown() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def sub (fn (a b) (- a b)))
+(spec sub : (-> Int Int Int) (requires ordered (fn (a b) (>= a b))))
+(def go (fn (n) (sub 3 (+ n 5))))
+(spec go : (-> Int Int) (prop any (fn (n) (eq (go n) (go n)))))");
+    let rs = prove_all(&mut c, "go");
+    let ws = warnings(&rs, "spec.precondition");
+    assert_eq!(ws.len(), 1, "{rs:?}");
+    assert!(ws[0].contains("`go` calls `sub`"), "{}", ws[0]);
+    assert!(ws[0].contains("with (3, "), "{}", ws[0]);
+    assert!(ws[0].ends_with("which `sub/ordered` rejects"), "{}", ws[0]);
+}
+
+#[test]
+fn a_call_guarded_by_if_gets_no_warning() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{LIB}
+(def safe (fn (n) (if (> n 0) (pred n) 0)))
+(spec safe : (-> Int Int) (prop any (fn (n) (eq (safe n) (safe n)))))"
+    ));
+    let rs = prove_all(&mut c, "safe");
+    assert!(warnings(&rs, "spec.precondition").is_empty(), "{rs:?}");
+    assert!(warnings(&rs, "check.smt_mismatch").is_empty(), "{rs:?}");
+    // Every query was unsat: the result is cached.
+    assert_eq!(c.cache_rows().unwrap().preconditions.len(), 1);
+}
+
+#[test]
+fn a_call_guarded_by_match_gets_no_warning() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{LIB}
+(def first-pred (fn (xs) (match xs ((Nil) 0) ((Cons x _) (if (> x 0) (pred x) 0)))))
+(spec first-pred : (-> (List Int) Int) (prop any (fn (xs) (eq (first-pred xs) (first-pred xs)))))
+(def head-pred (fn (xs) (match xs ((Nil) 0) ((Cons x _) (pred x)))))
+(spec head-pred : (-> (List Int) Int) (prop any (fn (xs) (eq (head-pred xs) (head-pred xs)))))"
+    ));
+    assert!(warnings(&prove_all(&mut c, "first-pred"), "spec.precondition").is_empty());
+    let rs = prove_all(&mut c, "head-pred");
+    let ws = warnings(&rs, "spec.precondition");
+    assert_eq!(ws.len(), 1, "{rs:?}");
+    assert!(ws[0].contains("`head-pred` calls `pred`"), "{}", ws[0]);
+}
+
+#[test]
+fn undecided_queries_give_no_warning() {
+    // A solver that never answers: no warning, nothing cached.
+    let mut c = cb(&format!("{LIB}\n{BACK}"));
+    let cfg = CheckConfig {
+        time: Duration::from_secs(30),
+        prove: Some(slow()),
+        ..Default::default()
+    };
+    let rs = alang_check::check(&mut c, &Scope::Named("back".into()), &cfg).unwrap();
+    assert!(warnings(&rs, "spec.precondition").is_empty(), "{rs:?}");
+    assert!(warnings(&rs, "check.smt_mismatch").is_empty(), "{rs:?}");
+    assert!(c.cache_rows().unwrap().preconditions.is_empty());
+}
+
+#[test]
+fn results_are_cached_by_caller_and_requires() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!("{LIB}\n{BACK}"));
+    let first = warnings(&prove_all(&mut c, "back"), "spec.precondition");
+    assert_eq!(first.len(), 1);
+    let rows = c.cache_rows().unwrap().preconditions;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let back = c
+        .current_member(alang_store::Kind::Term, "back")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows[0].caller, back);
+    // The second run's solver never answers: the warning can only come from the cache.
+    let again = warnings(
+        &check_with(&mut c, "back", Some(slow())),
+        "spec.precondition",
+    );
+    assert_eq!(again, first);
+    // A new requires row of `pred` (one every call meets) changes the key: checked again,
+    // and now safe.
+    c.update(
+        "pred",
+        "(spec pred : (-> Int Int) (requires pos (fn (n) (eq n n))) (prop smaller (fn (n) (< (pred n) n))))",
+    )
+    .unwrap();
+    let rs = prove_all(&mut c, "back");
+    assert!(warnings(&rs, "spec.precondition").is_empty(), "{rs:?}");
+    assert_eq!(c.cache_rows().unwrap().preconditions.len(), 2);
+    // And back again: the first row is the cached one again, no solver needed.
+    c.update("pred", LIB.lines().nth(1).unwrap()).unwrap();
+    let back_again = warnings(
+        &check_with(&mut c, "back", Some(slow())),
+        "spec.precondition",
+    );
+    assert_eq!(back_again, first);
+}
+
+#[test]
+fn a_changed_caller_is_checked_again() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!("{LIB}\n{BACK}"));
+    assert_eq!(
+        warnings(&prove_all(&mut c, "back"), "spec.precondition").len(),
+        1
+    );
+    c.update("back", "(def back (fn (n) (if (> n 0) (pred n) n)))")
+        .unwrap();
+    assert!(warnings(&prove_all(&mut c, "back"), "spec.precondition").is_empty());
+}
+
+#[test]
+fn no_warnings_without_prove() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!("{LIB}\n{BACK}"));
+    let rs = check_with(&mut c, "back", None);
+    assert!(warnings(&rs, "spec.precondition").is_empty(), "{rs:?}");
+    // Not even a cached one: the checks run only under `prove`.
+    assert_eq!(
+        warnings(&prove_all(&mut c, "back"), "spec.precondition").len(),
+        1
+    );
+    let rs = check_with(&mut c, "back", None);
+    assert!(warnings(&rs, "spec.precondition").is_empty(), "{rs:?}");
+}
+
+#[test]
+fn only_the_callers_own_body_counts() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // `outer` calls `mid`, which has no spec and calls `pred` unguarded: that call is in
+    // `mid`'s body, not `outer`'s, and `mid` is not being checked.
+    let mut c = cb(&format!(
+        "{LIB}
+(def mid (fn (n) (pred n)))
+(def outer (fn (n) (mid n)))
+(spec outer : (-> Int Int) (prop any (fn (n) (eq (outer n) (outer n)))))"
+    ));
+    let rs = prove_all(&mut c, "outer");
+    assert!(warnings(&rs, "spec.precondition").is_empty(), "{rs:?}");
+    // Nor does a law's body: laws are not callers.
+    let mut c = cb(&format!(
+        "{LIB}
+(law uses-pred (fn (n) (eq (pred n) (pred n))))"
+    ));
+    let rs = prove_all(&mut c, "uses-pred");
+    assert!(warnings(&rs, "spec.precondition").is_empty(), "{rs:?}");
+}
+
+#[test]
+fn warnings_go_on_the_callers_first_result_only() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{LIB}
+(def back (fn (n) (pred n)))
+(spec back : (-> Int Int) (prop a (fn (n) (eq (back n) (back n)))) (prop b (fn (n) (eq (back n) (pred n)))))"
+    ));
+    let rs = prove_all(&mut c, "back");
+    let on = |name: &str| {
+        rs.iter()
+            .find(|r| r.property == name)
+            .unwrap()
+            .warnings
+            .iter()
+            .filter(|w| w.code == "spec.precondition")
+            .count()
+    };
+    assert_eq!((on("back/a"), on("back/b")), (1, 0), "{rs:?}");
+}
+
+#[test]
+fn a_model_replay_does_not_confirm_is_a_mismatch() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // Sabotaged, `(+ 0 n)` is encoded as `0 - n`: the solver thinks a negative `n` passes the
+    // guard and reaches `(pred n)`; the interpreter, replaying it, never reaches the call.
+    let mut c = cb(&format!(
+        "{LIB}
+(def skewed (fn (n) (if (> (+ 0 n) 0) (pred n) 0)))
+(spec skewed : (-> Int Int) (prop any (fn (n) (eq (skewed n) (skewed n)))))"
+    ));
+    let sabotaged = ProveConfig {
+        sabotage: true,
+        ..cfg()
+    };
+    let rs = check_with(&mut c, "skewed", Some(sabotaged));
+    assert!(warnings(&rs, "spec.precondition").is_empty(), "{rs:?}");
+    let ms = warnings(&rs, "check.smt_mismatch");
+    assert_eq!(ms.len(), 1, "{rs:?}");
+    assert!(
+        ms[0].contains("`skewed`") && ms[0].contains("pred/pos"),
+        "{}",
+        ms[0]
+    );
+    // Nothing is cached for it.
+    assert!(c.cache_rows().unwrap().preconditions.is_empty());
+    // Unsabotaged, the call is safe.
+    assert!(warnings(&prove_all(&mut c, "skewed"), "spec.precondition").is_empty());
+}

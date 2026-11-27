@@ -17,6 +17,8 @@ pub type DataId = usize;
 pub type FunId = usize;
 /// An index into [`Program::sites`].
 pub type SiteId = usize;
+/// An index into [`Program::calls`] (V6 A12).
+pub type CallSiteId = usize;
 
 /// A fragment type: a builtin scalar or a data instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -112,6 +114,8 @@ pub enum MExpr {
     If(Box<MExpr>, Box<MExpr>, Box<MExpr>),
     /// Live arms only (A8); `MTy` is the scrutinee's type.
     Match(MTy, Box<MExpr>, Vec<(MPat, MExpr)>),
+    /// A checked call site (V6 A12) around its call: printed as the call itself.
+    Site(CallSiteId, Box<MExpr>),
 }
 
 /// A pattern. `Ctor` names a constructor by its position in `MData::ctors`; binders are numbered
@@ -157,6 +161,24 @@ pub struct Axiom {
     pub body: MExpr,
 }
 
+/// A call in a definition's own body to a callee with requires rows (V6 A12): what one
+/// precondition query per row asks about.
+#[derive(Debug, Clone)]
+pub struct CallSite {
+    /// The call's AST path (`back/body/fn-body`), or the definition's name when it has no
+    /// source map.
+    pub path: String,
+    /// The call's node in the definition's stored body (its `NodeId`, preorder).
+    pub node: NodeId,
+    /// The callee's name.
+    pub callee: String,
+    /// Each requires row: its name (`pos`, without the callee's) and its function instance,
+    /// instantiated at the arguments' types (unbound type variables at `Unit`).
+    pub requires: Vec<(String, FunId)>,
+    /// The arguments' types.
+    pub args: Vec<MTy>,
+}
+
 /// A property (or closed expression) and everything it reaches, monomorphised.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -174,6 +196,9 @@ pub struct Program {
     pub axioms: Vec<Axiom>,
     /// The abstracted callees (V6 A6): `(term_name, member)`, sorted, deduplicated.
     pub abstracted: Vec<(String, MemberRef)>,
+    /// The checked call sites of a [`definition`]'s own body (V6 A12), in walk order; empty
+    /// for a property.
+    pub calls: Vec<CallSite>,
 }
 
 /// Why a property is not attempted: the reason text, e.g. `uses String in lib.std.string.split`.
@@ -261,6 +286,46 @@ pub fn property_with(
     m.finish(params, MTy::Bool, body)
 }
 
+/// A definition (V6 A12): its parameters (type variables at `Int`), its body and its result
+/// type, with every callee inlined, and [`Program::calls`]: each call in its own body (not its
+/// callees') to a callee `specs` gives requires rows, wrapped in [`MExpr::Site`]. Only
+/// [`Specs::requires`] is asked; nothing is abstracted. `name` names it in reasons.
+/// Same stack requirement as [`property`].
+pub fn definition(
+    cb: &Codebase,
+    member: MemberRef,
+    name: &str,
+    specs: &mut dyn Specs,
+) -> Result<Program, NotAttempted> {
+    let mut m = Mono::new(cb, specs)?;
+    m.inline_only = true;
+    let (defs, i) = m.def(member)?;
+    let def = &defs[i];
+    m.effects(member, def, name)?;
+    let mut b = Body::new(
+        Some(member),
+        None,
+        name,
+        ints(def.scheme.first_order.len()),
+        &def.body,
+    );
+    b.calls = true;
+    let mut scope = Vec::new();
+    let mut params = Vec::new();
+    let mut e = &def.body;
+    while let HCore::Lam { param_ty, body } = e {
+        let t = m.ty(param_ty, &b.subst, None, name)?;
+        m.sort(&t, name)?;
+        scope.push(Entry::Val(t.clone()));
+        params.push(t);
+        e = body;
+    }
+    let (body, ret) = m.expr(&mut b, e, &mut scope)?;
+    m.sort(&ret, name)?;
+    m.reached.entry(member).or_default().extend(b.callees);
+    m.finish(params, ret, body)
+}
+
 /// A closed expression (`cx.convert`ed), for the agreement suite: the same checks except its own
 /// effects (A1: closed rows may use `/`), with no params.
 ///
@@ -309,6 +374,8 @@ struct Body<'d> {
     callees: Vec<MemberRef>,
     /// An axiom's body (V6 A10): its division sites need no obligation.
     axiom: bool,
+    /// A definition's own body (V6 A12): its calls of callees with requires rows are sites.
+    calls: bool,
 }
 
 impl<'d> Body<'d> {
@@ -328,6 +395,7 @@ impl<'d> Body<'d> {
             located: None,
             callees: Vec::new(),
             axiom: false,
+            calls: false,
         }
     }
 
@@ -467,6 +535,11 @@ struct Mono<'a, 'p> {
     effects_done: HashSet<MemberRef>,
     /// Each member's reached callees in other groups.
     reached: HashMap<MemberRef, Vec<MemberRef>>,
+    /// Abstract nothing (V6 A12: a definition's program inlines every callee).
+    inline_only: bool,
+    /// Each callee's requires rows, as `specs` gave them, asked once per callee.
+    requires: HashMap<MemberRef, Vec<(String, MemberRef)>>,
+    calls: Vec<CallSite>,
 }
 
 impl<'a, 'p> Mono<'a, 'p> {
@@ -500,6 +573,9 @@ impl<'a, 'p> Mono<'a, 'p> {
             div_pending: Vec::new(),
             effects_done: HashSet::new(),
             reached: HashMap::new(),
+            inline_only: false,
+            requires: HashMap::new(),
+            calls: Vec::new(),
         })
     }
 
@@ -755,6 +831,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             assumed,
             axioms: self.axioms,
             abstracted,
+            calls: self.calls,
         })
     }
 
@@ -1359,12 +1436,12 @@ impl<'a, 'p> Mono<'a, 'p> {
                         idx: *i,
                     },
                 };
-                self.call(b, m, Inst::Stored(inst), args, scope)
+                self.call(b, node, m, Inst::Stored(inst), args, scope)
             }
             HCore::Var { index, .. } => match self.lookup(scope, *index, &b.who)? {
                 (Entry::Alias(m, inst), _) => {
                     let (m, inst) = (*m, inst.clone());
-                    self.call(b, m, Inst::Mono(inst), args, scope)
+                    self.call(b, node, m, Inst::Mono(inst), args, scope)
                 }
                 (Entry::Val(_), _) => Err(fn_value(&b.who)),
             },
@@ -1398,6 +1475,7 @@ impl<'a, 'p> Mono<'a, 'p> {
     fn call(
         &mut self,
         b: &mut Body,
+        node: &HCore,
         m: MemberRef,
         inst: Inst,
         args: &[&HCore],
@@ -1448,7 +1526,13 @@ impl<'a, 'p> Mono<'a, 'p> {
             b.callees.push(m);
         }
         let ret = self.funs[f].ret.clone();
-        Ok((MExpr::Call(f, es), ret))
+        let call = MExpr::Call(f, es);
+        if b.calls
+            && let Some(site) = self.call_site(b, node, m, &ts)?
+        {
+            return Ok((MExpr::Site(site, Box::new(call)), ret));
+        }
+        Ok((call, ret))
     }
 
     /// Whether a call of `m` (whose group has `group_len` members) at `inst`, from body `b`,
@@ -1458,7 +1542,8 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// Each queued axiom must later pass mono too (see `finish`): one it declines declines the
     /// whole program, and the attempt falls back to inlining.
     fn abstracts(&mut self, b: &Body, m: MemberRef, group_len: usize, inst: &[MTy]) -> R<bool> {
-        if Some(m) == self.subject
+        if self.inline_only
+            || Some(m) == self.subject
             || Some(m.hash) == b.group()
             || group_len != 1
             || inst.iter().any(|t| *t != MTy::Int)
@@ -1525,30 +1610,36 @@ impl<'a, 'p> Mono<'a, 'p> {
         Ok(f)
     }
 
+    /// `node`'s `NodeId` in the body being walked, and its short AST path and source text when
+    /// the member has a source map. None for a closed expression's body.
+    fn locate(&mut self, b: &mut Body, node: &HCore) -> Option<(NodeId, Option<(String, String)>)> {
+        let m = b.member?;
+        let (nodes, map) = b.located.get_or_insert_with(|| {
+            let nodes = b
+                .root
+                .preorder()
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| (n as *const HCore, i as NodeId))
+                .collect();
+            (nodes, self.cb.source_map(&m.hash, m.idx).ok())
+        });
+        let n = *nodes.get(&(node as *const HCore))?;
+        let at = match map {
+            Some(map) if (n as usize) < map.len() => Some((
+                short_path(map.name(), &map.path(n).to_string()),
+                map.text(n),
+            )),
+            _ => None,
+        };
+        Some((n, at))
+    }
+
     /// Records a division site at `node` of the body being walked (A1).
     fn site(&mut self, b: &mut Body, node: &HCore) -> SiteId {
-        let path = match b.member {
-            None => b.who.clone(),
-            Some(m) => {
-                let (nodes, map) = b.located.get_or_insert_with(|| {
-                    let nodes = b
-                        .root
-                        .preorder()
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, n)| (n as *const HCore, i as NodeId))
-                        .collect();
-                    (nodes, self.cb.source_map(&m.hash, m.idx).ok())
-                });
-                match (nodes.get(&(node as *const HCore)), map) {
-                    (Some(n), Some(map)) if (*n as usize) < map.len() => format!(
-                        "{}: {}",
-                        short_path(map.name(), &map.path(*n).to_string()),
-                        map.text(*n)
-                    ),
-                    _ => b.who.clone(),
-                }
-            }
+        let path = match self.locate(b, node) {
+            Some((_, Some((path, text)))) => format!("{path}: {text}"),
+            _ => b.who.clone(),
         };
         self.sites.push(Site {
             fun: b.fun,
@@ -1556,6 +1647,66 @@ impl<'a, 'p> Mono<'a, 'p> {
             in_axiom: b.axiom,
         });
         self.sites.len() - 1
+    }
+
+    /// The call site (V6 A12) of the call `node` of `m`, with arguments of types `args`, in a
+    /// definition's own body: recorded when `m` has requires rows (each row's instance
+    /// registered, its type variables bound by the arguments' types, any left at `Unit`).
+    fn call_site(
+        &mut self,
+        b: &mut Body,
+        node: &HCore,
+        m: MemberRef,
+        args: &[MTy],
+    ) -> R<Option<CallSiteId>> {
+        let rows = match self.requires.get(&m) {
+            Some(rows) => rows.clone(),
+            None => {
+                let rows = self.specs.requires(m);
+                self.requires.insert(m, rows.clone());
+                rows
+            }
+        };
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let Some((at, located)) = self.locate(b, node) else {
+            return Ok(None);
+        };
+        let mut requires = Vec::with_capacity(rows.len());
+        for (row, rm) in rows {
+            let (g, i) = self.def(rm)?;
+            let def = &g[i];
+            if arity(&def.body) != args.len() {
+                return Err(cannot_follow(&b.who));
+            }
+            let mut binds = vec![None; def.scheme.first_order.len()];
+            let mut t = &def.scheme.ty;
+            for a in args {
+                let HTy::Fun(p, _, r) = t else {
+                    return Err(cannot_follow(&b.who));
+                };
+                if !self.unify(p, a, &mut binds, None, &b.who)? {
+                    return Err(cannot_follow(&b.who));
+                }
+                t = r;
+            }
+            let inst = binds.into_iter().map(|t| t.unwrap_or(MTy::Unit)).collect();
+            let f = self.instance(rm, def, inst, false)?;
+            if self.funs[f].params != args || self.funs[f].ret != MTy::Bool {
+                return Err(cannot_follow(&b.who));
+            }
+            requires.push((row, f));
+        }
+        let callee = self.term_name(m)?;
+        self.calls.push(CallSite {
+            path: located.map_or_else(|| b.who.clone(), |(path, _)| path),
+            node: at,
+            callee,
+            requires,
+            args: args.to_vec(),
+        });
+        Ok(Some(self.calls.len() - 1))
     }
 }
 

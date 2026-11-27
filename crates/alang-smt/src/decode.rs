@@ -367,6 +367,7 @@ mod tests {
             assumed: vec![],
             axioms: vec![],
             abstracted: vec![],
+            calls: vec![],
         };
         let e = crate::encode::encode(&p, Default::default());
         (p, e)

@@ -16,6 +16,7 @@ use crate::enumerate::Enumerator;
 use crate::evidence::Evidence;
 use crate::generate::{Gen, data_names};
 use crate::harness::{Harness, Trial};
+use crate::precondition::preconditions;
 use crate::proofcache::{self, Row};
 use crate::prove::combine::{
     Attempting, PlanProof, Proving, false_failure, plan_proof, shown, with_proof,
@@ -562,7 +563,8 @@ fn check_with(
     /// sampling run when `sample`, else the cached record; then an attempt when `eligible`
     /// and it has no valid proof by then).
     enum Plan<'a> {
-        Known(CheckResult),
+        /// With its property and, for a spec property, its implementation (a caller, A11).
+        Known(CheckResult, &'a PropInfo, Option<MemberRef>),
         Skip,
         Run {
             p: &'a PropInfo,
@@ -577,18 +579,22 @@ fn check_with(
     let mut plan = Vec::new();
     for (p, imp) in with_implementations(cb, &selected)? {
         let Some(imp) = imp else {
-            plan.push(Plan::Known(annotate(
-                cb,
+            plan.push(Plan::Known(
+                annotate(
+                    cb,
+                    p,
+                    result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0),
+                ),
                 p,
-                result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0),
-            )));
+                None,
+            ));
             continue;
         };
         let implementation = match runnable(p, &imp) {
             Ok(m) => m,
             Err(r) => {
                 plan.push(if reports_known(scope, p) {
-                    Plan::Known(annotate(cb, p, r))
+                    Plan::Known(annotate(cb, p, r), p, None)
                 } else {
                     Plan::Skip
                 });
@@ -631,7 +637,7 @@ fn check_with(
                         from_record(p, r),
                         proof.valid,
                     )?;
-                    Plan::Known(annotate(cb, p, r))
+                    Plan::Known(annotate(cb, p, r), p, implementation)
                 }
                 _ => Plan::Skip,
             }
@@ -644,10 +650,23 @@ fn check_with(
         .filter(|w| matches!(w, Plan::Run { sample: true, .. }))
         .count();
     let mut out = Vec::new();
+    // Each result's spec target, and the callers (A11): the distinct implementations of the
+    // spec properties reported, in order.
+    let mut owners: Vec<Option<String>> = Vec::new();
+    let mut callers: Vec<(String, MemberRef)> = Vec::new();
+    let mut report = |out: &mut Vec<CheckResult>, r, p: &PropInfo, imp: Option<MemberRef>| {
+        if let (Some(t), Some(m)) = (&p.target, imp)
+            && !callers.iter().any(|(_, c)| *c == m)
+        {
+            callers.push((t.clone(), m));
+        }
+        owners.push(p.target.clone());
+        out.push(r);
+    };
     for work in plan {
         let (p, implementation, cached, sample, eligible, proof) = match work {
-            Plan::Known(r) => {
-                out.push(r);
+            Plan::Known(r, p, imp) => {
+                report(&mut out, r, p, imp);
                 continue;
             }
             Plan::Skip => continue,
@@ -721,7 +740,20 @@ fn check_with(
             }
             _ => shown(cb, &mut cache, p, implementation, r, proof.valid)?,
         };
-        out.push(annotate(cb, p, r));
+        let r = annotate(cb, p, r);
+        report(&mut out, r, p, implementation);
+    }
+    // Spec §5 (A11): with `prove`, the callers' call sites, each caller's warnings on its
+    // first result.
+    if let Some(pv) = &mut proving
+        && !callers.is_empty()
+        && !stopped(deadline, &cfg.trial)
+    {
+        for (target, ws) in preconditions(cb, &cx, pv, &callers, cfg, deadline)? {
+            if let Some(i) = owners.iter().position(|o| o.as_deref() == Some(&target)) {
+                out[i].warnings.extend(ws);
+            }
+        }
     }
     Ok(out)
 }

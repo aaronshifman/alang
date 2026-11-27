@@ -536,6 +536,7 @@ impl<'a> Printer<'a> {
             MExpr::Match(_, scrut, arms) => {
                 self.match_chain(scrut, arms, out, &mut |pr, e, out| pr.write(e, out))
             }
+            MExpr::Site(_, call) => self.write(call, out),
         }
     }
 
@@ -818,6 +819,7 @@ fn triggers(
             }
             MExpr::Let(_, v, b) => vec![(v, depth), (b, depth + 1)],
             MExpr::If(c, t, f) => vec![(c, depth), (t, depth), (f, depth)],
+            MExpr::Site(_, call) => vec![(&**call, depth)],
             MExpr::Match(_, s, arms) => {
                 let mut k = vec![(&**s, depth)];
                 for (pat, rhs) in arms {

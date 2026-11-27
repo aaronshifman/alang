@@ -39,7 +39,7 @@ fn builtin(name: &str) -> HTy {
 }
 
 /// A reference to member `m`, instantiated at `Int` everywhere (Core types are informational).
-fn reference(cb: &Codebase, m: MemberRef) -> Result<HCore, Vec<Diagnostic>> {
+pub(crate) fn reference(cb: &Codebase, m: MemberRef) -> Result<HCore, Vec<Diagnostic>> {
     let group = cb.term_group(&m.hash).map_err(|d| vec![d])?;
     let def = group
         .get(m.idx as usize)

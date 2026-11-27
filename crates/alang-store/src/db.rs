@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS modular_proofs (
   key BLOB PRIMARY KEY, prop_name TEXT NOT NULL, method TEXT NOT NULL, solver TEXT NOT NULL,
   encoding INTEGER NOT NULL, assumptions TEXT NOT NULL, callees TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS modular_proofs_by_name ON modular_proofs (prop_name);
+CREATE TABLE IF NOT EXISTS precondition_checks (caller_hash BLOB NOT NULL, caller_idx INTEGER NOT NULL, key BLOB NOT NULL, solver TEXT NOT NULL, encoding INTEGER NOT NULL, warnings TEXT NOT NULL, PRIMARY KEY (caller_hash, caller_idx, key));
 CREATE TABLE IF NOT EXISTS counterexamples (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, args TEXT NOT NULL,
   PRIMARY KEY (prop_hash, prop_idx, args));

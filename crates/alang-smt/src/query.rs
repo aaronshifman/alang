@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use crate::encode::{Encoded, Printer, ZERO, symbol};
-use crate::mono::{DataId, FunId, MExpr, MTy, Program, SiteId};
+use crate::mono::{CallSiteId, DataId, FunId, MExpr, MTy, Program, SiteId};
 use crate::solver::Query;
 
 /// The input constants `|x0|…`, as the encoder names the property's parameters.
@@ -75,15 +75,19 @@ pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
             };
             let mut script = e.opaque_decls.clone();
             declare(&mut script, e, fun, params);
-            let mut inside = HashSet::new();
-            assert!(
-                contains(body, s, &mut inside),
-                "site {s} ({}) is not in its body",
-                p.sites[s].path
+            let z = reaches(
+                e,
+                fun,
+                body,
+                Target::Div(s),
+                &p.sites[s].path,
+                &mut |pr, at| {
+                    let MExpr::Div(_, _, _, b) = at else {
+                        unreachable!("a division site is a division")
+                    };
+                    format!("(= {} {ZERO})", pr.expr(b))
+                },
             );
-            let mut pr = e.printer(fun);
-            let mut z = String::new();
-            zero(&mut pr, body, s, &inside, &mut z);
             let _ = writeln!(script, "(assert {z})");
             Obligation {
                 site: s,
@@ -96,6 +100,58 @@ pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
         .collect()
 }
 
+/// The precondition query (V6 A12) of requires row `row` (an index into the site's
+/// `requires`) at call site `site` of the definition `p` (a [`crate::mono::definition`]):
+/// [`Encoded::decls`], its inputs `|x0|…` declared and valid, a constant `|w0|…` per argument
+/// of the call, and `(assert V)` with `V` = "evaluating the body reaches the site with the row
+/// false": [`definedness`]'s path walk, whose leaf at the site is
+/// `(and (not (ROW a₀ …)) (= |w0| a₀) …)`, `aᵢ` the call's arguments. `values` = the inputs,
+/// then the `w`s. `sat` is a candidate violation, to be replayed; `unsat` means every call
+/// there meets the row.
+///
+/// Full definitions, not [`Encoded::opaque_decls`]: the definition's division sites are safe
+/// first (every obligation `unsat`), and a model must be one the interpreter can replay.
+/// Recursive over the body: run it on a [`crate::STACK`]-sized stack.
+pub fn precondition(p: &Program, e: &Encoded, site: CallSiteId, row: usize) -> Query {
+    let call = &p.calls[site];
+    let (_, row_fun) = call.requires[row];
+    let mut script = e.decls.clone();
+    declare(&mut script, e, None, &p.params);
+    let ws: Vec<String> = (0..call.args.len())
+        .map(|i| symbol(&format!("w{i}")))
+        .collect();
+    for (w, t) in ws.iter().zip(&call.args) {
+        let _ = writeln!(script, "(declare-const {w} {})", e.sort(t));
+    }
+    let v = reaches(
+        e,
+        None,
+        &p.body,
+        Target::Call(site),
+        &call.path,
+        &mut |pr, at| {
+            let MExpr::Site(_, inner) = at else {
+                unreachable!("a call site is a site")
+            };
+            let MExpr::Call(_, args) = &**inner else {
+                unreachable!("a call site wraps a call")
+            };
+            let mut parts = vec![format!(
+                "(not {})",
+                pr.expr(&MExpr::Call(row_fun, args.clone()))
+            )];
+            for (w, a) in ws.iter().zip(args) {
+                parts.push(format!("(= {w} {})", pr.expr(a)));
+            }
+            format!("(and {})", parts.join(" "))
+        },
+    );
+    let _ = writeln!(script, "(assert {v})");
+    let mut values = inputs(e);
+    values.extend(ws);
+    Query { script, values }
+}
+
 /// Declares `fun`'s parameters (of types `params`) and asserts each one's validity (A10).
 fn declare(script: &mut String, e: &Encoded, fun: Option<FunId>, params: &[MTy]) {
     for (x, t) in e.param_names(fun).iter().zip(params) {
@@ -106,19 +162,57 @@ fn declare(script: &mut String, e: &Encoded, fun: Option<FunId>, params: &[MTy])
     }
 }
 
-/// Records in `inside` every node of `e` that contains site `s`; returns whether `e` does.
-fn contains(e: &MExpr, s: SiteId, inside: &mut HashSet<*const MExpr>) -> bool {
+/// What a path walk looks for: a division site (A1) or a checked call site (V6 A12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Div(SiteId),
+    Call(CallSiteId),
+}
+
+/// The condition at the target node, printed with the binders in scope there.
+type Leaf<'f, 'a> = dyn FnMut(&mut Printer<'a>, &MExpr) -> String + 'f;
+
+/// `R_t(body)`, the path walk shared by [`definedness`] and [`precondition`]: "evaluating
+/// `body` (function `fun`'s, or the entry's) reaches `t` with `leaf` true". `path` names the
+/// target in the panic for a target missing from its body.
+fn reaches<'e>(
+    e: &'e Encoded,
+    fun: Option<FunId>,
+    body: &MExpr,
+    t: Target,
+    path: &str,
+    leaf: &mut Leaf<'_, 'e>,
+) -> String {
+    let mut inside = HashSet::new();
+    assert!(
+        contains(body, t, &mut inside),
+        "{t:?} ({path}) is not in its body"
+    );
+    let mut pr = e.printer(fun);
+    let mut out = String::new();
+    let mut w = Walk {
+        t,
+        inside: &inside,
+        leaf,
+    };
+    reach(&mut pr, body, &mut w, &mut out);
+    out
+}
+
+/// Records in `inside` every node of `e` that contains target `t`; returns whether `e` does.
+fn contains(e: &MExpr, t: Target, inside: &mut HashSet<*const MExpr>) -> bool {
     let mut any = |xs: &mut dyn Iterator<Item = &MExpr>| {
-        // Every child is visited (no short-circuit): a site can't occur twice, but this keeps
-        // the record complete whatever mono emits.
-        xs.fold(false, |acc, x| contains(x, s, inside) | acc)
+        // Every child is visited (no short-circuit): a target can't occur twice, but this
+        // keeps the record complete whatever mono emits.
+        xs.fold(false, |acc, x| contains(x, t, inside) | acc)
     };
     let here = match e {
         MExpr::Int(_) | MExpr::Bool(_) | MExpr::Char(_) | MExpr::Unit | MExpr::Var(_) => false,
         MExpr::Call(_, args) | MExpr::Prim(_, args) | MExpr::Ctor(_, _, args) => {
             any(&mut args.iter())
         }
-        MExpr::Div(_, s2, a, b) => any(&mut [&**a, &**b].into_iter()) | (*s2 == s),
+        MExpr::Div(_, s2, a, b) => any(&mut [&**a, &**b].into_iter()) | (t == Target::Div(*s2)),
+        MExpr::Site(c, call) => any(&mut std::iter::once(&**call)) | (t == Target::Call(*c)),
         MExpr::Eq(_, a, b) | MExpr::Compare(_, a, b) | MExpr::Let(_, a, b) => {
             any(&mut [&**a, &**b].into_iter())
         }
@@ -142,73 +236,95 @@ fn or(parts: Vec<String>) -> String {
     }
 }
 
-/// `Z_s(e)` (see [`definedness`]) into `out`, with `pr` holding `e`'s binders.
-fn zero(
-    pr: &mut Printer<'_>,
-    e: &MExpr,
-    s: SiteId,
-    inside: &HashSet<*const MExpr>,
-    out: &mut String,
-) {
-    let has = |x: &MExpr| inside.contains(&(x as *const MExpr));
-    if !has(e) {
+/// One path walk's target, the nodes holding it, and the condition at it.
+struct Walk<'w, 'f, 'a> {
+    t: Target,
+    inside: &'w HashSet<*const MExpr>,
+    leaf: &'w mut Leaf<'f, 'a>,
+}
+
+impl Walk<'_, '_, '_> {
+    fn has(&self, x: &MExpr) -> bool {
+        self.inside.contains(&(x as *const MExpr))
+    }
+}
+
+/// `R_t(e)` of each operand in `xs` that holds the target; the others contribute `false`.
+fn operands<'a>(
+    pr: &mut Printer<'a>,
+    xs: &mut dyn Iterator<Item = &MExpr>,
+    w: &mut Walk<'_, '_, 'a>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for x in xs {
+        if w.has(x) {
+            let mut o = String::new();
+            reach(pr, x, w, &mut o);
+            out.push(o);
+        }
+    }
+    out
+}
+
+/// `R_t(e)` (see [`definedness`], where it is `Z_s`) into `out`, with `pr` holding `e`'s
+/// binders.
+fn reach<'a>(pr: &mut Printer<'a>, e: &MExpr, w: &mut Walk<'_, '_, 'a>, out: &mut String) {
+    if !w.has(e) {
         out.push_str("false");
         return;
     }
-    // Z of each operand that holds `s`; the others contribute `false`.
-    let z = |pr: &mut Printer<'_>, xs: &mut dyn Iterator<Item = &MExpr>| -> Vec<String> {
-        xs.filter(|x| has(x))
-            .map(|x| {
-                let mut o = String::new();
-                zero(pr, x, s, inside, &mut o);
-                o
-            })
-            .collect()
-    };
     let text = match e {
         MExpr::Int(_) | MExpr::Bool(_) | MExpr::Char(_) | MExpr::Unit | MExpr::Var(_) => {
-            unreachable!("a leaf holds no site")
+            unreachable!("a leaf holds no target")
         }
         MExpr::Call(_, args) | MExpr::Prim(_, args) | MExpr::Ctor(_, _, args) => {
-            or(z(pr, &mut args.iter()))
+            or(operands(pr, &mut args.iter(), w))
         }
         MExpr::Div(_, s2, a, b) => {
-            let mut parts = z(pr, &mut [&**a, &**b].into_iter());
-            if *s2 == s {
-                parts.push(format!("(= {} {ZERO})", pr.expr(b)));
+            let mut parts = operands(pr, &mut [&**a, &**b].into_iter(), w);
+            if w.t == Target::Div(*s2) {
+                parts.push((w.leaf)(pr, e));
             }
             or(parts)
         }
-        MExpr::Eq(_, a, b) | MExpr::Compare(_, a, b) => or(z(pr, &mut [&**a, &**b].into_iter())),
+        MExpr::Site(c, call) => {
+            // The call's arguments are evaluated before the call is reached.
+            let mut parts = operands(pr, &mut std::iter::once(&**call), w);
+            if w.t == Target::Call(*c) {
+                parts.push((w.leaf)(pr, e));
+            }
+            or(parts)
+        }
+        MExpr::Eq(_, a, b) | MExpr::Compare(_, a, b) => {
+            or(operands(pr, &mut [&**a, &**b].into_iter(), w))
+        }
         MExpr::Let(_, v, body) => {
-            let mut parts = z(pr, &mut std::iter::once(&**v));
-            if has(body) {
+            let mut parts = operands(pr, &mut std::iter::once(&**v), w);
+            if w.has(body) {
                 let mut o = String::new();
-                pr.let_in(v, &mut o, &mut |pr, o| zero(pr, body, s, inside, o));
+                pr.let_in(v, &mut o, &mut |pr, o| reach(pr, body, w, o));
                 parts.push(o);
             }
             or(parts)
         }
         MExpr::If(c, t, f) => {
-            let mut parts = z(pr, &mut std::iter::once(&**c));
-            if has(t) || has(f) {
+            let mut parts = operands(pr, &mut std::iter::once(&**c), w);
+            if w.has(t) || w.has(f) {
                 let c = pr.expr(c);
                 let mut o = format!("(ite {c} ");
-                zero(pr, t, s, inside, &mut o);
+                reach(pr, t, w, &mut o);
                 o.push(' ');
-                zero(pr, f, s, inside, &mut o);
+                reach(pr, f, w, &mut o);
                 o.push(')');
                 parts.push(o);
             }
             or(parts)
         }
         MExpr::Match(_, scrut, arms) => {
-            let mut parts = z(pr, &mut std::iter::once(&**scrut));
-            if arms.iter().any(|(_, rhs)| has(rhs)) {
+            let mut parts = operands(pr, &mut std::iter::once(&**scrut), w);
+            if arms.iter().any(|(_, rhs)| w.has(rhs)) {
                 let mut o = String::new();
-                pr.match_chain(scrut, arms, &mut o, &mut |pr, rhs, o| {
-                    zero(pr, rhs, s, inside, o)
-                });
+                pr.match_chain(scrut, arms, &mut o, &mut |pr, rhs, o| reach(pr, rhs, w, o));
                 parts.push(o);
             }
             or(parts)

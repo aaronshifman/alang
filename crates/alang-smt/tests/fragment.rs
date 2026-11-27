@@ -511,3 +511,65 @@ fn a_type_with_a_row_parameter_is_not_attempted() {
         "uses a type with effect parameters (Handler) in pure-h"
     );
 }
+
+/// A provider with each callee's current requires rows (V6 A12), and no interface.
+struct Rows<'a>(&'a Codebase);
+
+impl mono::Specs for Rows<'_> {
+    fn interface(&mut self, _: alang_store::MemberRef) -> Option<Vec<alang_store::PropInfo>> {
+        None
+    }
+
+    fn requires(
+        &mut self,
+        callee: alang_store::MemberRef,
+    ) -> Vec<(String, alang_store::MemberRef)> {
+        let name = self.0.term_name(&callee.hash, callee.idx).unwrap();
+        self.0
+            .requires(&name)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.name.rsplit('/').next().unwrap().to_string(), r.member))
+            .collect()
+    }
+}
+
+#[test]
+fn a_definition_has_a_call_site_per_call_in_its_own_body() {
+    // `two` calls `pred` itself once, and through `mid`, whose call is not `two`'s site.
+    let c = cb("(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))) (requires small (fn (n) (< n 100))))
+(def mid (fn (n) (pred n)))
+(def two (fn (n) (+ (pred n) (mid n))))");
+    let two = c
+        .current_member(alang_store::Kind::Term, "two")
+        .unwrap()
+        .unwrap();
+    let p = mono::definition(&c, two, "two", &mut Rows(&c)).unwrap();
+    assert_eq!(
+        (p.params.clone(), p.ret.clone()),
+        (vec![MTy::Int], MTy::Int)
+    );
+    assert_eq!(p.calls.len(), 1, "{:?}", p.calls);
+    let site = &p.calls[0];
+    assert_eq!(site.callee, "pred");
+    assert!(site.path.starts_with("two/body/"), "{}", site.path);
+    assert_eq!(site.args, vec![MTy::Int]);
+    let rows: Vec<&str> = site.requires.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(rows, ["pos", "small"]);
+    for (_, f) in &site.requires {
+        assert_eq!(p.funs[*f].ret, MTy::Bool);
+    }
+    // The site wraps the call in the body; `mid`'s own body has none.
+    fn sites(e: &MExpr) -> usize {
+        match e {
+            MExpr::Site(_, call) => 1 + sites(call),
+            MExpr::Call(_, a) | MExpr::Prim(_, a) | MExpr::Ctor(_, _, a) => {
+                a.iter().map(sites).sum()
+            }
+            _ => 0,
+        }
+    }
+    assert_eq!(sites(&p.body), 1);
+    assert!(p.funs.iter().all(|f| sites(&f.body) == 0));
+}

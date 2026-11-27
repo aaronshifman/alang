@@ -1,5 +1,5 @@
 //! The check cache's rows (`checks`, `counterexamples`, `adequacy`, `proofs`,
-//! `modular_proofs`), a snapshot of the image to check on, and merging what a check wrote on
+//! `modular_proofs`, `precondition_checks`), a snapshot of the image to check on, and merging what a check wrote on
 //! the snapshot back into the image (C5b).
 
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,7 @@ use crate::db::{
 };
 use crate::hash::Hash;
 use crate::modular::{ModularRecord, all_modular, delete_modular, get_modular, put_modular};
+use crate::preconds::{PreconditionRecord, all_preconditions, get_precondition, put_precondition};
 use crate::proofs::{ProofRecord, all_proofs, delete_proof, get_proof, put_proof};
 
 /// A cached adequacy result: `spec_key`'s properties against mutants of `subject`.
@@ -40,6 +41,8 @@ pub struct CacheRows {
     pub proofs: Vec<ProofRecord>,
     /// Modular proofs (V6 A9), oldest first.
     pub modular_proofs: Vec<ModularRecord>,
+    /// Call-site precondition checks (V6 A12), oldest first.
+    pub preconditions: Vec<PreconditionRecord>,
 }
 
 /// A row a check wrote, with the row it replaced (`None`: there was none).
@@ -64,6 +67,8 @@ pub struct CacheDelta {
     pub modular_proofs: Vec<Written<ModularRecord>>,
     /// Modular proofs forgotten (contradicted, or failed when proved again), as they were.
     pub forgotten_modular: Vec<ModularRecord>,
+    /// Precondition checks recorded or replaced (V6 A12); checking never forgets one.
+    pub preconditions: Vec<Written<PreconditionRecord>>,
 }
 
 impl CacheDelta {
@@ -76,6 +81,7 @@ impl CacheDelta {
             && self.forgotten_proofs.is_empty()
             && self.modular_proofs.is_empty()
             && self.forgotten_modular.is_empty()
+            && self.preconditions.is_empty()
     }
 }
 
@@ -101,6 +107,11 @@ impl CacheRows {
         let kept_proofs: HashSet<_> = self.proofs.iter().map(proof_key).collect();
         let old_modular: HashMap<_, _> = before.modular_proofs.iter().map(|r| (r.key, r)).collect();
         let kept_modular: HashSet<_> = self.modular_proofs.iter().map(|r| r.key).collect();
+        let old_pre: HashMap<_, _> = before
+            .preconditions
+            .iter()
+            .map(|r| ((r.caller, r.key), r))
+            .collect();
         let old_checks: HashMap<_, _> = before.checks.iter().map(|r| (check_key(r), r)).collect();
         let old_cx: HashSet<_> = before.counterexamples.iter().collect();
         let old_ade: HashMap<_, _> = before
@@ -146,6 +157,11 @@ impl CacheRows {
                 .iter()
                 .filter(|r| !kept_modular.contains(&r.key))
                 .cloned()
+                .collect(),
+            preconditions: self
+                .preconditions
+                .iter()
+                .filter_map(|r| changed(old_pre.get(&(r.caller, r.key)).copied(), r))
                 .collect(),
         }
     }
@@ -226,6 +242,7 @@ impl Codebase {
             adequacy: all_adequacy(&self.conn)?,
             proofs: all_proofs(&self.conn)?,
             modular_proofs: all_modular(&self.conn)?,
+            preconditions: all_preconditions(&self.conn)?,
         })
     }
 
@@ -238,6 +255,7 @@ impl Codebase {
     /// added (a union). An adequacy row written meanwhile is kept if it has more trials. A
     /// proof is recorded or forgotten unless the image's row for its key changed meanwhile.
     /// Modular proofs (V6 A9) merge as proofs do, by their query key.
+    /// Precondition checks (V6 A12) are recorded as proofs are, by caller and key.
     /// A proof never overrides a `checks` row: a refutation merged next to a proof is a
     /// contradiction that reading the result reports (V5, A16).
     /// Rows of members that are no longer current are merged too: they are valid cache entries.
@@ -305,6 +323,11 @@ impl Codebase {
         for gone in &delta.forgotten_modular {
             if get_modular(&tx, gone.key)?.as_ref() == Some(gone) {
                 delete_modular(&tx, gone.key)?;
+            }
+        }
+        for w in &delta.preconditions {
+            if get_precondition(&tx, w.after.caller, w.after.key)? == w.before {
+                put_precondition(&tx, &w.after)?;
             }
         }
         tx.commit().map_err(internal)

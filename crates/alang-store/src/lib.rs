@@ -17,6 +17,7 @@ mod libs;
 mod locks;
 mod modular;
 mod notes;
+mod preconds;
 mod prelude;
 mod probe;
 mod proofs;
@@ -49,6 +50,7 @@ pub use libs::{Bundle, Changed, DepEntry, Lib, Listing, Manifest, Removed, Upgra
 pub use locks::{Lock, LockState, LockView};
 pub use modular::ModularRecord;
 pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
+pub use preconds::PreconditionRecord;
 pub use prelude::prelude_hash;
 pub use probe::{Polymorphic, Probe, ProbeAt};
 pub use proofs::ProofRecord;

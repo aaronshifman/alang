@@ -122,15 +122,16 @@ Two things to know:
 
 ## Builtins
 
-`alang guide` lists every builtin with its type. Besides Int, String, Char, array, ref, console
+`alang guide` lists every builtin. Besides Int, String, Char, array, ref, console
 and file operations, there are:
 
 - **Floats.** `+. -. *. /. <. <=. >. >=.`, `int->float`, `float->int`, and IEEE math (NaN or an
   infinity outside the domain; `round` is half away from zero): `sqrt floor ceil round trunc exp
   log log2 log10 sin cos tan asin acos atan atan2 powf` (`powf` is Float power; std's `int.pow`
   is Int power and returns an `(Option Int)`), `is-nan is-infinite is-finite`, and
-  `string->float : (-> String (Option Float))`. The literals `#nan`, `#inf` and `#-inf` are how `show` prints them; `eq`, `compare`
-  and `hash` treat every NaN as one value, ordered after `#inf`.
+  `string->float : (-> String (Option Float))`. The literals `#nan`, `#inf` and `#-inf` are
+  how `show` prints them; `eq`, `compare` and `hash` treat every NaN as one value, ordered after
+  `#inf`.
 - **Bitwise ops** on the 63-bit two's-complement Int: `bit-and bit-or bit-xor bit-not bit-count
   shift-left shift-right shift-right-logical`. A shift amount outside 0..=62 faults with
   `int.bad_shift`.

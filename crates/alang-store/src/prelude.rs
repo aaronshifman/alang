@@ -266,6 +266,8 @@ fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
         .map(|l| l.mount)
         .collect();
     let mut found = Vec::new();
+    // Every kind that binds a new name (as `resolve::reserved` sees it): a new named kind must be
+    // added here, or migrate lets its clashes through to fail late in the import.
     for (kind, what) in [
         (Kind::Data, "type"),
         (Kind::Term, "term"),

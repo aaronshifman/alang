@@ -561,7 +561,8 @@ fn a_twin_defined_beside_one_from_outside_counts_only_when_both_are_used() {
 
 #[test]
 fn bytes_literals_move_no_existing_hash() {
-    // Golden hashes recorded at 07109e1, before `Lit::Bytes` (hash tag 6) existed.
+    // Golden hashes recorded before B1's literal changes: `Lit::Bytes` (hash tag 6) and NaN
+    // canonicalisation must not move any of them.
     let golden = [
         (
             "(def x \"a\")",
@@ -572,6 +573,22 @@ fn bytes_literals_move_no_existing_hash() {
             "(def y (fn (s) (match s (\"a\" 1) (_ 2))))",
             "y",
             "f0d59e54e3c0eabdf4442c93d7c9f21b894aa92ef7a12b9eda0df374be15dc9f",
+        ),
+        // Floats other than NaN encode by bits as before (recorded at main e7527be).
+        (
+            "(def x 1.5)",
+            "x",
+            "2ab726a86ed64ffebac24e7b1b89b81554c9b27a25cc290577d5cc683111d07c",
+        ),
+        (
+            "(def x -0.0)",
+            "x",
+            "14fcb3095c4ed25b0dbf2d4440ee4e96c7b56c02849493f8d8e28e0e84b87038",
+        ),
+        (
+            "(def x 1.0e-310)",
+            "x",
+            "475c51466becdd5775a37576b446603d2b7348b9372a71ad189e3c5d0970cf4d",
         ),
     ];
     for (src, name, want) in golden {

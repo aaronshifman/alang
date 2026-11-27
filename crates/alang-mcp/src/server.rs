@@ -44,7 +44,7 @@ Expressions:
 Types: Int (63-bit) Float Bool Char String Unit (Array a) (Ref a) (Code a), your data types like (List a),
   functions (-> A B R), and prenex (forall (a b) T). There are no type classes.
 Effects: a function type ends in a row of what calling it may do: println : (-> String (! [io exn] Unit)). Rows are inferred; [] means pure, and a pure arrow shows no `!`: inc above is (-> Int Int).
-  A row variable that occurs once in a type is not shown; a shared one passes effects through: (fn (f x) (f x)) : (forall (a b e) (-> (-> a (! e b)) a (! e b))). Labels: io (console, files, env, exit, wall-ms),
+  A row variable that occurs once in a type is not shown; a shared one passes effects through: (fn (f x) (f x)) : (forall (a b e) (-> (-> a (! e b)) a (! e b))). Labels: io (console, files, env, exit, wall-ms, random-seed),
   st (ref, array-*), exn (panic, / %, bad indices), div (may not terminate), async (scope, tasks, chans, mutex, sleep, now-ms). In annotations an arrow without ! constrains nothing (in a data field: every effect, so calling a stored function has them all; write (! [] B) on fields that hold pure functions); (! [] B) is pure, (! [io] B) at most io, (! [io | e] B) io plus the row e (declared in the forall).
   div: recursion is total only when every recursive call passes a strict subterm of a parameter (a variable bound by matching on it), as in length. Other recursion (partial, passed as a value, inside a nested fn) adds div: (def down (fn (n) (if (<= n 0) 0 (down (- n 1))))) : (-> Int (! [div] Int)).
   So do reading a function, or a value of a type variable, out of a Ref/Array/Chan/Task/Mutex, and matching a type that appears in a function's argument in its own fields, e.g. (data Bad (Bad (-> Bad Int))). If down terminates, (assume-total down) removes its div: a stored `assumption` item, re-affirmed by define/update, lockable by a human like a property, ignored once down changes (todo: effect.assumption_stale); `assumptions` lists them, `unassume` removes one.
@@ -60,7 +60,7 @@ Builtins: + - * / % < <= > >= (Int); bitwise on the 63-bit two's-complement Int:
   ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
   read-line : (-> Unit (! [io exn] (Option String))); read-file : (-> String (! [io exn] (Result String IoError)));
   write-file append-file : (-> String String (! [io exn] (Result Unit IoError))); list-dir : (-> String (! [io exn] (Result (Array String) IoError)));
-  file-info : (-> String (! [io exn] (Result FileInfo IoError))); sleep : (-> Int (! [exn async] Unit)) (ms); now-ms : (-> Unit (! [async] Int)); wall-ms : (-> Unit (! [io] Int));
+  file-info : (-> String (! [io exn] (Result FileInfo IoError))); sleep : (-> Int (! [exn async] Unit)) (ms); now-ms : (-> Unit (! [async] Int)); wall-ms : (-> Unit (! [io] Int)); random-seed : (-> Unit (! [io] Int)) (63 bits of OS entropy);
   args : (-> Unit (! [io] (Array String))); env-var : (-> String (! [io exn] (Option String))); cwd : (-> Unit (! [io exn] String)). In eval, read-line returns (None), and eprint output comes back as `stderr`.
 Concurrency (native builds run it on all cores): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
   task spawned into s has ended; spawn : (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))); await; cancel; yield; timeout : (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a)));

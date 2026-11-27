@@ -889,3 +889,16 @@ fn native_corpus_timing() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Four native seeds are not all equal. Native only: the values can't match the interpreter's.
+#[test]
+fn random_seed_varies_natively() {
+    if !have_clang() {
+        return;
+    }
+    let c = codebase(
+        "(def main (fn () (let ((a (random-seed)) (b (random-seed)) (c (random-seed)) (d (random-seed)))\n\
+         (println (show (if (eq a b) (if (eq b c) (eq c d) false) false))))))",
+    );
+    assert_eq!(native(&c, &[]), ("false\n".into(), String::new(), 0));
+}

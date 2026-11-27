@@ -1814,6 +1814,11 @@ impl<'p> Machine<'p, '_, '_> {
             }
             NowMs => Word::int(self.clock.now() as i64),
             WallMs => Word::int(self.clock.wall()),
+            RandomSeed => {
+                let v = getrandom::u64()
+                    .map_err(|e| Fault::internal(format!("cannot read OS entropy: {e}")))?;
+                Word::int(v as i64) // the encoding drops bit 63: a 63-bit Int
+            }
             Spawn => self.spawn(a[0], a[1])?,
             Await => return self.await_task(a[0]),
             Yield => Word::UNIT,

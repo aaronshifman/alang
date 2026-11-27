@@ -82,7 +82,11 @@ fn effects_are_refused() {
     s.set_break(member(&cb, "g"), true).unwrap();
     s.step(Mode::Continue).unwrap(); // in g: n is a Ref made before the eval
     // io and async are refused statically, from the expression's row (A16).
-    for (x, label) in [("(println \"x\")", "`io`"), ("(now-ms)", "`async`")] {
+    for (x, label) in [
+        ("(println \"x\")", "`io`"),
+        ("(random-seed)", "`io`"),
+        ("(now-ms)", "`async`"),
+    ] {
         let r = eval_at(&cb, &e, &mut s, 0, x);
         assert!(
             matches!(&r, Err(DebugError::Diagnostics(ds))

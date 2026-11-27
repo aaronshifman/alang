@@ -176,6 +176,7 @@ pub enum Prim {
     Sleep,
     NowMs,
     WallMs,
+    RandomSeed,
     Exit,
     Panic,
     Scope,

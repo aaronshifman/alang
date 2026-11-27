@@ -20,6 +20,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/random.h> /* getentropy */
+#endif
 #include <time.h>
 #include <unwind.h>
 #include <unistd.h>
@@ -3471,6 +3474,13 @@ W rt_p_wall_ms(int32_t fid, W u) {
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
     return mk_int((int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
+}
+/* 63 bits of OS entropy: `mk_int` drops bit 63. Not a yield point; a failure ends the run. */
+W rt_p_random_seed(int32_t fid, W u) {
+    (void)u;
+    uint64_t v;
+    if (getentropy(&v, sizeof v) != 0) INTERNAL(fid, "cannot read OS entropy");
+    return mk_int((int64_t)v);
 }
 W rt_p_args(int32_t fid, W u) {
     yield_point(fid);

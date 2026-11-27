@@ -450,6 +450,7 @@ fn builtin_types_shown_are_their_real_types() {
             "now-ms",
             "println",
             "race",
+            "random-seed",
             "read-file",
             "read-line",
             "sleep",

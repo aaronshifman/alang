@@ -216,6 +216,7 @@ const BUILTIN_ROWS: &[(&str, &[&str])] = &[
     ("sleep", &["exn", "async"]),
     ("now-ms", &["async"]),
     ("wall-ms", &["io"]),
+    ("random-seed", &["io"]),
     ("exit", &["io"]),
     ("panic", &["exn"]),
     ("scope", &["exn", "async"]),

@@ -132,6 +132,8 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("sleep", "(-> Int (! [exn async] Unit))"),
     ("now-ms", "(-> Unit (! [async] Int))"),
     ("wall-ms", "(-> Unit (! [io] Int))"),
+    // 63 bits of OS entropy (B1), to seed std.random; io, so properties and splices can't.
+    ("random-seed", "(-> Unit (! [io] Int))"),
     ("exit", "(forall (a) (-> Int (! [io] a)))"),
     ("panic", "(forall (a) (-> String (! [exn] a)))"),
     // Concurrency (spec 3.3-3.4). Variables listed in SENDABLE must be sendable. A thunk's

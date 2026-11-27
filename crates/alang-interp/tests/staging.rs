@@ -186,6 +186,13 @@ fn exit_in_a_splice_is_io_too() {
 }
 
 #[test]
+fn reading_the_seed_in_a_splice_is_io_too() {
+    let c = cb(&spins_then("(random-seed)"));
+    let ds = eval(&c, "k", &static_only()).unwrap_err();
+    assert_eq!(ds[0].code, "splice.io", "{ds:#?}");
+}
+
+#[test]
 fn a_splice_may_generate_code_that_prints() {
     // Only running the splice is io-free; the code it generates runs as the program.
     let c = cb("(def say : (-> String Unit) (splice (quote (fn (s) (println s)))))");

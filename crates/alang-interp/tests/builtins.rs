@@ -155,3 +155,13 @@ fn a_bad_shift_amount_faults() {
         }
     }
 }
+
+/// Four seeds read from OS entropy are not all equal (a chance of 2^-189 that they are).
+#[test]
+fn random_seed_returns_varied_ints() {
+    let v = value(
+        "(let ((a (random-seed)) (b (random-seed)) (c (random-seed)) (d (random-seed)))\n\
+         (if (eq a b) (if (eq b c) (eq c d) false) false))",
+    );
+    assert_eq!(v, "false");
+}

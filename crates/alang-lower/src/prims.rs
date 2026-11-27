@@ -88,6 +88,7 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("sleep", Prim::Sleep, 1),
     ("now-ms", Prim::NowMs, 1),
     ("wall-ms", Prim::WallMs, 1),
+    ("random-seed", Prim::RandomSeed, 1),
     ("exit", Prim::Exit, 1),
     ("panic", Prim::Panic, 1),
     ("scope", Prim::Scope, 1),
@@ -179,6 +180,7 @@ impl Prim {
                 | EnvVar
                 | Cwd
                 | WallMs
+                | RandomSeed
                 | Exit
         )
     }
@@ -273,6 +275,7 @@ impl Prim {
                     | RefSet
                     | Exit
                     | Cancel
+                    | RandomSeed
             )
     }
 }

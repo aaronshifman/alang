@@ -8,6 +8,7 @@ alang-lower = { path = "../alang-lower" }
 alang-store = { path = "../alang-store" }
 alang-syntax = { path = "../alang-syntax" }
 alang-types = { path = "../alang-types" }
+getrandom = "0.4"
 
 [dev-dependencies]
 alang-lower = { path = "../alang-lower" }

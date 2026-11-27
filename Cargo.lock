@@ -52,6 +52,7 @@ dependencies = [
  "alang-store",
  "alang-syntax",
  "alang-types",
+ "getrandom",
 ]
 
 [[package]]

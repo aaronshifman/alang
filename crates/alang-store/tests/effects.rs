@@ -190,6 +190,35 @@ fn a_property_with_io_is_refused() {
 }
 
 #[test]
+fn a_property_reading_the_seed_gets_the_seed_hint() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let d = define_err(&mut c, "(law lucky (fn (x) (eq (+ x (random-seed)) x)))");
+    assert_eq!(d.code, "spec.effectful_property");
+    assert_eq!(
+        d.hint.as_deref(),
+        Some(
+            "a property can't read entropy: take the seed as a generated argument, \
+             (fn (seed …) …), and pass it to std.random"
+        ),
+        "{d:#?}"
+    );
+    // Inside a nested let, match and lambda too; another io property keeps the general hint.
+    let d = define_err(
+        &mut c,
+        "(law deep (fn (x) (match (Some x) ((Some y) (let ((f (fn (u) (random-seed)))) (eq (f unit) y))) ((None) true))))",
+    );
+    assert!(
+        d.hint.as_deref().unwrap().contains("generated argument"),
+        "{d:#?}"
+    );
+    let d = define_err(
+        &mut c,
+        "(law loud (fn (x) (let ((u (println \"hi\"))) (eq x x))))",
+    );
+    assert!(!d.hint.as_deref().unwrap().contains("entropy"), "{d:#?}");
+}
+
+#[test]
 fn a_spec_property_with_io_is_refused() {
     let mut c = Codebase::open_in_memory().unwrap();
     let d = define_err(

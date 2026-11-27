@@ -2,10 +2,10 @@
 //! never exported, so an imported image is re-proved.
 
 use alang_syntax::Diagnostic;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::codebase::Codebase;
-use crate::db::{MemberRef, impl_key, internal};
+use crate::db::{DbResult, MemberRef, impl_key, impl_of, internal, member_at};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofRecord {
@@ -23,6 +23,88 @@ pub struct ProofRecord {
     pub assumptions: String,
 }
 
+/// The row `r` (its columns from `at`: method, solver, encoding, assumptions) as a record.
+fn proof_at(
+    r: &Row,
+    at: usize,
+    prop: MemberRef,
+    implementation: Option<MemberRef>,
+) -> rusqlite::Result<ProofRecord> {
+    Ok(ProofRecord {
+        prop,
+        implementation,
+        method: r.get(at)?,
+        solver: r.get(at + 1)?,
+        encoding: r.get(at + 2)?,
+        assumptions: r.get(at + 3)?,
+    })
+}
+
+pub(crate) fn get_proof(
+    conn: &Connection,
+    prop: MemberRef,
+    implementation: Option<MemberRef>,
+) -> DbResult<Option<ProofRecord>> {
+    let (ih, ii) = impl_key(implementation);
+    conn.query_row(
+        "SELECT method, solver, encoding, assumptions FROM proofs
+         WHERE prop_hash = ?1 AND prop_idx = ?2 AND impl_hash = ?3 AND impl_idx = ?4",
+        params![&prop.hash.0[..], prop.idx, ih, ii],
+        |r| proof_at(r, 0, prop, implementation),
+    )
+    .optional()
+    .map_err(internal)
+}
+
+pub(crate) fn put_proof(conn: &Connection, r: &ProofRecord) -> DbResult<()> {
+    let (ih, ii) = impl_key(r.implementation);
+    conn.execute(
+        "INSERT OR REPLACE INTO proofs
+         (prop_hash, prop_idx, impl_hash, impl_idx, method, solver, encoding, assumptions)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            &r.prop.hash.0[..],
+            r.prop.idx,
+            ih,
+            ii,
+            r.method,
+            r.solver,
+            r.encoding,
+            r.assumptions
+        ],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub(crate) fn delete_proof(
+    conn: &Connection,
+    prop: MemberRef,
+    implementation: Option<MemberRef>,
+) -> DbResult<()> {
+    let (ih, ii) = impl_key(implementation);
+    conn.execute(
+        "DELETE FROM proofs
+         WHERE prop_hash = ?1 AND prop_idx = ?2 AND impl_hash = ?3 AND impl_idx = ?4",
+        params![&prop.hash.0[..], prop.idx, ih, ii],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// Every cached proof, oldest first.
+pub(crate) fn all_proofs(conn: &Connection) -> DbResult<Vec<ProofRecord>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT prop_hash, prop_idx, impl_hash, impl_idx, method, solver, encoding, assumptions
+             FROM proofs ORDER BY rowid",
+        )
+        .map_err(internal)?;
+    stmt.query_map([], |r| proof_at(r, 4, member_at(r, 0)?, impl_of(r, 2)?))
+        .and_then(|rows| rows.collect())
+        .map_err(internal)
+}
+
 impl Codebase {
     /// The cached proof of `prop` against `implementation` (`None` for a law), if any.
     pub fn proof_record(
@@ -30,48 +112,12 @@ impl Codebase {
         prop: MemberRef,
         implementation: Option<MemberRef>,
     ) -> Result<Option<ProofRecord>, Diagnostic> {
-        let (ih, ii) = impl_key(implementation);
-        self.conn
-            .query_row(
-                "SELECT method, solver, encoding, assumptions FROM proofs
-                 WHERE prop_hash = ?1 AND prop_idx = ?2 AND impl_hash = ?3 AND impl_idx = ?4",
-                params![&prop.hash.0[..], prop.idx, ih, ii],
-                |r| {
-                    Ok(ProofRecord {
-                        prop,
-                        implementation,
-                        method: r.get(0)?,
-                        solver: r.get(1)?,
-                        encoding: r.get(2)?,
-                        assumptions: r.get(3)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(internal)
+        get_proof(&self.conn, prop, implementation)
     }
 
     /// Records (or replaces) the proof `r`.
     pub fn record_proof(&mut self, r: &ProofRecord) -> Result<(), Diagnostic> {
-        let (ih, ii) = impl_key(r.implementation);
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO proofs
-                 (prop_hash, prop_idx, impl_hash, impl_idx, method, solver, encoding, assumptions)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    &r.prop.hash.0[..],
-                    r.prop.idx,
-                    ih,
-                    ii,
-                    r.method,
-                    r.solver,
-                    r.encoding,
-                    r.assumptions
-                ],
-            )
-            .map_err(internal)?;
-        Ok(())
+        put_proof(&self.conn, r)
     }
 
     /// Drops the cached proof of `prop` against `implementation`, if any.
@@ -80,15 +126,7 @@ impl Codebase {
         prop: MemberRef,
         implementation: Option<MemberRef>,
     ) -> Result<(), Diagnostic> {
-        let (ih, ii) = impl_key(implementation);
-        self.conn
-            .execute(
-                "DELETE FROM proofs
-                 WHERE prop_hash = ?1 AND prop_idx = ?2 AND impl_hash = ?3 AND impl_idx = ?4",
-                params![&prop.hash.0[..], prop.idx, ih, ii],
-            )
-            .map_err(internal)?;
-        Ok(())
+        delete_proof(&self.conn, prop, implementation)
     }
 }
 

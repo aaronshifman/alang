@@ -1,4 +1,4 @@
-//! The check cache's rows (`checks`, `counterexamples`, `adequacy`), a snapshot of the image to
+//! The check cache's rows (`checks`, `counterexamples`, `adequacy`, `proofs`), a snapshot of the image to
 //! check on, and merging what a check wrote on the snapshot back into the image (C5b).
 
 use std::collections::{HashMap, HashSet};
@@ -14,6 +14,7 @@ use crate::db::{
     get_check, impl_of, internal, member_at, put_adequacy, put_check,
 };
 use crate::hash::Hash;
+use crate::proofs::{ProofRecord, all_proofs, delete_proof, get_proof, put_proof};
 
 /// A cached adequacy result: `spec_key`'s properties against mutants of `subject`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub struct CacheRows {
     /// `(prop, args)`, oldest first.
     pub counterexamples: Vec<(MemberRef, String)>,
     pub adequacy: Vec<AdequacyRow>,
+    pub proofs: Vec<ProofRecord>,
 }
 
 /// A row a check wrote, with the row it replaced (`None`: there was none).
@@ -43,19 +45,27 @@ pub struct Written<T> {
     pub after: T,
 }
 
-/// What a check wrote to an image's cache: new or changed rows.
+/// What a check wrote to an image's cache: new or changed rows, and the proofs it forgot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CacheDelta {
     pub checks: Vec<Written<CheckRecord>>,
     /// The new counterexamples, oldest first.
     pub counterexamples: Vec<(MemberRef, String)>,
     pub adequacy: Vec<Written<AdequacyRow>>,
+    /// Proofs recorded or replaced.
+    pub proofs: Vec<Written<ProofRecord>>,
+    /// Proofs forgotten (a proof that failed or was contradicted, V5), as they were.
+    pub forgotten_proofs: Vec<ProofRecord>,
 }
 
 impl CacheDelta {
     /// Whether the check wrote nothing new: there is nothing to merge.
     pub fn is_empty(&self) -> bool {
-        self.checks.is_empty() && self.counterexamples.is_empty() && self.adequacy.is_empty()
+        self.checks.is_empty()
+            && self.counterexamples.is_empty()
+            && self.adequacy.is_empty()
+            && self.proofs.is_empty()
+            && self.forgotten_proofs.is_empty()
     }
 }
 
@@ -67,10 +77,17 @@ fn adequacy_key(r: &AdequacyRow) -> (Hash, MemberRef, &str) {
     (r.spec_key, r.subject, r.config.as_str())
 }
 
+fn proof_key(r: &ProofRecord) -> (MemberRef, Option<MemberRef>) {
+    (r.prop, r.implementation)
+}
+
 impl CacheRows {
-    /// The rows of `self` that `before` lacks or holds differently. Rows only `before` has are
-    /// ignored: checking never deletes cache rows.
+    /// The rows of `self` that `before` lacks or holds differently. Other rows only `before`
+    /// has are ignored, since checking never deletes them, except proofs: a check forgets a
+    /// proof that fails (V5), so a proof only `before` has is in `forgotten_proofs`.
     pub fn since(&self, before: &CacheRows) -> CacheDelta {
+        let old_proofs: HashMap<_, _> = before.proofs.iter().map(|r| (proof_key(r), r)).collect();
+        let kept_proofs: HashSet<_> = self.proofs.iter().map(proof_key).collect();
         let old_checks: HashMap<_, _> = before.checks.iter().map(|r| (check_key(r), r)).collect();
         let old_cx: HashSet<_> = before.counterexamples.iter().collect();
         let old_ade: HashMap<_, _> = before
@@ -94,6 +111,17 @@ impl CacheRows {
                 .adequacy
                 .iter()
                 .filter_map(|r| changed(old_ade.get(&adequacy_key(r)).copied(), r))
+                .collect(),
+            proofs: self
+                .proofs
+                .iter()
+                .filter_map(|r| changed(old_proofs.get(&proof_key(r)).copied(), r))
+                .collect(),
+            forgotten_proofs: before
+                .proofs
+                .iter()
+                .filter(|r| !kept_proofs.contains(&proof_key(r)))
+                .cloned()
                 .collect(),
         }
     }
@@ -172,6 +200,7 @@ impl Codebase {
             checks: all_checks(&self.conn)?,
             counterexamples: all_counterexamples(&self.conn)?,
             adequacy: all_adequacy(&self.conn)?,
+            proofs: all_proofs(&self.conn)?,
         })
     }
 
@@ -181,7 +210,10 @@ impl Codebase {
     /// A `checks` row is written when the image has no row for its key, or still has the row
     /// the snapshot started from (`before`). When the image's row changed meanwhile (another
     /// check wrote it), `prefer_incoming(current, incoming)` decides. Counterexamples are
-    /// added (a union). An adequacy row written meanwhile is kept if it has more trials.
+    /// added (a union). An adequacy row written meanwhile is kept if it has more trials. A
+    /// proof is recorded or forgotten unless the image's row for its key changed meanwhile.
+    /// A proof never overrides a `checks` row: a refutation merged next to a proof is a
+    /// contradiction that reading the result reports (V5, A16).
     /// Rows of members that are no longer current are merged too: they are valid cache entries.
     pub fn merge_cache(
         &mut self,
@@ -221,6 +253,22 @@ impl Codebase {
             };
             if take {
                 put_adequacy(&tx, a.spec_key, a.subject, &a.config, a.trials, &a.result)?;
+            }
+        }
+        // A proof is recorded or forgotten only where the image still has the row (or the lack
+        // of one) the snapshot started from. Where it changed meanwhile, another check proved
+        // or forgot it, and its row stands: two proofs of one key are equally good, and a
+        // forget means that check found the proof wanting.
+        for w in &delta.proofs {
+            let current = get_proof(&tx, w.after.prop, w.after.implementation)?;
+            if current == w.before {
+                put_proof(&tx, &w.after)?;
+            }
+        }
+        for gone in &delta.forgotten_proofs {
+            let current = get_proof(&tx, gone.prop, gone.implementation)?;
+            if current.as_ref() == Some(gone) {
+                delete_proof(&tx, gone.prop, gone.implementation)?;
             }
         }
         tx.commit().map_err(internal)

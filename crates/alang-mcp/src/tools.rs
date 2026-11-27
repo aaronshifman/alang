@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use alang_check::adequacy::AdequacyConfig;
-use alang_check::{CheckConfig, CheckResult, Evidence, Scope, Seed, Status};
+use alang_check::prove::CANCELLED as CANCELLED_PROOF;
+use alang_check::{CheckConfig, CheckResult, Evidence, Proof, ProofStatus, Scope, Seed, Status};
 use alang_interp::{Config, EvalOutcome, Evaluated, Halt, Prepared, expansion, prepare_eval};
 use alang_store::{
     Codebase, HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem,
@@ -497,6 +498,15 @@ pub struct CheckParams {
     /// the `bound` n reached, and `complete` when that is every input there is. Default false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exhaustive: Option<bool>,
+    /// Also try to prove each property with an SMT solver (z3; `ALANG_SMT`): pure, total,
+    /// first-order Int/Bool/Char/data code, with structural induction. A property that can't
+    /// be proved keeps its sampled evidence. Each result then has `proof`: `status` (proved,
+    /// refuted, unknown, timeout, not_attempted or no_solver), with `method`, `solver`,
+    /// `assumptions` (assume-total names it rests on) and `reason` where they apply. A proof is
+    /// cached; a proved pass has `evidence: "proved"`. Does not apply to `adequacy`. Default
+    /// false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prove: Option<bool>,
 }
 
 /// A seed as given: a number, or text (digits, or for `check` `"random"`).
@@ -508,26 +518,54 @@ pub enum SeedParam {
     Text(String),
 }
 
+/// A result's `proof` (V5, A13): its status, and the details that apply.
+fn proof_json(p: &Proof) -> Value {
+    let mut v = json!({ "status": p.status.as_str() });
+    if let Some(m) = &p.method {
+        v["method"] = json!(m);
+    }
+    if let Some(s) = &p.solver {
+        v["solver"] = json!(s);
+    }
+    if !p.assumptions.is_empty() {
+        v["assumptions"] = json!(p.assumptions);
+    }
+    if let Some(r) = &p.reason {
+        v["reason"] = json!(r);
+    }
+    v
+}
+
 fn checks_json(rs: &[CheckResult]) -> Value {
     json!(
         rs.iter()
-            .map(|r| json!({
-                "property": r.property,
-                "status": r.status.as_str(),
-                "counterexample": r.counterexample,
-                "fault": r.fault,
-                // A string: JSON numbers lose precision above 2^53.
-                "seed": r.seed.to_string(),
-                "trials": r.trials,
-                "discarded": r.discarded,
-                "warnings": r.warnings.iter().map(|w| json!({ "code": w.code, "message": w.message })).collect::<Vec<_>>(),
-                "drifted": r.drifted,
-                "evidence": r.evidence.map(Evidence::as_str),
-                "bound": r.evidence.and_then(Evidence::bound),
-                "complete": r.evidence.is_some_and(Evidence::complete),
-            }))
+            .map(|r| {
+                let mut v = check_json(r);
+                if let Some(p) = &r.proof {
+                    v["proof"] = proof_json(p);
+                }
+                v
+            })
             .collect::<Vec<_>>()
     )
+}
+
+fn check_json(r: &CheckResult) -> Value {
+    json!({
+        "property": r.property,
+        "status": r.status.as_str(),
+        "counterexample": r.counterexample,
+        "fault": r.fault,
+        // A string: JSON numbers lose precision above 2^53.
+        "seed": r.seed.to_string(),
+        "trials": r.trials,
+        "discarded": r.discarded,
+        "warnings": r.warnings.iter().map(|w| json!({ "code": w.code, "message": w.message })).collect::<Vec<_>>(),
+        "drifted": r.drifted,
+        "evidence": r.evidence.map(Evidence::as_str),
+        "bound": r.evidence.and_then(Evidence::bound),
+        "complete": r.evidence.is_some_and(Evidence::complete),
+    })
 }
 
 fn lock_json(v: &alang_store::LockView) -> Value {
@@ -621,6 +659,23 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
     Ok(out)
 }
 
+/// The call-level `check.no_solver` note (info, V5 A20) when `prove` found no solver for some
+/// result: each such result's `proof` says so too.
+fn no_solver_note(rs: &[CheckResult]) -> Option<Value> {
+    let why = rs
+        .iter()
+        .filter_map(|r| r.proof.as_ref())
+        .find(|p| p.status == ProofStatus::NoSolver)?
+        .reason
+        .clone()
+        .unwrap_or_else(|| "no SMT solver".into());
+    let d = Diagnostic::new("check.no_solver", format!("nothing was proved: {why}"))
+        .hint("set ALANG_SMT to z3's path, or install it (mise install / brew install z3)");
+    let mut v = json!(d);
+    v["severity"] = json!("info");
+    Some(v)
+}
+
 /// What a `check` call runs: its validated parameters.
 enum CheckJob {
     Props {
@@ -643,6 +698,12 @@ fn check_job(st: &State, p: CheckParams) -> Result<CheckJob, Vec<Diagnostic>> {
             return Err(one(Diagnostic::new(
                 "mcp.bad_params",
                 "`exhaustive` does not apply to `adequacy`",
+            )));
+        }
+        if p.prove == Some(true) {
+            return Err(one(Diagnostic::new(
+                "mcp.bad_params",
+                "`prove` does not apply to `adequacy`",
             )));
         }
         let Some(name) = p.name else {
@@ -676,6 +737,10 @@ fn check_job(st: &State, p: CheckParams) -> Result<CheckJob, Vec<Diagnostic>> {
         cfg.trials = n.clamp(1, 100_000);
     }
     cfg.exhaustive = p.exhaustive.unwrap_or(false);
+    // `prove` does not change the call's budget (A24).
+    if p.prove == Some(true) {
+        cfg.prove = Some(st.prove.clone().unwrap_or_default());
+    }
     cfg.seed = match p.seed {
         None => Seed::Derived,
         Some(SeedParam::Int(n)) => Seed::Fixed(n),
@@ -706,19 +771,32 @@ impl CheckJob {
 
     /// What the reply `out` of a halted check says about the halt: `None` when the halt cut
     /// nothing short (it came after the check had done all it would). A bounded exhaustive pass
-    /// does not count as cut: the deadline ends deepening the same way.
+    /// does not count as cut: the deadline ends deepening the same way. A proof attempt the
+    /// halt cut short (a `timeout` proof with reason `cancelled`) counts.
     fn cancelled(&self, out: &Value) -> Option<Value> {
         let message = match self {
-            // An unchecked result without a fault is one the deadline or the halt cut short.
-            CheckJob::Props { .. } => out["checks"]
-                .as_array()
-                .is_some_and(|cs| {
-                    cs.iter()
-                        .any(|c| c["status"] == "unchecked" && c["fault"].is_null())
-                })
-                .then_some(
-                    "the check was cancelled; the properties it finished are reported and cached",
-                ),
+            CheckJob::Props { .. } => {
+                let cs = out["checks"].as_array().map_or(&[][..], Vec::as_slice);
+                // An unchecked result without a fault is one the deadline or the halt cut short.
+                if cs
+                    .iter()
+                    .any(|c| c["status"] == "unchecked" && c["fault"].is_null())
+                {
+                    Some(
+                        "the check was cancelled; the properties it finished are reported and cached",
+                    )
+                } else if cs.iter().any(|c| {
+                    c["proof"]["status"] == ProofStatus::Timeout.as_str()
+                        && c["proof"]["reason"] == CANCELLED_PROOF
+                }) {
+                    Some(
+                        "the check was cancelled while proving; its results are reported and \
+                         cached, but the proofs it cut short are not",
+                    )
+                } else {
+                    None
+                }
+            }
             CheckJob::Adequacy { .. } => (out["adequacy"]["unrun"].as_u64() > Some(0)).then_some(
                 "the check was cancelled; the mutants it ran are scored, the rest are unrun",
             ),
@@ -737,7 +815,7 @@ impl CheckJob {
                         .map(|r| r.property.clone())
                         .collect::<Vec<_>>()
                 };
-                Ok(json!({
+                let mut out = json!({
                     "checks": checks_json(&rs),
                     "summary": {
                         "passed": rs.iter().filter(|r| r.status == Status::Passed).count(),
@@ -746,7 +824,11 @@ impl CheckJob {
                         "unimplemented": named(&|s| s == Status::Unimplemented),
                         "drifted": rs.iter().filter(|r| r.drifted).map(|r| r.property.clone()).collect::<Vec<_>>(),
                     },
-                }))
+                });
+                if let Some(note) = no_solver_note(&rs) {
+                    out["notes"] = json!([note]);
+                }
+                Ok(out)
             }
             CheckJob::Adequacy { name, target, cfg } => {
                 let a = alang_check::adequacy::adequacy(cb, name, target.as_deref(), cfg)
@@ -773,7 +855,8 @@ impl CheckJob {
 /// row meanwhile. The reply describes the codebase as of the request's arrival: it has
 /// `"stale": true` when the codebase changed meanwhile, and `notes` (`internal` diagnostics)
 /// when the merge found a counterexample contradicting a concurrent pass (an error reply gets
-/// those notes appended).
+/// those notes appended); `notes` also has an info `check.no_solver` when `prove` found no
+/// solver. Proofs recorded or forgotten on the snapshot merge back too.
 ///
 /// `halt` cancels a queued check (`check.cancelled`) and ends a running one early, as if its
 /// time ran out: what it finished is reported and merged as usual, and an `Ok` reply gets
@@ -836,7 +919,9 @@ pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
                 out["stale"] = json!(true);
             }
             if !notes.is_empty() {
-                out["notes"] = json!(notes);
+                let mut all = out["notes"].as_array().cloned().unwrap_or_default();
+                all.extend(notes.iter().map(|n| json!(n)));
+                out["notes"] = json!(all);
             }
             Ok(out)
         }))

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use alang_check::ProveConfig;
 use alang_interp::Expansions;
 
 use crate::debug::Sessions;
@@ -31,6 +32,10 @@ pub struct State {
     /// machine never turns a verdict into `unchecked`. It also sets the budget of an adequacy
     /// run.
     pub check_time: Option<Duration>,
+    /// The proving settings of a `check` with `prove: true`; `None`: `ProveConfig::default()`.
+    /// Tests set it (a longer per-property budget, or `solver: Some("none")`), since the
+    /// environment cannot change in-process.
+    pub prove: Option<ProveConfig>,
     /// The open debug sessions.
     pub debug: Sessions,
     /// Bumped by every change to the image ([`State::changed`]); a debug session started at
@@ -232,6 +237,7 @@ impl Worker {
                             dir,
                             path: path.clone(),
                             check_time: check_time_from_env(),
+                            prove: None,
                             debug: Sessions::default(),
                             generation: 0,
                             pool: Pool::new(opts.eval_slots),

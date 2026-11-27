@@ -123,7 +123,7 @@ pub(crate) struct Prover {
 }
 
 /// The reason of an attempt cut short by the call's halt: a `timeout` proof, never cached.
-pub(crate) const CANCELLED: &str = "cancelled";
+pub const CANCELLED: &str = "cancelled";
 
 /// What one attempt gave.
 #[derive(Debug)]

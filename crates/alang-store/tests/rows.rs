@@ -153,6 +153,7 @@ fn an_unchanged_or_missing_row_takes_the_incoming_one() {
         ],
         counterexamples: vec![],
         adequacy: vec![],
+        ..CacheDelta::default()
     };
     assert!(
         merge(&mut cb, &delta, false).is_empty(),
@@ -209,6 +210,7 @@ fn counterexamples_are_a_union_and_adequacy_keeps_more_trials() {
             before: None,
             after: ade(50, "{}"),
         }],
+        ..CacheDelta::default()
     };
     merge(&mut cb, &delta, true);
     assert_eq!(cb.counterexamples(m(1)).unwrap(), vec!["[0]", "[5]", "[3]"]);
@@ -248,6 +250,7 @@ fn a_merge_is_all_or_nothing() {
         ],
         counterexamples: vec![(m(1), "[1]".into())],
         adequacy: vec![],
+        ..CacheDelta::default()
     };
     let r = catch_unwind(AssertUnwindSafe(|| {
         cb.merge_cache(&delta, |_, _| panic!("prefer panics"))

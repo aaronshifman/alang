@@ -9,11 +9,13 @@
 //! solver-side work cannot be sent alone to a worker thread while the caller keeps the
 //! codebase.
 
+pub(crate) mod combine;
 mod induct;
 mod names;
 mod report;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alang_smt::{
@@ -23,7 +25,7 @@ use alang_store::{Codebase, MemberRef, PropInfo};
 use alang_syntax::Diagnostic;
 
 use crate::harness::{Harness, Trial};
-use crate::run::{CheckConfig, Scope, extra_data, param_types, runnable};
+use crate::run::{CheckConfig, Scope, Unlowered, harness_for, runnable};
 use crate::smtval::CtorNames;
 use crate::val::Val;
 
@@ -164,7 +166,10 @@ fn solver_in<'s>(
 }
 
 impl Prover {
+    /// A new prover; no solver is started until one is needed. Counted for tests
+    /// ([`provers_made`]).
     pub(crate) fn new(cfg: ProveConfig) -> Prover {
+        PROVERS_MADE.fetch_add(1, Ordering::Relaxed);
         Prover { cfg, solver: None }
     }
 
@@ -174,6 +179,11 @@ impl Prover {
             Some(Ok(s)) => Some(s.label()),
             _ => None,
         }
+    }
+
+    /// Whether this prover encodes `+` wrongly (A22): its proofs are never stored.
+    pub(crate) fn sabotaged(&self) -> bool {
+        self.cfg.sabotage
     }
 
     /// The solver's label, starting it if it has not been; `None` when there is no solver
@@ -434,6 +444,23 @@ fn proof(status: ProofStatus, solver: Option<String>, reason: Option<String>) ->
     }
 }
 
+/// The display names of assumptions `names` (A26): sorted, without duplicates.
+pub(crate) fn assumption_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = names.into_iter().map(str::to_string).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// How many [`Prover`]s this process has made: a test hook, to check that a path never
+/// starts a solver (a plain check makes no prover at all).
+#[doc(hidden)]
+pub fn provers_made() -> usize {
+    PROVERS_MADE.load(Ordering::Relaxed)
+}
+
+static PROVERS_MADE: AtomicUsize = AtomicUsize::new(0);
+
 /// The proof field an attempt `a` gives, the running solver's label being `label`.
 pub(crate) fn proof_of(a: &Attempt, label: Option<&str>) -> Proof {
     let label = label.map(str::to_string);
@@ -443,18 +470,13 @@ pub(crate) fn proof_of(a: &Attempt, label: Option<&str>) -> Proof {
             solver,
             assumed,
             ..
-        } => {
-            let mut assumptions: Vec<String> = assumed.iter().map(|(n, _)| n.clone()).collect();
-            assumptions.sort();
-            assumptions.dedup();
-            Proof {
-                status: ProofStatus::Proved,
-                method: Some(method.clone()),
-                solver: Some(solver.clone()),
-                assumptions,
-                reason: None,
-            }
-        }
+        } => Proof {
+            status: ProofStatus::Proved,
+            method: Some(method.clone()),
+            solver: Some(solver.clone()),
+            assumptions: assumption_names(assumed.iter().map(|(n, _)| n.as_str())),
+            reason: None,
+        },
         Attempt::Refuted { .. } => Proof {
             method: Some("smt".into()),
             ..proof(ProofStatus::Refuted, label, None)
@@ -468,23 +490,25 @@ pub(crate) fn proof_of(a: &Attempt, label: Option<&str>) -> Proof {
     }
 }
 
-/// The least time `prove_one` gives its call and each trial (a replay, a shrink trial), so a
-/// loaded machine does not cut them short.
+/// How long `prove_one`'s call may run beyond the per-property budget: sampling, the replay of
+/// a model, and shrinking a refutation, on a loaded machine.
 const SLACK: Duration = Duration::from_secs(60);
 
-/// Checks the property or law `name` alone with proving: `check` with `Scope::Named` and
-/// `prove`, so it is sampled first (or its cached record used) and its result recorded as
-/// `check` records it. Returns the result's proof field, or, for a result without one, a
-/// `NotAttempted` proof with the reason. For tests.
+/// Checks the property or law `name` alone with proving: `check` with `Scope::Named(name)` and
+/// `prove: Some(cfg)`, so it is sampled first (or its cached record used), and recorded as
+/// `check` records it. Returns the proof field of the result named `name` (a spec's other
+/// properties are never selected, since `name` is the property's own name), or, for a result
+/// without one, a `NotAttempted` proof with the reason. For tests.
+///
+/// Only the call's budget is raised, to `cfg.time` plus a minute; trials keep their default
+/// limits, which a replay or a shrink trial of the tests' small properties is well within.
 #[doc(hidden)]
 pub fn prove_one(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Proof {
-    let slack = cfg.time.max(SLACK);
-    let mut check = CheckConfig {
-        time: cfg.time.saturating_add(slack),
+    let check = CheckConfig {
+        time: cfg.time.saturating_add(SLACK),
         prove: Some(cfg),
         ..CheckConfig::default()
     };
-    check.trial.timeout = check.trial.timeout.max(slack);
     let rs = match crate::run::check(cb, &Scope::Named(name.to_string()), &check) {
         Ok(rs) => rs,
         Err(d) => {
@@ -527,7 +551,7 @@ pub fn attempt_one(cb: &mut Codebase, name: &str, cfg: ProveConfig) -> Proof {
 }
 
 fn attempt_here(cb: &Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, Diagnostic> {
-    let not_attempted = |why: String| Ok(proof(ProofStatus::NotAttempted, None, Some(why)));
+    let not_attempted = |why: &str| Ok(proof(ProofStatus::NotAttempted, None, Some(why.into())));
     let p = cb
         .props()?
         .into_iter()
@@ -536,38 +560,24 @@ fn attempt_here(cb: &Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, Di
     let implementation = match runnable(&p, &cb.implementation(&p)?) {
         Ok(m) => m,
         Err(r) => {
-            return not_attempted(
-                r.fault
-                    .unwrap_or_else(|| format!("it is {}", r.status.as_str())),
-            );
+            let why = r
+                .fault
+                .unwrap_or_else(|| format!("it is {}", r.status.as_str()));
+            return not_attempted(&why);
         }
     };
     let cx = cb.eval_context()?;
-    let Some(tys) = param_types(cb, &cx, &p)? else {
-        return not_attempted("its types are out of date; see `todo`".into());
-    };
-    let mut trial = CheckConfig::default().trial;
-    trial.timeout = trial.timeout.max(cfg.time.max(SLACK));
-    let Ok(harness) = Harness::new(
-        cb,
-        &cx,
-        p.member,
-        implementation,
-        &extra_data(&cx, &tys),
-        &trial,
-    ) else {
-        return not_attempted("it fails when run".into());
-    };
     let deadline = Instant::now() + cfg.time;
+    let trial = CheckConfig::default().trial;
+    // Lowered as `check` lowers it, but with a minute for that, whatever the budget.
+    let low = match harness_for(cb, &cx, &p, implementation, &trial, Instant::now() + SLACK)? {
+        Ok(low) => low,
+        Err(Unlowered::OutOfDate) => return not_attempted("its types are out of date; see `todo`"),
+        Err(Unlowered::Failed(_)) => return not_attempted("it fails when run"),
+    };
     let mut prover = Prover::new(cfg);
-    let a = prover.attempt(
-        cb,
-        &CtorNames::new(&cx),
-        &p,
-        implementation,
-        &harness,
-        deadline,
-    );
+    let names = CtorNames::new(&cx);
+    let a = prover.attempt(cb, &names, &p, implementation, &low.harness, deadline);
     Ok(proof_of(&a, prover.running_label()))
 }
 

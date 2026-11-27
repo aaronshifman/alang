@@ -9,10 +9,15 @@ use crate::db::{MemberRef, impl_key, internal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofRecord {
+    /// The property (a spec's property, or a law) that was proved.
     pub prop: MemberRef,
+    /// What a spec's property was proved against; `None` for a law.
     pub implementation: Option<MemberRef>,
+    /// How: `smt`, or `induction on xs`.
     pub method: String,
+    /// The solver's label, such as `z3 5.4.1`.
     pub solver: String,
+    /// The encoding version the proof was made under; another one is not trusted.
     pub encoding: u32,
     /// Opaque to the store (alang-check writes JSON).
     pub assumptions: String,

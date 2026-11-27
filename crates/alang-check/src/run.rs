@@ -6,8 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alang_interp::Config;
 use alang_store::{
-    Assumption, CheckRecord, Codebase, EvalContext, Hash, Implementation, Kind, LockState,
-    MemberRef, PropInfo,
+    CheckRecord, Codebase, EvalContext, Hash, Implementation, Kind, LockState, MemberRef, PropInfo,
 };
 use alang_syntax::Diagnostic;
 use alang_types::{Ty, ints, property_params, subst_gen};
@@ -18,10 +17,12 @@ use crate::evidence::Evidence;
 use crate::generate::{Gen, data_names};
 use crate::harness::{Harness, Trial};
 use crate::proofcache;
-use crate::prove::{Attempt, Proof, ProofStatus, ProveConfig, Prover, inputs_text, proof_of};
+use crate::prove::combine::{
+    Attempting, PlanProof, Proving, false_failure, plan_proof, shown, with_proof,
+};
+use crate::prove::{Proof, ProveConfig, Prover};
 use crate::rng::Rng;
 use crate::shrink::shrink;
-use crate::smtval::CtorNames;
 use crate::vacuity::{precondition, unused_subject};
 use crate::val::{Val, args_from_json, args_json};
 
@@ -100,7 +101,7 @@ impl Status {
         }
     }
 
-    fn parse(s: &str) -> Status {
+    pub(crate) fn parse(s: &str) -> Status {
         match s {
             "passed" => Status::Passed,
             "failed" => Status::Failed,
@@ -523,7 +524,8 @@ pub(crate) fn verdict(t: Trial) -> (Status, Option<String>) {
 ///
 /// A pass with a valid cached proof shows as `proved`, with no solver (A15). With `cfg.prove`,
 /// each property without one is also proved (A16): the whole call runs on an
-/// [`alang_smt::STACK`]-sized thread, with one solver started when first needed.
+/// [`alang_smt::STACK`]-sized thread with one solver, started by the first attempt or, before
+/// any, while planning, by the first valid cached proof whose solver must be compared (A15).
 pub fn check(
     cb: &mut Codebase,
     scope: &Scope,
@@ -538,12 +540,6 @@ pub fn check(
     }
 }
 
-/// One `check` call's proving: its solver, and the constructor names its models are read with.
-struct Proving {
-    prover: Prover,
-    names: CtorNames,
-}
-
 fn check_with(
     cb: &mut Codebase,
     scope: &Scope,
@@ -554,12 +550,9 @@ fn check_with(
     let selected = select(cb, scope)?;
     let cx = cb.eval_context()?;
     let active = proofcache::active(cb)?;
-    let mut proving = prover.map(|prover| Proving {
-        prover,
-        names: CtorNames::new(&cx),
-    });
+    let mut proving = prover.map(|prover| Proving::new(prover, &cx));
     /// What is done with one property: a result known without a run, nothing, or a run (a
-    /// sampling run when `sample`, else the cached record; then an attempt, with `prove`).
+    /// sampling run when `sample`, else the cached record; then an attempt when `attempt`).
     enum Plan<'a> {
         Known(CheckResult),
         Skip,
@@ -568,9 +561,8 @@ fn check_with(
             implementation: Option<MemberRef>,
             cached: Option<CheckRecord>,
             sample: bool,
-            /// A valid proof by another solver than the running one: proved again, and
-            /// forgotten if that fails (A15).
-            relabel: bool,
+            attempt: bool,
+            proof: PlanProof,
         },
     }
     let mut plan = Vec::new();
@@ -595,23 +587,17 @@ fn check_with(
             }
         };
         let cached = cached_run(cb, p, implementation)?;
-        let proof = proofcache::valid(cb, &active, p, implementation)?;
-        let relabel = match (&proof, &mut proving) {
-            (Some(row), Some(pv)) => pv
-                .prover
-                .label()
-                .is_some_and(|l| row.solver.as_deref() != Some(l.as_str())),
-            _ => false,
-        };
-        let proved = proof.is_some() && !relabel;
-        let sample = needs_run(cb, &cx, p, cfg, &cached, proved)?;
-        // With `prove`, a property without a valid proof is attempted even when its cached
+        let proof = plan_proof(cb, &active, p, implementation, proving.as_mut())?;
+        let sample = needs_run(cb, &cx, p, cfg, &cached, proof.proved())?;
+        // With `prove`, a property without a valid proof is attempted, even when its cached
         // record needs no run: one the scope reports, or one an attempt could change.
         let attempt = proving.is_some()
-            && !proved
-            && (reports_known(scope, p)
+            && !proof.proved()
+            && (sample
+                || reports_known(scope, p)
                 || cached.as_ref().is_some_and(|c| {
-                    c.status == "passed" || (c.status == "failed" && c.fault.is_none())
+                    let status = Status::parse(&c.status);
+                    status == Status::Passed || false_failure(status, c.fault.as_deref())
                 }));
         plan.push(if sample || attempt {
             Plan::Run {
@@ -619,12 +605,13 @@ fn check_with(
                 implementation,
                 cached,
                 sample,
-                relabel,
+                attempt,
+                proof,
             }
         } else {
             match &cached {
                 Some(r) if reports_known(scope, p) => {
-                    let r = shown(cb, &active, p, implementation, from_record(p, r))?;
+                    let r = shown(cb, p, implementation, from_record(p, r), proof.valid)?;
                     Plan::Known(annotate(cb, p, r))
                 }
                 _ => Plan::Skip,
@@ -639,7 +626,7 @@ fn check_with(
         .count();
     let mut out = Vec::new();
     for work in plan {
-        let (p, implementation, cached, sample, relabel) = match work {
+        let (p, implementation, cached, sample, attempt, proof) = match work {
             Plan::Known(r) => {
                 out.push(r);
                 continue;
@@ -650,23 +637,24 @@ fn check_with(
                 implementation,
                 cached,
                 sample,
-                relabel,
-            } => (p, implementation, cached, sample, relabel),
+                attempt,
+                proof,
+            } => (p, implementation, cached, sample, attempt, proof),
         };
-        let r = if sample {
+        let (r, lowered) = if sample {
             let until = if cfg.exhaustive {
                 share(deadline, left)
             } else {
                 deadline
             };
             left -= 1;
-            let r = if stopped(deadline, &cfg.trial) {
-                result(p, Status::Unchecked, None, 0, 0)
+            let (r, lowered) = if stopped(deadline, &cfg.trial) {
+                (result(p, Status::Unchecked, None, 0, 0), None)
             } else {
                 run_prop(cb, &cx, p, implementation, cfg, until)?
             };
             // The strongest evidence is what is kept and shown.
-            match cached.as_ref().filter(|c| weaker(&r, c)) {
+            let r = match cached.as_ref().filter(|c| weaker(&r, c)) {
                 Some(c) => from_record(p, c),
                 None => {
                     if recordable(&r) {
@@ -674,210 +662,33 @@ fn check_with(
                     }
                     r
                 }
-            }
+            };
+            (r, lowered)
         } else {
-            match &cached {
+            let r = match &cached {
                 Some(c) => from_record(p, c),
                 None => result(p, Status::Unchecked, None, 0, 0),
-            }
+            };
+            (r, None)
         };
         let r = match &mut proving {
-            Some(pv) => {
+            Some(pv) if attempt => {
                 let job = Attempting {
                     cx: &cx,
                     p,
                     implementation,
                     cfg,
                     deadline,
-                    relabel,
+                    relabel: proof.relabel,
                 };
-                job.prove(cb, pv, r)?
+                // The attempt's own outcome stands: a fresh proof is shown by it.
+                job.prove(cb, pv, r, lowered)?
             }
-            None => r,
+            _ => shown(cb, p, implementation, r, proof.valid)?,
         };
-        let r = shown(cb, &active, p, implementation, r)?;
         out.push(annotate(cb, p, r));
     }
     Ok(out)
-}
-
-const SMT_MISMATCH: &str = "check.smt_mismatch";
-
-/// A result's proof field when there is no attempt to report: `status`, for `reason`.
-fn unproved(status: ProofStatus, reason: impl Into<String>) -> Proof {
-    Proof {
-        status,
-        method: None,
-        solver: None,
-        assumptions: Vec::new(),
-        reason: Some(reason.into()),
-    }
-}
-
-/// One property's attempt within a `check` call.
-struct Attempting<'a> {
-    cx: &'a EvalContext,
-    p: &'a PropInfo,
-    implementation: Option<MemberRef>,
-    cfg: &'a CheckConfig,
-    deadline: Instant,
-    relabel: bool,
-}
-
-impl Attempting<'_> {
-    /// A16: proves the property after sampling (or its cached record) gave `r`, and combines
-    /// the two. A refutation of a pass makes it a failure, recorded as sampling's would be; a
-    /// proof is recorded; a mismatch keeps `r`'s verdict, with a warning.
-    fn prove(
-        &self,
-        cb: &mut Codebase,
-        pv: &mut Proving,
-        mut r: CheckResult,
-    ) -> Result<CheckResult, Diagnostic> {
-        let Attempting {
-            cx,
-            p,
-            implementation,
-            cfg,
-            deadline,
-            ..
-        } = *self;
-        let false_failure = r.status == Status::Failed && r.fault.is_none();
-        match r.status {
-            Status::Passed => {}
-            Status::Failed if false_failure => {}
-            Status::Failed | Status::BudgetExceeded => {
-                let why = "it fails when run";
-                return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
-            }
-            _ => return Ok(r),
-        }
-        let Some(tys) = param_types(cb, cx, p)? else {
-            let why = "its types are out of date; see `todo`";
-            return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
-        };
-        let extra = extra_data(cx, &tys);
-        let Ok(harness) = Harness::new(cb, cx, p.member, implementation, &extra, &cfg.trial) else {
-            let why = "it fails when run";
-            return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
-        };
-        let a = pv
-            .prover
-            .attempt(cb, &pv.names, p, implementation, &harness, deadline);
-        let mut proof = proof_of(&a, pv.prover.running_label());
-        match a {
-            Attempt::Proved {
-                method,
-                solver,
-                assumed,
-                query,
-            } => {
-                if false_failure {
-                    // A16/A18: a proof of a property that a concrete input fails.
-                    let inputs = r.counterexample.clone().unwrap_or_default();
-                    let m = pv.prover.contradiction(cb, p, &inputs, &query);
-                    proof = Proof {
-                        solver: Some(solver),
-                        ..unproved(ProofStatus::Unknown, m.clone())
-                    };
-                    mismatch(&mut r, m);
-                    cb.forget_proof(p.member, implementation)?;
-                } else {
-                    proofcache::store(cb, p, implementation, &method, &solver, &assumed)?;
-                }
-            }
-            Attempt::Refuted { args, trial } if !false_failure => {
-                let g = Gen::new(cx.env(), cx.resolver(), &tys);
-                let (small, last) = shrink_failure(&g, &tys, &harness, args, trial, cfg, deadline);
-                let (status, fault) = verdict(last);
-                cb.remember_counterexample(p.member, &args_json(&small))?;
-                // Seed, trials, discards and evidence stay sampling's (A16).
-                r.status = status;
-                r.fault = fault;
-                r.counterexample = Some(small.iter().map(Val::source).collect());
-                if recordable(&r) {
-                    cb.record_check(&to_record(p, implementation, &r))?;
-                }
-            }
-            Attempt::Mismatch(m) => mismatch(&mut r, m),
-            _ => {}
-        }
-        self.finish(cb, r, proof)
-    }
-
-    /// `r` with `proof`; a relabelled proof that was not proved again is forgotten (A15).
-    fn finish(
-        &self,
-        cb: &mut Codebase,
-        mut r: CheckResult,
-        proof: Proof,
-    ) -> Result<CheckResult, Diagnostic> {
-        if self.relabel && proof.status != ProofStatus::Proved {
-            cb.forget_proof(self.p.member, self.implementation)?;
-        }
-        r.proof = Some(proof);
-        Ok(r)
-    }
-}
-
-/// Adds the mismatch warning `m` (A18) to `r`.
-fn mismatch(r: &mut CheckResult, m: String) {
-    r.warnings.push(Warning {
-        code: SMT_MISMATCH.into(),
-        message: m,
-    });
-}
-
-/// `r` with its valid cached proof (see [`with_proof`]); a contradicted proof is forgotten.
-fn shown(
-    cb: &mut Codebase,
-    active: &[Assumption],
-    p: &PropInfo,
-    implementation: Option<MemberRef>,
-    r: CheckResult,
-) -> Result<CheckResult, Diagnostic> {
-    let (r, contradicted) = with_proof(cb, active, p, implementation, r)?;
-    if contradicted {
-        cb.forget_proof(p.member, implementation)?;
-    }
-    Ok(r)
-}
-
-/// `r` with the valid cached proof of `p` against `implementation`, if any (A16): a pass is
-/// `proved`, with the proof's details. A `false` failure contradicts the proof: it gets a
-/// mismatch warning and an `unknown` proof, and `true` says the row should be forgotten.
-fn with_proof(
-    cb: &Codebase,
-    active: &[Assumption],
-    p: &PropInfo,
-    implementation: Option<MemberRef>,
-    mut r: CheckResult,
-) -> Result<(CheckResult, bool), Diagnostic> {
-    let false_failure = r.status == Status::Failed && r.fault.is_none();
-    if r.status != Status::Passed && !false_failure {
-        return Ok((r, false));
-    }
-    let Some(proof) = proofcache::valid(cb, active, p, implementation)? else {
-        return Ok((r, false));
-    };
-    if !false_failure {
-        r.evidence = Some(Evidence::Proved);
-        r.proof = Some(proof);
-        return Ok((r, false));
-    }
-    let inputs = r.counterexample.clone().unwrap_or_default();
-    let m = format!(
-        "a cached proof ({} with {}) says it holds, but it is false when run at ({}), so the SMT encoding is wrong (an alang bug); proof abandoned",
-        proof.method.as_deref().unwrap_or("smt"),
-        proof.solver.as_deref().unwrap_or("a solver"),
-        inputs_text(cb, p, &inputs)
-    );
-    r.proof = Some(Proof {
-        solver: proof.solver,
-        ..unproved(ProofStatus::Unknown, m.clone())
-    });
-    mismatch(&mut r, m);
-    Ok((r, true))
 }
 
 /// The cached results for `name` (a spec's definition, a property or a law), without running
@@ -916,7 +727,8 @@ fn known(cb: &Codebase, selected: &[PropInfo]) -> Result<Vec<CheckResult>, Diagn
             None => result(p, Status::Unchecked, None, 0, 0),
         };
         // Read-only: a contradicted proof is reported but not forgotten here.
-        let (r, _) = with_proof(cb, &active, p, implementation, r)?;
+        let proof = proofcache::valid(cb, &active, p, implementation)?;
+        let (r, _) = with_proof(cb, p, r, proof);
         out.push(annotate(cb, p, r));
     }
     Ok(out)
@@ -994,6 +806,59 @@ fn trials_for(tys: &[Ty], cfg: &CheckConfig) -> u32 {
     }
 }
 
+/// A property lowered to run: its input types (type variables at `Int`), the data groups its
+/// inputs need, the interpreter limits it was lowered with, and its harness.
+pub(crate) struct Lowered {
+    pub(crate) tys: Vec<Ty>,
+    pub(crate) extra: Vec<Hash>,
+    pub(crate) config: Config,
+    pub(crate) harness: Harness,
+}
+
+/// Why a property could not be lowered.
+pub(crate) enum Unlowered {
+    /// Its types are out of date (see `todo`).
+    OutOfDate,
+    /// Lowering failed (or ran out of time), with these diagnostics.
+    Failed(Vec<Diagnostic>),
+}
+
+/// Lowers `p` against `implementation`, with `trial`'s limits. Lowering may evaluate
+/// (expansions), so its timeout is also capped by what is left before `deadline`; the harness
+/// keeps those limits for its trials.
+pub(crate) fn harness_for(
+    cb: &Codebase,
+    cx: &EvalContext,
+    p: &PropInfo,
+    implementation: Option<MemberRef>,
+    trial: &Config,
+    deadline: Instant,
+) -> Result<Result<Lowered, Unlowered>, Diagnostic> {
+    let Some(tys) = param_types(cb, cx, p)? else {
+        return Ok(Err(Unlowered::OutOfDate));
+    };
+    let extra = extra_data(cx, &tys);
+    let config = Config {
+        timeout: trial
+            .timeout
+            .min(deadline.saturating_duration_since(Instant::now())),
+        ..trial.clone()
+    };
+    Ok(
+        match Harness::new(cb, cx, p.member, implementation, &extra, &config) {
+            Ok(harness) => Ok(Lowered {
+                tys,
+                extra,
+                config,
+                harness,
+            }),
+            Err(ds) => Err(Unlowered::Failed(ds)),
+        },
+    )
+}
+
+/// Samples `p` before `deadline`: its result, and, when it lowered, what it was lowered to
+/// (so that an attempt can replay models with the same harness).
 fn run_prop(
     cb: &mut Codebase,
     cx: &EvalContext,
@@ -1001,55 +866,64 @@ fn run_prop(
     implementation: Option<MemberRef>,
     cfg: &CheckConfig,
     deadline: Instant,
-) -> Result<CheckResult, Diagnostic> {
-    let Some(tys) = param_types(cb, cx, p)? else {
-        return Ok(result(
-            p,
-            Status::Unchecked,
-            Some("its types are out of date; see `todo`".into()),
-            0,
-            0,
-        ));
-    };
-    let g = Gen::new(cx.env(), cx.resolver(), &tys);
-    let extra = extra_data(cx, &tys);
+) -> Result<(CheckResult, Option<Lowered>), Diagnostic> {
     let seed = match cfg.seed {
         Seed::Derived => derived_seed(p.member, implementation),
         Seed::Fixed(s) => s,
         Seed::Random => random_seed(),
     };
-    // Lowering may evaluate (expansions), so it too stops at the call's deadline.
-    let lower_cfg = Config {
-        timeout: cfg
-            .trial
-            .timeout
-            .min(deadline.saturating_duration_since(Instant::now())),
-        ..cfg.trial.clone()
-    };
-    let harness = match Harness::new(cb, cx, p.member, implementation, &extra, &lower_cfg) {
-        Ok(h) => h,
-        Err(ds) => {
+    let low = match harness_for(cb, cx, p, implementation, &cfg.trial, deadline)? {
+        Ok(low) => low,
+        Err(Unlowered::OutOfDate) => {
+            let why = "its types are out of date; see `todo`";
+            return Ok((result(p, Status::Unchecked, Some(why.into()), 0, 0), None));
+        }
+        Err(Unlowered::Failed(ds)) => {
             let fault = ds.first().map(|d| format!("{}: {}", d.code, d.message));
             // Cut short by the deadline or a halt: it says nothing about the property.
             if fault.as_deref().is_some_and(|f| cut_short(f, deadline)) {
-                return Ok(result(p, Status::Unchecked, None, seed, 0));
+                return Ok((result(p, Status::Unchecked, None, seed, 0), None));
             }
-            return Ok(result(p, Status::Failed, fault, seed, 0));
+            return Ok((result(p, Status::Failed, fault, seed, 0), None));
         }
     };
+    let r = sample(cb, cx, p, implementation, cfg, deadline, seed, &low)?;
+    Ok((r, Some(low)))
+}
+
+/// Samples the lowered property `low` (remembered counterexamples, then enumeration or random
+/// trials, then shrinking a failure).
+#[allow(clippy::too_many_arguments)]
+fn sample(
+    cb: &mut Codebase,
+    cx: &EvalContext,
+    p: &PropInfo,
+    implementation: Option<MemberRef>,
+    cfg: &CheckConfig,
+    deadline: Instant,
+    seed: u64,
+    low: &Lowered,
+) -> Result<CheckResult, Diagnostic> {
+    let Lowered {
+        tys,
+        extra,
+        config: lower_cfg,
+        harness,
+    } = low;
+    let g = Gen::new(cx.env(), cx.resolver(), tys);
     // For a conditional property, a second harness computing only its precondition, to count
     // the passing trials that held only because the precondition was false.
     let pre = cb
         .term_group(&p.member.hash)?
         .get(p.member.idx as usize)
         .and_then(precondition)
-        .and_then(|d| Harness::from_body(cb, cx, d.body, implementation, &extra, &lower_cfg).ok());
+        .and_then(|d| Harness::from_body(cb, cx, d.body, implementation, extra, lower_cfg).ok());
     let mut discarded = 0u32;
     let unchecked = || result(p, Status::Unchecked, None, seed, 0);
     // A trial cut short by a deadline (`at`) or a halt says nothing about the property.
     let cut = |t: &Trial, at: Instant| matches!(t, Trial::Budget(f) if cut_short(f, at));
     let out_of_time = |t: &Trial| cut(t, deadline);
-    let trials = trials_for(&tys, cfg);
+    let trials = trials_for(tys, cfg);
     // A property without real inputs is an example: one run is all there is.
     let example = trials == 1 && tys.iter().all(|t| *t == Ty::unit());
     let sampled = if example {
@@ -1085,7 +959,7 @@ fn run_prop(
         let deepen_until = now + deadline.saturating_duration_since(now) * 3 / 4;
         let en = Enumerator::new(&g);
         // Discards are counted over the enumerated inputs, as over random ones.
-        let outcome = deepen(&en, &tys, deepen_until, &mut |args| {
+        let outcome = deepen(&en, tys, deepen_until, &mut |args| {
             let t = harness.run(args, deepen_until);
             if cut(&t, deepen_until) {
                 return None;
@@ -1200,7 +1074,7 @@ fn run_prop(
         r.evidence = Some(sampled);
         return Ok(r);
     };
-    let (small, last) = shrink_failure(&g, &tys, &harness, args, first, cfg, deadline);
+    let (small, last) = shrink_failure(&g, tys, harness, args, first, cfg, deadline);
     let (status, fault) = verdict(last);
     cb.remember_counterexample(p.member, &args_json(&small))?;
     Ok(CheckResult {

@@ -7,7 +7,7 @@
 use alang_store::{Assumption, Codebase, Hash, MemberRef, ProofRecord, PropInfo};
 use alang_syntax::Diagnostic;
 
-use crate::prove::{Proof, ProofStatus};
+use crate::prove::{Proof, ProofStatus, assumption_names};
 
 /// The assumptions `cb` makes now that are not stale: what a cached proof may rest on. Load
 /// once per `check`/`cached` call.
@@ -38,9 +38,7 @@ pub(crate) fn valid(
     {
         return Ok(None);
     }
-    let mut assumptions: Vec<String> = assumed.into_iter().map(|(n, _)| n).collect();
-    assumptions.sort();
-    assumptions.dedup();
+    let assumptions = assumption_names(assumed.iter().map(|(n, _)| n.as_str()));
     Ok(Some(Proof {
         status: ProofStatus::Proved,
         method: Some(row.method),
@@ -76,7 +74,8 @@ fn render(assumed: &[(String, MemberRef)]) -> String {
         .iter()
         .map(|(n, at)| (n.as_str(), at.hash.to_string(), at.idx))
         .collect();
-    serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into())
+    // Never a fallback such as `[]`: that would store a conditional proof as unconditional.
+    serde_json::to_string(&rows).expect("strings and integers always serialise")
 }
 
 /// The assumptions [`render`] wrote, or `None` for a row it did not write.

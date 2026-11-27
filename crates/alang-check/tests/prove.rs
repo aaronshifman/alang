@@ -930,13 +930,18 @@ fn a_proof_by_another_solver_is_proved_again() {
         assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
     }
     // With proving, both are proved again: max-comm's row is replaced with the running
-    // solver's label; rev-rev (which needs a lemma) is not proved, so its row is dropped.
-    let rs = alang_check::check(&mut c, &Scope::All, &prove_cfg(Duration::from_secs(3))).unwrap();
-    let mcr = rs.iter().find(|r| r.property == "max-comm").unwrap();
+    // solver's label (in its own call, with a generous budget); rev-rev (which needs a lemma)
+    // is not proved, so its row is dropped.
+    let mcr = named(&mut c, "max-comm", &prove_cfg(Duration::from_secs(20)));
+    assert_eq!(
+        mcr.proof.as_ref().unwrap().status,
+        ProofStatus::Proved,
+        "{mcr:?}"
+    );
     let label = mcr.proof.as_ref().unwrap().solver.clone().unwrap();
     assert_ne!(label, "z3 0.0");
     assert_eq!(c.proof_record(mc, None).unwrap().unwrap().solver, label);
-    let rrr = rs.iter().find(|r| r.property == "rev-rev").unwrap();
+    let rrr = named(&mut c, "rev-rev", &prove_cfg(Duration::from_secs(3)));
     assert_eq!(rrr.evidence, Some(Evidence::Sampled), "{rrr:?}");
     assert!(
         matches!(
@@ -984,4 +989,38 @@ fn a_refutation_in_check_turns_a_sampled_pass_into_a_failure() {
         c.counterexamples(member(&c, "abs-nonneg")).unwrap().len(),
         1
     );
+}
+
+#[test]
+fn a_sabotaged_encoding_never_stores_a_proof() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // max-comm has no `+`, so the sabotaged encoding still proves it; the proof is shown but
+    // not kept.
+    let mut c = cb("(law max-comm (fn (a b) (eq (max a b) (max b a))))");
+    let r = named(
+        &mut c,
+        "max-comm",
+        &CheckConfig {
+            prove: Some(ProveConfig {
+                sabotage: true,
+                time: Duration::from_secs(20),
+                ..ProveConfig::default()
+            }),
+            ..prove_cfg(Duration::from_secs(20))
+        },
+    );
+    assert_eq!(
+        r.proof.as_ref().unwrap().status,
+        ProofStatus::Proved,
+        "{r:?}"
+    );
+    assert!(
+        c.proof_record(member(&c, "max-comm"), None)
+            .unwrap()
+            .is_none()
+    );
+    let r = named(&mut c, "max-comm", &Default::default());
+    assert_eq!(r.evidence, Some(Evidence::Sampled), "{r:?}");
 }

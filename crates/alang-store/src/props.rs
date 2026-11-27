@@ -457,6 +457,30 @@ pub(crate) fn requires_def(name: &str, ann: SType, body: &Expr) -> DefDecl {
     }
 }
 
+/// Refuses a requires row whose body names the row itself (`target/RNAME`), as a property's body
+/// naming itself is refused: `resolve.unknown_var` at the reference. Checking the row as a
+/// definition (`requires_def`) would otherwise put its own name in scope. The body is checked
+/// bare (where the name is unbound) only when it mentions the name at all.
+fn refuse_self_reference(view: &View, name: &str, body: &Expr, root: &str) -> Res<()> {
+    let mentions = body
+        .to_sexpr()
+        .to_string()
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .any(|tok| tok == name);
+    if !mentions {
+        return Ok(());
+    }
+    let Err(ds) = check_expr_at(&view.env, body, root) else {
+        return Ok(());
+    };
+    let quoted = format!("`{name}`");
+    let own: Vec<Diagnostic> = with_std_hints(&view.env, ds)
+        .into_iter()
+        .filter(|d| d.code == "resolve.unknown_var" && d.message.contains(&quoted))
+        .collect();
+    if own.is_empty() { Ok(()) } else { Err(own) }
+}
+
 /// A `spec.bad_requires` diagnostic (A2) at the row's body.
 fn bad_requires(message: String, root: &str) -> Diagnostic {
     Diagnostic::new("spec.bad_requires", message)
@@ -513,6 +537,7 @@ fn prepare_requires(view: &View, s: &SpecDecl, r: &RequiresDecl) -> Res<Prepared
         }
     }
     let ann = requires_annotation(&s.ty).ok_or_else(|| vec![internal("no arrow")])?;
+    refuse_self_reference(view, &name, &r.body, &root)?;
     let def = TopLevel::Def(requires_def(&name, ann, &r.body));
     let checked = check_program(&view.env, &[def]).map_err(|ds| {
         with_std_hints(&view.env, ds)
@@ -1551,6 +1576,42 @@ impl Codebase {
                 && (r.status == "failed" || r.status == "budget_exceeded")
             {
                 failing.entry(owner).or_default().push(p.name.clone());
+            }
+        }
+        // A spec with only requires rows has no property above, but its definition is still
+        // missing or mismatched (A15).
+        let mut only_requires: Vec<(String, String)> = requires_rows(&self.conn)?
+            .into_iter()
+            .map(|row| (spec_target(&row).to_string(), row))
+            .filter(|(t, _)| !known.contains_key(t))
+            .collect();
+        only_requires.sort();
+        for (t, row) in only_requires {
+            if known.contains_key(&t)
+                || !self.spec_props(&t)?.is_empty()
+                || in_todo(&self.conn, Kind::Term, &t)?
+                || in_todo(&self.conn, Kind::Spec, &row)?
+            {
+                continue;
+            }
+            let imp = target_implementation(&self.conn, &view, &t)?;
+            known.insert(t.clone(), imp.clone());
+            match imp {
+                Implementation::Missing => out.push(TodoItem {
+                    kind: Kind::Spec,
+                    name: t.clone(),
+                    reason: format!("spec.unimplemented: `{t}` has a spec but no definition"),
+                }),
+                Implementation::Mismatch {
+                    expected, actual, ..
+                } => out.push(TodoItem {
+                    kind: Kind::Term,
+                    name: t.clone(),
+                    reason: format!(
+                        "spec.type_mismatch: its spec wants {expected}, but it has type {actual}"
+                    ),
+                }),
+                _ => {}
             }
         }
         for ((kind, name), props) in failing {

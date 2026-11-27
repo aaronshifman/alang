@@ -1079,10 +1079,13 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
         let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
         out["spec"] = json!({ "source": spec, "checks": checks_json(&checks) });
         let mut locks = Vec::new();
-        for p in st.cb.props().map_err(one)? {
-            if p.target.as_deref() == Some(v.item.name.as_str())
-                && let Some(l) = st.cb.lock_view(p.kind, &p.name).map_err(one)?
-            {
+        // Every row of the spec, requires rows (V6) included.
+        let t = v.item.name.as_str();
+        let mut rows = st.cb.requires(t).map_err(one)?;
+        rows.extend(st.cb.spec_props(t).map_err(one)?);
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        for p in rows {
+            if let Some(l) = st.cb.lock_view(p.kind, &p.name).map_err(one)? {
                 let mut j = lock_json(&l);
                 j["property"] = json!(p.name);
                 locks.push(j);

@@ -288,3 +288,53 @@ fn the_debugger_can_probe_a_requires_row() {
         .unwrap_or_else(|d| panic!("{d:#?}"));
     assert_eq!(p.type_text, "Int");
 }
+
+#[test]
+fn a_requires_row_naming_itself_is_an_unknown_variable() {
+    for call in ["(f/r t)", "(f/r (Cons 1 xs))"] {
+        let mut c = cb();
+        let src = format!(
+            "(spec f : (-> (List Int) Int) \
+             (requires r (fn (xs) (match xs ((Nil) true) ((Cons _ t) {call})))))"
+        );
+        let ds = c.define(&src).unwrap_err();
+        assert_eq!(ds[0].code, "resolve.unknown_var", "{call}: {ds:?}");
+        let path = ds[0].path.as_deref().unwrap();
+        assert!(path.starts_with("f/r/body/fn-body/"), "{call}: {path}");
+    }
+    // As a property naming itself is.
+    let mut c = cb();
+    let ds = c
+        .define("(spec f : (-> (List Int) Int) (prop p (fn (xs) (f/p xs))))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var", "{ds:?}");
+}
+
+fn todo_reasons(c: &Codebase) -> Vec<String> {
+    c.todo().unwrap().into_iter().map(|t| t.reason).collect()
+}
+
+#[test]
+fn a_requires_only_spec_raises_its_todos() {
+    let mut c = cb();
+    c.define("(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))")
+        .unwrap();
+    let rs = todo_reasons(&c);
+    assert!(
+        rs.iter()
+            .any(|r| r.starts_with("spec.unimplemented: `pred`")),
+        "{rs:?}"
+    );
+    c.define("(def pred (fn (b) (if b 1 0)))").unwrap();
+    let rs = todo_reasons(&c);
+    assert!(
+        rs.iter().any(|r| r.starts_with("spec.type_mismatch:")),
+        "{rs:?}"
+    );
+    assert!(
+        !rs.iter().any(|r| r.starts_with("spec.unimplemented")),
+        "{rs:?}"
+    );
+    c.update("pred", "(def pred (fn (n) (- n 1)))").unwrap();
+    assert!(todo_reasons(&c).is_empty(), "{:?}", todo_reasons(&c));
+}

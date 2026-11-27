@@ -1544,3 +1544,25 @@ fn rename_moves_an_effect() {
     assert!(v["source"].as_str().unwrap().contains("(effect Ask"), "{v}");
     assert_eq!(f.err("view", json!({"name": "Ask"})), "store.not_found");
 }
+
+#[test]
+fn a_locked_requires_row_shows_in_view() {
+    let f = fx();
+    f.call(
+        "define",
+        json!({ "source": format!("{LIST}\n{LENGTH}\n\
+        (spec length : (-> (List Int) Int) (requires small (fn (xs) (< (length xs) 9))) \
+        (prop nonneg (fn (xs) (>= (length xs) 0))))") }),
+    )
+    .unwrap();
+    f.w.call_blocking(|st| {
+        st.cb.lock("length/small").map_err(|d| vec![d])?;
+        Ok(json!(null))
+    })
+    .unwrap();
+    let v = f.call("view", json!({ "name": "length" })).unwrap();
+    let locks = v["spec"]["locks"].as_array().unwrap();
+    assert_eq!(locks.len(), 1, "{v}");
+    assert_eq!(locks[0]["property"], "length/small", "{v}");
+    assert_eq!(locks[0]["state"], "locked");
+}

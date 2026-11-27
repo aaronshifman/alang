@@ -1505,10 +1505,11 @@ impl Codebase {
         })
     }
 
-    /// The current top-level term names that are now built-ins (B1), sorted: `alang migrate`
-    /// refuses an image with any. Works on an `open_legacy` codebase.
-    pub fn late_builtin_conflicts(&self) -> Result<Vec<String>, Diagnostic> {
-        crate::prelude::late_builtin_term_conflicts(&self.conn)
+    /// `store.prelude_conflict` when the image's current names clash with anything built in
+    /// since it may have been written (types, terms and effect operations): `alang migrate`
+    /// refuses such an image up front. Reads only, so it works on an `open_legacy` codebase.
+    pub fn refuse_late_builtins(&self) -> Result<(), Diagnostic> {
+        crate::prelude::refuse_late_builtins(&self.conn)
     }
 
     pub fn open_in_memory() -> Result<Codebase, Diagnostic> {

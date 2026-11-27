@@ -689,16 +689,24 @@ fn migrate_refuses_an_image_from_a_newer_alang() {
 /// Bytes literals, stamped with format 2. It has a data type, a term using it, a namespaced term,
 /// a spec and a law, besides std; `sql` runs on it afterwards.
 fn v2_image(dir: &Path, sql: &str) -> PathBuf {
+    v2_image_with(dir, "", sql)
+}
+
+/// `v2_image` with `extra` defined too.
+fn v2_image_with(dir: &Path, extra: &str, sql: &str) -> PathBuf {
     let p = dir.join("old.alang");
     let src = dir.join("v2.al");
     std::fs::write(
         &src,
-        "(data Shape (Circle Int) (Square Int))\n\
+        format!(
+            "(data Shape (Circle Int) (Square Int))\n\
          (def area (fn (s) (match s ((Circle r) (* 3 (* r r))) ((Square w) (* w w)))))\n\
          (def side 2)\n(def other 3)\n\
          (def geo.round (fn (x) (+ x 1)))\n\
          (spec area : (-> Shape Int) (prop non-neg (fn (w) (>= (area (Square w)) 0))))\n\
-         (law square-sym (fn (x) (eq (area (Square x)) (area (Square (- 0 x))))))\n",
+         (law square-sym (fn (x) (eq (area (Square x)) (area (Square (- 0 x))))))\n\
+         {extra}\n"
+        ),
     )
     .unwrap();
     let out = alang(&[
@@ -822,5 +830,64 @@ fn a_namespaced_name_that_is_now_a_builtin_migrates() {
     let terms = names_of(&n, Kind::Term);
     assert!(terms.iter().any(|(n, _, _)| n == "geo.round"));
     assert!(terms.iter().any(|(n, _, _)| n == "num.pow"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Migrates `old` into `dir/new.alang`, expecting the one up-front `store.prelude_conflict` and
+/// nothing written; its message.
+fn prelude_conflict(d: &Path, old: &Path) -> String {
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let ds: Vec<serde_json::Value> = err
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {err}")))
+        .collect();
+    assert_eq!(ds.len(), 1, "{err}");
+    assert_eq!(ds[0]["code"], "store.prelude_conflict", "{err}");
+    let hint = ds[0]["hint"].as_str().unwrap();
+    assert!(hint.contains("alang that wrote this image"), "{hint}");
+    assert_eq!(files(d), ["old.alang"], "nothing is written");
+    ds[0]["message"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn migrate_refuses_an_effect_operation_that_is_now_a_builtin() {
+    // A top-level effect's operations are top-level names: `log` would be refused by the import
+    // (`resolve.builtin_name`) once it is a built-in.
+    let d = temp("v2-builtin-op");
+    let old = v2_image_with(
+        &d,
+        "(effect Logger (log : (-> String Unit)) (note : (-> Unit)))",
+        "",
+    );
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains("define operation `log` of `Logger`, which is now a built-in"),
+        "{msg}"
+    );
+    assert!(!msg.contains("note"), "{msg}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_a_data_type_that_is_now_a_builtin_type() {
+    // `Bytes` is a built-in type since B1. A data group's bytes don't contain its name, so
+    // renaming in SQL gives the image an older alang would have made for `(data Bytes (B Int))`.
+    let d = temp("v2-builtin-type");
+    let old = v2_image_with(
+        &d,
+        "(data Blob (B Int))",
+        "UPDATE names SET name = 'Bytes', source = '(data Bytes (B Int))' WHERE kind = 'data' AND name = 'Blob';
+         UPDATE members SET display_name = 'Bytes', source = '(data Bytes (B Int))' WHERE display_name = 'Blob';
+         UPDATE names SET name = 'round', source = '(def round 2)' WHERE kind = 'term' AND name = 'side';
+         UPDATE members SET display_name = 'round', source = '(def round 2)' WHERE display_name = 'side';",
+    );
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains("define type `Bytes`, term `round`, which are now built-ins"),
+        "{msg}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -14,6 +14,7 @@ use crate::convert::Ctx;
 use crate::db::{
     DbResult, Kind, MemberRef, MemberRow, insert_group, insert_member, internal, names,
 };
+use crate::effect::load_effect;
 use crate::group::{HashedGroup, hash_data_group};
 use crate::hash::Hash;
 use crate::hir::HData;
@@ -201,14 +202,14 @@ const LATE_BUILTIN_TERMS: &[&str] = &[
     "write-file-bytes",
 ];
 
-/// The current term names that are late built-in terms, sorted.
-pub(crate) fn late_builtin_term_conflicts(conn: &Connection) -> DbResult<Vec<String>> {
-    let marks = vec!["?"; LATE_BUILTIN_TERMS.len()].join(", ");
+/// The current names of `kind` that are in `list`, sorted. A name in `list` has one segment, so
+/// only top-level names match.
+fn current_names_in(conn: &Connection, kind: Kind, list: &[&str]) -> DbResult<Vec<String>> {
+    let marks = vec!["?"; list.len()].join(", ");
     let sql = format!("SELECT name FROM names WHERE kind = ? AND name IN ({marks}) ORDER BY name");
-    let kind = Kind::Term.as_str();
     let mut stmt = conn.prepare(&sql).map_err(internal)?;
     stmt.query_map(
-        rusqlite::params_from_iter(std::iter::once(kind).chain(LATE_BUILTIN_TERMS.iter().copied())),
+        rusqlite::params_from_iter(std::iter::once(kind.as_str()).chain(list.iter().copied())),
         |r| r.get::<_, String>(0),
     )
     .map_err(internal)?
@@ -216,39 +217,73 @@ pub(crate) fn late_builtin_term_conflicts(conn: &Connection) -> DbResult<Vec<Str
     .collect()
 }
 
-/// `Err` when a current data type has the name of a late built-in type. Cheap (one query), so
-/// it runs on every open.
-fn check_builtin_type_conflicts(conn: &Connection) -> DbResult<()> {
-    let marks = vec!["?"; LATE_BUILTIN_TYPES.len()].join(", ");
-    let sql = format!("SELECT name FROM names WHERE kind = ? AND name IN ({marks}) ORDER BY name");
-    let kind = Kind::Data.as_str();
-    let mut stmt = conn.prepare(&sql).map_err(internal)?;
-    let found: Vec<String> = stmt
-        .query_map(
-            rusqlite::params_from_iter(
-                std::iter::once(kind).chain(LATE_BUILTIN_TYPES.iter().copied()),
-            ),
-            |r| r.get::<_, String>(0),
-        )
-        .map_err(internal)?
-        .map(|n| n.map(|n| format!("type `{n}`")).map_err(internal))
-        .collect::<DbResult<_>>()?;
-    if found.is_empty() {
-        return Ok(());
-    }
-    let (which, types) = if found.len() == 1 {
-        ("is", "a built-in type")
+/// `store.prelude_conflict` for the clashes `found` (each already described, as ``term `x` ``),
+/// which are now built-ins of the kind `noun` ("built-in type", "built-in").
+fn prelude_conflict(found: &[String], noun: &str, hint: &str) -> Diagnostic {
+    let (which, what) = if found.len() == 1 {
+        ("is", format!("a {noun}"))
     } else {
-        ("are", "built-in types")
+        ("are", format!("{noun}s"))
     };
-    Err(Diagnostic::new(
+    Diagnostic::new(
         "store.prelude_conflict",
         format!(
-            "this codebase's current names define {}, which {which} now {types}",
+            "this codebase's current names define {}, which {which} now {what}",
             found.join(", ")
         ),
     )
-    .hint(
+    .hint(hint)
+}
+
+/// `Err` when the image's current names clash with anything built in since it may have been
+/// written: a top-level data type named like a late built-in type, or a top-level term or
+/// top-level effect's operation named like a late built-in term. Its import would refuse them,
+/// so `alang migrate` refuses such an image before writing anything (B1 spec §11). Reads only.
+pub(crate) fn refuse_late_builtins(conn: &Connection) -> DbResult<()> {
+    let mut found: Vec<String> = current_names_in(conn, Kind::Data, LATE_BUILTIN_TYPES)?
+        .into_iter()
+        .map(|n| format!("type `{n}`"))
+        .collect();
+    found.extend(
+        current_names_in(conn, Kind::Term, LATE_BUILTIN_TERMS)?
+            .into_iter()
+            .map(|n| format!("term `{n}`")),
+    );
+    // An operation is named in its effect's namespace, so a top-level effect's are top-level.
+    for (effect, m) in names(conn, Kind::Effect)? {
+        if !alang_syntax::namespace_of(&effect).is_empty() {
+            continue;
+        }
+        for op in load_effect(conn, m.hash)?.ops {
+            if LATE_BUILTIN_TERMS.contains(&op.name.as_str()) {
+                found.push(format!("operation `{}` of `{effect}`", op.name));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(prelude_conflict(
+        &found,
+        "built-in",
+        "rename them with the alang that wrote this image (e.g. rename round to my-round), then \
+         migrate again",
+    ))
+}
+
+/// `Err` when a current data type has the name of a late built-in type. Cheap (one query), so
+/// it runs on every open.
+fn check_builtin_type_conflicts(conn: &Connection) -> DbResult<()> {
+    let found: Vec<String> = current_names_in(conn, Kind::Data, LATE_BUILTIN_TYPES)?
+        .into_iter()
+        .map(|n| format!("type `{n}`"))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(prelude_conflict(
+        &found,
+        "built-in type",
         "export it with the alang version that wrote it, rename these current names in the text \
          tree, and import the tree into a new codebase",
     ))

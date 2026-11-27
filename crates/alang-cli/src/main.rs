@@ -913,7 +913,8 @@ fn migrate(old: PathBuf, new: PathBuf) -> Result<ExitCode, ExitCode> {
     }
     refuse_existing(&new)?;
     let cb = alang_store::Codebase::open_legacy(&old).map_err(|d| fail(&[d]))?;
-    refuse_late_builtins(&cb)?;
+    // Before anything is written: the import would refuse these names, and nothing renames them.
+    cb.refuse_late_builtins().map_err(|d| fail(&[d]))?;
     let snap = snapshot(&cb)?;
     drop(cb);
     let mut m = tree::Migration::default();
@@ -968,33 +969,6 @@ fn migrate(old: PathBuf, new: PathBuf) -> Result<ExitCode, ExitCode> {
     );
     print_todo(&new)?;
     Ok(ExitCode::SUCCESS)
-}
-
-/// `alang migrate` refuses, before writing anything, an image whose current top-level term names
-/// are now built-ins (B1 spec §11): the import would refuse them, and nothing renames them.
-fn refuse_late_builtins(cb: &alang_store::Codebase) -> Result<(), ExitCode> {
-    let found = cb.late_builtin_conflicts().map_err(|d| fail(&[d]))?;
-    if found.is_empty() {
-        return Ok(());
-    }
-    let (which, what) = if found.len() == 1 {
-        ("is", "a built-in")
-    } else {
-        ("are", "built-ins")
-    };
-    let list = found
-        .iter()
-        .map(|n| format!("term `{n}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(fail(&[Diagnostic::new(
-        "store.prelude_conflict",
-        format!("this codebase's current names define {list}, which {which} now {what}"),
-    )
-    .hint(
-        "rename them with the alang that wrote this image (e.g. rename round to my-round), then \
-         migrate again",
-    )]))
 }
 
 fn build(codebase: PathBuf, main: String, out: PathBuf) -> Result<ExitCode, ExitCode> {

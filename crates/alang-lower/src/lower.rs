@@ -220,6 +220,7 @@ pub(crate) fn constant(l: &Lit) -> Const {
         Lit::Float(x) => Const::Float(*x),
         Lit::Str(s) => Const::Str(s.clone()),
         Lit::Char(c) => Const::Char(*c),
+        Lit::Bytes(b) => Const::Bytes(b.clone()),
         Lit::Bool(b) => Const::Bool(*b),
         Lit::Unit => Const::Unit,
     }

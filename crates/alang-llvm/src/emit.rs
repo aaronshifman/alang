@@ -29,7 +29,7 @@ pub fn const_word(c: &Const) -> Option<i64> {
         Const::Bool(b) => imm_word(1, *b as u64),
         Const::Unit => imm_word(2, 0),
         Const::Ctor(id) => imm_word(3, *id as u64),
-        Const::Str(_) | Const::Float(_) => return None,
+        Const::Str(_) | Const::Float(_) | Const::Bytes(_) => return None,
     })
 }
 
@@ -273,6 +273,15 @@ impl Emitter {
                         o,
                         "  %v{v} = call i64 @rt_str_lit(i32 {fid}, ptr @s{k}, i64 {})",
                         s.len()
+                    );
+                }
+                (None, Const::Bytes(b)) => {
+                    self.strings.push(b.clone());
+                    let k = self.strings.len() - 1;
+                    let _ = writeln!(
+                        o,
+                        "  %v{v} = call i64 @rt_bytes_lit(i32 {fid}, ptr @s{k}, i64 {})",
+                        b.len()
                     );
                 }
                 (None, Const::Float(x)) => {
@@ -691,6 +700,7 @@ unwound:
 const DECLS: &str = "declare void @rt_inc(i64)
 declare void @rt_dec(i64)
 declare i64 @rt_str_lit(i32, ptr, i64)
+declare i64 @rt_bytes_lit(i32, ptr, i64)
 declare i64 @rt_float(i32, double)
 declare i64 @rt_alloc_ctor(i32, i32, i64)
 declare void @rt_init_field(i64, i64, i64)

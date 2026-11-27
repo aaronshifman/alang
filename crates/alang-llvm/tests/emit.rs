@@ -33,6 +33,7 @@ fn constants_use_the_interpreters_encoding() {
     assert_eq!(const_word(&Const::Unit), Some(Word::UNIT.0 as i64));
     assert_eq!(const_word(&Const::Ctor(7)), Some(Word::ctor(7).0 as i64));
     assert_eq!(const_word(&Const::Str("s".into())), None);
+    assert_eq!(const_word(&Const::Bytes(vec![0])), None);
 }
 
 #[test]

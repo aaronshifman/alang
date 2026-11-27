@@ -92,6 +92,11 @@ impl Enc {
                 self.bool(*b);
             }
             Lit::Unit => self.u8(5),
+            Lit::Bytes(b) => {
+                self.u8(6);
+                self.len(b.len());
+                self.buf.extend_from_slice(b);
+            }
         }
     }
 

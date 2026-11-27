@@ -165,3 +165,39 @@ fn random_seed_returns_varied_ints() {
     );
     assert_eq!(v, "false");
 }
+
+#[test]
+fn bytes_literals() {
+    for (src, want) in [
+        ("#x\"00FF\"", "#x\"00ff\""),
+        ("#x\"\"", "#x\"\""),
+        ("(show #x\"00FF\")", "\"#x\\\"00ff\\\"\""),
+        ("(eq #x\"01\" #x\"01\")", "true"),
+        ("(eq #x\"01\" #x\"0100\")", "false"),
+        ("(compare #x\"01\" #x\"0100\")", "-1"),
+        ("(compare #x\"ff\" #x\"0100\")", "1"),
+        ("(compare #x\"\" #x\"00\")", "-1"),
+        ("(compare #x\"7f\" #x\"80\")", "-1"),
+        ("(match #x\"00\" (#x\"00\" 1) (_ 2))", "1"),
+        ("(match #x\"0000\" (#x\"00\" 1) (_ 2))", "2"),
+        ("(eq (hash #x\"61\") (hash \"a\"))", "false"),
+        ("(eq (hash #x\"61\") (hash #x\"61\"))", "true"),
+        ("(quote #x\"0A\")", "(quote #x\"0a\")"),
+        (
+            "(quote (fn (b) (match b (#x\"0a\" 1) (_ 2))))",
+            "(quote (fn (v%1) (match v%1 (#x\"0a\" 1) (_ 2))))",
+        ),
+    ] {
+        assert_eq!(value(src), want, "{src}");
+    }
+}
+
+#[test]
+fn a_spliced_bytes_literal_keeps_its_value() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def b (splice (quote #x\"0a\")))").unwrap();
+    match eval(&c, "b", &Config::default()).unwrap().outcome {
+        EvalOutcome::Value(v) => assert_eq!(v, "#x\"0a\""),
+        o => panic!("{o:?}"),
+    }
+}

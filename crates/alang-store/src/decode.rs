@@ -90,6 +90,10 @@ impl<'a> Dec<'a> {
             ),
             4 => Lit::Bool(self.bool()?),
             5 => Lit::Unit,
+            6 => {
+                let n = self.len()?;
+                Lit::Bytes(self.take(n)?.to_vec())
+            }
             t => return Err(bad_tag("literal", t)),
         })
     }

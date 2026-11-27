@@ -42,6 +42,7 @@ fn sexpr() -> impl Strategy<Value = Sexpr> {
         any::<f64>().prop_map(|x| Sexpr::Float(if x.is_nan() { f64::NAN } else { x })),
         any::<String>().prop_map(Sexpr::Str),
         any::<char>().prop_map(Sexpr::Char),
+        prop::collection::vec(any::<u8>(), 0..8).prop_map(Sexpr::Bytes),
     ];
     leaf.prop_recursive(4, 64, 8, |inner| {
         prop::collection::vec(inner, 0..8).prop_map(Sexpr::List)

@@ -903,3 +903,59 @@ fn random_seed_varies_natively() {
     );
     assert_eq!(native(&c, &[]), ("false\n".into(), String::new(), 0));
 }
+
+const BYTES_EDGES: [&str; 7] = [
+    "#x\"\"",
+    "#x\"00\"",
+    "#x\"0000\"",
+    "#x\"7f\"",
+    "#x\"80\"",
+    "#x\"ff\"",
+    "#x\"61\"",
+];
+
+/// Bytes literals agree with the interpreter under `show`, `hash`, `eq` and `compare` (all pairs:
+/// unsigned bytes, a prefix first).
+#[test]
+fn bytes_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines: Vec<String> = BYTES_EDGES.iter().map(|x| x.to_string()).collect();
+    lines.push("(hash \"a\")".into());
+    for x in BYTES_EDGES {
+        for y in BYTES_EDGES {
+            lines.push(format!("(eq {x} {y})"));
+            lines.push(format!("(compare {x} {y})"));
+        }
+    }
+    same_results(&lines);
+}
+
+/// Bytes are sendable (through a channel and into a task) and are refcounted like any heap
+/// value when held in a constructor field and an array (the leak check runs on every test).
+#[test]
+fn bytes_are_sendable_heap_values() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(
+        "(data (Box a) (Box a))\n\
+         (def main (fn () (let (\
+           (b #x\"00ff\")\
+           (c (chan 1))\
+           (u (send c b))\
+           (r (scope (fn (s) (await (spawn s (fn () (recv c)))))))\
+           (t (scope (fn (s) (await (spawn s (fn () (Box b)))))))\
+           (a (array-new 3 b))\
+           (v (println (show r)))\
+           (w (println (show t)))\
+           (x (println (show (array-get a 2))))\
+           (y (println (show (eq (Box #x\"00ff\") t)))))\
+           unit)))",
+    );
+    assert_eq!(
+        out,
+        "(Some #x\"00ff\")\n(Box #x\"00ff\")\n#x\"00ff\"\ntrue\n"
+    );
+}

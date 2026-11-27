@@ -108,6 +108,7 @@ pub enum Lit {
     Float(f64),
     Str(String),
     Char(char),
+    Bytes(Vec<u8>),
     Bool(bool),
     Unit,
 }

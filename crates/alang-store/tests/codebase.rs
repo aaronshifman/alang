@@ -945,3 +945,16 @@ fn non_finite_float_literals_round_trip_through_the_store() {
         assert_eq!(d.view(name).unwrap().item.hash, v.item.hash, "{name}");
     }
 }
+
+#[test]
+fn bytes_literals_round_trip_through_the_store() {
+    let mut c = cb();
+    c.define("(def b #x\"00FF\")\n(def e #x\"\")").unwrap();
+    for (name, text) in [("b", "#x\"00ff\""), ("e", "#x\"\"")] {
+        let v = c.view(name).unwrap();
+        assert_eq!(v.source, format!("(def {name} {text})"));
+        let mut d = cb();
+        d.define(&v.source).unwrap();
+        assert_eq!(d.view(name).unwrap().item.hash, v.item.hash, "{name}");
+    }
+}

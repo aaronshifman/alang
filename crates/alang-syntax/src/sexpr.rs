@@ -11,6 +11,8 @@ pub enum Sexpr {
     Float(f64),
     Str(String),
     Char(char),
+    /// `#x"00ff"`: a Bytes literal.
+    Bytes(Vec<u8>),
     List(Vec<Sexpr>),
     /// `[a b c]`: only meaningful as an effect row inside a type's `(! ROW T)`.
     Bracket(Vec<Sexpr>),
@@ -76,6 +78,7 @@ impl fmt::Display for Sexpr {
                 Some((name, _)) => write!(f, "#\\{name}"),
                 None => write!(f, "#\\{c}"),
             },
+            Sexpr::Bytes(b) => f.write_str(&bytes_text(b)),
             Sexpr::List(items) => write_seq(f, "(", items, ")"),
             Sexpr::Bracket(items) => write_seq(f, "[", items, "]"),
         }

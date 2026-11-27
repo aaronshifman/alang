@@ -154,6 +154,7 @@ pub(crate) fn lit_ty(l: &Lit) -> Ty {
         Lit::Float(_) => Ty::float(),
         Lit::Str(_) => Ty::string(),
         Lit::Char(_) => Ty::char(),
+        Lit::Bytes(_) => Ty::bytes(),
         Lit::Bool(_) => Ty::bool(),
         Lit::Unit => Ty::unit(),
     }

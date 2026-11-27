@@ -302,6 +302,7 @@ fn expr_at(s: &Sexpr, path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
         Sexpr::Float(x) => Ok(Expr::Lit(Lit::Float(*x))),
         Sexpr::Str(v) => Ok(Expr::Lit(Lit::Str(v.clone()))),
         Sexpr::Char(c) => Ok(Expr::Lit(Lit::Char(*c))),
+        Sexpr::Bytes(b) => Ok(Expr::Lit(Lit::Bytes(b.clone()))),
         Sexpr::Symbol(n) => symbol_expr(n, path),
         Sexpr::List(items) => list_expr(items, path, d),
         Sexpr::Bracket(_) => bracket_expr(path),
@@ -621,6 +622,7 @@ pub fn pattern_from(s: &Sexpr, path: &AstPath) -> Result<Pattern, Diagnostic> {
         Sexpr::Int(n) => Ok(Pattern::Lit(Lit::Int(check_int(*n, path)?))),
         Sexpr::Str(v) => Ok(Pattern::Lit(Lit::Str(v.clone()))),
         Sexpr::Char(c) => Ok(Pattern::Lit(Lit::Char(*c))),
+        Sexpr::Bytes(b) => Ok(Pattern::Lit(Lit::Bytes(b.clone()))),
         Sexpr::Bracket(_) => Err(misplaced_bracket(path)),
         Sexpr::Float(_) => Err(Diagnostic::new(
             "parse.float_pattern",

@@ -50,6 +50,7 @@ fn lit() -> impl Strategy<Value = Lit> {
             .prop_map(Lit::Float),
         any::<String>().prop_map(Lit::Str),
         any::<char>().prop_map(Lit::Char),
+        prop::collection::vec(any::<u8>(), 0..8).prop_map(Lit::Bytes),
         any::<bool>().prop_map(Lit::Bool),
         Just(Lit::Unit),
     ]

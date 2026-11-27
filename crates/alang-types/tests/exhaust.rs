@@ -37,6 +37,7 @@ fn exhaustive_matches_pass() {
     ok("(fn (b) (match b (true 1) (false 0)))");
     ok("(fn (u) (match u (unit 1)))");
     ok("(fn (n) (match n (0 1) (_ 2)))");
+    ok("(fn (b) (match b (#x\"00\" 1) (_ 2)))");
     ok(
         "(fn (p) (match p ((Pair (None) _) 0) ((Pair (Some _) (Nil)) 1) ((Pair (Some _) (Cons _ _)) 2)))",
     );
@@ -55,6 +56,8 @@ fn missing_cases_report_a_witness() {
         ("(fn (n) (match n (0 1) (1 2)))", "_"),
         ("(fn (s) (match s (\"a\" 1)))", "_"),
         ("(fn (c) (match c (#\\a 0)))", "_"),
+        ("(fn (b) (match b (#x\"00\" 1)))", "_"),
+        ("(fn (b) (match b (#x\"\" 1) (#x\"00\" 2)))", "_"),
         (
             "(fn (p) (match p ((Pair (None) _) 0) ((Pair _ (Nil)) 1)))",
             "(Pair (Some _) (Cons _ _))",

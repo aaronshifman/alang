@@ -558,3 +558,29 @@ fn a_twin_defined_beside_one_from_outside_counts_only_when_both_are_used() {
     let b = hash_with(src, &first_checked.env, &ext);
     assert_eq!(effect(&b, "geo.Ask"), effect(&first, "Ask"));
 }
+
+#[test]
+fn bytes_literals_move_no_existing_hash() {
+    // Golden hashes recorded at 07109e1, before `Lit::Bytes` (hash tag 6) existed.
+    let golden = [
+        (
+            "(def x \"a\")",
+            "x",
+            "68a641456e826bf4fba64bc499201982bed2e55093b207cfe4b6a17b72dea7cc",
+        ),
+        (
+            "(def y (fn (s) (match s (\"a\" 1) (_ 2))))",
+            "y",
+            "f0d59e54e3c0eabdf4442c93d7c9f21b894aa92ef7a12b9eda0df374be15dc9f",
+        ),
+    ];
+    for (src, name, want) in golden {
+        let (h, i) = term(&hash(src), name);
+        assert_eq!((h.to_string().as_str(), i), (want, 0), "{src}");
+    }
+    // A Bytes literal hashes apart from the String with the same bytes.
+    assert_ne!(
+        term(&hash("(def x #x\"61\")"), "x"),
+        term(&hash("(def x \"a\")"), "x")
+    );
+}

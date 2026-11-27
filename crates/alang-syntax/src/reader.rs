@@ -181,7 +181,7 @@ impl Reader<'_> {
         }
     }
 
-    /// `#\c` (a char), `#x"…"` (bytes, later), or `#nan`, `#inf`, `#-inf`.
+    /// `#\c` (a char), `#x"…"` (bytes), or `#nan`, `#inf`, `#-inf`.
     fn read_hash(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
         self.bump(); // '#'
         match self.peek() {
@@ -189,6 +189,10 @@ impl Reader<'_> {
             Some('\\') => {
                 self.bump();
                 self.read_char_body(start)
+            }
+            Some('x') if self.src[self.pos..].starts_with("x\"") => {
+                self.bump(); // 'x'
+                self.read_bytes(start)
             }
             Some(_) => {
                 let at = self.pos;
@@ -206,6 +210,43 @@ impl Reader<'_> {
                             start,
                         )
                         .hint(HASH_HINT)),
+                }
+            }
+        }
+    }
+
+    /// The body of `#x"…"`: hex digit pairs, either case, nothing else.
+    fn read_bytes(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
+        self.bump(); // opening quote
+        let bad = |r: &Self, why: String| {
+            r.err(
+                "parse.bad_literal",
+                format!("bad bytes literal: {why}"),
+                start,
+            )
+            .hint("write bytes as hex pairs, e.g. `#x\"00ff\"`")
+        };
+        let mut out = Vec::new();
+        let mut hi: Option<u8> = None;
+        loop {
+            match self.bump() {
+                None => {
+                    return Err(self.err(
+                        "parse.unexpected_eof",
+                        "unterminated bytes literal",
+                        start,
+                    ));
+                }
+                Some('"') if hi.is_none() => return Ok(Sexpr::Bytes(out)),
+                Some('"') => return Err(bad(self, "an odd number of hex digits".into())),
+                Some(c) => {
+                    let Some(d) = c.to_digit(16) else {
+                        return Err(bad(self, format!("`{c}` is not a hex digit")));
+                    };
+                    match hi.take() {
+                        None => hi = Some(d as u8),
+                        Some(h) => out.push(h << 4 | d as u8),
+                    }
                 }
             }
         }
@@ -429,5 +470,33 @@ mod tests {
         let d = read_all("1.0e999").unwrap_err();
         assert_eq!(d.code, "parse.bad_literal");
         assert!(d.hint.as_deref().unwrap().contains("#inf"));
+    }
+
+    #[test]
+    fn reads_bytes_literals() {
+        assert_eq!(
+            read_all(r#"(#x"" #x"00ff10" #x"ABcd")"#).unwrap(),
+            vec![Sexpr::List(vec![
+                Sexpr::Bytes(vec![]),
+                Sexpr::Bytes(vec![0x00, 0xff, 0x10]),
+                Sexpr::Bytes(vec![0xab, 0xcd]),
+            ])]
+        );
+        assert_eq!(Sexpr::Bytes(vec![0xAB, 0x01]).to_string(), "#x\"ab01\"");
+        for bad in [r#"#x"0""#, r#"#x"0g""#, r#"#x"00 11""#, "#x", r#"#xy"00""#] {
+            let d = read_all(bad).unwrap_err();
+            assert_eq!(d.code, "parse.bad_literal", "{bad}");
+        }
+        assert!(
+            read_all(r#"#x"0""#)
+                .unwrap_err()
+                .hint
+                .unwrap()
+                .contains("hex pairs")
+        );
+        assert_eq!(
+            read_all(r#"#x"00"#).unwrap_err().code,
+            "parse.unexpected_eof"
+        );
     }
 }

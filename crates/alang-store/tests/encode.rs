@@ -657,3 +657,27 @@ fn a_row_count_that_collides_with_the_task_row_bit_is_not_encoded() {
     d.scheme.rows = 1 << 31;
     encode_term_group(&[d]);
 }
+
+#[test]
+fn bytes_literals_round_trip() {
+    let d = |b: Vec<u8>| HDef {
+        scheme: HScheme {
+            first_order: vec![],
+            sendable: vec![],
+            rows: 0,
+            task_rows: vec![],
+            ty: HTy::Con(TyRef::Builtin("Bytes".into()), vec![]),
+        },
+        tyvars: vec![],
+        effects: vec![],
+        body: HCore::Lit(Lit::Bytes(b)),
+    };
+    for b in [vec![], vec![0, 255], vec![0; 3]] {
+        let bytes = encode_term_group(&[d(b.clone())]);
+        assert_eq!(decode_term_group(&bytes).unwrap(), vec![d(b)]);
+    }
+    assert_ne!(
+        encode_term_group(&[d(vec![0])]),
+        encode_term_group(&[d(vec![0, 0])])
+    );
+}

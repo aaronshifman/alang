@@ -7,7 +7,7 @@ static W ctor2(W a, W b) { W o = rt_alloc_ctor(0, 1, 2); rt_init_field(o, 0, a);
 int main(void) {
     thr_register();
     CHECK(sizeof(Hdr) == 8);
-    CHECK(T_MUTEX < 0x4000);
+    CHECK(T_BYTES < 0x4000);
     /* the mutable bit is fixed at allocation, from the children */
     W s = mk_str(0, "x", 1);
     W r = rt_p_ref_new(0, mk_int(1));

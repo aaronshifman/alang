@@ -19,6 +19,7 @@ impl Lit {
             Lit::Int(n) => Sexpr::Int(*n),
             Lit::Float(x) => Sexpr::Float(*x),
             Lit::Str(s) => Sexpr::Str(s.clone()),
+            Lit::Bytes(b) => Sexpr::Bytes(b.clone()),
             Lit::Char(c) => Sexpr::Char(*c),
             Lit::Bool(b) => sym(if *b { "true" } else { "false" }),
             Lit::Unit => sym("unit"),

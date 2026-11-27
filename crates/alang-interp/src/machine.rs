@@ -1238,6 +1238,7 @@ impl<'p> Machine<'p, '_, '_> {
             Const::Ctor(id) => Word::ctor(*id),
             Const::Str(s) => self.heap.alloc(Obj::Str(s.clone())),
             Const::Float(x) => self.heap.alloc(Obj::Float(*x)),
+            Const::Bytes(b) => self.heap.alloc(Obj::Bytes(b.clone())),
         }
     }
 
@@ -1321,6 +1322,7 @@ impl<'p> Machine<'p, '_, '_> {
             Decoded::Ptr(_) => match self.heap.get(w) {
                 Some(Obj::Str(s)) => Lit::Str(s.clone()),
                 Some(Obj::Float(x)) => Lit::Float(*x),
+                Some(Obj::Bytes(b)) => Lit::Bytes(b.clone()),
                 _ => return Err(Fault::internal("a literal that is not a literal value")),
             },
             Decoded::Ctor(_) => {

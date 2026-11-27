@@ -88,6 +88,7 @@ pub enum Const {
     Ctor(CtorId),
     Str(String),
     Float(f64),
+    Bytes(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

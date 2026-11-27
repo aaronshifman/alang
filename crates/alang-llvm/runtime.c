@@ -78,12 +78,13 @@ static void unlock(Lock *l) { atomic_store_explicit(&l->v, 0, memory_order_relea
 
 /* ---- objects -------------------------------------------------------------------------- */
 typedef struct { uint32_t rc; uint16_t tag : 14, mut : 1, shared : 1; uint16_t arity; } Hdr;
-enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX, T_CONT };
+enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX, T_CONT, T_BYTES };
 /* A continuation (V7, H34): defined with the handlers, below. */
 typedef struct ContO ContO;
 typedef struct { Hdr h; W f[]; } Ctor;
 typedef struct { Hdr h; int64_t len; char b[]; } Str;
 typedef struct { Hdr h; double x; } Flt;
+typedef struct { Hdr h; int64_t len; unsigned char b[]; } Byt;
 typedef struct { Hdr h; int64_t len, cap; W *buf; } Arr;
 typedef struct { Hdr h; W v; } RefO;
 typedef struct { Hdr h; void *fn; W c[]; } Clo;
@@ -409,6 +410,7 @@ void rt_dec(W w) {
     for (;;) {
         switch (h->tag) {
         case T_STR:
+        case T_BYTES:
         case T_FLOAT: break;
         case T_ARRAY: {
             Arr *a = (Arr *)h;
@@ -479,6 +481,7 @@ static void mark_shared(W w) {
         h->shared = 1;
         switch (h->tag) {
         case T_STR:
+        case T_BYTES:
         case T_FLOAT:
         case T_TASK:
         case T_SCOPE:
@@ -578,6 +581,15 @@ static W mk_str(int32_t fid, const char *b, int64_t n) {
 }
 W rt_str_lit(int32_t fid, const char *b, int64_t n) { return mk_str(fid, b, n); }
 
+/* Bytes: immutable, so sendable; no trailing NUL (the data may hold NULs). */
+static W mk_bytes(int32_t fid, const void *b, int64_t n) {
+    Byt *s = obj_new(fid, T_BYTES, 0, sizeof(Byt) + (size_t)n);
+    s->len = n;
+    if (n) memcpy(s->b, b, (size_t)n);
+    return (W)(intptr_t)s;
+}
+W rt_bytes_lit(int32_t fid, const char *b, int64_t n) { return mk_bytes(fid, b, n); }
+
 static W mk_float(int32_t fid, double x) {
     Flt *f = obj_new(fid, T_FLOAT, 0, sizeof(Flt));
     f->x = x;
@@ -592,6 +604,10 @@ static int64_t want_int(int32_t fid, W w) {
 static Str *want_str(int32_t fid, W w) {
     if (!IS_PTR(w) || HDR(w)->tag != T_STR) INTERNAL(fid, "expected a String");
     return AS(Str, w);
+}
+static inline Byt *want_bytes(int32_t fid, W w) {
+    if (!IS_PTR(w) || HDR(w)->tag != T_BYTES) INTERNAL(fid, "expected Bytes");
+    return AS(Byt, w);
 }
 
 /* ---- integer primitives, print, exit -------------------------------------------------- */
@@ -3628,6 +3644,13 @@ static int compare_words(int32_t fid, W a0, W b0) {
                 o = r ? SIGN(r, 0) : SIGN(x->len, y->len);
                 break;
             }
+            case T_BYTES: {
+                Byt *x = AS(Byt, a), *y = AS(Byt, b);
+                int64_t m = x->len < y->len ? x->len : y->len;
+                int r = memcmp(x->b, y->b, (size_t)m);
+                o = r ? SIGN(r, 0) : SIGN(x->len, y->len);
+                break;
+            }
             case T_FLOAT: o = SIGN(total_key(AS(Flt, a)->x), total_key(AS(Flt, b)->x)); break;
             case T_ARRAY: {
                 Arr *x = AS(Arr, a), *y = AS(Arr, b);
@@ -3678,6 +3701,7 @@ W rt_p_hash(int32_t fid, W w0) {
         Hdr *h = HDR(w);
         switch (h->tag) {
         case T_STR: fnv_word(&fnv, 6); fnv_word(&fnv, (uint64_t)AS(Str, w)->len); fnv_bytes(&fnv, AS(Str, w)->b, (size_t)AS(Str, w)->len); break;
+        case T_BYTES: fnv_word(&fnv, 11); fnv_word(&fnv, (uint64_t)AS(Byt, w)->len); fnv_bytes(&fnv, AS(Byt, w)->b, (size_t)AS(Byt, w)->len); break; /* not String's 6 */
         case T_FLOAT: fnv_word(&fnv, 7); fnv_word(&fnv, canon_bits(AS(Flt, w)->x)); break;
         case T_ARRAY: { Arr *a = AS(Arr, w); fnv_word(&fnv, 8); fnv_word(&fnv, (uint64_t)a->len); for (int64_t i = a->len - 1; i >= 0; i--) HPUSH(a->buf[i]); break; }
         case T_REF: fnv_word(&fnv, 9); HPUSH(AS(RefO, w)->v); break;
@@ -3931,6 +3955,17 @@ W rt_p_show(int32_t fid, W w0) {
         switch (h->tag) {
         case T_STR: show_str(&out, AS(Str, w)); continue;
         case T_FLOAT: fmt_float(AS(Flt, w)->x, tmp); puts_(&out, tmp); continue;
+        case T_BYTES: {
+            static const char hexd[] = "0123456789abcdef";
+            Byt *x = AS(Byt, w);
+            puts_(&out, "#x\"");
+            for (int64_t i = 0; i < x->len; i++) {
+                char p[2] = {hexd[x->b[i] >> 4], hexd[x->b[i] & 15]};
+                put(&out, p, 2);
+            }
+            puts_(&out, "\"");
+            continue;
+        }
         case T_CLOSURE: puts_(&out, "<function>"); continue;
         case T_TASK: puts_(&out, "<task>"); continue;
         case T_SCOPE: puts_(&out, "<scope>"); continue;

@@ -153,3 +153,24 @@ fn a_nan_counterexample_pastes_back() {
     let v = alang_interp::eval(&c, &format!("(<=. {ce} {ce})"), &Config::default()).unwrap();
     assert_eq!(v.outcome, alang_interp::EvalOutcome::Value("false".into()));
 }
+
+/// `shift-round-trip` keeps |x| < 10^6 < 2^20 and 0 <= k < 20 (the remainder before the absolute
+/// value, so a sampled INT_MIN can't wrap), so `x << k` stays below 2^40 and shifting back
+/// recovers x.
+#[test]
+fn bitwise_properties_hold() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(law xor-self (fn (x) (eq (bit-xor x x) 0)))\n\
+         (law not-not (fn (x) (eq (bit-not (bit-not x)) x)))\n\
+         (law not-is-minus (fn (x) (eq (bit-not x) (- -1 x))))\n\
+         (law de-morgan-and (fn (x y) (eq (bit-not (bit-and x y)) (bit-or (bit-not x) (bit-not y)))))\n\
+         (law de-morgan-or (fn (x y) (eq (bit-not (bit-or x y)) (bit-and (bit-not x) (bit-not y)))))\n\
+         (law shift-round-trip (fn (x k) (let ((r (% k 20))) (let ((k (if (< r 0) (- 0 r) r)) (x (% x 1000000)))\n\
+            (eq (shift-right (shift-left x k) k) x)))))",
+    )
+    .unwrap();
+    let r = run(&mut c, Scope::All);
+    assert_eq!(r.len(), 6);
+    assert!(r.iter().all(|x| x.status == Status::Passed), "{r:#?}");
+}

@@ -21,6 +21,9 @@ use crate::structural;
 use crate::tasks::{Clock, Group, GroupId, Key, Rng, Task, TaskId, Then, Unwind, Wait};
 use crate::value::{Decoded, Word};
 
+/// The 63 bits of an Int, as a two's-complement pattern.
+const INT_BITS: u64 = (1 << 63) - 1;
+
 /// A fault's trace keeps this many innermost sites ...
 pub(crate) const TRACE_INNER: usize = 6;
 /// ... and this many outermost ones.
@@ -1475,6 +1478,32 @@ impl<'p> Machine<'p, '_, '_> {
                     Gt => Word::bool(x > y),
                     _ => Word::bool(x >= y),
                 }
+            }
+            BitAnd | BitOr | BitXor => {
+                let (x, y) = (self.int(a[0])?, self.int(a[1])?);
+                Word::int(match p {
+                    BitAnd => x & y,
+                    BitOr => x | y,
+                    _ => x ^ y,
+                })
+            }
+            BitNot => Word::int(!self.int(a[0])?),
+            BitCount => Word::int(((self.int(a[0])? as u64) & INT_BITS).count_ones() as i64),
+            ShiftLeft | ShiftRight | ShiftRightLogical => {
+                let (x, k) = (self.int(a[0])?, self.int(a[1])?);
+                if !(0..=62).contains(&k) {
+                    return Err(Fault::new(
+                        "int.bad_shift",
+                        format!("shift amount {k} is outside 0..=62"),
+                    ));
+                }
+                let k = k as u32;
+                Word::int(match p {
+                    // The encoding drops bit 63, so this wraps within 63 bits like `*`.
+                    ShiftLeft => x.wrapping_shl(k),
+                    ShiftRight => x >> k,
+                    _ => (((x as u64) & INT_BITS) >> k) as i64,
+                })
             }
             FAdd | FSub | FMul | FDiv | FLt | FLe | FGt | FGe => {
                 let (x, y) = (self.float(a[0])?, self.float(a[1])?);

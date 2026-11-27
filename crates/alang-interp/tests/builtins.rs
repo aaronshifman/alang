@@ -94,3 +94,64 @@ fn every_nan_is_one_value() {
         assert_eq!(value(src), want, "{src}");
     }
 }
+
+const INT_MAX: &str = "4611686018427387903";
+const INT_MIN: &str = "-4611686018427387904";
+
+/// The fault `src` raises: its code and message.
+fn fault(src: &str) -> (String, String) {
+    let c = Codebase::open_in_memory().unwrap();
+    match eval(&c, src, &Config::default()) {
+        Err(ds) => (ds[0].code.to_string(), ds[0].message.clone()),
+        Ok(v) => panic!("{src}: {:?}", v.outcome),
+    }
+}
+
+/// Bitwise operations on the 63-bit two's-complement value: `bit-count` counts all 63 bits,
+/// `shift-left` wraps within them like `*`, `shift-right` is arithmetic and
+/// `shift-right-logical` shifts the 63 bits in zeros.
+#[test]
+fn bitwise_ops() {
+    let cases: Vec<(String, &str)> = vec![
+        ("(bit-and 12 10)".into(), "8"),
+        ("(bit-or 12 10)".into(), "14"),
+        ("(bit-xor 12 10)".into(), "6"),
+        ("(bit-not 0)".into(), "-1"),
+        (format!("(bit-not {INT_MAX})"), INT_MIN),
+        ("(bit-count -1)".into(), "63"),
+        ("(bit-count 0)".into(), "0"),
+        ("(bit-count 12345)".into(), "6"),
+        (format!("(bit-count {INT_MIN})"), "1"),
+        ("(shift-left 1 62)".into(), INT_MIN),
+        ("(shift-left 3 62)".into(), INT_MIN),
+        ("(shift-left -1 62)".into(), INT_MIN),
+        ("(shift-left 5 0)".into(), "5"),
+        ("(shift-right -8 1)".into(), "-4"),
+        ("(shift-right -1 62)".into(), "-1"),
+        (format!("(shift-right {INT_MAX} 61)"), "1"),
+        ("(shift-right-logical -1 1)".into(), INT_MAX),
+        ("(shift-right-logical -1 0)".into(), "-1"),
+        ("(shift-right-logical -1 62)".into(), "1"),
+        (format!("(bit-and {INT_MIN} -1)"), INT_MIN),
+    ];
+    for (src, want) in cases {
+        assert_eq!(value(&src), want, "{src}");
+    }
+}
+
+/// A shift amount outside 0..=62 faults with `int.bad_shift`; the message names the amount and
+/// the range.
+#[test]
+fn a_bad_shift_amount_faults() {
+    for k in ["63", "-1", INT_MAX, INT_MIN] {
+        for f in ["shift-left", "shift-right", "shift-right-logical"] {
+            let (code, msg) = fault(&format!("({f} 1 {k})"));
+            assert_eq!(code, "int.bad_shift", "{f} {k}");
+            assert_eq!(
+                msg,
+                format!("shift amount {k} is outside 0..=62"),
+                "{f} {k}"
+            );
+        }
+    }
+}

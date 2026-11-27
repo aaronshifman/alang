@@ -20,6 +20,16 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("<=", "(-> Int Int (! [] Bool))"),
     (">", "(-> Int Int (! [] Bool))"),
     (">=", "(-> Int Int (! [] Bool))"),
+    // Bitwise operations on the 63-bit two's-complement value (B1). `shift-left` wraps within
+    // the 63 bits like `*`; a shift amount outside 0..=62 faults (`int.bad_shift`).
+    ("bit-and", "(-> Int Int (! [] Int))"),
+    ("bit-or", "(-> Int Int (! [] Int))"),
+    ("bit-xor", "(-> Int Int (! [] Int))"),
+    ("bit-not", "(-> Int (! [] Int))"),
+    ("bit-count", "(-> Int (! [] Int))"),
+    ("shift-left", "(-> Int Int (! [exn] Int))"),
+    ("shift-right", "(-> Int Int (! [exn] Int))"),
+    ("shift-right-logical", "(-> Int Int (! [exn] Int))"),
     // Float arithmetic and conversion.
     ("+.", "(-> Float Float (! [] Float))"),
     ("-.", "(-> Float Float (! [] Float))"),

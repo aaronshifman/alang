@@ -310,6 +310,7 @@ fn primitives_without_landing_pads_cannot_raise() {
             "not_sendable(",
             "raise_",
             "fault_tail(",
+            "shift_amount(",
         ] {
             assert!(
                 !body.contains(raiser),

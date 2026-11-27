@@ -13,6 +13,14 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("<=", Prim::Le, 2),
     (">", Prim::Gt, 2),
     (">=", Prim::Ge, 2),
+    ("bit-and", Prim::BitAnd, 2),
+    ("bit-or", Prim::BitOr, 2),
+    ("bit-xor", Prim::BitXor, 2),
+    ("bit-not", Prim::BitNot, 1),
+    ("bit-count", Prim::BitCount, 1),
+    ("shift-left", Prim::ShiftLeft, 2),
+    ("shift-right", Prim::ShiftRight, 2),
+    ("shift-right-logical", Prim::ShiftRightLogical, 2),
     ("+.", Prim::FAdd, 2),
     ("-.", Prim::FSub, 2),
     ("*.", Prim::FMul, 2),
@@ -214,6 +222,11 @@ impl Prim {
                     | Le
                     | Gt
                     | Ge
+                    | BitAnd
+                    | BitOr
+                    | BitXor
+                    | BitNot
+                    | BitCount
                     | FAdd
                     | FSub
                     | FMul

@@ -131,6 +131,18 @@ fn faults_match_the_interpreter() {
             "(def f (fn (n) (+ 1 (f n))))\n(def main (fn () (let ((x (f 0))) unit)))",
             "eval.stack_overflow",
         ),
+        (
+            "(def main (fn () (let ((x (shift-left 1 63))) unit)))",
+            "int.bad_shift",
+        ),
+        (
+            "(def main (fn () (let ((x (shift-right 1 -1))) unit)))",
+            "int.bad_shift",
+        ),
+        (
+            "(def main (fn () (let ((x (shift-right-logical 1 63))) unit)))",
+            "int.bad_shift",
+        ),
     ];
     // A generous wall-clock budget: under load, the default 5 s could turn the deep recursion
     // of the stack-overflow case into `eval.timeout`.
@@ -402,6 +414,43 @@ fn string_to_float_matches_the_interpreter() {
     .iter()
     .map(|s| format!("(string->float \"{s}\")"))
     .collect();
+    same_results(&lines);
+}
+
+const INT_EDGES: [&str; 8] = [
+    "0",
+    "1",
+    "-1",
+    "5",
+    "-8",
+    "4611686018427387903",
+    "-4611686018427387904",
+    "12345",
+];
+
+/// The bitwise operations agree with the interpreter over the Int edge corpus (pairs for the
+/// binary ones, shift amounts 0, 1, 61 and 62).
+#[test]
+fn bitwise_ops_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines = Vec::new();
+    for x in INT_EDGES {
+        for f in ["bit-not", "bit-count"] {
+            lines.push(format!("({f} {x})"));
+        }
+        for y in INT_EDGES {
+            for f in ["bit-and", "bit-or", "bit-xor"] {
+                lines.push(format!("({f} {x} {y})"));
+            }
+        }
+        for k in ["0", "1", "61", "62"] {
+            for f in ["shift-left", "shift-right", "shift-right-logical"] {
+                lines.push(format!("({f} {x} {k})"));
+            }
+        }
+    }
     same_results(&lines);
 }
 

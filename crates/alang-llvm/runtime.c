@@ -611,6 +611,32 @@ W rt_p_le(int32_t fid, W a, W b) { return mk_bool(want_int(fid, a) <= want_int(f
 W rt_p_gt(int32_t fid, W a, W b) { return mk_bool(want_int(fid, a) > want_int(fid, b)); }
 W rt_p_ge(int32_t fid, W a, W b) { return mk_bool(want_int(fid, a) >= want_int(fid, b)); }
 W rt_p_not(int32_t fid, W a) { (void)fid; return mk_bool(!imm_payload(a)); }
+/* Bitwise operations on the 63-bit two's-complement value (B1). `mk_int` drops bit 63, so a
+ * left shift wraps within the 63 bits like `*`. `>>` on a negative int64_t is arithmetic under
+ * clang (implementation-defined in C; `int_of` relies on it too). */
+#define INT_BITS ((1ULL << 63) - 1)
+W rt_p_bit_and(int32_t fid, W a, W b) { return mk_int(want_int(fid, a) & want_int(fid, b)); }
+W rt_p_bit_or(int32_t fid, W a, W b) { return mk_int(want_int(fid, a) | want_int(fid, b)); }
+W rt_p_bit_xor(int32_t fid, W a, W b) { return mk_int(want_int(fid, a) ^ want_int(fid, b)); }
+W rt_p_bit_not(int32_t fid, W a) { return mk_int(~want_int(fid, a)); }
+W rt_p_bit_count(int32_t fid, W a) { return mk_int(__builtin_popcountll((uint64_t)want_int(fid, a) & INT_BITS)); }
+static unsigned shift_amount(int32_t fid, W b) {
+    int64_t k = want_int(fid, b);
+    if (k < 0 || k > 62) rt_fault(fid, "int.bad_shift", "shift amount %lld is outside 0..=62", (long long)k);
+    return (unsigned)k;
+}
+W rt_p_shift_left(int32_t fid, W a, W b) {
+    int64_t x = want_int(fid, a);
+    return mk_int((int64_t)((uint64_t)x << shift_amount(fid, b)));
+}
+W rt_p_shift_right(int32_t fid, W a, W b) {
+    int64_t x = want_int(fid, a);
+    return mk_int(x >> shift_amount(fid, b));
+}
+W rt_p_shift_right_logical(int32_t fid, W a, W b) {
+    int64_t x = want_int(fid, a);
+    return mk_int((int64_t)(((uint64_t)x & INT_BITS) >> shift_amount(fid, b)));
+}
 
 W rt_p_print(int32_t fid, W s) {
     yield_point(fid);

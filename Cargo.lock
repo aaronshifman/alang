@@ -81,6 +81,7 @@ dependencies = [
  "alang-check",
  "alang-interp",
  "alang-llvm",
+ "alang-smt",
  "alang-store",
  "alang-syntax",
  "alang-types",

@@ -3709,7 +3709,8 @@ W rt_p_hash(int32_t fid, W w0) {
         case T_TASK:
         case T_SCOPE:
         case T_CHAN:
-        case T_MUTEX: free(st); INTERNAL(fid, "hash reached a value it cannot hash");
+        case T_MUTEX:
+        case T_CONT: free(st); INTERNAL(fid, "hash reached a value it cannot hash");
         default: fnv_word(&fnv, 5); fnv_word(&fnv, h->tag); fnv_word(&fnv, h->arity); for (int i = h->arity - 1; i >= 0; i--) HPUSH(AS(Ctor, w)->f[i]);
         }
     }

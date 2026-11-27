@@ -914,8 +914,8 @@ const BYTES_EDGES: [&str; 7] = [
     "#x\"61\"",
 ];
 
-/// Bytes literals agree with the interpreter under `show`, `hash`, `eq` and `compare` (all pairs:
-/// unsigned bytes, a prefix first).
+/// Bytes literals agree with the interpreter under `show`, `hash`, `eq`, `compare` (all pairs:
+/// unsigned bytes, a prefix first) and literal patterns.
 #[test]
 fn bytes_match_the_interpreter() {
     if !have_clang() {
@@ -923,7 +923,14 @@ fn bytes_match_the_interpreter() {
     }
     let mut lines: Vec<String> = BYTES_EDGES.iter().map(|x| x.to_string()).collect();
     lines.push("(hash \"a\")".into());
+    // Bytes literal patterns, natively compiled to an equality test.
     for x in BYTES_EDGES {
+        lines.push(format!(
+            "(match {x} (#x\"00\" 1) (#x\"0000\" 2) (#x\"\" 3) (_ 4))"
+        ));
+    }
+    for x in BYTES_EDGES {
+        lines.push(format!("(hash {x})"));
         for y in BYTES_EDGES {
             lines.push(format!("(eq {x} {y})"));
             lines.push(format!("(compare {x} {y})"));

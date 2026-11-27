@@ -498,5 +498,21 @@ mod tests {
             read_all(r#"#x"00"#).unwrap_err().code,
             "parse.unexpected_eof"
         );
+        // A bad literal is reported at its `#`.
+        assert_eq!(read_all(r#"(f #x"0g")"#).unwrap_err().offset, Some(3));
+        assert_eq!(read_all(r#"(f #x"0")"#).unwrap_err().offset, Some(3));
+    }
+
+    /// The closing quote ends a bytes literal, like a string's: what follows is the next atom.
+    #[test]
+    fn a_bytes_literal_ends_at_its_quote() {
+        assert_eq!(
+            read_all(r#"(#x"00"abc)"#).unwrap(),
+            read_all(r#"(#x"00" abc)"#).unwrap()
+        );
+        assert_eq!(
+            read_all(r#"("a"abc)"#).unwrap(),
+            read_all(r#"("a" abc)"#).unwrap()
+        );
     }
 }

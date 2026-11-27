@@ -44,8 +44,9 @@ fn irrefutable(p: &P) -> bool {
     matches!(p, P::Wild | P::Bind(_) | P::Lit(Lit::Unit))
 }
 
-/// Literal equality as the runtime's `eq` sees it: floats by bits, every NaN one value (A23), so
-/// an arm on a splice's NaN of another payload is kept where the runtime's test would take it.
+/// Literal equality as the runtime's `eq` sees it: floats by bits, every NaN one value (A23). The
+/// NaN case only keeps this consistent with `Prim::Eq`: it is unreachable from source, since the
+/// parser rejects float patterns (and a quote's pattern literals come from parsed source).
 fn same_lit(a: &Lit, b: &Lit) -> bool {
     match (a, b) {
         (Lit::Float(x), Lit::Float(y)) => (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits(),

@@ -124,13 +124,15 @@ fn bytes_inputs_enumerate_exhaustively() {
     );
 }
 
+/// `sqrt-square` bounds |x| on both sides: above 1e150 `x*x` overflows, and below about 1e-154
+/// it underflows to 0, so the law would be false there.
 #[test]
 fn float_properties_hold() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(
         "(law floor-ceil (fn (x) (if (is-finite x) (if (<=. (floor x) x) (<=. x (ceil x)) false) true)))\n\
          (def fabs (fn (x) (if (<. x 0.0) (-. 0.0 x) x)))\n\
-         (law sqrt-square (fn (x) (if (if (is-finite x) (<. (fabs x) 1.0e150) false)\n\
+         (law sqrt-square (fn (x) (if (if (is-finite x) (if (<. (fabs x) 1.0e150) (<. 1.0e-150 (fabs x)) false) false)\n\
             (<=. (fabs (-. (sqrt (*. x x)) (fabs x))) (*. 1.0e-12 (fabs x))) true)))",
     )
     .unwrap();

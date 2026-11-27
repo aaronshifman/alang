@@ -75,6 +75,8 @@ fn every_nan_is_one_value() {
     for (src, want) in [
         ("(eq (/. 0.0 0.0) #nan)", "true"),
         ("(eq #nan #nan)", "true"),
+        // A smoke test: subtraction passes the NaN through, so these are identical bits on arm64
+        // and x86. Distinct signs and payloads are covered by structural.rs's unit tests.
         ("(compare (/. 0.0 0.0) (-. 0.0 (/. 0.0 0.0)))", "0"),
         ("(compare #nan #inf)", "1"),
         ("(compare #inf #nan)", "-1"),

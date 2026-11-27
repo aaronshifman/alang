@@ -412,6 +412,10 @@ fn every_nan_is_one_value_in_both_backends() {
     if !have_clang() {
         return;
     }
+    // On x86, `(/. 0.0 0.0)` is a negative NaN (0xFFF8…), so row `a` exercises the fix there.
+    // Row `b` is a smoke test: subtraction passes the NaN through, so it compares identical bits
+    // on arm64 and x86 alike. Distinct signs and payloads are covered by structural.rs's unit
+    // tests and tests/rt/floats.c.
     let out = same_output(
         "(def main (fn () (let (\
          (a (println (show (eq (/. 0.0 0.0) #nan))))\

@@ -376,7 +376,10 @@ fn finish(
     let effectful = effect_rule(&view.env, name, None, effects, &user, &params, &path)
         .err()
         .map(|d| {
-            if d.code == "spec.effectful_property" && calls_builtin(&checked.body, "random-seed") {
+            if d.code == "spec.effectful_property"
+                && effects.contains(Labels::IO)
+                && calls_builtin(&checked.body, "random-seed")
+            {
                 d.hint(SEED_HINT)
             } else {
                 d
@@ -421,7 +424,8 @@ fn finish(
 const SEED_HINT: &str = "a property can't read entropy: take the seed as a generated argument, \
      (fn (seed …) …), and pass it to std.random";
 
-/// Whether `c` mentions the builtin `name` anywhere.
+/// Whether `c` mentions the builtin `name` anywhere. A mention need not run (it may sit in a
+/// lambda never called), so callers pair this with the effects that say it can.
 fn calls_builtin(c: &Core, name: &str) -> bool {
     let any = |cs: &[Core]| cs.iter().any(|c| calls_builtin(c, name));
     match c {

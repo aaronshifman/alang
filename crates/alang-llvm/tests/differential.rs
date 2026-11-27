@@ -166,7 +166,8 @@ fn faults_match_the_interpreter() {
         assert_eq!(status, 101, "{src}: {err}");
         assert!(err.starts_with(&format!("error[{code}]")), "{src}: {err}");
         // The bad-shift message names the amount, so the native one must say the same. The
-        // interpreter's message ends with its own location, ` (in `main`, #hash)`.
+        // interpreter's message ends with its own location, ` (in `main`, #hash)`. This assumes
+        // the fault is raised in the main task: a spawned task's adds `(in a task spawned in …)`.
         if code == "int.bad_shift" {
             let message = ds[0].message.split(" (in `").next().unwrap();
             let want = format!("error[{code}]: {message} (in `main`)");

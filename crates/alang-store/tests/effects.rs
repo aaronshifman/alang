@@ -216,6 +216,16 @@ fn a_property_reading_the_seed_gets_the_seed_hint() {
         "(law loud (fn (x) (let ((u (println \"hi\"))) (eq x x))))",
     );
     assert!(!d.hint.as_deref().unwrap().contains("entropy"), "{d:#?}");
+    // Refused for state, not io: a mention of random-seed that never runs keeps the st hint.
+    let d = define_err(
+        &mut c,
+        "(law r (fn (a) (let ((z (array-set! a 0 1)) (f (fn (v) (random-seed)))) true)))",
+    );
+    assert_eq!(d.code, "spec.effectful_property");
+    assert!(d.message.contains("reaches a generated input"), "{d:#?}");
+    let hint = d.hint.as_deref().unwrap();
+    assert!(hint.contains("don't mutate a generated input"), "{hint}");
+    assert!(!hint.contains("entropy"), "{hint}");
 }
 
 #[test]

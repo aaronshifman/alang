@@ -11,7 +11,7 @@ pub mod solver;
 pub use decode::SVal;
 pub use mono::{NotAttempted, Program};
 pub use sexp::Sexp;
-pub use solver::{Answer, Flavour, Query, Reply, Solver, SolverSpec};
+pub use solver::{Answer, Flavour, Query, Reply, Solver, SolverSpec, Stop};
 
 /// The stack size the recursive walks (`mono::property`, `mono::closed`) need for bodies nested to
 /// the parser's limit (`alang_syntax::MAX_DEPTH`): run them on a thread this big. It is

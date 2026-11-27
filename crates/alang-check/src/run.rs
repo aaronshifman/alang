@@ -535,7 +535,8 @@ pub fn check(
         None => check_with(cb, scope, cfg, None),
         Some(pc) => {
             let pc = pc.clone();
-            alang_smt::on_stack(move || check_with(cb, scope, cfg, Some(Prover::new(pc))))
+            let prover = Prover::new(pc).with_halt(cfg.trial.halt.clone());
+            alang_smt::on_stack(move || check_with(cb, scope, cfg, Some(prover)))
         }
     }
 }

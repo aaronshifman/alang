@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 use alang_store::{Assumption, Codebase, EvalContext, MemberRef, PropInfo};
 use alang_syntax::Diagnostic;
 
-use super::{Attempt, Proof, ProofStatus, Prover, inputs_text, proof_of};
+use super::{Attempt, CANCELLED, Proof, ProofStatus, Prover, inputs_text, proof_of};
 use crate::evidence::Evidence;
 use crate::generate::Gen;
 use crate::proofcache;
 use crate::run::{
-    CheckConfig, CheckResult, Lowered, Status, Unlowered, Warning, harness_for, recordable,
+    CheckConfig, CheckResult, Lowered, Status, Unlowered, Warning, halted, harness_for, recordable,
     shrink_failure, to_record, verdict,
 };
 use crate::smtval::CtorNames;
@@ -138,6 +138,11 @@ impl Attempting<'_> {
             }
             _ => return Ok(r),
         }
+        // Halted (between properties, or while this one was sampled): no attempt is made.
+        let cancelled = || unproved(ProofStatus::Timeout, CANCELLED);
+        if halted(&cfg.trial) {
+            return self.finish(cb, r, cancelled());
+        }
         let low = match lowered {
             Some(low) => low,
             None => match harness_for(cb, cx, p, implementation, &cfg.trial, deadline)? {
@@ -145,6 +150,10 @@ impl Attempting<'_> {
                 Err(Unlowered::OutOfDate) => {
                     let why = "its types are out of date; see `todo`";
                     return self.finish(cb, r, unproved(ProofStatus::NotAttempted, why));
+                }
+                // Lowering may evaluate (expansions), which the halt cuts short.
+                Err(Unlowered::Failed(_)) if halted(&cfg.trial) => {
+                    return self.finish(cb, r, cancelled());
                 }
                 Err(Unlowered::Failed(_)) => {
                     let why = "it fails when run";
@@ -203,14 +212,15 @@ impl Attempting<'_> {
 
     /// `r` with `proof`. Another solver's proof is forgotten when this attempt says it fails
     /// (A15): unknown, refuted, a mismatch, or the solver's own timeout. It is kept when the
-    /// attempt says nothing about it: not attempted, no solver, or cut short by the call.
+    /// attempt says nothing about it: not attempted, no solver, or cut short by the call (its
+    /// deadline or its halt).
     fn finish(
         &self,
         cb: &mut Codebase,
         mut r: CheckResult,
         proof: Proof,
     ) -> Result<CheckResult, Diagnostic> {
-        let cut_short = proof.reason.as_deref() == Some(CALL_OUT_OF_TIME)
+        let cut_short = matches!(proof.reason.as_deref(), Some(CALL_OUT_OF_TIME | CANCELLED))
             || self.deadline.saturating_duration_since(Instant::now()) < NEAR_DEADLINE;
         let fails = match proof.status {
             ProofStatus::Unknown | ProofStatus::Refuted => true,

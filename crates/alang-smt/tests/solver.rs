@@ -293,3 +293,41 @@ fn unsupported_and_misshapen_replies_are_internal_unknowns() {
         assert_eq!(ask(&mut s, "ok").answer, Answer::Sat, "after {mode}");
     }
 }
+
+#[test]
+fn a_stop_cancels_a_query_promptly_and_the_solver_recovers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(mut s) = solver() else { return };
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = stopped.clone();
+    s.set_stop(Some(Arc::new(move || flag.load(Ordering::SeqCst))));
+    // The factoring query of `a_hard_query_times_out_and_the_solver_restarts`: over a minute.
+    let hard = "(declare-const a (_ BitVec 63)) (declare-const b (_ BitVec 63))
+                (assert (= (bvmul a b) (_ bv4611685975477714963 63)))
+                (assert (bvult (_ bv1 63) a)) (assert (bvult (_ bv1 63) b))
+                (assert (bvult a (_ bv4294967296 63))) (assert (bvult b (_ bv4294967296 63)))";
+    let later = stopped.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        later.store(true, Ordering::SeqCst);
+    });
+    let start = std::time::Instant::now();
+    let r = s.query(&q(hard, &[]), Duration::from_secs(60));
+    let took = start.elapsed();
+    stopper.join().unwrap();
+    assert_eq!(r.answer, Answer::Cancelled);
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    // While stopped, a query is cancelled without running.
+    assert_eq!(
+        s.query(&q("(assert true)", &[]), Duration::from_secs(5))
+            .answer,
+        Answer::Cancelled
+    );
+    stopped.store(false, Ordering::SeqCst);
+    assert_eq!(
+        s.query(&q("(assert true)", &[]), Duration::from_secs(5))
+            .answer,
+        Answer::Sat
+    );
+}

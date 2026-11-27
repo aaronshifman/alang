@@ -15,11 +15,13 @@ mod names;
 mod report;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use alang_interp::Halt;
 use alang_smt::{
-    Answer, Flavour, Query, Reply, Sexp, Solver, SolverSpec, decode, encode, mono, query,
+    Answer, Flavour, Query, Reply, Sexp, Solver, SolverSpec, Stop, decode, encode, mono, query,
 };
 use alang_store::{Codebase, MemberRef, PropInfo};
 use alang_syntax::Diagnostic;
@@ -115,7 +117,13 @@ pub(crate) struct Prover {
     cfg: ProveConfig,
     /// `None` until first needed; then the solver, or the no-solver reason (A20).
     solver: Option<Result<Solver, String>>,
+    /// The call's halt (`CheckConfig::trial.halt`): an attempt stops at once when it is
+    /// requested, its solver query included.
+    halt: Option<Halt>,
 }
+
+/// The reason of an attempt cut short by the call's halt: a `timeout` proof, never cached.
+pub(crate) const CANCELLED: &str = "cancelled";
 
 /// What one attempt gave.
 #[derive(Debug)]
@@ -137,6 +145,8 @@ pub(crate) enum Attempt {
     Timeout(String),
     NotAttempted(String),
     NoSolver(String),
+    /// Cut short by the call's halt: says nothing about the property.
+    Cancelled,
 }
 
 /// A20's no-solver reason for `why`.
@@ -146,20 +156,27 @@ fn no_solver(why: &str) -> String {
     )
 }
 
-fn start(choice: Option<&str>) -> Result<Solver, String> {
-    match SolverSpec::resolve(choice) {
-        Ok(None) => Err("no SMT solver: ALANG_SMT=none".into()),
-        Ok(Some(spec)) => Solver::start(&spec).map_err(|e| no_solver(&e)),
-        Err(why) => Err(no_solver(&why)),
-    }
+/// Starts the solver `choice` names (A20); its queries stop once `halt` is requested.
+fn start(choice: Option<&str>, halt: Option<&Halt>) -> Result<Solver, String> {
+    let mut solver = match SolverSpec::resolve(choice) {
+        Ok(None) => return Err("no SMT solver: ALANG_SMT=none".into()),
+        Ok(Some(spec)) => Solver::start(&spec).map_err(|e| no_solver(&e))?,
+        Err(why) => return Err(no_solver(&why)),
+    };
+    solver.set_stop(halt.map(|h| {
+        let h = h.clone();
+        Arc::new(move || h.is_requested()) as Stop
+    }));
+    Ok(solver)
 }
 
-/// The solver in `slot`, starting it (from `choice`, A20) the first time.
+/// The solver in `slot`, starting it (from `choice`, A20, stopped by `halt`) the first time.
 fn solver_in<'s>(
     slot: &'s mut Option<Result<Solver, String>>,
     choice: Option<&str>,
+    halt: Option<&Halt>,
 ) -> Result<&'s mut Solver, String> {
-    match slot.get_or_insert_with(|| start(choice)) {
+    match slot.get_or_insert_with(|| start(choice, halt)) {
         Ok(s) => Ok(s),
         Err(why) => Err(why.clone()),
     }
@@ -170,7 +187,22 @@ impl Prover {
     /// ([`provers_made`]).
     pub(crate) fn new(cfg: ProveConfig) -> Prover {
         PROVERS_MADE.fetch_add(1, Ordering::Relaxed);
-        Prover { cfg, solver: None }
+        Prover {
+            cfg,
+            solver: None,
+            halt: None,
+        }
+    }
+
+    /// The prover with `halt` stopping its attempts and solver queries.
+    pub(crate) fn with_halt(mut self, halt: Option<Halt>) -> Prover {
+        self.halt = halt;
+        self
+    }
+
+    /// Whether the call's halt was requested.
+    fn halted(&self) -> bool {
+        self.halt.as_ref().is_some_and(Halt::is_requested)
     }
 
     /// The solver's label if it has been started; never starts it.
@@ -189,9 +221,13 @@ impl Prover {
     /// The solver's label, starting it if it has not been; `None` when there is no solver
     /// (A15: then a cached proof's label is not compared).
     pub(crate) fn label(&mut self) -> Option<String> {
-        solver_in(&mut self.solver, self.cfg.solver.as_deref())
-            .ok()
-            .map(|s| s.label().to_string())
+        solver_in(
+            &mut self.solver,
+            self.cfg.solver.as_deref(),
+            self.halt.as_ref(),
+        )
+        .ok()
+        .map(|s| s.label().to_string())
     }
 
     /// The mismatch message (A18) for a proof of `p` that a concrete input, `inputs` (alang
@@ -221,6 +257,9 @@ impl Prover {
     /// the per-property budget and the call's `deadline` (A17). `harness` replays a plain
     /// query's model as `check` runs `p`; `names` are the call's constructor names. Must run on
     /// an [`alang_smt::STACK`]-sized stack.
+    ///
+    /// A requested halt makes it [`Attempt::Cancelled`] at once: before it starts, between
+    /// queries, and within one (the solver polls the halt while it waits).
     pub(crate) fn attempt(
         &mut self,
         cb: &Codebase,
@@ -230,12 +269,15 @@ impl Prover {
         harness: &Harness,
         deadline: Instant,
     ) -> Attempt {
+        if self.halted() {
+            return Attempt::Cancelled;
+        }
         let prog = match mono::property(cb, p.member, &p.name, implementation) {
             Ok(prog) => prog,
             Err(mono::NotAttempted(why)) => return Attempt::NotAttempted(why),
         };
-        let Prover { cfg, solver } = self;
-        let solver = match solver_in(solver, cfg.solver.as_deref()) {
+        let Prover { cfg, solver, halt } = self;
+        let solver = match solver_in(solver, cfg.solver.as_deref(), halt.as_ref()) {
             Ok(s) => s,
             Err(why) => return Attempt::NoSolver(why),
         };
@@ -267,6 +309,7 @@ impl Prover {
                 Answer::Sat => String::new(),
                 Answer::Timeout => " (the solver ran out of time)".into(),
                 Answer::Unknown(why) => format!(" (the solver could not decide: {why})"),
+                Answer::Cancelled => return Attempt::Cancelled,
             };
             return Attempt::NotAttempted(format!(
                 "possible division by zero at {}{cause}",
@@ -314,6 +357,7 @@ impl Prover {
             },
             Induction::Unknown(why) => Attempt::Unknown(why),
             Induction::Timeout(why) => Attempt::Timeout(why),
+            Induction::Cancelled => Attempt::Cancelled,
         }
     }
 }
@@ -371,6 +415,7 @@ impl Job<'_> {
                 "the solver ran out of time ({} ms)",
                 budget.as_millis()
             )),
+            Answer::Cancelled => Attempt::Cancelled,
         }
     }
 
@@ -412,6 +457,8 @@ impl Job<'_> {
                 format!("internal: the solver's counterexample did not run: {f}"),
             ),
             Trial::Fail(_) => Attempt::Refuted { args, trial },
+            // The call's halt cut the replay short: it says nothing about the property.
+            Trial::Budget(f) if f.split(':').next() == Some("eval.cancelled") => Attempt::Cancelled,
             Trial::Pass => Attempt::Mismatch(format!(
                 "the solver's counterexample ({}) passes when run, so the SMT encoding is wrong (an alang bug); proof abandoned{}",
                 inputs_text(
@@ -485,6 +532,7 @@ pub(crate) fn proof_of(a: &Attempt, label: Option<&str>) -> Proof {
             proof(ProofStatus::Unknown, label, Some(m.clone()))
         }
         Attempt::Timeout(m) => proof(ProofStatus::Timeout, label, Some(m.clone())),
+        Attempt::Cancelled => proof(ProofStatus::Timeout, label, Some(CANCELLED.into())),
         Attempt::NotAttempted(m) => proof(ProofStatus::NotAttempted, None, Some(m.clone())),
         Attempt::NoSolver(m) => proof(ProofStatus::NoSolver, None, Some(m.clone())),
     }

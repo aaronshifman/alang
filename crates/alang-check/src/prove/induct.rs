@@ -46,6 +46,8 @@ pub(super) enum Induction {
     Unknown(String),
     /// Not proved, a query timed out, and the budget is spent; the last reason.
     Timeout(String),
+    /// A query was cancelled (the call was halted): nothing more is tried.
+    Cancelled,
 }
 
 /// Structural induction (spec §5.2, A19) after a plain query that the solver left undecided
@@ -59,7 +61,8 @@ pub(super) enum Induction {
 /// `induction on NAME: case LABEL: sat|unknown|timeout`. A `sat` is never a counterexample
 /// (spec §5.2: the hypotheses may just be too weak), so no model is asked for and the result
 /// is never a refutation. With no candidate proved it is a timeout when some query timed out
-/// and less than [`TIMEOUT_MARGIN`] remains, else unknown, with the last reason (A17).
+/// and less than [`TIMEOUT_MARGIN`] remains, else unknown, with the last reason (A17). A cancelled
+/// query ends it at once.
 pub(super) fn induct<T>(
     tries: T,
     mut run: impl FnMut(&Query, Duration) -> Answer,
@@ -94,6 +97,7 @@ where
                     timed_out = true;
                     "timeout"
                 }
+                Answer::Cancelled => return Induction::Cancelled,
             };
             last = format!("induction on {name}: case {}: {what}", case.label);
             proved = false;
@@ -140,6 +144,7 @@ mod tests {
                 "unsat" => Answer::Unsat,
                 "sat" => Answer::Sat,
                 "timeout" => Answer::Timeout,
+                "cancelled" => Answer::Cancelled,
                 _ => Answer::Unknown("incomplete".into()),
             }
         }
@@ -231,6 +236,18 @@ mod tests {
             "plain".into(),
         );
         assert_eq!(r, Induction::Timeout("plain".into()));
+    }
+
+    #[test]
+    fn a_cancelled_case_ends_the_induction_at_once() {
+        let mut asked = Vec::new();
+        let t = tries(&[
+            ("a", &[("(Leaf)", "unsat"), ("(Node _ _)", "cancelled")]),
+            ("b", &[("(Leaf)", "unsat")]),
+        ]);
+        let r = induct(t, fake(&mut asked), || PLENTY, true, "plain".into());
+        assert_eq!(r, Induction::Cancelled);
+        assert_eq!(asked, ["unsat", "cancelled"]);
     }
 
     #[test]

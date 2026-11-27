@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -108,7 +109,17 @@ pub enum Answer {
     /// The solver gave up, or something went wrong (`internal: …`).
     Unknown(String),
     Timeout,
+    /// The query was stopped by the caller's [`Stop`] before the solver answered.
+    Cancelled,
 }
+
+/// A caller's request to stop: polled while a query waits, at least every [`POLL`]. Once it
+/// returns `true`, the query in flight is abandoned (the process is killed) and answers
+/// [`Answer::Cancelled`], as does every later query until it returns `false` again.
+pub type Stop = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// How often a waiting query polls its [`Stop`].
+pub const POLL: Duration = Duration::from_millis(10);
 
 /// One self-contained query (A11): declarations and assertions, and the terms whose values a
 /// `sat` answer should report.
@@ -129,6 +140,7 @@ pub struct Reply {
 /// Why a batch of commands did not complete.
 enum Fail {
     Timeout,
+    Cancelled,
     Died,
     Error(String),
 }
@@ -197,10 +209,12 @@ impl Proc {
         let reply = proc.exec(
             "(set-option :print-success false)\n(get-info :name)\n(get-info :version)",
             deadline(START_TIMEOUT),
+            None,
         );
         let label = match reply {
             Ok(got) => label_of(&got),
             Err(Fail::Timeout) => Err("it did not answer".into()),
+            Err(Fail::Cancelled) => Err("it was cancelled".into()),
             Err(Fail::Died) => Err("it exited".into()),
             Err(Fail::Error(m)) => Err(m),
         };
@@ -213,8 +227,14 @@ impl Proc {
         }
     }
 
-    /// Sends `cmds` and a sync marker, and collects every response before the marker.
-    fn exec(&mut self, cmds: &str, deadline: Option<Instant>) -> Result<Vec<Sexp>, Fail> {
+    /// Sends `cmds` and a sync marker, and collects every response before the marker. With
+    /// `stop`, the wait polls it every [`POLL`] and gives up once it says so.
+    fn exec(
+        &mut self,
+        cmds: &str,
+        deadline: Option<Instant>,
+        stop: Option<&Stop>,
+    ) -> Result<Vec<Sexp>, Fail> {
         if self
             .input
             .send(format!("{cmds}\n(echo \"@sync\")\n"))
@@ -225,11 +245,20 @@ impl Proc {
         let mut got = Vec::new();
         let mut error = None;
         loop {
-            let e = match deadline {
-                Some(d) => self
-                    .out
-                    .recv_timeout(d.saturating_duration_since(Instant::now())),
-                None => self.out.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            if stop.is_some_and(|s| s()) {
+                return Err(Fail::Cancelled);
+            }
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let e = match (left, stop) {
+                (Some(left), None) => self.out.recv_timeout(left),
+                (None, None) => self.out.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                // A slice of the wait, then the stop is polled again.
+                (left, Some(_)) => {
+                    match self.out.recv_timeout(left.map_or(POLL, |l| l.min(POLL))) {
+                        Err(RecvTimeoutError::Timeout) if left.is_none_or(|l| l > POLL) => continue,
+                        e => e,
+                    }
+                }
             };
             let e = match e {
                 Ok(e) => e,
@@ -316,6 +345,8 @@ pub struct Solver {
     proc: Option<Proc>,
     /// Processes started so far (1 after `start`).
     starts: u32,
+    /// The caller's stop, polled while a query waits.
+    cancel: Option<Stop>,
 }
 
 impl Solver {
@@ -327,6 +358,7 @@ impl Solver {
             label,
             proc: Some(proc),
             starts: 1,
+            cancel: None,
         })
     }
 
@@ -347,12 +379,21 @@ impl Solver {
         &self.label
     }
 
+    /// Makes every later query poll `stop` while it waits (see [`Stop`]); `None` removes it.
+    pub fn set_stop(&mut self, stop: Option<Stop>) {
+        self.cancel = stop;
+    }
+
     /// Runs `q` within `timeout`, restarting the process first if a previous query killed it.
+    /// Under a [`Stop`] that says so, it answers [`Answer::Cancelled`] without starting anything.
     pub fn query(&mut self, q: &Query, timeout: Duration) -> Reply {
         let answer = |answer| Reply {
             answer,
             values: None,
         };
+        if self.cancel.as_ref().is_some_and(|s| s()) {
+            return answer(Answer::Cancelled);
+        }
         let ms = u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
@@ -427,12 +468,13 @@ impl Solver {
     /// Runs commands on the live process; any failure kills it and becomes an answer.
     fn run(&mut self, cmds: &str, deadline: Option<Instant>) -> Result<Vec<Sexp>, Answer> {
         let proc = self.proc.as_mut().expect("a running solver");
-        match proc.exec(cmds, deadline) {
+        match proc.exec(cmds, deadline, self.cancel.as_ref()) {
             Ok(got) => Ok(got),
             Err(fail) => {
                 self.stop();
                 Err(match fail {
                     Fail::Timeout => Answer::Timeout,
+                    Fail::Cancelled => Answer::Cancelled,
                     Fail::Died => Answer::Unknown("internal: the solver died".into()),
                     Fail::Error(m) => Answer::Unknown(format!("internal: {m}")),
                 })

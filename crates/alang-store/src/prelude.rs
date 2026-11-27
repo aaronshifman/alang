@@ -490,6 +490,24 @@ pub(crate) fn check_conflicts(conn: &Connection) -> DbResult<()> {
 mod tests {
     use super::*;
 
+    /// The late lists name real built-ins: every B1 term is in `BUILTINS`, every late type in
+    /// `BUILTIN_TYPES`, so the migrate refusal never names something that isn't one.
+    #[test]
+    fn late_builtin_names_are_builtins() {
+        for n in LATE_BUILTIN_TERMS {
+            assert!(
+                alang_types::BUILTINS.iter().any(|(b, _)| b == n),
+                "`{n}` is in LATE_BUILTIN_TERMS but not a built-in"
+            );
+        }
+        for n in LATE_BUILTIN_TYPES {
+            assert!(
+                alang_types::BUILTIN_TYPES.iter().any(|(b, _)| b == n),
+                "`{n}` is in LATE_BUILTIN_TYPES but not a built-in type"
+            );
+        }
+    }
+
     #[test]
     fn the_legacy_prelude_names_every_prelude_type() {
         let mut names: Vec<&str> = (0..LEGACY_ORDER.len() as u32)

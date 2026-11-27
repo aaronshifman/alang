@@ -72,7 +72,7 @@ impl Machine<'_, '_, '_> {
         }
         let key = w.key();
         if matches!(key, Key::Sock(..)) {
-            self.net_parked = true;
+            self.sock_keys.insert(key);
         }
         if key != Key::Timer {
             self.waiters.entry(key).or_default().push(self.cur);
@@ -114,6 +114,9 @@ impl Machine<'_, '_, '_> {
 
     /// Wakes every task parked on `key`.
     pub(crate) fn wake(&mut self, key: Key) {
+        if matches!(key, Key::Sock(..)) {
+            self.sock_keys.remove(&key);
+        }
         for t in self.waiters.remove(&key).unwrap_or_default() {
             if matches!(self.tasks[t as usize].state, State::Parked(w) if w.key() == key) {
                 self.wake_task(t);
@@ -184,10 +187,15 @@ impl Machine<'_, '_, '_> {
     /// virtual clock follows real time meanwhile (`Clock::net_tick`).
     pub(crate) fn schedule(&mut self) -> Result<(), Fault> {
         loop {
-            let net = self.net_parked && self.net_waiting();
+            let socks = self.sock_waits_waking_closed();
+            let net = !socks.is_empty();
             self.clock.net_tick(net);
-            if net && !self.runnable.is_empty() {
-                self.poll_net(0)?;
+            // Polling on every switch would slow yield-heavy code: at most once per ms.
+            let due = self
+                .last_net_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1));
+            if net && !self.runnable.is_empty() && due {
+                self.poll_net(&socks, 0)?;
             }
             self.fire_timers();
             if self.clock.is_real() {
@@ -210,14 +218,15 @@ impl Machine<'_, '_, '_> {
                 .min();
             if net {
                 // Time passes for real while a task waits on the network (spec §4.2).
-                let left = self.budget.remaining().as_millis() as u64;
+                // Rounded up, so the slice is never 0 ms (a spin) just before the deadline.
+                let left = self.budget.remaining().as_micros().div_ceil(1000) as u64;
                 let slice = next
                     .map(|at| at.saturating_sub(self.clock.now()))
                     .unwrap_or(50)
                     .min(50)
                     .min(left);
                 self.budget.poll()?;
-                self.poll_net(slice)?;
+                self.poll_net(&socks, slice)?;
                 continue;
             }
             let Some(at) = next else {
@@ -227,50 +236,45 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Whether some task waits on a socket. A waited-on socket that is closed (or gone) wakes
-    /// its waiters at once: the operation runs again and finds it closed.
-    fn net_waiting(&mut self) -> bool {
-        let (fds, dead) = self.sock_waits();
-        for k in dead {
-            self.wake(k);
+    /// The open sockets some task waits on, with the keys to wake (plan A18), in key order so
+    /// a seed's interleaving doesn't depend on a map's order. On the way it drops stale keys
+    /// (no task parked on them any more) and wakes the waiters of a socket with no descriptor.
+    /// That last case is defensive: closing a socket wakes its waiters itself.
+    fn sock_waits_waking_closed(&mut self) -> Vec<(RawFd, Key)> {
+        if self.sock_keys.is_empty() {
+            return Vec::new();
         }
-        !fds.is_empty()
-    }
-
-    /// The open sockets some task waits on, with the keys to wake (plan A18), and the keys of
-    /// waited-on sockets that have no descriptor.
-    fn sock_waits(&self) -> (Vec<(RawFd, Key)>, Vec<Key>) {
-        let (mut fds, mut dead) = (Vec::new(), Vec::new());
-        for (&key, ts) in &self.waiters {
+        let (mut fds, mut gone) = (Vec::new(), Vec::new());
+        for &key in &self.sock_keys {
             let Key::Sock(id, _) = key else { continue };
-            let parked = ts.iter().any(
-                |&t| matches!(self.tasks[t as usize].state, State::Parked(w) if w.key() == key),
-            );
+            let parked = self.waiters.get(&key).is_some_and(|ts| {
+                ts.iter().any(
+                    |&t| matches!(self.tasks[t as usize].state, State::Parked(w) if w.key() == key),
+                )
+            });
             if !parked {
+                gone.push((key, false));
                 continue;
             }
             match self.heap.sock(id).and_then(|s| s.socket.as_ref()) {
                 Some(s) => fds.push((s.as_raw_fd(), key)),
-                None => dead.push(key),
+                None => gone.push((key, true)),
             }
         }
-        // Waking in key order keeps a seed's interleaving independent of the map's order.
-        let order = |k: &Key| match *k {
-            Key::Sock(id, d) => (id, d as u8),
-            _ => (u32::MAX, 0),
-        };
-        fds.sort_by_key(|&(_, k)| order(&k));
-        dead.sort_by_key(order);
-        (fds, dead)
+        for (key, closed) in gone {
+            if closed {
+                self.wake(key);
+            } else {
+                self.sock_keys.remove(&key);
+                self.waiters.remove(&key);
+            }
+        }
+        fds
     }
 
-    /// Polls the waited-on sockets for up to `ms` and wakes the ready ones. `ms = 0` checks
-    /// without waiting.
-    fn poll_net(&mut self, ms: u64) -> Result<(), Fault> {
-        let (fds, dead) = self.sock_waits();
-        for k in dead {
-            self.wake(k);
-        }
+    /// Polls `fds` for up to `ms` and wakes the ready ones. `ms = 0` checks without waiting.
+    fn poll_net(&mut self, fds: &[(RawFd, Key)], ms: u64) -> Result<(), Fault> {
+        self.last_net_poll = Some(std::time::Instant::now());
         if fds.is_empty() {
             return Ok(());
         }
@@ -295,7 +299,7 @@ impl Machine<'_, '_, '_> {
             }
             return Err(Fault::internal(format!("poll failed: {e}")));
         }
-        for (p, &(_, key)) in pfds.iter().zip(&fds) {
+        for (p, &(_, key)) in pfds.iter().zip(fds) {
             if p.revents != 0 {
                 self.wake(key);
             }

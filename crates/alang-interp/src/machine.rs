@@ -435,9 +435,12 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) max_tasks: usize,
     /// The most sockets open at once (N4 plan A19).
     pub(crate) max_sockets: usize,
-    /// Some task has parked on a socket in this run: only then does `schedule` look for
-    /// socket waiters (N4 plan A18).
-    pub(crate) net_parked: bool,
+    /// The socket keys some task has parked on and that no wake has cleared yet, in order
+    /// (N4 plan A18). Entries may be stale; `schedule` drops them as it meets them.
+    pub(crate) sock_keys: BTreeSet<Key>,
+    /// When `schedule` last polled the sockets without waiting (it does so at most once per
+    /// millisecond).
+    pub(crate) last_net_poll: Option<std::time::Instant>,
     /// `alang_lower::liveness` of each function unwinding has met, for `owned_at`.
     pub(crate) liveness: HashMap<FunId, Rc<Vec<BTreeSet<Var>>>>,
     /// The serial the next frame gets.
@@ -516,7 +519,8 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             live: 0,
             max_tasks: config.max_tasks,
             max_sockets: config.max_sockets,
-            net_parked: false,
+            sock_keys: BTreeSet::new(),
+            last_net_poll: None,
             liveness: HashMap::new(),
             next_serial: 0,
             guard: config.splice.then_some(Guard::Splice),
@@ -2014,107 +2018,65 @@ impl Machine<'_, '_, '_> {
             TcpConnect => return self.tcp_connect(a[0], a[1]),
             TcpAccept => {
                 let id = self.sock_of(a[0], true)?;
-                match self.open_sock(id, Some(Dir::Read))? {
-                    Err(e) => self.net_result(Err(e)),
-                    Ok(()) => {
-                        self.sock_room()?;
-                        let r = self.heap.sock(id).and_then(|s| s.socket.as_ref());
-                        let l = r.ok_or_else(freed_socket)?;
-                        let r = loop {
-                            match l.accept() {
-                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                                r => break r,
-                            }
-                        };
-                        match r {
-                            Ok((s, _)) => {
-                                let r = accepted(s).map(|s| {
-                                    let id = self.heap.add_sock(s);
-                                    self.heap.alloc(Obj::Conn(id))
-                                });
-                                self.net_result(r)
-                            }
-                            Err(e) if again(&e) => return Ok(park(id, Dir::Read, "tcp-accept")),
-                            Err(e) => self.net_result(Err(e.into())),
-                        }
+                let r = match self.usable_sock(id, Some(Dir::Read))? {
+                    Err(e) => Err(e),
+                    Ok(_) if self.heap.open_socks() >= self.max_sockets => {
+                        return Err(self.too_many_socks());
                     }
-                }
+                    Ok(l) => match accept(l) {
+                        Err(e) if again(&e) => return Ok(park(id, Dir::Read, "tcp-accept")),
+                        r => r.map_err(NetErr::from).and_then(accepted),
+                    },
+                };
+                let r = r.map(|s| {
+                    let id = self.heap.add_sock(s);
+                    self.heap.alloc(Obj::Conn(id))
+                });
+                self.net_result(r)
             }
             TcpRead => {
                 let id = self.sock_of(a[0], false)?;
                 let n = self.read_size(a[1])?;
-                match self.open_sock(id, Some(Dir::Read))? {
-                    Err(e) => self.net_result(Err(e)),
-                    Ok(()) => {
-                        let s = self.heap.sock(id).and_then(|s| s.socket.as_ref());
-                        let mut s = s.ok_or_else(freed_socket)?;
-                        let mut buf = vec![0u8; n];
-                        let r = loop {
-                            match std::io::Read::read(&mut s, &mut buf) {
-                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                                r => break r,
-                            }
-                        };
-                        match r {
-                            Ok(k) => {
-                                buf.truncate(k);
-                                let b = self.heap.alloc(Obj::Bytes(buf));
-                                self.net_result(Ok(b))
-                            }
-                            Err(e) if again(&e) => return Ok(park(id, Dir::Read, "tcp-read")),
-                            Err(e) => self.net_result(Err(e.into())),
-                        }
-                    }
-                }
+                let r = match self.usable_sock(id, Some(Dir::Read))? {
+                    Err(e) => Err(e),
+                    Ok(s) => match eintr(|| recv(s, n)) {
+                        Err(e) if again(&e) => return Ok(park(id, Dir::Read, "tcp-read")),
+                        r => r.map_err(NetErr::from),
+                    },
+                };
+                let r = r.map(|b| self.heap.alloc(Obj::Bytes(b)));
+                self.net_result(r)
             }
             TcpWrite => {
                 let id = self.sock_of(a[0], false)?;
-                match self.open_sock(id, Some(Dir::Write))? {
-                    // Closed under a parked write: its progress is dropped with it.
-                    Err(e) => {
-                        self.task_mut().write_off = None;
-                        self.net_result(Err(e))
-                    }
-                    Ok(()) => {
-                        let mut off = self.task().write_off.unwrap_or(0);
-                        let buf = self.bytes(a[1])?;
-                        let s = self.heap.sock(id).and_then(|s| s.socket.as_ref());
-                        let s = s.ok_or_else(freed_socket)?;
-                        // Ok(true): all sent; Ok(false): the buffer is full, park.
-                        let r: Result<bool, NetErr> = loop {
-                            if off >= buf.len() {
-                                break Ok(true);
-                            }
-                            match send(s, &buf[off..]) {
-                                Ok(0) => break Ok(false),
-                                Ok(k) => off += k,
-                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                                Err(e) if again(&e) => break Ok(false),
-                                Err(e) => break Err(e.into()),
-                            }
-                        };
-                        match r {
-                            Ok(false) => {
-                                self.task_mut().write_off = Some(off);
-                                return Ok(park(id, Dir::Write, "tcp-write"));
-                            }
-                            Ok(true) => {
-                                self.task_mut().write_off = None;
-                                self.net_result(Ok(Word::UNIT))
-                            }
-                            Err(e) => {
-                                self.task_mut().write_off = None;
-                                self.net_result(Err(e))
-                            }
+                let mut off = self.task().write_off.unwrap_or(0);
+                let buf = self.bytes(a[1])?;
+                // Ok(true): all sent; Ok(false): the buffer is full, park. A write that ends
+                // any other way, Closed and Busy included, drops its progress (plan A15).
+                let r = self.usable_sock(id, Some(Dir::Write))?.and_then(|s| {
+                    loop {
+                        if off >= buf.len() {
+                            break Ok(true);
+                        }
+                        match eintr(|| send(s, &buf[off..])) {
+                            Ok(0) => break Ok(false),
+                            Ok(k) => off += k,
+                            Err(e) if again(&e) => break Ok(false),
+                            Err(e) => break Err(e.into()),
                         }
                     }
+                });
+                if let Ok(false) = r {
+                    self.task_mut().write_off = Some(off);
+                    return Ok(park(id, Dir::Write, "tcp-write"));
                 }
+                self.task_mut().write_off = None;
+                let r = r.map(|_| Word::UNIT);
+                self.net_result(r)
             }
             TcpShutdown => {
                 let id = self.sock_of(a[0], false)?;
-                let r = self.open_sock(id, None)?.and_then(|()| {
-                    let s = self.heap.sock(id).and_then(|s| s.socket.as_ref());
-                    let s = s.ok_or_else(|| NetErr::Other("a freed socket".into()))?;
+                let r = self.usable_sock(id, None)?.and_then(|s| {
                     s.shutdown(std::net::Shutdown::Write)?;
                     Ok(Word::UNIT)
                 });
@@ -2129,27 +2091,33 @@ impl Machine<'_, '_, '_> {
         })
     }
 
-    /// Whether operation `dir` (`None`: one that takes no slot, `tcp-shutdown`) may use socket
-    /// `id`: `Closed` once it is closed, `Busy` while another task's operation is parked on
-    /// the slot (plan A14, A15). The waiters list may be stale, so the tasks' states decide.
-    fn open_sock(&self, id: u32, dir: Option<Dir>) -> Result<Result<(), NetErr>, Fault> {
-        let s = self.heap.sock(id).ok_or_else(freed_socket)?;
-        if s.socket.is_none() {
+    /// The socket operation `dir` (`None`: one that takes no slot, `tcp-shutdown`) may use:
+    /// `Closed` once it is closed, `Busy` while another task's operation is parked on the slot
+    /// (plan A14, A15). The waiters list may be stale, so the tasks' states decide.
+    fn usable_sock(
+        &self,
+        id: u32,
+        dir: Option<Dir>,
+    ) -> Result<Result<&socket2::Socket, NetErr>, Fault> {
+        let entry = self.heap.sock(id).ok_or_else(freed_socket)?;
+        let Some(s) = entry.socket.as_ref() else {
             return Ok(Err(NetErr::Closed));
-        }
-        let Some(dir) = dir else { return Ok(Ok(())) };
+        };
+        let Some(dir) = dir else { return Ok(Ok(s)) };
         let key = Key::Sock(id, dir);
         let busy = self.waiters.get(&key).is_some_and(|ts| {
             ts.iter().any(|&t| {
+                // The running task is never parked, so `t != self.cur` is redundant; it says
+                // that a task is never Busy with itself.
                 t != self.cur
                     && matches!(self.tasks[t as usize].state, State::Parked(w) if w.key() == key)
             })
         });
-        Ok(if busy { Err(NetErr::Busy) } else { Ok(()) })
+        Ok(if busy { Err(NetErr::Busy) } else { Ok(s) })
     }
 
     /// `tcp-connect` (plan A13): tries each resolved address in order, parking on a connect
-    /// in progress (`Task.connecting` owns its socket meanwhile, A15). The first success wins;
+    /// in progress (`Task.connecting` owns its socket meanwhile, A15, A17). The first success wins;
     /// if every address fails, the last error.
     fn tcp_connect(&mut self, host: Word, port: Word) -> Result<PrimResult, Fault> {
         let host = self.str(host)?.to_string();
@@ -2191,7 +2159,8 @@ impl Machine<'_, '_, '_> {
             }
             None => match net::resolve(&host) {
                 Ok(ips) => {
-                    let addrs = ips.into_iter().map(|ip| SocketAddr::new(ip, port));
+                    // Reversed: the next address to try is last.
+                    let addrs = ips.into_iter().rev().map(|ip| SocketAddr::new(ip, port));
                     (addrs.collect(), None)
                 }
                 Err(e) => {
@@ -2200,8 +2169,7 @@ impl Machine<'_, '_, '_> {
                 }
             },
         };
-        while !rest.is_empty() {
-            let addr = rest.remove(0);
+        while let Some(addr) = rest.pop() {
             self.sock_room()?;
             match net::start_connect(addr) {
                 Ok(net::Connect::Done(s)) => match conn_addrs(&s) {
@@ -2283,15 +2251,19 @@ impl Machine<'_, '_, '_> {
     /// `eval.too_many_sockets` if one more socket would take the run past its limit (A19).
     fn sock_room(&self) -> Result<(), Fault> {
         if self.heap.open_socks() >= self.max_sockets {
-            return Err(Fault::new(
-                "eval.too_many_sockets",
-                format!(
-                    "more than {} sockets would be open at once",
-                    self.max_sockets
-                ),
-            ));
+            return Err(self.too_many_socks());
         }
         Ok(())
+    }
+
+    fn too_many_socks(&self) -> Fault {
+        Fault::new(
+            "eval.too_many_sockets",
+            format!(
+                "more than {} sockets would be open at once",
+                self.max_sockets
+            ),
+        )
     }
 
     /// The `Heap.socks` id of a Conn (or, with `listener`, a Listener).
@@ -2327,6 +2299,41 @@ fn again(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::WouldBlock
 }
 
+/// `f`, retried while a signal interrupts it.
+fn eintr<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    loop {
+        match f() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            r => return r,
+        }
+    }
+}
+
+/// Reads at most `n` bytes. The buffer isn't zeroed first, and it is trimmed to what arrived:
+/// the heap budget counts the length.
+fn recv(s: &socket2::Socket, n: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(n);
+    let k = s.recv(buf.spare_capacity_mut())?;
+    // SAFETY: `recv` initialized the first `k` bytes of the spare capacity.
+    unsafe { buf.set_len(k) };
+    buf.shrink_to_fit();
+    Ok(buf)
+}
+
+/// Accepts a connection, with its peer's address. A connection that was aborted before it
+/// was accepted (ECONNABORTED; EPROTO on Linux) is skipped, so one bad client doesn't fail an
+/// accept loop.
+fn accept(l: &socket2::Socket) -> std::io::Result<(socket2::Socket, socket2::SockAddr)> {
+    loop {
+        match eintr(|| l.accept()) {
+            Err(e) if e.raw_os_error() == Some(libc::ECONNABORTED) => {}
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Err(e) if e.raw_os_error() == Some(libc::EPROTO) => {}
+            r => return r,
+        }
+    }
+}
+
 /// A connected socket's local and peer addresses.
 fn conn_addrs(s: &socket2::Socket) -> Result<(SocketAddr, SocketAddr), NetErr> {
     let local = net::local_addr(s)?;
@@ -2339,9 +2346,12 @@ fn conn_addrs(s: &socket2::Socket) -> Result<(SocketAddr, SocketAddr), NetErr> {
 
 /// The entry of a freshly accepted connection: non-blocking, with its addresses. On Apple
 /// platforms it inherits the listener's `SO_NOSIGPIPE` (plan A13).
-fn accepted(s: socket2::Socket) -> Result<Sock, NetErr> {
+fn accepted((s, peer): (socket2::Socket, socket2::SockAddr)) -> Result<Sock, NetErr> {
     s.set_nonblocking(true)?;
-    let (local, peer) = conn_addrs(&s)?;
+    let local = net::local_addr(&s)?;
+    let peer = peer
+        .as_socket()
+        .ok_or_else(|| NetErr::Other("the peer has no IP address".into()))?;
     Ok(Sock {
         socket: Some(s),
         local,

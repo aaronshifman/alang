@@ -196,22 +196,57 @@ fn a_large_write_parks_and_keeps_its_progress() {
 
 #[test]
 fn cancelling_a_parked_write_leaves_the_conn_usable() {
-    // The server sleeps before it reads, so the 8 MiB write fills the buffers and parks; the
-    // timeout cancels it. The next write must start from its own first byte (`write_off` was
-    // cleared): the last byte the server sees is its 0x02.
+    // The server doesn't read until main says so, after the timeout, so the 32 MiB write
+    // fills the buffers and parks, and the timeout cancels it. The next write must start from
+    // its own first byte (`write_off` was cleared): the last byte the server sees is its 0x02.
     seeds(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (u (sleep 400))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (r (timeout 200 (fn () (tcp-write c (dbl #x\"61\" 23))))) (w (tcp-write c #x\"02\")) (h (tcp-shutdown c)) (n (await t))) (Pair r (Pair w (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0))))))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (big (dbl #x\"61\" 25)) (r (timeout 200 (fn () (tcp-write c big)))) (q (send go unit)) (w (tcp-write c #x\"02\")) (h (tcp-shutdown c)) (n (await t))) (Pair r (Pair w (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0))))))))",
         "(Pair (None) (Pair (Ok unit) (Pair true 2)))",
     );
 }
 
 #[test]
 fn closing_under_a_parked_write_says_closed_and_drops_its_progress() {
-    // The main task parks writing 8 MiB to a peer that doesn't read; another task closes the
+    // The main task parks writing 32 MiB to a peer that doesn't read; another task closes the
     // conn. The next write, on a fresh conn, must send its own byte from the start.
     seeds(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (srv (spawn s (fn () (let ((s1 (ok (tcp-accept l))) (s2 (ok (tcp-accept l))) (r (read-all s2 #x\"\")) (z (tcp-close s1))) r)))) (c1 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (b (spawn s (fn () (let ((u (sleep 50))) (tcp-close c1))))) (r (tcp-write c1 (dbl #x\"61\" 23))) (c2 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (tcp-write c2 #x\"02\")) (h (tcp-shutdown c2)) (got (await srv))) (Pair r (Pair w got)))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (srv (spawn s (fn () (let ((s1 (ok (tcp-accept l))) (s2 (ok (tcp-accept l))) (r (read-all s2 #x\"\")) (z (tcp-close s1))) r)))) (c1 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (big (dbl #x\"61\" 25)) (b (spawn s (fn () (let ((u (sleep 50))) (tcp-close c1))))) (r (tcp-write c1 big)) (c2 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (tcp-write c2 #x\"02\")) (h (tcp-shutdown c2)) (got (await srv))) (Pair r (Pair w got)))))",
         "(Pair (Err (Closed)) (Pair (Ok unit) (Ok #x\"02\")))",
+    );
+}
+
+#[test]
+fn shutting_down_a_closed_conn_says_closed() {
+    assert_eq!(
+        value_with(
+            ECHO,
+            &format!("(let ({PAIR} (x (tcp-close c)) (r (tcp-shutdown c)) (y (tcp-close sc))) r)"),
+            0
+        ),
+        "(Err (Closed))"
+    );
+}
+
+#[test]
+fn connecting_by_name_reaches_a_loopback_listener() {
+    use std::net::ToSocketAddrs;
+    let v4 = std::net::IpAddr::from([127, 0, 0, 1]);
+    let resolves = ("localhost", 0u16)
+        .to_socket_addrs()
+        .is_ok_and(|mut a| a.any(|a| a.ip() == v4));
+    if !resolves {
+        eprintln!("skipped: localhost doesn't resolve to 127.0.0.1");
+        return;
+    }
+    // The listener is on 127.0.0.1 only; if localhost resolves to ::1 first, that address is
+    // refused and the connect goes on to the next.
+    assert_eq!(
+        value_with(
+            ECHO,
+            "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (c (tcp-connect \"localhost\" (port-of l))) (sc (ok (tcp-accept l)))) (match c ((Ok x) (match (conn-addrs x) ((Pair a (Pair h p)) (Pair h (eq p (port-of l)))))) ((Err e) (Pair (show e) false))))",
+            0
+        ),
+        "(Pair \"127.0.0.1\" true)"
     );
 }
 

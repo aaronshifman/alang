@@ -15,7 +15,7 @@ pub(crate) type TaskId = u32;
 pub(crate) type GroupId = u32;
 
 /// What a parked task waits on.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum Key {
     /// Only its timer wakes it.
     Timer,
@@ -33,7 +33,7 @@ pub(crate) enum Key {
 }
 
 /// Which readiness a socket waiter needs.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum Dir {
     Read,
     Write,
@@ -195,7 +195,8 @@ pub(crate) struct Task {
     pub drops: Vec<DropMark>,
     /// The ids of dropped continuations this task captured, to run at its next drop point.
     pub pending_drops: Vec<u32>,
-    /// A `tcp-connect` in progress (N4 plan A15): it owns its socket entry until it succeeds.
+    /// A `tcp-connect` in progress (N4 plan A15, A17): it owns its socket entry until it
+    /// succeeds.
     pub connecting: Option<Connecting>,
     /// How much of a parked `tcp-write`'s bytes are sent (plan A15).
     pub write_off: Option<usize>,
@@ -205,8 +206,8 @@ pub(crate) struct Task {
 pub(crate) struct Connecting {
     /// The connecting socket's `Heap.socks` entry, which no object refers to (plan A17).
     pub id: u32,
-    /// The addresses still to try, in order, if this one fails. (An earlier address's error
-    /// isn't kept: this one's outcome replaces it.)
+    /// The addresses still to try if this one fails, reversed: the next is last. (An earlier
+    /// address's error isn't kept: this one's outcome replaces it.)
     pub rest: Vec<std::net::SocketAddr>,
 }
 

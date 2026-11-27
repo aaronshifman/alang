@@ -104,6 +104,10 @@ pub struct ProveConfig {
     /// Overrides ALANG_SMT_DUMP (A18): where a mismatch's query is saved.
     #[doc(hidden)]
     pub dump: Option<PathBuf>,
+    /// The most a modular attempt gets (V6 A7): [`MODULAR_CAP`]. Raised only by tests, so a
+    /// loaded machine does not turn a proof into a fallback.
+    #[doc(hidden)]
+    pub modular_cap: Duration,
 }
 
 /// The per-property budget for an `ALANG_SMT_TIME_MS` value: a positive integer of
@@ -123,6 +127,7 @@ impl Default for ProveConfig {
             solver: None,
             sabotage: false,
             dump: None,
+            modular_cap: MODULAR_CAP,
         }
     }
 }
@@ -252,15 +257,26 @@ impl Prover {
 
     /// The mismatch message (A18) for a proof of `p` that a concrete input, `inputs` (alang
     /// source), fails: `query` is the proof's plain query, saved as a dump says.
+    /// A modular proof (V6: `callees` non-empty) names its callees, whose proofs are the likely
+    /// culprit.
     pub(crate) fn contradiction(
         &self,
         cb: &Codebase,
         p: &PropInfo,
         inputs: &[String],
         query: &Query,
+        callees: &[String],
     ) -> String {
+        let why = if callees.is_empty() {
+            "the SMT encoding is wrong (an alang bug)".to_string()
+        } else {
+            format!(
+                "one of the proofs it rests on (props of {}) or the SMT encoding is wrong (an alang bug)",
+                callees.join(", ")
+            )
+        };
         format!(
-            "the solver proved it, but it is false when run at ({}), so the SMT encoding is wrong (an alang bug); proof abandoned{}",
+            "the solver proved it, but it is false when run at ({}), so {why}; proof abandoned{}",
             inputs_text(cb, p, inputs),
             dump_suffix(
                 &self.cfg,
@@ -282,10 +298,13 @@ impl Prover {
     /// queries, and within one (the solver polls the halt while it waits).
     ///
     /// V6 A7: when some callee has a valid interface (A6), the modular program (those callees
-    /// abstracted, their proved props as axioms) is attempted first, with half of the budget.
-    /// Its proof is `Proved` with `callees`; a refutation (a replayed real failure) and a halt
-    /// stand; anything else (an interface too weak, so a model that passes when replayed, or
-    /// not attempted, unknown, a timeout) falls back to V5's inlined attempt with what remains.
+    /// abstracted, their proved props as axioms) is attempted first, with half of the budget up
+    /// to [`MODULAR_CAP`]. Its proof is `Proved` with `callees`; a refutation (a replayed real
+    /// failure) and a halt stand; anything else (an interface too weak, so a model that passes
+    /// when replayed, or not attempted, unknown, a timeout) falls back to V5's inlined attempt
+    /// with what remains. `inline_only` skips the modular attempt: a re-proof of another
+    /// solver's V5 proof (A15) must be V5's, so that it is stored again under this solver.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attempt(
         &mut self,
         cb: &Codebase,
@@ -294,6 +313,7 @@ impl Prover {
         implementation: Option<MemberRef>,
         harness: &Harness,
         deadline: Instant,
+        inline_only: bool,
     ) -> Attempt {
         if self.halted() {
             return Attempt::Cancelled;
@@ -302,9 +322,13 @@ impl Prover {
         let until = Instant::now()
             .checked_add(self.cfg.time)
             .map_or(deadline, |t| t.min(deadline));
-        if let Some(prog) = modular(cb, p, implementation) {
+        let mut spent = None;
+        if let Some(prog) = (!inline_only)
+            .then(|| modular(cb, p, implementation))
+            .flatten()
+        {
             let now = Instant::now();
-            let half = now + until.saturating_duration_since(now) / 2;
+            let share = (until.saturating_duration_since(now) / 2).min(self.cfg.modular_cap);
             match self.attempt_program(
                 &ToProve {
                     cb,
@@ -313,7 +337,7 @@ impl Prover {
                     harness,
                     prog: &prog,
                 },
-                half,
+                now + share,
             ) {
                 Attempt::Proved {
                     method,
@@ -337,14 +361,14 @@ impl Prover {
                 Attempt::Mismatch(_)
                 | Attempt::NotAttempted(_)
                 | Attempt::Unknown(_)
-                | Attempt::Timeout(_) => {}
+                | Attempt::Timeout(_) => spent = Some(now.elapsed()),
             }
         }
         let prog = match mono::property(cb, p.member, &p.name, implementation) {
             Ok(prog) => prog,
             Err(mono::NotAttempted(why)) => return Attempt::NotAttempted(why),
         };
-        self.attempt_program(
+        let a = self.attempt_program(
             &ToProve {
                 cb,
                 names,
@@ -353,7 +377,14 @@ impl Prover {
                 prog: &prog,
             },
             until,
-        )
+        );
+        match (a, spent) {
+            // Say where the time went; the call's own out-of-time reason stays as it is (A17).
+            (Attempt::Timeout(why), Some(t)) if why != CALL_OUT_OF_TIME => Attempt::Timeout(
+                format!("{why}, after {} ms on the modular attempt", t.as_millis()),
+            ),
+            (a, _) => a,
+        }
     }
 
     /// One monomorphised program's attempt (V5): the definedness obligations, the plain query,
@@ -451,6 +482,10 @@ impl Prover {
         }
     }
 }
+
+/// The most a modular attempt gets (V6 A7, A17): half of the budget, up to this, so that a
+/// too-weak interface (which z3 rarely answers `sat` for) leaves the inlined attempt its time.
+pub const MODULAR_CAP: Duration = Duration::from_secs(4);
 
 /// The most the plain query gets when there is an induction candidate.
 const PLAIN_CAP: Duration = Duration::from_millis(500);
@@ -749,7 +784,15 @@ fn attempt_here(cb: &Codebase, name: &str, cfg: ProveConfig) -> Result<Proof, Di
     };
     let mut prover = Prover::new(cfg);
     let names = CtorNames::new(&cx);
-    let a = prover.attempt(cb, &names, &p, implementation, &low.harness, deadline);
+    let a = prover.attempt(
+        cb,
+        &names,
+        &p,
+        implementation,
+        &low.harness,
+        deadline,
+        false,
+    );
     Ok(proof_of(&a, prover.running_label()))
 }
 

@@ -99,3 +99,58 @@ impl mono::Specs for Interfaces<'_> {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alang_smt::mono::Specs;
+    use alang_store::ProofRecord;
+
+    /// A V5 proof row of `prop` against `imp`, as if proved.
+    fn proved(cb: &mut Codebase, prop: MemberRef, imp: MemberRef) {
+        cb.record_proof(&ProofRecord {
+            prop,
+            implementation: Some(imp),
+            method: "smt".into(),
+            solver: "z3 5.4.1".into(),
+            encoding: alang_smt::ENCODING_VERSION,
+            assumptions: "[]".into(),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_member_whose_name_is_bound_to_another_has_no_interface() {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(
+            "(def f (fn (x) (+ x 1)))\n(spec f : (-> Int Int) (prop up (fn (x) (> (f x) x))))",
+        )
+        .unwrap();
+        let old = cb.current_member(Kind::Term, "f").unwrap().unwrap();
+        let up = cb.spec_props("f").unwrap().remove(0);
+        proved(&mut cb, up.member, old);
+        cb.update("f", "(def f (fn (x) (+ x 2)))").unwrap();
+        let new = cb.current_member(Kind::Term, "f").unwrap().unwrap();
+        assert_ne!(old, new);
+        let up = cb.spec_props("f").unwrap().remove(0);
+        // The old member's proof row is still there, and valid for it.
+        proved(&mut cb, up.member, old);
+        let active = proofcache::active(&cb).unwrap();
+        let mut memo = Memo::default();
+        let mut ifs = Interfaces::new(&cb, &active, Vec::new(), &mut memo);
+        assert!(ifs.valid(&up, Some(old)));
+        // `f` now names `new`: the old member is never abstracted through `f`'s spec.
+        assert_eq!(ifs.interface(old), None);
+        // `new` has no proof yet; once proved, it has its interface.
+        assert_eq!(ifs.interface(new), None);
+        drop(ifs);
+        proved(&mut cb, up.member, new);
+        let mut memo = Memo::default();
+        let mut ifs = Interfaces::new(&cb, &active, Vec::new(), &mut memo);
+        assert_eq!(ifs.interface(new), Some(vec![up.clone()]));
+        // Nor is a prop on the ancestor chain.
+        let mut memo = Memo::default();
+        let mut ifs = Interfaces::new(&cb, &active, vec![(up.member, Some(new))], &mut memo);
+        assert_eq!(ifs.interface(new), None);
+    }
+}

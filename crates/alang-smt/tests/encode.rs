@@ -675,3 +675,37 @@ fn a_callee_reached_from_an_axiom_brings_its_own_axioms() {
         assert_eq!(specs.asked, [g, h]);
     });
 }
+
+#[test]
+fn a_trigger_calls_only_functions_that_stay_applications() {
+    alang_smt::on_stack(|| {
+        let c = cb("(def inc (fn (n) (+ n 1)))
+(def g (fn (n) n))
+(spec g : (-> Int Int) (prop via-inc (fn (n) (eq (g (inc n)) (inc n))))
+  (prop via-length (fn (xs) (eq (g (length xs)) (length xs)))))
+(law uses (fn (n) (eq (g n) n)))");
+        let g = term(&c, "g");
+        let mut specs = Fixed {
+            props: vec![(g, vec![prop(&c, "g/via-inc"), prop(&c, "g/via-length")])],
+            asked: Vec::new(),
+        };
+        let p = with_specs(&c, "uses", &mut specs).unwrap();
+        let names: Vec<&str> = p.axioms.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["g/via-inc", "g/via-length"]);
+        let e = encode::encode(&p, Options::default());
+        let axioms: Vec<&str> = e
+            .decls
+            .lines()
+            .filter(|l| l.starts_with("(assert (forall"))
+            .collect();
+        assert_eq!(axioms.len(), 2, "{}", e.decls);
+        // `inc` is a define-fun, which z3 expands: `(g (inc a))` is no trigger.
+        assert!(!axioms[0].contains(":pattern"), "{}", axioms[0]);
+        // `length` is recursive, so it stays an application.
+        assert!(
+            axioms[1].contains(":pattern ((|f:g<Int>| (|f:length<Int>| |a1_0|)))"),
+            "{}",
+            axioms[1]
+        );
+    });
+}

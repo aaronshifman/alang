@@ -24,11 +24,12 @@ fn short() -> ProveConfig {
     }
 }
 
-/// [`cfg`] with a minute: the modular attempt gets half of it (A7). rev/len's case `Cons` is
-/// about a second in z3 alone; this only guards against a loaded machine.
+/// [`cfg`] with a minute, and the modular attempt's cap (A7) raised to half of it: rev/len's
+/// case `Cons` is about 1.4 s in z3 alone, and more than 4 s on a loaded machine.
 fn generous() -> ProveConfig {
     ProveConfig {
         time: Duration::from_secs(60),
+        modular_cap: Duration::from_secs(30),
         ..cfg()
     }
 }
@@ -102,11 +103,17 @@ fn an_unproved_prop_is_never_an_axiom() {
     let mut c = cb("(def f (fn (x) (if (eq x 77777) 0 1)))
 (spec f : (-> Int Int) (prop one (fn (x) (eq (f x) 1))))
 (law uses-f (fn (x) (eq (f x) 1)))");
-    // Its attempt refutes it, and a refutation is not a proof.
-    assert_eq!(
-        prove_one(&mut c, "f/one", cfg()).status,
-        ProofStatus::Refuted
-    );
+    // Sampled, never proved: it passes, as sampled evidence, and has no proof row, so it is
+    // never an axiom (were it one, it would prove `uses-f` modularly).
+    let rs = check(
+        &mut c,
+        &Scope::Named("f/one".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
+    let r = rs.iter().find(|r| r.property == "f/one").unwrap();
+    assert_eq!(r.status, Status::Passed, "{r:?}");
+    assert_eq!(r.evidence, Some(alang_check::Evidence::Sampled), "{r:?}");
     let p = prove_one(&mut c, "uses-f", cfg());
     assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
     assert!(p.callees.is_empty());
@@ -188,15 +195,23 @@ fn a_char_axiom_holds_only_for_valid_chars() {
         prove_one(&mut c, "code/exact", cfg()).status,
         ProofStatus::Proved
     );
-    let p = prove_one(&mut c, "code-small", cfg());
+    let p = prove_one(&mut c, "code-small", generous());
     assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
     assert_eq!(p.callees, ["code"], "{p:?}");
+    // False: sampling fails it, and the attempt must not prove it. The refutation may come
+    // from either path: a modular model replayed (z3 rarely finds one with a quantified
+    // axiom), or the inlined attempt after the modular one gave up. Either way the guarded
+    // axiom is consistent; an unguarded one would make the modular query unsat, a "proof"
+    // that sampling contradicts.
     let p = prove_one(&mut c, "code-zero", cfg());
     assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
     assert!(p.callees.is_empty(), "{p:?}");
 }
 
 #[test]
+/// A smoke test: the halt cuts the attempt short, cancelled and recorded nowhere. With the
+/// slow solver the modular attempt (append's axiom is valid) is the first query, so that is
+/// where the halt lands, but the result would look the same had it landed in the inlined one.
 fn a_halted_modular_attempt_is_cancelled_and_records_nothing() {
     if alang_smt::test_solver().is_none() {
         return;
@@ -277,4 +292,109 @@ fn a_model_of_a_too_weak_interface_that_passes_when_run_falls_back() {
     assert_eq!(p.status, ProofStatus::Proved, "{r:?}");
     assert!(p.callees.is_empty(), "{p:?}");
     assert!(r.warnings.is_empty(), "no mismatch: {r:?}");
+}
+
+#[test]
+fn a_modular_proof_that_a_concrete_input_contradicts_names_its_callees() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // `f/one` is false, but a (forged) proof row says it was proved against `f`: its axiom
+    // proves `uses-f`, which sampling fails. The mismatch blames the callee's proof.
+    let mut c = cb("(def f (fn (x) 0))
+(spec f : (-> Int Int) (prop one (fn (x) (eq (f x) 1))))
+(law uses-f (fn (x) (eq (f x) 1)))");
+    let f = c.current_member(alang_store::Kind::Term, "f").unwrap();
+    c.record_proof(&alang_store::ProofRecord {
+        prop: member(&c, "f/one"),
+        implementation: f,
+        method: "smt".into(),
+        solver: "z3 5.4.1".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+    })
+    .unwrap();
+    let check_cfg = CheckConfig {
+        time: Duration::from_secs(80),
+        prove: Some(cfg()),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::Named("uses-f".into()), &check_cfg).unwrap();
+    let r = rs.iter().find(|r| r.property == "uses-f").unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    let p = r.proof.as_ref().unwrap();
+    assert_eq!(p.status, ProofStatus::Unknown, "{r:?}");
+    let w = &r.warnings[0];
+    assert_eq!(w.code, "check.smt_mismatch", "{r:?}");
+    assert!(
+        w.message
+            .contains("one of the proofs it rests on (props of f) or the SMT encoding is wrong"),
+        "{}",
+        w.message
+    );
+}
+
+#[test]
+fn another_solvers_proof_is_proved_again_inline_and_stored_again() {
+    let Some(spec) = alang_smt::test_solver() else {
+        return;
+    };
+    // `uses` would be proved modularly through `dbl/twice`; a re-proof of another solver's
+    // V5 proof (A15) is V5's, so it is stored again under the running solver's label.
+    let mut c = cb("(def dbl (fn (n) (+ n n)))
+(spec dbl : (-> Int Int) (prop twice (fn (n) (eq (dbl n) (* 2 n)))))
+(law uses (fn (n) (eq (dbl n) (* 2 n))))");
+    assert_eq!(
+        prove_one(&mut c, "dbl/twice", cfg()).status,
+        ProofStatus::Proved
+    );
+    let uses = member(&c, "uses");
+    c.record_proof(&alang_store::ProofRecord {
+        prop: uses,
+        implementation: None,
+        method: "smt".into(),
+        solver: "other 0.0.1".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+    })
+    .unwrap();
+    let p = prove_one(&mut c, "uses", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert!(p.callees.is_empty(), "{p:?}");
+    let label = alang_smt::Solver::start(&spec).unwrap().label().to_string();
+    let row = c.proof_record(uses, None).unwrap().unwrap();
+    assert_eq!(row.solver, label);
+    // Without a stored proof to re-prove, it is modular.
+    c.forget_proof(uses, None).unwrap();
+    let p = prove_one(&mut c, "uses", generous());
+    assert_eq!(p.callees, ["dbl"], "{p:?}");
+}
+
+#[test]
+fn a_timed_out_fallback_says_what_the_modular_attempt_took_which_is_capped() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(SPECS);
+    assert_eq!(
+        prove_one(&mut c, "append/len-sum", cfg()).status,
+        ProofStatus::Proved
+    );
+    // The slow solver never answers: the modular attempt runs out its share, capped at 4 s
+    // (half of the 16 s budget would be 8 s), then the inlined one runs out the rest.
+    let slow = ProveConfig {
+        time: Duration::from_secs(16),
+        solver: Some(alang_smt::test_slow_solver()),
+        ..ProveConfig::default()
+    };
+    let p = prove_one(&mut c, "rev/len", slow);
+    assert_eq!(p.status, ProofStatus::Timeout, "{p:?}");
+    let why = p.reason.as_deref().unwrap();
+    let ms: u64 = why
+        .rsplit_once(", after ")
+        .and_then(|(_, t)| t.strip_suffix(" ms on the modular attempt"))
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("{why}"));
+    // At least its share less the 50 ms margin (A17), and well short of half the budget.
+    assert!((3900..7000).contains(&ms), "{why}");
 }

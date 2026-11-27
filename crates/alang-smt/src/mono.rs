@@ -690,6 +690,10 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// walks the axioms still to do (V6 A10), alternately until neither has any left (an axiom
     /// may reach new functions, and they new axioms), then settles `div` and assembles the
     /// program.
+    ///
+    /// An axiom mono declines (a construct outside the fragment, a type it cannot follow, a
+    /// cap) declines the whole program, which for a modular program means the attempt falls
+    /// back to inlining (V6 A7). That is sound: the inlined attempt rests on no axiom.
     fn finish(mut self, params: Vec<MTy>, ret: MTy, body: MExpr) -> R<Program> {
         loop {
             let mut stack: Vec<FunId> = self.fresh.drain(..).rev().collect();
@@ -1451,6 +1455,8 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// is abstracted (V6 A6): `m` is not the subject, the call is not inside `m`'s own group,
     /// `m`'s group has one member and is not a requires row's, the instance is all-`Int`,
     /// and `specs` gives `m` an interface. The first time, `m`'s axioms are queued.
+    /// Each queued axiom must later pass mono too (see `finish`): one it declines declines the
+    /// whole program, and the attempt falls back to inlining.
     fn abstracts(&mut self, b: &Body, m: MemberRef, group_len: usize, inst: &[MTy]) -> R<bool> {
         if Some(m) == self.subject
             || Some(m.hash) == b.group()

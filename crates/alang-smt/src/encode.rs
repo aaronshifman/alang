@@ -778,13 +778,22 @@ fn axiom_text(n: &Names, xs: &[String], params: &[MTy], body: &str, triggers: &[
 }
 
 /// The trigger terms of an axiom (V6 A10): each application of an abstracted callee in `body`
-/// whose arguments are built from the axiom's inputs (no let or match binder), constructors,
-/// literals and calls alone, and mention every input, printed over the inputs `xs`, deduplicated, in walk
-/// order. Without them z3 infers its own, and for an equation over a recursive function (say
+/// whose arguments are built from the axiom's inputs (no let or match binder), literals,
+/// constructors and calls of functions that stay applications (`kept`: opaque or recursive)
+/// alone, and mention every input, printed over the inputs `xs`, deduplicated, in walk order.
+/// A non-recursive `define-fun` is expanded by z3 (perhaps to an `ite`), which drops the
+/// pattern, so a call of one is no trigger term. Without them z3 infers its own, and for an equation over a recursive function (say
 /// `(= (length (append a b)) (+ (length a) (length b)))`) it adds the multi-pattern
 /// `{(length a), (length b)}`, which fires on every `length` term the search unfolds.
-fn triggers(p: &Program, n: &Names, o: Options, xs: &[String], body: &MExpr) -> Vec<String> {
-    fn walk(p: &Program, e: &MExpr, depth: u32, out: &mut Vec<MExpr>) {
+fn triggers(
+    p: &Program,
+    n: &Names,
+    o: Options,
+    kept: &[bool],
+    xs: &[String],
+    body: &MExpr,
+) -> Vec<String> {
+    fn walk(p: &Program, kept: &[bool], e: &MExpr, depth: u32, out: &mut Vec<MExpr>) {
         let kids: Vec<(&MExpr, u32)> = match e {
             MExpr::Int(_) | MExpr::Bool(_) | MExpr::Char(_) | MExpr::Unit | MExpr::Var(_) => {
                 Vec::new()
@@ -793,7 +802,7 @@ fn triggers(p: &Program, n: &Names, o: Options, xs: &[String], body: &MExpr) -> 
                 if p.funs[*f].opaque
                     && let Some(args) = args
                         .iter()
-                        .map(|a| shifted(a, depth))
+                        .map(|a| shifted(kept, a, depth))
                         .collect::<Option<Vec<_>>>()
                 {
                     out.push(MExpr::Call(*f, args));
@@ -817,20 +826,20 @@ fn triggers(p: &Program, n: &Names, o: Options, xs: &[String], body: &MExpr) -> 
             }
         };
         for (k, d) in kids {
-            walk(p, k, d, out);
+            walk(p, kept, k, d, out);
         }
     }
     /// `e` (under `depth` binders of the axiom's body) over the inputs alone, or `None` when it
     /// mentions or introduces a binder.
-    fn shifted(e: &MExpr, depth: u32) -> Option<MExpr> {
-        let s = |x: &MExpr| shifted(x, depth);
+    fn shifted(kept: &[bool], e: &MExpr, depth: u32) -> Option<MExpr> {
+        let s = |x: &MExpr| shifted(kept, x, depth);
         let all = |xs: &[MExpr]| xs.iter().map(s).collect::<Option<Vec<_>>>();
         Some(match e {
             MExpr::Var(i) => MExpr::Var(i.checked_sub(depth)?),
             MExpr::Int(_) | MExpr::Bool(_) | MExpr::Char(_) | MExpr::Unit => e.clone(),
-            MExpr::Call(f, a) => MExpr::Call(*f, all(a)?),
+            MExpr::Call(f, a) if kept[*f] => MExpr::Call(*f, all(a)?),
             MExpr::Ctor(d, k, a) => MExpr::Ctor(*d, *k, all(a)?),
-            // Interpreted operators (z3 refuses them in a pattern), and binders.
+            // Interpreted operators (z3 refuses them in a pattern), expanded calls, binders.
             _ => return None,
         })
     }
@@ -851,7 +860,7 @@ fn triggers(p: &Program, n: &Names, o: Options, xs: &[String], body: &MExpr) -> 
         }
     }
     let mut found = Vec::new();
-    walk(p, body, 0, &mut found);
+    walk(p, kept, body, 0, &mut found);
     let mut out: Vec<String> = Vec::new();
     for t in found {
         let mut seen = BTreeSet::new();
@@ -887,12 +896,19 @@ fn print_bodies(p: &Program, n: &Names, o: Options) -> Bodies {
         b.compares.extend(pr.compares);
         b.calls.push(pr.calls.into_iter().collect());
     }
+    // The functions that stay applications in the text: declared, or recursive.
+    let mut kept: Vec<bool> = p.funs.iter().map(|f| f.opaque).collect();
+    for c in sccs(p.funs.len(), &b.calls, &|_| true) {
+        if recursive(&c, &b.calls) {
+            c.iter().for_each(|&f| kept[f] = true);
+        }
+    }
     for (i, ax) in p.axioms.iter().enumerate() {
         let xs = param_names(&format!("a{i}_"), ax.params.len());
         let mut pr = Printer::new(n, o, xs.clone());
         let body = pr.expr(&ax.body);
         b.compares.extend(pr.compares);
-        let ts = triggers(p, n, o, &xs, &ax.body);
+        let ts = triggers(p, n, o, &kept, &xs, &ax.body);
         b.axioms.push(axiom_text(n, &xs, &ax.params, &body, &ts));
     }
     let mut pr = Printer::new(n, o, param_names("x", p.params.len()));

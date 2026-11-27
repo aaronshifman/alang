@@ -161,9 +161,15 @@ impl Attempting<'_> {
                 }
             },
         };
-        let a = pv
-            .prover
-            .attempt(cb, &pv.names, p, implementation, &low.harness, deadline);
+        let a = pv.prover.attempt(
+            cb,
+            &pv.names,
+            p,
+            implementation,
+            &low.harness,
+            deadline,
+            self.relabel,
+        );
         let mut proof = proof_of(&a, pv.prover.running_label());
         match a {
             Attempt::Proved {
@@ -176,7 +182,7 @@ impl Attempting<'_> {
                 if refutable {
                     // A16/A18: a proof of a property that a concrete input fails.
                     let inputs = r.counterexample.clone().unwrap_or_default();
-                    let m = pv.prover.contradiction(cb, p, &inputs, &query);
+                    let m = pv.prover.contradiction(cb, p, &inputs, &query, &callees);
                     proof = Proof {
                         solver: Some(solver),
                         ..unproved(ProofStatus::Unknown, m.clone())

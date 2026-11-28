@@ -1110,7 +1110,19 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         assert_eq!(c.libs().unwrap()[0].version, "0.1.0");
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.2.1");
+        // The counts as a real run reports them (std 0.3.0 adds std.net and std.http).
+        assert_eq!(
+            (
+                u.changed.len(),
+                u.added.len(),
+                u.removed.len(),
+                u.moved.len(),
+                u.todo.len()
+            ),
+            (1, 868, 0, 1, 0),
+            "{u:?}"
+        );
+        assert_eq!(c.libs().unwrap()[0].version, "0.3.0");
         assert!(u.removed.is_empty(), "{:?}", u.removed);
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.version"),
@@ -1122,6 +1134,18 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
             "{:?}",
             u.added
         );
+        for name in [
+            "lib.std.net.addr-parse",
+            "lib.std.net.serve",
+            "lib.std.http.get",
+            "lib.std.http.parse-response",
+        ] {
+            assert!(
+                u.added.iter().any(|(_, n)| n == name),
+                "{name}: {:?}",
+                u.added
+            );
+        }
         assert!(u.moved.iter().any(|m| m.name == "banner"), "{:?}", u.moved);
         assert!(u.todo.is_empty(), "{:?}", u.todo);
         // Then the new std is usable.
@@ -1135,7 +1159,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
-    assert_eq!(eval("banner")["value"], "\"v0.2.1\"");
+    assert_eq!(eval("banner")["value"], "\"v0.3.0\"");
     assert_eq!(eval("three")["value"], "3");
     // Exactly one library, the embedded std: same version and the same content state.
     let libs = w
@@ -1147,12 +1171,12 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         json!([{
             "mount": "lib.std",
             "name": "std",
-            "version": "0.2.1",
+            "version": "0.3.0",
             "state": b.manifest.state.to_string(),
             "source": BUILTIN,
         }]),
         "{libs:#}"
     );
-    assert_eq!(b.manifest.version, "0.2.1");
+    assert_eq!(b.manifest.version, "0.3.0");
     drop(w);
 }

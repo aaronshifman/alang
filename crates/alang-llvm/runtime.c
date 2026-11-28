@@ -88,6 +88,8 @@ static void unlock(Lock *l) { atomic_store_explicit(&l->v, 0, memory_order_relea
 
 /* ---- objects -------------------------------------------------------------------------- */
 typedef struct { uint32_t rc; uint16_t tag : 14, mut : 1, shared : 1; uint16_t arity; } Hdr;
+/* Runtime object tags, from emit.rs's FIRST_RESERVED_TAG up; constructor tags are below. `tag` has
+ * 14 bits, so 3 more fit after T_LISTENER (0x3FFC). */
 enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX, T_CONT, T_BYTES, T_CONN, T_LISTENER };
 /* A continuation (V7, H34): defined with the handlers, below. */
 typedef struct ContO ContO;
@@ -3287,6 +3289,12 @@ static const char *err_text(int e, char *b, size_t n) {
     return b;
 #endif
 }
+/* Rust's io::Error Display for an OS error, `<strerror> (os error N)`, into `b`. */
+static const char *os_text(int e, char *b, size_t n) {
+    char eb[200];
+    snprintf(b, n, "%s (os error %d)", err_text(e, eb, sizeof eb), e);
+    return b;
+}
 /* (Err e) for an errno, mapped as alang-interp/src/os.rs maps io::Error. EPERM and EACCES both
    map to PermissionDenied, as Rust's ErrorKind does; the default arm's text matches Rust's
    io::Error Display. */
@@ -3299,9 +3307,8 @@ static W io_err(int32_t fid, int e) {
     case EEXIST: p = P_ALREADY_EXISTS; break;
     case EISDIR: p = P_IS_DIRECTORY; break;
     default: {
-        char m[256], eb[200];
-        snprintf(m, sizeof m, "%s (os error %d)", err_text(e, eb, sizeof eb), e);
-        return io_other(fid, m);
+        char m[256];
+        return io_other(fid, os_text(e, m, sizeof m));
     }
     }
     return mk_ctor1(fid, P_ERR, mk_ctor0(p));
@@ -3639,10 +3646,14 @@ W rt_p_random_seed(int32_t fid, W u) {
     if (getentropy(&v, sizeof v) != 0) INTERNAL(fid, "cannot read OS entropy");
     return mk_int((int64_t)v);
 }
-/* ---- networking (N4) ---------------------------------------------------------------------- */
+/* ---- networking (N4) --------------------------------------------------------------------- */
 /* Eleven socket builtins on non-blocking descriptors (mirroring alang-interp/src/net.rs and
  * machine.rs's net_prim). Names resolve on the IO pool (REQ_RESOLVE); a task waiting on a socket
- * parks, and the poller thread below wakes it. */
+ * parks, and the poller thread below wakes it.
+ *
+ * Resolution is a pool request, so it can't be cancelled (plan B7): getaddrinfo runs to the end,
+ * and a cancellation is honoured only after it returns. A `timeout` around a connect to a name
+ * whose DNS lookup hangs overruns by the lookup's time. IP literals never reach the pool. */
 
 /* ---- the poller (N4 plan A5) -----------------------------------------------------------
  * One thread, kqueue on macOS and epoll on Linux, with one-shot interest. An event's udata is
@@ -3670,7 +3681,17 @@ W rt_p_random_seed(int32_t fid, W u) {
  *
  * Closing: sock_close (tcp-close, listener-close) closes the descriptor under s->lock and wakes
  * both waiters, which then see `closed`. kqueue and epoll drop a closed descriptor's interest; an
- * event already read for it finds the socket closed and no waiter. */
+ * event already read for it finds the socket closed and no waiter.
+ *
+ * Two consequences of the lock order. (1) A bounded priority inversion: the poller spins on
+ * s->lock while holding plock, so a task making or freeing another socket spins on plock until
+ * that socket's holder is done; every hold of a socket's lock is a few syscalls, never a park (a
+ * park releases it). (2) Never rt_dec while holding a socket's lock: rt_dec may free a socket,
+ * and sock_destroy takes plock.
+ *
+ * kqueue: EV_ERROR is reported only for a changelist entry, and the poller's kevent has an empty
+ * changelist, so it can't appear (it is treated as both directions anyway). EV_EOF needs nothing:
+ * the woken task retries its syscall, which reports the end of input or the error. */
 typedef struct { SockO *s; uint32_t gen; } PSlot;
 static Lock plock;
 static PSlot *pslots;
@@ -3678,9 +3699,13 @@ static uint32_t pslot_n, pslot_cap, *pslot_free, pslot_free_n, pslot_free_cap;
 static int pfd = -1;
 static pthread_once_t ponce = PTHREAD_ONCE_INIT;
 
-__attribute__((noreturn)) static void net_fatal(const char *what) {
-    fprintf(stderr, "error[internal]: %s: %s\n", what, strerror(errno));
-    _exit(101);
+/* Closes a socket descriptor. socks_open counts descriptors from their birth (socket(),
+ * accept()) to this close, whether or not an object owns them yet (plan A21). The failures below
+ * end the run with die/OOM (flushed, through fault_tail): safe on the poller thread, which holds
+ * no output lock and has no task, and from rt_dec, which then never returns. */
+static void fd_close(int fd) {
+    close(fd);
+    atomic_fetch_sub(&socks_open, 1);
 }
 /* Gives `s` a slot. Under plock. */
 static void pslot_take(SockO *s) {
@@ -3691,10 +3716,7 @@ static void pslot_take(SockO *s) {
         if (pslot_n == pslot_cap) {
             pslot_cap = pslot_cap ? pslot_cap * 2 : 64;
             pslots = realloc(pslots, pslot_cap * sizeof *pslots);
-            if (!pslots) {
-                fputs("error[eval.out_of_memory]: the runtime ran out of memory\n", stderr);
-                _exit(101);
-            }
+            if (!pslots) OOM(-1);
         }
         i = pslot_n++;
         pslots[i].gen = 0;
@@ -3710,10 +3732,7 @@ static void pslot_release(uint32_t i) {
     if (pslot_free_n == pslot_free_cap) {
         pslot_free_cap = pslot_free_cap ? pslot_free_cap * 2 : 64;
         pslot_free = realloc(pslot_free, pslot_free_cap * sizeof *pslot_free);
-        if (!pslot_free) {
-            fputs("error[eval.out_of_memory]: the runtime ran out of memory\n", stderr);
-            _exit(101);
-        }
+        if (!pslot_free) OOM(-1);
     }
     pslot_free[pslot_free_n++] = i;
 }
@@ -3762,7 +3781,8 @@ static void poll_event(uint64_t u, int rd, int wr) {
     if (wr) sock_wake(&s->wwait);
 #ifndef ALANG_KQUEUE
     /* The one-shot registration fired for both directions: re-arm for a waiter left. */
-    if (!s->closed && (s->rwait || s->wwait) && sock_arm(s, 0) != 0) net_fatal("cannot watch a socket");
+    int e = !s->closed && (s->rwait || s->wwait) ? sock_arm(s, 0) : 0;
+    if (e) die(-1, "internal", "cannot watch a socket: %s", strerror(e));
 #endif
     unlock(&s->lock);
 }
@@ -3775,7 +3795,7 @@ static void *poller_main(void *arg) {
         int n = kevent(pfd, NULL, 0, ev, 64, NULL);
         if (n < 0) {
             if (errno == EINTR) continue;
-            net_fatal("the socket poller failed");
+            die(-1, "internal", "the socket poller failed: %s", strerror(errno));
         }
         for (int i = 0; i < n; i++) {
             int err = (ev[i].flags & EV_ERROR) != 0;
@@ -3787,7 +3807,7 @@ static void *poller_main(void *arg) {
         int n = epoll_wait(pfd, ev, 64, -1);
         if (n < 0) {
             if (errno == EINTR) continue;
-            net_fatal("the socket poller failed");
+            die(-1, "internal", "the socket poller failed: %s", strerror(errno));
         }
         for (int i = 0; i < n; i++) {
             uint32_t e = ev[i].events;
@@ -3805,12 +3825,9 @@ static void poller_start(void) {
 #else
     pfd = epoll_create1(EPOLL_CLOEXEC);
 #endif
-    if (pfd < 0) net_fatal("cannot start the socket poller");
+    if (pfd < 0) die(-1, "internal", "cannot start the socket poller: %s", strerror(errno));
     pthread_t th;
-    if (pthread_create(&th, NULL, poller_main, NULL) != 0) {
-        fputs("error[internal]: cannot start the socket poller\n", stderr);
-        _exit(101);
-    }
+    if (pthread_create(&th, NULL, poller_main, NULL) != 0) die(-1, "internal", "cannot start the socket poller");
     pthread_detach(th);
 }
 /* Parks the current task until `s` may be ready in direction `write`, is closed, or the task is
@@ -3842,10 +3859,10 @@ static void sock_destroy(SockO *s) {
     pslot_release(s->slot);
     unlock(&plock);
     lock(&s->lock); /* waits out a poller event that found `s` before the release */
+    if (s->rwait || s->wwait) INTERNAL(-1, "a socket was freed with a waiter");
     if (!s->closed) {
         s->closed = 1;
-        close(s->fd);
-        atomic_fetch_sub(&socks_open, 1);
+        fd_close(s->fd);
     }
     unlock(&s->lock);
 }
@@ -3854,16 +3871,15 @@ static void sock_close(SockO *s) {
     lock(&s->lock);
     if (!s->closed) {
         s->closed = 1;
-        close(s->fd);
-        atomic_fetch_sub(&socks_open, 1);
+        fd_close(s->fd);
         sock_wake(&s->rwait);
         sock_wake(&s->wwait);
     }
     unlock(&s->lock);
 }
 
-/* ---- sockets: making them, addresses, errors ------------------------------------------------ */
-/* A new socket object for open descriptor `fd`, with its cached addresses (`peer` NULL: none). */
+/* ---- sockets: making them, addresses, errors --------------------------------------------- */
+/* A new socket object owning open (counted) descriptor `fd`, with its cached addresses (`peer` NULL: none). */
 static W sock_obj(int32_t fid, uint16_t tag, int fd, const struct sockaddr_storage *local,
                   const struct sockaddr_storage *peer) {
     W w = new_shared(fid, tag, sizeof(SockO));
@@ -3871,7 +3887,6 @@ static W sock_obj(int32_t fid, uint16_t tag, int fd, const struct sockaddr_stora
     s->fd = fd;
     if (local) s->local = *local;
     if (peer) s->peer = *peer;
-    atomic_fetch_add(&socks_open, 1);
     lock(&plock);
     pslot_take(s);
     unlock(&plock);
@@ -3969,8 +3984,8 @@ static W net_err(int32_t fid, int e) {
     case EHOSTDOWN: p = P_UNREACHABLE; break;
     case EADDRINUSE: p = P_ADDR_IN_USE; break;
     default: {
-        char m[256], eb[200];
-        snprintf(m, sizeof m, "%s (os error %d)", err_text(e, eb, sizeof eb), e);
+        char m[256];
+        os_text(e, m, sizeof m);
         return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_NET_OTHER, mk_str(fid, m, (int64_t)strlen(m))));
     }
     }
@@ -4026,28 +4041,36 @@ static int resolve_host(int32_t fid, Str *h, struct sockaddr_storage **out, size
     *n = 1;
     return 0;
 }
-/* A new non-blocking, close-on-exec TCP socket (plan A12, A13; SO_NOSIGPIPE on macOS) in
- * `*fd`. 0 or an errno. */
+/* Makes a new socket or accepted descriptor close-on-exec and non-blocking, with SO_NOSIGPIPE on
+ * macOS (plan A12, A13). Linux sets the first two at birth (SOCK_CLOEXEC, SOCK_NONBLOCK) and sends
+ * with MSG_NOSIGNAL, so there it does nothing. 0 or an errno. */
+static int fd_prepare(int fd) {
+#ifdef __linux__
+    (void)fd;
+    return 0;
+#else
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return errno;
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0) return errno;
+#endif
+    return 0;
+#endif
+}
+/* A new, prepared TCP socket in `*fd`, counted in socks_open. 0 or an errno (then nothing is
+ * open). */
 static int sock_open(int family, int *fd) {
 #ifdef __linux__
     *fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    return *fd < 0 ? errno : 0;
 #else
     *fd = socket(family, SOCK_STREAM, 0);
+#endif
     if (*fd < 0) return errno;
-    int one = 1, fl = fcntl(*fd, F_GETFL);
-    if (fcntl(*fd, F_SETFD, FD_CLOEXEC) < 0 || fl < 0 || fcntl(*fd, F_SETFL, fl | O_NONBLOCK) < 0
-#ifdef SO_NOSIGPIPE
-        || setsockopt(*fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0
-#endif
-    ) {
-        int e = errno;
-        close(*fd);
-        return e;
-    }
-    (void)one;
-    return 0;
-#endif
+    atomic_fetch_add(&socks_open, 1);
+    int e = fd_prepare(*fd);
+    if (e) fd_close(*fd);
+    return e;
 }
 #ifdef __linux__
 #define SEND_FLAGS MSG_NOSIGNAL /* a write to a reset conn is EPIPE, not a signal (plan A13) */
@@ -4055,7 +4078,7 @@ static int sock_open(int family, int *fd) {
 #define SEND_FLAGS 0 /* SO_NOSIGPIPE */
 #endif
 
-/* ---- the builtins ----------------------------------------------------------------------- */
+/* ---- the builtins ------------------------------------------------------------------------ */
 /* Each yielding one starts with yield_point, then checks its arguments in plan A11's order. */
 W rt_p_net_resolve(int32_t fid, W h) {
     yield_point(fid);
@@ -4088,7 +4111,7 @@ W rt_p_tcp_listen(int32_t fid, W h, W p) {
         || bind(fd, (struct sockaddr *)&a, sa_len(&a)) < 0 || listen(fd, SOMAXCONN) < 0
         || getsockname(fd, (struct sockaddr *)&local, &ll) < 0) {
         e = errno;
-        close(fd);
+        fd_close(fd);
         return net_err(fid, e);
     }
     return net_ok(fid, sock_obj(fid, T_LISTENER, fd, &local, NULL));
@@ -4111,7 +4134,10 @@ W rt_p_tcp_accept(int32_t fid, W l) {
 #else
         fd = accept(s->fd, (struct sockaddr *)&peer, &pl);
 #endif
-        if (fd >= 0) break;
+        if (fd >= 0) {
+            atomic_fetch_add(&socks_open, 1);
+            break;
+        }
         int e = errno;
         if (e == EINTR || e == ECONNABORTED) continue;
 #ifdef __linux__
@@ -4125,36 +4151,27 @@ W rt_p_tcp_accept(int32_t fid, W l) {
         return net_err(fid, e);
     }
     unlock(&s->lock);
-    int e = 0, one = 1;
     socklen_t ll = sizeof local;
-#ifndef __linux__
-    int fl = fcntl(fd, F_GETFL);
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0
-#ifdef SO_NOSIGPIPE
-        || setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0
-#endif
-    )
-        e = errno;
-#endif
-    (void)one;
+    int e = fd_prepare(fd);
     if (!e && getsockname(fd, (struct sockaddr *)&local, &ll) < 0) e = errno;
     if (e) {
-        close(fd);
+        fd_close(fd);
         return net_err(fid, e);
     }
     return net_ok(fid, sock_obj(fid, T_CONN, fd, &local, &peer));
 }
-/* At most n bytes; #x"" at EOF. The buffer is allocated before the wait and freed by its cleanup
- * on every exit, a cancellation's unwind included. */
+/* At most n bytes; #x"" at EOF. The buffer (up to 1 MiB) is allocated outside the lock and freed
+ * before a park, so a parked read holds none; its cleanup frees it on every exit, a cancellation's
+ * unwind included. */
 W rt_p_tcp_read(int32_t fid, W c, W n) {
     yield_point(fid);
     SockO *s = want_sock(fid, c, T_CONN);
     int64_t k = want_size(fid, n);
     pthread_once(&ponce, poller_start);
-    unsigned char *buf __attribute__((cleanup(free_buf))) = malloc((size_t)k);
-    if (!buf) OOM(fid);
-    lock(&s->lock);
+    unsigned char *buf __attribute__((cleanup(free_buf))) = NULL;
     for (;;) {
+        if (!buf && !(buf = malloc((size_t)k))) OOM(fid);
+        lock(&s->lock);
         if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
         if (s->rwait) { unlock(&s->lock); return net_errc(fid, P_BUSY); }
         ssize_t r = recv(s->fd, buf, (size_t)k, 0);
@@ -4163,9 +4180,15 @@ W rt_p_tcp_read(int32_t fid, W c, W n) {
             return net_ok(fid, mk_bytes(fid, buf, (int64_t)r));
         }
         int e = errno;
-        if (e == EINTR) continue;
+        if (e == EINTR) {
+            unlock(&s->lock);
+            continue;
+        }
         if (e == EAGAIN || e == EWOULDBLOCK) {
+            free(buf);
+            buf = NULL;
             sock_wait(s, 0, "tcp-read", fid);
+            unlock(&s->lock);
             continue;
         }
         unlock(&s->lock);

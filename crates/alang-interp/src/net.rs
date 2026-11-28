@@ -119,9 +119,13 @@ pub fn start_connect(a: SocketAddr) -> Result<Connect, NetErr> {
     s.set_nonblocking(true)?;
     match s.connect(&a.into()) {
         Ok(()) => Ok(Connect::Done(s)),
+        // An interrupted connect goes on asynchronously (POSIX), as natively.
         Err(e)
             if e.raw_os_error() == Some(libc::EINPROGRESS)
-                || e.kind() == std::io::ErrorKind::WouldBlock =>
+                || matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
         {
             Ok(Connect::Pending(s))
         }

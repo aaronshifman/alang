@@ -294,11 +294,12 @@ fn a_large_write_parks_and_keeps_its_progress() {
     if !have_clang() {
         return;
     }
-    // 2 MiB is more than a loopback socket buffers, so the write parks part-way.
+    // 16 MiB is more than a loopback socket buffers (Linux autotunes them to several MiB), so the
+    // write parks part-way.
     let out = same_output(&main_showing(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (count-all (ok (tcp-accept l)) 0)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write c (dbl #x\"61\" 21)))) (h (ok (tcp-shutdown c)))) (await t))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (count-all (ok (tcp-accept l)) 0)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write c (dbl #x\"61\" 24)))) (h (ok (tcp-shutdown c)))) (await t))))",
     ));
-    assert_eq!(out, "(Ok 2097152)\n");
+    assert_eq!(out, "(Ok 16777216)\n");
 }
 
 #[test]

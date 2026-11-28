@@ -918,3 +918,26 @@ fn a_mismatch_on_a_polymorphic_local_says_why() {
         "{hint}"
     );
 }
+
+/// A `debug_eval` value is bounded (review R4): the interpreter's debugger cuts a printed value
+/// at 10000 bytes (`debug/evaluate.rs`), well inside the 1 MiB an `eval` value may take.
+#[test]
+fn debug_eval_bounds_the_printed_value() {
+    let f = fx("(data (L a) (N) (C a (L a)))
+(def build (fn (n acc) (if (eq n 0) acc (build (- n 1) (C n acc)))))
+(def g (fn (n) (* n 2)))");
+    let id = f.start("(g 1)");
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "(build 200000 (N))" }),
+    );
+    let v = v["value"].as_str().unwrap();
+    assert!(v.starts_with("(C 1 (C 2 "), "{}", &v[..40]);
+    assert!(v.len() <= 10_100, "{} bytes", v.len());
+    assert!(v.len() < tools::MAX_VALUE);
+    let small = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "(+ 1 2)" }),
+    );
+    assert_eq!(small["value"], "3");
+}

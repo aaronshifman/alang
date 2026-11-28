@@ -297,7 +297,8 @@ fn a_queued_eval_cancelled_before_its_turn_never_runs() {
     first.join().unwrap().0.unwrap();
 }
 
-/// Past `max_queued` runs waiting for a slot, a new eval or check is refused with `mcp.busy`
+/// Past `max_queued` runs waiting for a slot, a new eval, check or debug run is refused with
+/// `mcp.busy`
 /// rather than holding another thread (and, for a check, a snapshot of the image) (review R5).
 #[test]
 fn a_full_queue_refuses_new_runs_with_busy() {
@@ -310,7 +311,11 @@ fn a_full_queue_refuses_new_runs_with_busy() {
         .map(|_| f.spawn_with("eval", json!({"expr": "(println \"ran\")"}), h.clone()))
         .collect();
     f.until("the queue to fill", |_, q, _| q == n);
-    for (tool, input) in [("eval", json!({"expr": "1"})), ("check", json!({}))] {
+    for (tool, input) in [
+        ("eval", json!({"expr": "1"})),
+        ("check", json!({})),
+        ("debug_start", json!({"expr": "1"})),
+    ] {
         let ds = f.call(tool, input).unwrap_err();
         assert_eq!(ds[0].code, "mcp.busy", "{tool}: {ds:#?}");
         assert!(

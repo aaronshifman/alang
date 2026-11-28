@@ -540,6 +540,10 @@ fn prepare_start(
 /// happens off the worker (C5 plan, A7). A cancellation interrupts that run, and then ends the
 /// session on the worker: a cancelled request's reply is dropped, so no one knows its id.
 pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
+    // Its run goes to the pool like an eval's, so it is admitted the same way (R5).
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
     let cell = Cell::new();
     let (start, entry) = match prepare_start(st, &p, &cell.interrupt) {
         Ok(x) => x,
@@ -585,6 +589,9 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
 /// Runs the session to its next stop, off the worker. A cancellation interrupts the step: it
 /// pauses at the next stop and reports `"interrupted": true`.
 pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
     let mode = match p.mode {
         StepMode::Step => Mode::Step,
         StepMode::Next => Mode::Next,
@@ -655,6 +662,9 @@ pub fn frames(st: &mut State, p: DebugSessionParams) -> Reply {
 /// worker. A cancellation halts the sub-run (`eval.cancelled`); the session stays paused.
 /// `debug_end` and eviction halt it too, and the reply says so.
 pub fn eval(st: &mut State, p: DebugEvalParams, halt: &Halt) -> Answer {
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
     let (cell, run) = match eval_prepare(st, &p) {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),

@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @d0bfb7a88e1f5f6a4cb6d11cbb658b24d74e8991e5e9f4fa571e679ed52aac83.0
+total: each call returns, or recurses with i + 1; it returns None once i + (bytes-length d) > (bytes-length b), so it makes at most (bytes-length b) - (bytes-length d) - i + 2 calls (one when i is already past the end). The div comes only from recursing on an Int, which the checker cannot see is bounded.

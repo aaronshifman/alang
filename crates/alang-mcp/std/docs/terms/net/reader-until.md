@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @3a763262dcc7425f6e1e0c762ea625f2f85a4f3a0f9111ce7e204a5ab0a08fab.0
+io-shell: tcp-read into the reader's buffer until split-until finds the delimiter d. (Ok (Some before)): the bytes up to the first d, which is consumed too; (Ok None) at EOF before d (the bytes stay buffered), and at once for an empty d. (Err e): tcp-read's NetError. Each read rescans the whole buffer. The row has div because the loop reads until d or EOF arrives, which rests on the peer (listed in the std gate's DIVERGENT).

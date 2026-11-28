@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @fba616c933134544717d809671b8ee66c6843ab533512b2f207ffb224195ff22.0
+(NetAddr host port): a host (a name or an IP literal, without brackets: "::1", not "[::1]") and a port. addr-parse reads one from text, addr-show writes it; pass the fields to tcp-connect or tcp-listen as they are. conn-addrs and listener-addr give (Pair host port) pairs, so (match (listener-addr l) ((Pair h p) (addr-show (NetAddr h p)))) is the "127.0.0.1:8080" text.

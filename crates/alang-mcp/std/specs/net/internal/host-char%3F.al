@@ -1,0 +1,2 @@
+(namespace net.internal)
+(spec host-char? : (-> Char (! [] Bool)) (prop examples (fn () (all (fn (p) (match p ((Pair n r) (eq (host-char? (int->char n)) r)))) (Cons (Pair 0 false) (Cons (Pair 9 false) (Cons (Pair 10 false) (Cons (Pair 31 false) (Cons (Pair 32 false) (Cons (Pair 33 true) (Cons (Pair 58 true) (Cons (Pair 90 true) (Cons (Pair 91 false) (Cons (Pair 92 true) (Cons (Pair 93 false) (Cons (Pair 97 true) (Cons (Pair 126 true) (Cons (Pair 127 false) (Cons (Pair 128 true) (Cons (Pair 233 true) (Cons (Pair 20013 true) (Nil))))))))))))))))))))))

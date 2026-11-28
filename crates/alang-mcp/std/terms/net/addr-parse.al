@@ -1,0 +1,2 @@
+(namespace net)
+(def addr-parse (fn (s) (let ((make (fn (h p) (if (eq h "") (None) (if (all host-char? (chars h)) (option-map (fn (n) (NetAddr h n)) (port p)) (None))))) (n (string-length s))) (if (starts-with s "[") (match (string-find s "]") ((None) (None)) ((Some i) (if (starts-with (substring s (+ i 1) n) ":") (make (substring s 1 i) (substring s (+ i 2) n)) (None)))) (match (string-find s ":") ((None) (None)) ((Some i) (make (substring s 0 i) (substring s (+ i 1) n))))))))

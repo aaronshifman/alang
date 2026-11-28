@@ -32,6 +32,7 @@ const ASSUMPTIONS: &[&str] = &[
     "list.internal.merge",
     "list.internal.merge-sort",
     "list.range",
+    "net.internal.find-from",
     "string.internal.chars-from",
     "task.internal.race-all",
     "task.par-map",
@@ -43,6 +44,26 @@ const DIVERGENT: &[(&str, &str)] = &[
         "fs.walk-dir",
         "recurses on paths, not structure; termination rests on the file system (symlink \
          cycles end in an ELOOP error), which the checker cannot see",
+    ),
+    (
+        "net.reader-exact",
+        "reads until n bytes or EOF arrive, which rests on the peer: a peer that keeps the \
+         connection open and sends nothing never ends it",
+    ),
+    (
+        "net.reader-line",
+        "reads until a \\n or EOF arrives, which rests on the peer: a peer that keeps the \
+         connection open and sends no \\n never ends it",
+    ),
+    (
+        "net.reader-until",
+        "reads until the delimiter or EOF arrives, which rests on the peer: a peer that keeps \
+         the connection open and never sends it never ends it",
+    ),
+    (
+        "net.serve",
+        "accepts until the listener is closed (tcp-accept gives Closed), which is some other \
+         task's call, out of the checker's sight",
     ),
     (
         "task.worker-pool",
@@ -187,6 +208,11 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "map.map-remove",
         "map-update with the constant (None): no literal, condition or operator, and every \
          variable or argument swap changes its type; map-update has a spec",
+    ),
+    (
+        "net.reader",
+        "(NetReader c (ref #x\"\")): an empty Bytes literal has no mutants and no variable or \
+         argument swap type-checks",
     ),
     (
         "result.result-bind",

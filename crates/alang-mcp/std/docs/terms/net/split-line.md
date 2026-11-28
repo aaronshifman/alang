@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @82a6e8d01b514ed01ca6be05ce2fc8a6565b53cb18d54347bcf66878c95312d2.0
+(split-line b) splits b at its first \n byte: (Some (Pair line rest)), where line has no \n and loses one \r before the \n (so \r\n and \n both end a line), and rest is everything after the \n. With no \n it is None: an unfinished line is not a line yet. It is reader-line's step on the buffered bytes; use it to take lines off Bytes you already have. Linear in the bytes before the \n.

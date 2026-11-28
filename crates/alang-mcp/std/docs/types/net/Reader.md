@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @a82aa7c06ac57bca85bedf8e202b078667ccae4dde413b8831ff136d13605a65.0
+(NetReader c buf): a Conn and the bytes read from it but not yet taken. Make one with reader, and read through it only: tcp-read on its Conn directly would skip what buf holds. Holds a Ref, so it is not sendable: keep a Reader in the task that made it (one reader per connection; the Conn itself is sendable and may be written from elsewhere).

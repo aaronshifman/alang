@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @ecb2ebf8b0624009b97f63fd2c76cf2bac5c07d80c2bf721d5114d32ac3f37cb.0
+io-shell: tcp-read into the reader's buffer until it holds n bytes, then take-exact. (Ok (Some b)) with (bytes-length b) = n; (Ok None) at EOF before n bytes (they stay buffered), and at once for n < 0; (reader-exact r 0) is (Ok (Some #x"")) without reading. (Err e): tcp-read's NetError. The row has div because the loop reads until n bytes or EOF arrive, which rests on the peer (listed in the std gate's DIVERGENT).

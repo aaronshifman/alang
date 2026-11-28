@@ -1,0 +1,44 @@
+== net.Addr
+(NetAddr host port): a host (a name or an IP literal, without brackets: "::1", not "[::1]") and a port. addr-parse reads one from text, addr-show writes it; pass the fields to tcp-connect or tcp-listen as they are. conn-addrs and listener-addr give (Pair host port) pairs, so (match (listener-addr l) ((Pair h p) (addr-show (NetAddr h p)))) is the "127.0.0.1:8080" text.
+
+== net.addr-parse
+(addr-parse s) reads "host:port", or "[host]:port" for a host with a ':' (IPv6): "localhost:8080", "1.2.3.4:80", "[::1]:80". The port is one or more ASCII digits, at most 65535, with no sign (leading zeros are allowed: "h:080" is port 80). The host is non-empty and has no control byte, space, DEL, [ or ] (the builtins refuse those with HostNotFound anyway); an unbracketed host cannot hold a ':' ("::1:80" is None), and brackets may also hold a host without one ("[h]:1" is (NetAddr "h" 1)). Anything else is None: "h", "h:", ":80", "h:65536", "h:-1", "[::1]", "[::1]80". It does not resolve the host or check that it is a valid name or IP: tcp-connect does. (addr-parse (addr-show a)) is (Some a) for every Addr addr-parse can give.
+
+== net.addr-show
+(addr-show (NetAddr h p)) is "h:p", or "[h]:p" when h contains ':' (an IPv6 literal): (addr-show (NetAddr "::1" 80)) is "[::1]:80". It is the text the eval printer shows inside <conn …> and <listener …>.
+
+== net.split-line
+(split-line b) splits b at its first \n byte: (Some (Pair line rest)), where line has no \n and loses one \r before the \n (so \r\n and \n both end a line), and rest is everything after the \n. With no \n it is None: an unfinished line is not a line yet. It is reader-line's step on the buffered bytes; use it to take lines off Bytes you already have. Linear in the bytes before the \n.
+
+== net.take-exact
+(take-exact b n) is (Some (Pair first rest)) with first the first n bytes of b, when 0 <= n <= (bytes-length b); None when b is shorter than n or n < 0. reader-exact's step.
+
+== net.split-until
+(split-until b d) splits b at the first occurrence of the delimiter d: (Some (Pair before after)), with d in neither (occurrences do not overlap: the leftmost one wins, so "aaa" at "aa" gives "" and "a"). None when d does not occur in b, or d is empty (an empty delimiter would match everywhere). reader-until's step: (split-until b #x"0d0a0d0a") takes HTTP headers off a buffer. Costs about (bytes-length b) slices of d's length.
+
+== net.internal.find-from
+total: each call returns, or recurses with i + 1; it returns None once i + (bytes-length d) > (bytes-length b), so it makes at most (bytes-length b) - (bytes-length d) - i + 2 calls (one when i is already past the end). The div comes only from recursing on an Int, which the checker cannot see is bounded.
+
+== net.Reader
+(NetReader c buf): a Conn and the bytes read from it but not yet taken. Make one with reader, and read through it only: tcp-read on its Conn directly would skip what buf holds. Holds a Ref, so it is not sendable: keep a Reader in the task that made it (one reader per connection; the Conn itself is sendable and may be written from elsewhere).
+
+== net.reader
+(reader c) is a Reader on c with an empty buffer; it reads nothing. st because it makes the buffer's Ref. Its spec has only an example: a Conn cannot be generated, or made without io, in a property; the reader-* shells are tested against real sockets in the std gate.
+
+== net.reader-line
+io-shell: tcp-read (64 kB at a time) into the reader's buffer, then split-line on it. (Ok (Some line)): the next line, without its \n and one \r before it. (Ok None): EOF came before another \n; the unfinished line stays buffered (reader-exact can still take it). (Err e): tcp-read's NetError (Closed after tcp-close, Busy when another task is reading the same Conn). Each read rescans the whole buffer, so a line much longer than 64 kB costs quadratically; there is no length limit, so a peer that never sends \n makes it buffer without bound: wrap a read of an untrusted peer in timeout, or use reader-exact. The row has div because the loop reads until a line or EOF arrives, which rests on the peer (listed in the std gate's DIVERGENT).
+
+== net.reader-exact
+io-shell: tcp-read into the reader's buffer until it holds n bytes, then take-exact. (Ok (Some b)) with (bytes-length b) = n; (Ok None) at EOF before n bytes (they stay buffered), and at once for n < 0; (reader-exact r 0) is (Ok (Some #x"")) without reading. (Err e): tcp-read's NetError. The row has div because the loop reads until n bytes or EOF arrive, which rests on the peer (listed in the std gate's DIVERGENT).
+
+== net.reader-until
+io-shell: tcp-read into the reader's buffer until split-until finds the delimiter d. (Ok (Some before)): the bytes up to the first d, which is consumed too; (Ok None) at EOF before d (the bytes stay buffered), and at once for an empty d. (Err e): tcp-read's NetError. Each read rescans the whole buffer. The row has div because the loop reads until d or EOF arrives, which rests on the peer (listed in the std gate's DIVERGENT).
+
+== net.write-string
+io-shell: tcp-write of the string's UTF-8 bytes (string->bytes): all of them, or (Err e) (Reset when the peer has gone, Closed after tcp-close, Busy when another task is writing the same Conn). It adds no newline: write "line\r\n" yourself.
+
+== net.connect-within
+io-shell: tcp-connect under the builtin timeout. (Some (Ok c)) when the connection (name resolution included) is made within ms milliseconds, (Some (Err e)) when it fails within them (Refused, HostNotFound, Unreachable, …), None when ms runs out first; the attempt is then cancelled and its socket closed. (connect-within 1000 "127.0.0.1" p) is (Some (Ok c)) for a listening p. In eval the clock follows real time while a task waits on the network, so ms is real time here too.
+
+== net.serve
+io-shell: tcp-accept in a loop, inside a scope; each connection gets its own task running (handler c), then tcp-close c. Returns (Ok unit) once tcp-accept says (Err (Closed)), that is after someone calls listener-close on l (call it from another task, or from a handler), and only after every running handler has returned (the scope waits for them); any other accept error is (Err e), also after the handlers finish. A handler's exception cancels the other handlers and the accept loop, and propagates out of serve (the scope's rule), so catch what one connection may raise inside its handler. The handler runs in another task, so it must be sendable (no Ref or Array reachable from it); make a reader inside it, not outside. Each connection is a task: at most 10000 alive at once in eval by default (eval.too_many_tasks past that). The row has div because serve loops until the listener is closed, which is out of the checker's sight (listed in the std gate's DIVERGENT). Run it in a spawned task to do other work meanwhile: (scope (fn (s) (let ((t (spawn s (fn () (serve l h))))) …))).

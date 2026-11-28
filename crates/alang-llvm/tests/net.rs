@@ -23,39 +23,95 @@ fn have_clang() -> bool {
 
 /// Builds and runs `main` with `ALANG_THREADS=threads` and the leak check on.
 fn native(c: &Codebase, threads: usize) -> (String, String, i32) {
-    let (out, err, code, _) = native_with(c, threads, &[]);
+    let (out, err, code, _) = Prog::build(c).run(threads, &[]);
     (out, err, code)
 }
 
-/// `native` with extra environment variables, also returning how long the program ran.
+/// How long a native run may take before the watchdog kills it, so a hang fails the test.
+const WATCHDOG: Duration = Duration::from_secs(30);
+
+/// `main`, built into a directory of its own, which is removed on drop.
+struct Prog {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl Prog {
+    fn build(c: &Codebase) -> Prog {
+        let dir = std::env::temp_dir().join(format!(
+            "alang-net-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prog");
+        build(c, "main", &path).unwrap_or_else(|ds| panic!("{ds:#?}"));
+        Prog { dir, path }
+    }
+
+    /// Runs the program with `ALANG_THREADS=threads`, the leak check and `env`: stdout, stderr,
+    /// the exit code (-1 for a signal) and how long it ran. Past `WATCHDOG` it is killed, and
+    /// stderr says so.
+    fn run(&self, threads: usize, env: &[(&str, &str)]) -> (String, String, i32, Duration) {
+        use std::io::Read;
+        use std::process::Stdio;
+        let start = std::time::Instant::now();
+        let mut child = Command::new(&self.path)
+            .env("ALANG_CHECK_LEAKS", "1")
+            .env("ALANG_THREADS", threads.to_string())
+            .envs(env.iter().copied())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let drain = |mut r: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut v = Vec::new();
+                let _ = r.read_to_end(&mut v);
+                v
+            })
+        };
+        let out = drain(Box::new(child.stdout.take().unwrap()));
+        let err = drain(Box::new(child.stderr.take().unwrap()));
+        let (status, killed) = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break (st, false);
+            }
+            if start.elapsed() > WATCHDOG {
+                let _ = child.kill();
+                break (child.wait().unwrap(), true);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let took = start.elapsed();
+        let mut err = String::from_utf8_lossy(&err.join().unwrap()).into_owned();
+        if killed {
+            err.push_str(&format!("[watchdog: killed after {WATCHDOG:?}]"));
+        }
+        (
+            String::from_utf8_lossy(&out.join().unwrap()).into_owned(),
+            err,
+            status.code().unwrap_or(-1),
+            took,
+        )
+    }
+}
+
+impl Drop for Prog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `native` with extra environment variables, also returning how long the program ran. The
+/// time includes the first launch of a fresh binary, which macOS checks before `main` runs (over
+/// a second under load): bound it from below only, or warm the binary up first (`Prog::run`).
 fn native_with(
     c: &Codebase,
     threads: usize,
     env: &[(&str, &str)],
 ) -> (String, String, i32, Duration) {
-    let d = std::env::temp_dir().join(format!(
-        "alang-net-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&d).unwrap();
-    let out = d.join("prog");
-    build(c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
-    let start = std::time::Instant::now();
-    let o = Command::new(&out)
-        .env("ALANG_CHECK_LEAKS", "1")
-        .env("ALANG_THREADS", threads.to_string())
-        .envs(env.iter().copied())
-        .output()
-        .unwrap();
-    let took = start.elapsed();
-    let _ = std::fs::remove_dir_all(&d);
-    (
-        String::from_utf8_lossy(&o.stdout).into_owned(),
-        String::from_utf8_lossy(&o.stderr).into_owned(),
-        o.status.code().unwrap_or(-1),
-        took,
-    )
+    Prog::build(c).run(threads, env)
 }
 
 fn codebase(src: &str) -> Codebase {
@@ -173,6 +229,11 @@ fn main_showing(e: &str) -> String {
     format!("{ECHO}(def main (fn () (println (show {e}))))")
 }
 
+/// `(def main …)` printing `(show e)`, in both backends alike; returns the output.
+fn shown(e: &str) -> String {
+    same_output(&main_showing(e))
+}
+
 /// Binds `l` to a listener, `c` to a client conn and `sc` to the server side of it.
 const PAIR: &str = "(l (ok (tcp-listen \"127.0.0.1\" 0))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (sc (ok (tcp-accept l)))";
 
@@ -242,9 +303,9 @@ fn connecting_by_name_reaches_a_loopback_listener() {
         eprintln!("skipped: localhost doesn't resolve to 127.0.0.1");
         return;
     }
-    let out = same_output(&main_showing(
+    let out = shown(
         "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (c (tcp-connect \"localhost\" (port-of l))) (sc (ok (tcp-accept l)))) (match c ((Ok x) (match (conn-addrs x) ((Pair a (Pair h p)) (Pair h (eq p (port-of l)))))) ((Err e) (Pair (show e) false))))",
-    ));
+    );
     assert_eq!(out, "(Pair \"127.0.0.1\" true)\n");
 }
 
@@ -253,9 +314,9 @@ fn listening_reports_the_port_and_twice_is_addr_in_use() {
     if !have_clang() {
         return;
     }
-    let out = same_output(&main_showing(
+    let out = shown(
         "(match (tcp-listen \"127.0.0.1\" 0) ((Ok l) (match (listener-addr l) ((Pair h p) (let ((r (match (tcp-listen h p) ((Ok m) \"bound twice\") ((Err e) (show e)))) (u (listener-close l))) (Pair h (Pair (> p 0) r)))))) ((Err e) (Pair (show e) (Pair false \"\"))))",
-    ));
+    );
     assert_eq!(out, "(Pair \"127.0.0.1\" (Pair true \"(AddrInUse)\"))\n");
 }
 
@@ -264,9 +325,9 @@ fn a_closed_listener_says_closed_and_keeps_its_address() {
     if !have_clang() {
         return;
     }
-    let out = same_output(&main_showing(
+    let out = shown(
         "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (listener-close l)) (b (listener-close l)) (r (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e))))) (match (listener-addr l) ((Pair h p) (Pair r (> p 0)))))",
-    ));
+    );
     assert_eq!(out, "(Pair \"(Closed)\" true)\n");
 }
 
@@ -275,9 +336,9 @@ fn a_closed_conn_says_closed() {
     if !have_clang() {
         return;
     }
-    let out = same_output(&main_showing(&format!(
+    let out = shown(&format!(
         "(let ({PAIR} (x (tcp-close c)) (y (tcp-close c)) (r (tcp-read c 10)) (w (tcp-write c #x\"01\")) (h (tcp-shutdown c)) (z (tcp-close sc))) (Pair r (Pair w h)))"
-    )));
+    ));
     assert_eq!(
         out,
         "(Pair (Err (Closed)) (Pair (Err (Closed)) (Err (Closed))))\n"
@@ -289,9 +350,9 @@ fn echo_with_half_close() {
     if !have_clang() {
         return;
     }
-    let out = same_output(&main_showing(
+    let out = shown(
         "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write c #x\"68656c6c6f\"))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
-    ));
+    );
     assert_eq!(out, "(Ok #x\"68656c6c6f\")\n");
 }
 
@@ -300,9 +361,9 @@ fn a_peer_close_reads_as_eof() {
     if !have_clang() {
         return;
     }
-    let out = same_output(&main_showing(
+    let out = shown(
         "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (match (tcp-accept l) ((Ok c) (tcp-close c)) ((Err e) unit))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (tcp-read c 10))))",
-    ));
+    );
     assert_eq!(out, "(Ok #x\"\")\n");
 }
 
@@ -313,9 +374,9 @@ fn a_large_write_parks_and_keeps_its_progress() {
     }
     // 16 MiB is more than a loopback socket buffers (Linux autotunes them to several MiB), so the
     // write parks part-way.
-    let out = same_output(&main_showing(
+    let out = shown(
         "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (count-all (ok (tcp-accept l)) 0)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write c (dbl #x\"61\" 24)))) (h (ok (tcp-shutdown c)))) (await t))))",
-    ));
+    );
     assert_eq!(out, "(Ok 16777216)\n");
 }
 
@@ -329,9 +390,7 @@ fn connecting_to_a_port_nothing_listens_on_is_refused() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let held = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let port = held.local_addr().unwrap().port();
-    let out = same_output(&main_showing(&format!(
-        "(err-of (tcp-connect \"127.0.0.1\" {port}))"
-    )));
+    let out = shown(&format!("(err-of (tcp-connect \"127.0.0.1\" {port}))"));
     assert_eq!(out, "\"(Refused)\"\n");
     drop((held, l));
 }
@@ -420,7 +479,7 @@ fn an_ipv6_listener_reports_its_address() {
 /// A `timeout` around a resolution ends on time (spec §3.3), as in the interpreter: with the
 /// resolver slowed to 3 s, a connect and a lookup by name are withdrawn after 200 ms (the program
 /// times itself: under 1.5 s), the process exits well before the delay (the abandoned pool
-/// requests don't hold it up) and leaks nothing. No real DNS: `localhost` resolves locally, and
+/// requests don't hold it up; measured on a warmed-up binary) and leaks nothing. No real DNS: `localhost` resolves locally, and
 /// the timeout fires while the lookup is still delayed.
 #[test]
 fn a_timeout_withdraws_a_slow_resolution() {
@@ -441,9 +500,13 @@ fn a_timeout_withdraws_a_slow_resolution() {
     )
     .unwrap_or_else(|d| panic!("{d:#?}"));
     assert_eq!(r.stdout, "(Pair (None) (None))\ntrue\n");
+    // The first launch of a fresh binary is checked by macOS before `main` runs, which under
+    // load took 1.5 to 6 s, so it is run once unmeasured. After that the wall clock measures
+    // the run and its exit, which must not wait for the abandoned lookups.
+    let prog = Prog::build(&c);
+    prog.run(1, &[]);
     for threads in [1, 8] {
-        let (out, err, code, took) =
-            native_with(&c, threads, &[("ALANG_TEST_RESOLVE_DELAY_MS", "3000")]);
+        let (out, err, code, took) = prog.run(threads, &[("ALANG_TEST_RESOLVE_DELAY_MS", "3000")]);
         assert_eq!(
             (out.as_str(), err.as_str(), code),
             (r.stdout.as_str(), "", 0),
@@ -530,11 +593,6 @@ fn a_deadlock_after_an_abandoned_lookup_is_reported() {
 
 // Busy, close and cancel, drop-closes (plan Task 4, Task 2 cases 5 to 9). Where one task must be
 // parked before another acts, the other sleeps 50 ms first or waits on a chan (plan A24).
-
-/// `(def main …)` printing `(show e)`, in both backends alike; returns the output.
-fn shown(e: &str) -> String {
-    same_output(&main_showing(e))
-}
 
 #[test]
 fn a_second_reader_is_busy_but_a_writer_is_not() {

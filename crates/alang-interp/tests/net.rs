@@ -484,10 +484,11 @@ fn a_name_resolves_off_the_scheduler() {
 /// A lookup that finds every resolver slot taken waits for one instead of resolving on the
 /// scheduler's thread, so a `timeout` still withdraws it on time. One slot (the hidden
 /// `max_resolvers` hook), a 3 s resolver and two concurrent lookups under `(timeout 200 …)`:
-/// one holds the slot, the other waits for it, and both end after 200 ms.
+/// one holds the slot, the other waits for it, and both end after 200 ms, as the program
+/// measures it (the virtual clock follows real time while a lookup waits).
 #[test]
 fn a_lookup_at_the_resolver_cap_waits_and_is_cancellable() {
-    let src = "(scope (fn (s) (let ((a (spawn s (fn () (timeout 200 (fn () (match (net-resolve \"localhost\") ((Ok xs) 1) ((Err e) 2))))))) (b (timeout 200 (fn () (match (net-resolve \"localhost\") ((Ok xs) 1) ((Err e) 2)))))) (Pair (await a) b))))";
+    let src = "(let ((t0 (now-ms)) (r (scope (fn (s) (let ((a (spawn s (fn () (timeout 200 (fn () (match (net-resolve \"localhost\") ((Ok xs) 1) ((Err e) 2))))))) (b (timeout 200 (fn () (match (net-resolve \"localhost\") ((Ok xs) 1) ((Err e) 2)))))) (Pair (await a) b))))) (d (- (now-ms) t0))) (Pair r (< d 1500)))";
     let c = Codebase::open_in_memory().unwrap();
     for seed in 0..5 {
         let cfg = Config {
@@ -495,7 +496,6 @@ fn a_lookup_at_the_resolver_cap_waits_and_is_cancellable() {
             max_resolvers: Some(1),
             ..cfg(seed)
         };
-        let start = std::time::Instant::now();
         let v = match eval(&c, src, &cfg)
             .unwrap_or_else(|ds| panic!("{ds:#?}"))
             .outcome
@@ -503,8 +503,37 @@ fn a_lookup_at_the_resolver_cap_waits_and_is_cancellable() {
             EvalOutcome::Value(v) => v,
             o => panic!("seed {seed}: {o:?}"),
         };
-        let took = start.elapsed();
-        assert_eq!(v, "(Pair (None) (None))", "seed {seed}");
-        assert!(took < Duration::from_millis(1500), "seed {seed}: {took:?}");
+        assert_eq!(v, "(Pair (Pair (None) (None)) true)", "seed {seed}");
+    }
+}
+
+/// A queued lookup runs once the slot frees up: with one slot and a 200 ms resolver, two
+/// concurrent lookups both succeed, one after the other: about 400 ms, where side by side they
+/// would take about 200. The bound is 300 ms because the program's clock follows real time only
+/// while a task waits (plan A18), so the moments both tasks are runnable between the lookups
+/// don't count (about 25 ms on Linux).
+#[test]
+fn a_queued_lookup_runs_when_a_slot_frees_up() {
+    use std::net::ToSocketAddrs;
+    if ("localhost", 0u16).to_socket_addrs().is_err() {
+        eprintln!("skipped: localhost doesn't resolve");
+        return;
+    }
+    let src = "(let ((t0 (now-ms)) (r (scope (fn (s) (let ((a (spawn s (fn () (match (net-resolve \"localhost\") ((Ok xs) true) ((Err e) false))))) (b (match (net-resolve \"localhost\") ((Ok xs) true) ((Err e) false)))) (Pair (await a) b))))) (d (- (now-ms) t0))) (Pair r (>= d 300)))";
+    let c = Codebase::open_in_memory().unwrap();
+    for seed in 0..5 {
+        let cfg = Config {
+            resolve_delay_ms: 200,
+            max_resolvers: Some(1),
+            ..cfg(seed)
+        };
+        let v = match eval(&c, src, &cfg)
+            .unwrap_or_else(|ds| panic!("{ds:#?}"))
+            .outcome
+        {
+            EvalOutcome::Value(v) => v,
+            o => panic!("seed {seed}: {o:?}"),
+        };
+        assert_eq!(v, "(Pair (Pair true true) true)", "seed {seed}");
     }
 }

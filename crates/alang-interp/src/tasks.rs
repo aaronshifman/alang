@@ -30,7 +30,8 @@ pub(crate) enum Key {
     /// A socket (`Heap.socks` id) becoming readable or writable (N4 plan A18). Accept waits on
     /// `Read`; a connect in progress on `Write`.
     Sock(u32, Dir),
-    /// A name resolution running on its own thread for this task (`Task.resolving`).
+    /// A name resolution for this task, running on its own thread or queued for a resolver
+    /// slot (`Task.resolving`).
     Resolve(TaskId),
 }
 
@@ -202,8 +203,9 @@ pub(crate) struct Task {
     pub connecting: Option<Connecting>,
     /// How much of a parked `tcp-write`'s bytes are sent (plan A15).
     pub write_off: Option<usize>,
-    /// A name resolution in progress on its own thread (parked on `Key::Resolve`). Unwinding
-    /// drops it: the thread finishes and its result is discarded.
+    /// A name resolution in progress, running on its own thread or queued for a resolver slot
+    /// (parked on `Key::Resolve`). Unwinding drops it: a running thread finishes and its result
+    /// is discarded.
     pub resolving: Option<Resolving>,
 }
 

@@ -2268,21 +2268,30 @@ impl Machine<'_, '_, '_> {
             return None;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let (name, delay, counter) = (host.to_string(), self.resolve_delay_ms, live.clone());
+        /// Frees its resolver slot when dropped: when the thread ends, even by a panic, or
+        /// with the closure if the thread can't start.
+        struct Slot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let (name, delay, slot) = (host.to_string(), self.resolve_delay_ms, Slot(live));
         let spawned = std::thread::Builder::new()
             .name("alang-resolve".into())
             .spawn(move || {
+                let _slot = slot;
                 if delay > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
                 let r = net::resolve(&name);
-                counter.fetch_sub(1, SeqCst);
+                drop(_slot);
                 let _ = tx.send(r); // the task may have given up
             });
         if spawned.is_err() {
-            // The OS has no thread to spare. Waiting for one could wait forever (nothing in
-            // this run frees an OS thread), so this one lookup blocks the run instead.
-            live.fetch_sub(1, SeqCst);
+            // The OS has no thread to spare (the slot was freed with the closure). Waiting for
+            // one could wait forever (nothing in this run frees an OS thread), so this one
+            // lookup blocks the run instead.
             return Some(net::resolve(host));
         }
         self.task_mut().resolving = Some(Resolving::Running { rx, got: None });

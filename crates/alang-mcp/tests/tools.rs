@@ -242,12 +242,10 @@ fn do_and_cond_get_a_hint_until_they_exist() {
     let ds = f
         .call("eval", json!({ "expr": "(cond ((< 1 2) 1) (else 2))" }))
         .unwrap_err();
-    let h: Vec<_> = ds.iter().map(|d| d.hint.as_deref()).collect();
-    assert!(
-        h.contains(&Some(
-            "alang has no `cond` yet: nest ifs, (if C1 E1 (if C2 E2 E3))"
-        )),
-        "{ds:#?}"
+    assert_eq!(ds[0].code, "resolve.unknown_var");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some("alang has no `cond` yet: nest ifs, (if C1 E1 (if C2 E2 E3))")
     );
 }
 

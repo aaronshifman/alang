@@ -380,6 +380,41 @@ pub(crate) fn refuse_locked_rename(conn: &Connection, kind: Kind, name: &str) ->
     Ok(())
 }
 
+/// `spec.locked` for renaming or moving the definition `name` while a lock names it: a locked
+/// spec row `name/…`, or a locked assumption that `name` is total. The lock would follow the
+/// definition off `name`, which could then be defined again without it (review R2).
+pub(crate) fn refuse_locked_target_rename(conn: &Connection, name: &str) -> DbResult<()> {
+    // Only rows that exist move; a drifted lock whose row is gone stays where it is.
+    let mut rows = Vec::new();
+    for (k, n, _) in rows_for(conn, name)? {
+        if get_lock(conn, k, &n)?.is_none() {
+            continue;
+        }
+        match k {
+            Kind::Spec => rows.push(n),
+            Kind::Assumption => rows.push(format!("(assume-total {n})")),
+            _ => {}
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        "spec.locked",
+        format!(
+            "`{name}` has locked properties ({}), and renaming it would move them off the name \
+             they were locked under",
+            quoted(&rows)
+        ),
+    )
+    .at_path(&alang_syntax::AstPath::root(name))
+    .hint(format!(
+        "a lock holds a human's intent for the name `{name}`, and only `alang unlock` (CLI) \
+         releases it: ask a human to unlock it first, or define the new name alongside `{name}` \
+         and leave `{name}` in place"
+    )))
+}
+
 /// How a diagnostic names the locked thing: a law is itself locked; a spec has locked properties.
 fn subject(kind: Kind, owner: &str) -> String {
     if kind == Kind::Law {

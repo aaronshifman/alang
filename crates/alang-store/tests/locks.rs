@@ -138,15 +138,33 @@ fn locked_properties_cannot_change_or_go() {
     c.update("id", "(def id (fn (xs) (Nil)))").unwrap();
 }
 
+/// A lock pins a human's intent to a name: renaming its definition would carry the lock off
+/// that name, which could then be defined again without it (review R2).
 #[test]
-fn locks_follow_a_renamed_definition() {
+fn renaming_a_definition_with_locked_properties_is_refused() {
     let mut c = cb();
     c.lock("id").unwrap();
+    let before = c.locks().unwrap();
+    let ds = c.rename(Kind::Term, "id", "same").unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert!(
+        ds[0].message.contains("`id/ok`") && ds[0].message.contains("`id/same`"),
+        "{}",
+        ds[0].message
+    );
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains("alang unlock") && hint.contains("alongside"),
+        "{hint}"
+    );
+    // Nothing moved: the lock still names `id`, and `same` is not bound.
+    assert_eq!(c.locks().unwrap(), before);
+    assert!(c.view("id").is_ok());
+    assert!(c.view("same").is_err());
+    // Once a human unlocks it, the rename goes through.
+    c.unlock("id").unwrap();
     c.rename(Kind::Term, "id", "same").unwrap();
-    let ls = c.locks().unwrap();
-    let names: Vec<&str> = ls.iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(names, ["same/ok", "same/same"]);
-    assert!(ls.iter().all(|l| l.state == LockState::Locked), "{ls:?}");
+    assert!(c.view("same").is_ok());
 }
 
 fn drift_todo(c: &Codebase) -> Vec<String> {
@@ -303,19 +321,6 @@ fn approved_source_names_its_own_spec_not_one_with_the_same_body() {
     c.lock("id").unwrap();
     let src = approved(&c, "id/same");
     assert!(src.contains("(spec id "), "{src}");
-}
-
-#[test]
-fn approved_source_follows_a_renamed_implementation() {
-    let mut c = cb();
-    c.lock("id").unwrap();
-    c.rename(Kind::Term, "id", "ident").unwrap();
-    let src = approved(&c, "ident/same");
-    assert!(
-        src.contains("(spec ident ") && src.contains("(ident xs)"),
-        "{src}"
-    );
-    assert!(!src.contains("(id "), "{src}");
 }
 
 #[test]

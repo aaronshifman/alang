@@ -308,6 +308,84 @@ fn rename_terms_and_types() {
     );
 }
 
+/// A definition with locked properties is not renamed: the locks would move off the name a
+/// human locked, which could then be defined again without them (review R2).
+#[test]
+fn rename_refuses_a_definition_with_locked_properties() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def k (fn (x) (* x x)))\n(spec k : (-> Int Int) (prop nonneg (fn (x) (>= (k x) 0))))"}),
+    );
+    f.w.call_blocking(|st| {
+        st.cb.lock("k").map_err(|d| vec![d])?;
+        Ok(Value::Null)
+    })
+    .unwrap();
+    let ds = f
+        .call("rename", json!({"old": "k", "new": "k-old"}))
+        .unwrap_err();
+    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert!(ds[0].message.contains("`k/nonneg`"), "{}", ds[0].message);
+    assert!(
+        ds[0]
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("alang unlock")),
+        "{ds:?}"
+    );
+    assert_eq!(f.err("view", json!({"name": "k-old"})), "store.not_found");
+    let v = f.ok("view", json!({"name": "k"}));
+    assert_eq!(v["spec"]["locks"][0]["property"], "k/nonneg", "{v}");
+}
+
+#[test]
+fn rename_respects_kind() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": format!("{LIST}\n(def one 1)\n(spec one : Int (prop p (fn () (eq one 1))))")}),
+    );
+    // A kind that disagrees with the name is not quietly replaced by the guessed one.
+    assert_eq!(
+        f.err(
+            "rename",
+            json!({"old": "one", "new": "Uno", "kind": "data"})
+        ),
+        "store.not_found"
+    );
+    // Specs, laws and assumptions are not renamed here: they move with their definition.
+    for kind in ["spec", "law", "assumption"] {
+        let ds = f
+            .call("rename", json!({"old": "one", "new": "uno", "kind": kind}))
+            .unwrap_err();
+        assert_eq!(ds[0].code, "mcp.bad_params", "{kind}: {ds:?}");
+        assert!(ds[0].message.contains(kind), "{}", ds[0].message);
+    }
+    assert_eq!(
+        f.err(
+            "rename",
+            json!({"old": "one", "new": "uno", "kind": "nope"})
+        ),
+        "mcp.bad_params"
+    );
+    assert!(f.call("view", json!({"name": "uno"})).is_err());
+    assert_eq!(
+        f.ok(
+            "rename",
+            json!({"old": "one", "new": "uno", "kind": "term"})
+        ),
+        json!({})
+    );
+    assert_eq!(
+        f.ok(
+            "rename",
+            json!({"old": "List", "new": "Seq", "kind": "data"})
+        ),
+        json!({})
+    );
+}
+
 #[test]
 fn build_runs_natively() {
     if alang_llvm::find_clang().is_none() {

@@ -160,6 +160,10 @@ pub struct RenameParams {
     /// The new name, of the same kind as `old` (capitalised for a data type, not for a
     /// definition). Hashes don't change; sources that mention `old` are rewritten.
     pub new: String,
+    /// `term`, `data` or `effect`: what `old` is. Optional; by default it comes from `old`'s
+    /// last segment, as above.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -1247,18 +1251,41 @@ pub fn history(st: &mut State, p: HistoryParams) -> Reply {
 }
 
 pub fn rename(st: &mut State, p: RenameParams) -> Reply {
-    let kind = if alang_syntax::is_ctor_name(&p.old) {
+    let kind = match p.kind.as_deref() {
+        Some("term") => Kind::Term,
+        Some("data") => Kind::Data,
+        Some("effect") => Kind::Effect,
+        Some(k @ ("spec" | "law" | "assumption")) => {
+            return Err(one(Diagnostic::new("mcp.bad_params", format!("rename does not rename a {k}"))
+                .hint("specs and assumptions move with the definition they name: rename the definition (kind term); laws move with rename_namespace")));
+        }
+        Some(k) => {
+            return Err(one(Diagnostic::new(
+                "mcp.bad_params",
+                format!("unknown kind `{k}`"),
+            )
+            .hint(
+                "kind is `term`, `data` or `effect`, or left out to take it from the name",
+            )));
+        }
+        None => guessed_kind(st, &p.old),
+    };
+    st.cb.rename(kind, &p.old, &p.new)?;
+    st.changed();
+    Ok(json!({}))
+}
+
+/// The kind `rename` takes from a name without one given: see [`RenameParams::old`].
+fn guessed_kind(st: &State, old: &str) -> Kind {
+    if alang_syntax::is_ctor_name(old) {
         // An effect's name is capitalised too; the stored kind tells it from a data type.
-        match st.cb.view(&p.old) {
+        match st.cb.view(old) {
             Ok(v) if v.item.kind == Kind::Effect => Kind::Effect,
             _ => Kind::Data,
         }
     } else {
         Kind::Term
-    };
-    st.cb.rename(kind, &p.old, &p.new)?;
-    st.changed();
-    Ok(json!({}))
+    }
 }
 
 pub fn rename_namespace(st: &mut State, p: RenameNamespaceParams) -> Reply {

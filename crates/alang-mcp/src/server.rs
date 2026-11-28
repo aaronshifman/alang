@@ -275,7 +275,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Rename a data type, effect or definition. The kind comes from the name's last segment: capitalised (`geo.Shape`) is a data type or an effect, anything else a definition. A data type can only be renamed within its namespace (its constructors live there); use `rename_namespace` to move it. An effect may move: its operations move with it. Hashes do not change; stored sources that mention the old name are rewritten. A renamed definition's spec properties move with it, locks included. Laws are not renamed here; they move with `rename_namespace`. Result: {}.", one_at_a_time!()),
+        description = concat!("Rename a data type, effect or definition. The kind is `kind` (`term`, `data` or `effect`) if given, else it comes from the name's last segment: capitalised (`geo.Shape`) is a data type or an effect, anything else a definition. A data type can only be renamed within its namespace (its constructors live there); use `rename_namespace` to move it. An effect may move: its operations move with it. Hashes do not change; stored sources that mention the old name are rewritten. A renamed definition's spec properties move with it; one with locked properties or a locked assumption is refused (`spec.locked`): a human must unlock it first, or define the new name alongside it. Laws are not renamed here; they move with `rename_namespace`. Result: {}.", one_at_a_time!()),
         input_schema = schema::<tools::RenameParams>()
     )]
     async fn rename(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -283,7 +283,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Move a whole namespace: every name in namespace OLD (at any depth) becomes `NEW.…`, data types with their constructors, specs and laws included. Hashes do not change; stored sources that mention them are rewritten. Locked spec properties move with their definition; a locked law in it refuses the whole move with `spec.locked`. Result: {\"moved\": [{\"kind\", \"old\", \"new\"}]}.", one_at_a_time!()),
+        description = concat!("Move a whole namespace: every name in namespace OLD (at any depth) becomes `NEW.…`, data types with their constructors, specs and laws included. Hashes do not change; stored sources that mention them are rewritten. A locked law in it, or a definition with locked properties or a locked assumption, refuses the whole move with `spec.locked`. Result: {\"moved\": [{\"kind\", \"old\", \"new\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::RenameNamespaceParams>()
     )]
     async fn rename_namespace(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

@@ -986,44 +986,29 @@ fn drift(c: &Codebase) -> Vec<String> {
         .collect()
 }
 
+/// As `rename` refuses a definition with locked properties, so does moving its namespace: the
+/// locks would leave the names a human locked (review R2).
 #[test]
-fn rename_namespace_carries_a_locked_spec_with_its_definition() {
+fn rename_namespace_refuses_while_a_spec_in_it_is_locked() {
     let mut c = cb();
     c.define(TWICE).unwrap();
     c.lock("geo.twice").unwrap();
-    // As `rename` carries a definition's spec locks, so does moving its namespace.
-    c.rename_namespace("geo", "shapes").unwrap();
-    let ls = c.locks().unwrap();
-    let names: Vec<&str> = ls.iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(names, ["shapes.twice/even"]);
-    assert_eq!(ls[0].state, LockState::Locked);
-    assert_eq!(c.lock_state(Kind::Spec, "geo.twice/even").unwrap(), None);
-    let v = c
-        .lock_view(Kind::Spec, "shapes.twice/even")
-        .unwrap()
-        .unwrap();
-    assert_eq!(v.state, LockState::Locked);
-    let approved = v.approved_source.unwrap();
-    assert!(approved.contains("shapes.twice"), "{approved}");
-    assert!(!approved.contains("geo."), "{approved}");
-    // The unchanged spec is accepted; a real change is still refused.
-    c.update(
-        "shapes.twice",
-        "(namespace shapes)\n(spec twice : (-> Int Int) (prop even (fn (x) (eq (% (twice x) 2) 0))))",
-    )
-    .unwrap();
-    let ds = c
-        .update(
-            "shapes.twice",
-            "(namespace shapes)\n(spec twice : (-> Int Int) (prop even (fn (x) true)))",
-        )
-        .unwrap_err();
+    let before = snapshot(&c);
+    let locks_before = c.locks().unwrap();
+    let ds = c.rename_namespace("geo", "shapes").unwrap_err();
     assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
-    assert_eq!(
-        c.lock_state(Kind::Spec, "shapes.twice/even").unwrap(),
-        Some(LockState::Locked)
+    assert!(
+        ds[0].message.contains("`geo.twice/even`"),
+        "{}",
+        ds[0].message
     );
+    assert_eq!(snapshot(&c), before);
+    assert_eq!(c.locks().unwrap(), locks_before);
     assert!(drift(&c).is_empty(), "{:?}", c.todo());
+    // Once a human unlocks it, the namespace moves.
+    c.unlock("geo.twice").unwrap();
+    c.rename_namespace("geo", "shapes").unwrap();
+    assert!(c.view("shapes.twice").is_ok());
 }
 
 #[test]
@@ -1053,8 +1038,16 @@ fn a_locked_law_keeps_a_locked_spec_from_moving_too() {
     let before = snapshot(&c);
     let locks_before = c.locks().unwrap();
     let ds = c.rename_namespace("geo", "num").unwrap_err();
-    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
-    assert!(ds[0].message.contains("geo.twice-pos"), "{}", ds[0].message);
+    // Both locks refuse the move, each with its own diagnostic.
+    assert!(ds.iter().all(|d| d.code == "spec.locked"), "{ds:?}");
+    assert!(
+        ds.iter().any(|d| d.message.contains("geo.twice-pos")),
+        "{ds:?}"
+    );
+    assert!(
+        ds.iter().any(|d| d.message.contains("geo.twice/even")),
+        "{ds:?}"
+    );
     assert_eq!(snapshot(&c), before);
     assert_eq!(c.locks().unwrap(), locks_before);
 }

@@ -405,10 +405,18 @@ fn locks_adequacy_and_drift_work_in_a_namespace() {
     let law = c.lock_view(Kind::Law, "geo.sort-keeps").unwrap().unwrap();
     assert_eq!(law.state, LockState::Locked);
 
-    // A locked law isn't renamed, so it keeps its whole namespace put.
+    // A locked law isn't renamed, nor a definition with locked properties, so either keeps
+    // the whole namespace put.
     let ds = c.rename_namespace("geo", "shapes").unwrap_err();
-    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
-    assert!(ds[0].message.contains("geo.sort-keeps"), "{ds:?}");
+    assert!(ds.iter().all(|d| d.code == "spec.locked"), "{ds:?}");
+    assert!(
+        ds.iter().any(|d| d.message.contains("geo.sort-keeps")),
+        "{ds:?}"
+    );
+    assert!(
+        ds.iter().any(|d| d.message.contains("geo.sort/sorted")),
+        "{ds:?}"
+    );
     assert!(c.view("geo.sort").is_ok());
     assert_eq!(
         c.rename(Kind::Law, "geo.sort-keeps", "geo.keeps")
@@ -416,22 +424,16 @@ fn locks_adequacy_and_drift_work_in_a_namespace() {
             .code,
         "spec.locked"
     );
-    // Once a human unlocks the law, the namespace moves, and the spec's (drifted) lock follows
-    // its definition, as a rename carries it.
+    // Once a human unlocks both, the namespace moves.
     c.unlock("geo.sort-keeps").unwrap();
+    assert_eq!(
+        c.rename_namespace("geo", "shapes").unwrap_err()[0].code,
+        "spec.locked"
+    );
+    c.unlock("geo.sort").unwrap();
     c.rename_namespace("geo", "shapes").unwrap();
     assert!(c.view("shapes.sort").is_ok());
-    let names: Vec<String> = c.locks().unwrap().into_iter().map(|l| l.name).collect();
-    assert_eq!(names, ["shapes.sort/sorted"]);
-    let v = c
-        .lock_view(Kind::Spec, "shapes.sort/sorted")
-        .unwrap()
-        .unwrap();
-    assert_eq!(v.state, LockState::Drifted);
-    assert_eq!(v.moved_helpers, ["shapes.sorted?"]);
-    let approved = v.approved_source.unwrap();
-    assert!(approved.contains("shapes.sorted?"), "{approved}");
-    assert!(!approved.contains("geo."), "{approved}");
+    assert!(c.locks().unwrap().is_empty());
 }
 
 /// A mutant of an `(assume-total …)`ed definition carries the claim: re-affirming it is what

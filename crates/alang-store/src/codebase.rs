@@ -24,8 +24,8 @@ use crate::hash::Hash;
 use crate::hir::{HData, HDef};
 use crate::libs::{all_libs, refuse_mount_overlap, refuse_read_only, refuse_read_only_in};
 use crate::locks::{
-    lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename, rename_lock,
-    set_lock_source,
+    lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename,
+    refuse_locked_target_rename, rename_lock, set_lock_source,
 };
 use crate::notes;
 use crate::props::{
@@ -2012,6 +2012,9 @@ impl Codebase {
             refuse_read_only(&self.conn, n).map_err(one)?;
         }
         refuse_locked_rename(&self.conn, kind, old).map_err(one)?;
+        if kind == Kind::Term {
+            refuse_locked_target_rename(&self.conn, old).map_err(one)?;
+        }
         let valid = is_valid_symbol(new)
             && match kind {
                 Kind::Term => is_var_name(new) && !Env::new().builtins.contains_key(new),
@@ -2293,14 +2296,17 @@ impl Codebase {
                 format!("nothing is in the namespace `{old}`"),
             )));
         }
-        // As a batch of `rename`s: a locked law is never renamed, so it keeps the whole
-        // namespace put (checked before anything is written). A moved definition's locked spec
-        // rows move with it, and a drifted lock whose row is gone stays where it is.
+        // As a batch of `rename`s: a locked law is never renamed, nor a definition with locked
+        // spec rows or a locked assumption, so either keeps the whole namespace put (checked
+        // before anything is written).
         let mut locked = Vec::new();
         for (kind, from, _, _) in &moves {
-            if *kind == Kind::Law
-                && let Err(d) = refuse_locked_rename(&tx, *kind, from)
-            {
+            let refused = match kind {
+                Kind::Law => refuse_locked_rename(&tx, *kind, from),
+                Kind::Term => refuse_locked_target_rename(&tx, from),
+                _ => Ok(()),
+            };
+            if let Err(d) = refused {
                 locked.push(d);
             }
         }
@@ -2955,7 +2961,8 @@ mod tests {
                  (law k (fn (x) (eq (f x) x)))",
             )
             .unwrap();
-            c.lock("geo.f").unwrap();
+            // Only `q` is locked: a live locked row would refuse the rename (review R2).
+            c.lock("geo.f/q").unwrap();
             c.lock("geo.k").unwrap();
             set_name(&c.conn, Kind::Spec, "geo.f/q", None, "test").unwrap();
             set_name(&c.conn, Kind::Law, "geo.k", None, "test").unwrap();
@@ -2977,10 +2984,7 @@ mod tests {
         let mut c = open();
         c.rename_namespace("geo", "shapes").unwrap();
         assert_eq!(gone(&c), before);
-        assert_eq!(
-            c.lock_state(Kind::Spec, "shapes.f/p").unwrap(),
-            Some(LockState::Locked)
-        );
+        assert!(c.view("shapes.f").is_ok());
     }
 
     /// A law moving onto a name that only a stale lock (its row gone) still holds doesn't

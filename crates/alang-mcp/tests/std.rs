@@ -119,12 +119,25 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          rest) that the original gives at once",
     ),
     (
+        "http.internal.parse-absolute",
+        "lib.std.http.internal.parse-absolute/body/fn-body/arm[1]/rhs/let-body/else/then/let-body/scrutinee/arg[0]/then/arg[0]",
+        "- a\n+ rest",
+        "equivalent: a is a prefix of rest (the bytes before the first / or ?), so the substring \
+         of rest that drops a's final ':' is the same as a's",
+    ),
+    (
         "http.internal.step",
-        "lib.std.http.internal.step/body/fn-body/arm[0]/rhs/let-body/arm[1]/rhs/let-body/arm[5]/rhs/arm[2]/rhs/else/cond/arg[0]/arg[0]",
+        "lib.std.http.internal.step/body/fn-body/arm[0]/rhs/let-body/arm[0]/rhs/arm[2]/rhs/let-body/else/arm[1]/rhs/arm[0]/rhs/else/arm[1]/rhs/arg[0]/arg[0]",
+        "- hd\n+ old",
+        "equivalent: the parser's HEAD flag is read only in the head (framing); once a body \
+         phase starts, nothing reads it again",
+    ),
+    (
+        "http.internal.step",
+        "lib.std.http.internal.step/body/fn-body/arm[0]/rhs/let-body/arm[1]/rhs/let-body/arm[5]/rhs/arm[2]/rhs/else/cond/cond/cond/arg[0]",
         "- l\n+ buf",
-        "equivalent: buf starts with the trailer line l, so header finds the same first ':' when l \
-         has one (and the same name); when l has none, the first ':' of buf lies past l's \\n, \
-         which header refuses in a name, so both are None",
+        "equivalent: buf starts with the trailer line l, which is not empty here (an empty line \
+         ended the trailers before), so both start with the same byte: folded? agrees",
     ),
     (
         "http.response-parser",
@@ -224,6 +237,32 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
 /// behaviour, say) is mutated under both, and a mutant survives when some run left it alive and
 /// no run killed it.
 const LAW_TARGETS: &[(&str, &str)] = &[
+    (
+        "http.internal.parser-examples-hold",
+        "http.internal.chunk-size",
+    ),
+    (
+        "http.internal.parser-examples-hold",
+        "http.internal.drop-cr",
+    ),
+    ("http.internal.parser-examples-hold", "http.internal.eof"),
+    ("http.internal.parser-examples-hold", "http.internal.fields"),
+    ("http.internal.parser-examples-hold", "http.internal.finish"),
+    (
+        "http.internal.parser-examples-hold",
+        "http.internal.framing",
+    ),
+    (
+        "http.internal.parser-examples-hold",
+        "http.internal.headers",
+    ),
+    (
+        "http.internal.parser-examples-hold",
+        "http.internal.parse-head",
+    ),
+    ("http.internal.parser-examples-hold", "http.internal.run"),
+    ("http.internal.parser-examples-hold", "http.internal.sized"),
+    ("http.internal.parser-examples-hold", "http.internal.step"),
     ("http.internal.parser-agrees", "http.internal.chunk-size"),
     ("http.internal.parser-agrees", "http.internal.drop-cr"),
     ("http.internal.parser-agrees", "http.internal.eof"),
@@ -235,6 +274,17 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.parser-agrees", "http.internal.run"),
     ("http.internal.parser-agrees", "http.internal.sized"),
     ("http.internal.parser-agrees", "http.internal.step"),
+    ("http.internal.url-examples", "http.internal.authority"),
+    ("http.internal.url-examples", "http.internal.has-scheme"),
+    ("http.internal.url-examples", "http.internal.host-port"),
+    ("http.internal.url-examples", "http.internal.make-url"),
+    ("http.internal.url-examples", "http.internal.merge"),
+    ("http.internal.url-examples", "http.internal.normalized"),
+    ("http.internal.url-examples", "http.internal.parse-absolute"),
+    ("http.internal.url-examples", "http.internal.remove-dots"),
+    ("http.internal.url-examples", "http.internal.resolve-from"),
+    ("http.internal.url-examples", "http.internal.split-target"),
+    ("http.internal.url-examples", "http.internal.target"),
     ("http.internal.urls-agree", "http.internal.authority"),
     ("http.internal.urls-agree", "http.internal.has-scheme"),
     ("http.internal.urls-agree", "http.internal.host-port"),

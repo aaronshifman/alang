@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @0cba135115ad05e3362b9e612960157cbbb420167225b085c1e1304954fb3760.0
-An incremental response parser's state. Make one with response-parser and feed it with parse-response; its fields are internal (the head limit, the bytes held, where it is). A parser is a value: feeding one chunk gives a new step and leaves the old parser as it was.
+## #1 2026-11-25T00:00:00Z @07112cd7afe6663fd25a3aecf735cbc3a699d38c1bcd5521877570c440df590f.0
+An incremental response parser's state. Make one with response-parser and feed it with parse-response; its fields are internal (the head limit, the bytes held, where it is). A parser built by hand with the HttpParser constructor is not supported: its limits and invariants are response-parser's. A parser is a value: feeding one chunk gives a new step and leaves the old parser as it was.

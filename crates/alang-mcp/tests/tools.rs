@@ -151,6 +151,39 @@ fn eval_reports_stderr_only_when_written() {
     assert!(r.get("stderr").is_none(), "{r}");
 }
 
+/// A printed value is bounded as captured output is: past `MAX_VALUE` bytes it is cut, with a
+/// marker giving the full length (review R4).
+#[test]
+fn eval_bounds_the_printed_value() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": format!("{LIST}\n(def build (fn (n acc) (if (eq n 0) acc (build (- n 1) (Cons n acc)))))")}),
+    );
+    let r = f.ok("eval", json!({"expr": "(build 200000 (Nil))"}));
+    let v = r["value"].as_str().unwrap();
+    assert!(v.starts_with("(Cons 1 (Cons 2 "), "{}", &v[..40]);
+    let marker = v.rfind("…[value truncated: ").expect("a marker");
+    assert!(marker <= tools::MAX_VALUE + 1, "{marker}");
+    let tail = &v[marker..];
+    let total: usize = tail
+        .split(" bytes in all")
+        .next()
+        .and_then(|t| t.rsplit(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{tail}"));
+    assert!(total > 2 * tools::MAX_VALUE, "{tail}");
+    assert!(
+        tail.contains(&format!("{} more bytes", total - (marker - 1))),
+        "{tail}"
+    );
+    // A small value is untouched.
+    assert_eq!(
+        f.ok("eval", json!({"expr": "(build 2 (Nil))"}))["value"],
+        "(Cons 1 (Cons 2 (Nil)))"
+    );
+}
+
 #[test]
 fn eval_returns_value_type_and_output() {
     let f = fx();

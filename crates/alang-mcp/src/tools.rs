@@ -1096,13 +1096,33 @@ fn prepare(
     Ok((prepared, seed))
 }
 
+/// The most bytes of a printed value an `eval` reply holds, as for captured output (R4).
+pub const MAX_VALUE: usize = 1 << 20;
+
+/// `v`, or its first `MAX_VALUE` bytes (to a char boundary) and a marker with its full length.
+fn bounded_value(v: &str) -> String {
+    if v.len() <= MAX_VALUE {
+        return v.to_string();
+    }
+    let mut kept = MAX_VALUE;
+    while !v.is_char_boundary(kept) {
+        kept -= 1;
+    }
+    format!(
+        "{}\n…[value truncated: {} more bytes, {} bytes in all]",
+        &v[..kept],
+        v.len() - kept,
+        v.len()
+    )
+}
+
 fn eval_json(e: &Evaluated, seed: Option<u64>) -> Value {
     let mut out = json!({ "type": e.type_text, "stdout": e.stdout });
     if !e.stderr.is_empty() {
         out["stderr"] = json!(e.stderr);
     }
     match &e.outcome {
-        EvalOutcome::Value(v) => out["value"] = json!(v),
+        EvalOutcome::Value(v) => out["value"] = json!(bounded_value(v)),
         EvalOutcome::Exited(n) => out["exit_code"] = json!(n),
     }
     if let Some(s) = seed {

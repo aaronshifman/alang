@@ -722,7 +722,6 @@ pub(crate) fn member_at(r: &Row, at: usize) -> rusqlite::Result<MemberRef> {
     })
 }
 
-/// The `checks` columns after the key, in the order [`check_at`] reads them.
 /// What a `checks` row's `complete` column holds for a complete exhaustive pass: the evidence
 /// version that wrote it. Any other non-zero value is a claim an older alang made and is read
 /// as `false` (bounded), so the next exhaustive check re-runs it. Bump it whenever what
@@ -732,6 +731,7 @@ pub(crate) fn member_at(r: &Row, at: usize) -> rusqlite::Result<MemberRef> {
 /// only edge cases are enumerated, was marked complete. 2: only finite domains are complete.
 pub(crate) const COMPLETE_VERSION: i64 = 2;
 
+/// The `checks` columns after the key, in the order [`check_at`] reads them.
 pub(crate) const CHECK_FIELDS: &str =
     "status, trials, seed, counterexample, fault, discarded, evidence, bound, complete";
 

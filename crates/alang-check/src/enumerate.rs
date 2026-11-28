@@ -179,6 +179,8 @@ pub struct Enumerator<'g> {
     lasts: RefCell<HashMap<Ty, Option<u32>>>,
     /// `covered` results, by type.
     covered: RefCell<HashMap<Ty, bool>>,
+    /// Set when `covered` hit `MAX_DEPTH`, which makes its answer depend on where it started.
+    covered_cut: Cell<bool>,
     /// Set when `last` hit `MAX_DEPTH`, which makes its answer depend on where it started.
     cut: Cell<bool>,
     limit: usize,
@@ -197,6 +199,7 @@ impl<'g> Enumerator<'g> {
             made: Cell::new(0),
             lasts: RefCell::default(),
             covered: RefCell::default(),
+            covered_cut: Cell::new(false),
             cut: Cell::new(false),
             limit,
         }
@@ -233,8 +236,8 @@ impl<'g> Enumerator<'g> {
     /// (`Unit`, `Bool` and data types built from them). Never for `Float` and `Char`, of which
     /// only edge cases and [`ALPHABET`] are listed, nor any type holding them; never for a
     /// data type with a constructor that cannot be generated (one holding a function, say), nor
-    /// for arrays, of which at most the empty one is listed when the elements are finite in
-    /// number. Only a run over covered types may claim `complete`.
+    /// for arrays, which have values of every size, or, when no element can be generated, only
+    /// the empty one listed. Only a run over covered types may claim `complete`.
     pub fn covers(&self, t: &Ty) -> bool {
         self.covered(&ints(t), &mut Vec::new())
     }
@@ -246,13 +249,19 @@ impl<'g> Enumerator<'g> {
             "Unit" | "Bool" => true,
             "Float" | "Char" | "Int" | "String" | "Bytes" | "Array" => false,
             _ => {
-                // A cycle or a deep path means values of every size: not covered by any scope.
-                if stack.contains(t) || stack.len() >= MAX_DEPTH {
+                // A cycle means values of every size: not covered by any scope. A path past
+                // the depth limit is taken to be one too, which is safe.
+                if stack.contains(t) {
+                    return false;
+                }
+                if stack.len() >= MAX_DEPTH {
+                    self.covered_cut.set(true);
                     return false;
                 }
                 if let Some(c) = self.covered.borrow().get(t) {
                     return *c;
                 }
+                let outer_cut = self.covered_cut.replace(false);
                 stack.push(t.clone());
                 let c = self.generator.all_usable(t)
                     && self
@@ -261,9 +270,13 @@ impl<'g> Enumerator<'g> {
                         .iter()
                         .all(|(_, fields)| fields.iter().all(|f| self.covered(f, stack)));
                 stack.pop();
-                // A `false` from the stack only ever makes this answer `false` too, which is
-                // safe to keep: it never claims a value was listed.
-                self.covered.borrow_mut().insert(t.clone(), c);
+                // A `false` from a cycle holds wherever the walk started (the type is on the
+                // cycle), so it is kept; one from the depth cut depends on the start, so it is
+                // not (as in `last`).
+                if c || !self.covered_cut.get() {
+                    self.covered.borrow_mut().insert(t.clone(), c);
+                }
+                self.covered_cut.set(self.covered_cut.get() || outer_cut);
                 c
             }
         }
@@ -871,6 +884,26 @@ mod tests {
         for t in [Ty::int(), Ty::string(), list(Ty::bool())] {
             assert!(!en.covers(&t), "{t:?}");
         }
+    }
+
+    /// A type first reached past the depth limit is not marked uncovered for good: asked as a
+    /// root, its own path is short enough.
+    #[test]
+    fn covers_does_not_keep_an_answer_cut_by_the_depth_limit() {
+        let mut src = String::new();
+        for i in 0..40 {
+            src += &format!("(data D{i} (M{i} D{}))\n", i + 1);
+        }
+        src += "(data D40 (Z))";
+        let e = env(&src);
+        let tys = [con("D0"), con("D20")];
+        let g = Gen::new(&e, &AnyData, &tys);
+        let en = Enumerator::new(&g);
+        assert!(
+            !en.covers(&con("D0")),
+            "past the limit is taken as uncovered"
+        );
+        assert!(en.covers(&con("D20")));
     }
 
     #[test]

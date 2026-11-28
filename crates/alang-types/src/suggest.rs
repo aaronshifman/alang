@@ -2,7 +2,8 @@
 
 use alang_syntax::last_segment;
 
-/// The closest candidate by edit distance, if it is at most 2 and less than `name`'s length.
+/// The closest candidate by edit distance (a swap of two adjacent chars is one edit), if it is
+/// at most 2, less than `name`'s length, and at most half of it.
 /// A namespaced candidate is also compared by its last segment, so `aera` finds `geo.area`.
 /// Ties go to the first candidate.
 pub fn suggest<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {

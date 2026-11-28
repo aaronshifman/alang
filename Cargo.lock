@@ -64,6 +64,7 @@ dependencies = [
  "alang-store",
  "alang-syntax",
  "alang-types",
+ "blake3",
 ]
 
 [[package]]

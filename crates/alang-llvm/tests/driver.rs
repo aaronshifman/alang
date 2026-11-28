@@ -22,6 +22,19 @@ fn clang_failures_and_overrides() {
     };
     let dir = std::env::temp_dir().join(format!("alang-driver-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let cache = dir.join("cache");
+    // SAFETY: this test binary runs this one test, on one thread.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", &cache) };
+    let cached = || -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(cache.join("alang"))
+            .map(|r| {
+                r.map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
 
     // Invalid IR: clang's own error comes back as build.link_failed, and no build dir is left.
     let d = compile("this is not LLVM IR", &dir.join("p")).unwrap_err();
@@ -32,6 +45,26 @@ fn clang_failures_and_overrides() {
     );
     assert!(d.hint.is_some());
     assert_eq!(leftovers(), Vec::<std::path::PathBuf>::new());
+
+    // The runtime compiled into the cache once, and later builds reuse it.
+    let objs = cached();
+    assert_eq!(objs.len(), 1, "{objs:?}");
+    assert!(
+        objs[0].starts_with("runtime-") && objs[0].ends_with(".o"),
+        "{objs:?}"
+    );
+    let first = std::fs::metadata(cache.join("alang").join(&objs[0]))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let d = compile("this is not LLVM IR either", &dir.join("p")).unwrap_err();
+    assert_eq!(d.code, "build.link_failed");
+    assert_eq!(cached(), objs);
+    let again = std::fs::metadata(cache.join("alang").join(&objs[0]))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(first, again);
 
     // ALANG_CLANG overrides PATH.
     let fake = dir.join("fake-clang");
@@ -48,6 +81,8 @@ fn clang_failures_and_overrides() {
     assert_eq!(d.code, "build.link_failed");
     assert!(d.message.contains("fake clang says no"), "{d:?}");
     assert_eq!(leftovers(), Vec::<std::path::PathBuf>::new());
+    // A clang that rejects the runtime leaves nothing in the cache.
+    assert_eq!(cached(), objs);
 
     // An ALANG_CLANG that is not a file means no clang, not a fallback to PATH.
     unsafe { std::env::set_var("ALANG_CLANG", dir.join("missing")) };
@@ -58,6 +93,7 @@ fn clang_failures_and_overrides() {
     );
 
     unsafe { std::env::remove_var("ALANG_CLANG") };
+    unsafe { std::env::remove_var("XDG_CACHE_HOME") };
     assert_eq!(find_clang(), Some(clang));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -45,7 +45,8 @@ pub fn compile(ll: &str, out: &Path) -> Result<(), Diagnostic> {
 }
 
 /// Compiles `ll` with the runtime into the executable `out`. `sanitize` = `thread` or `address`
-/// builds with that sanitizer (`-fsanitize=…`, `-g`, `-O1`); any other value is ignored.
+/// builds with that sanitizer (`-fsanitize=…`, `-g`, `-O1`); any other value is ignored. The
+/// runtime is compiled once per source, flags and clang into the per-user cache (`cache_dir`).
 pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), Diagnostic> {
     let sanitize = sanitize.filter(|k| matches!(*k, "thread" | "address"));
     let mut flags: Vec<String> = match sanitize {
@@ -69,16 +70,7 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
     let io = |e: std::io::Error| Diagnostic::new("internal", format!("build directory: {e}"));
     std::fs::create_dir_all(&dir.0).map_err(io)?;
     std::fs::write(dir.0.join("app.ll"), ll).map_err(io)?;
-    std::fs::write(dir.0.join("runtime.c"), RUNTIME_C).map_err(io)?;
-    let run = |extra: &[&str]| -> Result<Output, Diagnostic> {
-        let mut cmd = Command::new(&clang);
-        cmd.args(&flags)
-            .arg("-w")
-            .arg(dir.0.join("app.ll"))
-            .arg(dir.0.join("runtime.c"))
-            .arg("-o")
-            .arg(out)
-            .args(extra);
+    let invoke = |cmd: &mut Command| -> Result<Output, Diagnostic> {
         cmd.output().map_err(|e| {
             Diagnostic::new(
                 "build.link_failed",
@@ -87,8 +79,28 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
             .hint("check that clang is installed and runnable, or set ALANG_CLANG")
         })
     };
+    let runtime = match cached_runtime(&clang, &flags, &invoke)? {
+        Some(obj) => obj,
+        None => {
+            let src = dir.0.join("runtime.c");
+            std::fs::write(&src, RUNTIME_C).map_err(io)?;
+            src
+        }
+    };
+    let run = |extra: &[&str]| -> Result<Output, Diagnostic> {
+        invoke(
+            Command::new(&clang)
+                .args(&flags)
+                .arg("-w")
+                .arg(dir.0.join("app.ll"))
+                .arg(&runtime)
+                .arg("-o")
+                .arg(out)
+                .args(extra),
+        )
+    };
     // Sanitizer runtimes don't link statically.
-    let mut o = if cfg!(target_os = "linux") && sanitize.is_some() {
+    let o = if cfg!(target_os = "linux") && sanitize.is_some() {
         run(&["-lpthread", "-lm"])?
     } else if cfg!(target_os = "linux") {
         // A static binary runs anywhere; not every system has static libc, so fall back.
@@ -102,8 +114,13 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
     if o.status.success() {
         return Ok(());
     }
+    Err(clang_failed(&clang, o))
+}
+
+/// clang's failure as `build.link_failed`, with (the first 64 KiB of) its stderr.
+fn clang_failed(clang: &Path, mut o: Output) -> Diagnostic {
     o.stderr.truncate(64 * 1024);
-    Err(Diagnostic::new(
+    Diagnostic::new(
         "build.link_failed",
         format!(
             "clang failed to compile or link the program:\n{}",
@@ -113,5 +130,87 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
     .hint(format!(
         "clang is `{}`; it needs LLVM 17 or newer and a working C toolchain (set ALANG_CLANG to use another)",
         clang.display()
-    )))
+    ))
+}
+
+/// The per-user cache directory for compiled runtimes: `$XDG_CACHE_HOME/alang`, else
+/// `$HOME/.cache/alang`. Per-user rather than the shared temp dir, so no one else can plant an
+/// object there.
+fn cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
+    Some(base.join("alang"))
+}
+
+/// The runtime compiled to an object with `flags` by `clang`, from the cache, compiling it into
+/// the cache on a miss. The key covers the runtime's source, the flags and the clang binary
+/// (path, size and modification time), so an edit to any of them is a miss. `None` (the caller
+/// compiles `runtime.c` with the program instead) when there is no usable cache directory; a
+/// runtime clang rejects is clang's error.
+fn cached_runtime(
+    clang: &Path,
+    flags: &[String],
+    invoke: &dyn Fn(&mut Command) -> Result<Output, Diagnostic>,
+) -> Result<Option<PathBuf>, Diagnostic> {
+    let Some(dir) = cache_dir() else {
+        return Ok(None);
+    };
+    let mut key = blake3::Hasher::new();
+    key.update(RUNTIME_C.as_bytes());
+    for f in flags {
+        key.update(f.as_bytes()).update(b"\0");
+    }
+    key.update(clang.as_os_str().as_encoded_bytes());
+    if let Ok(m) = std::fs::metadata(clang) {
+        key.update(&m.len().to_le_bytes());
+        if let Ok(t) = m.modified().and_then(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map_err(std::io::Error::other)
+        }) {
+            key.update(&t.as_nanos().to_le_bytes());
+        }
+    }
+    let obj = dir.join(format!("runtime-{}.o", &key.finalize().to_hex()[..32]));
+    if obj.is_file() {
+        return Ok(Some(obj));
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Ok(None);
+    }
+    // Compile under a name of our own and rename it into place, so concurrent builds never see
+    // a half-written object.
+    let n = BUILD.fetch_add(1, Ordering::SeqCst);
+    let tmp = dir.join(format!("runtime-{}-{n}.tmp", std::process::id()));
+    let src = dir.join(format!("runtime-{}-{n}.c", std::process::id()));
+    if std::fs::write(&src, RUNTIME_C).is_err() {
+        return Ok(None);
+    }
+    let o = invoke(
+        Command::new(clang)
+            .args(flags)
+            .arg("-w")
+            .arg("-c")
+            .arg(&src)
+            .arg("-o")
+            .arg(&tmp),
+    );
+    let _ = std::fs::remove_file(&src);
+    let o = match o {
+        Ok(o) => o,
+        Err(d) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(d);
+        }
+    };
+    if !o.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(clang_failed(clang, o));
+    }
+    if std::fs::rename(&tmp, &obj).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(None);
+    }
+    Ok(Some(obj))
 }

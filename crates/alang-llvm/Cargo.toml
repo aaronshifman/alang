@@ -9,6 +9,7 @@ alang-lower = { path = "../alang-lower" }
 alang-store = { path = "../alang-store" }
 alang-syntax = { path = "../alang-syntax" }
 alang-types = { path = "../alang-types" }
+blake3 = "1"
 
 [dev-dependencies]
 alang-interp = { path = "../alang-interp" }

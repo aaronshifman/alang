@@ -77,7 +77,7 @@ impl Pool {
             "mcp.busy",
             format!("{waiting} runs are already waiting for one of the {max} eval slots"),
         )
-        .hint("retry once some of the pending eval or check calls have replied"))
+        .hint("retry once some of the pending eval, check or debug calls have replied"))
     }
 
     pub fn slots(&self) -> &Slots {

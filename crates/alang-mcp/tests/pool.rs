@@ -297,13 +297,18 @@ fn a_queued_eval_cancelled_before_its_turn_never_runs() {
     first.join().unwrap().0.unwrap();
 }
 
-/// Past `max_queued` runs waiting for a slot, a new eval, check or debug run is refused with
-/// `mcp.busy`
-/// rather than holding another thread (and, for a check, a snapshot of the image) (review R5).
+/// Past `max_queued` runs waiting for a slot, a new eval, check or debug run (a start, or a step
+/// or eval in a session opened earlier) is refused with `mcp.busy` rather than holding another
+/// thread (and, for a check, a snapshot of the image) (review R5). The refused session lives on.
 #[test]
 fn a_full_queue_refuses_new_runs_with_busy() {
     let f = fx(1);
     let n = alang_mcp::pool::max_queued(1);
+    // A session opened before the queue fills: its steps and evals are runs too.
+    let r = f
+        .call("debug_start", json!({"expr": "(+ 1 (+ 2 3))"}))
+        .unwrap();
+    let id = r["session"].as_u64().unwrap_or_else(|| panic!("{r}"));
     let first = f.spawn("eval", slow("1", 3000));
     f.running(1);
     let h = Halt::new();
@@ -315,6 +320,11 @@ fn a_full_queue_refuses_new_runs_with_busy() {
         ("eval", json!({"expr": "1"})),
         ("check", json!({})),
         ("debug_start", json!({"expr": "1"})),
+        ("debug_step", json!({"session": id, "mode": "step"})),
+        (
+            "debug_eval",
+            json!({"session": id, "frame": 0, "expr": "1"}),
+        ),
     ] {
         let ds = f.call(tool, input).unwrap_err();
         assert_eq!(ds[0].code, "mcp.busy", "{tool}: {ds:#?}");
@@ -342,6 +352,18 @@ fn a_full_queue_refuses_new_runs_with_busy() {
         }
     };
     assert_eq!(r.unwrap()["value"], "2");
+    // The session was refused, not ended: it still steps and evaluates.
+    let s = f
+        .call("debug_step", json!({"session": id, "mode": "step"}))
+        .unwrap();
+    assert!(s["location"].is_object(), "{s}");
+    let v = f
+        .call(
+            "debug_eval",
+            json!({"session": id, "frame": 0, "expr": "(+ 2 2)"}),
+        )
+        .unwrap();
+    assert_eq!(v["value"], "4", "{v}");
 }
 
 #[test]

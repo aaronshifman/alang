@@ -415,3 +415,68 @@ fn bad_read_sizes_fault() {
         assert_eq!(fault_with(ECHO, &src, &cfg(0)), "net.bad_size", "{n}");
     }
 }
+
+/// A `timeout` around a resolution ends on time (spec §3.3): the resolver thread is slowed to
+/// 3 s, and both a connect and a lookup by name are withdrawn after 200 ms. No real DNS:
+/// `localhost` resolves locally, and the timeout fires before the lookup starts.
+#[test]
+fn a_timeout_withdraws_a_slow_resolution() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(ECHO).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let src = "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (p (port-of l)) (a (timeout 200 (fn () (match (tcp-connect \"localhost\" p) ((Ok x) true) ((Err e) false))))) (b (timeout 200 (fn () (match (net-resolve \"localhost\") ((Ok xs) (array-length xs)) ((Err e) -1)))))) (Pair a b))";
+    for seed in 0..5 {
+        let cfg = Config {
+            resolve_delay_ms: 3000,
+            ..cfg(seed)
+        };
+        let start = std::time::Instant::now();
+        let v = match eval(&c, src, &cfg)
+            .unwrap_or_else(|ds| panic!("{ds:#?}"))
+            .outcome
+        {
+            EvalOutcome::Value(v) => v,
+            o => panic!("seed {seed}: {o:?}"),
+        };
+        let took = start.elapsed();
+        assert_eq!(v, "(Pair (None) (None))", "seed {seed}");
+        assert!(took < Duration::from_millis(1500), "seed {seed}: {took:?}");
+    } // The delay is real: a lookup given time to finish waits it out.
+    let cfg = Config {
+        resolve_delay_ms: 300,
+        ..cfg(0)
+    };
+    let start = std::time::Instant::now();
+    let src =
+        "(timeout 5000 (fn () (match (net-resolve \"localhost\") ((Ok xs) true) ((Err e) true))))";
+    let v = match eval(&c, src, &cfg)
+        .unwrap_or_else(|ds| panic!("{ds:#?}"))
+        .outcome
+    {
+        EvalOutcome::Value(v) => v,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(v, "(Some true)");
+    assert!(
+        start.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// Without the delay, a name resolves on its thread and the task picks the result up.
+#[test]
+fn a_name_resolves_off_the_scheduler() {
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = ("localhost", 0u16).to_socket_addrs() else {
+        eprintln!("skipped: localhost doesn't resolve");
+        return;
+    };
+    let want: Vec<String> = addrs.map(|a| format!("\"{}\"", a.ip())).collect();
+    for seed in 0..5 {
+        assert_eq!(
+            value_with("", "(net-resolve \"localhost\")", seed),
+            format!("(Ok (array {}))", want.join(" ")),
+            "seed {seed}"
+        );
+    }
+}

@@ -30,6 +30,8 @@ pub(crate) enum Key {
     /// A socket (`Heap.socks` id) becoming readable or writable (N4 plan A18). Accept waits on
     /// `Read`; a connect in progress on `Write`.
     Sock(u32, Dir),
+    /// A name resolution running on its own thread for this task (`Task.resolving`).
+    Resolve(TaskId),
 }
 
 /// Which readiness a socket waiter needs.
@@ -200,6 +202,33 @@ pub(crate) struct Task {
     pub connecting: Option<Connecting>,
     /// How much of a parked `tcp-write`'s bytes are sent (plan A15).
     pub write_off: Option<usize>,
+    /// A name resolution in progress on its own thread (parked on `Key::Resolve`). Unwinding
+    /// drops it: the thread finishes and its result is discarded.
+    pub resolving: Option<Resolving>,
+}
+
+/// A resolution's thread, and its result once the scheduler has taken it off the channel.
+pub(crate) struct Resolving {
+    pub rx: std::sync::mpsc::Receiver<Result<Vec<std::net::IpAddr>, crate::net::NetErr>>,
+    pub got: Option<Result<Vec<std::net::IpAddr>, crate::net::NetErr>>,
+}
+
+impl Resolving {
+    /// Whether the result has arrived (taking it off the channel). A thread that ended without
+    /// sending counts as HostNotFound.
+    pub fn ready(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        if self.got.is_none() {
+            match self.rx.try_recv() {
+                Ok(r) => self.got = Some(r),
+                Err(TryRecvError::Disconnected) => {
+                    self.got = Some(Err(crate::net::NetErr::HostNotFound))
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        self.got.is_some()
+    }
 }
 
 /// A `tcp-connect` parked while its socket connects.
@@ -232,6 +261,7 @@ impl Task {
             pending_drops: Vec::new(),
             connecting: None,
             write_off: None,
+            resolving: None,
         }
     }
 }

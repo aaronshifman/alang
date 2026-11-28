@@ -3042,6 +3042,8 @@ typedef struct Req {
     struct sockaddr_storage *addrs; size_t naddrs; /* RESOLVE (err -2: HostNotFound) */
     Lock lock;                                 /* guards `done`; the task re-takes it after a wake */
     int done;                                  /* performed: the task may go on */
+    int abandoned;                             /* RESOLVE: its task was cancelled and left; the
+                                                * pool thread frees it (pool_resolve) */
     Task *t;
     struct Req *next;
 } Req;
@@ -3157,6 +3159,12 @@ static void req_list_dir(Req *r) {
 /* getaddrinfo with Rust's ToSocketAddrs hints (plan A9): results in resolver order, without
  * deduplication, ports and scope ids cleared. An error or zero results is err -2 (HostNotFound). */
 static void req_resolve(Req *r) {
+    const char *d = getenv("ALANG_TEST_RESOLVE_DELAY_MS"); /* tests: a slow resolver */
+    long ms = d ? strtol(d, NULL, 10) : 0;
+    if (ms > 0) {
+        struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    }
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
@@ -3207,6 +3215,14 @@ static void *pool_main(void *arg) {
         pthread_mutex_unlock(&pool_mx);
         req_perform(r);
         lock(&r->lock); /* the task has switched out, or is spinning to re-check (A15) */
+        if (r->abandoned) { /* a cancelled resolution: nobody waits, and the request is ours */
+            unlock(&r->lock);
+            free(r->addrs);
+            free((char *)r->path);
+            free(r);
+            pending_done();
+            continue;
+        }
         r->done = 1;
         wake(r->t); /* under r->lock, which the task takes before it leaves (B6) */
         unlock(&r->lock); /* `r` may be gone from here on: it lives on the task's stack */
@@ -3231,7 +3247,8 @@ static void pool_start(void) {
 /* Runs `r` on the pool and parks until it is done. `r` lives on the task's stack, so the wait is
  * not cancellable (plan B7): the request runs to completion. Then, if a cancellation is pending,
  * what the request allocated is freed and the task unwinds (spec 6.1: its result is discarded). */
-static void pool_run(Req *r, const char *what, int32_t fid) {
+/* Queues `r` for the pool, which counts in `pending` until it is done; returns holding r->lock. */
+static void pool_submit(Req *r) {
     pthread_once(&pool_once, pool_start);
     r->t = cur_task();
     atomic_fetch_add(&pending, 1);
@@ -3242,6 +3259,9 @@ static void pool_run(Req *r, const char *what, int32_t fid) {
     pool_tail = r;
     pthread_cond_signal(&pool_cv);
     pthread_mutex_unlock(&pool_mx);
+}
+static void pool_run(Req *r, const char *what, int32_t fid) {
+    pool_submit(r);
     while (!r->done) { /* a wake before `done` is spurious (a cancellation) */
         park(&r->lock, what, fid);
         lock(&r->lock);
@@ -3255,6 +3275,47 @@ static void pool_run(Req *r, const char *what, int32_t fid) {
         free(r->addrs);
         raise_cancel(me);
     }
+}
+/* Resolves `host` on the pool (N4 plan A9), cancellably, unlike the file requests (spec §3.3: a
+ * `timeout` around a connect to a slow name must end on time). The request is malloc'd and owns a
+ * copy of the host, so a cancelled task can leave at once: under r->lock it marks the request
+ * abandoned and unwinds, and the pool thread frees the request and its result when getaddrinfo
+ * returns (it still calls pending_done, so the wait counts as pending until then). An abandoned
+ * request in flight at exit holds no alang object: run_to_end waits for tasks only, and the leak
+ * check counts alang objects and sockets. 0 with the addresses in `*out` (the caller frees them),
+ * or -2 for HostNotFound. */
+static int pool_resolve(const char *host, const char *what, int32_t fid, struct sockaddr_storage **out, size_t *n) {
+    Req *r = calloc(1, sizeof *r);
+    char *h = strdup(host);
+    if (!r || !h) OOM(fid);
+    r->kind = REQ_RESOLVE;
+    r->path = h;
+    pool_submit(r);
+    while (!r->done) {
+        park(&r->lock, what, fid);
+        lock(&r->lock);
+        Task *me = cur_task();
+        if (!r->done && cancel_pending(me)) {
+            r->abandoned = 1; /* from here on the pool thread owns `r` */
+            unlock(&r->lock);
+            raise_cancel(me);
+        }
+    }
+    unlock(&r->lock); /* done: the pool thread no longer touches `r` */
+    int oom = r->oom, err = r->err;
+    *out = r->addrs;
+    *n = r->naddrs;
+    free(h);
+    free(r);
+    Task *me = cur_task();
+    if (oom || err || cancel_pending(me)) {
+        free(*out);
+        *out = NULL;
+        if (oom) OOM(fid);
+        if (err) return -2;
+        raise_cancel(me);
+    }
+    return 0;
 }
 
 W rt_p_read_line(int32_t fid, W u) {
@@ -3651,9 +3712,9 @@ W rt_p_random_seed(int32_t fid, W u) {
  * machine.rs's net_prim). Names resolve on the IO pool (REQ_RESOLVE); a task waiting on a socket
  * parks, and the poller thread below wakes it.
  *
- * Resolution is a pool request, so it can't be cancelled (plan B7): getaddrinfo runs to the end,
- * and a cancellation is honoured only after it returns. A `timeout` around a connect to a name
- * whose DNS lookup hangs overruns by the lookup's time. IP literals never reach the pool. */
+ * Resolution is a pool request, but unlike the file requests (plan B7) a cancellation withdraws it
+ * at once (pool_resolve): a `timeout` around a connect to a name whose lookup hangs ends on time.
+ * IP literals and malformed hosts never reach the pool. */
 
 /* ---- the poller (N4 plan A5) -----------------------------------------------------------
  * One thread, kqueue on macOS and epoll on Linux, with one-shot interest. An event's udata is
@@ -4017,8 +4078,9 @@ static int malformed_host(Str *h) {
     return 0;
 }
 /* Resolves `h` (plan A9) into a malloc'd array (`*out`, which the caller frees): an IP literal to
- * itself, any other host on the IO pool. 0, or -2 for HostNotFound. Ports are 0. */
-static int resolve_host(int32_t fid, Str *h, struct sockaddr_storage **out, size_t *n) {
+ * itself, any other host on the IO pool (cancellably: pool_resolve). 0, or -2 for HostNotFound.
+ * Ports are 0. `what` is the builtin, for deadlock reports. */
+static int resolve_host(int32_t fid, Str *h, const char *what, struct sockaddr_storage **out, size_t *n) {
     if (malformed_host(h)) return -2;
     struct sockaddr_storage a;
     memset(&a, 0, sizeof a);
@@ -4027,13 +4089,7 @@ static int resolve_host(int32_t fid, Str *h, struct sockaddr_storage **out, size
     } else if (inet_pton(AF_INET6, h->b, &((struct sockaddr_in6 *)&a)->sin6_addr) == 1) {
         a.ss_family = AF_INET6;
     } else {
-        Req r = { .kind = REQ_RESOLVE, .path = h->b };
-        pool_run(&r, "net-resolve", fid);
-        if (r.oom) { free(r.addrs); OOM(fid); }
-        if (r.err) return -2;
-        *out = r.addrs;
-        *n = r.naddrs;
-        return 0;
+        return pool_resolve(h->b, what, fid, out, n);
     }
     *out = malloc(sizeof a);
     if (!*out) OOM(fid);
@@ -4085,7 +4141,7 @@ W rt_p_net_resolve(int32_t fid, W h) {
     Str *host = want_str(fid, h);
     struct sockaddr_storage *v __attribute__((cleanup(free_addrs))) = NULL;
     size_t n = 0;
-    int e = resolve_host(fid, host, &v, &n);
+    int e = resolve_host(fid, host, "net-resolve", &v, &n);
     if (e) return net_err(fid, e);
     W a = mk_array(fid, (int64_t)n);
     char ip[48];
@@ -4099,7 +4155,7 @@ W rt_p_tcp_listen(int32_t fid, W h, W p) {
     int port = want_port(fid, p);
     struct sockaddr_storage *v __attribute__((cleanup(free_addrs))) = NULL;
     size_t n = 0;
-    int e = resolve_host(fid, host, &v, &n);
+    int e = resolve_host(fid, host, "tcp-listen", &v, &n);
     if (e) return net_err(fid, e);
     struct sockaddr_storage a = v[0], local;
     sa_set_port(&a, port);
@@ -4258,7 +4314,7 @@ W rt_p_tcp_connect(int32_t fid, W h, W p) {
     pthread_once(&ponce, poller_start);
     struct sockaddr_storage *v __attribute__((cleanup(free_addrs))) = NULL;
     size_t n = 0;
-    int last = resolve_host(fid, host, &v, &n);
+    int last = resolve_host(fid, host, "tcp-connect", &v, &n);
     if (last) return net_err(fid, last);
     last = -2;
     for (size_t i = 0; i < n; i++) {

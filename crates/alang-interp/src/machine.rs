@@ -438,6 +438,10 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     /// The socket keys some task has parked on and that no wake has cleared yet, in order
     /// (N4 plan A18). Entries may be stale; `schedule` drops them as it meets them.
     pub(crate) sock_keys: BTreeSet<Key>,
+    /// The tasks parked on a name resolution (`Key::Resolve`), in order. Entries may be stale.
+    pub(crate) resolve_waits: BTreeSet<TaskId>,
+    /// `Config.resolve_delay_ms`.
+    pub(crate) resolve_delay_ms: u64,
     /// When `schedule` last polled the sockets without waiting (it does so at most once per
     /// millisecond).
     pub(crate) last_net_poll: Option<std::time::Instant>,
@@ -520,6 +524,8 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             max_tasks: config.max_tasks,
             max_sockets: config.max_sockets,
             sock_keys: BTreeSet::new(),
+            resolve_waits: BTreeSet::new(),
+            resolve_delay_ms: config.resolve_delay_ms,
             last_net_poll: None,
             liveness: HashMap::new(),
             next_serial: 0,
@@ -1964,7 +1970,10 @@ impl Machine<'_, '_, '_> {
         let v = match p {
             NetResolve => {
                 let host = self.str(a[0])?.to_string();
-                let r = net::resolve(&host).map(|ips| {
+                let Some(r) = self.resolve(&host) else {
+                    return Ok(self.park_resolve("net-resolve"));
+                };
+                let r = r.map(|ips| {
                     let xs = ips
                         .into_iter()
                         .map(|ip| self.string(net::ip_text(ip)))
@@ -1976,9 +1985,10 @@ impl Machine<'_, '_, '_> {
             TcpListen => {
                 let host = self.str(a[0])?.to_string();
                 let port = self.port(a[1])?;
-                let ips = match net::resolve(&host) {
-                    Ok(ips) => ips,
-                    Err(e) => return Ok(PrimResult::Yield(self.net_result(Err(e)))),
+                let ips = match self.resolve(&host) {
+                    None => return Ok(self.park_resolve("tcp-listen")),
+                    Some(Ok(ips)) => ips,
+                    Some(Err(e)) => return Ok(PrimResult::Yield(self.net_result(Err(e)))),
                 };
                 // The limit is checked just before a socket is made: a bad host is still
                 // HostNotFound at the limit.
@@ -2157,13 +2167,14 @@ impl Machine<'_, '_, '_> {
                     }
                 }
             }
-            None => match net::resolve(&host) {
-                Ok(ips) => {
+            None => match self.resolve(&host) {
+                None => return Ok(self.park_resolve("tcp-connect")),
+                Some(Ok(ips)) => {
                     // Reversed: the next address to try is last.
                     let addrs = ips.into_iter().rev().map(|ip| SocketAddr::new(ip, port));
                     (addrs.collect(), None)
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     let w = self.net_result(Err(e));
                     return Ok(PrimResult::Yield(w));
                 }
@@ -2196,6 +2207,42 @@ impl Machine<'_, '_, '_> {
         let e = last.unwrap_or(NetErr::HostNotFound);
         let w = self.net_result(Err(e));
         Ok(PrimResult::Yield(w))
+    }
+
+    /// Resolves `host` (plan A9) without blocking the scheduler. A malformed host (A7) or an IP
+    /// literal resolves at once; any other name on a thread of its own, the task parking on
+    /// `Key::Resolve` meanwhile, so a cancellation (a `timeout`) withdraws it at once (spec §3.3).
+    /// `None`: wait (`park_resolve`); the statement runs again once the result has arrived.
+    fn resolve(&mut self, host: &str) -> Option<Result<Vec<std::net::IpAddr>, NetErr>> {
+        if let Some(r) = self.task_mut().resolving.as_mut() {
+            if !r.ready() {
+                return None; // a spurious wake
+            }
+            return self.task_mut().resolving.take().and_then(|r| r.got);
+        }
+        if net::malformed_host(host) || host.parse::<std::net::IpAddr>().is_ok() {
+            return Some(net::resolve(host));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (name, delay) = (host.to_string(), self.resolve_delay_ms);
+        let spawned = std::thread::Builder::new()
+            .name("alang-resolve".into())
+            .spawn(move || {
+                if delay > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                let _ = tx.send(net::resolve(&name)); // the task may have given up
+            });
+        if spawned.is_err() {
+            return Some(net::resolve(host)); // no thread to spare: resolve here
+        }
+        self.task_mut().resolving = Some(crate::tasks::Resolving { rx, got: None });
+        None
+    }
+
+    /// Parks the current task until its resolution's result arrives (`resolve`).
+    fn park_resolve(&self, what: &'static str) -> PrimResult {
+        PrimResult::Park(Wait::Retry(Key::Resolve(self.cur), what))
     }
 
     /// The prelude's NetError for `e` (plan A1).

@@ -74,6 +74,9 @@ impl Machine<'_, '_, '_> {
         if matches!(key, Key::Sock(..)) {
             self.sock_keys.insert(key);
         }
+        if let Key::Resolve(t) = key {
+            self.resolve_waits.insert(t);
+        }
         if key != Key::Timer {
             self.waiters.entry(key).or_default().push(self.cur);
         }
@@ -116,6 +119,9 @@ impl Machine<'_, '_, '_> {
     pub(crate) fn wake(&mut self, key: Key) {
         if matches!(key, Key::Sock(..)) {
             self.sock_keys.remove(&key);
+        }
+        if let Key::Resolve(t) = key {
+            self.resolve_waits.remove(&t);
         }
         for t in self.waiters.remove(&key).unwrap_or_default() {
             if matches!(self.tasks[t as usize].state, State::Parked(w) if w.key() == key) {
@@ -184,11 +190,14 @@ impl Machine<'_, '_, '_> {
     /// While a task waits on a socket (N4 plan A18), the sockets are polled: without waiting
     /// when some task can run, otherwise in slices of at most 50 ms until a timer is due, the
     /// run is halted or its deadline passes. Waiting on the network is not a deadlock, and the
-    /// virtual clock follows real time meanwhile (`Clock::net_tick`).
+    /// virtual clock follows real time meanwhile (`Clock::net_tick`). A name resolution in
+    /// progress (`Key::Resolve`) is a network wait too; its thread can't wake a poll, so the
+    /// slices are then at most 5 ms.
     pub(crate) fn schedule(&mut self) -> Result<(), Fault> {
         loop {
             let socks = self.sock_waits_waking_closed();
-            let net = !socks.is_empty();
+            let resolving = self.resolving();
+            let net = !socks.is_empty() || resolving;
             self.clock.net_tick(net);
             // Polling on every switch would slow yield-heavy code: at most once per ms.
             let due = self
@@ -223,7 +232,7 @@ impl Machine<'_, '_, '_> {
                 let slice = next
                     .map(|at| at.saturating_sub(self.clock.now()))
                     .unwrap_or(50)
-                    .min(50)
+                    .min(if resolving { 5 } else { 50 })
                     .min(left);
                 self.budget.poll()?;
                 self.poll_net(&socks, slice)?;
@@ -272,10 +281,36 @@ impl Machine<'_, '_, '_> {
         fds
     }
 
-    /// Polls `fds` for up to `ms` and wakes the ready ones. `ms = 0` checks without waiting.
+    /// Whether a task waits on a name resolution, dropping stale entries (the task stopped
+    /// waiting: it was cancelled, or a spurious wake re-ran it).
+    fn resolving(&mut self) -> bool {
+        let tasks = &self.tasks;
+        self.resolve_waits.retain(|&t| {
+            matches!(tasks[t as usize].state, State::Parked(w) if w.key() == Key::Resolve(t))
+                && tasks[t as usize].resolving.is_some()
+        });
+        !self.resolve_waits.is_empty()
+    }
+
+    /// Wakes the tasks whose resolutions have their result.
+    fn wake_resolved(&mut self) {
+        let waits: Vec<TaskId> = self.resolve_waits.iter().copied().collect();
+        for t in waits {
+            if self.tasks[t as usize]
+                .resolving
+                .as_mut()
+                .is_some_and(|r| r.ready())
+            {
+                self.wake(Key::Resolve(t));
+            }
+        }
+    }
+
+    /// Polls `fds` for up to `ms` and wakes the ready ones, then the finished resolutions.
+    /// `ms = 0` checks without waiting; with no descriptor, it sleeps.
     fn poll_net(&mut self, fds: &[(RawFd, Key)], ms: u64) -> Result<(), Fault> {
         self.last_net_poll = Some(std::time::Instant::now());
-        if fds.is_empty() {
+        if fds.is_empty() && self.resolve_waits.is_empty() {
             return Ok(());
         }
         let mut pfds: Vec<libc::pollfd> = fds
@@ -304,6 +339,7 @@ impl Machine<'_, '_, '_> {
                 self.wake(key);
             }
         }
+        self.wake_resolved();
         Ok(())
     }
 

@@ -42,6 +42,10 @@ pub struct Config {
     /// The most sockets open at once, counting connects in progress (N4 plan A19). Past it,
     /// the run faults with `eval.too_many_sockets`.
     pub max_sockets: usize,
+    /// Tests only: each name resolution sleeps this long first, on its own thread, standing in
+    /// for a slow resolver.
+    #[doc(hidden)]
+    pub resolve_delay_ms: u64,
 }
 
 impl Default for Config {
@@ -61,6 +65,7 @@ impl Default for Config {
             halt: None,
             splice: false,
             max_sockets: 1024,
+            resolve_delay_ms: 0,
         }
     }
 }

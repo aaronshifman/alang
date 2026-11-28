@@ -23,6 +23,16 @@ fn have_clang() -> bool {
 
 /// Builds and runs `main` with `ALANG_THREADS=threads` and the leak check on.
 fn native(c: &Codebase, threads: usize) -> (String, String, i32) {
+    let (out, err, code, _) = native_with(c, threads, &[]);
+    (out, err, code)
+}
+
+/// `native` with extra environment variables, also returning how long the program ran.
+fn native_with(
+    c: &Codebase,
+    threads: usize,
+    env: &[(&str, &str)],
+) -> (String, String, i32, Duration) {
     let d = std::env::temp_dir().join(format!(
         "alang-net-{}-{}",
         std::process::id(),
@@ -31,16 +41,20 @@ fn native(c: &Codebase, threads: usize) -> (String, String, i32) {
     std::fs::create_dir_all(&d).unwrap();
     let out = d.join("prog");
     build(c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let start = std::time::Instant::now();
     let o = Command::new(&out)
         .env("ALANG_CHECK_LEAKS", "1")
         .env("ALANG_THREADS", threads.to_string())
+        .envs(env.iter().copied())
         .output()
         .unwrap();
+    let took = start.elapsed();
     let _ = std::fs::remove_dir_all(&d);
     (
         String::from_utf8_lossy(&o.stdout).into_owned(),
         String::from_utf8_lossy(&o.stderr).into_owned(),
         o.status.code().unwrap_or(-1),
+        took,
     )
 }
 
@@ -398,4 +412,50 @@ fn an_ipv6_listener_reports_its_address() {
         out,
         "(Pair (Pair \"::1\" N) (Pair (Pair \"::1\" N) (Pair \"::1\" N)))\n"
     );
+}
+
+/// A `timeout` around a resolution ends on time (spec §3.3), as in the interpreter: with the
+/// resolver slowed to 3 s, a connect and a lookup by name are withdrawn after 200 ms (the program
+/// times itself: under 1.5 s), the process exits well before the delay (the abandoned pool
+/// requests don't hold it up) and leaks nothing. No real DNS: `localhost` resolves locally, and
+/// the timeout fires before the lookup starts.
+#[test]
+fn a_timeout_withdraws_a_slow_resolution() {
+    if !have_clang() {
+        return;
+    }
+    let src = format!(
+        "{ECHO}(def main (fn () (let ((t0 (now-ms)) (l (ok (tcp-listen \"127.0.0.1\" 0))) (p (port-of l)) (a (timeout 200 (fn () (match (tcp-connect \"localhost\" p) ((Ok x) true) ((Err e) false))))) (b (timeout 200 (fn () (match (net-resolve \"localhost\") ((Ok xs) (array-length xs)) ((Err e) -1))))) (t1 (now-ms)) (u (println (show (Pair a b))))) (println (show (< (- t1 t0) 1500))))))"
+    );
+    let c = codebase(&src);
+    let r = eval(
+        &c,
+        "(main unit)",
+        &Config {
+            resolve_delay_ms: 3000,
+            ..config()
+        },
+    )
+    .unwrap_or_else(|d| panic!("{d:#?}"));
+    assert_eq!(r.stdout, "(Pair (None) (None))\ntrue\n");
+    for threads in [1, 8] {
+        let (out, err, code, took) =
+            native_with(&c, threads, &[("ALANG_TEST_RESOLVE_DELAY_MS", "3000")]);
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (r.stdout.as_str(), "", 0),
+            "ALANG_THREADS={threads}"
+        );
+        assert!(
+            took < Duration::from_millis(3000),
+            "ALANG_THREADS={threads}: {took:?}"
+        );
+    }
+    // The delay is real: a lookup given time to finish waits it out.
+    let c = codebase(&format!(
+        "{ECHO}(def main (fn () (println (show (timeout 5000 (fn () (match (net-resolve \"localhost\") ((Ok xs) true) ((Err e) true))))))))"
+    ));
+    let (out, err, code, took) = native_with(&c, 8, &[("ALANG_TEST_RESOLVE_DELAY_MS", "300")]);
+    assert_eq!((out.as_str(), err.as_str(), code), ("(Some true)\n", "", 0));
+    assert!(took >= Duration::from_millis(300), "{took:?}");
 }

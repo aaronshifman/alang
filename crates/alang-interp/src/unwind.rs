@@ -32,6 +32,7 @@ impl Machine<'_, '_, '_> {
         t.unwinding = Some(u);
         t.sleep_until = None;
         t.write_off = None;
+        t.resolving = None; // the resolver thread's result is discarded
         let connecting = t.connecting.take();
         if let Some(at) = t.timer.take() {
             self.timers.remove(&(at, me));

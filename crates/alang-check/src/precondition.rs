@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::harness::{Harness, Trial, reference};
 use crate::prove::combine::{Proving, SMT_MISMATCH};
-use crate::prove::requires_of;
+use crate::prove::{requires_named, requires_of};
 use crate::run::{CheckConfig, UncheckedCaller, Warning, halted, stopped};
 use crate::val::Val;
 
@@ -35,8 +35,13 @@ const PANIC: &str = "alang-precondition";
 const OBLIGATION_CAP: Duration = Duration::from_secs(1);
 
 /// The provider a definition's program is built with: requires rows only (A12: nothing is
-/// abstracted).
-struct Rows<'a>(&'a Codebase);
+/// abstracted). The caller's own rows (A18) are its target's, by name: a member under two
+/// names has each name's spec.
+struct Rows<'a> {
+    cb: &'a Codebase,
+    caller: MemberRef,
+    own: Vec<(String, MemberRef)>,
+}
 
 impl mono::Specs for Rows<'_> {
     fn interface(&mut self, _: MemberRef) -> Option<Vec<alang_store::PropInfo>> {
@@ -44,7 +49,10 @@ impl mono::Specs for Rows<'_> {
     }
 
     fn requires(&mut self, callee: MemberRef) -> Vec<(String, MemberRef)> {
-        requires_of(self.0, callee)
+        if callee == self.caller {
+            return self.own.clone();
+        }
+        requires_of(self.cb, callee)
     }
 }
 
@@ -70,26 +78,19 @@ pub(crate) fn preconditions(
     cfg: &CheckConfig,
     deadline: Instant,
 ) -> Prechecks {
-    let mut memo: HashMap<MemberRef, Outcome> = HashMap::new();
+    // By name too: the caller's own requires (A18) are its target's.
+    let mut memo: HashMap<(&str, MemberRef), Outcome> = HashMap::new();
     let mut out = Prechecks {
         warnings: Vec::new(),
         unchecked: Vec::new(),
     };
     for (name, caller) in callers {
-        if !memo.contains_key(caller) {
-            let o = if stopped(deadline, &cfg.trial) {
-                // Not reached: unchecked if it had anything to check (A20), unless halted.
-                if !halted(&cfg.trial) && direct_requires(cb, *caller) {
-                    Outcome::skipped(CALL_OUT_OF_TIME)
-                } else {
-                    Outcome::quiet()
-                }
-            } else {
-                caller_checks(cb, cx, pv, name, *caller, cfg, deadline)
-            };
-            memo.insert(*caller, o);
+        let at = (name.as_str(), *caller);
+        if !memo.contains_key(&at) {
+            let o = caller_checks(cb, cx, pv, name, *caller, cfg, deadline);
+            memo.insert(at, o);
         }
-        let o = &memo[caller];
+        let o = &memo[&at];
         let ws = o.warnings(name);
         if !ws.is_empty() {
             out.warnings.push((name.clone(), ws));
@@ -102,7 +103,7 @@ pub(crate) fn preconditions(
         }
     }
     // Without a solver nothing was checked, and `check.no_solver` says so (A20).
-    if !out.unchecked.is_empty() && pv.prover.label().is_none() {
+    if !out.unchecked.is_empty() && pv.prover.unavailable() {
         out.unchecked.clear();
     }
     out
@@ -149,7 +150,8 @@ fn direct_requires(cb: &Codebase, caller: MemberRef) -> bool {
 }
 
 /// The key of a definition's checks (A12): the encoding version and each site's requires rows'
-/// members, in site order. The caller's own hash, the row's other half, covers its code. The
+/// members, in site order. Then the members of every row it assumes (A18: the caller's own,
+/// A19: its callees' under their divisions), in order: they decide which queries are posed. The caller's own hash, the row's other half, covers its code. The
 /// encoding version is in the key, so a row never needs its `encoding` column compared.
 fn key_of(prog: &mono::Program) -> Hash {
     let mut bytes = b"alang-precondition\0".to_vec();
@@ -161,6 +163,13 @@ fn key_of(prog: &mono::Program) -> Hash {
             bytes.extend_from_slice(&m.hash.0);
             bytes.extend_from_slice(&m.idx.to_le_bytes());
         }
+    }
+    bytes.extend_from_slice(&(prog.assumes.len() as u32).to_le_bytes());
+    for (at, f) in &prog.assumes {
+        bytes.push(u8::from(at.is_some()));
+        let m = prog.funs[*f].member;
+        bytes.extend_from_slice(&m.hash.0);
+        bytes.extend_from_slice(&m.idx.to_le_bytes());
     }
     Hash::of(&bytes)
 }
@@ -288,7 +297,12 @@ fn caller_checks(
     if !direct_requires(cb, caller) {
         return Outcome::quiet();
     }
-    let prog = match mono::definition(cb, caller, name, &mut Rows(cb)) {
+    let mut rows = Rows {
+        cb,
+        caller,
+        own: requires_named(cb, name),
+    };
+    let prog = match mono::definition(cb, caller, name, &mut rows) {
         Ok(prog) => prog,
         Err(mono::NotAttempted(why)) => return Outcome::skipped(why),
     };
@@ -306,19 +320,24 @@ fn caller_checks(
             ..Outcome::quiet()
         };
     }
-    let enc = encode::encode(&prog, pv.prover.options());
-    // A12: each query gets the per-property budget, capped by what the call has left.
-    let budget = |pv: &Proving| {
-        pv.prover
-            .time()
-            .min(deadline.saturating_duration_since(Instant::now()))
-    };
     let out_of_time = || {
         if halted(&cfg.trial) {
             Outcome::quiet()
         } else {
             Outcome::skipped(CALL_OUT_OF_TIME)
         }
+    };
+    // Past the deadline a caller is still looked up in the cache (above: mono only, no
+    // solver), so that a cached one is never reported out of time.
+    if stopped(deadline, &cfg.trial) {
+        return out_of_time();
+    }
+    let enc = encode::encode(&prog, pv.prover.options());
+    // A12: each query gets the per-property budget, capped by what the call has left.
+    let budget = |pv: &Proving| {
+        pv.prover
+            .time()
+            .min(deadline.saturating_duration_since(Instant::now()))
     };
     // A12: only a definition in V5's fragment, every division proved safe (a callee's under
     // its requires, A19).

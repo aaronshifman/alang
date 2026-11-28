@@ -179,11 +179,17 @@ fn current_name(cb: &Codebase, callee: MemberRef) -> Option<String> {
 /// `callee`'s current requires rows (V6 A1), `(row name, member)` in name order, the row
 /// name without the callee's (`pos`); none when it has no current name or a store error.
 pub(crate) fn requires_of(cb: &Codebase, callee: MemberRef) -> Vec<(String, MemberRef)> {
-    let Some(name) = current_name(cb, callee) else {
-        return Vec::new();
-    };
+    match current_name(cb, callee) {
+        Some(name) => requires_named(cb, &name),
+        None => Vec::new(),
+    }
+}
+
+/// The requires rows of the spec of `name` (V6 A1), as [`requires_of`] gives them; none on a
+/// store error.
+pub(crate) fn requires_named(cb: &Codebase, name: &str) -> Vec<(String, MemberRef)> {
     let prefix = format!("{name}/");
-    cb.requires(&name)
+    cb.requires(name)
         .unwrap_or_default()
         .into_iter()
         .map(|r| {

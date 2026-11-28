@@ -35,7 +35,7 @@ use crate::smtval::CtorNames;
 use crate::val::Val;
 
 use induct::{AfterPlain, Induction, after_plain, induct};
-pub(crate) use interfaces::{Interfaces, Memo, Pair, requires_of};
+pub(crate) use interfaces::{Interfaces, Memo, Pair, requires_named, requires_of};
 pub(crate) use names::param_names;
 use report::dump_suffix;
 pub(crate) use report::inputs_text;
@@ -241,6 +241,12 @@ impl Prover {
     /// Whether this prover encodes `+` wrongly (A22): its proofs are never stored.
     pub(crate) fn sabotaged(&self) -> bool {
         self.cfg.sabotage
+    }
+
+    /// Whether a start of the solver was tried and found none (A20); never starts it. Not yet
+    /// tried is not unavailable.
+    pub(crate) fn unavailable(&self) -> bool {
+        matches!(self.solver, Some(Err(_)))
     }
 
     /// The per-property budget (A17), which a precondition query (V6 A12) gets too.

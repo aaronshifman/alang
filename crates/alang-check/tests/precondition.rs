@@ -486,3 +486,143 @@ fn callers_that_could_not_be_checked_are_reported() {
     let r = report(&mut c, Scope::Named("back".into()), slow());
     assert_eq!(unchecked(&r), ["back"], "{:?}", r.unchecked_callers);
 }
+
+const BACK_POS: &str = "(spec back : (-> Int Int) (requires pos (fn (n) (> n 0))) (prop any (fn (n) (eq (back n) (back n)))))";
+
+#[test]
+fn the_callers_own_requires_are_in_the_key() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // A cached warning goes once `back`'s spec gains `pos` (A18), and comes back without it.
+    let mut c = cb(&format!("{LIB}\n{BACK}"));
+    assert_eq!(
+        warnings(&prove_all(&mut c, "back"), "spec.precondition").len(),
+        1
+    );
+    c.update("back", BACK_POS).unwrap();
+    assert!(warnings(&prove_all(&mut c, "back"), "spec.precondition").is_empty());
+    c.update("back", BACK.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        warnings(&prove_all(&mut c, "back"), "spec.precondition").len(),
+        1
+    );
+    // The reverse order, from a fresh image.
+    let mut c = cb(&format!("{LIB}\n(def back (fn (n) (pred n)))\n{BACK_POS}"));
+    assert!(warnings(&prove_all(&mut c, "back"), "spec.precondition").is_empty());
+    c.update("back", BACK.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        warnings(&prove_all(&mut c, "back"), "spec.precondition").len(),
+        1
+    );
+}
+
+#[test]
+fn equal_bodies_with_different_own_requires_are_checked_apart() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let src = format!(
+        "{LIB}\n{BACK}
+(def back2 (fn (n) (pred n)))
+(spec back2 : (-> Int Int) (requires pos (fn (n) (> n 0))) (prop also (fn (n) (eq (back2 n) (back2 n)))))"
+    );
+    let count = |rs: &[CheckResult], prop: &str| {
+        rs.iter()
+            .find(|r| r.property == prop)
+            .unwrap()
+            .warnings
+            .iter()
+            .filter(|w| w.code == "spec.precondition")
+            .count()
+    };
+    // Together in one call (one member, two names).
+    let mut c = cb(&src);
+    let rs = report(&mut c, Scope::All, cfg()).results;
+    assert_eq!(
+        (count(&rs, "back/any"), count(&rs, "back2/also")),
+        (1, 0),
+        "{rs:?}"
+    );
+    // Apart, each from its own cache row, in either order.
+    let mut c = cb(&src);
+    assert!(warnings(&prove_all(&mut c, "back2"), "spec.precondition").is_empty());
+    assert_eq!(
+        warnings(&prove_all(&mut c, "back"), "spec.precondition").len(),
+        1
+    );
+    assert!(
+        warnings(
+            &check_with(&mut c, "back2", Some(slow())),
+            "spec.precondition"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_callees_requires_assumed_under_its_division_is_in_the_key() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // `uses` calls `pred` itself and `recip` through `mid`: recip's division is safe only
+    // under its requires (A19). Weakening that requires leaves `uses`' call sites as they
+    // were, but its division is no longer provably safe: checked again, and unchecked.
+    let mut c = cb(&format!(
+        "{LIB}
+(def recip (fn (n) (/ 100 n)))
+(spec recip : (-> Int Int) (requires nz (fn (n) (not (eq n 0)))))
+(def mid (fn (n) (recip n)))
+(def uses (fn (n) (+ (pred n) (mid n))))
+(spec uses : (-> Int Int) (prop any (fn (n) (eq n n))))"
+    ));
+    let r = report(&mut c, Scope::Named("uses".into()), cfg());
+    assert_eq!(
+        warnings(&r.results, "spec.precondition").len(),
+        1,
+        "{:?}",
+        r.results
+    );
+    assert!(r.unchecked_callers.is_empty(), "{:?}", r.unchecked_callers);
+    c.update(
+        "recip",
+        "(spec recip : (-> Int Int) (requires nz (fn (n) (eq n n))))",
+    )
+    .unwrap();
+    let r = report(&mut c, Scope::Named("uses".into()), cfg());
+    assert!(
+        warnings(&r.results, "spec.precondition").is_empty(),
+        "{:?}",
+        r.results
+    );
+    assert_eq!(unchecked(&r), ["uses"], "{:?}", r.unchecked_callers);
+    assert!(
+        r.unchecked_callers[0].reason.contains("division by zero"),
+        "{:?}",
+        r.unchecked_callers
+    );
+}
+
+#[test]
+fn a_cached_caller_is_shown_past_the_deadline() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!("{LIB}\n{BACK}"));
+    let first = warnings(&prove_all(&mut c, "back"), "spec.precondition");
+    assert_eq!(first.len(), 1);
+    // No time at all: nothing runs, but the cached row is shown, and nothing is "out of time".
+    let cfg = CheckConfig {
+        time: Duration::ZERO,
+        prove: Some(slow()),
+        ..Default::default()
+    };
+    let r = alang_check::check_report(&mut c, &Scope::Named("back".into()), &cfg).unwrap();
+    assert_eq!(
+        warnings(&r.results, "spec.precondition"),
+        first,
+        "{:?}",
+        r.results
+    );
+    assert!(r.unchecked_callers.is_empty(), "{:?}", r.unchecked_callers);
+}

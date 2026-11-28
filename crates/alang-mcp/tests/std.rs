@@ -112,6 +112,18 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: min is commutative (it returns one argument, at most both; its spec)",
     ),
     (
+        "net.internal.room",
+        "lib.std.net.internal.room/body/fn-body/else",
+        "- (lib.std.int.max 1 (lib.std.int.min (- (+ m extra) (bytes-length b)) 65536))\n+ (lib.std.int.max (lib.std.int.min (- (+ m extra) (bytes-length b)) 65536) 1)",
+        "equivalent: max is commutative (it returns one argument, at least both; its spec)",
+    ),
+    (
+        "net.internal.room",
+        "lib.std.net.internal.room/body/fn-body/else/arg[1]",
+        "- (lib.std.int.min (- (+ m extra) (bytes-length b)) 65536)\n+ (lib.std.int.min 65536 (- (+ m extra) (bytes-length b)))",
+        "equivalent: min is commutative (it returns one argument, at most both; its spec)",
+    ),
+    (
         "int.max",
         "lib.std.int.max/body/fn-body/cond",
         "- (>= a b)\n+ (> a b)",

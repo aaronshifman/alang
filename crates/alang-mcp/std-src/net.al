@@ -7,6 +7,7 @@
 (use std.option)
 (use std.string)
 (use std.char)
+(use std.int)
 
 ; A generated Int n as one of 0 .. m - 1 (m > 0); abs would leave the least Int negative.
 (def internal.below (fn (n m) (% (if (< n 0) (- -1 n) n) m)))
@@ -234,14 +235,15 @@
 
 ; A line is the bytes before the first \n, without one \r before it. Without a \n, the line
 ; is already too long once b holds more than m + 1 bytes (the next byte could be a \n after a
-; \r), so a bounded reader never buffers more than m + 2 bytes. m < 0 is too long at once.
+; \r), so a bounded reader never grows the buffer past m + 2 bytes. m < 0 is too long at once.
+; The arithmetic is on the buffer's side (|b| - 1 > m), so m near the largest Int cannot wrap.
 (spec internal.line-cut : (-> Bytes Int Int (! [exn] (Option (Result (Pair Bytes Bytes) Unit))))
   (prop model (fn (ns k) (let ((b (internal.sample ns)))
     (let ((m (internal.below k (+ 3 (bytes-length b)))))
       (eq (internal.line-cut b m 0)
           (match (split-line b)
             ((Some (Pair l r)) (if (<= (bytes-length l) m) (Some (Ok (Pair l r))) (Some (Err unit))))
-            ((None) (if (> (bytes-length b) (+ m 1)) (Some (Err unit)) (None)))))))))
+            ((None) (if (> (- (bytes-length b) 1) m) (Some (Err unit)) (None)))))))))
   (prop boundary (fn (ns ms) (let ((l (internal.sample-no-nl ns)) (r (internal.sample ms)))
     (let ((b (bytes-append l (bytes-append #x"0d0a" r))) (n (bytes-length l)))
       (if (eq (internal.line-cut b n 0) (Some (Ok (Pair l r))))
@@ -257,23 +259,26 @@
     (Cons (Pair (Pair #x"610d0a" (Pair 1 0)) (Some (Ok (Pair #x"61" #x"")))) (Cons (Pair (Pair #x"610a" (Pair 0 0)) (Some (Err unit)))
     (Cons (Pair (Pair #x"0a62" (Pair 0 0)) (Some (Ok (Pair #x"" #x"62")))) (Cons (Pair (Pair #x"61610a" (Pair 2 2)) (Some (Ok (Pair #x"6161" #x""))))
     (Cons (Pair (Pair #x"0d0d0a" (Pair 1 1)) (Some (Ok (Pair #x"0d" #x"")))) (Cons (Pair (Pair #x"616161" (Pair 1 0)) (Some (Err unit)))
-    (Cons (Pair (Pair #x"0a" (Pair -1 0)) (Some (Err unit))) (Nil))))))))))))))))
+    (Cons (Pair (Pair #x"0a" (Pair -1 0)) (Some (Err unit)))
+    (Cons (Pair (Pair #x"61620d" (Pair 4611686018427387903 0)) (None))
+    (Cons (Pair (Pair #x"61620d0a63" (Pair 4611686018427387903 0)) (Some (Ok (Pair #x"6162" #x"63")))) (Nil))))))))))))))))))
 (def internal.line-cut (fn (b m i) (if (< m 0) (Some (Err unit))
   (match (internal.find-from b #x"0a" i)
     ((Some j) (let ((e (if (if (> j 0) (eq (bytes-get b (- j 1)) 13) false) (- j 1) j)))
       (if (<= e m) (Some (Ok (Pair (bytes-slice b 0 e) (bytes-slice b (+ j 1) (bytes-length b))))) (Some (Err unit)))))
-    ((None) (if (> (bytes-length b) (+ m 1)) (Some (Err unit)) (None)))))))
+    ((None) (if (> (- (bytes-length b) 1) m) (Some (Err unit)) (None)))))))
 
 ; A piece is the bytes before the first occurrence of d (non-empty). Without one, the piece is
 ; already too long once b holds more than m + |d| - 1 bytes (an occurrence could start no
-; earlier than |b| - |d| + 1), so a bounded reader never buffers more than m + |d| bytes.
+; earlier than |b| - |d| + 1), so a bounded reader never grows the buffer past m + |d| bytes.
+; The test is |b| - |d| >= m, on the buffer's side, so m near the largest Int cannot wrap.
 (spec internal.until-cut : (-> Bytes Bytes Int Int (! [exn] (Option (Result (Pair Bytes Bytes) Unit))))
   (prop model (fn (ns x ms k) (let ((b (internal.sample ns)) (d (bytes-append (internal.sym x) (internal.sample ms))))
     (let ((m (internal.below k (+ 3 (bytes-length b)))))
       (eq (internal.until-cut b d m 0)
           (match (split-until b d)
             ((Some (Pair a c)) (if (<= (bytes-length a) m) (Some (Ok (Pair a c))) (Some (Err unit))))
-            ((None) (if (> (bytes-length b) (- (+ m (bytes-length d)) 1)) (Some (Err unit)) (None)))))))))
+            ((None) (if (>= (- (bytes-length b) (bytes-length d)) m) (Some (Err unit)) (None)))))))))
   (prop boundary (fn (ns x ms) (let ((a (internal.sample-no-nl ns)) (d (bytes-append (internal.sym x) #x"0a"))
                                      (c (internal.sample ms)))
     (let ((b (bytes-append a (bytes-append d c))) (n (bytes-length a)))
@@ -293,12 +298,13 @@
     (Cons (Pair (Pair #x"61610d" (Pair 1 0)) (Some (Err unit))) (Cons (Pair (Pair #x"610d0a62" (Pair 1 0)) (Some (Ok (Pair #x"61" #x"62"))))
     (Cons (Pair (Pair #x"610d0a" (Pair 0 0)) (Some (Err unit))) (Cons (Pair (Pair #x"0d0a" (Pair 0 0)) (Some (Ok (Pair #x"" #x""))))
     (Cons (Pair (Pair #x"61610d0a" (Pair 2 1)) (Some (Ok (Pair #x"6161" #x"")))) (Cons (Pair (Pair #x"0d0a" (Pair -1 0)) (Some (Err unit)))
-    (Nil)))))))))))))))
+    (Cons (Pair (Pair #x"61620d" (Pair 4611686018427387903 0)) (None))
+    (Cons (Pair (Pair #x"61620d0a63" (Pair 4611686018427387903 0)) (Some (Ok (Pair #x"6162" #x"63")))) (Nil)))))))))))))))))
 (def internal.until-cut (fn (b d m i) (let ((k (bytes-length d)))
   (if (< m 0) (Some (Err unit))
     (match (internal.find-from b d i)
       ((Some j) (if (<= j m) (Some (Ok (Pair (bytes-slice b 0 j) (bytes-slice b (+ j k) (bytes-length b))))) (Some (Err unit))))
-      ((None) (if (> (bytes-length b) (- (+ m k) 1)) (Some (Err unit)) (None))))))))
+      ((None) (if (>= (- (bytes-length b) k) m) (Some (Err unit)) (None))))))))
 
 ; Every piece cut takes off b, in order, stopping after a too-long one, and what is left.
 (def internal.cuts (fn (cut b) (match (cut b)
@@ -382,8 +388,24 @@
   ((Ok (NetGot x)) (Ok (Some x)))
   ((Ok _) (Ok (None)))
   ((Err e) (Err e)))))
-; How many bytes to ask for when the buffer b may grow to cap: at most 65536, at least 1.
-(def internal.room (fn (cap b) (let ((n (- cap (bytes-length b)))) (if (< n 1) 1 (if (> n 65536) 65536 n)))))
+; How many bytes to ask for when the buffer b may grow to m + extra bytes: at most 65536, at
+; least 1. A large m is 65536 before anything is added to it, so m near the largest Int
+; cannot wrap.
+(spec internal.room : (-> Int Int Bytes (! [] Int))
+  (prop in-range (fn (m x b) (let ((n (internal.room m x b))) (if (>= n 1) (<= n 65536) false))))
+  (prop fills (fn (k x b) (let ((m (internal.below k 70000)) (e (internal.below x 3)))
+    (let ((n (- (+ m e) (bytes-length b))))
+      (eq (internal.room m e b) (if (>= m 65536) 65536 (if (< n 1) 1 (if (> n 65536) 65536 n))))))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair m (Pair x b)) r) (eq (internal.room m x b) r))))
+    (Cons (Pair (Pair 0 (Pair 2 #x"")) 2) (Cons (Pair (Pair 0 (Pair 2 #x"6161")) 1)
+    (Cons (Pair (Pair 3 (Pair 2 #x"61")) 4) (Cons (Pair (Pair 65534 (Pair 2 #x"")) 65536)
+    (Cons (Pair (Pair 65535 (Pair 2 #x"")) 65536) (Cons (Pair (Pair 65535 (Pair 2 #x"61")) 65536)
+    (Cons (Pair (Pair 65533 (Pair 2 #x"61")) 65534) (Cons (Pair (Pair 65536 (Pair 0 #x"")) 65536)
+    (Cons (Pair (Pair 4611686018427387903 (Pair 2 #x"")) 65536) (Cons (Pair (Pair 65536 (Pair 0 #x"61")) 65536)
+    (Cons (Pair (Pair 65535 (Pair 0 #x"61")) 65534) (Cons (Pair (Pair 1 (Pair 0 #x"")) 1) (Cons (Pair (Pair 65537 (Pair 0 #x"")) 65536)
+    (Cons (Pair (Pair 65530 (Pair 7 #x"")) 65536) (Nil)))))))))))))))))))
+(def internal.room (fn (m extra b) (if (>= m 65536) 65536
+  (max 1 (min (- (+ m extra) (bytes-length b)) 65536)))))
 ; Where a search for d resumes after the buffer b grows: no occurrence starts before
 ; |b| - |d| + 1 (one wholly inside b would have been found).
 (def internal.resume (fn (d b) (let ((i (+ 1 (- (bytes-length b) (bytes-length d))))) (if (< i 0) 0 i))))
@@ -393,7 +415,7 @@
                                          bytes-length (fn (b) 65536) 0))))
 
 (def reader-line-max (fn (r m) (if (< m 0) (Ok (NetTooLong))
-  (internal.read-cut r (fn (b i) (internal.line-cut b m i)) bytes-length (internal.room (+ m 2)) 0))))
+  (internal.read-cut r (fn (b i) (internal.line-cut b m i)) bytes-length (internal.room m 2) 0))))
 
 (def reader-until (fn (r d) (if (eq (bytes-length d) 0) (Ok (None))
   (internal.option-of (internal.read-cut r (fn (b i) (internal.until-cut b d (bytes-length b) i))
@@ -401,7 +423,7 @@
 
 (def reader-until-max (fn (r d m) (if (eq (bytes-length d) 0) (Ok (NetEof)) (if (< m 0) (Ok (NetTooLong))
   (internal.read-cut r (fn (b i) (internal.until-cut b d m i)) (internal.resume d)
-                     (internal.room (+ m (bytes-length d))) 0)))))
+                     (internal.room m (bytes-length d)) 0)))))
 
 ; Reads from c until need more bytes have come or EOF, adding each chunk to acc (last first):
 ; (Pair (Ok true) acc) with enough, (Pair (Ok false) acc) at EOF, (Pair (Err e) acc).

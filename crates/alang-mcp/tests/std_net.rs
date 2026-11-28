@@ -365,3 +365,26 @@ fn a_peer_streaming_without_newlines_is_too_long_quickly() {
     );
     t.join().unwrap();
 }
+
+/// A max near the largest Int: the bounded readers' arithmetic is on the buffer's side, so
+/// nothing wraps, and a line or piece of any length fits.
+#[test]
+fn bounded_readers_take_the_largest_int_as_max() {
+    let c = image("");
+    let (port, t) = trickle(b"ab\r\ncd--e");
+    let src = format!(
+        "(use std.net)
+         (match (tcp-connect \"127.0.0.1\" {port})
+           ((Err e) (Left e))
+           ((Ok c) (let ((r (reader c)))
+             (let ((a (reader-line-max r 4611686018427387903))
+                   (b (reader-until-max r #x\"2d2d\" 4611686018427387903))
+                   (e (reader-line-max r 4611686018427387903)) (f (reader-rest r)))
+               (let ((u (tcp-close c))) (Right (Pair (Pair a b) (Pair e f))))))))"
+    );
+    assert_eq!(
+        value(&c, &src, 0),
+        "(Right (Pair (Pair (Ok (NetGot #x\"6162\")) (Ok (NetGot #x\"6364\"))) (Pair (Ok (NetEof)) #x\"65\")))"
+    );
+    t.join().unwrap();
+}

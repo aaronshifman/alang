@@ -197,26 +197,32 @@ fn serve(st: &mut State, own: &mpsc::Sender<Msg>, job: Job, reply: ReplyTo) {
     }
 }
 
-/// Opens the image at `path`; a new one gets the std library from `std` (plan D4). If that
-/// install fails, the new file is removed again, so the next open finds no image and retries
-/// (R12); the error says so.
+/// Opens the image at `path`; a new one gets the std library from `std` (plan D4). If opening
+/// or that install fails, the new file is removed again, so the next open finds no image and
+/// retries (R12); the error says so. The image is new only if this call created its file
+/// (atomically), so a concurrent opener of the same new path never removes it.
 fn open_image(
     path: &std::path::Path,
     std: impl FnOnce() -> alang_store::Bundle,
 ) -> Result<Codebase, Diagnostic> {
-    let fresh = !path.exists();
-    let mut cb = Codebase::open(path)?;
-    if !fresh {
-        return Ok(cb);
-    }
-    let Err(ds) = cb.install(&std(), None, crate::stdlib::BUILTIN) else {
-        return Ok(cb);
+    // Any other error (a missing directory, say) is left for `Codebase::open` to report.
+    let fresh = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .is_ok();
+    let first = match Codebase::open(path) {
+        Ok(cb) if !fresh => return Ok(cb),
+        Ok(mut cb) => match cb.install(&std(), None, crate::stdlib::BUILTIN) {
+            Ok(_) => return Ok(cb),
+            Err(ds) => ds
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| Diagnostic::new("internal", "the install gave no reason")),
+        },
+        Err(d) if !fresh => return Err(d),
+        Err(d) => d,
     };
-    drop(cb);
-    let first = ds
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| Diagnostic::new("internal", "the install gave no reason"));
     let removed = ["", "-wal", "-shm", "-journal"].iter().all(|ext| {
         let mut p = path.as_os_str().to_owned();
         p.push(ext);
@@ -234,7 +240,7 @@ fn open_image(
     let mut d = Diagnostic::new(
         first.code.clone(),
         format!(
-            "cannot install the std library into the new image {shown}: {}",
+            "cannot create the new image {shown} with the std library: {}",
             first.message
         ),
     )

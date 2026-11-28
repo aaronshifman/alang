@@ -324,8 +324,18 @@ fn a_full_queue_refuses_new_runs_with_busy() {
         assert_eq!(t.join().unwrap().0.unwrap_err()[0].code, "eval.cancelled");
     }
     first.join().unwrap().0.unwrap();
-    // Once the queue drains, runs are admitted again.
-    assert_eq!(f.call("eval", json!({"expr": "2"})).unwrap()["value"], "2");
+    // Once the queue drains, runs are admitted again. A run counts until its thread ends,
+    // just after its reply, so allow a moment for the last ones.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let r = loop {
+        match f.call("eval", json!({"expr": "2"})) {
+            Err(ds) if ds[0].code == "mcp.busy" && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            r => break r,
+        }
+    };
+    assert_eq!(r.unwrap()["value"], "2");
 }
 
 #[test]

@@ -33,15 +33,20 @@ impl SolverSpec {
     /// where the value came from: `ALANG_SMT`, or the solver override.
     pub fn resolve(choice: Option<&str>) -> Result<Option<SolverSpec>, String> {
         let env = std::env::var("ALANG_SMT").ok();
-        let (setting, value) = match choice {
-            Some(c) => ("the solver override", c),
-            None => ("ALANG_SMT", env.as_deref().unwrap_or("")),
+        let setting = origin(choice, env.as_deref());
+        let value = choice.or(env.as_deref()).unwrap_or("").trim();
+        // Where a name looked up on `PATH` came from: a setting's value, or the default.
+        let named = |name: &str| {
+            if setting == DEFAULT_ORIGIN {
+                setting.to_string()
+            } else {
+                format!("{setting}: {name}")
+            }
         };
-        let value = value.trim();
         let path = match value {
             "none" => return Ok(None),
-            "" | "z3" => on_path("z3").map_err(|e| format!("{e} ({setting}: z3)"))?,
-            "cvc5" => on_path("cvc5").map_err(|e| format!("{e} ({setting}: cvc5)"))?,
+            "" | "z3" => on_path("z3").map_err(|e| format!("{e} ({})", named("z3")))?,
+            "cvc5" => on_path("cvc5").map_err(|e| format!("{e} ({})", named("cvc5")))?,
             p if Path::new(p).is_absolute() => {
                 let path = PathBuf::from(p);
                 if !path.is_file() {
@@ -55,15 +60,90 @@ impl SolverSpec {
                 ));
             }
         };
-        let out = Command::new(&path)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|e| format!("cannot run {} (from {setting}): {e}", path.display()))?;
-        let flavour = flavour_of(&String::from_utf8_lossy(&out.stdout))
-            .map_err(|e| format!("{} (from {setting}): {e}", path.display()))?;
+        let flavour = probe(&path, setting, VERSION_TIMEOUT)?;
         Ok(Some(SolverSpec { path, flavour }))
+    }
+}
+
+/// How [`SolverSpec::resolve`]'s messages name where the solver came from when neither the
+/// override nor `ALANG_SMT` (unset or blank) chose it.
+const DEFAULT_ORIGIN: &str = "the default, as ALANG_SMT is unset";
+
+/// Where `resolve`'s choice comes from: the override, `ALANG_SMT`, or the default.
+fn origin(choice: Option<&str>, env: Option<&str>) -> &'static str {
+    match (choice, env) {
+        (Some(_), _) => "the solver override",
+        (None, Some(v)) if !v.trim().is_empty() => "ALANG_SMT",
+        _ => DEFAULT_ORIGIN,
+    }
+}
+
+/// How long `<solver> --version` may take: a shim that resolves the real binary (mise, asdf)
+/// can be slow, but not this slow.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most bytes of a failed probe's stderr a message quotes.
+const MAX_PROBE_STDERR: usize = 500;
+
+/// The flavour `<path> --version` reports, waiting at most `timeout`. A failure names `setting`
+/// and quotes the probe's stderr, which says why a shim could not run the solver.
+fn probe(path: &Path, setting: &str, timeout: Duration) -> Result<Flavour, String> {
+    let fail = |why: String| format!("{} (from {setting}): {why}", path.display());
+    let mut child = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {} (from {setting}): {e}", path.display()))?;
+    // Read both pipes off this thread, so a full pipe never stalls the probe.
+    let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = drain(child.stdout.take().map(|r| Box::new(r) as _));
+    let err = drain(child.stderr.take().map(|r| Box::new(r) as _));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(fail(format!(
+                    "`--version` did not answer within {} s",
+                    timeout.as_secs_f64()
+                )));
+            }
+            Err(e) => return Err(fail(format!("cannot wait for `--version`: {e}"))),
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    let quoted = || {
+        let e = stderr.trim();
+        if e.is_empty() {
+            return String::new();
+        }
+        let mut end = e.len().min(MAX_PROBE_STDERR);
+        while !e.is_char_boundary(end) {
+            end -= 1;
+        }
+        let more = if end < e.len() { "…" } else { "" };
+        format!("; its stderr: {}{more}", &e[..end])
+    };
+    match flavour_of(&stdout) {
+        Ok(f) => Ok(f),
+        Err(_) if !status.success() => {
+            Err(fail(format!("`--version` failed ({status}){}", quoted())))
+        }
+        Err(e) => Err(fail(format!("{e}{}", quoted()))),
     }
 }
 
@@ -603,6 +683,67 @@ mod tests {
         assert_eq!(flavour_of("This is cvc5 version 1.2.0"), Ok(Flavour::Cvc5));
         assert_eq!(flavour_of("Z3 version 5.4.1 - 64 bit"), Ok(Flavour::Z3));
         assert!(flavour_of("foo").is_err());
+    }
+
+    /// An executable shell script `name` in a fresh scratch directory, for `probe`.
+    fn script(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("alang-smt-probe-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_failing_version_probe_reports_its_stderr() {
+        let p = script(
+            "broken",
+            "echo 'mise ERROR no version is set for z3' >&2\nexit 1",
+        );
+        let e = probe(&p, "ALANG_SMT", Duration::from_secs(10)).unwrap_err();
+        assert!(e.contains("no version is set for z3"), "{e}");
+        assert!(e.contains("from ALANG_SMT"), "{e}");
+        assert!(!e.contains("not a supported solver"), "{e}");
+    }
+
+    #[test]
+    fn a_hanging_version_probe_times_out() {
+        let p = script("hangs", "sleep 30");
+        let started = Instant::now();
+        let e = probe(&p, "ALANG_SMT", Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("did not answer"), "{e}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_working_version_probe_gives_the_flavour() {
+        let p = script("fake-z3", "echo 'Z3 version 5.4.1 - 64 bit'");
+        assert_eq!(
+            probe(&p, "ALANG_SMT", Duration::from_secs(10)),
+            Ok(Flavour::Z3)
+        );
+        let p = script("chatty", "echo hello\necho 'some warning' >&2");
+        let e = probe(&p, "ALANG_SMT", Duration::from_secs(10)).unwrap_err();
+        assert!(
+            e.contains("not a supported solver") && e.contains("some warning"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_setting_named_is_where_the_value_came_from() {
+        assert_eq!(origin(Some("z3"), Some("/x")), "the solver override");
+        assert_eq!(origin(None, Some("/x/z3")), "ALANG_SMT");
+        assert_eq!(origin(None, Some("  ")), DEFAULT_ORIGIN);
+        assert_eq!(origin(None, None), DEFAULT_ORIGIN);
+        assert!(!DEFAULT_ORIGIN.starts_with("ALANG_SMT"));
     }
 
     #[test]

@@ -384,6 +384,25 @@ fn a_spec_with_a_closed_row_sees_an_assumption_in_its_batch() {
     assert!(d.items.iter().any(|i| i.kind == Kind::Spec));
 }
 
+/// Each assumption of a batch re-checks its dependents. Re-checked while a later assumption of
+/// the batch was not stored yet, `g` (through `h`, which calls `count`) moved to a member with
+/// `div`, was assumed there, then moved back once `count`'s assumption was stored: `g`'s claim
+/// was stale straight after the define, and depended on the order of the batch.
+#[test]
+fn an_assumption_stays_fresh_whatever_the_order_of_its_batch() {
+    let a = "(def f (fn (n) (if (<= n 0) 0 (f (- n 1)))))\n(assume-total f)\n\
+             (def h (fn (n) (count (f n))))\n\
+             (def g (fn (n) (if (<= (h n) 0) 0 (g (- n 1)))))\n(assume-total g)";
+    let b = "(def count (fn (n) (if (<= n 0) 0 (count (- n 1)))))\n(assume-total count)";
+    for srcs in [[a, b], [b, a]] {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define_batches(&srcs).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+        assert!(c.assumptions().unwrap().iter().all(|x| !x.stale));
+        assert_eq!(ty(&c, "g"), "(-> Int Int)");
+    }
+}
+
 #[test]
 fn an_assumption_about_nothing_in_the_batch_or_store_is_still_unknown() {
     let mut c = Codebase::open_in_memory().unwrap();

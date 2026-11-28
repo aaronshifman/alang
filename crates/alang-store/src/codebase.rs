@@ -1802,9 +1802,10 @@ impl Codebase {
         // After the code they are about, before the properties that may rely on them. A todo
         // the re-check makes stays stored, as in `update`.
         let (mut moved, mut todo) = (Vec::new(), Vec::new());
+        let mut assumed_terms = Vec::new();
         for a in &assumes {
-            let m = crate::assume::define_assumption(&tx, &a.name, &mut moved, &mut todo)
-                .map_err(one)?;
+            let (m, term) = crate::assume::store_assumption(&tx, &a.name).map_err(one)?;
+            assumed_terms.push(term);
             items.push(Item {
                 kind: Kind::Assumption,
                 name: a.name.clone(),
@@ -1814,6 +1815,10 @@ impl Codebase {
                 notes: 0,
                 matched_notes: Vec::new(),
             });
+        }
+        // Once all of them are stored (see `store_assumption`).
+        if !assumed_terms.is_empty() {
+            recheck_dependents(&tx, &assumed_terms, &mut moved, &mut todo).map_err(one)?;
         }
         if !props.is_empty() {
             let view = load_view(&tx, &[]).map_err(one)?;

@@ -93,6 +93,17 @@ pub(crate) fn define_assumption(
     moved: &mut Vec<Moved>,
     todo: &mut Vec<TodoItem>,
 ) -> DbResult<MemberRef> {
+    let (m, term) = store_assumption(tx, name)?;
+    recheck_dependents(tx, &[term], moved, todo)?;
+    Ok(m)
+}
+
+/// `define_assumption` without the re-check: returns the assumption's member and the term's. A
+/// batch stores all its assumptions first and then re-checks once, so that no dependent is
+/// re-checked while a later assumption of the batch is still missing (it would move to a
+/// member with `div`, and move back once that one is stored, leaving a claim made in between
+/// stale).
+pub(crate) fn store_assumption(tx: &Connection, name: &str) -> DbResult<(MemberRef, MemberRef)> {
     let Some(term) = get_name(tx, Kind::Term, name)? else {
         return Err(unknown(name));
     };
@@ -123,8 +134,7 @@ pub(crate) fn define_assumption(
     if get_name(tx, Kind::Assumption, name)? != Some(m) {
         set_name(tx, Kind::Assumption, name, Some((m, &source)), "define")?;
     }
-    recheck_dependents(tx, &[term], moved, todo)?;
-    Ok(m)
+    Ok((m, term))
 }
 
 impl Codebase {

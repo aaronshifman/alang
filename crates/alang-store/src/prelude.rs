@@ -158,9 +158,8 @@ fn installed(conn: &Connection) -> DbResult<bool> {
 /// Makes sure the prelude (both groups) is stored. An image that already has it is not written
 /// to (so read-only and concurrently locked images open). Otherwise current names are checked
 /// for clashes first, so a refused open leaves the image untouched, and then every row is
-/// written in one transaction. That includes an image that has the main group but not the net
-/// group (made before N4) until N4 Task 6's format 4 refuses such an image in `init` first; a
-/// read-only one fails to open meanwhile.
+/// written in one transaction. An image made before N4 lacks the net group, but `init` refuses it
+/// (format 3, `store.needs_migration`) before this runs.
 pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
     check_builtin_type_conflicts(conn)?;
     if installed(conn)? {
@@ -172,15 +171,32 @@ pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
     tx.commit().map_err(internal)
 }
 
-/// Built-in types added after images may have been written (C2). A current data type with one of
-/// these names would clash with it.
-const LATE_BUILTIN_TYPES: &[&str] = &["Task", "Scope", "Chan", "Mutex", "Bytes"];
+/// Built-in types added after images may have been written (C2, B1, N4), and N4's prelude type
+/// `NetError`. A current data type with one of these names would clash with it.
+const LATE_BUILTIN_TYPES: &[&str] = &[
+    "Task", "Scope", "Chan", "Mutex", "Bytes", "Conn", "Listener", "NetError",
+];
 
-/// Built-in terms added by B1, after images may have been written. A current top-level term with
-/// one of these names would clash with it, and a namespaced name ending in one (`geo.round`) is
-/// reserved (`resolve::reserved`), so `alang migrate` refuses such an image up front (B1 spec
-/// §11). A fixed list rather than `alang_types::BUILTINS`, which gains these names over B1's
-/// tasks.
+/// The constructors of N4's prelude type NetError (`PRELUDE_NET`). Constructor names are global,
+/// so a current top-level constructor with one of these names clashes, and a namespaced name
+/// ending in one is reserved (`resolve::reserved` reserves prelude constructor names).
+const LATE_PRELUDE_CTORS: &[&str] = &[
+    "Refused",
+    "Reset",
+    "Unreachable",
+    "HostNotFound",
+    "AddrInUse",
+    "NotAllowed",
+    "Closed",
+    "Busy",
+    "NetOther",
+];
+
+/// Built-in terms added by B1 and N4, after images may have been written. A current top-level
+/// term with one of these names would clash with it, and a namespaced name ending in one
+/// (`geo.round`) is reserved (`resolve::reserved`), so `alang migrate` refuses such an image up
+/// front (B1 spec §11). A fixed list rather than `alang_types::BUILTINS`, which gained these
+/// names over B1's and N4's tasks.
 const LATE_BUILTIN_TERMS: &[&str] = &[
     "sqrt",
     "floor",
@@ -222,6 +238,17 @@ const LATE_BUILTIN_TERMS: &[&str] = &[
     "bytes-to-array",
     "read-file-bytes",
     "write-file-bytes",
+    "net-resolve",
+    "tcp-connect",
+    "tcp-listen",
+    "tcp-accept",
+    "tcp-read",
+    "tcp-write",
+    "tcp-shutdown",
+    "tcp-close",
+    "listener-close",
+    "conn-addrs",
+    "listener-addr",
 ];
 
 /// The current names of `kind` that are in `list`, sorted. A name in `list` has one segment, so
@@ -257,12 +284,14 @@ fn prelude_conflict(found: &[String], noun: &str, hint: &str) -> Diagnostic {
     .hint(hint)
 }
 
-/// `resolve::reserved`'s rule for the late built-ins only: the late built-in term or type name
-/// that the namespaced name `full` ends in.
+/// `resolve::reserved`'s rule for the late built-ins only: the late built-in term, type or
+/// prelude constructor name that the namespaced name `full` ends in.
 fn late_builtin_ending(full: &str) -> Option<&str> {
     let last = last_segment(full);
     (!namespace_of(full).is_empty()
-        && (LATE_BUILTIN_TERMS.contains(&last) || LATE_BUILTIN_TYPES.contains(&last)))
+        && (LATE_BUILTIN_TERMS.contains(&last)
+            || LATE_BUILTIN_TYPES.contains(&last)
+            || LATE_PRELUDE_CTORS.contains(&last)))
     .then_some(last)
 }
 
@@ -277,10 +306,11 @@ struct Clash {
 }
 
 /// The current names that clash with anything built in since the image may have been written.
-/// At the top level: a data type or effect named like a late built-in type, or a term or an
-/// effect's operation named like a late built-in term. In a namespace, any type, constructor,
-/// term, effect, operation or law whose last segment is a late built-in's name, as
-/// `resolve::reserved` sees it (libraries' names included: installing refuses them too).
+/// At the top level: a data type or effect named like a late built-in type, a term or an
+/// effect's operation named like a late built-in term, or a constructor named like a late
+/// prelude constructor. In a namespace, any type, constructor, term, effect, operation or law
+/// whose last segment is a late built-in's name, as `resolve::reserved` sees it (libraries'
+/// names included: installing refuses them too).
 fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
     let mounts: Vec<String> = crate::libs::all_libs(conn)?
         .into_iter()
@@ -343,7 +373,11 @@ fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
             for p in parts {
                 let full = full_name(&p);
                 if namespace_of(&full).is_empty() {
-                    if kind == Kind::Effect && LATE_BUILTIN_TERMS.contains(&full.as_str()) {
+                    let late = match kind {
+                        Kind::Effect => LATE_BUILTIN_TERMS,
+                        _ => LATE_PRELUDE_CTORS,
+                    };
+                    if late.contains(&full.as_str()) {
                         push(format!("{part} `{full}` of `{name}`"), false);
                     }
                 } else if let Some(last) = late_builtin_ending(&full) {
@@ -462,9 +496,9 @@ fn install(conn: &Connection) -> DbResult<()> {
 }
 
 /// `Err` when a current name is a prelude type, or a current type has a prelude constructor's
-/// name (an image written before the prelude, or its net group, existed). Only run when a
-/// prelude group is first installed (until N4 Task 6, also on an image made before N4, which
-/// lacks the net group), so its cost is paid once per image.
+/// name (an image written before the prelude existed). Only run when the prelude is first
+/// installed, so its cost is paid once per image. An image made before N4 never gets here: it
+/// needs migration (`init`), and migrate's `refuse_late_builtins` covers NetError's names.
 ///
 /// It compares stored `HCtor.name`s, which are relative to their type's namespace for types
 /// hashed after namespaces existed: a constructor `geo.Nil` of `geo.T` is stored as `Nil`.
@@ -516,8 +550,9 @@ pub(crate) fn check_conflicts(conn: &Connection) -> DbResult<()> {
 mod tests {
     use super::*;
 
-    /// The late lists name real built-ins: every B1 term is in `BUILTINS`, every late type in
-    /// `BUILTIN_TYPES`, so the migrate refusal never names something that isn't one.
+    /// The late lists name real built-ins: every late term is in `BUILTINS`, every late type in
+    /// `BUILTIN_TYPES` (or is NetError, of `PRELUDE_NET`), and every late prelude constructor is
+    /// one of NetError's, so the migrate refusal never names something that isn't one.
     #[test]
     fn late_builtin_names_are_builtins() {
         for n in LATE_BUILTIN_TERMS {
@@ -526,12 +561,37 @@ mod tests {
                 "`{n}` is in LATE_BUILTIN_TERMS but not a built-in"
             );
         }
+        let net_types: Vec<&str> = PRELUDE_NET.iter().map(|(n, _)| *n).collect();
         for n in LATE_BUILTIN_TYPES {
             assert!(
-                alang_types::BUILTIN_TYPES.iter().any(|(b, _)| b == n),
+                alang_types::BUILTIN_TYPES.iter().any(|(b, _)| b == n) || net_types.contains(n),
                 "`{n}` is in LATE_BUILTIN_TYPES but not a built-in type"
             );
         }
+        let env = Env::new();
+        for n in LATE_PRELUDE_CTORS {
+            let c = env
+                .ctor(n)
+                .unwrap_or_else(|| panic!("`{n}` is in LATE_PRELUDE_CTORS but not a constructor"));
+            assert_eq!(
+                c.type_name, "NetError",
+                "`{n}` is not a constructor of NetError"
+            );
+        }
+        let mut all: Vec<&str> = env
+            .data("NetError")
+            .unwrap()
+            .ctors
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        all.sort();
+        let mut late: Vec<&str> = LATE_PRELUDE_CTORS.to_vec();
+        late.sort();
+        assert_eq!(
+            late, all,
+            "LATE_PRELUDE_CTORS lists every NetError constructor"
+        );
     }
 
     #[test]

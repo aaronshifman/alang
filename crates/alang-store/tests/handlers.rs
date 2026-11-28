@@ -656,7 +656,7 @@ fn a_v1_image_needs_migration() {
     let before = std::fs::read(&p).unwrap();
     let e = Codebase::open(&p).err().expect("a v1 image is refused");
     assert_eq!(e.code, "store.needs_migration");
-    assert!(e.message.contains("format 1, now 3"), "{}", e.message);
+    assert!(e.message.contains("format 1, now 4"), "{}", e.message);
     assert!(e.message.contains("alang migrate"), "{}", e.message);
     assert!(Codebase::open_legacy(&p).is_ok());
     assert_eq!(std::fs::read(&p).unwrap(), before, "neither open writes");

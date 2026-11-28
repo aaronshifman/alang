@@ -1,6 +1,6 @@
 //! `alang migrate`: copying an image made by an older alang into the current format: format 0
-//! (before effect rows, V3 plan A15), format 1 (before user effects, V7 plan H12) and format 2
-//! (before Bytes literals, B1).
+//! (before effect rows, V3 plan A15), format 1 (before user effects, V7 plan H12), format 2
+//! (before Bytes literals, B1) and format 3 (before N4's net prelude group and builtins).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -499,7 +499,7 @@ fn a_users_list_shared_with_std_migrates() {
 #[test]
 fn twin_effects_and_a_user_of_both_survive_migrate() {
     // V7 Task 9: structurally identical effects share a member and keep both names. The image is
-    // current (format 3): migrate accepts it and copies it, as for any other current image.
+    // current (format 4): migrate accepts it and copies it, as for any other current image.
     let dir = temp("twin-effects");
     let old = dir.join("old.alang");
     let hashes = |c: &Codebase| -> Vec<String> {
@@ -679,10 +679,10 @@ fn a_reserved_qualified_name_in_an_old_image_is_named_by_migrate() {
 
 #[test]
 fn migrate_refuses_an_image_from_a_newer_alang() {
-    let ds = v1_migrate_fails("newer", "PRAGMA user_version = 4;");
+    let ds = v1_migrate_fails("newer", "PRAGMA user_version = 5;");
     assert_eq!(ds[0]["code"], "store.newer_image", "{ds:?}");
     let msg = ds[0]["message"].as_str().unwrap();
-    assert!(msg.contains("format 4") && msg.contains("up to 3"), "{msg}");
+    assert!(msg.contains("format 5") && msg.contains("up to 4"), "{msg}");
 }
 
 /// A format-2 image (before B1's Bytes literals) at `dir/old.alang`: a current image without
@@ -694,6 +694,18 @@ fn v2_image(dir: &Path, sql: &str) -> PathBuf {
 
 /// `v2_image` with `extra` defined too.
 fn v2_image_with(dir: &Path, extra: &str, sql: &str) -> PathBuf {
+    old_image_with(dir, 2, extra, sql)
+}
+
+/// A format-3 image (before N4): `v2_image_with`'s image stamped with format 3 instead, and
+/// without the net prelude group (NetError), which no format-3 image has.
+fn v3_image_with(dir: &Path, extra: &str, sql: &str) -> PathBuf {
+    old_image_with(dir, 3, extra, sql)
+}
+
+/// `v2_image_with` in image format `format`. For format 3, the net prelude group's rows are
+/// deleted too (nothing in the image refers to NetError).
+fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
     let p = dir.join("old.alang");
     let src = dir.join("v2.al");
     std::fs::write(
@@ -722,9 +734,121 @@ fn v2_image_with(dir: &Path, extra: &str, sql: &str) -> PathBuf {
     );
     std::fs::remove_file(&src).unwrap();
     let c = rusqlite::Connection::open(&p).unwrap();
-    c.execute_batch("PRAGMA user_version = 2;").unwrap();
+    c.execute_batch(&format!("PRAGMA user_version = {format};"))
+        .unwrap();
+    if format == 3 {
+        let net = alang_store::net_prelude_hash().0.to_vec();
+        for t in ["members", "groups"] {
+            c.execute(&format!("DELETE FROM {t} WHERE hash = ?1"), [&net])
+                .unwrap();
+        }
+    }
     c.execute_batch(sql).unwrap();
     p
+}
+
+/// How many `groups` rows the net prelude group has in the image at `p` (0 or 1).
+fn net_group_rows(p: &Path) -> i64 {
+    rusqlite::Connection::open(p)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM groups WHERE hash = ?1",
+            [alang_store::net_prelude_hash().0.to_vec()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_format_3_image_migrates_with_every_hash_unchanged() {
+    let d = temp("v3");
+    let old = v3_image_with(&d, "", "");
+    assert_eq!(net_group_rows(&old), 0);
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let o = Codebase::open_legacy(&old).unwrap();
+    let n = Codebase::open(&new).unwrap();
+    for kind in Kind::ALL {
+        assert_eq!(
+            names_of(&o, kind),
+            names_of(&n, kind),
+            "{kind:?} names and hashes survive"
+        );
+    }
+    for name in ["area", "geo.grow", "lib.std.list.length"] {
+        assert!(names_of(&n, Kind::Term).iter().any(|(n, _, _)| n == name));
+    }
+    // NEW has the net prelude group; OLD is untouched.
+    let g = n.data_group(&alang_store::net_prelude_hash()).unwrap();
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0].ctors.len(), 9);
+    assert_eq!(net_group_rows(&old), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_names_that_are_now_net_builtins() {
+    // N4 plan A16: `tcp-read` is now a built-in, `Conn` a built-in type, and `Closed` and `Busy`
+    // constructors of the prelude's NetError, so a top-level constructor `Closed` clashes and a
+    // namespaced `geo.Busy` ends in a reserved name. This alang refuses all four, so they are
+    // defined under other names and renamed in SQL (a data group's bytes hold its constructors'
+    // names but not its own).
+    let d = temp("v3-net-builtins");
+    let old = v3_image_with(
+        &d,
+        "(data Cone (Cn Int))
+(data Door (Clozed))
+(data geo.Lock (Bizy))",
+        "UPDATE names SET name = 'tcp-read', source = '(def tcp-read 2)' WHERE kind = 'term' AND name = 'side';
+         UPDATE members SET display_name = 'tcp-read', source = '(def tcp-read 2)' WHERE display_name = 'side';
+         UPDATE names SET name = 'Conn', source = '(data Conn (Cn Int))' WHERE kind = 'data' AND name = 'Cone';
+         UPDATE members SET display_name = 'Conn', source = '(data Conn (Cn Int))' WHERE display_name = 'Cone';",
+    );
+    let c = rusqlite::Connection::open(&old).unwrap();
+    patch_group(&c, "data", "Door", b"Clozed", b"Closed");
+    patch_group(&c, "data", "geo.Lock", b"Bizy", b"Busy");
+    drop(c);
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains(
+            "define type `Conn`, constructor `Closed` of `Door`, \
+             constructor `geo.Busy` of `geo.Lock` (ends in `Busy`), term `tcp-read`, \
+             which are now built-ins or end in a built-in name"
+        ),
+        "{msg}"
+    );
+    assert!(!d.join("new.alang").exists(), "NEW doesn't exist");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn opening_a_format_3_image_needs_migration() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = temp("v3-open");
+    let old = v3_image_with(&d, "", "");
+    let before = std::fs::read(&old).unwrap();
+    let e = Codebase::open(&old)
+        .err()
+        .expect("a format-3 image is refused");
+    assert_eq!(e.code, "store.needs_migration");
+    assert!(e.message.contains("format 3, now 4"), "{}", e.message);
+    assert_eq!(
+        std::fs::read(&old).unwrap(),
+        before,
+        "refusing writes nothing"
+    );
+    // Read-only, it is refused the same way before anything is written, not with an internal
+    // SQLite error from installing the net prelude group.
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let writable = std::fs::OpenOptions::new().write(true).open(&old).is_ok();
+    if !writable {
+        let e = Codebase::open(&old)
+            .err()
+            .expect("a format-3 image is refused");
+        assert_eq!(e.code, "store.needs_migration", "{e:?}");
+    }
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -733,7 +857,7 @@ fn a_v2_image_migrates_with_every_hash_unchanged() {
     let old = v2_image(&d, "");
     let e = Codebase::open(&old).err().expect("a v2 image is refused");
     assert_eq!(e.code, "store.needs_migration");
-    assert!(e.message.contains("format 2, now 3"), "{}", e.message);
+    assert!(e.message.contains("format 2, now 4"), "{}", e.message);
     let new = d.join("new.alang");
     migrate_ok(&old, &new);
     let o = Codebase::open_legacy(&old).unwrap();
@@ -1035,7 +1159,7 @@ fn migrate_refuses_a_library_name_that_ends_in_a_builtin() {
         "--version",
         "1.0.0",
     ]));
-    let old = v2_image(&d, "PRAGMA user_version = 3;");
+    let old = v2_image(&d, "PRAGMA user_version = 4;");
     ok(alang(&[
         "lib",
         "install",

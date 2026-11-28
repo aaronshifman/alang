@@ -1,2 +1,0 @@
-(namespace net.internal)
-(def take : (forall (e) (-> Reader (-> Bytes (! e (Option (Pair Bytes Bytes)))) (! [io st exn div | e] (Result (Option Bytes) NetError)))) (fn (r step) (match r ((NetReader c buf) (match (step (ref-get buf)) ((Some (Pair x rest)) (let ((u (ref-set! buf rest))) (Ok (Some x)))) ((None) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok more) (if (eq (bytes-length more) 0) (Ok (None)) (let ((u (ref-set! buf (bytes-append (ref-get buf) more)))) (take r step)))))))))))

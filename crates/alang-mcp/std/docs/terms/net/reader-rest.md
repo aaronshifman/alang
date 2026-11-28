@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @2edb3c3c59232383eb3be944e988b3183c0d27b7902eadf0c3ae2b8781183e19.0
+(reader-rest r) is every byte r has buffered but not handed out, and leaves the buffer empty; it reads nothing. Use it after (Ok None) or NetEof to get the unfinished tail, after NetTooLong to see what was buffered, or to hand the rest of a stream to other code that then reads the Conn itself. st only: no io. Its spec has only an example, as reader's: no Reader can be made in a property.

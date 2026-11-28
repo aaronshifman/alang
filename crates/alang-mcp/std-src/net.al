@@ -223,10 +223,131 @@
                                             (step (fn (b) (split-until b #x"0d0a"))))
   (eq (internal.pieces step (internal.concat chunks)) (internal.feed step chunks)))))
 
+; ---------------------------------------------------------------- bounded cuts
+
+; The pure steps of the readers. A cut looks at a buffer b and says what a read makes of it:
+; None, it needs more bytes; (Some (Ok (Pair piece rest))), a piece; (Some (Err unit)), the
+; piece is longer than m bytes (it cannot fit, whatever comes next). The delimiter search
+; starts at offset i: the caller passes where the last search on a shorter buffer stopped, so
+; a piece that arrives in many reads costs time linear in its length. It is correct whenever
+; no delimiter starts before i.
+
+; A line is the bytes before the first \n, without one \r before it. Without a \n, the line
+; is already too long once b holds more than m + 1 bytes (the next byte could be a \n after a
+; \r), so a bounded reader never buffers more than m + 2 bytes. m < 0 is too long at once.
+(spec internal.line-cut : (-> Bytes Int Int (! [exn] (Option (Result (Pair Bytes Bytes) Unit))))
+  (prop model (fn (ns k) (let ((b (internal.sample ns)))
+    (let ((m (internal.below k (+ 3 (bytes-length b)))))
+      (eq (internal.line-cut b m 0)
+          (match (split-line b)
+            ((Some (Pair l r)) (if (<= (bytes-length l) m) (Some (Ok (Pair l r))) (Some (Err unit))))
+            ((None) (if (> (bytes-length b) (+ m 1)) (Some (Err unit)) (None)))))))))
+  (prop boundary (fn (ns ms) (let ((l (internal.sample-no-nl ns)) (r (internal.sample ms)))
+    (let ((b (bytes-append l (bytes-append #x"0d0a" r))) (n (bytes-length l)))
+      (if (eq (internal.line-cut b n 0) (Some (Ok (Pair l r))))
+          (if (> n 0) (eq (internal.line-cut b (- n 1) 0) (Some (Err unit))) true)
+          false)))))
+  (prop resumes (fn (ns ms k) (let ((a (internal.sample-no-nl ns)) (c (internal.sample ms)))
+    (let ((b (bytes-append a c)) (m (internal.below k 12)))
+      (eq (internal.line-cut b m (bytes-length a)) (internal.line-cut b m 0))))))
+  (prop negative (fn (b k) (eq (internal.line-cut b (- -1 (internal.below k 10)) 0) (Some (Err unit)))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair b (Pair m i)) r) (eq (internal.line-cut b m i) r))))
+    (Cons (Pair (Pair #x"" (Pair 0 0)) (None)) (Cons (Pair (Pair #x"61" (Pair 0 0)) (None))
+    (Cons (Pair (Pair #x"6161" (Pair 0 0)) (Some (Err unit))) (Cons (Pair (Pair #x"610d" (Pair 1 0)) (None))
+    (Cons (Pair (Pair #x"610d0a" (Pair 1 0)) (Some (Ok (Pair #x"61" #x"")))) (Cons (Pair (Pair #x"610a" (Pair 0 0)) (Some (Err unit)))
+    (Cons (Pair (Pair #x"0a62" (Pair 0 0)) (Some (Ok (Pair #x"" #x"62")))) (Cons (Pair (Pair #x"61610a" (Pair 2 2)) (Some (Ok (Pair #x"6161" #x""))))
+    (Cons (Pair (Pair #x"0d0d0a" (Pair 1 1)) (Some (Ok (Pair #x"0d" #x"")))) (Cons (Pair (Pair #x"616161" (Pair 1 0)) (Some (Err unit)))
+    (Cons (Pair (Pair #x"0a" (Pair -1 0)) (Some (Err unit))) (Nil))))))))))))))))
+(def internal.line-cut (fn (b m i) (if (< m 0) (Some (Err unit))
+  (match (internal.find-from b #x"0a" i)
+    ((Some j) (let ((e (if (if (> j 0) (eq (bytes-get b (- j 1)) 13) false) (- j 1) j)))
+      (if (<= e m) (Some (Ok (Pair (bytes-slice b 0 e) (bytes-slice b (+ j 1) (bytes-length b))))) (Some (Err unit)))))
+    ((None) (if (> (bytes-length b) (+ m 1)) (Some (Err unit)) (None)))))))
+
+; A piece is the bytes before the first occurrence of d (non-empty). Without one, the piece is
+; already too long once b holds more than m + |d| - 1 bytes (an occurrence could start no
+; earlier than |b| - |d| + 1), so a bounded reader never buffers more than m + |d| bytes.
+(spec internal.until-cut : (-> Bytes Bytes Int Int (! [exn] (Option (Result (Pair Bytes Bytes) Unit))))
+  (prop model (fn (ns x ms k) (let ((b (internal.sample ns)) (d (bytes-append (internal.sym x) (internal.sample ms))))
+    (let ((m (internal.below k (+ 3 (bytes-length b)))))
+      (eq (internal.until-cut b d m 0)
+          (match (split-until b d)
+            ((Some (Pair a c)) (if (<= (bytes-length a) m) (Some (Ok (Pair a c))) (Some (Err unit))))
+            ((None) (if (> (bytes-length b) (- (+ m (bytes-length d)) 1)) (Some (Err unit)) (None)))))))))
+  (prop boundary (fn (ns x ms) (let ((a (internal.sample-no-nl ns)) (d (bytes-append (internal.sym x) #x"0a"))
+                                     (c (internal.sample ms)))
+    (let ((b (bytes-append a (bytes-append d c))) (n (bytes-length a)))
+      (if (eq (internal.until-cut b d n 0) (Some (Ok (Pair a c))))
+          (if (> n 0) (eq (internal.until-cut b d (- n 1) 0) (Some (Err unit))) true)
+          false)))))
+  (prop resumes (fn (ns x ms qs k) (let ((a (internal.sample ns)) (d (bytes-append (internal.sym x) (internal.sample ms)))
+                                         (c (internal.sample qs)))
+    (let ((b (bytes-append a c)) (m (internal.below k 12)) (i (- (bytes-length a) (- (bytes-length d) 1))))
+      (match (split-until a d)
+        ((Some _) true)
+        ((None) (eq (internal.until-cut b d m (if (< i 0) 0 i)) (internal.until-cut b d m 0))))))))
+  (prop negative (fn (b d k) (eq (internal.until-cut b d (- -1 (internal.below k 10)) 0) (Some (Err unit)))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair b (Pair m i)) r) (eq (internal.until-cut b #x"0d0a" m i) r))))
+    (Cons (Pair (Pair #x"" (Pair 0 0)) (None)) (Cons (Pair (Pair #x"0d" (Pair 0 0)) (None))
+    (Cons (Pair (Pair #x"610d" (Pair 0 0)) (Some (Err unit))) (Cons (Pair (Pair #x"610d" (Pair 1 0)) (None))
+    (Cons (Pair (Pair #x"61610d" (Pair 1 0)) (Some (Err unit))) (Cons (Pair (Pair #x"610d0a62" (Pair 1 0)) (Some (Ok (Pair #x"61" #x"62"))))
+    (Cons (Pair (Pair #x"610d0a" (Pair 0 0)) (Some (Err unit))) (Cons (Pair (Pair #x"0d0a" (Pair 0 0)) (Some (Ok (Pair #x"" #x""))))
+    (Cons (Pair (Pair #x"61610d0a" (Pair 2 1)) (Some (Ok (Pair #x"6161" #x"")))) (Cons (Pair (Pair #x"0d0a" (Pair -1 0)) (Some (Err unit)))
+    (Nil)))))))))))))))
+(def internal.until-cut (fn (b d m i) (let ((k (bytes-length d)))
+  (if (< m 0) (Some (Err unit))
+    (match (internal.find-from b d i)
+      ((Some j) (if (<= j m) (Some (Ok (Pair (bytes-slice b 0 j) (bytes-slice b (+ j k) (bytes-length b))))) (Some (Err unit))))
+      ((None) (if (> (bytes-length b) (- (+ m k) 1)) (Some (Err unit)) (None))))))))
+
+; Every piece cut takes off b, in order, stopping after a too-long one, and what is left.
+(def internal.cuts (fn (cut b) (match (cut b)
+  ((None) (Pair (Nil) b))
+  ((Some (Err u)) (Pair (Cons (None) (Nil)) b))
+  ((Some (Ok (Pair x rest))) (match (internal.cuts cut rest) ((Pair xs r) (Pair (Cons (Some x) xs) r)))))))
+; The same, with the bytes in these chunks: each is appended to the buffer, then every piece is
+; cut off it; after a too-long piece, chunks are only appended.
+(def internal.feed-cuts (fn (cut chunks)
+  (match (fold (fn (acc chunk) (match acc ((Pair (Pair xs stop) buf)
+           (if stop (Pair (Pair xs true) (bytes-append buf chunk))
+             (match (internal.cuts cut (bytes-append buf chunk))
+               ((Pair ys r) (Pair (Pair (append xs ys) (any is-none ys)) r)))))))
+         (Pair (Pair (Nil) false) #x"") chunks)
+    ((Pair (Pair xs _) buf) (Pair xs buf)))))
+; However the stream is cut into chunks, a bounded reader gets the same pieces, the same
+; too-long verdict, and the same rest.
+(law internal.line-cut-chunk-independent (fn (k nss) (let ((chunks (map internal.sample nss)) (m (internal.below k 8)))
+  (eq (internal.cuts (fn (b) (internal.line-cut b m 0)) (internal.concat chunks))
+      (internal.feed-cuts (fn (b) (internal.line-cut b m 0)) chunks)))))
+(law internal.until-cut-chunk-independent (fn (k nss) (let ((chunks (map internal.sample nss)) (m (internal.below k 8)))
+  (eq (internal.cuts (fn (b) (internal.until-cut b #x"0d0a" m 0)) (internal.concat chunks))
+      (internal.feed-cuts (fn (b) (internal.until-cut b #x"0d0a" m 0)) chunks)))))
+
+; The bytes of bs joined, by joining neighbours pairwise until one is left: each byte is
+; copied about log2 (length bs) times, where appending one chunk at a time copies the whole
+; prefix for every chunk.
+(spec internal.join : (-> (List Bytes) (! [div] Bytes))
+  (prop concat (fn (bs) (eq (internal.join bs) (internal.concat bs))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair bs r) (eq (internal.join bs) r))))
+    (Cons (Pair (Nil) #x"") (Cons (Pair (Cons #x"61" (Nil)) #x"61")
+    (Cons (Pair (Cons #x"61" (Cons #x"" (Cons #x"6263" (Nil)))) #x"616263")
+    (Cons (Pair (Cons #x"01" (Cons #x"02" (Cons #x"03" (Cons #x"04" (Cons #x"05" (Nil)))))) #x"0102030405") (Nil)))))))))
+(def internal.pairs (fn (bs) (match bs
+  ((Cons a (Cons b r)) (Cons (bytes-append a b) (internal.pairs r)))
+  (_ bs))))
+(def internal.join (fn (bs) (match bs
+  ((Nil) #x"")
+  ((Cons b (Nil)) b)
+  (_ (internal.join (internal.pairs bs))))))
+
 ; ---------------------------------------------------------------- the reader
 
 ; A connection and the bytes read from it but not yet taken.
 (data Reader (NetReader Conn (Ref Bytes)))
+
+; What a bounded read gives: a piece, EOF before one was complete, or a piece longer than the
+; limit.
+(data Piece (NetGot Bytes) (NetEof) (NetTooLong))
 
 ; A Conn cannot be generated or made without io, so this example builds no reader: reader only
 ; pairs c with an empty buffer, and the reader-* shells are tested against real sockets
@@ -235,23 +356,72 @@
   (prop no-conn-without-io (fn () true)))
 (def reader (fn (c) (NetReader c (ref #x""))))
 
-; Takes the first piece step finds in r's buffer, reading more until there is one: (Ok (Some
-; x)), or (Ok None) at EOF (the buffer keeps what it held).
-(def internal.take : (forall (e) (-> Reader (-> Bytes (! e (Option (Pair Bytes Bytes)))) (! [io st exn div | e] (Result (Option Bytes) NetError))))
-  (fn (r step) (match r ((NetReader c buf)
-    (match (step (ref-get buf))
-      ((Some (Pair x rest)) (let ((u (ref-set! buf rest))) (Ok (Some x))))
-      ((None) (match (tcp-read c 65536)
+; As for reader: no Reader can be made in a property, so this example builds none; reader-rest
+; is tested against real sockets.
+(spec reader-rest : (-> Reader (! [st] Bytes))
+  (prop no-reader-without-io (fn () true)))
+(def reader-rest (fn (r) (match r ((NetReader c buf)
+  (let ((b (ref-get buf))) (let ((u (ref-set! buf #x""))) b))))))
+
+; Reads into r's buffer until (cut b i) decides (see bounded cuts), searching from i: after a
+; read, the next search starts at (from b) for the buffer b before it, and a read asks for
+; (size b) bytes. EOF before the cut decides is NetEof; the buffer keeps what it held.
+(def internal.read-cut (fn (r cut from size i) (match r ((NetReader c buf)
+  (let ((b (ref-get buf)))
+    (match (cut b i)
+      ((Some (Ok (Pair x rest))) (let ((u (ref-set! buf rest))) (Ok (NetGot x))))
+      ((Some (Err _)) (Ok (NetTooLong)))
+      ((None) (match (tcp-read c (size b))
         ((Err e) (Err e))
         ((Ok more) (if (eq (bytes-length more) 0)
-                       (Ok (None))
-                       (let ((u (ref-set! buf (bytes-append (ref-get buf) more)))) (internal.take r step)))))))))))
+                       (Ok (NetEof))
+                       (let ((u (ref-set! buf (bytes-append b more))))
+                         (internal.read-cut r cut from size (from b)))))))))))))
+; A Piece as the unbounded readers give it (they are never too long).
+(def internal.option-of (fn (p) (match p
+  ((Ok (NetGot x)) (Ok (Some x)))
+  ((Ok _) (Ok (None)))
+  ((Err e) (Err e)))))
+; How many bytes to ask for when the buffer b may grow to cap: at most 65536, at least 1.
+(def internal.room (fn (cap b) (let ((n (- cap (bytes-length b)))) (if (< n 1) 1 (if (> n 65536) 65536 n)))))
+; Where a search for d resumes after the buffer b grows: no occurrence starts before
+; |b| - |d| + 1 (one wholly inside b would have been found).
+(def internal.resume (fn (d b) (let ((i (+ 1 (- (bytes-length b) (bytes-length d))))) (if (< i 0) 0 i))))
 
-(def reader-line (fn (r) (internal.take r split-line)))
+(def reader-line (fn (r)
+  (internal.option-of (internal.read-cut r (fn (b i) (internal.line-cut b (bytes-length b) i))
+                                         bytes-length (fn (b) 65536) 0))))
 
-(def reader-exact (fn (r n) (if (< n 0) (Ok (None)) (internal.take r (fn (b) (take-exact b n))))))
+(def reader-line-max (fn (r m) (if (< m 0) (Ok (NetTooLong))
+  (internal.read-cut r (fn (b i) (internal.line-cut b m i)) bytes-length (internal.room (+ m 2)) 0))))
 
-(def reader-until (fn (r d) (if (eq (bytes-length d) 0) (Ok (None)) (internal.take r (fn (b) (split-until b d))))))
+(def reader-until (fn (r d) (if (eq (bytes-length d) 0) (Ok (None))
+  (internal.option-of (internal.read-cut r (fn (b i) (internal.until-cut b d (bytes-length b) i))
+                                         (internal.resume d) (fn (b) 65536) 0)))))
+
+(def reader-until-max (fn (r d m) (if (eq (bytes-length d) 0) (Ok (NetEof)) (if (< m 0) (Ok (NetTooLong))
+  (internal.read-cut r (fn (b i) (internal.until-cut b d m i)) (internal.resume d)
+                     (internal.room (+ m (bytes-length d))) 0)))))
+
+; Reads from c until need more bytes have come or EOF, adding each chunk to acc (last first):
+; (Pair (Ok true) acc) with enough, (Pair (Ok false) acc) at EOF, (Pair (Err e) acc).
+(def internal.gather (fn (c need acc) (if (<= need 0) (Pair (Ok true) acc)
+  (match (tcp-read c 65536)
+    ((Err e) (Pair (Err e) acc))
+    ((Ok more) (let ((k (bytes-length more)))
+      (if (eq k 0) (Pair (Ok false) acc) (internal.gather c (- need k) (Cons more acc)))))))))
+
+(def reader-exact (fn (r n) (if (< n 0) (Ok (None)) (match r ((NetReader c buf)
+  (let ((b0 (ref-get buf)))
+    (match (internal.gather c (- n (bytes-length b0)) (Nil))
+      ((Pair res acc) (let ((b (internal.join (Cons b0 (reverse acc)))))
+        (let ((u (ref-set! buf b)))
+          (match res
+            ((Err e) (Err e))
+            ((Ok false) (Ok (None)))
+            ((Ok true) (match (take-exact b n)
+              ((Some (Pair x rest)) (let ((v (ref-set! buf rest))) (Ok (Some x))))
+              ((None) (Ok (None))))))))))))))))
 
 ; ---------------------------------------------------------------- writing, connecting, serving
 

@@ -56,9 +56,21 @@ const DIVERGENT: &[(&str, &str)] = &[
          connection open and sends no \\n never ends it",
     ),
     (
+        "net.reader-line-max",
+        "reads until the line is complete, too long, or EOF; with the line bounded, what is \
+         left unbounded is time: a peer that keeps the connection open and sends nothing never \
+         ends it",
+    ),
+    (
         "net.reader-until",
         "reads until the delimiter or EOF arrives, which rests on the peer: a peer that keeps \
          the connection open and never sends it never ends it",
+    ),
+    (
+        "net.reader-until-max",
+        "reads until the piece is complete, too long, or EOF; with the piece bounded, what is \
+         left unbounded is time: a peer that keeps the connection open and sends nothing never \
+         ends it",
     ),
     (
         "net.serve",
@@ -213,6 +225,11 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "net.reader",
         "(NetReader c (ref #x\"\")): an empty Bytes literal has no mutants and no variable or \
          argument swap type-checks",
+    ),
+    (
+        "net.reader-rest",
+        "takes the buffer and stores #x\"\": an empty Bytes literal has no mutants and no \
+         variable or argument swap type-checks",
     ),
     (
         "result.result-bind",

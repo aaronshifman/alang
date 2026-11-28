@@ -203,3 +203,165 @@ fn connect_within_connects_or_reports_the_error() {
     drop(held);
     drop(l);
 }
+
+/// A server on another thread that sends `data` in `chunk`-byte writes, 1 ms apart, then closes.
+fn trickle_chunks(data: Vec<u8>, chunk: usize) -> (u16, std::thread::JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_nodelay(true).unwrap();
+        for c in data.chunks(chunk) {
+            s.write_all(c).unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    (port, t)
+}
+
+/// A long line or delimited piece that arrives in many small reads costs time linear in its
+/// length: each read resumes the delimiter search where the last one stopped. A 20 kB piece in
+/// 100-byte writes fits in 2000000 steps, a fifth of eval's default budget; rescanning the
+/// whole buffer after every read (the first version) took more. reader-exact gathers its
+/// chunks and joins them once.
+#[test]
+fn long_pieces_trickled_in_small_chunks_cost_linear_time() {
+    let c = image("");
+    for (call, tail, want) in [
+        ("(reader-line r)", &b"\r\n"[..], "20000"),
+        ("(reader-until r #x\"2d2d\")", &b"--"[..], "20000"),
+        ("(reader-exact r 20000)", &b""[..], "20000"),
+    ] {
+        let mut data = vec![b'a'; 20_000];
+        data.extend_from_slice(tail);
+        let (port, t) = trickle_chunks(data, 100);
+        let src = format!(
+            "(use std.net)
+             (match (tcp-connect \"127.0.0.1\" {port})
+               ((Err e) (show e))
+               ((Ok c) (let ((r (reader c)))
+                 (match {call}
+                   ((Ok (Some b)) (let ((u (tcp-close c))) (show (bytes-length b))))
+                   (x (show x))))))"
+        );
+        let cfg = Config {
+            max_steps: 2_000_000,
+            timeout: Duration::from_secs(20),
+            ..Config::default()
+        };
+        match eval(&c, &src, &cfg)
+            .unwrap_or_else(|ds| panic!("{call}: {ds:#?}"))
+            .outcome
+        {
+            EvalOutcome::Value(v) => assert_eq!(v, format!("\"{want}\""), "{call}"),
+            o => panic!("{call}: {o:?}"),
+        }
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn write_string_sends_utf_8() {
+    let c = image(ECHO);
+    let src = "(use std.net)
+      (match (tcp-listen \"127.0.0.1\" 0)
+        ((Err e) (Left e))
+        ((Ok l) (match (listener-addr l) ((Pair h p)
+          (scope (fn (s)
+            (let ((srv (spawn s (fn () (serve l t.echo)))))
+              (match (tcp-connect h p)
+                ((Err e) (Left e))
+                ((Ok c) (let ((w (write-string c \"\u{e9}\\n\")) (r (reader c)))
+                  (let ((x (reader-line r)))
+                    (let ((u (listener-close l)) (v (tcp-close c)))
+                      (Right (Pair x (await srv)))))))))))))))";
+    assert_eq!(
+        value(&c, src, 0),
+        "(Right (Pair (Ok (Some #x\"c3a9\")) (Ok unit)))"
+    );
+}
+
+/// serve's (Err e) path: a second serve on a listener the first is accepting on gets Busy from
+/// tcp-accept. The second waits 50 ms first, so the first is parked in tcp-accept (plan A24).
+#[test]
+fn a_second_serve_on_a_busy_listener_returns_busy() {
+    let c = image(ECHO);
+    let src = "(use std.net)
+      (match (tcp-listen \"127.0.0.1\" 0)
+        ((Err e) (Left e))
+        ((Ok l) (scope (fn (s)
+          (let ((a (spawn s (fn () (serve l t.echo)))))
+            (let ((u (sleep 50)))
+              (let ((b (serve l t.echo)))
+                (let ((v (listener-close l))) (Right (Pair b (await a)))))))))))";
+    for seed in 0..5 {
+        assert_eq!(
+            value(&c, src, seed),
+            "(Right (Pair (Err (Busy)) (Ok unit)))",
+            "seed {seed}"
+        );
+    }
+}
+
+/// The bounded readers at their limits, against a peer that trickles one byte at a time: a
+/// piece of exactly max bytes fits and max + 1 is too long, the buffer holds no more than max
+/// plus the delimiter, and reader-rest gives what it holds (after NetTooLong, and the tail
+/// after NetEof).
+#[test]
+fn bounded_readers_stop_at_their_limit() {
+    let c = image("");
+    let (port, t) = trickle(b"aaaa\r\nbbbbb\nxyz--wxyz--tail");
+    let src = format!(
+        "(use std.net)
+         (match (tcp-connect \"127.0.0.1\" {port})
+           ((Err e) (Left e))
+           ((Ok c) (let ((r (reader c)))
+             (let ((n (reader-line-max r -1)) (z (reader-until-max r #x\"\" 5))
+                   (a (reader-line-max r 4)) (b (reader-line-max r 4)) (b2 (reader-rest r))
+                   (x (reader-until-max r #x\"2d2d\" 3)) (w (reader-until-max r #x\"2d2d\" 3))
+                   (w2 (reader-rest r)) (e (reader-line-max r 10)) (e2 (reader-rest r)))
+               (let ((u (tcp-close c)))
+                 (Right (Pair (Pair n z) (Pair (Pair a (Pair b b2)) (Pair (Pair x (Pair w w2)) (Pair e e2))))))))))"
+    );
+    assert_eq!(
+        value(&c, &src, 0),
+        "(Right (Pair (Pair (Ok (NetTooLong)) (Ok (NetEof))) \
+         (Pair (Pair (Ok (NetGot #x\"61616161\")) (Pair (Ok (NetTooLong)) #x\"62626262620a\")) \
+         (Pair (Pair (Ok (NetGot #x\"78797a\")) (Pair (Ok (NetTooLong)) #x\"7778797a2d\")) \
+         (Pair (Ok (NetEof)) #x\"2d7461696c\")))))"
+    );
+    t.join().unwrap();
+}
+
+/// A hostile peer streams bytes without a newline as fast as it can: reader-line-max gives
+/// NetTooLong once max + 2 bytes are buffered, at once, holding no more than that.
+#[test]
+fn a_peer_streaming_without_newlines_is_too_long_quickly() {
+    let c = image("");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let chunk = [b'a'; 4096];
+        // Until the client closes: then a write fails.
+        while s.write_all(&chunk).is_ok() {}
+    });
+    let src = format!(
+        "(use std.net)
+         (match (tcp-connect \"127.0.0.1\" {port})
+           ((Err e) (Left e))
+           ((Ok c) (let ((r (reader c)))
+             (let ((x (reader-line-max r 1000)))
+               (let ((n (bytes-length (reader-rest r))) (u (tcp-close c)))
+                 (Right (Pair x n)))))))"
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(value(&c, &src, 0), "(Right (Pair (Ok (NetTooLong)) 1002))");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    t.join().unwrap();
+}

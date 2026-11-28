@@ -64,14 +64,14 @@ Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->flo
 Concurrency (native builds run it on all cores): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
   task spawned into s has ended; spawn : (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))); await; cancel; yield; timeout : (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a)));
   race : (-> (-> Unit (! e a)) (-> Unit (! e b)) (! [exn async | e] (Either a b))); chan n, send, recv ((None) once closed and empty), close; mutex v and (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual (sleep doesn't wait; time passes only when every task waits) unless `clock: "real"`; `seed` (an integer) picks the interleaving.
-Net: types Conn Listener (opaque); NetError: (Refused) (Reset) (Unreachable) (HostNotFound) (AddrInUse) (NotAllowed) (Closed) (Busy) (NetOther String); net-resolve tcp-connect tcp-listen tcp-accept tcp-read tcp-write tcp-shutdown tcp-close listener-close conn-addrs listener-addr.
+Net (TCP; protocols in std): types Conn Listener (opaque; a socket closes on its last drop, or early with tcp-close/listener-close, then (Closed)), prelude NetError: (Refused) (Reset) (Unreachable) (HostNotFound) (AddrInUse) (NotAllowed) (Closed) (Busy) (NetOther String). net-resolve host, tcp-connect host port, tcp-listen host port (port 0: the OS picks one, see listener-addr), tcp-accept, tcp-read c n (up to n bytes, n in 1..=1048576 else net.bad_size; empty Bytes = EOF), tcp-write c bytes, tcp-shutdown (ends writing) are (! [io exn] (Result _ NetError)) yield points; tcp-close listener-close conn-addrs listener-addr are [io]. One reader and one writer per Conn at a time (one accepter per Listener), else (Busy). MCP eval and debug reach only loopback: a name's other addresses are dropped, none left is (NotAllowed) plus note net.not_allowed, unless the server runs `alang serve --allow-net` (CLI eval/debug and builds are open). std.net: addr-parse addr-show, reader with bounded reader-line-max reader-until-max ((NetGot b) (NetEof) (NetTooLong); plain reader-line/until are unbounded) reader-exact reader-rest, write-string, connect-within, serve l handler (a task per conn, closed when handler returns). std.http: get client url, post client url content-type body, request client (HttpRequest method url headers body), client-new/client-with (keep-alive pool) give (Result Response HttpError); redirects follow Fetch (credentials dropped across hosts), http only, a bad method/header/url is (BadRequest why) before sending; no timeout of its own.
 Handlers: (effect (State s) (get : (-> s)) (put : (-> s Unit))) declares operations that add the label (State s) to a row; (handle BODY (get (k) (k 0)) (put (v k) (k unit)) (return (x) x)) runs BODY with one clause per operation (missing, extra or duplicate: type.handler_ops; return is optional); k resumes the rest of BODY at most once (eval.resumed_twice) under the same handler (deep). Only declared effects are handled, not io/st/exn/div/async. main, evaluated expressions, properties, CAFs and spawn/timeout/race thunks may not leave one unhandled (type.unhandled_effect); scope and with-mutex callbacks may.
 Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define, eval or typeof source with (namespace geo)
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
   is private to geo. Tools that take a name (view, update, rename, dependents, notes, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float).
 Libraries: `libs` lists them; `lib_install`/`lib_upgrade`/`lib_remove` manage them (bundle `builtin` = the std this server embeds; every new image has it). Names under lib.NAME are read-only (`lib.read_only`); lib.NAME.lib.… are hidden from short names. After `lib_upgrade`, fix `todo` (`lib.upgraded`, `lib.removed`).
-  std (lib.std): list option result string char int map set array path fs task. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get…; an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
+  std (lib.std): list option result string char int map set array path fs task net http. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get…; an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
 
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
@@ -89,7 +89,7 @@ Workflow:
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval, check and debug runs, which run off the queue: each sees the codebase as of its arrival at the server, and other calls don't wait for it. Pipelined requests may reach the server in any order, so wait for a reply before sending a call that depends on it. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
-  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, task.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
+  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, task.*, net.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
 
 /// The note on ordering that ends the description of every tool answered on the worker.
 macro_rules! one_at_a_time {
@@ -526,7 +526,27 @@ mod tests {
     #[test]
     fn the_instructions_fit() {
         // 64 lines with V6's requires and modular text folded in (replacing text, adding no
-        // line); the cap leaves the one line networking (N4) adds.
+        // line), plus the one Net line networking (N4) adds.
+        assert!(INSTRUCTIONS.lines().count() <= 65);
+    }
+
+    #[test]
+    fn instructions_mention_networking() {
+        for want in [
+            "tcp-connect",
+            "--allow-net",
+            "std.http",
+            "net.not_allowed",
+            "net.*",
+            "task net http.",
+            "empty Bytes = EOF",
+            "(Busy)",
+            "last drop",
+            "reader-line-max",
+            "(BadRequest why)",
+        ] {
+            assert!(INSTRUCTIONS.contains(want), "{want} missing");
+        }
         assert!(INSTRUCTIONS.lines().count() <= 65);
     }
 

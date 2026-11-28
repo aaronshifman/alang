@@ -32,20 +32,21 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 
 ### Upgrading
 
-The current image format is 3 (the core builtins, B1: Bytes literals). Older images, format 2
-(user effects, V7) and before, are refused with `store.needs_migration` until you copy them into
-the current format with `alang migrate OLD NEW`. The old file is left untouched; open the new one
-afterwards. From a format 2 image every hash is unchanged. Images made before effect rows (V3)
-are re-hashed. From a format 1 image, every name keeps its hash, except a wrapper of `spawn`,
-`timeout` or `race` whose scheme quantifies the thunk's effect row: it gets a new hash. A
-definition that uses a word reserved since (`effect` and `handle` in V7), as its name or as a
-local name, fails the migration with `parse.reserved_word`. Rename or update it with the alang
-that made the image, then migrate again.
+The current image format is 4 (networking, N4: the `Conn` and `Listener` types and the prelude
+`NetError`). Older images, format 3 (the core builtins, B1) and before, are refused with
+`store.needs_migration` until you copy them into the current format with `alang migrate OLD NEW`.
+The old file is left untouched; open the new one afterwards. From a format 2 or 3 image every hash
+is unchanged. Images made before effect rows (V3) are re-hashed. From a format 1 image, every name
+keeps its hash, except a wrapper of `spawn`, `timeout` or `race` whose scheme quantifies the
+thunk's effect row: it gets a new hash. A definition that uses a word reserved since (`effect` and
+`handle` in V7), as its name or as a local name, fails the migration with `parse.reserved_word`.
+Rename or update it with the alang that made the image, then migrate again.
 
 `migrate` refuses an image up front with `store.prelude_conflict` when a current name is now a
-builtin or ends in one: a top-level `round`, a namespaced `geo.round`, an effect operation `log`,
-a data type or effect `Bytes`, or such a name in a library. Rename them (or upgrade or remove the
-library) with the old alang first, then migrate.
+builtin or prelude name, or ends in one: a top-level `round` or `tcp-read`, a namespaced
+`geo.round`, an effect operation `log`, a data type or effect `Bytes`, `Conn` or `NetError`, a
+constructor `Closed` or `Busy` (NetError's), or such a name in a library. Rename them (or upgrade
+or remove the library) with the old alang first, then migrate.
 
 ## Using it from Claude Code
 
@@ -144,6 +145,115 @@ and file operations, there are:
 - **`random-seed : (-> Unit (! [io] Int))`**, 63 bits of OS entropy. Properties may not do io,
   so a property that needs randomness takes its seed as a generated argument.
 
+## Networking
+
+Programs can resolve names, open and accept TCP connections, and make HTTP/1.1 requests, with
+the same behaviour in the interpreter and in native builds. Eleven builtins do the socket work;
+the protocols are alang code in std (`std.net` and `std.http`, new in std 0.3.0).
+
+- **Types.** `Conn` and `Listener` are opaque, like `Mutex`: `eq`, `compare`, `hash` and `show`
+  refuse them, and an eval result prints one as `<conn 127.0.0.1:50632 -> 127.0.0.1:8000>`.
+  Errors are the prelude type `(data NetError (Refused) (Reset) (Unreachable) (HostNotFound)
+  (AddrInUse) (NotAllowed) (Closed) (Busy) (NetOther String))`; `NetOther` carries the OS
+  message.
+- **Builtins.** `net-resolve host`, `tcp-connect host port`, `tcp-listen host port`,
+  `tcp-accept`, `tcp-read conn n`, `tcp-write conn bytes` and `tcp-shutdown` (ends the writing
+  half) return `(Result _ NetError)` in the row `[io exn]`, and park only their own task.
+  `tcp-close`, `listener-close`, `conn-addrs` and `listener-addr` are `[io]`. A host is a name or
+  an IP literal. Port 0 lets the OS pick one; `listener-addr` tells you which.
+- **Reading.** `tcp-read` returns at most n bytes, n in 1..=1048576, and empty Bytes at EOF.
+- **Closing.** A socket closes when its last reference is dropped, so an eval, a timeout or a
+  cancelled task never leaks one. `tcp-close` and `listener-close` close early; after that its reads,
+  writes and accepts are `(Err (Closed))`, while `conn-addrs` and `listener-addr` still answer.
+- **One at a time.** A Conn has one reader and one writer at a time, and a Listener one
+  accepter; another task that tries is `(Err (Busy))`.
+
+**The policy.** The CLI's `eval` and `debug`, `check` and native builds reach any host. MCP `eval`
+and debug sessions reach only loopback (127.0.0.0/8, `::1`), unless the server was started with
+`alang serve --allow-net`. A name that resolves to a mix keeps only its loopback addresses,
+silently. When nothing is left, the builtin returns `(Err (NotAllowed))`, and the reply carries a
+`net.not_allowed` note that names the builtin and the host.
+
+**Bounded readers.** `std.net`'s `reader` buffers a Conn. `reader-line-max r max` and
+`reader-until-max r delim max` read one piece of at most `max` bytes and give `(NetGot bytes)`,
+`(NetEof)` or `(NetTooLong)`, so a peer can't make you buffer without limit. Use them on
+untrusted peers: `reader-line` and `reader-until` are unbounded. `reader-exact` reads n bytes and
+`reader-rest` takes what is buffered. `std.http` bounds the response head at 64 KiB and the body at
+the client's `max-body` (16 MiB with `client-new`).
+
+An HTTP GET against a server on 127.0.0.1:
+
+```lisp
+(use std.http)
+(match (get (client-new) "http://127.0.0.1:8000/hello.txt")
+  ((Ok (HttpResponse status reason headers body)) (Pair status (bytes->string body)))
+  ((Err e) (panic (show e))))
+; (Pair 200 (Some "hello from 127.0.0.1\n")) : (Pair Int (Option String))
+```
+
+`get`, `post` and `request` keep connections alive in the client's pool and follow up to 5
+redirects with Fetch's rules. A redirect to another host drops `Authorization`,
+`Proxy-Authorization` and `Cookie`. A method, header or URL that can't be sent as given is
+`(Err (BadRequest why))`, before anything is sent. There is no https, and no built-in timeout:
+wrap a call in `timeout`.
+
+An echo server, with `std.net`'s `serve`, which runs each connection's handler in its own task
+and closes the connection when the handler returns:
+
+```lisp
+(namespace demo)
+(use std.net)
+; Echoes each line back until the client closes or sends a line over 1024 bytes.
+(def echo-lines (fn (r c) (match (reader-line-max r 1024)
+  ((Ok (NetGot line)) (match (tcp-write c (bytes-append line #x"0a"))
+    ((Ok u) (echo-lines r c))
+    ((Err e) unit)))
+  (_ unit))))
+(def echo (fn (c) (echo-lines (reader c) c)))
+; One line from r as text, or (None) at EOF, on an error or past 1024 bytes.
+(def line (fn (r) (match (reader-line-max r 1024)
+  ((Ok (NetGot b)) (bytes->string b))
+  (_ (None)))))
+```
+
+Define it, then evaluate a client against it in the same run:
+
+```lisp
+(namespace demo)
+(use std.net)
+(match (tcp-listen "127.0.0.1" 0)
+  ((Err e) (Err e))
+  ((Ok l) (scope (fn (s)
+    (let ((server (spawn s (fn () (serve l echo))))
+          (port (match (listener-addr l) ((Pair _ p) p))))
+      (match (tcp-connect "127.0.0.1" port)
+        ((Err e) (Err e))
+        ((Ok c) (let ((w (write-string c "hello\nworld\n"))
+                      (r (reader c))
+                      (a (line r))
+                      (b (line r))
+                      (u (tcp-close c))
+                      (v (listener-close l)))
+                  (Ok (Pair a b))))))))))
+; (Ok (Pair (Some "hello") (Some "world"))) : (Result (Pair (Option String) (Option String)) NetError)
+```
+
+`listener-close` ends `serve`'s accept loop, and `serve` returns once its handlers have.
+
+The new error codes:
+
+| Code | Meaning |
+| --- | --- |
+| `net.bad_port` | A port outside 0..=65535 was given to `tcp-connect` or `tcp-listen`. |
+| `net.bad_size` | A read size outside 1..=1048576 was given to `tcp-read`. |
+| `net.not_allowed` | A note: an MCP `eval` or debug session was refused a non-loopback host. |
+| `eval.too_many_sockets` | An eval would hold more than 1024 sockets at once. |
+
+Images made before networking are format 3: copy them with `alang migrate` (see Upgrading),
+after renaming any name that is now built in, such as a `tcp-read` or a constructor `Closed`.
+`migrate` keeps the image's std as it was; `alang lib upgrade --codebase FILE lib.std builtin`
+(or the `lib_upgrade` tool) then brings it to 0.3.0, with `std.net` and `std.http`.
+
 ## The CLI
 
 Every command but `guide` and `migrate` takes `--codebase <file>` (or `--codebase=<file>`). Diagnostics go to
@@ -155,7 +265,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
 | `alang migrate OLD NEW` | Copy an image made by an older alang into a new file in the current format (the old file is untouched). |
-| `alang serve` | Run the MCP server on stdio. Creates the codebase if missing. |
+| `alang serve [--allow-net]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking). |
 | `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
 | `alang eval [--seed n] [--real-clock] '<expr>'` | Type-check and run an expression in the interpreter. `--seed` picks the interleaving of spawned tasks (default 0); `--real-clock` makes `sleep` really wait. |
 | `alang check [name] [--trials n] [--seed s\|random] [--exhaustive] [--prove]` | Run specs and laws; exits 1 unless every property passed. `--prove` also tries an SMT proof (see Proofs). |

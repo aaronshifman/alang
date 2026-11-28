@@ -97,14 +97,18 @@ fn probe(path: &Path, setting: &str, timeout: Duration) -> Result<Flavour, Strin
         .spawn()
         .map_err(|e| format!("cannot run {} (from {setting}): {e}", path.display()))?;
     // Read both pipes off this thread, so a full pipe never stalls the probe.
+    // Read both pipes off this thread, so a full pipe never stalls the probe, and wait for
+    // them no longer than the probe: a grandchild (behind a shim) may hold them open.
     let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut r) = r {
                 let _ = r.read_to_end(&mut buf);
             }
-            String::from_utf8_lossy(&buf).into_owned()
-        })
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+        rx
     };
     let out = drain(child.stdout.take().map(|r| Box::new(r) as _));
     let err = drain(child.stderr.take().map(|r| Box::new(r) as _));
@@ -113,19 +117,26 @@ fn probe(path: &Path, setting: &str, timeout: Duration) -> Result<Flavour, Strin
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
-            Ok(None) => {
+            other => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(fail(format!(
-                    "`--version` did not answer within {} s",
-                    timeout.as_secs_f64()
-                )));
+                return Err(fail(match other {
+                    Err(e) => format!("cannot wait for `--version`: {e}"),
+                    _ => format!(
+                        "`--version` did not answer within {} s",
+                        timeout.as_secs_f64()
+                    ),
+                }));
             }
-            Err(e) => return Err(fail(format!("cannot wait for `--version`: {e}"))),
         }
     };
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
+    let left = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(200))
+    };
+    let stdout = out.recv_timeout(left()).unwrap_or_default();
+    let stderr = err.recv_timeout(left()).unwrap_or_default();
     let quoted = || {
         let e = stderr.trim();
         if e.is_empty() {
@@ -685,7 +696,9 @@ mod tests {
         assert!(flavour_of("foo").is_err());
     }
 
-    /// An executable shell script `name` in a fresh scratch directory, for `probe`.
+    /// An executable shell script `name` in a fresh scratch directory, for `probe`; `done`
+    /// removes the directory.
+    #[cfg(unix)]
     fn script(name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let dir =
@@ -697,6 +710,12 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
+    fn done(script: &Path) {
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_failing_version_probe_reports_its_stderr() {
         let p = script(
@@ -707,8 +726,10 @@ mod tests {
         assert!(e.contains("no version is set for z3"), "{e}");
         assert!(e.contains("from ALANG_SMT"), "{e}");
         assert!(!e.contains("not a supported solver"), "{e}");
+        done(&p);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_hanging_version_probe_times_out() {
         let p = script("hangs", "sleep 30");
@@ -720,8 +741,25 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+        done(&p);
     }
 
+    /// A shim that exits but leaves a process holding its output open does not hang the probe.
+    #[cfg(unix)]
+    #[test]
+    fn a_lingering_grandchild_does_not_hang_the_probe() {
+        let p = script("lingers", "sleep 30 &\necho 'Z3 version 5.4.1'");
+        let started = Instant::now();
+        let _ = probe(&p, "ALANG_SMT", Duration::from_millis(500));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        done(&p);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_working_version_probe_gives_the_flavour() {
         let p = script("fake-z3", "echo 'Z3 version 5.4.1 - 64 bit'");
@@ -729,12 +767,14 @@ mod tests {
             probe(&p, "ALANG_SMT", Duration::from_secs(10)),
             Ok(Flavour::Z3)
         );
+        done(&p);
         let p = script("chatty", "echo hello\necho 'some warning' >&2");
         let e = probe(&p, "ALANG_SMT", Duration::from_secs(10)).unwrap_err();
         assert!(
             e.contains("not a supported solver") && e.contains("some warning"),
             "{e}"
         );
+        done(&p);
     }
 
     #[test]

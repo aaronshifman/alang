@@ -1583,14 +1583,16 @@ impl Codebase {
     }
 
     /// `store.prelude_conflict` when the image's current names clash with anything built in
-    /// since it may have been written (types, terms and effect operations): `alang migrate`
-    /// refuses such an image up front. Reads only, so it works on an `open_legacy` codebase.
+    /// since it may have been written (B1's and N4's built-in terms and types, and N4's prelude
+    /// type NetError and its constructors), by types, constructors, terms, effects, operations or
+    /// laws: `alang migrate` refuses such an image up front. Reads only, so it works on an
+    /// `open_legacy` codebase.
     pub fn refuse_late_builtins(&self) -> Result<(), Diagnostic> {
         crate::prelude::refuse_late_builtins(&self.conn)
     }
 
     /// Every current name, libraries' included, that clashes with anything built in since
-    /// images may have been written (B1's built-ins), described (``term `geo.round` (ends in
+    /// images may have been written (B1's and N4's built-ins, and N4's prelude names), described (``term `geo.round` (ends in
     /// `round`)``, `` … in library `lib.geo` ``): what `refuse_late_builtins` refuses.
     pub fn late_builtin_clashes(&self) -> Result<Vec<String>, Diagnostic> {
         crate::prelude::late_builtin_clashes(&self.conn)

@@ -823,31 +823,50 @@ fn a_format_3_image_migrates_with_every_hash_unchanged() {
 
 #[test]
 fn migrate_refuses_names_that_are_now_net_builtins() {
-    // N4 plan A16: `tcp-read` is now a built-in, `Conn` a built-in type, and `Closed` and `Busy`
-    // constructors of the prelude's NetError, so a top-level constructor `Closed` clashes and a
-    // namespaced `geo.Busy` ends in a reserved name. This alang refuses all four, so they are
-    // defined under other names and renamed in SQL (a data group's bytes hold its constructors'
-    // names but not its own).
+    // N4 plan A16: `tcp-read` and `tcp-accept` are now built-ins, `Conn` and `Listener` built-in
+    // types, and `NetError` with its constructors `Closed` and `Busy` prelude names. So a
+    // top-level term, effect operation, type or constructor with one of these names clashes, and
+    // a namespaced name ending in one (`geo.Listener`, `geo.Busy`) is reserved. This alang
+    // refuses them all, so they are defined under other names and renamed in SQL (a group's
+    // bytes hold its constructors' and operations' names but not its own name).
     let d = temp("v3-net-builtins");
+    let rename = |kind: &str, from: &str, to: &str, src: &str| {
+        format!(
+            "UPDATE names SET name = '{to}', source = '{src}' WHERE kind = '{kind}' AND name = '{from}';\n\
+             UPDATE members SET display_name = '{to}', source = '{src}' WHERE display_name = '{from}';\n"
+        )
+    };
+    let sql = [
+        rename("term", "side", "tcp-read", "(def tcp-read 2)"),
+        rename("data", "Cone", "Conn", "(data Conn (Cn Int))"),
+        rename("data", "NetErrox", "NetError", "(data NetError (Nx Int))"),
+        rename(
+            "data",
+            "geo.Listenex",
+            "geo.Listener",
+            "(data geo.Listener (Lx Int))",
+        ),
+    ]
+    .concat();
     let old = v3_image_with(
         &d,
-        "(data Cone (Cn Int))
-(data Door (Clozed))
-(data geo.Lock (Bizy))",
-        "UPDATE names SET name = 'tcp-read', source = '(def tcp-read 2)' WHERE kind = 'term' AND name = 'side';
-         UPDATE members SET display_name = 'tcp-read', source = '(def tcp-read 2)' WHERE display_name = 'side';
-         UPDATE names SET name = 'Conn', source = '(data Conn (Cn Int))' WHERE kind = 'data' AND name = 'Cone';
-         UPDATE members SET display_name = 'Conn', source = '(data Conn (Cn Int))' WHERE display_name = 'Cone';",
+        "(data Cone (Cn Int))\n(data Door (Clozed))\n(data geo.Lock (Bizy))\n\
+         (data NetErrox (Nx Int))\n(data geo.Listenex (Lx Int))\n\
+         (effect Srv (tcp-accxpt : (-> Unit)))",
+        &sql,
     );
     let c = rusqlite::Connection::open(&old).unwrap();
     patch_group(&c, "data", "Door", b"Clozed", b"Closed");
     patch_group(&c, "data", "geo.Lock", b"Bizy", b"Busy");
+    patch_group(&c, "effect", "Srv", b"tcp-accxpt", b"tcp-accept");
     drop(c);
     let msg = prelude_conflict(&d, &old);
     assert!(
         msg.contains(
-            "define type `Conn`, constructor `Closed` of `Door`, \
+            "define type `Conn`, constructor `Closed` of `Door`, type `NetError`, \
+             type `geo.Listener` (ends in `Listener`), \
              constructor `geo.Busy` of `geo.Lock` (ends in `Busy`), term `tcp-read`, \
+             operation `tcp-accept` of `Srv`, \
              which are now built-in or prelude names, or end in one"
         ),
         "{msg}"
@@ -891,7 +910,9 @@ fn opening_a_format_3_image_needs_migration() {
     // SQLite error from installing the net prelude group.
     std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o444)).unwrap();
     let writable = std::fs::OpenOptions::new().write(true).open(&old).is_ok();
-    if !writable {
+    if writable {
+        eprintln!("note: running as root, so the read-only open is not tested");
+    } else {
         let e = Codebase::open(&old)
             .err()
             .expect("a format-3 image is refused");

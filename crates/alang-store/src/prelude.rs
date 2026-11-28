@@ -586,6 +586,16 @@ mod tests {
                 "`{n}` is in LATE_BUILTIN_TERMS but not a built-in"
             );
         }
+        // And the other way for N4: a built-in whose signature mentions an N4 type is listed.
+        for (b, sig) in alang_types::BUILTINS {
+            let n4 = sig
+                .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+                .any(|w| matches!(w, "Conn" | "Listener" | "NetError"));
+            assert!(
+                !n4 || LATE_BUILTIN_TERMS.contains(b),
+                "`{b}` uses an N4 type but is not in LATE_BUILTIN_TERMS"
+            );
+        }
         let net_types: Vec<&str> = PRELUDE_NET.iter().map(|(n, _)| *n).collect();
         for n in LATE_BUILTIN_TYPES {
             assert!(

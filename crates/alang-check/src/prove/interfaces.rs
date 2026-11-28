@@ -35,16 +35,31 @@ pub(crate) struct Interfaces<'a> {
 }
 
 /// Validity per (prop, impl, ancestors), for one `check`/`cached`/`cached_all` call: dropped
-/// whenever the call stores or forgets a proof ([`proofcache::Cache`]).
+/// whenever the call stores or forgets a proof, or records a `false` failure
+/// ([`proofcache::Cache`]). Whether a prop reaches a callee depends on code alone, so it is kept.
 #[derive(Default)]
 pub(crate) struct Memo {
     valid: HashMap<(MemberRef, Option<MemberRef>, Vec<Pair>), Option<Valid>>,
+    /// Per (prop, callee): see [`reaches`].
+    reaches: HashMap<(MemberRef, MemberRef), bool>,
 }
 
 impl Memo {
     pub(crate) fn clear(&mut self) {
         self.valid.clear();
     }
+}
+
+/// Whether `q`'s inlined program (V5's, no specs) against `callee` fills `callee`'s all-`Int`
+/// instance with its body: then a valid proof of `q` discharged that body's definedness
+/// obligations and recorded its assume-total, so abstracting `callee` loses neither (A6, as
+/// refined after the final review). A prop that ignores its subject never reaches it.
+fn reaches(cb: &Codebase, q: &PropInfo, callee: MemberRef) -> bool {
+    mono::property(cb, q.member, &q.name, Some(callee)).is_ok_and(|prog| {
+        prog.funs
+            .iter()
+            .any(|f| f.member == callee && !f.opaque && f.inst.iter().all(|t| *t == mono::MTy::Int))
+    })
 }
 
 impl<'a> Interfaces<'a> {
@@ -148,6 +163,7 @@ impl<'a> Interfaces<'a> {
 
 impl mono::Specs for Interfaces<'_> {
     /// `callee`'s spec props whose proof against it is valid, minus any on the ancestor chain
+    /// (`None` unless one of them reaches `callee`, see [`reaches`])
     /// and any a concrete input refutes (a `false` failure in its checks row: a proof merged
     /// next to that refutation is not yet forgotten, but is no axiom); `None` when none are
     /// left, or `callee` has no current name.
@@ -161,7 +177,17 @@ impl mono::Specs for Interfaces<'_> {
                 usable.push(q);
             }
         }
-        (!usable.is_empty()).then_some(usable)
+        // Abstracted only when some usable prop's proof covered the body (see [`reaches`]);
+        // the others are true, so they come along as axioms.
+        let cb = self.cb;
+        let covered = usable.iter().any(|q| {
+            *self
+                .memo
+                .reaches
+                .entry((q.member, callee))
+                .or_insert_with(|| reaches(cb, q, callee))
+        });
+        covered.then_some(usable)
     }
 
     fn requires(&mut self, callee: MemberRef) -> Vec<(String, MemberRef)> {

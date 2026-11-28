@@ -234,6 +234,7 @@ impl Attempting<'_> {
                 r.counterexample = Some(small.iter().map(Val::source).collect());
                 if recordable(&r) {
                     cb.record_check(&to_record(p, implementation, &r))?;
+                    cache.checked(is_false_failure(&r));
                 }
             }
             Attempt::Mismatch(m) => mismatch(&mut r, m),

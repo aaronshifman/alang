@@ -16,6 +16,7 @@ use crate::enumerate::Enumerator;
 use crate::evidence::Evidence;
 use crate::generate::{Gen, data_names};
 use crate::harness::{Harness, Trial};
+use crate::order::callee_first;
 use crate::precondition::preconditions;
 use crate::proofcache::{self, Row};
 use crate::prove::combine::{
@@ -650,6 +651,15 @@ fn check_with(
 ) -> Result<CheckReport, Diagnostic> {
     let deadline = Instant::now() + cfg.time;
     let selected = select(cb, scope)?;
+    // Under `prove`, callees first (see `order.rs`), so a caller's modular proof sees its
+    // callees' final props; results are still reported in the scope's order (`ranks`).
+    let (selected, ranks): (Vec<PropInfo>, Vec<usize>) = if prover.is_some() {
+        let order = callee_first(cb, &selected)?;
+        (order.iter().map(|&i| selected[i].clone()).collect(), order)
+    } else {
+        let n = selected.len();
+        (selected, (0..n).collect())
+    };
     let cx = cb.eval_context()?;
     // One validity memo for the whole call (A9), dropped by every proof stored or forgotten.
     let mut cache = proofcache::Cache::load(cb)?;
@@ -749,7 +759,9 @@ fn check_with(
     // spec properties reported, in order.
     let mut owners: Vec<Option<String>> = Vec::new();
     let mut callers: Vec<(String, MemberRef)> = Vec::new();
-    let mut report = |out: &mut Vec<CheckResult>, r, p: &PropInfo, imp: Option<MemberRef>| {
+    let mut reported: Vec<usize> = Vec::new();
+    let mut report = |out: &mut Vec<CheckResult>, r, p: &PropInfo, imp: Option<MemberRef>, rank| {
+        reported.push(rank);
         if let (Some(t), Some(m)) = (&p.target, imp)
             // By target, not member: equal definitions under two names are one member, and
             // each target's results get the warnings under its own name (computed once).
@@ -760,10 +772,11 @@ fn check_with(
         owners.push(p.target.clone());
         out.push(r);
     };
-    for work in plan {
+    // Each plan entry is one property of `selected`, in order.
+    for (work, &rank) in plan.into_iter().zip(&ranks) {
         let (p, implementation, cached, sample, eligible, proof) = match work {
             Plan::Known(r, p, imp) => {
-                report(&mut out, r, p, imp);
+                report(&mut out, r, p, imp, rank);
                 continue;
             }
             Plan::Skip => continue,
@@ -806,6 +819,7 @@ fn check_with(
                 None => {
                     if recordable(&r) {
                         cb.record_check(&to_record(p, implementation, &r))?;
+                        cache.checked(false_failure(r.status, r.fault.as_deref()));
                     }
                     r
                 }
@@ -838,8 +852,17 @@ fn check_with(
             _ => shown(cb, &mut cache, p, implementation, r, proof.valid)?,
         };
         let r = annotate(cb, p, r);
-        report(&mut out, r, p, implementation);
+        report(&mut out, r, p, implementation, rank);
     }
+    // Back to the scope's order.
+    let mut back: Vec<usize> = (0..out.len()).collect();
+    back.sort_by_key(|&i| reported[i]);
+    let mut slots: Vec<Option<(CheckResult, Option<String>)>> =
+        out.into_iter().zip(owners).map(Some).collect();
+    let (mut out, owners): (Vec<CheckResult>, Vec<Option<String>>) = back
+        .iter()
+        .map(|&i| slots[i].take().expect("each once"))
+        .unzip();
     // Spec §5 (A11): with `prove`, the callers' call sites, each caller's warnings on its
     // first result.
     let mut unchecked_callers = Vec::new();

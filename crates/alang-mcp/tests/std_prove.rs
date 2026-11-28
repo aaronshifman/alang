@@ -70,9 +70,27 @@ fn std_proves_with_no_mismatches() {
     big_stack(|| {
         let started = Instant::now();
         let mut c = image();
-        let mut owners = spec_targets(&c);
-        owners.extend(laws(&c));
-        assert!(!owners.is_empty(), "std has no properties");
+        let mut known = spec_targets(&c);
+        known.extend(laws(&c));
+        assert!(!known.is_empty(), "std has no properties");
+        // Callee first, as one `check --prove` over them would go (V6): a caller checked
+        // before its callee's props are proved gets a modular key that is stale at the end.
+        let props: Vec<_> = c
+            .props()
+            .unwrap()
+            .into_iter()
+            .filter(|p| known.contains(p.target.as_deref().unwrap_or(&p.name)))
+            .collect();
+        let mut owners: Vec<String> = Vec::new();
+        for i in alang_check::callee_first(&c, &props).unwrap() {
+            let o = props[i]
+                .target
+                .clone()
+                .unwrap_or_else(|| props[i].name.clone());
+            if !owners.contains(&o) {
+                owners.push(o);
+            }
+        }
         let cfg = CheckConfig {
             time: Duration::from_secs(600),
             prove: Some(ProveConfig::default()),
@@ -114,6 +132,9 @@ fn std_proves_with_no_mismatches() {
                     let p = r.proof.as_ref().unwrap();
                     let mut line =
                         format!("{} [{}]", r.property, p.method.as_deref().unwrap_or("?"));
+                    if !p.callees.is_empty() {
+                        line.push_str(&format!(" modular via {}", p.callees.join(", ")));
+                    }
                     if !p.assumptions.is_empty() {
                         line.push_str(&format!(" assuming {}", p.assumptions.join(", ")));
                     }
@@ -152,9 +173,35 @@ fn std_proves_with_no_mismatches() {
             owners.len(),
             started.elapsed()
         );
-        println!("proved: {}", proved.len());
+        // What stays proved once the run is over: a modular proof whose key went stale later in
+        // the run is proved in-run but not persisted.
+        let persisted: BTreeSet<String> = alang_check::cached_all(&c)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.evidence == Some(alang_check::Evidence::Proved))
+            .map(|r| r.property)
+            .filter(|n| rs.iter().any(|r| r.property == *n))
+            .collect();
+        let modular = rs
+            .iter()
+            .filter(|r| r.proof.as_ref().is_some_and(|p| !p.callees.is_empty()))
+            .count();
+        println!(
+            "proved: {} in-run ({modular} modular), {} persisted",
+            proved.len(),
+            persisted.len()
+        );
         for p in &proved {
             println!("  {p}");
+        }
+        for r in &rs {
+            let in_run = r
+                .proof
+                .as_ref()
+                .is_some_and(|p| p.status == ProofStatus::Proved);
+            if in_run && !persisted.contains(&r.property) {
+                println!("  not persisted: {}", r.property);
+            }
         }
         println!("not_attempted: {na}");
         let mut groups: Vec<_> = not_attempted.iter().collect();

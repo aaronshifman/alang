@@ -265,10 +265,12 @@ an uninterpreted function and its proved props become axioms. That reads `passed
 induction on xs, modular via append)` (MCP: `proof.method: "modular"`, `callees: ["append"]`,
 `by: "induction on xs"`). A callee is abstracted only when it is not the property's own subject,
 not mutually recursive, called at the Int instance (props are proved at Int, so they say nothing
-about `(List Bool)`), and has at least one proved prop; requires rows are always inlined. The
-modular attempt gets half the property's time, at most 4 s; when it can't decide, isn't
-attempted, or the solver's counterexample passes in the interpreter (the interface is too weak),
-the property falls back to the inlined attempt with the rest of its time. A modular proof is
+about `(List Bool)`), and has at least one proved prop that uses it (calls it, so that its proof
+covered the callee's body, a possible division by zero included); its other proved props come
+along as axioms. Requires rows are always inlined. The modular attempt gets half the property's
+time, at most 4 s; when it can't decide, isn't attempted, or the solver's counterexample passes
+in the interpreter (the interface is too weak), the property falls back to the inlined attempt
+with the rest of its time. A modular proof is
 cached by its exact query (the callees' signatures and axioms, not their bodies), so it survives
 any change to a callee's implementation once the callee's props are proved again: until then the
 caller shows its sampled evidence, and re-proving the callee brings the caller's proof back

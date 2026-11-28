@@ -2760,6 +2760,12 @@ impl Codebase {
         self.items_sorted(&view, dependencies(&self.conn, m)?)
     }
 
+    /// The members `m` refers to directly, from the dependency rows alone (no names or types):
+    /// cheap enough to walk the reference graph with.
+    pub fn member_refs(&self, m: MemberRef) -> Result<Vec<MemberRef>, Diagnostic> {
+        dependencies(&self.conn, m)
+    }
+
     pub fn history(&self, name: &str) -> Result<Vec<LogEntry>, Diagnostic> {
         log(&self.conn, name)
     }

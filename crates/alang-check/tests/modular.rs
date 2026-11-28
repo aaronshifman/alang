@@ -860,3 +860,79 @@ fn a_modular_proof_is_decided_again_after_a_callee_prop_is_proved_in_the_same_ca
     let r = plain(&mut c, "rev/len");
     assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
 }
+
+#[test]
+fn a_callee_whose_props_never_reach_it_is_inlined() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // c/trivial is proved, but never calls c, so its proof never covered c's body, which
+    // divides by zero at 77777 (derived-seed sampling, deterministic, misses it). Were c
+    // abstracted through it, `uses` would be "proved, modular via c" though (c 77777) faults.
+    let mut c = cb("(def c (fn (x) (/ 1 (- x 77777))))
+(spec c : (-> Int Int) (prop trivial (fn (x) (eq x x))))
+(law uses (fn (x) (eq (c x) (c x))))");
+    assert_eq!(
+        prove_one(&mut c, "c/trivial", cfg()).status,
+        ProofStatus::Proved
+    );
+    let p = prove_one(&mut c, "uses", generous());
+    assert!(p.callees.is_empty(), "{p:?}");
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    assert!(
+        p.reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("possible division by zero")),
+        "{p:?}"
+    );
+    assert!(c.cache_rows().unwrap().modular_proofs.is_empty());
+}
+
+#[test]
+fn a_prop_that_reaches_its_callee_carries_props_that_do_not() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // `pos` calls f, so its proof covered f's body: f is abstracted, and `other` (true, proved,
+    // but not about f) comes along as an axiom too.
+    let mut c = cb("(def f (fn (x) (if (> x 0) x 1)))
+(spec f : (-> Int Int) (prop pos (fn (x) (> (f x) 0))) (prop other (fn (x) (eq (+ x 0) x))))
+(law uses (fn (x) (>= (f x) 1)))");
+    for n in ["f/pos", "f/other"] {
+        assert_eq!(
+            prove_one(&mut c, n, cfg()).status,
+            ProofStatus::Proved,
+            "{n}"
+        );
+    }
+    let p = prove_one(&mut c, "uses", generous());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.callees, ["f"], "{p:?}");
+}
+
+#[test]
+fn under_prove_callees_are_proved_before_their_callers() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // `a-quad` sorts before `z-dbl`, which it calls: one `check --prove` over everything
+    // proves z-dbl's prop first, so a-quad/four is proved modularly through it (attempted
+    // first, it would be proved inline, with no callees), and that proof is the one a later
+    // plain check finds. Results still come in name order.
+    let mut c = cb("(def z-dbl (fn (n) (+ n n)))
+(spec z-dbl : (-> Int Int) (prop twice (fn (n) (eq (z-dbl n) (* 2 n)))))
+(def a-quad (fn (n) (z-dbl (z-dbl n))))
+(spec a-quad : (-> Int Int) (prop four (fn (n) (eq (a-quad n) (* 4 n)))))");
+    let all = CheckConfig {
+        time: Duration::from_secs(180),
+        prove: Some(generous()),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::All, &all).unwrap();
+    let names: Vec<&str> = rs.iter().map(|r| r.property.as_str()).collect();
+    assert_eq!(names, ["a-quad/four", "z-dbl/twice"], "{rs:#?}");
+    assert_eq!(rs[0].proof.as_ref().unwrap().callees, ["z-dbl"], "{rs:#?}");
+    let r = plain(&mut c, "a-quad/four");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof.unwrap().callees, ["z-dbl"]);
+}

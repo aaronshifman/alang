@@ -10,6 +10,9 @@ pub mod generate;
 mod harness;
 mod merge;
 pub mod mutate;
+mod order;
+#[doc(hidden)]
+pub use order::callee_first;
 mod precondition;
 mod proofcache;
 pub mod prove;

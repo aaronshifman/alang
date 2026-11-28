@@ -72,6 +72,14 @@ impl Cache {
         self.epoch
     }
 
+    /// A checks row was recorded; `refuted`: it is a `false` failure, which makes that prop no
+    /// axiom (`Interfaces::refuted`), so validity decided before it may be stale.
+    pub(crate) fn checked(&mut self, refuted: bool) {
+        if refuted {
+            self.changed();
+        }
+    }
+
     fn changed(&mut self) {
         self.memo.clear();
         self.epoch += 1;

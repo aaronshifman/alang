@@ -1963,6 +1963,14 @@ impl<'p> Machine<'p, '_, '_> {
     }
 }
 
+/// Name-resolution threads running now, across every run in the process (`Machine::resolve`),
+/// abandoned ones included.
+static LIVE_RESOLVERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The most resolution threads at once; past it, a lookup blocks its run instead (and can't be
+/// cancelled). Abandoned threads count until their resolver returns, so the cap leaves room for
+/// a burst of abandoned slow lookups (tests abandon ten 3 s ones in a row).
+const MAX_RESOLVERS: usize = 32;
+
 /// The network builtins (N4). The OS side is `crate::net`; the sockets live in `Heap.socks`.
 impl Machine<'_, '_, '_> {
     fn net_prim(&mut self, p: Prim, a: &[Word]) -> Result<PrimResult, Fault> {
@@ -2213,6 +2221,10 @@ impl Machine<'_, '_, '_> {
     /// literal resolves at once; any other name on a thread of its own, the task parking on
     /// `Key::Resolve` meanwhile, so a cancellation (a `timeout`) withdraws it at once (spec §3.3).
     /// `None`: wait (`park_resolve`); the statement runs again once the result has arrived.
+    ///
+    /// An abandoned thread (its task was cancelled, or the eval ended) outlives the eval until
+    /// the resolver returns; its result is dropped. At most `MAX_RESOLVERS` run at once in the
+    /// process: past that, the lookup runs here, blocking the run as it did before N4 Task 3.
     fn resolve(&mut self, host: &str) -> Option<Result<Vec<std::net::IpAddr>, NetErr>> {
         if let Some(r) = self.task_mut().resolving.as_mut() {
             if !r.ready() {
@@ -2223,6 +2235,11 @@ impl Machine<'_, '_, '_> {
         if net::malformed_host(host) || host.parse::<std::net::IpAddr>().is_ok() {
             return Some(net::resolve(host));
         }
+        use std::sync::atomic::Ordering::SeqCst;
+        if LIVE_RESOLVERS.fetch_add(1, SeqCst) >= MAX_RESOLVERS {
+            LIVE_RESOLVERS.fetch_sub(1, SeqCst);
+            return Some(net::resolve(host)); // at the cap: resolve here
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let (name, delay) = (host.to_string(), self.resolve_delay_ms);
         let spawned = std::thread::Builder::new()
@@ -2231,9 +2248,12 @@ impl Machine<'_, '_, '_> {
                 if delay > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
-                let _ = tx.send(net::resolve(&name)); // the task may have given up
+                let r = net::resolve(&name);
+                LIVE_RESOLVERS.fetch_sub(1, SeqCst);
+                let _ = tx.send(r); // the task may have given up
             });
         if spawned.is_err() {
+            LIVE_RESOLVERS.fetch_sub(1, SeqCst);
             return Some(net::resolve(host)); // no thread to spare: resolve here
         }
         self.task_mut().resolving = Some(crate::tasks::Resolving { rx, got: None });

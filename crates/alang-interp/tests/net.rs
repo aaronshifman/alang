@@ -418,7 +418,7 @@ fn bad_read_sizes_fault() {
 
 /// A `timeout` around a resolution ends on time (spec §3.3): the resolver thread is slowed to
 /// 3 s, and both a connect and a lookup by name are withdrawn after 200 ms. No real DNS:
-/// `localhost` resolves locally, and the timeout fires before the lookup starts.
+/// `localhost` resolves locally, and the timeout fires while the lookup is still delayed.
 #[test]
 fn a_timeout_withdraws_a_slow_resolution() {
     let mut c = Codebase::open_in_memory().unwrap();

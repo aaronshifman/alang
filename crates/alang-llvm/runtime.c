@@ -3159,7 +3159,8 @@ static void req_list_dir(Req *r) {
 /* getaddrinfo with Rust's ToSocketAddrs hints (plan A9): results in resolver order, without
  * deduplication, ports and scope ids cleared. An error or zero results is err -2 (HostNotFound). */
 static void req_resolve(Req *r) {
-    const char *d = getenv("ALANG_TEST_RESOLVE_DELAY_MS"); /* tests: a slow resolver */
+    /* ALANG_TEST_RESOLVE_DELAY_MS: test-only and unsupported, a slow resolver for tests/net.rs. */
+    const char *d = getenv("ALANG_TEST_RESOLVE_DELAY_MS");
     long ms = d ? strtol(d, NULL, 10) : 0;
     if (ms > 0) {
         struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
@@ -3203,6 +3204,13 @@ static void req_perform(Req *r) {
     case REQ_RESOLVE: req_resolve(r); break;
     }
 }
+/* Frees an abandoned resolution (pool_resolve), which the pool thread owns, and ends its wait. */
+static void req_drop_abandoned(Req *r) {
+    free(r->addrs);
+    free((char *)r->path);
+    free(r);
+    pending_done();
+}
 static void *pool_main(void *arg) {
     (void)arg;
     thr_register();
@@ -3213,14 +3221,18 @@ static void *pool_main(void *arg) {
         pool_head = r->next;
         if (!pool_head) pool_tail = NULL;
         pthread_mutex_unlock(&pool_mx);
+        lock(&r->lock);
+        int gone = r->abandoned; /* abandoned while queued: skip the lookup */
+        unlock(&r->lock);
+        if (gone) {
+            req_drop_abandoned(r);
+            continue;
+        }
         req_perform(r);
         lock(&r->lock); /* the task has switched out, or is spinning to re-check (A15) */
         if (r->abandoned) { /* a cancelled resolution: nobody waits, and the request is ours */
             unlock(&r->lock);
-            free(r->addrs);
-            free((char *)r->path);
-            free(r);
-            pending_done();
+            req_drop_abandoned(r);
             continue;
         }
         r->done = 1;
@@ -3244,9 +3256,6 @@ static void pool_start(void) {
         pthread_detach(th);
     }
 }
-/* Runs `r` on the pool and parks until it is done. `r` lives on the task's stack, so the wait is
- * not cancellable (plan B7): the request runs to completion. Then, if a cancellation is pending,
- * what the request allocated is freed and the task unwinds (spec 6.1: its result is discarded). */
 /* Queues `r` for the pool, which counts in `pending` until it is done; returns holding r->lock. */
 static void pool_submit(Req *r) {
     pthread_once(&pool_once, pool_start);
@@ -3260,6 +3269,9 @@ static void pool_submit(Req *r) {
     pthread_cond_signal(&pool_cv);
     pthread_mutex_unlock(&pool_mx);
 }
+/* Runs `r` on the pool and parks until it is done. `r` lives on the task's stack, so the wait is
+ * not cancellable (plan B7): the request runs to completion. Then, if a cancellation is pending,
+ * what the request allocated is freed and the task unwinds (spec 6.1: its result is discarded). */
 static void pool_run(Req *r, const char *what, int32_t fid) {
     pool_submit(r);
     while (!r->done) { /* a wake before `done` is spurious (a cancellation) */
@@ -3280,8 +3292,9 @@ static void pool_run(Req *r, const char *what, int32_t fid) {
  * `timeout` around a connect to a slow name must end on time). The request is malloc'd and owns a
  * copy of the host, so a cancelled task can leave at once: under r->lock it marks the request
  * abandoned and unwinds, and the pool thread frees the request and its result when getaddrinfo
- * returns (it still calls pending_done, so the wait counts as pending until then). An abandoned
- * request in flight at exit holds no alang object: run_to_end waits for tasks only, and the leak
+ * returns, or skips the lookup if it is still queued (it still calls pending_done). So while an
+ * abandoned lookup is in flight `pending` stays above 0, and a deadlock that follows the abandon
+ * is reported only once the lookup returns. An abandoned request in flight at exit holds no alang object: run_to_end waits for tasks only, and the leak
  * check counts alang objects and sockets. 0 with the addresses in `*out` (the caller frees them),
  * or -2 for HostNotFound. */
 static int pool_resolve(const char *host, const char *what, int32_t fid, struct sockaddr_storage **out, size_t *n) {

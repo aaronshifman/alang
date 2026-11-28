@@ -418,7 +418,7 @@ fn an_ipv6_listener_reports_its_address() {
 /// resolver slowed to 3 s, a connect and a lookup by name are withdrawn after 200 ms (the program
 /// times itself: under 1.5 s), the process exits well before the delay (the abandoned pool
 /// requests don't hold it up) and leaks nothing. No real DNS: `localhost` resolves locally, and
-/// the timeout fires before the lookup starts.
+/// the timeout fires while the lookup is still delayed.
 #[test]
 fn a_timeout_withdraws_a_slow_resolution() {
     if !have_clang() {
@@ -458,4 +458,69 @@ fn a_timeout_withdraws_a_slow_resolution() {
     let (out, err, code, took) = native_with(&c, 8, &[("ALANG_TEST_RESOLVE_DELAY_MS", "300")]);
     assert_eq!((out.as_str(), err.as_str(), code), ("(Some true)\n", "", 0));
     assert!(took >= Duration::from_millis(300), "{took:?}");
+}
+
+/// An abandoned lookup is freed by the pool thread when it returns (the free path): the program
+/// outlives the 300 ms delay, then exits 0 with nothing leaked, under 1 and 8 workers.
+#[test]
+fn an_abandoned_lookup_is_freed_when_it_returns() {
+    if !have_clang() {
+        return;
+    }
+    let src = format!(
+        "{ECHO}(def main (fn () (let ((a (timeout 50 (fn () (match (net-resolve \"localhost\") ((Ok xs) 1) ((Err e) 2))))) (u (sleep 600))) (println (show a)))))"
+    );
+    let c = codebase(&src);
+    let r = eval(
+        &c,
+        "(main unit)",
+        &Config {
+            resolve_delay_ms: 300,
+            ..config()
+        },
+    )
+    .unwrap_or_else(|d| panic!("{d:#?}"));
+    assert_eq!(r.stdout, "(None)\n");
+    for threads in [1, 8] {
+        let (out, err, code, _) =
+            native_with(&c, threads, &[("ALANG_TEST_RESOLVE_DELAY_MS", "300")]);
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            ("(None)\n", "", 0),
+            "ALANG_THREADS={threads}"
+        );
+    }
+}
+
+/// A deadlock after an abandoned lookup is reported once the lookup returns: the request keeps
+/// `pending` above 0 until then, and its end brings it back to 0. The interpreter reports it at
+/// once (its abandoned thread isn't a wait).
+#[test]
+fn a_deadlock_after_an_abandoned_lookup_is_reported() {
+    if !have_clang() {
+        return;
+    }
+    let src = format!(
+        "{ECHO}(def main (fn () (let ((a (timeout 50 (fn () (match (net-resolve \"localhost\") ((Ok xs) 1) ((Err e) 2))))) (c (chan 1)) (v (match (recv c) ((Some x) (+ x 1)) ((None) 0)))) (println (show v)))))"
+    );
+    let c = codebase(&src);
+    let cfg = Config {
+        resolve_delay_ms: 300,
+        ..config()
+    };
+    let ds = eval(&c, "(main unit)", &cfg).unwrap_err();
+    assert_eq!(ds[0].code, "deadlock", "{ds:#?}");
+    for threads in [1, 8] {
+        let (_, err, code, took) =
+            native_with(&c, threads, &[("ALANG_TEST_RESOLVE_DELAY_MS", "300")]);
+        assert_eq!(code, 101, "ALANG_THREADS={threads}: {err}");
+        assert!(
+            err.starts_with("error[deadlock]: every task is blocked:"),
+            "ALANG_THREADS={threads}: {err}"
+        );
+        assert!(
+            took >= Duration::from_millis(250),
+            "ALANG_THREADS={threads}: reported before the lookup returned ({took:?})"
+        );
+    }
 }

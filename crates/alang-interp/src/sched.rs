@@ -191,8 +191,9 @@ impl Machine<'_, '_, '_> {
     /// when some task can run, otherwise in slices of at most 50 ms until a timer is due, the
     /// run is halted or its deadline passes. Waiting on the network is not a deadlock, and the
     /// virtual clock follows real time meanwhile (`Clock::net_tick`). A name resolution in
-    /// progress (`Key::Resolve`) is a network wait too; its thread can't wake a poll, so the
-    /// slices are then at most 5 ms.
+    /// progress (`Key::Resolve`) is a network wait too: a lookup by name makes the virtual clock
+    /// follow real time, like a socket wait (a refinement of A18), and is not a deadlock. Its
+    /// thread can't wake a poll, so the slices are then at most 5 ms.
     pub(crate) fn schedule(&mut self) -> Result<(), Fault> {
         loop {
             let socks = self.sock_waits_waking_closed();
@@ -285,10 +286,18 @@ impl Machine<'_, '_, '_> {
     /// waiting: it was cancelled, or a spurious wake re-ran it).
     fn resolving(&mut self) -> bool {
         let tasks = &self.tasks;
+        let mut stale = Vec::new();
         self.resolve_waits.retain(|&t| {
-            matches!(tasks[t as usize].state, State::Parked(w) if w.key() == Key::Resolve(t))
-                && tasks[t as usize].resolving.is_some()
+            let live = matches!(tasks[t as usize].state, State::Parked(w) if w.key() == Key::Resolve(t))
+                && tasks[t as usize].resolving.is_some();
+            if !live {
+                stale.push(t);
+            }
+            live
         });
+        for t in stale {
+            self.waiters.remove(&Key::Resolve(t));
+        }
         !self.resolve_waits.is_empty()
     }
 

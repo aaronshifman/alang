@@ -793,6 +793,9 @@ fn std_names(env: &Env, kind: NameKind) -> Vec<&str> {
 pub(crate) fn with_std_hints(env: &Env, ds: Vec<Diagnostic>) -> Vec<Diagnostic> {
     ds.into_iter()
         .map(|mut d| {
+            if (d.hint.as_deref()).is_some_and(|h| h.starts_with("alang has no")) {
+                return d;
+            }
             let Some(kind) = unknown_kind(&d.code) else {
                 return d;
             };

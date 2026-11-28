@@ -281,6 +281,18 @@ pub(crate) fn unknown_name<'a>(
     path: &AstPath,
 ) -> Diagnostic {
     let d = Diagnostic::new(code, format!("unknown {what} `{name}`")).at_path(path);
+    if code == "resolve.unknown_var" {
+        let hint = match name {
+            "do" | "begin" | "progn" => Some(
+                "alang has no `do` yet: sequence with (let ((u E1)) E2), which runs E1 then E2",
+            ),
+            "cond" => Some("alang has no `cond` yet: nest ifs, (if C1 E1 (if C2 E2 E3))"),
+            _ => None,
+        };
+        if let Some(h) = hint {
+            return d.hint(h);
+        }
+    }
     match suggest(name, candidates) {
         Some(s) => d.hint(format!("did you mean `{s}`?")),
         None => d,

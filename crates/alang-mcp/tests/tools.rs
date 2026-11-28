@@ -229,6 +229,29 @@ fn typeof_checks_without_running() {
 }
 
 #[test]
+fn do_and_cond_get_a_hint_until_they_exist() {
+    let f = fx();
+    let ds = f
+        .call("eval", json!({ "expr": "(do (println \"a\") 1)" }))
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some("alang has no `do` yet: sequence with (let ((u E1)) E2), which runs E1 then E2")
+    );
+    let ds = f
+        .call("eval", json!({ "expr": "(cond ((< 1 2) 1) (else 2))" }))
+        .unwrap_err();
+    let h: Vec<_> = ds.iter().map(|d| d.hint.as_deref()).collect();
+    assert!(
+        h.contains(&Some(
+            "alang has no `cond` yet: nest ifs, (if C1 E1 (if C2 E2 E3))"
+        )),
+        "{ds:#?}"
+    );
+}
+
+#[test]
 fn queries() {
     let f = fx();
     f.ok("define", json!({"source": format!("{LIST}\n{LENGTH}")}));

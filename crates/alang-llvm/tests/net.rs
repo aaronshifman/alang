@@ -152,7 +152,8 @@ fn faults_alike(src: &str, code: &str) {
     }
 }
 
-/// The interpreter tests' helpers (alang-interp/tests/net.rs), plus a three-connection server.
+/// The interpreter tests' helpers (alang-interp/tests/net.rs), plus a three-connection server,
+/// `count-last` (bytes read to EOF, and the last one) and `wloop` (writes until an error).
 const ECHO: &str = "\
 (def port-of (fn (l) (match (listener-addr l) ((Pair h p) p))))\n\
 (def echo-one (fn (l) (match (tcp-accept l) ((Err e) unit) ((Ok c) (echo-loop c)))))\n\
@@ -161,6 +162,8 @@ const ECHO: &str = "\
 (def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))\n\
 (def count-all (fn (c n) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok n) (count-all c (+ n (bytes-length b))))))))\n\
 (def err-of (fn (r) (match r ((Ok x) \"ok\") ((Err e) (show e)))))\n\
+(def count-last (fn (c n x) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) (Ok (Pair n x)) (count-last c (+ n k) (bytes-get b (- k 1)))))))))\n\
+(def wloop (fn (c b) (match (tcp-write c b) ((Ok u) (wloop c b)) ((Err e) (show e)))))\n\
 (def dbl (fn (b n) (if (eq n 0) b (dbl (bytes-append b b) (- n 1)))))\n\
 (def serve-n (fn (l n) (if (eq n 0) unit (let ((u (echo-one l))) (serve-n l (- n 1))))))\n\
 (def client (fn (port k) (let ((c (ok (tcp-connect \"127.0.0.1\" port))) (b (bytes-from-array (array-new 10240 k))) (w (ok (tcp-write c b))) (h (ok (tcp-shutdown c))) (r (ok (read-all c #x\"\")))) (if (eq r b) (bytes-length r) -1))))\n";
@@ -523,4 +526,145 @@ fn a_deadlock_after_an_abandoned_lookup_is_reported() {
             "ALANG_THREADS={threads}: reported before the lookup returned ({took:?})"
         );
     }
+}
+
+// Busy, close and cancel, drop-closes (plan Task 4, Task 2 cases 5 to 9). Where one task must be
+// parked before another acts, the other sleeps 50 ms first or waits on a chan (plan A24).
+
+/// `(def main …)` printing `(show e)`, in both backends alike; returns the output.
+fn shown(e: &str) -> String {
+    same_output(&main_showing(e))
+}
+
+#[test]
+fn a_second_reader_is_busy_but_a_writer_is_not() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(&format!(
+        "(scope (fn (s) (let ({PAIR} (a (spawn s (fn () (tcp-read sc 10)))) (u (sleep 50)) (b (tcp-read sc 10)) (w (tcp-write sc #x\"02\")) (x (ok (tcp-write c #x\"01\")))) (Pair b (Pair w (await a))))))"
+    ));
+    assert_eq!(out, "(Pair (Err (Busy)) (Pair (Ok unit) (Ok #x\"01\")))\n");
+}
+
+#[test]
+fn a_second_accepter_is_busy() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (spawn s (fn () (match (tcp-accept l) ((Ok c) true) ((Err e) false))))) (u (sleep 50)) (b (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (Pair b (await a)))))",
+    );
+    assert_eq!(out, "(Pair \"(Busy)\" true)\n");
+}
+
+#[test]
+fn closing_under_a_parked_read_says_closed() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(&format!(
+        "(scope (fn (s) (let ({PAIR} (a (spawn s (fn () (tcp-read sc 10)))) (u (sleep 50)) (x (tcp-close sc)) (r (await a)) (w (tcp-write sc #x\"01\")) (v (tcp-close c))) (Pair r w))))"
+    ));
+    assert_eq!(out, "(Pair (Err (Closed)) (Err (Closed)))\n");
+}
+
+#[test]
+fn closing_under_a_parked_accept_says_closed() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (spawn s (fn () (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e)))))) (u (sleep 50)) (x (listener-close l)) (r (await a)) (b (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e))))) (Pair r b))))",
+    );
+    assert_eq!(out, "(Pair \"(Closed)\" \"(Closed)\")\n");
+}
+
+#[test]
+fn closing_under_a_parked_write_says_closed() {
+    if !have_clang() {
+        return;
+    }
+    // Nobody reads c1, so a 32 MiB write parks; the second conn shows the listener still works.
+    let out = shown(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (srv (spawn s (fn () (let ((s1 (ok (tcp-accept l))) (s2 (ok (tcp-accept l))) (r (read-all s2 #x\"\")) (z (tcp-close s1))) r)))) (c1 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (big (dbl #x\"61\" 25)) (b (spawn s (fn () (let ((u (sleep 50))) (tcp-close c1))))) (r (tcp-write c1 big)) (c2 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (tcp-write c2 #x\"02\")) (h (tcp-shutdown c2)) (got (await srv))) (Pair r (Pair w got)))))",
+    );
+    assert_eq!(
+        out,
+        "(Pair (Err (Closed)) (Pair (Ok unit) (Ok #x\"02\")))\n"
+    );
+}
+
+#[test]
+fn cancelling_a_parked_read_leaves_the_conn_usable() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(&format!(
+        "(let ({PAIR} (r (timeout 100 (fn () (tcp-read sc 10)))) (w (ok (tcp-write c #x\"01\")))) (Pair r (tcp-read sc 10)))"
+    ));
+    assert_eq!(out, "(Pair (None) (Ok #x\"01\"))\n");
+}
+
+#[test]
+fn cancelling_a_parked_accept_leaves_the_listener_usable() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(
+        "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (r (timeout 100 (fn () (match (tcp-accept l) ((Ok c) true) ((Err e) false))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (match (tcp-accept l) ((Ok x) true) ((Err e) false))) (v (tcp-close c))) (Pair r a))",
+    );
+    assert_eq!(out, "(Pair (None) true)\n");
+}
+
+#[test]
+fn cancelling_a_parked_write_leaves_the_conn_usable() {
+    if !have_clang() {
+        return;
+    }
+    // The reader starts only after the cancelled write (the chan), so the write parks. Some of
+    // it was sent; the next write's byte arrives last.
+    let out = shown(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (big (dbl #x\"61\" 25)) (r (timeout 200 (fn () (tcp-write c big)))) (q (send go unit)) (w (tcp-write c #x\"02\")) (h (tcp-shutdown c)) (n (await t))) (Pair r (Pair w (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0))))))))",
+    );
+    assert_eq!(out, "(Pair (None) (Pair (Ok unit) (Pair true 2)))\n");
+}
+
+#[test]
+fn a_dropped_conn_reads_as_eof() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (let ((c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) unit)))) (sc (ok (tcp-accept l)))) (tcp-read sc 10))))",
+    );
+    assert_eq!(out, "(Ok #x\"\")\n");
+}
+
+/// A `timeout` around a read that never completes gives `(None)` after its time: at least
+/// 250 ms and under 5 s, as the program measures it (process start-up under load would inflate a
+/// wall-clock measurement), with nothing leaked. The client conn stays open past the read (it's
+/// closed afterwards): dropped, the read would see EOF.
+#[test]
+fn a_timeout_ends_a_read_that_never_completes() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(&format!(
+        "(let ({PAIR} (t0 (now-ms)) (r (timeout 300 (fn () (tcp-read sc 10)))) (d (- (now-ms) t0)) (v (tcp-close c))) (Pair r (Pair (>= d 250) (< d 5000))))"
+    ));
+    assert_eq!(out, "(Pair (None) (Pair true true))\n");
+}
+
+/// Writing to a peer that closed ends in `(Reset)` (EPIPE or ECONNRESET), and SIGPIPE doesn't
+/// kill the process.
+#[test]
+fn writing_to_a_closed_peer_is_reset() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (tcp-close (ok (tcp-accept l)))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (u (sleep 50)) (big (dbl #x\"61\" 20))) (wloop c big))))",
+    );
+    assert_eq!(out, "\"(Reset)\"\n");
 }

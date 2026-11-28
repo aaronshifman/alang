@@ -197,6 +197,52 @@ fn serve(st: &mut State, own: &mpsc::Sender<Msg>, job: Job, reply: ReplyTo) {
     }
 }
 
+/// Opens the image at `path`; a new one gets the std library from `std` (plan D4). If that
+/// install fails, the new file is removed again, so the next open finds no image and retries
+/// (R12); the error says so.
+fn open_image(
+    path: &std::path::Path,
+    std: impl FnOnce() -> alang_store::Bundle,
+) -> Result<Codebase, Diagnostic> {
+    let fresh = !path.exists();
+    let mut cb = Codebase::open(path)?;
+    if !fresh {
+        return Ok(cb);
+    }
+    let Err(ds) = cb.install(&std(), None, crate::stdlib::BUILTIN) else {
+        return Ok(cb);
+    };
+    drop(cb);
+    let first = ds
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Diagnostic::new("internal", "the install gave no reason"));
+    let removed = ["", "-wal", "-shm", "-journal"].iter().all(|ext| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(ext);
+        match std::fs::remove_file(&p) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    });
+    let shown = path.display();
+    let hint = if removed {
+        format!("{shown} was not created; opening it again retries the install")
+    } else {
+        format!("{shown} was left without std: remove it, then open it again to retry")
+    };
+    let mut d = Diagnostic::new(
+        first.code.clone(),
+        format!(
+            "cannot install the std library into the new image {shown}: {}",
+            first.message
+        ),
+    )
+    .hint(hint);
+    d.path = first.path;
+    Err(d)
+}
+
 impl Worker {
     /// Opens (or creates) the codebase at `path` on the worker thread.
     pub fn open(path: PathBuf) -> Result<Worker, Diagnostic> {
@@ -213,23 +259,8 @@ impl Worker {
             .stack_size(STACK)
             .spawn(move || {
                 let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                // A new image gets the embedded std library (plan D4).
-                let fresh = !path.exists();
-                let mut st = match Codebase::open(&path) {
-                    Ok(mut cb) => {
-                        if fresh
-                            && let Err(ds) = cb.install(
-                                &crate::stdlib::std_bundle(),
-                                None,
-                                crate::stdlib::BUILTIN,
-                            )
-                        {
-                            let _ =
-                                ready_tx.send(Err(ds.into_iter().next().unwrap_or_else(|| {
-                                    Diagnostic::new("internal", "cannot install the std library")
-                                })));
-                            return;
-                        }
+                let mut st = match open_image(&path, crate::stdlib::std_bundle) {
+                    Ok(cb) => {
                         let _ = ready_tx.send(Ok(()));
                         State {
                             cb,
@@ -374,6 +405,37 @@ mod tests {
             alive.recv_timeout(Duration::from_secs(30)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed std install leaves no image behind, so the next open is of a new image again
+    /// and retries the install (review R12).
+    #[test]
+    fn a_failed_std_install_is_retried_on_the_next_open() {
+        let dir = temp("std-retry");
+        let path = dir.join("code.db");
+        let broken = || {
+            let mut b = crate::stdlib::std_bundle();
+            b.sources[0].source = "(def".into();
+            b
+        };
+        let d = open_image(&path, broken).err().expect("the install fails");
+        assert!(d.message.contains("std"), "{d:?}");
+        assert!(
+            d.hint.as_deref().is_some_and(|h| h.contains("again")),
+            "{d:?}"
+        );
+        assert!(!path.exists(), "the half-made image is removed");
+        let cb = open_image(&path, crate::stdlib::std_bundle).unwrap();
+        assert!(
+            cb.libs().unwrap().iter().any(|l| l.name == "std"),
+            "std is installed on the retry"
+        );
+        drop(cb);
+        // An existing image is never reinstalled into.
+        let cb = open_image(&path, broken).unwrap();
+        assert!(cb.libs().unwrap().iter().any(|l| l.name == "std"));
+        drop(cb);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -199,7 +199,7 @@ fn redirector(code: u16, location: String) -> (Srv, Seen) {
     let log = Arc::clone(&seen);
     let srv = server(each_request(move |head, body| {
         log.lock().unwrap().push((head.to_string(), body.to_vec()));
-        if head.starts_with("POST /start ") || head.starts_with("GET /start ") {
+        if head.split(' ').nth(1) == Some("/start") {
             format!("HTTP/1.1 {code} Moved\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
                 .into_bytes()
         } else {
@@ -220,21 +220,27 @@ fn has_header(head: &str, name: &str) -> bool {
 #[test]
 fn each_redirect_kind_follows_its_rule() {
     let c = image();
-    for (code, want, body) in [
-        (301, "GET", ""),
-        (302, "GET", ""),
-        (303, "GET", ""),
-        (307, "POST", "hi"),
-        (308, "POST", "hi"),
+    // Fetch's rules (plan A28): 303 makes everything but HEAD a GET, 301 and 302 only a POST.
+    for (method, code, want, body) in [
+        ("POST", 301, "GET", ""),
+        ("POST", 302, "GET", ""),
+        ("POST", 303, "GET", ""),
+        ("POST", 307, "POST", "hi"),
+        ("POST", 308, "POST", "hi"),
+        ("PUT", 301, "PUT", "hi"),
+        ("PUT", 302, "PUT", "hi"),
+        ("PUT", 303, "GET", ""),
+        ("PUT", 307, "PUT", "hi"),
     ] {
         let (srv, seen) = redirector(code, "/next".into());
         let src = status_body(
             "(client-new unit)",
             &format!(
-                "(post cl \"{}\" \"text/plain\" #x\"6869\")",
+                "(match (url-parse \"{}\") ((Ok u) (request cl (HttpRequest \"{method}\" u (Cons (Pair \"Content-Type\" \"text/plain\") (Nil)) #x\"6869\"))) ((Err e) (Err e)))",
                 srv.url("/start")
             ),
         );
+        let code = format!("{method} {code}");
         let text = format!("{want} {body}");
         let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
@@ -808,4 +814,49 @@ fn a_stale_pooled_connection_is_retried_for_head() {
     );
     assert_eq!(value(&c, &src), "(Right (Pair 200 #x\"\"))");
     assert_eq!(srv.conns(), 2);
+}
+
+/// Credentials go with a redirect on the same host and port, and are dropped on one to another
+/// host or port (plan A27).
+#[test]
+fn credentials_are_dropped_on_a_cross_host_redirect() {
+    let c = image();
+    let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&heads);
+    let other = server(each_request(move |head, _| {
+        log.lock().unwrap().push(head.to_string());
+        ok("other")
+    }));
+    let (srv, seen) = redirector(302, other.url("/there"));
+    let (same, same_seen) = redirector(302, "/next".into());
+    let call = |url: String| {
+        format!(
+            "(use std.http)
+             (match (url-parse \"{url}\")
+               ((Err e) (Left e))
+               ((Ok u) (match (request (client-new unit)
+                                (HttpRequest \"GET\" u (Cons (Pair \"Authorization\" \"Basic eDp5\") (Cons (Pair \"Cookie\" \"s=1\")
+                                  (Cons (Pair \"Proxy-Authorization\" \"p\") (Cons (Pair \"X\" \"1\") (Nil))))) #x\"\"))
+                 ((Ok (HttpResponse s _ _ _)) (Right s))
+                 ((Err e) (Left e)))))"
+        )
+    };
+    assert_eq!(value(&c, &call(srv.url("/start"))), "(Right 200)");
+    let first = &seen.lock().unwrap()[0].0;
+    assert!(
+        has_header(first, "authorization") && has_header(first, "cookie"),
+        "{first}"
+    );
+    let heads = heads.lock().unwrap();
+    assert_eq!(heads.len(), 1);
+    for h in ["authorization", "cookie", "proxy-authorization"] {
+        assert!(!has_header(&heads[0], h), "{h}: {}", heads[0]);
+    }
+    assert!(has_header(&heads[0], "x"), "{}", heads[0]);
+    assert_eq!(value(&c, &call(same.url("/start"))), "(Right 200)");
+    let same_seen = same_seen.lock().unwrap();
+    assert_eq!(same_seen.len(), 2);
+    for h in ["authorization", "cookie", "proxy-authorization"] {
+        assert!(has_header(&same_seen[1].0, h), "{h}: {}", same_seen[1].0);
+    }
 }

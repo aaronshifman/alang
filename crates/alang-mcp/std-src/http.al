@@ -1325,47 +1325,70 @@
 ; The request a redirect response asks for: None when code is not 301, 302, 303, 307 or 308,
 ; or there is no Location; (Some (Err e)) when the Location does not resolve against the
 ; request's url (url-resolve's error: UnsupportedScheme for https, else BadUrl); else (Some
-; (Ok next)). A 307 or 308 keeps the method, headers and body; a 301, 302 or 303 becomes a
-; GET (a HEAD stays HEAD) with no body and without the Content-Length, Content-Type and
-; Transfer-Encoding headers. A Host header given with the request is dropped either way, so
-; print-request writes the new url's.
+; (Ok next)). As Fetch and curl do (plan A28): a 303 turns every method but HEAD into a GET,
+; and a 301 or 302 turns a POST into a GET; such a GET has no body and none of the
+; Content-Length, Content-Type and Transfer-Encoding headers. Every other method, and every
+; method on a 307 or 308, keeps its method, headers and body. A Host header given with the
+; request is dropped either way, so print-request writes the new url's; a redirect to another
+; host or port (internal.key differs, so a host spelled in another case counts as another)
+; also drops Authorization, Proxy-Authorization and Cookie (plan A27).
 (def internal.redirect (fn (code req hs)
   (if (any (fn (k) (eq k code)) (Cons 301 (Cons 302 (Cons 303 (Cons 307 (Cons 308 (Nil)))))))
     (match (header-get hs "location")
       ((None) (None))
       ((Some loc) (match req ((HttpRequest m u rhs body) (Some (match (url-resolve u loc)
         ((Err e) (Err e))
-        ((Ok next) (Ok (if (if (eq code 307) true (eq code 308))
-                           (HttpRequest m next (internal.without (Cons "host" (Nil)) rhs) body)
-                           (HttpRequest (if (eq m "HEAD") m "GET") next
-                                        (internal.without (Cons "host" (Cons "content-length" (Cons "content-type" (Cons "transfer-encoding" (Nil))))) rhs)
-                                        #x""))))))))))
+        ((Ok next)
+          (let ((to-get (if (eq code 303) (not (eq m "HEAD"))
+                          (if (if (eq code 301) true (eq code 302)) (eq m "POST") false)))
+                (creds (if (eq (internal.key u) (internal.key next)) (Nil)
+                         (Cons "authorization" (Cons "proxy-authorization" (Cons "cookie" (Nil)))))))
+            (let ((kept (internal.without (Cons "host" creds) rhs)))
+              (if to-get
+                  (Ok (HttpRequest "GET" next (internal.without (Cons "content-length" (Cons "content-type" (Cons "transfer-encoding" (Nil)))) kept) #x""))
+                  (Ok (HttpRequest m next kept body))))))))))))
     (None))))
 
-; redirect's examples: every status of the table, with and without a Location.
+; redirect's examples: every status of the table, with and without a Location, each method
+; rule (A28), and credentials across hosts (A27).
 (def internal.redirect-examples (fn (redirect)
   (let ((u (HttpUrl "h" 80 "/a/b" "q"))
         (hs (Cons (Pair "Host" "h") (Cons (Pair "Content-Type" "text/plain") (Cons (Pair "X" "1") (Cons (Pair "content-length" "2") (Cons (Pair "Transfer-Encoding" "chunked") (Nil)))))))
+        (auth (Cons (Pair "Authorization" "Basic x") (Cons (Pair "X" "1") (Cons (Pair "PROXY-Authorization" "p") (Cons (Pair "cookie" "c=1") (Nil))))))
         (loc (fn (l) (Cons (Pair "Server" "s") (Cons (Pair "location" l) (Nil))))))
     (let ((post (HttpRequest "POST" u hs #x"6869"))
           (got (fn (code req l) (redirect code req (loc l))))
+          (kept (fn (m path) (Some (Ok (HttpRequest m (HttpUrl "h" 80 path "") (internal.without (Cons "host" (Nil)) hs) #x"6869")))))
           (as-get (fn (m path) (Some (Ok (HttpRequest m (HttpUrl "h" 80 path "") (Cons (Pair "X" "1") (Nil)) #x""))))))
       (all (fn (x) x)
         (Cons (eq (got 301 post "/x") (as-get "GET" "/x"))
         (Cons (eq (got 302 post "/x") (as-get "GET" "/x"))
         (Cons (eq (got 303 post "/x") (as-get "GET" "/x"))
-        (Cons (eq (got 303 (HttpRequest "HEAD" u hs #x"") "/x") (as-get "HEAD" "/x"))
+        (Cons (eq (got 303 (HttpRequest "HEAD" u hs #x"") "/x") (Some (Ok (HttpRequest "HEAD" (HttpUrl "h" 80 "/x" "") (internal.without (Cons "host" (Nil)) hs) #x""))))
         (Cons (eq (got 303 (HttpRequest "PUT" u hs #x"6869") "c") (as-get "GET" "/a/c"))
-        (Cons (eq (got 307 post "/x") (Some (Ok (HttpRequest "POST" (HttpUrl "h" 80 "/x" "") (internal.without (Cons "host" (Nil)) hs) #x"6869"))))
+        (Cons (eq (got 303 (HttpRequest "DELETE" u hs #x"6869") "/x") (as-get "GET" "/x"))
+        (Cons (eq (got 303 (HttpRequest "GET" u hs #x"6869") "/x") (as-get "GET" "/x"))
+        (Cons (eq (got 301 (HttpRequest "PUT" u hs #x"6869") "/x") (kept "PUT" "/x"))
+        (Cons (eq (got 302 (HttpRequest "PUT" u hs #x"6869") "/x") (kept "PUT" "/x"))
+        (Cons (eq (got 301 (HttpRequest "DELETE" u hs #x"6869") "/x") (kept "DELETE" "/x"))
+        (Cons (eq (got 302 (HttpRequest "post" u hs #x"6869") "/x") (kept "post" "/x"))
+        (Cons (eq (got 301 (HttpRequest "HEAD" u hs #x"6869") "/x") (kept "HEAD" "/x"))
+        (Cons (eq (got 307 post "/x") (kept "POST" "/x"))
         (Cons (eq (got 308 post "http://o:81/y?z") (Some (Ok (HttpRequest "POST" (HttpUrl "o" 81 "/y" "z") (internal.without (Cons "host" (Nil)) hs) #x"6869"))))
         (Cons (eq (got 308 (HttpRequest "PUT" u (Nil) #x"") "../c") (Some (Ok (HttpRequest "PUT" (HttpUrl "h" 80 "/c" "") (Nil) #x""))))
         (Cons (eq (got 301 (HttpRequest "GET" u (Nil) #x"") "") (Some (Ok (HttpRequest "GET" u (Nil) #x""))))
+        ; credentials: kept on the same host and port, dropped on another host or port
+        (Cons (eq (got 307 (HttpRequest "GET" u auth #x"") "/x") (Some (Ok (HttpRequest "GET" (HttpUrl "h" 80 "/x" "") auth #x""))))
+        (Cons (eq (got 303 (HttpRequest "POST" u auth #x"") "http://h:80/x") (Some (Ok (HttpRequest "GET" (HttpUrl "h" 80 "/x" "") auth #x""))))
+        (Cons (eq (got 307 (HttpRequest "GET" u auth #x"") "http://h:81/x") (Some (Ok (HttpRequest "GET" (HttpUrl "h" 81 "/x" "") (Cons (Pair "X" "1") (Nil)) #x""))))
+        (Cons (eq (got 302 (HttpRequest "GET" u auth #x"") "//o/x") (Some (Ok (HttpRequest "GET" (HttpUrl "o" 80 "/x" "") (Cons (Pair "X" "1") (Nil)) #x""))))
+        (Cons (eq (got 303 (HttpRequest "POST" u (append auth hs) #x"6869") "http://o/x") (Some (Ok (HttpRequest "GET" (HttpUrl "o" 80 "/x" "") (Cons (Pair "X" "1") (Cons (Pair "X" "1") (Nil))) #x""))))
         (Cons (eq (got 302 post "https://h/") (Some (Err (UnsupportedScheme))))
         (Cons (eq (got 307 post "ftp://h/") (Some (Err (BadUrl))))
         (Cons (eq (got 308 post "/a b") (Some (Err (BadUrl))))
         (Cons (all (fn (c) (eq (redirect c post (loc "/x")) (None))) (Cons 200 (Cons 300 (Cons 304 (Cons 305 (Cons 306 (Cons 309 (Cons 201 (Cons 404 (Cons 3010 (Nil)))))))))))
         (Cons (all (fn (c) (eq (redirect c post (Cons (Pair "X" "/x") (Nil))) (None))) (Cons 301 (Cons 302 (Cons 303 (Cons 307 (Cons 308 (Nil)))))))
-        (Nil))))))))))))))))))))
+        (Nil))))))))))))))))))))))))))))))))
 
 ; Reads from c into parser p until it stops: (Ok (Pair response keep)), keep when the
 ; connection may be pooled again; (Err (Pair e stale)), stale when no byte of a response

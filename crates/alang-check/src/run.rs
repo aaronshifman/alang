@@ -377,13 +377,55 @@ fn select(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
         .filter(|p| &p.name == n || p.target.as_deref() == Some(n))
         .collect();
     if chosen.is_empty() {
-        return Err(Diagnostic::new(
-            "store.not_found",
-            format!("`{n}` has no spec and is not a law or a property"),
-        )
-        .hint("`ls` lists properties (`name/prop`) and laws"));
+        return Err(not_a_property(cb, n)?.unwrap_or_else(|| {
+            Diagnostic::new(
+                "store.not_found",
+                format!("`{n}` has no spec and is not a law or a property"),
+            )
+            .hint("`ls` lists properties (`name/prop`) and laws")
+        }));
     }
     Ok(chosen)
+}
+
+/// Why `name`, which selects no property, cannot be checked, when it is a requires row
+/// (`check.not_a_property`, V6 A16) or a spec with only requires rows (`store.not_found`, with
+/// that said); `None` otherwise. Shared by `check`, adequacy and replay.
+pub(crate) fn not_a_property(cb: &Codebase, name: &str) -> Result<Option<Diagnostic>, Diagnostic> {
+    let props_hint = |target: &str| -> Result<String, Diagnostic> {
+        Ok(if cb.spec_props(target)?.is_empty() {
+            format!(
+                "`{target}`'s spec has no props yet: add a (prop NAME (fn (args) BOOL)) row with `update`"
+            )
+        } else {
+            format!("check the spec's props, e.g. `check {target}`")
+        })
+    };
+    if let Some((target, _)) = name.rsplit_once('/')
+        && cb.requires(target)?.iter().any(|r| r.name == name)
+    {
+        return Ok(Some(
+            Diagnostic::new(
+                "check.not_a_property",
+                format!(
+                    "`{name}` is a requires row of `{target}`'s spec, a precondition, not a property: it filters the inputs `{target}`'s props are checked on, and calls to `{target}` are checked against it at their call sites under `prove:true`"
+                ),
+            )
+            .hint(props_hint(target)?),
+        ));
+    }
+    if !cb.requires(name)?.is_empty() {
+        return Ok(Some(
+            Diagnostic::new(
+                "store.not_found",
+                format!(
+                    "`{name}`'s spec has only requires rows (preconditions), no props to check"
+                ),
+            )
+            .hint(props_hint(name)?),
+        ));
+    }
+    Ok(None)
 }
 
 impl Scope {

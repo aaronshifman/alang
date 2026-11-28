@@ -490,3 +490,90 @@ fn unchecked_preconditions_are_a_call_level_info_note() {
         "{r}"
     );
 }
+
+/// Sequences (not `List`, which std has too) with `append` and `rev`, each with a spec: `rev/len` follows from `append/len-sum`.
+const MODULAR: &str = "(data (Seq a) (Empty) (Push a (Seq a)))
+(def append (fn (xs ys) (match xs ((Empty) ys) ((Push x r) (Push x (append r ys))))))
+(def length (fn (xs) (match xs ((Empty) 0) ((Push _ r) (+ 1 (length r))))))
+(spec append : (forall (a) (-> (Seq a) (Seq a) (Seq a)))
+  (prop len-sum (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys))))))
+(def rev (fn (xs) (match xs ((Empty) (Empty)) ((Push x r) (append (rev r) (Push x (Empty)))))))
+(spec rev : (forall (a) (-> (Seq a) (Seq a))) (prop len (fn (xs) (eq (length (rev xs)) (length xs)))))";
+
+/// A minute per property, with the modular attempt's cap (V6 A7) raised to half of it, so a
+/// loaded machine never turns the modular proof into a fallback.
+fn generous() -> Option<ProveConfig> {
+    Some(ProveConfig {
+        time: Duration::from_secs(60),
+        modular_cap: Duration::from_secs(30),
+        ..ProveConfig::default()
+    })
+}
+
+#[test]
+fn a_modular_proof_names_its_callees() {
+    let Some(_) = alang_smt::test_solver() else {
+        return;
+    };
+    let f = fx(1);
+    f.call("define", json!({"source": MODULAR})).unwrap();
+    f.budgets(240, generous());
+    let r = f
+        .call("check", json!({"name": "append", "prove": true}))
+        .unwrap();
+    assert_eq!(only(&r)["proof"]["status"], "proved", "{r}");
+    assert!(only(&r)["proof"].get("callees").is_none(), "{r}");
+    let r = f
+        .call("check", json!({"name": "rev", "prove": true}))
+        .unwrap();
+    let p = &only(&r)["proof"];
+    assert_eq!(
+        (&p["status"], &p["method"], &p["callees"], &p["by"]),
+        (
+            &json!("proved"),
+            &json!("modular"),
+            &json!(["append"]),
+            &json!("induction on xs")
+        ),
+        "{r}"
+    );
+}
+
+#[test]
+fn a_precondition_warning_is_among_the_warnings() {
+    let Some(_) = alang_smt::test_solver() else {
+        return;
+    };
+    let f = fx(1);
+    f.call(
+        "define",
+        json!({"source": "(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))
+(def back (fn (n) (pred n)))
+(spec back : (-> Int Int) (prop any (fn (n) (eq (back n) (back n)))))"}),
+    )
+    .unwrap();
+    f.budgets(
+        120,
+        Some(ProveConfig {
+            time: Duration::from_secs(20),
+            ..ProveConfig::default()
+        }),
+    );
+    let r = f
+        .call("check", json!({"name": "back", "prove": true}))
+        .unwrap();
+    let c = only(&r);
+    assert_eq!(c["status"], "passed", "{r}");
+    let w = c["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "spec.precondition")
+        .unwrap_or_else(|| panic!("{r}"));
+    let m = w["message"].as_str().unwrap();
+    assert!(
+        m.contains("`back` calls `pred`") && m.contains("pred/pos"),
+        "{m}"
+    );
+}

@@ -122,6 +122,9 @@ fn subject(
         .filter(|p| p.name == name || p.target.as_deref() == Some(name))
         .collect();
     let Some(first) = props.first() else {
+        if let Some(d) = crate::run::not_a_property(cb, name)? {
+            return Err(d);
+        }
         return Err(Diagnostic::new(
             "store.not_found",
             format!("`{name}` has no spec and is not a law"),

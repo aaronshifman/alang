@@ -227,11 +227,67 @@ so the claim goes stale, drops the proof.
 encoding version and the assumptions it used. `define` and a plain `check` show a cached proof
 without running the solver, and `check --prove` without proving it again, unless its solver is
 a different one. A change to anything the property reaches gives it a new hash, so it is
-sampled afresh and has no proof. `unassume`, a stale assumption or a new encoding version (an
-alang upgrade) drops the proof without re-running anything: the property falls back to its
-cached sampled (or exhaustive) evidence. `unknown`, `timeout`, `not_attempted`, mismatches and
+sampled afresh and has no proof (a modular proof can come back: see below). `unassume`, a stale
+assumption or a new encoding version (an alang upgrade) drops the proof without re-running
+anything: the property falls back to its cached sampled (or exhaustive) evidence. `unknown`, `timeout`, `not_attempted`, mismatches and
 `no_solver` are never cached. Proofs live only in the image's cache: `export` doesn't write
 them, so an imported image is proved again.
+
+**Requires rows.** A spec can state a precondition next to its properties:
+
+```
+(spec pred : (-> Int Int)
+  (requires pos (fn (n) (> n 0)))
+  (prop smaller (fn (n) (< (pred n) n))))
+```
+
+`(requires NAME (fn (x …) COND))` takes exactly the spec's inputs (as many as the spec type's
+arguments) and returns a Bool, purely and totally. Callers must ensure it; the spec's props are
+checked only where it holds. Rows of both kinds share one namespace and may come in any order,
+and a spec may have only requires rows. A polymorphic spec needs an explicit `forall` for its
+requires rows to type. A row that has the wrong number of inputs, isn't Bool, needs an effect
+(`div` included, unless `assume-total` removes it), sits on a non-function spec type or on a spec
+with no inputs (`(-> R)`) is a `spec.bad_requires` error at `define`/`update`.
+
+Filtering follows the calling convention: a property whose body calls the spec's subject on its
+own first inputs, in order (`(pred n)` in `smaller`), runs only on inputs that meet every requires
+row. Other inputs are discarded (counted in `discarded`), a requires row that rarely holds gets
+`check.vacuous`, and a counterexample always meets the requires. A property that calls the
+subject any other way (computed arguments, another order, fewer inputs) is checked unfiltered. The
+filter is part of the property's hash: changing a requires row re-checks the props it filters,
+and is refused (`spec.locked`) when one of them is locked. A requires row is not a property
+itself: `check pred/pos` is `check.not_a_property` (as are `--adequacy` and `debug --replay` on
+it), and MCP `ls` shows its `check` as `precondition`.
+
+**Modular proofs.** A property's callees are normally inlined into its query. When a callee has
+spec props that are currently proved, they are tried first instead of its body: the callee becomes
+an uninterpreted function and its proved props become axioms. That reads `passed (proved by
+induction on xs, modular via append)` (MCP: `proof.method: "modular"`, `callees: ["append"]`,
+`by: "induction on xs"`). A callee is abstracted only when it is not the property's own subject,
+not mutually recursive, called at the Int instance (props are proved at Int, so they say nothing
+about `(List Bool)`), and has at least one proved prop; requires rows are always inlined. The
+modular attempt gets half the property's time, at most 4 s; when it can't decide, isn't
+attempted, or the solver's counterexample passes in the interpreter (the interface is too weak),
+the property falls back to the inlined attempt with the rest of its time. A modular proof is
+cached by its exact query (the callees' signatures and axioms, not their bodies), so it survives
+any change to a callee's implementation once the callee's props are proved again: until then the
+caller shows its sampled evidence, and re-proving the callee brings the caller's proof back
+without the solver. Changing a callee's props, proving one more of them (a new axiom), renaming a
+callee or withdrawing an assumption a callee's proof rests on gives a new query, so the caller
+needs `--prove` again.
+
+**Call-site checks.** With `--prove` (MCP `prove: true`) only, each call in a checked
+definition's own body to a callee with requires rows is checked: the solver looks for an input
+that reaches the call with a requires row false, and the model is replayed in the interpreter.
+A confirmed call is a `spec.precondition` warning on the caller's result, never an error:
+`back/any: passed (proved); warning spec.precondition: `back` calls `pred` at back/body/fn-body
+with (-4611686018427387903), which `pred/pos` rejects`. The caller's own requires rows are assumed
+(its callers must ensure them). A model the replay doesn't confirm is a `check.smt_mismatch`
+warning instead. Results are cached by the caller and its callees' requires rows. Callers are the
+definitions of the specs being checked; laws and definitions without a spec are not checked. A
+caller whose calls couldn't be checked (outside the fragment, or undecided) is named in one
+`check.preconditions_unchecked` note (info), e.g. `note check.preconditions_unchecked: `shout`
+(uses String in shout)`.
 
 ## Locks
 

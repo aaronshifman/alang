@@ -68,12 +68,20 @@ pub fn replay(
     property: &str,
     implementation: Option<&str>,
 ) -> Result<Replay, Vec<Diagnostic>> {
-    let p = cb
+    let Some(p) = cb
         .props()
         .map_err(|d| vec![d])?
         .into_iter()
         .find(|p| p.name == property)
-        .ok_or_else(|| not_found(format!("`{property}` is not a law or a property")))?;
+    else {
+        return Err(
+            match crate::run::not_a_property(cb, property).map_err(|d| vec![d])? {
+                // A requires row: it has no failure of its own to replay (V6 A16).
+                Some(d) if d.code == "check.not_a_property" => vec![d],
+                _ => not_found(format!("`{property}` is not a law or a property")),
+            },
+        );
+    };
     if p.target.is_none() && implementation.is_some() {
         return Err(no_failure(format!(
             "`{property}` is a law; it takes no implementation"

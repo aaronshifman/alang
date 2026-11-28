@@ -1566,3 +1566,107 @@ fn a_locked_requires_row_shows_in_view() {
     assert_eq!(locks[0]["property"], "length/small", "{v}");
     assert_eq!(locks[0]["state"], "locked");
 }
+
+/// `length` with a requires row `small` and a property `nonneg` (V6 A16).
+fn small_length() -> Fx {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": format!("{LIST}\n{LENGTH}\n\
+        (spec length : (-> (List Int) Int) (requires small (fn (xs) (< (length xs) 9))) \
+        (prop nonneg (fn (xs) (>= (length xs) 0))))") }),
+    );
+    f
+}
+
+/// The one error of a failed call.
+struct Error {
+    code: String,
+    message: String,
+    hint: Option<String>,
+}
+
+fn one_error(r: Reply) -> Error {
+    let ds = r.expect_err("expected an error");
+    assert_eq!(ds.len(), 1, "{ds:#?}");
+    let d = ds.into_iter().next().unwrap();
+    Error {
+        code: d.code,
+        message: d.message,
+        hint: d.hint,
+    }
+}
+
+#[test]
+fn checking_a_requires_row_says_it_is_a_precondition() {
+    let f = small_length();
+    for input in [
+        json!({ "name": "length/small" }),
+        json!({ "name": "length/small", "prove": true }),
+        json!({ "name": "length/small", "adequacy": true }),
+    ] {
+        let d = one_error(f.call("check", input.clone()));
+        assert_eq!(d.code, "check.not_a_property", "{input}: {}", d.message);
+        assert!(d.message.contains("`length/small`"), "{}", d.message);
+        assert!(d.message.contains("precondition"), "{}", d.message);
+        assert!(d.message.contains("prove:true"), "{}", d.message);
+        let hint = d.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("`check length`"), "{hint}");
+    }
+    let d = one_error(f.call(
+        "debug_start",
+        json!({ "replay": { "property": "length/small" } }),
+    ));
+    assert_eq!(d.code, "check.not_a_property", "{}", d.message);
+    // The spec's props still check, and an unknown row is still not found.
+    assert_eq!(
+        f.ok("check", json!({ "name": "length" }))["checks"][0]["status"],
+        "passed"
+    );
+    assert_eq!(
+        f.err("check", json!({ "name": "length/nope" })),
+        "store.not_found"
+    );
+}
+
+#[test]
+fn ls_shows_a_requires_row_as_a_precondition() {
+    let f = small_length();
+    let v = f.ok("ls", json!({ "prefix": "length/" }));
+    let items = v["items"].as_array().unwrap();
+    let row = |n: &str| {
+        items
+            .iter()
+            .find(|i| i["name"] == n)
+            .unwrap_or_else(|| panic!("{v}"))
+    };
+    assert_eq!(row("length/small")["check"], "precondition", "{v}");
+    assert!(
+        row("length/nonneg")["check"]
+            .as_str()
+            .unwrap()
+            .starts_with("passed"),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_spec_with_only_requires_rows_has_nothing_to_check() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": "(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))" }),
+    );
+    let d = one_error(f.call("check", json!({ "name": "pred" })));
+    assert_eq!(d.code, "store.not_found", "{}", d.message);
+    assert!(d.message.contains("only requires rows"), "{}", d.message);
+    let d = one_error(f.call("check", json!({ "name": "pred/pos" })));
+    assert_eq!(d.code, "check.not_a_property", "{}", d.message);
+    // No props to point at: the hint says to add one, not to check `pred`.
+    let hint = d.hint.unwrap_or_default();
+    assert!(
+        hint.contains("(prop ") && !hint.contains("`check pred`"),
+        "{hint}"
+    );
+}

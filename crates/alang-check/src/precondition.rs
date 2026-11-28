@@ -86,11 +86,9 @@ pub(crate) fn preconditions(
     };
     for (name, caller) in callers {
         let at = (name.as_str(), *caller);
-        if !memo.contains_key(&at) {
-            let o = caller_checks(cb, cx, pv, name, *caller, cfg, deadline);
-            memo.insert(at, o);
-        }
-        let o = &memo[&at];
+        let o = &*memo
+            .entry(at)
+            .or_insert_with(|| caller_checks(cb, cx, pv, name, *caller, cfg, deadline));
         let ws = o.warnings(name);
         if !ws.is_empty() {
             out.warnings.push((name.clone(), ws));

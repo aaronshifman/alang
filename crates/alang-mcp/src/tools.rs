@@ -503,8 +503,10 @@ pub struct CheckParams {
     /// Also try to prove each property with an SMT solver (z3; `ALANG_SMT`): pure, total,
     /// first-order Int/Bool/Char/data code, with structural induction. A property that can't
     /// be proved keeps its sampled evidence. Each result then has `proof`: `status` (proved,
-    /// refuted, unknown, timeout, not_attempted or no_solver), with `method`, `solver`,
-    /// `assumptions` (assume-total names it rests on) and `reason` where they apply.
+    /// refuted, unknown, timeout, not_attempted or no_solver), with `method` (`modular`, with
+    /// `callees` and `by`, when it used callees' proved props), `solver`, `assumptions`
+    /// (assume-total names it rests on) and `reason` where they apply. Calls that may break a
+    /// callee's `requires` get a `spec.precondition` warning.
     /// `not_attempted`: `reason` names the first construct outside the fragment; `unknown`: the
     /// solver could not decide; `timeout`: out of time (`cancelled` when halted). A
     /// `check.smt_mismatch` warning is an alang bug: the sampled evidence stands. A proof is
@@ -523,11 +525,21 @@ pub enum SeedParam {
     Text(String),
 }
 
-/// A result's `proof` (V5, A13): its status, and the details that apply.
+/// A result's `proof` (V5, A13): its status, and the details that apply. A modular proof (V6
+/// A8) has `method: "modular"` and its `callees`, with `by` saying how its query was
+/// discharged when that was an induction.
 fn proof_json(p: &Proof) -> Value {
     let mut v = json!({ "status": p.status.as_str() });
-    if let Some(m) = &p.method {
-        v["method"] = json!(m);
+    if p.callees.is_empty() {
+        if let Some(m) = &p.method {
+            v["method"] = json!(m);
+        }
+    } else {
+        v["method"] = json!("modular");
+        v["callees"] = json!(p.callees);
+        if let Some(m) = p.method.as_deref().filter(|m| *m != "smt") {
+            v["by"] = json!(m);
+        }
     }
     if let Some(s) = &p.solver {
         v["solver"] = json!(s);
@@ -1203,6 +1215,17 @@ pub fn ls(st: &mut State, p: LsParams) -> Reply {
                 {
                     v["check"] = json!(s);
                 }
+            }
+        }
+    }
+    // A requires row is never run itself (V6 A16): its `check` says it is a precondition.
+    if items.iter().any(|i| i.kind == Kind::Spec)
+        && let Ok(preconditions) = st.cb.requires_names()
+        && let Some(vs) = out["items"].as_array_mut()
+    {
+        for (i, v) in items.iter().zip(vs) {
+            if i.kind == Kind::Spec && preconditions.contains(&i.name) {
+                v["check"] = json!("precondition");
             }
         }
     }

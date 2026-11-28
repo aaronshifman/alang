@@ -174,3 +174,90 @@ fn prove_notes_callers_whose_preconditions_are_unchecked() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sequences (not `List`, which std has too) with `append` and `rev`, each with a spec: `rev/len` follows from `append/len-sum`.
+const MODULAR: &str = "(data (Seq a) (Empty) (Push a (Seq a)))
+(def append (fn (xs ys) (match xs ((Empty) ys) ((Push x r) (Push x (append r ys))))))
+(def length (fn (xs) (match xs ((Empty) 0) ((Push _ r) (+ 1 (length r))))))
+(spec append : (forall (a) (-> (Seq a) (Seq a) (Seq a)))
+  (prop len-sum (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys))))))
+(def rev (fn (xs) (match xs ((Empty) (Empty)) ((Push x r) (append (rev r) (Push x (Empty)))))))
+(spec rev : (forall (a) (-> (Seq a) (Seq a))) (prop len (fn (xs) (eq (length (rev xs)) (length xs)))))
+(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))) (prop smaller (fn (n) (< (pred n) n))))
+(def back (fn (n) (pred n)))
+(spec back : (-> Int Int) (prop any (fn (n) (eq (back n) (back n)))))";
+
+/// A codebase with [`MODULAR`] defined by the CLI, and its path.
+fn modular_codebase(tag: &str) -> (PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("alang-cli-prove-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.alang");
+    std::fs::write(&src, MODULAR).unwrap();
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()], None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    (dir, db)
+}
+
+#[test]
+fn prove_prints_a_modular_proof_and_precondition_warnings() {
+    let Some(_) = alang_smt::test_solver() else {
+        return;
+    };
+    let (dir, db) = modular_codebase("modular");
+    // Prove append, then rev through it, in process with generous budgets, so the test never
+    // depends on the solver's speed; the CLI's `--prove` then reuses the cached modular proof.
+    let path = PathBuf::from(&db);
+    alang_smt::on_stack(move || {
+        let mut cb = alang_store::Codebase::open(&path).unwrap();
+        let cfg = alang_check::CheckConfig {
+            time: std::time::Duration::from_secs(240),
+            prove: Some(alang_check::ProveConfig {
+                time: std::time::Duration::from_secs(60),
+                modular_cap: std::time::Duration::from_secs(30),
+                ..alang_check::ProveConfig::default()
+            }),
+            ..alang_check::CheckConfig::default()
+        };
+        for name in ["append", "rev"] {
+            let rs =
+                alang_check::check(&mut cb, &alang_check::Scope::Named(name.into()), &cfg).unwrap();
+            assert!(rs[0].status_text().starts_with("passed (proved"), "{rs:?}");
+        }
+    });
+    let o = alang(&["check", "--codebase", &db, "--prove", "rev"], None);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "rev/len: passed (proved by induction on xs, modular via append)\n"
+    );
+    // A call that may break a callee's requires: a warning on the caller's line.
+    let o = alang(&["check", "--codebase", &db, "--prove", "back"], None);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let line = stdout(&o);
+    assert!(
+        line.starts_with("back/any: passed (")
+            && line.contains("; warning spec.precondition: `back` calls `pred` at back/body"),
+        "{line}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn checking_a_requires_row_says_it_is_a_precondition() {
+    let (dir, db) = modular_codebase("requires-row");
+    for args in [
+        &["check", "--codebase", &db, "pred/pos"][..],
+        &["check", "--codebase", &db, "--adequacy", "pred/pos"][..],
+        &["debug", "--codebase", &db, "--replay", "pred/pos"][..],
+    ] {
+        let o = alang(args, None);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", stderr(&o));
+        let err = stderr(&o);
+        assert!(err.contains("check.not_a_property"), "{args:?}: {err}");
+        assert!(err.contains("check pred"), "{args:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

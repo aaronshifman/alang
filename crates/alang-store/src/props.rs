@@ -1550,6 +1550,12 @@ impl Codebase {
         Ok(self.spec_rows(target)?.0)
     }
 
+    /// The names (`target/RNAME`) of every current requires row, of every spec: one query, for
+    /// listings (V6 A16).
+    pub fn requires_names(&self) -> Result<HashSet<String>, Diagnostic> {
+        requires_rows(&self.conn)
+    }
+
     /// The current properties of `target`'s spec (its rows other than requires rows), in name
     /// order.
     pub fn spec_props(&self, target: &str) -> Result<Vec<PropInfo>, Diagnostic> {

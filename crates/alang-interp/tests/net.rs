@@ -334,6 +334,73 @@ fn cancelling_a_parked_accept_leaves_the_listener_usable() {
     );
 }
 
+/// Helpers for the one-writer tests. `slow-check c exp n` reads `c` to EOF, 64 KiB at a time with
+/// a 1 ms sleep after each read, so a big write to it parks and is woken many times. Each read
+/// must be the next slice of `exp`: the count read, or -1 at the first byte out of place.
+/// `retry-write c b k` writes `b` until it isn't Busy: `(Pair busies "ok")`, or `(Pair busies e)`
+/// at another error. Between tries it sleeps 0 ms, a yield, so it is runnable whenever the poll
+/// wakes a parked writer. With 1 ms sleeps the interpreter would resume it only just after a poll
+/// (they are at most once per ms while a task can run), when the writer is parked again.
+const WRITERS: &str = "\
+(def slow-check (fn (c exp n) (match (tcp-read c 65536) ((Err e) -2) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) n (if (> (+ n k) (bytes-length exp)) -1 (if (eq b (bytes-slice exp n (+ n k))) (let ((u (sleep 1))) (slow-check c exp (+ n k))) -1))))))))\n\
+(def retry-write (fn (c b k) (match (tcp-write c b) ((Ok u) (Pair k \"ok\")) ((Err (Busy)) (let ((u (sleep 0))) (retry-write c b (+ k 1)))) ((Err e) (Pair k (show e))))))\n";
+
+/// A writes 32 MiB of 0x61 to a peer that drains it slowly, so A parks and is woken many times.
+/// B starts once A is parked and retries 16 bytes of 0x62 until it isn't Busy. A write holds the
+/// slot from its start until it returns, woken or not, so B's first success comes after A's
+/// last byte: the peer reads exactly A's bytes, then B's.
+const ONE_WRITER: &str = "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (big (dbl #x\"61\" 25)) (bm (bytes-from-array (array-new 16 98))) (exp (bytes-append big bm)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l)))) (slow-check sc exp 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (b (spawn s (fn () (let ((u (sleep 50))) (retry-write c bm 0))))) (a (tcp-write c big)) (r (await b)) (h (tcp-shutdown c)) (n (await t))) (Pair a (Pair (match r ((Pair k x) (Pair (> k 0) x))) (eq n (bytes-length exp)))))))";
+const ONE_WRITER_WANT: &str = "(Pair (Ok unit) (Pair (Pair true \"ok\") true))";
+
+/// A's 32 MiB write parks (nobody reads yet) and B is Busy; A's timeout cancels it, which frees
+/// the slot, and B's next write goes through and arrives last.
+const CANCEL_FREES_THE_WRITER: &str = "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (big (dbl #x\"61\" 25)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (spawn s (fn () (timeout 200 (fn () (tcp-write c big)))))) (u (sleep 50)) (b1 (tcp-write c #x\"02\")) (ra (await a)) (q (send go unit)) (b2 (tcp-write c #x\"02\")) (h (tcp-shutdown c)) (n (await t))) (Pair b1 (Pair ra (Pair b2 (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0)))))))))";
+const CANCEL_FREES_THE_WRITER_WANT: &str =
+    "(Pair (Err (Busy)) (Pair (None) (Pair (Ok unit) (Pair true 2))))";
+
+#[test]
+fn a_write_holds_its_slot_until_it_returns() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(&format!("{ECHO}{WRITERS}"))
+        .unwrap_or_else(|ds| panic!("{ds:#?}"));
+    for seed in 0..5 {
+        // B's tries are bounded by time (A's write, about 0.5 s), not by steps.
+        let cfg = Config {
+            max_steps: 1_000_000_000,
+            ..cfg(seed)
+        };
+        let r = eval(&c, ONE_WRITER, &cfg).unwrap_or_else(|ds| panic!("seed {seed}: {ds:#?}"));
+        assert_eq!(
+            r.outcome,
+            EvalOutcome::Value(ONE_WRITER_WANT.into()),
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn cancelling_a_write_frees_its_slot() {
+    let defs = format!("{ECHO}{WRITERS}");
+    for seed in 0..5 {
+        assert_eq!(
+            value_with(&defs, CANCEL_FREES_THE_WRITER, seed),
+            CANCEL_FREES_THE_WRITER_WANT,
+            "seed {seed}"
+        );
+    }
+}
+
+/// `tcp-shutdown` takes no slot. Under a parked write it shuts the write side, which wakes the
+/// writer (the poll sees the descriptor writable); its next send fails, so the write ends in
+/// `(Reset)`, well before its timeout, with the rest unsent.
+#[test]
+fn shutting_down_under_a_parked_write_resets_it() {
+    seeds(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (big (dbl #x\"61\" 25)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (spawn s (fn () (timeout 3000 (fn () (tcp-write c big)))))) (u (sleep 50)) (h (tcp-shutdown c)) (q (send go unit)) (ra (await a)) (n (await t))) (Pair h (Pair ra (match n ((Ok (Pair k x)) (> k 0)) ((Err e) false)))))))",
+        "(Pair (Ok unit) (Pair (Some (Err (Reset))) true))",
+    );
+}
+
 #[test]
 fn a_dropped_conn_reads_as_eof() {
     seeds(

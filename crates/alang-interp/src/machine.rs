@@ -2069,6 +2069,7 @@ impl Machine<'_, '_, '_> {
                         socket: Some(s),
                         local,
                         peer: None,
+                        writer: None,
                     });
                     Ok(self.heap.alloc(Obj::Listener(id)))
                 });
@@ -2130,6 +2131,11 @@ impl Machine<'_, '_, '_> {
             TcpWrite => {
                 let id = self.sock_of(a[0], false)?;
                 let mut off = self.task().write_off.unwrap_or(0);
+                // The write holds the slot from its start until it returns, parked or woken
+                // (plan A14, refined at Task 13): released below, or by `begin_unwind`.
+                if self.usable_sock(id, Some(Dir::Write))?.is_ok() {
+                    self.hold_write(id);
+                }
                 let buf = self.bytes(a[1])?;
                 // Ok(true): all sent; Ok(false): the buffer is full, park. A write that ends
                 // any other way, Closed and Busy included, drops its progress (plan A15).
@@ -2151,10 +2157,13 @@ impl Machine<'_, '_, '_> {
                     return Ok(park(id, Dir::Write, "tcp-write"));
                 }
                 self.task_mut().write_off = None;
+                self.release_write();
                 let r = r.map(|_| Word::UNIT);
                 self.net_result(r)
             }
             TcpShutdown => {
+                // No slot (plan A14): under a parked write it shuts the write side, the poll
+                // wakes the writer, and its next send fails, so that write ends in Reset.
                 let id = self.sock_of(a[0], false)?;
                 let r = self.usable_sock(id, None)?.and_then(|s| {
                     s.shutdown(std::net::Shutdown::Write)?;
@@ -2172,8 +2181,10 @@ impl Machine<'_, '_, '_> {
     }
 
     /// The socket operation `dir` (`None`: one that takes no slot, `tcp-shutdown`) may use:
-    /// `Closed` once it is closed, `Busy` while another task's operation is parked on the slot
-    /// (plan A14, A15). The waiters list may be stale, so the tasks' states decide.
+    /// `Closed` once it is closed, then `Busy` (plan A14, A15). The write slot is Busy while
+    /// another task's write holds it (`Sock.writer`), from that write's start until it returns.
+    /// The read slot (a read, or an accept) is Busy while another task's operation is parked on
+    /// it; the waiters list may be stale, so the tasks' states decide.
     fn usable_sock(
         &self,
         id: u32,
@@ -2184,6 +2195,10 @@ impl Machine<'_, '_, '_> {
             return Ok(Err(NetErr::Closed));
         };
         let Some(dir) = dir else { return Ok(Ok(s)) };
+        if dir == Dir::Write {
+            let busy = entry.writer.is_some_and(|t| t != self.cur);
+            return Ok(if busy { Err(NetErr::Busy) } else { Ok(s) });
+        }
         let key = Key::Sock(id, dir);
         let busy = self.waiters.get(&key).is_some_and(|ts| {
             ts.iter().any(|&t| {
@@ -2194,6 +2209,27 @@ impl Machine<'_, '_, '_> {
             })
         });
         Ok(if busy { Err(NetErr::Busy) } else { Ok(s) })
+    }
+
+    /// Makes the current task the writer of socket `id` (plan A14, refined at Task 13).
+    fn hold_write(&mut self, id: u32) {
+        let me = self.cur;
+        if let Some(s) = self.heap.sock_mut(id) {
+            s.writer = Some(me);
+        }
+        self.task_mut().writing = Some(id);
+    }
+
+    /// Frees the write slot the current task holds, if any: its write returned, or it is
+    /// unwinding (`begin_unwind`).
+    pub(crate) fn release_write(&mut self) {
+        let me = self.cur;
+        if let Some(id) = self.task_mut().writing.take()
+            && let Some(s) = self.heap.sock_mut(id)
+            && s.writer == Some(me)
+        {
+            s.writer = None;
+        }
     }
 
     /// `tcp-connect` (plan A13): tries each resolved address in order, parking on a connect
@@ -2260,6 +2296,7 @@ impl Machine<'_, '_, '_> {
                             socket: Some(s),
                             local,
                             peer: Some(peer),
+                            writer: None,
                         });
                         let w = self.heap.alloc(Obj::Conn(id));
                         let w = self.net_result(Ok(w));
@@ -2546,6 +2583,7 @@ fn accepted((s, peer): (socket2::Socket, socket2::SockAddr)) -> Result<Sock, Net
         socket: Some(s),
         local,
         peer: Some(peer),
+        writer: None,
     })
 }
 

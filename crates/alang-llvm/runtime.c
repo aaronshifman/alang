@@ -136,11 +136,16 @@ typedef struct { Hdr h; Lock lock; int held; WaitQ waiters; W v; } MutexO;
  * Every syscall on `fd` happens under `lock`, so tcp-close never races a read on a reused
  * descriptor (plan A15). `rwait` (a reader or accepter) and `wwait` (a writer, or the connecter
  * of a half-made conn) are set only while that task is parked (plan A14); whoever wakes it
- * clears them. `slot` is its index in the poller's table (plan A5). The addresses are cached
- * when it is made, so a closed socket still reports them (plan A2). */
+ * clears them. `writer` is the task whose tcp-write holds the write slot, from the write's start
+ * until it returns, by any exit, a cancellation's unwind included (A14, refined at Task 13): a
+ * second writer is Busy even while the first is woken but not yet run. A read or an accept is
+ * Busy only while another is parked (`rwait`). `slot` is its index in the poller's table (plan
+ * A5). The addresses are cached when it is made, so a closed socket still reports them (plan
+ * A2). */
 typedef struct {
     Hdr h; Lock lock; int fd; int closed;
     Task *rwait, *wwait;
+    Task *writer;             /* under lock */
     int registered;           /* epoll: added once, then re-armed with MOD */
     uint32_t slot, gen;       /* its poller slot, and that slot's generation */
     struct sockaddr_storage local, peer;
@@ -3743,9 +3748,14 @@ W rt_p_random_seed(int32_t fid, W u) {
  * arms one-shot interest and parks (sock_wait). From the park until whoever clears the waiter
  * (the poller on an event, sock_close, or the task itself after a cancel's wake) calls
  * pending_done, the wait is pending, so the scheduler never calls it a deadlock. The waker clears
- * the waiter, wakes the task, then calls pending_done, all under s->lock (plan A14: a task that
- * has been woken but hasn't run yet holds no slot). The woken task re-takes s->lock and retries
- * its syscall; any wake may be spurious.
+ * the waiter, wakes the task, then calls pending_done, all under s->lock (plan A14: a reader or
+ * accepter that has been woken but hasn't run yet holds no slot; a writer keeps `writer` from
+ * its write's start to its end). The woken task re-takes s->lock and retries its syscall; any
+ * wake may be spurious.
+ *
+ * tcp-shutdown takes no slot: under a parked write it shuts the descriptor's write side, which
+ * wakes the writer (the descriptor is writable), and its retried send fails with EPIPE, so the
+ * write ends in (Err (Reset)) with the rest unsent.
  *
  * Freeing versus an event: sock_destroy releases the slot under plock (gen++), then takes and
  * drops s->lock before the free. The poller looks a slot up under plock and takes s->lock before
@@ -3933,7 +3943,7 @@ static void sock_destroy(SockO *s) {
     pslot_release(s->slot);
     unlock(&plock);
     lock(&s->lock); /* waits out a poller event that found `s` before the release */
-    if (s->rwait || s->wwait) INTERNAL(-1, "a socket was freed with a waiter");
+    if (s->rwait || s->wwait || s->writer) INTERNAL(-1, "a socket was freed with a waiter");
     if (!s->closed) {
         s->closed = 1;
         fd_close(s->fd);
@@ -4264,18 +4274,33 @@ W rt_p_tcp_read(int32_t fid, W c, W n) {
         return net_err(fid, e);
     }
 }
+/* The write slot a tcp-write holds: its cleanup frees it on every exit, a cancellation's unwind
+ * included. It runs with the socket's lock released (every exit unlocks first, and sock_wait
+ * unlocks before raise_cancel) and only takes that lock: no rt_dec. The frame owns `c`, so the
+ * socket outlives it. */
+typedef struct { SockO *s; Task *me; } WriterGuard;
+static void writer_release(WriterGuard *g) {
+    if (!g->me) return;
+    lock(&g->s->lock);
+    if (g->s->writer == g->me) g->s->writer = NULL;
+    unlock(&g->s->lock);
+}
 /* Sends all of `b`, parking while the buffer is full. The progress is this frame's `off` (plan
- * A15): a write that ends in Busy or Closed reports only the error. The frame owns `b`. */
+ * A15): a write that ends in Busy or Closed reports only the error. It holds the write slot
+ * (`writer`) from here until it returns (A14, refined at Task 13). The frame owns `b`. */
 W rt_p_tcp_write(int32_t fid, W c, W b) {
     yield_point(fid);
     SockO *s = want_sock(fid, c, T_CONN);
     Byt *x = want_bytes(fid, b);
     pthread_once(&ponce, poller_start);
     int64_t off = 0;
+    WriterGuard wg __attribute__((cleanup(writer_release))) = { s, NULL };
     lock(&s->lock);
+    if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
+    if (s->writer) { unlock(&s->lock); return net_errc(fid, P_BUSY); }
+    s->writer = wg.me = cur_task();
     for (;;) {
         if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
-        if (s->wwait) { unlock(&s->lock); return net_errc(fid, P_BUSY); }
         if (off >= x->len) { unlock(&s->lock); return net_ok(fid, UNIT); }
         ssize_t r = send(s->fd, x->b + off, (size_t)(x->len - off), SEND_FLAGS);
         if (r > 0) { off += r; continue; }

@@ -64,6 +64,9 @@ pub struct Sock {
     /// Conn has a peer; a Listener has none.
     pub local: std::net::SocketAddr,
     pub peer: Option<std::net::SocketAddr>,
+    /// The task whose `tcp-write` holds the write slot, from the write's start until it
+    /// returns or is cancelled (plan A14, refined at Task 13): any other writer is Busy.
+    pub writer: Option<u32>,
 }
 
 impl Sock {
@@ -75,6 +78,7 @@ impl Sock {
             socket: Some(socket),
             local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             peer: None,
+            writer: None,
         }
     }
 }
@@ -516,6 +520,7 @@ mod tests {
             socket: Some(s),
             local,
             peer: None,
+            writer: None,
         });
         assert_eq!(h.open_socks(), 1);
         let w = h.alloc(Obj::Listener(id));
@@ -536,6 +541,7 @@ mod tests {
             socket: Some(socket2::Socket::from(l)),
             local,
             peer: None,
+            writer: None,
         });
         assert_eq!(id2, id, "the freed entry is reused");
         let w = h.alloc(Obj::Conn(id2));
@@ -553,6 +559,7 @@ mod tests {
             socket: None,
             local,
             peer: None,
+            writer: None,
         });
         assert_ne!(a, b);
         assert!(n.sock(a).is_none());

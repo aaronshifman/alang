@@ -42,6 +42,8 @@ impl Machine<'_, '_, '_> {
         if let Some(c) = connecting {
             self.heap.drop_sock(c.id);
         }
+        // A write holds its conn's write slot until it returns (plan A14): unwinding frees it.
+        self.release_write();
         self.leave_channel(me);
     }
 

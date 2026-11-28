@@ -688,6 +688,57 @@ fn cancelling_a_parked_write_leaves_the_conn_usable() {
     assert_eq!(out, "(Pair (None) (Pair (Ok unit) (Pair true 2)))\n");
 }
 
+/// The one-writer helpers of alang-interp/tests/net.rs: `slow-check` drains 64 KiB a read with
+/// a 1 ms sleep after each, checking each read against the next slice of what it expects;
+/// `retry-write` retries until it isn't Busy, yielding (`sleep 0`) between tries.
+const WRITERS: &str = "\
+(def slow-check (fn (c exp n) (match (tcp-read c 65536) ((Err e) -2) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) n (if (> (+ n k) (bytes-length exp)) -1 (if (eq b (bytes-slice exp n (+ n k))) (let ((u (sleep 1))) (slow-check c exp (+ n k))) -1))))))))\n\
+(def retry-write (fn (c b k) (match (tcp-write c b) ((Ok u) (Pair k \"ok\")) ((Err (Busy)) (let ((u (sleep 0))) (retry-write c b (+ k 1)))) ((Err e) (Pair k (show e))))))\n";
+
+/// A write holds its Conn's write slot from its start until it returns (plan A14, refined at
+/// Task 13). A writes 32 MiB to a peer that drains it slowly, so it parks and is woken many
+/// times; B starts once A is parked and retries 16 bytes until it isn't Busy. The peer reads
+/// exactly A's bytes, then B's.
+#[test]
+fn a_write_holds_its_slot_until_it_returns() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(&format!(
+        "{ECHO}{WRITERS}(def main (fn () (println (show (scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (big (dbl #x\"61\" 25)) (bm (bytes-from-array (array-new 16 98))) (exp (bytes-append big bm)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l)))) (slow-check sc exp 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (b (spawn s (fn () (let ((u (sleep 50))) (retry-write c bm 0))))) (a (tcp-write c big)) (r (await b)) (h (tcp-shutdown c)) (n (await t))) (Pair a (Pair (match r ((Pair k x) (Pair (> k 0) x))) (eq n (bytes-length exp)))))))))))"
+    ));
+    assert_eq!(out, "(Pair (Ok unit) (Pair (Pair true \"ok\") true))\n");
+}
+
+/// Cancelling a parked write frees its slot: B is Busy during it, and writes afterwards.
+#[test]
+fn cancelling_a_write_frees_its_slot() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (big (dbl #x\"61\" 25)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (spawn s (fn () (timeout 200 (fn () (tcp-write c big)))))) (u (sleep 50)) (b1 (tcp-write c #x\"02\")) (ra (await a)) (q (send go unit)) (b2 (tcp-write c #x\"02\")) (h (tcp-shutdown c)) (n (await t))) (Pair b1 (Pair ra (Pair b2 (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0)))))))))",
+    );
+    assert_eq!(
+        out,
+        "(Pair (Err (Busy)) (Pair (None) (Pair (Ok unit) (Pair true 2))))\n"
+    );
+}
+
+/// `tcp-shutdown` takes no slot. Under a parked write it shuts the write side, which wakes the
+/// writer; its next send fails, so the write ends in `(Reset)` (well before its timeout), with
+/// the rest unsent. The peer reads what was sent, then EOF.
+#[test]
+fn shutting_down_under_a_parked_write_resets_it() {
+    if !have_clang() {
+        return;
+    }
+    let out = shown(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (big (dbl #x\"61\" 25)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (spawn s (fn () (timeout 3000 (fn () (tcp-write c big)))))) (u (sleep 50)) (h (tcp-shutdown c)) (q (send go unit)) (ra (await a)) (n (await t))) (Pair h (Pair ra (match n ((Ok (Pair k x)) (> k 0)) ((Err e) false)))))))",
+    );
+    assert_eq!(out, "(Pair (Ok unit) (Pair (Some (Err (Reset))) true))\n");
+}
+
 #[test]
 fn a_dropped_conn_reads_as_eof() {
     if !have_clang() {

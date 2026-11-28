@@ -457,11 +457,13 @@ mod tests {
                 socket: None,
                 local,
                 peer: Some(peer),
+                writer: None,
             }),
             h.add_sock(crate::Sock {
                 socket: None,
                 local,
                 peer: None,
+                writer: None,
             }),
         ];
         let c = h.alloc(Obj::Conn(ids[0]));
@@ -476,6 +478,7 @@ mod tests {
             socket: None,
             local,
             peer: None,
+            writer: None,
         });
         let bad = h.alloc(Obj::Conn(lone));
         assert_eq!(

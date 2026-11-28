@@ -203,6 +203,9 @@ pub(crate) struct Task {
     pub connecting: Option<Connecting>,
     /// How much of a parked `tcp-write`'s bytes are sent (plan A15).
     pub write_off: Option<usize>,
+    /// The socket whose write slot this task's `tcp-write` holds, from the write's start until
+    /// it returns (plan A14, refined at Task 13). `begin_unwind` frees it.
+    pub writing: Option<u32>,
     /// A name resolution in progress, running on its own thread or queued for a resolver slot
     /// (parked on `Key::Resolve`). Unwinding drops it: a running thread finishes and its result
     /// is discarded.
@@ -283,6 +286,7 @@ impl Task {
             pending_drops: Vec::new(),
             connecting: None,
             write_off: None,
+            writing: None,
             resolving: None,
         }
     }

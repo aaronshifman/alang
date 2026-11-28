@@ -260,36 +260,30 @@ impl Reader<'_> {
                 start,
             ));
         };
-        let mut c = first;
-        if first.is_alphabetic() {
-            let mut word = String::from(first);
-            while let Some(n) = self.peek().filter(|n| n.is_alphabetic()) {
-                word.push(n);
-                self.bump();
-            }
-            if word.chars().count() > 1 {
-                c = CHAR_NAMES
-                    .iter()
-                    .find(|(name, _)| *name == word)
-                    .map(|(_, ch)| *ch)
-                    .ok_or_else(|| {
-                        self.err(
-                            "parse.bad_char",
-                            format!("unknown character name `{word}`"),
-                            start,
-                        )
-                        .hint("named characters: space newline tab return")
-                    })?;
-            }
+        // The rest of the literal, up to a delimiter: empty for one character, else a name.
+        let mut word = String::from(first);
+        while let Some(n) = self.peek().filter(|n| !is_delim(*n)) {
+            word.push(n);
+            self.bump();
         }
-        match self.peek() {
-            Some(n) if !is_delim(n) => Err(self.err(
-                "parse.bad_char",
-                "character literal must be followed by a delimiter",
-                start,
-            )),
-            _ => Ok(Sexpr::Char(c)),
+        if word.chars().count() == 1 {
+            return Ok(Sexpr::Char(first));
         }
+        CHAR_NAMES
+            .iter()
+            .find(|(name, _)| *name == word)
+            .map(|(_, ch)| Sexpr::Char(*ch))
+            .ok_or_else(|| {
+                self.err(
+                    "parse.bad_char",
+                    format!("unknown character literal `#\\{word}`"),
+                    start,
+                )
+                .hint(
+                    "a character literal is one character, written as itself (`#\\a`, `#\\é`), \
+                     or a name: space newline tab return",
+                )
+            })
     }
 
     fn read_atom(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
@@ -397,6 +391,15 @@ mod tests {
         assert_eq!(code("\"\\q\""), "parse.bad_escape");
         assert_eq!(code("#\\bogus"), "parse.bad_char");
         assert_eq!(code("#\\a1"), "parse.bad_char");
+        // The whole literal is named, not just its leading letters (review R11).
+        let d = read_all("#\\xd800").unwrap_err();
+        assert_eq!(d.code, "parse.bad_char");
+        assert!(d.message.contains("`#\\xd800`"), "{}", d.message);
+        assert!(!d.message.contains("`xd`"), "{}", d.message);
+        assert!(
+            d.hint.as_deref().is_some_and(|h| h.contains("newline")),
+            "{d:?}"
+        );
         assert_eq!(code("#t"), "parse.bad_literal");
         assert_eq!(code("99999999999999999999"), "parse.int_out_of_range");
         assert_eq!(code("1.0e999"), "parse.bad_literal");

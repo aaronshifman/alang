@@ -1501,6 +1501,14 @@ mod tests {
         assert!(std_names(&env, NameKind::Ctor).is_empty());
     }
 
+    /// `bad` shares one letter with `gcd`: no hint (review R11).
+    #[test]
+    fn std_hints_skip_names_that_share_too_little() {
+        let cands = ["lib.std.int.gcd", "lib.std.list.map", "lib.std.list.length"];
+        assert_eq!(std_hint(&cands, "bad", None), None);
+        assert!(std_hint(&cands, "lenght", None).is_some_and(|h| h.contains("list.length")));
+    }
+
     #[test]
     fn std_hints_closest_namespace_first_and_at_most_three() {
         let cands = [

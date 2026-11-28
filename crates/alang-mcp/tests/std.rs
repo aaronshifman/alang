@@ -27,6 +27,8 @@ const CREATED: &str = "2026-11-25T00:00:00Z";
 /// note saying why the function terminates.
 const ASSUMPTIONS: &[&str] = &[
     "array.array-to-list",
+    "http.internal.index-from",
+    "http.internal.run",
     "int.gcd",
     "int.internal.pow-up",
     "list.internal.merge",
@@ -87,6 +89,49 @@ const DIVERGENT: &[(&str, &str)] = &[
 /// Mutants allowed to survive (plan A14): (subject relative to `lib.std.`, mutant path,
 /// diff as adequacy prints it, reason).
 const SURVIVORS: &[(&str, &str, &str, &str)] = &[
+    (
+        "http.internal.number",
+        "lib.std.http.internal.number/body/fn-body/else/arg[1]/arg[0]/arg[0]",
+        "- 0\n+ -4611686018427387904",
+        "equivalent: the fold starts from the least Int instead of 0, and the first digit's step \
+         multiplies it by base (10 or 16, both even), which wraps it to 0; the overflow test \
+         (> v (/ room base)) is false for it as for 0, since room >= 0",
+    ),
+    (
+        "http.internal.push-piece",
+        "lib.std.http.internal.push-piece/body/fn-body/arm[0]/rhs/then/arg[0]/arg[0]",
+        "- lvl\n+ l",
+        "equivalent: the branch is taken only when (eq l lvl)",
+    ),
+    (
+        "http.internal.remove-dots",
+        "lib.std.http.internal.remove-dots/body/fn-body/arm[0]/rhs/scrutinee/arg[1]/arg[1]",
+        "- false\n+ true",
+        "equivalent: the fold's starting flag is read only when no segment came (every segment \
+         sets it), and then the stack is empty, which adds no trailing / either way",
+    ),
+    (
+        "http.internal.step",
+        "lib.std.http.internal.step/body/fn-body/arm[0]/rhs/let-body/arm[1]/rhs/let-body/arm[0]/rhs/else/else/cond",
+        "- (< n r)\n+ (<= n r)",
+        "equivalent: when the buffer holds exactly the r bytes left, the mutant takes them all and \
+         goes on with (Sized 0), whose next step is the same HttpDone (the same body, an empty \
+         rest) that the original gives at once",
+    ),
+    (
+        "http.internal.step",
+        "lib.std.http.internal.step/body/fn-body/arm[0]/rhs/let-body/arm[1]/rhs/let-body/arm[5]/rhs/arm[2]/rhs/else/cond/arg[0]/arg[0]",
+        "- l\n+ buf",
+        "equivalent: buf starts with the trailer line l, so header finds the same first ':' when l \
+         has one (and the same name); when l has none, the first ':' of buf lies past l's \\n, \
+         which header refuses in a name, so both are None",
+    ),
+    (
+        "http.response-parser",
+        "lib.std.http.response-parser/body/fn-body/arg[1]",
+        "- (lib.std.int.max 0 mx)\n+ (lib.std.int.max mx 0)",
+        "equivalent: max is commutative (it returns one argument, at least both; its spec)",
+    ),
     (
         "int.abs",
         "lib.std.int.abs/body/fn-body/cond",
@@ -179,6 +224,28 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
 /// behaviour, say) is mutated under both, and a mutant survives when some run left it alive and
 /// no run killed it.
 const LAW_TARGETS: &[(&str, &str)] = &[
+    ("http.internal.parser-agrees", "http.internal.chunk-size"),
+    ("http.internal.parser-agrees", "http.internal.drop-cr"),
+    ("http.internal.parser-agrees", "http.internal.eof"),
+    ("http.internal.parser-agrees", "http.internal.fields"),
+    ("http.internal.parser-agrees", "http.internal.finish"),
+    ("http.internal.parser-agrees", "http.internal.framing"),
+    ("http.internal.parser-agrees", "http.internal.headers"),
+    ("http.internal.parser-agrees", "http.internal.parse-head"),
+    ("http.internal.parser-agrees", "http.internal.run"),
+    ("http.internal.parser-agrees", "http.internal.sized"),
+    ("http.internal.parser-agrees", "http.internal.step"),
+    ("http.internal.urls-agree", "http.internal.authority"),
+    ("http.internal.urls-agree", "http.internal.has-scheme"),
+    ("http.internal.urls-agree", "http.internal.host-port"),
+    ("http.internal.urls-agree", "http.internal.make-url"),
+    ("http.internal.urls-agree", "http.internal.merge"),
+    ("http.internal.urls-agree", "http.internal.normalized"),
+    ("http.internal.urls-agree", "http.internal.parse-absolute"),
+    ("http.internal.urls-agree", "http.internal.remove-dots"),
+    ("http.internal.urls-agree", "http.internal.resolve-from"),
+    ("http.internal.urls-agree", "http.internal.split-target"),
+    ("http.internal.urls-agree", "http.internal.target"),
     ("int.pow-is-repeated-multiplication", "int.internal.pow-up"),
     ("map.internal.ops-stay-valid", "map.internal.balance"),
     ("map.internal.ops-stay-valid", "map.internal.glue"),
@@ -232,6 +299,11 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "map.map-remove",
         "map-update with the constant (None): no literal, condition or operator, and every \
          variable or argument swap changes its type; map-update has a spec",
+    ),
+    (
+        "http.internal.lower",
+        "(from-chars (map to-lower (chars s))): no literal, condition or operator, and no other \
+         argument to swap in; to-lower and chars have specs",
     ),
     (
         "net.reader",

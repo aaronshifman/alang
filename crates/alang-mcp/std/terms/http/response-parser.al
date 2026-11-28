@@ -1,0 +1,2 @@
+(namespace http)
+(def response-parser (fn (method mx) (HttpParser (eq method "HEAD") (max 0 mx) 65536 #x"" (Head 0 0 (Nil)))))

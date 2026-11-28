@@ -1,0 +1,44 @@
+== http.HttpError
+What an HTTP request can fail with: (Net e), a socket's NetError; BadUrl, a URL url-parse or url-resolve refuses; UnsupportedScheme, an https URL (or Location): there is no TLS; (BadResponse m), a response the parser refuses, m saying why (HttpBad's text); TooLarge, a body over the client's max-body; TooManyRedirects.
+
+== http.Url
+(HttpUrl host port path query): host without brackets ("::1", not "[::1]"), port (80 when the URL has none), path (starts with /; "/" for "http://h"), query without the ? ("" for none, so "http://h/?" and "http://h/" are the same Url). There is no fragment: the parser drops it, since a fragment is never sent. Make one with url-parse; url-show writes it back. Paths and queries are sent as they are: there is no percent-encoding or decoding.
+
+== http.url-parse
+(url-parse s) reads "http://host[:port][/path][?query][#fragment]". The scheme is http in any case; https is (Err (UnsupportedScheme)), any other scheme or text without "://" is (Err (BadUrl)). The host and port follow addr-parse's rules (brackets for IPv6, "http://[::1]:8080/a?b" is (HttpUrl "::1" 8080 "/a" "b"), port 0..=65535 in decimal); an empty port ("http://h:/"), userinfo ("http://u@h/") and an empty host are BadUrl. The path and query may not hold a control byte, a space or DEL (BadUrl), so a request line cannot be forged through them; other bytes, non-ASCII included, are kept as they are. Dot segments in the path are kept ("http://h/a/../b" has path "/a/../b"): url-resolve removes them. (url-parse (url-show u)) is (Ok u) for every Url url-parse gives.
+
+== http.url-show
+(url-show (HttpUrl h p path q)) is "http://h:p/path?q": the host in brackets when it has a ':', no ":p" when p is 80, no "?" when q is "". (url-show (HttpUrl "::1" 8080 "/a" "b")) is "http://[::1]:8080/a?b".
+
+== http.url-resolve
+(url-resolve base ref) is the URL a Location header ref means on a response to base, by RFC 3986 §5.2: an absolute URL ("http://x/y", parsed as url-parse does, so https is UnsupportedScheme and other schemes BadUrl), a network path ("//x/y"), an absolute path ("/y"), a query alone ("?y": base's path, the new query), "" (base itself), or a relative path ("g", "../g": merged with base's directory). Dot segments are removed from the result's path (not from base's when ref is "" or a query). The fragment of ref is dropped. It reproduces RFC 3986 §5.4's examples for http. A reference whose path or query holds a control byte, space or DEL is BadUrl.
+
+== http.Request
+(HttpRequest method url headers body): the method as sent ("GET", case matters), the url, the headers in order as (Pair name value), and the body (#x"" for none). print-request adds Host, Content-Length and Connection when they are missing.
+
+== http.Response
+(HttpResponse status reason headers body): the status code, the reason phrase as the server sent it, the headers in order as (Pair name value) with values trimmed of spaces and tabs, and the body after the framing is removed (chunked bodies are dechunked; content codings such as gzip are not undone). header-get looks a header up.
+
+== http.header-get
+(header-get headers name) is the value of the first header named name, compared in ASCII case-insensitively ("content-type" finds "Content-Type"), or None. For a header that may come several times (Set-Cookie, say), filter the list yourself.
+
+== http.print-request
+(print-request r) is the request's bytes: "METHOD path[?query] HTTP/1.1\r\n", then a Host header (the url's host, with :port unless 80) unless the headers have one, the given headers in order as "name: value\r\n", a Content-Length unless given when the body is non-empty or the method is POST or PUT, "Connection: keep-alive" unless a Connection header is given, an empty line, and the body. Header names are compared case-insensitively. The headers are written as they are: a name or value holding \r or \n would break the request, so do not pass ones from untrusted input unchecked (a Url from url-parse or url-resolve is safe).
+
+== http.HttpParser
+An incremental response parser's state. Make one with response-parser and feed it with parse-response; its fields are internal (the head limit, the bytes held, where it is). A parser is a value: feeding one chunk gives a new step and leaves the old parser as it was.
+
+== http.HttpStep
+What parse-response gives: (HttpNeedMore p), feed p the next chunk; (HttpDone resp rest), a whole response and the bytes after it (the next response on a kept-alive connection, or what a 101 switched to); (HttpBad m), a malformed or cut-short response, m one of "bad status line", "bad header", "bad content-length", "bad chunk size", "bad chunk", "head too large", "trailers too large", "connection closed early"; HttpTooLarge, a body over max-body.
+
+== http.response-parser
+(response-parser method max-body) is a parser for the response to a request with this method: "HEAD" (exactly) expects no body. A body longer than max-body bytes is HttpTooLarge, found as early as it can be (from Content-Length or a chunk size, before the bytes arrive); a negative max-body counts as 0. The head (status line, headers and the empty line), each chunk-size line and the trailers may each take at most 65536 bytes ((HttpBad "head too large") past that), so a peer cannot make it buffer without bound: what it holds is at most 65536 bytes plus the last chunk fed, and the body (at most max-body).
+
+== http.parse-response
+(parse-response p chunk) feeds chunk to p. An empty chunk means EOF (tcp-read gives #x"" when the peer closes): it ends a body framed by closing, and is (HttpBad "connection closed early") anywhere else. The response is HTTP/1.x: a status line "HTTP/1.x NNN reason" (the reason may be missing), headers up to an empty line (lines may end in \r\n or \n alone; a header line without ':' or with a name that is not visible ASCII is "bad header"; values are trimmed of spaces and tabs; bytes that are not UTF-8 are read as ISO 8859-1). 1xx responses other than 101 are skipped. Framing (RFC 9112 §6.3): no body after HEAD, 1xx, 204 and 304; chunked when it is the last Transfer-Encoding (chunk extensions ignored, trailers parsed and dropped); until EOF under any other Transfer-Encoding; else Content-Length (a decimal; several values must agree; anything else is "bad content-length"); else until EOF. A chunk size or Content-Length too large for an Int is HttpTooLarge, never a wrapped number. The result does not depend on how the bytes are cut into chunks. Each body byte is copied about log2(chunks) times, so a large body read in small chunks costs about n log n, not n squared.
+
+== http.internal.index-from
+total: each call returns, or recurses with i + 1; it returns None once i >= (bytes-length b), so it makes at most (bytes-length b) - i + 1 calls. The div comes only from recursing on an Int, which the checker cannot see is bounded.
+
+== http.internal.run
+total: run recurses only on (Left q), and step gives (Left q) only after taking at least one byte off the buffer it holds (a line with its \n, a head, body bytes, a chunk's \r\n), so q's buffer is shorter than p's; every other case is (Right s). So run makes at most (bytes-length buf) + 1 calls. The div comes only from recursing on the parser state, which the checker cannot see shrinks.

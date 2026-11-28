@@ -1,0 +1,2 @@
+(namespace http.internal)
+(def parse-absolute (fn (t) (match (string-find t "://") ((None) (Err (BadUrl))) ((Some i) (let ((scheme (lower (substring t 0 i))) (rest (substring t (+ i 3) (string-length t)))) (if (eq scheme "https") (Err (UnsupportedScheme)) (if (eq scheme "http") (let ((a (before (before rest "/") "?"))) (match (authority a) ((None) (Err (BadUrl))) ((Some (Pair h p)) (match (split-target (substring rest (string-length a) (string-length rest))) ((Pair path q) (make-url h p (if (eq path "") "/" path) q)))))) (Err (BadUrl)))))))))

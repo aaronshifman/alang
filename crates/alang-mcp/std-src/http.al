@@ -1,0 +1,990 @@
+; std.http: URLs, requests and responses, and an incremental response parser: the pure core of
+; an HTTP/1.1 client. Nothing here does io. The specs cover the exported terms and the small
+; helpers; the parser's and the URL code's other helpers are mutated under the laws at the end
+; (the std gate's LAW_TARGETS).
+(namespace std.http)
+(use std.list)
+(use std.option)
+(use std.result)
+(use std.string)
+(use std.char)
+(use std.int)
+(use std.net)
+
+; A generated Int n as one of 0 .. m - 1 (m > 0); abs would leave the least Int negative.
+(def internal.below (fn (n m) (% (if (< n 0) (- -1 n) n) m)))
+
+; ---------------------------------------------------------------- types
+
+(data HttpError (Net NetError) (BadUrl) (UnsupportedScheme) (BadResponse String) (TooLarge) (TooManyRedirects))
+
+; host (without brackets), port, path (starts with /), query (without the ?; "" is none).
+(data Url (HttpUrl String Int String String))
+
+; method, url, headers (in order), body.
+(data Request (HttpRequest String Url (List (Pair String String)) Bytes))
+
+; status, reason, headers (in order), body.
+(data Response (HttpResponse Int String (List (Pair String String)) Bytes))
+
+; ---------------------------------------------------------------- text
+
+(spec internal.lower : (-> String (! [exn] String))
+  (prop examples (fn () (all (fn (p) (match p ((Pair s r) (eq (internal.lower s) r))))
+    (Cons (Pair "" "") (Cons (Pair "AZaz09-@[`{" "azaz09-@[`{") (Cons (Pair "Content-LENGTH" "content-length")
+    (Cons (Pair "ÉéX" "Ééx") (Nil)))))))))
+; s with ASCII letters lowered (other chars stay).
+(def internal.lower (fn (s) (from-chars (map to-lower (chars s)))))
+
+; Spaces and tabs, from generated Ints.
+(def internal.ows (fn (ns) (join (map (fn (n) (if (eq (internal.below n 2) 0) " " "\t")) ns) "")))
+
+(spec internal.trim-ows : (-> String (! [exn] String))
+  (prop padded (fn (a ns ms) (let ((core (string-append "<" (string-append a ">"))))
+    (eq (internal.trim-ows (string-append (internal.ows ns) (string-append core (internal.ows ms)))) core))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair s r) (eq (internal.trim-ows s) r))))
+    (Cons (Pair "" "") (Cons (Pair " \t a b \t " "a b") (Cons (Pair "a" "a") (Cons (Pair "\ta" "a") (Cons (Pair "a " "a")
+    (Cons (Pair " \r\n " "\r\n") (Cons (Pair "   " "") (Cons (Pair "x\t\ty" "x\t\ty") (Cons (Pair "\t" "") (Nil))))))))))))))
+; s without spaces and tabs at either end. strip drops the leading ones and reverses, so
+; stripping twice drops both ends.
+(def internal.trim-ows (fn (s) (let ((strip (fn (cs) (fold (fn (acc c) (match acc
+                                    ((Nil) (if (eq c #\space) acc (if (eq c #\tab) acc (Cons c acc))))
+                                    ((Cons _ _) (Cons c acc))))
+                                  (Nil) cs))))
+  (from-chars (strip (strip (chars s)))))))
+
+(spec internal.decode : (-> Bytes (! [exn] String))
+  (prop utf8 (fn (s) (eq (internal.decode (string->bytes s)) s)))
+  (prop examples (fn () (all (fn (p) (match p ((Pair b r) (eq (internal.decode b) r))))
+    (Cons (Pair #x"" "") (Cons (Pair #x"61" "a") (Cons (Pair #x"c3a9" "é") (Cons (Pair #x"e9" "é") (Cons (Pair #x"41c3" "AÃ")
+    (Cons (Pair #x"00ff" (from-chars (Cons (int->char 0) (Cons (int->char 255) (Nil))))) (Nil)))))))))))
+; The text of b: UTF-8 when b is valid UTF-8, else each byte as the char with its code (ISO
+; 8859-1), so the bytes of a header always have a text.
+(def internal.decode (fn (b) (match (bytes->string b)
+  ((Some s) s)
+  ((None) (from-chars (map (fn (j) (int->char (bytes-get b j))) (range 0 (bytes-length b))))))))
+
+(spec internal.before : (-> String String (! [exn] String))
+  (prop prefix (fn (a b) (let ((x (replace a "#" ""))) (eq (internal.before (string-append x (string-append "#" b)) "#") x))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair s sep) r) (eq (internal.before s sep) r))))
+    (Cons (Pair (Pair "a#b#c" "#") "a") (Cons (Pair (Pair "abc" "#") "abc") (Cons (Pair (Pair "" "#") "")
+    (Cons (Pair (Pair "#a" "#") "") (Cons (Pair (Pair "a::b" "::") "a") (Nil))))))))))
+; s up to the first sep (all of s without one).
+(def internal.before (fn (s sep) (match (string-find s sep) ((Some i) (substring s 0 i)) ((None) s))))
+
+; s with ASCII letters raised (for header-get's properties).
+(def internal.upper (fn (s) (from-chars (map to-upper (chars s)))))
+
+(spec header-get : (-> (List (Pair String String)) String (! [exn] (Option String)))
+  (prop first (fn (a b hs) (eq (header-get (Cons (Pair (internal.lower a) b) hs) (internal.upper a)) (Some b))))
+  (prop skips (fn (a b hs) (let ((k (string-append "x-" a)))
+    (eq (header-get (Cons (Pair (string-append "y-" a) b) hs) k) (header-get hs k)))))
+  (prop examples (fn () (let ((hs (Cons (Pair "Content-Type" "a") (Cons (Pair "X" "1") (Cons (Pair "content-type" "b") (Nil))))))
+    (all (fn (p) (match p ((Pair n r) (eq (header-get hs n) r))))
+      (Cons (Pair "content-type" (Some "a")) (Cons (Pair "CONTENT-TYPE" (Some "a")) (Cons (Pair "x" (Some "1"))
+      (Cons (Pair "Y" (None)) (Cons (Pair "" (None)) (Cons (Pair "Content-Typ" (None)) (Nil))))))))))))
+(def header-get : (-> (List (Pair String String)) String (! [exn] (Option String))) (fn (hs name) (let ((n (internal.lower name)))
+  (option-map (fn (p) (match p ((Pair _ v) v)))
+              (find (fn (p) (match p ((Pair k _) (eq (internal.lower k) n)))) hs)))))
+
+; ---------------------------------------------------------------- URLs
+
+; The Host header's value: the host (in brackets when it has a ':', an IPv6 literal), then
+; :port unless the port is 80.
+(def internal.host-port (fn (h p) (let ((t (if (is-some (string-find h ":")) (string-append "[" (string-append h "]")) h)))
+  (if (eq p 80) t (string-append t (string-append ":" (from-int p)))))))
+; path?query, or path when the query is "".
+(def internal.target (fn (path q) (if (eq q "") path (string-append path (string-append "?" q)))))
+
+; The url, when its path and query hold no control byte, space or DEL: a request line with one
+; of those could be read as something else.
+(def internal.make-url (fn (h p path q)
+  (let ((ok (fn (t) (all (fn (c) (let ((k (char->int c))) (if (<= k 32) false (not (eq k 127))))) (chars t)))))
+    (if (ok path) (if (ok q) (Ok (HttpUrl h p path q)) (Err (BadUrl))) (Err (BadUrl))))))
+
+; path?query text as (Pair path query).
+(def internal.split-target (fn (pq) (match (string-find pq "?")
+  ((Some i) (Pair (substring pq 0 i) (substring pq (+ i 1) (string-length pq))))
+  ((None) (Pair pq "")))))
+
+; host[:port] as (Pair host port), default port 80, by addr-parse's rules; no userinfo.
+(def internal.authority (fn (a)
+  (if (is-some (string-find a "@")) (None)
+    (let ((ported (if (starts-with a "[") (not (ends-with a "]")) (is-some (string-find a ":")))))
+      (option-map (fn (x) (match x ((NetAddr h p) (Pair h p))))
+                  (addr-parse (if ported a (string-append a ":80"))))))))
+
+(spec url-parse : (-> String (! [exn] (Result Url HttpError)))
+  (prop round-trip (fn (m n ps q f) (let ((u (internal.as-url m n ps q)))
+    (let ((s (url-show u)))
+      (all (fn (x) x) (Cons (eq (url-parse s) (Ok u))
+                      (Cons (eq (url-parse (string-append s (string-append "#" f))) (Ok u))
+                      (Cons (eq (url-parse (string-append "HtTp" (substring s 4 (string-length s)))) (Ok u)) (Nil)))))))))
+  (prop examples (fn () (internal.url-parse-examples url-parse))))
+(def url-parse (fn (s) (internal.parse-absolute (internal.before s "#"))))
+; t, an absolute URL without its fragment, as url-parse reads it.
+(def internal.parse-absolute (fn (t) (match (string-find t "://")
+  ((None) (Err (BadUrl)))
+  ((Some i) (let ((scheme (internal.lower (substring t 0 i))) (rest (substring t (+ i 3) (string-length t))))
+    (if (eq scheme "https") (Err (UnsupportedScheme))
+      (if (eq scheme "http")
+        (let ((a (internal.before (internal.before rest "/") "?")))
+          (match (internal.authority a)
+            ((None) (Err (BadUrl)))
+            ((Some (Pair h p)) (match (internal.split-target (substring rest (string-length a) (string-length rest)))
+              ((Pair path q) (internal.make-url h p (if (eq path "") "/" path) q))))))
+        (Err (BadUrl)))))))))
+
+(spec url-show : (-> Url (! [exn] String))
+  (prop examples (fn () (internal.url-show-examples url-show))))
+(def url-show (fn (u) (match u ((HttpUrl h p path q)
+  (string-append "http://" (string-append (internal.host-port h p) (internal.target path q)))))))
+
+; Whether r starts with a scheme: a letter, then letters, digits, + - or ., then a ':'.
+(def internal.has-scheme (fn (r) (match (string-find r ":")
+  ((None) false)
+  ((Some i) (match (chars (substring r 0 i))
+    ((Cons c cs) (if (is-alpha c)
+                     (all (fn (d) (if (is-alpha d) true (if (is-digit d) true (if (eq d #\+) true (if (eq d #\-) true (eq d #\.))))))
+                          cs)
+                     false))
+    ((Nil) false))))))
+
+; RFC 3986 §5.2.4 on an absolute path: a "." segment goes, a ".." segment takes the one before
+; it with it, and a path ending in "." or ".." ends in "/". The fold keeps the segments so far
+; (last first) and whether the last one was a dot segment.
+(def internal.remove-dots (fn (path) (match (split path "/")
+  ((Cons _ segs) (match (fold (fn (acc seg) (match acc ((Pair stack _)
+                                (if (eq seg ".") (Pair stack true)
+                                  (if (eq seg "..") (Pair (match stack ((Cons _ r) r) ((Nil) stack)) true)
+                                    (Pair (Cons seg stack) false))))))
+                              (Pair (Nil) false) segs)
+    ((Pair stack trailing) (let ((body (join (reverse stack) "/")))
+      (string-append "/" (if (if trailing (is-some (nth stack 0)) false) (string-append body "/") body))))))
+  ((Nil) path))))
+
+; RFC 3986 §5.2.3: the base path up to its last /, then the reference.
+(def internal.merge (fn (base r) (let ((segs (split base "/")))
+  (string-append (join (take segs (- (length segs) 1)) "/") (string-append "/" r)))))
+
+; u with its path's dot segments removed.
+(def internal.normalized (fn (u) (match u ((HttpUrl h p path q) (HttpUrl h p (internal.remove-dots path) q)))))
+
+(spec url-resolve : (-> Url String (! [exn] (Result Url HttpError)))
+  (prop references (fn (m n ps q bm bn bps bq r) (internal.resolves url-resolve m n ps q bm bn bps bq r)))
+  (prop rfc-3986 (fn () (internal.url-resolve-examples url-resolve))))
+(def url-resolve (fn (base ref) (internal.resolve-from base (internal.before ref "#"))))
+; r, a reference without its fragment, against base, as url-resolve resolves it.
+(def internal.resolve-from (fn (base r) (match base ((HttpUrl h p bpath _)
+  (if (internal.has-scheme r) (result-map internal.normalized (url-parse r))
+    (if (starts-with r "//") (result-map internal.normalized (url-parse (string-append "http:" r)))
+      (if (eq r "") (Ok base)
+        (if (starts-with r "?") (internal.make-url h p bpath (substring r 1 (string-length r)))
+          (let ((abs (starts-with r "/")))
+            (match (internal.split-target r)
+              ((Pair path q) (internal.make-url h p (internal.remove-dots (if abs path (internal.merge bpath path))) q))))))))))))
+
+; ---------------------------------------------------------------- URL properties
+
+; Test inputs. A generated string as a host: chars a host may not hold, and @ / ? #, become x;
+; "" is "h".
+(def internal.as-host (fn (s) (let ((h (from-chars (map (fn (c) (let ((k (char->int c)))
+    (if (<= k 32) #\x (if (eq k 127) #\x (if (is-some (string-find "[]@/?#" (char->string c))) #\x c))))) (chars s)))))
+  (if (eq h "") "h" h))))
+; A generated string as a path segment or a query: no control byte, space, DEL, / ? # : or .
+; (so no dot segment and no scheme), and not empty.
+(def internal.as-seg (fn (s) (let ((t (from-chars (map (fn (c) (let ((k (char->int c)))
+    (if (<= k 32) #\x (if (eq k 127) #\x (if (is-some (string-find "/?#:.[]@" (char->string c))) #\x c))))) (chars s)))))
+  (if (eq t "") "x" t))))
+(def internal.as-path (fn (ps) (string-append "/" (join (map internal.as-seg ps) "/"))))
+(def internal.as-url (fn (m n ps q) (HttpUrl (internal.as-host m) (internal.below n 65536) (internal.as-path ps)
+                                             (if (eq q "") "" (internal.as-seg q)))))
+; The directory of the path made from ps: up to and including its last /.
+(def internal.dir-of (fn (ps) (string-append "/" (join (map (fn (s) (string-append (internal.as-seg s) "/")) (take ps (- (length ps) 1))) ""))))
+
+; How url-resolve treats each kind of reference, for generated urls u and b: u's text, u
+; without its scheme, u's path?query, b with a new query, b's own text, a fragment, and a
+; relative path.
+(def internal.resolves (fn (resolve m n ps q bm bn bps bq r)
+  (let ((u (internal.as-url m n ps q)) (b (internal.as-url bm bn bps bq)) (seg (internal.as-seg r)))
+    (match u ((HttpUrl h p path qq) (match b ((HttpUrl bh bp bpath bqq)
+      (let ((s (url-show u)))
+        (all (fn (x) x)
+          (Cons (eq (resolve b s) (Ok u))
+          (Cons (eq (resolve b (string-append "//" (substring s 7 (string-length s)))) (Ok u))
+          (Cons (eq (resolve b (internal.target path qq)) (Ok (HttpUrl bh bp path qq)))
+          (Cons (eq (resolve b (string-append "?" qq)) (Ok (HttpUrl bh bp bpath qq)))
+          (Cons (eq (resolve b "") (Ok b))
+          (Cons (eq (resolve b (string-append "#" r)) (Ok b))
+          (Cons (eq (resolve b (internal.target seg qq)) (Ok (HttpUrl bh bp (string-append (internal.dir-of bps) seg) qq)))
+          (Nil)))))))))))))))))
+
+(def internal.url-parse-examples (fn (parse)
+  (all (fn (x) x) (Cons
+    (all (fn (s) (eq (parse s) (Err (BadUrl))))
+      (Cons "" (Cons "http" (Cons "http:/h" (Cons "http//h" (Cons "ftp://h" (Cons "http://" (Cons "http:///a"
+      (Cons "http://h:/" (Cons "http://h:x/" (Cons "http://h:65536/" (Cons "http://u@h/" (Cons "http://a b/"
+      (Cons "http://h/a b" (Cons "http://h/a\tb" (Cons "http://h?a b" (Cons (string-append "http://h/a" (char->string (int->char 127))) (Cons "http://[::1/"
+      (Cons "http://::1/" (Cons "http://h:80:80/" (Cons "://h" (Cons "h://x" (Cons "http://#x" (Cons "httpx://h"
+      (Cons "xhttp://h" (Cons "http://h/\r\nX: 1" (Nil)))))))))))))))))))))))))))
+    (Cons (all (fn (s) (eq (parse s) (Err (UnsupportedScheme))))
+      (Cons "https://x" (Cons "HTTPS://x/y" (Cons "hTTps://" (Nil)))))
+    (Cons (all (fn (p) (match p ((Pair s u) (eq (parse s) (Ok u)))))
+      (Cons (Pair "http://h" (HttpUrl "h" 80 "/" "")) (Cons (Pair "HTTP://H:8080" (HttpUrl "H" 8080 "/" ""))
+      (Cons (Pair "http://h?q" (HttpUrl "h" 80 "/" "q")) (Cons (Pair "http://h/a?b?c" (HttpUrl "h" 80 "/a" "b?c"))
+      (Cons (Pair "http://h/#f" (HttpUrl "h" 80 "/" "")) (Cons (Pair "http://h/a#f?x" (HttpUrl "h" 80 "/a" ""))
+      (Cons (Pair "http://[::1]:8080/a?b" (HttpUrl "::1" 8080 "/a" "b")) (Cons (Pair "http://1.2.3.4:0/" (HttpUrl "1.2.3.4" 0 "/" ""))
+      (Cons (Pair "http://h:080/" (HttpUrl "h" 80 "/" "")) (Cons (Pair "http://h/a/../b" (HttpUrl "h" 80 "/a/../b" ""))
+      (Cons (Pair "http://h/é" (HttpUrl "h" 80 "/é" "")) (Cons (Pair "http://[::1]" (HttpUrl "::1" 80 "/" ""))
+      (Cons (Pair "http://h:65535?" (HttpUrl "h" 65535 "/" "")) (Cons (Pair "http://h//a" (HttpUrl "h" 80 "//a" ""))
+      (Cons (Pair "http://h?/a" (HttpUrl "h" 80 "/" "/a")) (Nil)))))))))))))))))
+    (Nil)))))))
+
+(def internal.url-show-examples (fn (show)
+  (all (fn (p) (match p ((Pair u s) (eq (show u) s))))
+    (Cons (Pair (HttpUrl "h" 80 "/" "") "http://h/") (Cons (Pair (HttpUrl "::1" 8080 "/a" "b") "http://[::1]:8080/a?b")
+    (Cons (Pair (HttpUrl "h" 81 "/x" "") "http://h:81/x") (Cons (Pair (HttpUrl "::" 80 "/" "q") "http://[::]/?q")
+    (Cons (Pair (HttpUrl "h" 0 "/" "") "http://h:0/") (Nil)))))))))
+
+; RFC 3986 §5.4 for base http://a/b/c/d;p?q, without fragments and without the non-http
+; g:h, then more references.
+(def internal.url-resolve-examples (fn (resolve) (match (url-parse "http://a/b/c/d;p?q")
+  ((Ok b) (all (fn (x) x) (Cons
+    (all (fn (p) (match p ((Pair r s) (eq (result-map url-show (resolve b r)) (Ok s)))))
+      (Cons (Pair "g" "http://a/b/c/g") (Cons (Pair "./g" "http://a/b/c/g") (Cons (Pair "g/" "http://a/b/c/g/")
+      (Cons (Pair "/g" "http://a/g") (Cons (Pair "//g" "http://g/") (Cons (Pair "?y" "http://a/b/c/d;p?y")
+      (Cons (Pair "g?y" "http://a/b/c/g?y") (Cons (Pair "#s" "http://a/b/c/d;p?q") (Cons (Pair "g#s" "http://a/b/c/g")
+      (Cons (Pair "g?y#s" "http://a/b/c/g?y") (Cons (Pair ";x" "http://a/b/c/;x") (Cons (Pair "g;x" "http://a/b/c/g;x")
+      (Cons (Pair "g;x?y#s" "http://a/b/c/g;x?y") (Cons (Pair "" "http://a/b/c/d;p?q") (Cons (Pair "." "http://a/b/c/")
+      (Cons (Pair "./" "http://a/b/c/") (Cons (Pair ".." "http://a/b/") (Cons (Pair "../" "http://a/b/")
+      (Cons (Pair "../g" "http://a/b/g") (Cons (Pair "../.." "http://a/") (Cons (Pair "../../" "http://a/")
+      (Cons (Pair "../../g" "http://a/g") (Cons (Pair "../../../g" "http://a/g") (Cons (Pair "../../../../g" "http://a/g")
+      (Cons (Pair "/./g" "http://a/g") (Cons (Pair "/../g" "http://a/g") (Cons (Pair "g." "http://a/b/c/g.")
+      (Cons (Pair ".g" "http://a/b/c/.g") (Cons (Pair "g.." "http://a/b/c/g..") (Cons (Pair "..g" "http://a/b/c/..g")
+      (Cons (Pair "./../g" "http://a/b/g") (Cons (Pair "./g/." "http://a/b/c/g/") (Cons (Pair "g/./h" "http://a/b/c/g/h")
+      (Cons (Pair "g/../h" "http://a/b/c/h") (Cons (Pair "g;x=1/./y" "http://a/b/c/g;x=1/y") (Cons (Pair "g;x=1/../y" "http://a/b/c/y")
+      (Cons (Pair "g?y/./x" "http://a/b/c/g?y/./x") (Cons (Pair "g?y/../x" "http://a/b/c/g?y/../x")
+      (Cons (Pair "g#s/./x" "http://a/b/c/g") (Cons (Pair "g#s/../x" "http://a/b/c/g")
+      (Cons (Pair "http://x/y/../z" "http://x/z") (Cons (Pair "HTTP://x:81" "http://x:81/") (Cons (Pair "//x:81/a/./b" "http://x:81/a/b")
+      (Cons (Pair "1g:x" "http://a/b/c/1g:x") (Cons (Pair "g/x:y" "http://a/b/c/g/x:y") (Cons (Pair "-:x" "http://a/b/c/-:x")
+      (Cons (Pair "g?y:z" "http://a/b/c/g?y:z") (Cons (Pair ".:x" "http://a/b/c/.:x") (Cons (Pair "g//h" "http://a/b/c/g//h")
+      (Cons (Pair ":x" "http://a/b/c/:x") (Cons (Pair "/a//../b" "http://a/a/b") (Cons (Pair "/" "http://a/") (Cons (Pair "?" "http://a/b/c/d;p")
+      (Nil)))))))))))))))))))))))))))))))))))))))))))))))))))))))
+    (Cons (all (fn (p) (match p ((Pair r e) (eq (resolve b r) (Err e)))))
+      (Cons (Pair "https://x" (UnsupportedScheme)) (Cons (Pair "g:h" (BadUrl)) (Cons (Pair "mailto:a" (BadUrl))
+      (Cons (Pair "a+b-c.d:x" (BadUrl)) (Cons (Pair "Z9:x" (BadUrl)) (Cons (Pair "a b" (BadUrl)) (Cons (Pair "?a b" (BadUrl))
+      (Cons (Pair "/a\tb" (BadUrl)) (Cons (Pair "//" (BadUrl)) (Cons (Pair "//u@h/" (BadUrl)) (Nil))))))))))))
+    (Cons (eq (result-map url-show (resolve (HttpUrl "a" 80 "/" "") "g")) (Ok "http://a/g"))
+    (Cons (eq (result-map url-show (resolve (HttpUrl "a" 80 "" "") "g")) (Ok "http://a/g"))
+    (Cons (eq (result-map url-show (resolve (HttpUrl "a" 80 "/x" "") "")) (Ok "http://a/x"))
+    (Nil))))))))
+  ((Err _) false))))
+
+; The url code's law, under which the gate mutates its helpers (LAW_TARGETS): generated urls
+; parsed back from their text and resolved as references, and (when ps is empty) the examples.
+(law internal.urls-agree (fn (m n ps q f bm bn bps bq r) (let ((u (internal.as-url m n ps q)))
+  (let ((s (url-show u)))
+    (all (fn (x) x) (Cons (eq (url-parse s) (Ok u))
+                    (Cons (eq (url-parse (string-append s (string-append "#" f))) (Ok u))
+                    (Cons (internal.resolves url-resolve m n ps q bm bn bps bq r)
+                    (Cons (match ps
+                            ((Nil) (all (fn (x) x) (Cons (internal.url-parse-examples url-parse) (Cons (internal.url-show-examples url-show)
+                                                   (Cons (internal.url-resolve-examples url-resolve) (Nil))))))
+                            (_ true))
+                    (Nil))))))))))
+
+; ---------------------------------------------------------------- requests
+
+(spec internal.body-method? : (-> String (! [] Bool))
+  (prop examples (fn () (all (fn (p) (match p ((Pair m r) (eq (internal.body-method? m) r))))
+    (Cons (Pair "POST" true) (Cons (Pair "PUT" true) (Cons (Pair "GET" false) (Cons (Pair "post" false)
+    (Cons (Pair "HEAD" false) (Cons (Pair "PATCH" false) (Nil)))))))))))
+; Whether the method sends a Content-Length even with an empty body.
+(def internal.body-method? (fn (m) (if (eq m "POST") true (eq m "PUT"))))
+
+(spec print-request : (-> Request (! [exn] Bytes))
+  (prop body-last (fn (m n ps q hs b) (let ((x (print-request (HttpRequest "PATCH" (internal.as-url m n ps q) hs b))))
+    (let ((k (bytes-length x)) (j (bytes-length b)))
+      (if (>= k j) (eq (bytes-slice x (- k j) k) b) false)))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair r s) (eq (print-request r) (string->bytes s)))))
+    (Cons (Pair (HttpRequest "GET" (HttpUrl "h" 80 "/" "") (Nil) #x"")
+                "GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\n")
+    (Cons (Pair (HttpRequest "POST" (HttpUrl "::1" 8080 "/a" "b") (Cons (Pair "X" "1") (Nil)) #x"")
+                "POST /a?b HTTP/1.1\r\nHost: [::1]:8080\r\nX: 1\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+    (Cons (Pair (HttpRequest "PUT" (HttpUrl "h" 81 "/p" "") (Nil) #x"6869")
+                "PUT /p HTTP/1.1\r\nHost: h:81\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nhi")
+    (Cons (Pair (HttpRequest "GET" (HttpUrl "h" 80 "/" "") (Nil) #x"6869")
+                "GET / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nhi")
+    (Cons (Pair (HttpRequest "GET" (HttpUrl "h" 80 "/" "") (Nil) #x"21")
+                "GET / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n!")
+    (Cons (Pair (HttpRequest "post" (HttpUrl "h" 80 "/" "") (Nil) #x"")
+                "post / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\n")
+    (Cons (Pair (HttpRequest "POST" (HttpUrl "h" 80 "/" "")
+                  (Cons (Pair "connection" "close") (Cons (Pair "HOST" "x") (Cons (Pair "content-length" "9") (Nil)))) #x"61")
+                "POST / HTTP/1.1\r\nconnection: close\r\nHOST: x\r\ncontent-length: 9\r\n\r\na")
+    (Cons (Pair (HttpRequest "DELETE" (HttpUrl "h" 80 "/" "") (Cons (Pair "Content-Length" "0") (Nil)) #x"")
+                "DELETE / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+    (Nil)))))))))))))
+(def print-request (fn (r) (match r ((HttpRequest m u hs body) (match u ((HttpUrl h p path q)
+  (let ((has (fn (n) (is-some (header-get hs n)))) (k (bytes-length body)))
+    (let ((all-hs (append (if (has "host") (Nil) (Cons (Pair "Host" (internal.host-port h p)) (Nil)))
+                  (append hs
+                  (append (if (has "content-length") (Nil)
+                            (if (if (> k 0) true (internal.body-method? m)) (Cons (Pair "Content-Length" (from-int k)) (Nil)) (Nil)))
+                          (if (has "connection") (Nil) (Cons (Pair "Connection" "keep-alive") (Nil))))))))
+      (bytes-append
+        (string->bytes (join (Cons (string-append m (string-append " " (string-append (internal.target path q) " HTTP/1.1")))
+                             (append (map (fn (x) (match x ((Pair a b) (string-append a (string-append ": " b))))) all-hs)
+                                     (Cons "" (Cons "" (Nil)))))
+                       "\r\n"))
+        body)))))))))
+
+; ---------------------------------------------------------------- the response parser
+
+; Where the parser is. Head: in the head; the next \n search starts at scan in the buffer,
+; used bytes of earlier lines were taken, lines holds them (last first). Body: the head is
+; parsed (the response, with an empty body), the framing, the body so far (a stack of pieces,
+; see push-piece) and its length so far, which only until-close and chunked bodies keep (they
+; check max-body as they go; a Content-Length was checked against it once).
+(data internal.Phase
+  (internal.Head Int Int (List Bytes))
+  (internal.Body Response internal.Frame (List (Pair Int Bytes)) Int))
+
+; How the body is framed. Sized: this many bytes are left. UntilClose: until EOF. ChunkLine:
+; a chunk-size line is next (its \n search starts at scan). ChunkData: this many bytes of the
+; chunk are left (at least 1). ChunkEnd: the \r\n after a chunk's data is next. Trailer:
+; trailer lines are next (scan, and the bytes of earlier trailer lines).
+(data internal.Frame
+  (internal.Sized Int)
+  (internal.UntilClose)
+  (internal.ChunkLine Int)
+  (internal.ChunkData Int)
+  (internal.ChunkEnd)
+  (internal.Trailer Int Int))
+
+; HEAD request?, max-body (at least 0), the head limit (65536: a head, a chunk-size line or the
+; trailers longer than this are refused), bytes fed but not yet taken, where it is.
+(data HttpParser (HttpParser Bool Int Int Bytes internal.Phase))
+
+(data HttpStep (HttpNeedMore HttpParser) (HttpDone Response Bytes) (HttpBad String) (HttpTooLarge))
+
+; Bytes from generated Ints over \n, \r, : and a, so the search targets come up.
+(def internal.sample (fn (ns) (fold (fn (b n) (bytes-append b (let ((k (internal.below n 4)))
+  (if (eq k 0) #x"0a" (if (eq k 1) #x"0d" (if (eq k 2) #x"3a" #x"61")))))) #x"" ns)))
+
+; Model: the first offset of i .. |b| - 1 that holds x.
+(def internal.index-model (fn (b x i) (find (fn (j) (eq (bytes-get b j) x)) (range i (bytes-length b)))))
+
+(spec internal.index-from : (-> Bytes Int Int (! [exn] (Option Int)))
+  (prop model (fn (ns x k) (let ((b (internal.sample ns)) (c (if (eq (internal.below x 2) 0) 10 58)))
+    (let ((i (internal.below k (+ 1 (bytes-length b)))))
+      (eq (internal.index-from b c i) (internal.index-model b c i))))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair b (Pair x i)) r) (eq (internal.index-from b x i) r))))
+    (Cons (Pair (Pair #x"" (Pair 10 0)) (None)) (Cons (Pair (Pair #x"0a" (Pair 10 0)) (Some 0))
+    (Cons (Pair (Pair #x"610a0a" (Pair 10 0)) (Some 1)) (Cons (Pair (Pair #x"610a0a" (Pair 10 2)) (Some 2))
+    (Cons (Pair (Pair #x"610a0a" (Pair 10 3)) (None)) (Cons (Pair (Pair #x"610a" (Pair 97 1)) (None))
+    (Cons (Pair (Pair #x"0a" (Pair 10 5)) (None)) (Nil))))))))))))
+; The first offset j >= i with (bytes-get b j) = x, or None.
+(def internal.index-from (fn (b x i) (if (>= i (bytes-length b)) (None)
+  (if (eq (bytes-get b i) x) (Some i) (internal.index-from b x (+ i 1))))))
+(assume-total internal.index-from)
+
+; b without one trailing \r.
+(def internal.drop-cr (fn (b) (let ((n (bytes-length b)))
+  (if (eq n 0) b (if (eq (bytes-get b (- n 1)) 13) (bytes-slice b 0 (- n 1)) b)))))
+
+; The sample alphabet without \n.
+(def internal.sample-no-nl (fn (ns) (fold (fn (b n) (bytes-append b (let ((k (internal.below n 3)))
+  (if (eq k 0) #x"0d" (if (eq k 1) #x"3a" #x"61"))))) #x"" ns)))
+
+(spec internal.cut-line : (-> Bytes Int Int (! [exn] (Option (Result (Pair Bytes Bytes) Unit))))
+  (prop model (fn (ns k j) (let ((b (internal.sample ns)))
+    (let ((room (internal.below k (+ 3 (bytes-length b))))
+          (i (internal.below j (+ 1 (unwrap-or (internal.index-model b 10 0) (bytes-length b))))))
+      (eq (internal.cut-line b i room)
+          (match (internal.index-model b 10 0)
+            ((Some e) (if (> (+ e 1) room) (Some (Err unit))
+                        (Some (Ok (Pair (internal.drop-cr (bytes-slice b 0 e)) (bytes-slice b (+ e 1) (bytes-length b)))))))
+            ((None) (if (>= (bytes-length b) room) (Some (Err unit)) (None)))))))))
+  (prop resumes (fn (ns ms k) (let ((a (internal.sample-no-nl ns)) (c (internal.sample ms)))
+    (let ((b (bytes-append a c)) (room (internal.below k 20)))
+      (eq (internal.cut-line b (bytes-length a) room) (internal.cut-line b 0 room))))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair b (Pair i room)) r) (eq (internal.cut-line b i room) r))))
+    (Cons (Pair (Pair #x"" (Pair 0 1)) (None)) (Cons (Pair (Pair #x"" (Pair 0 0)) (Some (Err unit)))
+    (Cons (Pair (Pair #x"61" (Pair 0 2)) (None)) (Cons (Pair (Pair #x"61" (Pair 0 1)) (Some (Err unit)))
+    (Cons (Pair (Pair #x"610a62" (Pair 0 2)) (Some (Ok (Pair #x"61" #x"62")))) (Cons (Pair (Pair #x"610a62" (Pair 0 1)) (Some (Err unit)))
+    (Cons (Pair (Pair #x"610d0a62" (Pair 0 3)) (Some (Ok (Pair #x"61" #x"62")))) (Cons (Pair (Pair #x"0d0d0a" (Pair 1 9)) (Some (Ok (Pair #x"0d" #x""))))
+    (Cons (Pair (Pair #x"0a" (Pair 0 1)) (Some (Ok (Pair #x"" #x"")))) (Cons (Pair (Pair #x"0d0a" (Pair 0 9)) (Some (Ok (Pair #x"" #x""))))
+    (Cons (Pair (Pair #x"0a0a" (Pair 1 9)) (Some (Ok (Pair #x"0a" #x"")))) (Cons (Pair (Pair #x"610d" (Pair 0 3)) (None))
+    (Nil)))))))))))))))))
+; The line at the start of b, searching for its \n from i: None, it needs more bytes;
+; (Some (Ok (Pair line rest))), the line without its \n and one \r before it, and the bytes
+; after it; (Some (Err unit)), the line and its \n come to more than room bytes. Without a \n
+; the line is too long once b holds room bytes (the \n would make room + 1).
+(def internal.cut-line (fn (b i room) (match (internal.index-from b 10 i)
+  ((Some j) (if (> (+ j 1) room) (Some (Err unit))
+    (Some (Ok (Pair (internal.drop-cr (bytes-slice b 0 j)) (bytes-slice b (+ j 1) (bytes-length b)))))))
+  ((None) (if (>= (bytes-length b) room) (Some (Err unit)) (None))))))
+
+; A generated Int as three digits (low first) in base 16 (upper case when up) or 10.
+(def internal.digits (fn (base n up) (let ((ds (if (eq base 10) "0123456789" (if up "0123456789ABCDEF" "0123456789abcdef"))))
+  (let ((go (fn (k) (string-char-at ds (internal.below k base)))))
+    (from-chars (Cons (go n) (Cons (go (/ n base)) (Cons (go (/ n (* base base))) (Nil)))))))))
+; Model: the value of digit string s (short enough not to wrap), or None past room.
+(def internal.value-model (fn (base s room) (let ((v (fold (fn (acc c) (+ (* acc base) (unwrap-or (internal.digit base c) 0))) 0 (chars s))))
+  (if (> v room) (None) (Some v)))))
+
+(spec internal.number : (-> Int String Int (! [exn] (Option (Option Int))))
+  (prop hex (fn (n up k) (let ((room (internal.below k 5000)) (s (internal.digits 16 n up)))
+    (eq (internal.number 16 s room) (Some (internal.value-model 16 s room))))))
+  (prop decimal (fn (n k) (let ((room (internal.below k 1200)) (s (internal.digits 10 n false)))
+    (eq (internal.number 10 s room) (Some (internal.value-model 10 s room))))))
+  (prop non-digit (fn (n c) (let ((s (internal.digits 10 n false)))
+    (if (is-some (internal.digit 16 c)) true
+      (eq (internal.number 16 (string-append s (char->string c)) 1000) (None))))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair base (Pair s room)) r) (eq (internal.number base s room) r))))
+    (Cons (Pair (Pair 10 (Pair "" 9)) (None)) (Cons (Pair (Pair 10 (Pair "0" 0)) (Some (Some 0)))
+    (Cons (Pair (Pair 10 (Pair "12" 12)) (Some (Some 12))) (Cons (Pair (Pair 10 (Pair "13" 12)) (Some (None)))
+    (Cons (Pair (Pair 10 (Pair "a" 99)) (None)) (Cons (Pair (Pair 16 (Pair "fF" 255)) (Some (Some 255)))
+    (Cons (Pair (Pair 16 (Pair "100" 255)) (Some (None))) (Cons (Pair (Pair 16 (Pair "g" 99)) (None))
+    (Cons (Pair (Pair 16 (Pair "1 2" 99)) (None)) (Cons (Pair (Pair 10 (Pair "-1" 99)) (None)) (Cons (Pair (Pair 10 (Pair "+1" 99)) (None))
+    (Cons (Pair (Pair 10 (Pair "0009" 9)) (Some (Some 9))) (Cons (Pair (Pair 16 (Pair "/:@G`g" 99)) (None))
+    (Cons (Pair (Pair 10 (Pair "4611686018427387903" 4611686018427387903)) (Some (Some 4611686018427387903)))
+    (Cons (Pair (Pair 10 (Pair "4611686018427387904" 4611686018427387903)) (Some (None)))
+    (Cons (Pair (Pair 10 (Pair "46116860184273879030" 4611686018427387903)) (Some (None)))
+    (Cons (Pair (Pair 16 (Pair "3fffffffffffffff" 4611686018427387903)) (Some (Some 4611686018427387903)))
+    (Cons (Pair (Pair 16 (Pair "4000000000000000" 4611686018427387903)) (Some (None)))
+    (Cons (Pair (Pair 16 (Pair "ffffffffffffffffffff" 4611686018427387903)) (Some (None)))
+    (Cons (Pair (Pair 16 (Pair "3fffffffffffffff" 4611686018427387902)) (Some (None)))
+    (Cons (Pair (Pair 16 (Pair "8000000000000005" 4611686018427387903)) (Some (None)))
+    (Cons (Pair (Pair 10 (Pair "x99999999999999999999" 5)) (None)) (Cons (Pair (Pair 10 (Pair "99999999999999999999x" 5)) (None))
+    (Cons (Pair (Pair 10 (Pair "20" 19)) (Some (None))) (Cons (Pair (Pair 10 (Pair "20" 20)) (Some (Some 20)))
+    (Cons (Pair (Pair 10 (Pair "19" 20)) (Some (Some 19))) (Cons (Pair (Pair 10 (Pair "21" 20)) (Some (None)))
+    (Nil))))))))))))))))))))))))))))))))
+; s as a number in base: None when s is empty or holds a non-digit; (Some None) when it is
+; more than room (room >= 0); else (Some (Some n)). The fold's None (a non-digit) and (Some
+; None) (too large) stick. The test is on room's side (v > room / base,
+; d > room - v * base), so a long digit string cannot wrap around the largest Int.
+(def internal.number (fn (base s room) (if (eq s "") (None)
+  (fold (fn (acc c) (match (internal.digit base c)
+          ((None) (None))
+          ((Some x) (match acc
+            ((Some (Some v)) (Some (if (> v (/ room base)) (None)
+                                     (let ((w (* v base))) (if (> x (- room w)) (None) (Some (+ w x)))))))
+            (_ acc)))))
+        (Some (Some 0)) (chars s)))))
+
+(spec internal.digit : (-> Int Char (! [] (Option Int)))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair base c) r) (eq (internal.digit base c) r))))
+    (Cons (Pair (Pair 16 #\0) (Some 0)) (Cons (Pair (Pair 16 #\9) (Some 9)) (Cons (Pair (Pair 16 #\a) (Some 10))
+    (Cons (Pair (Pair 16 #\f) (Some 15)) (Cons (Pair (Pair 16 #\A) (Some 10)) (Cons (Pair (Pair 16 #\F) (Some 15))
+    (Cons (Pair (Pair 16 #\/) (None)) (Cons (Pair (Pair 16 #\:) (None)) (Cons (Pair (Pair 16 #\`) (None))
+    (Cons (Pair (Pair 16 #\g) (None)) (Cons (Pair (Pair 16 #\@) (None)) (Cons (Pair (Pair 16 #\G) (None))
+    (Cons (Pair (Pair 10 #\9) (Some 9)) (Cons (Pair (Pair 10 #\a) (None)) (Cons (Pair (Pair 10 #\A) (None))
+    (Cons (Pair (Pair 16 #\x) (None)) (Cons (Pair (Pair 16 (int->char 5)) (None)) (Cons (Pair (Pair 10 (int->char 9)) (None))
+    (Cons (Pair (Pair 16 #\[) (None)) (Cons (Pair (Pair 16 #\é) (None)) (Nil)))))))))))))))))))))))))
+; The value of the digit c in base 16 or 10, if it is one: 0-9, then a-f or A-F from 10 (any
+; other char gets a value of at least base).
+(def internal.digit (fn (base c) (let ((k (char->int c)))
+  (let ((v (if (if (>= k 48) (<= k 57) false) (- k 48) (if (>= k 97) (- k 87) (if (>= k 65) (- k 55) base)))))
+    (if (< v base) (Some v) (None))))))
+
+(spec internal.header : (-> Bytes (! [exn] (Option (Pair String String))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair s r) (eq (internal.header (string->bytes s)) r))))
+    (Cons (Pair "X:1" (Some (Pair "X" "1"))) (Cons (Pair "X:  a b \t" (Some (Pair "X" "a b"))) (Cons (Pair "X:" (Some (Pair "X" "")))
+    (Cons (Pair ":v" (None)) (Cons (Pair "X Y: 1" (None)) (Cons (Pair "X :1" (None)) (Cons (Pair "X\t:1" (None))
+    (Cons (Pair "é: 1" (None)) (Cons (Pair "~!: 1" (Some (Pair "~!" "1"))) (Cons (Pair (string-append "X" (string-append (char->string (int->char 127)) ": 1")) (None))
+    (Cons (Pair " X: 1" (None)) (Cons (Pair "NoColon" (None)) (Cons (Pair "::v" (None)) (Cons (Pair "X: a:b" (Some (Pair "X" "a:b"))) (Cons (Pair "" (None))
+    (Cons (Pair "Ab: é" (Some (Pair "Ab" "é"))) (Cons (Pair (string-append (char->string (int->char 31)) ": 1") (None)) (Cons (Pair (string-append "a" (string-append (char->string (int->char 31)) ": 1")) (None)) (Nil))))))))))))))))))))))
+  (prop latin1 (fn () (eq (internal.header #x"583a20ff") (Some (Pair "X" "ÿ"))))))
+; A header line as (Pair name value): the name is the bytes before the first ':', non-empty and
+; visible ASCII; the value is the rest without spaces and tabs at its ends.
+(def internal.header (fn (l) (match (internal.index-from l 58 0)
+  ((None) (None))
+  ((Some i) (if (if (> i 0) (all (fn (j) (let ((k (bytes-get l j))) (if (> k 32) (< k 127) false))) (range 0 i)) false)
+    (Some (Pair (internal.decode (bytes-slice l 0 i)) (internal.trim-ows (internal.decode (bytes-slice l (+ i 1) (bytes-length l))))))
+    (None))))))
+
+(spec internal.status-line : (-> Bytes (! [exn] (Option (Pair Int String))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair s r) (eq (internal.status-line (string->bytes s)) r))))
+    (Cons (Pair "HTTP/1.1 200 OK" (Some (Pair 200 "OK"))) (Cons (Pair "HTTP/1.0 404 Not Found" (Some (Pair 404 "Not Found")))
+    (Cons (Pair "HTTP/1.1 200" (Some (Pair 200 ""))) (Cons (Pair "HTTP/1.1 200 " (Some (Pair 200 "")))
+    (Cons (Pair "HTTP/1.9 999 x y " (Some (Pair 999 "x y "))) (Cons (Pair "HTTP/1.1 000 " (Some (Pair 0 "")))
+    (Cons (Pair "HTTP/1.1 abc" (None)) (Cons (Pair "HTTP/2.0 200 OK" (None)) (Cons (Pair "HTTP/1.x 200 OK" (None))
+    (Cons (Pair "HTTP/1.1  200 OK" (None)) (Cons (Pair "HTTP/1.1 20 OK" (None)) (Cons (Pair "HTTP/1.1 2000 OK" (None))
+    (Cons (Pair "HTTP/1.1 200OK" (None)) (Cons (Pair "http/1.1 200 OK" (None)) (Cons (Pair "HTTP/1.1 2x0 OK" (None))
+    (Cons (Pair "HTTP/1.1 20x OK" (None)) (Cons (Pair "HTTP/1.1 x00 OK" (None)) (Cons (Pair "HTTP/1.1 /00 OK" (None))
+    (Cons (Pair "HTTP/1.1 :00 OK" (None)) (Cons (Pair "HTTP/1./ 200 OK" (None)) (Cons (Pair "HTTP/1.: 200 OK" (None))
+    (Cons (Pair "HTTP/1.1 20" (None)) (Cons (Pair "" (None)) (Cons (Pair "HTTP/1.1\t200 OK" (None))
+    (Cons (Pair "HTTP/1.1 123 \r" (Some (Pair 123 "\r"))) (Cons (Pair "HTTP/1.1 789 O\rK" (Some (Pair 789 "O\rK")))
+    (Cons (Pair "XTTP/1.1 200 OK" (None)) (Cons (Pair "HTTP/1.1 200\tOK" (None)) (Cons (Pair "HTTP/1.1 19/ OK" (None))
+    (Cons (Pair "HTTP/1.1 1:0 OK" (None)) (Nil))))))))))))))))))))))))))))))))))
+  (prop latin1 (fn () (eq (internal.status-line #x"485454502f312e3120323030204fff") (Some (Pair 200 "Oÿ"))))))
+(spec internal.digit-at : (-> Bytes Int (! [exn] (Option Int)))
+  (prop examples (fn () (all (fn (p) (match p ((Pair i r) (eq (internal.digit-at #x"2f3035393a" i) r))))
+    (Cons (Pair 0 (None)) (Cons (Pair 1 (Some 0)) (Cons (Pair 2 (Some 5)) (Cons (Pair 3 (Some 9)) (Cons (Pair 4 (None)) (Nil))))))))))
+; The ASCII digit at offset i of b, or None.
+(def internal.digit-at (fn (b i) (let ((k (bytes-get b i))) (if (if (>= k 48) (<= k 57) false) (Some (- k 48)) (None)))))
+; "HTTP/1.x SP 3DIGIT SP reason" (or without " reason") as (Pair status reason).
+(def internal.status-line (fn (l) (let ((n (bytes-length l)))
+  (if (< n 12) (None)
+    (if (if (eq (bytes-slice l 0 7) (string->bytes "HTTP/1.")) (if (is-some (internal.digit-at l 7)) (eq (bytes-get l 8) 32) false) false)
+      (match (Pair (internal.digit-at l 9) (Pair (internal.digit-at l 10) (internal.digit-at l 11)))
+        ((Pair (Some a) (Pair (Some b) (Some c)))
+          (let ((code (+ (* 100 a) (+ (* 10 b) c))))
+            (if (eq n 12) (Some (Pair code ""))
+              (if (eq (bytes-get l 12) 32) (Some (Pair code (internal.decode (bytes-slice l 13 n)))) (None)))))
+        (_ (None)))
+      (None))))))
+
+(def internal.headers (fn (ls) (match ls
+  ((Nil) (Some (Nil)))
+  ((Cons l r) (match (internal.header l)
+    ((None) (None))
+    ((Some h) (option-map (fn (hs) (Cons h hs)) (internal.headers r))))))))
+
+; The status line and headers as a response with an empty body, or the HttpBad reason.
+(def internal.parse-head (fn (lines) (match lines
+  ((Nil) (Err "bad status line"))
+  ((Cons l hs) (match (internal.status-line l)
+    ((None) (Err "bad status line"))
+    ((Some (Pair code reason)) (match (internal.headers hs)
+      ((None) (Err "bad header"))
+      ((Some h) (Ok (HttpResponse code reason h #x""))))))))))
+
+; Every comma-separated field of the headers named n (in lower case; the names match in any
+; case), trimmed.
+(def internal.fields (fn (hs n)
+  (concat-map (fn (p) (match p ((Pair k v) (if (eq (internal.lower k) n) (map internal.trim-ows (split v ",")) (Nil))))) hs)))
+
+; The framing of a body under these Content-Length fields: none is until close; each must be
+; a decimal, all the same number, at most mx.
+(def internal.sized (fn (mx fs) (match (map (fn (x) (internal.number 10 x 4611686018427387903)) fs)
+  ((Nil) (Ok (internal.UntilClose)))
+  ((Cons n ns) (if (if (is-none n) true (any (fn (x) (not (eq x n))) ns)) (Err (HttpBad "bad content-length"))
+    (match n
+      ((Some (Some k)) (if (> k mx) (Err (HttpTooLarge)) (Ok (internal.Sized k))))
+      (_ (Err (HttpTooLarge)))))))))
+
+; The framing of the body after this head (RFC 9112 §6.3): none for HEAD, 101 (step skips the
+; other 1xx before framing), 204 and 304;
+; chunked when that is the last transfer coding; until close under any other transfer coding;
+; else Content-Length, else until close.
+(def internal.framing (fn (hd mx code hs)
+  (if (if hd true (if (eq code 101) true (if (eq code 204) true (eq code 304))))
+    (Ok (internal.Sized 0))
+    (match (reverse (filter (fn (s) (not (eq s ""))) (internal.fields hs "transfer-encoding")))
+      ((Cons c _) (if (eq (internal.lower c) "chunked") (Ok (internal.ChunkLine 0)) (Ok (internal.UntilClose))))
+      ((Nil) (internal.sized mx (internal.fields hs "content-length")))))))
+
+; A chunk-size line's size: hex digits, then optional ;extensions (ignored), spaces and tabs
+; allowed around the digits. As internal.number in base 16.
+(def internal.chunk-size (fn (l room) (internal.number 16 (internal.trim-ows (internal.before (internal.decode l) ";")) room)))
+
+(spec internal.push-piece : (-> Int Bytes (List (Pair Int Bytes)) (! [] (List (Pair Int Bytes))))
+  (prop joins (fn (bs) (eq (internal.stack-bytes (fold (fn (st b) (internal.push-piece 0 b st)) (Nil) bs))
+                           (fold bytes-append #x"" bs))))
+  (prop shapes (fn () (let ((push (fn (st b) (internal.push-piece 0 b st))))
+    (all (fn (p) (match p ((Pair bs r) (eq (fold push (Nil) bs) r))))
+      (Cons (Pair (Nil) (Nil)) (Cons (Pair (Cons #x"01" (Nil)) (Cons (Pair 0 #x"01") (Nil)))
+      (Cons (Pair (Cons #x"01" (Cons #x"02" (Nil))) (Cons (Pair 1 #x"0102") (Nil)))
+      (Cons (Pair (Cons #x"01" (Cons #x"02" (Cons #x"03" (Nil)))) (Cons (Pair 0 #x"03") (Cons (Pair 1 #x"0102") (Nil))))
+      (Cons (Pair (Cons #x"01" (Cons #x"02" (Cons #x"03" (Cons #x"04" (Nil))))) (Cons (Pair 2 #x"01020304") (Nil)))
+      (Cons (Pair (Cons #x"01" (Cons #x"02" (Cons #x"03" (Cons #x"04" (Cons #x"05" (Cons #x"06" (Nil)))))))
+                  (Cons (Pair 1 #x"0506") (Cons (Pair 2 #x"01020304") (Nil))))
+      (Nil)))))))))))
+  (prop level (fn () (eq (internal.push-piece 1 #x"02" (Cons (Pair 1 #x"01") (Cons (Pair 3 #x"00") (Nil))))
+                         (Cons (Pair 2 #x"0102") (Cons (Pair 3 #x"00") (Nil)))))))
+; The body's pieces as a stack of (Pair level bytes), newest first: pushing x at level lvl
+; joins it with the top while their levels are equal, as a binary counter carries, so each
+; byte is copied about log2(pieces) times in all.
+(def internal.push-piece (fn (lvl x st) (match st
+  ((Cons (Pair l y) r) (if (eq l lvl) (internal.push-piece (+ lvl 1) (bytes-append y x) r) (Cons (Pair lvl x) st)))
+  ((Nil) (Cons (Pair lvl x) st)))))
+
+(spec internal.stack-bytes : (-> (List (Pair Int Bytes)) (! [] Bytes))
+  (prop examples (fn () (all (fn (p) (match p ((Pair st r) (eq (internal.stack-bytes st) r))))
+    (Cons (Pair (Nil) #x"") (Cons (Pair (Cons (Pair 0 #x"03") (Cons (Pair 1 #x"0102") (Nil))) #x"010203")
+    (Cons (Pair (Cons (Pair 5 #x"01") (Nil)) #x"01") (Nil))))))))
+; The bytes of a stack, oldest first.
+(def internal.stack-bytes : (-> (List (Pair Int Bytes)) (! [] Bytes)) (fn (st) (fold (fn (acc p) (match p ((Pair _ y) (bytes-append y acc)))) #x"" st)))
+
+; The response with its body: the stack's bytes, then last.
+(def internal.finish (fn (meta st last) (match meta ((HttpResponse s r hs _) (HttpResponse s r hs (bytes-append (internal.stack-bytes st) last))))))
+
+; One step of the parser: (Left p), it took at least one byte and goes on from p; (Right s), it
+; stops with s (HttpNeedMore when the bytes it holds decide nothing more).
+(def internal.step (fn (p) (match p ((HttpParser hd mx lim buf ph)
+  (let ((n (bytes-length buf)) (wait (fn (ph2) (Right (HttpNeedMore (HttpParser hd mx lim buf ph2))))))
+    (match ph
+      ((internal.Head scan used lines) (match (internal.cut-line buf scan (- lim used))
+        ((None) (wait (internal.Head n used lines)))
+        ((Some (Err _)) (Right (HttpBad "head too large")))
+        ((Some (Ok (Pair l rest))) (let ((u (+ used (- n (bytes-length rest)))))
+          (if (> (bytes-length l) 0) (Left (HttpParser hd mx lim rest (internal.Head 0 u (Cons l lines))))
+            (match (internal.parse-head (reverse lines))
+              ((Err m) (Right (HttpBad m)))
+              ((Ok meta) (match meta ((HttpResponse code _ hs _)
+                (if (if (>= code 100) (if (<= code 199) (not (eq code 101)) false) false)
+                  (Left (HttpParser hd mx lim rest (internal.Head 0 0 (Nil))))
+                  (match (internal.framing hd mx code hs)
+                    ((Err s) (Right s))
+                    ((Ok fr) (Left (HttpParser hd mx lim rest (internal.Body meta fr (Nil) 0)))))))))))))))
+      ((internal.Body meta fr st total)
+        (let ((go (fn (b fr2 st2 t2) (Left (HttpParser hd mx lim b (internal.Body meta fr2 st2 t2))))))
+          (match fr
+            ((internal.Sized r) (if (eq r 0) (Right (HttpDone (internal.finish meta st #x"") buf))
+              (if (eq n 0) (wait ph)
+                (if (< n r) (go #x"" (internal.Sized (- r n)) (internal.push-piece 0 buf st) total)
+                  (Right (HttpDone (internal.finish meta st (bytes-slice buf 0 r)) (bytes-slice buf r n)))))))
+            ((internal.UntilClose) (if (eq n 0) (wait ph)
+              (if (> n (- mx total)) (Right (HttpTooLarge))
+                (go #x"" fr (internal.push-piece 0 buf st) (+ total n)))))
+            ((internal.ChunkLine scan) (match (internal.cut-line buf scan lim)
+              ((None) (wait (internal.Body meta (internal.ChunkLine n) st total)))
+              ((Some (Err _)) (Right (HttpBad "bad chunk size")))
+              ((Some (Ok (Pair l rest))) (match (internal.chunk-size l (- mx total))
+                ((None) (Right (HttpBad "bad chunk size")))
+                ((Some (None)) (Right (HttpTooLarge)))
+                ((Some (Some k)) (go rest (if (eq k 0) (internal.Trailer 0 0) (internal.ChunkData k)) st total))))))
+            ((internal.ChunkData r) (if (eq n 0) (wait ph)
+              (if (< n r) (go #x"" (internal.ChunkData (- r n)) (internal.push-piece 0 buf st) (+ total n))
+                (go (bytes-slice buf r n) (internal.ChunkEnd) (internal.push-piece 0 (bytes-slice buf 0 r) st) (+ total r)))))
+            ((internal.ChunkEnd) (if (eq n 0) (wait ph)
+              (let ((c (bytes-get buf 0)))
+                (if (eq c 10) (go (bytes-slice buf 1 n) (internal.ChunkLine 0) st total)
+                  (if (eq c 13) (if (eq n 1) (wait ph)
+                                  (if (eq (bytes-get buf 1) 10) (go (bytes-slice buf 2 n) (internal.ChunkLine 0) st total)
+                                    (Right (HttpBad "bad chunk"))))
+                    (Right (HttpBad "bad chunk")))))))
+            ((internal.Trailer scan used) (match (internal.cut-line buf scan (- lim used))
+              ((None) (wait (internal.Body meta (internal.Trailer n used) st total)))
+              ((Some (Err _)) (Right (HttpBad "trailers too large")))
+              ((Some (Ok (Pair l rest)))
+                (if (eq (bytes-length l) 0) (Right (HttpDone (internal.finish meta st #x"") rest))
+                  (if (is-some (internal.header l))
+                    (go rest (internal.Trailer 0 (+ used (- n (bytes-length rest)))) st total)
+                    (Right (HttpBad "bad header"))))))))))))))))
+
+; Steps until the parser stops.
+(def internal.run (fn (p) (match (internal.step p) ((Left q) (internal.run q)) ((Right s) s))))
+(assume-total internal.run)
+
+; What EOF makes of p: the end of a body framed by closing, else too early.
+(def internal.eof (fn (p) (match p ((HttpParser _ _ _ buf ph) (match ph
+  ((internal.Body meta (internal.UntilClose) st _) (HttpDone (internal.finish meta st #x"") buf))
+  (_ (HttpBad "connection closed early")))))))
+
+(spec response-parser : (-> String Int (! [] HttpParser))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair m k) r) (eq (response-parser m k) r))))
+    (Cons (Pair (Pair "GET" 5) (HttpParser false 5 65536 #x"" (internal.Head 0 0 (Nil))))
+    (Cons (Pair (Pair "HEAD" 0) (HttpParser true 0 65536 #x"" (internal.Head 0 0 (Nil))))
+    (Cons (Pair (Pair "head" 7) (HttpParser false 7 65536 #x"" (internal.Head 0 0 (Nil))))
+    (Cons (Pair (Pair "POST" -3) (HttpParser false 0 65536 #x"" (internal.Head 0 0 (Nil))))
+    (Cons (Pair (Pair "GET" 1) (HttpParser false 1 65536 #x"" (internal.Head 0 0 (Nil))))
+    (Nil))))))))))
+(def response-parser (fn (method mx) (HttpParser (eq method "HEAD") (max 0 mx) 65536 #x"" (internal.Head 0 0 (Nil)))))
+
+(spec parse-response : (-> HttpParser Bytes (! [exn] HttpStep))
+  (prop generated (fn (n reason hs body extra cuts lf) (internal.parses-back parse-response n reason hs body extra cuts lf)))
+  (prop status-lines (fn () (all (fn (x) x) (internal.parser-status parse-response true))))
+  (prop framing (fn () (all (fn (x) x) (internal.parser-framing parse-response true))))
+  (prop chunked (fn () (all (fn (x) x) (internal.parser-chunked parse-response true))))
+  (prop limits (fn () (all (fn (x) x) (internal.parser-limits parse-response true))))
+  (prop waits (fn () (all (fn (x) x) (internal.parser-waits parse-response true)))))
+(def parse-response (fn (p chunk) (if (eq (bytes-length chunk) 0) (internal.eof p)
+  (match p ((HttpParser hd mx lim buf ph) (internal.run (HttpParser hd mx lim (bytes-append buf chunk) ph)))))))
+
+; ---------------------------------------------------------------- parser properties
+
+; Test-only: the response as HTTP/1.1 text: the status line, the headers as given (no framing
+; header is added), an empty line, the body. With lf, lines end in \n alone.
+(def internal.print-response (fn (r lf) (match r ((HttpResponse code reason hs body)
+  (let ((eol (if lf "\n" "\r\n")))
+    (bytes-append (string->bytes (string-append (join (Cons (string-append "HTTP/1.1 " (string-append (from-int code) (string-append " " reason)))
+                                                  (map (fn (x) (match x ((Pair k v) (string-append k (string-append ": " v))))) hs))
+                                                eol)
+                                 (string-append eol eol)))
+                  body))))))
+
+; Test-only: b cut into pieces of 1 + (n mod 9) bytes, one per n, the rest last; no piece is
+; empty (an empty chunk is EOF to the parser).
+(def internal.cut-into (fn (b ns) (let ((k (bytes-length b))) (match ns
+  ((Nil) (if (eq k 0) (Nil) (Cons b (Nil))))
+  ((Cons n r) (let ((j (+ 1 (internal.below n 9))))
+    (if (>= j k) (if (eq k 0) (Nil) (Cons b (Nil)))
+      (Cons (bytes-slice b 0 j) (internal.cut-into (bytes-slice b j k) r)))))))))
+
+; Test-only: n (below 4096) in hex, high digit first, without leading zeros.
+(def internal.hex (fn (n up) (let ((t (from-chars (reverse (chars (internal.digits 16 n up))))))
+  (let ((u (internal.strip-zeros (chars t)))) (if (eq u "") "0" u)))))
+(def internal.strip-zeros (fn (cs) (match cs ((Cons c r) (if (eq c #\0) (internal.strip-zeros r) (from-chars cs))) ((Nil) ""))))
+
+; Test-only: body in chunked encoding, cut as cut-into cuts it, each size line with an
+; extension when ext, then the last chunk, the trailers, and the empty line.
+(def internal.chunk (fn (body cuts trailers lf ext) (let ((eol (if lf "\n" "\r\n")))
+  (bytes-append
+    (fold bytes-append #x"" (map (fn (piece) (bytes-append (string->bytes (string-append (internal.hex (bytes-length piece) lf)
+                                                                         (string-append (if ext " ;a=b" "") eol)))
+                                                            (bytes-append piece (string->bytes eol))))
+                                 (internal.cut-into body cuts)))
+    (string->bytes (string-append "0" (string-append eol (string-append (join (map (fn (x) (match x ((Pair k v) (string-append k (string-append ":" (string-append v eol)))))) trailers) "")
+                                                                        eol))))))))
+
+; Test-only: the step after the chunks in turn: each is fed while the parser needs more, and
+; added to the rest once it is done; then EOF when it still needs more.
+(def internal.feed-open (fn (pr p chunks) (fold (fn (s c) (match s
+    ((HttpNeedMore q) (pr q c))
+    ((HttpDone r rest) (HttpDone r (bytes-append rest c)))
+    (_ s)))
+  (HttpNeedMore p) chunks)))
+(def internal.feed (fn (pr p chunks) (match (internal.feed-open pr p chunks) ((HttpNeedMore q) (pr q #x"")) (s s))))
+; Test-only: b in pieces of 1 and 2 bytes in turn.
+(def internal.small-pieces (fn (b) (internal.cut-into b (map (fn (i) (internal.below i 2)) (range 0 (bytes-length b))))))
+
+; Test-only: a response from generated values: status 200 .. 599 but not 204 or 304, the reason
+; without \r or \n, header names X- and visible ASCII but :, values without \n between < and > (at most 4
+; headers, to keep a trial within its budget).
+(def internal.sample-response (fn (n reason hs body)
+  (let ((c (+ 200 (internal.below n 400))))
+    (HttpResponse (if (eq c 204) 200 (if (eq c 304) 200 c))
+                  (replace (replace reason "\r" "x") "\n" "x")
+                  (map (fn (p) (match p ((Pair k v)
+                         (Pair (string-append "X-" (from-chars (map (fn (ch) (let ((i (char->int ch))) (if (if (> i 32) (if (< i 127) (not (eq ch #\:)) false) false) ch #\x))) (chars k))))
+                               (string-append "<" (string-append (replace v "\n" "x") ">"))))))
+                       (take hs 4))
+                  body))))
+
+; Generated responses printed and parsed back, under each framing (Content-Length, chunked,
+; until close), whole and cut into pieces, at max-body and below it, for HEAD, and after a 1xx.
+(def internal.parses-back (fn (pr n reason hs body extra cuts lf)
+  (match (internal.sample-response n reason hs body) ((HttpResponse code why hs2 b)
+    (let ((k (bytes-length b)) (e (bytes-length extra)) (big 1000000)
+          (cl (HttpResponse code why (append hs2 (Cons (Pair (if lf "content-length" "Content-Length") (from-int (bytes-length b))) (Nil))) b))
+          (te-hs (append hs2 (Cons (Pair (if lf "Transfer-Encoding" "transfer-encoding") (if lf "gzip, Chunked" "chunked")) (Nil)))))
+      (let ((te (HttpResponse code why te-hs b))
+            (cl-bytes (internal.print-response cl lf))
+            (te-bytes (bytes-append (internal.print-response (HttpResponse code why te-hs #x"") lf) (internal.chunk b cuts hs2 lf (not lf))))
+            (close-bytes (internal.print-response (HttpResponse code why hs2 b) lf))
+            (closed (HttpDone (HttpResponse code why hs2 (bytes-append b extra)) #x"")))
+        (let ((checks (fn (mx bytes want) (let ((p (response-parser "GET" mx)) (whole (bytes-append bytes extra)))
+                        (if (eq (internal.feed pr p (Cons whole (Nil))) want) (eq (internal.feed pr p (internal.cut-into whole cuts)) want) false)))))
+          (all (fn (x) x)
+            (Cons (checks big cl-bytes (HttpDone cl extra))
+            (Cons (checks big te-bytes (HttpDone te extra))
+            (Cons (checks big close-bytes closed)
+            (Cons (checks k cl-bytes (HttpDone cl extra))
+            (Cons (checks k te-bytes (HttpDone te extra))
+            (Cons (checks (+ k e) close-bytes closed)
+            (Cons (if (> k 0) (checks (- k 1) cl-bytes (HttpTooLarge)) true)
+            (Cons (if (> k 0) (checks (- k 1) te-bytes (HttpTooLarge)) true)
+            (Cons (if (> (+ k e) 0) (checks (- (+ k e) 1) close-bytes (HttpTooLarge)) true)
+            (Cons (eq (internal.feed pr (response-parser "HEAD" big) (Cons (bytes-append cl-bytes extra) (Nil)))
+                      (HttpDone (HttpResponse code why (match cl ((HttpResponse _ _ h _) h)) #x"") (bytes-append b extra)))
+            (Cons (checks big (bytes-append (string->bytes (if lf "HTTP/1.1 100 Continue\nX: 1\n\n" "HTTP/1.1 199 \r\n\r\n")) cl-bytes) (HttpDone cl extra))
+            (Nil))))))))))))))))))))
+
+; Test-only: whether the input s gives want, fed whole, and when split also fed in pieces of 1
+; and 2 bytes.
+(def internal.parses (fn (pr split method mx s want)
+  (let ((p (response-parser method mx)) (b (string->bytes s)))
+    (if (eq (internal.feed pr p (Cons b (Nil))) want)
+        (if split (eq (internal.feed pr p (internal.small-pieces b)) want) true)
+        false))))
+; Test-only: as parses, for a GET with max-body 99 and the head limit lim.
+(def internal.limited (fn (pr split lim s want)
+  (let ((p (HttpParser false 99 lim #x"" (internal.Head 0 0 (Nil)))) (b (string->bytes s)))
+    (if (eq (internal.feed pr p (Cons b (Nil))) want) (if split (eq (internal.feed pr p (internal.small-pieces b)) want) true) false))))
+; Test-only: the step the input, fed whole, leaves the parser in (without EOF; the pieces a
+; body is kept in depend on how it was fed).
+(def internal.waits (fn (pr mx s want)
+  (let ((p (response-parser "GET" mx)) (b (string->bytes s)))
+    (eq (internal.feed-open pr p (Cons b (Nil))) want))))
+
+(def internal.ok200 (fn (hs body) (HttpResponse 200 "OK" hs body)))
+(def internal.cl (fn (n) (Cons (Pair "Content-Length" n) (Nil))))
+(def internal.chunked (Cons (Pair "Transfer-Encoding" "chunked") (Nil)))
+
+; The parser on examples: status lines, headers, each framing, EOF, the limits, and where it
+; waits.
+; Test-only: the parser on examples: status lines and headers. Each is true when the input gives what it should.
+(def internal.parser-status (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" (HttpDone (internal.ok200 (internal.cl "0") #x"") #x""))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.0 404 Not Found\r\n\r\n" (HttpDone (HttpResponse 404 "Not Found" (Nil) #x"") #x""))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200\r\n\r\nab" (HttpDone (HttpResponse 200 "" (Nil) #x"6162") #x""))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 abc\r\n\r\n" (HttpBad "bad status line"))
+    (Cons (internal.parses pr split "GET" 9 "\r\n" (HttpBad "bad status line"))
+    (Cons (internal.parses pr split "GET" 9 "\n\n" (HttpBad "bad status line"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\nContent-Length: 2\n\nhi" (HttpDone (internal.ok200 (internal.cl "2") #x"6869") #x""))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\r\nContent-Length: 0\r\n\r\n" (HttpDone (HttpResponse 200 "OK\r" (internal.cl "0") #x"") #x""))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\nX: 1\r\nY\r\n\r\n" (HttpBad "bad header"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\n: 1\r\n\r\n" (HttpBad "bad header"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\nX:  a b \t\r\nContent-Length:0\r\n\r\n"
+                           (HttpDone (internal.ok200 (Cons (Pair "X" "a b") (internal.cl "0")) #x"") #x""))
+    (Nil)))))))))))))))
+
+; Test-only: the parser on examples: framing without a body, transfer codings, Content-Length and until close. Each is true when the input gives what it should.
+(def internal.parser-framing (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+    ; framing: no body
+    (Cons (internal.parses pr split "HEAD" 9 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nrest" (HttpDone (internal.ok200 (internal.cl "5") #x"") #x"72657374"))
+    (Cons (internal.parses pr split "HEAD" 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" (HttpDone (internal.ok200 internal.chunked #x"") #x""))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 204 No\r\nContent-Length: 5\r\n\r\nab" (HttpDone (HttpResponse 204 "No" (internal.cl "5") #x"") #x"6162"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 304 No\r\nContent-Length: 5\r\n\r\nab" (HttpDone (HttpResponse 304 "No" (internal.cl "5") #x"") #x"6162"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 205 R\r\nContent-Length: 1\r\n\r\nab" (HttpDone (HttpResponse 205 "R" (internal.cl "1") #x"61") #x"62"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 303 R\r\nContent-Length: 1\r\n\r\nab" (HttpDone (HttpResponse 303 "R" (internal.cl "1") #x"61") #x"62"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx" (HttpDone (internal.ok200 (internal.cl "1") #x"78") #x""))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 102 A\r\nX: 1\r\n\r\nHTTP/1.1 199 B\r\n\r\nHTTP/1.1 201 C\r\n\r\n" (HttpDone (HttpResponse 201 "C" (Nil) #x"") #x""))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 101 Switching\r\nUpgrade: ws\r\n\r\nrest" (HttpDone (HttpResponse 101 "Switching" (Cons (Pair "Upgrade" "ws") (Nil)) #x"") #x"72657374"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 099 Low\r\n\r\nab" (HttpDone (HttpResponse 99 "Low" (Nil) #x"6162") #x""))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nab" (HttpDone (internal.ok200 (internal.cl "1") #x"61") #x"62"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 100 Continue\r\n\r\n" (HttpBad "connection closed early"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789" (HttpTooLarge))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 100 Continue\r\n\r\n\n" (HttpBad "bad status line"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 100 Continue\r\nX\r\n\r\n" (HttpBad "bad header"))
+    ; framing: transfer codings
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nzz"
+                           (HttpDone (internal.ok200 internal.chunked #x"68656c6c6f") #x"7a7a"))
+    (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"
+                           (HttpDone (internal.ok200 (Cons (Pair "Transfer-Encoding" "gzip, chunked") (Nil)) #x"61") #x""))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n1\r\na\r\n0\r\n\r\n"
+                           (HttpDone (internal.ok200 (Cons (Pair "Transfer-Encoding" "chunked, gzip") (Nil)) (string->bytes "1\r\na\r\n0\r\n\r\n")) #x""))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED ,\r\n\r\n1\r\na\r\n0\r\n\r\n"
+                           (HttpDone (internal.ok200 (Cons (Pair "Transfer-Encoding" "CHUNKED ,") (Nil)) #x"61") #x""))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\nContent-Length: 1\r\n\r\nab"
+                           (HttpDone (internal.ok200 (Cons (Pair "Transfer-Encoding" "") (internal.cl "1")) #x"61") #x"62"))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"
+                           (HttpDone (internal.ok200 (append (internal.cl "1") internal.chunked) #x"6162") #x""))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTRANSFER-ENCODING: chunked\r\n\r\n0\r\n\r\n"
+                           (HttpDone (internal.ok200 (Cons (Pair "Transfer-Encoding" "gzip") (Cons (Pair "TRANSFER-ENCODING" "chunked") (Nil))) #x"") #x""))
+    ; framing: Content-Length
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: 05\r\n\r\nabcde" (HttpDone (internal.ok200 (internal.cl "05") #x"6162636465") #x""))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\ncontent-length: 02\r\n\r\nab"
+                           (HttpDone (internal.ok200 (Cons (Pair "Content-Length" "2, 2") (Cons (Pair "content-length" "02") (Nil))) #x"6162") #x""))
+    (Cons (all (fn (v) (internal.parses pr split "GET" 99 (string-append "HTTP/1.1 200 OK\r\nContent-Length: " (string-append v "\r\n\r\nab"))
+                                        (HttpBad "bad content-length")))
+               (Cons "2, 3" (Cons "-1" (Cons "+2" (Cons "" (Cons "2a" (Cons "0x2" (Cons "2," (Cons "1 1" (Nil))))))))))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab" (HttpBad "bad content-length"))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: x\r\nContent-Length: 2\r\n\r\nab" (HttpBad "bad content-length"))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: x\r\n\r\nab" (HttpBad "bad content-length"))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\nab" (HttpTooLarge))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nab" (HttpTooLarge))
+    (Cons (internal.parses pr split "GET" 2 "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc" (HttpTooLarge))
+    (Cons (internal.parses pr split "GET" 3 "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc" (HttpDone (internal.ok200 (internal.cl "3") #x"616263") #x""))
+    (Cons (internal.parses pr split "GET" big "HTTP/1.1 200 OK\r\nContent-Length: 4611686018427387904\r\n\r\n" (HttpTooLarge))
+    (Cons (internal.parses pr split "GET" big "HTTP/1.1 200 OK\r\nContent-Length: 4611686018427387903\r\n\r\n" (HttpBad "connection closed early"))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc" (HttpBad "connection closed early"))
+    (Cons (internal.parses pr split "GET" 99 "HTTP/1.1 200 OK\r\nContent-Length: 5" (HttpBad "connection closed early"))
+    (Cons (internal.parses pr split "GET" 99 "" (HttpBad "connection closed early"))
+    ; framing: until close
+    (Cons (internal.parses pr split "GET" 3 "HTTP/1.1 200 OK\r\n\r\nabc" (HttpDone (internal.ok200 (Nil) #x"616263") #x""))
+    (Cons (internal.parses pr split "GET" 2 "HTTP/1.1 200 OK\r\n\r\nabc" (HttpTooLarge))
+    (Cons (internal.parses pr split "GET" 0 "HTTP/1.1 200 OK\r\n\r\n" (HttpDone (internal.ok200 (Nil) #x"") #x""))
+    (Nil))))))))))))))))))))))))))))))))))))))))))))
+
+; Test-only: the parser on examples: chunked bodies. Each is true when the input gives what it should.
+(def internal.parser-chunked (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+    ; chunked
+    (Cons (all (fn (c) (match c ((Pair s b) (internal.parses pr split "GET" 99 (string-append "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" s)
+                                                             (HttpDone (internal.ok200 internal.chunked b) #x"")))))
+      (Cons (Pair "a\r\n0123456789\r\n0\r\n\r\n" #x"30313233343536373839") (Cons (Pair "A\r\n0123456789\r\n0\r\n\r\n" #x"30313233343536373839")
+      (Cons (Pair "0a\r\n0123456789\r\n0\r\n\r\n" #x"30313233343536373839") (Cons (Pair "1;name=val\r\nx\r\n0;e\r\n\r\n" #x"78")
+      (Cons (Pair "1 ; x\r\nx\r\n0\r\n\r\n" #x"78") (Cons (Pair " 1\t\r\nx\r\n000\r\n\r\n" #x"78") (Cons (Pair "1\nx\n0\n\n" #x"78")
+      (Cons (Pair "2\r\nab\r\n1\r\nc\r\n0\r\nX-T: 1\r\nY: 2\r\n\r\n" #x"616263") (Cons (Pair "0\r\n\r\n" #x"") (Nil)))))))))))
+    (Cons (all (fn (c) (match c ((Pair s r) (internal.parses pr split "GET" 5 (string-append "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" s) r))))
+      (Cons (Pair "g\r\n" (HttpBad "bad chunk size")) (Cons (Pair "\r\n" (HttpBad "bad chunk size")) (Cons (Pair "-5\r\n" (HttpBad "bad chunk size"))
+      (Cons (Pair ";x\r\n" (HttpBad "bad chunk size")) (Cons (Pair "\nx" (HttpBad "bad chunk size")) (Cons (Pair "1\r\na\r\n\nx" (HttpBad "bad chunk size")) (Cons (Pair "1\na\n\nx" (HttpBad "bad chunk size"))
+      (Cons (Pair "1\r\naX" (HttpBad "bad chunk")) (Cons (Pair "1\r\na\rX" (HttpBad "bad chunk")) (Cons (Pair "1\r\na\r" (HttpBad "connection closed early"))
+      (Cons (Pair "1\r\na" (HttpBad "connection closed early")) (Cons (Pair "1\r\n" (HttpBad "connection closed early"))
+      (Cons (Pair "1" (HttpBad "connection closed early")) (Cons (Pair "0\r\nX: 1\r\n" (HttpBad "connection closed early"))
+      (Cons (Pair "0\r\nnocolon\r\n\r\n" (HttpBad "bad header")) (Cons (Pair "6\r\n" (HttpTooLarge))
+      (Cons (Pair "3\r\nabc\r\n3\r\n" (HttpTooLarge)) (Cons (Pair "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nz" (HttpDone (internal.ok200 internal.chunked #x"6162636465") #x"7a"))
+      (Cons (Pair "ffffffffffffffffffffffff\r\n" (HttpTooLarge)) (Cons (Pair "fffffffffffffffffffffffg\r\n" (HttpBad "bad chunk size"))
+      (Nil))))))))))))))))))))))
+    (Cons (internal.parses pr split "GET" big "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4000000000000000\r\n" (HttpTooLarge))
+    (Cons (internal.parses pr split "GET" big "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3fffffffffffffff\r\n" (HttpBad "connection closed early"))
+    (Nil))))))))
+
+; Test-only: the parser on examples: the head, trailer and chunk-size line limits.
+(def internal.parser-limits (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+    ; the limits (64 bytes here): a head of 64 bytes fits, 65 do not; the same for trailers and a size line
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "X: " (string-append (pad 40) "\r\n\r\n")))
+                            (HttpDone (internal.ok200 (Cons (Pair "X" (pad 40)) (Nil)) #x"") #x""))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "X: " (string-append (pad 41) "\r\n\r\n"))) (HttpBad "head too large"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "X: " (pad 43))) (HttpBad "connection closed early"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "X: " (pad 44))) (HttpBad "head too large"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "X: " (string-append (pad 42) "\n\n")))
+                            (HttpDone (internal.ok200 (Cons (Pair "X" (pad 42)) (Nil)) #x"") #x""))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "X: " (string-append (pad 43) "\n\n"))) (HttpBad "head too large"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "X: 1\r\nX: " (string-append (pad 34) "\r\n\r\n")))
+                            (HttpDone (internal.ok200 (Cons (Pair "X" "1") (Cons (Pair "X" (pad 34)) (Nil))) #x"") #x""))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "X: 1\r\nX: " (string-append (pad 35) "\r\n\r\n"))) (HttpBad "head too large"))
+    (Cons (internal.limited pr split 64 (string-append "HTTP/1.1 100 Continue\r\nX: " (string-append (pad 34) (string-append "\r\n\r\n"
+                              (string-append h200 (string-append "X: " (string-append (pad 40) "\r\n\r\n"))))))
+                            (HttpDone (internal.ok200 (Cons (Pair "X" (pad 40)) (Nil)) #x"") #x""))
+    (Cons (internal.limited pr split 64 (string-append "HTTP/1.1 100 Continue\r\nX: " (string-append (pad 35) "\r\n\r\n")) (HttpBad "head too large"))
+    (Cons (internal.limited pr split 64 (string-append "HTTP/1.1 100 Continue\r\n\r\n" (string-append h200 (string-append "X: " (string-append (pad 41) "\r\n\r\n"))))
+                            (HttpBad "head too large"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n0\r\nX: " (string-append (pad 57) "\r\n\r\n")))
+                            (HttpDone (internal.ok200 internal.chunked #x"") #x""))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n0\r\nX: " (string-append (pad 58) "\r\n\r\n")))
+                            (HttpBad "trailers too large"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n0\r\nX: " (pad 60)))
+                            (HttpBad "connection closed early"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n0\r\nX: " (pad 61)))
+                            (HttpBad "trailers too large"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n0\r\nX: 1\r\nX: " (string-append (pad 51) "\r\n\r\n")))
+                            (HttpDone (internal.ok200 internal.chunked #x"") #x""))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n0\r\nX: 1\r\nX: " (string-append (pad 52) "\r\n\r\n")))
+                            (HttpBad "trailers too large"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (string-append (repeat "0" 62) "\r\n\r\nz")))
+                            (HttpDone (internal.ok200 internal.chunked #x"") #x"7a"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (string-append (repeat "1" 62) "\r\n")))
+                            (HttpTooLarge))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (string-append (repeat "0" 63) "\r\n\r\n")))
+                            (HttpBad "bad chunk size"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (repeat "0" 63))) (HttpBad "connection closed early"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (repeat "0" 64))) (HttpBad "bad chunk size"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n" (string-append (repeat "0" 62) "\r\n\r\n")))
+                            (HttpDone (internal.ok200 internal.chunked #x"61") #x""))
+    (Nil)))))))))))))))))))))))))))
+
+; Test-only: the parser on examples: where the parser waits. Each is true when the input gives what it should.
+(def internal.parser-waits (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+    ; where it waits
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nX: 1"
+            (HttpNeedMore (HttpParser false 9 65536 #x"583a2031" (internal.Head 4 17 (Cons (string->bytes "HTTP/1.1 200 OK") (Nil))))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nX: 1\r\n"
+            (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Head 0 23 (Cons #x"583a2031" (Cons (string->bytes "HTTP/1.1 200 OK") (Nil)))))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe"
+            (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 (internal.cl "5") #x"") (internal.Sized 3) (Cons (Pair 0 #x"6865") (Nil)) 0))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\n\r\nabc"
+            (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 (Nil) #x"") (internal.UntilClose) (Cons (Pair 0 #x"616263") (Nil)) 3))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5"
+            (HttpNeedMore (HttpParser false 9 65536 #x"35" (internal.Body (internal.ok200 internal.chunked #x"") (internal.ChunkLine 1) (Nil) 0))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe"
+            (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 internal.chunked #x"") (internal.ChunkData 3) (Cons (Pair 0 #x"6865") (Nil)) 2))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe"
+            (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 internal.chunked #x"") (internal.ChunkEnd) (Cons (Pair 0 #x"6865") (Nil)) 2))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r"
+            (HttpNeedMore (HttpParser false 9 65536 #x"0d" (internal.Body (internal.ok200 internal.chunked #x"") (internal.ChunkEnd) (Cons (Pair 0 #x"6865") (Nil)) 2))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: 1\r\nY"
+            (HttpNeedMore (HttpParser false 9 65536 #x"59" (internal.Body (internal.ok200 internal.chunked #x"") (internal.Trailer 1 6) (Nil) 0))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX: 1\r\nY"
+            (HttpNeedMore (HttpParser false 9 65536 #x"59" (internal.Body (internal.ok200 internal.chunked #x"") (internal.Trailer 1 6) (Cons (Pair 0 #x"61") (Nil)) 1))))
+    (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb"
+            (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 internal.chunked #x"") (internal.ChunkEnd) (Cons (Pair 1 #x"6162") (Nil)) 2))))
+    (Cons (eq (internal.feed-open pr (response-parser "GET" 9) (Cons (string->bytes "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na") (Cons #x"62" (Nil))))
+              (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 (internal.cl "3") #x"") (internal.Sized 1) (Cons (Pair 1 #x"6162") (Nil)) 0))))
+    (Cons (eq (pr (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 (Nil) #x"") (internal.UntilClose) (Nil) 0)) #x"")
+              (HttpDone (internal.ok200 (Nil) #x"") #x""))
+    (Nil)))))))))))))))))
+
+; The examples fed whole (the laws; the spec feeds them in pieces too, one group per property).
+(def internal.parser-examples (fn (pr) (all (fn (x) x) (append (internal.parser-status pr false) (append (internal.parser-framing pr false)
+  (append (internal.parser-chunked pr false) (append (internal.parser-limits pr false) (internal.parser-waits pr false))))))))
+
+; The parser's law, under which the gate mutates its helpers (LAW_TARGETS): generated responses
+; parsed back, or (when cuts is empty, to stay within a trial's budget) the examples, fed whole.
+(law internal.parser-agrees (fn (n reason hs body extra cuts lf) (match cuts
+  ((Nil) (internal.parser-examples parse-response))
+  (_ (internal.parses-back parse-response n reason hs body extra cuts lf)))))

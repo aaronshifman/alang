@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @8f1dbc1506a344422e0a58403db56ab13b34514398a1cda7af10bafec40e05a6.0
+What an HTTP request can fail with: (Net e), a socket's NetError; BadUrl, a URL url-parse or url-resolve refuses; UnsupportedScheme, an https URL (or Location): there is no TLS; (BadResponse m), a response the parser refuses, m saying why (HttpBad's text); TooLarge, a body over the client's max-body; TooManyRedirects.

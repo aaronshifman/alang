@@ -1,0 +1,2 @@
+(namespace http.internal)
+(spec trim-ows : (-> String (! [exn] String)) (prop examples (fn () (all (fn (p) (match p ((Pair s r) (eq (trim-ows s) r)))) (Cons (Pair "" "") (Cons (Pair " \t a b \t " "a b") (Cons (Pair "a" "a") (Cons (Pair "\ta" "a") (Cons (Pair "a " "a") (Cons (Pair " \r\n " "\r\n") (Cons (Pair "   " "") (Cons (Pair "x\t\ty" "x\t\ty") (Cons (Pair "\t" "") (Nil))))))))))))) (prop padded (fn (a ns ms) (let ((core (string-append "<" (string-append a ">")))) (eq (trim-ows (string-append (ows ns) (string-append core (ows ms)))) core)))))

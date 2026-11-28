@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @56b6a63c4270b31de50a6e823c191c3b9b2dfef886e8d5db1181ff0cfba75809.0
+What parse-response gives: (HttpNeedMore p), feed p the next chunk; (HttpDone resp rest), a whole response and the bytes after it (the next response on a kept-alive connection, or what a 101 switched to); (HttpBad m), a malformed or cut-short response, m one of "bad status line", "bad header", "bad content-length", "bad chunk size", "bad chunk", "head too large", "trailers too large", "connection closed early"; HttpTooLarge, a body over max-body.

@@ -1,0 +1,2 @@
+(namespace http.internal)
+(def status-line (fn (l) (let ((n (bytes-length l))) (if (< n 12) (None) (if (if (eq (bytes-slice l 0 7) (string->bytes "HTTP/1.")) (if (is-some (digit-at l 7)) (eq (bytes-get l 8) 32) false) false) (match (Pair (digit-at l 9) (Pair (digit-at l 10) (digit-at l 11))) ((Pair (Some a) (Pair (Some b) (Some c))) (let ((code (+ (* 100 a) (+ (* 10 b) c)))) (if (eq n 12) (Some (Pair code "")) (if (eq (bytes-get l 12) 32) (Some (Pair code (decode (bytes-slice l 13 n)))) (None))))) (_ (None))) (None))))))

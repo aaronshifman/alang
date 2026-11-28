@@ -1,0 +1,2 @@
+(namespace http.internal)
+(def remove-dots (fn (path) (match (split path "/") ((Cons _ segs) (match (fold (fn (acc seg) (match acc ((Pair stack _) (if (eq seg ".") (Pair stack true) (if (eq seg "..") (Pair (match stack ((Cons _ r) r) ((Nil) stack)) true) (Pair (Cons seg stack) false)))))) (Pair (Nil) false) segs) ((Pair stack trailing) (let ((body (join (reverse stack) "/"))) (string-append "/" (if (if trailing (is-some (nth stack 0)) false) (string-append body "/") body)))))) ((Nil) path))))

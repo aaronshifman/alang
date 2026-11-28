@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @1dfe43b36653cc097629ba6564ff30224879342467b315c61efbbf273bcb6cc4.0
+(HttpUrl host port path query): host without brackets ("::1", not "[::1]"), port (80 when the URL has none), path (starts with /; "/" for "http://h"), query without the ? ("" for none, so "http://h/?" and "http://h/" are the same Url). There is no fragment: the parser drops it, since a fragment is never sent. Make one with url-parse; url-show writes it back. Paths and queries are sent as they are: there is no percent-encoding or decoding.

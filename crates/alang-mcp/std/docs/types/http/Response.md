@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @a75c0350ade88b291a544b2227bbbbc1a1708e075dc168ca9a5a3fc058042fc1.0
+(HttpResponse status reason headers body): the status code, the reason phrase as the server sent it, the headers in order as (Pair name value) with values trimmed of spaces and tabs, and the body after the framing is removed (chunked bodies are dechunked; content codings such as gzip are not undone). header-get looks a header up.

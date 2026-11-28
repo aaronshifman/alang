@@ -3165,8 +3165,8 @@ static void req_list_dir(Req *r) {
  * deduplication, ports and scope ids cleared. An error or zero results is err -2 (HostNotFound). */
 static void req_resolve(Req *r) {
     /* ALANG_TEST_RESOLVE_DELAY_MS: test-only and unsupported, a slow resolver for tests/net.rs. */
-    const char *d = getenv("ALANG_TEST_RESOLVE_DELAY_MS");
-    long ms = d ? strtol(d, NULL, 10) : 0;
+    const char *delay = getenv("ALANG_TEST_RESOLVE_DELAY_MS");
+    long ms = delay ? strtol(delay, NULL, 10) : 0;
     if (ms > 0) {
         struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
         while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}

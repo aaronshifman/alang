@@ -166,15 +166,17 @@ the protocols are alang code in std (`std.net` and `std.http`, new in std 0.3.0)
 - **Closing.** A socket closes when its last reference is dropped, so an eval, a timeout or a
   cancelled task never leaks one. `tcp-close` and `listener-close` close early; after that its reads,
   writes and accepts are `(Err (Closed))`, while `conn-addrs` and `listener-addr` still answer.
-- **One at a time.** A Conn has one reader and one writer at a time, and a Listener one
-  accepter; another task that tries is `(Err (Busy))`.
+- **One at a time.** One `tcp-write` runs at a time per Conn, from its start until it returns,
+  so another task's write meanwhile is `(Err (Busy))`. A read or an accept is `(Err (Busy))`
+  while another task's is parked on the same Conn or Listener. `tcp-shutdown` takes no slot:
+  under a parked write it ends that write in `(Err (Reset))`.
 
 **The policy.** The CLI's `eval` and `debug`, `check` and native builds reach any host. MCP `eval`
 and debug sessions resolve, connect and listen only on loopback (127.0.0.0/8, `::1`), unless the
-server was started with `alang serve --allow-net`: there, listen on `127.0.0.1`, not `0.0.0.0`. A
-name that resolves to a mix keeps only its loopback addresses, silently. When nothing is left, the
-builtin returns `(Err (NotAllowed))`. The run's first refusal adds a `net.not_allowed` note to the
-reply, naming the builtin and the host; later ones add none.
+server was started with `alang serve --allow-net`. By default, listen on `127.0.0.1` (`0.0.0.0` is
+refused). A name that resolves to a mix keeps only its loopback addresses, silently. When nothing
+is left, the builtin returns `(Err (NotAllowed))`. The run's first refusal adds a `net.not_allowed`
+note to the reply, naming the builtin and the host; later ones add none.
 
 **Bounded readers.** `std.net`'s `reader` buffers a Conn. `reader-line-max r max` and
 `reader-until-max r delim max` read one piece of at most `max` bytes and give `(NetGot bytes)`,
@@ -201,7 +203,7 @@ url headers body))`, with a Url from `url-parse`, give `(Ok (HttpResponse status
 body))` for any final status, 4xx and 5xx included, or an `HttpError`: `(Net e)`, `(BadUrl)`,
 `(UnsupportedScheme)`, `(BadResponse m)`, `(TooLarge)`, `(TooManyRedirects)` or `(BadRequest why)`.
 They keep connections alive in the client's pool and follow redirects with Fetch's rules. A
-redirect to another host drops `Authorization`, `Proxy-Authorization` and `Cookie`.
+redirect to another host or port drops `Authorization`, `Proxy-Authorization` and `Cookie`.
 `(client-new)` is `(client-with 5 16777216 4)`: the arguments are max-redirects, max-body and
 pool-per-host. A URL string that doesn't parse is `(Err (BadUrl))`, and https is
 `(Err (UnsupportedScheme))`. A method, header or hand-built Url that can't be sent as given is

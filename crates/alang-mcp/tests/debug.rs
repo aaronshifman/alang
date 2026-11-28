@@ -557,6 +557,7 @@ fn pool_fx(slots: usize) -> PoolFx {
         dir.join("code.db"),
         Options {
             eval_slots: Some(slots),
+            ..Default::default()
         },
     )
     .unwrap();

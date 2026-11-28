@@ -40,6 +40,7 @@ fn fx(slots: usize) -> Fx {
         dir.join("code.db"),
         Options {
             eval_slots: Some(slots),
+            ..Default::default()
         },
     )
     .unwrap();

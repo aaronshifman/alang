@@ -142,6 +142,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
     // The thread exits after this report.
     let report = Report {
         last: true,
+        notes: m.notes(),
         ..hook.report(stop)
     };
     // The slot is free before the reply arrives: a finished run holds none.
@@ -244,13 +245,18 @@ impl DebugHook {
             ),
             last: false,
             interrupted: std::mem::take(&mut self.interrupted),
+            notes: Vec::new(),
         }
     }
 
     /// Reports `stop` and serves commands until one resumes the run. `last`: the run cannot
     /// resume; only inspection and `End` are served.
     fn pause(&mut self, m: &mut Machine, stop: Stop, last: bool) -> Result<(), Fault> {
-        let report = self.report(stop);
+        let mut report = self.report(stop);
+        if last {
+            // The run's end: its notes come with it, as with a final report (`run`).
+            report.notes = m.notes();
+        }
         let reply = self.reply.take().ok_or_else(ended)?;
         // A paused session holds no slot (C5 plan, A7), already when its report arrives.
         if let Some(s) = &mut self.slot {

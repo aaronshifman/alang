@@ -127,6 +127,9 @@ pub struct Report {
     /// The step was interrupted (`Start::interrupt`): it paused at the first stop it reached,
     /// whatever its mode.
     pub interrupted: bool,
+    /// Notes on the run, in the report of its end (`last`): its first network refusal
+    /// (`net.not_allowed`, N4 plan A20).
+    pub notes: Vec<Diagnostic>,
 }
 
 /// Where a frame is, for typing an expression there (`Codebase::debug_probe`): its member
@@ -203,6 +206,7 @@ fn internal(message: &str) -> Report {
         stderr: String::new(),
         last: true,
         interrupted: false,
+        notes: Vec::new(),
     }
 }
 

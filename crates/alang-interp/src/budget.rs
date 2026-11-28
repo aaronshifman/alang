@@ -6,6 +6,18 @@ use alang_store::{Hash, NodeId};
 
 use crate::control::Halt;
 
+/// Which hosts the network builtins may reach (N4 plan A20).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NetPolicy {
+    /// Any host: the CLI, checks and native builds.
+    #[default]
+    Open,
+    /// Loopback addresses only (127.0.0.0/8, `::1`, `::ffff:127.0.0.0/104`): MCP eval and
+    /// debug sessions, unless the server runs with `--allow-net`. A refusal is
+    /// `(Err (NotAllowed))`, and the run's first one is noted (`net.not_allowed`).
+    Loopback,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub max_steps: u64,
@@ -42,6 +54,8 @@ pub struct Config {
     /// The most sockets open at once, counting connects in progress (N4 plan A19). Past it,
     /// the run faults with `eval.too_many_sockets`.
     pub max_sockets: usize,
+    /// Which hosts `net-resolve`, `tcp-connect` and `tcp-listen` may reach (N4 plan A20).
+    pub net: NetPolicy,
     /// Tests only: each name resolution sleeps this long first, on its own thread, standing in
     /// for a slow resolver.
     #[doc(hidden)]
@@ -69,6 +83,7 @@ impl Default for Config {
             halt: None,
             splice: false,
             max_sockets: 1024,
+            net: NetPolicy::Open,
             resolve_delay_ms: 0,
             max_resolvers: None,
         }

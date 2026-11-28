@@ -45,6 +45,9 @@ pub struct State {
     pub pool: Pool,
     /// The number of tool calls routed so far: the last one's `seq` (C5 plan, A8).
     pub seq: u64,
+    /// `eval` and debug sessions may reach any host (`alang serve --allow-net`); otherwise
+    /// only loopback (N4 plan A3, A20).
+    pub allow_net: bool,
 }
 
 /// The environment variable that sets [`State::check_time`], in milliseconds.
@@ -98,6 +101,8 @@ pub struct Options {
     /// The eval pool's size (default: `ALANG_EVAL_THREADS`, else `pool::default_slots`).
     /// `Some(0)` counts as unset: it falls back the same way.
     pub eval_slots: Option<usize>,
+    /// [`State::allow_net`]: `eval` and debug sessions may reach any host, not just loopback.
+    pub allow_net: bool,
 }
 
 type Job = Box<dyn FnOnce(&mut State) -> Answer + Send>;
@@ -279,6 +284,7 @@ impl Worker {
                             generation: 0,
                             pool: Pool::new(opts.eval_slots),
                             seq: 0,
+                            allow_net: opts.allow_net,
                         }
                     }
                     Err(d) => {

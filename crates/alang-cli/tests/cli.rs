@@ -2239,3 +2239,52 @@ fn eval_takes_a_seed_and_a_real_clock() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The CLI's runs are unrestricted (N4 plan A3): only MCP `eval` and debug sessions are held
+/// to loopback. Listening on 0.0.0.0 connects nowhere.
+#[test]
+fn cli_eval_and_debug_reach_beyond_loopback() {
+    let (dir, db) = debug_codebase("net-open", "(def one 1)");
+    let o = alang(&["eval", "--codebase", &db, "(tcp-listen \"0.0.0.0\" 0)"]);
+    status(&o, 0);
+    let out = stdout(&o);
+    assert!(out.starts_with("(Ok <listener 0.0.0.0:"), "{out}");
+    assert_eq!(stderr(&o), "");
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "(tcp-listen \"0.0.0.0\" 0)"],
+        "c\n",
+    );
+    status(&o, 0);
+    let out = stdout(&o);
+    assert!(out.contains("(Ok <listener 0.0.0.0:"), "{out}");
+    assert!(!stderr(&o).contains("net.not_allowed"), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `serve --allow-net` parses: opening a codebase that can't exist fails with diagnostics
+/// (status 1) before any server starts, not with a usage error. Other commands refuse it.
+#[test]
+fn serve_takes_allow_net() {
+    let dir = temp_dir("allow-net");
+    let db = dir
+        .join("missing/dir/code.db")
+        .to_string_lossy()
+        .into_owned();
+    let o = alang(&["serve", "--allow-net", "--codebase", &db]);
+    status(&o, 1);
+    assert!(!stderr(&o).contains("usage:"), "{}", stderr(&o));
+    let o = alang(&["eval", "--codebase", &db, "--allow-net", "1"]);
+    status(&o, 2);
+    assert!(
+        stderr(&o).contains("only `serve` takes `--allow-net`"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(
+        alang(&["--help"])
+            .stdout
+            .windows(11)
+            .any(|w| w == b"--allow-net")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

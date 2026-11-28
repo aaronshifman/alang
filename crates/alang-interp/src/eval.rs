@@ -10,7 +10,7 @@ use alang_types::type_text;
 use crate::budget::{Budget, Config, Fault};
 use crate::expand::{Expansions, Phase, prepare};
 use crate::locate::locate;
-use crate::machine::{CapturedIo, Io, Outcome, run};
+use crate::machine::{CapturedIo, Io, Outcome, run_noted};
 use crate::structural::show;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +28,8 @@ pub struct Evaluated {
     pub stdout: String,
     /// What the program wrote with `eprint`, when its output is captured.
     pub stderr: String,
+    /// Notes on the run: its first network refusal (`net.not_allowed`, N4 plan A20).
+    pub notes: Vec<Diagnostic>,
 }
 
 pub fn eval(cb: &Codebase, src: &str, config: &Config) -> Result<Evaluated, Vec<Diagnostic>> {
@@ -109,9 +111,9 @@ pub fn prepare_eval(
 }
 
 /// A prepared eval that did not finish with a value or an exit. A fault is located only by
-/// `locate`, with a codebase: the run itself may have none.
+/// `locate`, with a codebase: the run itself may have none. The run's notes follow the fault.
 #[derive(Debug)]
-pub struct Failed(Failure);
+pub struct Failed(Failure, Vec<Diagnostic>);
 
 #[derive(Debug)]
 enum Failure {
@@ -131,16 +133,19 @@ struct Faulted {
 }
 
 impl Failed {
-    /// The diagnostics, with a fault located (its path and backtrace) against `cb`.
+    /// The diagnostics, with a fault located (its path and backtrace) against `cb`, then the
+    /// run's notes.
     pub fn locate(self, cb: &Codebase) -> Vec<Diagnostic> {
-        match self.0 {
+        let mut ds = match self.0 {
             Failure::Done(ds) => ds,
             Failure::Fault(f) => vec![fault_diagnostic(
                 &f.fault,
                 &f.stdout,
                 locate(cb, Some((&f.src, &f.def)), &f.fault),
             )],
-        }
+        };
+        ds.extend(self.1);
+        ds
     }
 }
 
@@ -160,39 +165,46 @@ impl Prepared {
         } = self;
         budget.shift(ready.elapsed());
         let mut captured = CapturedIo::with_limit(config.max_stdout);
-        let (r, mut heap) = match io {
-            Some(io) => run(&prog, io, &config, &mut budget),
-            None => run(&prog, &mut captured, &config, &mut budget),
+        let (r, mut heap, notes) = match io {
+            Some(io) => run_noted(&prog, io, &config, &mut budget),
+            None => run_noted(&prog, &mut captured, &config, &mut budget),
         };
         let mut io = captured;
         let stderr = io.take_stderr();
         let fault = |fault: Fault, stdout: &str| {
-            Failed(Failure::Fault(Box::new(Faulted {
-                fault,
-                stdout: stdout.to_string(),
-                src: src.clone(),
-                def: def.clone(),
-            })))
+            Failed(
+                Failure::Fault(Box::new(Faulted {
+                    fault,
+                    stdout: stdout.to_string(),
+                    src: src.clone(),
+                    def: def.clone(),
+                })),
+                notes.clone(),
+            )
         };
         let outcome = match r {
             Ok(Outcome::Value(w)) => {
                 let s = show(&heap, &prog, w, &mut budget).map_err(|f| fault(f, &io.stdout))?;
                 heap.dec(w).map_err(|f| fault(f, &io.stdout))?;
                 if config.check_leaks && heap.live() != 0 {
-                    return Err(Failed(Failure::Done(vec![
-                        Diagnostic::new(
-                            "internal",
-                            format!("{} objects are still alive after evaluation", heap.live()),
-                        )
-                        .hint("a reference-counting bug, or a cycle through a Ref or Array"),
-                    ])));
+                    return Err(Failed(
+                        Failure::Done(vec![
+                            Diagnostic::new(
+                                "internal",
+                                format!("{} objects are still alive after evaluation", heap.live()),
+                            )
+                            .hint("a reference-counting bug, or a cycle through a Ref or Array"),
+                        ]),
+                        notes,
+                    ));
                 }
                 EvalOutcome::Value(s)
             }
             Ok(Outcome::Exited(n)) => EvalOutcome::Exited(n),
             Err(f) => {
                 if config.check_leaks && f.unwound && heap.live() != 0 {
-                    return Err(Failed(Failure::Done(vec![
+                    return Err(Failed(
+                        Failure::Done(vec![
                         Diagnostic::new(
                             "internal",
                             format!(
@@ -203,7 +215,9 @@ impl Prepared {
                         .hint(
                             "a reference-counting bug in unwinding, or a cycle through a Ref or Array",
                         ),
-                    ])));
+                    ]),
+                        notes,
+                    ));
                 }
                 return Err(fault(f, &io.stdout));
             }
@@ -213,6 +227,7 @@ impl Prepared {
             type_text,
             stdout: io.into_text(),
             stderr,
+            notes,
         })
     }
 }

@@ -413,6 +413,9 @@ fn report_json(r: Report, ended: bool) -> Value {
     if interrupted {
         v["interrupted"] = json!(true);
     }
+    if !r.notes.is_empty() {
+        v["notes"] = json!(r.notes);
+    }
     if ended {
         v["ended"] = json!(true);
     }
@@ -444,13 +447,19 @@ fn frames_json(tasks: &[TaskFrames]) -> Value {
     json!({ "tasks": tasks })
 }
 
-/// The session limits (eval's defaults, clamped as eval's are: A12), and the seed if one was
-/// given.
-fn session_config(p: &DebugStartParams, seed: Option<u64>, config: Config) -> Config {
+/// The session limits (eval's defaults, clamped as eval's are: A12), the seed if one was
+/// given, and eval's network policy (N4 plan A3).
+fn session_config(
+    p: &DebugStartParams,
+    seed: Option<u64>,
+    config: Config,
+    allow_net: bool,
+) -> Config {
     let mut config = tools::limits(p.max_steps, p.timeout_ms, config);
     if let Some(s) = seed {
         config.seed = s;
     }
+    config.net = tools::net_policy(allow_net);
     config
 }
 
@@ -472,7 +481,7 @@ fn prepare_start(
     match (&p.expr, &p.replay) {
         (Some(expr), None) => {
             bounded("expr", expr)?;
-            let config = session_config(p, seed, Config::default());
+            let config = session_config(p, seed, Config::default(), st.allow_net);
             let (d, e) = parse_eval(expr).map_err(one)?;
             let cx = st.cb.eval_context().map_err(one)?;
             let e = cx.resolve_expr(&d, &e)?;
@@ -505,7 +514,7 @@ fn prepare_start(
         (None, Some(r)) => {
             let replay = alang_check::replay(&st.cb, &r.property, r.implementation.as_deref())?;
             // The trial's limits, but eval's budget (the replay is paused, not a trial).
-            let config = session_config(p, seed, replay.config.clone());
+            let config = session_config(p, seed, replay.config.clone(), st.allow_net);
             let maps = Maps::build(&st.cb, &replay.prog, None);
             let start = Start {
                 prog: replay.prog.clone(),

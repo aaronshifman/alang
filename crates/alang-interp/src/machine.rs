@@ -11,9 +11,9 @@ use alang_lower::{
     Stmt, Term, Var,
 };
 use alang_store::{Hash, NO_NODE};
-use alang_syntax::{INT_MAX, INT_MIN, Lit};
+use alang_syntax::{Diagnostic, INT_MAX, INT_MIN, Lit};
 
-use crate::budget::{Budget, Config, Fault, Site};
+use crate::budget::{Budget, Config, Fault, NetPolicy, Site};
 use crate::code::{Code, CodeTerm};
 use crate::conc::not_sendable;
 use crate::heap::{Heap, Obj, Sock};
@@ -252,6 +252,19 @@ pub fn run_applied(
     (r, m.heap)
 }
 
+/// `run`, with the run's notes (a `net.not_allowed` refusal, N4 plan A20).
+pub(crate) fn run_noted(
+    prog: &Program,
+    io: &mut dyn Io,
+    config: &Config,
+    budget: &mut Budget,
+) -> (Result<Outcome, Fault>, Heap, Vec<Diagnostic>) {
+    let mut m = Machine::new(prog, io, config, budget);
+    let r = m.run_with(&mut NoHook, &|_| Ok(Vec::new()));
+    let notes = m.notes();
+    (r, m.heap, notes)
+}
+
 /// What a debugger sees of a run. Every method is called only when `ACTIVE`, so the ordinary
 /// instance (`NoHook`) costs nothing.
 pub(crate) trait Hook {
@@ -435,6 +448,10 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) max_tasks: usize,
     /// The most sockets open at once (N4 plan A19).
     pub(crate) max_sockets: usize,
+    /// Which hosts the network builtins may reach (N4 plan A20).
+    pub(crate) net: NetPolicy,
+    /// The run's first network refusal (A20): the builtin and the host it was given.
+    pub(crate) net_refused: Option<(&'static str, String)>,
     /// The socket keys some task has parked on and that no wake has cleared yet, in order
     /// (N4 plan A18). Entries may be stale; `schedule` drops them as it meets them.
     pub(crate) sock_keys: BTreeSet<Key>,
@@ -527,6 +544,8 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             live: 0,
             max_tasks: config.max_tasks,
             max_sockets: config.max_sockets,
+            net: config.net,
+            net_refused: None,
             sock_keys: BTreeSet::new(),
             resolve_waits: BTreeSet::new(),
             resolve_delay_ms: config.resolve_delay_ms,
@@ -1985,6 +2004,17 @@ static LIVE_RESOLVERS: std::sync::LazyLock<std::sync::Arc<std::sync::atomic::Ato
 /// the threads a run of hung lookups can pile up.
 const MAX_RESOLVERS: usize = 32;
 
+/// The note on a run's first network refusal (N4 plan A20).
+pub(crate) fn net_not_allowed(prim: &str, host: &str) -> Diagnostic {
+    Diagnostic::new(
+        "net.not_allowed",
+        format!(
+            "`{prim}` was refused for `{host}`: MCP eval and debug sessions reach only loopback"
+        ),
+    )
+    .hint("start the server with `alang serve --allow-net` to reach other hosts")
+}
+
 /// The network builtins (N4). The OS side is `crate::net`; the sockets live in `Heap.socks`.
 impl Machine<'_, '_, '_> {
     fn net_prim(&mut self, p: Prim, a: &[Word]) -> Result<PrimResult, Fault> {
@@ -1992,7 +2022,7 @@ impl Machine<'_, '_, '_> {
         let v = match p {
             NetResolve => {
                 let host = self.str(a[0])?.to_string();
-                let Some(r) = self.resolve(&host) else {
+                let Some(r) = self.resolve_allowed("net-resolve", &host) else {
                     return Ok(self.park_resolve("net-resolve"));
                 };
                 let r = r.map(|ips| {
@@ -2007,7 +2037,7 @@ impl Machine<'_, '_, '_> {
             TcpListen => {
                 let host = self.str(a[0])?.to_string();
                 let port = self.port(a[1])?;
-                let ips = match self.resolve(&host) {
+                let ips = match self.resolve_allowed("tcp-listen", &host) {
                     None => return Ok(self.park_resolve("tcp-listen")),
                     Some(Ok(ips)) => ips,
                     Some(Err(e)) => return Ok(PrimResult::Yield(self.net_result(Err(e)))),
@@ -2189,7 +2219,8 @@ impl Machine<'_, '_, '_> {
                     }
                 }
             }
-            None => match self.resolve(&host) {
+            // The first attempt; later ones (above) try the addresses left, unresolved again.
+            None => match self.resolve_allowed("tcp-connect", &host) {
                 None => return Ok(self.park_resolve("tcp-connect")),
                 Some(Ok(ips)) => {
                     // Reversed: the next address to try is last.
@@ -2296,6 +2327,42 @@ impl Machine<'_, '_, '_> {
         }
         self.task_mut().resolving = Some(Resolving::Running { rx, got: None });
         None
+    }
+
+    /// `resolve`, filtered by the run's policy (plan A20) once the result has arrived:
+    /// `net-resolve` keeps the allowed addresses, `tcp-connect` tries only those, and
+    /// `tcp-listen` binds the first address only if it is allowed. Nothing allowed is
+    /// `NotAllowed` (a resolution failure stays `HostNotFound`), and the run's first refusal is
+    /// recorded for its note. IP literals are filtered the same way.
+    fn resolve_allowed(
+        &mut self,
+        prim: &'static str,
+        host: &str,
+    ) -> Option<Result<Vec<std::net::IpAddr>, NetErr>> {
+        let r = self.resolve(host)?;
+        if self.net == NetPolicy::Open {
+            return Some(r);
+        }
+        Some(r.and_then(|mut ips| {
+            if prim == "tcp-listen" {
+                ips.truncate(1);
+            }
+            ips.retain(|&ip| net::is_loopback(ip));
+            if ips.is_empty() {
+                self.net_refused
+                    .get_or_insert_with(|| (prim, host.to_string()));
+                return Err(NetErr::NotAllowed);
+            }
+            Ok(ips)
+        }))
+    }
+
+    /// The run's notes: its first network refusal (plan A20), if any.
+    pub(crate) fn notes(&self) -> Vec<Diagnostic> {
+        self.net_refused
+            .iter()
+            .map(|(prim, host)| net_not_allowed(prim, host))
+            .collect()
     }
 
     /// Parks the current task until its resolution's result arrives (`resolve`).

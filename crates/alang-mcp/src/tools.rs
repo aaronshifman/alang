@@ -12,7 +12,9 @@ use alang_check::adequacy::AdequacyConfig;
 use alang_check::{
     CheckConfig, CheckResult, Evidence, Proof, ProofStatus, Scope, Seed, Status, UncheckedCaller,
 };
-use alang_interp::{Config, EvalOutcome, Evaluated, Halt, Prepared, expansion, prepare_eval};
+use alang_interp::{
+    Config, EvalOutcome, Evaluated, Halt, NetPolicy, Prepared, expansion, prepare_eval,
+};
 use alang_store::{
     Codebase, HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem,
 };
@@ -1098,6 +1100,7 @@ fn prepare(
     }
     config.real_clock = p.clock == Some(ClockParam::Real);
     config.halt = Some(halt.clone());
+    config.net = net_policy(st.allow_net);
     let prepared = prepare_eval(&st.cb, &p.expr, &config, &mut st.cache)?;
     Ok((prepared, seed))
 }
@@ -1122,6 +1125,16 @@ fn bounded_value(v: &str) -> String {
     )
 }
 
+/// The network policy of MCP `eval` and debug runs (N4 plan A3): loopback only unless the
+/// server runs with `--allow-net`.
+pub(crate) fn net_policy(allow_net: bool) -> NetPolicy {
+    if allow_net {
+        NetPolicy::Open
+    } else {
+        NetPolicy::Loopback
+    }
+}
+
 fn eval_json(e: &Evaluated, seed: Option<u64>) -> Value {
     let mut out = json!({ "type": e.type_text, "stdout": e.stdout });
     if !e.stderr.is_empty() {
@@ -1133,6 +1146,9 @@ fn eval_json(e: &Evaluated, seed: Option<u64>) -> Value {
     }
     if let Some(s) = seed {
         out["seed"] = json!(s.to_string());
+    }
+    if !e.notes.is_empty() {
+        out["notes"] = json!(e.notes);
     }
     out
 }

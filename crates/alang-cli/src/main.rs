@@ -3,7 +3,7 @@
 //! ```text
 //! alang guide
 //! alang migrate <old-file> <new-file>
-//! alang serve  --codebase <file>
+//! alang serve  --codebase <file> [--allow-net]
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use alang_interp::{Config, EvalOutcome, ProcessIo, eval_with};
-use alang_mcp::{Reply, Worker};
+use alang_mcp::{Options, Reply, Worker};
 use alang_store::Kind;
 use alang_syntax::Diagnostic;
 use serde_json::json;
@@ -58,7 +58,7 @@ mod debug;
 const USAGE: &str = "usage:
   alang guide
   alang migrate <old-file> <new-file>
-  alang serve  --codebase <file>
+  alang serve  --codebase <file> [--allow-net]
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
@@ -87,6 +87,10 @@ const USAGE: &str = "usage:
   alang --help
 
 `alang guide` prints the language guide (the MCP server's agent instructions).
+
+`serve` runs the MCP server on stdin and stdout. Its `eval` and debug sessions reach only
+loopback addresses (a refusal is `(Err (NotAllowed))`, with a `net.not_allowed` note);
+`--allow-net` lets them reach any host. The CLI's own `eval` and `debug` are unrestricted.
 
 `alang migrate` copies an image made by an older alang into a new file in the current format,
 by export and import; the old file is left untouched. Properties the effect rules now refuse
@@ -169,6 +173,8 @@ struct Args {
     timeout_ms: Option<u64>,
     /// `--real-clock` was given (`eval` runs on wall time).
     real_clock: bool,
+    /// `--allow-net` was given (`serve`'s eval and debug sessions reach any host).
+    allow_net: bool,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -203,6 +209,7 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--exhaustive" if flags => a.exhaustive = true,
             "--prove" if flags => a.prove = true,
             "--real-clock" if flags => a.real_clock = true,
+            "--allow-net" if flags => a.allow_net = true,
             "-o" if flags => a.out = Some(value(arg)?.into()),
             "--trials" if flags => {
                 let v = value(arg)?;
@@ -270,8 +277,14 @@ fn fail(ds: &[Diagnostic]) -> ExitCode {
     }
 }
 
+/// Opens a worker for a CLI command. The CLI's runs (`debug` goes through the MCP tools) reach
+/// any host: only the server's are held to loopback (N4 plan A3).
 fn open(codebase: PathBuf) -> Result<Worker, ExitCode> {
-    Worker::open(codebase).map_err(|d| fail(&[d]))
+    let opts = Options {
+        allow_net: true,
+        ..Default::default()
+    };
+    Worker::open_with(codebase, opts).map_err(|d| fail(&[d]))
 }
 
 /// Opens an existing codebase: `eval` and `build` never create one.
@@ -1124,9 +1137,13 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-fn serve(codebase: PathBuf) -> Result<ExitCode, ExitCode> {
+fn serve(codebase: PathBuf, allow_net: bool) -> Result<ExitCode, ExitCode> {
     // Opened here, not in the server, so a refusal keeps its code and hint.
-    let worker = Worker::open(codebase).map_err(|d| fail(&[d]))?;
+    let opts = Options {
+        allow_net,
+        ..Default::default()
+    };
+    let worker = Worker::open_with(codebase, opts).map_err(|d| fail(&[d]))?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1211,6 +1228,9 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     if a.real_clock && cmd != "eval" {
         return Err(usage("only `eval` takes `--real-clock`"));
     }
+    if a.allow_net && cmd != "serve" {
+        return Err(usage("only `serve` takes `--allow-net`"));
+    }
     if cmd == "migrate" {
         if a.codebase.is_some()
             || a.main.is_some()
@@ -1256,7 +1276,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         "serve" => {
             no_extra(&a, 0)?;
             only_codebase(&a)?;
-            serve(codebase)
+            serve(codebase, a.allow_net)
         }
         "define" => {
             no_extra(&a, 1)?;

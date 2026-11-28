@@ -67,9 +67,9 @@ pub(crate) struct Prechecks {
 /// Spec §5 (A11, A12, A20): the precondition warnings of `callers` (each a spec's target name
 /// and its implementation), in order, by solver queries replayed in the interpreter, with
 /// cached rows reused, and the callers that could not be checked. A member under two names is
-/// checked once and reported under each. Runs on the call's STACK thread; stops once
-/// `deadline` passes or the call is halted. Never fails: a store error loses a warning, never
-/// the check.
+/// checked once per name (the memo key holds the name: each name's own requires, A18, apply).
+/// Runs on the call's STACK thread; stops once `deadline` passes or the call is halted. Never
+/// fails: a store error loses a warning, never the check.
 pub(crate) fn preconditions(
     cb: &mut Codebase,
     cx: &EvalContext,

@@ -504,9 +504,10 @@ pub struct CheckParams {
     /// first-order Int/Bool/Char/data code, with structural induction. A property that can't
     /// be proved keeps its sampled evidence. Each result then has `proof`: `status` (proved,
     /// refuted, unknown, timeout, not_attempted or no_solver), with `method` (`modular`, with
-    /// `callees` and `by`, when it used callees' proved props), `solver`, `assumptions`
-    /// (assume-total names it rests on) and `reason` where they apply. Calls that may break a
-    /// callee's `requires` get a `spec.precondition` warning.
+    /// `callees`, when it used callees' proved props; then `by` only for an induction, e.g.
+    /// `induction on xs`), `solver`, `assumptions` (assume-total names it rests on) and
+    /// `reason` where they apply. Calls in the implementation of each spec being checked that
+    /// may break a callee's `requires` get a `spec.precondition` warning.
     /// `not_attempted`: `reason` names the first construct outside the fragment; `unknown`: the
     /// solver could not decide; `timeout`: out of time (`cancelled` when halted). A
     /// `check.smt_mismatch` warning is an alang bug: the sampled evidence stands. A proof is

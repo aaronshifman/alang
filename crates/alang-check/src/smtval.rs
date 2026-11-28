@@ -2,6 +2,7 @@
 //! shrunk and shown like any other input.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use alang_smt::SVal;
 use alang_store::{EvalContext, Hash};
@@ -38,10 +39,10 @@ impl CtorNames {
                 continue;
             };
             match names.entry((ty, index)) {
-                std::collections::hash_map::Entry::Vacant(e) => {
+                Entry::Vacant(e) => {
                     e.insert(name.to_string());
                 }
-                std::collections::hash_map::Entry::Occupied(mut e) => {
+                Entry::Occupied(mut e) => {
                     if visibility(name) < visibility(e.get()) {
                         e.insert(name.to_string());
                     }
@@ -50,22 +51,7 @@ impl CtorNames {
         }
         CtorNames { names }
     }
-}
 
-/// How visible a constructor's full name is, smaller first: a name outside libraries before
-/// one under `lib.`, a public one before one with an `internal` segment, fewer namespace
-/// segments first, then the name itself (so the choice never depends on iteration order).
-fn visibility(name: &str) -> (bool, bool, usize, &str) {
-    let segments: Vec<&str> = name.split('.').collect();
-    (
-        name.starts_with("lib."),
-        segments.contains(&"internal"),
-        segments.len(),
-        name,
-    )
-}
-
-impl CtorNames {
     /// `v` as a `Val`, naming constructors as the environment does (as `Harness` maps them).
     /// Fails for a constructor the environment does not name. Iterative, so a deep value
     /// cannot overflow the stack here.
@@ -101,6 +87,18 @@ impl CtorNames {
         done.pop()
             .ok_or_else(|| "internal: nothing was converted".into())
     }
+}
+
+/// How visible a constructor's full name is, smaller first: a name outside libraries before
+/// one under `lib.`, a public one before one with an `internal` segment, fewer namespace
+/// segments first, then the name itself (so the choice never depends on iteration order).
+fn visibility(name: &str) -> (bool, bool, usize, &str) {
+    (
+        name.starts_with("lib."),
+        name.split('.').any(|s| s == "internal"),
+        name.split('.').count(),
+        name,
+    )
 }
 
 #[cfg(test)]

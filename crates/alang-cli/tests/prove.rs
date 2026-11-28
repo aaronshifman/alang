@@ -207,8 +207,9 @@ fn prove_prints_a_modular_proof_and_precondition_warnings() {
         return;
     };
     let (dir, db) = modular_codebase("modular");
-    // Prove append, then rev through it, in process with generous budgets, so the test never
-    // depends on the solver's speed; the CLI's `--prove` then reuses the cached modular proof.
+    // Prove append, then rev through it, and check back's call site, in process with generous
+    // budgets, so the test never depends on the solver's speed: the CLI's `--prove` then reuses
+    // the cached modular proof and the cached precondition row.
     let path = PathBuf::from(&db);
     alang_smt::on_stack(move || {
         let mut cb = alang_store::Codebase::open(&path).unwrap();
@@ -221,7 +222,7 @@ fn prove_prints_a_modular_proof_and_precondition_warnings() {
             }),
             ..alang_check::CheckConfig::default()
         };
-        for name in ["append", "rev"] {
+        for name in ["append", "rev", "back"] {
             let rs =
                 alang_check::check(&mut cb, &alang_check::Scope::Named(name.into()), &cfg).unwrap();
             assert!(rs[0].status_text().starts_with("passed (proved"), "{rs:?}");

@@ -1609,7 +1609,7 @@ fn checking_a_requires_row_says_it_is_a_precondition() {
         assert_eq!(d.code, "check.not_a_property", "{input}: {}", d.message);
         assert!(d.message.contains("`length/small`"), "{}", d.message);
         assert!(d.message.contains("precondition"), "{}", d.message);
-        assert!(d.message.contains("prove:true"), "{}", d.message);
+        assert!(d.message.contains("prove: true"), "{}", d.message);
         let hint = d.hint.as_deref().unwrap_or_default();
         assert!(hint.contains("`check length`"), "{hint}");
     }

@@ -229,9 +229,9 @@ without running the solver, and `check --prove` without proving it again, unless
 a different one. A change to anything the property reaches gives it a new hash, so it is
 sampled afresh and has no proof (a modular proof can come back: see below). `unassume`, a stale
 assumption or a new encoding version (an alang upgrade) drops the proof without re-running
-anything: the property falls back to its cached sampled (or exhaustive) evidence. `unknown`, `timeout`, `not_attempted`, mismatches and
-`no_solver` are never cached. Proofs live only in the image's cache: `export` doesn't write
-them, so an imported image is proved again.
+anything: the property falls back to its cached sampled (or exhaustive) evidence. `unknown`,
+`timeout`, `not_attempted`, mismatches and `no_solver` are never cached. Proofs live only in the
+image's cache: `export` doesn't write them, so an imported image is proved again.
 
 **Requires rows.** A spec can state a precondition next to its properties:
 
@@ -276,18 +276,25 @@ without the solver. Changing a callee's props, proving one more of them (a new a
 callee or withdrawing an assumption a callee's proof rests on gives a new query, so the caller
 needs `--prove` again.
 
-**Call-site checks.** With `--prove` (MCP `prove: true`) only, each call in a checked
-definition's own body to a callee with requires rows is checked: the solver looks for an input
-that reaches the call with a requires row false, and the model is replayed in the interpreter.
-A confirmed call is a `spec.precondition` warning on the caller's result, never an error:
-`back/any: passed (proved); warning spec.precondition: `back` calls `pred` at back/body/fn-body
-with (-4611686018427387903), which `pred/pos` rejects`. The caller's own requires rows are assumed
-(its callers must ensure them). A model the replay doesn't confirm is a `check.smt_mismatch`
-warning instead. Results are cached by the caller and its callees' requires rows. Callers are the
-definitions of the specs being checked; laws and definitions without a spec are not checked. A
-caller whose calls couldn't be checked (outside the fragment, or undecided) is named in one
-`check.preconditions_unchecked` note (info), e.g. `note check.preconditions_unchecked: `shout`
-(uses String in shout)`.
+**Call-site checks.** With `--prove` (MCP `prove: true`) only, each call in the implementation
+of each spec being checked to a callee with requires rows is checked: the solver looks for an
+input that reaches the call with a requires row false, and the model is replayed in the
+interpreter. A confirmed call is a `spec.precondition` warning on the caller's result, never an
+error:
+
+```
+back/any: passed (proved); warning spec.precondition: `back` calls `pred` at back/body/fn-body with (-4611686018427387903), which `pred/pos` rejects
+```
+
+The caller's own requires rows are assumed (its callers must ensure them). A model the replay
+doesn't confirm is a `check.smt_mismatch` warning instead. Results are cached by the caller and
+its callees' requires rows. Laws and definitions without a spec are not callers. A caller whose
+calls couldn't be checked (outside the fragment, or undecided) is named in one
+`check.preconditions_unchecked` note (info):
+
+```
+note check.preconditions_unchecked: `shout` (uses String in shout)
+```
 
 ## Locks
 

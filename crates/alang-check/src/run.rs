@@ -388,44 +388,66 @@ fn select(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
     Ok(chosen)
 }
 
-/// Why `name`, which selects no property, cannot be checked, when it is a requires row
-/// (`check.not_a_property`, V6 A16) or a spec with only requires rows (`store.not_found`, with
-/// that said); `None` otherwise. Shared by `check`, adequacy and replay.
-pub(crate) fn not_a_property(cb: &Codebase, name: &str) -> Result<Option<Diagnostic>, Diagnostic> {
-    let props_hint = |target: &str| -> Result<String, Diagnostic> {
-        Ok(if cb.spec_props(target)?.is_empty() {
-            format!(
-                "`{target}`'s spec has no props yet: add a (prop NAME (fn (args) BOOL)) row with `update`"
-            )
-        } else {
-            format!("check the spec's props, e.g. `check {target}`")
-        })
+/// The hint for a spec's requires rows: check its props, or, when it has none, add one.
+fn props_hint(cb: &Codebase, target: &str) -> Result<String, Diagnostic> {
+    Ok(if cb.spec_props(target)?.is_empty() {
+        format!(
+            "`{target}`'s spec has no props yet: add a (prop NAME (fn (args) BOOL)) row with `update`"
+        )
+    } else {
+        format!("check the spec's props, e.g. `check {target}`")
+    })
+}
+
+/// `check.not_a_property` when `name` is a requires row (`target/RNAME`, V6 A16): a
+/// precondition, not a property. Shared by `check`, adequacy and replay.
+pub(crate) fn requires_row(cb: &Codebase, name: &str) -> Result<Option<Diagnostic>, Diagnostic> {
+    let Some((target, _)) = name.rsplit_once('/') else {
+        return Ok(None);
     };
-    if let Some((target, _)) = name.rsplit_once('/')
-        && cb.requires(target)?.iter().any(|r| r.name == name)
-    {
-        return Ok(Some(
-            Diagnostic::new(
-                "check.not_a_property",
-                format!(
-                    "`{name}` is a requires row of `{target}`'s spec, a precondition, not a property: it filters the inputs `{target}`'s props are checked on, and calls to `{target}` are checked against it at their call sites under `prove:true`"
-                ),
-            )
-            .hint(props_hint(target)?),
-        ));
+    if !cb.requires_names()?.contains(name) {
+        return Ok(None);
     }
-    if !cb.requires(name)?.is_empty() {
-        return Ok(Some(
-            Diagnostic::new(
-                "store.not_found",
-                format!(
-                    "`{name}`'s spec has only requires rows (preconditions), no props to check"
-                ),
-            )
-            .hint(props_hint(name)?),
-        ));
+    Ok(Some(
+        Diagnostic::new(
+            "check.not_a_property",
+            format!(
+                "`{name}` is a requires row of `{target}`'s spec, a precondition, not a property: it filters the inputs of the props that call `{target}` on their own inputs, and calls to `{target}` are checked against it at their call sites with prove (MCP `prove: true`, CLI `--prove`)"
+            ),
+        )
+        .hint(props_hint(cb, target)?),
+    ))
+}
+
+/// `store.not_found`, saying so, when `name` is a target whose spec has only requires rows,
+/// so it has no props to check. Called only once `name` selected no property.
+pub(crate) fn requires_only_spec(
+    cb: &Codebase,
+    name: &str,
+) -> Result<Option<Diagnostic>, Diagnostic> {
+    let has_requires = cb
+        .requires_names()?
+        .iter()
+        .any(|r| r.rsplit_once('/').is_some_and(|(t, _)| t == name));
+    if !has_requires {
+        return Ok(None);
     }
-    Ok(None)
+    Ok(Some(
+        Diagnostic::new(
+            "store.not_found",
+            format!("`{name}`'s spec has only requires rows (preconditions), no props to check"),
+        )
+        .hint(props_hint(cb, name)?),
+    ))
+}
+
+/// Why `name`, which selects no property, cannot be checked: it is a requires row, or a spec
+/// with only requires rows; `None` otherwise.
+pub(crate) fn not_a_property(cb: &Codebase, name: &str) -> Result<Option<Diagnostic>, Diagnostic> {
+    match requires_row(cb, name)? {
+        Some(d) => Ok(Some(d)),
+        None => requires_only_spec(cb, name),
+    }
 }
 
 impl Scope {

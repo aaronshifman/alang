@@ -534,6 +534,37 @@ pub fn check(
     scope: &Scope,
     cfg: &CheckConfig,
 ) -> Result<Vec<CheckResult>, Diagnostic> {
+    check_report(cb, scope, cfg).map(|r| r.results)
+}
+
+/// A caller whose call-site precondition checks (spec §5, V6 A20) could not run or were
+/// undecided, under `prove`: its calls are not checked against their callees' requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncheckedCaller {
+    /// The spec's target (the implementation's name).
+    pub caller: String,
+    /// Why: `uses String in shout`, `possible division by zero at PATH`, an undecided query.
+    pub reason: String,
+}
+
+/// What [`check_report`] gives: [`check`]'s results, and what the call could not say about
+/// them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckReport {
+    pub results: Vec<CheckResult>,
+    /// V6 A20: with `prove` and a solver, the callers with direct calls to callees with
+    /// requires rows whose checks could not run or were undecided, in order. Never a cached or
+    /// site-less caller; empty without `prove` or without a solver.
+    pub unchecked_callers: Vec<UncheckedCaller>,
+}
+
+/// [`check`], with the call-level findings a reply shows beside the results: the callers
+/// whose precondition checks could not run (V6 A20, `check.preconditions_unchecked`).
+pub fn check_report(
+    cb: &mut Codebase,
+    scope: &Scope,
+    cfg: &CheckConfig,
+) -> Result<CheckReport, Diagnostic> {
     match &cfg.prove {
         None if cb.has_modular_proofs()? => {
             alang_smt::on_stack(move || check_with(cb, scope, cfg, None))
@@ -552,7 +583,7 @@ fn check_with(
     scope: &Scope,
     cfg: &CheckConfig,
     prover: Option<Prover>,
-) -> Result<Vec<CheckResult>, Diagnostic> {
+) -> Result<CheckReport, Diagnostic> {
     let deadline = Instant::now() + cfg.time;
     let selected = select(cb, scope)?;
     let cx = cb.eval_context()?;
@@ -656,7 +687,9 @@ fn check_with(
     let mut callers: Vec<(String, MemberRef)> = Vec::new();
     let mut report = |out: &mut Vec<CheckResult>, r, p: &PropInfo, imp: Option<MemberRef>| {
         if let (Some(t), Some(m)) = (&p.target, imp)
-            && !callers.iter().any(|(_, c)| *c == m)
+            // By target, not member: equal definitions under two names are one member, and
+            // each target's results get the warnings under its own name (computed once).
+            && !callers.iter().any(|(n, c)| *c == m && n == t)
         {
             callers.push((t.clone(), m));
         }
@@ -745,17 +778,22 @@ fn check_with(
     }
     // Spec §5 (A11): with `prove`, the callers' call sites, each caller's warnings on its
     // first result.
+    let mut unchecked_callers = Vec::new();
     if let Some(pv) = &mut proving
         && !callers.is_empty()
-        && !stopped(deadline, &cfg.trial)
     {
-        for (target, ws) in preconditions(cb, &cx, pv, &callers, cfg, deadline)? {
+        let found = preconditions(cb, &cx, pv, &callers, cfg, deadline);
+        for (target, ws) in found.warnings {
             if let Some(i) = owners.iter().position(|o| o.as_deref() == Some(&target)) {
                 out[i].warnings.extend(ws);
             }
         }
+        unchecked_callers = found.unchecked;
     }
-    Ok(out)
+    Ok(CheckReport {
+        results: out,
+        unchecked_callers,
+    })
 }
 
 /// The cached results for `name` (a spec's definition, a property or a law), without running

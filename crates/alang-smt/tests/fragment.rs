@@ -553,7 +553,15 @@ fn a_definition_has_a_call_site_per_call_in_its_own_body() {
     assert_eq!(p.calls.len(), 1, "{:?}", p.calls);
     let site = &p.calls[0];
     assert_eq!(site.callee, "pred");
-    assert!(site.path.starts_with("two/body/"), "{}", site.path);
+    // Below the name: an equal member under another name shares it.
+    assert!(site.path.starts_with("body/"), "{}", site.path);
+    // `two` has no requires of its own; `pred`'s body is posed under its two (V6 A19).
+    assert!(
+        p.assumes
+            .iter()
+            .all(|(at, _)| at.is_some_and(|f| p.funs[f].display == "pred"))
+    );
+    assert_eq!(p.assumes.len(), 2, "{:?}", p.assumes);
     assert_eq!(site.args, vec![MTy::Int]);
     let rows: Vec<&str> = site.requires.iter().map(|(r, _)| r.as_str()).collect();
     assert_eq!(rows, ["pos", "small"]);

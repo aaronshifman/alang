@@ -75,6 +75,7 @@ pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
             };
             let mut script = e.opaque_decls.clone();
             declare(&mut script, e, fun, params);
+            assume(&mut script, p, e, fun);
             let z = reaches(
                 e,
                 fun,
@@ -117,6 +118,7 @@ pub fn precondition(p: &Program, e: &Encoded, site: CallSiteId, row: usize) -> Q
     let (_, row_fun) = call.requires[row];
     let mut script = e.decls.clone();
     declare(&mut script, e, None, &p.params);
+    assume(&mut script, p, e, None);
     let ws: Vec<String> = (0..call.args.len())
         .map(|i| symbol(&format!("w{i}")))
         .collect();
@@ -150,6 +152,22 @@ pub fn precondition(p: &Program, e: &Encoded, site: CallSiteId, row: usize) -> Q
     let mut values = inputs(e);
     values.extend(ws);
     Query { script, values }
+}
+
+/// Asserts each requires row `p` assumes of body `fun` (V6 A18, A19) on its parameters.
+fn assume(script: &mut String, p: &Program, e: &Encoded, fun: Option<FunId>) {
+    let n = match fun {
+        Some(f) => p.funs[f].params.len(),
+        None => p.params.len(),
+    };
+    for (_, row) in p.assumes.iter().filter(|(at, _)| *at == fun) {
+        let args = (0..n).rev().map(|i| MExpr::Var(i as u32)).collect();
+        let _ = writeln!(
+            script,
+            "(assert {})",
+            e.printer(fun).expr(&MExpr::Call(*row, args))
+        );
+    }
 }
 
 /// Declares `fun`'s parameters (of types `params`) and asserts each one's validity (A10).

@@ -145,3 +145,32 @@ fn prove_usage_errors_are_status_2() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// V6 A20: a caller whose call-site checks could not run gets a `note` line.
+#[test]
+fn prove_notes_callers_whose_preconditions_are_unchecked() {
+    let Some(_) = alang_smt::test_solver() else {
+        return;
+    };
+    let (dir, db) = codebase("preconditions");
+    let src = dir.join("shout.alang");
+    std::fs::write(
+        &src,
+        "(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))
+(def shout (fn (s n) (if (eq (string-length s) 0) (pred n) n)))
+(spec shout : (-> String Int Int) (prop any (fn (s n) (eq (shout s n) (shout s n)))))",
+    )
+    .unwrap();
+    let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()], None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = alang(&["check", "--codebase", &db, "--prove", "shout"], None);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.lines()
+            .any(|l| l == "note check.preconditions_unchecked: `shout` (uses String in shout)"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -296,3 +296,193 @@ fn a_model_replay_does_not_confirm_is_a_mismatch() {
     // Unsabotaged, the call is safe.
     assert!(warnings(&prove_all(&mut c, "skewed"), "spec.precondition").is_empty());
 }
+
+fn report(c: &mut Codebase, scope: Scope, prove: ProveConfig) -> alang_check::CheckReport {
+    let cfg = CheckConfig {
+        time: Duration::from_secs(120),
+        prove: Some(prove),
+        ..Default::default()
+    };
+    alang_check::check_report(c, &scope, &cfg).unwrap()
+}
+
+fn unchecked(r: &alang_check::CheckReport) -> Vec<&str> {
+    r.unchecked_callers
+        .iter()
+        .map(|u| u.caller.as_str())
+        .collect()
+}
+
+#[test]
+fn equal_callers_and_renames_are_named_as_they_are_now() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // `back2` has `back`'s body, so they are one member: one cached row, two names.
+    let mut c = cb(&format!(
+        "{LIB}\n{BACK}
+(def back2 (fn (n) (pred n)))
+(spec back2 : (-> Int Int) (prop also (fn (n) (eq (back2 n) (back2 n)))))"
+    ));
+    let ws = warnings(&prove_all(&mut c, "back"), "spec.precondition");
+    assert!(
+        ws[0].starts_with("`back` calls `pred` at back/body"),
+        "{ws:?}"
+    );
+    let ws = warnings(&prove_all(&mut c, "back2"), "spec.precondition");
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(
+        ws[0].starts_with("`back2` calls `pred` at back2/body"),
+        "{ws:?}"
+    );
+    // Checked together, each target's first result has its own.
+    let rs = report(&mut c, Scope::All, cfg()).results;
+    let on = |prop: &str| -> Vec<String> {
+        rs.iter()
+            .find(|r| r.property == prop)
+            .unwrap()
+            .warnings
+            .iter()
+            .filter(|w| w.code == "spec.precondition")
+            .map(|w| w.message.clone())
+            .collect()
+    };
+    assert!(on("back/any")[0].starts_with("`back` calls"), "{rs:?}");
+    assert!(on("back2/also")[0].starts_with("`back2` calls"), "{rs:?}");
+    // Renames: the cached row is shown with today's names.
+    c.rename(alang_store::Kind::Term, "back2", "back3").unwrap();
+    c.rename(alang_store::Kind::Term, "pred", "dec").unwrap();
+    let ws = warnings(
+        &check_with(&mut c, "back3", Some(slow())),
+        "spec.precondition",
+    );
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(
+        ws[0].starts_with("`back3` calls `dec` at back3/body")
+            && ws[0].ends_with("`dec/pos` rejects"),
+        "{ws:?}"
+    );
+}
+
+#[test]
+fn a_caller_may_assume_its_own_requires() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // A18: `back`'s own callers must give it a positive `n`, so its call is fine.
+    let mut c = cb(&format!(
+        "{LIB}
+(def back (fn (n) (pred n)))
+(spec back : (-> Int Int) (requires pos (fn (n) (> n 0))) (prop any (fn (n) (eq (back n) (back n)))))"
+    ));
+    let r = report(&mut c, Scope::Named("back".into()), cfg());
+    assert!(
+        warnings(&r.results, "spec.precondition").is_empty(),
+        "{:?}",
+        r.results
+    );
+    assert!(
+        warnings(&r.results, "check.smt_mismatch").is_empty(),
+        "{:?}",
+        r.results
+    );
+    assert!(r.unchecked_callers.is_empty(), "{:?}", r.unchecked_callers);
+    assert_eq!(c.cache_rows().unwrap().preconditions.len(), 1);
+}
+
+#[test]
+fn a_callees_division_is_safe_under_its_requires() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // A19: `recip` divides by its input, which its requires keeps nonzero.
+    let mut c = cb("(def recip (fn (n) (/ 100 n)))
+(spec recip : (-> Int Int) (requires nz (fn (n) (not (eq n 0)))))
+(def bad (fn (n) (recip n)))
+(spec bad : (-> Int Int) (prop any (fn (n) (eq n n))))
+(def good (fn (n) (if (eq n 0) 0 (recip n))))
+(spec good : (-> Int Int) (prop any (fn (n) (eq (good n) (good n)))))");
+    let r = report(&mut c, Scope::Named("bad".into()), cfg());
+    let ws = warnings(&r.results, "spec.precondition");
+    assert_eq!(ws.len(), 1, "{:?} {:?}", r.results, r.unchecked_callers);
+    assert!(
+        ws[0].starts_with("`bad` calls `recip` at bad/body") && ws[0].contains("with (0)"),
+        "{ws:?}"
+    );
+    let r = report(&mut c, Scope::Named("good".into()), cfg());
+    assert!(
+        warnings(&r.results, "spec.precondition").is_empty(),
+        "{:?}",
+        r.results
+    );
+    assert!(r.unchecked_callers.is_empty(), "{:?}", r.unchecked_callers);
+}
+
+#[test]
+fn a_replay_out_of_budget_is_undecided() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!("{LIB}\n{BACK}"));
+    let cfg = CheckConfig {
+        time: Duration::from_secs(120),
+        prove: Some(cfg()),
+        trial: alang_interp::Config {
+            max_steps: 1,
+            ..CheckConfig::default().trial
+        },
+        ..Default::default()
+    };
+    let r = alang_check::check_report(&mut c, &Scope::Named("back".into()), &cfg).unwrap();
+    assert!(
+        warnings(&r.results, "spec.precondition").is_empty(),
+        "{:?}",
+        r.results
+    );
+    assert!(
+        warnings(&r.results, "check.smt_mismatch").is_empty(),
+        "{:?}",
+        r.results
+    );
+    assert!(c.cache_rows().unwrap().preconditions.is_empty());
+    assert_eq!(unchecked(&r), ["back"], "{:?}", r.unchecked_callers);
+}
+
+#[test]
+fn callers_that_could_not_be_checked_are_reported() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // `shout` calls `pred` but uses a String: outside the fragment, so unchecked. `len` uses
+    // one too but calls no callee with requires; `safe` is checked.
+    let mut c = cb(&format!(
+        "{LIB}
+(def shout (fn (s n) (if (eq (string-length s) 0) (pred n) n)))
+(spec shout : (-> String Int Int) (prop any (fn (s n) (eq (shout s n) (shout s n)))))
+(def len (fn (s) (string-length s)))
+(spec len : (-> String Int) (prop any (fn (s) (eq (len s) (len s)))))
+(def safe (fn (n) (if (> n 0) (pred n) 0)))
+(spec safe : (-> Int Int) (prop any (fn (n) (eq (safe n) (safe n)))))"
+    ));
+    let r = report(&mut c, Scope::All, cfg());
+    assert_eq!(unchecked(&r), ["shout"], "{:?}", r.unchecked_callers);
+    assert!(
+        r.unchecked_callers[0].reason.contains("String"),
+        "{:?}",
+        r.unchecked_callers
+    );
+    // Never without a solver: `check.no_solver` says it.
+    let none = ProveConfig {
+        solver: Some("none".into()),
+        ..cfg()
+    };
+    let r = report(&mut c, Scope::All, none);
+    assert!(r.unchecked_callers.is_empty(), "{:?}", r.unchecked_callers);
+    // Nor for a cached caller: `safe`'s row is used.
+    let r = report(&mut c, Scope::Named("safe".into()), slow());
+    assert!(r.unchecked_callers.is_empty(), "{:?}", r.unchecked_callers);
+    // An undecided query is reported.
+    let mut c = cb(&format!("{LIB}\n{BACK}"));
+    let r = report(&mut c, Scope::Named("back".into()), slow());
+    assert_eq!(unchecked(&r), ["back"], "{:?}", r.unchecked_callers);
+}

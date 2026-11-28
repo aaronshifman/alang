@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use alang_check::adequacy::AdequacyConfig;
 
-use alang_check::{CheckConfig, CheckResult, Evidence, Proof, ProofStatus, Scope, Seed, Status};
+use alang_check::{
+    CheckConfig, CheckResult, Evidence, Proof, ProofStatus, Scope, Seed, Status, UncheckedCaller,
+};
 use alang_interp::{Config, EvalOutcome, Evaluated, Halt, Prepared, expansion, prepare_eval};
 use alang_store::{
     Codebase, HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem,
@@ -683,6 +685,32 @@ fn no_solver_note(rs: &[CheckResult]) -> Option<Value> {
     Some(v)
 }
 
+/// The call-level `check.preconditions_unchecked` note (info, V6 A20): the callers whose
+/// call-site precondition checks could not run or were undecided, each with why.
+fn preconditions_note(unchecked: &[UncheckedCaller]) -> Option<Value> {
+    if unchecked.is_empty() {
+        return None;
+    }
+    let d = Diagnostic::new("check.preconditions_unchecked", preconditions_text(unchecked))
+        .hint("these calls were not checked against their callees' requires rows; keep their inputs within them by hand, or move the call into a function the solver can follow");
+    let mut v = json!(d);
+    v["severity"] = json!("info");
+    Some(v)
+}
+
+/// The note's message: `could not check the calls to callees with requires in `shout` (uses
+/// String in shout); …`.
+fn preconditions_text(unchecked: &[UncheckedCaller]) -> String {
+    let each: Vec<String> = unchecked
+        .iter()
+        .map(|u| format!("`{}` ({})", u.caller, u.reason))
+        .collect();
+    format!(
+        "could not check the calls to callees with requires rows in {}",
+        each.join("; ")
+    )
+}
+
 /// What a `check` call runs: its validated parameters.
 enum CheckJob {
     Props {
@@ -783,10 +811,11 @@ impl CheckJob {
     fn run(&self, cb: &mut Codebase) -> (Reply, Option<&'static str>) {
         match self {
             CheckJob::Props { scope, cfg } => {
-                let rs = match alang_check::check(cb, scope, cfg) {
-                    Ok(rs) => rs,
+                let report = match alang_check::check_report(cb, scope, cfg) {
+                    Ok(r) => r,
                     Err(d) => return (Err(one(d)), None),
                 };
+                let rs = report.results;
                 // An unchecked result without a fault is one the deadline or the halt cut short.
                 let cut = if rs
                     .iter()
@@ -822,8 +851,12 @@ impl CheckJob {
                         "drifted": rs.iter().filter(|r| r.drifted).map(|r| r.property.clone()).collect::<Vec<_>>(),
                     },
                 });
-                if let Some(note) = no_solver_note(&rs) {
-                    out["notes"] = json!([note]);
+                let notes: Vec<Value> = no_solver_note(&rs)
+                    .into_iter()
+                    .chain(preconditions_note(&report.unchecked_callers))
+                    .collect();
+                if !notes.is_empty() {
+                    out["notes"] = json!(notes);
                 }
                 (Ok(out), cut)
             }

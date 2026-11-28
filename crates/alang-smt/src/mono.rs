@@ -165,8 +165,9 @@ pub struct Axiom {
 /// precondition query per row asks about.
 #[derive(Debug, Clone)]
 pub struct CallSite {
-    /// The call's AST path (`back/body/fn-body`), or the definition's name when it has no
-    /// source map.
+    /// The call's AST path below the definition's name (`body/fn-body` for
+    /// `back/body/fn-body`), so that it reads right under any name the member has; empty when
+    /// it has no source map.
     pub path: String,
     /// The call's node in the definition's stored body (its `NodeId`, preorder).
     pub node: NodeId,
@@ -199,6 +200,10 @@ pub struct Program {
     /// The checked call sites of a [`definition`]'s own body (V6 A12), in walk order; empty
     /// for a property.
     pub calls: Vec<CallSite>,
+    /// Requires rows a [`definition`]'s obligations and queries assume (V6 A18, A19): `(body,
+    /// row instance)`, the row applied to that body's parameters; `None` is the definition's own
+    /// body (its own requires), `Some(f)` a callee's (the callee's). Empty for a property.
+    pub assumes: Vec<(Option<FunId>, FunId)>,
 }
 
 /// Why a property is not attempted: the reason text, e.g. `uses String in lib.std.string.split`.
@@ -320,6 +325,8 @@ pub fn definition(
         params.push(t);
         e = body;
     }
+    // V6 A18: the definition's callers must meet its own requires.
+    m.assume_requires(member, None, &params, name)?;
     let (body, ret) = m.expr(&mut b, e, &mut scope)?;
     m.sort(&ret, name)?;
     m.reached.entry(member).or_default().extend(b.callees);
@@ -535,11 +542,12 @@ struct Mono<'a, 'p> {
     effects_done: HashSet<MemberRef>,
     /// Each member's reached callees in other groups.
     reached: HashMap<MemberRef, Vec<MemberRef>>,
-    /// Abstract nothing (V6 A12: a definition's program inlines every callee).
+    /// A definition's program (V6 A12): abstract nothing, and assume callees' requires (A19).
     inline_only: bool,
     /// Each callee's requires rows, as `specs` gave them, asked once per callee.
     requires: HashMap<MemberRef, Vec<(String, MemberRef)>>,
     calls: Vec<CallSite>,
+    assumes: Vec<(Option<FunId>, FunId)>,
 }
 
 impl<'a, 'p> Mono<'a, 'p> {
@@ -576,6 +584,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             inline_only: false,
             requires: HashMap::new(),
             calls: Vec::new(),
+            assumes: Vec::new(),
         })
     }
 
@@ -832,6 +841,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             axioms: self.axioms,
             abstracted,
             calls: self.calls,
+            assumes: self.assumes,
         })
     }
 
@@ -859,6 +869,11 @@ impl<'a, 'p> Mono<'a, 'p> {
         }
         self.funs[f].body = body;
         self.reached.entry(m).or_default().extend(b.callees);
+        // V6 A19: in a definition's program, a callee's divisions are posed under its requires.
+        if self.inline_only {
+            let params = self.funs[f].params.clone();
+            self.assume_requires(m, Some(f), &params, &who)?;
+        }
         Ok(())
     }
 
@@ -1610,9 +1625,10 @@ impl<'a, 'p> Mono<'a, 'p> {
         Ok(f)
     }
 
-    /// `node`'s `NodeId` in the body being walked, and its short AST path and source text when
-    /// the member has a source map. None for a closed expression's body.
-    fn locate(&mut self, b: &mut Body, node: &HCore) -> Option<(NodeId, Option<(String, String)>)> {
+    /// `node`'s `NodeId` in the body being walked, and its short AST path, its source text and
+    /// the source map's name when the member has a source map. None for a closed expression's
+    /// body.
+    fn locate(&mut self, b: &mut Body, node: &HCore) -> Option<(NodeId, Option<Located>)> {
         let m = b.member?;
         let (nodes, map) = b.located.get_or_insert_with(|| {
             let nodes = b
@@ -1626,10 +1642,11 @@ impl<'a, 'p> Mono<'a, 'p> {
         });
         let n = *nodes.get(&(node as *const HCore))?;
         let at = match map {
-            Some(map) if (n as usize) < map.len() => Some((
-                short_path(map.name(), &map.path(n).to_string()),
-                map.text(n),
-            )),
+            Some(map) if (n as usize) < map.len() => Some(Located {
+                path: short_path(map.name(), &map.path(n).to_string()),
+                text: map.text(n),
+                name: map.name().to_string(),
+            }),
             _ => None,
         };
         Some((n, at))
@@ -1638,7 +1655,7 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// Records a division site at `node` of the body being walked (A1).
     fn site(&mut self, b: &mut Body, node: &HCore) -> SiteId {
         let path = match self.locate(b, node) {
-            Some((_, Some((path, text)))) => format!("{path}: {text}"),
+            Some((_, Some(l))) => format!("{}: {}", l.path, l.text),
             _ => b.who.clone(),
         };
         self.sites.push(Site {
@@ -1649,9 +1666,62 @@ impl<'a, 'p> Mono<'a, 'p> {
         self.sites.len() - 1
     }
 
+    /// `m`'s requires rows, as `specs` gives them, asked once per member.
+    fn rows_of(&mut self, m: MemberRef) -> Vec<(String, MemberRef)> {
+        if let Some(rows) = self.requires.get(&m) {
+            return rows.clone();
+        }
+        let rows = self.specs.requires(m);
+        self.requires.insert(m, rows.clone());
+        rows
+    }
+
+    /// Requires row `rm`'s function instance at arguments of types `args` (V6 A12): its type
+    /// variables bound by them, any left at `Unit`; `who` names the body in reasons.
+    fn row_instance(&mut self, rm: MemberRef, args: &[MTy], who: &str) -> R<FunId> {
+        let (g, i) = self.def(rm)?;
+        let def = &g[i];
+        if arity(&def.body) != args.len() {
+            return Err(cannot_follow(who));
+        }
+        let mut binds = vec![None; def.scheme.first_order.len()];
+        let mut t = &def.scheme.ty;
+        for a in args {
+            let HTy::Fun(p, _, r) = t else {
+                return Err(cannot_follow(who));
+            };
+            if !self.unify(p, a, &mut binds, None, who)? {
+                return Err(cannot_follow(who));
+            }
+            t = r;
+        }
+        let inst = binds.into_iter().map(|t| t.unwrap_or(MTy::Unit)).collect();
+        let f = self.instance(rm, def, inst, false)?;
+        if self.funs[f].params != args || self.funs[f].ret != MTy::Bool {
+            return Err(cannot_follow(who));
+        }
+        Ok(f)
+    }
+
+    /// Registers member `m`'s requires rows as assumptions of body `fun` (None: the
+    /// definition's own), whose parameters have types `params` (V6 A18, A19).
+    fn assume_requires(
+        &mut self,
+        m: MemberRef,
+        fun: Option<FunId>,
+        params: &[MTy],
+        who: &str,
+    ) -> R<()> {
+        for (_, rm) in self.rows_of(m) {
+            let f = self.row_instance(rm, params, who)?;
+            self.assumes.push((fun, f));
+        }
+        Ok(())
+    }
+
     /// The call site (V6 A12) of the call `node` of `m`, with arguments of types `args`, in a
     /// definition's own body: recorded when `m` has requires rows (each row's instance
-    /// registered, its type variables bound by the arguments' types, any left at `Unit`).
+    /// registered at the arguments' types).
     fn call_site(
         &mut self,
         b: &mut Body,
@@ -1659,48 +1729,30 @@ impl<'a, 'p> Mono<'a, 'p> {
         m: MemberRef,
         args: &[MTy],
     ) -> R<Option<CallSiteId>> {
-        let rows = match self.requires.get(&m) {
-            Some(rows) => rows.clone(),
-            None => {
-                let rows = self.specs.requires(m);
-                self.requires.insert(m, rows.clone());
-                rows
-            }
-        };
+        let rows = self.rows_of(m);
         if rows.is_empty() {
             return Ok(None);
         }
         let Some((at, located)) = self.locate(b, node) else {
+            debug_assert!(false, "a call in {} is not in its body", b.who);
             return Ok(None);
         };
         let mut requires = Vec::with_capacity(rows.len());
         for (row, rm) in rows {
-            let (g, i) = self.def(rm)?;
-            let def = &g[i];
-            if arity(&def.body) != args.len() {
-                return Err(cannot_follow(&b.who));
-            }
-            let mut binds = vec![None; def.scheme.first_order.len()];
-            let mut t = &def.scheme.ty;
-            for a in args {
-                let HTy::Fun(p, _, r) = t else {
-                    return Err(cannot_follow(&b.who));
-                };
-                if !self.unify(p, a, &mut binds, None, &b.who)? {
-                    return Err(cannot_follow(&b.who));
-                }
-                t = r;
-            }
-            let inst = binds.into_iter().map(|t| t.unwrap_or(MTy::Unit)).collect();
-            let f = self.instance(rm, def, inst, false)?;
-            if self.funs[f].params != args || self.funs[f].ret != MTy::Bool {
-                return Err(cannot_follow(&b.who));
-            }
-            requires.push((row, f));
+            requires.push((row, self.row_instance(rm, args, &b.who)?));
         }
         let callee = self.term_name(m)?;
+        // Below the member's name, which an equal member under another name shares.
+        let path = located
+            .map(|l| {
+                l.path
+                    .strip_prefix(l.name.as_str())
+                    .map_or(l.path.as_str(), |r| r.trim_start_matches('/'))
+                    .to_string()
+            })
+            .unwrap_or_default();
         self.calls.push(CallSite {
-            path: located.map_or_else(|| b.who.clone(), |(path, _)| path),
+            path,
             node: at,
             callee,
             requires,
@@ -1708,6 +1760,14 @@ impl<'a, 'p> Mono<'a, 'p> {
         });
         Ok(Some(self.calls.len() - 1))
     }
+}
+
+/// Where a node is in its member's source: its short AST path, its source text, and the
+/// source map's name (the start of the path).
+struct Located {
+    path: String,
+    text: String,
+    name: String,
 }
 
 /// Longest site path kept whole; past it, [`short_path`] abbreviates.

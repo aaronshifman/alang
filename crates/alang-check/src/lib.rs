@@ -26,7 +26,10 @@ pub use evidence::Evidence;
 pub use merge::{absorb, prefer_incoming};
 pub use prove::{Proof, ProofStatus, ProveConfig};
 pub use replay::{Replay, replay};
-pub use run::{CheckConfig, CheckResult, Scope, Seed, Status, Warning, cached, cached_all, check};
+pub use run::{
+    CheckConfig, CheckReport, CheckResult, Scope, Seed, Status, UncheckedCaller, Warning, cached,
+    cached_all, check, check_report,
+};
 pub use val::Val;
 
 // Proving runs mono and the encoder on `alang_smt::STACK`-sized threads and the interpreter on

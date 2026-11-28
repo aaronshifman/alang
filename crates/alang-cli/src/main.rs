@@ -477,9 +477,18 @@ fn check(
             time: st.check_budget(cfg.time),
             ..cfg
         };
-        let rs = alang_check::check(&mut st.cb, &scope, &cfg).map_err(|d| vec![d])?;
+        let report = alang_check::check_report(&mut st.cb, &scope, &cfg).map_err(|d| vec![d])?;
+        let rs = &report.results;
         let failed = rs.iter().any(|r| r.status != Status::Passed);
-        Ok(json!({ "lines": rs.iter().map(check_line).collect::<Vec<_>>(), "failed": failed }))
+        let mut lines: Vec<String> = rs.iter().map(check_line).collect();
+        // V6 A20: callers whose call-site precondition checks could not run.
+        lines.extend(report.unchecked_callers.iter().map(|u| {
+            format!(
+                "note check.preconditions_unchecked: `{}` ({})",
+                u.caller, u.reason
+            )
+        }));
+        Ok(json!({ "lines": lines, "failed": failed }))
     });
     let v = r.map_err(|ds| fail(&ds))?;
     for line in v["lines"].as_array().into_iter().flatten() {

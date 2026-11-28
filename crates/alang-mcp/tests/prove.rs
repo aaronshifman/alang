@@ -443,3 +443,50 @@ fn update_never_proves() {
         assert!(c.get("proof").is_none(), "{r}");
     }
 }
+
+#[test]
+fn unchecked_preconditions_are_a_call_level_info_note() {
+    let Some(_) = alang_smt::test_solver() else {
+        return;
+    };
+    // V6 A20: `shout` calls `pred`, whose requires row its String input keeps out of reach of
+    // the solver; `safe` is checked, so only `shout` is named.
+    let f = fx(1);
+    f.call(
+        "define",
+        json!({"source": "(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))
+(def shout (fn (s n) (if (eq (string-length s) 0) (pred n) n)))
+(spec shout : (-> String Int Int) (prop any (fn (s n) (eq (shout s n) (shout s n)))))
+(def safe (fn (n) (if (> n 0) (pred n) 0)))
+(spec safe : (-> Int Int) (prop any (fn (n) (eq (safe n) (safe n)))))"}),
+    )
+    .unwrap();
+    f.budgets(
+        120,
+        Some(ProveConfig {
+            time: Duration::from_secs(20),
+            ..ProveConfig::default()
+        }),
+    );
+    let r = f.call("check", json!({"prove": true})).unwrap();
+    let notes = r["notes"].as_array().expect("a notes array");
+    let n = notes
+        .iter()
+        .find(|n| n["code"] == "check.preconditions_unchecked")
+        .unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(n["severity"], "info", "{r}");
+    let m = n["message"].as_str().unwrap();
+    assert!(m.contains("`shout` (uses String in shout)"), "{m}");
+    assert!(!m.contains("`safe`"), "{m}");
+    // Without prove there is no such note.
+    let r = f.call("check", json!({"name": "shout"})).unwrap();
+    assert!(
+        r.get("notes").is_none_or(|ns| !ns
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "check.preconditions_unchecked")),
+        "{r}"
+    );
+}

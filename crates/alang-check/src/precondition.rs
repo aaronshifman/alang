@@ -1,23 +1,27 @@
-//! Call-site precondition checks (spec §5, V6 A11, A12): under `prove`, each call in a checked
-//! implementation's own body to a callee with `requires` rows is asked of the solver, once per
-//! row: can evaluating the body reach that call with the row false? A `sat` model is replayed
-//! in the interpreter, the call guarded by the row, and only a replay that confirms it is a
-//! `spec.precondition` warning; one that does not is `check.smt_mismatch`. Never an error, and
-//! never a change of evidence. Results are cached by caller and the requires rows checked.
+//! Call-site precondition checks (spec §5, V6 A11, A12, A18–A20): under `prove`, each call in
+//! a checked implementation's own body to a callee with `requires` rows is asked of the
+//! solver, once per row: can evaluating the body (on inputs meeting the implementation's own
+//! requires, A18) reach that call with the row false? A `sat` model is replayed in the
+//! interpreter, the call guarded by the row, and only a replay that confirms it is a
+//! `spec.precondition` warning; one that disagrees is `check.smt_mismatch`. Never an error,
+//! and never a change of evidence. Results are cached by caller and the requires rows checked,
+//! as structure (site, row, arguments), and rendered with the names of the moment.
 //!
 //! mono, the encoder and model decoding recurse: everything here runs on the call's
 //! [`alang_smt::STACK`]-sized thread, as `check` with `prove` does.
 
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use alang_smt::{Answer, ENCODING_VERSION, Query, Sexp, decode, encode, mono, query};
 use alang_store::{Codebase, EvalContext, HCore, Hash, MemberRef, PreconditionRecord, TermRef};
 use alang_syntax::{Diagnostic, Lit};
+use serde::{Deserialize, Serialize};
 
 use crate::harness::{Harness, Trial, reference};
 use crate::prove::combine::{Proving, SMT_MISMATCH};
 use crate::prove::requires_of;
-use crate::run::{CheckConfig, Warning, stopped};
+use crate::run::{CheckConfig, UncheckedCaller, Warning, halted, stopped};
 use crate::val::Val;
 
 /// The warning code of a call that may break its callee's requires row.
@@ -25,6 +29,10 @@ pub(crate) const PRECONDITION: &str = "spec.precondition";
 
 /// The message a replay's panic carries: the call reached with its row false.
 const PANIC: &str = "alang-precondition";
+
+/// The most a definedness obligation of a call-site check gets (after Task 5): a caller
+/// whose divisions take longer is skipped, and the time is left for the queries.
+const OBLIGATION_CAP: Duration = Duration::from_secs(1);
 
 /// The provider a definition's program is built with: requires rows only (A12: nothing is
 /// abstracted).
@@ -40,10 +48,20 @@ impl mono::Specs for Rows<'_> {
     }
 }
 
-/// Spec §5 (A11, A12): the precondition warnings of `callers` (each a spec's target name and
-/// its implementation), in order, by solver queries replayed in the interpreter, with cached
-/// rows reused. A caller without warnings is left out. Runs on the call's STACK thread; stops
-/// once `deadline` passes or the call is halted.
+/// What the call-site checks of a `check` call found.
+pub(crate) struct Prechecks {
+    /// Per caller name, its warnings (callers without any left out), in order.
+    pub(crate) warnings: Vec<(String, Vec<Warning>)>,
+    /// The callers with call sites whose checks could not run or were undecided (A20).
+    pub(crate) unchecked: Vec<UncheckedCaller>,
+}
+
+/// Spec §5 (A11, A12, A20): the precondition warnings of `callers` (each a spec's target name
+/// and its implementation), in order, by solver queries replayed in the interpreter, with
+/// cached rows reused, and the callers that could not be checked. A member under two names is
+/// checked once and reported under each. Runs on the call's STACK thread; stops once
+/// `deadline` passes or the call is halted. Never fails: a store error loses a warning, never
+/// the check.
 pub(crate) fn preconditions(
     cb: &mut Codebase,
     cx: &EvalContext,
@@ -51,22 +69,88 @@ pub(crate) fn preconditions(
     callers: &[(String, MemberRef)],
     cfg: &CheckConfig,
     deadline: Instant,
-) -> Result<Vec<(String, Vec<Warning>)>, Diagnostic> {
-    let mut out = Vec::new();
+) -> Prechecks {
+    let mut memo: HashMap<MemberRef, Outcome> = HashMap::new();
+    let mut out = Prechecks {
+        warnings: Vec::new(),
+        unchecked: Vec::new(),
+    };
     for (name, caller) in callers {
-        if stopped(deadline, &cfg.trial) {
-            break;
+        if !memo.contains_key(caller) {
+            let o = if stopped(deadline, &cfg.trial) {
+                // Not reached: unchecked if it had anything to check (A20), unless halted.
+                if !halted(&cfg.trial) && direct_requires(cb, *caller) {
+                    Outcome::skipped(CALL_OUT_OF_TIME)
+                } else {
+                    Outcome::quiet()
+                }
+            } else {
+                caller_checks(cb, cx, pv, name, *caller, cfg, deadline)
+            };
+            memo.insert(*caller, o);
         }
-        let ws = caller_checks(cb, cx, pv, name, *caller, cfg, deadline)?;
+        let o = &memo[caller];
+        let ws = o.warnings(name);
         if !ws.is_empty() {
-            out.push((name.clone(), ws));
+            out.warnings.push((name.clone(), ws));
+        }
+        if let Some(reason) = &o.unchecked {
+            out.unchecked.push(UncheckedCaller {
+                caller: name.clone(),
+                reason: reason.clone(),
+            });
         }
     }
-    Ok(out)
+    // Without a solver nothing was checked, and `check.no_solver` says so (A20).
+    if !out.unchecked.is_empty() && pv.prover.label().is_none() {
+        out.unchecked.clear();
+    }
+    out
+}
+
+/// The reason of a caller the call had no time left for.
+const CALL_OUT_OF_TIME: &str = "out of time for this call";
+
+/// Whether `caller`'s body refers directly to a callee with requires rows: the cheap scan that
+/// decides whether it is worth a program at all. A definition has no aliases (only a spec
+/// property binds its subject), so its calls are `Ref`s. A store error counts as none.
+fn direct_requires(cb: &Codebase, caller: MemberRef) -> bool {
+    let Ok(group) = cb.term_group(&caller.hash) else {
+        return false;
+    };
+    let Some(def) = group.get(caller.idx as usize) else {
+        return false;
+    };
+    let mut seen = Vec::new();
+    def.body.preorder().into_iter().any(|n| {
+        let m = match n {
+            HCore::Ref {
+                target: TermRef::Def { group, index },
+                ..
+            } => MemberRef {
+                hash: *group,
+                idx: *index,
+            },
+            HCore::Ref {
+                target: TermRef::Local(i),
+                ..
+            } => MemberRef {
+                hash: caller.hash,
+                idx: *i,
+            },
+            _ => return false,
+        };
+        if seen.contains(&m) {
+            return false;
+        }
+        seen.push(m);
+        !requires_of(cb, m).is_empty()
+    })
 }
 
 /// The key of a definition's checks (A12): the encoding version and each site's requires rows'
-/// members, in site order. The caller's own hash, the row's other half, covers its code.
+/// members, in site order. The caller's own hash, the row's other half, covers its code. The
+/// encoding version is in the key, so a row never needs its `encoding` column compared.
 fn key_of(prog: &mono::Program) -> Hash {
     let mut bytes = b"alang-precondition\0".to_vec();
     bytes.extend_from_slice(&ENCODING_VERSION.to_le_bytes());
@@ -81,16 +165,117 @@ fn key_of(prog: &mono::Program) -> Hash {
     Hash::of(&bytes)
 }
 
-fn warning(code: &str, message: String) -> Warning {
-    Warning {
-        code: code.into(),
-        message,
+/// A confirmed violation, as cached: the call site and requires row (indices into the
+/// program's [`mono::Program::calls`] and the site's rows) and the arguments, as source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Found {
+    site: usize,
+    row: usize,
+    args: Vec<String>,
+}
+
+/// A model the interpreter disagreed with: where, what it did, and the dump note.
+struct Mismatch {
+    found: Found,
+    outcome: String,
+    dump: String,
+}
+
+/// One caller member's checks, to be rendered under each of its names.
+struct Outcome {
+    /// The program the findings index into (None when nothing was checked).
+    prog: Option<mono::Program>,
+    found: Vec<Found>,
+    mismatches: Vec<Mismatch>,
+    /// Why some of its checks could not run or were undecided (A20).
+    unchecked: Option<String>,
+}
+
+impl Outcome {
+    /// Nothing to say: no call sites, no solver, or a halt.
+    fn quiet() -> Outcome {
+        Outcome {
+            prog: None,
+            found: Vec::new(),
+            mismatches: Vec::new(),
+            unchecked: None,
+        }
+    }
+
+    fn skipped(why: impl Into<String>) -> Outcome {
+        Outcome {
+            unchecked: Some(why.into()),
+            ..Outcome::quiet()
+        }
+    }
+
+    /// The warnings, rendered for the caller named `name`.
+    fn warnings(&self, name: &str) -> Vec<Warning> {
+        let Some(prog) = &self.prog else {
+            return Vec::new();
+        };
+        let mut out: Vec<Warning> = self
+            .found
+            .iter()
+            .map(|f| Warning {
+                code: PRECONDITION.into(),
+                message: claim(prog, name, f),
+            })
+            .collect();
+        out.extend(self.mismatches.iter().map(|m| Warning {
+            code: SMT_MISMATCH.into(),
+            message: format!(
+                "the solver says {}, but replayed in the interpreter `{name}` {}, so the SMT encoding is wrong (an alang bug); no warning given{}",
+                claim(prog, name, &m.found),
+                m.outcome,
+                m.dump
+            ),
+        }));
+        out
     }
 }
 
-/// The warnings of one caller: from its cached row, or from its queries (then cached when
-/// every one was decided and every `sat` confirmed). A caller outside the fragment (mono
-/// declines it, or one of its divisions is not proved safe) is skipped silently.
+/// `f`'s call site's path, under the caller's name `name`.
+fn site_path(prog: &mono::Program, name: &str, site: usize) -> String {
+    let rel = &prog.calls[site].path;
+    if rel.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}/{rel}")
+    }
+}
+
+/// ``` `C` calls `callee` at PATH with (a₀, a₁), which `callee/ROW` rejects ```.
+fn claim(prog: &mono::Program, name: &str, f: &Found) -> String {
+    let call = &prog.calls[f.site];
+    format!(
+        "`{name}` calls `{}` at {} with ({}), which `{}/{}` rejects",
+        call.callee,
+        site_path(prog, name, f.site),
+        f.args.join(", "),
+        call.callee,
+        call.requires[f.row].0
+    )
+}
+
+/// `row`'s findings when they fit `prog` (every index in range), else `None`: a row from an
+/// older layout is ignored.
+fn cached_found(prog: &mono::Program, row: &PreconditionRecord) -> Option<Vec<Found>> {
+    let found: Vec<Found> = serde_json::from_str(&row.warnings).ok()?;
+    found
+        .iter()
+        .all(|f| {
+            prog.calls
+                .get(f.site)
+                .is_some_and(|c| f.row < c.requires.len() && f.args.len() == c.args.len())
+        })
+        .then_some(found)
+}
+
+/// One caller member's checks: from its cached row, or from its queries (then cached when
+/// every one was decided and every `sat` confirmed). A caller with no direct reference to a
+/// callee with requires rows never builds a program; one with call sites outside the fragment
+/// (mono declines it, or one of its divisions is not proved safe) is unchecked, with the why.
 fn caller_checks(
     cb: &mut Codebase,
     cx: &EvalContext,
@@ -99,22 +284,27 @@ fn caller_checks(
     caller: MemberRef,
     cfg: &CheckConfig,
     deadline: Instant,
-) -> Result<Vec<Warning>, Diagnostic> {
-    let Ok(prog) = mono::definition(cb, caller, name, &mut Rows(cb)) else {
-        return Ok(Vec::new());
+) -> Outcome {
+    if !direct_requires(cb, caller) {
+        return Outcome::quiet();
+    }
+    let prog = match mono::definition(cb, caller, name, &mut Rows(cb)) {
+        Ok(prog) => prog,
+        Err(mono::NotAttempted(why)) => return Outcome::skipped(why),
     };
     if prog.calls.is_empty() {
-        return Ok(Vec::new());
+        return Outcome::quiet();
     }
     let key = key_of(&prog);
-    if let Some(row) = cb.precondition_check(caller, key)?
-        && row.encoding == ENCODING_VERSION
-        && let Ok(messages) = serde_json::from_str::<Vec<String>>(&row.warnings)
+    // A store error reads as no row: checked again.
+    if let Ok(Some(row)) = cb.precondition_check(caller, key)
+        && let Some(found) = cached_found(&prog, &row)
     {
-        return Ok(messages
-            .into_iter()
-            .map(|m| warning(PRECONDITION, m))
-            .collect());
+        return Outcome {
+            prog: Some(prog),
+            found,
+            ..Outcome::quiet()
+        };
     }
     let enc = encode::encode(&prog, pv.prover.options());
     // A12: each query gets the per-property budget, capped by what the call has left.
@@ -123,16 +313,30 @@ fn caller_checks(
             .time()
             .min(deadline.saturating_duration_since(Instant::now()))
     };
-    // A12: only a definition in V5's fragment, every division proved safe.
+    let out_of_time = || {
+        if halted(&cfg.trial) {
+            Outcome::quiet()
+        } else {
+            Outcome::skipped(CALL_OUT_OF_TIME)
+        }
+    };
+    // A12: only a definition in V5's fragment, every division proved safe (a callee's under
+    // its requires, A19).
     for o in query::definedness(&prog, &enc) {
         if stopped(deadline, &cfg.trial) {
-            return Ok(Vec::new());
+            return out_of_time();
         }
-        let b = budget(pv);
-        match pv.prover.ask(&o.query, b) {
-            Ok(r) if matches!(r.answer, Answer::Unsat) => {}
-            _ => return Ok(Vec::new()),
-        }
+        let b = budget(pv).min(OBLIGATION_CAP);
+        let at = &prog.sites[o.site].path;
+        let cause = match pv.prover.ask(&o.query, b).map(|r| r.answer) {
+            Ok(Answer::Unsat) => continue,
+            Ok(Answer::Sat) => String::new(),
+            Ok(Answer::Timeout) => " (the solver ran out of time)".into(),
+            Ok(Answer::Unknown(why)) => format!(" (the solver could not decide: {why})"),
+            // No solver (`check.no_solver` says so), or halted.
+            Ok(Answer::Cancelled) | Err(_) => return Outcome::quiet(),
+        };
+        return Outcome::skipped(format!("possible division by zero at {at}{cause}"));
     }
     let job = Job {
         cb,
@@ -143,62 +347,96 @@ fn caller_checks(
         caller,
         cfg,
     };
-    let mut found = Vec::new();
+    let mut outcome = Outcome::quiet();
     let mut complete = true;
+    let mut quiet = false;
     'sites: for site in 0..prog.calls.len() {
         for row in 0..prog.calls[site].requires.len() {
             if stopped(deadline, &cfg.trial) {
                 complete = false;
+                quiet |= halted(&cfg.trial);
+                outcome
+                    .unchecked
+                    .get_or_insert_with(|| CALL_OUT_OF_TIME.into());
                 break 'sites;
             }
             let q = query::precondition(&prog, &enc, site, row);
             let b = budget(pv);
+            let call = &prog.calls[site];
+            let what = format!(
+                "the call of `{}` against `{}/{}`",
+                call.callee, call.callee, call.requires[row].0
+            );
             let reply = match pv.prover.ask(&q, b) {
                 Ok(r) => r,
-                Err(_) => return Ok(found),
+                // No solver: `check.no_solver` says so.
+                Err(_) => {
+                    complete = false;
+                    quiet = true;
+                    break 'sites;
+                }
             };
-            match reply.answer {
-                Answer::Unsat => {}
+            let undecided = match reply.answer {
+                Answer::Unsat => None,
                 Answer::Sat => {
                     let values = reply.values.unwrap_or_default();
-                    match job.replay(pv, site, row, &q, &values)? {
-                        Replayed::Confirmed(m) => found.push(warning(PRECONDITION, m)),
-                        Replayed::Mismatch(m) => {
-                            found.push(warning(SMT_MISMATCH, m));
-                            complete = false;
+                    match job.replay(pv, site, row, &q, &values) {
+                        Replayed::Confirmed(f) => {
+                            outcome.found.push(f);
+                            None
                         }
-                        Replayed::Undecided => complete = false,
+                        Replayed::Mismatch(m) => {
+                            outcome.mismatches.push(m);
+                            complete = false;
+                            None
+                        }
+                        Replayed::Undecided(why) => Some(format!("{what}: {why}")),
                     }
                 }
-                Answer::Unknown(_) | Answer::Timeout | Answer::Cancelled => complete = false,
+                Answer::Unknown(why) => Some(format!("the solver could not decide {what}: {why}")),
+                Answer::Timeout => Some(format!("the solver ran out of time on {what}")),
+                Answer::Cancelled => {
+                    complete = false;
+                    quiet = true;
+                    break 'sites;
+                }
+            };
+            if let Some(why) = undecided {
+                complete = false;
+                outcome.unchecked.get_or_insert(why);
             }
         }
     }
-    let label = pv.prover.running_label().map(str::to_string);
+    if quiet {
+        outcome.unchecked = None;
+    }
     if complete
         && !pv.prover.sabotaged()
-        && let Some(solver) = label
+        && let Some(solver) = pv.prover.running_label().map(str::to_string)
+        && let Ok(warnings) = serde_json::to_string(&outcome.found)
     {
-        let messages: Vec<&str> = found.iter().map(|w| w.message.as_str()).collect();
-        cb.record_precondition_check(&PreconditionRecord {
+        // A store error only loses the cache entry.
+        let _ = cb.record_precondition_check(&PreconditionRecord {
             caller,
             key,
             solver,
             encoding: ENCODING_VERSION,
-            warnings: serde_json::to_string(&messages).unwrap_or_else(|_| "[]".into()),
-        })?;
+            warnings,
+        });
     }
-    Ok(found)
+    outcome.prog = Some(prog);
+    outcome
 }
 
 /// What replaying one `sat` model gave.
 enum Replayed {
-    /// The call is reached with its row false: the warning's message.
-    Confirmed(String),
-    /// The interpreter disagrees: the mismatch's message.
-    Mismatch(String),
-    /// Nothing to say (a model that does not decode, a halted replay).
-    Undecided,
+    /// The call is reached with its row false.
+    Confirmed(Found),
+    /// The interpreter disagrees.
+    Mismatch(Mismatch),
+    /// Nothing to say (a model that does not decode, a replay cut short or out of budget, an
+    /// internal fault): why.
+    Undecided(String),
 }
 
 /// One caller's encoded program, and what its models are replayed with.
@@ -215,7 +453,7 @@ struct Job<'a> {
 impl Job<'_> {
     /// Replays the model `values` (the inputs, then the call's arguments) of query `q`, about
     /// row `row` at call site `site`: the caller's body, its call guarded by the row (a panic
-    /// when it is false), run on the model's inputs.
+    /// when it is false), run on the model's inputs, once they meet the caller's own requires.
     fn replay(
         &self,
         pv: &Proving,
@@ -223,64 +461,74 @@ impl Job<'_> {
         row: usize,
         q: &Query,
         values: &[Sexp],
-    ) -> Result<Replayed, Diagnostic> {
+    ) -> Replayed {
         let call = &self.prog.calls[site];
-        let (row_name, row_fun) = &call.requires[row];
+        let row_fun = call.requires[row].1;
         let n = self.prog.params.len();
         if values.len() != n + call.args.len() {
-            return Ok(Replayed::Undecided);
+            return Replayed::Undecided("the solver's model has the wrong shape".into());
         }
         let tys = self.prog.params.iter().chain(&call.args);
-        let Ok(vals) = tys
+        let vals = match tys
             .zip(values)
             .map(|(t, v)| {
                 decode::decode(self.prog, self.enc, t, v).and_then(|s| pv.names.to_val(&s))
             })
             .collect::<Result<Vec<Val>, String>>()
-        else {
-            return Ok(Replayed::Undecided);
+        {
+            Ok(v) => v,
+            Err(why) => return Replayed::Undecided(format!("its model does not decode: {why}")),
         };
         let (inputs, args) = vals.split_at(n);
-        let shown: Vec<String> = args.iter().map(Val::source).collect();
-        let claim = format!(
-            "`{}` calls `{}` at {} with ({}), which `{}/{row_name}` rejects",
-            self.name,
-            call.callee,
-            call.path,
-            shown.join(", "),
-            call.callee
-        );
-        let row_member = self.prog.funs[*row_fun].member;
+        let found = Found {
+            site,
+            row,
+            args: args.iter().map(Val::source).collect(),
+        };
+        let row_member = self.prog.funs[row_fun].member;
         let trial = match self.harness(call.node, row_member, inputs) {
             Ok(h) => h.run(inputs, Instant::now() + h.trial_timeout()),
-            Err(ds) => Trial::Fail(ds.first().map(|d| format!("{}: {}", d.code, d.message))),
-        };
-        let outcome = match &trial {
-            Trial::Fail(Some(f)) if *f == format!("eval.panic: {PANIC}") => {
-                return Ok(Replayed::Confirmed(claim));
+            Err(ds) => {
+                let why = ds
+                    .first()
+                    .map_or(String::new(), |d| format!("{}: {}", d.code, d.message));
+                return Replayed::Undecided(format!("its replay did not lower ({why})"));
             }
-            // The call's halt cut the replay short: it says nothing.
-            Trial::Budget(f) if f.starts_with("eval.cancelled") => {
-                return Ok(Replayed::Undecided);
-            }
-            Trial::Pass | Trial::Fail(None) => "never reaches that call with the row false".into(),
-            Trial::Fail(Some(f)) | Trial::Budget(f) => format!("stops with {f}"),
         };
-        Ok(Replayed::Mismatch(format!(
-            "the solver says {claim}, but replayed in the interpreter `{}` {outcome}, so the SMT encoding is wrong (an alang bug); no warning given{}",
-            self.name,
-            pv.prover.dump_suffix(
-                &format!("{}/{}", self.name, call.path),
-                "a precondition model does not replay",
-                q,
-                values
-            )
-        )))
+        let outcome = match trial {
+            Trial::Fail(Some(f)) if f == format!("eval.panic: {PANIC}") => {
+                return Replayed::Confirmed(found);
+            }
+            // Cut short, out of budget, or a checker bug: it says nothing (A12 follow-up).
+            Trial::Budget(f) => return Replayed::Undecided(format!("its replay stopped ({f})")),
+            Trial::Fail(Some(f)) if f.starts_with("internal") => {
+                return Replayed::Undecided(format!("its replay failed ({f})"));
+            }
+            // The inputs fail the caller's own requires (A18): the call is never reached.
+            Trial::Fail(None) => {
+                return Replayed::Undecided("its model fails the caller's own requires".into());
+            }
+            Trial::Pass => "never reaches that call with the row false".to_string(),
+            Trial::Fail(Some(f)) => format!("stops with {f}"),
+        };
+        let dump = pv.prover.dump_suffix(
+            &site_path(self.prog, self.name, site),
+            "a precondition model does not replay",
+            q,
+            values,
+        );
+        Replayed::Mismatch(Mismatch {
+            found,
+            outcome,
+            dump,
+        })
     }
 
     /// The caller lowered with the call at `node` replaced by
     /// `(if (ROW args…) CALL (panic "alang-precondition"))`, its own group's references made
-    /// global, wrapped as `(fn (x…) (let ((_ BODY)) true))`, with the data groups `inputs` hold.
+    /// global, wrapped as `(fn (x…) (if OWN (let ((_ BODY)) true) false))` (`OWN`: its own
+    /// requires rows on its inputs, A18; `true` without any), with the data groups `inputs`
+    /// hold.
     fn harness(
         &self,
         node: alang_store::NodeId,
@@ -301,9 +549,9 @@ impl Job<'_> {
                 h = f;
             }
             args.reverse();
-            let cond = args
-                .into_iter()
-                .fold(row_ref.clone(), |f, a| HCore::App(Box::new(f), Box::new(a)));
+            let cond = apply(row_ref.clone(), args);
+            // Core types are informational to the interpreter (`reference` instantiates every
+            // callee at `Int` too), so the panic needs no instance at the call's result type.
             let panic = HCore::App(
                 Box::new(HCore::Builtin {
                     name: "panic".into(),
@@ -316,16 +564,34 @@ impl Job<'_> {
             );
             HCore::If(Box::new(cond), Box::new(call), Box::new(panic))
         });
-        let body = wrap(guarded, self.prog.params.len());
+        let n = self.prog.params.len();
+        let mut own = Vec::new();
+        for (at, f) in &self.prog.assumes {
+            if at.is_none() {
+                let vars = (0..n)
+                    .map(|j| HCore::Var {
+                        index: (n - 1 - j) as u32,
+                        inst: Vec::new(),
+                    })
+                    .collect();
+                own.push(apply(reference(self.cb, self.prog.funs[*f].member)?, vars));
+            }
+        }
+        let body = wrap(guarded, n, own);
         let mut extra = Vec::new();
         for v in inputs {
             data_groups(v, &mut extra);
         }
         extra.sort();
         extra.dedup();
-        let config = self.cfg.trial.clone();
-        Harness::from_body(self.cb, self.cx, body, None, &extra, &config)
+        Harness::from_body(self.cb, self.cx, body, None, &extra, &self.cfg.trial)
     }
+}
+
+/// `f` applied to `args`, left to right.
+fn apply(f: HCore, args: Vec<HCore>) -> HCore {
+    args.into_iter()
+        .fold(f, |f, a| HCore::App(Box::new(f), Box::new(a)))
 }
 
 /// `e` rebuilt (its preorder index counted from `at`), with every `TermRef::Local(i)` made
@@ -424,18 +690,29 @@ fn rebuild(
     if me == target { replace(out) } else { out }
 }
 
-/// `(fn (x…) (let ((_ BODY)) true))` of a definition `(fn (x…) BODY)` with `n` parameters.
-fn wrap(e: HCore, n: usize) -> HCore {
+/// `(fn (x…) (if OWN (let ((_ BODY)) true) false))` of a definition `(fn (x…) BODY)` with `n`
+/// parameters, `OWN` the conjunction of `own` (conditions over the parameters); without any,
+/// `(fn (x…) (let ((_ BODY)) true))`.
+fn wrap(e: HCore, n: usize, own: Vec<HCore>) -> HCore {
     match e {
         HCore::Lam { param_ty, body } if n > 0 => HCore::Lam {
             param_ty,
-            body: Box::new(wrap(*body, n - 1)),
+            body: Box::new(wrap(*body, n - 1, own)),
         },
-        body => HCore::Let {
-            tparams: Vec::new(),
-            value: Box::new(body),
-            body: Box::new(HCore::Lit(Lit::Bool(true))),
-        },
+        body => {
+            let run = HCore::Let {
+                tparams: Vec::new(),
+                value: Box::new(body),
+                body: Box::new(HCore::Lit(Lit::Bool(true))),
+            };
+            own.into_iter().rev().fold(run, |then, c| {
+                HCore::If(
+                    Box::new(c),
+                    Box::new(then),
+                    Box::new(HCore::Lit(Lit::Bool(false))),
+                )
+            })
+        }
     }
 }
 

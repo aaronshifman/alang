@@ -1,0 +1,2 @@
+(namespace http.internal)
+(def receive (fn (c p got) (match (tcp-read c 4096) ((Err e) (Err (Pair (Net e) (not got)))) ((Ok b) (let ((eof (eq (bytes-length b) 0))) (if (if eof (not got) false) (Err (Pair (Net (Reset)) true)) (match (parse-response p b) ((HttpNeedMore q) (receive c q true)) ((HttpDone r rest) (Ok (Pair r (if eof false (reusable r rest))))) ((HttpBad m) (Err (Pair (BadResponse m) false))) ((HttpTooLarge) (Err (Pair (TooLarge) false))))))))))

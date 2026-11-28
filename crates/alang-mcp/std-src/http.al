@@ -1197,3 +1197,224 @@
 (law internal.parser-examples-hold (fn () (internal.parser-examples parse-response)))
 (law internal.parser-agrees (fn (n reason hs body extra cuts lf)
   (internal.parses-back parse-response n reason hs body extra cuts lf)))
+
+; ---------------------------------------------------------------- the client
+
+; max-redirects, max-body, pool-per-host, and the idle connections by "host:port" (newest
+; first), behind a mutex so tasks can share the client. A connection is taken out of the
+; mutex and put back under it, and used outside it: with-mutex's callback may not wait.
+(data Client (HttpClient Int Int Int (Mutex (List (Pair String Conn)))))
+
+; The pool's size (the client's mutex, read and put back unchanged).
+(def internal.idle-count (fn (cl) (match cl ((HttpClient _ _ _ m) (with-mutex m (fn (xs) (Pair xs (length xs))))))))
+
+(spec client-with : (-> Int Int Int (! [async] Client))
+  (prop fields (fn (r b n) (match (client-with r b n) ((HttpClient r2 b2 n2 m)
+    (if (eq (Pair r (Pair b n)) (Pair r2 (Pair b2 n2))) (eq (internal.idle-count (HttpClient r2 b2 n2 m)) 0) false)))))
+  (prop examples (fn () (match (client-with 1 2 3) ((HttpClient a b c _) (eq (Pair a (Pair b c)) (Pair 1 (Pair 2 3))))))))
+(def client-with (fn (redirects body per-host) (HttpClient redirects body per-host (mutex (Nil)))))
+
+(spec client-new : (-> Unit (! [async] Client))
+  (prop defaults (fn () (let ((cl (client-new unit)))
+    (match cl ((HttpClient r b n _) (if (eq (Pair r (Pair b n)) (Pair 5 (Pair 16777216 4))) (eq (internal.idle-count cl) 0) false)))))))
+(def client-new : (-> Unit (! [async] Client)) (fn (u) (client-with 5 16777216 4)))
+
+; The pool key of a url: its host and port as addr-show writes them.
+(def internal.key (fn (u) (match u ((HttpUrl h p _ _) (addr-show (NetAddr h p))))))
+
+(spec internal.take-idle : (forall (c) (-> (List (Pair String c)) String (! [] (Pair (List (Pair String c)) (Option c)))))
+  (prop absent (fn (xs) (let ((ys (map (fn (p) (match p ((Pair k v) (Pair (string-append "x" k) v)))) xs)))
+    (eq (internal.take-idle ys "y") (Pair ys (None))))))
+  (prop first (fn (xs k v zs) (let ((ys (filter (fn (p) (match p ((Pair j _) (not (eq j k))))) xs)))
+    (eq (internal.take-idle (append ys (Cons (Pair k v) zs)) k) (Pair (append ys zs) (Some v))))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair xs k) r) (eq (internal.take-idle xs k) r))))
+    (Cons (Pair (Pair (Nil) "a") (Pair (Nil) (None)))
+    (Cons (Pair (Pair (Cons (Pair "a" 1) (Cons (Pair "b" 2) (Cons (Pair "a" 3) (Nil)))) "a") (Pair (Cons (Pair "b" 2) (Cons (Pair "a" 3) (Nil))) (Some 1)))
+    (Cons (Pair (Pair (Cons (Pair "a" 1) (Cons (Pair "b" 2) (Cons (Pair "a" 3) (Nil)))) "b") (Pair (Cons (Pair "a" 1) (Cons (Pair "a" 3) (Nil))) (Some 2)))
+    (Cons (Pair (Pair (Cons (Pair "a" 1) (Nil)) "b") (Pair (Cons (Pair "a" 1) (Nil)) (None)))
+    (Nil)))))))))
+; The newest idle connection for key k, taken out of xs: (Pair xs-without-it (Some c)), or
+; (Pair xs None) when there is none.
+; Annotated with its spec's type: inferred, the key's type would be free too.
+(def internal.take-idle : (forall (c) (-> (List (Pair String c)) String (! [] (Pair (List (Pair String c)) (Option c)))))
+  (fn (xs k) (match xs
+  ((Nil) (Pair xs (None)))
+  ((Cons (Pair j c) r) (if (eq j k) (Pair r (Some c))
+    (match (internal.take-idle r k) ((Pair r2 got) (Pair (Cons (Pair j c) r2) got))))))))
+
+(spec internal.put-idle : (forall (c) (-> (List (Pair String c)) String c Int (! [] (Pair (List (Pair String c)) (Option c)))))
+  (prop model (fn (xs k v n) (let ((m (internal.below n 4)) (have (length (filter (fn (p) (match p ((Pair j _) (eq j k)))) xs))))
+    (eq (internal.put-idle xs k v m) (if (< have m) (Pair (Cons (Pair k v) xs) (None)) (Pair xs (Some v)))))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair xs n) r) (eq (internal.put-idle xs "a" 9 n) r))))
+    (Cons (Pair (Pair (Nil) 1) (Pair (Cons (Pair "a" 9) (Nil)) (None)))
+    (Cons (Pair (Pair (Nil) 0) (Pair (Nil) (Some 9)))
+    (Cons (Pair (Pair (Nil) -1) (Pair (Nil) (Some 9)))
+    (Cons (Pair (Pair (Cons (Pair "a" 1) (Cons (Pair "b" 2) (Nil))) 1) (Pair (Cons (Pair "a" 1) (Cons (Pair "b" 2) (Nil))) (Some 9)))
+    (Cons (Pair (Pair (Cons (Pair "a" 1) (Cons (Pair "b" 2) (Nil))) 2) (Pair (Cons (Pair "a" 9) (Cons (Pair "a" 1) (Cons (Pair "b" 2) (Nil)))) (None)))
+    (Cons (Pair (Pair (Cons (Pair "b" 1) (Cons (Pair "b" 2) (Nil))) 1) (Pair (Cons (Pair "a" 9) (Cons (Pair "b" 1) (Cons (Pair "b" 2) (Nil)))) (None)))
+    (Nil)))))))))))
+; xs with c added for key k when fewer than n are idle for k: (Pair xs2 None); else (Pair xs
+; (Some c)), c for the caller to close (outside the mutex).
+; Annotated with its spec's type, as take-idle is.
+(def internal.put-idle : (forall (c) (-> (List (Pair String c)) String c Int (! [] (Pair (List (Pair String c)) (Option c)))))
+  (fn (xs k c n)
+  (if (< (length (filter (fn (p) (match p ((Pair j _) (eq j k)))) xs)) n)
+      (Pair (Cons (Pair k c) xs) (None))
+      (Pair xs (Some c)))))
+
+(spec internal.reusable : (-> Response Bytes (! [exn] Bool))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair code (Pair hs rest)) r) (eq (internal.reusable (HttpResponse code "R" hs #x"") rest) r))))
+    (Cons (Pair (Pair 200 (Pair (Nil) #x"")) true)
+    (Cons (Pair (Pair 200 (Pair (internal.cl "0") #x"")) true)
+    (Cons (Pair (Pair 404 (Pair internal.chunked #x"")) true)
+    (Cons (Pair (Pair 200 (Pair (Nil) #x"00")) false)
+    (Cons (Pair (Pair 200 (Pair (Cons (Pair "Connection" "close") (Nil)) #x"")) false)
+    (Cons (Pair (Pair 200 (Pair (Cons (Pair "connection" "keep-alive, CLOSE") (Nil)) #x"")) false)
+    (Cons (Pair (Pair 200 (Pair (Cons (Pair "Connection" "keep-alive") (Nil)) #x"")) true)
+    (Cons (Pair (Pair 200 (Pair (Cons (Pair "Connection" "closed") (Nil)) #x"")) true)
+    (Cons (Pair (Pair 200 (Pair (Cons (Pair "X" "close") (Nil)) #x"")) true)
+    (Cons (Pair (Pair 200 (Pair (append internal.chunked (internal.cl "5")) #x"")) false)
+    (Cons (Pair (Pair 200 (Pair (Cons (Pair "content-length" "5") (Cons (Pair "transfer-encoding" "chunked") (Nil))) #x"")) false)
+    (Cons (Pair (Pair 101 (Pair (Nil) #x"")) false)
+    (Cons (Pair (Pair 102 (Pair (Nil) #x"")) true)
+    (Cons (Pair (Pair 301 (Pair (internal.cl "0") #x"")) true)
+    (Nil)))))))))))))))))))
+; Whether the connection a response came on may be used again (it was read to its end, and
+; the response did not end on EOF; the shell checks that): nothing came after the response, it
+; is not a 101 (the connection switched protocols), it has no Connection: close, and it does
+; not carry both a Transfer-Encoding and a Content-Length (a framing two parsers may read
+; differently: request smuggling).
+(def internal.reusable (fn (r rest) (match r ((HttpResponse code _ hs _)
+  (if (> (bytes-length rest) 0) false
+    (if (eq code 101) false
+      (if (any (fn (f) (eq (internal.lower f) "close")) (internal.fields hs "connection")) false
+        (not (if (is-some (header-get hs "transfer-encoding")) (is-some (header-get hs "content-length")) false)))))))))
+
+; hs without the headers whose names, lowered, are in ns.
+(def internal.without (fn (ns hs) (filter (fn (p) (match p ((Pair k _) (let ((l (internal.lower k))) (not (any (fn (n) (eq n l)) ns)))))) hs)))
+
+(spec internal.redirect : (-> Int Request (List (Pair String String)) (! [exn] (Option (Result Request HttpError))))
+  (prop not-a-redirect (fn (n) (let ((code (internal.below n 1000)))
+    (if (any (fn (k) (eq k code)) (Cons 301 (Cons 302 (Cons 303 (Cons 307 (Cons 308 (Nil)))))))
+        true
+        (eq (internal.redirect code (HttpRequest "GET" (HttpUrl "h" 80 "/" "") (Nil) #x"") (Cons (Pair "Location" "/x") (Nil))) (None))))))
+  (prop examples (fn () (internal.redirect-examples internal.redirect))))
+; The request a redirect response asks for: None when code is not 301, 302, 303, 307 or 308,
+; or there is no Location; (Some (Err e)) when the Location does not resolve against the
+; request's url (url-resolve's error: UnsupportedScheme for https, else BadUrl); else (Some
+; (Ok next)). A 307 or 308 keeps the method, headers and body; a 301, 302 or 303 becomes a
+; GET (a HEAD stays HEAD) with no body and without the Content-Length, Content-Type and
+; Transfer-Encoding headers. A Host header given with the request is dropped either way, so
+; print-request writes the new url's.
+(def internal.redirect (fn (code req hs)
+  (if (any (fn (k) (eq k code)) (Cons 301 (Cons 302 (Cons 303 (Cons 307 (Cons 308 (Nil)))))))
+    (match (header-get hs "location")
+      ((None) (None))
+      ((Some loc) (match req ((HttpRequest m u rhs body) (Some (match (url-resolve u loc)
+        ((Err e) (Err e))
+        ((Ok next) (Ok (if (if (eq code 307) true (eq code 308))
+                           (HttpRequest m next (internal.without (Cons "host" (Nil)) rhs) body)
+                           (HttpRequest (if (eq m "HEAD") m "GET") next
+                                        (internal.without (Cons "host" (Cons "content-length" (Cons "content-type" (Cons "transfer-encoding" (Nil))))) rhs)
+                                        #x""))))))))))
+    (None))))
+
+; redirect's examples: every status of the table, with and without a Location.
+(def internal.redirect-examples (fn (redirect)
+  (let ((u (HttpUrl "h" 80 "/a/b" "q"))
+        (hs (Cons (Pair "Host" "h") (Cons (Pair "Content-Type" "text/plain") (Cons (Pair "X" "1") (Cons (Pair "content-length" "2") (Cons (Pair "Transfer-Encoding" "chunked") (Nil)))))))
+        (loc (fn (l) (Cons (Pair "Server" "s") (Cons (Pair "location" l) (Nil))))))
+    (let ((post (HttpRequest "POST" u hs #x"6869"))
+          (got (fn (code req l) (redirect code req (loc l))))
+          (as-get (fn (m path) (Some (Ok (HttpRequest m (HttpUrl "h" 80 path "") (Cons (Pair "X" "1") (Nil)) #x""))))))
+      (all (fn (x) x)
+        (Cons (eq (got 301 post "/x") (as-get "GET" "/x"))
+        (Cons (eq (got 302 post "/x") (as-get "GET" "/x"))
+        (Cons (eq (got 303 post "/x") (as-get "GET" "/x"))
+        (Cons (eq (got 303 (HttpRequest "HEAD" u hs #x"") "/x") (as-get "HEAD" "/x"))
+        (Cons (eq (got 303 (HttpRequest "PUT" u hs #x"6869") "c") (as-get "GET" "/a/c"))
+        (Cons (eq (got 307 post "/x") (Some (Ok (HttpRequest "POST" (HttpUrl "h" 80 "/x" "") (internal.without (Cons "host" (Nil)) hs) #x"6869"))))
+        (Cons (eq (got 308 post "http://o:81/y?z") (Some (Ok (HttpRequest "POST" (HttpUrl "o" 81 "/y" "z") (internal.without (Cons "host" (Nil)) hs) #x"6869"))))
+        (Cons (eq (got 308 (HttpRequest "PUT" u (Nil) #x"") "../c") (Some (Ok (HttpRequest "PUT" (HttpUrl "h" 80 "/c" "") (Nil) #x""))))
+        (Cons (eq (got 301 (HttpRequest "GET" u (Nil) #x"") "") (Some (Ok (HttpRequest "GET" u (Nil) #x""))))
+        (Cons (eq (got 302 post "https://h/") (Some (Err (UnsupportedScheme))))
+        (Cons (eq (got 307 post "ftp://h/") (Some (Err (BadUrl))))
+        (Cons (eq (got 308 post "/a b") (Some (Err (BadUrl))))
+        (Cons (all (fn (c) (eq (redirect c post (loc "/x")) (None))) (Cons 200 (Cons 300 (Cons 304 (Cons 305 (Cons 306 (Cons 309 (Cons 201 (Cons 404 (Cons 3010 (Nil)))))))))))
+        (Cons (all (fn (c) (eq (redirect c post (Cons (Pair "X" "/x") (Nil))) (None))) (Cons 301 (Cons 302 (Cons 303 (Cons 307 (Cons 308 (Nil)))))))
+        (Nil))))))))))))))))))))
+
+; Reads from c into parser p until it stops: (Ok (Pair response keep)), keep when the
+; connection may be pooled again; (Err (Pair e stale)), stale when no byte of a response
+; arrived (a stale pooled connection may be why, so a retry may help). got: whether a byte has
+; arrived. EOF
+; before any byte is (Net (Reset)): the peer hung up without answering.
+(def internal.receive (fn (c p got) (match (tcp-read c 4096)
+  ((Err e) (Err (Pair (Net e) (not got))))
+  ((Ok b) (let ((eof (eq (bytes-length b) 0)))
+    (if (if eof (not got) false) (Err (Pair (Net (Reset)) true))
+      (match (parse-response p b)
+        ((HttpNeedMore q) (internal.receive c q true))
+        ((HttpDone r rest) (Ok (Pair r (if eof false (internal.reusable r rest)))))
+        ((HttpBad m) (Err (Pair (BadResponse m) false)))
+        ((HttpTooLarge) (Err (Pair (TooLarge) false))))))))))
+
+; Sends req on c and reads the response (the parser bounded by max-body mx).
+(def internal.exchange (fn (c req mx) (match req ((HttpRequest m _ _ _)
+  (match (tcp-write c (print-request req))
+    ((Err e) (Err (Pair (Net e) true)))
+    ((Ok _) (internal.receive c (response-parser m mx) false)))))))
+
+; c back in cl's pool for key k when keep and there is room, else closed.
+(def internal.release (fn (cl k c keep) (match cl ((HttpClient _ _ n m)
+  (if keep
+    (match (with-mutex m (fn (xs) (internal.put-idle xs k c n)))
+      ((Some x) (tcp-close x))
+      ((None) unit))
+    (tcp-close c))))))
+
+; The exchange on c, then c released: the response, or the error with the stale flag.
+(def internal.on (fn (cl k c req) (match cl ((HttpClient _ mx _ _)
+  (match (internal.exchange c req mx)
+    ((Ok (Pair r keep)) (let ((u (internal.release cl k c keep))) (Ok r)))
+    ((Err x) (let ((u (tcp-close c))) (Err x))))))))
+
+; The exchange on a new connection.
+(def internal.fresh (fn (cl k req) (match req ((HttpRequest _ (HttpUrl h p _ _) _ _)
+  (match (tcp-connect h p)
+    ((Err e) (Err (Net e)))
+    ((Ok c) (match (internal.on cl k c req) ((Ok r) (Ok r)) ((Err (Pair e _)) (Err e)))))))))
+
+; One request, no redirects: on an idle connection when the pool has one for the url, else on
+; a new one. A pooled connection that fails before any response byte arrives is retried once
+; on a new connection, for GET and HEAD.
+(def internal.attempt (fn (cl req) (match cl ((HttpClient _ _ _ m) (match req ((HttpRequest meth u _ _)
+  (let ((k (internal.key u)))
+    (match (with-mutex m (fn (xs) (internal.take-idle xs k)))
+      ((None) (internal.fresh cl k req))
+      ((Some c) (match (internal.on cl k c req)
+        ((Ok r) (Ok r))
+        ((Err (Pair e stale)) (if (if stale (if (eq meth "GET") true (eq meth "HEAD")) false)
+                                  (internal.fresh cl k req)
+                                  (Err e)))))))))))))
+
+; req, checked, then the redirects it leads to, n of them followed so far.
+(def internal.follow (fn (cl req n) (match (internal.check-request req)
+  ((Some why) (Err (BadRequest why)))
+  ((None) (match (internal.attempt cl req)
+    ((Err e) (Err e))
+    ((Ok r) (match r ((HttpResponse code _ hs _) (match (internal.redirect code req hs)
+      ((None) (Ok r))
+      ((Some (Err e)) (Err e))
+      ((Some (Ok next)) (match cl ((HttpClient most _ _ _)
+        (if (>= n most) (Err (TooManyRedirects)) (internal.follow cl next (+ n 1)))))))))))))))
+
+(def request (fn (cl req) (internal.follow cl req 0)))
+
+(def get (fn (cl s) (match (url-parse s)
+  ((Err e) (Err e))
+  ((Ok u) (request cl (HttpRequest "GET" u (Nil) #x""))))))
+
+(def post (fn (cl s ct body) (match (url-parse s)
+  ((Err e) (Err e))
+  ((Ok u) (request cl (HttpRequest "POST" u (Cons (Pair "Content-Type" ct) (Nil)) body))))))

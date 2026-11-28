@@ -1,0 +1,2 @@
+(namespace http.internal)
+(def follow (fn (cl req n) (match (check-request req) ((Some why) (Err (BadRequest why))) ((None) (match (attempt cl req) ((Err e) (Err e)) ((Ok r) (match r ((HttpResponse code _ hs _) (match (redirect code req hs) ((None) (Ok r)) ((Some (Err e)) (Err e)) ((Some (Ok next)) (match cl ((HttpClient most _ _ _) (if (>= n most) (Err (TooManyRedirects)) (follow cl next (+ n 1)))))))))))))))

@@ -48,6 +48,22 @@ const DIVERGENT: &[(&str, &str)] = &[
          cycles end in an ELOOP error), which the checker cannot see",
     ),
     (
+        "http.get",
+        "request's read loop: it ends when the response is complete or the peer closes, \
+         which rests on the peer",
+    ),
+    (
+        "http.post",
+        "request's read loop: it ends when the response is complete or the peer closes, \
+         which rests on the peer",
+    ),
+    (
+        "http.request",
+        "reads until the response is complete or the peer closes, which rests on the peer: a \
+         peer that keeps the connection open and sends nothing never ends it (redirects are \
+         bounded by max-redirects)",
+    ),
+    (
         "net.reader-exact",
         "reads until n bytes or EOF arrive, which rests on the peer: a peer that keeps the \
          connection open and sends nothing never ends it",

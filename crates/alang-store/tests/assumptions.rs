@@ -225,6 +225,9 @@ fn a_term_with_a_locked_assumption_is_not_renamed() {
         ("down", false, Some(LockState::Locked))
     );
     assert!(c.view("fall").is_err());
+    // An undefined name is still not found.
+    let e = c.rename(Kind::Term, "rise", "climb").unwrap_err();
+    assert_eq!(e[0].code, "store.not_found");
 }
 
 #[test]

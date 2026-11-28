@@ -1011,6 +1011,22 @@ fn rename_namespace_refuses_while_a_spec_in_it_is_locked() {
     assert!(c.view("shapes.twice").is_ok());
 }
 
+/// A spec whose definition does not exist yet is moved as its rows alone: locked, they refuse
+/// the move too, or `geo.f` could then be defined without them.
+#[test]
+fn rename_namespace_refuses_a_locked_spec_without_a_definition() {
+    let mut c = cb();
+    c.define("(namespace geo)\n(spec f : (-> Int Int) (prop p (fn (x) (eq (geo.f x) x))))")
+        .unwrap();
+    c.lock("geo.f").unwrap();
+    let before = snapshot(&c);
+    let ds = c.rename_namespace("geo", "shapes").unwrap_err();
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert_eq!(ds[0].code, "spec.locked", "{ds:?}");
+    assert!(ds[0].message.contains("`geo.f/p`"), "{}", ds[0].message);
+    assert_eq!(snapshot(&c), before);
+}
+
 #[test]
 fn rename_namespace_refuses_while_a_law_in_it_is_locked() {
     let mut c = cb();

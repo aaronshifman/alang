@@ -2298,12 +2298,19 @@ impl Codebase {
         }
         // As a batch of `rename`s: a locked law is never renamed, nor a definition with locked
         // spec rows or a locked assumption, so either keeps the whole namespace put (checked
-        // before anything is written).
+        // before anything is written). Spec rows and assumptions are checked by the name they
+        // follow, once each: their definition may not exist yet (a spec before its code).
         let mut locked = Vec::new();
+        let mut targets = HashSet::new();
         for (kind, from, _, _) in &moves {
-            let refused = match kind {
-                Kind::Law => refuse_locked_rename(&tx, *kind, from),
-                Kind::Term => refuse_locked_target_rename(&tx, from),
+            let target = match kind {
+                Kind::Term | Kind::Assumption => Some(from.as_str()),
+                Kind::Spec => Some(spec_target(from)),
+                _ => None,
+            };
+            let refused = match target {
+                _ if *kind == Kind::Law => refuse_locked_rename(&tx, *kind, from),
+                Some(t) if targets.insert(t) => refuse_locked_target_rename(&tx, t),
                 _ => Ok(()),
             };
             if let Err(d) = refused {
@@ -2950,7 +2957,7 @@ mod tests {
     }
 
     /// A drifted lock whose row is gone stays where it is with its approved source, as `rename`
-    /// leaves one, and doesn't stop the namespace moving; live locked spec rows move.
+    /// leaves one, and doesn't stop the namespace moving (a live locked row would refuse it).
     #[test]
     fn rename_namespace_leaves_a_lock_whose_row_is_gone() {
         let open = || {

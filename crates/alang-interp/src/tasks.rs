@@ -207,27 +207,47 @@ pub(crate) struct Task {
     pub resolving: Option<Resolving>,
 }
 
-/// A resolution's thread, and its result once the scheduler has taken it off the channel.
-pub(crate) struct Resolving {
-    pub rx: std::sync::mpsc::Receiver<Result<Vec<std::net::IpAddr>, crate::net::NetErr>>,
-    pub got: Option<Result<Vec<std::net::IpAddr>, crate::net::NetErr>>,
+type Resolved = Result<Vec<std::net::IpAddr>, crate::net::NetErr>;
+
+/// A name resolution in progress for a task.
+pub(crate) enum Resolving {
+    /// Every resolver slot was taken (`Machine::resolve`): the task waits for one to free up,
+    /// rather than resolving on the scheduler's thread. `live` counts the running resolvers;
+    /// at most `cap` run at once.
+    Queued {
+        live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        cap: usize,
+    },
+    /// A resolution's thread, and its result once the scheduler has taken it off the channel.
+    Running {
+        rx: std::sync::mpsc::Receiver<Resolved>,
+        got: Option<Resolved>,
+    },
 }
 
 impl Resolving {
-    /// Whether the result has arrived (taking it off the channel). A thread that ended without
-    /// sending counts as HostNotFound.
+    /// Whether the task should run again: a queued lookup once a slot is free (it may lose the
+    /// race for it and queue again), a running one once its result has arrived (taking it off
+    /// the channel). A thread that ended without sending counts as HostNotFound.
     pub fn ready(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
-        if self.got.is_none() {
-            match self.rx.try_recv() {
-                Ok(r) => self.got = Some(r),
-                Err(TryRecvError::Disconnected) => {
-                    self.got = Some(Err(crate::net::NetErr::HostNotFound))
+        match self {
+            Resolving::Queued { live, cap } => {
+                live.load(std::sync::atomic::Ordering::SeqCst) < *cap
+            }
+            Resolving::Running { rx, got } => {
+                if got.is_none() {
+                    match rx.try_recv() {
+                        Ok(r) => *got = Some(r),
+                        Err(TryRecvError::Disconnected) => {
+                            *got = Some(Err(crate::net::NetErr::HostNotFound))
+                        }
+                        Err(TryRecvError::Empty) => {}
+                    }
                 }
-                Err(TryRecvError::Empty) => {}
+                got.is_some()
             }
         }
-        self.got.is_some()
     }
 }
 

@@ -46,6 +46,10 @@ pub struct Config {
     /// for a slow resolver.
     #[doc(hidden)]
     pub resolve_delay_ms: u64,
+    /// Tests only: the most resolver threads this run may have at once, counted for this run
+    /// alone. `None`: the process-wide cap, shared by every run.
+    #[doc(hidden)]
+    pub max_resolvers: Option<usize>,
 }
 
 impl Default for Config {
@@ -66,6 +70,7 @@ impl Default for Config {
             splice: false,
             max_sockets: 1024,
             resolve_delay_ms: 0,
+            max_resolvers: None,
         }
     }
 }

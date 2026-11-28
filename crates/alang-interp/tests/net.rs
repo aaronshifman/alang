@@ -480,3 +480,31 @@ fn a_name_resolves_off_the_scheduler() {
         );
     }
 }
+
+/// A lookup that finds every resolver slot taken waits for one instead of resolving on the
+/// scheduler's thread, so a `timeout` still withdraws it on time. One slot (the hidden
+/// `max_resolvers` hook), a 3 s resolver and two concurrent lookups under `(timeout 200 …)`:
+/// one holds the slot, the other waits for it, and both end after 200 ms.
+#[test]
+fn a_lookup_at_the_resolver_cap_waits_and_is_cancellable() {
+    let src = "(scope (fn (s) (let ((a (spawn s (fn () (timeout 200 (fn () (match (net-resolve \"localhost\") ((Ok xs) 1) ((Err e) 2))))))) (b (timeout 200 (fn () (match (net-resolve \"localhost\") ((Ok xs) 1) ((Err e) 2)))))) (Pair (await a) b))))";
+    let c = Codebase::open_in_memory().unwrap();
+    for seed in 0..5 {
+        let cfg = Config {
+            resolve_delay_ms: 3000,
+            max_resolvers: Some(1),
+            ..cfg(seed)
+        };
+        let start = std::time::Instant::now();
+        let v = match eval(&c, src, &cfg)
+            .unwrap_or_else(|ds| panic!("{ds:#?}"))
+            .outcome
+        {
+            EvalOutcome::Value(v) => v,
+            o => panic!("seed {seed}: {o:?}"),
+        };
+        let took = start.elapsed();
+        assert_eq!(v, "(Pair (None) (None))", "seed {seed}");
+        assert!(took < Duration::from_millis(1500), "seed {seed}: {took:?}");
+    }
+}

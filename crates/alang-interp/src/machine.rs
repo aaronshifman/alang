@@ -442,6 +442,10 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) resolve_waits: BTreeSet<TaskId>,
     /// `Config.resolve_delay_ms`.
     pub(crate) resolve_delay_ms: u64,
+    /// The running resolver threads counted against `max_resolvers`, and that cap
+    /// (`Machine::resolve`).
+    pub(crate) resolvers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) max_resolvers: usize,
     /// When `schedule` last polled the sockets without waiting (it does so at most once per
     /// millisecond).
     pub(crate) last_net_poll: Option<std::time::Instant>,
@@ -526,6 +530,14 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             sock_keys: BTreeSet::new(),
             resolve_waits: BTreeSet::new(),
             resolve_delay_ms: config.resolve_delay_ms,
+            // With the test hook, the run counts its own resolvers: the process-wide count is
+            // shared by tests running in parallel, so a small cap on it wouldn't be
+            // deterministic. Abandoned threads still count, as they do process-wide.
+            resolvers: match config.max_resolvers {
+                Some(_) => Default::default(),
+                None => LIVE_RESOLVERS.clone(),
+            },
+            max_resolvers: config.max_resolvers.unwrap_or(MAX_RESOLVERS),
             last_net_poll: None,
             liveness: HashMap::new(),
             next_serial: 0,
@@ -1965,10 +1977,12 @@ impl<'p> Machine<'p, '_, '_> {
 
 /// Name-resolution threads running now, across every run in the process (`Machine::resolve`),
 /// abandoned ones included.
-static LIVE_RESOLVERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// The most resolution threads at once; past it, a lookup blocks its run instead (and can't be
-/// cancelled). Abandoned threads count until their resolver returns, so the cap leaves room for
-/// a burst of abandoned slow lookups (tests abandon ten 3 s ones in a row).
+static LIVE_RESOLVERS: std::sync::LazyLock<std::sync::Arc<std::sync::atomic::AtomicUsize>> =
+    std::sync::LazyLock::new(Default::default);
+/// The most resolution threads at once; past it, a lookup waits for a slot (still
+/// cancellable). Abandoned threads count until their resolver returns, so the cap leaves room
+/// for a burst of abandoned slow lookups (tests abandon ten 3 s ones in a row) while bounding
+/// the threads a run of hung lookups can pile up.
 const MAX_RESOLVERS: usize = 32;
 
 /// The network builtins (N4). The OS side is `crate::net`; the sockets live in `Heap.socks`.
@@ -2223,25 +2237,38 @@ impl Machine<'_, '_, '_> {
     /// `None`: wait (`park_resolve`); the statement runs again once the result has arrived.
     ///
     /// An abandoned thread (its task was cancelled, or the eval ended) outlives the eval until
-    /// the resolver returns; its result is dropped. At most `MAX_RESOLVERS` run at once in the
-    /// process: past that, the lookup runs here, blocking the run as it did before N4 Task 3.
+    /// the resolver returns; its result is dropped. At most `max_resolvers` threads run at once
+    /// (`MAX_RESOLVERS` across the process): past that, the lookup queues
+    /// (`Resolving::Queued`), parked on `Key::Resolve` like a running one, and tries again once
+    /// a slot frees up. Resolving here instead would block the whole run, and no `timeout`
+    /// could fire.
     fn resolve(&mut self, host: &str) -> Option<Result<Vec<std::net::IpAddr>, NetErr>> {
-        if let Some(r) = self.task_mut().resolving.as_mut() {
-            if !r.ready() {
-                return None; // a spurious wake
+        use crate::tasks::Resolving;
+        match self.task_mut().resolving.as_mut() {
+            Some(r @ Resolving::Running { .. }) => {
+                if !r.ready() {
+                    return None; // a spurious wake
+                }
+                return match self.task_mut().resolving.take() {
+                    Some(Resolving::Running { got, .. }) => got,
+                    _ => None,
+                };
             }
-            return self.task_mut().resolving.take().and_then(|r| r.got);
+            Some(Resolving::Queued { .. }) => self.task_mut().resolving = None, // try again
+            None => {}
         }
         if net::malformed_host(host) || host.parse::<std::net::IpAddr>().is_ok() {
             return Some(net::resolve(host));
         }
         use std::sync::atomic::Ordering::SeqCst;
-        if LIVE_RESOLVERS.fetch_add(1, SeqCst) >= MAX_RESOLVERS {
-            LIVE_RESOLVERS.fetch_sub(1, SeqCst);
-            return Some(net::resolve(host)); // at the cap: resolve here
+        let (live, cap) = (self.resolvers.clone(), self.max_resolvers);
+        if live.fetch_add(1, SeqCst) >= cap {
+            live.fetch_sub(1, SeqCst);
+            self.task_mut().resolving = Some(Resolving::Queued { live, cap });
+            return None;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let (name, delay) = (host.to_string(), self.resolve_delay_ms);
+        let (name, delay, counter) = (host.to_string(), self.resolve_delay_ms, live.clone());
         let spawned = std::thread::Builder::new()
             .name("alang-resolve".into())
             .spawn(move || {
@@ -2249,14 +2276,16 @@ impl Machine<'_, '_, '_> {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
                 let r = net::resolve(&name);
-                LIVE_RESOLVERS.fetch_sub(1, SeqCst);
+                counter.fetch_sub(1, SeqCst);
                 let _ = tx.send(r); // the task may have given up
             });
         if spawned.is_err() {
-            LIVE_RESOLVERS.fetch_sub(1, SeqCst);
-            return Some(net::resolve(host)); // no thread to spare: resolve here
+            // The OS has no thread to spare. Waiting for one could wait forever (nothing in
+            // this run frees an OS thread), so this one lookup blocks the run instead.
+            live.fetch_sub(1, SeqCst);
+            return Some(net::resolve(host));
         }
-        self.task_mut().resolving = Some(crate::tasks::Resolving { rx, got: None });
+        self.task_mut().resolving = Some(Resolving::Running { rx, got: None });
         None
     }
 

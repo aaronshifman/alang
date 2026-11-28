@@ -577,3 +577,52 @@ fn a_precondition_warning_is_among_the_warnings() {
         "{m}"
     );
 }
+
+/// A user `List` with std's shape: the same data member as `lib.std.list.List`, under the
+/// user's names.
+const TWIN: &str = "(data (List a) (Nil) (Cons a (List a)))
+(def len (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (len r))))))
+(law len-cons (fn (x xs) (eq (len (Cons x xs)) (+ 1 (len xs)))))
+(law no-big-head (fn (xs) (match xs ((Cons x _) (not (eq x 123456789))) ((Nil) true))))";
+
+#[test]
+fn a_twin_of_a_std_type_is_proved_and_decoded_under_the_users_names() {
+    let Some(_) = alang_smt::test_solver() else {
+        return;
+    };
+    let f = fx(1);
+    f.call("define", json!({"source": TWIN})).unwrap();
+    f.budgets(120, slow_prove());
+    // True: proved, and decoding the solver's values never trips over the twin's two names.
+    let r = f
+        .call("check", json!({"name": "len-cons", "prove": true}))
+        .unwrap();
+    assert_eq!(only(&r)["proof"]["status"], "proved", "{r}");
+    // False only at 123456789, which sampling misses: the solver's counterexample is shown
+    // with the user's constructors, and pasted back it falsifies the law.
+    let r = f
+        .call("check", json!({"name": "no-big-head", "prove": true}))
+        .unwrap();
+    let c = only(&r);
+    assert_eq!(
+        (&c["status"], &c["proof"]["status"]),
+        (&json!("failed"), &json!("refuted")),
+        "{r}"
+    );
+    let ce = c["counterexample"][0].as_str().unwrap();
+    assert!(ce.starts_with("(Cons 123456789 "), "{ce}");
+    assert!(!ce.contains("lib."), "{ce}");
+    let e = f
+        .call(
+            "eval",
+            json!({"expr": format!(
+                "((fn (xs) (match xs ((Cons x _) (not (eq x 123456789))) ((Nil) true))) {ce})"
+            )}),
+        )
+        .unwrap();
+    assert_eq!(
+        (&e["value"], &e["type"]),
+        (&json!("false"), &json!("Bool")),
+        "{e}"
+    );
+}

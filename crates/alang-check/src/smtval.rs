@@ -27,19 +27,45 @@ pub struct CtorNames {
 }
 
 impl CtorNames {
-    /// The names `cx` gives every constructor.
+    /// The names `cx` gives every constructor. One data member can have several names: a
+    /// user's `List` with std's shape is the same member as `lib.std.list.List`. Each
+    /// constructor then gets its most visible name ([`visibility`]), so a decoded value reads
+    /// as the user wrote it and evaluates when pasted back.
     pub fn new(cx: &EvalContext) -> CtorNames {
-        let mut names = HashMap::new();
+        let mut names: HashMap<((Hash, u32), u32), String> = HashMap::new();
         for (ty, name, index) in env_ctors(cx) {
             let Ok(index) = u32::try_from(index) else {
                 continue;
             };
-            let old = names.insert((ty, index), name.to_string());
-            debug_assert!(old.is_none(), "two names for constructor {index} of {ty:?}");
+            match names.entry((ty, index)) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(name.to_string());
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if visibility(name) < visibility(e.get()) {
+                        e.insert(name.to_string());
+                    }
+                }
+            }
         }
         CtorNames { names }
     }
+}
 
+/// How visible a constructor's full name is, smaller first: a name outside libraries before
+/// one under `lib.`, a public one before one with an `internal` segment, fewer namespace
+/// segments first, then the name itself (so the choice never depends on iteration order).
+fn visibility(name: &str) -> (bool, bool, usize, &str) {
+    let segments: Vec<&str> = name.split('.').collect();
+    (
+        name.starts_with("lib."),
+        segments.contains(&"internal"),
+        segments.len(),
+        name,
+    )
+}
+
+impl CtorNames {
     /// `v` as a `Val`, naming constructors as the environment does (as `Harness` maps them).
     /// Fails for a constructor the environment does not name. Iterative, so a deep value
     /// cannot overflow the stack here.
@@ -74,5 +100,32 @@ impl CtorNames {
         }
         done.pop()
             .ok_or_else(|| "internal: nothing was converted".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visibility;
+
+    #[test]
+    fn the_most_visible_name_comes_first() {
+        let mut names = [
+            "lib.std.list.Cons",
+            "geo.internal.Cons",
+            "geo.Cons",
+            "b.Cons",
+            "Cons",
+        ];
+        names.sort_by_key(|n| visibility(n));
+        assert_eq!(
+            names,
+            [
+                "Cons",
+                "b.Cons",
+                "geo.Cons",
+                "geo.internal.Cons",
+                "lib.std.list.Cons"
+            ]
+        );
     }
 }

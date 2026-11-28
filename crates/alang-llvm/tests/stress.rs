@@ -233,7 +233,15 @@ fn runs_clean_under(kind: &str) {
         sanitizer_skip(&format!("-fsanitize={kind} does not run here"));
         return;
     }
-    let corpus = ["pingpong", "counter", "tree", "caf"].map(|name| {
+    let corpus = [
+        "pingpong",
+        "counter",
+        "tree",
+        "caf",
+        "net_stress",
+        "resolve_race",
+    ]
+    .map(|name| {
         let p = here().join(format!("../alang-interp/tests/concurrent/{name}.alang"));
         let src = std::fs::read_to_string(&p).unwrap();
         (

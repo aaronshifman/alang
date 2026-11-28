@@ -1,0 +1,6 @@
+(def look (fn (ms) (match (timeout ms (fn () (match (net-resolve "localhost") ((Ok xs) 1) ((Err e) 2)))) ((Some k) 1) ((None) 0))))
+(def one (fn (i) (look (% i 2))))
+(def go (fn (i n) (if (eq i 0) n (go (- i 1) (+ n (+ 1 (* 0 (one i))))))))
+(def spawn-n (fn (s n) (if (eq n 0) unit (let ((t (spawn s (fn () (look 0))))) (spawn-n s (- n 1))))))
+(def burst (fn (k) (if (eq k 0) unit (let ((u (scope (fn (s) (spawn-n s 16))))) (burst (- k 1))))))
+(def main (fn () (let ((n (go 200 0)) (b (burst 10)) (z (sleep 200))) (println (show n)))))

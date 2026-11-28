@@ -22,7 +22,7 @@ fn concurrent_corpus() {
             s.spawn(move || run_program(path));
         }
     });
-    assert_eq!(entries.len(), 13);
+    assert_eq!(entries.len(), 15);
 }
 
 fn run_program(path: &std::path::Path) {

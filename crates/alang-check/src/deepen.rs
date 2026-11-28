@@ -14,7 +14,7 @@ use crate::val::Val;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Deepened {
     /// Every input of size at most `bound` passed. `complete` when those are all the inputs
-    /// there are.
+    /// there are (see [`Enumerator::covers`]).
     Passed {
         bound: u32,
         complete: bool,
@@ -46,6 +46,9 @@ pub(crate) fn deepen(
     let last = tys
         .iter()
         .try_fold(0u32, |m, t| Some(m.max(en.last_size(t)?)));
+    // Whether those values are all there are: not for floats or chars, of which only some are
+    // enumerated. Past `last` nothing new comes either way, so deepening ends there.
+    let covered = tys.iter().all(|t| en.covers(t));
     let mut inputs = Inputs::new(en, tys);
     let mut trials = 0u32;
     let mut bound = None;
@@ -96,7 +99,7 @@ pub(crate) fn deepen(
         if last.is_some_and(|l| n >= l) {
             return Deepened::Passed {
                 bound: n,
-                complete: true,
+                complete: covered,
                 trials,
             };
         }
@@ -152,6 +155,30 @@ mod tests {
                 trials: 3
             }
         );
+    }
+
+    #[test]
+    fn partially_enumerated_inputs_never_close() {
+        // Only edge-case floats and a small alphabet of chars are enumerated: when they run
+        // out, deepening ends, but not every value ran.
+        for tys in [
+            vec![Ty::float()],
+            vec![Ty::char()],
+            vec![Ty::app("Option", vec![Ty::char()])],
+            vec![Ty::bool(), Ty::float()],
+        ] {
+            let started = Instant::now();
+            match run_on(&tys, &mut |_| Some(Trial::Pass)) {
+                Deepened::Passed {
+                    complete: false, ..
+                } => {}
+                other => panic!("{tys:?}: {other:?}"),
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{tys:?}: deepening ends when the values run out"
+            );
+        }
     }
 
     #[test]

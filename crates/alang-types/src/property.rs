@@ -230,6 +230,16 @@ impl<'e> Sizes<'e> {
             .unwrap_or_default()
     }
 
+    /// Whether every constructor that can build a value of the data type `t` is usable, so
+    /// generation and enumeration can reach every shape of its values: false when one has a
+    /// field without a finite value that can be generated (a function, say), or when `t` lies
+    /// past the analysis's limit.
+    pub fn all_usable(&self, t: &Ty) -> bool {
+        self.ctors
+            .get(&ints(t))
+            .is_some_and(|cs| cs.iter().all(|(_, fs)| self.ctor_height(fs).is_some()))
+    }
+
     /// The constructor of `t` with the smallest values, and its field types: what generation and
     /// shrinking use when the size runs out. Its fields' heights are strictly smaller than `t`'s,
     /// so a value built this way is finite. The first such constructor (in declaration order)

@@ -124,7 +124,8 @@ pub struct CheckRecord {
     /// For `exhaustive`: every input of size at most this ran (for a failure, the
     /// counterexample's size). `None` otherwise.
     pub bound: Option<u32>,
-    /// For `exhaustive`: the inputs that ran are all the inputs there are.
+    /// For `exhaustive`: the inputs that ran are all the inputs there are. Stored as
+    /// `COMPLETE_VERSION`; a claim stored by an older evidence version reads as `false`.
     pub complete: bool,
 }
 
@@ -722,6 +723,15 @@ pub(crate) fn member_at(r: &Row, at: usize) -> rusqlite::Result<MemberRef> {
 }
 
 /// The `checks` columns after the key, in the order [`check_at`] reads them.
+/// What a `checks` row's `complete` column holds for a complete exhaustive pass: the evidence
+/// version that wrote it. Any other non-zero value is a claim an older alang made and is read
+/// as `false` (bounded), so the next exhaustive check re-runs it. Bump it whenever what
+/// `complete` may claim narrows; old claims then stop counting without an image bump.
+///
+/// 1: before the 2026-11-28 review (R1), when a pass over `Float` or `Char` inputs, of which
+/// only edge cases are enumerated, was marked complete. 2: only finite domains are complete.
+pub(crate) const COMPLETE_VERSION: i64 = 2;
+
 pub(crate) const CHECK_FIELDS: &str =
     "status, trials, seed, counterexample, fault, discarded, evidence, bound, complete";
 
@@ -743,7 +753,7 @@ pub(crate) fn check_at(
         discarded: r.get(at + 5)?,
         evidence: r.get(at + 6)?,
         bound: r.get(at + 7)?,
-        complete: r.get(at + 8)?,
+        complete: r.get::<_, i64>(at + 8)? == COMPLETE_VERSION,
     })
 }
 
@@ -785,7 +795,7 @@ pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
             r.discarded,
             r.evidence,
             r.bound,
-            r.complete
+            if r.complete { COMPLETE_VERSION } else { 0 }
         ],
     )
     .map_err(internal)?;
@@ -1020,5 +1030,35 @@ mod tests {
         add_counterexample(&c, m(1, 0), "[2]").unwrap();
         add_counterexample(&c, m(1, 0), "[1]").unwrap();
         assert_eq!(counterexamples(&c, m(1, 0)).unwrap(), vec!["[1]", "[2]"]);
+    }
+
+    #[test]
+    fn only_current_complete_claims_are_read_back() {
+        let c = conn();
+        let full = CheckRecord {
+            prop: m(1, 0),
+            implementation: None,
+            status: "passed".into(),
+            trials: 4,
+            seed: 0,
+            counterexample: None,
+            fault: None,
+            discarded: None,
+            evidence: "exhaustive".into(),
+            bound: Some(0),
+            complete: true,
+        };
+        put_check(&c, &full).unwrap();
+        assert_eq!(get_check(&c, m(1, 0), None).unwrap(), Some(full.clone()));
+        // A row an alang before evidence version 2 marked complete (`1`) may have covered only
+        // part of a float or char domain: it reads back as bounded.
+        c.execute("UPDATE checks SET complete = 1", []).unwrap();
+        assert_eq!(
+            get_check(&c, m(1, 0), None).unwrap(),
+            Some(CheckRecord {
+                complete: false,
+                ..full
+            })
+        );
     }
 }

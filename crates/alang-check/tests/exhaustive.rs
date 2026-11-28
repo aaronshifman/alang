@@ -126,6 +126,24 @@ fn finite_inputs_close_and_examples_stay_examples() {
     assert_eq!(two.status_text(), "passed (example)");
 }
 
+/// Floats and chars are enumerated only partly (edge cases, a small alphabet), so a pass over
+/// them is never `complete`: each of these laws is false on a value that is not enumerated.
+#[test]
+fn partly_enumerated_inputs_are_never_complete() {
+    let mut c = cb("(law no-half (fn (x) (not (eq x 0.5))))
+(law opt (fn (o) (match o ((None) true) ((Some c) (not (eq c #\\Q))))))");
+    let r = run(&mut c, Scope::Stale, &exhaustive(Duration::from_secs(20)));
+    for name in ["no-half", "opt"] {
+        let r = by(&r, name);
+        assert!(
+            !r.evidence.is_some_and(Evidence::complete),
+            "{name}: {:?}",
+            r.evidence
+        );
+        assert!(!r.status_text().contains("complete"), "{}", r.status_text());
+    }
+}
+
 #[test]
 fn infinite_inputs_deepen_until_the_time_runs_out() {
     let mut c = cb(ADDS_ZERO);

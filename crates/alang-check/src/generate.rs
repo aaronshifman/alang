@@ -150,6 +150,11 @@ impl<'a> Gen<'a> {
         self.sizes.finite(t)
     }
 
+    /// Whether every constructor that can build the data type `t` is one [`Self::ctors`] gives.
+    pub fn all_usable(&self, t: &Ty) -> bool {
+        self.sizes.all_usable(t)
+    }
+
     fn data(&self, rng: &mut Rng, n: &str, args: &[Ty], size: u32) -> Result<Val, String> {
         let ty = self
             .resolve

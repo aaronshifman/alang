@@ -177,6 +177,8 @@ pub struct Enumerator<'g> {
     made: Cell<usize>,
     /// `last` results, by type.
     lasts: RefCell<HashMap<Ty, Option<u32>>>,
+    /// `covered` results, by type.
+    covered: RefCell<HashMap<Ty, bool>>,
     /// Set when `last` hit `MAX_DEPTH`, which makes its answer depend on where it started.
     cut: Cell<bool>,
     limit: usize,
@@ -194,6 +196,7 @@ impl<'g> Enumerator<'g> {
             memo: RefCell::default(),
             made: Cell::new(0),
             lasts: RefCell::default(),
+            covered: RefCell::default(),
             cut: Cell::new(false),
             limit,
         }
@@ -219,9 +222,51 @@ impl<'g> Enumerator<'g> {
         Ok(out)
     }
 
-    /// The size of the largest value of `t`, or `None` if `t` has values of every size.
+    /// The size of the largest value of `t` the enumerator lists, or `None` if it lists values
+    /// of `t` of every size. Past it no layer of `t` has values; whether those were all the
+    /// values of `t` is [`Self::covers`].
     pub fn last_size(&self, t: &Ty) -> Option<u32> {
         self.last(&ints(t), &mut Vec::new())
+    }
+
+    /// Whether the values the enumerator lists are every value of `t`: only for finite domains
+    /// (`Unit`, `Bool` and data types built from them). Never for `Float` and `Char`, of which
+    /// only edge cases and [`ALPHABET`] are listed, nor any type holding them; never for a
+    /// data type with a constructor that cannot be generated (one holding a function, say), nor
+    /// for arrays, of which at most the empty one is listed when the elements are finite in
+    /// number. Only a run over covered types may claim `complete`.
+    pub fn covers(&self, t: &Ty) -> bool {
+        self.covered(&ints(t), &mut Vec::new())
+    }
+
+    fn covered(&self, t: &Ty, stack: &mut Vec<Ty>) -> bool {
+        // Functions are never enumerated.
+        let Ty::Con(n, _) = t else { return false };
+        match n.as_str() {
+            "Unit" | "Bool" => true,
+            "Float" | "Char" | "Int" | "String" | "Bytes" | "Array" => false,
+            _ => {
+                // A cycle or a deep path means values of every size: not covered by any scope.
+                if stack.contains(t) || stack.len() >= MAX_DEPTH {
+                    return false;
+                }
+                if let Some(c) = self.covered.borrow().get(t) {
+                    return *c;
+                }
+                stack.push(t.clone());
+                let c = self.generator.all_usable(t)
+                    && self
+                        .generator
+                        .ctors(t)
+                        .iter()
+                        .all(|(_, fields)| fields.iter().all(|f| self.covered(f, stack)));
+                stack.pop();
+                // A `false` from the stack only ever makes this answer `false` too, which is
+                // safe to keep: it never claims a value was listed.
+                self.covered.borrow_mut().insert(t.clone(), c);
+                c
+            }
+        }
     }
 
     fn last(&self, t: &Ty, stack: &mut Vec<Ty>) -> Option<u32> {
@@ -784,6 +829,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_finite_domains_are_covered() {
+        let e = env(&format!(
+            "{DATA}\n(data Fns (NoFn) (AFn (-> Int Int)))\n(data (Wrap a) (W a))"
+        ));
+        let arr_fun = Ty::app("Array", vec![Ty::fun(Ty::int(), Ty::int())]);
+        let wrap = |t: Ty| Ty::app("Wrap", vec![t]);
+        let covered = [
+            Ty::unit(),
+            Ty::bool(),
+            con("Color"),
+            option(option(Ty::bool())),
+            wrap(Ty::bool()),
+        ];
+        let partial = [
+            Ty::float(),
+            Ty::char(),
+            option(Ty::char()),
+            wrap(Ty::float()),
+            option(wrap(Ty::char())),
+            // `AFn` holds a function, which is never enumerated.
+            con("Fns"),
+            // Only the empty array is enumerated, but arrays of functions are not only that.
+            arr_fun,
+        ];
+        let tys: Vec<Ty> = covered.iter().chain(&partial).cloned().collect();
+        let g = Gen::new(&e, &AnyData, &tys);
+        let en = Enumerator::new(&g);
+        for t in &covered {
+            assert!(en.last_size(t).is_some(), "{t:?}");
+            assert!(en.covers(t), "{t:?} lists every value");
+        }
+        for t in &partial {
+            assert!(en.last_size(t).is_some(), "{t:?} has a last size");
+            assert!(!en.covers(t), "{t:?} does not list every value");
+        }
+        // Infinite domains are never covered either.
+        for t in [Ty::int(), Ty::string(), list(Ty::bool())] {
+            assert!(!en.covers(&t), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn covers_is_fast_on_a_deep_wide_type_graph() {
+        let mut src = String::new();
+        for i in 0..24 {
+            src += &format!("(data D{i} (M{i} D{} D{} D{}))\n", i + 1, i + 1, i + 1);
+        }
+        src += "(data D24 (Z))";
+        let e = env(&src);
+        let t = con("D0");
+        let g = Gen::new(&e, &AnyData, std::slice::from_ref(&t));
+        let en = Enumerator::new(&g);
+        assert!(en.covers(&t));
     }
 
     #[test]

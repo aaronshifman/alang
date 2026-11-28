@@ -403,6 +403,49 @@ fn an_assumption_stays_fresh_whatever_the_order_of_its_batch() {
     }
 }
 
+/// Stored `down` and `use` (which calls `down`) assumed in one batch: the re-check after both
+/// are stored moves `use` (its `div` goes), so its claim must follow it to the new member.
+#[test]
+fn batch_assumptions_on_stored_terms_stay_fresh_in_either_order() {
+    for batch in [
+        "(assume-total down)\n(assume-total use)",
+        "(assume-total use)\n(assume-total down)",
+    ] {
+        let mut c = with_down();
+        let d = c.define(batch).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            c.todo().unwrap().is_empty(),
+            "{batch}: {:?}",
+            c.todo().unwrap()
+        );
+        let all = c.assumptions().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|a| !a.stale), "{batch}: {all:?}");
+        assert_eq!(ty(&c, "use"), "(-> Int Int)");
+        assert_eq!(ty(&c, "down"), "(-> Int Int)");
+        // The reported items name the members the claims are stored for.
+        for a in &all {
+            let item = d
+                .items
+                .iter()
+                .find(|i| i.kind == Kind::Assumption && i.name == a.name)
+                .unwrap();
+            let stored = c
+                .ls(&a.name)
+                .unwrap()
+                .into_iter()
+                .find(|i| i.kind == Kind::Assumption && i.name == a.name)
+                .unwrap();
+            assert_eq!(
+                (item.hash, item.idx),
+                (stored.hash, stored.idx),
+                "{batch}: {}",
+                a.name
+            );
+        }
+    }
+}
+
 #[test]
 fn an_assumption_about_nothing_in_the_batch_or_store_is_still_unknown() {
     let mut c = Codebase::open_in_memory().unwrap();

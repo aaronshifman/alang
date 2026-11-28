@@ -1816,9 +1816,37 @@ impl Codebase {
                 matched_notes: Vec::new(),
             });
         }
-        // Once all of them are stored (see `store_assumption`).
-        if !assumed_terms.is_empty() {
-            recheck_dependents(&tx, &assumed_terms, &mut moved, &mut todo).map_err(one)?;
+        // Once all of them are stored (see `store_assumption`). The re-check may move a term
+        // of the batch that another of its assumptions reaches (a stored `use` calling an
+        // assumed `down` loses its div): such a claim is stored again for the new member, and
+        // the moved terms' dependents re-checked, until nothing of the batch moves.
+        let mut seeds = assumed_terms.clone();
+        let mut rounds = 0;
+        while !seeds.is_empty() {
+            recheck_dependents(&tx, &seeds, &mut moved, &mut todo).map_err(one)?;
+            seeds.clear();
+            for (i, a) in assumes.iter().enumerate() {
+                let now = get_name(&tx, Kind::Term, &a.name).map_err(one)?;
+                if now.is_some() && now != Some(assumed_terms[i]) {
+                    let (m, term) = crate::assume::store_assumption(&tx, &a.name).map_err(one)?;
+                    assumed_terms[i] = term;
+                    seeds.push(term);
+                    todo.retain(|t| !(t.kind == Kind::Assumption && t.name == a.name));
+                    if let Some(it) = items
+                        .iter_mut()
+                        .find(|it| it.kind == Kind::Assumption && it.name == a.name)
+                    {
+                        it.hash = m.hash;
+                        it.idx = m.idx;
+                    }
+                }
+            }
+            rounds += 1;
+            if rounds > assumes.len() + 1 {
+                return Err(one(internal(
+                    "the batch's assumptions kept moving their terms",
+                )));
+            }
         }
         if !props.is_empty() {
             let view = load_view(&tx, &[]).map_err(one)?;

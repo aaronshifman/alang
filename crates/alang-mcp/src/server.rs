@@ -29,7 +29,7 @@ pub const INSTRUCTIONS: &str = r#"alang: a small, strictly typed functional lang
 
 Syntax: canonical S-expressions, one way to write each construct, no precedence. `;` starts a comment (comments are not stored).
 Top-level forms (for `define` and `update`):
-  (data (List a) (Nil) (Cons a (List a)))                       ; a data type: (data Name CTOR ...) or (data (Name a ...) CTOR ...)
+  (data (List a) (Nil) (Cons a (List a)))                       ; a data type (std's is lib.std.list.List: (use std.list)): (data Name CTOR ...) or (data (Name a ...) CTOR ...)
   (data (Expr t) (Lit : (-> Int (Expr Int))) (IsZero : (-> (Expr Int) (Expr Bool))))   ; GADT: constructors with full signatures
   (def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))   ; type inferred
   (def inc : (-> Int Int) (fn (x) (+ x 1)))                        ; with a type annotation
@@ -60,7 +60,7 @@ Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->flo
   read-line : (-> Unit (! [io exn] (Option String))); read-file : (-> String (! [io exn] (Result String IoError))); write-file append-file : (-> String String (! [io exn] (Result Unit IoError)));
   read-file-bytes : (-> String (! [io exn] (Result Bytes IoError))) and write-file-bytes : (-> String Bytes (! [io exn] (Result Unit IoError))) are read-file and write-file without UTF-8; list-dir : (-> String (! [io exn] (Result (Array String) IoError)));
   file-info : (-> String (! [io exn] (Result FileInfo IoError))); sleep : (-> Int (! [exn async] Unit)) (ms); now-ms : (-> Unit (! [async] Int)); wall-ms : (-> Unit (! [io] Int));
-  args : (-> Unit (! [io] (Array String))); env-var : (-> String (! [io exn] (Option String))); cwd : (-> Unit (! [io exn] String)). In eval, read-line returns (None), and eprint output comes back as `stderr`.
+  args : (-> Unit (! [io] (Array String))) (the program's arguments, without its name); env-var : (-> String (! [io exn] (Option String))); cwd : (-> Unit (! [io exn] String)). In eval, read-line returns (None), and eprint output comes back as `stderr`.
 Concurrency (native builds run it on all cores): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
   task spawned into s has ended; spawn : (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))); await; cancel; yield; timeout : (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a)));
   race : (-> (-> Unit (! e a)) (-> Unit (! e b)) (! [exn async | e] (Either a b))); chan n, send, recv ((None) once closed and empty), close; mutex v and (with-mutex m (fn (x) (Pair new-x result))). Values crossing tasks can't hold Ref/Array. eval's clock is virtual (sleep doesn't wait; time passes only when every task waits) unless `clock: "real"`; `seed` (an integer) picks the interleaving.

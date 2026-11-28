@@ -143,6 +143,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "file-info",
         "(-> String (! [io exn] (Result FileInfo IoError)))",
     ),
+    // The program's arguments, without argv[0] (the program name); empty in eval.
     ("args", "(-> Unit (! [io] (Array String)))"),
     ("env-var", "(-> String (! [io exn] (Option String)))"),
     ("cwd", "(-> Unit (! [io exn] String))"),

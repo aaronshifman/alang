@@ -82,6 +82,14 @@ fn shown(snippet: &str) -> &str {
     snippet
 }
 
+#[test]
+fn the_guide_says_what_args_and_list_are() {
+    assert!(INSTRUCTIONS.contains(
+        "args : (-> Unit (! [io] (Array String))) (the program's arguments, without its name)"
+    ));
+    assert!(INSTRUCTIONS.contains("std's is lib.std.list.List"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lists_tools_and_advertises_them() {
     let f = fx().await;

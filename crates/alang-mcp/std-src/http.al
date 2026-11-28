@@ -1262,33 +1262,56 @@
       (Pair (Cons (Pair k c) xs) (None))
       (Pair xs (Some c)))))
 
-(spec internal.reusable : (-> Response Bytes (! [exn] Bool))
-  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair code (Pair hs rest)) r) (eq (internal.reusable (HttpResponse code "R" hs #x"") rest) r))))
-    (Cons (Pair (Pair 200 (Pair (Nil) #x"")) true)
-    (Cons (Pair (Pair 200 (Pair (internal.cl "0") #x"")) true)
-    (Cons (Pair (Pair 404 (Pair internal.chunked #x"")) true)
-    (Cons (Pair (Pair 200 (Pair (Nil) #x"00")) false)
-    (Cons (Pair (Pair 200 (Pair (Cons (Pair "Connection" "close") (Nil)) #x"")) false)
-    (Cons (Pair (Pair 200 (Pair (Cons (Pair "connection" "keep-alive, CLOSE") (Nil)) #x"")) false)
-    (Cons (Pair (Pair 200 (Pair (Cons (Pair "Connection" "keep-alive") (Nil)) #x"")) true)
-    (Cons (Pair (Pair 200 (Pair (Cons (Pair "Connection" "closed") (Nil)) #x"")) true)
-    (Cons (Pair (Pair 200 (Pair (Cons (Pair "X" "close") (Nil)) #x"")) true)
-    (Cons (Pair (Pair 200 (Pair (append internal.chunked (internal.cl "5")) #x"")) false)
-    (Cons (Pair (Pair 200 (Pair (Cons (Pair "content-length" "5") (Cons (Pair "transfer-encoding" "chunked") (Nil))) #x"")) false)
-    (Cons (Pair (Pair 101 (Pair (Nil) #x"")) false)
-    (Cons (Pair (Pair 102 (Pair (Nil) #x"")) true)
-    (Cons (Pair (Pair 301 (Pair (internal.cl "0") #x"")) true)
-    (Nil)))))))))))))))))))
+(spec internal.connection-has : (-> (List (Pair String String)) String (! [exn] Bool))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair hs t) r) (eq (internal.connection-has hs t) r))))
+    (Cons (Pair (Pair (Nil) "close") false)
+    (Cons (Pair (Pair (Cons (Pair "Connection" "close") (Nil)) "close") true)
+    (Cons (Pair (Pair (Cons (Pair "connection" "keep-alive, CLOSE") (Nil)) "close") true)
+    (Cons (Pair (Pair (Cons (Pair "connection" "keep-alive, CLOSE") (Nil)) "keep-alive") true)
+    (Cons (Pair (Pair (Cons (Pair "Connection" "Keep-Alive") (Nil)) "keep-alive") true)
+    (Cons (Pair (Pair (Cons (Pair "Connection" "closed") (Nil)) "close") false)
+    (Cons (Pair (Pair (Cons (Pair "X" "close") (Nil)) "close") false)
+    (Cons (Pair (Pair (Cons (Pair "Connection" "upgrade") (Cons (Pair "CONNECTION" " close ") (Nil))) "close") true)
+    (Nil)))))))))))))
+; Whether some Connection field of hs (comma-separated, in any header named Connection) is the
+; token t (lower case; fields compare lowered).
+(def internal.connection-has (fn (hs t) (any (fn (f) (eq (internal.lower f) t)) (internal.fields hs "connection"))))
+
+(spec internal.reusable : (-> Bool Response Bytes (! [exn] Bool))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair old (Pair code (Pair hs rest))) r) (eq (internal.reusable old (HttpResponse code "R" hs #x"") rest) r))))
+    (Cons (Pair (Pair false (Pair 200 (Pair (Nil) #x""))) true)
+    (Cons (Pair (Pair false (Pair 200 (Pair (internal.cl "0") #x""))) true)
+    (Cons (Pair (Pair false (Pair 404 (Pair internal.chunked #x""))) true)
+    (Cons (Pair (Pair false (Pair 200 (Pair (Nil) #x"00"))) false)
+    (Cons (Pair (Pair false (Pair 200 (Pair (Cons (Pair "Connection" "close") (Nil)) #x""))) false)
+    (Cons (Pair (Pair false (Pair 200 (Pair (Cons (Pair "connection" "keep-alive, CLOSE") (Nil)) #x""))) false)
+    (Cons (Pair (Pair false (Pair 200 (Pair (Cons (Pair "Connection" "keep-alive") (Nil)) #x""))) true)
+    (Cons (Pair (Pair false (Pair 200 (Pair (Cons (Pair "Connection" "closed") (Nil)) #x""))) true)
+    (Cons (Pair (Pair false (Pair 200 (Pair (Cons (Pair "X" "close") (Nil)) #x""))) true)
+    (Cons (Pair (Pair false (Pair 200 (Pair (append internal.chunked (internal.cl "5")) #x""))) false)
+    (Cons (Pair (Pair false (Pair 200 (Pair (Cons (Pair "content-length" "5") (Cons (Pair "transfer-encoding" "chunked") (Nil))) #x""))) false)
+    (Cons (Pair (Pair false (Pair 101 (Pair (Nil) #x""))) false)
+    (Cons (Pair (Pair false (Pair 102 (Pair (Nil) #x""))) true)
+    (Cons (Pair (Pair false (Pair 301 (Pair (internal.cl "0") #x""))) true)
+    ; HTTP/1.0: only with Connection: keep-alive, and close still wins.
+    (Cons (Pair (Pair true (Pair 200 (Pair (internal.cl "0") #x""))) false)
+    (Cons (Pair (Pair true (Pair 200 (Pair (Cons (Pair "Connection" "Keep-Alive") (internal.cl "0")) #x""))) true)
+    (Cons (Pair (Pair true (Pair 200 (Pair (Cons (Pair "Connection" "keep-alive, close") (Nil)) #x""))) false)
+    (Cons (Pair (Pair true (Pair 200 (Pair (Cons (Pair "Connection" "keep-alive") (Nil)) #x"00"))) false)
+    (Cons (Pair (Pair true (Pair 200 (Pair (Cons (Pair "Keep-Alive" "timeout=5") (Nil)) #x""))) false)
+    (Nil))))))))))))))))))))))))
 ; Whether the connection a response came on may be used again (it was read to its end, and
 ; the response did not end on EOF; the shell checks that): nothing came after the response, it
-; is not a 101 (the connection switched protocols), it has no Connection: close, and it does
-; not carry both a Transfer-Encoding and a Content-Length (a framing two parsers may read
-; differently: request smuggling).
-(def internal.reusable (fn (r rest) (match r ((HttpResponse code _ hs _)
+; is not a 101 (the connection switched protocols), it has no Connection: close, it does not
+; carry both a Transfer-Encoding and a Content-Length (a framing two parsers may read
+; differently: request smuggling), and, for an HTTP/1.0 response (old), it has Connection:
+; keep-alive (HTTP/1.0 closes by default).
+(def internal.reusable (fn (old r rest) (match r ((HttpResponse code _ hs _)
   (if (> (bytes-length rest) 0) false
     (if (eq code 101) false
-      (if (any (fn (f) (eq (internal.lower f) "close")) (internal.fields hs "connection")) false
-        (not (if (is-some (header-get hs "transfer-encoding")) (is-some (header-get hs "content-length")) false)))))))))
+      (if (internal.connection-has hs "close") false
+        (if (if old (not (internal.connection-has hs "keep-alive")) false) false
+          (not (if (is-some (header-get hs "transfer-encoding")) (is-some (header-get hs "content-length")) false))))))))))
 
 ; hs without the headers whose names, lowered, are in ns.
 (def internal.without (fn (ns hs) (filter (fn (p) (match p ((Pair k _) (let ((l (internal.lower k))) (not (any (fn (n) (eq n l)) ns)))))) hs)))
@@ -1346,24 +1369,31 @@
 
 ; Reads from c into parser p until it stops: (Ok (Pair response keep)), keep when the
 ; connection may be pooled again; (Err (Pair e stale)), stale when no byte of a response
-; arrived (a stale pooled connection may be why, so a retry may help). got: whether a byte has
-; arrived. EOF
+; arrived (a stale pooled connection may be why, so a retry may help). seen: the first (at
+; most 8) bytes of the response so far, so a byte has arrived when seen is not empty. EOF
 ; before any byte is (Net (Reset)): the peer hung up without answering.
-(def internal.receive (fn (c p got) (match (tcp-read c 4096)
-  ((Err e) (Err (Pair (Net e) (not got))))
-  ((Ok b) (let ((eof (eq (bytes-length b) 0)))
-    (if (if eof (not got) false) (Err (Pair (Net (Reset)) true))
+; At HttpDone seen holds 8 bytes: the parser only finishes after a status line, which starts
+; "HTTP/1.x" (12 bytes or more), so byte 7 is the x of the first status line, and 48 is "0":
+; an HTTP/1.0 server. (After skipped 1xx responses it is the first one's version: the same
+; server, on the same connection.)
+(def internal.receive (fn (c p seen) (match (tcp-read c 4096)
+  ((Err e) (Err (Pair (Net e) (eq (bytes-length seen) 0))))
+  ((Ok b) (let ((eof (eq (bytes-length b) 0)) (s2 (if (< (bytes-length seen) 8) (let ((x (bytes-append seen b))) (bytes-slice x 0 (min 8 (bytes-length x)))) seen)))
+    (if (if eof (eq (bytes-length seen) 0) false) (Err (Pair (Net (Reset)) true))
       (match (parse-response p b)
-        ((HttpNeedMore q) (internal.receive c q true))
-        ((HttpDone r rest) (Ok (Pair r (if eof false (internal.reusable r rest)))))
+        ((HttpNeedMore q) (internal.receive c q s2))
+        ((HttpDone r rest) (Ok (Pair r (if eof false (internal.reusable (eq (bytes-get s2 7) 48) r rest)))))
         ((HttpBad m) (Err (Pair (BadResponse m) false)))
         ((HttpTooLarge) (Err (Pair (TooLarge) false))))))))))
 
-; Sends req on c and reads the response (the parser bounded by max-body mx).
-(def internal.exchange (fn (c req mx) (match req ((HttpRequest m _ _ _)
+; Sends req on c and reads the response (the parser bounded by max-body mx). A request that
+; asked for Connection: close does not leave its connection to the pool.
+(def internal.exchange (fn (c req mx) (match req ((HttpRequest m _ hs _)
   (match (tcp-write c (print-request req))
     ((Err e) (Err (Pair (Net e) true)))
-    ((Ok _) (internal.receive c (response-parser m mx) false)))))))
+    ((Ok _) (match (internal.receive c (response-parser m mx) #x"")
+      ((Ok (Pair r keep)) (Ok (Pair r (if keep (not (internal.connection-has hs "close")) false))))
+      ((Err x) (Err x)))))))))
 
 ; c back in cl's pool for key k when keep and there is room, else closed.
 (def internal.release (fn (cl k c keep) (match cl ((HttpClient _ _ n m)

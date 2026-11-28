@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @5f058c9c93ae4ed3512c3e1dbf2db4b8460657994afef995669107f21c55a6d3.0
+## #1 2026-11-25T00:00:00Z @7846322cca6afa360a70d6b1fd183781316a48ec40b29d82174075ced3efb3f1.0
 io-shell: url-parse, then request with (HttpRequest "POST" url (Cons (Pair "Content-Type" content-type) (Nil)) body): tcp-connect, tcp-write, tcp-read and tcp-close as request uses them. (post client url content-type body). A content-type holding a control char is (Err (BadRequest …)), before anything is sent. A POST is never retried on a new connection (it may have been processed); a 301, 302 or 303 turns it into a GET without the body, a 307 or 308 sends it again with the body. Everything else is request's.

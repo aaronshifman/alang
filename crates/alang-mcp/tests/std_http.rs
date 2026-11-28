@@ -265,8 +265,10 @@ fn each_redirect_kind_follows_its_rule() {
 #[test]
 fn a_redirect_may_change_host() {
     let c = image();
-    let other = server(each_request(|head, _| {
-        assert!(head.contains("\r\nHost: 127.0.0.1:"), "{head}");
+    let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&heads);
+    let other = server(each_request(move |head, _| {
+        log.lock().unwrap().push(head.to_string());
         ok("over there")
     }));
     let (srv, _) = redirector(302, other.url("/there"));
@@ -279,6 +281,14 @@ fn a_redirect_may_change_host() {
     );
     assert_eq!(value(&c, &src), "(Right (Pair 200 (Some \"over there\")))");
     assert_eq!((srv.conns(), other.conns()), (1, 1));
+    let heads = heads.lock().unwrap();
+    assert_eq!(heads.len(), 1);
+    assert!(
+        heads[0].contains(&format!("\r\nHost: 127.0.0.1:{}\r\n", other.port))
+            || heads[0].ends_with(&format!("\r\nHost: 127.0.0.1:{}", other.port)),
+        "{}",
+        heads[0]
+    );
 }
 
 #[test]
@@ -436,6 +446,8 @@ fn a_stale_pooled_connection_is_retried_for_get() {
         "(use std.http)
          (let ((cl (client-new unit)))
            (let ((a (get cl \"{u}\")))
+             ; The sleep is cosmetic: it lets the server close first, but a request that
+             ; arrives before the close is reset, which is the same stale failure.
              (let ((w (sleep 50)))
                (match (get cl \"{u}\")
                  ((Ok (HttpResponse s _ _ b)) (Right (Pair s (bytes->string b))))
@@ -454,6 +466,7 @@ fn a_stale_pooled_connection_is_not_retried_for_post() {
         "(use std.http)
          (let ((cl (client-new unit)))
            (let ((a (post cl \"{u}\" \"text/plain\" #x\"31\")))
+             ; Cosmetic, as in the GET test.
              (let ((w (sleep 50)))
                (match (post cl \"{u}\" \"text/plain\" #x\"32\")
                  ((Ok (HttpResponse s _ _ b)) (Right (Pair s (bytes->string b))))
@@ -618,7 +631,10 @@ fn a_bad_url_is_refused_before_sending() {
 }
 
 /// Tasks sharing one client each get a connection of their own (the pool is a Mutex; nothing
-/// is held across the io), and every connection ends up pooled.
+/// is held across the io), and every connection ends up pooled. The three gets usually overlap
+/// (the server takes 20 ms each) and open 3 connections, but a task the scheduler starts after
+/// another's response would reuse its connection, so the count is at most 3 and equals the
+/// pool's size.
 #[test]
 fn tasks_can_share_a_client() {
     let c = image();
@@ -634,9 +650,162 @@ fn tasks_can_share_a_client() {
              (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex m (fn (xs) (Pair xs (length xs)))))))))",
         u = srv.url("/")
     );
+    let v = value(&c, &src);
+    let n = srv.conns();
+    assert!((1..=3).contains(&n), "{n}");
     assert_eq!(
-        value(&c, &src),
-        "(Pair (Cons 200 (Cons 200 (Cons 200 (Nil)))) 3)"
+        v,
+        format!("(Pair (Cons 200 (Cons 200 (Cons 200 (Nil)))) {n})")
     );
-    assert_eq!(srv.conns(), 3);
+}
+
+#[test]
+fn an_http_1_0_response_is_reused_only_with_keep_alive() {
+    // The server keeps the socket open either way; without Connection: keep-alive an HTTP/1.0
+    // response means close, so the client opens a second connection.
+    assert_eq!(
+        two_gets(
+            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            "(client-new unit)"
+        ),
+        2
+    );
+    assert_eq!(
+        two_gets(
+            b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+            "(client-new unit)"
+        ),
+        1
+    );
+}
+
+/// An HTTP/1.0 server that closes after each response: its connections are not pooled, so a
+/// POST (never retried) after one still succeeds, on a new connection.
+#[test]
+fn a_post_after_an_http_1_0_response_succeeds() {
+    let c = image();
+    let srv = server(|_, s| {
+        if read_request(s).is_some() {
+            respond(s, b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    let src = format!(
+        "(use std.http)
+         (let ((cl (client-new unit)))
+           (let ((a (post cl \"{u}\" \"text/plain\" #x\"31\")) (w (sleep 50)))
+             (match (Pair a (post cl \"{u}\" \"text/plain\" #x\"32\"))
+               ((Pair (Ok (HttpResponse s _ _ _)) (Ok (HttpResponse t _ _ b))) (Right (Pair (Pair s t) b)))
+               ((Pair x y) (Left (Pair x y))))))",
+        u = srv.url("/")
+    );
+    assert_eq!(value(&c, &src), "(Right (Pair (Pair 200 200) #x\"6f6b\"))");
+    assert_eq!(srv.conns(), 2);
+}
+
+/// A request that sends Connection: close itself does not leave its connection to the pool.
+#[test]
+fn a_request_asking_for_close_is_not_pooled() {
+    let c = image();
+    let srv = server(each_request(|_, _| ok("ok")));
+    let src = format!(
+        "(use std.http)
+         (match (url-parse \"{u}\")
+           ((Err e) (Left e))
+           ((Ok url) (let ((cl (client-new unit)) (r (HttpRequest \"GET\" url (Cons (Pair \"Connection\" \"close\") (Nil)) #x\"\")))
+             (let ((a (request cl r)) (b (request cl r)))
+               (match (Pair a b)
+                 ((Pair (Ok (HttpResponse s _ _ _)) (Ok (HttpResponse t _ _ _))) (Right (Pair s t)))
+                 (_ (Left (BadUrl))))))))",
+        u = srv.url("/")
+    );
+    assert_eq!(value(&c, &src), "(Right (Pair 200 200))");
+    assert_eq!(srv.conns(), 2);
+}
+
+/// A warmed pool shared by more tasks than it holds: every request succeeds (no Busy: no two
+/// tasks get one connection), at most 4 connections are opened, and the pool ends within
+/// pool-per-host.
+#[test]
+fn tasks_share_a_warmed_pool() {
+    let c = image();
+    let srv = server(each_request(|_, _| {
+        std::thread::sleep(Duration::from_millis(10));
+        ok("ok")
+    }));
+    let src = format!(
+        "(use std.http) (use std.list) (use std.task)
+         (let ((cl (client-with 5 1000 2)))
+           (let ((a (get cl \"{u}\")) (b (get cl \"{u}\")))
+             (let ((rs (par-map 4 (fn (i) (match (get cl \"{u}\") ((Ok (HttpResponse s _ _ _)) (show s)) ((Err e) (show e))))
+                                (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Nil))))))))
+               (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex m (fn (xs) (Pair xs (length xs))))))))))",
+        u = srv.url("/")
+    );
+    let v = value(&c, &src);
+    let rs = "(Cons \"200\" (Cons \"200\" (Cons \"200\" (Cons \"200\" (Nil)))))";
+    assert!(v.starts_with(&format!("(Pair {rs} ")), "{v}");
+    let idle: usize = v[rs.len() + 7..v.len() - 1].parse().unwrap();
+    assert!(idle <= 2, "{v}");
+    let n = srv.conns();
+    assert!((1..=4).contains(&n), "{n}");
+}
+
+/// Dropping the client closes its idle connections: once the first client is gone, the server
+/// sees EOF on its connection while the eval is still running (a second client's request
+/// asks the server whether it has).
+#[test]
+fn dropping_the_client_closes_its_idle_connections() {
+    let c = image();
+    let eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&eof);
+    let srv = server(move |i, s| {
+        if i == 0 {
+            while read_request(s).is_some() {
+                respond(s, &ok("first"));
+            }
+            seen.store(true, Ordering::SeqCst);
+            return;
+        }
+        if read_request(s).is_some() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !seen.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let said = if seen.load(Ordering::SeqCst) {
+                "closed"
+            } else {
+                "open"
+            };
+            respond(s, &ok(said));
+        }
+    });
+    let src = format!(
+        "(use std.http)
+         (let ((a (let ((cl (client-new unit))) (match (get cl \"{u}\") ((Ok _) 1) ((Err _) 0)))))
+           (match (get (client-new unit) \"{u}\")
+             ((Ok (HttpResponse _ _ _ b)) (Pair a (bytes->string b)))
+             ((Err e) (Pair a (Some (show e))))))",
+        u = srv.url("/")
+    );
+    assert_eq!(value(&c, &src), "(Pair 1 (Some \"closed\"))");
+    assert!(eof.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_stale_pooled_connection_is_retried_for_head() {
+    let c = image();
+    let srv = stale_after_one();
+    let src = format!(
+        "(use std.http)
+         (match (url-parse \"{u}\")
+           ((Err e) (Left e))
+           ((Ok url) (let ((cl (client-new unit)))
+             (let ((a (get cl \"{u}\")))
+               (match (request cl (HttpRequest \"HEAD\" url (Nil) #x\"\"))
+                 ((Ok (HttpResponse s _ _ b)) (Right (Pair s b)))
+                 ((Err e) (Left e)))))))",
+        u = srv.url("/")
+    );
+    assert_eq!(value(&c, &src), "(Right (Pair 200 #x\"\"))");
+    assert_eq!(srv.conns(), 2);
 }

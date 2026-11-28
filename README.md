@@ -159,8 +159,9 @@ the protocols are alang code in std (`std.net` and `std.http`, new in std 0.3.0)
 - **Builtins.** `net-resolve host`, `tcp-connect host port`, `tcp-listen host port`,
   `tcp-accept`, `tcp-read conn n`, `tcp-write conn bytes` and `tcp-shutdown` (ends the writing
   half) return `(Result _ NetError)` in the row `[io exn]`, and park only their own task.
-  `tcp-close`, `listener-close`, `conn-addrs` and `listener-addr` are `[io]`. A host is a name or
-  an IP literal. Port 0 lets the OS pick one; `listener-addr` tells you which.
+  `tcp-close`, `listener-close`, `conn-addrs` and `listener-addr` are `[io]`; `conn-addrs` gives
+  `(Pair local peer)`, each a `(Pair host port)`. A host is a name or an IP literal. Port 0 lets
+  the OS pick one; `listener-addr` tells you which.
 - **Reading.** `tcp-read` returns at most n bytes, n in 1..=1048576, and empty Bytes at EOF.
 - **Closing.** A socket closes when its last reference is dropped, so an eval, a timeout or a
   cancelled task never leaks one. `tcp-close` and `listener-close` close early; after that its reads,
@@ -169,10 +170,11 @@ the protocols are alang code in std (`std.net` and `std.http`, new in std 0.3.0)
   accepter; another task that tries is `(Err (Busy))`.
 
 **The policy.** The CLI's `eval` and `debug`, `check` and native builds reach any host. MCP `eval`
-and debug sessions reach only loopback (127.0.0.0/8, `::1`), unless the server was started with
-`alang serve --allow-net`. A name that resolves to a mix keeps only its loopback addresses,
-silently. When nothing is left, the builtin returns `(Err (NotAllowed))`, and the reply carries a
-`net.not_allowed` note that names the builtin and the host.
+and debug sessions resolve, connect and listen only on loopback (127.0.0.0/8, `::1`), unless the
+server was started with `alang serve --allow-net`: there, listen on `127.0.0.1`, not `0.0.0.0`. A
+name that resolves to a mix keeps only its loopback addresses, silently. When nothing is left, the
+builtin returns `(Err (NotAllowed))`. The run's first refusal adds a `net.not_allowed` note to the
+reply, naming the builtin and the host; later ones add none.
 
 **Bounded readers.** `std.net`'s `reader` buffers a Conn. `reader-line-max r max` and
 `reader-until-max r delim max` read one piece of at most `max` bytes and give `(NetGot bytes)`,
@@ -191,11 +193,20 @@ An HTTP GET against a server on 127.0.0.1:
 ; (Pair 200 (Some "hello from 127.0.0.1\n")) : (Pair Int (Option String))
 ```
 
-`get`, `post` and `request` keep connections alive in the client's pool and follow up to 5
-redirects with Fetch's rules. A redirect to another host drops `Authorization`,
-`Proxy-Authorization` and `Cookie`. A method, header or URL that can't be sent as given is
-`(Err (BadRequest why))`, before anything is sent. There is no https, and no built-in timeout:
-wrap a call in `timeout`.
+To run it, serve a directory holding `hello.txt` with `python3 -m http.server 8000 --bind
+127.0.0.1`.
+
+`(get client url)`, `(post client url content-type body)` and `(request client (HttpRequest method
+url headers body))`, with a Url from `url-parse`, give `(Ok (HttpResponse status reason headers
+body))` for any final status, 4xx and 5xx included, or an `HttpError`: `(Net e)`, `(BadUrl)`,
+`(UnsupportedScheme)`, `(BadResponse m)`, `(TooLarge)`, `(TooManyRedirects)` or `(BadRequest why)`.
+They keep connections alive in the client's pool and follow redirects with Fetch's rules. A
+redirect to another host drops `Authorization`, `Proxy-Authorization` and `Cookie`.
+`(client-new)` is `(client-with 5 16777216 4)`: the arguments are max-redirects, max-body and
+pool-per-host. A URL string that doesn't parse is `(Err (BadUrl))`, and https is
+`(Err (UnsupportedScheme))`. A method, header or hand-built Url that can't be sent as given is
+`(Err (BadRequest why))`. All three are refused before anything is sent. There is no built-in
+timeout: wrap a call in `timeout`.
 
 An echo server, with `std.net`'s `serve`, which runs each connection's handler in its own task
 and closes the connection when the handler returns:
@@ -216,7 +227,7 @@ and closes the connection when the handler returns:
   (_ (None)))))
 ```
 
-Define it, then evaluate a client against it in the same run:
+Define these, then run the server and a client together in one eval:
 
 ```lisp
 (namespace demo)
@@ -227,7 +238,7 @@ Define it, then evaluate a client against it in the same run:
     (let ((server (spawn s (fn () (serve l echo))))
           (port (match (listener-addr l) ((Pair _ p) p))))
       (match (tcp-connect "127.0.0.1" port)
-        ((Err e) (Err e))
+        ((Err e) (let ((v (listener-close l))) (Err e)))
         ((Ok c) (let ((w (write-string c "hello\nworld\n"))
                       (r (reader c))
                       (a (line r))
@@ -238,18 +249,20 @@ Define it, then evaluate a client against it in the same run:
 ; (Ok (Pair (Some "hello") (Some "world"))) : (Result (Pair (Option String) (Option String)) NetError)
 ```
 
-`listener-close` ends `serve`'s accept loop, and `serve` returns once its handlers have.
+`listener-close` ends `serve`'s accept loop, and `serve` returns `(Ok unit)` once its running
+handlers have finished. It doesn't interrupt a handler parked on a read: to stop at once, cancel
+`serve`'s task (with `timeout` or `race`), or give the handlers their own timeouts.
 
 The new error codes:
 
 | Code | Meaning |
 | --- | --- |
-| `net.bad_port` | A port outside 0..=65535 was given to `tcp-connect` or `tcp-listen`. |
-| `net.bad_size` | A read size outside 1..=1048576 was given to `tcp-read`. |
+| `net.bad_port` | A port outside 0..=65535 was given to `tcp-connect` or `tcp-listen`. A fault; the CLI exits 1, not 101 as for `eval.*`. |
+| `net.bad_size` | A read size outside 1..=1048576 was given to `tcp-read`. A fault; the CLI exits 1, not 101 as for `eval.*`. |
 | `net.not_allowed` | A note: an MCP `eval` or debug session was refused a non-loopback host. |
 | `eval.too_many_sockets` | An eval would hold more than 1024 sockets at once. |
 
-Images made before networking are format 3: copy them with `alang migrate` (see Upgrading),
+Images made before networking are format 3 or older: copy them with `alang migrate` (see Upgrading),
 after renaming any name that is now built in, such as a `tcp-read` or a constructor `Closed`.
 `migrate` keeps the image's std as it was; `alang lib upgrade --codebase FILE lib.std builtin`
 (or the `lib_upgrade` tool) then brings it to 0.3.0, with `std.net` and `std.http`.

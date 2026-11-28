@@ -361,8 +361,12 @@ fn check_time(f: &Fx, secs: u64) {
     .unwrap();
 }
 
-/// A law over `Int`: its exhaustive check never completes, so it takes its whole budget.
-const REFL: &str = "(law int-refl (fn (n) (eq n n)))";
+/// A law over `Int`: its exhaustive check never completes, so it takes its whole budget. Each
+/// trial costs a fixed 20000 iterations, so however fast the build, the time runs out long
+/// before the enumerator's node limit could end the check early (a bare `(eq n n)` reached it
+/// in under a second at opt-level 1).
+const REFL: &str = "(def refl-spin (fn (k) (if (< k 1) 0 (refl-spin (- k 1)))))\n\
+    (law int-refl (fn (n) (eq (+ n (refl-spin 20000)) n)))";
 
 fn slow_check() -> Value {
     json!({"name": "int-refl", "exhaustive": true})
@@ -400,6 +404,8 @@ fn a_slow_check_does_not_block_a_concurrent_view() {
     // Logged when it finished.
     let line = f.log().into_iter().find(|l| l["tool"] == "check").unwrap();
     assert_eq!(line["input"], slow_check());
+    // Deepening ends at its deadline (3/4 of the 3 s budget), far short of the node limit.
+    assert!(c["trials"].as_u64().unwrap() < 100_000, "{r}");
     assert!(line["duration_ms"].as_u64().unwrap() >= 1000, "{line}");
 }
 

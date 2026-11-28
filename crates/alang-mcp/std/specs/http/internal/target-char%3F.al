@@ -1,0 +1,2 @@
+(namespace http.internal)
+(spec target-char? : (-> Char (! [] Bool)) (prop examples (fn () (all (fn (p) (match p ((Pair k r) (eq (target-char? (int->char k)) r)))) (Cons (Pair 0 false) (Cons (Pair 9 false) (Cons (Pair 10 false) (Cons (Pair 13 false) (Cons (Pair 31 false) (Cons (Pair 32 false) (Cons (Pair 33 true) (Cons (Pair 47 true) (Cons (Pair 126 true) (Cons (Pair 127 false) (Cons (Pair 128 true) (Cons (Pair 233 true) (Nil)))))))))))))))))

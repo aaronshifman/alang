@@ -127,13 +127,6 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "http.internal.step",
-        "lib.std.http.internal.step/body/fn-body/arm[0]/rhs/let-body/arm[0]/rhs/arm[2]/rhs/let-body/else/arm[1]/rhs/arm[0]/rhs/else/arm[1]/rhs/arg[0]/arg[0]",
-        "- hd\n+ old",
-        "equivalent: the parser's HEAD flag is read only in the head (framing); once a body \
-         phase starts, nothing reads it again",
-    ),
-    (
-        "http.internal.step",
         "lib.std.http.internal.step/body/fn-body/arm[0]/rhs/let-body/arm[1]/rhs/let-body/arm[5]/rhs/arm[2]/rhs/else/cond/cond/cond/arg[0]",
         "- l\n+ buf",
         "equivalent: buf starts with the trailer line l, which is not empty here (an empty line \
@@ -241,17 +234,13 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.parser-examples-hold",
         "http.internal.chunk-size",
     ),
-    (
-        "http.internal.parser-examples-hold",
-        "http.internal.drop-cr",
-    ),
-    ("http.internal.parser-examples-hold", "http.internal.eof"),
     ("http.internal.parser-examples-hold", "http.internal.fields"),
-    ("http.internal.parser-examples-hold", "http.internal.finish"),
     (
         "http.internal.parser-examples-hold",
         "http.internal.framing",
     ),
+    ("http.internal.parser-examples-hold", "http.internal.sized"),
+    ("http.internal.parser-examples-hold", "http.internal.eof"),
     (
         "http.internal.parser-examples-hold",
         "http.internal.headers",
@@ -260,8 +249,6 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.parser-examples-hold",
         "http.internal.parse-head",
     ),
-    ("http.internal.parser-examples-hold", "http.internal.run"),
-    ("http.internal.parser-examples-hold", "http.internal.sized"),
     ("http.internal.parser-examples-hold", "http.internal.step"),
     ("http.internal.parser-agrees", "http.internal.chunk-size"),
     ("http.internal.parser-agrees", "http.internal.drop-cr"),
@@ -276,14 +263,10 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.parser-agrees", "http.internal.step"),
     ("http.internal.url-examples", "http.internal.authority"),
     ("http.internal.url-examples", "http.internal.has-scheme"),
+    ("http.internal.url-examples", "http.internal.remove-dots"),
     ("http.internal.url-examples", "http.internal.host-port"),
     ("http.internal.url-examples", "http.internal.make-url"),
-    ("http.internal.url-examples", "http.internal.merge"),
-    ("http.internal.url-examples", "http.internal.normalized"),
     ("http.internal.url-examples", "http.internal.parse-absolute"),
-    ("http.internal.url-examples", "http.internal.remove-dots"),
-    ("http.internal.url-examples", "http.internal.resolve-from"),
-    ("http.internal.url-examples", "http.internal.split-target"),
     ("http.internal.url-examples", "http.internal.target"),
     ("http.internal.urls-agree", "http.internal.authority"),
     ("http.internal.urls-agree", "http.internal.has-scheme"),

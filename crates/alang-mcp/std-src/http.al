@@ -96,10 +96,18 @@
 ; path?query, or path when the query is "".
 (def internal.target (fn (path q) (if (eq q "") path (string-append path (string-append "?" q)))))
 
-; The url, when its path and query hold no control byte, space or DEL: a request line with one
-; of those could be read as something else.
+(spec internal.target-char? : (-> Char (! [] Bool))
+  (prop examples (fn () (all (fn (p) (match p ((Pair k r) (eq (internal.target-char? (int->char k)) r))))
+    (Cons (Pair 0 false) (Cons (Pair 9 false) (Cons (Pair 10 false) (Cons (Pair 13 false) (Cons (Pair 31 false) (Cons (Pair 32 false)
+    (Cons (Pair 33 true) (Cons (Pair 47 true) (Cons (Pair 126 true) (Cons (Pair 127 false) (Cons (Pair 128 true) (Cons (Pair 233 true)
+    (Nil)))))))))))))))))
+; Whether c may be sent in a path or query: not a control byte, space or DEL (a request line with
+; one of those could be read as something else).
+(def internal.target-char? (fn (c) (let ((k (char->int c))) (if (<= k 32) false (not (eq k 127))))))
+
+; The url, when its path and query hold only target chars.
 (def internal.make-url (fn (h p path q)
-  (let ((ok (fn (t) (all (fn (c) (let ((k (char->int c))) (if (<= k 32) false (not (eq k 127))))) (chars t)))))
+  (let ((ok (fn (t) (all internal.target-char? (chars t)))))
     (if (ok path) (if (ok q) (Ok (HttpUrl h p path q)) (Err (BadUrl))) (Err (BadUrl))))))
 
 ; path?query text as (Pair path query).
@@ -300,11 +308,8 @@
 ; Whether the method sends a Content-Length even with an empty body.
 (def internal.body-method? (fn (m) (if (eq m "POST") true (eq m "PUT"))))
 
-(spec print-request : (-> Request (! [exn] Bytes))
-  (prop body-last (fn (m n ps q hs b) (let ((x (print-request (HttpRequest "PATCH" (internal.as-url m n ps q) hs b))))
-    (let ((k (bytes-length x)) (j (bytes-length b)))
-      (if (>= k j) (eq (bytes-slice x (- k j) k) b) false)))))
-  (prop examples (fn () (all (fn (p) (match p ((Pair r s) (eq (print-request r) (string->bytes s)))))
+; print-request's examples: requests and the text they print.
+(def internal.request-examples (fn ()
     (Cons (Pair (HttpRequest "GET" (HttpUrl "h" 80 "/" "") (Nil) #x"")
                 "GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\n")
     (Cons (Pair (HttpRequest "POST" (HttpUrl "::1" 8080 "/a" "b") (Cons (Pair "X" "1") (Nil)) #x"")
@@ -336,8 +341,20 @@
                 "PUT / HTTP/1.1\r\nHost: h\r\ntransfer-encoding: chunked\r\nConnection: keep-alive\r\n\r\n")
     (Cons (Pair (HttpRequest "DELETE" (HttpUrl "h" 80 "/" "") (Cons (Pair "Content-Length" "0") (Nil)) #x"")
                 "DELETE / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
-    (Nil))))))))))))))))))))
-(def print-request (fn (r) (match r ((HttpRequest m u hs body) (match u ((HttpUrl h p path q)
+    (Nil))))))))))))))))))
+
+(spec print-request : (-> Request (! [exn] Bytes))
+  (prop body-last (fn (m n ps q hs b) (let ((x (print-request (HttpRequest "PATCH" (internal.as-url m n ps q) hs b))))
+    (let ((k (bytes-length x)) (j (bytes-length b)))
+      (if (>= k j) (eq (bytes-slice x (- k j) k) b) false)))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair r t) (eq (print-request r) (string->bytes t))))) (internal.request-examples)))))
+(spec internal.request-lines : (-> Request (! [exn] (List String)))
+  (prop examples (fn () (all (fn (p) (match p ((Pair r t) (match r ((HttpRequest _ _ _ b)
+    (eq (string->bytes (string-append (join (internal.request-lines r) "\r\n") "\r\n\r\n"))
+        (let ((x (string->bytes t))) (bytes-slice x 0 (- (bytes-length x) (bytes-length b))))))))))
+    (internal.request-examples)))))
+; The request line, then each header line, as print-request prints them (without the CRLFs).
+(def internal.request-lines (fn (r) (match r ((HttpRequest m u hs body) (match u ((HttpUrl h p path q)
   (let ((has (fn (n) (is-some (header-get hs n)))) (k (bytes-length body)) (cls (internal.fields hs "content-length")))
     (let ((te (has "transfer-encoding"))
           (agree (if (is-none (nth cls 0)) false
@@ -349,12 +366,11 @@
                   (append given
                   (append (if add-cl (Cons (Pair "Content-Length" (from-int k)) (Nil)) (Nil))
                           (if (has "connection") (Nil) (Cons (Pair "Connection" "keep-alive") (Nil))))))))
-      (bytes-append
-        (string->bytes (join (Cons (string-append m (string-append " " (string-append (internal.target path q) " HTTP/1.1")))
-                             (append (map (fn (x) (match x ((Pair a b) (string-append a (string-append ": " b))))) all-hs)
-                                     (Cons "" (Cons "" (Nil)))))
-                       "\r\n"))
-        body)))))))))))
+      (Cons (string-append m (string-append " " (string-append (internal.target path q) " HTTP/1.1")))
+            (map (fn (x) (match x ((Pair a b) (string-append a (string-append ": " b))))) all-hs))))))))))))
+
+(def print-request (fn (r) (match r ((HttpRequest _ _ _ body)
+  (bytes-append (string->bytes (string-append (join (internal.request-lines r) "\r\n") "\r\n\r\n")) body)))))
 
 ; ---------------------------------------------------------------- request validation
 
@@ -378,8 +394,8 @@
 ; A generated string as a token: each char that is not a tchar becomes x; "" is "x".
 (def internal.as-token (fn (s) (let ((t (from-chars (map (fn (c) (if (internal.tchar? c) c #\x)) (chars s)))))
   (if (eq t "") "x" t))))
-; A generated string as a header value: CR, LF and NUL become x.
-(def internal.as-value (fn (s) (from-chars (map (fn (c) (let ((k (char->int c))) (if (if (eq k 13) true (if (eq k 10) true (eq k 0))) #\x c))) (chars s)))))
+; A generated string as a header value: control chars but tab, and DEL, become x.
+(def internal.as-value (fn (s) (from-chars (map (fn (c) (if (internal.value-char? c) c #\x)) (chars s)))))
 
 (spec internal.check-headers : (-> (List (Pair String String)) (! [exn] (Option String)))
   (prop clean (fn (hs) (eq (internal.check-headers (map (fn (p) (match p ((Pair k v) (Pair (internal.as-token k) (internal.as-value v))))) hs)) (None))))
@@ -387,23 +403,34 @@
     (Cons (Pair (Nil) (None))
     (Cons (Pair (Cons (Pair "X" "a b\té") (Nil)) (None))
     (Cons (Pair (Cons (Pair "X" "1") (Cons (Pair "Y Z" "2") (Nil))) (Some "a header name is not a token"))
-    (Cons (Pair (Cons (Pair "X" "a\r\nY: 1") (Nil)) (Some "the value of header X holds CR, LF or NUL"))
-    (Cons (Pair (Cons (Pair "X" "a\rb") (Nil)) (Some "the value of header X holds CR, LF or NUL"))
-    (Cons (Pair (Cons (Pair "X" "a\nb") (Nil)) (Some "the value of header X holds CR, LF or NUL"))
-    (Cons (Pair (Cons (Pair "X" (char->string (int->char 0))) (Nil)) (Some "the value of header X holds CR, LF or NUL"))
+    (Cons (Pair (Cons (Pair "X" "a\r\nY: 1") (Nil)) (Some "the value of header X holds a control character"))
+    (Cons (Pair (Cons (Pair "X" "a\rb") (Nil)) (Some "the value of header X holds a control character"))
+    (Cons (Pair (Cons (Pair "X" "a\nb") (Nil)) (Some "the value of header X holds a control character"))
+    (Cons (Pair (Cons (Pair "X" (char->string (int->char 0))) (Nil)) (Some "the value of header X holds a control character"))
     (Cons (Pair (Cons (Pair "" "1") (Nil)) (Some "a header name is not a token"))
-    (Cons (Pair (Cons (Pair "A" "\r") (Cons (Pair "B C" "1") (Nil))) (Some "the value of header A holds CR, LF or NUL"))
-    (Cons (Pair (Cons (Pair "X" "1") (Cons (Pair "Y" "\n") (Nil))) (Some "the value of header Y holds CR, LF or NUL"))
-    (Nil)))))))))))))))
-; None when every header name is a token and no header value holds CR, LF or NUL, else why the
+    (Cons (Pair (Cons (Pair "A" "\r") (Cons (Pair "B C" "1") (Nil))) (Some "the value of header A holds a control character"))
+    (Cons (Pair (Cons (Pair "X" "1") (Cons (Pair "Y" "\n") (Nil))) (Some "the value of header Y holds a control character"))
+    (Cons (Pair (Cons (Pair "X" (char->string (int->char 127))) (Nil)) (Some "the value of header X holds a control character"))
+    (Cons (Pair (Cons (Pair "X" (char->string (int->char 27))) (Nil)) (Some "the value of header X holds a control character"))
+    (Nil)))))))))))))))))
+(spec internal.value-char? : (-> Char (! [] Bool))
+  (prop examples (fn () (all (fn (p) (match p ((Pair k r) (eq (internal.value-char? (int->char k)) r))))
+    (Cons (Pair 0 false) (Cons (Pair 8 false) (Cons (Pair 9 true) (Cons (Pair 10 false) (Cons (Pair 13 false) (Cons (Pair 31 false)
+    (Cons (Pair 32 true) (Cons (Pair 126 true) (Cons (Pair 127 false) (Cons (Pair 128 true) (Cons (Pair 233 true) (Nil))))))))))))))))
+; Whether c may be sent in a header value (RFC 9110 §5.5): a space, a tab, a visible char, or
+; non-ASCII; not another control char or DEL. (The response parser is laxer: it refuses only CR,
+; LF and NUL in the values it reads.)
+(def internal.value-char? (fn (c) (let ((k (char->int c))) (if (eq k 9) true (if (< k 32) false (not (eq k 127)))))))
+
+; None when every header name is a token and no header value holds a control char, else why the
 ; first bad one is bad (a bad name is not quoted: it may hold a CR or LF itself). For request headers here, and response headers alike.
 (def internal.check-headers (fn (hs) (match hs
   ((Nil) (None))
   ((Cons (Pair k v) r)
     (if (internal.token? k)
-      (if (all (fn (c) (let ((n (char->int c))) (if (eq n 13) false (if (eq n 10) false (not (eq n 0)))))) (chars v))
+      (if (all internal.value-char? (chars v))
           (internal.check-headers r)
-          (Some (string-append "the value of header " (string-append k " holds CR, LF or NUL"))))
+          (Some (string-append "the value of header " (string-append k " holds a control character"))))
       (Some "a header name is not a token"))))))
 
 ; Whether b's CR and LF bytes come only as CRLF pairs.
@@ -415,27 +442,36 @@
 ; A char to inject into a method or header name (not a tchar), or into a value.
 (def internal.bad-name-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Cons 32 (Cons 58 (Cons 40 (Cons 34 (Cons 127 (Cons 233 (Cons 9 (Nil))))))))))) (internal.below n 10))
   ((Some k) k) ((None) 120)))))
-(def internal.bad-value-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Nil)))) (internal.below n 3)) ((Some k) k) ((None) 120)))))
+(def internal.bad-value-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Cons 1 (Cons 31 (Cons 127 (Nil))))))) (internal.below n 6)) ((Some k) k) ((None) 120)))))
+; A char to inject into a url's host or path: not allowed there.
+(def internal.bad-url-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Cons 32 (Cons 127 (Cons 9 (Nil))))))) (internal.below n 6)) ((Some k) k) ((None) 120)))))
 ; s with c put in at offset (n mod (|s| + 1)) of its chars.
 (def internal.inject (fn (s c n) (let ((cs (chars s)))
   (let ((i (internal.below n (+ 1 (length cs)))))
     (from-chars (append (take cs i) (Cons c (drop cs i))))))))
 
 (spec internal.check-request : (-> Request (! [exn] (Option String)))
-  (prop prints-clean (fn (m n ps q hs b raw) (let ((u (internal.as-url (string-append "h" m) n ps q)))
+  (prop prints-clean (fn (m h n ps q path hs b raw) (let ((u (if raw (HttpUrl h n path q) (internal.as-url (string-append "h" m) n ps q))))
     (let ((r (if raw (HttpRequest m u hs b)
                (HttpRequest (internal.as-token m) u (map (fn (p) (match p ((Pair k v) (Pair (internal.as-token k) (internal.as-value v))))) hs) b))))
       (match (internal.check-request r)
-        ((None) (let ((x (print-request r))) (internal.crlf-only (bytes-slice x 0 (- (bytes-length x) (bytes-length b))))))
+        ((None) (let ((ls (internal.request-lines r)))
+          (if (all (fn (l) (if (is-some (string-find l "\r")) false (is-none (string-find l "\n")))) ls)
+              (eq (print-request r) (bytes-append (string->bytes (string-append (join ls "\r\n") "\r\n\r\n")) b))
+              false)))
         ((Some _) raw))))))
   (prop refuses (fn (m n ps q hs k v c i) (let ((u (internal.as-url "h" n ps q)) (meth (internal.as-token m))
                                                 (good (map (fn (p) (match p ((Pair a b) (Pair (internal.as-token a) (internal.as-value b))))) hs))
                                                 (name (internal.as-token k)) (val (internal.as-value v)))
+    (match u ((HttpUrl uh up upath uq)
     (all (fn (r) (is-some (internal.check-request r)))
       (Cons (HttpRequest (internal.inject meth (internal.bad-name-char c) i) u good #x"")
       (Cons (HttpRequest meth u (append good (Cons (Pair (internal.inject name (internal.bad-name-char c) i) val) (Nil))) #x"")
       (Cons (HttpRequest meth u (Cons (Pair name (internal.inject val (internal.bad-value-char c) i)) good) #x"")
-      (Nil))))))))
+      (Cons (HttpRequest meth (HttpUrl (internal.inject uh (internal.bad-url-char c) i) up upath uq) good #x"")
+      (Cons (HttpRequest meth (HttpUrl uh up (internal.inject upath (internal.bad-url-char c) i) uq) good #x"")
+      (Cons (HttpRequest meth (HttpUrl uh up upath (internal.inject uq (internal.bad-url-char c) i)) good #x"")
+      (Nil)))))))))))))
   (prop examples (fn () (let ((u (HttpUrl "h" 80 "/" "")))
     (all (fn (p) (match p ((Pair r e) (eq (internal.check-request r) e))))
       (Cons (Pair (HttpRequest "GET" u (Nil) #x"0d0a") (None))
@@ -444,14 +480,29 @@
       (Cons (Pair (HttpRequest "" u (Nil) #x"") (Some "the method is not a token"))
       (Cons (Pair (HttpRequest "G T" u (Cons (Pair "X\r\nY" "1") (Nil)) #x"") (Some "the method is not a token"))
       (Cons (Pair (HttpRequest "GET" u (Cons (Pair "X\r\nY" "1") (Nil)) #x"") (Some "a header name is not a token"))
-      (Cons (Pair (HttpRequest "GET" u (Cons (Pair "X" "a\r\nEvil: 1") (Nil)) #x"") (Some "the value of header X holds CR, LF or NUL"))
-      (Nil)))))))))))))
-; None when r's method and headers may be sent as they are (the method and every header name an
-; RFC 9110 token, no header value with a CR, LF or NUL), else why not. print-request does not
+      (Cons (Pair (HttpRequest "GET" u (Cons (Pair "X" "a\r\nEvil: 1") (Nil)) #x"") (Some "the value of header X holds a control character"))
+      (Cons (Pair (HttpRequest "GET" (HttpUrl "h\r\nX: 1" 80 "/" "") (Nil) #x"") (Some "the url's host or port is not valid"))
+      (Cons (Pair (HttpRequest "GET" (HttpUrl "" 80 "/" "") (Nil) #x"") (Some "the url's host or port is not valid"))
+      (Cons (Pair (HttpRequest "GET" (HttpUrl "h" 65536 "/" "") (Nil) #x"") (Some "the url's host or port is not valid"))
+      (Cons (Pair (HttpRequest "GET" (HttpUrl "[::1]" 80 "/" "") (Nil) #x"") (Some "the url's host or port is not valid"))
+      (Cons (Pair (HttpRequest "GET" (HttpUrl "::1" 80 "/a b" "") (Nil) #x"") (Some "the url's path or query holds a control byte, space or DEL"))
+      (Cons (Pair (HttpRequest "GET" (HttpUrl "h" 80 "/" "q\r\nX: 1") (Nil) #x"") (Some "the url's path or query holds a control byte, space or DEL"))
+      (Cons (Pair (HttpRequest "G\tT" (HttpUrl "h\r" 80 "/ " "") (Nil) #x"") (Some "the method is not a token"))
+      (Cons (Pair (HttpRequest "GET" (HttpUrl "h\r" 80 "/ " "") (Nil) #x"") (Some "the url's host or port is not valid"))
+      (Cons (Pair (HttpRequest "GET" (HttpUrl "h" 80 "/ " "") (Cons (Pair "X Y" "1") (Nil)) #x"") (Some "the url's path or query holds a control byte, space or DEL"))
+      (Cons (Pair (HttpRequest "GET" (HttpUrl "::1" 0 "/é" "?x") (Cons (Pair "X" "a\tb é") (Nil)) #x"") (None))
+      (Nil)))))))))))))))))))))))
+; None when r may be sent as print-request prints it (the method and every header name an RFC
+; 9110 token; the url's host and port as addr-parse reads them, its path and query of target
+; chars; no header value with a control char but tab), else why not. print-request does not
 ; check; request refuses a request this refuses with (BadRequest reason).
-(def internal.check-request (fn (r) (match r ((HttpRequest m _ hs _)
-  (if (internal.token? m) (internal.check-headers hs)
-    (Some "the method is not a token"))))))
+(def internal.check-request (fn (r) (match r ((HttpRequest m u hs _) (match u ((HttpUrl h p path q)
+  (if (internal.token? m)
+    (if (eq (addr-parse (addr-show (NetAddr h p))) (Some (NetAddr h p)))
+      (if (if (all internal.target-char? (chars path)) (all internal.target-char? (chars q)) false) (internal.check-headers hs)
+        (Some "the url's path or query holds a control byte, space or DEL"))
+      (Some "the url's host or port is not valid"))
+    (Some "the method is not a token"))))))))
 
 ; ---------------------------------------------------------------- the response parser
 
@@ -1107,6 +1158,8 @@
 ; Test-only: the parser on examples: where the parser waits. Each is true when the input gives what it should.
 (def internal.parser-waits (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
     ; where it waits
+    (Cons (internal.waits pr 9 "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhe"
+            (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (HttpResponse 200 "OK" (internal.cl "5") #x"") (internal.Sized 3) (Cons (Pair 0 #x"6865") (Nil)) 0))))
     (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nX: 1"
             (HttpNeedMore (HttpParser false 9 65536 #x"583a2031" (internal.Head 4 17 (Cons (string->bytes "HTTP/1.1 200 OK") (Nil)) 0))))
     (Cons (internal.waits pr 9 "HTTP/1.1 200 OK\r\nX: 1\r\n"
@@ -1133,7 +1186,7 @@
               (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 (internal.cl "3") #x"") (internal.Sized 1) (Cons (Pair 1 #x"6162") (Nil)) 0))))
     (Cons (eq (pr (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 (Nil) #x"") (internal.UntilClose) (Nil) 0)) #x"")
               (HttpDone (internal.ok200 (Nil) #x"") #x""))
-    (Nil)))))))))))))))))
+    (Nil))))))))))))))))))
 
 ; The examples fed whole (the laws; the spec feeds them in pieces too, one group per property).
 (def internal.parser-examples (fn (pr) (all (fn (x) x) (append (internal.parser-status pr false) (append (internal.parser-framing pr false)

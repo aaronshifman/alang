@@ -1,2 +1,2 @@
 (namespace http.internal)
-(def check-headers (fn (hs) (match hs ((Nil) (None)) ((Cons (Pair k v) r) (if (token? k) (if (all (fn (c) (let ((n (char->int c))) (if (eq n 13) false (if (eq n 10) false (not (eq n 0)))))) (chars v)) (check-headers r) (Some (string-append "the value of header " (string-append k " holds CR, LF or NUL")))) (Some "a header name is not a token"))))))
+(def check-headers (fn (hs) (match hs ((Nil) (None)) ((Cons (Pair k v) r) (if (token? k) (if (all value-char? (chars v)) (check-headers r) (Some (string-append "the value of header " (string-append k " holds a control character")))) (Some "a header name is not a token"))))))

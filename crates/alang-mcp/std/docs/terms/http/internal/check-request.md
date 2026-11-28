@@ -1,2 +1,6 @@
-## #1 2026-11-25T00:00:00Z @dca389f607bba9ed7b532a8381b088728a89f6980896613fe516fd834b164feb.0
-None when the request may be sent as print-request prints it: its method and every header name are RFC 9110 tokens (one or more of the ASCII letters and digits and !#$%&'*+-.^_`|~), and no header value holds a CR, LF or NUL; else (Some reason). print-request does not check; request does, and refuses with (BadRequest reason) before sending anything. A request that passes prints to a head whose CR and LF bytes come only as CRLF pairs, the line ends. The header part, internal.check-headers, is meant for response headers too.
+## #1 2026-11-25T00:00:00Z @6c151624af98cfed55b4087c98e23f060e8f5899bc0feb704eb6becfa6b94580.0
+None when the request may be sent as print-request prints it, else (Some reason):
+- its method and every header name are RFC 9110 tokens (one or more of the ASCII letters and digits and !#$%&'*+-.^_`|~);
+- the url's host and port read back through addr-parse (host chars as std.net allows them, port 0..=65535), and its path and query hold no control byte, space or DEL;
+- no header value holds a control char other than tab, or DEL (RFC 9110 §5.5; the response parser is laxer, refusing only CR, LF and NUL in what it reads).
+print-request does not check; request does, and refuses with (BadRequest reason) before sending anything. For a request that passes, no line of internal.request-lines holds a CR or LF, and print-request is exactly those lines joined with CRLF, then CRLF CRLF and the body. The header part, internal.check-headers, is meant for response headers too.

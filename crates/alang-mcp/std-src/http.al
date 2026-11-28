@@ -16,7 +16,7 @@
 
 ; ---------------------------------------------------------------- types
 
-(data HttpError (Net NetError) (BadUrl) (UnsupportedScheme) (BadResponse String) (TooLarge) (TooManyRedirects))
+(data HttpError (Net NetError) (BadUrl) (UnsupportedScheme) (BadResponse String) (TooLarge) (TooManyRedirects) (BadRequest String))
 
 ; host (without brackets), port, path (starts with /), query (without the ?; "" is none).
 (data Url (HttpUrl String Int String String))
@@ -355,6 +355,103 @@
                                      (Cons "" (Cons "" (Nil)))))
                        "\r\n"))
         body)))))))))))
+
+; ---------------------------------------------------------------- request validation
+
+(spec internal.tchar? : (-> Char (! [exn] Bool))
+  (prop ascii (fn () (all (fn (k) (eq (internal.tchar? (int->char k))
+                                      (is-some (string-find "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" (char->string (int->char k))))))
+                          (range 0 128))))
+  (prop non-ascii (fn () (all (fn (k) (not (internal.tchar? (int->char k)))) (Cons 128 (Cons 233 (Cons 20013 (Nil))))))))
+; Whether c is an RFC 9110 tchar: an ASCII letter or digit, or one of !#$%&'*+-.^_`|~.
+(def internal.tchar? (fn (c) (if (is-alpha c) true (if (is-digit c) true (is-some (string-find "!#$%&'*+-.^_`|~" (char->string c)))))))
+
+(spec internal.token? : (-> String (! [exn] Bool))
+  (prop examples (fn () (all (fn (p) (match p ((Pair s r) (eq (internal.token? s) r))))
+    (Cons (Pair "GET" true) (Cons (Pair "M-SEARCH" true) (Cons (Pair "x" true) (Cons (Pair "" false) (Cons (Pair "a b" false)
+    (Cons (Pair "a:" false) (Cons (Pair "é" false) (Cons (Pair "GET\r\n" false) (Cons (Pair "!#$%&'*+-.^_`|~09AZaz" true) (Nil)))))))))))))
+  (prop appended (fn (s c) (let ((t (internal.as-token s)))
+    (eq (internal.token? (string-append t (char->string c))) (internal.tchar? c))))))
+; Whether s is a token: one or more tchars (a method, a header name).
+(def internal.token? (fn (s) (if (eq s "") false (all internal.tchar? (chars s)))))
+
+; A generated string as a token: each char that is not a tchar becomes x; "" is "x".
+(def internal.as-token (fn (s) (let ((t (from-chars (map (fn (c) (if (internal.tchar? c) c #\x)) (chars s)))))
+  (if (eq t "") "x" t))))
+; A generated string as a header value: CR, LF and NUL become x.
+(def internal.as-value (fn (s) (from-chars (map (fn (c) (let ((k (char->int c))) (if (if (eq k 13) true (if (eq k 10) true (eq k 0))) #\x c))) (chars s)))))
+
+(spec internal.check-headers : (-> (List (Pair String String)) (! [exn] (Option String)))
+  (prop clean (fn (hs) (eq (internal.check-headers (map (fn (p) (match p ((Pair k v) (Pair (internal.as-token k) (internal.as-value v))))) hs)) (None))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair hs r) (eq (internal.check-headers hs) r))))
+    (Cons (Pair (Nil) (None))
+    (Cons (Pair (Cons (Pair "X" "a b\té") (Nil)) (None))
+    (Cons (Pair (Cons (Pair "X" "1") (Cons (Pair "Y Z" "2") (Nil))) (Some "a header name is not a token"))
+    (Cons (Pair (Cons (Pair "X" "a\r\nY: 1") (Nil)) (Some "the value of header X holds CR, LF or NUL"))
+    (Cons (Pair (Cons (Pair "X" "a\rb") (Nil)) (Some "the value of header X holds CR, LF or NUL"))
+    (Cons (Pair (Cons (Pair "X" "a\nb") (Nil)) (Some "the value of header X holds CR, LF or NUL"))
+    (Cons (Pair (Cons (Pair "X" (char->string (int->char 0))) (Nil)) (Some "the value of header X holds CR, LF or NUL"))
+    (Cons (Pair (Cons (Pair "" "1") (Nil)) (Some "a header name is not a token"))
+    (Cons (Pair (Cons (Pair "A" "\r") (Cons (Pair "B C" "1") (Nil))) (Some "the value of header A holds CR, LF or NUL"))
+    (Cons (Pair (Cons (Pair "X" "1") (Cons (Pair "Y" "\n") (Nil))) (Some "the value of header Y holds CR, LF or NUL"))
+    (Nil)))))))))))))))
+; None when every header name is a token and no header value holds CR, LF or NUL, else why the
+; first bad one is bad (a bad name is not quoted: it may hold a CR or LF itself). For request headers here, and response headers alike.
+(def internal.check-headers (fn (hs) (match hs
+  ((Nil) (None))
+  ((Cons (Pair k v) r)
+    (if (internal.token? k)
+      (if (all (fn (c) (let ((n (char->int c))) (if (eq n 13) false (if (eq n 10) false (not (eq n 0)))))) (chars v))
+          (internal.check-headers r)
+          (Some (string-append "the value of header " (string-append k " holds CR, LF or NUL"))))
+      (Some "a header name is not a token"))))))
+
+; Whether b's CR and LF bytes come only as CRLF pairs.
+(def internal.crlf-only (fn (b) (let ((n (bytes-length b)))
+  (all (fn (i) (let ((k (bytes-get b i)))
+                 (if (eq k 13) (if (< (+ i 1) n) (eq (bytes-get b (+ i 1)) 10) false)
+                   (if (eq k 10) (if (> i 0) (eq (bytes-get b (- i 1)) 13) false) true))))
+       (range 0 n)))))
+; A char to inject into a method or header name (not a tchar), or into a value.
+(def internal.bad-name-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Cons 32 (Cons 58 (Cons 40 (Cons 34 (Cons 127 (Cons 233 (Cons 9 (Nil))))))))))) (internal.below n 10))
+  ((Some k) k) ((None) 120)))))
+(def internal.bad-value-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Nil)))) (internal.below n 3)) ((Some k) k) ((None) 120)))))
+; s with c put in at offset (n mod (|s| + 1)) of its chars.
+(def internal.inject (fn (s c n) (let ((cs (chars s)))
+  (let ((i (internal.below n (+ 1 (length cs)))))
+    (from-chars (append (take cs i) (Cons c (drop cs i))))))))
+
+(spec internal.check-request : (-> Request (! [exn] (Option String)))
+  (prop prints-clean (fn (m n ps q hs b raw) (let ((u (internal.as-url (string-append "h" m) n ps q)))
+    (let ((r (if raw (HttpRequest m u hs b)
+               (HttpRequest (internal.as-token m) u (map (fn (p) (match p ((Pair k v) (Pair (internal.as-token k) (internal.as-value v))))) hs) b))))
+      (match (internal.check-request r)
+        ((None) (let ((x (print-request r))) (internal.crlf-only (bytes-slice x 0 (- (bytes-length x) (bytes-length b))))))
+        ((Some _) raw))))))
+  (prop refuses (fn (m n ps q hs k v c i) (let ((u (internal.as-url "h" n ps q)) (meth (internal.as-token m))
+                                                (good (map (fn (p) (match p ((Pair a b) (Pair (internal.as-token a) (internal.as-value b))))) hs))
+                                                (name (internal.as-token k)) (val (internal.as-value v)))
+    (all (fn (r) (is-some (internal.check-request r)))
+      (Cons (HttpRequest (internal.inject meth (internal.bad-name-char c) i) u good #x"")
+      (Cons (HttpRequest meth u (append good (Cons (Pair (internal.inject name (internal.bad-name-char c) i) val) (Nil))) #x"")
+      (Cons (HttpRequest meth u (Cons (Pair name (internal.inject val (internal.bad-value-char c) i)) good) #x"")
+      (Nil))))))))
+  (prop examples (fn () (let ((u (HttpUrl "h" 80 "/" "")))
+    (all (fn (p) (match p ((Pair r e) (eq (internal.check-request r) e))))
+      (Cons (Pair (HttpRequest "GET" u (Nil) #x"0d0a") (None))
+      (Cons (Pair (HttpRequest "M-SEARCH" u (Cons (Pair "X-Y_z~" "a\tb") (Nil)) #x"") (None))
+      (Cons (Pair (HttpRequest "GET / HTTP/1.1\r\nX: y\r\n\r\nGET" u (Nil) #x"") (Some "the method is not a token"))
+      (Cons (Pair (HttpRequest "" u (Nil) #x"") (Some "the method is not a token"))
+      (Cons (Pair (HttpRequest "G T" u (Cons (Pair "X\r\nY" "1") (Nil)) #x"") (Some "the method is not a token"))
+      (Cons (Pair (HttpRequest "GET" u (Cons (Pair "X\r\nY" "1") (Nil)) #x"") (Some "a header name is not a token"))
+      (Cons (Pair (HttpRequest "GET" u (Cons (Pair "X" "a\r\nEvil: 1") (Nil)) #x"") (Some "the value of header X holds CR, LF or NUL"))
+      (Nil)))))))))))))
+; None when r's method and headers may be sent as they are (the method and every header name an
+; RFC 9110 token, no header value with a CR, LF or NUL), else why not. print-request does not
+; check; request refuses a request this refuses with (BadRequest reason).
+(def internal.check-request (fn (r) (match r ((HttpRequest m _ hs _)
+  (if (internal.token? m) (internal.check-headers hs)
+    (Some "the method is not a token"))))))
 
 ; ---------------------------------------------------------------- the response parser
 

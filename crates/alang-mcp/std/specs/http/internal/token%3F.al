@@ -1,0 +1,2 @@
+(namespace http.internal)
+(spec token? : (-> String (! [exn] Bool)) (prop appended (fn (s c) (let ((t (as-token s))) (eq (token? (string-append t (char->string c))) (tchar? c))))) (prop examples (fn () (all (fn (p) (match p ((Pair s r) (eq (token? s) r)))) (Cons (Pair "GET" true) (Cons (Pair "M-SEARCH" true) (Cons (Pair "x" true) (Cons (Pair "" false) (Cons (Pair "a b" false) (Cons (Pair "a:" false) (Cons (Pair "é" false) (Cons (Pair "GET\r\n" false) (Cons (Pair "!#$%&'*+-.^_`|~09AZaz" true) (Nil))))))))))))))

@@ -1,0 +1,400 @@
+//! N4 sockets natively, against the interpreter (the oracle). Loopback only; listeners use port 0
+//! and read the port back with listener-addr. Every row runs natively under one worker and under
+//! eight.
+#![allow(clippy::result_large_err)]
+
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use alang_interp::{Config, EvalOutcome, eval};
+use alang_llvm::*;
+use alang_store::Codebase;
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+fn have_clang() -> bool {
+    let ok = find_clang().is_some();
+    if !ok {
+        eprintln!("warning: clang not found; skipping native net tests");
+    }
+    ok
+}
+
+/// Builds and runs `main` with `ALANG_THREADS=threads` and the leak check on.
+fn native(c: &Codebase, threads: usize) -> (String, String, i32) {
+    let d = std::env::temp_dir().join(format!(
+        "alang-net-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    let out = d.join("prog");
+    build(c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let o = Command::new(&out)
+        .env("ALANG_CHECK_LEAKS", "1")
+        .env("ALANG_THREADS", threads.to_string())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+        o.status.code().unwrap_or(-1),
+    )
+}
+
+fn codebase(src: &str) -> Codebase {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(src).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    c
+}
+
+fn config() -> Config {
+    Config {
+        timeout: Duration::from_secs(30),
+        max_steps: 100_000_000,
+        ..Config::default()
+    }
+}
+
+/// The interpreter's stdout for `(main unit)`, which must return unit.
+fn interp(c: &Codebase, src: &str) -> String {
+    let r = eval(c, "(main unit)", &config()).unwrap_or_else(|d| panic!("{src}: {d:#?}"));
+    assert_eq!(r.outcome, EvalOutcome::Value("unit".into()), "{src}");
+    r.stdout
+}
+
+/// Runs `(main unit)` in the interpreter and natively under 1 and 8 workers, and asserts the
+/// same output, exit 0 and an empty stderr. Returns the output.
+fn same_output(src: &str) -> String {
+    let c = codebase(src);
+    let want = interp(&c, src);
+    for threads in [1, 8] {
+        let (out, err, code) = native(&c, threads);
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (want.as_str(), "", 0),
+            "ALANG_THREADS={threads}: {src}"
+        );
+    }
+    want
+}
+
+/// Like `same_output`, after replacing each port (a digit run after a space) with `N`: ports
+/// differ per run.
+fn same_shape(src: &str) -> String {
+    let c = codebase(src);
+    let want = ports(&interp(&c, src));
+    for threads in [1, 8] {
+        let (out, err, code) = native(&c, threads);
+        assert_eq!(
+            (ports(&out).as_str(), err.as_str(), code),
+            (want.as_str(), "", 0),
+            "ALANG_THREADS={threads}: {src}"
+        );
+    }
+    want
+}
+
+fn ports(s: &str) -> String {
+    let mut out = String::new();
+    let mut after_space = false;
+    let mut in_run = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() && (after_space || in_run) {
+            if !in_run {
+                out.push('N');
+                in_run = true;
+            }
+            continue;
+        }
+        in_run = false;
+        after_space = ch == ' ';
+        out.push(ch);
+    }
+    out
+}
+
+/// The fault `code` in both backends: the interpreter's diagnostic, and natively exit 101 with
+/// the same first line (`error[code]: message (in `main`)`).
+fn faults_alike(src: &str, code: &str) {
+    let c = codebase(src);
+    let ds = eval(&c, "(main unit)", &config()).unwrap_err();
+    assert_eq!(ds[0].code, code, "interpreter: {src}");
+    let (message, _) = ds[0]
+        .message
+        .split_once(" (in `")
+        .unwrap_or_else(|| panic!("{src}: no location in {:?}", ds[0].message));
+    let want = format!("error[{code}]: {message} (in `main`)");
+    for threads in [1, 8] {
+        let (_, err, status) = native(&c, threads);
+        assert_eq!(status, 101, "ALANG_THREADS={threads}: {src}: {err}");
+        assert_eq!(
+            err.lines().next(),
+            Some(want.as_str()),
+            "ALANG_THREADS={threads}: {src}"
+        );
+    }
+}
+
+/// The interpreter tests' helpers (alang-interp/tests/net.rs), plus a three-connection server.
+const ECHO: &str = "\
+(def port-of (fn (l) (match (listener-addr l) ((Pair h p) p))))\n\
+(def echo-one (fn (l) (match (tcp-accept l) ((Err e) unit) ((Ok c) (echo-loop c)))))\n\
+(def echo-loop (fn (c) (match (tcp-read c 4096) ((Err e) unit) ((Ok b) (if (eq (bytes-length b) 0) (let ((x (tcp-shutdown c))) unit) (match (tcp-write c b) ((Ok u) (echo-loop c)) ((Err e) unit)))))))\n\
+(def read-all (fn (c acc) (match (tcp-read c 4096) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok acc) (read-all c (bytes-append acc b)))))))\n\
+(def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))\n\
+(def count-all (fn (c n) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok n) (count-all c (+ n (bytes-length b))))))))\n\
+(def err-of (fn (r) (match r ((Ok x) \"ok\") ((Err e) (show e)))))\n\
+(def dbl (fn (b n) (if (eq n 0) b (dbl (bytes-append b b) (- n 1)))))\n\
+(def serve-n (fn (l n) (if (eq n 0) unit (let ((u (echo-one l))) (serve-n l (- n 1))))))\n\
+(def client (fn (port k) (let ((c (ok (tcp-connect \"127.0.0.1\" port))) (b (bytes-from-array (array-new 10240 k))) (w (ok (tcp-write c b))) (h (ok (tcp-shutdown c))) (r (ok (read-all c #x\"\")))) (if (eq r b) (bytes-length r) -1))))\n";
+
+/// `(def main …)` printing `(show e)`, after the helpers.
+fn main_showing(e: &str) -> String {
+    format!("{ECHO}(def main (fn () (println (show {e}))))")
+}
+
+/// Binds `l` to a listener, `c` to a client conn and `sc` to the server side of it.
+const PAIR: &str = "(l (ok (tcp-listen \"127.0.0.1\" 0))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (sc (ok (tcp-accept l)))";
+
+#[test]
+fn literals_resolve_and_print_like_rust() {
+    if !have_clang() {
+        return;
+    }
+    // Address text is Rust's Display: RFC 5952 with the IPv4-mapped form, and an IPv4-compatible
+    // address in hex (inet_ntop would print `::1.2.3.4`).
+    let hosts = [
+        "127.0.0.1",
+        "0.0.0.0",
+        "::1",
+        "::",
+        "::ffff:1.2.3.4",
+        "::ffff:127.0.0.1",
+        "::1.2.3.4",
+        "2001:db8::1",
+        "2001:DB8:0:0:1:0:0:1",
+        "1:0:0:2:0:0:0:3",
+        "1:0:1:0:1:0:1:0",
+        "0:0:1::",
+        "fe80::1:2",
+        "",
+        "no such host",
+        "a\\tb",
+    ];
+    let rows: Vec<String> = hosts
+        .iter()
+        .enumerate()
+        .map(|(i, h)| format!("(u{i} (println (show (net-resolve \"{h}\"))))"))
+        .collect();
+    let long = "a".repeat(254);
+    let out = same_output(&format!(
+        "(def main (fn () (let ({} (z (println (show (net-resolve \"{long}\"))))) unit)))",
+        rows.join(" ")
+    ));
+    assert!(out.starts_with("(Ok (array \"127.0.0.1\"))\n"), "{out}");
+    assert!(out.contains("(Ok (array \"::102:304\"))"), "{out}");
+}
+
+#[test]
+fn localhost_resolves_alike() {
+    if !have_clang() {
+        return;
+    }
+    use std::net::ToSocketAddrs;
+    if ("localhost", 0u16).to_socket_addrs().is_err() {
+        eprintln!("skipped: localhost doesn't resolve");
+        return;
+    }
+    same_output("(def main (fn () (println (show (net-resolve \"localhost\")))))");
+}
+
+#[test]
+fn connecting_by_name_reaches_a_loopback_listener() {
+    if !have_clang() {
+        return;
+    }
+    use std::net::ToSocketAddrs;
+    let v4 = std::net::IpAddr::from([127, 0, 0, 1]);
+    let resolves = ("localhost", 0u16)
+        .to_socket_addrs()
+        .is_ok_and(|mut a| a.any(|a| a.ip() == v4));
+    if !resolves {
+        eprintln!("skipped: localhost doesn't resolve to 127.0.0.1");
+        return;
+    }
+    let out = same_output(&main_showing(
+        "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (c (tcp-connect \"localhost\" (port-of l))) (sc (ok (tcp-accept l)))) (match c ((Ok x) (match (conn-addrs x) ((Pair a (Pair h p)) (Pair h (eq p (port-of l)))))) ((Err e) (Pair (show e) false))))",
+    ));
+    assert_eq!(out, "(Pair \"127.0.0.1\" true)\n");
+}
+
+#[test]
+fn listening_reports_the_port_and_twice_is_addr_in_use() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(&main_showing(
+        "(match (tcp-listen \"127.0.0.1\" 0) ((Ok l) (match (listener-addr l) ((Pair h p) (let ((r (match (tcp-listen h p) ((Ok m) \"bound twice\") ((Err e) (show e)))) (u (listener-close l))) (Pair h (Pair (> p 0) r)))))) ((Err e) (Pair (show e) (Pair false \"\"))))",
+    ));
+    assert_eq!(out, "(Pair \"127.0.0.1\" (Pair true \"(AddrInUse)\"))\n");
+}
+
+#[test]
+fn a_closed_listener_says_closed_and_keeps_its_address() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(&main_showing(
+        "(let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (listener-close l)) (b (listener-close l)) (r (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e))))) (match (listener-addr l) ((Pair h p) (Pair r (> p 0)))))",
+    ));
+    assert_eq!(out, "(Pair \"(Closed)\" true)\n");
+}
+
+#[test]
+fn a_closed_conn_says_closed() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(&main_showing(&format!(
+        "(let ({PAIR} (x (tcp-close c)) (y (tcp-close c)) (r (tcp-read c 10)) (w (tcp-write c #x\"01\")) (h (tcp-shutdown c)) (z (tcp-close sc))) (Pair r (Pair w h)))"
+    )));
+    assert_eq!(
+        out,
+        "(Pair (Err (Closed)) (Pair (Err (Closed)) (Err (Closed))))\n"
+    );
+}
+
+#[test]
+fn echo_with_half_close() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(&main_showing(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write c #x\"68656c6c6f\"))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
+    ));
+    assert_eq!(out, "(Ok #x\"68656c6c6f\")\n");
+}
+
+#[test]
+fn a_peer_close_reads_as_eof() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(&main_showing(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (match (tcp-accept l) ((Ok c) (tcp-close c)) ((Err e) unit))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (tcp-read c 10))))",
+    ));
+    assert_eq!(out, "(Ok #x\"\")\n");
+}
+
+#[test]
+fn a_large_write_parks_and_keeps_its_progress() {
+    if !have_clang() {
+        return;
+    }
+    // 2 MiB is more than a loopback socket buffers, so the write parks part-way.
+    let out = same_output(&main_showing(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (count-all (ok (tcp-accept l)) 0)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write c (dbl #x\"61\" 21)))) (h (ok (tcp-shutdown c)))) (await t))))",
+    ));
+    assert_eq!(out, "(Ok 2097152)\n");
+}
+
+#[test]
+fn connecting_to_a_port_nothing_listens_on_is_refused() {
+    if !have_clang() {
+        return;
+    }
+    // A port held by a connected socket, which nobody listens on, refuses (macOS lets a SYN to a
+    // bound, non-listening socket time out). Holding the connection keeps the port taken.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let out = same_output(&main_showing(&format!(
+        "(err-of (tcp-connect \"127.0.0.1\" {port}))"
+    )));
+    assert_eq!(out, "\"(Refused)\"\n");
+    drop((held, l));
+}
+
+#[test]
+fn bad_hosts_are_not_found() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(&format!(
+        "{ECHO}(def main (fn () (let ((a (println (err-of (tcp-connect \"no such host\" 80)))) (b (println (err-of (tcp-listen \"\" 0))))) unit)))"
+    ));
+    assert_eq!(out, "(HostNotFound)\n(HostNotFound)\n");
+}
+
+#[test]
+fn bad_ports_and_sizes_fault_alike() {
+    if !have_clang() {
+        return;
+    }
+    faults_alike(
+        "(def main (fn () (let ((x (tcp-listen \"127.0.0.1\" 65536))) unit)))",
+        "net.bad_port",
+    );
+    // The port is checked before the host (plan A11).
+    faults_alike(
+        "(def main (fn () (let ((x (tcp-connect \"no such host\" -1))) unit)))",
+        "net.bad_port",
+    );
+    for n in ["0", "1048577"] {
+        faults_alike(
+            &format!("{ECHO}(def main (fn () (let ({PAIR} (r (tcp-read c {n}))) unit)))"),
+            "net.bad_size",
+        );
+    }
+}
+
+#[test]
+fn echo_server_and_client_agree() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(&format!(
+        "{ECHO}(def main (fn () (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (p (port-of l)) \
+          (rs (scope (fn (s) (let ((srv (spawn s (fn () (serve-n l 3)))) \
+            (a (spawn s (fn () (client p 1)))) (b (spawn s (fn () (client p 2)))) (c (spawn s (fn () (client p 3)))) \
+            (ra (await a)) (rb (await b)) (rc (await c))) \
+            (Pair (+ (if (> ra 0) 1 0) (+ (if (> rb 0) 1 0) (if (> rc 0) 1 0))) (+ ra (+ rb rc)))))))) \
+          (println (show rs)))))"
+    ));
+    assert_eq!(out, "(Pair 3 30720)\n");
+}
+
+#[test]
+fn eval_shows_the_same_conn_text() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_shape(&format!(
+        "{ECHO}(def main (fn () (let ({PAIR}) (println (show (conn-addrs c))))))"
+    ));
+    assert_eq!(
+        out,
+        "(Pair (Pair \"127.0.0.1\" N) (Pair \"127.0.0.1\" N))\n"
+    );
+}
+
+#[test]
+fn an_ipv6_listener_reports_its_address() {
+    if !have_clang() {
+        return;
+    }
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    }
+    let out = same_shape(&format!(
+        "{ECHO}(def main (fn () (let ((l (ok (tcp-listen \"::1\" 0))) (c (ok (tcp-connect \"::1\" (port-of l)))) (sc (ok (tcp-accept l)))) (println (show (Pair (listener-addr l) (conn-addrs sc)))))))"
+    ));
+    assert_eq!(
+        out,
+        "(Pair (Pair \"::1\" N) (Pair (Pair \"::1\" N) (Pair \"::1\" N)))\n"
+    );
+}

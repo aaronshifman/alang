@@ -19,9 +19,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #if defined(__APPLE__)
 #include <sys/random.h> /* getentropy */
+#endif
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#define ALANG_KQUEUE 1
+#include <sys/event.h>
+#else
+#include <sys/epoll.h>
 #endif
 #include <time.h>
 #include <unwind.h>
@@ -78,7 +88,7 @@ static void unlock(Lock *l) { atomic_store_explicit(&l->v, 0, memory_order_relea
 
 /* ---- objects -------------------------------------------------------------------------- */
 typedef struct { uint32_t rc; uint16_t tag : 14, mut : 1, shared : 1; uint16_t arity; } Hdr;
-enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX, T_CONT, T_BYTES };
+enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX, T_CONT, T_BYTES, T_CONN, T_LISTENER };
 /* A continuation (V7, H34): defined with the handlers, below. */
 typedef struct ContO ContO;
 typedef struct { Hdr h; W f[]; } Ctor;
@@ -120,6 +130,21 @@ typedef struct {
     WaitQ senders, recvs;
 } ChanO;
 typedef struct { Hdr h; Lock lock; int held; WaitQ waiters; W v; } MutexO;
+/* A socket (N4): a Conn or a Listener. Born shared (atomic RC), like a Mutex: it may cross tasks.
+ * Every syscall on `fd` happens under `lock`, so tcp-close never races a read on a reused
+ * descriptor (plan A15). `rwait` (a reader or accepter) and `wwait` (a writer, or the connecter
+ * of a half-made conn) are set only while that task is parked (plan A14); whoever wakes it
+ * clears them. `slot` is its index in the poller's table (plan A5). The addresses are cached
+ * when it is made, so a closed socket still reports them (plan A2). */
+typedef struct {
+    Hdr h; Lock lock; int fd; int closed;
+    Task *rwait, *wwait;
+    int registered;           /* epoll: added once, then re-armed with MOD */
+    uint32_t slot, gen;       /* its poller slot, and that slot's generation */
+    struct sockaddr_storage local, peer;
+} SockO;
+static _Atomic int64_t socks_open; /* open descriptors, for ALANG_CHECK_LEAKS (plan A21) */
+static void sock_destroy(SockO *s);
 #define HDR(w) ((Hdr *)(intptr_t)(w))
 #define AS(T, w) ((T *)(intptr_t)(w))
 #define MAX_ALLOC 100000000LL
@@ -442,6 +467,8 @@ void rt_dec(W w) {
             break;
         }
         case T_MUTEX: dpush(t, ((MutexO *)h)->v); break;
+        case T_CONN:
+        case T_LISTENER: sock_destroy((SockO *)h); break;
         case T_CONT:
             if (cont_zero((ContO *)h)) goto next; /* kept until its drop has run */
             break;
@@ -487,6 +514,8 @@ static void mark_shared(W w) {
         case T_SCOPE:
         case T_CHAN:
         case T_MUTEX:
+        case T_CONN:
+        case T_LISTENER:
         case T_CONT: break; /* never reached: a continuation is never shared */
         case T_ARRAY: {
             Arr *a = (Arr *)h;
@@ -2671,6 +2700,11 @@ __attribute__((noreturn)) static void run_to_end(void) {
             fprintf(stderr, "error[internal]: %lld objects leaked\n", (long long)live_total());
             exit(101);
         }
+        /* A descriptor leaked without an object (plan A21): the check above covers the rest. */
+        if (atomic_load(&socks_open) != 0) {
+            fprintf(stderr, "error[internal]: %lld sockets still open\n", (long long)atomic_load(&socks_open));
+            exit(101);
+        }
     }
     if (root_fault) {
         fault_head(root_fault->code);
@@ -2994,7 +3028,7 @@ W rt_p_bytes_to_array(int32_t fid, W a) {
 /* File and stdin IO runs on ALANG_IO_THREADS pool threads (1..=64, default 4), so a task waiting
  * on IO parks and its worker runs other tasks. A pool thread does only syscalls and malloc: it
  * never touches the alang heap and never faults. The task builds alang values once it resumes. */
-enum { REQ_READ_FILE, REQ_WRITE, REQ_APPEND, REQ_LIST_DIR, REQ_STAT, REQ_READ_LINE };
+enum { REQ_READ_FILE, REQ_WRITE, REQ_APPEND, REQ_LIST_DIR, REQ_STAT, REQ_READ_LINE, REQ_RESOLVE };
 typedef struct Req {
     int kind;
     const char *path, *data; size_t dlen;      /* borrowed from the parked task's frame */
@@ -3003,6 +3037,7 @@ typedef struct Req {
     char *buf; size_t len;                     /* READ_FILE, READ_LINE (buf NULL: end of input) */
     char **names; size_t n;                    /* LIST_DIR */
     struct stat st;                            /* STAT */
+    struct sockaddr_storage *addrs; size_t naddrs; /* RESOLVE (err -2: HostNotFound) */
     Lock lock;                                 /* guards `done`; the task re-takes it after a wake */
     int done;                                  /* performed: the task may go on */
     Task *t;
@@ -3117,6 +3152,36 @@ static void req_list_dir(Req *r) {
     r->names = names;
     r->n = n;
 }
+/* getaddrinfo with Rust's ToSocketAddrs hints (plan A9): results in resolver order, without
+ * deduplication, ports and scope ids cleared. An error or zero results is err -2 (HostNotFound). */
+static void req_resolve(Req *r) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(r->path, NULL, &hints, &res) != 0) { r->err = -2; return; }
+    size_t n = 0;
+    for (struct addrinfo *a = res; a; a = a->ai_next)
+        if (a->ai_family == AF_INET || a->ai_family == AF_INET6) n++;
+    struct sockaddr_storage *v = n ? calloc(n, sizeof *v) : NULL;
+    if (n && !v) { freeaddrinfo(res); r->oom = 1; return; }
+    size_t i = 0;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        if (a->ai_family == AF_INET) {
+            struct sockaddr_in *d = (struct sockaddr_in *)&v[i++];
+            d->sin_family = AF_INET;
+            d->sin_addr = ((struct sockaddr_in *)a->ai_addr)->sin_addr;
+        } else if (a->ai_family == AF_INET6) {
+            struct sockaddr_in6 *d = (struct sockaddr_in6 *)&v[i++];
+            d->sin6_family = AF_INET6;
+            d->sin6_addr = ((struct sockaddr_in6 *)a->ai_addr)->sin6_addr;
+        }
+    }
+    freeaddrinfo(res);
+    if (n == 0) { r->err = -2; return; }
+    r->addrs = v;
+    r->naddrs = n;
+}
 static void req_perform(Req *r) {
     switch (r->kind) {
     case REQ_READ_FILE: req_read_file(r); break;
@@ -3125,6 +3190,7 @@ static void req_perform(Req *r) {
     case REQ_LIST_DIR: req_list_dir(r); break;
     case REQ_STAT: if (stat(r->path, &r->st) != 0) r->err = errno; break;
     case REQ_READ_LINE: req_read_line(r); break;
+    case REQ_RESOLVE: req_resolve(r); break;
     }
 }
 static void *pool_main(void *arg) {
@@ -3184,6 +3250,7 @@ static void pool_run(Req *r, const char *what, int32_t fid) {
         free(r->buf);
         for (size_t i = 0; i < r->n; i++) free(r->names[i]);
         free(r->names);
+        free(r->addrs);
         raise_cancel(me);
     }
 }
@@ -3573,59 +3640,648 @@ W rt_p_random_seed(int32_t fid, W u) {
     return mk_int((int64_t)v);
 }
 /* ---- networking (N4) ---------------------------------------------------------------------- */
-/* N4 Task 1 stubs: replaced by the socket runtime in Task 3. Only the seven yielding prims are
- * yield points. */
+/* Eleven socket builtins on non-blocking descriptors (mirroring alang-interp/src/net.rs and
+ * machine.rs's net_prim). Names resolve on the IO pool (REQ_RESOLVE); a task waiting on a socket
+ * parks, and the poller thread below wakes it. */
+
+/* ---- the poller (N4 plan A5) -----------------------------------------------------------
+ * One thread, kqueue on macOS and epoll on Linux, with one-shot interest. An event's udata is
+ * (slot << 32 | gen): the slot table maps it to the SockO under plock, and a stale event (the
+ * socket was freed, or its slot reused) carries another gen and is ignored.
+ *
+ * Lock order: plock, then the socket's lock; then sched_mx (inside wake and pending_done). Nobody
+ * takes plock while holding a socket's lock, so a socket gets its slot before it is locked, and a
+ * socket's `gen` is copied into it when the slot is taken (sock_arm reads it under the socket's
+ * lock alone).
+ *
+ * Waiting: under s->lock, an operation sets s->rwait or s->wwait to itself, counts in `pending`,
+ * arms one-shot interest and parks (sock_wait). From the park until whoever clears the waiter
+ * (the poller on an event, sock_close, or the task itself after a cancel's wake) calls
+ * pending_done, the wait is pending, so the scheduler never calls it a deadlock. The waker clears
+ * the waiter, wakes the task, then calls pending_done, all under s->lock (plan A14: a task that
+ * has been woken but hasn't run yet holds no slot). The woken task re-takes s->lock and retries
+ * its syscall; any wake may be spurious.
+ *
+ * Freeing versus an event: sock_destroy releases the slot under plock (gen++), then takes and
+ * drops s->lock before the free. The poller looks a slot up under plock and takes s->lock before
+ * releasing plock, so once the slot is released either the poller already holds s->lock (and
+ * sock_destroy waits for it) or it will find another gen. No waiter can exist when the object is
+ * freed: a parked operation's frame holds a reference.
+ *
+ * Closing: sock_close (tcp-close, listener-close) closes the descriptor under s->lock and wakes
+ * both waiters, which then see `closed`. kqueue and epoll drop a closed descriptor's interest; an
+ * event already read for it finds the socket closed and no waiter. */
+typedef struct { SockO *s; uint32_t gen; } PSlot;
+static Lock plock;
+static PSlot *pslots;
+static uint32_t pslot_n, pslot_cap, *pslot_free, pslot_free_n, pslot_free_cap;
+static int pfd = -1;
+static pthread_once_t ponce = PTHREAD_ONCE_INIT;
+
+__attribute__((noreturn)) static void net_fatal(const char *what) {
+    fprintf(stderr, "error[internal]: %s: %s\n", what, strerror(errno));
+    _exit(101);
+}
+/* Gives `s` a slot. Under plock. */
+static void pslot_take(SockO *s) {
+    uint32_t i;
+    if (pslot_free_n) {
+        i = pslot_free[--pslot_free_n];
+    } else {
+        if (pslot_n == pslot_cap) {
+            pslot_cap = pslot_cap ? pslot_cap * 2 : 64;
+            pslots = realloc(pslots, pslot_cap * sizeof *pslots);
+            if (!pslots) {
+                fputs("error[eval.out_of_memory]: the runtime ran out of memory\n", stderr);
+                _exit(101);
+            }
+        }
+        i = pslot_n++;
+        pslots[i].gen = 0;
+    }
+    pslots[i].s = s;
+    s->slot = i;
+    s->gen = pslots[i].gen;
+}
+/* Frees slot `i`: a later event for it carries the old gen. Under plock. */
+static void pslot_release(uint32_t i) {
+    pslots[i].s = NULL;
+    pslots[i].gen++;
+    if (pslot_free_n == pslot_free_cap) {
+        pslot_free_cap = pslot_free_cap ? pslot_free_cap * 2 : 64;
+        pslot_free = realloc(pslot_free, pslot_free_cap * sizeof *pslot_free);
+        if (!pslot_free) {
+            fputs("error[eval.out_of_memory]: the runtime ran out of memory\n", stderr);
+            _exit(101);
+        }
+    }
+    pslot_free[pslot_free_n++] = i;
+}
+/* Arms one-shot interest for `s`'s waiters. Under s->lock, on an open socket; 0 or an errno.
+ * kqueue: one filter per direction, so only `write`'s. epoll: one registration holds both
+ * directions, so it is armed with the union of the directions that have a waiter. */
+static int sock_arm(SockO *s, int write) {
+    uint64_t u = ((uint64_t)s->slot << 32) | s->gen;
+#ifdef ALANG_KQUEUE
+    struct kevent ev;
+    EV_SET(&ev, s->fd, write ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, (void *)(uintptr_t)u);
+    return kevent(pfd, &ev, 1, NULL, 0, NULL) < 0 ? errno : 0;
+#else
+    (void)write;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = (s->rwait ? EPOLLIN : 0) | (s->wwait ? EPOLLOUT : 0);
+    if (!ev.events) return 0;
+    ev.events |= EPOLLONESHOT;
+    ev.data.u64 = u;
+    if (epoll_ctl(pfd, s->registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, s->fd, &ev) < 0) return errno;
+    s->registered = 1;
+    return 0;
+#endif
+}
+/* Clears and wakes `*slot`'s task, if any (plan A14). Under the socket's lock. */
+static void sock_wake(Task **slot) {
+    Task *t = *slot;
+    if (!t) return;
+    *slot = NULL;
+    wake(t);
+    pending_done(); /* after the wake is visible (A11) */
+}
+/* An event for udata `u`: readable (or an error/hangup) wakes the reader, writable the writer. */
+static void poll_event(uint64_t u, int rd, int wr) {
+    uint32_t i = (uint32_t)(u >> 32), g = (uint32_t)u;
+    lock(&plock);
+    SockO *s = i < pslot_n && pslots[i].gen == g ? pslots[i].s : NULL;
+    if (!s) {
+        unlock(&plock);
+        return;
+    }
+    lock(&s->lock);
+    unlock(&plock);
+    if (rd) sock_wake(&s->rwait);
+    if (wr) sock_wake(&s->wwait);
+#ifndef ALANG_KQUEUE
+    /* The one-shot registration fired for both directions: re-arm for a waiter left. */
+    if (!s->closed && (s->rwait || s->wwait) && sock_arm(s, 0) != 0) net_fatal("cannot watch a socket");
+#endif
+    unlock(&s->lock);
+}
+static void *poller_main(void *arg) {
+    (void)arg;
+    thr_register();
+    for (;;) {
+#ifdef ALANG_KQUEUE
+        struct kevent ev[64];
+        int n = kevent(pfd, NULL, 0, ev, 64, NULL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            net_fatal("the socket poller failed");
+        }
+        for (int i = 0; i < n; i++) {
+            int err = (ev[i].flags & EV_ERROR) != 0;
+            poll_event((uint64_t)(uintptr_t)ev[i].udata, err || ev[i].filter == EVFILT_READ,
+                       err || ev[i].filter == EVFILT_WRITE);
+        }
+#else
+        struct epoll_event ev[64];
+        int n = epoll_wait(pfd, ev, 64, -1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            net_fatal("the socket poller failed");
+        }
+        for (int i = 0; i < n; i++) {
+            uint32_t e = ev[i].events;
+            poll_event(ev[i].data.u64, (e & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0,
+                       (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) != 0);
+        }
+#endif
+    }
+    return NULL;
+}
+static void poller_start(void) {
+#ifdef ALANG_KQUEUE
+    pfd = kqueue();
+    if (pfd >= 0) fcntl(pfd, F_SETFD, FD_CLOEXEC);
+#else
+    pfd = epoll_create1(EPOLL_CLOEXEC);
+#endif
+    if (pfd < 0) net_fatal("cannot start the socket poller");
+    pthread_t th;
+    if (pthread_create(&th, NULL, poller_main, NULL) != 0) {
+        fputs("error[internal]: cannot start the socket poller\n", stderr);
+        _exit(101);
+    }
+    pthread_detach(th);
+}
+/* Parks the current task until `s` may be ready in direction `write`, is closed, or the task is
+ * cancelled. Under s->lock on entry and on return; the caller retries its syscall. On a
+ * cancellation it clears its own waiter (if no waker did), unlocks and unwinds: the caller's
+ * cleanups free what its frame holds. The poller was started (pthread_once, outside the lock). */
+static void sock_wait(SockO *s, int write, const char *what, int32_t fid) {
+    Task *me = cur_task();
+    Task **slot = write ? &s->wwait : &s->rwait;
+    *slot = me;
+    atomic_fetch_add(&pending, 1);
+    int e = sock_arm(s, write);
+    if (e) die(fid, "internal", "cannot watch a socket: %s", strerror(e));
+    park(&s->lock, what, fid);
+    lock(&s->lock);
+    me = cur_task();
+    if (*slot == me) { /* woken by a cancel (or spuriously), not by the poller or a close */
+        *slot = NULL;
+        pending_done();
+    }
+    if (cancel_pending(me)) {
+        unlock(&s->lock);
+        raise_cancel(me);
+    }
+}
+/* rt_dec of the last reference (never parks). See the protocol above. */
+static void sock_destroy(SockO *s) {
+    lock(&plock);
+    pslot_release(s->slot);
+    unlock(&plock);
+    lock(&s->lock); /* waits out a poller event that found `s` before the release */
+    if (!s->closed) {
+        s->closed = 1;
+        close(s->fd);
+        atomic_fetch_sub(&socks_open, 1);
+    }
+    unlock(&s->lock);
+}
+/* tcp-close, listener-close (plan A15): closes once and wakes both waiters, which see `closed`. */
+static void sock_close(SockO *s) {
+    lock(&s->lock);
+    if (!s->closed) {
+        s->closed = 1;
+        close(s->fd);
+        atomic_fetch_sub(&socks_open, 1);
+        sock_wake(&s->rwait);
+        sock_wake(&s->wwait);
+    }
+    unlock(&s->lock);
+}
+
+/* ---- sockets: making them, addresses, errors ------------------------------------------------ */
+/* A new socket object for open descriptor `fd`, with its cached addresses (`peer` NULL: none). */
+static W sock_obj(int32_t fid, uint16_t tag, int fd, const struct sockaddr_storage *local,
+                  const struct sockaddr_storage *peer) {
+    W w = new_shared(fid, tag, sizeof(SockO));
+    SockO *s = AS(SockO, w);
+    s->fd = fd;
+    if (local) s->local = *local;
+    if (peer) s->peer = *peer;
+    atomic_fetch_add(&socks_open, 1);
+    lock(&plock);
+    pslot_take(s);
+    unlock(&plock);
+    return w;
+}
+static void drop_word(W *w) { if (*w) rt_dec(*w); } /* a cleanup; 0: nothing to drop */
+static void free_addrs(struct sockaddr_storage **p) { free(*p); }
+static void free_buf(unsigned char **p) { free(*p); }
+
+static socklen_t sa_len(const struct sockaddr_storage *a) {
+    return a->ss_family == AF_INET6 ? (socklen_t)sizeof(struct sockaddr_in6) : (socklen_t)sizeof(struct sockaddr_in);
+}
+static int sa_port(const struct sockaddr_storage *a) {
+    return ntohs(a->ss_family == AF_INET6 ? ((const struct sockaddr_in6 *)a)->sin6_port
+                                          : ((const struct sockaddr_in *)a)->sin_port);
+}
+static void sa_set_port(struct sockaddr_storage *a, int port) {
+    if (a->ss_family == AF_INET6) ((struct sockaddr_in6 *)a)->sin6_port = htons((uint16_t)port);
+    else ((struct sockaddr_in *)a)->sin_port = htons((uint16_t)port);
+}
+/* Address text (plan A9), as Rust's IpAddr Display prints it: dotted decimal; RFC 5952 for IPv6
+ * (lowercase hex, the first longest run of two or more zero groups as `::`), with only the
+ * IPv4-mapped form (`::ffff:1.2.3.4`) in dotted decimal. inet_ntop also prints the deprecated
+ * IPv4-compatible form (`::1.2.3.4`), which Rust prints as `::102:304`, so this is by hand.
+ * Scope ids are dropped. `out` holds at least 48 bytes. */
+static char *ip_text(const struct sockaddr_storage *a, char *out) {
+    if (a->ss_family != AF_INET6) {
+        const unsigned char *b = (const unsigned char *)&((const struct sockaddr_in *)a)->sin_addr;
+        snprintf(out, 48, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+        return out;
+    }
+    const unsigned char *b = ((const struct sockaddr_in6 *)a)->sin6_addr.s6_addr;
+    unsigned w[8];
+    for (int i = 0; i < 8; i++) w[i] = (unsigned)b[2 * i] << 8 | b[2 * i + 1];
+    if (!w[0] && !w[1] && !w[2] && !w[3] && !w[4] && w[5] == 0xffff) {
+        snprintf(out, 48, "::ffff:%u.%u.%u.%u", b[12], b[13], b[14], b[15]);
+        return out;
+    }
+    int best = -1, blen = 0;
+    for (int i = 0; i < 8;) {
+        if (w[i]) { i++; continue; }
+        int j = i;
+        while (j < 8 && !w[j]) j++;
+        if (j - i > blen) { best = i; blen = j - i; }
+        i = j;
+    }
+    if (blen < 2) best = -1;
+    char *p = out;
+    for (int i = 0; i < 8;) {
+        if (i == best) {
+            *p++ = ':';
+            *p++ = ':';
+            i += blen;
+            continue;
+        }
+        if (p != out && p[-1] != ':') *p++ = ':';
+        p += sprintf(p, "%x", w[i]);
+        i++;
+    }
+    *p = 0;
+    return out;
+}
+/* `host:port`, IPv6 bracketed (plan A2). `out` holds at least 64 bytes. */
+static char *addr_text(const struct sockaddr_storage *a, char *out) {
+    char ip[48];
+    ip_text(a, ip);
+    snprintf(out, 64, a->ss_family == AF_INET6 ? "[%s]:%d" : "%s:%d", ip, sa_port(a));
+    return out;
+}
+/* (Pair host port), the host as address text. */
+static W addr_pair(int32_t fid, const struct sockaddr_storage *a) {
+    char ip[48];
+    ip_text(a, ip);
+    W p = rt_alloc_ctor(fid, alang_prelude_ctors[P_PAIR], 2);
+    rt_init_field(p, 0, mk_str(fid, ip, (int64_t)strlen(ip)));
+    rt_init_field(p, 1, mk_int(sa_port(a)));
+    return p;
+}
+
+static W net_ok(int32_t fid, W v) { return mk_ctor1(fid, P_OK, v); }
+static W net_errc(int32_t fid, int p) { return mk_ctor1(fid, P_ERR, mk_ctor0(p)); }
+/* (Err e) for an errno by plan A10's table (as alang-interp's NetErr::from), or -2 for
+ * HostNotFound. Any other errno is (NetOther "<strerror> (os error N)"), Rust's io::Error text. */
+static W net_err(int32_t fid, int e) {
+    int p;
+    switch (e) {
+    case -2: p = P_HOST_NOT_FOUND; break;
+    case ECONNREFUSED: p = P_REFUSED; break;
+    case ECONNRESET:
+    case ECONNABORTED:
+    case EPIPE: p = P_RESET; break;
+    case ENETUNREACH:
+    case EHOSTUNREACH:
+    case ENETDOWN:
+    case EHOSTDOWN: p = P_UNREACHABLE; break;
+    case EADDRINUSE: p = P_ADDR_IN_USE; break;
+    default: {
+        char m[256], eb[200];
+        snprintf(m, sizeof m, "%s (os error %d)", err_text(e, eb, sizeof eb), e);
+        return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_NET_OTHER, mk_str(fid, m, (int64_t)strlen(m))));
+    }
+    }
+    return net_errc(fid, p);
+}
+/* A port argument: net.bad_port outside 0..=65535 (plan A11). */
+static int want_port(int32_t fid, W w) {
+    int64_t p = want_int(fid, w);
+    if (p < 0 || p > 65535) rt_fault(fid, "net.bad_port", "port %lld is outside 0..=65535", (long long)p);
+    return (int)p;
+}
+/* A tcp-read size: net.bad_size outside 1..=1048576 (plan A11). */
+static int64_t want_size(int32_t fid, W w) {
+    int64_t n = want_int(fid, w);
+    if (n < 1 || n > 1048576) rt_fault(fid, "net.bad_size", "read size %lld is outside 1..=1048576", (long long)n);
+    return n;
+}
+static SockO *want_sock(int32_t fid, W w, int tag) {
+    if (!IS_PTR(w) || HDR(w)->tag != tag) INTERNAL(fid, tag == T_CONN ? "expected a Conn" : "expected a Listener");
+    return AS(SockO, w);
+}
+/* Plan A7: a host the resolver is never asked about. */
+static int malformed_host(Str *h) {
+    if (h->len == 0 || h->len > 253) return 1;
+    for (int64_t i = 0; i < h->len; i++) {
+        unsigned char c = (unsigned char)h->b[i];
+        if (c <= 0x20 || c == 0x7f) return 1;
+    }
+    return 0;
+}
+/* Resolves `h` (plan A9) into a malloc'd array (`*out`, which the caller frees): an IP literal to
+ * itself, any other host on the IO pool. 0, or -2 for HostNotFound. Ports are 0. */
+static int resolve_host(int32_t fid, Str *h, struct sockaddr_storage **out, size_t *n) {
+    if (malformed_host(h)) return -2;
+    struct sockaddr_storage a;
+    memset(&a, 0, sizeof a);
+    if (inet_pton(AF_INET, h->b, &((struct sockaddr_in *)&a)->sin_addr) == 1) {
+        a.ss_family = AF_INET;
+    } else if (inet_pton(AF_INET6, h->b, &((struct sockaddr_in6 *)&a)->sin6_addr) == 1) {
+        a.ss_family = AF_INET6;
+    } else {
+        Req r = { .kind = REQ_RESOLVE, .path = h->b };
+        pool_run(&r, "net-resolve", fid);
+        if (r.oom) { free(r.addrs); OOM(fid); }
+        if (r.err) return -2;
+        *out = r.addrs;
+        *n = r.naddrs;
+        return 0;
+    }
+    *out = malloc(sizeof a);
+    if (!*out) OOM(fid);
+    **out = a;
+    *n = 1;
+    return 0;
+}
+/* A new non-blocking, close-on-exec TCP socket (plan A12, A13; SO_NOSIGPIPE on macOS) in
+ * `*fd`. 0 or an errno. */
+static int sock_open(int family, int *fd) {
+#ifdef __linux__
+    *fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    return *fd < 0 ? errno : 0;
+#else
+    *fd = socket(family, SOCK_STREAM, 0);
+    if (*fd < 0) return errno;
+    int one = 1, fl = fcntl(*fd, F_GETFL);
+    if (fcntl(*fd, F_SETFD, FD_CLOEXEC) < 0 || fl < 0 || fcntl(*fd, F_SETFL, fl | O_NONBLOCK) < 0
+#ifdef SO_NOSIGPIPE
+        || setsockopt(*fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0
+#endif
+    ) {
+        int e = errno;
+        close(*fd);
+        return e;
+    }
+    (void)one;
+    return 0;
+#endif
+}
+#ifdef __linux__
+#define SEND_FLAGS MSG_NOSIGNAL /* a write to a reset conn is EPIPE, not a signal (plan A13) */
+#else
+#define SEND_FLAGS 0 /* SO_NOSIGPIPE */
+#endif
+
+/* ---- the builtins ----------------------------------------------------------------------- */
+/* Each yielding one starts with yield_point, then checks its arguments in plan A11's order. */
 W rt_p_net_resolve(int32_t fid, W h) {
     yield_point(fid);
-    (void)h;
-    INTERNAL(fid, "net-resolve is not implemented natively yet");
+    Str *host = want_str(fid, h);
+    struct sockaddr_storage *v __attribute__((cleanup(free_addrs))) = NULL;
+    size_t n = 0;
+    int e = resolve_host(fid, host, &v, &n);
+    if (e) return net_err(fid, e);
+    W a = mk_array(fid, (int64_t)n);
+    char ip[48];
+    for (size_t i = 0; i < n; i++) AS(Arr, a)->buf[i] = mk_str(fid, ip_text(&v[i], ip), (int64_t)strlen(ip));
+    return net_ok(fid, a);
 }
-W rt_p_tcp_connect(int32_t fid, W h, W p) {
-    yield_point(fid);
-    (void)h; (void)p;
-    INTERNAL(fid, "tcp-connect is not implemented natively yet");
-}
+/* Plan A12: binds the first resolved address. */
 W rt_p_tcp_listen(int32_t fid, W h, W p) {
     yield_point(fid);
-    (void)h; (void)p;
-    INTERNAL(fid, "tcp-listen is not implemented natively yet");
+    Str *host = want_str(fid, h);
+    int port = want_port(fid, p);
+    struct sockaddr_storage *v __attribute__((cleanup(free_addrs))) = NULL;
+    size_t n = 0;
+    int e = resolve_host(fid, host, &v, &n);
+    if (e) return net_err(fid, e);
+    struct sockaddr_storage a = v[0], local;
+    sa_set_port(&a, port);
+    int fd, one = 1;
+    if ((e = sock_open(a.ss_family, &fd))) return net_err(fid, e);
+    socklen_t ll = sizeof local;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0
+        || (a.ss_family == AF_INET6 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0)
+        || bind(fd, (struct sockaddr *)&a, sa_len(&a)) < 0 || listen(fd, SOMAXCONN) < 0
+        || getsockname(fd, (struct sockaddr *)&local, &ll) < 0) {
+        e = errno;
+        close(fd);
+        return net_err(fid, e);
+    }
+    return net_ok(fid, sock_obj(fid, T_LISTENER, fd, &local, NULL));
 }
+/* Accepts a connection: the peer address is accept()'s own. A connection aborted before it was
+ * accepted (ECONNABORTED; EPROTO on Linux) is skipped, as the interpreter's `accept` does. */
 W rt_p_tcp_accept(int32_t fid, W l) {
     yield_point(fid);
-    (void)l;
-    INTERNAL(fid, "tcp-accept is not implemented natively yet");
+    SockO *s = want_sock(fid, l, T_LISTENER);
+    pthread_once(&ponce, poller_start);
+    struct sockaddr_storage peer, local;
+    int fd;
+    lock(&s->lock);
+    for (;;) {
+        if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
+        if (s->rwait) { unlock(&s->lock); return net_errc(fid, P_BUSY); }
+        socklen_t pl = sizeof peer;
+#ifdef __linux__
+        fd = accept4(s->fd, (struct sockaddr *)&peer, &pl, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
+        fd = accept(s->fd, (struct sockaddr *)&peer, &pl);
+#endif
+        if (fd >= 0) break;
+        int e = errno;
+        if (e == EINTR || e == ECONNABORTED) continue;
+#ifdef __linux__
+        if (e == EPROTO) continue;
+#endif
+        if (e == EAGAIN || e == EWOULDBLOCK) {
+            sock_wait(s, 0, "tcp-accept", fid);
+            continue;
+        }
+        unlock(&s->lock);
+        return net_err(fid, e);
+    }
+    unlock(&s->lock);
+    int e = 0, one = 1;
+    socklen_t ll = sizeof local;
+#ifndef __linux__
+    int fl = fcntl(fd, F_GETFL);
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0
+#ifdef SO_NOSIGPIPE
+        || setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0
+#endif
+    )
+        e = errno;
+#endif
+    (void)one;
+    if (!e && getsockname(fd, (struct sockaddr *)&local, &ll) < 0) e = errno;
+    if (e) {
+        close(fd);
+        return net_err(fid, e);
+    }
+    return net_ok(fid, sock_obj(fid, T_CONN, fd, &local, &peer));
 }
+/* At most n bytes; #x"" at EOF. The buffer is allocated before the wait and freed by its cleanup
+ * on every exit, a cancellation's unwind included. */
 W rt_p_tcp_read(int32_t fid, W c, W n) {
     yield_point(fid);
-    (void)c; (void)n;
-    INTERNAL(fid, "tcp-read is not implemented natively yet");
+    SockO *s = want_sock(fid, c, T_CONN);
+    int64_t k = want_size(fid, n);
+    pthread_once(&ponce, poller_start);
+    unsigned char *buf __attribute__((cleanup(free_buf))) = malloc((size_t)k);
+    if (!buf) OOM(fid);
+    lock(&s->lock);
+    for (;;) {
+        if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
+        if (s->rwait) { unlock(&s->lock); return net_errc(fid, P_BUSY); }
+        ssize_t r = recv(s->fd, buf, (size_t)k, 0);
+        if (r >= 0) {
+            unlock(&s->lock);
+            return net_ok(fid, mk_bytes(fid, buf, (int64_t)r));
+        }
+        int e = errno;
+        if (e == EINTR) continue;
+        if (e == EAGAIN || e == EWOULDBLOCK) {
+            sock_wait(s, 0, "tcp-read", fid);
+            continue;
+        }
+        unlock(&s->lock);
+        return net_err(fid, e);
+    }
 }
+/* Sends all of `b`, parking while the buffer is full. The progress is this frame's `off` (plan
+ * A15): a write that ends in Busy or Closed reports only the error. The frame owns `b`. */
 W rt_p_tcp_write(int32_t fid, W c, W b) {
     yield_point(fid);
-    (void)c; (void)b;
-    INTERNAL(fid, "tcp-write is not implemented natively yet");
+    SockO *s = want_sock(fid, c, T_CONN);
+    Byt *x = want_bytes(fid, b);
+    pthread_once(&ponce, poller_start);
+    int64_t off = 0;
+    lock(&s->lock);
+    for (;;) {
+        if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
+        if (s->wwait) { unlock(&s->lock); return net_errc(fid, P_BUSY); }
+        if (off >= x->len) { unlock(&s->lock); return net_ok(fid, UNIT); }
+        ssize_t r = send(s->fd, x->b + off, (size_t)(x->len - off), SEND_FLAGS);
+        if (r > 0) { off += r; continue; }
+        int e = r == 0 ? EAGAIN : errno;
+        if (e == EINTR) continue;
+        if (e == EAGAIN || e == EWOULDBLOCK) {
+            sock_wait(s, 1, "tcp-write", fid);
+            continue;
+        }
+        unlock(&s->lock);
+        return net_err(fid, e);
+    }
 }
 W rt_p_tcp_shutdown(int32_t fid, W c) {
     yield_point(fid);
-    (void)c;
-    INTERNAL(fid, "tcp-shutdown is not implemented natively yet");
+    SockO *s = want_sock(fid, c, T_CONN);
+    lock(&s->lock);
+    if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
+    int e = shutdown(s->fd, SHUT_WR) < 0 ? errno : 0;
+    unlock(&s->lock);
+    return e ? net_err(fid, e) : net_ok(fid, UNIT);
+}
+/* After a wake for writability, under s->lock: 0 connected, -1 still in progress (a spurious
+ * wake: park again), or the connect's errno. SO_ERROR first; then getpeername, whose ENOTCONN
+ * means in progress. The connect can fail between the two calls: macOS then says EINVAL, and the
+ * real error is in SO_ERROR (the interpreter's finish_connect). */
+static int finish_connect(SockO *s) {
+    int err = 0;
+    socklen_t l = sizeof err;
+    if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &l) < 0) return errno;
+    if (err) return err;
+    struct sockaddr_storage pa;
+    socklen_t pl = sizeof pa;
+    if (getpeername(s->fd, (struct sockaddr *)&pa, &pl) == 0) return 0;
+    int e = errno;
+    if (e == ENOTCONN) return -1;
+    err = 0;
+    l = sizeof err;
+    if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &l) < 0) return errno;
+    return err ? err : e;
+}
+/* Plan A13: each resolved address in order; the first success wins, else the last error. A
+ * connect in progress owns its half-made conn (`o`, a cleanup), so a cancellation's unwind closes
+ * it (plan A15); the address array is a cleanup too. */
+W rt_p_tcp_connect(int32_t fid, W h, W p) {
+    yield_point(fid);
+    Str *host = want_str(fid, h);
+    int port = want_port(fid, p);
+    pthread_once(&ponce, poller_start);
+    struct sockaddr_storage *v __attribute__((cleanup(free_addrs))) = NULL;
+    size_t n = 0;
+    int last = resolve_host(fid, host, &v, &n);
+    if (last) return net_err(fid, last);
+    last = -2;
+    for (size_t i = 0; i < n; i++) {
+        struct sockaddr_storage a = v[i];
+        sa_set_port(&a, port);
+        int fd, e = sock_open(a.ss_family, &fd);
+        if (e) { last = e; continue; }
+        W o __attribute__((cleanup(drop_word))) = sock_obj(fid, T_CONN, fd, NULL, NULL);
+        SockO *s = AS(SockO, o);
+        lock(&s->lock);
+        e = connect(s->fd, (struct sockaddr *)&a, sa_len(&a)) < 0 ? errno : 0;
+        if (e == EINPROGRESS || e == EINTR || e == EAGAIN) { /* EINTR: it goes on asynchronously */
+            do sock_wait(s, 1, "tcp-connect", fid);
+            while ((e = finish_connect(s)) == -1);
+        }
+        socklen_t ll = sizeof s->local, pl = sizeof s->peer;
+        if (!e && (getsockname(s->fd, (struct sockaddr *)&s->local, &ll) < 0
+                   || getpeername(s->fd, (struct sockaddr *)&s->peer, &pl) < 0))
+            e = errno;
+        unlock(&s->lock);
+        if (!e) {
+            W r = o;
+            o = 0;
+            return net_ok(fid, r);
+        }
+        last = e; /* `o` is dropped, closing it */
+    }
+    return net_err(fid, last);
 }
 W rt_p_tcp_close(int32_t fid, W c) {
-    (void)c;
-    INTERNAL(fid, "tcp-close is not implemented natively yet");
+    sock_close(want_sock(fid, c, T_CONN));
+    return UNIT;
 }
 W rt_p_listener_close(int32_t fid, W l) {
-    (void)l;
-    INTERNAL(fid, "listener-close is not implemented natively yet");
+    sock_close(want_sock(fid, l, T_LISTENER));
+    return UNIT;
 }
+/* The cached addresses (plan A2), also after a close. */
 W rt_p_conn_addrs(int32_t fid, W c) {
-    (void)c;
-    INTERNAL(fid, "conn-addrs is not implemented natively yet");
+    SockO *s = want_sock(fid, c, T_CONN);
+    W p = rt_alloc_ctor(fid, alang_prelude_ctors[P_PAIR], 2);
+    rt_init_field(p, 0, addr_pair(fid, &s->local));
+    rt_init_field(p, 1, addr_pair(fid, &s->peer));
+    return p;
 }
-W rt_p_listener_addr(int32_t fid, W l) {
-    (void)l;
-    INTERNAL(fid, "listener-addr is not implemented natively yet");
-}
+W rt_p_listener_addr(int32_t fid, W l) { return addr_pair(fid, &want_sock(fid, l, T_LISTENER)->local); }
 W rt_p_args(int32_t fid, W u) {
     yield_point(fid);
     (void)u;
@@ -3838,6 +4494,8 @@ W rt_p_hash(int32_t fid, W w0) {
         case T_SCOPE:
         case T_CHAN:
         case T_MUTEX:
+        case T_CONN:
+        case T_LISTENER:
         case T_CONT: free(st); INTERNAL(fid, "hash reached a value it cannot hash");
         default: fnv_word(&fnv, 5); fnv_word(&fnv, h->tag); fnv_word(&fnv, h->arity); for (int i = h->arity - 1; i >= 0; i--) HPUSH(AS(Ctor, w)->f[i]);
         }
@@ -4100,6 +4758,19 @@ W rt_p_show(int32_t fid, W w0) {
         case T_SCOPE: puts_(&out, "<scope>"); continue;
         case T_CHAN: puts_(&out, "<chan>"); continue;
         case T_MUTEX: puts_(&out, "<mutex>"); continue;
+        case T_CONN:
+        case T_LISTENER: { /* plan A2: only reached internally, since `show` refuses sockets statically */
+            SockO *s = AS(SockO, w);
+            char a[64];
+            puts_(&out, h->tag == T_CONN ? "<conn " : "<listener ");
+            puts_(&out, addr_text(&s->local, a));
+            if (h->tag == T_CONN) {
+                puts_(&out, " -> ");
+                puts_(&out, addr_text(&s->peer, a));
+            }
+            puts_(&out, ">");
+            continue;
+        }
         case T_CONT: puts_(&out, "<function>"); continue;
         case T_ARRAY: puts_(&out, "(array"); items = AS(Arr, w)->buf; n = AS(Arr, w)->len; break;
         case T_REF: puts_(&out, "(ref"); items = &AS(RefO, w)->v; n = 1; break;

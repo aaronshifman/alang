@@ -2883,9 +2883,12 @@ W rt_p_array_push(int32_t fid, W a, W v) {
     Arr *x = want_arr(fid, a);
     if (x->len + 1 > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "an array of %lld is larger than the limit of %lld", (long long)(x->len + 1), MAX_ALLOC);
     if (x->len == x->cap) {
+        /* The array keeps its old buffer until the new one exists: a fault must not leave it
+         * with a NULL one that a later decrement would walk (R14). */
+        W *grown = realloc(x->buf, (size_t)x->cap * 2 * sizeof(W));
+        if (!grown) rt_fault(fid, "eval.out_of_memory", "growing an array failed");
+        x->buf = grown;
         x->cap *= 2;
-        x->buf = realloc(x->buf, (size_t)x->cap * sizeof(W));
-        if (!x->buf) rt_fault(fid, "eval.out_of_memory", "growing an array failed");
     }
     x->buf[x->len++] = v;
     rt_inc(v);

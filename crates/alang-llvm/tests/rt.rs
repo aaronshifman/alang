@@ -53,6 +53,12 @@ fn every_nan_is_one_value() {
     rt_test("floats", &[], &[]);
 }
 
+/// R14: a failed `realloc` in `array-push` faults with the array left whole.
+#[test]
+fn a_failed_array_growth_keeps_the_array() {
+    rt_test("grow", &[], &[]);
+}
+
 #[test]
 fn the_runtime_is_thread_safe() {
     rt_test("threads", &[], &[]);

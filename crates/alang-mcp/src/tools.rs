@@ -918,6 +918,9 @@ impl CheckJob {
 /// proportional to the image's size; and each queued check holds its in-memory copy of the
 /// image until it gets a slot. There is deliberately no cache-only fast path.
 pub fn check(st: &mut State, p: CheckParams, halt: &Halt) -> Answer {
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
     let job = match check_job(st, p) {
         Ok(j) => j.with_halt(halt),
         Err(ds) => return Answer::Now(Err(ds)),
@@ -1021,6 +1024,9 @@ pub(crate) fn run_seed(p: &Option<SeedParam>) -> Result<Option<u64>, Vec<Diagnos
 /// prepared program is the snapshot of the codebase as of this request. A fault is located back
 /// on the worker (B6).
 pub fn eval(st: &mut State, p: EvalParams, halt: &Halt) -> Answer {
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
     let (prepared, seed) = match prepare(st, &p, halt) {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),

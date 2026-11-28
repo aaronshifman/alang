@@ -296,6 +296,38 @@ fn a_queued_eval_cancelled_before_its_turn_never_runs() {
     first.join().unwrap().0.unwrap();
 }
 
+/// Past `max_queued` runs waiting for a slot, a new eval or check is refused with `mcp.busy`
+/// rather than holding another thread (and, for a check, a snapshot of the image) (review R5).
+#[test]
+fn a_full_queue_refuses_new_runs_with_busy() {
+    let f = fx(1);
+    let n = alang_mcp::pool::max_queued(1);
+    let first = f.spawn("eval", slow("1", 3000));
+    f.running(1);
+    let h = Halt::new();
+    let queued: Vec<_> = (0..n)
+        .map(|_| f.spawn_with("eval", json!({"expr": "(println \"ran\")"}), h.clone()))
+        .collect();
+    f.until("the queue to fill", |_, q, _| q == n);
+    for (tool, input) in [("eval", json!({"expr": "1"})), ("check", json!({}))] {
+        let ds = f.call(tool, input).unwrap_err();
+        assert_eq!(ds[0].code, "mcp.busy", "{tool}: {ds:#?}");
+        assert!(
+            ds[0].hint.as_deref().is_some_and(|h| h.contains("retry")),
+            "{ds:#?}"
+        );
+    }
+    // Cheap calls are not queued, so they still answer.
+    f.call("ls", json!({})).unwrap();
+    h.request();
+    for t in queued {
+        assert_eq!(t.join().unwrap().0.unwrap_err()[0].code, "eval.cancelled");
+    }
+    first.join().unwrap().0.unwrap();
+    // Once the queue drains, runs are admitted again.
+    assert_eq!(f.call("eval", json!({"expr": "2"})).unwrap()["value"], "2");
+}
+
 #[test]
 fn mutations_ignore_a_halt() {
     let f = fx(1);

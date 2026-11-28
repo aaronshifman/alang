@@ -113,7 +113,11 @@ pub fn prepare_eval(
 /// A prepared eval that did not finish with a value or an exit. A fault is located only by
 /// `locate`, with a codebase: the run itself may have none. The run's notes follow the fault.
 #[derive(Debug)]
-pub struct Failed(Failure, Vec<Diagnostic>);
+pub struct Failed {
+    failure: Failure,
+    /// The run's notes (N4 plan A20), after the fault's diagnostics.
+    notes: Vec<Diagnostic>,
+}
 
 #[derive(Debug)]
 enum Failure {
@@ -136,7 +140,7 @@ impl Failed {
     /// The diagnostics, with a fault located (its path and backtrace) against `cb`, then the
     /// run's notes.
     pub fn locate(self, cb: &Codebase) -> Vec<Diagnostic> {
-        let mut ds = match self.0 {
+        let mut ds = match self.failure {
             Failure::Done(ds) => ds,
             Failure::Fault(f) => vec![fault_diagnostic(
                 &f.fault,
@@ -144,7 +148,7 @@ impl Failed {
                 locate(cb, Some((&f.src, &f.def)), &f.fault),
             )],
         };
-        ds.extend(self.1);
+        ds.extend(self.notes);
         ds
     }
 }
@@ -171,53 +175,49 @@ impl Prepared {
         };
         let mut io = captured;
         let stderr = io.take_stderr();
-        let fault = |fault: Fault, stdout: &str| {
-            Failed(
-                Failure::Fault(Box::new(Faulted {
-                    fault,
-                    stdout: stdout.to_string(),
-                    src: src.clone(),
-                    def: def.clone(),
-                })),
-                notes.clone(),
-            )
+        let fault = |fault: Fault, stdout: &str| Failed {
+            failure: Failure::Fault(Box::new(Faulted {
+                fault,
+                stdout: stdout.to_string(),
+                src: src.clone(),
+                def: def.clone(),
+            })),
+            notes: notes.clone(),
         };
         let outcome = match r {
             Ok(Outcome::Value(w)) => {
                 let s = show(&heap, &prog, w, &mut budget).map_err(|f| fault(f, &io.stdout))?;
                 heap.dec(w).map_err(|f| fault(f, &io.stdout))?;
                 if config.check_leaks && heap.live() != 0 {
-                    return Err(Failed(
-                        Failure::Done(vec![
-                            Diagnostic::new(
-                                "internal",
-                                format!("{} objects are still alive after evaluation", heap.live()),
-                            )
-                            .hint("a reference-counting bug, or a cycle through a Ref or Array"),
-                        ]),
+                    let d = Diagnostic::new(
+                        "internal",
+                        format!("{} objects are still alive after evaluation", heap.live()),
+                    )
+                    .hint("a reference-counting bug, or a cycle through a Ref or Array");
+                    return Err(Failed {
+                        failure: Failure::Done(vec![d]),
                         notes,
-                    ));
+                    });
                 }
                 EvalOutcome::Value(s)
             }
             Ok(Outcome::Exited(n)) => EvalOutcome::Exited(n),
             Err(f) => {
                 if config.check_leaks && f.unwound && heap.live() != 0 {
-                    return Err(Failed(
-                        Failure::Done(vec![
-                        Diagnostic::new(
-                            "internal",
-                            format!(
-                                "{} objects are still alive after a fault unwound",
-                                heap.live()
-                            ),
-                        )
-                        .hint(
-                            "a reference-counting bug in unwinding, or a cycle through a Ref or Array",
+                    let d = Diagnostic::new(
+                        "internal",
+                        format!(
+                            "{} objects are still alive after a fault unwound",
+                            heap.live()
                         ),
-                    ]),
+                    )
+                    .hint(
+                        "a reference-counting bug in unwinding, or a cycle through a Ref or Array",
+                    );
+                    return Err(Failed {
+                        failure: Failure::Done(vec![d]),
                         notes,
-                    ));
+                    });
                 }
                 return Err(fault(f, &io.stdout));
             }

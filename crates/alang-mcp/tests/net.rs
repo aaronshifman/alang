@@ -185,3 +185,73 @@ fn debug_sessions_with_allow_net_are_unrestricted() {
     assert!(v.starts_with("(Ok <listener 0.0.0.0:"), "{r}");
     assert!(r.get("notes").is_none(), "{r}");
 }
+
+/// The addresses in a shown `(Ok (array "a" "b" …))`.
+fn addresses(v: &str) -> Vec<std::net::IpAddr> {
+    let inner = v
+        .strip_prefix("(Ok (array")
+        .and_then(|s| s.strip_suffix("))"))
+        .unwrap_or_else(|| panic!("not an address array: {v}"));
+    inner
+        .split('"')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().unwrap_or_else(|e| panic!("{s}: {e}")))
+        .collect()
+}
+
+#[test]
+fn names_resolve_to_their_loopback_addresses() {
+    let f = fx(false);
+    let r = f.eval("(net-resolve \"localhost\")");
+    let ips = addresses(r["value"].as_str().unwrap());
+    assert!(!ips.is_empty(), "{r}");
+    assert!(ips.iter().all(|ip| ip.is_loopback()), "{r}");
+    assert!(r.get("notes").is_none(), "{r}");
+    // An IPv4-mapped loopback address is loopback.
+    let r = f.eval("(net-resolve \"::ffff:127.0.0.1\")");
+    assert_eq!(r["value"], "(Ok (array \"::ffff:127.0.0.1\"))", "{r}");
+    assert!(r.get("notes").is_none(), "{r}");
+}
+
+#[test]
+fn connecting_by_name_reaches_a_loopback_listener() {
+    let f = fx(false);
+    f.ok("define", json!({ "source": ECHO }));
+    let r = f.eval(
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"localhost\" (port-of l)))) (w (ok (tcp-write c #x\"6869\"))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
+    );
+    assert_eq!(r["value"], "(Ok #x\"6869\")", "{r}");
+    assert!(r.get("notes").is_none(), "{r}");
+}
+
+#[test]
+fn a_timed_out_eval_keeps_the_note_after_the_fault() {
+    let f = fx(false);
+    let ds = f
+        .call(
+            "eval",
+            json!({
+                "expr": "(let ((r (tcp-connect \"192.0.2.1\" 80))) (sleep 1000000))",
+                "timeout_ms": 200,
+                "clock": "real",
+            }),
+        )
+        .unwrap_err();
+    let codes: Vec<&str> = ds.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["eval.timeout", "net.not_allowed"], "{ds:#?}");
+}
+
+#[test]
+fn a_debug_session_s_final_fault_carries_the_note() {
+    let f = fx(false);
+    let r = f.ok(
+        "debug_start",
+        json!({ "expr": "(let ((r (tcp-listen \"0.0.0.0\" 0))) (panic \"x\"))" }),
+    );
+    let id = r["session"].clone();
+    let r = f.ok("debug_step", json!({ "session": id, "mode": "continue" }));
+    assert_eq!(r["fault"]["code"], "eval.panic", "{r}");
+    assert_eq!(r["final"], true, "{r}");
+    assert_note(&r["notes"], "tcp-listen", "0.0.0.0");
+}

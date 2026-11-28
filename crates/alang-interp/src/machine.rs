@@ -451,7 +451,7 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     /// Which hosts the network builtins may reach (N4 plan A20).
     pub(crate) net: NetPolicy,
     /// The run's first network refusal (A20): the builtin and the host it was given.
-    pub(crate) net_refused: Option<(&'static str, String)>,
+    net_refused: Option<(&'static str, String)>,
     /// The socket keys some task has parked on and that no wake has cleared yet, in order
     /// (N4 plan A18). Entries may be stale; `schedule` drops them as it meets them.
     pub(crate) sock_keys: BTreeSet<Key>,
@@ -2004,6 +2004,24 @@ static LIVE_RESOLVERS: std::sync::LazyLock<std::sync::Arc<std::sync::atomic::Ato
 /// the threads a run of hung lookups can pile up.
 const MAX_RESOLVERS: usize = 32;
 
+/// What a resolution is for (`Machine::resolve_allowed`): the builtin that asked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Resolve,
+    Connect,
+    Listen,
+}
+
+impl Use {
+    fn builtin(self) -> &'static str {
+        match self {
+            Use::Resolve => "net-resolve",
+            Use::Connect => "tcp-connect",
+            Use::Listen => "tcp-listen",
+        }
+    }
+}
+
 /// The note on a run's first network refusal (N4 plan A20).
 pub(crate) fn net_not_allowed(prim: &str, host: &str) -> Diagnostic {
     Diagnostic::new(
@@ -2022,7 +2040,7 @@ impl Machine<'_, '_, '_> {
         let v = match p {
             NetResolve => {
                 let host = self.str(a[0])?.to_string();
-                let Some(r) = self.resolve_allowed("net-resolve", &host) else {
+                let Some(r) = self.resolve_allowed(Use::Resolve, &host) else {
                     return Ok(self.park_resolve("net-resolve"));
                 };
                 let r = r.map(|ips| {
@@ -2037,7 +2055,7 @@ impl Machine<'_, '_, '_> {
             TcpListen => {
                 let host = self.str(a[0])?.to_string();
                 let port = self.port(a[1])?;
-                let ips = match self.resolve_allowed("tcp-listen", &host) {
+                let ips = match self.resolve_allowed(Use::Listen, &host) {
                     None => return Ok(self.park_resolve("tcp-listen")),
                     Some(Ok(ips)) => ips,
                     Some(Err(e)) => return Ok(PrimResult::Yield(self.net_result(Err(e)))),
@@ -2220,7 +2238,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             // The first attempt; later ones (above) try the addresses left, unresolved again.
-            None => match self.resolve_allowed("tcp-connect", &host) {
+            None => match self.resolve_allowed(Use::Connect, &host) {
                 None => return Ok(self.park_resolve("tcp-connect")),
                 Some(Ok(ips)) => {
                     // Reversed: the next address to try is last.
@@ -2336,7 +2354,7 @@ impl Machine<'_, '_, '_> {
     /// recorded for its note. IP literals are filtered the same way.
     fn resolve_allowed(
         &mut self,
-        prim: &'static str,
+        what: Use,
         host: &str,
     ) -> Option<Result<Vec<std::net::IpAddr>, NetErr>> {
         let r = self.resolve(host)?;
@@ -2344,13 +2362,13 @@ impl Machine<'_, '_, '_> {
             return Some(r);
         }
         Some(r.and_then(|mut ips| {
-            if prim == "tcp-listen" {
+            if what == Use::Listen {
                 ips.truncate(1);
             }
             ips.retain(|&ip| net::is_loopback(ip));
             if ips.is_empty() {
                 self.net_refused
-                    .get_or_insert_with(|| (prim, host.to_string()));
+                    .get_or_insert_with(|| (what.builtin(), host.to_string()));
                 return Err(NetErr::NotAllowed);
             }
             Ok(ips)

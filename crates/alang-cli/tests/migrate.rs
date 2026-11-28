@@ -697,14 +697,16 @@ fn v2_image_with(dir: &Path, extra: &str, sql: &str) -> PathBuf {
     old_image_with(dir, 2, extra, sql)
 }
 
-/// A format-3 image (before N4): `v2_image_with`'s image stamped with format 3 instead, and
-/// without the net prelude group (NetError), which no format-3 image has.
+/// A format-3 image (before N4): `v2_image_with`'s image stamped with format 3 instead, without
+/// std and without the net prelude group (NetError), which no format-3 image has. std is removed
+/// because the embedded std is this alang's, which may use NetError (std.net) where a format-3
+/// image's std could not; stripping the group under it would leave a dangling reference.
 fn v3_image_with(dir: &Path, extra: &str, sql: &str) -> PathBuf {
     old_image_with(dir, 3, extra, sql)
 }
 
-/// `v2_image_with` in image format `format`. For format 3, the net prelude group's rows are
-/// deleted too (nothing in the image refers to NetError).
+/// `v2_image_with` in image format `format`. For format 3, std is removed and the net prelude
+/// group's rows are deleted (`v3_image_with`).
 fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
     let p = dir.join("old.alang");
     let src = dir.join("v2.al");
@@ -733,11 +735,38 @@ fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
         String::from_utf8_lossy(&out.stderr)
     );
     std::fs::remove_file(&src).unwrap();
+    if format == 3 {
+        let out = alang(&[
+            "lib",
+            "remove",
+            "--codebase",
+            p.to_str().unwrap(),
+            "lib.std",
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let c = rusqlite::Connection::open(&p).unwrap();
     c.execute_batch(&format!("PRAGMA user_version = {format};"))
         .unwrap();
     if format == 3 {
         let net = alang_store::net_prelude_hash().0.to_vec();
+        // A format-3 image has nothing that refers to NetError: if a current name did, deleting
+        // the group would make an image no alang wrote (migrate fails on the missing group).
+        let users: Vec<String> = c
+            .prepare(
+                "SELECT n.name FROM deps d JOIN names n ON n.hash = d.from_hash \
+                 AND n.idx = d.from_idx WHERE d.to_hash = ?1",
+            )
+            .unwrap()
+            .query_map([&net], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(users.is_empty(), "these names use NetError: {users:?}");
         for t in ["members", "groups"] {
             c.execute(&format!("DELETE FROM {t} WHERE hash = ?1"), [&net])
                 .unwrap();
@@ -775,9 +804,15 @@ fn a_format_3_image_migrates_with_every_hash_unchanged() {
             "{kind:?} names and hashes survive"
         );
     }
-    for name in ["area", "geo.grow", "lib.std.list.length"] {
+    for name in ["area", "geo.grow"] {
         assert!(names_of(&n, Kind::Term).iter().any(|(n, _, _)| n == name));
     }
+    assert!(
+        !names_of(&o, Kind::Term)
+            .iter()
+            .any(|(n, _, _)| n.starts_with("lib.std.")),
+        "the fixture has no std"
+    );
     // NEW has the net prelude group; OLD is untouched.
     let g = n.data_group(&alang_store::net_prelude_hash()).unwrap();
     assert_eq!(g.len(), 1);
@@ -813,11 +848,26 @@ fn migrate_refuses_names_that_are_now_net_builtins() {
         msg.contains(
             "define type `Conn`, constructor `Closed` of `Door`, \
              constructor `geo.Busy` of `geo.Lock` (ends in `Busy`), term `tcp-read`, \
-             which are now built-ins or end in a built-in name"
+             which are now built-in or prelude names, or end in one"
         ),
         "{msg}"
     );
     assert!(!d.join("new.alang").exists(), "NEW doesn't exist");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_names_a_single_prelude_constructor_clash_as_a_prelude_name() {
+    let d = temp("v3-net-ctor");
+    let old = v3_image_with(&d, "(data Door (Clozed))", "");
+    let c = rusqlite::Connection::open(&old).unwrap();
+    patch_group(&c, "data", "Door", b"Clozed", b"Closed");
+    drop(c);
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains("define constructor `Closed` of `Door`, which is now a prelude name"),
+        "{msg}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 

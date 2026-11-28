@@ -295,12 +295,21 @@ fn late_builtin_ending(full: &str) -> Option<&str> {
     .then_some(last)
 }
 
+/// Whether the late name `n` is one of N4's prelude names (a `PRELUDE_NET` type or one of its
+/// constructors) rather than a built-in.
+fn is_late_prelude_name(n: &str) -> bool {
+    LATE_PRELUDE_CTORS.contains(&n) || PRELUDE_NET.iter().any(|(t, _)| *t == n)
+}
+
 /// A current name that clashes with a late built-in.
 struct Clash {
     /// What it is, e.g. ``term `geo.round` (ends in `round`)``.
     what: String,
     /// It is namespaced, so it ends in a built-in name rather than being one.
     namespaced: bool,
+    /// The name it is or ends in is a prelude name (NetError or one of its constructors), not a
+    /// built-in.
+    prelude: bool,
     /// The mount of the library it is in, if any.
     library: Option<String>,
 }
@@ -330,10 +339,12 @@ fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
                 .iter()
                 .find(|mount| crate::libs::under(mount, &name))
                 .cloned();
-            let mut push = |what: String, namespaced: bool| {
+            // `hit`: the late name it is or ends in.
+            let mut push = |what: String, namespaced: bool, hit: &str| {
                 found.push(Clash {
                     what,
                     namespaced,
+                    prelude: is_late_prelude_name(hit),
                     library: library.clone(),
                 })
             };
@@ -346,9 +357,9 @@ fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
                     _ => false,
                 };
             if top_level {
-                push(format!("{what} `{name}`"), false);
+                push(format!("{what} `{name}`"), false, &name);
             } else if let Some(last) = late_builtin_ending(&name) {
-                push(format!("{what} `{name}` (ends in `{last}`)"), true);
+                push(format!("{what} `{name}` (ends in `{last}`)"), true, last);
             }
             let (part, parts): (&str, Vec<String>) = match kind {
                 Kind::Data => (
@@ -378,12 +389,13 @@ fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
                         _ => LATE_PRELUDE_CTORS,
                     };
                     if late.contains(&full.as_str()) {
-                        push(format!("{part} `{full}` of `{name}`"), false);
+                        push(format!("{part} `{full}` of `{name}`"), false, &full);
                     }
                 } else if let Some(last) = late_builtin_ending(&full) {
                     push(
                         format!("{part} `{full}` of `{name}` (ends in `{last}`)"),
                         true,
+                        last,
                     );
                 }
             }
@@ -414,15 +426,28 @@ pub(crate) fn refuse_late_builtins(conn: &Connection) -> DbResult<()> {
         return Ok(());
     }
     let one = found.len() == 1;
+    // What the clashing names now are: built-ins, prelude names (NetError's), or both.
+    let (a, many, name) = match (
+        found.iter().any(|c| !c.prelude),
+        found.iter().any(|c| c.prelude),
+    ) {
+        (true, false) => ("a built-in", "built-ins", "a built-in name"),
+        (false, _) => ("a prelude name", "prelude names", "a prelude name"),
+        (true, true) => (
+            "a built-in or prelude name",
+            "built-in or prelude names",
+            "a built-in or prelude name",
+        ),
+    };
     let tail = match (
         found.iter().any(|c| !c.namespaced),
         found.iter().any(|c| c.namespaced),
     ) {
-        (true, false) if one => "is now a built-in",
-        (true, false) => "are now built-ins",
-        (false, _) if one => "ends in a built-in name",
-        (false, _) => "end in a built-in name",
-        (true, true) => "are now built-ins or end in a built-in name",
+        (true, false) if one => format!("is now {a}"),
+        (true, false) => format!("are now {many}"),
+        (false, _) if one => format!("ends in {name}"),
+        (false, _) => format!("end in {name}"),
+        (true, true) => format!("are now {many}, or end in one"),
     };
     let mut libraries: Vec<&str> = found.iter().filter_map(|c| c.library.as_deref()).collect();
     libraries.sort();

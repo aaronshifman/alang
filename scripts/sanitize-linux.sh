@@ -16,7 +16,12 @@ image=${ALANG_SAN_IMAGE:-alang-san}
 volume=${ALANG_SAN_VOLUME:-alang-san-target}
 docker image inspect "$image" >/dev/null 2>&1 \
     || docker build -t "$image" -f "$root/scripts/sanitize.Dockerfile" "$root/scripts"
-progs=() mounts=()
+# The image has no crates: the host's registry is mounted read-only as the container's, and every
+# build runs offline. `cargo fetch` (no --target: every platform's dependencies, Linux-only ones
+# included) fills it first; it does nothing once they are cached.
+registry=${CARGO_HOME:-$HOME/.cargo}/registry
+(cd "$root" && cargo fetch --locked -q)
+progs=() mounts=(-v "$registry:/usr/local/cargo/registry:ro" -e CARGO_NET_OFFLINE=true)
 for p in "$@"; do
     [ -f "$p" ] || { echo "no such file: $p" >&2; exit 2; }
     d=$(cd "$(dirname "$p")" && pwd)

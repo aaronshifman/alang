@@ -159,7 +159,7 @@ fn installed(conn: &Connection) -> DbResult<bool> {
 /// to (so read-only and concurrently locked images open). Otherwise current names are checked
 /// for clashes first, so a refused open leaves the image untouched, and then every row is
 /// written in one transaction. An image made before N4 lacks the net group, but `init` refuses it
-/// (format 3, `store.needs_migration`) before this runs.
+/// (format 4 or older, `store.needs_rewrite`) before this runs.
 pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
     check_builtin_type_conflicts(conn)?;
     if installed(conn)? {
@@ -523,7 +523,7 @@ fn install(conn: &Connection) -> DbResult<()> {
 /// `Err` when a current name is a prelude type, or a current type has a prelude constructor's
 /// name (an image written before the prelude existed). Only run when the prelude is first
 /// installed, so its cost is paid once per image. An image made before N4 never gets here: it
-/// needs migration (`init`), and migrate's `refuse_late_builtins` covers NetError's names.
+/// needs a rewrite (`init`), and migrate's `refuse_late_builtins` covers NetError's names.
 ///
 /// It compares stored `HCtor.name`s, which are relative to their type's namespace for types
 /// hashed after namespaces existed: a constructor `geo.Nil` of `geo.T` is stored as `Nil`.

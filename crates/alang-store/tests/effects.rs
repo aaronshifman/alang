@@ -28,12 +28,17 @@ fn user_version(p: &Path) -> i64 {
 }
 
 #[test]
-fn an_old_image_needs_migration() {
+fn an_old_image_needs_a_rewrite() {
     let d = temp("old");
     let p = legacy_image(&d);
     let e = Codebase::open(&p).err().expect("an old image is refused");
-    assert_eq!(e.code, "store.needs_migration");
-    assert!(e.message.contains("alang migrate"), "{}", e.message);
+    assert_eq!(e.code, "store.needs_rewrite");
+    assert!(e.message.contains("format 0, now 5"), "{}", e.message);
+    let h = e.hint.as_deref().unwrap();
+    assert!(
+        h.contains("alang export") && h.contains("alang import"),
+        "{h}"
+    );
     assert_eq!(user_version(&p), 0, "refusing changes nothing");
 }
 
@@ -42,24 +47,23 @@ fn a_new_image_is_stamped_with_the_current_version() {
     let d = temp("new");
     let p = d.join("new.alang");
     Codebase::open(&p).unwrap();
-    assert_eq!(user_version(&p), 4);
+    assert_eq!(user_version(&p), 5);
     // And it opens again.
     Codebase::open(&p).unwrap();
 }
 
 #[test]
-fn open_legacy_reads_an_old_image_without_changing_it() {
+fn open_legacy_refuses_an_old_image_without_changing_it() {
+    // S1: a format-0 image's sources call builtins in the old argument order, so `alang
+    // migrate`'s opener refuses it too, before reading anything.
     let d = temp("legacy");
     let p = legacy_image(&d);
     let before = std::fs::read(&p).unwrap();
-    let c = Codebase::open_legacy(&p).unwrap();
-    let names: Vec<String> = c.sources().unwrap().into_iter().map(|s| s.name).collect();
-    for n in ["geo.area", "geo.total", "geo.Shape", "geo.loud"] {
-        assert!(names.iter().any(|m| m == n), "{n} in {names:?}");
-    }
-    let area = c.ls("geo.area").unwrap();
-    assert_eq!(area[0].type_text, "(-> geo.Shape Int)");
-    drop(c);
+    let e = Codebase::open_legacy(&p)
+        .err()
+        .expect("open_legacy refuses it");
+    assert_eq!(e.code, "store.needs_rewrite", "{e:?}");
+    assert!(e.message.contains("format 0, now 5"), "{}", e.message);
     assert_eq!(std::fs::read(&p).unwrap(), before);
 }
 

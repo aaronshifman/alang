@@ -181,17 +181,53 @@ CREATE TABLE IF NOT EXISTS libs (
 ";
 
 /// The image format: 1 = effect rows (V3), 2 = user effects (V7), 3 = Bytes literals (B1),
-/// 4 = N4's prelude names (NetError, Conn, Listener) and net builtins. Images in an older format
-/// (0 to 3) need `alang migrate`. Format 4 adds no table or column: it marks the images that hold
-/// the net prelude group, so a format-3 image is refused before anything is written (read-only
-/// ones included) rather than having the group installed on open. B1 also changed what `eq`,
+/// 4 = N4's prelude names (NetError, Conn, Listener) and net builtins, 5 = S1's argument order
+/// (builtins and std take their subject last). Images below `REWRITE_BELOW` (0 to 4) are
+/// `store.needs_rewrite`; images from `REWRITE_BELOW` up to the current format would need `alang
+/// migrate` (`store.needs_migration`; none yet). Format 5 adds no table or column: its stored
+/// sources call builtins and std in the new order. Format 4 adds no table or column either: it
+/// marks the images that hold the net prelude group, so a format-3 image is refused before
+/// anything is written (read-only ones included) rather than having the group installed on open. B1 also changed what `eq`,
 /// `compare`, `hash` and `show` do on floats (every NaN one value, A23; `#nan`/`#inf` text), which
 /// can flip a property's verdict. No check or adequacy cache key covers that, and none needs to:
 /// `migrate` exports and imports sources (with notes, locks and library sources), never check,
 /// counterexample or adequacy records, so no record made before B1 reaches a format 3
 /// image. No cache key covers builtin semantics at all, so any future change to what a builtin
 /// does must ship with an image bump or a new cache key component.
-pub(crate) const IMAGE_VERSION: i64 = 4;
+pub(crate) const IMAGE_VERSION: i64 = 5;
+
+/// Images below this format were written before S1 reordered builtin and std arguments: their
+/// stored sources call them in the old order, and no automatic migration rewrites them (S1 spec
+/// O-4). `alang migrate` would copy those sources unchanged, so it refuses them too.
+pub(crate) const REWRITE_BELOW: i64 = 5;
+
+/// What to do with an image (or export) from before S1.
+pub const REWRITE_HINT: &str = "export it with the alang that made it (`alang export --codebase \
+     OLD DIR`), edit the sources to the new order (an operation takes the value it works on last: \
+     (take n xs), (map-put k v m), (send v ch), (write-file text path)), change the first line of \
+     DIR/.alang-export to `alang-export 2`, then `alang import --codebase NEW DIR` into a new image";
+
+pub(crate) fn needs_rewrite(found: i64) -> Diagnostic {
+    Diagnostic::new(
+        "store.needs_rewrite",
+        format!(
+            "this image was made by an older alang (image format {found}, now {IMAGE_VERSION}), \
+             before S1 changed the argument order of builtins and std; there is no automatic \
+             migration"
+        ),
+    )
+    .hint(REWRITE_HINT)
+}
+
+/// `store.needs_rewrite` for an image from before S1; `open_legacy` checks it after
+/// `refuse_newer`, before anything reads the image.
+pub(crate) fn refuse_rewrite(conn: &Connection) -> DbResult<()> {
+    let found = user_version(conn)?;
+    if found < REWRITE_BELOW && table_exists(conn, "groups")? {
+        return Err(needs_rewrite(found));
+    }
+    Ok(())
+}
 
 pub(crate) fn needs_migration(found: i64) -> Diagnostic {
     Diagnostic::new(
@@ -262,7 +298,11 @@ fn table_exists(conn: &Connection, name: &str) -> DbResult<bool> {
 pub(crate) fn init(conn: &Connection) -> DbResult<()> {
     let found = user_version(conn)?;
     if found < IMAGE_VERSION && table_exists(conn, "groups")? {
-        return Err(needs_migration(found));
+        return Err(if found < REWRITE_BELOW {
+            needs_rewrite(found)
+        } else {
+            needs_migration(found)
+        });
     }
     conn.execute_batch(SCHEMA).map_err(internal)?;
     if !has_column(conn, "checks", "discarded")? || !has_column(conn, "checks", "evidence")? {

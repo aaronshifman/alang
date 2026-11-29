@@ -1608,8 +1608,8 @@ impl Codebase {
 
     /// Opens an image of any format up to the current one read-only, without setting it up: for
     /// `alang migrate`, which exports it. Writing through the result fails. A newer format is
-    /// `store.newer_image`. Groups in the old format decode with
-    /// closed empty rows.
+    /// `store.newer_image`. A format below 5 (before S1) is `store.needs_rewrite`. Groups in the
+    /// old format decode with closed empty rows.
     pub fn open_legacy(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
         let conn = Connection::open_with_flags(
             path,
@@ -1618,6 +1618,7 @@ impl Codebase {
         .map_err(internal)?;
         Self::wait_when_busy(&conn)?;
         refuse_newer(&conn)?;
+        refuse_rewrite(&conn)?;
         Ok(Codebase {
             conn,
             lenient: false,

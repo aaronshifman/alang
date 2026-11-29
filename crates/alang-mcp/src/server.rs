@@ -491,7 +491,7 @@ pub async fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Serves MCP over stdio with an already opened worker, so that the caller can report an
-/// image that won't open (e.g. `store.needs_migration`) with its code and hint.
+/// image that won't open (e.g. `store.needs_rewrite`) with its code and hint.
 pub async fn serve_worker(worker: Worker) -> Result<(), Box<dyn std::error::Error>> {
     let service = AlangServer::new(worker)
         .serve(rmcp::transport::stdio())

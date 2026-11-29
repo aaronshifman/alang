@@ -944,8 +944,9 @@ fn fresh_bundle_notes(b: &alang_store::Bundle, mount: &str, out: &mut Vec<(Kind,
     }
 }
 
-/// `alang migrate OLD NEW`: copies an image of any older format into a new file in the
-/// current one (spec §6, plan A15), by export and import. OLD is opened read-only and left
+/// `alang migrate OLD NEW`: copies an image into a new file in the current format (spec §6,
+/// plan A15), by export and import. An image from before S1 (format 4 or older) is refused by
+/// `open_legacy` with `store.needs_rewrite`, before anything is written. OLD is opened read-only and left
 /// untouched. Fresh locks and notes stay fresh; libraries keep their recorded sources.
 fn migrate(old: PathBuf, new: PathBuf) -> Result<ExitCode, ExitCode> {
     if !old.is_file() {

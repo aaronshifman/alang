@@ -664,8 +664,8 @@ fn an_import_without_twin_users_is_one_batch_so_data_twins_keep_their_constructo
 const LEGACY_V1: &str = include_str!("fixtures/legacy-v1.sql");
 
 #[test]
-fn a_v1_image_needs_migration() {
-    let d = std::env::temp_dir().join(format!("alang-v1-needs-migration-{}", std::process::id()));
+fn a_v1_image_needs_a_rewrite() {
+    let d = std::env::temp_dir().join(format!("alang-v1-needs-rewrite-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let p = d.join("old.alang");
@@ -675,10 +675,17 @@ fn a_v1_image_needs_migration() {
         .unwrap();
     let before = std::fs::read(&p).unwrap();
     let e = Codebase::open(&p).err().expect("a v1 image is refused");
-    assert_eq!(e.code, "store.needs_migration");
-    assert!(e.message.contains("format 1, now 4"), "{}", e.message);
-    assert!(e.message.contains("alang migrate"), "{}", e.message);
-    assert!(Codebase::open_legacy(&p).is_ok());
+    assert_eq!(e.code, "store.needs_rewrite");
+    assert!(e.message.contains("format 1, now 5"), "{}", e.message);
+    let h = e.hint.as_deref().unwrap();
+    assert!(
+        h.contains("alang export") && h.contains("alang import"),
+        "{h}"
+    );
+    let e = Codebase::open_legacy(&p)
+        .err()
+        .expect("open_legacy refuses it too");
+    assert_eq!(e.code, "store.needs_rewrite", "{e:?}");
     assert_eq!(std::fs::read(&p).unwrap(), before, "neither open writes");
     let _ = std::fs::remove_dir_all(&d);
 }

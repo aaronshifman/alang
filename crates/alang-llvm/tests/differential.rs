@@ -80,7 +80,7 @@ fn corpus_matches_the_interpreter() {
         );
         ran += 1;
     }
-    assert_eq!(ran, 19);
+    assert_eq!(ran, 20);
 }
 
 /// Each fault has the same code in both backends.

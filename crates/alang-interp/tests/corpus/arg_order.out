@@ -1,0 +1,11 @@
+16
+16
+3
+#\c
+hello
+11
+#x"0b0c"
+(Pair (array 0 0 9 4) 9)
+new
+(Some 42)
+20

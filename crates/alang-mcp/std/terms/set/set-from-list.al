@@ -1,2 +1,2 @@
 (namespace set)
-(def set-from-list (fn (xs) (fold set-add set-empty xs)))
+(def set-from-list (fn (xs) (fold (fn (acc x) (set-add x acc)) set-empty xs)))

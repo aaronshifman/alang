@@ -392,7 +392,7 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     ),
     (
         "set.set-from-list",
-        "a fold of set-add from set-empty: no literal, condition or operator, and every variable or argument swap changes its type; set-add has a spec",
+        "a fold of (fn (acc x) (set-add x acc)) from set-empty: no literal, condition or operator, and every variable or argument swap changes its type; set-add has a spec",
     ),
     (
         "set.set-has",

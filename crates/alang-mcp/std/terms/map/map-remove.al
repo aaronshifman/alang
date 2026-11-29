@@ -1,2 +1,2 @@
 (namespace map)
-(def map-remove (fn (m k) (map-update (fn (_) (None)) m k)))
+(def map-remove (fn (k m) (map-update (fn (_) (None)) k m)))

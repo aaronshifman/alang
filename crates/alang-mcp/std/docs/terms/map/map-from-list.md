@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @95a1f76d515e3a3ff39d348f07ef048160269e4f69a1b55d11d84280219ea66e.0
+## #1 2026-11-25T00:00:00Z @9c9a473f459515a08edbbc048c2257d0fa272a0bbbe17aaaae80b44bb541f96d.0
 A later pair for the same key wins: (map-from-list (Cons (Pair 1 "a") (Cons (Pair 1 "b") (Nil)))) binds 1 to "b". O(n log n). Each put costs about 1000 to 1500 interpreter steps at a few thousand keys, so within eval's default budget of 10000000 steps map-from-list builds a map of about 6000 pairs given in ascending key order (the most rotations) or about 8500 in scrambled order; pass a larger max_steps for more.

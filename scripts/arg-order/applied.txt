@@ -31,3 +31,11 @@ drop
 nth
 take
 unwrap-or
+map-get
+map-has
+map-put
+map-remove
+map-update
+set-add
+set-has
+set-remove

@@ -57,7 +57,7 @@
 ; A map of k -> k for each k, inserted left to right.
 (def internal.of-keys (fn (ks) (map-from-list (map (fn (k) (Pair k k)) ks))))
 ; The map ops make from empty: x > 0 puts x -> x, x <= 0 removes -x.
-(def internal.run (fn (ops) (fold (fn (m x) (if (> x 0) (map-put m x x) (map-remove m (- 0 x)))) (MapLeaf) ops)))
+(def internal.run (fn (ops) (fold (fn (m x) (if (> x 0) (map-put x x m) (map-remove (- 0 x) m))) (MapLeaf) ops)))
 ; (ops, the keys of (internal.run ops) in preorder): the exact trees Adams' balance builds at
 ; its boundaries, each with its mirror image (k -> 10 - k). A valid tree of another shape holds
 ; the same bindings, so only these catch a balance that rotates too early or too late.
@@ -136,7 +136,7 @@
 
 (spec map-empty : (forall (k v) (Map k v))
   (prop empty (fn () (internal.agrees (the (Map Int Int) map-empty) (Nil))))
-  (prop no-key (fn (k) (eq (map-get (the (Map Int Int) map-empty) k) (None)))))
+  (prop no-key (fn (k) (eq (map-get k (the (Map Int Int) map-empty)) (None)))))
 (def map-empty (MapLeaf))
 
 (spec map-size : (forall (k v) (-> (Map k v) (! [] Int)))
@@ -144,59 +144,59 @@
   (prop example (fn () (eq (map-size (MapNode 2 1 10 (MapLeaf) (MapNode 1 2 20 (MapLeaf) (MapLeaf)))) 2))))
 (def map-size (fn (m) (match m ((MapLeaf) 0) ((MapNode s _ _ _ _) s))))
 
-(spec map-get : (forall (k v) (-> (Map k v) k (! [] (Option v))))
+(spec map-get : (forall (k v) (-> k (Map k v) (! [] (Option v))))
   (prop present (fn (as k v bs) (let ((kvs (append as (Cons (Pair k v) bs))))
-    (eq (map-get (map-from-list kvs) k) (internal.alist-get (internal.alist-from-list kvs) k)))))
+    (eq (map-get k (map-from-list kvs)) (internal.alist-get (internal.alist-from-list kvs) k)))))
   (prop small (fn (kvs k) (let ((kvs (internal.small kvs)) (k (% k 5)))
-    (eq (map-get (map-from-list kvs) k) (internal.alist-get (internal.alist-from-list kvs) k))))))
-(def map-get (fn (m k) (match m ((MapLeaf) (None))
+    (eq (map-get k (map-from-list kvs)) (internal.alist-get (internal.alist-from-list kvs) k))))))
+(def map-get (fn (k m) (match m ((MapLeaf) (None))
   ((MapNode _ k2 v l r) (let ((c (compare k k2)))
-    (if (< c 0) (map-get l k) (if (> c 0) (map-get r k) (Some v))))))))
+    (if (< c 0) (map-get k l) (if (> c 0) (map-get k r) (Some v))))))))
 
-(spec map-has : (forall (k v) (-> (Map k v) k (! [] Bool)))
-  (prop present (fn (as k v bs) (map-has (map-from-list (append as (Cons (Pair k v) bs))) k)))
-  (prop example (fn () (not (map-has (internal.of-keys (Cons 1 (Cons 3 (Nil)))) 2)))))
-(def map-has (fn (m k) (match (map-get m k) ((None) false) ((Some _) true))))
+(spec map-has : (forall (k v) (-> k (Map k v) (! [] Bool)))
+  (prop present (fn (as k v bs) (map-has k (map-from-list (append as (Cons (Pair k v) bs))))))
+  (prop example (fn () (not (map-has 2 (internal.of-keys (Cons 1 (Cons 3 (Nil)))))))))
+(def map-has (fn (k m) (match (map-get k m) ((None) false) ((Some _) true))))
 
 ; ---------------------------------------------------------------- update, put, remove
 
-(spec map-update : (forall (k v e) (-> (-> (Option v) (! e (Option v))) (Map k v) k (! e (Map k v))))
+(spec map-update : (forall (k v e) (-> (-> (Option v) (! e (Option v))) k (Map k v) (! e (Map k v))))
   ; f takes None to None (and Some to Some).
   (prop keeps (fn (kvs k) (let ((f (fn (o) (match o ((Some v) (Some (+ v 1))) ((None) (None))))))
-    (internal.agrees (map-update f (map-from-list kvs) k)
+    (internal.agrees (map-update f k (map-from-list kvs))
                      (internal.alist-update f (internal.alist-from-list kvs) k)))))
   ; f takes Some to Some or None, and None to Some; small keys make k present half the time.
   (prop small (fn (kvs k) (let ((kvs (internal.small kvs)) (k (% k 5))
                                 (f (fn (o) (match o ((Some v) (if (> v 0) (Some (- v 1)) (None))) ((None) (Some 7))))))
-    (internal.agrees (map-update f (map-from-list kvs) k)
+    (internal.agrees (map-update f k (map-from-list kvs))
                      (internal.alist-update f (internal.alist-from-list kvs) k))))))
 ; A missing key is Leaf-level: f sees (None); a present one: f sees its value. f's (None)
 ; removes the key, (Some v) puts v. Rebalanced on the way up.
-(def map-update (fn (f m k) (match m
+(def map-update (fn (f k m) (match m
   ((MapLeaf) (match (f (None)) ((None) m) ((Some v) (internal.node k v m m))))
   ((MapNode s k2 v2 l r) (let ((c (compare k k2)))
-    (if (< c 0) (internal.balance k2 v2 (map-update f l k) r)
-      (if (> c 0) (internal.balance k2 v2 l (map-update f r k))
+    (if (< c 0) (internal.balance k2 v2 (map-update f k l) r)
+      (if (> c 0) (internal.balance k2 v2 l (map-update f k r))
         (match (f (Some v2)) ((None) (internal.glue l r)) ((Some v) (MapNode s k2 v l r))))))))))
 ; A key already bound keeps the stored key (the map.Map note). An Array key is told apart from
 ; an equal one by mutating the new one afterwards; the spec cannot, as its keys are Ints, so
 ; the gate also mutates map-update under this law (LAW_TARGETS).
 (law map-update-keeps-stored-key (fn (x) (let ((a (array-new 1 x)) (b (array-new 1 x)))
-  (let ((m (map-update (fn (o) (Some 2)) (map-put map-empty a 1) b)))
+  (let ((m (map-update (fn (o) (Some 2)) b (map-put a 1 map-empty))))
     (let ((u (array-set! 0 (+ x 1) b)))
       (match (map-to-list m)
         ((Cons (Pair k v) r) (if (eq v 2) (if (eq r (Nil)) (eq (array-get 0 k) x) false) false))
         ((Nil) false)))))))
 
-(spec map-put : (forall (k v) (-> (Map k v) k v (! [] (Map k v))))
-  (prop model (fn (kvs k v) (internal.agrees (map-put (map-from-list kvs) k v)
+(spec map-put : (forall (k v) (-> k v (Map k v) (! [] (Map k v))))
+  (prop model (fn (kvs k v) (internal.agrees (map-put k v (map-from-list kvs))
                                              (internal.alist-put (internal.alist-from-list kvs) k v)))))
-(def map-put (fn (m k v) (map-update (fn (_) (Some v)) m k)))
+(def map-put (fn (k v m) (map-update (fn (_) (Some v)) k m)))
 
-(spec map-remove : (forall (k v) (-> (Map k v) k (! [] (Map k v))))
+(spec map-remove : (forall (k v) (-> k (Map k v) (! [] (Map k v))))
   (prop present (fn (as k v bs) (let ((kvs (append as (Cons (Pair k v) bs))))
-    (internal.agrees (map-remove (map-from-list kvs) k) (internal.alist-remove (internal.alist-from-list kvs) k))))))
-(def map-remove (fn (m k) (map-update (fn (_) (None)) m k)))
+    (internal.agrees (map-remove k (map-from-list kvs)) (internal.alist-remove (internal.alist-from-list kvs) k))))))
+(def map-remove (fn (k m) (map-update (fn (_) (None)) k m)))
 
 ; ---------------------------------------------------------------- traversal, conversion
 
@@ -231,7 +231,7 @@
     (internal.agrees (map-from-list kvs) (internal.alist-from-list kvs)))))
   (prop later-wins (fn () (eq (map-to-list (map-from-list (Cons (Pair 1 1) (Cons (Pair 2 2) (Cons (Pair 1 3) (Nil))))))
                               (Cons (Pair 1 3) (Cons (Pair 2 2) (Nil)))))))
-(def map-from-list (fn (kvs) (fold (fn (m p) (match p ((Pair k v) (map-put m k v)))) (MapLeaf) kvs)))
+(def map-from-list (fn (kvs) (fold (fn (m p) (match p ((Pair k v) (map-put k v m)))) (MapLeaf) kvs)))
 (refines map-from-list-model map-from-list internal.alist-from-list via map-to-list)
 
 ; ---------------------------------------------------------------- balancing, under mutation
@@ -254,7 +254,7 @@
                   (_ true))))
     (all (fn (b) b) (Cons shapes
                     (Cons (internal.agrees m xs)
-                    (Cons (internal.agrees (fold map-remove m gone) (fold internal.alist-remove xs gone))
+                    (Cons (internal.agrees (fold (fn (acc k) (map-remove k acc)) m gone) (fold internal.alist-remove xs gone))
                     (Cons (internal.agrees n up)
-                    (Cons (internal.agrees (fold map-remove n gone) (fold internal.alist-remove up gone))
+                    (Cons (internal.agrees (fold (fn (acc k) (map-remove k acc)) n gone) (fold internal.alist-remove up gone))
                     (Nil))))))))))

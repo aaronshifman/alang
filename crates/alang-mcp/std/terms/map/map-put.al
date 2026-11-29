@@ -1,2 +1,2 @@
 (namespace map)
-(def map-put (fn (m k v) (map-update (fn (_) (Some v)) m k)))
+(def map-put (fn (k v m) (map-update (fn (_) (Some v)) k m)))

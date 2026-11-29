@@ -31,24 +31,24 @@
 
 (spec set-empty : (forall (a) (Set a))
   (prop empty (fn () (internal.agrees (the (Set Int) set-empty) (Nil))))
-  (prop no-element (fn (x) (not (set-has (the (Set Int) set-empty) x)))))
+  (prop no-element (fn (x) (not (set-has x (the (Set Int) set-empty))))))
 (def set-empty (SetOf map-empty))
 
-(spec set-add : (forall (a) (-> (Set a) a (! [] (Set a))))
-  (prop model (fn (xs x) (internal.agrees (set-add (set-from-list xs) x)
+(spec set-add : (forall (a) (-> a (Set a) (! [] (Set a))))
+  (prop model (fn (xs x) (internal.agrees (set-add x (set-from-list xs))
                                           (internal.insert x (internal.sorted-dedup xs))))))
-(def set-add (fn (s x) (match s ((SetOf m) (SetOf (map-put m x unit))))))
+(def set-add (fn (x s) (match s ((SetOf m) (SetOf (map-put x unit m))))))
 
-(spec set-remove : (forall (a) (-> (Set a) a (! [] (Set a))))
+(spec set-remove : (forall (a) (-> a (Set a) (! [] (Set a))))
   (prop present (fn (xs x ys) (let ((zs (append xs (Cons x ys))))
-    (internal.agrees (set-remove (set-from-list zs) x)
+    (internal.agrees (set-remove x (set-from-list zs))
                      (filter (fn (y) (not (eq (compare y x) 0))) (internal.sorted-dedup zs)))))))
-(def set-remove (fn (s x) (match s ((SetOf m) (SetOf (map-remove m x))))))
+(def set-remove (fn (x s) (match s ((SetOf m) (SetOf (map-remove x m))))))
 
-(spec set-has : (forall (a) (-> (Set a) a (! [] Bool)))
+(spec set-has : (forall (a) (-> a (Set a) (! [] Bool)))
   (prop small (fn (xs x) (let ((xs (internal.small xs)) (x (% x 5)))
-    (eq (set-has (set-from-list xs) x) (internal.member x xs))))))
-(def set-has (fn (s x) (match s ((SetOf m) (map-has m x)))))
+    (eq (set-has x (set-from-list xs)) (internal.member x xs))))))
+(def set-has (fn (x s) (match s ((SetOf m) (map-has x m)))))
 
 (spec set-size : (forall (a) (-> (Set a) (! [] Int)))
   (prop small (fn (xs) (let ((xs (internal.small xs)))
@@ -61,20 +61,20 @@
   (prop small (fn (xs ys) (let ((xs (internal.small xs)) (ys (internal.small ys)))
     (internal.agrees (set-union (set-from-list xs) (set-from-list ys))
                      (internal.sorted-dedup (append xs ys)))))))
-(def set-union (fn (a b) (match b ((SetOf mb) (map-fold (fn (acc x _) (set-add acc x)) a mb)))))
+(def set-union (fn (a b) (match b ((SetOf mb) (map-fold (fn (acc x _) (set-add x acc)) a mb)))))
 
 (spec set-inter : (forall (a) (-> (Set a) (Set a) (! [] (Set a))))
   (prop small (fn (xs ys) (let ((xs (internal.small xs)) (ys (internal.small ys)))
     (internal.agrees (set-inter (set-from-list xs) (set-from-list ys))
                      (filter (fn (x) (internal.member x ys)) (internal.sorted-dedup xs)))))))
 (def set-inter (fn (a b) (match a
-  ((SetOf ma) (map-fold (fn (acc x _) (if (set-has b x) (set-add acc x) acc)) set-empty ma)))))
+  ((SetOf ma) (map-fold (fn (acc x _) (if (set-has x b) (set-add x acc) acc)) set-empty ma)))))
 
 (spec set-diff : (forall (a) (-> (Set a) (Set a) (! [] (Set a))))
   (prop small (fn (xs ys) (let ((xs (internal.small xs)) (ys (internal.small ys)))
     (internal.agrees (set-diff (set-from-list xs) (set-from-list ys))
                      (filter (fn (x) (not (internal.member x ys))) (internal.sorted-dedup xs)))))))
-(def set-diff (fn (a b) (match b ((SetOf mb) (map-fold (fn (acc x _) (set-remove acc x)) a mb)))))
+(def set-diff (fn (a b) (match b ((SetOf mb) (map-fold (fn (acc x _) (set-remove x acc)) a mb)))))
 
 ; ---------------------------------------------------------------- conversion
 
@@ -87,5 +87,5 @@
 (spec set-from-list : (forall (a) (-> (List a) (! [] (Set a))))
   (prop small (fn (xs) (let ((xs (internal.small xs)))
     (internal.agrees (set-from-list xs) (internal.sorted-dedup xs))))))
-(def set-from-list (fn (xs) (fold set-add set-empty xs)))
+(def set-from-list (fn (xs) (fold (fn (acc x) (set-add x acc)) set-empty xs)))
 (refines set-from-list-model set-from-list internal.sorted-dedup via set-to-list)

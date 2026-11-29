@@ -10,8 +10,8 @@ use alang_syntax::{
     parse_forms, parse_program, parse_type, prop_name, segments,
 };
 use alang_types::{
-    BUILTIN_TYPES, Checked, Env, Tvs, Ty, VarKind, check_program, convert_type, type_text,
-    var_kinds,
+    BUILTIN_TYPES, Checked, Env, Tvs, Ty, VarKind, ViaChecks, check_program, check_program_with,
+    convert_type, type_text, var_kinds,
 };
 use rusqlite::Connection;
 
@@ -349,7 +349,9 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
         .iter()
         .cloned()
         .partition(|f| matches!(f, TopLevel::Data(_)));
-    let staged = match check_program(&view.env, &data) {
+    // The data types' via functions come with the code, so their options are checked in the
+    // code pass, as the batch's declarations (A1).
+    let staged = match check_program_with(&view.env, &data, ViaChecks::Defer) {
         Ok(cd) => hash_batch(&cd, &data, &view).ok().map(|hd| (cd, hd)),
         Err(_) => None,
     };
@@ -366,7 +368,8 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
     let mounts = crate::view::mounts(conn).map_err(one)?;
     // Diagnostics about the code name a shared type by its canonical name.
     crate::view::share_data(&mut view, checked_data.env, &hashed_data, &mounts);
-    let checked = check_program(&view.env, &code)
+    let declared: Vec<String> = data.iter().map(|f| f.name().to_string()).collect();
+    let checked = check_program_with(&view.env, &code, ViaChecks::Declared(&declared))
         .map_err(|ds| crate::resolve::with_std_hints(&view.env, ds))?;
     let mut batch = hash_batch(&checked, &code, &view).map_err(|e| one(hash_error(e, &forms)))?;
     batch.data_names = hashed_data.data_names;

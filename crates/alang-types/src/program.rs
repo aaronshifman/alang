@@ -219,7 +219,30 @@ struct Pending {
 /// Checks a batch of top-level forms against `env`. All or nothing: on any error, every
 /// diagnostic is returned and nothing is added.
 pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagnostic>> {
-    check_batch(env, forms, None).map(|(c, _)| c)
+    check_batch(env, forms, None, ViaChecks::Batch).map(|(c, _)| c)
+}
+
+/// How a batch's check treats the data options' functions (A1).
+#[derive(Debug, Clone, Copy)]
+pub enum ViaChecks<'a> {
+    /// Check the options of every type the batch declares, and each option whose function
+    /// the batch defines (`check_program`).
+    Batch,
+    /// Check none: a pass over a batch's data types alone, whose via functions come with the
+    /// batch's code in a later pass.
+    Defer,
+    /// `Batch`, also counting these types as declared by the batch: the code pass after a
+    /// `Defer` pass over its data types.
+    Declared(&'a [String]),
+}
+
+/// `check_program`, with the data options' checks as `via` says.
+pub fn check_program_with(
+    env: &Env,
+    forms: &[TopLevel],
+    via: ViaChecks,
+) -> Result<Checked, Vec<Diagnostic>> {
+    check_batch(env, forms, None, via).map(|(c, _)| c)
 }
 
 /// `check_program`, also returning what was found about the lambda at `at`, as
@@ -229,13 +252,14 @@ pub fn check_program_watching(
     forms: &[TopLevel],
     at: &AstPath,
 ) -> Result<(Checked, Option<Watched>), Vec<Diagnostic>> {
-    check_batch(env, forms, Some(at))
+    check_batch(env, forms, Some(at), ViaChecks::Batch)
 }
 
 fn check_batch(
     env: &Env,
     forms: &[TopLevel],
     at: Option<&AstPath>,
+    via: ViaChecks,
 ) -> Result<(Checked, Option<Watched>), Vec<Diagnostic>> {
     let mut env = env.clone();
     // Assumptions about definitions outside the batch apply from the start.
@@ -554,7 +578,7 @@ fn check_batch(
             body,
         });
     }
-    check_options(&mut out_env, forms, &defs, &mut errs);
+    check_options(&mut out_env, forms, &defs, via, &mut errs);
     if !errs.is_empty() {
         return Err(errs);
     }
@@ -567,42 +591,46 @@ fn check_batch(
     ))
 }
 
-/// Attaches the data types' pseudo-constructors (A2) and checks the options of every type the
-/// batch touches: one it declares, or one whose via function it (re)defines (A1). An error is
-/// placed at the type's option, or at the definition when only it is in the batch.
+/// Attaches the data types' pseudo-constructors (A2) and checks the options the batch touches
+/// (A1): both of every type it declares, at the type's option, and, of any other type, each
+/// option whose function it (re)defines, at that definition.
 fn check_options(
     env: &mut Env,
     forms: &[TopLevel],
     defs: &[(usize, &DefDecl)],
+    via: ViaChecks,
     errs: &mut Vec<Diagnostic>,
 ) {
+    use crate::via::{ViaRole, check_via_role};
     crate::via::attach_via_ctors(env);
+    let also: &[String] = match via {
+        ViaChecks::Defer => return,
+        ViaChecks::Batch => &[],
+        ViaChecks::Declared(names) => names,
+    };
     let batch_defs: BTreeSet<&str> = defs.iter().map(|(_, d)| d.name.as_str()).collect();
-    let batch_data: BTreeSet<&str> = forms
+    let declared: BTreeSet<&str> = forms
         .iter()
         .filter_map(|f| match f {
             TopLevel::Data(d) => Some(d.name.as_str()),
             TopLevel::Def(_) | TopLevel::Effect(_) => None,
         })
+        .chain(also.iter().map(String::as_str))
         .collect();
     for (name, info) in &env.types {
         let TypeInfo::Data(d) = info else { continue };
-        let declared = batch_data.contains(name.as_str());
-        let defined = |f: &Option<String>| f.as_deref().is_some_and(|f| batch_defs.contains(f));
-        if !declared && !defined(&d.generate_via) && !defined(&d.canonical_via) {
-            continue;
-        }
-        errs.extend(crate::via::check_via(env, d, &|opt| {
-            let f = if opt == "generate-via" {
-                &d.generate_via
+        let ours = declared.contains(name.as_str());
+        for role in ViaRole::ALL {
+            let Some(f) = role.function(d) else { continue };
+            let at = if ours {
+                AstPath::root(name.clone()).child(role.option())
+            } else if batch_defs.contains(f) {
+                AstPath::root(f)
             } else {
-                &d.canonical_via
+                continue;
             };
-            match f {
-                Some(f) if !declared => AstPath::root(f.clone()),
-                _ => AstPath::root(name.clone()).child(opt),
-            }
-        }));
+            errs.extend(check_via_role(env, d, role, &at));
+        }
     }
 }
 

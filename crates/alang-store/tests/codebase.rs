@@ -984,6 +984,8 @@ fn stored_via_names_are_loaded_under_the_types_namespace() {
     // The stored option names `bag.bag-of`, so a later batch that breaks it is refused.
     let ds = c.update("bag.bag-of", "(def bag-of 5)").unwrap_err();
     assert_eq!(ds[0].code, "type.bad_generate_via", "{ds:?}");
-    // A type in another namespace with the same relative name is a different function.
+    // The same relative name in another namespace is a different function: `bag.Bag`'s option
+    // does not follow it, so updating it to anything is fine.
     c.define("(namespace other)\n(def bag-of 5)").unwrap();
+    c.update("other.bag-of", "(def bag-of (fn (n) n))").unwrap();
 }

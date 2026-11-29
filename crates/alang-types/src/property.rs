@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use crate::env::{CtorInfo, Env};
-use crate::ty::{Tvs, Ty, subst_scheme};
+use crate::print::type_text;
+use crate::ty::{Scheme, Tvs, Ty, subst_scheme};
 
 /// The parameter types of a property of type `t`, or `None` if `t` does not end in `Bool`. With
 /// `has_self`, the first parameter (a spec's implementation under test) is skipped. Quantified
@@ -143,14 +144,14 @@ impl<'e> Sizes<'e> {
             }
             let Ty::Con(n, args) = &t else { continue };
             // A type with `generate-via` is built only through its pseudo-constructor, and an
-            // opaque one without it not at all (A2).
+            // opaque one without it, or one whose generate-via is not usable, not at all (A2).
             let fitting: Vec<(&'e CtorInfo, Vec<Ty>)> = match env.data(n) {
                 Some(d) => match d.via_ctor.as_deref() {
                     Some(c) => ctor_fields(env, c, args)
                         .map(|fs| (c, fs))
                         .into_iter()
                         .collect(),
-                    None if d.opaque => Vec::new(),
+                    None if d.opaque || d.generate_via.is_some() => Vec::new(),
                     None => d
                         .ctors
                         .iter()
@@ -273,8 +274,15 @@ impl<'e> Sizes<'e> {
         let Some(d) = self.env.data(n) else {
             return format!("`{n}` values cannot be generated");
         };
-        if d.opaque && d.via_ctor.is_none() {
-            return format!("`{n}` is opaque and declares no generate-via");
+        match (&d.via_ctor, &d.generate_via) {
+            (Some(c), _) => return self.via_reason(t, c),
+            (None, Some(f)) => {
+                return format!("`{n}`'s generate-via `{f}` is not a usable definition");
+            }
+            (None, None) if d.opaque => {
+                return format!("`{n}` is opaque and declares no generate-via");
+            }
+            (None, None) => {}
         }
         if d.ctors.is_empty() {
             return format!("`{n}` has no constructors");
@@ -291,6 +299,22 @@ impl<'e> Sizes<'e> {
                 None => self.recursive(n),
             },
             Some(_) => self.recursive(n),
+        }
+    }
+
+    /// Why `t`, built only through its generate-via `c`, cannot be generated: `c`'s argument.
+    fn via_reason(&self, t: &Ty, c: &CtorInfo) -> String {
+        let f = &c.name;
+        match self.ctors.get(&ints(t)).map(Vec::as_slice) {
+            None => format!("`{}` grows too large to generate", c.type_name),
+            Some([(_, fs)]) if fs.len() == 1 => {
+                let arg = type_text(&Scheme::mono(fs[0].clone()).to_surface());
+                format!(
+                    "`{f}`'s argument {arg} cannot be generated: {}",
+                    self.reason(&fs[0])
+                )
+            }
+            Some(_) => format!("`{f}` does not build this instance of `{}`", c.type_name),
         }
     }
 

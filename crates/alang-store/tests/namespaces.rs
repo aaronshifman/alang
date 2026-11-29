@@ -1173,3 +1173,57 @@ fn a_shared_member_prints_with_the_users_name() {
         "(forall (a) (-> (zz.Box a) a))"
     );
 }
+
+/// A batch type with data options goes through the data-first pass too, so it shares a stored
+/// twin's member (A1.5): its via functions come with the batch's code, and are checked after it.
+#[test]
+fn a_batch_type_with_options_shares_a_stored_twin() {
+    let src = |ns: &str| {
+        format!(
+            "(namespace {ns})\n(data (L a) (N) (C a (L a)))\n\
+             (def bag-of (fn (xs) (Bag xs)))\n\
+             (def bag-items (fn (b) (match b ((Bag xs) xs))))\n\
+             (data (Bag a) (opaque) (generate-via bag-of) (canonical-via bag-items) (Bag (L a)))"
+        )
+    };
+    let mut c = cb();
+    c.define(&format!(
+        "{}\n(def size (fn (b) (match (bag-items b) ((N) 0) ((C _ _) 1))))",
+        src("aa")
+    ))
+    .unwrap();
+    // `bb.Bag` is `aa.Bag` within the batch, so its values go to `aa.size` at once.
+    c.define(&format!(
+        "{}\n(def one (aa.size (Bag (C 1 (N)))))",
+        src("bb")
+    ))
+    .unwrap();
+    assert_eq!(
+        c.view("bb.Bag").unwrap().item.hash,
+        c.view("aa.Bag").unwrap().item.hash
+    );
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
+}
+
+/// The data-first pass defers the options' checks; the code pass still makes them, and places
+/// each at the type's option.
+#[test]
+fn a_batch_types_bad_option_is_refused_at_the_option() {
+    let mut c = cb();
+    let ds = c
+        .define("(namespace geo)\n(def mk (fn (n) n))\n(data T (generate-via mk) (T1 Int))")
+        .unwrap_err();
+    assert!(
+        ds.iter().any(|d| d.code == "type.bad_generate_via"
+            && d.path.as_deref() == Some("geo.T/generate-via")),
+        "{ds:?}"
+    );
+    let ds = c
+        .define("(namespace geo)\n(data T (canonical-via nope) (T1 Int))")
+        .unwrap_err();
+    assert!(
+        ds.iter().any(|d| d.code == "type.bad_canonical_via"
+            && d.path.as_deref() == Some("geo.T/canonical-via")),
+        "{ds:?}"
+    );
+}

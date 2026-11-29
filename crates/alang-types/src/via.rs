@@ -178,55 +178,97 @@ fn home_text(t: &str) -> String {
     }
 }
 
-/// The diagnostics for `d`'s options in `env` (A1, A2), each at `at(option)`: the type's
-/// option, or the via definition when only it is in the batch.
-pub fn check_via(env: &Env, d: &DataInfo, at: &dyn Fn(&str) -> AstPath) -> Vec<Diagnostic> {
-    let mut errs = Vec::new();
-    if let Some(f) = &d.generate_via
-        && let Some((why, hint)) = generate_problem(env, d, f)
-    {
-        let required = format!(
-            "`{f}` is `{t}`'s generate-via, so its type must be (-> R {h}){every}, with R a type properties can generate and no effects",
-            t = d.name,
-            h = head_text(d),
-            every = for_every(d),
-        );
-        errs.push(
-            Diagnostic::new("type.bad_generate_via", format!("{required}; {why}"))
-                .at_path(&at("generate-via"))
-                .hint(hint),
-        );
-    }
-    if let Some(g) = &d.canonical_via
-        && let Some((why, hint)) = canonical_problem(env, d, g)
-    {
-        let required = format!(
-            "`{g}` is `{t}`'s canonical-via, so its type must be (-> {h} C){every}, with C a type that holds no function and no `{t}`, and no effects",
-            t = d.name,
-            h = head_text(d),
-            every = for_every(d),
-        );
-        errs.push(
-            Diagnostic::new("type.bad_canonical_via", format!("{required}; {why}"))
-                .at_path(&at("canonical-via"))
-                .hint(hint),
-        );
-    }
-    errs
+/// Which of a type's via options is meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViaRole {
+    /// `(generate-via f)`.
+    Generate,
+    /// `(canonical-via g)`.
+    Canonical,
 }
 
-/// What is wrong with `f` as `d`'s generate-via, and the hint: `None` when nothing is.
-fn generate_problem(env: &Env, d: &DataInfo, f: &str) -> Option<(String, String)> {
+impl ViaRole {
+    pub const ALL: [ViaRole; 2] = [ViaRole::Generate, ViaRole::Canonical];
+
+    /// The option's keyword, which is also its path segment under the type.
+    pub fn option(self) -> &'static str {
+        match self {
+            ViaRole::Generate => "generate-via",
+            ViaRole::Canonical => "canonical-via",
+        }
+    }
+
+    /// The full name of the definition `d` names for this option, if any.
+    pub fn function(self, d: &DataInfo) -> Option<&str> {
+        match self {
+            ViaRole::Generate => d.generate_via.as_deref(),
+            ViaRole::Canonical => d.canonical_via.as_deref(),
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            ViaRole::Generate => "type.bad_generate_via",
+            ViaRole::Canonical => "type.bad_canonical_via",
+        }
+    }
+
+    /// The type the function must have, for messages.
+    fn required(self, d: &DataInfo, f: &str) -> String {
+        let (t, h, every) = (&d.name, head_text(d), for_every(d));
+        match self {
+            ViaRole::Generate => format!(
+                "`{f}` is `{t}`'s generate-via, so its type must be (-> R {h}){every}, where R is a type properties can generate, and `{f}` has no effects"
+            ),
+            ViaRole::Canonical => format!(
+                "`{f}` is `{t}`'s canonical-via, so its type must be (-> {h} C){every}, where C holds no function and no `{t}`, and `{f}` has no effects"
+            ),
+        }
+    }
+}
+
+/// The diagnostics for both of `d`'s options in `env` (A1, A2), each at `at(role)`.
+pub fn check_via(env: &Env, d: &DataInfo, at: &dyn Fn(ViaRole) -> AstPath) -> Vec<Diagnostic> {
+    ViaRole::ALL
+        .into_iter()
+        .filter_map(|r| check_via_role(env, d, r, &at(r)))
+        .collect()
+}
+
+/// The diagnostic for one of `d`'s options, at `at`, or `None` when it is fine (or absent).
+pub fn check_via_role(env: &Env, d: &DataInfo, role: ViaRole, at: &AstPath) -> Option<Diagnostic> {
+    let f = role.function(d)?;
+    let (why, hint) = common_problem(env, d, f, role).or_else(|| {
+        let s = &env.globals[f];
+        match role {
+            ViaRole::Generate => generate_problem(env, d, f, s),
+            ViaRole::Canonical => canonical_problem(env, d, f, s),
+        }
+    })?;
+    Some(
+        Diagnostic::new(role.code(), format!("{}; {why}", role.required(d, f)))
+            .at_path(at)
+            .hint(hint),
+    )
+}
+
+/// The problems both options share: a missing definition, one outside the type's home, and a
+/// type with row parameters.
+fn common_problem(env: &Env, d: &DataInfo, f: &str, role: ViaRole) -> Option<(String, String)> {
     let t = &d.name;
-    let Some(s) = env.globals.get(f) else {
+    if !env.globals.contains_key(f) {
+        let what = match role {
+            ViaRole::Generate => format!("a function from the representation to `{t}`"),
+            ViaRole::Canonical => format!("a function from `{t}` to its canonical form"),
+        };
         return Some((
             format!("no definition is named `{f}`"),
             format!(
-                "define `{f}` in {} as a function from the representation to `{t}`, or name an existing one",
+                "define `{f}` in {} as {what}, or name an existing one",
                 home_text(t)
             ),
         ));
-    };
+    }
     if !via_home(t, f) {
         return Some((
             format!("`{f}` is defined outside `{t}`'s namespace"),
@@ -236,13 +278,32 @@ fn generate_problem(env: &Env, d: &DataInfo, f: &str) -> Option<(String, String)
             ),
         ));
     }
-    let actual = format!("it is {}", scheme_text(s));
     if d.row_params.contains(&true) {
         return Some((
-            format!("`{t}` has row parameters, and generation cannot build those"),
-            format!("remove `(generate-via {f})` from `{t}`"),
+            format!(
+                "`{t}` has row parameters, which {} does not support",
+                role.option()
+            ),
+            format!("remove `({} {f})` from `{t}`", role.option()),
         ));
     }
+    None
+}
+
+/// The refusal for a via function whose arrow has effects.
+fn effects_problem(f: &str, actual: &str) -> (String, String) {
+    (
+        format!("{actual}, which has effects"),
+        format!(
+            "make `{f}` pure: it may not do io or fault (`/`, `%`, `panic`), and may loop only if it is assume-total"
+        ),
+    )
+}
+
+/// What is wrong with `f` (defined, at home) as `d`'s generate-via, and the hint.
+fn generate_problem(env: &Env, d: &DataInfo, f: &str, s: &Scheme) -> Option<(String, String)> {
+    let t = &d.name;
+    let actual = format!("it is {}", scheme_text(s));
     let shape = || {
         Some((
             actual.clone(),
@@ -270,12 +331,7 @@ fn generate_problem(env: &Env, d: &DataInfo, f: &str) -> Option<(String, String)
         return shape();
     }
     if !pure_row(row) {
-        return Some((
-            format!("{actual}, which has effects"),
-            format!(
-                "make `{f}` pure: it may not do io, fault (`/`, `%`, `panic`) or loop, unless it is assume-total"
-            ),
-        ));
+        return Some(effects_problem(f, &actual));
     }
     if mentions_type(env, arg, t) {
         return Some((
@@ -294,27 +350,9 @@ fn generate_problem(env: &Env, d: &DataInfo, f: &str) -> Option<(String, String)
     None
 }
 
-/// What is wrong with `g` as `d`'s canonical-via, and the hint: `None` when nothing is.
-fn canonical_problem(env: &Env, d: &DataInfo, g: &str) -> Option<(String, String)> {
+/// What is wrong with `g` (defined, at home) as `d`'s canonical-via, and the hint.
+fn canonical_problem(env: &Env, d: &DataInfo, g: &str, s: &Scheme) -> Option<(String, String)> {
     let t = &d.name;
-    let Some(s) = env.globals.get(g) else {
-        return Some((
-            format!("no definition is named `{g}`"),
-            format!(
-                "define `{g}` in {} as a function from `{t}` to its canonical form, or name an existing one",
-                home_text(t)
-            ),
-        ));
-    };
-    if !via_home(t, g) {
-        return Some((
-            format!("`{g}` is defined outside `{t}`'s namespace"),
-            format!(
-                "move `{g}` to {}, or name a definition that lives there",
-                home_text(t)
-            ),
-        ));
-    }
     let actual = format!("it is {}", scheme_text(s));
     let shape = || {
         Some((
@@ -334,12 +372,7 @@ fn canonical_problem(env: &Env, d: &DataInfo, g: &str) -> Option<(String, String
         _ => return shape(),
     }
     if !pure_row(row) {
-        return Some((
-            format!("{actual}, which has effects"),
-            format!(
-                "make `{g}` pure: it may not do io, fault (`/`, `%`, `panic`) or loop, unless it is assume-total"
-            ),
-        ));
+        return Some(effects_problem(g, &actual));
     }
     if !holds_no_function(env, res) {
         return Some((

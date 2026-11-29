@@ -41,8 +41,8 @@ pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, EffectInfo, Env, OPAQUE_TYPES, 
 pub use prelude::{PRELUDE, PRELUDE_NET};
 pub use print::{Namer, type_text};
 pub use program::{
-    Checked, CheckedDef, Watched, check_expr, check_expr_at, check_expr_watching, check_program,
-    check_program_watching,
+    Checked, CheckedDef, ViaChecks, Watched, check_expr, check_expr_at, check_expr_watching,
+    check_program, check_program_watching, check_program_with,
 };
 pub use property::{Sizes, ctor_fields, generatable, ints, property_params};
 pub use refines::{Position, Refined, elaborate_refines};
@@ -51,4 +51,4 @@ pub use ty::{
     LocalMark, Scheme, SchemeVar, TvId, Tvs, Ty, ULabel, letter_name, subst_gen, subst_scheme,
 };
 pub use unify::{ConInfo, UnifyError};
-pub use via::{attach_via_ctors, check_via, mentions_type, via_home};
+pub use via::{ViaRole, attach_via_ctors, check_via, check_via_role, mentions_type, via_home};

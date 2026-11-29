@@ -2,7 +2,7 @@
 //! pseudo-constructor generation uses (A1, A2). Self-contained: a local list type, no std.
 
 use alang_syntax::parse_program;
-use alang_types::{Env, Ty, check_program, ctor_fields, generatable};
+use alang_types::{Env, Sizes, Ty, attach_via_ctors, check_program, ctor_fields, generatable};
 
 const BAG: &str = "(data (L a) (N) (C a (L a)))
 (def bag-of (fn (xs) (Bag xs)))
@@ -133,6 +133,10 @@ fn generate_via_refusals_say_why() {
             "(data T (generate-via nope) (T1 Int))",
             "no definition is named `nope`",
         ),
+        (
+            "(def other.mk (fn (n) (T1 n)))\n(data geo.T (generate-via other.mk) (T1 Int))",
+            "outside",
+        ),
     ] {
         let errs = check_in(&Env::new(), defs).unwrap_err();
         assert!(
@@ -152,10 +156,11 @@ fn via_functions_may_live_under_the_internal_namespace() {
     check(src).unwrap();
     // A sibling namespace is not home.
     let src = "(def geo.sub.mk (fn (n) (T1 n)))\n(data geo.T (generate-via geo.sub.mk) (T1 Int))";
-    let errs = check(src).unwrap_err();
+    let errs = check_in(&Env::new(), src).unwrap_err();
     assert!(
-        errs.iter()
-            .any(|e| e == "type.bad_generate_via geo.T/generate-via"),
+        errs.iter().any(|d| d.code == "type.bad_generate_via"
+            && d.path.as_deref() == Some("geo.T/generate-via")
+            && d.message.contains("outside")),
         "{errs:?}"
     );
 }
@@ -248,4 +253,112 @@ fn updating_a_via_function_is_validated_against_the_type() {
     );
     // A valid replacement passes.
     check_in(&env, "(def bag-items (fn (b) (match b ((Bag xs) xs))))").unwrap();
+}
+
+#[test]
+fn a_transparent_type_with_generate_via_generates_only_through_it() {
+    let env = check(
+        "(data (L a) (N) (C a (L a)))\n(def mk (fn (xs) (W xs)))\n(data (W a) (generate-via mk) (W (L a)) (V a))",
+    )
+    .unwrap();
+    let t = Ty::app("W", vec![Ty::int()]);
+    let sizes = Sizes::new(&env, std::slice::from_ref(&t));
+    let names: Vec<&str> = sizes
+        .usable(&t)
+        .iter()
+        .map(|(c, _)| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["mk"]);
+}
+
+#[test]
+fn an_assume_total_generate_via_may_loop() {
+    let src =
+        "(def mk (fn (n) (if (< n 0) (T1 n) (mk (- n 1)))))\n(data T (generate-via mk) (T1 Int))";
+    let errs = check_in(&Env::new(), src).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|d| d.code == "type.bad_generate_via" && d.message.contains("effects")),
+        "{errs:?}"
+    );
+    let mut env = Env::new();
+    env.assumed.insert("mk".to_string());
+    check_in(&env, src).unwrap();
+}
+
+#[test]
+fn a_type_with_row_parameters_cannot_declare_via_options() {
+    for (src, code, path) in [
+        (
+            "(def mk (fn (f) (H f)))\n(data (Handler e) (generate-via mk) (H (-> Int (! e Int))))",
+            "type.bad_generate_via",
+            "Handler/generate-via",
+        ),
+        (
+            "(def g (fn (h) 0))\n(data (Handler e) (canonical-via g) (H (-> Int (! e Int))))",
+            "type.bad_canonical_via",
+            "Handler/canonical-via",
+        ),
+    ] {
+        let errs = check_in(&Env::new(), src).unwrap_err();
+        assert!(
+            errs.iter().any(|d| d.code == code
+                && d.path.as_deref() == Some(path)
+                && d.message.contains("row parameters")),
+            "{src}: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn only_the_options_whose_function_the_batch_defines_are_checked_there() {
+    // Without the type in the batch, an error is placed at the via function.
+    let mut env = check(BAG).unwrap();
+    env.globals.remove("bag-of");
+    let errs = check_in(&env, "(def bag-of (fn (n) n))").unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|d| d.code == "type.bad_generate_via" && d.path.as_deref() == Some("bag-of")),
+        "{errs:?}"
+    );
+    // Redefining only `bag-items` does not check `bag-of` (missing here) again.
+    let mut env = check(BAG).unwrap();
+    env.globals.remove("bag-of");
+    env.globals.remove("bag-items");
+    check_in(&env, "(def bag-items (fn (b) (match b ((Bag xs) xs))))").unwrap();
+}
+
+#[test]
+fn an_unusable_generate_via_is_why_a_type_cannot_be_generated() {
+    for src in [
+        BAG,
+        // Not opaque: the constructors do not stand in for a broken generate-via.
+        "(data (L a) (N) (C a (L a)))\n(def bag-of (fn (xs) (Bag xs)))\n(data (Bag a) (generate-via bag-of) (Bag (L a)))",
+    ] {
+        let mut env = check(src).unwrap();
+        env.globals.remove("bag-of");
+        attach_via_ctors(&mut env);
+        let (_, why) = generatable(&env, &[Ty::app("Bag", vec![Ty::int()])]).unwrap_err();
+        assert_eq!(
+            why,
+            "`Bag`'s generate-via `bag-of` is not a usable definition"
+        );
+    }
+}
+
+#[test]
+fn a_generate_via_whose_argument_cannot_be_generated_says_so() {
+    // Validation refuses such a function; an env that has one anyway (say, an older image)
+    // still explains itself.
+    let env = check(BAG).unwrap();
+    let mut env = check_in(&env, "(def bad-of (fn (f) (Bag (C (f 0) (N)))))").unwrap();
+    if let Some(alang_types::TypeInfo::Data(d)) = env.types.get_mut("Bag") {
+        d.generate_via = Some("bad-of".to_string());
+    }
+    attach_via_ctors(&mut env);
+    let (_, why) = generatable(&env, &[Ty::app("Bag", vec![Ty::int()])]).unwrap_err();
+    assert!(
+        why.starts_with("`bad-of`'s argument (-> Int Int) cannot be generated"),
+        "{why}"
+    );
 }

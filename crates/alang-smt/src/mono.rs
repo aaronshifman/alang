@@ -525,6 +525,13 @@ struct Mono<'a, 'p> {
     data_ix: HashMap<(Hash, u32, Vec<MTy>), DataId>,
     /// Data instances established as value sorts (A4: constructors and finite values).
     sorts: Vec<bool>,
+    /// Each data instance's type options (L1): whether it is opaque, and whether it has
+    /// canonical-via.
+    opts: Vec<(bool, bool)>,
+    /// L1 A4: the first instance reachable from a data instance (itself, then its
+    /// constructors' fields, transitively) that is opaque (`false`) or has canonical-via
+    /// (`true`), or None.
+    reach: HashMap<(DataId, bool), Option<DataId>>,
     funs: Vec<MFun>,
     fun_ix: HashMap<(MemberRef, Vec<MTy>), FunId>,
     /// Instances registered while walking the current body, to fill after it (depth first).
@@ -572,6 +579,8 @@ impl<'a, 'p> Mono<'a, 'p> {
             datas: Vec::new(),
             data_ix: HashMap::new(),
             sorts: Vec::new(),
+            opts: Vec::new(),
+            reach: HashMap::new(),
             funs: Vec::new(),
             fun_ix: HashMap::new(),
             fresh: Vec::new(),
@@ -743,6 +752,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             match e {
                 HCore::Lam { param_ty, body } => {
                     let t = self.ty(param_ty, &b.subst, None, name)?;
+                    self.transparent(&t)?;
                     self.sort(&t, name)?;
                     scope.push(Entry::Val(t.clone()));
                     params.push(t);
@@ -966,6 +976,8 @@ impl<'a, 'p> Mono<'a, 'p> {
         });
         self.data_ix.insert((h, i, args.clone()), id);
         self.sorts.push(false);
+        self.opts
+            .push((hd.options.opaque, hd.options.canonical_via.is_some()));
         self.datas[id].ctors = self.ctors(h, hd, &args, who)?;
         Ok(id)
     }
@@ -1074,6 +1086,57 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// constructed value): it and every data instance its fields reach have constructors, and
     /// each has a finite value. A data instance that is only a type argument (a GADT index such
     /// as `Z` in `Vec<Z,Int>`) is never a sort, so it may be empty.
+    /// L1 A4: the first data instance reachable from `t` (itself, then its constructors'
+    /// fields, breadth first) that is opaque (`canonical` false) or has canonical-via
+    /// (`canonical` true), cached per instance.
+    fn reaches(&mut self, t: &MTy, canonical: bool) -> Option<DataId> {
+        let MTy::Data(root) = t else { return None };
+        if let Some(r) = self.reach.get(&(*root, canonical)) {
+            return *r;
+        }
+        let flag = |m: &Self, d: DataId| {
+            let (o, c) = m.opts[d];
+            if canonical { c } else { o }
+        };
+        let mut seen = vec![*root];
+        let mut i = 0;
+        let mut found = None;
+        while i < seen.len() {
+            let d = seen[i];
+            i += 1;
+            if flag(self, d) {
+                found = Some(d);
+                break;
+            }
+            if let Some(r) = self.reach.get(&(d, canonical)) {
+                if r.is_some() {
+                    found = *r;
+                    break;
+                }
+                continue;
+            }
+            for c in &self.datas[d].ctors {
+                for f in &c.fields {
+                    if let MTy::Data(x) = f
+                        && !seen.contains(x)
+                    {
+                        seen.push(*x);
+                    }
+                }
+            }
+        }
+        self.reach.insert((*root, canonical), found);
+        found
+    }
+
+    /// L1 A4: an input that holds an opaque type is not attempted.
+    fn transparent(&mut self, t: &MTy) -> R<()> {
+        match self.reaches(t, false) {
+            Some(d) => Err(no(format!("uses opaque type {}", self.datas[d].display))),
+            None => Ok(()),
+        }
+    }
+
     fn sort(&mut self, t: &MTy, who: &str) -> R<()> {
         let MTy::Data(root) = t else { return Ok(()) };
         if self.sorts[*root] {
@@ -1389,6 +1452,16 @@ impl<'a, 'p> Mono<'a, 'p> {
     ) -> R<(MExpr, MTy)> {
         match head {
             HCore::Builtin { name, inst } => {
+                // L1 A4: the encoding of these is structural, a canonical type's meaning is not.
+                if let ("eq" | "compare" | "hash" | "show", [t]) = (name.as_str(), inst.as_slice())
+                    && let Ok(t) = self.ty(t, &b.subst, None, &b.who)
+                    && let Some(d) = self.reaches(&t, true)
+                {
+                    return Err(no(format!(
+                        "uses {name} on {}, which has canonical-via, in {}",
+                        self.datas[d].display, b.who
+                    )));
+                }
                 let Some(op) = builtin(name) else {
                     return Err(no(format!("uses `{name}` in {}", b.who)));
                 };

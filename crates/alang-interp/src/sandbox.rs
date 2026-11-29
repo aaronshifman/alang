@@ -58,6 +58,19 @@ impl Sandbox {
         })
     }
 
+    /// A sandbox that refuses every path: its root (and virtual cwd) is a directory that
+    /// doesn't exist, so no canonical path lies under it. For when the real root can't be
+    /// built (the image's directory vanished).
+    pub fn refuse_all() -> Sandbox {
+        let root = PathBuf::from("/nonexistent-alang-root");
+        Sandbox {
+            cwd: root.clone(),
+            root,
+            protected: Vec::new(),
+            protected_ids: Vec::new(),
+        }
+    }
+
     /// The canonical root every resolved path lies under.
     pub fn root(&self) -> &Path {
         &self.root
@@ -359,6 +372,16 @@ mod tests {
         let s = sbx(&root);
         assert_eq!(s.resolve("", Access::Read), Ok(PathBuf::from("")));
         assert_eq!(s.resolve("a\0b", Access::Read), Ok(PathBuf::from("a\0b")));
+    }
+
+    #[test]
+    fn refuse_all_refuses_everything() {
+        let s = Sandbox::refuse_all();
+        for p in ["/", "/etc/hosts", "x", "../x", ".", "nodir/x"] {
+            assert_eq!(s.resolve(p, Access::Read), Err(Verdict::Outside), "{p}");
+            assert_eq!(s.resolve(p, Access::Write), Err(Verdict::Outside), "{p}");
+        }
+        assert_eq!(s.cwd(), Path::new("/nonexistent-alang-root"));
     }
 
     #[test]

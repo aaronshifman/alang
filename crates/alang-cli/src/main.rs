@@ -182,6 +182,8 @@ struct Args {
     real_clock: bool,
     /// `--allow-net` was given (`serve`'s eval and debug sessions reach any host).
     allow_net: bool,
+    /// `--allow-fs` was given (`serve`'s eval and debug sessions use any path).
+    allow_fs: bool,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -217,6 +219,7 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--prove" if flags => a.prove = true,
             "--real-clock" if flags => a.real_clock = true,
             "--allow-net" if flags => a.allow_net = true,
+            "--allow-fs" if flags => a.allow_fs = true,
             "-o" if flags => a.out = Some(value(arg)?.into()),
             "--trials" if flags => {
                 let v = value(arg)?;
@@ -285,10 +288,12 @@ fn fail(ds: &[Diagnostic]) -> ExitCode {
 }
 
 /// Opens a worker for a CLI command. The CLI's runs (`debug` goes through the MCP tools) reach
-/// any host: only the server's are held to loopback (N4 plan A3).
+/// any host and use any path: only the server's are held to loopback and the image's
+/// directory (N4 plan A3, F1 spec §7).
 fn open(codebase: PathBuf) -> Result<Worker, ExitCode> {
     let opts = Options {
         allow_net: true,
+        allow_fs: true,
         ..Default::default()
     };
     Worker::open_with(codebase, opts).map_err(|d| fail(&[d]))
@@ -1164,10 +1169,11 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-fn serve(codebase: PathBuf, allow_net: bool) -> Result<ExitCode, ExitCode> {
+fn serve(codebase: PathBuf, allow_net: bool, allow_fs: bool) -> Result<ExitCode, ExitCode> {
     // Opened here, not in the server, so a refusal keeps its code and hint.
     let opts = Options {
         allow_net,
+        allow_fs,
         ..Default::default()
     };
     let worker = Worker::open_with(codebase, opts).map_err(|d| fail(&[d]))?;
@@ -1258,6 +1264,9 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     if a.allow_net && cmd != "serve" {
         return Err(usage("only `serve` takes `--allow-net`"));
     }
+    if a.allow_fs && cmd != "serve" {
+        return Err(usage("only `serve` takes `--allow-fs`"));
+    }
     if cmd == "migrate" {
         if a.codebase.is_some()
             || a.main.is_some()
@@ -1303,7 +1312,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         "serve" => {
             no_extra(&a, 0)?;
             only_codebase(&a)?;
-            serve(codebase, a.allow_net)
+            serve(codebase, a.allow_net, a.allow_fs)
         }
         "define" => {
             no_extra(&a, 1)?;

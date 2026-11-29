@@ -16,7 +16,9 @@ use std::time::Instant;
 use alang_interp::debug::{
     DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop, TaskFrames,
 };
-use alang_interp::{Budget, CapturedIo, Config, Halt, Link, Phase, prepare, prepare_extension};
+use alang_interp::{
+    Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
+};
 use alang_store::{HDef, Polymorphic, ProbeAt};
 use alang_syntax::{Diagnostic, parse_eval};
 use serde_json::{Value, json};
@@ -448,18 +450,20 @@ fn frames_json(tasks: &[TaskFrames]) -> Value {
 }
 
 /// The session limits (eval's defaults, clamped as eval's are: A12), the seed if one was
-/// given, and eval's network policy (N4 plan A3).
+/// given, and eval's network and file policies (N4 plan A3, F1 spec §7).
 fn session_config(
     p: &DebugStartParams,
     seed: Option<u64>,
     config: Config,
     allow_net: bool,
+    fs: &FsPolicy,
 ) -> Config {
     let mut config = tools::limits(p.max_steps, p.timeout_ms, config);
     if let Some(s) = seed {
         config.seed = s;
     }
     config.net = tools::net_policy(allow_net);
+    config.fs = fs.clone();
     config
 }
 
@@ -481,7 +485,7 @@ fn prepare_start(
     match (&p.expr, &p.replay) {
         (Some(expr), None) => {
             bounded("expr", expr)?;
-            let config = session_config(p, seed, Config::default(), st.allow_net);
+            let config = session_config(p, seed, Config::default(), st.allow_net, &st.fs);
             let (d, e) = parse_eval(expr).map_err(one)?;
             let cx = st.cb.eval_context().map_err(one)?;
             let e = cx.resolve_expr(&d, &e)?;
@@ -514,7 +518,7 @@ fn prepare_start(
         (None, Some(r)) => {
             let replay = alang_check::replay(&st.cb, &r.property, r.implementation.as_deref())?;
             // The trial's limits, but eval's budget (the replay is paused, not a trial).
-            let config = session_config(p, seed, replay.config.clone(), st.allow_net);
+            let config = session_config(p, seed, replay.config.clone(), st.allow_net, &st.fs);
             let maps = Maps::build(&st.cb, &replay.prog, None);
             let start = Start {
                 prog: replay.prog.clone(),

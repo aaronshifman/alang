@@ -5,6 +5,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alang_check::adequacy::AdequacyConfig;
@@ -12,8 +13,9 @@ use alang_check::adequacy::AdequacyConfig;
 use alang_check::{
     CheckConfig, CheckResult, Evidence, Proof, ProofStatus, Scope, Seed, Status, UncheckedCaller,
 };
+use alang_interp::sandbox::Sandbox;
 use alang_interp::{
-    Config, EvalOutcome, Evaluated, Halt, NetPolicy, Prepared, expansion, prepare_eval,
+    Config, EvalOutcome, Evaluated, FsPolicy, Halt, NetPolicy, Prepared, expansion, prepare_eval,
 };
 use alang_store::{
     Codebase, HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem,
@@ -1122,6 +1124,7 @@ fn prepare(
     config.real_clock = p.clock == Some(ClockParam::Real);
     config.halt = Some(halt.clone());
     config.net = net_policy(st.allow_net);
+    config.fs = st.fs.clone();
     let prepared = prepare_eval(&st.cb, &p.expr, &config, &mut st.cache)?;
     Ok((prepared, seed))
 }
@@ -1153,6 +1156,26 @@ pub(crate) fn net_policy(allow_net: bool) -> NetPolicy {
         NetPolicy::Open
     } else {
         NetPolicy::Loopback
+    }
+}
+
+/// The file policy of MCP `eval` and debug runs (F1 spec §7): confined to the image's
+/// directory unless the server runs with `--allow-fs`. If the sandbox can't be built (the
+/// directory vanished), everything is refused: a root that matches nothing.
+pub(crate) fn fs_policy(allow_fs: bool, codebase: &Path, dir: &Path) -> FsPolicy {
+    if allow_fs {
+        return FsPolicy::Open; // Task 5 changes this for Q-3 (a)
+    }
+    // A bare file name (`code.db`) has an empty parent: the image is in the process cwd.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| dir.to_path_buf());
+    match Sandbox::new(dir, &cwd, &protected_files(codebase)) {
+        Ok(s) => FsPolicy::Confined(Arc::new(s)),
+        Err(_) => FsPolicy::Confined(Arc::new(Sandbox::refuse_all())),
     }
 }
 
@@ -1468,6 +1491,23 @@ fn canonical(path: &Path) -> PathBuf {
     }
 }
 
+/// The files of the codebase at `codebase`, canonical: the image, its `-wal`, `-shm` and
+/// `-journal` sidecars, and its log. A build may not write them (nor, from Task 5, a sandboxed
+/// eval).
+pub(crate) fn protected_files(codebase: &Path) -> Vec<PathBuf> {
+    let db = canonical(codebase);
+    let mut protected = vec![db.clone()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = db.clone().into_os_string();
+        s.push(suffix);
+        protected.push(PathBuf::from(s));
+    }
+    if let Some(dir) = db.parent() {
+        protected.push(dir.join(crate::log::FILE));
+    }
+    protected
+}
+
 /// Checks that `output` (as given, relative to the current directory) is somewhere a build may
 /// write: not empty, not an existing directory, and not the codebase file at `codebase`, its
 /// SQLite `-wal`, `-shm` or `-journal` files, or the interaction log next to it. Fails with
@@ -1490,17 +1530,7 @@ pub fn check_output(codebase: &Path, output: &Path) -> Result<(), Vec<Diagnostic
         return bad("it is a directory");
     }
     let out = canonical(output);
-    let db = canonical(codebase);
-    let mut protected = vec![db.clone()];
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut s = db.clone().into_os_string();
-        s.push(suffix);
-        protected.push(PathBuf::from(s));
-    }
-    if let Some(dir) = db.parent() {
-        protected.push(dir.join(crate::log::FILE));
-    }
-    if protected.contains(&out) {
+    if protected_files(codebase).contains(&out) {
         return bad("that file belongs to the codebase");
     }
     Ok(())
@@ -1859,5 +1889,32 @@ mod tests {
         let r = w.call_blocking(|st| dispatch(st, "todo", json!({})));
         assert_eq!(r.unwrap(), json!({"items": []}));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod fs_policy_tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_image_name_is_confined_to_the_process_cwd() {
+        let FsPolicy::Confined(s) = fs_policy(false, Path::new("code.db"), Path::new("")) else {
+            panic!("not confined");
+        };
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(s.root(), cwd.as_path());
+    }
+
+    #[test]
+    fn a_vanished_directory_refuses_everything() {
+        let dir = Path::new("/nonexistent-alang-test-dir");
+        let FsPolicy::Confined(s) = fs_policy(false, &dir.join("code.db"), dir) else {
+            panic!("not confined");
+        };
+        assert!(s.resolve("/", alang_interp::sandbox::Access::Read).is_err());
+        assert!(matches!(
+            fs_policy(true, Path::new("code.db"), Path::new("")),
+            FsPolicy::Open
+        ));
     }
 }

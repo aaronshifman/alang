@@ -48,6 +48,9 @@ pub struct State {
     /// `eval` and debug sessions may reach any host (`alang serve --allow-net`); otherwise
     /// only loopback (N4 plan A3, A20).
     pub allow_net: bool,
+    /// The file policy of `eval` and debug sessions: confined to the image's directory unless
+    /// the server runs with `alang serve --allow-fs` (F1 spec §7).
+    pub fs: alang_interp::FsPolicy,
 }
 
 /// The environment variable that sets [`State::check_time`], in milliseconds.
@@ -103,6 +106,9 @@ pub struct Options {
     pub eval_slots: Option<usize>,
     /// [`State::allow_net`]: `eval` and debug sessions may reach any host, not just loopback.
     pub allow_net: bool,
+    /// `eval` and debug sessions may use any path, not just those under the image's directory
+    /// ([`State::fs`]).
+    pub allow_fs: bool,
 }
 
 type Job = Box<dyn FnOnce(&mut State) -> Answer + Send>;
@@ -273,6 +279,8 @@ impl Worker {
                 let mut st = match open_image(&path, crate::stdlib::std_bundle) {
                     Ok(cb) => {
                         let _ = ready_tx.send(Ok(()));
+                        // After the open, so a new image exists when its id is taken.
+                        let fs = crate::tools::fs_policy(opts.allow_fs, &path, &dir);
                         State {
                             cb,
                             cache: Expansions::default(),
@@ -285,6 +293,7 @@ impl Worker {
                             pool: Pool::new(opts.eval_slots),
                             seq: 0,
                             allow_net: opts.allow_net,
+                            fs,
                         }
                     }
                     Err(d) => {

@@ -2337,6 +2337,51 @@ fn cli_eval_and_debug_reach_beyond_loopback() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The CLI's runs use any path (F1 spec §7): only MCP `eval` and debug sessions are confined
+/// to the image's directory.
+#[test]
+fn cli_eval_and_debug_read_outside_the_image_directory() {
+    let (dir, db) = debug_codebase("fs-open", "(def one 1)");
+    let outside =
+        std::env::temp_dir().join(format!("alang-cli-outside-{}.txt", std::process::id()));
+    std::fs::write(&outside, "out").unwrap();
+    let expr = format!("(read-file {:?})", outside.display().to_string());
+    let o = alang(&["eval", "--codebase", &db, &expr]);
+    assert_eq!(
+        stdout(&o),
+        "(Ok \"out\") : (Result String IoError)\n",
+        "{}",
+        stderr(&o)
+    );
+    let o = alang_with_stdin(&["debug", "--codebase", &db, &expr], "c\n");
+    status(&o, 0);
+    assert!(stdout(&o).contains("(Ok \"out\")"), "{}", stdout(&o));
+    assert!(!stderr(&o).contains("fs.not_allowed"), "{}", stderr(&o));
+    let _ = std::fs::remove_file(&outside);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `serve --allow-fs` parses, as `--allow-net` does; other commands refuse it.
+#[test]
+fn only_serve_takes_allow_fs() {
+    let dir = temp_dir("allow-fs");
+    let db = dir
+        .join("missing/dir/code.db")
+        .to_string_lossy()
+        .into_owned();
+    let o = alang(&["serve", "--allow-fs", "--codebase", &db]);
+    status(&o, 1);
+    assert!(!stderr(&o).contains("usage:"), "{}", stderr(&o));
+    let o = alang(&["eval", "--codebase", &db, "--allow-fs", "1"]);
+    status(&o, 2);
+    assert!(
+        stderr(&o).contains("only `serve` takes `--allow-fs`"),
+        "{}",
+        stderr(&o)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `serve --allow-net` parses: opening a codebase that can't exist fails with diagnostics
 /// (status 1) before any server starts, not with a usage error. Other commands refuse it.
 #[test]

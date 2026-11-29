@@ -2,9 +2,9 @@
 //! with each one replaced. Resolution, printing and namespace renames are built on it.
 
 use alang_syntax::{
-    Arm, AssumeDecl, Clause, CtorDecl, DataDecl, DefDecl, Diagnostic, EffLabel, EffRow, EffectDecl,
-    Expr, Form, Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl, RequiresDecl, RetClause,
-    SpecDecl, TopLevel, Type,
+    Arm, AssumeDecl, Clause, CtorDecl, DataDecl, DataOptions, DefDecl, Diagnostic, EffLabel,
+    EffRow, EffectDecl, Expr, Form, Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl,
+    RequiresDecl, RetClause, SpecDecl, TopLevel, Type,
 };
 
 /// Where a name occurs.
@@ -241,6 +241,19 @@ impl Walk<'_, '_> {
             }
             TopLevel::Data(d) => {
                 let name = w.name(Site::DataBinder, &d.name);
+                let options = DataOptions {
+                    opaque: d.options.opaque,
+                    generate_via: d
+                        .options
+                        .generate_via
+                        .as_ref()
+                        .map(|f| w.name(Site::Term, f)),
+                    canonical_via: d
+                        .options
+                        .canonical_via
+                        .as_ref()
+                        .map(|g| w.name(Site::Term, g)),
+                };
                 let mut ctors = Vec::new();
                 for c in &d.ctors {
                     ctors.push(match c {
@@ -267,6 +280,7 @@ impl Walk<'_, '_> {
                 TopLevel::Data(DataDecl {
                     name,
                     params: d.params.clone(),
+                    options,
                     ctors,
                 })
             }
@@ -437,6 +451,28 @@ mod tests {
                 "Type T 0",
                 "Type Int 0",
             ]
+        );
+    }
+
+    #[test]
+    fn data_via_names_are_terms() {
+        let form = parse_forms("(data (T a) (generate-via f) (canonical-via g) (A a))")
+            .unwrap()
+            .remove(0);
+        let mut seen = Vec::new();
+        let up = map_form(&form, &mut |site, n, _| {
+            seen.push(format!("{site:?} {n}"));
+            Ok(if site == Site::Term {
+                format!("ns.{n}")
+            } else {
+                n.to_string()
+            })
+        })
+        .unwrap();
+        assert_eq!(&seen[..3], ["DataBinder T", "Term f", "Term g"]);
+        assert_eq!(
+            up.to_sexpr().to_string(),
+            "(data (T a) (generate-via ns.f) (canonical-via ns.g) (A a))"
         );
     }
 

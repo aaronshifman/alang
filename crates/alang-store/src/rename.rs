@@ -142,6 +142,7 @@ pub(crate) fn rename_type(form: &TopLevel, old: &str, new: &str) -> TopLevel {
                 d.name.clone()
             },
             params: d.params.clone(),
+            options: d.options.clone(),
             ctors: d
                 .ctors
                 .iter()

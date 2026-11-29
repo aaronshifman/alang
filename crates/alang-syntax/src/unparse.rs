@@ -202,7 +202,22 @@ impl TopLevel {
                         Sexpr::List(vec![sym(name), sym(":"), sig.to_sexpr()])
                     }
                 });
-                head_and(sym("data"), once(head).chain(ctors))
+                let o = &d.options;
+                let opts = o
+                    .opaque
+                    .then(|| head_and(sym("opaque"), []))
+                    .into_iter()
+                    .chain(
+                        o.generate_via
+                            .iter()
+                            .map(|f| head_and(sym("generate-via"), [sym(f)])),
+                    )
+                    .chain(
+                        o.canonical_via
+                            .iter()
+                            .map(|g| head_and(sym("canonical-via"), [sym(g)])),
+                    );
+                head_and(sym("data"), once(head).chain(opts).chain(ctors))
             }
         }
     }

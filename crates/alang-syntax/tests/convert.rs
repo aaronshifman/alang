@@ -198,6 +198,7 @@ fn converts_toplevel_forms() {
         TopLevel::Data(DataDecl {
             name: "List".into(),
             params: vec!["a".into()],
+            options: DataOptions::default(),
             ctors: vec![
                 CtorDecl::Plain {
                     name: "Nil".into(),
@@ -260,7 +261,7 @@ fn collects_all_toplevel_errors() {
             ("parse.bad_toplevel", Some("form[2]")),
             ("parse.bad_type_var", Some("List/param[0]")),
             ("parse.bad_name", Some("form[4]")),
-            ("parse.bad_ctor", Some("T/ctor[0]")),
+            ("parse.bad_data_option", Some("T/lower")),
         ]
     );
 }
@@ -414,4 +415,45 @@ fn matches_and_data_types_have_a_maximum_width() {
     let d = &parse_program(&data_of(1025)).unwrap_err()[0];
     assert_eq!(d.code, "parse.too_large");
     assert!(d.message.contains("1025 constructors"), "{d:?}");
+}
+
+#[test]
+fn data_options_come_before_the_constructors() {
+    let t = parse_program(
+        "(data (Map k v) (canonical-via map-to-list) (opaque) (generate-via map-from-list) (MapLeaf) (MapNode Int k v (Map k v) (Map k v)))",
+    )
+    .unwrap();
+    let TopLevel::Data(d) = &t[0] else { panic!() };
+    assert_eq!(
+        d.options,
+        DataOptions {
+            opaque: true,
+            generate_via: Some("map-from-list".into()),
+            canonical_via: Some("map-to-list".into()),
+        }
+    );
+    assert_eq!(d.ctors.len(), 2);
+    // Printed in a fixed order: opaque, generate-via, canonical-via.
+    assert_eq!(
+        t[0].to_sexpr().to_string(),
+        "(data (Map k v) (opaque) (generate-via map-from-list) (canonical-via map-to-list) (MapLeaf) (MapNode Int k v (Map k v) (Map k v)))"
+    );
+}
+
+#[test]
+fn bad_data_options_are_refused() {
+    for (src, path) in [
+        ("(data T (opaque) (opaque) (A))", "T/opaque"),
+        ("(data T (A) (opaque))", "T/opaque"),
+        ("(data T (sealed) (A))", "T/sealed"),
+        ("(data T (generate-via) (A))", "T/generate-via"),
+        ("(data T (generate-via f g) (A))", "T/generate-via"),
+        ("(data T (canonical-via Foo) (A))", "T/canonical-via"),
+        ("(data T (opaque x) (A))", "T/opaque"),
+    ] {
+        let d = &parse_program(src).unwrap_err()[0];
+        assert_eq!(d.code, "parse.bad_data_option", "{src}");
+        assert_eq!(d.path.as_deref(), Some(path), "{src}");
+        assert!(d.hint.is_some(), "{src}");
+    }
 }

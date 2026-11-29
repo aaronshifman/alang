@@ -1176,8 +1176,58 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
             &path,
         ));
     }
+    const OPTIONS: [&str; 3] = ["opaque", "generate-via", "canonical-via"];
+    let option_hint = "a data type's options are (opaque), (generate-via f) and (canonical-via g), each at most once, before its constructors";
+    let bad_option = |seg: &str, msg: String, actual: &Sexpr| {
+        Diagnostic::new("parse.bad_data_option", msg)
+            .at_path(&path.child(seg))
+            .actual(actual.to_string())
+            .hint(option_hint)
+    };
+    let mut options = DataOptions::default();
+    let mut seen: Vec<String> = Vec::new();
+    let mut rest = ctors;
+    while let [Sexpr::List(parts), tail @ ..] = rest {
+        let [Sexpr::Symbol(k), args @ ..] = parts.as_slice() else {
+            break;
+        };
+        if is_ctor_name(k) {
+            break;
+        }
+        if seen.contains(k) {
+            return Err(bad_option(k, format!("`({k})` is given twice"), &rest[0]));
+        }
+        match (k.as_str(), args) {
+            ("opaque", []) => options.opaque = true,
+            ("generate-via" | "canonical-via", [Sexpr::Symbol(f)]) if is_var_name(f) => {
+                let slot = if k == "generate-via" {
+                    &mut options.generate_via
+                } else {
+                    &mut options.canonical_via
+                };
+                *slot = Some(f.clone());
+            }
+            (k, _) if OPTIONS.contains(&k) => {
+                let takes = if k == "opaque" {
+                    "nothing"
+                } else {
+                    "one definition name"
+                };
+                return Err(bad_option(k, format!("`{k}` takes {takes}"), &rest[0]));
+            }
+            (k, _) => {
+                return Err(bad_option(
+                    k,
+                    format!("`{k}` is not a data option"),
+                    &rest[0],
+                ));
+            }
+        }
+        seen.push(k.clone());
+        rest = tail;
+    }
     let mut out = Vec::new();
-    for (i, c) in ctors.iter().enumerate() {
+    for (i, c) in rest.iter().enumerate() {
         let cpath = path.ctor(i);
         let bad_ctor = || {
             Diagnostic::new("parse.bad_ctor", "expected a constructor declaration")
@@ -1189,6 +1239,13 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
             return Err(bad_ctor());
         };
         match parts.as_slice() {
+            [Sexpr::Symbol(k), ..] if OPTIONS.contains(&k.as_str()) => {
+                return Err(bad_option(
+                    k,
+                    format!("`({k})` must come before the constructors"),
+                    c,
+                ));
+            }
             [Sexpr::Symbol(cn), Sexpr::Symbol(colon), sig] if is_ctor_name(cn) && colon == ":" => {
                 out.push(CtorDecl::Gadt {
                     name: cn.clone(),
@@ -1215,6 +1272,7 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
     Ok(TopLevel::Data(DataDecl {
         name,
         params,
+        options,
         ctors: out,
     }))
 }

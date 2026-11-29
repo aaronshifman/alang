@@ -143,13 +143,25 @@ fn toplevel() -> impl Strategy<Value = TopLevel> {
         (
             ctor_name(),
             prop::collection::vec(tvar_name(), 0..3),
+            any::<bool>(),
+            proptest::option::of(var_name()),
+            proptest::option::of(var_name()),
             prop::collection::vec(ctor_decl(), 0..3)
         )
-            .prop_map(|(name, params, ctors)| TopLevel::Data(DataDecl {
-                name,
-                params,
-                ctors
-            })),
+            .prop_map(
+                |(name, params, opaque, generate_via, canonical_via, ctors)| {
+                    TopLevel::Data(DataDecl {
+                        name,
+                        params,
+                        options: DataOptions {
+                            opaque,
+                            generate_via,
+                            canonical_via,
+                        },
+                        ctors,
+                    })
+                }
+            ),
     ]
 }
 

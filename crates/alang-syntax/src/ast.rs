@@ -34,10 +34,26 @@ pub struct OpDecl {
     pub sig: Type,
 }
 
+/// `(opaque)`, `(generate-via f)` and `(canonical-via g)`: before the constructors, each at
+/// most once (L1 spec §3). The via names are term references, resolved like any other.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DataOptions {
+    pub opaque: bool,
+    pub generate_via: Option<Name>,
+    pub canonical_via: Option<Name>,
+}
+
+impl DataOptions {
+    pub fn is_empty(&self) -> bool {
+        !self.opaque && self.generate_via.is_none() && self.canonical_via.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DataDecl {
     pub name: Name,
     pub params: Vec<Name>,
+    pub options: DataOptions,
     pub ctors: Vec<CtorDecl>,
 }
 

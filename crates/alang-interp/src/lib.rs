@@ -13,6 +13,7 @@ mod locate;
 mod machine;
 pub mod net;
 pub mod os;
+pub mod sandbox;
 mod sched;
 pub mod structural;
 mod tasks;

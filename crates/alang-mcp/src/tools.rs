@@ -612,12 +612,14 @@ fn lock_json(v: &alang_store::LockView) -> Value {
 pub type MutationChecks = Result<Vec<CheckResult>, String>;
 
 /// What `define` did, and the checks it triggered.
+#[derive(Debug, Clone)]
 pub struct DefineReport {
     pub defined: alang_store::Defined,
     pub checks: MutationChecks,
 }
 
 /// What `update` did, and the checks it triggered.
+#[derive(Debug, Clone)]
 pub struct UpdateReport {
     pub updated: alang_store::Updated,
     pub checks: MutationChecks,
@@ -648,7 +650,7 @@ pub fn checks_value(checks: &MutationChecks) -> Value {
 
 /// Runs the properties a mutation left without a cached result, and returns the cached results
 /// of those `scope` touched. Never fails: a checker error or panic is the `Err` text.
-pub fn mutation_checks_report(st: &mut State, scope: Scope) -> MutationChecks {
+fn mutation_checks_report(st: &mut State, scope: Scope) -> MutationChecks {
     let default = CheckConfig::default();
     let cfg = CheckConfig {
         time: st.check_budget(default.time),
@@ -707,6 +709,7 @@ pub fn define_json(r: &DefineReport) -> Value {
     out
 }
 
+/// The `define` tool: `define_report` rendered by `define_json`.
 pub fn define(st: &mut State, p: DefineParams) -> Reply {
     Ok(define_json(&define_report(st, p)?))
 }
@@ -749,6 +752,7 @@ pub fn update_json(r: &UpdateReport) -> Value {
     out
 }
 
+/// The `update` tool: `update_report` rendered by `update_json`.
 pub fn update(st: &mut State, p: UpdateParams) -> Reply {
     Ok(update_json(&update_report(st, p)?))
 }
@@ -1252,23 +1256,56 @@ fn eval_json(e: &Evaluated, seed: Option<u64>) -> Value {
     out
 }
 
-pub fn type_of(st: &mut State, p: TypeofParams) -> Reply {
+/// The type of `p.expr`, as surface text.
+pub fn type_of_report(st: &mut State, p: TypeofParams) -> Result<String, Vec<Diagnostic>> {
     bounded("expr", &p.expr)?;
     let (d, e) = parse_eval(&p.expr).map_err(one)?;
     let cx = st.cb.eval_context().map_err(one)?;
     let e = cx.resolve_expr(&d, &e)?;
     let checked = cx.check_expr(&e)?;
-    Ok(json!({ "type": type_text(&checked.scheme.to_surface()) }))
+    Ok(type_text(&checked.scheme.to_surface()))
 }
 
-pub fn view(st: &mut State, p: NameParams) -> Reply {
+/// The `typeof` tool: `type_of_report` as `{"type": …}`.
+pub fn type_of(st: &mut State, p: TypeofParams) -> Reply {
+    Ok(json!({ "type": type_of_report(st, p)? }))
+}
+
+/// A term's spec as `view` shows it.
+#[derive(Debug, Clone)]
+pub struct SpecPart {
+    /// The spec as `spec_source` shows it.
+    pub source: String,
+    /// The cached results of the spec's properties.
+    pub checks: Vec<CheckResult>,
+    /// (property name, its lock), in row order: every row of the spec, requires rows (V6)
+    /// included, sorted by name; unlocked rows are left out.
+    pub locks: Vec<(String, alang_store::LockView)>,
+}
+
+/// What `view` shows about a name.
+#[derive(Debug, Clone)]
+pub struct ViewReport {
+    pub view: alang_store::Viewed,
+    /// For a term with a spec.
+    pub spec: Option<SpecPart>,
+    /// For a law: its cached results.
+    pub law_checks: Option<Vec<CheckResult>>,
+    /// For a locked lockable item.
+    pub lock: Option<alang_store::LockView>,
+    /// For a splice definition: what it expands to, or the first reason it could not expand.
+    pub expanded: Option<Result<String, Diagnostic>>,
+}
+
+/// Views `p.name`: its source, and its spec, checks, lock and expansion where it has them.
+pub fn view_report(st: &mut State, p: NameParams) -> Result<ViewReport, Vec<Diagnostic>> {
     let v = st.cb.view(&p.name).map_err(one)?;
-    let mut out = json!({ "item": item_json(&v.item), "source": v.source });
+    let mut spec = None;
+    let mut law_checks = None;
     if v.item.kind == Kind::Term
-        && let Some(spec) = &v.spec
+        && let Some(source) = &v.spec
     {
         let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
-        out["spec"] = json!({ "source": spec, "checks": checks_json(&checks) });
         let mut locks = Vec::new();
         // Every row of the spec, requires rows (V6) included.
         let t = v.item.name.as_str();
@@ -1277,21 +1314,22 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         for p in rows {
             if let Some(l) = st.cb.lock_view(p.kind, &p.name).map_err(one)? {
-                let mut j = lock_json(&l);
-                j["property"] = json!(p.name);
-                locks.push(j);
+                locks.push((p.name, l));
             }
         }
-        out["spec"]["locks"] = json!(locks);
+        spec = Some(SpecPart {
+            source: source.clone(),
+            checks,
+            locks,
+        });
     } else if v.item.kind == Kind::Law {
-        let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
-        out["checks"] = checks_json(&checks);
+        law_checks = Some(alang_check::cached(&st.cb, &v.item.name).map_err(one)?);
     }
-    if v.item.kind.is_lockable()
-        && let Some(l) = st.cb.lock_view(v.item.kind, &v.item.name).map_err(one)?
-    {
-        out["lock"] = lock_json(&l);
+    let mut lock = None;
+    if v.item.kind.is_lockable() {
+        lock = st.cb.lock_view(v.item.kind, &v.item.name).map_err(one)?;
     }
+    let mut expanded = None;
     if v.item.kind == Kind::Term {
         let key = (v.item.hash, v.item.idx);
         let group = st.cb.term_group(&key.0).map_err(one)?;
@@ -1299,20 +1337,58 @@ pub fn view(st: &mut State, p: NameParams) -> Reply {
             .get(key.1 as usize)
             .is_some_and(|d| matches!(d.body, HCore::Splice(_)))
         {
-            match expansion(&st.cb, key, &Config::default(), &mut st.cache) {
-                Ok(src) => out["expanded"] = json!(src),
-                Err(ds) => {
-                    if let Some(d) = ds.first() {
-                        out["expanded_error"] = json!({ "code": d.code, "message": d.message });
-                    }
-                }
-            }
+            expanded = match expansion(&st.cb, key, &Config::default(), &mut st.cache) {
+                Ok(src) => Some(Ok(src)),
+                Err(ds) => ds.into_iter().next().map(Err),
+            };
         }
+    }
+    Ok(ViewReport {
+        view: v,
+        spec,
+        law_checks,
+        lock,
+        expanded,
+    })
+}
+
+/// The `view` tool's reply for a report.
+pub fn view_json(r: &ViewReport) -> Value {
+    let v = &r.view;
+    let mut out = json!({ "item": item_json(&v.item), "source": v.source });
+    if let Some(spec) = &r.spec {
+        out["spec"] = json!({ "source": spec.source, "checks": checks_json(&spec.checks) });
+        let locks: Vec<Value> = spec
+            .locks
+            .iter()
+            .map(|(name, l)| {
+                let mut j = lock_json(l);
+                j["property"] = json!(name);
+                j
+            })
+            .collect();
+        out["spec"]["locks"] = json!(locks);
+    }
+    if let Some(checks) = &r.law_checks {
+        out["checks"] = checks_json(checks);
+    }
+    if let Some(l) = &r.lock {
+        out["lock"] = lock_json(l);
+    }
+    match &r.expanded {
+        Some(Ok(src)) => out["expanded"] = json!(src),
+        Some(Err(d)) => out["expanded_error"] = json!({ "code": d.code, "message": d.message }),
+        None => {}
     }
     if let Some(s) = v.notes {
         out["notes"] = json!(s.marker());
     }
-    Ok(out)
+    out
+}
+
+/// The `view` tool: `view_report` rendered by `view_json`.
+pub fn view(st: &mut State, p: NameParams) -> Reply {
+    Ok(view_json(&view_report(st, p)?))
 }
 
 pub fn dependents(st: &mut State, p: NameParams) -> Reply {
@@ -1323,26 +1399,72 @@ pub fn dependencies(st: &mut State, p: NameParams) -> Reply {
     Ok(items_json(&st.cb.dependencies(&p.name).map_err(one)?))
 }
 
-pub fn find(st: &mut State, p: FindParams) -> Reply {
-    if p.docs {
-        return Ok(items_json(&st.cb.find_notes(&p.pattern).map_err(one)?));
-    }
-    let l = Listing {
-        prefix: String::new(),
-        namespace: p.namespace,
-        include_libs: p.include_libs,
-    };
-    Ok(items_json(&st.cb.find_in(&p.pattern, &l)?))
+/// What `find` matched.
+#[derive(Debug, Clone)]
+pub struct FindReport {
+    pub items: Vec<Item>,
+    /// Items matched by name rather than by type (Task 4); empty until then.
+    pub by_name: std::collections::HashSet<(Kind, String)>,
 }
 
-pub fn ls(st: &mut State, p: LsParams) -> Reply {
+/// Finds the items whose type matches `p.pattern`, or with `p.docs` those whose notes do.
+pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diagnostic>> {
+    let items = if p.docs {
+        st.cb.find_notes(&p.pattern).map_err(one)?
+    } else {
+        let l = Listing {
+            prefix: String::new(),
+            namespace: p.namespace,
+            include_libs: p.include_libs,
+        };
+        st.cb.find_in(&p.pattern, &l)?
+    };
+    Ok(FindReport {
+        items,
+        by_name: Default::default(),
+    })
+}
+
+/// The `find` tool's reply for a report: an item matched by name says `"matched": "name"`.
+pub fn find_json(r: &FindReport) -> Value {
+    let mut out = items_json(&r.items);
+    for (v, i) in out["items"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&r.items)
+    {
+        if r.by_name.contains(&(i.kind, i.name.clone())) {
+            v["matched"] = json!("name");
+        }
+    }
+    out
+}
+
+/// The `find` tool: `find_report` rendered by `find_json`.
+pub fn find(st: &mut State, p: FindParams) -> Reply {
+    Ok(find_json(&find_report(st, p)?))
+}
+
+/// What `ls` lists.
+#[derive(Debug, Clone)]
+pub struct LsReport {
+    pub items: Vec<Item>,
+    /// A spec property's or law's cached status text, or "precondition" for a requires row,
+    /// keyed by (kind, name): only spec and law items have one, and a law may share a spec
+    /// row's name.
+    pub check: std::collections::HashMap<(Kind, String), String>,
+}
+
+/// Lists the items under `p.prefix`, with each property's cached status.
+pub fn ls_report(st: &mut State, p: LsParams) -> Result<LsReport, Vec<Diagnostic>> {
     let l = Listing {
         prefix: p.prefix.unwrap_or_default(),
         namespace: p.namespace,
         include_libs: p.include_libs,
     };
     let items = st.cb.list(&l).map_err(one)?;
-    let mut out = items_json(&items);
+    let mut check = std::collections::HashMap::new();
     // Properties show their cached status with its evidence, e.g. "passed (exhaustive ≤4)".
     // Listing never fails over it: if the results cannot be read, `check` is left out.
     if items
@@ -1354,28 +1476,46 @@ pub fn ls(st: &mut State, p: LsParams) -> Reply {
             .into_iter()
             .map(|r| (r.property.clone(), r.status_text()))
             .collect();
-        if let Some(vs) = out["items"].as_array_mut() {
-            for (i, v) in items.iter().zip(vs) {
-                if matches!(i.kind, Kind::Spec | Kind::Law)
-                    && let Some(s) = known.get(&i.name)
-                {
-                    v["check"] = json!(s);
-                }
+        for i in &items {
+            if matches!(i.kind, Kind::Spec | Kind::Law)
+                && let Some(s) = known.get(&i.name)
+            {
+                check.insert((i.kind, i.name.clone()), s.clone());
             }
         }
     }
     // A requires row is never run itself (V6 A16): its `check` says it is a precondition.
     if items.iter().any(|i| i.kind == Kind::Spec)
         && let Ok(preconditions) = st.cb.requires_names()
-        && let Some(vs) = out["items"].as_array_mut()
     {
-        for (i, v) in items.iter().zip(vs) {
+        for i in &items {
             if i.kind == Kind::Spec && preconditions.contains(&i.name) {
-                v["check"] = json!("precondition");
+                check.insert((i.kind, i.name.clone()), "precondition".to_string());
             }
         }
     }
-    Ok(out)
+    Ok(LsReport { items, check })
+}
+
+/// The `ls` tool's reply for a report.
+pub fn ls_json(r: &LsReport) -> Value {
+    let mut out = items_json(&r.items);
+    for (v, i) in out["items"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&r.items)
+    {
+        if let Some(s) = r.check.get(&(i.kind, i.name.clone())) {
+            v["check"] = json!(s);
+        }
+    }
+    out
+}
+
+/// The `ls` tool: `ls_report` rendered by `ls_json`.
+pub fn ls(st: &mut State, p: LsParams) -> Reply {
+    Ok(ls_json(&ls_report(st, p)?))
 }
 
 pub fn history(st: &mut State, p: HistoryParams) -> Reply {

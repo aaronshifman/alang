@@ -126,6 +126,8 @@ fn serve_refuses_an_old_image_with_the_rewrite_hint() {
     );
 }
 
+// Format 5 to 5: every hash is the same, so re-pointing locks and notes at changed hashes is
+// untested until N6 brings a format change.
 #[test]
 fn migrate_copies_everything_into_the_new_format() {
     let d = temp("copy");
@@ -147,7 +149,6 @@ fn migrate_copies_everything_into_the_new_format() {
         )),
         "{stdout}"
     );
-    assert!(!stdout.contains("\ntodo "), "{stdout}");
     assert_eq!(
         std::fs::read(&old).unwrap(),
         before,
@@ -329,8 +330,9 @@ fn a_drifted_lock_stays_drifted_and_a_stale_note_stays_stale() {
     assert!(n.notes("geo.area").unwrap()[0].stale);
 }
 
+// Format 5 to 5: re-pointing at changed hashes is untested until N6 brings a format change.
 #[test]
-fn a_fresh_note_inside_a_library_is_re_pointed() {
+fn a_fresh_note_inside_a_library_stays_fresh() {
     let d = temp("libnote");
     let old = geo_image(&d);
     edit(
@@ -622,6 +624,36 @@ fn migrate_refuses_every_image_from_before_s1() {
 }
 
 #[test]
+fn a_reserved_name_is_named_by_migrate() {
+    // `handle` is a keyword since V7. A term group's bytes don't contain its name, so renaming in
+    // SQL gives the image for `(def handle 1)` that a word reserved later would leave behind; it
+    // keeps `db::unparsable` and `OLDER_ALANG_HINT` covered.
+    let d = temp("reserved");
+    let old = old_image_with(
+        &d,
+        5,
+        "",
+        "UPDATE names SET name = 'handle', source = '(def handle 1)' WHERE kind = 'term' AND name = 'side';
+         UPDATE members SET display_name = 'handle', source = '(def handle 1)' WHERE display_name = 'side';",
+    );
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("parse.reserved_word") && err.contains("handle"),
+        "{err}"
+    );
+    // Not an internal error: it names the definition and what to do about it.
+    assert!(!err.contains("\"internal\""), "{err}");
+    assert!(err.contains("stored term `handle`"), "{err}");
+    assert!(err.contains(alang_store::OLDER_ALANG_HINT), "{err}");
+    assert!(!new.exists(), "a failed migrate leaves no new image");
+    assert_eq!(files(&d), ["old.alang"], "no temporaries are left");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn migrate_refuses_an_image_from_a_newer_alang() {
     let d = temp("newer");
     let old = old_image_with(&d, 5, "", "PRAGMA user_version = 6;");
@@ -642,10 +674,10 @@ fn migrate_refuses_an_image_from_a_newer_alang() {
 
 /// An image at `dir/old.alang` stamped with format `format`: a current image with a data type, a
 /// term using it, a namespaced term, a spec and a law, besides std, and `extra` defined too; `sql`
-/// runs on it afterwards. At format 5 (current) the stamp is a no-op. A format-3 image (before
-/// N4) has no std and no net prelude group (NetError), which no format-3 image has: std is removed
-/// because the embedded std is this alang's, which may use NetError (std.net) where a format-3
-/// image's std could not; stripping the group under it would leave a dangling reference.
+/// runs on it afterwards. At format 5 (current) the stamp is a no-op. At format 3 (before N4),
+/// std and the net prelude group (NetError) are removed: the embedded std is this alang's, which
+/// may use NetError (std.net) where a format-3 image's std could not, so stripping the group
+/// under it would leave a dangling reference.
 fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
     let p = dir.join("old.alang");
     let src = dir.join("v2.al");

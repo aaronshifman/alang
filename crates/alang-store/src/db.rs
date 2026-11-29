@@ -187,9 +187,9 @@ CREATE TABLE IF NOT EXISTS libs (
 /// migrate` (`store.needs_migration`; none yet). Format 5 adds no table or column: its stored
 /// sources call builtins and std in the new order. Format 4 adds no table or column either: it
 /// marks the images that hold the net prelude group, so a format-3 image is refused before
-/// anything is written (read-only ones included) rather than having the group installed on open. B1 also changed what `eq`,
-/// `compare`, `hash` and `show` do on floats (every NaN one value, A23; `#nan`/`#inf` text), which
-/// can flip a property's verdict. No check or adequacy cache key covers that, and none needs to:
+/// anything is written (read-only ones included) rather than having the group installed on open.
+/// B1 also changed what `eq`, `compare`, `hash` and `show` do on floats (every NaN one value,
+/// A23; `#nan`/`#inf` text), which can flip a property's verdict. No check or adequacy cache key covers that, and none needs to:
 /// `migrate` exports and imports sources (with notes, locks and library sources), never check,
 /// counterexample or adequacy records, so no record made before B1 reaches a format 3
 /// image. No cache key covers builtin semantics at all, so any future change to what a builtin

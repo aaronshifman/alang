@@ -306,6 +306,8 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("map.internal.ops-stay-valid", "map.internal.rotate-r"),
     // map-to-list is (internal.to-list (Nil) m): the walk is mutated here (A10).
     ("map.internal.ops-stay-valid", "map.internal.to-list"),
+    ("map.internal.walks-agree", "map.internal.keys"),
+    ("map.internal.walks-agree", "map.internal.values"),
     ("map.map-update-keeps-stored-key", "map.map-update"),
     ("path.parts-examples", "path.internal.drop-empty"),
     ("path.parts-examples", "path.internal.rev-parts"),
@@ -356,6 +358,17 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "map.map-to-list",
         "(internal.to-list (Nil) m): no literal, condition or operator, and every argument \
          swap changes its type; the walk is internal.to-list, mutated through ops-stay-valid \
+         (LAW_TARGETS)",
+    ),
+    (
+        "map.map-keys",
+        "(internal.keys (Nil) m): no literal, condition or operator, and every argument swap \
+         changes its type; the walk is internal.keys, mutated through walks-agree (LAW_TARGETS)",
+    ),
+    (
+        "map.map-values",
+        "(internal.values (Nil) m): no literal, condition or operator, and every argument \
+         swap changes its type; the walk is internal.values, mutated through walks-agree \
          (LAW_TARGETS)",
     ),
     (
@@ -710,6 +723,9 @@ fn every_property_passes() {
             .collect();
         assert!(!infos.is_empty(), "std has no properties");
         let props: Vec<String> = infos.iter().map(|p| p.name.clone()).collect();
+        for law in ["lib.std.map.Map/round-trip", "lib.std.set.Set/round-trip"] {
+            assert!(props.iter().any(|p| p == law), "no `{law}`: {props:?}");
+        }
         // `Scope::All` leaves library properties out, so each owner is named: a spec by its
         // definition, a law by itself.
         let owners: BTreeSet<String> = infos
@@ -1360,7 +1376,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
         // The counts as a real run reports them (std 0.3.0 adds std.net and std.http; 0.5.0
-        // adds std.map.internal.to-list).
+        // adds std.map's internal walks to-list, keys and values, and the walks-agree law).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1369,7 +1385,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 869, 0, 1, 0),
+            (1, 872, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.5.0");

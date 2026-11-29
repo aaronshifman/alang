@@ -5,7 +5,7 @@ A weight-balanced binary search tree (Adams; delta 3, ratio 2), keys ordered by 
 (map-update f k m) calls f once, with (Some v) when k is bound to v and (None) when it is not; (Some w) binds k to w, (None) removes k. map-put and map-remove are map-update with a constant f. O(log n).
 
 == map.map-fold
-Calls f in ascending key order: (map-fold f init m) is (f (... (f init k1 v1) ...) kn vn). map-keys and map-values are folds, so they are ascending too, as is map-to-list (a direct in-order walk).
+Calls f in ascending key order: (map-fold f init m) is (f (... (f init k1 v1) ...) kn vn). map-to-list, map-keys and map-values are ascending too (each a direct in-order walk, without map-fold's closure).
 
 == map.map-from-list
 A later pair for the same key wins: (map-from-list (Cons (Pair 1 "a") (Cons (Pair 1 "b") (Nil)))) binds 1 to "b". O(n log n). Each put costs about 1000 to 1500 interpreter steps at a few thousand keys, so within eval's default budget of 10000000 steps map-from-list builds a map of about 6000 pairs given in ascending key order (the most rotations) or about 8500 in scrambled order; pass a larger max_steps for more.

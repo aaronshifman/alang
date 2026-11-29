@@ -225,12 +225,23 @@
 (spec map-keys : (forall (k v) (-> (Map k v) (! [] (List k))))
   (prop model (fn (kvs) (eq (map-keys (map-from-list kvs))
                             (map (fn (p) (match p ((Pair k _) k))) (internal.alist-from-list kvs))))))
-(def map-keys (fn (m) (reverse (map-fold (fn (acc k _) (Cons k acc)) (Nil) m))))
+; In order, as internal.to-list: map-keys is Set's canonical eq's cost (set-to-list).
+(def internal.keys (fn (acc m) (match m ((MapLeaf) acc)
+  ((MapNode _ k _ l r) (internal.keys (Cons k (internal.keys acc r)) l)))))
+(def map-keys (fn (m) (internal.keys (Nil) m)))
 
 (spec map-values : (forall (k v) (-> (Map k v) (! [] (List v))))
   (prop model (fn (kvs) (eq (map-values (map-from-list kvs))
                             (map (fn (p) (match p ((Pair _ v) v))) (internal.alist-from-list kvs))))))
-(def map-values (fn (m) (reverse (map-fold (fn (acc _ v) (Cons v acc)) (Nil) m))))
+(def internal.values (fn (acc m) (match m ((MapLeaf) acc)
+  ((MapNode _ _ v l r) (internal.values (Cons v (internal.values acc r)) l)))))
+(def map-values (fn (m) (internal.values (Nil) m)))
+; The walks behind map-keys and map-values have no specs of their own; the gate mutates each
+; under this law (LAW_TARGETS), which restates the two specs' models.
+(law internal.walks-agree (fn (kvs) (let ((m (map-from-list kvs)) (xs (internal.alist-from-list kvs)))
+  (if (eq (map-keys m) (map (fn (p) (match p ((Pair k _) k))) xs))
+    (eq (map-values m) (map (fn (p) (match p ((Pair _ v) v))) xs))
+    false))))
 
 (spec map-from-list : (forall (k v) (-> (List (Pair k v)) (! [] (Map k v))))
   (prop small (fn (kvs) (let ((kvs (internal.small kvs)))

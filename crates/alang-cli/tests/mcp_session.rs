@@ -290,7 +290,7 @@ fn an_agent_session_over_stdio() {
     assert_eq!(status.code(), Some(0));
 
     // 10. One log line per tool call, in order, with the tool's name.
-    let log = std::fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
+    let log = std::fs::read_to_string(alang_mcp::log::path(&dir.join("app.alang"))).unwrap();
     let logged: Vec<String> = log
         .lines()
         .map(|l| {
@@ -827,7 +827,7 @@ fn pipelined_evals_snapshots_and_a_cancellation() {
     let by_id = |id: u64| body(got.iter().find(|m| m["id"] == json!(id)).unwrap());
     assert_eq!(by_id(11)["errors"], json!([]), "{got:?}");
     // Each call is logged before its reply is sent, so the three are in the log by now.
-    let log = std::fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
+    let log = std::fs::read_to_string(alang_mcp::log::path(&dir.join("app.alang"))).unwrap();
     let seq = |tool: &str| -> u64 {
         log.lines()
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
@@ -895,7 +895,7 @@ fn pipelined_evals_snapshots_and_a_cancellation() {
 
     // One line per call, the cancelled eval included; by `seq`, the calls in send order (but
     // for the three pipelined ones, in the order they arrived).
-    let log = std::fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
+    let log = std::fs::read_to_string(alang_mcp::log::path(&dir.join("app.alang"))).unwrap();
     let mut lines: Vec<Value> = log
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())

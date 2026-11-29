@@ -1494,7 +1494,7 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// The files of the codebase at `codebase`, canonical: the image, its `-wal`, `-shm` and
-/// `-journal` sidecars, and its log. Neither a build nor an MCP eval or debug run may write them.
+/// `-journal` sidecars, and its interaction log (`<image>.interactions.jsonl`). Neither a build nor an MCP eval or debug run may write them.
 pub(crate) fn protected_files(codebase: &Path) -> Vec<PathBuf> {
     let db = canonical(codebase);
     let mut protected = vec![db.clone()];
@@ -1503,15 +1503,13 @@ pub(crate) fn protected_files(codebase: &Path) -> Vec<PathBuf> {
         s.push(suffix);
         protected.push(PathBuf::from(s));
     }
-    if let Some(dir) = db.parent() {
-        protected.push(dir.join(crate::log::FILE));
-    }
+    protected.push(crate::log::path(&db));
     protected
 }
 
 /// Checks that `output` (as given, relative to the current directory) is somewhere a build may
 /// write: not empty, not an existing directory, and not the codebase file at `codebase`, its
-/// SQLite `-wal`, `-shm` or `-journal` files, or the interaction log next to it. Fails with
+/// SQLite `-wal`, `-shm` or `-journal` files, or the image's interaction log (`<image>.interactions.jsonl`) next to it. Fails with
 /// `build.bad_output`.
 pub fn check_output(codebase: &Path, output: &Path) -> Result<(), Vec<Diagnostic>> {
     let bad = |why: &str| {
@@ -1629,7 +1627,7 @@ fn run_answer<P: DeserializeOwned>(
 
 /// A routed call, for its log line (C5 plan, A8).
 struct Call {
-    dir: PathBuf,
+    log: PathBuf,
     seq: u64,
     tool: String,
     input: Value,
@@ -1640,7 +1638,7 @@ impl Call {
     /// Logs the call with its final reply.
     fn log(&self, reply: &Reply) {
         crate::log::record(
-            &self.dir,
+            &self.log,
             self.seq,
             &self.tool,
             &self.input,
@@ -1668,7 +1666,7 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
             Answer::Now(Err(crashed(&*p)))
         });
     let call = Call {
-        dir: st.dir.clone(),
+        log: crate::log::path(&st.path),
         seq: st.seq,
         tool: tool.to_string(),
         input,
@@ -1857,7 +1855,7 @@ mod tests {
         let ds = r.unwrap_err();
         assert_eq!(ds[0].code, "internal");
         assert!(ds[0].message.contains("a test panic"), "{}", ds[0].message);
-        let log = std::fs::read_to_string(dir.join(crate::log::FILE)).unwrap();
+        let log = std::fs::read_to_string(crate::log::path(&dir.join("code.db"))).unwrap();
         let line: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
         assert_eq!(line["tool"], "__panic");
         assert_eq!(line["seq"], 1);
@@ -1883,7 +1881,7 @@ mod tests {
             "{}",
             ds[0].message
         );
-        let log = std::fs::read_to_string(dir.join(crate::log::FILE)).unwrap();
+        let log = std::fs::read_to_string(crate::log::path(&dir.join("code.db"))).unwrap();
         let line: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
         assert_eq!(line["tool"], "__panic_later");
         assert_eq!(line["errors"], json!(["internal"]));

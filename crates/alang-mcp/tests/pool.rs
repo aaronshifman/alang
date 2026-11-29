@@ -101,7 +101,7 @@ impl Fx {
     }
 
     fn log(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.join("interactions.jsonl"))
+        std::fs::read_to_string(alang_mcp::log::path(&self.dir.join("code.db")))
             .unwrap_or_default()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())

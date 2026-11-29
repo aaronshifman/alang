@@ -1,15 +1,20 @@
-//! The interaction log: one JSON line per tool call, next to the codebase file.
+//! The interaction log: one JSON line per tool call, in a file named after the codebase file.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::worker::Reply;
 
-/// The log's file name, in the codebase file's directory.
-pub const FILE: &str = "interactions.jsonl";
+/// The interaction log of the image at `codebase`: `<file name>.interactions.jsonl` beside it
+/// (R13: images sharing a directory don't share a log).
+pub fn path(codebase: &Path) -> PathBuf {
+    let mut name = codebase.file_name().unwrap_or_default().to_os_string();
+    name.push(".interactions.jsonl");
+    codebase.with_file_name(name)
+}
 
 /// A result or input whose JSON is longer than this many bytes is logged as `{"truncated": LEN}`.
 pub const MAX_RESULT: usize = 64 * 1024;
@@ -27,11 +32,11 @@ fn bounded(v: &Value) -> Value {
 /// One writer at a time: lines from concurrent runs never interleave (C5 plan, A8).
 static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Appends one JSON line per tool call to `<dir>/interactions.jsonl`, when its reply is final.
+/// Appends one JSON line per tool call to the file `log` (see [`path`]), when its reply is final.
 /// `seq` is the call's arrival number (C5 plan, A8): lines are in completion order. Logging
 /// failures are ignored (the agent's request must not fail because the log could not be
 /// written).
-pub fn record(dir: &Path, seq: u64, tool: &str, input: &Value, reply: &Reply, millis: u128) {
+pub fn record(log: &Path, seq: u64, tool: &str, input: &Value, reply: &Reply, millis: u128) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -55,7 +60,7 @@ pub fn record(dir: &Path, seq: u64, tool: &str, input: &Value, reply: &Reply, mi
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(FILE))
+        .open(log)
     else {
         return;
     };

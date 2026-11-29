@@ -62,7 +62,8 @@ impl Fx {
     }
 
     fn log_lines(&self) -> Vec<Value> {
-        let text = std::fs::read_to_string(self.dir.join("interactions.jsonl")).unwrap();
+        let text =
+            std::fs::read_to_string(alang_mcp::log::path(&self.dir.join("code.db"))).unwrap();
         text.lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
@@ -614,7 +615,7 @@ fn large_results_are_truncated_in_the_log() {
         out.len(),
         (1 << 20) + "\n…[output truncated: 1048576 more bytes]".len()
     );
-    let text = std::fs::read_to_string(f.dir.join("interactions.jsonl")).unwrap();
+    let text = std::fs::read_to_string(alang_mcp::log::path(&f.dir.join("code.db"))).unwrap();
     let line = text.lines().last().unwrap();
     assert!(line.len() < 1000, "{} bytes", line.len());
     let v: Value = serde_json::from_str(line).unwrap();
@@ -643,7 +644,7 @@ fn build_refuses_outputs_that_would_clobber_the_codebase() {
         "code.db-wal",
         "code.db-shm",
         "code.db-journal",
-        "interactions.jsonl",
+        "code.db.interactions.jsonl",
         "sub",
         ".",
     ] {
@@ -682,7 +683,7 @@ fn large_inputs_are_truncated_in_the_log() {
     let f = fx();
     let big = format!("(def big \"{}\")", "x".repeat(2 << 20));
     assert_eq!(f.err("define", json!({ "source": big })), "mcp.too_large");
-    let line = std::fs::read_to_string(f.dir.join("interactions.jsonl")).unwrap();
+    let line = std::fs::read_to_string(alang_mcp::log::path(&f.dir.join("code.db"))).unwrap();
     assert!(line.len() < 1000, "{} bytes", line.len());
     let v: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
     assert!(v["input"]["truncated"].as_u64().unwrap() > 2 << 20, "{v}");

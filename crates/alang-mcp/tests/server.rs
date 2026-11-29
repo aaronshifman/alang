@@ -270,7 +270,7 @@ async fn the_instructions_examples_work() {
 }
 
 fn log_lines(dir: &std::path::Path) -> Vec<Value> {
-    std::fs::read_to_string(dir.join("interactions.jsonl"))
+    std::fs::read_to_string(alang_mcp::log::path(&dir.join("code.db")))
         .unwrap_or_default()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())

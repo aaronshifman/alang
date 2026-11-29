@@ -147,7 +147,7 @@ fn allow_fs_lifts_the_confinement() {
 }
 
 /// The interaction log, relative to the image's directory.
-const LOG: &str = alang_mcp::log::FILE;
+const LOG: &str = "code.db.interactions.jsonl";
 
 fn assert_protected(r: &Value, p: &str) {
     assert_eq!(r["value"], "(Err (Other \"not allowed\"))", "{p}: {r}");
@@ -254,4 +254,20 @@ fn debug_eval_cannot_reach_files() {
         )
         .unwrap_err();
     assert_eq!(ds[0].code, "debug.eval_effect", "{ds:#?}");
+}
+
+#[test]
+fn two_images_in_one_directory_have_two_logs() {
+    let dir = std::env::temp_dir().join(format!("alang-two-logs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a.alang", "b.alang"] {
+        let w = Worker::open(dir.join(name)).unwrap();
+        let r: Reply = w.call_blocking(|st| tools::dispatch(st, "ls", json!({})));
+        r.unwrap();
+    }
+    assert!(dir.join("a.alang.interactions.jsonl").is_file());
+    assert!(dir.join("b.alang.interactions.jsonl").is_file());
+    assert!(!dir.join("interactions.jsonl").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

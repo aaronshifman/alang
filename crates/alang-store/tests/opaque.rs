@@ -898,9 +898,11 @@ fn an_update_whose_via_function_no_longer_fits_is_refused() {
     assert_eq!(snapshot_of(&c, &names), before);
 }
 
-/// T's view already returns a U; a data update that gives U a view returning T closes the cycle.
+/// T's view already returns a U; a data update that gives U a view returning T would close the
+/// cycle. T did not move, so its view `t-u` goes to todo like any dependent: T still names the
+/// old `t-u`, whose view is the old U, which has no view of its own.
 #[test]
-fn a_data_update_that_closes_a_canonical_cycle_is_refused() {
+fn a_data_update_that_would_close_a_canonical_cycle_sends_the_view_to_todo() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(
         "(def t-u (fn (t) (match t ((T n) (U n)))))
@@ -909,21 +911,28 @@ fn a_data_update_that_closes_a_canonical_cycle_is_refused() {
 (def u-t (fn (u) (match u ((U n) (T n)))))",
     )
     .unwrap();
-    let ds = c
+    let t_u = c.current_member(Kind::Term, "t-u").unwrap();
+    let u = c
         .update("U", "(data U (canonical-via u-t) (U Int))")
-        .unwrap_err();
-    // `t-u` cannot move with `U`: T's view would now come back to T.
-    assert_eq!(ds[0].code, "type.bad_canonical_via", "{ds:?}");
-    assert_eq!(ds[0].path.as_deref(), Some("T/canonical-via"), "{ds:?}");
+        .unwrap_or_else(|ds| panic!("{ds:?}"));
+    let t = u
+        .todo
+        .iter()
+        .find(|t| t.name == "t-u")
+        .unwrap_or_else(|| panic!("{u:?}"));
     assert!(
-        ds[0]
-            .message
+        t.reason.starts_with("type.bad_canonical_via:"),
+        "{}",
+        t.reason
+    );
+    assert!(
+        t.reason
             .contains("`T`'s canonical view reaches `T` again through `U`'s canonical-via"),
         "{}",
-        ds[0].message
+        t.reason
     );
-    assert!(c.view("U").unwrap().source.contains("(data U (U Int))"));
-    assert!(c.todo().unwrap().is_empty());
+    assert_eq!(c.current_member(Kind::Term, "t-u").unwrap(), t_u);
+    assert!(c.view("U").unwrap().source.contains("(canonical-via u-t)"));
 }
 
 /// A type with via options that moves because a type it holds was updated keeps them: its via
@@ -949,10 +958,10 @@ fn a_type_moved_by_propagation_keeps_its_via_options() {
     assert_eq!(env.data("V").unwrap().canonical_via.as_deref(), Some("v-n"));
 }
 
-/// A via function of a type the update did not move, which cannot follow the types that did:
-/// the hint takes the option off its own type first.
+/// A via function of a type the update did not move, which cannot follow the types that did,
+/// goes to todo like any other dependent: its type still names the old, valid version.
 #[test]
-fn a_via_function_of_an_unmoved_type_that_cannot_follow_is_refused() {
+fn a_via_function_of_an_unmoved_type_that_cannot_follow_goes_to_todo() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(
         "(data T (T Int))
@@ -960,25 +969,49 @@ fn a_via_function_of_an_unmoved_type_that_cannot_follow_is_refused() {
 (data V (canonical-via v-t) (V Int))",
     )
     .unwrap();
-    let names = [(Kind::Data, "T"), (Kind::Data, "V"), (Kind::Term, "v-t")];
-    let before = snapshot_of(&c, &names);
-    let ds = c.update("T", "(data T (T Bool))").unwrap_err();
-    assert_eq!(ds[0].code, "type.bad_canonical_via", "{ds:?}");
-    assert_eq!(ds[0].path.as_deref(), Some("V/canonical-via"), "{ds:?}");
-    assert!(
-        ds[0].message.contains(
-            "`v-t` is `V`'s canonical-via, and it does not check against the updated `T`"
-        ),
-        "{ds:?}"
+    let (v, v_t) = (
+        c.current_member(Kind::Data, "V").unwrap(),
+        c.current_member(Kind::Term, "v-t").unwrap(),
     );
-    let hint = ds[0].hint.as_deref().unwrap();
-    assert!(
-        hint.contains(
-            "update `V` without `(canonical-via v-t)` first, then make the change, then update `v-t` against the updated `T`, then update `V` to name it again"
-        ),
-        "{hint}"
+    let u = c
+        .update("T", "(data T (T Bool))")
+        .unwrap_or_else(|ds| panic!("{ds:?}"));
+    let names: Vec<(Kind, &str)> = u.todo.iter().map(|t| (t.kind, t.name.as_str())).collect();
+    assert_eq!(names, [(Kind::Term, "v-t")], "{u:?}");
+    assert_eq!(c.current_member(Kind::Data, "V").unwrap(), v);
+    assert_eq!(c.current_member(Kind::Term, "v-t").unwrap(), v_t);
+}
+
+/// A library upgrade that moves one of its data types and changes a function a user's via
+/// function calls is not refused over the user's function, which goes to todo.
+#[test]
+fn an_upgrade_is_not_refused_over_an_unmoved_users_via_function() {
+    let lib = |v2: bool| {
+        let mut dev = Codebase::open_in_memory().unwrap();
+        let src = if v2 {
+            "(namespace w)\n(def size (fn (n) (Pair n n)))\n(data Box (Box Int) (Box2 Int))"
+        } else {
+            "(namespace w)\n(def size (fn (n) n))\n(data Box (Box Int))"
+        };
+        dev.define(src).unwrap();
+        dev.pack("w", None, Some(if v2 { "2" } else { "1" }))
+            .unwrap()
+    };
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.install(&lib(false), None, "t").unwrap();
+    c.define(
+        "(def v-n (fn (v) (match v ((V n) (lib.w.size n)))))\n(data V (canonical-via v-n) (V Int))",
+    )
+    .unwrap();
+    let up = c
+        .upgrade("lib.w", &lib(true), "t", false)
+        .unwrap_or_else(|ds| panic!("{ds:?}"));
+    assert!(up.changed.iter().any(|ch| ch.name == "lib.w.Box"), "{up:?}");
+    assert!(up.todo.iter().any(|t| t.name == "v-n"), "{up:?}");
+    assert_eq!(
+        c.env().unwrap().data("V").unwrap().canonical_via.as_deref(),
+        Some("v-n")
     );
-    assert_eq!(snapshot_of(&c, &names), before);
 }
 
 /// An option an update adds that names a missing function, or one outside the type's

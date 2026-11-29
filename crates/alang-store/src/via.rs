@@ -101,10 +101,11 @@ pub(crate) fn revalidate_users(conn: &Connection, term: &str) -> DbResult<Option
 
 /// After a propagation whose names include the data types `moved` (each the first time, with
 /// the member it replaced), the first problem with the data options it leaves; nothing when no
-/// data type moved. A via function of any current type that went to `todo` is one: its name
-/// still points at a version typed at the old types, or it no longer suits its type (a
-/// canonical view that now cycles). Otherwise, each moved type's options (under every name it
-/// is known by), checked against its via functions as they moved.
+/// data type moved. A via function of a moved type that went to `todo` is one (A1.4): its name
+/// still points at a version typed at the old type. (A via function of a type that did not
+/// move goes to todo like any other dependent: its type still names the old version, which is
+/// valid.) Otherwise, each moved type's options (under every name it is known by), checked
+/// against its via functions as they moved.
 pub(crate) fn revalidate_moved(
     conn: &Connection,
     moved: &[crate::codebase::Moved],
@@ -138,17 +139,15 @@ pub(crate) fn revalidate_moved(
             "to change `{key}` and `{f}` together, update `{key}` without `({option} {rel})` first, then update `{f}` against the new `{key}`, then update `{key}` to name it again"
         )
     };
-    // The steps when `key` itself did not move: its via function `f` cannot follow the types
-    // that did.
-    let four_steps = |key: &str, role: ViaRole, f: &str| {
-        let option = role.option();
-        let rel = rel_of(key, f);
-        format!(
-            "to make this change, update `{key}` without `({option} {rel})` first, then make the change, then update `{f}` against the updated `{updated}`, then update `{key}` to name it again"
-        )
-    };
     for t in todo.iter().filter(|t| t.kind == Kind::Term) {
-        let Some((key, _, role)) = users(conn, &t.name)?.into_iter().next() else {
+        let mut user = None;
+        for (key, m, role) in users(conn, &t.name)? {
+            if is_moved(&key) || is_moved(&member_name(conn, Kind::Data, m)?) {
+                user = Some((key, role));
+                break;
+            }
+        }
+        let Some((key, role)) = user else {
             continue;
         };
         let code = role.code();
@@ -158,11 +157,7 @@ pub(crate) fn revalidate_moved(
             .strip_prefix(code)
             .and_then(|r| r.strip_prefix(": "))
             .unwrap_or(&t.reason);
-        let steps = if is_moved(&key) {
-            three_steps(&key, role, f)
-        } else {
-            four_steps(&key, role, f)
-        };
+        let steps = three_steps(&key, role, f);
         return Err(Diagnostic::new(
             code,
             format!(

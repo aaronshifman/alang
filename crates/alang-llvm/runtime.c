@@ -682,15 +682,15 @@ static unsigned shift_amount(int32_t fid, W b) {
     if (k < 0 || k > 62) rt_fault(fid, "int.bad_shift", "shift amount %lld is outside 0..=62", (long long)k);
     return (unsigned)k;
 }
-W rt_p_shift_left(int32_t fid, W a, W b) {
+W rt_p_shift_left(int32_t fid, W b, W a) {
     int64_t x = want_int(fid, a);
     return mk_int((int64_t)((uint64_t)x << shift_amount(fid, b)));
 }
-W rt_p_shift_right(int32_t fid, W a, W b) {
+W rt_p_shift_right(int32_t fid, W b, W a) {
     int64_t x = want_int(fid, a);
     return mk_int(x >> shift_amount(fid, b));
 }
-W rt_p_shift_right_logical(int32_t fid, W a, W b) {
+W rt_p_shift_right_logical(int32_t fid, W b, W a) {
     int64_t x = want_int(fid, a);
     return mk_int((int64_t)(((uint64_t)x & INT_BITS) >> shift_amount(fid, b)));
 }

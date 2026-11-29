@@ -167,7 +167,7 @@ fn bitwise_properties_hold() {
          (law de-morgan-and (fn (x y) (eq (bit-not (bit-and x y)) (bit-or (bit-not x) (bit-not y)))))\n\
          (law de-morgan-or (fn (x y) (eq (bit-not (bit-or x y)) (bit-and (bit-not x) (bit-not y)))))\n\
          (law shift-round-trip (fn (x k) (let ((r (% k 20))) (let ((k (if (< r 0) (- 0 r) r)) (x (% x 1000000)))\n\
-            (eq (shift-right (shift-left x k) k) x)))))",
+            (eq (shift-right k (shift-left k x)) x)))))",
     )
     .unwrap();
     let r = run(&mut c, Scope::All);

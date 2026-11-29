@@ -1,9 +1,9 @@
 ; S1: every reordered non-IO builtin, with arguments that tell the two orders apart. The output
 ; is the same before and after S1; only the calls' argument order changes.
 (def main (fn ()
-  (let ((a (println (show (shift-left 1 4))))
-        (b (println (show (shift-right 64 2))))
-        (c (println (show (shift-right-logical -1 61))))
+  (let ((a (println (show (shift-left 4 1))))
+        (b (println (show (shift-right 2 64))))
+        (c (println (show (shift-right-logical 61 -1))))
         (d (println (show (string-char-at "abc" 2))))
         (e (println (substring "hello world" 0 5)))
         (f (println (show (bytes-get #x"0a0b0c" 1))))

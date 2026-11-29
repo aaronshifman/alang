@@ -122,16 +122,16 @@ fn bitwise_ops() {
         ("(bit-count 0)".into(), "0"),
         ("(bit-count 12345)".into(), "6"),
         (format!("(bit-count {INT_MIN})"), "1"),
-        ("(shift-left 1 62)".into(), INT_MIN),
-        ("(shift-left 3 62)".into(), INT_MIN),
-        ("(shift-left -1 62)".into(), INT_MIN),
-        ("(shift-left 5 0)".into(), "5"),
-        ("(shift-right -8 1)".into(), "-4"),
-        ("(shift-right -1 62)".into(), "-1"),
-        (format!("(shift-right {INT_MAX} 61)"), "1"),
-        ("(shift-right-logical -1 1)".into(), INT_MAX),
-        ("(shift-right-logical -1 0)".into(), "-1"),
-        ("(shift-right-logical -1 62)".into(), "1"),
+        ("(shift-left 62 1)".into(), INT_MIN),
+        ("(shift-left 62 3)".into(), INT_MIN),
+        ("(shift-left 62 -1)".into(), INT_MIN),
+        ("(shift-left 0 5)".into(), "5"),
+        ("(shift-right 1 -8)".into(), "-4"),
+        ("(shift-right 62 -1)".into(), "-1"),
+        (format!("(shift-right 61 {INT_MAX})"), "1"),
+        ("(shift-right-logical 1 -1)".into(), INT_MAX),
+        ("(shift-right-logical 0 -1)".into(), "-1"),
+        ("(shift-right-logical 62 -1)".into(), "1"),
         (format!("(bit-and {INT_MIN} -1)"), INT_MIN),
     ];
     for (src, want) in cases {
@@ -145,7 +145,7 @@ fn bitwise_ops() {
 fn a_bad_shift_amount_faults() {
     for k in ["63", "-1", INT_MAX, INT_MIN] {
         for f in ["shift-left", "shift-right", "shift-right-logical"] {
-            let (code, msg) = fault(&format!("({f} 1 {k})"));
+            let (code, msg) = fault(&format!("({f} {k} 1)"));
             assert_eq!(code, "int.bad_shift", "{f} {k}");
             assert_eq!(
                 msg,

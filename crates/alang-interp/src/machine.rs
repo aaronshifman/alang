@@ -1551,7 +1551,7 @@ impl<'p> Machine<'p, '_, '_> {
             BitNot => Word::int(!self.int(a[0])?),
             BitCount => Word::int(((self.int(a[0])? as u64) & INT_BITS).count_ones() as i64),
             ShiftLeft | ShiftRight | ShiftRightLogical => {
-                let (x, k) = (self.int(a[0])?, self.int(a[1])?);
+                let (k, x) = (self.int(a[0])?, self.int(a[1])?);
                 if !(0..=62).contains(&k) {
                     return Err(Fault::new(
                         "int.bad_shift",

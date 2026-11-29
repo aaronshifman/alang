@@ -142,27 +142,27 @@ fn faults_match_the_interpreter() {
             false,
         ),
         (
-            "(def main (fn () (let ((x (shift-left 1 63))) unit)))",
+            "(def main (fn () (let ((x (shift-left 63 1))) unit)))",
             "int.bad_shift",
             true,
         ),
         (
-            "(def main (fn () (let ((x (shift-right 1 -1))) unit)))",
+            "(def main (fn () (let ((x (shift-right -1 1))) unit)))",
             "int.bad_shift",
             true,
         ),
         (
-            "(def main (fn () (let ((x (shift-right-logical 1 63))) unit)))",
+            "(def main (fn () (let ((x (shift-right-logical 63 1))) unit)))",
             "int.bad_shift",
             true,
         ),
         (
-            "(def main (fn () (let ((x (shift-left 1 -4611686018427387904))) unit)))",
+            "(def main (fn () (let ((x (shift-left -4611686018427387904 1))) unit)))",
             "int.bad_shift",
             true,
         ),
         (
-            "(def main (fn () (let ((x (shift-right 1 4611686018427387903))) unit)))",
+            "(def main (fn () (let ((x (shift-right 4611686018427387903 1))) unit)))",
             "int.bad_shift",
             true,
         ),
@@ -528,7 +528,7 @@ fn bitwise_ops_match_the_interpreter() {
         }
         for k in ["0", "1", "61", "62"] {
             for f in ["shift-left", "shift-right", "shift-right-logical"] {
-                lines.push(format!("({f} {x} {k})"));
+                lines.push(format!("({f} {k} {x})"));
             }
         }
     }

@@ -590,3 +590,113 @@ fn propagation_that_breaks_the_round_trip_pairing_goes_to_todo() {
         "{u:?}"
     );
 }
+
+/// A library `name` (version `version`) whose opaque `geo.Shape` is generated through
+/// `geo.shape-of`, which adds `k`; without `with_type`, it holds only an unrelated term.
+fn shape_lib(name: &str, k: i64, version: &str, with_type: bool) -> alang_store::Bundle {
+    let mut dev = Codebase::open_in_memory().unwrap();
+    let src = if with_type {
+        format!(
+            "(namespace {name}.geo)\n(def shape-of (fn (r) (Circle (+ r {k}))))\n\
+             (def radius (fn (s) (match s ((Circle r) r))))\n\
+             (data Shape (opaque) (generate-via shape-of) (Circle Int))"
+        )
+    } else {
+        format!("(namespace {name})\n(def other {k})")
+    };
+    dev.define(&src).unwrap();
+    dev.pack(name, None, Some(version)).unwrap()
+}
+
+/// An image with `shape_lib("b", 0)` at `lib.b`, a law over its `geo.Shape` and an unrelated
+/// law, both with planted checks.
+fn lib_with_checks() -> (Codebase, MemberRef, MemberRef) {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.install(&shape_lib("b", 0, "1", true), None, "t").unwrap();
+    c.define("(law law-size (fn (s) (>= (lib.b.geo.radius s) -1000000)))")
+        .unwrap();
+    c.define("(law plain (fn (n) (>= (* n n) 0)))").unwrap();
+    let law = c.current_member(Kind::Law, "law-size").unwrap().unwrap();
+    let plain = c.current_member(Kind::Law, "plain").unwrap().unwrap();
+    plant(&mut c, law);
+    plant(&mut c, plain);
+    (c, law, plain)
+}
+
+#[test]
+fn an_upgrade_that_moves_a_via_function_invalidates_checks_of_the_types_users() {
+    // The type's hash and the law's stay; only shape-of's body changes.
+    let (mut c, law, plain) = lib_with_checks();
+    let shape = c.current_member(Kind::Data, "lib.b.geo.Shape").unwrap();
+    let up = c
+        .upgrade("lib.b", &shape_lib("b", 1, "2", true), "t", false)
+        .unwrap();
+    assert!(
+        up.changed.iter().any(|ch| ch.name == "lib.b.geo.shape-of"),
+        "{up:?}"
+    );
+    assert_eq!(
+        c.current_member(Kind::Data, "lib.b.geo.Shape").unwrap(),
+        shape
+    );
+    assert_eq!(c.current_member(Kind::Law, "law-size").unwrap(), Some(law));
+    assert_eq!(c.check_record(law, None).unwrap(), None);
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}
+
+#[test]
+fn an_upgrade_that_drops_a_twin_invalidates_checks_of_the_types_users() {
+    // lib.a's twin ranks first, so its shape-of generates the type; when an upgrade drops it,
+    // lib.b's becomes canonical again.
+    let (mut c, law, plain) = lib_with_checks();
+    c.install(&shape_lib("a", 2, "1", true), None, "t").unwrap();
+    plant(&mut c, law);
+    c.upgrade("lib.a", &shape_lib("a", 3, "2", false), "t", false)
+        .unwrap();
+    assert_eq!(c.current_member(Kind::Law, "law-size").unwrap(), Some(law));
+    assert_eq!(c.check_record(law, None).unwrap(), None);
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}
+
+#[test]
+fn installing_or_removing_a_twin_invalidates_checks_of_the_types_users() {
+    let (mut c, law, plain) = lib_with_checks();
+    // Installed, lib.a's twin ranks first: its shape-of generates the type from now on.
+    c.install(&shape_lib("a", 2, "1", true), None, "t").unwrap();
+    assert_eq!(c.check_record(law, None).unwrap(), None);
+    assert!(c.check_record(plain, None).unwrap().is_some());
+    // Removed, lib.b's is canonical again.
+    plant(&mut c, law);
+    c.remove_lib("lib.a", false).unwrap();
+    assert_eq!(c.current_member(Kind::Law, "law-size").unwrap(), Some(law));
+    assert_eq!(c.check_record(law, None).unwrap(), None);
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}
+
+#[test]
+fn library_operations_that_keep_the_via_functions_keep_the_checks() {
+    let (mut c, law, plain) = lib_with_checks();
+    // A library with no twin, installed and removed.
+    c.install(&shape_lib("z", 0, "1", false), None, "t")
+        .unwrap();
+    c.remove_lib("lib.z", false).unwrap();
+    // A twin that ranks after lib.b, installed and removed.
+    c.install(&shape_lib("zz", 5, "1", true), None, "t")
+        .unwrap();
+    c.remove_lib("lib.zz", false).unwrap();
+    assert!(c.check_record(law, None).unwrap().is_some());
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}
+
+#[test]
+fn unmounting_a_twin_invalidates_checks_of_the_types_users() {
+    // Both mounted, lib.a's twin ranks first. Unmounted, lib.b's names rank as a user's, so
+    // lib.b.geo.Shape becomes canonical and its own shape-of generates the type.
+    let (mut c, law, plain) = lib_with_checks();
+    c.install(&shape_lib("a", 2, "1", true), None, "t").unwrap();
+    plant(&mut c, law);
+    c.unmount("lib.b").unwrap();
+    assert_eq!(c.current_member(Kind::Law, "law-size").unwrap(), Some(law));
+    assert_eq!(c.check_record(law, None).unwrap(), None);
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}

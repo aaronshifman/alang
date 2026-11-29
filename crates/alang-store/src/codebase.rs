@@ -50,6 +50,10 @@ pub struct Codebase {
     pub(crate) conn: Connection,
     /// Import mode (plan A12): see [`Codebase::set_lenient_import`].
     pub(crate) lenient: bool,
+    /// Set while a library operation (install, upgrade, remove) holds its own via `Watch`
+    /// (`libs::watching_libs`): the batches it defines then skip theirs, which would compare
+    /// against names the operation unbound or rank names by mounts not yet final.
+    pub(crate) lib_watch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -557,6 +561,16 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
 /// is still cleared, but nothing is logged and no `Moved` is reported for it. Propagation
 /// relies on this to tell real moves from re-checks that changed nothing.
 pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec<Moved>> {
+    bind_watched(conn, p, cause, true)
+}
+
+/// `bind`, with the via `Watch` only when `watch` (a library operation holds its own).
+pub(crate) fn bind_watched(
+    conn: &Connection,
+    p: &Prepared,
+    cause: &str,
+    watch: bool,
+) -> DbResult<Vec<Moved>> {
     let mut out = Vec::new();
     let all = p
         .batch
@@ -588,7 +602,11 @@ pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec
         .iter()
         .map(|(n, ..)| n.as_str())
         .collect();
-    let watch = crate::via::Watch::before(conn, data, &terms)?;
+    let watch = if watch {
+        Some(crate::via::Watch::before(conn, data, &terms)?)
+    } else {
+        None
+    };
     for (kind, name, h, i) in all {
         let new = MemberRef { hash: h, idx: i };
         let old = get_name(conn, kind, name)?;
@@ -605,7 +623,9 @@ pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec
             new,
         });
     }
-    watch.after(conn)?;
+    if let Some(w) = watch {
+        w.after(conn)?;
+    }
     Ok(out)
 }
 
@@ -1782,6 +1802,7 @@ impl Codebase {
         Ok(Codebase {
             conn,
             lenient: false,
+            lib_watch: false,
         })
     }
 
@@ -1801,6 +1822,7 @@ impl Codebase {
         Ok(Codebase {
             conn,
             lenient: false,
+            lib_watch: false,
         })
     }
 
@@ -1828,6 +1850,7 @@ impl Codebase {
         Ok(Codebase {
             conn,
             lenient: false,
+            lib_watch: false,
         })
     }
 
@@ -2072,7 +2095,7 @@ impl Codebase {
             let assumed: Vec<String> = assumes.iter().map(|a| a.name.clone()).collect();
             let p = prepare_assuming(&tx, code, &assumed)?;
             store(&tx, &p).map_err(one)?;
-            bind(&tx, &p, "define").map_err(one)?;
+            bind_watched(&tx, &p, "define", !self.lib_watch).map_err(one)?;
             items = p.items();
         }
         let effects_inferred = anns

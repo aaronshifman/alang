@@ -294,6 +294,7 @@ impl Codebase {
         Ok(Codebase {
             conn,
             lenient: false,
+            lib_watch: false,
         })
     }
 

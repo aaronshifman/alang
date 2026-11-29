@@ -350,9 +350,38 @@ impl Codebase {
     /// their names stay, as ordinary editable names (namespaces spec §5.4).
     pub fn unmount(&mut self, mount: &str) -> Result<(), Diagnostic> {
         top_level(&self.conn, mount)?;
-        let tx = self.conn.savepoint().map_err(internal)?;
-        delete_libs(&tx, mount)?;
-        tx.commit().map_err(internal)
+        // Its names now rank as a user's, which can move a type's canonical name (A1.5).
+        self.atomically(|cb| {
+            cb.watching_libs(|cb| delete_libs(&cb.conn, mount).map_err(|d| vec![d]))
+        })
+        .map_err(|mut ds| ds.remove(0))
+    }
+
+    /// Runs the library operation `f` under one via `Watch` over every current data type (L1,
+    /// A1.4, A1.5). Install, upgrade, remove and unmount bind and unbind names under a mount
+    /// and change which names are mounted, so a type can change meaning without changing its
+    /// hash: its via functions are rebound (an upgrade that changes one), or its canonical
+    /// name moves to or from a twin (a library's names rank after a user's, then by name).
+    /// The watch is taken before any name is unbound, as an upgrade unbinds before it
+    /// reinstalls, and compared once the `libs` rows are final; the batches `f` defines skip
+    /// their own (`lib_watch`). An invalid re-validation refuses the operation.
+    pub(crate) fn watching_libs<R>(
+        &mut self,
+        f: impl FnOnce(&mut Codebase) -> Result<R, Vec<Diagnostic>>,
+    ) -> Result<R, Vec<Diagnostic>> {
+        let one = |d| vec![d];
+        let data: Vec<MemberRef> = names(&self.conn, Kind::Data)
+            .map_err(one)?
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect();
+        let watch = crate::via::Watch::before(&self.conn, data, &[]).map_err(one)?;
+        let outer = std::mem::replace(&mut self.lib_watch, true);
+        let r = f(self);
+        self.lib_watch = outer;
+        let r = r?;
+        watch.after(&self.conn).map_err(one)?;
+        Ok(r)
     }
 }
 
@@ -605,6 +634,16 @@ impl Codebase {
         self.atomically(|cb| cb.upgrade_in(mount, b, source))
     }
 
+    /// `upgrade_names` under the library operations' via `Watch`.
+    fn upgrade_in(
+        &mut self,
+        mount: &str,
+        b: &Bundle,
+        source: &str,
+    ) -> Result<Upgrade, Vec<Diagnostic>> {
+        self.watching_libs(|cb| cb.upgrade_names(mount, b, source))
+    }
+
     /// Whether the mounts nested at `mount.lib.KEY` hold exactly `b`'s dependencies, at their
     /// states, recursively.
     fn same_deps(&self, mount: &str, b: &Bundle) -> DbResult<bool> {
@@ -683,7 +722,7 @@ impl Codebase {
     }
 
     /// `upgrade` without its own savepoint: the caller's covers it, and must roll back on `Err`.
-    fn upgrade_in(
+    fn upgrade_names(
         &mut self,
         mount: &str,
         b: &Bundle,
@@ -1282,7 +1321,7 @@ impl Codebase {
             Some(m) => m.to_string(),
             None => format!("lib.{}", b.manifest.name),
         };
-        self.atomically(|cb| cb.install_at(b, &mount, source, false))
+        self.atomically(|cb| cb.watching_libs(|cb| cb.install_at(b, &mount, source, false)))
     }
 
     /// `install`, recomputing the bundle's state instead of verifying it: for `alang migrate`,
@@ -1298,7 +1337,7 @@ impl Codebase {
             Some(m) => m.to_string(),
             None => format!("lib.{}", b.manifest.name),
         };
-        self.atomically(|cb| cb.install_at(b, &mount, source, true))
+        self.atomically(|cb| cb.watching_libs(|cb| cb.install_at(b, &mount, source, true)))
     }
 
     /// `install` without its own savepoint: the caller's covers it, and must roll back on `Err`.
@@ -1444,13 +1483,15 @@ impl Codebase {
             .hint("change them first, or remove with force (they go to todo)")));
         }
         self.atomically(|cb| {
-            unbind_mount(&cb.conn, mount, "lib remove").map_err(one)?;
-            let mut todo = Vec::new();
-            for (uk, un, n, m) in users {
-                let reason = removed_reason(&n, mount);
-                add_todo(&cb.conn, &mut todo, uk, &[(un, m)], &reason).map_err(one)?;
-            }
-            Ok(Removed { names: count, todo })
+            cb.watching_libs(|cb| {
+                unbind_mount(&cb.conn, mount, "lib remove").map_err(one)?;
+                let mut todo = Vec::new();
+                for (uk, un, n, m) in users {
+                    let reason = removed_reason(&n, mount);
+                    add_todo(&cb.conn, &mut todo, uk, &[(un, m)], &reason).map_err(one)?;
+                }
+                Ok(Removed { names: count, todo })
+            })
         })
     }
 }

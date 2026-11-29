@@ -17,8 +17,8 @@ use super::{DebugError, FrameSite, Location, Maps, Mode, Report, Start, Stop, Ta
 use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
 use crate::locate::trace_lines;
-use crate::machine::{CapturedIo, Hook, Io, Machine, Moved, Outcome, Ret, truncation_marker};
-use crate::structural::{show, show_raw};
+use crate::machine::{CapturedIo, Hook, Io, Machine, Moved, Ret, Shown, truncation_marker};
+use crate::structural::show_raw;
 use crate::tasks::TaskId;
 
 /// Where the answer to one command goes.
@@ -123,17 +123,19 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
     };
     let mut m = Machine::new(&prog, &mut io, &config, &mut budget);
     let args = RefCell::new(args);
-    let r = m.run_with(&mut hook, &|h| match args.borrow_mut().take() {
-        Some(a) => a(h),
-        None => Ok(Vec::new()),
-    });
-    let stop = match r {
-        // The representation, as every debugger display (L1 A7): the globals are released.
-        Ok(Outcome::Value(w)) => match show(&m.heap, &prog, w, &mut *m.budget) {
-            Ok(s) => Stop::Value(s),
-            Err(f) => hook.fault_stop(&m, &f, true),
+    // The run's value is shown as eval shows it, through canonical functions, before the
+    // globals are released (L1 A7); paused frames' values stay raw (Q2).
+    let r = m.run_shown_with(
+        &mut hook,
+        &|h| match args.borrow_mut().take() {
+            Some(a) => a(h),
+            None => Ok(Vec::new()),
         },
-        Ok(Outcome::Exited(n)) => Stop::Exited(n),
+        None,
+    );
+    let stop = match r {
+        Ok(Shown::Value(s)) => Stop::Value(s),
+        Ok(Shown::Exited(n)) => Stop::Exited(n),
         // Ended by the worker (or idle).
         Err(f) if f.code == "debug.ended" => return,
         // A fault the hook saw as resumable can still end the run: a child's fault installed

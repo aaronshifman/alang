@@ -36,10 +36,14 @@ fn canon_float(x: f64) -> f64 {
 pub(crate) trait Walk<'p> {
     /// The heap, the program and the budget, borrowed together.
     fn parts(&mut self) -> (&Heap, &'p Program, &mut Budget);
-    /// When `w` is a constructor of a canonical type: its canonical value (owned, released by
-    /// `release` when the walk ends) and the generate-via name `show` prints before it.
+    /// When `w` is a constructor of a canonical type: its canonical value (owned, given to
+    /// `release` once the walk is done with it) and the generate-via name `show` prints
+    /// before it.
     fn canonical(&mut self, w: Word) -> Result<Option<(Word, Option<&'p str>)>, Fault>;
     fn release(&mut self, w: Word) -> Result<(), Fault>;
+    fn budget(&mut self) -> &mut Budget {
+        self.parts().2
+    }
 }
 
 /// A walk over the representation: no canonical functions.
@@ -61,25 +65,44 @@ impl<'p> Walk<'p> for Raw<'_, 'p> {
     }
 }
 
-/// Runs `walk` with a list of held canonical values, then releases them however it ended.
-fn holding<'p, W: Walk<'p>, T>(
-    w: &mut W,
-    walk: impl FnOnce(&mut W, &mut Vec<Word>) -> Result<T, Fault>,
-) -> Result<T, Fault> {
-    let mut held = Vec::new();
-    let r = walk(w, &mut held);
-    for x in held {
-        w.release(x)?;
+/// The canonical values a walk holds, innermost last. A walk pushes a `release` marker below
+/// each canonical subtree, so its values go as soon as that subtree is done (as natively);
+/// `holding` releases what an early end left.
+type Held = Vec<Word>;
+
+/// Releases the innermost `n` held values.
+fn release_last<'p>(walk: &mut impl Walk<'p>, held: &mut Held, n: usize) -> Result<(), Fault> {
+    for x in held.split_off(held.len() - n).into_iter().rev() {
+        walk.release(x)?;
     }
-    r
+    Ok(())
 }
 
+/// Runs `body` with an empty `Held`, then releases what it left, however it ended: every value,
+/// the body's own fault first, then the first release's.
+fn holding<'p, W: Walk<'p>, T>(
+    walk: &mut W,
+    body: impl FnOnce(&mut W, &mut Held) -> Result<T, Fault>,
+) -> Result<T, Fault> {
+    let mut held = Vec::new();
+    let r = body(walk, &mut held);
+    let mut released = Ok(());
+    for x in held.into_iter().rev() {
+        if let Err(f) = walk.release(x) {
+            released = released.and(Err(f));
+        }
+    }
+    r.and_then(|t| released.map(|()| t))
+}
+
+/// Whether two values are equal by their representation (never through canonical functions).
 pub fn eq(h: &Heap, prog: &Program, a: Word, b: Word, budget: &mut Budget) -> Result<bool, Fault> {
     // On canonical floats total_cmp is Equal exactly when the bits are equal, so this is `eq` by
     // `to_bits` on floats, every NaN one value.
     Ok(compare(h, prog, a, b, budget)? == Ordering::Equal)
 }
 
+/// The order of two values by their representation (never through canonical functions).
 pub fn compare(
     h: &Heap,
     prog: &Program,
@@ -92,46 +115,62 @@ pub fn compare(
 
 /// `compare`, a canonical constructor replaced by its canonical value before the other cases
 /// (the left side's first, A6). Equal words are equal without a canonical call (A10).
-pub(crate) fn compare_in<'p>(w: &mut impl Walk<'p>, a: Word, b: Word) -> Result<Ordering, Fault> {
-    holding(w, |w, held| compare_walk(w, a, b, held))
+pub(crate) fn compare_in<'p>(
+    walk: &mut impl Walk<'p>,
+    a: Word,
+    b: Word,
+) -> Result<Ordering, Fault> {
+    holding(walk, |walk, held| compare_walk(walk, a, b, held))
 }
 
 fn compare_walk<'p>(
-    w: &mut impl Walk<'p>,
+    walk: &mut impl Walk<'p>,
     a: Word,
     b: Word,
-    held: &mut Vec<Word>,
+    held: &mut Held,
 ) -> Result<Ordering, Fault> {
     enum Item {
         Pair(Word, Word),
         /// Arrays whose elements compared equal: the shorter is less.
         Len(usize, usize),
+        /// A canonical pair compared equal: release it.
+        Release,
     }
     let mut stack = vec![Item::Pair(a, b)];
     while let Some(item) = stack.pop() {
-        w.parts().2.charge()?;
         let (a, b) = match item {
-            Item::Len(x, y) => match x.cmp(&y) {
-                Ordering::Equal => continue,
-                o => return Ok(o),
-            },
-            Item::Pair(a, b) => (a, b),
+            Item::Release => {
+                release_last(walk, held, 2)?;
+                continue;
+            }
+            Item::Len(x, y) => {
+                walk.budget().charge()?;
+                match x.cmp(&y) {
+                    Ordering::Equal => continue,
+                    o => return Ok(o),
+                }
+            }
+            Item::Pair(a, b) => {
+                walk.budget().charge()?;
+                (a, b)
+            }
         };
         if a == b {
             continue;
         }
-        if let Some((ca, _)) = w.canonical(a)? {
+        if let Some((ca, _)) = walk.canonical(a)? {
             held.push(ca);
-            let Some((cb, _)) = w.canonical(b)? else {
+            let Some((cb, _)) = walk.canonical(b)? else {
                 return Err(Fault::internal(
                     "compare met a canonical value and one of another type",
                 ));
             };
             held.push(cb);
+            stack.push(Item::Release);
             stack.push(Item::Pair(ca, cb));
             continue;
         }
-        let (h, prog, budget) = w.parts();
+        let (h, prog, budget) = walk.parts();
         let o = match (a.decode(), b.decode()) {
             (Decoded::Int(x), Decoded::Int(y)) => x.cmp(&y),
             (Decoded::Char(x), Decoded::Char(y)) => x.cmp(&y),
@@ -187,7 +226,8 @@ fn compare_walk<'p>(
     Ok(Ordering::Equal)
 }
 
-/// FNV-1a over a tagged pre-order walk, truncated to 63 bits.
+/// FNV-1a over a tagged pre-order walk of the representation (never through canonical
+/// functions), truncated to 63 bits.
 pub fn hash(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<i64, Fault> {
     hash_in(&mut Raw { h, prog, budget }, w)
 }
@@ -197,7 +237,12 @@ pub(crate) fn hash_in<'p>(walk: &mut impl Walk<'p>, w: Word) -> Result<i64, Faul
     holding(walk, |walk, held| hash_walk(walk, w, held))
 }
 
-fn hash_walk<'p>(walk: &mut impl Walk<'p>, w: Word, held: &mut Vec<Word>) -> Result<i64, Fault> {
+fn hash_walk<'p>(walk: &mut impl Walk<'p>, w: Word, held: &mut Held) -> Result<i64, Fault> {
+    enum Item {
+        Val(Word),
+        /// A canonical value hashed: release it.
+        Release,
+    }
     struct Fnv(u64);
     impl Fnv {
         fn bytes(&mut self, bs: &[u8]) {
@@ -211,12 +256,20 @@ fn hash_walk<'p>(walk: &mut impl Walk<'p>, w: Word, held: &mut Vec<Word>) -> Res
         }
     }
     let mut f = Fnv(0xcbf29ce484222325);
-    let mut stack = vec![w];
-    while let Some(w) = stack.pop() {
-        walk.parts().2.charge()?;
+    let mut stack = vec![Item::Val(w)];
+    while let Some(item) = stack.pop() {
+        let w = match item {
+            Item::Val(w) => w,
+            Item::Release => {
+                release_last(walk, held, 1)?;
+                continue;
+            }
+        };
+        walk.budget().charge()?;
         if let Some((c, _)) = walk.canonical(w)? {
             held.push(c);
-            stack.push(c);
+            stack.push(Item::Release);
+            stack.push(Item::Val(c));
             continue;
         }
         let (h, prog, budget) = walk.parts();
@@ -244,7 +297,7 @@ fn hash_walk<'p>(walk: &mut impl Walk<'p>, w: Word, held: &mut Vec<Word>) -> Res
                     f.word(5);
                     f.word(*tag as u64);
                     f.word(fields.len() as u64);
-                    stack.extend(fields.iter().rev());
+                    stack.extend(fields.iter().rev().map(|x| Item::Val(*x)));
                 }
                 Some(Obj::Str(s)) => {
                     f.word(6);
@@ -264,11 +317,11 @@ fn hash_walk<'p>(walk: &mut impl Walk<'p>, w: Word, held: &mut Vec<Word>) -> Res
                 Some(Obj::Array(xs)) => {
                     f.word(8);
                     f.word(xs.len() as u64);
-                    stack.extend(xs.iter().rev());
+                    stack.extend(xs.iter().rev().map(|x| Item::Val(*x)));
                 }
                 Some(Obj::Ref(x)) => {
                     f.word(9);
-                    stack.push(*x);
+                    stack.push(Item::Val(*x));
                 }
                 Some(Obj::Code(t)) => {
                     let s = code::source(t, prog, budget)?;
@@ -288,13 +341,16 @@ pub fn float_text(x: f64) -> String {
     alang_syntax::format_float(x)
 }
 
-/// Canonical alang syntax for a value; closures print as `<function>`.
+/// The representation of a value, in alang syntax (never through canonical functions);
+/// closures print as `<function>`.
 pub fn show(h: &Heap, prog: &Program, w: Word, budget: &mut Budget) -> Result<String, Fault> {
     show_in(&mut Raw { h, prog, budget }, w, None)
 }
 
-/// `show`, cut to at most `max_bytes` bytes (at a char boundary) and then `…`.
-pub fn show_bounded(
+/// `show`, cut to at most `max_bytes` bytes (at a char boundary) and then `…`. What the
+/// debugger shows of locals and returned values in paused frames, so no code runs inside
+/// them (L1 A7, Q2).
+pub fn show_raw(
     h: &Heap,
     prog: &Program,
     w: Word,
@@ -303,10 +359,6 @@ pub fn show_bounded(
 ) -> Result<String, Fault> {
     show_in(&mut Raw { h, prog, budget }, w, Some(max_bytes))
 }
-
-/// The representation of a value, never through canonical functions: what the debugger shows
-/// of locals and returned values in paused frames, so no code runs inside them (L1 A7, Q2).
-pub use show_bounded as show_raw;
 
 /// Whether `out` is past `max`; if so, cuts it there and appends `…`.
 fn cut(out: &mut String, max: Option<usize>) -> bool {
@@ -336,11 +388,13 @@ fn show_walk<'p>(
     walk: &mut impl Walk<'p>,
     w: Word,
     max_bytes: Option<usize>,
-    held: &mut Vec<Word>,
+    held: &mut Held,
 ) -> Result<String, Fault> {
     enum Item<'p> {
         Val(Word),
         Text(&'p str),
+        /// A canonical value printed: release it.
+        Release,
     }
     /// Pushes ` item` for each item, then `close`, so they print in order.
     fn open<'p>(stack: &mut Vec<Item<'p>>, items: &[Word], close: &'static str) {
@@ -363,13 +417,20 @@ fn show_walk<'p>(
         if cut(&mut out, max_bytes) {
             return Ok(out);
         }
-        walk.parts().2.charge()?;
         let w = match item {
+            Item::Release => {
+                release_last(walk, held, 1)?;
+                continue;
+            }
             Item::Text(t) => {
+                walk.budget().charge()?;
                 out.push_str(t);
                 continue;
             }
-            Item::Val(w) => w,
+            Item::Val(w) => {
+                walk.budget().charge()?;
+                w
+            }
         };
         if let Some((c, via)) = walk.canonical(w)? {
             held.push(c);
@@ -377,11 +438,15 @@ fn show_walk<'p>(
                 Some(f) => {
                     out.push('(');
                     stack.push(Item::Text(")"));
+                    stack.push(Item::Release);
                     stack.push(Item::Val(c));
                     stack.push(Item::Text(" "));
                     stack.push(Item::Text(f));
                 }
-                None => stack.push(Item::Val(c)),
+                None => {
+                    stack.push(Item::Release);
+                    stack.push(Item::Val(c));
+                }
             }
             continue;
         }

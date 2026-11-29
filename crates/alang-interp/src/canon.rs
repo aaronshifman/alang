@@ -32,6 +32,9 @@ impl<'p> Machine<'p, '_, '_> {
     /// Runs `fun` on `arg` (owned) to its end in the current task (A6) and returns its value
     /// (owned). A fault inside unwinds the call's own frames and is returned, located there.
     /// Debugger hooks don't see the call's steps, and its frame moves aren't tracked.
+    ///
+    /// A fault inside unwinds through `begin_unwind`, which acts on the whole task (its timers,
+    /// its socket waits): the caller must raise the returned fault in this same task.
     pub(crate) fn call_nested(&mut self, fun: FunId, arg: Word) -> Result<Word, Fault> {
         if self.canon_depth >= MAX_CANON_DEPTH {
             self.heap.dec(arg)?;
@@ -42,6 +45,8 @@ impl<'p> Machine<'p, '_, '_> {
                 ),
             ));
         }
+        // Walks run in primitives, never while the task unwinds.
+        debug_assert!(self.task().unwinding.is_none());
         self.push(fun, &[arg], Ret::Nested)?;
         self.canon_depth += 1;
         let moves = std::mem::replace(&mut self.track_moves, false);
@@ -49,7 +54,7 @@ impl<'p> Machine<'p, '_, '_> {
             match self.step() {
                 Ok(Step::Go) => {
                     if self.heap.words() > self.max_heap_words {
-                        break Err(heap_full(self.heap.words(), self.max_heap_words));
+                        break Err(self.located(heap_full(self.heap.words(), self.max_heap_words)));
                     }
                 }
                 Ok(Step::NestedDone(w)) => break Ok(w),
@@ -77,7 +82,7 @@ impl<'p> Machine<'p, '_, '_> {
         if self.prog.canon.is_empty() {
             let budget = &mut *self.budget;
             return match max {
-                Some(n) => crate::structural::show_bounded(&self.heap, self.prog, v, n, budget),
+                Some(n) => crate::structural::show_raw(&self.heap, self.prog, v, n, budget),
                 None => crate::structural::show(&self.heap, self.prog, v, budget),
             };
         }

@@ -289,6 +289,13 @@ pub(crate) fn run_shown_noted(
     (r, m.heap, notes)
 }
 
+/// Whether `run_unlocated` shows the entry's value, and cut at how many bytes.
+#[derive(Clone, Copy)]
+enum Show {
+    No,
+    Cut(Option<usize>),
+}
+
 /// How `run_unlocated` ended: an outcome, or (asked to show it) the value shown.
 enum Ended {
     Outcome(Outcome),
@@ -626,7 +633,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
     ) -> Result<Outcome, Fault> {
         self.track_moves = H::ACTIVE;
-        match self.run(h, args, None)? {
+        match self.run(h, args, Show::No)? {
             Ended::Outcome(o) => Ok(o),
             Ended::Shown(_) => Err(Fault::internal("a run showed a value it was not asked to")),
         }
@@ -641,7 +648,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
         max_bytes: Option<usize>,
     ) -> Result<Shown, Fault> {
         self.track_moves = H::ACTIVE;
-        match self.run(h, args, Some(max_bytes))? {
+        match self.run(h, args, Show::Cut(max_bytes))? {
             Ended::Shown(s) => Ok(Shown::Value(s)),
             Ended::Outcome(Outcome::Exited(n)) => Ok(Shown::Exited(n)),
             Ended::Outcome(Outcome::Value(_)) => Err(Fault::internal(
@@ -656,18 +663,18 @@ impl<'p> Machine<'p, '_, '_> {
         &mut self,
         h: &mut H,
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
-        show: Option<Option<usize>>,
+        show: Show,
     ) -> Result<Ended, Fault> {
         self.run_unlocated(h, args, show)
             .map_err(|f| self.located(f))
     }
 
-    /// `show`: show the entry's value, cut at this many bytes, before releasing the globals.
+    /// With `Show::Cut`, the entry's value is shown before the globals are released.
     fn run_unlocated<H: Hook>(
         &mut self,
         h: &mut H,
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
-        show: Option<Option<usize>>,
+        show: Show,
     ) -> Result<Ended, Fault> {
         // The entry task; applied arguments run in it too.
         self.tasks.push(Task::new("expr".into()));
@@ -710,24 +717,24 @@ impl<'p> Machine<'p, '_, '_> {
         }
         // Shown while the globals are still there: a canonical function may read one (A7).
         let shown = match show {
-            None => None,
-            Some(max) => {
+            Show::No => None,
+            Show::Cut(max) => {
                 let s = self.show_value(v, max);
                 let freed = self.heap.dec(v);
                 match s.and_then(|s| freed.map(|()| s)) {
                     Ok(s) => Some(s),
-                    Err(mut f) => {
-                        // A fault that unwound its canonical call: release the rest too, so
-                        // the heap is left as an unwound run leaves it.
-                        if !f.ends_run()
-                            && self
-                                .release_globals()
-                                .and_then(|()| self.abandon_conts())
-                                .is_ok()
-                        {
-                            f.unwound = true;
+                    Err(f) => {
+                        let mut f = self.report(h, f);
+                        if f.ends_run() {
+                            return Err(f);
                         }
-                        return Err(self.report(h, f));
+                        // The fault unwound its canonical call: release the rest, as `drive`
+                        // does for a fault that unwound the entry.
+                        if let Err(g) = self.release_globals().and_then(|()| self.abandon_conts()) {
+                            return Err(self.report(h, g));
+                        }
+                        f.unwound = true;
+                        return Err(f);
                     }
                 }
             }

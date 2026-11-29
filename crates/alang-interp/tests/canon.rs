@@ -17,16 +17,27 @@ const SRC: &str = "(data L (N) (C Int L))
 (def tail (C 7 (N)))
 (data G (canonical-via g-view) (G Int))
 (def g-view (fn (g) (match g ((G n) (C n tail)))))
-(def spine (fn (n m) (if (<= n 0) m (spine (- n 1) (MapNode n 0 (MapLeaf) m)))))";
+(def spine (fn (n m) (if (<= n 0) m (spine (- n 1) (MapNode n 0 (MapLeaf) m)))))
+(data Ms (MsNil) (MsCons Mp Ms))
+(def mps (fn (n m acc) (if (<= n 0) acc (mps (- n 1) m (MsCons (Mp m) acc)))))";
 
 fn ev_with(e: &str, max_steps: u64) -> Result<String, Diagnostic> {
+    ev_config(
+        e,
+        Config {
+            max_steps,
+            ..Config::default()
+        },
+    )
+}
+
+fn ev_config(e: &str, cfg: Config) -> Result<String, Diagnostic> {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(SRC).unwrap_or_else(|ds| panic!("{ds:#?}"));
     let cfg = Config {
-        max_steps,
         check_leaks: true,
         no_reuse: true,
-        ..Config::default()
+        ..cfg
     };
     match eval(&c, e, &cfg) {
         Ok(Evaluated {
@@ -114,4 +125,20 @@ fn canonical_calls_charge_the_budget() {
     assert_eq!(ev(canonical).unwrap(), "true");
     let d = ev_with(canonical, STEPS).unwrap_err();
     assert_eq!(d.code, "eval.budget_exceeded", "{d:?}");
+}
+
+/// Each pair of canonical values is released once its comparison is done, not when the walk
+/// ends: `eq` over 200 maps of 50 holds the canonical lists of one pair at a time.
+#[test]
+fn canonical_values_are_released_per_subtree() {
+    // Measured: building the values needs about 2250 words, the comparison about 300 more.
+    // Holding every pair's canonical lists to the end would need 400 lists of 50.
+    let e =
+        "(let ((m (spine 50 (MapLeaf))) (a (mps 200 m (MsNil))) (b (mps 200 m (MsNil)))) (eq a b))";
+    let cfg = Config {
+        max_steps: 100_000_000,
+        max_heap_words: 4000,
+        ..Config::default()
+    };
+    assert_eq!(ev_config(e, cfg).unwrap(), "true");
 }

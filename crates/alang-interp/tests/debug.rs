@@ -74,6 +74,30 @@ fn continue_runs_to_the_end_and_the_session_ends() {
     assert_eq!(s.step(Mode::Step).unwrap_err(), DebugError::Ended);
 }
 
+/// A finished run's value is shown as eval shows it, through canonical functions; a paused
+/// frame's returned value stays the representation (L1 A7, Q2).
+#[test]
+fn the_final_value_is_shown_canonically_and_returned_values_raw() {
+    let defs = "(data L (N) (C Int L))
+(def ins (fn (x xs) (match xs ((N) (C x (N))) ((C y r) (if (<= x y) (C x xs) (C y (ins x r)))))))
+(def sorted (fn (xs) (match xs ((N) (N)) ((C x r) (ins x (sorted r))))))
+(def bag-of (fn (xs) (Bag xs)))
+(def bag-items (fn (b) (match b ((Bag xs) (sorted xs)))))
+(data Bag (opaque) (generate-via bag-of) (canonical-via bag-items) (Bag L))";
+    let (mut s, _) = session(defs, "(Pair (bag-of (C 2 (C 1 (N)))) 0)");
+    use Mode::*;
+    let r = steps(&mut s, &[Step, Step, Finish, Continue]);
+    assert_eq!(
+        r,
+        [
+            "in expr: (bag-of (C 2 (C 1 (N))))",
+            "in bag-of: (Bag xs)",
+            "returned (Bag (C 2 (C 1 (N)))) in expr: (bag-of (C 2 (C 1 (N))))",
+            "value (Pair (bag-of (C 1 (C 2 (N)))) 0)"
+        ]
+    );
+}
+
 #[test]
 fn a_fault_pauses_at_the_faulting_node_and_is_final_in_the_entry_task() {
     let (mut s, _) = session("(def d (fn (x) (/ 10 x)))", "(+ 0 (d 0))");

@@ -1191,7 +1191,7 @@ fn sample(
                     r.warnings.push(Warning {
                         code: "check.exhaustive_stopped".into(),
                         message: format!(
-                            "stopped after size {bound}: the inputs of size {n} are too many to enumerate (more than {} value nodes), so the rest of the time was not used",
+                            "stopped after size {bound}: enumerating size {n} would pass the limit of {} value nodes in all, so the rest of the time was not used",
                             crate::enumerate::MAX_NODES
                         ),
                     });

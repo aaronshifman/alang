@@ -1322,7 +1322,7 @@ fn check_exhaustive_shows_the_evidence() {
 
 #[test]
 fn check_exhaustive_says_when_a_layer_is_too_big() {
-    // Five constructors, three of them recursive: the inputs of size 3 are past the
+    // Five constructors, three of them recursive: enumerating size 3 would pass the
     // enumerator's node limit, so deepening stops long before its time budget, and says so.
     let dir = temp_dir("check-exhaustive-stopped");
     let src = dir.join("prog.alang");

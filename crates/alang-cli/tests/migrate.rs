@@ -486,6 +486,86 @@ fn import_reports_what_it_put_in_todo() {
     );
 }
 
+/// The documented recovery for an export from before S1: the export carries the old std at
+/// `libs/lib/std` (marker 1). Re-marking only the top refuses it; editing the sources, re-marking
+/// the top and deleting `libs/lib/std` imports, and the new image gets the builtin std.
+#[test]
+fn a_pre_s1_export_imports_after_the_documented_steps() {
+    let d = temp("pre-s1");
+    let db = d.join("a.alang");
+    let src = d.join("a.al");
+    std::fs::write(&src, "(def f (fn (xs) (take 1 xs)))\n").unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        db.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let tree = d.join("tree");
+    let o = alang(&[
+        "export",
+        "--codebase",
+        db.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // What an alang from before S1 would have written.
+    let std_dir = tree.join("libs/lib/std");
+    assert!(std_dir.join(".alang-export").is_file());
+    std::fs::write(tree.join(".alang-export"), "alang-export 1\n").unwrap();
+    std::fs::write(std_dir.join(".alang-export"), "alang-export 1\n").unwrap();
+    let f = tree.join("terms/f.al");
+    let new_src = std::fs::read_to_string(&f).unwrap();
+    assert!(new_src.contains("(take 1 xs)"), "{new_src}");
+    std::fs::write(&f, new_src.replace("(take 1 xs)", "(take xs 1)")).unwrap();
+    let import = |name: &str| {
+        let b = d.join(name);
+        (
+            alang(&[
+                "import",
+                "--codebase",
+                b.to_str().unwrap(),
+                tree.to_str().unwrap(),
+            ]),
+            b,
+        )
+    };
+    let (o, b) = import("b.alang");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("import.needs_rewrite"), "{err}");
+    assert!(err.contains("libs/lib/std"), "{err}");
+    assert!(!b.exists());
+    // Re-marking only the top leaves the old std, which is refused, not silently installed.
+    std::fs::write(&f, new_src.clone()).unwrap();
+    std::fs::write(tree.join(".alang-export"), "alang-export 2\n").unwrap();
+    let (o, b) = import("c.alang");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("import.needs_rewrite"), "{err}");
+    assert!(err.contains("lib/std"), "{err}");
+    assert!(!b.exists());
+    // Deleting the old std: the new image gets the builtin one.
+    std::fs::remove_dir_all(&std_dir).unwrap();
+    let (o, b) = import("d.alang");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let b = b.to_str().unwrap();
+    let o = alang(&["lib", "ls", "--codebase", b]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.starts_with("lib.std std 0.4.0 ") && out.ends_with(" builtin\n"),
+        "{out}"
+    );
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let o = alang(&["eval", "--codebase", b, "(f (Cons 1 (Cons 2 (Nil))))"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.starts_with("(Cons 1 (Nil))"), "{out}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_current_image_with_an_assumption_and_a_pure_user_migrates() {
     let dir = temp("assume");
@@ -501,7 +581,15 @@ fn a_current_image_with_an_assumption_and_a_pure_user_migrates() {
     let new = dir.join("new.alang");
     migrate_ok(&old, &new);
     let c = Codebase::open(&new).unwrap();
-    assert_eq!(c.assumptions().unwrap().len(), 1);
+    // The old image has no std; the new one gets the builtin std, with its own assumptions.
+    let mine: Vec<String> = c
+        .assumptions()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.name)
+        .filter(|n| !n.starts_with("lib.std."))
+        .collect();
+    assert_eq!(mine, ["down"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

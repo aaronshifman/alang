@@ -47,6 +47,9 @@ pub const DEPS: &str = "lib";
 /// segment (plan D16).
 pub const MOUNTS: &str = "libs";
 
+/// Where a new image mounts std.
+const STD_MOUNT: &str = "lib.std";
+
 pub fn encode_component(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -661,7 +664,9 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
                     "edit its sources to the new order (an operation takes the value it works \
                      on last: (take n xs), (map-put k v m), (send v ch), (write-file text path)), \
                      then change the first line of its .alang-export to `alang-export 2` and \
-                     import again",
+                     import again; delete the export's libs/lib/std instead of editing it (the \
+                     new image gets the current std), and edit and re-mark any other bundle \
+                     under libs the same way",
                 ),
             ]);
         }
@@ -987,9 +992,10 @@ pub struct Migration {
 /// all defined together by `import_batches` (which splits off the effects only when two of them
 /// share a hash and a user mentions both), with `notes` restored onto their names. First it
 /// installs each of `mounts` (read by `read_mounts` from the export at `dir`) at its mount, by
-/// mount, recording the bundle's directory (made absolute) as its source (plan D16). An error
-/// pathed `source[i]` gets the path of file `i`. The work runs on a thread with the worker's
-/// large stack, and the codebase is closed before this returns.
+/// mount, recording the bundle's directory (made absolute) as its source (plan D16); when
+/// `mounts` has none at `lib.std`, the builtin std is installed there, as for a new image. An
+/// error pathed `source[i]` gets the path of file `i`. The work runs on a thread with the
+/// worker's large stack, and the codebase is closed before this returns.
 ///
 /// The import is lenient (plan A12): a property the effect rule refuses is stored, in `todo`.
 /// Under `opts.migration`, each mount is installed with its recorded source and its state
@@ -998,7 +1004,7 @@ pub struct Migration {
 pub fn define_into(
     path: &Path,
     dir: &Path,
-    mut mounts: Vec<(String, Bundle)>,
+    mounts: Vec<(String, Bundle)>,
     sources: Vec<Source>,
     notes: Vec<NoteSet>,
     locks: Vec<LockLine>,
@@ -1010,9 +1016,8 @@ pub fn define_into(
         .map(|s| format!("{}/{}", kind_dir(s.kind), name_to_rel(&s.name).join("/")))
         .collect();
     let texts: Vec<String> = sources.into_iter().map(|s| s.source).collect();
-    mounts.sort_by(|a, b| a.0.cmp(&b.0));
     let root = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let mounts: Vec<(String, Bundle, String)> = mounts
+    let mut mounts: Vec<(String, Bundle, String)> = mounts
         .into_iter()
         .map(|(m, b)| {
             let mut d = root.join(MOUNTS);
@@ -1021,6 +1026,12 @@ pub fn define_into(
             (m, b, shown)
         })
         .collect();
+    // A tree that mounts no std gets the builtin one, as a new image does.
+    if !mounts.iter().any(|(m, _, _)| m == STD_MOUNT) {
+        let b = crate::stdlib::std_bundle();
+        mounts.push((STD_MOUNT.into(), b, crate::stdlib::BUILTIN.into()));
+    }
+    mounts.sort_by(|a, b| a.0.cmp(&b.0));
     std::thread::Builder::new()
         .name("alang-import".into())
         .stack_size(crate::worker::STACK)
@@ -1266,6 +1277,7 @@ mod tests {
         let h = e[0].hint.as_deref().unwrap();
         assert!(h.contains("alang-export 2"), "{h}");
         assert!(h.contains("(take n xs)"), "{h}");
+        assert!(h.contains("libs/lib/std"), "{h}");
         // After the edit and the marker change, it reads.
         std::fs::write(d.join(MARKER), "alang-export 2\n").unwrap();
         std::fs::write(d.join("terms/f.al"), "(def f (fn (xs) (take 1 xs)))\n").unwrap();

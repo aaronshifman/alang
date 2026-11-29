@@ -205,7 +205,9 @@ pub(crate) const REWRITE_BELOW: i64 = 5;
 pub const REWRITE_HINT: &str = "export it with the alang that made it (`alang export --codebase \
      OLD DIR`), edit the sources to the new order (an operation takes the value it works on last: \
      (take n xs), (map-put k v m), (send v ch), (write-file text path)), change the first line of \
-     DIR/.alang-export to `alang-export 2`, then `alang import --codebase NEW DIR` into a new image";
+     DIR/.alang-export to `alang-export 2`, delete DIR/libs/lib/std (the new image gets the current \
+     std), edit and re-mark any other bundle under DIR/libs the same way, then `alang import \
+     --codebase NEW DIR` into a new image";
 
 pub(crate) fn needs_rewrite(found: i64) -> Diagnostic {
     Diagnostic::new(

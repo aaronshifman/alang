@@ -49,6 +49,7 @@ fn every_older_format_needs_a_rewrite() {
                 "alang import",
                 "(take n xs)",
                 "alang-export 2",
+                "libs/lib/std",
             ] {
                 assert!(h.contains(w), "{w}: {h}");
             }

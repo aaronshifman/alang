@@ -97,7 +97,9 @@ import; the old file is left untouched. A later image format will use it to brin
 forward. An image from before S1 (format 4 or older) is refused with `store.needs_rewrite`:
 export it with the alang that made it, edit the sources to the new argument order (an operation
 takes the value it works on last: (take n xs), (send v ch)), change the first line of
-DIR/.alang-export to `alang-export 2`, and import it into a new image.
+DIR/.alang-export to `alang-export 2`, delete DIR/libs/lib/std (the new image gets the current
+std), edit and re-mark any other bundle under DIR/libs the same way, and import it into a new
+image. An import whose tree has no libs/lib/std installs the builtin std there.
 
 `debug` runs an expression paused (or, with `--replay`, a property's most recent failing
 check, paused at its entry) and reads commands from stdin, one per line: `s` step, `n` next,

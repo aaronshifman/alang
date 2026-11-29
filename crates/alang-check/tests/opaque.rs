@@ -213,9 +213,26 @@ fn an_opaque_input_without_generate_via_is_refused_with_a_hint() {
         .find(|d| d.code == "check.ungeneratable")
         .unwrap_or_else(|| panic!("{ds:?}"));
     assert!(d.message.contains("opaque"), "{}", d.message);
-    let hint = d.hint.as_deref().unwrap();
-    assert!(hint.contains("generate-via"), "{hint}");
-    assert!(hint.contains("`s.Sealed`"), "{hint}");
+    assert_eq!(
+        d.hint.as_deref().unwrap(),
+        "`s.Sealed` is opaque and declares no generate-via: add `(generate-via f)` to it, or take `Int` (the fields of `s.S`) and build the value inside the property"
+    );
+    // Several constructors, inside another type: each is named with its fields.
+    c.define("(namespace s)\n(data (Two a) (opaque) (One) (More a Int))\n(def two-id : (forall (a) (-> (Pair (Two a) Int) (Pair (Two a) Int))) (fn (x) x))")
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    let ds = c
+        .define("(law twos-ok (fn (x) (eq (s.two-id x) x)))")
+        .unwrap_err();
+    let d = ds
+        .iter()
+        .find(|d| d.code == "check.ungeneratable")
+        .unwrap_or_else(|| panic!("{ds:?}"));
+    assert_eq!(
+        d.hint.as_deref().unwrap(),
+        "`s.Two` is opaque and declares no generate-via: add `(generate-via f)` to it, or take the fields of one of its constructors (`(s.One)`, `(s.More a Int)`) and build the value inside the property",
+        "{}",
+        d.message
+    );
 }
 
 #[test]
@@ -426,4 +443,115 @@ fn a_merged_round_trip_record_is_dropped_when_a_nested_via_function_moves() {
     .unwrap_or_else(|d| panic!("{d:?}"));
     let cached = alang_check::cached(&c, "w.Out").unwrap();
     assert_eq!(cached[0].status, Status::Unchecked, "{cached:?}");
+}
+
+/// A remembered input built through a generate-via the type no longer has (a twin with another
+/// generate-via now ranks first, A1.5) is stale: it is skipped, not reported as an internal
+/// failure, and the failure is found again through the current one.
+#[test]
+fn a_remembered_input_through_an_old_generate_via_is_skipped() {
+    let mut c = cb("(namespace m)
+(def mk (fn (n) (Bag n)))
+(def val (fn (x) (match x ((Bag n) n))))
+(data Bag (opaque) (generate-via mk) (Bag Int))");
+    c.define("(law small (fn (x) (< (m.val x) 3)))").unwrap();
+    let r = check(
+        &mut c,
+        &Scope::Named("small".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        r[0].counterexample.as_deref(),
+        Some(&["(m.mk 3)".to_string()][..])
+    );
+    c.define("(namespace a)\n(def mk (fn (n) (Bag (+ n 0))))\n(data Bag (opaque) (generate-via mk) (Bag Int))")
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    let r = check(
+        &mut c,
+        &Scope::Named("small".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(r[0].status, Status::Failed, "{:?}", r[0]);
+    assert_eq!(r[0].fault, None, "{:?}", r[0]);
+    assert_eq!(
+        r[0].counterexample.as_deref(),
+        Some(&["(a.mk 3)".to_string()][..])
+    );
+}
+
+/// A generate-via function that reads a top-level constant: the harness runs it after the
+/// entry, with the globals there.
+#[test]
+fn a_generate_via_function_reads_a_top_level_constant() {
+    let mut c = cb("(namespace k)
+(def offset (+ 999 1))
+(def mk (fn (b) (Box (if b offset offset))))
+(def get (fn (x) (match x ((Box n) n))))
+(data Box (opaque) (generate-via mk) (Box Int))");
+    c.define("(law offset-read (fn (x) (eq (k.get x) 1000)))")
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    let r = check(&mut c, &Scope::All, &exhaustive(Duration::from_secs(5))).unwrap();
+    let r = by(&r, "offset-read");
+    assert_eq!(r.status, Status::Passed, "{r:?}");
+    assert!(r.evidence.is_some_and(Evidence::complete), "{r:?}");
+}
+
+/// A generate-via type inside another's representation: `Shelf` is built from a list of
+/// `Bag`s, each built by `mk-bag`, and its counterexamples nest the calls.
+#[test]
+fn a_nested_generate_via_builds_inside_out() {
+    let mut c = codebase();
+    c.define(
+        "(def mk-shelf (fn (bs) (Shelf bs)))
+(def shelf-bags (fn (s) (match s ((Shelf bs) bs))))
+(data Shelf (opaque) (generate-via mk-shelf) (Shelf (List Bag)))
+(law shelves-hold-bags (fn (s) (>= (length (shelf-bags s)) 0)))
+(law no-full-bag (fn (s) (match (shelf-bags s) ((Nil) true) ((Cons b _) (eq (length (bag-items b)) 0)))))",
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    let r = check(
+        &mut c,
+        &Scope::Named("shelves-hold-bags".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(r[0].status, Status::Passed, "{:?}", r[0]);
+    let r = check(
+        &mut c,
+        &Scope::Named("no-full-bag".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(r[0].status, Status::Failed, "{:?}", r[0]);
+    assert_eq!(
+        r[0].counterexample.clone().unwrap(),
+        ["(mk-shelf (Cons (mk-bag (Cons 0 (Nil))) (Nil)))"]
+    );
+}
+
+/// A fault inside a generate-via function says which input it was building; the verdict is a
+/// failure with the fault's own code.
+#[test]
+fn a_fault_building_an_input_names_the_input() {
+    let mut c = cb("(def deep (fn (n) (if (< n 1) 0 (+ 1 (deep (- n 1))))))
+(assume-total deep)
+(def mk-deep (fn (n) (Deep (deep (+ 100 (abs n))))))
+(data Deep (generate-via mk-deep) (Deep Int))
+(law deep-ok (fn (d) (match d ((Deep n) (>= n 0)))))");
+    let cfg = CheckConfig {
+        trial: alang_interp::Config {
+            max_depth: 40,
+            ..trial()
+        },
+        ..CheckConfig::default()
+    };
+    let r = check(&mut c, &Scope::Named("deep-ok".into()), &cfg).unwrap();
+    assert_eq!(r[0].status, Status::Failed, "{:?}", r[0]);
+    let fault = r[0].fault.as_deref().unwrap();
+    assert!(
+        fault.starts_with("eval.stack_overflow: building input 1 with `mk-deep`: "),
+        "{fault}"
+    );
 }

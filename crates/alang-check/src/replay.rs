@@ -8,7 +8,7 @@ use alang_lower::Program;
 use alang_store::{Codebase, Implementation, MemberRef};
 use alang_syntax::Diagnostic;
 
-use crate::harness::{Builders, Harness, word};
+use crate::harness::{Builders, Harness, build_all};
 use crate::run::{CheckConfig, extra_data, param_types};
 use crate::val::{Val, args_from_json};
 
@@ -22,7 +22,7 @@ pub struct Replay {
     pub implementation: Option<MemberRef>,
     /// The recorded failure (`code: message`, or None for `false`).
     pub fault: Option<String>,
-    builders: Builders,
+    builders: Arc<Builders>,
 }
 
 // A replay is built on the MCP worker and handed to a session thread.
@@ -37,7 +37,7 @@ impl Replay {
     pub fn args_builder(&self) -> Args {
         let args = self.args.clone();
         let builders = self.builders.clone();
-        Box::new(move |b| args.iter().map(|a| word(b, &builders, a)).collect())
+        Box::new(move |inputs| build_all(inputs, &builders, &args))
     }
 }
 
@@ -171,6 +171,6 @@ pub fn replay(
         prop: p.member,
         implementation: imp,
         fault: record.fault,
-        builders,
+        builders: Arc::new(builders),
     })
 }

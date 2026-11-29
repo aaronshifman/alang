@@ -237,3 +237,64 @@ fn a_builder_calls_applied_functions() {
     assert_eq!(w.decode(), Decoded::Int(6));
     assert_eq!(heap.live(), 0);
 }
+
+/// A fault inside an applied call ends the run with everything released: the entry's value,
+/// the globals and the call's own frames.
+#[test]
+fn a_builder_fault_releases_everything() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(def deep (fn (n) (if (< n 1) 0 (+ 1 (deep (- n 1))))))
+(assume-total deep)
+(def label (string-append \"a\" \"b\"))
+(def mk (fn (n) (W (+ (string-length label) (deep n)))))
+(data W (generate-via mk) (W Int))",
+    )
+    .unwrap();
+    let cx = cb.eval_context().unwrap();
+    let mk = cx.resolver().term("mk").unwrap();
+    let entry = "(let ((s (string-append \"x\" \"y\"))) (fn (w) (match w ((W n) (+ n (string-length s))))))";
+    let checked = check_expr(cx.env(), &parse_expr(entry).unwrap()).unwrap();
+    let def = cx.convert(&checked).unwrap();
+    let config = Config {
+        check_leaks: true,
+        max_depth: 40,
+        ..Config::default()
+    };
+    let prog = prepare_with_data(
+        &cb,
+        &cx,
+        &def,
+        &[],
+        &[mk],
+        Phase::Eval,
+        &config,
+        &mut Budget::new(&config),
+        &mut CapturedIo::default(),
+        &mut Expansions::default(),
+    )
+    .unwrap();
+    let fun = prog.applied[&mk];
+    let run = |n: i64| {
+        run_applied(
+            &prog,
+            &mut CapturedIo::default(),
+            &config,
+            &mut Budget::new(&config),
+            &|i: &mut Inputs| Ok(vec![i.apply(fun, Word::int(n))?]),
+        )
+    };
+    // Shallow: the global is read, and the value comes back.
+    let (r, heap) = run(3);
+    let Ok(Outcome::Value(w)) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(w.decode(), Decoded::Int(7));
+    assert_eq!(heap.live(), 0);
+    // Deep: the stack overflows inside `mk`.
+    let (r, heap) = run(1000);
+    let f = r.unwrap_err();
+    assert_eq!(f.code, "eval.stack_overflow", "{f:?}");
+    assert!(f.unwound, "{f:?}");
+    assert_eq!(heap.live(), 0);
+}

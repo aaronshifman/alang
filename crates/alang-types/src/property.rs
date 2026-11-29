@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use crate::env::{CtorInfo, Env};
 use crate::print::type_text;
 use crate::ty::{Scheme, Tvs, Ty, subst_scheme};
+use alang_syntax::Type as SType;
 
 /// The parameter types of a property of type `t`, or `None` if `t` does not end in `Bool`. With
 /// `has_self`, the first parameter (a spec's implementation under test) is skipped. Quantified
@@ -279,9 +280,7 @@ impl<'e> Sizes<'e> {
             (None, Some(f)) => {
                 return format!("`{n}`'s generate-via `{f}` is not a usable definition");
             }
-            (None, None) if d.opaque => {
-                return format!("`{n}` is opaque and declares no generate-via");
-            }
+            (None, None) if d.opaque => return format!("`{n}`{NO_GENERATE_VIA}"),
             (None, None) => {}
         }
         if d.ctors.is_empty() {
@@ -290,11 +289,11 @@ impl<'e> Sizes<'e> {
         match self.ctors.get(&ints(t)).map(Vec::as_slice) {
             None => format!("`{n}` grows too large to generate"),
             Some([]) => format!("no constructor of `{n}` builds this instance of it"),
-            // One constructor, held back by a field that is not a data type: say which.
-            Some([(_, fs)]) => match fs
-                .iter()
-                .find(|f| self.height(f).is_none() && !self.ctors.contains_key(&ints(f)))
-            {
+            // One constructor, held back by a field that is not a data type, or one with no
+            // constructor to build it (an opaque type without generate-via): say which.
+            Some([(_, fs)]) => match fs.iter().find(|f| {
+                self.height(f).is_none() && self.ctors.get(&ints(f)).is_none_or(|cs| cs.is_empty())
+            }) {
                 Some(f) => self.reason(f),
                 None => self.recursive(n),
             },
@@ -323,6 +322,65 @@ impl<'e> Sizes<'e> {
             "every constructor of `{n}` needs a value that cannot be generated, or can contain a `{n}`, so generation could not stop"
         )
     }
+}
+
+/// How a `generatable` reason ends when an opaque type without generate-via stops generation.
+const NO_GENERATE_VIA: &str = " is opaque and declares no generate-via";
+
+/// The way forward when `reason` (from `generatable`) ends on an opaque type without
+/// generate-via (L1 A3): declare one, or take the type's fields and build the value inside the
+/// property. `None` for any other reason.
+pub fn no_generate_via_hint(env: &Env, reason: &str) -> Option<String> {
+    let rest = reason.strip_suffix(NO_GENERATE_VIA)?.strip_suffix('`')?;
+    let n = &rest[rest.rfind('`')? + 1..];
+    let d = env.data(n)?;
+    let fields = |c: &CtorInfo| -> Vec<String> {
+        c.fields
+            .iter()
+            .map(|f| {
+                let s = Scheme {
+                    ty: f.clone(),
+                    ..c.scheme.clone()
+                };
+                match s.to_surface() {
+                    SType::Forall(_, body) => type_text(&body),
+                    t => type_text(&t),
+                }
+            })
+            .collect()
+    };
+    let quoted = |xs: Vec<String>| {
+        xs.iter()
+            .map(|x| format!("`{x}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let take = match d.ctors.as_slice() {
+        [] => String::new(),
+        [c] if c.fields.is_empty() => format!(
+            ", or build `({})` inside the property, since it has no fields",
+            c.name
+        ),
+        [c] => format!(
+            ", or take {} (the fields of `{}`) and build the value inside the property",
+            quoted(fields(c)),
+            c.name
+        ),
+        cs => format!(
+            ", or take the fields of one of its constructors ({}) and build the value inside the property",
+            cs.iter()
+                .map(|c| {
+                    let mut parts = vec![c.name.clone()];
+                    parts.extend(fields(c));
+                    format!("`({})`", parts.join(" "))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    Some(format!(
+        "`{n}`{NO_GENERATE_VIA}: add `(generate-via f)` to it{take}"
+    ))
 }
 
 /// Whether values of all the `roots` (a property's parameter types) can be generated: `Ok`, or

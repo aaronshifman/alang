@@ -18,7 +18,7 @@ use alang_store::{Codebase, EvalContext, HCore, Hash, MemberRef, PreconditionRec
 use alang_syntax::{Diagnostic, Lit};
 use serde::{Deserialize, Serialize};
 
-use crate::harness::{Harness, Trial, reference};
+use crate::harness::{Extra, Harness, Trial, reference};
 use crate::prove::combine::{Proving, SMT_MISMATCH};
 use crate::prove::{requires_named, requires_of};
 use crate::run::{CheckConfig, UncheckedCaller, Warning, halted, stopped};
@@ -601,6 +601,9 @@ impl Job<'_> {
         }
         extra.sort();
         extra.dedup();
+        // Models never hold a generate-via value: the prover declines opaque inputs (A4), and a
+        // model of any other type is built from its constructors.
+        let extra = Extra::data(extra);
         Harness::from_body(self.cb, self.cx, body, None, &extra, &self.cfg.trial)
     }
 }

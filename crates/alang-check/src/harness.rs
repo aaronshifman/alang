@@ -1,6 +1,6 @@
 //! One property, lowered once, run against inputs in a fresh interpreter heap per trial.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::time::Instant;
 
 use alang_interp::{
@@ -25,11 +25,11 @@ pub enum Trial {
     Budget(String),
 }
 
-/// A constructor id in a program's table, by data type and the environment's constructor name.
-pub(crate) type CtorIds = HashMap<((Hash, u32), String), u32>;
-
 /// A data type or a definition, as `(group, index)`.
-type MemberKey = (Hash, u32);
+pub(crate) type MemberKey = (Hash, u32);
+
+/// A constructor id in a program's table, by data type and the environment's constructor name.
+pub(crate) type CtorIds = HashMap<(MemberKey, String), u32>;
 
 /// A generate-via type's pseudo-constructor (A2), by data type and the environment's name of
 /// its generate-via function: the program's applied function that builds such a value.
@@ -41,6 +41,25 @@ pub(crate) type ViaIds = HashMap<(MemberKey, String), FunId>;
 pub(crate) struct Builders {
     pub(crate) ctors: CtorIds,
     pub(crate) vias: ViaIds,
+}
+
+/// What a harness is lowered with beyond its property: the data groups its inputs can hold,
+/// and the generate-via types they are built through, as (type name, generate-via name), both
+/// the environment's (A2).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Extra {
+    pub(crate) data: Vec<Hash>,
+    pub(crate) vias: Vec<(String, String)>,
+}
+
+impl Extra {
+    /// Only data groups (inputs that hold no generate-via value).
+    pub(crate) fn data(data: Vec<Hash>) -> Extra {
+        Extra {
+            data,
+            vias: Vec::new(),
+        }
+    }
 }
 
 pub struct Harness {
@@ -69,13 +88,13 @@ pub(crate) fn reference(cb: &Codebase, m: MemberRef) -> Result<HCore, Vec<Diagno
 }
 
 impl Harness {
-    /// Lowers `prop` (applied to `implementation`, for a spec) with the data groups `extra`.
+    /// Lowers `prop` (applied to `implementation`, for a spec) with `extra`.
     pub fn new(
         cb: &Codebase,
         cx: &EvalContext,
         prop: MemberRef,
         implementation: Option<MemberRef>,
-        extra: &[Hash],
+        extra: &Extra,
         config: &Config,
     ) -> Result<Harness, Vec<Diagnostic>> {
         Harness::from_body(cb, cx, reference(cb, prop)?, implementation, extra, config)
@@ -84,14 +103,14 @@ impl Harness {
     /// Lowers the property function `body` (applied to `implementation`, for a spec). `body`
     /// must be closed apart from references to other groups.
     ///
-    /// The generate-via functions of the types in `extra` are lowered too, so that the
-    /// harness can build their values (A2).
+    /// The generate-via functions `extra` names are lowered too, so that the harness can
+    /// build their values (A2).
     pub fn from_body(
         cb: &Codebase,
         cx: &EvalContext,
         mut body: HCore,
         implementation: Option<MemberRef>,
-        extra: &[Hash],
+        extra: &Extra,
         config: &Config,
     ) -> Result<Harness, Vec<Diagnostic>> {
         if let Some(m) = implementation {
@@ -109,34 +128,31 @@ impl Harness {
             effects: vec![],
             body,
         };
-        // Every environment name of a generate-via type in `extra`, with its function: a value
-        // carries the name it was generated under.
-        let groups: BTreeSet<&Hash> = extra.iter().collect();
+        // A value carries the names it was generated under: resolve each pair to members.
+        let unbound = |what: &str| {
+            vec![Diagnostic::new(
+                "internal",
+                format!("{what} is not bound in the checker's environment"),
+            )]
+        };
         let mut via_names: Vec<(MemberKey, String, MemberKey)> = Vec::new();
-        for (name, info) in &cx.env().types {
-            let alang_types::TypeInfo::Data(d) = info else {
-                continue;
-            };
-            let (Some(c), Some(ty)) = (d.via_ctor.as_deref(), cx.resolver().data(name)) else {
-                continue;
-            };
-            if !groups.contains(&ty.0) {
-                continue;
-            }
-            let f = cx.resolver().term(&c.name).ok_or_else(|| {
-                vec![Diagnostic::new(
-                    "internal",
-                    format!("`{name}`'s generate-via `{}` is not bound", c.name),
-                )]
-            })?;
-            via_names.push((ty, c.name.clone(), f));
+        for (ty, f) in &extra.vias {
+            let t = cx
+                .resolver()
+                .data(ty)
+                .ok_or_else(|| unbound(&format!("data type `{ty}`")))?;
+            let m = cx
+                .resolver()
+                .term(f)
+                .ok_or_else(|| unbound(&format!("`{ty}`'s generate-via `{f}`")))?;
+            via_names.push((t, f.clone(), m));
         }
         let applied: Vec<MemberKey> = via_names.iter().map(|(_, _, f)| *f).collect();
         let prog = prepare_with_data(
             cb,
             cx,
             &entry,
-            extra,
+            &extra.data,
             &applied,
             Phase::Eval,
             config,
@@ -147,8 +163,8 @@ impl Harness {
         // The program's constructors are named relative to their type's namespace, but values
         // carry the environment's names, so the table goes by (type, position) to get from one
         // to the other: ids within a type follow declaration order.
-        let mut by_pos: HashMap<((Hash, u32), usize), u32> = HashMap::new();
-        let mut seen: HashMap<(Hash, u32), usize> = HashMap::new();
+        let mut by_pos: HashMap<(MemberKey, usize), u32> = HashMap::new();
+        let mut seen: HashMap<MemberKey, usize> = HashMap::new();
         for (id, c) in prog.ctors.iter().enumerate() {
             let pos = seen.entry(c.ty).or_insert(0);
             by_pos.insert((c.ty, *pos), id as u32);
@@ -182,6 +198,23 @@ impl Harness {
         (self.prog, self.builders)
     }
 
+    /// Whether every constructor and generate-via call in `args` is one this harness can
+    /// build. A remembered input may name a generate-via the type no longer has.
+    pub(crate) fn builds(&self, args: &[Val]) -> bool {
+        fn go(b: &Builders, v: &Val) -> bool {
+            match v {
+                Val::Array(xs) => xs.iter().all(|x| go(b, x)),
+                Val::Ctor { ty, name, args } => {
+                    let key = (*ty, name.clone());
+                    (b.ctors.contains_key(&key) || b.vias.contains_key(&key))
+                        && args.iter().all(|a| go(b, a))
+                }
+                _ => true,
+            }
+        }
+        args.iter().all(|a| go(&self.builders, a))
+    }
+
     /// One trial's wall-clock limit (its interpreter config's timeout).
     pub(crate) fn trial_timeout(&self) -> std::time::Duration {
         self.config.timeout
@@ -193,12 +226,7 @@ impl Harness {
         cfg.timeout = cfg
             .timeout
             .min(deadline.saturating_duration_since(Instant::now()));
-        let builders = &self.builders;
-        let build = |b: &mut Inputs| {
-            args.iter()
-                .map(|a| word(b, builders, a))
-                .collect::<Result<Vec<_>, Fault>>()
-        };
+        let build = |inputs: &mut Inputs| build_all(inputs, &self.builders, args);
         let (r, _heap) = run_applied(
             &self.prog,
             &mut CapturedIo::with_limit(0),
@@ -228,36 +256,90 @@ impl Harness {
     }
 }
 
-/// `v` as an owned word in `b`'s heap, with constructors numbered by the program's table, and a
-/// generate-via value built by calling its function on its representation (A2).
-pub(crate) fn word(b: &mut Inputs, builders: &Builders, v: &Val) -> Result<Word, Fault> {
-    let each = |b: &mut Inputs, xs: &[Val]| -> Result<Vec<Word>, Fault> {
-        xs.iter().map(|x| word(b, builders, x)).collect()
-    };
+/// The property's inputs `args` as owned words, built in `inputs`' heap. On a fault, the
+/// words built so far are released first.
+pub(crate) fn build_all(
+    inputs: &mut Inputs,
+    builders: &Builders,
+    args: &[Val],
+) -> Result<Vec<Word>, Fault> {
+    let mut out = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        match word(inputs, builders, i, a) {
+            Ok(w) => out.push(w),
+            Err(f) => return Err(release(inputs, &out, f)),
+        }
+    }
+    Ok(out)
+}
+
+/// `f`, after releasing the owned words `ws` (or the release's own fault).
+fn release(inputs: &mut Inputs, ws: &[Word], f: Fault) -> Fault {
+    for &w in ws {
+        if let Err(g) = inputs.heap().dec(w) {
+            return g;
+        }
+    }
+    f
+}
+
+/// The words of `xs`, part of input `input`: all of them, or a fault with none left over.
+fn words(
+    inputs: &mut Inputs,
+    builders: &Builders,
+    input: usize,
+    xs: &[Val],
+) -> Result<Vec<Word>, Fault> {
+    let mut out = Vec::with_capacity(xs.len());
+    for x in xs {
+        match word(inputs, builders, input, x) {
+            Ok(w) => out.push(w),
+            Err(f) => return Err(release(inputs, &out, f)),
+        }
+    }
+    Ok(out)
+}
+
+/// `v` (part of input `input`, counted from 0) as an owned word in `inputs`' heap, with
+/// constructors numbered by the program's table, and a generate-via value built by calling its
+/// function on its representation (A2). A fault inside that function says which input it was
+/// building.
+fn word(inputs: &mut Inputs, builders: &Builders, input: usize, v: &Val) -> Result<Word, Fault> {
     Ok(match v {
         Val::Unit => Word::UNIT,
         Val::Bool(x) => Word::bool(*x),
         Val::Int(n) => Word::int(*n),
         Val::Char(c) => Word::char(*c),
-        Val::Float(x) => b.heap().alloc(Obj::Float(*x)),
-        Val::Str(s) => b.heap().alloc(Obj::Str(s.clone())),
-        Val::Bytes(x) => b.heap().alloc(Obj::Bytes(x.clone())),
+        Val::Float(x) => inputs.heap().alloc(Obj::Float(*x)),
+        Val::Str(s) => inputs.heap().alloc(Obj::Str(s.clone())),
+        Val::Bytes(x) => inputs.heap().alloc(Obj::Bytes(x.clone())),
         Val::Array(xs) => {
-            let ws = each(b, xs)?;
-            b.heap().alloc(Obj::Array(ws))
+            let ws = words(inputs, builders, input, xs)?;
+            inputs.heap().alloc(Obj::Array(ws))
         }
         Val::Ctor { ty, name, args } => {
             let key = (*ty, name.clone());
-            if let Some(&id) = builders.ctors.get(&key) {
+            if let Some(&fun) = builders.vias.get(&key) {
+                let [r] = args.as_slice() else {
+                    return Err(Fault::internal(format!(
+                        "generate-via `{name}` takes one argument, got {}",
+                        args.len()
+                    )));
+                };
+                let r = word(inputs, builders, input, r)?;
+                inputs.apply(fun, r).map_err(|mut f| {
+                    // Verdicts go by the code, which stays.
+                    f.message =
+                        format!("building input {} with `{name}`: {}", input + 1, f.message);
+                    f
+                })?
+            } else if let Some(&id) = builders.ctors.get(&key) {
                 if args.is_empty() {
                     Word::ctor(id)
                 } else {
-                    let fields = each(b, args)?;
-                    b.heap().alloc(Obj::Ctor { tag: id, fields })
+                    let fields = words(inputs, builders, input, args)?;
+                    inputs.heap().alloc(Obj::Ctor { tag: id, fields })
                 }
-            } else if let (Some(&fun), [r]) = (builders.vias.get(&key), args.as_slice()) {
-                let r = word(b, builders, r)?;
-                b.apply(fun, r)?
             } else {
                 return Err(Fault::internal(format!(
                     "constructor `{name}` is not in the program"
@@ -284,7 +366,7 @@ mod tests {
             halt: Some(halt.clone()),
             ..Config::default()
         };
-        let h = Harness::new(&cb, &cx, p.member, None, &[], &config).unwrap();
+        let h = Harness::new(&cb, &cx, p.member, None, &Extra::default(), &config).unwrap();
         let later = Instant::now() + Duration::from_secs(60);
         // A failing input: `false` while the halt is not requested.
         assert_eq!(h.run(&[Val::Int(99)], later), Trial::Fail(None));
@@ -292,5 +374,120 @@ mod tests {
         assert!(
             matches!(h.run(&[Val::Int(99)], later), Trial::Budget(f) if f.starts_with("eval.cancelled")),
         );
+    }
+
+    /// A law over `m.Bag` (built by `m.mk`), with a twin `a.Bag` whose `a.mk` adds one.
+    fn twins() -> (Codebase, MemberRef) {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(
+            "(namespace m)
+(def mk (fn (n) (Bag n)))
+(def val (fn (x) (match x ((Bag n) n))))
+(data Bag (opaque) (generate-via mk) (Bag Int))
+(law pos (fn (x) (>= (val x) 0)))",
+        )
+        .unwrap();
+        cb.define(
+            "(namespace a)\n(def mk (fn (n) (Bag (+ n 1))))\n(data Bag (opaque) (generate-via mk) (Bag Int))",
+        )
+        .unwrap();
+        let p = cb.props().unwrap().remove(0);
+        (cb, p.member)
+    }
+
+    fn bag(cx: &EvalContext, name: &str, n: i64) -> Val {
+        Val::Ctor {
+            ty: cx.resolver().data("m.Bag").unwrap(),
+            name: name.into(),
+            args: vec![Val::Int(n)],
+        }
+    }
+
+    /// Twin names (A1.5): every twin's name is generated through the canonical twin's
+    /// generate-via (`a.mk`, as `a` ranks first), so the harness builds through it under either
+    /// name; an input remembered through `m.mk` is no longer one it builds.
+    #[test]
+    fn twin_names_build_through_the_canonical_generate_via() {
+        let (cb, law) = twins();
+        let cx = cb.eval_context().unwrap();
+        let ty = |n: &str| alang_types::Ty::Con(n.into(), vec![]);
+        let extra = crate::run::extra_data(&cx, &[ty("m.Bag"), ty("a.Bag")]);
+        let mut vias = extra.vias.clone();
+        vias.sort();
+        assert_eq!(
+            vias,
+            [
+                ("a.Bag".to_string(), "a.mk".to_string()),
+                ("m.Bag".to_string(), "a.mk".to_string())
+            ]
+        );
+        let h = Harness::new(&cb, &cx, law, None, &extra, &Config::default()).unwrap();
+        // One type, one function: the twins share the key.
+        assert_eq!(h.builders.vias.len(), 1);
+        let later = Instant::now() + Duration::from_secs(60);
+        // `a.mk` adds one.
+        assert_eq!(h.run(&[bag(&cx, "a.mk", -1)], later), Trial::Pass);
+        assert_eq!(h.run(&[bag(&cx, "a.mk", -2)], later), Trial::Fail(None));
+        assert!(h.builds(&[bag(&cx, "a.mk", 0)]));
+        assert!(!h.builds(&[bag(&cx, "m.mk", 0)]));
+        // Wrong arity is named as such.
+        let two = Val::Ctor {
+            ty: cx.resolver().data("m.Bag").unwrap(),
+            name: "a.mk".into(),
+            args: vec![Val::Int(1), Val::Int(2)],
+        };
+        assert_eq!(
+            h.run(&[two], later),
+            Trial::Fail(Some(
+                "internal: generate-via `a.mk` takes one argument, got 2".into()
+            ))
+        );
+    }
+
+    /// A fault while building an input releases every input built before it, and says which
+    /// input it was building.
+    #[test]
+    fn a_builder_fault_releases_the_inputs_built_so_far() {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(
+            "(def deep (fn (n) (if (eq n 0) 0 (+ 1 (deep (- n 1))))))
+(assume-total deep)
+(def mk (fn (s) (Wd (deep (string-length s)))))
+(data Wd (generate-via mk) (Wd Int))
+(law two (fn (a b) (match a ((Wd n) (match b ((Wd m) (eq n m)))))))",
+        )
+        .unwrap();
+        let cx = cb.eval_context().unwrap();
+        let p = cb.props().unwrap().remove(0);
+        let wd = alang_types::Ty::Con("Wd".into(), vec![]);
+        let extra = crate::run::extra_data(&cx, &[wd.clone(), wd]);
+        let config = Config {
+            max_depth: 40,
+            ..Config::default()
+        };
+        let h = Harness::new(&cb, &cx, p.member, None, &extra, &config).unwrap();
+        let w = |s: &str| Val::Ctor {
+            ty: cx.resolver().data("Wd").unwrap(),
+            name: "mk".into(),
+            args: vec![Val::Str(s.into())],
+        };
+        // The first input builds; the second overflows the stack inside `mk`.
+        let args = [w("ab"), w(&"x".repeat(100))];
+        let (r, heap) = run_applied(
+            &h.prog,
+            &mut CapturedIo::with_limit(0),
+            &config,
+            &mut alang_interp::Budget::new(&config),
+            &|inputs: &mut Inputs| build_all(inputs, &h.builders, &args),
+        );
+        let f = r.unwrap_err();
+        assert_eq!(f.code, "eval.stack_overflow", "{f:?}");
+        assert!(
+            f.message.starts_with("building input 2 with `mk`: "),
+            "{}",
+            f.message
+        );
+        assert!(f.unwound, "{f:?}");
+        assert_eq!(heap.live(), 0);
     }
 }

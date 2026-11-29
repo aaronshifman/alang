@@ -236,13 +236,14 @@ pub fn run(
 
 /// Runs `prog`'s entry, then applies its value (a function) to the words `args` builds in the
 /// heap (through `Inputs`, which can also call the program's applied functions), one argument
-/// at a time, since functions are curried. Each argument is an owned
-/// reference, consumed by the call as any `CallClosure` argument is. With no arguments this is
-/// `run`.
+/// at a time, since functions are curried. Each argument is an owned reference, consumed by the
+/// call as any `CallClosure` argument is. With no arguments this is `run`.
 ///
 /// Supply at most the function's arity in arguments: applying a non-closure value gives an
 /// `internal` fault. With fewer, the result is a partial-application closure, which the caller
-/// owns. A fault from the `args` builder is blamed on `expr`.
+/// owns. A builder that fails releases what it built first; its fault is blamed on `expr`
+/// (or located inside the applied call it came from), and, unless it ends the run, everything
+/// else is released too (`unwound`).
 pub fn run_applied(
     prog: &Program,
     io: &mut dyn Io,
@@ -267,7 +268,8 @@ impl Inputs<'_, '_, '_, '_> {
     }
 
     /// Applies `fun` (a `Program.applied` function) to `arg` (owned); the result is owned. A
-    /// fault inside is located there; the builder returns it, which ends the run.
+    /// fault inside is located there, and its frames are released. The builder returns it,
+    /// after releasing what it built: the run then ends with it, everything else released.
     pub fn apply(&mut self, fun: FunId, arg: Word) -> Result<Word, Fault> {
         self.m.call_nested(fun, arg)
     }
@@ -711,7 +713,25 @@ impl<'p> Machine<'p, '_, '_> {
         };
         let args = match args(&mut Inputs { m: self }) {
             Ok(a) => a,
-            Err(f) => return Err(self.report(h, f)),
+            Err(f) => {
+                let mut f = self.report(h, f);
+                if f.ends_run() {
+                    return Err(f);
+                }
+                // The builder released what it built (an applied call unwound its own frames):
+                // release the entry's value and the rest, as `drive` does for a fault that
+                // unwound the entry.
+                let rest = self
+                    .heap
+                    .dec(v)
+                    .and_then(|()| self.release_globals())
+                    .and_then(|()| self.abandon_conts());
+                if let Err(g) = rest {
+                    return Err(self.report(h, g));
+                }
+                f.unwound = true;
+                return Err(f);
+            }
         };
         for (i, &a) in args.iter().enumerate() {
             if H::ACTIVE {

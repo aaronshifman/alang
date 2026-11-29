@@ -15,7 +15,7 @@ use crate::deepen::{Deepened, deepen};
 use crate::enumerate::Enumerator;
 use crate::evidence::Evidence;
 use crate::generate::{Gen, data_names};
-use crate::harness::{Harness, Trial};
+use crate::harness::{Extra, Harness, Trial};
 use crate::order::callee_first;
 use crate::precondition::preconditions;
 use crate::proofcache::{self, Row};
@@ -1034,19 +1034,29 @@ pub(crate) fn param_types(
     ))
 }
 
-/// The data groups a harness for inputs of types `tys` is lowered with, so that every
-/// constructor an input can hold is in the program.
-pub(crate) fn extra_data(cx: &EvalContext, tys: &[Ty]) -> Vec<Hash> {
+/// What a harness for inputs of types `tys` is lowered with: the data groups, so that every
+/// constructor an input can hold is in the program, and the generate-via types an input is
+/// built through, with their functions (A2).
+pub(crate) fn extra_data(cx: &EvalContext, tys: &[Ty]) -> Extra {
     let mut names = BTreeSet::new();
     for t in tys {
         data_names(cx.env(), t, &mut names);
     }
-    names
+    let data = names
         .iter()
         .filter_map(|n| cx.resolver().data(n).map(|(h, _)| h))
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect()
+        .collect();
+    // A twin's generate-via is the canonical twin's (A1.5), so these names cover every twin.
+    let vias = names
+        .iter()
+        .filter_map(|n| {
+            let c = cx.env().data(n)?.via_ctor.as_deref()?;
+            Some((n.clone(), c.name.clone()))
+        })
+        .collect();
+    Extra { data, vias }
 }
 
 /// The trials a full check of a property with inputs `tys` runs. A property without real
@@ -1063,7 +1073,7 @@ fn trials_for(tys: &[Ty], cfg: &CheckConfig) -> u32 {
 /// inputs need, the interpreter limits it was lowered with, and its harness.
 pub(crate) struct Lowered {
     pub(crate) tys: Vec<Ty>,
-    pub(crate) extra: Vec<Hash>,
+    pub(crate) extra: Extra,
     pub(crate) config: Config,
     pub(crate) harness: Harness,
 }
@@ -1190,7 +1200,9 @@ fn sample(
         .counterexamples(p.member)?
         .iter()
         .filter_map(|s| args_from_json(s))
-        .filter(|a| a.len() == tys.len())
+        // An input built through a generate-via that is no longer the type's (a twin now
+        // ranks first, A1.5) is stale: the type is generated another way now.
+        .filter(|a| a.len() == tys.len() && harness.builds(a))
     {
         if stopped(deadline, &cfg.trial) {
             return Ok(unchecked());

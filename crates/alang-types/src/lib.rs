@@ -44,7 +44,7 @@ pub use program::{
     Checked, CheckedDef, ViaChecks, Watched, check_expr, check_expr_at, check_expr_watching,
     check_program, check_program_watching, check_program_with,
 };
-pub use property::{Sizes, ctor_fields, generatable, ints, property_params};
+pub use property::{Sizes, ctor_fields, generatable, ints, no_generate_via_hint, property_params};
 pub use refines::{Position, Refined, elaborate_refines};
 pub use suggest::{edit_distance, suggest};
 pub use ty::{

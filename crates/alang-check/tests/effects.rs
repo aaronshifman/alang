@@ -25,7 +25,7 @@ fn run(c: &mut Codebase, scope: Scope) -> Vec<alang_check::CheckResult> {
 #[test]
 fn an_async_property_runs_deterministically() {
     let mut c = Codebase::open_in_memory().unwrap();
-    c.define("(law conc (fn (x) (eq (scope (fn (s) (await (spawn s (fn () (+ x 1)))))) (+ x 1))))")
+    c.define("(law conc (fn (x) (eq (scope (fn (s) (await (spawn (fn () (+ x 1)) s)))) (+ x 1))))")
         .unwrap();
     let a = run(&mut c, Scope::Named("conc".into()));
     assert_eq!(a[0].status, Status::Passed, "{a:?}");

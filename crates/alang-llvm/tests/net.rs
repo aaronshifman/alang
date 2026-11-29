@@ -351,7 +351,7 @@ fn echo_with_half_close() {
         return;
     }
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write #x\"68656c6c6f\" c))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn (fn () (echo-one l)) s)) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write #x\"68656c6c6f\" c))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
     );
     assert_eq!(out, "(Ok #x\"68656c6c6f\")\n");
 }
@@ -362,7 +362,7 @@ fn a_peer_close_reads_as_eof() {
         return;
     }
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (match (tcp-accept l) ((Ok c) (tcp-close c)) ((Err e) unit))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (tcp-read 10 c))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn (fn () (match (tcp-accept l) ((Ok c) (tcp-close c)) ((Err e) unit))) s)) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (tcp-read 10 c))))",
     );
     assert_eq!(out, "(Ok #x\"\")\n");
 }
@@ -375,7 +375,7 @@ fn a_large_write_parks_and_keeps_its_progress() {
     // 16 MiB is more than a loopback socket buffers (Linux autotunes them to several MiB), so the
     // write parks part-way.
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (count-all (ok (tcp-accept l)) 0)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write (dbl #x\"61\" 24) c))) (h (ok (tcp-shutdown c)))) (await t))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn (fn () (count-all (ok (tcp-accept l)) 0)) s)) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write (dbl #x\"61\" 24) c))) (h (ok (tcp-shutdown c)))) (await t))))",
     );
     assert_eq!(out, "(Ok 16777216)\n");
 }
@@ -435,8 +435,8 @@ fn echo_server_and_client_agree() {
     }
     let out = same_output(&format!(
         "{ECHO}(def main (fn () (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (p (port-of l)) \
-          (rs (scope (fn (s) (let ((srv (spawn s (fn () (serve-n l 3)))) \
-            (a (spawn s (fn () (client p 1)))) (b (spawn s (fn () (client p 2)))) (c (spawn s (fn () (client p 3)))) \
+          (rs (scope (fn (s) (let ((srv (spawn (fn () (serve-n l 3)) s)) \
+            (a (spawn (fn () (client p 1)) s)) (b (spawn (fn () (client p 2)) s)) (c (spawn (fn () (client p 3)) s)) \
             (ra (await a)) (rb (await b)) (rc (await c))) \
             (Pair (+ (if (> ra 0) 1 0) (+ (if (> rb 0) 1 0) (if (> rc 0) 1 0))) (+ ra (+ rb rc)))))))) \
           (println (show rs)))))"
@@ -600,7 +600,7 @@ fn a_second_reader_is_busy_but_a_writer_is_not() {
         return;
     }
     let out = shown(&format!(
-        "(scope (fn (s) (let ({PAIR} (a (spawn s (fn () (tcp-read 10 sc)))) (u (sleep 50)) (b (tcp-read 10 sc)) (w (tcp-write #x\"02\" sc)) (x (ok (tcp-write #x\"01\" c)))) (Pair b (Pair w (await a))))))"
+        "(scope (fn (s) (let ({PAIR} (a (spawn (fn () (tcp-read 10 sc)) s)) (u (sleep 50)) (b (tcp-read 10 sc)) (w (tcp-write #x\"02\" sc)) (x (ok (tcp-write #x\"01\" c)))) (Pair b (Pair w (await a))))))"
     ));
     assert_eq!(out, "(Pair (Err (Busy)) (Pair (Ok unit) (Ok #x\"01\")))\n");
 }
@@ -611,7 +611,7 @@ fn a_second_accepter_is_busy() {
         return;
     }
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (spawn s (fn () (match (tcp-accept l) ((Ok c) true) ((Err e) false))))) (u (sleep 50)) (b (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (Pair b (await a)))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (spawn (fn () (match (tcp-accept l) ((Ok c) true) ((Err e) false))) s)) (u (sleep 50)) (b (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) (Pair b (await a)))))",
     );
     assert_eq!(out, "(Pair \"(Busy)\" true)\n");
 }
@@ -622,7 +622,7 @@ fn closing_under_a_parked_read_says_closed() {
         return;
     }
     let out = shown(&format!(
-        "(scope (fn (s) (let ({PAIR} (a (spawn s (fn () (tcp-read 10 sc)))) (u (sleep 50)) (x (tcp-close sc)) (r (await a)) (w (tcp-write #x\"01\" sc)) (v (tcp-close c))) (Pair r w))))"
+        "(scope (fn (s) (let ({PAIR} (a (spawn (fn () (tcp-read 10 sc)) s)) (u (sleep 50)) (x (tcp-close sc)) (r (await a)) (w (tcp-write #x\"01\" sc)) (v (tcp-close c))) (Pair r w))))"
     ));
     assert_eq!(out, "(Pair (Err (Closed)) (Err (Closed)))\n");
 }
@@ -633,7 +633,7 @@ fn closing_under_a_parked_accept_says_closed() {
         return;
     }
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (spawn s (fn () (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e)))))) (u (sleep 50)) (x (listener-close l)) (r (await a)) (b (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e))))) (Pair r b))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (a (spawn (fn () (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e)))) s)) (u (sleep 50)) (x (listener-close l)) (r (await a)) (b (match (tcp-accept l) ((Ok c) \"accepted\") ((Err e) (show e))))) (Pair r b))))",
     );
     assert_eq!(out, "(Pair \"(Closed)\" \"(Closed)\")\n");
 }
@@ -645,7 +645,7 @@ fn closing_under_a_parked_write_says_closed() {
     }
     // Nobody reads c1, so a 32 MiB write parks; the second conn shows the listener still works.
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (srv (spawn s (fn () (let ((s1 (ok (tcp-accept l))) (s2 (ok (tcp-accept l))) (r (read-all s2 #x\"\")) (z (tcp-close s1))) r)))) (c1 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (big (dbl #x\"61\" 25)) (b (spawn s (fn () (let ((u (sleep 50))) (tcp-close c1))))) (r (tcp-write big c1)) (c2 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (tcp-write #x\"02\" c2)) (h (tcp-shutdown c2)) (got (await srv))) (Pair r (Pair w got)))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (srv (spawn (fn () (let ((s1 (ok (tcp-accept l))) (s2 (ok (tcp-accept l))) (r (read-all s2 #x\"\")) (z (tcp-close s1))) r)) s)) (c1 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (big (dbl #x\"61\" 25)) (b (spawn (fn () (let ((u (sleep 50))) (tcp-close c1))) s)) (r (tcp-write big c1)) (c2 (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (tcp-write #x\"02\" c2)) (h (tcp-shutdown c2)) (got (await srv))) (Pair r (Pair w got)))))",
     );
     assert_eq!(
         out,
@@ -683,7 +683,7 @@ fn cancelling_a_parked_write_leaves_the_conn_usable() {
     // The reader starts only after the cancelled write (the chan), so the write parks. Some of
     // it was sent; the next write's byte arrives last.
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (big (dbl #x\"61\" 25)) (r (timeout 200 (fn () (tcp-write big c)))) (q (send go unit)) (w (tcp-write #x\"02\" c)) (h (tcp-shutdown c)) (n (await t))) (Pair r (Pair w (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0))))))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (t (spawn (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))) s)) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (big (dbl #x\"61\" 25)) (r (timeout 200 (fn () (tcp-write big c)))) (q (send unit go)) (w (tcp-write #x\"02\" c)) (h (tcp-shutdown c)) (n (await t))) (Pair r (Pair w (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0))))))))",
     );
     assert_eq!(out, "(Pair (None) (Pair (Ok unit) (Pair true 2)))\n");
 }
@@ -705,7 +705,7 @@ fn a_write_holds_its_slot_until_it_returns() {
         return;
     }
     let out = same_output(&format!(
-        "{ECHO}{WRITERS}(def main (fn () (println (show (scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (big (dbl #x\"61\" 25)) (bm (bytes-from-array (array-new 16 98))) (exp (bytes-append big bm)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l)))) (slow-check sc exp 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (b (spawn s (fn () (let ((u (sleep 50))) (retry-write c bm 0))))) (a (tcp-write big c)) (r (await b)) (h (tcp-shutdown c)) (n (await t))) (Pair a (Pair (match r ((Pair k x) (Pair (> k 0) x))) (eq n (bytes-length exp)))))))))))"
+        "{ECHO}{WRITERS}(def main (fn () (println (show (scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (big (dbl #x\"61\" 25)) (bm (bytes-from-array (array-new 16 98))) (exp (bytes-append big bm)) (t (spawn (fn () (let ((sc (ok (tcp-accept l)))) (slow-check sc exp 0))) s)) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (b (spawn (fn () (let ((u (sleep 50))) (retry-write c bm 0))) s)) (a (tcp-write big c)) (r (await b)) (h (tcp-shutdown c)) (n (await t))) (Pair a (Pair (match r ((Pair k x) (Pair (> k 0) x))) (eq n (bytes-length exp)))))))))))"
     ));
     assert_eq!(out, "(Pair (Ok unit) (Pair (Pair true \"ok\") true))\n");
 }
@@ -717,7 +717,7 @@ fn cancelling_a_write_frees_its_slot() {
         return;
     }
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (big (dbl #x\"61\" 25)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (spawn s (fn () (timeout 200 (fn () (tcp-write big c)))))) (u (sleep 50)) (b1 (tcp-write #x\"02\" c)) (ra (await a)) (q (send go unit)) (b2 (tcp-write #x\"02\" c)) (h (tcp-shutdown c)) (n (await t))) (Pair b1 (Pair ra (Pair b2 (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0)))))))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (big (dbl #x\"61\" 25)) (t (spawn (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))) s)) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (spawn (fn () (timeout 200 (fn () (tcp-write big c)))) s)) (u (sleep 50)) (b1 (tcp-write #x\"02\" c)) (ra (await a)) (q (send unit go)) (b2 (tcp-write #x\"02\" c)) (h (tcp-shutdown c)) (n (await t))) (Pair b1 (Pair ra (Pair b2 (match n ((Ok (Pair k x)) (Pair (> k 1) x)) ((Err e) (Pair false 0)))))))))",
     );
     assert_eq!(
         out,
@@ -734,7 +734,7 @@ fn shutting_down_under_a_parked_write_resets_it() {
         return;
     }
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (big (dbl #x\"61\" 25)) (t (spawn s (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (spawn s (fn () (timeout 3000 (fn () (tcp-write big c)))))) (u (sleep 50)) (h (tcp-shutdown c)) (q (send go unit)) (ra (await a)) (n (await t))) (Pair h (Pair ra (match n ((Ok (Pair k x)) (> k 0)) ((Err e) false)))))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (go (chan 1)) (big (dbl #x\"61\" 25)) (t (spawn (fn () (let ((sc (ok (tcp-accept l))) (g (recv go))) (count-last sc 0 0))) s)) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (a (spawn (fn () (timeout 3000 (fn () (tcp-write big c)))) s)) (u (sleep 50)) (h (tcp-shutdown c)) (q (send unit go)) (ra (await a)) (n (await t))) (Pair h (Pair ra (match n ((Ok (Pair k x)) (> k 0)) ((Err e) false)))))))",
     );
     assert_eq!(out, "(Pair (Ok unit) (Pair (Some (Err (Reset))) true))\n");
 }
@@ -745,7 +745,7 @@ fn a_dropped_conn_reads_as_eof() {
         return;
     }
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (let ((c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) unit)))) (sc (ok (tcp-accept l)))) (tcp-read 10 sc))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn (fn () (let ((c (ok (tcp-connect \"127.0.0.1\" (port-of l))))) unit)) s)) (sc (ok (tcp-accept l)))) (tcp-read 10 sc))))",
     );
     assert_eq!(out, "(Ok #x\"\")\n");
 }
@@ -773,7 +773,7 @@ fn writing_to_a_closed_peer_is_reset() {
         return;
     }
     let out = shown(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (tcp-close (ok (tcp-accept l)))))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (u (sleep 50)) (big (dbl #x\"61\" 20))) (wloop c big))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn (fn () (tcp-close (ok (tcp-accept l)))) s)) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (u (sleep 50)) (big (dbl #x\"61\" 20))) (wloop c big))))",
     );
     assert_eq!(out, "\"(Reset)\"\n");
 }

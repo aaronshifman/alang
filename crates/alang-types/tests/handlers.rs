@@ -708,13 +708,13 @@ fn a_caf_with_a_handle_conflict_reports_only_the_conflict() {
 #[test]
 fn a_spawned_thunk_may_not_perform_a_user_effect() {
     let e = errors(&format!(
-        "{ASK}(def f (fn () (scope (fn (s) (await (spawn s (fn () (ask))))))))"
+        "{ASK}(def f (fn () (scope (fn (s) (await (spawn (fn () (ask)) s))))))"
     ));
     assert_eq!(e[0].0, "type.unhandled_effect");
     // Handling inside the thunk is fine.
     assert_eq!(
         types(&format!(
-            "{ASK}(def f (fn () (scope (fn (s) (await (spawn s (fn () (handle (ask) (ask (k) (k 1))))))))))"
+            "{ASK}(def f (fn () (scope (fn (s) (await (spawn (fn () (handle (ask) (ask (k) (k 1)))) s))))))"
         )),
         pairs(&[("f", "(-> Unit (! [exn async] Int))")])
     );
@@ -724,7 +724,7 @@ fn a_spawned_thunk_may_not_perform_a_user_effect() {
 fn the_task_row_flag_survives_polymorphism() {
     // `go` passes its thunk to spawn; calling it with a performing thunk is refused.
     let e = errors(&format!(
-        "{ASK}(def go (fn (s f) (spawn s f)))\n\
+        "{ASK}(def go (fn (s f) (spawn f s)))\n\
                              (def bad (fn () (scope (fn (s) (await (go s (fn () (ask))))))))"
     ));
     assert_eq!(e[0].0, "type.unhandled_effect");
@@ -761,7 +761,7 @@ fn scope_and_with_mutex_run_on_the_current_task() {
 fn an_annotated_task_row_is_flagged_by_the_body() {
     assert_eq!(
         errors(&format!("{ASK}(def go : (forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))\n\
-                           (fn (s f) (spawn s f)))\n\
+                           (fn (s f) (spawn f s)))\n\
                          (def bad (fn () (scope (fn (s) (await (go s (fn () (ask))))))))"))[0].0,
         "type.unhandled_effect"
     );
@@ -771,7 +771,7 @@ fn an_annotated_task_row_is_flagged_by_the_body() {
 fn a_pure_thunk_may_start_a_task_under_a_handler() {
     // The thunk's row is linked to the call's, not shared with it (H23).
     for call in [
-        "(scope (fn (s) (await (spawn s (fn () 1)))))",
+        "(scope (fn (s) (await (spawn (fn () 1) s))))",
         "(timeout 10 (fn () 1))",
         "(race (fn () 1) (fn () 2))",
     ] {
@@ -785,7 +785,7 @@ fn a_pure_thunk_may_start_a_task_under_a_handler() {
 fn a_wrapper_shares_its_thunk_row_with_its_callers() {
     // Links never reach a scheme (H24): a wrapper's thunk row is its call's row, as in V3, so
     // it can't be called where a user effect is in scope, even with a pure thunk.
-    let go = "(def go (fn (s f) (spawn s f)))\n";
+    let go = "(def go (fn (s f) (spawn f s)))\n";
     assert_eq!(
         types(go),
         pairs(&[(
@@ -809,12 +809,12 @@ fn a_wrapper_shares_its_thunk_row_with_its_callers() {
 #[test]
 fn a_thunks_builtin_effects_reach_the_caller() {
     assert_eq!(
-        types("(def f (fn () (scope (fn (s) (await (spawn s (fn () (println \"hi\"))))))))"),
+        types("(def f (fn () (scope (fn (s) (await (spawn (fn () (println \"hi\")) s))))))"),
         pairs(&[("f", "(-> Unit (! [io exn async] Unit))")])
     );
     assert_eq!(
         errors(
-            "(def f : (-> Unit (! [exn async] Unit)) (fn () (scope (fn (s) (await (spawn s (fn () (println \"hi\"))))))))"
+            "(def f : (-> Unit (! [exn async] Unit)) (fn () (scope (fn (s) (await (spawn (fn () (println \"hi\")) s))))))"
         )[0]
         .0,
         "type.effect_mismatch"
@@ -825,7 +825,7 @@ fn a_thunks_builtin_effects_reach_the_caller() {
 fn an_annotated_wrapper_behaves_as_an_inferred_one() {
     let src = format!(
         "{ASK}(def go : (forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))\n\
-           (fn (s f) (spawn s f)))\n\
+           (fn (s f) (spawn f s)))\n\
          (def f (fn () (handle (+ (ask) (scope (fn (s) (await (go s (fn () 1)))))) (ask (k) (k 1)))))"
     );
     let hint = hint_of(&src, "type.unhandled_effect");
@@ -841,20 +841,20 @@ fn an_annotated_wrapper_behaves_as_an_inferred_one() {
 fn a_link_never_loses_a_thunks_effects() {
     let cases = [
         // The link's call row is generalized (a local wrapper) while the thunk row is outer.
-        "(def outer (fn (s t) (let ((go (fn (u) (spawn s t)))) (go unit))))\n\
+        "(def outer (fn (s t) (let ((go (fn (u) (spawn t s)))) (go unit))))\n\
          (def use : (-> Scope (! [exn async] (Task Unit))) (fn (s) (outer s (fn () (println \"x\")))))",
         // The call row is closed by an annotation while the thunk row is quantified.
         "(def run-pure : (forall (y) (-> (-> Int (! [exn async] y)) (! [exn async] y))) (fn (g) (g 0)))\n\
-         (def go (fn (s f) (run-pure (fn (u) (spawn s f)))))\n\
+         (def go (fn (s f) (run-pure (fn (u) (spawn f s)))))\n\
          (def leak (fn () (scope (fn (s) (await (go s (fn () (println \"hi\"))))))))",
         // A local wrapper generalizes the call row and the thunk row together.
-        "(def f (fn (s h) (let ((go (fn (t) (let ((u (h))) (spawn s t))))) (go (fn () (println \"x\"))))))\n\
+        "(def f (fn (s h) (let ((go (fn (t) (let ((u (h))) (spawn t s))))) (go (fn () (println \"x\"))))))\n\
          (def g : (-> Scope (! [exn async] (Task Unit))) (fn (s) (f s (fn () unit))))",
         // Two links from one thunk row.
-        "(def go (fn (s f) (let ((x (spawn s f))) (fn () (spawn s f)))))\n\
+        "(def go (fn (s f) (let ((x (spawn f s))) (fn () (spawn f s)))))\n\
          (def use : (-> Scope (! [io exn async] (-> Unit (! [exn async] (Task Unit))))) (fn (s) (go s (fn () (println \"x\")))))",
         // A recursive group.
-        "(def go (fn (s f n) (if (eq n 0) (spawn s f) (let ((z (user s f))) (spawn s f)))))\n\
+        "(def go (fn (s f n) (if (eq n 0) (spawn f s) (let ((z (user s f))) (spawn f s)))))\n\
          (def user (fn (s t) (the (-> Unit (! [exn async div] (Task Int))) (fn () (go s t 0)))))\n\
          (def bad : (-> Scope (! [exn async div] (Task Int))) (fn (s) (go s (fn () (let ((u (println \"x\"))) 1)) 0)))",
     ];
@@ -873,14 +873,14 @@ fn a_task_row_found_late_reaches_uses_in_the_same_group() {
     // `bad` is checked before `go`'s body flags `e`: the group's fixpoint catches it.
     let e = errors(&format!(
         "{ASK}(def go : (forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async div | e] (Task a))))\n\
-           (fn (s f) (let ((u bad)) (spawn s f))))\n\
+           (fn (s f) (let ((u bad)) (spawn f s))))\n\
          (def bad (fn () (scope (fn (s) (await (go s (fn () (ask))))))))"
     ));
     assert_eq!(e[0].0, "type.unhandled_effect");
     // A local wrapper flags its quantified row when generalized.
     assert_eq!(
         errors(&format!(
-            "{ASK}(def f (fn () (scope (fn (s) (let ((go (fn (t) (spawn s t)))) (await (go (fn () (ask)))))))))"
+            "{ASK}(def f (fn () (scope (fn (s) (let ((go (fn (t) (spawn t s)))) (await (go (fn () (ask)))))))))"
         ))[0]
         .0,
         "type.unhandled_effect"
@@ -915,7 +915,7 @@ fn a_wrappers_callers_are_not_task_rows() {
     // Sharing makes `go`'s thunk row `use`'s latent row, but it occurs in no argument of
     // `use`, so the flag stops there (H24) and doesn't reach every transitive caller.
     let src = format!(
-        "{ASK}(def go (fn (s f) (spawn s f)))\n\
+        "{ASK}(def go (fn (s f) (spawn f s)))\n\
          (def use (fn (s) (go s (fn () 1))))\n\
          (def use2 (fn (s) (use s)))\n\
          (def ok (fn () (handle (+ (ask) (scope (fn (s) (let ((t (use2 s))) 0)))) (ask (k) (k 1)))))"
@@ -936,7 +936,7 @@ fn a_wrappers_callers_are_not_task_rows() {
     assert!(task_rows("use2").is_empty());
     // A local wrapper inside a function called under a handle.
     types(&format!(
-        "{ASK}(def f (fn (s) (let ((go (fn (t) (spawn s t)))) (go (fn () 1)))))\n\
+        "{ASK}(def f (fn (s) (let ((go (fn (t) (spawn t s)))) (go (fn () 1)))))\n\
          (def ok (fn () (handle (+ (ask) (scope (fn (s) (let ((t (f s))) 0)))) (ask (k) (k 1)))))"
     ));
 }
@@ -945,7 +945,7 @@ fn a_wrappers_callers_are_not_task_rows() {
 fn a_task_row_inside_a_data_argument_keeps_its_flag() {
     let e = errors(&format!(
         "{ASK}(data (Sink e) (Sink (-> (-> Unit (! e Int)) (! [exn async | e] (Task Int)))))\n\
-         (def mk (fn (s) (Sink (fn (t) (spawn s t)))))\n\
+         (def mk (fn (s) (Sink (fn (t) (spawn t s)))))\n\
          (def bad (fn (s) (handle (match (mk s) ((Sink g) (let ((t (g (fn () (ask))))) 0))) (ask (k) (k 1)))))"
     ));
     assert!(e.iter().any(|(c, _)| c == "type.unhandled_effect"), "{e:?}");

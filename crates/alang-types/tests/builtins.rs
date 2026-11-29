@@ -78,6 +78,6 @@ fn concurrency_builtins_flag_their_boundary_variables() {
     assert_eq!(flags("await"), [("a".into(), false)]);
     assert_eq!(
         builtin_type("spawn"),
-        "(forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))"
+        "(forall (a e) (-> (-> Unit (! e a)) Scope (! [exn async | e] (Task a))))"
     );
 }

@@ -272,7 +272,7 @@ fn exn_div_and_async_are_allowed_in_properties() {
         "(law divides (fn (x) (eq (/ x 1) x)))\n\
          (def down (fn (n) (if (< n 1) 0 (down (- n 1)))))\n\
          (law loops (fn (x) (eq (down 3) 0)))\n\
-         (law conc (fn (x) (eq (scope (fn (s) (await (spawn s (fn () x))))) x)))",
+         (law conc (fn (x) (eq (scope (fn (s) (await (spawn (fn () x) s)))) x)))",
     )
     .unwrap();
 }
@@ -589,7 +589,7 @@ fn a_global_mutex_is_shared_state() {
     c.define("(def lock : (Mutex Int) (mutex 0))").unwrap();
     let d = define_err(
         &mut c,
-        "(law locked (fn (x) (eq (with-mutex lock (fn (v) (Pair (+ v x) v))) (with-mutex lock (fn (v) (Pair v v))))))",
+        "(law locked (fn (x) (eq (with-mutex (fn (v) (Pair (+ v x) v)) lock) (with-mutex (fn (v) (Pair v v)) lock))))",
     );
     assert_eq!(d.code, "spec.effectful_property");
     assert!(d.message.contains("`lock`"), "{}", d.message);

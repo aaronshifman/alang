@@ -152,7 +152,7 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// `(spawn s f)`.
+    /// `(spawn f s)`.
     pub(crate) fn spawn(&mut self, s: Word, f: Word) -> Result<Word, Fault> {
         let g = self.group_of(s)?;
         if !self.groups[g as usize].open {
@@ -397,7 +397,7 @@ impl Machine<'_, '_, '_> {
         }))))
     }
 
-    /// `(send c v)`: waits while the buffer is full and nobody waits to receive (R7).
+    /// `(send v c)`: waits while the buffer is full and nobody waits to receive (R7).
     pub(crate) fn send(&mut self, c: Word, v: Word) -> Result<PrimResult, Fault> {
         if self.heap.mutable_reachable(v) {
             return Err(not_sendable("the value sent on a channel"));
@@ -466,7 +466,7 @@ impl Machine<'_, '_, '_> {
         Ok(self.heap.alloc(Obj::Mutex(v)))
     }
 
-    /// `(with-mutex m f)`: calls `f` on the contents (a shared reference; R6). In M:1 the lock
+    /// `(with-mutex f m)`: calls `f` on the contents (a shared reference; R6). In M:1 the lock
     /// never blocks: its holder cannot yield, so no other task runs meanwhile.
     pub(crate) fn with_mutex(&mut self, dst: Var, m: Word, f: Word) -> Result<Step, Fault> {
         let v = match self.heap.get(m) {

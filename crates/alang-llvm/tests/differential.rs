@@ -1145,9 +1145,9 @@ fn bytes_are_sendable_heap_values() {
          (def main (fn () (let (\
            (b #x\"00ff\")\
            (c (chan 1))\
-           (u (send c b))\
-           (r (scope (fn (s) (await (spawn s (fn () (recv c)))))))\
-           (t (scope (fn (s) (await (spawn s (fn () (Box b)))))))\
+           (u (send b c))\
+           (r (scope (fn (s) (await (spawn (fn () (recv c)) s)))))\
+           (t (scope (fn (s) (await (spawn (fn () (Box b)) s)))))\
            (a (array-new 3 b))\
            (v (println (show r)))\
            (w (println (show t)))\

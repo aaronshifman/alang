@@ -1,6 +1,6 @@
 (data (List a) (Nil) (Cons a (List a)))
 (def range (fn (i n) (if (>= i n) (Nil) (Cons i (range (+ i 1) n)))))
-(def spawn-all (fn (s f xs) (match xs ((Nil) (Nil)) ((Cons x t) (Cons (spawn s (fn () (f x))) (spawn-all s f t))))))
+(def spawn-all (fn (s f xs) (match xs ((Nil) (Nil)) ((Cons x t) (Cons (spawn (fn () (f x)) s) (spawn-all s f t))))))
 (def await-all (fn (ts) (match ts ((Nil) (Nil)) ((Cons t r) (Cons (await t) (await-all r))))))
 (def sum (fn (xs) (match xs ((Nil) 0) ((Cons x t) (+ x (sum t))))))
 (def fib (fn (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))

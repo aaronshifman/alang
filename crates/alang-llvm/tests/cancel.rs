@@ -23,7 +23,7 @@ fn root_faults_unwind_and_leak_nothing() {
     assert_eq!(m, "error[eval.panic]: boom (in `g`)\n");
     // A fault inside a with-mutex callback unwinds through the runtime frame (no leak).
     faults_alike(
-        "(def main (fn () (let ((m (mutex \"a\")) (x (with-mutex m (fn (s) (Pair s (/ 1 0)))))) unit)))",
+        "(def main (fn () (let ((m (mutex \"a\")) (x (with-mutex (fn (s) (Pair s (/ 1 0))) m))) unit)))",
         "eval.div_by_zero",
     );
     // A CAF whose initializer faults.
@@ -33,7 +33,7 @@ fn root_faults_unwind_and_leak_nothing() {
     );
     // A fault in a scope's body waits for its (uncancelled) children, then reports.
     faults_alike(
-        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (string-append \"a\" \"b\"))))) (panic \"body\")))))) unit)))",
+        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn (fn () (string-append \"a\" \"b\")) s))) (panic \"body\")))))) unit)))",
         "eval.panic",
     );
 }
@@ -46,25 +46,25 @@ fn runtime_frames_release_what_they_hold() {
     }
     // The lock rule faults inside the callback: lock_depth and the mutex are released.
     faults_alike(
-        "(def main (fn () (let ((m (mutex 0)) (x (with-mutex m (fn (n) (Pair n (sleep 1)))))) unit)))",
+        "(def main (fn () (let ((m (mutex 0)) (x (with-mutex (fn (n) (Pair n (sleep 1))) m))) unit)))",
         "mutex.yield_while_locked",
     );
     // The new contents aren't sendable: the pair's parts are released before the fault.
     faults_alike(
-        "(def main (fn () (let ((m (mutex (fn (u) 0))) (x (with-mutex m (fn (g) (let ((r (ref 5))) (Pair (fn (u) (ref-get r)) \"out\")))))) unit)))",
+        "(def main (fn () (let ((m (mutex (fn (u) 0))) (x (with-mutex (fn (g) (let ((r (ref 5))) (Pair (fn (u) (ref-get r)) \"out\"))) m))) unit)))",
         "task.not_sendable",
     );
     // A spawn whose thunk isn't sendable leaves the scope with nothing pending.
     faults_alike(
-        "(def main (fn () (let ((r (ref 1)) (x (scope (fn (s) (spawn s (fn () (ref-get r))))))) unit)))",
+        "(def main (fn () (let ((r (ref 1)) (x (scope (fn (s) (spawn (fn () (ref-get r)) s))))) unit)))",
         "task.not_sendable",
     );
     // An unwound with-mutex releases the mutex: the child the scope waits for can take it. The
     // fault is main's (the interpreter's message, without its hash): the child is cancelled
     // while the scope drains, and neither faults nor deadlocks.
     let m = faults_alike(
-        "(def main (fn () (let ((m (mutex 0)) (x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 20))) \
-           (with-mutex m (fn (n) (Pair n n)))))))) (with-mutex m (fn (n) (Pair n (/ 1 n))))))))) unit)))",
+        "(def main (fn () (let ((m (mutex 0)) (x (scope (fn (s) (let ((t (spawn (fn () (let ((u (sleep 20))) \
+           (with-mutex (fn (n) (Pair n n)) m))) s))) (with-mutex (fn (n) (Pair n (/ 1 n))) m)))))) unit)))",
         "eval.div_by_zero",
     );
     assert_eq!(m, "error[eval.div_by_zero]: division by zero (in `main`)\n");
@@ -72,7 +72,7 @@ fn runtime_frames_release_what_they_hold() {
     // child retrying it is cancelled as the scope drains: main's fault is the one reported.
     let m = faults_alike(
         "(def g (let ((u (sleep 500))) (+ 1 (panic \"init\"))))\n\
-         (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 200))) g))))) g))))) unit)))",
+         (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn (fn () (let ((u (sleep 200))) g)) s))) g))))) unit)))",
         "eval.panic",
     );
     assert_eq!(m, "error[eval.panic]: init (in `g`)\n");
@@ -133,16 +133,16 @@ fn cancel() {
         return;
     }
     faults_alike(
-        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 600000))) 5)))) (u (cancel t))) (await t)))))) unit)))",
+        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn (fn () (let ((u (sleep 600000))) 5)) s)) (u (cancel t))) (await t)))))) unit)))",
         "task.cancelled",
     );
     // A task that never reaches a yield point completes anyway (R16).
     agrees(
-        "(def main (fn () (println (show (scope (fn (s) (let ((t (spawn s (fn () 5))) (u (cancel t))) (await t))))))))",
+        "(def main (fn () (println (show (scope (fn (s) (let ((t (spawn (fn () 5) s)) (u (cancel t))) (await t))))))))",
     );
     // Cancelling a finished task does nothing.
     agrees(
-        "(def main (fn () (println (show (scope (fn (s) (let ((t (spawn s (fn () 5))) (a (await t)) (u (cancel t))) (+ a (await t)))))))))",
+        "(def main (fn () (println (show (scope (fn (s) (let ((t (spawn (fn () 5) s)) (a (await t)) (u (cancel t))) (+ a (await t)))))))))",
     );
 }
 
@@ -154,30 +154,30 @@ fn cancelled_waiters_leave_their_queues() {
     }
     // Once the receiver is gone, a rendezvous send has nobody to hand to: deadlock.
     faults_alike(
-        "(def main (fn () (let ((c (chan 0)) (u (scope (fn (s) (let ((t (spawn s (fn () (recv c)))) (y (sleep 20)) (v (cancel t))) unit)))) (w (send c 1))) unit)))",
+        "(def main (fn () (let ((c (chan 0)) (u (scope (fn (s) (let ((t (spawn (fn () (recv c)) s)) (y (sleep 20)) (v (cancel t))) unit)))) (w (send 1 c))) unit)))",
         "deadlock",
     );
     // The receiver leaves as it is cancelled, not when it next runs: the canceller's own send
     // right after can't count on it.
     faults_alike(
-        "(def main (fn () (let ((c (chan 0)) (u (scope (fn (s) (let ((t (spawn s (fn () (recv c)))) (y (sleep 20)) (v (cancel t))) (send c 1)))))) unit)))",
+        "(def main (fn () (let ((c (chan 0)) (u (scope (fn (s) (let ((t (spawn (fn () (recv c)) s)) (y (sleep 20)) (v (cancel t))) (send 1 c)))))) unit)))",
         "deadlock",
     );
     for wait in [
         "(sleep 600000)",
         "(recv c)",
-        "(send c (Cons \"x\" (Nil)))",
-        "(with-mutex m (fn (v) (Pair v unit)))",
-        "(await (spawn s2 (fn () (recv c))))",
+        "(send (Cons \"x\" (Nil)) c)",
+        "(with-mutex (fn (v) (Pair v unit)) m)",
+        "(await (spawn (fn () (recv c)) s2))",
         // The body returns: the owner is cancelled in the scope's final wait, and cancels its
         // child (else this deadlocks).
-        "(spawn s2 (fn () (recv c)))",
+        "(spawn (fn () (recv c)) s2)",
     ] {
         // A mutex holder can't park (the lock rule), so the with-mutex case never blocks; it
         // checks that a task cancelled around it still ends cleanly.
         agrees(&format!(
             "{LIST}(def main (fn () (let ((c (the (Chan (List String)) (chan 0))) (m (mutex 0)) \
-               (n (scope (fn (s) (let ((t (spawn s (fn () (scope (fn (s2) (let ((r {wait})) 1)))))) \
+               (n (scope (fn (s) (let ((t (spawn (fn () (scope (fn (s2) (let ((r {wait})) 1)))) s)) \
                  (y (sleep 20)) (v (cancel t))) 7))))) (println (show n)))))"
         ));
     }
@@ -191,7 +191,7 @@ fn cancelling_a_task_waiting_on_a_global() {
         return;
     }
     let g = "(def g (let ((u (sleep 500))) (string-append \"g\" \"!\")))\n";
-    let body = "(scope (fn (s) (let ((a (spawn s (fn () g))) (y (sleep 30)) (b (spawn s (fn () g))) \
+    let body = "(scope (fn (s) (let ((a (spawn (fn () g) s)) (y (sleep 30)) (b (spawn (fn () g) s)) \
                 (z (sleep 30)) (v (cancel b)))";
     assert_eq!(
         agrees(&format!(
@@ -224,9 +224,9 @@ fn tasks_spawned_into_a_cancelled_scope_start_cancelled() {
     }
     let src = "(def spin (fn (n) (if (<= n 0) 0 (spin (- n 1)))))\n\
         (def main (fn () (let ((c (the (Chan Int) (chan 0))) \
-          (n (scope (fn (s) (let ((t (spawn s (fn () (scope (fn (s2) \
-            (let ((k (spawn s2 (fn () (let ((y (send c 1)) (x (spin 300000000)) \
-              (q (spawn s2 (fn () (println \"late\")))) (r (spawn s2 (fn () (+ x 1))))) unit))))) 1)))))) \
+          (n (scope (fn (s) (let ((t (spawn (fn () (scope (fn (s2) \
+            (let ((k (spawn (fn () (let ((y (send 1 c)) (x (spin 300000000)) \
+              (q (spawn (fn () (println \"late\")) s2)) (r (spawn (fn () (+ x 1)) s2))) unit)) s2))) 1)))) s)) \
             (y (recv c)) (v (cancel t))) 7))))) (println (show n)))))";
     let b = build_main(&codebase(src));
     for threads in [2, 8] {
@@ -307,44 +307,44 @@ fn child_faults_fail_their_scope() {
         return;
     }
     fault_parity(
-        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (panic \"boom\"))))) 1))))) unit)))",
+        "(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn (fn () (panic \"boom\")) s))) 1))))) unit)))",
         "eval.panic",
     );
     // Siblings and the scope body are cancelled: neither prints.
     fault_parity(
-        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (sleep 600000))) (println \"late\"))))) \
-           (b (spawn s (fn () (panic \"boom\"))))) (let ((u (sleep 50))) (println \"after\"))))))) unit)))",
+        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn (fn () (let ((u (sleep 600000))) (println \"late\"))) s)) \
+           (b (spawn (fn () (panic \"boom\")) s))) (let ((u (sleep 50))) (println \"after\"))))))) unit)))",
         "eval.panic",
     );
     // Nested scopes.
     fault_parity(
-        "(def main (fn () (let ((x (scope (fn (s) (await (spawn s (fn () (scope (fn (t) (let ((x (spawn t (fn () (/ 1 0))))) (sleep 5))))))))))) unit)))",
+        "(def main (fn () (let ((x (scope (fn (s) (await (spawn (fn () (scope (fn (t) (let ((x (spawn (fn () (/ 1 0)) t))) (sleep 5))))) s)))))) unit)))",
         "eval.div_by_zero",
     );
     // Two faults: one reported, one counted.
     assert_eq!(
         fault_parity(
-            "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (panic \"a\")))) (b (spawn s (fn () (panic \"b\"))))) unit))))) unit)))",
+            "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn (fn () (panic \"a\")) s)) (b (spawn (fn () (panic \"b\")) s))) unit))))) unit)))",
             "eval.panic",
         ),
         (Some("main".to_string()), Some(1))
     );
     // A sibling awaiting the faulted task is cancelled, not re-faulted (no extra count).
     fault_parity(
-        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (sleep 20))) (panic \"a\"))))) \
-           (b (spawn s (fn () (await a))))) unit))))) unit)))",
+        "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn (fn () (let ((u (sleep 20))) (panic \"a\"))) s)) \
+           (b (spawn (fn () (await a)) s))) unit))))) unit)))",
         "eval.panic",
     );
     // An awaiter in a nested group isn't cancelled by the first fault: it re-raises that fault,
     // which reaches the outer scope again through `b` and is not counted (fault_eq).
     for body in [
-        "(await (spawn t (fn () (await a))))",
-        "(let ((g (spawn t (fn () (await a))))) (sleep 600000))",
+        "(await (spawn (fn () (await a)) t))",
+        "(let ((g (spawn (fn () (await a)) t))) (sleep 600000))",
     ] {
         fault_parity(
             &format!(
-                "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (sleep 20))) (panic \"a\"))))) \
-                   (b (spawn s (fn () (scope (fn (t) {body})))))) unit))))) unit)))"
+                "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn (fn () (let ((u (sleep 20))) (panic \"a\"))) s)) \
+                   (b (spawn (fn () (scope (fn (t) {body}))) s))) unit))))) unit)))"
             ),
             "eval.panic",
         );
@@ -420,16 +420,16 @@ fn timeout_and_race() {
     // A timeout cancelled from outside cancels its child.
     fault_parity(
         &format!(
-            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (timeout 5000 (fn () (noisy 600000 1)))))) \
-               (b (spawn s (fn () (let ((u (sleep 30))) (panic \"boom\")))))) unit))))) unit)))"
+            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn (fn () (timeout 5000 (fn () (noisy 600000 1)))) s)) \
+               (b (spawn (fn () (let ((u (sleep 30))) (panic \"boom\"))) s))) unit))))) unit)))"
         ),
         "eval.panic",
     );
     // A race cancelled from outside, likewise.
     fault_parity(
         &format!(
-            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn s (fn () (race (fn () (noisy 600000 1)) (fn () (noisy 600000 2)))))) \
-               (b (spawn s (fn () (let ((u (sleep 30))) (panic \"boom\")))))) unit))))) unit)))"
+            "{SLOW}(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn (fn () (race (fn () (noisy 600000 1)) (fn () (noisy 600000 2)))) s)) \
+               (b (spawn (fn () (let ((u (sleep 30))) (panic \"boom\"))) s))) unit))))) unit)))"
         ),
         "eval.panic",
     );
@@ -466,16 +466,16 @@ fn fault_parity_table() {
     let table = [
         // Three scopes deep.
         (
-            "(def main (fn () (let ((x (scope (fn (s1) (await (spawn s1 (fn () (scope (fn (s2) (await (spawn s2 (fn () \
-               (scope (fn (s3) (await (spawn s3 (fn () (panic \"deep\")))))))))))))))))) unit)))"
+            "(def main (fn () (let ((x (scope (fn (s1) (await (spawn (fn () (scope (fn (s2) (await (spawn (fn () \
+               (scope (fn (s3) (await (spawn (fn () (panic \"deep\")) s3))))) s2))))) s1)))))) unit)))"
                 .to_string(),
             "eval.panic",
             (Some("main"), None),
         ),
         // In a with-mutex callback inside a task.
         (
-            "(def main (fn () (let ((m (mutex 0)) (x (scope (fn (s) (await (spawn s (fn () \
-               (with-mutex m (fn (v) (Pair v (/ 1 v))))))))))) unit)))"
+            "(def main (fn () (let ((m (mutex 0)) (x (scope (fn (s) (await (spawn (fn () \
+               (with-mutex (fn (v) (Pair v (/ 1 v))) m)) s)))))) unit)))"
                 .to_string(),
             "eval.div_by_zero",
             (Some("main"), None),
@@ -485,11 +485,11 @@ fn fault_parity_table() {
             format!(
                 "(def g (let ((u (sleep 600000))) 1))\n\
                  (def main (fn () (let ((c (the (Chan Int) (chan 0))) (d (the (Chan Int) (chan 0))) \
-                   (x (scope (fn (s) (let ((a (spawn s (fn () (let ((u (send c 1))) {late})))) \
-                     (b (spawn s (fn () (let ((u (recv d))) {late})))) \
-                     (e (spawn s (fn () (let ((u g)) {late})))) \
-                     (f (spawn s (fn () (let ((u g)) {late})))) \
-                     (h (spawn s (fn () (let ((u (sleep 200))) (panic \"boom\")))))) unit))))) unit)))"
+                   (x (scope (fn (s) (let ((a (spawn (fn () (let ((u (send 1 c))) {late})) s)) \
+                     (b (spawn (fn () (let ((u (recv d))) {late})) s)) \
+                     (e (spawn (fn () (let ((u g)) {late})) s)) \
+                     (f (spawn (fn () (let ((u g)) {late})) s)) \
+                     (h (spawn (fn () (let ((u (sleep 200))) (panic \"boom\"))) s))) unit))))) unit)))"
             ),
             "eval.panic",
             (Some("main"), None),
@@ -498,8 +498,8 @@ fn fault_parity_table() {
         (
             format!(
                 "(def main (fn () (let ((c (the (Chan Int) (chan 0))) \
-                   (x (scope (fn (s) (let ((a (spawn s (fn () (recv c)))) \
-                     (b (spawn s (fn () (let ((u (await a))) {late})))) \
+                   (x (scope (fn (s) (let ((a (spawn (fn () (recv c)) s)) \
+                     (b (spawn (fn () (let ((u (await a))) {late})) s)) \
                      (y (sleep 200)) (v (cancel b))) (await b)))))) unit)))"
             ),
             "task.cancelled",
@@ -509,7 +509,7 @@ fn fault_parity_table() {
         (
             format!(
                 "(def main (fn () (let ((x (race (fn () (let ((u (sleep 200))) (panic \"r\"))) \
-                   (fn () (scope (fn (s) (await (spawn s (fn () (let ((u (sleep 600000))) {late})))))))))) unit)))"
+                   (fn () (scope (fn (s) (await (spawn (fn () (let ((u (sleep 600000))) {late})) s)))))))) unit)))"
             ),
             "eval.panic",
             (Some("main"), None),
@@ -520,11 +520,11 @@ fn fault_parity_table() {
         (
             format!(
                 "(def main (fn () (let ((c (the (Chan Int) (chan 0))) \
-                   (x (scope (fn (s) (await (spawn s (fn () (scope (fn (t) \
-                     (let ((r (spawn t (fn () (let ((u (recv c))) {late})))) \
-                           (a (spawn t (fn () (panic \"a\")))) \
-                           (b (spawn t (fn () (panic \"b\"))))) \
-                       (let ((u (sleep 200))) {late}))))))))))) unit)))"
+                   (x (scope (fn (s) (await (spawn (fn () (scope (fn (t) \
+                     (let ((r (spawn (fn () (let ((u (recv c))) {late})) t)) \
+                           (a (spawn (fn () (panic \"a\")) t)) \
+                           (b (spawn (fn () (panic \"b\")) t))) \
+                       (let ((u (sleep 200))) {late}))))) s)))))) unit)))"
             ),
             "eval.panic",
             (Some("main"), Some(1)),
@@ -568,7 +568,7 @@ fn root_faults_unwind_suspended_continuations_and_leak_nothing() {
     // The same in a spawned task, whose fault fails the scope.
     faults_alike(
         &format!(
-            "{LIST}{ASK}{KK}{SUSPENDED}{g}(def main (fn () (let ((x (scope (fn (s) (await (spawn s (fn () (g 50 (held) (Nil))))))))) unit)))"
+            "{LIST}{ASK}{KK}{SUSPENDED}{g}(def main (fn () (let ((x (scope (fn (s) (await (spawn (fn () (g 50 (held) (Nil))) s)))))) unit)))"
         ),
         "eval.panic",
     );
@@ -577,7 +577,7 @@ fn root_faults_unwind_suspended_continuations_and_leak_nothing() {
     faults_alike(
         &format!(
             "{ASK}{KK}{SUSPENDED}(def main (fn () (let ((c (held)) (m (mutex \"a\")) \
-             (x (with-mutex m (fn (s) (Pair s (/ 1 0)))))) unit)))"
+             (x (with-mutex (fn (s) (Pair s (/ 1 0))) m))) unit)))"
         ),
         "eval.div_by_zero",
     );

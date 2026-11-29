@@ -160,15 +160,15 @@ fn first_code(src: &str) -> Result<(), (String, String)> {
 #[test]
 fn sendable_accept_table() {
     let ok = [
-        "(def t (fn () (scope (fn (s) (await (spawn s (fn () (+ 1 2))))))))",
-        "(def t (fn () (scope (fn (s) (let ((xs (Cons 1 (Nil)))) (await (spawn s (fn () xs))))))))",
-        "(def t (fn () (let ((c (chan 1))) (send c (fn (x) (+ x 1))))))",
+        "(def t (fn () (scope (fn (s) (await (spawn (fn () (+ 1 2)) s))))))",
+        "(def t (fn () (scope (fn (s) (let ((xs (Cons 1 (Nil)))) (await (spawn (fn () xs) s)))))))",
+        "(def t (fn () (let ((c (chan 1))) (send (fn (x) (+ x 1)) c))))",
         "(def t (fn () (mutex (Some \"x\"))))",
-        "(def t (fn (m) (with-mutex m (fn (n) (Pair (+ n 1) (array-new 3 n))))))",
+        "(def t (fn (m) (with-mutex (fn (n) (Pair (+ n 1) (array-new 3 n))) m)))",
         "(def t (fn () (timeout 10 (fn () (Ok 1)))))",
         "(def t (fn () (race (fn () 1) (fn () \"x\"))))",
         "(def t (fn () (let ((c (chan 0)) (u (close c))) (recv c))))",
-        "(def t (fn () (let ((y (yield))) (scope (fn (s) (cancel (spawn s (fn () unit))))))))",
+        "(def t (fn () (let ((y (yield))) (scope (fn (s) (cancel (spawn (fn () unit) s)))))))",
         // Bytes is sendable (immutable, like String) and first-order (`eq` accepts it).
         "(def t (fn (b) (mutex (the Bytes b))))",
         "(def t (fn (b) (eq (the Bytes b) b)))",
@@ -182,18 +182,18 @@ fn sendable_accept_table() {
 #[test]
 fn sendable_reject_table() {
     let bad = [
-        "(def t (fn () (scope (fn (s) (spawn s (fn () (ref 0)))))))",
-        "(def t (fn () (let ((c (chan 1))) (send c (array-new 1 0)))))",
+        "(def t (fn () (scope (fn (s) (spawn (fn () (ref 0)) s)))))",
+        "(def t (fn () (let ((c (chan 1))) (send (array-new 1 0) c))))",
         "(def t (fn () (mutex (ref 1))))",
         "(def t (fn () (timeout 1 (fn () (Some (ref 1))))))",
         "(def t (fn () (race (fn () 1) (fn () (array-new 1 1)))))",
-        "(data Box (Box (Ref Int)))\n(def t (fn () (scope (fn (s) (spawn s (fn () (Box (ref 1))))))))",
-        "(def t (fn () (scope (fn (s) (spawn s (fn () (fn (x) (ref x))))))))",
-        "(def fork (fn (s f) (spawn s f)))\n(def t (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))",
-        "(def fork : (forall (a) (-> Scope (-> Unit a) (Task a))) (fn (s f) (spawn s f)))\n\
+        "(data Box (Box (Ref Int)))\n(def t (fn () (scope (fn (s) (spawn (fn () (Box (ref 1))) s)))))",
+        "(def t (fn () (scope (fn (s) (spawn (fn () (fn (x) (ref x))) s)))))",
+        "(def fork (fn (s f) (spawn f s)))\n(def t (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))",
+        "(def fork : (forall (a) (-> Scope (-> Unit a) (Task a))) (fn (s f) (spawn f s)))\n\
          (def t (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))",
-        "(def t (fn () (let ((fork (fn (s f) (spawn s f)))) (scope (fn (s) (fork s (fn () (ref 1))))))))",
-        "(def t (fn (m) (with-mutex m (fn (n) (Pair (ref 1) unit)))))",
+        "(def t (fn () (let ((fork (fn (s f) (spawn f s)))) (scope (fn (s) (fork s (fn () (ref 1))))))))",
+        "(def t (fn (m) (with-mutex (fn (n) (Pair (ref 1) unit)) m)))",
     ];
     for src in bad {
         let src = format!("{LIST}{src}");
@@ -212,7 +212,7 @@ fn not_sendable_names_the_binding_and_the_culprit() {
         "`mutex`: (Ref Int) contains `Ref`, so it cannot cross a task boundary"
     );
     let (_, m) = first_code(
-        "(def fork (fn (s f) (spawn s f)))\n(def t (fn () (scope (fn (s) (fork s (fn () (array-new 1 1)))))))",
+        "(def fork (fn (s f) (spawn f s)))\n(def t (fn () (scope (fn (s) (fork s (fn () (array-new 1 1)))))))",
     )
     .unwrap_err();
     assert!(m.starts_with("`fork`: "), "{m}");
@@ -228,7 +228,7 @@ fn concurrency_types_are_not_first_order() {
 fn wrappers_infer_the_flag() {
     let c = check_program(
         &Env::new(),
-        &parse_program("(def fork (fn (s f) (spawn s f)))").unwrap(),
+        &parse_program("(def fork (fn (s f) (spawn f s)))").unwrap(),
     )
     .unwrap();
     assert!(c.defs[0].scheme.vars.iter().any(|v| v.sendable));
@@ -268,7 +268,7 @@ fn opaque_types_get_their_own_message() {
 fn sendable_flows_through_recursion_order_failures_and_batches() {
     // Mutually recursive wrappers.
     let (code, m) = first_code(
-        "(def f (fn (s g n) (if (< n 1) (spawn s g) (h s g (- n 1)))))\n\
+        "(def f (fn (s g n) (if (< n 1) (spawn g s) (h s g (- n 1)))))\n\
          (def h (fn (s g n) (f s g n)))\n\
          (def t (fn () (scope (fn (s) (f s (fn () (ref 1)) 2)))))",
     )
@@ -277,7 +277,7 @@ fn sendable_flows_through_recursion_order_failures_and_batches() {
     // A use before the wrapper's definition.
     let (code, _) = first_code(
         "(def t (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))\n\
-         (def fork (fn (s f) (spawn s f)))",
+         (def fork (fn (s f) (spawn f s)))",
     )
     .unwrap_err();
     assert_eq!(code, "type.not_sendable");
@@ -293,7 +293,7 @@ fn sendable_flows_through_recursion_order_failures_and_batches() {
     // A wrapper from an earlier batch.
     let first = check_program(
         &Env::new(),
-        &parse_program("(def fork (fn (s f) (spawn s f)))").unwrap(),
+        &parse_program("(def fork (fn (s f) (spawn f s)))").unwrap(),
     )
     .unwrap();
     let ds = check_program(
@@ -309,7 +309,7 @@ fn sendable_flows_through_recursion_order_failures_and_batches() {
 fn handles_are_sendable() {
     for src in [
         "(def t (fn () (mutex (chan 1))))",
-        "(def t (fn () (scope (fn (s) (send (chan 1) (spawn s (fn () 1)))))))",
+        "(def t (fn () (scope (fn (s) (send (spawn (fn () 1) s) (chan 1))))))",
     ] {
         first_code(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
     }

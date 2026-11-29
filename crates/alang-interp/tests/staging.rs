@@ -221,8 +221,8 @@ fn the_dynamic_guard_refuses_io_in_a_splice_run() {
 #[test]
 fn splices_may_use_async_and_ignore_the_evals_seed_and_clock() {
     let c = cb("(def pick (fn (u) (scope (fn (s) (let ((c (chan 2))
-                                               (a (spawn s (fn () (send c 1))))
-                                               (b (spawn s (fn () (send c 2)))))
+                                               (a (spawn (fn () (send 1 c)) s))
+                                               (b (spawn (fn () (send 2 c)) s)))
                                            (recv c))))))
          (def k : Int (splice (match (pick unit)
                                 ((Some n) (if (eq n 1) (quote 1) (quote 2)))

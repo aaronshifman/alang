@@ -143,7 +143,7 @@ fn an_ended_session_stops_its_thread() {
 fn a_child_fault_that_ends_the_run_through_its_scope_is_reported_last() {
     let (mut s, _) = session(
         F,
-        "(scope (fn (s) (let ((t (spawn s (fn () (/ 1 0))))) (let ((u (sleep 50))) 5))))",
+        "(scope (fn (s) (let ((t (spawn (fn () (/ 1 0)) s))) (let ((u (sleep 50))) 5))))",
     );
     let r = s.step(Mode::Continue).unwrap();
     let Stop::Fault { code, last, .. } = &r.stop else {
@@ -172,7 +172,7 @@ fn a_child_fault_that_ends_the_run_through_its_scope_is_reported_last() {
 
 #[test]
 fn a_fault_reraised_by_await_keeps_the_faulting_task() {
-    let (mut s, _) = session(F, "(scope (fn (s) (await (spawn s (fn () (/ 1 0))))))");
+    let (mut s, _) = session(F, "(scope (fn (s) (await (spawn (fn () (/ 1 0)) s))))");
     let in_child = "in expr: (/ 1 0) (task 1, spawned in `expr`)";
     let r = s.step(Mode::Continue).unwrap();
     assert_eq!(at(&r), format!("fault eval.div_by_zero {in_child}"));
@@ -230,7 +230,7 @@ fn exit_ends_the_session() {
 fn finish_from_a_task_s_first_frame_reports_no_value_at_the_next_stop() {
     let (mut s, _) = session(
         F,
-        "(scope (fn (s) (let ((t (spawn s (fn () (f 1))))) (let ((v (await t))) (+ v 1)))))",
+        "(scope (fn (s) (let ((t (spawn (fn () (f 1)) s))) (let ((v (await t))) (+ v 1)))))",
     );
     // Step into the spawned task.
     let mut seen = Vec::new();
@@ -412,7 +412,7 @@ fn frames_list_every_live_task() {
     // The child sleeps first, so the entry task is parked in `await` when the child reaches f.
     let (cb, mut s, _, _) = session_cb(
         F,
-        "(scope (fn (sc) (let ((t (spawn sc (fn () (let ((z (sleep 10))) (f 1)))))) \
+        "(scope (fn (sc) (let ((t (spawn (fn () (let ((z (sleep 10))) (f 1))) sc))) \
          (let ((u (string-append \"a\" \"b\"))) (let ((n (await t))) (+ n (string-length u)))))))",
     );
     s.set_break(member(&cb, "f"), true).unwrap();

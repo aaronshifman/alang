@@ -86,7 +86,7 @@ fn output_before_the_fault_still_follows() {
 fn a_fault_re_raised_by_await_keeps_the_childs_trace() {
     let d = fault(
         "(def boom (fn (x) (+ 1 (/ x 0))))",
-        "(scope (fn (s) (let ((t (spawn s (fn () (boom 3))))) (await t))))",
+        "(scope (fn (s) (let ((t (spawn (fn () (boom 3)) s))) (await t))))",
     );
     assert_eq!(d.code, "eval.div_by_zero");
     assert_eq!(d.path.as_deref(), Some("boom/body/fn-body/arg[1]"));

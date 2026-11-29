@@ -295,7 +295,7 @@ fn an_interleaving_dependent_failure_replays_under_the_trials_scheduler() {
     // must make the trial's choices, not ones seeded by the record's input-generator seed.
     let law = |k: u32| {
         let spawns: String = (1..=4)
-            .map(|i| format!("(t{i} (spawn s (fn () (let ((y (yield))) (send c {i})))))"))
+            .map(|i| format!("(t{i} (spawn (fn () (let ((y (yield))) (send {i} c))) s))"))
             .collect::<Vec<_>>()
             .join(" ");
         format!(

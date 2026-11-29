@@ -14,3 +14,6 @@ write-file
 write-file-bytes
 tcp-read
 tcp-write
+send
+spawn
+with-mutex

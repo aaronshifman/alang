@@ -10,7 +10,7 @@ use alang_store::Codebase;
 const ASK: &str = "(effect Ask (ask : (-> Int)))\n";
 const STATE: &str = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))\n";
 const STOP: &str = "(effect Stop (stop : (-> Unit)))\n\
-    (def bump (fn (m) (with-mutex m (fn (n) (let ((u (stop))) (Pair (+ n 1) unit))))))\n";
+    (def bump (fn (m) (with-mutex (fn (n) (let ((u (stop))) (Pair (+ n 1) unit))) m)))\n";
 
 fn cfg() -> Config {
     Config {
@@ -25,7 +25,7 @@ fn cfg() -> Config {
 /// A continuation in data (a row parameter): `Kk` resumes, `Done` is a finished body.
 const KK: &str = "(data (Kk e) (Kk (-> Int (! e (Kk e)))) (Done Int))\n";
 /// A suspended body that holds an open scope with a long-sleeping task.
-const HELD: &str = "(def held (fn () (handle (scope (fn (s) (let ((t (spawn s (fn () (sleep 1000))))) (ask)))) \
+const HELD: &str = "(def held (fn () (handle (scope (fn (s) (let ((t (spawn (fn () (sleep 1000)) s))) (ask)))) \
     (ask (k) (Kk k)) (return (x) (Done x)))))\n";
 
 fn run(defs: &str, expr: &str) -> Result<String, alang_syntax::Diagnostic> {
@@ -76,13 +76,13 @@ fn a_clause_that_does_not_resume_drops_the_body() {
 #[test]
 fn unwind_drop_releases_a_held_mutex() {
     // The dropped body held m; the drop runs at with-mutex's yield point, before its lock check.
-    let e = "(let ((m (mutex 0)) (a (handle (bump m) (stop (k) unit)))) (with-mutex m (fn (n) (Pair n n))))";
+    let e = "(let ((m (mutex 0)) (a (handle (bump m) (stop (k) unit)))) (with-mutex (fn (n) (Pair n n)) m))";
     assert_eq!(
         run(STOP, e).unwrap(),
         "0",
         "the contents are unchanged (R6)"
     );
-    let e = "(let ((m (mutex 0)) (a (handle (bump m) (stop (k) (k unit))))) (with-mutex m (fn (n) (Pair n n))))";
+    let e = "(let ((m (mutex 0)) (a (handle (bump m) (stop (k) (k unit))))) (with-mutex (fn (n) (Pair n n)) m))";
     assert_eq!(run(STOP, e).unwrap(), "1");
 }
 
@@ -125,9 +125,9 @@ fn a_clause_may_not_yield_while_a_suspended_body_holds_a_mutex() {
 
 #[test]
 fn a_continuation_is_not_sendable() {
-    let e = "(handle (ask) (ask (k) (scope (fn (s) (await (spawn s (fn () (k 1))))))))";
+    let e = "(handle (ask) (ask (k) (scope (fn (s) (await (spawn (fn () (k 1)) s))))))";
     assert_eq!(run(ASK, e).unwrap_err().code, "task.not_sendable");
-    let e = "(handle (ask) (ask (k) (let ((c (chan 1)) (u (send c k))) 0)))";
+    let e = "(handle (ask) (ask (k) (let ((c (chan 1)) (u (send k c))) 0)))";
     assert_eq!(run(ASK, e).unwrap_err().code, "task.not_sendable");
 }
 
@@ -137,7 +137,7 @@ fn cancelling_a_task_unwinds_its_suspended_continuation() {
         "{ASK}(def worker (fn (c) (handle (+ (ask) 1) (ask (k) (match (recv c) ((None) 0) ((Some v) (k v)))))))"
     );
     let e = "(let ((c (the (Chan Int) (chan 0))) \
-              (u (scope (fn (s) (let ((t (spawn s (fn () (worker c)))) (y (sleep 20)) (v (cancel t))) unit))))) 7)";
+              (u (scope (fn (s) (let ((t (spawn (fn () (worker c)) s)) (y (sleep 20)) (v (cancel t))) unit))))) 7)";
     assert_eq!(run(&src, e).unwrap(), "7"); // check_leaks: the dropped continuation released everything
 }
 
@@ -146,7 +146,7 @@ fn a_million_tail_resumptive_performs_run_in_constant_stack() {
     // In a spawned task, under one handler; a growing stack would overflow max_depth (C2).
     let src =
         format!("{ASK}(def spin (fn (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc (ask))))))");
-    let e = "(scope (fn (s) (await (spawn s (fn () (handle (spin 1000000 0) (ask (k) (k 1))))))))";
+    let e = "(scope (fn (s) (await (spawn (fn () (handle (spin 1000000 0) (ask (k) (k 1)))) s))))";
     let shallow = Config {
         max_depth: 1000,
         ..cfg()
@@ -171,8 +171,8 @@ fn a_drop_that_would_park_under_a_held_mutex_faults() {
     // returns), and the drop runs at the next drop point, the inner `handle`: draining that
     // scope would park (C3).
     let src = format!("{ASK}{KK}{HELD}");
-    let e = "(let ((m (mutex 0)) (r (ref (held)))) (with-mutex m (fn (n) \
-             (let ((u (ref-set! (Done 0) r))) (Pair n (handle 1 (ask (k) (k 1))))))))";
+    let e = "(let ((m (mutex 0)) (r (ref (held)))) (with-mutex (fn (n) \
+             (let ((u (ref-set! (Done 0) r))) (Pair n (handle 1 (ask (k) (k 1)))))) m))";
     assert_eq!(run(&src, e).unwrap_err().code, "mutex.yield_while_locked");
 }
 
@@ -181,8 +181,8 @@ fn a_drop_queued_at_a_tasks_end_runs_in_that_task() {
     // The task's result holds a continuation (not sendable, so it is released in Ret::Task)
     // whose body holds a mutex: its drop must unwind in the task (lock_depth), not in main (I1).
     let src = format!("{ASK}{KK}");
-    let e = "(scope (fn (s) (let ((m (mutex 0))) (await (spawn s (fn () (handle (with-mutex m \
-             (fn (n) (let ((u (ask))) (Pair n (Done n))))) (ask (k) (Kk k)))))))))";
+    let e = "(scope (fn (s) (let ((m (mutex 0))) (await (spawn (fn () (handle (with-mutex (fn (n) (let ((u (ask))) (Pair n (Done n)))) \
+             m) (ask (k) (Kk k)))) s)))))";
     assert_eq!(run(&src, e).unwrap_err().code, "task.not_sendable");
 }
 
@@ -195,7 +195,7 @@ fn a_continuation_resumed_by_another_task_faults() {
         "{ASK}{KK}(def g (let ((u (sleep 5))) \
          (handle (+ (ask) 1) (ask (k) (Kk k)) (return (x) (Done x)))))"
     );
-    let e = "(scope (fn (s) (let ((t (spawn s (fn () (match g ((Kk f) 0) ((Done x) x))))) (y (sleep 1))) \
+    let e = "(scope (fn (s) (let ((t (spawn (fn () (match g ((Kk f) 0) ((Done x) x))) s)) (y (sleep 1))) \
              (match g ((Kk f) (match (f 1) ((Kk h) 0) ((Done x) x))) ((Done x) x)))))";
     let d = run(&src, e).unwrap_err();
     assert_eq!(d.code, "task.not_sendable");
@@ -243,7 +243,7 @@ fn a_continuation_whose_task_has_ended_is_abandoned_when_dropped() {
     // It has ended when main overwrites g's contents, dropping the last reference (H29:
     // abandoned in place).
     let src = format!("{ASK}{KK}{STASH}");
-    let e = "(scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
+    let e = "(scope (fn (s) (let ((t (spawn (fn () (let ((x g)) 0)) s)) (y (sleep 1)) \
              (u (ref-set! (Done 1) g))) 0)))";
     // The spawned task faults reading g (C3 A7), and its scope re-raises that fault, so no
     // program on this path ends with a value. Once main got g, the drop was abandoned rather
@@ -259,13 +259,13 @@ fn an_abandoned_continuation_gives_back_its_mutex() {
     // mm afterwards, and its contents are unchanged (R6).
     let src = format!(
         "{ASK}{KK}(def mm (mutex 0))\n\
-         (def bodym (fn () (with-mutex mm (fn (n) (let ((u (ask))) (Pair (+ n 1) unit))))))\n\
+         (def bodym (fn () (with-mutex (fn (n) (let ((u (ask))) (Pair (+ n 1) unit))) mm)))\n\
          (def stash (fn (r) (handle (bodym) (ask (k) (let ((u (ref-set! (Kk k) r))) (Done 0))) \
          (return (x) (Done 0)))))\n\
          (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n"
     );
-    let e = "(scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
-             (u (ref-set! (Done 1) g))) (with-mutex mm (fn (n) (Pair n n))))))";
+    let e = "(scope (fn (s) (let ((t (spawn (fn () (let ((x g)) 0)) s)) (y (sleep 1)) \
+             (u (ref-set! (Done 1) g))) (with-mutex (fn (n) (Pair n n)) mm))))";
     // Main takes mm after the abandon (a lock fault would show instead); then the scope
     // re-raises the spawned task's fault, as above.
     let d = run(&src, e).unwrap_err();

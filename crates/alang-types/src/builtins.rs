@@ -201,7 +201,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ),
     (
         "spawn",
-        "(forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))",
+        "(forall (a e) (-> (-> Unit (! e a)) Scope (! [exn async | e] (Task a))))",
     ),
     ("await", "(forall (a) (-> (Task a) (! [exn async] a)))"),
     ("cancel", "(forall (a) (-> (Task a) (! [exn async] Unit)))"),
@@ -215,7 +215,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ),
     ("yield", "(-> Unit (! [exn async] Unit))"),
     ("chan", "(forall (a) (-> Int (! [exn async] (Chan a))))"),
-    ("send", "(forall (a) (-> (Chan a) a (! [exn async] Unit)))"),
+    ("send", "(forall (a) (-> a (Chan a) (! [exn async] Unit)))"),
     (
         "recv",
         "(forall (a) (-> (Chan a) (! [exn async] (Option a))))",
@@ -224,7 +224,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("mutex", "(forall (a) (-> a (! [async] (Mutex a))))"),
     (
         "with-mutex",
-        "(forall (a b e) (-> (Mutex a) (-> a (! e (Pair a b))) (! [exn async | e] b)))",
+        "(forall (a b e) (-> (-> a (! e (Pair a b))) (Mutex a) (! [exn async | e] b)))",
     ),
 ];
 

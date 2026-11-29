@@ -226,7 +226,7 @@ fn a_type_cannot_be_renamed_to_a_prelude_name() {
 #[test]
 fn sendable_flags_survive_storage() {
     let mut c = Codebase::open_in_memory().unwrap();
-    c.define("(def fork (fn (s f) (spawn s f)))").unwrap();
+    c.define("(def fork (fn (s f) (spawn f s)))").unwrap();
     let ds = c
         .define("(def bad (fn () (scope (fn (s) (fork s (fn () (ref 1)))))))")
         .unwrap_err();

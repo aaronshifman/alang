@@ -653,7 +653,7 @@ fn tasks_can_share_a_client() {
          (let ((cl (client-new unit)))
            (let ((rs (par-map 3 (fn (i) (match (get cl \"{u}\") ((Ok (HttpResponse s _ _ _)) s) ((Err _) 0)))
                               (Cons 1 (Cons 2 (Cons 3 (Nil)))))))
-             (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex m (fn (xs) (Pair xs (length xs)))))))))",
+             (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex (fn (xs) (Pair xs (length xs))) m))))))",
         u = srv.url("/")
     );
     let v = value(&c, &src);
@@ -744,7 +744,7 @@ fn tasks_share_a_warmed_pool() {
            (let ((a (get cl \"{u}\")) (b (get cl \"{u}\")))
              (let ((rs (par-map 4 (fn (i) (match (get cl \"{u}\") ((Ok (HttpResponse s _ _ _)) (show s)) ((Err e) (show e))))
                                 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Nil))))))))
-               (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex m (fn (xs) (Pair xs (length xs))))))))))",
+               (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex (fn (xs) (Pair xs (length xs))) m)))))))",
         u = srv.url("/")
     );
     let v = value(&c, &src);

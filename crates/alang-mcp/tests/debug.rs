@@ -402,7 +402,7 @@ fn output_and_faults_are_reported() {
 #[test]
 fn a_run_s_last_fault_ends_its_session() {
     let f =
-        fx("(def bad (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (/ 1 0))))) (await a))))))");
+        fx("(def bad (fn (u) (scope (fn (s) (let ((a (spawn (fn () (/ 1 0)) s))) (await a))))))");
     let id = f.start("(bad unit)");
     // The task's fault is a resumable stop.
     let r = f.step(id, "continue").unwrap();
@@ -488,8 +488,8 @@ fn an_unknown_breakpoint_name_gets_suggestions() {
 
 #[test]
 fn debug_start_takes_a_seed_but_no_real_clock() {
-    let race = "(def two (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (print \"a\"))))
-                                                    (b (spawn s (fn () (print \"b\")))))
+    let race = "(def two (fn (u) (scope (fn (s) (let ((a (spawn (fn () (print \"a\")) s))
+                                                    (b (spawn (fn () (print \"b\")) s)))
                                                 unit)))))";
     let f = fx(race);
     // The seed reaches the session: each seed's run prints what eval prints with it, and

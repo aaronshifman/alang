@@ -1,5 +1,5 @@
-(def spawn-n (fn (s n f) (if (<= n 0) unit (let ((t (spawn s f))) (spawn-n s (- n 1) f)))))
-(def bump (fn (m k) (if (<= k 0) unit (let ((u (with-mutex m (fn (n) (Pair (+ n 1) unit))))) (bump m (- k 1))))))
+(def spawn-n (fn (s n f) (if (<= n 0) unit (let ((t (spawn f s))) (spawn-n s (- n 1) f)))))
+(def bump (fn (m k) (if (<= k 0) unit (let ((u (with-mutex (fn (n) (Pair (+ n 1) unit)) m))) (bump m (- k 1))))))
 (def main (fn () (let ((m (mutex 0)) (u (scope (fn (s) (spawn-n s 8 (fn () (bump m 500))))))
-                       (n (with-mutex m (fn (n) (Pair n n)))))
+                       (n (with-mutex (fn (n) (Pair n n)) m)))
                    (println (show n)))))

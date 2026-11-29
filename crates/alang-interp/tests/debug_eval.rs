@@ -546,7 +546,7 @@ fn async_and_writes_to_old_arrays_are_refused() {
     s.step(Mode::Continue).unwrap();
     for x in [
         "(scope (fn (sc) 1))",
-        "(scope (fn (sc) (await (spawn sc (fn () 1)))))",
+        "(scope (fn (sc) (await (spawn (fn () 1) sc))))",
     ] {
         let r = eval_at(&cb, &e, &mut s, 0, x);
         assert!(

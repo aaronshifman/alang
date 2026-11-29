@@ -351,12 +351,12 @@ fn the_negative_match_mismatch_explains_itself() {
 
 #[test]
 fn reading_functions_through_with_mutex_or_await_diverges() {
-    let src = "(def lock (fn (m) (with-mutex m (fn (g) (Pair g (g 1))))))\n\
+    let src = "(def lock (fn (m) (with-mutex (fn (g) (Pair g (g 1))) m)))\n\
          (def wait (fn (t) ((await t) 1)))";
     for (name, ty) in types(src) {
         assert!(ty.contains("div"), "{name} : {ty}");
     }
-    let src = "(def lock (fn (m) (with-mutex m (fn (n) (Pair n (+ n 1))))))\n\
+    let src = "(def lock (fn (m) (with-mutex (fn (n) (Pair n (+ n 1))) m)))\n\
          (def wait (fn (t) (+ 1 (await t))))";
     for (name, ty) in types(src) {
         assert!(!ty.contains("div"), "{name} : {ty}");

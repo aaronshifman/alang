@@ -1057,7 +1057,7 @@ impl<'p> Machine<'p, '_, '_> {
                 if let Some(s) = self.yield_point()? {
                     return Ok(s);
                 }
-                let (m, f) = (self.get(args[0]), self.get(args[1]));
+                let (f, m) = (self.get(args[0]), self.get(args[1]));
                 return self.with_mutex(dst, m, f);
             }
             Op::Prim { prim, args } => {
@@ -1965,14 +1965,14 @@ impl<'p> Machine<'p, '_, '_> {
                     .map_err(|e| Fault::internal(format!("cannot read OS entropy: {e}")))?;
                 Word::int(v as i64) // the encoding drops bit 63: a 63-bit Int
             }
-            Spawn => self.spawn(a[0], a[1])?,
+            Spawn => self.spawn(a[1], a[0])?,
             Await => return self.await_task(a[0]),
             Yield => Word::UNIT,
             Chan => {
                 let n = self.int(a[0])?;
                 self.chan(n)?
             }
-            Send => return self.send(a[0], a[1]),
+            Send => return self.send(a[1], a[0]),
             Recv => return self.recv(a[0]),
             Close => self.close(a[0])?,
             Mutex => self.mutex(a[0])?,

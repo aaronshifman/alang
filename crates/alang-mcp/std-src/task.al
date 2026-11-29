@@ -13,7 +13,7 @@
 ; ---------------------------------------------------------------- helpers
 
 ; Sends every x of xs to c, in order.
-(def internal.feed (fn (c xs) (fold (fn (u x) (send c x)) unit xs)))
+(def internal.feed (fn (c xs) (fold (fn (u x) (send x c)) unit xs)))
 ; Everything c holds until it is closed and empty, in the order received.
 (def internal.drain (fn (c) (match (recv c)
   ((None) (Nil))
@@ -47,12 +47,12 @@
 (def internal.work : (forall (a b e) (-> (-> a (! e b)) (Chan a) (Chan b) (! [exn async div | e] Unit)))
   (fn (f in out) (match (recv in)
     ((None) unit)
-    ((Some x) (let ((u (send out (f x)))) (internal.work f in out))))))
+    ((Some x) (let ((u (send (f x) out))) (internal.work f in out))))))
 
 ; Spawns max(n, 1) workers into s.
 (def internal.start : (forall (a b e) (-> Scope Int (-> a (! e b)) (Chan a) (Chan b) (! [exn async div | e] Unit)))
   (fn (s n f in out)
-    (fold (fn (v i) (let ((t (spawn s (fn () (internal.work f in out))))) unit))
+    (fold (fn (v i) (let ((t (spawn (fn () (internal.work f in out)) s))) unit))
           unit (range 0 (max n 1)))))
 
 (spec worker-pool : (forall (a b e) (-> Int (-> a (! e b)) (Chan a) (Chan b) (! [exn async div | e] Unit)))
@@ -61,7 +61,7 @@
       (eq (sort (internal.drain out)) (sort (map (fn (x) (* x 2)) xs)))))))
   (prop while-fed (fn (n xs) (let ((in (chan 1)) (out (chan (length xs))))
     (let ((u (scope (fn (s)
-      (let ((p (spawn s (fn () (let ((v (internal.feed in xs))) (close in))))))
+      (let ((p (spawn (fn () (let ((v (internal.feed in xs))) (close in))) s)))
         (worker-pool (internal.workers n) (fn (x) (- x 1)) in out))))))
       (eq (sort (internal.drain out)) (sort (map (fn (x) (- x 1)) xs)))))))
   (prop example (fn () (let ((out (chan 3)))
@@ -130,9 +130,9 @@
 ; A thunk that overruns is cancelled: it never gets past its sleep, even given the time.
 (law with-timeout-cancels-overrun (fn (ms d x y) (let ((t (+ 1 (abs (% ms 20)))) (done (mutex 0)))
   (let ((r (with-timeout t y (fn () (let ((u (sleep (+ t (+ 1 (abs (% d 5)))))))
-             (let ((v (with-mutex done (fn (c) (Pair (+ c 1) unit))))) x)))))
+             (let ((v (with-mutex (fn (c) (Pair (+ c 1) unit)) done))) x)))))
         (u (sleep 30)))
-    (if (eq r y) (eq (with-mutex done (fn (c) (Pair c c))) 0) false)))))
+    (if (eq r y) (eq (with-mutex (fn (c) (Pair c c)) done) 0) false)))))
 
 ; ---------------------------------------------------------------- first-of
 
@@ -179,7 +179,7 @@
 ; The losers are cancelled: none of them gets past its sleep, even given the time.
 (law first-of-cancels-the-rest (fn (x xs) (let ((done (mutex 0)))
   (let ((ts (map (fn (y) (fn () (let ((u (sleep (+ 2 (abs (% y 5))))))
-                     (let ((v (with-mutex done (fn (c) (Pair (+ c 1) unit))))) y))))
+                     (let ((v (with-mutex (fn (c) (Pair (+ c 1) unit)) done))) y))))
                  xs)))
     (let ((r (first-of (Cons (fn () (internal.after 1 x)) ts))) (u (sleep 20)))
-      (if (eq r (Some x)) (eq (with-mutex done (fn (c) (Pair c c))) 0) false))))))
+      (if (eq r (Some x)) (eq (with-mutex (fn (c) (Pair c c)) done) 0) false))))))

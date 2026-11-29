@@ -157,7 +157,7 @@ impl Tvs {
             // scoped labels), so this holds exactly when `x` has the labels only one side
             // names: `x := [la Δ lb | x']` is the most general solution. A rigid tail can't
             // take them. This is what lets a recursive call sit under an effect-adding
-            // higher-order function, e.g. `(spawn s (fn () (f n)))` inside `f`, where `f`'s
+            // higher-order function, e.g. `(spawn (fn () (f n)) s)` inside `f`, where `f`'s
             // row must equal `[exn async | f's row]`.
             (Some(x), Some(_)) if ta_is_tb => {
                 same || match self.row_var(&x) {

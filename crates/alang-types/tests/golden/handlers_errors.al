@@ -24,14 +24,14 @@
 (def unknown-op (fn () (handle 1 (get (k) (k 1)) (putt (v k) (k unit)))))
 
 ; type.unhandled_effect: a task thunk may not perform a user effect.
-;!! type.unhandled_effect spawned/body/fn-body/arg[0]/fn-body/arg[0]/arg[1]/fn-body
-(def spawned (fn () (scope (fn (s) (await (spawn s (fn () (ask))))))))
+;!! type.unhandled_effect spawned/body/fn-body/arg[0]/fn-body/arg[0]/arg[0]/fn-body
+(def spawned (fn () (scope (fn (s) (await (spawn (fn () (ask)) s))))))
 ;!! type.unhandled_effect timed/body/fn-body/arg[1]/fn-body
 (def timed (fn () (timeout 10 (fn () (ask)))))
 ;!! type.unhandled_effect raced/body/fn-body/arg[0]/fn-body
 (def raced (fn () (race (fn () (ask)) (fn () 1))))
 ; Through a wrapper that passes its thunk on to spawn.
-(def go (fn (s f) (spawn s f)))
+(def go (fn (s f) (spawn f s)))
 ;!! type.unhandled_effect wrapped/body/fn-body/arg[0]/fn-body/arg[0]/arg[1]/fn-body
 (def wrapped (fn () (scope (fn (s) (await (go s (fn () (ask))))))))
 ; Neither may a CAF.

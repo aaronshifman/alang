@@ -1,2 +1,2 @@
 (namespace task.internal)
-(def feed (fn (c xs) (fold (fn (u x) (send c x)) unit xs)))
+(def feed (fn (c xs) (fold (fn (u x) (send x c)) unit xs)))

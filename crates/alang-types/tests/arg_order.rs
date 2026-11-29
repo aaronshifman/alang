@@ -123,7 +123,7 @@ const ORDER: &[(&str, &str, &str)] = &[
     (
         "spawn",
         "subject-last",
-        "(forall (a e) (-> Scope (-> Unit (! e a)) (! [exn async | e] (Task a))))",
+        "(forall (a e) (-> (-> Unit (! e a)) Scope (! [exn async | e] (Task a))))",
     ),
     (
         "timeout",
@@ -138,12 +138,12 @@ const ORDER: &[(&str, &str, &str)] = &[
     (
         "send",
         "subject-last",
-        "(forall (a) (-> (Chan a) a (! [exn async] Unit)))",
+        "(forall (a) (-> a (Chan a) (! [exn async] Unit)))",
     ),
     (
         "with-mutex",
         "subject-last",
-        "(forall (a b e) (-> (Mutex a) (-> a (! e (Pair a b))) (! [exn async | e] b)))",
+        "(forall (a b e) (-> (-> a (! e (Pair a b))) (Mutex a) (! [exn async | e] b)))",
     ),
 ];
 

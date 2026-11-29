@@ -96,7 +96,7 @@ fn loopback_works_without_a_note() {
     let f = fx(false);
     f.ok("define", json!({ "source": ECHO }));
     let r = f.eval(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write #x\"68656c6c6f\" c))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn (fn () (echo-one l)) s)) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write #x\"68656c6c6f\" c))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
     );
     assert_eq!(r["value"], "(Ok #x\"68656c6c6f\")", "{r}");
     assert!(r.get("notes").is_none(), "{r}");
@@ -219,7 +219,7 @@ fn connecting_by_name_reaches_a_loopback_listener() {
     let f = fx(false);
     f.ok("define", json!({ "source": ECHO }));
     let r = f.eval(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"localhost\" (port-of l)))) (w (ok (tcp-write #x\"6869\" c))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn (fn () (echo-one l)) s)) (c (ok (tcp-connect \"localhost\" (port-of l)))) (w (ok (tcp-write #x\"6869\" c))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
     );
     assert_eq!(r["value"], "(Ok #x\"6869\")", "{r}");
     assert!(r.get("notes").is_none(), "{r}");

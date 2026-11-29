@@ -9,9 +9,9 @@ const ASK: &str = "(effect Ask (ask : (-> Int)))\n";
 /// A continuation in data (a row parameter): `Kk` resumes, `Done` is a finished body.
 const KK: &str = "(data (Kk e) (Kk (-> Int (! e (Kk e)))) (Done Int))\n";
 const STOP: &str = "(effect Stop (stop : (-> Unit)))\n\
-    (def bump (fn (m) (with-mutex m (fn (n) (let ((u (stop))) (Pair (+ n 1) unit))))))\n";
+    (def bump (fn (m) (with-mutex (fn (n) (let ((u (stop))) (Pair (+ n 1) unit))) m)))\n";
 /// A suspended body that holds an open scope with a long-sleeping task.
-const HELD: &str = "(def held (fn () (handle (scope (fn (s) (let ((t (spawn s (fn () (sleep 1000))))) (ask)))) \
+const HELD: &str = "(def held (fn () (handle (scope (fn (s) (let ((t (spawn (fn () (sleep 1000)) s))) (ask)))) \
     (ask (k) (Kk k)) (return (x) (Done x)))))\n";
 
 #[test]
@@ -40,8 +40,8 @@ fn ten_million_tail_resumptive_performs_run_in_constant_native_stack() {
     let prog = |clause: &str| {
         let c = codebase(&format!(
             "{ASK}(def spin (fn (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc (ask))))))\n\
-             (def main (fn () (println (show (scope (fn (s) (await (spawn s (fn () \
-             (handle (spin 10000000 0) (ask (k) {clause})))))))))))"
+             (def main (fn () (println (show (scope (fn (s) (await (spawn (fn () \
+             (handle (spin 10000000 0) (ask (k) {clause}))) s))))))))"
         ));
         build_main(&c)
     };
@@ -72,7 +72,7 @@ fn a_task_parks_inside_a_handled_body_and_a_clause_and_resumes_elsewhere() {
     assert_eq!(
         agrees(&format!(
             "{ASK}(def go (fn (n acc) (if (<= n 0) acc (let ((u (sleep 1))) (go (- n 1) (+ acc (ask)))))))\n\
-                         (def main (fn () (println (show (scope (fn (s) (let ((ts (spawn s (fn () (handle (go 50 0) (ask (k) (let ((u (sleep 1))) (k 1)))))))) (await ts))))))))"
+                         (def main (fn () (println (show (scope (fn (s) (let ((ts (spawn (fn () (handle (go 50 0) (ask (k) (let ((u (sleep 1))) (k 1))))) s))) (await ts))))))))"
         )),
         "50\n"
     );
@@ -163,7 +163,7 @@ fn fault_row_6_a_continuation_does_not_cross_to_a_spawned_task() {
     }
     fault_row(
         ASK,
-        "(handle (ask) (ask (k) (scope (fn (s) (await (spawn s (fn () (k 1))))))))",
+        "(handle (ask) (ask (k) (scope (fn (s) (await (spawn (fn () (k 1)) s))))))",
         "task.not_sendable",
     );
 }
@@ -175,7 +175,7 @@ fn fault_row_7_a_continuation_is_not_sent() {
     }
     fault_row(
         ASK,
-        "(handle (ask) (ask (k) (let ((c (chan 1)) (u (send c k))) 0)))",
+        "(handle (ask) (ask (k) (let ((c (chan 1)) (u (send k c))) 0)))",
         "task.not_sendable",
     );
 }
@@ -192,8 +192,8 @@ fn fault_row_8_unwind_drop_releases_a_held_mutex() {
 }
 
 /// A body that opens a scope holding a task which would print after ten minutes, then performs.
-const SLEEPER: &str = "(scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 600000))) \
-    (println \"late\")))))) (ask))))";
+const SLEEPER: &str = "(scope (fn (s) (let ((t (spawn (fn () (let ((u (sleep 600000))) \
+    (println \"late\"))) s))) (ask))))";
 
 #[test]
 fn fault_row_9_unwind_drop_cancels_an_open_scope() {
@@ -228,8 +228,8 @@ fn fault_row_10_a_drop_during_a_faults_unwind() {
     // unwinds the callback (releasing the lock) before it drains the scope.
     let m = fault_row(
         STOP,
-        "(let ((m (mutex 0))) (handle (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 600000))) \
-         (println \"late\")))))) (bump m)))) (stop (k) (let ((r (ref k))) (panic \"clause\")))))",
+        "(let ((m (mutex 0))) (handle (scope (fn (s) (let ((t (spawn (fn () (let ((u (sleep 600000))) \
+         (println \"late\"))) s))) (bump m)))) (stop (k) (let ((r (ref k))) (panic \"clause\")))))",
         "eval.panic",
     );
     assert!(m.starts_with("error[eval.panic]: clause"), "{m}");
@@ -301,7 +301,7 @@ fn a_resume_through_a_primitives_callback_is_blamed_on_its_caller() {
     let m = faults_alike(
         &format!(
             "{ASK}(def main (fn () (let ((m (mutex 0)) (x (handle (let ((y (ask))) (Pair y y)) \
-             (ask (k) (let ((a (k 1)) (b (with-mutex m k))) a))))) unit)))"
+             (ask (k) (let ((a (k 1)) (b (with-mutex k m))) a))))) unit)))"
         ),
         "eval.resumed_twice",
     );
@@ -318,8 +318,8 @@ fn a_dropped_body_releases_its_mutex_before_the_next_with_mutex() {
     assert_eq!(
         agrees(&format!(
             "{STOP}(def main (fn () (let ((m (mutex 0)) (a (handle (bump m) (stop (k) unit))) \
-             (b (with-mutex m (fn (n) (Pair n n)))) (c (handle (bump m) (stop (k) (k unit)))) \
-             (d (with-mutex m (fn (n) (Pair n n))))) (println (show (+ (* b 10) d))))))"
+             (b (with-mutex (fn (n) (Pair n n)) m)) (c (handle (bump m) (stop (k) (k unit)))) \
+             (d (with-mutex (fn (n) (Pair n n)) m))) (println (show (+ (* b 10) d))))))"
         )),
         "1\n"
     );
@@ -334,7 +334,7 @@ fn cancelling_a_task_unwinds_its_suspended_continuation() {
         agrees(&format!(
             "{ASK}(def worker (fn (c) (handle (+ (ask) 1) (ask (k) (match (recv c) ((None) 0) ((Some v) (k v)))))))\n\
              (def main (fn () (let ((c (the (Chan Int) (chan 0))) \
-             (u (scope (fn (s) (let ((t (spawn s (fn () (worker c)))) (y (sleep 20)) (v (cancel t))) unit))))) \
+             (u (scope (fn (s) (let ((t (spawn (fn () (worker c)) s)) (y (sleep 20)) (v (cancel t))) unit))))) \
              (println \"7\"))))"
         )),
         "7\n"
@@ -351,7 +351,7 @@ fn a_drop_that_would_park_under_a_held_mutex_faults() {
     faults_alike(
         &format!(
             "{ASK}{KK}{HELD}(def main (fn () (let ((m (mutex 0)) (r (ref (held))) \
-             (x (with-mutex m (fn (n) (let ((u (ref-set! (Done 0) r))) (Pair n (handle 1 (ask (k) (k 1))))))))) unit)))"
+             (x (with-mutex (fn (n) (let ((u (ref-set! (Done 0) r))) (Pair n (handle 1 (ask (k) (k 1)))))) m))) unit)))"
         ),
         "mutex.yield_while_locked",
     );
@@ -366,8 +366,8 @@ fn a_drop_queued_at_a_tasks_end_runs_in_that_task() {
     // end) whose body holds a mutex: its drop unwinds in the task, not in main (I1).
     faults_alike(
         &format!(
-            "{ASK}{KK}(def main (fn () (let ((x (scope (fn (s) (let ((m (mutex 0))) (await (spawn s (fn () (handle (with-mutex m \
-             (fn (n) (let ((u (ask))) (Pair n (Done n))))) (ask (k) (Kk k))))))))))) unit)))"
+            "{ASK}{KK}(def main (fn () (let ((x (scope (fn (s) (let ((m (mutex 0))) (await (spawn (fn () (handle (with-mutex (fn (n) (let ((u (ask))) (Pair n (Done n)))) \
+             m) (ask (k) (Kk k)))) s))))))) unit)))"
         ),
         "task.not_sendable",
     );
@@ -383,7 +383,7 @@ fn a_continuation_resumed_by_another_task_faults() {
     let m = faults_alike(
         &format!(
             "{ASK}{KK}(def g (let ((u (sleep 5))) (handle (+ (ask) 1) (ask (k) (Kk k)) (return (x) (Done x)))))\n\
-             (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (match g ((Kk f) 0) ((Done x) x))))) (y (sleep 1))) \
+             (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn (fn () (match g ((Kk f) 0) ((Done x) x))) s)) (y (sleep 1))) \
              (match g ((Kk f) (match (f 1) ((Kk h) 0) ((Done x) x))) ((Done x) x))))))) unit)))"
         ),
         "task.not_sendable",
@@ -448,7 +448,7 @@ fn a_continuation_whose_task_has_ended_is_abandoned_when_dropped() {
     // task's fault is the outcome and the leak check finds nothing.
     let m = faults_alike(
         &format!(
-            "{ASK}{KK}{STASH}(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
+            "{ASK}{KK}{STASH}(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn (fn () (let ((x g)) 0)) s)) (y (sleep 1)) \
              (u (ref-set! (Done 1) g))) 0))))) unit)))"
         ),
         "task.not_sendable",
@@ -466,12 +466,12 @@ fn an_abandoned_continuation_gives_back_its_mutex() {
     let m = faults_alike(
         &format!(
             "{ASK}{KK}(def mm (mutex 0))\n\
-             (def bodym (fn () (with-mutex mm (fn (n) (let ((u (ask))) (Pair (+ n 1) unit))))))\n\
+             (def bodym (fn () (with-mutex (fn (n) (let ((u (ask))) (Pair (+ n 1) unit))) mm)))\n\
              (def stash (fn (r) (handle (bodym) (ask (k) (let ((u (ref-set! (Kk k) r))) (Done 0))) \
              (return (x) (Done 0)))))\n\
              (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n\
-             (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
-             (u (ref-set! (Done 1) g))) (with-mutex mm (fn (n) (Pair n n)))))))) unit)))"
+             (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn (fn () (let ((x g)) 0)) s)) (y (sleep 1)) \
+             (u (ref-set! (Done 1) g))) (with-mutex (fn (n) (Pair n n)) mm)))))) unit)))"
         ),
         "task.not_sendable",
     );
@@ -491,7 +491,7 @@ fn an_unwinding_tasks_drain_wakes_a_child_blocked_on_a_suspended_lock() {
         &format!(
             "{STOP}(def spin (fn (n) (if (<= n 0) 0 (spin (- n 1)))))\n\
              (def main (fn () (let ((m (mutex 0)) \
-             (x (scope (fn (s) (handle (bump m) (stop (k) (let ((t (spawn s (fn () (with-mutex m (fn (n) (Pair n n)))))) \
+             (x (scope (fn (s) (handle (bump m) (stop (k) (let ((t (spawn (fn () (with-mutex (fn (n) (Pair n n)) m)) s)) \
              (w (spin 300000)) (z (/ 1 0))) unit))))))) unit)))"
         ),
         "eval.div_by_zero",
@@ -509,8 +509,8 @@ fn a_scope_runs_its_bodys_drops_before_it_waits() {
     assert_eq!(
         agrees(&format!(
             "{STOP}(def main (fn () (let ((m (mutex 0)) (x (scope (fn (s) (handle (bump m) (stop (k) \
-             (let ((t (spawn s (fn () (with-mutex m (fn (n) (Pair n n))))))) unit))))))) \
-             (println (show (with-mutex m (fn (n) (Pair n n))))))))"
+             (let ((t (spawn (fn () (with-mutex (fn (n) (Pair n n)) m)) s))) unit))))))) \
+             (println (show (with-mutex (fn (n) (Pair n n)) m))))))"
         )),
         "0\n"
     );
@@ -526,9 +526,9 @@ fn a_scopes_drop_point_cancels_a_dropped_bodys_tasks_in_both_backends() {
     // task is cancelled before it prints (Task 16 review).
     assert_eq!(
         agrees(&format!(
-            "{ASK}{KK}(def held (fn () (handle (scope (fn (s) (let ((t (spawn s (fn () (let ((u (sleep 10))) \
-             (println \"inner ran\")))))) (ask)))) (ask (k) (Kk k)) (return (x) (Done x)))))\n\
-             (def main (fn () (let ((v (scope (fn (s) (let ((t (spawn s (fn () (sleep 50)))) \
+            "{ASK}{KK}(def held (fn () (handle (scope (fn (s) (let ((t (spawn (fn () (let ((u (sleep 10))) \
+             (println \"inner ran\"))) s))) (ask)))) (ask (k) (Kk k)) (return (x) (Done x)))))\n\
+             (def main (fn () (let ((v (scope (fn (s) (let ((t (spawn (fn () (sleep 50)) s)) \
              (a (match (held) ((Kk f) 1) ((Done x) x)))) a))))) (println \"end\"))))"
         )),
         "end\n"
@@ -576,8 +576,8 @@ fn recursion_in_a_body_goes_as_deep_as_outside_it() {
         ("2000001\n", "", 0)
     );
     let c = codebase(&format!(
-        "{deep}(def main (fn () (println (show (scope (fn (s) (await (spawn s (fn () \
-         (handle (+ (ask) (deep 2000000)) (ask (k) (k 1))))))))))))"
+        "{deep}(def main (fn () (println (show (scope (fn (s) (await (spawn (fn () \
+         (handle (+ (ask) (deep 2000000)) (ask (k) (k 1)))) s))))))))"
     ));
     let r = run_with_timeout(&build_main(&c).path, 2, &here(), LIMIT);
     assert!(
@@ -615,7 +615,7 @@ fn handlers_run_clean_under_thread_sanitizer() {
     }
     let src = format!(
         "{ASK}(def go (fn (n acc) (if (<= n 0) acc (let ((u (sleep 1))) (go (- n 1) (+ acc (ask)))))))\n\
-         (def main (fn () (println (show (scope (fn (s) (let ((ts (spawn s (fn () (handle (go 20 0) (ask (k) (let ((u (sleep 1))) (k 1)))))))) (await ts))))))))"
+         (def main (fn () (println (show (scope (fn (s) (let ((ts (spawn (fn () (handle (go 20 0) (ask (k) (let ((u (sleep 1))) (k 1))))) s))) (await ts))))))))"
     );
     let b = build_sanitized(&codebase(&src), "thread");
     if !sanitizer_works("thread", true) {

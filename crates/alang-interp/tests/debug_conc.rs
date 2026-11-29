@@ -9,7 +9,7 @@ use common::*;
 
 #[test]
 fn stepping_across_tasks_is_deterministic_and_says_which_task() {
-    let defs = "(def work (fn (n) (+ n 1)))\n(def go (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (work 1)))) (b (spawn s (fn () (work 2))))) (+ (await a) (await b)))))))";
+    let defs = "(def work (fn (n) (+ n 1)))\n(def go (fn (u) (scope (fn (s) (let ((a (spawn (fn () (work 1)) s)) (b (spawn (fn () (work 2)) s))) (+ (await a) (await b)))))))";
     let run = || {
         let config = Config { seed: 7, ..long() };
         let (_cb, mut s, _, _) = session_opts(defs, "(go unit)", with_config(config));
@@ -41,7 +41,7 @@ fn stepping_across_tasks_is_deterministic_and_says_which_task() {
 
 #[test]
 fn a_fault_in_a_task_is_a_resumable_stop() {
-    let defs = "(def go (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (/ 1 0))))) (await a))))))";
+    let defs = "(def go (fn (u) (scope (fn (s) (let ((a (spawn (fn () (/ 1 0)) s))) (await a))))))";
     let (_cb, mut s, _, _) = session_cb(defs, "(go unit)");
     let r = s.step(Mode::Continue).unwrap();
     assert!(

@@ -1860,9 +1860,9 @@ static W spawn_into(int32_t fid, W s, W f, int idx) {
     push_runnable(t);
     return h;
 }
-/* `(spawn s f)`: a new task runs `(f unit)`. The scope is checked before sendability, as in the
+/* `(spawn f s)`: a new task runs `(f unit)`. The scope is checked before sendability, as in the
  * interpreter. */
-W rt_p_spawn(int32_t fid, W s, W f) {
+W rt_p_spawn(int32_t fid, W f, W s) {
     if (!IS_PTR(s) || HDR(s)->tag != T_SCOPE) INTERNAL(fid, "expected a Scope");
     ScopeO *g = AS(ScopeO, s);
     lock_open_scope(g, fid);
@@ -2023,10 +2023,10 @@ W rt_p_chan(int32_t fid, W n) {
     return c;
 }
 
-/* `(send c v)`: waits while the buffer holds cap + (registered receivers) values (R7). As in the
+/* `(send v c)`: waits while the buffer holds cap + (registered receivers) values (R7). As in the
  * interpreter, sendability is checked before the channel is closed. Takes ownership of neither.
  * Cancellable: after every wake, a cancellation is checked first. */
-W rt_p_send(int32_t fid, W c, W v) {
+W rt_p_send(int32_t fid, W v, W c) {
     yield_point(fid);
     not_sendable(fid, v, "the value sent on a channel");
     ChanO *ch = want_chan(fid, c);
@@ -2181,9 +2181,9 @@ static void mutex_unwind(MutexGuard *mg) {
     if (me->fib->dropping != DROP_ABANDON) me->lock_depth--;
     mutex_release(mg->o, 0, 0);
 }
-/* `(with-mutex m f)`: `f` gets a shared reference to the contents and returns `(Pair new out)`;
+/* `(with-mutex f m)`: `f` gets a shared reference to the contents and returns `(Pair new out)`;
  * the contents are replaced only on a normal return (R6). Takes ownership of neither. */
-W rt_p_with_mutex(int32_t fid, W m, W f) {
+W rt_p_with_mutex(int32_t fid, W f, W m) {
     yield_point(fid);
     MutexO *o = want_mutex(fid, m);
     Task *me = cur_task();

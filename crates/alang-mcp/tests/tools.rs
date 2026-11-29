@@ -1625,8 +1625,8 @@ fn a_viewed_expansion_in_a_namespace_is_what_eval_runs() {
     );
 }
 
-const RACE: &str = "(def two (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (print \"a\"))))
-                                                    (b (spawn s (fn () (print \"b\")))))
+const RACE: &str = "(def two (fn (u) (scope (fn (s) (let ((a (spawn (fn () (print \"a\")) s))
+                                                    (b (spawn (fn () (print \"b\")) s)))
                                                 unit)))))";
 
 #[test]

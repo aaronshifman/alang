@@ -287,7 +287,7 @@ fn conn_and_listener_are_opaque_and_sendable() {
         let errs = run(src).unwrap_err();
         assert_eq!(errs[0].0, "type.not_first_order", "{src}: {errs:?}");
     }
-    types("(def f (fn (s c) (spawn s (fn () (tcp-close c)))))");
+    types("(def f (fn (s c) (spawn (fn () (tcp-close c)) s)))");
 }
 
 #[test]
@@ -299,7 +299,7 @@ fn effects_are_inferred_from_the_builtins_a_function_calls() {
              (def cell (fn (x) (ref-get (ref x))))\n\
              (def half (fn (x) (/ x 2)))\n\
              (def clock (fn () (now-ms)))\n\
-             (def go (fn () (scope (fn (s) (await (spawn s (fn () (println \"x\"))))))))"
+             (def go (fn () (scope (fn (s) (await (spawn (fn () (println \"x\")) s))))))"
         ),
         pairs(&[
             ("inc", "(-> Int Int)"),
@@ -463,7 +463,7 @@ fn a_recursive_call_under_an_effectful_higher_order_function_checks() {
     assert_eq!(
         types(
             "(def node (fn (d) (if (<= d 0) 1 \
-               (scope (fn (s) (await (spawn s (fn () (node (- d 1))))))))))"
+               (scope (fn (s) (await (spawn (fn () (node (- d 1))) s)))))))"
         ),
         pairs(&[("node", "(-> Int (! [exn div async] Int))")])
     );
@@ -472,7 +472,7 @@ fn a_recursive_call_under_an_effectful_higher_order_function_checks() {
 #[test]
 fn references_within_a_group_carry_a_non_value_s_effects() {
     // A CAF that reaches itself through a thunk (which may not terminate: `div`).
-    let checked = run("(def g : Int (scope (fn (s) (await (spawn s (fn () g))))))").unwrap();
+    let checked = run("(def g : Int (scope (fn (s) (await (spawn (fn () g) s)))))").unwrap();
     assert_eq!(
         checked.defs[0].effects,
         Labels::EXN.union(Labels::ASYNC).union(Labels::DIV)

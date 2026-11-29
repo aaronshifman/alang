@@ -237,7 +237,7 @@ Define these, then run the server and a client together in one eval:
 (match (tcp-listen "127.0.0.1" 0)
   ((Err e) (Err e))
   ((Ok l) (scope (fn (s)
-    (let ((server (spawn s (fn () (serve l echo))))
+    (let ((server (spawn (fn () (serve l echo)) s))
           (port (match (listener-addr l) ((Pair _ p) p))))
       (match (tcp-connect "127.0.0.1" port)
         ((Err e) (let ((v (listener-close l))) (Err e)))

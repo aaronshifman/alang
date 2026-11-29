@@ -1206,7 +1206,7 @@
 (data Client (HttpClient Int Int Int (Mutex (List (Pair String Conn)))))
 
 ; The pool's size (the client's mutex, read and put back unchanged).
-(def internal.idle-count (fn (cl) (match cl ((HttpClient _ _ _ m) (with-mutex m (fn (xs) (Pair xs (length xs))))))))
+(def internal.idle-count (fn (cl) (match cl ((HttpClient _ _ _ m) (with-mutex (fn (xs) (Pair xs (length xs))) m)))))
 
 (spec client-with : (-> Int Int Int (! [async] Client))
   (prop fields (fn (r b n) (match (client-with r b n) ((HttpClient r2 b2 n2 m)
@@ -1421,7 +1421,7 @@
 ; c back in cl's pool for key k when keep and there is room, else closed.
 (def internal.release (fn (cl k c keep) (match cl ((HttpClient _ _ n m)
   (if keep
-    (match (with-mutex m (fn (xs) (internal.put-idle xs k c n)))
+    (match (with-mutex (fn (xs) (internal.put-idle xs k c n)) m)
       ((Some x) (tcp-close x))
       ((None) unit))
     (tcp-close c))))))
@@ -1443,7 +1443,7 @@
 ; on a new connection, for GET and HEAD.
 (def internal.attempt (fn (cl req) (match cl ((HttpClient _ _ _ m) (match req ((HttpRequest meth u _ _)
   (let ((k (internal.key u)))
-    (match (with-mutex m (fn (xs) (internal.take-idle xs k)))
+    (match (with-mutex (fn (xs) (internal.take-idle xs k)) m)
       ((None) (internal.fresh cl k req))
       ((Some c) (match (internal.on cl k c req)
         ((Ok r) (Ok r))

@@ -710,8 +710,8 @@ fn an_effects_session() {
 }
 
 /// Two spawned tasks print `a` and `b`; the seed picks their order (Task 6's `RACE`).
-const RACE: &str = "(def two (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (print \"a\"))))
-                                                    (b (spawn s (fn () (print \"b\")))))
+const RACE: &str = "(def two (fn (u) (scope (fn (s) (let ((a (spawn (fn () (print \"a\")) s))
+                                                    (b (spawn (fn () (print \"b\")) s)))
                                                 unit)))))";
 
 impl Session {

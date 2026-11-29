@@ -2020,7 +2020,7 @@ const DEBUG_DEFS: &str = "(def g (fn (n) (* n 2)))
 (def small (fn (n) (< n 4)))
 (law all_small (fn (n) (if (< n 0) true (small n))))
 (def loud (fn (x) (let ((u (println \"hi\"))) (/ 10 x))))
-(def bad (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (/ 1 0))))) (await a))))))
+(def bad (fn (u) (scope (fn (s) (let ((a (spawn (fn () (/ 1 0)) s))) (await a))))))
 (def deep (fn (n) (if (<= n 0) (/ 1 n) (+ 1 (deep (- n 1))))))
 (def spin (fn (n) (spin (+ n 1))))";
 
@@ -2261,8 +2261,8 @@ fn eval_takes_a_seed_and_a_real_clock() {
     std::fs::write(
         &src,
         "(def z 0)
-(def two (fn (u) (scope (fn (s) (let ((a (spawn s (fn () (print \"a\"))))
-                                      (b (spawn s (fn () (print \"b\")))))
+(def two (fn (u) (scope (fn (s) (let ((a (spawn (fn () (print \"a\")) s))
+                                      (b (spawn (fn () (print \"b\")) s)))
                                   unit)))))",
     )
     .unwrap();

@@ -34,7 +34,7 @@ fn a_property_that_performs_a_user_effect_is_refused() {
 fn stored_schemes_keep_their_task_rows() {
     // H24's interim gap: a wrapper's task-row flag survives storing and reloading.
     let mut cb = Codebase::open_in_memory().unwrap();
-    cb.define("(def go (fn (s f) (spawn s f)))").unwrap();
+    cb.define("(def go (fn (s f) (spawn f s)))").unwrap();
     let cx = cb.eval_context().unwrap();
     assert_eq!(cx.env().globals["go"].task_rows.len(), 1);
     cb.define("(def use (fn (s) (go s (fn () 1))))").unwrap();

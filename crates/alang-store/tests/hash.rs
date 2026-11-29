@@ -469,7 +469,7 @@ fn effects_outside_the_batch_resolve_through_the_resolver() {
 
 #[test]
 fn task_rows_and_row_parameters_are_hashed() {
-    let b = hash("(def go (fn (s f) (spawn s f)))");
+    let b = hash("(def go (fn (s f) (spawn f s)))");
     assert_eq!(member_of(&b, "go").scheme.task_rows.len(), 1);
     let b = hash("(data (Handler e) (H (-> Int (! e Int))))");
     let (h, i) = data(&b, "Handler");

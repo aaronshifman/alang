@@ -5,7 +5,7 @@ use support::*;
 
 const LISTS: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
     (def range (fn (i n) (if (>= i n) (Nil) (Cons i (range (+ i 1) n)))))\n\
-    (def spawn-all (fn (s f xs) (match xs ((Nil) (Nil)) ((Cons x t) (Cons (spawn s (fn () (f x))) (spawn-all s f t))))))\n\
+    (def spawn-all (fn (s f xs) (match xs ((Nil) (Nil)) ((Cons x t) (Cons (spawn (fn () (f x)) s) (spawn-all s f t))))))\n\
     (def await-all (fn (ts) (match ts ((Nil) (Nil)) ((Cons t r) (Cons (await t) (await-all r))))))\n\
     (def sum (fn (xs) (match xs ((Nil) 0) ((Cons x t) (+ x (sum t))))))\n";
 
@@ -49,10 +49,10 @@ fn a_million_channel_messages() {
         return;
     }
     expect(
-        "(def ping (fn (a b n) (if (<= n 0) (close a) (let ((u (send a n))) (match (recv b) ((None) unit) ((Some x) (ping a b (- n 1))))))))\n\
-         (def pong (fn (a b k) (match (recv a) ((None) k) ((Some x) (let ((u (send b x))) (pong a b (+ k 1)))))))\n\
+        "(def ping (fn (a b n) (if (<= n 0) (close a) (let ((u (send n a))) (match (recv b) ((None) unit) ((Some x) (ping a b (- n 1))))))))\n\
+         (def pong (fn (a b k) (match (recv a) ((None) k) ((Some x) (let ((u (send x b))) (pong a b (+ k 1)))))))\n\
          (def main (fn () (let ((a (chan 0)) (b (chan 0)) \
-           (k (scope (fn (s) (let ((p (spawn s (fn () (ping a b 500000))))) (pong a b 0)))))) (println (show k)))))",
+           (k (scope (fn (s) (let ((p (spawn (fn () (ping a b 500000)) s))) (pong a b 0)))))) (println (show k)))))",
         "500000\n",
     );
 }
@@ -83,7 +83,7 @@ fn stack_overflow_inside_a_task() {
     }
     let b = build_main(&codebase(
         "(def f (fn (n) (+ 1 (f n))))\n\
-         (def main (fn () (let ((x (scope (fn (s) (await (spawn s (fn () (f 0)))))))) unit)))",
+         (def main (fn () (let ((x (scope (fn (s) (await (spawn (fn () (f 0)) s)))))) unit)))",
     ));
     for threads in [8, 1] {
         let t = std::time::Instant::now();
@@ -289,11 +289,11 @@ fn cancellation_storms() {
         return;
     }
     let storm = "(data (List a) (Nil) (Cons a (List a)))\n\
-        (def spawn-n (fn (s n f) (if (<= n 0) (Nil) (Cons (spawn s f) (spawn-n s (- n 1) f)))))\n\
+        (def spawn-n (fn (s n f) (if (<= n 0) (Nil) (Cons (spawn f s) (spawn-n s (- n 1) f)))))\n\
         (def cancel-all (fn (ts) (match ts ((Nil) unit) ((Cons t r) (let ((u (cancel t))) (cancel-all r))))))\n\
         (def take (fn (c n) (if (<= n 0) unit (let ((x (recv c))) (take c (- n 1))))))\n\
         (def main (fn () (let ((block (the (Chan Int) (chan 0))) (started (chan 20000)) \
-          (u (scope (fn (s) (let ((ts (spawn-n s 20000 (fn () (let ((v (send started 1))) (recv block))))) \
+          (u (scope (fn (s) (let ((ts (spawn-n s 20000 (fn () (let ((v (send 1 started))) (recv block))))) \
             (w (take started 20000))) (cancel-all ts)))))) (println \"ok\"))))";
     let timeouts = "(def go (fn (n k) (if (<= n 0) k (match (timeout 1 (fn () (sleep 60000))) ((None) (go (- n 1) (+ k 1))) ((Some x) (go (- n 1) k))))))\n\
         (def main (fn () (println (show (go 2000 0)))))";
@@ -324,8 +324,8 @@ const GENERATORS: &str = "(effect (Yield a) (emit : (-> a Unit)))\n\
 /// A task that parks inside a handled body and inside its clause (handlers.rs).
 const PARKS: &str = "(effect Ask (ask : (-> Int)))\n\
     (def go (fn (n acc) (if (<= n 0) acc (let ((u (sleep 1))) (go (- n 1) (+ acc (ask)))))))\n\
-    (def main (fn () (println (show (scope (fn (s) (let ((ts (spawn s (fn () (handle (go 50 0) \
-    (ask (k) (let ((u (sleep 1))) (k 1)))))))) (await ts))))))))";
+    (def main (fn () (println (show (scope (fn (s) (let ((ts (spawn (fn () (handle (go 50 0) \
+    (ask (k) (let ((u (sleep 1))) (k 1))))) s))) (await ts))))))))";
 
 /// 1,000 tasks, each collecting the squares of 0..100 under its own handler (U6).
 fn many_handlers() -> String {
@@ -370,10 +370,10 @@ fn cancelling_tasks_with_suspended_continuations() {
     expect_under(
         &format!(
             "{ASK}(data (List a) (Nil) (Cons a (List a)))\n\
-             (def spawn-n (fn (s n f) (if (<= n 0) (Nil) (Cons (spawn s f) (spawn-n s (- n 1) f)))))\n\
+             (def spawn-n (fn (s n f) (if (<= n 0) (Nil) (Cons (spawn f s) (spawn-n s (- n 1) f)))))\n\
              (def cancel-all (fn (ts) (match ts ((Nil) unit) ((Cons t r) (let ((u (cancel t))) (cancel-all r))))))\n\
              (def take (fn (c n) (if (<= n 0) unit (let ((x (recv c))) (take c (- n 1))))))\n\
-             (def worker (fn (c started) (handle (+ (ask) 1) (ask (k) (let ((v (send started 1))) \
+             (def worker (fn (c started) (handle (+ (ask) 1) (ask (k) (let ((v (send 1 started))) \
              (match (recv c) ((None) 0) ((Some v) (k v))))))))\n\
              (def main (fn () (let ((block (the (Chan Int) (chan 0))) (started (chan 2000)) \
              (u (scope (fn (s) (let ((ts (spawn-n s 2000 (fn () (worker block started)))) \
@@ -416,11 +416,11 @@ fn handlers_tasks_and_cancellation_mixed() {
         agrees(&format!(
             "{ASK}(data (L a) (Nil) (Cons a (L a)))\n\
              (data (Kk e) (Kk (-> Int (! e (Kk e)))) (Done Int))\n\
-             (def inner (fn (i) (handle (scope (fn (s) (let ((t (spawn s (fn () (sleep (* 3 i))))) (z (yield))) (+ (ask) 1)))) \
+             (def inner (fn (i) (handle (scope (fn (s) (let ((t (spawn (fn () (sleep (* 3 i))) s)) (z (yield))) (+ (ask) 1)))) \
              (ask (k) (let ((u (sleep i))) (k 1))))))\n\
              (def w (fn (i) (let ((x (handle (+ (ask) (inner (% i 7))) (ask (k) (let ((q (ref (Kk k))) (y (yield))) (Kk k))) \
              (return (v) (Done v)))) (z (sleep (% i 5)))) (match x ((Done v) v) ((Kk f) 0)))))\n\
-             (def spawnall (fn (s n acc) (if (<= n 0) acc (spawnall s (- n 1) (Cons (spawn s (fn () (w n))) acc)))))\n\
+             (def spawnall (fn (s n acc) (if (<= n 0) acc (spawnall s (- n 1) (Cons (spawn (fn () (w n)) s) acc)))))\n\
              (def cancelall (fn (xs) (match xs ((Nil) unit) ((Cons t r) (let ((u (cancel t)) (y (yield))) (cancelall r))))))\n\
              (def main (fn () (let ((u (scope (fn (s) (let ((ts (spawnall s 300 (Nil))) (y (sleep 3))) (cancelall ts)))))) \
              (println \"done\"))))"
@@ -435,7 +435,7 @@ fn handlers_tasks_and_cancellation_mixed() {
              (def sumask (fn (n acc) (if (<= n 0) acc (sumask (- n 1) (+ acc (ask))))))\n\
              (def kid (fn (v) (handle (handle (+ (sumask 100 0) (let ((u (tell v))) (ask))) (tell (x k) (+ x (k unit)))) \
              (ask (k) (let ((y (yield))) (k v))))))\n\
-             (def body (fn (s n) (if (<= n 0) (ask) (let ((t (spawn s (fn () (kid n)))) (a (ask)) (r (body s (- n 1))) (w (await t))) \
+             (def body (fn (s n) (if (<= n 0) (ask) (let ((t (spawn (fn () (kid n)) s)) (a (ask)) (r (body s (- n 1))) (w (await t))) \
              (+ (+ a r) w)))))\n\
              (def main (fn () (println (show (handle (scope (fn (s) (body s 50))) (ask (k) (let ((u (sleep 1))) (k 1000))))))))"
         )),

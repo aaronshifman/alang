@@ -1,6 +1,6 @@
 (effect Ask (ask : (-> Int)))
 (def worker (fn (c) (handle (+ (ask) 1) (ask (k) (match (recv c) ((None) 0) ((Some v) (k v)))))))
 (def main (fn () (let ((c (the (Chan Int) (chan 0)))
-                       (u (scope (fn (s) (let ((t (spawn s (fn () (worker c)))) (y (sleep 20)) (v (cancel t))) unit))))
+                       (u (scope (fn (s) (let ((t (spawn (fn () (worker c)) s)) (y (sleep 20)) (v (cancel t))) unit))))
                        (w (println "cancelled")))
                    unit)))

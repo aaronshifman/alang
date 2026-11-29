@@ -1227,3 +1227,57 @@ fn a_batch_types_bad_option_is_refused_at_the_option() {
         "{ds:?}"
     );
 }
+
+/// A twin's own via functions are its options, named relative to its namespace (A1.5): a
+/// byte-identical `bb.Bag` whose `bb.bag-of` faults and whose `bb.bag-items` is no function is
+/// refused, whether its twin is stored or in the same batch, and so is an update that breaks
+/// one of them later.
+#[test]
+fn a_twins_own_via_functions_are_checked() {
+    let bag = |ns: &str, of: &str, items: &str| {
+        format!(
+            "(namespace {ns})\n(data (L a) (N) (C a (L a)))\n\
+             (def bag-of {of})\n(def bag-items {items})\n\
+             (data (Bag a) (opaque) (generate-via bag-of) (canonical-via bag-items) (Bag (L a)))"
+        )
+    };
+    let good = |ns: &str| bag(ns, "(fn (xs) (Bag xs))", "(fn (b) (match b ((Bag xs) xs)))");
+    let bad = bag("bb", "(fn (xs) (let ((u (panic \"boom\"))) (Bag xs)))", "5");
+    let refused = |ds: Vec<alang_syntax::Diagnostic>| {
+        for (code, path) in [
+            ("type.bad_generate_via", "bb.Bag/generate-via"),
+            ("type.bad_canonical_via", "bb.Bag/canonical-via"),
+        ] {
+            assert!(
+                ds.iter()
+                    .any(|d| d.code == code && d.path.as_deref() == Some(path)),
+                "{code} {path}: {ds:?}"
+            );
+        }
+        assert!(
+            !ds.iter().any(|d| d.message.contains("aa.bag")),
+            "only bb's functions are at fault: {ds:?}"
+        );
+    };
+    // A stored twin.
+    let mut c = cb();
+    c.define(&good("aa")).unwrap();
+    refused(c.define(&bad).unwrap_err());
+    // A twin in the same batch.
+    let mut c = cb();
+    refused(c.define_batches(&[&good("aa"), &bad]).unwrap_err());
+    // A later update of a twin's via function.
+    let mut c = cb();
+    c.define(&good("aa")).unwrap();
+    c.define(&good("bb")).unwrap();
+    let ds = c
+        .update(
+            "bb.bag-of",
+            "(def bag-of (fn (xs) (let ((u (panic \"boom\"))) (Bag xs))))",
+        )
+        .unwrap_err();
+    assert!(
+        ds.iter().any(|d| d.code == "type.bad_generate_via"),
+        "{ds:?}"
+    );
+}

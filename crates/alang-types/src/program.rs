@@ -219,20 +219,18 @@ struct Pending {
 /// Checks a batch of top-level forms against `env`. All or nothing: on any error, every
 /// diagnostic is returned and nothing is added.
 pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagnostic>> {
-    check_batch(env, forms, None, ViaChecks::Batch).map(|(c, _)| c)
+    check_batch(env, forms, None, ViaChecks::Declared(&[])).map(|(c, _)| c)
 }
 
 /// How a batch's check treats the data options' functions (A1).
 #[derive(Debug, Clone, Copy)]
 pub enum ViaChecks<'a> {
-    /// Check the options of every type the batch declares, and each option whose function
-    /// the batch defines (`check_program`).
-    Batch,
     /// Check none: a pass over a batch's data types alone, whose via functions come with the
     /// batch's code in a later pass.
     Defer,
-    /// `Batch`, also counting these types as declared by the batch: the code pass after a
-    /// `Defer` pass over its data types.
+    /// Check the options of every type the batch declares, these types counted among them, and
+    /// each option whose function the batch defines. `check_program` passes no extra types;
+    /// the code pass after a `Defer` pass passes the batch's data types.
     Declared(&'a [String]),
 }
 
@@ -252,7 +250,7 @@ pub fn check_program_watching(
     forms: &[TopLevel],
     at: &AstPath,
 ) -> Result<(Checked, Option<Watched>), Vec<Diagnostic>> {
-    check_batch(env, forms, Some(at), ViaChecks::Batch)
+    check_batch(env, forms, Some(at), ViaChecks::Declared(&[]))
 }
 
 fn check_batch(
@@ -603,10 +601,8 @@ fn check_options(
 ) {
     use crate::via::{ViaRole, check_via_role};
     crate::via::attach_via_ctors(env);
-    let also: &[String] = match via {
-        ViaChecks::Defer => return,
-        ViaChecks::Batch => &[],
-        ViaChecks::Declared(names) => names,
+    let ViaChecks::Declared(also) = via else {
+        return;
     };
     let batch_defs: BTreeSet<&str> = defs.iter().map(|(_, d)| d.name.as_str()).collect();
     let declared: BTreeSet<&str> = forms
@@ -617,19 +613,23 @@ fn check_options(
         })
         .chain(also.iter().map(String::as_str))
         .collect();
+    // Per name the type is known by: a twin's key holds its canonical type's `DataInfo`, but
+    // its options name the functions in its own namespace (A1.5).
     for (name, info) in &env.types {
         let TypeInfo::Data(d) = info else { continue };
         let ours = declared.contains(name.as_str());
         for role in ViaRole::ALL {
-            let Some(f) = role.function(d) else { continue };
+            let Some(f) = role.function_for(d, name) else {
+                continue;
+            };
             let at = if ours {
                 AstPath::root(name.clone()).child(role.option())
-            } else if batch_defs.contains(f) {
+            } else if batch_defs.contains(f.as_str()) {
                 AstPath::root(f)
             } else {
                 continue;
             };
-            errs.extend(check_via_role(env, d, role, &at));
+            errs.extend(check_via_role(env, d, name, role, &at));
         }
     }
 }

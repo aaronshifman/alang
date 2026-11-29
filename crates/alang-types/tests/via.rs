@@ -362,3 +362,19 @@ fn a_generate_via_whose_argument_cannot_be_generated_says_so() {
         "{why}"
     );
 }
+
+#[test]
+fn an_alias_names_its_via_functions_in_its_own_namespace() {
+    use alang_types::ViaRole;
+    let env = check(
+        "(data (aa.L a) (N) (C a (aa.L a)))\n(def aa.internal.of (fn (xs) (B xs)))\n\
+         (data (aa.Bag a) (generate-via aa.internal.of) (B (aa.L a)))",
+    )
+    .unwrap();
+    let d = env.data("aa.Bag").unwrap();
+    let of = |key: &str| ViaRole::Generate.function_for(d, key);
+    assert_eq!(of("aa.Bag").as_deref(), Some("aa.internal.of"));
+    assert_eq!(of("bb.Bag").as_deref(), Some("bb.internal.of"));
+    assert_eq!(of("Bag").as_deref(), Some("internal.of"));
+    assert_eq!(ViaRole::Canonical.function_for(d, "bb.Bag"), None);
+}

@@ -206,6 +206,24 @@ impl ViaRole {
         }
     }
 
+    /// The full name of this option's definition for the type known as `key`, which is `d`'s
+    /// canonical name or an alias of it (a twin, A1.5). The option names its function relative
+    /// to the type's namespace, so an alias's function is that name in the alias's namespace.
+    pub fn function_for(self, d: &DataInfo, key: &str) -> Option<String> {
+        let f = self.function(d)?;
+        if key == d.name {
+            return Some(f.to_string());
+        }
+        let ns = namespace_of(&d.name);
+        let rel = if ns.is_empty() {
+            Some(f)
+        } else {
+            f.strip_prefix(ns).and_then(|r| r.strip_prefix('.'))
+        };
+        // A function outside the canonical type's namespace has no relative name.
+        Some(rel.map_or_else(|| f.to_string(), |r| qualify(namespace_of(key), r)))
+    }
+
     fn code(self) -> &'static str {
         match self {
             ViaRole::Generate => "type.bad_generate_via",
@@ -214,8 +232,8 @@ impl ViaRole {
     }
 
     /// The type the function must have, for messages.
-    fn required(self, d: &DataInfo, f: &str) -> String {
-        let (t, h, every) = (&d.name, head_text(d), for_every(d));
+    fn required(self, d: &DataInfo, key: &str, f: &str) -> String {
+        let (t, h, every) = (key, head_text(d), for_every(d));
         match self {
             ViaRole::Generate => format!(
                 "`{f}` is `{t}`'s generate-via, so its type must be (-> R {h}){every}, where R is a type properties can generate, and `{f}` has no effects"
@@ -227,18 +245,32 @@ impl ViaRole {
     }
 }
 
-/// The diagnostics for both of `d`'s options in `env` (A1, A2), each at `at(role)`.
-pub fn check_via(env: &Env, d: &DataInfo, at: &dyn Fn(ViaRole) -> AstPath) -> Vec<Diagnostic> {
+/// The diagnostics for both options of the type known as `key` (`d`'s canonical name or an
+/// alias of it) in `env` (A1, A2), each at `at(role)`.
+pub fn check_via(
+    env: &Env,
+    d: &DataInfo,
+    key: &str,
+    at: &dyn Fn(ViaRole) -> AstPath,
+) -> Vec<Diagnostic> {
     ViaRole::ALL
         .into_iter()
-        .filter_map(|r| check_via_role(env, d, r, &at(r)))
+        .filter_map(|r| check_via_role(env, d, key, r, &at(r)))
         .collect()
 }
 
-/// The diagnostic for one of `d`'s options, at `at`, or `None` when it is fine (or absent).
-pub fn check_via_role(env: &Env, d: &DataInfo, role: ViaRole, at: &AstPath) -> Option<Diagnostic> {
-    let f = role.function(d)?;
-    let (why, hint) = common_problem(env, d, f, role).or_else(|| {
+/// The diagnostic for one option of the type known as `key`, at `at`, or `None` when it is fine
+/// (or absent). Its function is `role.function_for(d, key)`, and must live in `key`'s home.
+pub fn check_via_role(
+    env: &Env,
+    d: &DataInfo,
+    key: &str,
+    role: ViaRole,
+    at: &AstPath,
+) -> Option<Diagnostic> {
+    let f = role.function_for(d, key)?;
+    let f = f.as_str();
+    let (why, hint) = common_problem(env, d, key, f, role).or_else(|| {
         let s = &env.globals[f];
         match role {
             ViaRole::Generate => generate_problem(env, d, f, s),
@@ -246,16 +278,22 @@ pub fn check_via_role(env: &Env, d: &DataInfo, role: ViaRole, at: &AstPath) -> O
         }
     })?;
     Some(
-        Diagnostic::new(role.code(), format!("{}; {why}", role.required(d, f)))
+        Diagnostic::new(role.code(), format!("{}; {why}", role.required(d, key, f)))
             .at_path(at)
             .hint(hint),
     )
 }
 
 /// The problems both options share: a missing definition, one outside the type's home, and a
-/// type with row parameters.
-fn common_problem(env: &Env, d: &DataInfo, f: &str, role: ViaRole) -> Option<(String, String)> {
-    let t = &d.name;
+/// type with row parameters. The home is `key`'s: the name the type is known by here.
+fn common_problem(
+    env: &Env,
+    d: &DataInfo,
+    key: &str,
+    f: &str,
+    role: ViaRole,
+) -> Option<(String, String)> {
+    let t = key;
     if !env.globals.contains_key(f) {
         let what = match role {
             ViaRole::Generate => format!("a function from the representation to `{t}`"),

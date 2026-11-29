@@ -1,2 +1,2 @@
 (namespace fs)
-(def write-lines (fn (p xs) (write-file (unlines xs) p)))
+(def write-lines (fn (xs p) (write-file (unlines xs) p)))

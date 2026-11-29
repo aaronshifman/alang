@@ -978,8 +978,8 @@ fn fs_shells_work() {
     assert!(!d.contains(['\\', '"']), "temp dir needs escaping: {d}");
     let f = format!("{d}/lines.txt");
     let r = eval(format!(
-        "(match (write-lines \"{f}\" (Cons \"one\" (Cons \"two\" (Nil)))) \
-           ((Ok _) (match (append-lines \"{f}\" (Cons \"three\" (Nil))) \
+        "(match (write-lines (Cons \"one\" (Cons \"two\" (Nil))) \"{f}\") \
+           ((Ok _) (match (append-lines (Cons \"three\" (Nil)) \"{f}\") \
              ((Ok _) (read-lines \"{f}\")) ((Err e) (Err e)))) \
            ((Err e) (Err e)))"
     ));

@@ -39,3 +39,13 @@ map-update
 set-add
 set-has
 set-remove
+append-lines
+reader-exact
+reader-line-max
+reader-until
+reader-until-max
+serve
+split-until
+take-exact
+write-lines
+write-string

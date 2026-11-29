@@ -59,10 +59,10 @@ fn an_alang_client_talks_to_an_alang_server() {
         ((Err e) (Left e))
         ((Ok l) (match (listener-addr l) ((Pair h p)
           (scope (fn (s)
-            (let ((srv (spawn (fn () (serve l t.echo)) s)))
+            (let ((srv (spawn (fn () (serve t.echo l)) s)))
               (match (tcp-connect h p)
                 ((Err e) (Left e))
-                ((Ok c) (let ((w (write-string c \"a\\r\\nbc\\n\")) (r (reader c)))
+                ((Ok c) (let ((w (write-string \"a\\r\\nbc\\n\" c)) (r (reader c)))
                   (let ((l1 (reader-line r)) (l2 (reader-line r)))
                     (let ((u (listener-close l)) (v (tcp-close c)))
                       (Right (Pair w (Pair (Pair l1 l2) (await srv))))))))))))))))";
@@ -86,10 +86,10 @@ fn serve_takes_many_connections_and_closes_each() {
         ((Err e) (Left e))
         ((Ok l) (match (listener-addr l) ((Pair h p)
           (scope (fn (s)
-            (let ((srv (spawn (fn () (serve l t.echo)) s)))
+            (let ((srv (spawn (fn () (serve t.echo l)) s)))
               (let ((rs (map (fn (i) (match (tcp-connect h p)
                           ((Err e) (Left e))
-                          ((Ok c) (let ((w (write-string c (string-append (show i) \"\\n\")))
+                          ((Ok c) (let ((w (write-string (string-append (show i) \"\\n\") c))
                                         (r (reader c)))
                             (let ((x (reader-line r)) (d (tcp-shutdown c)))
                               (Right (Pair x (reader-line r))))))))
@@ -111,7 +111,7 @@ fn a_handler_fault_propagates_out_of_serve() {
         ((Err e) \"listen\")
         ((Ok l) (match (listener-addr l) ((Pair h p)
           (scope (fn (s)
-            (let ((srv (spawn (fn () (serve l t.boom)) s)))
+            (let ((srv (spawn (fn () (serve t.boom l)) s)))
               (match (tcp-connect h p)
                 ((Err e) \"connect\")
                 ((Ok c) (let ((r (await srv))) (let ((u (tcp-close c))) \"returned\")))))))))))";
@@ -143,8 +143,8 @@ fn the_reader_reassembles_a_trickled_stream() {
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
            ((Ok c) (let ((r (reader c)))
-             (let ((a (reader-exact r 5)) (z (reader-exact r 0)) (b (reader-until r #x\"0d0a\"))
-                   (d (reader-until r #x\"2d2d\")) (e (reader-line r)) (f (reader-exact r 1)))
+             (let ((a (reader-exact 5 r)) (z (reader-exact 0 r)) (b (reader-until #x\"0d0a\" r))
+                   (d (reader-until #x\"2d2d\" r)) (e (reader-line r)) (f (reader-exact 1 r)))
                (let ((u (tcp-close c))) (Right (Pair (Pair a z) (Pair (Pair b d) (Pair e f)))))))))"
     );
     assert_eq!(
@@ -167,8 +167,8 @@ fn the_reader_gives_none_at_eof_and_keeps_what_it_buffered() {
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
            ((Ok c) (let ((r (reader c)))
-             (let ((a (reader-line r)) (b (reader-until r #x\"0d0a\")) (n (reader-exact r -1))
-                   (m (reader-until r #x\"\")) (x (reader-exact r 10)) (y (reader-exact r 1)))
+             (let ((a (reader-line r)) (b (reader-until #x\"0d0a\" r)) (n (reader-exact -1 r))
+                   (m (reader-until #x\"\" r)) (x (reader-exact 10 r)) (y (reader-exact 1 r)))
                (let ((u (tcp-close c))) (Right (Pair (Pair a b) (Pair (Pair n m) (Pair x y)))))))))"
     );
     assert_eq!(
@@ -230,8 +230,8 @@ fn long_pieces_trickled_in_small_chunks_cost_linear_time() {
     let c = image("");
     for (call, tail, want) in [
         ("(reader-line r)", &b"\r\n"[..], "20000"),
-        ("(reader-until r #x\"2d2d\")", &b"--"[..], "20000"),
-        ("(reader-exact r 20000)", &b""[..], "20000"),
+        ("(reader-until #x\"2d2d\" r)", &b"--"[..], "20000"),
+        ("(reader-exact 20000 r)", &b""[..], "20000"),
     ] {
         let mut data = vec![b'a'; 20_000];
         data.extend_from_slice(tail);
@@ -269,10 +269,10 @@ fn write_string_sends_utf_8() {
         ((Err e) (Left e))
         ((Ok l) (match (listener-addr l) ((Pair h p)
           (scope (fn (s)
-            (let ((srv (spawn (fn () (serve l t.echo)) s)))
+            (let ((srv (spawn (fn () (serve t.echo l)) s)))
               (match (tcp-connect h p)
                 ((Err e) (Left e))
-                ((Ok c) (let ((w (write-string c \"\u{e9}\\n\")) (r (reader c)))
+                ((Ok c) (let ((w (write-string \"\u{e9}\\n\" c)) (r (reader c)))
                   (let ((x (reader-line r)))
                     (let ((u (listener-close l)) (v (tcp-close c)))
                       (Right (Pair x (await srv)))))))))))))))";
@@ -291,9 +291,9 @@ fn a_second_serve_on_a_busy_listener_returns_busy() {
       (match (tcp-listen \"127.0.0.1\" 0)
         ((Err e) (Left e))
         ((Ok l) (scope (fn (s)
-          (let ((a (spawn (fn () (serve l t.echo)) s)))
+          (let ((a (spawn (fn () (serve t.echo l)) s)))
             (let ((u (sleep 50)))
-              (let ((b (serve l t.echo)))
+              (let ((b (serve t.echo l)))
                 (let ((v (listener-close l))) (Right (Pair b (await a)))))))))))";
     for seed in 0..5 {
         assert_eq!(
@@ -317,10 +317,10 @@ fn bounded_readers_stop_at_their_limit() {
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
            ((Ok c) (let ((r (reader c)))
-             (let ((n (reader-line-max r -1)) (z (reader-until-max r #x\"\" 5))
-                   (a (reader-line-max r 4)) (b (reader-line-max r 4)) (b2 (reader-rest r))
-                   (x (reader-until-max r #x\"2d2d\" 3)) (w (reader-until-max r #x\"2d2d\" 3))
-                   (w2 (reader-rest r)) (e (reader-line-max r 10)) (e2 (reader-rest r)))
+             (let ((n (reader-line-max -1 r)) (z (reader-until-max #x\"\" 5 r))
+                   (a (reader-line-max 4 r)) (b (reader-line-max 4 r)) (b2 (reader-rest r))
+                   (x (reader-until-max #x\"2d2d\" 3 r)) (w (reader-until-max #x\"2d2d\" 3 r))
+                   (w2 (reader-rest r)) (e (reader-line-max 10 r)) (e2 (reader-rest r)))
                (let ((u (tcp-close c)))
                  (Right (Pair (Pair n z) (Pair (Pair a (Pair b b2)) (Pair (Pair x (Pair w w2)) (Pair e e2))))))))))"
     );
@@ -352,7 +352,7 @@ fn a_peer_streaming_without_newlines_is_too_long_quickly() {
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
            ((Ok c) (let ((r (reader c)))
-             (let ((x (reader-line-max r 1000)))
+             (let ((x (reader-line-max 1000 r)))
                (let ((n (bytes-length (reader-rest r))) (u (tcp-close c)))
                  (Right (Pair x n)))))))"
     );
@@ -377,9 +377,9 @@ fn bounded_readers_take_the_largest_int_as_max() {
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
            ((Ok c) (let ((r (reader c)))
-             (let ((a (reader-line-max r 4611686018427387903))
-                   (b (reader-until-max r #x\"2d2d\" 4611686018427387903))
-                   (e (reader-line-max r 4611686018427387903)) (f (reader-rest r)))
+             (let ((a (reader-line-max 4611686018427387903 r))
+                   (b (reader-until-max #x\"2d2d\" 4611686018427387903 r))
+                   (e (reader-line-max 4611686018427387903 r)) (f (reader-rest r)))
                (let ((u (tcp-close c))) (Right (Pair (Pair a b) (Pair e f))))))))"
     );
     assert_eq!(

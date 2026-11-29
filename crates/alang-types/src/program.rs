@@ -617,6 +617,12 @@ fn check_options(
     // its options name the functions in its own namespace (A1.5).
     for (name, info) in &env.types {
         let TypeInfo::Data(d) = info else { continue };
+        // A key with `#` is a version no current name is bound to (the store's `T#hash`, still
+        // used by code an update has not moved yet): a via function is checked against the
+        // types that name it now.
+        if name.contains('#') {
+            continue;
+        }
         let ours = declared.contains(name.as_str());
         let before = errs.len();
         // Where the round-trip check (A8) goes: the type's canonical-via, or the via function

@@ -99,6 +99,78 @@ pub(crate) fn revalidate_users(conn: &Connection, term: &str) -> DbResult<Option
     Ok(None)
 }
 
+/// After an update of the data types `types` and its propagation: the first problem with the
+/// data options it leaves. A via function of any current type that went to `todo` is one: its
+/// name still points at a version typed at the old types, or it no longer suits its type (a
+/// canonical view that now cycles). Otherwise, the updated types' options (under every name
+/// each is known by), checked against their via functions as they moved.
+pub(crate) fn revalidate_updated(
+    conn: &Connection,
+    types: &[&str],
+    todo: &[crate::codebase::TodoItem],
+) -> DbResult<()> {
+    let three_steps = |key: &str, role: ViaRole, f: &str| {
+        let option = role.option();
+        let rel = crate::libs::relative(namespace_of(key), f).unwrap_or(f);
+        format!(
+            "to change `{key}` and `{f}` together, update `{key}` without `({option} {rel})` first, then update `{f}` against the new `{key}`, then update `{key}` to name it again"
+        )
+    };
+    let updated = types.join("`, `");
+    for t in todo.iter().filter(|t| t.kind == Kind::Term) {
+        let Some((key, _, role)) = users(conn, &t.name)?.into_iter().next() else {
+            continue;
+        };
+        let code = role.code();
+        let f = &t.name;
+        let reason = t
+            .reason
+            .strip_prefix(code)
+            .and_then(|r| r.strip_prefix(": "))
+            .unwrap_or(&t.reason);
+        return Err(Diagnostic::new(
+            code,
+            format!(
+                "`{f}` is `{key}`'s {}, and it does not check against the updated `{updated}`: {reason}",
+                role.option()
+            ),
+        )
+        .at_path(&AstPath::root(key.clone()).child(role.option()))
+        .hint(format!(
+            "change the update so that `{f}` still checks, or {}",
+            three_steps(&key, role, f)
+        )));
+    }
+    let view = load_view(conn, &[])?;
+    for (key, info) in &view.env.types {
+        let alang_types::TypeInfo::Data(d) = info else {
+            continue;
+        };
+        if !types.contains(&key.as_str()) && !types.contains(&d.name.as_str()) {
+            continue;
+        }
+        let at = |r: ViaRole| AstPath::root(key.clone()).child(r.option());
+        if let Some(e) = check_via(&view.env, d, key, &at).into_iter().next() {
+            let role = if e
+                .path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("generate-via"))
+            {
+                ViaRole::Generate
+            } else {
+                ViaRole::Canonical
+            };
+            let f = role.function_for(d, key).unwrap_or_default();
+            let hint = match e.hint.as_deref() {
+                Some(h) => format!("{h}; {}", three_steps(key, role, &f)),
+                None => three_steps(key, role, &f),
+            };
+            return Err(e.hint(hint));
+        }
+    }
+    Ok(())
+}
+
 /// `store.via_rename` when renaming `kind` `old` to `new` changes what a type's via name
 /// resolves to: renaming a via function, or moving a type with via options to another
 /// namespace (A1.3).

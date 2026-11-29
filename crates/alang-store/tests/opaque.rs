@@ -783,3 +783,125 @@ fn renaming_onto_an_unbound_via_name_invalidates_checks_of_the_types_users() {
     assert_eq!(c.check_record(law, None).unwrap(), None);
     assert!(c.check_record(plain, None).unwrap().is_some());
 }
+
+/// A data update is checked with its via functions as they move with it: the functions are
+/// typed at the old type until propagation re-checks them (A1.4).
+#[test]
+fn a_type_with_via_options_can_be_updated() {
+    let mut c = cb();
+    let u = c
+        .update(
+            "geo.Shape",
+            "(namespace geo)\n(data Shape (opaque) (generate-via shape-of) (Circle Int) (Sq Int))",
+        )
+        .unwrap_or_else(|ds| panic!("{ds:?}"));
+    // `radius` does not cover the new constructor; the via function moved.
+    assert!(u.todo.iter().all(|t| t.name == "geo.radius"), "{u:?}");
+    assert!(u.moved.iter().any(|m| m.name == "geo.shape-of"), "{u:?}");
+    let env = c.env().unwrap();
+    let d = env.data("geo.Shape").unwrap();
+    assert_eq!(d.ctors.len(), 2);
+    let via = d.via_ctor.as_ref().expect("a pseudo-constructor");
+    assert_eq!(via.name, "geo.shape-of");
+    assert!(alang_types::generatable(&env, &[alang_types::Ty::con("geo.Shape")]).is_ok());
+}
+
+#[test]
+fn an_update_may_add_a_via_option() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(data U (U Int))\n(def u-n (fn (u) (match u ((U n) n))))")
+        .unwrap();
+    let u = c
+        .update("U", "(data U (canonical-via u-n) (U Int))")
+        .unwrap_or_else(|ds| panic!("{ds:?}"));
+    assert!(u.todo.is_empty(), "{u:?}");
+    let env = c.env().unwrap();
+    assert_eq!(env.data("U").unwrap().canonical_via.as_deref(), Some("u-n"));
+    assert!(c.view("U").unwrap().source.contains("(canonical-via u-n)"));
+}
+
+/// The image as far as these tests look: each name's member, and the todo list.
+fn snapshot_of(c: &Codebase, names: &[(Kind, &str)]) -> (Vec<Option<MemberRef>>, usize) {
+    (
+        names
+            .iter()
+            .map(|(k, n)| c.current_member(*k, n).unwrap())
+            .collect(),
+        c.todo().unwrap().len(),
+    )
+}
+
+#[test]
+fn an_update_whose_via_function_no_longer_fits_is_refused() {
+    // The moved function's view now holds a function.
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def cb-v (fn (c) (match c ((Cb n) n))))\n(data Cb (canonical-via cb-v) (Cb Int))")
+        .unwrap();
+    let names = [(Kind::Data, "Cb"), (Kind::Term, "cb-v")];
+    let before = snapshot_of(&c, &names);
+    let ds = c
+        .update("Cb", "(data Cb (canonical-via cb-v) (Cb (-> Int Int)))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.bad_canonical_via", "{ds:?}");
+    assert_eq!(ds[0].path.as_deref(), Some("Cb/canonical-via"), "{ds:?}");
+    assert!(ds[0].message.contains("hold a function"), "{ds:?}");
+    assert_eq!(snapshot_of(&c, &names), before);
+    // The function cannot move at all: it no longer type-checks against the new type.
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(namespace geo)\n(def shape-of (fn (r) (Circle (+ r 0))))\n\
+         (data Shape (opaque) (generate-via shape-of) (Circle Int))",
+    )
+    .unwrap();
+    let names = [(Kind::Data, "geo.Shape"), (Kind::Term, "geo.shape-of")];
+    let before = snapshot_of(&c, &names);
+    let ds = c
+        .update(
+            "geo.Shape",
+            "(namespace geo)\n(data Shape (opaque) (generate-via shape-of) (Circle Bool))",
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.bad_generate_via", "{ds:?}");
+    assert_eq!(
+        ds[0].path.as_deref(),
+        Some("geo.Shape/generate-via"),
+        "{ds:?}"
+    );
+    assert!(
+        ds[0]
+            .message
+            .contains("`geo.shape-of` is `geo.Shape`'s generate-via, and it does not check against the updated `geo.Shape`: type.mismatch"),
+        "{ds:?}"
+    );
+    let hint = ds[0].hint.as_deref().unwrap();
+    assert!(hint.contains("update `geo.shape-of`"), "{hint}");
+    assert_eq!(snapshot_of(&c, &names), before);
+}
+
+/// T's view already returns a U; a data update that gives U a view returning T closes the cycle.
+#[test]
+fn a_data_update_that_closes_a_canonical_cycle_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def t-u (fn (t) (match t ((T n) (U n)))))
+(data T (canonical-via t-u) (T Int))
+(data U (U Int))
+(def u-t (fn (u) (match u ((U n) (T n)))))",
+    )
+    .unwrap();
+    let ds = c
+        .update("U", "(data U (canonical-via u-t) (U Int))")
+        .unwrap_err();
+    // `t-u` cannot move with `U`: T's view would now come back to T.
+    assert_eq!(ds[0].code, "type.bad_canonical_via", "{ds:?}");
+    assert_eq!(ds[0].path.as_deref(), Some("T/canonical-via"), "{ds:?}");
+    assert!(
+        ds[0]
+            .message
+            .contains("`T`'s canonical view reaches `T` again through `U`'s canonical-via"),
+        "{}",
+        ds[0].message
+    );
+    assert!(c.view("U").unwrap().source.contains("(data U (U Int))"));
+    assert!(c.todo().unwrap().is_empty());
+}

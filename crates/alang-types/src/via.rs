@@ -281,7 +281,8 @@ impl ViaRole {
         Some(rel.map_or_else(|| f.to_string(), |r| qualify(namespace_of(key), r)))
     }
 
-    fn code(self) -> &'static str {
+    /// The refusal code for this option.
+    pub fn code(self) -> &'static str {
         match self {
             ViaRole::Generate => "type.bad_generate_via",
             ViaRole::Canonical => "type.bad_canonical_via",

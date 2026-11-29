@@ -10,8 +10,8 @@ use alang_syntax::{
     parse_forms, parse_program, parse_type, prop_name, segments,
 };
 use alang_types::{
-    BUILTIN_TYPES, Checked, Env, Tvs, Ty, VarKind, ViaChecks, check_program, check_program_with,
-    convert_type, type_text, var_kinds,
+    BUILTIN_TYPES, Checked, Env, Tvs, Ty, VarKind, ViaChecks, check_program_with, convert_type,
+    type_text, var_kinds,
 };
 use rusqlite::Connection;
 
@@ -379,6 +379,23 @@ pub(crate) fn prepare(conn: &Connection, forms: Vec<TopLevel>) -> Res<Prepared> 
 /// `prepare`, with the definitions `assumed` (in the batch or stored) taken to terminate, as
 /// the batch's `(assume-total …)` forms say (plan A11).
 fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String]) -> Res<Prepared> {
+    prepare_via(conn, forms, assumed, false)
+}
+
+/// `prepare` for an update of data types: their options are not checked here, since their
+/// stored via functions are still typed at the old types. The update checks them once
+/// propagation has moved the functions (`via::revalidate_updated`).
+fn prepare_data_update(conn: &Connection, forms: Vec<TopLevel>) -> Res<Prepared> {
+    prepare_via(conn, forms, &[], true)
+}
+
+/// `prepare_assuming`, without the data options' checks when `defer_via`.
+fn prepare_via(
+    conn: &Connection,
+    forms: Vec<TopLevel>,
+    assumed: &[String],
+    defer_via: bool,
+) -> Res<Prepared> {
     let exclude: Vec<(Kind, String)> = forms
         .iter()
         .map(|f| (kind_of(f), f.name().to_string()))
@@ -399,7 +416,12 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
         Err(_) => None,
     };
     let Some((checked_data, hashed_data)) = staged else {
-        let checked = check_program(&view.env, &forms)
+        let via = if defer_via {
+            ViaChecks::Defer
+        } else {
+            ViaChecks::Declared(&[])
+        };
+        let checked = check_program_with(&view.env, &forms, via)
             .map_err(|ds| crate::resolve::with_std_hints(&view.env, ds))?;
         let batch = hash_batch(&checked, &forms, &view).map_err(|e| one(hash_error(e, &forms)))?;
         return Ok(Prepared {
@@ -412,7 +434,12 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
     // Diagnostics about the code name a shared type by its canonical name.
     crate::view::share_data(&mut view, checked_data.env, &hashed_data, &mounts);
     let declared: Vec<String> = data.iter().map(|f| f.name().to_string()).collect();
-    let checked = check_program_with(&view.env, &code, ViaChecks::Declared(&declared))
+    let via = if defer_via {
+        ViaChecks::Defer
+    } else {
+        ViaChecks::Declared(&declared)
+    };
+    let checked = check_program_with(&view.env, &code, via)
         .map_err(|ds| crate::resolve::with_std_hints(&view.env, ds))?;
     let mut batch = hash_batch(&checked, &code, &view).map_err(|e| one(hash_error(e, &forms)))?;
     batch.data_names = hashed_data.data_names;
@@ -2262,8 +2289,12 @@ impl Codebase {
         // groups them with it; repeat until the batch stops growing.
         let mut absorbed_names: Vec<String> = Vec::new();
         let p = loop {
-            let p = prepare(&tx, forms.clone())
-                .map_err(|ds| explain_absorbed(ds, name, &absorbed_names))?;
+            let p = if kind == Kind::Data {
+                prepare_data_update(&tx, forms.clone())
+            } else {
+                prepare(&tx, forms.clone())
+            }
+            .map_err(|ds| explain_absorbed(ds, name, &absorbed_names))?;
             let extra = absorbed(&tx, kind, &p).map_err(one)?;
             if extra.is_empty() {
                 break p;
@@ -2286,6 +2317,17 @@ impl Codebase {
             .map(|l| l.mount)
             .collect();
         propagate(&tx, &mut moved, &mut todo, cap, &frozen).map_err(one)?;
+        // The updated types' options, against their via functions as propagation moved them
+        // (A1.4); an invalid result refuses the update.
+        if kind == Kind::Data {
+            let types: Vec<&str> = p
+                .batch
+                .data_names
+                .iter()
+                .map(|(n, ..)| n.as_str())
+                .collect();
+            crate::via::revalidate_updated(&tx, &types, &todo).map_err(one)?;
+        }
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(Updated {
             moved: merge_moves(moved),

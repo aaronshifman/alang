@@ -47,6 +47,61 @@ pub fn mentions_type(env: &Env, t: &Ty, name: &str) -> bool {
     walk(env, t, name, &mut BTreeSet::new())
 }
 
+/// The canonical-via types whose views lead from `t` back to `name`, in the order they are
+/// followed, or `None`. Comparing a value of a canonical type compares its view, so a data type
+/// in `t` with a canonical-via is followed into its canonical function's result as well as
+/// into its fields (as `mentions_type` does): a view that reaches `name` again makes the
+/// canonical calls run one after another forever. Only views that go through at least one
+/// other canonical type count; reaching `name` through fields alone is `mentions_type`'s.
+fn canonical_cycle(env: &Env, t: &Ty, name: &str) -> Option<Vec<String>> {
+    fn walk(
+        env: &Env,
+        t: &Ty,
+        name: &str,
+        path: &mut Vec<String>,
+        seen: &mut BTreeSet<String>,
+    ) -> bool {
+        match t {
+            Ty::Con(n, args) => {
+                if n == name {
+                    return !path.is_empty();
+                }
+                if args.iter().any(|a| walk(env, a, name, path, seen)) {
+                    return true;
+                }
+                let Some(d) = env.data(n) else { return false };
+                if !seen.insert(n.clone()) {
+                    return false;
+                }
+                if d.ctors
+                    .iter()
+                    .any(|c| c.fields.iter().any(|f| walk(env, f, name, path, seen)))
+                {
+                    return true;
+                }
+                let view = ViaRole::Canonical
+                    .function_for(d, n)
+                    .and_then(|g| env.globals.get(&g))
+                    .and_then(|s| match &s.ty {
+                        Ty::Fun(_, _, r) => Some(r.as_ref().clone()),
+                        _ => None,
+                    });
+                let Some(view) = view else { return false };
+                path.push(n.clone());
+                if walk(env, &view, name, path, seen) {
+                    return true;
+                }
+                path.pop();
+                false
+            }
+            Ty::Fun(a, _, r) => walk(env, a, name, path, seen) || walk(env, r, name, path, seen),
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => false,
+        }
+    }
+    let mut path = Vec::new();
+    walk(env, t, name, &mut path, &mut BTreeSet::new()).then_some(path)
+}
+
 /// Whether eq, compare, hash and show can walk `t`: no function, looking through data types
 /// (with their parameters first-order) and refusing identity-only built-ins, as the use-site
 /// check does. A type with its own canonical-via counts even if it holds a function: it is
@@ -481,6 +536,22 @@ fn canonical_problem(env: &Env, d: &DataInfo, g: &str, s: &Scheme) -> Option<(St
             format!("{actual}, whose result can hold a `{t}`"),
             format!(
                 "make `{g}` return a representation that holds no `{t}`, such as a sorted list of its parts"
+            ),
+        ));
+    }
+    if let Some(via) = canonical_cycle(env, res, t) {
+        let through = via
+            .iter()
+            .map(|n| format!("`{n}`'s"))
+            .collect::<Vec<_>>()
+            .join(", then ");
+        return Some((
+            format!(
+                "{actual}, and `{t}`'s canonical view reaches `{t}` again through {through} canonical-via, so eq, compare, hash and show would call the canonical functions forever"
+            ),
+            format!(
+                "make `{g}` return a view built from `{t}`'s parts that does not lead back to `{t}`, or change the canonical-via of `{}` so its view holds no `{t}`",
+                via[0]
             ),
         ));
     }

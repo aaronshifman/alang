@@ -515,3 +515,79 @@ fn a_type_holding_a_canonical_type_is_structural_but_still_holds_a_function() {
         "{errs:?}"
     );
 }
+
+fn cycle_errors(env: &Env, src: &str) -> Vec<alang_syntax::Diagnostic> {
+    check_in(env, src)
+        .map(|_| ())
+        .unwrap_err()
+        .into_iter()
+        .filter(|d| d.code == "type.bad_canonical_via")
+        .collect()
+}
+
+/// Comparing a T compares its view, a U, which compares its view, a T, ...: the calls run one
+/// after another, never nested, so nothing at run time stops them.
+#[test]
+fn canonical_views_may_not_cycle() {
+    let errs = cycle_errors(
+        &Env::new(),
+        "(def t-u (fn (t) (match t ((T n) (U n)))))
+(def u-t (fn (u) (match u ((U n) (T n)))))
+(data T (canonical-via t-u) (T Int))
+(data U (canonical-via u-t) (U Int))",
+    );
+    let at: Vec<_> = errs.iter().map(|d| d.path.as_deref().unwrap()).collect();
+    assert_eq!(at, ["T/canonical-via", "U/canonical-via"], "{errs:?}");
+    let t = &errs[0];
+    assert!(
+        t.message
+            .contains("`T`'s canonical view reaches `T` again through `U`'s canonical-via"),
+        "{}",
+        t.message
+    );
+    assert!(
+        t.hint.as_deref().is_some_and(|h| h.contains("`t-u`")),
+        "{t:?}"
+    );
+    // Three types, and a view that reaches the next type inside a list.
+    let errs = cycle_errors(
+        &Env::new(),
+        "(data (L a) (N) (C a (L a)))
+(def a-b (fn (a) (match a ((A n) (C (B n) (N))))))
+(def b-c (fn (b) (match b ((B n) (Cc n)))))
+(def c-a (fn (c) (match c ((Cc n) (A n)))))
+(data A (canonical-via a-b) (A Int))
+(data B (canonical-via b-c) (B Int))
+(data Cy (canonical-via c-a) (Cc Int))",
+    );
+    assert_eq!(errs.len(), 3, "{errs:?}");
+    assert!(
+        errs[0]
+            .message
+            .contains("reaches `A` again through `B`'s, then `Cy`'s canonical-via"),
+        "{}",
+        errs[0].message
+    );
+}
+
+#[test]
+fn an_update_that_closes_a_canonical_cycle_is_refused() {
+    let mut env = check(
+        "(def t-u (fn (t) (match t ((T n) n))))
+(def u-t (fn (u) (match u ((U n) (T n)))))
+(data T (canonical-via t-u) (T Int))
+(data U (canonical-via u-t) (U Int))",
+    )
+    .unwrap();
+    env.globals.remove("t-u");
+    let errs = cycle_errors(&env, "(def t-u (fn (t) (match t ((T n) (U n)))))");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].path.as_deref(), Some("t-u"));
+    assert!(
+        errs[0].message.contains("through `U`'s"),
+        "{}",
+        errs[0].message
+    );
+    // A view that leads to another canonical type without coming back is fine.
+    check_in(&env, "(def t-u (fn (t) (match t ((T n) (Pair n n)))))").unwrap();
+}

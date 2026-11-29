@@ -169,12 +169,12 @@
                                     (Pair (Cons seg stack) false))))))
                               (Pair (Nil) false) segs)
     ((Pair stack trailing) (let ((body (join "/" (reverse stack))))
-      (string-append "/" (if (if trailing (is-some (nth stack 0)) false) (string-append body "/") body))))))
+      (string-append "/" (if (if trailing (is-some (nth 0 stack)) false) (string-append body "/") body))))))
   ((Nil) path))))
 
 ; RFC 3986 §5.2.3: the base path up to its last /, then the reference.
 (def internal.merge (fn (base r) (let ((segs (split "/" base)))
-  (string-append (join "/" (take segs (- (length segs) 1))) (string-append "/" r)))))
+  (string-append (join "/" (take (- (length segs) 1) segs)) (string-append "/" r)))))
 
 ; u with its path's dot segments removed.
 (def internal.normalized (fn (u) (match u ((HttpUrl h p path q) (HttpUrl h p (internal.remove-dots path) q)))))
@@ -209,7 +209,7 @@
 (def internal.as-url (fn (m n ps q) (HttpUrl (internal.as-host m) (internal.below n 65536) (internal.as-path ps)
                                              (if (eq q "") "" (internal.as-seg q)))))
 ; The directory of the path made from ps: up to and including its last /.
-(def internal.dir-of (fn (ps) (string-append "/" (join "" (map (fn (s) (string-append (internal.as-seg s) "/")) (take ps (- (length ps) 1)))))))
+(def internal.dir-of (fn (ps) (string-append "/" (join "" (map (fn (s) (string-append (internal.as-seg s) "/")) (take (- (length ps) 1) ps))))))
 
 ; How url-resolve treats each kind of reference, for generated urls u and b: u's text, u
 ; without its scheme, u's path?query, b with a new query, b's own text, a fragment, and a
@@ -357,11 +357,11 @@
 (def internal.request-lines (fn (r) (match r ((HttpRequest m u hs body) (match u ((HttpUrl h p path q)
   (let ((has (fn (n) (is-some (header-get hs n)))) (k (bytes-length body)) (cls (internal.fields hs "content-length")))
     (let ((te (has "transfer-encoding"))
-          (agree (if (is-none (nth cls 0)) false
+          (agree (if (is-none (nth 0 cls)) false
                    (all (fn (v) (eq (internal.number 10 v k) (Some (Some k)))) cls))))
       (let ((given (if (if te false agree) hs
                      (filter (fn (x) (match x ((Pair a _) (not (eq (internal.lower a) "content-length"))))) hs)))
-            (add-cl (if te false (if agree false (if (is-some (nth cls 0)) true (if (> k 0) true (internal.body-method? m)))))))
+            (add-cl (if te false (if agree false (if (is-some (nth 0 cls)) true (if (> k 0) true (internal.body-method? m)))))))
     (let ((all-hs (append (if (has "host") (Nil) (Cons (Pair "Host" (internal.host-port h p)) (Nil)))
                   (append given
                   (append (if add-cl (Cons (Pair "Content-Length" (from-int k)) (Nil)) (Nil))
@@ -440,15 +440,15 @@
                    (if (eq k 10) (if (> i 0) (eq (bytes-get (- i 1) b) 13) false) true))))
        (range 0 n)))))
 ; A char to inject into a method or header name (not a tchar), or into a value.
-(def internal.bad-name-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Cons 32 (Cons 58 (Cons 40 (Cons 34 (Cons 127 (Cons 233 (Cons 9 (Nil))))))))))) (internal.below n 10))
+(def internal.bad-name-char (fn (n) (int->char (match (nth (internal.below n 10) (Cons 13 (Cons 10 (Cons 0 (Cons 32 (Cons 58 (Cons 40 (Cons 34 (Cons 127 (Cons 233 (Cons 9 (Nil))))))))))))
   ((Some k) k) ((None) 120)))))
-(def internal.bad-value-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Cons 1 (Cons 31 (Cons 127 (Nil))))))) (internal.below n 6)) ((Some k) k) ((None) 120)))))
+(def internal.bad-value-char (fn (n) (int->char (match (nth (internal.below n 6) (Cons 13 (Cons 10 (Cons 0 (Cons 1 (Cons 31 (Cons 127 (Nil)))))))) ((Some k) k) ((None) 120)))))
 ; A char to inject into a url's host or path: not allowed there.
-(def internal.bad-url-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Cons 32 (Cons 127 (Cons 9 (Nil))))))) (internal.below n 6)) ((Some k) k) ((None) 120)))))
+(def internal.bad-url-char (fn (n) (int->char (match (nth (internal.below n 6) (Cons 13 (Cons 10 (Cons 0 (Cons 32 (Cons 127 (Cons 9 (Nil)))))))) ((Some k) k) ((None) 120)))))
 ; s with c put in at offset (n mod (|s| + 1)) of its chars.
 (def internal.inject (fn (s c n) (let ((cs (chars s)))
   (let ((i (internal.below n (+ 1 (length cs)))))
-    (from-chars (append (take cs i) (Cons c (drop cs i))))))))
+    (from-chars (append (take i cs) (Cons c (drop i cs))))))))
 
 (spec internal.check-request : (-> Request (! [exn] (Option String)))
   (prop prints-clean (fn (m h n ps q path hs b raw) (let ((u (if raw (HttpUrl h n path q) (internal.as-url (string-append "h" m) n ps q))))
@@ -566,7 +566,7 @@
 (spec internal.cut-line : (-> Bytes Int Int (! [exn] (Option (Result (Pair Bytes Bytes) Unit))))
   (prop model (fn (ns k j) (let ((b (internal.sample ns)))
     (let ((room (internal.below k (+ 3 (bytes-length b))))
-          (i (internal.below j (+ 1 (unwrap-or (internal.index-model b 10 0) (bytes-length b))))))
+          (i (internal.below j (+ 1 (unwrap-or (bytes-length b) (internal.index-model b 10 0))))))
       (eq (internal.cut-line b i room)
           (match (internal.index-model b 10 0)
             ((Some e) (if (> (+ e 1) room) (Some (Err unit))
@@ -597,7 +597,7 @@
   (let ((go (fn (k) (string-char-at (internal.below k base) ds))))
     (from-chars (Cons (go n) (Cons (go (/ n base)) (Cons (go (/ n (* base base))) (Nil)))))))))
 ; Model: the value of digit string s (short enough not to wrap), or None past room.
-(def internal.value-model (fn (base s room) (let ((v (fold (fn (acc c) (+ (* acc base) (unwrap-or (internal.digit base c) 0))) 0 (chars s))))
+(def internal.value-model (fn (base s room) (let ((v (fold (fn (acc c) (+ (* acc base) (unwrap-or 0 (internal.digit base c)))) 0 (chars s))))
   (if (> v room) (None) (Some v)))))
 
 (spec internal.number : (-> Int String Int (! [exn] (Option (Option Int))))
@@ -939,7 +939,7 @@
                   (map (fn (p) (match p ((Pair k v)
                          (Pair (string-append "X-" (from-chars (map (fn (ch) (let ((i (char->int ch))) (if (if (> i 32) (if (< i 127) (not (eq ch #\:)) false) false) ch #\x))) (chars k))))
                                (string-append "<" (string-append (replace (char->string (int->char 0)) "x" (replace "\r" "x" (replace "\n" "x" v))) ">"))))))
-                       (take hs 4))
+                       (take 4 hs))
                   body))))
 
 ; Generated responses printed and parsed back, under each framing (Content-Length, chunked,

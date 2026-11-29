@@ -26,11 +26,11 @@
 (def abs (fn (x) (if (< x 0) (- 0 x) x)))
 
 (spec clamp : (-> Int Int Int (! [] Int))
-  (prop within (fn (x lo hi) (if (<= lo hi) (let ((c (clamp x lo hi))) (if (<= lo c) (<= c hi) false)) true)))
-  (prop inside (fn (x lo hi) (if (<= lo x) (if (<= x hi) (eq (clamp x lo hi) x) true) true)))
-  (prop inverted (fn (x lo hi) (if (> lo hi) (eq (clamp x lo hi) lo) true)))
-  (prop examples (fn () (if (eq (clamp -5 0 10) 0) (if (eq (clamp 15 0 10) 10) (eq (clamp 5 0 10) 5) false) false))))
-(def clamp (fn (x lo hi) (max lo (min x hi))))
+  (prop within (fn (x lo hi) (if (<= lo hi) (let ((c (clamp lo hi x))) (if (<= lo c) (<= c hi) false)) true)))
+  (prop inside (fn (x lo hi) (if (<= lo x) (if (<= x hi) (eq (clamp lo hi x) x) true) true)))
+  (prop inverted (fn (x lo hi) (if (> lo hi) (eq (clamp lo hi x) lo) true)))
+  (prop examples (fn () (if (eq (clamp 0 10 -5) 0) (if (eq (clamp 0 10 15) 10) (eq (clamp 0 10 5) 5) false) false))))
+(def clamp (fn (lo hi x) (max lo (min x hi))))
 
 ; With p a power of two and bp = b^p: (Pair r acc), r = n mod p and acc = b^(n - r). It
 ; recurses with 2p while 2p <= n, then on the way back takes p out of the remainder when it

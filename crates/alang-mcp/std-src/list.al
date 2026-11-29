@@ -67,33 +67,33 @@
 
 ; ---------------------------------------------------------------- indexing
 
-(spec nth : (forall (a) (-> (List a) Int (! [] (Option a))))
-  (prop at (fn (xs x ys) (eq (nth (append xs (Cons x ys)) (length xs)) (Some x))))
-  (prop negative (fn (xs n) (eq (nth xs (if (< n 0) n (- -1 n))) (None))))
-  (prop past-end (fn (xs ys) (eq (nth xs (+ (length xs) (length ys))) (None))))
-  (prop example (fn () (eq (nth (Cons 4 (Cons 5 (Cons 6 (Nil)))) 1) (Some 5)))))
+(spec nth : (forall (a) (-> Int (List a) (! [] (Option a))))
+  (prop at (fn (xs x ys) (eq (nth (length xs) (append xs (Cons x ys))) (Some x))))
+  (prop negative (fn (xs n) (eq (nth (if (< n 0) n (- -1 n)) xs) (None))))
+  (prop past-end (fn (xs ys) (eq (nth (+ (length xs) (length ys)) xs) (None))))
+  (prop example (fn () (eq (nth 1 (Cons 4 (Cons 5 (Cons 6 (Nil))))) (Some 5)))))
 ; A negative i never reaches 0 before the list ends, so it needs no test of its own.
-(def nth (fn (xs i) (match xs ((Nil) (None)) ((Cons x r) (if (eq i 0) (Some x) (nth r (- i 1)))))))
+(def nth (fn (i xs) (match xs ((Nil) (None)) ((Cons x r) (if (eq i 0) (Some x) (nth (- i 1) r))))))
 
-(spec take : (forall (a) (-> (List a) Int (! [] (List a))))
-  (prop with-drop (fn (xs n) (eq (append (take xs n) (drop xs n)) xs)))
-  (prop length (fn (xs n) (eq (length (take xs n))
+(spec take : (forall (a) (-> Int (List a) (! [] (List a))))
+  (prop with-drop (fn (xs n) (eq (append (take n xs) (drop n xs)) xs)))
+  (prop length (fn (xs n) (eq (length (take n xs))
                               (if (<= n 0) 0 (if (< n (length xs)) n (length xs))))))
-  (prop non-positive (fn (xs n) (eq (take xs (if (> n 0) (- 0 n) n)) (Nil))))
-  (prop whole (fn (xs ys) (eq (take xs (+ (length xs) (length ys))) xs)))
-  (prop example (fn () (eq (take (Cons 1 (Cons 2 (Cons 3 (Nil)))) 2) (Cons 1 (Cons 2 (Nil)))))))
-(def take (fn (xs n) (if (<= n 0) (Nil)
-  (match xs ((Nil) (Nil)) ((Cons x r) (Cons x (take r (- n 1))))))))
+  (prop non-positive (fn (xs n) (eq (take (if (> n 0) (- 0 n) n) xs) (Nil))))
+  (prop whole (fn (xs ys) (eq (take (+ (length xs) (length ys)) xs) xs)))
+  (prop example (fn () (eq (take 2 (Cons 1 (Cons 2 (Cons 3 (Nil))))) (Cons 1 (Cons 2 (Nil)))))))
+(def take (fn (n xs) (if (<= n 0) (Nil)
+  (match xs ((Nil) (Nil)) ((Cons x r) (Cons x (take (- n 1) r)))))))
 
-(spec drop : (forall (a) (-> (List a) Int (! [] (List a))))
-  (prop with-take (fn (xs n) (eq (append (take xs n) (drop xs n)) xs)))
-  (prop length (fn (xs n) (eq (length (drop xs n))
+(spec drop : (forall (a) (-> Int (List a) (! [] (List a))))
+  (prop with-take (fn (xs n) (eq (append (take n xs) (drop n xs)) xs)))
+  (prop length (fn (xs n) (eq (length (drop n xs))
                               (- (length xs) (if (<= n 0) 0 (if (< n (length xs)) n (length xs)))))))
-  (prop non-positive (fn (xs n) (eq (drop xs (if (> n 0) (- 0 n) n)) xs)))
-  (prop past-end (fn (xs ys) (eq (drop xs (+ (length xs) (length ys))) (Nil))))
-  (prop example (fn () (eq (drop (Cons 1 (Cons 2 (Cons 3 (Nil)))) 2) (Cons 3 (Nil))))))
-(def drop (fn (xs n) (if (<= n 0) xs
-  (match xs ((Nil) (Nil)) ((Cons _ r) (drop r (- n 1)))))))
+  (prop non-positive (fn (xs n) (eq (drop (if (> n 0) (- 0 n) n) xs) xs)))
+  (prop past-end (fn (xs ys) (eq (drop (+ (length xs) (length ys)) xs) (Nil))))
+  (prop example (fn () (eq (drop 2 (Cons 1 (Cons 2 (Cons 3 (Nil))))) (Cons 3 (Nil))))))
+(def drop (fn (n xs) (if (<= n 0) xs
+  (match xs ((Nil) (Nil)) ((Cons _ r) (drop (- n 1) r))))))
 
 ; ---------------------------------------------------------------- zip, unzip, range
 
@@ -105,7 +105,7 @@
                                (if (< (length xs) (length ys)) (length xs) (length ys)))))
   (prop unzips (fn (xs ys)
     (let ((m (if (< (length xs) (length ys)) (length xs) (length ys))))
-      (eq (unzip (zip xs ys)) (Pair (take xs m) (take ys m))))))
+      (eq (unzip (zip xs ys)) (Pair (take m xs) (take m ys))))))
   (prop example (fn () (eq (zip (Cons 1 (Cons 2 (Nil))) (Cons 7 (Cons 8 (Cons 9 (Nil)))))
                            (Cons (Pair 1 7) (Cons (Pair 2 8) (Nil)))))))
 (def zip (fn (xs ys) (match xs ((Nil) (Nil))
@@ -129,7 +129,7 @@
   (prop cons (fn (n xs) (let ((lo (internal.low n)) (hi (+ (internal.low n) (+ 1 (length xs)))))
     (eq (range lo hi) (Cons lo (range (+ lo 1) hi))))))
   (prop at (fn (n xs ys) (let ((lo (internal.low n)) (hi (+ (internal.low n) (+ (length xs) (+ 1 (length ys))))))
-    (eq (nth (range lo hi) (length xs)) (Some (+ lo (length xs)))))))
+    (eq (nth (length xs) (range lo hi)) (Some (+ lo (length xs)))))))
   (prop positive (fn (xs ys) (let ((lo (+ 1 (length xs))) (hi (+ (+ 1 (length xs)) (length ys))))
     (eq (range lo hi) (if (eq ys (Nil)) (Nil) (Cons lo (range (+ lo 1) hi)))))))
   (prop example (fn () (eq (range -1 2) (Cons -1 (Cons 0 (Cons 1 (Nil)))))))
@@ -253,7 +253,7 @@
 (def internal.merge-sort (fn (ps) (match ps ((Nil) ps)
   ((Cons _ r) (match r ((Nil) ps)
     ((Cons _ _) (let ((h (internal.half ps)))
-      (internal.merge (internal.merge-sort (take ps h)) (internal.merge-sort (drop ps h))))))))))
+      (internal.merge (internal.merge-sort (take h ps)) (internal.merge-sort (drop h ps))))))))))
 (assume-total internal.merge-sort)
 
 (spec sort-by : (forall (a k e) (-> (-> a (! e k)) (List a) (! e (List a))))

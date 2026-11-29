@@ -11,9 +11,9 @@
 ; extension, a hidden name, a trailing dot, a wide char, ".", ".." and "" (which makes "//"
 ; and trailing slashes).
 (def internal.seg (fn (n)
-  (unwrap-or (nth (Cons "a" (Cons "b.c" (Cons ".d" (Cons "e." (Cons "é" (Cons "." (Cons ".." (Cons "" (Nil)))))))))
-                  (% (if (< n 0) (- -1 n) n) 8))
-             "")))
+  (unwrap-or ""
+             (nth (% (if (< n 0) (- -1 n) n) 8)
+                  (Cons "a" (Cons "b.c" (Cons ".d" (Cons "e." (Cons "é" (Cons "." (Cons ".." (Cons "" (Nil)))))))))))))
 ; s as one component: its slashes become _.
 (def internal.name (fn (s) (replace "/" "_" s)))
 ; s as one component without dots.
@@ -133,7 +133,7 @@
       (if (eq c "..")
           (if (eq n "/") n
             (if (eq n ".") ".."
-              (if (eq (path-name n) "..") (path-join n "..") (unwrap-or (path-parent n) "."))))
+              (if (eq (path-name n) "..") (path-join n "..") (unwrap-or "." (path-parent n)))))
           (if (eq n ".") c (path-join n c)))))))
 
 (spec path-normalize : (-> String (! [exn] String))

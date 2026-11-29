@@ -25,3 +25,9 @@ replace
 split
 starts-with
 string-find
+array-fill
+clamp
+drop
+nth
+take
+unwrap-or

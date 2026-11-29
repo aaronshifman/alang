@@ -40,8 +40,8 @@
       ((Cons _ _)
         (match (fold (fn (st c) (match st ((Pair fields field)
                        (let ((grown (Cons c field)))
-                         (if (eq (take grown (length rsep)) rsep)
-                             (Pair (Cons (from-chars (reverse (drop grown (length rsep)))) fields) (Nil))
+                         (if (eq (take (length rsep) grown) rsep)
+                             (Pair (Cons (from-chars (reverse (drop (length rsep) grown))) fields) (Nil))
                              (Pair fields grown))))))
                      (Pair (Nil) (Nil)) (chars s))
           ((Pair fields field) (reverse (Cons (from-chars (reverse field)) fields)))))))))
@@ -85,7 +85,7 @@
 
 ; Whether xs starts with p. Stops at the first difference, so a mismatch usually costs one step.
 (spec internal.prefix? : (forall (a) (-> (List a) (List a) (! [] Bool)))
-  (prop is-take (fn (p xs) (eq (internal.prefix? p xs) (eq (take xs (length p)) p))))
+  (prop is-take (fn (p xs) (eq (internal.prefix? p xs) (eq (take (length p) xs) p))))
   (prop of-append (fn (p ys) (internal.prefix? p (append p ys))))
   (prop examples (fn () (if (internal.prefix? (Nil) (Cons 1 (Nil)))
                             (if (internal.prefix? (Cons 1 (Nil)) (Nil)) false
@@ -347,7 +347,7 @@
     (eq (length (chars (pad-left w c s))) (if (< n w) w n)))))
   (prop suffix (fn (s xs c) (ends-with s (pad-left (length xs) c s))))
   (prop fill (fn (s xs c) (let ((p (chars (pad-left (length xs) c s))))
-    (all (fn (d) (eq d c)) (take p (- (length p) (length (chars s))))))))
+    (all (fn (d) (eq d c)) (take (- (length p) (length (chars s))) p)))))
   (prop wide-enough (fn (s n c) (if (<= n (length (chars s))) (eq (pad-left n c s) s) true)))
   (prop examples (fn () (if (eq (pad-left 3 #\0 "7") "007")
                         (if (eq (pad-left 3 #\· "é") "··é")

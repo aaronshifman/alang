@@ -17,7 +17,7 @@
   (prop elements (fn (x xs) (eq (array-to-list (internal.of x xs)) (Cons x xs))))
   (prop after-set (fn (x xs y) (let ((a (internal.of x xs)))
     (let ((u (array-set! (length xs) y a)))
-      (eq (array-to-list a) (append (take (Cons x xs) (length xs)) (Cons y (Nil))))))))
+      (eq (array-to-list a) (append (take (length xs) (Cons x xs)) (Cons y (Nil))))))))
   (prop example (fn () (eq (array-to-list (array-new 3 7)) (Cons 7 (Cons 7 (Cons 7 (Nil))))))))
 ; total: array-get reads a value of a type variable out of the heap, which adds div (it could
 ; be a function that loops when called); this only reads elements and never calls one.
@@ -87,10 +87,10 @@
 
 ; ---------------------------------------------------------------- array-fill
 
-(spec array-fill : (forall (a) (-> (Array a) a (! [st exn] Unit)))
+(spec array-fill : (forall (a) (-> a (Array a) (! [st exn] Unit)))
   (prop every (fn (x xs y) (let ((a (internal.of x xs)))
-    (let ((u (array-fill a y)))
+    (let ((u (array-fill y a)))
       (eq (array-to-list a) (map (fn (z) y) (Cons x xs)))))))
   (prop example (fn () (let ((a (internal.of 1 (Cons 2 (Cons 3 (Nil))))))
-    (let ((u (array-fill a 9))) (eq (array-to-list a) (Cons 9 (Cons 9 (Cons 9 (Nil))))))))))
-(def array-fill (fn (a x) (fold (fn (u i) (array-set! i x a)) unit (range 0 (array-length a)))))
+    (let ((u (array-fill 9 a))) (eq (array-to-list a) (Cons 9 (Cons 9 (Cons 9 (Nil))))))))))
+(def array-fill (fn (x a) (fold (fn (u i) (array-set! i x a)) unit (range 0 (array-length a)))))

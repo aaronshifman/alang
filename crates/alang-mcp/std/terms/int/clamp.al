@@ -1,2 +1,2 @@
 (namespace int)
-(def clamp (fn (x lo hi) (max lo (min x hi))))
+(def clamp (fn (lo hi x) (max lo (min x hi))))

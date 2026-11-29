@@ -12,9 +12,12 @@ use alang_syntax::{AstPath, Diagnostic, namespace_of, qualify};
 use alang_types::{ViaRole, check_via, via_home};
 use rusqlite::{Connection, params};
 
-use crate::db::{DbResult, Kind, MemberRef, dependents, get_name, internal, names};
+use crate::db::{
+    DbResult, Kind, MemberRef, dependents, get_name, internal, member, names, names_pointing_to,
+};
 use crate::hash::Hash;
 use crate::hir::{HData, HOptions};
+use crate::props::spec_target;
 use crate::view::{load_data_group, load_view, member_name};
 
 /// The relative name `o` gives for `role`.
@@ -90,7 +93,23 @@ pub(crate) fn refuse_rename(
                 return Ok(None);
             };
             let option = role.option();
-            let rel_new = crate::libs::relative(namespace_of(&t), new).unwrap_or(new);
+            let hint = if via_home(&t, new) {
+                let rel_new = crate::libs::relative(namespace_of(&t), new).unwrap_or(new);
+                format!(
+                    "a type names `{old}` as its {option} (`{t}`): define `{new}` as `{old}` is, update `{t}` to `({option} {rel_new})`, then rename or retire `{old}`"
+                )
+            } else {
+                // `new` could not serve `t`, wherever it is defined (A1.1).
+                let ns = namespace_of(&t);
+                let home = if ns.is_empty() {
+                    "the root namespace or under `internal`".to_string()
+                } else {
+                    format!("`{ns}` or under `{ns}.internal`")
+                };
+                format!(
+                    "a type names `{old}` as its {option} (`{t}`), and its {option} must live in {home}: pick a new name there, define it as `{old}` is, update `{t}`'s option to it, then rename or retire `{old}`"
+                )
+            };
             Ok(Some(
                 Diagnostic::new(
                     "store.via_rename",
@@ -99,9 +118,7 @@ pub(crate) fn refuse_rename(
                     ),
                 )
                 .at_path(&AstPath::root(old))
-                .hint(format!(
-                    "a type names `{old}` as its {option} (`{t}`): define `{new}` as `{old}` is, update `{t}` to `({option} {rel_new})`, then `{old}` is free to rename"
-                )),
+                .hint(hint),
             ))
         }
         Kind::Data if namespace_of(old) != namespace_of(new) => {
@@ -243,15 +260,17 @@ impl Watch {
             if a.fns != b.fns {
                 stale.push(m);
             }
-            if a.canonical != b.canonical && !b.canonical.contains('#') {
+            // Only a move between current names re-validates. A type with no current name
+            // before was declared in this batch, and `check_options` checked it under its name;
+            // one with no current name after has no users that name it.
+            if a.canonical != b.canonical
+                && !b.canonical.contains('#')
+                && !a.canonical.contains('#')
+            {
                 moved_names.push(a.canonical);
             }
         }
         invalidate(conn, &stale)?;
-        let moved_names: Vec<String> = moved_names
-            .into_iter()
-            .filter(|n| !n.contains('#'))
-            .collect();
         if moved_names.is_empty() {
             return Ok(());
         }
@@ -261,11 +280,16 @@ impl Watch {
                 continue;
             };
             let at = |r: ViaRole| AstPath::root(key.clone()).child(r.option());
+            // The first problem only: `bind`'s callers take one diagnostic, and fixing one
+            // option and retrying shows the next.
             if let Some(e) = check_via(&view.env, d, key, &at).into_iter().next() {
-                let hint = format!(
-                    "{}; `{key}` is now the type's canonical name, so its options name the definitions in its namespace",
-                    e.hint.as_deref().unwrap_or("fix the option")
+                let why = format!(
+                    "`{key}` is now the type's canonical name, so its options name the definitions in its namespace"
                 );
+                let hint = match e.hint.as_deref() {
+                    Some(h) => format!("{h}; {why}"),
+                    None => why,
+                };
                 return Err(e.hint(hint));
             }
         }
@@ -275,25 +299,89 @@ impl Watch {
 
 /// Deletes the `checks` and `adequacy` rows of every member that depends on one of `types`,
 /// transitively: their properties ran with the old via functions.
+///
+/// An adequacy row is keyed by its subject and its properties' `spec_key` (alang-check). A row
+/// goes when its subject is stale; when a stale spec row's target is its subject (the spec's
+/// definition need not depend on the type); or when its key is a stale law's (a law's
+/// adequacy runs it alone against a target it names, which need not be stale).
 pub(crate) fn invalidate(conn: &Connection, types: &[MemberRef]) -> DbResult<()> {
+    if types.is_empty() {
+        return Ok(());
+    }
     let mut stack: Vec<MemberRef> = types.to_vec();
-    let mut seen = HashSet::new();
+    let mut stale: HashSet<MemberRef> = HashSet::new();
     while let Some(m) = stack.pop() {
-        if !seen.insert(m) {
-            continue;
+        if stale.insert(m) {
+            stack.extend(dependents(conn, m)?);
         }
-        stack.extend(dependents(conn, m)?);
-        let (h, i) = (&m.hash.0[..], m.idx);
+    }
+    let mut subjects = stale.clone();
+    let mut law_keys: HashSet<Hash> = HashSet::new();
+    for m in &stale {
+        match member(conn, *m)?.map(|r| r.kind) {
+            Some(Kind::Spec) => {
+                for (row, r) in names_pointing_to(conn, Kind::Spec, &m.hash)? {
+                    if r == *m
+                        && let Some(t) = get_name(conn, Kind::Term, spec_target(&row))?
+                    {
+                        subjects.insert(t);
+                    }
+                }
+            }
+            Some(Kind::Law) => {
+                let mut bytes = m.hash.0.to_vec();
+                bytes.extend_from_slice(&m.idx.to_le_bytes());
+                law_keys.insert(Hash::of(&bytes));
+            }
+            _ => {}
+        }
+    }
+    // The property side is the key's prefix; the implementation side is not indexed, so
+    // each table is scanned once.
+    for m in &stale {
         conn.execute(
-            "DELETE FROM checks WHERE (prop_hash = ?1 AND prop_idx = ?2) OR (impl_hash = ?1 AND impl_idx = ?2)",
-            params![h, i],
+            "DELETE FROM checks WHERE prop_hash = ?1 AND prop_idx = ?2",
+            params![&m.hash.0[..], m.idx],
         )
         .map_err(internal)?;
-        conn.execute(
-            "DELETE FROM adequacy WHERE impl_hash = ?1 AND impl_idx = ?2",
-            params![h, i],
-        )
-        .map_err(internal)?;
+    }
+    let key = |h: Vec<u8>, i: u32| -> Option<MemberRef> {
+        Some(MemberRef {
+            hash: Hash(h.try_into().ok()?),
+            idx: i,
+        })
+    };
+    let rowids = |sql: &str, keep: &dyn Fn(&rusqlite::Row) -> rusqlite::Result<bool>| {
+        let mut st = conn.prepare(sql).map_err(internal)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, keep(r)?)))
+            .map_err(internal)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, drop) = r.map_err(internal)?;
+            if drop {
+                out.push(id);
+            }
+        }
+        Ok::<_, Diagnostic>(out)
+    };
+    let checks = rowids("SELECT rowid, impl_hash, impl_idx FROM checks", &|r| {
+        Ok(key(r.get(1)?, r.get(2)?).is_some_and(|m| stale.contains(&m)))
+    })?;
+    let adequacy = rowids(
+        "SELECT rowid, impl_hash, impl_idx, spec_key FROM adequacy",
+        &|r| {
+            let subject = key(r.get(1)?, r.get(2)?).is_some_and(|m| subjects.contains(&m));
+            let k: Vec<u8> = r.get(3)?;
+            let law = <[u8; 32]>::try_from(k).is_ok_and(|k| law_keys.contains(&Hash(k)));
+            Ok(subject || law)
+        },
+    )?;
+    for (table, ids) in [("checks", checks), ("adequacy", adequacy)] {
+        for id in ids {
+            conn.execute(&format!("DELETE FROM {table} WHERE rowid = ?1"), [id])
+                .map_err(internal)?;
+        }
     }
     Ok(())
 }

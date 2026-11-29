@@ -1185,34 +1185,42 @@ fn propagate_from(
                 opaque_scope = Some(Scope::from_env(&load_view(conn, &[])?.env));
             }
             let scope = opaque_scope.as_ref().expect("just set");
-            if scope.has_opaque() {
-                let mut kept = Vec::new();
-                for (n, m) in group_names {
-                    let form = if kind.is_prop() {
-                        stored_prop_form(conn, kind, &n)?
-                    } else {
-                        Form::Top(stored_form(conn, kind, &n)?)
-                    };
-                    let ds = crate::resolve::opaque_violations(scope, &form);
-                    if ds.is_empty() {
-                        kept.push((n, m));
-                    } else {
-                        add_todo(conn, todo, kind, &[(n, m)], &describe(&ds))?;
-                    }
-                }
-                group_names = kept;
-                if group_names.is_empty() {
-                    continue;
-                }
-            }
             if kind.is_prop() {
-                recheck_props(conn, kind, &group_names, &requires, moved, todo)?;
+                // Property rows are re-checked one by one, so each violator goes alone.
+                if scope.has_opaque() {
+                    let mut kept = Vec::new();
+                    for (n, m) in group_names {
+                        let form = stored_prop_form(conn, kind, &n)?;
+                        let ds = crate::resolve::opaque_violations(scope, &form);
+                        if ds.is_empty() {
+                            kept.push((n, m));
+                        } else {
+                            add_todo(conn, todo, kind, &[(n, m)], &describe(&ds))?;
+                        }
+                    }
+                    group_names = kept;
+                }
+                if !group_names.is_empty() {
+                    recheck_props(conn, kind, &group_names, &requires, moved, todo)?;
+                }
                 continue;
             }
             let forms = group_names
                 .iter()
                 .map(|(n, _)| stored_form(conn, kind, n))
                 .collect::<DbResult<Vec<_>>>()?;
+            // A violating member stays in todo, and so does every member whose form mentions
+            // one that stays (a recursive sibling): checked without it, it would bind to the
+            // violator's old version. A twin with its own clean form still moves.
+            let (group_names, forms) = if scope.has_opaque() {
+                let (names, forms) = opaque_split(conn, todo, kind, scope, group_names, forms)?;
+                if names.is_empty() {
+                    continue;
+                }
+                (names, forms)
+            } else {
+                (group_names, forms)
+            };
             match prepare(conn, forms) {
                 Err(ds) => {
                     if let Some(d) = ds.iter().find(|d| d.code == "internal") {
@@ -1283,6 +1291,69 @@ fn propagate_from(
         }
     }
     Ok(())
+}
+
+/// Names and the members they are bound to.
+type Bound = Vec<(String, MemberRef)>;
+
+/// Splits a re-checked code group by the opaque rule (A9): each name whose stored form uses an
+/// opaque constructor its namespace may not goes to todo with that reason, then each name whose
+/// form mentions one that went, with the reason of the one it mentions. Returns the rest, with
+/// their forms.
+fn opaque_split(
+    conn: &Connection,
+    todo: &mut Vec<TodoItem>,
+    kind: Kind,
+    scope: &Scope,
+    names: Bound,
+    forms: Vec<TopLevel>,
+) -> DbResult<(Bound, Vec<TopLevel>)> {
+    let mut held: HashMap<String, String> = HashMap::new();
+    for f in &forms {
+        let ds = crate::resolve::opaque_violations(scope, &Form::Top(f.clone()));
+        if !ds.is_empty() {
+            let reason: Vec<String> = ds
+                .iter()
+                .map(|d| describe(std::slice::from_ref(d)))
+                .collect();
+            held.insert(f.name().to_string(), reason.join("; "));
+        }
+    }
+    if held.is_empty() {
+        return Ok((names, forms));
+    }
+    loop {
+        let mut more = Vec::new();
+        for f in forms.iter().filter(|f| !held.contains_key(f.name())) {
+            let mut via: Option<String> = None;
+            let _ = map_top(f, &mut |site, n, _| {
+                if matches!(site, Site::Term | Site::Type) && via.is_none() && held.contains_key(n)
+                {
+                    via = Some(n.to_string());
+                }
+                Ok(n.to_string())
+            });
+            if let Some(v) = via {
+                let reason = format!("{} (in `{v}`, which `{}` depends on)", held[&v], f.name());
+                more.push((f.name().to_string(), reason));
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        held.extend(more);
+    }
+    let (mut kept, mut kept_forms) = (Vec::new(), Vec::new());
+    for ((n, m), f) in names.into_iter().zip(forms) {
+        match held.get(&n) {
+            Some(reason) => add_todo(conn, todo, kind, &[(n, m)], reason)?,
+            None => {
+                kept.push((n, m));
+                kept_forms.push(f);
+            }
+        }
+    }
+    Ok((kept, kept_forms))
 }
 
 /// Two effect names, sorted, whose effects a member of `group` depends on as different effects
@@ -2404,8 +2475,11 @@ impl Codebase {
         let own = renamed_form(&own, kind, old, new, old, &ops).map_err(one)?;
         // A data type's canonical name may move to a twin (A1.5), changing what its via names
         // mean; a definition's new namespace may not see the opaque constructors it uses (A9).
+        // A definition taking a name some type's option names, but that nothing binds, gives
+        // that option a function.
         let watch = match kind {
             Kind::Data => Some(crate::via::Watch::before(&tx, [m], &[]).map_err(one)?),
+            Kind::Term => Some(crate::via::Watch::before(&tx, [], &[new]).map_err(one)?),
             _ => None,
         };
         let mut moved_forms = vec![Form::Top(own.clone())];
@@ -2913,13 +2987,17 @@ impl Codebase {
                     .unwrap_or_default()
             }
             Kind::Assumption => String::new(),
-            Kind::Data => {
-                let d = load_data_group(&self.conn, m.hash)?
-                    .into_iter()
-                    .nth(m.idx as usize)
-                    .ok_or_else(|| internal("member index out of range"))?;
-                data_text(&name, d.params as usize, &d.options)
-            }
+            Kind::Data => match view.env.data(&name).filter(|_| current) {
+                Some(d) => data_text(&name, d.params.len(), &info_options(d)),
+                // An old version (`Name#hash`): from its stored group.
+                None => {
+                    let d = load_data_group(&self.conn, m.hash)?
+                        .into_iter()
+                        .nth(m.idx as usize)
+                        .ok_or_else(|| internal("member index out of range"))?;
+                    data_text(&name, d.params as usize, &d.options)
+                }
+            },
             Kind::Effect => {
                 let params = if current {
                     effect_params(&stored_form(&self.conn, kind, &name)?)
@@ -3277,6 +3355,33 @@ mod tests {
         let ds = c.rename_namespace("old", "new").unwrap_err();
         assert_eq!(ds[0].code, "resolve.reserved_name", "{ds:?}");
         assert!(c.view("old.f").is_ok());
+    }
+
+    /// A canonical-name move re-validates the type's options under the new name, and an invalid
+    /// result refuses the rename (A1.4). The twin's function lost the assumption that made it
+    /// a valid generate-via behind the store's back, as an image could hold.
+    #[test]
+    fn a_canonical_name_move_to_an_invalid_twin_is_refused() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define(
+            "(namespace geo)\n(def shape-of (fn (r) (Circle r)))\n\
+             (data Shape (opaque) (generate-via shape-of) (Circle Int))",
+        )
+        .unwrap();
+        c.define(
+            "(namespace zz)\n(def shape-of (fn (r) (if (> r 100) (shape-of (- r 2)) (Circle r))))\n\
+             (assume-total shape-of)\n(data Shape (opaque) (generate-via shape-of) (Circle Int))",
+        )
+        .unwrap();
+        set_name(&c.conn, Kind::Assumption, "zz.shape-of", None, "test").unwrap();
+        // `zz.Shape` ranks before `zzz.Shape`, so it would become the canonical name.
+        let ds = c.rename_namespace("geo", "zzz").unwrap_err();
+        assert_eq!(ds[0].code, "type.bad_generate_via", "{ds:?}");
+        assert!(
+            ds[0].hint.as_deref().unwrap().contains("canonical name"),
+            "{ds:?}"
+        );
+        assert!(c.view("geo.Shape").is_ok());
     }
 
     /// A drifted lock whose row is gone stays where it is with its approved source, as `rename`

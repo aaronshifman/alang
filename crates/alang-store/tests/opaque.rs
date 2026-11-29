@@ -1,7 +1,7 @@
 //! Opaque types (L1): the constructor scope rule (A9), and the data options' store side (A1):
 //! `ls`, renames, and dropping check results a via function's move made stale.
 
-use alang_store::{CheckRecord, Codebase, Kind, MemberRef};
+use alang_store::{CheckRecord, Codebase, Hash, Kind, MemberRef};
 use alang_syntax::{Directives, parse_expr};
 
 const GEO: &str = "(namespace geo)
@@ -357,7 +357,7 @@ fn a_canonical_name_move_invalidates_checks_of_the_types_users() {
 
 #[test]
 fn moves_that_keep_the_via_functions_keep_the_checks() {
-    let (mut c, law, _) = with_checks();
+    let (mut c, law, plain) = with_checks();
     c.rename_namespace("geo", "shapes").unwrap();
     assert!(c.check_record(law, None).unwrap().is_some());
     c.update(
@@ -371,6 +371,89 @@ fn moves_that_keep_the_via_functions_keep_the_checks() {
             .unwrap()
             .is_some()
     );
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}
+
+#[test]
+fn invalidation_follows_dependents_that_are_not_properties() {
+    // unit-law mentions no Shape, but calls unit-r, which calls radius, which takes a Shape.
+    let (mut c, _, plain) = with_checks();
+    c.define("(def geo.small (geo.shape-of 1))\n(def geo.unit-r (geo.radius geo.small))")
+        .unwrap();
+    c.define("(law unit-law (fn (n) (>= (+ n geo.unit-r) n)))")
+        .unwrap();
+    let law = c.current_member(Kind::Law, "unit-law").unwrap().unwrap();
+    plant(&mut c, law);
+    // A twin that ranks first moves the canonical name without moving any of these hashes.
+    c.define(
+        "(namespace aa)\n(def shape-of (fn (r) (Circle (+ r 2))))\n\
+         (data Shape (opaque) (generate-via shape-of) (Circle Int))",
+    )
+    .unwrap();
+    assert_eq!(c.current_member(Kind::Law, "unit-law").unwrap(), Some(law));
+    assert_eq!(c.check_record(law, None).unwrap(), None);
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}
+
+#[test]
+fn stale_adequacy_rows_are_dropped() {
+    let (mut c, law, _) = with_checks();
+    // `size`'s spec property takes a Shape, but `size` itself does not.
+    c.define(
+        "(def geo2.size (fn (n) (+ n 1)))\n\
+         (spec geo2.size : (-> Int Int) (prop p (fn (s) (>= (geo2.size (geo.radius s)) -1000000))))",
+    )
+    .unwrap();
+    c.define(
+        "(def inc (fn (n) (+ n 2)))\n(spec inc : (-> Int Int) (prop q (fn (n) (> (inc n) n))))",
+    )
+    .unwrap();
+    let size = c.current_member(Kind::Term, "geo2.size").unwrap().unwrap();
+    let radius = c.current_member(Kind::Term, "geo.radius").unwrap().unwrap();
+    let inc = c.current_member(Kind::Term, "inc").unwrap().unwrap();
+    // A law's adequacy is keyed by the law alone (alang-check's `spec_key`).
+    let mut bytes = law.hash.0.to_vec();
+    bytes.extend_from_slice(&law.idx.to_le_bytes());
+    let law_key = Hash::of(&bytes);
+    let spec_key = Hash::of(b"some spec");
+    c.record_adequacy(spec_key, size, "cfg", 10, "{}").unwrap();
+    c.record_adequacy(law_key, radius, "cfg", 10, "{}").unwrap();
+    c.record_adequacy(spec_key, inc, "cfg", 10, "{}").unwrap();
+    c.update(
+        "geo.shape-of",
+        "(namespace geo)\n(def shape-of (fn (r) (Circle (+ r 1))))",
+    )
+    .unwrap();
+    assert_eq!(c.adequacy_record(spec_key, size, "cfg").unwrap(), None);
+    assert_eq!(c.adequacy_record(law_key, radius, "cfg").unwrap(), None);
+    assert!(c.adequacy_record(spec_key, inc, "cfg").unwrap().is_some());
+}
+
+#[test]
+fn propagation_sends_a_whole_recursive_group_to_todo() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(namespace pl)\n(data P (Pt Int))").unwrap();
+    // Only `ev` uses the constructor; `od` is in its group.
+    c.define(
+        "(namespace other)\n(def ev (fn (n) (if (eq n 0) (pl.Pt 0) (od (- n 1)))))\n\
+         (def od (fn (n) (ev n)))",
+    )
+    .unwrap();
+    let up = c
+        .update("pl.P", "(namespace pl)\n(data P (opaque) (Pt Int))")
+        .unwrap();
+    for n in ["other.ev", "other.od"] {
+        let t = up
+            .todo
+            .iter()
+            .find(|t| t.name == n)
+            .unwrap_or_else(|| panic!("{n}: {up:?}"));
+        assert!(
+            t.reason.starts_with("resolve.opaque_ctor"),
+            "{n}: {}",
+            t.reason
+        );
+    }
 }
 
 /// A library `g` whose opaque `geo.Shape` its root code builds through `geo.mk`.

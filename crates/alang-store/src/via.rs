@@ -8,16 +8,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use alang_syntax::{AstPath, Diagnostic, namespace_of, qualify};
+use alang_syntax::{AstPath, Diagnostic, Expr, Form, LawDecl, namespace_of, qualify};
 use alang_types::{ViaRole, check_via, via_home};
 use rusqlite::{Connection, params};
 
+use crate::codebase::Codebase;
 use crate::db::{
     DbResult, Kind, MemberRef, dependents, get_name, internal, member, names, names_pointing_to,
 };
 use crate::hash::Hash;
 use crate::hir::{HData, HOptions};
-use crate::props::spec_target;
+use crate::props::{PreparedProp, PropInfo, prepare_props, spec_target, store_prop};
 use crate::view::{load_data_group, load_view, member_name};
 
 /// The relative name `o` gives for `role`.
@@ -403,4 +404,150 @@ pub(crate) fn invalidate(conn: &Connection, types: &[MemberRef]) -> DbResult<()>
         }
     }
     Ok(())
+}
+
+/// The current data types with both options, by canonical name, each with the full names of
+/// its generate-via and canonical-via functions, in name order. Twins are one type (A1.5).
+fn round_trip_types(
+    conn: &Connection,
+    keep: &dyn Fn(&str) -> bool,
+) -> DbResult<Vec<(String, String, String)>> {
+    let mut groups = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_, m) in names(conn, Kind::Data)? {
+        if !seen.insert(m) {
+            continue;
+        }
+        let o = options(conn, &mut groups, m)?;
+        let (Some(f), Some(g)) = (&o.generate_via, &o.canonical_via) else {
+            continue;
+        };
+        let t = member_name(conn, Kind::Data, m)?;
+        if keep(&t) {
+            out.push((full(&t, f), full(&t, g), t));
+        }
+    }
+    out.sort_by(|a, b| a.2.cmp(&b.2));
+    Ok(out)
+}
+
+/// The name a type's round-trip law is reported as (A8).
+pub(crate) fn round_trip_name(ty: &str) -> String {
+    format!("{ty}/round-trip")
+}
+
+/// `(fn (v) (eq (F (G v)) v))`, with a parameter name that is neither F nor G.
+fn round_trip_body(f: &str, g: &str) -> Expr {
+    let v = (0..)
+        .map(|i| {
+            if i == 0 {
+                "v".to_string()
+            } else {
+                format!("v{i}")
+            }
+        })
+        .find(|v| v != f && v != g)
+        .unwrap_or_default();
+    let var = |n: &str| Expr::Var(n.to_string());
+    let call = |n: &str, a: Expr| Expr::App(Box::new(var(n)), vec![a]);
+    Expr::Fn(
+        vec![v.clone()],
+        Box::new(Expr::App(
+            Box::new(var("eq")),
+            vec![call(f, call(g, var(&v))), var(&v)],
+        )),
+    )
+}
+
+/// The round-trip laws of the types `keep` accepts, checked and hashed through the law path
+/// (`prepare_props`), not stored.
+fn prepare_round_trips(
+    conn: &Connection,
+    keep: &dyn Fn(&str) -> bool,
+) -> DbResult<Vec<PreparedProp>> {
+    let types = round_trip_types(conn, keep)?;
+    if types.is_empty() {
+        return Ok(Vec::new());
+    }
+    let view = load_view(conn, &[])?;
+    let mut out = Vec::new();
+    for (f, g, t) in types {
+        let law = Form::Law(LawDecl {
+            name: round_trip_name(&t),
+            body: round_trip_body(&f, &g),
+        });
+        let mut ps = prepare_props(conn, &view, &law, false).map_err(|ds| {
+            let d = ds
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| internal("a round-trip law failed without a diagnostic"));
+            let why =
+                format!("`{t}`'s round-trip law `(fn (v) (eq ({f} ({g} v)) v))` does not check");
+            let hint = match d.hint.as_deref() {
+                Some(h) => format!("{why}: {h}"),
+                None => format!("{why}: fix `{f}` or `{g}` so each undoes the other's type"),
+            };
+            d.hint(hint)
+        })?;
+        out.push(
+            ps.pop()
+                .ok_or_else(|| internal("a law prepared no property"))?,
+        );
+    }
+    Ok(out)
+}
+
+fn round_trip_info(p: &PreparedProp) -> PropInfo {
+    PropInfo {
+        kind: Kind::Law,
+        name: p.name.clone(),
+        member: p.member(),
+        target: None,
+    }
+}
+
+impl Codebase {
+    /// Each current type with both generate-via and canonical-via has a round-trip law (A8),
+    /// `(fn (v) (eq (F (G v)) v))` with F and G in full, reported as `T/round-trip`. Its group,
+    /// member and dependencies are stored, and no name is bound to it, so its check records
+    /// are keyed by its hash and move when F or G does.
+    pub fn via_laws(&mut self) -> Result<Vec<PropInfo>, Diagnostic> {
+        self.via_laws_of(&|_| true)
+    }
+
+    /// [`Codebase::via_laws`] of the types (by canonical name) `keep` accepts.
+    pub fn via_laws_of(
+        &mut self,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<PropInfo>, Diagnostic> {
+        let ps = prepare_round_trips(&self.conn, keep)?;
+        for p in &ps {
+            store_prop(&self.conn, p)?;
+        }
+        Ok(ps.iter().map(round_trip_info).collect())
+    }
+
+    /// Stores the current round-trip laws when one of `props` (the properties of merged check
+    /// records) is not stored: a law checked on a snapshot was stored there only, and the
+    /// image needs its dependencies to drop its records when a via function it reaches moves
+    /// (A1.4).
+    pub fn store_via_laws_for(&mut self, props: &[MemberRef]) -> Result<(), Diagnostic> {
+        for m in props {
+            if member(&self.conn, *m)?.is_none() {
+                self.via_laws()?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Codebase::via_laws_of`] without storing anything, for readers of cached results: the
+    /// laws' hashes are the same.
+    pub fn known_via_laws(&self, keep: &dyn Fn(&str) -> bool) -> Result<Vec<PropInfo>, Diagnostic> {
+        Ok(prepare_round_trips(&self.conn, keep)?
+            .iter()
+            .map(round_trip_info)
+            .collect())
+    }
 }

@@ -50,7 +50,8 @@ pub fn prefer_incoming(current: &CheckRecord, incoming: &CheckRecord) -> bool {
 }
 
 /// Merges `delta`, what a check wrote on a snapshot of `cb`, into `cb` in one savepoint (see
-/// [`Codebase::merge_cache`] and [`prefer_incoming`]). Returns an `internal` note for each key
+/// [`Codebase::merge_cache`] and [`prefer_incoming`]), first storing the round-trip laws (A8)
+/// the snapshot stored for its records ([`Codebase::store_via_laws_for`]). Returns an `internal` note for each key
 /// where a counterexample met a pass; the failure is kept.
 ///
 /// Then, for each key the delta touched, a proof next to a `false` failure (a refutation, which
@@ -59,6 +60,8 @@ pub fn prefer_incoming(current: &CheckRecord, incoming: &CheckRecord) -> bool {
 /// now such a failure. This runs after the merge's savepoint, not inside it: if it fails, the
 /// merge stands and the proof stays, and reading the result still reports the contradiction.
 pub fn absorb(cb: &mut Codebase, delta: &CacheDelta) -> Result<Vec<Diagnostic>, Diagnostic> {
+    let props: Vec<_> = delta.checks.iter().map(|w| w.after.prop).collect();
+    cb.store_via_laws_for(&props)?;
     let mut notes = Vec::new();
     cb.merge_cache(delta, |current, incoming| {
         if contradicts(current, incoming) {

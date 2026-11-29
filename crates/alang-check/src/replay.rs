@@ -69,10 +69,13 @@ pub fn replay(
     property: &str,
     implementation: Option<&str>,
 ) -> Result<Replay, Vec<Diagnostic>> {
+    // A round-trip law (A8) is found by its type.
+    let round_trip = |t: &str| property.strip_suffix("/round-trip") == Some(t);
     let Some(p) = cb
         .props()
         .map_err(|d| vec![d])?
         .into_iter()
+        .chain(cb.known_via_laws(&round_trip).map_err(|d| vec![d])?)
         .find(|p| p.name == property)
     else {
         // A requires row has no failure of its own to replay (V6 A16).

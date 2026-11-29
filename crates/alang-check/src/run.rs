@@ -364,26 +364,67 @@ fn with_implementations<'a>(
         .collect())
 }
 
-fn select(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
+/// Which types, by name, a selection covers.
+type TypeFilter = Box<dyn Fn(&str) -> bool>;
+
+/// The types whose round-trip law (A8) `scope` covers, by name: `T` for `T` or
+/// `T/round-trip` by name, else every type outside mounted libraries.
+fn round_trip_filter(cb: &Codebase, scope: &Scope) -> Result<TypeFilter, Diagnostic> {
+    Ok(match scope {
+        Scope::Named(n) => {
+            let n = n.clone();
+            Box::new(move |t: &str| n == t || n.strip_suffix("/round-trip") == Some(t))
+        }
+        _ => {
+            let mounted = cb.mounted()?;
+            Box::new(move |t: &str| !mounted(t))
+        }
+    })
+}
+
+/// [`select`], storing the round-trip laws it covers (A8) so they can run.
+fn select_to_run(cb: &mut Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
+    let keep = round_trip_filter(cb, scope)?;
+    let laws = cb.via_laws_of(&*keep)?;
+    select(cb, scope, laws)
+}
+
+/// [`select`] for reading cached results: the round-trip laws are hashed, not stored.
+fn select_known(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
+    let keep = round_trip_filter(cb, scope)?;
+    let laws = cb.known_via_laws(&*keep)?;
+    select(cb, scope, laws)
+}
+
+/// The properties `scope` covers: the named ones and `laws`, the round-trip laws it covers
+/// (`round_trip_filter`), after the rest.
+fn select(cb: &Codebase, scope: &Scope, laws: Vec<PropInfo>) -> Result<Vec<PropInfo>, Diagnostic> {
     let props = cb.props()?;
     let Scope::Named(n) = scope else {
         let mounted = cb.mounted()?;
         return Ok(props
             .into_iter()
             .filter(|p| !mounted(p.target.as_deref().unwrap_or(&p.name)))
+            .chain(laws)
             .collect());
     };
     let chosen: Vec<PropInfo> = props
         .into_iter()
         .filter(|p| &p.name == n || p.target.as_deref() == Some(n))
+        .chain(laws)
         .collect();
     if chosen.is_empty() {
         return Err(not_a_property(cb, n)?.unwrap_or_else(|| {
-            Diagnostic::new(
+            let d = Diagnostic::new(
                 "store.not_found",
                 format!("`{n}` has no spec and is not a law or a property"),
-            )
-            .hint("`ls` lists properties (`name/prop`) and laws")
+            );
+            match n.strip_suffix("/round-trip") {
+                Some(t) => d.hint(format!(
+                    "only a type with both generate-via and canonical-via has a round-trip law; `view {t}` shows its options"
+                )),
+                None => d.hint("`ls` lists properties (`name/prop`) and laws; `check T` checks the round-trip law of a type T with generate-via and canonical-via"),
+            }
         }));
     }
     Ok(chosen)
@@ -471,14 +512,25 @@ impl Scope {
     }
 }
 
+/// The type whose round-trip law (A8) `p` is: no other property's name holds a `/` (a spec
+/// row has a target).
+fn round_trip_of(p: &PropInfo) -> Option<&str> {
+    match p.target {
+        None => p.name.strip_suffix("/round-trip"),
+        Some(_) => None,
+    }
+}
+
 /// Whether `scope` reports a result of `p` known without running it (a cached result, or
 /// `Unimplemented`/`TypeMismatch`/`Effectful`), rather than omitting it.
 fn reports_known(scope: &Scope, p: &PropInfo) -> bool {
     match scope {
         Scope::Stale => false,
-        Scope::Touched(names) => names
-            .iter()
-            .any(|n| *n == p.name || p.target.as_deref() == Some(n.as_str())),
+        Scope::Touched(names) => names.iter().any(|n| {
+            *n == p.name
+                || p.target.as_deref() == Some(n.as_str())
+                || round_trip_of(p) == Some(n.as_str())
+        }),
         Scope::All | Scope::Named(_) => true,
     }
 }
@@ -650,7 +702,7 @@ fn check_with(
     prover: Option<Prover>,
 ) -> Result<CheckReport, Diagnostic> {
     let deadline = Instant::now() + cfg.time;
-    let selected = select(cb, scope)?;
+    let selected = select_to_run(cb, scope)?;
     // Under `prove`, callees first (see `order.rs`), so a caller's modular proof sees its
     // callees' final props; results are still reported in the scope's order (`ranks`).
     let (selected, ranks): (Vec<PropInfo>, Vec<usize>) = if prover.is_some() {
@@ -891,10 +943,12 @@ fn check_with(
 /// image may have modular proofs (V6 A9): their validity runs mono and the encoder, which
 /// recurse. The MCP worker, its only caller, runs on such a thread (`RUN_STACK`).
 pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic> {
-    known(cb, &select(cb, &Scope::Named(name.to_string()))?)
+    known(cb, &select_known(cb, &Scope::Named(name.to_string()))?)
 }
 
-/// The cached results of every property, without running anything (see [`cached`]). Like
+/// The cached results of every named property, without running anything (see [`cached`]).
+/// Round-trip laws (A8) are left out: `ls`, its caller, lists names, and reading them costs a
+/// view; [`cached`] reads one by its type's name. Like
 /// [`cached`], it needs an [`alang_smt::STACK`]-sized stack when the image may have modular
 /// proofs.
 pub fn cached_all(cb: &Codebase) -> Result<Vec<CheckResult>, Diagnostic> {

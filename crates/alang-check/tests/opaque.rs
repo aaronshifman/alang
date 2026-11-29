@@ -272,3 +272,158 @@ fn an_opaque_counterexample_is_a_generate_via_call() {
     let cx = r[0].counterexample.clone().unwrap().remove(0);
     assert_eq!(cx, "(mk-bag (Cons 0 (Nil)))");
 }
+
+/// `Bag` keeps its items sorted, so the round trip is the identity; `Bad` adds a 0 each time.
+const ROUND_TRIPS: &str = "(namespace b)
+(def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))
+(def sort (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (insert x (sort r))))))
+(def bag-of (fn (xs) (Bag (sort xs))))
+(def bag-items (fn (b) (match b ((Bag xs) xs))))
+(data Bag (opaque) (generate-via bag-of) (canonical-via bag-items) (Bag (List Int)))
+(def bad-of (fn (xs) (Bad (Cons 0 xs))))
+(def bad-items (fn (b) (match b ((Bad xs) xs))))
+(data Bad (opaque) (generate-via bad-of) (canonical-via bad-items) (Bad (List Int)))
+(def only-of (fn (xs) (Only xs)))
+(data Only (opaque) (generate-via only-of) (Only (List Int)))";
+
+/// A8: each type with both options has a checked round-trip law, `T/round-trip`.
+#[test]
+fn every_type_with_both_options_has_a_round_trip_law() {
+    let mut c = cb(ROUND_TRIPS);
+    let r = check(&mut c, &Scope::All, &CheckConfig::default()).unwrap();
+    assert_eq!(by(&r, "b.Bag/round-trip").status, Status::Passed);
+    // f (g v) adds another 0, so the round trip is not the identity.
+    assert_eq!(by(&r, "b.Bad/round-trip").status, Status::Failed);
+    // Its failure replays by the law's name.
+    alang_check::replay(&c, "b.Bad/round-trip", None).unwrap_or_else(|d| panic!("{d:?}"));
+    // Only a type with both options has one.
+    assert!(!r.iter().any(|r| r.property.starts_with("b.Only")), "{r:?}");
+    // By name, through the type or the law.
+    let named = |c: &mut Codebase, n: &str| {
+        check(c, &Scope::Named(n.into()), &CheckConfig::default())
+            .unwrap_or_else(|d| panic!("{d:?}"))
+    };
+    let by_type = named(&mut c, "b.Bag");
+    assert_eq!(by_type.len(), 1, "{by_type:?}");
+    assert_eq!(by_type[0].property, "b.Bag/round-trip");
+    let again = named(&mut c, "b.Bag/round-trip");
+    assert_eq!(again[0].status, Status::Passed);
+    // Cached by hash: nothing is stale, and the cache alone knows the result.
+    let stale = check(&mut c, &Scope::Stale, &CheckConfig::default()).unwrap();
+    assert!(stale.is_empty(), "{stale:?}");
+    let cached = alang_check::cached(&c, "b.Bag").unwrap();
+    assert_eq!(cached[0].status, Status::Passed, "{cached:?}");
+    // Other names are refused as before; the law is not a definition.
+    for n in ["b.Only", "b.Only/round-trip", "b.Bag/nope"] {
+        let e = check(&mut c, &Scope::Named(n.into()), &CheckConfig::default()).unwrap_err();
+        assert_eq!(e.code, "store.not_found", "{n}: {e:?}");
+    }
+    let e = check(
+        &mut c,
+        &Scope::Named("b.Only/round-trip".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        e.hint
+            .unwrap()
+            .contains("both generate-via and canonical-via")
+    );
+    assert!(
+        c.ls("b")
+            .unwrap()
+            .iter()
+            .all(|i| !i.name.contains("round-trip"))
+    );
+}
+
+/// A8: the law's hash names f and g, so its record moves when one does: a new f is unchecked
+/// until the law runs again.
+#[test]
+fn a_round_trip_law_moves_with_its_functions() {
+    let mut c = cb(ROUND_TRIPS);
+    check(
+        &mut c,
+        &Scope::Named("b.Bag".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
+    c.update(
+        "b.bag-of",
+        "(namespace b)\n(def bag-of (fn (ys) (Bag (sort (sort ys)))))",
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    let cached = alang_check::cached(&c, "b.Bag/round-trip").unwrap();
+    assert_eq!(cached[0].status, Status::Unchecked, "{cached:?}");
+    let stale = check(&mut c, &Scope::Stale, &CheckConfig::default()).unwrap();
+    assert_eq!(by(&stale, "b.Bag/round-trip").status, Status::Passed);
+    // Now it breaks the round trip.
+    c.update(
+        "b.bag-of",
+        "(namespace b)\n(def bag-of (fn (ys) (Bag (Cons 1 (sort ys)))))",
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    let r = check(
+        &mut c,
+        &Scope::Named("b.Bag".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(r[0].status, Status::Failed, "{r:?}");
+}
+
+/// `Out`'s round trip compares `In`s through `in-n`, which its law's hash does not name.
+const NESTED: &str = "(namespace w)
+(def in-n (fn (i) (match i ((In n) n))))
+(data In (canonical-via in-n) (In Int))
+(def out-of (fn (xs) (Out xs)))
+(def out-items (fn (o) (match o ((Out xs) xs))))
+(data Out (opaque) (generate-via out-of) (canonical-via out-items) (Out (List In)))";
+
+/// A1.4 for the round-trip law: a via function it reaches only through a type moves, the
+/// law's hash stays, and its record is dropped.
+#[test]
+fn a_round_trip_law_is_stale_when_a_nested_via_function_moves() {
+    let mut c = cb(NESTED);
+    let r = check(
+        &mut c,
+        &Scope::Named("w.Out".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(r[0].status, Status::Passed, "{r:?}");
+    c.update(
+        "w.in-n",
+        "(namespace w)\n(def in-n (fn (i) (match i ((In n) (+ n 0)))))",
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    let cached = alang_check::cached(&c, "w.Out").unwrap();
+    assert_eq!(cached[0].status, Status::Unchecked, "{cached:?}");
+}
+
+/// The same when the law ran on a snapshot (as MCP's check does) and its record was merged
+/// back: the image learns the law's dependencies too.
+#[test]
+fn a_merged_round_trip_record_is_dropped_when_a_nested_via_function_moves() {
+    let mut c = cb(NESTED);
+    let mut snap = c.snapshot().unwrap();
+    let before = snap.cache_rows().unwrap();
+    let r = check(
+        &mut snap,
+        &Scope::Named("w.Out".into()),
+        &CheckConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(r[0].status, Status::Passed, "{r:?}");
+    let delta = snap.cache_rows().unwrap().since(&before);
+    alang_check::absorb(&mut c, &delta).unwrap();
+    let cached = alang_check::cached(&c, "w.Out").unwrap();
+    assert_eq!(cached[0].status, Status::Passed, "{cached:?}");
+    c.update(
+        "w.in-n",
+        "(namespace w)\n(def in-n (fn (i) (match i ((In n) (+ n 0)))))",
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    let cached = alang_check::cached(&c, "w.Out").unwrap();
+    assert_eq!(cached[0].status, Status::Unchecked, "{cached:?}");
+}

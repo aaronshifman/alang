@@ -605,10 +605,12 @@ fn the_version_is_the_manifests() {
 fn every_property_passes() {
     big_stack(|| {
         let mut c = image();
+        // The round-trip laws (A8) of std's types with both options too.
         let infos: Vec<_> = c
             .props()
             .unwrap()
             .into_iter()
+            .chain(c.via_laws().unwrap())
             .filter(|p| p.name.starts_with("lib.std."))
             .collect();
         assert!(!infos.is_empty(), "std has no properties");

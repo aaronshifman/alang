@@ -665,12 +665,24 @@ fn installing_or_removing_a_twin_invalidates_checks_of_the_types_users() {
     c.install(&shape_lib("a", 2, "1", true), None, "t").unwrap();
     assert_eq!(c.check_record(law, None).unwrap(), None);
     assert!(c.check_record(plain, None).unwrap().is_some());
-    // Removed, lib.b's is canonical again.
+    // Removed, lib.b's is canonical again: the law's check and adequacy rows go, an unrelated
+    // law's stay.
     plant(&mut c, law);
+    c.define("(def inc (fn (n) (+ n 1)))").unwrap();
+    let inc = c.current_member(Kind::Term, "inc").unwrap().unwrap();
+    let key = |m: MemberRef| {
+        let mut bytes = m.hash.0.to_vec();
+        bytes.extend_from_slice(&m.idx.to_le_bytes());
+        Hash::of(&bytes)
+    };
+    c.record_adequacy(key(law), inc, "cfg", 10, "{}").unwrap();
+    c.record_adequacy(key(plain), inc, "cfg", 10, "{}").unwrap();
     c.remove_lib("lib.a", false).unwrap();
     assert_eq!(c.current_member(Kind::Law, "law-size").unwrap(), Some(law));
     assert_eq!(c.check_record(law, None).unwrap(), None);
     assert!(c.check_record(plain, None).unwrap().is_some());
+    assert_eq!(c.adequacy_record(key(law), inc, "cfg").unwrap(), None);
+    assert!(c.adequacy_record(key(plain), inc, "cfg").unwrap().is_some());
 }
 
 #[test]

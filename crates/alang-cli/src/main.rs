@@ -102,8 +102,9 @@ limit; the codebase's own files stay protected. The CLI's own `eval` is unrestri
 a new file in the current format, by export and import, resolving and inferring every source
 again; fresh locks and notes follow their definitions to new hashes. The old file is left
 untouched, and an image without std gains the builtin std; one with std keeps its copy until
-`alang lib upgrade --codebase NEW lib.std builtin`, which, from std 0.4.0, puts code that takes a
-Map or Set apart outside std.map or std.set in todo (resolve.opaque_ctor). Opening a format-5
+`alang lib upgrade --codebase NEW lib.std builtin`, which, from std 0.4.0, puts code that takes
+a Map or Set apart or builds one outside std.map or std.set in todo (resolve.opaque_ctor).
+Opening a format-5
 image says to migrate it (store.needs_migration). An image from before S1 (format 4 or older) is
 refused with `store.needs_rewrite`: export it with the alang that made it, edit the sources to
 the new argument order (an operation takes the value it works on last: (take n xs), (send v ch)),

@@ -379,9 +379,10 @@ impl Codebase {
         let watch =
             crate::via::Watch::before(&self.conn, data.iter().copied(), &[]).map_err(one)?;
         let outer = self.lib_watch.replace(data.into_iter().collect());
-        let r = f(self);
+        // Restored even on a panic, which `atomically` passes on to a caller that may go on.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.lib_watch = outer;
-        let r = r?;
+        let r = r.unwrap_or_else(|p| std::panic::resume_unwind(p))?;
         watch.after(&self.conn).map_err(one)?;
         Ok(r)
     }

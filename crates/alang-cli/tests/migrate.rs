@@ -1272,9 +1272,12 @@ fn migrate_refuses_namespaced_names_that_end_in_a_builtin() {
 }
 
 /// Replaces the one occurrence of `from` in the bytes of the group named `(kind, name)` with
-/// `to`, and re-hashes it: every column holding the old hash then holds the new one. This makes the image an older alang would have written for the patched source. The
-/// re-hash is needed, not tidiness: loading a group checks its bytes against its hash, so
-/// migrate's up-front check would otherwise fail with `internal` (a corrupt group).
+/// `to`, and re-hashes it: every column holding the old hash then holds the new one. This makes
+/// the image an older alang would have written for the patched source. `to` may differ in
+/// length: a group's encoding has no byte-length prefix over a member or a type (lists count
+/// their elements), so a splice that keeps the patched span well formed keeps the group
+/// decodable. The re-hash is needed, not tidiness: loading a group checks its bytes against its
+/// hash, so migrate's up-front check would otherwise fail with `internal` (a corrupt group).
 fn patch_group(c: &rusqlite::Connection, kind: &str, name: &str, from: &[u8], to: &[u8]) {
     let (hash, bytes): (Vec<u8>, Vec<u8>) = c
         .query_row(
@@ -1492,19 +1495,19 @@ fn migrate_refuses_a_library_name_that_ends_in_a_builtin() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A stand-in for std 0.4.0, the std of the format before L1's (`IMAGE_VERSION - 1`): its version and a
-/// transparent `std.map.Map` with the constructors 0.5.0's opaque one keeps.
+/// A stand-in for std 0.4.0, the std of the format before L1's (`IMAGE_VERSION - 1`): its
+/// version and a transparent `std.map.Map` with the constructors 0.5.0's opaque one keeps. It is
+/// a packed bundle whose `lib.toml` records its state: if hashing changes, repack it (define its
+/// sources in namespace `std` of a fresh image, then `alang lib pack --codebase IMG std DIR
+/// --name std --version 0.4.0`).
 const STD_0_4_0: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../alang-mcp/tests/fixtures/std-0.4.0"
 );
 
-/// User code over std.map: `size` matches `MapNode` and `blank` builds `MapLeaf` outside
-/// `std.map`; `count` uses only std.map's functions.
-const MAP_USERS: &str = "(def size (fn (m) (match m ((lib.std.map.MapLeaf) 0) \
-     ((lib.std.map.MapNode s _ _ _ _) s))))\n\
-     (def blank (lib.std.map.MapLeaf))\n\
-     (def count (fn (m) (lib.std.map.map-size m)))";
+/// User code over std.map (shared with alang-mcp's std tests): `size` matches `MapNode` and
+/// `blank` builds `MapLeaf` outside `std.map`; `count` uses only std.map's functions.
+const MAP_USERS: &str = include_str!("../../alang-mcp/tests/fixtures/std-0.4.0-users.al");
 
 /// An image at `dir/old.alang` as the previous alang (format `IMAGE_VERSION - 1`) left it:
 /// std 0.4.0 (`STD_0_4_0`), installed as the builtin, and `MAP_USERS`.

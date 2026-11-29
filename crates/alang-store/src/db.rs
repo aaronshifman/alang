@@ -189,9 +189,9 @@ CREATE TABLE IF NOT EXISTS libs (
 ///
 /// Format 6 adds no table or column. Its `HData` may hold options (`opaque`, `generate-via`,
 /// `canonical-via`), which older alangs can't decode, and `eq`, `compare`, `hash` and `show`
-/// call a type's canonical-via function. B1 of L1 (Task 12b) also changed inference: a heap
-/// read at a type variable now has `div`, since the variable may become a canonical-via type
-/// that holds a function. So a stored format-5 scheme can differ from its re-inference, and with
+/// call a type's canonical-via function. L1's Task 12b (heap reads at type variables carry
+/// `div`) also changed inference: the variable may become a canonical-via type that holds a
+/// function. So a stored format-5 scheme can differ from its re-inference, and with
 /// it the definition's hash and its dependents'. `alang migrate` re-infers every definition and
 /// re-points fresh locks and notes at the new members. A migrated image keeps its std copy
 /// (0.4.0, whose Map and Set are not opaque) until `alang lib upgrade lib.std builtin`, which
@@ -256,9 +256,10 @@ pub(crate) fn needs_migration(found: i64) -> Diagnostic {
         ),
     )
     .hint(
-        "the old file is left untouched; open the new one afterwards. Its libraries are copied \
-         as they were: `alang lib upgrade --codebase NEW lib.std builtin` (try `--dry-run` \
-         first) brings std to this alang's version",
+        "the old file is left untouched; open the new one afterwards. The copy keeps its \
+         libraries' versions (an image without std gains this alang's); `alang lib upgrade \
+         --codebase NEW lib.std builtin` (try `--dry-run` first) brings std to this alang's \
+         version",
     )
 }
 

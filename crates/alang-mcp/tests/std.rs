@@ -1353,23 +1353,27 @@ fn std_argument_order_matches_s1() {
 
 /// An image made with std 0.4.0 (S1's, the std of the image format before L1's) upgrades to the
 /// embedded 0.5.0, whose Map is opaque (L1 A12; plan Task 13). The fixture stands in for 0.4.0:
-/// its version and a transparent `std.map.Map` with the constructors 0.5.0 keeps. Propagation
-/// applies the opaque rule (Task 5): user code that takes a Map apart or builds one outside
-/// `std.map` goes to todo with `resolve.opaque_ctor`, and code that only calls std.map moves.
+/// its version and a transparent `std.map.Map` with the constructors 0.5.0 keeps (if hashing
+/// changes, repack it; `alang-cli`'s migrate tests say how). Propagation applies the opaque rule
+/// (Task 5): user code that takes a Map apart or builds one outside `std.map` goes to todo with
+/// `resolve.opaque_ctor`, and code that only calls std.map moves.
 #[test]
 fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
-    big_stack(|| {
+    let tmp = TempDir(std::env::temp_dir().join(format!(
+        "alang-std-an_image_with_std_0_4_0_upgrades-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tmp.0);
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    let path = tmp.0.join("code.db");
+    let p = path.clone();
+    big_stack(move || {
         let old = alang_mcp::tree::read_bundle(&dir("tests/fixtures/std-0.4.0")).unwrap();
         assert_eq!(old.manifest.version, "0.4.0");
-        let mut c = Codebase::open_in_memory().unwrap();
+        let mut c = Codebase::open(&p).unwrap();
         c.install(&old, None, BUILTIN).unwrap();
-        c.define(
-            "(def size (fn (m) (match m ((lib.std.map.MapLeaf) 0) \
-             ((lib.std.map.MapNode s _ _ _ _) s))))\n\
-             (def blank (lib.std.map.MapLeaf))\n\
-             (def count (fn (m) (lib.std.map.map-size m)))",
-        )
-        .unwrap();
+        c.define(include_str!("fixtures/std-0.4.0-users.al"))
+            .unwrap();
         // A dry run changes nothing.
         let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
         assert_eq!(c.libs().unwrap()[0].version, "0.4.0");
@@ -1397,10 +1401,20 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
                 t.reason
             );
         }
-        // And the moved code runs on the new Map.
-        c.define("(use std.list)\n(def three (count (lib.std.map.map-from-list (Cons (Pair 1 1) (Cons (Pair 2 2) (Cons (Pair 3 3) (Nil)))))))")
-            .unwrap();
+        // The moved code is usable on the new Map.
+        c.define(
+            "(use std.list)\n(def three (count (lib.std.map.map-from-list \
+             (Cons (Pair 1 1) (Cons (Pair 2 2) (Cons (Pair 3 3) (Nil)))))))",
+        )
+        .unwrap();
     });
+    // And it runs.
+    let w = Worker::open(path).unwrap();
+    let v = w
+        .call_blocking(|st| tools::dispatch(st, "eval", json!({"expr": "three"})))
+        .unwrap_or_else(|ds| panic!("eval: {ds:#?}"));
+    assert_eq!(v["value"], "3");
+    drop(w);
 }
 
 /// An image made with std 0.1.0 upgrades to the embedded std (N3 spec; plan Task 10): its

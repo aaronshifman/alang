@@ -607,13 +607,28 @@ fn lock_json(v: &alang_store::LockView) -> Value {
     j
 }
 
+/// A mutation's checks: the results, or why none could run (the text `checks_value` puts in
+/// its single `unchecked` entry).
+pub type MutationChecks = Result<Vec<CheckResult>, String>;
+
+/// What `define` did, and the checks it triggered.
+pub struct DefineReport {
+    pub defined: alang_store::Defined,
+    pub checks: MutationChecks,
+}
+
+/// What `update` did, and the checks it triggered.
+pub struct UpdateReport {
+    pub updated: alang_store::Updated,
+    pub checks: MutationChecks,
+}
+
 /// The `checks` of a mutation's reply. A check that errors or panics must not fail the
 /// mutation that already committed, so it becomes one `unchecked` entry saying why.
-fn checks_or_unchecked(r: std::thread::Result<Result<Vec<CheckResult>, Diagnostic>>) -> Value {
-    let fault = match r {
-        Ok(Ok(rs)) => return checks_json(&rs),
-        Ok(Err(d)) => format!("{}: {}", d.code, d.message),
-        Err(_) => "internal: the checker panicked".to_string(),
+pub fn checks_value(checks: &MutationChecks) -> Value {
+    let fault = match checks {
+        Ok(rs) => return checks_json(rs),
+        Err(fault) => fault,
     };
     json!([{
         "property": null,
@@ -631,23 +646,41 @@ fn checks_or_unchecked(r: std::thread::Result<Result<Vec<CheckResult>, Diagnosti
     }])
 }
 
-/// Runs the properties a mutation left without a cached result, and reports the cached results
-/// of those `scope` touched. Never fails.
-fn mutation_checks(st: &mut State, scope: Scope) -> Value {
+/// Runs the properties a mutation left without a cached result, and returns the cached results
+/// of those `scope` touched. Never fails: a checker error or panic is the `Err` text.
+pub fn mutation_checks_report(st: &mut State, scope: Scope) -> MutationChecks {
     let default = CheckConfig::default();
     let cfg = CheckConfig {
         time: st.check_budget(default.time),
         ..default
     };
-    checks_or_unchecked(catch_unwind(AssertUnwindSafe(|| {
+    caught(catch_unwind(AssertUnwindSafe(|| {
         alang_check::check(&mut st.cb, &scope, &cfg)
     })))
 }
 
-pub fn define(st: &mut State, p: DefineParams) -> Reply {
+/// A checker run's outcome as `MutationChecks`: a diagnostic or a panic becomes the fault text.
+fn caught(r: std::thread::Result<Result<Vec<CheckResult>, Diagnostic>>) -> MutationChecks {
+    match r {
+        Ok(Ok(rs)) => Ok(rs),
+        Ok(Err(d)) => Err(format!("{}: {}", d.code, d.message)),
+        Err(_) => Err("internal: the checker panicked".to_string()),
+    }
+}
+
+/// Defines `p.source` and runs the checks it left pending.
+pub fn define_report(st: &mut State, p: DefineParams) -> Result<DefineReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
-    let d = st.cb.define(&p.source)?;
+    let defined = st.cb.define(&p.source)?;
     st.changed();
+    let scope = Scope::touched(defined.items.iter().map(|i| (i.kind, i.name.as_str())));
+    let checks = mutation_checks_report(st, scope);
+    Ok(DefineReport { defined, checks })
+}
+
+/// The `define` tool's reply for a report.
+pub fn define_json(r: &DefineReport) -> Value {
+    let d = &r.defined;
     let mut out = items_json(&d.items);
     for (v, i) in out["items"]
         .as_array_mut()
@@ -667,12 +700,15 @@ pub fn define(st: &mut State, p: DefineParams) -> Reply {
                 .collect::<Vec<_>>()
         );
     }
-    let scope = Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
-    out["checks"] = mutation_checks(st, scope);
+    out["checks"] = checks_value(&r.checks);
     if !d.refines.is_empty() {
         out["refines"] = refines_json(&d.refines);
     }
-    Ok(out)
+    out
+}
+
+pub fn define(st: &mut State, p: DefineParams) -> Reply {
+    Ok(define_json(&define_report(st, p)?))
 }
 
 fn refines_json(rs: &[alang_store::Refinement]) -> Value {
@@ -683,25 +719,38 @@ fn refines_json(rs: &[alang_store::Refinement]) -> Value {
     )
 }
 
-pub fn update(st: &mut State, p: UpdateParams) -> Reply {
+/// Replaces `p.name`'s definition with `p.source` and runs the checks it left pending.
+pub fn update_report(st: &mut State, p: UpdateParams) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
-    let u = st.cb.update(&p.name, &p.source)?;
+    let updated = st.cb.update(&p.name, &p.source)?;
     st.changed();
     let scope = Scope::touched(
-        u.moved
+        updated
+            .moved
             .iter()
             .map(|m| (m.kind, m.name.clone()))
             .chain([(Kind::Term, p.name.clone())]),
     );
+    let checks = mutation_checks_report(st, scope);
+    Ok(UpdateReport { updated, checks })
+}
+
+/// The `update` tool's reply for a report.
+pub fn update_json(r: &UpdateReport) -> Value {
+    let u = &r.updated;
     let mut out = json!({
         "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
         "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
-        "checks": mutation_checks(st, scope),
+        "checks": checks_value(&r.checks),
     });
     if !u.refines.is_empty() {
         out["refines"] = refines_json(&u.refines);
     }
-    Ok(out)
+    out
+}
+
+pub fn update(st: &mut State, p: UpdateParams) -> Reply {
+    Ok(update_json(&update_report(st, p)?))
 }
 
 /// The call-level `check.no_solver` note (info, V5 A20) when `prove` found no solver for some
@@ -1824,13 +1873,17 @@ mod tests {
 
     #[test]
     fn a_failed_check_becomes_one_unchecked_entry() {
-        let e = checks_or_unchecked(Ok(Err(Diagnostic::new("store.broken", "boom"))));
+        let e = checks_value(&Err("store.broken: boom".to_string()));
         assert_eq!(e[0]["status"], "unchecked");
         assert_eq!(e[0]["fault"], "store.broken: boom");
         assert_eq!(e[0]["property"], Value::Null);
+        assert_eq!(checks_value(&Ok(vec![])), json!([]));
         let p = catch_unwind(|| panic!("x"));
-        assert_eq!(checks_or_unchecked(p)[0]["status"], "unchecked");
-        assert_eq!(checks_or_unchecked(Ok(Ok(vec![]))), json!([]));
+        assert_eq!(caught(p), Err("internal: the checker panicked".to_string()));
+        assert_eq!(
+            caught(Ok(Err(Diagnostic::new("store.broken", "boom")))),
+            Err("store.broken: boom".to_string())
+        );
     }
 
     #[test]

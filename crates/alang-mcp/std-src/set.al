@@ -1,11 +1,13 @@
 ; std.set: finite sets, a std.map from the elements to unit (so the same balanced tree, ordered
 ; by the builtin `compare`). Every operation is one map operation or a map-fold of them, so
 ; the tree's balance is std.map's own properties' business; these specify the elements.
+; Opaque (L1): only std.set builds or takes apart a SetOf; generated inputs come from
+; set-from-list, and eq/compare/hash/show see set-to-list's elements.
 (namespace std.set)
 (use std.list)
 (use std.map)
 
-(data (Set a) (SetOf (Map a Unit)))
+(data (Set a) (opaque) (generate-via set-from-list) (canonical-via set-to-list) (SetOf (Map a Unit)))
 
 ; ---------------------------------------------------------------- models for the properties
 

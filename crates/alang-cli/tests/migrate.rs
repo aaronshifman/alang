@@ -563,7 +563,7 @@ fn a_pre_s1_export_imports_after_the_documented_steps() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
-        out.starts_with("lib.std std 0.4.0 ") && out.ends_with(" builtin\n"),
+        out.starts_with("lib.std std 0.5.0 ") && out.ends_with(" builtin\n"),
         "{out}"
     );
     assert_eq!(out.lines().count(), 1, "{out}");
@@ -574,7 +574,7 @@ fn a_pre_s1_export_imports_after_the_documented_steps() {
     let o = alang(&["eval", "--codebase", b, "lib.std.version"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.starts_with("\"0.4.0\""), "{out}");
+    assert!(out.starts_with("\"0.5.0\""), "{out}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -751,11 +751,11 @@ fn a_pre_s1_export_with_a_library_imports_after_the_documented_steps() {
         "{out}"
     );
     assert!(
-        out.contains("lib.std std 0.4.0 ") && out.ends_with(" builtin\n"),
+        out.contains("lib.std std 0.5.0 ") && out.ends_with(" builtin\n"),
         "{out}"
     );
     assert!(ok(&["eval", "--codebase", b, "(h 1)"]).starts_with("5 "));
-    assert!(ok(&["eval", "--codebase", b, "lib.std.version"]).starts_with("\"0.4.0\""));
+    assert!(ok(&["eval", "--codebase", b, "lib.std.version"]).starts_with("\"0.5.0\""));
     let _ = std::fs::remove_dir_all(&d);
 }
 

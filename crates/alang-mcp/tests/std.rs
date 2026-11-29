@@ -18,6 +18,7 @@ use alang_check::{CheckConfig, Evidence, Scope, Status, check};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_mcp::{Worker, tools};
 use alang_store::{Bundle, Codebase, Item, Kind, Manifest};
+use alang_types::ViaRole;
 use serde_json::{Value, json};
 
 /// The fixed stamp of every std note, so a rebuild is byte-identical (plan A2).
@@ -303,6 +304,8 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("map.internal.ops-stay-valid", "map.internal.node"),
     ("map.internal.ops-stay-valid", "map.internal.rotate-l"),
     ("map.internal.ops-stay-valid", "map.internal.rotate-r"),
+    // map-to-list is (internal.to-list (Nil) m): the walk is mutated here (A10).
+    ("map.internal.ops-stay-valid", "map.internal.to-list"),
     ("map.map-update-keeps-stored-key", "map.map-update"),
     ("path.parts-examples", "path.internal.drop-empty"),
     ("path.parts-examples", "path.internal.rev-parts"),
@@ -348,6 +351,12 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "map.map-remove",
         "map-update with the constant (None): no literal, condition or operator, and every \
          variable or argument swap changes its type; map-update has a spec",
+    ),
+    (
+        "map.map-to-list",
+        "(internal.to-list (Nil) m): no literal, condition or operator, and every argument \
+         swap changes its type; the walk is internal.to-list, mutated through ops-stay-valid \
+         (LAW_TARGETS)",
     ),
     (
         "http.internal.lower",
@@ -599,6 +608,92 @@ fn the_version_is_the_manifests() {
         .unwrap()
         .unwrap();
     assert_eq!(src, format!("(def lib.std.version \"{v}\")"));
+}
+
+/// L1 makes Map and Set opaque, which changes std's API (A11).
+#[test]
+fn the_version_is_0_5_0() {
+    assert_eq!(std_bundle().manifest.version, "0.5.0");
+}
+
+/// Map and Set are opaque, generated through their from-list and compared through their
+/// to-list (L1 spec §7).
+#[test]
+fn std_maps_and_sets_are_opaque() {
+    let env = image().env().unwrap();
+    for (t, f, g) in [
+        (
+            "lib.std.map.Map",
+            "lib.std.map.map-from-list",
+            "lib.std.map.map-to-list",
+        ),
+        (
+            "lib.std.set.Set",
+            "lib.std.set.set-from-list",
+            "lib.std.set.set-to-list",
+        ),
+    ] {
+        let d = env.data(t).unwrap_or_else(|| panic!("no {t}"));
+        assert!(d.opaque, "{t}");
+        assert_eq!(
+            ViaRole::Generate.function_for(d, t).as_deref(),
+            Some(f),
+            "{t}"
+        );
+        assert_eq!(
+            ViaRole::Canonical.function_for(d, t).as_deref(),
+            Some(g),
+            "{t}"
+        );
+    }
+}
+
+/// Review finding S7: maps (and sets) with the same bindings built in different orders are
+/// equal, compare as 0, hash alike and show alike.
+#[test]
+fn the_s7_examples_are_equal() {
+    let c = image();
+    let run = |e: &str| -> String {
+        match alang_interp::eval(&c, e, &alang_interp::Config::default())
+            .unwrap_or_else(|d| panic!("{e}: {d:?}"))
+            .outcome
+        {
+            alang_interp::EvalOutcome::Value(v) => v,
+            o => panic!("{e}: {o:?}"),
+        }
+    };
+    let l = |xs: &[&str]| {
+        xs.iter()
+            .rev()
+            .fold("(lib.std.list.Nil)".to_string(), |acc, x| {
+                format!("(lib.std.list.Cons {x} {acc})")
+            })
+    };
+    for (from, a, b, shown) in [
+        (
+            "lib.std.map.map-from-list",
+            l(&["(Pair 0 0)", "(Pair 1 1)"]),
+            l(&["(Pair 1 1)", "(Pair 0 0)"]),
+            "(map-from-list (Cons (Pair 0 0) (Cons (Pair 1 1) (Nil))))",
+        ),
+        (
+            "lib.std.set.set-from-list",
+            l(&["0", "1"]),
+            l(&["1", "0"]),
+            "(set-from-list (Cons 0 (Cons 1 (Nil))))",
+        ),
+    ] {
+        let (a, b) = (format!("({from} {a})"), format!("({from} {b})"));
+        assert_eq!(run(&format!("(eq {a} {b})")), "true", "{from}");
+        assert_eq!(run(&format!("(compare {a} {b})")), "0", "{from}");
+        assert_eq!(
+            run(&format!("(eq (hash {a}) (hash {b}))")),
+            "true",
+            "{from}"
+        );
+        assert_eq!(run(&format!("(show {a})")), format!("{shown:?}"), "{from}");
+        assert_eq!(run(&format!("(show {b})")), format!("{shown:?}"), "{from}");
+    }
 }
 
 #[test]
@@ -1264,7 +1359,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         assert_eq!(c.libs().unwrap()[0].version, "0.1.0");
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        // The counts as a real run reports them (std 0.3.0 adds std.net and std.http).
+        // The counts as a real run reports them (std 0.3.0 adds std.net and std.http; 0.5.0
+        // adds std.map.internal.to-list).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1273,10 +1369,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 868, 0, 1, 0),
+            (1, 869, 0, 1, 0),
             "{u:?}"
         );
-        assert_eq!(c.libs().unwrap()[0].version, "0.4.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.5.0");
         assert!(u.removed.is_empty(), "{:?}", u.removed);
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.version"),
@@ -1313,7 +1409,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
-    assert_eq!(eval("banner")["value"], "\"v0.4.0\"");
+    assert_eq!(eval("banner")["value"], "\"v0.5.0\"");
     assert_eq!(eval("three")["value"], "3");
     // Exactly one library, the embedded std: same version and the same content state.
     let libs = w
@@ -1325,12 +1421,12 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         json!([{
             "mount": "lib.std",
             "name": "std",
-            "version": "0.4.0",
+            "version": "0.5.0",
             "state": b.manifest.state.to_string(),
             "source": BUILTIN,
         }]),
         "{libs:#}"
     );
-    assert_eq!(b.manifest.version, "0.4.0");
+    assert_eq!(b.manifest.version, "0.5.0");
     drop(w);
 }

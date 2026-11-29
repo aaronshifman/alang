@@ -1,2 +1,2 @@
 (namespace set)
-(data (Set a) (SetOf (Map a Unit)))
+(data (Set a) (opaque) (generate-via set-from-list) (canonical-via set-to-list) (SetOf (Map a Unit)))

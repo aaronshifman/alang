@@ -1,11 +1,14 @@
 ; std.map: finite maps as weight-balanced trees (Adams; delta = 3, ratio = 2), keys ordered by
-; the builtin `compare`. Every operation is structural recursion, so nothing is assumed total.
+; the builtin `compare`. Opaque (L1): only std.map builds or takes apart a tree; generated
+; inputs come from map-from-list, and eq/compare/hash/show see map-to-list's bindings.
+; Every operation is structural recursion, so nothing is assumed total.
 ; Subject last (S1): functions, keys and values first, the map last.
 (namespace std.map)
 (use std.list)
 
 ; A node holds the size of its subtree, so map-size is O(1).
-(data (Map k v) (MapLeaf) (MapNode Int k v (Map k v) (Map k v)))
+(data (Map k v) (opaque) (generate-via map-from-list) (canonical-via map-to-list)
+  (MapLeaf) (MapNode Int k v (Map k v) (Map k v)))
 
 ; ---------------------------------------------------------------- models for the properties
 
@@ -214,7 +217,10 @@
   (prop model (fn (kvs) (eq (map-to-list (map-from-list kvs)) (internal.alist-from-list kvs))))
   (prop example (fn () (eq (map-to-list (MapNode 2 1 10 (MapLeaf) (MapNode 1 2 20 (MapLeaf) (MapLeaf))))
                            (Cons (Pair 1 10) (Cons (Pair 2 20) (Nil)))))))
-(def map-to-list (fn (m) (reverse (map-fold (fn (acc k v) (Cons (Pair k v) acc)) (Nil) m))))
+; In order, without reverse or a closure: map-to-list is every canonical eq's cost (A10).
+(def internal.to-list (fn (acc m) (match m ((MapLeaf) acc)
+  ((MapNode _ k v l r) (internal.to-list (Cons (Pair k v) (internal.to-list acc r)) l)))))
+(def map-to-list (fn (m) (internal.to-list (Nil) m)))
 
 (spec map-keys : (forall (k v) (-> (Map k v) (! [] (List k))))
   (prop model (fn (kvs) (eq (map-keys (map-from-list kvs))

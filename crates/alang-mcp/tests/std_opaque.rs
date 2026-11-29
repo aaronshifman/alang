@@ -1,8 +1,11 @@
-//! L1 Task 9's checks over std's Map, which Task 12 makes opaque (with generate-via
-//! `map-from-list` and canonical-via `map-to-list`). Until then they are ignored; alang-check's
-//! tests/opaque.rs makes the same points with a self-contained opaque map.
+//! L1's checks over std's Map, which is opaque (with generate-via `map-from-list` and
+//! canonical-via `map-to-list`, Task 12). alang-check's tests/opaque.rs makes the same points
+//! with a self-contained opaque map, as alang-check cannot use std.
 
-use alang_check::{CheckConfig, CheckResult, Scope, Status, check};
+use std::time::Duration;
+
+use alang_check::prove::{ProveConfig, prove_one};
+use alang_check::{CheckConfig, CheckResult, ProofStatus, Scope, Status, check};
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_store::Codebase;
@@ -22,7 +25,6 @@ fn by<'a>(rs: &'a [CheckResult], name: &str) -> &'a CheckResult {
 
 // Spec §9's review repros: valid maps only.
 #[test]
-#[ignore = "Task 12 makes std Map opaque"]
 fn properties_over_maps_get_valid_maps() {
     let mut c = std_image();
     c.define(
@@ -43,7 +45,6 @@ fn properties_over_maps_get_valid_maps() {
 }
 
 #[test]
-#[ignore = "Task 12 makes std Map opaque"]
 fn counterexamples_are_generate_via_source_and_paste_back() {
     let mut c = std_image();
     c.define("(use std.map)\n(law small (fn (m) (< (map-size m) 2)))")
@@ -64,4 +65,48 @@ fn counterexamples_are_generate_via_source_and_paste_back() {
     )
     .unwrap();
     assert_eq!(e.outcome, EvalOutcome::Value("false".into()));
+}
+
+// A4 (Task 11) over std's Map: an opaque input and eq at Map are not attempted; mentioning Map
+// otherwise is. Skipped without a solver.
+#[test]
+fn opaque_inputs_and_canonical_eq_are_not_attempted() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = std_image();
+    c.define(
+        "(use std.map)
+(law in-map (fn (m) (>= (map-size m) 0)))
+(law eq-maps (fn (k) (eq (map-put k 1 map-empty) (map-put k 1 map-empty))))
+(law size-only (fn (k) (eq (+ k (map-size map-empty)) k)))",
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    let cfg = || ProveConfig {
+        time: Duration::from_secs(20),
+        ..ProveConfig::default()
+    };
+    let mut proof = |n: &str| prove_one(&mut c, n, cfg());
+    let p = proof("in-map");
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    assert!(
+        p.reason
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("uses opaque type lib.std.map.Map"),
+        "{p:?}"
+    );
+    let p = proof("eq-maps");
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    assert!(
+        p.reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("canonical-via"),
+        "{p:?}"
+    );
+    // Mentioning the type is fine: eq at Int. (Not through map-put, which the prover declines
+    // anyway: map-update takes a function.)
+    let p = proof("size-only");
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
 }

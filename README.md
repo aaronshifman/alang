@@ -32,8 +32,10 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 
 ### Upgrading
 
-The current image format is 5 (S1: every builtin and std function takes the value it works on last,
-except math and comparison operators and symmetric combiners; std 0.4.0). An image of format 4 or
+The current image format is 6 (L1: data options, `(opaque)`, `(generate-via f)` and
+`(canonical-via g)`; std 0.5.0, whose Map and Set are opaque). Format 5 is S1's: every builtin and
+std function takes the value it works on last, except math and comparison operators and symmetric
+combiners; std 0.4.0. An image of format 4 or
 older is refused with `store.needs_rewrite`: its code calls builtins and std in the old argument
 order, and there is no automatic migration. Export it with the alang that made it
 (`alang export --codebase OLD DIR`), edit the sources to the new order (`(take n xs)`,
@@ -45,10 +47,13 @@ hash, so the import refuses it with `lib.state_mismatch`, naming the hash its co
 set `state` in that bundle's `lib.toml` to it (for a bundle nested under another, also the `state`
 in the parent's `[deps.NAME]` entry, then the parent's own when it is refused in turn) and import
 again. An export tree from before S1 is refused likewise, with `import.needs_rewrite`.
-`alang migrate OLD NEW` copies a format-5 image into a new file in the current format, leaving the
-old file untouched; an image without std gains the builtin std. It still refuses an image with
-`store.prelude_conflict` when a current name is now a builtin or prelude name. A later format will
-use it to bring images forward.
+A format-5 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
+new file in the current format, leaving the old file untouched; an image without std gains the
+builtin std. Every source is resolved again, so code that uses an opaque type's constructors
+outside its namespace goes to `todo` with `resolve.opaque_ctor`. The copy keeps its std 0.4.0
+until `alang lib upgrade std builtin` brings std 0.5.0, whose Map and Set are opaque; fix the
+`todo` it leaves the same way. It still refuses an image with `store.prelude_conflict`
+when a current name is now a builtin or prelude name.
 
 ## Using it from Claude Code
 
@@ -75,6 +80,23 @@ The tools are `define`, `update`, `eval`, `typeof`, `view`, `ls`, `find`, `depen
 **Don't write to an image from the CLI while an MCP session has it open.** The server keeps
 state in memory, such as its cache of expanded splices, that a write from another process
 doesn't invalidate. Close the session first, or restart the server afterwards.
+
+## Data types
+
+A data type may declare options after its head. std's map is
+`(data (Map k v) (opaque) (generate-via map-from-list) (canonical-via map-to-list) (MapLeaf) (MapNode Int k v (Map k v) (Map k v)))`.
+`(opaque)` makes the constructors usable only in the type's namespace and its `internal`
+namespaces; elsewhere `(MapLeaf)` is `resolve.opaque_ctor`, whose hint names the API to use
+instead (`map-from-list`, `map-put`, …). `(generate-via f)` makes a generated property input of
+the type `(f r)` for a generated `r`, here a `(List (Pair k v))`, so generated maps are valid; an
+opaque type without it can't be a property input (`check.ungeneratable`). `(canonical-via g)`
+makes `eq`, `compare`, `hash` and `show` see `(g v)` instead of the tree, so two maps with the
+same bindings are equal and print as `(map-from-list …)`. f and g are pure definitions in the
+type's namespace (or an `internal` one below it). A type with both options gets a law,
+`T/round-trip` (`(eq (f (g v)) v)`), that `check T` runs. `prove` does not attempt properties
+over opaque inputs, or ones that use `eq`, `compare`, `hash` or `show` at a canonical-via type.
+The debugger's paused frames show a value's representation; a finished run's value is shown
+canonically, as `eval` shows it.
 
 ## Effects and handlers
 
@@ -324,7 +346,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | Command | What it does |
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
-| `alang migrate OLD NEW` | Copy a current-format (5) image into a new file (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
+| `alang migrate OLD NEW` | Copy a format-5 image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
 | `alang serve [--allow-net] [--allow-fs]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking); `--allow-fs` lets them use files outside the codebase's directory (see File access). |
 | `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
 | `alang eval [--seed n] [--real-clock] '<expr>'` | Type-check and run an expression in the interpreter. `--seed` picks the interleaving of spawned tasks (default 0); `--real-clock` makes `sleep` really wait. |

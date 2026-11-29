@@ -598,3 +598,33 @@ async fn concurrent_evals_over_mcp_each_get_their_own_reply() {
         assert_eq!(r["value"], json!(n.to_string()));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_descriptions_explain_data_options() {
+    let f = fx().await;
+    let tools = f.client.list_all_tools().await.unwrap();
+    let desc = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.description.as_deref())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let check = desc("check");
+    for want in [
+        "check.ungeneratable",
+        "T/round-trip",
+        "`check T`",
+        "opaque",
+        "canonical-via",
+    ] {
+        assert!(check.contains(want), "check: {want} missing");
+    }
+    for tool in ["ls", "view"] {
+        let d = desc(tool);
+        for want in ["(opaque)", "(generate-via", "(canonical-via"] {
+            assert!(d.contains(want), "{tool}: {want} missing");
+        }
+    }
+}

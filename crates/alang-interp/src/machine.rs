@@ -458,6 +458,8 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) fs: FsPolicy,
     /// The run's first file refusal (F1 spec §7): the builtin, the path it was given, and why.
     fs_refused: Option<(&'static str, String, Verdict)>,
+    /// Set when env-var returns `(Some _)` (F1 spec §6).
+    env_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The socket keys some task has parked on and that no wake has cleared yet, in order
     /// (N4 plan A18). Entries may be stale; `schedule` drops them as it meets them.
     pub(crate) sock_keys: BTreeSet<Key>,
@@ -554,6 +556,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             net_refused: None,
             fs: config.fs.clone(),
             fs_refused: None,
+            env_read: config.env_read.clone(),
             sock_keys: BTreeSet::new(),
             resolve_waits: BTreeSet::new(),
             resolve_delay_ms: config.resolve_delay_ms,
@@ -1958,6 +1961,9 @@ impl<'p> Machine<'p, '_, '_> {
             }
             EnvVar => {
                 let v = os::env_var(self.str(a[0])?);
+                if let (Some(_), Some(f)) = (&v, &self.env_read) {
+                    f.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 let w = v.map(|s| self.string(s));
                 self.option(w)
             }

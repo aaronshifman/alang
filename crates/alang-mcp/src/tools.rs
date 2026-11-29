@@ -6,6 +6,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use alang_check::adequacy::AdequacyConfig;
@@ -1125,6 +1126,9 @@ fn prepare(
     config.halt = Some(halt.clone());
     config.net = net_policy(st.allow_net);
     config.fs = st.fs.clone();
+    let flag = Arc::new(AtomicBool::new(false));
+    config.env_read = Some(flag.clone());
+    st.redact = Some(flag);
     let prepared = prepare_eval(&st.cb, &p.expr, &config, &mut st.cache)?;
     Ok((prepared, seed))
 }
@@ -1638,10 +1642,13 @@ struct Call {
     tool: String,
     input: Value,
     start: Instant,
+    /// The run's `env_read` flag (F1 spec §6), read when the call is logged: its run has
+    /// finished by then.
+    redact: Option<Arc<AtomicBool>>,
 }
 
 impl Call {
-    /// Logs the call with its final reply.
+    /// Logs the call with its final reply; its result is redacted if its run read an env var.
     fn log(&self, reply: &Reply) {
         crate::log::record(
             &self.log,
@@ -1650,6 +1657,9 @@ impl Call {
             &self.input,
             reply,
             self.start.elapsed().as_millis(),
+            self.redact
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed)),
         );
     }
 }
@@ -1664,6 +1674,8 @@ impl Call {
 /// other.
 pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
     st.seq += 1;
+    // A handler that runs no code sets no flag: none is inherited from an earlier call.
+    st.redact = None;
     let start = Instant::now();
     let answer =
         catch_unwind(AssertUnwindSafe(|| call(st, tool, &input, &halt))).unwrap_or_else(|p| {
@@ -1677,6 +1689,7 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
         tool: tool.to_string(),
         input,
         start,
+        redact: st.redact.take(),
     };
     let work = match answer {
         Answer::Now(reply) => {

@@ -294,3 +294,134 @@ fn the_log_of_an_image_opened_through_a_symlink_is_protected() {
     assert_protected(&r.unwrap(), "link.db.interactions.jsonl");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The interaction log's lines, parsed.
+fn log_lines(f: &Fx) -> (String, Vec<Value>) {
+    let log = std::fs::read_to_string(alang_mcp::log::path(&f.dir.join("code.db"))).unwrap();
+    let lines = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    (log, lines)
+}
+
+/// The log lines of `tool`, in order.
+fn lines_of<'a>(lines: &'a [Value], tool: &str) -> Vec<&'a Value> {
+    lines.iter().filter(|l| l["tool"] == tool).collect()
+}
+
+#[test]
+fn env_var_results_are_redacted_in_the_log() {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let f = fx(false);
+    let r = f.eval("(env-var \"HOME\")");
+    assert_eq!(
+        r["value"],
+        format!("(Some {home:?})"),
+        "reply is not redacted: {r}"
+    );
+    // An unset variable reads nothing.
+    let r = f.eval("(env-var \"ALANG_SURELY_UNSET_VARIABLE\")");
+    assert_eq!(r["value"], "(None)", "{r}");
+    f.eval("(+ 1 2)");
+    let (log, lines) = log_lines(&f);
+    assert!(!log.contains(&home), "{log}");
+    let evals = lines_of(&lines, "eval");
+    assert_eq!(evals.len(), 3, "{log}");
+    assert_eq!(
+        evals[0]["result"],
+        json!({ "redacted": "env-var" }),
+        "{log}"
+    );
+    assert_eq!(evals[0]["input"]["expr"], "(env-var \"HOME\")");
+    assert_eq!(evals[0]["errors"], json!([]));
+    assert!(evals[0]["seq"].is_u64() && evals[0]["duration_ms"].is_u64());
+    assert_eq!(evals[1]["result"]["value"], "(None)", "{log}");
+    assert_eq!(evals[2]["result"]["value"], "3", "{log}");
+}
+
+#[test]
+fn env_var_results_are_redacted_with_allow_fs() {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let f = fx(true);
+    f.eval("(env-var \"HOME\")");
+    let (log, lines) = log_lines(&f);
+    assert!(!log.contains(&home), "{log}");
+    assert_eq!(
+        lines_of(&lines, "eval")[0]["result"],
+        json!({ "redacted": "env-var" })
+    );
+}
+
+#[test]
+fn a_debug_session_stays_redacted_once_it_read_an_env_var() {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let f = fx(false);
+    f.ok("define", json!({ "source": "(def g (fn (n) (* n 2)))" }));
+    let r = f.ok(
+        "debug_start",
+        json!({ "expr": "(let ((h (env-var \"HOME\")) (r (g 1))) h)" }),
+    );
+    let id = r["session"].clone();
+    // Paused before the read: nothing to redact yet.
+    f.ok("debug_break", json!({ "session": id, "name": "g" }));
+    let r = f.ok("debug_step", json!({ "session": id, "mode": "continue" }));
+    assert!(
+        r["location"]["at"].as_str().unwrap().starts_with("in g"),
+        "{r}"
+    );
+    let fr = f.ok("debug_frames", json!({ "session": id }));
+    assert!(
+        fr.to_string().contains(&home),
+        "reply is not redacted: {fr}"
+    );
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 1, "expr": "h" }),
+    );
+    assert_eq!(v["value"], format!("(Some {home:?})"), "{v}");
+    f.ok(
+        "debug_break",
+        json!({ "session": id, "name": "g", "enable": false }),
+    );
+    f.ok("debug_end", json!({ "session": id }));
+    // Another session, and a plain eval, are not redacted.
+    let r = f.ok("debug_start", json!({ "expr": "(+ 1 2)" }));
+    let other = r["session"].clone();
+    f.ok("debug_frames", json!({ "session": other }));
+    f.eval("(+ 1 2)");
+
+    let (log, lines) = log_lines(&f);
+    assert!(!log.contains(&home), "{log}");
+    let redacted = json!({ "redacted": "env-var" });
+    let starts = lines_of(&lines, "debug_start");
+    assert_eq!(starts.len(), 2, "{log}");
+    assert!(starts[0]["result"]["session"].is_u64(), "{log}");
+    assert!(starts[1]["result"]["session"].is_u64(), "{log}");
+    let breaks = lines_of(&lines, "debug_break");
+    assert_eq!(breaks[0]["result"]["enabled"], true, "{log}");
+    assert_eq!(breaks[1]["result"], redacted, "{log}");
+    assert_eq!(
+        lines_of(&lines, "debug_step")[0]["result"],
+        redacted,
+        "{log}"
+    );
+    let frames = lines_of(&lines, "debug_frames");
+    assert_eq!(frames[0]["result"], redacted, "{log}");
+    assert!(frames[1]["result"]["tasks"].is_array(), "{log}");
+    let evals = lines_of(&lines, "debug_eval");
+    assert_eq!(evals[0]["result"], redacted, "{log}");
+    assert_eq!(evals[0]["input"]["expr"], "h", "{log}");
+    assert_eq!(
+        lines_of(&lines, "debug_end")[0]["result"],
+        redacted,
+        "{log}"
+    );
+    assert_eq!(lines_of(&lines, "eval")[0]["result"]["value"], "3", "{log}");
+}

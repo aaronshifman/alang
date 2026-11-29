@@ -71,6 +71,8 @@ pub struct Config {
     pub net: NetPolicy,
     /// Which paths read-file, write-file, list-dir, file-info … may use (F1).
     pub fs: FsPolicy,
+    /// Set when env-var returns (Some _), so the MCP log can redact the call (F1 spec §6).
+    pub env_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Tests only: each name resolution sleeps this long first, on its own thread, standing in
     /// for a slow resolver.
     #[doc(hidden)]
@@ -100,6 +102,7 @@ impl Default for Config {
             max_sockets: 1024,
             net: NetPolicy::Open,
             fs: FsPolicy::Open,
+            env_read: None,
             resolve_delay_ms: 0,
             max_resolvers: None,
         }
@@ -115,6 +118,8 @@ impl Config {
             splice: true,
             seed: 0,
             real_clock: false,
+            // Splices can't do io, so they read no env var.
+            env_read: None,
             ..self.clone()
         }
     }

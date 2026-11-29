@@ -35,13 +35,23 @@ static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Appends one JSON line per tool call to the file `log` (see [`path`]), when its reply is final.
 /// `seq` is the call's arrival number (C5 plan, A8): lines are in completion order. Logging
 /// failures are ignored (the agent's request must not fail because the log could not be
-/// written).
-pub fn record(log: &Path, seq: u64, tool: &str, input: &Value, reply: &Reply, millis: u128) {
+/// written). `redacted`: the call's run read an env var, so its result is logged as
+/// `{"redacted": "env-var"}` (F1 spec §6); the reply itself is not changed.
+pub fn record(
+    log: &Path,
+    seq: u64,
+    tool: &str,
+    input: &Value,
+    reply: &Reply,
+    millis: u128,
+    redacted: bool,
+) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let (result, errors) = match reply {
+        Ok(_) if redacted => (json!({ "redacted": "env-var" }), Vec::new()),
         Ok(v) => (bounded(v), Vec::new()),
         Err(ds) => (Value::Null, ds.iter().map(|d| d.code.clone()).collect()),
     };

@@ -51,6 +51,10 @@ pub struct State {
     /// The file policy of `eval` and debug sessions: confined to the image's directory unless
     /// the server runs with `alang serve --allow-fs` (F1 spec §7).
     pub fs: alang_interp::FsPolicy,
+    /// The flag of the call being routed: a handler that runs code puts its run's (or its
+    /// debug session's) `env_read` flag here, and `route` takes it, so the call's log line is
+    /// redacted if an env var was read (F1 spec §6).
+    pub redact: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// The environment variable that sets [`State::check_time`], in milliseconds.
@@ -294,6 +298,7 @@ impl Worker {
                             seq: 0,
                             allow_net: opts.allow_net,
                             fs,
+                            redact: None,
                         }
                     }
                     Err(d) => {

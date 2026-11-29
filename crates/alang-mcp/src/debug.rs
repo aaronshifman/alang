@@ -186,6 +186,9 @@ struct Open {
     /// for a replay, whose entry is the check harness.
     entry: Option<Entry>,
     config: Config,
+    /// Set once the session's program has read an env var: every later logged reply on it is
+    /// redacted (F1 spec §6).
+    env_read: Arc<AtomicBool>,
 }
 
 impl Open {
@@ -343,9 +346,16 @@ impl Sessions {
     }
 
     /// The open, idle session `id` (as `get`), for a call answered on the worker; a busy one
-    /// is `debug.busy`.
-    fn idle_cell(&mut self, id: u64, generation: u64) -> Result<Arc<Cell>, Vec<Diagnostic>> {
+    /// is `debug.busy`. Puts the session's `env_read` flag in `redact`, for the call's log line
+    /// (F1 spec §6).
+    fn idle_cell(
+        &mut self,
+        id: u64,
+        generation: u64,
+        redact: &mut Option<Arc<AtomicBool>>,
+    ) -> Result<Arc<Cell>, Vec<Diagnostic>> {
         let o = self.get(id, generation)?;
+        *redact = Some(o.env_read.clone());
         if o.cell.is_busy() {
             return Err(busy());
         }
@@ -450,13 +460,15 @@ fn frames_json(tasks: &[TaskFrames]) -> Value {
 }
 
 /// The session limits (eval's defaults, clamped as eval's are: A12), the seed if one was
-/// given, and eval's network and file policies (N4 plan A3, F1 spec §7).
+/// given, eval's network and file policies (N4 plan A3, F1 spec §7), and the session's
+/// `env_read` flag (F1 spec §6).
 fn session_config(
     p: &DebugStartParams,
     seed: Option<u64>,
     config: Config,
     allow_net: bool,
     fs: &FsPolicy,
+    env_read: &Arc<AtomicBool>,
 ) -> Config {
     let mut config = tools::limits(p.max_steps, p.timeout_ms, config);
     if let Some(s) = seed {
@@ -464,15 +476,17 @@ fn session_config(
     }
     config.net = tools::net_policy(allow_net);
     config.fs = fs.clone();
+    config.env_read = Some(env_read.clone());
     config
 }
 
-/// What `debug_start` runs, prepared on the worker: it takes the pool's slots and pauses on
-/// `interrupt`. And the entry.
+/// What `debug_start` runs, prepared on the worker: it takes the pool's slots, pauses on
+/// `interrupt` and sets `env_read` when it reads an env var. And the entry.
 fn prepare_start(
     st: &mut State,
     p: &DebugStartParams,
     interrupt: &Halt,
+    env_read: &Arc<AtomicBool>,
 ) -> Result<(Start, Option<Entry>), Vec<Diagnostic>> {
     if p.clock == Some(ClockParam::Real) {
         return Err(diag(
@@ -485,7 +499,7 @@ fn prepare_start(
     match (&p.expr, &p.replay) {
         (Some(expr), None) => {
             bounded("expr", expr)?;
-            let config = session_config(p, seed, Config::default(), st.allow_net, &st.fs);
+            let config = session_config(p, seed, Config::default(), st.allow_net, &st.fs, env_read);
             let (d, e) = parse_eval(expr).map_err(one)?;
             let cx = st.cb.eval_context().map_err(one)?;
             let e = cx.resolve_expr(&d, &e)?;
@@ -518,7 +532,14 @@ fn prepare_start(
         (None, Some(r)) => {
             let replay = alang_check::replay(&st.cb, &r.property, r.implementation.as_deref())?;
             // The trial's limits, but eval's budget (the replay is paused, not a trial).
-            let config = session_config(p, seed, replay.config.clone(), st.allow_net, &st.fs);
+            let config = session_config(
+                p,
+                seed,
+                replay.config.clone(),
+                st.allow_net,
+                &st.fs,
+                env_read,
+            );
             let maps = Maps::build(&st.cb, &replay.prog, None);
             let start = Start {
                 prog: replay.prog.clone(),
@@ -549,7 +570,9 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         return Answer::Now(Err(one(d)));
     }
     let cell = Cell::new();
-    let (start, entry) = match prepare_start(st, &p, &cell.interrupt) {
+    let env_read = Arc::new(AtomicBool::new(false));
+    st.redact = Some(env_read.clone());
+    let (start, entry) = match prepare_start(st, &p, &cell.interrupt, &env_read) {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
@@ -563,6 +586,7 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         used: Instant::now(),
         entry,
         config: config.clone(),
+        env_read,
     });
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
@@ -604,7 +628,10 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     };
     let id = p.session;
     let cell = match st.debug.get(id, st.generation) {
-        Ok(o) => o.cell.clone(),
+        Ok(o) => {
+            st.redact = Some(o.env_read.clone());
+            o.cell.clone()
+        }
         Err(ds) => return Answer::Now(Err(ds)),
     };
     let Some(running) = Running::claim(&cell) else {
@@ -625,7 +652,9 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
 }
 
 pub fn set_break(st: &mut State, p: DebugBreakParams) -> Reply {
-    let cell = st.debug.idle_cell(p.session, st.generation)?;
+    let cell = st
+        .debug
+        .idle_cell(p.session, st.generation, &mut st.redact)?;
     let cx = st.cb.eval_context().map_err(one)?;
     let Some(member) = cx.resolver().term(&p.name) else {
         // The store's own not-found error, with its suggestions; or a name that is not a
@@ -657,7 +686,9 @@ fn with_session<T>(
 }
 
 pub fn frames(st: &mut State, p: DebugSessionParams) -> Reply {
-    let cell = st.debug.idle_cell(p.session, st.generation)?;
+    let cell = st
+        .debug
+        .idle_cell(p.session, st.generation, &mut st.redact)?;
     let r = with_session(&cell, |s| s.frames());
     Ok(frames_json(&st.debug.settle(p.session, r)?))
 }
@@ -715,9 +746,10 @@ fn eval_prepare(
         cache,
         debug,
         generation,
+        redact,
         ..
     } = st;
-    let cell = debug.idle_cell(p.session, *generation)?;
+    let cell = debug.idle_cell(p.session, *generation, redact)?;
     let o = debug.open.get(&p.session).expect("idle_cell found it");
     let r = with_session(&cell, |s| {
         let site = s.frame_site(p.task, p.frame)?;
@@ -829,7 +861,8 @@ fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)]) -> String {
 /// busy one is interrupted, and its in-flight call ends it and replies `"ended": true`.
 pub fn end(st: &mut State, p: DebugSessionParams) -> Reply {
     st.debug.tidy(p.session);
-    if st.debug.open.contains_key(&p.session) {
+    if let Some(o) = st.debug.open.get(&p.session) {
+        st.redact = Some(o.env_read.clone());
         st.debug.retire(p.session, ENDED);
     } else {
         st.debug.get(p.session, st.generation)?;

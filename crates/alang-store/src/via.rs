@@ -119,6 +119,7 @@ pub(crate) fn revalidate_moved(
     if data.is_empty() {
         return Ok(());
     }
+    let is_moved = |n: &str| data.iter().any(|(m, _)| *m == n);
     let updated = data
         .iter()
         .map(|(n, _)| *n)
@@ -137,6 +138,15 @@ pub(crate) fn revalidate_moved(
             "to change `{key}` and `{f}` together, update `{key}` without `({option} {rel})` first, then update `{f}` against the new `{key}`, then update `{key}` to name it again"
         )
     };
+    // The steps when `key` itself did not move: its via function `f` cannot follow the types
+    // that did.
+    let four_steps = |key: &str, role: ViaRole, f: &str| {
+        let option = role.option();
+        let rel = rel_of(key, f);
+        format!(
+            "to make this change, update `{key}` without `({option} {rel})` first, then make the change, then update `{f}` against the updated `{updated}`, then update `{key}` to name it again"
+        )
+    };
     for t in todo.iter().filter(|t| t.kind == Kind::Term) {
         let Some((key, _, role)) = users(conn, &t.name)?.into_iter().next() else {
             continue;
@@ -148,7 +158,11 @@ pub(crate) fn revalidate_moved(
             .strip_prefix(code)
             .and_then(|r| r.strip_prefix(": "))
             .unwrap_or(&t.reason);
-        let steps = three_steps(&key, role, f);
+        let steps = if is_moved(&key) {
+            three_steps(&key, role, f)
+        } else {
+            four_steps(&key, role, f)
+        };
         return Err(Diagnostic::new(
             code,
             format!(
@@ -162,11 +176,12 @@ pub(crate) fn revalidate_moved(
         )));
     }
     let view = load_view(conn, &[])?;
+    let mut groups = HashMap::new();
     for (key, info) in &view.env.types {
         let alang_types::TypeInfo::Data(d) = info else {
             continue;
         };
-        let Some(_) = data
+        let Some(&(_, old)) = data
             .iter()
             .find(|(n, _)| *n == key.as_str())
             .or_else(|| data.iter().find(|(n, _)| *n == d.name.as_str()))
@@ -187,6 +202,17 @@ pub(crate) fn revalidate_moved(
             ViaRole::Canonical
         };
         let f = role.function_for(d, key).unwrap_or_default();
+        // The steps help only with a bound function the type named before: one it names for
+        // the first time (missing, or outside its home) is fixed as check_via's hint says.
+        let named_before = match old {
+            Some(o) => {
+                rel(&options(conn, &mut groups, o)?, role).is_some_and(|r| full(key, r) == f)
+            }
+            None => false,
+        };
+        if !named_before || get_name(conn, Kind::Term, &f)?.is_none() {
+            return Err(e);
+        }
         let hint = match e.hint.as_deref() {
             Some(h) => format!("{h}; {}", three_steps(key, role, &f)),
             None => three_steps(key, role, &f),

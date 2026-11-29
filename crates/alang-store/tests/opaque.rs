@@ -821,13 +821,19 @@ fn an_update_may_add_a_via_option() {
 }
 
 /// The image as far as these tests look: each name's member, and the todo list.
-fn snapshot_of(c: &Codebase, names: &[(Kind, &str)]) -> (Vec<Option<MemberRef>>, usize) {
+type Snapshot = (Vec<Option<MemberRef>>, Vec<(Kind, String)>);
+
+fn snapshot_of(c: &Codebase, names: &[(Kind, &str)]) -> Snapshot {
     (
         names
             .iter()
             .map(|(k, n)| c.current_member(*k, n).unwrap())
             .collect(),
-        c.todo().unwrap().len(),
+        c.todo()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.kind, t.name))
+            .collect(),
     )
 }
 
@@ -837,8 +843,21 @@ fn an_update_whose_via_function_no_longer_fits_is_refused() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define("(def cb-v (fn (c) (match c ((Cb n) n))))\n(data Cb (canonical-via cb-v) (Cb Int))")
         .unwrap();
-    let names = [(Kind::Data, "Cb"), (Kind::Term, "cb-v")];
+    // A law about Cb, checked, and a name already in todo: both stay as they were.
+    c.define("(law cb-law (fn (c) (>= (* (cb-v c) (cb-v c)) 0)))")
+        .unwrap();
+    let law = c.current_member(Kind::Law, "cb-law").unwrap().unwrap();
+    plant(&mut c, law);
+    c.define("(def k (fn (n) (+ n 1)))\n(def uses-k (fn (n) (k n)))")
+        .unwrap();
+    c.update("k", "(def k (fn (n) (Pair n n)))").unwrap();
+    let names = [
+        (Kind::Data, "Cb"),
+        (Kind::Term, "cb-v"),
+        (Kind::Law, "cb-law"),
+    ];
     let before = snapshot_of(&c, &names);
+    assert_eq!(before.1, [(Kind::Term, "uses-k".to_string())]);
     let ds = c
         .update("Cb", "(data Cb (canonical-via cb-v) (Cb (-> Int Int)))")
         .unwrap_err();
@@ -846,6 +865,7 @@ fn an_update_whose_via_function_no_longer_fits_is_refused() {
     assert_eq!(ds[0].path.as_deref(), Some("Cb/canonical-via"), "{ds:?}");
     assert!(ds[0].message.contains("hold a function"), "{ds:?}");
     assert_eq!(snapshot_of(&c, &names), before);
+    assert!(c.check_record(law, None).unwrap().is_some());
     // The function cannot move at all: it no longer type-checks against the new type.
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(
@@ -927,4 +947,72 @@ fn a_type_moved_by_propagation_keeps_its_via_options() {
     assert_ne!(c.current_member(Kind::Data, "V").unwrap(), v);
     let env = c.env().unwrap();
     assert_eq!(env.data("V").unwrap().canonical_via.as_deref(), Some("v-n"));
+}
+
+/// A via function of a type the update did not move, which cannot follow the types that did:
+/// the hint takes the option off its own type first.
+#[test]
+fn a_via_function_of_an_unmoved_type_that_cannot_follow_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(data T (T Int))
+(def v-t (fn (v) (match v ((V n) (T n)))))
+(data V (canonical-via v-t) (V Int))",
+    )
+    .unwrap();
+    let names = [(Kind::Data, "T"), (Kind::Data, "V"), (Kind::Term, "v-t")];
+    let before = snapshot_of(&c, &names);
+    let ds = c.update("T", "(data T (T Bool))").unwrap_err();
+    assert_eq!(ds[0].code, "type.bad_canonical_via", "{ds:?}");
+    assert_eq!(ds[0].path.as_deref(), Some("V/canonical-via"), "{ds:?}");
+    assert!(
+        ds[0].message.contains(
+            "`v-t` is `V`'s canonical-via, and it does not check against the updated `T`"
+        ),
+        "{ds:?}"
+    );
+    let hint = ds[0].hint.as_deref().unwrap();
+    assert!(
+        hint.contains(
+            "update `V` without `(canonical-via v-t)` first, then make the change, then update `v-t` against the updated `T`, then update `V` to name it again"
+        ),
+        "{hint}"
+    );
+    assert_eq!(snapshot_of(&c, &names), before);
+}
+
+/// An option an update adds that names a missing function, or one outside the type's
+/// namespace, is fixed as the option's own hint says: there is no old function to carry over.
+#[test]
+fn an_added_option_keeps_its_own_hint() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(namespace geo)\n(data U (U Int))").unwrap();
+    // A root type's option names its function in full, so it can name one outside its home.
+    c.define("(data R (R Int))").unwrap();
+    c.define("(def other.g (fn (u) (match u ((R n) n))))")
+        .unwrap();
+    for (src, why, hint) in [
+        (
+            "(namespace geo)\n(data U (canonical-via nope) (U Int))",
+            "no definition is named",
+            "define `geo.nope` in `geo`",
+        ),
+        (
+            "(data R (canonical-via other.g) (R Int))",
+            "outside",
+            "move `other.g` to the root namespace",
+        ),
+    ] {
+        let target = if src.starts_with("(namespace") {
+            "geo.U"
+        } else {
+            "R"
+        };
+        let ds = c.update(target, src).unwrap_err();
+        assert_eq!(ds[0].code, "type.bad_canonical_via", "{src}: {ds:?}");
+        assert!(ds[0].message.contains(why), "{src}: {ds:?}");
+        let h = ds[0].hint.as_deref().unwrap();
+        assert!(h.starts_with(hint), "{src}: {h}");
+        assert!(!h.contains("together"), "{src}: {h}");
+    }
 }

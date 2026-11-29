@@ -81,6 +81,23 @@ pub struct HData {
     /// distinguishes empty types.
     pub tag: Option<String>,
     pub ctors: Vec<HCtor>,
+    /// Its options (L1). Empty for a type without any, so its bytes are unchanged.
+    pub options: HOptions,
+}
+
+/// A data type's options (L1): `opaque`, and its via functions' names relative to the
+/// type's namespace (A1: their hashes would make a cycle).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HOptions {
+    pub opaque: bool,
+    pub generate_via: Option<String>,
+    pub canonical_via: Option<String>,
+}
+
+impl HOptions {
+    pub fn is_empty(&self) -> bool {
+        !self.opaque && self.generate_via.is_none() && self.canonical_via.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

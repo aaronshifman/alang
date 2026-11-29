@@ -94,6 +94,7 @@ fn placeholder_mode_hides_local_indices() {
         params: 0,
         row_params: 0,
         tag: None,
+        options: HOptions::default(),
         ctors: vec![HCtor {
             name: "C".into(),
             vars: 0,
@@ -114,6 +115,7 @@ fn sample_data() -> HData {
         params: 1,
         row_params: 0,
         tag: None,
+        options: HOptions::default(),
         ctors: vec![
             HCtor {
                 name: "Nil".into(),
@@ -461,6 +463,7 @@ fn data_row_parameters_are_a_mask() {
         params: 2,
         row_params: 0b10,
         tag: None,
+        options: HOptions::default(),
         ctors: vec![],
     };
     assert_eq!(
@@ -611,6 +614,7 @@ fn the_decoder_refuses_bad_row_parameter_masks() {
         params,
         row_params,
         tag: None,
+        options: HOptions::default(),
         ctors: vec![ctor(row_vars)],
     };
     let ok = data(2, 0b10, 1);
@@ -680,4 +684,99 @@ fn bytes_literals_round_trip() {
         encode_term_group(&[d(vec![0])]),
         encode_term_group(&[d(vec![0, 0])])
     );
+}
+
+#[test]
+fn data_without_options_keeps_its_bytes() {
+    // Pinned: a data type's group bytes from before L1 (computed on the base).
+    let d = sample_data();
+    assert_eq!(
+        Hash::of(&encode_data_group(&[d])).to_string(),
+        "f553fe002785d2313ff9b7a127bddb93161df8c10db12a488ab77b1647be622b"
+    );
+    // An empty type records its tag.
+    let empty = HData {
+        params: 0,
+        row_params: 0,
+        tag: Some("Void".into()),
+        options: HOptions::default(),
+        ctors: vec![],
+    };
+    assert_eq!(
+        Hash::of(&encode_data_group(&[empty])).to_string(),
+        "5663dee1e6e57996916467fe872a5193b3fa76b232c86c2059ea9b305c0d16a6"
+    );
+}
+
+#[test]
+fn data_options_round_trip_and_change_the_hash() {
+    let plain = sample_data();
+    let mut opaque = plain.clone();
+    opaque.options = HOptions {
+        opaque: true,
+        generate_via: Some("map-from-list".into()),
+        canonical_via: Some("internal.to-list".into()),
+    };
+    let b = encode_data_group(std::slice::from_ref(&opaque));
+    assert_eq!(decode_data_group(&b).unwrap(), vec![opaque.clone()]);
+    assert_ne!(Hash::of(&b), Hash::of(&encode_data_group(&[plain])));
+    // Each option on its own differs from the others.
+    let only = |o: HOptions| {
+        Hash::of(&encode_data_group(&[HData {
+            options: o,
+            ..sample_data()
+        }]))
+    };
+    let hs = [
+        only(HOptions {
+            opaque: true,
+            ..Default::default()
+        }),
+        only(HOptions {
+            generate_via: Some("f".into()),
+            ..Default::default()
+        }),
+        only(HOptions {
+            canonical_via: Some("f".into()),
+            ..Default::default()
+        }),
+    ];
+    assert!(hs[0] != hs[1] && hs[1] != hs[2] && hs[0] != hs[2]);
+    // An empty type with options keeps both its tag and its options.
+    let empty = HData {
+        params: 0,
+        row_params: 0,
+        tag: Some("Void".into()),
+        ctors: vec![],
+        options: HOptions {
+            opaque: true,
+            ..Default::default()
+        },
+    };
+    let b = encode_data_group(std::slice::from_ref(&empty));
+    assert_eq!(decode_data_group(&b).unwrap(), vec![empty]);
+}
+
+#[test]
+fn data_options_bytes_are_strict() {
+    let enc = |d: &HData| encode_data_group(std::slice::from_ref(d));
+    let mut d = sample_data();
+    d.options.opaque = true;
+    let good = enc(&d);
+    assert!(decode_data_group(&good).is_ok());
+    // The flags byte (tag/options) sits after the domain, the member count, params and
+    // row_params; the options byte follows it.
+    let plain = enc(&sample_data());
+    let at = plain.iter().zip(&good).position(|(a, b)| a != b).unwrap();
+    assert_eq!(good[at], 2, "options bit");
+    for bad in [4u8, 8, 0x80] {
+        let mut b = good.clone();
+        b[at] = bad;
+        assert!(decode_data_group(&b).is_err(), "flags {bad}");
+    }
+    for bad in [0u8, 8, 0x40] {
+        let mut b = good.clone();
+        b[at + 1] = bad;
+        assert!(decode_data_group(&b).is_err(), "options {bad}");
+    }
 }

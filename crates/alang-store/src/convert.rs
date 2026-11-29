@@ -186,6 +186,11 @@ impl Ctx<'_> {
                 .is_empty()
                 .then(|| last_segment(&d.name).to_string()),
             ctors,
+            options: HOptions {
+                opaque: d.opaque,
+                generate_via: d.generate_via.as_deref().map(|f| relative(ns, f)),
+                canonical_via: d.canonical_via.as_deref().map(|g| relative(ns, g)),
+            },
         })
     }
 

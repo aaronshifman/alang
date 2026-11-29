@@ -289,6 +289,7 @@ pub(crate) fn normalize_data(d: &HData, group: Hash, map: &HashMap<MemberRef, Me
         params: d.params,
         row_params: d.row_params,
         tag: d.tag.clone(),
+        options: d.options.clone(),
         ctors: d
             .ctors
             .iter()

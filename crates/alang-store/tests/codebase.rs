@@ -958,3 +958,32 @@ fn bytes_literals_round_trip_through_the_store() {
         assert_eq!(d.view(name).unwrap().item.hash, v.item.hash, "{name}");
     }
 }
+
+#[test]
+fn data_options_are_hashed_and_viewed() {
+    let plain = cb().define("(data T (T1 Int))").unwrap().items[0].hash;
+    let mut c = cb();
+    let src = "(data T (opaque) (T1 Int))";
+    let opaque = c.define(src).unwrap().items[0].hash;
+    assert_ne!(plain, opaque);
+    let v = c.view("T").unwrap();
+    assert_eq!(
+        (v.item.kind, v.item.hash, v.source.as_str()),
+        (Kind::Data, opaque, src)
+    );
+}
+
+#[test]
+fn stored_via_names_are_loaded_under_the_types_namespace() {
+    let mut c = cb();
+    c.define(
+        "(namespace bag)\n(data (L a) (N) (C a (L a)))\n(def bag-of (fn (xs) (Bag xs)))\n\
+         (data (Bag a) (opaque) (generate-via bag-of) (Bag (L a)))",
+    )
+    .unwrap();
+    // The stored option names `bag.bag-of`, so a later batch that breaks it is refused.
+    let ds = c.update("bag.bag-of", "(def bag-of 5)").unwrap_err();
+    assert_eq!(ds[0].code, "type.bad_generate_via", "{ds:?}");
+    // A type in another namespace with the same relative name is a different function.
+    c.define("(namespace other)\n(def bag-of 5)").unwrap();
+}

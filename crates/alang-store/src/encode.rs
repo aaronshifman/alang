@@ -352,11 +352,20 @@ impl Enc {
     pub fn data(&mut self, d: &HData) {
         self.u32(d.params);
         self.u32(d.row_params);
-        match &d.tag {
-            None => self.u8(0),
-            Some(t) => {
-                self.u8(1);
-                self.str(t);
+        // Bit 0: an empty type's tag follows; bit 1: options follow (L1). A type without
+        // options writes 0 or 1, its old bytes.
+        let opts = !d.options.is_empty();
+        self.u8(u8::from(d.tag.is_some()) | (u8::from(opts) << 1));
+        if let Some(t) = &d.tag {
+            self.str(t);
+        }
+        if opts {
+            let o = &d.options;
+            self.u8(u8::from(o.opaque)
+                | (u8::from(o.generate_via.is_some()) << 1)
+                | (u8::from(o.canonical_via.is_some()) << 2));
+            for n in [&o.generate_via, &o.canonical_via].into_iter().flatten() {
+                self.str(n);
             }
         }
         self.len(d.ctors.len());

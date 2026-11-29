@@ -6,6 +6,7 @@ fn member(name: &str, refers: u32) -> HData {
         params: 0,
         row_params: 0,
         tag: None,
+        options: HOptions::default(),
         ctors: vec![HCtor {
             name: name.into(),
             vars: 0,

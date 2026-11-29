@@ -296,14 +296,37 @@ impl<'a> Dec<'a> {
 
     fn data_inner(&mut self) -> R<HData> {
         let legacy = self.legacy;
+        let params = self.u32()?;
+        let row_params = if legacy { 0 } else { self.u32()? };
+        // Bit 0: a tag follows; bit 1: options follow (L1, never in the legacy domain).
+        let flags = self.u8()?;
+        let allowed = if legacy { 1 } else { 3 };
+        if flags & !allowed != 0 {
+            return Err(bad_tag("data tag", flags));
+        }
+        let tag = if flags & 1 != 0 {
+            Some(self.str()?)
+        } else {
+            None
+        };
+        let options = if flags & 2 != 0 {
+            let o = self.u8()?;
+            if o & !7 != 0 || o == 0 {
+                return Err(bad_tag("data options", o));
+            }
+            HOptions {
+                opaque: o & 1 != 0,
+                generate_via: if o & 2 != 0 { Some(self.str()?) } else { None },
+                canonical_via: if o & 4 != 0 { Some(self.str()?) } else { None },
+            }
+        } else {
+            HOptions::default()
+        };
         Ok(HData {
-            params: self.u32()?,
-            row_params: if legacy { 0 } else { self.u32()? },
-            tag: match self.u8()? {
-                0 => None,
-                1 => Some(self.str()?),
-                t => return Err(bad_tag("data tag", t)),
-            },
+            params,
+            row_params,
+            tag,
+            options,
             ctors: self.many(|d| {
                 Ok(HCtor {
                     name: d.str()?,

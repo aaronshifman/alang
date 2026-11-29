@@ -299,6 +299,10 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         // The namer borrows `name`, which moves into the type below.
         drop(ctor_name);
         let params = (0..d.params).map(|i| letter_name(i as usize)).collect();
+        // Via names are stored relative to the type's namespace (A1).
+        let via = |rel: &Option<String>| rel.as_deref().map(|r| qualify(namespace_of(&name), r));
+        let (generate_via, canonical_via) =
+            (via(&d.options.generate_via), via(&d.options.canonical_via));
         env.types.insert(
             name.clone(),
             TypeInfo::Data(DataInfo {
@@ -311,10 +315,10 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
                 ctors,
                 first_order: row.first_order,
                 negative: false,
-                // Filled from the stored options in Task 3.
-                opaque: false,
-                generate_via: None,
-                canonical_via: None,
+                opaque: d.options.opaque,
+                generate_via,
+                canonical_via,
+                // Derived below, once the globals are loaded.
                 via_ctor: None,
             }),
         );
@@ -365,6 +369,8 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
     for name in crate::assume::active(conn)? {
         env.assume_total(&name);
     }
+    // Generation's pseudo-constructors come from the via functions' schemes (A2).
+    alang_types::attach_via_ctors(&mut env);
     let mut view = View {
         env,
         data: data_names.iter().map(|(m, n)| (n.clone(), *m)).collect(),

@@ -524,3 +524,77 @@ fn precondition_checks_are_not_exported() {
         .unwrap();
     assert!(d.cache_rows().unwrap().preconditions.is_empty());
 }
+
+/// A snapshot that stored a round-trip law (A8) and recorded a check of it: the delta carries
+/// the law.
+fn law_delta() -> (Codebase, CacheDelta) {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(data (L a) (N) (C a (L a)))
+(def bag-of (fn (xs) (Bag xs)))
+(def bag-items (fn (b) (match b ((Bag xs) xs))))
+(data (Bag a) (opaque) (generate-via bag-of) (canonical-via bag-items) (Bag (L a)))",
+    )
+    .unwrap();
+    let mut snap = cb.snapshot().unwrap();
+    let before = snap.cache_rows().unwrap();
+    let laws = snap.via_laws().unwrap();
+    assert_eq!(laws.len(), 1, "{laws:?}");
+    snap.record_check(&rec(laws[0].member, "passed", "sampled", 1))
+        .unwrap();
+    let delta = snap.cache_rows().unwrap().since(&before);
+    assert_eq!(delta.laws.len(), 1, "{delta:?}");
+    (cb, delta)
+}
+
+#[test]
+fn a_merged_law_must_be_the_group_its_member_names() {
+    let refused = |forge: &dyn Fn(&mut alang_store::UnnamedLaw)| {
+        let (mut cb, mut delta) = law_delta();
+        forge(&mut delta.laws[0]);
+        // The row is about the forged member, so the law is stored with it.
+        delta.checks[0].after.prop = delta.laws[0].member;
+        let e = cb.merge_cache(&delta, |_, _| true).unwrap_err();
+        assert_eq!(e.code, "internal", "{e:?}");
+        // Nothing was merged.
+        assert!(cb.cache_rows().unwrap().laws.is_empty());
+        assert!(cb.cache_rows().unwrap().checks.is_empty());
+    };
+    // Bytes that are not the member's group.
+    refused(&|l| l.bytes.push(0));
+    // A member index past the group's one member.
+    refused(&|l| l.member.idx = 1);
+    // Bytes that hash to the member but are not a law's group.
+    refused(&|l| {
+        l.bytes = b"not a law".to_vec();
+        l.member.hash = Hash::of(&l.bytes);
+    });
+    // The real one merges.
+    let (mut cb, delta) = law_delta();
+    cb.merge_cache(&delta, |_, _| true).unwrap();
+    assert_eq!(cb.cache_rows().unwrap().laws, delta.laws);
+}
+
+/// An adequacy row's `spec_key`: its properties' members, sorted, each as hash then
+/// little-endian index, hashed. Cached rows are keyed by it, so its bytes never change.
+#[test]
+fn spec_key_hashes_the_sorted_members() {
+    let a = MemberRef {
+        hash: Hash([3; 32]),
+        idx: 7,
+    };
+    let b = MemberRef {
+        hash: Hash([1; 32]),
+        idx: 258,
+    };
+    let mut bytes = Vec::new();
+    for r in [b, a] {
+        bytes.extend_from_slice(&r.hash.0);
+        bytes.extend_from_slice(&r.idx.to_le_bytes());
+    }
+    assert_eq!(alang_store::spec_key(&[a, b]), Hash::of(&bytes));
+    assert_eq!(alang_store::spec_key(&[b, a]), Hash::of(&bytes));
+    let mut one = a.hash.0.to_vec();
+    one.extend_from_slice(&a.idx.to_le_bytes());
+    assert_eq!(alang_store::spec_key(&[a]), Hash::of(&one));
+}

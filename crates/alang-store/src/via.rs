@@ -15,6 +15,7 @@ use rusqlite::{Connection, params};
 use crate::codebase::Codebase;
 use crate::db::{
     DbResult, Kind, MemberRef, dependents, get_name, internal, member, names, names_pointing_to,
+    spec_key,
 };
 use crate::hash::Hash;
 use crate::hir::{HData, HOptions};
@@ -320,7 +321,7 @@ impl Watch {
 /// Deletes the `checks` and `adequacy` rows of every member that depends on one of `types`,
 /// transitively: their properties ran with the old via functions.
 ///
-/// An adequacy row is keyed by its subject and its properties' `spec_key` (alang-check). A row
+/// An adequacy row is keyed by its subject and its properties' [`spec_key`]. A row
 /// goes when its subject is stale; when a stale spec row's target is its subject (the spec's
 /// definition need not depend on the type); or when its key is a stale law's (a law's
 /// adequacy runs it alone against a target it names, which need not be stale).
@@ -349,9 +350,7 @@ pub(crate) fn invalidate(conn: &Connection, types: &[MemberRef]) -> DbResult<()>
                 }
             }
             Some(Kind::Law) => {
-                let mut bytes = m.hash.0.to_vec();
-                bytes.extend_from_slice(&m.idx.to_le_bytes());
-                law_keys.insert(Hash::of(&bytes));
+                law_keys.insert(spec_key(&[*m]));
             }
             _ => {}
         }
@@ -464,10 +463,10 @@ fn round_trip_body(f: &str, g: &str) -> Expr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoundTrip {
     Law(PropInfo),
-    /// The law `name` (`T/round-trip`) does not check, `why`. Define time refuses the options
-    /// that cause this (`type.bad_canonical_via`), so only an image from before that check, or
-    /// a checker bug, has one; it is reported as that law's failure, never as the whole
-    /// check's.
+    /// The law `name` (`T/round-trip`) does not check, `why`. Define time and every move of a
+    /// via function refuse the options that cause this (`type.bad_canonical_via`), so only a
+    /// corrupt or forged image, or a checker bug, has one; it is reported as that law's
+    /// failure, never as the whole check's.
     Broken {
         name: String,
         why: Diagnostic,

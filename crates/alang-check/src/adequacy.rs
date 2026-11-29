@@ -235,14 +235,8 @@ fn baseline(
 const SCORING_VERSION: u32 = 4;
 
 fn spec_key(props: &[PropInfo]) -> Hash {
-    let mut ms: Vec<MemberRef> = props.iter().map(|p| p.member).collect();
-    ms.sort();
-    let mut bytes = Vec::new();
-    for m in ms {
-        bytes.extend_from_slice(&m.hash.0);
-        bytes.extend_from_slice(&m.idx.to_le_bytes());
-    }
-    Hash::of(&bytes)
+    let ms: Vec<MemberRef> = props.iter().map(|p| p.member).collect();
+    alang_store::spec_key(&ms)
 }
 
 /// What a cached result depends on besides the properties, the subject and the trials: the

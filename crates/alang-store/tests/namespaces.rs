@@ -1258,6 +1258,15 @@ fn a_twins_own_via_functions_are_checked() {
             !ds.iter().any(|d| d.message.contains("aa.bag")),
             "only bb's functions are at fault: {ds:?}"
         );
+        // The required type is the canonical one's; the message says the two are one type.
+        assert!(
+            ds.iter()
+                .filter(|d| d.code.starts_with("type.bad_"))
+                .all(|d| d
+                    .message
+                    .contains("(`bb.Bag` is the same type as `aa.Bag`)")),
+            "{ds:?}"
+        );
     };
     // A stored twin.
     let mut c = cb();
@@ -1277,7 +1286,8 @@ fn a_twins_own_via_functions_are_checked() {
         )
         .unwrap_err();
     assert!(
-        ds.iter().any(|d| d.code == "type.bad_generate_via"),
+        ds.iter()
+            .any(|d| d.code == "type.bad_generate_via" && d.path.as_deref() == Some("bb.bag-of")),
         "{ds:?}"
     );
 }

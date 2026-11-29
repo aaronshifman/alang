@@ -15,10 +15,12 @@ use crate::db::{
     get_adequacy, get_check, impl_of, insert_dep, insert_group, insert_member, internal, member_at,
     put_adequacy, put_check,
 };
+use crate::decode::decode_term_group;
 use crate::hash::Hash;
 use crate::modular::{ModularRecord, all_modular, delete_modular, get_modular, put_modular};
 use crate::preconds::{PreconditionRecord, all_preconditions, get_precondition, put_precondition};
 use crate::proofs::{ProofRecord, all_proofs, delete_proof, get_proof, put_proof};
+use crate::props::strip_prop_tag;
 
 /// A cached adequacy result: `spec_key`'s properties against mutants of `subject`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,10 +195,14 @@ impl CacheRows {
     }
 }
 
+/// The stored round-trip laws (A8) no name is bound to. Only a check stores an unnamed law, and
+/// only as `T/round-trip` (a law stored first under another name was bound to it, so a snapshot's
+/// image has it already); the display name narrows the query, so a law's bytes are read only for
+/// those.
 fn unnamed_laws(conn: &Connection) -> DbResult<Vec<UnnamedLaw>> {
     let mut deps: HashMap<MemberRef, Vec<MemberRef>> = HashMap::new();
-    let unnamed = "m.kind = 'law' AND NOT EXISTS (SELECT 1 FROM names n WHERE n.kind = 'law' \
-                   AND n.hash = m.hash AND n.idx = m.idx)";
+    let unnamed = "m.kind = 'law' AND m.display_name GLOB '*/round-trip' AND NOT EXISTS \
+                   (SELECT 1 FROM names n WHERE n.kind = 'law' AND n.hash = m.hash AND n.idx = m.idx)";
     let mut stmt = conn
         .prepare(&format!(
             "SELECT d.from_hash, d.from_idx, d.to_hash, d.to_idx FROM deps d JOIN members m \
@@ -228,6 +234,38 @@ fn unnamed_laws(conn: &Connection) -> DbResult<Vec<UnnamedLaw>> {
     })
     .and_then(|rows| rows.collect())
     .map_err(internal)
+}
+
+/// `internal` unless `l`'s bytes are the group its member names: they hash to it, decode as a
+/// law's term group, and hold its index. A delta comes from a snapshot of this image, so a
+/// mismatch is a bug or a forgery, and storing it would corrupt the image.
+fn verify_law(l: &UnnamedLaw) -> DbResult<()> {
+    let m = l.member;
+    if Hash::of(&l.bytes) != m.hash {
+        return Err(internal(format!(
+            "the unnamed law `{}`'s bytes do not hash to its member {}",
+            l.display_name,
+            m.hash.short()
+        )));
+    }
+    let defs = strip_prop_tag(Kind::Law, &l.bytes)
+        .ok_or_else(|| "they do not start with a law's tag".to_string())
+        .and_then(|b| decode_term_group(b).map_err(|e| e.0))
+        .map_err(|why| {
+            internal(format!(
+                "the unnamed law `{}`'s bytes are not a law group: {why}",
+                l.display_name
+            ))
+        })?;
+    if m.idx as usize >= defs.len() {
+        return Err(internal(format!(
+            "the unnamed law `{}`'s index {} is past its group's {} member(s)",
+            l.display_name,
+            m.idx,
+            defs.len()
+        )));
+    }
+    Ok(())
 }
 
 fn changed<T: Clone + PartialEq>(before: Option<&T>, after: &T) -> Option<Written<T>> {
@@ -342,6 +380,7 @@ impl Codebase {
             .chain(delta.proofs.iter().map(|w| w.after.prop))
             .collect();
         for l in delta.laws.iter().filter(|l| about.contains(&l.member)) {
+            verify_law(l)?;
             insert_group(&tx, Kind::Law, &l.member.hash, &l.bytes)?;
             insert_member(
                 &tx,

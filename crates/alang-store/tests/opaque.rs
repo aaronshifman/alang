@@ -411,10 +411,8 @@ fn stale_adequacy_rows_are_dropped() {
     let size = c.current_member(Kind::Term, "geo2.size").unwrap().unwrap();
     let radius = c.current_member(Kind::Term, "geo.radius").unwrap().unwrap();
     let inc = c.current_member(Kind::Term, "inc").unwrap().unwrap();
-    // A law's adequacy is keyed by the law alone (alang-check's `spec_key`).
-    let mut bytes = law.hash.0.to_vec();
-    bytes.extend_from_slice(&law.idx.to_le_bytes());
-    let law_key = Hash::of(&bytes);
+    // A law's adequacy is keyed by the law alone.
+    let law_key = alang_store::spec_key(&[law]);
     let spec_key = Hash::of(b"some spec");
     c.record_adequacy(spec_key, size, "cfg", 10, "{}").unwrap();
     c.record_adequacy(law_key, radius, "cfg", 10, "{}").unwrap();
@@ -670,11 +668,7 @@ fn installing_or_removing_a_twin_invalidates_checks_of_the_types_users() {
     plant(&mut c, law);
     c.define("(def inc (fn (n) (+ n 1)))").unwrap();
     let inc = c.current_member(Kind::Term, "inc").unwrap().unwrap();
-    let key = |m: MemberRef| {
-        let mut bytes = m.hash.0.to_vec();
-        bytes.extend_from_slice(&m.idx.to_le_bytes());
-        Hash::of(&bytes)
-    };
+    let key = |m: MemberRef| alang_store::spec_key(&[m]);
     c.record_adequacy(key(law), inc, "cfg", 10, "{}").unwrap();
     c.record_adequacy(key(plain), inc, "cfg", 10, "{}").unwrap();
     c.remove_lib("lib.a", false).unwrap();
@@ -745,5 +739,47 @@ fn an_upgrade_that_keeps_the_via_functions_keeps_the_checks() {
     let up = c.upgrade("lib.b", &b, "t", false).unwrap();
     assert!(up.added.iter().any(|(_, n)| n == "lib.b.extra"), "{up:?}");
     assert!(c.check_record(law, None).unwrap().is_some());
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}
+
+/// Renaming a definition onto a via name nothing binds gives the type that function, so the
+/// checks of the type's users go (A1.4). No store operation unbinds a via name (renames and
+/// namespace moves that would are refused), so the image is forged: `geo.shape-of` is renamed
+/// behind the store's back.
+#[test]
+fn renaming_onto_an_unbound_via_name_invalidates_checks_of_the_types_users() {
+    let path = std::env::temp_dir().join(format!("alang-opaque-unbound-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut c = Codebase::open(&path).unwrap();
+    c.define(GEO).unwrap();
+    c.define("(law geo.law-size (fn (s) (>= (geo.radius s) -1000000)))")
+        .unwrap();
+    c.define("(law plain (fn (n) (>= (* n n) 0)))").unwrap();
+    c.define("(namespace geo)\n(def other-of (fn (r) (Circle (+ r 1))))")
+        .unwrap();
+    let law = c
+        .current_member(Kind::Law, "geo.law-size")
+        .unwrap()
+        .unwrap();
+    let plain = c.current_member(Kind::Law, "plain").unwrap().unwrap();
+    drop(c);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let n = conn
+        .execute(
+            "UPDATE names SET name = 'geo.shape-of-gone' WHERE kind = 'term' AND name = 'geo.shape-of'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(conn);
+    let mut c = Codebase::open(&path).unwrap().snapshot().unwrap();
+    for ext in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+    }
+    plant(&mut c, law);
+    plant(&mut c, plain);
+    c.rename(Kind::Term, "geo.other-of", "geo.shape-of")
+        .unwrap();
+    assert_eq!(c.check_record(law, None).unwrap(), None);
     assert!(c.check_record(plain, None).unwrap().is_some());
 }

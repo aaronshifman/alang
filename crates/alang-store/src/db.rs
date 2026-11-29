@@ -892,6 +892,20 @@ pub(crate) fn add_counterexample(conn: &Connection, prop: MemberRef, args: &str)
     Ok(())
 }
 
+/// The key of an adequacy result for the properties `members` (a spec's, or one law alone):
+/// their members sorted, each as its group hash then its index in little-endian, hashed.
+/// Cached rows are keyed by it, so these bytes never change.
+pub fn spec_key(members: &[MemberRef]) -> Hash {
+    let mut ms = members.to_vec();
+    ms.sort();
+    let mut bytes = Vec::new();
+    for m in ms {
+        bytes.extend_from_slice(&m.hash.0);
+        bytes.extend_from_slice(&m.idx.to_le_bytes());
+    }
+    Hash::of(&bytes)
+}
+
 /// The cached adequacy result for `(spec_key, subject)` under `config`: its trials and JSON.
 pub(crate) fn get_adequacy(
     conn: &Connection,

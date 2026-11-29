@@ -18,9 +18,9 @@ annotation's argument types, and `requires` parameters.
 
 What it flags for hand-editing (never rewritten): NAME used as a value, a partial application, an
 over-application (the first n arguments are rewritten), a call left unclosed in a Rust string (a
-snippet split across literals, or an assertion fragment like "(spawn s"), a file that defines its
-own NAME, and a comment between a rewritten call's arguments. Every rewrite of a function whose
-`review` is set (same-type swaps and J4's writers) goes on the review list.
+snippet split across literals, or an assertion fragment like "(spawn s") or in prose (a call that
+runs onto the next line), a file that defines its own NAME and each call it skips there, and a
+comment between a rewritten call's arguments. Every rewrite of a function whose `review` is set (same-type swaps and J4's writers) goes on the review list.
 """
 
 import argparse
@@ -371,11 +371,16 @@ class Run:
             skip.add(1)
         elif hname is not None:
             n = resolve(hname)
+            if not prose and n in self.shadowed and hname not in bound:
+                self.flag(seg, x.start, "skipped: file defines its own " + n, n,
+                          self.raw(seg, x.start, self.span_end(seg, x)))
             if n in self.names and (prose or (hname not in bound and n not in self.shadowed)):
                 arity = len(REORDERS[n][1].split())
                 args = len(code) - 1
                 text = self.raw(seg, x.start, self.span_end(seg, x))
-                if prose and args != arity:
+                if prose and x.close is None:
+                    self.flag(seg, x.start, "unclosed call (prose)", n, text)
+                elif prose and args != arity:
                     pass  # prose: "(spawn it in a scope)" is English, not a call
                 elif x.close is None:
                     if not prose:
@@ -442,12 +447,14 @@ class Run:
         return "".join(out)
 
     def render_bindings(self, seg, node, bound, prose):
-        """A let's ((x e) ...): each name verbatim, each e in scope."""
+        """A let's ((x e) ...): each name verbatim, each e in scope of the bindings before it."""
         out, pos = [self.raw(seg, node.start, node.open.end)], node.open.end
         for item in node.items:
             out.append(self.raw(seg, pos, item.start))
             if isinstance(item, Node) and item.code():
                 out.append(self.render_arm(seg, item, bound, prose))
+                if isinstance(item.code()[0], Tok):  # let is sequential: in scope from here on
+                    bound = bound | {item.code()[0].text}
             else:
                 out.append(self.render(seg, item, bound, prose))
             pos = self.span_end(seg, item)

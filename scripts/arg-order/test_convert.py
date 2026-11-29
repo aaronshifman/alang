@@ -84,6 +84,29 @@ class Calls(unittest.TestCase):
         self.assertEqual(out[AL], src)
         self.assertIn("defines its own name `take`", rep)
 
+    def test_let_is_sequential_a_binding_shadows_later_bindings(self):
+        src = "(let ((take (fn (a b) a)) (y (take 1 2))) y)\n(let ((y (take xs 1)) (take 3)) y)\n"
+        out, _, _ = run_on({AL: src}, ["take"])
+        self.assertEqual(out[AL], src.replace("(take xs 1)", "(take 1 xs)"))
+
+    def test_every_skipped_site_in_a_file_that_defines_its_own_name_is_flagged(self):
+        src = "(def take (fn (n xs) xs))\n(def f (take 1 xs))\n\n(def g (take 2 ys))\n"
+        out, rep, _ = run_on({AL: src}, ["take"])
+        self.assertEqual(out[AL], src)
+        self.assertIn("- [ ] defines its own name `take` %s: " % AL, rep)
+        self.assertIn("skipped: file defines its own take `take` %s:2" % AL, rep)
+        self.assertIn("skipped: file defines its own take `take` %s:4" % AL, rep)
+
+    def test_an_unclosed_call_in_prose_is_flagged_not_rewritten(self):
+        src = "See (take xs\n2) for the prefix.\n"
+        out, rep, _ = run_on({NOTES: src}, ["take"])
+        self.assertEqual(out[NOTES], src)
+        self.assertIn("unclosed call (prose) `take` %s:1" % NOTES, rep)
+
+    def test_an_unclosed_call_in_a_comment_is_flagged(self):
+        out, rep, _ = run_on({AL: "; (take xs\n;  2) is the prefix\n(take ys 1)\n"}, ["take"])
+        self.assertIn("unclosed call (prose) `take` %s:1" % AL, rep)
+
     def test_comments_are_rewritten_as_prose(self):
         out, _, _ = run_on({AL: "; (take xs n) is the first n\n(take ys 1)\n"}, ["take"])
         self.assertEqual(out[AL], "; (take n xs) is the first n\n(take 1 ys)\n")

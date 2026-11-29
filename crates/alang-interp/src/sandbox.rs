@@ -104,6 +104,11 @@ impl Sandbox {
         }
     }
 
+    /// Whether paths are confined to the root (false under `protect_only`).
+    pub fn confines(&self) -> bool {
+        self.mode != Mode::ProtectOnly
+    }
+
     /// The root every resolved path lies under (under `protect_only`, the image's directory).
     pub fn root(&self) -> &Path {
         &self.root
@@ -112,7 +117,7 @@ impl Sandbox {
     /// The canonical virtual cwd (the process cwd if inside the root, else the root), or None
     /// under `protect_only`: the `cwd` builtin then returns the process cwd, as without one.
     pub fn cwd(&self) -> Option<&Path> {
-        (self.mode != Mode::ProtectOnly).then_some(self.cwd.as_path())
+        self.confines().then_some(self.cwd.as_path())
     }
 
     /// The canonical path to open for `path` (spec §4.3), or why not. An empty path or one with
@@ -142,7 +147,8 @@ impl Sandbox {
 
     /// `resolve` under `protect_only`: `path` as given, unless it is a protected write. A path
     /// whose canonical form can't be worked out (a missing directory on the way, a loop, no
-    /// process cwd) is handed to the OS, which fails it as it would without the sandbox.
+    /// process cwd) is handed to the OS, which fails it as it would without the sandbox. The
+    /// invariant: the protection check is skipped only for a path the OS fails too.
     fn resolve_unconfined(&self, path: &str, access: Access) -> Result<PathBuf, Verdict> {
         if access == Access::Write {
             let abs = match std::env::current_dir() {
@@ -213,12 +219,26 @@ impl Sandbox {
     }
 
     /// Refuses a write to canonical `target` if it is a protected file (by path, or by inode
-    /// for a hard link), an export marker, or lies in a directory holding one up to the root
-    /// (under `protect_only`, up to `/`), spec §4.5.
+    /// for a hard link), an export marker, or lies in a directory holding one (spec §4.5). The
+    /// walk for markers stops at the root under `new`; under `protect_only` it goes up to `/`,
+    /// so a marker above the image's directory blocks writes there too.
+    ///
+    /// A target that doesn't exist yet keeps the case it was given, and on a case-insensitive
+    /// filesystem (APFS) `CODE.DB-WAL` opens `code.db-wal`: so file names compare ignoring
+    /// ASCII case, whatever the filesystem. (Its directories are canonical, so in their real
+    /// case.)
     fn check_write(&self, target: &Path) -> Result<(), Verdict> {
-        if self.protected.iter().any(|p| p == target)
+        let name = target.file_name();
+        let same = |p: &PathBuf| {
+            p == target
+                || (p.parent() == target.parent()
+                    && p.file_name()
+                        .zip(name)
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+        };
+        if self.protected.iter().any(same)
             || file_id(target).is_some_and(|id| self.protected_ids.contains(&id))
-            || target.file_name().is_some_and(|n| n == EXPORT_MARKER)
+            || name.is_some_and(|n| n.eq_ignore_ascii_case(EXPORT_MARKER))
         {
             return Err(Verdict::Protected);
         }
@@ -513,6 +533,23 @@ mod tests {
             assert_eq!(s.resolve(p, Access::Write), Err(Verdict::Protected), "{p}");
         }
         assert!(s.resolve("app.alang-shm", Access::Write).is_ok());
+    }
+
+    #[test]
+    fn protected_names_match_ignoring_case() {
+        let (_b, root) = tree("protcase");
+        let prot = image(&root);
+        let s = Sandbox::new(&root, &root, &prot).unwrap();
+        for p in [
+            "APP.ALANG-WAL",
+            "App.Alang",
+            "app.alang.INTERACTIONS.jsonl",
+            "sub/.ALANG-EXPORT",
+            ".Alang-Export",
+        ] {
+            assert_eq!(s.resolve(p, Access::Write), Err(Verdict::Protected), "{p}");
+        }
+        assert!(s.resolve("sub/APP.ALANG-WAL", Access::Write).is_ok());
     }
 
     #[test]

@@ -177,6 +177,16 @@ fn eval_cannot_overwrite_the_codebase_its_log_or_an_export() {
         let r = f.eval(&format!("(write-file \"x\" {p:?})"));
         assert_protected(&r, p);
     }
+    let r = f.eval("(write-file \"x\" \"code.db\")");
+    let dir = f.dir.canonicalize().unwrap();
+    assert_eq!(
+        r["notes"][0]["hint"],
+        format!(
+            "write elsewhere under `{}`; `alang export` updates an export",
+            dir.display()
+        ),
+        "{r}"
+    );
     f.ok("ls", json!({})); // the image is intact
     let r = f.eval("(write-file \"x\" \"other.txt\")");
     assert_eq!(r["value"], "(Ok unit)", "{r}");
@@ -192,6 +202,30 @@ fn allow_fs_still_protects_the_codebase() {
         db.display().to_string()
     ));
     assert_protected(&r, "code.db");
+    assert_eq!(
+        r["notes"][0]["hint"], "write elsewhere; `alang export` updates an export",
+        "{r}"
+    );
+    let journal = f.dir.join("code.db-journal");
+    let r = f.eval(&format!(
+        "(write-file \"x\" {:?})",
+        journal.display().to_string()
+    ));
+    assert_protected(&r, "code.db-journal");
+    assert!(!journal.exists());
+    // An export outside the image's directory is protected too.
+    let exp = f.dir.with_extension("exp");
+    let _ = std::fs::remove_dir_all(&exp);
+    std::fs::create_dir_all(&exp).unwrap();
+    std::fs::write(exp.join(".alang-export"), "alang-export 2\n").unwrap();
+    let r = f.eval(&format!(
+        "(write-file \"x\" {:?})",
+        exp.join("locks.txt").display().to_string()
+    ));
+    let wrote = exp.join("locks.txt").exists();
+    let _ = std::fs::remove_dir_all(&exp);
+    assert_protected(&r, "exp/locks.txt");
+    assert!(!wrote);
     f.ok("ls", json!({}));
     let r = f.eval("(read-file \"/etc/hosts\")");
     assert!(r["value"].as_str().unwrap().starts_with("(Ok "), "{r}");

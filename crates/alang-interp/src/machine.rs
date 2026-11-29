@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use alang_lower::{
@@ -20,7 +20,7 @@ use crate::conc::not_sendable;
 use crate::heap::{Heap, Obj, Sock};
 use crate::net::{self, NetErr};
 use crate::os::{self, IoErr};
-use crate::sandbox::{Access, Verdict};
+use crate::sandbox::{Access, Sandbox, Verdict};
 use crate::structural;
 use crate::tasks::{
     Clock, Connecting, Dir, Group, GroupId, Key, Rng, State, Task, TaskId, Then, Unwind, Wait,
@@ -2077,7 +2077,8 @@ pub(crate) fn net_not_allowed(prim: &str, host: &str) -> Diagnostic {
 }
 
 /// The note on a run's first file refusal (F1 spec §7).
-pub(crate) fn fs_not_allowed(prim: &str, path: &str, root: &Path, v: Verdict) -> Diagnostic {
+pub(crate) fn fs_not_allowed(prim: &str, path: &str, s: &Sandbox, v: Verdict) -> Diagnostic {
+    let root = s.root();
     match v {
         Verdict::Protected => Diagnostic::new(
             "fs.not_allowed",
@@ -2085,10 +2086,15 @@ pub(crate) fn fs_not_allowed(prim: &str, path: &str, root: &Path, v: Verdict) ->
                 "`{prim}` was refused for `{path}`: it belongs to the codebase (the image, its log, or an export)"
             ),
         )
-        .hint(format!(
-            "write elsewhere under `{}`; `alang export` updates an export",
-            root.display()
-        )),
+        // Under `--allow-fs` any other path will do, so the hint names no directory.
+        .hint(if s.confines() {
+            format!(
+                "write elsewhere under `{}`; `alang export` updates an export",
+                root.display()
+            )
+        } else {
+            "write elsewhere; `alang export` updates an export".to_string()
+        }),
         _ => Diagnostic::new(
             "fs.not_allowed",
             format!(
@@ -2515,7 +2521,7 @@ impl Machine<'_, '_, '_> {
             .map(|(prim, host)| net_not_allowed(prim, host))
             .collect();
         if let (Some((prim, path, v)), FsPolicy::Confined(s)) = (&self.fs_refused, &self.fs) {
-            notes.push(fs_not_allowed(prim, path, s.root(), *v));
+            notes.push(fs_not_allowed(prim, path, s, *v));
         }
         notes
     }

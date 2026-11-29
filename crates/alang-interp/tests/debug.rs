@@ -70,7 +70,6 @@ fn finish_reports_the_returned_value() {
 fn continue_runs_to_the_end_and_the_session_ends() {
     let (mut s, _) = session(F, "(f 3)");
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 3"]);
-    assert!(s.is_ended());
     assert_eq!(s.step(Mode::Step).unwrap_err(), DebugError::Ended);
 }
 
@@ -96,6 +95,40 @@ fn the_final_value_is_shown_canonically_and_returned_values_raw() {
             "value (Pair (bag-of (C 1 (C 2 (N)))) 0)"
         ]
     );
+}
+
+/// Showing the final value calls canonical functions, which can fault too: `self-eq` compares a
+/// `D`, which calls `self-eq`, past the 64-deep limit. The run ends in that fault, as a final
+/// stop located in the canonical function (L1 A7).
+#[test]
+fn a_fault_while_showing_the_final_value_is_a_final_fault_stop() {
+    let defs = "(data D (canonical-via self-eq) (D Int))
+(def self-eq (fn (d) (if (eq d (D 1)) 0 1)))";
+    let (mut s, _) = session(defs, "(D 2)");
+    let r = s.step(Mode::Continue).unwrap();
+    let Stop::Fault {
+        code,
+        message,
+        location,
+        last,
+        ..
+    } = &r.stop
+    else {
+        panic!("{r:?}")
+    };
+    assert_eq!(code, "eval.stack_overflow");
+    assert!(
+        message.contains("canonical functions run more than 64 deep"),
+        "{message}"
+    );
+    assert!(
+        location
+            .as_ref()
+            .is_some_and(|l| l.render().starts_with("in self-eq")),
+        "{location:?}"
+    );
+    assert!(last);
+    assert_eq!(s.step(Mode::Step).unwrap_err(), DebugError::Ended);
 }
 
 #[test]
@@ -159,7 +192,6 @@ fn output_past_the_limit_says_it_was_truncated() {
 fn an_ended_session_stops_its_thread() {
     let (mut s, _) = session(F, "(f 5)");
     s.end();
-    assert!(s.is_ended());
     assert_eq!(s.step(Mode::Step).unwrap_err(), DebugError::Ended);
 }
 

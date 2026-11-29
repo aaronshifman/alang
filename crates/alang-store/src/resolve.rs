@@ -8,7 +8,7 @@ use alang_syntax::{
     AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, TopLevel, last_segment, namespace_of,
     qualify, segments,
 };
-use alang_types::Env;
+use alang_types::{Env, Ty};
 
 use crate::walk::{Site, map_expr, map_form};
 
@@ -87,6 +87,104 @@ pub(crate) struct Scope {
     fixed_terms: BTreeSet<String>,
     fixed_types: BTreeSet<String>,
     fixed_ctors: BTreeSet<String>,
+    /// The constructors of opaque types, by full name (A9).
+    opaque: BTreeMap<String, Opaque>,
+}
+
+/// What the scope knows about a constructor of an opaque type (A9).
+#[derive(Debug, Clone)]
+pub(crate) struct Opaque {
+    /// The type's full name.
+    pub ty: String,
+    /// The namespace whose code (and whose `internal` namespaces' code) may use the constructor.
+    pub home: String,
+    /// What the refusal's hint names: `generate-via` first, then the functions in `home` whose
+    /// final result is the type, sorted, at most [`API_HINTED`] in all.
+    pub api: Vec<String>,
+}
+
+/// How many functions `resolve.opaque_ctor`'s hint names at most.
+const API_HINTED: usize = 6;
+
+/// The head of `t`'s final result, after peeling every arrow.
+fn result_head(t: &Ty) -> Option<&str> {
+    match t {
+        Ty::Fun(_, _, r) => result_head(r),
+        Ty::Con(n, _) => Some(n),
+        _ => None,
+    }
+}
+
+/// Whether code in namespace `code_ns` may use a constructor of an opaque type whose namespace
+/// is `home`: `home` itself, `home.internal` and everything below it, but not `home.sub` (A9).
+pub(crate) fn opaque_visible(home: &str, code_ns: &str) -> bool {
+    let internal = qualify(home, "internal");
+    code_ns == home || code_ns == internal || code_ns.starts_with(&format!("{internal}."))
+}
+
+fn opaque_err(ctor: &str, o: &Opaque) -> Diagnostic {
+    let home = if o.home.is_empty() {
+        "the root namespace".to_string()
+    } else {
+        format!("`{}`", o.home)
+    };
+    Diagnostic::new(
+        "resolve.opaque_ctor",
+        format!(
+            "`{ctor}` is a constructor of the opaque type `{}`, so only code in {home} (or its \
+             `internal` namespaces) can use it",
+            o.ty
+        ),
+    )
+    .hint(if o.api.is_empty() {
+        format!(
+            "build and take apart `{}` with the functions its namespace provides",
+            o.ty
+        )
+    } else {
+        let api: Vec<String> = o.api.iter().map(|n| format!("`{n}`")).collect();
+        format!(
+            "use `{}`'s functions instead, such as {}",
+            o.ty,
+            api.join(", ")
+        )
+    })
+}
+
+/// The opaque constructors the data types in `forms` (binders qualified, resolved under `d`
+/// against `scope`) declare, for [`Scope::add_batch_opaque`]: a batch that declares an opaque
+/// type and uses it outside the type's namespace is refused too. Their API is only `generate-via`,
+/// since the batch's own functions are not checked yet.
+pub(crate) fn batch_opaque(
+    scope: &Scope,
+    d: &Directives,
+    forms: &[Form],
+) -> Vec<(String, Option<Opaque>)> {
+    let r = Resolver::new(scope, d).ok();
+    let mut out = Vec::new();
+    for f in forms {
+        let Form::Top(TopLevel::Data(data)) = f else {
+            continue;
+        };
+        let o = data.options.opaque.then(|| Opaque {
+            ty: data.name.clone(),
+            home: namespace_of(&data.name).to_string(),
+            api: data
+                .options
+                .generate_via
+                .iter()
+                .map(|g| {
+                    r.as_ref()
+                        .and_then(|r| r.resolve(NameKind::Term, g).ok())
+                        .unwrap_or_else(|| g.clone())
+                })
+                .collect(),
+        });
+        for c in &data.ctors {
+            out.push((ctor_name(c).to_string(), o.clone()));
+        }
+    }
+    out
 }
 
 fn current(n: &&String) -> bool {
@@ -124,6 +222,34 @@ impl Scope {
             .filter(|n| !fixed_ctors.contains(*n))
             .cloned()
             .collect();
+        let mut apis: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
+        let mut opaque = BTreeMap::new();
+        for (c, (ty, _)) in env.ctors.iter().filter(|(c, _)| current(c)) {
+            let Some(d) = env.data(ty).filter(|d| d.opaque) else {
+                continue;
+            };
+            let home = namespace_of(c);
+            let api = apis.entry((ty, home)).or_insert_with(|| {
+                let mut api: Vec<String> = d.generate_via.iter().cloned().collect();
+                let rest = env.globals.iter().filter(|(g, s)| {
+                    current(g)
+                        && namespace_of(g) == home
+                        && Some(*g) != d.generate_via.as_ref()
+                        && result_head(&s.ty) == Some(ty.as_str())
+                });
+                api.extend(rest.map(|(g, _)| g.clone()));
+                api.truncate(API_HINTED);
+                api
+            });
+            opaque.insert(
+                c.clone(),
+                Opaque {
+                    ty: ty.clone(),
+                    home: home.to_string(),
+                    api: api.clone(),
+                },
+            );
+        }
         Scope {
             terms,
             types,
@@ -131,7 +257,26 @@ impl Scope {
             fixed_terms: base.builtins.keys().cloned().collect(),
             fixed_types,
             fixed_ctors,
+            opaque,
         }
+    }
+
+    /// Records whether each of a batch's constructors (from [`batch_opaque`]) belongs to an
+    /// opaque type, replacing what the stored version said.
+    pub fn add_batch_opaque(&mut self, ctors: Vec<(String, Option<Opaque>)>) {
+        for (c, o) in ctors {
+            match o {
+                Some(o) => self.add_opaque(c, o),
+                None => {
+                    self.opaque.remove(&c);
+                }
+            }
+        }
+    }
+
+    /// Makes `ctor` a constructor of an opaque type.
+    pub fn add_opaque(&mut self, ctor: String, o: Opaque) {
+        self.opaque.insert(ctor, o);
     }
 
     pub fn add(&mut self, kind: NameKind, name: String) {
@@ -169,6 +314,20 @@ impl Scope {
                 .filter_map(|n| crate::libs::relative(ns, n).map(str::to_string))
                 .collect()
         };
+        let rel = |n: &str| crate::libs::relative(ns, n).unwrap_or(n).to_string();
+        let opaque = self
+            .opaque
+            .iter()
+            .filter_map(|(c, o)| {
+                let c = crate::libs::relative(ns, c)?;
+                let o = Opaque {
+                    ty: rel(&o.ty),
+                    home: namespace_of(c).to_string(),
+                    api: o.api.iter().map(|n| rel(n)).collect(),
+                };
+                Some((c.to_string(), o))
+            })
+            .collect();
         Scope {
             terms: strip(&self.terms),
             types: strip(&self.types),
@@ -176,6 +335,7 @@ impl Scope {
             fixed_terms: self.fixed_terms.clone(),
             fixed_types: self.fixed_types.clone(),
             fixed_ctors: self.fixed_ctors.clone(),
+            opaque,
         }
     }
 
@@ -548,11 +708,19 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn site(&self, site: Site<'_>, n: &str) -> Result<String, Diagnostic> {
+    /// `n` at `site` resolved, for code in namespace `code_ns`: the namespace of the form's
+    /// binder, or the directive namespace for an expression (A9).
+    fn site(&self, site: Site<'_>, n: &str, code_ns: &str) -> Result<String, Diagnostic> {
         match site {
             Site::Term => self.resolve(NameKind::Term, n),
             Site::Type => self.resolve(NameKind::Type, n),
-            Site::Ctor => self.resolve(NameKind::Ctor, n),
+            Site::Ctor => {
+                let full = self.resolve(NameKind::Ctor, n)?;
+                match self.scope.opaque.get(&full) {
+                    Some(o) if !opaque_visible(&o.home, code_ns) => Err(opaque_err(&full, o)),
+                    _ => Ok(full),
+                }
+            }
             Site::Local if segments(n).len() > 1 => Err(Diagnostic::new(
                 "resolve.bad_segment",
                 format!("the local name `{n}` contains `.`"),
@@ -568,7 +736,8 @@ impl<'a> Resolver<'a> {
         let mut errs = Vec::new();
         for f in forms {
             let root = f.name().to_string();
-            match map_form(&f, &mut |s, n, _| self.site(s, n)) {
+            let code_ns = namespace_of(&root);
+            match map_form(&f, &mut |s, n, _| self.site(s, n, code_ns)) {
                 Ok(f) => out.push(f),
                 Err(ds) => errs.extend(ds.into_iter().map(|d| at_form(d, &root))),
             }
@@ -578,7 +747,7 @@ impl<'a> Resolver<'a> {
 
     /// `e` with every name it mentions resolved.
     pub fn resolve_expr(&self, e: &Expr) -> Result<Expr, Vec<Diagnostic>> {
-        map_expr(e, &mut |s, n, _| self.site(s, n))
+        map_expr(e, &mut |s, n, _| self.site(s, n, &self.ns))
     }
 
     /// The shortest suffix of `full` (`full` included) that resolves back to it here with
@@ -1014,6 +1183,24 @@ mod tests {
             res(&s, &dirs(None, &["nowhere"]), "map"),
             Err("resolve.unknown_namespace".into())
         );
+    }
+
+    #[test]
+    fn opaque_constructors_are_visible_in_their_namespace_and_its_internal_ones() {
+        for (home, code, ok) in [
+            ("geo", "geo", true),
+            ("geo", "geo.internal", true),
+            ("geo", "geo.internal.deep", true),
+            ("geo", "geo.sub", false),
+            ("geo", "geo.internalx", false),
+            ("geo", "geox", false),
+            ("geo", "", false),
+            ("", "", true),
+            ("", "internal.x", true),
+            ("", "geo", false),
+        ] {
+            assert_eq!(opaque_visible(home, code), ok, "{home:?} from {code:?}");
+        }
     }
 
     #[test]

@@ -37,7 +37,9 @@ use crate::refs::{
     normalize_effect, normalize_scheme, term_effect_refs, term_refs,
 };
 use crate::rename::{effect_renamer, rename_in_prop, rename_term, rename_type};
-use crate::resolve::{Resolver, Scope, binder_names, display_source, qualify_binders, reserved};
+use crate::resolve::{
+    Resolver, Scope, batch_opaque, binder_names, display_source, qualify_binders, reserved,
+};
 use crate::suggest_name;
 use crate::view::{
     View, def_scheme, load_data_group, load_term_group, load_view, member_name, unnamed,
@@ -653,6 +655,12 @@ fn resolve_sources(conn: &Connection, sources: &[&str]) -> Res<Vec<Form>> {
             scope.add(k, n);
         }
     }
+    // A batch that declares an opaque type and uses it sees it (A9).
+    let opaque: Vec<_> = batches
+        .iter()
+        .flat_map(|(_, d, forms)| batch_opaque(&scope, d, forms))
+        .collect();
+    scope.add_batch_opaque(opaque);
     let mut out = Vec::new();
     for (i, d, forms) in batches {
         // A directive error has no path of its own: name the source it came from.
@@ -725,6 +733,8 @@ fn resolve_update(conn: &Connection, name: &str, source: &str) -> Res<Form> {
         namespace: (!ns.is_empty()).then(|| ns.to_string()),
         uses: b.directives.uses,
     };
+    let opaque = batch_opaque(&scope, &d, std::slice::from_ref(&form));
+    scope.add_batch_opaque(opaque);
     Ok(Resolver::new(&scope, &d)?
         .resolve_refs(vec![form])?
         .remove(0))

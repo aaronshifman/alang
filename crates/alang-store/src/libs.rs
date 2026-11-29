@@ -15,7 +15,8 @@ use crate::hash::Hash;
 use crate::notes::NoteSet;
 use crate::props::{spec_form, spec_target, stored_prop_form};
 use crate::resolve::{
-    NameKind, Resolver, Scope, binder_names, display_source, qualify_binders, read_back, relativize,
+    NameKind, Resolver, Scope, batch_opaque, binder_names, display_source, qualify_binders,
+    read_back, relativize,
 };
 use crate::view::load_view;
 use crate::walk::{Site, map_form};
@@ -1206,6 +1207,11 @@ fn isolated_forms(
             scope.add(k, n);
         }
     }
+    let opaque: Vec<_> = batches
+        .iter()
+        .flat_map(|(d, forms)| batch_opaque(&scope, d, forms))
+        .collect();
+    scope.add_batch_opaque(opaque);
     let mut resolved = Vec::new();
     for (d, forms) in batches {
         match Resolver::new(&scope, &d).and_then(|r| r.resolve_refs(forms)) {

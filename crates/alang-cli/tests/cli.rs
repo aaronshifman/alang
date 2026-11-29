@@ -2779,8 +2779,33 @@ fn json_namespace_and_include_libs_are_refused_elsewhere() {
         "{}",
         stderr(&o)
     );
-    for flag in [&["--namespace", "geo"][..], &["--include-libs"][..]] {
-        let mut args = vec!["define", "--codebase", "x.db", "f.al"];
+    let o = alang(&["check", "--json", "--codebase", "x.db"]);
+    status(&o, 2);
+    assert!(
+        stderr(&o)
+            .contains("only `define`, `update`, `view`, `ls`, `find` and `typeof` take `--json`"),
+        "{}",
+        stderr(&o)
+    );
+    for (cmd, flag) in [
+        (
+            &["define", "--codebase", "x.db", "f.al"][..],
+            &["--namespace", "geo"][..],
+        ),
+        (
+            &["define", "--codebase", "x.db", "f.al"][..],
+            &["--include-libs"][..],
+        ),
+        (
+            &["view", "--codebase", "x.db", "x"][..],
+            &["--include-libs"][..],
+        ),
+        (
+            &["typeof", "--codebase", "x.db", "1"][..],
+            &["--namespace", "geo"][..],
+        ),
+    ] {
+        let mut args = cmd.to_vec();
         args.extend(flag);
         let o = alang(&args);
         status(&o, 2);
@@ -2819,5 +2844,269 @@ fn update_on_a_missing_codebase_does_not_wait_on_stdin() {
     assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
     assert_eq!(stdout(&o), "");
     assert!(!Path::new(&db).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A codebase with `f`, its spec `f/p`, and `geo.area` defined in it.
+fn spec_codebase(tag: &str) -> (PathBuf, String) {
+    let dir = temp_dir(tag);
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    std::fs::write(
+        dir.join("f.al"),
+        "(spec f : (-> Int Int) (prop p (fn (x) (eq (f x) x))))\n(def f (fn (x) x))",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("geo.al"),
+        "(namespace geo)\n(def area (fn (w h) (* w h)))",
+    )
+    .unwrap();
+    for f in ["f.al", "geo.al"] {
+        let o = alang(&["define", "--codebase", &db, dir.join(f).to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    }
+    (dir, db)
+}
+
+/// `view` shows the header, the source, the spec and its cached checks, and the notes marker.
+#[test]
+fn view_shows_source_spec_and_checks() {
+    let (dir, db) = spec_codebase("view");
+    let o = alang(&["view", "--codebase", &db, "f"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("; term f : (forall (a) (-> a a))  #"),
+        "{out}"
+    );
+    assert_eq!(
+        lines[0].len(),
+        "; term f : (forall (a) (-> a a))  #".len() + 8,
+        "{out}"
+    );
+    assert_eq!(lines[1], "(def f (fn (x) x))", "{out}");
+    assert_eq!(
+        &lines[2..4],
+        [
+            "; spec",
+            "(spec f : (-> Int Int) (prop p (fn (x) (eq (f x) x))))"
+        ],
+        "{out}"
+    );
+    assert!(
+        lines[4].starts_with("; f/p: passed (sampled, 100 trials, seed "),
+        "{out}"
+    );
+    assert_eq!(lines.len(), 5, "{out}");
+    std::fs::write(dir.join("n.md"), "hi\n").unwrap();
+    let o = alang(&[
+        "note",
+        "add",
+        "--codebase",
+        &db,
+        "f",
+        dir.join("n.md").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["view", "--codebase", &db, "f"]);
+    assert_eq!(
+        stdout(&o).lines().last(),
+        Some("; notes: 1, 2 chars (read them with `alang notes`)"),
+        "{}",
+        stdout(&o)
+    );
+    // A namespaced name shows its full name in the header and its namespace in the source.
+    let o = alang(&["view", "--codebase", &db, "geo.area"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stdout(&o).starts_with("; term geo.area : (-> Int Int Int)  #"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(stdout(&o).contains("\n(namespace geo)\n"), "{}", stdout(&o));
+    // A data type shows its head.
+    let (gdir, gdb) = gadt_codebase("view-data");
+    let o = alang(&["view", "--codebase", &gdb, "Expr"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stdout(&o).starts_with("; data (Expr a)  #"),
+        "{}",
+        stdout(&o)
+    );
+    let o = alang(&["view", "--codebase", &gdb, "nope"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(stdout(&o), "");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&gdir);
+}
+
+#[test]
+fn ls_browses_std_by_prefix() {
+    let (dir, db) = gadt_codebase("ls");
+    let o = alang(&["ls", "--codebase", &db, "lib.std.map."]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.lines().any(|l| l.starts_with("lib.std.map.map-put : ")),
+        "{out}"
+    );
+    assert!(out.lines().all(|l| l.contains("lib.std.map.")), "{out}");
+    // Without a prefix, libraries stay hidden.
+    let o = alang(&["ls", "--codebase", &db]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!stdout(&o).contains("lib."), "{}", stdout(&o));
+    assert!(
+        stdout(&o).lines().any(|l| l.starts_with("eval : ")),
+        "{}",
+        stdout(&o)
+    );
+    let o = alang(&["ls", "--codebase", &db, "a", "b"]);
+    status(&o, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ls_marks_checks_and_notes() {
+    let (dir, db) = spec_codebase("ls-marks");
+    let o = alang(&["ls", "--codebase", &db]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.lines()
+            .any(|l| l == "f/p : (-> Int Bool)  [passed (sampled, 100 trials)]"),
+        "{out}"
+    );
+    assert!(
+        out.lines().any(|l| l == "f : (forall (a) (-> a a))"),
+        "{out}"
+    );
+    std::fs::write(dir.join("n.md"), "identity\n").unwrap();
+    let o = alang(&[
+        "note",
+        "add",
+        "--codebase",
+        &db,
+        "f",
+        dir.join("n.md").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["ls", "--codebase", &db, "f"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "f : (forall (a) (-> a a))  (notes: 1)\n\
+         f/p : (-> Int Bool)  [passed (sampled, 100 trials)]\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--namespace` narrows `ls` and `find` to one namespace.
+#[test]
+fn ls_and_find_take_a_namespace() {
+    let (dir, db) = spec_codebase("ls-namespace");
+    let o = alang(&["ls", "--codebase", &db, "--namespace", "geo"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "geo.area : (-> Int Int Int)\n");
+    let o = alang(&["find", "--codebase", &db, "a"]);
+    assert!(stdout(&o).contains("geo.area : "), "{}", stdout(&o));
+    let o = alang(&[
+        "find",
+        "--codebase",
+        &db,
+        "--namespace",
+        "geo",
+        "(-> Int Int Int)",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "geo.area : (-> Int Int Int)\n");
+    let o = alang(&["find", "--codebase", &db, "--namespace", "nowhere", "f"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn typeof_prints_the_type() {
+    let (dir, db) = gadt_codebase("typeof");
+    let o = alang(&["typeof", "--codebase", &db, "(fn (x) x)"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "(forall (a) (-> a a))\n");
+    let o = alang(&["typeof", "--codebase", &db, "(+ 1 true)"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(stdout(&o), "");
+    assert!(stderr(&o).contains("type.mismatch"), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_by_name_from_the_cli() {
+    let (dir, db) = gadt_codebase("findname");
+    let o = alang(&["find", "--codebase", &db, "ev"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stdout(&o).lines().any(|l| l.starts_with("eval : ")),
+        "{}",
+        stdout(&o)
+    );
+    assert!(!stdout(&o).contains("lib."), "{}", stdout(&o));
+    let o = alang(&["find", "--codebase", &db, "--include-libs", "map-put"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("lib.std.map.map-put : "),
+        "{}",
+        stdout(&o)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--json` prints exactly what the MCP tool replies for the same image.
+#[test]
+fn json_output_equals_the_mcp_result() {
+    use serde_json::{Value, json};
+    let (dir, db) = spec_codebase("json-mcp");
+    let runs: [(&[&str], &str, Value); 7] = [
+        (&["view", "f"], "view", json!({ "name": "f" })),
+        (&["ls"], "ls", json!({})),
+        (
+            &["ls", "lib.std.map."],
+            "ls",
+            json!({ "prefix": "lib.std.map." }),
+        ),
+        (
+            &["ls", "--namespace", "geo"],
+            "ls",
+            json!({ "namespace": "geo" }),
+        ),
+        (&["find", "a"], "find", json!({ "pattern": "a" })),
+        (
+            &["find", "--include-libs", "(-> Int Int Int)"],
+            "find",
+            json!({ "pattern": "(-> Int Int Int)", "include_libs": true }),
+        ),
+        (
+            &["typeof", "(fn (x) x)"],
+            "typeof",
+            json!({ "expr": "(fn (x) x)" }),
+        ),
+    ];
+    let mut cli = Vec::new();
+    for (args, _, _) in &runs {
+        let mut a = vec![args[0], "--json", "--codebase", &db];
+        a.extend(&args[1..]);
+        let o = alang(&a);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", stderr(&o));
+        let out = stdout(&o);
+        assert_eq!(out.lines().count(), 1, "{args:?}: {out}");
+        cli.push(serde_json::from_str::<Value>(out.trim()).unwrap());
+    }
+    // Every CLI process has exited: the image has one user again.
+    let w = alang_mcp::Worker::open(PathBuf::from(&db)).unwrap();
+    for ((args, tool, input), from_cli) in runs.into_iter().zip(cli) {
+        let tool = tool.to_string();
+        let reply = w.call_blocking(move |st| alang_mcp::tools::dispatch(st, &tool, input));
+        assert_eq!(reply.unwrap(), from_cli, "{args:?}");
+    }
+    drop(w);
     let _ = std::fs::remove_dir_all(&dir);
 }

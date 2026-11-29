@@ -50,7 +50,9 @@ use alang_store::Kind;
 use alang_syntax::Diagnostic;
 use serde_json::{Value, json};
 
-use alang_mcp::tools::{self, DefineParams, UpdateParams};
+use alang_mcp::tools::{
+    self, DefineParams, FindParams, LsParams, NameParams, TypeofParams, UpdateParams,
+};
 use alang_mcp::tree;
 
 mod debug;
@@ -750,33 +752,55 @@ fn note(codebase: PathBuf, sub: &str, args: &[String]) -> Result<ExitCode, ExitC
     Ok(ExitCode::SUCCESS)
 }
 
-fn find(codebase: PathBuf, pattern: String, docs: bool) -> Result<ExitCode, ExitCode> {
-    let w = open_existing(codebase)?;
-    let r: Reply = w.call_blocking(move |st| {
-        let items = if docs {
-            st.cb.find_notes(&pattern).map_err(|d| vec![d])?
-        } else {
-            st.cb.find(&pattern)?
-        };
-        let lines: Vec<String> = items
-            .iter()
-            .map(|i| {
-                if i.matched_notes.is_empty() {
-                    render::item_line(i)
-                } else {
-                    let ids: Vec<String> =
-                        i.matched_notes.iter().map(|n| format!("#{n}")).collect();
-                    format!("{}  notes: {}", render::item_line(i), ids.join(" "))
-                }
-            })
-            .collect();
-        Ok(json!(lines))
-    });
-    let v = r.map_err(|ds| fail(&ds))?;
-    for line in v.as_array().into_iter().flatten() {
-        println!("{}", line.as_str().unwrap_or_default());
-    }
-    Ok(ExitCode::SUCCESS)
+fn view(codebase: PathBuf, name: String, json: bool) -> Result<ExitCode, ExitCode> {
+    report_command(
+        open_existing(codebase)?,
+        json,
+        move |st| tools::view_report(st, NameParams { name }),
+        tools::view_json,
+        render::view_lines,
+    )
+}
+
+fn ls(codebase: PathBuf, prefix: Option<String>, a: &Args) -> Result<ExitCode, ExitCode> {
+    let p = LsParams {
+        prefix,
+        namespace: a.namespace.clone(),
+        include_libs: a.include_libs,
+    };
+    report_command(
+        open_existing(codebase)?,
+        a.json,
+        move |st| tools::ls_report(st, p),
+        tools::ls_json,
+        render::ls_lines,
+    )
+}
+
+fn typeof_(codebase: PathBuf, expr: String, json: bool) -> Result<ExitCode, ExitCode> {
+    report_command(
+        open_existing(codebase)?,
+        json,
+        move |st| tools::type_of_report(st, TypeofParams { expr }),
+        |t| json!({ "type": t }),
+        |t| vec![t.clone()],
+    )
+}
+
+fn find(codebase: PathBuf, pattern: String, a: &Args) -> Result<ExitCode, ExitCode> {
+    let p = FindParams {
+        pattern,
+        docs: a.docs,
+        namespace: a.namespace.clone(),
+        include_libs: a.include_libs,
+    };
+    report_command(
+        open_existing(codebase)?,
+        a.json,
+        move |st| tools::find_report(st, p),
+        tools::find_json,
+        render::find_lines,
+    )
 }
 
 /// Gathers what `export` writes of `cb` (see `tree::Snapshot::of`).
@@ -1420,10 +1444,27 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             };
             note(codebase, sub, args)
         }
+        "view" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            view(codebase, a.positional[0].clone(), a.json)
+        }
+        "ls" => {
+            if a.positional.len() > 1 {
+                return Err(usage("`ls` takes at most one prefix"));
+            }
+            only_codebase(&a)?;
+            ls(codebase, a.positional.first().cloned(), &a)
+        }
+        "typeof" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            typeof_(codebase, a.positional[0].clone(), a.json)
+        }
         "find" => {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
-            find(codebase, a.positional[0].clone(), a.docs)
+            find(codebase, a.positional[0].clone(), &a)
         }
         "lib" => {
             only_codebase(&a)?;

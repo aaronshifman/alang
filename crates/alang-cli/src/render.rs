@@ -1,7 +1,9 @@
 //! The text the CLI prints for the reports it shares with the MCP tools.
 
 use alang_check::CheckResult;
-use alang_mcp::tools::{DefineReport, MutationChecks, UpdateReport};
+use alang_mcp::tools::{
+    DefineReport, FindReport, LsReport, MutationChecks, UpdateReport, ViewReport,
+};
 use alang_store::{Kind, MemberRef};
 
 /// The line `define`, `find` and `import` print for an item.
@@ -112,6 +114,88 @@ pub fn update_lines(r: &UpdateReport) -> Vec<String> {
     out
 }
 
+/// `view`'s lines (C6 spec §5.2): a `; KIND NAME : TYPE  #HASH8` header (a data type or effect
+/// shows its head instead), the source, then the spec with its checks and locks, a law's checks,
+/// the item's lock, a splice's expansion and the notes marker. Every line that isn't source
+/// begins with `;`.
+pub fn view_lines(r: &ViewReport) -> Vec<String> {
+    let i = &r.view.item;
+    let mut out = vec![match i.kind {
+        Kind::Data => format!("; data {}  #{}", i.type_text, i.hash.short()),
+        // An effect's head already reads `effect NAME`.
+        Kind::Effect => format!("; {}  #{}", i.type_text, i.hash.short()),
+        _ => format!(
+            "; {} {} : {}  #{}",
+            i.kind.as_str(),
+            i.name,
+            i.type_text,
+            i.hash.short()
+        ),
+    }];
+    out.extend(r.view.source.lines().map(str::to_string));
+    if let Some(s) = &r.spec {
+        out.push("; spec".into());
+        out.extend(s.source.lines().map(str::to_string));
+        out.extend(s.checks.iter().map(|c| format!("; {}", check_line(c))));
+        out.extend(
+            s.locks
+                .iter()
+                .map(|(p, l)| format!("; lock {p}: {}", l.state.as_str())),
+        );
+    }
+    if let Some(cs) = &r.law_checks {
+        out.extend(cs.iter().map(|c| format!("; {}", check_line(c))));
+    }
+    if let Some(l) = &r.lock {
+        out.push(format!("; lock {}: {}", i.name, l.state.as_str()));
+    }
+    match &r.expanded {
+        Some(Ok(src)) => {
+            out.push("; expanded".into());
+            out.extend(src.lines().map(str::to_string));
+        }
+        Some(Err(d)) => out.push(format!("; expanded_error {}: {}", d.code, d.message)),
+        None => {}
+    }
+    if let Some(n) = &r.view.notes {
+        out.push(format!("{} (read them with `alang notes`)", n.marker()));
+    }
+    out
+}
+
+/// `ls`'s lines (C6 spec §5.3): each item's line, then `  [CHECK]` for a spec property or law
+/// with a cached status, then `  (notes: N)` when the name has notes.
+pub fn ls_lines(r: &LsReport) -> Vec<String> {
+    r.items
+        .iter()
+        .map(|i| {
+            let mut s = item_line(i);
+            if let Some(c) = r.check.get(&(i.kind, i.name.clone())) {
+                s.push_str(&format!("  [{c}]"));
+            }
+            if i.notes > 0 {
+                s.push_str(&format!("  (notes: {})", i.notes));
+            }
+            s
+        })
+        .collect()
+}
+
+/// `find`'s lines: each item's line; a docs match adds `  notes: #1 #2`, its matching notes.
+pub fn find_lines(r: &FindReport) -> Vec<String> {
+    r.items
+        .iter()
+        .map(|i| {
+            if i.matched_notes.is_empty() {
+                item_line(i)
+            } else {
+                let ids: Vec<String> = i.matched_notes.iter().map(|n| format!("#{n}")).collect();
+                format!("{}  notes: {}", item_line(i), ids.join(" "))
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +258,76 @@ mod tests {
                 "refines geo.l: mapped a, b",
             ]
         );
+    }
+
+    fn item(kind: Kind, name: &str, type_text: &str, notes: u32) -> alang_store::Item {
+        alang_store::Item {
+            kind,
+            name: name.into(),
+            hash: alang_store::Hash([0x1a; 32]),
+            idx: 0,
+            type_text: type_text.into(),
+            notes,
+            matched_notes: vec![],
+        }
+    }
+
+    #[test]
+    fn ls_lines_add_the_check_and_notes() {
+        let r = LsReport {
+            items: vec![
+                item(Kind::Term, "f", "(-> Int Int)", 2),
+                item(Kind::Spec, "f/p", "(-> Int Bool)", 0),
+                item(Kind::Data, "List", "(List a)", 0),
+            ],
+            check: [(
+                (Kind::Spec, "f/p".to_string()),
+                "passed (exhaustive ≤4)".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        assert_eq!(
+            ls_lines(&r),
+            [
+                "f : (-> Int Int)  (notes: 2)",
+                "f/p : (-> Int Bool)  [passed (exhaustive ≤4)]",
+                "(List a)",
+            ]
+        );
+    }
+
+    #[test]
+    fn view_lines_show_the_header_source_and_expansion() {
+        let view = |i| alang_store::Viewed {
+            item: i,
+            source: "(def two (splice 2))".into(),
+            notes: None,
+            spec: None,
+        };
+        let r = ViewReport {
+            view: view(item(Kind::Term, "two", "Int", 0)),
+            spec: None,
+            law_checks: None,
+            lock: None,
+            expanded: Some(Ok("2".into())),
+        };
+        assert_eq!(
+            view_lines(&r),
+            [
+                "; term two : Int  #1a1a1a1a",
+                "(def two (splice 2))",
+                "; expanded",
+                "2",
+            ]
+        );
+        let r = ViewReport {
+            view: view(item(Kind::Effect, "Walk", "effect Walk", 0)),
+            spec: None,
+            law_checks: None,
+            lock: None,
+            expanded: None,
+        };
+        assert_eq!(view_lines(&r)[0], "; effect Walk  #1a1a1a1a");
     }
 }

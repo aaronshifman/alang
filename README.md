@@ -96,9 +96,10 @@ makes `eq`, `compare`, `hash` and `show` see `(g v)` instead of the tree, so two
 same bindings are equal and print as `(map-from-list …)`. f and g are pure definitions in the
 type's namespace (or an `internal` one below it). A type with both options gets a law,
 `T/round-trip` (`(eq (f (g v)) v)`), that `check T` runs. `prove` does not attempt properties
-over opaque inputs, or ones that use `eq`, `compare`, `hash` or `show` at a canonical-via type.
-The debugger's paused frames show a value's representation; a finished run's value is shown
-canonically, as `eval` shows it.
+whose inputs hold an opaque type, or that use `eq`, `compare`, `hash` or `show` at a type holding
+a canonical-via type.
+The debugger's locals and `finish` values show a value's representation; `debug_eval` results
+and a finished run's value are shown canonically, as `eval` shows them.
 
 ## Effects and handlers
 
@@ -186,8 +187,8 @@ Programs can resolve names, open and accept TCP connections, and make HTTP/1.1 r
 the same behaviour in the interpreter and in native builds. Eleven builtins do the socket work;
 the protocols are alang code in std (`std.net` and `std.http`, new in std 0.3.0).
 
-- **Types.** `Conn` and `Listener` are opaque, like `Mutex`: `eq`, `compare`, `hash` and `show`
-  refuse them, and an eval result prints one as `<conn 127.0.0.1:50632 -> 127.0.0.1:8000>`.
+- **Types.** `Conn` and `Listener` are identity-only built-ins, like `Mutex`: `eq`, `compare`, `hash`
+  and `show` refuse them, and an eval result prints one as `<conn 127.0.0.1:50632 -> 127.0.0.1:8000>`.
   Errors are the prelude type `(data NetError (Refused) (Reset) (Unreachable) (HostNotFound)
   (AddrInUse) (NotAllowed) (Closed) (Busy) (NetOther String))`; `NetOther` carries the OS
   message.

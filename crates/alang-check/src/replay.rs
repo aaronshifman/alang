@@ -168,7 +168,26 @@ pub fn replay(
     // to the call's deadline, and a replay has none).
     let config = CheckConfig::default().trial;
     let extra = extra_data(&cx, &tys);
-    let (prog, builders) = Harness::new(cb, &cx, p.member, imp, &extra, &config)?.into_parts();
+    let harness = Harness::new(cb, &cx, p.member, imp, &extra, &config)?;
+    // The input was remembered when the type had another generate-via (a twin now ranks first,
+    // A1.5): check generates it the current way, so the failure is found again there.
+    if let Some(((hash, idx), name)) = harness.unbuildable(&args) {
+        let ty = cb
+            .data_name(&hash, idx)
+            .unwrap_or_else(|_| format!("#{}", hash.short()));
+        return Err(vec![
+            Diagnostic::new(
+                "debug.no_failure",
+                format!(
+                    "`{property}`'s recorded input was built through `{name}`, a generate-via `{ty}` no longer has, so it cannot be replayed"
+                ),
+            )
+            .hint(format!(
+                "`check` `{property}` again: it generates `{ty}` through its current generate-via, and a failure it finds can be replayed"
+            )),
+        ]);
+    }
+    let (prog, builders) = harness.into_parts();
     Ok(Replay {
         prog: Arc::new(prog),
         args,

@@ -201,18 +201,27 @@ impl Harness {
     /// Whether every constructor and generate-via call in `args` is one this harness can
     /// build. A remembered input may name a generate-via the type no longer has.
     pub(crate) fn builds(&self, args: &[Val]) -> bool {
-        fn go(b: &Builders, v: &Val) -> bool {
+        self.unbuildable(args).is_none()
+    }
+
+    /// The first constructor or generate-via call in `args` (its type and name) this harness
+    /// cannot build, or `None`.
+    pub(crate) fn unbuildable<'a>(&self, args: &'a [Val]) -> Option<((Hash, u32), &'a str)> {
+        fn go<'a>(b: &Builders, v: &'a Val) -> Option<((Hash, u32), &'a str)> {
             match v {
-                Val::Array(xs) => xs.iter().all(|x| go(b, x)),
+                Val::Array(xs) => xs.iter().find_map(|x| go(b, x)),
                 Val::Ctor { ty, name, args } => {
                     let key = (*ty, name.clone());
-                    (b.ctors.contains_key(&key) || b.vias.contains_key(&key))
-                        && args.iter().all(|a| go(b, a))
+                    if b.ctors.contains_key(&key) || b.vias.contains_key(&key) {
+                        args.iter().find_map(|a| go(b, a))
+                    } else {
+                        Some((*ty, name.as_str()))
+                    }
                 }
-                _ => true,
+                _ => None,
             }
         }
-        args.iter().all(|a| go(&self.builders, a))
+        args.iter().find_map(|a| go(&self.builders, a))
     }
 
     /// One trial's wall-clock limit (its interpreter config's timeout).

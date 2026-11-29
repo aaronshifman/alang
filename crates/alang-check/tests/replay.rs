@@ -357,3 +357,47 @@ fn an_opaque_input_replays_through_its_generate_via() {
         Stop::Value("false".into())
     );
 }
+
+/// A failure recorded through a generate-via the type no longer has (a twin with another
+/// generate-via now ranks first, A1.5): the input cannot be built, so replay says to check again.
+/// The move drops the record, so it is planted again, as a check racing the move might leave it.
+#[test]
+fn a_failure_through_an_old_generate_via_is_not_replayed() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(namespace m)
+(def mk (fn (n) (Bag n)))
+(def val (fn (x) (match x ((Bag n) n))))
+(data Bag (opaque) (generate-via mk) (Bag Int))",
+    )
+    .unwrap();
+    cb.define("(law small (fn (x) (< (m.val x) 3)))").unwrap();
+    let results = check_all(&mut cb);
+    assert_eq!(results[0].status, Status::Failed, "{results:?}");
+    let law = cb
+        .current_member(alang_store::Kind::Law, "small")
+        .unwrap()
+        .unwrap();
+    let record = cb.check_record(law, None).unwrap().unwrap();
+    assert!(alang_check::replay(&cb, "small", None).is_ok());
+    cb.define(
+        "(namespace a)\n(def mk (fn (n) (Bag (+ n 0))))\n(data Bag (opaque) (generate-via mk) (Bag Int))",
+    )
+    .unwrap();
+    cb.record_check(&record).unwrap();
+    let Err(ds) = alang_check::replay(&cb, "small", None) else {
+        panic!("replayed a stale input")
+    };
+    assert_eq!(ds[0].code, "debug.no_failure", "{ds:?}");
+    assert!(
+        ds[0]
+            .message
+            .contains("built through `m.mk`, a generate-via `a.Bag` no longer has"),
+        "{}",
+        ds[0].message
+    );
+    assert!(
+        ds[0].hint.as_deref().is_some_and(|h| h.contains("check")),
+        "{ds:?}"
+    );
+}

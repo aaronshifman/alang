@@ -4242,7 +4242,7 @@ W rt_p_tcp_accept(int32_t fid, W l) {
 /* At most n bytes; #x"" at EOF. The buffer (up to 1 MiB) is allocated outside the lock and freed
  * before a park, so a parked read holds none; its cleanup frees it on every exit, a cancellation's
  * unwind included. */
-W rt_p_tcp_read(int32_t fid, W c, W n) {
+W rt_p_tcp_read(int32_t fid, W n, W c) {
     yield_point(fid);
     SockO *s = want_sock(fid, c, T_CONN);
     int64_t k = want_size(fid, n);
@@ -4288,7 +4288,7 @@ static void writer_release(WriterGuard *g) {
 /* Sends all of `b`, parking while the buffer is full. The progress is this frame's `off` (plan
  * A15): a write that ends in Busy or Closed reports only the error. It holds the write slot
  * (`writer`) from here until it returns (A14, refined at Task 13). The frame owns `b`. */
-W rt_p_tcp_write(int32_t fid, W c, W b) {
+W rt_p_tcp_write(int32_t fid, W b, W c) {
     yield_point(fid);
     SockO *s = want_sock(fid, c, T_CONN);
     Byt *x = want_bytes(fid, b);

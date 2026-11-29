@@ -377,7 +377,7 @@
     (match (cut b i)
       ((Some (Ok (Pair x rest))) (let ((u (ref-set! rest buf))) (Ok (NetGot x))))
       ((Some (Err _)) (Ok (NetTooLong)))
-      ((None) (match (tcp-read c (size b))
+      ((None) (match (tcp-read (size b) c)
         ((Err e) (Err e))
         ((Ok more) (if (eq (bytes-length more) 0)
                        (Ok (NetEof))
@@ -428,7 +428,7 @@
 ; Reads from c until need more bytes have come or EOF, adding each chunk to acc (last first):
 ; (Pair (Ok true) acc) with enough, (Pair (Ok false) acc) at EOF, (Pair (Err e) acc).
 (def internal.gather (fn (c need acc) (if (<= need 0) (Pair (Ok true) acc)
-  (match (tcp-read c 65536)
+  (match (tcp-read 65536 c)
     ((Err e) (Pair (Err e) acc))
     ((Ok more) (let ((k (bytes-length more)))
       (if (eq k 0) (Pair (Ok false) acc) (internal.gather c (- need k) (Cons more acc)))))))))
@@ -447,7 +447,7 @@
 
 ; ---------------------------------------------------------------- writing, connecting, serving
 
-(def write-string (fn (c s) (tcp-write c (string->bytes s))))
+(def write-string (fn (c s) (tcp-write (string->bytes s) c)))
 
 (def connect-within (fn (ms host port) (timeout ms (fn () (tcp-connect host port)))))
 

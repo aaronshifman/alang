@@ -63,8 +63,8 @@ impl Fx {
 const ECHO: &str = "\
 (def port-of (fn (l) (match (listener-addr l) ((Pair h p) p))))\n\
 (def echo-one (fn (l) (match (tcp-accept l) ((Err e) unit) ((Ok c) (echo-loop c)))))\n\
-(def echo-loop (fn (c) (match (tcp-read c 4096) ((Err e) unit) ((Ok b) (if (eq (bytes-length b) 0) (let ((x (tcp-shutdown c))) unit) (match (tcp-write c b) ((Ok u) (echo-loop c)) ((Err e) unit)))))))\n\
-(def read-all (fn (c acc) (match (tcp-read c 4096) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok acc) (read-all c (bytes-append acc b)))))))\n\
+(def echo-loop (fn (c) (match (tcp-read 4096 c) ((Err e) unit) ((Ok b) (if (eq (bytes-length b) 0) (let ((x (tcp-shutdown c))) unit) (match (tcp-write b c) ((Ok u) (echo-loop c)) ((Err e) unit)))))))\n\
+(def read-all (fn (c acc) (match (tcp-read 4096 c) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok acc) (read-all c (bytes-append acc b)))))))\n\
 (def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))\n";
 
 fn assert_note(notes: &Value, builtin: &str, host: &str) {
@@ -96,7 +96,7 @@ fn loopback_works_without_a_note() {
     let f = fx(false);
     f.ok("define", json!({ "source": ECHO }));
     let r = f.eval(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write c #x\"68656c6c6f\"))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (w (ok (tcp-write #x\"68656c6c6f\" c))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
     );
     assert_eq!(r["value"], "(Ok #x\"68656c6c6f\")", "{r}");
     assert!(r.get("notes").is_none(), "{r}");
@@ -219,7 +219,7 @@ fn connecting_by_name_reaches_a_loopback_listener() {
     let f = fx(false);
     f.ok("define", json!({ "source": ECHO }));
     let r = f.eval(
-        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"localhost\" (port-of l)))) (w (ok (tcp-write c #x\"6869\"))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
+        "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) (t (spawn s (fn () (echo-one l)))) (c (ok (tcp-connect \"localhost\" (port-of l)))) (w (ok (tcp-write #x\"6869\" c))) (h (ok (tcp-shutdown c)))) (read-all c #x\"\"))))",
     );
     assert_eq!(r["value"], "(Ok #x\"6869\")", "{r}");
     assert!(r.get("notes").is_none(), "{r}");

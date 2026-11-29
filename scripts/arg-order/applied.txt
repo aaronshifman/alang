@@ -12,3 +12,5 @@ ref-set!
 append-file
 write-file
 write-file-bytes
+tcp-read
+tcp-write

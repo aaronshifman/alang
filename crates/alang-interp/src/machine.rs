@@ -2119,8 +2119,8 @@ impl Machine<'_, '_, '_> {
                 self.net_result(r)
             }
             TcpRead => {
-                let id = self.sock_of(a[0], false)?;
-                let n = self.read_size(a[1])?;
+                let id = self.sock_of(a[1], false)?;
+                let n = self.read_size(a[0])?;
                 let r = match self.usable_sock(id, Some(Dir::Read))? {
                     Err(e) => Err(e),
                     Ok(s) => match eintr(|| recv(s, n)) {
@@ -2132,14 +2132,14 @@ impl Machine<'_, '_, '_> {
                 self.net_result(r)
             }
             TcpWrite => {
-                let id = self.sock_of(a[0], false)?;
+                let id = self.sock_of(a[1], false)?;
                 let mut off = self.task().write_off.unwrap_or(0);
                 // The write holds the slot from its start until it returns, parked or woken
                 // (plan A14, refined at Task 13): released below, or by `begin_unwind`.
                 if self.usable_sock(id, Some(Dir::Write))?.is_ok() {
                     self.hold_write(id);
                 }
-                let buf = self.bytes(a[1])?;
+                let buf = self.bytes(a[0])?;
                 // Ok(true): all sent; Ok(false): the buffer is full, park. A write that ends
                 // any other way, Closed and Busy included, drops its progress (plan A15).
                 let r = self.usable_sock(id, Some(Dir::Write))?.and_then(|s| {

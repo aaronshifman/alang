@@ -1399,7 +1399,7 @@
 ; "HTTP/1.x" (12 bytes or more), so byte 7 is the x of the first status line, and 48 is "0":
 ; an HTTP/1.0 server. (After skipped 1xx responses it is the first one's version: the same
 ; server, on the same connection.)
-(def internal.receive (fn (c p seen) (match (tcp-read c 4096)
+(def internal.receive (fn (c p seen) (match (tcp-read 4096 c)
   ((Err e) (Err (Pair (Net e) (eq (bytes-length seen) 0))))
   ((Ok b) (let ((eof (eq (bytes-length b) 0)) (s2 (if (< (bytes-length seen) 8) (let ((x (bytes-append seen b))) (bytes-slice 0 (min 8 (bytes-length x)) x)) seen)))
     (if (if eof (eq (bytes-length seen) 0) false) (Err (Pair (Net (Reset)) true))
@@ -1412,7 +1412,7 @@
 ; Sends req on c and reads the response (the parser bounded by max-body mx). A request that
 ; asked for Connection: close does not leave its connection to the pool.
 (def internal.exchange (fn (c req mx) (match req ((HttpRequest m _ hs _)
-  (match (tcp-write c (print-request req))
+  (match (tcp-write (print-request req) c)
     ((Err e) (Err (Pair (Net e) true)))
     ((Ok _) (match (internal.receive c (response-parser m mx) #x"")
       ((Ok (Pair r keep)) (Ok (Pair r (if keep (not (internal.connection-has hs "close")) false))))

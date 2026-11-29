@@ -218,7 +218,7 @@ and closes the connection when the handler returns:
 (use std.net)
 ; Echoes each line back until the client closes or sends a line over 1024 bytes.
 (def echo-lines (fn (r c) (match (reader-line-max r 1024)
-  ((Ok (NetGot line)) (match (tcp-write c (bytes-append line #x"0a"))
+  ((Ok (NetGot line)) (match (tcp-write (bytes-append line #x"0a") c)
     ((Ok u) (echo-lines r c))
     ((Err e) unit)))
   (_ unit))))

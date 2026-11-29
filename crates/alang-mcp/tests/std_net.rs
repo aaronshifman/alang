@@ -42,7 +42,7 @@ fn value(c: &Codebase, src: &str, seed: u64) -> String {
 /// A line-echo handler for `serve`: each line it reads comes back with a `\n`, until EOF.
 const ECHO: &str = "(namespace t) (use std.net)
 (def echo-lines (fn (r c) (match (reader-line r)
-  ((Ok (Some l)) (match (tcp-write c (bytes-append l #x\"0a\"))
+  ((Ok (Some l)) (match (tcp-write (bytes-append l #x\"0a\") c)
     ((Ok _) (echo-lines r c))
     ((Err _) unit)))
   (_ unit))))

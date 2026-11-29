@@ -113,12 +113,12 @@ const ORDER: &[(&str, &str, &str)] = &[
     (
         "tcp-read",
         "subject-last",
-        "(-> Conn Int (! [io exn] (Result Bytes NetError)))",
+        "(-> Int Conn (! [io exn] (Result Bytes NetError)))",
     ),
     (
         "tcp-write",
         "subject-last",
-        "(-> Conn Bytes (! [io exn] (Result Unit NetError)))",
+        "(-> Bytes Conn (! [io exn] (Result Unit NetError)))",
     ),
     (
         "spawn",

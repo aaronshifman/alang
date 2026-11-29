@@ -1,4 +1,4 @@
-## #1 2026-11-25T00:00:00Z @6a8cdfdd1817bbc0f48aed3f44eaabb456fe9f939cdaa9e34f410b58c0a74972.0
+## #1 2026-11-25T00:00:00Z @095eedc7ae0f7b2790fbcb89b5f6cd0d6a7d9c712d07f1a6ff0b3d7456f33c61.0
 io-shell: tcp-connect, tcp-write, tcp-read (4096 bytes at a time) and tcp-close, with the client's pool under with-mutex (a connection is taken out of the mutex and put back under it; the io happens outside it). (request client r) sends r and gives (Ok response) or (Err e).
 - Checks first: a request internal.check-request refuses (a method or header name that is not an RFC 9110 token, a header value with a control char, a url whose host, port, path or query could not be sent as they are) is (Err (BadRequest why)), before any connection is opened or anything is sent.
 - Connections: it takes the newest idle connection the pool holds for the url's host:port, or opens one with tcp-connect ((Err (Net e)) when that fails). It writes print-request's bytes and feeds tcp-read's chunks to a response-parser for r's method with the client's max-body.

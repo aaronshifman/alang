@@ -174,11 +174,11 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ),
     (
         "tcp-read",
-        "(-> Conn Int (! [io exn] (Result Bytes NetError)))",
+        "(-> Int Conn (! [io exn] (Result Bytes NetError)))",
     ),
     (
         "tcp-write",
-        "(-> Conn Bytes (! [io exn] (Result Unit NetError)))",
+        "(-> Bytes Conn (! [io exn] (Result Unit NetError)))",
     ),
     (
         "tcp-shutdown",

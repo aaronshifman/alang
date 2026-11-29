@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @dee35597c0592ab1c293fbe87047089763405e1825932bdaec2ca6afc206a1ed.0
+## #1 2026-11-25T00:00:00Z @e77b05eea8434f0ca86c401f8578b1995934b1e9b77fff81ccffbf0688a25760.0
 io-shell: url-parse, then request with (HttpRequest "GET" url (Nil) #x""): tcp-connect, tcp-write, tcp-read and tcp-close as request uses them. A URL url-parse refuses is its error ((Err (BadUrl)), or (Err (UnsupportedScheme)) for https), before anything is sent. Everything else (pooling, the retry, redirects, errors, div) is request's.

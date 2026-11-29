@@ -24,15 +24,18 @@ pub enum Verdict {
     Loop,
 }
 
-/// The most symlinks followed through dangling links, as the OS's ELOOP limit.
+/// The most symlinks followed through dangling links, matching Linux's ELOOP limit.
 pub const MAX_HOPS: usize = 40;
 
+/// Built once per MCP session; `cwd` is the virtual cwd that the `cwd` builtin returns.
 #[derive(Debug)]
 pub struct Sandbox {
     root: PathBuf,
     cwd: PathBuf,
     /// Canonical paths of the files no write may touch, and their (dev, inode) when they exist.
+    #[allow(dead_code)] // read by check_write from Task 5
     protected: Vec<PathBuf>,
+    #[allow(dead_code)] // read by check_write from Task 5
     protected_ids: Vec<(u64, u64)>,
 }
 
@@ -55,10 +58,12 @@ impl Sandbox {
         })
     }
 
+    /// The canonical root every resolved path lies under.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// The canonical virtual cwd (the process cwd if inside the root, else the root).
     pub fn cwd(&self) -> &Path {
         &self.cwd
     }
@@ -69,9 +74,16 @@ impl Sandbox {
         if path.is_empty() || path.contains('\0') {
             return Ok(PathBuf::from(path));
         }
-        let target = self.resolve_from(self.cwd.join(path), 0)?;
+        let mut target = self.resolve_from(self.cwd.join(path), 0)?;
         if access == Access::Write {
             self.check_write(&target)?;
+        }
+        // Path components drop a trailing `/` or `/.`; keep it so the OS fails `new/` (create)
+        // and `file/` (ENOTDIR) with its own error, while an existing directory still works.
+        if (path.ends_with('/') || path.ends_with("/."))
+            && !target.as_os_str().as_encoded_bytes().ends_with(b"/")
+        {
+            target.push("");
         }
         Ok(target)
     }
@@ -85,6 +97,9 @@ impl Sandbox {
         let canon = loop {
             match prefix.canonicalize() {
                 Ok(c) => break c,
+                // Popping on any error, not only NotFound, is needed for ELOOP, and is safe
+                // for ENOTDIR/EACCES: containment is still checked afterward (a
+                // non-searchable directory then reports NotFound rather than EACCES).
                 Err(_) => match (prefix.file_name(), prefix.parent()) {
                     (Some(n), Some(p)) => {
                         rest.push(n.to_os_string());
@@ -92,7 +107,8 @@ impl Sandbox {
                     }
                     // A missing directory followed by `..` (`nodir/../x`): the OS says NotFound.
                     (None, Some(_)) => return Err(Verdict::NotFound),
-                    // The filesystem root itself missing.
+                    // The filesystem root itself missing; unreachable in practice (`/` always
+                    // canonicalises).
                     _ => return Err(Verdict::Outside),
                 },
             }
@@ -121,8 +137,6 @@ impl Sandbox {
 
     /// Task 5 fills this in.
     fn check_write(&self, _target: &Path) -> Result<(), Verdict> {
-        // Reference the protected set so it is not dead code until Task 5 uses it.
-        let _ = (&self.protected, &self.protected_ids);
         Ok(())
     }
 }
@@ -152,14 +166,30 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    fn tree(tag: &str) -> (PathBuf, PathBuf) {
+    /// Removes the temp tree when dropped (at the end of the test).
+    struct Guard(PathBuf);
+
+    impl std::ops::Deref for Guard {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tree(tag: &str) -> (Guard, PathBuf) {
         let base = std::env::temp_dir().join(format!("alang-sbx-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("proj");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("a.txt"), "a").unwrap();
         std::fs::write(base.join("secret.txt"), "s").unwrap();
-        (base, root)
+        (Guard(base), root)
     }
 
     fn sbx(root: &Path) -> Sandbox {
@@ -213,6 +243,57 @@ mod tests {
             s.resolve("dangling-in", Access::Write),
             Ok(canon.join("new.txt"))
         );
+    }
+
+    #[test]
+    fn dangling_and_linked_escapes_are_refused() {
+        let (b, root) = tree("esc");
+        symlink("../missing.txt", root.join("climb")).unwrap();
+        symlink(&*b, root.join("dirlink")).unwrap();
+        symlink("new2.txt", root.join("newrel")).unwrap();
+        let s = sbx(&root);
+        let canon = root.canonicalize().unwrap();
+        assert_eq!(s.resolve("climb", Access::Write), Err(Verdict::Outside));
+        assert_eq!(
+            s.resolve("dirlink/new.txt", Access::Write),
+            Err(Verdict::Outside)
+        );
+        assert_eq!(
+            s.resolve("newrel", Access::Write),
+            Ok(canon.join("new2.txt"))
+        );
+    }
+
+    #[test]
+    fn a_root_reached_through_a_symlink_is_canonical() {
+        let (b, root) = tree("rootlink");
+        let link = b.join("rootlink");
+        symlink(&root, &link).unwrap();
+        let s = Sandbox::new(&link, &link, &[]).unwrap();
+        let canon = root.canonicalize().unwrap();
+        assert_eq!(s.resolve("a.txt", Access::Read), Ok(canon.join("a.txt")));
+        assert_eq!(
+            s.resolve("../secret.txt", Access::Read),
+            Err(Verdict::Outside)
+        );
+    }
+
+    #[test]
+    fn a_trailing_slash_is_kept() {
+        let (_b, root) = tree("slash");
+        let s = sbx(&root);
+        let p = s.resolve("new/", Access::Write).unwrap();
+        assert!(p.to_str().unwrap().ends_with('/'));
+        assert!(std::fs::File::create(&p).is_err());
+        let p = s.resolve("a.txt/", Access::Read).unwrap();
+        assert!(p.to_str().unwrap().ends_with('/'));
+        assert!(std::fs::read(&p).is_err());
+        let p = s.resolve("a.txt/.", Access::Read).unwrap();
+        assert!(std::fs::read(&p).is_err());
+        let p = s.resolve("sub/", Access::Read).unwrap();
+        assert!(std::fs::read_dir(&p).is_ok());
+        let p = s.resolve("sub/.", Access::Read).unwrap();
+        assert!(std::fs::read_dir(&p).is_ok());
     }
 
     #[test]

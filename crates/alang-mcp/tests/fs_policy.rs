@@ -437,3 +437,61 @@ fn a_debug_session_stays_redacted_once_it_read_an_env_var() {
     );
     assert_eq!(lines_of(&lines, "eval")[0]["result"]["value"], "3", "{log}");
 }
+
+fn outside_path() -> PathBuf {
+    std::env::temp_dir().join(format!("alang-f1-out-{}", std::process::id()))
+}
+
+#[test]
+fn build_output_must_be_under_the_image_directory() {
+    let f = fx(false);
+    f.ok(
+        "define",
+        json!({ "source": "(def main (fn () (println \"hi\")))" }),
+    );
+    let outside = outside_path();
+    let ds = f
+        .call(
+            "build",
+            json!({ "main": "main", "output": outside.display().to_string() }),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "build.bad_output");
+    assert!(
+        ds[0].message.contains("outside the codebase's directory"),
+        "{ds:#?}"
+    );
+    assert!(ds[0].hint.as_deref().unwrap().contains("--allow-fs"));
+    assert!(!outside.exists());
+    if alang_llvm::find_clang().is_none() {
+        eprintln!("warning: clang not found; skipping the build half");
+        return;
+    }
+    let r = f.ok("build", json!({ "main": "main", "output": "hi-bin" }));
+    assert!(r["binary"].as_str().unwrap().ends_with("hi-bin"));
+}
+
+#[test]
+fn allow_fs_builds_outside_but_never_onto_the_image() {
+    let f = fx(true);
+    f.ok(
+        "define",
+        json!({ "source": "(def main (fn () (println \"hi\")))" }),
+    );
+    let ds = f
+        .call("build", json!({ "main": "main", "output": "code.db" }))
+        .unwrap_err();
+    assert_eq!(ds[0].code, "build.bad_output");
+    assert!(ds[0].message.contains("belongs to the codebase"), "{ds:#?}");
+    if alang_llvm::find_clang().is_none() {
+        eprintln!("warning: clang not found; skipping the build half");
+        return;
+    }
+    let outside = outside_path().with_extension("allowed");
+    let r = f.ok(
+        "build",
+        json!({ "main": "main", "output": outside.display().to_string() }),
+    );
+    assert!(r["binary"].as_str().unwrap().ends_with("allowed"));
+    let _ = std::fs::remove_file(outside);
+}

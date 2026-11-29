@@ -1517,21 +1517,24 @@ pub(crate) fn protected_files(codebase: &Path) -> Vec<PathBuf> {
     protected
 }
 
+/// The `build.bad_output` diagnostic: cannot write the executable to `output` because `why`.
+fn bad_output(output: &Path, why: &str) -> Vec<Diagnostic> {
+    one(Diagnostic::new(
+        "build.bad_output",
+        format!(
+            "cannot write the executable to `{}`: {why}",
+            output.display()
+        ),
+    )
+    .hint("choose a new file name for the executable"))
+}
+
 /// Checks that `output` (as given, relative to the current directory) is somewhere a build may
 /// write: not empty, not an existing directory, and not the codebase file at `codebase`, its
 /// SQLite `-wal`, `-shm` or `-journal` files, or the image's interaction log
 /// (`<image>.interactions.jsonl`) next to it. Fails with `build.bad_output`.
 pub fn check_output(codebase: &Path, output: &Path) -> Result<(), Vec<Diagnostic>> {
-    let bad = |why: &str| {
-        Err(one(Diagnostic::new(
-            "build.bad_output",
-            format!(
-                "cannot write the executable to `{}`: {why}",
-                output.display()
-            ),
-        )
-        .hint("choose a new file name for the executable")))
-    };
+    let bad = |why: &str| Err(bad_output(output, why));
     if output.as_os_str().is_empty() {
         return bad("the path is empty");
     }
@@ -1557,6 +1560,30 @@ pub fn build(st: &mut State, p: BuildParams) -> Reply {
         ))
     })?;
     check_output(&st.path, &out)?;
+    if let FsPolicy::Confined(sb) = &st.fs
+        && sb.confines()
+    {
+        use alang_interp::sandbox::{Access, Verdict};
+        // `out` is absolute and is the path build writes; a non-UTF-8 one cannot be checked
+        // faithfully, so it is refused as outside.
+        let verdict = match out.to_str() {
+            Some(text) => sb.resolve(text, Access::Write).err(),
+            None => Some(Verdict::Outside),
+        };
+        if let Some(v) = verdict {
+            return Err(match v {
+                Verdict::Outside => bad_output(&out, "it is outside the codebase's directory")
+                    .into_iter()
+                    .map(|d| {
+                        d.hint("start the server with `alang serve --allow-fs` to build elsewhere")
+                    })
+                    .collect(),
+                Verdict::Protected => bad_output(&out, "that file belongs to the codebase"),
+                Verdict::NotFound => bad_output(&out, "its directory does not exist"),
+                Verdict::Loop => bad_output(&out, "it goes through too many symbolic links"),
+            });
+        }
+    }
     let built = alang_llvm::build_with(&st.cb, &p.main, &out, &mut st.cache)?;
     Ok(json!({ "binary": built.binary.to_string_lossy() }))
 }

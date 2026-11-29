@@ -420,7 +420,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Compile a definition of type (-> Unit Unit) and everything it uses into a native executable; it may not leave a declared effect unhandled (`type.unhandled_effect`). Top-level splices are expanded first; a `quote` reachable at runtime is a `build.*` error. The output may not be a directory, the codebase file or its siblings, or the interaction log (`build.bad_output`). Result: {\"binary\": absolute path}.", one_at_a_time!()),
+        description = concat!("Compile a definition of type (-> Unit Unit) and everything it uses into a native executable; it may not leave a declared effect unhandled (`type.unhandled_effect`). Top-level splices are expanded first; a `quote` reachable at runtime is a `build.*` error. The output may not be a directory, the codebase file or its siblings, the interaction log, or, unless `--allow-fs`, a path outside the codebase's directory (`build.bad_output`). Result: {\"binary\": absolute path}.", one_at_a_time!()),
         input_schema = schema::<tools::BuildParams>()
     )]
     async fn build(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

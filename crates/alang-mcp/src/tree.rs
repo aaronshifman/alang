@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use alang_store::{Bundle, Hash, Kind, Manifest, MemberRef, Note, NoteSet, Source};
 use alang_syntax::{Diagnostic, Form, TopLevel, parse_batch, qualify};
 
-/// The marker file that identifies an export directory, and its contents (format version 1).
+/// The marker file that identifies an export directory, and its contents (format version 2).
 pub const MARKER: &str = ".alang-export";
-pub const MARKER_TEXT: &str = "alang-export 1\n";
+pub const MARKER_TEXT: &str = "alang-export 2\n";
+/// Trees written before S1 (argument order, image format 5): their sources call builtins and std
+/// in the old order, so they are refused until a person has rewritten them.
+const MARKER_BEFORE_S1: &str = "alang-export 1\n";
 
 pub fn kind_dir(kind: Kind) -> &'static str {
     match kind {
@@ -644,6 +647,24 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
     let marker = dir.join(MARKER);
     match std::fs::read_to_string(&marker) {
         Ok(t) if t == MARKER_TEXT => {}
+        Ok(t) if t == MARKER_BEFORE_S1 => {
+            return Err(vec![
+                Diagnostic::new(
+                    "import.needs_rewrite",
+                    format!(
+                        "`{}` was exported by an alang from before S1, which changed argument \
+                         order: its sources call builtins and std in the old order",
+                        dir.display()
+                    ),
+                )
+                .hint(
+                    "edit its sources to the new order (an operation takes the value it works \
+                     on last: (take n xs), (map-put k v m), (send v ch), (write-file text path)), \
+                     then change the first line of its .alang-export to `alang-export 2` and \
+                     import again",
+                ),
+            ]);
+        }
         _ => {
             return Err(vec![
                 Diagnostic::new(
@@ -1230,6 +1251,26 @@ mod tests {
         );
         assert_eq!(back[2].source, "(def list.length 0)\n");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tree_exported_before_s1_needs_a_rewrite() {
+        let d = std::env::temp_dir().join(format!("alang-export-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("terms")).unwrap();
+        std::fs::write(d.join(MARKER), "alang-export 1\n").unwrap();
+        std::fs::write(d.join("terms/f.al"), "(def f (fn (xs) (take xs 1)))\n").unwrap();
+        let e = read_tree(&d).unwrap_err();
+        assert_eq!(e[0].code, "import.needs_rewrite", "{e:?}");
+        assert!(e[0].message.contains("argument order"), "{}", e[0].message);
+        let h = e[0].hint.as_deref().unwrap();
+        assert!(h.contains("alang-export 2"), "{h}");
+        assert!(h.contains("(take n xs)"), "{h}");
+        // After the edit and the marker change, it reads.
+        std::fs::write(d.join(MARKER), "alang-export 2\n").unwrap();
+        std::fs::write(d.join("terms/f.al"), "(def f (fn (xs) (take 1 xs)))\n").unwrap();
+        assert_eq!(read_tree(&d).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

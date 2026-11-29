@@ -732,7 +732,7 @@ fn import_rejects_a_header_that_does_not_match_the_path() {
     let dir = temp_dir("ns-mismatch");
     let tree = dir.join("tree");
     std::fs::create_dir_all(tree.join("terms/geo")).unwrap();
-    std::fs::write(tree.join(".alang-export"), "alang-export 1\n").unwrap();
+    std::fs::write(tree.join(".alang-export"), "alang-export 2\n").unwrap();
     std::fs::write(
         tree.join("terms/geo/area.al"),
         "(namespace other)\n(def area 1)\n",
@@ -764,7 +764,7 @@ fn import_files(dir: &Path, files: &[(&str, &str)]) -> (Output, PathBuf) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
     }
-    std::fs::write(tree.join(".alang-export"), "alang-export 1\n").unwrap();
+    std::fs::write(tree.join(".alang-export"), "alang-export 2\n").unwrap();
     let db = dir.join("c.db");
     let o = alang(&[
         "import",

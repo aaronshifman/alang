@@ -99,24 +99,44 @@ pub(crate) fn revalidate_users(conn: &Connection, term: &str) -> DbResult<Option
     Ok(None)
 }
 
-/// After an update of the data types `types` and its propagation: the first problem with the
-/// data options it leaves. A via function of any current type that went to `todo` is one: its
-/// name still points at a version typed at the old types, or it no longer suits its type (a
-/// canonical view that now cycles). Otherwise, the updated types' options (under every name
-/// each is known by), checked against their via functions as they moved.
-pub(crate) fn revalidate_updated(
+/// After a propagation whose names include the data types `moved` (each the first time, with
+/// the member it replaced), the first problem with the data options it leaves; nothing when no
+/// data type moved. A via function of any current type that went to `todo` is one: its name
+/// still points at a version typed at the old types, or it no longer suits its type (a
+/// canonical view that now cycles). Otherwise, each moved type's options (under every name it
+/// is known by), checked against its via functions as they moved.
+pub(crate) fn revalidate_moved(
     conn: &Connection,
-    types: &[&str],
+    moved: &[crate::codebase::Moved],
     todo: &[crate::codebase::TodoItem],
 ) -> DbResult<()> {
+    let mut data: Vec<(&str, Option<MemberRef>)> = Vec::new();
+    for m in moved.iter().filter(|m| m.kind == Kind::Data) {
+        if !m.name.contains('#') && !data.iter().any(|(n, _)| *n == m.name) {
+            data.push((&m.name, m.old));
+        }
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+    let updated = data
+        .iter()
+        .map(|(n, _)| *n)
+        .collect::<Vec<_>>()
+        .join("`, `");
+    let rel_of = |key: &str, f: &'_ str| -> String {
+        crate::libs::relative(namespace_of(key), f)
+            .unwrap_or(f)
+            .to_string()
+    };
+    // The steps to change a moved type `key` and its via function `f` together.
     let three_steps = |key: &str, role: ViaRole, f: &str| {
         let option = role.option();
-        let rel = crate::libs::relative(namespace_of(key), f).unwrap_or(f);
+        let rel = rel_of(key, f);
         format!(
             "to change `{key}` and `{f}` together, update `{key}` without `({option} {rel})` first, then update `{f}` against the new `{key}`, then update `{key}` to name it again"
         )
     };
-    let updated = types.join("`, `");
     for t in todo.iter().filter(|t| t.kind == Kind::Term) {
         let Some((key, _, role)) = users(conn, &t.name)?.into_iter().next() else {
             continue;
@@ -128,6 +148,7 @@ pub(crate) fn revalidate_updated(
             .strip_prefix(code)
             .and_then(|r| r.strip_prefix(": "))
             .unwrap_or(&t.reason);
+        let steps = three_steps(&key, role, f);
         return Err(Diagnostic::new(
             code,
             format!(
@@ -137,8 +158,7 @@ pub(crate) fn revalidate_updated(
         )
         .at_path(&AstPath::root(key.clone()).child(role.option()))
         .hint(format!(
-            "change the update so that `{f}` still checks, or {}",
-            three_steps(&key, role, f)
+            "change the update so that `{f}` still checks, or {steps}"
         )));
     }
     let view = load_view(conn, &[])?;
@@ -146,27 +166,32 @@ pub(crate) fn revalidate_updated(
         let alang_types::TypeInfo::Data(d) = info else {
             continue;
         };
-        if !types.contains(&key.as_str()) && !types.contains(&d.name.as_str()) {
+        let Some(_) = data
+            .iter()
+            .find(|(n, _)| *n == key.as_str())
+            .or_else(|| data.iter().find(|(n, _)| *n == d.name.as_str()))
+        else {
             continue;
-        }
+        };
         let at = |r: ViaRole| AstPath::root(key.clone()).child(r.option());
-        if let Some(e) = check_via(&view.env, d, key, &at).into_iter().next() {
-            let role = if e
-                .path
-                .as_deref()
-                .is_some_and(|p| p.ends_with("generate-via"))
-            {
-                ViaRole::Generate
-            } else {
-                ViaRole::Canonical
-            };
-            let f = role.function_for(d, key).unwrap_or_default();
-            let hint = match e.hint.as_deref() {
-                Some(h) => format!("{h}; {}", three_steps(key, role, &f)),
-                None => three_steps(key, role, &f),
-            };
-            return Err(e.hint(hint));
-        }
+        let Some(e) = check_via(&view.env, d, key, &at).into_iter().next() else {
+            continue;
+        };
+        let role = if e
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("generate-via"))
+        {
+            ViaRole::Generate
+        } else {
+            ViaRole::Canonical
+        };
+        let f = role.function_for(d, key).unwrap_or_default();
+        let hint = match e.hint.as_deref() {
+            Some(h) => format!("{h}; {}", three_steps(key, role, &f)),
+            None => three_steps(key, role, &f),
+        };
+        return Err(e.hint(hint));
     }
     Ok(())
 }

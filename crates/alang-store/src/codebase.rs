@@ -384,7 +384,7 @@ fn prepare_assuming(conn: &Connection, forms: Vec<TopLevel>, assumed: &[String])
 
 /// `prepare` for an update of data types: their options are not checked here, since their
 /// stored via functions are still typed at the old types. The update checks them once
-/// propagation has moved the functions (`via::revalidate_updated`).
+/// propagation has moved the functions (`via::revalidate_moved`).
 fn prepare_data_update(conn: &Connection, forms: Vec<TopLevel>) -> Res<Prepared> {
     prepare_via(conn, forms, &[], true)
 }
@@ -1273,7 +1273,14 @@ fn propagate_from(
             } else {
                 (group_names, forms)
             };
-            match prepare(conn, forms) {
+            // A data type's via functions move after it, so its options are checked once
+            // propagation is done (`via::revalidate_moved`).
+            let prepared = if kind == Kind::Data {
+                prepare_data_update(conn, forms)
+            } else {
+                prepare(conn, forms)
+            };
+            match prepared {
                 Err(ds) => {
                     if let Some(d) = ds.iter().find(|d| d.code == "internal") {
                         return Err(d.clone());
@@ -1342,7 +1349,9 @@ fn propagate_from(
             }
         }
     }
-    Ok(())
+    // Every moved data type's options, against its via functions as they moved (A1.4); an
+    // invalid result refuses the whole operation.
+    crate::via::revalidate_moved(conn, moved, todo)
 }
 
 /// Names and the members they are bound to.
@@ -2316,18 +2325,8 @@ impl Codebase {
             .into_iter()
             .map(|l| l.mount)
             .collect();
+        // Propagation re-validates the options of every data type that moved, this one too.
         propagate(&tx, &mut moved, &mut todo, cap, &frozen).map_err(one)?;
-        // The updated types' options, against their via functions as propagation moved them
-        // (A1.4); an invalid result refuses the update.
-        if kind == Kind::Data {
-            let types: Vec<&str> = p
-                .batch
-                .data_names
-                .iter()
-                .map(|(n, ..)| n.as_str())
-                .collect();
-            crate::via::revalidate_updated(&tx, &types, &todo).map_err(one)?;
-        }
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(Updated {
             moved: merge_moves(moved),

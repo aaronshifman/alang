@@ -905,3 +905,26 @@ fn a_data_update_that_closes_a_canonical_cycle_is_refused() {
     assert!(c.view("U").unwrap().source.contains("(data U (U Int))"));
     assert!(c.todo().unwrap().is_empty());
 }
+
+/// A type with via options that moves because a type it holds was updated keeps them: its via
+/// functions move after it (A1.4).
+#[test]
+fn a_type_moved_by_propagation_keeps_its_via_options() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(data T (T Int))
+(def v-n (fn (v) (match v ((V t) t))))
+(data V (canonical-via v-n) (V T))",
+    )
+    .unwrap();
+    let v = c.current_member(Kind::Data, "V").unwrap();
+    let u = c
+        .update("T", "(data T (T Int) (T2 Bool))")
+        .unwrap_or_else(|ds| panic!("{ds:?}"));
+    assert!(u.todo.is_empty(), "{u:?}");
+    assert!(u.moved.iter().any(|m| m.name == "V"), "{u:?}");
+    assert!(u.moved.iter().any(|m| m.name == "v-n"), "{u:?}");
+    assert_ne!(c.current_member(Kind::Data, "V").unwrap(), v);
+    let env = c.env().unwrap();
+    assert_eq!(env.data("V").unwrap().canonical_via.as_deref(), Some("v-n"));
+}

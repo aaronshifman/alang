@@ -77,8 +77,11 @@ pub struct Defined {
 }
 
 /// Whether `ann` (as written) leaves out `!` on an arrow whose result in `actual` (the stored
-/// type) has a non-empty row: the row came from inference (Q1). Shapes that differ compare
-/// false (the stored type may print an arrow another way): no mark.
+/// type) has a non-empty row: the row came from inference (Q1). A row that is only a row
+/// variable (no labels, a tail) doesn't count: that is effect polymorphism, not a concrete
+/// effect. Shapes that differ compare false (the stored type may print an arrow another way):
+/// no mark. A known miss: a curried annotation like `(-> Int (-> Int Int))` stored uncurried
+/// as `(-> Int Int (! [exn] Int))` differs in shape, so it isn't marked.
 fn row_widened(ann: &SType, actual: &SType) -> bool {
     use SType::*;
     fn strip(t: &SType) -> &SType {
@@ -3052,6 +3055,10 @@ mod tests {
         assert!(!row_widened(
             &t("(forall (a) (-> a a))"),
             &t("(forall (a) (-> a a))")
+        ));
+        assert!(!row_widened(
+            &t("(-> (-> Int Int) Int)"),
+            &t("(forall (e) (-> (-> Int (! e Int)) (! e Int)))")
         ));
     }
 

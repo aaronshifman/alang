@@ -282,6 +282,15 @@ fn prim_sym(p: alang_lower::Prim) -> String {
 /// body is scanned, not the helpers it calls.
 #[test]
 fn primitives_without_landing_pads_cannot_raise() {
+    // The structural builtins call canonical-via functions, which may fault (L1 A5).
+    for prim in [
+        alang_lower::Prim::Eq,
+        alang_lower::Prim::Compare,
+        alang_lower::Prim::Hash,
+        alang_lower::Prim::Show,
+    ] {
+        assert!(prim.may_unwind(), "{prim:?} needs a landing pad");
+    }
     let rt = alang_llvm::RUNTIME_C;
     for (name, prim, _) in alang_lower::PRIMS {
         if prim.may_unwind() {

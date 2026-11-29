@@ -159,8 +159,13 @@ static void sock_destroy(SockO *s);
 /* ---- tables the compiler emits -------------------------------------------------------- */
 /* ALANG_FMT_TEST builds the runtime without a program, for tests/native.rs's `fmt_float` driver
  * and the C programs in tests/rt: the tables are empty and `main` is left out. */
+/* A canonical function's C-callable wrapper (L1 A6): its value on an owned word. */
+typedef W (*CanonFn)(W);
 #ifdef ALANG_FMT_TEST
 static const char *const alang_ctor_names[1];
+static const CanonFn alang_ctor_canon[1];
+static const char *const alang_ctor_via[1];
+static const int64_t alang_canon_count = 0;
 static const int32_t alang_prelude_ctors[22];
 static const int64_t alang_fun_count = 0;
 static const char *const alang_fun_defs[1];
@@ -181,6 +186,11 @@ W alang_apply_at(int32_t fid, W c, W a);
 extern const char *const alang_ctor_names[];
 extern const int32_t alang_ctor_arity[];
 extern const int64_t alang_ctor_count;
+/* Per constructor: its type's canonical function (or NULL), and the relative name of its
+ * generate-via function that `show` prints (or NULL) (L1 A6, A7). */
+extern const CanonFn alang_ctor_canon[];
+extern const char *const alang_ctor_via[];
+extern const int64_t alang_canon_count; /* 0: the walks are structural */
 extern const int32_t alang_prelude_ctors[];
 extern const char *const alang_fun_defs[];
 extern const int64_t alang_fun_count;
@@ -1029,6 +1039,7 @@ struct Task {
     _Atomic int cancel;    /* cancellation requested (spec 6.1) */
     _Atomic int permit;    /* a wake arrived: the next park returns at once (plan B6) */
     _Atomic int parked;    /* switched out in park, and nobody has queued it yet */
+    int32_t canon_depth;   /* canonical calls running one inside another (L1 A6; in padding) */
     size_t tpos;           /* 1 + its armed timer's index in the timer heap, or 0 (under tlock) */
     Lock rlock;            /* guards `receiving` for leave_channel */
     W receiving;           /* the channel it is registered on as a receiver, or 0 */
@@ -4520,9 +4531,62 @@ static int64_t total_key(double x) {
     return i ^ (int64_t)(((uint64_t)(i >> 63)) >> 1);
 }
 #define SIGN(x, y) ((x) < (y) ? -1 : (x) > (y) ? 1 : 0)
+
+/* ---- canonical-via (L1 A6): the walks see a canonical type's values through its function -- */
+/* w's canonical function, when w is a constructor of a canonical type (its tag in *tag). */
+static CanonFn canon_of(W w, uint32_t *tag) {
+    if (IS_PTR(w)) {
+        if (HDR(w)->tag >= T_STR) return NULL;
+        *tag = HDR(w)->tag;
+    } else if (!IS_INT(w) && imm_kind(w) == K_CTOR) *tag = (uint32_t)imm_payload(w);
+    else return NULL;
+    return alang_ctor_canon[*tag];
+}
+#define MAX_CANON_DEPTH 64
+typedef struct { Task *t; } DepthGuard;
+static void depth_unwind(DepthGuard *g) { g->t->canon_depth--; }
+/* f's value (owned) on a borrowed w, run on the current task's fiber. A fault inside unwinds
+ * through here (and the walk that called it), which restores the depth. More than
+ * MAX_CANON_DEPTH calls inside one another is the interpreter's stack overflow. The caller
+ * re-fetches thr() afterwards: alang code ran in between (A14). */
+static W call_canon(int32_t fid, CanonFn f, W w) {
+    Task *me = cur_task();
+    if (!me) INTERNAL(fid, "a canonical function ran outside a task");
+    if (me->canon_depth >= MAX_CANON_DEPTH)
+        rt_fault(fid, "eval.stack_overflow", "canonical functions run more than %d deep, one inside another",
+                 MAX_CANON_DEPTH);
+    me->canon_depth++;
+    DepthGuard g __attribute__((cleanup(depth_unwind))) = { me };
+    rt_inc(w);
+    return f(w);
+}
+/* The canonical values a walk holds until it ends, by return or by unwinding. */
+typedef struct { W *v; size_t n, cap; } Held;
+static void held_push(int32_t fid, Held *h, W w) {
+    if (h->n == h->cap) {
+        h->cap = h->cap ? h->cap * 2 : 16;
+        h->v = realloc(h->v, h->cap * sizeof(W));
+        if (!h->v) OOM(fid);
+    }
+    h->v[h->n++] = w;
+}
+static void held_release(Held *h) {
+    for (size_t i = 0; i < h->n; i++) rt_dec(h->v[i]);
+    free(h->v);
+}
+
+/* compare_words' state for its cleanup: the stack's base is restored however it ends. Once it
+ * has called alang code, the thread is fetched again (A14). */
+typedef struct { Thr *t; size_t base; int called; Held held; } CmpGuard;
+static void cmp_unwind(CmpGuard *g) {
+    (g->called ? thr() : g->t)->csp = g->base;
+    held_release(&g->held);
+}
 static int compare_words(int32_t fid, W a0, W b0) {
     Thr *t = thr();
-    size_t base = t->csp;
+    CmpGuard g __attribute__((cleanup(cmp_unwind))) = { t, t->csp, 0, {0} };
+    size_t base = g.base;
+    int canon = alang_canon_count != 0;
     cpush(t, fid, (CItem){a0, b0, 0, 0, 0});
     while (t->csp > base) {
         CItem it = t->cst[--t->csp];
@@ -4531,6 +4595,20 @@ static int compare_words(int32_t fid, W a0, W b0) {
         W a = it.a, b = it.b;
         if (a == b) continue;
         uint32_t ta, tb; W *fa, *fb; int64_t na, nb;
+        CanonFn cf;
+        if (canon && (cf = canon_of(a, &ta))) {
+            /* The left side first, as in the interpreter; the pair is then compared in place. */
+            if (canon_of(b, &tb) != cf) INTERNAL(fid, "compare met a canonical value and one of another type");
+            g.called = 1;
+            W ca = call_canon(fid, cf, a);
+            held_push(fid, &g.held, ca);
+            W cb = call_canon(fid, cf, b);
+            held_push(fid, &g.held, cb);
+            t = thr();
+            g.t = t;
+            cpush(t, fid, (CItem){ca, cb, 0, 0, 0});
+            continue;
+        }
         if (IS_INT(a) && IS_INT(b)) o = SIGN(int_of(a), int_of(b));
         else if (ctor_parts(a, &ta, &fa, &na) && ctor_parts(b, &tb, &fb, &nb)) {
             if (ta != tb) o = SIGN(ta, tb);
@@ -4581,14 +4659,26 @@ static void fnv_word(uint64_t *fnv, uint64_t x) {
     for (int i = 0; i < 8; i++) b[i] = (unsigned char)(x >> (8 * i));
     fnv_bytes(fnv, b, 8);
 }
+/* rt_p_hash's stack and held canonical values, freed however it ends. */
+typedef struct { W *st; Held held; } HashGuard;
+static void hash_unwind(HashGuard *g) { free(g->st); held_release(&g->held); }
 W rt_p_hash(int32_t fid, W w0) {
     uint64_t fnv = 0xcbf29ce484222325ULL;
-    W *st = NULL;
+    HashGuard g __attribute__((cleanup(hash_unwind))) = { NULL, {0} };
     size_t sp = 0, cap = 0;
-#define HPUSH(x) do { if (sp == cap) { cap = cap ? cap * 2 : 256; st = realloc(st, cap * sizeof(W)); if (!st) OOM(fid); } st[sp++] = (x); } while (0)
+    int canon = alang_canon_count != 0;
+#define HPUSH(x) do { if (sp == cap) { cap = cap ? cap * 2 : 256; g.st = realloc(g.st, cap * sizeof(W)); if (!g.st) OOM(fid); } g.st[sp++] = (x); } while (0)
     HPUSH(w0);
     while (sp) {
-        W w = st[--sp];
+        W w = g.st[--sp];
+        uint32_t tag;
+        CanonFn cf;
+        if (canon && (cf = canon_of(w, &tag))) { /* hashed as its canonical value */
+            W c = call_canon(fid, cf, w);
+            held_push(fid, &g.held, c);
+            HPUSH(c);
+            continue;
+        }
         if (IS_INT(w)) { fnv_word(&fnv, 1); fnv_word(&fnv, (uint64_t)int_of(w)); continue; }
         if (!IS_PTR(w)) {
             switch (imm_kind(w)) {
@@ -4613,12 +4703,11 @@ W rt_p_hash(int32_t fid, W w0) {
         case T_MUTEX:
         case T_CONN:
         case T_LISTENER:
-        case T_CONT: free(st); INTERNAL(fid, "hash reached a value it cannot hash");
+        case T_CONT: INTERNAL(fid, "hash reached a value it cannot hash");
         default: fnv_word(&fnv, 5); fnv_word(&fnv, h->tag); fnv_word(&fnv, h->arity); for (int i = h->arity - 1; i >= 0; i--) HPUSH(AS(Ctor, w)->f[i]);
         }
     }
 #undef HPUSH
-    free(st);
     return mk_int(((int64_t)(fnv << 1)) >> 1);
 }
 
@@ -4832,16 +4921,35 @@ static void show_str(Buf *b, Str *s) {
     puts_(b, "\"");
 }
 typedef struct { W w; const char *text; } SItem;
+/* rt_p_show's stack, output and held canonical values, freed however it ends. */
+typedef struct { SItem *st; Buf *out; Held held; } ShowGuard;
+static void show_unwind(ShowGuard *g) { free(g->st); free(g->out->b); held_release(&g->held); }
 W rt_p_show(int32_t fid, W w0) {
     Buf out = {.fid = fid};
-    SItem *st = NULL;
+    ShowGuard g __attribute__((cleanup(show_unwind))) = { NULL, &out, {0} };
     size_t sp = 0, cap = 0;
-#define SPUSH(x, t) do { if (sp == cap) { cap = cap ? cap * 2 : 256; st = realloc(st, cap * sizeof(SItem)); if (!st) OOM(fid); } st[sp++] = (SItem){(x), (t)}; } while (0)
+    int canon = alang_canon_count != 0;
+#define SPUSH(x, t) do { if (sp == cap) { cap = cap ? cap * 2 : 256; g.st = realloc(g.st, cap * sizeof(SItem)); if (!g.st) OOM(fid); } g.st[sp++] = (SItem){(x), (t)}; } while (0)
     SPUSH(w0, NULL);
     while (sp) {
-        SItem it = st[--sp];
+        SItem it = g.st[--sp];
         if (it.text) { puts_(&out, it.text); continue; }
         W w = it.w;
+        uint32_t tag;
+        CanonFn cf;
+        if (canon && (cf = canon_of(w, &tag))) { /* `(f c)`, or `c` without generate-via (A7) */
+            W c = call_canon(fid, cf, w);
+            held_push(fid, &g.held, c);
+            const char *via = alang_ctor_via[tag];
+            if (via) {
+                puts_(&out, "(");
+                puts_(&out, via);
+                puts_(&out, " ");
+                SPUSH(0, ")");
+            }
+            SPUSH(c, NULL);
+            continue;
+        }
         char tmp[64];
         if (IS_INT(w)) { snprintf(tmp, sizeof tmp, "%lld", (long long)int_of(w)); puts_(&out, tmp); continue; }
         if (!IS_PTR(w)) {
@@ -4897,8 +5005,5 @@ W rt_p_show(int32_t fid, W w0) {
         for (int64_t i = n - 1; i >= 0; i--) { SPUSH(items[i], NULL); SPUSH(0, " "); }
     }
 #undef SPUSH
-    free(st);
-    W s = mk_str(fid, out.b ? out.b : "", (int64_t)out.n);
-    free(out.b);
-    return s;
+    return mk_str(fid, out.b ? out.b : "", (int64_t)out.n);
 }

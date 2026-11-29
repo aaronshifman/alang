@@ -548,6 +548,44 @@ impl Emitter {
             init(&ar)
         );
         let _ = writeln!(m, "@alang_ctor_count = constant i64 {}", p.ctors.len());
+        // Canonical-via (L1 A6): each constructor's canonical function, a C-callable wrapper
+        // (or null), and for `show` the relative name of its type's generate-via function (A7).
+        let canon_of = |i: usize| p.ctor_canon.get(i).copied().flatten().map(|k| k as usize);
+        let canon: Vec<String> = (0..p.ctors.len())
+            .map(|i| match canon_of(i) {
+                Some(k) => format!("ptr @alang_canon{}", p.canon[k].fun),
+                None => "ptr null".into(),
+            })
+            .collect();
+        let _ = writeln!(
+            m,
+            "@alang_ctor_canon = constant [{} x ptr] {}",
+            canon.len(),
+            init(&canon)
+        );
+        for (k, c) in p.canon.iter().enumerate() {
+            if let Some(v) = &c.via {
+                let _ = writeln!(
+                    m,
+                    "@cv{k} = private unnamed_addr constant [{} x i8] c\"{}\\00\"",
+                    v.len() + 1,
+                    c_string(v.as_bytes())
+                );
+            }
+        }
+        let via: Vec<String> = (0..p.ctors.len())
+            .map(|i| match canon_of(i) {
+                Some(k) if p.canon[k].via.is_some() => format!("ptr @cv{k}"),
+                _ => "ptr null".into(),
+            })
+            .collect();
+        let _ = writeln!(
+            m,
+            "@alang_ctor_via = constant [{} x ptr] {}\n@alang_canon_count = constant i64 {}",
+            via.len(),
+            init(&via),
+            p.canon.len()
+        );
         let pre: Vec<String> = p.prelude.iter().map(|i| format!("i32 {i}")).collect();
         let _ = writeln!(
             m,
@@ -626,6 +664,14 @@ impl Emitter {
             "define i64 @alang_apply_at(i32 %fid, i64 %c, i64 %a) #0 {\n  %f = call ptr @rt_closure_fn(i32 %fid, i64 %c)\n  \
              %r = call tailcc i64 %f(i64 %c, i64 %a)\n  ret i64 %r\n}\n\n",
         );
+        // The C walks call canonical functions through these wrappers, since C cannot use tailcc.
+        let funs: std::collections::BTreeSet<FunId> = p.canon.iter().map(|c| c.fun).collect();
+        for f in funs {
+            let _ = writeln!(
+                m,
+                "define i64 @alang_canon{f}(i64 %v) #0 {{\n  %r = call tailcc i64 @f{f}(i64 %v)\n  ret i64 %r\n}}\n"
+            );
+        }
         m.push_str(HANDLERS);
         m.push_str(DECLS);
         for (_, prim, n) in alang_lower::PRIMS {

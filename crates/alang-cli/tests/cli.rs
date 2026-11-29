@@ -2412,3 +2412,107 @@ fn serve_takes_allow_net() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Defines `src` into a fresh image (which installs std), then runs `main` natively and through
+/// `alang eval`, both with `ALANG_CHECK_LEAKS=1`, and returns the native stdout after checking
+/// that eval printed the same (before its `unit : Unit`) and nothing leaked. `None` without clang.
+fn native_agrees_with_eval(tag: &str, src: &str) -> Option<String> {
+    if alang_llvm::find_clang().is_none() {
+        eprintln!("warning: clang not found; skipping {tag}");
+        return None;
+    }
+    let dir = temp_dir(tag);
+    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let file = dir.join("prog.alang");
+    std::fs::write(&file, src).unwrap();
+    let o = alang(&["define", "--codebase", &db, file.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let out = dir.join("prog");
+    let o = alang(&[
+        "build",
+        "--codebase",
+        &db,
+        "--main",
+        "main",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let run = Command::new(&out)
+        .env("ALANG_CHECK_LEAKS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "stderr: {}", stderr(&run));
+    assert_eq!(stderr(&run), "");
+    let o = Command::new(ALANG)
+        .args(["eval", "--codebase", &db, "(main unit)"])
+        .env("ALANG_CHECK_LEAKS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let native = stdout(&run);
+    assert_eq!(stdout(&o), format!("{native}unit : Unit\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(native)
+}
+
+/// A canonical map (a search tree seen through its in-order bindings, L1 A6) built in two
+/// orders is one value to eq, compare and hash, natively as under eval, and shows as
+/// `(f c)` (A7). Self-contained, so it runs before std's Map is canonical (Task 12).
+#[test]
+fn canonical_maps_agree_natively() {
+    let src = "(data (L a) (N) (C a (L a)))
+(def lmap (fn (f xs) (match xs ((N) (N)) ((C x r) (C (f x) (lmap f r))))))
+(def lfilter (fn (p xs) (match xs ((N) (N)) ((C x r) (if (p x) (C x (lfilter p r)) (lfilter p r))))))
+(def lappend (fn (xs ys) (match xs ((N) ys) ((C x r) (C x (lappend r ys))))))
+(def lrange (fn (a b) (if (>= a b) (N) (C a (lrange (+ a 1) b)))))
+(data (Tree k v) (Leaf) (Node (Tree k v) k v (Tree k v)))
+(def t-put (fn (k v t) (match t
+  ((Leaf) (Node (Leaf) k v (Leaf)))
+  ((Node l k2 v2 r) (if (< (compare k k2) 0) (Node (t-put k v l) k2 v2 r)
+    (if (> (compare k k2) 0) (Node l k2 v2 (t-put k v r)) (Node l k v r)))))))
+(def t-build (fn (ps t) (match ps ((N) t) ((C p r) (match p ((Pair k v) (t-build r (t-put k v t))))))))
+(def t-items (fn (t acc) (match t ((Leaf) acc) ((Node l k v r) (t-items l (C (Pair k v) (t-items r acc)))))))
+(def tm-from-list (fn (ps) (TMap (t-build ps (Leaf)))))
+(def tm-to-list (fn (m) (match m ((TMap t) (t-items t (N))))))
+(data (TMap k v) (opaque) (generate-via tm-from-list) (canonical-via tm-to-list) (TMap (Tree k v)))
+(def up (fn (n) (tm-from-list (lmap (fn (k) (Pair k k)) (lrange 0 n)))))
+(def odd-even (fn (n) (tm-from-list (lmap (fn (k) (Pair k k))
+  (lappend (lfilter (fn (k) (eq (% k 2) 1)) (lrange 0 n)) (lfilter (fn (k) (eq (% k 2) 0)) (lrange 0 n)))))))
+(def main (fn () (let ((a (println (show (lmap (fn (n) (Pair (eq (up n) (odd-even n))
+    (Pair (compare (up n) (odd-even n)) (eq (hash (up n)) (hash (odd-even n)))))) (lrange 1 9)))))
+  (b (println (show (up 2))))) unit)))
+";
+    let Some(out) = native_agrees_with_eval("canonical-maps", src) else {
+        return;
+    };
+    let pairs = "(C (Pair true (Pair 0 true)) ".repeat(8) + "(N)" + &")".repeat(8);
+    assert_eq!(
+        out,
+        format!("{pairs}\n(tm-from-list (C (Pair 0 0) (C (Pair 1 1) (N))))\n")
+    );
+}
+
+/// std's maps built in two orders are one value natively as under eval (S7: on main, n = 2, 4,
+/// 6 and 8 gave `false`).
+#[test]
+#[ignore = "std Map becomes canonical in L1 Task 12, which un-ignores this"]
+fn std_maps_agree_natively() {
+    let src = "(use std.list)
+(use std.map)
+(def up (fn (n) (map-from-list (map (fn (k) (Pair k k)) (range 0 n)))))
+(def odd-even (fn (n) (map-from-list (map (fn (k) (Pair k k))
+  (append (filter (fn (k) (eq (% k 2) 1)) (range 0 n)) (filter (fn (k) (eq (% k 2) 0)) (range 0 n)))))))
+(def main (fn () (let ((a (println (show (map (fn (n) (Pair (eq (up n) (odd-even n))
+    (Pair (compare (up n) (odd-even n)) (eq (hash (up n)) (hash (odd-even n)))))) (range 1 9)))))
+  (b (println (show (up 2))))) unit)))
+";
+    let Some(out) = native_agrees_with_eval("std-maps", src) else {
+        return;
+    };
+    let pairs = "(Cons (Pair true (Pair 0 true)) ".repeat(8) + "(Nil)" + &")".repeat(8);
+    assert_eq!(
+        out,
+        format!("{pairs}\n(map-from-list (Cons (Pair 0 0) (Cons (Pair 1 1) (Nil))))\n")
+    );
+}

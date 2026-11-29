@@ -255,7 +255,8 @@ impl Prim {
     /// Whether a call to the primitive can unwind natively: it is a yield point (cancellation
     /// is delivered there) or it can raise a task-local fault (C4 plan, B2). The rest only
     /// raise run-ending faults (out of memory, internal), so native code calls them without a
-    /// landing pad.
+    /// landing pad. `eq`, `compare`, `hash` and `show` are not among them: they call
+    /// canonical-via functions, which may fault (L1 A5).
     pub fn may_unwind(self) -> bool {
         use Prim::*;
         self.yields()
@@ -304,10 +305,6 @@ impl Prim {
                     | IsFinite
                     | StringToFloat
                     | Not
-                    | Eq
-                    | Compare
-                    | Hash
-                    | Show
                     | StringAppend
                     | StringLength
                     | CharToInt

@@ -80,7 +80,45 @@ fn corpus_matches_the_interpreter() {
         );
         ran += 1;
     }
-    assert_eq!(ran, 20);
+    assert_eq!(ran, 21);
+}
+
+/// A canonical function that compares values of its own type: `eq`, `show` and `hash` each run
+/// it more than 64 deep (L1 A6). Each row is (source, code, same message).
+const CANONICAL_FAULTS: [(&str, &str, bool); 3] = [
+    (
+        "(data D (canonical-via d-rep) (D Int))\n(def d-rep (fn (d) (if (eq d (D 1)) 0 1)))\n\
+         (def main (fn () (let ((x (eq (D 2) (D 3)))) unit)))",
+        "eval.stack_overflow",
+        true,
+    ),
+    (
+        "(data D (canonical-via d-rep) (D Int))\n(def d-rep (fn (d) (if (eq d (D 1)) 0 1)))\n\
+         (def main (fn () (let ((x (show (D 2)))) unit)))",
+        "eval.stack_overflow",
+        true,
+    ),
+    (
+        "(data D (canonical-via d-rep) (D Int))\n(def d-rep (fn (d) (if (eq d (D 1)) 0 1)))\n\
+         (def main (fn () (let ((x (hash (D 2)))) unit)))",
+        "eval.stack_overflow",
+        true,
+    ),
+];
+
+/// A fault inside a canonical function unwinds through the C walks and the frames that called
+/// `eq`, `show` and `hash` without leaking (L1 A5): `native` runs with `ALANG_CHECK_LEAKS=1`.
+#[test]
+fn canonical_faults_leak_nothing() {
+    if !have_clang() {
+        return;
+    }
+    for (src, code, _) in CANONICAL_FAULTS {
+        let (_, err, status) = native(&codebase(src), &[]);
+        assert_eq!(status, 101, "{src}: {err}");
+        assert!(err.starts_with(&format!("error[{code}]")), "{src}: {err}");
+        assert!(!err.contains("leaked"), "{src}: {err}");
+    }
 }
 
 /// Each fault has the same code in both backends.
@@ -208,7 +246,10 @@ fn faults_match_the_interpreter() {
             "eval.out_of_memory",
             true,
         ),
-    ];
+    ]
+    .into_iter()
+    .chain(CANONICAL_FAULTS)
+    .collect::<Vec<_>>();
     // A generous wall-clock budget: under load, the default 5 s could turn the deep recursion
     // of the stack-overflow case into `eval.timeout`.
     let config = Config {

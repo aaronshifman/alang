@@ -363,8 +363,9 @@ impl Codebase {
     /// hash: its via functions are rebound (an upgrade that changes one), or its canonical
     /// name moves to or from a twin (a library's names rank after a user's, then by name).
     /// The watch is taken before any name is unbound, as an upgrade unbinds before it
-    /// reinstalls, and compared once the `libs` rows are final; the batches `f` defines skip
-    /// their own (`lib_watch`). An invalid re-validation refuses the operation.
+    /// reinstalls, and compared once the `libs` rows are final. The batches `f` defines through
+    /// `define` watch only the data members this watch does not cover (`lib_watch`). An
+    /// invalid re-validation refuses the operation.
     pub(crate) fn watching_libs<R>(
         &mut self,
         f: impl FnOnce(&mut Codebase) -> Result<R, Vec<Diagnostic>>,
@@ -375,8 +376,9 @@ impl Codebase {
             .into_iter()
             .map(|(_, m)| m)
             .collect();
-        let watch = crate::via::Watch::before(&self.conn, data, &[]).map_err(one)?;
-        let outer = std::mem::replace(&mut self.lib_watch, true);
+        let watch =
+            crate::via::Watch::before(&self.conn, data.iter().copied(), &[]).map_err(one)?;
+        let outer = self.lib_watch.replace(data.into_iter().collect());
         let r = f(self);
         self.lib_watch = outer;
         let r = r?;

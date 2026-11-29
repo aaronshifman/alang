@@ -700,3 +700,38 @@ fn unmounting_a_twin_invalidates_checks_of_the_types_users() {
     assert_eq!(c.check_record(law, None).unwrap(), None);
     assert!(c.check_record(plain, None).unwrap().is_some());
 }
+
+#[test]
+fn reinstalling_an_unnamed_type_with_a_moved_via_function_invalidates_checks() {
+    // Removed with force, lib.b's Shape stays in the store unnamed (the law still uses it);
+    // reinstalled with another shape-of, the same member is named again and generated
+    // differently.
+    let (mut c, law, plain) = lib_with_checks();
+    c.remove_lib("lib.b", true).unwrap();
+    // Removing it unbinds the via functions too, which drops the check; one made since stays.
+    assert_eq!(c.check_record(law, None).unwrap(), None);
+    plant(&mut c, law);
+    c.install(&shape_lib("b", 1, "2", true), None, "t").unwrap();
+    assert_eq!(c.current_member(Kind::Law, "law-size").unwrap(), Some(law));
+    assert_eq!(c.check_record(law, None).unwrap(), None);
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}
+
+#[test]
+fn an_upgrade_that_keeps_the_via_functions_keeps_the_checks() {
+    // Only an unrelated term changes, so the library's state does.
+    let (mut c, law, plain) = lib_with_checks();
+    let mut dev = Codebase::open_in_memory().unwrap();
+    dev.define(
+        "(namespace b.geo)\n(def shape-of (fn (r) (Circle (+ r 0))))\n\
+         (def radius (fn (s) (match s ((Circle r) r))))\n\
+         (data Shape (opaque) (generate-via shape-of) (Circle Int))",
+    )
+    .unwrap();
+    dev.define("(namespace b)\n(def extra 1)").unwrap();
+    let b = dev.pack("b", None, Some("2")).unwrap();
+    let up = c.upgrade("lib.b", &b, "t", false).unwrap();
+    assert!(up.added.iter().any(|(_, n)| n == "lib.b.extra"), "{up:?}");
+    assert!(c.check_record(law, None).unwrap().is_some());
+    assert!(c.check_record(plain, None).unwrap().is_some());
+}

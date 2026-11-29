@@ -50,10 +50,13 @@ pub struct Codebase {
     pub(crate) conn: Connection,
     /// Import mode (plan A12): see [`Codebase::set_lenient_import`].
     pub(crate) lenient: bool,
-    /// Set while a library operation (install, upgrade, remove) holds its own via `Watch`
-    /// (`libs::watching_libs`): the batches it defines then skip theirs, which would compare
-    /// against names the operation unbound or rank names by mounts not yet final.
-    pub(crate) lib_watch: bool,
+    /// While a library operation (install, upgrade, remove, unmount) holds its own via `Watch`
+    /// (`libs::watching_libs`): the data members that watch covers. The batches it defines
+    /// through `define` watch only their other data members, those with no current name when
+    /// the operation began (A1.4); comparing the rest there would see names the operation
+    /// unbound, or rank names by mounts not yet final. Propagation's batches (after the libs
+    /// rows are final) keep their full watch.
+    pub(crate) lib_watch: Option<std::collections::HashSet<MemberRef>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,15 +564,18 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
 /// is still cleared, but nothing is logged and no `Moved` is reported for it. Propagation
 /// relies on this to tell real moves from re-checks that changed nothing.
 pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec<Moved>> {
-    bind_watched(conn, p, cause, true)
+    bind_watched(conn, p, cause, None)
 }
 
-/// `bind`, with the via `Watch` only when `watch` (a library operation holds its own).
+/// `bind`, under a library operation's watch (`Codebase::lib_watch`) when `outer` is set: then
+/// only the batch's data members `outer` does not cover are watched here, with no via terms.
+/// Such a member had no current name when the operation began, so its via names resolved to
+/// nothing, and comparing right after this bind is what the operation's watch cannot do.
 pub(crate) fn bind_watched(
     conn: &Connection,
     p: &Prepared,
     cause: &str,
-    watch: bool,
+    outer: Option<&std::collections::HashSet<MemberRef>>,
 ) -> DbResult<Vec<Moved>> {
     let mut out = Vec::new();
     let all = p
@@ -602,10 +608,11 @@ pub(crate) fn bind_watched(
         .iter()
         .map(|(n, ..)| n.as_str())
         .collect();
-    let watch = if watch {
-        Some(crate::via::Watch::before(conn, data, &terms)?)
-    } else {
-        None
+    let watch = match outer {
+        None => crate::via::Watch::before(conn, data, &terms)?,
+        Some(covered) => {
+            crate::via::Watch::before(conn, data.into_iter().filter(|m| !covered.contains(m)), &[])?
+        }
     };
     for (kind, name, h, i) in all {
         let new = MemberRef { hash: h, idx: i };
@@ -623,9 +630,7 @@ pub(crate) fn bind_watched(
             new,
         });
     }
-    if let Some(w) = watch {
-        w.after(conn)?;
-    }
+    watch.after(conn)?;
     Ok(out)
 }
 
@@ -1802,7 +1807,7 @@ impl Codebase {
         Ok(Codebase {
             conn,
             lenient: false,
-            lib_watch: false,
+            lib_watch: None,
         })
     }
 
@@ -1822,7 +1827,7 @@ impl Codebase {
         Ok(Codebase {
             conn,
             lenient: false,
-            lib_watch: false,
+            lib_watch: None,
         })
     }
 
@@ -1850,7 +1855,7 @@ impl Codebase {
         Ok(Codebase {
             conn,
             lenient: false,
-            lib_watch: false,
+            lib_watch: None,
         })
     }
 
@@ -2095,7 +2100,7 @@ impl Codebase {
             let assumed: Vec<String> = assumes.iter().map(|a| a.name.clone()).collect();
             let p = prepare_assuming(&tx, code, &assumed)?;
             store(&tx, &p).map_err(one)?;
-            bind_watched(&tx, &p, "define", !self.lib_watch).map_err(one)?;
+            bind_watched(&tx, &p, "define", self.lib_watch.as_ref()).map_err(one)?;
             items = p.items();
         }
         let effects_inferred = anns

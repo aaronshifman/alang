@@ -71,6 +71,41 @@ pub struct Defined {
     pub items: Vec<Item>,
     /// The `refines` laws this bound, with their mapped positions.
     pub refines: Vec<Refinement>,
+    /// The annotated definitions with an arrow written without `!` whose stored type has a
+    /// non-empty row there: the row came from inference (Q1). Unannotated ones are never here.
+    pub effects_inferred: Vec<String>,
+}
+
+/// Whether `ann` (as written) leaves out `!` on an arrow whose result in `actual` (the stored
+/// type) has a non-empty row: the row came from inference (Q1). Shapes that differ compare
+/// false (the stored type may print an arrow another way): no mark.
+fn row_widened(ann: &SType, actual: &SType) -> bool {
+    use SType::*;
+    fn strip(t: &SType) -> &SType {
+        match t {
+            Forall(_, b) => b,
+            t => t,
+        }
+    }
+    // A result's type under its row, if it has one.
+    fn under(t: &SType) -> &SType {
+        match t {
+            Eff(_, b) => b,
+            t => t,
+        }
+    }
+    match (strip(ann), strip(actual)) {
+        (Fun(xs, r), Fun(ys, s)) if xs.len() == ys.len() => {
+            let here =
+                !matches!(**r, Eff(..)) && matches!(&**s, Eff(row, _) if !row.labels.is_empty());
+            here || row_widened(under(r), under(s))
+                || xs.iter().zip(ys).any(|(a, b)| row_widened(a, b))
+        }
+        (Con(n, xs), Con(m, ys)) if n == m && xs.len() == ys.len() => {
+            xs.iter().zip(ys).any(|(a, b)| row_widened(a, b))
+        }
+        _ => false,
+    }
 }
 
 /// A `refines` law a mutation bound, with the positions its `via` maps (`argument N`, `result`).
@@ -1722,6 +1757,7 @@ impl Codebase {
             let more = self.define_forms(rest).map_err(explain)?;
             out.items.extend(more.items);
             out.refines.extend(more.refines);
+            out.effects_inferred.extend(more.effects_inferred);
         }
         Ok(out)
     }
@@ -1788,6 +1824,14 @@ impl Codebase {
         if !errs.is_empty() {
             return Err(errs);
         }
+        // The annotations as written, to compare with the stored types once checked.
+        let anns: Vec<(String, SType)> = code
+            .iter()
+            .filter_map(|f| match f {
+                TopLevel::Def(d) => d.ann.clone().map(|a| (d.name.clone(), a)),
+                _ => None,
+            })
+            .collect();
         let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let mut items = Vec::new();
         let mut refines = Vec::new();
@@ -1799,6 +1843,17 @@ impl Codebase {
             bind(&tx, &p, "define").map_err(one)?;
             items = p.items();
         }
+        let effects_inferred = anns
+            .into_iter()
+            .filter(|(name, ann)| {
+                items
+                    .iter()
+                    .find(|i| i.kind == Kind::Term && &i.name == name)
+                    .and_then(|i| parse_type(&i.type_text).ok())
+                    .is_some_and(|t| row_widened(ann, &t))
+            })
+            .map(|(name, _)| name)
+            .collect();
         // After the code they are about, before the properties that may rely on them. A todo
         // the re-check makes stays stored, as in `update`.
         let (mut moved, mut todo) = (Vec::new(), Vec::new());
@@ -1882,7 +1937,11 @@ impl Codebase {
             }
         }
         tx.commit().map_err(|e| one(internal(e)))?;
-        Ok(Defined { items, refines })
+        Ok(Defined {
+            items,
+            refines,
+            effects_inferred,
+        })
     }
 
     /// Replaces `name` with the single form in `source`, then re-checks everything that depends
@@ -2973,6 +3032,28 @@ impl Codebase {
 mod tests {
     use super::*;
     use crate::locks::{LockState, all_locks};
+
+    #[test]
+    fn row_widened_compares_arrows_written_without_bang() {
+        let t = |s: &str| alang_syntax::parse_type(s).unwrap();
+        assert!(row_widened(
+            &t("(-> Int String)"),
+            &t("(-> Int (! [exn] String))")
+        ));
+        assert!(!row_widened(&t("(-> Int String)"), &t("(-> Int String)")));
+        assert!(!row_widened(
+            &t("(-> Int (! [exn] String))"),
+            &t("(-> Int (! [exn] String))")
+        ));
+        assert!(row_widened(
+            &t("(-> (-> Int Int) Int)"),
+            &t("(-> (-> Int Int) (! [div] Int))")
+        ));
+        assert!(!row_widened(
+            &t("(forall (a) (-> a a))"),
+            &t("(forall (a) (-> a a))")
+        ));
+    }
 
     /// `rename_namespace` won't create a namespaced name ending in a built-in one, even from a
     /// name that predates the check.

@@ -348,7 +348,20 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
     let r: Reply = w.call_blocking(move |st| {
         let d = st.cb.define(&source)?;
         st.changed();
-        let mut lines: Vec<String> = d.items.iter().map(item_line).collect();
+        let mut lines: Vec<String> = d
+            .items
+            .iter()
+            .map(|i| {
+                let line = item_line(i);
+                if i.kind == Kind::Term && d.effects_inferred.contains(&i.name) {
+                    format!(
+                        "{line}  ; effects inferred: an arrow written without ! constrains nothing"
+                    )
+                } else {
+                    line
+                }
+            })
+            .collect();
         // The definitions are committed; a failing check must not turn that into an error.
         let scope = alang_check::Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
         // `ALANG_CHECK_TIME_MS` overrides the budget (see `State::check_time`).

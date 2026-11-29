@@ -646,6 +646,16 @@ pub fn define(st: &mut State, p: DefineParams) -> Reply {
     let d = st.cb.define(&p.source)?;
     st.changed();
     let mut out = items_json(&d.items);
+    for (v, i) in out["items"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&d.items)
+    {
+        if i.kind == Kind::Term && d.effects_inferred.contains(&i.name) {
+            v["effects_inferred"] = json!(true);
+        }
+    }
     let scope = Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
     out["checks"] = mutation_checks(st, scope);
     if !d.refines.is_empty() {

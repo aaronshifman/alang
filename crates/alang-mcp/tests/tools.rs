@@ -104,6 +104,22 @@ fn define_returns_items_with_types() {
 }
 
 #[test]
+fn define_marks_an_inferred_effect_row() {
+    let f = fx();
+    let r = f.ok(
+        "define",
+        json!({ "source": "(def fizz : (-> Int String) (fn (n) (if (eq (% n 3) 0) \"Fizz\" (show n))))\n(def plain (fn (n) (% n 3)))" }),
+    );
+    assert_eq!(r["items"][0]["name"], "fizz", "{r}");
+    assert_eq!(r["items"][0]["type"], "(-> Int (! [exn] String))", "{r}");
+    assert_eq!(r["items"][0]["effects_inferred"], true, "{r}");
+    assert!(
+        r["items"][1].get("effects_inferred").is_none(),
+        "unannotated: not marked: {r}"
+    );
+}
+
+#[test]
 fn update_reports_moves_and_todo() {
     let f = fx();
     f.ok(

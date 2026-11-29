@@ -71,6 +71,29 @@ fn define_prints_each_item() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An annotated arrow written without `!` whose stored type has a row is marked (Q1).
+#[test]
+fn define_marks_an_inferred_effect_row() {
+    let dir = temp_dir("define-inferred");
+    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let src = dir.join("fizz.alang");
+    std::fs::write(
+        &src,
+        "(def fizz : (-> Int String) (fn (n) (if (eq (% n 3) 0) \"Fizz\" (show n))))\n",
+    )
+    .unwrap();
+    let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert_eq!(
+        stdout(&o).lines().next(),
+        Some(
+            "fizz : (-> Int (! [exn] String))  ; effects inferred: an arrow written without ! \
+             constrains nothing"
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn eval_prints_value_and_type() {
     let (dir, db) = gadt_codebase("eval");

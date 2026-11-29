@@ -1532,7 +1532,8 @@ fn bad_output(output: &Path, why: &str) -> Vec<Diagnostic> {
 /// Checks that `output` (as given, relative to the current directory) is somewhere a build may
 /// write: not empty, not an existing directory, and not the codebase file at `codebase`, its
 /// SQLite `-wal`, `-shm` or `-journal` files, or the image's interaction log
-/// (`<image>.interactions.jsonl`) next to it. Fails with `build.bad_output`.
+/// (`<image>.interactions.jsonl`) next to it. Fails with `build.bad_output`. MCP `build`
+/// additionally applies the file policy (see `build`).
 pub fn check_output(codebase: &Path, output: &Path) -> Result<(), Vec<Diagnostic>> {
     let bad = |why: &str| Err(bad_output(output, why));
     if output.as_os_str().is_empty() {
@@ -1560,17 +1561,15 @@ pub fn build(st: &mut State, p: BuildParams) -> Reply {
         ))
     })?;
     check_output(&st.path, &out)?;
-    if let FsPolicy::Confined(sb) = &st.fs
-        && sb.confines()
-    {
+    if let FsPolicy::Confined(sb) = &st.fs {
         use alang_interp::sandbox::{Access, Verdict};
-        // `out` is absolute and is the path build writes; a non-UTF-8 one cannot be checked
-        // faithfully, so it is refused as outside.
-        let verdict = match out.to_str() {
-            Some(text) => sb.resolve(text, Access::Write).err(),
-            None => Some(Verdict::Outside),
+        // `out` is absolute and is the path build writes. The sandbox takes text, so a
+        // non-UTF-8 path cannot be checked faithfully and is refused. Under `--allow-fs` the
+        // sandbox only protects (export directories, hard links), as for eval writes.
+        let Some(text) = out.to_str() else {
+            return Err(bad_output(&out, "its path is not valid UTF-8"));
         };
-        if let Some(v) = verdict {
+        if let Err(v) = sb.resolve(text, Access::Write) {
             return Err(match v {
                 Verdict::Outside => bad_output(&out, "it is outside the codebase's directory")
                     .into_iter()

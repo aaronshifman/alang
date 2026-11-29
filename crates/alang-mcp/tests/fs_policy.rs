@@ -468,7 +468,9 @@ fn build_output_must_be_under_the_image_directory() {
         return;
     }
     let r = f.ok("build", json!({ "main": "main", "output": "hi-bin" }));
-    assert!(r["binary"].as_str().unwrap().ends_with("hi-bin"));
+    let bin = r["binary"].as_str().unwrap();
+    assert!(bin.ends_with("hi-bin"));
+    assert!(std::path::Path::new(bin).exists());
 }
 
 #[test]
@@ -488,10 +490,57 @@ fn allow_fs_builds_outside_but_never_onto_the_image() {
         return;
     }
     let outside = outside_path().with_extension("allowed");
+    let _guard = RemoveOnDrop(outside.clone());
     let r = f.ok(
         "build",
         json!({ "main": "main", "output": outside.display().to_string() }),
     );
     assert!(r["binary"].as_str().unwrap().ends_with("allowed"));
-    let _ = std::fs::remove_file(outside);
+}
+
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A directory under `base` that holds the export marker.
+fn export_dir(base: &std::path::Path) -> PathBuf {
+    let d = base.join("exported");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join(".alang-export"), "").unwrap();
+    d
+}
+
+fn refused_with(f: &Fx, output: String, text: &str) {
+    f.ok(
+        "define",
+        json!({ "source": "(def main (fn () (println \"hi\")))" }),
+    );
+    let ds = f
+        .call("build", json!({ "main": "main", "output": output }))
+        .unwrap_err();
+    assert_eq!(ds[0].code, "build.bad_output");
+    assert!(ds[0].message.contains(text), "{ds:#?}");
+}
+
+#[test]
+fn build_into_an_export_directory_is_refused() {
+    for allow in [false, true] {
+        let f = fx(allow);
+        let d = export_dir(&f.dir);
+        refused_with(
+            &f,
+            d.join("bin").display().to_string(),
+            "belongs to the codebase",
+        );
+    }
+}
+
+#[test]
+fn build_into_a_missing_directory_is_refused() {
+    let f = fx(false);
+    refused_with(&f, "nodir/x".into(), "its directory does not exist");
 }

@@ -49,10 +49,11 @@ pub fn mentions_type(env: &Env, t: &Ty, name: &str) -> bool {
 
 /// The canonical-via types whose views lead from `t` back to `name`, in the order they are
 /// followed, or `None`. Comparing a value of a canonical type compares its view, so a data type
-/// in `t` with a canonical-via is followed into its canonical function's result as well as
-/// into its fields (as `mentions_type` does): a view that reaches `name` again makes the
-/// canonical calls run one after another forever. Only views that go through at least one
-/// other canonical type count; reaching `name` through fields alone is `mentions_type`'s.
+/// in `t` with a canonical-via is followed into its canonical function's result instead of its
+/// fields, which are never walked at run time; a type without one is followed into its fields
+/// (as `mentions_type` does). A view that reaches `name` again makes the canonical calls run
+/// one after another forever. Only views that go through at least one other canonical type
+/// count; reaching `name` through fields alone is `mentions_type`'s.
 fn canonical_cycle(env: &Env, t: &Ty, name: &str) -> Option<Vec<String>> {
     fn walk(
         env: &Env,
@@ -73,12 +74,6 @@ fn canonical_cycle(env: &Env, t: &Ty, name: &str) -> Option<Vec<String>> {
                 if !seen.insert(n.clone()) {
                     return false;
                 }
-                if d.ctors
-                    .iter()
-                    .any(|c| c.fields.iter().any(|f| walk(env, f, name, path, seen)))
-                {
-                    return true;
-                }
                 let view = ViaRole::Canonical
                     .function_for(d, n)
                     .and_then(|g| env.globals.get(&g))
@@ -86,7 +81,12 @@ fn canonical_cycle(env: &Env, t: &Ty, name: &str) -> Option<Vec<String>> {
                         Ty::Fun(_, _, r) => Some(r.as_ref().clone()),
                         _ => None,
                     });
-                let Some(view) = view else { return false };
+                let Some(view) = view else {
+                    return d
+                        .ctors
+                        .iter()
+                        .any(|c| c.fields.iter().any(|f| walk(env, f, name, path, seen)));
+                };
                 path.push(n.clone());
                 if walk(env, &view, name, path, seen) {
                     return true;
@@ -288,9 +288,19 @@ impl ViaRole {
         }
     }
 
-    /// The type the function must have, for messages.
+    /// The type the function must have, for messages. The type is written by its canonical
+    /// name, so a twin's message says the two are one type.
     fn required(self, d: &DataInfo, key: &str, f: &str) -> String {
-        let (t, h, every) = (key, head_text(d), for_every(d));
+        let (t, h) = (key, head_text(d));
+        let every = if key == d.name {
+            for_every(d)
+        } else {
+            format!(
+                "{} (`{key}` is the same type as `{}`)",
+                for_every(d),
+                d.name
+            )
+        };
         match self {
             ViaRole::Generate => format!(
                 "`{f}` is `{t}`'s generate-via, so its type must be (-> R {h}){every}, where R is a type properties can generate, and `{f}` has no effects"
@@ -410,10 +420,17 @@ fn common_problem(
             ViaRole::Generate => format!("a function from the representation to `{t}`"),
             ViaRole::Canonical => format!("a function from `{t}` to its canonical form"),
         };
+        // A name that resolves to nothing stays as written; a bare one stands for the
+        // definition in the type's namespace.
+        let full = if namespace_of(f).is_empty() {
+            qualify(namespace_of(t), f)
+        } else {
+            f.to_string()
+        };
         return Some((
             format!("no definition is named `{f}`"),
             format!(
-                "define `{f}` in {} as {what}, or name an existing one",
+                "define `{full}` in {} as {what}, or name an existing one",
                 home_text(t)
             ),
         ));

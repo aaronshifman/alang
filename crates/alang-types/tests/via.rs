@@ -591,3 +591,39 @@ fn an_update_that_closes_a_canonical_cycle_is_refused() {
     // A view that leads to another canonical type without coming back is fine.
     check_in(&env, "(def t-u (fn (t) (match t ((T n) (Pair n n)))))").unwrap();
 }
+
+/// A canonical value's fields are never walked: comparing an `X` compares its view, an Int, so
+/// the `Y` inside an `X` never leads back to `T` through `Y`'s view.
+#[test]
+fn a_view_through_a_canonical_type_follows_only_its_view() {
+    check(
+        "(def t-x (fn (t) (match t ((T n) (X (Y n))))))
+(def x-n (fn (x) (match x ((X _) 0))))
+(def y-t (fn (y) (match y ((Y n) (T n)))))
+(data T (canonical-via t-x) (T Int))
+(data X (canonical-via x-n) (X Y))
+(data Y (canonical-via y-t) (Y Int))",
+    )
+    .unwrap();
+}
+
+/// A via name that names nothing stays as written; the hint names the definition in full, in
+/// the type's namespace.
+#[test]
+fn a_missing_via_definition_is_hinted_by_its_full_name() {
+    let errs = check_in(&Env::new(), "(data dd.T (generate-via nope) (T1 Int))").unwrap_err();
+    let d = errs
+        .iter()
+        .find(|d| d.code == "type.bad_generate_via")
+        .unwrap_or_else(|| panic!("{errs:?}"));
+    let hint = d.hint.as_deref().unwrap();
+    assert!(hint.starts_with("define `dd.nope` in `dd`"), "{hint}");
+    // A qualified name is kept.
+    let errs = check_in(
+        &Env::new(),
+        "(data dd.T (generate-via dd.internal.nope) (T1 Int))",
+    )
+    .unwrap_err();
+    let hint = errs[0].hint.as_deref().unwrap();
+    assert!(hint.starts_with("define `dd.internal.nope` in"), "{hint}");
+}

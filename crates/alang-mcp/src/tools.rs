@@ -1160,22 +1160,24 @@ pub(crate) fn net_policy(allow_net: bool) -> NetPolicy {
 }
 
 /// The file policy of MCP `eval` and debug runs (F1 spec §7): confined to the image's
-/// directory unless the server runs with `--allow-fs`. If the sandbox can't be built (the
-/// directory vanished), everything is refused: a root that matches nothing.
+/// directory unless the server runs with `--allow-fs`, which lifts only the confinement: the
+/// codebase's own files stay protected (decision Q-3 (a)). If the sandbox can't be built (the
+/// directory vanished), everything is refused.
 pub(crate) fn fs_policy(allow_fs: bool, codebase: &Path, dir: &Path) -> FsPolicy {
-    if allow_fs {
-        return FsPolicy::Open; // Task 5 changes this for Q-3 (a)
-    }
     // A bare file name (`code.db`) has an empty parent: the image is in the process cwd.
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
     };
+    let protected = protected_files(codebase);
+    if allow_fs {
+        return FsPolicy::Confined(Arc::new(Sandbox::protect_only(dir, &protected)));
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| dir.to_path_buf());
-    match Sandbox::new(dir, &cwd, &protected_files(codebase)) {
+    match Sandbox::new(dir, &cwd, &protected) {
         Ok(s) => FsPolicy::Confined(Arc::new(s)),
-        Err(_) => FsPolicy::Confined(Arc::new(Sandbox::refuse_all())),
+        Err(_) => FsPolicy::Confined(Arc::new(Sandbox::refuse_all(dir))),
     }
 }
 
@@ -1492,8 +1494,7 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// The files of the codebase at `codebase`, canonical: the image, its `-wal`, `-shm` and
-/// `-journal` sidecars, and its log. A build may not write them (nor, from Task 5, a sandboxed
-/// eval).
+/// `-journal` sidecars, and its log. Neither a build nor an MCP eval or debug run may write them.
 pub(crate) fn protected_files(codebase: &Path) -> Vec<PathBuf> {
     let db = canonical(codebase);
     let mut protected = vec![db.clone()];
@@ -1912,9 +1913,23 @@ mod fs_policy_tests {
             panic!("not confined");
         };
         assert!(s.resolve("/", alang_interp::sandbox::Access::Read).is_err());
-        assert!(matches!(
-            fs_policy(true, Path::new("code.db"), Path::new("")),
-            FsPolicy::Open
-        ));
+        assert_eq!(s.root(), dir);
+    }
+
+    #[test]
+    fn allow_fs_keeps_only_the_protection() {
+        use alang_interp::sandbox::{Access, Verdict};
+        let dir = std::env::temp_dir().join(format!("alang-fs-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("code.db");
+        std::fs::write(&db, "").unwrap();
+        let FsPolicy::Confined(s) = fs_policy(true, &db, &dir) else {
+            panic!("no sandbox");
+        };
+        assert_eq!(s.cwd(), None);
+        assert!(s.resolve("/etc/hosts", Access::Read).is_ok());
+        let r = s.resolve(db.to_str().unwrap(), Access::Write);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r, Err(Verdict::Protected));
     }
 }

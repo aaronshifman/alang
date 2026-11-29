@@ -1,5 +1,7 @@
 //! The file sandbox of MCP eval and debug sessions (F1 spec §4): every path a file builtin
-//! gets is resolved canonically, and it must lie under the root (the image's directory).
+//! gets is resolved canonically, and it must lie under the root (the image's directory). Writes
+//! to the codebase's own files (the image, its sidecars, its log, an export) are refused, under
+//! `--allow-fs` too (decision Q-3 (a)).
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -24,18 +26,34 @@ pub enum Verdict {
     Loop,
 }
 
+/// The name of the marker file every export (and library bundle) carries; `alang-mcp`'s
+/// `tree::MARKER` is this. A directory holding it, and everything below, is protected.
+pub const EXPORT_MARKER: &str = ".alang-export";
+
+/// How a sandbox treats paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Paths must lie under the root; writes must not be protected.
+    Confine,
+    /// `--allow-fs`: any path, as given; only protected writes are refused.
+    ProtectOnly,
+    /// Every path is refused (the root couldn't be built).
+    RefuseAll,
+}
+
 /// The most symlinks followed through dangling links, matching Linux's ELOOP limit.
 pub const MAX_HOPS: usize = 40;
 
 /// Built once per MCP session; `cwd` is the virtual cwd that the `cwd` builtin returns.
 #[derive(Debug)]
 pub struct Sandbox {
+    mode: Mode,
+    /// The directory paths are confined to, and that the notes name. Canonical, except for a
+    /// `refuse_all` sandbox (whose directory couldn't be canonicalised).
     root: PathBuf,
     cwd: PathBuf,
     /// Canonical paths of the files no write may touch, and their (dev, inode) when they exist.
-    #[allow(dead_code)] // read by check_write from Task 5
     protected: Vec<PathBuf>,
-    #[allow(dead_code)] // read by check_write from Task 5
     protected_ids: Vec<(u64, u64)>,
 }
 
@@ -48,9 +66,9 @@ impl Sandbox {
             Ok(c) if c.starts_with(&root) => c,
             _ => root.clone(),
         };
-        let protected: Vec<PathBuf> = protected.iter().map(|p| canonical_file(p)).collect();
-        let protected_ids = protected.iter().filter_map(|p| file_id(p)).collect();
+        let (protected, protected_ids) = protection(protected);
         Ok(Sandbox {
+            mode: Mode::Confine,
             root,
             cwd,
             protected,
@@ -58,27 +76,43 @@ impl Sandbox {
         })
     }
 
-    /// A sandbox that refuses every path: its root (and virtual cwd) is a directory that
-    /// doesn't exist, so no canonical path lies under it. For when the real root can't be
-    /// built (the image's directory vanished).
-    pub fn refuse_all() -> Sandbox {
-        let root = PathBuf::from("/nonexistent-alang-root");
+    /// The `--allow-fs` sandbox (decision Q-3 (a)): no confinement, so a read, and a write that
+    /// isn't protected, get their path back as given and the OS treats it exactly as without a
+    /// sandbox (relative paths against the live process cwd, which the `cwd` builtin returns).
+    /// `dir` is the image's directory, named by the Protected note's hint.
+    pub fn protect_only(dir: &Path, protected: &[PathBuf]) -> Sandbox {
+        let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let (protected, protected_ids) = protection(protected);
         Sandbox {
+            mode: Mode::ProtectOnly,
             cwd: root.clone(),
             root,
+            protected,
+            protected_ids,
+        }
+    }
+
+    /// A sandbox that refuses every path, for when the real one can't be built (the image's
+    /// directory `dir` vanished). Its notes and virtual cwd name `dir`.
+    pub fn refuse_all(dir: &Path) -> Sandbox {
+        Sandbox {
+            mode: Mode::RefuseAll,
+            root: dir.to_path_buf(),
+            cwd: dir.to_path_buf(),
             protected: Vec::new(),
             protected_ids: Vec::new(),
         }
     }
 
-    /// The canonical root every resolved path lies under.
+    /// The root every resolved path lies under (under `protect_only`, the image's directory).
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// The canonical virtual cwd (the process cwd if inside the root, else the root).
-    pub fn cwd(&self) -> &Path {
-        &self.cwd
+    /// The canonical virtual cwd (the process cwd if inside the root, else the root), or None
+    /// under `protect_only`: the `cwd` builtin then returns the process cwd, as without one.
+    pub fn cwd(&self) -> Option<&Path> {
+        (self.mode != Mode::ProtectOnly).then_some(self.cwd.as_path())
     }
 
     /// The canonical path to open for `path` (spec §4.3), or why not. An empty path or one with
@@ -86,6 +120,11 @@ impl Sandbox {
     pub fn resolve(&self, path: &str, access: Access) -> Result<PathBuf, Verdict> {
         if path.is_empty() || path.contains('\0') {
             return Ok(PathBuf::from(path));
+        }
+        match self.mode {
+            Mode::Confine => {}
+            Mode::RefuseAll => return Err(Verdict::Outside),
+            Mode::ProtectOnly => return self.resolve_unconfined(path, access),
         }
         let mut target = self.resolve_from(self.cwd.join(path), 0)?;
         if access == Access::Write {
@@ -99,6 +138,22 @@ impl Sandbox {
             target.push("");
         }
         Ok(target)
+    }
+
+    /// `resolve` under `protect_only`: `path` as given, unless it is a protected write. A path
+    /// whose canonical form can't be worked out (a missing directory on the way, a loop, no
+    /// process cwd) is handed to the OS, which fails it as it would without the sandbox.
+    fn resolve_unconfined(&self, path: &str, access: Access) -> Result<PathBuf, Verdict> {
+        if access == Access::Write {
+            let abs = match std::env::current_dir() {
+                Ok(cwd) => Some(cwd.join(path)),
+                Err(_) => Path::new(path).is_absolute().then(|| PathBuf::from(path)),
+            };
+            if let Some(Ok(target)) = abs.map(|a| self.resolve_from(a, 0)) {
+                self.check_write(&target)?;
+            }
+        }
+        Ok(PathBuf::from(path))
     }
 
     fn resolve_from(&self, abs: PathBuf, hops: usize) -> Result<PathBuf, Verdict> {
@@ -133,7 +188,7 @@ impl Sandbox {
                 },
             }
         };
-        if !canon.starts_with(&self.root) {
+        if self.mode == Mode::Confine && !canon.starts_with(&self.root) {
             return Err(Verdict::Outside);
         }
         rest.reverse();
@@ -157,10 +212,35 @@ impl Sandbox {
         }
     }
 
-    /// Task 5 fills this in.
-    fn check_write(&self, _target: &Path) -> Result<(), Verdict> {
+    /// Refuses a write to canonical `target` if it is a protected file (by path, or by inode
+    /// for a hard link), an export marker, or lies in a directory holding one up to the root
+    /// (under `protect_only`, up to `/`), spec §4.5.
+    fn check_write(&self, target: &Path) -> Result<(), Verdict> {
+        if self.protected.iter().any(|p| p == target)
+            || file_id(target).is_some_and(|id| self.protected_ids.contains(&id))
+            || target.file_name().is_some_and(|n| n == EXPORT_MARKER)
+        {
+            return Err(Verdict::Protected);
+        }
+        let mut dir = target.parent();
+        while let Some(d) = dir {
+            if d.join(EXPORT_MARKER).symlink_metadata().is_ok() {
+                return Err(Verdict::Protected);
+            }
+            if self.mode == Mode::Confine && d == self.root {
+                break;
+            }
+            dir = d.parent();
+        }
         Ok(())
     }
+}
+
+/// The canonical paths of `protected`, and the (dev, inode) of those that exist.
+fn protection(protected: &[PathBuf]) -> (Vec<PathBuf>, Vec<(u64, u64)>) {
+    let paths: Vec<PathBuf> = protected.iter().map(|p| canonical_file(p)).collect();
+    let ids = paths.iter().filter_map(|p| file_id(p)).collect();
+    (paths, ids)
 }
 
 /// `p` canonical if it exists, else its canonical parent joined with its name.
@@ -228,7 +308,7 @@ mod tests {
             s.resolve("sub/../a.txt", Access::Read),
             Ok(canon.join("a.txt"))
         );
-        assert_eq!(s.cwd(), canon.as_path());
+        assert_eq!(s.cwd(), Some(canon.as_path()));
     }
 
     #[test]
@@ -376,12 +456,23 @@ mod tests {
 
     #[test]
     fn refuse_all_refuses_everything() {
-        let s = Sandbox::refuse_all();
-        for p in ["/", "/etc/hosts", "x", "../x", ".", "nodir/x"] {
+        let (_b, root) = tree("refuse");
+        let s = Sandbox::refuse_all(&root);
+        for p in [
+            "/",
+            "/etc/hosts",
+            "x",
+            "../x",
+            ".",
+            "nodir/x",
+            "a.txt",
+            "sub",
+        ] {
             assert_eq!(s.resolve(p, Access::Read), Err(Verdict::Outside), "{p}");
             assert_eq!(s.resolve(p, Access::Write), Err(Verdict::Outside), "{p}");
         }
-        assert_eq!(s.cwd(), Path::new("/nonexistent-alang-root"));
+        assert_eq!(s.cwd(), Some(root.as_path()));
+        assert_eq!(s.root(), root.as_path());
     }
 
     #[test]
@@ -389,8 +480,110 @@ mod tests {
         let (b, root) = tree("cwd");
         let canon = root.canonicalize().unwrap();
         let s = Sandbox::new(&root, &root.join("sub"), &[]).unwrap();
-        assert_eq!(s.cwd(), canon.join("sub").as_path());
+        assert_eq!(s.cwd(), Some(canon.join("sub").as_path()));
         let s = Sandbox::new(&root, &b, &[]).unwrap();
-        assert_eq!(s.cwd(), canon.as_path());
+        assert_eq!(s.cwd(), Some(canon.as_path()));
+    }
+
+    /// The image `app.alang` with its `-wal` (not yet created) and log, protected in `root`.
+    fn image(root: &Path) -> Vec<PathBuf> {
+        std::fs::write(root.join("app.alang"), "db").unwrap();
+        vec![
+            root.join("app.alang"),
+            root.join("app.alang-wal"),
+            root.join("app.alang.interactions.jsonl"),
+        ]
+    }
+
+    #[test]
+    fn protected_files_refuse_writes_not_reads() {
+        let (_b, root) = tree("prot");
+        let prot = image(&root);
+        std::fs::hard_link(root.join("app.alang"), root.join("alias")).unwrap();
+        let s = Sandbox::new(&root, &root, &prot).unwrap();
+        assert!(s.resolve("app.alang", Access::Read).is_ok());
+        assert!(s.resolve("alias", Access::Read).is_ok());
+        for p in [
+            "app.alang",
+            "app.alang-wal",
+            "app.alang.interactions.jsonl",
+            "alias",
+            "sub/../app.alang",
+        ] {
+            assert_eq!(s.resolve(p, Access::Write), Err(Verdict::Protected), "{p}");
+        }
+        assert!(s.resolve("app.alang-shm", Access::Write).is_ok());
+    }
+
+    #[test]
+    fn symlinks_to_protected_files_are_protected() {
+        let (_b, root) = tree("protlink");
+        let prot = image(&root);
+        symlink("app.alang", root.join("l")).unwrap();
+        // Dangling: the `-wal` doesn't exist yet.
+        symlink("app.alang-wal", root.join("w")).unwrap();
+        let s = Sandbox::new(&root, &root, &prot).unwrap();
+        assert!(s.resolve("l", Access::Read).is_ok());
+        assert_eq!(s.resolve("l", Access::Write), Err(Verdict::Protected));
+        assert_eq!(s.resolve("w", Access::Write), Err(Verdict::Protected));
+    }
+
+    #[test]
+    fn export_directories_and_markers_are_protected() {
+        let (_b, root) = tree("exp");
+        std::fs::create_dir_all(root.join("src/terms")).unwrap();
+        std::fs::write(root.join("src").join(EXPORT_MARKER), "alang-export 2\n").unwrap();
+        let s = sbx(&root);
+        assert_eq!(
+            s.resolve("src/locks.txt", Access::Write),
+            Err(Verdict::Protected)
+        );
+        assert_eq!(
+            s.resolve("src/terms/x.al", Access::Write),
+            Err(Verdict::Protected)
+        );
+        assert!(s.resolve("src/terms/x.al", Access::Read).is_ok());
+        assert_eq!(
+            s.resolve("sub/.alang-export", Access::Write),
+            Err(Verdict::Protected)
+        );
+        assert!(s.resolve("sub/x.txt", Access::Write).is_ok());
+    }
+
+    #[test]
+    fn protect_only_lifts_the_confinement_but_not_the_protection() {
+        let (b, root) = tree("ponly");
+        let prot = image(&root);
+        std::fs::create_dir_all(b.join("exp")).unwrap();
+        std::fs::write(b.join("exp").join(EXPORT_MARKER), "alang-export 2\n").unwrap();
+        let s = Sandbox::protect_only(&root, &prot);
+        assert_eq!(s.cwd(), None);
+        assert_eq!(s.root(), root.canonicalize().unwrap().as_path());
+        // Reads, and unprotected writes, come back as given: the OS sees what it would without
+        // the sandbox (relative paths, missing directories, trailing slashes).
+        for p in ["/etc/hosts", "../secret.txt", "x", "nodir/x", "new/"] {
+            assert_eq!(s.resolve(p, Access::Read), Ok(PathBuf::from(p)), "{p}");
+        }
+        let out = b.join("out.txt");
+        let out = out.to_str().unwrap();
+        for p in [out, "nodir/x", "new/"] {
+            assert_eq!(s.resolve(p, Access::Write), Ok(PathBuf::from(p)), "{p}");
+        }
+        let img = root.join("app.alang");
+        assert_eq!(
+            s.resolve(img.to_str().unwrap(), Access::Write),
+            Err(Verdict::Protected)
+        );
+        let wal = root.join("app.alang-wal");
+        assert_eq!(
+            s.resolve(wal.to_str().unwrap(), Access::Write),
+            Err(Verdict::Protected)
+        );
+        // An export outside the image's directory is protected too.
+        let exp = b.join("exp/x.al");
+        assert_eq!(
+            s.resolve(exp.to_str().unwrap(), Access::Write),
+            Err(Verdict::Protected)
+        );
     }
 }

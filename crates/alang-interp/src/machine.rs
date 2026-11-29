@@ -1962,10 +1962,13 @@ impl<'p> Machine<'p, '_, '_> {
                 self.option(w)
             }
             Cwd => {
-                let d = match &self.fs {
-                    FsPolicy::Open => os::cwd(),
-                    FsPolicy::Confined(s) => s
-                        .cwd()
+                let virt = match &self.fs {
+                    FsPolicy::Open => None,
+                    FsPolicy::Confined(s) => s.cwd(),
+                };
+                let d = match virt {
+                    None => os::cwd(),
+                    Some(c) => c
                         .to_str()
                         .map(str::to_string)
                         .ok_or_else(|| "the working directory is not valid UTF-8".to_string()),

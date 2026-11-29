@@ -145,3 +145,79 @@ fn allow_fs_lifts_the_confinement() {
     assert!(r["value"].as_str().unwrap().starts_with("(Ok "), "{r}");
     assert!(r.get("notes").is_none(), "{r}");
 }
+
+/// The interaction log, relative to the image's directory.
+const LOG: &str = alang_mcp::log::FILE;
+
+fn assert_protected(r: &Value, p: &str) {
+    assert_eq!(r["value"], "(Err (Other \"not allowed\"))", "{p}: {r}");
+    assert_eq!(r["notes"][0]["code"], "fs.not_allowed", "{p}: {r}");
+    assert!(
+        r["notes"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("belongs to the codebase"),
+        "{p}: {r}"
+    );
+}
+
+#[test]
+fn eval_cannot_overwrite_the_codebase_its_log_or_an_export() {
+    let f = fx(false);
+    std::fs::create_dir_all(f.dir.join("exp")).unwrap();
+    std::fs::write(f.dir.join("exp/.alang-export"), "alang-export 2\n").unwrap();
+    for p in [
+        "code.db",
+        "code.db-wal",
+        LOG,
+        "exp/locks.txt",
+        "exp/.alang-export",
+        ".alang-export",
+    ] {
+        let r = f.eval(&format!("(write-file \"x\" {p:?})"));
+        assert_protected(&r, p);
+    }
+    f.ok("ls", json!({})); // the image is intact
+    let r = f.eval("(write-file \"x\" \"other.txt\")");
+    assert_eq!(r["value"], "(Ok unit)", "{r}");
+}
+
+#[test]
+fn allow_fs_still_protects_the_codebase() {
+    let f = fx(true);
+    // Relative paths are the process cwd's under `--allow-fs`; name the image absolutely.
+    let db = f.dir.join("code.db");
+    let r = f.eval(&format!(
+        "(write-file \"x\" {:?})",
+        db.display().to_string()
+    ));
+    assert_protected(&r, "code.db");
+    f.ok("ls", json!({}));
+    let r = f.eval("(read-file \"/etc/hosts\")");
+    assert!(r["value"].as_str().unwrap().starts_with("(Ok "), "{r}");
+    assert!(r.get("notes").is_none(), "{r}");
+    let r = f.eval("(cwd)");
+    assert_eq!(
+        r["value"],
+        format!(
+            "{:?}",
+            std::env::current_dir().unwrap().display().to_string()
+        ),
+        "{r}"
+    );
+}
+
+#[test]
+fn debug_eval_cannot_reach_files() {
+    // `debug_eval` runs no io at all, so its sub-runs never reach the file builtins.
+    let f = fx(false);
+    let r = f.ok("debug_start", json!({ "expr": "(+ 1 2)" }));
+    let id = r["session"].clone();
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(read-file \"/etc/hosts\")" }),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "debug.eval_effect", "{ds:#?}");
+}

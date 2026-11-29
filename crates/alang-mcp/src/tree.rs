@@ -8,7 +8,8 @@ use alang_store::{Bundle, Hash, Kind, Manifest, MemberRef, Note, NoteSet, Source
 use alang_syntax::{Diagnostic, Form, TopLevel, parse_batch, qualify};
 
 /// The marker file that identifies an export directory, and its contents (format version 2).
-pub const MARKER: &str = ".alang-export";
+/// The eval sandbox protects every directory holding it, so the name is defined there.
+pub const MARKER: &str = alang_interp::sandbox::EXPORT_MARKER;
 pub const MARKER_TEXT: &str = "alang-export 2\n";
 /// Trees written before S1 (argument order, image format 5): their sources call builtins and std
 /// in the old order, so they are refused until a person has rewritten them.

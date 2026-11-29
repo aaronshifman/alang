@@ -770,3 +770,11 @@ fn a_bare_operation_inside_quote_is_refused() {
         "{e:?}"
     );
 }
+
+#[test]
+fn term_member_finds_a_current_definition() {
+    let (c, _) = setup(LIST, "two");
+    let (h, i) = Source::term_member(&c, "len").unwrap().unwrap();
+    assert_eq!(Source::term_name(&c, &h, i).unwrap(), "len");
+    assert_eq!(Source::term_member(&c, "nothing").unwrap(), None);
+}

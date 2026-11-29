@@ -29,6 +29,7 @@ mod resolve;
 mod rows;
 mod scratch;
 mod srcmap;
+mod via;
 mod view;
 mod walk;
 

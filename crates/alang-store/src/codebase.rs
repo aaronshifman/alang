@@ -238,6 +238,37 @@ fn data_head(name: &str, params: usize) -> String {
     }
 }
 
+/// `data_head` followed by the type's options, the via names relative to the type's namespace
+/// as its source writes them (A13): `geo.Shape (opaque) (generate-via shape-of)`.
+fn data_text(name: &str, params: usize, o: &crate::hir::HOptions) -> String {
+    let mut out = data_head(name, params);
+    if o.opaque {
+        out.push_str(" (opaque)");
+    }
+    for role in alang_types::ViaRole::ALL {
+        if let Some(r) = crate::via::rel(o, role) {
+            out.push_str(&format!(" ({} {r})", role.option()));
+        }
+    }
+    out
+}
+
+/// The options of a checked type, relative to its namespace, as they are hashed.
+fn info_options(d: &alang_types::DataInfo) -> crate::hir::HOptions {
+    let rel = |f: &Option<String>| {
+        f.as_deref().map(|f| {
+            crate::libs::relative(namespace_of(&d.name), f)
+                .unwrap_or(f)
+                .to_string()
+        })
+    };
+    crate::hir::HOptions {
+        opaque: d.opaque,
+        generate_via: rel(&d.generate_via),
+        canonical_via: rel(&d.canonical_via),
+    }
+}
+
 /// A checked and hashed batch, not yet stored.
 pub(crate) struct Prepared {
     pub forms: Vec<TopLevel>,
@@ -289,7 +320,10 @@ impl Prepared {
             name: n.clone(),
             hash: *h,
             idx: *i,
-            type_text: data_head(n, self.checked.env.data(n).map_or(0, |d| d.params.len())),
+            type_text: match self.checked.env.data(n) {
+                Some(d) => data_text(n, d.params.len(), &info_options(d)),
+                None => data_head(n, 0),
+            },
             notes: 0,
             matched_notes: Vec::new(),
         });
@@ -541,6 +575,20 @@ pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec
                 .iter()
                 .map(|(n, h, i)| (Kind::Term, n, *h, *i)),
         );
+    // The batch's data members, old and new, and the types naming its terms as via functions:
+    // rebinding can change what their via names mean (A1.4).
+    let mut data = Vec::new();
+    for (n, h, i) in &p.batch.data_names {
+        data.push(MemberRef { hash: *h, idx: *i });
+        data.extend(get_name(conn, Kind::Data, n)?);
+    }
+    let terms: Vec<&str> = p
+        .batch
+        .term_names
+        .iter()
+        .map(|(n, ..)| n.as_str())
+        .collect();
+    let watch = crate::via::Watch::before(conn, data, &terms)?;
     for (kind, name, h, i) in all {
         let new = MemberRef { hash: h, idx: i };
         let old = get_name(conn, kind, name)?;
@@ -557,7 +605,23 @@ pub(crate) fn bind(conn: &Connection, p: &Prepared, cause: &str) -> DbResult<Vec
             new,
         });
     }
+    watch.after(conn)?;
     Ok(out)
+}
+
+/// `resolve.opaque_ctor` for each of `forms` (full names, as now stored) that uses a
+/// constructor of an opaque type its binder's namespace may not (A9): a rename moved the form
+/// or the type. Checked against the names as they are after the rename.
+fn refuse_opaque_moves(conn: &Connection, forms: &[Form]) -> Res<()> {
+    if forms.is_empty() {
+        return Ok(());
+    }
+    let scope = Scope::from_env(&load_view(conn, &[]).map_err(one)?.env);
+    let errs: Vec<Diagnostic> = forms
+        .iter()
+        .flat_map(|f| crate::resolve::opaque_violations(&scope, f))
+        .collect();
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
 /// Rejects binder names containing `#`, which is reserved for the `Name#hash` display names of
@@ -1044,6 +1108,8 @@ fn propagate_from(
     let mut revive = revive.into_iter();
     // Propagation rebinds rows but never adds or removes one, so the names stay.
     let requires = crate::requires::requires_rows(conn)?;
+    // The opaque constructors as the current names see them, rebuilt after a data type moves.
+    let mut opaque_scope: Option<Scope> = None;
     loop {
         let (groups, todo_only, reviving) = if let Some(g) = revive.next() {
             (vec![Recheck::Group(g)], false, true)
@@ -1058,7 +1124,7 @@ fn propagate_from(
             break;
         };
         for g in groups {
-            let (kind, group_names) = match g {
+            let (kind, mut group_names) = match g {
                 Recheck::Group(g) => g,
                 Recheck::Dependent(dep) => {
                     // Property groups are tagged apart from code (`prop_tag`), so a member's row
@@ -1113,6 +1179,32 @@ fn propagate_from(
                 add_todo(conn, todo, kind, &group_names, &reason)?;
                 continue;
             }
+            // The checker does not apply the opaque rule (A9), which resolution does: a user of
+            // a type that turned opaque, outside the type's namespace, goes to todo.
+            if opaque_scope.is_none() {
+                opaque_scope = Some(Scope::from_env(&load_view(conn, &[])?.env));
+            }
+            let scope = opaque_scope.as_ref().expect("just set");
+            if scope.has_opaque() {
+                let mut kept = Vec::new();
+                for (n, m) in group_names {
+                    let form = if kind.is_prop() {
+                        stored_prop_form(conn, kind, &n)?
+                    } else {
+                        Form::Top(stored_form(conn, kind, &n)?)
+                    };
+                    let ds = crate::resolve::opaque_violations(scope, &form);
+                    if ds.is_empty() {
+                        kept.push((n, m));
+                    } else {
+                        add_todo(conn, todo, kind, &[(n, m)], &describe(&ds))?;
+                    }
+                }
+                group_names = kept;
+                if group_names.is_empty() {
+                    continue;
+                }
+            }
             if kind.is_prop() {
                 recheck_props(conn, kind, &group_names, &requires, moved, todo)?;
                 continue;
@@ -1162,6 +1254,9 @@ fn propagate_from(
                             if moves > cap {
                                 return Err(update_cycle(&counts));
                             }
+                        }
+                        if bound.iter().any(|mv| mv.kind == Kind::Data) {
+                            opaque_scope = None;
                         }
                         for mv in bound {
                             *counts.entry((mv.kind, mv.name.clone())).or_default() += 1;
@@ -2214,6 +2309,9 @@ impl Codebase {
         } {
             reserved(new, what).map_err(|d| one(d.at_path(&AstPath::root(old))))?;
         }
+        if let Some(d) = crate::via::refuse_rename(&self.conn, kind, old, new).map_err(one)? {
+            return Err(one(d));
+        }
         if kind == Kind::Data && namespace_of(old) != namespace_of(new) {
             return Err(one(Diagnostic::new(
                 "store.rename_namespace",
@@ -2304,6 +2402,13 @@ impl Codebase {
         }
         let own = stored_form(&tx, kind, old).map_err(one)?;
         let own = renamed_form(&own, kind, old, new, old, &ops).map_err(one)?;
+        // A data type's canonical name may move to a twin (A1.5), changing what its via names
+        // mean; a definition's new namespace may not see the opaque constructors it uses (A9).
+        let watch = match kind {
+            Kind::Data => Some(crate::via::Watch::before(&tx, [m], &[]).map_err(one)?),
+            _ => None,
+        };
+        let mut moved_forms = vec![Form::Top(own.clone())];
         set_name(&tx, kind, old, None, &format!("rename to {new}")).map_err(one)?;
         set_name(
             &tx,
@@ -2320,6 +2425,7 @@ impl Codebase {
             for (row, pm) in spec_rows(&tx, old).map_err(one)? {
                 let form = stored_prop_form(&tx, Kind::Spec, &row).map_err(one)?;
                 let form = renamed_prop(&form, kind, old, new, &row, &ops).map_err(one)?;
+                moved_forms.push(form.clone());
                 let new_row = prop_name(new, prop_part(&row));
                 set_name(&tx, Kind::Spec, &row, None, &format!("rename to {new_row}"))
                     .map_err(one)?;
@@ -2393,6 +2499,12 @@ impl Codebase {
                     set_name_source(&tx, k, &n, &renamed).map_err(one)?;
                 }
             }
+        }
+        if let Some(w) = watch {
+            w.after(&tx).map_err(one)?;
+        }
+        if kind == Kind::Term {
+            refuse_opaque_moves(&tx, &moved_forms)?;
         }
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(())
@@ -2484,6 +2596,24 @@ impl Codebase {
         if !locked.is_empty() {
             return Err(locked);
         }
+        // A type and its via functions move together, or neither does (A1.3).
+        if let Some(d) = crate::via::refuse_split(&tx, &moved_name).map_err(one)? {
+            return Err(one(d));
+        }
+        // A moved data type's canonical name may move to a twin (A1.5).
+        let watch = crate::via::Watch::before(
+            &tx,
+            moves
+                .iter()
+                .filter(|(k, ..)| *k == Kind::Data)
+                .map(|(.., m)| *m),
+            &moves
+                .iter()
+                .filter(|(k, ..)| *k == Kind::Term)
+                .map(|(_, n, ..)| n.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(one)?;
         // A moved name keeps its last segment, which `define` already kept off built-in names,
         // but check rather than trust that.
         for (kind, from, to, _) in &moves {
@@ -2579,18 +2709,24 @@ impl Codebase {
             })
         };
         let mut sources: HashMap<(Kind, String), (String, String)> = HashMap::new();
+        // The forms the rename rewrites, as rewritten, for the opaque rule (A9).
+        let mut rewritten: Vec<Form> = Vec::new();
         for kind in Kind::ALL {
             for (n, _) in names(&tx, kind).map_err(one)? {
-                let (src, new_src) = if kind.is_prop() || kind == Kind::Assumption {
+                let (src, to) = if kind.is_prop() || kind == Kind::Assumption {
                     let form = stored_prop_form(&tx, kind, &n).map_err(one)?;
                     let to =
                         map_form(&form, &mut rename).expect("renaming a namespace never fails");
-                    (form.to_sexpr().to_string(), to.to_sexpr().to_string())
+                    (form.to_sexpr().to_string(), to)
                 } else {
                     let form = stored_form(&tx, kind, &n).map_err(one)?;
                     let to = map_top(&form, &mut rename).expect("renaming a namespace never fails");
-                    (form.to_sexpr().to_string(), to.to_sexpr().to_string())
+                    (form.to_sexpr().to_string(), Form::Top(to))
                 };
+                let new_src = to.to_sexpr().to_string();
+                if new_src != src {
+                    rewritten.push(to);
+                }
                 sources.insert((kind, n), (src, new_src));
             }
         }
@@ -2629,6 +2765,8 @@ impl Codebase {
                 Ok(map_form(form, &mut rename).expect("renaming a namespace never fails"))
             })?;
         }
+        watch.after(&tx).map_err(one)?;
+        refuse_opaque_moves(&tx, &rewritten)?;
         tx.commit().map_err(|e| one(internal(e)))?;
         let mut out: Vec<(Kind, String, String)> =
             moves.into_iter().map(|(k, f, t, _)| (k, f, t)).collect();
@@ -2776,16 +2914,11 @@ impl Codebase {
             }
             Kind::Assumption => String::new(),
             Kind::Data => {
-                let arity = match view.data_names.get(&m).and_then(|n| view.env.data(n)) {
-                    Some(d) => d.params.len(),
-                    None => {
-                        load_data_group(&self.conn, m.hash)?
-                            .get(m.idx as usize)
-                            .ok_or_else(|| internal("member index out of range"))?
-                            .params as usize
-                    }
-                };
-                data_head(&name, arity)
+                let d = load_data_group(&self.conn, m.hash)?
+                    .into_iter()
+                    .nth(m.idx as usize)
+                    .ok_or_else(|| internal("member index out of range"))?;
+                data_text(&name, d.params as usize, &d.options)
             }
             Kind::Effect => {
                 let params = if current {

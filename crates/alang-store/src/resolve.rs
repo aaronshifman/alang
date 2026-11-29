@@ -274,6 +274,11 @@ impl Scope {
         }
     }
 
+    /// Whether some constructor in the scope belongs to an opaque type.
+    pub fn has_opaque(&self) -> bool {
+        !self.opaque.is_empty()
+    }
+
     /// Makes `ctor` a constructor of an opaque type.
     pub fn add_opaque(&mut self, ctor: String, o: Opaque) {
         self.opaque.insert(ctor, o);
@@ -811,6 +816,28 @@ impl<'a> Resolver<'a> {
         .expect("shortening never fails");
         (form, ok)
     }
+}
+
+/// The `resolve.opaque_ctor` errors of `form`, already resolved (full names), against `scope`:
+/// the constructors it uses of opaque types whose namespace its binder's is not (A9). Stored
+/// forms are re-checked this way when their binder or a type they use moves or turns opaque.
+pub(crate) fn opaque_violations(scope: &Scope, form: &Form) -> Vec<Diagnostic> {
+    let root = form.name().to_string();
+    let code_ns = namespace_of(&root);
+    let mut errs = Vec::new();
+    let mut seen = BTreeSet::new();
+    map_form(form, &mut |site, n, _| {
+        if let Site::Ctor = site
+            && let Some(o) = scope.opaque.get(n)
+            && !opaque_visible(&o.home, code_ns)
+            && seen.insert(n.to_string())
+        {
+            errs.push(at_form(opaque_err(n, o), &root));
+        }
+        Ok(n.to_string())
+    })
+    .expect("checking names never fails");
+    errs
 }
 
 /// `form` (full names) with every name under `ns.` made relative to `ns`, or the names it

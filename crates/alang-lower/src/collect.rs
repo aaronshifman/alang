@@ -17,6 +17,9 @@ pub trait Source {
     /// A user effect's current name (or `Name#hash`), and each operation's name and argument
     /// count, in operation order.
     fn effect(&self, hash: &Hash) -> Result<(String, Vec<(String, u32)>), Diagnostic>;
+    /// The member a current definition name is bound to, if any: how a data type's via
+    /// functions, which its hash names only by name, are found (A1.2).
+    fn term_member(&self, name: &str) -> Result<Option<(Hash, u32)>, Diagnostic>;
 }
 
 impl Source for Codebase {
@@ -38,6 +41,12 @@ impl Source for Codebase {
 
     fn effect(&self, hash: &Hash) -> Result<(String, Vec<(String, u32)>), Diagnostic> {
         Codebase::effect_ops(self, hash)
+    }
+
+    fn term_member(&self, name: &str) -> Result<Option<(Hash, u32)>, Diagnostic> {
+        Ok(self
+            .current_member(alang_store::Kind::Term, name)?
+            .map(|m| (m.hash, m.idx)))
     }
 }
 

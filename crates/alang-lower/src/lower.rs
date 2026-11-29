@@ -186,6 +186,9 @@ pub(crate) struct Lowerer<'a> {
     effect_ids: HashMap<Hash, EffectId>,
     /// `%apply{m}`, by m (see `Program.applies`).
     applies: BTreeMap<u32, FunId>,
+    /// See `Program.canon` and `Program.applied`.
+    canon: Vec<CanonInfo>,
+    applied: BTreeMap<(Hash, u32), FunId>,
 }
 
 /// A known function's name, origin and arity.
@@ -273,6 +276,8 @@ impl<'a> Lowerer<'a> {
             effects: Vec::new(),
             effect_ids: HashMap::new(),
             applies: BTreeMap::new(),
+            canon: Vec::new(),
+            applied: BTreeMap::new(),
         }
     }
 
@@ -312,6 +317,8 @@ impl<'a> Lowerer<'a> {
                 .map(|(i, e)| (e.hash, i as EffectId))
                 .collect(),
             applies: base.applies.clone(),
+            canon: base.canon.clone(),
+            applied: base.applied.clone(),
         }
     }
 
@@ -366,20 +373,8 @@ impl<'a> Lowerer<'a> {
             };
             match self.known[&(*h, *i)] {
                 Lowered::Fun { id, arity } => {
-                    let mut fb = FnBuilder::new(&m.name, &cx.name, cx.origin);
-                    let mut scope = Vec::new();
-                    let mut body = &m.def.body;
-                    for _ in 0..arity {
-                        let HCore::Lam { body: b, .. } = body else {
-                            return Err(LowerError::Internal("arity miscounted".into()));
-                        };
-                        let v = fb.param();
-                        bind(&mut fb, &mut scope, v, cx.nodes.site(body, 0, 0));
-                        body = b;
-                    }
-                    body_mark(&mut fb, &cx, body);
-                    self.expr(&mut fb, &cx, &mut scope, body, Cont::Tail)?;
-                    self.funs[id as usize] = Some(fb.finish()?);
+                    let f = self.lam_fun(&cx, arity, &m.def.body)?;
+                    self.funs[id as usize] = Some(f);
                 }
                 Lowered::Caf(g) => {
                     let init = self.globals[g as usize].init;
@@ -387,6 +382,90 @@ impl<'a> Lowerer<'a> {
                     self.funs[init as usize] = Some(f);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The function of `arity` parameters, `body`'s leading lambdas, that returns the value of
+    /// what is under them.
+    fn lam_fun(&mut self, cx: &DefCtx, arity: usize, body: &HCore) -> Result<Fun, LowerError> {
+        let mut fb = FnBuilder::new(&cx.name, &cx.name, cx.origin);
+        let mut scope = Vec::new();
+        let mut body = body;
+        for _ in 0..arity {
+            let HCore::Lam { body: b, .. } = body else {
+                return Err(LowerError::Internal("arity miscounted".into()));
+            };
+            let v = fb.param();
+            bind(&mut fb, &mut scope, v, cx.nodes.site(body, 0, 0));
+            body = b;
+        }
+        body_mark(&mut fb, cx, body);
+        self.expr(&mut fb, cx, &mut scope, body, Cont::Tail)?;
+        fb.finish()
+    }
+
+    /// A 1-ary function applying the member `m`: its own function when it has one parameter,
+    /// otherwise a wrapper `name` (`(fn (x) (m x))`) that belongs to no definition.
+    fn one_ary(&mut self, m: (Hash, u32), name: String) -> Result<FunId, LowerError> {
+        let k = self.known.get(&m).copied().ok_or_else(|| {
+            LowerError::Internal(format!("{name}: member {} was not collected", m.0.short()))
+        })?;
+        if let Lowered::Fun { id, arity: 1 } = k {
+            return Ok(id);
+        }
+        // The wrapper's types are never read by lowering.
+        let body = HCore::Lam {
+            param_ty: alang_store::HTy::Con(TyRef::Builtin("Int".into()), vec![]),
+            body: Box::new(HCore::App(
+                Box::new(HCore::Ref {
+                    target: TermRef::Def {
+                        group: m.0,
+                        index: m.1,
+                    },
+                    inst: vec![],
+                }),
+                Box::new(HCore::Var {
+                    index: 0,
+                    inst: vec![],
+                }),
+            )),
+        };
+        let cx = DefCtx {
+            group: None,
+            origin: None,
+            name,
+            nodes: Nodes::Fixed(NO_NODE),
+        };
+        let f = self.lam_fun(&cx, 1, &body)?;
+        let id = self.reserve();
+        self.funs[id as usize] = Some(f);
+        Ok(id)
+    }
+
+    /// Gives each collected canonical type not yet in `canon` its entry, and each applied
+    /// member not yet in `applied` its function (after `define_all`).
+    fn canonicals(&mut self) -> Result<(), LowerError> {
+        let c = self.c;
+        for (ty, k) in &c.canonical {
+            if self.canon.iter().any(|k| k.ty == *ty) {
+                continue;
+            }
+            let name = c.data_names.get(ty).cloned().unwrap_or_default();
+            let fun = self.one_ary(k.fun, format!("canon%{name}"))?;
+            self.canon.push(CanonInfo {
+                ty: *ty,
+                fun,
+                via: k.generate_via.clone(),
+            });
+        }
+        for m in &c.applied {
+            if self.applied.contains_key(m) {
+                continue;
+            }
+            let name = c.terms.get(m).map(|t| t.name.clone()).unwrap_or_default();
+            let fun = self.one_ary(*m, format!("applied%{name}"))?;
+            self.applied.insert(*m, fun);
         }
         Ok(())
     }
@@ -404,6 +483,7 @@ impl<'a> Lowerer<'a> {
     fn program(mut self, entry: &HDef, name: &str) -> Result<Program, LowerError> {
         self.declare();
         self.define_all()?;
+        self.canonicals()?;
         let cx = DefCtx {
             group: None,
             origin: None,
@@ -436,6 +516,21 @@ impl<'a> Lowerer<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         let prelude = self.ctors.prelude.clone();
         let members = self.known.into_iter().collect();
+        let ctor_canon = if self.canon.is_empty() {
+            Vec::new()
+        } else {
+            let index: HashMap<(Hash, u32), u32> = self
+                .canon
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.ty, i as u32))
+                .collect();
+            self.ctors
+                .infos
+                .iter()
+                .map(|c| index.get(&c.ty).copied())
+                .collect()
+        };
         Ok(Program {
             ctors: self.ctors.infos,
             prelude,
@@ -446,6 +541,9 @@ impl<'a> Lowerer<'a> {
             members,
             effects: self.effects,
             applies: self.applies,
+            canon: self.canon,
+            ctor_canon,
+            applied: self.applied,
         })
     }
 

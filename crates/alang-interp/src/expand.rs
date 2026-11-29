@@ -488,10 +488,12 @@ fn stage0_refs(e: &HCore, group: Option<Hash>, level: u32, out: &mut Vec<Key>) {
 
 /// Drops the members of `col` that `entry` no longer reaches (at any stage: quoted code names
 /// definitions too). Expanding a splice replaces its body, so what only the splice expression
-/// used, such as a code generator, is left behind.
+/// used, such as a code generator, is left behind. The canonical-via functions of the
+/// collected types and the applied members are roots too.
 fn prune(col: &mut Collected, entry: &HDef) {
     let mut seen: HashSet<Key> = HashSet::new();
-    let mut todo: Vec<Key> = Vec::new();
+    let mut todo: Vec<Key> = col.canonical.values().map(|c| c.fun).collect();
+    todo.extend(col.applied.iter().copied());
     refs(&entry.body, None, &mut todo);
     while let Some(k) = todo.pop() {
         if !seen.insert(k) {
@@ -631,6 +633,10 @@ fn absorb(into: &mut Collected, from: Collected) {
     for (k, e) in from.effects {
         into.effects.entry(k).or_insert(e);
     }
+    for (k, c) in from.canonical {
+        into.canonical.entry(k).or_insert(c);
+    }
+    into.applied.extend(from.applied);
 }
 
 /// Checks generated code as a fresh definition `{name}%splice` with type `scheme` (the spliced

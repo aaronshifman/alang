@@ -503,6 +503,24 @@ pub struct Program {
     /// it applies `clo` to x1 … xm in turn (m - 1 `CallClosure`s, then a `TailCallClosure`).
     /// The interpreter calls a clause through it (H28). Keyed by m.
     pub applies: BTreeMap<u32, FunId>,
+    /// The canonical-via functions of the program's types (L1), and for each constructor id
+    /// the index in `canon` of its type's. Both are empty when no type in the program has one:
+    /// the structural walks' unchanged fast path.
+    pub canon: Vec<CanonInfo>,
+    pub ctor_canon: Vec<Option<u32>>,
+    /// A 1-ary function applying each member a harness asked for (`Collected::add_applied`:
+    /// generate-via functions), by member.
+    pub applied: BTreeMap<(Hash, u32), FunId>,
+}
+
+/// A data type's canonical-via function (L1): a 1-ary function (the member itself, or a
+/// wrapper `canon%T` when it is a CAF), and the type's generate-via function's name relative
+/// to the type's namespace, which `show` prints (A7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanonInfo {
+    pub ty: (Hash, u32),
+    pub fun: FunId,
+    pub via: Option<String>,
 }
 
 /// What a definition was lowered to.

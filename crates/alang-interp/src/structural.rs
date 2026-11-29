@@ -368,6 +368,9 @@ mod tests {
             members: Default::default(),
             effects: vec![],
             applies: Default::default(),
+            canon: vec![],
+            ctor_canon: vec![],
+            applied: Default::default(),
         }
     }
 

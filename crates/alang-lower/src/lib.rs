@@ -14,7 +14,7 @@ mod quote;
 mod rc;
 mod validate;
 
-pub use collect::{Collected, Member, Source, collect};
+pub use collect::{Canonical, Collected, Member, Source, collect};
 pub use ctors::Ctors;
 pub use ir::*;
 pub use lower::{EXTENSION_ENTRY, LowerOptions, lower, lower_collected, lower_extension};

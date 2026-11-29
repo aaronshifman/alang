@@ -778,3 +778,139 @@ fn term_member_finds_a_current_definition() {
     assert_eq!(Source::term_name(&c, &h, i).unwrap(), "len");
     assert_eq!(Source::term_member(&c, "nothing").unwrap(), None);
 }
+
+const CANON: &str = "(data (L a) (N) (C a (L a)))
+     (def bag-items (fn (b) (match b ((Bag xs) xs))))
+     (data Bag (canonical-via bag-items) (Bag (L Int)))
+     (def wr-items (let ((f (fn (w) (match w ((Wr n) n))))) f))
+     (data Wr (canonical-via wr-items) (Wr Int))
+     (def mk-gv (fn (n) (Gv n)))
+     (def gv-n (fn (g) (match g ((Gv n) n))))
+     (data Gv (generate-via mk-gv) (canonical-via gv-n) (Gv Int))";
+
+fn canon_of<'p>(p: &'p Program, ctor: &str) -> &'p CanonInfo {
+    let id = p.ctors.iter().position(|c| c.name == ctor).unwrap();
+    let k = p.ctor_canon[id].unwrap_or_else(|| panic!("{ctor} has a canonical function"));
+    &p.canon[k as usize]
+}
+
+#[test]
+fn canonical_types_get_a_function_per_constructor() {
+    let p = lowered(CANON, "(eq (Bag (N)) (Bag (N)))");
+    let bag = canon_of(&p, "Bag");
+    assert_eq!(bag.via, None);
+    // bag-items is a 1-ary function: it is used directly.
+    assert_eq!(fun(&p, "bag-items").0, bag.fun);
+    assert_eq!(p.ctor_canon.len(), p.ctors.len());
+    // The list's constructors have none.
+    let n = p.ctors.iter().position(|c| c.name == "N").unwrap();
+    assert_eq!(p.ctor_canon[n], None);
+    // A program without canonical types has an empty table (the unchanged fast path).
+    let plain = lowered("(data T (A))", "(eq (A) (A))");
+    assert!(plain.ctor_canon.is_empty() && plain.canon.is_empty());
+}
+
+#[test]
+fn a_caf_canonical_function_gets_a_one_argument_wrapper() {
+    let p = lowered(CANON, "(eq (Wr 1) (Wr 1))");
+    let wr = canon_of(&p, "Wr");
+    let (id, f) = fun(&p, "canon%Wr");
+    assert_eq!(wr.fun, id);
+    assert_eq!(f.params.len(), 1);
+    // A type the entry never mentions is still not in the table.
+    assert!(!p.ctors.iter().any(|c| c.name == "Bag"));
+}
+
+#[test]
+fn the_canonical_table_records_the_generate_via_name() {
+    let p = lowered(CANON, "(eq (Gv 1) (Gv 2))");
+    let gv = canon_of(&p, "Gv");
+    assert_eq!(gv.via.as_deref(), Some("mk-gv"));
+    assert_eq!(fun(&p, "gv-n").0, gv.fun);
+}
+
+#[test]
+fn an_extension_appends_canonical_entries() {
+    let cb = codebase(CANON);
+    let base = lower_in(&cb, "(eq (Bag (N)) (Bag (N)))");
+    let entry = convert_expr(&cb, "(eq (Wr 1) (Wr 2))");
+    let mut col = collect(&cb, &entry).unwrap();
+    col.terms.retain(|k, _| !base.members.contains_key(k));
+    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
+    assert_eq!(&ext.canon[..base.canon.len()], &base.canon[..]);
+    assert_eq!(
+        &ext.ctor_canon[..base.ctor_canon.len()],
+        &base.ctor_canon[..]
+    );
+    assert_eq!(ext.ctor_canon.len(), ext.ctors.len());
+    assert_eq!(canon_of(&ext, "Bag"), canon_of(&base, "Bag"));
+    assert_eq!(canon_of(&ext, "Wr").fun, fun(&ext, "canon%Wr").0);
+}
+
+#[test]
+fn applied_members_get_one_argument_functions() {
+    let cb = codebase(&format!(
+        "{CANON}\n(def mk-wr (let ((f (fn (n) (Wr n)))) f))"
+    ));
+    let entry = convert_expr(&cb, "0");
+    let mut col = collect(&cb, &entry).unwrap();
+    let member = |n: &str| Source::term_member(&cb, n).unwrap().unwrap();
+    let (gv, wr) = (member("mk-gv"), member("mk-wr"));
+    col.add_applied(&cb, gv).unwrap();
+    col.add_applied(&cb, wr).unwrap();
+    let p = lower_collected(&col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    p.validate().unwrap_or_else(|e| panic!("{e}\n{p:#?}"));
+    assert_eq!(p.applied[&gv], fun(&p, "mk-gv").0);
+    let (id, f) = fun(&p, "applied%mk-wr");
+    assert_eq!((p.applied[&wr], f.params.len()), (id, 1));
+}
+
+/// The codebase, with its definitions' names hidden from `term_member`.
+struct NoMembers<'a>(&'a Codebase);
+
+impl Source for NoMembers<'_> {
+    fn term_group(&self, h: &alang_store::Hash) -> Result<Vec<HDef>, alang_syntax::Diagnostic> {
+        Source::term_group(self.0, h)
+    }
+    fn data_group(
+        &self,
+        h: &alang_store::Hash,
+    ) -> Result<Vec<alang_store::HData>, alang_syntax::Diagnostic> {
+        Source::data_group(self.0, h)
+    }
+    fn term_name(&self, h: &alang_store::Hash, i: u32) -> Result<String, alang_syntax::Diagnostic> {
+        Source::term_name(self.0, h, i)
+    }
+    fn data_name(&self, h: &alang_store::Hash, i: u32) -> Result<String, alang_syntax::Diagnostic> {
+        Source::data_name(self.0, h, i)
+    }
+    fn effect(
+        &self,
+        h: &alang_store::Hash,
+    ) -> Result<(String, Vec<(String, u32)>), alang_syntax::Diagnostic> {
+        Source::effect(self.0, h)
+    }
+    fn term_member(
+        &self,
+        _: &str,
+    ) -> Result<Option<(alang_store::Hash, u32)>, alang_syntax::Diagnostic> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn an_unbound_canonical_function_is_refused() {
+    let cb = codebase(CANON);
+    let entry = convert_expr(&cb, "(eq (Bag (N)) (Bag (N)))");
+    let d = collect(&NoMembers(&cb), &entry).unwrap_err();
+    assert_eq!(d.code, "lower.via_unbound");
+    assert!(
+        d.message.contains("`bag-items`") && d.message.contains("`Bag`"),
+        "{d:?}"
+    );
+    assert!(
+        d.hint.as_deref().is_some_and(|h| h.contains("bag-items")),
+        "{d:?}"
+    );
+}

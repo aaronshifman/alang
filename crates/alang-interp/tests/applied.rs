@@ -171,3 +171,18 @@ fn arguments_not_yet_applied_are_released_after_a_fault() {
     assert!(f.unwound);
     assert_eq!(heap.live(), 0);
 }
+
+#[test]
+fn a_canonical_function_the_entry_does_not_name_is_kept_through_expansion() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(def wr-items (let ((f (fn (w) (match w ((Wr n) n))))) f))
+         (data Wr (canonical-via wr-items) (Wr Int))",
+    )
+    .unwrap();
+    // Pruning after expansion keeps `wr-items`, which only the type names.
+    let prog = program(&cb, "(eq (Wr 1) (Wr 1))", &[]);
+    let wr = prog.ctors.iter().position(|c| c.name == "Wr").unwrap();
+    let k = prog.ctor_canon[wr].unwrap() as usize;
+    assert_eq!(prog.funs[prog.canon[k].fun as usize].name, "canon%Wr");
+}

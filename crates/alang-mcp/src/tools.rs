@@ -1642,8 +1642,8 @@ struct Call {
     tool: String,
     input: Value,
     start: Instant,
-    /// The run's `env_read` flag (F1 spec §6), read when the call is logged: its run has
-    /// finished by then.
+    /// The run's `env_read` flag (F1 spec §6), read when the call is logged: its reply is
+    /// final by then.
     redact: Option<Arc<AtomicBool>>,
 }
 

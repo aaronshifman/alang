@@ -312,14 +312,12 @@ fn lines_of<'a>(lines: &'a [Value], tool: &str) -> Vec<&'a Value> {
 
 #[test]
 fn env_var_results_are_redacted_in_the_log() {
-    let Ok(home) = std::env::var("HOME") else {
-        return;
-    };
+    let secret = std::env::var("PATH").expect("PATH is set");
     let f = fx(false);
-    let r = f.eval("(env-var \"HOME\")");
+    let r = f.eval("(env-var \"PATH\")");
     assert_eq!(
         r["value"],
-        format!("(Some {home:?})"),
+        format!("(Some {secret:?})"),
         "reply is not redacted: {r}"
     );
     // An unset variable reads nothing.
@@ -327,7 +325,7 @@ fn env_var_results_are_redacted_in_the_log() {
     assert_eq!(r["value"], "(None)", "{r}");
     f.eval("(+ 1 2)");
     let (log, lines) = log_lines(&f);
-    assert!(!log.contains(&home), "{log}");
+    assert!(!log.contains(&secret), "{log}");
     let evals = lines_of(&lines, "eval");
     assert_eq!(evals.len(), 3, "{log}");
     assert_eq!(
@@ -335,7 +333,7 @@ fn env_var_results_are_redacted_in_the_log() {
         json!({ "redacted": "env-var" }),
         "{log}"
     );
-    assert_eq!(evals[0]["input"]["expr"], "(env-var \"HOME\")");
+    assert_eq!(evals[0]["input"]["expr"], "(env-var \"PATH\")");
     assert_eq!(evals[0]["errors"], json!([]));
     assert!(evals[0]["seq"].is_u64() && evals[0]["duration_ms"].is_u64());
     assert_eq!(evals[1]["result"]["value"], "(None)", "{log}");
@@ -343,14 +341,28 @@ fn env_var_results_are_redacted_in_the_log() {
 }
 
 #[test]
-fn env_var_results_are_redacted_with_allow_fs() {
-    let Ok(home) = std::env::var("HOME") else {
-        return;
-    };
-    let f = fx(true);
-    f.eval("(env-var \"HOME\")");
+fn the_redaction_flag_resets_per_call() {
+    // A tool that runs no code, right after a redacted eval, logs its result.
+    let f = fx(false);
+    f.eval("(env-var \"PATH\")");
+    f.ok("typeof", json!({ "expr": "(+ 1 2)" }));
+    f.ok("ls", json!({}));
     let (log, lines) = log_lines(&f);
-    assert!(!log.contains(&home), "{log}");
+    let redacted = json!({ "redacted": "env-var" });
+    assert_eq!(lines_of(&lines, "eval")[0]["result"], redacted, "{log}");
+    let t = lines_of(&lines, "typeof")[0];
+    assert!(t["result"].is_object() && t["result"] != redacted, "{log}");
+    let l = lines_of(&lines, "ls")[0];
+    assert!(l["result"].is_object() && l["result"] != redacted, "{log}");
+}
+
+#[test]
+fn env_var_results_are_redacted_with_allow_fs() {
+    let secret = std::env::var("PATH").expect("PATH is set");
+    let f = fx(true);
+    f.eval("(env-var \"PATH\")");
+    let (log, lines) = log_lines(&f);
+    assert!(!log.contains(&secret), "{log}");
     assert_eq!(
         lines_of(&lines, "eval")[0]["result"],
         json!({ "redacted": "env-var" })
@@ -359,14 +371,14 @@ fn env_var_results_are_redacted_with_allow_fs() {
 
 #[test]
 fn a_debug_session_stays_redacted_once_it_read_an_env_var() {
-    let Ok(home) = std::env::var("HOME") else {
-        return;
-    };
+    let secret = std::env::var("PATH").expect("PATH is set");
+    // `debug_frames` shortens long values, so the checks look for the start of it.
+    let start: String = secret.chars().take(24).collect();
     let f = fx(false);
     f.ok("define", json!({ "source": "(def g (fn (n) (* n 2)))" }));
     let r = f.ok(
         "debug_start",
-        json!({ "expr": "(let ((h (env-var \"HOME\")) (r (g 1))) h)" }),
+        json!({ "expr": "(let ((h (env-var \"PATH\")) (r (g 1))) h)" }),
     );
     let id = r["session"].clone();
     // Paused before the read: nothing to redact yet.
@@ -378,14 +390,14 @@ fn a_debug_session_stays_redacted_once_it_read_an_env_var() {
     );
     let fr = f.ok("debug_frames", json!({ "session": id }));
     assert!(
-        fr.to_string().contains(&home),
+        fr.to_string().contains(&start),
         "reply is not redacted: {fr}"
     );
     let v = f.ok(
         "debug_eval",
         json!({ "session": id, "frame": 1, "expr": "h" }),
     );
-    assert_eq!(v["value"], format!("(Some {home:?})"), "{v}");
+    assert_eq!(v["value"], format!("(Some {secret:?})"), "{v}");
     f.ok(
         "debug_break",
         json!({ "session": id, "name": "g", "enable": false }),
@@ -398,7 +410,7 @@ fn a_debug_session_stays_redacted_once_it_read_an_env_var() {
     f.eval("(+ 1 2)");
 
     let (log, lines) = log_lines(&f);
-    assert!(!log.contains(&home), "{log}");
+    assert!(!log.contains(&start), "{log}");
     let redacted = json!({ "redacted": "env-var" });
     let starts = lines_of(&lines, "debug_start");
     assert_eq!(starts.len(), 2, "{log}");

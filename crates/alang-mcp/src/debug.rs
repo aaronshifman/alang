@@ -865,6 +865,9 @@ pub fn end(st: &mut State, p: DebugSessionParams) -> Reply {
         st.redact = Some(o.env_read.clone());
         st.debug.retire(p.session, ENDED);
     } else {
+        // A session `tidy` already retired (its program finished) has no flag left, so this
+        // call is not redacted. That is harmless: `get` on it always fails with
+        // `debug.ended`, and an error is logged as its codes only.
         st.debug.get(p.session, st.generation)?;
     }
     Ok(json!({ "ended": true }))

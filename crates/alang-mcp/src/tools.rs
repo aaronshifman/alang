@@ -656,6 +656,18 @@ pub fn define(st: &mut State, p: DefineParams) -> Reply {
             v["effects_inferred"] = json!(true);
         }
     }
+    if !d.warnings.is_empty() {
+        out["warnings"] = json!(
+            d.warnings
+                .iter()
+                .map(|w| {
+                    let mut v = json!(w);
+                    v["severity"] = json!("warning");
+                    v
+                })
+                .collect::<Vec<_>>()
+        );
+    }
     let scope = Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
     out["checks"] = mutation_checks(st, scope);
     if !d.refines.is_empty() {

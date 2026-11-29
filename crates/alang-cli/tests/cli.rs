@@ -94,6 +94,31 @@ fn define_marks_an_inferred_effect_row() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `main` that leaves a declared effect unhandled is defined, with a warning line after
+/// the item lines (Q1).
+#[test]
+fn define_warns_when_main_leaves_an_effect_unhandled() {
+    let dir = temp_dir("define-main-unhandled");
+    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let src = dir.join("walk.alang");
+    std::fs::write(
+        &src,
+        "(effect Walk (step : (-> Unit)))\n(def main (fn () (step)))\n",
+    )
+    .unwrap();
+    let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "effect Walk", "{out}");
+    assert!(lines[1].starts_with("main : "), "{out}");
+    assert!(
+        lines[2].starts_with("warning effect.main_unhandled: `main` performs Walk"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn eval_prints_value_and_type() {
     let (dir, db) = gadt_codebase("eval");

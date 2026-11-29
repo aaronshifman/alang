@@ -362,6 +362,11 @@ fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
                 }
             })
             .collect();
+        lines.extend(
+            d.warnings
+                .iter()
+                .map(|w| format!("warning {}: {}", w.code, w.message)),
+        );
         // The definitions are committed; a failing check must not turn that into an error.
         let scope = alang_check::Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
         // `ALANG_CHECK_TIME_MS` overrides the budget (see `State::check_time`).

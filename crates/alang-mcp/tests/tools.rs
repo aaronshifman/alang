@@ -119,6 +119,28 @@ fn define_marks_an_inferred_effect_row() {
     );
 }
 
+/// A `main` that leaves a declared effect unhandled is defined, with a warning that build and
+/// eval will refuse it (Q1).
+#[test]
+fn defining_a_main_with_an_unhandled_effect_warns() {
+    let f = fx();
+    let r = f.ok(
+        "define",
+        json!({ "source": "(effect Walk (step : (-> Unit)))\n(def main (fn () (step)))" }),
+    );
+    let w = &r["warnings"][0];
+    assert_eq!(w["code"], "effect.main_unhandled", "{r}");
+    assert_eq!(w["severity"], "warning");
+    assert!(w["message"].as_str().unwrap().contains("Walk"), "{r}");
+    assert!(w["hint"].as_str().unwrap().contains("(handle"), "{r}");
+    // A handled main gets no warning; nor does a non-main.
+    let r = f.ok(
+        "define",
+        json!({ "source": "(def app.main (fn () (handle (step) (step (k) (k unit)))))\n(def helper (fn () (step)))" }),
+    );
+    assert!(r.get("warnings").is_none(), "{r}");
+}
+
 #[test]
 fn update_reports_moves_and_todo() {
     let f = fx();

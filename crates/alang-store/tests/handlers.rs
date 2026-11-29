@@ -1,5 +1,25 @@
 use alang_store::*;
 
+/// A `main` (by last segment) that performs a user effect is defined with a warning; builtin
+/// effects, a handled main and a non-main get none (Q1).
+#[test]
+fn a_main_that_leaves_a_user_effect_unhandled_warns() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let d = cb
+        .define("(effect Walk (step : (-> Unit)))\n(def app.main (fn () (step)))")
+        .unwrap();
+    assert_eq!(d.warnings.len(), 1, "{:?}", d.warnings);
+    assert_eq!(d.warnings[0].code, "effect.main_unhandled");
+    assert!(d.warnings[0].message.contains("`app.main` performs Walk"));
+    let d = cb
+        .define(
+            "(def main (fn () (handle (step) (step (k) (k unit)))))\n\
+             (def other.main (fn () (print \"hi\")))\n(def helper (fn () (step)))",
+        )
+        .unwrap();
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+}
+
 #[test]
 fn a_property_that_performs_a_user_effect_is_refused() {
     let mut cb = Codebase::open_in_memory().unwrap();

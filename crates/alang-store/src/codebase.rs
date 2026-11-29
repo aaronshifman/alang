@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use alang_syntax::{
-    AssumeDecl, AstPath, CtorDecl, Diagnostic, Directives, Form, TopLevel, Type as SType,
+    AssumeDecl, AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, TopLevel, Type as SType,
     is_ctor_name, is_valid_symbol, is_var_name, last_segment, namespace_of, parse_batch,
     parse_forms, parse_program, parse_type, prop_name, segments,
 };
@@ -74,6 +74,10 @@ pub struct Defined {
     /// The annotated definitions with an arrow written without `!` whose stored type has a
     /// non-empty row there: the row came from inference (Q1). Unannotated ones are never here.
     pub effects_inferred: Vec<String>,
+    /// Warnings about what was defined, which never fail the define: `effect.main_unhandled`
+    /// for a `main` (any name whose last segment is `main`) that build and eval would refuse
+    /// because it performs a user effect no handler handles (Q1).
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// Whether `ann` (as written) leaves out `!` on an arrow whose result in `actual` (the stored
@@ -1665,7 +1669,49 @@ impl Codebase {
     /// one per file). Each can use the names any of them define.
     pub fn define_batches(&mut self, sources: &[&str]) -> Res<Defined> {
         let forms = self.resolve_writable(sources)?;
-        self.define_forms(forms)
+        let mut out = self.define_forms(forms)?;
+        out.warnings.extend(self.main_warnings(&out.items));
+        Ok(out)
+    }
+
+    /// `effect.main_unhandled` for each term in `items` named `main` (last segment) whose
+    /// result spine performs a user effect: what `build` refuses as `type.unhandled_effect`, and
+    /// `eval` of a call to it too (H8). Runs after the define committed; any error here is
+    /// ignored, since a warning must never fail a define.
+    fn main_warnings(&self, items: &[Item]) -> Vec<Diagnostic> {
+        let mains: Vec<&Item> = items
+            .iter()
+            .filter(|i| i.kind == Kind::Term && last_segment(&i.name) == "main")
+            .collect();
+        if mains.is_empty() {
+            return Vec::new();
+        }
+        let Ok(cx) = self.eval_context() else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        for item in mains {
+            let Ok(m) = alang_types::check_expr(cx.env(), &Expr::Var(item.name.clone())) else {
+                continue;
+            };
+            let user = alang_types::user_spine_labels(&m.scheme);
+            if !user.is_empty() {
+                warnings.push(
+                    Diagnostic::new(
+                        "effect.main_unhandled",
+                        format!(
+                            "`{}` performs {}, which no handler handles, so build and eval of it \
+                             will refuse it (type.unhandled_effect)",
+                            item.name,
+                            user.join(", ")
+                        ),
+                    )
+                    .at_path(&AstPath::root(&item.name))
+                    .hint("wrap main's body in (handle …), with a clause for each operation"),
+                );
+            }
+        }
+        warnings
     }
 
     /// `define_batches` for `import` and `migrate`, which may hold two effects with one hash and
@@ -1761,6 +1807,7 @@ impl Codebase {
             out.items.extend(more.items);
             out.refines.extend(more.refines);
             out.effects_inferred.extend(more.effects_inferred);
+            out.warnings.extend(more.warnings);
         }
         Ok(out)
     }
@@ -1944,6 +1991,7 @@ impl Codebase {
             items,
             refines,
             effects_inferred,
+            warnings: Vec::new(),
         })
     }
 

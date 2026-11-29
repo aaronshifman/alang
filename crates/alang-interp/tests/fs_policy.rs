@@ -78,13 +78,21 @@ fn outside_reads_are_refused_with_one_note() {
         e.notes[0].message,
         outside_note("read-file", "/etc/hosts", &dir)
     );
-    assert!(
-        e.notes[0]
-            .hint
-            .as_deref()
-            .unwrap()
-            .contains("alang serve --allow-fs")
+    assert_eq!(
+        e.notes[0].hint.as_deref(),
+        Some("start the server with `alang serve --allow-fs` to use other paths")
     );
+}
+
+#[test]
+fn a_faulting_run_keeps_the_note() {
+    let dir = TempDir::new("fault");
+    let cb = Codebase::open_in_memory().unwrap();
+    let src = "(let ((r (read-file \"/etc/hosts\"))) (panic \"x\"))";
+    let ds = eval(&cb, src, &confined(&dir)).unwrap_err();
+    let codes: Vec<&str> = ds.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["eval.panic", "fs.not_allowed"], "{ds:#?}");
+    assert_eq!(ds[1].message, outside_note("read-file", "/etc/hosts", &dir));
 }
 
 #[test]

@@ -2112,6 +2112,8 @@ impl Machine<'_, '_, '_> {
         match s.resolve(path, access) {
             Ok(p) => Ok(p),
             Err(Verdict::NotFound) => Err(IoErr::NotFound),
+            // Under `Open` the OS's own ELOOP text comes with ` (os error N)` appended; this
+            // one is fixed, so the two policies' messages differ slightly.
             Err(Verdict::Loop) => Err(IoErr::Other("too many levels of symbolic links".into())),
             Err(v) => {
                 self.fs_refused

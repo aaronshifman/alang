@@ -105,8 +105,15 @@ impl Sandbox {
                         rest.push(n.to_os_string());
                         prefix = p.to_path_buf();
                     }
-                    // A missing directory followed by `..` (`nodir/../x`): the OS says NotFound.
-                    (None, Some(_)) => return Err(Verdict::NotFound),
+                    // A trailing `..` (`x/..` where `x` is missing, not a directory, or a
+                    // dangling link): keep popping, so containment is checked on the longest
+                    // existing prefix and a refusal never tells what exists outside the root
+                    // (spec §4.3 step 4). Inside, the 2+ components left in `rest` give
+                    // NotFound below, as the OS would (`nodir/../x`).
+                    (None, Some(p)) => {
+                        rest.push("..".into());
+                        prefix = p.to_path_buf();
+                    }
                     // The filesystem root itself missing; unreachable in practice (`/` always
                     // canonicalises).
                     _ => return Err(Verdict::Outside),
@@ -131,6 +138,8 @@ impl Sandbox {
                     Err(_) => Ok(p),
                 }
             }
+            // Two or more components, or a lone `..` (`file/..`, ENOTDIR from the OS): some
+            // directory on the way is missing or is not one.
             _ => Err(Verdict::NotFound),
         }
     }
@@ -222,6 +231,25 @@ mod tests {
             Err(Verdict::Outside)
         );
         assert_eq!(s.resolve("/etc/hosts", Access::Read), Err(Verdict::Outside));
+    }
+
+    #[test]
+    fn climbing_out_through_dotdot_does_not_tell_what_exists() {
+        let (b, root) = tree("dotdot");
+        std::fs::create_dir_all(b.join("there")).unwrap();
+        std::fs::write(b.join("file"), "f").unwrap();
+        let s = sbx(&root);
+        for p in [
+            "../missing/../y",
+            "../there/../y",
+            "../file/../y",
+            "../missing/..",
+            "../there/..",
+            "../missing/../../y",
+        ] {
+            assert_eq!(s.resolve(p, Access::Read), Err(Verdict::Outside), "{p}");
+            assert_eq!(s.resolve(p, Access::Write), Err(Verdict::Outside), "{p}");
+        }
     }
 
     #[test]
@@ -317,6 +345,7 @@ mod tests {
             s.resolve("nodir/../a.txt", Access::Read),
             Err(Verdict::NotFound)
         );
+        assert_eq!(s.resolve("nodir/..", Access::Read), Err(Verdict::NotFound));
         assert_eq!(
             s.resolve("new.txt", Access::Write)
                 .map(|p| p.ends_with("new.txt")),

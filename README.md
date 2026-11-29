@@ -189,7 +189,7 @@ An HTTP GET against a server on 127.0.0.1:
 
 ```lisp
 (use std.http)
-(match (get (client-new) "http://127.0.0.1:8000/hello.txt")
+(match (get "http://127.0.0.1:8000/hello.txt" (client-new))
   ((Ok (HttpResponse status reason headers body)) (Pair status (bytes->string body)))
   ((Err e) (panic (show e))))
 ; (Pair 200 (Some "hello from 127.0.0.1\n")) : (Pair Int (Option String))
@@ -198,8 +198,8 @@ An HTTP GET against a server on 127.0.0.1:
 To run it, serve a directory holding `hello.txt` with `python3 -m http.server 8000 --bind
 127.0.0.1`.
 
-`(get client url)`, `(post client url content-type body)` and `(request client (HttpRequest method
-url headers body))`, with a Url from `url-parse`, give `(Ok (HttpResponse status reason headers
+`(get url client)`, `(post url content-type body client)` and `(request (HttpRequest method
+url headers body) client)`, with a Url from `url-parse`, give `(Ok (HttpResponse status reason headers
 body))` for any final status, 4xx and 5xx included, or an `HttpError`: `(Net e)`, `(BadUrl)`,
 `(UnsupportedScheme)`, `(BadResponse m)`, `(TooLarge)`, `(TooManyRedirects)` or `(BadRequest why)`.
 They keep connections alive in the client's pool and follow redirects with Fetch's rules. A

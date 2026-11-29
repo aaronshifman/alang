@@ -49,3 +49,8 @@ split-until
 take-exact
 write-lines
 write-string
+get
+header-get
+parse-response
+post
+request

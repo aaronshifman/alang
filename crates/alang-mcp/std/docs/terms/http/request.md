@@ -1,5 +1,5 @@
-## #1 2026-11-25T00:00:00Z @f5f15c98bdb71caa354e9b27cab4e9b8cacb16d5aab5b051bc6034deb665bbd8.0
-io-shell: tcp-connect, tcp-write, tcp-read (4096 bytes at a time) and tcp-close, with the client's pool under with-mutex (a connection is taken out of the mutex and put back under it; the io happens outside it). (request client r) sends r and gives (Ok response) or (Err e).
+## #1 2026-11-25T00:00:00Z @76c95ee2e8fd2e9e867ae12ee6669534aa7a6447acdcaf9af672967983ec488c.0
+io-shell: tcp-connect, tcp-write, tcp-read (4096 bytes at a time) and tcp-close, with the client's pool under with-mutex (a connection is taken out of the mutex and put back under it; the io happens outside it). (request r client) sends r and gives (Ok response) or (Err e).
 - Checks first: a request internal.check-request refuses (a method or header name that is not an RFC 9110 token, a header value with a control char, a url whose host, port, path or query could not be sent as they are) is (Err (BadRequest why)), before any connection is opened or anything is sent.
 - Connections: it takes the newest idle connection the pool holds for the url's host:port, or opens one with tcp-connect ((Err (Net e)) when that fails). It writes print-request's bytes and feeds tcp-read's chunks to a response-parser for r's method with the client's max-body.
 - Errors: HttpTooLarge is (Err (TooLarge)), (HttpBad m) is (Err (BadResponse m)), a NetError from a read or write is (Err (Net e)), and EOF before any byte of a response is (Err (Net (Reset))): the peer hung up without answering.

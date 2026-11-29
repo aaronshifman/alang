@@ -136,7 +136,7 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "http.internal.parse-absolute",
-        "lib.std.http.internal.parse-absolute/body/fn-body/arm[1]/rhs/let-body/else/then/let-body/scrutinee/arg[0]/then/arg[0]",
+        "lib.std.http.internal.parse-absolute/body/fn-body/arm[1]/rhs/let-body/else/then/let-body/scrutinee/arg[0]/then/arg[2]",
         "- a\n+ rest",
         "equivalent: a is a prefix of rest (the bytes before the first / or ?), so the substring \
          of rest that drops a's final ':' is the same as a's",

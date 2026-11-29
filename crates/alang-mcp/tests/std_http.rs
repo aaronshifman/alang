@@ -143,7 +143,7 @@ fn a_chunked_body_with_trailers_is_dechunked() {
     }));
     let src = status_body(
         "(client-new unit)",
-        &format!("(get cl \"{}\")", srv.url("/")),
+        &format!("(get \"{}\" cl)", srv.url("/")),
     );
     assert_eq!(value(&c, &src), "(Right (Pair 200 #x\"68656c6c6f\"))");
 }
@@ -159,14 +159,14 @@ fn a_close_delimited_body_is_everything_until_eof() {
     });
     let src = status_body(
         "(client-new unit)",
-        &format!("(get cl \"{}\")", srv.url("/")),
+        &format!("(get \"{}\" cl)", srv.url("/")),
     );
     assert_eq!(value(&c, &src), "(Right (Pair 200 #x\"61626364\"))");
     // The connection ended on EOF, so it is not pooled: a second get opens another.
     let two = format!(
         "(use std.http)
          (let ((cl (client-new unit)))
-           (let ((a (get cl \"{u}\")) (b (get cl \"{u}\")))
+           (let ((a (get \"{u}\" cl)) (b (get \"{u}\" cl)))
              (match (Pair a b) ((Pair (Ok _) (Ok (HttpResponse s _ _ x))) (Right x)) (_ (Left unit)))))",
         u = srv.url("/")
     );
@@ -181,7 +181,7 @@ fn a_large_body_arrives_over_many_reads() {
     let srv = server(each_request(move |_, _| ok(&body)));
     let src = format!(
         "(use std.http)
-         (match (get (client-new unit) \"{}\")
+         (match (get \"{}\" (client-new unit))
            ((Ok (HttpResponse s _ _ b)) (Right (Pair s (bytes-length b))))
            ((Err e) (Left e)))",
         srv.url("/big")
@@ -236,7 +236,7 @@ fn each_redirect_kind_follows_its_rule() {
         let src = status_body(
             "(client-new unit)",
             &format!(
-                "(match (url-parse \"{}\") ((Ok u) (request cl (HttpRequest \"{method}\" u (Cons (Pair \"Content-Type\" \"text/plain\") (Nil)) #x\"6869\"))) ((Err e) (Err e)))",
+                "(match (url-parse \"{}\") ((Ok u) (request (HttpRequest \"{method}\" u (Cons (Pair \"Content-Type\" \"text/plain\") (Nil)) #x\"6869\") cl)) ((Err e) (Err e)))",
                 srv.url("/start")
             ),
         );
@@ -280,7 +280,7 @@ fn a_redirect_may_change_host() {
     let (srv, _) = redirector(302, other.url("/there"));
     let src = format!(
         "(use std.http)
-         (match (get (client-new unit) \"{}\")
+         (match (get \"{}\" (client-new unit))
            ((Ok (HttpResponse s _ _ b)) (Right (Pair s (bytes->string b))))
            ((Err e) (Left e)))",
         srv.url("/start")
@@ -303,7 +303,7 @@ fn an_https_location_is_unsupported() {
     let (srv, seen) = redirector(301, "https://127.0.0.1/".into());
     let src = status_body(
         "(client-new unit)",
-        &format!("(get cl \"{}\")", srv.url("/start")),
+        &format!("(get \"{}\" cl)", srv.url("/start")),
     );
     assert_eq!(value(&c, &src), "(Left (UnsupportedScheme))");
     assert_eq!(seen.lock().unwrap().len(), 1);
@@ -325,7 +325,7 @@ fn a_redirect_loop_ends_after_max_redirects() {
     }));
     let src = status_body(
         "(client-new unit)",
-        &format!("(get cl \"{}\")", srv.url("/a")),
+        &format!("(get \"{}\" cl)", srv.url("/a")),
     );
     assert_eq!(value(&c, &src), "(Left (TooManyRedirects))");
     // The request and 5 redirects: 6 requests, on one connection.
@@ -334,7 +334,7 @@ fn a_redirect_loop_ends_after_max_redirects() {
     // With max-redirects 0, the first redirect response is the error.
     let none = status_body(
         "(client-with 0 100 4)",
-        &format!("(get cl \"{}\")", srv.url("/a")),
+        &format!("(get \"{}\" cl)", srv.url("/a")),
     );
     assert_eq!(value(&c, &none), "(Left (TooManyRedirects))");
     assert_eq!(requests.load(Ordering::SeqCst), 7);
@@ -348,7 +348,7 @@ fn a_redirect_without_a_location_is_the_response() {
     }));
     let src = status_body(
         "(client-new unit)",
-        &format!("(get cl \"{}\")", srv.url("/")),
+        &format!("(get \"{}\" cl)", srv.url("/")),
     );
     assert_eq!(value(&c, &src), "(Right (Pair 302 #x\"6e6f\"))");
 }
@@ -360,7 +360,7 @@ fn two_gets(answer: &'static [u8], client: &str) -> usize {
     let src = format!(
         "(use std.http)
          (let ((cl {client}))
-           (let ((a (get cl \"{u}\")) (b (get cl \"{u}\")))
+           (let ((a (get \"{u}\" cl)) (b (get \"{u}\" cl)))
              (match (Pair a b)
                ((Pair (Ok (HttpResponse s _ _ x)) (Ok (HttpResponse t _ _ y))) (Right (Pair (Pair s x) (Pair t y))))
                (_ (Left unit)))))",
@@ -451,11 +451,11 @@ fn a_stale_pooled_connection_is_retried_for_get() {
     let src = format!(
         "(use std.http)
          (let ((cl (client-new unit)))
-           (let ((a (get cl \"{u}\")))
+           (let ((a (get \"{u}\" cl)))
              ; The sleep is cosmetic: it lets the server close first, but a request that
              ; arrives before the close is reset, which is the same stale failure.
              (let ((w (sleep 50)))
-               (match (get cl \"{u}\")
+               (match (get \"{u}\" cl)
                  ((Ok (HttpResponse s _ _ b)) (Right (Pair s (bytes->string b))))
                  ((Err e) (Left e))))))",
         u = srv.url("/")
@@ -471,10 +471,10 @@ fn a_stale_pooled_connection_is_not_retried_for_post() {
     let src = format!(
         "(use std.http)
          (let ((cl (client-new unit)))
-           (let ((a (post cl \"{u}\" \"text/plain\" #x\"31\")))
+           (let ((a (post \"{u}\" \"text/plain\" #x\"31\" cl)))
              ; Cosmetic, as in the GET test.
              (let ((w (sleep 50)))
-               (match (post cl \"{u}\" \"text/plain\" #x\"32\")
+               (match (post \"{u}\" \"text/plain\" #x\"32\" cl)
                  ((Ok (HttpResponse s _ _ b)) (Right (Pair s (bytes->string b))))
                  ((Err (Net _)) (Left \"net\"))
                  ((Err e) (Left (show e)))))))",
@@ -490,12 +490,12 @@ fn a_body_over_max_body_is_too_large() {
     let srv = server(each_request(|_, _| ok("01234567890123456789")));
     let src = status_body(
         "(client-with 5 10 4)",
-        &format!("(get cl \"{}\")", srv.url("/")),
+        &format!("(get \"{}\" cl)", srv.url("/")),
     );
     assert_eq!(value(&c, &src), "(Left (TooLarge))");
     let fits = status_body(
         "(client-with 5 20 4)",
-        &format!("(get cl \"{}\")", srv.url("/")),
+        &format!("(get \"{}\" cl)", srv.url("/")),
     );
     assert!(value(&c, &fits).starts_with("(Right (Pair 200 "));
 }
@@ -517,7 +517,7 @@ fn malformed_responses_are_bad_responses() {
         });
         let src = status_body(
             "(client-new unit)",
-            &format!("(get cl \"{}\")", srv.url("/")),
+            &format!("(get \"{}\" cl)", srv.url("/")),
         );
         assert_eq!(value(&c, &src), format!("(Left (BadResponse \"{why}\"))"));
     }
@@ -531,7 +531,7 @@ fn a_peer_that_hangs_up_without_answering_is_a_net_error() {
     });
     let src = status_body(
         "(client-new unit)",
-        &format!("(get cl \"{}\")", srv.url("/")),
+        &format!("(get \"{}\" cl)", srv.url("/")),
     );
     assert_eq!(value(&c, &src), "(Left (Net (Reset)))");
 }
@@ -546,7 +546,7 @@ fn a_refused_connection_is_a_net_error() {
     let port = held.local_addr().unwrap().port();
     let src = status_body(
         "(client-new unit)",
-        &format!("(get cl \"http://127.0.0.1:{port}/\")"),
+        &format!("(get \"http://127.0.0.1:{port}/\" cl)"),
     );
     assert_eq!(value(&c, &src), "(Left (Net (Refused)))");
 }
@@ -597,7 +597,7 @@ fn injected_requests_are_refused_before_sending() {
             "the url's path or query holds a control byte, space or DEL",
         ),
     ] {
-        let src = status_body("(client-new unit)", &format!("(request cl {req})"));
+        let src = status_body("(client-new unit)", &format!("(request {req} cl)"));
         assert_eq!(
             value(&c, &src),
             format!("(Left (BadRequest \"{why}\"))"),
@@ -607,7 +607,7 @@ fn injected_requests_are_refused_before_sending() {
     // post's content-type is a header value.
     let src = status_body(
         "(client-new unit)",
-        &format!("(post cl \"{}\" \"a\\r\\nX: 1\" #x\"\")", srv.url("/")),
+        &format!("(post \"{}\" \"a\\r\\nX: 1\" #x\"\" cl)", srv.url("/")),
     );
     assert_eq!(
         value(&c, &src),
@@ -617,7 +617,7 @@ fn injected_requests_are_refused_before_sending() {
     // A clean request on the same server goes through.
     let good = status_body(
         "(client-new unit)",
-        &format!("(get cl \"{}\")", srv.url("/")),
+        &format!("(get \"{}\" cl)", srv.url("/")),
     );
     assert_eq!(value(&c, &good), "(Right (Pair 200 #x\"73656e74\"))");
     assert_eq!(srv.conns(), 1);
@@ -631,7 +631,7 @@ fn a_bad_url_is_refused_before_sending() {
         ("ftp://127.0.0.1/", "(BadUrl)"),
         ("http://127.0.0.1/a b", "(BadUrl)"),
     ] {
-        let src = status_body("(client-new unit)", &format!("(get cl \"{url}\")"));
+        let src = status_body("(client-new unit)", &format!("(get \"{url}\" cl)"));
         assert_eq!(value(&c, &src), format!("(Left {err})"), "{url}");
     }
 }
@@ -651,7 +651,7 @@ fn tasks_can_share_a_client() {
     let src = format!(
         "(use std.http) (use std.list) (use std.task)
          (let ((cl (client-new unit)))
-           (let ((rs (par-map 3 (fn (i) (match (get cl \"{u}\") ((Ok (HttpResponse s _ _ _)) s) ((Err _) 0)))
+           (let ((rs (par-map 3 (fn (i) (match (get \"{u}\" cl) ((Ok (HttpResponse s _ _ _)) s) ((Err _) 0)))
                               (Cons 1 (Cons 2 (Cons 3 (Nil)))))))
              (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex (fn (xs) (Pair xs (length xs))) m))))))",
         u = srv.url("/")
@@ -698,8 +698,8 @@ fn a_post_after_an_http_1_0_response_succeeds() {
     let src = format!(
         "(use std.http)
          (let ((cl (client-new unit)))
-           (let ((a (post cl \"{u}\" \"text/plain\" #x\"31\")) (w (sleep 50)))
-             (match (Pair a (post cl \"{u}\" \"text/plain\" #x\"32\"))
+           (let ((a (post \"{u}\" \"text/plain\" #x\"31\" cl)) (w (sleep 50)))
+             (match (Pair a (post \"{u}\" \"text/plain\" #x\"32\" cl))
                ((Pair (Ok (HttpResponse s _ _ _)) (Ok (HttpResponse t _ _ b))) (Right (Pair (Pair s t) b)))
                ((Pair x y) (Left (Pair x y))))))",
         u = srv.url("/")
@@ -718,7 +718,7 @@ fn a_request_asking_for_close_is_not_pooled() {
          (match (url-parse \"{u}\")
            ((Err e) (Left e))
            ((Ok url) (let ((cl (client-new unit)) (r (HttpRequest \"GET\" url (Cons (Pair \"Connection\" \"close\") (Nil)) #x\"\")))
-             (let ((a (request cl r)) (b (request cl r)))
+             (let ((a (request r cl)) (b (request r cl)))
                (match (Pair a b)
                  ((Pair (Ok (HttpResponse s _ _ _)) (Ok (HttpResponse t _ _ _))) (Right (Pair s t)))
                  (_ (Left (BadUrl))))))))",
@@ -741,8 +741,8 @@ fn tasks_share_a_warmed_pool() {
     let src = format!(
         "(use std.http) (use std.list) (use std.task)
          (let ((cl (client-with 5 1000 2)))
-           (let ((a (get cl \"{u}\")) (b (get cl \"{u}\")))
-             (let ((rs (par-map 4 (fn (i) (match (get cl \"{u}\") ((Ok (HttpResponse s _ _ _)) (show s)) ((Err e) (show e))))
+           (let ((a (get \"{u}\" cl)) (b (get \"{u}\" cl)))
+             (let ((rs (par-map 4 (fn (i) (match (get \"{u}\" cl) ((Ok (HttpResponse s _ _ _)) (show s)) ((Err e) (show e))))
                                 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Nil))))))))
                (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex (fn (xs) (Pair xs (length xs))) m)))))))",
         u = srv.url("/")
@@ -787,8 +787,8 @@ fn dropping_the_client_closes_its_idle_connections() {
     });
     let src = format!(
         "(use std.http)
-         (let ((a (let ((cl (client-new unit))) (match (get cl \"{u}\") ((Ok _) 1) ((Err _) 0)))))
-           (match (get (client-new unit) \"{u}\")
+         (let ((a (let ((cl (client-new unit))) (match (get \"{u}\" cl) ((Ok _) 1) ((Err _) 0)))))
+           (match (get \"{u}\" (client-new unit))
              ((Ok (HttpResponse _ _ _ b)) (Pair a (bytes->string b)))
              ((Err e) (Pair a (Some (show e))))))",
         u = srv.url("/")
@@ -806,8 +806,8 @@ fn a_stale_pooled_connection_is_retried_for_head() {
          (match (url-parse \"{u}\")
            ((Err e) (Left e))
            ((Ok url) (let ((cl (client-new unit)))
-             (let ((a (get cl \"{u}\")))
-               (match (request cl (HttpRequest \"HEAD\" url (Nil) #x\"\"))
+             (let ((a (get \"{u}\" cl)))
+               (match (request (HttpRequest \"HEAD\" url (Nil) #x\"\") cl)
                  ((Ok (HttpResponse s _ _ b)) (Right (Pair s b)))
                  ((Err e) (Left e)))))))",
         u = srv.url("/")
@@ -834,9 +834,9 @@ fn credentials_are_dropped_on_a_cross_host_redirect() {
             "(use std.http)
              (match (url-parse \"{url}\")
                ((Err e) (Left e))
-               ((Ok u) (match (request (client-new unit)
-                                (HttpRequest \"GET\" u (Cons (Pair \"Authorization\" \"Basic eDp5\") (Cons (Pair \"Cookie\" \"s=1\")
-                                  (Cons (Pair \"Proxy-Authorization\" \"p\") (Cons (Pair \"X\" \"1\") (Nil))))) #x\"\"))
+               ((Ok u) (match (request (HttpRequest \"GET\" u (Cons (Pair \"Authorization\" \"Basic eDp5\") (Cons (Pair \"Cookie\" \"s=1\")
+                                  (Cons (Pair \"Proxy-Authorization\" \"p\") (Cons (Pair \"X\" \"1\") (Nil))))) #x\"\")
+                                (client-new unit))
                  ((Ok (HttpResponse s _ _ _)) (Right s))
                  ((Err e) (Left e)))))"
         )

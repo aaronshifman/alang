@@ -75,15 +75,15 @@
 ; s with ASCII letters raised (for header-get's properties).
 (def internal.upper (fn (s) (from-chars (map to-upper (chars s)))))
 
-(spec header-get : (-> (List (Pair String String)) String (! [exn] (Option String)))
-  (prop first (fn (a b hs) (eq (header-get (Cons (Pair (internal.lower a) b) hs) (internal.upper a)) (Some b))))
+(spec header-get : (-> String (List (Pair String String)) (! [exn] (Option String)))
+  (prop first (fn (a b hs) (eq (header-get (internal.upper a) (Cons (Pair (internal.lower a) b) hs)) (Some b))))
   (prop skips (fn (a b hs) (let ((k (string-append "x-" a)))
-    (eq (header-get (Cons (Pair (string-append "y-" a) b) hs) k) (header-get hs k)))))
+    (eq (header-get k (Cons (Pair (string-append "y-" a) b) hs)) (header-get k hs)))))
   (prop examples (fn () (let ((hs (Cons (Pair "Content-Type" "a") (Cons (Pair "X" "1") (Cons (Pair "content-type" "b") (Nil))))))
-    (all (fn (p) (match p ((Pair n r) (eq (header-get hs n) r))))
+    (all (fn (p) (match p ((Pair n r) (eq (header-get n hs) r))))
       (Cons (Pair "content-type" (Some "a")) (Cons (Pair "CONTENT-TYPE" (Some "a")) (Cons (Pair "x" (Some "1"))
       (Cons (Pair "Y" (None)) (Cons (Pair "" (None)) (Cons (Pair "Content-Typ" (None)) (Nil))))))))))))
-(def header-get : (-> (List (Pair String String)) String (! [exn] (Option String))) (fn (hs name) (let ((n (internal.lower name)))
+(def header-get : (-> String (List (Pair String String)) (! [exn] (Option String))) (fn (name hs) (let ((n (internal.lower name)))
   (option-map (fn (p) (match p ((Pair _ v) v)))
               (find (fn (p) (match p ((Pair k _) (eq (internal.lower k) n)))) hs)))))
 
@@ -355,7 +355,7 @@
     (internal.request-examples)))))
 ; The request line, then each header line, as print-request prints them (without the CRLFs).
 (def internal.request-lines (fn (r) (match r ((HttpRequest m u hs body) (match u ((HttpUrl h p path q)
-  (let ((has (fn (n) (is-some (header-get hs n)))) (k (bytes-length body)) (cls (internal.fields hs "content-length")))
+  (let ((has (fn (n) (is-some (header-get n hs)))) (k (bytes-length body)) (cls (internal.fields hs "content-length")))
     (let ((te (has "transfer-encoding"))
           (agree (if (is-none (nth 0 cls)) false
                    (all (fn (v) (eq (internal.number 10 v k) (Some (Some k)))) cls))))
@@ -871,14 +871,14 @@
     (Nil))))))))))
 (def response-parser (fn (method mx) (HttpParser (eq method "HEAD") (max 0 mx) 65536 #x"" (internal.Head 0 0 (Nil) 0))))
 
-(spec parse-response : (-> HttpParser Bytes (! [exn] HttpStep))
+(spec parse-response : (-> Bytes HttpParser (! [exn] HttpStep))
   (prop generated (fn (n reason hs body extra cuts lf) (internal.parses-back parse-response n reason hs body extra cuts lf)))
   (prop status-lines (fn () (all (fn (x) x) (internal.parser-status parse-response true))))
   (prop framing (fn () (all (fn (x) x) (internal.parser-framing parse-response true))))
   (prop chunked (fn () (all (fn (x) x) (internal.parser-chunked parse-response true))))
   (prop limits (fn () (all (fn (x) x) (internal.parser-limits parse-response true))))
   (prop waits (fn () (all (fn (x) x) (internal.parser-waits parse-response true)))))
-(def parse-response (fn (p chunk) (if (eq (bytes-length chunk) 0) (internal.eof p)
+(def parse-response (fn (chunk p) (if (eq (bytes-length chunk) 0) (internal.eof p)
   (match p ((HttpParser hd mx lim buf ph) (internal.run (HttpParser hd mx lim (bytes-append buf chunk) ph)))))))
 
 ; ---------------------------------------------------------------- parser properties
@@ -920,11 +920,11 @@
 ; Test-only: the step after the chunks in turn: each is fed while the parser needs more, and
 ; added to the rest once it is done; then EOF when it still needs more.
 (def internal.feed-open (fn (pr p chunks) (fold (fn (s c) (match s
-    ((HttpNeedMore q) (pr q c))
+    ((HttpNeedMore q) (pr c q))
     ((HttpDone r rest) (HttpDone r (bytes-append rest c)))
     (_ s)))
   (HttpNeedMore p) chunks)))
-(def internal.feed (fn (pr p chunks) (match (internal.feed-open pr p chunks) ((HttpNeedMore q) (pr q #x"")) (s s))))
+(def internal.feed (fn (pr p chunks) (match (internal.feed-open pr p chunks) ((HttpNeedMore q) (pr #x"" q)) (s s))))
 ; Test-only: b in pieces of 1 and 2 bytes in turn.
 (def internal.small-pieces (fn (b) (internal.cut-into b (map (fn (i) (internal.below i 2)) (range 0 (bytes-length b))))))
 
@@ -1184,7 +1184,7 @@
             (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 internal.chunked #x"") (internal.ChunkEnd) (Cons (Pair 1 #x"6162") (Nil)) 2))))
     (Cons (eq (internal.feed-open pr (response-parser "GET" 9) (Cons (string->bytes "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na") (Cons #x"62" (Nil))))
               (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 (internal.cl "3") #x"") (internal.Sized 1) (Cons (Pair 1 #x"6162") (Nil)) 0))))
-    (Cons (eq (pr (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 (Nil) #x"") (internal.UntilClose) (Nil) 0)) #x"")
+    (Cons (eq (pr #x"" (HttpParser false 9 65536 #x"" (internal.Body (internal.ok200 (Nil) #x"") (internal.UntilClose) (Nil) 0)))
               (HttpDone (internal.ok200 (Nil) #x"") #x""))
     (Nil))))))))))))))))))
 
@@ -1311,7 +1311,7 @@
     (if (eq code 101) false
       (if (internal.connection-has hs "close") false
         (if (if old (not (internal.connection-has hs "keep-alive")) false) false
-          (not (if (is-some (header-get hs "transfer-encoding")) (is-some (header-get hs "content-length")) false))))))))))
+          (not (if (is-some (header-get "transfer-encoding" hs)) (is-some (header-get "content-length" hs)) false))))))))))
 
 ; hs without the headers whose names, lowered, are in ns.
 (def internal.without (fn (ns hs) (filter (fn (p) (match p ((Pair k _) (let ((l (internal.lower k))) (not (any (fn (n) (eq n l)) ns)))))) hs)))
@@ -1334,7 +1334,7 @@
 ; also drops Authorization, Proxy-Authorization and Cookie (plan A27).
 (def internal.redirect (fn (code req hs)
   (if (any (fn (k) (eq k code)) (Cons 301 (Cons 302 (Cons 303 (Cons 307 (Cons 308 (Nil)))))))
-    (match (header-get hs "location")
+    (match (header-get "location" hs)
       ((None) (None))
       ((Some loc) (match req ((HttpRequest m u rhs body) (Some (match (url-resolve u loc)
         ((Err e) (Err e))
@@ -1403,7 +1403,7 @@
   ((Err e) (Err (Pair (Net e) (eq (bytes-length seen) 0))))
   ((Ok b) (let ((eof (eq (bytes-length b) 0)) (s2 (if (< (bytes-length seen) 8) (let ((x (bytes-append seen b))) (bytes-slice 0 (min 8 (bytes-length x)) x)) seen)))
     (if (if eof (eq (bytes-length seen) 0) false) (Err (Pair (Net (Reset)) true))
-      (match (parse-response p b)
+      (match (parse-response b p)
         ((HttpNeedMore q) (internal.receive c q s2))
         ((HttpDone r rest) (Ok (Pair r (if eof false (internal.reusable (eq (bytes-get 7 s2) 48) r rest)))))
         ((HttpBad m) (Err (Pair (BadResponse m) false)))
@@ -1462,12 +1462,12 @@
       ((Some (Ok next)) (match cl ((HttpClient most _ _ _)
         (if (>= n most) (Err (TooManyRedirects)) (internal.follow cl next (+ n 1)))))))))))))))
 
-(def request (fn (cl req) (internal.follow cl req 0)))
+(def request (fn (req cl) (internal.follow cl req 0)))
 
-(def get (fn (cl s) (match (url-parse s)
+(def get (fn (s cl) (match (url-parse s)
   ((Err e) (Err e))
-  ((Ok u) (request cl (HttpRequest "GET" u (Nil) #x""))))))
+  ((Ok u) (request (HttpRequest "GET" u (Nil) #x"") cl)))))
 
-(def post (fn (cl s ct body) (match (url-parse s)
+(def post (fn (s ct body cl) (match (url-parse s)
   ((Err e) (Err e))
-  ((Ok u) (request cl (HttpRequest "POST" u (Cons (Pair "Content-Type" ct) (Nil)) body))))))
+  ((Ok u) (request (HttpRequest "POST" u (Cons (Pair "Content-Type" ct) (Nil)) body) cl)))))

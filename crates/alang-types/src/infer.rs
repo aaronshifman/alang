@@ -308,8 +308,8 @@ impl<'e> Checker<'e> {
 
     /// Decides the pending heap reads whose rows are about to be generalized (their tail is an
     /// unbound row variable deeper than `level`), or all of them (`level` = None). A read of a
-    /// value that is not first-order data (it holds a function, or is an unflagged type
-    /// variable that may be one) has `div`. Deciding before generalization means every
+    /// value that may hold a function (it holds one, or is a type variable, which may become
+    /// one) has `div`. Deciding before generalization means every
     /// instantiation of the enclosing binding sees it; the rest wait, as their element types
     /// may still be determined.
     pub fn decide_heap_reads(&mut self, level: Option<u32>) -> Vec<Diagnostic> {
@@ -368,13 +368,13 @@ impl<'e> Checker<'e> {
         errs
     }
 
-    /// Whether `t` is first-order data: no function, even inside a data type, and no type
-    /// variable that is not flagged first-order. Opaque handles (`Chan`, `Task`, ...) are
-    /// looked through to their arguments; a heap read of a handle reads no function.
+    /// Whether `t` holds no function, even inside a data type. A type variable or skolem may
+    /// be one: its first-order flag only means eq, compare, hash and show work on it, and a
+    /// canonical-via type that holds a function has that. Opaque handles (`Chan`, `Task`,
+    /// ...) are looked through to their arguments; a heap read of a handle reads no function.
     fn heap_safe(&self, t: &Ty) -> bool {
         match &*self.tvs.head(t) {
-            Ty::Var(v) => self.tvs.var_first_order(*v),
-            Ty::Skolem(id, _) => self.tvs.skolem_first_order(*id),
+            Ty::Var(_) | Ty::Skolem(..) => false,
             Ty::Fun(..) => false,
             Ty::Con(n, xs) => {
                 let con = OPAQUE_TYPES.contains(&n.as_str())

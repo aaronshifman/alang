@@ -403,3 +403,36 @@ fn the_decreasing_position_may_differ_between_members() {
         assert!(!ty.contains("div"), "{name} : {ty}");
     }
 }
+
+/// `Cb` holds a function but is compared through its Int id (canonical-via, Task 12b): eq is
+/// legal at it, yet a read of one from the heap may call its function, so it has `div`.
+const CB: &str = "(def cb-id (fn (c) (match c ((Cb n _) n))))
+(data Cb (canonical-via cb-id) (Cb Int (-> Int Int)))\n";
+
+#[test]
+fn reading_a_canonical_type_that_holds_a_function_from_the_heap_diverges() {
+    let src = format!("{CB}(def get (fn (r) (match (ref-get r) ((Cb n _) n))))");
+    assert_eq!(type_of(&src, "get"), "(-> (Ref Cb) (! [st div] Int))");
+    // A Ref of plain data stays total.
+    let src = format!("{CB}(def get (fn (r) (cb-id (Cb (ref-get r) (fn (n) n)))))");
+    assert_eq!(type_of(&src, "get"), "(-> (Ref Int) (! [st] Int))");
+    let src = format!("{CB}(def get (fn (r) (eq (ref-get r) (Cb 1 (fn (n) n)))))");
+    assert_eq!(type_of(&src, "get"), "(-> (Ref Cb) (! [st div] Bool))");
+}
+
+/// A polymorphic eq-constrained heap read has `div`: its type variable may become `Cb`, a
+/// first-order (eq-able) type that holds a function, so the knot can be tied through it.
+#[test]
+fn a_polymorphic_eq_constrained_heap_read_diverges() {
+    let get = "(def get (fn (r x) (let ((v (ref-get r))) (if (eq v x) v x))))\n";
+    let src = format!("{CB}{get}");
+    assert_eq!(
+        type_of(&src, "get"),
+        "(forall (a) (-> (Ref a) a (! [st div] a)))"
+    );
+    // At Cb: the read function is called; the call keeps `div`.
+    let knot = "(def cell : (Ref Cb) (ref (Cb 0 (fn (n) n))))\n\
+                (def f (fn (n) (match (get cell (Cb 0 (fn (m) m))) ((Cb _ g) (g n)))))";
+    let src = format!("{CB}{get}{knot}");
+    assert!(type_of(&src, "f").contains("div"), "{}", type_of(&src, "f"));
+}

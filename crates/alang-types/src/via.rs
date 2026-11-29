@@ -47,12 +47,14 @@ pub fn mentions_type(env: &Env, t: &Ty, name: &str) -> bool {
     walk(env, t, name, &mut BTreeSet::new())
 }
 
-/// Whether `t` holds no function, looking through data types (with their parameters
-/// first-order) and refusing identity-only built-ins, as `first_order` does.
-fn holds_no_function(env: &Env, t: &Ty) -> bool {
+/// Whether eq, compare, hash and show can walk `t`: no function, looking through data types
+/// (with their parameters first-order) and refusing identity-only built-ins, as the use-site
+/// check does. A type with its own canonical-via counts even if it holds a function: it is
+/// walked through its own canonical view, which is checked the same way.
+fn structural(env: &Env, t: &Ty) -> bool {
     match t {
         Ty::Fun(..) => false,
-        Ty::Con(n, xs) => env.con_first_order(n) && xs.iter().all(|x| holds_no_function(env, x)),
+        Ty::Con(n, xs) => env.con_first_order(n) && xs.iter().all(|x| structural(env, x)),
         Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => true,
     }
 }
@@ -239,7 +241,7 @@ impl ViaRole {
                 "`{f}` is `{t}`'s generate-via, so its type must be (-> R {h}){every}, where R is a type properties can generate, and `{f}` has no effects"
             ),
             ViaRole::Canonical => format!(
-                "`{f}` is `{t}`'s canonical-via, so its type must be (-> {h} C){every}, where C holds no function and no `{t}`, and `{f}` has no effects"
+                "`{f}` is `{t}`'s canonical-via, so its type must be (-> {h} C){every}, where C holds no function (except inside a type with its own canonical-via) and no `{t}`, and `{f}` has no effects"
             ),
         }
     }
@@ -466,7 +468,7 @@ fn canonical_problem(env: &Env, d: &DataInfo, g: &str, s: &Scheme) -> Option<(St
     if !pure_row(row) {
         return Some(effects_problem(g, &actual));
     }
-    if !holds_no_function(env, res) {
+    if !structural(env, res) {
         return Some((
             format!("{actual}, whose result can hold a function"),
             format!(

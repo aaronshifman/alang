@@ -19,7 +19,10 @@ const SRC: &str = "(data L (N) (C Int L))
 (def g-view (fn (g) (match g ((G n) (C n tail)))))
 (def spine (fn (n m) (if (<= n 0) m (spine (- n 1) (MapNode n 0 (MapLeaf) m)))))
 (data Ms (MsNil) (MsCons Mp Ms))
-(def mps (fn (n m acc) (if (<= n 0) acc (mps (- n 1) m (MsCons (Mp m) acc)))))";
+(def mps (fn (n m acc) (if (<= n 0) acc (mps (- n 1) m (MsCons (Mp m) acc)))))
+(def cb-of (fn (n) (Cb n (fn (x) (+ x n)))))
+(def cb-id (fn (c) (match c ((Cb n _) n))))
+(data Cb (generate-via cb-of) (canonical-via cb-id) (Cb Int (-> Int Int)))";
 
 fn ev_with(e: &str, max_steps: u64) -> Result<String, Diagnostic> {
     ev_config(
@@ -141,4 +144,17 @@ fn canonical_values_are_released_per_subtree() {
         ..Config::default()
     };
     assert_eq!(ev_config(e, cfg).unwrap(), "true");
+}
+
+/// A type that holds a function is compared, hashed and shown through its canonical view
+/// (Task 12b): two callbacks with one id are one value, and it shows as `(f c)`.
+#[test]
+fn a_type_holding_a_function_is_seen_through_its_canonical_view() {
+    assert_eq!(
+        ev("(let ((a (Cb 1 (fn (x) x))) (b (cb-of 1))) (Pair (eq a b) (Pair (compare a (cb-of 2)) (eq (hash a) (hash b)))))").unwrap(),
+        "(Pair true (Pair -1 true))"
+    );
+    assert_eq!(ev("(eq (cb-of 1) (cb-of 2))").unwrap(), "false");
+    assert_eq!(ev("(show (Cb 3 (fn (x) x)))").unwrap(), "\"(cb-of 3)\"");
+    assert_eq!(ev("(Pair (cb-of 3) 1)").unwrap(), "(Pair (cb-of 3) 1)");
 }

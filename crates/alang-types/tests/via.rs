@@ -421,3 +421,97 @@ fn canonical_via_must_return_what_generate_via_takes() {
         );
     }
 }
+
+/// `Cb` holds a function; its canonical view, an Int, does not (decision B, Task 12b).
+const CB: &str = "(def cb-id (fn (c) (match c ((Cb n _) n))))
+(data Cb (canonical-via cb-id) (Cb Int (-> Int Int)))";
+
+fn codes(src: &str) -> Vec<String> {
+    match check(src) {
+        Ok(_) => Vec::new(),
+        Err(es) => es,
+    }
+}
+
+#[test]
+fn a_canonical_via_makes_structural_builtins_legal_at_a_type_holding_a_function() {
+    for use_ in [
+        "(def e (fn (a b) (eq a (the Cb b))))",
+        "(def c (fn (a b) (compare a (the Cb b))))",
+        "(def h (fn (a) (hash (the Cb a))))",
+        "(def s (fn (a) (show (the Cb a))))",
+        // A polymorphic eq-constrained function, at Cb.
+        "(def same (fn (a b) (eq a b)))\n(def at (fn (x) (same (Cb 1 (fn (n) n)) x)))",
+    ] {
+        check(&format!("{CB}\n{use_}")).unwrap_or_else(|e| panic!("{use_}: {e:?}"));
+    }
+}
+
+#[test]
+fn without_a_canonical_via_a_type_holding_a_function_is_still_refused() {
+    let src = "(data Cb (Cb Int (-> Int Int)))\n(def e (fn (a b) (eq a (the Cb b))))";
+    let errs = check_in(&Env::new(), src).map(|_| ()).unwrap_err();
+    let d = errs
+        .iter()
+        .find(|d| d.code == "type.not_first_order")
+        .unwrap_or_else(|| panic!("{errs:?}"));
+    assert!(
+        d.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("canonical-via")),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn a_canonical_view_that_holds_a_function_is_still_refused() {
+    let errs = codes(
+        "(def cb-f (fn (c) (match c ((Cb _ f) f))))
+(data Cb (canonical-via cb-f) (Cb Int (-> Int Int)))",
+    );
+    assert_eq!(errs, ["type.bad_canonical_via Cb/canonical-via"]);
+    // A function inside the view's data is found too.
+    let errs = codes(
+        "(data (L a) (N) (C a (L a)))
+(def cb-fs (fn (c) (match c ((Cb _ f) (C f (N))))))
+(data Cb (canonical-via cb-fs) (Cb Int (-> Int Int)))",
+    );
+    assert_eq!(errs, ["type.bad_canonical_via Cb/canonical-via"]);
+}
+
+/// The view may hold a type that has its own canonical-via: it is walked through that view,
+/// which is checked the same way.
+#[test]
+fn a_canonical_view_may_hold_another_canonical_type() {
+    check(&format!(
+        "{CB}
+(def w-cb (fn (w) (match w ((W c _) c))))
+(data W (canonical-via w-cb) (W Cb (-> Int Int)))
+(def e (fn (a b) (eq a (the W b))))"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_type_holding_a_canonical_type_is_structural_but_still_holds_a_function() {
+    let env = check(&format!(
+        "{CB}
+(data U (U Cb Int))
+(def e (fn (a b) (eq a (the U b))))
+(def s (fn (a) (show (the U a))))"
+    ))
+    .unwrap();
+    // `first_order` keeps meaning "holds no function": a heap read of a U may call one.
+    assert!(!env.data("U").unwrap().first_order);
+    assert!(!env.data("Cb").unwrap().first_order);
+    // A function argument is still refused under a canonical type's parameter.
+    let errs = codes(
+        "(def p-n (fn (p) (match p ((P n _) n))))
+(data (P a) (canonical-via p-n) (P Int a))
+(def e (fn (a) (eq a (the (P (-> Int Int)) a))))",
+    );
+    assert!(
+        errs.iter().any(|e| e.starts_with("type.not_first_order")),
+        "{errs:?}"
+    );
+}

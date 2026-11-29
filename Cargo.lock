@@ -24,6 +24,7 @@ dependencies = [
  "alang-store",
  "alang-syntax",
  "alang-types",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

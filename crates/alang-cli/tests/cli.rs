@@ -2513,6 +2513,36 @@ fn canonical_maps_agree_natively() {
     );
 }
 
+/// A type that holds a function is one value per canonical id to eq, compare and hash,
+/// natively as under eval, and shows as `(f c)` (Task 12b). The second and fourth lines call
+/// the held function, so it survives the canonical walk.
+#[test]
+fn a_canonical_type_holding_a_function_agrees_natively() {
+    let src = "(def cb-of (fn (n) (Cb n (fn (x) (+ x n)))))
+(def cb-id (fn (c) (match c ((Cb n _) n))))
+(data Cb (generate-via cb-of) (canonical-via cb-id) (Cb Int (-> Int Int)))
+(def call (fn (c x) (match c ((Cb _ f) (f x)))))
+(def main (fn () (let ((a (Cb 1 (fn (x) (* x 10)))) (b (cb-of 1))
+  (u (println (show (Pair (eq a b) (Pair (compare a (cb-of 2)) (Pair (eq (hash a) (hash b)) (eq a (cb-of 2))))))))
+  (v (println (show (Pair (call a 2) (call b 2)))))
+  (w (println (show (Pair a (Pair b (cb-of 7)))))))
+  (println (show (Pair (call a 3) (call b 3)))))))
+";
+    let Some(out) = native_agrees_with_eval("canonical-callbacks", src) else {
+        return;
+    };
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "(Pair true (Pair -1 (Pair true false)))",
+            "(Pair 20 3)",
+            "(Pair (cb-of 1) (Pair (cb-of 1) (cb-of 7)))",
+            "(Pair 30 4)",
+        ]
+    );
+}
+
 /// std's maps built in two orders are one value natively as under eval (S7: on main, n = 2, 4,
 /// 6 and 8 gave `false`).
 #[test]

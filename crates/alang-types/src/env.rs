@@ -271,8 +271,10 @@ impl Default for Env {
 }
 
 impl ConInfo for Env {
+    // Structural, not "holds no function": a canonical-via type is compared through its
+    // canonical view, which `check_via` keeps structural. Recomputed on demand, like sendable.
     fn con_first_order(&self, name: &str) -> bool {
-        !OPAQUE_TYPES.contains(&name) && self.data(name).is_none_or(|d| d.first_order)
+        !OPAQUE_TYPES.contains(&name) && self.data_structural(name, &mut Vec::new())
     }
     // Recomputed on demand rather than stored, so nothing new is encoded for stored images.
     // Cheap, because only boundary variables are sendable.
@@ -290,6 +292,39 @@ impl Env {
                 self.data_sendable(n, seen) && xs.iter().all(|x| self.ty_sendable(x, seen))
             }
             Ty::Fun(a, _, r) => self.ty_sendable(a, seen) && self.ty_sendable(r, seen),
+            Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => true,
+        }
+    }
+
+    /// Whether data type `name`, applied to structural arguments, has a structure eq, compare,
+    /// hash and show can walk: it has a canonical-via (whose view `check_via` keeps
+    /// structural), or no row parameter, no existential and only structural fields. A type
+    /// that is not data is structural unless it is an identity-only built-in. `seen` breaks
+    /// recursion (assumed structural while being checked).
+    fn data_structural(&self, name: &str, seen: &mut Vec<String>) -> bool {
+        let Some(d) = self.data(name) else {
+            return !OPAQUE_TYPES.contains(&name);
+        };
+        // First-order data (no function, row parameter or existential) is structural.
+        if d.first_order || d.canonical_via.is_some() || seen.iter().any(|s| s == name) {
+            return true;
+        }
+        if d.row_params.contains(&true) {
+            return false;
+        }
+        seen.push(name.to_string());
+        d.ctors.iter().all(|c| {
+            !c.existentials().contains(&true)
+                && c.fields.iter().all(|f| self.ty_structural(f, seen))
+        })
+    }
+
+    fn ty_structural(&self, t: &Ty, seen: &mut Vec<String>) -> bool {
+        match t {
+            Ty::Fun(..) => false,
+            Ty::Con(n, xs) => {
+                self.data_structural(n, seen) && xs.iter().all(|x| self.ty_structural(x, seen))
+            }
             Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => true,
         }
     }

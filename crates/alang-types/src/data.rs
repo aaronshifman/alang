@@ -7,9 +7,8 @@ use alang_syntax::{AstPath, CtorDecl, DataDecl, Diagnostic, EffLabel, EffRow};
 
 use crate::annot::{Holes, VarKind, annotation, convert_type};
 use crate::effects::Labels;
-use crate::env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, TypeInfo, param_vars};
+use crate::env::{BUILTIN_TYPES, CtorInfo, DataInfo, Env, OPAQUE_TYPES, TypeInfo, param_vars};
 use crate::ty::{Scheme, SchemeVar, Ty};
-use crate::unify::ConInfo;
 
 /// Checks a batch of possibly mutually recursive declarations and adds them to `env`, returning
 /// every error found. A declaration that has errors is still registered (minus its bad
@@ -265,10 +264,16 @@ fn compute_first_order(env: &mut Env, batch: &[String]) {
 }
 
 /// Whether a field type contains no function, with data parameters assumed first-order.
+/// `first_order` itself, never `con_first_order`: a canonical-via type may hold a function,
+/// and a type holding one does too (`heap_safe` relies on it).
 fn field_first_order(env: &Env, t: &Ty) -> bool {
     match t {
         Ty::Fun(..) => false,
-        Ty::Con(n, xs) => env.con_first_order(n) && xs.iter().all(|x| field_first_order(env, x)),
+        Ty::Con(n, xs) => {
+            !OPAQUE_TYPES.contains(&n.as_str())
+                && env.data(n).is_none_or(|d| d.first_order)
+                && xs.iter().all(|x| field_first_order(env, x))
+        }
         Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => true,
     }
 }

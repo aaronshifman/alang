@@ -220,7 +220,11 @@ pub(crate) fn not_first_order(tvs: &Tvs, t: &Ty, path: &AstPath) -> Diagnostic {
     Diagnostic::new("type.not_first_order", msg)
         .at_path(path)
         .actual(ts)
-        .hint("eq, compare, hash and show only work on types without functions")
+        .hint(
+            "eq, compare, hash and show only work on types without functions; a data type that \
+             holds one can declare (canonical-via g), with g giving a view without functions, \
+             and is then compared through that view",
+        )
 }
 
 pub(crate) fn not_sendable(

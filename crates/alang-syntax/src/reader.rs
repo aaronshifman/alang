@@ -31,8 +31,12 @@ pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
 }
 
 /// `d` with the line and column (1-based, in chars) of its offset, and the top-level form it
-/// is in or after (`forms_done` forms read before it).
+/// is in, after or before (`forms_done` forms read before it).
 fn locate(src: &str, d: Diagnostic, forms_done: usize, stray: bool) -> Diagnostic {
+    debug_assert!(
+        d.offset.is_some(),
+        "a reader error without an offset: {d:?}"
+    );
     let Some(off) = d.offset else { return d };
     let mut end = off.min(src.len());
     while !src.is_char_boundary(end) {
@@ -42,7 +46,9 @@ fn locate(src: &str, d: Diagnostic, forms_done: usize, stray: bool) -> Diagnosti
     let line = before.matches('\n').count() as u32 + 1;
     let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
     let mut d = d.at_line_col(line, column);
-    let which = if stray && forms_done > 0 {
+    let which = if stray && forms_done == 0 {
+        "before any top-level form".to_string()
+    } else if stray {
         format!("after top-level form {forms_done}")
     } else {
         format!("in top-level form {}", forms_done + 1)
@@ -559,6 +565,13 @@ mod tests {
         assert!(
             d.message
                 .ends_with("(in top-level form 2, line 3, column 1)"),
+            "{}",
+            d.message
+        );
+        let d = read_all(")").unwrap_err();
+        assert!(
+            d.message
+                .ends_with("(before any top-level form, line 1, column 1)"),
             "{}",
             d.message
         );

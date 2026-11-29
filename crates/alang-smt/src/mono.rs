@@ -307,6 +307,8 @@ pub fn definition(
     let (defs, i) = m.def(member)?;
     let def = &defs[i];
     m.effects(member, def, name)?;
+    // No opaque-input check: L1 A4 names only property inputs, and precondition and division
+    // findings here are replayed concretely.
     let mut b = Body::new(
         Some(member),
         None,
@@ -1082,10 +1084,6 @@ impl<'a, 'p> Mono<'a, 'p> {
         })
     }
 
-    /// A4 for a type used as a value sort (an input, parameter, result, let, scrutinee or
-    /// constructed value): it and every data instance its fields reach have constructors, and
-    /// each has a finite value. A data instance that is only a type argument (a GADT index such
-    /// as `Z` in `Vec<Z,Int>`) is never a sort, so it may be empty.
     /// L1 A4: the first data instance reachable from `t` (itself, then its constructors'
     /// fields, breadth first) that is opaque (`canonical` false) or has canonical-via
     /// (`canonical` true), cached per instance.
@@ -1137,6 +1135,10 @@ impl<'a, 'p> Mono<'a, 'p> {
         }
     }
 
+    /// A4 for a type used as a value sort (an input, parameter, result, let, scrutinee or
+    /// constructed value): it and every data instance its fields reach have constructors, and
+    /// each has a finite value. A data instance that is only a type argument (a GADT index such
+    /// as `Z` in `Vec<Z,Int>`) is never a sort, so it may be empty.
     fn sort(&mut self, t: &MTy, who: &str) -> R<()> {
         let MTy::Data(root) = t else { return Ok(()) };
         if self.sorts[*root] {

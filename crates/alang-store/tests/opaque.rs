@@ -91,8 +91,64 @@ fn the_hint_lists_the_types_api() {
     // `radius` returns an Int and `internal.raw` is private.
     assert_eq!(
         hint,
-        "use `geo.Shape`'s functions instead, such as `geo.shape-of`, `geo.grow`, `geo.small`"
+        "build `geo.Shape` with `geo.shape-of`, `geo.grow` or `geo.small`, and take it apart \
+         with the other definitions in `geo`"
     );
+}
+
+#[test]
+fn the_hint_names_at_most_six_builders() {
+    let mut c = cb();
+    let defs: String = (1..=8)
+        .map(|i| format!("(def s{i} (Circle {i}))\n"))
+        .collect();
+    c.define(&format!("(namespace geo)\n{defs}")).unwrap();
+    let ds = c.define("(def mk (geo.Circle 1))").unwrap_err();
+    assert_eq!(
+        ds[0].hint.as_deref().unwrap(),
+        "build `geo.Shape` with `geo.shape-of`, `geo.s1`, `geo.s2`, `geo.s3`, `geo.s4` or \
+         `geo.s5`, and take it apart with the other definitions in `geo`"
+    );
+}
+
+#[test]
+fn a_type_with_no_builders_is_hinted_at_its_namespace() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(data sq.Sq (opaque) (Sq Int))").unwrap();
+    let ds = c.define("(def mk (sq.Sq 1))").unwrap_err();
+    assert_eq!(ds[0].code, "resolve.opaque_ctor", "{ds:?}");
+    assert_eq!(
+        ds[0].hint.as_deref().unwrap(),
+        "build and take apart `sq.Sq` with the definitions in `sq`"
+    );
+    // A root type: only root code (and `internal…`) may use its constructors.
+    c.define("(data Rt (opaque) (Rt Int))").unwrap();
+    c.define("(namespace internal.x)\n(def ok (Rt 1))").unwrap();
+    let ds = c.define("(def app.mk (Rt 1))").unwrap_err();
+    assert_eq!(ds[0].code, "resolve.opaque_ctor", "{ds:?}");
+    assert!(
+        ds[0].message.contains("the root namespace"),
+        "{}",
+        ds[0].message
+    );
+    assert_eq!(
+        ds[0].hint.as_deref().unwrap(),
+        "build and take apart `Rt` with the definitions in the root namespace"
+    );
+}
+
+#[test]
+fn a_batch_that_makes_a_type_not_opaque_may_use_its_constructors() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(data sq.Sq (opaque) (Sq Int))").unwrap();
+    // The batch's declaration, not the stored one, says whether `sq.Sq` is opaque: the use is
+    // resolved, and the batch is refused only for redefining the type.
+    let ds = c
+        .define("(data sq.Sq (Sq Int))\n(def mk (sq.Sq 1))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "store.name_exists", "{ds:?}");
+    c.update("sq.Sq", "(data Sq (Sq Int))").unwrap();
+    c.define("(def mk (sq.Sq 1))").unwrap();
 }
 
 #[test]
@@ -315,4 +371,58 @@ fn moves_that_keep_the_via_functions_keep_the_checks() {
             .unwrap()
             .is_some()
     );
+}
+
+/// A library `g` whose opaque `geo.Shape` its root code builds through `geo.mk`.
+fn g_bundle() -> alang_store::Bundle {
+    let mut dev = Codebase::open_in_memory().unwrap();
+    dev.define(
+        "(namespace g.geo)\n(data Shape (opaque) (Circle Int))\n(def mk (fn (r) (Circle r)))",
+    )
+    .unwrap();
+    dev.define("(namespace g)\n(def one (geo.mk 1))").unwrap();
+    dev.pack("g", None, Some("1")).unwrap()
+}
+
+fn set_source(b: &mut alang_store::Bundle, name: &str, source: &str) {
+    let s = b.sources.iter_mut().find(|s| s.name == name).unwrap();
+    s.source = source.to_string();
+}
+
+#[test]
+fn a_bundles_own_opaque_constructors_follow_the_rule() {
+    // Used inside the type's (relative) namespace, it installs.
+    let b = g_bundle();
+    Codebase::open_in_memory()
+        .unwrap()
+        .install(&b, None, "t")
+        .unwrap();
+    // Used outside it, the bundle is refused.
+    let mut bad = g_bundle();
+    set_source(&mut bad, "one", "(def one (geo.Circle 1))");
+    let ds = Codebase::open_in_memory()
+        .unwrap()
+        .install_trusted(&bad, None, "t")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.opaque_ctor", "{ds:?}");
+    assert!(ds[0].message.contains("geo.Shape"), "{}", ds[0].message);
+}
+
+#[test]
+fn a_bundle_cannot_use_a_dependencys_opaque_constructors() {
+    let mut dev = Codebase::open_in_memory().unwrap();
+    dev.install(&g_bundle(), Some("a.lib.g"), "t").unwrap();
+    dev.define("(namespace a)\n(def top (lib.g.geo.mk 2))")
+        .unwrap();
+    let mut a = dev.pack("a", None, Some("1")).unwrap();
+    Codebase::open_in_memory()
+        .unwrap()
+        .install(&a, None, "t")
+        .unwrap();
+    set_source(&mut a, "top", "(def top (lib.g.geo.Circle 2))");
+    let ds = Codebase::open_in_memory()
+        .unwrap()
+        .install_trusted(&a, None, "t")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.opaque_ctor", "{ds:?}");
 }

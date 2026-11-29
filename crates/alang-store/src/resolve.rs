@@ -98,12 +98,12 @@ pub(crate) struct Opaque {
     pub ty: String,
     /// The namespace whose code (and whose `internal` namespaces' code) may use the constructor.
     pub home: String,
-    /// What the refusal's hint names: `generate-via` first, then the functions in `home` whose
-    /// final result is the type, sorted, at most [`API_HINTED`] in all.
+    /// The builders the refusal's hint names: `generate-via` first, then the definitions in
+    /// `home` whose final result is the type, sorted, at most [`API_HINTED`] in all.
     pub api: Vec<String>,
 }
 
-/// How many functions `resolve.opaque_ctor`'s hint names at most.
+/// How many definitions `resolve.opaque_ctor`'s hint names at most.
 const API_HINTED: usize = 6;
 
 /// The head of `t`'s final result, after peeling every arrow.
@@ -128,6 +128,25 @@ fn opaque_err(ctor: &str, o: &Opaque) -> Diagnostic {
     } else {
         format!("`{}`", o.home)
     };
+    // The builders cover an expression; a pattern needs the namespace's other definitions.
+    let hint = match o.api.as_slice() {
+        [] => format!(
+            "build and take apart `{}` with the definitions in {home}",
+            o.ty
+        ),
+        api => {
+            let api: Vec<String> = api.iter().map(|n| format!("`{n}`")).collect();
+            let builders = match api.split_last() {
+                Some((last, [])) => last.clone(),
+                Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+                None => unreachable!("matched above"),
+            };
+            format!(
+                "build `{}` with {builders}, and take it apart with the other definitions in {home}",
+                o.ty
+            )
+        }
+    };
     Diagnostic::new(
         "resolve.opaque_ctor",
         format!(
@@ -136,19 +155,7 @@ fn opaque_err(ctor: &str, o: &Opaque) -> Diagnostic {
             o.ty
         ),
     )
-    .hint(if o.api.is_empty() {
-        format!(
-            "build and take apart `{}` with the functions its namespace provides",
-            o.ty
-        )
-    } else {
-        let api: Vec<String> = o.api.iter().map(|n| format!("`{n}`")).collect();
-        format!(
-            "use `{}`'s functions instead, such as {}",
-            o.ty,
-            api.join(", ")
-        )
-    })
+    .hint(hint)
 }
 
 /// The opaque constructors the data types in `forms` (binders qualified, resolved under `d`
@@ -174,6 +181,8 @@ pub(crate) fn batch_opaque(
                 .generate_via
                 .iter()
                 .map(|g| {
+                    // A name that does not resolve is refused when the batch is checked; until
+                    // then the hint shows it as written.
                     r.as_ref()
                         .and_then(|r| r.resolve(NameKind::Term, g).ok())
                         .unwrap_or_else(|| g.clone())
@@ -222,6 +231,8 @@ impl Scope {
             .filter(|n| !fixed_ctors.contains(*n))
             .cloned()
             .collect();
+        // Keyed by type and home: a twin's constructors map to its canonical type, but live in
+        // (and are usable from) the twin's own namespace, whose definitions are its builders.
         let mut apis: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
         let mut opaque = BTreeMap::new();
         for (c, (ty, _)) in env.ctors.iter().filter(|(c, _)| current(c)) {
@@ -231,12 +242,22 @@ impl Scope {
             let home = namespace_of(c);
             let api = apis.entry((ty, home)).or_insert_with(|| {
                 let mut api: Vec<String> = d.generate_via.iter().cloned().collect();
-                let rest = env.globals.iter().filter(|(g, s)| {
-                    current(g)
-                        && namespace_of(g) == home
-                        && Some(*g) != d.generate_via.as_ref()
-                        && result_head(&s.ty) == Some(ty.as_str())
-                });
+                // Only the globals under `home.`: the map is sorted, so they are one range.
+                let prefix = if home.is_empty() {
+                    String::new()
+                } else {
+                    format!("{home}.")
+                };
+                let rest = env
+                    .globals
+                    .range(prefix.clone()..)
+                    .take_while(|(g, _)| g.starts_with(&prefix))
+                    .filter(|(g, s)| {
+                        current(g)
+                            && namespace_of(g) == home
+                            && Some(*g) != d.generate_via.as_ref()
+                            && result_head(&s.ty) == Some(ty.as_str())
+                    });
                 api.extend(rest.map(|(g, _)| g.clone()));
                 api.truncate(API_HINTED);
                 api
@@ -266,7 +287,9 @@ impl Scope {
     pub fn add_batch_opaque(&mut self, ctors: Vec<(String, Option<Opaque>)>) {
         for (c, o) in ctors {
             match o {
-                Some(o) => self.add_opaque(c, o),
+                Some(o) => {
+                    self.opaque.insert(c, o);
+                }
                 None => {
                     self.opaque.remove(&c);
                 }
@@ -277,11 +300,6 @@ impl Scope {
     /// Whether some constructor in the scope belongs to an opaque type.
     pub fn has_opaque(&self) -> bool {
         !self.opaque.is_empty()
-    }
-
-    /// Makes `ctor` a constructor of an opaque type.
-    pub fn add_opaque(&mut self, ctor: String, o: Opaque) {
-        self.opaque.insert(ctor, o);
     }
 
     pub fn add(&mut self, kind: NameKind, name: String) {
@@ -325,9 +343,11 @@ impl Scope {
             .iter()
             .filter_map(|(c, o)| {
                 let c = crate::libs::relative(ns, c)?;
+                // `ns` itself becomes the root.
+                let home = if o.home == ns { "" } else { &rel(&o.home) };
                 let o = Opaque {
                     ty: rel(&o.ty),
-                    home: namespace_of(c).to_string(),
+                    home: home.to_string(),
                     api: o.api.iter().map(|n| rel(n)).collect(),
                 };
                 Some((c.to_string(), o))

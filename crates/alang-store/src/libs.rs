@@ -1418,6 +1418,15 @@ pub struct Listing {
 }
 
 impl Listing {
+    /// `self`, with `include_libs` set when `prefix` (or `needle`) names something under `lib.`:
+    /// such a listing would otherwise show nothing (C6 spec §4, Q-5).
+    pub fn implied(mut self, needle: &str) -> Listing {
+        if needle.starts_with("lib.") || self.prefix.starts_with("lib.") {
+            self.include_libs = true;
+        }
+        self
+    }
+
     /// Whether the row `name` of `kind` is listed. A spec row is judged by its target.
     pub(crate) fn shows(&self, kind: Kind, name: &str) -> bool {
         let n = if kind == Kind::Spec {

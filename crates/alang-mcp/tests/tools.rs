@@ -1846,3 +1846,98 @@ fn a_spec_with_only_requires_rows_has_nothing_to_check() {
         "{hint}"
     );
 }
+
+#[test]
+fn find_matches_names_with_a_bare_token() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": "(namespace geo)\n(def area-of (fn (x) x))\n(def perimeter (fn (x) x))" }),
+    );
+    let r = f.ok("find", json!({ "pattern": "area" }));
+    assert_eq!(names(&r["items"]), ["geo.area-of"], "{r}");
+    assert_eq!(r["items"][0]["matched"], "name");
+}
+
+#[test]
+fn a_bare_type_name_finds_by_type_and_by_name() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": "(def zero 0)\n(def to-Int (fn (x) x))" }),
+    );
+    let r = f.ok("find", json!({ "pattern": "Int" }));
+    // The type match first, then the name match.
+    assert_eq!(names(&r["items"]), ["zero", "to-Int"], "{r}");
+    assert!(r["items"][0].get("matched").is_none());
+    assert_eq!(r["items"][1]["matched"], "name");
+}
+
+#[test]
+fn a_parenthesised_pattern_is_a_type_search_only() {
+    let f = fx();
+    f.ok("define", json!({ "source": "(def inc (fn (x) (+ x 1)))" }));
+    let r = f.ok("find", json!({ "pattern": "(-> Int Int)" }));
+    assert_eq!(names(&r["items"]), ["inc"], "{r}");
+    assert!(r["items"][0].get("matched").is_none(), "{r}");
+    // Not a bare token, so it goes to the type parser, which refuses it.
+    assert_eq!(
+        f.err("find", json!({ "pattern": "foo bar" })),
+        "parse.expected_one_type"
+    );
+}
+
+#[test]
+fn the_name_marker_lands_on_the_item_matched_by_name() {
+    // `find Box` matches `make-Box` by type (and by name: it is listed once, unmarked), and
+    // the data type and `make-Box`'s spec property by name only, each marked.
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": "(data Box (MkBox))\n(def make-Box (MkBox))\n(spec make-Box : Box (prop p (fn () true)))" }),
+    );
+    let r = f.ok("find", json!({ "pattern": "Box" }));
+    let items: Vec<(&str, &str, Option<&str>)> = r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["kind"].as_str().unwrap(),
+                i["name"].as_str().unwrap(),
+                i.get("matched").and_then(Value::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("term", "make-Box", None),
+            ("data", "Box", Some("name")),
+            ("spec", "make-Box/p", Some("name")),
+        ],
+        "{r}"
+    );
+}
+
+#[test]
+fn a_lib_prefix_includes_libraries() {
+    let f = fx();
+    let r = f.ok("ls", json!({ "prefix": "lib.std.map." }));
+    assert!(
+        names(&r["items"])
+            .iter()
+            .any(|n| n == "lib.std.map.map-put"),
+        "{r}"
+    );
+    let r = f.ok("find", json!({ "pattern": "lib.std.map.map-p" }));
+    assert!(
+        names(&r["items"])
+            .iter()
+            .any(|n| n == "lib.std.map.map-put"),
+        "{r}"
+    );
+    // Hidden without lib.: a plain token does not reach std.
+    let r = f.ok("find", json!({ "pattern": "map-put" }));
+    assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
+}

@@ -3190,6 +3190,21 @@ impl Codebase {
             .collect())
     }
 
+    /// The current names `l` shows whose full name contains `needle` (case-sensitive), sorted.
+    pub fn find_names(
+        &self,
+        needle: &str,
+        l: &crate::libs::Listing,
+    ) -> Result<Vec<Item>, Diagnostic> {
+        let mut items: Vec<Item> = self
+            .list(l)?
+            .into_iter()
+            .filter(|i| i.name.contains(needle))
+            .collect();
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(items)
+    }
+
     /// `find` limited to the names `l` shows.
     pub fn find_in(&self, pattern: &str, l: &crate::libs::Listing) -> Res<Vec<Item>> {
         Ok(self

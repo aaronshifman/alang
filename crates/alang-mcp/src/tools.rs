@@ -3,6 +3,7 @@
 //! call. `eval`, `debug_start`, `debug_step` and `debug_eval` answer later: each prepares on the
 //! worker and runs off it (`eval` on the pool, a debug command on its session's thread).
 
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -112,9 +113,12 @@ pub struct NameParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct FindParams {
-    /// A type, e.g. `(-> (List a) Int)`. Returns the current definitions whose type can be
-    /// instantiated to it. Type variables in the pattern match any type the definition allows.
-    /// Type names must be written in full, e.g. `(-> geo.Shape Float)`.
+    /// A type in parentheses, e.g. `(-> (List a) Int)`: returns the current definitions whose
+    /// type can be instantiated to it. Type variables in the pattern match any type the
+    /// definition allows. Type names must be written in full, e.g. `(-> geo.Shape Float)`.
+    /// A bare word is a name search instead: every current name containing it (case-sensitive),
+    /// marked `"matched": "name"`; a bare capitalised type name such as `Int` searches both, type
+    /// matches first. A pattern starting with `lib.` includes libraries.
     /// With `docs`, plain text to look for in notes instead.
     pub pattern: String,
     /// Search note text for `pattern` (case-sensitive) instead of matching types. Matching items
@@ -135,6 +139,7 @@ pub struct FindParams {
 #[schemars(crate = "rmcp::schemars")]
 pub struct LsParams {
     /// Only list names starting with this prefix. Omit it to list every current name.
+    /// A prefix starting with `lib.` includes libraries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
     /// Only names in this namespace, at any depth; inside a library or an internal namespace,
@@ -1278,8 +1283,8 @@ pub struct SpecPart {
     pub source: String,
     /// The cached results of the spec's properties.
     pub checks: Vec<CheckResult>,
-    /// (property name, its lock), in row order: every row of the spec, requires rows (V6)
-    /// included, sorted by name; unlocked rows are left out.
+    /// (property name, its lock) for every row of the spec, requires rows (V6) included,
+    /// sorted by name; unlocked rows are left out.
     pub locks: Vec<(String, alang_store::LockView)>,
 }
 
@@ -1403,26 +1408,54 @@ pub fn dependencies(st: &mut State, p: NameParams) -> Reply {
 #[derive(Debug, Clone)]
 pub struct FindReport {
     pub items: Vec<Item>,
-    /// Items matched by name rather than by type (Task 4); empty until then.
-    pub by_name: std::collections::HashSet<(Kind, String)>,
+    /// Items matched by name rather than by type; `find_json` marks them `"matched": "name"`.
+    pub by_name: HashSet<(Kind, String)>,
 }
 
-/// Finds the items whose type matches `p.pattern`, or with `p.docs` those whose notes do.
+/// A pattern with no whitespace or brackets (C6 spec §4).
+fn bare_token(p: &str) -> bool {
+    !p.is_empty() && !p.contains(|c: char| c.is_whitespace() || "()[]".contains(c))
+}
+
+/// Finds the items matching `p.pattern`, or with `p.docs` those whose notes do (C6 spec §4).
+/// A bare token is a name search: every listed name containing it. If its last dotted segment
+/// starts uppercase and it reads as a type, the type search runs too and its matches come first.
+/// Any other pattern is a type search only.
 pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diagnostic>> {
-    let items = if p.docs {
-        st.cb.find_notes(&p.pattern).map_err(one)?
+    if p.docs {
+        return Ok(FindReport {
+            items: st.cb.find_notes(&p.pattern).map_err(one)?,
+            by_name: HashSet::new(),
+        });
+    }
+    let pattern = p.pattern.trim();
+    let l = Listing {
+        prefix: String::new(),
+        namespace: p.namespace,
+        include_libs: p.include_libs,
+    }
+    .implied(pattern);
+    if !bare_token(pattern) {
+        return Ok(FindReport {
+            items: st.cb.find_in(pattern, &l)?,
+            by_name: HashSet::new(),
+        });
+    }
+    let last = pattern.rsplit('.').next().unwrap_or(pattern);
+    let mut items = if last.starts_with(|c: char| c.is_ascii_uppercase()) {
+        // Not a type after all (e.g. an unknown name): the name search alone answers.
+        st.cb.find_in(pattern, &l).unwrap_or_default()
     } else {
-        let l = Listing {
-            prefix: String::new(),
-            namespace: p.namespace,
-            include_libs: p.include_libs,
-        };
-        st.cb.find_in(&p.pattern, &l)?
+        Vec::new()
     };
-    Ok(FindReport {
-        items,
-        by_name: Default::default(),
-    })
+    let mut by_name = HashSet::new();
+    for i in st.cb.find_names(pattern, &l).map_err(one)? {
+        if !items.iter().any(|t| t.kind == i.kind && t.name == i.name) {
+            by_name.insert((i.kind, i.name.clone()));
+            items.push(i);
+        }
+    }
+    Ok(FindReport { items, by_name })
 }
 
 /// The `find` tool's reply for a report: an item matched by name says `"matched": "name"`.
@@ -1453,7 +1486,7 @@ pub struct LsReport {
     /// A spec property's or law's cached status text, or "precondition" for a requires row,
     /// keyed by (kind, name): only spec and law items have one, and a law may share a spec
     /// row's name.
-    pub check: std::collections::HashMap<(Kind, String), String>,
+    pub check: HashMap<(Kind, String), String>,
 }
 
 /// Lists the items under `p.prefix`, with each property's cached status.
@@ -1462,9 +1495,10 @@ pub fn ls_report(st: &mut State, p: LsParams) -> Result<LsReport, Vec<Diagnostic
         prefix: p.prefix.unwrap_or_default(),
         namespace: p.namespace,
         include_libs: p.include_libs,
-    };
+    }
+    .implied("");
     let items = st.cb.list(&l).map_err(one)?;
-    let mut check = std::collections::HashMap::new();
+    let mut check = HashMap::new();
     // Properties show their cached status with its evidence, e.g. "passed (exhaustive ≤4)".
     // Listing never fails over it: if the results cannot be read, `check` is left out.
     if items
@@ -1472,7 +1506,7 @@ pub fn ls_report(st: &mut State, p: LsParams) -> Result<LsReport, Vec<Diagnostic
         .any(|i| matches!(i.kind, Kind::Spec | Kind::Law))
         && let Ok(results) = alang_check::cached_all(&st.cb)
     {
-        let known: std::collections::HashMap<String, String> = results
+        let known: HashMap<String, String> = results
             .into_iter()
             .map(|r| (r.property.clone(), r.status_text()))
             .collect();

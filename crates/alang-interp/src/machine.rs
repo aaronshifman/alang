@@ -1880,8 +1880,8 @@ impl<'p> Machine<'p, '_, '_> {
                 self.io_result(r)
             }
             WriteFile | AppendFile => {
-                let path = self.str(a[0])?.to_string();
-                let s = self.str(a[1])?.to_string();
+                let s = self.str(a[0])?.to_string();
+                let path = self.str(a[1])?.to_string();
                 let r = os::write_file(&path, &s, p == AppendFile).map(|()| Word::UNIT);
                 self.io_result(r)
             }
@@ -1891,8 +1891,8 @@ impl<'p> Machine<'p, '_, '_> {
                 self.io_result(r)
             }
             WriteFileBytes => {
-                let path = self.str(a[0])?.to_string();
-                let b = self.bytes(a[1])?.to_vec();
+                let b = self.bytes(a[0])?.to_vec();
+                let path = self.str(a[1])?.to_string();
                 let r = os::write_file_bytes(&path, &b, false).map(|()| Word::UNIT);
                 self.io_result(r)
             }

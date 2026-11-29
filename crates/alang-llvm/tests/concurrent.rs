@@ -357,7 +357,7 @@ fn file_io_from_many_tasks() {
     let src = format!(
         "{LISTS}(def len (fn (r) (match r ((Ok s) (string-length s)) ((Err e) -1000))))\n\
          (def one (fn (k) (let ((p (string-append \"{d}/f\" (show k))) \
-            (a (write-file p \"abc\")) (b (append-file p (show k))) (n (len (read-file p))) \
+            (a (write-file \"abc\" p)) (b (append-file (show k) p)) (n (len (read-file p))) \
             (i (match (file-info p) ((Ok (FileInfo size isdir mt)) size) ((Err e) -1)))) \
             (+ n i))))\n\
          (def main (fn () (let ((total (scope (fn (s) (sum (await-all (spawn-all s one (range 0 16))))))) \

@@ -3431,17 +3431,17 @@ static W write_file(int32_t fid, W p, const void *d, int64_t n, int append, cons
     if (q.err) return io_err(fid, q.err);
     return mk_ctor1(fid, P_OK, UNIT);
 }
-W rt_p_write_file(int32_t fid, W p, W s) {
+W rt_p_write_file(int32_t fid, W s, W p) {
     yield_point(fid);
     Str *x = want_str(fid, s);
     return write_file(fid, p, x->b, x->len, 0, "write-file");
 }
-W rt_p_append_file(int32_t fid, W p, W s) {
+W rt_p_append_file(int32_t fid, W s, W p) {
     yield_point(fid);
     Str *x = want_str(fid, s);
     return write_file(fid, p, x->b, x->len, 1, "append-file");
 }
-W rt_p_write_file_bytes(int32_t fid, W p, W b) {
+W rt_p_write_file_bytes(int32_t fid, W b, W p) {
     yield_point(fid);
     Byt *x = want_bytes(fid, b);
     return write_file(fid, p, x->b, x->len, 0, "write-file-bytes");

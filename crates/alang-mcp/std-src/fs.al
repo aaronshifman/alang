@@ -40,9 +40,9 @@
   ((Ok s) (Ok (lines s)))
   ((Err e) (Err e)))))
 
-(def write-lines (fn (p xs) (write-file p (unlines xs))))
+(def write-lines (fn (p xs) (write-file (unlines xs) p)))
 
-(def append-lines (fn (p xs) (append-file p (unlines xs))))
+(def append-lines (fn (p xs) (append-file (unlines xs) p)))
 
 (def read-file-string (fn (p) (match (read-file p)
   ((Ok s) (Ok s))

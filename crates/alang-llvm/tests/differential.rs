@@ -611,9 +611,9 @@ fn write_file_matches_the_interpreter() {
     let d = io_dir("wf");
     let f = d.join("out.txt").to_str().unwrap().to_string();
     let src = format!(
-        "(def main (fn () (let ((a (println (show (write-file {f:?} \"ab\")))) \
-         (b (println (show (append-file {f:?} \"cd\")))) (c (println (show (read-file {f:?})))) \
-         (e (println (show (write-file {:?} \"\"))))) unit)))",
+        "(def main (fn () (let ((a (println (show (write-file \"ab\" {f:?})))) \
+         (b (println (show (append-file \"cd\" {f:?})))) (c (println (show (read-file {f:?})))) \
+         (e (println (show (write-file \"\" {:?}))))) unit)))",
         d.to_str().unwrap()
     );
     let out = same_output(&src);
@@ -670,10 +670,10 @@ fn write_file_bytes_matches_the_interpreter() {
     let f = d.join("out.bin").to_str().unwrap().to_string();
     let nul = "(string-append \"a\" (char->string (int->char 0)))";
     let src = format!(
-        "(def main (fn () (let ((a (println (show (write-file-bytes {f:?} #x\"00ff0a\")))) \
-         (b (println (show (read-file-bytes {f:?})))) (c (println (show (write-file-bytes {f:?} #x\"61\")))) \
+        "(def main (fn () (let ((a (println (show (write-file-bytes #x\"00ff0a\" {f:?})))) \
+         (b (println (show (read-file-bytes {f:?})))) (c (println (show (write-file-bytes #x\"61\" {f:?})))) \
          (g (println (show (read-file-bytes {f:?})))) \
-         (e (println (show (write-file-bytes {:?} #x\"\")))) (n (println (show (write-file-bytes {nul} #x\"\"))))) unit)))",
+         (e (println (show (write-file-bytes #x\"\" {:?})))) (n (println (show (write-file-bytes #x\"\" {nul}))))) unit)))",
         d.to_str().unwrap()
     );
     let out = same_output(&src);

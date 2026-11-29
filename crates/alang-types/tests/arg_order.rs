@@ -93,7 +93,7 @@ const ORDER: &[(&str, &str, &str)] = &[
     (
         "write-file-bytes",
         "subject-last",
-        "(-> String Bytes (! [io exn] (Result Unit IoError)))",
+        "(-> Bytes String (! [io exn] (Result Unit IoError)))",
     ),
     (
         "append-file",

@@ -388,18 +388,18 @@ fn write_and_append_files() {
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("out.txt");
     let p = f.to_str().unwrap();
-    assert_eq!(val("", &format!("(write-file {p:?} \"ab\")")), "(Ok unit)");
-    assert_eq!(val("", &format!("(append-file {p:?} \"cd\")")), "(Ok unit)");
+    assert_eq!(val("", &format!("(write-file \"ab\" {p:?})")), "(Ok unit)");
+    assert_eq!(val("", &format!("(append-file \"cd\" {p:?})")), "(Ok unit)");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "abcd");
-    assert_eq!(val("", &format!("(write-file {p:?} \"x\")")), "(Ok unit)");
+    assert_eq!(val("", &format!("(write-file \"x\" {p:?})")), "(Ok unit)");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "x");
     assert_eq!(
-        val("", "(write-file \"/nonexistent/dir/x\" \"\")"),
+        val("", "(write-file \"\" \"/nonexistent/dir/x\")"),
         "(Err (NotFound))"
     );
     let d = dir.to_str().unwrap();
     assert_eq!(
-        val("", &format!("(write-file {d:?} \"\")")),
+        val("", &format!("(write-file \"\" {d:?})")),
         "(Err (IsDirectory))"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -417,14 +417,14 @@ fn bytes_file_io() {
         val(
             "",
             &format!(
-                r#"(let ((w (write-file-bytes {p:?} #x"00ff0a"))) (Pair w (read-file-bytes {p:?})))"#
+                r#"(let ((w (write-file-bytes #x"00ff0a" {p:?}))) (Pair w (read-file-bytes {p:?})))"#
             )
         ),
         r#"(Pair (Ok unit) (Ok #x"00ff0a"))"#
     );
     assert_eq!(std::fs::read(&f).unwrap(), [0x00, 0xff, 0x0a]);
     assert_eq!(
-        val("", &format!(r#"(write-file-bytes {p:?} #x"61")"#)),
+        val("", &format!(r#"(write-file-bytes #x"61" {p:?})"#)),
         "(Ok unit)"
     );
     assert_eq!(std::fs::read(&f).unwrap(), [0x61]);
@@ -449,18 +449,18 @@ fn bytes_file_io() {
         "(Err (IsDirectory))"
     );
     assert_eq!(
-        val("", &format!(r#"(write-file-bytes {d:?} #x"")"#)),
+        val("", &format!(r#"(write-file-bytes #x"" {d:?})"#)),
         "(Err (IsDirectory))"
     );
     let nul = "(string-append \"a\" (char->string (int->char 0)))";
     let nul_err = "(Err (Other \"file name contained an unexpected NUL byte\"))";
     assert_eq!(val("", &format!("(read-file-bytes {nul})")), nul_err);
     assert_eq!(
-        val("", &format!(r#"(write-file-bytes {nul} #x"00")"#)),
+        val("", &format!(r#"(write-file-bytes #x"00" {nul})"#)),
         nul_err
     );
     assert_eq!(
-        val("", r#"(write-file-bytes "/nonexistent/dir/x" #x"")"#),
+        val("", r#"(write-file-bytes #x"" "/nonexistent/dir/x")"#),
         "(Err (NotFound))"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -485,7 +485,7 @@ fn bytes_file_io_permission_denied() {
         "(Err (PermissionDenied))"
     );
     assert_eq!(
-        val("", &format!(r#"(write-file-bytes {p:?} #x"01")"#)),
+        val("", &format!(r#"(write-file-bytes #x"01" {p:?})"#)),
         "(Err (PermissionDenied))"
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -9,3 +9,6 @@ array-get
 array-push!
 array-set!
 ref-set!
+append-file
+write-file
+write-file-bytes

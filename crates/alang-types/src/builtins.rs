@@ -129,7 +129,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ),
     (
         "write-file-bytes",
-        "(-> String Bytes (! [io exn] (Result Unit IoError)))",
+        "(-> Bytes String (! [io exn] (Result Unit IoError)))",
     ),
     (
         "append-file",

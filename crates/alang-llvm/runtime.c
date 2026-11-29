@@ -4547,8 +4547,9 @@ typedef struct { Task *t; } DepthGuard;
 static void depth_unwind(DepthGuard *g) { g->t->canon_depth--; }
 /* f's value (owned) on a borrowed w, run on the current task's fiber. A fault inside unwinds
  * through here (and the walk that called it), which restores the depth. More than
- * MAX_CANON_DEPTH calls inside one another is the interpreter's stack overflow. The caller
- * re-fetches thr() afterwards: alang code ran in between (A14). */
+ * MAX_CANON_DEPTH calls inside one another is the interpreter's stack overflow. f is pure, so it
+ * never yields; one that resumed on another thread did, which is internal, as in the
+ * interpreter. The caller re-fetches thr() afterwards: alang code ran in between (A14). */
 static W call_canon(int32_t fid, CanonFn f, W w) {
     Task *me = cur_task();
     if (!me) INTERNAL(fid, "a canonical function ran outside a task");
@@ -4558,9 +4559,14 @@ static W call_canon(int32_t fid, CanonFn f, W w) {
     me->canon_depth++;
     DepthGuard g __attribute__((cleanup(depth_unwind))) = { me };
     rt_inc(w);
-    return f(w);
+    Thr *before = thr();
+    W r = f(w);
+    if (thr() != before) INTERNAL(fid, "a canonical function yielded");
+    return r;
 }
-/* The canonical values a walk holds until it ends, by return or by unwinding. */
+/* The canonical values a walk holds: a stack, since each is released once its subtree has been
+ * walked (a marker below it on the walk's stack), and whatever is left when the walk ends, by
+ * return or by unwinding. */
 typedef struct { W *v; size_t n, cap; } Held;
 static void held_push(int32_t fid, Held *h, W w) {
     if (h->n == h->cap) {
@@ -4570,6 +4576,9 @@ static void held_push(int32_t fid, Held *h, W w) {
     }
     h->v[h->n++] = w;
 }
+static void held_pop(Held *h, size_t k) {
+    for (; k; k--) rt_dec(h->v[--h->n]);
+}
 static void held_release(Held *h) {
     for (size_t i = 0; i < h->n; i++) rt_dec(h->v[i]);
     free(h->v);
@@ -4578,6 +4587,7 @@ static void held_release(Held *h) {
 /* compare_words' state for its cleanup: the stack's base is restored however it ends. Once it
  * has called alang code, the thread is fetched again (A14). */
 typedef struct { Thr *t; size_t base; int called; Held held; } CmpGuard;
+#define CMP_RELEASE 2 /* a CItem `len`: release the two canonical values on top of the held stack */
 static void cmp_unwind(CmpGuard *g) {
     (g->called ? thr() : g->t)->csp = g->base;
     held_release(&g->held);
@@ -4591,6 +4601,7 @@ static int compare_words(int32_t fid, W a0, W b0) {
     while (t->csp > base) {
         CItem it = t->cst[--t->csp];
         int o;
+        if (it.len == CMP_RELEASE) { held_pop(&g.held, 2); t = thr(); g.t = t; continue; }
         if (it.len) { o = SIGN(it.la, it.lb); if (o) { t->csp = base; return o; } continue; }
         W a = it.a, b = it.b;
         if (a == b) continue;
@@ -4606,6 +4617,7 @@ static int compare_words(int32_t fid, W a0, W b0) {
             held_push(fid, &g.held, cb);
             t = thr();
             g.t = t;
+            cpush(t, fid, (CItem){0, 0, 0, 0, CMP_RELEASE}); /* once (ca, cb) is compared */
             cpush(t, fid, (CItem){ca, cb, 0, 0, 0});
             continue;
         }
@@ -4671,11 +4683,13 @@ W rt_p_hash(int32_t fid, W w0) {
     HPUSH(w0);
     while (sp) {
         W w = g.st[--sp];
+        if (!w) { held_pop(&g.held, 1); continue; }
         uint32_t tag;
         CanonFn cf;
         if (canon && (cf = canon_of(w, &tag))) { /* hashed as its canonical value */
             W c = call_canon(fid, cf, w);
             held_push(fid, &g.held, c);
+            HPUSH(0); /* never a word: release c once it is hashed */
             HPUSH(c);
             continue;
         }
@@ -4923,6 +4937,7 @@ static void show_str(Buf *b, Str *s) {
 typedef struct { W w; const char *text; } SItem;
 /* rt_p_show's stack, output and held canonical values, freed however it ends. */
 typedef struct { SItem *st; Buf *out; Held held; } ShowGuard;
+static const char SHOW_RELEASE[] = ""; /* an SItem's text: release the canonical value on top of the held stack */
 static void show_unwind(ShowGuard *g) { free(g->st); free(g->out->b); held_release(&g->held); }
 W rt_p_show(int32_t fid, W w0) {
     Buf out = {.fid = fid};
@@ -4933,6 +4948,7 @@ W rt_p_show(int32_t fid, W w0) {
     SPUSH(w0, NULL);
     while (sp) {
         SItem it = g.st[--sp];
+        if (it.text == SHOW_RELEASE) { held_pop(&g.held, 1); continue; }
         if (it.text) { puts_(&out, it.text); continue; }
         W w = it.w;
         uint32_t tag;
@@ -4947,6 +4963,7 @@ W rt_p_show(int32_t fid, W w0) {
                 puts_(&out, " ");
                 SPUSH(0, ")");
             }
+            SPUSH(0, SHOW_RELEASE); /* once c is shown */
             SPUSH(c, NULL);
             continue;
         }

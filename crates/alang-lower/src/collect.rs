@@ -95,15 +95,22 @@ impl Collected {
         let Entry::Vacant(e) = self.data.entry(h) else {
             return Ok(());
         };
-        let group = e.insert(src.data_group(&h)?).clone();
-        for (i, d) in group.iter().enumerate() {
-            let name = src.data_name(&h, i as u32)?;
-            self.data_names.insert((h, i as u32), name.clone());
-            if let Some(rel) = &d.options.canonical_via {
-                let g = via_member(src, &name, rel)?;
-                let generate_via = d.options.generate_via.clone();
+        let group = e.insert(src.data_group(&h)?);
+        let vias: Vec<(u32, Option<String>, Option<String>)> = group
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let o = &d.options;
+                (i as u32, o.canonical_via.clone(), o.generate_via.clone())
+            })
+            .collect();
+        for (i, canonical_via, generate_via) in vias {
+            let name = src.data_name(&h, i)?;
+            self.data_names.insert((h, i), name.clone());
+            if let Some(rel) = canonical_via {
+                let g = via_member(src, &name, &rel)?;
                 self.canonical.insert(
-                    (h, i as u32),
+                    (h, i),
                     Canonical {
                         fun: g,
                         generate_via,

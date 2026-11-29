@@ -451,7 +451,9 @@ impl<'a> Lowerer<'a> {
             if self.canon.iter().any(|k| k.ty == *ty) {
                 continue;
             }
-            let name = c.data_names.get(ty).cloned().unwrap_or_default();
+            let name = c.data_names.get(ty).ok_or_else(|| {
+                LowerError::Internal(format!("canonical type {} has no name", ty.0.short()))
+            })?;
             let fun = self.one_ary(k.fun, format!("canon%{name}"))?;
             self.canon.push(CanonInfo {
                 ty: *ty,

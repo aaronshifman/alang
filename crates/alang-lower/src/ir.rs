@@ -503,10 +503,11 @@ pub struct Program {
     /// it applies `clo` to x1 … xm in turn (m - 1 `CallClosure`s, then a `TailCallClosure`).
     /// The interpreter calls a clause through it (H28). Keyed by m.
     pub applies: BTreeMap<u32, FunId>,
-    /// The canonical-via functions of the program's types (L1), and for each constructor id
-    /// the index in `canon` of its type's. Both are empty when no type in the program has one:
-    /// the structural walks' unchanged fast path.
+    /// The canonical-via functions of the program's types (L1). Empty when no type in the
+    /// program has one: the structural walks' unchanged fast path.
     pub canon: Vec<CanonInfo>,
+    /// For each constructor id, the index in `canon` of its type's canonical function (`None`
+    /// for a type without one). Empty exactly when `canon` is.
     pub ctor_canon: Vec<Option<u32>>,
     /// A 1-ary function applying each member a harness asked for (`Collected::add_applied`:
     /// generate-via functions), by member.

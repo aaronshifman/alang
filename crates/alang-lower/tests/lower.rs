@@ -914,3 +914,37 @@ fn an_unbound_canonical_function_is_refused() {
         "{d:?}"
     );
 }
+
+#[test]
+fn a_canonical_function_reaching_another_canonical_type_collects_both() {
+    // `a-view` builds a `B`, from another group, which has its own canonical-via.
+    let p = lowered(
+        "(def b-n (fn (b) (match b ((B n) n))))
+         (data B (canonical-via b-n) (B Int))
+         (def a-view (fn (a) (match a ((A n) (B n)))))
+         (data A (canonical-via a-view) (A Int))",
+        "(eq (A 1) (A 1))",
+    );
+    assert_eq!(canon_of(&p, "A").fun, fun(&p, "a-view").0);
+    assert_eq!(canon_of(&p, "B").fun, fun(&p, "b-n").0);
+    assert_ne!(canon_of(&p, "A").ty.0, canon_of(&p, "B").ty.0);
+}
+
+#[test]
+fn an_extension_of_a_program_without_canonical_types_fills_the_table() {
+    let cb = codebase(&format!("(data T (A))\n{CANON}"));
+    let base = lower_in(&cb, "(eq (A) (A))");
+    assert!(base.ctor_canon.is_empty());
+    let entry = convert_expr(&cb, "(eq (Wr 1) (Wr 2))");
+    let mut col = collect(&cb, &entry).unwrap();
+    col.terms.retain(|k, _| !base.members.contains_key(k));
+    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
+    assert_eq!(ext.ctor_canon.len(), ext.ctors.len());
+    assert!(
+        ext.ctor_canon[..base.ctors.len()]
+            .iter()
+            .all(Option::is_none)
+    );
+    assert_eq!(canon_of(&ext, "Wr").fun, fun(&ext, "canon%Wr").0);
+}

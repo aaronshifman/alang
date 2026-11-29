@@ -118,7 +118,9 @@ pub struct FindParams {
     /// definition allows. Type names must be written in full, e.g. `(-> geo.Shape Float)`.
     /// A bare word is a name search instead: every current name containing it (case-sensitive),
     /// marked `"matched": "name"`; a bare capitalised type name such as `Int` searches both, type
-    /// matches first. A pattern starting with `lib.` includes libraries.
+    /// matches first. A lone type variable must be parenthesised to search by type, e.g.
+    /// `(forall (a) a)`, since a bare lowercase word is a name search.
+    /// A pattern starting with `lib.` includes libraries.
     /// With `docs`, plain text to look for in notes instead.
     pub pattern: String,
     /// Search note text for `pattern` (case-sensitive) instead of matching types. Matching items
@@ -1417,6 +1419,14 @@ fn bare_token(p: &str) -> bool {
     !p.is_empty() && !p.contains(|c: char| c.is_whitespace() || "()[]".contains(c))
 }
 
+/// Whether `d`, from a type search for a bare capitalised token, says the token is not a type:
+/// it does not parse as one, names no type (`Intt`), or names one that needs arguments (`Pair`).
+fn not_a_type(d: &Diagnostic) -> bool {
+    d.code.starts_with("parse.")
+        || d.code == "resolve.unknown_type"
+        || d.code == "type.kind_mismatch"
+}
+
 /// Finds the items matching `p.pattern`, or with `p.docs` those whose notes do (C6 spec §4).
 /// A bare token is a name search: every listed name containing it. If its last dotted segment
 /// starts uppercase and it reads as a type, the type search runs too and its matches come first.
@@ -1443,15 +1453,21 @@ pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diag
     }
     let last = pattern.rsplit('.').next().unwrap_or(pattern);
     let mut items = if last.starts_with(|c: char| c.is_ascii_uppercase()) {
-        // Not a type after all (e.g. an unknown name): the name search alone answers.
-        st.cb.find_in(pattern, &l).unwrap_or_default()
+        match st.cb.find_in(pattern, &l) {
+            Ok(items) => items,
+            // Not a type after all: the name search alone answers.
+            Err(ds) if ds.iter().all(not_a_type) => Vec::new(),
+            Err(ds) => return Err(ds),
+        }
     } else {
         Vec::new()
     };
+    let by_type: HashSet<(Kind, String)> = items.iter().map(|i| (i.kind, i.name.clone())).collect();
     let mut by_name = HashSet::new();
     for i in st.cb.find_names(pattern, &l).map_err(one)? {
-        if !items.iter().any(|t| t.kind == i.kind && t.name == i.name) {
-            by_name.insert((i.kind, i.name.clone()));
+        let key = (i.kind, i.name.clone());
+        if !by_type.contains(&key) {
+            by_name.insert(key);
             items.push(i);
         }
     }

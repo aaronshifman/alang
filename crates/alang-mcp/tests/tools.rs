@@ -1941,3 +1941,19 @@ fn a_lib_prefix_includes_libraries() {
     let r = f.ok("find", json!({ "pattern": "map-put" }));
     assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
 }
+
+#[test]
+fn a_capitalised_token_that_is_not_a_type_is_a_name_search() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": "(def zero 0)\n(def from-Intt (fn (x) x))" }),
+    );
+    // `Intt` is no type: no type matches and no error, only the name match.
+    let r = f.ok("find", json!({ "pattern": "Intt" }));
+    assert_eq!(names(&r["items"]), ["from-Intt"], "{r}");
+    assert_eq!(r["items"][0]["matched"], "name");
+    // `Pair` is a type, but not one without arguments: a name search too, which finds nothing.
+    let r = f.ok("find", json!({ "pattern": "Pair" }));
+    assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
+}

@@ -128,4 +128,51 @@ mod tests {
         );
         assert!(mutation_check_lines(&Ok(vec![])).is_empty());
     }
+
+    #[test]
+    fn update_lines_cover_each_kind_of_line() {
+        use alang_store::{Hash, Moved, Refinement, TodoItem, Updated};
+        let at = |b: u8| MemberRef {
+            hash: Hash([b; 32]),
+            idx: 0,
+        };
+        let r = UpdateReport {
+            updated: Updated {
+                moved: vec![
+                    Moved {
+                        kind: Kind::Term,
+                        name: "k".into(),
+                        old: Some(at(0xab)),
+                        new: at(0xcd),
+                    },
+                    Moved {
+                        kind: Kind::Law,
+                        name: "l".into(),
+                        old: None,
+                        new: at(0x01),
+                    },
+                ],
+                todo: vec![TodoItem {
+                    kind: Kind::Term,
+                    name: "use-k".into(),
+                    reason: "type changed".into(),
+                }],
+                refines: vec![Refinement {
+                    law: "geo.l".into(),
+                    mapped: vec!["a".into(), "b".into()],
+                }],
+            },
+            checks: Err("store.broken: boom".into()),
+        };
+        assert_eq!(
+            update_lines(&r),
+            [
+                "moved term k abababab -> cdcdcdcd",
+                "moved law l (new) -> 01010101",
+                "todo term use-k: type changed",
+                "checks: unchecked (store.broken: boom)",
+                "refines geo.l: mapped a, b",
+            ]
+        );
+    }
 }

@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use alang_interp::{Config, EvalOutcome, ProcessIo, eval_with};
-use alang_mcp::{Options, Reply, Worker};
+use alang_mcp::{Options, Reply, State, Worker};
 use alang_store::Kind;
 use alang_syntax::Diagnostic;
 use serde_json::{Value, json};
@@ -349,49 +349,72 @@ fn exit_status(n: i64) -> u8 {
     u8::try_from(n).unwrap_or(255)
 }
 
-/// Prints `json` as one line, or `lines` one per line.
-fn emit(json: bool, v: Value, lines: Vec<String>) {
+/// Runs `f` on the worker and hands its typed result back to this thread. `call_blocking`
+/// speaks `Reply` (JSON), so the value travels over a channel and the `Reply` is only `null`
+/// or `f`'s diagnostics.
+fn on_worker<T: Send + 'static>(
+    w: &Worker,
+    f: impl FnOnce(&mut State) -> Result<T, Vec<Diagnostic>> + Send + 'static,
+) -> Result<T, ExitCode> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let r: Reply = w.call_blocking(move |st| {
+        // The receiver lives until `recv` below, so this send cannot fail.
+        let _ = tx.send(f(st)?);
+        Ok(Value::Null)
+    });
+    r.map_err(|ds| fail(&ds))?;
+    rx.recv().map_err(|_| {
+        fail(&[Diagnostic::new(
+            "internal",
+            "the worker finished without a result",
+        )])
+    })
+}
+
+/// A command that prints a report: runs `f` on the worker, then prints the report's JSON as
+/// one line under `--json`, or else its text lines.
+fn report_command<R: Send + 'static>(
+    w: Worker,
+    json: bool,
+    f: impl FnOnce(&mut State) -> Result<R, Vec<Diagnostic>> + Send + 'static,
+    to_json: fn(&R) -> Value,
+    to_lines: fn(&R) -> Vec<String>,
+) -> Result<ExitCode, ExitCode> {
+    let r = on_worker(&w, f)?;
     if json {
-        println!("{v}");
+        println!("{}", to_json(&r));
     } else {
-        for l in lines {
+        for l in to_lines(&r) {
             println!("{l}");
         }
     }
-}
-
-/// The strings in the JSON array `v`.
-fn strings(v: &Value) -> Vec<String> {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .map(|l| l.as_str().unwrap_or_default().to_string())
-        .collect()
+    Ok(ExitCode::SUCCESS)
 }
 
 fn define(codebase: PathBuf, file: &str, json: bool) -> Result<ExitCode, ExitCode> {
+    // Read before opening: `open` creates the codebase, so an unreadable file leaves none.
     let source = read_text(file)?;
     let w = open(codebase)?;
-    let r: Reply = w.call_blocking(move |st| {
-        let rep = tools::define_report(st, DefineParams { source })?;
-        Ok(json!({ "json": tools::define_json(&rep), "lines": render::define_lines(&rep) }))
-    });
-    let v = r.map_err(|ds| fail(&ds))?;
-    emit(json, v["json"].clone(), strings(&v["lines"]));
-    Ok(ExitCode::SUCCESS)
+    report_command(
+        w,
+        json,
+        move |st| tools::define_report(st, DefineParams { source }),
+        tools::define_json,
+        render::define_lines,
+    )
 }
 
 fn update(codebase: PathBuf, name: String, file: &str, json: bool) -> Result<ExitCode, ExitCode> {
     // Opened before the text is read, so a missing codebase never waits on stdin.
     let w = open_existing(codebase)?;
     let source = read_text(file)?;
-    let r: Reply = w.call_blocking(move |st| {
-        let rep = tools::update_report(st, UpdateParams { name, source })?;
-        Ok(json!({ "json": tools::update_json(&rep), "lines": render::update_lines(&rep) }))
-    });
-    let v = r.map_err(|ds| fail(&ds))?;
-    emit(json, v["json"].clone(), strings(&v["lines"]));
-    Ok(ExitCode::SUCCESS)
+    report_command(
+        w,
+        json,
+        move |st| tools::update_report(st, UpdateParams { name, source }),
+        tools::update_json,
+        render::update_lines,
+    )
 }
 
 fn eval(

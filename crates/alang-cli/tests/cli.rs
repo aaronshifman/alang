@@ -2685,7 +2685,7 @@ fn update_reads_stdin_and_updates_a_spec() {
 
 /// `update --json` prints the MCP tool's reply as one line.
 #[test]
-fn update_json_is_the_mcp_result() {
+fn update_json_has_the_mcp_fields() {
     let dir = temp_dir("update-json");
     let db = dir.join("c.db").to_string_lossy().into_owned();
     std::fs::write(dir.join("a.al"), "(def k 1)\n(def use-k (fn () k))").unwrap();
@@ -2764,6 +2764,7 @@ fn define_takes_stdin_and_json() {
     assert_eq!(out.lines().count(), 1, "{out}");
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(v["items"][0]["name"], "j", "{out}");
+    assert!(v["checks"].is_array(), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2789,4 +2790,34 @@ fn json_namespace_and_include_libs_are_refused_elsewhere() {
             stderr(&o)
         );
     }
+}
+
+/// `update NAME -` on a missing codebase fails with `cli.no_codebase` before reading stdin.
+#[test]
+fn update_on_a_missing_codebase_does_not_wait_on_stdin() {
+    let dir = temp_dir("update-no-codebase");
+    let db = dir.join("missing.db").to_string_lossy().into_owned();
+    // stdin stays open (held in `_stdin`) until the child exits, so a read would hang.
+    let mut child = Command::new(ALANG)
+        .args(["update", "--codebase", &db, "k", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _stdin = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("`update` waited on stdin");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    assert!(!Path::new(&db).exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

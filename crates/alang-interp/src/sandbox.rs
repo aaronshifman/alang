@@ -18,7 +18,7 @@ pub enum Access {
 pub enum Verdict {
     /// Outside the root: refused (`fs.not_allowed`).
     Outside,
-    /// A protected file (the image, its sidecars, its log, an export): refused (Task 5).
+    /// A protected file (the image, its sidecars, its log, an export): refused.
     Protected,
     /// A missing intermediate directory: the OS would say NotFound too, so say it without asking.
     NotFound,
@@ -42,7 +42,7 @@ enum Mode {
 }
 
 /// The most symlinks followed through dangling links, matching Linux's ELOOP limit.
-pub const MAX_HOPS: usize = 40;
+const MAX_HOPS: usize = 40;
 
 /// Built once per MCP session; `cwd` is the virtual cwd that the `cwd` builtin returns.
 #[derive(Debug)]
@@ -277,9 +277,15 @@ fn canonical_file(p: &Path) -> PathBuf {
     }
 }
 
+#[cfg(unix)]
 fn file_id(p: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(test)]

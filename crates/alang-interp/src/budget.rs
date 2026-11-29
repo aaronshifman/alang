@@ -26,8 +26,8 @@ pub enum FsPolicy {
     Open,
     /// By the sandbox: only under its root and never a protected file (MCP eval and debug
     /// sessions), or, built with `Sandbox::protect_only` (`--allow-fs`), any path but a
-    /// protected one. A refusal is `(Err (Other "not allowed"))`, and
-    /// the run's first one is noted (`fs.not_allowed`).
+    /// protected one. A refusal is `(Err (Other "not allowed"))`, and the run's first one is
+    /// noted (`fs.not_allowed`).
     Confined(std::sync::Arc<crate::sandbox::Sandbox>),
 }
 

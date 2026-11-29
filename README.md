@@ -282,8 +282,8 @@ Images made before S1 (format 4 or older, networking's included) are refused wit
 
 MCP `eval` and debug sessions confine the file builtins (`read-file`, `read-file-bytes`,
 `list-dir`, `file-info`, `write-file`, `append-file` and `write-file-bytes`) to the codebase
-file's directory tree, the root. The CLI's `eval` and `debug`, `check` and native builds are not
-restricted.
+file's directory tree, the root. The CLI's `eval`, `check` and native builds are not restricted;
+the CLI's `debug` uses any path but, like `--allow-fs`, never writes the codebase's own files.
 
 - **Paths.** A relative path resolves against the virtual cwd: the server's working directory
   when that is inside the root, otherwise the root. `cwd` returns it. Paths are canonicalised,
@@ -291,7 +291,7 @@ restricted.
 - **Protected writes.** Even inside the root, nothing may write the codebase file, its SQLite
   `-wal`, `-shm` and `-journal` files, its interaction log, a file named `.alang-export`, or
   anything in a directory holding one (exports and library bundles). Names match ignoring ASCII
-  case, and a hard link to the image is caught by inode. Reading these files is allowed.
+  case only, and a hard link to the image is caught by inode. Reading these files is allowed.
 - **Refusals.** A refused builtin returns `(Err (Other "not allowed"))`. The run's first refusal
   adds an `fs.not_allowed` note to the reply, kept even when the run faults. `std.fs`'s
   `walk-dir` stops at a symlink that leaves the root with `(Err (Pair p (Other "not allowed")))`.
@@ -312,7 +312,7 @@ alang. A hard link, made beforehand, from inside the root to a file outside it i
 | Code | Meaning |
 | --- | --- |
 | `fs.not_allowed` | A note: an MCP `eval` or debug session was refused a path (outside the root, or a protected write). |
-| `build.bad_output` | `build` can't write its executable there: an empty path, a directory, a protected file, or (over MCP, without `--allow-fs`) outside the codebase's directory. |
+| `build.bad_output` | `build` can't write its executable there: an empty path, a directory, a protected file or an export directory, its directory does not exist, its path is not valid UTF-8, or (over MCP, without `--allow-fs`) outside the codebase's directory. |
 
 ## The CLI
 

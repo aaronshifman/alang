@@ -1181,10 +1181,21 @@ fn sample(
                 bound,
                 complete,
                 trials,
+                too_big,
             } => {
                 let mut r = result(p, Status::Passed, None, 0, trials);
                 r.discarded = pre.as_ref().map(|_| discarded);
                 r.evidence = Some(Evidence::Exhaustive { bound, complete });
+                // Not recorded with the result: shown only by the run that stopped.
+                if let Some(n) = too_big {
+                    r.warnings.push(Warning {
+                        code: "check.exhaustive_stopped".into(),
+                        message: format!(
+                            "stopped after size {bound}: the inputs of size {n} are too many to enumerate (more than {} value nodes), so the rest of the time was not used",
+                            crate::enumerate::MAX_NODES
+                        ),
+                    });
+                }
                 return Ok(r);
             }
             // Already one of the smallest failing inputs, so it is not shrunk.

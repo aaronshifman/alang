@@ -14,11 +14,13 @@ use crate::val::Val;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Deepened {
     /// Every input of size at most `bound` passed. `complete` when those are all the inputs
-    /// there are (see [`Enumerator::covers`]).
+    /// there are (see [`Enumerator::covers`]). `too_big`: the size whose layer had too many
+    /// inputs to build ([`Stop::TooBig`]), when that ended the run before its time did.
     Passed {
         bound: u32,
         complete: bool,
         trials: u32,
+        too_big: Option<u32>,
     },
     /// The first input that did not pass, which is one of the smallest: its size is `bound`, and
     /// every smaller input passed.
@@ -52,6 +54,7 @@ pub(crate) fn deepen(
     let mut inputs = Inputs::new(en, tys);
     let mut trials = 0u32;
     let mut bound = None;
+    let mut too_big = None;
     for n in 0..=u32::MAX {
         if Instant::now() >= deadline {
             break;
@@ -81,7 +84,10 @@ pub(crate) fn deepen(
         });
         match visited {
             Err(Stop::Ungeneratable(why)) => return Deepened::Ungeneratable(why),
-            Err(Stop::TooBig) => break,
+            Err(Stop::TooBig) => {
+                too_big = Some(n);
+                break;
+            }
             Ok(_) => {}
         }
         if let Some((args, trial)) = failed {
@@ -101,6 +107,7 @@ pub(crate) fn deepen(
                 bound: n,
                 complete: covered,
                 trials,
+                too_big: None,
             };
         }
     }
@@ -109,6 +116,7 @@ pub(crate) fn deepen(
             bound,
             complete: false,
             trials,
+            too_big,
         },
         None => Deepened::NoBound,
     }
@@ -141,7 +149,8 @@ mod tests {
             Deepened::Passed {
                 bound: 0,
                 complete: true,
-                trials: 4
+                trials: 4,
+                too_big: None
             }
         );
         let r = run_on(&[Ty::app("Option", vec![Ty::bool()])], &mut |_| {
@@ -152,7 +161,8 @@ mod tests {
             Deepened::Passed {
                 bound: 1,
                 complete: true,
-                trials: 3
+                trials: 3,
+                too_big: None
             }
         );
     }
@@ -268,7 +278,7 @@ mod tests {
         let e = env(DATA);
         let tys = [Ty::app("List", vec![Ty::bool()])];
         let g = Gen::new(&e, &AnyData, &tys);
-        // Room for the layers up to 2 (29 nodes) but not 3 (56 more).
+        // Room for the layers up to 2 (29 nodes) but not 3 (56 more), which is reported.
         let en = Enumerator::with_limit(&g, 50);
         let r = deepen(&en, &tys, later(), &mut |_| Some(Trial::Pass));
         assert_eq!(
@@ -276,7 +286,8 @@ mod tests {
             Deepened::Passed {
                 bound: 2,
                 complete: false,
-                trials: 7
+                trials: 7,
+                too_big: Some(3)
             }
         );
     }

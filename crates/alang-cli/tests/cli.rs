@@ -1297,6 +1297,34 @@ fn check_exhaustive_shows_the_evidence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn check_exhaustive_says_when_a_layer_is_too_big() {
+    // Five constructors, three of them recursive: the inputs of size 3 are past the
+    // enumerator's node limit, so deepening stops long before its time budget, and says so.
+    let dir = temp_dir("check-exhaustive-stopped");
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(data E (N Int) (B Bool) (Add E E) (Lt E E) (If E E E))\n\
+         (law e-id (fn (e) (eq (the E e) e)))",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let started = std::time::Instant::now();
+    let o = alang(&["check", "--codebase", db, "e-id", "--exhaustive"]);
+    status(&o, 0);
+    assert!(
+        stdout(&o).contains("warning check.exhaustive_stopped: stopped after size"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `alang args…` run from `dir`, so relative paths resolve against it.
 fn alang_in(dir: &Path, args: &[&str]) -> Output {
     Command::new(ALANG)

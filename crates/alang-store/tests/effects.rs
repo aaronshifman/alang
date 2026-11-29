@@ -33,7 +33,12 @@ fn an_old_image_needs_a_rewrite() {
     let p = legacy_image(&d);
     let e = Codebase::open(&p).err().expect("an old image is refused");
     assert_eq!(e.code, "store.needs_rewrite");
-    assert!(e.message.contains("format 0, now 5"), "{}", e.message);
+    assert!(
+        e.message
+            .contains(&format!("format 0, now {}", alang_store::IMAGE_VERSION)),
+        "{}",
+        e.message
+    );
     let h = e.hint.as_deref().unwrap();
     assert!(
         h.contains("alang export") && h.contains("alang import"),
@@ -47,7 +52,7 @@ fn a_new_image_is_stamped_with_the_current_version() {
     let d = temp("new");
     let p = d.join("new.alang");
     Codebase::open(&p).unwrap();
-    assert_eq!(user_version(&p), 5);
+    assert_eq!(user_version(&p), alang_store::IMAGE_VERSION);
     // And it opens again.
     Codebase::open(&p).unwrap();
 }
@@ -63,7 +68,12 @@ fn open_legacy_refuses_an_old_image_without_changing_it() {
         .err()
         .expect("open_legacy refuses it");
     assert_eq!(e.code, "store.needs_rewrite", "{e:?}");
-    assert!(e.message.contains("format 0, now 5"), "{}", e.message);
+    assert!(
+        e.message
+            .contains(&format!("format 0, now {}", alang_store::IMAGE_VERSION)),
+        "{}",
+        e.message
+    );
     assert_eq!(std::fs::read(&p).unwrap(), before);
 }
 

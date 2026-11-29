@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use alang_store::Codebase;
+use alang_store::{Codebase, IMAGE_VERSION};
 
 fn image_at(tag: &str, format: i64) -> (PathBuf, PathBuf) {
     let d = std::env::temp_dir().join(format!("alang-rewrite-{tag}-{}", std::process::id()));
@@ -33,7 +33,8 @@ fn every_older_format_needs_a_rewrite() {
         for e in errs {
             assert_eq!(e.code, "store.needs_rewrite", "format {format}: {e:?}");
             assert!(
-                e.message.contains(&format!("format {format}, now 5")),
+                e.message
+                    .contains(&format!("format {format}, now {IMAGE_VERSION}")),
                 "{}",
                 e.message
             );
@@ -64,14 +65,40 @@ fn every_older_format_needs_a_rewrite() {
 }
 
 #[test]
-fn a_new_image_is_format_5_and_opens_both_ways() {
-    let (d, p) = image_at("current", 5);
+fn a_new_image_is_the_current_format_and_opens_both_ways() {
+    let (d, p) = image_at("current", IMAGE_VERSION);
     assert!(Codebase::open(&p).is_ok());
     assert!(Codebase::open_legacy(&p).is_ok());
     let v: i64 = rusqlite::Connection::open(&p)
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 5);
+    assert_eq!(v, IMAGE_VERSION);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_format_before_the_current_one_needs_a_migration() {
+    let previous = IMAGE_VERSION - 1;
+    let (d, p) = image_at("previous", previous);
+    let before = std::fs::read(&p).unwrap();
+    let e = Codebase::open(&p).err().expect("open refuses it");
+    assert_eq!(e.code, "store.needs_migration", "{e:?}");
+    let want = format!("format {previous}, now {IMAGE_VERSION}");
+    assert!(e.message.contains(&want), "{}", e.message);
+    assert!(e.message.contains("alang migrate OLD NEW"), "{}", e.message);
+    let h = e.hint.as_deref().unwrap();
+    assert!(h.contains("left untouched"), "{h}");
+    assert!(
+        h.contains("lib upgrade --codebase NEW lib.std builtin"),
+        "{h}"
+    );
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        before,
+        "refusing writes nothing"
+    );
+    // `alang migrate` reads it.
+    assert!(Codebase::open_legacy(&p).is_ok());
     let _ = std::fs::remove_dir_all(&d);
 }

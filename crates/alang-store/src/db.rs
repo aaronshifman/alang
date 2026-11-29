@@ -182,19 +182,33 @@ CREATE TABLE IF NOT EXISTS libs (
 
 /// The image format: 1 = effect rows (V3), 2 = user effects (V7), 3 = Bytes literals (B1),
 /// 4 = N4's prelude names (NetError, Conn, Listener) and net builtins, 5 = S1's argument order
-/// (builtins and std take their subject last). Images below `REWRITE_BELOW` (0 to 4) are
-/// `store.needs_rewrite`; images from `REWRITE_BELOW` up to the current format would need `alang
-/// migrate` (`store.needs_migration`; none yet). Format 5 adds no table or column: its stored
-/// sources call builtins and std in the new order. Format 4 adds no table or column either: it
-/// marks the images that hold the net prelude group, so a format-3 image is refused before
-/// anything is written (read-only ones included) rather than having the group installed on open.
-/// B1 also changed what `eq`, `compare`, `hash` and `show` do on floats (every NaN one value, A23;
-/// `#nan`/`#inf` text), which can flip a property's verdict. No check or adequacy cache key covers
-/// that, and none needs to: `migrate` exports and imports sources (with notes, locks and library
-/// sources), never check, counterexample or adequacy records, so no record made before B1 reaches a
-/// format 3 image. No cache key covers builtin semantics at all, so any future change to what a
-/// builtin does must ship with an image bump or a new cache key component.
-pub(crate) const IMAGE_VERSION: i64 = 5;
+/// (builtins and std take their subject last), 6 = data options (L1). Images below
+/// `REWRITE_BELOW` (0 to 4) are `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one
+/// before the current format (5) are `store.needs_migration`, and `alang migrate` copies them by
+/// export and import, so every source is resolved and inferred again by this alang.
+///
+/// Format 6 adds no table or column. Its `HData` may hold options (`opaque`, `generate-via`,
+/// `canonical-via`), which older alangs can't decode, and `eq`, `compare`, `hash` and `show`
+/// call a type's canonical-via function. B1 of L1 (Task 12b) also changed inference: a heap
+/// read at a type variable now has `div`, since the variable may become a canonical-via type
+/// that holds a function. So a stored format-5 scheme can differ from its re-inference, and with
+/// it the definition's hash and its dependents'. `alang migrate` re-infers every definition and
+/// re-points fresh locks and notes at the new members. A migrated image keeps its std copy
+/// (0.4.0, whose Map and Set are not opaque) until `alang lib upgrade lib.std builtin`, which
+/// puts user code that takes them apart or builds them outside `std.map` or `std.set` in todo
+/// with `resolve.opaque_ctor`.
+///
+/// Format 5 adds no table or column: its stored sources call builtins and std in the new order.
+/// Format 4 adds no table or column either: it marks the images that hold the net prelude
+/// group, so a format-3 image is refused before anything is written (read-only ones included)
+/// rather than having the group installed on open. B1 also changed what `eq`, `compare`, `hash`
+/// and `show` do on floats (every NaN one value, A23; `#nan`/`#inf` text), which can flip a
+/// property's verdict. No check or adequacy cache key covers that, and none needs to: `migrate`
+/// exports and imports sources (with notes, locks and library sources), never check,
+/// counterexample or adequacy records, so no record made before B1 (or L1) reaches a newer
+/// image. No cache key covers builtin semantics at all, so any future change to what a builtin
+/// does must ship with an image bump or a new cache key component.
+pub const IMAGE_VERSION: i64 = 6;
 
 /// Images below this format were written before S1 reordered builtin and std arguments: their
 /// stored sources call them in the old order, and no automatic migration rewrites them (S1 spec
@@ -241,7 +255,11 @@ pub(crate) fn needs_migration(found: i64) -> Diagnostic {
              run `alang migrate OLD NEW` to copy it into a new file in the current format"
         ),
     )
-    .hint("the old file is left untouched; open the new one afterwards")
+    .hint(
+        "the old file is left untouched; open the new one afterwards. Its libraries are copied \
+         as they were: `alang lib upgrade --codebase NEW lib.std builtin` (try `--dry-run` \
+         first) brings std to this alang's version",
+    )
 }
 
 /// A stored source of `(kind, name)` that no longer parses. One that uses a word reserved

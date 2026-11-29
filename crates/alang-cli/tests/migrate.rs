@@ -1,14 +1,15 @@
 //! `alang migrate`: copying an image into a new file in the current format, by export and import.
 //! Images of format 4 or older (before S1's argument order) are refused with
 //! `store.needs_rewrite`, by migrate too, before anything is written: their stored sources call
-//! builtins and std in the old order, and no migration rewrites them (S1 spec O-4). So the copy
-//! tests run on a current (format 5) image; the late-builtin refusals (`refuse_late_builtins`)
-//! run on every migrate, and their images are current ones with names renamed in SQL.
+//! builtins and std in the old order, and no migration rewrites them (S1 spec O-4). So most copy
+//! tests run on a current image; the pre-L1 ones on an image of the format before it
+//! (`IMAGE_VERSION - 1`). The late-builtin refusals (`refuse_late_builtins`) run on every
+//! migrate, and their images are current ones with names renamed in SQL.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use alang_store::{Codebase, Kind, LockState};
+use alang_store::{Codebase, IMAGE_VERSION, Kind, LockState};
 
 const LEGACY: &str = include_str!("../../alang-store/tests/fixtures/legacy-v0.sql");
 
@@ -102,7 +103,10 @@ fn an_old_image_is_refused_with_the_rewrite_hint() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("store.needs_rewrite"), "{err}");
-    assert!(err.contains("format 0, now 5"), "{err}");
+    assert!(
+        err.contains(&format!("format 0, now {IMAGE_VERSION}")),
+        "{err}"
+    );
     assert!(
         err.contains("alang export") && err.contains("alang import"),
         "{err}"
@@ -119,15 +123,18 @@ fn serve_refuses_an_old_image_with_the_rewrite_hint() {
     let first: serde_json::Value =
         serde_json::from_str(err.lines().next().unwrap()).unwrap_or_else(|e| panic!("{e}: {err}"));
     assert_eq!(first["code"], "store.needs_rewrite", "{err}");
-    assert!(err.contains("format 0, now 5"), "{err}");
+    assert!(
+        err.contains(&format!("format 0, now {IMAGE_VERSION}")),
+        "{err}"
+    );
     assert!(
         err.contains("alang export") && err.contains("alang import"),
         "{err}"
     );
 }
 
-// Format 5 to 5: every hash is the same, so re-pointing locks and notes at changed hashes is
-// untested until N6 brings a format change.
+// A current image: every hash is the same. Re-pointing locks and notes at changed hashes is
+// `migrate_repoints_fresh_locks_and_notes_whose_hashes_change`.
 #[test]
 fn migrate_copies_everything_into_the_new_format() {
     let d = temp("copy");
@@ -330,7 +337,8 @@ fn a_drifted_lock_stays_drifted_and_a_stale_note_stays_stale() {
     assert!(n.notes("geo.area").unwrap()[0].stale);
 }
 
-// Format 5 to 5: re-pointing at changed hashes is untested until N6 brings a format change.
+// A current image: every hash is the same (re-pointing at changed hashes:
+// `migrate_repoints_fresh_locks_and_notes_whose_hashes_change`).
 #[test]
 fn a_fresh_note_inside_a_library_stays_fresh() {
     let d = temp("libnote");
@@ -825,7 +833,7 @@ fn a_users_list_shared_with_std_migrates() {
 #[test]
 fn twin_effects_and_a_user_of_both_survive_migrate() {
     // V7 Task 9: structurally identical effects share a member and keep both names. The image is
-    // current (format 5): migrate accepts it and copies it, as for any other current image.
+    // current: migrate accepts it and copies it, as for any other current image.
     let dir = temp("twin-effects");
     let old = dir.join("old.alang");
     let hashes = |c: &Codebase| -> Vec<String> {
@@ -912,7 +920,7 @@ fn a_reserved_name_is_named_by_migrate() {
     let d = temp("reserved");
     let old = old_image_with(
         &d,
-        5,
+        IMAGE_VERSION,
         "",
         "UPDATE names SET name = 'handle', source = '(def handle 1)' WHERE kind = 'term' AND name = 'side';
          UPDATE members SET display_name = 'handle', source = '(def handle 1)' WHERE display_name = 'side';",
@@ -937,7 +945,12 @@ fn a_reserved_name_is_named_by_migrate() {
 #[test]
 fn migrate_refuses_an_image_from_a_newer_alang() {
     let d = temp("newer");
-    let old = old_image_with(&d, 5, "", "PRAGMA user_version = 6;");
+    let old = old_image_with(
+        &d,
+        IMAGE_VERSION,
+        "",
+        &format!("PRAGMA user_version = {};", IMAGE_VERSION + 1),
+    );
     let new = d.join("new.alang");
     let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1));
@@ -949,13 +962,17 @@ fn migrate_refuses_an_image_from_a_newer_alang() {
         .collect();
     assert_eq!(ds[0]["code"], "store.newer_image", "{ds:?}");
     let msg = ds[0]["message"].as_str().unwrap();
-    assert!(msg.contains("format 6") && msg.contains("up to 5"), "{msg}");
+    let (newer, up_to) = (
+        format!("format {}", IMAGE_VERSION + 1),
+        format!("up to {IMAGE_VERSION}"),
+    );
+    assert!(msg.contains(&newer) && msg.contains(&up_to), "{msg}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
 /// An image at `dir/old.alang` stamped with format `format`: a current image with a data type, a
 /// term using it, a namespaced term, a spec and a law, besides std, and `extra` defined too; `sql`
-/// runs on it afterwards. At format 5 (current) the stamp is a no-op. At format 3 (before N4),
+/// runs on it afterwards. At `IMAGE_VERSION` the stamp is a no-op. At format 3 (before N4),
 /// std and the net prelude group (NetError) are removed: the embedded std is this alang's, which
 /// may use NetError (std.net) where a format-3 image's std could not, so stripping the group
 /// under it would leave a dangling reference.
@@ -1057,7 +1074,7 @@ fn migrate_refuses_names_that_are_now_net_builtins() {
     .concat();
     let old = old_image_with(
         &d,
-        5,
+        IMAGE_VERSION,
         "(data Cone (Cn Int))\n(data Door (Clozed))\n(data geo.Lock (Bizy))\n\
          (data NetErrox (Nx Int))\n(data geo.Listenex (Lx Int))\n\
          (effect Srv (tcp-accxpt : (-> Unit)))",
@@ -1086,7 +1103,7 @@ fn migrate_refuses_names_that_are_now_net_builtins() {
 #[test]
 fn migrate_names_a_single_prelude_constructor_clash_as_a_prelude_name() {
     let d = temp("net-ctor");
-    let old = old_image_with(&d, 5, "(data Door (Clozed))", "");
+    let old = old_image_with(&d, IMAGE_VERSION, "(data Door (Clozed))", "");
     let c = rusqlite::Connection::open(&old).unwrap();
     patch_group(&c, "data", "Door", b"Clozed", b"Closed");
     drop(c);
@@ -1110,7 +1127,8 @@ fn opening_an_image_from_before_s1_needs_a_rewrite() {
             .expect("an image from before S1 is refused");
         assert_eq!(e.code, "store.needs_rewrite");
         assert!(
-            e.message.contains(&format!("format {f}, now 5")),
+            e.message
+                .contains(&format!("format {f}, now {IMAGE_VERSION}")),
             "{}",
             e.message
         );
@@ -1143,7 +1161,7 @@ fn migrate_refuses_an_image_whose_names_are_now_builtins() {
     let d = temp("builtins");
     let old = old_image_with(
         &d,
-        5,
+        IMAGE_VERSION,
         "",
         "UPDATE names SET name = 'round', source = '(def round 2)' WHERE kind = 'term' AND name = 'side';
          UPDATE members SET display_name = 'round', source = '(def round 2)' WHERE display_name = 'side';
@@ -1177,7 +1195,7 @@ fn migrate_names_a_single_builtin_clash_in_the_singular() {
     let d = temp("builtin");
     let old = old_image_with(
         &d,
-        5,
+        IMAGE_VERSION,
         "",
         "UPDATE names SET name = 'round', source = '(def round 2)' WHERE kind = 'term' AND name = 'side';
          UPDATE members SET display_name = 'round', source = '(def round 2)' WHERE display_name = 'side';",
@@ -1201,7 +1219,7 @@ fn a_namespaced_pow_migrates() {
     let d = temp("namespaced-pow");
     let old = old_image_with(
         &d,
-        5,
+        IMAGE_VERSION,
         "",
         "UPDATE names SET name = 'num.pow', source = '(def num.pow 2)' WHERE kind = 'term' AND name = 'side';
          UPDATE members SET display_name = 'num.pow', source = '(def num.pow 2)' WHERE display_name = 'side';",
@@ -1225,7 +1243,7 @@ fn migrate_refuses_namespaced_names_that_end_in_a_builtin() {
     let d = temp("namespaced-builtins");
     let old = old_image_with(
         &d,
-        5,
+        IMAGE_VERSION,
         "(def geo.rnd (fn (x) (+ x 1)))\n\
          (effect fx.Logger (lgx : (-> String Unit)) (note : (-> Unit)))\n\
          (law geo.flr (fn (x) (eq x x)))\n\
@@ -1254,12 +1272,10 @@ fn migrate_refuses_namespaced_names_that_end_in_a_builtin() {
 }
 
 /// Replaces the one occurrence of `from` in the bytes of the group named `(kind, name)` with
-/// `to` (the same length), and re-hashes it: every column holding the old hash then holds the
-/// new one. This makes the image an older alang would have written for the patched source. The
+/// `to`, and re-hashes it: every column holding the old hash then holds the new one. This makes the image an older alang would have written for the patched source. The
 /// re-hash is needed, not tidiness: loading a group checks its bytes against its hash, so
 /// migrate's up-front check would otherwise fail with `internal` (a corrupt group).
 fn patch_group(c: &rusqlite::Connection, kind: &str, name: &str, from: &[u8], to: &[u8]) {
-    assert_eq!(from.len(), to.len());
     let (hash, bytes): (Vec<u8>, Vec<u8>) = c
         .query_row(
             "SELECT g.hash, g.bytes FROM groups g JOIN names n ON n.hash = g.hash \
@@ -1273,7 +1289,7 @@ fn patch_group(c: &rusqlite::Connection, kind: &str, name: &str, from: &[u8], to
         .collect();
     assert_eq!(hits.len(), 1, "{name}: {hits:?}");
     let mut patched = bytes.clone();
-    patched[hits[0]..hits[0] + to.len()].copy_from_slice(to);
+    patched.splice(hits[0]..hits[0] + from.len(), to.iter().copied());
     c.execute(
         "UPDATE groups SET bytes = ?1 WHERE hash = ?2",
         rusqlite::params![patched, hash],
@@ -1331,7 +1347,7 @@ fn migrate_refuses_an_effect_operation_that_is_now_a_builtin() {
     let d = temp("builtin-op");
     let old = old_image_with(
         &d,
-        5,
+        IMAGE_VERSION,
         "(effect Logger (lgx : (-> String Unit)) (note : (-> Unit)))",
         "",
     );
@@ -1354,7 +1370,7 @@ fn migrate_refuses_a_data_type_that_is_now_a_builtin_type() {
     let d = temp("builtin-type");
     let old = old_image_with(
         &d,
-        5,
+        IMAGE_VERSION,
         "(data Blob (B Int))",
         "UPDATE names SET name = 'Bytes', source = '(data Bytes (B Int))' WHERE kind = 'data' AND name = 'Blob';
          UPDATE members SET display_name = 'Bytes', source = '(data Bytes (B Int))' WHERE display_name = 'Blob';
@@ -1377,7 +1393,7 @@ fn migrate_refuses_an_effect_named_like_a_builtin_type() {
     let d = temp("builtin-effect");
     let old = old_image_with(
         &d,
-        5,
+        IMAGE_VERSION,
         "(effect Blobfx (ping : (-> Unit)))",
         "UPDATE names SET name = 'Bytes', source = '(effect Bytes (ping : (-> Unit)))' \
            WHERE kind = 'effect' AND name = 'Blobfx';
@@ -1425,7 +1441,7 @@ fn migrate_refuses_a_library_name_that_ends_in_a_builtin() {
         "--version",
         "1.0.0",
     ]));
-    let old = old_image_with(&d, 5, "", "");
+    let old = old_image_with(&d, IMAGE_VERSION, "", "");
     ok(alang(&[
         "lib",
         "install",
@@ -1473,5 +1489,250 @@ fn migrate_refuses_a_library_name_that_ends_in_a_builtin() {
     );
     assert!(!hint.contains("rename"), "{hint}");
     assert_eq!(files(&d), ["old.alang"], "nothing is written");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A stand-in for std 0.4.0, the std of the format before L1's (`IMAGE_VERSION - 1`): its version and a
+/// transparent `std.map.Map` with the constructors 0.5.0's opaque one keeps.
+const STD_0_4_0: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../alang-mcp/tests/fixtures/std-0.4.0"
+);
+
+/// User code over std.map: `size` matches `MapNode` and `blank` builds `MapLeaf` outside
+/// `std.map`; `count` uses only std.map's functions.
+const MAP_USERS: &str = "(def size (fn (m) (match m ((lib.std.map.MapLeaf) 0) \
+     ((lib.std.map.MapNode s _ _ _ _) s))))\n\
+     (def blank (lib.std.map.MapLeaf))\n\
+     (def count (fn (m) (lib.std.map.map-size m)))";
+
+/// An image at `dir/old.alang` as the previous alang (format `IMAGE_VERSION - 1`) left it:
+/// std 0.4.0 (`STD_0_4_0`), installed as the builtin, and `MAP_USERS`.
+fn pre_l1_image(dir: &Path) -> PathBuf {
+    let p = dir.join("old.alang");
+    let b = alang_mcp::tree::read_bundle(Path::new(STD_0_4_0)).unwrap();
+    assert_eq!(b.manifest.version, "0.4.0");
+    let mut c = Codebase::open(&p).unwrap();
+    c.install(&b, None, "builtin").unwrap();
+    c.define(MAP_USERS).unwrap();
+    drop(c);
+    edit(&p, &format!("PRAGMA user_version = {};", IMAGE_VERSION - 1));
+    p
+}
+
+/// The todo rows of the image at `p`, as (name, reason).
+fn todo_of(p: &Path) -> Vec<(String, String)> {
+    Codebase::open(p)
+        .unwrap()
+        .todo()
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.name, t.reason))
+        .collect()
+}
+
+#[test]
+fn a_pre_l1_image_migrates_and_its_std_upgrade_applies_the_opaque_rule() {
+    let d = temp("pre-l1");
+    let old = pre_l1_image(&d);
+    let db = old.to_str().unwrap();
+    // Opening it says to migrate.
+    let out = alang(&["eval", "--codebase", db, "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("store.needs_migration"), "{err}");
+    let want = format!("format {}, now {IMAGE_VERSION}", IMAGE_VERSION - 1);
+    assert!(err.contains(&want), "{err}");
+    assert!(err.contains("alang migrate OLD NEW"), "{err}");
+
+    // Migrated, it keeps its std copy: 0.4.0's Map is not opaque, so nothing is in todo yet.
+    let new = d.join("new.alang");
+    let stdout = migrate_ok(&old, &new);
+    assert!(
+        stdout.contains("migrated 3 names (1 libraries)"),
+        "{stdout}"
+    );
+    let n = Codebase::open(&new).unwrap();
+    let libs = n.libs().unwrap();
+    assert_eq!(
+        (libs[0].mount.as_str(), libs[0].version.as_str()),
+        ("lib.std", "0.4.0")
+    );
+    drop(n);
+    assert!(todo_of(&new).is_empty(), "{:?}", todo_of(&new));
+    let nb = new.to_str().unwrap();
+    let out = alang(&["eval", "--codebase", nb, "(size blank)"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0 : Int");
+
+    // Upgrading std to the builtin 0.5.0 makes Map opaque: the code that takes it apart or
+    // builds it outside std.map goes to todo with the opaque rule; `count` moves.
+    let upgrade = |dry: bool| {
+        let mut args = vec!["lib", "upgrade", "--codebase", nb, "lib.std", "builtin"];
+        if dry {
+            args.push("--dry-run");
+        }
+        let out = alang(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let dry = upgrade(true);
+    assert_eq!(
+        Codebase::open(&new).unwrap().libs().unwrap()[0].version,
+        "0.4.0"
+    );
+    assert!(todo_of(&new).is_empty(), "a dry run changes nothing");
+    let u = upgrade(false);
+    assert_eq!(u, dry);
+    let names = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut todo = names(&u["todo"]);
+    todo.sort();
+    assert_eq!(todo, ["blank", "size"], "{u:#}");
+    assert!(names(&u["moved"]).contains(&"count".to_string()), "{u:#}");
+    let n = Codebase::open(&new).unwrap();
+    assert_eq!(n.libs().unwrap()[0].version, "0.5.0");
+    drop(n);
+    let rows = todo_of(&new);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (name, reason) in &rows {
+        assert!(
+            reason.starts_with("lib.upgraded: resolve.opaque_ctor:")
+                && reason.contains("lib.std.map.Map"),
+            "{name}: {reason}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An effect row's encoding (tag 3: builtin labels only) with `labels`, before its tail.
+fn row_bytes(labels: &[&str]) -> Vec<u8> {
+    let mut out = vec![3];
+    out.extend_from_slice(&(labels.len() as u32).to_le_bytes());
+    for l in labels {
+        out.extend_from_slice(&(l.len() as u32).to_le_bytes());
+        out.extend_from_slice(l.as_bytes());
+    }
+    out
+}
+
+/// The current member of `(kind, name)` in the image at `p`, as raw SQL sees it.
+fn hash_in(p: &Path, kind: &str, name: &str) -> Vec<u8> {
+    rusqlite::Connection::open(p)
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM names WHERE kind = ?1 AND name = ?2",
+            [kind, name],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn migrate_repoints_fresh_locks_and_notes_whose_hashes_change() {
+    // L1 (Task 12b): a heap read at a type variable has `div`, since the variable may become a
+    // canonical-via type that holds a function. The previous format stored `get`'s scheme
+    // without it, so its hash changes when migrate re-infers it, and so does the hash of the
+    // law that mentions it. The old image is made by patching `div` out of the stored scheme.
+    let d = temp("rehash");
+    let old = d.join("old.alang");
+    let db = old.to_str().unwrap();
+    let src = d.join("get.al");
+    std::fs::write(
+        &src,
+        "(def get (fn (r x) (let ((v (ref-get r))) (if (eq v x) v x))))\n\
+         (law get-there (fn (x) (let ((g get)) (eq (+ x 0) x))))\n",
+    )
+    .unwrap();
+    let note = d.join("note.txt");
+    std::fs::write(&note, "Reads the cell.\n").unwrap();
+    for args in [
+        ["define", "--codebase", db, src.to_str().unwrap()].as_slice(),
+        &["lock", "--codebase", db, "get-there"],
+        &[
+            "note",
+            "add",
+            "--codebase",
+            db,
+            "get",
+            note.to_str().unwrap(),
+        ],
+    ] {
+        let out = alang(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for f in [&src, &note] {
+        std::fs::remove_file(f).unwrap();
+    }
+    let get_now = hash_in(&old, "term", "get");
+    {
+        let c = rusqlite::Connection::open(&old).unwrap();
+        patch_group(
+            &c,
+            "term",
+            "get",
+            &row_bytes(&["st", "div"]),
+            &row_bytes(&["st"]),
+        );
+        let get_old = hash_in(&old, "term", "get");
+        // The law's bytes name get by hash.
+        patch_group(&c, "law", "get-there", &get_now, &get_old);
+        c.execute_batch(&format!("PRAGMA user_version = {};", IMAGE_VERSION - 1))
+            .unwrap();
+    }
+    let o = Codebase::open_legacy(&old).unwrap();
+    let ty = |c: &Codebase| {
+        c.ls("get")
+            .unwrap()
+            .into_iter()
+            .find(|i| i.name == "get")
+            .unwrap()
+            .type_text
+    };
+    assert_eq!(ty(&o), "(forall (a) (-> (Ref a) a (! [st] a)))");
+    let (ol, on) = (o.locks().unwrap(), o.notes("get").unwrap());
+    assert_eq!(ol[0].state, LockState::Locked, "{ol:?}");
+    assert!(!on[0].stale, "{on:?}");
+    drop(o);
+
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let n = Codebase::open(&new).unwrap();
+    assert_eq!(ty(&n), "(forall (a) (-> (Ref a) a (! [st div] a)))");
+    let get = n.current_member(Kind::Term, "get").unwrap().unwrap();
+    let law = n.current_member(Kind::Law, "get-there").unwrap().unwrap();
+    assert_ne!(
+        get.hash.0.to_vec(),
+        hash_in(&old, "term", "get"),
+        "get moved"
+    );
+    // The lock was fresh: it is re-locked at the law's new member, with its date and source.
+    let nl = n.locks().unwrap();
+    assert_eq!(nl.len(), 1, "{nl:?}");
+    assert_ne!(nl[0].at, ol[0].at, "the law's hash changed");
+    assert_eq!(nl[0].at, law);
+    assert_eq!(nl[0].state, LockState::Locked);
+    assert_eq!(
+        (&nl[0].locked_at, &nl[0].source),
+        (&ol[0].locked_at, &ol[0].source)
+    );
+    // The note was fresh: it follows get to its new member.
+    let nn = n.notes("get").unwrap();
+    assert_eq!(nn.len(), 1);
+    assert!(!nn[0].stale, "{nn:?}");
+    assert_eq!((nn[0].id, &nn[0].text), (on[0].id, &on[0].text));
+    assert!(n.todo().unwrap().is_empty(), "{:?}", n.todo().unwrap());
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -1351,6 +1351,58 @@ fn std_argument_order_matches_s1() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+/// An image made with std 0.4.0 (S1's, the std of the image format before L1's) upgrades to the
+/// embedded 0.5.0, whose Map is opaque (L1 A12; plan Task 13). The fixture stands in for 0.4.0:
+/// its version and a transparent `std.map.Map` with the constructors 0.5.0 keeps. Propagation
+/// applies the opaque rule (Task 5): user code that takes a Map apart or builds one outside
+/// `std.map` goes to todo with `resolve.opaque_ctor`, and code that only calls std.map moves.
+#[test]
+fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
+    big_stack(|| {
+        let old = alang_mcp::tree::read_bundle(&dir("tests/fixtures/std-0.4.0")).unwrap();
+        assert_eq!(old.manifest.version, "0.4.0");
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.install(&old, None, BUILTIN).unwrap();
+        c.define(
+            "(def size (fn (m) (match m ((lib.std.map.MapLeaf) 0) \
+             ((lib.std.map.MapNode s _ _ _ _) s))))\n\
+             (def blank (lib.std.map.MapLeaf))\n\
+             (def count (fn (m) (lib.std.map.map-size m)))",
+        )
+        .unwrap();
+        // A dry run changes nothing.
+        let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
+        assert_eq!(c.libs().unwrap()[0].version, "0.4.0");
+        assert!(c.todo().unwrap().is_empty());
+        let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
+        assert_eq!(u, dry);
+        assert_eq!(c.libs().unwrap()[0].version, "0.5.0");
+        assert!(
+            u.changed.iter().any(|ch| ch.name == "lib.std.map.Map"),
+            "{:?}",
+            u.changed
+        );
+        let mut todo: Vec<&str> = u.todo.iter().map(|t| t.name.as_str()).collect();
+        todo.sort();
+        assert_eq!(todo, ["blank", "size"], "{u:?}");
+        assert!(u.moved.iter().any(|m| m.name == "count"), "{:?}", u.moved);
+        let rows = c.todo().unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for t in &rows {
+            assert!(
+                t.reason.starts_with("lib.upgraded: resolve.opaque_ctor:")
+                    && t.reason.contains("lib.std.map.Map"),
+                "{}: {}",
+                t.name,
+                t.reason
+            );
+        }
+        // And the moved code runs on the new Map.
+        c.define("(use std.list)\n(def three (count (lib.std.map.map-from-list (Cons (Pair 1 1) (Cons (Pair 2 2) (Cons (Pair 3 3) (Nil)))))))")
+            .unwrap();
+    });
+}
+
 /// An image made with std 0.1.0 upgrades to the embedded std (N3 spec; plan Task 10): its
 /// dependents move to the new members, and the new modules are usable afterwards.
 #[test]

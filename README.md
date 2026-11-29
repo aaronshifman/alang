@@ -49,11 +49,13 @@ in the parent's `[deps.NAME]` entry, then the parent's own when it is refused in
 again. An export tree from before S1 is refused likewise, with `import.needs_rewrite`.
 A format-5 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
 new file in the current format, leaving the old file untouched; an image without std gains the
-builtin std. Every source is resolved again, so code that uses an opaque type's constructors
-outside its namespace goes to `todo` with `resolve.opaque_ctor`. The copy keeps its std 0.4.0
-until `alang lib upgrade std builtin` brings std 0.5.0, whose Map and Set are opaque; fix the
-`todo` it leaves the same way. It still refuses an image with `store.prelude_conflict`
-when a current name is now a builtin or prelude name.
+builtin std. Every source is resolved and inferred again (a heap read at a type variable now has
+`div`, so some hashes change; fresh locks and notes follow their definitions to the new ones).
+The copy keeps its std 0.4.0 until `alang lib upgrade --codebase NEW lib.std builtin` (try
+`--dry-run` first) brings std 0.5.0, whose Map and Set are opaque: code that takes one apart or
+builds one outside `std.map` or `std.set` goes to `todo` with `resolve.opaque_ctor`; rewrite it
+with their functions. It still refuses an image with `store.prelude_conflict` when a current name
+is now a builtin or prelude name.
 
 ## Using it from Claude Code
 
@@ -346,7 +348,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | Command | What it does |
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
-| `alang migrate OLD NEW` | Copy a format-5 image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
+| `alang migrate OLD NEW` | Copy a format-5 or current-format (6) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
 | `alang serve [--allow-net] [--allow-fs]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking); `--allow-fs` lets them use files outside the codebase's directory (see File access). |
 | `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
 | `alang eval [--seed n] [--real-clock] '<expr>'` | Type-check and run an expression in the interpreter. `--seed` picks the interleaving of spawned tasks (default 0); `--real-clock` makes `sleep` really wait. |

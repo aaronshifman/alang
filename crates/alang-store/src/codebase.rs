@@ -1806,10 +1806,10 @@ impl Codebase {
         })
     }
 
-    /// Opens an image of format 5 up to the current one read-only, without setting it up: for
-    /// `alang migrate`, which exports it. Writing through the result fails. A newer format is
-    /// `store.newer_image`; a format below 5 (before S1) is `store.needs_rewrite`, so no group in
-    /// a format older than 5 reaches it.
+    /// Opens an image of format 5 (`REWRITE_BELOW`) up to the current one read-only, without
+    /// setting it up: for `alang migrate`, which exports it. Writing through the result fails. A
+    /// newer format is `store.newer_image`; a format below 5 (before S1) is
+    /// `store.needs_rewrite`, so no group in a format older than 5 reaches it.
     pub fn open_legacy(path: impl AsRef<Path>) -> Result<Codebase, Diagnostic> {
         let conn = Connection::open_with_flags(
             path,

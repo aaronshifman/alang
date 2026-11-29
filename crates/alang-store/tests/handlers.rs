@@ -676,7 +676,8 @@ fn a_v1_image_needs_a_rewrite() {
     let before = std::fs::read(&p).unwrap();
     let e = Codebase::open(&p).err().expect("a v1 image is refused");
     assert_eq!(e.code, "store.needs_rewrite");
-    assert!(e.message.contains("format 1, now 5"), "{}", e.message);
+    let want = format!("format 1, now {}", alang_store::IMAGE_VERSION);
+    assert!(e.message.contains(&want), "{}", e.message);
     let h = e.hint.as_deref().unwrap();
     assert!(
         h.contains("alang export") && h.contains("alang import"),

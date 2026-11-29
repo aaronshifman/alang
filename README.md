@@ -32,21 +32,15 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 
 ### Upgrading
 
-The current image format is 4 (networking, N4: the `Conn` and `Listener` types and the prelude
-`NetError`). Older images, format 3 (the core builtins, B1) and before, are refused with
-`store.needs_migration` until you copy them into the current format with `alang migrate OLD NEW`.
-The old file is left untouched; open the new one afterwards. From a format 2 or 3 image every hash
-is unchanged. Images made before effect rows (V3) are re-hashed. From a format 1 image, every name
-keeps its hash, except a wrapper of `spawn`, `timeout` or `race` whose scheme quantifies the
-thunk's effect row: it gets a new hash. A definition that uses a word reserved since (`effect` and
-`handle` in V7), as its name or as a local name, fails the migration with `parse.reserved_word`.
-Rename or update it with the alang that made the image, then migrate again.
-
-`migrate` refuses an image up front with `store.prelude_conflict` when a current name is now a
-builtin or prelude name, or ends in one: a top-level `round` or `tcp-read`, a namespaced
-`geo.round`, an effect operation `log`, a data type or effect `Bytes`, `Conn` or `NetError`, a
-constructor `Closed` or `Busy` (NetError's), or such a name in a library. Rename them (or upgrade
-or remove the library) with the old alang first, then migrate.
+The current image format is 5 (S1: every builtin and std function takes the value it works on
+last; std 0.4.0). An image of format 4 or older is refused with `store.needs_rewrite`: its code
+calls builtins and std in the old argument order, and there is no automatic migration. Export it
+with the alang that made it (`alang export --codebase OLD DIR`), edit the sources to the new order
+(`(take n xs)`, `(map-put k v m)`, `(send v ch)`, `(write-file text path)`), change the first line
+of `DIR/.alang-export` to `alang-export 2`, then `alang import --codebase NEW DIR` into a new
+image. An export tree from before S1 is refused the same way, with `import.needs_rewrite`.
+`alang migrate OLD NEW` copies a format-5 image into a new file in the current format, leaving the
+old file untouched; a later format will use it to bring images forward.
 
 ## Using it from Claude Code
 
@@ -123,8 +117,13 @@ Two things to know:
 
 ## Builtins
 
-`alang guide` lists every builtin. Besides Int, String, Char, array, ref, console
-and file operations, there are:
+`alang guide` lists every builtin. Builtins and std share one argument order: an operation on a
+value takes that value last, after the functions and configuration it needs: `(take n xs)`,
+`(map-put k v m)`, `(split sep s)`, `(send v ch)`, `(spawn f s)`, `(substring start end s)`,
+`(write-file text path)`. Math and comparison operators and symmetric combiners keep their natural
+order: `(- a b)`, `(string-append a b)`, `(append xs ys)`.
+
+Besides Int, String, Char, array, ref, console and file operations, there are:
 
 - **Floats.** `+. -. *. /. <. <=. >. >=.`, `int->float`, `float->int`, and IEEE math (NaN or an
   infinity outside the domain; `round` is half away from zero): `sqrt floor ceil round trunc exp
@@ -134,14 +133,15 @@ and file operations, there are:
   how `show` prints them; `eq`, `compare` and `hash` treat every NaN as one value, ordered after
   `#inf`.
 - **Bitwise ops** on the 63-bit two's-complement Int: `bit-and bit-or bit-xor bit-not bit-count
-  shift-left shift-right shift-right-logical`. A shift amount outside 0..=62 faults with
-  `int.bad_shift`.
+  shift-left shift-right shift-right-logical`; `(shift-left k x)` shifts x by k. A shift amount
+  outside 0..=62 faults with `int.bad_shift`.
 - **Bytes**, an immutable byte string with the literal `#x"00ff"` (`#x""` is empty). It works with
-  `eq`, `compare`, `hash` and `show`, and may cross tasks. `bytes-length bytes-get bytes-slice
-  bytes-append string->bytes bytes->string bytes-from-array bytes-to-array`, plus
-  `read-file-bytes` and `write-file-bytes`. `bytes->string` is `(None)` unless the bytes are valid
-  UTF-8. A bad index or range faults with `eval.index_out_of_bounds`, and an array element
-  outside 0..=255 given to `bytes-from-array` with `eval.bad_byte`.
+  `eq`, `compare`, `hash` and `show`, and may cross tasks. `bytes-length`, `(bytes-get i b)`,
+  `(bytes-slice start end b)` (end exclusive), `bytes-append string->bytes bytes->string
+  bytes-from-array bytes-to-array`, plus `read-file-bytes` and `write-file-bytes`.
+  `bytes->string` is `(None)` unless the bytes are valid UTF-8. A bad index or range faults with
+  `eval.index_out_of_bounds`, and an array element outside 0..=255 given to `bytes-from-array`
+  with `eval.bad_byte`.
 - **`random-seed : (-> Unit (! [io] Int))`**, 63 bits of OS entropy. Properties may not do io,
   so a property that needs randomness takes its seed as a generated argument.
 
@@ -157,7 +157,7 @@ the protocols are alang code in std (`std.net` and `std.http`, new in std 0.3.0)
   (AddrInUse) (NotAllowed) (Closed) (Busy) (NetOther String))`; `NetOther` carries the OS
   message.
 - **Builtins.** `net-resolve host`, `tcp-connect host port`, `tcp-listen host port`,
-  `tcp-accept`, `tcp-read conn n`, `tcp-write conn bytes` and `tcp-shutdown` (ends the writing
+  `tcp-accept`, `tcp-read n conn`, `tcp-write bytes conn` and `tcp-shutdown` (ends the writing
   half) return `(Result _ NetError)` in the row `[io exn]`, and park only their own task.
   `tcp-close`, `listener-close`, `conn-addrs` and `listener-addr` are `[io]`; `conn-addrs` gives
   `(Pair local peer)`, each a `(Pair host port)`. A host is a name or an IP literal. Port 0 lets
@@ -178,11 +178,11 @@ refused). A name that resolves to a mix keeps only its loopback addresses, silen
 is left, the builtin returns `(Err (NotAllowed))`. The run's first refusal adds a `net.not_allowed`
 note to the reply, naming the builtin and the host; later ones add none.
 
-**Bounded readers.** `std.net`'s `reader` buffers a Conn. `reader-line-max r max` and
-`reader-until-max r delim max` read one piece of at most `max` bytes and give `(NetGot bytes)`,
+**Bounded readers.** `std.net`'s `reader` buffers a Conn. `reader-line-max max r` and
+`reader-until-max delim max r` read one piece of at most `max` bytes and give `(NetGot bytes)`,
 `(NetEof)` or `(NetTooLong)`, so a peer can't make you buffer without limit. Use them on
-untrusted peers: `reader-line` and `reader-until` are unbounded. `reader-exact` reads n bytes and
-`reader-rest` takes what is buffered. `std.http` bounds the response head at 64 KiB and the body at
+untrusted peers: `reader-line` and `reader-until` are unbounded. `reader-exact n r` reads n bytes
+and `reader-rest` takes what is buffered. `std.http` bounds the response head at 64 KiB and the body at
 the client's `max-body` (16 MiB with `client-new`).
 
 An HTTP GET against a server on 127.0.0.1:
@@ -264,10 +264,8 @@ The new error codes:
 | `net.not_allowed` | A note: an MCP `eval` or debug session was refused a non-loopback host. |
 | `eval.too_many_sockets` | An eval would hold more than 1024 sockets at once. |
 
-Images made before networking are format 3 or older: copy them with `alang migrate` (see Upgrading),
-after renaming any name that is now built in, such as a `tcp-read` or a constructor `Closed`.
-`migrate` keeps the image's std as it was; `alang lib upgrade --codebase FILE lib.std builtin`
-(or the `lib_upgrade` tool) then brings it to 0.3.0, with `std.net` and `std.http`.
+Images made before S1 (format 4 or older, networking's included) are refused with
+`store.needs_rewrite`; see Upgrading for the steps.
 
 ## The CLI
 
@@ -279,7 +277,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | Command | What it does |
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
-| `alang migrate OLD NEW` | Copy an image made by an older alang into a new file in the current format (the old file is untouched). |
+| `alang migrate OLD NEW` | Copy a current-format (5) image into a new file (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
 | `alang serve [--allow-net]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking). |
 | `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
 | `alang eval [--seed n] [--real-clock] '<expr>'` | Type-check and run an expression in the interpreter. `--seed` picks the interleaving of spawned tasks (default 0); `--real-clock` makes `sleep` really wait. |

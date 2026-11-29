@@ -56,22 +56,22 @@ Staging: (quote e) has type (Code T) when e : T. (splice c) inserts the code c i
   (def two (quote 2))   (def four (splice (quote (+ (splice two) (splice two)))))   ; four evaluates to 4
 Builtins: + - * / % < <= > >= (Int); +. -. *. /. <. <=. >. >=. (Float); int->float float->int not; eq compare hash show (any type without functions in it); string-append string-length string-char-at
   substring char->int int->char char->string; array-new array-length array-get array-set! array-push!; ref ref-get ref-set!; print println eprint eprintln (println/eprintln add a newline) exit panic;
-  Float: math (IEEE NaN/inf outside the domain; round is half away from zero) sqrt floor ceil round trunc exp log log2 log10 sin cos tan asin acos atan atan2, powf (Float power; std's int.pow is Int power, an Option), is-nan is-infinite is-finite; string->float : (-> String (Option Float)) reads -?D+(.D+)?([eE][+-]?D+)?, nan, inf, -inf; show prints #nan #inf #-inf; eq/compare/hash see every NaN as one value, after #inf. Bits (63-bit two's-complement Int): bit-and bit-or bit-xor bit-not bit-count, shift-left (wraps like *) shift-right (arithmetic) shift-right-logical; a shift amount outside 0..=62 faults int.bad_shift. Bytes (immutable; may cross tasks): bytes-length, bytes-get (returns a byte 0..=255), bytes-slice (start, end exclusive), bytes-append, string->bytes (UTF-8), bytes->string : (-> Bytes (Option String)) (None unless valid UTF-8), bytes-from-array : (-> (Array Int) (! [st exn] Bytes)) (an element outside 0..=255 faults eval.bad_byte), bytes-to-array, read-file-bytes/write-file-bytes below; a bad index (bytes-get) or range (bytes-slice) faults eval.index_out_of_bounds. Seed: random-seed : (-> Unit (! [io] Int)) reads 63 bits of OS entropy; properties may not do io, so generate seeds in properties: take the seed as a generated argument, (fn (seed …) …), and pass it on.
-  read-line : (-> Unit (! [io exn] (Option String))); read-file : (-> String (! [io exn] (Result String IoError))); write-file append-file : (-> String String (! [io exn] (Result Unit IoError)));
+  Float: math (IEEE NaN/inf outside the domain; round is half away from zero) sqrt floor ceil round trunc exp log log2 log10 sin cos tan asin acos atan atan2, powf (Float power; std's int.pow is Int power, an Option), is-nan is-infinite is-finite; string->float : (-> String (Option Float)) reads -?D+(.D+)?([eE][+-]?D+)?, nan, inf, -inf; show prints #nan #inf #-inf; eq/compare/hash see every NaN as one value, after #inf. Bits (63-bit two's-complement Int): bit-and bit-or bit-xor bit-not bit-count, (shift-left k x) (x shifted by k; wraps like *) shift-right (arithmetic) shift-right-logical; a shift amount outside 0..=62 faults int.bad_shift. Bytes (immutable; may cross tasks): bytes-length, (bytes-get i b) (a byte 0..=255), (bytes-slice start end b) (end exclusive), bytes-append, string->bytes (UTF-8), bytes->string : (-> Bytes (Option String)) (None unless valid UTF-8), bytes-from-array : (-> (Array Int) (! [st exn] Bytes)) (an element outside 0..=255 faults eval.bad_byte), bytes-to-array, read-file-bytes/write-file-bytes below; a bad index (bytes-get) or range (bytes-slice) faults eval.index_out_of_bounds. Seed: random-seed : (-> Unit (! [io] Int)) reads 63 bits of OS entropy; properties may not do io, so generate seeds in properties: take the seed as a generated argument, (fn (seed …) …), and pass it on.
+  read-line : (-> Unit (! [io exn] (Option String))); read-file : (-> String (! [io exn] (Result String IoError))); write-file append-file : (-> String String (! [io exn] (Result Unit IoError))) (text, then path);
   read-file-bytes : (-> String (! [io exn] (Result Bytes IoError))) and write-file-bytes : (-> Bytes String (! [io exn] (Result Unit IoError))) are read-file and write-file without UTF-8; list-dir : (-> String (! [io exn] (Result (Array String) IoError)));
   file-info : (-> String (! [io exn] (Result FileInfo IoError))); sleep : (-> Int (! [exn async] Unit)) (ms); now-ms : (-> Unit (! [async] Int)); wall-ms : (-> Unit (! [io] Int));
   args : (-> Unit (! [io] (Array String))) (the program's arguments, without its name); env-var : (-> String (! [io exn] (Option String))); cwd : (-> Unit (! [io exn] String)). In eval, read-line returns (None), and eprint output comes back as `stderr`.
 Concurrency (native builds run it on all cores): types Task Scope Chan Mutex; (scope (fn (s) body)) returns body's value once every
   task spawned into s has ended; spawn : (-> (-> Unit (! e a)) Scope (! [exn async | e] (Task a))); await; cancel; yield; timeout : (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a)));
-  race : (-> (-> Unit (! e a)) (-> Unit (! e b)) (! [exn async | e] (Either a b))); chan n, send, recv ((None) once closed and empty), close; mutex v and (with-mutex (fn (x) (Pair new-x result)) m). Values crossing tasks can't hold Ref/Array. eval's clock is virtual (sleep doesn't wait; time passes only when every task waits) unless `clock: "real"`; `seed` (an integer) picks the interleaving.
-Net (TCP; protocols in std): types Conn Listener (opaque; a socket closes on its last drop, or early with tcp-close/listener-close, then (Closed)), prelude NetError: (Refused) (Reset) (Unreachable) (HostNotFound) (AddrInUse) (NotAllowed) (Closed) (Busy) (NetOther String). net-resolve host, tcp-connect host port, tcp-listen host port (port 0: the OS picks one, see listener-addr; a port outside 0..=65535 faults net.bad_port), tcp-accept, tcp-read c n (up to n bytes, n in 1..=1048576 else net.bad_size; empty Bytes = EOF), tcp-write c bytes, tcp-shutdown (ends writing) are (! [io exn] (Result _ NetError)) yield points; tcp-close listener-close listener-addr, conn-addrs (Pair local peer) are [io]. One write per Conn runs at a time, start to finish, so another writer gets (Busy); a read or accept is (Busy) while another is parked. MCP eval and debug resolve, connect and listen only on loopback (listen on 127.0.0.1, not 0.0.0.0): a name's other addresses are dropped, none left is (NotAllowed), and a run's first refusal adds note net.not_allowed, unless the server runs `alang serve --allow-net` (CLI eval/debug and builds are open). std.net: addr-parse addr-show; (reader c), then reader-line-max r max and reader-until-max r delim max give (Result Piece NetError), Piece (NetGot b) (NetEof) (NetTooLong); reader-line r, reader-until r delim, reader-exact r n give (Result (Option Bytes) NetError) and are unbounded; reader-rest r; write-string c s; connect-within ms host port; serve l handler runs a task per conn and closes it when handler returns: spawn it, and listener-close l makes it return (Ok unit) once running handlers finish. std.http: get url-string client, post url-string content-type body client, request (HttpRequest method url headers body) client (url from url-parse) give (Result (HttpResponse status reason headers body) HttpError), Ok for any final status (4xx and 5xx too); HttpError: (Net e) (BadUrl) (UnsupportedScheme) (BadResponse m) (TooLarge) (TooManyRedirects) (BadRequest why). (client-new) is (client-with 5 16777216 4): max-redirects max-body pool-per-host, keep-alive pool; redirects follow Fetch (credentials dropped across hosts or ports); a URL that doesn't parse is (BadUrl), https is (UnsupportedScheme), a bad method, header or hand-built Url is (BadRequest why), before sending; no timeout of its own.
+  race : (-> (-> Unit (! e a)) (-> Unit (! e b)) (! [exn async | e] (Either a b))); chan n, send v ch, recv ch ((None) once closed and empty), close; mutex v and (with-mutex (fn (x) (Pair new-x result)) m). Values crossing tasks can't hold Ref/Array. eval's clock is virtual (sleep doesn't wait; time passes only when every task waits) unless `clock: "real"`; `seed` (an integer) picks the interleaving.
+Net (TCP; protocols in std): types Conn Listener (opaque; a socket closes on its last drop, or early with tcp-close/listener-close, then (Closed)), prelude NetError: (Refused) (Reset) (Unreachable) (HostNotFound) (AddrInUse) (NotAllowed) (Closed) (Busy) (NetOther String). net-resolve host, tcp-connect host port, tcp-listen host port (port 0: the OS picks one, see listener-addr; a port outside 0..=65535 faults net.bad_port), tcp-accept, tcp-read n c (up to n bytes, n in 1..=1048576 else net.bad_size; empty Bytes = EOF), tcp-write bytes c, tcp-shutdown (ends writing) are (! [io exn] (Result _ NetError)) yield points; tcp-close listener-close listener-addr, conn-addrs (Pair local peer) are [io]. One write per Conn runs at a time, start to finish, so another writer gets (Busy); a read or accept is (Busy) while another is parked. MCP eval and debug resolve, connect and listen only on loopback (listen on 127.0.0.1, not 0.0.0.0): a name's other addresses are dropped, none left is (NotAllowed), and a run's first refusal adds note net.not_allowed, unless the server runs `alang serve --allow-net` (CLI eval/debug and builds are open). std.net: addr-parse addr-show; (reader c), then reader-line-max max r and reader-until-max delim max r give (Result Piece NetError), Piece (NetGot b) (NetEof) (NetTooLong); reader-line r, reader-until delim r, reader-exact n r give (Result (Option Bytes) NetError) and are unbounded; reader-rest r; write-string s c; connect-within ms host port; serve handler l runs a task per conn and closes it when handler returns: spawn it, and listener-close l makes it return (Ok unit) once running handlers finish. std.http: get url-string client, post url-string content-type body client, request (HttpRequest method url headers body) client (url from url-parse) give (Result (HttpResponse status reason headers body) HttpError), Ok for any final status (4xx and 5xx too); HttpError: (Net e) (BadUrl) (UnsupportedScheme) (BadResponse m) (TooLarge) (TooManyRedirects) (BadRequest why). (client-new) is (client-with 5 16777216 4): max-redirects max-body pool-per-host, keep-alive pool; redirects follow Fetch (credentials dropped across hosts or ports); a URL that doesn't parse is (BadUrl), https is (UnsupportedScheme), a bad method, header or hand-built Url is (BadRequest why), before sending; no timeout of its own.
 Handlers: (effect (State s) (get : (-> s)) (put : (-> s Unit))) declares operations that add the label (State s) to a row; (handle BODY (get (k) (k 0)) (put (v k) (k unit)) (return (x) x)) runs BODY with one clause per operation (missing, extra or duplicate: type.handler_ops; return is optional); k resumes the rest of BODY at most once (eval.resumed_twice) under the same handler (deep). Only declared effects are handled, not io/st/exn/div/async. main, evaluated expressions, properties, CAFs and spawn/timeout/race thunks may not leave one unhandled (type.unhandled_effect); scope and with-mutex callbacks may.
 Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define, eval or typeof source with (namespace geo)
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
   is private to geo. Tools that take a name (view, update, rename, dependents, notes, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float).
 Libraries: `libs` lists them; `lib_install`/`lib_upgrade`/`lib_remove` manage them (bundle `builtin` = the std this server embeds; every new image has it). Names under lib.NAME are read-only (`lib.read_only`); lib.NAME.lib.… are hidden from short names. After `lib_upgrade`, fix `todo` (`lib.upgraded`, `lib.removed`).
-  std (lib.std): list option result string char int map set array path fs task net http. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get…; an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
+  std (lib.std): list option result string char int map set array path fs task net http. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get…; argument order, builtins and std alike: an operation on a value takes that value last; functions and configuration come first; math and comparison operators and symmetric combiners keep their natural order: (take n xs) (map-put k v m) (split sep s) (send v ch) (spawn f s) (substring start end s), but (- a b) (string-append a b) (append xs ys); an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
 
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
@@ -529,6 +529,46 @@ mod tests {
         // line), plus the one Net line networking (N4) adds.
         assert!(INSTRUCTIONS.lines().count() <= 65);
     }
+
+    #[test]
+    fn instructions_state_the_argument_order_rule() {
+        assert!(INSTRUCTIONS.contains(
+            "an operation on a value takes that value last; functions and configuration come \
+             first; math and comparison operators and symmetric combiners keep their natural order"
+        ));
+        // S1 replaces text, adding no lines (spec §4): the count Task 0 recorded.
+        assert_eq!(INSTRUCTIONS.lines().count(), INSTRUCTIONS_LINES_BEFORE_S1);
+        for stale in [
+            "(with-mutex m ",
+            "spawn : (-> Scope",
+            "tcp-read c n",
+            "tcp-write c bytes",
+            "reader-line-max r max",
+            "reader-until-max r delim",
+            "reader-until r delim",
+            "reader-exact r n",
+            "write-string c s",
+            "serve l handler",
+            "get client url-string",
+            "request client",
+        ] {
+            assert!(!INSTRUCTIONS.contains(stale), "{stale}");
+        }
+        for want in [
+            "tcp-read n c",
+            "tcp-write bytes c",
+            "reader-line-max max r",
+            "serve handler l",
+            "send v ch",
+            "(bytes-slice start end b)",
+            "(shift-left k x)",
+            "(text, then path)",
+        ] {
+            assert!(INSTRUCTIONS.contains(want), "{want} missing");
+        }
+    }
+    /// Task 0's measurement (Execution notes).
+    const INSTRUCTIONS_LINES_BEFORE_S1: usize = 65;
 
     #[test]
     fn instructions_mention_networking() {

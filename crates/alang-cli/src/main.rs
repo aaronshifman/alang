@@ -92,10 +92,11 @@ const USAGE: &str = "usage:
 loopback addresses (a refusal is `(Err (NotAllowed))`, with a `net.not_allowed` note);
 `--allow-net` lets them reach any host. The CLI's own `eval` and `debug` are unrestricted.
 
-`alang migrate` copies an image made by an older alang into a new file in the current format,
-by export and import; the old file is left untouched. Properties the effect rules now refuse
-come along in `todo`. A definition that uses a word reserved since (`effect`, `handle`) fails
-with `parse.reserved_word`: rename it with the alang that made the image first.
+`alang migrate` copies an image in the current format (5) into a new file, by export and
+import; the old file is left untouched. An image from before S1 (format 4 or older) is refused
+with `store.needs_rewrite`: export it with the alang that made it, edit the sources to the new
+argument order (an operation takes the value it works on last: (take n xs), (send v ch)),
+change the first line of DIR/.alang-export to `alang-export 2`, and import it into a new image.
 
 `debug` runs an expression paused (or, with `--replay`, a property's most recent failing
 check, paused at its entry) and reads commands from stdin, one per line: `s` step, `n` next,

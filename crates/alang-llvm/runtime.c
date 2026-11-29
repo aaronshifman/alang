@@ -2906,13 +2906,13 @@ W rt_p_array_new(int32_t fid, W n, W x) {
     return a;
 }
 W rt_p_array_length(int32_t fid, W a) { return mk_int(want_arr(fid, a)->len); }
-W rt_p_array_get(int32_t fid, W a, W i) {
+W rt_p_array_get(int32_t fid, W i, W a) {
     Arr *x = want_arr(fid, a);
     W v = x->buf[index_in(fid, x->len, want_int(fid, i))];
     rt_inc(v);
     return v;
 }
-W rt_p_array_set(int32_t fid, W a, W i, W v) {
+W rt_p_array_set(int32_t fid, W i, W v, W a) {
     Arr *x = want_arr(fid, a);
     int64_t k = index_in(fid, x->len, want_int(fid, i));
     W old = x->buf[k];
@@ -2921,7 +2921,7 @@ W rt_p_array_set(int32_t fid, W a, W i, W v) {
     rt_dec(old);
     return UNIT;
 }
-W rt_p_array_push(int32_t fid, W a, W v) {
+W rt_p_array_push(int32_t fid, W v, W a) {
     Arr *x = want_arr(fid, a);
     if (x->len + 1 > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "an array of %lld is larger than the limit of %lld", (long long)(x->len + 1), MAX_ALLOC);
     if (x->len == x->cap) {
@@ -2947,7 +2947,7 @@ static RefO *want_ref(int32_t fid, W w) {
     return AS(RefO, w);
 }
 W rt_p_ref_get(int32_t fid, W r) { W v = want_ref(fid, r)->v; rt_inc(v); return v; }
-W rt_p_ref_set(int32_t fid, W r, W v) {
+W rt_p_ref_set(int32_t fid, W v, W r) {
     RefO *x = want_ref(fid, r);
     W old = x->v;
     x->v = v;

@@ -1098,7 +1098,10 @@ impl<'p> Machine<'p, '_, '_> {
             Guard::Splice => return Ok(()),
         };
         let refused = match prim {
-            ArraySet | ArrayPush | RefSet => Heap::slot(self.get(args[0]))
+            ArraySet => Heap::slot(self.get(args[2]))
+                .is_some_and(|i| i < old)
+                .then_some("writes to state made outside the expression"),
+            ArrayPush | RefSet => Heap::slot(self.get(args[1]))
                 .is_some_and(|i| i < old)
                 .then_some("writes to state made outside the expression"),
             _ => always_impure(prim),
@@ -1803,31 +1806,31 @@ impl<'p> Machine<'p, '_, '_> {
             }
             ArrayLength => Word::int(self.array(a[0])?.len() as i64),
             ArrayGet => {
-                let i = self.int(a[1])?;
-                let xs = self.array(a[0])?;
+                let i = self.int(a[0])?;
+                let xs = self.array(a[1])?;
                 let w = xs[index(xs.len(), i)?];
                 self.heap.inc(w)?;
                 w
             }
             ArraySet => {
-                let i = self.int(a[1])?;
-                let xs = self.array_mut(a[0])?;
+                let i = self.int(a[0])?;
+                let xs = self.array_mut(a[2])?;
                 let k = index(xs.len(), i)?;
-                let old = std::mem::replace(&mut xs[k], a[2]);
+                let old = std::mem::replace(&mut xs[k], a[1]);
                 // Inc before dec, so that storing a value over itself never frees it.
-                self.heap.inc(a[2])?;
+                self.heap.inc(a[1])?;
                 self.heap.dec(old)?;
                 Word::UNIT
             }
             ArrayPush => {
                 let max = self.max_alloc;
-                let xs = self.array_mut(a[0])?;
+                let xs = self.array_mut(a[1])?;
                 if xs.len() >= max {
                     return Err(out_of_memory("an array", xs.len() + 1, max));
                 }
-                xs.push(a[1]);
+                xs.push(a[0]);
                 self.heap.grew(1);
-                self.heap.inc(a[1])?;
+                self.heap.inc(a[0])?;
                 Word::UNIT
             }
             RefNew => {
@@ -1843,11 +1846,11 @@ impl<'p> Machine<'p, '_, '_> {
                 w
             }
             RefSet => {
-                let old = match self.heap.get_mut(a[0]) {
-                    Some(Obj::Ref(x)) => std::mem::replace(x, a[1]),
+                let old = match self.heap.get_mut(a[1]) {
+                    Some(Obj::Ref(x)) => std::mem::replace(x, a[0]),
                     _ => return Err(Fault::internal("expected a Ref")),
                 };
-                self.heap.inc(a[1])?;
+                self.heap.inc(a[0])?;
                 self.heap.dec(old)?;
                 Word::UNIT
             }

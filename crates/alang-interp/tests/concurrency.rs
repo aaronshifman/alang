@@ -773,7 +773,7 @@ fn yield_while_locked_message_is_exact() {
 fn only_the_main_task_reads_a_mutable_global() {
     let defs = "(def counter (ref 0))";
     assert_eq!(
-        value(defs, "(let ((u (ref-set! counter 5))) (ref-get counter))"),
+        value(defs, "(let ((u (ref-set! 5 counter))) (ref-get counter))"),
         "5"
     );
     // Read once the main task computed it, and first computed by the spawned task itself.

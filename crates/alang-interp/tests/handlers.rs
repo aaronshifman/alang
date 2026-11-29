@@ -97,7 +97,7 @@ fn a_second_resume_faults_with_a_location() {
 #[test]
 fn resuming_a_running_continuation_faults() {
     let e = "(handle (let ((r (ref (fn (x) x)))) (handle (let ((u (ask))) ((ref-get r) 0)) \
-             (ask (k) (let ((u (ref-set! r k))) (k 1))))) (ask (k) (k 0)))";
+             (ask (k) (let ((u (ref-set! k r))) (k 1))))) (ask (k) (k 0)))";
     assert_eq!(run(ASK, e).unwrap_err().code, "eval.resumed_twice");
 }
 
@@ -172,7 +172,7 @@ fn a_drop_that_would_park_under_a_held_mutex_faults() {
     // scope would park (C3).
     let src = format!("{ASK}{KK}{HELD}");
     let e = "(let ((m (mutex 0)) (r (ref (held)))) (with-mutex m (fn (n) \
-             (let ((u (ref-set! r (Done 0)))) (Pair n (handle 1 (ask (k) (k 1))))))))";
+             (let ((u (ref-set! (Done 0) r))) (Pair n (handle 1 (ask (k) (k 1))))))))";
     assert_eq!(run(&src, e).unwrap_err().code, "mutex.yield_while_locked");
 }
 
@@ -233,7 +233,7 @@ fn the_entry_waits_for_tasks_a_suspended_scope_holds() {
 
 /// `stash` captures a continuation in the task that runs it and leaves it in a Ref.
 const STASH: &str = "(def body (fn () (+ (ask) 1)))\n\
-    (def stash (fn (r) (handle (body) (ask (k) (let ((u (ref-set! r (Kk k)))) (Done 0))) \
+    (def stash (fn (r) (handle (body) (ask (k) (let ((u (ref-set! (Kk k) r))) (Done 0))) \
     (return (x) (Done x)))))\n\
     (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n";
 
@@ -244,7 +244,7 @@ fn a_continuation_whose_task_has_ended_is_abandoned_when_dropped() {
     // abandoned in place).
     let src = format!("{ASK}{KK}{STASH}");
     let e = "(scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
-             (u (ref-set! g (Done 1)))) 0)))";
+             (u (ref-set! (Done 1) g))) 0)))";
     // The spawned task faults reading g (C3 A7), and its scope re-raises that fault, so no
     // program on this path ends with a value. Once main got g, the drop was abandoned rather
     // than faulting `internal`, and check_leaks (an unwound fault) finds nothing left.
@@ -260,12 +260,12 @@ fn an_abandoned_continuation_gives_back_its_mutex() {
     let src = format!(
         "{ASK}{KK}(def mm (mutex 0))\n\
          (def bodym (fn () (with-mutex mm (fn (n) (let ((u (ask))) (Pair (+ n 1) unit))))))\n\
-         (def stash (fn (r) (handle (bodym) (ask (k) (let ((u (ref-set! r (Kk k)))) (Done 0))) \
+         (def stash (fn (r) (handle (bodym) (ask (k) (let ((u (ref-set! (Kk k) r))) (Done 0))) \
          (return (x) (Done 0)))))\n\
          (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n"
     );
     let e = "(scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
-             (u (ref-set! g (Done 1)))) (with-mutex mm (fn (n) (Pair n n))))))";
+             (u (ref-set! (Done 1) g))) (with-mutex mm (fn (n) (Pair n n))))))";
     // Main takes mm after the abandon (a lock fault would show instead); then the scope
     // re-raises the spawned task's fault, as above.
     let d = run(&src, e).unwrap_err();

@@ -45,11 +45,11 @@ fn division_by_zero_and_out_of_bounds_are_located() {
         (d.code.as_str(), d.path.as_deref()),
         ("eval.div_by_zero", Some("d/body/fn-body"))
     );
-    let d = fault("(def a (fn (i) (array-get (array-new 1 0) i)))", "(a 5)");
+    let d = fault("(def a (fn (i) (array-get i (array-new 1 0))))", "(a 5)");
     assert_eq!(d.code, "eval.index_out_of_bounds");
     let hint = d.hint.unwrap();
     assert!(
-        hint.starts_with("backtrace:\n  in a: (array-get (array-new 1 0) i)"),
+        hint.starts_with("backtrace:\n  in a: (array-get i (array-new 1 0))"),
         "{hint}"
     );
 }

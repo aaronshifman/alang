@@ -95,8 +95,21 @@ fn effects_are_refused() {
         );
     }
     // st is allowed statically; writing to a Ref made before the eval is refused as it runs.
-    let r = eval_at(&cb, &e, &mut s, 0, "(ref-set! n 2)");
+    let r = eval_at(&cb, &e, &mut s, 0, "(ref-set! 2 n)");
     assert!(matches!(r, Err(DebugError::Effect(_))), "{r:?}");
+    // Storing the old Ref into a new one writes only new state (the container is the last
+    // argument, S1).
+    assert_eq!(
+        eval_at(
+            &cb,
+            &e,
+            &mut s,
+            0,
+            "(let ((b (ref n)) (u (ref-set! n b))) (ref-get (ref-get b)))"
+        )
+        .unwrap(),
+        "1"
+    );
     // Local state is allowed.
     assert_eq!(
         eval_at(
@@ -104,7 +117,7 @@ fn effects_are_refused() {
             &e,
             &mut s,
             0,
-            "(let ((r (ref 1)) (u (ref-set! r 5))) (ref-get r))"
+            "(let ((r (ref 1)) (u (ref-set! 5 r))) (ref-get r))"
         )
         .unwrap(),
         "5"
@@ -261,7 +274,7 @@ fn objects_the_paused_program_freed_do_not_make_new_state_look_old() {
             &e,
             &mut s,
             0,
-            "(let ((r (ref 1)) (u (ref-set! r 5))) (ref-get r))"
+            "(let ((r (ref 1)) (u (ref-set! 5 r))) (ref-get r))"
         )
         .unwrap(),
         "5"
@@ -543,8 +556,8 @@ fn async_and_writes_to_old_arrays_are_refused() {
     }
     for x in [
         // `a` is an `(Array a)` for a skolem `a`: write its own element back.
-        "(array-set! a 0 (array-get a 0))",
-        "(array-push! a (array-get a 1))",
+        "(array-set! 0 (array-get 0 a) a)",
+        "(array-push! (array-get 1 a) a)",
     ] {
         let r = eval_at(&cb, &e, &mut s, 0, x);
         assert!(matches!(r, Err(DebugError::Effect(_))), "{x}: {r:?}");
@@ -555,7 +568,20 @@ fn async_and_writes_to_old_arrays_are_refused() {
             &e,
             &mut s,
             0,
-            "(let ((b (array-new 1 0)) (u (array-push! b 1))) (array-length b))"
+            "(let ((b (array-new 1 0)) (u (array-push! 1 b))) (array-length b))"
+        )
+        .unwrap(),
+        "2"
+    );
+    // Storing the old array into a new one writes only new state (the container is the last
+    // argument, S1).
+    assert_eq!(
+        eval_at(
+            &cb,
+            &e,
+            &mut s,
+            0,
+            "(let ((b (array-new 1 a)) (u (array-set! 0 a b)) (v (array-push! a b))) (array-length b))"
         )
         .unwrap(),
         "2"

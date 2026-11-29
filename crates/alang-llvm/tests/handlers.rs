@@ -118,7 +118,7 @@ fn fault_row_2_resuming_a_running_continuation() {
     fault_row(
         ASK,
         "(handle (let ((r (ref (fn (x) x)))) (handle (let ((u (ask))) ((ref-get r) 0)) \
-         (ask (k) (let ((u (ref-set! r k))) (k 1))))) (ask (k) (k 0)))",
+         (ask (k) (let ((u (ref-set! k r))) (k 1))))) (ask (k) (k 0)))",
         "eval.resumed_twice",
     );
 }
@@ -351,7 +351,7 @@ fn a_drop_that_would_park_under_a_held_mutex_faults() {
     faults_alike(
         &format!(
             "{ASK}{KK}{HELD}(def main (fn () (let ((m (mutex 0)) (r (ref (held))) \
-             (x (with-mutex m (fn (n) (let ((u (ref-set! r (Done 0)))) (Pair n (handle 1 (ask (k) (k 1))))))))) unit)))"
+             (x (with-mutex m (fn (n) (let ((u (ref-set! (Done 0) r))) (Pair n (handle 1 (ask (k) (k 1))))))))) unit)))"
         ),
         "mutex.yield_while_locked",
     );
@@ -433,7 +433,7 @@ fn the_entry_waits_for_tasks_a_suspended_scope_holds() {
 
 /// `stash` captures a continuation in the task that runs it and leaves it in a Ref.
 const STASH: &str = "(def body (fn () (+ (ask) 1)))\n\
-    (def stash (fn (r) (handle (body) (ask (k) (let ((u (ref-set! r (Kk k)))) (Done 0))) \
+    (def stash (fn (r) (handle (body) (ask (k) (let ((u (ref-set! (Kk k) r))) (Done 0))) \
     (return (x) (Done x)))))\n\
     (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n";
 
@@ -449,7 +449,7 @@ fn a_continuation_whose_task_has_ended_is_abandoned_when_dropped() {
     let m = faults_alike(
         &format!(
             "{ASK}{KK}{STASH}(def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
-             (u (ref-set! g (Done 1)))) 0))))) unit)))"
+             (u (ref-set! (Done 1) g))) 0))))) unit)))"
         ),
         "task.not_sendable",
     );
@@ -467,11 +467,11 @@ fn an_abandoned_continuation_gives_back_its_mutex() {
         &format!(
             "{ASK}{KK}(def mm (mutex 0))\n\
              (def bodym (fn () (with-mutex mm (fn (n) (let ((u (ask))) (Pair (+ n 1) unit))))))\n\
-             (def stash (fn (r) (handle (bodym) (ask (k) (let ((u (ref-set! r (Kk k)))) (Done 0))) \
+             (def stash (fn (r) (handle (bodym) (ask (k) (let ((u (ref-set! (Kk k) r))) (Done 0))) \
              (return (x) (Done 0)))))\n\
              (def g (let ((w (sleep 5)) (r (ref (Done 0))) (a (stash r))) r))\n\
              (def main (fn () (let ((x (scope (fn (s) (let ((t (spawn s (fn () (let ((x g)) 0)))) (y (sleep 1)) \
-             (u (ref-set! g (Done 1)))) (with-mutex mm (fn (n) (Pair n n)))))))) unit)))"
+             (u (ref-set! (Done 1) g))) (with-mutex mm (fn (n) (Pair n n)))))))) unit)))"
         ),
         "task.not_sendable",
     );

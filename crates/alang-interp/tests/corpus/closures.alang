@@ -1,6 +1,6 @@
 (def make-counter (fn ()
   (let ((r (ref 0)))
-    (fn () (let ((u (ref-set! r (+ (ref-get r) 1)))) (ref-get r))))))
+    (fn () (let ((u (ref-set! (+ (ref-get r) 1) r))) (ref-get r))))))
 (def twice (fn (f) (fn (x) (f (f x)))))
 (def adder (fn (n) (fn (m) (+ n m))))
 (def main (fn ()

@@ -508,7 +508,7 @@ fn globals_shared_between_tasks() {
     );
     // the main task may still use a mutable global
     agrees(
-        "(def counter (ref 0))\n(def main (fn () (let ((u (ref-set! counter 5))) (println (show (ref-get counter))))))",
+        "(def counter (ref 0))\n(def main (fn () (let ((u (ref-set! 5 counter))) (println (show (ref-get counter))))))",
     );
     // A task waiting for a global whose initializer blocks forever is part of a deadlock.
     let m = faults_alike(

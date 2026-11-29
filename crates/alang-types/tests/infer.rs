@@ -91,7 +91,7 @@ fn let_polymorphism_and_the_value_restriction() {
     // `(ref (Nil))` is not a value, so `r` stays monomorphic.
     assert_eq!(
         err(
-            "(let ((r (ref (Nil)))) (if true (ref-set! r (Cons 1 (Nil))) (ref-set! r (Cons true (Nil)))))"
+            "(let ((r (ref (Nil)))) (if true (ref-set! (Cons 1 (Nil)) r) (ref-set! (Cons true (Nil)) r)))"
         ),
         ("type.mismatch".into(), "expr/let-body/else/arg[1]".into())
     );
@@ -223,7 +223,7 @@ fn core_shapes() {
 fn non_generalized_let_bindings_do_not_leak_levels() {
     assert_eq!(
         err(
-            "(let ((r (ref (Nil))) (s r)) (let ((_ (ref-set! s (Cons 1 (Nil))))) (the (List String) (ref-get s))))"
+            "(let ((r (ref (Nil))) (s r)) (let ((_ (ref-set! (Cons 1 (Nil)) s))) (the (List String) (ref-get s))))"
         ),
         ("type.mismatch".into(), "expr/let-body/let-body/expr".into())
     );

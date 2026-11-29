@@ -104,12 +104,12 @@ fn leak_checks_pass_and_cycles_are_reported() {
     // A Ref holding a closure that captures the Ref. (A Ref holding an Array holding the Ref
     // would need an infinite type.)
     let cyc =
-        "(let ((r (ref (fn (x) (+ x 1)))) (f (fn (x) ((ref-get r) x))) (u (ref-set! r f))) 1)";
+        "(let ((r (ref (fn (x) (+ x 1)))) (f (fn (x) ((ref-get r) x))) (u (ref-set! f r))) 1)";
     assert_eq!(eval(&c, cyc, &strict).unwrap_err()[0].code, "internal");
     assert!(eval(&c, cyc, &Config::default()).is_ok());
     // An Array holding a constructor that holds the Array.
     let c = cb("(data Node (Leaf) (Node (Array Node)))");
-    let cyc = "(let ((a (array-new 1 (Leaf))) (u (array-set! a 0 (Node a)))) 1)";
+    let cyc = "(let ((a (array-new 1 (Leaf))) (u (array-set! 0 (Node a) a))) 1)";
     assert_eq!(eval(&c, cyc, &strict).unwrap_err()[0].code, "internal");
     assert!(eval(&c, cyc, &Config::default()).is_ok());
 }

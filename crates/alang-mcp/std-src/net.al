@@ -367,7 +367,7 @@
 (spec reader-rest : (-> Reader (! [st] Bytes))
   (prop no-reader-without-io (fn () true)))
 (def reader-rest (fn (r) (match r ((NetReader c buf)
-  (let ((b (ref-get buf))) (let ((u (ref-set! buf #x""))) b))))))
+  (let ((b (ref-get buf))) (let ((u (ref-set! #x"" buf))) b))))))
 
 ; Reads into r's buffer until (cut b i) decides (see bounded cuts), searching from i: after a
 ; read, the next search starts at (from b) for the buffer b before it, and a read asks for
@@ -375,13 +375,13 @@
 (def internal.read-cut (fn (r cut from size i) (match r ((NetReader c buf)
   (let ((b (ref-get buf)))
     (match (cut b i)
-      ((Some (Ok (Pair x rest))) (let ((u (ref-set! buf rest))) (Ok (NetGot x))))
+      ((Some (Ok (Pair x rest))) (let ((u (ref-set! rest buf))) (Ok (NetGot x))))
       ((Some (Err _)) (Ok (NetTooLong)))
       ((None) (match (tcp-read c (size b))
         ((Err e) (Err e))
         ((Ok more) (if (eq (bytes-length more) 0)
                        (Ok (NetEof))
-                       (let ((u (ref-set! buf (bytes-append b more))))
+                       (let ((u (ref-set! (bytes-append b more) buf)))
                          (internal.read-cut r cut from size (from b)))))))))))))
 ; A Piece as the unbounded readers give it (they are never too long).
 (def internal.option-of (fn (p) (match p
@@ -437,12 +437,12 @@
   (let ((b0 (ref-get buf)))
     (match (internal.gather c (- n (bytes-length b0)) (Nil))
       ((Pair res acc) (let ((b (internal.join (Cons b0 (reverse acc)))))
-        (let ((u (ref-set! buf b)))
+        (let ((u (ref-set! b buf)))
           (match res
             ((Err e) (Err e))
             ((Ok false) (Ok (None)))
             ((Ok true) (match (take-exact b n)
-              ((Some (Pair x rest)) (let ((v (ref-set! buf rest))) (Ok (Some x))))
+              ((Some (Pair x rest)) (let ((v (ref-set! rest buf))) (Ok (Some x))))
               ((None) (Ok (None))))))))))))))))
 
 ; ---------------------------------------------------------------- writing, connecting, serving

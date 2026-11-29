@@ -5,3 +5,7 @@ bytes-get
 bytes-slice
 string-char-at
 substring
+array-get
+array-push!
+array-set!
+ref-set!

@@ -267,7 +267,7 @@ fn bytes_builtins() {
             "element 0 is 256, which is not a byte (0..=255)",
         ),
         (
-            "(let ((a (array-new 3 0))) (let ((u (array-set! a 2 -1))) (bytes-from-array a)))",
+            "(let ((a (array-new 3 0))) (let ((u (array-set! 2 -1 a))) (bytes-from-array a)))",
             "eval.bad_byte",
             "element 2 is -1, which is not a byte (0..=255)",
         ),

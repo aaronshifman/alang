@@ -11,17 +11,17 @@
 ; apart from array-from-list so that a broken array-from-list cannot vouch for itself.
 (def internal.of (fn (x xs)
   (let ((a (array-new 1 x)))
-    (let ((u (fold (fn (v y) (array-push! a y)) unit xs))) a))))
+    (let ((u (fold (fn (v y) (array-push! y a)) unit xs))) a))))
 
 (spec array-to-list : (forall (a) (-> (Array a) (! [st exn] (List a))))
   (prop elements (fn (x xs) (eq (array-to-list (internal.of x xs)) (Cons x xs))))
   (prop after-set (fn (x xs y) (let ((a (internal.of x xs)))
-    (let ((u (array-set! a (length xs) y)))
+    (let ((u (array-set! (length xs) y a)))
       (eq (array-to-list a) (append (take (Cons x xs) (length xs)) (Cons y (Nil))))))))
   (prop example (fn () (eq (array-to-list (array-new 3 7)) (Cons 7 (Cons 7 (Cons 7 (Nil))))))))
 ; total: array-get reads a value of a type variable out of the heap, which adds div (it could
 ; be a function that loops when called); this only reads elements and never calls one.
-(def array-to-list (fn (a) (map (fn (i) (array-get a i)) (range 0 (array-length a)))))
+(def array-to-list (fn (a) (map (fn (i) (array-get i a)) (range 0 (array-length a)))))
 (assume-total array-to-list)
 
 ; ---------------------------------------------------------------- array-from-list
@@ -36,17 +36,17 @@
     ((None) false))))
   (prop fresh (fn (x xs y) (let ((ys (Cons x xs)))
     (match (array-from-list ys)
-      ((Some a) (let ((u (array-set! a 0 y))) (match (array-from-list ys)
+      ((Some a) (let ((u (array-set! 0 y a))) (match (array-from-list ys)
         ((Some b) (eq (array-to-list b) ys))
         ((None) false))))
       ((None) false)))))
   (prop example (fn () (match (array-from-list (Cons 1 (Cons 2 (Cons 3 (Nil)))))
-    ((Some a) (eq (array-get a 2) 3))
+    ((Some a) (eq (array-get 2 a) 3))
     ((None) false)))))
 (def array-from-list (fn (xs) (match xs
   ((Nil) (None))
   ((Cons x r) (let ((a (array-new 1 x)))
-    (let ((u (fold (fn (v y) (array-push! a y)) unit r))) (Some a)))))))
+    (let ((u (fold (fn (v y) (array-push! y a)) unit r))) (Some a)))))))
 
 ; ---------------------------------------------------------------- array-map, array-fold
 
@@ -56,7 +56,7 @@
     ((None) false))))
   (prop new-array (fn (x xs) (let ((a (internal.of x xs)))
     (match (array-map (fn (y) (* y 2)) a)
-      ((Some b) (let ((u (array-set! b 0 x))) (eq (array-to-list a) (Cons x xs))))
+      ((Some b) (let ((u (array-set! 0 x b))) (eq (array-to-list a) (Cons x xs))))
       ((None) false)))))
   (prop example (fn () (match (array-map (fn (y) (+ y 1)) (array-new 2 5))
     ((Some b) (eq (array-to-list b) (Cons 6 (Cons 6 (Nil)))))
@@ -70,7 +70,7 @@
 ; Inside its spec array-map's f is pure and at Int; this law checks the call order with an
 ; effectful f, at another element type.
 (law array-map-left-to-right (fn (x xs) (let ((seen (ref (the (List Int) (Nil)))))
-  (match (array-map (fn (y) (let ((u (ref-set! seen (Cons y (ref-get seen))))) (show y)))
+  (match (array-map (fn (y) (let ((u (ref-set! (Cons y (ref-get seen)) seen))) (show y)))
                     (internal.of x xs))
     ((Some b) (if (eq (reverse (ref-get seen)) (Cons x xs))
                   (eq (array-to-list b) (map show (Cons x xs)))
@@ -93,4 +93,4 @@
       (eq (array-to-list a) (map (fn (z) y) (Cons x xs)))))))
   (prop example (fn () (let ((a (internal.of 1 (Cons 2 (Cons 3 (Nil))))))
     (let ((u (array-fill a 9))) (eq (array-to-list a) (Cons 9 (Cons 9 (Cons 9 (Nil))))))))))
-(def array-fill (fn (a x) (fold (fn (u i) (array-set! a i x)) unit (range 0 (array-length a)))))
+(def array-fill (fn (a x) (fold (fn (u i) (array-set! i x a)) unit (range 0 (array-length a)))))

@@ -25,7 +25,7 @@ fn builtin_types_print_canonically() {
     assert_eq!(builtin_type("args"), "(-> Unit (! [io] (Array String)))");
     assert_eq!(
         builtin_type("array-get"),
-        "(forall (a) (-> (Array a) Int (! [st exn] a)))"
+        "(forall (a) (-> Int (Array a) (! [st exn] a)))"
     );
     assert_eq!(
         builtin_type("panic"),

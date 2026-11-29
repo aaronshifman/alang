@@ -36,7 +36,7 @@ fn an_async_property_runs_deterministically() {
 #[test]
 fn a_property_with_local_state_runs() {
     let mut c = Codebase::open_in_memory().unwrap();
-    c.define("(law cell (fn (x) (let ((r (ref x))) (let ((u (ref-set! r (+ x 1)))) (eq (ref-get r) (+ x 1))))))")
+    c.define("(law cell (fn (x) (let ((r (ref x))) (let ((u (ref-set! (+ x 1) r))) (eq (ref-get r) (+ x 1))))))")
         .unwrap();
     let r = run(&mut c, Scope::Named("cell".into()));
     assert_eq!(r[0].status, Status::Passed, "{r:?}");

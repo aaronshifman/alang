@@ -219,7 +219,7 @@ fn a_property_reading_the_seed_gets_the_seed_hint() {
     // Refused for state, not io: a mention of random-seed that never runs keeps the st hint.
     let d = define_err(
         &mut c,
-        "(law r (fn (a) (let ((z (array-set! a 0 1)) (f (fn (v) (random-seed)))) true)))",
+        "(law r (fn (a) (let ((z (array-set! 0 1 a)) (f (fn (v) (random-seed)))) true)))",
     );
     assert_eq!(d.code, "spec.effectful_property");
     assert!(d.message.contains("reaches a generated input"), "{d:#?}");
@@ -397,7 +397,7 @@ fn a_lenient_import_stores_an_effectful_property_with_a_todo() {
 }
 
 const SHARED: &str = "(def ints : (Ref Int) (ref 0))\n\
-     (def counter (let ((r (ref 0))) (fn (u) (let ((v (ref-set! r (+ (ref-get r) u)))) (ref-get r)))))\n\
+     (def counter (let ((r (ref 0))) (fn (u) (let ((v (ref-set! (+ (ref-get r) u) r))) (ref-get r)))))\n\
      (def tick (fn (x) (+ x (counter 1))))";
 
 #[test]
@@ -406,7 +406,7 @@ fn a_property_touching_a_global_ref_is_refused() {
     c.define(SHARED).unwrap();
     let d = define_err(
         &mut c,
-        "(law bump (fn (x) (let ((u (ref-set! ints x))) (eq (ref-get ints) x))))",
+        "(law bump (fn (x) (let ((u (ref-set! x ints))) (eq (ref-get ints) x))))",
     );
     assert_eq!(d.code, "spec.effectful_property");
     assert!(d.message.contains("`ints`"), "{}", d.message);
@@ -474,7 +474,7 @@ fn a_law_whose_helper_starts_sharing_state_goes_to_todo() {
     c.define("(def h (fn (x) (let ((r (ref x))) (ref-get r))))\n(law same (fn (x) (eq (h x) x)))")
         .unwrap();
     let up = c
-        .update("h", "(def h (fn (x) (let ((u (ref-set! ints x))) x)))")
+        .update("h", "(def h (fn (x) (let ((u (ref-set! x ints))) x)))")
         .unwrap();
     let law = up
         .todo
@@ -573,7 +573,7 @@ fn shared_state_is_held_by_a_definition_evaluated_once_per_run() {
 fn an_implementation_holding_its_own_ref_is_told_to_move_it_inside() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(&format!(
-        "(def f (let ((r (ref 0))) (fn (x) (let ((u (ref-set! r x))) (ref-get r)))))\n{SAME_F}"
+        "(def f (let ((r (ref 0))) (fn (x) (let ((u (ref-set! x r))) (ref-get r)))))\n{SAME_F}"
     ))
     .unwrap();
     let reason = effectful_reason(&c, "f").expect("effectful");
@@ -626,7 +626,7 @@ fn shared_state_is_found_through_a_recursive_group_and_an_alias_chain() {
     assert!(d.message.contains("`counter`"), "{}", d.message);
     let d = define_err(
         &mut c,
-        "(law alias (fn (x) (let ((u (ref-set! ints3 x))) (eq x x))))",
+        "(law alias (fn (x) (let ((u (ref-set! x ints3))) (eq x x))))",
     );
     assert!(d.message.contains("`ints`"), "{}", d.message);
     // A pure recursive group is fine.

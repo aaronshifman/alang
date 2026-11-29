@@ -362,7 +362,7 @@ fn a_closed_row_is_opened_where_its_function_is_used() {
 #[test]
 fn a_non_value_s_evaluation_effects_belong_to_its_references() {
     let checked =
-        run("(def counter (ref 0))\n(def bump (fn () (ref-set! counter 1)))\n(def five 5)")
+        run("(def counter (ref 0))\n(def bump (fn () (ref-set! 1 counter)))\n(def five 5)")
             .unwrap();
     let get = |n: &str| checked.defs.iter().find(|d| d.name == n).unwrap();
     assert_eq!(get("counter").effects, Labels::ST);

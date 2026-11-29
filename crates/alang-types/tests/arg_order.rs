@@ -68,22 +68,22 @@ const ORDER: &[(&str, &str, &str)] = &[
     (
         "array-get",
         "subject-last",
-        "(forall (a) (-> (Array a) Int (! [st exn] a)))",
+        "(forall (a) (-> Int (Array a) (! [st exn] a)))",
     ),
     (
         "array-set!",
         "subject-last",
-        "(forall (a) (-> (Array a) Int a (! [st exn] Unit)))",
+        "(forall (a) (-> Int a (Array a) (! [st exn] Unit)))",
     ),
     (
         "array-push!",
         "subject-last",
-        "(forall (a) (-> (Array a) a (! [st] Unit)))",
+        "(forall (a) (-> a (Array a) (! [st] Unit)))",
     ),
     (
         "ref-set!",
         "subject-last",
-        "(forall (a) (-> (Ref a) a (! [st] Unit)))",
+        "(forall (a) (-> a (Ref a) (! [st] Unit)))",
     ),
     (
         "write-file",

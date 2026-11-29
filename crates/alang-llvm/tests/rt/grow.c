@@ -30,7 +30,7 @@ int main(void) {
     CHECK(x->len == 4 && x->cap == 4);
     fail_realloc = 1;
     if (!setjmp(ended)) {
-        rt_p_array_push(0, a, mk_int(1));
+        rt_p_array_push(0, mk_int(1), a);
         CHECK(!"array-push grew a full array without realloc");
     }
     fail_realloc = 0;

@@ -127,7 +127,7 @@ fn extruded_variables_print_as_free() {
     let v = val(
         &c,
         "(let ((r (ref (quote 0)))
-               (k (quote (fn (x) (splice (let ((u (ref-set! r (quote x)))) (quote x)))))))
+               (k (quote (fn (x) (splice (let ((u (ref-set! (quote x) r))) (quote x)))))))
            (quote ((splice k) (splice (ref-get r)))))",
     );
     assert!(v.starts_with("(quote ((fn (v%1) v%1) v%free"), "{v}");

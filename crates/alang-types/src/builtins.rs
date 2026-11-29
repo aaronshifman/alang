@@ -97,17 +97,17 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("array-length", "(forall (a) (-> (Array a) (! [st] Int)))"),
     (
         "array-get",
-        "(forall (a) (-> (Array a) Int (! [st exn] a)))",
+        "(forall (a) (-> Int (Array a) (! [st exn] a)))",
     ),
     (
         "array-set!",
-        "(forall (a) (-> (Array a) Int a (! [st exn] Unit)))",
+        "(forall (a) (-> Int a (Array a) (! [st exn] Unit)))",
     ),
-    ("array-push!", "(forall (a) (-> (Array a) a (! [st] Unit)))"),
+    ("array-push!", "(forall (a) (-> a (Array a) (! [st] Unit)))"),
     // Mutable references.
     ("ref", "(forall (a) (-> a (! [st] (Ref a))))"),
     ("ref-get", "(forall (a) (-> (Ref a) (! [st] a)))"),
-    ("ref-set!", "(forall (a) (-> (Ref a) a (! [st] Unit)))"),
+    ("ref-set!", "(forall (a) (-> a (Ref a) (! [st] Unit)))"),
     // IO and process control. IO is a yield point, so it can fault (`mutex.yield_while_locked`).
     // `print` writes the string as-is, no newline; `println` appends a trailing newline.
     ("print", "(-> String (! [io exn] Unit))"),

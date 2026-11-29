@@ -101,7 +101,7 @@ fn faults_match_the_interpreter() {
             false,
         ),
         (
-            "(def main (fn () (let ((x (array-get (array-new 1 0) 5))) unit)))",
+            "(def main (fn () (let ((x (array-get 5 (array-new 1 0)))) unit)))",
             "eval.index_out_of_bounds",
             false,
         ),
@@ -197,7 +197,7 @@ fn faults_match_the_interpreter() {
             true,
         ),
         (
-            "(def main (fn () (let ((a (array-new 3 0)) (u (array-set! a 2 -1)) (x (bytes-from-array a))) unit)))",
+            "(def main (fn () (let ((a (array-new 3 0)) (u (array-set! 2 -1 a)) (x (bytes-from-array a))) unit)))",
             "eval.bad_byte",
             true,
         ),
@@ -310,7 +310,7 @@ fn args_reach_the_program() {
         return;
     }
     let c = codebase(
-        "(def main (fn () (let ((a (args unit))) (println (string-append (array-get a 0) (array-get a 1))))))",
+        "(def main (fn () (let ((a (args unit))) (println (string-append (array-get 0 a) (array-get 1 a))))))",
     );
     assert_eq!(native(&c, &["x", "y"]).0, "xy\n");
 }
@@ -1151,7 +1151,7 @@ fn bytes_are_sendable_heap_values() {
            (a (array-new 3 b))\
            (v (println (show r)))\
            (w (println (show t)))\
-           (x (println (show (array-get a 2))))\
+           (x (println (show (array-get 2 a))))\
            (y (println (show (eq (Box #x\"00ff\") t)))))\
            unit)))",
     );

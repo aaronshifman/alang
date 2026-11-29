@@ -186,7 +186,7 @@ fn every_primitive() {
         run(floats, &[]).0,
         "0.30000000000000004\n-2.5\n1.0e21\ntrue\nfalse\ntrue\n4611686018427387903\n"
     );
-    let arr = "(def main (fn () (let ((a (array-new 2 \"x\")) (u (array-set! a 0 \"y\")) (w (array-push! a \"z\")) \
+    let arr = "(def main (fn () (let ((a (array-new 2 \"x\")) (u (array-set! 0 \"y\" a)) (w (array-push! \"z\" a)) \
         (r (ref a)) (v (println (show (ref-get r))))) unit)))";
     assert_eq!(run(arr, &[]).0, "(array \"y\" \"x\" \"z\")\n");
     assert_eq!(

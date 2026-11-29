@@ -169,7 +169,7 @@ fn type_of(src: &str, name: &str) -> String {
 #[test]
 fn landins_knot_diverges() {
     let f = "(def f (fn (xs) (match xs ((Nil) ((ref-get cell) xs)) ((Cons _ r) (f r)))))\n";
-    let knot = "(def knot (fn () (let ((u (ref-set! cell (fn (x) (f x))))) (f (Nil)))))";
+    let knot = "(def knot (fn () (let ((u (ref-set! (fn (x) (f x)) cell))) (f (Nil)))))";
     let cell = "(def cell : (Ref (-> (List Int) (! [st] Int))) (ref (fn (x) 0)))\n";
     assert_eq!(
         type_of(&format!("{LIST}{cell}{f}"), "f"),
@@ -178,10 +178,7 @@ fn landins_knot_diverges() {
     // `f` diverges, so it no longer fits the cell's [st] row: the knot cannot be tied.
     assert_eq!(
         errors(&format!("{LIST}{cell}{f}{knot}")),
-        pairs(&[(
-            "type.effect_mismatch",
-            "knot/body/fn-body/bind[0]/arg[1]/fn-body"
-        )])
+        pairs(&[("type.effect_mismatch", "knot/body/fn-body/bind[0]/arg[1]")])
     );
     // A cell whose row allows div takes `f`, and tying the knot diverges.
     let open = "(def cell : (Ref (-> (List Int) (! [st div] Int))) (ref (fn (x) 0)))\n";
@@ -194,7 +191,7 @@ fn landins_knot_diverges() {
 fn reading_first_order_values_from_the_heap_is_total() {
     let src = format!(
         "{LIST}(def get (fn (r) (+ 1 (ref-get r))))\n\
-         (def at (fn (a) (match (array-get a 0) ((Nil) 0) ((Cons x _) (+ x 1)))))"
+         (def at (fn (a) (match (array-get 0 a) ((Nil) 0) ((Cons x _) (+ x 1)))))"
     );
     assert_eq!(
         types(&src),
@@ -207,7 +204,7 @@ fn reading_first_order_values_from_the_heap_is_total() {
 
 #[test]
 fn reading_functions_or_unknown_values_from_the_heap_diverges() {
-    let src = "(def call (fn (a) ((array-get a 0) 1)))\n\
+    let src = "(def call (fn (a) ((array-get 0 a) 1)))\n\
          (def get (fn (r) (ref-get r)))\n\
          (def take (fn (c) (recv c)))\n\
          (def apply (fn (g x) (g x)))\n\

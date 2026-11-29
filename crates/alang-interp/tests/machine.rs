@@ -114,7 +114,7 @@ fn gadt_eval_runs() {
 
 #[test]
 fn cafs_are_computed_once() {
-    let defs = "(def r (ref 0))\n(def bump (fn () (let ((u (ref-set! r (+ (ref-get r) 1)))) (ref-get r))))";
+    let defs = "(def r (ref 0))\n(def bump (fn () (let ((u (ref-set! (+ (ref-get r) 1) r))) (ref-get r))))";
     assert_eq!(
         val(defs, "(let ((a (bump)) (b (bump))) (+ (* a 10) b))"),
         "12"
@@ -145,7 +145,7 @@ fn faults_name_their_definition() {
     assert_eq!(fault("", "(panic \"no\")").message, "no");
     assert_eq!(fault("", "(panic \"no\")").code, "eval.panic");
     assert_eq!(
-        fault("", "(array-get (array-new 1 0) 5)").code,
+        fault("", "(array-get 5 (array-new 1 0))").code,
         "eval.index_out_of_bounds"
     );
     assert_eq!(
@@ -200,12 +200,12 @@ fn primitives() {
     assert_eq!(
         val(
             "",
-            "(let ((a (array-new 2 0)) (u (array-set! a 1 5)) (w (array-push! a 7))) a)"
+            "(let ((a (array-new 2 0)) (u (array-set! 1 5 a)) (w (array-push! 7 a))) a)"
         ),
         "(array 0 5 7)"
     );
     assert_eq!(
-        val("", "(let ((r (ref 1)) (u (ref-set! r 2))) (ref-get r))"),
+        val("", "(let ((r (ref 1)) (u (ref-set! 2 r))) (ref-get r))"),
         "2"
     );
     assert_eq!(val("", "(compare \"abc\" \"abd\")"), "-1");
@@ -240,7 +240,7 @@ fn allocation_is_capped() {
         max_alloc: 4,
         ..big()
     };
-    let push = "(let ((a (array-new 4 0))) (array-push! a 1))";
+    let push = "(let ((a (array-new 4 0))) (array-push! 1 a))";
     assert_eq!(
         run_with("", push, &small).0.unwrap_err().code,
         "eval.out_of_memory"
@@ -311,12 +311,12 @@ fn memory_is_reclaimed() {
     assert_eq!(
         val(
             defs,
-            "(let ((a (array-new 3 \"x\")) (u (array-set! a 1 \"y\")) (w (array-push! a \"z\"))) (array-get a 1))"
+            "(let ((a (array-new 3 \"x\")) (u (array-set! 1 \"y\" a)) (w (array-push! \"z\" a))) (array-get 1 a))"
         ),
         "\"y\""
     );
     assert_eq!(
-        val(defs, "(let ((u (ref-set! r \"next\"))) (ref-get r))"),
+        val(defs, "(let ((u (ref-set! \"next\" r))) (ref-get r))"),
         "\"next\""
     );
     // Partial applications, closures capturing closures, and unused match binders.

@@ -1045,14 +1045,14 @@ fn unknown_std_names_are_hinted() {
         ds[0].hint.clone().unwrap_or_default()
     };
     let want = "std has `lib.std.string.split`: add `(use std.string)` and write `split`";
-    let bad = "(def g (fn (s) (string-split s \",\")))";
+    let bad = "(def g (fn (s) (string-split \",\" s)))";
     assert_eq!(hint("define", json!({"source": bad})), want);
     assert_eq!(
-        hint("typeof", json!({"expr": "(string-split \"a,b\" \",\")"})),
+        hint("typeof", json!({"expr": "(string-split \",\" \"a,b\")"})),
         want
     );
     assert_eq!(
-        hint("eval", json!({"expr": "(string-split \"a,b\" \",\")"})),
+        hint("eval", json!({"expr": "(string-split \",\" \"a,b\")"})),
         want
     );
     call(
@@ -1071,7 +1071,7 @@ fn unknown_std_names_are_hinted() {
                 (prop p (fn () (eq (g \"a\") (string-split \"a\" \",\")))))";
     assert_eq!(hint("define", json!({"source": spec})), want);
     // A debug session's expression, and a probe in one.
-    let expr = "(string-split \"a,b\" \",\")";
+    let expr = "(string-split \",\" \"a,b\")";
     assert_eq!(hint("debug_start", json!({"expr": expr})), want);
     let r = call("debug_start", json!({"expr": "(g \"a,b\")"}))
         .unwrap_or_else(|ds| panic!("debug_start: {ds:#?}"));
@@ -1200,21 +1200,39 @@ fn std_argument_order_matches_s1() {
         }
     }
     let c = image();
+    let mut matched = vec![false; ORDER.len()];
     for t in exported_terms(&c) {
         let short = rel(&t.name);
         let leaf = short.rsplit('.').next().unwrap();
+        let row = ORDER.iter().position(|(n, _, _)| *n == short);
+        if let Some(i) = row {
+            matched[i] = true;
+        }
         let Some(ps) = def_params(&srcs, leaf) else {
+            // No `(fn (` in its own form: a value, unless the table has a row for it.
+            if row.is_some() {
+                problems.push(format!(
+                    "{short}: has a row, but cannot read its parameters"
+                ));
+            }
             continue;
         };
         if ps.split_whitespace().count() < 2 {
             continue;
         }
-        match ORDER.iter().find(|(n, _, _)| *n == short) {
+        match row.map(|i| ORDER[i]) {
             None => problems.push(format!("{short} ({ps}): no row; decide its order")),
-            Some((_, _, want)) if *want != ps => {
+            Some((_, _, want)) if want != ps => {
                 problems.push(format!("{short}: takes ({ps}), the S1 table says ({want})"))
             }
             Some(_) => {}
+        }
+    }
+    for ((n, _, _), m) in ORDER.iter().zip(&matched) {
+        if !m {
+            problems.push(format!(
+                "{n}: a row for a std function that does not exist or is not exported"
+            ));
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));

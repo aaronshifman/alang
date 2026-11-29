@@ -32,15 +32,17 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 
 ### Upgrading
 
-The current image format is 5 (S1: every builtin and std function takes the value it works on
-last; std 0.4.0). An image of format 4 or older is refused with `store.needs_rewrite`: its code
-calls builtins and std in the old argument order, and there is no automatic migration. Export it
-with the alang that made it (`alang export --codebase OLD DIR`), edit the sources to the new order
-(`(take n xs)`, `(map-put k v m)`, `(send v ch)`, `(write-file text path)`), change the first line
-of `DIR/.alang-export` to `alang-export 2`, then `alang import --codebase NEW DIR` into a new
-image. An export tree from before S1 is refused the same way, with `import.needs_rewrite`.
-`alang migrate OLD NEW` copies a format-5 image into a new file in the current format, leaving the
-old file untouched; a later format will use it to bring images forward.
+The current image format is 5 (S1: every builtin and std function takes the value it works on last,
+except math and comparison operators and symmetric combiners; std 0.4.0). An image of format 4 or
+older is refused with `store.needs_rewrite`: its code calls builtins and std in the old argument
+order, and there is no automatic migration. Export it with the alang that made it
+(`alang export --codebase OLD DIR`), edit the sources to the new order (`(take n xs)`,
+`(map-put k v m)`, `(send v ch)`, `(write-file text path)`), change the first line of
+`DIR/.alang-export` to `alang-export 2`, then `alang import --codebase NEW DIR` into a new image. An
+export tree from before S1 is refused likewise, with `import.needs_rewrite`. `alang migrate OLD NEW`
+copies a format-5 image into a new file in the current format, leaving the old file untouched; it
+still refuses an image with `store.prelude_conflict` when a current name is now a builtin or prelude
+name. A later format will use it to bring images forward.
 
 ## Using it from Claude Code
 

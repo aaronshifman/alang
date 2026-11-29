@@ -1551,7 +1551,7 @@ mod tests {
             ds.into_iter().next().unwrap()
         };
         let split = one("lib.std.string.split", "std.string", "split");
-        let d = err("(def f (fn (s) (string-split s \",\")))");
+        let d = err("(def f (fn (s) (string-split \",\" s)))");
         assert_eq!(d.code, "resolve.unknown_var");
         assert_eq!(d.hint, Some(split.clone()));
         assert_eq!(
@@ -1559,7 +1559,7 @@ mod tests {
             Some(one("lib.std.list.length", "std.list", "length"))
         );
         assert_eq!(
-            err("(def f (fn (s) (strng.split s \",\")))").hint,
+            err("(def f (fn (s) (strng.split \",\" s)))").hint,
             Some(split.clone())
         );
         // No std candidate, or a better one elsewhere: the checker's hint, exactly.

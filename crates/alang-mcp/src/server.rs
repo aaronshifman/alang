@@ -504,6 +504,9 @@ pub async fn serve_worker(worker: Worker) -> Result<(), Box<dyn std::error::Erro
 mod tests {
     use super::*;
 
+    /// Task 0's measurement (Execution notes).
+    const INSTRUCTIONS_LINES_BEFORE_S1: usize = 65;
+
     #[test]
     fn the_router_lists_every_tool() {
         let dir = std::env::temp_dir().join(format!("alang-mcp-server-{}", std::process::id()));
@@ -551,6 +554,8 @@ mod tests {
             "serve l handler",
             "get client url-string",
             "request client",
+            "shift-left (wraps like *)",
+            "bytes-slice (start, end exclusive)",
         ] {
             assert!(!INSTRUCTIONS.contains(stale), "{stale}");
         }
@@ -563,12 +568,12 @@ mod tests {
             "(bytes-slice start end b)",
             "(shift-left k x)",
             "(text, then path)",
+            "(take n xs)",
+            "(map-put k v m)",
         ] {
             assert!(INSTRUCTIONS.contains(want), "{want} missing");
         }
     }
-    /// Task 0's measurement (Execution notes).
-    const INSTRUCTIONS_LINES_BEFORE_S1: usize = 65;
 
     #[test]
     fn instructions_mention_networking() {

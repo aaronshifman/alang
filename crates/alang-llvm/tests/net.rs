@@ -218,7 +218,7 @@ const ECHO: &str = "\
 (def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))\n\
 (def count-all (fn (c n) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok n) (count-all c (+ n (bytes-length b))))))))\n\
 (def err-of (fn (r) (match r ((Ok x) \"ok\") ((Err e) (show e)))))\n\
-(def count-last (fn (c n x) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) (Ok (Pair n x)) (count-last c (+ n k) (bytes-get b (- k 1)))))))))\n\
+(def count-last (fn (c n x) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) (Ok (Pair n x)) (count-last c (+ n k) (bytes-get (- k 1) b))))))))\n\
 (def wloop (fn (c b) (match (tcp-write c b) ((Ok u) (wloop c b)) ((Err e) (show e)))))\n\
 (def dbl (fn (b n) (if (eq n 0) b (dbl (bytes-append b b) (- n 1)))))\n\
 (def serve-n (fn (l n) (if (eq n 0) unit (let ((u (echo-one l))) (serve-n l (- n 1))))))\n\
@@ -692,7 +692,7 @@ fn cancelling_a_parked_write_leaves_the_conn_usable() {
 /// a 1 ms sleep after each, checking each read against the next slice of what it expects;
 /// `retry-write` retries until it isn't Busy, yielding (`sleep 0`) between tries.
 const WRITERS: &str = "\
-(def slow-check (fn (c exp n) (match (tcp-read c 65536) ((Err e) -2) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) n (if (> (+ n k) (bytes-length exp)) -1 (if (eq b (bytes-slice exp n (+ n k))) (let ((u (sleep 1))) (slow-check c exp (+ n k))) -1))))))))\n\
+(def slow-check (fn (c exp n) (match (tcp-read c 65536) ((Err e) -2) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) n (if (> (+ n k) (bytes-length exp)) -1 (if (eq b (bytes-slice n (+ n k) exp)) (let ((u (sleep 1))) (slow-check c exp (+ n k))) -1))))))))\n\
 (def retry-write (fn (c b k) (match (tcp-write c b) ((Ok u) (Pair k \"ok\")) ((Err (Busy)) (let ((u (sleep 0))) (retry-write c b (+ k 1)))) ((Err e) (Pair k (show e))))))\n";
 
 /// A write holds its Conn's write slot from its start until it returns (plan A14, refined at

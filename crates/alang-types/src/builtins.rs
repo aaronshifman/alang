@@ -74,16 +74,16 @@ pub const BUILTINS: &[(&str, &str)] = &[
     // and `substring` fault on a non-boundary offset, `int->char` on a non-scalar value.
     ("string-append", "(-> String String (! [] String))"),
     ("string-length", "(-> String (! [] Int))"),
-    ("string-char-at", "(-> String Int (! [exn] Char))"),
-    ("substring", "(-> String Int Int (! [exn] String))"),
+    ("string-char-at", "(-> Int String (! [exn] Char))"),
+    ("substring", "(-> Int Int String (! [exn] String))"),
     ("char->int", "(-> Char (! [] Int))"),
     ("int->char", "(-> Int (! [exn] Char))"),
     ("char->string", "(-> Char (! [] String))"),
     // Bytes (B1): immutable byte strings. Indices fault out of range; `bytes-slice` is start to
     // end exclusive; bytes-from-array faults on an element outside 0..=255 (`eval.bad_byte`).
     ("bytes-length", "(-> Bytes (! [] Int))"),
-    ("bytes-get", "(-> Bytes Int (! [exn] Int))"),
-    ("bytes-slice", "(-> Bytes Int Int (! [exn] Bytes))"),
+    ("bytes-get", "(-> Int Bytes (! [exn] Int))"),
+    ("bytes-slice", "(-> Int Int Bytes (! [exn] Bytes))"),
     ("bytes-append", "(-> Bytes Bytes (! [] Bytes))"),
     ("string->bytes", "(-> String (! [] Bytes))"),
     ("bytes->string", "(-> Bytes (! [] (Option String)))"),

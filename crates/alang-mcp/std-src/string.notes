@@ -8,7 +8,7 @@ The Unicode scalar values of s, in order: (length (chars s)) is the char count, 
 (split s sep) cuts at every non-overlapping occurrence of sep, left to right, and keeps empty fields: (split "a,,b" ",") is ("a" "" "b"), (split "" ",") is (""), (split "aaa" "aa") is ("" "a"). sep "" gives (Cons s (Nil)). (join (split s sep) sep) is s for every s and sep. Its row has exn only because it uses chars; it never fails.
 
 == string.string-find
-Returns a byte offset (like string-length, string-char-at and substring), not a char index: (string-find "héllo" "l") is (Some 3). The offset is always a char boundary, so (substring s i (+ i (string-length needle))) is safe.
+Returns a byte offset (like string-length, string-char-at and substring), not a char index: (string-find "héllo" "l") is (Some 3). The offset is always a char boundary, so (substring i (+ i (string-length needle)) s) is safe.
 
 == string.lines
 Splits on \n and drops one trailing \r from each line (so \r\n files work). A final \n adds no empty line: (lines "a\n") is ("a"), (lines "") is Nil, (lines "\n") is (""). (lines (unlines xs)) is xs when no element contains \n or ends with \r.

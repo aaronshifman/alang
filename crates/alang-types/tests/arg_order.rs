@@ -46,18 +46,18 @@ const ORDER: &[(&str, &str, &str)] = &[
     (
         "string-char-at",
         "subject-last",
-        "(-> String Int (! [exn] Char))",
+        "(-> Int String (! [exn] Char))",
     ),
     (
         "substring",
         "subject-last",
-        "(-> String Int Int (! [exn] String))",
+        "(-> Int Int String (! [exn] String))",
     ),
-    ("bytes-get", "subject-last", "(-> Bytes Int (! [exn] Int))"),
+    ("bytes-get", "subject-last", "(-> Int Bytes (! [exn] Int))"),
     (
         "bytes-slice",
         "subject-last",
-        "(-> Bytes Int Int (! [exn] Bytes))",
+        "(-> Int Int Bytes (! [exn] Bytes))",
     ),
     ("bytes-append", "exempt", "(-> Bytes Bytes (! [] Bytes))"),
     (

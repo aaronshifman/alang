@@ -12,11 +12,11 @@
 (def internal.codes (fn () (range 0 128)))
 
 ; Whether c is one of the characters of s.
-(def internal.in? (fn (c s) (any (fn (i) (eq (string-char-at s i) c)) (range 0 (string-length s)))))
+(def internal.in? (fn (c s) (any (fn (i) (eq (string-char-at i s) c)) (range 0 (string-length s)))))
 ; The character of `to` at c's index in `from`, or c when `from` does not have it.
 (def internal.translate (fn (c from to)
-  (match (find (fn (i) (eq (string-char-at from i) c)) (range 0 (string-length from)))
-    ((Some i) (string-char-at to i))
+  (match (find (fn (i) (eq (string-char-at i from) c)) (range 0 (string-length from)))
+    ((Some i) (string-char-at i to))
     ((None) c))))
 
 (spec is-digit : (-> Char (! [] Bool))

@@ -2851,14 +2851,14 @@ W rt_p_string_append(int32_t fid, W a, W b) {
     return (W)(intptr_t)s;
 }
 W rt_p_string_length(int32_t fid, W a) { return mk_int(want_str(fid, a)->len); }
-W rt_p_string_char_at(int32_t fid, W a, W i) {
+W rt_p_string_char_at(int32_t fid, W i, W a) {
     Str *s = want_str(fid, a);
     int64_t k = want_int(fid, i);
     if (k < 0 || k >= s->len || !is_boundary(s, k))
         rt_fault(fid, "eval.string_index", "%lld is not the start of a character in a string of %lld bytes", (long long)k, (long long)s->len);
     return mk_char(decode_at(s, k));
 }
-W rt_p_substring(int32_t fid, W a, W i, W j) {
+W rt_p_substring(int32_t fid, W i, W j, W a) {
     Str *s = want_str(fid, a);
     int64_t x = want_int(fid, i), y = want_int(fid, j);
     if (!is_boundary(s, x) || !is_boundary(s, y) || x > y)
@@ -2980,11 +2980,11 @@ static int valid_utf8(const unsigned char *b, size_t n) {
     return 1;
 }
 W rt_p_bytes_length(int32_t fid, W a) { return mk_int(want_bytes(fid, a)->len); }
-W rt_p_bytes_get(int32_t fid, W a, W i) {
+W rt_p_bytes_get(int32_t fid, W i, W a) {
     Byt *x = want_bytes(fid, a);
     return mk_int(x->b[index_in(fid, x->len, want_int(fid, i))]);
 }
-W rt_p_bytes_slice(int32_t fid, W a, W i, W j) {
+W rt_p_bytes_slice(int32_t fid, W i, W j, W a) {
     Byt *s = want_bytes(fid, a);
     int64_t x = want_int(fid, i), y = want_int(fid, j);
     if (x < 0 || y > s->len || x > y)

@@ -96,12 +96,12 @@
     (if (starts-with s "[")
         (match (string-find s "]")
           ((None) (None))
-          ((Some i) (if (starts-with (substring s (+ i 1) n) ":")
-                        (make (substring s 1 i) (substring s (+ i 2) n))
+          ((Some i) (if (starts-with (substring (+ i 1) n s) ":")
+                        (make (substring 1 i s) (substring (+ i 2) n s))
                         (None))))
         (match (string-find s ":")
           ((None) (None))
-          ((Some i) (make (substring s 0 i) (substring s (+ i 1) n))))))))
+          ((Some i) (make (substring 0 i s) (substring (+ i 1) n s))))))))
 
 ; ---------------------------------------------------------------- byte splitting
 
@@ -121,14 +121,14 @@
     (Nil)))))))))))))))
 (def internal.find-from (fn (b d i) (let ((j (+ i (bytes-length d))))
   (if (> j (bytes-length b)) (None)
-    (if (eq (bytes-slice b i j) d) (Some i) (internal.find-from b d (+ i 1)))))))
+    (if (eq (bytes-slice i j b) d) (Some i) (internal.find-from b d (+ i 1)))))))
 (assume-total internal.find-from)
 ; total: each call either returns or recurses with i + 1, and it returns once i + |d| > |b|; so
 ; it makes at most |b| - |d| - i + 2 calls (one when i is already past the end).
 
 ; Model: the first offset of range i .. |b| - |d| where d occurs.
 (def internal.find-model (fn (b d i) (let ((k (bytes-length d)))
-  (find (fn (j) (eq (bytes-slice b j (+ j k)) d)) (range i (+ 1 (- (bytes-length b) k)))))))
+  (find (fn (j) (eq (bytes-slice j (+ j k) b) d)) (range i (+ 1 (- (bytes-length b) k)))))))
 ; Bytes from generated Ints over a small alphabet: \n, \r, a and 0xff, so the delimiters come up.
 (def internal.sym (fn (n) (let ((k (internal.below n 4)))
   (if (eq k 0) #x"0a" (if (eq k 1) #x"0d" (if (eq k 2) #x"61" #x"ff"))))))
@@ -138,15 +138,15 @@
   (if (eq k 0) #x"0d" (if (eq k 1) #x"61" #x"ff"))))) #x"" ns)))
 ; b without one trailing \r.
 (def internal.drop-cr (fn (b) (let ((n (bytes-length b)))
-  (if (eq n 0) b (if (eq (bytes-get b (- n 1)) 13) (bytes-slice b 0 (- n 1)) b)))))
+  (if (eq n 0) b (if (eq (bytes-get (- n 1) b) 13) (bytes-slice 0 (- n 1) b) b)))))
 
 (spec split-line : (-> Bytes (! [exn] (Option (Pair Bytes Bytes))))
   (prop model (fn (ns) (let ((b (internal.sample ns)))
     (eq (split-line b)
         (match (internal.find-model b #x"0a" 0)
           ((None) (None))
-          ((Some i) (Some (Pair (internal.drop-cr (bytes-slice b 0 i))
-                                (bytes-slice b (+ i 1) (bytes-length b))))))))))
+          ((Some i) (Some (Pair (internal.drop-cr (bytes-slice 0 i b))
+                                (bytes-slice (+ i 1) (bytes-length b) b)))))))))
   (prop planted (fn (ns ms) (let ((l (internal.sample-no-nl ns)) (r (internal.sample ms)))
     (eq (split-line (bytes-append l (bytes-append #x"0a" r))) (Some (Pair (internal.drop-cr l) r))))))
   (prop crlf (fn (ns ms) (let ((l (internal.sample-no-nl ns)) (r (internal.sample ms)))
@@ -159,8 +159,8 @@
     (Cons (Pair #x"0a0a" (Some (Pair #x"" #x"0a"))) (Cons (Pair #x"0d" (None)) (Nil))))))))))))))
 (def split-line (fn (b) (match (internal.find-from b #x"0a" 0)
   ((None) (None))
-  ((Some i) (let ((e (if (> i 0) (if (eq (bytes-get b (- i 1)) 13) (- i 1) i) i)))
-    (Some (Pair (bytes-slice b 0 e) (bytes-slice b (+ i 1) (bytes-length b)))))))))
+  ((Some i) (let ((e (if (> i 0) (if (eq (bytes-get (- i 1) b) 13) (- i 1) i) i)))
+    (Some (Pair (bytes-slice 0 e b) (bytes-slice (+ i 1) (bytes-length b) b))))))))
 
 (spec take-exact : (-> Bytes Int (! [exn] (Option (Pair Bytes Bytes))))
   (prop append (fn (a b) (eq (take-exact (bytes-append a b) (bytes-length a)) (Some (Pair a b)))))
@@ -177,7 +177,7 @@
     (Cons (Pair (Pair #x"6162" 3) (None)) (Nil))))))))))))
 (def take-exact (fn (b n) (let ((k (bytes-length b)))
   (if (< n 0) (None)
-    (if (> n k) (None) (Some (Pair (bytes-slice b 0 n) (bytes-slice b n k))))))))
+    (if (> n k) (None) (Some (Pair (bytes-slice 0 n b) (bytes-slice n k b))))))))
 
 (spec split-until : (-> Bytes Bytes (! [exn] (Option (Pair Bytes Bytes))))
   (prop model (fn (ns ms) (let ((b (internal.sample ns)) (d (internal.sample ms)))
@@ -185,7 +185,7 @@
         (if (eq (bytes-length d) 0) (None)
           (match (internal.find-model b d 0)
             ((None) (None))
-            ((Some i) (Some (Pair (bytes-slice b 0 i) (bytes-slice b (+ i (bytes-length d)) (bytes-length b)))))))))))
+            ((Some i) (Some (Pair (bytes-slice 0 i b) (bytes-slice (+ i (bytes-length d)) (bytes-length b) b))))))))))
   (prop planted (fn (ns m ms) (let ((d (bytes-append (internal.sym m) #x"0a")) (a (internal.sample-no-nl ns))
                                     (c (internal.sample ms)))
     (eq (split-until (bytes-append a (bytes-append d c)) d) (Some (Pair a c))))))
@@ -202,7 +202,7 @@
   (if (eq k 0) (None)
     (match (internal.find-from b d 0)
       ((None) (None))
-      ((Some i) (Some (Pair (bytes-slice b 0 i) (bytes-slice b (+ i k) (bytes-length b))))))))))
+      ((Some i) (Some (Pair (bytes-slice 0 i b) (bytes-slice (+ i k) (bytes-length b) b)))))))))
 
 ; ---------------------------------------------------------------- chunk independence
 
@@ -264,8 +264,8 @@
     (Cons (Pair (Pair #x"61620d0a63" (Pair 4611686018427387903 0)) (Some (Ok (Pair #x"6162" #x"63")))) (Nil))))))))))))))))))
 (def internal.line-cut (fn (b m i) (if (< m 0) (Some (Err unit))
   (match (internal.find-from b #x"0a" i)
-    ((Some j) (let ((e (if (if (> j 0) (eq (bytes-get b (- j 1)) 13) false) (- j 1) j)))
-      (if (<= e m) (Some (Ok (Pair (bytes-slice b 0 e) (bytes-slice b (+ j 1) (bytes-length b))))) (Some (Err unit)))))
+    ((Some j) (let ((e (if (if (> j 0) (eq (bytes-get (- j 1) b) 13) false) (- j 1) j)))
+      (if (<= e m) (Some (Ok (Pair (bytes-slice 0 e b) (bytes-slice (+ j 1) (bytes-length b) b)))) (Some (Err unit)))))
     ((None) (if (> (- (bytes-length b) 1) m) (Some (Err unit)) (None)))))))
 
 ; A piece is the bytes before the first occurrence of d (non-empty). Without one, the piece is
@@ -303,7 +303,7 @@
 (def internal.until-cut (fn (b d m i) (let ((k (bytes-length d)))
   (if (< m 0) (Some (Err unit))
     (match (internal.find-from b d i)
-      ((Some j) (if (<= j m) (Some (Ok (Pair (bytes-slice b 0 j) (bytes-slice b (+ j k) (bytes-length b))))) (Some (Err unit))))
+      ((Some j) (if (<= j m) (Some (Ok (Pair (bytes-slice 0 j b) (bytes-slice (+ j k) (bytes-length b) b)))) (Some (Err unit))))
       ((None) (if (>= (- (bytes-length b) k) m) (Some (Err unit)) (None))))))))
 
 ; Every piece cut takes off b, in order, stopping after a too-long one, and what is left.

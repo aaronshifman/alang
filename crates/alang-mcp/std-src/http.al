@@ -62,7 +62,7 @@
 ; 8859-1), so the bytes of a header always have a text.
 (def internal.decode (fn (b) (match (bytes->string b)
   ((Some s) s)
-  ((None) (from-chars (map (fn (j) (int->char (bytes-get b j))) (range 0 (bytes-length b))))))))
+  ((None) (from-chars (map (fn (j) (int->char (bytes-get j b))) (range 0 (bytes-length b))))))))
 
 (spec internal.before : (-> String String (! [exn] String))
   (prop prefix (fn (a b) (let ((x (replace a "#" ""))) (eq (internal.before (string-append x (string-append "#" b)) "#") x))))
@@ -70,7 +70,7 @@
     (Cons (Pair (Pair "a#b#c" "#") "a") (Cons (Pair (Pair "abc" "#") "abc") (Cons (Pair (Pair "" "#") "")
     (Cons (Pair (Pair "#a" "#") "") (Cons (Pair (Pair "a::b" "::") "a") (Nil))))))))))
 ; s up to the first sep (all of s without one).
-(def internal.before (fn (s sep) (match (string-find s sep) ((Some i) (substring s 0 i)) ((None) s))))
+(def internal.before (fn (s sep) (match (string-find s sep) ((Some i) (substring 0 i s)) ((None) s))))
 
 ; s with ASCII letters raised (for header-get's properties).
 (def internal.upper (fn (s) (from-chars (map to-upper (chars s)))))
@@ -112,7 +112,7 @@
 
 ; path?query text as (Pair path query).
 (def internal.split-target (fn (pq) (match (string-find pq "?")
-  ((Some i) (Pair (substring pq 0 i) (substring pq (+ i 1) (string-length pq))))
+  ((Some i) (Pair (substring 0 i pq) (substring (+ i 1) (string-length pq) pq)))
   ((None) (Pair pq "")))))
 
 ; host[:port] as (Pair host port), by addr-parse's rules: port 80 when there is none; no
@@ -128,19 +128,19 @@
     (let ((s (url-show u)))
       (all (fn (x) x) (Cons (eq (url-parse s) (Ok u))
                       (Cons (eq (url-parse (string-append s (string-append "#" f))) (Ok u))
-                      (Cons (eq (url-parse (string-append "HtTp" (substring s 4 (string-length s)))) (Ok u)) (Nil)))))))))
+                      (Cons (eq (url-parse (string-append "HtTp" (substring 4 (string-length s) s))) (Ok u)) (Nil)))))))))
   (prop examples (fn () (internal.url-parse-examples url-parse))))
 (def url-parse (fn (s) (internal.parse-absolute (internal.before s "#"))))
 ; t, an absolute URL without its fragment, as url-parse reads it.
 (def internal.parse-absolute (fn (t) (match (string-find t "://")
   ((None) (Err (BadUrl)))
-  ((Some i) (let ((scheme (internal.lower (substring t 0 i))) (rest (substring t (+ i 3) (string-length t))))
+  ((Some i) (let ((scheme (internal.lower (substring 0 i t))) (rest (substring (+ i 3) (string-length t) t)))
     (if (eq scheme "https") (Err (UnsupportedScheme))
       (if (eq scheme "http")
         (let ((a (internal.before (internal.before rest "/") "?")))
-          (match (internal.authority (if (ends-with a ":") (substring a 0 (- (string-length a) 1)) a))
+          (match (internal.authority (if (ends-with a ":") (substring 0 (- (string-length a) 1) a) a))
             ((None) (Err (BadUrl)))
-            ((Some (Pair h p)) (match (internal.split-target (substring rest (string-length a) (string-length rest)))
+            ((Some (Pair h p)) (match (internal.split-target (substring (string-length a) (string-length rest) rest))
               ((Pair path q) (internal.make-url h p (if (eq path "") "/" path) q))))))
         (Err (BadUrl)))))))))
 
@@ -152,7 +152,7 @@
 ; Whether r starts with a scheme: a letter, then letters, digits, + - or ., then a ':'.
 (def internal.has-scheme (fn (r) (match (string-find r ":")
   ((None) false)
-  ((Some i) (match (chars (substring r 0 i))
+  ((Some i) (match (chars (substring 0 i r))
     ((Cons c cs) (if (is-alpha c)
                      (all (fn (d) (if (is-alpha d) true (if (is-digit d) true (if (eq d #\+) true (if (eq d #\-) true (eq d #\.))))))
                           cs)
@@ -188,7 +188,7 @@
   (if (internal.has-scheme r) (result-map internal.normalized (url-parse r))
     (if (starts-with r "//") (result-map internal.normalized (url-parse (string-append "http:" r)))
       (if (eq r "") (Ok base)
-        (if (starts-with r "?") (internal.make-url h p bpath (substring r 1 (string-length r)))
+        (if (starts-with r "?") (internal.make-url h p bpath (substring 1 (string-length r) r))
           (let ((abs (starts-with r "/")))
             (match (internal.split-target r)
               ((Pair path q) (internal.make-url h p (internal.remove-dots (if abs path (internal.merge bpath path))) q))))))))))))
@@ -220,7 +220,7 @@
       (let ((s (url-show u)))
         (all (fn (x) x)
           (Cons (eq (resolve b s) (Ok u))
-          (Cons (eq (resolve b (string-append "//" (substring s 7 (string-length s)))) (Ok u))
+          (Cons (eq (resolve b (string-append "//" (substring 7 (string-length s) s))) (Ok u))
           (Cons (eq (resolve b (internal.target path qq)) (Ok (HttpUrl bh bp path qq)))
           (Cons (eq (resolve b (string-append "?" qq)) (Ok (HttpUrl bh bp bpath qq)))
           (Cons (eq (resolve b "") (Ok b))
@@ -346,12 +346,12 @@
 (spec print-request : (-> Request (! [exn] Bytes))
   (prop body-last (fn (m n ps q hs b) (let ((x (print-request (HttpRequest "PATCH" (internal.as-url m n ps q) hs b))))
     (let ((k (bytes-length x)) (j (bytes-length b)))
-      (if (>= k j) (eq (bytes-slice x (- k j) k) b) false)))))
+      (if (>= k j) (eq (bytes-slice (- k j) k x) b) false)))))
   (prop examples (fn () (all (fn (p) (match p ((Pair r t) (eq (print-request r) (string->bytes t))))) (internal.request-examples)))))
 (spec internal.request-lines : (-> Request (! [exn] (List String)))
   (prop examples (fn () (all (fn (p) (match p ((Pair r t) (match r ((HttpRequest _ _ _ b)
     (eq (string->bytes (string-append (join (internal.request-lines r) "\r\n") "\r\n\r\n"))
-        (let ((x (string->bytes t))) (bytes-slice x 0 (- (bytes-length x) (bytes-length b))))))))))
+        (let ((x (string->bytes t))) (bytes-slice 0 (- (bytes-length x) (bytes-length b)) x))))))))
     (internal.request-examples)))))
 ; The request line, then each header line, as print-request prints them (without the CRLFs).
 (def internal.request-lines (fn (r) (match r ((HttpRequest m u hs body) (match u ((HttpUrl h p path q)
@@ -435,9 +435,9 @@
 
 ; Whether b's CR and LF bytes come only as CRLF pairs.
 (def internal.crlf-only (fn (b) (let ((n (bytes-length b)))
-  (all (fn (i) (let ((k (bytes-get b i)))
-                 (if (eq k 13) (if (< (+ i 1) n) (eq (bytes-get b (+ i 1)) 10) false)
-                   (if (eq k 10) (if (> i 0) (eq (bytes-get b (- i 1)) 13) false) true))))
+  (all (fn (i) (let ((k (bytes-get i b)))
+                 (if (eq k 13) (if (< (+ i 1) n) (eq (bytes-get (+ i 1) b) 10) false)
+                   (if (eq k 10) (if (> i 0) (eq (bytes-get (- i 1) b) 13) false) true))))
        (range 0 n)))))
 ; A char to inject into a method or header name (not a tchar), or into a value.
 (def internal.bad-name-char (fn (n) (int->char (match (nth (Cons 13 (Cons 10 (Cons 0 (Cons 32 (Cons 58 (Cons 40 (Cons 34 (Cons 127 (Cons 233 (Cons 9 (Nil))))))))))) (internal.below n 10))
@@ -539,7 +539,7 @@
   (if (eq k 0) #x"0a" (if (eq k 1) #x"0d" (if (eq k 2) #x"3a" #x"61")))))) #x"" ns)))
 
 ; Model: the first offset of i .. |b| - 1 that holds x.
-(def internal.index-model (fn (b x i) (find (fn (j) (eq (bytes-get b j) x)) (range i (bytes-length b)))))
+(def internal.index-model (fn (b x i) (find (fn (j) (eq (bytes-get j b) x)) (range i (bytes-length b)))))
 
 (spec internal.index-from : (-> Bytes Int Int (! [exn] (Option Int)))
   (prop model (fn (ns x k) (let ((b (internal.sample ns)) (c (if (eq (internal.below x 2) 0) 10 58)))
@@ -550,14 +550,14 @@
     (Cons (Pair (Pair #x"610a0a" (Pair 10 0)) (Some 1)) (Cons (Pair (Pair #x"610a0a" (Pair 10 2)) (Some 2))
     (Cons (Pair (Pair #x"610a0a" (Pair 10 3)) (None)) (Cons (Pair (Pair #x"610a" (Pair 97 1)) (None))
     (Cons (Pair (Pair #x"0a" (Pair 10 5)) (None)) (Nil))))))))))))
-; The first offset j >= i with (bytes-get b j) = x, or None.
+; The first offset j >= i with (bytes-get j b) = x, or None.
 (def internal.index-from (fn (b x i) (if (>= i (bytes-length b)) (None)
-  (if (eq (bytes-get b i) x) (Some i) (internal.index-from b x (+ i 1))))))
+  (if (eq (bytes-get i b) x) (Some i) (internal.index-from b x (+ i 1))))))
 (assume-total internal.index-from)
 
 ; b without one trailing \r.
 (def internal.drop-cr (fn (b) (let ((n (bytes-length b)))
-  (if (eq n 0) b (if (eq (bytes-get b (- n 1)) 13) (bytes-slice b 0 (- n 1)) b)))))
+  (if (eq n 0) b (if (eq (bytes-get (- n 1) b) 13) (bytes-slice 0 (- n 1) b) b)))))
 
 ; The sample alphabet without \n.
 (def internal.sample-no-nl (fn (ns) (fold (fn (b n) (bytes-append b (let ((k (internal.below n 3)))
@@ -570,7 +570,7 @@
       (eq (internal.cut-line b i room)
           (match (internal.index-model b 10 0)
             ((Some e) (if (> (+ e 1) room) (Some (Err unit))
-                        (Some (Ok (Pair (internal.drop-cr (bytes-slice b 0 e)) (bytes-slice b (+ e 1) (bytes-length b)))))))
+                        (Some (Ok (Pair (internal.drop-cr (bytes-slice 0 e b)) (bytes-slice (+ e 1) (bytes-length b) b))))))
             ((None) (if (>= (bytes-length b) room) (Some (Err unit)) (None)))))))))
   (prop resumes (fn (ns ms k) (let ((a (internal.sample-no-nl ns)) (c (internal.sample ms)))
     (let ((b (bytes-append a c)) (room (internal.below k 20)))
@@ -589,12 +589,12 @@
 ; the line is too long once b holds room bytes (the \n would make room + 1).
 (def internal.cut-line (fn (b i room) (match (internal.index-from b 10 i)
   ((Some j) (if (> (+ j 1) room) (Some (Err unit))
-    (Some (Ok (Pair (internal.drop-cr (bytes-slice b 0 j)) (bytes-slice b (+ j 1) (bytes-length b)))))))
+    (Some (Ok (Pair (internal.drop-cr (bytes-slice 0 j b)) (bytes-slice (+ j 1) (bytes-length b) b))))))
   ((None) (if (>= (bytes-length b) room) (Some (Err unit)) (None))))))
 
 ; A generated Int as three digits (low first) in base 16 (upper case when up) or 10.
 (def internal.digits (fn (base n up) (let ((ds (if (eq base 10) "0123456789" (if up "0123456789ABCDEF" "0123456789abcdef"))))
-  (let ((go (fn (k) (string-char-at ds (internal.below k base)))))
+  (let ((go (fn (k) (string-char-at (internal.below k base) ds))))
     (from-chars (Cons (go n) (Cons (go (/ n base)) (Cons (go (/ n (* base base))) (Nil)))))))))
 ; Model: the value of digit string s (short enough not to wrap), or None past room.
 (def internal.value-model (fn (base s room) (let ((v (fold (fn (acc c) (+ (* acc base) (unwrap-or (internal.digit base c) 0))) 0 (chars s))))
@@ -666,7 +666,7 @@
 ; The text of a header value's bytes, without spaces and tabs at its ends, or None when they
 ; hold a CR, LF or NUL.
 (def internal.value-text (fn (b)
-  (if (any (fn (j) (let ((k (bytes-get b j))) (if (eq k 13) true (if (eq k 10) true (eq k 0))))) (range 0 (bytes-length b)))
+  (if (any (fn (j) (let ((k (bytes-get j b))) (if (eq k 13) true (if (eq k 10) true (eq k 0))))) (range 0 (bytes-length b)))
       (None)
       (Some (internal.trim-ows (internal.decode b))))))
 
@@ -674,8 +674,8 @@
 ; visible ASCII; the value is the rest (see value-text).
 (def internal.header (fn (l) (match (internal.index-from l 58 0)
   ((None) (None))
-  ((Some i) (if (if (> i 0) (all (fn (j) (let ((k (bytes-get l j))) (if (> k 32) (< k 127) false))) (range 0 i)) false)
-    (option-map (fn (v) (Pair (internal.decode (bytes-slice l 0 i)) v)) (internal.value-text (bytes-slice l (+ i 1) (bytes-length l))))
+  ((Some i) (if (if (> i 0) (all (fn (j) (let ((k (bytes-get j l))) (if (> k 32) (< k 127) false))) (range 0 i)) false)
+    (option-map (fn (v) (Pair (internal.decode (bytes-slice 0 i l)) v)) (internal.value-text (bytes-slice (+ i 1) (bytes-length l) l)))
     (None))))))
 
 (spec internal.status-line : (-> Bytes (! [exn] (Option (Pair Int String))))
@@ -697,21 +697,21 @@
   (prop examples (fn () (all (fn (p) (match p ((Pair i r) (eq (internal.digit-at #x"2f3035393a" i) r))))
     (Cons (Pair 0 (None)) (Cons (Pair 1 (Some 0)) (Cons (Pair 2 (Some 5)) (Cons (Pair 3 (Some 9)) (Cons (Pair 4 (None)) (Nil))))))))))
 ; The ASCII digit at offset i of b, or None.
-(def internal.digit-at (fn (b i) (let ((k (bytes-get b i))) (if (if (>= k 48) (<= k 57) false) (Some (- k 48)) (None)))))
+(def internal.digit-at (fn (b i) (let ((k (bytes-get i b))) (if (if (>= k 48) (<= k 57) false) (Some (- k 48)) (None)))))
 ; "HTTP/1.x SP 3DIGIT SP reason" (or without " reason") as (Pair status reason).
 (def internal.status-line (fn (l) (let ((n (bytes-length l)))
   (if (< n 12) (None)
-    (if (if (eq (bytes-slice l 0 7) (string->bytes "HTTP/1.")) (if (is-some (internal.digit-at l 7)) (eq (bytes-get l 8) 32) false) false)
+    (if (if (eq (bytes-slice 0 7 l) (string->bytes "HTTP/1.")) (if (is-some (internal.digit-at l 7)) (eq (bytes-get 8 l) 32) false) false)
       (match (Pair (internal.digit-at l 9) (Pair (internal.digit-at l 10) (internal.digit-at l 11)))
         ((Pair (Some a) (Pair (Some b) (Some c)))
           (let ((code (+ (* 100 a) (+ (* 10 b) c))))
             (if (eq n 12) (Some (Pair code ""))
-              (if (eq (bytes-get l 12) 32) (Some (Pair code (internal.decode (bytes-slice l 13 n)))) (None)))))
+              (if (eq (bytes-get 12 l) 32) (Some (Pair code (internal.decode (bytes-slice 13 n l)))) (None)))))
         (_ (None)))
       (None))))))
 
 ; Whether header line l continues the one before it (obs-fold: it starts with a space or tab).
-(def internal.folded? (fn (l) (if (> (bytes-length l) 0) (let ((k (bytes-get l 0))) (if (eq k 32) true (eq k 9))) false)))
+(def internal.folded? (fn (l) (if (> (bytes-length l) 0) (let ((k (bytes-get 0 l))) (if (eq k 32) true (eq k 9))) false)))
 
 ; The header lines as (Pair name value)s, or None for a bad one. A folded line joins the value
 ; before it with one space (RFC 9112 §5.2); there must be a header before it.
@@ -733,7 +733,7 @@
     ((None) (Err "bad status line"))
     ((Some (Pair code reason)) (match (internal.headers hs)
       ((None) (Err "bad header"))
-      ((Some h) (Ok (Pair (eq (bytes-get l 7) 48) (HttpResponse code reason h #x"")))))))))))
+      ((Some h) (Ok (Pair (eq (bytes-get 7 l) 48) (HttpResponse code reason h #x"")))))))))))
 
 ; Every comma-separated field of the headers named n (in lower case; the names match in any
 ; case), trimmed.
@@ -822,7 +822,7 @@
             ((internal.Sized r) (if (eq r 0) (Right (HttpDone (internal.finish meta st #x"") buf))
               (if (eq n 0) (wait ph)
                 (if (< n r) (go #x"" (internal.Sized (- r n)) (internal.push-piece 0 buf st) total)
-                  (Right (HttpDone (internal.finish meta st (bytes-slice buf 0 r)) (bytes-slice buf r n)))))))
+                  (Right (HttpDone (internal.finish meta st (bytes-slice 0 r buf)) (bytes-slice r n buf)))))))
             ((internal.UntilClose) (if (eq n 0) (wait ph)
               (if (> n (- mx total)) (Right (HttpTooLarge))
                 (go #x"" fr (internal.push-piece 0 buf st) (+ total n)))))
@@ -835,12 +835,12 @@
                 ((Some (Some k)) (go rest (if (eq k 0) (internal.Trailer 0 0) (internal.ChunkData k)) st total))))))
             ((internal.ChunkData r) (if (eq n 0) (wait ph)
               (if (< n r) (go #x"" (internal.ChunkData (- r n)) (internal.push-piece 0 buf st) (+ total n))
-                (go (bytes-slice buf r n) (internal.ChunkEnd) (internal.push-piece 0 (bytes-slice buf 0 r) st) (+ total r)))))
+                (go (bytes-slice r n buf) (internal.ChunkEnd) (internal.push-piece 0 (bytes-slice 0 r buf) st) (+ total r)))))
             ((internal.ChunkEnd) (if (eq n 0) (wait ph)
-              (let ((c (bytes-get buf 0)))
-                (if (eq c 10) (go (bytes-slice buf 1 n) (internal.ChunkLine 0) st total)
+              (let ((c (bytes-get 0 buf)))
+                (if (eq c 10) (go (bytes-slice 1 n buf) (internal.ChunkLine 0) st total)
                   (if (eq c 13) (if (eq n 1) (wait ph)
-                                  (if (eq (bytes-get buf 1) 10) (go (bytes-slice buf 2 n) (internal.ChunkLine 0) st total)
+                                  (if (eq (bytes-get 1 buf) 10) (go (bytes-slice 2 n buf) (internal.ChunkLine 0) st total)
                                     (Right (HttpBad "bad chunk"))))
                     (Right (HttpBad "bad chunk")))))))
             ((internal.Trailer scan used) (match (internal.cut-line buf scan (- lim used))
@@ -899,7 +899,7 @@
   ((Nil) (if (eq k 0) (Nil) (Cons b (Nil))))
   ((Cons n r) (let ((j (+ 1 (internal.below n 9))))
     (if (>= j k) (if (eq k 0) (Nil) (Cons b (Nil)))
-      (Cons (bytes-slice b 0 j) (internal.cut-into (bytes-slice b j k) r)))))))))
+      (Cons (bytes-slice 0 j b) (internal.cut-into (bytes-slice j k b) r)))))))))
 
 ; Test-only: n (below 4096) in hex, high digit first, without leading zeros.
 (def internal.hex (fn (n up) (let ((t (from-chars (reverse (chars (internal.digits 16 n up))))))
@@ -1401,11 +1401,11 @@
 ; server, on the same connection.)
 (def internal.receive (fn (c p seen) (match (tcp-read c 4096)
   ((Err e) (Err (Pair (Net e) (eq (bytes-length seen) 0))))
-  ((Ok b) (let ((eof (eq (bytes-length b) 0)) (s2 (if (< (bytes-length seen) 8) (let ((x (bytes-append seen b))) (bytes-slice x 0 (min 8 (bytes-length x)))) seen)))
+  ((Ok b) (let ((eof (eq (bytes-length b) 0)) (s2 (if (< (bytes-length seen) 8) (let ((x (bytes-append seen b))) (bytes-slice 0 (min 8 (bytes-length x)) x)) seen)))
     (if (if eof (eq (bytes-length seen) 0) false) (Err (Pair (Net (Reset)) true))
       (match (parse-response p b)
         ((HttpNeedMore q) (internal.receive c q s2))
-        ((HttpDone r rest) (Ok (Pair r (if eof false (internal.reusable (eq (bytes-get s2 7) 48) r rest)))))
+        ((HttpDone r rest) (Ok (Pair r (if eof false (internal.reusable (eq (bytes-get 7 s2) 48) r rest)))))
         ((HttpBad m) (Err (Pair (BadResponse m) false)))
         ((HttpTooLarge) (Err (Pair (TooLarge) false))))))))))
 

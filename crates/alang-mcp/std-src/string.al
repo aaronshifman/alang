@@ -49,7 +49,7 @@
 ; final \n, or all of s = "") is no line; each line then loses one trailing \r.
 (def internal.lines-model (fn (s)
   (let ((without-final-empty (fn (rev) (match rev ((Cons "" before) before) (_ rev)))))
-    (map (fn (l) (if (ends-with l "\r") (substring l 0 (- (string-length l) 1)) l))
+    (map (fn (l) (if (ends-with l "\r") (substring 0 (- (string-length l) 1) l) l))
          (reverse (without-final-empty (reverse (split s "\n"))))))))
 ; Codes on both sides of each UTF-8 width boundary.
 (def internal.edges (fn () (Cons 0 (Cons 127 (Cons 128 (Cons 2047 (Cons 2048 (Cons 65535 (Cons 65536 (Cons 1114111 (Nil)))))))))))
@@ -70,7 +70,7 @@
 ; total: i rises by the width (>= 1) of the char at i on every call and the recursion stops
 ; once i >= (string-length s).
 (def internal.chars-from (fn (s i) (if (>= i (string-length s)) (Nil)
-  (let ((c (string-char-at s i))) (Cons c (internal.chars-from s (+ i (string-length (char->string c)))))))))
+  (let ((c (string-char-at i s))) (Cons c (internal.chars-from s (+ i (string-length (char->string c)))))))))
 (assume-total internal.chars-from)
 
 (spec chars : (-> String (! [exn] (List Char)))
@@ -135,12 +135,12 @@
 ; occurrences (while i < fstart, i is inside the separator just cut). Fields are substrings
 ; between char boundaries: no char lists to rebuild.
 (def internal.split-go (fn (s sc sw fstart i xs) (match xs
-  ((Nil) (Cons (substring s fstart i) (Nil)))
+  ((Nil) (Cons (substring fstart i s) (Nil)))
   ((Cons c r) (let ((j (+ i (string-length (char->string c)))))
     (if (< i fstart)
         (internal.split-go s sc sw fstart j r)
         (if (internal.prefix? sc xs)
-            (Cons (substring s fstart i) (internal.split-go s sc sw (+ i sw) j r))
+            (Cons (substring fstart i s) (internal.split-go s sc sw (+ i sw) j r))
             (internal.split-go s sc sw fstart j r))))))))
 (def split (fn (s sep) (let ((sc (chars sep)))
   (match sc
@@ -204,7 +204,7 @@
 
 ; Model: the first char boundary of s where the rest of s starts with the needle.
 (def internal.find-model (fn (s n)
-  (find (fn (i) (starts-with (substring s i (string-length s)) n)) (internal.offsets s))))
+  (find (fn (i) (starts-with (substring i (string-length s) s) n)) (internal.offsets s))))
 
 (spec string-find : (-> String String (! [exn] (Option Int)))
   (prop model (fn (s n) (eq (string-find s n) (internal.find-model s n))))
@@ -212,7 +212,7 @@
     (eq (string-find s n) (internal.find-model s n)))))
   (prop at (fn (a n b) (let ((s (string-append a (string-append n b))))
     (match (string-find s n)
-      ((Some i) (if (<= i (string-length a)) (eq (substring s i (+ i (string-length n))) n) false))
+      ((Some i) (if (<= i (string-length a)) (eq (substring i (+ i (string-length n)) s) n) false))
       ((None) false)))))
   (prop empty (fn (s) (eq (string-find s "") (Some 0))))
   (prop examples (fn () (if (eq (string-find "héllo" "l") (Some 3))
@@ -275,10 +275,10 @@
 ; before it (one byte, so the end stays a char boundary). At the end of s an unfinished line
 ; (fstart < i) is the last; a final \n, or s = "", leaves none, so it adds no empty line.
 (def internal.lines-go (fn (s fstart i cr xs) (match xs
-  ((Nil) (if (< fstart i) (Cons (substring s fstart (if cr (- i 1) i)) (Nil)) (Nil)))
+  ((Nil) (if (< fstart i) (Cons (substring fstart (if cr (- i 1) i) s) (Nil)) (Nil)))
   ((Cons c r) (let ((j (+ i (string-length (char->string c)))))
     (if (eq c #\newline)
-        (Cons (substring s fstart (if cr (- i 1) i)) (internal.lines-go s j j false r))
+        (Cons (substring fstart (if cr (- i 1) i) s) (internal.lines-go s j j false r))
         (internal.lines-go s fstart j (eq c #\return) r)))))))
 (def lines (fn (s) (internal.lines-go s 0 0 false (chars s))))
 

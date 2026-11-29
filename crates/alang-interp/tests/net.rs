@@ -157,7 +157,7 @@ const ECHO: &str = "\
 (def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))\n\
 (def count-all (fn (c n) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (if (eq (bytes-length b) 0) (Ok n) (count-all c (+ n (bytes-length b))))))))\n\
 (def dbl (fn (b n) (if (eq n 0) b (dbl (bytes-append b b) (- n 1)))))\n\
-(def count-last (fn (c n x) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) (Ok (Pair n x)) (count-last c (+ n k) (bytes-get b (- k 1)))))))))\n";
+(def count-last (fn (c n x) (match (tcp-read c 65536) ((Err e) (Err e)) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) (Ok (Pair n x)) (count-last c (+ n k) (bytes-get (- k 1) b))))))))\n";
 
 /// Binds `l` to a listener, `c` to a client conn and `sc` to the server side of it.
 const PAIR: &str = "(l (ok (tcp-listen \"127.0.0.1\" 0))) (c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) (sc (ok (tcp-accept l)))";
@@ -342,7 +342,7 @@ fn cancelling_a_parked_accept_leaves_the_listener_usable() {
 /// wakes a parked writer. With 1 ms sleeps the interpreter would resume it only just after a poll
 /// (they are at most once per ms while a task can run), when the writer is parked again.
 const WRITERS: &str = "\
-(def slow-check (fn (c exp n) (match (tcp-read c 65536) ((Err e) -2) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) n (if (> (+ n k) (bytes-length exp)) -1 (if (eq b (bytes-slice exp n (+ n k))) (let ((u (sleep 1))) (slow-check c exp (+ n k))) -1))))))))\n\
+(def slow-check (fn (c exp n) (match (tcp-read c 65536) ((Err e) -2) ((Ok b) (let ((k (bytes-length b))) (if (eq k 0) n (if (> (+ n k) (bytes-length exp)) -1 (if (eq b (bytes-slice n (+ n k) exp)) (let ((u (sleep 1))) (slow-check c exp (+ n k))) -1))))))))\n\
 (def retry-write (fn (c b k) (match (tcp-write c b) ((Ok u) (Pair k \"ok\")) ((Err (Busy)) (let ((u (sleep 0))) (retry-write c b (+ k 1)))) ((Err e) (Pair k (show e))))))\n";
 
 /// A writes 32 MiB of 0x61 to a peer that drains it slowly, so A parks and is woken many times.

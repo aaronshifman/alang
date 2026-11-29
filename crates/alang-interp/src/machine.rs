@@ -1660,8 +1660,8 @@ impl<'p> Machine<'p, '_, '_> {
             }
             StringLength => Word::int(self.str(a[0])?.len() as i64),
             StringCharAt => {
-                let i = self.int(a[1])?;
-                let s = self.str(a[0])?;
+                let i = self.int(a[0])?;
+                let s = self.str(a[1])?;
                 let c = usize::try_from(i)
                     .ok()
                     .filter(|i| s.is_char_boundary(*i))
@@ -1678,8 +1678,8 @@ impl<'p> Machine<'p, '_, '_> {
                 Word::char(c)
             }
             Substring => {
-                let (i, j) = (self.int(a[1])?, self.int(a[2])?);
-                let s = self.str(a[0])?;
+                let (i, j) = (self.int(a[0])?, self.int(a[1])?);
+                let s = self.str(a[2])?;
                 let ok = |k: i64| usize::try_from(k).ok().filter(|k| s.is_char_boundary(*k));
                 let sub = match (ok(i), ok(j)) {
                     (Some(i), Some(j)) if i <= j => s[i..j].to_string(),
@@ -1715,13 +1715,13 @@ impl<'p> Machine<'p, '_, '_> {
             }
             BytesLength => Word::int(self.bytes(a[0])?.len() as i64),
             BytesGet => {
-                let i = self.int(a[1])?;
-                let bs = self.bytes(a[0])?;
+                let i = self.int(a[0])?;
+                let bs = self.bytes(a[1])?;
                 Word::int(i64::from(bs[index(bs.len(), i)?]))
             }
             BytesSlice => {
-                let (i, j) = (self.int(a[1])?, self.int(a[2])?);
-                let bs = self.bytes(a[0])?;
+                let (i, j) = (self.int(a[0])?, self.int(a[1])?);
+                let bs = self.bytes(a[2])?;
                 let n = bs.len();
                 let ok = |k: i64| usize::try_from(k).ok().filter(|k| *k <= n);
                 let sub = match (ok(i), ok(j)) {

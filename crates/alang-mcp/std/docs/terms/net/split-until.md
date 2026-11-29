@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @80e16b8c581001b08706301932261af6a59b144ed62ccdbc14a0dbce407794a7.0
+## #1 2026-11-25T00:00:00Z @0b9b7254266a63f387e1ae69b5268eb89b821553d009a9868eec38586b23fb6d.0
 (split-until b d) splits b at the first occurrence of the delimiter d: (Some (Pair before after)), with d in neither (occurrences do not overlap: the leftmost one wins, so "aaa" at "aa" gives "" and "a"). None when d does not occur in b, or d is empty (an empty delimiter would match everywhere). reader-until's step: (split-until b #x"0d0a0d0a") takes HTTP headers off a buffer. Costs about (bytes-length b) slices of d's length.

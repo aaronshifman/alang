@@ -186,7 +186,7 @@ fn bytes_properties_hold() {
          (law append-adds-lengths (fn (a b) (eq (bytes-length (bytes-append a b)) (+ (bytes-length a) (bytes-length b)))))\n\
          (law slice-has-its-width (fn (b i j) (let ((n (+ (bytes-length b) 1))) (let ((i (% i n)) (j (% j n)))\n\
             (let ((i (if (< i 0) (- 0 i) i)) (j (if (< j 0) (- 0 j) j)))\n\
-            (if (<= i j) (eq (bytes-length (bytes-slice b i j)) (- j i)) true))))))\n\
+            (if (<= i j) (eq (bytes-length (bytes-slice i j b)) (- j i)) true))))))\n\
          (law compare-like-arrays (fn (a b) (eq (compare a b) (compare (bytes-to-array a) (bytes-to-array b)))))\n\
          (law array-round-trip (fn (b) (eq (bytes-from-array (bytes-to-array b)) b)))",
     )

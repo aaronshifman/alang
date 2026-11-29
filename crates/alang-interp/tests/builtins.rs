@@ -210,11 +210,11 @@ fn bytes_builtins() {
     for (src, want) in [
         (r#"(bytes-length #x"00ff10")"#, "3"),
         (r#"(bytes-length #x"")"#, "0"),
-        (r#"(bytes-get #x"00ff10" 1)"#, "255"),
-        (r#"(bytes-get #x"00ff10" 0)"#, "0"),
-        (r#"(bytes-slice #x"00ff10" 1 3)"#, r#"#x"ff10""#),
-        (r#"(bytes-slice #x"00ff10" 3 3)"#, r#"#x"""#),
-        (r#"(bytes-slice #x"" 0 0)"#, r#"#x"""#),
+        (r#"(bytes-get 1 #x"00ff10")"#, "255"),
+        (r#"(bytes-get 0 #x"00ff10")"#, "0"),
+        (r#"(bytes-slice 1 3 #x"00ff10")"#, r#"#x"ff10""#),
+        (r#"(bytes-slice 3 3 #x"00ff10")"#, r#"#x"""#),
+        (r#"(bytes-slice 0 0 #x"")"#, r#"#x"""#),
         (r#"(bytes-append #x"00" #x"ff")"#, r#"#x"00ff""#),
         (r#"(bytes-append #x"" #x"")"#, r#"#x"""#),
         (r#"(string->bytes "é")"#, r#"#x"c3a9""#),
@@ -237,27 +237,27 @@ fn bytes_builtins() {
     }
     for (src, code, msg) in [
         (
-            r#"(bytes-get #x"00" 1)"#,
+            r#"(bytes-get 1 #x"00")"#,
             "eval.index_out_of_bounds",
             "index 1 is out of bounds for length 1",
         ),
         (
-            r#"(bytes-get #x"00" -1)"#,
+            r#"(bytes-get -1 #x"00")"#,
             "eval.index_out_of_bounds",
             "index -1 is out of bounds for length 1",
         ),
         (
-            r#"(bytes-slice #x"0011" 2 1)"#,
+            r#"(bytes-slice 2 1 #x"0011")"#,
             "eval.index_out_of_bounds",
             "2..1 is not a range of bytes of length 2",
         ),
         (
-            r#"(bytes-slice #x"0011" 0 3)"#,
+            r#"(bytes-slice 0 3 #x"0011")"#,
             "eval.index_out_of_bounds",
             "0..3 is not a range of bytes of length 2",
         ),
         (
-            r#"(bytes-slice #x"0011" -1 1)"#,
+            r#"(bytes-slice -1 1 #x"0011")"#,
             "eval.index_out_of_bounds",
             "-1..1 is not a range of bytes of length 2",
         ),

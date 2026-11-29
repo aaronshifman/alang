@@ -111,12 +111,12 @@ fn faults_match_the_interpreter() {
             false,
         ),
         (
-            "(def main (fn () (let ((x (string-char-at \"é\" 1))) unit)))",
+            "(def main (fn () (let ((x (string-char-at 1 \"é\"))) unit)))",
             "eval.string_index",
             false,
         ),
         (
-            "(def main (fn () (let ((x (substring \"abc\" 2 1))) unit)))",
+            "(def main (fn () (let ((x (substring 2 1 \"abc\"))) unit)))",
             "eval.string_index",
             false,
         ),
@@ -167,27 +167,27 @@ fn faults_match_the_interpreter() {
             true,
         ),
         (
-            "(def main (fn () (let ((x (bytes-get #x\"00\" 1))) unit)))",
+            "(def main (fn () (let ((x (bytes-get 1 #x\"00\"))) unit)))",
             "eval.index_out_of_bounds",
             true,
         ),
         (
-            "(def main (fn () (let ((x (bytes-get #x\"00\" -1))) unit)))",
+            "(def main (fn () (let ((x (bytes-get -1 #x\"00\"))) unit)))",
             "eval.index_out_of_bounds",
             true,
         ),
         (
-            "(def main (fn () (let ((x (bytes-slice #x\"0011\" 2 1))) unit)))",
+            "(def main (fn () (let ((x (bytes-slice 2 1 #x\"0011\"))) unit)))",
             "eval.index_out_of_bounds",
             true,
         ),
         (
-            "(def main (fn () (let ((x (bytes-slice #x\"0011\" 0 3))) unit)))",
+            "(def main (fn () (let ((x (bytes-slice 0 3 #x\"0011\"))) unit)))",
             "eval.index_out_of_bounds",
             true,
         ),
         (
-            "(def main (fn () (let ((x (bytes-slice #x\"0011\" -1 1))) unit)))",
+            "(def main (fn () (let ((x (bytes-slice -1 1 #x\"0011\"))) unit)))",
             "eval.index_out_of_bounds",
             true,
         ),
@@ -1108,11 +1108,11 @@ fn bytes_builtins_match_the_interpreter() {
         lines.push(format!("(bytes-to-array {x})"));
         lines.push(format!("(bytes-from-array (bytes-to-array {x}))"));
         for k in 0..n {
-            lines.push(format!("(bytes-get {x} {k})"));
+            lines.push(format!("(bytes-get {k} {x})"));
         }
         for i in 0..=n {
             for j in i..=n {
-                lines.push(format!("(bytes-slice {x} {i} {j})"));
+                lines.push(format!("(bytes-slice {i} {j} {x})"));
             }
         }
     }

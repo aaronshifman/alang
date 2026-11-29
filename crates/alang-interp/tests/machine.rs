@@ -153,11 +153,11 @@ fn faults_name_their_definition() {
         "eval.index_out_of_bounds"
     );
     assert_eq!(
-        fault("", "(string-char-at \"é\" 1)").code,
+        fault("", "(string-char-at 1 \"é\")").code,
         "eval.string_index"
     );
     assert_eq!(
-        fault("", "(substring \"abc\" 2 1)").code,
+        fault("", "(substring 2 1 \"abc\")").code,
         "eval.string_index"
     );
     assert_eq!(fault("", "(int->char -1)").code, "eval.invalid_char");
@@ -194,8 +194,8 @@ fn budgets_and_timeouts() {
 fn primitives() {
     assert_eq!(val("", "(show (/. 7.0 2.0))"), "\"3.5\"");
     assert_eq!(val("", "(string-length \"héllo\")"), "6");
-    assert_eq!(val("", "(string-char-at \"abc\" 1)"), "#\\b");
-    assert_eq!(val("", "(substring \"hello world\" 6 11)"), "\"world\"");
+    assert_eq!(val("", "(string-char-at 1 \"abc\")"), "#\\b");
+    assert_eq!(val("", "(substring 6 11 \"hello world\")"), "\"world\"");
     assert_eq!(val("", "(char->string (int->char 97))"), "\"a\"");
     assert_eq!(
         val(

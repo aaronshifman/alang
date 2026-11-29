@@ -1,3 +1,7 @@
 shift-left
 shift-right
 shift-right-logical
+bytes-get
+bytes-slice
+string-char-at
+substring

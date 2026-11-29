@@ -14,6 +14,10 @@ pub struct Diagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual: Option<String>,
@@ -28,6 +32,8 @@ impl Diagnostic {
             message: message.into(),
             path: None,
             offset: None,
+            line: None,
+            column: None,
             expected: None,
             actual: None,
             hint: None,
@@ -41,6 +47,13 @@ impl Diagnostic {
 
     pub fn at_offset(mut self, offset: usize) -> Self {
         self.offset = Some(offset);
+        self
+    }
+
+    /// The 1-based line and column (counted in chars) of the error in its source.
+    pub fn at_line_col(mut self, line: u32, column: u32) -> Self {
+        self.line = Some(line);
+        self.column = Some(column);
         self
     }
 
@@ -91,5 +104,10 @@ mod tests {
         assert_eq!(d.offset, Some(7));
         assert_eq!(d.hint.as_deref(), Some("remove it"));
         assert_eq!(d.path, None);
+        let json = serde_json::to_value(d.at_line_col(2, 5)).unwrap();
+        assert_eq!(
+            (json["line"].as_u64(), json["column"].as_u64()),
+            (Some(2), Some(5))
+        );
     }
 }

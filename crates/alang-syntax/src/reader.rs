@@ -1,4 +1,5 @@
-//! Text → `Sexpr`. Reader errors carry a byte offset into the source.
+//! Text → `Sexpr`. Reader errors carry a byte offset into the source, its line and column, and
+//! the top-level form they are in or after.
 
 use crate::convert::{INT_MAX, INT_MIN};
 use crate::diag::Diagnostic;
@@ -17,8 +18,37 @@ pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
         if r.peek().is_none() {
             return Ok(out);
         }
-        out.push(r.read()?);
+        // A stray closer is the only error raised at depth 0 (`read`'s `')' | ']'` arm);
+        // `read_seq`'s errors happen inside a list, at depth >= 1, since it never decrements
+        // `depth` on an error path.
+        let done = out.len();
+        let form = r.read().map_err(|d| {
+            let stray = d.code == "parse.unbalanced" && r.depth == 0;
+            locate(src, d, done, stray)
+        })?;
+        out.push(form);
     }
+}
+
+/// `d` with the line and column (1-based, in chars) of its offset, and the top-level form it
+/// is in or after (`forms_done` forms read before it).
+fn locate(src: &str, d: Diagnostic, forms_done: usize, stray: bool) -> Diagnostic {
+    let Some(off) = d.offset else { return d };
+    let mut end = off.min(src.len());
+    while !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &src[..end];
+    let line = before.matches('\n').count() as u32 + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
+    let mut d = d.at_line_col(line, column);
+    let which = if stray && forms_done > 0 {
+        format!("after top-level form {forms_done}")
+    } else {
+        format!("in top-level form {}", forms_done + 1)
+    };
+    d.message = format!("{} ({which}, line {line}, column {column})", d.message);
+    d
 }
 
 const HASH_HINT: &str = "a `#` literal is #\\a (a char), #x\"00ff\" (bytes), #nan, #inf or #-inf";
@@ -504,6 +534,47 @@ mod tests {
         // A bad literal is reported at its `#`.
         assert_eq!(read_all(r#"(f #x"0g")"#).unwrap_err().offset, Some(3));
         assert_eq!(read_all(r#"(f #x"0")"#).unwrap_err().offset, Some(3));
+    }
+
+    #[test]
+    fn reader_errors_have_line_column_and_form() {
+        let src = "(def a 1)\n(def b\n  (+ 1 2)))\n";
+        let d = read_all(src).unwrap_err();
+        assert_eq!(d.code, "parse.unbalanced");
+        assert_eq!((d.line, d.column), (Some(3), Some(11)));
+        // Form 2 closed at the second `)` on line 3, so the stray third one comes after it.
+        assert!(
+            d.message
+                .ends_with("(after top-level form 2, line 3, column 11)"),
+            "{}",
+            d.message
+        );
+        let d = read_all("(def a 1)\n\n(def b (+ 1 2)\n").unwrap_err();
+        assert_eq!(d.code, "parse.unexpected_eof");
+        assert_eq!(
+            (d.line, d.column),
+            (Some(3), Some(1)),
+            "an unclosed paren points at its opener"
+        );
+        assert!(
+            d.message
+                .ends_with("(in top-level form 2, line 3, column 1)"),
+            "{}",
+            d.message
+        );
+        // An error inside a list is "in" its form, even a closer of the wrong kind.
+        let d = read_all("(a)\n(b ]").unwrap_err();
+        assert_eq!(d.code, "parse.unbalanced");
+        assert!(
+            d.message
+                .ends_with("(in top-level form 2, line 2, column 4)"),
+            "{}",
+            d.message
+        );
+        // Columns count chars, not bytes; `offset` stays a byte offset.
+        let d = read_all("(\"\u{e9}\u{e9}\" 1x)").unwrap_err();
+        assert_eq!(d.code, "parse.bad_literal");
+        assert_eq!((d.line, d.column, d.offset), (Some(1), Some(7), Some(8)));
     }
 
     /// The closing quote ends a bytes literal, like a string's: what follows is the next atom.

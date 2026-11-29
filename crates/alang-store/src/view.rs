@@ -311,6 +311,11 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
                 ctors,
                 first_order: row.first_order,
                 negative: false,
+                // Filled from the stored options in Task 3.
+                opaque: false,
+                generate_via: None,
+                canonical_via: None,
+                via_ctor: None,
             }),
         );
     }

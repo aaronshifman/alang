@@ -80,6 +80,15 @@ pub struct DataInfo {
     /// constructors' fields, so matching it can tie a recursive knot (`div`). Derived from the
     /// constructors by `data::mark_negative`, never stored or hashed.
     pub negative: bool,
+    /// `(opaque)`: constructors usable only in the type's namespace and its `internal` ones.
+    pub opaque: bool,
+    /// Full name of the `(generate-via f)` definition.
+    pub generate_via: Option<String>,
+    /// Full name of the `(canonical-via g)` definition.
+    pub canonical_via: Option<String>,
+    /// Derived from `generate_via`'s scheme (`via::attach_via_ctors`), never stored or hashed:
+    /// the one "constructor" generation uses, named f, with f's argument as its field (A2).
+    pub via_ctor: Option<Box<CtorInfo>>,
 }
 
 impl DataInfo {

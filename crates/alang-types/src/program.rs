@@ -13,7 +13,7 @@ use crate::print::{Namer, type_text};
 
 use crate::core::Core;
 use crate::effects::{Labels, RowLabels};
-use crate::env::Env;
+use crate::env::{Env, TypeInfo};
 use crate::finalize::Finalizer;
 use crate::infer::{Checker, Owner, TvRef, Watch, is_value};
 use crate::ty::{Scheme, SchemeVar, TaskFlag, Ty, argument_rows, subst_scheme};
@@ -554,6 +554,10 @@ fn check_batch(
             body,
         });
     }
+    check_options(&mut out_env, forms, &defs, &mut errs);
+    if !errs.is_empty() {
+        return Err(errs);
+    }
     Ok((
         Checked {
             env: out_env,
@@ -561,6 +565,45 @@ fn check_batch(
         },
         watched,
     ))
+}
+
+/// Attaches the data types' pseudo-constructors (A2) and checks the options of every type the
+/// batch touches: one it declares, or one whose via function it (re)defines (A1). An error is
+/// placed at the type's option, or at the definition when only it is in the batch.
+fn check_options(
+    env: &mut Env,
+    forms: &[TopLevel],
+    defs: &[(usize, &DefDecl)],
+    errs: &mut Vec<Diagnostic>,
+) {
+    crate::via::attach_via_ctors(env);
+    let batch_defs: BTreeSet<&str> = defs.iter().map(|(_, d)| d.name.as_str()).collect();
+    let batch_data: BTreeSet<&str> = forms
+        .iter()
+        .filter_map(|f| match f {
+            TopLevel::Data(d) => Some(d.name.as_str()),
+            TopLevel::Def(_) | TopLevel::Effect(_) => None,
+        })
+        .collect();
+    for (name, info) in &env.types {
+        let TypeInfo::Data(d) = info else { continue };
+        let declared = batch_data.contains(name.as_str());
+        let defined = |f: &Option<String>| f.as_deref().is_some_and(|f| batch_defs.contains(f));
+        if !declared && !defined(&d.generate_via) && !defined(&d.canonical_via) {
+            continue;
+        }
+        errs.extend(crate::via::check_via(env, d, &|opt| {
+            let f = if opt == "generate-via" {
+                &d.generate_via
+            } else {
+                &d.canonical_via
+            };
+            match f {
+                Some(f) if !declared => AstPath::root(f.clone()),
+                _ => AstPath::root(name.clone()).child(opt),
+            }
+        }));
+    }
 }
 
 /// Checks one strongly connected component of unannotated definitions (A8, step 1): values are

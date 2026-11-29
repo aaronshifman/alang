@@ -25,6 +25,7 @@ mod suggest;
 mod total;
 mod ty;
 mod unify;
+mod via;
 
 pub use annot::{
     Annotation, Holes, VarKind, annotation, annotation_scheme, convert_type, var_kinds,
@@ -50,3 +51,4 @@ pub use ty::{
     LocalMark, Scheme, SchemeVar, TvId, Tvs, Ty, ULabel, letter_name, subst_gen, subst_scheme,
 };
 pub use unify::{ConInfo, UnifyError};
+pub use via::{attach_via_ctors, check_via, mentions_type, via_home};

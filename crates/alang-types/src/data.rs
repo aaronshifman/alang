@@ -55,6 +55,10 @@ pub fn check_data_batch(env: &mut Env, decls: &[DataDecl]) -> Vec<Diagnostic> {
                 ctors: vec![],
                 first_order: true,
                 negative: false,
+                opaque: d.options.opaque,
+                generate_via: d.options.generate_via.clone(),
+                canonical_via: d.options.canonical_via.clone(),
+                via_ctor: None,
             }),
         );
         accepted.push(d);

@@ -142,12 +142,21 @@ impl<'e> Sizes<'e> {
                 continue;
             }
             let Ty::Con(n, args) = &t else { continue };
+            // A type with `generate-via` is built only through its pseudo-constructor, and an
+            // opaque one without it not at all (A2).
             let fitting: Vec<(&'e CtorInfo, Vec<Ty>)> = match env.data(n) {
-                Some(d) => d
-                    .ctors
-                    .iter()
-                    .filter_map(|c| ctor_fields(env, c, args).map(|fs| (c, fs)))
-                    .collect(),
+                Some(d) => match d.via_ctor.as_deref() {
+                    Some(c) => ctor_fields(env, c, args)
+                        .map(|fs| (c, fs))
+                        .into_iter()
+                        .collect(),
+                    None if d.opaque => Vec::new(),
+                    None => d
+                        .ctors
+                        .iter()
+                        .filter_map(|c| ctor_fields(env, c, args).map(|fs| (c, fs)))
+                        .collect(),
+                },
                 None => Vec::new(),
             };
             for (_, fs) in &fitting {
@@ -264,6 +273,9 @@ impl<'e> Sizes<'e> {
         let Some(d) = self.env.data(n) else {
             return format!("`{n}` values cannot be generated");
         };
+        if d.opaque && d.via_ctor.is_none() {
+            return format!("`{n}` is opaque and declares no generate-via");
+        }
         if d.ctors.is_empty() {
             return format!("`{n}` has no constructors");
         }

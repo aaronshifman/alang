@@ -1,5 +1,5 @@
 ; std.option: working with the prelude's (Option a) = (None) | (Some a).
-; HOFs take the function first (plan A9).
+; Subject last (S1): functions first, the option last.
 (namespace std.option)
 
 (spec option-map : (forall (a b e) (-> (-> a (! e b)) (Option a) (! e (Option b))))

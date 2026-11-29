@@ -1,1 +1,1 @@
-(spec version : String (prop is-the-manifest-version (fn () (eq version "0.3.0"))))
+(spec version : String (prop is-the-manifest-version (fn () (eq version "0.4.0"))))

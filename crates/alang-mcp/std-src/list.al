@@ -1,5 +1,5 @@
 ; std.list: the immutable singly linked list and its operations.
-; HOFs take the function first (plan A9) and call it left to right.
+; Subject last (S1): functions and configuration first, the list last; HOFs call f left to right.
 (namespace std.list)
 
 (data (List a) (Nil) (Cons a (List a)))

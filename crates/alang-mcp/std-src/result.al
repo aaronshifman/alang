@@ -1,5 +1,5 @@
 ; std.result: working with the prelude's (Result a x) = (Ok a) | (Err x).
-; HOFs take the function first (plan A9).
+; Subject last (S1): functions first, the result last.
 (namespace std.result)
 
 (spec result-map : (forall (a b x e) (-> (-> a (! e b)) (Result a x) (! e (Result b x))))

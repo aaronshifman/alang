@@ -1,6 +1,6 @@
 ; std.map: finite maps as weight-balanced trees (Adams; delta = 3, ratio = 2), keys ordered by
 ; the builtin `compare`. Every operation is structural recursion, so nothing is assumed total.
-; HOFs take the function first (plan A9); everything else takes the map first.
+; Subject last (S1): functions, keys and values first, the map last.
 (namespace std.map)
 (use std.list)
 

@@ -1086,6 +1086,140 @@ fn unknown_std_names_are_hinted() {
     drop(w);
 }
 
+/// S1: every exported std function with two or more parameters, with its argument-order category
+/// and parameter names, as the reviewed inventory settled them. A def added or reordered without
+/// a row here fails: decide its order first (the rule in INSTRUCTIONS).
+const ORDER: &[(&str, &str, &str)] = &[
+    ("array.array-map", "already compliant", "f a"),
+    ("array.array-fold", "already compliant", "f init a"),
+    ("array.array-fill", "subject-last", "x a"),
+    ("fs.io-error-message", "already compliant", "p e"),
+    ("fs.write-lines", "subject-last", "xs p"),
+    ("fs.append-lines", "subject-last", "xs p"),
+    ("http.client-with", "no subject", "redirects body per-host"),
+    ("http.get", "subject-last", "s cl"),
+    ("http.header-get", "subject-last", "name hs"),
+    ("http.parse-response", "subject-last", "chunk p"),
+    ("http.post", "subject-last", "s ct body cl"),
+    ("http.request", "subject-last", "req cl"),
+    ("http.response-parser", "no subject", "method mx"),
+    ("http.url-resolve", "already compliant", "base ref"),
+    ("int.min", "exempt", "a b"),
+    ("int.max", "exempt", "a b"),
+    ("int.clamp", "subject-last", "lo hi x"),
+    ("int.pow", "exempt", "b n"),
+    ("int.gcd", "exempt", "a b"),
+    ("list.append", "exempt", "xs ys"),
+    ("list.map", "already compliant", "f xs"),
+    ("list.filter", "already compliant", "p xs"),
+    ("list.fold", "already compliant", "f acc xs"),
+    ("list.fold-right", "already compliant", "f z xs"),
+    ("list.nth", "subject-last", "i xs"),
+    ("list.take", "subject-last", "n xs"),
+    ("list.drop", "subject-last", "n xs"),
+    ("list.zip", "exempt", "xs ys"),
+    ("list.range", "no subject", "lo hi"),
+    ("list.any", "already compliant", "p xs"),
+    ("list.all", "already compliant", "p xs"),
+    ("list.find", "already compliant", "p xs"),
+    ("list.concat-map", "already compliant", "f xs"),
+    ("list.partition", "already compliant", "p xs"),
+    ("list.sort-by", "already compliant", "key xs"),
+    ("map.map-get", "subject-last", "k m"),
+    ("map.map-has", "subject-last", "k m"),
+    ("map.map-update", "subject-last", "f k m"),
+    ("map.map-put", "subject-last", "k v m"),
+    ("map.map-remove", "subject-last", "k m"),
+    ("map.map-fold", "already compliant", "f acc m"),
+    ("net.take-exact", "subject-last", "n b"),
+    ("net.split-until", "subject-last", "d b"),
+    ("net.reader-line-max", "subject-last", "m r"),
+    ("net.reader-until", "subject-last", "d r"),
+    ("net.reader-until-max", "subject-last", "d m r"),
+    ("net.reader-exact", "subject-last", "n r"),
+    ("net.write-string", "subject-last", "s c"),
+    ("net.connect-within", "no subject", "ms host port"),
+    ("net.serve", "subject-last", "handler l"),
+    ("option.option-map", "already compliant", "f o"),
+    ("option.option-bind", "already compliant", "f o"),
+    ("option.option-or", "exempt", "o p"),
+    ("option.unwrap-or", "subject-last", "d o"),
+    ("path.path-join", "exempt", "a b"),
+    ("result.result-map", "already compliant", "f r"),
+    ("result.result-map-err", "already compliant", "f r"),
+    ("result.result-bind", "already compliant", "f r"),
+    ("result.result-or", "exempt", "r s"),
+    ("set.set-add", "subject-last", "x s"),
+    ("set.set-remove", "subject-last", "x s"),
+    ("set.set-has", "subject-last", "x s"),
+    ("set.set-union", "exempt", "a b"),
+    ("set.set-inter", "exempt", "a b"),
+    ("set.set-diff", "exempt", "a b"),
+    ("string.join", "subject-last", "sep parts"),
+    ("string.split", "subject-last", "sep s"),
+    ("string.replace", "subject-last", "old new s"),
+    ("string.starts-with", "subject-last", "prefix s"),
+    ("string.ends-with", "subject-last", "suffix s"),
+    ("string.string-find", "subject-last", "needle s"),
+    ("string.repeat", "subject-last", "n s"),
+    ("string.pad-left", "subject-last", "width c s"),
+    ("task.worker-pool", "already compliant", "n f in out"),
+    ("task.par-map", "already compliant", "n f xs"),
+    (
+        "task.with-timeout",
+        "already compliant",
+        "ms fallback thunk",
+    ),
+];
+
+/// `(def NAME (fn (PARAMS) …))` or `(def NAME : T (fn (PARAMS) …))` in a std-src file: PARAMS.
+/// The search stays inside the def's own top-level form, so a def that is not a function (such
+/// as `set-empty`) doesn't pick up the next form's lambda.
+fn def_params(src: &str, name: &str) -> Option<String> {
+    let at = src.find(&format!("(def {name} "))?;
+    let rest = &src[at..];
+    let rest = &rest[..rest[1..].find("\n(").map_or(rest.len(), |i| i + 1)];
+    let fn_at = rest.find("(fn (")? + "(fn (".len();
+    let end = rest[fn_at..].find(')')?;
+    Some(
+        rest[fn_at..fn_at + end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+#[test]
+fn std_argument_order_matches_s1() {
+    let mut problems = Vec::new();
+    let mut srcs = String::new();
+    for e in std::fs::read_dir(dir("std-src")).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "al") {
+            srcs.push_str(&std::fs::read_to_string(&p).unwrap());
+        }
+    }
+    let c = image();
+    for t in exported_terms(&c) {
+        let short = rel(&t.name);
+        let leaf = short.rsplit('.').next().unwrap();
+        let Some(ps) = def_params(&srcs, leaf) else {
+            continue;
+        };
+        if ps.split_whitespace().count() < 2 {
+            continue;
+        }
+        match ORDER.iter().find(|(n, _, _)| *n == short) {
+            None => problems.push(format!("{short} ({ps}): no row; decide its order")),
+            Some((_, _, want)) if *want != ps => {
+                problems.push(format!("{short}: takes ({ps}), the S1 table says ({want})"))
+            }
+            Some(_) => {}
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 /// An image made with std 0.1.0 upgrades to the embedded std (N3 spec; plan Task 10): its
 /// dependents move to the new members, and the new modules are usable afterwards.
 #[test]
@@ -1122,7 +1256,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
             (1, 868, 0, 1, 0),
             "{u:?}"
         );
-        assert_eq!(c.libs().unwrap()[0].version, "0.3.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.4.0");
         assert!(u.removed.is_empty(), "{:?}", u.removed);
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.version"),
@@ -1159,7 +1293,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
-    assert_eq!(eval("banner")["value"], "\"v0.3.0\"");
+    assert_eq!(eval("banner")["value"], "\"v0.4.0\"");
     assert_eq!(eval("three")["value"], "3");
     // Exactly one library, the embedded std: same version and the same content state.
     let libs = w
@@ -1171,12 +1305,12 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         json!([{
             "mount": "lib.std",
             "name": "std",
-            "version": "0.3.0",
+            "version": "0.4.0",
             "state": b.manifest.state.to_string(),
             "source": BUILTIN,
         }]),
         "{libs:#}"
     );
-    assert_eq!(b.manifest.version, "0.3.0");
+    assert_eq!(b.manifest.version, "0.4.0");
     drop(w);
 }

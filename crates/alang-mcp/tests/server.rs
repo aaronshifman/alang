@@ -345,6 +345,31 @@ fn the_instructions_state_the_limits_and_the_call_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_file_sandbox_is_described() {
+    for s in [
+        "fs.not_allowed",
+        "--allow-fs",
+        "(Err (Other \"not allowed\"))",
+    ] {
+        assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+    let f = fx().await;
+    let tools = f.client.list_all_tools().await.unwrap();
+    let d = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.description.as_deref())
+            .unwrap_or("")
+            .to_string()
+    };
+    for s in ["fs.not_allowed", "--allow-fs", "redacted"] {
+        assert!(d("eval").contains(s), "eval: {s}");
+    }
+    assert!(d("debug_start").contains("File access and the network follow eval's rules"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn every_tool_description_states_the_call_order() {
     let f = fx().await;
     let tools = f.client.list_all_tools().await.unwrap();

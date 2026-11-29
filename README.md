@@ -62,7 +62,10 @@ claude mcp add alang -- alang serve --codebase /abs/path/app.alang
 stdin and stdout, so you can't start `alang serve` in a terminal and have Claude Code connect to
 it later. Claude Code starts it when a session needs it.
 
-Every tool call is logged as one JSON line to `interactions.jsonl` next to the codebase file.
+Every tool call is logged as one JSON line to `<file>.interactions.jsonl` next to the codebase
+file (`app.alang.interactions.jsonl` for `app.alang`). An old `interactions.jsonl` is no longer
+written and can be deleted. A call whose run read an environment variable is logged with its
+result redacted (see File access).
 
 The tools are `define`, `update`, `eval`, `typeof`, `view`, `ls`, `find`, `dependents`,
 `dependencies`, `history`, `rename`, `rename_namespace`, `check`, `todo`, `assumptions`,
@@ -275,6 +278,42 @@ The new error codes:
 Images made before S1 (format 4 or older, networking's included) are refused with
 `store.needs_rewrite`; see Upgrading for the steps.
 
+## File access
+
+MCP `eval` and debug sessions confine the file builtins (`read-file`, `read-file-bytes`,
+`list-dir`, `file-info`, `write-file`, `append-file` and `write-file-bytes`) to the codebase
+file's directory tree, the root. The CLI's `eval` and `debug`, `check` and native builds are not
+restricted.
+
+- **Paths.** A relative path resolves against the virtual cwd: the server's working directory
+  when that is inside the root, otherwise the root. `cwd` returns it. Paths are canonicalised,
+  so symlinks and `..` are followed, and one that ends up outside the root is refused.
+- **Protected writes.** Even inside the root, nothing may write the codebase file, its SQLite
+  `-wal`, `-shm` and `-journal` files, its interaction log, a file named `.alang-export`, or
+  anything in a directory holding one (exports and library bundles). Names match ignoring ASCII
+  case, and a hard link to the image is caught by inode. Reading these files is allowed.
+- **Refusals.** A refused builtin returns `(Err (Other "not allowed"))`. The run's first refusal
+  adds an `fs.not_allowed` note to the reply, kept even when the run faults. `std.fs`'s
+  `walk-dir` stops at a symlink that leaves the root with `(Err (Pair p (Other "not allowed")))`.
+- **`alang serve --allow-fs`** lifts the directory limit: paths go to the OS as given, and `cwd`
+  is the process's. Writes to the codebase's own files and to exports are still refused.
+- **`build`** must write its executable under the codebase's directory (anywhere, with
+  `--allow-fs`), and never over a protected file: otherwise it fails with `build.bad_output`.
+- **Log redaction.** When a call's run reads an environment variable (`env-var` returns
+  `(Some _)`), its line in the interaction log records `"result": {"redacted": "env-var"}`; the
+  reply itself is unchanged. Once a debug session has read one, every later reply it logs is
+  redacted. This holds with or without `--allow-fs`.
+
+The sandbox guards against an agent's mistakes and casual misuse through eval, not against a
+hostile process on the same machine. alang code can't create links or directories or rename
+anything, so the race between checking a path and opening it can only be exploited from outside
+alang. A hard link, made beforehand, from inside the root to a file outside it is out of scope.
+
+| Code | Meaning |
+| --- | --- |
+| `fs.not_allowed` | A note: an MCP `eval` or debug session was refused a path (outside the root, or a protected write). |
+| `build.bad_output` | `build` can't write its executable there: an empty path, a directory, a protected file, or (over MCP, without `--allow-fs`) outside the codebase's directory. |
+
 ## The CLI
 
 Every command but `guide` and `migrate` takes `--codebase <file>` (or `--codebase=<file>`). Diagnostics go to
@@ -286,7 +325,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
 | `alang migrate OLD NEW` | Copy a current-format (5) image into a new file (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
-| `alang serve [--allow-net]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking). |
+| `alang serve [--allow-net] [--allow-fs]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking); `--allow-fs` lets them use files outside the codebase's directory (see File access). |
 | `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
 | `alang eval [--seed n] [--real-clock] '<expr>'` | Type-check and run an expression in the interpreter. `--seed` picks the interleaving of spawned tasks (default 0); `--real-clock` makes `sleep` really wait. |
 | `alang check [name] [--trials n] [--seed s\|random] [--exhaustive] [--prove]` | Run specs and laws; exits 1 unless every property passed. `--prove` also tries an SMT proof (see Proofs). |

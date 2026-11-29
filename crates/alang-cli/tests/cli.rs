@@ -2379,6 +2379,9 @@ fn only_serve_takes_allow_fs() {
         "{}",
         stderr(&o)
     );
+    let help = String::from_utf8_lossy(&alang(&["--help"]).stdout).into_owned();
+    assert!(help.contains("[--allow-net] [--allow-fs]"), "{help}");
+    assert!(help.contains("fs.not_allowed"), "{help}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -3,7 +3,7 @@
 //! ```text
 //! alang guide
 //! alang migrate <old-file> <new-file>
-//! alang serve  --codebase <file> [--allow-net]
+//! alang serve  --codebase <file> [--allow-net] [--allow-fs]
 //! alang define --codebase <file> <source-file>
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
@@ -58,7 +58,7 @@ mod debug;
 const USAGE: &str = "usage:
   alang guide
   alang migrate <old-file> <new-file>
-  alang serve  --codebase <file> [--allow-net]
+  alang serve  --codebase <file> [--allow-net] [--allow-fs]
   alang define --codebase <file> <source-file>
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
@@ -90,7 +90,12 @@ const USAGE: &str = "usage:
 
 `serve` runs the MCP server on stdin and stdout. Its `eval` and debug sessions reach only
 loopback addresses (a refusal is `(Err (NotAllowed))`, with a `net.not_allowed` note);
-`--allow-net` lets them reach any host. The CLI's own `eval` and `debug` are unrestricted.
+`--allow-net` lets them reach any host. They also use files only under the codebase file's
+directory (relative paths resolve there), and never write the codebase, its SQLite files, its
+interaction log (`<file>.interactions.jsonl`) or an export directory: a refusal is
+`(Err (Other \"not allowed\"))`, with an `fs.not_allowed` note. `--allow-fs` lifts the directory
+limit; the codebase's own files stay protected. The CLI's own `eval` and `debug` are
+unrestricted.
 
 `alang migrate` copies an image in the current format (5) into a new file, by export and
 import; the old file is left untouched, and an image without std gains the builtin std. A later

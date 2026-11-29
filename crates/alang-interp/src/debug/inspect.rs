@@ -9,7 +9,7 @@ use super::hook::{DebugHook, Point, at, show_budget};
 use super::{FrameInfo, TaskFrames};
 use crate::budget::Budget;
 use crate::machine::{Frame, Machine, owned_in};
-use crate::structural::show_bounded;
+use crate::structural::show_raw;
 use crate::tasks::{State, TaskId, Wait};
 use crate::value::{Decoded, Word};
 
@@ -217,7 +217,7 @@ impl DebugHook {
             .map(|l| {
                 let shown = match l.word {
                     None => MOVED.to_string(),
-                    Some(w) => show_bounded(&m.heap, m.prog, w, LOCAL_BYTES, budget)
+                    Some(w) => show_raw(&m.heap, m.prog, w, LOCAL_BYTES, budget)
                         .unwrap_or_else(|_| "…".into()),
                 };
                 (l.name, shown)

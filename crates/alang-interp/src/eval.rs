@@ -10,8 +10,7 @@ use alang_types::type_text;
 use crate::budget::{Budget, Config, Fault};
 use crate::expand::{Expansions, Phase, prepare};
 use crate::locate::locate;
-use crate::machine::{CapturedIo, Io, Outcome, run_noted};
-use crate::structural::show;
+use crate::machine::{CapturedIo, Io, Shown, run_shown_noted};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EvalOutcome {
@@ -170,9 +169,9 @@ impl Prepared {
         } = self;
         budget.shift(ready.elapsed());
         let mut captured = CapturedIo::with_limit(config.max_stdout);
-        let (r, mut heap, notes) = match io {
-            Some(io) => run_noted(&prog, io, &config, &mut budget),
-            None => run_noted(&prog, &mut captured, &config, &mut budget),
+        let (r, heap, notes) = match io {
+            Some(io) => run_shown_noted(&prog, io, &config, &mut budget, None),
+            None => run_shown_noted(&prog, &mut captured, &config, &mut budget, None),
         };
         let mut io = captured;
         let stderr = io.take_stderr();
@@ -186,9 +185,8 @@ impl Prepared {
             notes: notes.clone(),
         };
         let outcome = match r {
-            Ok(Outcome::Value(w)) => {
-                let s = show(&heap, &prog, w, &mut budget).map_err(|f| fault(f, &io.stdout))?;
-                heap.dec(w).map_err(|f| fault(f, &io.stdout))?;
+            // Shown in the machine, before the globals were released (L1 A7).
+            Ok(Shown::Value(s)) => {
                 if config.check_leaks && heap.live() != 0 {
                     let d = Diagnostic::new(
                         "internal",
@@ -202,7 +200,7 @@ impl Prepared {
                 }
                 EvalOutcome::Value(s)
             }
-            Ok(Outcome::Exited(n)) => EvalOutcome::Exited(n),
+            Ok(Shown::Exited(n)) => EvalOutcome::Exited(n),
             Err(f) => {
                 if config.check_leaks && f.unwound && heap.live() != 0 {
                     let d = Diagnostic::new(

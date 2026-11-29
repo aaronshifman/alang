@@ -254,17 +254,45 @@ pub fn run_applied(
     (r, m.heap)
 }
 
-/// `run`, with the run's notes (a `net.not_allowed` refusal, N4 plan A20).
-pub(crate) fn run_noted(
+/// How a shown run ended (`run_shown`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shown {
+    /// The entry's value, shown.
+    Value(String),
+    Exited(i64),
+}
+
+/// `run`, with the entry's value shown (cut at `max_bytes`) inside the machine, before the
+/// globals are released: a canonical function `show` runs may read a global (L1 A7).
+pub fn run_shown(
     prog: &Program,
     io: &mut dyn Io,
     config: &Config,
     budget: &mut Budget,
-) -> (Result<Outcome, Fault>, Heap, Vec<Diagnostic>) {
+    max_bytes: Option<usize>,
+) -> (Result<Shown, Fault>, Heap) {
+    let (r, heap, _) = run_shown_noted(prog, io, config, budget, max_bytes);
+    (r, heap)
+}
+
+/// `run_shown`, with the run's notes (a `net.not_allowed` refusal, N4 plan A20).
+pub(crate) fn run_shown_noted(
+    prog: &Program,
+    io: &mut dyn Io,
+    config: &Config,
+    budget: &mut Budget,
+    max_bytes: Option<usize>,
+) -> (Result<Shown, Fault>, Heap, Vec<Diagnostic>) {
     let mut m = Machine::new(prog, io, config, budget);
-    let r = m.run_with(&mut NoHook, &|_| Ok(Vec::new()));
+    let r = m.run_shown_with(&mut NoHook, &|_| Ok(Vec::new()), max_bytes);
     let notes = m.notes();
     (r, m.heap, notes)
+}
+
+/// How `run_unlocated` ended: an outcome, or (asked to show it) the value shown.
+enum Ended {
+    Outcome(Outcome),
+    Shown(String),
 }
 
 /// What a debugger sees of a run. Every method is called only when `ACTIVE`, so the ordinary
@@ -336,6 +364,8 @@ pub(crate) enum Ret {
     Mutex(Word, Var),
     /// The bottom frame of a handled body: handler record `Machine.handles[k]` (V7 H28).
     Handle(u32),
+    /// A structural walk's canonical call (`Machine::call_nested`, L1 A6).
+    Nested,
 }
 
 /// A `handle`'s handler, from `Op::Handle` until its body returns or unwinds (V7 H28, H29).
@@ -399,6 +429,10 @@ pub(crate) enum Step {
     Exit(i64),
     /// The entry unwound with this fault.
     Failed(Fault),
+    /// A nested call's frame returned this value (`Machine::call_nested`).
+    NestedDone(Word),
+    /// A nested call's frame unwound; the task's `unwinding` holds the fault.
+    NestedUnwound,
 }
 
 pub(crate) enum PrimResult {
@@ -493,6 +527,8 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     /// The entry's value (or the fault it unwound with) while it waits for orphaned tasks
     /// (`Wait::Orphans`).
     pub(crate) result: Option<Result<Word, Fault>>,
+    /// How many canonical calls run one inside another (`call_nested`, L1 A6).
+    pub(crate) canon_depth: u32,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -502,7 +538,7 @@ fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
     )
 }
 
-fn heap_full(words: usize, max: usize) -> Fault {
+pub(crate) fn heap_full(words: usize, max: usize) -> Fault {
     Fault::new(
         "eval.out_of_memory",
         format!("the heap would hold about {words} words, more than the limit of {max}"),
@@ -579,6 +615,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             track_moves: false,
             moves: Vec::new(),
             result: None,
+            canon_depth: 0,
         }
     }
 
@@ -589,7 +626,28 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
     ) -> Result<Outcome, Fault> {
         self.track_moves = H::ACTIVE;
-        self.run(h, args)
+        match self.run(h, args, None)? {
+            Ended::Outcome(o) => Ok(o),
+            Ended::Shown(_) => Err(Fault::internal("a run showed a value it was not asked to")),
+        }
+    }
+
+    /// `run_with`, the entry's value shown (cut at `max_bytes`) before the globals are
+    /// released (`run_shown`).
+    pub(crate) fn run_shown_with<H: Hook>(
+        &mut self,
+        h: &mut H,
+        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+        max_bytes: Option<usize>,
+    ) -> Result<Shown, Fault> {
+        self.track_moves = H::ACTIVE;
+        match self.run(h, args, Some(max_bytes))? {
+            Ended::Shown(s) => Ok(Shown::Value(s)),
+            Ended::Outcome(Outcome::Exited(n)) => Ok(Shown::Exited(n)),
+            Ended::Outcome(Outcome::Value(_)) => Err(Fault::internal(
+                "a shown run ended without showing its value",
+            )),
+        }
     }
 }
 
@@ -598,15 +656,19 @@ impl<'p> Machine<'p, '_, '_> {
         &mut self,
         h: &mut H,
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
-    ) -> Result<Outcome, Fault> {
-        self.run_unlocated(h, args).map_err(|f| self.located(f))
+        show: Option<Option<usize>>,
+    ) -> Result<Ended, Fault> {
+        self.run_unlocated(h, args, show)
+            .map_err(|f| self.located(f))
     }
 
+    /// `show`: show the entry's value, cut at this many bytes, before releasing the globals.
     fn run_unlocated<H: Hook>(
         &mut self,
         h: &mut H,
         args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
-    ) -> Result<Outcome, Fault> {
+        show: Option<Option<usize>>,
+    ) -> Result<Ended, Fault> {
         // The entry task; applied arguments run in it too.
         self.tasks.push(Task::new("expr".into()));
         self.live = 1;
@@ -619,7 +681,7 @@ impl<'p> Machine<'p, '_, '_> {
         }
         let mut v = match self.drive(h)? {
             Outcome::Value(w) => w,
-            o => return Ok(o),
+            o => return Ok(Ended::Outcome(o)),
         };
         let args = match args(&mut self.heap) {
             Ok(a) => a,
@@ -642,16 +704,43 @@ impl<'p> Machine<'p, '_, '_> {
                             return Err(self.report(h, f));
                         }
                     }
-                    return r;
+                    return r.map(Ended::Outcome);
                 }
             };
         }
+        // Shown while the globals are still there: a canonical function may read one (A7).
+        let shown = match show {
+            None => None,
+            Some(max) => {
+                let s = self.show_value(v, max);
+                let freed = self.heap.dec(v);
+                match s.and_then(|s| freed.map(|()| s)) {
+                    Ok(s) => Some(s),
+                    Err(mut f) => {
+                        // A fault that unwound its canonical call: release the rest too, so
+                        // the heap is left as an unwound run leaves it.
+                        if !f.ends_run()
+                            && self
+                                .release_globals()
+                                .and_then(|()| self.abandon_conts())
+                                .is_ok()
+                        {
+                            f.unwound = true;
+                        }
+                        return Err(self.report(h, f));
+                    }
+                }
+            }
+        };
         // A normal end: release the globals, then settle every continuation still suspended
         // (H30), so the heap holds only what the result holds.
         if let Err(f) = self.release_globals().and_then(|()| self.abandon_conts()) {
             return Err(self.report(h, f));
         }
-        Ok(Outcome::Value(v))
+        Ok(match shown {
+            Some(s) => Ended::Shown(s),
+            None => Ended::Outcome(Outcome::Value(v)),
+        })
     }
 
     /// `f` located and shown to `h`, as it leaves the run (or `h`'s own fault, if it ends the
@@ -705,6 +794,10 @@ impl<'p> Machine<'p, '_, '_> {
                     self.schedule()
                 }
                 Step::TaskDone => self.schedule(),
+                Step::NestedDone(_) | Step::NestedUnwound => {
+                    let f = Fault::internal("a nested call ended outside its caller");
+                    return Err(self.report(h, f));
+                }
                 Step::Exit(n) => return Ok(Outcome::Exited(n)),
                 Step::Finished(w) => {
                     debug_assert_eq!(self.cur, 0, "only the entry task returns to the root");
@@ -876,7 +969,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.frame().locals[v as usize] = w;
     }
 
-    fn step(&mut self) -> Result<Step, Fault> {
+    pub(crate) fn step(&mut self) -> Result<Step, Fault> {
         self.budget.charge()?;
         if let Some(w) = self.task_mut().resume.take() {
             return self.resume(w);
@@ -1271,6 +1364,7 @@ impl<'p> Machine<'p, '_, '_> {
                 self.group_wait(g)
             }
             Ret::Mutex(m, d) => self.mutex_return(m, d, v),
+            Ret::Nested => Ok(Step::NestedDone(v)),
             // The handled body returned: the handler is gone, and the return clause (or the
             // identity) gives the handle's value.
             Ret::Handle(k) => {
@@ -1643,6 +1737,22 @@ impl<'p> Machine<'p, '_, '_> {
                 self.option(w)
             }
             Not => Word::bool(!self.bool(a[0])?),
+            // Through canonical functions (L1 A6); the raw arms below are the fast path.
+            Eq if !self.prog.canon.is_empty() => {
+                Word::bool(structural::compare_in(self, a[0], a[1])? == std::cmp::Ordering::Equal)
+            }
+            Compare if !self.prog.canon.is_empty() => {
+                Word::int(match structural::compare_in(self, a[0], a[1])? {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            Hash if !self.prog.canon.is_empty() => Word::int(structural::hash_in(self, a[0])?),
+            Show if !self.prog.canon.is_empty() => {
+                let s = structural::show_in(self, a[0], None)?;
+                self.string(s)
+            }
             Eq => Word::bool(structural::eq(
                 &self.heap,
                 self.prog,

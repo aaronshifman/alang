@@ -12,8 +12,7 @@ use crate::budget::{Budget, Config, Fault, Site};
 use crate::control::Halt;
 use crate::heap::Heap;
 use crate::locate::trace_lines;
-use crate::machine::{CapturedIo, Frame, GState, Guard, Machine, NoHook, Outcome};
-use crate::structural::show_bounded;
+use crate::machine::{CapturedIo, Frame, GState, Guard, Machine, NoHook, Shown};
 use crate::tasks::TaskId;
 use crate::value::Word;
 
@@ -219,20 +218,21 @@ impl DebugHook {
         }
         let out = match shared {
             Err(f) => Err(f),
-            Ok(()) => sub.run_with(&mut NoHook, &|h: &mut Heap| {
-                for &w in &args {
-                    h.inc(w)?;
-                }
-                Ok(args.clone())
-            }),
+            // Shown in the sub-run, before its globals are released (L1 A7).
+            Ok(()) => sub.run_shown_with(
+                &mut NoHook,
+                &|h: &mut Heap| {
+                    for &w in &args {
+                        h.inc(w)?;
+                    }
+                    Ok(args.clone())
+                },
+                Some(VALUE_BYTES),
+            ),
         };
         let shown = match out {
-            Ok(Outcome::Value(w)) => {
-                let s = show_bounded(&sub.heap, &ext, w, VALUE_BYTES, &mut *sub.budget);
-                let freed = sub.heap.dec(w);
-                s.and_then(|s| freed.map(|()| s))
-            }
-            Ok(Outcome::Exited(_)) => Err(Fault::internal("a pure expression exited the program")),
+            Ok(Shown::Value(s)) => Ok(s),
+            Ok(Shown::Exited(_)) => Err(Fault::internal("a pure expression exited the program")),
             Err(f) => Err(f),
         };
         // A run that ended normally or unwound has released them; one cut short has not.

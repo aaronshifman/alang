@@ -110,6 +110,8 @@ impl Machine<'_, '_, '_> {
             }
             Ret::Scope(g, _) => self.drain(g),
             Ret::Task => self.unwound_end(false),
+            // A canonical call's frame: `call_nested` takes the fault.
+            Ret::Nested => Ok(Step::NestedUnwound),
             Ret::Root => self.unwound_end(true),
             // A handled body's bottom frame: the handler goes, and the unwind goes on into
             // whoever ran the `handle` or resumed the body (`None`: the bottom of a dropped

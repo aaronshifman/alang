@@ -18,7 +18,7 @@ use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
 use crate::locate::trace_lines;
 use crate::machine::{CapturedIo, Hook, Io, Machine, Moved, Outcome, Ret, truncation_marker};
-use crate::structural::{show, show_bounded};
+use crate::structural::{show, show_raw};
 use crate::tasks::TaskId;
 
 /// Where the answer to one command goes.
@@ -128,6 +128,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         None => Ok(Vec::new()),
     });
     let stop = match r {
+        // The representation, as every debugger display (L1 A7): the globals are released.
         Ok(Outcome::Value(w)) => match show(&m.heap, &prog, w, &mut *m.budget) {
             Ok(s) => Stop::Value(s),
             Err(f) => hook.fault_stop(&m, &f, true),
@@ -532,7 +533,7 @@ impl Hook for DebugHook {
                 let node = fun.origin_before(fr.block, fr.pc);
                 let w = fr.locals[dst as usize];
                 let mut budget = show_budget();
-                let value = show_bounded(&m.heap, prog, w, RETURNED_BYTES, &mut budget)
+                let value = show_raw(&m.heap, prog, w, RETURNED_BYTES, &mut budget)
                     .unwrap_or_else(|_| "…".into());
                 self.top = Point {
                     node,

@@ -1,0 +1,9 @@
+true
+1
+true
+(bag-of (C 1 (C 2 (N))))
+true
+true
+(C (bag-of (C 1 (C 2 (N)))) (N))
+(Pair true 5)
+-1

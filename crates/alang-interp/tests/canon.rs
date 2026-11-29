@@ -1,0 +1,117 @@
+//! Canonical-via in the interpreter (L1 A6, A7): `eq`, `compare`, `hash` and `show` see a
+//! canonical type's values through its canonical function. Every run checks leaks.
+#![allow(clippy::result_large_err)]
+
+use alang_interp::*;
+use alang_store::Codebase;
+use alang_syntax::Diagnostic;
+
+const SRC: &str = "(data L (N) (C Int L))
+(data M (MapLeaf) (MapNode Int Int M M))
+(def go (fn (acc m) (match m ((MapLeaf) acc) ((MapNode k _ l r) (go (C k (go acc r)) l)))))
+(def to-list (fn (m) (go (N) m)))
+(data D (canonical-via self-eq) (D Int))
+(def self-eq (fn (d) (if (eq d (D 1)) 0 1)))
+(data Mp (canonical-via mp-list) (Mp M))
+(def mp-list (fn (p) (match p ((Mp m) (to-list m)))))
+(def tail (C 7 (N)))
+(data G (canonical-via g-view) (G Int))
+(def g-view (fn (g) (match g ((G n) (C n tail)))))
+(def spine (fn (n m) (if (<= n 0) m (spine (- n 1) (MapNode n 0 (MapLeaf) m)))))";
+
+fn ev_with(e: &str, max_steps: u64) -> Result<String, Diagnostic> {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(SRC).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let cfg = Config {
+        max_steps,
+        check_leaks: true,
+        no_reuse: true,
+        ..Config::default()
+    };
+    match eval(&c, e, &cfg) {
+        Ok(Evaluated {
+            outcome: EvalOutcome::Value(v),
+            ..
+        }) => Ok(v),
+        Ok(o) => panic!("{e}: {o:?}"),
+        Err(ds) => Err(ds.into_iter().next().unwrap()),
+    }
+}
+
+fn ev(e: &str) -> Result<String, Diagnostic> {
+    ev_with(e, 1_000_000)
+}
+
+#[test]
+fn shapes_with_the_same_view_are_equal() {
+    assert_eq!(
+        ev("(let ((a (Mp (MapNode 2 0 (MapNode 1 0 (MapLeaf) (MapLeaf)) (MapLeaf)))) (b (Mp (MapNode 1 0 (MapLeaf) (MapNode 2 0 (MapLeaf) (MapLeaf)))))) (Pair (eq a b) (Pair (compare a b) (eq (hash a) (hash b)))))").unwrap(),
+        "(Pair true (Pair 0 true))"
+    );
+    // Without the canonical function the shapes differ.
+    assert_eq!(
+        ev("(eq (MapNode 2 0 (MapNode 1 0 (MapLeaf) (MapLeaf)) (MapLeaf)) (MapNode 1 0 (MapLeaf) (MapNode 2 0 (MapLeaf) (MapLeaf))))").unwrap(),
+        "false"
+    );
+}
+
+// check_leaks is on: an unwound canonical call leaves nothing allocated.
+#[test]
+fn canonical_functions_nest_at_most_64_deep_and_the_fault_is_located_there() {
+    for e in [
+        "(eq (Pair 1 (D 2)) (Pair 1 (D 3)))",
+        "(show (D 2))",
+        "(hash (D 2))",
+        "(compare (D 2) (D 3))",
+        // eval's value, shown in the machine.
+        "(D 2)",
+    ] {
+        let d = ev(e).unwrap_err();
+        assert_eq!(d.code, "eval.stack_overflow", "{e}: {d:?}");
+        assert!(
+            d.message
+                .contains("canonical functions run more than 64 deep, one inside another")
+                && d.message.contains("in `self-eq`"),
+            "{e}: {}",
+            d.message
+        );
+    }
+}
+
+/// A10: `eq` of one word skips the canonical call, which could only agree.
+#[test]
+fn pointer_equal_arguments_skip_the_canonical_call() {
+    assert_eq!(
+        ev("(let ((a (D 2))) (Pair (eq a a) (compare a a)))").unwrap(),
+        "(Pair true 0)"
+    );
+}
+
+#[test]
+fn eval_shows_values_through_the_canonical_function() {
+    assert_eq!(
+        ev("(Mp (MapNode 1 0 (MapLeaf) (MapLeaf)))").unwrap(),
+        "(C 1 (N))"
+    );
+    // The canonical function reads a global: the value is shown before globals are released.
+    assert_eq!(ev("(G 1)").unwrap(), "(C 1 (C 7 (N)))");
+    assert_eq!(
+        ev("(Pair (G 1) tail)").unwrap(),
+        "(Pair (C 1 (C 7 (N))) (C 7 (N)))"
+    );
+}
+
+#[test]
+fn canonical_calls_charge_the_budget() {
+    // Measured: the raw run takes about 5600 steps, the canonical one about 11300.
+    const STEPS: u64 = 8000;
+    let raw = "(let ((a (spine 200 (MapLeaf))) (b (spine 200 (MapLeaf)))) (eq a b))";
+    let canonical =
+        "(let ((a (Mp (spine 200 (MapLeaf)))) (b (Mp (spine 200 (MapLeaf))))) (eq a b))";
+    // Building the values and comparing them structurally fits the budget.
+    assert_eq!(ev_with(raw, STEPS).unwrap(), "true");
+    // The canonical calls' steps count too.
+    assert_eq!(ev(canonical).unwrap(), "true");
+    let d = ev_with(canonical, STEPS).unwrap_err();
+    assert_eq!(d.code, "eval.budget_exceeded", "{d:?}");
+}

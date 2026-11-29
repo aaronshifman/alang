@@ -2622,3 +2622,171 @@ fn std_maps_agree_natively() {
         format!("{pairs}\n(map-from-list (Cons (Pair 0 0) (Cons (Pair 1 1) (Nil))))\n")
     );
 }
+
+/// `update` replaces a definition and prints one `moved` line per dependent that moved.
+#[test]
+fn update_replaces_a_definition_and_reports_moves() {
+    let dir = temp_dir("update");
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    std::fs::write(dir.join("a.al"), "(def k 1)\n(def use-k (fn () k))").unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        &db,
+        dir.join("a.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    std::fs::write(dir.join("k.al"), "(def k 2)").unwrap();
+    let o = alang(&[
+        "update",
+        "--codebase",
+        &db,
+        "k",
+        dir.join("k.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("moved term use-k ") && l.contains(" -> ")),
+        "{out}"
+    );
+    let o = alang(&["eval", "--codebase", &db, "(use-k)"]);
+    assert_eq!(stdout(&o), "2 : Int\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `update NAME -` reads the new form from stdin; a spec's new property is checked.
+#[test]
+fn update_reads_stdin_and_updates_a_spec() {
+    let dir = temp_dir("update-stdin");
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    std::fs::write(
+        dir.join("f.al"),
+        "(spec f : (-> Int Int) (prop p (fn (x) (eq (f x) x))))\n(def f (fn (x) x))",
+    )
+    .unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        &db,
+        dir.join("f.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang_with_stdin(
+        &["update", "--codebase", &db, "f", "-"],
+        "(spec f : (-> Int Int) (prop p (fn (x) (eq (f x) x))) (prop q (fn () (eq (f 0) 0))))",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.lines().any(|l| l == "f/q: passed (example)"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `update --json` prints the MCP tool's reply as one line.
+#[test]
+fn update_json_is_the_mcp_result() {
+    let dir = temp_dir("update-json");
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    std::fs::write(dir.join("a.al"), "(def k 1)\n(def use-k (fn () k))").unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        &db,
+        dir.join("a.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    std::fs::write(dir.join("k.al"), "(def k 2)").unwrap();
+    let o = alang(&[
+        "update",
+        "--json",
+        "--codebase",
+        &db,
+        "k",
+        dir.join("k.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort();
+    assert_eq!(keys, ["checks", "moved", "todo"], "{out}");
+    assert!(
+        v["moved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "use-k"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `update` of a name that does not exist is a diagnostic (status 1), with nothing on stdout.
+#[test]
+fn update_of_a_missing_name_exits_1_with_a_diagnostic() {
+    let dir = temp_dir("update-missing");
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    std::fs::write(dir.join("a.al"), "(def k 1)").unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        &db,
+        dir.join("a.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    std::fs::write(dir.join("nope.al"), "(def nope 2)").unwrap();
+    let o = alang(&[
+        "update",
+        "--codebase",
+        &db,
+        "nope",
+        dir.join("nope.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    assert_eq!(codes(&o), ["store.not_found"], "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `define -` reads stdin; `--json` prints the MCP tool's reply.
+#[test]
+fn define_takes_stdin_and_json() {
+    let dir = temp_dir("define-stdin");
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    let o = alang_with_stdin(&["define", "--codebase", &db, "-"], "(def k 1)");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "k : Int\n");
+    let o = alang_with_stdin(&["define", "--json", "--codebase", &db, "-"], "(def j 1)");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["items"][0]["name"], "j", "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--json`, `--namespace` and `--include-libs` are refused by commands that don't take them.
+#[test]
+fn json_namespace_and_include_libs_are_refused_elsewhere() {
+    let o = alang(&["eval", "--json", "--codebase", "x.db", "1"]);
+    status(&o, 2);
+    assert!(
+        stderr(&o)
+            .contains("only `define`, `update`, `view`, `ls`, `find` and `typeof` take `--json`"),
+        "{}",
+        stderr(&o)
+    );
+    for flag in [&["--namespace", "geo"][..], &["--include-libs"][..]] {
+        let mut args = vec!["define", "--codebase", "x.db", "f.al"];
+        args.extend(flag);
+        let o = alang(&args);
+        status(&o, 2);
+        assert!(
+            stderr(&o).contains("only `ls` and `find` take `--namespace` and `--include-libs`"),
+            "{}",
+            stderr(&o)
+        );
+    }
+}

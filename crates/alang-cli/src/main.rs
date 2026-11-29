@@ -41,7 +41,6 @@
 #![allow(clippy::result_large_err)]
 
 use std::io::Write;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -49,11 +48,13 @@ use alang_interp::{Config, EvalOutcome, ProcessIo, eval_with};
 use alang_mcp::{Options, Reply, Worker};
 use alang_store::Kind;
 use alang_syntax::Diagnostic;
-use serde_json::json;
+use serde_json::{Value, json};
 
+use alang_mcp::tools::{self, DefineParams, UpdateParams};
 use alang_mcp::tree;
 
 mod debug;
+mod render;
 
 const USAGE: &str = "usage:
   alang guide
@@ -195,6 +196,13 @@ struct Args {
     allow_net: bool,
     /// `--allow-fs` was given (`serve`'s eval and debug sessions use any path).
     allow_fs: bool,
+    /// `--json` was given (`define`, `update`, `view`, `ls`, `find` and `typeof` print the MCP
+    /// tool's reply).
+    json: bool,
+    /// `--namespace <ns>` (`ls` and `find` look only in `ns`).
+    namespace: Option<String>,
+    /// `--include-libs` was given (`ls` and `find` also look in installed libraries).
+    include_libs: bool,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -231,6 +239,9 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--real-clock" if flags => a.real_clock = true,
             "--allow-net" if flags => a.allow_net = true,
             "--allow-fs" if flags => a.allow_fs = true,
+            "--json" if flags => a.json = true,
+            "--namespace" if flags => a.namespace = Some(value(arg)?),
+            "--include-libs" if flags => a.include_libs = true,
             "-o" if flags => a.out = Some(value(arg)?.into()),
             "--trials" if flags => {
                 let v = value(arg)?;
@@ -338,75 +349,48 @@ fn exit_status(n: i64) -> u8 {
     u8::try_from(n).unwrap_or(255)
 }
 
-/// The line `define` and `import` print for an item.
-fn item_line(i: &alang_store::Item) -> String {
-    match i.kind {
-        Kind::Data | Kind::Effect => i.type_text.clone(),
-        Kind::Term | Kind::Spec | Kind::Law => format!("{} : {}", i.name, i.type_text),
-        Kind::Assumption => format!("(assume-total {})", i.name),
+/// Prints `json` as one line, or `lines` one per line.
+fn emit(json: bool, v: Value, lines: Vec<String>) {
+    if json {
+        println!("{v}");
+    } else {
+        for l in lines {
+            println!("{l}");
+        }
     }
 }
 
-/// The check lines after a mutation. A check that errors or panics must not fail the mutation
-/// that already committed, so it becomes one `checks: unchecked (...)` line saying why.
-fn mutation_check_lines(
-    r: std::thread::Result<Result<Vec<alang_check::CheckResult>, Diagnostic>>,
-) -> Vec<String> {
-    let why = match r {
-        Ok(Ok(rs)) => return rs.iter().map(check_line).collect(),
-        Ok(Err(e)) => format!("{}: {}", e.code, e.message),
-        Err(_) => "internal: the checker panicked".to_string(),
-    };
-    vec![format!("checks: unchecked ({why})")]
+/// The strings in the JSON array `v`.
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|l| l.as_str().unwrap_or_default().to_string())
+        .collect()
 }
 
-fn define(codebase: PathBuf, file: &str) -> Result<ExitCode, ExitCode> {
-    let source = std::fs::read_to_string(file).map_err(|e| {
-        fail(&[Diagnostic::new(
-            "cli.read",
-            format!("cannot read `{file}`: {e}"),
-        )])
-    })?;
+fn define(codebase: PathBuf, file: &str, json: bool) -> Result<ExitCode, ExitCode> {
+    let source = read_text(file)?;
     let w = open(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
-        let d = st.cb.define(&source)?;
-        st.changed();
-        let mut lines: Vec<String> = d
-            .items
-            .iter()
-            .map(|i| {
-                let line = item_line(i);
-                if i.kind == Kind::Term && d.effects_inferred.contains(&i.name) {
-                    format!(
-                        "{line}  ; effects inferred: an arrow written without ! constrains nothing"
-                    )
-                } else {
-                    line
-                }
-            })
-            .collect();
-        lines.extend(
-            d.warnings
-                .iter()
-                .map(|w| format!("warning {}: {}", w.code, w.message)),
-        );
-        // The definitions are committed; a failing check must not turn that into an error.
-        let scope = alang_check::Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())));
-        // `ALANG_CHECK_TIME_MS` overrides the budget (see `State::check_time`).
-        let default = alang_check::CheckConfig::default();
-        let cfg = alang_check::CheckConfig {
-            time: st.check_budget(default.time),
-            ..default
-        };
-        lines.extend(mutation_check_lines(catch_unwind(AssertUnwindSafe(|| {
-            alang_check::check(&mut st.cb, &scope, &cfg)
-        }))));
-        Ok(json!(lines))
+        let rep = tools::define_report(st, DefineParams { source })?;
+        Ok(json!({ "json": tools::define_json(&rep), "lines": render::define_lines(&rep) }))
     });
     let v = r.map_err(|ds| fail(&ds))?;
-    for line in v.as_array().into_iter().flatten() {
-        println!("{}", line.as_str().unwrap_or_default());
-    }
+    emit(json, v["json"].clone(), strings(&v["lines"]));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn update(codebase: PathBuf, name: String, file: &str, json: bool) -> Result<ExitCode, ExitCode> {
+    // Opened before the text is read, so a missing codebase never waits on stdin.
+    let w = open_existing(codebase)?;
+    let source = read_text(file)?;
+    let r: Reply = w.call_blocking(move |st| {
+        let rep = tools::update_report(st, UpdateParams { name, source })?;
+        Ok(json!({ "json": tools::update_json(&rep), "lines": render::update_lines(&rep) }))
+    });
+    let v = r.map_err(|ds| fail(&ds))?;
+    emit(json, v["json"].clone(), strings(&v["lines"]));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -449,46 +433,6 @@ fn eval(
         v["type"].as_str().unwrap_or_default()
     );
     Ok(ExitCode::SUCCESS)
-}
-
-/// One line per check result: `name: status` with a pass's evidence (and, for random trials,
-/// the seed), then the counterexample (with what found it: the seed, the size at which
-/// enumeration found it, or the solver) or fault, a drift mark, and, under `--prove`, why a
-/// property was not proved; then any warnings.
-fn check_line(r: &alang_check::CheckResult) -> String {
-    use alang_check::{Evidence, ProofStatus, Status};
-    let mut s = format!("{}: {}", r.property, r.status_text());
-    if r.status == Status::Passed && r.evidence == Some(Evidence::Sampled) {
-        s.pop();
-        s.push_str(&format!(", seed {})", r.seed));
-    }
-    if let Some(ce) = &r.counterexample {
-        // A refutation keeps sampling's seed and evidence (A16), but the solver found it.
-        let refuted = r.proof.as_ref().map(|p| p.status) == Some(ProofStatus::Refuted);
-        let found = match r.evidence {
-            _ if refuted => "found by the solver".to_string(),
-            Some(Evidence::Exhaustive { bound, .. }) => format!("exhaustive, size {bound}"),
-            _ => format!("seed {}", r.seed),
-        };
-        s.push_str(&format!(" with {} ({found})", ce.join(" ")));
-    }
-    if let Some(f) = &r.fault {
-        s.push_str(&format!(" ({f})"));
-    }
-    if r.drifted {
-        s.push_str(" [drifted: re-approve with `alang lock`]");
-    }
-    // `--prove` on a property it didn't prove: say why, after the evidence it kept.
-    if let Some(p) = r.proof.as_ref().filter(|p| p.status != ProofStatus::Proved) {
-        s.push_str(&format!("; proof: {}", p.status.as_str()));
-        if let Some(why) = &p.reason {
-            s.push_str(&format!(" ({why})"));
-        }
-    }
-    for w in &r.warnings {
-        s.push_str(&format!("; warning {}: {}", w.code, w.message));
-    }
-    s
 }
 
 /// The `--seed` value: absent (derived), `random`, or a number.
@@ -534,7 +478,7 @@ fn check(
         let report = alang_check::check_report(&mut st.cb, &scope, &cfg).map_err(|d| vec![d])?;
         let rs = &report.results;
         let failed = rs.iter().any(|r| r.status != Status::Passed);
-        let mut lines: Vec<String> = rs.iter().map(check_line).collect();
+        let mut lines: Vec<String> = rs.iter().map(render::check_line).collect();
         // V6 A20: callers whose call-site precondition checks could not run.
         lines.extend(report.unchecked_callers.iter().map(|u| {
             format!(
@@ -795,11 +739,11 @@ fn find(codebase: PathBuf, pattern: String, docs: bool) -> Result<ExitCode, Exit
             .iter()
             .map(|i| {
                 if i.matched_notes.is_empty() {
-                    item_line(i)
+                    render::item_line(i)
                 } else {
                     let ids: Vec<String> =
                         i.matched_notes.iter().map(|n| format!("#{n}")).collect();
-                    format!("{}  notes: {}", item_line(i), ids.join(" "))
+                    format!("{}  notes: {}", render::item_line(i), ids.join(" "))
                 }
             })
             .collect();
@@ -944,7 +888,7 @@ fn import(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
     refuse_existing(&codebase)?;
     let items = import_into(&codebase, &dir, tree::ImportOptions::default())?;
     for i in &items {
-        println!("{}", item_line(i));
+        println!("{}", render::item_line(i));
     }
     print_todo(&codebase)?;
     Ok(ExitCode::SUCCESS)
@@ -1278,6 +1222,21 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     if a.allow_fs && cmd != "serve" {
         return Err(usage("only `serve` takes `--allow-fs`"));
     }
+    if a.json
+        && !matches!(
+            cmd.as_str(),
+            "define" | "update" | "view" | "ls" | "find" | "typeof"
+        )
+    {
+        return Err(usage(
+            "only `define`, `update`, `view`, `ls`, `find` and `typeof` take `--json`",
+        ));
+    }
+    if (a.namespace.is_some() || a.include_libs) && !matches!(cmd.as_str(), "ls" | "find") {
+        return Err(usage(
+            "only `ls` and `find` take `--namespace` and `--include-libs`",
+        ));
+    }
     if cmd == "migrate" {
         if a.codebase.is_some()
             || a.main.is_some()
@@ -1328,7 +1287,12 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         "define" => {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
-            define(codebase, &a.positional[0])
+            define(codebase, &a.positional[0], a.json)
+        }
+        "update" => {
+            no_extra(&a, 2)?;
+            only_codebase(&a)?;
+            update(codebase, a.positional[0].clone(), &a.positional[1], a.json)
         }
         "eval" => {
             no_extra(&a, 1)?;
@@ -1467,23 +1431,6 @@ mod tests {
         assert_eq!(exit_status(255), 255);
         assert_eq!(exit_status(256), 255);
         assert_eq!(exit_status(-1), 255);
-    }
-
-    #[test]
-    fn a_failed_check_becomes_one_unchecked_line() {
-        let r =
-            std::panic::catch_unwind(|| -> Result<Vec<alang_check::CheckResult>, Diagnostic> {
-                panic!("x")
-            });
-        assert_eq!(
-            mutation_check_lines(r),
-            vec!["checks: unchecked (internal: the checker panicked)".to_string()]
-        );
-        assert_eq!(
-            mutation_check_lines(Ok(Err(Diagnostic::new("store.broken", "boom")))),
-            vec!["checks: unchecked (store.broken: boom)".to_string()]
-        );
-        assert!(mutation_check_lines(Ok(Ok(vec![]))).is_empty());
     }
 
     #[test]

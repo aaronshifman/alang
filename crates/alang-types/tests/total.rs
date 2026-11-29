@@ -436,3 +436,31 @@ fn a_polymorphic_eq_constrained_heap_read_diverges() {
     let src = format!("{CB}{get}{knot}");
     assert!(type_of(&src, "f").contains("div"), "{}", type_of(&src, "f"));
 }
+
+/// A type holding a canonical type that holds a function holds one too: a read has `div`.
+#[test]
+fn reading_a_type_that_holds_a_canonical_function_holder_diverges() {
+    let src =
+        format!("{CB}(data U (U Cb Int))\n(def get (fn (r) (match (ref-get r) ((U _ n) n))))");
+    assert_eq!(type_of(&src, "get"), "(-> (Ref U) (! [st div] Int))");
+}
+
+/// An annotation's type variable is a skolem; eq on it does not make a heap read of it total,
+/// so a closed row without `div` is refused.
+#[test]
+fn an_annotated_eq_constrained_heap_read_without_div_is_refused() {
+    let ds = check_program(
+        &Env::new(),
+        &parse_program(
+            "(def get : (forall (a) (-> (Ref a) a (! [st] a)))
+  (fn (r x) (let ((v (ref-get r))) (if (eq v x) v x))))",
+        )
+        .unwrap(),
+    )
+    .expect_err("a closed [st] row lacks div");
+    assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:?}");
+    assert!(
+        ds[0].hint.as_deref().is_some_and(|h| h.contains("ref-get")),
+        "{ds:?}"
+    );
+}

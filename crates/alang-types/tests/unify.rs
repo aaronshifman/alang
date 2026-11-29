@@ -4,7 +4,7 @@ use alang_types::*;
 struct Info;
 
 impl ConInfo for Info {
-    fn con_first_order(&self, name: &str) -> bool {
+    fn con_structural(&self, name: &str) -> bool {
         name != "Box"
     }
 }

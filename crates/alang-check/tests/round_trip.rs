@@ -40,7 +40,12 @@ fn broken() -> Codebase {
         .unwrap();
     assert_eq!(n, 1);
     drop(conn);
-    Codebase::open(&path).unwrap()
+    // Copied into memory, so the forged file can go.
+    let c = Codebase::open(&path).unwrap().snapshot().unwrap();
+    for ext in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+    }
+    c
 }
 
 fn status(rs: &[alang_check::CheckResult], name: &str) -> Status {
@@ -71,7 +76,8 @@ fn a_round_trip_law_that_does_not_check_fails_alone() {
     assert_eq!(bad.status, Status::Failed);
     let fault = bad.fault.as_deref().unwrap();
     assert!(
-        fault.contains("h.fn-n") && fault.contains("round-trip law"),
+        fault.starts_with("resolve.unknown_var: unknown variable `h.fn-n`")
+            && fault.contains("round-trip law"),
         "{fault}"
     );
     // By name, and from the cache alone.
@@ -95,7 +101,8 @@ fn a_round_trip_law_that_does_not_check_fails_alone() {
     assert_eq!(status(&touched, "h.Fn/round-trip"), Status::Failed);
     // The strict listing says why.
     let e = c.via_laws().unwrap_err();
-    assert!(e.message.contains("h.fn-n"), "{e:?}");
+    assert_eq!(e.code, "resolve.unknown_var", "{e:?}");
+    assert!(e.message.contains("`h.fn-n`"), "{e:?}");
 }
 
 #[test]

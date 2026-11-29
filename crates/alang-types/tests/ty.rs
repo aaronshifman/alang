@@ -88,7 +88,7 @@ fn letter_names() {
 struct AllFo;
 
 impl ConInfo for AllFo {
-    fn con_first_order(&self, _: &str) -> bool {
+    fn con_structural(&self, _: &str) -> bool {
         true
     }
 }

@@ -264,7 +264,7 @@ fn compute_first_order(env: &mut Env, batch: &[String]) {
 }
 
 /// Whether a field type contains no function, with data parameters assumed first-order.
-/// `first_order` itself, never `con_first_order`: a canonical-via type may hold a function,
+/// `first_order` itself, never `con_structural`: a canonical-via type may hold a function,
 /// and a type holding one does too (`heap_safe` relies on it).
 fn field_first_order(env: &Env, t: &Ty) -> bool {
     match t {

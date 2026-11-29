@@ -22,7 +22,9 @@ const SRC: &str = "(data L (N) (C Int L))
 (def mps (fn (n m acc) (if (<= n 0) acc (mps (- n 1) m (MsCons (Mp m) acc)))))
 (def cb-of (fn (n) (Cb n (fn (x) (+ x n)))))
 (def cb-id (fn (c) (match c ((Cb n _) n))))
-(data Cb (generate-via cb-of) (canonical-via cb-id) (Cb Int (-> Int Int)))";
+(data Cb (generate-via cb-of) (canonical-via cb-id) (Cb Int (-> Int Int)))
+(def w-cb (fn (w) (match w ((W c _) c))))
+(data W (canonical-via w-cb) (W Cb (-> Int Int)))";
 
 fn ev_with(e: &str, max_steps: u64) -> Result<String, Diagnostic> {
     ev_config(
@@ -157,4 +159,22 @@ fn a_type_holding_a_function_is_seen_through_its_canonical_view() {
     assert_eq!(ev("(eq (cb-of 1) (cb-of 2))").unwrap(), "false");
     assert_eq!(ev("(show (Cb 3 (fn (x) x)))").unwrap(), "\"(cb-of 3)\"");
     assert_eq!(ev("(Pair (cb-of 3) 1)").unwrap(), "(Pair (cb-of 3) 1)");
+}
+
+/// A view that holds another canonical type that holds a function: W is compared through its
+/// Cb, which is compared through its id.
+#[test]
+fn a_view_may_hold_another_canonical_type_that_holds_a_function() {
+    assert_eq!(
+        ev("(let ((a (W (Cb 1 (fn (x) x)) (fn (x) x))) (b (W (cb-of 1) (fn (x) (* x 2))))) (Pair (eq a b) (Pair (compare a (W (cb-of 2) (fn (x) x))) (eq (hash a) (hash b)))))").unwrap(),
+        "(Pair true (Pair -1 true))"
+    );
+    assert_eq!(
+        ev("(eq (W (cb-of 1) (fn (x) x)) (W (cb-of 2) (fn (x) x)))").unwrap(),
+        "false"
+    );
+    assert_eq!(
+        ev("(show (W (cb-of 3) (fn (x) x)))").unwrap(),
+        "\"(cb-of 3)\""
+    );
 }

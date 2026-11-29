@@ -74,8 +74,8 @@ fn first_order_is_a_fixpoint_over_fields() {
     assert!(fo("Loop"));
     assert!(!fo("Bad1"));
     assert!(!fo("Bad2"));
-    assert!(!env.con_first_order("Fun"));
-    assert!(env.con_first_order("Int"));
+    assert!(!env.con_structural("Fun"));
+    assert!(env.con_structural("Int"));
 }
 
 #[test]

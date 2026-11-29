@@ -74,7 +74,10 @@ pub struct DataInfo {
     /// parameters are a constructor scheme's `Gen(0..)` and row parameters its `RowGen(0..)`,
     /// each in parameter order.
     pub row_params: Vec<bool>,
-    /// No constructor field contains a function, assuming the parameters are first-order.
+    /// No constructor field contains a function, assuming the parameters are first-order, and
+    /// the type has no row parameter or existential. Not eq legality (see
+    /// `ConInfo::con_structural`, which a canonical-via type passes even when this is false):
+    /// `heap_safe` relies on it meaning "holds no function".
     pub first_order: bool,
     /// A type of its own recursive group occurs in a negative position of one of its
     /// constructors' fields, so matching it can tie a recursive knot (`div`). Derived from the
@@ -273,7 +276,7 @@ impl Default for Env {
 impl ConInfo for Env {
     // Structural, not "holds no function": a canonical-via type is compared through its
     // canonical view, which `check_via` keeps structural. Recomputed on demand, like sendable.
-    fn con_first_order(&self, name: &str) -> bool {
+    fn con_structural(&self, name: &str) -> bool {
         !OPAQUE_TYPES.contains(&name) && self.data_structural(name, &mut Vec::new())
     }
     // Recomputed on demand rather than stored, so nothing new is encoded for stored images.
@@ -301,6 +304,15 @@ impl Env {
     /// structural), or no row parameter, no existential and only structural fields. A type
     /// that is not data is structural unless it is an identity-only built-in. `seen` breaks
     /// recursion (assumed structural while being checked).
+    ///
+    /// A canonical-via is trusted here before `check_via` has validated it: a batch's eq uses
+    /// are inferred before `check_options` runs. That is sound because a refused option always
+    /// fails the whole batch: `check_program_with` returns every `check_options` error as
+    /// `Err`, the store's two-pass define (a `ViaChecks::Defer` data pass, then the code pass
+    /// with the batch's types as `Declared`) fails on the code pass's errors, and the store's
+    /// re-validations (`via::revalidate_users`, `Watch::after`) refuse the batch. A propagated
+    /// definition whose check fails goes to todo with its batch, leaving the stored, validated
+    /// option in place.
     fn data_structural(&self, name: &str, seen: &mut Vec<String>) -> bool {
         let Some(d) = self.data(name) else {
             return !OPAQUE_TYPES.contains(&name);

@@ -109,7 +109,7 @@ fn canonical_cycle(env: &Env, t: &Ty, name: &str) -> Option<Vec<String>> {
 fn structural(env: &Env, t: &Ty) -> bool {
     match t {
         Ty::Fun(..) => false,
-        Ty::Con(n, xs) => env.con_first_order(n) && xs.iter().all(|x| structural(env, x)),
+        Ty::Con(n, xs) => env.con_structural(n) && xs.iter().all(|x| structural(env, x)),
         Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::Row(..) | Ty::RowGen(_) => true,
     }
 }
@@ -525,7 +525,9 @@ fn canonical_problem(env: &Env, d: &DataInfo, g: &str, s: &Scheme) -> Option<(St
     }
     if !structural(env, res) {
         return Some((
-            format!("{actual}, whose result can hold a function"),
+            format!(
+                "{actual}, whose result can hold a function or a value eq cannot compare (Ref, Array, Chan, ...)"
+            ),
             format!(
                 "make `{g}` return a value without functions, such as a sorted list of `{t}`'s parts"
             ),

@@ -9,8 +9,10 @@ use crate::ty::{Link, TaskFlag, TvId, Tvs, Ty, ULabel};
 
 /// What unification needs to know about type constructors.
 pub trait ConInfo {
-    /// Whether `name` applied to first-order arguments is first-order.
-    fn con_first_order(&self, name: &str) -> bool;
+    /// Whether eq, compare, hash and show can walk `name` applied to structural arguments (a
+    /// canonical-via type can, even if it holds a function). Not "holds no function": that is
+    /// `DataInfo::first_order`.
+    fn con_structural(&self, name: &str) -> bool;
     /// Whether data type `name` applied to sendable arguments is sendable: no constructor field
     /// mentions Ref or Array. Unification checks `Ref` and `Array` themselves by name.
     fn con_sendable(&self, _name: &str) -> bool {
@@ -830,7 +832,7 @@ impl Tvs {
             }
             Ty::Fun(..) => Some(self.zonk(t)),
             Ty::Con(n, xs) => {
-                if !info.con_first_order(n) {
+                if !info.con_structural(n) {
                     return Some(self.zonk(t));
                 }
                 xs.iter().find_map(|x| self.first_order_violation(info, x))
@@ -846,7 +848,7 @@ impl Tvs {
             Ty::Var(_) | Ty::Skolem(..) | Ty::Row(..) | Ty::RowGen(_) => None,
             Ty::Fun(..) => Some(self.zonk(t)),
             Ty::Con(n, xs) => {
-                if !info.con_first_order(n) {
+                if !info.con_structural(n) {
                     return Some(self.zonk(t));
                 }
                 xs.iter().find_map(|x| self.structural_violation(info, x))

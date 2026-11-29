@@ -59,7 +59,7 @@ fn prints_bound_variables_through_bindings() {
 struct AllFirstOrder;
 
 impl ConInfo for AllFirstOrder {
-    fn con_first_order(&self, _: &str) -> bool {
+    fn con_structural(&self, _: &str) -> bool {
         true
     }
 }

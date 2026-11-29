@@ -7,7 +7,7 @@ use alang_types::*;
 struct Info;
 
 impl ConInfo for Info {
-    fn con_first_order(&self, _: &str) -> bool {
+    fn con_structural(&self, _: &str) -> bool {
         true
     }
     fn con_sendable(&self, name: &str) -> bool {

@@ -660,11 +660,7 @@ pub fn define(st: &mut State, p: DefineParams) -> Reply {
         out["warnings"] = json!(
             d.warnings
                 .iter()
-                .map(|w| {
-                    let mut v = json!(w);
-                    v["severity"] = json!("warning");
-                    v
-                })
+                .map(|w| with_severity(w, "warning"))
                 .collect::<Vec<_>>()
         );
     }
@@ -721,9 +717,14 @@ fn no_solver_note(rs: &[CheckResult]) -> Option<Value> {
         "no SMT solver: no proof could be attempted this call (cached proofs still count)",
     )
     .hint("set ALANG_SMT to z3's path, or install it (mise install / brew install z3)");
+    Some(with_severity(&d, "info"))
+}
+
+/// `d` as JSON, with a `severity` (`info`, `warning`) for a diagnostic that is not an error.
+fn with_severity(d: &Diagnostic, severity: &str) -> Value {
     let mut v = json!(d);
-    v["severity"] = json!("info");
-    Some(v)
+    v["severity"] = json!(severity);
+    v
 }
 
 /// The call-level `check.preconditions_unchecked` note (info, V6 A20): the callers whose
@@ -734,9 +735,7 @@ fn preconditions_note(unchecked: &[UncheckedCaller]) -> Option<Value> {
     }
     let d = Diagnostic::new("check.preconditions_unchecked", preconditions_text(unchecked))
         .hint("these calls were not checked against their callees' requires rows; keep their inputs within them by hand, or move the call into a function the solver can follow");
-    let mut v = json!(d);
-    v["severity"] = json!("info");
-    Some(v)
+    Some(with_severity(&d, "info"))
 }
 
 /// The note's message: `could not check the calls to callees with requires in `shout` (uses

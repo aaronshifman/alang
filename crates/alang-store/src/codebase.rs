@@ -1701,7 +1701,7 @@ impl Codebase {
                         "effect.main_unhandled",
                         format!(
                             "`{}` performs {}, which no handler handles, so build and eval of it \
-                             will refuse it (type.unhandled_effect)",
+                             will refuse it",
                             item.name,
                             user.join(", ")
                         ),
@@ -1807,6 +1807,8 @@ impl Codebase {
             out.items.extend(more.items);
             out.refines.extend(more.refines);
             out.effects_inferred.extend(more.effects_inferred);
+            // Always empty: define_forms never sets warnings (only define_batches adds them);
+            // kept for symmetry with the other fields.
             out.warnings.extend(more.warnings);
         }
         Ok(out)

@@ -207,7 +207,9 @@ pub const REWRITE_HINT: &str = "export it with the alang that made it (`alang ex
      (take n xs), (map-put k v m), (send v ch), (write-file text path)), change the first line of \
      DIR/.alang-export to `alang-export 2`, delete DIR/libs/lib/std (the new image gets the current \
      std), edit and re-mark any other bundle under DIR/libs the same way, then `alang import \
-     --codebase NEW DIR` into a new image";
+     --codebase NEW DIR` into a new image; when it refuses a bundle with lib.state_mismatch, set \
+     `state` in that bundle's lib.toml (and in its parent's [deps.NAME] entry, if nested) to the \
+     hash the error reports and import again";
 
 pub(crate) fn needs_rewrite(found: i64) -> Diagnostic {
     Diagnostic::new(

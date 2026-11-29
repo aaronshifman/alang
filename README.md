@@ -40,10 +40,15 @@ order, and there is no automatic migration. Export it with the alang that made i
 `(map-put k v m)`, `(send v ch)`, `(write-file text path)`), change the first line of
 `DIR/.alang-export` to `alang-export 2`, delete `DIR/libs/lib/std` (the new image gets the current
 std), edit and re-mark any other bundle under `DIR/libs` the same way, then
-`alang import --codebase NEW DIR` into a new image. An export tree from before S1 is refused likewise, with `import.needs_rewrite`. `alang migrate OLD NEW`
-copies a format-5 image into a new file in the current format, leaving the old file untouched; it
-still refuses an image with `store.prelude_conflict` when a current name is now a builtin or prelude
-name. A later format will use it to bring images forward.
+`alang import --codebase NEW DIR` into a new image. Editing a library bundle changes its contents'
+hash, so the import refuses it with `lib.state_mismatch`, naming the hash its contents now have:
+set `state` in that bundle's `lib.toml` to it (for a bundle nested under another, also the `state`
+in the parent's `[deps.NAME]` entry, then the parent's own when it is refused in turn) and import
+again. An export tree from before S1 is refused likewise, with `import.needs_rewrite`.
+`alang migrate OLD NEW` copies a format-5 image into a new file in the current format, leaving the
+old file untouched; an image without std gains the builtin std. It still refuses an image with
+`store.prelude_conflict` when a current name is now a builtin or prelude name. A later format will
+use it to bring images forward.
 
 ## Using it from Claude Code
 
@@ -293,7 +298,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | `alang lock <name>` / `unlock <name>` / `locks` | Approve, un-approve and list locked specs, laws and assumptions (see below). |
 | `alang assumptions` | List every `(assume-total NAME)` claim: `NAME<TAB>current` or `NAME<TAB>stale`, with `<TAB>locked` or `<TAB>drifted` when locked. |
 | `alang export <dir>` | Write the codebase as source files, notes, locks and library bundles, for git. Refuses while `todo` has entries. |
-| `alang import <dir>` | Build a new codebase file from an exported directory. A directory with no `libs/lib/std` gets the builtin std there. |
+| `alang import <dir>` | Build a new codebase file from an exported directory. A directory with no `libs/lib/std` (even if std is mounted elsewhere) gets the builtin std at `lib.std`. |
 | `alang lib install\|upgrade\|remove\|ls\|pack\|unmount …` | Manage libraries (bundles made by `lib pack`, or `builtin` for std). |
 
 `eval` and `build` need an existing codebase. `import` refuses an existing one.

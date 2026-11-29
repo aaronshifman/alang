@@ -516,9 +516,9 @@ fn a_pre_s1_export_imports_after_the_documented_steps() {
     std::fs::write(tree.join(".alang-export"), "alang-export 1\n").unwrap();
     std::fs::write(std_dir.join(".alang-export"), "alang-export 1\n").unwrap();
     let f = tree.join("terms/f.al");
-    let new_src = std::fs::read_to_string(&f).unwrap();
-    assert!(new_src.contains("(take 1 xs)"), "{new_src}");
-    std::fs::write(&f, new_src.replace("(take 1 xs)", "(take xs 1)")).unwrap();
+    let current = std::fs::read_to_string(&f).unwrap();
+    assert!(current.contains("(take 1 xs)"), "{current}");
+    std::fs::write(&f, current.replace("(take 1 xs)", "(take xs 1)")).unwrap();
     let import = |name: &str| {
         let b = d.join(name);
         (
@@ -535,16 +535,24 @@ fn a_pre_s1_export_imports_after_the_documented_steps() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(1), "{err}");
     assert!(err.contains("import.needs_rewrite"), "{err}");
+    assert!(
+        err.contains(&format!("`{}` was exported", tree.display())),
+        "{err}"
+    );
     assert!(err.contains("libs/lib/std"), "{err}");
     assert!(!b.exists());
     // Re-marking only the top leaves the old std, which is refused, not silently installed.
-    std::fs::write(&f, new_src.clone()).unwrap();
+    std::fs::write(&f, current).unwrap();
     std::fs::write(tree.join(".alang-export"), "alang-export 2\n").unwrap();
     let (o, b) = import("c.alang");
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(1), "{err}");
     assert!(err.contains("import.needs_rewrite"), "{err}");
-    assert!(err.contains("lib/std"), "{err}");
+    assert!(
+        err.contains(&format!("`{}` was exported", std_dir.display())),
+        "{err}"
+    );
+    assert!(err.contains("delete this directory"), "{err}");
     assert!(!b.exists());
     // Deleting the old std: the new image gets the builtin one.
     std::fs::remove_dir_all(&std_dir).unwrap();
@@ -563,6 +571,191 @@ fn a_pre_s1_export_imports_after_the_documented_steps() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.starts_with("(Cons 1 (Nil))"), "{out}");
+    let o = alang(&["eval", "--codebase", b, "lib.std.version"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.starts_with("\"0.4.0\""), "{out}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The documented recovery for a pre-S1 export with a library bundle: `outer` (bundling `bits`
+/// at `outer.lib.bits`) is used from user code. After editing and re-marking both bundles, the
+/// import refuses each with `lib.state_mismatch`, innermost first, naming the hash its contents
+/// now have; setting `state` to it (in the bundle's `lib.toml` and, for `bits`, in `outer`'s
+/// `[deps.bits]` entry) imports.
+#[test]
+fn a_pre_s1_export_with_a_library_imports_after_the_documented_steps() {
+    let d = temp("pre-s1-lib");
+    let p = |name: &str| d.join(name).to_str().unwrap().to_string();
+    let write = |name: &str, text: &str| {
+        std::fs::write(d.join(name), text).unwrap();
+        p(name)
+    };
+    let ok = |args: &[&str]| {
+        let o = alang(args);
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let one = write("one.al", "(def one 1)\n");
+    let bits = write(
+        "bits.al",
+        "(namespace bits)\n(def dbl (fn (x) (shift-left 1 x)))\n",
+    );
+    ok(&["define", "--codebase", &p("bits.alang"), &bits]);
+    let bits_bundle = p("bits");
+    ok(&[
+        "lib",
+        "pack",
+        "--codebase",
+        &p("bits.alang"),
+        "bits",
+        &bits_bundle,
+        "--version",
+        "1.0.0",
+    ]);
+    let outer = write(
+        "outer.al",
+        "(namespace outer)\n(def quad (fn (x) (lib.bits.dbl (lib.bits.dbl x))))\n",
+    );
+    let dev = p("outer.alang");
+    ok(&["define", "--codebase", &dev, &one]);
+    ok(&[
+        "lib",
+        "install",
+        "--codebase",
+        &dev,
+        &bits_bundle,
+        "--as",
+        "outer.lib.bits",
+    ]);
+    ok(&["define", "--codebase", &dev, &outer]);
+    let outer_bundle = p("outer");
+    ok(&[
+        "lib",
+        "pack",
+        "--codebase",
+        &dev,
+        "outer",
+        &outer_bundle,
+        "--version",
+        "0.1.0",
+    ]);
+    let user = p("user.alang");
+    let h = write("h.al", "(def h (fn (x) (+ 1 (lib.outer.quad x))))\n");
+    ok(&["define", "--codebase", &user, &one]);
+    ok(&["lib", "install", "--codebase", &user, &outer_bundle]);
+    ok(&["define", "--codebase", &user, &h]);
+    let tree = d.join("tree");
+    ok(&["export", "--codebase", &user, tree.to_str().unwrap()]);
+
+    // What an alang from before S1 would have written: old markers, `dbl` in the old order, and
+    // the states that alang hashed.
+    let outer_dir = tree.join("libs/lib/outer");
+    let bits_dir = outer_dir.join("lib/bits");
+    let std_dir = tree.join("libs/lib/std");
+    for dir in [&tree, &std_dir, &outer_dir, &bits_dir] {
+        std::fs::write(dir.join(".alang-export"), "alang-export 1\n").unwrap();
+    }
+    let dbl = bits_dir.join("terms/dbl.al");
+    let current = std::fs::read_to_string(&dbl).unwrap();
+    assert!(current.contains("(shift-left 1 x)"), "{current}");
+    std::fs::write(
+        &dbl,
+        current.replace("(shift-left 1 x)", "(shift-left x 1)"),
+    )
+    .unwrap();
+    let state_line = |toml: &str| -> String {
+        let l = toml.lines().find(|l| l.starts_with("state = ")).unwrap();
+        l.trim_start_matches("state = ")
+            .trim_matches('"')
+            .to_string()
+    };
+    let outer_toml = outer_dir.join("lib.toml");
+    let bits_toml = bits_dir.join("lib.toml");
+    let outer_state = state_line(&std::fs::read_to_string(&outer_toml).unwrap());
+    let bits_state = state_line(&std::fs::read_to_string(&bits_toml).unwrap());
+    let (old_outer, old_bits) = ("1".repeat(64), "2".repeat(64));
+    let restate = |path: &Path, from: &str, to: &str| {
+        let t = std::fs::read_to_string(path).unwrap();
+        assert!(t.contains(from), "{t}");
+        std::fs::write(path, t.replace(from, to)).unwrap();
+    };
+    restate(&outer_toml, &outer_state, &old_outer);
+    restate(&outer_toml, &bits_state, &old_bits);
+    restate(&bits_toml, &bits_state, &old_bits);
+
+    let import = |name: &str| {
+        let b = d.join(name);
+        let o = alang(&[
+            "import",
+            "--codebase",
+            b.to_str().unwrap(),
+            tree.to_str().unwrap(),
+        ]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        if !o.status.success() {
+            assert_eq!(o.status.code(), Some(1), "{err}");
+            assert!(!b.exists());
+        }
+        (o.status.success(), err, b)
+    };
+    // The documented steps: the top's sources need no edit; re-mark it and delete the old std.
+    std::fs::write(tree.join(".alang-export"), "alang-export 2\n").unwrap();
+    std::fs::remove_dir_all(&std_dir).unwrap();
+    let (_, err, _) = import("a.alang");
+    assert!(err.contains("import.needs_rewrite"), "{err}");
+    assert!(
+        err.contains(&format!("`{}` was exported", outer_dir.display())),
+        "{err}"
+    );
+    assert!(err.contains("[deps.NAME]"), "{err}");
+    // Edit and re-mark the bundles.
+    std::fs::write(&dbl, &current).unwrap();
+    for dir in [&outer_dir, &bits_dir] {
+        std::fs::write(dir.join(".alang-export"), "alang-export 2\n").unwrap();
+    }
+    // Each refusal names the hash to record, innermost first.
+    let reported = |err: &str| -> String {
+        let at = err.find("but its contents hash to ").unwrap() + "but its contents hash to ".len();
+        err[at..at + 64].to_string()
+    };
+    let (_, err, _) = import("b.alang");
+    assert!(
+        err.contains("lib.state_mismatch") && err.contains("`bits` 1.0.0"),
+        "{err}"
+    );
+    let new_bits = reported(&err);
+    assert_eq!(new_bits, bits_state);
+    restate(&bits_toml, &old_bits, &new_bits);
+    restate(&outer_toml, &old_bits, &new_bits);
+    let (_, err, _) = import("c.alang");
+    assert!(
+        err.contains("lib.state_mismatch") && err.contains("`outer` 0.1.0"),
+        "{err}"
+    );
+    let new_outer = reported(&err);
+    assert_eq!(new_outer, outer_state);
+    restate(&outer_toml, &old_outer, &new_outer);
+    let (imported, err, b) = import("e.alang");
+    assert!(imported, "{err}");
+    let b = b.to_str().unwrap();
+    let out = ok(&["lib", "ls", "--codebase", b]);
+    let mounts: Vec<&str> = out.lines().map(|l| l.split(' ').next().unwrap()).collect();
+    assert_eq!(
+        mounts,
+        ["lib.outer", "lib.outer.lib.bits", "lib.std"],
+        "{out}"
+    );
+    assert!(
+        out.contains("lib.std std 0.4.0 ") && out.ends_with(" builtin\n"),
+        "{out}"
+    );
+    assert!(ok(&["eval", "--codebase", b, "(h 1)"]).starts_with("5 "));
+    assert!(ok(&["eval", "--codebase", b, "lib.std.version"]).starts_with("\"0.4.0\""));
     let _ = std::fs::remove_dir_all(&d);
 }
 

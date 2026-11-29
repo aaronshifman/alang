@@ -93,13 +93,16 @@ loopback addresses (a refusal is `(Err (NotAllowed))`, with a `net.not_allowed` 
 `--allow-net` lets them reach any host. The CLI's own `eval` and `debug` are unrestricted.
 
 `alang migrate` copies an image in the current format (5) into a new file, by export and
-import; the old file is left untouched. A later image format will use it to bring images
-forward. An image from before S1 (format 4 or older) is refused with `store.needs_rewrite`:
-export it with the alang that made it, edit the sources to the new argument order (an operation
-takes the value it works on last: (take n xs), (send v ch)), change the first line of
-DIR/.alang-export to `alang-export 2`, delete DIR/libs/lib/std (the new image gets the current
-std), edit and re-mark any other bundle under DIR/libs the same way, and import it into a new
-image. An import whose tree has no libs/lib/std installs the builtin std there.
+import; the old file is left untouched, and an image without std gains the builtin std. A later
+image format will use it to bring images forward. An image from before S1 (format 4 or older) is
+refused with `store.needs_rewrite`: export it with the alang that made it, edit the sources to
+the new argument order (an operation takes the value it works on last: (take n xs), (send v ch)),
+change the first line of DIR/.alang-export to `alang-export 2`, delete DIR/libs/lib/std (the new
+image gets the current std), edit and re-mark any other bundle under DIR/libs the same way, and
+import it into a new image; when the import refuses a bundle with lib.state_mismatch, set `state`
+in that bundle's lib.toml (and in its parent's [deps.NAME] entry, if nested) to the hash the
+error reports and import again. A tree with no libs/lib/std (even if std is mounted elsewhere)
+gets the builtin std at lib.std.
 
 `debug` runs an expression paused (or, with `--replay`, a property's most recent failing
 check, paused at its entry) and reads commands from stdin, one per line: `s` step, `n` next,
@@ -951,7 +954,8 @@ fn fresh_bundle_notes(b: &alang_store::Bundle, mount: &str, out: &mut Vec<(Kind,
 /// `alang migrate OLD NEW`: copies an image into a new file in the current format (spec §6,
 /// plan A15), by export and import. An image from before S1 (format 4 or older) is refused by
 /// `open_legacy` with `store.needs_rewrite`, before anything is written. OLD is opened read-only
-/// and left untouched. Fresh locks and notes stay fresh; libraries keep their recorded sources.
+/// and left untouched. Fresh locks and notes stay fresh; libraries keep their recorded sources;
+/// an image without std gains the builtin std (the import installs it at `lib.std`).
 fn migrate(old: PathBuf, new: PathBuf) -> Result<ExitCode, ExitCode> {
     if !old.is_file() {
         return Err(no_codebase(&old));

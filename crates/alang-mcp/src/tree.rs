@@ -651,6 +651,20 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
     match std::fs::read_to_string(&marker) {
         Ok(t) if t == MARKER_TEXT => {}
         Ok(t) if t == MARKER_BEFORE_S1 => {
+            // An old std bundle is dropped, not edited.
+            let hint = if dir.ends_with(Path::new(MOUNTS).join(DEPS).join("std")) {
+                "delete this directory instead of editing it (the new image gets the current std) \
+                 and import again"
+            } else {
+                "edit its sources to the new order (an operation takes the value it works on \
+                 last: (take n xs), (map-put k v m), (send v ch), (write-file text path)), then \
+                 change the first line of its .alang-export to `alang-export 2` and import \
+                 again; delete the export's libs/lib/std instead of editing it (the new image \
+                 gets the current std), edit and re-mark any other bundle under libs the same \
+                 way, and when the import refuses one with lib.state_mismatch, set `state` in \
+                 its lib.toml (and in its parent's [deps.NAME] entry, if nested) to the hash the \
+                 error reports"
+            };
             return Err(vec![
                 Diagnostic::new(
                     "import.needs_rewrite",
@@ -660,14 +674,7 @@ pub fn read_tree(dir: &Path) -> Result<Vec<Source>, Vec<Diagnostic>> {
                         dir.display()
                     ),
                 )
-                .hint(
-                    "edit its sources to the new order (an operation takes the value it works \
-                     on last: (take n xs), (map-put k v m), (send v ch), (write-file text path)), \
-                     then change the first line of its .alang-export to `alang-export 2` and \
-                     import again; delete the export's libs/lib/std instead of editing it (the \
-                     new image gets the current std), and edit and re-mark any other bundle \
-                     under libs the same way",
-                ),
+                .hint(hint),
             ]);
         }
         _ => {
@@ -1278,6 +1285,26 @@ mod tests {
         assert!(h.contains("alang-export 2"), "{h}");
         assert!(h.contains("(take n xs)"), "{h}");
         assert!(h.contains("libs/lib/std"), "{h}");
+        assert!(h.contains("lib.state_mismatch"), "{h}");
+        // An old std bundle is to be deleted, not edited; another bundle is edited.
+        let std_dir = d.join(MOUNTS).join(DEPS).join("std");
+        let other = d.join(MOUNTS).join(DEPS).join("stdx");
+        for b in [&std_dir, &other] {
+            std::fs::create_dir_all(b).unwrap();
+            std::fs::write(b.join(MARKER), "alang-export 1\n").unwrap();
+        }
+        let e = read_tree(&std_dir).unwrap_err();
+        assert_eq!(e[0].code, "import.needs_rewrite", "{e:?}");
+        let h = e[0].hint.as_deref().unwrap();
+        assert!(h.starts_with("delete this directory"), "{h}");
+        let e = read_tree(&other).unwrap_err();
+        assert!(
+            e[0].hint
+                .as_deref()
+                .unwrap()
+                .starts_with("edit its sources")
+        );
+        std::fs::remove_dir_all(d.join(MOUNTS)).unwrap();
         // After the edit and the marker change, it reads.
         std::fs::write(d.join(MARKER), "alang-export 2\n").unwrap();
         std::fs::write(d.join("terms/f.al"), "(def f (fn (xs) (take 1 xs)))\n").unwrap();

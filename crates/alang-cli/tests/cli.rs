@@ -3065,8 +3065,24 @@ fn find_by_name_from_the_cli() {
 fn json_output_equals_the_mcp_result() {
     use serde_json::{Value, json};
     let (dir, db) = spec_codebase("json-mcp");
-    let runs: [(&[&str], &str, Value); 7] = [
+    // A law, and a lock on `f`'s spec, so `view` shows checks and locks.
+    std::fs::write(dir.join("law.al"), "(law f-id (fn (x) (eq (f x) x)))").unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        &db,
+        dir.join("law.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["lock", "--codebase", &db, "f"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["view", "--json", "--codebase", &db, "f"]);
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+    assert_eq!(v["spec"]["locks"][0]["state"], "locked", "{v}");
+    let runs: [(&[&str], &str, Value); 9] = [
         (&["view", "f"], "view", json!({ "name": "f" })),
+        (&["view", "f-id"], "view", json!({ "name": "f-id" })),
+        (&["view", "f/p"], "view", json!({ "name": "f/p" })),
         (&["ls"], "ls", json!({})),
         (
             &["ls", "lib.std.map."],

@@ -782,7 +782,7 @@ fn typeof_(codebase: PathBuf, expr: String, json: bool) -> Result<ExitCode, Exit
         open_existing(codebase)?,
         json,
         move |st| tools::type_of_report(st, TypeofParams { expr }),
-        |t| json!({ "type": t }),
+        |t| tools::type_of_json(t),
         |t| vec![t.clone()],
     )
 }

@@ -1273,9 +1273,14 @@ pub fn type_of_report(st: &mut State, p: TypeofParams) -> Result<String, Vec<Dia
     Ok(type_text(&checked.scheme.to_surface()))
 }
 
-/// The `typeof` tool: `type_of_report` as `{"type": …}`.
+/// The `typeof` tool's reply for a type: `{"type": …}`.
+pub fn type_of_json(t: &str) -> Value {
+    json!({ "type": t })
+}
+
+/// The `typeof` tool: `type_of_report` rendered by `type_of_json`.
 pub fn type_of(st: &mut State, p: TypeofParams) -> Reply {
-    Ok(json!({ "type": type_of_report(st, p)? }))
+    Ok(type_of_json(&type_of_report(st, p)?))
 }
 
 /// A term's spec as `view` shows it.

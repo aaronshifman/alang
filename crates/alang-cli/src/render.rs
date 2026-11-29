@@ -115,7 +115,7 @@ pub fn update_lines(r: &UpdateReport) -> Vec<String> {
 }
 
 /// `view`'s lines (C6 spec §5.2): a `; KIND NAME : TYPE  #HASH8` header (a data type or effect
-/// shows its head instead), the source, then the spec with its checks and locks, a law's checks,
+/// shows its head instead; without a type, ` : TYPE` is left out), the source, then the spec with its checks and locks, a law's checks,
 /// the item's lock, a splice's expansion and the notes marker. Every line that isn't source
 /// begins with `;`.
 pub fn view_lines(r: &ViewReport) -> Vec<String> {
@@ -124,6 +124,10 @@ pub fn view_lines(r: &ViewReport) -> Vec<String> {
         Kind::Data => format!("; data {}  #{}", i.type_text, i.hash.short()),
         // An effect's head already reads `effect NAME`.
         Kind::Effect => format!("; {}  #{}", i.type_text, i.hash.short()),
+        // An assumption, or a term with no current name, has no type to show.
+        _ if i.type_text.is_empty() => {
+            format!("; {} {}  #{}", i.kind.as_str(), i.name, i.hash.short())
+        }
         _ => format!(
             "; {} {} : {}  #{}",
             i.kind.as_str(),
@@ -278,12 +282,19 @@ mod tests {
             items: vec![
                 item(Kind::Term, "f", "(-> Int Int)", 2),
                 item(Kind::Spec, "f/p", "(-> Int Bool)", 0),
+                item(Kind::Spec, "f/pre", "(-> Int Bool)", 0),
                 item(Kind::Data, "List", "(List a)", 0),
             ],
-            check: [(
-                (Kind::Spec, "f/p".to_string()),
-                "passed (exhaustive ≤4)".to_string(),
-            )]
+            check: [
+                (
+                    (Kind::Spec, "f/p".to_string()),
+                    "passed (exhaustive ≤4)".to_string(),
+                ),
+                (
+                    (Kind::Spec, "f/pre".to_string()),
+                    "precondition".to_string(),
+                ),
+            ]
             .into_iter()
             .collect(),
         };
@@ -292,6 +303,7 @@ mod tests {
             [
                 "f : (-> Int Int)  (notes: 2)",
                 "f/p : (-> Int Bool)  [passed (exhaustive ≤4)]",
+                "f/pre : (-> Int Bool)  [precondition]",
                 "(List a)",
             ]
         );
@@ -329,5 +341,118 @@ mod tests {
             expanded: None,
         };
         assert_eq!(view_lines(&r)[0], "; effect Walk  #1a1a1a1a");
+    }
+    fn report(i: alang_store::Item, source: &str) -> ViewReport {
+        ViewReport {
+            view: alang_store::Viewed {
+                item: i,
+                source: source.into(),
+                notes: None,
+                spec: None,
+            },
+            spec: None,
+            law_checks: None,
+            lock: None,
+            expanded: None,
+        }
+    }
+
+    fn lock(state: alang_store::LockState) -> alang_store::LockView {
+        alang_store::LockView {
+            state,
+            approved_source: None,
+            moved_helpers: vec![],
+            helpers_unknown: false,
+        }
+    }
+
+    fn failed(property: &str) -> CheckResult {
+        CheckResult {
+            property: property.into(),
+            status: alang_check::Status::Failed,
+            counterexample: Some(vec!["0".into()]),
+            fault: None,
+            seed: 7,
+            trials: 1,
+            discarded: None,
+            warnings: vec![],
+            drifted: false,
+            evidence: None,
+            proof: None,
+        }
+    }
+
+    #[test]
+    fn view_headers_leave_out_a_missing_type() {
+        let header = |i| view_lines(&report(i, ""))[0].clone();
+        assert_eq!(
+            header(item(Kind::Assumption, "f", "", 0)),
+            "; assumption f  #1a1a1a1a"
+        );
+        assert_eq!(
+            header(item(Kind::Term, "f#1a1a1a1a", "", 0)),
+            "; term f#1a1a1a1a  #1a1a1a1a"
+        );
+        assert_eq!(
+            header(item(Kind::Spec, "f/p", "(-> Int Bool)", 0)),
+            "; spec f/p : (-> Int Bool)  #1a1a1a1a"
+        );
+        assert_eq!(
+            header(item(Kind::Law, "l", "(-> Int Bool)", 0)),
+            "; law l : (-> Int Bool)  #1a1a1a1a"
+        );
+    }
+
+    #[test]
+    fn view_lines_show_checks_locks_errors_and_notes() {
+        use alang_store::LockState::{Drifted, Locked};
+        let mut r = report(
+            item(Kind::Law, "l", "(-> Int Bool)", 0),
+            "(law l (fn (x) false))",
+        );
+        r.law_checks = Some(vec![failed("l")]);
+        r.lock = Some(lock(Drifted));
+        r.view.notes = Some(alang_store::NoteSummary {
+            count: 2,
+            stale: 1,
+            chars: 412,
+        });
+        assert_eq!(
+            view_lines(&r),
+            [
+                "; law l : (-> Int Bool)  #1a1a1a1a",
+                "(law l (fn (x) false))",
+                "; l: failed with 0 (seed 7)",
+                "; lock l: drifted",
+                "; notes: 2 (1 stale), 412 chars (read them with `alang notes`)",
+            ]
+        );
+        let mut r = report(
+            item(Kind::Term, "f", "(-> Int Int)", 0),
+            "(def f (splice (g)))",
+        );
+        r.spec = Some(alang_mcp::tools::SpecPart {
+            source: "(spec f : (-> Int Int) (prop p (fn (x) false)))".into(),
+            checks: vec![failed("f/p")],
+            locks: vec![("f/p".into(), lock(Locked))],
+        });
+        r.lock = Some(lock(Locked));
+        r.expanded = Some(Err(alang_syntax::Diagnostic::new(
+            "splice.io",
+            "it printed",
+        )));
+        assert_eq!(
+            view_lines(&r),
+            [
+                "; term f : (-> Int Int)  #1a1a1a1a",
+                "(def f (splice (g)))",
+                "; spec",
+                "(spec f : (-> Int Int) (prop p (fn (x) false)))",
+                "; f/p: failed with 0 (seed 7)",
+                "; lock f/p: locked",
+                "; lock f: locked",
+                "; expanded_error splice.io: it printed",
+            ]
+        );
     }
 }

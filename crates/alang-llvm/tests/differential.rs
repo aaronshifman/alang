@@ -83,9 +83,15 @@ fn corpus_matches_the_interpreter() {
     assert_eq!(ran, 21);
 }
 
-/// A canonical function that compares values of its own type: `eq`, `show` and `hash` each run
-/// it more than 64 deep (L1 A6). Each row is (source, code, same message).
-const CANONICAL_FAULTS: [(&str, &str, bool); 3] = [
+/// A canonical function that compares values of its own type: `compare`, `eq`, `show` and `hash`
+/// each run it more than 64 deep (L1 A6). Each row is (source, code, same message).
+const CANONICAL_FAULTS: [(&str, &str, bool); 4] = [
+    (
+        "(data D (canonical-via d-rep) (D Int))\n(def d-rep (fn (d) (if (eq d (D 1)) 0 1)))\n\
+         (def main (fn () (let ((x (compare (D 2) (D 3)))) unit)))",
+        "eval.stack_overflow",
+        true,
+    ),
     (
         "(data D (canonical-via d-rep) (D Int))\n(def d-rep (fn (d) (if (eq d (D 1)) 0 1)))\n\
          (def main (fn () (let ((x (eq (D 2) (D 3)))) unit)))",

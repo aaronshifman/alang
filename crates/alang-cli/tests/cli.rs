@@ -2481,15 +2481,35 @@ fn canonical_maps_agree_natively() {
   (lappend (lfilter (fn (k) (eq (% k 2) 1)) (lrange 0 n)) (lfilter (fn (k) (eq (% k 2) 0)) (lrange 0 n)))))))
 (def main (fn () (let ((a (println (show (lmap (fn (n) (Pair (eq (up n) (odd-even n))
     (Pair (compare (up n) (odd-even n)) (eq (hash (up n)) (hash (odd-even n)))))) (lrange 1 9)))))
-  (b (println (show (up 2))))) unit)))
+  (b (println (show (up 2))))
+  (c (println (show (Pair (eq (up 2) (up 3)) (compare (up 2) (up 3))))))
+  (d (let ((ms (C (up 1) (C (up 2) (C (up 3) (N))))) (ns (C (odd-even 1) (C (odd-even 2) (C (odd-even 3) (N))))))
+    (println (show (Pair ms (Pair (eq (hash ms) (hash ns)) (Pair (compare ms ns) (eq ms ns))))))))
+  (e (println (show (Pair (nest 2) (Pair (eq (nest 3) (nest-oe 3)) (Pair (eq (hash (nest 3)) (hash (nest-oe 3)))
+    (Pair (compare (nest 2) (nest 3)) (compare (nest-oe 3) (nest 2))))))))))
+  unit)))
+(def nest (fn (n) (tm-from-list (lmap (fn (k) (Pair k (up k))) (lrange 0 n)))))
+(def nest-oe (fn (n) (tm-from-list (lmap (fn (k) (Pair k (odd-even k)))
+  (lappend (lfilter (fn (k) (eq (% k 2) 1)) (lrange 0 n)) (lfilter (fn (k) (eq (% k 2) 0)) (lrange 0 n)))))))
 ";
+    // c: unequal maps (the early return while canonical values are held); d: a list of maps
+    // (each released after its own walk); e: maps of maps (a nested canonical type).
     let Some(out) = native_agrees_with_eval("canonical-maps", src) else {
         return;
     };
     let pairs = "(C (Pair true (Pair 0 true)) ".repeat(8) + "(N)" + &")".repeat(8);
+    let lines: Vec<&str> = out.lines().collect();
     assert_eq!(
-        out,
-        format!("{pairs}\n(tm-from-list (C (Pair 0 0) (C (Pair 1 1) (N))))\n")
+        lines,
+        [
+            pairs.as_str(),
+            "(tm-from-list (C (Pair 0 0) (C (Pair 1 1) (N))))",
+            "(Pair false -1)",
+            "(Pair (C (tm-from-list (C (Pair 0 0) (N))) (C (tm-from-list (C (Pair 0 0) (C (Pair 1 1) (N)))) \
+             (C (tm-from-list (C (Pair 0 0) (C (Pair 1 1) (C (Pair 2 2) (N))))) (N)))) (Pair true (Pair 0 true)))",
+            "(Pair (tm-from-list (C (Pair 0 (tm-from-list (N))) (C (Pair 1 (tm-from-list (C (Pair 0 0) (N)))) (N)))) \
+             (Pair true (Pair true (Pair -1 1))))",
+        ]
     );
 }
 

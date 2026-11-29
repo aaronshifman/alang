@@ -347,6 +347,10 @@ __attribute__((noreturn)) void rt_unreachable(int32_t fid) {
 
 /* ---- allocation and reference counting ------------------------------------------------ */
 /* ---- threads -------------------------------------------------------------------------- */
+/* An item on compare_words' stack; `len` is its kind: CMP_PAIR compares a and b, CMP_LENGTHS
+ * compares two arrays' lengths la and lb once their common elements compared equal, and
+ * CMP_RELEASE releases the two canonical values on top of the walk's held stack (L1 A6). */
+enum { CMP_PAIR, CMP_LENGTHS, CMP_RELEASE };
 typedef struct { W a, b; int64_t la, lb; int len; } CItem;
 typedef struct Worker Worker;
 typedef struct Thr {
@@ -4549,7 +4553,8 @@ static void depth_unwind(DepthGuard *g) { g->t->canon_depth--; }
  * through here (and the walk that called it), which restores the depth. More than
  * MAX_CANON_DEPTH calls inside one another is the interpreter's stack overflow. f is pure, so it
  * never yields; one that resumed on another thread did, which is internal, as in the
- * interpreter. The caller re-fetches thr() afterwards: alang code ran in between (A14). */
+ * interpreter. The check catches only that: a yield that resumed on the same thread passes. The
+ * caller re-fetches thr() afterwards: alang code ran in between (A14). */
 static W call_canon(int32_t fid, CanonFn f, W w) {
     Task *me = cur_task();
     if (!me) INTERNAL(fid, "a canonical function ran outside a task");
@@ -4577,6 +4582,7 @@ static void held_push(int32_t fid, Held *h, W w) {
     h->v[h->n++] = w;
 }
 static void held_pop(Held *h, size_t k) {
+    if (k > h->n) INTERNAL(-1, "held stack underflow");
     for (; k; k--) rt_dec(h->v[--h->n]);
 }
 static void held_release(Held *h) {
@@ -4587,7 +4593,6 @@ static void held_release(Held *h) {
 /* compare_words' state for its cleanup: the stack's base is restored however it ends. Once it
  * has called alang code, the thread is fetched again (A14). */
 typedef struct { Thr *t; size_t base; int called; Held held; } CmpGuard;
-#define CMP_RELEASE 2 /* a CItem `len`: release the two canonical values on top of the held stack */
 static void cmp_unwind(CmpGuard *g) {
     (g->called ? thr() : g->t)->csp = g->base;
     held_release(&g->held);
@@ -4597,12 +4602,12 @@ static int compare_words(int32_t fid, W a0, W b0) {
     CmpGuard g __attribute__((cleanup(cmp_unwind))) = { t, t->csp, 0, {0} };
     size_t base = g.base;
     int canon = alang_canon_count != 0;
-    cpush(t, fid, (CItem){a0, b0, 0, 0, 0});
+    cpush(t, fid, (CItem){a0, b0, 0, 0, CMP_PAIR});
     while (t->csp > base) {
         CItem it = t->cst[--t->csp];
         int o;
-        if (it.len == CMP_RELEASE) { held_pop(&g.held, 2); t = thr(); g.t = t; continue; }
-        if (it.len) { o = SIGN(it.la, it.lb); if (o) { t->csp = base; return o; } continue; }
+        if (it.len == CMP_RELEASE) { held_pop(&g.held, 2); continue; }
+        if (it.len == CMP_LENGTHS) { o = SIGN(it.la, it.lb); if (o) { t->csp = base; return o; } continue; }
         W a = it.a, b = it.b;
         if (a == b) continue;
         uint32_t ta, tb; W *fa, *fb; int64_t na, nb;
@@ -4618,13 +4623,13 @@ static int compare_words(int32_t fid, W a0, W b0) {
             t = thr();
             g.t = t;
             cpush(t, fid, (CItem){0, 0, 0, 0, CMP_RELEASE}); /* once (ca, cb) is compared */
-            cpush(t, fid, (CItem){ca, cb, 0, 0, 0});
+            cpush(t, fid, (CItem){ca, cb, 0, 0, CMP_PAIR});
             continue;
         }
         if (IS_INT(a) && IS_INT(b)) o = SIGN(int_of(a), int_of(b));
         else if (ctor_parts(a, &ta, &fa, &na) && ctor_parts(b, &tb, &fb, &nb)) {
             if (ta != tb) o = SIGN(ta, tb);
-            else { for (int64_t i = na - 1; i >= 0; i--) cpush(t, fid, (CItem){fa[i], fb[i], 0, 0, 0}); o = 0; }
+            else { for (int64_t i = na - 1; i >= 0; i--) cpush(t, fid, (CItem){fa[i], fb[i], 0, 0, CMP_PAIR}); o = 0; }
         } else if (!IS_PTR(a) && !IS_PTR(b)) o = SIGN(imm_payload(a), imm_payload(b)); /* Char, Bool, Unit */
         else if (IS_PTR(a) && IS_PTR(b) && HDR(a)->tag == HDR(b)->tag) {
             switch (HDR(a)->tag) {
@@ -4645,13 +4650,13 @@ static int compare_words(int32_t fid, W a0, W b0) {
             case T_FLOAT: o = SIGN(total_key(AS(Flt, a)->x), total_key(AS(Flt, b)->x)); break;
             case T_ARRAY: {
                 Arr *x = AS(Arr, a), *y = AS(Arr, b);
-                cpush(t, fid, (CItem){0, 0, x->len, y->len, 1});
+                cpush(t, fid, (CItem){0, 0, x->len, y->len, CMP_LENGTHS});
                 int64_t m = x->len < y->len ? x->len : y->len;
-                for (int64_t i = m - 1; i >= 0; i--) cpush(t, fid, (CItem){x->buf[i], y->buf[i], 0, 0, 0});
+                for (int64_t i = m - 1; i >= 0; i--) cpush(t, fid, (CItem){x->buf[i], y->buf[i], 0, 0, CMP_PAIR});
                 o = 0;
                 break;
             }
-            case T_REF: cpush(t, fid, (CItem){AS(RefO, a)->v, AS(RefO, b)->v, 0, 0, 0}); o = 0; break;
+            case T_REF: cpush(t, fid, (CItem){AS(RefO, a)->v, AS(RefO, b)->v, 0, 0, CMP_PAIR}); o = 0; break;
             default: INTERNAL(fid, "compare reached values it cannot compare");
             }
         } else INTERNAL(fid, "compare reached values it cannot compare");

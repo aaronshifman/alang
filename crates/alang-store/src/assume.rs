@@ -198,6 +198,10 @@ impl Codebase {
         }
         set_name(&tx, Kind::Assumption, name, None, "unassume").map_err(one)?;
         clear_todo(&tx, Kind::Assumption, name).map_err(one)?;
+        // A via function may need the claim: without it, it can have `div` (A2).
+        if let Some(d) = crate::via::revalidate_users(&tx, name).map_err(one)? {
+            return Err(one(d));
+        }
         let (mut moved, mut todo) = (Vec::new(), Vec::new());
         recheck_dependents(&tx, &seeds, &mut moved, &mut todo).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;

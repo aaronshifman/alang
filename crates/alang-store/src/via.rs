@@ -78,6 +78,25 @@ pub(crate) fn users(conn: &Connection, term: &str) -> DbResult<Vec<(String, Memb
     users_of(conn, &[term])
 }
 
+/// The first problem with the options that name `term` as a via function, checked against the
+/// current names: after a change to `term` that is not a move, such as dropping its assumption
+/// (which can give it `div`, A2).
+pub(crate) fn revalidate_users(conn: &Connection, term: &str) -> DbResult<Option<Diagnostic>> {
+    let users = users(conn, term)?;
+    if users.is_empty() {
+        return Ok(None);
+    }
+    let view = load_view(conn, &[])?;
+    for (t, _, role) in users {
+        let Some(d) = view.env.data(&t) else { continue };
+        let at = AstPath::root(t.clone()).child(role.option());
+        if let Some(e) = alang_types::check_via_role(&view.env, d, &t, role, &at) {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+
 /// `store.via_rename` when renaming `kind` `old` to `new` changes what a type's via name
 /// resolves to: renaming a via function, or moving a type with via options to another
 /// namespace (A1.3).

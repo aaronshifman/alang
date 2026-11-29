@@ -509,3 +509,25 @@ fn a_bundle_cannot_use_a_dependencys_opaque_constructors() {
         .unwrap_err();
     assert_eq!(ds[0].code, "resolve.opaque_ctor", "{ds:?}");
 }
+
+#[test]
+fn unassuming_a_via_function_that_needs_it_is_refused() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(namespace geo)\n(def shape-of (fn (r) (if (> r 100) (shape-of (- r 1)) (Circle r))))\n\
+         (assume-total shape-of)\n(data Shape (opaque) (generate-via shape-of) (Circle Int))",
+    )
+    .unwrap();
+    let ds = c.unassume("geo.shape-of").unwrap_err();
+    assert_eq!(ds[0].code, "type.bad_generate_via", "{ds:?}");
+    assert!(
+        ds[0].hint.as_deref().unwrap().contains("assume-total"),
+        "{ds:?}"
+    );
+    assert!(
+        c.assumptions()
+            .unwrap()
+            .iter()
+            .any(|a| a.name == "geo.shape-of")
+    );
+}

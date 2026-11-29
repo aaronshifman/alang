@@ -1494,7 +1494,9 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// The files of the codebase at `codebase`, canonical: the image, its `-wal`, `-shm` and
-/// `-journal` sidecars, and its interaction log (`<image>.interactions.jsonl`). Neither a build nor an MCP eval or debug run may write them.
+/// `-journal` sidecars, and its interaction log (`<image>.interactions.jsonl`). Neither a build
+/// nor an MCP eval or debug run may write them. If `codebase` is a symlink, the log is written
+/// under the link's name, so that one is protected too.
 pub(crate) fn protected_files(codebase: &Path) -> Vec<PathBuf> {
     let db = canonical(codebase);
     let mut protected = vec![db.clone()];
@@ -1504,13 +1506,17 @@ pub(crate) fn protected_files(codebase: &Path) -> Vec<PathBuf> {
         protected.push(PathBuf::from(s));
     }
     protected.push(crate::log::path(&db));
+    let by_link = canonical(&crate::log::path(codebase));
+    if !protected.contains(&by_link) {
+        protected.push(by_link);
+    }
     protected
 }
 
 /// Checks that `output` (as given, relative to the current directory) is somewhere a build may
 /// write: not empty, not an existing directory, and not the codebase file at `codebase`, its
-/// SQLite `-wal`, `-shm` or `-journal` files, or the image's interaction log (`<image>.interactions.jsonl`) next to it. Fails with
-/// `build.bad_output`.
+/// SQLite `-wal`, `-shm` or `-journal` files, or the image's interaction log
+/// (`<image>.interactions.jsonl`) next to it. Fails with `build.bad_output`.
 pub fn check_output(codebase: &Path, output: &Path) -> Result<(), Vec<Diagnostic>> {
     let bad = |why: &str| {
         Err(one(Diagnostic::new(

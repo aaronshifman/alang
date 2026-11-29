@@ -261,6 +261,7 @@ fn two_images_in_one_directory_have_two_logs() {
     let dir = std::env::temp_dir().join(format!("alang-two-logs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("interactions.jsonl"), "stale\n").unwrap();
     for name in ["a.alang", "b.alang"] {
         let w = Worker::open(dir.join(name)).unwrap();
         let r: Reply = w.call_blocking(|st| tools::dispatch(st, "ls", json!({})));
@@ -268,6 +269,28 @@ fn two_images_in_one_directory_have_two_logs() {
     }
     assert!(dir.join("a.alang.interactions.jsonl").is_file());
     assert!(dir.join("b.alang.interactions.jsonl").is_file());
-    assert!(!dir.join("interactions.jsonl").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("interactions.jsonl")).unwrap(),
+        "stale\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_log_of_an_image_opened_through_a_symlink_is_protected() {
+    let dir = std::env::temp_dir().join(format!("alang-link-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(Worker::open(dir.join("code.db")).unwrap());
+    std::os::unix::fs::symlink(dir.join("code.db"), dir.join("link.db")).unwrap();
+    let w = Worker::open(dir.join("link.db")).unwrap();
+    let r: Reply = w.call_blocking(|st| {
+        tools::dispatch(
+            st,
+            "eval",
+            json!({ "expr": "(write-file \"x\" \"link.db.interactions.jsonl\")" }),
+        )
+    });
+    assert_protected(&r.unwrap(), "link.db.interactions.jsonl");
     let _ = std::fs::remove_dir_all(&dir);
 }

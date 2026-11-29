@@ -23,7 +23,7 @@ pub type Reply = Result<Value, Vec<Diagnostic>>;
 pub struct State {
     pub cb: Codebase,
     pub cache: Expansions,
-    /// The codebase file's directory (for the interaction log and relative build outputs).
+    /// The codebase file's directory (for relative build outputs).
     pub dir: PathBuf,
     /// The codebase file, as given (a build must not overwrite it).
     pub path: PathBuf,

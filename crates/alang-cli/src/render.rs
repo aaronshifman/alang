@@ -115,9 +115,9 @@ pub fn update_lines(r: &UpdateReport) -> Vec<String> {
 }
 
 /// `view`'s lines (C6 spec §5.2): a `; KIND NAME : TYPE  #HASH8` header (a data type or effect
-/// shows its head instead; without a type, ` : TYPE` is left out), the source, then the spec with its checks and locks, a law's checks,
-/// the item's lock, a splice's expansion and the notes marker. Every line that isn't source
-/// begins with `;`.
+/// shows its head instead; without a type, ` : TYPE` is left out), the source, then the spec
+/// with its checks and locks, a law's checks, the item's lock, a splice's expansion and the
+/// notes marker. Every line that isn't source begins with `;`.
 pub fn view_lines(r: &ViewReport) -> Vec<String> {
     let i = &r.view.item;
     let mut out = vec![match i.kind {
@@ -342,6 +342,7 @@ mod tests {
         };
         assert_eq!(view_lines(&r)[0], "; effect Walk  #1a1a1a1a");
     }
+
     fn report(i: alang_store::Item, source: &str) -> ViewReport {
         ViewReport {
             view: alang_store::Viewed {

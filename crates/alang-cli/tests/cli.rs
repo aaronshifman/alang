@@ -48,6 +48,25 @@ fn gadt_codebase(tag: &str) -> (PathBuf, String) {
 }
 
 #[test]
+fn defining_an_existing_name_hints_at_alang_update() {
+    let (dir, db) = gadt_codebase("exists");
+    std::fs::write(dir.join("again.al"), "(def eval (fn (e) e))").unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        &db,
+        dir.join("again.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let d: serde_json::Value = serde_json::from_str(stderr(&o).lines().next().unwrap()).unwrap();
+    assert_eq!(d["code"], "store.name_exists");
+    assert_eq!(
+        d["hint"],
+        "use update to replace it (on the command line: alang update NAME FILE)"
+    );
+}
+
+#[test]
 fn define_prints_each_item() {
     let dir = temp_dir("define");
     let db = dir.join("code.db").to_string_lossy().into_owned();

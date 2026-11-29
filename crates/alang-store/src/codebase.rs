@@ -2085,7 +2085,7 @@ impl Codebase {
                         format!("`{}` is already defined", f.name()),
                     )
                     .at_path(&AstPath::root(f.name()))
-                    .hint("use update to replace it"),
+                    .hint("use update to replace it (on the command line: alang update NAME FILE)"),
                 );
             }
             if kind_of(f) == Kind::Term

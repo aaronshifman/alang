@@ -1314,7 +1314,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             errs.push(
                 Diagnostic::new("store.name_exists", what)
                     .at_path(&path)
-                    .hint("use update to replace it"),
+                    .hint("use update to replace it (on the command line: alang update NAME FILE)"),
             );
         }
         seen.push((kind, name));

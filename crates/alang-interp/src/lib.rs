@@ -20,7 +20,7 @@ mod tasks;
 mod unwind;
 mod value;
 
-pub use budget::{Budget, Config, Fault, NetPolicy, Site, cancelled_fault};
+pub use budget::{Budget, Config, Fault, FsPolicy, NetPolicy, Site, cancelled_fault};
 pub use code::{Code, CodeTerm, source, to_expr};
 pub use control::{Halt, Link, RUN_STACK, Slot, Slots};
 pub use eval::{EvalOutcome, Evaluated, Failed, Prepared, eval, eval_with, prepare_eval};

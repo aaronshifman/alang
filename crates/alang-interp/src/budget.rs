@@ -18,6 +18,18 @@ pub enum NetPolicy {
     Loopback,
 }
 
+/// Which paths the file builtins may use (F1 spec §4).
+#[derive(Debug, Clone, Default)]
+pub enum FsPolicy {
+    /// Any path, handed to the OS as given: the CLI, checks, splices and native builds.
+    #[default]
+    Open,
+    /// Only under the sandbox's root, never a protected file: MCP eval and debug sessions
+    /// unless the server runs with `--allow-fs`. A refusal is `(Err (Other "not allowed"))`, and
+    /// the run's first one is noted (`fs.not_allowed`).
+    Confined(std::sync::Arc<crate::sandbox::Sandbox>),
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub max_steps: u64,
@@ -56,6 +68,8 @@ pub struct Config {
     pub max_sockets: usize,
     /// Which hosts `net-resolve`, `tcp-connect` and `tcp-listen` may reach (N4 plan A20).
     pub net: NetPolicy,
+    /// Which paths read-file, write-file, list-dir, file-info … may use (F1).
+    pub fs: FsPolicy,
     /// Tests only: each name resolution sleeps this long first, on its own thread, standing in
     /// for a slow resolver.
     #[doc(hidden)]
@@ -84,6 +98,7 @@ impl Default for Config {
             splice: false,
             max_sockets: 1024,
             net: NetPolicy::Open,
+            fs: FsPolicy::Open,
             resolve_delay_ms: 0,
             max_resolvers: None,
         }

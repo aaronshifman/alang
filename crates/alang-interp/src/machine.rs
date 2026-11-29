@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use alang_lower::{
@@ -13,12 +14,13 @@ use alang_lower::{
 use alang_store::{Hash, NO_NODE};
 use alang_syntax::{Diagnostic, INT_MAX, INT_MIN, Lit};
 
-use crate::budget::{Budget, Config, Fault, NetPolicy, Site};
+use crate::budget::{Budget, Config, Fault, FsPolicy, NetPolicy, Site};
 use crate::code::{Code, CodeTerm};
 use crate::conc::not_sendable;
 use crate::heap::{Heap, Obj, Sock};
 use crate::net::{self, NetErr};
 use crate::os::{self, IoErr};
+use crate::sandbox::{Access, Verdict};
 use crate::structural;
 use crate::tasks::{
     Clock, Connecting, Dir, Group, GroupId, Key, Rng, State, Task, TaskId, Then, Unwind, Wait,
@@ -452,6 +454,10 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) net: NetPolicy,
     /// The run's first network refusal (A20): the builtin and the host it was given.
     net_refused: Option<(&'static str, String)>,
+    /// Which paths the file builtins may use (F1 spec §4).
+    pub(crate) fs: FsPolicy,
+    /// The run's first file refusal (F1 spec §7): the builtin, the path it was given, and why.
+    fs_refused: Option<(&'static str, String, Verdict)>,
     /// The socket keys some task has parked on and that no wake has cleared yet, in order
     /// (N4 plan A18). Entries may be stale; `schedule` drops them as it meets them.
     pub(crate) sock_keys: BTreeSet<Key>,
@@ -546,6 +552,8 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             max_sockets: config.max_sockets,
             net: config.net,
             net_refused: None,
+            fs: config.fs.clone(),
+            fs_refused: None,
             sock_keys: BTreeSet::new(),
             resolve_waits: BTreeSet::new(),
             resolve_delay_ms: config.resolve_delay_ms,
@@ -1876,29 +1884,48 @@ impl<'p> Machine<'p, '_, '_> {
             }
             ReadFile => {
                 let path = self.str(a[0])?.to_string();
-                let r = os::read_file(&path).map(|s| self.string(s));
+                let r = self
+                    .fs_path("read-file", &path, Access::Read)
+                    .and_then(|p| os::read_file(&p));
+                let r = r.map(|s| self.string(s));
                 self.io_result(r)
             }
             WriteFile | AppendFile => {
                 let s = self.str(a[0])?.to_string();
                 let path = self.str(a[1])?.to_string();
-                let r = os::write_file(&path, &s, p == AppendFile).map(|()| Word::UNIT);
+                let prim = if p == AppendFile {
+                    "append-file"
+                } else {
+                    "write-file"
+                };
+                let r = self
+                    .fs_path(prim, &path, Access::Write)
+                    .and_then(|q| os::write_file(&q, &s, p == AppendFile))
+                    .map(|()| Word::UNIT);
                 self.io_result(r)
             }
             ReadFileBytes => {
                 let path = self.str(a[0])?.to_string();
-                let r = os::read_file_bytes(&path).map(|b| self.heap.alloc(Obj::Bytes(b)));
+                let r = self
+                    .fs_path("read-file-bytes", &path, Access::Read)
+                    .and_then(|p| os::read_file_bytes(&p));
+                let r = r.map(|b| self.heap.alloc(Obj::Bytes(b)));
                 self.io_result(r)
             }
             WriteFileBytes => {
                 let b = self.bytes(a[0])?.to_vec();
                 let path = self.str(a[1])?.to_string();
-                let r = os::write_file_bytes(&path, &b, false).map(|()| Word::UNIT);
+                let r = self
+                    .fs_path("write-file-bytes", &path, Access::Write)
+                    .and_then(|p| os::write_file_bytes(&p, &b, false))
+                    .map(|()| Word::UNIT);
                 self.io_result(r)
             }
             ListDir => {
                 let path = self.str(a[0])?.to_string();
-                let r = os::list_dir(&path);
+                let r = self
+                    .fs_path("list-dir", &path, Access::Read)
+                    .and_then(|p| os::list_dir(&p));
                 let r = r.map(|names| {
                     let ws: Vec<Word> = names.into_iter().map(|s| self.string(s)).collect();
                     self.heap.alloc(Obj::Array(ws))
@@ -1907,7 +1934,9 @@ impl<'p> Machine<'p, '_, '_> {
             }
             FileInfo => {
                 let path = self.str(a[0])?.to_string();
-                let r = os::file_info(&path);
+                let r = self
+                    .fs_path("file-info", &path, Access::Read)
+                    .and_then(|p| os::file_info(&p));
                 let r = r.map(|st| {
                     let fields = vec![
                         Word::int(st.size),
@@ -1933,7 +1962,15 @@ impl<'p> Machine<'p, '_, '_> {
                 self.option(w)
             }
             Cwd => {
-                let d = os::cwd().map_err(|m| {
+                let d = match &self.fs {
+                    FsPolicy::Open => os::cwd(),
+                    FsPolicy::Confined(s) => s
+                        .cwd()
+                        .to_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "the working directory is not valid UTF-8".to_string()),
+                }
+                .map_err(|m| {
                     Fault::new("eval.io", format!("cannot read the working directory: {m}"))
                 })?;
                 self.string(d)
@@ -2034,6 +2071,55 @@ pub(crate) fn net_not_allowed(prim: &str, host: &str) -> Diagnostic {
         ),
     )
     .hint("start the server with `alang serve --allow-net` to reach other hosts")
+}
+
+/// The note on a run's first file refusal (F1 spec §7).
+pub(crate) fn fs_not_allowed(prim: &str, path: &str, root: &Path, v: Verdict) -> Diagnostic {
+    match v {
+        Verdict::Protected => Diagnostic::new(
+            "fs.not_allowed",
+            format!(
+                "`{prim}` was refused for `{path}`: it belongs to the codebase (the image, its log, or an export)"
+            ),
+        )
+        .hint(format!(
+            "write elsewhere under `{}`; `alang export` updates an export",
+            root.display()
+        )),
+        _ => Diagnostic::new(
+            "fs.not_allowed",
+            format!(
+                "`{prim}` was refused for `{path}`: MCP eval and debug sessions use only files under `{}`",
+                root.display()
+            ),
+        )
+        .hint("start the server with `alang serve --allow-fs` to use other paths"),
+    }
+}
+
+impl Machine<'_, '_, '_> {
+    /// The path to open for `path`, by the run's file policy: as given under `Open`; else the
+    /// sandbox's canonical path, or the IoErr to return (a refusal is recorded for the note).
+    fn fs_path(
+        &mut self,
+        prim: &'static str,
+        path: &str,
+        access: Access,
+    ) -> Result<PathBuf, IoErr> {
+        let FsPolicy::Confined(s) = &self.fs else {
+            return Ok(PathBuf::from(path));
+        };
+        match s.resolve(path, access) {
+            Ok(p) => Ok(p),
+            Err(Verdict::NotFound) => Err(IoErr::NotFound),
+            Err(Verdict::Loop) => Err(IoErr::Other("too many levels of symbolic links".into())),
+            Err(v) => {
+                self.fs_refused
+                    .get_or_insert_with(|| (prim, path.to_string(), v));
+                Err(IoErr::Other("not allowed".into()))
+            }
+        }
+    }
 }
 
 /// The network builtins (N4). The OS side is `crate::net`; the sockets live in `Heap.socks`.
@@ -2415,12 +2501,18 @@ impl Machine<'_, '_, '_> {
         }))
     }
 
-    /// The run's notes: its first network refusal (plan A20), if any.
+    /// The run's notes: its first network refusal (plan A20), then its first file refusal
+    /// (F1 spec §7), each if any.
     pub(crate) fn notes(&self) -> Vec<Diagnostic> {
-        self.net_refused
+        let mut notes: Vec<Diagnostic> = self
+            .net_refused
             .iter()
             .map(|(prim, host)| net_not_allowed(prim, host))
-            .collect()
+            .collect();
+        if let (Some((prim, path, v)), FsPolicy::Confined(s)) = (&self.fs_refused, &self.fs) {
+            notes.push(fs_not_allowed(prim, path, s.root(), *v));
+        }
+        notes
     }
 
     /// Parks the current task until its resolution's result arrives (`resolve`).

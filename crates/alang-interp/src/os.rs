@@ -2,6 +2,7 @@
 //! runtime.c. Errors map to the prelude's `IoError` the same way in both backends.
 
 use std::io::Write;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The prelude's `IoError`.
@@ -32,22 +33,22 @@ fn utf8(bytes: Vec<u8>) -> Result<String, IoErr> {
     String::from_utf8(bytes).map_err(|_| IoErr::Other("invalid utf-8".into()))
 }
 
-pub fn read_file(path: &str) -> Result<String, IoErr> {
+pub fn read_file(path: &Path) -> Result<String, IoErr> {
     utf8(read_file_bytes(path)?)
 }
 
 /// A NUL in `path` is `(Other "file name contained an unexpected NUL byte")`, from std.
-pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, IoErr> {
+pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>, IoErr> {
     Ok(std::fs::read(path)?)
 }
 
 /// Creates or truncates `path` (or appends to it) and writes `s`.
-pub fn write_file(path: &str, s: &str, append: bool) -> Result<(), IoErr> {
+pub fn write_file(path: &Path, s: &str, append: bool) -> Result<(), IoErr> {
     write_file_bytes(path, s.as_bytes(), append)
 }
 
 /// Creates or truncates `path` (or appends to it) and writes `b`.
-pub fn write_file_bytes(path: &str, b: &[u8], append: bool) -> Result<(), IoErr> {
+pub fn write_file_bytes(path: &Path, b: &[u8], append: bool) -> Result<(), IoErr> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -68,7 +69,7 @@ pub struct FileStat {
 }
 
 /// Entry names, sorted by bytes, without `.` and `..`.
-pub fn list_dir(path: &str) -> Result<Vec<String>, IoErr> {
+pub fn list_dir(path: &Path) -> Result<Vec<String>, IoErr> {
     let mut names = Vec::new();
     for e in std::fs::read_dir(path)? {
         names.push(utf8(e?.file_name().into_encoded_bytes())?);
@@ -78,7 +79,7 @@ pub fn list_dir(path: &str) -> Result<Vec<String>, IoErr> {
 }
 
 /// Follows symlinks, like stat(2).
-pub fn file_info(path: &str) -> Result<FileStat, IoErr> {
+pub fn file_info(path: &Path) -> Result<FileStat, IoErr> {
     let m = std::fs::metadata(path)?;
     let mtime_ms = match m.modified()?.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_millis() as i64,

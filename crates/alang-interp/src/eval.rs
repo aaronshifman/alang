@@ -28,7 +28,8 @@ pub struct Evaluated {
     pub stdout: String,
     /// What the program wrote with `eprint`, when its output is captured.
     pub stderr: String,
-    /// Notes on the run: its first network refusal (`net.not_allowed`, N4 plan A20).
+    /// Notes on the run: its first network refusal (`net.not_allowed`, N4 plan A20), then its
+    /// first file refusal (`fs.not_allowed`, F1).
     pub notes: Vec<Diagnostic>,
 }
 
@@ -115,7 +116,7 @@ pub fn prepare_eval(
 #[derive(Debug)]
 pub struct Failed {
     failure: Failure,
-    /// The run's notes (N4 plan A20), after the fault's diagnostics.
+    /// The run's notes (N4 plan A20, F1), after the fault's diagnostics.
     notes: Vec<Diagnostic>,
 }
 

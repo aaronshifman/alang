@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use alang_interp::Config;
 use alang_store::{
     CheckRecord, Codebase, EvalContext, Hash, Implementation, Kind, LockState, MemberRef, PropInfo,
+    RoundTrip,
 };
 use alang_syntax::Diagnostic;
 use alang_types::{Ty, ints, property_params, subst_gen};
@@ -383,37 +384,82 @@ fn round_trip_filter(cb: &Codebase, scope: &Scope) -> Result<TypeFilter, Diagnos
 }
 
 /// [`select`], storing the round-trip laws it covers (A8) so they can run.
-fn select_to_run(cb: &mut Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
+fn select_to_run(cb: &mut Codebase, scope: &Scope) -> Result<Selected, Diagnostic> {
     let keep = round_trip_filter(cb, scope)?;
     let laws = cb.via_laws_of(&*keep)?;
     select(cb, scope, laws)
 }
 
 /// [`select`] for reading cached results: the round-trip laws are hashed, not stored.
-fn select_known(cb: &Codebase, scope: &Scope) -> Result<Vec<PropInfo>, Diagnostic> {
+fn select_known(cb: &Codebase, scope: &Scope) -> Result<Selected, Diagnostic> {
     let keep = round_trip_filter(cb, scope)?;
     let laws = cb.known_via_laws(&*keep)?;
     select(cb, scope, laws)
 }
 
-/// The properties `scope` covers: the named ones and `laws`, the round-trip laws it covers
-/// (`round_trip_filter`), after the rest.
-fn select(cb: &Codebase, scope: &Scope, laws: Vec<PropInfo>) -> Result<Vec<PropInfo>, Diagnostic> {
+/// The properties a scope covers, and the results of its round-trip laws that do not check.
+type Selected = (Vec<PropInfo>, Vec<CheckResult>);
+
+/// A round-trip law that does not check (`RoundTrip::Broken`): failed, with why as its fault.
+fn broken_law(name: String, why: &Diagnostic) -> CheckResult {
+    let mut fault = format!("{}: {}", why.code, why.message);
+    if let Some(h) = &why.hint {
+        fault.push_str(&format!("; {h}"));
+    }
+    CheckResult {
+        property: name,
+        status: Status::Failed,
+        counterexample: None,
+        fault: Some(fault),
+        seed: 0,
+        trials: 0,
+        discarded: None,
+        warnings: Vec::new(),
+        drifted: false,
+        evidence: None,
+        proof: None,
+    }
+}
+
+/// The properties `scope` covers: the named ones and the round-trip laws `laws` it covers
+/// (`round_trip_filter`), after the rest; and the results of those laws that do not check,
+/// reported where `scope` reports known results.
+fn select(cb: &Codebase, scope: &Scope, laws: Vec<RoundTrip>) -> Result<Selected, Diagnostic> {
+    let mut ok = Vec::new();
+    let mut broken = Vec::new();
+    for l in laws {
+        match l {
+            RoundTrip::Law(p) => ok.push(p),
+            RoundTrip::Broken { name, why } => {
+                let reported = match scope {
+                    Scope::Stale => false,
+                    Scope::Touched(names) => names
+                        .iter()
+                        .any(|n| *n == name || name.strip_suffix("/round-trip") == Some(n)),
+                    Scope::All | Scope::Named(_) => true,
+                };
+                if reported {
+                    broken.push(broken_law(name, &why));
+                }
+            }
+        }
+    }
     let props = cb.props()?;
     let Scope::Named(n) = scope else {
         let mounted = cb.mounted()?;
-        return Ok(props
+        let chosen = props
             .into_iter()
             .filter(|p| !mounted(p.target.as_deref().unwrap_or(&p.name)))
-            .chain(laws)
-            .collect());
+            .chain(ok)
+            .collect();
+        return Ok((chosen, broken));
     };
     let chosen: Vec<PropInfo> = props
         .into_iter()
         .filter(|p| &p.name == n || p.target.as_deref() == Some(n))
-        .chain(laws)
+        .chain(ok)
         .collect();
-    if chosen.is_empty() {
+    if chosen.is_empty() && broken.is_empty() {
         return Err(not_a_property(cb, n)?.unwrap_or_else(|| {
             let d = Diagnostic::new(
                 "store.not_found",
@@ -427,7 +473,7 @@ fn select(cb: &Codebase, scope: &Scope, laws: Vec<PropInfo>) -> Result<Vec<PropI
             }
         }));
     }
-    Ok(chosen)
+    Ok((chosen, broken))
 }
 
 /// The hint for a spec's requires rows: check its props, or, when it has none, add one.
@@ -702,7 +748,7 @@ fn check_with(
     prover: Option<Prover>,
 ) -> Result<CheckReport, Diagnostic> {
     let deadline = Instant::now() + cfg.time;
-    let selected = select_to_run(cb, scope)?;
+    let (selected, broken) = select_to_run(cb, scope)?;
     // Under `prove`, callees first (see `order.rs`), so a caller's modular proof sees its
     // callees' final props; results are still reported in the scope's order (`ranks`).
     let (selected, ranks): (Vec<PropInfo>, Vec<usize>) = if prover.is_some() {
@@ -929,6 +975,7 @@ fn check_with(
         }
         unchecked_callers = found.unchecked;
     }
+    out.extend(broken);
     Ok(CheckReport {
         results: out,
         unchecked_callers,
@@ -943,7 +990,10 @@ fn check_with(
 /// image may have modular proofs (V6 A9): their validity runs mono and the encoder, which
 /// recurse. The MCP worker, its only caller, runs on such a thread (`RUN_STACK`).
 pub fn cached(cb: &Codebase, name: &str) -> Result<Vec<CheckResult>, Diagnostic> {
-    known(cb, &select_known(cb, &Scope::Named(name.to_string()))?)
+    let (selected, broken) = select_known(cb, &Scope::Named(name.to_string()))?;
+    let mut out = known(cb, &selected)?;
+    out.extend(broken);
+    Ok(out)
 }
 
 /// The cached results of every named property, without running anything (see [`cached`]).

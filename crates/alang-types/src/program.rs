@@ -618,6 +618,10 @@ fn check_options(
     for (name, info) in &env.types {
         let TypeInfo::Data(d) = info else { continue };
         let ours = declared.contains(name.as_str());
+        let before = errs.len();
+        // Where the round-trip check (A8) goes: the type's canonical-via, or the via function
+        // this batch defines (g's when it defines both).
+        let mut pair_at = None;
         for role in ViaRole::ALL {
             let Some(f) = role.function_for(d, name) else {
                 continue;
@@ -630,6 +634,12 @@ fn check_options(
                 continue;
             };
             errs.extend(check_via_role(env, d, name, role, &at));
+            pair_at = Some(at);
+        }
+        if errs.len() == before
+            && let Some(at) = pair_at
+        {
+            errs.extend(crate::via::check_round_trip(env, d, name, &at));
         }
     }
 }

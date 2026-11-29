@@ -378,3 +378,46 @@ fn an_alias_names_its_via_functions_in_its_own_namespace() {
     assert_eq!(of("Bag").as_deref(), Some("internal.of"));
     assert_eq!(ViaRole::Canonical.function_for(d, "bb.Bag"), None);
 }
+
+/// `mis-n`'s result is not `mis-of`'s argument, so `(mis-of (mis-n v))` does not check.
+const MIS: &str = "(data (L a) (N) (C a (L a)))
+(def mis-of (fn (xs) (Mis xs)))
+(def mis-n (fn (m) (match m ((Mis xs) 0))))
+(data Mis (opaque) (generate-via mis-of) (canonical-via mis-n) (Mis (L Int)))";
+
+#[test]
+fn canonical_via_must_return_what_generate_via_takes() {
+    let errs = check_in(&Env::new(), MIS).unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    let d = &errs[0];
+    assert_eq!(d.code, "type.bad_canonical_via");
+    assert_eq!(d.path.as_deref(), Some("Mis/canonical-via"));
+    assert!(
+        d.message.contains(
+            "`mis-n` is `Mis`'s canonical-via and `Mis` has generate-via `mis-of`, so its result must be `mis-of`'s argument type (L Int); it is Int"
+        ),
+        "{d:?}"
+    );
+    let hint = d.hint.as_deref().unwrap();
+    assert!(hint.contains("make `mis-n` return (L Int)"), "{hint}");
+    // At the same type arguments: a parameterized pair that lines up passes.
+    check(BAG).unwrap();
+    // Only one of the two in the batch: the error is at that function.
+    let ok = "(data (L a) (N) (C a (L a)))
+(def mis-of (fn (xs) (Mis xs)))
+(def mis-n (fn (m) (match m ((Mis xs) xs))))
+(data Mis (opaque) (generate-via mis-of) (canonical-via mis-n) (Mis (L Int)))";
+    for (f, src) in [
+        ("mis-n", "(def mis-n (fn (m) (match m ((Mis xs) 0))))"),
+        ("mis-of", "(def mis-of (fn (n) (Mis (C n (N)))))"),
+    ] {
+        let mut env = check(ok).unwrap();
+        env.globals.remove(f);
+        let errs = check_in(&env, src).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|d| d.code == "type.bad_canonical_via" && d.path.as_deref() == Some(f)),
+            "{f}: {errs:?}"
+        );
+    }
+}

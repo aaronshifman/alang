@@ -460,12 +460,35 @@ fn round_trip_body(f: &str, g: &str) -> Expr {
     )
 }
 
+/// A type's round-trip law (A8): ready to check, or one that does not check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoundTrip {
+    Law(PropInfo),
+    /// The law `name` (`T/round-trip`) does not check, `why`. Define time refuses the options
+    /// that cause this (`type.bad_canonical_via`), so only an image from before that check, or
+    /// a checker bug, has one; it is reported as that law's failure, never as the whole
+    /// check's.
+    Broken {
+        name: String,
+        why: Diagnostic,
+    },
+}
+
+impl RoundTrip {
+    pub fn law(self) -> Option<PropInfo> {
+        match self {
+            RoundTrip::Law(p) => Some(p),
+            RoundTrip::Broken { .. } => None,
+        }
+    }
+}
+
 /// The round-trip laws of the types `keep` accepts, checked and hashed through the law path
-/// (`prepare_props`), not stored.
+/// (`prepare_props`), not stored; a law that does not check is `Err((name, why))`.
 fn prepare_round_trips(
     conn: &Connection,
     keep: &dyn Fn(&str) -> bool,
-) -> DbResult<Vec<PreparedProp>> {
+) -> DbResult<Vec<Result<PreparedProp, (String, Diagnostic)>>> {
     let types = round_trip_types(conn, keep)?;
     if types.is_empty() {
         return Ok(Vec::new());
@@ -473,37 +496,40 @@ fn prepare_round_trips(
     let view = load_view(conn, &[])?;
     let mut out = Vec::new();
     for (f, g, t) in types {
+        let name = round_trip_name(&t);
         let law = Form::Law(LawDecl {
-            name: round_trip_name(&t),
+            name: name.clone(),
             body: round_trip_body(&f, &g),
         });
-        let mut ps = prepare_props(conn, &view, &law, false).map_err(|ds| {
-            let d = ds
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| internal("a round-trip law failed without a diagnostic"));
+        let prepared = prepare_props(conn, &view, &law, false)
+            .map_err(|ds| ds.into_iter().next())
+            .and_then(|mut ps| ps.pop().ok_or(None));
+        out.push(prepared.map_err(|d| {
+            let d = d.unwrap_or_else(|| internal("a round-trip law failed without a diagnostic"));
             let why =
                 format!("`{t}`'s round-trip law `(fn (v) (eq ({f} ({g} v)) v))` does not check");
             let hint = match d.hint.as_deref() {
                 Some(h) => format!("{why}: {h}"),
-                None => format!("{why}: fix `{f}` or `{g}` so each undoes the other's type"),
+                None => format!("{why}: make `{g}` return the type `{f}` takes"),
             };
-            d.hint(hint)
-        })?;
-        out.push(
-            ps.pop()
-                .ok_or_else(|| internal("a law prepared no property"))?,
-        );
+            (name, d.hint(hint))
+        }));
     }
     Ok(out)
 }
 
-fn round_trip_info(p: &PreparedProp) -> PropInfo {
-    PropInfo {
-        kind: Kind::Law,
-        name: p.name.clone(),
-        member: p.member(),
-        target: None,
+fn round_trip(r: Result<&PreparedProp, &(String, Diagnostic)>) -> RoundTrip {
+    match r {
+        Ok(p) => RoundTrip::Law(PropInfo {
+            kind: Kind::Law,
+            name: p.name.clone(),
+            member: p.member(),
+            target: None,
+        }),
+        Err((name, why)) => RoundTrip::Broken {
+            name: name.clone(),
+            why: why.clone(),
+        },
     }
 }
 
@@ -511,43 +537,43 @@ impl Codebase {
     /// Each current type with both generate-via and canonical-via has a round-trip law (A8),
     /// `(fn (v) (eq (F (G v)) v))` with F and G in full, reported as `T/round-trip`. Its group,
     /// member and dependencies are stored, and no name is bound to it, so its check records
-    /// are keyed by its hash and move when F or G does.
+    /// are keyed by its hash and move when F or G does. A law that does not check is the
+    /// error (see [`Codebase::via_laws_of`] for one result per law).
+    ///
+    /// A named law with the same body has the same hash, so the two share one member and its
+    /// records; the member's display name is whichever name stored it first.
     pub fn via_laws(&mut self) -> Result<Vec<PropInfo>, Diagnostic> {
-        self.via_laws_of(&|_| true)
+        self.via_laws_of(&|_| true)?
+            .into_iter()
+            .map(|r| match r {
+                RoundTrip::Law(p) => Ok(p),
+                RoundTrip::Broken { why, .. } => Err(why),
+            })
+            .collect()
     }
 
-    /// [`Codebase::via_laws`] of the types (by canonical name) `keep` accepts.
+    /// The round-trip laws of the types (by canonical name) `keep` accepts, each stored as
+    /// [`Codebase::via_laws`] stores it, or `Broken`.
     pub fn via_laws_of(
         &mut self,
         keep: &dyn Fn(&str) -> bool,
-    ) -> Result<Vec<PropInfo>, Diagnostic> {
+    ) -> Result<Vec<RoundTrip>, Diagnostic> {
         let ps = prepare_round_trips(&self.conn, keep)?;
-        for p in &ps {
+        for p in ps.iter().flatten() {
             store_prop(&self.conn, p)?;
         }
-        Ok(ps.iter().map(round_trip_info).collect())
-    }
-
-    /// Stores the current round-trip laws when one of `props` (the properties of merged check
-    /// records) is not stored: a law checked on a snapshot was stored there only, and the
-    /// image needs its dependencies to drop its records when a via function it reaches moves
-    /// (A1.4).
-    pub fn store_via_laws_for(&mut self, props: &[MemberRef]) -> Result<(), Diagnostic> {
-        for m in props {
-            if member(&self.conn, *m)?.is_none() {
-                self.via_laws()?;
-                break;
-            }
-        }
-        Ok(())
+        Ok(ps.iter().map(|r| round_trip(r.as_ref())).collect())
     }
 
     /// [`Codebase::via_laws_of`] without storing anything, for readers of cached results: the
     /// laws' hashes are the same.
-    pub fn known_via_laws(&self, keep: &dyn Fn(&str) -> bool) -> Result<Vec<PropInfo>, Diagnostic> {
+    pub fn known_via_laws(
+        &self,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<RoundTrip>, Diagnostic> {
         Ok(prepare_round_trips(&self.conn, keep)?
             .iter()
-            .map(round_trip_info)
+            .map(|r| round_trip(r.as_ref()))
             .collect())
     }
 }

@@ -9,7 +9,7 @@ use alang_syntax::{AstPath, Diagnostic, namespace_of, qualify};
 use crate::env::{CtorInfo, DataInfo, Env, TypeInfo};
 use crate::print::type_text;
 use crate::property::generatable;
-use crate::ty::{Scheme, Ty};
+use crate::ty::{Scheme, Tvs, Ty};
 use crate::unify::ConInfo;
 
 /// Whether `f` may serve the type `t`: it is in `t`'s namespace, or in its `internal`
@@ -246,17 +246,71 @@ impl ViaRole {
 }
 
 /// The diagnostics for both options of the type known as `key` (`d`'s canonical name or an
-/// alias of it) in `env` (A1, A2), each at `at(role)`.
+/// alias of it) in `env` (A1, A2), each at `at(role)`; when both are fine, whether they pair
+/// up (`check_round_trip`, at `at(Canonical)`).
 pub fn check_via(
     env: &Env,
     d: &DataInfo,
     key: &str,
     at: &dyn Fn(ViaRole) -> AstPath,
 ) -> Vec<Diagnostic> {
-    ViaRole::ALL
+    let errs: Vec<Diagnostic> = ViaRole::ALL
         .into_iter()
         .filter_map(|r| check_via_role(env, d, key, r, &at(r)))
+        .collect();
+    if !errs.is_empty() {
+        return errs;
+    }
+    check_round_trip(env, d, key, &at(ViaRole::Canonical))
+        .into_iter()
         .collect()
+}
+
+/// `s`'s type `ty`, printed with `s`'s variable names.
+fn part_text(s: &Scheme, ty: &Ty) -> String {
+    scheme_text(&Scheme {
+        vars: s.vars.clone(),
+        rows: s.rows,
+        task_rows: vec![],
+        ty: ty.clone(),
+    })
+}
+
+/// `type.bad_canonical_via` at `at` when the type known as `key` has both options and g's
+/// result C is not f's argument R at the same type arguments: the round-trip law
+/// `(eq (f (g v)) v)` (A8) would not check. `None` when it lines up, or when either function
+/// is missing or not a one-argument function (each option's own check reports that).
+pub fn check_round_trip(env: &Env, d: &DataInfo, key: &str, at: &AstPath) -> Option<Diagnostic> {
+    let f = ViaRole::Generate.function_for(d, key)?;
+    let g = ViaRole::Canonical.function_for(d, key)?;
+    let (sf, sg) = (env.globals.get(&f)?, env.globals.get(&g)?);
+    let (Ty::Fun(r, _, _), Ty::Fun(_, _, c)) = (&sf.ty, &sg.ty) else {
+        return None;
+    };
+    let mut tvs = Tvs::new();
+    let (fi, _) = tvs.instantiate(sf, 1);
+    let (gi, _) = tvs.instantiate(sg, 1);
+    let (Ty::Fun(ri, _, t_outi), Ty::Fun(t_ini, _, ci)) = (&fi, &gi) else {
+        return None;
+    };
+    // Both are `key`'s type at distinct parameters, so this lines the parameters up.
+    tvs.unify(env, t_outi, t_ini).ok()?;
+    if tvs.unify(env, ci, ri).is_ok() {
+        return None;
+    }
+    let (rt, ct) = (part_text(sf, r), part_text(sg, c));
+    Some(
+        Diagnostic::new(
+            ViaRole::Canonical.code(),
+            format!(
+                "`{g}` is `{key}`'s canonical-via and `{key}` has generate-via `{f}`, so its result must be `{f}`'s argument type {rt}; it is {ct}"
+            ),
+        )
+        .at_path(at)
+        .hint(format!(
+            "make `{g}` return {rt}, the representation `{f}` builds `{key}` from, or make `{f}` take {ct}: `{key}`'s round-trip law checks (eq ({f} ({g} v)) v)"
+        )),
+    )
 }
 
 /// The diagnostic for one option of the type known as `key`, at `at`, or `None` when it is fine

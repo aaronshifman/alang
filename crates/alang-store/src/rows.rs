@@ -11,8 +11,9 @@ use alang_syntax::Diagnostic;
 
 use crate::codebase::Codebase;
 use crate::db::{
-    CHECK_FIELDS, CheckRecord, DbResult, MemberRef, add_counterexample, check_at, get_adequacy,
-    get_check, impl_of, internal, member_at, put_adequacy, put_check,
+    CHECK_FIELDS, CheckRecord, DbResult, Kind, MemberRef, MemberRow, add_counterexample, check_at,
+    get_adequacy, get_check, impl_of, insert_dep, insert_group, insert_member, internal, member_at,
+    put_adequacy, put_check,
 };
 use crate::hash::Hash;
 use crate::modular::{ModularRecord, all_modular, delete_modular, get_modular, put_modular};
@@ -31,6 +32,17 @@ pub struct AdequacyRow {
     pub result: String,
 }
 
+/// A stored law no name is bound to, such as a round-trip law (A8), with its dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnnamedLaw {
+    pub member: MemberRef,
+    pub display_name: String,
+    pub source: String,
+    /// The group's stored bytes (tag included).
+    pub bytes: Vec<u8>,
+    pub deps: Vec<MemberRef>,
+}
+
 /// Every row of an image's check cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CacheRows {
@@ -43,6 +55,10 @@ pub struct CacheRows {
     pub modular_proofs: Vec<ModularRecord>,
     /// Call-site precondition checks (V6 A12), oldest first.
     pub preconditions: Vec<PreconditionRecord>,
+    /// The stored laws no name is bound to: a check stores a round-trip law (A8) so it can run
+    /// it, and the image needs it too, with its dependencies, for its records to be dropped
+    /// when a via function it reaches moves (A1.4).
+    pub laws: Vec<UnnamedLaw>,
 }
 
 /// A row a check wrote, with the row it replaced (`None`: there was none).
@@ -69,6 +85,9 @@ pub struct CacheDelta {
     pub forgotten_modular: Vec<ModularRecord>,
     /// Precondition checks recorded or replaced (V6 A12); checking never forgets one.
     pub preconditions: Vec<Written<PreconditionRecord>>,
+    /// Unnamed laws the check stored (round-trip laws, A8). Merging stores those a merged row
+    /// is about; they never make a delta worth merging on their own.
+    pub laws: Vec<UnnamedLaw>,
 }
 
 impl CacheDelta {
@@ -114,6 +133,7 @@ impl CacheRows {
             .collect();
         let old_checks: HashMap<_, _> = before.checks.iter().map(|r| (check_key(r), r)).collect();
         let old_cx: HashSet<_> = before.counterexamples.iter().collect();
+        let old_laws: HashSet<_> = before.laws.iter().map(|l| l.member).collect();
         let old_ade: HashMap<_, _> = before
             .adequacy
             .iter()
@@ -163,8 +183,51 @@ impl CacheRows {
                 .iter()
                 .filter_map(|r| changed(old_pre.get(&(r.caller, r.key)).copied(), r))
                 .collect(),
+            laws: self
+                .laws
+                .iter()
+                .filter(|l| !old_laws.contains(&l.member))
+                .cloned()
+                .collect(),
         }
     }
+}
+
+fn unnamed_laws(conn: &Connection) -> DbResult<Vec<UnnamedLaw>> {
+    let mut deps: HashMap<MemberRef, Vec<MemberRef>> = HashMap::new();
+    let unnamed = "m.kind = 'law' AND NOT EXISTS (SELECT 1 FROM names n WHERE n.kind = 'law' \
+                   AND n.hash = m.hash AND n.idx = m.idx)";
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT d.from_hash, d.from_idx, d.to_hash, d.to_idx FROM deps d JOIN members m \
+             ON m.hash = d.from_hash AND m.idx = d.from_idx WHERE {unnamed} ORDER BY d.rowid"
+        ))
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map([], |r| Ok((member_at(r, 0)?, member_at(r, 2)?)))
+        .map_err(internal)?;
+    for r in rows {
+        let (from, to) = r.map_err(internal)?;
+        deps.entry(from).or_default().push(to);
+    }
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT m.hash, m.idx, m.display_name, m.source, g.bytes FROM members m \
+             JOIN groups g ON g.hash = m.hash WHERE {unnamed} ORDER BY m.rowid"
+        ))
+        .map_err(internal)?;
+    stmt.query_map([], |r| {
+        let member = member_at(r, 0)?;
+        Ok(UnnamedLaw {
+            member,
+            display_name: r.get(2)?,
+            source: r.get(3)?,
+            bytes: r.get(4)?,
+            deps: deps.get(&member).cloned().unwrap_or_default(),
+        })
+    })
+    .and_then(|rows| rows.collect())
+    .map_err(internal)
 }
 
 fn changed<T: Clone + PartialEq>(before: Option<&T>, after: &T) -> Option<Written<T>> {
@@ -243,6 +306,7 @@ impl Codebase {
             proofs: all_proofs(&self.conn)?,
             modular_proofs: all_modular(&self.conn)?,
             preconditions: all_preconditions(&self.conn)?,
+            laws: unnamed_laws(&self.conn)?,
         })
     }
 
@@ -259,12 +323,39 @@ impl Codebase {
     /// A proof never overrides a `checks` row: a refutation merged next to a proof is a
     /// contradiction that reading the result reports (V5, A16).
     /// Rows of members that are no longer current are merged too: they are valid cache entries.
+    /// The unnamed laws (round-trip laws, A8) the merged rows are about are stored first, with
+    /// their dependencies: the snapshot's own laws, which nothing here re-checks.
     pub fn merge_cache(
         &mut self,
         delta: &CacheDelta,
         mut prefer_incoming: impl FnMut(&CheckRecord, &CheckRecord) -> bool,
     ) -> Result<(), Diagnostic> {
         let tx = self.conn.savepoint().map_err(internal)?;
+        // The unnamed laws the merged rows are about, before the rows (content-addressed, so
+        // storing one the image has is a no-op).
+        let about: HashSet<MemberRef> = delta
+            .checks
+            .iter()
+            .map(|w| w.after.prop)
+            .chain(delta.counterexamples.iter().map(|(m, _)| *m))
+            .chain(delta.proofs.iter().map(|w| w.after.prop))
+            .collect();
+        for l in delta.laws.iter().filter(|l| about.contains(&l.member)) {
+            insert_group(&tx, Kind::Law, &l.member.hash, &l.bytes)?;
+            insert_member(
+                &tx,
+                l.member,
+                &MemberRow {
+                    kind: Kind::Law,
+                    display_name: l.display_name.clone(),
+                    source: l.source.clone(),
+                    first_order: false,
+                },
+            )?;
+            for d in &l.deps {
+                insert_dep(&tx, l.member, *d)?;
+            }
+        }
         for w in &delta.checks {
             let current = get_check(&tx, w.after.prop, w.after.implementation)?;
             let take = match &current {

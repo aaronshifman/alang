@@ -5,7 +5,7 @@ use std::sync::Arc;
 use alang_interp::Config;
 use alang_interp::debug::Args;
 use alang_lower::Program;
-use alang_store::{Codebase, Implementation, MemberRef};
+use alang_store::{Codebase, Implementation, MemberRef, RoundTrip};
 use alang_syntax::Diagnostic;
 
 use crate::harness::{Builders, Harness, build_all};
@@ -75,7 +75,12 @@ pub fn replay(
         .props()
         .map_err(|d| vec![d])?
         .into_iter()
-        .chain(cb.known_via_laws(&round_trip).map_err(|d| vec![d])?)
+        .chain(
+            cb.known_via_laws(&round_trip)
+                .map_err(|d| vec![d])?
+                .into_iter()
+                .filter_map(RoundTrip::law),
+        )
         .find(|p| p.name == property)
     else {
         // A requires row has no failure of its own to replay (V6 A16).

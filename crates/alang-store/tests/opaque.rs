@@ -531,3 +531,62 @@ fn unassuming_a_via_function_that_needs_it_is_refused() {
             .any(|a| a.name == "geo.shape-of")
     );
 }
+
+/// A8: `(f (g v))` must check, so g's result is f's argument at the same type arguments.
+#[test]
+fn a_canonical_via_whose_result_is_not_the_generate_via_argument_is_refused() {
+    let mis = "(namespace b)
+(data (L a) (N) (C a (L a)))
+(def mis-of (fn (xs) (Mis xs)))
+(def mis-n (fn (m) (match m ((Mis xs) 0))))
+(data Mis (opaque) (generate-via mis-of) (canonical-via mis-n) (Mis (L Int)))";
+    let mut c = Codebase::open_in_memory().unwrap();
+    let ds = c.define(mis).unwrap_err();
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert_eq!(ds[0].code, "type.bad_canonical_via", "{ds:?}");
+    assert_eq!(ds[0].path.as_deref(), Some("b.Mis/canonical-via"), "{ds:?}");
+    assert!(
+        ds[0]
+            .message
+            .contains("its result must be `b.mis-of`'s argument type (b.L Int); it is Int"),
+        "{}",
+        ds[0].message
+    );
+    // Lined up, it defines; an update of g alone that breaks the pairing is refused at g.
+    c.define(&mis.replace("((Mis xs) 0)", "((Mis xs) xs)"))
+        .unwrap();
+    let ds = c
+        .update(
+            "b.mis-n",
+            "(namespace b)\n(def mis-n (fn (m) (match m ((Mis xs) 0))))",
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.bad_canonical_via", "{ds:?}");
+    assert_eq!(ds[0].path.as_deref(), Some("b.mis-n"), "{ds:?}");
+    // Nothing broken was stored, so other code defines as usual.
+    c.define("(namespace c)\n(def f (fn (x) (+ x 1)))").unwrap();
+}
+
+/// Propagation that changes f's argument type sends f to todo with the pairing refusal.
+#[test]
+fn propagation_that_breaks_the_round_trip_pairing_goes_to_todo() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(namespace b)
+(data (L a) (N) (C a (L a)))
+(def rep (fn (xs) xs))
+(def mis-of (fn (xs) (Mis (rep xs))))
+(def mis-n (fn (m) (match m ((Mis xs) xs))))
+(data Mis (opaque) (generate-via mis-of) (canonical-via mis-n) (Mis (L Int)))",
+    )
+    .unwrap();
+    let u = c
+        .update("b.rep", "(namespace b)\n(def rep (fn (n) (C n (N))))")
+        .unwrap();
+    assert!(
+        u.todo.iter().any(|t| t.name == "b.mis-of"
+            && t.reason.starts_with("type.bad_canonical_via:")
+            && t.reason.contains("argument type Int; it is (b.L Int)")),
+        "{u:?}"
+    );
+}

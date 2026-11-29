@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 use alang_interp::{
-    Budget, CapturedIo, Config, Decoded, Expansions, Heap, Obj, Outcome, Phase, Word,
+    Budget, CapturedIo, Config, Decoded, Expansions, Inputs, Obj, Outcome, Phase, Word,
     prepare_with_data, run_applied,
 };
 use alang_store::Codebase;
@@ -18,6 +18,7 @@ fn program(cb: &Codebase, expr: &str, extra: &[alang_store::Hash]) -> alang_lowe
         &cx,
         &def,
         extra,
+        &[],
         Phase::Eval,
         &config,
         &mut Budget::new(&config),
@@ -66,7 +67,8 @@ fn extra_data_types_are_in_the_constructor_table() {
         &mut CapturedIo::default(),
         &config,
         &mut Budget::new(&config),
-        &|h: &mut Heap| {
+        &|i: &mut Inputs| {
+            let h = i.heap();
             let tail = h.alloc(Obj::Ctor {
                 tag: cons,
                 fields: vec![Word::int(2), Word::ctor(nil)],
@@ -105,7 +107,8 @@ fn extra_group_not_mentioned_by_entry_is_inserted() {
         &mut CapturedIo::default(),
         &config,
         &mut Budget::new(&config),
-        &|h: &mut Heap| {
+        &|i: &mut Inputs| {
+            let h = i.heap();
             Ok(vec![h.alloc(Obj::Ctor {
                 tag: cons,
                 fields: vec![Word::int(1), Word::ctor(nil)],
@@ -133,7 +136,7 @@ fn a_fault_in_an_applied_call_unwinds_and_releases_everything() {
         &mut CapturedIo::default(),
         &config,
         &mut Budget::new(&config),
-        &|h: &mut Heap| Ok(vec![h.alloc(Obj::Str("hey".into()))]),
+        &|i: &mut Inputs| Ok(vec![i.heap().alloc(Obj::Str("hey".into()))]),
     );
     let f = r.unwrap_err();
     assert_eq!((f.code, f.message.as_str()), ("eval.panic", "heyhi!"));
@@ -159,7 +162,8 @@ fn arguments_not_yet_applied_are_released_after_a_fault() {
         &mut CapturedIo::default(),
         &config,
         &mut Budget::new(&config),
-        &|h: &mut Heap| {
+        &|i: &mut Inputs| {
+            let h = i.heap();
             Ok(vec![
                 h.alloc(Obj::Str("a".into())),
                 h.alloc(Obj::Str("b".into())),
@@ -185,4 +189,51 @@ fn a_canonical_function_the_entry_does_not_name_is_kept_through_expansion() {
     let wr = prog.ctors.iter().position(|c| c.name == "Wr").unwrap();
     let k = prog.ctor_canon[wr].unwrap() as usize;
     assert_eq!(prog.funs[prog.canon[k].fun as usize].name, "canon%Wr");
+}
+
+/// An argument builder calls an applied function (a generate-via function, L1): it runs to its
+/// end in the entry task, and its owned result is the argument.
+#[test]
+fn a_builder_calls_applied_functions() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(def twice (fn (n) (Two n n)))\n(data T (generate-via twice) (Two Int Int))")
+        .unwrap();
+    let cx = cb.eval_context().unwrap();
+    let twice = cx.resolver().term("twice").unwrap();
+    let checked = check_expr(
+        cx.env(),
+        &parse_expr("(fn (t) (match t ((Two a b) (+ a b))))").unwrap(),
+    )
+    .unwrap();
+    let def = cx.convert(&checked).unwrap();
+    let config = Config {
+        check_leaks: true,
+        ..Config::default()
+    };
+    let prog = prepare_with_data(
+        &cb,
+        &cx,
+        &def,
+        &[],
+        &[twice],
+        Phase::Eval,
+        &config,
+        &mut Budget::new(&config),
+        &mut CapturedIo::default(),
+        &mut Expansions::default(),
+    )
+    .unwrap();
+    let fun = prog.applied[&twice];
+    let (r, heap) = run_applied(
+        &prog,
+        &mut CapturedIo::default(),
+        &config,
+        &mut Budget::new(&config),
+        &|i: &mut Inputs| Ok(vec![i.apply(fun, Word::int(3))?]),
+    );
+    let Ok(Outcome::Value(w)) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(w.decode(), Decoded::Int(6));
+    assert_eq!(heap.live(), 0);
 }

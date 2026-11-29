@@ -20,7 +20,8 @@ const WIDE_CHARS: [char; 5] = ['é', 'ß', 'λ', '中', '😀'];
 // come from `alang_types::Sizes`, the same analysis `generatable` uses, so generation never
 // fails for a type the store accepted.
 
-/// The data types values of type `t` can contain, by name.
+/// The data types values of type `t` can contain, by name: through a generate-via type's
+/// pseudo-constructor too, so the representation its values are built from is included (A2).
 pub fn data_names(env: &Env, t: &Ty, out: &mut BTreeSet<String>) {
     match t {
         Ty::Con(n, args) => {
@@ -30,7 +31,7 @@ pub fn data_names(env: &Env, t: &Ty, out: &mut BTreeSet<String>) {
             if let Some(d) = env.data(n)
                 && out.insert(n.clone())
             {
-                for c in &d.ctors {
+                for c in d.ctors.iter().chain(d.via_ctor.as_deref()) {
                     for f in &c.fields {
                         data_names(env, f, out);
                     }

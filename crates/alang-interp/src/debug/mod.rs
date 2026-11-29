@@ -17,7 +17,7 @@ use alang_syntax::Diagnostic;
 
 use crate::budget::{Config, Fault};
 use crate::control::{Halt, RUN_STACK, Slots};
-use crate::heap::Heap;
+use crate::machine::Inputs;
 use crate::value::Word;
 use evaluate::EvalRequest;
 use hook::{Cmd, Reply};
@@ -156,7 +156,7 @@ pub enum DebugError {
 }
 
 /// Builds the arguments to apply to the entry's value.
-pub type Args = Box<dyn FnOnce(&mut Heap) -> Result<Vec<Word>, Fault> + Send>;
+pub type Args = Box<dyn FnOnce(&mut Inputs) -> Result<Vec<Word>, Fault> + Send>;
 
 pub struct Start {
     pub prog: Arc<Program>,

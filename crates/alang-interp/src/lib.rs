@@ -28,5 +28,5 @@ pub use eval::{EvalOutcome, Evaluated, Failed, Prepared, eval, eval_with, prepar
 pub use expand::{Expansions, Phase, expansion, prepare, prepare_extension, prepare_with_data};
 pub use heap::{Chan, Heap, Obj, Sock};
 pub use locate::locate;
-pub use machine::{CapturedIo, Io, Outcome, ProcessIo, Shown, run, run_applied, run_shown};
+pub use machine::{CapturedIo, Inputs, Io, Outcome, ProcessIo, Shown, run, run_applied, run_shown};
 pub use value::{Decoded, Word};

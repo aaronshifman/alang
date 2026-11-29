@@ -73,7 +73,7 @@ pub fn prepare(
     io: &mut CapturedIo,
     cache: &mut Expansions,
 ) -> Result<Program, Vec<Diagnostic>> {
-    prepare_with_data(cb, cx, entry, &[], phase, config, budget, io, cache)
+    prepare_with_data(cb, cx, entry, &[], &[], phase, config, budget, io, cache)
 }
 
 /// `prepare`, with the data groups `extra` in the program's constructor table even when `entry`
@@ -82,12 +82,16 @@ pub fn prepare(
 /// `extra` is not closed over field types, so the caller passes every data group the generated
 /// values can contain. Constructor ids depend on the extras, so look them up in the same
 /// `Program` you run.
+///
+/// Each member of `applied` (a data type's generate-via function, L1) is lowered too, with a
+/// 1-ary function in `Program.applied` that an argument builder can call (`Inputs::apply`).
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_with_data(
     cb: &Codebase,
     cx: &EvalContext,
     entry: &HDef,
     extra: &[Hash],
+    applied: &[(Hash, u32)],
     phase: Phase,
     config: &Config,
     budget: &mut Budget,
@@ -108,6 +112,9 @@ pub fn prepare_with_data(
     let mut col = collect(cb, entry).map_err(|d| vec![d])?;
     for h in extra {
         col.add_data(cb, *h).map_err(|d| vec![d])?;
+    }
+    for m in applied {
+        col.add_applied(cb, *m).map_err(|d| vec![d])?;
     }
     ex.resolve(&mut col, entry, true)?;
     let opts = LowerOptions {

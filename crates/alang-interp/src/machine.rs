@@ -235,7 +235,8 @@ pub fn run(
 }
 
 /// Runs `prog`'s entry, then applies its value (a function) to the words `args` builds in the
-/// heap, one argument at a time, since functions are curried. Each argument is an owned
+/// heap (through `Inputs`, which can also call the program's applied functions), one argument
+/// at a time, since functions are curried. Each argument is an owned
 /// reference, consumed by the call as any `CallClosure` argument is. With no arguments this is
 /// `run`.
 ///
@@ -247,11 +248,29 @@ pub fn run_applied(
     io: &mut dyn Io,
     config: &Config,
     budget: &mut Budget,
-    args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+    args: &dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault>,
 ) -> (Result<Outcome, Fault>, Heap) {
     let mut m = Machine::new(prog, io, config, budget);
     let r = m.run_with(&mut NoHook, args);
     (r, m.heap)
+}
+
+/// What an argument builder (`run_applied`) gets (L1): the heap, and calls of the program's
+/// applied functions (generate-via), run to their end in the entry task.
+pub struct Inputs<'m, 'p, 'io, 'b> {
+    m: &'m mut Machine<'p, 'io, 'b>,
+}
+
+impl Inputs<'_, '_, '_, '_> {
+    pub fn heap(&mut self) -> &mut Heap {
+        &mut self.m.heap
+    }
+
+    /// Applies `fun` (a `Program.applied` function) to `arg` (owned); the result is owned. A
+    /// fault inside is located there; the builder returns it, which ends the run.
+    pub fn apply(&mut self, fun: FunId, arg: Word) -> Result<Word, Fault> {
+        self.m.call_nested(fun, arg)
+    }
 }
 
 /// How a shown run ended (`run_shown`).
@@ -630,7 +649,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
     pub(crate) fn run_with<H: Hook>(
         &mut self,
         h: &mut H,
-        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+        args: &dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault>,
     ) -> Result<Outcome, Fault> {
         self.track_moves = H::ACTIVE;
         match self.run(h, args, Show::No)? {
@@ -644,7 +663,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
     pub(crate) fn run_shown_with<H: Hook>(
         &mut self,
         h: &mut H,
-        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+        args: &dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault>,
         max_bytes: Option<usize>,
     ) -> Result<Shown, Fault> {
         self.track_moves = H::ACTIVE;
@@ -662,7 +681,7 @@ impl<'p> Machine<'p, '_, '_> {
     fn run<H: Hook>(
         &mut self,
         h: &mut H,
-        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+        args: &dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault>,
         show: Show,
     ) -> Result<Ended, Fault> {
         self.run_unlocated(h, args, show)
@@ -673,7 +692,7 @@ impl<'p> Machine<'p, '_, '_> {
     fn run_unlocated<H: Hook>(
         &mut self,
         h: &mut H,
-        args: &dyn Fn(&mut Heap) -> Result<Vec<Word>, Fault>,
+        args: &dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault>,
         show: Show,
     ) -> Result<Ended, Fault> {
         // The entry task; applied arguments run in it too.
@@ -690,7 +709,7 @@ impl<'p> Machine<'p, '_, '_> {
             Outcome::Value(w) => w,
             o => return Ok(Ended::Outcome(o)),
         };
-        let args = match args(&mut self.heap) {
+        let args = match args(&mut Inputs { m: self }) {
             Ok(a) => a,
             Err(f) => return Err(self.report(h, f)),
         };

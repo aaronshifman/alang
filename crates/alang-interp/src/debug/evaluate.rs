@@ -10,8 +10,8 @@ use super::inspect::{cache_liveness, locals, owned, task_frames};
 use super::{DebugError, FrameSite};
 use crate::budget::{Budget, Config, Fault, Site};
 use crate::control::Halt;
-use crate::heap::Heap;
 use crate::locate::trace_lines;
+use crate::machine::Inputs;
 use crate::machine::{CapturedIo, Frame, GState, Guard, Machine, NoHook, Shown};
 use crate::tasks::TaskId;
 use crate::value::Word;
@@ -221,9 +221,9 @@ impl DebugHook {
             // Shown in the sub-run, before its globals are released (L1 A7).
             Ok(()) => sub.run_shown_with(
                 &mut NoHook,
-                &|h: &mut Heap| {
+                &|i: &mut Inputs| {
                     for &w in &args {
-                        h.inc(w)?;
+                        i.heap().inc(w)?;
                     }
                     Ok(args.clone())
                 },

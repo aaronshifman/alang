@@ -477,13 +477,26 @@ fn finish(
     };
     // All parameters together, exactly as the checker will generate them.
     if let Err((i, why)) = generatable(&view.env, &params) {
+        // A3: an opaque type (perhaps inside the input's type) without generate-via; the way
+        // forward is the type's own option, or its representation.
+        let opaque = why
+            .strip_suffix(" is opaque and declares no generate-via")
+            .and_then(|r| r.strip_suffix('`'))
+            .and_then(|r| r.rfind('`').map(|at| &r[at..]))
+            .map(|ty| format!("{ty}`"));
+        let hint = match opaque {
+            Some(ty) => format!(
+                "{ty} is opaque and declares no generate-via: add `(generate-via f)` to it, or take the representation f builds from (for example `(List (Pair k v))`) and build the value inside the property"
+            ),
+            None => "properties take generated inputs; build functions and references inside the property instead".into(),
+        };
         return Err(vec![
             Diagnostic::new(
                 "check.ungeneratable",
                 format!("parameter {} of `{name}` cannot be generated: {why}", i + 1),
             )
             .at_path(&path)
-            .hint("properties take generated inputs; build functions and references inside the property instead"),
+            .hint(hint),
         ]);
     }
     let (effects, user) = property_effects(&view.env, &checked.scheme, checked.effects, None);

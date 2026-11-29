@@ -8,7 +8,7 @@ use alang_lower::Program;
 use alang_store::{Codebase, Implementation, MemberRef};
 use alang_syntax::Diagnostic;
 
-use crate::harness::{CtorIds, Harness, word};
+use crate::harness::{Builders, Harness, word};
 use crate::run::{CheckConfig, extra_data, param_types};
 use crate::val::{Val, args_from_json};
 
@@ -22,7 +22,7 @@ pub struct Replay {
     pub implementation: Option<MemberRef>,
     /// The recorded failure (`code: message`, or None for `false`).
     pub fault: Option<String>,
-    ctors: CtorIds,
+    builders: Builders,
 }
 
 // A replay is built on the MCP worker and handed to a session thread.
@@ -32,11 +32,12 @@ const _: () = {
 };
 
 impl Replay {
-    /// The arguments, built in a session's heap with this program's constructor ids.
+    /// The arguments, built in a session's heap with this program's constructor ids (and its
+    /// generate-via functions, run in the session's entry task).
     pub fn args_builder(&self) -> Args {
         let args = self.args.clone();
-        let ctors = self.ctors.clone();
-        Box::new(move |heap| args.iter().map(|a| word(heap, &ctors, a)).collect())
+        let builders = self.builders.clone();
+        Box::new(move |b| args.iter().map(|a| word(b, &builders, a)).collect())
     }
 }
 
@@ -159,7 +160,7 @@ pub fn replay(
     // to the call's deadline, and a replay has none).
     let config = CheckConfig::default().trial;
     let extra = extra_data(&cx, &tys);
-    let (prog, ctors) = Harness::new(cb, &cx, p.member, imp, &extra, &config)?.into_parts();
+    let (prog, builders) = Harness::new(cb, &cx, p.member, imp, &extra, &config)?.into_parts();
     Ok(Replay {
         prog: Arc::new(prog),
         args,
@@ -167,6 +168,6 @@ pub fn replay(
         prop: p.member,
         implementation: imp,
         fault: record.fault,
-        ctors,
+        builders,
     })
 }

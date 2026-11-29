@@ -324,3 +324,36 @@ fn an_interleaving_dependent_failure_replays_under_the_trials_scheduler() {
         );
     }
 }
+
+/// A generate-via input (L1 A2) replays: the session builds it by calling `mk-bag` in its
+/// entry task, and the paused frame shows the value it built.
+#[test]
+fn an_opaque_input_replays_through_its_generate_via() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(data (List a) (Nil) (Cons a (List a)))
+(def mk-bag (fn (xs) (Bag xs)))
+(def bag-items (fn (b) (match b ((Bag xs) xs))))
+(data Bag (opaque) (generate-via mk-bag) (canonical-via bag-items) (Bag (List Int)))
+(law empty-bag (fn (b) (match (bag-items b) ((Nil) true) ((Cons _ _) false))))",
+    )
+    .unwrap();
+    let results = check_all(&mut cb);
+    assert_eq!(results[0].status, Status::Failed, "{results:?}");
+    let r = alang_check::replay(&cb, "empty-bag", None).unwrap();
+    assert_eq!(
+        r.args.iter().map(|v| v.source()).collect::<Vec<_>>(),
+        ["(mk-bag (Cons 0 (Nil)))"]
+    );
+    let (mut s, first) = start(&cb, &r);
+    assert!(matches!(first.stop, Stop::Paused(_)), "{first:?}");
+    // Paused frames show the representation (A7, Q2).
+    assert_eq!(
+        s.frames().unwrap()[0].frames[0].locals,
+        [("b".to_string(), "(Bag (Cons 0 (Nil)))".to_string())]
+    );
+    assert_eq!(
+        s.step(Mode::Continue).unwrap().stop,
+        Stop::Value("false".into())
+    );
+}

@@ -1,13 +1,13 @@
 //! One property, lowered once, run against inputs in a fresh interpreter heap per trial.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use alang_interp::{
-    Budget, CapturedIo, Config, Decoded, Expansions, Fault, Heap, Obj, Outcome, Phase, Word,
+    Budget, CapturedIo, Config, Decoded, Expansions, Fault, Inputs, Obj, Outcome, Phase, Word,
     prepare_with_data, run_applied,
 };
-use alang_lower::Program;
+use alang_lower::{FunId, Program};
 use alang_store::{
     Codebase, EvalContext, HCore, HDef, HScheme, HTy, Hash, MemberRef, TermRef, TyRef,
 };
@@ -28,9 +28,24 @@ pub enum Trial {
 /// A constructor id in a program's table, by data type and the environment's constructor name.
 pub(crate) type CtorIds = HashMap<((Hash, u32), String), u32>;
 
+/// A data type or a definition, as `(group, index)`.
+type MemberKey = (Hash, u32);
+
+/// A generate-via type's pseudo-constructor (A2), by data type and the environment's name of
+/// its generate-via function: the program's applied function that builds such a value.
+pub(crate) type ViaIds = HashMap<(MemberKey, String), FunId>;
+
+/// How a harness turns generated values into words: its constructor ids, and the functions it
+/// calls for generate-via values.
+#[derive(Clone, Default)]
+pub(crate) struct Builders {
+    pub(crate) ctors: CtorIds,
+    pub(crate) vias: ViaIds,
+}
+
 pub struct Harness {
     prog: Program,
-    ctors: CtorIds,
+    builders: Builders,
     config: Config,
 }
 
@@ -68,6 +83,9 @@ impl Harness {
 
     /// Lowers the property function `body` (applied to `implementation`, for a spec). `body`
     /// must be closed apart from references to other groups.
+    ///
+    /// The generate-via functions of the types in `extra` are lowered too, so that the
+    /// harness can build their values (A2).
     pub fn from_body(
         cb: &Codebase,
         cx: &EvalContext,
@@ -91,11 +109,35 @@ impl Harness {
             effects: vec![],
             body,
         };
+        // Every environment name of a generate-via type in `extra`, with its function: a value
+        // carries the name it was generated under.
+        let groups: BTreeSet<&Hash> = extra.iter().collect();
+        let mut via_names: Vec<(MemberKey, String, MemberKey)> = Vec::new();
+        for (name, info) in &cx.env().types {
+            let alang_types::TypeInfo::Data(d) = info else {
+                continue;
+            };
+            let (Some(c), Some(ty)) = (d.via_ctor.as_deref(), cx.resolver().data(name)) else {
+                continue;
+            };
+            if !groups.contains(&ty.0) {
+                continue;
+            }
+            let f = cx.resolver().term(&c.name).ok_or_else(|| {
+                vec![Diagnostic::new(
+                    "internal",
+                    format!("`{name}`'s generate-via `{}` is not bound", c.name),
+                )]
+            })?;
+            via_names.push((ty, c.name.clone(), f));
+        }
+        let applied: Vec<MemberKey> = via_names.iter().map(|(_, _, f)| *f).collect();
         let prog = prepare_with_data(
             cb,
             cx,
             &entry,
             extra,
+            &applied,
             Phase::Eval,
             config,
             &mut Budget::new(config),
@@ -118,16 +160,26 @@ impl Harness {
                 ctors.insert((ty, name.to_string()), *id);
             }
         }
+        let mut vias = ViaIds::new();
+        for (ty, name, f) in via_names {
+            let fun = *prog.applied.get(&f).ok_or_else(|| {
+                vec![Diagnostic::new(
+                    "internal",
+                    format!("generate-via `{name}` was not lowered"),
+                )]
+            })?;
+            vias.insert((ty, name), fun);
+        }
         Ok(Harness {
             prog,
-            ctors,
+            builders: Builders { ctors, vias },
             config: config.clone(),
         })
     }
 
-    /// The lowered program and its constructor table, for running it elsewhere (replay).
-    pub(crate) fn into_parts(self) -> (Program, CtorIds) {
-        (self.prog, self.ctors)
+    /// The lowered program and how to build its inputs, for running it elsewhere (replay).
+    pub(crate) fn into_parts(self) -> (Program, Builders) {
+        (self.prog, self.builders)
     }
 
     /// One trial's wall-clock limit (its interpreter config's timeout).
@@ -141,10 +193,10 @@ impl Harness {
         cfg.timeout = cfg
             .timeout
             .min(deadline.saturating_duration_since(Instant::now()));
-        let ctors = &self.ctors;
-        let build = |heap: &mut Heap| {
+        let builders = &self.builders;
+        let build = |b: &mut Inputs| {
             args.iter()
-                .map(|a| word(heap, ctors, a))
+                .map(|a| word(b, builders, a))
                 .collect::<Result<Vec<_>, Fault>>()
         };
         let (r, _heap) = run_applied(
@@ -176,35 +228,40 @@ impl Harness {
     }
 }
 
-/// `v` as an owned word in `heap`, with constructors numbered by the program's table `ctors`.
-pub(crate) fn word(heap: &mut Heap, ctors: &CtorIds, v: &Val) -> Result<Word, Fault> {
+/// `v` as an owned word in `b`'s heap, with constructors numbered by the program's table, and a
+/// generate-via value built by calling its function on its representation (A2).
+pub(crate) fn word(b: &mut Inputs, builders: &Builders, v: &Val) -> Result<Word, Fault> {
+    let each = |b: &mut Inputs, xs: &[Val]| -> Result<Vec<Word>, Fault> {
+        xs.iter().map(|x| word(b, builders, x)).collect()
+    };
     Ok(match v {
         Val::Unit => Word::UNIT,
-        Val::Bool(b) => Word::bool(*b),
+        Val::Bool(x) => Word::bool(*x),
         Val::Int(n) => Word::int(*n),
         Val::Char(c) => Word::char(*c),
-        Val::Float(x) => heap.alloc(Obj::Float(*x)),
-        Val::Str(s) => heap.alloc(Obj::Str(s.clone())),
-        Val::Bytes(b) => heap.alloc(Obj::Bytes(b.clone())),
+        Val::Float(x) => b.heap().alloc(Obj::Float(*x)),
+        Val::Str(s) => b.heap().alloc(Obj::Str(s.clone())),
+        Val::Bytes(x) => b.heap().alloc(Obj::Bytes(x.clone())),
         Val::Array(xs) => {
-            let ws = xs
-                .iter()
-                .map(|x| word(heap, ctors, x))
-                .collect::<Result<_, _>>()?;
-            heap.alloc(Obj::Array(ws))
+            let ws = each(b, xs)?;
+            b.heap().alloc(Obj::Array(ws))
         }
         Val::Ctor { ty, name, args } => {
-            let id = *ctors.get(&(*ty, name.clone())).ok_or_else(|| {
-                Fault::internal(format!("constructor `{name}` is not in the program"))
-            })?;
-            if args.is_empty() {
-                Word::ctor(id)
+            let key = (*ty, name.clone());
+            if let Some(&id) = builders.ctors.get(&key) {
+                if args.is_empty() {
+                    Word::ctor(id)
+                } else {
+                    let fields = each(b, args)?;
+                    b.heap().alloc(Obj::Ctor { tag: id, fields })
+                }
+            } else if let (Some(&fun), [r]) = (builders.vias.get(&key), args.as_slice()) {
+                let r = word(b, builders, r)?;
+                b.apply(fun, r)?
             } else {
-                let fields = args
-                    .iter()
-                    .map(|a| word(heap, ctors, a))
-                    .collect::<Result<_, _>>()?;
-                heap.alloc(Obj::Ctor { tag: id, fields })
+                return Err(Fault::internal(format!(
+                    "constructor `{name}` is not in the program"
+                )));
             }
         }
     })

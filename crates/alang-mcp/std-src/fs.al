@@ -18,7 +18,7 @@
   (prop is-directory (fn (p)
     (eq (io-error-message p (IsDirectory)) (string-append p ": is a directory"))))
   (prop other (fn (p m) (eq (io-error-message p (Other m)) (string-append p (string-append ": " m)))))
-  (prop prefix (fn (p e) (starts-with (io-error-message p e) (string-append p ": "))))
+  (prop prefix (fn (p e) (starts-with (string-append p ": ") (io-error-message p e))))
   (prop examples (fn () (all (fn (x) (match x ((Pair (Pair p e) r) (eq (io-error-message p e) r))))
     (Cons (Pair (Pair "a.txt" (NotFound)) "a.txt: not found")
     (Cons (Pair (Pair "/etc/x" (PermissionDenied)) "/etc/x: permission denied")
@@ -55,12 +55,12 @@
 ; O(length of dir) per call (starts-with and ends-with read the whole string), so the walk
 ; pays that once per directory instead of once per entry.
 (spec internal.under : (-> String (! [exn] String))
-  (prop is-path-join (fn (d m b) (let ((d2 (if b (string-append d "/") d)) (n (replace m "/" "_")))
+  (prop is-path-join (fn (d m b) (let ((d2 (if b (string-append d "/") d)) (n (replace "/" "_" m)))
     (if (eq n "") true (eq (string-append (internal.under d2) n) (path-join d2 n))))))
   (prop examples (fn () (all (fn (x) (match x ((Pair d r) (eq (internal.under d) r))))
     (Cons (Pair "" "") (Cons (Pair "a" "a/") (Cons (Pair "a/" "a/") (Cons (Pair "/" "/")
     (Cons (Pair "/x/y" "/x/y/") (Nil))))))))))
-(def internal.under (fn (dir) (if (eq dir "") "" (if (ends-with dir "/") dir (string-append dir "/")))))
+(def internal.under (fn (dir) (if (eq dir "") "" (if (ends-with "/" dir) dir (string-append dir "/")))))
 
 ; The non-directories under dir (a directory), path-joined to dir, prepended to acc in reverse
 ; walk order. A name that list-dir gave but file-info reports as NotFound (a dangling symlink,

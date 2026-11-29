@@ -17,3 +17,11 @@ tcp-write
 send
 spawn
 with-mutex
+ends-with
+join
+pad-left
+repeat
+replace
+split
+starts-with
+string-find

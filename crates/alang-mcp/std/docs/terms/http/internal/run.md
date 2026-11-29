@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @0bbd1dd2e4a667e453a6147d118183c7967f698c2f8831ff200843ec834f589a.0
+## #1 2026-11-25T00:00:00Z @a265760b69257f4fa6692381e265e8a8bb105d2d292bfa50d2f48299dc17e169.0
 total: run recurses only on (Left q), and step gives (Left q) only after taking at least one byte off the buffer it holds (a line with its \n, a head, body bytes, a chunk's \r\n), so q's buffer is shorter than p's; every other case is (Right s). So run makes at most (bytes-length buf) + 1 calls. The div comes only from recursing on the parser state, which the checker cannot see shrinks.

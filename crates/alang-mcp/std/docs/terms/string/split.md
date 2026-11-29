@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @ac30f45392e712c97334fdd05805bb2a6ef3fd7cb592e1f1a11644949cdf911c.0
-(split s sep) cuts at every non-overlapping occurrence of sep, left to right, and keeps empty fields: (split "a,,b" ",") is ("a" "" "b"), (split "" ",") is (""), (split "aaa" "aa") is ("" "a"). sep "" gives (Cons s (Nil)). (join (split s sep) sep) is s for every s and sep. Its row has exn only because it uses chars; it never fails.
+## #1 2026-11-25T00:00:00Z @a3f218648549babc9bd162eb80f27f4d1d6676a1ec48585e730cbfe4eb1c2f69.0
+(split sep s) cuts at every non-overlapping occurrence of sep, left to right, and keeps empty fields: (split "," "a,,b") is ("a" "" "b"), (split "," "") is (""), (split "aa" "aaa") is ("" "a"). sep "" gives (Cons s (Nil)). (join sep (split sep s)) is s for every s and sep. Its row has exn only because it uses chars; it never fails.

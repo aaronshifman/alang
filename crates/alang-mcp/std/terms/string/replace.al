@@ -1,2 +1,2 @@
 (namespace string)
-(def replace (fn (s old new) (join (split s old) new)))
+(def replace (fn (old new s) (join new (split old s))))

@@ -1,2 +1,2 @@
 (namespace path.internal)
-(def name (fn (s) (replace s "/" "_")))
+(def name (fn (s) (replace "/" "_" s)))

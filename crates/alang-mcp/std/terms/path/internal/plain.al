@@ -1,2 +1,2 @@
 (namespace path.internal)
-(def plain (fn (s) (replace (name s) "." "_")))
+(def plain (fn (s) (replace "." "_" (name s))))

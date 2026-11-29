@@ -37,7 +37,7 @@
 (def internal.lower (fn (s) (from-chars (map to-lower (chars s)))))
 
 ; Spaces and tabs, from generated Ints.
-(def internal.ows (fn (ns) (join (map (fn (n) (if (eq (internal.below n 2) 0) " " "\t")) ns) "")))
+(def internal.ows (fn (ns) (join "" (map (fn (n) (if (eq (internal.below n 2) 0) " " "\t")) ns))))
 
 (spec internal.trim-ows : (-> String (! [exn] String))
   (prop padded (fn (a ns ms) (let ((core (string-append "<" (string-append a ">"))))
@@ -65,12 +65,12 @@
   ((None) (from-chars (map (fn (j) (int->char (bytes-get j b))) (range 0 (bytes-length b))))))))
 
 (spec internal.before : (-> String String (! [exn] String))
-  (prop prefix (fn (a b) (let ((x (replace a "#" ""))) (eq (internal.before (string-append x (string-append "#" b)) "#") x))))
+  (prop prefix (fn (a b) (let ((x (replace "#" "" a))) (eq (internal.before (string-append x (string-append "#" b)) "#") x))))
   (prop examples (fn () (all (fn (p) (match p ((Pair (Pair s sep) r) (eq (internal.before s sep) r))))
     (Cons (Pair (Pair "a#b#c" "#") "a") (Cons (Pair (Pair "abc" "#") "abc") (Cons (Pair (Pair "" "#") "")
     (Cons (Pair (Pair "#a" "#") "") (Cons (Pair (Pair "a::b" "::") "a") (Nil))))))))))
 ; s up to the first sep (all of s without one).
-(def internal.before (fn (s sep) (match (string-find s sep) ((Some i) (substring 0 i s)) ((None) s))))
+(def internal.before (fn (s sep) (match (string-find sep s) ((Some i) (substring 0 i s)) ((None) s))))
 
 ; s with ASCII letters raised (for header-get's properties).
 (def internal.upper (fn (s) (from-chars (map to-upper (chars s)))))
@@ -91,7 +91,7 @@
 
 ; The Host header's value: the host (in brackets when it has a ':', an IPv6 literal), then
 ; :port unless the port is 80.
-(def internal.host-port (fn (h p) (let ((t (if (is-some (string-find h ":")) (string-append "[" (string-append h "]")) h)))
+(def internal.host-port (fn (h p) (let ((t (if (is-some (string-find ":" h)) (string-append "[" (string-append h "]")) h)))
   (if (eq p 80) t (string-append t (string-append ":" (from-int p)))))))
 ; path?query, or path when the query is "".
 (def internal.target (fn (path q) (if (eq q "") path (string-append path (string-append "?" q)))))
@@ -111,15 +111,15 @@
     (if (ok path) (if (ok q) (Ok (HttpUrl h p path q)) (Err (BadUrl))) (Err (BadUrl))))))
 
 ; path?query text as (Pair path query).
-(def internal.split-target (fn (pq) (match (string-find pq "?")
+(def internal.split-target (fn (pq) (match (string-find "?" pq)
   ((Some i) (Pair (substring 0 i pq) (substring (+ i 1) (string-length pq) pq)))
   ((None) (Pair pq "")))))
 
 ; host[:port] as (Pair host port), by addr-parse's rules: port 80 when there is none; no
 ; userinfo. (parse-absolute drops the ':' of an empty port first.)
 (def internal.authority (fn (a)
-  (if (is-some (string-find a "@")) (None)
-    (let ((ported (if (starts-with a "[") (not (ends-with a "]")) (is-some (string-find a ":")))))
+  (if (is-some (string-find "@" a)) (None)
+    (let ((ported (if (starts-with "[" a) (not (ends-with "]" a)) (is-some (string-find ":" a)))))
       (option-map (fn (x) (match x ((NetAddr h p) (Pair h p))))
                   (addr-parse (if ported a (string-append a ":80"))))))))
 
@@ -132,13 +132,13 @@
   (prop examples (fn () (internal.url-parse-examples url-parse))))
 (def url-parse (fn (s) (internal.parse-absolute (internal.before s "#"))))
 ; t, an absolute URL without its fragment, as url-parse reads it.
-(def internal.parse-absolute (fn (t) (match (string-find t "://")
+(def internal.parse-absolute (fn (t) (match (string-find "://" t)
   ((None) (Err (BadUrl)))
   ((Some i) (let ((scheme (internal.lower (substring 0 i t))) (rest (substring (+ i 3) (string-length t) t)))
     (if (eq scheme "https") (Err (UnsupportedScheme))
       (if (eq scheme "http")
         (let ((a (internal.before (internal.before rest "/") "?")))
-          (match (internal.authority (if (ends-with a ":") (substring 0 (- (string-length a) 1) a) a))
+          (match (internal.authority (if (ends-with ":" a) (substring 0 (- (string-length a) 1) a) a))
             ((None) (Err (BadUrl)))
             ((Some (Pair h p)) (match (internal.split-target (substring (string-length a) (string-length rest) rest))
               ((Pair path q) (internal.make-url h p (if (eq path "") "/" path) q))))))
@@ -150,7 +150,7 @@
   (string-append "http://" (string-append (internal.host-port h p) (internal.target path q)))))))
 
 ; Whether r starts with a scheme: a letter, then letters, digits, + - or ., then a ':'.
-(def internal.has-scheme (fn (r) (match (string-find r ":")
+(def internal.has-scheme (fn (r) (match (string-find ":" r)
   ((None) false)
   ((Some i) (match (chars (substring 0 i r))
     ((Cons c cs) (if (is-alpha c)
@@ -162,19 +162,19 @@
 ; RFC 3986 §5.2.4 on an absolute path: a "." segment goes, a ".." segment takes the one before
 ; it with it, and a path ending in "." or ".." ends in "/". The fold keeps the segments so far
 ; (last first) and whether the last one was a dot segment.
-(def internal.remove-dots (fn (path) (match (split path "/")
+(def internal.remove-dots (fn (path) (match (split "/" path)
   ((Cons _ segs) (match (fold (fn (acc seg) (match acc ((Pair stack _)
                                 (if (eq seg ".") (Pair stack true)
                                   (if (eq seg "..") (Pair (match stack ((Cons _ r) r) ((Nil) stack)) true)
                                     (Pair (Cons seg stack) false))))))
                               (Pair (Nil) false) segs)
-    ((Pair stack trailing) (let ((body (join (reverse stack) "/")))
+    ((Pair stack trailing) (let ((body (join "/" (reverse stack))))
       (string-append "/" (if (if trailing (is-some (nth stack 0)) false) (string-append body "/") body))))))
   ((Nil) path))))
 
 ; RFC 3986 §5.2.3: the base path up to its last /, then the reference.
-(def internal.merge (fn (base r) (let ((segs (split base "/")))
-  (string-append (join (take segs (- (length segs) 1)) "/") (string-append "/" r)))))
+(def internal.merge (fn (base r) (let ((segs (split "/" base)))
+  (string-append (join "/" (take segs (- (length segs) 1))) (string-append "/" r)))))
 
 ; u with its path's dot segments removed.
 (def internal.normalized (fn (u) (match u ((HttpUrl h p path q) (HttpUrl h p (internal.remove-dots path) q)))))
@@ -186,10 +186,10 @@
 ; r, a reference without its fragment, against base, as url-resolve resolves it.
 (def internal.resolve-from (fn (base r) (match base ((HttpUrl h p bpath _)
   (if (internal.has-scheme r) (result-map internal.normalized (url-parse r))
-    (if (starts-with r "//") (result-map internal.normalized (url-parse (string-append "http:" r)))
+    (if (starts-with "//" r) (result-map internal.normalized (url-parse (string-append "http:" r)))
       (if (eq r "") (Ok base)
-        (if (starts-with r "?") (internal.make-url h p bpath (substring 1 (string-length r) r))
-          (let ((abs (starts-with r "/")))
+        (if (starts-with "?" r) (internal.make-url h p bpath (substring 1 (string-length r) r))
+          (let ((abs (starts-with "/" r)))
             (match (internal.split-target r)
               ((Pair path q) (internal.make-url h p (internal.remove-dots (if abs path (internal.merge bpath path))) q))))))))))))
 
@@ -198,18 +198,18 @@
 ; Test inputs. A generated string as a host: chars a host may not hold, and @ / ? #, become x;
 ; "" is "h".
 (def internal.as-host (fn (s) (let ((h (from-chars (map (fn (c) (let ((k (char->int c)))
-    (if (<= k 32) #\x (if (eq k 127) #\x (if (is-some (string-find "[]@/?#" (char->string c))) #\x c))))) (chars s)))))
+    (if (<= k 32) #\x (if (eq k 127) #\x (if (is-some (string-find (char->string c) "[]@/?#")) #\x c))))) (chars s)))))
   (if (eq h "") "h" h))))
 ; A generated string as a path segment or a query: no control byte, space, DEL, / ? # : or .
 ; (so no dot segment and no scheme), and not empty.
 (def internal.as-seg (fn (s) (let ((t (from-chars (map (fn (c) (let ((k (char->int c)))
-    (if (<= k 32) #\x (if (eq k 127) #\x (if (is-some (string-find "/?#:.[]@" (char->string c))) #\x c))))) (chars s)))))
+    (if (<= k 32) #\x (if (eq k 127) #\x (if (is-some (string-find (char->string c) "/?#:.[]@")) #\x c))))) (chars s)))))
   (if (eq t "") "x" t))))
-(def internal.as-path (fn (ps) (string-append "/" (join (map internal.as-seg ps) "/"))))
+(def internal.as-path (fn (ps) (string-append "/" (join "/" (map internal.as-seg ps)))))
 (def internal.as-url (fn (m n ps q) (HttpUrl (internal.as-host m) (internal.below n 65536) (internal.as-path ps)
                                              (if (eq q "") "" (internal.as-seg q)))))
 ; The directory of the path made from ps: up to and including its last /.
-(def internal.dir-of (fn (ps) (string-append "/" (join (map (fn (s) (string-append (internal.as-seg s) "/")) (take ps (- (length ps) 1))) ""))))
+(def internal.dir-of (fn (ps) (string-append "/" (join "" (map (fn (s) (string-append (internal.as-seg s) "/")) (take ps (- (length ps) 1)))))))
 
 ; How url-resolve treats each kind of reference, for generated urls u and b: u's text, u
 ; without its scheme, u's path?query, b with a new query, b's own text, a fragment, and a
@@ -350,7 +350,7 @@
   (prop examples (fn () (all (fn (p) (match p ((Pair r t) (eq (print-request r) (string->bytes t))))) (internal.request-examples)))))
 (spec internal.request-lines : (-> Request (! [exn] (List String)))
   (prop examples (fn () (all (fn (p) (match p ((Pair r t) (match r ((HttpRequest _ _ _ b)
-    (eq (string->bytes (string-append (join (internal.request-lines r) "\r\n") "\r\n\r\n"))
+    (eq (string->bytes (string-append (join "\r\n" (internal.request-lines r)) "\r\n\r\n"))
         (let ((x (string->bytes t))) (bytes-slice 0 (- (bytes-length x) (bytes-length b)) x))))))))
     (internal.request-examples)))))
 ; The request line, then each header line, as print-request prints them (without the CRLFs).
@@ -370,17 +370,17 @@
             (map (fn (x) (match x ((Pair a b) (string-append a (string-append ": " b))))) all-hs))))))))))))
 
 (def print-request (fn (r) (match r ((HttpRequest _ _ _ body)
-  (bytes-append (string->bytes (string-append (join (internal.request-lines r) "\r\n") "\r\n\r\n")) body)))))
+  (bytes-append (string->bytes (string-append (join "\r\n" (internal.request-lines r)) "\r\n\r\n")) body)))))
 
 ; ---------------------------------------------------------------- request validation
 
 (spec internal.tchar? : (-> Char (! [exn] Bool))
   (prop ascii (fn () (all (fn (k) (eq (internal.tchar? (int->char k))
-                                      (is-some (string-find "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" (char->string (int->char k))))))
+                                      (is-some (string-find (char->string (int->char k)) "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"))))
                           (range 0 128))))
   (prop non-ascii (fn () (all (fn (k) (not (internal.tchar? (int->char k)))) (Cons 128 (Cons 233 (Cons 20013 (Nil))))))))
 ; Whether c is an RFC 9110 tchar: an ASCII letter or digit, or one of !#$%&'*+-.^_`|~.
-(def internal.tchar? (fn (c) (if (is-alpha c) true (if (is-digit c) true (is-some (string-find "!#$%&'*+-.^_`|~" (char->string c)))))))
+(def internal.tchar? (fn (c) (if (is-alpha c) true (if (is-digit c) true (is-some (string-find (char->string c) "!#$%&'*+-.^_`|~"))))))
 
 (spec internal.token? : (-> String (! [exn] Bool))
   (prop examples (fn () (all (fn (p) (match p ((Pair s r) (eq (internal.token? s) r))))
@@ -456,8 +456,8 @@
                (HttpRequest (internal.as-token m) u (map (fn (p) (match p ((Pair k v) (Pair (internal.as-token k) (internal.as-value v))))) hs) b))))
       (match (internal.check-request r)
         ((None) (let ((ls (internal.request-lines r)))
-          (if (all (fn (l) (if (is-some (string-find l "\r")) false (is-none (string-find l "\n")))) ls)
-              (eq (print-request r) (bytes-append (string->bytes (string-append (join ls "\r\n") "\r\n\r\n")) b))
+          (if (all (fn (l) (if (is-some (string-find "\r" l)) false (is-none (string-find "\n" l)))) ls)
+              (eq (print-request r) (bytes-append (string->bytes (string-append (join "\r\n" ls) "\r\n\r\n")) b))
               false)))
         ((Some _) raw))))))
   (prop refuses (fn (m n ps q hs k v c i) (let ((u (internal.as-url "h" n ps q)) (meth (internal.as-token m))
@@ -738,7 +738,7 @@
 ; Every comma-separated field of the headers named n (in lower case; the names match in any
 ; case), trimmed.
 (def internal.fields (fn (hs n)
-  (concat-map (fn (p) (match p ((Pair k v) (if (eq (internal.lower k) n) (map internal.trim-ows (split v ",")) (Nil))))) hs)))
+  (concat-map (fn (p) (match p ((Pair k v) (if (eq (internal.lower k) n) (map internal.trim-ows (split "," v)) (Nil))))) hs)))
 
 ; The framing of a body under these Content-Length fields: none is until close; each must be
 ; a decimal, all the same number, at most mx.
@@ -887,9 +887,9 @@
 ; header is added), an empty line, the body. With lf, lines end in \n alone.
 (def internal.print-response (fn (r lf) (match r ((HttpResponse code reason hs body)
   (let ((eol (if lf "\n" "\r\n")))
-    (bytes-append (string->bytes (string-append (join (Cons (string-append "HTTP/1.1 " (string-append (from-int code) (string-append " " reason)))
-                                                  (map (fn (x) (match x ((Pair k v) (string-append k (string-append ": " v))))) hs))
-                                                eol)
+    (bytes-append (string->bytes (string-append (join eol
+                                                (Cons (string-append "HTTP/1.1 " (string-append (from-int code) (string-append " " reason)))
+                                                  (map (fn (x) (match x ((Pair k v) (string-append k (string-append ": " v))))) hs)))
                                  (string-append eol eol)))
                   body))))))
 
@@ -914,7 +914,7 @@
                                                                          (string-append (if ext " ;a=b" "") eol)))
                                                             (bytes-append piece (string->bytes eol))))
                                  (internal.cut-into body cuts)))
-    (string->bytes (string-append "0" (string-append eol (string-append (join (map (fn (x) (match x ((Pair k v) (string-append k (string-append ":" (string-append v eol)))))) trailers) "")
+    (string->bytes (string-append "0" (string-append eol (string-append (join "" (map (fn (x) (match x ((Pair k v) (string-append k (string-append ":" (string-append v eol)))))) trailers))
                                                                         eol))))))))
 
 ; Test-only: the step after the chunks in turn: each is fed while the parser needs more, and
@@ -935,10 +935,10 @@
 (def internal.sample-response (fn (n reason hs body)
   (let ((c (+ 200 (internal.below n 400))))
     (HttpResponse (if (eq c 204) 200 (if (eq c 304) 200 c))
-                  (replace (replace reason "\r" "x") "\n" "x")
+                  (replace "\n" "x" (replace "\r" "x" reason))
                   (map (fn (p) (match p ((Pair k v)
                          (Pair (string-append "X-" (from-chars (map (fn (ch) (let ((i (char->int ch))) (if (if (> i 32) (if (< i 127) (not (eq ch #\:)) false) false) ch #\x))) (chars k))))
-                               (string-append "<" (string-append (replace (replace (replace v "\n" "x") "\r" "x") (char->string (int->char 0)) "x") ">"))))))
+                               (string-append "<" (string-append (replace (char->string (int->char 0)) "x" (replace "\r" "x" (replace "\n" "x" v))) ">"))))))
                        (take hs 4))
                   body))))
 
@@ -995,7 +995,7 @@
 ; The parser on examples: status lines, headers, each framing, EOF, the limits, and where it
 ; waits.
 ; Test-only: the parser on examples: status lines and headers. Each is true when the input gives what it should.
-(def internal.parser-status (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+(def internal.parser-status (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat k "a"))))
     (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" (HttpDone (internal.ok200 (internal.cl "0") #x"") #x""))
     (Cons (internal.parses pr split "GET" 9 "HTTP/1.0 404 Not Found\r\n\r\n" (HttpDone (HttpResponse 404 "Not Found" (Nil) #x"") #x""))
     (Cons (internal.parses pr split "GET" 9 "HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n" (HttpBad "bad header"))
@@ -1019,7 +1019,7 @@
     (Nil)))))))))))))))))))))
 
 ; Test-only: the parser on examples: framing without a body, transfer codings, Content-Length and until close. Each is true when the input gives what it should.
-(def internal.parser-framing (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+(def internal.parser-framing (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat k "a"))))
     ; framing: no body
     (Cons (internal.parses pr split "HEAD" 9 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nrest" (HttpDone (internal.ok200 (internal.cl "5") #x"") #x"72657374"))
     (Cons (internal.parses pr split "HEAD" 9 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" (HttpDone (internal.ok200 internal.chunked #x"") #x""))
@@ -1085,7 +1085,7 @@
     (Nil)))))))))))))))))))))))))))))))))))))))))))))))))))
 
 ; Test-only: the parser on examples: chunked bodies. Each is true when the input gives what it should.
-(def internal.parser-chunked (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+(def internal.parser-chunked (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat k "a"))))
     ; chunked
     (Cons (all (fn (c) (match c ((Pair s b) (internal.parses pr split "GET" 99 (string-append "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" s)
                                                              (HttpDone (internal.ok200 internal.chunked b) #x"")))))
@@ -1112,7 +1112,7 @@
     (Nil))))))))
 
 ; Test-only: the parser on examples: the head, trailer and chunk-size line limits.
-(def internal.parser-limits (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+(def internal.parser-limits (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat k "a"))))
     ; the limits (64 bytes here): a head of 64 bytes fits, 65 do not; the same for trailers and a size line
     (Cons (internal.limited pr split 64 (string-append h200 (string-append "X: " (string-append (pad 40) "\r\n\r\n")))
                             (HttpDone (internal.ok200 (Cons (Pair "X" (pad 40)) (Nil)) #x"") #x""))
@@ -1143,20 +1143,20 @@
                             (HttpDone (internal.ok200 internal.chunked #x"") #x""))
     (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n0\r\nX: 1\r\nX: " (string-append (pad 52) "\r\n\r\n")))
                             (HttpBad "trailers too large"))
-    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (string-append (repeat "0" 62) "\r\n\r\nz")))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (string-append (repeat 62 "0") "\r\n\r\nz")))
                             (HttpDone (internal.ok200 internal.chunked #x"") #x"7a"))
-    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (string-append (repeat "1" 62) "\r\n")))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (string-append (repeat 62 "1") "\r\n")))
                             (HttpTooLarge))
-    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (string-append (repeat "0" 63) "\r\n\r\n")))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (string-append (repeat 63 "0") "\r\n\r\n")))
                             (HttpBad "bad chunk size"))
-    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (repeat "0" 63))) (HttpBad "connection closed early"))
-    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (repeat "0" 64))) (HttpBad "bad chunk size"))
-    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n" (string-append (repeat "0" 62) "\r\n\r\n")))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (repeat 63 "0"))) (HttpBad "connection closed early"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n" (repeat 64 "0"))) (HttpBad "bad chunk size"))
+    (Cons (internal.limited pr split 64 (string-append h200 (string-append "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n" (string-append (repeat 62 "0") "\r\n\r\n")))
                             (HttpDone (internal.ok200 internal.chunked #x"61") #x""))
     (Nil)))))))))))))))))))))))))))
 
 ; Test-only: the parser on examples: where the parser waits. Each is true when the input gives what it should.
-(def internal.parser-waits (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat "a" k))))
+(def internal.parser-waits (fn (pr split) (let ((big 4611686018427387903) (h200 "HTTP/1.1 200 OK\r\n") (pad (fn (k) (repeat k "a"))))
     ; where it waits
     (Cons (internal.waits pr 9 "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhe"
             (HttpNeedMore (HttpParser false 9 65536 #x"" (internal.Body (HttpResponse 200 "OK" (internal.cl "5") #x"") (internal.Sized 3) (Cons (Pair 0 #x"6865") (Nil)) 0))))

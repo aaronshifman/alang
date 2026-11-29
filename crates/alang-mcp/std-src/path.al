@@ -15,16 +15,16 @@
                   (% (if (< n 0) (- -1 n) n) 8))
              "")))
 ; s as one component: its slashes become _.
-(def internal.name (fn (s) (replace s "/" "_")))
+(def internal.name (fn (s) (replace "/" "_" s)))
 ; s as one component without dots.
-(def internal.plain (fn (s) (replace (internal.name s) "." "_")))
+(def internal.plain (fn (s) (replace "." "_" (internal.name s))))
 ; xs without its leading "" elements. The generated properties share it (internal.path uses
 ; it), so the example-only law parts-examples is what checks it (LAW_TARGETS).
 (def internal.drop-empty (fn (xs) (match xs ((Cons "" r) (internal.drop-empty r)) (_ xs))))
 ; The path of the components ns picks: absolute (a leading /) when abs, else without leading
 ; "" components (which would make it absolute).
 (def internal.path (fn (abs ns) (let ((segs (map internal.seg ns)))
-  (if abs (string-append "/" (join segs "/")) (join (internal.drop-empty segs) "/")))))
+  (if abs (string-append "/" (join "/" segs)) (join "/" (internal.drop-empty segs))))))
 
 ; ---------------------------------------------------------------- path-join
 
@@ -36,16 +36,16 @@
     (eq (path-join (string-append a "/") b) (string-append a (string-append "/" b)))))))
   (prop inserts (fn (m n) (let ((a (internal.name m)) (b (internal.name n))) (if (eq a "") true (if (eq b "") true
     (eq (path-join a b) (string-append a (string-append "/" b))))))))
-  (prop ends (fn (abs ns n) (let ((b (internal.name n))) (ends-with (path-join (internal.path abs ns) b) b))))
+  (prop ends (fn (abs ns n) (let ((b (internal.name n))) (ends-with b (path-join (internal.path abs ns) b)))))
   (prop examples (fn () (all (fn (p) (match p ((Pair (Pair a b) r) (eq (path-join a b) r))))
     (Cons (Pair (Pair "a" "b") "a/b") (Cons (Pair (Pair "a/" "b") "a/b") (Cons (Pair (Pair "/" "b") "/b")
     (Cons (Pair (Pair "a" "/b") "/b") (Cons (Pair (Pair "" "b") "b") (Cons (Pair (Pair "a" "") "a")
     (Cons (Pair (Pair "" "") "") (Cons (Pair (Pair "a//" "b") "a//b") (Nil)))))))))))))
 (def path-join (fn (a b)
-  (if (starts-with b "/") b
+  (if (starts-with "/" b) b
     (if (eq a "") b
       (if (eq b "") a
-        (if (ends-with a "/") (string-append a b) (string-append a (string-append "/" b))))))))
+        (if (ends-with "/" a) (string-append a b) (string-append a (string-append "/" b))))))))
 
 ; ---------------------------------------------------------------- path-name, path-parent
 
@@ -59,7 +59,7 @@
     (Cons (Pair "/" "") (Cons (Pair "" "") (Cons (Pair "a/b" "b") (Cons (Pair "a/b//" "b")
     (Cons (Pair "/a" "a") (Cons (Pair "//" "") (Cons (Pair "a/../." ".") (Nil))))))))))))
 ; The components of s, last first, with the empty ones that trailing slashes make dropped.
-(def internal.rev-parts (fn (s) (internal.drop-empty (reverse (split s "/")))))
+(def internal.rev-parts (fn (s) (internal.drop-empty (reverse (split "/" s)))))
 (def path-name (fn (s) (match (internal.rev-parts s) ((Nil) "") ((Cons n _) n))))
 
 (spec path-parent : (-> String (! [exn] (Option String)))
@@ -71,7 +71,7 @@
     (if (eq (path-parent n) (None)) (eq (path-parent (string-append n "/")) (None)) false))))
   (prop prefix (fn (abs ns) (let ((p (internal.path abs ns)) (q (path-parent p)))
     (if (eq (path-parent (string-append p "/")) q)
-        (match q ((Some r) (starts-with p r)) ((None) true))
+        (match q ((Some r) (starts-with r p)) ((None) true))
         false))))
   (prop recombines (fn (abs ns) (let ((p (path-normalize (internal.path abs ns))))
     (match (path-parent p) ((Some q) (eq (path-join q (path-name p)) p)) ((None) true)))))
@@ -85,7 +85,7 @@
 (def path-parent (fn (s) (match (internal.rev-parts s)
   ((Cons _ (Cons q rest)) (match (internal.drop-empty (Cons q rest))
     ((Nil) (Some "/"))
-    (kept (Some (join (reverse kept) "/")))))
+    (kept (Some (join "/" (reverse kept))))))
   (_ (None)))))
 
 ; path-name and path-parent split the path in internal.rev-parts (and internal.drop-empty);
@@ -105,7 +105,7 @@
     (if (eq n "") true (if (eq x "") true
       (eq (path-ext (path-join (internal.path abs ns) (string-append n (string-append "." x)))) (Some x)))))))
   (prop suffix (fn (abs ns) (let ((p (internal.path abs ns)))
-    (match (path-ext p) ((Some e) (ends-with (path-name p) (string-append "." e))) ((None) true)))))
+    (match (path-ext p) ((Some e) (ends-with (string-append "." e) (path-name p))) ((None) true)))))
   (prop no-dot (fn (m) (let ((n (internal.plain m)))
     (if (eq n "") true (eq (path-ext (string-append "d.e/" n)) (None))))))
   (prop hidden (fn (m) (eq (path-ext (string-append "d.e/." (internal.plain m))) (None))))
@@ -118,7 +118,7 @@
 ; The fields of the name between dots, last first: the extension is the last one, when there
 ; is a dot (more than one field), the extension is not empty, and the fields before it are not
 ; just the empty one in front of a leading dot.
-(def path-ext (fn (s) (match (reverse (split (path-name s) "."))
+(def path-ext (fn (s) (match (reverse (split "." (path-name s)))
   ((Cons x before) (if (eq x "") (None)
     (match before ((Nil) (None)) ((Cons "" (Nil)) (None)) (_ (Some x)))))
   ((Nil) (None)))))
@@ -140,7 +140,7 @@
   (prop step (fn (abs ns k) (let ((n (path-normalize (internal.path abs ns))))
     (eq (path-normalize (internal.path abs (append ns (Cons k (Nil))))) (internal.step n (internal.seg k))))))
   (prop idempotent (fn (abs ns) (let ((n (path-normalize (internal.path abs ns))))
-    (if (eq (path-normalize n) n) (eq (starts-with n "/") abs) false))))
+    (if (eq (path-normalize n) n) (eq (starts-with "/" n) abs) false))))
   (prop names (fn (ns) (let ((n (path-normalize (internal.path false ns))))
     (eq (path-normalize (path-join n "x/..")) n))))
   (prop examples (fn () (all (fn (p) (match p ((Pair s r) (eq (path-normalize s) r))))
@@ -150,7 +150,7 @@
     (Cons (Pair "//a/./b" "/a/b") (Cons (Pair "x/é/../y" "x/y")
     (Nil)))))))))))))))))
 (def path-normalize (fn (s)
-  (let ((abs (starts-with s "/"))
+  (let ((abs (starts-with "/" s))
         (kept (fold (fn (acc c)
                       (if (eq c "") acc
                         (if (eq c ".") acc
@@ -159,6 +159,6 @@
                                 ((Cons top r) (if (eq top "..") (Cons ".." acc) r))
                                 ((Nil) (if abs acc (Cons ".." acc))))
                               (Cons c acc)))))
-                    (Nil) (split s "/"))))
-    (let ((body (join (reverse kept) "/")))
+                    (Nil) (split "/" s))))
+    (let ((body (join "/" (reverse kept))))
       (if abs (string-append "/" body) (if (eq body "") "." body))))))

@@ -1057,7 +1057,7 @@ fn unknown_std_names_are_hinted() {
     );
     call(
         "define",
-        json!({"source": "(use std.string) (def g (fn (s) (split s \",\")))"}),
+        json!({"source": "(use std.string) (def g (fn (s) (split \",\" s)))"}),
     )
     .unwrap_or_else(|ds| panic!("define: {ds:#?}"));
     assert_eq!(hint("update", json!({"name": "g", "source": bad})), want);

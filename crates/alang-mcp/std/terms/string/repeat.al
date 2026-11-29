@@ -1,2 +1,2 @@
 (namespace string)
-(def repeat (fn (s n) (join (map (fn (_) s) (range 0 n)) "")))
+(def repeat (fn (n s) (join "" (map (fn (_) s) (range 0 n)))))

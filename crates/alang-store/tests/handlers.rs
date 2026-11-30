@@ -893,3 +893,29 @@ fn an_upgrade_that_makes_a_library_effect_a_users_twin_sends_their_joint_users_t
         up.moved
     );
 }
+
+/// A spec whose row variable is only given to a data type's row parameter (`e` in `(Resp e)`,
+/// H10) tests its properties at the empty row there, as it does a row's tail: it used to put
+/// `Int` there and refuse the spec with `type.kind_mismatch`.
+#[test]
+fn a_spec_with_a_bare_row_argument_is_tested_at_the_empty_row() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(data (Body e) (Full Int) (Chunks (-> Unit (! [exn | e] Int))))\n\
+         (data (Resp e) (Resp Int (Body e)))",
+    )
+    .unwrap();
+    cb.define(
+        "(spec code : (forall (e) (-> (Resp e) (! [] Int))) \
+           (prop full (fn (n) (eq (code (Resp n (Full 1))) n))))\n\
+         (def code : (forall (e) (-> (Resp e) (! [] Int))) (fn (r) (match r ((Resp c _) c))))\n\
+         (spec mk : (forall (e) (-> Int (! [] (Resp e)))) \
+           (prop status (fn (n) (eq (code (mk n)) n))))\n\
+         (def mk : (forall (e) (-> Int (! [] (Resp e)))) (fn (c) (Resp c (Full 0))))",
+    )
+    .unwrap();
+    let props: Vec<String> = cb.props().unwrap().into_iter().map(|p| p.name).collect();
+    for p in ["code/full", "mk/status"] {
+        assert!(props.iter().any(|n| n == p), "{p}: {props:?}");
+    }
+}

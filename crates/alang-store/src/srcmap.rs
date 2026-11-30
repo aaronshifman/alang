@@ -996,7 +996,7 @@ impl Codebase {
                 let p = &s.props[0];
                 (
                     AstPath::root(prop_name(&s.name, &p.name)).body(),
-                    with_self(&s.name, &s.ty, &p.body),
+                    with_self(&self.env()?, &s.name, &s.ty, &p.body),
                     true,
                 )
             }

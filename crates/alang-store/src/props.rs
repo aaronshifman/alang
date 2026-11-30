@@ -10,9 +10,9 @@ use alang_syntax::{
     RequiresDecl, SpecDecl, TopLevel, Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
-    CheckedDef, Core, Env, Holes, Labels, Position, Scheme, Tvs, Ty, annotation, annotation_scheme,
-    check_expr_at, check_program, elaborate_refines, generatable, holds_mutable, ints,
-    property_effects, property_params, subst_gen, subst_scheme, type_text,
+    CheckedDef, Core, Env, Holes, Labels, Position, Scheme, Tvs, Ty, VarKind, annotation,
+    annotation_scheme, check_expr_at, check_program, elaborate_refines, generatable, holds_mutable,
+    ints, property_effects, property_params, subst_gen, subst_scheme, type_text, var_kinds,
 };
 use rusqlite::Connection;
 
@@ -146,29 +146,34 @@ pub(crate) fn prop_part(row: &str) -> &str {
 }
 
 /// `ty` without its `forall`s and with its type variables replaced by `Int`: the instance a
-/// spec's properties use the implementation at.
-fn int_instance(ty: &SType) -> SType {
+/// spec's properties use the implementation at. `rows` names the variables used as rows: a bare
+/// one given to a data type's row parameter (`e` in `(Resp e)`, H10) is the empty row, as a
+/// row's tail is.
+fn int_instance(ty: &SType, rows: &HashSet<String>) -> SType {
+    let go = |t: &SType| int_instance(t, rows);
     match ty {
-        SType::Forall(_, b) => int_instance(b),
+        SType::Forall(_, b) => go(b),
+        SType::Var(v) if rows.contains(v) => SType::Row(EffRow {
+            labels: vec![],
+            tail: None,
+        }),
         SType::Var(_) => SType::Con("Int".into(), vec![]),
-        SType::Con(n, args) => SType::Con(n.clone(), args.iter().map(int_instance).collect()),
-        SType::Fun(args, r) => SType::Fun(
-            args.iter().map(int_instance).collect(),
-            Box::new(int_instance(r)),
-        ),
+        SType::Con(n, args) => SType::Con(n.clone(), args.iter().map(go).collect()),
+        SType::Fun(args, r) => SType::Fun(args.iter().map(go).collect(), Box::new(go(r))),
         // A spec's row variables are tested at the empty row, as its type variables at `Int`.
-        SType::Eff(r, b) => SType::Eff(int_row(r), Box::new(int_instance(b))),
+        SType::Eff(r, b) => SType::Eff(int_row(r, rows), Box::new(go(b))),
         // V7: a row argument, tested like any row.
-        SType::Row(r) => SType::Row(int_row(r)),
+        SType::Row(r) => SType::Row(int_row(r, rows)),
     }
 }
 
 /// `r` at the empty tail, with its user labels' arguments at their `Int` instance.
-fn int_row(r: &EffRow) -> EffRow {
+fn int_row(r: &EffRow, rows: &HashSet<String>) -> EffRow {
     let labels = r.labels.iter().map(|l| match l {
-        EffLabel::User(n, args) => {
-            EffLabel::User(n.clone(), args.iter().map(int_instance).collect())
-        }
+        EffLabel::User(n, args) => EffLabel::User(
+            n.clone(),
+            args.iter().map(|a| int_instance(a, rows)).collect(),
+        ),
         b => b.clone(),
     });
     EffRow {
@@ -179,14 +184,19 @@ fn int_row(r: &EffRow) -> EffRow {
 
 /// `(fn (TARGET) (let ((TARGET (the T' TARGET))) BODY))`: the property, with the implementation
 /// under test as its first parameter.
-pub(crate) fn with_self(target: &str, ty: &SType, body: &Expr) -> Expr {
+pub(crate) fn with_self(env: &Env, target: &str, ty: &SType, body: &Expr) -> Expr {
+    let rows: HashSet<String> = var_kinds(env, ty)
+        .into_iter()
+        .filter(|(_, k)| *k == VarKind::Row)
+        .map(|(v, _)| v)
+        .collect();
     Expr::Fn(
         vec![target.to_string()],
         Box::new(Expr::Let(
             vec![(
                 target.to_string(),
                 Expr::The(
-                    Box::new(int_instance(ty)),
+                    Box::new(int_instance(ty, &rows)),
                     Box::new(Expr::Var(target.to_string())),
                 ),
             )],
@@ -204,7 +214,7 @@ pub(crate) fn property_expr(env: &Env, form: &Form) -> Res<(Expr, String)> {
         Form::Spec(s) if s.props.len() == 1 => {
             let p = &s.props[0];
             let root = format!("{}/body", prop_name(&s.name, &p.name));
-            Ok((with_self(&s.name, &s.ty, &p.body), root))
+            Ok((with_self(env, &s.name, &s.ty, &p.body), root))
         }
         _ => Err(vec![internal("not a stored property's form")]),
     }
@@ -422,7 +432,7 @@ fn prepare_refines(view: &View, r: &RefinesDecl) -> Res<PreparedProp> {
 fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedProp> {
     let name = prop_name(&s.name, &p.name);
     let root = body_root(&name);
-    let wrapped = with_self(&s.name, &s.ty, &p.body);
+    let wrapped = with_self(&view.env, &s.name, &s.ty, &p.body);
     let checked = check_expr_at(&view.env, &wrapped, &root).map_err(|ds| {
         let ds = reroot(
             with_std_hints(&view.env, ds),

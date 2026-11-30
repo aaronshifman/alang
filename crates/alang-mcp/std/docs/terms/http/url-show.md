@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @1adc004152a29fc65fadeac57ba9f2c96592c250e0dda8a8ccce5addc73032d4.0
+## #1 2026-11-25T00:00:00Z @d722a079265ee8072be70237dfa45a4dd5d0ea074796b3036bdb39ed593cc8b4.0
 (url-show (HttpUrl h p path q)) is "http://h:p/path?q": the host in brackets when it has a ':', no ":p" when p is 80, no "?" when q is "". (url-show (HttpUrl "::1" 8080 "/a" "b")) is "http://[::1]:8080/a?b". An HttpsUrl is "https://…", with no ":p" when p is 443: (url-show (HttpsUrl "h" 443 "/" "")) is "https://h/", (url-show (HttpsUrl "h" 80 "/" "")) is "https://h:80/".

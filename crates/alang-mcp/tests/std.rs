@@ -933,13 +933,13 @@ const NO_MUTANTS: &[(&str, &str)] = &[
 /// (N5a A4). Any other std property with one fails `every_property_passes`.
 const VACUOUS_OK: &[(&str, &str)] = &[
     (
-        "net.reader/no-conn-without-io",
-        "a Conn cannot be generated or made without io, so the spec's one prop is a placeholder \
-         example; reader is tested against real sockets (tests/std_net.rs)",
+        "net.reader/no-stream-without-io",
+        "a Stream cannot be generated or made without io, so the spec's one prop is a \
+         placeholder example; reader is tested against real sockets (tests/std_net.rs)",
     ),
     (
         "net.reader-rest/no-reader-without-io",
-        "no Reader can be made in a property (it holds a Conn), so the spec's one prop is a \
+        "no Reader can be made in a property (it holds a Stream), so the spec's one prop is a \
          placeholder example; reader-rest is tested against real sockets (tests/std_net.rs)",
     ),
 ];
@@ -2533,20 +2533,19 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         assert_eq!(c.libs().unwrap()[0].version, "0.1.0");
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        // The counts as a real run reports them (std 0.3.0 adds std.net and std.http; 0.5.0
-        // adds std.map's internal walks to-list, keys and values, and the walks-agree law; N6
-        // adds std.net's Stream, stream-read, stream-write, stream-close and tls-connect-within,
-        // and std.http's internal scheme (with its spec), the Scheme type, scheme-name,
-        // scheme-text?, parts, url-of, default-port, origin (with its spec), rfc-3986 and dial,
-        // less internal.key;
-        // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string extras and
-        // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 73: 15
-        // terms and 58 spec props; std.bytes 85: 29 terms, 52 spec props, 1 law and 3
-        // assumptions; std.random 71: 2 types, 21 terms, 44 spec props, 2 laws and 2
-        // assumptions; std.queue 74: 2 types, 23 terms, 46 spec props and 3 laws; std.heap 85: 3
-        // types, 31 terms, 48 spec props, 1 law and 2 assumptions; std.json's types, accessors and
-        // printing 116: 2 types, 45 terms, 64 spec props, 4 laws and 1 assumption; its parsing 61:
-        // 30 terms, 20 spec props, 4 laws and 7 assumptions).
+        // The counts as a real run reports them (std 0.3.0 adds std.net and std.http; 0.5.0 adds
+        // std.map's internal walks to-list, keys and values, and the walks-agree law; N6 adds
+        // std.net's Stream, stream-read, stream-write, stream-close and tls-connect-within, and
+        // std.http's internal scheme (with its spec), the Scheme type, scheme-name, scheme-text?,
+        // parts, url-of, default-port, origin (with its spec), rfc-3986 and dial, less
+        // internal.key. N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string
+        // extras and balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float
+        // 73: 15 terms and 58 spec props; std.bytes 85: 29 terms, 52 spec props, 1 law and 3
+        // assumptions; std.random 71: 2 types, 21 terms, 44 spec props, 2 laws and 2 assumptions;
+        // std.queue 74: 2 types, 23 terms, 46 spec props and 3 laws; std.heap 85: 3 types, 31
+        // terms, 48 spec props, 1 law and 2 assumptions; std.json's types, accessors and printing
+        // 116: 2 types, 45 terms, 64 spec props, 4 laws and 1 assumption; its parsing 61: 30 terms,
+        // 20 spec props, 4 laws and 7 assumptions).
         assert_eq!(
             (
                 u.changed.len(),

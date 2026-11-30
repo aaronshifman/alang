@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @2b2908542553f0caede965914311fe9180f067ba7515ec3b9fc9590ffcc3629d.0
+## #1 2026-11-25T00:00:00Z @d6bf1a16f1de394498f07ac6933b362282f6ea73505ce0a7b5d249c7d9982f98.0
 io-shell: url-parse, then request with (HttpRequest "GET" url (Nil) #x""): tcp-connect, tls-connect, stream-write, stream-read and stream-close as request uses them. (get "https://…" client) fetches over TLS. A URL url-parse refuses is its error ((Err (BadUrl)), or (Err (UnsupportedScheme)) for "scheme://" with a scheme other than http and https), before anything is sent. Everything else (pooling, the retry, redirects, errors, div) is request's.

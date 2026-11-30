@@ -1,6 +1,6 @@
 ; std.queue: double-ended queues as Okasaki's banker's deque (c = 3): a front list and a back
 ; list (last element first), each with its length, rebalanced when they leave the balance
-; internal.within states. Pushes and pops are O(1) amortised for single-threaded use (reusing
+; internal.balanced states. Pushes and pops are O(1) amortised for single-threaded use (reusing
 ; an old version can repeat a rebalance: there is no laziness); peeks and queue-size are O(1).
 ; Subject last (S1): the element first, the queue last.
 (namespace std.queue)
@@ -16,11 +16,11 @@
 ; ---------------------------------------------------------------- the invariant
 
 ; The deque's balance condition on the two lengths.
-(def internal.within : (-> Int Int (! [] Bool)) (fn (lf lr)
+(def internal.balanced : (-> Int Int (! [] Bool)) (fn (lf lr)
   (if (<= lf (+ (* 3 lr) 1)) (<= lr (+ (* 3 lf) 1)) false)))
 ; The stored lengths are the lists' lengths and the sides are within balance.
 (def internal.valid : (forall (a) (-> (Queue a) (! [] Bool))) (fn (q) (match q ((QueueOf lf f lr r)
-  (if (eq lf (length f)) (if (eq lr (length r)) (internal.within lf lr) false) false)))))
+  (if (eq lf (length f)) (if (eq lr (length r)) (internal.balanced lf lr) false) false)))))
 ; The two lists as they are stored: front (head first) and back (last element first).
 (def internal.parts : (forall (a) (-> (Queue a) (! [] (Pair (List a) (List a))))) (fn (q)
   (match q ((QueueOf _ f _ r) (Pair f r)))))
@@ -64,10 +64,10 @@
 (spec internal.check : (forall (a) (-> Int (List a) Int (List a) (! [] (Queue a))))
   ; pins the O(1) path: within balance there is no rebalance, and the sides are kept as they are.
   (prop keeps (fn (f r) (let ((lf (length f)) (lr (length r)))
-    (if (internal.within lf lr) (eq (internal.parts (internal.check lf f lr r)) (Pair f r)) true))))
+    (if (internal.balanced lf lr) (eq (internal.parts (internal.check lf f lr r)) (Pair f r)) true))))
   ; out of balance, the elements are split evenly (the sides differ by at most one).
   (prop splits (fn (f r) (let ((lf (length f)) (lr (length r)))
-    (if (internal.within lf lr) true
+    (if (internal.balanced lf lr) true
       (let ((q (internal.check lf f lr r)))
         (match (internal.parts q) ((Pair g s) (let ((lg (length g)) (ls (length s)))
           (if (internal.valid q)
@@ -128,7 +128,7 @@
   (prop valid (fn (xs ys zs x) (internal.valid (push-back x (internal.built xs ys zs)))))
   ; pins the O(1) path: a push that keeps the balance only conses onto the back.
   (prop in-place (fn (xs ys zs x) (let ((q (internal.built xs ys zs))) (match (internal.parts q) ((Pair f r)
-    (if (internal.within (length f) (+ (length r) 1)) (eq (internal.parts (push-back x q)) (Pair f (Cons x r))) true))))))
+    (if (internal.balanced (length f) (+ (length r) 1)) (eq (internal.parts (push-back x q)) (Pair f (Cons x r))) true))))))
   (prop valid-after-pushes (fn (q xs) (internal.valid (fold (fn (p x) (push-back x p)) q xs)))))
 (def push-back : (forall (a) (-> a (Queue a) (! [] (Queue a)))) (fn (x q)
   (match q ((QueueOf lf f lr r) (internal.check lf f (+ lr 1) (Cons x r))))))
@@ -138,7 +138,7 @@
   (prop valid (fn (xs ys zs x) (internal.valid (push-front x (internal.built xs ys zs)))))
   ; pins the O(1) path: a push that keeps the balance only conses onto the front.
   (prop in-place (fn (xs ys zs x) (let ((q (internal.built xs ys zs))) (match (internal.parts q) ((Pair f r)
-    (if (internal.within (+ (length f) 1) (length r)) (eq (internal.parts (push-front x q)) (Pair (Cons x f) r)) true))))))
+    (if (internal.balanced (+ (length f) 1) (length r)) (eq (internal.parts (push-front x q)) (Pair (Cons x f) r)) true))))))
   (prop valid-after-pushes (fn (q xs) (internal.valid (fold (fn (p x) (push-front x p)) q xs)))))
 (def push-front : (forall (a) (-> a (Queue a) (! [] (Queue a)))) (fn (x q)
   (match q ((QueueOf lf f lr r) (internal.check (+ lf 1) (Cons x f) lr r)))))
@@ -168,7 +168,7 @@
   (prop valid (fn (xs ys zs) (match (pop-front (internal.built xs ys zs)) ((None) true) ((Some (Pair _ q2)) (internal.valid q2)))))
   ; pins the O(1) path: a pop that keeps the balance only takes the front's head.
   (prop in-place (fn (xs ys zs) (let ((q (internal.built xs ys zs))) (match (internal.parts q) ((Pair f r) (match f ((Nil) true) ((Cons _ f2)
-    (if (internal.within (length f2) (length r))
+    (if (internal.balanced (length f2) (length r))
       (eq (option-map (fn (p) (match p ((Pair _ q2) (internal.parts q2)))) (pop-front q)) (Some (Pair f2 r))) true))))))))
   (prop valid-after-back-pushes (fn (xs ys) (match (pop-front (fold internal.pushed-back (queue-from-list xs) ys))
     ((None) true) ((Some (Pair _ q2)) (internal.valid q2))))))
@@ -187,7 +187,7 @@
   (prop valid (fn (xs ys zs) (match (pop-back (internal.built xs ys zs)) ((None) true) ((Some (Pair _ q2)) (internal.valid q2)))))
   ; pins the O(1) path: a pop that keeps the balance only takes the back's head.
   (prop in-place (fn (xs ys zs) (let ((q (internal.built xs ys zs))) (match (internal.parts q) ((Pair f r) (match r ((Nil) true) ((Cons _ r2)
-    (if (internal.within (length f) (length r2))
+    (if (internal.balanced (length f) (length r2))
       (eq (option-map (fn (p) (match p ((Pair _ q2) (internal.parts q2)))) (pop-back q)) (Some (Pair f r2))) true))))))))
   (prop valid-after-front-pushes (fn (xs ys) (match (pop-back (fold internal.pushed-front (queue-from-list xs) ys))
     ((None) true) ((Some (Pair _ q2)) (internal.valid q2))))))

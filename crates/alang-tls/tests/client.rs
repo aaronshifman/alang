@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alang_tls::{Client, Got, TlsFail};
-use alang_tls_testkit::{Ca, Eku, Mode, Validity, serve, serve_raw};
+use alang_tls_testkit::{Ca, Eku, Mode, TlsStream, Validity, serve, serve_raw, serve_with};
 
 const SANS: &[&str] = &["localhost", "127.0.0.1"];
 
@@ -252,8 +252,94 @@ fn errors_are_sticky() {
     assert!(!c.wants_input());
 }
 
+/// A TLS application-data record that can't decrypt: a fatal error after the handshake.
+const GARBAGE: &[u8] = &[
+    0x17, 0x03, 0x03, 0x00, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Server scripts that handshake and then write GARBAGE: `coalesced` sends it right behind the
+/// server's Finished (one read holds both); otherwise after the whole handshake.
+fn garbage_after_handshake(coalesced: bool) -> impl Fn(usize, &mut TlsStream) + Send + Sync {
+    move |_, s| {
+        if coalesced {
+            // Read until the ClientHello yields the server's flight, then send it with GARBAGE.
+            while !s.conn.wants_write() {
+                if s.conn.read_tls(&mut s.sock).unwrap_or(0) == 0 {
+                    return;
+                }
+                if s.conn.process_new_packets().is_err() {
+                    return;
+                }
+            }
+            let mut out = Vec::new();
+            while s.conn.wants_write() {
+                let _ = s.conn.write_tls(&mut out);
+            }
+            out.extend_from_slice(GARBAGE);
+            let _ = s.sock.write_all(&out);
+        } else {
+            if s.conn.complete_io(&mut s.sock).is_err() {
+                return;
+            }
+            while s.conn.wants_write() {
+                let _ = s.conn.write_tls(&mut s.sock);
+            }
+            let _ = s.sock.write_all(GARBAGE);
+        }
+        let _ = s.sock.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut b = [0u8; 4096];
+        while matches!(s.sock.read(&mut b), Ok(n) if n > 0) {}
+    }
+}
+
+#[test]
+fn a_failure_after_the_handshake_keeps_the_handshake() {
+    let ca = Ca::new("alang test CA");
+    for coalesced in [true, false] {
+        let leaf = ca.leaf(SANS, Validity::Good);
+        let srv = serve_with(&leaf, garbage_after_handshake(coalesced));
+        let mut s = tcp(srv.port);
+        let mut c = Client::new("localhost", Some(ca.pem.as_bytes()), &[]).unwrap();
+        assert!(!c.handshook());
+        let mut r = Ok(());
+        while r.is_ok() && c.handshaking() {
+            flush(&mut c, &mut s);
+            r = pump(&mut c, &mut s);
+        }
+        flush(&mut c, &mut s);
+        assert!(c.handshook(), "coalesced={coalesced}");
+        let mut b = [0u8; 100];
+        let got = match r {
+            Err(_) => c.read(&mut b),
+            Ok(()) => read_end(&mut c, &mut s),
+        };
+        assert!(
+            matches!(got, Got::Failed),
+            "coalesced={coalesced}: {}",
+            describe(&got)
+        );
+        assert!(c.handshook());
+        match c.failure() {
+            Some(TlsFail::Handshake(m)) => assert!(!m.is_empty()),
+            f => panic!("coalesced={coalesced}: {f:?}"),
+        }
+        assert!(matches!(c.read(&mut b), Got::Failed));
+        assert_eq!(c.info(), ("TLSv1.3".to_string(), String::new()));
+    }
+}
+
 #[test]
 fn bad_pem_and_bad_names_fail_at_setup() {
+    let truncated = b"-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n";
+    match Client::new("localhost", Some(truncated), &[]) {
+        Err(TlsFail::BadCert(m)) => {
+            assert!(m.starts_with("extra-ca: "), "{m}");
+            assert_ne!(m, "extra-ca: no certificate in the PEM");
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("accepted a truncated PEM"),
+    }
     match Client::new("localhost", Some(b"garbage"), &[]) {
         Err(TlsFail::BadCert(m)) => assert!(m.starts_with("extra-ca:"), "{m}"),
         Err(e) => panic!("{e:?}"),

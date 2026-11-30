@@ -159,14 +159,17 @@ impl Client {
     }
 
     fn process(&mut self) -> Result<(), TlsFail> {
-        if let Err(e) = self.conn.process_new_packets() {
-            return self.fail(classify(&e));
-        }
+        let r = self.conn.process_new_packets();
+        // One read may hold the server's Finished and then a bad record: the handshake still
+        // ended, so note it (and cache `info`, A20) whether or not the call failed.
         if !self.handshook && !self.conn.is_handshaking() {
             self.handshook = true;
             self.info = self.read_info();
         }
-        Ok(())
+        match r {
+            Ok(_) => Ok(()),
+            Err(e) => self.fail(classify(&e)),
+        }
     }
 
     fn fail(&mut self, f: TlsFail) -> Result<(), TlsFail> {
@@ -206,6 +209,13 @@ impl Client {
 
     pub fn handshaking(&self) -> bool {
         self.conn.is_handshaking()
+    }
+
+    /// The handshake completed at some point, even if the connection failed afterwards. This is
+    /// the one test for "a failure after the handshake": the C ABI's error kind 6 (A2), and the
+    /// builtins' choice between a `TlsError` (handshake) and `NetOther "tls: …"` (A6).
+    pub fn handshook(&self) -> bool {
+        self.handshook
     }
 
     /// Plaintext out. An empty `buf` gives `Again`.

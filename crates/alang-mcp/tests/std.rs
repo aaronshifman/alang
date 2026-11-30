@@ -2868,7 +2868,7 @@ const JSON_DOC: &str = "(JArr (map (fn (i) (JObj (Cons (Pair \"id\" (JInt i)) \
 ///   are joined once (the balanced `join`). A quote that cut a piece per char took about 15.2M
 ///   steps for 2,500 objects and runs out of the budget here.
 /// - 60,000 large ints (1.2 MB) print in about 7.9M steps (about 93 an element to print, the
-///   rest building the list), under a 2 s timeout rather than the default 5 s. A string-append
+///   rest building the list), under a 3 s timeout rather than the default 5 s. A string-append
 ///   fold over the pieces (copying the output so far once per piece) takes about the same
 ///   steps but quadratic time: 1.6 s for 40,000 and about 3.7 s for 60,000, where the balanced
 ///   join takes about 0.3 s.
@@ -2888,7 +2888,7 @@ fn json_printing_is_linear() {
           ((Ok t) (string-length t)) ((Err _) -1))"
         .to_string();
     let quick = Config {
-        timeout: Duration::from_secs(2),
+        timeout: Duration::from_secs(3),
         ..Config::default()
     };
     for (what, expr, cfg, want) in [

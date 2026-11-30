@@ -114,13 +114,17 @@ typedef struct { Hdr h; Lock lock; int state; W result; Fault *fault; Task *task
  * leaving it. `first` is the Task.gidx of the first task to end (-1: none yet), `fault` the first
  * fault (owned) and `suppressed` how many later ones it stands for. `handles` are a timeout's or
  * race's task handles (owned; 0 if unused). Once `abandoned` (a dropped continuation's scope that
- * could not wait, H29), nobody waits for its tasks and `owner` may be gone. All under `lock`. */
+ * could not wait, H29), nobody waits for its tasks and `owner` may be gone. `host` is the fiber
+ * the owner opened it on, which counts the scope while its fault is not yet raised (Fiber.sfaults,
+ * N7a). All under `lock`. */
 enum { G_SCOPE, G_TIMEOUT, G_RACE };
+struct Fiber;
 typedef struct {
     Hdr h; Lock lock;
     int kind, open, waiting, cancelled, closing, first, abandoned;
     int64_t pending;
     Task *owner, *kids;
+    struct Fiber *host;
     Fault *fault;
     int64_t suppressed;
     W handles[2];
@@ -992,6 +996,7 @@ typedef struct Fiber {
     size_t asan_size;
 #endif
     int dropping;                 /* unwinding for a drop: DROP_DROP or DROP_ABANDON (H29) */
+    _Atomic int sfaults;          /* N7a: scopes opened on it whose task faulted, not yet raised */
 } Fiber;
 /* A drop unwinds a dropped continuation's body in its owner (DROP_DROP); a drop whose owner has
  * ended abandons it in place (DROP_ABANDON): nothing drains or waits (H29). */
@@ -1017,8 +1022,19 @@ typedef struct Handler {
     int64_t index, nargs;
     W *args;
     W k, value;
+    /* A `within`'s record (N7a): its task, whether a deadline was armed (`tpos`: 1 + its slot in
+     * the timer heap, under tlock), whether the deadline has passed, and whether it is the record
+     * the task's expiry unwind stops at. */
+    struct Task *wtask;
+    size_t tpos;
+    int armed, wtarget;
+    _Atomic int expired;
 } Handler;
 enum { H_RETURN, H_PERFORM, H_UNWOUND, H_DROPPED };
+/* Catch points (N7a) are handler records of these pseudo-effects, which no perform matches. The
+ * thunk runs on the record's body fiber, so an unwind of it stops there (body_unwound), and a
+ * captured continuation carries the record as it carries a handler. */
+enum { EFF_CATCH = -1, EFF_WITHIN = -2 };
 enum { K_SUSPENDED, K_RESUMED, K_DROPPING };
 /* A continuation (T_CONT, mutable so never sendable): the suspended chain from `inner` (the
  * performing body's handler) out to `outer` (the handler it performed to), owned by the task that
@@ -1053,6 +1069,7 @@ struct Task {
     int32_t canon_depth;   /* canonical calls running one inside another (L1 A6; in padding) */
     size_t tpos;           /* 1 + its armed timer's index in the timer heap, or 0 (under tlock) */
     Lock rlock;            /* guards `receiving` for leave_channel */
+    _Atomic int interrupts; /* N7a: its expired withins and faulted scopes, attached or not */
     W receiving;           /* the channel it is registered on as a receiver, or 0 */
     Task *gnext, *gprev;   /* its group's running tasks (ScopeO.kids), under the group's lock */
     int gidx;              /* its index in its group (a race's 0 or 1), for ScopeO.first */
@@ -1083,7 +1100,10 @@ _Static_assert(sizeof(Task) <= 320 + 16, "a Task past 320 bytes, plus ASan's sta
 _Static_assert(sizeof(Task) <= 320, "a Task past 320 bytes makes spawning measurably slower (H36)");
 #endif
 #endif
-enum { UNW_NONE, UNW_CANCEL, UNW_FAULT };
+/* UNW_EXPIRE (N7a): a `within`'s deadline passed; that within's record (Handler.wtarget) stops the
+ * unwind, and every other catch point passes it. UNW_CANCEL is a cancellation, or the unwind to a
+ * scope whose task faulted (the scope turns it into that fault). */
+enum { UNW_NONE, UNW_CANCEL, UNW_FAULT, UNW_EXPIRE };
 /* Wait queues, each under the lock of what it waits on. */
 static void wq_push(WaitQ *q, Task *t) {
     t->wnext = NULL;
@@ -1455,8 +1475,43 @@ __attribute__((noreturn)) static void raise_cancel(Task *t) {
     t->unw = UNW_CANCEL;
     raise_unwind(t);
 }
-/* A cancellation of `t` is pending: requested, and `t` is not already unwinding. */
-static int cancel_pending(Task *t) { return atomic_load(&t->cancel) && t->unw == UNW_NONE; }
+/* Whether a scope opened on one of the task's attached fibers (its own, and its handlers' and
+ * catch points' bodies) has a faulted task whose fault it has not raised yet (interpreter:
+ * scope_faulted). A scope in a suspended continuation does not count until it is resumed. */
+static int scope_interrupt(Task *t) {
+    if (atomic_load(&t->main.sfaults)) return 1;
+    for (Handler *h = t->handlers; h; h = h->parent)
+        if (atomic_load(&h->body.sfaults)) return 1;
+    return 0;
+}
+/* The outermost attached `within` whose deadline has passed, or NULL (interpreter: interrupt). */
+static Handler *expired_within(Task *t) {
+    Handler *w = NULL;
+    for (Handler *h = t->handlers; h; h = h->parent)
+        if (h->effect == EFF_WITHIN && atomic_load(&h->expired)) w = h;
+    return w;
+}
+/* An unwind is pending at the task's yield points (interpreter: interrupt): `t` is not already
+ * unwinding, and it was cancelled, or a scope on its stack has a faulted task, or a within on its
+ * stack has expired. The last two are looked for only while Task.interrupts counts any. */
+static int interrupt_pending(Task *t) {
+    if (t->unw != UNW_NONE) return 0;
+    if (atomic_load(&t->cancel)) return 1;
+    if (!atomic_load(&t->interrupts)) return 0;
+    return scope_interrupt(t) || expired_within(t);
+}
+/* Begins the pending unwind (interrupt_pending): a cancellation (or a faulted scope's, which the
+ * scope turns into its fault), else the expiry of the outermost expired within. */
+__attribute__((noreturn)) static void raise_interrupt(Task *t) {
+    if (atomic_load(&t->cancel) || scope_interrupt(t)) raise_cancel(t);
+    Handler *w = expired_within(t);
+    if (!w) die(-1, "internal", "an interrupt with nothing to unwind to");
+    /* Only `w` stops the unwind: an expired within inside it that a caught fault left behind
+     * (marked by an earlier expiry turned into that fault) passes it. */
+    for (Handler *h = t->handlers; h; h = h->parent) h->wtarget = h == w;
+    t->unw = UNW_EXPIRE;
+    raise_unwind(t);
+}
 
 /* fiber_start's target: runs a task, then switches out for good. A unit test that drives fibers
  * by hand defines its own fiber_main (a weak symbol cannot be overridden inside one translation
@@ -1505,6 +1560,7 @@ __attribute__((noreturn)) static void fiber_end(Task *t) {
     if (t == &root_task) {
         if (t->unw == UNW_FAULT) root_fault = t->fault;
         else if (t->unw == UNW_CANCEL) die(-1, "internal", "the main task was cancelled");
+        else if (t->unw == UNW_EXPIRE) die(-1, "internal", "a within's expiry unwound the main task");
     } else {
         task_finish(t);
     }
@@ -1658,8 +1714,8 @@ void rt_fault(int32_t fid, const char *code, const char *fmt, ...) {
 
 /* ---- tasks and scopes ------------------------------------------------------------------- */
 /* Called first by every yielding primitive (A9): a drop point (H29: the queued drops run first),
- * then the with-mutex lock rule (spec 4.4), then cancellation (spec 6.1), in the interpreter's
- * order. */
+ * then the with-mutex lock rule (spec 4.4), then an interrupt: a cancellation (spec 6.1), a scope's
+ * faulted task or an expired within (N7a, interrupt_pending), in the interpreter's order. */
 static void yield_point(int32_t fid) {
     Task *t = cur_task();
     if (!t) return;
@@ -1671,7 +1727,7 @@ static void yield_point(int32_t fid) {
         rt_fault(fid, "mutex.yield_while_locked",
                  "a with-mutex callback reached a yield point (IO, sleep, yield, await, send, recv, "
                  "scope, timeout, race or with-mutex)");
-    if (cancel_pending(t)) raise_cancel(t);
+    if (interrupt_pending(t)) raise_interrupt(t);
 }
 
 static void wake_all(WaitQ *q) {
@@ -1732,8 +1788,17 @@ static void group_drain_locked(ScopeO *g, const char *what, int32_t fid) {
     while (g->pending > 0) scope_park(g, what, fid);
     g->open = 0;
 }
+/* A scope's owner takes its fault out, or abandons it (N7a): the scope no longer interrupts the
+ * owner (see task_finish). Under g->lock. */
+static void scope_fault_taken_locked(ScopeO *g) {
+    if (g->kind == G_SCOPE && g->fault && !g->abandoned) {
+        atomic_fetch_sub(&g->host->sfaults, 1);
+        atomic_fetch_sub(&g->owner->interrupts, 1);
+    }
+}
 /* The group's first fault, taken out of it with its count; NULL if none. Under g->lock. */
 static Fault *group_fault_locked(ScopeO *g) {
+    scope_fault_taken_locked(g);
     Fault *f = g->fault;
     g->fault = NULL;
     return f ? with_suppressed(f, g->suppressed) : NULL;
@@ -1757,6 +1822,7 @@ static void scope_unwind(ScopeGuard *sg) {
             cancel_children_locked(g);
         }
         g->open = 0;
+        scope_fault_taken_locked(g);
         g->abandoned = 1;
         unlock(&g->lock);
         if (mode == DROP_DROP) {
@@ -1773,6 +1839,7 @@ static void scope_unwind(ScopeGuard *sg) {
         return;
     }
     group_drain_locked(g, "the tasks of a scope it is leaving", sg->fid);
+    scope_fault_taken_locked(g);
     Fault *f = g->fault; /* raw: the count goes on whichever fault stays */
     g->fault = NULL;
     int64_t n = g->suppressed;
@@ -1795,6 +1862,7 @@ static W group_new(int32_t fid, int kind) {
     g->open = 1;
     g->first = -1;
     g->owner = cur_task();
+    g->host = g->owner->fib;
     return s;
 }
 /* `(scope f)`: runs `(f s)`, then waits for every task spawned into `s`. That wait is cancellable
@@ -1820,7 +1888,7 @@ W rt_p_scope(int32_t fid, W f) {
     sg.armed = 0;
     me = cur_task();
     lock(&g->lock);
-    while (g->pending > 0 && !g->fault && !cancel_pending(me)) {
+    while (g->pending > 0 && !g->fault && !interrupt_pending(me)) {
         scope_park(g, "the tasks it started", fid);
         me = cur_task();
     }
@@ -1830,10 +1898,10 @@ W rt_p_scope(int32_t fid, W f) {
     unlock(&g->lock);
     me = cur_task(); /* the drain may have parked */
     rt_dec(s);
-    if (e || cancel_pending(me)) {
+    if (e || interrupt_pending(me)) {
         rt_dec(v);
         if (e) raise_fault(me, e);
-        raise_cancel(me);
+        raise_interrupt(me);
     }
     return v;
 }
@@ -1903,9 +1971,9 @@ W rt_p_await(int32_t fid, W h) {
     Task *me = cur_task();
     lock(&o->lock);
     for (;;) {
-        if (cancel_pending(me)) {
+        if (interrupt_pending(me)) {
             unlock(&o->lock);
-            raise_cancel(me);
+            raise_interrupt(me);
         }
         if (o->state != TS_RUNNING) break;
         wq_push(&o->waiters, me);
@@ -1960,8 +2028,11 @@ static void run_spawned(Task *t) {
 }
 /* A spawned task has ended, normally or unwound (plan B8, interpreter: end_task). First, under the
  * group's lock: a fault fails the group (kept as its first fault or counted), cancels the other
- * tasks and, in a scope, requests cancellation of the owner, which unwinds to the scope (R9); the
- * first task to end wins a race. Only then is the outcome published and the awaiters woken, so a
+ * tasks and, in a scope, tells the owner to unwind to the scope (R9), waking it: the scope's first
+ * fault counts on the fiber the scope was opened on (Fiber.sfaults) and in the owner's
+ * Task.interrupts until the owner takes it out (scope_fault_taken_locked). That is not a
+ * cancellation of the owner, so a catch-fault below the scope catches the fault the scope raises
+ * (N7a; interpreter: request_scope_unwind). The first task to end wins a race. Only then is the outcome published and the awaiters woken, so a
  * sibling woken from `await` already sees its cancel request. Last, the task leaves the group,
  * waking a waiting owner. */
 static void task_finish(Task *t) {
@@ -1969,12 +2040,21 @@ static void task_finish(Task *t) {
     lock(&g->lock);
     if (g->first < 0) g->first = t->gidx; /* only a timeout or race reads it */
     if (t->unw == UNW_FAULT) {
-        if (!g->fault) g->fault = fault_copy(t->fault);
+        int first = !g->fault;
+        if (first) g->fault = fault_copy(t->fault);
         else if (!fault_eq(g->fault, t->fault)) g->suppressed++;
         cancel_children_locked(g);
         /* The owner can't leave its group before pending is 0 and we hold g->lock: alive (B6),
-         * unless the group was abandoned (H29), when it may be gone. */
-        if (g->kind == G_SCOPE && !g->abandoned) request_cancel(g->owner);
+         * and so is the fiber the scope is on, unless the group was abandoned (H29), when they may
+         * be gone. */
+        if (g->kind == G_SCOPE && !g->abandoned) {
+            if (first) {
+                atomic_fetch_add(&g->host->sfaults, 1);
+                atomic_fetch_add(&g->owner->interrupts, 1);
+            }
+            leave_channel(g->owner);
+            wake(g->owner);
+        }
     } else if (g->kind == G_RACE) {
         cancel_children_locked(g);
     }
@@ -1987,6 +2067,7 @@ static void task_finish(Task *t) {
         o->state = TS_VALUE;
         break;
     case UNW_CANCEL: o->state = TS_CANCELLED; break;
+    case UNW_EXPIRE: die(-1, "internal", "a within's expiry unwound a whole task");
     default:
         o->fault = t->fault;
         o->state = TS_FAULTED;
@@ -2056,9 +2137,9 @@ W rt_p_send(int32_t fid, W v, W c) {
     Task *me = cur_task();
     lock(&ch->lock);
     for (;;) {
-        if (cancel_pending(me)) {
+        if (interrupt_pending(me)) {
             unlock(&ch->lock);
-            raise_cancel(me);
+            raise_interrupt(me);
         }
         if (ch->closed) {
             unlock(&ch->lock);
@@ -2094,13 +2175,13 @@ W rt_p_recv(int32_t fid, W c) {
             ch->receivers--;
             set_receiving(me, 0);
         }
-        if (cancel_pending(me)) {
+        if (interrupt_pending(me)) {
             if (was_waiting) { /* the room shrank: as leave_channel */
                 wake_all(&ch->senders);
                 wake_all(&ch->recvs);
             }
             unlock(&ch->lock);
-            raise_cancel(me);
+            raise_interrupt(me);
         }
         if (ch->len > 0) {
             W v = ch->buf[ch->head];
@@ -2211,9 +2292,9 @@ W rt_p_with_mutex(int32_t fid, W f, W m) {
     Task *me = cur_task();
     lock(&o->lock);
     for (;;) { /* cancellable: after every wake, a cancellation is checked first */
-        if (cancel_pending(me)) {
+        if (interrupt_pending(me)) {
             unlock(&o->lock);
-            raise_cancel(me);
+            raise_interrupt(me);
         }
         if (!o->held) break;
         wq_push(&o->waiters, me);
@@ -2386,8 +2467,10 @@ static void to_side(Task *t, Handler *h, void **save, int last) {
     switch_fiber(save, *h->side, to, last);
 }
 
+static void within_end(Handler *h);
 /* Everything a handler record owns, released; its body's fiber is done. */
 static void handler_free(Handler *h) {
+    if (h->effect == EFF_WITHIN) within_end(h);
     for (int64_t i = 0; i < h->n; i++) rt_dec(h->clauses[i]);
     free(h->clauses);
     if (h->ret) rt_dec(h->ret);
@@ -2511,6 +2594,35 @@ __attribute__((noreturn)) static void body_unwound(Handler *h) {
     abort(); /* an unwound body is never resumed */
 }
 
+/* A new record of `effect` whose body fiber will run `(body unit)`, from the worker's pool of body
+ * stacks (body_stack_get). Consumes body. */
+static Handler *body_new(Task *t, int32_t fid, int64_t effect, W body) {
+    Handler *h = calloc(1, sizeof *h);
+    if (!h) OOM(fid);
+    h->effect = effect;
+    h->body_thunk = body;
+    h->stack = body_stack_get(t, fid);
+    h->sp = fiber_init(h->stack, h, body_start);
+#ifdef ALANG_TSAN
+    h->body.tsan = __tsan_create_fiber(0);
+#endif
+#ifdef ALANG_ASAN
+    h->body.asan_lo = h->stack->base;
+    h->body.asan_size = h->stack->size;
+#endif
+    return h;
+}
+/* Attaches `h` innermost and runs its body, until the body switches back (returns, performs past
+ * it, unwinds or is dropped). */
+static void body_enter(Task *t, Handler *h) {
+    void *here;
+    h->parent = t->handlers;
+    t->handlers = h;
+    h->side = &here;
+    t->fib = &h->body;
+    switch_to(&here, h->sp, &h->body);
+}
+
 /* `handle` (alang_handle): attaches a new handler of `effect` with the `n` clauses at `cl` (copied)
  * and return clause `ret` (0: none), and runs `body` on its own fiber. Returns the handler once the
  * body switches back, for alang_dispatch. A drop point. Consumes body, the clauses and ret. */
@@ -2523,30 +2635,14 @@ Handler *rt_handle_enter(int32_t fid, int64_t effect, W body, W *cl, int64_t n, 
         raise_unwind(cur_task());
     }
     t = cur_task();
-    Handler *h = calloc(1, sizeof *h);
     W *c = n ? malloc((size_t)n * sizeof(W)) : NULL;
-    if (!h || (n && !c)) OOM(fid);
+    if (n && !c) OOM(fid);
     if (n) memcpy(c, cl, (size_t)n * sizeof(W));
-    h->effect = effect;
+    Handler *h = body_new(t, fid, effect, body);
     h->n = n;
     h->clauses = c;
     h->ret = ret;
-    h->body_thunk = body;
-    h->stack = body_stack_get(t, fid);
-    h->sp = fiber_init(h->stack, h, body_start);
-#ifdef ALANG_TSAN
-    h->body.tsan = __tsan_create_fiber(0);
-#endif
-#ifdef ALANG_ASAN
-    h->body.asan_lo = h->stack->base;
-    h->body.asan_size = h->stack->size;
-#endif
-    void *here;
-    h->parent = t->handlers;
-    t->handlers = h;
-    h->side = &here;
-    t->fib = &h->body;
-    switch_to(&here, h->sp, &h->body);
+    body_enter(t, h);
     return h;
 }
 
@@ -3307,12 +3403,12 @@ static void pool_run(Req *r, const char *what, int32_t fid) {
     }
     unlock(&r->lock);
     Task *me = cur_task();
-    if (cancel_pending(me)) {
+    if (interrupt_pending(me)) {
         free(r->buf);
         for (size_t i = 0; i < r->n; i++) free(r->names[i]);
         free(r->names);
         free(r->addrs);
-        raise_cancel(me);
+        raise_interrupt(me);
     }
 }
 /* Resolves `host` on the pool (N4 plan A9), cancellably, unlike the file requests (spec §3.3: a
@@ -3335,10 +3431,10 @@ static int pool_resolve(const char *host, const char *what, int32_t fid, struct 
         park(&r->lock, what, fid);
         lock(&r->lock);
         Task *me = cur_task();
-        if (!r->done && cancel_pending(me)) {
+        if (!r->done && interrupt_pending(me)) {
             r->abandoned = 1; /* from here on the pool thread owns `r` */
             unlock(&r->lock);
-            raise_cancel(me);
+            raise_interrupt(me);
         }
     }
     unlock(&r->lock); /* done: the pool thread no longer touches `r` */
@@ -3348,12 +3444,12 @@ static int pool_resolve(const char *host, const char *what, int32_t fid, struct 
     free(h);
     free(r);
     Task *me = cur_task();
-    if (oom || err || cancel_pending(me)) {
+    if (oom || err || interrupt_pending(me)) {
         free(*out);
         *out = NULL;
         if (oom) OOM(fid);
         if (err) return -2;
-        raise_cancel(me);
+        raise_interrupt(me);
     }
     return 0;
 }
@@ -3547,7 +3643,8 @@ W rt_p_cwd(int32_t fid, W u) {
     return s;
 }
 /* ---- the timer thread (A3) ---------------------------------------------------------------- */
-typedef struct { int64_t at; uint64_t seq; Task *t; } Timer;
+/* A timer wakes `t`, or (N7a) expires the within whose record is `w` (then `t` is NULL). */
+typedef struct { int64_t at; uint64_t seq; Task *t; Handler *w; } Timer;
 static Lock tlock; /* the heap */
 static Timer *theap;
 static size_t tn, tcap;
@@ -3580,10 +3677,12 @@ static struct timespec abs_deadline(int64_t at) {
 }
 static int timer_less(Timer a, Timer b) { return a.at < b.at || (a.at == b.at && a.seq < b.seq); }
 /* The heap is a binary min-heap under tlock. Each armed task knows its slot (Task.tpos), so a
- * timer is removed in O(log n); a task has at most one armed timer. */
+ * timer is removed in O(log n); a task has at most one armed timer. A within's record knows its
+ * own (Handler.tpos): a task in a `sleep` under `within`s has several. */
+static size_t *tpos_of(Timer x) { return x.w ? &x.w->tpos : &x.t->tpos; }
 static void theap_set(size_t i, Timer x) {
     theap[i] = x;
-    x.t->tpos = i + 1;
+    *tpos_of(x) = i + 1;
 }
 static void theap_up(size_t i, Timer x) {
     while (i > 0) {
@@ -3616,10 +3715,10 @@ static void theap_push(Timer x) {
     }
     theap_up(tn++, x);
 }
-/* Removes the timer in slot `i` and returns it; its task is then unarmed. */
+/* Removes the timer in slot `i` and returns it; its task (or record) is then unarmed. */
 static Timer theap_remove(size_t i) {
     Timer top = theap[i], x = theap[--tn];
-    top.t->tpos = 0;
+    *tpos_of(top) = 0;
     if (i < tn) {
         if (i > 0 && timer_less(x, theap[(i - 1) / 2])) theap_up(i, x);
         else theap_down(i, x);
@@ -3627,20 +3726,45 @@ static Timer theap_remove(size_t i) {
     return top;
 }
 /* Fires due timers. Each is popped and its task woken under tlock, which the task takes before it
- * leaves its wait (plan B6). The lock order is tlock, then sched_mx. */
+ * leaves its wait (plan B6). The lock order is tlock, then sched_mx.
+ *
+ * A within's deadline (N7a) is popped and marked expired under tlock, which its record takes before
+ * it is freed (within_end), so the record is alive then, and so is its task (the record is in the
+ * task's frames, or in a continuation, which holds a reference to the task). Its task, pinned by a
+ * reference, is then told to unwind as for a cancellation: it leaves its channel and is woken
+ * (interpreter: expire_within). That is done after tlock is released: leave_channel takes a
+ * channel's lock and drops a reference (never rt_dec under a lock). */
+#define EXPIRE_BATCH 16
 static void *timer_main(void *arg) {
     (void)arg;
     thr_register();
     for (;;) {
         lock(&tlock);
         int64_t now = mono_ms(), next = -1;
-        while (tn > 0 && theap[0].at <= now) {
+        Task *expired[EXPIRE_BATCH];
+        int nexp = 0;
+        while (tn > 0 && theap[0].at <= now && nexp < EXPIRE_BATCH) {
             Timer x = theap_remove(0);
+            if (x.w) {
+                Task *o = x.w->wtask;
+                atomic_store(&x.w->expired, 1);
+                atomic_fetch_add(&o->interrupts, 1);
+                atomic_fetch_add(&o->refs, 1);
+                expired[nexp++] = o;
+                continue;
+            }
             wake(x.t);
             pending_done(); /* after the wake is visible (A11) */
         }
         if (tn > 0) next = theap[0].at;
         unlock(&tlock);
+        for (int i = 0; i < nexp; i++) {
+            leave_channel(expired[i]);
+            wake(expired[i]);
+            pending_done();
+            task_unref(expired[i]);
+        }
+        if (nexp == EXPIRE_BATCH) continue; /* more may be due */
         pthread_mutex_lock(&tmx);
         if (!tkick) {
             if (next < 0) {
@@ -3674,11 +3798,35 @@ static void timer_start(void) {
  * timer thread was started (pthread_once, never under the tlock spinlock). */
 static void arm_locked(Task *t, int64_t at) {
     atomic_fetch_add(&pending, 1);
-    theap_push((Timer){ at, tseq++, t });
+    theap_push((Timer){ at, tseq++, t, NULL });
     pthread_mutex_lock(&tmx);
     tkick = 1;
     pthread_cond_signal(&tcv);
     pthread_mutex_unlock(&tmx);
+}
+/* Arms the deadline of the within whose record is `h` at `at` (N7a). Under tlock, as arm_locked. */
+static void arm_within_locked(Handler *h, int64_t at) {
+    h->armed = 1;
+    atomic_fetch_add(&pending, 1);
+    theap_push((Timer){ at, tseq++, NULL, h });
+    pthread_mutex_lock(&tmx);
+    tkick = 1;
+    pthread_cond_signal(&tcv);
+    pthread_mutex_unlock(&tmx);
+}
+/* A within's record is being freed (handler_free): its deadline is disarmed if it has not fired,
+ * and once it has (or the within had expired at once), it no longer counts in its task's
+ * interrupts. Takes tlock: after it, the timer thread is done with the record. */
+static void within_end(Handler *h) {
+    if (h->armed) {
+        lock(&tlock);
+        if (h->tpos) {
+            theap_remove(h->tpos - 1);
+            pending_done();
+        }
+        unlock(&tlock);
+    }
+    if (atomic_load(&h->expired)) atomic_fetch_sub(&h->wtask->interrupts, 1);
 }
 /* Removes `t`'s armed timer. Under tlock; 0 if it has none (it fired). */
 static int disarm_locked(Task *t) {
@@ -3715,9 +3863,9 @@ W rt_p_sleep(int32_t fid, W ms) {
         Task *me = cur_task();
         lock(&tlock);
         int fired = !disarm_locked(me);
-        if (cancel_pending(me)) {
+        if (interrupt_pending(me)) {
             unlock(&tlock);
-            raise_cancel(me);
+            raise_interrupt(me);
         }
         if (fired) break;
         arm_locked(me, at);
@@ -3959,9 +4107,9 @@ static void sock_wait(SockO *s, int write, const char *what, int32_t fid) {
         *slot = NULL;
         pending_done();
     }
-    if (cancel_pending(me)) {
+    if (interrupt_pending(me)) {
         unlock(&s->lock);
-        raise_cancel(me);
+        raise_interrupt(me);
     }
 }
 #ifdef ALANG_TLS
@@ -4320,7 +4468,7 @@ W rt_p_tcp_read(int32_t fid, W n, W c) {
 }
 /* The write slot a tcp-write holds: its cleanup frees it on every exit, a cancellation's unwind
  * included. It runs with the socket's lock released (every exit unlocks first, and sock_wait
- * unlocks before raise_cancel) and only takes that lock: no rt_dec. The frame owns `c`, so the
+ * unlocks before raise_interrupt) and only takes that lock: no rt_dec. The frame owns `c`, so the
  * socket outlives it. */
 typedef struct { SockO *s; Task *me; } WriterGuard;
 static void writer_release(WriterGuard *g) {
@@ -4859,7 +5007,7 @@ static W group_run(int32_t fid, int kind, int64_t deadline, const W *thunks, int
         unlock(&tlock);
     }
     lock(&g->lock);
-    while (!g->fault && !cancel_pending(me)
+    while (!g->fault && !interrupt_pending(me)
            && (kind == G_TIMEOUT ? g->pending > 0 && mono_ms() < deadline : g->first < 0)) {
         scope_park(g, "the tasks it started", fid);
         me = cur_task();
@@ -4878,10 +5026,10 @@ static W group_run(int32_t fid, int kind, int64_t deadline, const W *thunks, int
     int first = g->first;
     unlock(&g->lock);
     me = cur_task(); /* the drain may have parked */
-    if (f || cancel_pending(me)) {
+    if (f || interrupt_pending(me)) {
         rt_dec(gw); /* and the handles */
         if (f) raise_fault(me, f);
-        raise_cancel(me);
+        raise_interrupt(me);
     }
     int i = kind == G_TIMEOUT ? 0 : first;
     if (i < 0) die(fid, "internal", "a race ended with no winner");
@@ -4900,16 +5048,79 @@ static W group_run(int32_t fid, int kind, int64_t deadline, const W *thunks, int
     rt_dec(gw);
     return r;
 }
-/* `(catch-fault f)` and `(within ms f)` (N7a): not yet native. */
+/* ---- catch points (N7a; interpreter: unwind.rs) ------------------------------------------- */
+/* `(catch-fault f)` and `(within ms f)` run their thunk on the current task, on the body fiber of a
+ * record attached like a handler's (EFF_CATCH, EFF_WITHIN), so a captured continuation carries it
+ * and user effects pass through it. An unwind of the thunk stops at the fiber's catch point
+ * (body_unwound) and comes back here once the fiber's frames are released. The record catches what
+ * is its own and frees itself; anything else goes on unwinding from here (rt_unwound): a
+ * cancellation, a faulted scope's unwind, another within's expiry, a drop. */
+
+/* `(catch-fault f)`: `(Ok v)`, or `(Err (Pair code message))` for a task-local fault of the thunk.
+ * Not a yield point, but a drop point (the thunk may be a continuation). Faults that end the run
+ * never unwind (rt_fault), and none is caught while the task is cancelled: a cancellation stays
+ * atomic, and a fault met while it unwinds (a scope's or a drop's) ends the task faulted. */
 W rt_p_catch_fault(int32_t fid, W f) {
-    (void)f;
-    rt_fault(fid, "internal", "catch-fault is not supported natively yet (N7a)");
+    Task *t = cur_task();
+    if (run_drops(t)) raise_unwind(cur_task());
+    t = cur_task();
+    rt_inc(f);
+    Handler *h = body_new(t, fid, EFF_CATCH, f);
+    body_enter(t, h);
+    t = cur_task(); /* the body may have parked and moved (A14) */
+    if (h->status == H_RETURN) {
+        W v = h->value;
+        h->value = 0;
+        handler_free(h);
+        return mk_ctor1(fid, P_OK, v);
+    }
+    if (h->status == H_UNWOUND && t->unw == UNW_FAULT && !atomic_load(&t->cancel) && !run_ending(t->fault->code)) {
+        Fault *e = t->fault;
+        t->fault = NULL;
+        t->unw = UNW_NONE;
+        handler_free(h);
+        W p = rt_alloc_ctor(fid, alang_prelude_ctors[P_PAIR], 2);
+        rt_init_field(p, 0, mk_str(fid, e->code, (int64_t)strlen(e->code)));
+        rt_init_field(p, 1, mk_str(fid, e->msg, (int64_t)e->len));
+        fault_free(e);
+        return mk_ctor1(fid, P_ERR, p);
+    }
+    rt_unwound(h);
 }
+/* `(within ms f)`: `(Some v)`, or `(None)` once its deadline has passed and the thunk has reached a
+ * yield point. The deadline is a timer (arm_within_locked); with ms <= 0 the within has expired at
+ * once, so its thunk unwinds at its first yield point and gives `(Some v)` only if it reaches none.
+ * A yield point unwinds to the outermost attached within that has expired (raise_interrupt). */
 W rt_p_within(int32_t fid, W ms, W f) {
     yield_point(fid);
-    (void)ms;
-    (void)f;
-    rt_fault(fid, "internal", "within is not supported natively yet (N7a)");
+    int64_t n = want_int(fid, ms);
+    Task *t = cur_task();
+    rt_inc(f);
+    Handler *h = body_new(t, fid, EFF_WITHIN, f);
+    h->wtask = t;
+    if (n <= 0) {
+        atomic_store(&h->expired, 1);
+        atomic_fetch_add(&t->interrupts, 1);
+    } else {
+        pthread_once(&tonce, timer_start);
+        lock(&tlock);
+        arm_within_locked(h, deadline_after(n));
+        unlock(&tlock);
+    }
+    body_enter(t, h);
+    t = cur_task();
+    if (h->status == H_RETURN) {
+        W v = h->value;
+        h->value = 0;
+        handler_free(h);
+        return mk_ctor1(fid, P_SOME, v);
+    }
+    if (h->status == H_UNWOUND && t->unw == UNW_EXPIRE && h->wtarget) {
+        t->unw = UNW_NONE;
+        handler_free(h);
+        return mk_ctor0(P_NONE);
+    }
+    rt_unwound(h);
 }
 /* `(timeout ms f)`. */
 W rt_p_timeout(int32_t fid, W ms, W f) {

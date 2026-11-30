@@ -3,8 +3,8 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use rcgen::{
@@ -270,6 +270,107 @@ fn run_mode(mode: Mode, s: &mut TlsStream) {
         Mode::Mute => while matches!(s.read(&mut b), Ok(n) if n > 0) {},
         Mode::Plain | Mode::Silent => unreachable!("raw modes are served by serve_raw"),
     }
+}
+
+/// What a TLS server script saw end the stream: `"close_notify"`, or the error kind it got.
+pub fn how_it_ended(s: &mut TlsStream) -> String {
+    let mut b = [0u8; 4096];
+    loop {
+        match s.read(&mut b) {
+            Ok(0) => return "close_notify".into(),
+            Ok(_) => {}
+            Err(e) => return format!("{:?}", e.kind()),
+        }
+    }
+}
+
+/// Finishes a server's side of the handshake (and sends what it queued after it).
+pub fn finish_handshake(s: &mut TlsStream) -> bool {
+    while s.conn.is_handshaking() {
+        if s.conn.complete_io(&mut s.sock).is_err() {
+            return false;
+        }
+    }
+    // Not `complete_io` again: with nothing left to write it would wait to read.
+    while s.conn.wants_write() {
+        if s.conn.write_tls(&mut s.sock).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// A channel the test reads and a server script writes, by way of a Mutex (scripts are Sync).
+fn report() -> (Mutex<mpsc::Sender<String>>, mpsc::Receiver<String>) {
+    let (tx, rx) = mpsc::channel();
+    (Mutex::new(tx), rx)
+}
+
+/// A quiet server (`serve_quiet`: no session tickets) that reports how each connection ended
+/// (`how_it_ended`).
+pub fn reporting(leaf: &Leaf) -> (u16, mpsc::Receiver<String>) {
+    let (tx, rx) = report();
+    let srv = serve_quiet(leaf, move |_, s| {
+        let end = how_it_ended(s);
+        let _ = tx.lock().unwrap().send(end);
+    });
+    (srv.port, rx)
+}
+
+/// A raw server that never answers and reports when its client goes away: `"eof"` or the
+/// error kind.
+pub fn silent_reporting() -> (u16, mpsc::Receiver<String>) {
+    let (tx, rx) = report();
+    let srv = serve_raw(move |_, tcp| {
+        let mut b = [0u8; 4096];
+        let end = loop {
+            match tcp.read(&mut b) {
+                Ok(0) => break "eof".to_string(),
+                Ok(_) => {}
+                Err(e) => break format!("{:?}", e.kind()),
+            }
+        };
+        let _ = tx.lock().unwrap().send(end);
+    });
+    (srv.port, rx)
+}
+
+/// How long a `stalling` server reads nothing after the handshake.
+pub const STALL: Duration = Duration::from_secs(1);
+
+/// A quiet server that finishes the handshake, reads nothing for `STALL`, then reads to the end
+/// and reports `"END N SHAPE"`: how it ended, how many bytes came, and whether they were `a`s
+/// then a 2.
+pub fn stalling(leaf: &Leaf) -> (u16, mpsc::Receiver<String>) {
+    let (tx, rx) = report();
+    let srv = serve_quiet(leaf, move |_, s| {
+        if !finish_handshake(s) {
+            return;
+        }
+        std::thread::sleep(STALL);
+        let (mut n, mut shape) = (0usize, true);
+        let mut b = vec![0u8; 65536];
+        let mut last = 0u8;
+        let end = loop {
+            match s.read(&mut b) {
+                Ok(0) => break "close_notify".to_string(),
+                Ok(k) => {
+                    if last != 0 && last != b'a' {
+                        shape = false;
+                    }
+                    shape &= b[..k - 1].iter().all(|&x| x == b'a');
+                    last = b[k - 1];
+                    n += k;
+                }
+                Err(e) => break format!("{:?}", e.kind()),
+            }
+        };
+        let _ = tx
+            .lock()
+            .unwrap()
+            .send(format!("{end} {n} {}", shape && last == 2));
+    });
+    (srv.port, rx)
 }
 
 #[cfg(test)]

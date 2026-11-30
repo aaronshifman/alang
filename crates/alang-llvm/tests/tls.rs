@@ -8,16 +8,15 @@
 
 use std::io::{Read, Write};
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
 use std::time::Duration;
 
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_llvm::*;
 use alang_store::Codebase;
 use alang_tls_testkit::{
-    Ca, Eku, Leaf, Mode, TlsStream, Validity, serve, serve_quiet, serve_raw, serve_with,
+    Ca, Eku, Leaf, Mode, Validity, reporting, serve, serve_raw, serve_with, silent_reporting,
+    stalling,
 };
 
 static N: AtomicUsize = AtomicUsize::new(0);
@@ -121,6 +120,7 @@ fn codebase(src: &str) -> Codebase {
 fn config() -> Config {
     Config {
         timeout: Duration::from_secs(30),
+        check_leaks: true,
         max_steps: 100_000_000,
         ..Config::default()
     }
@@ -395,22 +395,6 @@ fn a_large_transfer_round_trips() {
     assert_eq!(out, "(Pair (Ok unit) (Pair 1048576 true))\n");
 }
 
-#[test]
-fn a_program_calling_tls_links() {
-    if !have_clang() {
-        return;
-    }
-    let ca = Ca::new("alang test CA");
-    let src = format!(
-        "{}(def main (fn () (println (err-of (dial \"localhost\")))))",
-        defs(1, &ca)
-    );
-    let c = codebase(&src);
-    let p = Prog::build(&c);
-    let size = std::fs::metadata(&p.path).unwrap().len();
-    assert!(size > 1_000_000, "a TLS program is {size} bytes");
-}
-
 /// The most a hello world without TLS may weigh: Linux links statically (glibc), about 1.2 MB.
 const SMALL: u64 = if cfg!(target_os = "linux") {
     1_600_000
@@ -418,25 +402,43 @@ const SMALL: u64 = if cfg!(target_os = "linux") {
     1_000_000
 };
 
-/// A program without TLS links no archive: it stays small, and a TLS program weighs at least a
-/// megabyte more.
+/// Whether `hay` contains `needle`.
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// alang-tls's own text (A5), which only a program linking the archive carries. (Not the
+/// no-CA-bundle text: macOS's link drops it, since only Linux's verifier can produce it.)
+const TLS_TEXT: &[u8] = b"extra-ca: no certificate in the PEM";
+
+/// A program calling a TLS builtin links the archive, and one without TLS doesn't (A10): hello
+/// stays small and has none of alang-tls's code, and a TLS program weighs at least a megabyte
+/// more and carries alang-tls's text.
 #[test]
-fn tls_is_not_linked_without_tls() {
+fn tls_is_linked_only_when_a_program_uses_it() {
     if !have_clang() {
         return;
     }
     let hello = Prog::build(&codebase("(def main (fn () (println \"hello\")))"));
-    let size = std::fs::metadata(&hello.path).unwrap().len();
+    let bytes = std::fs::read(&hello.path).unwrap();
+    let size = bytes.len() as u64;
     assert!(size < SMALL, "hello is {size} bytes");
+    assert!(!contains(&bytes, b"alang_tls_new"), "hello links alang-tls");
+    assert!(!contains(&bytes, TLS_TEXT), "hello links alang-tls");
     let ca = Ca::new("alang test CA");
     let tls = Prog::build(&codebase(&format!(
         "{}(def main (fn () (println (err-of (dial \"localhost\")))))",
         defs(1, &ca)
     )));
-    let with = std::fs::metadata(&tls.path).unwrap().len();
+    let bytes = std::fs::read(&tls.path).unwrap();
+    let with = bytes.len() as u64;
     assert!(
         with > size + 1_000_000,
         "hello is {size} bytes, with TLS {with}"
+    );
+    assert!(
+        contains(&bytes, TLS_TEXT),
+        "the TLS program lacks alang-tls's text"
     );
 }
 
@@ -464,68 +466,9 @@ fn differential_echo_of_three_clients() {
 }
 
 // Semantics natively (plan Task 6): cancellation, Busy, close and drop, leaks, timing. Where one
-// task must be parked before another acts, the other sleeps 50 ms first (N4 A24).
-
-/// A channel the test reads and a server script writes, by way of a Mutex (scripts are Sync).
-fn report() -> (Mutex<mpsc::Sender<String>>, mpsc::Receiver<String>) {
-    let (tx, rx) = mpsc::channel();
-    (Mutex::new(tx), rx)
-}
-
-/// What a TLS server script saw end the stream: close_notify, or the error it got.
-fn how_it_ended(s: &mut TlsStream) -> String {
-    let mut b = [0u8; 4096];
-    loop {
-        match s.read(&mut b) {
-            Ok(0) => return "close_notify".into(),
-            Ok(_) => {}
-            Err(e) => return format!("{:?}", e.kind()),
-        }
-    }
-}
-
-/// A quiet server (no session tickets) that reports how each connection ended.
-fn reporting(leaf: &Leaf) -> (u16, mpsc::Receiver<String>) {
-    let (tx, rx) = report();
-    let srv = serve_quiet(leaf, move |_, s| {
-        let end = how_it_ended(s);
-        let _ = tx.lock().unwrap().send(end);
-    });
-    (srv.port, rx)
-}
-
-/// A raw server that never answers and reports when its client goes away.
-fn silent_reporting() -> (u16, mpsc::Receiver<String>) {
-    let (tx, rx) = report();
-    let srv = serve_raw(move |_, tcp| {
-        let mut b = [0u8; 4096];
-        let end = loop {
-            match tcp.read(&mut b) {
-                Ok(0) => break "eof".to_string(),
-                Ok(_) => {}
-                Err(e) => break format!("{:?}", e.kind()),
-            }
-        };
-        let _ = tx.lock().unwrap().send(end);
-    });
-    (srv.port, rx)
-}
-
-/// Finishes a server's side of the handshake (and sends what it queued after it).
-fn finish_handshake(s: &mut TlsStream) -> bool {
-    while s.conn.is_handshaking() {
-        if s.conn.complete_io(&mut s.sock).is_err() {
-            return false;
-        }
-    }
-    // Not `complete_io` again: with nothing left to write it would wait to read.
-    while s.conn.wants_write() {
-        if s.conn.write_tls(&mut s.sock).is_err() {
-            return false;
-        }
-    }
-    true
-}
+// task must be parked before another acts, the other sleeps 200 ms first (N4 A24's
+// 50 ms, raised: eight workers under load). A 32 MiB payload is built before the dial, outside
+// the server's stall.
 
 /// `src` (a whole program) in the interpreter, then natively under 1 and 8 workers with the leak
 /// check: the same output `want` each time, exit 0, an empty stderr. `after(backend)` runs after
@@ -637,7 +580,7 @@ fn a_second_reader_is_busy_but_a_writer_is_not() {
     let srv = serve(&good_leaf(&ca), Mode::Mute);
     let out = same_output(&program(
         &defs(srv.port, &ca),
-        &["(show (scope (fn (s) (let ((t (ok (dial \"localhost\"))) (a (spawn (fn () (tls-read 10 t)) s)) (u (sleep 50)) (b (tls-read 10 t)) (w (tls-write #x\"01\" t)) (x (tls-close t))) (Pair b (Pair w (await a)))))))".to_string()],
+        &["(show (scope (fn (s) (let ((t (ok (dial \"localhost\"))) (a (spawn (fn () (tls-read 10 t)) s)) (u (sleep 200)) (b (tls-read 10 t)) (w (tls-write #x\"01\" t)) (x (tls-close t))) (Pair b (Pair w (await a)))))))".to_string()],
     ));
     assert_eq!(out, "(Pair (Err (Busy)) (Pair (Ok unit) (Err (Closed))))\n");
 }
@@ -652,47 +595,13 @@ fn closing_under_a_parked_read_says_closed() {
     let srv = serve(&good_leaf(&ca), Mode::Mute);
     let out = same_output(&program(
         &defs(srv.port, &ca),
-        &["(show (scope (fn (s) (let ((t (ok (dial \"localhost\"))) (a (spawn (fn () (tls-read 10 t)) s)) (u (sleep 50)) (x (tls-close t)) (r (await a)) (w (tls-write #x\"01\" t)) (y (tls-close t))) (Pair r w)))))".to_string()],
+        &["(show (scope (fn (s) (let ((t (ok (dial \"localhost\"))) (a (spawn (fn () (tls-read 10 t)) s)) (u (sleep 200)) (x (tls-close t)) (r (await a)) (w (tls-write #x\"01\" t)) (y (tls-close t))) (Pair r w)))))".to_string()],
     ));
     assert_eq!(out, "(Pair (Err (Closed)) (Err (Closed)))\n");
 }
 
-/// A server that finishes the handshake, reads nothing for 500 ms, then reads to the end and
-/// reports how many bytes came and whether they were `a`s then a 2.
-fn stalling(leaf: &Leaf) -> (u16, mpsc::Receiver<String>) {
-    let (tx, rx) = report();
-    let srv = serve_quiet(leaf, move |_, s| {
-        if !finish_handshake(s) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-        let (mut n, mut shape) = (0usize, true);
-        let mut b = vec![0u8; 65536];
-        let mut last = 0u8;
-        let end = loop {
-            match s.read(&mut b) {
-                Ok(0) => break "close_notify".to_string(),
-                Ok(k) => {
-                    if last != 0 && last != b'a' {
-                        shape = false;
-                    }
-                    shape &= b[..k - 1].iter().all(|&x| x == b'a');
-                    last = b[k - 1];
-                    n += k;
-                }
-                Err(e) => break format!("{:?}", e.kind()),
-            }
-        };
-        let _ = tx
-            .lock()
-            .unwrap()
-            .send(format!("{end} {n} {}", shape && last == 2));
-    });
-    (srv.port, rx)
-}
-
 /// tls-close wakes a parked tls-write (A21): 32 MiB, which parks against a server that reads
-/// nothing for 500 ms (macOS's loopback buffers take a few MiB unread).
+/// nothing for `STALL` (1 s; macOS's loopback buffers take a few MiB unread).
 #[test]
 fn closing_under_a_parked_write_says_closed() {
     if !have_clang() {
@@ -702,7 +611,7 @@ fn closing_under_a_parked_write_says_closed() {
     let (port, _rx) = stalling(&good_leaf(&ca));
     let out = same_output(&program(
         &defs(port, &ca),
-        &["(show (scope (fn (s) (let ((t (ok (dial \"localhost\"))) (big (dbl #x\"61\" 25)) (a (spawn (fn () (tls-write big t)) s)) (u (sleep 50)) (x (tls-close t)) (r (await a)) (w (tls-write #x\"01\" t))) (Pair r w)))))".to_string()],
+        &["(show (scope (fn (s) (let ((big (dbl #x\"61\" 25)) (t (ok (dial \"localhost\"))) (a (spawn (fn () (tls-write big t)) s)) (u (sleep 200)) (x (tls-close t)) (r (await a)) (w (tls-write #x\"01\" t))) (Pair r w)))))".to_string()],
     ));
     assert_eq!(out, "(Pair (Err (Closed)) (Err (Closed)))\n");
 }
@@ -719,7 +628,7 @@ fn a_parked_write_holds_its_slot_and_a_cancelled_one_still_sends() {
     let (port, rx) = stalling(&good_leaf(&ca));
     let src = program(
         &defs(port, &ca),
-        &["(show (scope (fn (s) (let ((t (ok (dial \"localhost\"))) (big (dbl #x\"61\" 25)) (a (spawn (fn () (timeout 200 (fn () (tls-write big t)))) s)) (u (sleep 50)) (b (tls-write #x\"02\" t)) (ra (await a)) (c (tls-write #x\"02\" t)) (x (tls-close t))) (Pair b (Pair ra c))))))".to_string()],
+        &["(show (scope (fn (s) (let ((big (dbl #x\"61\" 25)) (t (ok (dial \"localhost\"))) (a (spawn (fn () (timeout 600 (fn () (tls-write big t)))) s)) (u (sleep 200)) (b (tls-write #x\"02\" t)) (ra (await a)) (c (tls-write #x\"02\" t)) (x (tls-close t))) (Pair b (Pair ra c))))))".to_string()],
     );
     each_backend(
         &src,
@@ -794,7 +703,7 @@ fn tls_connect_on_a_busy_conn_is_busy_and_leaves_it() {
     let out = same_output(&program(
         &defs(p, &ca),
         &[format!(
-            "(show (scope (fn (s) (let ((c (ok (tcp-connect \"127.0.0.1\" {p}))) (a (spawn (fn () (tcp-read 1 c)) s)) (u (sleep 50)) (t (tls-connect \"localhost\" ca c)) (w (tcp-write #x\"01\" c))) (Pair (err-of t) (Pair w (await a)))))))"
+            "(show (scope (fn (s) (let ((c (ok (tcp-connect \"127.0.0.1\" {p}))) (a (spawn (fn () (tcp-read 1 c)) s)) (u (sleep 200)) (t (tls-connect \"localhost\" ca c)) (w (tcp-write #x\"01\" c))) (Pair (err-of t) (Pair w (await a)))))))"
         )],
     ));
     assert_eq!(

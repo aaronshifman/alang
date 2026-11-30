@@ -2,13 +2,14 @@
 #![allow(clippy::result_large_err)]
 
 use std::io::{Read, Write};
-use std::sync::Mutex;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_store::Codebase;
-use alang_tls_testkit::{Ca, Eku, Leaf, Mode, Validity, serve, serve_quiet, serve_raw, serve_with};
+use alang_tls_testkit::{
+    Ca, Eku, Leaf, Mode, Validity, finish_handshake, how_it_ended, reporting, serve, serve_raw,
+    serve_with, silent_reporting, stalling,
+};
 
 fn cfg(seed: u64) -> Config {
     Config {
@@ -65,24 +66,6 @@ fn seeds(port: u16, ca: &Ca, src: &str, want: &str) {
     let d = defs(port, ca);
     for seed in 0..5 {
         assert_eq!(value_with(&d, src, seed), want, "seed {seed}: {src}");
-    }
-}
-
-/// A channel the test reads and a server script writes, by way of a Mutex (scripts are Sync).
-fn report() -> (Mutex<mpsc::Sender<String>>, mpsc::Receiver<String>) {
-    let (tx, rx) = mpsc::channel();
-    (Mutex::new(tx), rx)
-}
-
-/// What a TLS server script saw end the stream: close_notify, or the error it got.
-fn how_it_ended(s: &mut alang_tls_testkit::TlsStream) -> String {
-    let mut b = [0u8; 4096];
-    loop {
-        match s.read(&mut b) {
-            Ok(0) => return "close_notify".into(),
-            Ok(_) => {}
-            Err(e) => return format!("{:?}", e.kind()),
-        }
     }
 }
 
@@ -210,23 +193,6 @@ fn truncation_is_reset_and_close_notify_is_eof() {
     );
 }
 
-/// A raw server that never answers and reports when its client goes away.
-fn silent_reporting() -> (u16, mpsc::Receiver<String>) {
-    let (tx, rx) = report();
-    let srv = serve_raw(move |_, tcp| {
-        let mut b = [0u8; 4096];
-        let end = loop {
-            match tcp.read(&mut b) {
-                Ok(0) => break "eof".to_string(),
-                Ok(_) => {}
-                Err(e) => break format!("{:?}", e.kind()),
-            }
-        };
-        let _ = tx.lock().unwrap().send(end);
-    });
-    (srv.port, rx)
-}
-
 // 5
 #[test]
 fn cancelling_a_parked_handshake_frees_its_socket() {
@@ -292,7 +258,7 @@ fn a_second_reader_is_busy_but_a_writer_is_not() {
     seeds(
         srv.port,
         &ca,
-        "(scope (fn (s) (let ((t (ok (dial \"localhost\"))) (a (spawn (fn () (tls-read 10 t)) s)) (u (sleep 50)) (b (tls-read 10 t)) (w (tls-write #x\"01\" t)) (x (tls-close t))) (Pair b (Pair w (await a))))))",
+        "(scope (fn (s) (let ((t (ok (dial \"localhost\"))) (a (spawn (fn () (tls-read 10 t)) s)) (u (sleep 200)) (b (tls-read 10 t)) (w (tls-write #x\"01\" t)) (x (tls-close t))) (Pair b (Pair w (await a))))))",
         "(Pair (Err (Busy)) (Pair (Ok unit) (Err (Closed))))",
     );
 }
@@ -305,22 +271,12 @@ fn closing_under_a_parked_read_says_closed() {
     seeds(
         srv.port,
         &ca,
-        "(scope (fn (s) (let ((t (ok (dial \"localhost\"))) (a (spawn (fn () (tls-read 10 t)) s)) (u (sleep 50)) (x (tls-close t)) (r (await a)) (w (tls-write #x\"01\" t)) (y (tls-close t))) (Pair r w))))",
+        "(scope (fn (s) (let ((t (ok (dial \"localhost\"))) (a (spawn (fn () (tls-read 10 t)) s)) (u (sleep 200)) (x (tls-close t)) (r (await a)) (w (tls-write #x\"01\" t)) (y (tls-close t))) (Pair r w))))",
         "(Pair (Err (Closed)) (Err (Closed)))",
     );
 }
 
 // 10 and 15
-/// A quiet server (no session tickets) that reports how each connection ended.
-fn reporting(leaf: &Leaf) -> (u16, mpsc::Receiver<String>) {
-    let (tx, rx) = report();
-    let srv = serve_quiet(leaf, move |_, s| {
-        let end = how_it_ended(s);
-        let _ = tx.lock().unwrap().send(end);
-    });
-    (srv.port, rx)
-}
-
 #[test]
 fn dropping_a_tls_conn_sends_close_notify() {
     let ca = Ca::new("alang test CA");
@@ -390,7 +346,7 @@ fn tls_connect_on_a_busy_conn_is_busy_and_leaves_it() {
         p,
         &ca,
         &format!(
-            "(scope (fn (s) (let ((c (ok (tcp-connect \"127.0.0.1\" {p}))) (a (spawn (fn () (tcp-read 1 c)) s)) (u (sleep 50)) (t (tls-connect \"localhost\" ca c)) (w (tcp-write #x\"01\" c))) (Pair (match t ((Ok x) \"connected\") ((Err e) (show e))) (Pair w (await a))))))"
+            "(scope (fn (s) (let ((c (ok (tcp-connect \"127.0.0.1\" {p}))) (a (spawn (fn () (tcp-read 1 c)) s)) (u (sleep 200)) (t (tls-connect \"localhost\" ca c)) (w (tcp-write #x\"01\" c))) (Pair (match t ((Ok x) \"connected\") ((Err e) (show e))) (Pair w (await a))))))"
         ),
         "(Pair \"(TlsNet (Busy))\" (Pair (Ok unit) (Ok #x\"78\")))",
     );
@@ -474,22 +430,6 @@ fn a_public_host_verifies_against_the_os_store() {
     assert!(v == "\"TLSv1.3\"" || v == "\"TLSv1.2\"", "{v}");
 }
 
-/// Finishes a server's side of the handshake (and sends what it queued after it).
-fn finish_handshake(s: &mut alang_tls_testkit::TlsStream) -> bool {
-    while s.conn.is_handshaking() {
-        if s.conn.complete_io(&mut s.sock).is_err() {
-            return false;
-        }
-    }
-    // Not `complete_io` again: with nothing left to write it would wait to read.
-    while s.conn.wants_write() {
-        if s.conn.write_tls(&mut s.sock).is_err() {
-            return false;
-        }
-    }
-    true
-}
-
 /// An application-data record no key decrypts.
 const GARBAGE: &[u8] = b"\x17\x03\x03\x00\x20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -541,40 +481,6 @@ fn a_failure_after_the_handshake_is_a_sticky_net_other() {
     check(behind.port, "behind the first flight");
 }
 
-/// A server that finishes the handshake, reads nothing for 500 ms, then reads to the end and
-/// reports how many bytes came and whether they were `a`s then a 2.
-fn stalling(leaf: &Leaf) -> (u16, mpsc::Receiver<String>) {
-    let (tx, rx) = report();
-    let srv = serve_quiet(leaf, move |_, s| {
-        if !finish_handshake(s) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-        let (mut n, mut shape) = (0usize, true);
-        let mut b = vec![0u8; 65536];
-        let mut last = 0u8;
-        let end = loop {
-            match s.read(&mut b) {
-                Ok(0) => break "close_notify".to_string(),
-                Ok(k) => {
-                    if last != 0 && last != b'a' {
-                        shape = false;
-                    }
-                    shape &= b[..k - 1].iter().all(|&x| x == b'a');
-                    last = b[k - 1];
-                    n += k;
-                }
-                Err(e) => break format!("{:?}", e.kind()),
-            }
-        };
-        let _ = tx
-            .lock()
-            .unwrap()
-            .send(format!("{end} {n} {}", shape && last == 2));
-    });
-    (srv.port, rx)
-}
-
 /// One writer (A21), and cancellation (A22): a second tls-write is Busy while a parked one holds
 /// the slot (32 MiB, as N4's tests write: macOS's loopback buffers can take a few MiB unread);
 /// a cancelled one leaves the TlsConn usable, and its handed-off plaintext still goes
@@ -583,7 +489,7 @@ fn stalling(leaf: &Leaf) -> (u16, mpsc::Receiver<String>) {
 fn a_parked_write_holds_its_slot_and_a_cancelled_one_still_sends() {
     let ca = Ca::new("alang test CA");
     let leaf = good_leaf(&ca);
-    let src = "(scope (fn (s) (let ((t (ok (dial \"localhost\"))) (big (dbl #x\"61\" 25)) (a (spawn (fn () (timeout 200 (fn () (tls-write big t)))) s)) (u (sleep 50)) (b (tls-write #x\"02\" t)) (ra (await a)) (c (tls-write #x\"02\" t)) (x (tls-close t))) (Pair b (Pair ra c)))))";
+    let src = "(scope (fn (s) (let ((big (dbl #x\"61\" 25)) (t (ok (dial \"localhost\"))) (a (spawn (fn () (timeout 600 (fn () (tls-write big t)))) s)) (u (sleep 200)) (b (tls-write #x\"02\" t)) (ra (await a)) (c (tls-write #x\"02\" t)) (x (tls-close t))) (Pair b (Pair ra c)))))";
     for seed in 0..5 {
         let (port, rx) = stalling(&leaf);
         assert_eq!(

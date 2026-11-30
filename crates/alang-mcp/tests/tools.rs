@@ -951,6 +951,7 @@ fn check_reports_adequacy() {
         )
         .unwrap();
     let s = &r["adequacy"]["stuck_in_todo"];
+    assert_eq!(s["code"], "adequacy.stuck_in_todo", "{r}");
     assert!(s["count"].as_u64().unwrap() >= 1, "{r}");
     assert_eq!(s["hint"], alang_check::adequacy::STUCK_IN_TODO_HINT, "{r}");
 }

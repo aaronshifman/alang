@@ -676,3 +676,28 @@ fn the_no_mutants_ran_warning_gives_the_counts() {
     };
     assert_eq!(no_mutants_ran(&ran), None);
 }
+
+/// A claim added on a definition outside the spec's path changes neither the properties nor
+/// the subject, but mutants re-affirm every claim in force, so the cached result is not reused.
+#[test]
+fn a_new_claim_on_a_caller_misses_the_cache() {
+    let mut c = cb(&format!(
+        "{}\n(def sort-twice (fn (xs) (sort (sort xs))))",
+        strong()
+    ));
+    adequacy(&mut c, "sort", None, &AdequacyConfig::default()).unwrap();
+    let cfg = AdequacyConfig {
+        time: Duration::ZERO,
+        ..AdequacyConfig::default()
+    };
+    assert_eq!(
+        adequacy(&mut c, "sort", None, &cfg).unwrap().unrun,
+        0,
+        "cached"
+    );
+    let props = c.props().unwrap();
+    c.define("(assume-total sort-twice)").unwrap();
+    assert_eq!(c.props().unwrap(), props, "the spec did not move");
+    let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
+    assert!(a.unrun > 0, "served from the cache: {a:#?}");
+}

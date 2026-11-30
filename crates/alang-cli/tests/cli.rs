@@ -3151,3 +3151,38 @@ fn json_output_equals_the_mcp_result() {
     drop(w);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adequacy_notes_mutants_stuck_in_todo() {
+    let dir = temp_dir("adq-stuck");
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(def tag (fn (c n) (Pair c (+ n 1))))
+(def bump (fn (x) (match (tag #\\a x) ((Pair _ m) m))))
+(law bump-adds (fn (x) (eq (bump x) (+ x 1))))",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = alang(&[
+        "check",
+        "--codebase",
+        db,
+        "--adequacy",
+        "--target",
+        "tag",
+        "bump-adds",
+    ]);
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!(
+            "\nnote adequacy.stuck_in_todo: 1 of the dropped mutants stayed in todo; hint: {}\n",
+            alang_check::adequacy::STUCK_IN_TODO_HINT
+        )),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

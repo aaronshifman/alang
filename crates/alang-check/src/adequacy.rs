@@ -77,8 +77,8 @@ pub struct Adequacy {
     /// equivalent to the subject or to an earlier mutant. `run + dropped + unrun + capped` is
     /// the number of mutants generated.
     pub dropped: u32,
-    /// Of the `dropped` mutants, those `update` refused (or refused to re-affirm a claim they
-    /// made stale): mostly mutants that do not type-check, which is normal.
+    /// Of the `dropped` mutants, those that did not apply (did not type-check, or the re-affirm
+    /// of a claim they made stale was refused), which is normal.
     #[serde(default)]
     pub unapplied: u32,
     /// Of the `dropped` mutants, those that applied but left a definition the properties reach
@@ -91,6 +91,9 @@ pub struct Adequacy {
 
 /// What to do about [`Adequacy::stuck_in_todo`] mutants.
 pub const STUCK_IN_TODO_HINT: &str = "a definition between the subject and the properties went to todo with each of these mutants, so they were never checked; apply one with update and read todo for the reason";
+
+/// The code of the note on [`Adequacy::stuck_in_todo`] mutants.
+pub const STUCK_IN_TODO: &str = "adequacy.stuck_in_todo";
 
 /// The code of the warning for a run in which no mutant ran ([`no_mutants_ran`]).
 pub const NO_MUTANTS_RAN: &str = "adequacy.no_mutants_ran";
@@ -273,15 +276,33 @@ fn spec_key(props: &[PropInfo]) -> Hash {
 /// mutants then carry the claim). `None` for a random seed, which is never cached.
 /// Like P0's check cache, it deliberately leaves out the per-trial interpreter limits
 /// (`cfg.check.trial`), and also `max_size`, `shrink_limit` and the time budget.
-fn fingerprint(cfg: &AdequacyConfig, assumed: bool) -> Option<String> {
+///
+/// It also covers every assumption in force (`claims`: each name and the member it is about):
+/// a mutant's scratch re-affirms those it makes stale, so a claim added on a caller can change
+/// which mutants run without changing the properties or the subject.
+fn fingerprint(
+    cfg: &AdequacyConfig,
+    assumed: bool,
+    claims: &[(String, MemberRef)],
+) -> Option<String> {
     let seed = match cfg.check.seed {
         Seed::Derived => "derived".to_string(),
         Seed::Fixed(s) => format!("fixed:{s}"),
         Seed::Random => return None,
     };
+    let mut sorted: Vec<&(String, MemberRef)> = claims.iter().collect();
+    sorted.sort();
+    let mut bytes = Vec::new();
+    for (n, m) in sorted {
+        bytes.extend_from_slice(n.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&m.hash.0);
+        bytes.extend_from_slice(&m.idx.to_le_bytes());
+    }
     Some(format!(
-        "ops={OPERATORS_VERSION};scoring={SCORING_VERSION};max={};seed={seed};assumed={assumed}",
-        cfg.max_mutants
+        "ops={OPERATORS_VERSION};scoring={SCORING_VERSION};max={};seed={seed};assumed={assumed};claims={}",
+        cfg.max_mutants,
+        Hash::of(&bytes)
     ))
 }
 
@@ -369,15 +390,16 @@ pub fn adequacy(
     // subject that is assumed total, say): every claim in force now is re-affirmed in each
     // mutant's scratch once the mutant made it stale, and a mutant never brings back a claim
     // that was already stale.
-    let fresh: BTreeSet<String> = cb
+    let claims: Vec<(String, MemberRef)> = cb
         .assumptions()?
         .into_iter()
         .filter(|a| !a.stale)
-        .map(|a| a.name)
+        .map(|a| (a.name, a.at))
         .collect();
+    let fresh: BTreeSet<String> = claims.iter().map(|(n, _)| n.clone()).collect();
     let assumed = fresh.contains(&subject_name);
     let key = spec_key(&props);
-    let config = fingerprint(cfg, assumed);
+    let config = fingerprint(cfg, assumed, &claims);
     if let Some(config) = &config
         && let Some((trials, json)) = cb.adequacy_record(key, original_m, config)?
         && trials >= cfg.check.trials
@@ -448,8 +470,11 @@ pub fn adequacy(
                 return Ok(Tried::Unapplied);
             };
             let mut todo = u.todo;
-            // Re-affirming one claim can move another assumed definition, so until none is
-            // left stale (each claim at most once per round; the store has at most that many).
+            // Re-affirming one claim can move another assumed definition (one that depends on
+            // it), so until none is left stale. Each round settles at least the claims nothing
+            // stale is upstream of, and dependencies between groups form a DAG, so a chain of
+            // claims is at most `fresh.len()` long: the loop always ends by the `break`, never
+            // by running out of rounds (checked below in debug builds).
             for _ in 0..=fresh.len() {
                 let stale: Vec<String> = todo
                     .iter()
@@ -471,6 +496,12 @@ pub fn adequacy(
                 // store holds now.
                 todo.retain(|t| cb.in_stored_todo(t.kind, &t.name).unwrap_or(true));
             }
+            debug_assert!(
+                !todo
+                    .iter()
+                    .any(|t| t.kind == Kind::Assumption && fresh.contains(&t.name)),
+                "a mutant's claims kept going stale: {todo:?}"
+            );
             // The mutant does not fit when the subject or a property being checked needs work.
             // Other dependents needing work do not matter: a more general mutant can break a
             // caller and still be exactly what the spec should rule out.

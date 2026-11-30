@@ -637,7 +637,9 @@ fn adequacy(
                 a.name, a.killed, a.run, a.unrun, a.capped, a.dropped
             )]
         };
-        use alang_check::adequacy::{NO_MUTANTS_RAN, STUCK_IN_TODO_HINT, no_mutants_ran};
+        use alang_check::adequacy::{
+            NO_MUTANTS_RAN, STUCK_IN_TODO, STUCK_IN_TODO_HINT, no_mutants_ran,
+        };
         if let Some(w) = no_mutants_ran(&a)
             && total > 0
         {
@@ -647,7 +649,7 @@ fn adequacy(
         // the normal case (they do not type-check) and are only counted in `dropped`.
         if a.stuck_in_todo > 0 {
             lines.push(format!(
-                "note check.stuck_in_todo: {} of the dropped mutants stayed in todo; hint: {STUCK_IN_TODO_HINT}",
+                "note {STUCK_IN_TODO}: {} of the dropped mutants stayed in todo; hint: {STUCK_IN_TODO_HINT}",
                 a.stuck_in_todo
             ));
         }

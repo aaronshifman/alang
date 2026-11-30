@@ -979,14 +979,15 @@ impl CheckJob {
                 });
                 // Only when some were dropped so. Mutants that did not apply are the normal
                 // case (they do not type-check), so that count has no hint; stuck_in_todo's is
-                // the CLI's `note check.stuck_in_todo:` line.
-                use alang_check::adequacy::{NO_MUTANTS_RAN, STUCK_IN_TODO_HINT, no_mutants_ran};
+                // the CLI's `note adequacy.stuck_in_todo:` line.
+                use alang_check::adequacy::{
+                    NO_MUTANTS_RAN, STUCK_IN_TODO, STUCK_IN_TODO_HINT, no_mutants_ran,
+                };
                 if a.unapplied > 0 {
                     out["unapplied"] = json!(a.unapplied);
                 }
                 if a.stuck_in_todo > 0 {
-                    out["stuck_in_todo"] =
-                        json!({ "count": a.stuck_in_todo, "hint": STUCK_IN_TODO_HINT });
+                    out["stuck_in_todo"] = json!({ "code": STUCK_IN_TODO, "count": a.stuck_in_todo, "hint": STUCK_IN_TODO_HINT });
                 }
                 // Coded like the CLI's `warning adequacy.no_mutants_ran:` line.
                 if let Some(w) = no_mutants_ran(&a) {

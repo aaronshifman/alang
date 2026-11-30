@@ -3,7 +3,8 @@
 ; A Gen is a state; each draw returns a value and the next Gen, which the caller threads on.
 ; The state steps by gamma (odd, so the period is 2^63) and each output is mix(state), a
 ; bijection of 63-bit values: within 2^63 draws a stream never repeats an output. Not for
-; cryptography. Subject last (S1): bounds and lists first, the Gen last.
+; cryptography, and this 63-bit variant has not been through PractRand or BigCrush (SplitMix64
+; itself passes BigCrush). Subject last (S1): bounds and lists first, the Gen last.
 (namespace std.random)
 (use std.list)
 (use std.int)
@@ -54,7 +55,7 @@
     (Cons -1076267828525472041 (Cons 1517046713075839355 (Cons -3729580412784137833 (Cons 4533873169916685415 (Nil))))))))
   (prop seed-42 (fn () (eq (internal.ints (random-from-seed 42) 4)
     (Cons 2250502375109241728 (Cons -1188225225203281150 (Cons 1685061366284591978 (Cons 1222792136034574626 (Nil))))))))
-  (prop seeds-differ (fn (s) (not (eq (random-from-seed s) (random-from-seed (+ s 1)))))))
+  (prop seeds-differ (fn (s) (not (eq (internal.ints (random-from-seed s) 1) (internal.ints (random-from-seed (+ s 1)) 1))))))
 (def random-from-seed : (-> Int (! [] Gen)) (fn (seed) (GenState seed)))
 
 ; ---------------------------------------------------------------- uniform ints
@@ -135,6 +136,9 @@
     (internal.Tally 0 0 0 0 g) (range 0 k))))
 
 (spec random-int : (-> Int Int Gen (! [exn] (Pair Int Gen)))
+  ; spans of 2^62 - 1 or more, which generated bounds rarely make: the draw-within branch.
+  (prop wide-in-range (fn (g a b) (let ((lo (- -4611686018427387904 (- 0 (bit-and a 1023)))) (hi (- 4611686018427387903 (bit-and b 1023))))
+    (match (random-int lo hi g) ((Pair x _) (if (<= lo x) (<= x hi) false))))))
   (prop in-range (fn (g a b) (match (random-int a b g) ((Pair x _)
     (if (<= a b) (if (<= a x) (<= x b) false) (if (<= b x) (<= x a) false))))))
   (prop singleton (fn (g a) (match (random-int a a g) ((Pair x _) (eq x a)))))
@@ -147,7 +151,8 @@
     (match (random-int 0 4611686018427387903 (random-from-seed 0)) ((Pair x _) (eq x 1097491722282735498))) false)))
   ; span 2^62 - 2 with hi the largest Int: drawn below a limit (the first draw is accepted).
   (prop top-vector (fn () (match (random-int 1 4611686018427387903 (random-from-seed 0)) ((Pair x _) (eq x 2726381431439087028)))))
-  ; the whole Int range: every raw draw is accepted.
+  ; the whole Int range: every raw draw is accepted. (random-from-seed's seed-0 says the same,
+  ; but only random-int's own props run against its mutants: this one takes span = -1.)
   (prop full-range-vector (fn () (eq (internal.draws (fn (h) (random-int -4611686018427387904 4611686018427387903 h)) (random-from-seed 0) 2)
     (Cons -3770609173976601753 (Cons 1097491722282735498 (Nil)))))))
 (def random-int : (-> Int Int Gen (! [exn] (Pair Int Gen))) (fn (lo hi g)
@@ -164,6 +169,9 @@
 
 (spec random-float : (-> Gen (! [exn] (Pair Float Gen)))
   (prop in-unit (fn (g) (match (random-float g) ((Pair x _) (if (<=. 0.0 x) (<. x 1.0) false)))))
+  ; on the 2^-53 grid: x * 2^53 is a whole number below 2^53.
+  (prop on-grid (fn (g) (match (random-float g) ((Pair x _) (let ((y (*. x 9007199254740992.0)))
+    (eq (int->float (float->int y)) y))))))
   (prop vector (fn () (match (random-float (random-from-seed 0)) ((Pair x g) (if (eq x 0.5911897341980794)
     (match (random-float g) ((Pair y _) (eq y 0.11899029095837987))) false))))))
 (def random-float : (-> Gen (! [exn] (Pair Float Gen))) (fn (g) (match (internal.next g) ((Pair v g2)
@@ -171,12 +179,15 @@
 
 (spec random-bool : (-> Gen (! [exn] (Pair Bool Gen)))
   (prop vector (fn () (eq (internal.draws random-bool (random-from-seed 0) 4) (Cons true (Cons false (Cons false (Cons false (Nil))))))))
-  (prop balanced (fn () (let ((n (length (filter (fn (b) b) (internal.draws random-bool (random-from-seed 7) 1000))))) (eq n 468))))
+  (prop vector-1000 (fn () (let ((n (length (filter (fn (b) b) (internal.draws random-bool (random-from-seed 7) 1000))))) (eq n 468))))
   ; this seed's first state is 0, whose draw is 0: the top bit is clear.
   (prop zero-draw (fn () (match (random-bool (random-from-seed 3523014627193176565)) ((Pair b _) (not b)))))
   ; and this seed's first draw is -1: the top bit is set.
   (prop minus-one-draw (fn () (match (random-bool (random-from-seed 2848644961086802187)) ((Pair b _) b)))))
 (def random-bool : (-> Gen (! [exn] (Pair Bool Gen))) (fn (g) (match (internal.next g) ((Pair v g2) (Pair (< v 0) g2)))))
+; 1000 draws: the trues within ±6 sigma of 500.
+(law bools-are-even (fn (s) (let ((n (length (filter (fn (b) b) (internal.draws random-bool (random-from-seed s) 1000)))))
+  (if (<= 406 n) (<= n 594) false))))
 
 (spec random-split : (-> Gen (! [exn] (Pair Gen Gen)))
   (prop halves-differ (fn (g) (match (random-split g) ((Pair l r)
@@ -184,6 +195,8 @@
   (prop vector (fn () (match (random-split (random-from-seed 42)) ((Pair l r)
     (if (eq (internal.ints l 2) (Cons 2961275550508151346 (Cons -2720037558160454624 (Nil))))
         (eq (internal.ints r 2) (Cons -4343290088784473352 (Cons 4300050658072484965 (Nil)))) false))))))
+; The children are Gens whose states are g's next two raw outputs; they keep the one gamma
+; (unlike SplitMix64's split, which also mixes a new gamma for the child).
 (def random-split : (-> Gen (! [exn] (Pair Gen Gen))) (fn (g) (match (internal.next g) ((Pair a g2) (match (internal.next g2) ((Pair b _)
   (Pair (GenState a) (GenState b))))))))
 
@@ -195,8 +208,8 @@
     (eq (- (internal.state h) (internal.state g)) (* (length xs) -3523014627193176565))))))
   (prop vector (fn () (match (random-shuffle (range 0 8) (random-from-seed 1)) ((Pair ys _)
     (eq ys (Cons 5 (Cons 1 (Cons 6 (Cons 3 (Cons 2 (Cons 4 (Cons 7 (Cons 0 (Nil)))))))))))))))
-; Keys are successive raw draws: distinct (mix is a bijection), so sorting by them is a uniform
-; shuffle (and the order ks was built in does not matter).
+; Keys are successive raw draws: distinct (mix is a bijection), so after sorting by them every
+; order is equally likely (as far as the generator is uniform), whatever order ks was built in.
 (def random-shuffle : (forall (a) (-> (List a) Gen (! [exn] (Pair (List a) Gen)))) (fn (xs g)
   (match (fold (fn (acc x) (match acc ((Pair ks h) (match (internal.next h) ((Pair k h2) (Pair (Cons (Pair k x) ks) h2))))))
                (Pair (Nil) g) xs)

@@ -1,11 +1,11 @@
 == random.Gen
-A pure pseudo-random generator: 63-bit SplitMix (SplitMix64 with its constants reduced to 63 bits), period 2^63. Opaque: build one with random-from-seed, or random-split for an independent stream. Every draw returns the value and the next Gen: thread the returned Gen on, since reusing a Gen repeats its draws. `eq`, `compare`, `hash` and `show` see the state, and a Gen shows as `(random-from-seed N)`, which rebuilds it. Generated Gens are (random-from-seed <generated Int>). Properties may not do io, so take the seed as a generated argument (or a Gen directly) rather than reading random-seed. Not for cryptography.
+A pure pseudo-random generator: 63-bit SplitMix (SplitMix64 with its constants reduced to 63 bits), period 2^63. Opaque: build one with random-from-seed, or random-split for a second stream. Every draw returns the value and the next Gen: thread the returned Gen on, since reusing a Gen repeats its draws. `eq`, `compare`, `hash` and `show` see the state, and a Gen shows as `(random-from-seed N)`, which rebuilds it. Generated Gens are (random-from-seed <generated Int>). Properties may not do io, so take the seed as a generated argument (or a Gen directly) rather than reading random-seed. Not for cryptography.
 
 == random.random-from-seed
-The Gen whose state is seed: equal seeds give equal streams, and any Int is a good seed (nearby seeds give unrelated streams, since every output goes through the mixer).
+The Gen whose state is seed: equal seeds give equal streams, and any Int is a good seed (every output goes through the mixer). Seeds that differ by a multiple of gamma (0x4F1BBCDCBFA53E0B) give the same stream shifted; ordinary nearby seeds give unrelated streams.
 
 == random.random-int
-(random-int lo hi g): uniform in lo..=hi (both inclusive) and the next Gen; lo > hi swaps the bounds. Rejection sampling, with no modulo bias: a draw outside the largest multiple of the range's size is redrawn (at most half the draws for any range, and almost none for small ones). About 150 eval steps a draw, so a property trial's 1M-step budget holds about 5,000 draws.
+(random-int lo hi g): uniform in lo..=hi (both inclusive) and the next Gen; lo > hi swaps the bounds. Rejection sampling, with no modulo bias: a draw outside the largest multiple of the range's size is redrawn (at most half the draws for any range, and almost none for small ones). A call costs about 140 eval steps, and a draw in a fold loop about 180, so about 5,500 draws fit a property trial's 1M-step budget.
 
 == random.random-float
 Uniform in [0, 1): the draw's top 53 bits times 2^-53, so every Float it gives is a multiple of 2^-53.
@@ -14,10 +14,10 @@ Uniform in [0, 1): the draw's top 53 bits times 2^-53, so every Float it gives i
 The draw's top bit: true and false equally often.
 
 == random.random-split
-Two Gens for independent streams, made from two draws of g (which is used up: don't draw from g as well). The two streams never share a state.
+Two Gens for independent streams, made from two draws of g (which is used up: don't draw from g as well). The two streams are positions on one 2^63-long cycle at a pseudo-random distance, so in practice they don't overlap (a birthday bound), though it isn't impossible.
 
 == random.random-shuffle
-(random-shuffle xs g): a uniformly random permutation of xs and the next Gen. Each element gets a raw draw as its key and xs is stably sorted by key; a stream's draws never repeat within 2^63, so the keys are distinct and every order is equally likely. O(n log n), one draw per element.
+(random-shuffle xs g): a uniformly random permutation of xs and the next Gen. Each element gets a raw draw as its key and xs is sorted by key; a stream's draws never repeat within 2^63, so the keys are distinct, and every order is equally likely (as far as the generator is uniform). O(n log n), one draw per element.
 
 == random.random-choose
 (random-choose xs g): a uniformly random element of xs (via random-int on its indices) and the next Gen; (None) and g itself, unchanged, for the empty list.

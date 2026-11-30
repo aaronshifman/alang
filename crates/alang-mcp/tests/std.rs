@@ -320,13 +320,13 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "random.random-int",
         "lib.std.random.random-int/body/fn-body/bind[0]",
         "- (lib.std.int.min lo hi)\n+ (lib.std.int.min hi lo)",
-        "equivalent: min is commutative (its spec)",
+        "equivalent: min is commutative (pinned uniquely by its one-of/below-both props)",
     ),
     (
         "random.random-int",
         "lib.std.random.random-int/body/fn-body/bind[1]",
         "- (lib.std.int.max lo hi)\n+ (lib.std.int.max hi lo)",
-        "equivalent: max is commutative (its spec)",
+        "equivalent: max is commutative (pinned uniquely by its one-of/above-both props)",
     ),
     (
         "random.random-shuffle",
@@ -2081,7 +2081,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string extras and
         // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 73: 15
         // terms and 58 spec props; std.bytes 85: 29 terms, 52 spec props, 1 law and 3
-        // assumptions; std.random 68: 2 types, 21 terms, 42 spec props, 1 law and 2
+        // assumptions; std.random 71: 2 types, 21 terms, 44 spec props, 2 laws and 2
         // assumptions).
         assert_eq!(
             (
@@ -2091,7 +2091,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1202, 0, 1, 0),
+            (1, 1205, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -2176,7 +2176,8 @@ fn join_is_not_quadratic() {
 }
 
 /// Spec §3.2's bucket test over 10,000 draws (N5a A10): too many steps for a property trial
-/// (about 5,500 draws of the law's tally fit a trial's 1M steps), so it runs under the default
+/// (a random-int call costs about 140 eval steps and a draw in a fold loop about 180, so about
+/// 5,500 draws fit a trial's 1M steps; this test takes about 2.5M), so it runs under the default
 /// eval budget. The counts are pinned, and match the plan's Python reference: any change to the
 /// generator shows here.
 #[test]

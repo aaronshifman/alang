@@ -2126,7 +2126,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 73: 15
         // terms and 58 spec props; std.bytes 85: 29 terms, 52 spec props, 1 law and 3
         // assumptions; std.random 71: 2 types, 21 terms, 44 spec props, 2 laws and 2
-        // assumptions; std.queue 68: 2 types, 22 terms, 41 spec props and 3 laws).
+        // assumptions; std.queue 74: 2 types, 23 terms, 46 spec props and 3 laws).
         assert_eq!(
             (
                 u.changed.len(),
@@ -2135,7 +2135,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1273, 0, 1, 0),
+            (1, 1279, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -2269,10 +2269,10 @@ fn bytes_encodings_handle_64_kib() {
     }
 }
 
-/// The two workloads of `queue_operations_are_amortised_constant`, and what each evaluates to.
-/// The first checks that the pops come out in push order; the second that the last 1,000 pushes
-/// are what is left, newest at the front.
-const QUEUE_WORKLOADS: [(&str, &str, &str); 2] = [
+/// The workloads of `queue_operations_are_amortised_constant`, and what each evaluates to. The
+/// first checks that the pops come out in push order; the second that the last 1,000 pushes are
+/// what is left, newest at the front; the third that every peek sees the right element.
+const QUEUE_WORKLOADS: [(&str, &str, &str); 3] = [
     (
         "40,000 push-back then 40,000 pop-front",
         "(use std.list) (use std.queue) \
@@ -2293,16 +2293,32 @@ const QUEUE_WORKLOADS: [(&str, &str, &str); 2] = [
            (eq (queue-to-list q) (reverse (range 25000 26000))))",
         "true",
     ),
+    (
+        "2,000 peek-front and 2,000 peek-back at the balance boundary (1023 against 3070)",
+        "(use std.list) (use std.queue) \
+         (let ((b (fold (fn (q x) (push-back x q)) (queue-from-list (range 0 2046)) (range 2046 4093))) \
+               (f (fold (fn (q x) (push-front x q)) (queue-from-list (range 0 2046)) (range 2046 4093)))) \
+           (+ (fold (fn (n _) (if (eq (peek-front b) (Some 0)) (+ n 1) n)) 0 (range 0 2000)) \
+              (fold (fn (n _) (if (eq (peek-back f) (Some 2045)) (+ n 1) n)) 0 (range 0 2000))))",
+        "4000",
+    ),
 ];
 
-/// std.queue is O(1) amortised (N5a Task 7): pushes at the back then as many pops at the front,
-/// and 50,000 alternating pushes at the front and pops at the back of a 1,000-element queue (a
-/// rebalance every few hundred operations), each in one eval under the default eval budget. A
-/// deque that rebalanced on every operation, or a list with appends at its end, needs O(n) steps
-/// an operation and runs out of the budget. The first workload takes about 216 steps per element
-/// (8.64M of the 10M at 40,000; 100,000 would take about 21.6M): about 29 steps an element for
-/// each `fold` over `range`, and about 80 for each queue operation with its callback, rebalances
-/// included. The second takes about 5.8M.
+/// std.queue is O(1) amortised (N5a Task 7), each workload in one eval under the default eval
+/// budget:
+/// - 40,000 pushes at the back, then as many pops at the front. About 216 steps per element
+///   (8.64M): about 29 steps an element for each `fold` over `range`, and about 80 for each queue
+///   operation with its callback, rebalances included. 100,000 would take about 21.6M, mostly
+///   the fold/range overhead, so the size is 40,000.
+/// - 50,000 alternating pushes at the front and pops at the back of a 1,000-element queue (about
+///   5.8M). Each rebalance leaves about 500 a side and the next comes when the back is down to
+///   about 250, so one about every 500 operations.
+/// - 2,000 peeks at each end of a queue on the balance boundary (1023 against 3070, and the
+///   mirror), where a pop rebalances. Peeks never rebalance; peeks through pops did, every time,
+///   and ran out of the budget.
+///
+/// A deque that rebalanced on every operation, or a list with appends at its end, needs O(n)
+/// steps an operation and runs out of the budget.
 #[test]
 fn queue_operations_are_amortised_constant() {
     for (what, expr, want) in QUEUE_WORKLOADS {

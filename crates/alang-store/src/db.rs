@@ -187,17 +187,22 @@ CREATE TABLE IF NOT EXISTS libs (
 /// The image format: 1 = effect rows (V3), 2 = user effects (V7), 3 = Bytes literals (B1),
 /// 4 = N4's prelude names (NetError, Conn, Listener) and net builtins, 5 = S1's argument order
 /// (builtins and std take their subject last), 6 = data options (L1), 7 = N6's prelude names
-/// (TlsError, TlsConn) and TLS builtins, 8 = Y1's keywords (`do cond else ->>`). Images below
-/// `REWRITE_BELOW` (0 to 4) are `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one
-/// before the current format (5 to 7) are `store.needs_migration`, and `alang migrate` copies
-/// them by export and import, so every source is resolved and inferred again by this alang.
+/// (TlsError, TlsConn) and TLS builtins, 8 = Y1's keywords (`do cond else ->>`), 9 = N7a's
+/// builtins catch-fault and within. Images below `REWRITE_BELOW` (0 to 4) are
+/// `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one before the current format
+/// (5 to 8) are `store.needs_migration`, and `alang migrate` copies them by export and import, so
+/// every source is resolved and inferred again by this alang.
+///
+/// Format 9 adds no table or column: it marks the images written since `catch-fault` and
+/// `within` became built-ins, so `alang migrate` refuses a format-8 or older image whose names
+/// clash with them (`refuse_late_builtins`), and no hash moves.
 ///
 /// Format 8 adds no table or column and moves no hash: it marks the images written since `do`,
 /// `cond`, `else` and `->>` became keywords. An older image's sources may use them as names, and
 /// a stored source is re-parsed whenever its definition is re-checked, so `alang migrate` refuses
-/// a format-7 image whose current sources use one (`keywords.rs`), libraries' included, with
-/// every use listed. A newer image's sources may print a discarding `let` as `(do …)`, so only
-/// images below `KEYWORDS_SINCE` are scanned.
+/// a format-7 or older image whose current sources use one (`keywords.rs`), libraries' included,
+/// with every use listed. A newer image's sources may print a discarding `let` as `(do …)`, so
+/// only images below `KEYWORDS_SINCE` are scanned.
 ///
 /// Format 7 adds no table or column: it marks the images that hold the tls prelude group
 /// (TlsError, a third group, so no existing hash moved), so a format-6 image is refused before
@@ -225,12 +230,11 @@ CREATE TABLE IF NOT EXISTS libs (
 /// counterexample or adequacy records, so no record made before B1 (or L1) reaches a newer
 /// image. No cache key covers builtin semantics at all, so any future change to what a builtin
 /// does must ship with an image bump or a new cache key component.
-pub const IMAGE_VERSION: i64 = 8;
+pub const IMAGE_VERSION: i64 = 9;
 
 /// The first image format whose images are post-Y1: since it, `do`, `cond`, `else` and `->>`
 /// are keywords. `alang migrate` scans only older images for them (`keywords.rs`): a newer one
-/// prints `(do …)` legitimately. Keep this literal when IMAGE_VERSION moves on later bumps; at the
-/// rebase onto N7a (format 8), renumber it with IMAGE_VERSION (to 9).
+/// prints `(do …)` legitimately. Keep this literal when IMAGE_VERSION moves on later bumps.
 pub const KEYWORDS_SINCE: i64 = 8;
 
 /// Images below this format were written before S1 reordered builtin and std arguments: their

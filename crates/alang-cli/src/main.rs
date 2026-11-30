@@ -109,15 +109,15 @@ interaction log (`<file>.interactions.jsonl`) or an export directory: a refusal 
 limit; the codebase's own files stay protected. The CLI's own `eval` is unrestricted; its
 `debug` uses any path but, like `--allow-fs`, never writes the codebase's own files.
 
-`alang migrate` copies an image of format 5 (S1), 6 (L1's data options), 7 (N6's TLS names) or
-the current one (8, Y1's keywords) into a new file in the current format, by export and import,
-resolving and inferring every source again; fresh locks and notes follow their definitions to
-new hashes. The old file is left untouched, and an image without std gains the builtin std; one
-with std keeps its copy until `alang lib upgrade --codebase NEW lib.std builtin`, which, from
-std 0.4.0, puts code that takes a Map or Set apart or builds one outside std.map or std.set in
-todo (`resolve.opaque_ctor`). Opening a format-5, 6 or 7 image says to migrate it
-(`store.needs_migration`). Migrating an image older than format 8 is refused with
-`parse.reserved_word`, with every use listed, when a source (a library's included) uses do,
+`alang migrate` copies an image of format 5 (S1), 6 (L1's data options), 7 (N6's TLS names),
+8 (Y1's keywords) or the current one (9, catch-fault and within) into a new file in the current
+format, by export and import, resolving and inferring every source again; fresh locks and notes
+follow their definitions to new hashes. The old file is left untouched, and an image without std
+gains the builtin std; one with std keeps its copy until `alang lib upgrade --codebase NEW
+lib.std builtin`, which, from std 0.4.0, puts code that takes a Map or Set apart or builds one
+outside std.map or std.set in todo (`resolve.opaque_ctor`). Opening a format-5, 6, 7 or 8 image
+says to migrate it (`store.needs_migration`). Migrating an image older than format 8 is refused
+with `parse.reserved_word`, with every use listed, when a source (a library's included) uses do,
 cond, else or ->> where a keyword can't stand: as a local binder, a type variable, an
 un-namespaced name or operation, a library's name at its root, or as the last segment of a name
 that also uses internal names. Other namespaced names such as geo.do print in full and migrate.

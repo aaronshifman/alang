@@ -215,11 +215,11 @@ const LATE_PRELUDE_CTORS: &[&str] = &[
     "Handshake",
 ];
 
-/// Built-in terms added by B1, N4 and N6, after images may have been written. A current
+/// Built-in terms added by B1, N4, N6 and N7a, after images may have been written. A current
 /// top-level term with one of these names would clash with it, and a namespaced name ending in
 /// one (`geo.round`) is reserved (`resolve::reserved`), so `alang migrate` refuses such an image
 /// up front (B1 spec §11). A fixed list rather than `alang_types::BUILTINS`, which gained these
-/// names over B1's, N4's and N6's tasks.
+/// names over B1's, N4's, N6's and N7a's tasks.
 const LATE_BUILTIN_TERMS: &[&str] = &[
     "sqrt",
     "floor",
@@ -277,6 +277,8 @@ const LATE_BUILTIN_TERMS: &[&str] = &[
     "tls-write",
     "tls-close",
     "tls-info",
+    "catch-fault",
+    "within",
 ];
 
 /// The current names of `kind` that are in `list`, sorted. A name in `list` has one segment, so

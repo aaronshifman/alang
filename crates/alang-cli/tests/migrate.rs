@@ -3,8 +3,9 @@
 //! `store.needs_rewrite`, by migrate too, before anything is written: their stored sources call
 //! builtins and std in the old order, and no migration rewrites them (S1 spec O-4). So most copy
 //! tests run on a current image; the pre-L1 ones on a format-5 image and the pre-N6 ones on a
-//! format-6 image. The late-builtin refusals (`refuse_late_builtins`) run on every migrate, and
-//! their images are current ones with names renamed in SQL.
+//! format-6 image, and the pre-N7a ones on a format-7 image. The late-builtin refusals
+//! (`refuse_late_builtins`) run on every migrate, and their images are current ones (or
+//! format-7 ones) with names renamed in SQL.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1291,6 +1292,64 @@ fn opening_an_image_from_before_y1_needs_migration() {
         before,
         "refusing writes nothing"
     );
+    migrate_ok(&old, &d.join("new.alang"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_names_that_are_now_catch_builtins() {
+    // N7a: `catch-fault` and `within` are now built-ins. So a top-level term with one of these
+    // names clashes, and a namespaced name ending in one (`geo.within`) is reserved. This alang
+    // refuses them both, so they are defined under other names and renamed in SQL.
+    let d = temp("catch-builtins");
+    let rename = |from: &str, to: &str, src: &str| {
+        format!(
+            "UPDATE names SET name = '{to}', source = '{src}' WHERE kind = 'term' AND name = '{from}';\n\
+             UPDATE members SET display_name = '{to}', source = '{src}' WHERE display_name = '{from}';\n"
+        )
+    };
+    let sql = [
+        rename("side", "catch-fault", "(def catch-fault 2)"),
+        rename("geo.withix", "geo.within", "(def geo.within 4)"),
+    ]
+    .concat();
+    // The format before N7a.
+    let old = old_image_with(&d, IMAGE_VERSION - 1, "(def geo.withix 4)", &sql);
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains(
+            "define term `catch-fault`, term `geo.within` (ends in `within`), \
+             which are now built-ins, or end in one"
+        ),
+        "{msg}"
+    );
+    assert!(!d.join("new.alang").exists(), "NEW doesn't exist");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn opening_an_image_from_before_n7a_needs_migration() {
+    let format = IMAGE_VERSION - 1;
+    let d = temp("pre-n7a-open");
+    let old = old_image_with(&d, format, "", "");
+    let before = std::fs::read(&old).unwrap();
+    let e = Codebase::open(&old)
+        .err()
+        .expect("an image from before N7a is refused");
+    assert_eq!(e.code, "store.needs_migration");
+    assert!(
+        e.message
+            .contains(&format!("format {format}, now {IMAGE_VERSION}")),
+        "{}",
+        e.message
+    );
+    assert_eq!(
+        std::fs::read(&old).unwrap(),
+        before,
+        "refusing writes nothing"
+    );
+    // An image from before N7a already has the tls prelude group, and migrates.
+    assert!(tls_group_rows(&old) > 0);
     migrate_ok(&old, &d.join("new.alang"));
     let _ = std::fs::remove_dir_all(&d);
 }

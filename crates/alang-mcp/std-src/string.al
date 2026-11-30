@@ -147,7 +147,7 @@
 ; each char from fstart on, left to right, so the cuts are the leftmost non-overlapping
 ; occurrences (while i < fstart, i is inside the separator just cut). Fields are substrings
 ; between char boundaries: no char lists to rebuild.
-(def internal.split-go (fn (s sc sw fstart i xs) (match xs
+(def internal.split-go : (-> String (List Char) Int Int Int (List Char) (! [exn] (List String))) (fn (s sc sw fstart i xs) (match xs
   ((Nil) (Cons (substring fstart i s) (Nil)))
   ((Cons c r) (let ((j (+ i (string-length (char->string c)))))
     (if (< i fstart)
@@ -235,7 +235,7 @@
                             false) false) false))))
 ; The byte offset (off, plus the bytes of xs before it) of the first place in xs that starts
 ; with the non-empty nd; the walk stops at the first match.
-(def internal.find-from (fn (nd off xs) (match xs ((Nil) (None))
+(def internal.find-from : (-> (List Char) Int (List Char) (! [] (Option Int))) (fn (nd off xs) (match xs ((Nil) (None))
   ((Cons x r) (if (internal.prefix? nd xs)
                   (Some off)
                   (internal.find-from nd (+ off (string-length (char->string x))) r))))))
@@ -287,7 +287,7 @@
 ; fstart, and cr says whether the char before i is \r. A line ends at \n and loses one \r
 ; before it (one byte, so the end stays a char boundary). At the end of s an unfinished line
 ; (fstart < i) is the last; a final \n, or s = "", leaves none, so it adds no empty line.
-(def internal.lines-go (fn (s fstart i cr xs) (match xs
+(def internal.lines-go : (-> String Int Int Bool (List Char) (! [exn] (List String))) (fn (s fstart i cr xs) (match xs
   ((Nil) (if (< fstart i) (Cons (substring fstart (if cr (- i 1) i) s) (Nil)) (Nil)))
   ((Cons c r) (let ((j (+ i (string-length (char->string c)))))
     (if (eq c #\newline)
@@ -370,3 +370,69 @@
 (def pad-left : (-> Int Char String (! [exn] String)) (fn (width c s)
   (string-append (from-chars (map (fn (_) c) (range (length (chars s)) width))) s)))
 
+; ---------------------------------------------------------------- extras: contains, pad-right, words, trim-start, trim-end
+
+(spec contains : (-> String String (! [exn] Bool))
+  (prop inside (fn (a n b) (contains n (string-append a (string-append n b)))))
+  (prop is-find (fn (s n) (eq (contains n s) (match (string-find n s) ((Some _) true) ((None) false)))))
+  (prop examples (fn () (if (contains "ll" "héllo") (if (contains "" "abc") (not (contains "abd" "abc")) false) false))))
+(def contains : (-> String String (! [exn] Bool)) (fn (needle s) (match (string-find needle s) ((Some _) true) ((None) false))))
+
+(spec pad-right : (-> Int Char String (! [exn] String))
+  (prop count (fn (s xs c) (let ((w (length xs)) (n (length (chars s))))
+    (eq (length (chars (pad-right w c s))) (if (< n w) w n)))))
+  (prop prefix (fn (s xs c) (starts-with s (pad-right (length xs) c s))))
+  (prop fill (fn (s xs c) (all (fn (d) (eq d c)) (drop (length (chars s)) (chars (pad-right (length xs) c s))))))
+  (prop wide-enough (fn (s n c) (if (<= n (length (chars s))) (eq (pad-right n c s) s) true)))
+  (prop example (fn () (eq (pad-right 4 #\. "ab") "ab.."))))
+; (range n width) has width - n elements when n < width, none otherwise, and cannot overflow.
+(def pad-right : (-> Int Char String (! [exn] String)) (fn (width c s)
+  (string-append s (from-chars (map (fn (_) c) (range (length (chars s)) width))))))
+
+; s with every is-space char made a plain space: a model for words.
+(def internal.spaces-to-space (fn (s) (from-chars (map (fn (c) (if (is-space c) #\space c)) (chars s)))))
+
+(spec words : (-> String (! [exn] (List String)))
+  (prop model (fn (s) (eq (words s) (filter (fn (w) (not (eq w ""))) (split " " (internal.spaces-to-space s))))))
+  (prop rejoin (fn (xs) (let ((ws (filter (fn (w) (not (eq w ""))) (map (fn (x) (internal.without #\space x)) xs))))
+    (eq (words (internal.spaced ws)) ws))))
+  (prop example (fn () (eq (words "  a\tb\n\nc ") (Cons "a" (Cons "b" (Cons "c" (Nil))))))))
+; One fold over the chars: cur is the current word's chars reversed, done the words so far
+; reversed; a space ends a non-empty word.
+(def words : (-> String (! [exn] (List String))) (fn (s)
+  (let ((flush (fn (cur done) (match cur ((Nil) done) ((Cons _ _) (Cons (from-chars (reverse cur)) done))))))
+    (match (fold (fn (st c) (match st ((Pair done cur)
+                   (if (is-space c) (Pair (flush cur done) (Nil)) (Pair done (Cons c cur))))))
+                 (Pair (Nil) (Nil)) (chars s))
+      ((Pair done cur) (reverse (flush cur done)))))))
+
+; cs without its leading is-space chars.
+(def internal.drop-spaces : (-> (List Char) (! [] (List Char))) (fn (cs) (match cs ((Nil) cs)
+  ((Cons c r) (if (is-space c) (internal.drop-spaces r) cs)))))
+
+(spec trim-start : (-> String (! [exn] String))
+  (prop with-end-is-trim (fn (s) (eq (trim-start (trim-end s)) (trim s))))
+  (prop suffix (fn (s) (ends-with (trim-start s) s)))
+  (prop no-leading-space (fn (s) (match (chars (trim-start s)) ((Nil) true) ((Cons c _) (not (is-space c))))))
+  (prop keeps-the-end (fn (s) (if (eq (trim s) "") true
+    (eq (trim-start (string-append s (internal.spaces))) (string-append (trim-start s) (internal.spaces))))))
+  (prop example (fn () (eq (trim-start " \ta b ") "a b "))))
+(def trim-start : (-> String (! [exn] String)) (fn (s) (from-chars (internal.drop-spaces (chars s)))))
+
+(spec trim-end : (-> String (! [exn] String))
+  (prop with-start-is-trim (fn (s) (eq (trim-end (trim-start s)) (trim s))))
+  (prop prefix (fn (s) (starts-with (trim-end s) s)))
+  (prop no-trailing-space (fn (s) (match (reverse (chars (trim-end s))) ((Nil) true) ((Cons c _) (not (is-space c))))))
+  (prop keeps-the-start (fn (s) (if (eq (trim s) "") true
+    (eq (trim-end (string-append (internal.spaces) s)) (string-append (internal.spaces) (trim-end s))))))
+  (prop example (fn () (eq (trim-end " a b \n") " a b"))))
+(def trim-end : (-> String (! [exn] String)) (fn (s) (from-chars (reverse (internal.drop-spaces (reverse (chars s)))))))
+; trim-start's and trim-end's walk is internal.drop-spaces; the gate also mutates it under this
+; law (LAW_TARGETS). t starts and ends with a char trim keeps.
+(law trims-drop-only-spaces (fn (a s b) (let ((t (string-append (char->string (internal.solid a))
+                                                 (string-append s (char->string (internal.solid b))))))
+  (if (eq (trim-start (string-append (internal.spaces) (string-append " " t))) t)
+      (if (eq (trim-end (string-append t (string-append " " (internal.spaces)))) t)
+          (if (eq (trim-start t) t) (eq (trim-end t) t) false)
+          false)
+      false))))

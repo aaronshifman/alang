@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @ccd239db70392409e86a4c4f087020edc90162ef3e8169133c0b09b4f4eb84cd.0
+## #1 2026-11-25T00:00:00Z @4d4858b328bf416eec9b04a7e903d790b92ed30a753e5b5f400456bf38a24b36.0
 io-shell: read-file, then std.string.lines on the text. Lines split on \n with one trailing \r dropped from each (so \r\n files work), and a final \n adds no empty line. Errors are read-file's IoError, unchanged ((Err (IsDirectory)) for a directory, (Err (NotFound)) for a missing file, (Err (Other "invalid utf-8")) for content that is not UTF-8). Linear in the file size (lines walks byte offsets): about 100 kB fit in eval's default budget of 10000000 steps.

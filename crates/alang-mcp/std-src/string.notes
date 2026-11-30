@@ -14,7 +14,7 @@ total: pairs maps a list of two or more strings to one of ceil(n/2) < n.
 (split sep s) cuts at every non-overlapping occurrence of sep, left to right, and keeps empty fields: (split "," "a,,b") is ("a" "" "b"), (split "," "") is (""), (split "aa" "aaa") is ("" "a"). sep "" gives (Cons s (Nil)). (join sep (split sep s)) is s for every s and sep. Its row has exn only because it uses chars; it never fails.
 
 == string.string-find
-Returns a byte offset (like string-length, string-char-at and substring), not a char index: (string-find "l" "héllo") is (Some 3). The offset is always a char boundary, so (substring i (+ i (string-length needle)) s) is safe.
+Returns a byte offset (like string-length, string-char-at and substring), not a char index: (string-find "l" "héllo") is (Some 3). The offset is always a char boundary, so (substring i (+ i (string-length needle)) s) is safe. Other languages call this index-of: (string-find needle s).
 
 == string.lines
 Splits on \n and drops one trailing \r from each line (so \r\n files work). A final \n adds no empty line: (lines "a\n") is ("a"), (lines "") is Nil, (lines "\n") is (""). (lines (unlines xs)) is xs when no element contains \n or ends with \r.
@@ -24,3 +24,18 @@ Accepts exactly: an optional -, then one or more ASCII digits 0-9 (leading zeros
 
 == string.pad-left
 Width is counted in chars, not bytes: (pad-left 3 #\0 "é") is "00é". A string already at least width chars long is returned unchanged.
+
+== string.contains
+(contains needle s): whether needle occurs in s; "" occurs in every string. (string-find needle s) gives where. Its row has exn only because it uses chars; it never fails.
+
+== string.pad-right
+Width is counted in chars, not bytes: (pad-right 3 #\. "é") is "é..". A string already at least width chars long is returned unchanged.
+
+== string.words
+The non-empty runs of non-is-space chars, in order: (words "  a\tb\n") is ("a" "b"). is-space chars: space \t \n \r VT FF.
+
+== string.trim-start
+s without its leading is-space chars (space \t \n \r VT FF); trim drops both ends.
+
+== string.trim-end
+s without its trailing is-space chars (space \t \n \r VT FF); trim drops both ends.

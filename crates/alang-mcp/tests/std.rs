@@ -347,6 +347,10 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "string.string-find-is-first-boundary",
         "string.internal.find-from",
     ),
+    (
+        "string.trims-drop-only-spaces",
+        "string.internal.drop-spaces",
+    ),
     ("task.first-of-shortest-wins", "task.internal.race-all"),
     ("task.par-map-keeps-input-order", "task.internal.drain"),
     ("task.worker-pool-runs-n-workers", "task.internal.start"),
@@ -477,6 +481,18 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "(internal.concat (intersperse sep parts)): no literal, condition or operator, and every \
          variable or argument swap changes its type; the work is internal.concat and \
          internal.pairs, mutated through join-is-model (LAW_TARGETS)",
+    ),
+    (
+        "string.trim-end",
+        "(from-chars (reverse (internal.drop-spaces (reverse (chars s))))): no literal, condition \
+         or operator, and no other argument to swap in; the walk is internal.drop-spaces, \
+         mutated through trims-drop-only-spaces (LAW_TARGETS)",
+    ),
+    (
+        "string.trim-start",
+        "(from-chars (internal.drop-spaces (chars s))): no literal, condition or operator, and no \
+         other argument to swap in; the walk is internal.drop-spaces, mutated through \
+         trims-drop-only-spaces (LAW_TARGETS)",
     ),
     (
         "task.first-of",
@@ -1599,6 +1615,8 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("string.string-find", "subject-last", "needle s"),
     ("string.repeat", "subject-last", "n s"),
     ("string.pad-left", "subject-last", "width c s"),
+    ("string.contains", "subject-last", "needle s"),
+    ("string.pad-right", "subject-last", "width c s"),
     ("task.worker-pool", "already compliant", "n f in out"),
     ("task.par-map", "already compliant", "n f xs"),
     (
@@ -1832,8 +1850,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // and std.http's internal scheme (with its spec), the Scheme type, scheme-name,
         // scheme-text?, parts, url-of, default-port, origin (with its spec), rfc-3986 and dial,
         // less internal.key;
-        // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its balanced join 5: 3
-        // terms, 1 law and 1 assumption).
+        // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string extras and
+        // balanced join 34: 10 terms, 21 spec props, 2 laws and 1 assumption).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1842,7 +1860,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 944, 0, 1, 0),
+            (1, 973, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");

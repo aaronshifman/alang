@@ -1,0 +1,2 @@
+(namespace queue)
+(spec push-front : (forall (a) (-> a (Queue a) (! [] (Queue a)))) (prop in-place (fn (q x) (match (parts q) ((Pair f r) (if (within (+ (length f) 1) (length r)) (eq (parts (push-front x q)) (Pair (Cons x f) r)) true))))) (prop model (fn (xs x) (eq (queue-to-list (push-front x (queue-from-list xs))) (Cons x xs)))) (prop valid (fn (q x) (valid (push-front x q)))) (prop valid-after-pushes (fn (q xs) (valid (fold (fn (p x) (push-front x p)) q xs)))))

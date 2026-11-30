@@ -461,6 +461,8 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("map.map-update-keeps-stored-key", "map.map-update"),
     ("path.parts-examples", "path.internal.drop-empty"),
     ("path.parts-examples", "path.internal.rev-parts"),
+    ("queue.agrees-with-a-list", "queue.internal.check"),
+    ("queue.agrees-with-a-list", "queue.internal.halves"),
     ("string.join-is-model", "string.internal.concat"),
     ("string.join-is-model", "string.internal.pairs"),
     ("string.lines-is-model", "string.internal.lines-go"),
@@ -1079,7 +1081,7 @@ fn the_version_is_the_manifest_version() {
 
 /// Map and Set are opaque, generated through their from-list and compared through their
 /// to-list (L1 spec §7); so is std.random's Gen, generated through random-from-seed and compared
-/// through its state (N5a A18).
+/// through its state, and std.queue's Queue, through queue-from-list and queue-to-list (N5a A18).
 #[test]
 fn std_opaque_types_are_opaque() {
     let env = image().env().unwrap();
@@ -1098,6 +1100,11 @@ fn std_opaque_types_are_opaque() {
             "lib.std.random.Gen",
             "lib.std.random.random-from-seed",
             "lib.std.random.internal.state",
+        ),
+        (
+            "lib.std.queue.Queue",
+            "lib.std.queue.queue-from-list",
+            "lib.std.queue.queue-to-list",
         ),
     ] {
         let d = env.data(t).unwrap_or_else(|| panic!("no {t}"));
@@ -1155,6 +1162,40 @@ fn the_s7_examples_are_equal() {
     }
 }
 
+/// S7 for queues (N5a A18): queues with the same elements built differently are equal, compare
+/// as 0, hash alike and show alike. The first pair is the plan's (both end up as front (1), back
+/// (2)); in the second, the pushes leave front (1) and back (3 2) while queue-from-list splits
+/// into front (1 2) and back (3), so the stored lists differ.
+#[test]
+fn the_queue_s7_examples_are_equal() {
+    let c = image();
+    let run = |e: &str| {
+        eval_in(
+            &c,
+            &format!("(use std.list) (use std.queue) {e}"),
+            &Config::default(),
+        )
+    };
+    for (a, b, shown) in [
+        (
+            "(push-front 1 (queue-from-list (Cons 2 (Nil))))",
+            "(push-back 2 (queue-from-list (Cons 1 (Nil))))",
+            "(queue-from-list (Cons 1 (Cons 2 (Nil))))",
+        ),
+        (
+            "(push-back 3 (push-back 2 (queue-from-list (Cons 1 (Nil)))))",
+            "(queue-from-list (Cons 1 (Cons 2 (Cons 3 (Nil)))))",
+            "(queue-from-list (Cons 1 (Cons 2 (Cons 3 (Nil)))))",
+        ),
+    ] {
+        assert_eq!(run(&format!("(eq {a} {b})")), "true", "{a}");
+        assert_eq!(run(&format!("(compare {a} {b})")), "0", "{a}");
+        assert_eq!(run(&format!("(eq (hash {a}) (hash {b}))")), "true", "{a}");
+        assert_eq!(run(&format!("(show {a})")), format!("{shown:?}"), "{a}");
+        assert_eq!(run(&format!("(show {b})")), format!("{shown:?}"), "{b}");
+    }
+}
+
 #[test]
 fn every_property_passes() {
     big_stack(|| {
@@ -1173,6 +1214,7 @@ fn every_property_passes() {
             "lib.std.map.Map/round-trip",
             "lib.std.set.Set/round-trip",
             "lib.std.random.Gen/round-trip",
+            "lib.std.queue.Queue/round-trip",
         ] {
             assert!(props.iter().any(|p| p == law), "no `{law}`: {props:?}");
         }
@@ -1822,6 +1864,8 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("option.option-or", "exempt", "o p"),
     ("option.unwrap-or", "subject-last", "d o"),
     ("path.path-join", "exempt", "a b"),
+    ("queue.push-front", "subject-last", "x q"),
+    ("queue.push-back", "subject-last", "x q"),
     ("random.random-int", "subject-last", "lo hi g"),
     ("random.random-shuffle", "subject-last", "xs g"),
     ("random.random-choose", "subject-last", "xs g"),
@@ -2082,7 +2126,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 73: 15
         // terms and 58 spec props; std.bytes 85: 29 terms, 52 spec props, 1 law and 3
         // assumptions; std.random 71: 2 types, 21 terms, 44 spec props, 2 laws and 2
-        // assumptions).
+        // assumptions; std.queue 68: 2 types, 22 terms, 41 spec props and 3 laws).
         assert_eq!(
             (
                 u.changed.len(),
@@ -2091,7 +2135,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1205, 0, 1, 0),
+            (1, 1273, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -2222,5 +2266,52 @@ fn bytes_encodings_handle_64_kib() {
             start.elapsed()
         });
         eprintln!("bytes: 64 KiB through {enc} then {dec} in {t:?} (eval only)");
+    }
+}
+
+/// The two workloads of `queue_operations_are_amortised_constant`, and what each evaluates to.
+/// The first checks that the pops come out in push order; the second that the last 1,000 pushes
+/// are what is left, newest at the front.
+const QUEUE_WORKLOADS: [(&str, &str, &str); 2] = [
+    (
+        "40,000 push-back then 40,000 pop-front",
+        "(use std.list) (use std.queue) \
+         (let ((q (fold (fn (q x) (push-back x q)) queue-empty (range 0 40000)))) \
+           (match (fold (fn (acc _) (match acc ((Pair next p) (match (pop-front p) \
+                    ((None) acc) \
+                    ((Some (Pair x p2)) (Pair (if (eq x next) (+ next 1) next) p2)))))) \
+                  (Pair 0 q) (range 0 40000)) \
+             ((Pair next p) (Pair next (queue-size p)))))",
+        "(Pair 40000 0)",
+    ),
+    (
+        "50,000 alternating push-front and pop-back on 1,000 elements",
+        "(use std.list) (use std.queue) \
+         (let ((q (fold (fn (q i) (if (eq (% i 2) 0) (push-front (+ 1000 (/ i 2)) q) \
+                                    (match (pop-back q) ((None) q) ((Some (Pair _ p)) p)))) \
+                        (queue-from-list (range 0 1000)) (range 0 50000)))) \
+           (eq (queue-to-list q) (reverse (range 25000 26000))))",
+        "true",
+    ),
+];
+
+/// std.queue is O(1) amortised (N5a Task 7): pushes at the back then as many pops at the front,
+/// and 50,000 alternating pushes at the front and pops at the back of a 1,000-element queue (a
+/// rebalance every few hundred operations), each in one eval under the default eval budget. A
+/// deque that rebalanced on every operation, or a list with appends at its end, needs O(n) steps
+/// an operation and runs out of the budget. The first workload takes about 216 steps per element
+/// (8.64M of the 10M at 40,000; 100,000 would take about 21.6M): about 29 steps an element for
+/// each `fold` over `range`, and about 80 for each queue operation with its callback, rebalances
+/// included. The second takes about 5.8M.
+#[test]
+fn queue_operations_are_amortised_constant() {
+    for (what, expr, want) in QUEUE_WORKLOADS {
+        let t = big_stack(move || {
+            let c = image();
+            let start = std::time::Instant::now();
+            assert_eq!(eval_in(&c, expr, &Config::default()), want, "{what}");
+            start.elapsed()
+        });
+        eprintln!("queue: {what} in {t:?} (eval only)");
     }
 }

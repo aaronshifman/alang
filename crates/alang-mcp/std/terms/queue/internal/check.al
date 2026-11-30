@@ -1,0 +1,2 @@
+(namespace queue.internal)
+(def check : (forall (a) (-> Int (List a) Int (List a) (! [] (Queue a)))) (fn (lf f lr r) (if (> lf (+ (* 3 lr) 1)) (match (halves (+ lf lr) 0 f (Nil)) ((Pair k (Pair a rest)) (QueueOf k (rev-onto a (Nil)) (- (+ lf lr) k) (append r (rev-onto rest (Nil)))))) (if (> lr (+ (* 3 lf) 1)) (match (halves (+ lf lr) 0 r (Nil)) ((Pair k (Pair a rest)) (QueueOf (- (+ lf lr) k) (append f (rev-onto rest (Nil))) k (rev-onto a (Nil))))) (QueueOf lf f lr r)))))

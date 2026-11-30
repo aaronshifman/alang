@@ -1,0 +1,14 @@
+== queue.Queue
+A double-ended queue (Okasaki's banker's deque, c = 3): push and pop at either end and queue-size in O(1) amortised, for single-threaded use. Pushing onto or popping from an old version of a queue again can repeat a rebalance (O(n)), since nothing is lazy. Opaque: build one with queue-empty, queue-from-list and the pushes. `eq`, `compare`, `hash` and `show` see queue-to-list, so queues with the same elements in the same order are equal however they were built, and a queue shows as `(queue-from-list …)`, which rebuilds it. Subject last: `(push-back x q)`; to fold pushes over a list, `(fold (fn (q x) (push-back x q)) q xs)`.
+
+== queue.pop-front
+(Some (Pair x rest)): x is the front element and rest the queue without it; (None) for an empty queue.
+
+== queue.pop-back
+(Some (Pair x rest)): x is the back (last) element and rest the queue without it; (None) for an empty queue.
+
+== queue.queue-from-list
+The head of the list is the front. O(n).
+
+== queue.queue-to-list
+Front to back. O(n).

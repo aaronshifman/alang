@@ -450,6 +450,21 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Std properties allowed a `check.vacuous` warning, relative to `lib.std.`, with the reason
+/// (N5a A4). Any other std property with one fails `every_property_passes`.
+const VACUOUS_OK: &[(&str, &str)] = &[
+    (
+        "net.reader/no-conn-without-io",
+        "a Conn cannot be generated or made without io, so the spec's one prop is a placeholder \
+         example; reader is tested against real sockets (tests/std_net.rs)",
+    ),
+    (
+        "net.reader-rest/no-reader-without-io",
+        "no Reader can be made in a property (it holds a Conn), so the spec's one prop is a \
+         placeholder example; reader-rest is tested against real sockets (tests/std_net.rs)",
+    ),
+];
+
 fn dir(sub: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(sub)
 }
@@ -965,6 +980,21 @@ fn every_property_passes() {
             })
             .collect();
         assert!(bad.is_empty(), "{bad:#?}");
+        let vacuous: Vec<String> = rs
+            .iter()
+            .flat_map(|r| {
+                r.warnings
+                    .iter()
+                    .filter(|w| w.code == "check.vacuous")
+                    .map(move |w| format!("{}: {}", r.property, w.message))
+            })
+            .filter(|m| {
+                !VACUOUS_OK
+                    .iter()
+                    .any(|(p, _)| m.starts_with(&format!("lib.std.{p}:")))
+            })
+            .collect();
+        assert!(vacuous.is_empty(), "{vacuous:#?}");
         let ran: BTreeSet<&str> = rs.iter().map(|r| r.property.as_str()).collect();
         for p in &props {
             assert!(ran.contains(p.as_str()), "`{p}` was not checked");

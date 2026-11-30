@@ -1,2 +1,0 @@
-(namespace float.internal)
-(spec fabs : (-> Float (! [] Float)) (prop examples (fn () (if (eq (fabs -2.5) 2.5) (if (eq (fabs 3.0) 3.0) (if (eq (fabs -0.0) 0.0) (if (eq (fabs 0.0) 0.0) (eq (fabs #-inf) #inf) false) false) false) false))) (prop non-negative (fn (x) (if (is-nan x) (is-nan (fabs x)) (<=. 0.0 (fabs x))))) (prop one-of (fn (x) (let ((a (fabs x))) (if (eq a x) true (eq a (-. 0.0 x)))))))

@@ -147,13 +147,13 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "lib.std.float.approx-eq/body/fn-body/else/then/bind[0]/arg[0]",
         "- (-. x y)\n+ (-. y x)",
         "equivalent: only finite, distinct x and y reach it, and for them IEEE subtraction is \
-         exactly antisymmetric (y - x is -(x - y), the rounding is symmetric); internal.fabs \
+         exactly antisymmetric (y - x is -(x - y), the rounding is symmetric); float-abs \
          drops the sign",
     ),
     (
         "float.approx-eq",
         "lib.std.float.approx-eq/body/fn-body/else/then/let-body/else/arg[1]/arg[1]",
-        "- (lib.std.float.float-max (lib.std.float.internal.fabs x) (lib.std.float.internal.fabs y))\n+ (lib.std.float.float-max (lib.std.float.internal.fabs y) (lib.std.float.internal.fabs x))",
+        "- (lib.std.float.float-max (lib.std.float.float-abs x) (lib.std.float.float-abs y))\n+ (lib.std.float.float-max (lib.std.float.float-abs y) (lib.std.float.float-abs x))",
         "equivalent: float-max is commutative, NaNs and signed zeros included (its spec)",
     ),
     (
@@ -185,7 +185,7 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     (
         "float.round-to",
         "lib.std.float.round-to/body/fn-body/then/else/let-body/else/let-body/cond",
-        "- (<. (lib.std.float.internal.fabs y) lib.std.float.internal.whole-from)\n+ (<=. (lib.std.float.internal.fabs y) lib.std.float.internal.whole-from)",
+        "- (<. (lib.std.float.float-abs y) lib.std.float.internal.whole-from)\n+ (<=. (lib.std.float.float-abs y) lib.std.float.internal.whole-from)",
         "equivalent: the arms differ only when x / 10^m rounds to exactly ±2^52 (m = -digits), \
          where the mutant gives (round y) * 10^m = 2^52 * 10^m instead of x. For each m at most \
          one double x has that quotient, and 2^52 * 10^m rounds back to it; from m = 293, \

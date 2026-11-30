@@ -6,14 +6,6 @@
 
 ; ---------------------------------------------------------------- internals
 
-; |x|, with |-0.0| = 0.0 and |NaN| = NaN.
-(spec internal.fabs : (-> Float (! [] Float))
-  (prop non-negative (fn (x) (if (is-nan x) (is-nan (internal.fabs x)) (<=. 0.0 (internal.fabs x)))))
-  (prop one-of (fn (x) (let ((a (internal.fabs x))) (if (eq a x) true (eq a (-. 0.0 x))))))
-  (prop examples (fn () (if (eq (internal.fabs -2.5) 2.5) (if (eq (internal.fabs 3.0) 3.0)
-    (if (eq (internal.fabs -0.0) 0.0) (if (eq (internal.fabs 0.0) 0.0) (eq (internal.fabs #-inf) #inf) false) false) false) false))))
-(def internal.fabs : (-> Float (! [] Float)) (fn (x) (if (<=. x 0.0) (-. 0.0 x) x)))   ; 0.0 - -0.0 is 0.0
-
 ; Numeric equality, the model the properties compare with: -0.0 = 0.0, NaN equals nothing (eq
 ; tells the zeros apart and has NaN = NaN). The implementations write it out: as a call, the
 ; argument swap of a symmetric test is a mutant no property can kill.
@@ -21,9 +13,17 @@
 ; 2^52: from here on every double is a whole number, so rounding changes nothing.
 (def internal.whole-from : Float 4503599627370496.0)
 ; A finite t mapped into [0, 1]: |t| / (1 + |t|), so a generated t is a usable lerp parameter.
-(def internal.to-unit : (-> Float (! [] Float)) (fn (t) (let ((a (internal.fabs t))) (/. a (+. 1.0 a)))))
+(def internal.to-unit : (-> Float (! [] Float)) (fn (t) (let ((a (float-abs t))) (/. a (+. 1.0 a)))))
 
-; ---------------------------------------------------------------- min, max, clamp, sign
+; ---------------------------------------------------------------- abs, min, max, clamp, sign
+
+; |x|, with |-0.0| = 0.0 and |NaN| = NaN.
+(spec float-abs : (-> Float (! [] Float))
+  (prop non-negative (fn (x) (if (is-nan x) (is-nan (float-abs x)) (<=. 0.0 (float-abs x)))))
+  (prop one-of (fn (x) (let ((a (float-abs x))) (if (eq a x) true (eq a (-. 0.0 x))))))
+  (prop examples (fn () (if (eq (float-abs -2.5) 2.5) (if (eq (float-abs 3.0) 3.0)
+    (if (eq (float-abs -0.0) 0.0) (if (eq (float-abs 0.0) 0.0) (eq (float-abs #-inf) #inf) false) false) false) false))))
+(def float-abs : (-> Float (! [] Float)) (fn (x) (if (<=. x 0.0) (-. 0.0 x) x)))   ; 0.0 - -0.0 is 0.0
 
 (spec float-min : (-> Float Float (! [] Float))
   (prop nan-left (fn (y) (is-nan (float-min #nan y))))
@@ -68,7 +68,7 @@
   (prop cases (fn (x) (if (is-nan x) (is-nan (float-sign x))
     (let ((s (float-sign x))) (if (<. 0.0 x) (eq s 1.0) (if (<. x 0.0) (eq s -1.0) (eq s x)))))))
   (prop magnitude (fn (x) (if (if (is-nan x) true (is-infinite x)) true
-    (internal.same (*. (float-sign x) (internal.fabs x)) x)))))
+    (internal.same (*. (float-sign x) (float-abs x)) x)))))
 (def float-sign : (-> Float (! [] Float)) (fn (x) (if (<. 0.0 x) 1.0 (if (<. x 0.0) -1.0 x))))
 
 ; ---------------------------------------------------------------- lerp, approx-eq, round-to
@@ -78,7 +78,7 @@
   (prop at-one (fn (a b) (eq (lerp a b 1.0) b)))
   (prop within (fn (a b t0) (if (if (is-finite a) (if (is-finite b) (is-finite t0) false) false)
     (let ((t (internal.to-unit t0)) (lo (float-min a b)) (hi (float-max a b))
-          (tol (*. 4.0 (*. float-epsilon (+. (internal.fabs a) (internal.fabs b))))))
+          (tol (*. 4.0 (*. float-epsilon (+. (float-abs a) (float-abs b))))))
       (let ((r (lerp a b t))) (if (<=. (-. lo tol) r) (<=. r (+. hi tol)) false)))
     true)))
   (prop midpoint (fn () (if (eq (lerp 2.0 4.0 0.5) 3.0) (if (eq (lerp 2.0 4.0 0.25) 2.5) (eq (lerp 4.0 2.0 0.25) 3.5) false) false)))
@@ -102,7 +102,7 @@
   ; Widening both tolerances keeps a pair approx-equal. t + |t| is 2t for t >= 0 and 0 for a
   ; finite t < 0, never less than t, so a generated tolerance widens without a second input.
   (prop monotone (fn (rel abs x y) (if (approx-eq rel abs x y)
-    (approx-eq (+. rel (internal.fabs rel)) (+. abs (internal.fabs abs)) x y) true)))
+    (approx-eq (+. rel (float-abs rel)) (+. abs (float-abs abs)) x y) true)))
   (prop examples (fn () (if (approx-eq 0.0 0.1 1.0 1.05) (if (not (approx-eq 0.0 0.01 1.0 1.05))
     (if (approx-eq 1.0e-9 0.0 1.0e10 (+. 1.0e10 1.0)) (if (not (approx-eq 1.0e-12 0.0 1.0e10 (+. 1.0e10 1.0)))
     (if (approx-eq 0.0 0.0 #inf #inf) (if (not (approx-eq 1.0 1.0 #inf #-inf)) (not (approx-eq 0.0 1.0 1.7976931348623157e308 #inf)) false) false) false) false) false) false)))
@@ -113,17 +113,17 @@
 (def approx-eq : (-> Float Float Float Float (! [] Bool)) (fn (rel abs x y)
   (if (if (<=. x y) (<=. y x) false) true
     (if (if (is-finite x) (is-finite y) false)
-      (let ((d (internal.fabs (-. x y))))
-        (if (<=. d abs) true (<=. d (*. rel (float-max (internal.fabs x) (internal.fabs y))))))
+      (let ((d (float-abs (-. x y))))
+        (if (<=. d abs) true (<=. d (*. rel (float-max (float-abs x) (float-abs y))))))
       false))))
 
 (spec round-to : (-> Int Float (! [] Float))
   (prop non-finite (fn (n x) (if (is-finite x) true (eq (round-to n x) x))))
   (prop stays-finite (fn (n x) (if (is-finite x) (is-finite (round-to n x)) true)))
   (prop zero-digits (fn (x) (eq (round-to 0 x) (round x))))
-  (prop close (fn (k x) (let ((d (- (bit-and k 15) 7))) (if (if (is-finite x) (<. (internal.fabs x) 1.0e15) false)
-    (<=. (internal.fabs (-. (round-to d x) x))
-         (+. (*. 0.5 (powf 10.0 (int->float (- 0 d)))) (*. 4.0 (*. float-epsilon (internal.fabs x)))))
+  (prop close (fn (k x) (let ((d (- (bit-and k 15) 7))) (if (if (is-finite x) (<. (float-abs x) 1.0e15) false)
+    (<=. (float-abs (-. (round-to d x) x))
+         (+. (*. 0.5 (powf 10.0 (int->float (- 0 d)))) (*. 4.0 (*. float-epsilon (float-abs x)))))
     true))))
   (prop examples (fn () (all (fn (p) (match p ((Pair (Pair n x) want) (eq (round-to n x) want))))
     (Cons (Pair (Pair 2 3.14159) 3.14) (Cons (Pair (Pair 1 2.25) 2.3) (Cons (Pair (Pair -2 1250.0) 1300.0)
@@ -148,10 +148,10 @@
 (def round-to : (-> Int Float (! [] Float)) (fn (digits x) (if (is-finite x)
   (if (>= digits 0)
     (let ((k (powf 10.0 (int->float digits)))) (let ((y (*. x k)))
-      (if (<. (internal.fabs y) internal.whole-from) (/. (round y) k) x)))
+      (if (<. (float-abs y) internal.whole-from) (/. (round y) k) x)))
     (let ((k (powf 10.0 (-. 0.0 (int->float digits)))))
       (if (is-infinite k) (*. 0.0 x) (let ((y (/. x k)))
-        (if (<. (internal.fabs y) internal.whole-from) (let ((r (*. (round y) k))) (if (is-finite r) r x)) x)))))
+        (if (<. (float-abs y) internal.whole-from) (let ((r (*. (round y) k))) (if (is-finite r) r x)) x)))))
   x)))
 
 ; ---------------------------------------------------------------- parsing
@@ -176,7 +176,7 @@
 
 (spec float-pi : Float
   (prop value (fn () (eq float-pi 3.141592653589793)))
-  (prop sin (fn () (<. (internal.fabs (sin float-pi)) 1.0e-15))))
+  (prop sin (fn () (<. (float-abs (sin float-pi)) 1.0e-15))))
 (def float-pi : Float 3.141592653589793)
 
 (spec float-e : Float

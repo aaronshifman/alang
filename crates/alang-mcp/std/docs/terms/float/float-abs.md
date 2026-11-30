@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @fedaac087757f418bcb38350e2e12e9f07f838f41cd560bc6e0d23cb290f1c02.0
+|x|: (float-abs -2.5) is 2.5, (float-abs -0.0) is 0.0 (not -0.0), (float-abs #-inf) is #inf, and NaN stays NaN. The hand-written (if (<. x 0.0) (-. 0.0 x) x) gets -0.0 wrong: -0.0 < 0.0 is false, so it returns -0.0 unchanged, which eq tells from 0.0 (and 1/x is -inf). float-abs tests (<=. x 0.0) instead, and 0.0 - -0.0 is 0.0.

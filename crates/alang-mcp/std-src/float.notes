@@ -1,3 +1,6 @@
+== float.float-abs
+|x|: (float-abs -2.5) is 2.5, (float-abs -0.0) is 0.0 (not -0.0), (float-abs #-inf) is #inf, and NaN stays NaN. The hand-written (if (<. x 0.0) (-. 0.0 x) x) gets -0.0 wrong: -0.0 < 0.0 is false, so it returns -0.0 unchanged, which eq tells from 0.0 (and 1/x is -inf). float-abs tests (<=. x 0.0) instead, and 0.0 - -0.0 is 0.0.
+
 == float.float-min
 NaN if either argument is NaN; otherwise the smaller, with -0.0 < 0.0 (IEEE-754-2019 minimum): (float-min 0.0 -0.0) is -0.0. Commutative, NaNs and zeros included.
 
@@ -8,7 +11,7 @@ NaN if either argument is NaN; otherwise the larger, with -0.0 < 0.0 (IEEE-754-2
 (float-clamp lo hi x) is (float-max lo (float-min x hi)): x limited to [lo, hi]. A NaN argument gives NaN; crossed bounds (hi < lo) give lo.
 
 == float.float-sign
-1.0 for a positive x, -1.0 for a negative one, and x itself for 0.0, -0.0 and NaN.
+1.0 for a positive x, -1.0 for a negative one, and x itself for 0.0, -0.0 and NaN. For finite x, (*. (float-sign x) (float-abs x)) is numerically x.
 
 == float.approx-eq
 (approx-eq rel abs x y): |x - y| <= max(abs, rel * max(|x|, |y|)). Numerically equal values (±inf, and 0.0 with -0.0, included) are approx-equal whatever the tolerances; NaN never is, and an infinity is never approx-equal to a finite value. Use (approx-eq 1.0e-9 0.0 x y) for a relative test, (approx-eq 0.0 1.0e-12 x y) for an absolute one. A pure relative test never accepts a value near 0.0 ((approx-eq 1.0e-9 0.0 1.0e-20 0.0) is false); when either side may be zero give both: (approx-eq 1.0e-9 1.0e-12 x y). A NaN or negative tolerance adds nothing (only the other one counts). When x - y overflows (finite values of opposite signs near the largest double) the difference is inf, so the test can misjudge such a pair.

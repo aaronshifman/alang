@@ -37,6 +37,7 @@ const ASSUMPTIONS: &[&str] = &[
     "http.internal.run",
     "int.gcd",
     "int.internal.pow-up",
+    "json.internal.quote-go",
     "list.internal.merge",
     "list.internal.merge-sort",
     "list.range",
@@ -356,6 +357,37 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: min is commutative (it returns one argument, at most both; its spec)",
     ),
     (
+        "json.internal.quote-go",
+        "lib.std.json.internal.quote-go/body/fn-body/else/let-body/cond/arg[1]",
+        "- 92\n+ 93",
+        "equivalent: a fast path only. esc returns none for every char code above 92 (its spec's \
+         plain prop), so skipping the esc call there or not gives the same pieces; quote-go then \
+         takes the None arm, which continues the run as the fast path does",
+    ),
+    (
+        "json.internal.quote-go",
+        "lib.std.json.internal.quote-go/body/fn-body/else/let-body/cond/arg[1]",
+        "- 92\n+ 4611686018427387903",
+        "equivalent: a fast path only. esc returns none for every char code above 92 (its spec's \
+         plain prop), so skipping the esc call there or not gives the same pieces; quote-go then \
+         takes the None arm, which continues the run as the fast path does",
+    ),
+    (
+        "json.internal.quote-go",
+        "lib.std.json.internal.quote-go/body/fn-body/then/arg[0]/arg[0]/arg[1]",
+        "- n\n+ i",
+        "equivalent: i starts at 0 and grows by 1, and the recursion stops at the first i >= n, \
+         so i = n here",
+    ),
+    (
+        "json.internal.quote-go",
+        "lib.std.json.internal.quote-go/body/fn-body/else/let-body",
+        "- (if (> c 92) (lib.std.json.internal.quote-go s b n close start (+ i 1) acc) (match (lib.std.json.internal.esc c) ((Some t) (lib.std.json.internal.quote-go s b n close (+ i 1) (+ i 1) (lib.std.list.Cons t (lib.std.list.Cons (substring start i s) acc)))) ((None) (lib.std.json.internal.quote-go s b n close start (+ i 1) acc))))\n+ (if false (lib.std.json.internal.quote-go s b n close start (+ i 1) acc) (match (lib.std.json.internal.esc c) ((Some t) (lib.std.json.internal.quote-go s b n close (+ i 1) (+ i 1) (lib.std.list.Cons t (lib.std.list.Cons (substring start i s) acc)))) ((None) (lib.std.json.internal.quote-go s b n close start (+ i 1) acc))))",
+        "equivalent: a fast path only. esc returns none for every char code above 92 (its spec's \
+         plain prop), so skipping the esc call there or not gives the same pieces; quote-go then \
+         takes the None arm, which continues the run as the fast path does",
+    ),
+    (
         "list.chunks",
         "lib.std.list.chunks/body/fn-body/arg[0]/cond",
         "- (< n 1)\n+ (<= n 1)",
@@ -541,6 +573,18 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.urls-agree", "http.internal.split-target"),
     ("http.internal.urls-agree", "http.internal.target"),
     ("int.pow-is-repeated-multiplication", "int.internal.pow-up"),
+    ("json.bad-path-composes", "json.internal.bad-arr"),
+    ("json.bad-path-composes", "json.internal.bad-obj"),
+    ("json.pretty-is-model", "json.internal.pretty"),
+    ("json.pretty-is-model", "json.internal.pretty-arr"),
+    ("json.pretty-is-model", "json.internal.pretty-kv"),
+    ("json.pretty-is-model", "json.internal.pretty-obj"),
+    ("json.print-is-model", "json.internal.emit"),
+    ("json.print-is-model", "json.internal.emit-arr"),
+    ("json.print-is-model", "json.internal.emit-kv"),
+    ("json.print-is-model", "json.internal.emit-obj"),
+    ("json.quote-is-model", "json.internal.quote-go"),
+    ("json.quote-is-model", "json.internal.quoted"),
     ("list.chunks-are-sized", "list.internal.chunks-go"),
     (
         "list.enumerate-is-zip-range",
@@ -2038,6 +2082,9 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("int.clamp", "subject-last", "lo hi x"),
     ("int.pow", "exempt", "b n"),
     ("int.gcd", "exempt", "a b"),
+    ("json.json-get", "subject-last", "key j"),
+    ("json.json-at", "subject-last", "i j"),
+    ("json.json-pretty", "already compliant", "indent j"),
     ("list.append", "exempt", "xs ys"),
     ("list.map", "already compliant", "f xs"),
     ("list.filter", "already compliant", "p xs"),
@@ -2350,7 +2397,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // terms and 58 spec props; std.bytes 85: 29 terms, 52 spec props, 1 law and 3
         // assumptions; std.random 71: 2 types, 21 terms, 44 spec props, 2 laws and 2
         // assumptions; std.queue 74: 2 types, 23 terms, 46 spec props and 3 laws; std.heap 68: 2
-        // types, 23 terms, 41 spec props, 1 law and 1 assumption).
+        // types, 23 terms, 41 spec props, 1 law and 1 assumption; std.json's types, accessors and
+        // printing 110: 2 types, 42 terms, 61 spec props, 4 laws and 1 assumption).
         assert_eq!(
             (
                 u.changed.len(),
@@ -2359,7 +2407,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1347, 0, 1, 0),
+            (1, 1457, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -2611,5 +2659,69 @@ fn heap_operations_are_logarithmic() {
             start.elapsed()
         });
         eprintln!("heap: {what} in {t:?} (eval only)");
+    }
+}
+
+/// A document for `json_printing_is_linear`: 2,000 objects of 7 values each (14,000 values), each
+/// with a 61-byte string holding escapes and non-ASCII chars.
+const JSON_DOC: &str = "(JArr (map (fn (i) (JObj (Cons (Pair \"id\" (JInt i)) \
+    (Cons (Pair \"name\" (JStr \"item \\\"quoted\\\" with a longer plain run of text\\n\\tand é😀 too\")) \
+    (Cons (Pair \"tags\" (JArr (Cons (JBool true) (Cons (JNull) (Cons (JFloat 1.5) (Nil)))))) (Nil)))))) \
+    (range 0 2000)))";
+
+/// std.json prints in steps linear in the output (N5a Task 9), under the default eval budget
+/// (10M steps):
+/// - `JSON_DOC` compactly (219 kB) in about 5.6M steps (2,500 objects take about 7.0M), and
+///   with an indent of 2 (about 6.6M). The quoting scans runs of plain bytes and cuts one
+///   substring at each escape, and the pieces are joined once (the balanced `join`). A quote
+///   that cut a piece per char took about 15.2M steps for 2,500 objects.
+/// - 60,000 large ints (1.2 MB) in about 7.9M steps (about 93 an element to print, the rest
+///   building the list), under a 2 s timeout
+///   rather than the default 5 s. A string-append fold over the pieces (copying the output so
+///   far once per piece) takes about the same steps but quadratic time: 1.6 s for 40,000 and
+///   about 3.7 s for 60,000, where the balanced join takes about 0.3 s.
+#[test]
+fn json_printing_is_linear() {
+    let doc = |f: &str| {
+        format!(
+            "(use std.list) (use std.json) \
+             (match ({f} {JSON_DOC}) ((Ok t) (string-length t)) ((Err _) -1))"
+        )
+    };
+    let ints = "(use std.list) (use std.json) \
+        (match (json-print (JArr (map (fn (i) (JInt (- 4611686018427387903 i))) (range 0 60000)))) \
+          ((Ok t) (string-length t)) ((Err _) -1))"
+        .to_string();
+    let quick = Config {
+        timeout: Duration::from_secs(2),
+        ..Config::default()
+    };
+    for (what, expr, cfg, want) in [
+        (
+            "JSON_DOC through json-print",
+            doc("json-print"),
+            Config::default(),
+            "218891",
+        ),
+        (
+            "JSON_DOC through json-pretty 2",
+            doc("json-pretty 2"),
+            Config::default(),
+            "318892",
+        ),
+        (
+            "60,000 large ints through json-print",
+            ints,
+            quick,
+            "1200001",
+        ),
+    ] {
+        let t = big_stack(move || {
+            let c = image();
+            let start = std::time::Instant::now();
+            assert_eq!(eval_in(&c, &expr, &cfg), want, "{what}");
+            start.elapsed()
+        });
+        eprintln!("json: {what} in {t:?} (eval only)");
     }
 }

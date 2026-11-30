@@ -1,0 +1,26 @@
+== json.Json
+A JSON value (RFC 8259). Integer literals that fit in 63 bits are JInt and every other number is JFloat (S5-2); a JFloat prints as `show` does, always with a fraction or an exponent (`1.0`, `-0.0`, `1.0e300`), so it reads back as a float. An object is its ordered list of key/value pairs: input order and duplicate keys are kept (S5-3), json-get reads the last value for a key and json-to-map converts. The type is transparent: build values with the constructors, such as `(JObj (Cons (Pair "a" (JInt 1)) (Nil)))`. Every value is valid JSON except a JFloat that is NaN or infinite, which json-print refuses.
+
+== json.JsonError
+`(JsonError offset reason)`: the byte offset into the parsed text where the problem was found, or -1 for a print error, and the reason.
+
+== json.json-get
+`(json-get key j)`: the value of the last pair with that key in an object, or (None) when there is none or j is not an object. O(n) in the object's pairs; for many lookups, convert once with json-to-map.
+
+== json.json-at
+`(json-at i j)`: element i (from 0) of an array, or (None) when i is out of range or j is not an array. O(i).
+
+== json.json-to-map
+An object's pairs as a Map, later pairs winning for a repeated key (as json-get reads them), or (None) when j is not an object.
+
+== json.json-float
+A JFloat's value, or a JInt's converted with int->float; (None) for anything else. json-int reads only JInt.
+
+== json.json-print
+Compact JSON text: no spaces, `"key":value`, `[]` and `{}` for empty containers. Strings escape `"`, `\` and the control chars below 0x20 (as \b \t \n \f \r, or \u00XX); every other char, non-ASCII included, is written as it is (UTF-8). A NaN or infinite JFloat is `(Err (JsonError -1 "cannot print NaN or infinity at PATH"))`, PATH naming the first one in document order from `$`, with `.key` for an object member (the key as it is, unescaped) and `[i]` for an array element, as in `$.items[2].x`. Linear in the output: 14,000 values (219 kB) print in about 5.6M eval steps.
+
+== json.json-pretty
+`(json-pretty indent j)`: JSON.stringify's layout with indent spaces a level: one element or `"key": value` pair a line, `[]` and `{}` for empty containers, and no trailing newline. An indent of 0 or less is json-print. Errors as json-print's.
+
+== json.internal.quote-go
+total: i grows by 1 on every call and the recursion stops once i >= n, n the length of the finite string s.

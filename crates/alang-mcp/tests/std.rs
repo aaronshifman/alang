@@ -1290,6 +1290,9 @@ fn insert_annotation(src: &mut String, short: &str, ty: &str) -> bool {
 
 /// Writes each public std def's type into `std-src/` (C6 spec §6), skipping those already
 /// annotated or listed in UNANNOTATED. Regenerate `std/` afterwards (ALANG_STD_REGEN=1).
+/// `ALANG_STD_ANNOTATE_INTERNAL=http.internal.step,…` (names relative to `lib.std.`) also
+/// annotates those internals: an unannotated adequacy target whose mutant changes its inferred
+/// type strands its annotated callers in todo (adequacy.stuck_in_todo).
 #[test]
 #[ignore]
 fn annotate_std_sources() {
@@ -1318,10 +1321,13 @@ fn annotate_std_sources() {
     let mut annotated = 0;
     let mut from_scheme = Vec::new();
     let mut with_div_defs = Vec::new();
+    let internal: Vec<String> = std::env::var("ALANG_STD_ANNOTATE_INTERNAL")
+        .map(|v| v.split(',').map(|n| format!("std.{n}")).collect())
+        .unwrap_or_default();
     for item in cb.ls("std.").unwrap() {
         let name = &item.name;
         if item.kind != Kind::Term
-            || name.split('.').any(|s| s == "internal")
+            || (name.split('.').any(|s| s == "internal") && !internal.contains(name))
             || UNANNOTATED.iter().any(|(n, _)| format!("std.{n}") == *name)
         {
             continue;

@@ -101,20 +101,20 @@
 (data internal.Scheme (internal.Http) (internal.Https))
 
 ; A scheme's name, as URLs write it.
-(def internal.scheme-name (fn (s) (match s ((internal.Http) "http") ((internal.Https) "https"))))
+(def internal.scheme-name : (-> Scheme String) (fn (s) (match s ((internal.Http) "http") ((internal.Https) "https"))))
 
 ; (k scheme host port path query) on u's fields.
-(def internal.parts (fn (u k) (match u
+(def internal.parts : (forall (a e) (-> Url (-> Scheme String Int String String (! e a)) (! e a))) (fn (u k) (match u
   ((HttpUrl h p path q) (k (internal.Http) h p path q))
   ((HttpsUrl h p path q) (k (internal.Https) h p path q)))))
 
 ; The Url with scheme s and these fields.
-(def internal.url-of (fn (s h p path q) (match s
+(def internal.url-of : (-> Scheme String Int String String Url) (fn (s h p path q) (match s
   ((internal.Http) (HttpUrl h p path q))
   ((internal.Https) (HttpsUrl h p path q)))))
 
 ; Scheme s's port when a URL gives none: 80 for http, 443 for https.
-(def internal.default-port (fn (s) (match s ((internal.Http) 80) ((internal.Https) 443))))
+(def internal.default-port : (-> Scheme Int) (fn (s) (match s ((internal.Http) 80) ((internal.Https) 443))))
 
 (spec internal.origin : (-> Url (! [exn] String))
   (prop examples (fn () (all (fn (p) (match p ((Pair u s) (eq (internal.origin u) s))))
@@ -128,10 +128,10 @@
 
 ; The Host header's value: the host (in brackets when it has a ':', an IPv6 literal), then
 ; :port unless the port is d, the scheme's default.
-(def internal.host-port (fn (h p d) (let ((t (if (is-some (string-find ":" h)) (string-append "[" (string-append h "]")) h)))
+(def internal.host-port : (-> String Int Int (! [exn] String)) (fn (h p d) (let ((t (if (is-some (string-find ":" h)) (string-append "[" (string-append h "]")) h)))
   (if (eq p d) t (string-append t (string-append ":" (from-int p)))))))
 ; path?query, or path when the query is "".
-(def internal.target (fn (path q) (if (eq q "") path (string-append path (string-append "?" q)))))
+(def internal.target : (-> String String String) (fn (path q) (if (eq q "") path (string-append path (string-append "?" q)))))
 
 (spec internal.target-char? : (-> Char (! [] Bool))
   (prop examples (fn () (all (fn (p) (match p ((Pair k r) (eq (internal.target-char? (int->char k)) r))))
@@ -143,18 +143,18 @@
 (def internal.target-char? (fn (c) (let ((k (char->int c))) (if (<= k 32) false (not (eq k 127))))))
 
 ; The url of scheme s, when its path and query hold only target chars.
-(def internal.make-url (fn (s h p path q)
+(def internal.make-url : (-> Scheme String Int String String (! [exn] (Result Url HttpError))) (fn (s h p path q)
   (let ((ok (fn (t) (all internal.target-char? (chars t)))))
     (if (ok path) (if (ok q) (Ok (internal.url-of s h p path q)) (Err (BadUrl))) (Err (BadUrl))))))
 
 ; path?query text as (Pair path query).
-(def internal.split-target (fn (pq) (match (string-find "?" pq)
+(def internal.split-target : (-> String (! [exn] (Pair String String))) (fn (pq) (match (string-find "?" pq)
   ((Some i) (Pair (substring 0 i pq) (substring (+ i 1) (string-length pq) pq)))
   ((None) (Pair pq "")))))
 
 ; host[:port] as (Pair host port), by addr-parse's rules: port d (the scheme's default) when
 ; there is none; no userinfo. (parse-absolute drops the ':' of an empty port first.)
-(def internal.authority (fn (a d)
+(def internal.authority : (-> String Int (! [exn] (Option (Pair String Int)))) (fn (a d)
   (if (is-some (string-find "@" a)) (None)
     (let ((ported (if (starts-with "[" a) (not (ends-with "]" a)) (is-some (string-find ":" a)))))
       (option-map (fn (x) (match x ((NetAddr h p) (Pair h p))))
@@ -171,7 +171,7 @@
 ; t, an absolute URL without its fragment, as url-parse reads it: a scheme (RFC 3986's syntax)
 ; then "//" (else BadUrl), the scheme http or https in any case (else UnsupportedScheme), then
 ; the authority, path and query.
-(def internal.parse-absolute (fn (t) (match (string-find ":" t)
+(def internal.parse-absolute : (-> String (! [exn] (Result Url HttpError))) (fn (t) (match (string-find ":" t)
   ((None) (Err (BadUrl)))
   ((Some i) (let ((name (substring 0 i t)) (after (substring (+ i 1) (string-length t) t)))
     (if (if (internal.scheme-text? name) (starts-with "//" after) false)
@@ -193,7 +193,7 @@
   (string-append (internal.scheme-name s) (string-append "://" (string-append (internal.host-port h p (internal.default-port s)) (internal.target path q))))))))
 
 ; Whether s is a scheme's text: a letter, then letters, digits, + - or ..
-(def internal.scheme-text? (fn (s) (match (chars s)
+(def internal.scheme-text? : (-> String (! [exn] Bool)) (fn (s) (match (chars s)
   ((Cons c cs) (if (is-alpha c)
                    (all (fn (d) (if (is-alpha d) true (if (is-digit d) true (if (eq d #\+) true (if (eq d #\-) true (eq d #\.))))))
                         cs)
@@ -201,14 +201,14 @@
   ((Nil) false))))
 
 ; Whether r starts with a scheme: scheme text, then a ':'.
-(def internal.has-scheme (fn (r) (match (string-find ":" r)
+(def internal.has-scheme : (-> String (! [exn] Bool)) (fn (r) (match (string-find ":" r)
   ((None) false)
   ((Some i) (internal.scheme-text? (substring 0 i r))))))
 
 ; RFC 3986 §5.2.4 on an absolute path: a "." segment goes, a ".." segment takes the one before
 ; it with it, and a path ending in "." or ".." ends in "/". The fold keeps the segments so far
 ; (last first) and whether the last one was a dot segment.
-(def internal.remove-dots (fn (path) (match (split "/" path)
+(def internal.remove-dots : (-> String (! [exn] String)) (fn (path) (match (split "/" path)
   ((Cons _ segs) (match (fold (fn (acc seg) (match acc ((Pair stack _)
                                 (if (eq seg ".") (Pair stack true)
                                   (if (eq seg "..") (Pair (match stack ((Cons _ r) r) ((Nil) stack)) true)
@@ -219,11 +219,11 @@
   ((Nil) path))))
 
 ; RFC 3986 §5.2.3: the base path up to its last /, then the reference.
-(def internal.merge (fn (base r) (let ((segs (split "/" base)))
+(def internal.merge : (-> String String (! [exn] String)) (fn (base r) (let ((segs (split "/" base)))
   (string-append (join "/" (take (- (length segs) 1) segs)) (string-append "/" r)))))
 
 ; u with its path's dot segments removed.
-(def internal.normalized (fn (u) (internal.parts u (fn (s h p path q) (internal.url-of s h p (internal.remove-dots path) q)))))
+(def internal.normalized : (-> Url (! [exn] Url)) (fn (u) (internal.parts u (fn (s h p path q) (internal.url-of s h p (internal.remove-dots path) q)))))
 
 (spec url-resolve : (-> Url String (! [exn] (Result Url HttpError)))
   (prop references (fn (sec m n ps q bsec bm bn bps bq r) (internal.resolves url-resolve sec m n ps q bsec bm bn bps bq r)))
@@ -231,7 +231,7 @@
 (def url-resolve : (-> Url String (! [exn] (Result Url HttpError))) (fn (base ref) (internal.resolve-from base (internal.before ref "#"))))
 ; r, a reference without its fragment, against base, as url-resolve resolves it: an absolute
 ; URL keeps its own scheme, every other reference takes base's.
-(def internal.resolve-from (fn (base r) (internal.parts base (fn (s h p bpath _)
+(def internal.resolve-from : (-> Url String (! [exn] (Result Url HttpError))) (fn (base r) (internal.parts base (fn (s h p bpath _)
   (if (internal.has-scheme r) (result-map internal.normalized (url-parse r))
     (if (starts-with "//" r) (result-map internal.normalized (url-parse (string-append (internal.scheme-name s) (string-append ":" r))))
       (if (eq r "") (Ok base)
@@ -644,7 +644,7 @@
 (assume-total internal.index-from)
 
 ; b without one trailing \r.
-(def internal.drop-cr (fn (b) (let ((n (bytes-length b)))
+(def internal.drop-cr : (-> Bytes (! [exn] Bytes)) (fn (b) (let ((n (bytes-length b)))
   (if (eq n 0) b (if (eq (bytes-get (- n 1) b) 13) (bytes-slice 0 (- n 1) b) b)))))
 
 ; The sample alphabet without \n.
@@ -833,7 +833,7 @@
 
 ; The header lines as (Pair name value)s, or None for a bad one. A folded line joins the value
 ; before it with one space (RFC 9112 §5.2); there must be a header before it.
-(def internal.headers (fn (ls) (option-map reverse (fold (fn (acc l) (match acc
+(def internal.headers : (-> (List Bytes) (! [exn] (Option (List (Pair String String))))) (fn (ls) (option-map reverse (fold (fn (acc l) (match acc
     ((Some hs) (if (internal.folded? l)
                    (match hs
                      ((Cons (Pair k v) r) (option-map (fn (x) (Cons (Pair k (internal.trim-ows (string-append v (string-append " " x)))) r))
@@ -845,7 +845,7 @@
 
 ; The status line and headers as (Pair http-1.0? response), the response with an empty body,
 ; or the HttpBad reason.
-(def internal.parse-head (fn (lines) (match lines
+(def internal.parse-head : (-> (List Bytes) (! [exn] (Result (Pair Bool Response) String))) (fn (lines) (match lines
   ((Nil) (Err "bad status line"))
   ((Cons l hs) (match (internal.status-line l)
     ((None) (Err "bad status line"))
@@ -861,12 +861,12 @@
     (Nil))))))))
 ; Every comma-separated field of the headers named n (in lower case; the names match in any
 ; case), trimmed.
-(def internal.fields (fn (hs n)
+(def internal.fields : (-> (List (Pair String String)) String (! [exn] (List String))) (fn (hs n)
   (concat-map (fn (p) (match p ((Pair k v) (if (if (eq (string-length k) (string-length n)) (eq (internal.lower k) n) false) (map internal.trim-ows (split "," v)) (Nil))))) hs)))
 
 ; The framing of a body under these Content-Length fields: none is until close; each must be
 ; a decimal, all the same number, at most mx.
-(def internal.sized (fn (mx fs) (match (map (fn (x) (internal.number 10 x 4611686018427387903)) fs)
+(def internal.sized : (-> Int (List String) (! [exn] (Result Frame HttpStep))) (fn (mx fs) (match (map (fn (x) (internal.number 10 x 4611686018427387903)) fs)
   ((Nil) (Ok (internal.UntilClose)))
   ((Cons n ns) (if (if (is-none n) true (any (fn (x) (not (eq x n))) ns)) (Err (HttpBad "bad content-length"))
     (match n
@@ -875,7 +875,7 @@
 
 ; The framing Transfer-Encoding gives: (Some (Ok chunked-frame)) when the last coding is chunked,
 ; (Some (Err unit)) for any other last coding, None without the header.
-(def internal.te-framing (fn (hs) (match (reverse (filter (fn (s) (not (eq s ""))) (internal.fields hs "transfer-encoding")))
+(def internal.te-framing : (-> (List (Pair String String)) (! [exn] (Option (Result Frame Unit)))) (fn (hs) (match (reverse (filter (fn (s) (not (eq s ""))) (internal.fields hs "transfer-encoding")))
   ((Cons c _) (Some (if (eq (internal.lower c) "chunked") (Ok (internal.ChunkLine 0)) (Err unit))))
   ((Nil) (None)))))
 
@@ -884,7 +884,7 @@
 ; chunked when that is the last transfer coding; until close under any other transfer coding
 ; (an HTTP/1.0 response, old, may not have one: "bad transfer-encoding");
 ; else Content-Length, else until close.
-(def internal.framing (fn (hd old mx code hs)
+(def internal.framing : (-> Bool Bool Int Int (List (Pair String String)) (! [exn] (Result Frame HttpStep))) (fn (hd old mx code hs)
   (if (if hd true (if (eq code 101) true (if (eq code 204) true (eq code 304))))
     (Ok (internal.Sized 0))
     (match (internal.te-framing hs)
@@ -894,7 +894,7 @@
 
 ; A chunk-size line's size: hex digits, then optional ;extensions (ignored), spaces and tabs
 ; allowed around the digits. As internal.number in base 16.
-(def internal.chunk-size (fn (l room) (internal.number 16 (internal.trim-ows (internal.before (internal.decode l) ";")) room)))
+(def internal.chunk-size : (-> Bytes Int (! [exn] (Option (Option Int)))) (fn (l room) (internal.number 16 (internal.trim-ows (internal.before (internal.decode l) ";")) room)))
 
 (spec internal.push-piece : (-> Int Bytes (List (Pair Int Bytes)) (! [] (List (Pair Int Bytes))))
   (prop joins (fn (bs) (eq (internal.stack-bytes (fold (fn (st b) (internal.push-piece 0 b st)) (Nil) bs))
@@ -925,7 +925,7 @@
 (def internal.stack-bytes : (-> (List (Pair Int Bytes)) (! [] Bytes)) (fn (st) (fold (fn (acc p) (match p ((Pair _ y) (bytes-append y acc)))) #x"" st)))
 
 ; The response with this body.
-(def internal.finish (fn (meta body) (match meta ((HttpResponse s r hs _) (HttpResponse s r hs body)))))
+(def internal.finish : (-> Response Bytes Response) (fn (meta body) (match meta ((HttpResponse s r hs _) (HttpResponse s r hs body)))))
 
 ; What the body machine does with the bytes it holds: goes on (bytes left, frame, pieces,
 ; total), waits for more, ends (body, rest), or refuses.
@@ -939,7 +939,7 @@
 ; One step of a body framed by fr, with max-body mx, the line limit lim, the pieces so far st
 ; and their length total (kept by until-close and chunked bodies), on the bytes buf: BodyGo
 ; only after taking at least one byte off buf. Shared by the response and request parsers.
-(def internal.body-step (fn (mx lim fr st total buf)
+(def internal.body-step : (-> Int Int Frame (List (Pair Int Bytes)) Int Bytes (! [exn] BodyStep)) (fn (mx lim fr st total buf)
   (let ((n (bytes-length buf)))
     (match fr
       ((internal.Sized r) (if (eq r 0) (internal.BodyEnd (internal.stack-bytes st) buf)
@@ -977,7 +977,7 @@
 
 ; One step of the parser: (Left p), it took at least one byte and goes on from p; (Right s), it
 ; stops with s (HttpNeedMore when the bytes it holds decide nothing more).
-(def internal.step (fn (p) (match p ((HttpParser hd mx lim buf ph)
+(def internal.step : (-> HttpParser (! [exn] (Either HttpParser HttpStep))) (fn (p) (match p ((HttpParser hd mx lim buf ph)
   (let ((n (bytes-length buf)) (wait (fn (ph2) (Right (HttpNeedMore (HttpParser hd mx lim buf ph2))))))
     (match ph
       ((internal.Head scan used lines interim) (match (internal.cut-line buf scan (- lim used))
@@ -1002,11 +1002,11 @@
         ((internal.BodyTooLarge) (Right (HttpTooLarge)))))))))))
 
 ; Steps until the parser stops.
-(def internal.run (fn (p) (match (internal.step p) ((Left q) (internal.run q)) ((Right s) s))))
+(def internal.run : (-> HttpParser (! [exn div] HttpStep)) (fn (p) (match (internal.step p) ((Left q) (internal.run q)) ((Right s) s))))
 (assume-total internal.run)
 
 ; What EOF makes of p: the end of a body framed by closing, else too early.
-(def internal.eof (fn (p) (match p ((HttpParser _ _ _ buf ph) (match ph
+(def internal.eof : (-> HttpParser HttpStep) (fn (p) (match p ((HttpParser _ _ _ buf ph) (match ph
   ((internal.Body meta (internal.UntilClose) st _) (HttpDone (internal.finish meta (internal.stack-bytes st)) buf))
   (_ (HttpBad "connection closed early")))))))
 

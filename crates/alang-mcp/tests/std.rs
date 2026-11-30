@@ -1927,6 +1927,19 @@ fn small_domains_are_exhaustive() {
     });
 }
 
+/// The modules N5a added to or changed, held to `stuck_in_todo == 0` by
+/// `adequacy_has_no_unlisted_survivors`.
+const N5A_MODULES: &[&str] = &[
+    "lib.std.list.",
+    "lib.std.string.",
+    "lib.std.float.",
+    "lib.std.bytes.",
+    "lib.std.random.",
+    "lib.std.queue.",
+    "lib.std.heap.",
+    "lib.std.json.",
+];
+
 #[test]
 #[ignore = "slow: cargo test --release -p alang-mcp --test std -- --ignored"]
 fn adequacy_has_no_unlisted_survivors() {
@@ -1979,6 +1992,14 @@ fn adequacy_has_no_unlisted_survivors() {
                 .unwrap_or_else(|d| panic!("{name}: {d:?}"));
             if a.unrun > 0 || a.capped > 0 {
                 failures.push(format!("{name}: {} unrun, {} capped", a.unrun, a.capped));
+            }
+            // N5a's bar (A23): no mutant of its modules may leave a definition the properties
+            // reach in todo. Older modules already have some (map, http, path, task).
+            let n5a = |n: &str| N5A_MODULES.iter().any(|m| n.starts_with(m));
+            if a.stuck_in_todo > 0
+                && (n5a(&name) || n5a(&a.subject) || target.as_deref().is_some_and(n5a))
+            {
+                failures.push(format!("{name}: {} stuck in todo", a.stuck_in_todo));
             }
             if a.run == 0 {
                 if NO_MUTANTS.iter().any(|(s, _)| *s == rel(&a.subject)) {

@@ -670,10 +670,9 @@ mod tests {
         );
         assert!(hash(&h, &prog(), c, &mut budget()).is_err());
         // A TlsConn prints its addresses and server name, and is opaque like a Conn.
-        let tid = h.add_sock(crate::Sock {
-            sni: "example.org".into(),
-            ..crate::Sock::plain(None, local, Some(peer))
-        });
+        let mut ts = crate::Sock::plain(None, local, Some(peer));
+        ts.sni = "example.org".into();
+        let tid = h.add_sock(ts);
         let t = h.alloc(Obj::TlsConn(tid));
         assert_eq!(
             show(&h, &prog(), t, &mut budget()).unwrap(),

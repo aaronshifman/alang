@@ -201,7 +201,11 @@ pub(crate) struct Task {
     /// A `tcp-connect` in progress (N4 plan A15, A17): it owns its socket entry until it
     /// succeeds.
     pub connecting: Option<Connecting>,
-    /// How much of a parked `tcp-write`'s bytes are sent (plan A15).
+    /// A `tls-connect` in progress (N6 plan A12): the `Heap.socks` entry of its half-made TLS
+    /// socket, which no object refers to until the handshake ends. Unwinding drops it.
+    pub tls_handshake: Option<u32>,
+    /// How much of a parked `tcp-write`'s bytes are sent (plan A15), or of a parked
+    /// `tls-write`'s plaintext handed to TLS (N6 plan A12).
     pub write_off: Option<usize>,
     /// The socket whose write slot this task's `tcp-write` holds, from the write's start until
     /// it returns (plan A14, refined at Task 13). `begin_unwind` frees it.
@@ -285,6 +289,7 @@ impl Task {
             drops: Vec::new(),
             pending_drops: Vec::new(),
             connecting: None,
+            tls_handshake: None,
             write_off: None,
             writing: None,
             resolving: None,

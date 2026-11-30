@@ -1580,14 +1580,14 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
-    fn str(&self, w: Word) -> Result<&str, Fault> {
+    pub(crate) fn str(&self, w: Word) -> Result<&str, Fault> {
         match self.heap.get(w) {
             Some(Obj::Str(s)) => Ok(s),
             _ => Err(Fault::internal("expected a String")),
         }
     }
 
-    fn bytes(&self, w: Word) -> Result<&[u8], Fault> {
+    pub(crate) fn bytes(&self, w: Word) -> Result<&[u8], Fault> {
         match self.heap.get(w) {
             Some(Obj::Bytes(bs)) => Ok(bs),
             _ => Err(Fault::internal("expected Bytes")),
@@ -1665,7 +1665,7 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
-    fn string(&mut self, s: String) -> Word {
+    pub(crate) fn string(&mut self, s: String) -> Word {
         self.heap.alloc(Obj::Str(s))
     }
 
@@ -2190,9 +2190,7 @@ impl<'p> Machine<'p, '_, '_> {
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
             NetResolve | TcpConnect | TcpListen | TcpAccept | TcpRead | TcpWrite | TcpShutdown
             | TcpClose | ListenerClose | ConnAddrs | ListenerAddr => return self.net_prim(p, a),
-            TlsConnect | TlsRead | TlsWrite | TlsClose | TlsInfo => {
-                return Err(Fault::internal(format!("{} lands in N6 Task 3", p.name())));
-            }
+            TlsConnect | TlsRead | TlsWrite | TlsClose | TlsInfo => return self.tls_prim(p, a),
         };
         Ok(if p.yields() {
             PrimResult::Yield(v)
@@ -2445,7 +2443,7 @@ impl Machine<'_, '_, '_> {
     /// another task's write holds it (`Sock.writer`), from that write's start until it returns.
     /// The read slot (a read, or an accept) is Busy while another task's operation is parked on
     /// it; the waiters list may be stale, so the tasks' states decide.
-    fn usable_sock(
+    pub(crate) fn usable_sock(
         &self,
         id: u32,
         dir: Option<Dir>,
@@ -2472,7 +2470,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Makes the current task the writer of socket `id` (plan A14, refined at Task 13).
-    fn hold_write(&mut self, id: u32) {
+    pub(crate) fn hold_write(&mut self, id: u32) {
         let me = self.cur;
         if let Some(s) = self.heap.sock_mut(id) {
             s.writer = Some(me);
@@ -2687,7 +2685,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// The prelude's NetError for `e` (plan A1).
-    fn net_error(&mut self, e: NetErr) -> Word {
+    pub(crate) fn net_error(&mut self, e: NetErr) -> Word {
         let c = match e {
             NetErr::Refused => PreludeCtor::Refused,
             NetErr::Reset => PreludeCtor::Reset,
@@ -2706,7 +2704,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// `(Ok w)` or `(Err e)`; takes ownership of `w`.
-    fn net_result(&mut self, r: Result<Word, NetErr>) -> Word {
+    pub(crate) fn net_result(&mut self, r: Result<Word, NetErr>) -> Word {
         match r {
             Ok(w) => self.pctor(PreludeCtor::Ok, vec![w]),
             Err(e) => {
@@ -2724,7 +2722,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// A `tcp-read` size: `net.bad_size` outside 1..=1048576 (plan A11).
-    fn read_size(&self, w: Word) -> Result<usize, Fault> {
+    pub(crate) fn read_size(&self, w: Word) -> Result<usize, Fault> {
         let n = self.int(w)?;
         if (1..=1 << 20).contains(&n) {
             Ok(n as usize)
@@ -2755,7 +2753,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// The `Heap.socks` id of a Conn (or, with `listener`, a Listener).
-    fn sock_of(&self, w: Word, listener: bool) -> Result<u32, Fault> {
+    pub(crate) fn sock_of(&self, w: Word, listener: bool) -> Result<u32, Fault> {
         match (self.heap.get(w), listener) {
             (Some(Obj::Conn(id)), false) | (Some(Obj::Listener(id)), true) => Ok(*id),
             _ => Err(Fault::internal(if listener {
@@ -2773,22 +2771,22 @@ impl Machine<'_, '_, '_> {
     }
 }
 
-fn freed_socket() -> Fault {
+pub(crate) fn freed_socket() -> Fault {
     Fault::internal("a socket object outlived its entry")
 }
 
 /// Parks the current task until socket `id` is ready for `dir`; the statement runs again.
-fn park(id: u32, dir: Dir, what: &'static str) -> PrimResult {
+pub(crate) fn park(id: u32, dir: Dir, what: &'static str) -> PrimResult {
     PrimResult::Park(Wait::Retry(Key::Sock(id, dir), what))
 }
 
 /// The socket isn't ready: park and try again.
-fn again(e: &std::io::Error) -> bool {
+pub(crate) fn again(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::WouldBlock
 }
 
 /// `f`, retried while a signal interrupts it.
-fn eintr<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(crate) fn eintr<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     loop {
         match f() {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -2799,7 +2797,7 @@ fn eintr<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
 
 /// Reads at most `n` bytes. The buffer isn't zeroed first, and it is trimmed to what arrived:
 /// the heap budget counts the length.
-fn recv(s: &socket2::Socket, n: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn recv(s: &socket2::Socket, n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(n);
     let k = s.recv(&mut buf.spare_capacity_mut()[..n])?;
     // SAFETY: `recv` initialized the first `k` bytes of the spare capacity.
@@ -2845,7 +2843,7 @@ fn accepted((s, peer): (socket2::Socket, socket2::SockAddr)) -> Result<Sock, Net
 
 /// Sends what the socket buffer takes. On Linux, `MSG_NOSIGNAL`: a write to a reset
 /// connection is `EPIPE`, not a signal (plan A13); Apple sockets have `SO_NOSIGPIPE`.
-fn send(s: &socket2::Socket, buf: &[u8]) -> std::io::Result<usize> {
+pub(crate) fn send(s: &socket2::Socket, buf: &[u8]) -> std::io::Result<usize> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let flags = libc::MSG_NOSIGNAL;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]

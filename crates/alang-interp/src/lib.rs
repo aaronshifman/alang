@@ -18,6 +18,7 @@ pub mod sandbox;
 mod sched;
 pub mod structural;
 mod tasks;
+mod tls;
 mod unwind;
 mod value;
 

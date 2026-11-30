@@ -34,6 +34,7 @@ impl Machine<'_, '_, '_> {
         t.write_off = None;
         t.resolving = None; // the resolver thread's result is discarded
         let connecting = t.connecting.take();
+        let handshake = t.tls_handshake.take();
         if let Some(at) = t.timer.take() {
             self.timers.remove(&(at, me));
             self.deadlines.remove(&(at, me));
@@ -41,6 +42,10 @@ impl Machine<'_, '_, '_> {
         // A connect in progress owns its socket (N4 plan A15): unwinding closes it.
         if let Some(c) = connecting {
             self.heap.drop_sock(c.id);
+        }
+        // So does a TLS handshake in progress (N6 plan A22).
+        if let Some(id) = handshake {
+            self.heap.drop_sock(id);
         }
         // A write holds its conn's write slot until it returns (plan A14): unwinding frees it.
         self.release_write();

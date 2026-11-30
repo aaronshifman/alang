@@ -117,6 +117,14 @@ impl Sock {
     }
 }
 
+/// A TLS entry dropped with the heap (the eval's end) still sends its close_notify (N6 plan
+/// A7); `Heap::close_sock` has already done so for one closed before.
+impl Drop for Sock {
+    fn drop(&mut self) {
+        self.shut_tls();
+    }
+}
+
 #[derive(Debug)]
 struct Slot {
     count: u32,
@@ -277,6 +285,16 @@ impl Heap {
         }
     }
 
+    /// Object `w` and socket entry `id` at once (`tls-write` sends from a Bytes object
+    /// without copying it).
+    pub fn get_with_sock(&mut self, w: Word, id: u32) -> (Option<&Obj>, Option<&mut Sock>) {
+        let o = match w.decode() {
+            Decoded::Ptr(i) => self.objs.get(i).and_then(|s| s.as_ref()).map(|s| &s.obj),
+            _ => None,
+        };
+        (o, self.socks.get_mut(id as usize).and_then(|s| s.as_mut()))
+    }
+
     /// Only a Ref, Array, Chan, Mutex or Task may be changed in place: the mutable bit of a
     /// constructor or closure is fixed at allocation.
     pub fn get_mut(&mut self, w: Word) -> Option<&mut Obj> {
@@ -405,13 +423,24 @@ impl Heap {
     }
 
     /// Closes the socket (its descriptor), keeping the entry and its cached addresses. A second
-    /// close does nothing.
+    /// close does nothing. A TlsConn's close_notify goes first, as best it can (N6 plan A7).
     pub fn close_sock(&mut self, id: u32) {
-        if let Some(s) = self.sock_mut(id)
-            && s.socket.take().is_some()
-        {
+        if let Some(s) = self.sock_mut(id) {
+            s.shut_tls();
+            if s.socket.take().is_some() {
+                self.open -= 1;
+            }
+        }
+    }
+
+    /// Moves the descriptor out of entry `id` (`tls-connect`, N6 plan A12), leaving the entry
+    /// closed with its addresses; `add_sock` takes it back in as a TLS entry.
+    pub fn take_socket(&mut self, id: u32) -> Option<socket2::Socket> {
+        let s = self.sock_mut(id)?.socket.take();
+        if s.is_some() {
             self.open -= 1;
         }
+        s
     }
 
     /// Closes the socket and frees its entry. Like a heap slot, a freed entry is not handed

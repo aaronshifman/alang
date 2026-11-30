@@ -150,13 +150,34 @@ pub fn serve_with(
     leaf: &Leaf,
     script: impl Fn(usize, &mut TlsStream) + Send + Sync + 'static,
 ) -> Server {
+    serve_tls(leaf, true, script)
+}
+
+/// `serve_with`, but the server sends no TLS 1.3 session tickets, so it writes nothing after
+/// the handshake unless the script does. A client that closes at once then has no unread
+/// data, so its close is a FIN rather than a reset, and the script reliably reads what it sent.
+pub fn serve_quiet(
+    leaf: &Leaf,
+    script: impl Fn(usize, &mut TlsStream) + Send + Sync + 'static,
+) -> Server {
+    serve_tls(leaf, false, script)
+}
+
+fn serve_tls(
+    leaf: &Leaf,
+    tickets: bool,
+    script: impl Fn(usize, &mut TlsStream) + Send + Sync + 'static,
+) -> Server {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
         .with_no_client_auth()
         .with_single_cert(leaf.chain.clone(), leaf.key())
         .expect("server cert");
+    if !tickets {
+        cfg.send_tls13_tickets = 0;
+    }
     let cfg = Arc::new(cfg);
     listen(move |i, tcp| {
         let Ok(conn) = rustls::ServerConnection::new(cfg.clone()) else {

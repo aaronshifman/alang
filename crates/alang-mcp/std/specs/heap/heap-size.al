@@ -1,0 +1,2 @@
+(namespace heap)
+(spec heap-size : (forall (a) (-> (Heap a) (! [] Int))) (prop built (fn (xs ys k) (eq (heap-size (built xs ys k)) (length (drop (bit-and k 7) (append xs ys)))))) (prop is-count (fn (h) (eq (heap-size h) (length (heap-to-sorted h))))) (prop pops (fn (xs) (eq (heap-size (match (heap-pop-min (heap-from-list xs)) ((None) (heap-from-list xs)) ((Some (Pair _ h)) h))) (match xs ((Nil) 0) ((Cons _ _) (- (length xs) 1)))))))

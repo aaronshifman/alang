@@ -977,6 +977,16 @@ impl CheckJob {
                     "survived": a.survived, "unrun": a.unrun,
                     "dropped": a.dropped, "capped": a.capped,
                 });
+                // Only when some were dropped so, each with its count and hint, as the CLI's
+                // `note check.unapplied:` and `note check.stuck_in_todo:` lines.
+                use alang_check::adequacy::{STUCK_IN_TODO_HINT, UNAPPLIED_HINT};
+                if a.unapplied > 0 {
+                    out["unapplied"] = json!({ "count": a.unapplied, "hint": UNAPPLIED_HINT });
+                }
+                if a.stuck_in_todo > 0 {
+                    out["stuck_in_todo"] =
+                        json!({ "count": a.stuck_in_todo, "hint": STUCK_IN_TODO_HINT });
+                }
                 // Coded like the CLI's `warning check.no_mutants:` line.
                 if let Some(w) = a.warning {
                     out["warning"] = json!({ "code": "check.no_mutants", "message": w });

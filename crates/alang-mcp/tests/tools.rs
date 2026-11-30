@@ -919,6 +919,41 @@ fn check_reports_adequacy() {
     );
     let ds = f.call("check", json!({ "adequacy": true })).unwrap_err();
     assert_eq!(ds[0].code, "mcp.bad_params");
+    // Mutants update refused, and ones that left the law's path in todo, are counted with a
+    // hint; neither field is there when its count is 0.
+    assert_eq!(a["unapplied"]["count"], 5, "{a}");
+    assert_eq!(a["dropped"], 5, "{a}");
+    assert!(a.get("stuck_in_todo").is_none(), "{a}");
+    assert!(r["adequacy"].get("unapplied").is_none(), "{r}");
+    f.call(
+        "define",
+        json!({ "source": "(def tag : (-> Char Int (Pair Char Int)) (fn (c n) (Pair c (+ n 1))))
+(def bump (fn (x) (match (tag #\\a x) ((Pair _ m) m))))
+(law bump-adds (fn (x) (eq (bump x) (+ x 1))))
+(def tag2 (fn (c n) (Pair c (+ n 1))))
+(def bump2 (fn (x) (match (tag2 #\\a x) ((Pair _ m) m))))
+(law bump2-adds (fn (x) (eq (bump2 x) (+ x 1))))" }),
+    )
+    .unwrap();
+    let r = f
+        .call(
+            "check",
+            json!({ "name": "bump-adds", "target": "tag", "adequacy": true }),
+        )
+        .unwrap();
+    let u = &r["adequacy"]["unapplied"];
+    assert!(u["count"].as_u64().unwrap() >= 1, "{r}");
+    assert_eq!(u["hint"], alang_check::adequacy::UNAPPLIED_HINT, "{r}");
+    assert!(r["adequacy"].get("stuck_in_todo").is_none(), "{r}");
+    let r = f
+        .call(
+            "check",
+            json!({ "name": "bump2-adds", "target": "tag2", "adequacy": true }),
+        )
+        .unwrap();
+    let s = &r["adequacy"]["stuck_in_todo"];
+    assert!(s["count"].as_u64().unwrap() >= 1, "{r}");
+    assert_eq!(s["hint"], alang_check::adequacy::STUCK_IN_TODO_HINT, "{r}");
 }
 
 #[test]

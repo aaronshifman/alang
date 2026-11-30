@@ -1020,6 +1020,14 @@ fn lock_unlock_and_adequacy() {
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.starts_with("sort: 1/2 mutants killed"), "{out}");
+    // The mutants update refused are noted with the MCP reply's hint.
+    assert!(
+        out.contains(&format!(
+            "\nnote check.unapplied: 5 of the dropped mutants did not apply; hint: {}\n",
+            alang_check::adequacy::UNAPPLIED_HINT
+        )),
+        "{out}"
+    );
     assert!(
         out.contains("survived arm.body at sort/body/fn-body"),
         "{out}"

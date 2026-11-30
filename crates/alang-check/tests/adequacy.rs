@@ -55,6 +55,7 @@ fn accounted(c: &Codebase, a: &Adequacy) {
         "{a:#?}"
     );
     assert_eq!(a.warning.is_some(), a.run == 0, "{a:#?}");
+    assert!(a.unapplied + a.stuck_in_todo <= a.dropped, "{a:#?}");
     assert_eq!(a.killed_mutants.len(), a.killed as usize, "{a:#?}");
     for k in &a.killed_mutants {
         assert!(
@@ -490,6 +491,8 @@ fn a_mutant_that_breaks_the_laws_path_does_not_survive() {
             .all(|s| !s.mutant_source.contains("(+ c 1)")),
         "{a:#?}"
     );
+    // That mutant applied, but left bump in todo: counted apart from the other drops.
+    assert!(a.stuck_in_todo >= 1, "{a:#?}");
     // (Pair n (+ n 1)) fits bump and differs only where the law does not look: a survivor.
     assert_eq!(a.survived.len(), 1, "{a:#?}");
     assert!(
@@ -521,4 +524,46 @@ fn a_law_drops_mutants_that_break_its_targets_spec() {
     accounted(&c, &a);
     assert!(!a.survived.iter().any(|s| s.diff == "- x\n+ y"), "{a:#?}");
     assert!(a.dropped >= 1, "{a:#?}");
+}
+
+/// With tag annotated, a mutant that changes its type is refused by `update` itself: it is
+/// counted as unapplied, not as stuck in todo.
+#[test]
+fn mutants_update_refuses_are_counted_as_unapplied() {
+    let mut c = cb(
+        "(def tag : (-> Char Int (Pair Char Int)) (fn (c n) (Pair c (+ n 1))))
+(def bump (fn (x) (match (tag #\\a x) ((Pair _ m) m))))
+(law bump-adds (fn (x) (eq (bump x) (+ x 1))))",
+    );
+    let a = adequacy(&mut c, "bump-adds", Some("tag"), &AdequacyConfig::default()).unwrap();
+    accounted(&c, &a);
+    assert!(a.unapplied >= 1, "{a:#?}");
+    assert_eq!(a.stuck_in_todo, 0, "{a:#?}");
+    // The annotation also rules out (Pair n (+ n 1)), the unannotated run's survivor.
+    assert!(a.survived.is_empty(), "{a:#?}");
+}
+
+/// An assumed helper whose caller is annotated without div (std's int.pow and pow-up): each
+/// mutant of the helper carries the re-affirmed claim, so the caller leaves todo and the law
+/// runs the mutant instead of dropping it as stuck.
+#[test]
+fn mutants_of_an_assumed_helper_reach_an_annotated_caller() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def down (fn (n acc) (if (<= n 0) acc (down (- n 1) (+ acc 2)))))
+(assume-total down)
+(def twice : (-> Int (! [] Int)) (fn (n) (down n 0)))
+(law twice-doubles (fn (n) (if (< n 0) true (if (< n 50) (eq (twice n) (* 2 n)) true))))",
+    )
+    .unwrap();
+    let a = adequacy(
+        &mut c,
+        "twice-doubles",
+        Some("down"),
+        &AdequacyConfig::default(),
+    )
+    .unwrap();
+    accounted(&c, &a);
+    assert_eq!(a.stuck_in_todo, 0, "{a:#?}");
+    assert!(a.run >= 1, "{a:#?}");
 }

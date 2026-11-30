@@ -77,9 +77,23 @@ pub struct Adequacy {
     /// equivalent to the subject or to an earlier mutant. `run + dropped + unrun + capped` is
     /// the number of mutants generated.
     pub dropped: u32,
+    /// Of the `dropped` mutants, those `update` refused (with the subject's assumption
+    /// re-affirmed, when it has one). See [`UNAPPLIED_HINT`].
+    #[serde(default)]
+    pub unapplied: u32,
+    /// Of the `dropped` mutants, those that applied but left a definition the properties reach
+    /// in todo, so the properties never ran them. See [`STUCK_IN_TODO_HINT`].
+    #[serde(default)]
+    pub stuck_in_todo: u32,
     /// Set when no mutant ran, so the score says nothing about the spec.
     pub warning: Option<String>,
 }
+
+/// What to do about [`Adequacy::unapplied`] mutants.
+pub const UNAPPLIED_HINT: &str = "update refused these mutants: most do not type-check, which is expected; if every mutant is refused, check that the subject's annotation and effects leave room to change it";
+
+/// What to do about [`Adequacy::stuck_in_todo`] mutants.
+pub const STUCK_IN_TODO_HINT: &str = "a definition between the subject and the properties went to todo with each of these mutants, so they were never checked; apply one with update and read todo for the reason";
 
 fn no_target(msg: String, hint: &str) -> Diagnostic {
     Diagnostic::new("check.no_target", msg).hint(hint)
@@ -231,8 +245,8 @@ fn baseline(
 /// when that changes. 2: mutants of an assumed-total subject carry the assumption. 3: a
 /// survivor whose properties reach a definition it broke is dropped. 4: results list the killed
 /// mutants (`killed_mutants`); a law's mutant that no longer conforms to its target's own spec is
-/// dropped.
-const SCORING_VERSION: u32 = 4;
+/// dropped. 5: results count the `unapplied` and `stuck_in_todo` mutants.
+const SCORING_VERSION: u32 = 5;
 
 fn spec_key(props: &[PropInfo]) -> Hash {
     let ms: Vec<MemberRef> = props.iter().map(|p| p.member).collect();
@@ -302,8 +316,14 @@ fn picked(len: usize, max: usize) -> Vec<usize> {
 /// What one mutant did: dropped (did not fit, or equivalent), not run for lack of time, or run.
 enum Tried {
     Dropped,
+    /// Dropped: `update` refused it.
+    Unapplied,
+    /// Dropped: it left a definition the properties reach in todo.
+    StuckInTodo,
     Unrun,
-    Ran { killed: bool },
+    Ran {
+        killed: bool,
+    },
 }
 
 /// Mutates `name`'s subject (its spec's definition, or `target` for a law) and reports which
@@ -381,6 +401,8 @@ pub fn adequacy(
         unrun: 0,
         capped: (all.len() - chosen.len()) as u32,
         dropped: 0,
+        unapplied: 0,
+        stuck_in_todo: 0,
         warning: None,
     };
     for m in chosen.into_iter().map(|i| &all[i]) {
@@ -401,13 +423,13 @@ pub fn adequacy(
                 },
             };
             let Some(u) = fits(cb.update(&subject_name, &src))? else {
-                return Ok(Tried::Dropped);
+                return Ok(Tried::Unapplied);
             };
             let mut todo = u.todo;
             if assumed {
                 let Some(r) = fits(cb.update(&subject_name, &format!("(assume-total {subject_name})")))?
                 else {
-                    return Ok(Tried::Dropped);
+                    return Ok(Tried::Unapplied);
                 };
                 // Re-affirming re-checks the dependents, so what still needs work is what the
                 // store holds now.
@@ -482,12 +504,20 @@ pub fn adequacy(
             // A property that reaches the subject only through a definition the mutant broke
             // (it keeps its old version, in `todo`) never ran the mutant there: not a survivor.
             if reaches_todo(cb, &props, &todo)? {
-                return Ok(Tried::Dropped);
+                return Ok(Tried::StuckInTodo);
             }
             Ok(Tried::Ran { killed: false })
         })??;
         match tried {
             Tried::Dropped => out.dropped += 1,
+            Tried::Unapplied => {
+                out.dropped += 1;
+                out.unapplied += 1;
+            }
+            Tried::StuckInTodo => {
+                out.dropped += 1;
+                out.stuck_in_todo += 1;
+            }
             Tried::Unrun => out.unrun += 1,
             Tried::Ran { killed } => {
                 out.run += 1;

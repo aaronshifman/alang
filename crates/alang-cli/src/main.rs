@@ -642,6 +642,20 @@ fn adequacy(
         {
             lines.push(format!("warning check.no_mutants: {w}"));
         }
+        // Coded like the MCP reply's `unapplied` and `stuck_in_todo` fields.
+        use alang_check::adequacy::{STUCK_IN_TODO_HINT, UNAPPLIED_HINT};
+        if a.unapplied > 0 {
+            lines.push(format!(
+                "note check.unapplied: {} of the dropped mutants did not apply; hint: {UNAPPLIED_HINT}",
+                a.unapplied
+            ));
+        }
+        if a.stuck_in_todo > 0 {
+            lines.push(format!(
+                "note check.stuck_in_todo: {} of the dropped mutants stayed in todo; hint: {STUCK_IN_TODO_HINT}",
+                a.stuck_in_todo
+            ));
+        }
         for s in &a.survived {
             lines.push(format!("survived {} at {}:", s.operator, s.path));
             lines.extend(s.diff.lines().map(|l| format!("  {l}")));

@@ -31,6 +31,7 @@ fn pass(prop: MemberRef) -> CheckRecord {
         evidence: "sampled".into(),
         bound: None,
         complete: false,
+        generator: alang_check::GENERATOR_VERSION,
     }
 }
 

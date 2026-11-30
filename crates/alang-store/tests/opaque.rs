@@ -285,6 +285,7 @@ fn plant(c: &mut Codebase, prop: MemberRef) {
         evidence: "sampled".into(),
         bound: None,
         complete: false,
+        generator: 0,
     })
     .unwrap();
 }

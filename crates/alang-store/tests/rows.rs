@@ -27,6 +27,7 @@ fn rec(prop: MemberRef, status: &str, evidence: &str, trials: u32) -> CheckRecor
         evidence: evidence.into(),
         bound: None,
         complete: false,
+        generator: 0,
     }
 }
 

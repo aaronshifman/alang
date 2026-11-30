@@ -15,7 +15,7 @@ use alang_types::{Ty, ints, property_params, subst_gen};
 use crate::deepen::{Deepened, deepen};
 use crate::enumerate::Enumerator;
 use crate::evidence::Evidence;
-use crate::generate::{Gen, data_names};
+use crate::generate::{GENERATOR_VERSION, Gen, data_names};
 use crate::harness::{Extra, Harness, Trial};
 use crate::order::callee_first;
 use crate::precondition::preconditions;
@@ -233,6 +233,7 @@ pub(crate) fn to_record(
         evidence: r.evidence.unwrap_or(Evidence::Sampled).as_str().into(),
         bound: r.evidence.and_then(Evidence::bound),
         complete: r.evidence.is_some_and(Evidence::complete),
+        generator: GENERATOR_VERSION,
     }
 }
 
@@ -322,14 +323,18 @@ pub(crate) fn runnable(
 }
 
 /// The cached result of running `p` against `implementation`. A record of a verdict that
-/// needs no run (written by an older version) is ignored: it may be stale.
+/// needs no run (written by an older version) is ignored: it may be stale. So is a sampled
+/// verdict drawn by an older sampler (N5a A2): its inputs missed what the sampler draws now.
 fn cached_run(
     cb: &Codebase,
     p: &PropInfo,
     implementation: Option<MemberRef>,
 ) -> Result<Option<CheckRecord>, Diagnostic> {
     Ok(cb.check_record(p.member, implementation)?.filter(|r| {
-        r.status != "unimplemented" && r.status != "type_mismatch" && r.status != "effectful"
+        r.status != "unimplemented"
+            && r.status != "type_mismatch"
+            && r.status != "effectful"
+            && !(r.evidence == "sampled" && r.generator < GENERATOR_VERSION)
     }))
 }
 

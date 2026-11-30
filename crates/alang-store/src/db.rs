@@ -127,6 +127,9 @@ pub struct CheckRecord {
     /// For `exhaustive`: the inputs that ran are all the inputs there are. Stored as
     /// `COMPLETE_VERSION`; a claim stored by an older evidence version reads as `false`.
     pub complete: bool,
+    /// The sampler version (`alang_check::GENERATOR_VERSION`) that produced a sampled verdict; 0
+    /// for records older than N5a.
+    pub generator: u32,
 }
 
 const SCHEMA: &str = "
@@ -150,6 +153,7 @@ CREATE TABLE IF NOT EXISTS checks (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
   status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL, counterexample TEXT, fault TEXT, discarded INTEGER,
   evidence TEXT NOT NULL DEFAULT 'sampled', bound INTEGER, complete INTEGER NOT NULL DEFAULT 0,
+  generator INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (prop_hash, prop_idx, impl_hash, impl_idx));
 CREATE TABLE IF NOT EXISTS proofs (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
@@ -334,7 +338,10 @@ pub(crate) fn init(conn: &Connection) -> DbResult<()> {
         });
     }
     conn.execute_batch(SCHEMA).map_err(internal)?;
-    if !has_column(conn, "checks", "discarded")? || !has_column(conn, "checks", "evidence")? {
+    if !has_column(conn, "checks", "discarded")?
+        || !has_column(conn, "checks", "evidence")?
+        || !has_column(conn, "checks", "generator")?
+    {
         // An old image: migrate under a write lock, checking again inside it, so two processes
         // opening the same image at once cannot both add a column. All or nothing.
         conn.execute_batch("BEGIN IMMEDIATE").map_err(internal)?;
@@ -373,6 +380,12 @@ fn migrate_checks(conn: &Connection) -> DbResult<()> {
              UPDATE checks SET evidence = 'example' WHERE status = 'passed' AND trials = 1;",
         )
         .map_err(internal)?;
+    }
+    // Images made before N5a have no `generator` column. Their rows read as sampler version 0,
+    // so their sampled passes re-run under the current sampler.
+    if !has_column(conn, "checks", "generator")? {
+        conn.execute_batch("ALTER TABLE checks ADD COLUMN generator INTEGER NOT NULL DEFAULT 0")
+            .map_err(internal)?;
     }
     Ok(())
 }
@@ -815,7 +828,7 @@ pub(crate) const COMPLETE_VERSION: i64 = 2;
 
 /// The `checks` columns after the key, in the order [`check_at`] reads them.
 pub(crate) const CHECK_FIELDS: &str =
-    "status, trials, seed, counterexample, fault, discarded, evidence, bound, complete";
+    "status, trials, seed, counterexample, fault, discarded, evidence, bound, complete, generator";
 
 /// A `checks` row for `(prop, implementation)` whose [`CHECK_FIELDS`] start at column `at`.
 pub(crate) fn check_at(
@@ -836,6 +849,7 @@ pub(crate) fn check_at(
         evidence: r.get(at + 6)?,
         bound: r.get(at + 7)?,
         complete: r.get::<_, i64>(at + 8)? == COMPLETE_VERSION,
+        generator: r.get(at + 9)?,
     })
 }
 
@@ -862,8 +876,8 @@ pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO checks
          (prop_hash, prop_idx, impl_hash, impl_idx, status, trials, seed, counterexample, fault,
-          discarded, evidence, bound, complete)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+          discarded, evidence, bound, complete, generator)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             &r.prop.hash.0[..],
             r.prop.idx,
@@ -877,7 +891,8 @@ pub(crate) fn put_check(conn: &Connection, r: &CheckRecord) -> DbResult<()> {
             r.discarded,
             r.evidence,
             r.bound,
-            if r.complete { COMPLETE_VERSION } else { 0 }
+            if r.complete { COMPLETE_VERSION } else { 0 },
+            r.generator
         ],
     )
     .map_err(internal)?;
@@ -1102,6 +1117,7 @@ mod tests {
             evidence: "sampled".into(),
             bound: None,
             complete: false,
+            generator: 0,
         };
         put_check(&c, &law).unwrap();
         assert_eq!(get_check(&c, m(1, 0), None).unwrap(), Some(law.clone()));
@@ -1117,6 +1133,7 @@ mod tests {
             evidence: "sampled".into(),
             bound: None,
             complete: false,
+            generator: 0,
         };
         put_check(&c, &spec).unwrap();
         assert_eq!(get_check(&c, m(1, 0), Some(m(2, 3))).unwrap(), Some(spec));
@@ -1143,6 +1160,7 @@ mod tests {
             evidence: "exhaustive".into(),
             bound: Some(0),
             complete: true,
+            generator: 0,
         };
         put_check(&c, &full).unwrap();
         assert_eq!(get_check(&c, m(1, 0), None).unwrap(), Some(full.clone()));
@@ -1156,5 +1174,36 @@ mod tests {
                 ..full
             })
         );
+    }
+
+    /// A format-6 image made before N5a has every `checks` column but `generator`: opening it adds
+    /// the column, and its rows read as made by sampler version 0, so a sampled pass re-runs.
+    #[test]
+    fn an_image_without_the_generator_column_gets_it() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE checks (
+               prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
+               status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL, counterexample TEXT, fault TEXT, discarded INTEGER,
+               evidence TEXT NOT NULL DEFAULT 'sampled', bound INTEGER, complete INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (prop_hash, prop_idx, impl_hash, impl_idx));",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO checks VALUES (?1, 0, X'', 0, 'passed', 100, 5, NULL, NULL, NULL, 'sampled', NULL, 0)",
+            params![&m(1, 0).hash.0[..]],
+        )
+        .unwrap();
+        assert!(!has_column(&c, "checks", "generator").unwrap());
+        init(&c).unwrap();
+        assert!(has_column(&c, "checks", "generator").unwrap());
+        let r = get_check(&c, m(1, 0), None).unwrap().unwrap();
+        assert_eq!(
+            (r.evidence.as_str(), r.trials, r.generator),
+            ("sampled", 100, 0)
+        );
+        // Opening again changes nothing.
+        init(&c).unwrap();
+        assert_eq!(get_check(&c, m(1, 0), None).unwrap(), Some(r));
     }
 }

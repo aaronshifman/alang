@@ -21,7 +21,19 @@ fn record(prop: MemberRef, evidence: &str, bound: Option<u32>, complete: bool) -
         evidence: evidence.into(),
         bound,
         complete,
+        generator: 0,
     }
+}
+
+#[test]
+fn check_records_keep_their_generator_version() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(law l (fn (x) (eq x x)))").unwrap();
+    let p = c.props().unwrap().remove(0).member;
+    let mut r = record(p, "sampled", None, false);
+    r.generator = 7;
+    c.record_check(&r).unwrap();
+    assert_eq!(c.check_record(p, None).unwrap().unwrap().generator, 7);
 }
 
 #[test]

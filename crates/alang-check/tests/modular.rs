@@ -808,6 +808,7 @@ fn a_refuted_callee_prop_is_no_axiom_even_before_its_proof_is_forgotten() {
         evidence: "sampled".into(),
         bound: None,
         complete: false,
+        generator: alang_check::GENERATOR_VERSION,
     })
     .unwrap();
     assert!(c.proof_record(one, f).unwrap().is_some());

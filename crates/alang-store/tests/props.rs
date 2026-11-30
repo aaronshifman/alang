@@ -291,6 +291,7 @@ fn todo_is_derived_from_check_results() {
         evidence: "sampled".into(),
         bound: None,
         complete: false,
+        generator: 0,
     })
     .unwrap();
     let todo = c.todo().unwrap();
@@ -348,6 +349,7 @@ fn failed(
         evidence: "sampled".into(),
         bound: None,
         complete: false,
+        generator: 0,
     })
     .unwrap();
 }

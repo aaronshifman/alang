@@ -71,6 +71,7 @@ fn pass(prop: MemberRef, evidence: Evidence) -> CheckRecord {
         evidence: evidence.as_str().into(),
         bound: evidence.bound(),
         complete: evidence.complete(),
+        generator: alang_check::GENERATOR_VERSION,
     }
 }
 

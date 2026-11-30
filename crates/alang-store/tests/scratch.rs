@@ -203,6 +203,7 @@ fn record(prop: MemberRef, discarded: Option<u32>) -> CheckRecord {
         evidence: "sampled".into(),
         bound: None,
         complete: false,
+        generator: 0,
     }
 }
 

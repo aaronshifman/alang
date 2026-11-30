@@ -26,6 +26,7 @@ fn pass(e: Evidence, trials: u32) -> CheckRecord {
         evidence: e.as_str().into(),
         bound: e.bound(),
         complete: e.complete(),
+        generator: alang_check::GENERATOR_VERSION,
     }
 }
 

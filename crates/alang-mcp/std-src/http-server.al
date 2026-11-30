@@ -58,7 +58,7 @@
     (Cons (Pair (Pair false "a+b") "a+b") (Cons (Pair (Pair true "%2B+") "+ ") (Cons (Pair (Pair true "100%") "100%")
     (Cons (Pair (Pair true "%G1") "%G1") (Cons (Pair (Pair true "%1G") "%1G") (Cons (Pair (Pair true "é%41") "éA")
     (Cons (Pair (Pair true "%2f%2F%7e%00") (from-chars (Cons #\/ (Cons #\/ (Cons #\~ (Cons (int->char 0) (Nil)))))))
-    (Cons (Pair (Pair false "%2525") "%25") (Nil)))))))))))))))))))))))))
+    (Cons (Pair (Pair false "%2525") "%25") (Cons (Pair (Pair true "%C3%A9%FF") "Ã©ÿ") (Nil))))))))))))))))))))))))))
 ; s with each %XX (two hex digits, either case) made the byte XX, and with + made a space
 ; first when plus; a % that starts no escape stays. The bytes are then read as text as
 ; internal.decode reads them (UTF-8, else ISO 8859-1). An escape never takes a %, so the text
@@ -139,30 +139,41 @@
 ; Test-only: a generated string as a query ("" stays "", else as internal.as-seg).
 (def internal.as-query (fn (q) (if (eq q "") "" (internal.as-seg q))))
 
-(spec internal.request-target : (-> String String (! [exn] (Result (Pair String String) Unit)))
+(spec internal.request-target : (-> String String (! [exn] (Result (Pair (Option String) (Pair String String)) Unit)))
   (prop forms (fn (sec ps q) (let ((path (internal.as-path ps)) (qq (internal.as-query q)))
-    (if (eq (internal.request-target "GET" (internal.target path qq)) (Ok (Pair path qq)))
-        (eq (internal.request-target "PUT" (url-show (internal.url-of (if sec (internal.Https) (internal.Http)) "h" 80 path qq))) (Ok (Pair path qq)))
+    (if (eq (internal.request-target "GET" (internal.target path qq)) (Ok (Pair (None) (Pair path qq))))
+        (eq (internal.request-target "PUT" (url-show (internal.url-of (if sec (internal.Https) (internal.Http)) "h" 80 path qq)))
+            (Ok (Pair (Some (if sec "h:80" "h")) (Pair path qq))))
         false))))
-  (prop examples (fn () (all (fn (x) (match x ((Pair (Pair m t) r) (eq (internal.request-target m t) r))))
-    (Cons (Pair (Pair "GET" "/") (Ok (Pair "/" ""))) (Cons (Pair (Pair "GET" "/a?b=c?d") (Ok (Pair "/a" "b=c?d")))
-    (Cons (Pair (Pair "GET" "/a?") (Ok (Pair "/a" ""))) (Cons (Pair (Pair "OPTIONS" "*") (Ok (Pair "*" "")))
-    (Cons (Pair (Pair "GET" "*") (Err unit)) (Cons (Pair (Pair "options" "*") (Err unit)) (Cons (Pair (Pair "OPTIONS" "/x") (Ok (Pair "/x" "")))
-    (Cons (Pair (Pair "GET" "http://x:8/a?b") (Ok (Pair "/a" "b"))) (Cons (Pair (Pair "GET" "HTTPS://x/a") (Ok (Pair "/a" "")))
-    (Cons (Pair (Pair "GET" "http://x") (Ok (Pair "/" ""))) (Cons (Pair (Pair "GET" "ftp://x/") (Err unit)) (Cons (Pair (Pair "GET" "x") (Err unit))
+  (prop examples (fn () (let ((origin (fn (path q) (Ok (Pair (None) (Pair path q))))) (abs (fn (a path q) (Ok (Pair (Some a) (Pair path q))))))
+    (all (fn (x) (match x ((Pair (Pair m t) r) (eq (internal.request-target m t) r))))
+    (Cons (Pair (Pair "GET" "/") (origin "/" "")) (Cons (Pair (Pair "GET" "/a?b=c?d") (origin "/a" "b=c?d"))
+    (Cons (Pair (Pair "GET" "/a?") (origin "/a" "")) (Cons (Pair (Pair "OPTIONS" "*") (origin "*" ""))
+    (Cons (Pair (Pair "GET" "*") (Err unit)) (Cons (Pair (Pair "options" "*") (Err unit)) (Cons (Pair (Pair "OPTIONS" "/x") (origin "/x" ""))
+    (Cons (Pair (Pair "GET" "http://x:8/a?b") (abs "x:8" "/a" "b")) (Cons (Pair (Pair "GET" "HTTPS://x/a") (abs "x" "/a" ""))
+    (Cons (Pair (Pair "GET" "http://x") (abs "x" "/" "")) (Cons (Pair (Pair "GET" "http://x:80/") (abs "x" "/" ""))
+    (Cons (Pair (Pair "GET" "http://x:443/") (abs "x:443" "/" "")) (Cons (Pair (Pair "GET" "https://x:80/") (abs "x:80" "/" ""))
+    (Cons (Pair (Pair "GET" "http://[::1]:8/a") (abs "[::1]:8" "/a" "")) (Cons (Pair (Pair "GET" "http://[::1]/") (abs "[::1]" "/" ""))
+    (Cons (Pair (Pair "GET" "ftp://x/") (Err unit)) (Cons (Pair (Pair "GET" "x") (Err unit))
     (Cons (Pair (Pair "CONNECT" "h:443") (Err unit)) (Cons (Pair (Pair "GET" "") (Err unit)) (Cons (Pair (Pair "GET" "*x") (Err unit))
-    (Cons (Pair (Pair "GET" "//x/a") (Ok (Pair "//x/a" ""))) (Cons (Pair (Pair "OPTIONS" "http://x/*") (Ok (Pair "/*" "")))
-    (Nil))))))))))))))))))))))
-; A request target as (Pair path query) (RFC 9112 §3.2): origin-form "/path?query"; "*" for
-; OPTIONS only; absolute-form "http://…" or "https://…" as url-parse reads it, keeping its path
-; and query (the scheme and authority are ignored: the Host header names the host). Anything
-; else is (Err unit).
-(def internal.request-target : (-> String String (! [exn] (Result (Pair String String) Unit))) (fn (m t)
-  (if (eq t "*") (if (eq m "OPTIONS") (Ok (Pair "*" "")) (Err unit))
-    (if (starts-with "/" t) (Ok (internal.split-target t))
-      (match (url-parse t)
-        ((Ok u) (internal.parts u (fn (_ _ _ path q) (Ok (Pair path q)))))
-        ((Err _) (Err unit)))))))
+    (Cons (Pair (Pair "GET" "//x/a") (origin "//x/a" "")) (Cons (Pair (Pair "OPTIONS" "http://x/*") (abs "x" "/*" ""))
+    (Cons (Pair (Pair "GET" "/a#b") (Err unit)) (Cons (Pair (Pair "GET" "http://x/a#b") (Err unit)) (Cons (Pair (Pair "GET" "/a?b#") (Err unit))
+    (Cons (Pair (Pair "OPTIONS" "*#") (Err unit))
+    (Nil))))))))))))))))))))))))))))))))
+; A request target as (Pair authority (Pair path query)) (RFC 9112 §3.2): origin-form
+; "/path?query" and "*" (for OPTIONS only) have no authority; absolute-form "http://…" or
+; "https://…" is read by url-parse, keeping its path and query, and its authority is
+; host[:port] as the Host header writes it (internal.host-port: an IPv6 host in brackets, the
+; port when it is not the scheme's default; url-parse does not say whether the port was
+; written, so "http://x:80/" is "x"). A target holding a # (a fragment, which a client never
+; sends) is (Err unit) in every form, as is anything else.
+(def internal.request-target : (-> String String (! [exn] (Result (Pair (Option String) (Pair String String)) Unit))) (fn (m t)
+  (if (is-some (string-find "#" t)) (Err unit)
+    (if (eq t "*") (if (eq m "OPTIONS") (Ok (Pair (None) (Pair "*" ""))) (Err unit))
+      (if (starts-with "/" t) (Ok (Pair (None) (internal.split-target t)))
+        (match (url-parse t)
+          ((Ok u) (internal.parts u (fn (sc h port path q) (Ok (Pair (Some (internal.host-port h port (internal.default-port sc))) (Pair path q))))))
+          ((Err _) (Err unit))))))))
 
 ; ---------------------------------------------------------------- framing and the head
 
@@ -185,43 +196,51 @@
 ; coding, 501 under any other, 400 for a Transfer-Encoding with no coding; else every
 ; Content-Length a decimal and all equal (400 else), over mx 413; else no body.
 (def internal.req-framing : (-> Int (List (Pair String String)) (! [exn] (Result internal.Frame Int))) (fn (mx hs)
-  (let ((te (is-some (header-get "transfer-encoding" hs))))
-    (if (if te (is-some (header-get "content-length" hs)) false) (Err 400)
+  (let ((te (is-some (nth 0 (internal.fields hs "transfer-encoding")))) (cls (internal.fields hs "content-length")))
+    (if (if te (is-some (nth 0 cls)) false) (Err 400)
       (match (internal.te-framing hs)
         ((Some (Ok fr)) (Ok fr))
         ((Some (Err _)) (Err 501))
         ((None) (if te (Err 400)
-          (match (internal.sized mx (internal.fields hs "content-length"))
+          (match (internal.sized mx cls)
             ((Ok (internal.UntilClose)) (Ok (internal.Sized 0)))
             ((Ok fr) (Ok fr))
             ((Err (HttpTooLarge)) (Err 413))
             ((Err _) (Err 400))))))))))
 
-; The head's lines (request line first) as the request, with an empty body, and its framing,
-; with max-body mx; or (Pair status reason): the request line (internal.request-line), the
-; target (internal.request-target), each header line (internal.header; obs-fold is refused, as
-; a line starting with a space or tab has no name), exactly one Host for HTTP/1.1 and at most
-; one for HTTP/1.0, then the framing (internal.req-framing).
-(def internal.req-head : (-> Int (List Bytes) (! [exn] (Result (Pair ServerRequest internal.Frame) (Pair Int String)))) (fn (mx lines)
-  (match lines
-    ((Nil) (Err (Pair 400 "bad request line")))
-    ((Cons l rest) (match (internal.request-line l)
-      ((Err c) (Err (Pair c (if (eq c 505) "http version not supported" "bad request line"))))
-      ((Ok (Pair m (Pair t minor))) (match (internal.request-target m t)
-        ((Err _) (Err (Pair 400 "bad request target")))
-        ((Ok (Pair path q)) (match (option-map reverse (fold (fn (acc x) (option-bind (fn (hs) (option-map (fn (h) (Cons h hs)) (internal.header x))) acc)) (Some (Nil)) rest))
-          ((None) (Err (Pair 400 "bad header")))
-          ((Some hs) (let ((hosts (length (filter (fn (h) (match h ((Pair k _) (eq (internal.lower k) "host")))) hs))))
-            (if (if (eq minor 1) (eq hosts 1) (< hosts 2))
+; The request line l and the header lines hls as the request, with an empty body, and its
+; framing, with max-body mx; or (Pair status reason): the request line (internal.request-line),
+; the target (internal.request-target), each header line (internal.header; obs-fold is refused,
+; as a line starting with a space or tab has no name), exactly one Host field for HTTP/1.1 and
+; at most one for HTTP/1.0 (counted as internal.fields counts them, so "Host: a, b" is two), no
+; Transfer-Encoding on HTTP/1.0 (RFC 9112 §6.1: "bad framing"), then the framing
+; (internal.req-framing). An absolute-form target's authority replaces the Host header's value,
+; in its place and under its name as received (RFC 9112 §3.2.2: the server ignores the Host it
+; received), or is added as a last header "Host" to an HTTP/1.0 request that sent none.
+(def internal.req-head : (-> Int Bytes (List Bytes) (! [exn] (Result (Pair ServerRequest internal.Frame) (Pair Int String)))) (fn (mx l hls)
+  (match (internal.request-line l)
+    ((Err c) (Err (Pair c (if (eq c 505) "http version not supported" "bad request line"))))
+    ((Ok (Pair m (Pair t minor))) (match (internal.request-target m t)
+      ((Err _) (Err (Pair 400 "bad request target")))
+      ((Ok (Pair auth (Pair path q))) (match (option-map reverse (fold (fn (acc x) (option-bind (fn (hs) (option-map (fn (h) (Cons h hs)) (internal.header x))) acc)) (Some (Nil)) hls))
+        ((None) (Err (Pair 400 "bad header")))
+        ((Some hs) (let ((hosts (length (internal.fields hs "host"))))
+          (if (if (eq minor 1) (eq hosts 1) (< hosts 2))
+            (if (if (eq minor 0) (is-some (nth 0 (internal.fields hs "transfer-encoding"))) false) (Err (Pair 400 "bad framing"))
               (match (internal.req-framing mx hs)
                 ((Err c) (Err (Pair c (if (eq c 413) "body too large" (if (eq c 501) "unsupported transfer-encoding" "bad framing")))))
-                ((Ok fr) (Ok (Pair (SrvRequest m path q (internal.query-pairs q) hs #x"" (Pair "" 0) minor (Nil)) fr))))
-              (Err (Pair 400 "missing or repeated host"))))))))))))))
+                ((Ok fr) (let ((hs2 (match auth
+                                      ((None) hs)
+                                      ((Some a) (if (eq hosts 0) (append hs (Cons (Pair "Host" a) (Nil)))
+                                                  (map (fn (h) (if (is-some (nth 0 (internal.fields (Cons h (Nil)) "host"))) (match h ((Pair k _) (Pair k a))) h)) hs))))))
+                  (Ok (Pair (SrvRequest m path q (internal.query-pairs q) hs2 #x"" (Pair "" 0) minor (Nil)) fr))))))
+            (Err (Pair 400 "missing or repeated host"))))))))))))
 
 ; ---------------------------------------------------------------- the request parser
 
 ; One step of the parser: (Left p), it took at least one byte and goes on from p; (Right s), it
-; stops with s (ReqNeedMore when the bytes it holds decide nothing more). At the end of the head
+; stops with s (ReqNeedMore when the bytes it holds decide nothing more). Empty lines before the
+; request line are skipped (RFC 9112 §2.2), counted against max-head like the head's lines. At the end of the head
 ; it stops with ReqContinue when the request is HTTP/1.1, has Expect: 100-continue (any case),
 ; a body is expected, and no body byte has arrived.
 (def internal.req-step : (-> ReqParser (! [exn] (Either ReqParser ReqStep))) (fn (p) (match p ((ReqParser mh mb buf ph)
@@ -232,14 +251,16 @@
         ((Some (Err _)) (Right (ReqBad 431 "head too large")))
         ((Some (Ok (Pair l rest))) (let ((u (+ used (- n (bytes-length rest)))))
           (if (> (bytes-length l) 0) (Left (ReqParser mh mb rest (internal.ReqHead 0 u (Cons l lines))))
-            (match (internal.req-head mb (reverse lines))
+            (match (reverse lines)
+              ((Nil) (Left (ReqParser mh mb rest (internal.ReqHead 0 u (Nil)))))
+              ((Cons first hls) (match (internal.req-head mb first hls)
               ((Err (Pair code why)) (Right (ReqBad code why)))
               ((Ok (Pair req fr)) (let ((q (ReqParser mh mb rest (internal.ReqBody req fr (Nil) 0))))
                 (match req ((SrvRequest _ _ _ _ hs _ _ minor _)
                   (if (if (eq (bytes-length rest) 0) (if (eq minor 1) (if (eq fr (internal.Sized 0)) false
                         (eq (option-map internal.lower (header-get "expect" hs)) (Some "100-continue"))) false) false)
                     (Right (ReqContinue q))
-                    (Left q))))))))))))
+                    (Left q))))))))))))))
       ((internal.ReqBody req fr st total) (match (internal.body-step mb mh fr st total buf)
         ((internal.BodyGo b fr2 st2 t2) (Left (ReqParser mh mb b (internal.ReqBody req fr2 st2 t2))))
         ((internal.BodyWait fr2) (wait (internal.ReqBody req fr2 st total)))
@@ -274,7 +295,7 @@
   (prop waits (fn () (all (fn (x) x) (internal.req-wait-examples parse-request)))))
 (def parse-request : (-> Bytes ReqParser (! [exn] ReqStep)) (fn (chunk p) (match p ((ReqParser mh mb buf ph)
   (if (eq (bytes-length chunk) 0)
-    (if (eq ph (internal.ReqHead 0 0 (Nil))) (ReqEof) (ReqBad 400 "connection closed early"))
+    (if (match ph ((internal.ReqHead _ _ (Nil)) (eq (bytes-length buf) 0)) (_ false)) (ReqEof) (ReqBad 400 "connection closed early"))
     (internal.req-run (ReqParser mh mb (bytes-append buf chunk) ph)))))))
 
 ; ---------------------------------------------------------------- the response head
@@ -429,8 +450,9 @@
 (def internal.req-line-examples (fn (pr split) (let ((ok (fn (s want) (internal.req-parses pr split 999 99 s want))) (hh "\r\nHost: h\r\n\r\n"))
   (Cons (ok (string-append "GET / HTTP/1.1" hh) (internal.get-h "/" ""))
   (Cons (ok (string-append "OPTIONS * HTTP/1.1" hh) (ReqDone (internal.srv "OPTIONS" "*" "" internal.host-h #x"" 1) #x""))
-  (Cons (ok (string-append "GET http://x:8/a?b HTTP/1.1" hh) (internal.get-h "/a" "b"))
-  (Cons (ok (string-append "GET https://x/a HTTP/1.1" hh) (internal.get-h "/a" ""))
+  (Cons (ok (string-append "GET http://x:8/a?b HTTP/1.1" hh) (ReqDone (internal.srv "GET" "/a" "b" (Cons (Pair "Host" "x:8") (Nil)) #x"" 1) #x""))
+  (Cons (ok (string-append "GET https://x/a HTTP/1.1" hh) (ReqDone (internal.srv "GET" "/a" "" (Cons (Pair "Host" "x") (Nil)) #x"" 1) #x""))
+  (Cons (ok (string-append "GET /a#b HTTP/1.1" hh) (ReqBad 400 "bad request target"))
   (Cons (ok (string-append "GET * HTTP/1.1" hh) (ReqBad 400 "bad request target"))
   (Cons (ok (string-append "GET ftp://x/ HTTP/1.1" hh) (ReqBad 400 "bad request target"))
   (Cons (ok (string-append "G@T / HTTP/1.1" hh) (ReqBad 400 "bad request line"))
@@ -440,8 +462,9 @@
   (Cons (ok (string-append "GET / http/1.1" hh) (ReqBad 400 "bad request line"))
   (Cons (ok (string-append "GET /a b HTTP/1.1" hh) (ReqBad 400 "bad request line"))
   (Cons (ok "DELETE /x?y HTTP/1.0\r\n\r\n" (ReqDone (internal.srv "DELETE" "/x" "y" (Nil) #x"" 0) #x""))
-  (Cons (ok "\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n" (ReqBad 400 "bad request line"))
-  (Nil))))))))))))))))))
+  (Cons (ok "\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n" (internal.get-h "/" ""))
+  (Cons (ok "\n\r\n\nGET / HTTP/1.1\r\nHost: h\r\n\r\n" (internal.get-h "/" ""))
+  (Nil))))))))))))))))))))
 
 ; Test-only: the Host rules.
 (def internal.req-host-examples (fn (pr split) (let ((ok (fn (s want) (internal.req-parses pr split 999 99 s want))))
@@ -452,7 +475,17 @@
   (Cons (ok "GET / HTTP/1.0\r\nHost: a\r\nHOST: b\r\n\r\n" (ReqBad 400 "missing or repeated host"))
   (Cons (ok "GET / HTTP/1.0\r\nhost: a\r\n\r\n" (ReqDone (internal.srv "GET" "/" "" (Cons (Pair "host" "a") (Nil)) #x"" 0) #x""))
   (Cons (ok "GET / HTTP/1.1\r\nX: 1\r\nHOST: h\r\n\r\n" (ReqDone (internal.srv "GET" "/" "" (Cons (Pair "X" "1") (Cons (Pair "HOST" "h") (Nil))) #x"" 1) #x""))
-  (Nil)))))))))))
+  (Cons (ok "GET / HTTP/1.1\r\nHost: a, b\r\n\r\n" (ReqBad 400 "missing or repeated host"))
+  (Cons (ok "GET http://x:8/a HTTP/1.1\r\nHost: other\r\n\r\n" (ReqDone (internal.srv "GET" "/a" "" (Cons (Pair "Host" "x:8") (Nil)) #x"" 1) #x""))
+  (Cons (ok "GET http://x/a HTTP/1.1\r\nX: 1\r\nhost: other\r\nY: 2\r\n\r\n"
+            (ReqDone (internal.srv "GET" "/a" "" (Cons (Pair "X" "1") (Cons (Pair "host" "x") (Cons (Pair "Y" "2") (Nil)))) #x"" 1) #x""))
+  (Cons (ok "GET /a HTTP/1.1\r\nHost: other\r\n\r\n" (ReqDone (internal.srv "GET" "/a" "" (Cons (Pair "Host" "other") (Nil)) #x"" 1) #x""))
+  (Cons (ok "GET http://[::1]:8/ HTTP/1.1\r\nHost: other\r\n\r\n" (ReqDone (internal.srv "GET" "/" "" (Cons (Pair "Host" "[::1]:8") (Nil)) #x"" 1) #x""))
+  (Cons (ok "GET http://x/ HTTP/1.1\r\n\r\n" (ReqBad 400 "missing or repeated host"))
+  (Cons (ok "GET http://x/ HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n" (ReqBad 400 "missing or repeated host"))
+  (Cons (ok "GET http://x:81/ HTTP/1.0\r\nX: 1\r\n\r\n" (ReqDone (internal.srv "GET" "/" "" (Cons (Pair "X" "1") (Cons (Pair "Host" "x:81") (Nil))) #x"" 0) #x""))
+  (Cons (ok "GET http://x/ HTTP/1.0\r\nhost: other\r\n\r\n" (ReqDone (internal.srv "GET" "/" "" (Cons (Pair "host" "x") (Nil)) #x"" 0) #x""))
+  (Nil))))))))))))))))))))
 
 ; Test-only: body framing (max-body 9).
 (def internal.req-framing-examples (fn (pr split) (let ((ok (fn (s want) (internal.req-parses pr split 999 9 s want)))
@@ -467,13 +500,18 @@
   (Cons (ok (post "Content-Length: x\r\n\r\n") (ReqBad 400 "bad framing"))
   (Cons (ok (post "Content-Length: 99999999999999999999\r\n\r\n") (ReqBad 413 "body too large"))
   (Cons (ok (post "Transfer-Encoding: gzip\r\n\r\n") (ReqBad 501 "unsupported transfer-encoding"))
+  (Cons (ok "POST / HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" (ReqBad 400 "bad framing"))
+  (Cons (ok "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\na" (ReqBad 400 "bad framing"))
+  (Cons (ok "POST / HTTP/1.0\r\nTransfer-Encoding: gzip\r\n\r\n" (ReqBad 400 "bad framing"))
+  (Cons (ok "POST / HTTP/1.0\r\ntransfer-encoding:\r\n\r\n" (ReqBad 400 "bad framing"))
+  (Cons (ok "POST / HTTP/1.0\r\nContent-Length: 1\r\n\r\na" (ReqDone (internal.srv "POST" "/" "" (internal.cl "1") #x"61" 0) #x""))
   (Cons (ok (post "Transfer-Encoding: gzip, chunked\r\n\r\n1\r\na\r\n0\r\nT: 1\r\n\r\nz")
             (posted (Cons (Pair "Transfer-Encoding" "gzip, chunked") (Nil)) #x"61" #x"7a"))
   (Cons (ok (post "Transfer-Encoding: chunked\r\n\r\n2;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n") (posted te #x"616263" #x""))
   (Cons (ok (post "Transfer-Encoding: chunked\r\n\r\nzz\r\n") (ReqBad 400 "bad chunk size"))
   (Cons (ok (post "Transfer-Encoding: chunked\r\n\r\n1\r\naX") (ReqBad 400 "bad chunk"))
   (Cons (ok "GET / HTTP/1.1\r\nHost: h\r\n\r\nxyz" (ReqDone (internal.srv "GET" "/" "" internal.host-h #x"" 1) #x"78797a"))
-  (Nil)))))))))))))))))
+  (Nil))))))))))))))))))))))
 
 ; Test-only: the limits, with (request-parser 64 10): a head of 64 bytes passes and 65 is 431;
 ; a body over 10 bytes is 413; a chunk-size line or trailers over 64 bytes are 400.
@@ -499,8 +537,13 @@
   (Cons (ok (chunked (string-append "0\r\nX: " (string-append (pad 58) "\r\n\r\n"))) (ReqBad 400 "trailers too large"))
   (Cons (ok (chunked (string-append "0\r\nX: " (string-append (pad 57) "\r\n\r\n"))) (posted #x""))
   (Cons (internal.req-parses pr split -5 -5 "GET / HTTP/1.1\r\nHost: h\r\n\r\n" (ReqBad 431 "head too large"))
+  (Cons (ok (string-append (repeat 2 "\r\n") (string-append "GET / HTTP/1.1\r\nHost: h\r\nX: " (string-append (pad 28) "\r\n\r\n")))
+            (ReqDone (internal.srv "GET" "/" "" (Cons (Pair "Host" "h") (Cons (Pair "X" (pad 28)) (Nil))) #x"" 1) #x""))
+  (Cons (ok (string-append (repeat 2 "\r\n") (string-append "GET / HTTP/1.1\r\nHost: h\r\nX: " (string-append (pad 29) "\r\n\r\n"))) (ReqBad 431 "head too large"))
+  (Cons (ok (repeat 31 "\r\n") (ReqEof))
+  (Cons (ok (repeat 33 "\r\n") (ReqBad 431 "head too large"))
   (Cons (internal.req-parses pr split 999 -5 "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\na" (ReqBad 413 "body too large"))
-  (Nil))))))))))))))))))))
+  (Nil))))))))))))))))))))))))
 
 ; Test-only: Expect: 100-continue (max-body 9).
 (def internal.req-continue-examples (fn (pr split)
@@ -529,11 +572,14 @@
 (def internal.req-eof-examples (fn (pr split) (let ((ok (fn (s want) (internal.req-parses pr split 999 99 s want))) (early (ReqBad 400 "connection closed early")))
   (Cons (eq (pr #x"" (request-parser 99 99)) (ReqEof))
   (Cons (ok "GET /" early)
+  (Cons (ok "\r\n" (ReqEof))
+  (Cons (ok "\r\n\n" (ReqEof))
+  (Cons (ok "\r\nGET" early)
   (Cons (ok "GET / HTTP/1.1\r\n" early)
   (Cons (ok "GET / HTTP/1.1\r\nHost: h\r\n" early)
   (Cons (ok "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nab" early)
   (Cons (ok "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n" early)
-  (Nil))))))))))
+  (Nil)))))))))))))
 
 ; Test-only: header lines.
 (def internal.req-header-examples (fn (pr split) (let ((ok (fn (s want) (internal.req-parses pr split 999 99 s want))) (bad (ReqBad 400 "bad header")))
@@ -564,6 +610,8 @@
   (let ((at (fn (mb s want) (eq (internal.feed-until pr (Cons (string->bytes s) (Nil)) (request-parser 999 mb)) want)))
         (post (fn (hs) (internal.srv "POST" "/" "" (Cons (Pair "Host" "h") hs) #x"" 1)))
         (te "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"))
+    (Cons (at 99 "\r\n" (ReqNeedMore (ReqParser 999 99 #x"" (internal.ReqHead 0 2 (Nil)))))
+    (Cons (at 99 "\r\nGE" (ReqNeedMore (ReqParser 999 99 #x"4745" (internal.ReqHead 2 2 (Nil)))))
     (Cons (at 99 "GET / HTTP/1.1\r\nHost: h"
               (ReqNeedMore (ReqParser 999 99 (string->bytes "Host: h") (internal.ReqHead 7 16 (Cons (string->bytes "GET / HTTP/1.1") (Nil))))))
     (Cons (at 99 "GET / HTTP/1.1\r\nHost: h\r\n"
@@ -578,7 +626,7 @@
               (ReqNeedMore (ReqParser 999 99 #x"" (internal.ReqBody (post internal.chunked) (internal.ChunkData 3) (Cons (Pair 0 #x"6865") (Nil)) 2))))
     (Cons (at 99 (string-append te "1\r\na\r\n0\r\nX: 1\r\nY")
               (ReqNeedMore (ReqParser 999 99 #x"59" (internal.ReqBody (post internal.chunked) (internal.Trailer 1 6) (Cons (Pair 0 #x"61") (Nil)) 1))))
-    (Nil)))))))))))
+    (Nil)))))))))))))
 
 ; Every example group fed whole (the law over them; the spec has a property per group, each fed
 ; whole and in pieces of 1 and 2 bytes).
@@ -589,11 +637,10 @@
 
 ; The request parser's laws, under which the gate mutates its helpers (LAW_TARGETS): generated
 ; requests printed by print-request and parsed back (spec §7's round trip and chunk
-; independence), chunked requests, the examples fed whole, and the limits fed in pieces: a
-; mutant that loses where the head or body stood between chunks (the head limit's count, a
-; chunked body's length so far) only shows when the bytes come in more than one chunk. (All the
-; examples in pieces would not fit one property's step budget.)
+; independence), chunked requests, and the examples fed whole. A mutant that loses where the
+; head or body stood between chunks shows in the waits group, which pins the parser's state
+; (the spec feeds every group in pieces too; all of them in pieces would not fit one law's step
+; budget).
 (law internal.requests-parse-back (fn (n ps q hs body extra cuts) (internal.requests-agree parse-request n ps q hs body extra cuts)))
 (law internal.chunked-requests-parse-back (fn (n hs body cuts trailers lf) (internal.chunked-requests-agree parse-request n hs body cuts trailers lf)))
 (law internal.req-examples-hold (fn () (internal.req-examples)))
-(law internal.req-limits-hold (fn () (all (fn (x) x) (internal.req-limit-examples parse-request true))))

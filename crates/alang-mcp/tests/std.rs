@@ -707,14 +707,9 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.parser-agrees", "http.internal.sized"),
     ("http.internal.parser-agrees", "http.internal.step"),
     ("http.internal.parser-agrees", "http.internal.te-framing"),
-    (
-        "http.internal.chunked-requests-parse-back",
-        "http.internal.req-step",
-    ),
     ("http.internal.req-examples-hold", "http.internal.req-head"),
     ("http.internal.req-examples-hold", "http.internal.req-run"),
     ("http.internal.req-examples-hold", "http.internal.req-step"),
-    ("http.internal.req-limits-hold", "http.internal.req-step"),
     (
         "http.internal.requests-parse-back",
         "http.internal.body-step",
@@ -726,6 +721,10 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.requests-parse-back", "http.internal.req-run"),
     (
         "http.internal.requests-parse-back",
+        "http.internal.req-step",
+    ),
+    (
+        "http.internal.chunked-requests-parse-back",
         "http.internal.req-step",
     ),
     ("http.internal.url-examples", "http.internal.authority"),
@@ -2360,10 +2359,10 @@ const ORDER: &[(&str, &str, &str)] = &[
     ),
     ("http.get", "subject-last", "s cl"),
     ("http.header-get", "subject-last", "name hs"),
+    ("http.parse-request", "subject-last", "chunk p"),
     ("http.parse-response", "subject-last", "chunk p"),
     ("http.post", "subject-last", "s ct body cl"),
     ("http.request", "subject-last", "req cl"),
-    ("http.parse-request", "subject-last", "chunk p"),
     ("http.request-parser", "no subject", "max-head max-body"),
     ("http.response-parser", "no subject", "method mx"),
     ("http.url-resolve", "already compliant", "base ref"),
@@ -2698,8 +2697,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // body-step, te-framing, ows-at and trim-bytes, their spec properties (ows-at's examples,
         // trim-bytes' examples and model: a spec adds one row per property), fields' examples,
         // ows-start and ows-end with their assumptions and an examples property each, and
-        // ows-sample; then 73 for the request parser and response head printer (http-server.al: the
-        // ServerRequest, ReqPhase, ReqParser and ReqStep types, 39 terms, 25 spec properties, 4
+        // ows-sample; then 72 for the request parser and response head printer (http-server.al: the
+        // ServerRequest, ReqPhase, ReqParser and ReqStep types, 39 terms, 25 spec properties, 3
         // laws and req-run's assumption).
         assert_eq!(
             (
@@ -2709,7 +2708,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1639, 0, 1, 0),
+            (1, 1638, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

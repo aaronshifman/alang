@@ -1,0 +1,2 @@
+(namespace http.internal)
+(spec clean-value? : (-> String (! [exn] Bool)) (prop examples (fn () (all (fn (x) (match x ((Pair s r) (eq (clean-value? s) r)))) (Cons (Pair "" true) (Cons (Pair "a b\té" true) (Cons (Pair "a\r" false) (Cons (Pair "\n" false) (Cons (Pair (char->string (int->char 0)) false) (Cons (Pair (string-append "x" (char->string (int->char 127))) false) (Cons (Pair (char->string (int->char 31)) false) (Cons (Pair (char->string (int->char 1)) false) (Nil)))))))))))))

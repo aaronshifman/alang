@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @493acf1a6aae4f317de5910a3a8318ce47311baa165f277c61f724c6eb328edf.0
+An incremental request parser's state: max-head, max-body, the bytes held, and where it is. Make one with request-parser and feed it with parse-request. A parser built by hand with the ReqParser constructor is not supported: its limits and invariants are request-parser's. A parser is a value: feeding one chunk gives a new step and leaves the old parser as it was.

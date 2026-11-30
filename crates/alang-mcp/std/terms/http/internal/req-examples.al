@@ -1,0 +1,2 @@
+(namespace http.internal)
+(def req-examples (fn () (all (fn (x) x) (append (req-line-examples parse-request false) (append (req-host-examples parse-request false) (append (req-framing-examples parse-request false) (append (req-limit-examples parse-request false) (append (req-continue-examples parse-request false) (append (req-eof-examples parse-request false) (append (req-header-examples parse-request false) (append (req-query-examples parse-request false) (req-wait-examples parse-request))))))))))))

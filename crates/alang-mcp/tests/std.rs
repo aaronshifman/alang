@@ -37,6 +37,7 @@ const ASSUMPTIONS: &[&str] = &[
     "http.internal.index-from",
     "http.internal.ows-end",
     "http.internal.ows-start",
+    "http.internal.req-run",
     "http.internal.run",
     "int.gcd",
     "int.internal.pow-up",
@@ -365,6 +366,18 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          which drops the shortcut as the if.const survivor above does",
     ),
     (
+        "http.request-parser",
+        "lib.std.http.request-parser/body/fn-body/arg[0]",
+        "- (lib.std.int.max 0 max-head)\n+ (lib.std.int.max max-head 0)",
+        "equivalent: max is commutative (it returns one argument, at least both; its spec)",
+    ),
+    (
+        "http.request-parser",
+        "lib.std.http.request-parser/body/fn-body/arg[1]",
+        "- (lib.std.int.max 0 max-body)\n+ (lib.std.int.max max-body 0)",
+        "equivalent: max is commutative (it returns one argument, at least both; its spec)",
+    ),
+    (
         "http.internal.ows-start",
         "lib.std.http.internal.ows-start/body/fn-body/then",
         "- i\n+ e",
@@ -378,6 +391,22 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: the branch is taken when (<= e i), and every call has i <= e (trim-bytes \
          passes ows-start's result, at most e, and the recursion steps e down by 1 only while \
          e > i), so there e = i",
+    ),
+    (
+        "http.internal.request-line",
+        "lib.std.http.internal.request-line/body/fn-body/scrutinee/arg[2]",
+        "- 0\n+ 1",
+        "equivalent: the search for the first space skips byte 0 only; when byte 0 is a space \
+         the original's method is empty and the mutant's holds that space, and neither is a \
+         token, so both are (Err 400)",
+    ),
+    (
+        "http.internal.request-line",
+        "lib.std.http.internal.request-line/body/fn-body/arm[1]/rhs/scrutinee/arg[2]/arg[1]",
+        "- 1\n+ 2",
+        "equivalent: the search for the second space skips the byte just after the first one \
+         only; when that byte is a space the original's target is empty and the mutant's starts \
+         with that space (or there is no second space), and both are (Err 400)",
     ),
     (
         "http.response-parser",
@@ -678,6 +707,27 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.parser-agrees", "http.internal.sized"),
     ("http.internal.parser-agrees", "http.internal.step"),
     ("http.internal.parser-agrees", "http.internal.te-framing"),
+    (
+        "http.internal.chunked-requests-parse-back",
+        "http.internal.req-step",
+    ),
+    ("http.internal.req-examples-hold", "http.internal.req-head"),
+    ("http.internal.req-examples-hold", "http.internal.req-run"),
+    ("http.internal.req-examples-hold", "http.internal.req-step"),
+    ("http.internal.req-limits-hold", "http.internal.req-step"),
+    (
+        "http.internal.requests-parse-back",
+        "http.internal.body-step",
+    ),
+    (
+        "http.internal.requests-parse-back",
+        "http.internal.req-framing",
+    ),
+    ("http.internal.requests-parse-back", "http.internal.req-run"),
+    (
+        "http.internal.requests-parse-back",
+        "http.internal.req-step",
+    ),
     ("http.internal.url-examples", "http.internal.authority"),
     ("http.internal.url-examples", "http.internal.default-port"),
     ("http.internal.url-examples", "http.internal.has-scheme"),
@@ -884,6 +934,11 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     (
         "heap.heap-size",
         "reads the stored size: no literal, condition or operator, nothing to swap",
+    ),
+    (
+        "http.internal.clean-value?",
+        "(all internal.value-char? (chars v)): no literal, condition or operator, and no other \
+         argument to swap in; value-char? and chars have specs",
     ),
     (
         "http.internal.finish",
@@ -2308,6 +2363,8 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("http.parse-response", "subject-last", "chunk p"),
     ("http.post", "subject-last", "s ct body cl"),
     ("http.request", "subject-last", "req cl"),
+    ("http.parse-request", "subject-last", "chunk p"),
+    ("http.request-parser", "no subject", "max-head max-body"),
     ("http.response-parser", "no subject", "method mx"),
     ("http.url-resolve", "already compliant", "base ref"),
     ("int.min", "exempt", "a b"),
@@ -2641,7 +2698,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // body-step, te-framing, ows-at and trim-bytes, their spec properties (ows-at's examples,
         // trim-bytes' examples and model: a spec adds one row per property), fields' examples,
         // ows-start and ows-end with their assumptions and an examples property each, and
-        // ows-sample).
+        // ows-sample; then 73 for the request parser and response head printer (http-server.al: the
+        // ServerRequest, ReqPhase, ReqParser and ReqStep types, 39 terms, 25 spec properties, 4
+        // laws and req-run's assumption).
         assert_eq!(
             (
                 u.changed.len(),
@@ -2650,7 +2709,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1566, 0, 1, 0),
+            (1, 1639, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

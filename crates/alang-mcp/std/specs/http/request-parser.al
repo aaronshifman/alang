@@ -1,0 +1,2 @@
+(namespace http)
+(spec request-parser : (-> Int Int (! [] ReqParser)) (prop examples (fn () (all (fn (x) (match x ((Pair (Pair h b) r) (eq (request-parser h b) r)))) (Cons (Pair (Pair 5 6) (ReqParser 5 6 #x"" (ReqHead 0 0 (Nil)))) (Cons (Pair (Pair -1 7) (ReqParser 0 7 #x"" (ReqHead 0 0 (Nil)))) (Cons (Pair (Pair 7 -3) (ReqParser 7 0 #x"" (ReqHead 0 0 (Nil)))) (Cons (Pair (Pair 1 1) (ReqParser 1 1 #x"" (ReqHead 0 0 (Nil)))) (Nil)))))))))

@@ -411,6 +411,20 @@ fn instructions_name_every_builtin_and_prelude_type() {
 }
 
 #[test]
+fn the_instructions_explain_catch_fault_and_within() {
+    // N7a: within ms f with ms <= 0 expires at once, which timeout 0 does not (orchestrator,
+    // 2026-11-30: the contrast must be stated).
+    for s in [
+        "catch-fault",
+        "within ms f",
+        "unlike timeout 0",
+        "stack overflow",
+    ] {
+        assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+}
+
+#[test]
 fn the_instructions_explain_the_evidence_levels() {
     for s in [
         "example",
@@ -488,6 +502,7 @@ fn builtin_types_shown_are_their_real_types() {
             "args",
             "bytes->string",
             "bytes-from-array",
+            "catch-fault",
             "cwd",
             "env-var",
             "file-info",

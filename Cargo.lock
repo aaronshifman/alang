@@ -92,6 +92,7 @@ dependencies = [
  "alang-smt",
  "alang-store",
  "alang-syntax",
+ "alang-tls-testkit",
  "alang-types",
  "rmcp",
  "serde",

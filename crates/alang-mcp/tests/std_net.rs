@@ -1,15 +1,20 @@
 //! std.net's io shells against real loopback sockets (N4 plan Task 7). They have no specs
 //! (properties may not do io), so these tests pin them down: an alang client against an alang
 //! `serve` in one eval, the reader against a Rust server that trickles its bytes, and
-//! `connect-within`. Ports come from port 0, so the tests run in parallel.
+//! `connect-within`. N6 (plan Task 8): Streams over TLS against the test PKI's servers
+//! (alang-tls-testkit), `tls-connect-within`, and the Stream law (a plain and a TLS Stream give
+//! the same results). Ports come from port 0, so the tests run in parallel.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_store::Codebase;
+use alang_tls_testkit::{
+    Ca, Leaf, Mode, Validity, finish_handshake, how_it_ended, serve, serve_raw, serve_with,
+};
 
 /// A fresh image with the embedded std installed, plus `defs` (a batch that may `use` std).
 fn image(defs: &str) -> Codebase {
@@ -46,7 +51,7 @@ const ECHO: &str = "(namespace t) (use std.net)
     ((Ok _) (echo-lines r c))
     ((Err _) unit)))
   (_ unit))))
-(def echo (fn (c) (echo-lines (reader c) c)))";
+(def echo (fn (c) (echo-lines (reader (NetPlain c)) c)))";
 
 #[test]
 fn an_alang_client_talks_to_an_alang_server() {
@@ -62,7 +67,7 @@ fn an_alang_client_talks_to_an_alang_server() {
             (let ((srv (spawn (fn () (serve t.echo l)) s)))
               (match (tcp-connect h p)
                 ((Err e) (Left e))
-                ((Ok c) (let ((w (write-string \"a\\r\\nbc\\n\" c)) (r (reader c)))
+                ((Ok c) (let ((w (write-string \"a\\r\\nbc\\n\" (NetPlain c))) (r (reader (NetPlain c))))
                   (let ((l1 (reader-line r)) (l2 (reader-line r)))
                     (let ((u (listener-close l)) (v (tcp-close c)))
                       (Right (Pair w (Pair (Pair l1 l2) (await srv))))))))))))))))";
@@ -89,8 +94,8 @@ fn serve_takes_many_connections_and_closes_each() {
             (let ((srv (spawn (fn () (serve t.echo l)) s)))
               (let ((rs (map (fn (i) (match (tcp-connect h p)
                           ((Err e) (Left e))
-                          ((Ok c) (let ((w (write-string (string-append (show i) \"\\n\") c))
-                                        (r (reader c)))
+                          ((Ok c) (let ((w (write-string (string-append (show i) \"\\n\") (NetPlain c)))
+                                        (r (reader (NetPlain c))))
                             (let ((x (reader-line r)) (d (tcp-shutdown c)))
                               (Right (Pair x (reader-line r))))))))
                         (Cons 1 (Cons 2 (Cons 3 (Nil)))))))
@@ -142,7 +147,7 @@ fn the_reader_reassembles_a_trickled_stream() {
         "(use std.net)
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
-           ((Ok c) (let ((r (reader c)))
+           ((Ok c) (let ((r (reader (NetPlain c))))
              (let ((a (reader-exact 5 r)) (z (reader-exact 0 r)) (b (reader-until #x\"0d0a\" r))
                    (d (reader-until #x\"2d2d\" r)) (e (reader-line r)) (f (reader-exact 1 r)))
                (let ((u (tcp-close c))) (Right (Pair (Pair a z) (Pair (Pair b d) (Pair e f)))))))))"
@@ -166,7 +171,7 @@ fn the_reader_gives_none_at_eof_and_keeps_what_it_buffered() {
         "(use std.net)
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
-           ((Ok c) (let ((r (reader c)))
+           ((Ok c) (let ((r (reader (NetPlain c))))
              (let ((a (reader-line r)) (b (reader-until #x\"0d0a\" r)) (n (reader-exact -1 r))
                    (m (reader-until #x\"\" r)) (x (reader-exact 10 r)) (y (reader-exact 1 r)))
                (let ((u (tcp-close c))) (Right (Pair (Pair a b) (Pair (Pair n m) (Pair x y)))))))))"
@@ -240,7 +245,7 @@ fn long_pieces_trickled_in_small_chunks_cost_linear_time() {
             "(use std.net)
              (match (tcp-connect \"127.0.0.1\" {port})
                ((Err e) (show e))
-               ((Ok c) (let ((r (reader c)))
+               ((Ok c) (let ((r (reader (NetPlain c))))
                  (match {call}
                    ((Ok (Some b)) (let ((u (tcp-close c))) (show (bytes-length b))))
                    (x (show x))))))"
@@ -272,7 +277,7 @@ fn write_string_sends_utf_8() {
             (let ((srv (spawn (fn () (serve t.echo l)) s)))
               (match (tcp-connect h p)
                 ((Err e) (Left e))
-                ((Ok c) (let ((w (write-string \"\u{e9}\\n\" c)) (r (reader c)))
+                ((Ok c) (let ((w (write-string \"\u{e9}\\n\" (NetPlain c))) (r (reader (NetPlain c))))
                   (let ((x (reader-line r)))
                     (let ((u (listener-close l)) (v (tcp-close c)))
                       (Right (Pair x (await srv)))))))))))))))";
@@ -316,7 +321,7 @@ fn bounded_readers_stop_at_their_limit() {
         "(use std.net)
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
-           ((Ok c) (let ((r (reader c)))
+           ((Ok c) (let ((r (reader (NetPlain c))))
              (let ((n (reader-line-max -1 r)) (z (reader-until-max #x\"\" 5 r))
                    (a (reader-line-max 4 r)) (b (reader-line-max 4 r)) (b2 (reader-rest r))
                    (x (reader-until-max #x\"2d2d\" 3 r)) (w (reader-until-max #x\"2d2d\" 3 r))
@@ -351,7 +356,7 @@ fn a_peer_streaming_without_newlines_is_too_long_quickly() {
         "(use std.net)
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
-           ((Ok c) (let ((r (reader c)))
+           ((Ok c) (let ((r (reader (NetPlain c))))
              (let ((x (reader-line-max 1000 r)))
                (let ((n (bytes-length (reader-rest r))) (u (tcp-close c)))
                  (Right (Pair x n)))))))"
@@ -376,7 +381,7 @@ fn bounded_readers_take_the_largest_int_as_max() {
         "(use std.net)
          (match (tcp-connect \"127.0.0.1\" {port})
            ((Err e) (Left e))
-           ((Ok c) (let ((r (reader c)))
+           ((Ok c) (let ((r (reader (NetPlain c))))
              (let ((a (reader-line-max 4611686018427387903 r))
                    (b (reader-until-max #x\"2d2d\" 4611686018427387903 r))
                    (e (reader-line-max 4611686018427387903 r)) (f (reader-rest r)))
@@ -387,4 +392,140 @@ fn bounded_readers_take_the_largest_int_as_max() {
         "(Right (Pair (Pair (Ok (NetGot #x\"6162\")) (Ok (NetGot #x\"6364\"))) (Pair (Ok (NetEof)) #x\"65\")))"
     );
     t.join().unwrap();
+}
+
+fn good_leaf(ca: &Ca) -> Leaf {
+    ca.leaf(&["localhost", "127.0.0.1"], Validity::Good)
+}
+
+/// `(tls-connect-within 5000 CA "localhost" PORT)`'s Stream, or a panic: as a def `t.dial`.
+fn dial_defs(ca: &Ca, port: u16) -> String {
+    format!(
+        "(namespace t) (use std.net)
+         (def ca (Some (string->bytes \"{}\")))
+         (def dial (fn () (match (tls-connect-within 5000 ca \"localhost\" {port})
+           ((Some (Ok s)) s)
+           ((Some (Err e)) (panic (show e)))
+           ((None) (panic \"timed out\")))))",
+        ca.pem_literal()
+    )
+}
+
+/// A TLS server that sends "a\r\nbc\n" one byte per TLS record: reader-line reassembles the
+/// lines across records exactly as across TCP reads.
+#[test]
+fn tls_stream_reader_lines() {
+    let ca = Ca::new("alang test CA");
+    let srv = serve_with(&good_leaf(&ca), |_, s| {
+        if !finish_handshake(s) {
+            return;
+        }
+        for b in b"a\r\nbc\n" {
+            // One write and flush per byte: one record each.
+            if s.write_all(&[*b]).and_then(|_| s.flush()).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = how_it_ended(s);
+    });
+    let c = image(&dial_defs(&ca, srv.port));
+    let src = "(use std.net)
+      (let ((s (t.dial)))
+        (let ((r (reader s)))
+          (let ((a (reader-line r)) (b (reader-line r)))
+            (let ((u (stream-close s))) (Pair a b)))))";
+    for seed in 0..3 {
+        assert_eq!(
+            value(&c, src, seed),
+            "(Pair (Ok (Some #x\"61\")) (Ok (Some #x\"6263\")))",
+            "seed {seed}"
+        );
+    }
+}
+
+/// tls-connect-within: a Stream within the time; None when the handshake can't finish in it
+/// (a server that never answers); the TLS error when verification fails; the TCP error as
+/// TlsNet.
+#[test]
+fn tls_connect_within() {
+    let ca = Ca::new("alang test CA");
+    let echo = serve(&good_leaf(&ca), Mode::Echo);
+    let silent = serve(&good_leaf(&ca), Mode::Silent);
+    let other = Ca::new("another CA");
+    // A port nothing listens on (as connect_within_connects_or_reports_the_error).
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let held = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (_accepted, _) = l.accept().unwrap();
+    let closed = held.local_addr().unwrap().port();
+    let c = image("");
+    let probe = |ms: u32, ca: &Ca, port: u16| {
+        format!(
+            "(use std.net)
+             (match (tls-connect-within {ms} (Some (string->bytes \"{}\")) \"localhost\" {port})
+               ((Some (Ok s)) (match s
+                 ((NetTls t) (let ((i (tls-info t)) (u (stream-close s))) (show i)))
+                 ((NetPlain c) \"plain\")))
+               ((Some (Err e)) (show e))
+               ((None) \"timed out\"))",
+            ca.pem_literal()
+        )
+    };
+    assert_eq!(
+        value(&c, &probe(5000, &ca, echo.port), 0),
+        "\"(Pair \\\"TLSv1.3\\\" \\\"\\\")\""
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(value(&c, &probe(200, &ca, silent.port), 0), "\"timed out\"");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        value(&c, &probe(5000, &other, echo.port), 0),
+        "\"(UntrustedRoot)\""
+    );
+    assert_eq!(
+        value(&c, &probe(5000, &ca, closed), 0),
+        "\"(TlsNet (Refused))\""
+    );
+    drop(held);
+}
+
+/// The Stream law (spec §7): the same program over a plain Stream and a TLS Stream, each to a
+/// byte-echo server, gives the same results.
+#[test]
+fn plain_and_tls_streams_agree() {
+    let ca = Ca::new("alang test CA");
+    let tls = serve(&good_leaf(&ca), Mode::Echo);
+    let plain = serve_raw(|_, tcp| {
+        let mut b = [0u8; 4096];
+        while let Ok(n) = tcp.read(&mut b) {
+            if n == 0 || tcp.write_all(&b[..n]).is_err() {
+                return;
+            }
+        }
+    });
+    let defs = format!(
+        "{}
+         (def plain (fn () (match (tcp-connect \"127.0.0.1\" {}) ((Ok c) (NetPlain c)) ((Err e) (panic (show e))))))
+         (def talk (fn (s)
+           (let ((w (write-string \"a\\r\\nbc\\n\" s)) (v (stream-write #x\"78797a2d2d71\" s)) (r (reader s)))
+             (let ((l1 (reader-line r)) (l2 (reader-line r)) (e (reader-exact 2 r))
+                   (u (reader-until #x\"2d2d\" r)) (q (reader-exact 1 r)) (x (reader-rest r)))
+               (let ((z (stream-close s)))
+                 (Pair (Pair w v) (Pair (Pair l1 l2) (Pair (Pair e u) (Pair q x)))))))))",
+        dial_defs(&ca, tls.port),
+        plain.port
+    );
+    let c = image(&defs);
+    let want = "(Pair (Pair (Ok unit) (Ok unit)) (Pair (Pair (Ok (Some #x\"61\")) (Ok (Some #x\"6263\"))) \
+                (Pair (Pair (Ok (Some #x\"7879\")) (Ok (Some #x\"7a\"))) (Pair (Ok (Some #x\"71\")) #x\"\"))))";
+    for seed in 0..3 {
+        let p = value(&c, "(t.talk (t.plain))", seed);
+        let t = value(&c, "(t.talk (t.dial))", seed);
+        assert_eq!(p, t, "seed {seed}");
+        assert_eq!(p, want, "seed {seed}");
+    }
 }

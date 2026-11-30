@@ -1456,8 +1456,15 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("net.reader-until", "subject-last", "d r"),
     ("net.reader-until-max", "subject-last", "d m r"),
     ("net.reader-exact", "subject-last", "n r"),
-    ("net.write-string", "subject-last", "s c"),
+    ("net.stream-read", "subject-last", "n s"),
+    ("net.stream-write", "subject-last", "b s"),
+    ("net.write-string", "subject-last", "text s"),
     ("net.connect-within", "no subject", "ms host port"),
+    (
+        "net.tls-connect-within",
+        "no subject",
+        "ms extra-ca host port",
+    ),
     ("net.serve", "subject-last", "handler l"),
     ("option.option-map", "already compliant", "f o"),
     ("option.option-bind", "already compliant", "f o"),
@@ -1648,7 +1655,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
         // The counts as a real run reports them (std 0.3.0 adds std.net and std.http; 0.5.0
-        // adds std.map's internal walks to-list, keys and values, and the walks-agree law).
+        // adds std.map's internal walks to-list, keys and values, and the walks-agree law; N6
+        // adds std.net's Stream, stream-read, stream-write, stream-close and tls-connect-within).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1657,7 +1665,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 872, 0, 1, 0),
+            (1, 877, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
@@ -1674,6 +1682,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         );
         for name in [
             "lib.std.net.addr-parse",
+            "lib.std.net.tls-connect-within",
             "lib.std.net.serve",
             "lib.std.http.get",
             "lib.std.http.parse-response",

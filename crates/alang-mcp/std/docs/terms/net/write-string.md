@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @93d249f6493304a06979964c125bf70e67e361bb8e0a534b02c1532bef76d772.0
-io-shell: tcp-write of the string's UTF-8 bytes (string->bytes): all of them, or (Err e) (Reset when the peer has gone, Closed after tcp-close, Busy when another task's write on the same Conn has not returned yet: one tcp-write runs at a time, from its start to its end). It adds no newline: write "line\r\n" yourself.
+## #1 2026-11-25T00:00:00Z @ef865dc6a4985d74807a5229167e5cfd970466804ae220a8bd321296c46fadb3.0
+io-shell: stream-write of the string's UTF-8 bytes (string->bytes) on the Stream s: all of them, or (Err e) (Reset when the peer has gone, Closed after stream-close, Busy when another task's write on the same connection has not returned yet: one write runs at a time, from its start to its end). It adds no newline: write "line\r\n" yourself. On a Conn c, (write-string text (NetPlain c)).

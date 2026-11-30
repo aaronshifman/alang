@@ -1,2 +1,2 @@
 (namespace net)
-(data Reader (NetReader Conn (Ref Bytes)))
+(data Reader (NetReader Stream (Ref Bytes)))

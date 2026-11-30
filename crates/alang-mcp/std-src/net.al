@@ -1,7 +1,9 @@
-; std.net: addresses, byte splitting, a buffered reader, connect-within and serve, over the
-; socket builtins (tcp-connect, tcp-listen, tcp-accept, tcp-read, tcp-write, tcp-close,
-; listener-close). The pure core (addresses and splitting) is specified; the shells do io, so
-; they have no specs (each carries an `io-shell:` note saying which builtins it uses).
+; std.net: addresses, byte splitting, Streams (plain or TLS), a buffered reader over a Stream,
+; connect-within, tls-connect-within and serve, over the socket builtins (tcp-connect,
+; tcp-listen, tcp-accept, tcp-read, tcp-write, tcp-close, listener-close) and the TLS builtins
+; (tls-connect, tls-read, tls-write, tls-close). The pure core (addresses and splitting) is
+; specified; the shells do io, so they have no specs (each carries an `io-shell:` note saying
+; which builtins it uses).
 (namespace std.net)
 (use std.list)
 (use std.option)
@@ -346,38 +348,55 @@
   ((Cons b (Nil)) b)
   (_ (internal.join (internal.pairs bs))))))
 
+; ---------------------------------------------------------------- streams
+
+; A connection to read and write bytes on: plain TCP, or TLS over TCP.
+(data Stream (NetPlain Conn) (NetTls TlsConn))
+
+(def stream-read : (-> Int Stream (! [io exn] (Result Bytes NetError))) (fn (n s) (match s
+  ((NetPlain c) (tcp-read n c))
+  ((NetTls t) (tls-read n t)))))
+
+(def stream-write : (-> Bytes Stream (! [io exn] (Result Unit NetError))) (fn (b s) (match s
+  ((NetPlain c) (tcp-write b c))
+  ((NetTls t) (tls-write b t)))))
+
+(def stream-close : (-> Stream (! [io] Unit)) (fn (s) (match s
+  ((NetPlain c) (tcp-close c))
+  ((NetTls t) (tls-close t)))))
+
 ; ---------------------------------------------------------------- the reader
 
-; A connection and the bytes read from it but not yet taken.
-(data Reader (NetReader Conn (Ref Bytes)))
+; A Stream and the bytes read from it but not yet taken.
+(data Reader (NetReader Stream (Ref Bytes)))
 
 ; What a bounded read gives: a piece, EOF before one was complete, or a piece longer than the
 ; limit.
 (data Piece (NetGot Bytes) (NetEof) (NetTooLong))
 
-; A Conn cannot be generated or made without io, so this example builds no reader: reader only
-; pairs c with an empty buffer, and the reader-* shells are tested against real sockets
+; A Stream cannot be generated or made without io, so this example builds no reader: reader
+; only pairs s with an empty buffer, and the reader-* shells are tested against real sockets
 ; (crates/alang-mcp/tests/std_net.rs).
-(spec reader : (-> Conn (! [st] Reader))
-  (prop no-conn-without-io (fn () true)))
-(def reader : (-> Conn (! [st] Reader)) (fn (c) (NetReader c (ref #x""))))
+(spec reader : (-> Stream (! [st] Reader))
+  (prop no-stream-without-io (fn () true)))
+(def reader : (-> Stream (! [st] Reader)) (fn (s) (NetReader s (ref #x""))))
 
 ; As for reader: no Reader can be made in a property, so this example builds none; reader-rest
 ; is tested against real sockets.
 (spec reader-rest : (-> Reader (! [st] Bytes))
   (prop no-reader-without-io (fn () true)))
-(def reader-rest : (-> Reader (! [st] Bytes)) (fn (r) (match r ((NetReader c buf)
+(def reader-rest : (-> Reader (! [st] Bytes)) (fn (r) (match r ((NetReader s buf)
   (let ((b (ref-get buf))) (let ((u (ref-set! #x"" buf))) b))))))
 
 ; Reads into r's buffer until (cut b i) decides (see bounded cuts), searching from i: after a
 ; read, the next search starts at (from b) for the buffer b before it, and a read asks for
 ; (size b) bytes. EOF before the cut decides is NetEof; the buffer keeps what it held.
-(def internal.read-cut (fn (r cut from size i) (match r ((NetReader c buf)
+(def internal.read-cut (fn (r cut from size i) (match r ((NetReader s buf)
   (let ((b (ref-get buf)))
     (match (cut b i)
       ((Some (Ok (Pair x rest))) (let ((u (ref-set! rest buf))) (Ok (NetGot x))))
       ((Some (Err _)) (Ok (NetTooLong)))
-      ((None) (match (tcp-read (size b) c)
+      ((None) (match (stream-read (size b) s)
         ((Err e) (Err e))
         ((Ok more) (if (eq (bytes-length more) 0)
                        (Ok (NetEof))
@@ -425,17 +444,17 @@
   (internal.read-cut r (fn (b i) (internal.until-cut b d m i)) (internal.resume d)
                      (internal.room m (bytes-length d)) 0)))))
 
-; Reads from c until need more bytes have come or EOF, adding each chunk to acc (last first):
+; Reads from s until need more bytes have come or EOF, adding each chunk to acc (last first):
 ; (Pair (Ok true) acc) with enough, (Pair (Ok false) acc) at EOF, (Pair (Err e) acc).
-(def internal.gather (fn (c need acc) (if (<= need 0) (Pair (Ok true) acc)
-  (match (tcp-read 65536 c)
+(def internal.gather (fn (s need acc) (if (<= need 0) (Pair (Ok true) acc)
+  (match (stream-read 65536 s)
     ((Err e) (Pair (Err e) acc))
     ((Ok more) (let ((k (bytes-length more)))
-      (if (eq k 0) (Pair (Ok false) acc) (internal.gather c (- need k) (Cons more acc)))))))))
+      (if (eq k 0) (Pair (Ok false) acc) (internal.gather s (- need k) (Cons more acc)))))))))
 
-(def reader-exact : (-> Int Reader (! [io st exn div] (Result (Option Bytes) NetError))) (fn (n r) (if (< n 0) (Ok (None)) (match r ((NetReader c buf)
+(def reader-exact : (-> Int Reader (! [io st exn div] (Result (Option Bytes) NetError))) (fn (n r) (if (< n 0) (Ok (None)) (match r ((NetReader s buf)
   (let ((b0 (ref-get buf)))
-    (match (internal.gather c (- n (bytes-length b0)) (Nil))
+    (match (internal.gather s (- n (bytes-length b0)) (Nil))
       ((Pair res acc) (let ((b (internal.join (Cons b0 (reverse acc)))))
         (let ((u (ref-set! b buf)))
           (match res
@@ -447,9 +466,17 @@
 
 ; ---------------------------------------------------------------- writing, connecting, serving
 
-(def write-string : (-> String Conn (! [io exn] (Result Unit NetError))) (fn (s c) (tcp-write (string->bytes s) c)))
+(def write-string : (-> String Stream (! [io exn] (Result Unit NetError))) (fn (text s) (stream-write (string->bytes text) s)))
 
 (def connect-within : (-> Int String Int (! [io exn async] (Option (Result Conn NetError)))) (fn (ms host port) (timeout ms (fn () (tcp-connect host port)))))
+
+; tcp-connect, then tls-connect with host as the server name, both inside one timeout.
+(def tls-connect-within : (-> Int (Option Bytes) String Int (! [io exn async] (Option (Result Stream TlsError))))
+  (fn (ms extra-ca host port) (timeout ms (fn () (match (tcp-connect host port)
+    ((Err e) (Err (TlsNet e)))
+    ((Ok c) (match (tls-connect host extra-ca c)
+      ((Err e) (Err e))
+      ((Ok t) (Ok (NetTls t))))))))))
 
 ; Accepts on l until it is closed, one task in s per connection. The task's thunk is annotated
 ; (as task.internal.race-all's is): inferred, its row would be exactly e, from the handler

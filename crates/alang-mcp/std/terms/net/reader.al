@@ -1,2 +1,2 @@
 (namespace net)
-(def reader : (-> Conn (! [st] Reader)) (fn (c) (NetReader c (ref #x""))))
+(def reader : (-> Stream (! [st] Reader)) (fn (s) (NetReader s (ref #x""))))

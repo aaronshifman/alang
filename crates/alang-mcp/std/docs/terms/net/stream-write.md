@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @ba748b35494f3ea9991960065851af2b0f1142c3251d544d49d5ac9d8b95c40a.0
+io-shell: tcp-write or tls-write. (stream-write b s) sends all of b, or gives (Err e): Reset when the peer has gone, Closed after stream-close, Busy while another task's write on the same connection has not returned (one write at a time, from its start to its end). On TLS, the bytes are encrypted and sent as records.

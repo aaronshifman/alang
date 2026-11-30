@@ -1,2 +1,2 @@
 (namespace net)
-(def write-string : (-> String Conn (! [io exn] (Result Unit NetError))) (fn (s c) (tcp-write (string->bytes s) c)))
+(def write-string : (-> String Stream (! [io exn] (Result Unit NetError))) (fn (text s) (stream-write (string->bytes text) s)))

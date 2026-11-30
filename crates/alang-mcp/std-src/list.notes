@@ -16,14 +16,23 @@ Stable: elements with equal keys keep their input order. The key function is cal
 == list.nth
 0-based. Returns (None) for a negative index or one at or past the end; walks the list, so it is O(i).
 
+== list.last
+(None) for (Nil); walks the whole list, O(n).
+
+== list.enumerate
+Pairs each element with its 0-based index: (enumerate xs) is (zip (range 0 (length xs)) xs).
+
 == list.group-by
-Groups adjacent runs of elements whose keys are equal under `eq`, keeping the input order; each run is paired with its first element's key. (group-by key (sort-by key xs)) groups all equal keys. The key is called once per element, left to right.
+Groups adjacent runs of elements whose keys are equal under `eq`, keeping the input order; each run is paired with its first element's key. (group-by key (sort-by key xs)) groups all equal keys (when compare and eq agree on the keys). The key is called once per element, left to right.
 
 == list.dedup
-Drops adjacent duplicates only: (dedup (Cons 1 (Cons 1 (Cons 2 (Cons 1 (Nil)))))) is (1 2 1). (dedup (sort xs)) gives the unique elements, or use std.set.
+Drops adjacent duplicates only: (dedup (Cons 1 (Cons 1 (Cons 2 (Cons 1 (Nil)))))) is (1 2 1). Each run keeps its first element. (dedup (sort xs)) gives the unique elements, or use std.set.
 
 == list.chunks
 (chunks n xs) cuts xs into chunks of n elements; the last may be shorter. n < 1 counts as 1.
+
+== list.windows
+(windows n xs) is every run of n consecutive elements, in order: (length xs) - n + 1 of them. (Nil) when n < 1 or n > (length xs); unlike chunks, n < 1 does not count as 1. O(n * length).
 
 == list.scan
 (scan f z xs) is z, (f z x1), (f (f z x1) x2), …: it includes the initial value, so it has (length xs) + 1 elements, and its last is (fold f z xs).

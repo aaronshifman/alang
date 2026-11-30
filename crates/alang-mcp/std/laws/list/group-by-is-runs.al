@@ -1,2 +1,2 @@
 (namespace list)
-(law group-by-is-runs (fn (xs) (let ((gs (match xs ((Nil) (Nil)) ((Cons x r) (group-go (fn (y) (compare y 0)) (compare x 0) (Cons x (Nil)) (Nil) r))))) (if (eq (concat (map (fn (g) (match g ((Pair _ ys) ys))) gs)) xs) (if (all (fn (g) (match g ((Pair k ys) (match ys ((Nil) false) ((Cons _ _) (all (fn (y) (eq (compare y 0) k)) ys)))))) gs) (no-adjacent-equal (map (fn (g) (match g ((Pair k _) k))) gs)) false) false))))
+(law group-by-is-runs (fn (xs) (is-runs (fn (y) (compare y 0)) xs (match xs ((Nil) (Nil)) ((Cons x r) (group-go (fn (y) (compare y 0)) (compare x 0) (Cons x (Nil)) (Nil) r))))))

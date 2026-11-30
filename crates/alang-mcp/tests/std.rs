@@ -1803,7 +1803,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // and std.http's internal scheme (with its spec), the Scheme type, scheme-name,
         // scheme-text?, parts, url-of, default-port, origin (with its spec), rfc-3986 and dial,
         // less internal.key;
-        // N5a adds the list extras).
+        // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1812,7 +1812,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 937, 0, 1, 0),
+            (1, 939, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");

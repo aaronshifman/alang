@@ -74,6 +74,10 @@ const DIVERGENT: &[(&str, &str)] = &[
          which rests on the peer",
     ),
     (
+        "http.stream",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
         "http.post",
         "request's read loop: it ends when the response is complete or the peer closes, \
          which rests on the peer",
@@ -949,6 +953,83 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "http.internal.lower",
         "(from-chars (map to-lower (chars s))): no literal, condition or operator, and no other \
          argument to swap in; to-lower and chars have specs",
+    ),
+    (
+        "http.req-body",
+        "takes the body field of a match that binds only it: no literal, condition or \
+         operator, and no other Bytes to swap in",
+    ),
+    (
+        "http.req-header",
+        "(header-get name (req-headers req)): no literal, condition or operator, and every \
+         argument swap changes its type; header-get and req-headers have specs",
+    ),
+    (
+        "http.req-headers",
+        "takes the headers field of a match that binds only it: no literal, condition or \
+         operator, and no other list to swap in",
+    ),
+    (
+        "http.req-method",
+        "takes the method field of a match that binds only it: no literal, condition or \
+         operator, and no other String to swap in",
+    ),
+    (
+        "http.req-param",
+        "(internal.first-named name (req-params req)): no literal, condition or operator, and \
+         every argument swap changes its type; req-params has a spec and the examples pin the \
+         exact, first-match lookup",
+    ),
+    (
+        "http.req-params",
+        "takes the params field of a match that binds only it: no literal, condition or \
+         operator, and no other list to swap in",
+    ),
+    (
+        "http.req-path",
+        "takes the path field of a match that binds only it: no literal, condition or \
+         operator, and no other String to swap in",
+    ),
+    (
+        "http.req-peer",
+        "takes the peer field of a match that binds only it: no literal, condition or \
+         operator, and no other Pair to swap in",
+    ),
+    (
+        "http.req-query",
+        "takes the query-pairs field of a match that binds only it: no literal, condition or \
+         operator, and no other list to swap in",
+    ),
+    (
+        "http.req-query-get",
+        "(internal.first-named name (req-query req)): no literal, condition or operator, and \
+         every argument swap changes its type; req-query has a spec and the examples pin the \
+         exact, first-match lookup",
+    ),
+    (
+        "http.req-raw-query",
+        "takes the raw query field of a match that binds only it: no literal, condition or \
+         operator, and no other String to swap in",
+    ),
+    (
+        "http.req-version",
+        "takes the minor version field of a match that binds only it: no literal, condition or \
+         operator, and no other Int to swap in",
+    ),
+    (
+        "http.resp-headers",
+        "takes the headers field of a match that binds only it: no literal, condition or \
+         operator, and no other list to swap in",
+    ),
+    (
+        "http.resp-status",
+        "takes the status field of a match that binds only it: no literal, condition or \
+         operator, and no other Int to swap in",
+    ),
+    (
+        "http.status",
+        "(SrvResponse code (Nil) (BodyFull #x\"\")): a nullary constructor and an empty \
+         Bytes literal have no mutants, and no variable swap type-checks",
     ),
     (
         "net.reader",
@@ -2364,6 +2445,20 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("http.post", "subject-last", "s ct body cl"),
     ("http.request", "subject-last", "req cl"),
     ("http.request-parser", "no subject", "max-head max-body"),
+    ("http.text", "no subject", "code s"),
+    ("http.html", "no subject", "code s"),
+    ("http.bytes", "no subject", "code ctype b"),
+    ("http.stream", "no subject", "code ctype producer"),
+    ("http.redirect", "no subject", "code location"),
+    ("http.with-header", "subject-last", "k v resp"),
+    (
+        "http.make-request",
+        "no subject",
+        "method target headers body",
+    ),
+    ("http.req-header", "subject-last", "name req"),
+    ("http.req-param", "subject-last", "name req"),
+    ("http.req-query-get", "subject-last", "name req"),
     ("http.response-parser", "no subject", "method mx"),
     ("http.url-resolve", "already compliant", "base ref"),
     ("int.min", "exempt", "a b"),
@@ -2699,7 +2794,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // ows-start and ows-end with their assumptions and an examples property each, and
         // ows-sample; then 72 for the request parser and response head printer (http-server.al: the
         // ServerRequest, ReqPhase, ReqParser and ReqStep types, 39 terms, 25 spec properties, 3
-        // laws and req-run's assumption).
+        // laws and req-run's assumption); then 71 for the server's request and response types,
+        // builders and accessors (the Body and ServerResponse types, 32 terms, 36 spec properties
+        // and the stream-pieces law).
         assert_eq!(
             (
                 u.changed.len(),
@@ -2708,7 +2805,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1638, 0, 1, 0),
+            (1, 1709, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

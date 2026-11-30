@@ -26,3 +26,81 @@ total: req-run recurses only on (Left q), and req-step gives (Left q) only after
 
 == http.internal.encode-head
 (internal.encode-head status headers) is "HTTP/1.1 STATUS REASON\r\n", each header as "name: value\r\n" in order, then "\r\n": a response head, with the reason from internal.reason ("" for a status not in its table: "HTTP/1.1 299 \r\n"). It writes the headers it is given: the caller removes the user's Content-Length, Transfer-Encoding and Connection headers, adds the framing ones, and checks every name with internal.token? and every value with internal.clean-value? first (A12). parse-response reads its output back to the same status, reason and headers.
+
+== http.Body
+A response body: (BodyFull bytes), all of it, or (BodyChunks producer), sent chunked. The server calls the producer for the next piece until it gives None, and skips the empty pieces it gives (an empty chunk would end the body). It calls the producer on the connection's own task, so the producer may hold Refs and keep its place in one; the row e is the handler's (its effects besides div and exn), so a producer may do what the handler may. A Body holds a function, so eq and show refuse a Body and a ServerResponse: to compare responses, compare their resp-status and resp-headers, or the bytes http-test gives for them. Build one with the response builders (text, html, bytes, stream, ...).
+
+== http.ServerResponse
+(SrvResponse status headers body): what a handler gives. status, the status code; headers in order as (Pair name value); body, a Body. The server adds the framing headers (Content-Length or Transfer-Encoding, Connection) and drops the handler's own; it writes the other headers as given. e is the handler's row (see Body). Build one with status, ok, text, html, bytes, stream, redirect or not-found, and add headers with with-header; read it with resp-status and resp-headers. A Body holds a function, so eq and show refuse a ServerResponse.
+
+== http.status
+(status code) is a response with that status, no headers and an empty body: (status 204).
+
+== http.ok
+(ok s) is (text 200 s): a 200 with s as UTF-8 plain text.
+
+== http.text
+(text code s) is a response with status code, the header Content-Type: text/plain; charset=utf-8, and s (UTF-8) as the body.
+
+== http.html
+(html code s) is a response with status code, the header Content-Type: text/html; charset=utf-8, and s (UTF-8) as the body. s is sent as given: escaping text put into it is the caller's job.
+
+== http.bytes
+(bytes code ctype b) is a response with status code, the header Content-Type: ctype, and b as the body. ctype is not checked here; the server checks every header name and value when it writes the response.
+
+== http.stream
+(stream code ctype producer) is a response with status code, the header Content-Type: ctype, and a body the server sends chunked (Transfer-Encoding: chunked), piece by piece as producer gives them: the server calls (producer) for the next piece until it gives None, and skips empty pieces. stream does not call producer; the server does, on the connection's own task, so producer may hold Refs. Its row is the handler's: it may do what the handler may (io, say), may fail (exn) and may diverge (div).
+
+== http.redirect
+(redirect code location) is a response with status code, the header Location: location, and an empty body. code must be a redirect status: 301 (moved permanently), 302 (found), 303 (see other: the client fetches location with GET), 307 (temporary) or 308 (permanent; 307 and 308 keep the method and body); any other code panics, and so does a location with a control byte other than tab (a CR or LF would split the header). location is sent as given: a relative reference ("/login") is resolved by the client against the request's URL.
+
+== http.not-found
+not-found is (text 404 "Not Found").
+
+== http.with-header
+(with-header k v resp) is resp with header k set to v: every header named k, compared in ASCII case-insensitively, is removed, the others keep their order, and (Pair k v) is appended, so (with-header "content-type" "a" (text 200 "x")) has the one header content-type: a. k must be a token (RFC 9110 tchars, at least one) and v must have no control byte other than tab (no CR, LF or NUL), else it panics. To send a header several times (Set-Cookie), build the header list with SrvResponse.
+
+== http.resp-status
+(resp-status r) is r's status code.
+
+== http.resp-headers
+(resp-headers r) is r's headers, in order, as with-header and the builders left them (without the framing headers the server adds).
+
+== http.make-request
+(make-request method target headers body) is a ServerRequest as the server would read it, to test a handler with directly: (h (make-request "GET" "/a?x=1" (Nil) #x"")) has req-path "/a", req-raw-query "x=1" and req-query (Cons (Pair "x" "1") (Nil)). The target is split as parse-request splits it: origin-form "/path?query", "*" with OPTIONS, or absolute-form "http://…" or "https://…", whose authority replaces the values of the Host headers (each keeping its place and name), or is appended as a header "Host" when there is none; with another target headers are kept as given (no Host is added). A target parse-request refuses (one holding a #, an authority-form "h:443", another scheme, "") panics. The method and headers are not checked. The peer is (Pair "127.0.0.1" 0), the version HTTP/1.1 (req-version 1), and there are no params. To run a request through the whole server (framing, routing, middleware), use http-test.
+
+== http.req-method
+(req-method req) is the method as sent ("GET"; case matters).
+
+== http.req-path
+(req-path req) is the target's path, raw (percent escapes kept: "/a%20b"), or "*" for "OPTIONS *".
+
+== http.req-raw-query
+(req-raw-query req) is the target's query as sent, without the ? ("" for none).
+
+== http.req-query
+(req-query req) is the query as (Pair key value)s in order, decoded as ServerRequest says (+ as a space, %XX escapes).
+
+== http.req-headers
+(req-headers req) is the request's headers in order as (Pair name value), values trimmed of spaces and tabs.
+
+== http.req-body
+(req-body req) is the request's body, dechunked (#x"" for none).
+
+== http.req-peer
+(req-peer req) is (Pair host port) of the client.
+
+== http.req-version
+(req-version req) is the HTTP/1.x minor version: 0 for HTTP/1.0, 1 for HTTP/1.1 and later.
+
+== http.req-params
+(req-params req) is the route's captured parameters, in order, as (Pair name value) (Nil before routing).
+
+== http.req-header
+(req-header name req) is the value of the first header named name, compared in ASCII case-insensitively, or None: (header-get name (req-headers req)).
+
+== http.req-param
+(req-param name req) is the value of the first route parameter named exactly name (case matters), or None.
+
+== http.req-query-get
+(req-query-get name req) is the decoded value of the first query pair whose decoded key is exactly name (case matters), or None: for "?id=1&id=2", "1"; for "?flag", "".

@@ -1,5 +1,6 @@
-; std.http, the server's pure core: an incremental HTTP/1.1 request parser and a response head
-; printer. Nothing here does io. It shares the client's line cutting, header reading and body
+; std.http, the server's pure core: an incremental HTTP/1.1 request parser, a response head
+; printer, and the request and response types handlers see, with their builders and accessors.
+; Nothing here does io. It shares the client's line cutting, header reading and body
 ; framing (http.al's internal.cut-line, internal.header and internal.body-step). The specs cover
 ; the exported terms and the helpers; internal.req-step, internal.req-head and internal.req-run
 ; are mutated under the laws at the end (the std gate's LAW_TARGETS).
@@ -15,6 +16,13 @@
 ; method, path (raw, no query), raw query ("" none), query pairs (decoded), headers (in order),
 ; body, peer (host, port), minor version (0|1), params.
 (data ServerRequest (SrvRequest String String String (List (Pair String String)) (List (Pair String String)) Bytes (Pair String Int) Int (List (Pair String String))))
+
+; A response body: all of it, or a producer the server calls for the next piece until None. The
+; producer's row is the handler's (plan A28: div and exn written in).
+(data (Body e) (BodyFull Bytes) (BodyChunks (-> Unit (! [div exn | e] (Option Bytes)))))
+
+; status, headers (in order), body.
+(data (ServerResponse e) (SrvResponse Int (List (Pair String String)) (Body e)))
 
 ; Where the request parser is. ReqHead: in the head; the next \n search starts at scan in the
 ; buffer, used bytes of earlier lines were taken, lines holds them (last first). ReqBody: the
@@ -240,9 +248,9 @@
 
 ; One step of the parser: (Left p), it took at least one byte and goes on from p; (Right s), it
 ; stops with s (ReqNeedMore when the bytes it holds decide nothing more). Empty lines before the
-; request line are skipped (RFC 9112 §2.2), counted against max-head like the head's lines. At the end of the head
-; it stops with ReqContinue when the request is HTTP/1.1, has Expect: 100-continue (any case),
-; a body is expected, and no body byte has arrived.
+; request line are skipped (RFC 9112 §2.2), counted against max-head like the head's lines. At
+; the end of the head it stops with ReqContinue when the request is HTTP/1.1, has Expect:
+; 100-continue (any case), a body is expected, and no body byte has arrived.
 (def internal.req-step : (-> ReqParser (! [exn] (Either ReqParser ReqStep))) (fn (p) (match p ((ReqParser mh mb buf ph)
   (let ((n (bytes-length buf)) (wait (fn (ph2) (Right (ReqNeedMore (ReqParser mh mb buf ph2))))))
     (match ph
@@ -372,6 +380,242 @@
                   (Cons (string-append "HTTP/1.1 " (string-append (from-int c) (string-append " " (internal.reason c))))
                         (map (fn (p) (match p ((Pair k v) (string-append k (string-append ": " v))))) hs))))
     "\r\n"))))
+
+; ---------------------------------------------------------------- responses
+
+; Test-only: a response body's bytes: Full's, or the pieces a Chunks producer gives, joined,
+; until it gives None (at most 1000 calls).
+(def internal.body-bytes (fn (r) (match r ((SrvResponse _ _ body) (match body
+  ((BodyFull b) b)
+  ((BodyChunks f) (match (fold (fn (acc i) (match acc ((Pair done b) (if done acc (match (f unit) ((None) (Pair true b)) ((Some x) (Pair false (bytes-append b x))))))))
+                               (Pair false #x"") (range 0 1000))
+                    ((Pair _ b) b))))))))
+; Test-only: whether response r has status c, headers hs and body bytes b.
+(def internal.resp-is (fn (r c hs b) (all (fn (x) x) (Cons (eq (resp-status r) c) (Cons (eq (resp-headers r) hs) (Cons (eq (internal.body-bytes r) b) (Nil)))))))
+; Test-only: a producer giving the pieces xs in order, then None, through a Ref.
+(def internal.pieces (fn (xs) (let ((st (ref xs)))
+  (fn () (match (ref-get st) ((Nil) (None)) ((Cons x rest) (let ((u (ref-set! rest st))) (Some x))))))))
+; Test-only: whether a catch-fault result is a panic.
+(def internal.panicked? (fn (r) (match r ((Err (Pair c _)) (eq c "eval.panic")) (_ false))))
+; Test-only: the Content-Type header text and html give, for type t.
+(def internal.text-type (fn (t) (Cons (Pair "Content-Type" (string-append t "; charset=utf-8")) (Nil))))
+
+(spec status : (forall (e) (-> Int (! [] (ServerResponse e))))
+  (prop empty (fn (c) (internal.resp-is (status c) c (Nil) #x""))))
+; (status code): no headers, an empty body.
+(def status : (forall (e) (-> Int (! [] (ServerResponse e)))) (fn (code) (SrvResponse code (Nil) (BodyFull #x""))))
+
+(spec text : (forall (e) (-> Int String (! [] (ServerResponse e))))
+  (prop plain (fn (c s) (internal.resp-is (text c s) c (internal.text-type "text/plain") (string->bytes s))))
+  (prop examples (fn () (internal.resp-is (text 201 "é") 201 (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Nil)) #x"c3a9"))))
+(def text : (forall (e) (-> Int String (! [] (ServerResponse e)))) (fn (code s)
+  (SrvResponse code (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Nil)) (BodyFull (string->bytes s)))))
+
+(spec html : (forall (e) (-> Int String (! [] (ServerResponse e))))
+  (prop page (fn (c s) (internal.resp-is (html c s) c (internal.text-type "text/html") (string->bytes s))))
+  (prop examples (fn () (internal.resp-is (html 200 "<p>") 200 (Cons (Pair "Content-Type" "text/html; charset=utf-8") (Nil)) #x"3c703e"))))
+(def html : (forall (e) (-> Int String (! [] (ServerResponse e)))) (fn (code s)
+  (SrvResponse code (Cons (Pair "Content-Type" "text/html; charset=utf-8") (Nil)) (BodyFull (string->bytes s)))))
+
+(spec ok : (forall (e) (-> String (! [] (ServerResponse e))))
+  (prop text-200 (fn (s) (internal.resp-is (ok s) 200 (internal.text-type "text/plain") (string->bytes s)))))
+(def ok : (forall (e) (-> String (! [] (ServerResponse e)))) (fn (s) (text 200 s)))
+
+(spec not-found : (forall (e) (ServerResponse e))
+  (prop examples (fn () (internal.resp-is not-found 404 (internal.text-type "text/plain") (string->bytes "Not Found")))))
+(def not-found : (forall (e) (ServerResponse e))
+  (SrvResponse 404 (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Nil)) (BodyFull #x"4e6f7420466f756e64")))
+
+(spec bytes : (forall (e) (-> Int String Bytes (! [] (ServerResponse e))))
+  (prop typed (fn (c t b) (internal.resp-is (bytes c t b) c (Cons (Pair "Content-Type" t) (Nil)) b))))
+(def bytes : (forall (e) (-> Int String Bytes (! [] (ServerResponse e)))) (fn (code ctype b)
+  (SrvResponse code (Cons (Pair "Content-Type" ctype) (Nil)) (BodyFull b))))
+
+; A spec's properties see e at [], so their producers are pure; internal.stream-pieces (a law)
+; gives stream a producer that keeps its place in a Ref.
+(spec stream : (forall (e) (-> Int String (-> Unit (! [div exn | e] (Option Bytes))) (! [] (ServerResponse e))))
+  (prop empty (fn (c t) (internal.resp-is (stream c t (fn () (None))) c (Cons (Pair "Content-Type" t) (Nil)) #x"")))
+  (prop examples (fn () (internal.resp-is (stream 200 "text/event-stream" (fn () (None))) 200 (Cons (Pair "Content-Type" "text/event-stream") (Nil)) #x""))))
+(def stream : (forall (e) (-> Int String (-> Unit (! [div exn | e] (Option Bytes))) (! [] (ServerResponse e)))) (fn (code ctype producer)
+  (SrvResponse code (Cons (Pair "Content-Type" ctype) (Nil)) (BodyChunks producer))))
+
+; The redirect statuses.
+(def internal.redirects (Cons 301 (Cons 302 (Cons 303 (Cons 307 (Cons 308 (Nil)))))))
+
+(spec redirect : (forall (e) (-> Int String (! [exn] (ServerResponse e))))
+  (prop located (fn (l) (let ((loc (internal.as-value l)))
+    (all (fn (c) (internal.resp-is (redirect c loc) c (Cons (Pair "Location" loc) (Nil)) #x"")) internal.redirects))))
+  (prop other-codes (fn (n) (let ((c (internal.below n 1000)))
+    (if (any (fn (x) (eq x c)) internal.redirects) true (internal.panicked? (catch-fault (fn () (resp-status (redirect c "/")))))))))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (internal.resp-is (redirect 303 "/a?b=c d") 303 (Cons (Pair "Location" "/a?b=c d") (Nil)) #x"")
+    (Cons (internal.resp-is (redirect 307 "a\tb") 307 (Cons (Pair "Location" "a\tb") (Nil)) #x"")
+    (Cons (eq (catch-fault (fn () (resp-status (redirect 308 "https://x/")))) (Ok 308))
+    (Cons (eq (catch-fault (fn () (resp-status (redirect 200 "/")))) (Err (Pair "eval.panic" "redirect: not a redirect status: 200")))
+    (Cons (internal.panicked? (catch-fault (fn () (resp-status (redirect 300 "/")))))
+    (Cons (internal.panicked? (catch-fault (fn () (resp-status (redirect 304 "/")))))
+    (Cons (internal.panicked? (catch-fault (fn () (resp-status (redirect 309 "/")))))
+    (Cons (eq (catch-fault (fn () (resp-status (redirect 302 "/a\r\nSet-Cookie: x")))) (Err (Pair "eval.panic" "redirect: the location holds a control byte")))
+    (Cons (internal.panicked? (catch-fault (fn () (resp-status (redirect 302 (char->string (int->char 0)))))))
+    (Nil))))))))))))))
+; (redirect code location): code with a Location header and an empty body. A code other than
+; 301, 302, 303, 307 or 308, or a location with a control byte other than tab, panics.
+(def redirect : (forall (e) (-> Int String (! [exn] (ServerResponse e)))) (fn (code location)
+  (if (any (fn (x) (eq x code)) internal.redirects)
+    (if (internal.clean-value? location) (SrvResponse code (Cons (Pair "Location" location) (Nil)) (BodyFull #x""))
+      (panic "redirect: the location holds a control byte"))
+    (panic (string-append "redirect: not a redirect status: " (from-int code))))))
+
+(spec with-header : (forall (e) (-> String String (ServerResponse e) (! [exn] (ServerResponse e))))
+  (prop sets (fn (k v hs c b) (let ((name (internal.as-token k)) (val (internal.as-value v)) (hs0 (internal.sample-headers hs)))
+    (let ((r (with-header name val (SrvResponse c hs0 (BodyFull b)))))
+      (if (eq (header-get (internal.upper name) (resp-headers r)) (Some val))
+        (if (eq (resp-status r) c) (eq (internal.body-bytes r) b) false)
+        false)))))
+  (prop replaces (fn (k v hs1 hs2) (let ((name (internal.as-token k)) (val (internal.as-value v))
+                                        (a (internal.sample-headers hs1)) (z (internal.sample-headers hs2)))
+    (let ((others (fn (hs) (filter (fn (p) (match p ((Pair n _) (not (eq (internal.lower n) (internal.lower name)))))) hs))))
+      (eq (resp-headers (with-header name val (SrvResponse 200 (append a (Cons (Pair (internal.lower name) "old") z)) (BodyFull #x""))))
+          (append (others (append a z)) (Cons (Pair name val) (Nil))))))))
+  (prop examples (fn () (let ((r (SrvResponse 200 (Cons (Pair "A" "1") (Cons (Pair "x" "1") (Cons (Pair "B" "2") (Cons (Pair "X" "3") (Nil))))) (BodyFull #x"61")))
+                              (bad (fn (k v) (internal.panicked? (catch-fault (fn () (resp-status (with-header k v r))))))))
+    (all (fn (x) x)
+      (Cons (internal.resp-is (with-header "X" "2" r) 200 (Cons (Pair "A" "1") (Cons (Pair "B" "2") (Cons (Pair "X" "2") (Nil)))) #x"61")
+      (Cons (internal.resp-is (with-header "Y" "a\tb" r) 200 (append (resp-headers r) (Cons (Pair "Y" "a\tb") (Nil))) #x"61")
+      (Cons (internal.resp-is (with-header "x-y" "" (status 204)) 204 (Cons (Pair "x-y" "") (Nil)) #x"")
+      (Cons (eq (catch-fault (fn () (resp-status (with-header "a b" "1" r)))) (Err (Pair "eval.panic" "with-header: the header name is not a token")))
+      (Cons (eq (catch-fault (fn () (resp-status (with-header "X-Y" "\r" r)))) (Err (Pair "eval.panic" "with-header: a control byte in the value of X-Y")))
+      (Cons (bad "a b" "1") (Cons (bad "" "1") (Cons (bad "a:b" "1") (Cons (bad "é" "1")
+      (Cons (bad "X" "x\r\ny") (Cons (bad "X" "\n") (Cons (bad "X" (char->string (int->char 0)))
+      (Cons (bad "X" (char->string (int->char 127))) (Cons (bad "X" (char->string (int->char 31)))
+      (Nil))))))))))))))))))))
+; (with-header k v resp): resp with header k set to v: the headers named k in any case are
+; removed, the others keep their order, and (Pair k v) is appended. A k that is not a token, or
+; a v with a control byte other than tab, panics.
+(def with-header : (forall (e) (-> String String (ServerResponse e) (! [exn] (ServerResponse e)))) (fn (k v resp)
+  (if (internal.token? k)
+    (if (internal.clean-value? v)
+      (match resp ((SrvResponse c hs body) (SrvResponse c (append (internal.without (Cons (internal.lower k) (Nil)) hs) (Cons (Pair k v) (Nil))) body)))
+      (panic (string-append "with-header: a control byte in the value of " k)))
+    (panic "with-header: the header name is not a token"))))
+
+(spec resp-status : (forall (e) (-> (ServerResponse e) (! [] Int)))
+  (prop field (fn (c hs b) (eq (resp-status (SrvResponse c hs (BodyFull b))) c))))
+(def resp-status : (forall (e) (-> (ServerResponse e) (! [] Int))) (fn (r) (match r ((SrvResponse c _ _) c))))
+
+(spec resp-headers : (forall (e) (-> (ServerResponse e) (! [] (List (Pair String String)))))
+  (prop field (fn (c hs b) (eq (resp-headers (SrvResponse c hs (BodyFull b))) hs))))
+(def resp-headers : (forall (e) (-> (ServerResponse e) (! [] (List (Pair String String))))) (fn (r) (match r ((SrvResponse _ hs _) hs))))
+
+; ---------------------------------------------------------------- requests
+
+(spec make-request : (-> String String (List (Pair String String)) Bytes (! [exn] ServerRequest))
+  (prop origin (fn (n ps q hs b) (let ((m (internal.method-of n)) (path (internal.as-path ps)) (qq (internal.as-query q)) (hs0 (internal.sample-headers hs)))
+    (eq (make-request m (internal.target path qq) hs0 b) (SrvRequest m path qq (internal.query-pairs qq) hs0 b (Pair "127.0.0.1" 0) 1 (Nil))))))
+  (prop examples (fn () (let ((req (fn (path q hs) (SrvRequest "GET" path q (internal.query-pairs q) hs #x"" (Pair "127.0.0.1" 0) 1 (Nil))))
+                              (bad (fn (m t) (internal.panicked? (catch-fault (fn () (req-method (make-request m t (Nil) #x""))))))))
+    (all (fn (x) x)
+      (Cons (eq (make-request "GET" "/a?x=1" (Nil) #x"") (req "/a" "x=1" (Nil)))
+      (Cons (eq (req-query (make-request "GET" "/a?x=1" (Nil) #x"")) (Cons (Pair "x" "1") (Nil)))
+      (Cons (eq (make-request "POST" "/p" (internal.cl "2") #x"6869") (SrvRequest "POST" "/p" "" (Nil) (internal.cl "2") #x"6869" (Pair "127.0.0.1" 0) 1 (Nil)))
+      (Cons (eq (req-query (make-request "GET" "/q?a+b=%41&c" (Nil) #x"")) (Cons (Pair "a b" "A") (Cons (Pair "c" "") (Nil))))
+      (Cons (eq (make-request "OPTIONS" "*" (Nil) #x"") (SrvRequest "OPTIONS" "*" "" (Nil) (Nil) #x"" (Pair "127.0.0.1" 0) 1 (Nil)))
+      (Cons (eq (make-request "GET" "http://x:8/a?b" (Cons (Pair "X" "1") (Cons (Pair "host" "o") (Nil))) #x"")
+                (req "/a" "b" (Cons (Pair "X" "1") (Cons (Pair "host" "x:8") (Nil)))))
+      (Cons (eq (make-request "GET" "https://x/" (Cons (Pair "X" "1") (Nil)) #x"") (req "/" "" (Cons (Pair "X" "1") (Cons (Pair "Host" "x") (Nil)))))
+      (Cons (eq (make-request "GET" "/a" (Cons (Pair "Host" "o") (Nil)) #x"") (req "/a" "" (Cons (Pair "Host" "o") (Nil))))
+      (Cons (eq (catch-fault (fn () (req-method (make-request "GET" "x" (Nil) #x"")))) (Err (Pair "eval.panic" "make-request: bad request target: x")))
+      (Cons (bad "GET" "") (Cons (bad "GET" "x") (Cons (bad "GET" "*") (Cons (bad "GET" "/a#b")
+      (Cons (bad "GET" "ftp://x/") (Cons (bad "CONNECT" "h:443")
+      (Nil)))))))))))))))))))))
+; (make-request method target headers body): a request as the server would read it, to test a
+; handler with. The target is split as parse-request splits it (internal.request-target; one it
+; refuses panics); an absolute-form target's authority replaces the values of the Host headers,
+; or is appended as "Host" when there are none; other headers are kept as given. The peer is
+; (Pair "127.0.0.1" 0), the version HTTP/1.1 (minor 1), no params.
+(def make-request : (-> String String (List (Pair String String)) Bytes (! [exn] ServerRequest)) (fn (method target headers body)
+  (match (internal.request-target method target)
+    ((Err _) (panic (string-append "make-request: bad request target: " target)))
+    ((Ok (Pair auth (Pair path q)))
+      (let ((host? (fn (h) (match h ((Pair k _) (eq (internal.lower k) "host"))))))
+        (SrvRequest method path q (internal.query-pairs q)
+          (match auth
+            ((None) headers)
+            ((Some a) (if (any host? headers) (map (fn (h) (if (host? h) (match h ((Pair k _) (Pair k a))) h)) headers)
+                        (append headers (Cons (Pair "Host" a) (Nil))))))
+          body (Pair "127.0.0.1" 0) 1 (Nil)))))))
+
+(spec req-method : (-> ServerRequest (! [] String))
+  (prop field (fn (r) (match r ((SrvRequest x _ _ _ _ _ _ _ _) (eq (req-method r) x))))))
+(def req-method : (-> ServerRequest (! [] String)) (fn (req) (match req ((SrvRequest x _ _ _ _ _ _ _ _) x))))
+
+(spec req-path : (-> ServerRequest (! [] String))
+  (prop field (fn (r) (match r ((SrvRequest _ x _ _ _ _ _ _ _) (eq (req-path r) x))))))
+(def req-path : (-> ServerRequest (! [] String)) (fn (req) (match req ((SrvRequest _ x _ _ _ _ _ _ _) x))))
+
+(spec req-raw-query : (-> ServerRequest (! [] String))
+  (prop field (fn (r) (match r ((SrvRequest _ _ x _ _ _ _ _ _) (eq (req-raw-query r) x))))))
+(def req-raw-query : (-> ServerRequest (! [] String)) (fn (req) (match req ((SrvRequest _ _ x _ _ _ _ _ _) x))))
+
+(spec req-query : (-> ServerRequest (! [] (List (Pair String String))))
+  (prop field (fn (r) (match r ((SrvRequest _ _ _ x _ _ _ _ _) (eq (req-query r) x))))))
+(def req-query : (-> ServerRequest (! [] (List (Pair String String)))) (fn (req) (match req ((SrvRequest _ _ _ x _ _ _ _ _) x))))
+
+(spec req-headers : (-> ServerRequest (! [] (List (Pair String String))))
+  (prop field (fn (r) (match r ((SrvRequest _ _ _ _ x _ _ _ _) (eq (req-headers r) x))))))
+(def req-headers : (-> ServerRequest (! [] (List (Pair String String)))) (fn (req) (match req ((SrvRequest _ _ _ _ x _ _ _ _) x))))
+
+(spec req-body : (-> ServerRequest (! [] Bytes))
+  (prop field (fn (r) (match r ((SrvRequest _ _ _ _ _ x _ _ _) (eq (req-body r) x))))))
+(def req-body : (-> ServerRequest (! [] Bytes)) (fn (req) (match req ((SrvRequest _ _ _ _ _ x _ _ _) x))))
+
+(spec req-peer : (-> ServerRequest (! [] (Pair String Int)))
+  (prop field (fn (r) (match r ((SrvRequest _ _ _ _ _ _ x _ _) (eq (req-peer r) x))))))
+(def req-peer : (-> ServerRequest (! [] (Pair String Int))) (fn (req) (match req ((SrvRequest _ _ _ _ _ _ x _ _) x))))
+
+(spec req-version : (-> ServerRequest (! [] Int))
+  (prop field (fn (r) (match r ((SrvRequest _ _ _ _ _ _ _ x _) (eq (req-version r) x))))))
+(def req-version : (-> ServerRequest (! [] Int)) (fn (req) (match req ((SrvRequest _ _ _ _ _ _ _ x _) x))))
+
+(spec req-params : (-> ServerRequest (! [] (List (Pair String String))))
+  (prop field (fn (r) (match r ((SrvRequest _ _ _ _ _ _ _ _ x) (eq (req-params r) x))))))
+(def req-params : (-> ServerRequest (! [] (List (Pair String String)))) (fn (req) (match req ((SrvRequest _ _ _ _ _ _ _ _ x) x))))
+
+; Test-only: r with headers hs, query pairs qs and params ps.
+(def internal.req-with (fn (hs qs ps r) (match r ((SrvRequest m p q _ _ b peer v _) (SrvRequest m p q qs hs b peer v ps)))))
+
+(spec req-header : (-> String ServerRequest (! [exn] (Option String)))
+  (prop first (fn (k v hs r) (let ((name (internal.as-token k)))
+    (eq (req-header (internal.upper name) (internal.req-with (Cons (Pair (internal.lower name) v) hs) (Nil) (Nil) r)) (Some v)))))
+  (prop as-header-get (fn (n r) (eq (req-header n r) (header-get n (req-headers r)))))
+  (prop examples (fn () (let ((r (make-request "GET" "/" (Cons (Pair "Content-Type" "a") (Cons (Pair "X" "1") (Cons (Pair "content-type" "b") (Nil)))) #x"")))
+    (all (fn (p) (match p ((Pair n want) (eq (req-header n r) want))))
+      (Cons (Pair "content-type" (Some "a")) (Cons (Pair "CONTENT-TYPE" (Some "a")) (Cons (Pair "x" (Some "1"))
+      (Cons (Pair "Y" (None)) (Cons (Pair "" (None)) (Nil)))))))))))
+; (req-header name req): the value of req's first header named name, in any case
+; (header-get).
+(def req-header : (-> String ServerRequest (! [exn] (Option String))) (fn (name req) (header-get name (req-headers req))))
+
+; The value of the first pair in ps named exactly k (case matters), or None.
+(def internal.first-named (fn (k ps) (option-map (fn (p) (match p ((Pair _ v) v))) (find (fn (p) (match p ((Pair n _) (eq n k)))) ps))))
+
+(spec req-param : (-> String ServerRequest (! [] (Option String)))
+  (prop first (fn (k v ps r) (eq (req-param k (internal.req-with (Nil) (Nil) (Cons (Pair k v) ps) r)) (Some v))))
+  (prop examples (fn () (let ((r (internal.req-with (Cons (Pair "id" "h") (Nil)) (Cons (Pair "id" "q") (Nil)) (Cons (Pair "id" "1") (Cons (Pair "x" "2") (Cons (Pair "id" "3") (Nil))))
+                                                   (make-request "GET" "/" (Nil) #x""))))
+    (all (fn (p) (match p ((Pair n want) (eq (req-param n r) want))))
+      (Cons (Pair "id" (Some "1")) (Cons (Pair "x" (Some "2")) (Cons (Pair "ID" (None)) (Cons (Pair "y" (None)) (Cons (Pair "" (None)) (Nil)))))))))))
+; (req-param name req): the first route parameter named exactly name.
+(def req-param : (-> String ServerRequest (! [] (Option String))) (fn (name req) (internal.first-named name (req-params req))))
+
+(spec req-query-get : (-> String ServerRequest (! [] (Option String)))
+  (prop first (fn (k v qs r) (eq (req-query-get k (internal.req-with (Nil) (Cons (Pair k v) qs) (Nil) r)) (Some v))))
+  (prop examples (fn () (let ((r (make-request "GET" "/s?id=1&x=%41&id=3&e&ID=4" (Cons (Pair "id" "h") (Nil)) #x"")))
+    (all (fn (p) (match p ((Pair n want) (eq (req-query-get n r) want))))
+      (Cons (Pair "id" (Some "1")) (Cons (Pair "x" (Some "A")) (Cons (Pair "e" (Some "")) (Cons (Pair "ID" (Some "4"))
+      (Cons (Pair "Id" (None)) (Cons (Pair "y" (None)) (Nil))))))))))))
+; (req-query-get name req): the value of the first query pair named exactly name (decoded).
+(def req-query-get : (-> String ServerRequest (! [] (Option String))) (fn (name req) (internal.first-named name (req-query req))))
 
 ; ---------------------------------------------------------------- request parser properties
 
@@ -644,3 +888,7 @@
 (law internal.requests-parse-back (fn (n ps q hs body extra cuts) (internal.requests-agree parse-request n ps q hs body extra cuts)))
 (law internal.chunked-requests-parse-back (fn (n hs body cuts trailers lf) (internal.chunked-requests-agree parse-request n hs body cuts trailers lf)))
 (law internal.req-examples-hold (fn () (internal.req-examples)))
+
+; stream's body is the producer's pieces, in order, with a producer that holds a Ref, as a
+; handler's may (a spec's properties see e at [], where a producer cannot).
+(law internal.stream-pieces (fn (c t xs) (internal.resp-is (stream c t (internal.pieces xs)) c (Cons (Pair "Content-Type" t) (Nil)) (fold bytes-append #x"" xs))))

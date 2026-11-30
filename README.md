@@ -318,8 +318,8 @@ Images made before S1 (format 4 or older, networking's included) are refused wit
 ## TLS
 
 Client TLS (1.2 and 1.3, through rustls) runs over a TCP connection, with the same behaviour in
-the interpreter and in native builds (a program that doesn't use TLS links none of it). There is
-no TLS server side.
+the interpreter and in native builds (a program that never reaches a TLS builtin, directly or
+through std.http, links none of it). There is no TLS server side.
 
 - **Builtins.** `(tls-connect server-name extra-ca conn)` runs the handshake over `conn`, which it
   takes over, and gives `(Result TlsConn TlsError)` in `[io exn]`. `TlsConn` is identity-only, like

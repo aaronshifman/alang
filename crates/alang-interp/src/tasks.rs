@@ -82,6 +82,9 @@ pub(crate) enum Unwind {
     Fault(Fault),
     /// Dropping a suspended continuation (H29): its segment unwinds above `DropMark.base`.
     Drop,
+    /// A `within`'s deadline passed (N7a): the task unwinds to that `within`'s frame
+    /// (`Ret::Within` with this id), which gives `None`. Other catch points pass it.
+    Expire(u64),
 }
 
 /// A drop in progress (H29): the dropped segment's frames are those above `base`. When the
@@ -188,6 +191,13 @@ pub(crate) struct Task {
     pub lock_depth: u32,
     /// Cancellation was requested; it is acted on at the next yield point.
     pub cancel: bool,
+    /// A task of a scope this task owns faulted (C2 plan, R9): it unwinds to the scope at its
+    /// next yield point, as if cancelled, and the scope raises the fault. Unlike `cancel`, it
+    /// is recomputed when a catch point catches (N7a): the task itself was not cancelled.
+    pub scope_fault: bool,
+    /// The ids of this task's `within`s whose deadlines have passed (N7a): the outermost one
+    /// on the stack unwinds at the next yield point.
+    pub expired: Vec<u64>,
     /// Why the task is unwinding, while it is.
     pub unwinding: Option<Unwind>,
     /// How the task ended, once it has.
@@ -283,6 +293,8 @@ impl Task {
             parent: None,
             lock_depth: 0,
             cancel: false,
+            scope_fault: false,
+            expired: Vec::new(),
             unwinding: None,
             outcome: None,
             receiving: None,

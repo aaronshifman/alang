@@ -4900,6 +4900,17 @@ static W group_run(int32_t fid, int kind, int64_t deadline, const W *thunks, int
     rt_dec(gw);
     return r;
 }
+/* `(catch-fault f)` and `(within ms f)` (N7a): not yet native. */
+W rt_p_catch_fault(int32_t fid, W f) {
+    (void)f;
+    rt_fault(fid, "internal", "not yet");
+}
+W rt_p_within(int32_t fid, W ms, W f) {
+    yield_point(fid);
+    (void)ms;
+    (void)f;
+    rt_fault(fid, "internal", "not yet");
+}
 /* `(timeout ms f)`. */
 W rt_p_timeout(int32_t fid, W ms, W f) {
     yield_point(fid);

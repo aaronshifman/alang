@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use alang_lower::{Op, Stmt, Term};
+use alang_lower::{Op, PreludeCtor, Stmt, Term, Var};
 
 use crate::budget::Fault;
 use crate::machine::{ContSlot, DropAt, Frame, GState, Machine, Moved, Ret, Step, owned_in};
@@ -117,6 +117,8 @@ impl Machine<'_, '_, '_> {
             Ret::Task => self.unwound_end(false),
             // A canonical call's frame: `call_nested` takes the fault.
             Ret::Nested => Ok(Step::NestedUnwound),
+            Ret::Catch(d) => self.catch_at(d),
+            Ret::Within(d, id) => self.expire_at(d, id),
             Ret::Root => self.unwound_end(true),
             // A handled body's bottom frame: the handler goes, and the unwind goes on into
             // whoever ran the `handle` or resumed the body (`None`: the bottom of a dropped
@@ -257,6 +259,7 @@ impl Machine<'_, '_, '_> {
                     let t = &mut self.tasks[owner as usize];
                     t.lock_depth = t.lock_depth.saturating_sub(1);
                 }
+                Ret::Within(_, w) => self.end_within(w),
                 // At the end of a run the globals are already released.
                 Ret::Global(g, _) if (g as usize) < self.globals.len() => {
                     self.globals[g as usize] = GState::Uninit;
@@ -326,7 +329,9 @@ impl Machine<'_, '_, '_> {
             (Some(Unwind::Fault(own)), Some(_)) => {
                 (Some(Unwind::Fault(with_suppressed(own, 1))), None)
             }
-            (Some(Unwind::Cancel | Unwind::Drop), Some(f)) => (Some(Unwind::Fault(f)), None),
+            (Some(Unwind::Cancel | Unwind::Drop | Unwind::Expire(_)), Some(f)) => {
+                (Some(Unwind::Fault(f)), None)
+            }
         };
         self.task_mut().unwinding = unwinding;
         match mark.then {
@@ -470,6 +475,158 @@ impl Machine<'_, '_, '_> {
                 self.task_mut().unwinding = Some(Unwind::Fault(with_suppressed(f, suppressed)));
             }
         }
+        Ok(Step::Go)
+    }
+}
+
+/// Same-task catch points (N7a): `catch-fault` catches a task-local fault of its thunk, and
+/// `within` unwinds its thunk once its deadline has passed. Each is a mark on the thunk's
+/// frame (`Ret::Catch`, `Ret::Within`), so it moves with a captured continuation. An unwind
+/// stops at the mark that catches it; every other mark passes it. A cancellation of the task
+/// passes them all, a run-wide fault never begins an unwind, and nothing in a segment being
+/// dropped catches.
+impl Machine<'_, '_, '_> {
+    /// `(catch-fault f)`.
+    pub(crate) fn catch_fault(&mut self, dst: Var, f: Word) -> Result<Step, Fault> {
+        self.heap.inc(f)?;
+        // The statement was the drop point.
+        self.call_value(f, Word::UNIT, Ret::Catch(dst), DropAt::Not)?;
+        Ok(Step::Go)
+    }
+
+    /// `(within ms f)`. With `ms <= 0` it has expired already: the thunk unwinds at its first
+    /// yield point.
+    pub(crate) fn within(&mut self, dst: Var, ms: i64, f: Word) -> Result<Step, Fault> {
+        let id = self.next_within;
+        self.next_within += 1;
+        let at = if ms <= 0 {
+            self.task_mut().expired.push(id);
+            None
+        } else {
+            let at = self
+                .clock
+                .now()
+                .saturating_add(ms as u64)
+                .min(alang_syntax::INT_MAX as u64);
+            self.within_deadlines.insert((at, id));
+            Some(at)
+        };
+        self.withins.insert(id, (self.cur, at));
+        self.heap.inc(f)?;
+        // The yield point just before was the drop point.
+        if let Err(e) = self.call_value(f, Word::UNIT, Ret::Within(dst, id), DropAt::Not) {
+            self.end_within(id);
+            return Err(e);
+        }
+        Ok(Step::Go)
+    }
+
+    /// `within` `id`'s frame is gone: it returned, unwound or was dropped. Its deadline goes.
+    pub(crate) fn end_within(&mut self, id: u64) {
+        if let Some((t, at)) = self.withins.remove(&id) {
+            if let Some(at) = at {
+                self.within_deadlines.remove(&(at, id));
+            }
+            self.tasks[t as usize].expired.retain(|x| *x != id);
+        }
+    }
+
+    /// The deadline of `within` `id` has passed: its task unwinds to it at its next yield
+    /// point, and a parked task wakes for that, as for a cancellation.
+    pub(crate) fn expire_within(&mut self, id: u64) {
+        let Some((t, at)) = self.withins.get_mut(&id) else {
+            return;
+        };
+        let t = *t;
+        *at = None;
+        let task = &mut self.tasks[t as usize];
+        if task.state == State::Done {
+            return;
+        }
+        task.expired.push(id);
+        self.leave_channel(t);
+        self.wake_task(t);
+    }
+
+    /// The unwind the current task must begin at a yield point, if any: a cancellation (its
+    /// own, or a faulted task of a scope it owns), else the outermost expired `within` on its
+    /// stack.
+    pub(crate) fn interrupt(&self) -> Option<Unwind> {
+        let t = self.task();
+        if t.cancel || t.scope_fault {
+            return Some(Unwind::Cancel);
+        }
+        if t.expired.is_empty() {
+            return None;
+        }
+        self.frames.iter().find_map(|fr| {
+            self.ret_chain(fr.ret).find_map(|r| match r {
+                Ret::Within(_, id) if t.expired.contains(&id) => Some(Unwind::Expire(id)),
+                _ => None,
+            })
+        })
+    }
+
+    /// Where a frame returning to `r` delivers, step by step: through a handled body's
+    /// handler to whoever ran the `handle` or resumed the body last.
+    fn ret_chain(&self, r: Ret) -> impl Iterator<Item = Ret> + '_ {
+        std::iter::successors(Some(r), |r| match r {
+            Ret::Handle(k) => self.handles.get(*k as usize)?.as_ref()?.ret,
+            _ => None,
+        })
+    }
+
+    /// Whether a scope on the current task's stack has a faulted task it has not raised yet.
+    fn scope_faulted(&self) -> bool {
+        self.frames.iter().any(|fr| {
+            self.ret_chain(fr.ret).any(|r| match r {
+                Ret::Scope(g, _) => {
+                    let grp = &self.groups[g as usize];
+                    grp.open && grp.fault.is_some()
+                }
+                _ => false,
+            })
+        })
+    }
+
+    /// The unwind ended at a catch point: the task runs on. A scope fault it was told to unwind
+    /// for is raised by now, unless its scope is still on the stack.
+    fn caught(&mut self) {
+        let f = self.scope_faulted();
+        self.task_mut().scope_fault = f;
+    }
+
+    /// Unwinding past a `catch-fault` thunk's frame: a task-local fault stops here and becomes
+    /// `(Err (Pair code message))` in the caller's `d`.
+    fn catch_at(&mut self, d: Var) -> Result<Step, Fault> {
+        let t = self.task();
+        if !t.drops.is_empty() || !matches!(&t.unwinding, Some(Unwind::Fault(f)) if !f.ends_run()) {
+            return Ok(Step::Go);
+        }
+        let Some(Unwind::Fault(f)) = self.task_mut().unwinding.take() else {
+            unreachable!("checked above")
+        };
+        let code = self.string(f.code.to_string());
+        let message = self.string(f.message);
+        let p = self.pctor(PreludeCtor::Pair, vec![code, message]);
+        let e = self.pctor(PreludeCtor::Err, vec![p]);
+        self.set(d, e);
+        self.caught();
+        Ok(Step::Go)
+    }
+
+    /// Unwinding past a `within` thunk's frame: its own expiry stops here and becomes `(None)`
+    /// in the caller's `d`.
+    fn expire_at(&mut self, d: Var, id: u64) -> Result<Step, Fault> {
+        self.end_within(id);
+        let t = self.task();
+        if !t.drops.is_empty() || t.unwinding != Some(Unwind::Expire(id)) {
+            return Ok(Step::Go);
+        }
+        self.task_mut().unwinding = None;
+        let w = self.option(None);
+        self.set(d, w);
+        self.caught();
         Ok(Step::Go)
     }
 }

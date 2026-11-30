@@ -160,6 +160,12 @@ const ORDER: &[(&str, &str, &str)] = &[
         "subject-last",
         "(forall (a b e) (-> (-> a (! e (Pair a b))) (Mutex a) (! [exn async | e] b)))",
     ),
+    // N7a: as `timeout`.
+    (
+        "within",
+        "already compliant",
+        "(forall (a e) (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a))))",
+    ),
 ];
 
 /// The number of arguments of a builtin type: arrows before the result, under any `forall`.

@@ -8,7 +8,7 @@ use alang_lower::{PreludeCtor, Var};
 use crate::budget::Fault;
 use crate::heap::{Chan, Obj};
 use crate::machine::{DropAt, Machine, PrimResult, Ret, Step};
-use crate::tasks::{Finish, Group, GroupId, GroupKind, Key, State, Task, TaskId, Unwind, Wait};
+use crate::tasks::{Finish, Group, GroupId, GroupKind, Key, State, Task, TaskId, Wait};
 use crate::unwind::with_suppressed;
 use crate::value::{Decoded, Word};
 
@@ -255,7 +255,7 @@ impl Machine<'_, '_, '_> {
                 // A scope's owner unwinds to the scope, where the cancellation becomes this
                 // fault. A `timeout` or `race` owner is already waiting, and sees the fault.
                 if self.groups[g as usize].kind == GroupKind::Scope {
-                    self.request_cancel(owner);
+                    self.request_scope_unwind(owner);
                 }
             }
             let grp = &mut self.groups[g as usize];
@@ -282,7 +282,7 @@ impl Machine<'_, '_, '_> {
     /// owner, also makes it ready. The remaining tasks are then cancelled and waited for.
     pub(crate) fn group_wait(&mut self, g: GroupId) -> Result<Step, Fault> {
         let grp = &self.groups[g as usize];
-        let ready = self.task().cancel
+        let ready = self.interrupt().is_some()
             || grp.closing
             || grp.fault.is_some()
             || match grp.kind {
@@ -310,7 +310,7 @@ impl Machine<'_, '_, '_> {
     /// Every task of `g` has ended: deliver the group's value, or the first fault, or unwind
     /// if the owner was cancelled.
     fn close_group(&mut self, g: GroupId) -> Result<Step, Fault> {
-        let cancel = self.task().cancel;
+        let cancel = self.interrupt();
         let grp = &mut self.groups[g as usize];
         grp.open = false;
         let pending = grp.pending.take();
@@ -319,7 +319,7 @@ impl Machine<'_, '_, '_> {
         let handles = std::mem::take(&mut grp.handles);
         let (kind, first) = (grp.kind, grp.first);
         let children = grp.children.clone();
-        if fault.is_some() || cancel {
+        if fault.is_some() || cancel.is_some() {
             if let Some(v) = pending {
                 self.heap.dec(v)?;
             }
@@ -329,7 +329,9 @@ impl Machine<'_, '_, '_> {
             if let Some(f) = fault {
                 return Err(f);
             }
-            self.begin_unwind(Unwind::Cancel);
+            if let Some(u) = cancel {
+                self.begin_unwind(u);
+            }
             return Ok(Step::Go);
         }
         let v =

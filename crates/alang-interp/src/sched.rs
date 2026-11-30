@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::budget::Fault;
 use crate::machine::{DropAt, Machine, Step};
-use crate::tasks::{Dir, GroupId, Key, State, Task, TaskId, Unwind, Wait};
+use crate::tasks::{Dir, GroupId, Key, State, Task, TaskId, Wait};
 
 impl Machine<'_, '_, '_> {
     pub(crate) fn task(&self) -> &Task {
@@ -30,8 +30,8 @@ impl Machine<'_, '_, '_> {
                  recv, scope, timeout, race or with-mutex)",
             ));
         }
-        if self.task().cancel {
-            self.begin_unwind(Unwind::Cancel);
+        if let Some(u) = self.interrupt() {
+            self.begin_unwind(u);
             return Ok(Some(Step::Go));
         }
         Ok(None)
@@ -45,6 +45,19 @@ impl Machine<'_, '_, '_> {
             return;
         }
         task.cancel = true;
+        self.leave_channel(t);
+        self.wake_task(t);
+    }
+
+    /// Tells `t`, the owner of a scope whose task faulted, to unwind to the scope at its next
+    /// yield point (C2 plan, R9), waking it if it waits. It is not a cancellation of `t`: a
+    /// catch point below the scope ends it (N7a).
+    pub(crate) fn request_scope_unwind(&mut self, t: TaskId) {
+        let task = &mut self.tasks[t as usize];
+        if task.state == State::Done {
+            return;
+        }
+        task.scope_fault = true;
         self.leave_channel(t);
         self.wake_task(t);
     }
@@ -183,6 +196,19 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// Expires the `within`s whose deadlines are due (N7a), earliest first. Late timers, as
+    /// `timeout`'s: on the virtual clock this runs only once no task is runnable (R10).
+    fn fire_withins(&mut self) {
+        let now = self.clock.now();
+        while let Some(&(at, id)) = self.within_deadlines.first() {
+            if at > now {
+                break;
+            }
+            self.within_deadlines.pop_first();
+            self.expire_within(id);
+        }
+    }
+
     /// Chooses the next task, with the seeded generator, and switches to it. When none is
     /// runnable, one late timer fires, then time moves to the next timer of either kind; with
     /// no timer at all, every task is blocked.
@@ -212,8 +238,12 @@ impl Machine<'_, '_, '_> {
                 // R10 holds on the virtual clock only. On the real one, time passes while tasks
                 // run, so waiting for an idle moment would let a busy task starve a `timeout`.
                 self.fire_deadlines(false);
+                self.fire_withins();
             } else if self.runnable.is_empty() {
                 self.fire_deadlines(true);
+                if self.runnable.is_empty() {
+                    self.fire_withins();
+                }
             }
             if !self.runnable.is_empty() {
                 let i = self.rng.below(self.runnable.len());
@@ -225,6 +255,7 @@ impl Machine<'_, '_, '_> {
                 .into_iter()
                 .flatten()
                 .map(|e| e.0)
+                .chain(self.within_deadlines.first().map(|e| e.0))
                 .min();
             if net {
                 // Time passes for real while a task waits on the network (spec §4.2).

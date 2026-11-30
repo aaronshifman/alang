@@ -258,6 +258,8 @@ const BUILTIN_ROWS: &[(&str, &[&str])] = &[
     ("close", &["exn", "async"]),
     ("mutex", &["async"]),
     ("with-mutex", &["exn", "async"]),
+    ("catch-fault", &[]),
+    ("within", &["exn", "async"]),
 ];
 
 #[test]

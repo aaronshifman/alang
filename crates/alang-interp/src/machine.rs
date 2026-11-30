@@ -394,6 +394,12 @@ pub(crate) enum Ret {
     Handle(u32),
     /// A structural walk's canonical call (`Machine::call_nested`, L1 A6).
     Nested,
+    /// A `catch-fault` thunk (N7a): its value goes into this variable of the caller as
+    /// `(Ok v)`; a task-local fault unwinding to it goes there as `(Err (Pair code message))`.
+    Catch(Var),
+    /// A `within` thunk (N7a): its value goes into this variable of the caller as `(Some v)`;
+    /// the unwind its expiry starts (`Unwind::Expire` of this id) ends here with `(None)`.
+    Within(Var, u64),
 }
 
 /// A `handle`'s handler, from `Op::Handle` until its body returns or unwinds (V7 H28, H29).
@@ -557,6 +563,14 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) result: Option<Result<Word, Fault>>,
     /// How many canonical calls run one inside another (`call_nested`, L1 A6).
     pub(crate) canon_depth: u32,
+    /// The `within`s whose frames are live (running, or in a suspended continuation), by id
+    /// (N7a): the task they belong to and their deadline (`None`: already expired).
+    pub(crate) withins: HashMap<u64, (TaskId, Option<u64>)>,
+    /// `(deadline, id)` of the `within`s still to expire, earliest first. Late timers, as
+    /// `timeout`'s: on the virtual clock they fire only when no task is runnable (R10).
+    pub(crate) within_deadlines: BTreeSet<(u64, u64)>,
+    /// The id the next `within` gets.
+    pub(crate) next_within: u64,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -644,6 +658,9 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             moves: Vec::new(),
             result: None,
             canon_depth: 0,
+            withins: HashMap::new(),
+            within_deadlines: BTreeSet::new(),
+            next_within: 0,
         }
     }
 
@@ -1210,6 +1227,27 @@ impl<'p> Machine<'p, '_, '_> {
                 let (f, m) = (self.get(args[0]), self.get(args[1]));
                 return self.with_mutex(dst, m, f);
             }
+            Op::Prim {
+                prim: Prim::CatchFault,
+                args,
+            } => {
+                // Not a yield point, but the thunk may be a continuation: a drop point first.
+                if self.drop_point(DropAt::Stmt)? {
+                    return Ok(Step::Go);
+                }
+                let f = self.get(args[0]);
+                return self.catch_fault(dst, f);
+            }
+            Op::Prim {
+                prim: Prim::Within,
+                args,
+            } => {
+                if let Some(s) = self.yield_point()? {
+                    return Ok(s);
+                }
+                let (ms, f) = (self.int(self.get(args[0]))?, self.get(args[1]));
+                return self.within(dst, ms, f);
+            }
             Op::Prim { prim, args } => {
                 if prim.yields()
                     && let Some(s) = self.yield_point()?
@@ -1411,6 +1449,17 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Ret::Mutex(m, d) => self.mutex_return(m, d, v),
             Ret::Nested => Ok(Step::NestedDone(v)),
+            Ret::Catch(d) => {
+                let w = self.pctor(PreludeCtor::Ok, vec![v]);
+                self.set(d, w);
+                Ok(Step::Go)
+            }
+            Ret::Within(d, id) => {
+                self.end_within(id);
+                let w = self.option(Some(v));
+                self.set(d, w);
+                Ok(Step::Go)
+            }
             // The handled body returned: the handler is gone, and the return clause (or the
             // identity) gives the handle's value.
             Ret::Handle(k) => {
@@ -1665,7 +1714,7 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
-    fn string(&mut self, s: String) -> Word {
+    pub(crate) fn string(&mut self, s: String) -> Word {
         self.heap.alloc(Obj::Str(s))
     }
 
@@ -2178,7 +2227,7 @@ impl<'p> Machine<'p, '_, '_> {
             Recv => return self.recv(a[0]),
             Close => self.close(a[0])?,
             Mutex => self.mutex(a[0])?,
-            Scope | WithMutex | Timeout | Race => {
+            Scope | WithMutex | Timeout | Race | CatchFault | Within => {
                 return Err(Fault::internal("a group primitive reached prim dispatch"));
             }
             Cancel => {

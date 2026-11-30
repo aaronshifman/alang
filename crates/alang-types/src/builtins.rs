@@ -242,6 +242,18 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "with-mutex",
         "(forall (a b e) (-> (-> a (! e (Pair a b))) (Mutex a) (! [exn async | e] b)))",
     ),
+    // Same-task catch points (N7a). catch-fault: a fault in f is (Err (Pair code message)),
+    // and exn leaves the row; within: None once ms run out (f is unwound at its next yield
+    // point). Neither catches the enclosing task's cancellation, a run-wide fault
+    // (internal, deadlock, budgets), or exit.
+    (
+        "catch-fault",
+        "(forall (a e) (-> (-> Unit (! [exn | e] a)) (! e (Result a (Pair String String)))))",
+    ),
+    (
+        "within",
+        "(forall (a e) (-> Int (-> Unit (! e a)) (! [exn async | e] (Option a))))",
+    ),
 ];
 
 /// Heap reads: built-ins that hand back a value previously put into mutable or shared storage,

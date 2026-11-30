@@ -130,6 +130,8 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("close", Prim::Close, 1),
     ("mutex", Prim::Mutex, 1),
     ("with-mutex", Prim::WithMutex, 2),
+    ("catch-fault", Prim::CatchFault, 1),
+    ("within", Prim::Within, 2),
 ];
 
 impl Prim {
@@ -185,6 +187,7 @@ impl Prim {
                 | Timeout
                 | Race
                 | WithMutex
+                | Within
                 | NetResolve
                 | TcpConnect
                 | TcpListen
@@ -260,6 +263,7 @@ impl Prim {
                 | Close
                 | Mutex
                 | WithMutex
+                | Within
                 | Sleep
                 | NowMs
         )

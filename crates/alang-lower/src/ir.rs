@@ -219,6 +219,8 @@ pub enum Prim {
     Close,
     Mutex,
     WithMutex,
+    CatchFault,
+    Within,
 }
 
 #[derive(Debug, Clone, PartialEq)]

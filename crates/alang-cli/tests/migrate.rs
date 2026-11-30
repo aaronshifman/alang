@@ -571,7 +571,7 @@ fn a_pre_s1_export_imports_after_the_documented_steps() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
-        out.starts_with("lib.std std 0.7.0 ") && out.ends_with(" builtin\n"),
+        out.starts_with("lib.std std 0.8.0 ") && out.ends_with(" builtin\n"),
         "{out}"
     );
     assert_eq!(out.lines().count(), 1, "{out}");
@@ -582,7 +582,7 @@ fn a_pre_s1_export_imports_after_the_documented_steps() {
     let o = alang(&["eval", "--codebase", b, "lib.std.version"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.starts_with("\"0.7.0\""), "{out}");
+    assert!(out.starts_with("\"0.8.0\""), "{out}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -759,11 +759,11 @@ fn a_pre_s1_export_with_a_library_imports_after_the_documented_steps() {
         "{out}"
     );
     assert!(
-        out.contains("lib.std std 0.7.0 ") && out.ends_with(" builtin\n"),
+        out.contains("lib.std std 0.8.0 ") && out.ends_with(" builtin\n"),
         "{out}"
     );
     assert!(ok(&["eval", "--codebase", b, "(h 1)"]).starts_with("5 "));
-    assert!(ok(&["eval", "--codebase", b, "lib.std.version"]).starts_with("\"0.7.0\""));
+    assert!(ok(&["eval", "--codebase", b, "lib.std.version"]).starts_with("\"0.8.0\""));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1755,7 +1755,7 @@ fn a_pre_l1_image_migrates_and_its_std_upgrade_applies_the_opaque_rule() {
     assert_eq!(todo, ["blank", "size"], "{u:#}");
     assert!(names(&u["moved"]).contains(&"count".to_string()), "{u:#}");
     let n = Codebase::open(&new).unwrap();
-    assert_eq!(n.libs().unwrap()[0].version, "0.7.0");
+    assert_eq!(n.libs().unwrap()[0].version, "0.8.0");
     drop(n);
     let rows = todo_of(&new);
     assert_eq!(rows.len(), 2, "{rows:?}");

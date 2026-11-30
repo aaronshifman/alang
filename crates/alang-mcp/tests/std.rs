@@ -40,6 +40,8 @@ const ASSUMPTIONS: &[&str] = &[
     "list.internal.merge-sort",
     "list.range",
     "net.internal.find-from",
+    "random.internal.draw-below",
+    "random.internal.draw-within",
     "string.internal.chars-from",
     "string.internal.concat",
     "task.internal.race-all",
@@ -290,6 +292,51 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: the branches differ only when a = b, where both return the same Int",
     ),
     (
+        "random.internal.mix",
+        "lib.std.random.internal.mix/body/fn-body/bind[0]/arg[0]",
+        "- (bit-xor z0 (shift-right-logical 30 z0))\n+ (bit-xor (shift-right-logical 30 z0) z0)",
+        "equivalent: bit-xor is commutative",
+    ),
+    (
+        "random.internal.mix",
+        "lib.std.random.internal.mix/body/fn-body/let-body/bind[0]/arg[0]",
+        "- (bit-xor z1 (shift-right-logical 27 z1))\n+ (bit-xor (shift-right-logical 27 z1) z1)",
+        "equivalent: bit-xor is commutative",
+    ),
+    (
+        "random.internal.mix",
+        "lib.std.random.internal.mix/body/fn-body/let-body/let-body",
+        "- (bit-xor z2 (shift-right-logical 31 z2))\n+ (bit-xor (shift-right-logical 31 z2) z2)",
+        "equivalent: bit-xor is commutative",
+    ),
+    (
+        "random.random-choose",
+        "lib.std.random.random-choose/body/fn-body/arm[1]/rhs/scrutinee",
+        "- (lib.std.random.random-int 0 (- (lib.std.list.length xs) 1) g)\n+ (lib.std.random.random-int (- (lib.std.list.length xs) 1) 0 g)",
+        "equivalent: random-int swaps crossed bounds (its spec's swapped prop), so both draw from \
+         0..=(length xs) - 1 alike",
+    ),
+    (
+        "random.random-int",
+        "lib.std.random.random-int/body/fn-body/bind[0]",
+        "- (lib.std.int.min lo hi)\n+ (lib.std.int.min hi lo)",
+        "equivalent: min is commutative (its spec)",
+    ),
+    (
+        "random.random-int",
+        "lib.std.random.random-int/body/fn-body/bind[1]",
+        "- (lib.std.int.max lo hi)\n+ (lib.std.int.max hi lo)",
+        "equivalent: max is commutative (its spec)",
+    ),
+    (
+        "random.random-shuffle",
+        "lib.std.random.random-shuffle/body/fn-body/arm[0]/rhs/arg[0]/arg[1]/arg[0]/fn-body/arm[0]/rhs",
+        "- k\n+ p",
+        "equivalent: sorting by the pair (Pair k x) instead of its key k orders by k first, and \
+         the keys are distinct (successive draws of one stream never repeat), so x is never \
+         compared and the order is the same",
+    ),
+    (
         "task.internal.start",
         "lib.std.task.internal.start/body/fn-body/arg[2]/arg[1]",
         "- (lib.std.int.max n 1)\n+ (lib.std.int.max 1 n)",
@@ -535,6 +582,10 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "two arms, each using only its own binders: swapping arm bodies leaves a variable \
          unbound and no other operator applies; parametricity fixes the function (Ok v can \
          only stay (Ok v), Err x only become (Err (f x)))",
+    ),
+    (
+        "random.random-from-seed",
+        "(GenState seed): no literal, condition or operator, nothing to swap",
     ),
     (
         "set.set-add",
@@ -1027,9 +1078,10 @@ fn the_version_is_the_manifest_version() {
 }
 
 /// Map and Set are opaque, generated through their from-list and compared through their
-/// to-list (L1 spec §7).
+/// to-list (L1 spec §7); so is std.random's Gen, generated through random-from-seed and compared
+/// through its state (N5a A18).
 #[test]
-fn std_maps_and_sets_are_opaque() {
+fn std_opaque_types_are_opaque() {
     let env = image().env().unwrap();
     for (t, f, g) in [
         (
@@ -1041,6 +1093,11 @@ fn std_maps_and_sets_are_opaque() {
             "lib.std.set.Set",
             "lib.std.set.set-from-list",
             "lib.std.set.set-to-list",
+        ),
+        (
+            "lib.std.random.Gen",
+            "lib.std.random.random-from-seed",
+            "lib.std.random.internal.state",
         ),
     ] {
         let d = env.data(t).unwrap_or_else(|| panic!("no {t}"));
@@ -1112,7 +1169,11 @@ fn every_property_passes() {
             .collect();
         assert!(!infos.is_empty(), "std has no properties");
         let props: Vec<String> = infos.iter().map(|p| p.name.clone()).collect();
-        for law in ["lib.std.map.Map/round-trip", "lib.std.set.Set/round-trip"] {
+        for law in [
+            "lib.std.map.Map/round-trip",
+            "lib.std.set.Set/round-trip",
+            "lib.std.random.Gen/round-trip",
+        ] {
             assert!(props.iter().any(|p| p == law), "no `{law}`: {props:?}");
         }
         // `Scope::All` leaves library properties out, so each owner is named: a spec by its
@@ -1761,6 +1822,9 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("option.option-or", "exempt", "o p"),
     ("option.unwrap-or", "subject-last", "d o"),
     ("path.path-join", "exempt", "a b"),
+    ("random.random-int", "subject-last", "lo hi g"),
+    ("random.random-shuffle", "subject-last", "xs g"),
+    ("random.random-choose", "subject-last", "xs g"),
     ("result.result-map", "already compliant", "f r"),
     ("result.result-map-err", "already compliant", "f r"),
     ("result.result-bind", "already compliant", "f r"),
@@ -2017,6 +2081,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string extras and
         // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 73: 15
         // terms and 58 spec props; std.bytes 85: 29 terms, 52 spec props, 1 law and 3
+        // assumptions; std.random 68: 2 types, 21 terms, 42 spec props, 1 law and 2
         // assumptions).
         assert_eq!(
             (
@@ -2026,7 +2091,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1134, 0, 1, 0),
+            (1, 1202, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -2108,6 +2173,30 @@ fn join_is_not_quadratic() {
     eprintln!("join: 3,000 parts of 10,000 chars in {t_long:?} (eval only)");
     // The step budget, not the time, is what binds here.
     assert_eq!(eval_std("", many), "150000");
+}
+
+/// Spec §3.2's bucket test over 10,000 draws (N5a A10): too many steps for a property trial
+/// (about 5,500 draws of the law's tally fit a trial's 1M steps), so it runs under the default
+/// eval budget. The counts are pinned, and match the plan's Python reference: any change to the
+/// generator shows here.
+#[test]
+fn std_random_buckets_over_10k_draws() {
+    // std.random's own tally is internal (N1 §6), so the test has its own.
+    let defs = "(namespace t) (use std.random) (use std.list)\n\
+         (def count (fn (g k) (fold (fn (acc _) (match acc ((Pair cs h) (match (random-int 0 3 h) ((Pair x h2)\n\
+           (Pair (map (fn (p) (match p ((Pair i c) (if (eq i x) (Pair i (+ c 1)) p)))) cs) h2))))))\n\
+           (Pair (map (fn (i) (Pair i 0)) (range 0 4)) g) (range 0 k))))";
+    let expr = "(match (t.count (random-from-seed 42) 10000) ((Pair cs _) (map (fn (p) (match p ((Pair _ c) c))) cs)))";
+    let t = big_stack(move || {
+        let mut c = image();
+        c.define(defs)
+            .unwrap_or_else(|ds| panic!("{defs}: {ds:#?}"));
+        let start = std::time::Instant::now();
+        let v = eval_in(&c, expr, &Config::default());
+        (v, start.elapsed())
+    });
+    eprintln!("random: 10,000 bucketed draws in {:?} (eval only)", t.1);
+    assert_eq!(t.0, "(Cons 2481 (Cons 2527 (Cons 2494 (Cons 2498 (Nil)))))");
 }
 
 /// std.bytes' encoders are not step-heavy (N5a Task 5): 64 KiB goes through to-hex then

@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @f3bc464f5b767ac766f313e36f8629a59fa307b00f0a8918cf198410f55976bc.0
+(random-int lo hi g): uniform in lo..=hi (both inclusive) and the next Gen; lo > hi swaps the bounds. Rejection sampling, with no modulo bias: a draw outside the largest multiple of the range's size is redrawn (at most half the draws for any range, and almost none for small ones). About 150 eval steps a draw, so a property trial's 1M-step budget holds about 5,000 draws.

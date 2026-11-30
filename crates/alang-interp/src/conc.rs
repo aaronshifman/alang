@@ -84,17 +84,22 @@ impl Machine<'_, '_, '_> {
 
     /// `(timeout ms f)`.
     pub(crate) fn timeout(&mut self, dst: Var, ms: i64, f: Word) -> Result<Step, Fault> {
-        let deadline = self
-            .clock
-            .now()
-            .saturating_add(ms.max(0) as u64)
-            .min(alang_syntax::INT_MAX as u64);
+        let deadline = self.deadline_after(ms);
         self.start_group(
             dst,
             GroupKind::Timeout { deadline },
             &[f],
             "`timeout`'s thunk",
         )
+    }
+
+    /// The clock time `ms` from now (`ms < 0` counts as 0), at most `INT_MAX`: a `timeout`'s or
+    /// `within`'s deadline.
+    pub(crate) fn deadline_after(&self, ms: i64) -> u64 {
+        self.clock
+            .now()
+            .saturating_add(ms.max(0) as u64)
+            .min(alang_syntax::INT_MAX as u64)
     }
 
     /// `(race f g)`.

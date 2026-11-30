@@ -13,6 +13,8 @@ use crate::value::Word;
 
 pub(crate) type TaskId = u32;
 pub(crate) type GroupId = u32;
+/// A `within`'s id (N7a): unique in the run.
+pub(crate) type WithinId = u64;
 
 /// What a parked task waits on.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -84,7 +86,7 @@ pub(crate) enum Unwind {
     Drop,
     /// A `within`'s deadline passed (N7a): the task unwinds to that `within`'s frame
     /// (`Ret::Within` with this id), which gives `None`. Other catch points pass it.
-    Expire(u64),
+    Expire(WithinId),
 }
 
 /// A drop in progress (H29): the dropped segment's frames are those above `base`. When the
@@ -197,7 +199,7 @@ pub(crate) struct Task {
     pub scope_fault: bool,
     /// The ids of this task's `within`s whose deadlines have passed (N7a): the outermost one
     /// on the stack unwinds at the next yield point.
-    pub expired: Vec<u64>,
+    pub expired: Vec<WithinId>,
     /// Why the task is unwinding, while it is.
     pub unwinding: Option<Unwind>,
     /// How the task ended, once it has.

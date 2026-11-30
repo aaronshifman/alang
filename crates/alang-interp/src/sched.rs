@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::budget::Fault;
 use crate::machine::{DropAt, Machine, Step};
-use crate::tasks::{Dir, GroupId, Key, State, Task, TaskId, Wait};
+use crate::tasks::{Dir, GroupId, Key, State, Task, TaskId, Wait, WithinId};
 
 impl Machine<'_, '_, '_> {
     pub(crate) fn task(&self) -> &Task {
@@ -196,16 +196,26 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Expires the `within`s whose deadlines are due (N7a), earliest first. Late timers, as
-    /// `timeout`'s: on the virtual clock this runs only once no task is runnable (R10).
-    fn fire_withins(&mut self) {
+    /// Expires the `within`s whose deadlines are due (N7a): only one if `one`. Late timers, as
+    /// `timeout`'s (`fire_deadlines`): the earliest deadline goes first, and among equal ones
+    /// the newest `within`, so an inner one expires before the one around it.
+    fn fire_withins(&mut self, one: bool) {
         let now = self.clock.now();
-        while let Some(&(at, id)) = self.within_deadlines.first() {
-            if at > now {
+        while let Some(&(first, _)) = self.within_deadlines.first() {
+            if first > now {
                 break;
             }
-            self.within_deadlines.pop_first();
-            self.expire_within(id);
+            let Some(&(at, id)) = self
+                .within_deadlines
+                .range(..=(first, WithinId::MAX))
+                .next_back()
+            else {
+                break;
+            };
+            self.within_deadlines.remove(&(at, id));
+            if self.expire_within(id) && one {
+                break;
+            }
         }
     }
 
@@ -238,11 +248,11 @@ impl Machine<'_, '_, '_> {
                 // R10 holds on the virtual clock only. On the real one, time passes while tasks
                 // run, so waiting for an idle moment would let a busy task starve a `timeout`.
                 self.fire_deadlines(false);
-                self.fire_withins();
+                self.fire_withins(false);
             } else if self.runnable.is_empty() {
                 self.fire_deadlines(true);
                 if self.runnable.is_empty() {
-                    self.fire_withins();
+                    self.fire_withins(true);
                 }
             }
             if !self.runnable.is_empty() {

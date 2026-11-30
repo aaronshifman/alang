@@ -11,7 +11,7 @@ use alang_lower::{Op, PreludeCtor, Stmt, Term, Var};
 
 use crate::budget::Fault;
 use crate::machine::{ContSlot, DropAt, Frame, GState, Machine, Moved, Ret, Step, owned_in};
-use crate::tasks::{DropMark, Finish, GroupId, Key, State, TaskId, Then, Unwind, Wait};
+use crate::tasks::{DropMark, Finish, GroupId, Key, State, TaskId, Then, Unwind, Wait, WithinId};
 use crate::value::Word;
 
 /// `f`, noting how many other faults were dropped in its favour.
@@ -494,8 +494,9 @@ impl Machine<'_, '_, '_> {
         Ok(Step::Go)
     }
 
-    /// `(within ms f)`. With `ms <= 0` it has expired already: the thunk unwinds at its first
-    /// yield point.
+    /// `(within ms f)`. With `ms <= 0` it has expired already, at once rather than by a late
+    /// timer as `timeout 0` does: the thunk unwinds at its first yield point, and gives
+    /// `(Some v)` only if it reaches none.
     pub(crate) fn within(&mut self, dst: Var, ms: i64, f: Word) -> Result<Step, Fault> {
         let id = self.next_within;
         self.next_within += 1;
@@ -503,11 +504,7 @@ impl Machine<'_, '_, '_> {
             self.task_mut().expired.push(id);
             None
         } else {
-            let at = self
-                .clock
-                .now()
-                .saturating_add(ms as u64)
-                .min(alang_syntax::INT_MAX as u64);
+            let at = self.deadline_after(ms);
             self.within_deadlines.insert((at, id));
             Some(at)
         };
@@ -522,7 +519,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// `within` `id`'s frame is gone: it returned, unwound or was dropped. Its deadline goes.
-    pub(crate) fn end_within(&mut self, id: u64) {
+    pub(crate) fn end_within(&mut self, id: WithinId) {
         if let Some((t, at)) = self.withins.remove(&id) {
             if let Some(at) = at {
                 self.within_deadlines.remove(&(at, id));
@@ -532,61 +529,77 @@ impl Machine<'_, '_, '_> {
     }
 
     /// The deadline of `within` `id` has passed: its task unwinds to it at its next yield
-    /// point, and a parked task wakes for that, as for a cancellation.
-    pub(crate) fn expire_within(&mut self, id: u64) {
+    /// point, and a parked task wakes for that, as for a cancellation. Whether it was still
+    /// live. The wake may be spurious: while the `within` is in a suspended continuation, the
+    /// woken wait finds nothing to unwind to and parks again.
+    pub(crate) fn expire_within(&mut self, id: WithinId) -> bool {
         let Some((t, at)) = self.withins.get_mut(&id) else {
-            return;
+            return false;
         };
         let t = *t;
         *at = None;
         let task = &mut self.tasks[t as usize];
         if task.state == State::Done {
-            return;
+            return false;
         }
         task.expired.push(id);
         self.leave_channel(t);
         self.wake_task(t);
+        true
     }
 
-    /// The unwind the current task must begin at a yield point, if any: a cancellation (its
-    /// own, or a faulted task of a scope it owns), else the outermost expired `within` on its
-    /// stack.
+    /// The unwind the current task must begin at a yield point, if any: its cancellation, or
+    /// the fault of a task of a scope on its stack, else the outermost expired `within` on its
+    /// stack. With a scope fault pending or a `within` expired, it scans the stack (and the
+    /// handler records its frames return through); otherwise it costs two flag checks.
     pub(crate) fn interrupt(&self) -> Option<Unwind> {
         let t = self.task();
-        if t.cancel || t.scope_fault {
+        if t.cancel || (t.scope_fault && self.scope_faulted()) {
             return Some(Unwind::Cancel);
         }
         if t.expired.is_empty() {
             return None;
         }
-        self.frames.iter().find_map(|fr| {
-            self.ret_chain(fr.ret).find_map(|r| match r {
-                Ret::Within(_, id) if t.expired.contains(&id) => Some(Unwind::Expire(id)),
+        self.live_rets(&self.frames).find_map(|r| match r {
+            Ret::Within(_, id) if t.expired.contains(&id) => Some(Unwind::Expire(id)),
+            _ => None,
+        })
+    }
+
+    /// Where `frames` return, outermost first: each frame's `Ret`, followed through a handled
+    /// body's handler to whoever ran the `handle` or resumed the body last.
+    fn live_rets<'a>(&'a self, frames: &'a [Frame]) -> impl Iterator<Item = Ret> + 'a {
+        frames.iter().flat_map(move |fr| {
+            std::iter::successors(Some(fr.ret), move |r| match r {
+                Ret::Handle(k) => self.handles.get(*k as usize)?.as_ref()?.ret,
                 _ => None,
             })
         })
     }
 
-    /// Where a frame returning to `r` delivers, step by step: through a handled body's
-    /// handler to whoever ran the `handle` or resumed the body last.
-    fn ret_chain(&self, r: Ret) -> impl Iterator<Item = Ret> + '_ {
-        std::iter::successors(Some(r), |r| match r {
-            Ret::Handle(k) => self.handles.get(*k as usize)?.as_ref()?.ret,
-            _ => None,
+    /// Whether a scope on the current task's stack has a faulted task it has not raised yet.
+    fn scope_faulted(&self) -> bool {
+        self.live_rets(&self.frames).any(|r| match r {
+            Ret::Scope(g, _) => {
+                let grp = &self.groups[g as usize];
+                grp.open && grp.fault.is_some()
+            }
+            _ => false,
         })
     }
 
-    /// Whether a scope on the current task's stack has a faulted task it has not raised yet.
-    fn scope_faulted(&self) -> bool {
-        self.frames.iter().any(|fr| {
-            self.ret_chain(fr.ret).any(|r| match r {
-                Ret::Scope(g, _) => {
-                    let grp = &self.groups[g as usize];
-                    grp.open && grp.fault.is_some()
-                }
-                _ => false,
-            })
-        })
+    /// Whether a task-local fault raised now in the current task would be caught by a
+    /// `catch-fault` (for a debugger: a fault in the entry is then not the run's end). Not
+    /// while the task is cancelled (`catch_at`). During a drop the fault ends it and goes on
+    /// from where it began, so only the frames below the outermost drop count.
+    pub(crate) fn fault_would_be_caught(&self) -> bool {
+        let t = self.task();
+        if t.cancel {
+            return false;
+        }
+        let below = t.drops.first().map_or(self.frames.len(), |d| d.base);
+        self.live_rets(&self.frames[..below])
+            .any(|r| matches!(r, Ret::Catch(_)))
     }
 
     /// The unwind ended at a catch point: the task runs on. A scope fault it was told to unwind
@@ -597,14 +610,17 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Unwinding past a `catch-fault` thunk's frame: a task-local fault stops here and becomes
-    /// `(Err (Pair code message))` in the caller's `d`.
+    /// `(Err (Pair code message))` in the caller's `d`. Not while the task is cancelled: a
+    /// cancellation stays atomic, so a fault raised meanwhile (a scope's, or a drop's) unwinds
+    /// the task as the cancellation would have, and ends it faulted.
     fn catch_at(&mut self, d: Var) -> Result<Step, Fault> {
-        let t = self.task();
-        if !t.drops.is_empty() || !matches!(&t.unwinding, Some(Unwind::Fault(f)) if !f.ends_run()) {
-            return Ok(Step::Go);
-        }
-        let Some(Unwind::Fault(f)) = self.task_mut().unwinding.take() else {
-            unreachable!("checked above")
+        let t = self.task_mut();
+        let f = match t.unwinding.take() {
+            Some(Unwind::Fault(f)) if t.drops.is_empty() && !t.cancel && !f.ends_run() => f,
+            other => {
+                t.unwinding = other;
+                return Ok(Step::Go);
+            }
         };
         let code = self.string(f.code.to_string());
         let message = self.string(f.message);
@@ -617,7 +633,7 @@ impl Machine<'_, '_, '_> {
 
     /// Unwinding past a `within` thunk's frame: its own expiry stops here and becomes `(None)`
     /// in the caller's `d`.
-    fn expire_at(&mut self, d: Var, id: u64) -> Result<Step, Fault> {
+    fn expire_at(&mut self, d: Var, id: WithinId) -> Result<Step, Fault> {
         self.end_within(id);
         let t = self.task();
         if !t.drops.is_empty() || t.unwinding != Some(Unwind::Expire(id)) {

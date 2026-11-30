@@ -32,85 +32,294 @@ fn run_with(defs: &str, expr: &str, cfg: &Config) -> Result<String, Diagnostic> 
     }
 }
 
-fn value_in(defs: &str, expr: &str) -> String {
-    run_with(defs, expr, &cfg(0)).unwrap_or_else(|d| panic!("{expr}: {d:#?}"))
+/// The shown value, `exit N`, or `fault <code>`.
+fn outcome(defs: &str, expr: &str, seed: u64) -> String {
+    run_with(defs, expr, &cfg(seed)).unwrap_or_else(|d| format!("fault {}", d.code))
 }
 
-fn value(expr: &str) -> String {
-    value_in("", expr)
+const ASK: &str = "(effect Ask (ask : (-> Int)))\n";
+
+/// Proto b3's emit handler: each `emit` gives a `Piece` holding the rest of the body.
+const OUT: &str = "(effect Out (emit : (-> Int Unit)))\n\
+    (data (Step e) (Piece Int (-> Unit (! e (Step e)))) (End))\n\
+    (def run-out (fn (body) (handle (let ((u (body unit))) (End)) \
+      (emit (b k) (Piece b (fn (u) (k unit)))))))\n";
+
+/// A body suspended at an `ask` (`Kw`), or finished with a `within`'s value (`Fin`).
+const KW: &str = "(effect Ask (ask : (-> Int)))\n\
+    (data (Kw e) (Kw (-> Int (! e (Kw e)))) (Fin (Option Int)))\n";
+
+/// `(name, defs, expr, expected)`: the expected outcome under every seed in 0..5, with leak
+/// checks.
+const ROWS: &[(&str, &str, &str, &str)] = &[
+    ("ok", "", "(catch-fault (fn () 41))", "(Ok 41)"),
+    (
+        "panic",
+        "",
+        "(catch-fault (fn () (panic \"boom\")))",
+        "(Err (Pair \"eval.panic\" \"boom\"))",
+    ),
+    (
+        "runtime_fault",
+        "",
+        "(catch-fault (fn () (/ 1 0)))",
+        "(Err (Pair \"eval.div_by_zero\" \"division by zero\"))",
+    ),
+    // The Ref and the frames holding it are released on the way to the catch point.
+    (
+        "releases_frames",
+        "",
+        "(catch-fault (fn () (let ((r (ref 1)) (u (ref-set! 2 r)) (n (ref-get r))) \
+         (if (eq n 2) (panic \"held\") n))))",
+        "(Err (Pair \"eval.panic\" \"held\"))",
+    ),
+    (
+        "child_scope",
+        "",
+        "(catch-fault (fn () (scope (fn (s) (let ((a (spawn (fn () (sleep 1000)) s))) \
+         (await (spawn (fn () (panic \"c\")) s)))))))",
+        "(Err (Pair \"eval.panic\" \"c\"))",
+    ),
+    // Told to unwind for its child's fault, but not cancelled: it runs on once caught.
+    (
+        "runs_on_after_child_fault",
+        "",
+        "(let ((r (catch-fault (fn () (scope (fn (s) (await (spawn (fn () (panic \"c\")) s))))))) \
+         (u (sleep 5)) (v (yield unit))) r)",
+        "(Err (Pair \"eval.panic\" \"c\"))",
+    ),
+    // A catch-fault in a scope body doesn't catch a sibling task's fault: the scope raises it.
+    (
+        "sibling_fault_passes_inner_catch",
+        "",
+        "(catch-fault (fn () (scope (fn (s) (let ((c (spawn (fn () (panic \"c\")) s))) \
+         (catch-fault (fn () (sleep 1000))))))))",
+        "(Err (Pair \"eval.panic\" \"c\"))",
+    ),
+    (
+        "not_cancellation",
+        "",
+        "(timeout 10 (fn () (catch-fault (fn () (sleep 1000)))))",
+        "(None)",
+    ),
+    (
+        "not_deadlock",
+        "",
+        "(catch-fault (fn () (recv (chan 1))))",
+        "fault deadlock",
+    ),
+    ("not_exit", "", "(catch-fault (fn () (exit 3)))", "exit 3"),
+    (
+        "keeps_user_effects",
+        ASK,
+        "(handle (catch-fault (fn () (+ (ask) 1))) (ask (k) (k 41)))",
+        "(Ok 42)",
+    ),
+    (
+        "keeps_user_effects_fault",
+        ASK,
+        "(handle (catch-fault (fn () (if (eq (ask) 0) (panic \"zero\") 1))) (ask (k) (k 0)))",
+        "(Err (Pair \"eval.panic\" \"zero\"))",
+    ),
+    // The producer runs under one catch-fault; the body's panic after its first emit happens
+    // in the resumption, under the second, which tags it.
+    (
+        "continuation",
+        OUT,
+        "(match (catch-fault (fn () (run-out (fn (u) (let ((a (emit 1))) (panic \"late\")))))) \
+         ((Err p) (Pair \"outer\" p)) \
+         ((Ok (End)) (Pair \"end\" (Pair \"\" \"\"))) \
+         ((Ok (Piece b next)) (match (catch-fault (fn () (next unit))) \
+           ((Ok s) (Pair \"ok\" (Pair \"\" \"\"))) ((Err p) (Pair \"resumed\" p)))))",
+        "(Pair \"resumed\" (Pair \"eval.panic\" \"late\"))",
+    ),
+    (
+        "within_in_time",
+        "",
+        "(within 100 (fn () (let ((u (sleep 10))) 7)))",
+        "(Some 7)",
+    ),
+    (
+        "within_deadline",
+        "",
+        "(let ((t0 (now-ms)) (r (within 50 (fn () (sleep 1000)))) (t1 (now-ms))) \
+         (Pair r (- t1 t0)))",
+        "(Pair (None) 50)",
+    ),
+    ("within_zero", "", "(within 0 (fn () 3))", "(Some 3)"),
+    // ms <= 0 has expired already: the first yield point unwinds.
+    (
+        "within_zero_yield",
+        "",
+        "(within 0 (fn () (let ((u (yield unit))) 3)))",
+        "(None)",
+    ),
+    (
+        "within_negative_yield",
+        "",
+        "(within -5 (fn () (let ((u (yield unit))) 3)))",
+        "(None)",
+    ),
+    (
+        "within_not_sendable",
+        "",
+        "(match (within 100 (fn () (ref 1))) ((Some r) (ref-get r)) ((None) 0))",
+        "1",
+    ),
+    (
+        "within_scope",
+        "",
+        "(within 50 (fn () (scope (fn (s) (await (spawn (fn () (sleep 1000)) s))))))",
+        "(None)",
+    ),
+    // The child faults at the deadline's instant; it runs first (R10), so the scope raises
+    // its fault, which passes the within.
+    (
+        "within_scope_child_fault",
+        "",
+        "(within 50 (fn () (scope (fn (s) (let ((c (spawn (fn () (let ((u (sleep 50))) \
+         (panic \"c\"))) s))) (sleep 1000))))))",
+        "fault eval.panic",
+    ),
+    (
+        "outer_within_passes_catch",
+        "",
+        "(within 50 (fn () (catch-fault (fn () (sleep 1000)))))",
+        "(None)",
+    ),
+    (
+        "outer_within_passes_within",
+        "",
+        "(within 50 (fn () (within 500 (fn () (sleep 1000)))))",
+        "(None)",
+    ),
+    (
+        "inner_within_first",
+        "",
+        "(within 500 (fn () (within 50 (fn () (sleep 1000)))))",
+        "(Some (None))",
+    ),
+    // Equal deadlines: the newest expires first, as for `timeout`.
+    (
+        "same_instant_within",
+        "",
+        "(within 50 (fn () (within 50 (fn () (sleep 1000)))))",
+        "(Some (None))",
+    ),
+    (
+        "same_instant_timeout",
+        "",
+        "(timeout 50 (fn () (timeout 50 (fn () (sleep 1000)))))",
+        "(Some (None))",
+    ),
+    (
+        "within_fault_reaches_catch",
+        "",
+        "(catch-fault (fn () (within 50 (fn () (panic \"p\")))))",
+        "(Err (Pair \"eval.panic\" \"p\"))",
+    ),
+    // The timeout's task is cancelled through the within, whose deadline goes with it.
+    (
+        "timeout_through_within",
+        "",
+        "(let ((r (timeout 10 (fn () (within 1000 (fn () (sleep 5000)))))) (u (sleep 2000))) \
+         (Pair r (now-ms)))",
+        "(Pair (None) 2010)",
+    ),
+    // A within in a dropped continuation: its deadline passes while suspended, then the drop
+    // releases it.
+    (
+        "within_dropped",
+        KW,
+        "(let ((g (handle (within 50 (fn () (+ (ask) 1))) (ask (k) (Kw k)) (return (x) (Fin x)))) \
+         (u (sleep 100))) (match g ((Kw f) 1) ((Fin x) 2)))",
+        "1",
+    ),
+    (
+        "within_not_resumed",
+        KW,
+        "(handle (within 50 (fn () (+ (ask) 1))) (ask (k) (Some 0)))",
+        "(Some 0)",
+    ),
+    // The deadline passed while the continuation was suspended: the resumed body unwinds at
+    // its next yield point.
+    (
+        "within_resumed_late",
+        KW,
+        "(let ((g (handle (within 50 (fn () (let ((a (ask)) (u (yield unit))) a))) \
+         (ask (k) (Kw k)) (return (x) (Fin x)))) (u (sleep 100))) \
+         (match g ((Kw f) (match (f 7) ((Fin x) x) ((Kw h) (Some -1)))) ((Fin x) x)))",
+        "(None)",
+    ),
+    (
+        "within_resumed_in_time",
+        KW,
+        "(let ((g (handle (within 500 (fn () (let ((a (ask)) (u (yield unit))) a))) \
+         (ask (k) (Kw k)) (return (x) (Fin x)))) (u (sleep 100))) \
+         (match g ((Kw f) (match (f 7) ((Fin x) x) ((Kw h) (Some -1)))) ((Fin x) x)))",
+        "(Some 7)",
+    ),
+    // A spawned task parked on recv wakes for its deadline.
+    (
+        "within_in_a_task",
+        "",
+        "(let ((c (chan 1))) (scope (fn (s) (let ((t (spawn (fn () (within 50 (fn () (recv c)))) s))) \
+         (let ((v (await t))) (match v ((None) 0) ((Some x) 1)))))))",
+        "0",
+    ),
+];
+
+fn row(name: &str) -> (&'static str, &'static str, &'static str) {
+    let (_, d, e, x) = ROWS
+        .iter()
+        .find(|r| r.0 == name)
+        .unwrap_or_else(|| panic!("no row {name}"));
+    (d, e, x)
 }
 
-fn fault_in(defs: &str, expr: &str, cfg: &Config) -> Diagnostic {
-    match run_with(defs, expr, cfg) {
-        Ok(v) => panic!("{expr}: expected a fault, got {v}"),
-        Err(d) => d,
-    }
+fn check(name: &str) {
+    let (defs, expr, want) = row(name);
+    assert_eq!(outcome(defs, expr, 0), want, "{name}: {expr}");
 }
 
 #[test]
 fn catch_fault_returns_ok_for_a_value() {
-    assert_eq!(value("(catch-fault (fn () 41))"), "(Ok 41)");
+    check("ok");
 }
 
 #[test]
 fn catch_fault_catches_panic() {
-    assert_eq!(
-        value("(catch-fault (fn () (panic \"boom\")))"),
-        "(Err (Pair \"eval.panic\" \"boom\"))"
-    );
+    check("panic");
 }
 
 #[test]
 fn catch_fault_catches_a_runtime_fault() {
-    assert_eq!(
-        value("(catch-fault (fn () (/ 1 0)))"),
-        "(Err (Pair \"eval.div_by_zero\" \"division by zero\"))"
-    );
+    check("runtime_fault");
 }
 
 #[test]
 fn catch_fault_releases_frames() {
-    // The Ref and the frames holding it are released on the way to the catch point; the leak
-    // check (an empty heap but for the result) holds.
-    assert_eq!(
-        value(
-            "(catch-fault (fn () (let ((r (ref 1)) (u (ref-set! 2 r)) (n (ref-get r))) \
-             (if (eq n 2) (panic \"held\") n))))"
-        ),
-        "(Err (Pair \"eval.panic\" \"held\"))"
-    );
+    check("releases_frames");
 }
 
 #[test]
 fn catch_fault_catches_a_fault_in_a_child_scope() {
-    assert_eq!(
-        value(
-            "(catch-fault (fn () (scope (fn (s) (let ((a (spawn (fn () (sleep 1000)) s))) \
-             (await (spawn (fn () (panic \"c\")) s)))))))"
-        ),
-        "(Err (Pair \"eval.panic\" \"c\"))"
-    );
+    check("child_scope");
 }
 
 #[test]
 fn catch_fault_leaves_the_task_running_after_a_child_fault() {
-    // The scope owner was told to unwind because its child faulted; once caught, it is not
-    // cancelled: it reaches more yield points and returns.
-    assert_eq!(
-        value(
-            "(let ((r (catch-fault (fn () (scope (fn (s) (await (spawn (fn () (panic \"c\")) s))))))) \
-             (u (sleep 5)) (v (yield unit))) r)"
-        ),
-        "(Err (Pair \"eval.panic\" \"c\"))"
-    );
+    check("runs_on_after_child_fault");
+}
+
+#[test]
+fn catch_fault_in_a_scope_body_does_not_catch_a_sibling_fault() {
+    check("sibling_fault_passes_inner_catch");
 }
 
 #[test]
 fn catch_fault_does_not_catch_cancellation() {
-    assert_eq!(
-        value("(timeout 10 (fn () (catch-fault (fn () (sleep 1000)))))"),
-        "(None)"
-    );
+    check("not_cancellation");
 }
 
 #[test]
@@ -119,23 +328,23 @@ fn catch_fault_does_not_catch_run_wide_faults() {
         max_steps: 10_000,
         ..cfg(0)
     };
-    let d = fault_in(
+    let d = run_with(
         "(def spin (fn (n) (spin (+ n 1))))",
         "(catch-fault (fn () (spin 0)))",
         &c,
-    );
+    )
+    .unwrap_err();
     assert_eq!(d.code, "eval.budget_exceeded");
 }
 
 #[test]
 fn catch_fault_does_not_catch_deadlock() {
-    let d = fault_in("", "(catch-fault (fn () (recv (chan 1))))", &cfg(0));
-    assert_eq!(d.code, "deadlock");
+    check("not_deadlock");
 }
 
 #[test]
 fn catch_fault_does_not_catch_exit() {
-    assert_eq!(value("(catch-fault (fn () (exit 3)))"), "exit 3");
+    check("not_exit");
 }
 
 #[test]
@@ -151,6 +360,33 @@ fn catch_fault_catches_a_stack_overflow() {
     )
     .unwrap();
     assert_eq!(r, "\"eval.stack_overflow\"");
+}
+
+/// A task cancelled while its own fault is unwinding is not caught: cancellation stays
+/// atomic. `t`'s inner timeout task faults at 10, when `k` cancels `t`. In the seeds where
+/// both run before `t`, `t` sees its cancel and the fault together: the fault passes the
+/// catch-fault, and `await` re-raises it. Otherwise `t` either caught the fault first (and
+/// returned it) or was cancelled first.
+#[test]
+fn catch_fault_does_not_catch_while_the_task_is_cancelled() {
+    let expr = "(scope (fn (s) (let ((t (spawn (fn () (catch-fault (fn () (timeout 1000 (fn () \
+                (let ((u (sleep 10))) (/ 1 0))))))) s)) \
+                (k (spawn (fn () (let ((u (sleep 10))) (cancel t))) s))) (await t))))";
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..50 {
+        let o = outcome("", expr, seed);
+        assert!(
+            [
+                "(Err (Pair \"eval.div_by_zero\" \"division by zero\"))",
+                "fault eval.div_by_zero",
+                "fault task.cancelled",
+            ]
+            .contains(&o.as_str()),
+            "seed {seed}: {o}"
+        );
+        seen.insert(o);
+    }
+    assert!(seen.contains("fault eval.div_by_zero"), "{seen:?}");
 }
 
 fn type_of_f(src: &str) -> String {
@@ -170,158 +406,94 @@ fn catch_fault_removes_exn() {
     assert!(t.contains("io"), "{t}");
 }
 
-const STATE: &str = "(effect Ask (ask : (-> Int)))\n";
-
 #[test]
 fn catch_fault_keeps_user_effects() {
-    assert_eq!(
-        value_in(
-            STATE,
-            "(handle (catch-fault (fn () (+ (ask) 1))) (ask (k) (k 41)))"
-        ),
-        "(Ok 42)"
-    );
-    assert_eq!(
-        value_in(
-            STATE,
-            "(handle (catch-fault (fn () (if (eq (ask) 0) (panic \"zero\") 1))) (ask (k) (k 0)))"
-        ),
-        "(Err (Pair \"eval.panic\" \"zero\"))"
-    );
+    check("keeps_user_effects");
+    check("keeps_user_effects_fault");
 }
 
 #[test]
 fn within_returns_some_in_time() {
-    assert_eq!(
-        value("(within 100 (fn () (let ((u (sleep 10))) 7)))"),
-        "(Some 7)"
-    );
+    check("within_in_time");
 }
 
 #[test]
 fn within_unwinds_at_the_deadline() {
-    assert_eq!(
-        value(
-            "(let ((t0 (now-ms)) (r (within 50 (fn () (sleep 1000)))) (t1 (now-ms))) \
-             (Pair r (- t1 t0)))"
-        ),
-        "(Pair (None) 50)"
-    );
+    check("within_deadline");
 }
 
 #[test]
 fn within_zero_completes_without_yield() {
-    assert_eq!(value("(within 0 (fn () 3))"), "(Some 3)");
-    // It unwinds at the first yield point.
-    assert_eq!(
-        value("(within 0 (fn () (let ((u (yield unit))) 3)))"),
-        "(None)"
-    );
-    assert_eq!(
-        value("(within -5 (fn () (let ((u (yield unit))) 3)))"),
-        "(None)"
-    );
+    check("within_zero");
+    check("within_zero_yield");
+    check("within_negative_yield");
 }
 
 #[test]
 fn within_needs_no_sendable_result() {
-    assert_eq!(
-        value("(match (within 100 (fn () (ref 1))) ((Some r) (ref-get r)) ((None) 0))"),
-        "1"
-    );
+    check("within_not_sendable");
 }
 
 #[test]
 fn within_unwinds_a_scope_inside() {
-    assert_eq!(
-        value("(within 50 (fn () (scope (fn (s) (await (spawn (fn () (sleep 1000)) s))))))"),
-        "(None)"
-    );
+    check("within_scope");
+}
+
+#[test]
+fn within_through_a_scope_whose_child_faulted_ends_in_the_fault() {
+    check("within_scope_child_fault");
 }
 
 #[test]
 fn outer_within_passes_inner_catch() {
-    assert_eq!(
-        value("(within 50 (fn () (catch-fault (fn () (sleep 1000)))))"),
-        "(None)"
-    );
-    assert_eq!(
-        value("(within 50 (fn () (within 500 (fn () (sleep 1000)))))"),
-        "(None)"
-    );
-    // The inner one expires first: the outer one gets its None.
-    assert_eq!(
-        value("(within 500 (fn () (within 50 (fn () (sleep 1000)))))"),
-        "(Some (None))"
-    );
+    check("outer_within_passes_catch");
+    check("outer_within_passes_within");
+    check("inner_within_first");
+}
+
+#[test]
+fn same_instant_withins_expire_newest_first_as_timeouts_do() {
+    check("same_instant_timeout");
+    check("same_instant_within");
 }
 
 #[test]
 fn inner_within_fault_reaches_catch() {
-    assert_eq!(
-        value("(catch-fault (fn () (within 50 (fn () (panic \"p\")))))"),
-        "(Err (Pair \"eval.panic\" \"p\"))"
-    );
+    check("within_fault_reaches_catch");
 }
 
-/// Proto b3's emit handler: each `emit` gives a `Piece` holding the rest of the body.
-const OUT: &str = "(effect Out (emit : (-> Int Unit)))\n\
-    (data (Step e) (Piece Int (-> Unit (! e (Step e)))) (End))\n\
-    (def run-out (fn (body) (handle (let ((u (body unit))) (End)) \
-      (emit (b k) (Piece b (fn (u) (k unit)))))))\n";
+#[test]
+fn a_timeout_cancels_through_a_within_and_its_deadline_goes() {
+    check("timeout_through_within");
+}
+
+#[test]
+fn a_within_in_a_dropped_continuation_has_no_effect() {
+    check("within_dropped");
+    check("within_not_resumed");
+}
+
+#[test]
+fn a_within_whose_deadline_passed_while_suspended_unwinds_on_resume() {
+    check("within_resumed_late");
+    check("within_resumed_in_time");
+}
+
+#[test]
+fn a_within_in_a_spawned_task_expires_while_parked() {
+    check("within_in_a_task");
+}
 
 #[test]
 fn a_continuation_resumes_under_catch_fault() {
-    assert_eq!(
-        value_in(
-            OUT,
-            "(match (catch-fault (fn () (run-out (fn (u) (let ((a (emit 1))) (panic \"late\")))))) \
-             ((Err p) (Err p)) \
-             ((Ok (End)) (Ok 0)) \
-             ((Ok (Piece b next)) (match (catch-fault (fn () (next unit))) \
-               ((Ok s) (Ok b)) ((Err p) (Err p)))))"
-        ),
-        "(Err (Pair \"eval.panic\" \"late\"))"
-    );
+    check("continuation");
 }
 
 #[test]
 fn catch_and_within_are_deterministic_across_seeds() {
-    let rows = [
-        ("", "(catch-fault (fn () 41))"),
-        ("", "(catch-fault (fn () (panic \"boom\")))"),
-        (
-            "",
-            "(catch-fault (fn () (scope (fn (s) (let ((a (spawn (fn () (sleep 1000)) s))) \
-             (await (spawn (fn () (panic \"c\")) s)))))))",
-        ),
-        (
-            "",
-            "(timeout 10 (fn () (catch-fault (fn () (sleep 1000)))))",
-        ),
-        ("", "(within 100 (fn () (let ((u (sleep 10))) 7)))"),
-        ("", "(within 50 (fn () (sleep 1000)))"),
-        ("", "(within 50 (fn () (catch-fault (fn () (sleep 1000)))))"),
-        (
-            "",
-            "(catch-fault (fn () (within 50 (fn () (panic \"p\")))))",
-        ),
-        (
-            OUT,
-            "(match (run-out (fn (u) (let ((a (emit 1))) (panic \"late\")))) \
-             ((End) (Ok 0)) \
-             ((Piece b next) (match (catch-fault (fn () (next unit))) \
-               ((Ok s) (Ok b)) ((Err p) (Err p)))))",
-        ),
-    ];
-    for (defs, expr) in rows {
-        let first = run_with(defs, expr, &cfg(0)).map_err(|d| d.code);
-        for seed in 1..5 {
-            assert_eq!(
-                run_with(defs, expr, &cfg(seed)).map_err(|d| d.code),
-                first,
-                "seed {seed}: {expr}"
-            );
+    for (name, defs, expr, want) in ROWS {
+        for seed in 0..5 {
+            assert_eq!(outcome(defs, expr, seed), *want, "{name}, seed {seed}");
         }
     }
 }

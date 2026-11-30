@@ -24,6 +24,7 @@ use crate::sandbox::{Access, Sandbox, Verdict};
 use crate::structural;
 use crate::tasks::{
     Clock, Connecting, Dir, Group, GroupId, Key, Rng, State, Task, TaskId, Then, Unwind, Wait,
+    WithinId,
 };
 use crate::value::{Decoded, Word};
 
@@ -332,7 +333,9 @@ pub(crate) trait Hook {
     fn before(&mut self, m: &mut Machine) -> Result<(), Fault>;
     /// After each step that did not end the run.
     fn after(&mut self, m: &mut Machine) -> Result<(), Fault>;
-    /// A fault, located, before it unwinds anything. An `Err` ends the run with it.
+    /// A fault, located, before it unwinds anything. An `Err` ends the run with it. It is
+    /// first-chance: it fires for every task-local fault, a catch-fault may catch it later
+    /// (N7a; `Machine::fault_would_be_caught` says whether one will).
     fn fault(&mut self, m: &mut Machine, f: &Fault) -> Result<(), Fault>;
     /// Before argument `i` of `n` is applied (`run_applied`).
     fn applying(&mut self, _m: &mut Machine, _i: usize, _n: usize) {}
@@ -399,7 +402,7 @@ pub(crate) enum Ret {
     Catch(Var),
     /// A `within` thunk (N7a): its value goes into this variable of the caller as `(Some v)`;
     /// the unwind its expiry starts (`Unwind::Expire` of this id) ends here with `(None)`.
-    Within(Var, u64),
+    Within(Var, WithinId),
 }
 
 /// A `handle`'s handler, from `Op::Handle` until its body returns or unwinds (V7 H28, H29).
@@ -565,12 +568,12 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) canon_depth: u32,
     /// The `within`s whose frames are live (running, or in a suspended continuation), by id
     /// (N7a): the task they belong to and their deadline (`None`: already expired).
-    pub(crate) withins: HashMap<u64, (TaskId, Option<u64>)>,
+    pub(crate) withins: HashMap<WithinId, (TaskId, Option<u64>)>,
     /// `(deadline, id)` of the `within`s still to expire, earliest first. Late timers, as
     /// `timeout`'s: on the virtual clock they fire only when no task is runnable (R10).
-    pub(crate) within_deadlines: BTreeSet<(u64, u64)>,
+    pub(crate) within_deadlines: BTreeSet<(u64, WithinId)>,
     /// The id the next `within` gets.
-    pub(crate) next_within: u64,
+    pub(crate) next_within: WithinId,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {

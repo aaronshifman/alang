@@ -561,7 +561,8 @@ impl Hook for DebugHook {
     }
 
     fn fault(&mut self, m: &mut Machine, f: &Fault) -> Result<(), Fault> {
-        let last = f.ends_run() || m.cur == 0;
+        // A fault in the entry ends the run, unless a catch-fault will catch it (N7a).
+        let last = f.ends_run() || (m.cur == 0 && !m.fault_would_be_caught());
         self.pending_return = false;
         // Usually inside the faulting statement; a deadlock or a full heap found after a step
         // can find the task parked on a `Retry`, between statements.
@@ -575,8 +576,8 @@ impl Hook for DebugHook {
         }
         let stop = self.fault_stop(m, f, last);
         self.pause(m, stop, last)?;
-        // The faulting task unwinds: none of its frames will return, so a `finish` from here
-        // goes to the next stop instead.
+        // The faulting task unwinds: none of its frames above a catch-fault that catches it will
+        // return, so a `finish` from here goes to the next stop instead.
         if self.mode == Mode::Finish {
             self.mode = Mode::Step;
         }

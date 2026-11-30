@@ -245,7 +245,8 @@ pub const BUILTINS: &[(&str, &str)] = &[
     // Same-task catch points (N7a). catch-fault: a fault in f is (Err (Pair code message)),
     // and exn leaves the row; within: None once ms run out (f is unwound at its next yield
     // point). Neither catches the enclosing task's cancellation, a run-wide fault
-    // (internal, deadlock, budgets), or exit.
+    // (internal, deadlock, budgets), or exit. The message of a fault several tasks raised ends in
+    // " (and N more fault(s) in other tasks)".
     (
         "catch-fault",
         "(forall (a e) (-> (-> Unit (! [exn | e] a)) (! e (Result a (Pair String String)))))",

@@ -195,6 +195,28 @@ fn an_ended_session_stops_its_thread() {
     assert_eq!(s.step(Mode::Step).unwrap_err(), DebugError::Ended);
 }
 
+/// A fault in the entry that a catch-fault will catch is a first-chance stop, not the run's
+/// end: stepping goes on, and the run ends with the caught value (N7a).
+#[test]
+fn a_caught_fault_in_the_entry_is_not_last() {
+    let (mut s, _) = session(
+        "(def d (fn (x) (/ 10 x)))",
+        "(let ((r (catch-fault (fn () (d 0)))) (n (+ 1 2))) r)",
+    );
+    let r = s.step(Mode::Continue).unwrap();
+    let Stop::Fault { code, last, .. } = &r.stop else {
+        panic!("{r:?}")
+    };
+    assert_eq!((code.as_str(), *last), ("eval.div_by_zero", false));
+    let r = s.step(Mode::Step).unwrap();
+    assert!(matches!(r.stop, Stop::Paused(_)), "{r:?}");
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!(
+        r.stop,
+        Stop::Value("(Err (Pair \"eval.div_by_zero\" \"division by zero\"))".into())
+    );
+}
+
 #[test]
 fn a_child_fault_that_ends_the_run_through_its_scope_is_reported_last() {
     let (mut s, _) = session(

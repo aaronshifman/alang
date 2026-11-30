@@ -2977,6 +2977,19 @@ fn ls_browses_std_by_prefix() {
         "{out}"
     );
     assert!(out.lines().all(|l| l.contains("lib.std.map.")), "{out}");
+    // A data type's line is its head and then its options (L1), as in MCP `ls`.
+    let map =
+        "(lib.std.map.Map a b) (opaque) (generate-via map-from-list) (canonical-via map-to-list)";
+    assert!(out.lines().any(|l| l.starts_with(map)), "{out}");
+    let o = alang(&["view", "--codebase", &db, "lib.std.map.Map"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.lines()
+            .next()
+            .is_some_and(|l| l.starts_with(&format!("; data {map}  #"))),
+        "{out}"
+    );
     // Without a prefix, libraries stay hidden.
     let o = alang(&["ls", "--codebase", &db]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));

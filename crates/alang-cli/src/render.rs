@@ -284,6 +284,7 @@ mod tests {
                 item(Kind::Spec, "f/p", "(-> Int Bool)", 0),
                 item(Kind::Spec, "f/pre", "(-> Int Bool)", 0),
                 item(Kind::Data, "List", "(List a)", 0),
+                item(Kind::Data, "T", "T (opaque) (canonical-via t-id)", 0),
             ],
             check: [
                 (
@@ -305,6 +306,7 @@ mod tests {
                 "f/p : (-> Int Bool)  [passed (exhaustive ≤4)]",
                 "f/pre : (-> Int Bool)  [precondition]",
                 "(List a)",
+                "T (opaque) (canonical-via t-id)",
             ]
         );
     }
@@ -341,6 +343,14 @@ mod tests {
             expanded: None,
         };
         assert_eq!(view_lines(&r)[0], "; effect Walk  #1a1a1a1a");
+        let r = report(
+            item(Kind::Data, "T", "T (opaque) (canonical-via t-id)", 0),
+            "",
+        );
+        assert_eq!(
+            view_lines(&r)[0],
+            "; data T (opaque) (canonical-via t-id)  #1a1a1a1a"
+        );
     }
 
     fn report(i: alang_store::Item, source: &str) -> ViewReport {

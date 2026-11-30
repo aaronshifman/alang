@@ -3,8 +3,8 @@
 //! `store.needs_rewrite`, by migrate too, before anything is written: their stored sources call
 //! builtins and std in the old order, and no migration rewrites them (S1 spec O-4). So most copy
 //! tests run on a current image; the pre-L1 ones on a format-5 image and the pre-N6 ones on a
-//! format-6 image (`IMAGE_VERSION - 1`). The late-builtin refusals (`refuse_late_builtins`) run
-//! on every migrate, and their images are current ones with names renamed in SQL.
+//! format-6 image. The late-builtin refusals (`refuse_late_builtins`) run on every migrate, and
+//! their images are current ones with names renamed in SQL.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1005,6 +1005,8 @@ fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
         String::from_utf8_lossy(&out.stderr)
     );
     std::fs::remove_file(&src).unwrap();
+    // The embedded std may use TlsError (std.net and std.http, after N6's Tasks 8-10), which an
+    // older image's std could not, so it goes before the tls group is stripped below.
     if format < IMAGE_VERSION {
         let out = alang(&[
             "lib",

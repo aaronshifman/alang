@@ -188,7 +188,7 @@ CREATE TABLE IF NOT EXISTS libs (
 /// (5 and 6) are `store.needs_migration`, and `alang migrate` copies them by export and import,
 /// so every source is resolved and inferred again by this alang.
 ///
-/// Format 7 adds no table or column either: it marks the images that hold the tls prelude group
+/// Format 7 adds no table or column: it marks the images that hold the tls prelude group
 /// (TlsError, a third group, so no existing hash moved), so a format-6 image is refused before
 /// anything is written (read-only ones included) rather than having the group installed on
 /// open, and `alang migrate` refuses one whose names clash with N6's (`refuse_late_builtins`).

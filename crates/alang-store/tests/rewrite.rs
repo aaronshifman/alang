@@ -77,10 +77,16 @@ fn a_new_image_is_the_current_format_and_opens_both_ways() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Every format from `REWRITE_BELOW` (5, crate-private) up to the current one needs a migration.
 #[test]
-fn the_format_before_the_current_one_needs_a_migration() {
-    let previous = IMAGE_VERSION - 1;
-    let (d, p) = image_at("previous", previous);
+fn the_formats_before_the_current_one_need_a_migration() {
+    for previous in 5..IMAGE_VERSION {
+        needs_a_migration_from(previous);
+    }
+}
+
+fn needs_a_migration_from(previous: i64) {
+    let (d, p) = image_at(&format!("previous-{previous}"), previous);
     let before = std::fs::read(&p).unwrap();
     let e = Codebase::open(&p).err().expect("open refuses it");
     assert_eq!(e.code, "store.needs_migration", "{e:?}");

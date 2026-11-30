@@ -356,12 +356,16 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
 | `alang migrate OLD NEW` | Copy a format-5 or current-format (6) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
 | `alang serve [--allow-net] [--allow-fs]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking); `--allow-fs` lets them use files outside the codebase's directory (see File access). |
-| `alang define <source-file>` | Add the forms in a file. Creates the codebase if missing. |
+| `alang define <source-file\|->` | Add the forms in a file (or stdin, with `-`). Creates the codebase if missing. |
+| `alang update <name> <source-file\|->` | Replace one name with the single form in a file or stdin (a spec by its target's name), as the MCP `update` tool does. |
 | `alang eval [--seed n] [--real-clock] '<expr>'` | Type-check and run an expression in the interpreter. `--seed` picks the interleaving of spawned tasks (default 0); `--real-clock` makes `sleep` really wait. |
 | `alang check [name] [--trials n] [--seed s\|random] [--exhaustive] [--prove]` | Run specs and laws; exits 1 unless every property passed. `--prove` also tries an SMT proof (see Proofs). |
-| `alang check --adequacy [--target <def>] <name>` | Mutation-test a passing spec or law; exits 1 unless every mutant was killed. |
+| `alang check --adequacy [--target <def>] <name>` | Mutation-test a passing spec or law; exits 1 if a mutant survived, time ran out before every mutant was tried, or no mutant ran. |
 | `alang build --main <name> -o <out>` | Compile a `(-> Unit Unit)` definition to a native executable. |
-| `alang find [--docs] <pattern>` | Search definitions by type, or note text with `--docs`. |
+| `alang view <name>` | Print a name's source, its spec and the latest checks. |
+| `alang ls [prefix] [--namespace <ns>] [--include-libs]` | List names with their types and check status. |
+| `alang typeof '<expr>'` | Print an expression's type without running it. |
+| `alang find [--docs] [--namespace <ns>] [--include-libs] <pattern>` | Search definitions: a bare word matches names (substring), a parenthesised pattern matches types, and a bare capitalised type name such as `Int` does both (type matches first); `--docs` searches note text. |
 | `alang notes <name>` | Print a name's notes. |
 | `alang note add\|edit\|rm …` | Add, replace or delete a note (text from a file or `-`). |
 | `alang lock <name>` / `unlock <name>` / `locks` | Approve, un-approve and list locked specs, laws and assumptions (see below). |
@@ -370,7 +374,28 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | `alang import <dir>` | Build a new codebase file from an exported directory. A directory with no `libs/lib/std` (even if std is mounted elsewhere) gets the builtin std at `lib.std`. |
 | `alang lib install\|upgrade\|remove\|ls\|pack\|unmount …` | Manage libraries (bundles made by `lib pack`, or `builtin` for std). |
 
+`define`, `update`, `view`, `ls`, `typeof` and `find` share their logic with the MCP tools of the
+same names; `--json` prints the tool's result as one JSON line instead of text. `ls` and `find`
+hide installed libraries unless given `--namespace`, `--include-libs`, or a prefix or pattern
+starting with `lib.`. `define` and `update` exit 0 once the change is committed, even when its
+checks fail; the failures are printed.
+
 `eval` and `build` need an existing codebase. `import` refuses an existing one.
+
+To change a spec, put the whole new spec form in a file and replace it by its target's name:
+
+```sh
+cat > double-spec.al <<'EOF'
+(spec double : (-> Int Int)
+  (prop twice (fn (x) (eq (double x) (+ x x))))
+  (prop even (fn (x) (eq (% (double x) 2) 0))))
+EOF
+alang update --codebase app.alang double double-spec.al
+alang view --codebase app.alang double
+```
+
+`update` re-runs the spec's checks and prints them. A locked property can't be changed or
+removed this way (`spec.locked`); add new ones beside it, or `alang unlock` it first.
 
 ## Proofs
 

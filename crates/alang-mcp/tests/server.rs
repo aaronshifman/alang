@@ -90,6 +90,11 @@ fn the_guide_says_what_args_and_list_are() {
     assert!(INSTRUCTIONS.contains("std's is lib.std.list.List"));
 }
 
+#[test]
+fn the_guide_says_find_matches_names() {
+    assert!(INSTRUCTIONS.contains("by type or name"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lists_tools_and_advertises_them() {
     let f = fx().await;

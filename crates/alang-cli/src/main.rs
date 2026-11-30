@@ -4,7 +4,8 @@
 //! alang guide
 //! alang migrate <old-file> <new-file>
 //! alang serve  --codebase <file> [--allow-net] [--allow-fs]
-//! alang define --codebase <file> <source-file>
+//! alang define --codebase <file> <source-file|-> [--json]
+//! alang update --codebase <file> <name> <source-file|-> [--json]
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
 //!              [--max-steps n] [--timeout-ms n]
@@ -19,7 +20,10 @@
 //! alang note   add  --codebase <file> <name> <text-file|->
 //! alang note   edit --codebase <file> <name> <id> <text-file|->
 //! alang note   rm   --codebase <file> <name> <id>
-//! alang find   --codebase <file> [--docs] <pattern>
+//! alang view   --codebase <file> <name> [--json]
+//! alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json]
+//! alang typeof --codebase <file> '<expr>' [--json]
+//! alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json] <pattern>
 //! alang build  --codebase <file> --main <name> -o <out>
 //! alang export --codebase <file> <dir>
 //! alang import --codebase <file> <dir>
@@ -62,7 +66,8 @@ const USAGE: &str = "usage:
   alang guide
   alang migrate <old-file> <new-file>
   alang serve  --codebase <file> [--allow-net] [--allow-fs]
-  alang define --codebase <file> <source-file>
+  alang define --codebase <file> <source-file|-> [--json]
+  alang update --codebase <file> <name> <source-file|-> [--json]
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
                [--max-steps n] [--timeout-ms n]
@@ -77,7 +82,10 @@ const USAGE: &str = "usage:
   alang note   add  --codebase <file> <name> <text-file|->
   alang note   edit --codebase <file> <name> <id> <text-file|->
   alang note   rm   --codebase <file> <name> <id>
-  alang find   --codebase <file> [--docs] <pattern>
+  alang view   --codebase <file> <name> [--json]
+  alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json]
+  alang typeof --codebase <file> '<expr>' [--json]
+  alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json] <pattern>
   alang build  --codebase <file> --main <name> -o <out>
   alang export --codebase <file> <dir>
   alang import --codebase <file> <dir>
@@ -134,7 +142,13 @@ runs each property on every input up to a size that grows until the time (30 s) 
 `--prove` also tries to prove each property with an SMT solver (z3, or `ALANG_SMT`): a proved
 one prints `passed (proved)`; any other keeps its evidence and adds `; proof: STATUS (why)`.
 
-`lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 unless every mutant ran and was killed (a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is. `lock` on a definition also locks its `(assume-total NAME)` claim. `assumptions` lists those claims, one `NAME<TAB>current|stale` line each, with `<TAB>locked` or `<TAB>drifted` when locked.
+`lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 if a mutant survived, time ran out before every mutant was tried, or no mutant ran (mutants dropped because they did not fit or were equivalent, and those past the cap, are only counted; a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is. `lock` on a definition also locks its `(assume-total NAME)` claim. `assumptions` lists those claims, one `NAME<TAB>current|stale` line each, with `<TAB>locked` or `<TAB>drifted` when locked.
+
+`update` replaces one name (a spec by its target's name), as the MCP tool does. `view`, `ls`,
+`find` and `typeof` are the MCP tools; `--json` prints the tool's result as one JSON line.
+`find` with a bare word matches names (substring), with a parenthesised pattern types; a bare
+capitalised type name does both. A prefix or pattern starting with `lib.` includes libraries;
+`--include-libs` includes them always.
 
 `export` writes one source file per name under <dir> (for git; a namespaced name under a `(namespace …)` header with short names), and notes as
 Markdown under <dir>/docs, and locks in <dir>/locks.txt; each installed library goes to

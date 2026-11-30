@@ -365,6 +365,21 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          which drops the shortcut as the if.const survivor above does",
     ),
     (
+        "http.internal.ows-start",
+        "lib.std.http.internal.ows-start/body/fn-body/then",
+        "- i\n+ e",
+        "equivalent: the branch is taken when (>= i e), and every call has i <= e (trim-bytes \
+         passes 0 <= i <= e, and the recursion steps i by 1 only while i < e), so there i = e",
+    ),
+    (
+        "http.internal.ows-end",
+        "lib.std.http.internal.ows-end/body/fn-body/then",
+        "- e\n+ i",
+        "equivalent: the branch is taken when (<= e i), and every call has i <= e (trim-bytes \
+         passes ows-start's result, at most e, and the recursion steps e down by 1 only while \
+         e > i), so there e = i",
+    ),
+    (
         "http.response-parser",
         "lib.std.http.response-parser/body/fn-body/arg[1]",
         "- (lib.std.int.max 0 mx)\n+ (lib.std.int.max mx 0)",
@@ -2047,8 +2062,11 @@ fn adequacy_has_no_unlisted_survivors() {
             {
                 failures.push(format!(
                     "{name}: {} mutants stuck in todo (adequacy.stuck_in_todo): annotate the \
-                     subject's type so its mutants check",
-                    a.stuck_in_todo
+                     subject's type so its mutants check (ALANG_STD_ANNOTATE=1 \
+                     ALANG_STD_ANNOTATE_INTERNAL={} cargo test -p alang-mcp --test std \
+                     annotate_std_sources -- --ignored, then regenerate std/)",
+                    a.stuck_in_todo,
+                    rel(&a.subject)
                 ));
             }
             if a.run == 0 {
@@ -2619,9 +2637,11 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // std.queue 74: 2 types, 23 terms, 46 spec props and 3 laws; std.heap 85: 3 types, 31
         // terms, 48 spec props, 1 law and 2 assumptions; std.json's types, accessors and printing
         // 116: 2 types, 45 terms, 64 spec props, 4 laws and 1 assumption; its parsing 70: 35 terms,
-        // 24 spec props, 4 laws and 7 assumptions. N7a adds std.http's BodyStep type, body-step,
-        // te-framing, ows-at and trim-bytes (with their specs), a spec for fields, ows-start and
-        // ows-end (with their assumptions) and ows-sample).
+        // 24 spec props, 4 laws and 7 assumptions. N7a adds 16 to std.http: the BodyStep type,
+        // body-step, te-framing, ows-at and trim-bytes, their spec properties (ows-at's examples,
+        // trim-bytes' examples and model: a spec adds one row per property), fields' examples,
+        // ows-start and ows-end with their assumptions and an examples property each, and
+        // ows-sample).
         assert_eq!(
             (
                 u.changed.len(),
@@ -2630,7 +2650,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1564, 0, 1, 0),
+            (1, 1566, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

@@ -758,10 +758,18 @@
 ; Whether byte j of b is a space or a tab.
 (def internal.ows-at (fn (j b) (let ((k (bytes-get j b))) (if (eq k 32) true (eq k 9)))))
 
-; The first offset of i .. e - 1 that is not a space or tab, or e.
+(spec internal.ows-start : (-> Int Int Bytes (! [exn] Int))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair i e) r) (eq (internal.ows-start i e #x"20612009622020") r))))
+    (Cons (Pair (Pair 0 7) 1) (Cons (Pair (Pair 1 7) 1) (Cons (Pair (Pair 2 7) 4) (Cons (Pair (Pair 2 3) 3) (Cons (Pair (Pair 2 2) 2)
+    (Cons (Pair (Pair 5 7) 7) (Cons (Pair (Pair 0 0) 0) (Cons (Pair (Pair 7 7) 7) (Nil)))))))))))))
+; The first offset of i .. e - 1 (i <= e) that is not a space or tab, or e.
 (def internal.ows-start (fn (i e b) (if (>= i e) i (if (internal.ows-at i b) (internal.ows-start (+ i 1) e b) i))))
 (assume-total internal.ows-start)
 
+(spec internal.ows-end : (-> Int Int Bytes (! [exn] Int))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair i e) r) (eq (internal.ows-end i e #x"20612009622020") r))))
+    (Cons (Pair (Pair 0 7) 5) (Cons (Pair (Pair 0 5) 5) (Cons (Pair (Pair 0 4) 2) (Cons (Pair (Pair 3 4) 3) (Cons (Pair (Pair 1 1) 1)
+    (Cons (Pair (Pair 0 1) 0) (Cons (Pair (Pair 0 0) 0) (Cons (Pair (Pair 6 7) 6) (Nil)))))))))))))
 ; e less the spaces and tabs just before it, down to i.
 (def internal.ows-end (fn (i e b) (if (<= e i) e (if (internal.ows-at (- e 1) b) (internal.ows-end i (- e 1) b) e))))
 (assume-total internal.ows-end)

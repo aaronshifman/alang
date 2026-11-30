@@ -915,6 +915,79 @@ fn an_unbound_canonical_function_is_refused() {
     );
 }
 
+/// The codebase, with no member serving an old version of a type as its canonical function
+/// (as when every old version of it is gone).
+struct NoOldVia<'a>(&'a Codebase);
+
+impl Source for NoOldVia<'_> {
+    fn term_group(&self, h: &alang_store::Hash) -> Result<Vec<HDef>, alang_syntax::Diagnostic> {
+        Source::term_group(self.0, h)
+    }
+    fn data_group(
+        &self,
+        h: &alang_store::Hash,
+    ) -> Result<Vec<alang_store::HData>, alang_syntax::Diagnostic> {
+        Source::data_group(self.0, h)
+    }
+    fn term_name(&self, h: &alang_store::Hash, i: u32) -> Result<String, alang_syntax::Diagnostic> {
+        Source::term_name(self.0, h, i)
+    }
+    fn data_name(&self, h: &alang_store::Hash, i: u32) -> Result<String, alang_syntax::Diagnostic> {
+        Source::data_name(self.0, h, i)
+    }
+    fn effect(
+        &self,
+        h: &alang_store::Hash,
+    ) -> Result<(String, Vec<(String, u32)>), alang_syntax::Diagnostic> {
+        Source::effect(self.0, h)
+    }
+    fn term_member(
+        &self,
+        name: &str,
+    ) -> Result<Option<(alang_store::Hash, u32)>, alang_syntax::Diagnostic> {
+        Source::term_member(self.0, name)
+    }
+    fn canonical_member(
+        &self,
+        name: &str,
+        data: (alang_store::Hash, u32),
+    ) -> Result<Option<(alang_store::Hash, u32)>, alang_syntax::Diagnostic> {
+        let current = Source::canonical_member(self.0, name, data)?;
+        Ok(current.filter(|_| {
+            !Source::data_name(self.0, &data.0, data.1)
+                .unwrap()
+                .contains('#')
+        }))
+    }
+}
+
+/// Stale code holding an old version of a type whose canonical function no member serves any
+/// more is refused rather than run with the current function, which takes the new type.
+#[test]
+fn an_old_version_without_its_canonical_function_is_refused() {
+    let mut cb = codebase(
+        "(def t-id (fn (t) (match t ((A n) n) (_ 0))))
+         (data T (canonical-via t-id) (A Int) (B))
+         (def h (fn (x) (eq (B) (A x))))",
+    );
+    cb.update("T", "(data T (canonical-via t-id) (E) (A Int))")
+        .unwrap();
+    let entry = convert_expr(&cb, "(h 5)");
+    let d = collect(&NoOldVia(&cb), &entry).unwrap_err();
+    assert_eq!(d.code, "lower.via_stale", "{d:?}");
+    assert!(
+        d.message.contains("is an old version of `T`, used by code in todo; its canonical-via `t-id` now takes the new `T`"),
+        "{d:?}"
+    );
+    assert!(d.message.starts_with("`T#"), "{d:?}");
+    assert_eq!(
+        d.hint.as_deref(),
+        Some("fix the definitions in todo that use the old `T`, or update `T` back")
+    );
+    // The real codebase still has the old function.
+    collect(&cb, &entry).unwrap();
+}
+
 #[test]
 fn a_canonical_function_reaching_another_canonical_type_collects_both() {
     // `a-view` builds a `B`, from another group, which has its own canonical-via.

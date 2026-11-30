@@ -210,7 +210,8 @@ pub fn collect(src: &dyn Source, entry: &HDef) -> Result<Collected, Diagnostic> 
 /// The canonical-via function of the data member `m`, known as `data`, whose option names it
 /// `rel` relative to the type's namespace (A1.2: the type's hash records only the name): the
 /// member of that name that takes `m`, so an old version of a type (`T#hash`, in code in todo)
-/// keeps its old function. Failing that, the name's current binding.
+/// keeps its old function. Failing that, a current type takes the name's current binding, and
+/// an old version is refused (`lower.via_stale`): the current function takes the new type.
 fn via_member(
     src: &dyn Source,
     m: (Hash, u32),
@@ -220,6 +221,19 @@ fn via_member(
     let full = qualify(namespace_of(data), rel);
     if let Some(g) = src.canonical_member(&full, m)? {
         return Ok(g);
+    }
+    if let Some((base, _)) = data.split_once('#')
+        && src.term_member(&full)?.is_some()
+    {
+        return Err(Diagnostic::new(
+            "lower.via_stale",
+            format!(
+                "`{data}` is an old version of `{base}`, used by code in todo; its canonical-via `{full}` now takes the new `{base}`"
+            ),
+        )
+        .hint(format!(
+            "fix the definitions in todo that use the old `{base}`, or update `{base}` back"
+        )));
     }
     src.term_member(&full)?.ok_or_else(|| {
         Diagnostic::new(

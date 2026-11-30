@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @b63ea5fb5b44b777e08b35bc8e01f94f4cb89e23ed09ef2a748aa995868a976c.0
+## #1 2026-11-25T00:00:00Z @93d249f6493304a06979964c125bf70e67e361bb8e0a534b02c1532bef76d772.0
 io-shell: tcp-write of the string's UTF-8 bytes (string->bytes): all of them, or (Err e) (Reset when the peer has gone, Closed after tcp-close, Busy when another task's write on the same Conn has not returned yet: one tcp-write runs at a time, from its start to its end). It adds no newline: write "line\r\n" yourself.

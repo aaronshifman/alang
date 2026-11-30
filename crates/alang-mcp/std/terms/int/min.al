@@ -1,2 +1,2 @@
 (namespace int)
-(def min (fn (a b) (if (<= a b) a b)))
+(def min : (-> Int Int (! [] Int)) (fn (a b) (if (<= a b) a b)))

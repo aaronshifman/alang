@@ -21,7 +21,7 @@
   (prop example (fn () (eq (array-to-list (array-new 3 7)) (Cons 7 (Cons 7 (Cons 7 (Nil))))))))
 ; total: array-get reads a value of a type variable out of the heap, which adds div (it could
 ; be a function that loops when called); this only reads elements and never calls one.
-(def array-to-list (fn (a) (map (fn (i) (array-get i a)) (range 0 (array-length a)))))
+(def array-to-list : (forall (a) (-> (Array a) (! [st exn div] (List a)))) (fn (a) (map (fn (i) (array-get i a)) (range 0 (array-length a)))))
 (assume-total array-to-list)
 
 ; ---------------------------------------------------------------- array-from-list
@@ -43,7 +43,7 @@
   (prop example (fn () (match (array-from-list (Cons 1 (Cons 2 (Cons 3 (Nil)))))
     ((Some a) (eq (array-get 2 a) 3))
     ((None) false)))))
-(def array-from-list (fn (xs) (match xs
+(def array-from-list : (forall (a) (-> (List a) (! [st exn] (Option (Array a))))) (fn (xs) (match xs
   ((Nil) (None))
   ((Cons x r) (let ((a (array-new 1 x)))
     (let ((u (fold (fn (v y) (array-push! y a)) unit r))) (Some a)))))))
@@ -93,4 +93,4 @@
       (eq (array-to-list a) (map (fn (z) y) (Cons x xs)))))))
   (prop example (fn () (let ((a (internal.of 1 (Cons 2 (Cons 3 (Nil))))))
     (let ((u (array-fill 9 a))) (eq (array-to-list a) (Cons 9 (Cons 9 (Cons 9 (Nil))))))))))
-(def array-fill (fn (x a) (fold (fn (u i) (array-set! i x a)) unit (range 0 (array-length a)))))
+(def array-fill : (forall (a) (-> a (Array a) (! [st exn] Unit))) (fn (x a) (fold (fn (u i) (array-set! i x a)) unit (range 0 (array-length a)))))

@@ -130,7 +130,7 @@
                       (Cons (eq (url-parse (string-append s (string-append "#" f))) (Ok u))
                       (Cons (eq (url-parse (string-append "HtTp" (substring 4 (string-length s) s))) (Ok u)) (Nil)))))))))
   (prop examples (fn () (internal.url-parse-examples url-parse))))
-(def url-parse (fn (s) (internal.parse-absolute (internal.before s "#"))))
+(def url-parse : (-> String (! [exn] (Result Url HttpError))) (fn (s) (internal.parse-absolute (internal.before s "#"))))
 ; t, an absolute URL without its fragment, as url-parse reads it.
 (def internal.parse-absolute (fn (t) (match (string-find "://" t)
   ((None) (Err (BadUrl)))
@@ -146,7 +146,7 @@
 
 (spec url-show : (-> Url (! [exn] String))
   (prop examples (fn () (internal.url-show-examples url-show))))
-(def url-show (fn (u) (match u ((HttpUrl h p path q)
+(def url-show : (-> Url (! [exn] String)) (fn (u) (match u ((HttpUrl h p path q)
   (string-append "http://" (string-append (internal.host-port h p) (internal.target path q)))))))
 
 ; Whether r starts with a scheme: a letter, then letters, digits, + - or ., then a ':'.
@@ -182,7 +182,7 @@
 (spec url-resolve : (-> Url String (! [exn] (Result Url HttpError)))
   (prop references (fn (m n ps q bm bn bps bq r) (internal.resolves url-resolve m n ps q bm bn bps bq r)))
   (prop rfc-3986 (fn () (internal.url-resolve-examples url-resolve))))
-(def url-resolve (fn (base ref) (internal.resolve-from base (internal.before ref "#"))))
+(def url-resolve : (-> Url String (! [exn] (Result Url HttpError))) (fn (base ref) (internal.resolve-from base (internal.before ref "#"))))
 ; r, a reference without its fragment, against base, as url-resolve resolves it.
 (def internal.resolve-from (fn (base r) (match base ((HttpUrl h p bpath _)
   (if (internal.has-scheme r) (result-map internal.normalized (url-parse r))
@@ -369,7 +369,7 @@
       (Cons (string-append m (string-append " " (string-append (internal.target path q) " HTTP/1.1")))
             (map (fn (x) (match x ((Pair a b) (string-append a (string-append ": " b))))) all-hs))))))))))))
 
-(def print-request (fn (r) (match r ((HttpRequest _ _ _ body)
+(def print-request : (-> Request (! [exn] Bytes)) (fn (r) (match r ((HttpRequest _ _ _ body)
   (bytes-append (string->bytes (string-append (join "\r\n" (internal.request-lines r)) "\r\n\r\n")) body)))))
 
 ; ---------------------------------------------------------------- request validation
@@ -869,7 +869,7 @@
     (Cons (Pair (Pair "POST" -3) (HttpParser false 0 65536 #x"" (internal.Head 0 0 (Nil) 0)))
     (Cons (Pair (Pair "GET" 1) (HttpParser false 1 65536 #x"" (internal.Head 0 0 (Nil) 0)))
     (Nil))))))))))
-(def response-parser (fn (method mx) (HttpParser (eq method "HEAD") (max 0 mx) 65536 #x"" (internal.Head 0 0 (Nil) 0))))
+(def response-parser : (-> String Int (! [] HttpParser)) (fn (method mx) (HttpParser (eq method "HEAD") (max 0 mx) 65536 #x"" (internal.Head 0 0 (Nil) 0))))
 
 (spec parse-response : (-> Bytes HttpParser (! [exn] HttpStep))
   (prop generated (fn (n reason hs body extra cuts lf) (internal.parses-back parse-response n reason hs body extra cuts lf)))
@@ -878,7 +878,7 @@
   (prop chunked (fn () (all (fn (x) x) (internal.parser-chunked parse-response true))))
   (prop limits (fn () (all (fn (x) x) (internal.parser-limits parse-response true))))
   (prop waits (fn () (all (fn (x) x) (internal.parser-waits parse-response true)))))
-(def parse-response (fn (chunk p) (if (eq (bytes-length chunk) 0) (internal.eof p)
+(def parse-response : (-> Bytes HttpParser (! [exn] HttpStep)) (fn (chunk p) (if (eq (bytes-length chunk) 0) (internal.eof p)
   (match p ((HttpParser hd mx lim buf ph) (internal.run (HttpParser hd mx lim (bytes-append buf chunk) ph)))))))
 
 ; ---------------------------------------------------------------- parser properties
@@ -1212,7 +1212,7 @@
   (prop fields (fn (r b n) (match (client-with r b n) ((HttpClient r2 b2 n2 m)
     (if (eq (Pair r (Pair b n)) (Pair r2 (Pair b2 n2))) (eq (internal.idle-count (HttpClient r2 b2 n2 m)) 0) false)))))
   (prop examples (fn () (match (client-with 1 2 3) ((HttpClient a b c _) (eq (Pair a (Pair b c)) (Pair 1 (Pair 2 3))))))))
-(def client-with (fn (redirects body per-host) (HttpClient redirects body per-host (mutex (Nil)))))
+(def client-with : (-> Int Int Int (! [async] Client)) (fn (redirects body per-host) (HttpClient redirects body per-host (mutex (Nil)))))
 
 (spec client-new : (-> Unit (! [async] Client))
   (prop defaults (fn () (let ((cl (client-new unit)))
@@ -1462,12 +1462,12 @@
       ((Some (Ok next)) (match cl ((HttpClient most _ _ _)
         (if (>= n most) (Err (TooManyRedirects)) (internal.follow cl next (+ n 1)))))))))))))))
 
-(def request (fn (req cl) (internal.follow cl req 0)))
+(def request : (-> Request Client (! [io exn div async] (Result Response HttpError))) (fn (req cl) (internal.follow cl req 0)))
 
-(def get (fn (s cl) (match (url-parse s)
+(def get : (-> String Client (! [io exn div async] (Result Response HttpError))) (fn (s cl) (match (url-parse s)
   ((Err e) (Err e))
   ((Ok u) (request (HttpRequest "GET" u (Nil) #x"") cl)))))
 
-(def post (fn (s ct body cl) (match (url-parse s)
+(def post : (-> String String Bytes Client (! [io exn div async] (Result Response HttpError))) (fn (s ct body cl) (match (url-parse s)
   ((Err e) (Err e))
   ((Ok u) (request (HttpRequest "POST" u (Cons (Pair "Content-Type" ct) (Nil)) body) cl)))))

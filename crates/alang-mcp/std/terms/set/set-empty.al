@@ -1,2 +1,2 @@
 (namespace set)
-(def set-empty (SetOf map-empty))
+(def set-empty : (forall (a) (Set a)) (SetOf map-empty))

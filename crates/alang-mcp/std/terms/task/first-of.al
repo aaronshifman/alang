@@ -1,2 +1,2 @@
 (namespace task)
-(def first-of (fn (ts) (race-all ts)))
+(def first-of : (forall (a e) (-> (List (-> Unit (! e a))) (! [exn async | e] (Option a)))) (fn (ts) (race-all ts)))

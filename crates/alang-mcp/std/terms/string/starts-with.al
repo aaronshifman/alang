@@ -1,2 +1,2 @@
 (namespace string)
-(def starts-with (fn (prefix s) (prefix? (chars prefix) (chars s))))
+(def starts-with : (-> String String (! [exn] Bool)) (fn (prefix s) (prefix? (chars prefix) (chars s))))

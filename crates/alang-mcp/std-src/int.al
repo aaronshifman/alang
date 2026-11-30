@@ -9,13 +9,13 @@
   (prop one-of (fn (a b) (let ((m (min a b))) (if (eq m a) true (eq m b)))))
   (prop below-both (fn (a b) (let ((m (min a b))) (if (<= m a) (<= m b) false))))
   (prop example (fn () (if (eq (min 3 -2) -2) (eq (min -2 3) -2) false))))
-(def min (fn (a b) (if (<= a b) a b)))
+(def min : (-> Int Int (! [] Int)) (fn (a b) (if (<= a b) a b)))
 
 (spec max : (-> Int Int (! [] Int))
   (prop one-of (fn (a b) (let ((m (max a b))) (if (eq m a) true (eq m b)))))
   (prop above-both (fn (a b) (let ((m (max a b))) (if (>= m a) (>= m b) false))))
   (prop example (fn () (if (eq (max 3 -2) 3) (eq (max -2 3) 3) false))))
-(def max (fn (a b) (if (>= a b) a b)))
+(def max : (-> Int Int (! [] Int)) (fn (a b) (if (>= a b) a b)))
 
 (spec abs : (-> Int (! [] Int))
   (prop non-negative (fn (x) (if (eq x -4611686018427387904) true (>= (abs x) 0))))
@@ -23,14 +23,14 @@
   (prop negation (fn (x) (eq (abs (- 0 x)) (abs x))))
   (prop int-min (fn () (eq (abs -4611686018427387904) -4611686018427387904)))
   (prop examples (fn () (if (eq (abs -3) 3) (if (eq (abs 4) 4) (eq (abs 0) 0) false) false))))
-(def abs (fn (x) (if (< x 0) (- 0 x) x)))
+(def abs : (-> Int (! [] Int)) (fn (x) (if (< x 0) (- 0 x) x)))
 
 (spec clamp : (-> Int Int Int (! [] Int))
   (prop within (fn (x lo hi) (if (<= lo hi) (let ((c (clamp lo hi x))) (if (<= lo c) (<= c hi) false)) true)))
   (prop inside (fn (x lo hi) (if (<= lo x) (if (<= x hi) (eq (clamp lo hi x) x) true) true)))
   (prop inverted (fn (x lo hi) (if (> lo hi) (eq (clamp lo hi x) lo) true)))
   (prop examples (fn () (if (eq (clamp 0 10 -5) 0) (if (eq (clamp 0 10 15) 10) (eq (clamp 0 10 5) 5) false) false))))
-(def clamp (fn (lo hi x) (max lo (min x hi))))
+(def clamp : (-> Int Int Int (! [] Int)) (fn (lo hi x) (max lo (min x hi))))
 
 ; With p a power of two and bp = b^p: (Pair r acc), r = n mod p and acc = b^(n - r). It
 ; recurses with 2p while 2p <= n, then on the way back takes p out of the remainder when it
@@ -66,7 +66,7 @@
                              (eq (pow 1 4611686018427387903) (Some 1))
                              false)
                          false))))
-(def pow (fn (b n) (if (< n 0) (None)
+(def pow : (-> Int Int (! [] (Option Int))) (fn (b n) (if (< n 0) (None)
   (match (internal.pow-up n 1 b) ((Pair _ acc) (Some acc))))))
 ; pow's algorithm is in internal.pow-up; the gate also mutates it under this law (LAW_TARGETS).
 (law pow-is-repeated-multiplication (fn (b n) (let ((k (internal.exponent n)))
@@ -87,5 +87,5 @@
                            (eq (gcd -4611686018427387904 -1) 1)
                            false))))
 ; total: |a % b| < |b|, so the second argument's magnitude falls on every call until it is 0.
-(def gcd (fn (a b) (if (eq b 0) (abs a) (gcd b (% a b)))))
+(def gcd : (-> Int Int (! [exn div] Int)) (fn (a b) (if (eq b 0) (abs a) (gcd b (% a b)))))
 (assume-total gcd)

@@ -24,7 +24,7 @@
                           (internal.codes))))
   (prop not-alpha (fn (c) (if (is-digit c) (not (is-alpha c)) true)))
   (prop non-ascii (fn () (not (is-digit #\é)))))
-(def is-digit (fn (c) (let ((n (char->int c))) (if (>= n 48) (<= n 57) false))))
+(def is-digit : (-> Char (! [] Bool)) (fn (c) (let ((n (char->int c))) (if (>= n 48) (<= n 57) false))))
 
 (spec is-alpha : (-> Char (! [] Bool))
   (prop ascii (fn () (all (fn (n) (let ((c (int->char n)))
@@ -32,7 +32,7 @@
                           (internal.codes))))
   (prop cased (fn (c) (eq (is-alpha c) (if (is-upper c) true (is-upper (to-upper c))))))
   (prop non-ascii (fn () (if (is-alpha #\é) false (not (is-alpha (int->char 192)))))))
-(def is-alpha (fn (c) (let ((n (char->int c)))
+(def is-alpha : (-> Char (! [] Bool)) (fn (c) (let ((n (char->int c)))
   (if (>= n 97) (<= n 122) (if (>= n 65) (<= n 90) false)))))
 
 (spec is-upper : (-> Char (! [] Bool))
@@ -40,14 +40,14 @@
                           (internal.codes))))
   (prop alpha (fn (c) (if (is-upper c) (is-alpha c) true)))
   (prop non-ascii (fn () (if (is-upper (int->char 192)) false (not (is-upper #\é))))))
-(def is-upper (fn (c) (let ((n (char->int c))) (if (>= n 65) (<= n 90) false))))
+(def is-upper : (-> Char (! [] Bool)) (fn (c) (let ((n (char->int c))) (if (>= n 65) (<= n 90) false))))
 
 (spec is-space : (-> Char (! [] Bool))
   (prop ascii (fn () (all (fn (n) (let ((c (int->char n)))
                             (eq (is-space c) (if (internal.in? c internal.spaces) true (if (eq n 11) true (eq n 12))))))
                           (internal.codes))))
   (prop non-ascii (fn () (if (is-space (int->char 160)) false (not (is-space (int->char 8195)))))))
-(def is-space (fn (c) (let ((n (char->int c))) (if (eq n 32) true (if (>= n 9) (<= n 13) false)))))
+(def is-space : (-> Char (! [] Bool)) (fn (c) (let ((n (char->int c))) (if (eq n 32) true (if (>= n 9) (<= n 13) false)))))
 
 (spec to-upper : (-> Char (! [exn] Char))
   (prop ascii (fn () (all (fn (n) (let ((c (int->char n)))
@@ -57,7 +57,7 @@
   (prop after-lower (fn (c) (eq (to-upper (to-lower c)) (to-upper c))))
   (prop non-ascii-fixed (fn (c) (if (>= (char->int c) 128) (eq (to-upper c) c) true)))
   (prop non-ascii (fn () (if (eq (to-upper #\é) #\é) (eq (to-upper (int->char 192)) (int->char 192)) false))))
-(def to-upper (fn (c) (let ((n (char->int c)))
+(def to-upper : (-> Char (! [exn] Char)) (fn (c) (let ((n (char->int c)))
   (if (>= n 97) (if (<= n 122) (int->char (- n 32)) c) c))))
 
 (spec to-lower : (-> Char (! [exn] Char))
@@ -68,5 +68,5 @@
   (prop after-upper (fn (c) (eq (to-lower (to-upper c)) (to-lower c))))
   (prop non-ascii-fixed (fn (c) (if (>= (char->int c) 128) (eq (to-lower c) c) true)))
   (prop non-ascii (fn () (if (eq (to-lower #\é) #\é) (eq (to-lower (int->char 192)) (int->char 192)) false))))
-(def to-lower (fn (c) (let ((n (char->int c)))
+(def to-lower : (-> Char (! [exn] Char)) (fn (c) (let ((n (char->int c)))
   (if (>= n 65) (if (<= n 90) (int->char (+ n 32)) c) c))))

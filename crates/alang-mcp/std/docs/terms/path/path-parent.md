@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @451d5600444c471c09fca2fb89875cf331127335fc92cbae9289d429c71f3644.0
+## #1 2026-11-25T00:00:00Z @f783ecef4c4c8721db87b064b77c4bd857490baadcaafe726551bf810626aec6.0
 Ignores trailing slashes: (path-parent "a/b/") is (Some "a"). (None) when no / is left before the last component ("a", "a/", "") and for the root "/"; (path-parent "/a") is (Some "/"). The result is a prefix of the argument (repeated slashes inside are kept: (path-parent "x//y/z") is (Some "x//y")), so it does not resolve "..": normalize first if that matters. Linear in the number of components: about 40000 fit in eval's default budget of 10000000 steps.

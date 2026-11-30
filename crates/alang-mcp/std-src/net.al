@@ -61,7 +61,7 @@
     (Cons (Pair (NetAddr "localhost" 8080) "localhost:8080") (Cons (Pair (NetAddr "1.2.3.4" 80) "1.2.3.4:80")
     (Cons (Pair (NetAddr "::1" 80) "[::1]:80") (Cons (Pair (NetAddr "h" 0) "h:0")
     (Cons (Pair (NetAddr "::" 65535) "[::]:65535") (Nil))))))))))
-(def addr-show (fn (a) (match a ((NetAddr h p)
+(def addr-show : (-> Addr (! [exn] String)) (fn (a) (match a ((NetAddr h p)
   (let ((hp (string-append ":" (from-int p))))
     (match (string-find ":" h)
       ((Some _) (string-append "[" (string-append h (string-append "]" hp))))
@@ -87,7 +87,7 @@
     (Cons (Pair "[::1]:80" (NetAddr "::1" 80)) (Cons (Pair "h:0" (NetAddr "h" 0))
     (Cons (Pair "[h]:1" (NetAddr "h" 1)) (Cons (Pair "é:65535" (NetAddr "é" 65535))
     (Cons (Pair "[fe80::1%en0]:443" (NetAddr "fe80::1%en0" 443)) (Nil))))))))))))
-(def addr-parse (fn (s)
+(def addr-parse : (-> String (! [exn] (Option Addr))) (fn (s)
   (let ((make (fn (h p) (if (eq h "") (None)
                           (if (all internal.host-char? (chars h))
                               (option-map (fn (n) (NetAddr h n)) (internal.port p))
@@ -157,7 +157,7 @@
     (Cons (Pair #x"0d0a" (Some (Pair #x"" #x""))) (Cons (Pair #x"0d0d0a" (Some (Pair #x"0d" #x"")))
     (Cons (Pair #x"610d0a62630a" (Some (Pair #x"61" #x"62630a"))) (Cons (Pair #x"610d620a" (Some (Pair #x"610d62" #x"")))
     (Cons (Pair #x"0a0a" (Some (Pair #x"" #x"0a"))) (Cons (Pair #x"0d" (None)) (Nil))))))))))))))
-(def split-line (fn (b) (match (internal.find-from b #x"0a" 0)
+(def split-line : (-> Bytes (! [exn] (Option (Pair Bytes Bytes)))) (fn (b) (match (internal.find-from b #x"0a" 0)
   ((None) (None))
   ((Some i) (let ((e (if (> i 0) (if (eq (bytes-get (- i 1) b) 13) (- i 1) i) i)))
     (Some (Pair (bytes-slice 0 e b) (bytes-slice (+ i 1) (bytes-length b) b))))))))
@@ -175,7 +175,7 @@
     (Cons (Pair (Pair #x"" -1) (None)) (Cons (Pair (Pair #x"6162" 0) (Some (Pair #x"" #x"6162")))
     (Cons (Pair (Pair #x"6162" 1) (Some (Pair #x"61" #x"62"))) (Cons (Pair (Pair #x"6162" 2) (Some (Pair #x"6162" #x"")))
     (Cons (Pair (Pair #x"6162" 3) (None)) (Nil))))))))))))
-(def take-exact (fn (n b) (let ((k (bytes-length b)))
+(def take-exact : (-> Int Bytes (! [exn] (Option (Pair Bytes Bytes)))) (fn (n b) (let ((k (bytes-length b)))
   (if (< n 0) (None)
     (if (> n k) (None) (Some (Pair (bytes-slice 0 n b) (bytes-slice n k b))))))))
 
@@ -198,7 +198,7 @@
     (Cons (Pair (Pair #x"610d0a62" #x"0d0a") (Some (Pair #x"61" #x"62"))) (Cons (Pair (Pair #x"0d0a" #x"0d0a") (Some (Pair #x"" #x"")))
     (Cons (Pair (Pair #x"616161" #x"6161") (Some (Pair #x"" #x"61"))) (Cons (Pair (Pair #x"610d" #x"0d0a") (None))
     (Cons (Pair (Pair #x"0d0d0a0d0a" #x"0d0a") (Some (Pair #x"0d" #x"0d0a"))) (Nil))))))))))))
-(def split-until (fn (d b) (let ((k (bytes-length d)))
+(def split-until : (-> Bytes Bytes (! [exn] (Option (Pair Bytes Bytes)))) (fn (d b) (let ((k (bytes-length d)))
   (if (eq k 0) (None)
     (match (internal.find-from b d 0)
       ((None) (None))
@@ -360,13 +360,13 @@
 ; (crates/alang-mcp/tests/std_net.rs).
 (spec reader : (-> Conn (! [st] Reader))
   (prop no-conn-without-io (fn () true)))
-(def reader (fn (c) (NetReader c (ref #x""))))
+(def reader : (-> Conn (! [st] Reader)) (fn (c) (NetReader c (ref #x""))))
 
 ; As for reader: no Reader can be made in a property, so this example builds none; reader-rest
 ; is tested against real sockets.
 (spec reader-rest : (-> Reader (! [st] Bytes))
   (prop no-reader-without-io (fn () true)))
-(def reader-rest (fn (r) (match r ((NetReader c buf)
+(def reader-rest : (-> Reader (! [st] Bytes)) (fn (r) (match r ((NetReader c buf)
   (let ((b (ref-get buf))) (let ((u (ref-set! #x"" buf))) b))))))
 
 ; Reads into r's buffer until (cut b i) decides (see bounded cuts), searching from i: after a
@@ -410,18 +410,18 @@
 ; |b| - |d| + 1 (one wholly inside b would have been found).
 (def internal.resume (fn (d b) (let ((i (+ 1 (- (bytes-length b) (bytes-length d))))) (if (< i 0) 0 i))))
 
-(def reader-line (fn (r)
+(def reader-line : (-> Reader (! [io st exn div] (Result (Option Bytes) NetError))) (fn (r)
   (internal.option-of (internal.read-cut r (fn (b i) (internal.line-cut b (bytes-length b) i))
                                          bytes-length (fn (b) 65536) 0))))
 
-(def reader-line-max (fn (m r) (if (< m 0) (Ok (NetTooLong))
+(def reader-line-max : (-> Int Reader (! [io st exn div] (Result Piece NetError))) (fn (m r) (if (< m 0) (Ok (NetTooLong))
   (internal.read-cut r (fn (b i) (internal.line-cut b m i)) bytes-length (internal.room m 2) 0))))
 
-(def reader-until (fn (d r) (if (eq (bytes-length d) 0) (Ok (None))
+(def reader-until : (-> Bytes Reader (! [io st exn div] (Result (Option Bytes) NetError))) (fn (d r) (if (eq (bytes-length d) 0) (Ok (None))
   (internal.option-of (internal.read-cut r (fn (b i) (internal.until-cut b d (bytes-length b) i))
                                          (internal.resume d) (fn (b) 65536) 0)))))
 
-(def reader-until-max (fn (d m r) (if (eq (bytes-length d) 0) (Ok (NetEof)) (if (< m 0) (Ok (NetTooLong))
+(def reader-until-max : (-> Bytes Int Reader (! [io st exn div] (Result Piece NetError))) (fn (d m r) (if (eq (bytes-length d) 0) (Ok (NetEof)) (if (< m 0) (Ok (NetTooLong))
   (internal.read-cut r (fn (b i) (internal.until-cut b d m i)) (internal.resume d)
                      (internal.room m (bytes-length d)) 0)))))
 
@@ -433,7 +433,7 @@
     ((Ok more) (let ((k (bytes-length more)))
       (if (eq k 0) (Pair (Ok false) acc) (internal.gather c (- need k) (Cons more acc)))))))))
 
-(def reader-exact (fn (n r) (if (< n 0) (Ok (None)) (match r ((NetReader c buf)
+(def reader-exact : (-> Int Reader (! [io st exn div] (Result (Option Bytes) NetError))) (fn (n r) (if (< n 0) (Ok (None)) (match r ((NetReader c buf)
   (let ((b0 (ref-get buf)))
     (match (internal.gather c (- n (bytes-length b0)) (Nil))
       ((Pair res acc) (let ((b (internal.join (Cons b0 (reverse acc)))))
@@ -447,9 +447,9 @@
 
 ; ---------------------------------------------------------------- writing, connecting, serving
 
-(def write-string (fn (s c) (tcp-write (string->bytes s) c)))
+(def write-string : (-> String Conn (! [io exn] (Result Unit NetError))) (fn (s c) (tcp-write (string->bytes s) c)))
 
-(def connect-within (fn (ms host port) (timeout ms (fn () (tcp-connect host port)))))
+(def connect-within : (-> Int String Int (! [io exn async] (Option (Result Conn NetError)))) (fn (ms host port) (timeout ms (fn () (tcp-connect host port)))))
 
 ; Accepts on l until it is closed, one task in s per connection. The task's thunk is annotated
 ; (as task.internal.race-all's is): inferred, its row would be exactly e, from the handler

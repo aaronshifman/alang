@@ -2,4 +2,4 @@
 (namespace std)
 (spec version : String
   (prop is-the-manifest-version (fn () (eq version "0.5.0"))))
-(def version "0.5.0")
+(def version : String "0.5.0")

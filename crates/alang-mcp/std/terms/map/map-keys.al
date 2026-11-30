@@ -1,2 +1,2 @@
 (namespace map)
-(def map-keys (fn (m) (keys (Nil) m)))
+(def map-keys : (forall (k v) (-> (Map k v) (! [] (List k)))) (fn (m) (keys (Nil) m)))

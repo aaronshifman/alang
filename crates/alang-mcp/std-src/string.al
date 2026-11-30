@@ -60,7 +60,7 @@
   (prop nil (fn () (eq (from-chars (Nil)) "")))
   (prop cons (fn (c cs) (eq (from-chars (Cons c cs)) (string-append (char->string c) (from-chars cs)))))
   (prop example (fn () (eq (from-chars (Cons #\a (Cons #\é (Cons #\中 (Cons #\😀 (Nil)))))) "aé中😀"))))
-(def from-chars (fn (cs) (match cs ((Nil) "") ((Cons c r) (string-append (char->string c) (from-chars r))))))
+(def from-chars : (-> (List Char) (! [] String)) (fn (cs) (match cs ((Nil) "") ((Cons c r) (string-append (char->string c) (from-chars r))))))
 
 ; The chars of s from byte offset i (a char boundary) on.
 (spec internal.chars-from : (-> String Int (! [exn] (List Char)))
@@ -79,7 +79,7 @@
   (prop count (fn (s) (<= (length (chars s)) (string-length s))))
   (prop edges (fn () (let ((cs (map int->char (internal.edges)))) (eq (chars (from-chars cs)) cs))))
   (prop example (fn () (eq (chars "aé中😀") (Cons #\a (Cons #\é (Cons #\中 (Cons #\😀 (Nil)))))))))
-(def chars (fn (s) (internal.chars-from s 0)))
+(def chars : (-> String (! [exn] (List Char))) (fn (s) (internal.chars-from s 0)))
 
 ; ---------------------------------------------------------------- split, join, replace
 
@@ -100,7 +100,7 @@
   (prop cons (fn (p q ps sep) (eq (join sep (Cons p (Cons q ps)))
                                   (string-append p (string-append sep (join sep (Cons q ps)))))))
   (prop example (fn () (eq (join ", " (Cons "a" (Cons "" (Cons "b" (Nil))))) "a, , b"))))
-(def join (fn (sep parts) (match parts ((Nil) "")
+(def join : (-> String (List String) (! [] String)) (fn (sep parts) (match parts ((Nil) "")
   ((Cons p r) (match r ((Nil) p) ((Cons _ _) (string-append p (string-append sep (join sep r)))))))))
 
 (spec split : (-> String String (! [exn] (List String)))
@@ -142,7 +142,7 @@
         (if (internal.prefix? sc xs)
             (Cons (substring fstart i s) (internal.split-go s sc sw (+ i sw) j r))
             (internal.split-go s sc sw fstart j r))))))))
-(def split (fn (sep s) (let ((sc (chars sep)))
+(def split : (-> String String (! [exn] (List String))) (fn (sep s) (let ((sc (chars sep)))
   (match sc
     ((Nil) (Cons s (Nil)))
     ((Cons _ _) (internal.split-go s sc (string-length sep) 0 0 (chars s)))))))
@@ -157,7 +157,7 @@
                             (eq (replace "é" "" "héhé") "hh")
                             false) false))))
 ; (split "" s) is (Cons s (Nil)), so old "" leaves s unchanged.
-(def replace (fn (old new s) (join new (split old s))))
+(def replace : (-> String String String (! [exn] String)) (fn (old new s) (join new (split old s))))
 
 ; ---------------------------------------------------------------- trim, prefixes, find
 
@@ -173,7 +173,7 @@
                             (if (eq (trim (internal.spaces)) "") (eq (trim "é") "é") false)
                             false))))
 ; strip drops the leading spaces and reverses; twice drops both ends and restores the order.
-(def trim (fn (s)
+(def trim : (-> String (! [exn] String)) (fn (s)
   (let ((strip (fn (cs) (fold (fn (acc c) (match acc
                                 ((Nil) (if (is-space c) acc (Cons c acc)))
                                 ((Cons _ _) (Cons c acc))))
@@ -189,7 +189,7 @@
   (prop examples (fn () (if (starts-with "hé" "héllo")
                             (if (starts-with "hè" "héllo") false (not (starts-with "lo" "hello")))
                             false))))
-(def starts-with (fn (prefix s) (internal.prefix? (chars prefix) (chars s))))
+(def starts-with : (-> String String (! [exn] Bool)) (fn (prefix s) (internal.prefix? (chars prefix) (chars s))))
 
 (spec ends-with : (-> String String (! [exn] Bool))
   (prop suffix (fn (s p) (ends-with p (string-append s p))))
@@ -200,7 +200,7 @@
   (prop examples (fn () (if (ends-with "lo" "héllo")
                             (if (ends-with "hé" "héllo") false (not (ends-with "e" "hé")))
                             false))))
-(def ends-with (fn (suffix s) (internal.prefix? (reverse (chars suffix)) (reverse (chars s)))))
+(def ends-with : (-> String String (! [exn] Bool)) (fn (suffix s) (internal.prefix? (reverse (chars suffix)) (reverse (chars s)))))
 
 ; Model: the first char boundary of s where the rest of s starts with the needle.
 (def internal.find-model (fn (s n)
@@ -226,7 +226,7 @@
   ((Cons x r) (if (internal.prefix? nd xs)
                   (Some off)
                   (internal.find-from nd (+ off (string-length (char->string x))) r))))))
-(def string-find (fn (needle s) (let ((nd (chars needle)))
+(def string-find : (-> String String (! [exn] (Option Int))) (fn (needle s) (let ((nd (chars needle)))
   (match nd
     ((Nil) (Some 0))
     ((Cons _ _) (internal.find-from nd 0 (chars s)))))))
@@ -245,7 +245,7 @@
   (prop nil (fn () (eq (unlines (Nil)) "")))
   (prop cons (fn (x xs) (eq (unlines (Cons x xs)) (string-append x (string-append "\n" (unlines xs))))))
   (prop example (fn () (eq (unlines (Cons "a" (Cons "" (Cons "b" (Nil))))) "a\n\nb\n"))))
-(def unlines (fn (xs) (match xs ((Nil) "") ((Cons x r) (string-append x (string-append "\n" (unlines r)))))))
+(def unlines : (-> (List String) (! [] String)) (fn (xs) (match xs ((Nil) "") ((Cons x r) (string-append x (string-append "\n" (unlines r)))))))
 
 (spec lines : (-> String (! [exn] (List String)))
   (prop of-unlines (fn (xss) (let ((ys (map (fn (xs) (internal.no-final-crs (join "\r" xs))) xss)))
@@ -280,7 +280,7 @@
     (if (eq c #\newline)
         (Cons (substring fstart (if cr (- i 1) i) s) (internal.lines-go s j j false r))
         (internal.lines-go s fstart j (eq c #\return) r)))))))
-(def lines (fn (s) (internal.lines-go s 0 0 false (chars s))))
+(def lines : (-> String (! [exn] (List String))) (fn (s) (internal.lines-go s 0 0 false (chars s))))
 
 ; ---------------------------------------------------------------- numbers
 
@@ -316,7 +316,7 @@
     (Nil)))))))))))))
 ; Accumulates the negated value (INT_MIN has no positive counterpart), refusing a digit that
 ; would take it below INT_MIN.
-(def to-int (fn (s)
+(def to-int : (-> String (! [exn] (Option Int))) (fn (s)
   (match (match (chars s) ((Cons #\- ds) (Pair true ds)) (cs (Pair false cs)))
     ((Pair neg ds) (match ds ((Nil) (None))
       ((Cons _ _)
@@ -340,7 +340,7 @@
   (prop example (fn () (eq (repeat 3 "ab") "ababab"))))
 ; Joined rather than appended one by one: every copy is the same, so an append order would be
 ; arbitrary (and a mutant swapping it equivalent).
-(def repeat (fn (n s) (join "" (map (fn (_) s) (range 0 n)))))
+(def repeat : (-> Int String (! [] String)) (fn (n s) (join "" (map (fn (_) s) (range 0 n)))))
 
 (spec pad-left : (-> Int Char String (! [exn] String))
   (prop count (fn (s xs c) (let ((w (length xs)) (n (length (chars s))))
@@ -354,5 +354,5 @@
                             (eq (pad-left 2 #\0 "abc") "abc")
                             false) false))))
 ; (range n width) has width - n elements when n < width, none otherwise, and cannot overflow.
-(def pad-left (fn (width c s)
+(def pad-left : (-> Int Char String (! [exn] String)) (fn (width c s)
   (string-append (from-chars (map (fn (_) c) (range (length (chars s)) width))) s)))

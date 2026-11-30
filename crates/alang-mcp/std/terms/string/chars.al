@@ -1,2 +1,2 @@
 (namespace string)
-(def chars (fn (s) (chars-from s 0)))
+(def chars : (-> String (! [exn] (List Char))) (fn (s) (chars-from s 0)))

@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @6ac27ba9cbcd287551df8762247eea0a0b09e5e59979c6a1f3f7172f46b1a3af.0
+## #1 2026-11-25T00:00:00Z @f422581f3ba245240320f79288ff91334852e8b04206b1d5ded47f68a63780b8.0
 (array-map f a) calls f once per element, left to right, and returns a new array ((None) exactly when a is empty); a is not changed. The elements are read into a list first, so f sees them as they were at the call even if it mutates a. Cost: about 150000 elements fit in eval's default budget of 10000000 steps (pass a larger max_steps for more).

@@ -1,2 +1,2 @@
 (namespace option)
-(def is-some (fn (o) (match o ((None) false) ((Some _) true))))
+(def is-some : (forall (a) (-> (Option a) (! [] Bool))) (fn (o) (match o ((None) false) ((Some _) true))))

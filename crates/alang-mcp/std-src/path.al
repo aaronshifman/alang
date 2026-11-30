@@ -41,7 +41,7 @@
     (Cons (Pair (Pair "a" "b") "a/b") (Cons (Pair (Pair "a/" "b") "a/b") (Cons (Pair (Pair "/" "b") "/b")
     (Cons (Pair (Pair "a" "/b") "/b") (Cons (Pair (Pair "" "b") "b") (Cons (Pair (Pair "a" "") "a")
     (Cons (Pair (Pair "" "") "") (Cons (Pair (Pair "a//" "b") "a//b") (Nil)))))))))))))
-(def path-join (fn (a b)
+(def path-join : (-> String String (! [exn] String)) (fn (a b)
   (if (starts-with "/" b) b
     (if (eq a "") b
       (if (eq b "") a
@@ -60,7 +60,7 @@
     (Cons (Pair "/a" "a") (Cons (Pair "//" "") (Cons (Pair "a/../." ".") (Nil))))))))))))
 ; The components of s, last first, with the empty ones that trailing slashes make dropped.
 (def internal.rev-parts (fn (s) (internal.drop-empty (reverse (split "/" s)))))
-(def path-name (fn (s) (match (internal.rev-parts s) ((Nil) "") ((Cons n _) n))))
+(def path-name : (-> String (! [exn] String)) (fn (s) (match (internal.rev-parts s) ((Nil) "") ((Cons n _) n))))
 
 (spec path-parent : (-> String (! [exn] (Option String)))
   (prop child (fn (l m) (let ((a (internal.name l)) (n (internal.name m))) (if (eq a "") true (if (eq n "") true
@@ -82,7 +82,7 @@
     (Nil)))))))))))))))
 ; Drops the name (the first of the reversed components), then the slashes before it: what is
 ; left is a prefix of s, or "" when only the root's slashes were left.
-(def path-parent (fn (s) (match (internal.rev-parts s)
+(def path-parent : (-> String (! [exn] (Option String))) (fn (s) (match (internal.rev-parts s)
   ((Cons _ (Cons q rest)) (match (internal.drop-empty (Cons q rest))
     ((Nil) (Some "/"))
     (kept (Some (join "/" (reverse kept))))))
@@ -118,7 +118,7 @@
 ; The fields of the name between dots, last first: the extension is the last one, when there
 ; is a dot (more than one field), the extension is not empty, and the fields before it are not
 ; just the empty one in front of a leading dot.
-(def path-ext (fn (s) (match (reverse (split "." (path-name s)))
+(def path-ext : (-> String (! [exn] (Option String))) (fn (s) (match (reverse (split "." (path-name s)))
   ((Cons x before) (if (eq x "") (None)
     (match before ((Nil) (None)) ((Cons "" (Nil)) (None)) (_ (Some x)))))
   ((Nil) (None)))))
@@ -149,7 +149,7 @@
     (Cons (Pair "../a/../../b" "../../b") (Cons (Pair "a/.." ".") (Cons (Pair "a/b/../../.." "..")
     (Cons (Pair "//a/./b" "/a/b") (Cons (Pair "x/é/../y" "x/y")
     (Nil)))))))))))))))))
-(def path-normalize (fn (s)
+(def path-normalize : (-> String (! [exn] String)) (fn (s)
   (let ((abs (starts-with "/" s))
         (kept (fold (fn (acc c)
                       (if (eq c "") acc

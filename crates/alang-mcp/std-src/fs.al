@@ -27,7 +27,7 @@
     (Cons (Pair (Pair "f" (Other "disk full")) "f: disk full")
     (Cons (Pair (Pair "" (Other "")) ": ")
     (Nil)))))))))))
-(def io-error-message (fn (p e) (string-append p (string-append ": " (match e
+(def io-error-message : (-> String IoError (! [] String)) (fn (p e) (string-append p (string-append ": " (match e
   ((NotFound) "not found")
   ((PermissionDenied) "permission denied")
   ((AlreadyExists) "already exists")
@@ -36,15 +36,15 @@
 
 ; ---------------------------------------------------------------- reading and writing
 
-(def read-lines (fn (p) (match (read-file p)
+(def read-lines : (-> String (! [io exn] (Result (List String) IoError))) (fn (p) (match (read-file p)
   ((Ok s) (Ok (lines s)))
   ((Err e) (Err e)))))
 
-(def write-lines (fn (xs p) (write-file (unlines xs) p)))
+(def write-lines : (-> (List String) String (! [io exn] (Result Unit IoError))) (fn (xs p) (write-file (unlines xs) p)))
 
-(def append-lines (fn (xs p) (append-file (unlines xs) p)))
+(def append-lines : (-> (List String) String (! [io exn] (Result Unit IoError))) (fn (xs p) (append-file (unlines xs) p)))
 
-(def read-file-string (fn (p) (match (read-file p)
+(def read-file-string : (-> String (! [io exn] (Result String String))) (fn (p) (match (read-file p)
   ((Ok s) (Ok s))
   ((Err e) (Err (io-error-message p e))))))
 
@@ -84,6 +84,6 @@
               ((Ok acc2) (internal.entries base rest acc2)))
             (internal.entries base rest (Cons p acc))))))))))
 
-(def walk-dir (fn (dir) (match (internal.walk dir (Nil))
+(def walk-dir : (-> String (! [io st exn div] (Result (List String) (Pair String IoError)))) (fn (dir) (match (internal.walk dir (Nil))
   ((Err e) (Err e))
   ((Ok ps) (Ok (sort ps))))))

@@ -1,2 +1,2 @@
 (namespace int)
-(def abs (fn (x) (if (< x 0) (- 0 x) x)))
+(def abs : (-> Int (! [] Int)) (fn (x) (if (< x 0) (- 0 x) x)))

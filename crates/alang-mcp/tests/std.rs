@@ -479,6 +479,11 @@ fn parse_notes(file: &Path, text: &str) -> Vec<(String, String)> {
 /// The bundle `std-src/` builds: every module defined into an empty image (under `std.`), its
 /// notes added, packed as `std` with the version in `std/lib.toml`.
 fn build_bundle() -> Bundle {
+    build_std().1
+}
+
+/// `build_bundle`, with the codebase it was built in (names under `std.`).
+fn build_std() -> (Codebase, Bundle) {
     let src = dir("std-src");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&src)
         .unwrap()
@@ -521,7 +526,7 @@ fn build_bundle() -> Bundle {
             n.created = CREATED.into();
         }
     }
-    b
+    (cb, b)
 }
 
 /// A fresh image with the embedded std installed, as `Worker::open` makes one.
@@ -586,6 +591,207 @@ fn bundle_matches_sources() {
     );
 }
 
+/// Public std defs that stay unannotated, each with why its type cannot be written on it.
+const UNANNOTATED: &[(&str, &str)] = &[];
+
+/// Whether `source` (one def, as a bundle or `std-src` holds it) is written with a type.
+fn has_annotation(source: &str) -> bool {
+    let b = alang_syntax::parse_batch(source).unwrap_or_else(|ds| panic!("{source}: {ds:?}"));
+    b.forms.iter().any(
+        |f| matches!(f, alang_syntax::Form::Top(alang_syntax::TopLevel::Def(d)) if d.ann.is_some()),
+    )
+}
+
+#[test]
+fn every_public_std_def_is_annotated() {
+    let missing: Vec<String> = std_bundle()
+        .sources
+        .iter()
+        .filter(|s| s.kind == Kind::Term && !s.name.split('.').any(|seg| seg == "internal"))
+        .filter(|s| !UNANNOTATED.iter().any(|(n, _)| *n == s.name))
+        .filter(|s| !has_annotation(&s.source))
+        .map(|s| s.name.clone())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "run ALANG_STD_ANNOTATE=1 cargo test -p alang-mcp --test std annotate_std_sources -- \
+         --ignored, then regenerate std/: {missing:?}"
+    );
+}
+
+/// `t` with `div` on the rows of its result spine: the definition's own type under an
+/// `(assume-total …)`, which takes `div` off only the type others see (plan A11; `par-map`).
+/// `div` goes where the checker prints it, after `io`, `st` and `exn`.
+fn with_div(t: alang_syntax::Type) -> alang_syntax::Type {
+    use alang_syntax::{EffLabel, Type};
+    match t {
+        Type::Forall(vs, b) => Type::Forall(vs, Box::new(with_div(*b))),
+        Type::Fun(args, r) => Type::Fun(
+            args,
+            Box::new(match *r {
+                Type::Eff(mut row, t) => {
+                    if !row.labels.iter().any(|l| l.name() == "div") {
+                        let at = row
+                            .labels
+                            .iter()
+                            .rposition(|l| matches!(l.name(), "io" | "st" | "exn"))
+                            .map_or(0, |i| i + 1);
+                        row.labels.insert(at, EffLabel::Builtin("div".into()));
+                    }
+                    Type::Eff(row, Box::new(with_div(*t)))
+                }
+                other => with_div(other),
+            }),
+        ),
+        other => other,
+    }
+}
+
+/// The type to annotate `name` with (Q-2 (a)): its spec's type, else its stored scheme. Both
+/// with full names, as stored forms are. An assumed-total definition keeps its `div`
+/// (`with_div`): an annotation without it does not check.
+fn annotation_for(cb: &Codebase, name: &str) -> (alang_syntax::Type, bool) {
+    let (ty, from_spec) = spec_or_scheme(cb, name);
+    match cb.stored_source(Kind::Assumption, name).unwrap() {
+        Some(_) => (with_div(ty), from_spec),
+        None => (ty, from_spec),
+    }
+}
+
+/// `name`'s spec type, else its scheme as others see it; whether it came from the spec.
+fn spec_or_scheme(cb: &Codebase, name: &str) -> (alang_syntax::Type, bool) {
+    let (reqs, props) = cb.spec_rows(name).unwrap();
+    if let Some(row) = props.first().or(reqs.first()) {
+        let src = cb.stored_source(Kind::Spec, &row.name).unwrap().unwrap();
+        let forms = alang_syntax::parse_forms(&src).unwrap_or_else(|ds| panic!("{src}: {ds:?}"));
+        match forms.into_iter().next() {
+            Some(alang_syntax::Form::Spec(s)) => return (s.ty, true),
+            other => panic!("`{}`'s source is not a spec: {other:?}", row.name),
+        }
+    }
+    let item = cb
+        .ls(name)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == name && i.kind == Kind::Term)
+        .unwrap();
+    let ty = alang_syntax::parse_type(&item.type_text)
+        .unwrap_or_else(|d| panic!("`{name}` : {}: {d:?}", item.type_text));
+    (ty, false)
+}
+
+/// The type text in `annotated` (an `annotated_source` result): the def form's fourth element.
+fn annotation_text(annotated: &str) -> String {
+    let forms = alang_syntax::read_all(annotated).unwrap();
+    for f in forms {
+        if let alang_syntax::Sexpr::List(xs) = &f
+            && matches!(xs.first(), Some(alang_syntax::Sexpr::Symbol(s)) if s == "def")
+        {
+            assert!(
+                matches!(xs.get(2), Some(alang_syntax::Sexpr::Symbol(s)) if s == ":"),
+                "no annotation in {annotated}"
+            );
+            return xs[3].to_string();
+        }
+    }
+    panic!("no def in {annotated}");
+}
+
+/// Inserts ` : TYPE` after the first `(def SHORT` (at a line start, whole token) in `src` that
+/// has no annotation yet. Whether it did.
+fn insert_annotation(src: &mut String, short: &str, ty: &str) -> bool {
+    let pat = format!("(def {short}");
+    let mut from = 0;
+    while let Some(i) = src[from..].find(&pat) {
+        let at = from + i;
+        let end = at + pat.len();
+        from = end;
+        let line_start = at == 0 || src.as_bytes()[at - 1] == b'\n';
+        let next = src[end..].chars().next();
+        if !line_start || !next.is_some_and(char::is_whitespace) {
+            continue;
+        }
+        if src[end..].trim_start().starts_with(": ") {
+            return false;
+        }
+        src.insert_str(end, &format!(" : {ty}"));
+        return true;
+    }
+    false
+}
+
+/// Writes each public std def's type into `std-src/` (C6 spec §6), skipping those already
+/// annotated or listed in UNANNOTATED. Regenerate `std/` afterwards (ALANG_STD_REGEN=1).
+#[test]
+#[ignore]
+fn annotate_std_sources() {
+    if std::env::var("ALANG_STD_ANNOTATE").as_deref() != Ok("1") {
+        eprintln!("set ALANG_STD_ANNOTATE=1 to annotate std-src/");
+        return;
+    }
+    let (cb, _) = big_stack(build_std);
+    let src = dir("std-src");
+    // (namespace, path, text) of every module.
+    let mut modules: Vec<(String, PathBuf, String)> = std::fs::read_dir(&src)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "al"))
+        .map(|p| {
+            let text = std::fs::read_to_string(&p).unwrap();
+            let ns = text
+                .lines()
+                .find_map(|l| l.strip_prefix("(namespace "))
+                .and_then(|l| l.strip_suffix(')'))
+                .unwrap_or_else(|| panic!("{}: no (namespace …)", p.display()))
+                .to_string();
+            (ns, p, text)
+        })
+        .collect();
+    let mut annotated = 0;
+    let mut from_scheme = Vec::new();
+    let mut with_div_defs = Vec::new();
+    for item in cb.ls("std.").unwrap() {
+        let name = &item.name;
+        if item.kind != Kind::Term
+            || name.split('.').any(|s| s == "internal")
+            || UNANNOTATED.iter().any(|(n, _)| format!("std.{n}") == *name)
+        {
+            continue;
+        }
+        let stored = cb.stored_source(Kind::Term, name).unwrap().unwrap();
+        if has_annotation(&stored) {
+            continue;
+        }
+        let (ty, from_spec) = annotation_for(&cb, name);
+        if cb.stored_source(Kind::Assumption, name).unwrap().is_some() {
+            with_div_defs.push(name.clone());
+        }
+        let text = annotation_text(&cb.annotated_source(name, &ty).unwrap());
+        let (ns, path, module) = modules
+            .iter_mut()
+            .filter(|(ns, _, _)| name.starts_with(&format!("{ns}.")))
+            .max_by_key(|(ns, _, _)| ns.len())
+            .unwrap_or_else(|| panic!("`{name}`: no module"));
+        let short = &name[ns.len() + 1..];
+        assert!(
+            insert_annotation(module, short, &text),
+            "`{name}`: no unannotated `(def {short}` in {}",
+            path.display()
+        );
+        if !from_spec {
+            from_scheme.push(name.clone());
+        }
+        annotated += 1;
+    }
+    for (_, path, text) in &modules {
+        std::fs::write(path, text).unwrap();
+    }
+    eprintln!(
+        "annotated {annotated} defs; from the stored scheme (no spec): {from_scheme:?}; \
+         assumed total, with div: {with_div_defs:?}"
+    );
+}
+
 /// What differs between the bundle `std-src/` builds and the embedded one: the names whose
 /// sources or note sets differ (or exist on one side only), and both manifests.
 fn bundle_diff(built: &Bundle, embedded: &Bundle) -> String {
@@ -620,7 +826,7 @@ fn the_version_is_the_manifests() {
         .stored_source(Kind::Term, "lib.std.version")
         .unwrap()
         .unwrap();
-    assert_eq!(src, format!("(def lib.std.version \"{v}\")"));
+    assert_eq!(src, format!("(def lib.std.version : String \"{v}\")"));
 }
 
 /// L1 makes Map and Set opaque, which changes std's API (A11).

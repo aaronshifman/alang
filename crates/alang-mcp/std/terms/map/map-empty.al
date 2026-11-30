@@ -1,2 +1,2 @@
 (namespace map)
-(def map-empty (MapLeaf))
+(def map-empty : (forall (k v) (Map k v)) (MapLeaf))

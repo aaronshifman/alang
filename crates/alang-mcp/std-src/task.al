@@ -162,7 +162,7 @@
     ((Some y) (any (fn (z) (eq z y)) (Cons x xs)))
     ((None) false))))
   (prop example (fn () (eq (first-of (Cons (fn () 4) (Nil))) (Some 4)))))
-(def first-of (fn (ts) (internal.race-all ts)))
+(def first-of : (forall (a e) (-> (List (-> Unit (! e a))) (! [exn async | e] (Option a)))) (fn (ts) (internal.race-all ts)))
 
 ; How long the shortest-wins law makes the thunk for (Pair i y) of k sleep: (abs y mod 50) * k
 ; + i, so no two of the k thunks sleep the same time.

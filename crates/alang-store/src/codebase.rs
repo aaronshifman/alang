@@ -3193,6 +3193,20 @@ impl Codebase {
         })
     }
 
+    /// How export would print NAME's stored def with annotation `ann` (C6 spec §6): the stored
+    /// form with `DefDecl.ann` set, through `display_source`. `ann` uses full names, as stored
+    /// forms and `Item.type_text` do; the printed text shortens them as `view` does.
+    pub fn annotated_source(&self, name: &str, ann: &SType) -> Result<String, Diagnostic> {
+        let view = load_view(&self.conn, &[])?;
+        let scope = Scope::from_env(&view.env);
+        let mut form = stored_form(&self.conn, Kind::Term, name)?;
+        match &mut form {
+            TopLevel::Def(d) => d.ann = Some(ann.clone()),
+            _ => return Err(internal(format!("`{name}` is not a definition"))),
+        }
+        Ok(display_source(&scope, name, &Form::Top(form)))
+    }
+
     /// The member `name` of `kind` points at now, if it is a current name. A spec row is
     /// named `target/prop`; an assumption by its term's name.
     pub fn current_member(&self, kind: Kind, name: &str) -> Result<Option<MemberRef>, Diagnostic> {

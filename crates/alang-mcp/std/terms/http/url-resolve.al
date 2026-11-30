@@ -1,2 +1,2 @@
 (namespace http)
-(def url-resolve (fn (base ref) (resolve-from base (before ref "#"))))
+(def url-resolve : (-> Url String (! [exn] (Result Url HttpError))) (fn (base ref) (resolve-from base (before ref "#"))))

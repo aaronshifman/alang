@@ -663,6 +663,16 @@ pub(crate) fn dependencies(conn: &Connection, from: MemberRef) -> DbResult<Vec<M
     )
 }
 
+/// What the members of group `hash` refer to, together: their own group included, when its
+/// members refer to each other.
+pub(crate) fn group_dependencies(conn: &Connection, hash: &Hash) -> DbResult<Vec<MemberRef>> {
+    refs(
+        conn,
+        "SELECT DISTINCT to_hash, to_idx FROM deps WHERE from_hash = ?1 ORDER BY to_hash, to_idx",
+        params![&hash.0[..]],
+    )
+}
+
 pub(crate) fn set_todo(conn: &Connection, kind: Kind, name: &str, reason: &str) -> DbResult<()> {
     conn.execute(
         "INSERT INTO todo (kind, name, reason) VALUES (?1, ?2, ?3)

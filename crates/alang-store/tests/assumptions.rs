@@ -591,3 +591,61 @@ fn a_caller_that_still_fails_after_reaffirming_stays_with_a_fresh_reason() {
     assert_eq!(member(&c, "pinned"), pinned);
     assert!(c.assumptions().unwrap().iter().all(|a| !a.stale));
 }
+
+#[test]
+fn reaffirming_reaches_callers_stuck_behind_mutual_recursion() {
+    // `ev` and `od` are one group; only `ev` calls `down`. Each has an annotated caller stuck in
+    // todo, so whichever the walk meets first, the other is reached through the group.
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(data Nat (Z) (S Nat))\n\
+         (def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n\
+         (assume-total down)\n\
+         (def ev (fn (n) (match n ((Z) (down 0)) ((S m) (od m)))))\n\
+         (def od (fn (n) (match n ((Z) 1) ((S m) (ev m)))))\n\
+         (def via-ev : (-> Nat (! [] Int)) (fn (n) (ev n)))\n\
+         (def via-od : (-> Nat (! [] Int)) (fn (n) (od n)))",
+    )
+    .unwrap();
+    assert_eq!(ty(&c, "od"), "(-> Nat Int)");
+    c.update("down", MUTANT).unwrap();
+    assert!(todo_reason(&c, "via-ev").is_some());
+    assert!(todo_reason(&c, "via-od").is_some());
+    c.update("down", "(assume-total down)").unwrap();
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo());
+    assert_eq!(ty(&c, "od"), "(-> Nat Int)");
+}
+
+#[test]
+fn a_batch_reaffirming_two_claims_leaves_neither_stale() {
+    // `b` is assumed too, and stuck on `down`'s old version: the batch's re-check moves it, and
+    // its claim is stored again for the new version.
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n\
+         (assume-total down)\n\
+         (def b : (-> Int (! [] Int)) (fn (n) (+ 1 (down n))))\n\
+         (assume-total b)",
+    )
+    .unwrap();
+    c.update("down", MUTANT).unwrap();
+    assert!(todo_reason(&c, "b").is_some(), "{:?}", c.todo());
+    let b = member(&c, "b");
+    c.define("(assume-total down)\n(assume-total b)").unwrap();
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo());
+    assert!(c.assumptions().unwrap().iter().all(|a| !a.stale));
+    assert_ne!(member(&c, "b"), b);
+    assert_eq!(ty(&c, "b"), "(-> Int Int)");
+}
+
+#[test]
+fn reaffirming_leaves_todo_entries_that_do_not_reach_the_term_alone() {
+    let mut c = pinned_in_todo();
+    c.define("(def y (fn () 1))\n(def x (fn () (+ 1 (y))))")
+        .unwrap();
+    c.update("y", "(def y (fn () true))").unwrap();
+    let before = todo_reason(&c, "x").expect("x goes to todo");
+    c.update("down", "(assume-total down)").unwrap();
+    assert_eq!(todo_reason(&c, "x"), Some(before));
+    assert!(todo_reason(&c, "pinned").is_none());
+}

@@ -1113,7 +1113,7 @@ pub(crate) fn propagate_reviving(
     for (o, n) in renames {
         map.entry(*o).or_insert(*n);
     }
-    propagate_from(conn, revive, true, work, map, moved, todo, cap, frozen)
+    propagate_from(conn, revive, work, map, moved, todo, cap, frozen)
 }
 
 /// A kind and names bound to one group of that kind, re-checked together.
@@ -1132,7 +1132,6 @@ pub(crate) fn recheck_dependents(
     propagate_from(
         conn,
         Vec::new(),
-        true,
         work,
         HashMap::new(),
         moved,
@@ -1145,7 +1144,8 @@ pub(crate) fn recheck_dependents(
 /// Re-checks the groups `groups` (each a kind and the names bound to one group), then the
 /// dependents of whatever they move, as `propagate` does. A group that checks with its type
 /// unchanged leaves todo; one that fails, or whose type changes, goes to todo with a fresh
-/// reason. Names under a mount are never re-checked.
+/// reason, except that one still naming something unbound keeps the reason it has (as in
+/// `propagate_reviving`: `lib.removed` says more). Names under a mount are never re-checked.
 pub(crate) fn recheck_groups(
     conn: &Connection,
     groups: Vec<Group>,
@@ -1163,7 +1163,6 @@ pub(crate) fn recheck_groups(
     propagate_from(
         conn,
         groups,
-        false,
         VecDeque::new(),
         HashMap::new(),
         moved,
@@ -1175,13 +1174,11 @@ pub(crate) fn recheck_groups(
 
 /// `propagate` from the groups `revive` (see `propagate_reviving`), then a work list of
 /// `(member, whether only its dependents in todo are re-checked)`, with `map` from old members
-/// to the new members that replace them. With `keep_unknown`, a group of `revive` that still
-/// names something unbound keeps its todo entry as it is; otherwise its reason is replaced.
+/// to the new members that replace them.
 #[allow(clippy::too_many_arguments)]
 fn propagate_from(
     conn: &Connection,
     revive: Vec<Group>,
-    keep_unknown: bool,
     mut work: VecDeque<(MemberRef, bool)>,
     mut map: HashMap<MemberRef, MemberRef>,
     moved: &mut Vec<Moved>,
@@ -1321,10 +1318,7 @@ fn propagate_from(
                     }
                     // A revived user that still names something unbound (another removed name)
                     // keeps the reason it has.
-                    if reviving
-                        && keep_unknown
-                        && ds.iter().any(|d| d.code.starts_with("resolve.unknown_"))
-                    {
+                    if reviving && ds.iter().any(|d| d.code.starts_with("resolve.unknown_")) {
                         continue;
                     }
                     add_todo(conn, todo, kind, &group_names, &describe(&ds))?;
@@ -2210,8 +2204,14 @@ impl Codebase {
         // the moved terms' dependents re-checked, until nothing of the batch moves.
         let mut seeds = assumed_terms.clone();
         let mut rounds = 0;
+        // The batch's names in todo that reach an old version of an assumed term are re-checked
+        // each round too (see `recheck_stuck`): moving one of the batch's own terms is then
+        // caught below like a move of `recheck_dependents`.
+        let assumed_names: Vec<String> = assumes.iter().map(|a| a.name.clone()).collect();
         while !seeds.is_empty() {
             recheck_dependents(&tx, &seeds, &mut moved, &mut todo).map_err(one)?;
+            crate::assume::recheck_stuck(&tx, &assumed_names, &mut moved, &mut todo)
+                .map_err(one)?;
             seeds.clear();
             for (i, a) in assumes.iter().enumerate() {
                 let now = get_name(&tx, Kind::Term, &a.name).map_err(one)?;
@@ -2235,9 +2235,6 @@ impl Codebase {
                     "the batch's assumptions kept moving their terms",
                 )));
             }
-        }
-        for a in &assumes {
-            crate::assume::recheck_stuck(&tx, &a.name, &mut moved, &mut todo).map_err(one)?;
         }
         if !props.is_empty() {
             let view = load_view(&tx, &[]).map_err(one)?;

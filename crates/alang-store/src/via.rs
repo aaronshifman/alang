@@ -694,3 +694,76 @@ impl Codebase {
             .collect())
     }
 }
+
+/// Whether the definition `def` can serve the data member `data` as its `role` function: its
+/// argument (canonical-via) or its result (generate-via) is exactly that type.
+fn serves(def: &crate::hir::HDef, data: MemberRef, role: ViaRole) -> bool {
+    use crate::hir::{HTy, TyRef};
+    let HTy::Fun(arg, _, res) = &def.scheme.ty else {
+        return false;
+    };
+    let t = match role {
+        ViaRole::Canonical => arg,
+        ViaRole::Generate => res,
+    };
+    matches!(
+        t.as_ref(),
+        HTy::Con(TyRef::Data { group, index }, _) if *group == data.hash && *index == data.idx
+    )
+}
+
+impl Codebase {
+    /// The member that is the `role` function of the data member `data`, whose option names
+    /// it `name` (in full): the one bound to `name` when it serves `data`, as it does for a
+    /// current type; otherwise the newest member ever bound to `name` (or stored under it) that
+    /// does. An old version of a type, still used by code in todo, keeps its own via functions
+    /// this way, as the rest of that code keeps its old meaning. `None` when no member does.
+    pub fn via_member_for(
+        &self,
+        name: &str,
+        data: MemberRef,
+        role: ViaRole,
+    ) -> Result<Option<MemberRef>, Diagnostic> {
+        let fits = |m: MemberRef| -> DbResult<bool> {
+            Ok(crate::view::load_term_group(&self.conn, m.hash)?
+                .get(m.idx as usize)
+                .is_some_and(|d| serves(d, data, role)))
+        };
+        if let Some(m) = get_name(&self.conn, Kind::Term, name)?
+            && fits(m)?
+        {
+            return Ok(Some(m));
+        }
+        // The fallback for stale code only: the log has no index on names, and members none on
+        // display names, so each is scanned once.
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT new_hash, new_idx FROM name_log WHERE kind = 'term' AND name = ?1 \
+                 AND new_hash IS NOT NULL ORDER BY seq DESC",
+            )
+            .map_err(internal)?;
+        let logged: Vec<MemberRef> = st
+            .query_map([name], |r| crate::db::member_at(r, 0))
+            .and_then(|rows| rows.collect())
+            .map_err(internal)?;
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT hash, idx FROM members WHERE kind = 'term' AND display_name = ?1 \
+                 ORDER BY rowid DESC",
+            )
+            .map_err(internal)?;
+        let stored: Vec<MemberRef> = st
+            .query_map([name], |r| crate::db::member_at(r, 0))
+            .and_then(|rows| rows.collect())
+            .map_err(internal)?;
+        let mut seen = HashSet::new();
+        for m in logged.into_iter().chain(stored) {
+            if seen.insert(m) && fits(m)? {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
+}

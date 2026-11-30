@@ -178,3 +178,81 @@ fn a_view_may_hold_another_canonical_type_that_holds_a_function() {
         "\"(cb-of 3)\""
     );
 }
+
+/// Code in todo that still holds an old version of a canonical type keeps that version's
+/// canonical function: `h` is stale after `T` loses `B`, and the current `t-id` takes the new
+/// `T`, whose constructors are numbered differently.
+#[test]
+fn an_old_version_of_a_type_keeps_its_own_canonical_function() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def t-id (fn (t) (match t ((A n) n) (_ 0))))
+(data T (canonical-via t-id) (A Int) (B))
+(def h (fn (x) (Pair (show (A x)) (eq (B) (A x)))))",
+    )
+    .unwrap();
+    let cfg = Config {
+        check_leaks: true,
+        ..Config::default()
+    };
+    let run = |c: &Codebase, e: &str| match eval(c, e, &cfg) {
+        Ok(Evaluated {
+            outcome: EvalOutcome::Value(v),
+            ..
+        }) => v,
+        other => panic!("{e}: {other:?}"),
+    };
+    assert_eq!(run(&c, "(h 5)"), "(Pair \"5\" false)");
+    let u = c
+        .update("T", "(data T (canonical-via t-id) (E) (A Int))")
+        .unwrap();
+    assert!(u.todo.iter().any(|t| t.name == "h"), "{u:?}");
+    assert_eq!(run(&c, "(h 5)"), "(Pair \"5\" false)");
+    // Current code sees the new type through the current t-id.
+    c.define("(def h2 (fn (x) (Pair (show (A x)) (eq (E) (A x)))))")
+        .unwrap();
+    assert_eq!(run(&c, "(h2 0)"), "(Pair \"0\" true)");
+    assert_eq!(run(&c, "(h2 5)"), "(Pair \"5\" false)");
+}
+
+/// An update that would close a canonical cycle sends T's view to todo (its type did not
+/// move): T keeps its old view, which returns the old U, so comparing either type ends.
+#[test]
+fn a_view_left_in_todo_by_a_would_be_cycle_still_ends() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def t-u (fn (t) (match t ((T n) (U n)))))
+(data T (canonical-via t-u) (T Int))
+(data U (U Int))
+(def u-t (fn (u) (match u ((U n) (T n)))))",
+    )
+    .unwrap();
+    let u = c
+        .update("U", "(data U (canonical-via u-t) (U Int))")
+        .unwrap();
+    assert!(u.todo.iter().any(|t| t.name == "t-u"), "{u:?}");
+    let cfg = Config {
+        check_leaks: true,
+        max_steps: 100_000,
+        ..Config::default()
+    };
+    for (e, want) in [
+        (
+            "(Pair (eq (U 1) (U 1)) (eq (U 1) (U 2)))",
+            "(Pair true false)",
+        ),
+        (
+            "(Pair (eq (T 1) (T 1)) (compare (T 1) (T 2)))",
+            "(Pair true -1)",
+        ),
+        ("(show (Pair (U 1) (T 2)))", "\"(Pair (U 1) (U 2))\""),
+    ] {
+        match eval(&c, e, &cfg) {
+            Ok(Evaluated {
+                outcome: EvalOutcome::Value(v),
+                ..
+            }) => assert_eq!(v, want, "{e}"),
+            other => panic!("{e}: {other:?}"),
+        }
+    }
+}

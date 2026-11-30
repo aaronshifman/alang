@@ -20,6 +20,17 @@ pub trait Source {
     /// The member a current definition name is bound to, if any: how a data type's via
     /// functions, which its hash names only by name, are found (A1.2).
     fn term_member(&self, name: &str) -> Result<Option<(Hash, u32)>, Diagnostic>;
+    /// The member that serves the data member `data` as its canonical-via function, which its
+    /// option names `name` (in full): for an old version of a type, the old function that
+    /// takes that version. By default, the current binding.
+    fn canonical_member(
+        &self,
+        name: &str,
+        data: (Hash, u32),
+    ) -> Result<Option<(Hash, u32)>, Diagnostic> {
+        let _ = data;
+        self.term_member(name)
+    }
 }
 
 impl Source for Codebase {
@@ -46,6 +57,20 @@ impl Source for Codebase {
     fn term_member(&self, name: &str) -> Result<Option<(Hash, u32)>, Diagnostic> {
         Ok(self
             .current_member(alang_store::Kind::Term, name)?
+            .map(|m| (m.hash, m.idx)))
+    }
+
+    fn canonical_member(
+        &self,
+        name: &str,
+        data: (Hash, u32),
+    ) -> Result<Option<(Hash, u32)>, Diagnostic> {
+        let data = alang_store::MemberRef {
+            hash: data.0,
+            idx: data.1,
+        };
+        Ok(self
+            .via_member_for(name, data, alang_store::ViaRole::Canonical)?
             .map(|m| (m.hash, m.idx)))
     }
 }
@@ -108,7 +133,7 @@ impl Collected {
             let name = src.data_name(&h, i)?;
             self.data_names.insert((h, i), name.clone());
             if let Some(rel) = canonical_via {
-                let g = via_member(src, &name, &rel)?;
+                let g = via_member(src, (h, i), &name, &rel)?;
                 self.canonical.insert(
                     (h, i),
                     Canonical {
@@ -182,10 +207,20 @@ pub fn collect(src: &dyn Source, entry: &HDef) -> Result<Collected, Diagnostic> 
     Ok(c)
 }
 
-/// The member a via function's name, relative to the namespace of the type `data`, is bound
-/// to (A1.2: the type's hash records only the name).
-fn via_member(src: &dyn Source, data: &str, rel: &str) -> Result<(Hash, u32), Diagnostic> {
+/// The canonical-via function of the data member `m`, known as `data`, whose option names it
+/// `rel` relative to the type's namespace (A1.2: the type's hash records only the name): the
+/// member of that name that takes `m`, so an old version of a type (`T#hash`, in code in todo)
+/// keeps its old function. Failing that, the name's current binding.
+fn via_member(
+    src: &dyn Source,
+    m: (Hash, u32),
+    data: &str,
+    rel: &str,
+) -> Result<(Hash, u32), Diagnostic> {
     let full = qualify(namespace_of(data), rel);
+    if let Some(g) = src.canonical_member(&full, m)? {
+        return Ok(g);
+    }
     src.term_member(&full)?.ok_or_else(|| {
         Diagnostic::new(
             "lower.via_unbound",

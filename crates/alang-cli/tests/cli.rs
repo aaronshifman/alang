@@ -2456,6 +2456,63 @@ fn native_agrees_with_eval(tag: &str, src: &str) -> Option<String> {
     Some(native)
 }
 
+/// Code in todo that still holds an old version of a canonical type runs natively with that
+/// version's canonical function, as under eval: `main` and `h` are stale after `T` changes, and
+/// the current `t-id` takes the new `T`, whose constructors are numbered differently.
+#[test]
+fn an_old_version_of_a_type_keeps_its_canonical_function_natively() {
+    if alang_llvm::find_clang().is_none() {
+        eprintln!("warning: clang not found; skipping stale-canonical");
+        return;
+    }
+    let dir = temp_dir("stale-canonical");
+    let db = dir.join("code.db");
+    {
+        let mut cb = alang_store::Codebase::open(&db).unwrap();
+        cb.define(
+            "(def t-id (fn (t) (match t ((A n) n) (_ 0))))
+(data T (canonical-via t-id) (A Int) (B))
+(def h (fn (x) (Pair (show (A x)) (eq (B) (A x)))))
+(def main (fn () (println (show (h 5)))))",
+        )
+        .unwrap();
+        let u = cb
+            .update("T", "(data T (canonical-via t-id) (E) (A Int))")
+            .unwrap();
+        assert!(u.todo.iter().any(|t| t.name == "h"), "{u:?}");
+    }
+    let db = db.to_string_lossy().into_owned();
+    let out = dir.join("prog");
+    let o = alang(&[
+        "build",
+        "--codebase",
+        &db,
+        "--main",
+        "main",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let run = Command::new(&out)
+        .env("ALANG_CHECK_LEAKS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "stderr: {}", stderr(&run));
+    assert_eq!(stdout(&run), "(Pair \"5\" false)\n");
+    let o = Command::new(ALANG)
+        .args(["eval", "--codebase", &db, "(main unit)"])
+        .env("ALANG_CHECK_LEAKS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout(&o),
+        "(Pair \"5\" false)\nunit : Unit\n",
+        "{}",
+        stderr(&o)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A canonical map (a search tree seen through its in-order bindings, L1 A6) built in two
 /// orders is one value to eq, compare and hash, natively as under eval, and shows as
 /// `(f c)` (A7). Self-contained, so it runs before std's Map is canonical (Task 12).

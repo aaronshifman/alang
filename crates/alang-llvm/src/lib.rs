@@ -11,7 +11,7 @@ use alang_store::Codebase;
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
 use alang_types::{check_expr, type_text, user_spine_labels};
 
-pub use driver::{RUNTIME_C, compile, compile_with, find_clang};
+pub use driver::{RUNTIME_C, TLS_LIB, compile, compile_with, find_clang};
 pub use emit::{FIRST_RESERVED_TAG, const_word, emit};
 
 #[derive(Debug, Clone)]

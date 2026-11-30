@@ -15,6 +15,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, Error};
 
+#[cfg(feature = "capi")]
+pub mod capi;
 mod der;
 mod verify;
 
@@ -50,6 +52,16 @@ impl TlsFail {
         match self {
             TlsFail::BadCert(m) | TlsFail::NameMismatch(m) | TlsFail::Handshake(m) => m,
             TlsFail::Expired | TlsFail::UntrustedRoot => "",
+        }
+    }
+
+    /// The message for a failure after the handshake, what follows `tls: ` in
+    /// `(NetOther "tls: …")` (A6). The interpreter and the C ABI's kind 6 both use it.
+    pub fn late_text(&self) -> &str {
+        match self {
+            TlsFail::Expired => "certificate expired",
+            TlsFail::UntrustedRoot => "untrusted root",
+            f => f.text(),
         }
     }
 }

@@ -62,12 +62,9 @@ fn flush(s: &socket2::Socket, c: &mut Client) -> Result<bool, NetErr> {
 
 /// A failure after the handshake (plan A6): `(NetOther "tls: TEXT")`, every time.
 fn after_handshake(c: &Client) -> NetErr {
-    let text = match c.failure() {
-        Some(TlsFail::Expired) => "certificate expired",
-        Some(TlsFail::UntrustedRoot) => "untrusted root",
-        Some(f) => f.text(),
-        None => "the connection failed",
-    };
+    let text = c
+        .failure()
+        .map_or("the connection failed", TlsFail::late_text);
     NetErr::Other(format!("tls: {text}"))
 }
 

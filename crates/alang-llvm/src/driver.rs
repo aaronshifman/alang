@@ -9,6 +9,17 @@ use alang_syntax::Diagnostic;
 /// The C runtime, compiled into every binary.
 pub const RUNTIME_C: &str = include_str!("../runtime.c");
 
+/// alang-tls's C ABI as a static library for the host (N6 plan A9, built by build.rs), linked
+/// only into programs that use TLS (`uses_tls`).
+pub const TLS_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libalang_tls.a"));
+
+/// The module calls a TLS builtin (plan A10). `emit` declares every prim, so a `declare` line
+/// doesn't count.
+pub(crate) fn uses_tls(ll: &str) -> bool {
+    ll.lines()
+        .any(|l| !l.starts_with("declare") && l.contains("@rt_p_tls_"))
+}
+
 /// The clang to build with: the `ALANG_CLANG` environment variable when it is set (the path to a
 /// clang binary; `None` if no file is there, without falling back to `PATH`), otherwise the
 /// first `clang` on `PATH`.
@@ -55,6 +66,11 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
     };
     // C4: alang frames unwind through runtime C frames (spec 6.2, plan B1).
     flags.extend(["-fexceptions".into(), "-funwind-tables".into()]);
+    // N6 A10: TLS's half of the runtime is compiled only when the program uses it.
+    let tls = uses_tls(ll);
+    if tls {
+        flags.push("-DALANG_TLS".into());
+    }
     let clang = find_clang().ok_or_else(|| {
         Diagnostic::new(
             "build.no_clang",
@@ -79,6 +95,27 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
             .hint("check that clang is installed and runnable, or set ALANG_CLANG")
         })
     };
+    // The archive and its link flags (A10). Dead stripping keeps only the parts used.
+    let mut link: Vec<String> = Vec::new();
+    if tls {
+        let lib = dir.0.join("libalang_tls.a");
+        std::fs::write(&lib, TLS_LIB).map_err(io)?;
+        link.push(lib.display().to_string());
+        if cfg!(target_os = "macos") {
+            link.extend(
+                [
+                    "-framework",
+                    "Security",
+                    "-framework",
+                    "CoreFoundation",
+                    "-Wl,-dead_strip",
+                ]
+                .map(String::from),
+            );
+        } else {
+            link.extend(["-Wl,--gc-sections", "-lpthread", "-lm", "-ldl"].map(String::from));
+        }
+    }
     let runtime = match cached_runtime(&clang, &flags, &invoke)? {
         Some(obj) => obj,
         None => {
@@ -94,6 +131,7 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
                 .arg("-w")
                 .arg(dir.0.join("app.ll"))
                 .arg(&runtime)
+                .args(&link)
                 .arg("-o")
                 .arg(out)
                 .args(extra),
@@ -213,4 +251,19 @@ fn cached_runtime(
         return Ok(None);
     }
     Ok(Some(obj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_tls;
+
+    #[test]
+    fn uses_tls_ignores_declarations() {
+        let declared = "declare i64 @rt_p_tls_connect(i32, i64, i64, i64)\ndefine i64 @main() {\n  ret i64 0\n}\n";
+        assert!(!uses_tls(declared));
+        let called = format!(
+            "{declared}define i64 @f() {{\n  %r = call i64 @rt_p_tls_connect(i32 1, i64 0, i64 0, i64 0)\n  ret i64 %r\n}}\n"
+        );
+        assert!(uses_tls(&called));
+    }
 }

@@ -151,7 +151,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("sleep", "(-> Int (! [exn async] Unit))"),
     ("now-ms", "(-> Unit (! [async] Int))"),
     ("wall-ms", "(-> Unit (! [io] Int))"),
-    // 63 bits of OS entropy (B1), to seed a generator; io, so properties and splices can't.
+    // 63 bits of OS entropy (B1), to seed std.random; io, so properties and splices can't.
     ("random-seed", "(-> Unit (! [io] Int))"),
     // Networking (N4). Sockets close when their last reference is dropped; tcp-close and
     // listener-close close early. Hosts are names or IP literals; a port outside 0..=65535

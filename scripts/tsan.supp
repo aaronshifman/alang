@@ -3,25 +3,29 @@
 # libalang_tls.a (alang-tls, rustls, ring) is linked into sanitized builds uninstrumented. Its
 # state shared between connections is synchronised inside that Rust code, by std's Mutex (futex
 # atomics) and Arc's atomic reference counts, which TSan can't see; it does see the memcpy, bcmp,
-# malloc and free that code makes, through its interceptors. It then reports false races between
-# two connections' handshakes (tls_stress, 32 tasks, under 8 workers), on:
-#   - alang-tls's config cache (plan A17), keyed by the CA PEM: one task's lookup compares a key
-#     that another task's insert copied, both under the cache's Mutex (alang_tls_new);
-#   - rustls's client session cache, shared by every connection made with one ClientConfig: a
-#     ticket and certificate chain stored by one connection (ClientSessionCommon::new) are copied
-#     by the next one's handshake (emit_client_hello_for_retry; Vec<CertificateDer>::clone in
-#     tls-connect's feed), under the cache's Mutex, and freed by whichever drops the last Arc.
-# The runtime hands a connection's handle to alang_tls_* only under that socket's s->lock, which
-# TSan does see; the one exception, tls-connect's feed with the lock released (plan A18), reaches
-# a handle that only its connecting frame holds.
+# malloc and free that code makes, through its interceptors. tls_stress (32 tasks, 8 workers)
+# then gets false races between two connections' handshakes on two caches, suppressed below.
 #
-# These are `race:` entries, not `called_from_lib:` ones: the archive is linked into the program,
-# not loaded as a shared library, so there is no library name to match. A report is suppressed
-# when a frame of either access matches:
-#   - the C ABI's exported functions (their frames carry no object file name);
-race:alang_tls_
-#   - any other Rust frame, which the symbolizer names by its codegen unit's object file
-#     (alang_tls-….rcgu.o, rustls-….rcgu.o, …);
-race:*.rcgu.o
-#   - ring's C and assembly, also uninstrumented.
-race:ring_core_
+# The runtime reaches a connection's handle only under its socket's s->lock, which TSan does see
+# (sanitized builds check it in runtime.c's TLS(s)); the one exception, tls-connect's feed with
+# the lock released (plan A18), reaches a handle that only its connecting frame holds.
+#
+# Uninstrumented code has no frames in TSan's stacks: a report shows the interceptor, then the
+# Rust function that called it, then the instrumented callers. So the C ABI's entry points
+# (alang_tls_feed, alang_tls_free, ...) never appear unless they call an interceptor themselves,
+# and the entries name the Rust callers instead. A report is suppressed when a frame of either
+# access matches, so these cover only reports with a session-cache or config-cache access on one
+# side; races through tls-read, -write, -close, -info, take and sent stay visible. They are
+# `race:` entries, not `called_from_lib:` ones: the archive is linked into the program, not
+# loaded as a library. 20 of 20 tls_stress runs were clean with exactly these.
+#
+# alang-tls's config cache (plan A17), keyed by the CA PEM: a lookup compares a key another
+# task's insert copied, both under the cache's Mutex (inlined into alang_tls_new).
+race:alang_tls_new
+# rustls's client session cache, shared by every connection made with one ClientConfig: a ticket
+# and certificate chain stored by one connection are copied by the next one's ClientHello and
+# freed by whichever drops the last Arc, under the cache's Mutex.
+race:rustls::msgs::persist::ClientSessionCommon
+race:rustls::client::hs::emit_client_hello_for_retry
+race:alloc::sync::Arc<rustls::msgs::base::PayloadU16>
+race:alloc::vec::Vec<rustls_pki_types::CertificateDer>

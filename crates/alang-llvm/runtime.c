@@ -4475,7 +4475,19 @@ enum { TLS_WANTS_HANDSHAKE = 4 };
 #define TLS_RECORD 18432
 #define TLS_SCRATCH 16384
 
+#if defined(ALANG_TSAN) || defined(ALANG_ASAN)
+/* Sanitized builds check that a connection's handle is reached only under its socket's lock
+ * (held, at least: the spinlock records no owner), which is what lets TSan see every hand-off
+ * (plan A10; scripts/tsan.supp). tls_pump's unlocked feed takes the handle before unlocking. */
+static AlangTls *tls_locked(SockO *s) {
+    if (!atomic_load_explicit(&s->lock.v, memory_order_relaxed))
+        INTERNAL(-1, "a TLS handle was used without its socket's lock");
+    return (AlangTls *)s->tls;
+}
+#define TLS(s) tls_locked(s)
+#else
 #define TLS(s) ((AlangTls *)(s)->tls)
+#endif
 
 /* Sends what alang-tls has for the wire. 0: all sent; EAGAIN: the socket is full; or an errno. */
 static int tls_flush(SockO *s) {
@@ -4502,8 +4514,9 @@ static int tls_pump(SockO *s, unsigned char *buf, size_t cap, int *eof, int unlo
         ssize_t r = recv(s->fd, buf, cap, 0);
         if (r >= 0) {
             *eof = r == 0;
+            AlangTls *h = TLS(s);
             if (unlocked) unlock(&s->lock);
-            int k = alang_tls_feed(TLS(s), buf, (size_t)r);
+            int k = alang_tls_feed(h, buf, (size_t)r);
             if (unlocked) lock(&s->lock);
             return k ? -k : 0;
         }

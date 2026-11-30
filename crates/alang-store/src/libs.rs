@@ -15,8 +15,8 @@ use crate::hash::Hash;
 use crate::notes::NoteSet;
 use crate::props::{spec_form, spec_target, stored_prop_form};
 use crate::resolve::{
-    NameKind, Resolver, Scope, batch_opaque, binder_names, display_source, qualify_binders,
-    read_back, relativize,
+    NameKind, Resolver, Scope, batch_opaque, binder_names, display_source,
+    qualify_binders_reserving, read_back, relativize,
 };
 use crate::view::load_view;
 use crate::walk::{Site, map_form};
@@ -1204,11 +1204,14 @@ fn check_mount(conn: &Connection, mount: &str) -> Result<(), Diagnostic> {
 /// Parses the bundle's sources and resolves them in isolation (plan D6): against the bundle's
 /// own names and the names already under `mount` (its dependencies), relative to `mount`, plus
 /// builtins and prelude names. Then every library name, binders included, gets the `mount.`
-/// prefix.
+/// prefix. Unless `reserve`, a name ending in a built-in's is kept (`resolve::reserved` is
+/// skipped): for migrate's re-install of an image's own library (`install_trusted`), whose names
+/// were legal when it was written. A library's own code then reaches its definition, as before.
 fn isolated_forms(
     conn: &Connection,
     mount: &str,
     b: &Bundle,
+    reserve: bool,
 ) -> Result<Vec<Form>, Vec<Diagnostic>> {
     let mut batches = Vec::new();
     let mut errs = Vec::new();
@@ -1216,7 +1219,7 @@ fn isolated_forms(
         match alang_syntax::parse_batch(&s.source) {
             Ok(batch) => {
                 let ns = batch.directives.namespace.clone().unwrap_or_default();
-                match qualify_binders(&ns, batch.forms) {
+                match qualify_binders_reserving(&ns, batch.forms, reserve) {
                     Ok(forms) => batches.push((batch.directives, forms)),
                     Err(ds) => errs.extend(ds),
                 }
@@ -1275,7 +1278,7 @@ fn isolated_forms(
                 Site::Local => return Ok(n.to_string()),
                 Site::DefBinder | Site::DataBinder | Site::CtorBinder(_) | Site::OpBinder(_) => {
                     let full = prefix(n);
-                    if new_name {
+                    if new_name && reserve {
                         let what = match site {
                             Site::DataBinder => "type",
                             Site::CtorBinder(_) => "constructor",
@@ -1344,7 +1347,8 @@ impl Codebase {
     }
 
     /// `install` without its own savepoint: the caller's covers it, and must roll back on `Err`.
-    /// With `trust`, the manifest's state is not checked, here or in the dependencies.
+    /// With `trust` (migrate's re-install of an image's own library), the manifest's state is not
+    /// checked and a name ending in a built-in's is kept, here and in the dependencies.
     pub(crate) fn install_at(
         &mut self,
         b: &Bundle,
@@ -1359,7 +1363,7 @@ impl Codebase {
         for (key, dep) in &b.deps {
             nested.extend(self.install_at(dep, &format!("{mount}.lib.{key}"), source, trust)?);
         }
-        let forms = isolated_forms(&self.conn, mount, b)?;
+        let forms = isolated_forms(&self.conn, mount, b, !trust)?;
         if !forms.is_empty() {
             self.define_or_split(forms)?;
         }

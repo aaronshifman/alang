@@ -63,7 +63,8 @@ with their functions. Since 0.7.0, `std.net`'s readers and `write-string` take a
 Conn as `(NetPlain c)`), `write-string` takes the text first, `client-with` takes `extra-ca` first
 and `Url` has an `HttpsUrl` case (see TLS). It still refuses an image with `store.prelude_conflict` when a current name
 is now a builtin or prelude name (from format 6: `TlsError`, `TlsConn`, `tls-connect` and the like;
-from format 8: `catch-fault`, `within`).
+from format 8: `catch-fault`, `within`). A library's names are exempt: migrate keeps them, and a
+`lib upgrade` replaces them (std 0.8.0's `queue.internal.within` is `balanced` in the builtin std).
 Migrating an image older than format 8 is refused with `parse.reserved_word`, with every use listed, when a source (a library's included) uses `do`, `cond`, `else` or `->>` where a keyword can't stand: as a local binder, a type variable, an un-namespaced name or operation, a library's name at its root, or as the last segment of a name that also uses internal names. Other namespaced names such as `geo.do` print in full and migrate. Export refuses anything it can't write back with `export.unprintable`.
 
 ## Using it from Claude Code

@@ -1715,10 +1715,10 @@ fn geo_lib_image(d: &Path, mount: &str, to: &str) -> PathBuf {
 }
 
 #[test]
-fn migrate_refuses_a_library_name_that_ends_in_a_builtin() {
-    // Migrate re-installs each library from the image's own bundle, and installing refuses a
-    // name ending in a built-in (`resolve::reserved`): a third-party `lib.geo.round` would fail
-    // late. Its user can't rename it, only upgrade or remove the library.
+fn migrate_keeps_a_library_name_that_ends_in_a_builtin() {
+    // A third-party `lib.geo.round`, from before `round` was built in. Its user can't rename it,
+    // only upgrade or remove the library, so migrate keeps it: names under `lib.` are exempt from
+    // the late-builtin check, and re-installing the image's own bundle skips `resolve::reserved`.
     let d = temp("builtin-lib");
     let dev = d.join("dev.alang");
     let src = d.join("geo.al");
@@ -1769,32 +1769,91 @@ fn migrate_refuses_a_library_name_that_ends_in_a_builtin() {
     }
     std::fs::remove_dir_all(&bundle).unwrap();
     let new = d.join("new.alang");
-    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
-    assert_eq!(out.status.code(), Some(1));
+    migrate_ok(&old, &new);
+    let n = Codebase::open(&new).unwrap();
+    assert!(
+        n.current_member(Kind::Term, "lib.geo.round")
+            .unwrap()
+            .is_some(),
+        "lib.geo.round is kept"
+    );
+    drop(n);
+    let out = alang(&[
+        "eval",
+        "--codebase",
+        new.to_str().unwrap(),
+        "(lib.geo.round 1)",
+    ]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2 : Int");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The embedded std's version, which `lib upgrade … lib.std builtin` reaches. Bump it with std.
+const EMBEDDED_STD_VERSION: &str = "0.8.0";
+
+#[test]
+fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
+    // Std 0.8.0 (N5a) has `std.queue.internal.within`, and N7a made `within` a built-in. A
+    // library's names are its author's, not the image owner's, so migrate keeps them (`lib.` is
+    // exempt from the late-builtin check, and re-installing the image's own bundle skips
+    // `resolve::reserved`); upgrading std then reaches the embedded one, which calls it `balanced`.
+    let d = temp("std-within");
+    let old = old_image_with(&d, IMAGE_VERSION, "", "");
+    // A term group's bytes don't contain its name: renaming in SQL (and in the sources that
+    // mention it) is the std 0.8.0 a format-7 image holds.
+    edit(
+        &old,
+        "UPDATE names SET name = 'lib.std.queue.internal.within' \
+           WHERE kind = 'term' AND name = 'lib.std.queue.internal.balanced';
+         UPDATE names SET source = replace(source, 'internal.balanced', 'internal.within') \
+           WHERE name LIKE 'lib.std.queue.%';
+         UPDATE members SET \
+           display_name = replace(display_name, 'internal.balanced', 'internal.within'), \
+           source = replace(source, 'internal.balanced', 'internal.within') \
+           WHERE display_name LIKE 'lib.std.queue.%';
+         PRAGMA user_version = 7;",
+    );
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let queue_names = |p: &Path| -> Vec<String> {
+        let c = Codebase::open(p).unwrap();
+        c.ls("lib.std.queue.internal")
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.kind == Kind::Term)
+            .map(|i| i.name)
+            .filter(|n| n.ends_with(".within") || n.ends_with(".balanced"))
+            .collect()
+    };
+    assert_eq!(queue_names(&new), ["lib.std.queue.internal.within"]);
+    assert!(todo_of(&new).is_empty(), "{:?}", todo_of(&new));
+    let nb = new.to_str().unwrap();
+    let out = alang(&["lib", "upgrade", "--codebase", nb, "lib.std", "builtin"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(queue_names(&new), ["lib.std.queue.internal.balanced"]);
+    let n = Codebase::open(&new).unwrap();
+    assert_eq!(n.libs().unwrap()[0].version, EMBEDDED_STD_VERSION);
+    drop(n);
+    assert!(todo_of(&new).is_empty(), "{:?}", todo_of(&new));
+    let out = alang(&[
+        "eval",
+        "--codebase",
+        nb,
+        "(lib.std.queue.queue-size (lib.std.queue.push-back 1 lib.std.queue.queue-empty))",
+    ]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1 : Int");
+    // User code still may not end a name in a built-in's: define refuses `geo.within` (and
+    // migrate refuses it, `migrate_refuses_names_that_are_now_catch_builtins`).
+    let src = d.join("geo.al");
+    std::fs::write(&src, "(def geo.within 4)\n").unwrap();
+    let out = alang(&["define", "--codebase", nb, src.to_str().unwrap()]);
+    assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    let ds: Vec<serde_json::Value> = err
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {err}")))
-        .collect();
-    assert_eq!(ds.len(), 1, "{err}");
-    assert_eq!(ds[0]["code"], "store.prelude_conflict", "{err}");
-    let msg = ds[0]["message"].as_str().unwrap();
-    assert!(
-        msg.contains(
-            "define term `lib.geo.round` (ends in `round`) in library `lib.geo`, \
-             which ends in a built-in name"
-        ),
-        "{msg}"
-    );
-    // std is installed in this image too, and none of its names clash.
-    assert!(!msg.contains("lib.std"), "{msg}");
-    let hint = ds[0]["hint"].as_str().unwrap();
-    assert!(
-        hint.contains("upgrade or remove library `lib.geo` with the alang that wrote this image"),
-        "{hint}"
-    );
-    assert!(!hint.contains("rename"), "{hint}");
-    assert_eq!(files(&d), ["old.alang"], "nothing is written");
+    assert!(err.contains("resolve.reserved_name"), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1907,7 +1966,7 @@ fn a_pre_l1_image_migrates_and_its_std_upgrade_applies_the_opaque_rule() {
     assert_eq!(todo, ["blank", "size"], "{u:#}");
     assert!(names(&u["moved"]).contains(&"count".to_string()), "{u:#}");
     let n = Codebase::open(&new).unwrap();
-    assert_eq!(n.libs().unwrap()[0].version, "0.8.0");
+    assert_eq!(n.libs().unwrap()[0].version, EMBEDDED_STD_VERSION);
     drop(n);
     let rows = todo_of(&new);
     assert_eq!(rows.len(), 2, "{rows:?}");

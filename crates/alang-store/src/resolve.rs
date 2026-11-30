@@ -555,6 +555,17 @@ pub(crate) fn reserved(full: &str, what: &str) -> Result<(), Diagnostic> {
 /// `std.list.map`. Constructors go into their type's namespace, and a spec's target or a law's
 /// name into `ns` like a definition's.
 pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, Vec<Diagnostic>> {
+    qualify_binders_reserving(ns, forms, true)
+}
+
+/// `qualify_binders`, refusing a new name that ends in a built-in's (`reserved`) only when
+/// `reserve`. Only migrate's re-install of an image's own library passes false (`install_trusted`):
+/// the library's names were legal when it was written.
+pub(crate) fn qualify_binders_reserving(
+    ns: &str,
+    forms: Vec<Form>,
+    reserve: bool,
+) -> Result<Vec<Form>, Vec<Diagnostic>> {
     let mut out = Vec::new();
     let mut errs = Vec::new();
     for f in forms {
@@ -575,7 +586,7 @@ pub(crate) fn qualify_binders(ns: &str, forms: Vec<Form>) -> Result<Vec<Form>, V
                 Site::OpBinder(eff) => (ctor_binder(ns, eff, n, "operation")?, "operation"),
                 _ => return Ok(n.to_string()),
             };
-            if new_name {
+            if new_name && reserve {
                 reserved(&full, what)?;
             }
             Ok(full)
@@ -907,11 +918,13 @@ pub(crate) fn relativize(scope: &Scope, ns: &str, form: &Form) -> Result<Form, V
 }
 
 /// `source` read as a batch against `scope`: parsed, its binders put in its namespace and
-/// added to the scope, and the names it mentions resolved.
+/// added to the scope, and the names it mentions resolved. It checks the spelling, not whether
+/// the names may be defined now: a library migrate kept may end a name in a later built-in's
+/// (`install_trusted`), so `reserved` is skipped.
 pub(crate) fn read_back(scope: &Scope, source: &str) -> Result<Vec<Form>, Vec<Diagnostic>> {
     let batch = alang_syntax::parse_batch(source)?;
     let ns = batch.directives.namespace.clone().unwrap_or_default();
-    let forms = qualify_binders(&ns, batch.forms)?;
+    let forms = qualify_binders_reserving(&ns, batch.forms, false)?;
     let own = binder_names(&forms);
     let owned;
     let scope = if own.iter().all(|(k, n)| scope.names(*k).contains(n)) {

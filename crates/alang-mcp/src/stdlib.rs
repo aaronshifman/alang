@@ -129,16 +129,6 @@ mod tests {
         assert_eq!(u, alang_store::Upgrade::default());
     }
 
-    /// std will install once B1's built-ins are all in `BUILTINS`: no std name ends in one, which
-    /// `resolve::reserved` would refuse on install. This test is redundant once B1 is finished:
-    /// then `the_std_bundle_installs_and_verifies` checks the same thing directly.
-    #[test]
-    fn no_std_name_ends_in_a_b1_builtin() {
-        let mut c = alang_store::Codebase::open_in_memory().unwrap();
-        c.install(&std_bundle(), None, BUILTIN).unwrap();
-        assert_eq!(c.late_builtin_clashes().unwrap(), Vec::<String>::new());
-    }
-
     use alang_types::{Labels, Ty, ULabel};
 
     /// A row's builtin labels, user labels and tail (`RowGen` index).

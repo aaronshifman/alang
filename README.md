@@ -32,7 +32,8 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 
 ### Upgrading
 
-The current image format is 6 (L1: data options, `(opaque)`, `(generate-via f)` and
+The current image format is 7 (N6: the prelude type `TlsError`, the type `TlsConn` and the TLS
+builtins; std 0.7.0). Format 6 is L1's (data options, `(opaque)`, `(generate-via f)` and
 `(canonical-via g)`; std 0.5.0 made Map and Set opaque, and 0.6.0 gives every public std definition
 its type). Format 5 is S1's: every builtin and
 std function takes the value it works on last, except math and comparison operators and symmetric
@@ -50,15 +51,17 @@ in the parent's `[deps.NAME]` entry, then the parent's own when it is refused in
 again. An export tree from before S1 is refused likewise, with `import.needs_rewrite`.
 A bundle packed by an alang before L1 can also be refused with `lib.state_mismatch`, since L1
 changed some definitions' hashes: re-pack it from its source with this alang.
-A format-5 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
+A format-5 or format-6 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
 new file in the current format, leaving the old file untouched; an image without std gains the
 builtin std. Every source is resolved and inferred again (a heap read at a type variable now has
 `div`, so some hashes change; fresh locks and notes follow their definitions to the new ones).
-The copy keeps its std 0.4.0 until `alang lib upgrade --codebase NEW lib.std builtin` (try
-`--dry-run` first) brings the current std, whose Map and Set are opaque (since 0.5.0): code that takes one apart or
+The copy keeps its std (0.4.0 from format 5) until `alang lib upgrade --codebase NEW lib.std builtin` (try
+`--dry-run` first) brings the current std, 0.7.0. Its Map and Set are opaque (since 0.5.0): code that takes one apart or
 builds one outside `std.map` or `std.set` goes to `todo` with `resolve.opaque_ctor`; rewrite it
-with their functions. It still refuses an image with `store.prelude_conflict` when a current name
-is now a builtin or prelude name.
+with their functions. Since 0.7.0, `std.net`'s readers and `write-string` take a Stream (wrap a
+Conn as `(NetPlain c)`), `write-string` takes the text first, `client-with` takes `extra-ca` first
+and `Url` has an `HttpsUrl` case (see TLS). It still refuses an image with `store.prelude_conflict` when a current name
+is now a builtin or prelude name (from format 6: `TlsError`, `TlsConn`, `tls-connect` and the like).
 
 ## Using it from Claude Code
 
@@ -219,8 +222,9 @@ refused). A name that resolves to a mix keeps only its loopback addresses, silen
 is left, the builtin returns `(Err (NotAllowed))`. The run's first refusal adds a `net.not_allowed`
 note to the reply, naming the builtin and the host; later ones add none.
 
-**Bounded readers.** `std.net`'s `reader` buffers a Conn. `reader-line-max max r` and
-`reader-until-max delim max r` read one piece of at most `max` bytes and give `(NetGot bytes)`,
+**Bounded readers.** `std.net`'s `reader` buffers a Stream: `(NetPlain conn)`, or `(NetTls t)`
+for TLS (`stream-read n s`, `stream-write bytes s` and `stream-close s` work on either).
+`reader-line-max max r` and `reader-until-max delim max r` read one piece of at most `max` bytes and give `(NetGot bytes)`,
 `(NetEof)` or `(NetTooLong)`, so a peer can't make you buffer without limit. Use them on
 untrusted peers: `reader-line` and `reader-until` are unbounded. `reader-exact n r` reads n bytes
 and `reader-rest` takes what is buffered. `std.http` bounds the response head at 64 KiB and the body at
@@ -241,12 +245,15 @@ To run it, serve a directory holding `hello.txt` with `python3 -m http.server 80
 
 `(get url client)`, `(post url content-type body client)` and `(request (HttpRequest method
 url headers body) client)`, with a Url from `url-parse`, give `(Ok (HttpResponse status reason headers
-body))` for any final status, 4xx and 5xx included, or an `HttpError`: `(Net e)`, `(BadUrl)`,
-`(UnsupportedScheme)`, `(BadResponse m)`, `(TooLarge)`, `(TooManyRedirects)` or `(BadRequest why)`.
+body))` for any final status, 4xx and 5xx included, or an `HttpError`: `(Net e)`, `(Tls e)`,
+`(BadUrl)`, `(UnsupportedScheme)`, `(InsecureRedirect)`, `(BadResponse m)`, `(TooLarge)`,
+`(TooManyRedirects)` or `(BadRequest why)`. Both http and https URLs work (see TLS).
 They keep connections alive in the client's pool and follow redirects with Fetch's rules. A
-redirect to another host or port drops `Authorization`, `Proxy-Authorization` and `Cookie`.
-`(client-new)` is `(client-with 5 16777216 4)`: the arguments are max-redirects, max-body and
-pool-per-host. A URL string that doesn't parse is `(Err (BadUrl))`, and https is
+redirect to another scheme, host or port drops `Authorization`, `Proxy-Authorization` and `Cookie`,
+and a redirect from https to http is `(Err (InsecureRedirect))`, not followed.
+`(client-new)` is `(client-with (None) 5 16777216 4)`: the arguments are extra-ca, max-redirects,
+max-body and pool-per-host. A URL string that doesn't parse is `(Err (BadUrl))`, and one that
+starts `scheme://` with a scheme other than http or https (`ftp://h`) is
 `(Err (UnsupportedScheme))`. A method, header or hand-built Url that can't be sent as given is
 `(Err (BadRequest why))`. All three are refused before anything is sent. There is no built-in
 timeout: wrap a call in `timeout`.
@@ -263,7 +270,7 @@ and closes the connection when the handler returns:
     ((Ok u) (echo-lines r c))
     ((Err e) unit)))
   (_ unit))))
-(def echo (fn (c) (echo-lines (reader c) c)))
+(def echo (fn (c) (echo-lines (reader (NetPlain c)) c)))
 ; One line from r as text, or (None) at EOF, on an error or past 1024 bytes.
 (def line (fn (r) (match (reader-line-max 1024 r)
   ((Ok (NetGot b)) (bytes->string b))
@@ -282,8 +289,8 @@ Define these, then run the server and a client together in one eval:
           (port (match (listener-addr l) ((Pair _ p) p))))
       (match (tcp-connect "127.0.0.1" port)
         ((Err e) (let ((v (listener-close l))) (Err e)))
-        ((Ok c) (let ((w (write-string "hello\nworld\n" c))
-                      (r (reader c))
+        ((Ok c) (let ((w (write-string "hello\nworld\n" (NetPlain c)))
+                      (r (reader (NetPlain c)))
                       (a (line r))
                       (b (line r))
                       (u (tcp-close c))
@@ -301,12 +308,65 @@ The new error codes:
 | Code | Meaning |
 | --- | --- |
 | `net.bad_port` | A port outside 0..=65535 was given to `tcp-connect` or `tcp-listen`. A fault; the CLI exits 1, not 101 as for `eval.*`. |
-| `net.bad_size` | A read size outside 1..=1048576 was given to `tcp-read`. A fault; the CLI exits 1, not 101 as for `eval.*`. |
+| `net.bad_size` | A read size outside 1..=1048576 was given to `tcp-read` or `tls-read`. A fault; the CLI exits 1, not 101 as for `eval.*`. |
 | `net.not_allowed` | A note: an MCP `eval` or debug session was refused a non-loopback host. |
 | `eval.too_many_sockets` | An eval would hold more than 1024 sockets at once. |
 
 Images made before S1 (format 4 or older, networking's included) are refused with
 `store.needs_rewrite`; see Upgrading for the steps.
+
+## TLS
+
+Client TLS (1.2 and 1.3, through rustls) runs over a TCP connection, with the same behaviour in
+the interpreter and in native builds (a program that doesn't use TLS links none of it). There is
+no TLS server side.
+
+- **Builtins.** `(tls-connect server-name extra-ca conn)` runs the handshake over `conn`, which it
+  takes over, and gives `(Result TlsConn TlsError)` in `[io exn]`. `TlsConn` is identity-only, like
+  `Conn`. `(tls-read n t)`, `(tls-write bytes t)`, `(tls-close t)` and `(tls-info t)` work like
+  their `tcp-*` counterparts: the same sizes, `(Result _ NetError)`, closing on the last drop
+  (sending close_notify), one write and one parked read at a time. `tls-read` returns at most
+  16 KiB per call, whatever n is. `tls-info` gives `(Pair version alpn)`, such as
+  `(Pair "TLSv1.3" "")` (no ALPN is offered yet).
+- **Errors.** The prelude type `(data TlsError (TlsNet NetError) (BadCert String) (NameMismatch
+  String) (Expired) (UntrustedRoot) (Handshake String))`. `TlsNet` is a socket error during the
+  handshake. A Conn that is closed or busy is left as it is (`(TlsNet (Closed))`,
+  `(TlsNet (Busy))`); any other failure closes it. A failure after the handshake (a fatal alert or a
+  corrupt record) makes that read or write, and every later one, `(Err (NetOther "tls: …"))`; a
+  peer that closes without close_notify gives `(Err (Reset))`.
+- **Trust.** Certificates are checked against the OS store: the Keychain on macOS; on Linux the
+  system CA files, or `SSL_CERT_FILE` / `SSL_CERT_DIR` when set. In a container with no CA bundle,
+  a connection without extra CAs gives
+  `(Err (Handshake "no CA certificates were found in the system trust store"))`. `extra-ca` is
+  `(None)` or `(Some pem)`: one or more PEM certificates trusted as well as the OS store, per
+  `tls-connect` (or `tls-connect-within`) call or per `client-with`. There is no mode that skips
+  verification: tests use a private CA passed as `extra-ca`.
+- **Platform differences.** The error kinds are the same everywhere, but macOS applies Apple's
+  policy on top of the chain check: it refuses a leaf valid for more than 398 days, or one without
+  the serverAuth extended key usage, as `BadCert`, where Linux accepts it. A `timeout` around
+  `tls-connect` fires only once the platform's verification returns, which can take a moment
+  when it checks revocation.
+- **std.** `std.net`'s `Stream` is `(NetPlain conn)` or `(NetTls t)`; `stream-read n s`,
+  `stream-write bytes s`, `stream-close s`, `reader` and `write-string` work on either.
+  `(tls-connect-within ms extra-ca host port)` connects and runs the handshake under one timeout and
+  gives `(Option (Result Stream TlsError))`, `(None)` when it timed out. `std.http` fetches `https`
+  URLs (`url-parse` gives an `(HttpsUrl host port path query)`, port 443 by default) with pooled TLS
+  connections; its `(Tls e)` is a TlsError other than `TlsNet` (that one is `(Net e)`).
+
+An https GET against a local server whose certificate comes from a private CA in `ca.pem`:
+
+```lisp
+(use std.http)
+(match (read-file-bytes "ca.pem")
+  ((Err e) (panic (show e)))
+  ((Ok ca) (match (get "https://localhost:8443/hello.txt" (client-with (Some ca) 5 16777216 4))
+    ((Ok (HttpResponse status reason headers body)) (Pair status (bytes->string body)))
+    ((Err e) (panic (show e))))))
+; (Pair 200 (Some "hello over tls\n")) : (Pair Int (Option String))
+```
+
+With `(client-new)` instead, the same request is `(Err (Tls (UntrustedRoot)))`: the private CA
+isn't in the OS store.
 
 ## File access
 
@@ -354,7 +414,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | Command | What it does |
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
-| `alang migrate OLD NEW` | Copy a format-5 or current-format (6) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
+| `alang migrate OLD NEW` | Copy a format-5, format-6 or current (7) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
 | `alang serve [--allow-net] [--allow-fs]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking); `--allow-fs` lets them use files outside the codebase's directory (see File access). |
 | `alang define <source-file\|->` | Add the forms in a file (or stdin, with `-`). Creates the codebase if missing. |
 | `alang update <name> <source-file\|->` | Replace one name with the single form in a file or stdin (a spec by its target's name), as the MCP `update` tool does. |

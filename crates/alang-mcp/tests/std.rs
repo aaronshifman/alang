@@ -839,7 +839,7 @@ fn the_version_is_the_manifests() {
 /// L1 makes Map and Set opaque, which changes std's API (A11).
 #[test]
 fn the_version_is_0_5_0() {
-    assert_eq!(std_bundle().manifest.version, "0.6.0");
+    assert_eq!(std_bundle().manifest.version, "0.7.0");
 }
 
 /// Map and Set are opaque, generated through their from-list and compared through their
@@ -1604,7 +1604,7 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
         assert!(c.todo().unwrap().is_empty());
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.map.Map"),
             "{:?}",
@@ -1639,6 +1639,59 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
         .unwrap_or_else(|ds| panic!("eval: {ds:#?}"));
     assert_eq!(v["value"], "3");
     drop(w);
+}
+
+/// An image made with std 0.6.0 upgrades to the embedded std (N6 plan Task 10). The fixture
+/// stands in for 0.6.0: its version, the http-only `std.http.Url`, a one-error `HttpError`, a
+/// `url-parse` with 0.6.0's type, and `std.http.internal.key`, which N6 replaced with
+/// `internal.origin` (repack it as the 0.4.0 one says if hashing changes). The upgrade binds
+/// `url-parse` to the new member, adds std.net's stream functions, and counts the internal name
+/// it drops as removed; nothing that used `url-parse` needs work.
+#[test]
+fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
+    let tmp = TempDir(std::env::temp_dir().join(format!(
+        "alang-std-an_image_with_std_0_6_0_upgrades-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&tmp.0);
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    let path = tmp.0.join("code.db");
+    big_stack(move || {
+        let old = alang_mcp::tree::read_bundle(&dir("tests/fixtures/std-0.6.0")).unwrap();
+        assert_eq!(old.manifest.version, "0.6.0");
+        let mut c = Codebase::open(&path).unwrap();
+        c.install(&old, None, BUILTIN).unwrap();
+        c.define("(def parse-it (fn (s) (lib.std.http.url-parse s)))")
+            .unwrap();
+        let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
+        assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
+        let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
+        assert_eq!(u, dry);
+        assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
+        let changed: BTreeSet<&str> = u.changed.iter().map(|ch| ch.name.as_str()).collect();
+        for name in ["lib.std.http.url-parse", "lib.std.http.Url"] {
+            assert!(changed.contains(name), "{name}: {:?}", u.changed);
+        }
+        for name in [
+            "lib.std.net.stream-read",
+            "lib.std.net.stream-write",
+            "lib.std.net.tls-connect-within",
+        ] {
+            assert!(
+                u.added.iter().any(|(_, n)| n == name),
+                "{name}: {:?}",
+                u.added
+            );
+        }
+        let removed: Vec<&str> = u.removed.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(removed, ["lib.std.http.internal.key"], "{:?}", u.removed);
+        assert!(
+            u.moved.iter().any(|m| m.name == "parse-it"),
+            "{:?}",
+            u.moved
+        );
+        assert!(u.todo.is_empty(), "{:?}", u.todo);
+    });
 }
 
 /// An image made with std 0.1.0 upgrades to the embedded std (N3 spec; plan Task 10): its
@@ -1682,7 +1735,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
             (1, 888, 0, 1, 0),
             "{u:?}"
         );
-        assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
         assert!(u.removed.is_empty(), "{:?}", u.removed);
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.version"),
@@ -1720,7 +1773,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
-    assert_eq!(eval("banner")["value"], "\"v0.6.0\"");
+    assert_eq!(eval("banner")["value"], "\"v0.7.0\"");
     assert_eq!(eval("three")["value"], "3");
     // Exactly one library, the embedded std: same version and the same content state.
     let libs = w
@@ -1732,12 +1785,12 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         json!([{
             "mount": "lib.std",
             "name": "std",
-            "version": "0.6.0",
+            "version": "0.7.0",
             "state": b.manifest.state.to_string(),
             "source": BUILTIN,
         }]),
         "{libs:#}"
     );
-    assert_eq!(b.manifest.version, "0.6.0");
+    assert_eq!(b.manifest.version, "0.7.0");
     drop(w);
 }

@@ -1627,7 +1627,7 @@ fn lib_pack_install_upgrade_remove() {
     assert!(out.contains("term four: lib.removed"), "{out}");
     let o = alang(&["lib", "ls", "--codebase", &user]);
     assert!(
-        stdout(&o).starts_with("lib.std std 0.6.0 "),
+        stdout(&o).starts_with("lib.std std 0.7.0 "),
         "{}",
         stdout(&o)
     );
@@ -1678,7 +1678,7 @@ fn lib_install_builtin() {
     status(&o, 0);
     let out = stdout(&o);
     assert!(
-        out.starts_with("lib.std std 0.6.0 ") && out.ends_with(" builtin\n"),
+        out.starts_with("lib.std std 0.7.0 ") && out.ends_with(" builtin\n"),
         "{out}"
     );
     assert_eq!(out.lines().count(), 1, "{out}");
@@ -1696,9 +1696,9 @@ fn lib_install_builtin() {
         "vendor.std",
     ]);
     status(&o, 0);
-    assert_eq!(stdout(&o), "vendor.std std 0.6.0\n");
+    assert_eq!(stdout(&o), "vendor.std std 0.7.0\n");
     let o = alang(&["eval", "--codebase", &db, "vendor.std.version"]);
-    assert_eq!(stdout(&o), "\"0.6.0\" : String\n");
+    assert_eq!(stdout(&o), "\"0.7.0\" : String\n");
     // And upgrades to it change nothing.
     let o = alang(&["lib", "upgrade", "--codebase", &db, "lib.std", "builtin"]);
     status(&o, 0);
@@ -1739,12 +1739,12 @@ fn lib_upgrade_builtin_from_std_0_1_0() {
     assert_eq!(report["todo"], serde_json::json!([]), "{report}");
     let o = alang(&["lib", "ls", "--codebase", &db]);
     assert!(
-        stdout(&o).starts_with("lib.std std 0.6.0 "),
+        stdout(&o).starts_with("lib.std std 0.7.0 "),
         "{}",
         stdout(&o)
     );
     let o = alang(&["eval", "--codebase", &db, "banner"]);
-    assert_eq!(stdout(&o), "\"v0.6.0\" : String\n");
+    assert_eq!(stdout(&o), "\"v0.7.0\" : String\n");
     let o = alang(&[
         "eval",
         "--codebase",
@@ -1918,7 +1918,7 @@ fn export_and_import_keep_a_library_at_another_mount() {
     assert_eq!(lib_rows(&db2), lib_rows(&db));
     assert_eq!(lib_rows(&db2).len(), 2);
     let o = alang(&["eval", "--codebase", &db2, "v"]);
-    assert_eq!(stdout(&o), "\"0.6.0\" : String\n");
+    assert_eq!(stdout(&o), "\"0.7.0\" : String\n");
     assert_eq!(snapshot(&db), snapshot(&db2));
     let tree2 = dir.join("src2");
     status(

@@ -37,6 +37,7 @@ const ASSUMPTIONS: &[&str] = &[
     "list.range",
     "net.internal.find-from",
     "string.internal.chars-from",
+    "string.internal.concat",
     "task.internal.race-all",
     "task.par-map",
 ];
@@ -338,6 +339,8 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("map.map-update-keeps-stored-key", "map.map-update"),
     ("path.parts-examples", "path.internal.drop-empty"),
     ("path.parts-examples", "path.internal.rev-parts"),
+    ("string.join-is-model", "string.internal.concat"),
+    ("string.join-is-model", "string.internal.pairs"),
     ("string.lines-is-model", "string.internal.lines-go"),
     ("string.split-is-model", "string.internal.split-go"),
     (
@@ -470,6 +473,12 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "(show n): no literal, condition or operator, and no other argument to swap in",
     ),
     (
+        "string.join",
+        "(internal.concat (intersperse sep parts)): no literal, condition or operator, and every \
+         variable or argument swap changes its type; the work is internal.concat and \
+         internal.pairs, mutated through join-is-model (LAW_TARGETS)",
+    ),
+    (
         "task.first-of",
         "(internal.race-all ts): nothing to mutate; the algorithm is internal.race-all, \
          mutated through first-of-shortest-wins (LAW_TARGETS)",
@@ -582,6 +591,26 @@ fn image() -> Codebase {
     let mut c = Codebase::open_in_memory().unwrap();
     c.install(&std_bundle(), None, BUILTIN).unwrap();
     c
+}
+
+/// Evaluates `expr` under the default eval budget in a fresh std image with `defs` defined
+/// (none if empty), on the worker's stack, and returns the value's text (the shape of
+/// `std_net.rs`'s `image`/`value`; N5a A26). Panics unless the outcome is a value.
+fn eval_std(defs: &str, expr: &str) -> String {
+    let (defs, expr) = (defs.to_string(), expr.to_string());
+    big_stack(move || {
+        let mut c = image();
+        if !defs.is_empty() {
+            c.define(&defs).unwrap_or_else(|ds| panic!("{ds:#?}"));
+        }
+        match alang_interp::eval(&c, &expr, &alang_interp::Config::default())
+            .unwrap_or_else(|ds| panic!("{expr}: {ds:#?}"))
+            .outcome
+        {
+            alang_interp::EvalOutcome::Value(v) => v,
+            o => panic!("{expr}: {o:?}"),
+        }
+    })
 }
 
 fn rel(name: &str) -> &str {
@@ -1803,7 +1832,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // and std.http's internal scheme (with its spec), the Scheme type, scheme-name,
         // scheme-text?, parts, url-of, default-port, origin (with its spec), rfc-3986 and dial,
         // less internal.key;
-        // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws).
+        // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its balanced join 5: 3
+        // terms, 1 law and 1 assumption).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1812,7 +1842,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 939, 0, 1, 0),
+            (1, 944, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -1873,4 +1903,18 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
     );
     assert_eq!(b.manifest.version, "0.7.0");
     drop(w);
+}
+
+/// `join` concatenates pairwise (N5a A7), so joining 10,000 one-char strings fits the default
+/// eval budget; the old right fold copied the growing tail at every step.
+#[test]
+fn join_is_not_quadratic() {
+    let start = std::time::Instant::now();
+    let v = eval_std(
+        "",
+        "(use std.list) (use std.string) \
+         (string-length (join \"\" (map (fn (_) \"a\") (range 0 10000))))",
+    );
+    eprintln!("join of 10,000 one-char strings: {:?}", start.elapsed());
+    assert_eq!(v, "10000");
 }

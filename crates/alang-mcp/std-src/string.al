@@ -100,8 +100,21 @@
   (prop cons (fn (p q ps sep) (eq (join sep (Cons p (Cons q ps)))
                                   (string-append p (string-append sep (join sep (Cons q ps)))))))
   (prop example (fn () (eq (join ", " (Cons "a" (Cons "" (Cons "b" (Nil))))) "a, , b"))))
-(def join : (-> String (List String) (! [] String)) (fn (sep parts) (match parts ((Nil) "")
-  ((Cons p r) (match r ((Nil) p) ((Cons _ _) (string-append p (string-append sep (join sep r)))))))))
+; Model: the right fold join used to be.
+(def internal.join-model (fn (sep parts) (match parts ((Nil) "")
+  ((Cons p r) (match r ((Nil) p) ((Cons _ _) (string-append p (string-append sep (internal.join-model sep r)))))))))
+; (a b c d e) -> (ab cd e): one level of a balanced concatenation.
+(def internal.pairs : (-> (List String) (! [] (List String))) (fn (xs) (match xs ((Nil) (Nil))
+  ((Cons a r) (match r ((Nil) xs) ((Cons b rest) (Cons (string-append a b) (internal.pairs rest))))))))
+; total: pairs maps a list of two or more strings to one of ceil(n/2) < n.
+(def internal.concat : (-> (List String) (! [div] String)) (fn (xs) (match xs ((Nil) "")
+  ((Cons a r) (match r ((Nil) a) ((Cons _ _) (internal.concat (internal.pairs xs))))))))
+(assume-total internal.concat)
+; Pairwise, so each byte is copied about log2 (length parts) times, not once per later part.
+(def join : (-> String (List String) (! [] String)) (fn (sep parts) (internal.concat (intersperse sep parts))))
+; join's work is in internal.concat and internal.pairs; the gate also mutates them under this
+; law (LAW_TARGETS).
+(law join-is-model (fn (sep parts) (eq (join sep parts) (internal.join-model sep parts))))
 
 (spec split : (-> String String (! [exn] (List String)))
   (prop rejoins (fn (s sep) (eq (join sep (split sep s)) s)))
@@ -356,3 +369,4 @@
 ; (range n width) has width - n elements when n < width, none otherwise, and cannot overflow.
 (def pad-left : (-> Int Char String (! [exn] String)) (fn (width c s)
   (string-append (from-chars (map (fn (_) c) (range (length (chars s)) width))) s)))
+

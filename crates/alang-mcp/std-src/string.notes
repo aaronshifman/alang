@@ -4,6 +4,12 @@ total: i rises on every call by the UTF-8 width of the char at i, which is at le
 == string.chars
 The Unicode scalar values of s, in order: (length (chars s)) is the char count, (string-length s) the byte count. Every std.string function walks chars, so none of them fails on non-ASCII text the way string-char-at and substring do at an offset inside a char. Its row has exn only because it uses string-char-at; it never fails.
 
+== string.internal.concat
+total: pairs maps a list of two or more strings to one of ceil(n/2) < n.
+
+== string.join
+(join sep parts) puts sep between the parts: (join ", " ("a" "b")) is "a, b", (join sep Nil) is "". It concatenates pairwise, so it costs O(total length × log parts), not a copy of the tail per part.
+
 == string.split
 (split sep s) cuts at every non-overlapping occurrence of sep, left to right, and keeps empty fields: (split "," "a,,b") is ("a" "" "b"), (split "," "") is (""), (split "aa" "aaa") is ("" "a"). sep "" gives (Cons s (Nil)). (join sep (split sep s)) is s for every s and sep. Its row has exn only because it uses chars; it never fails.
 

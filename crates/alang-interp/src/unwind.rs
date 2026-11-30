@@ -483,8 +483,8 @@ impl Machine<'_, '_, '_> {
 /// `within` unwinds its thunk once its deadline has passed. Each is a mark on the thunk's
 /// frame (`Ret::Catch`, `Ret::Within`), so it moves with a captured continuation. An unwind
 /// stops at the mark that catches it; every other mark passes it. A cancellation of the task
-/// passes them all, a run-wide fault never begins an unwind, and nothing in a segment being
-/// dropped catches.
+/// passes them all, a run-wide fault never begins an unwind, a stack overflow is never caught
+/// (`Fault::catchable`), and nothing in a segment being dropped catches.
 impl Machine<'_, '_, '_> {
     /// `(catch-fault f)`.
     pub(crate) fn catch_fault(&mut self, dst: Var, f: Word) -> Result<Step, Fault> {
@@ -588,8 +588,9 @@ impl Machine<'_, '_, '_> {
         })
     }
 
-    /// Whether a task-local fault raised now in the current task would be caught by a
-    /// `catch-fault` (for a debugger: a fault in the entry is then not the run's end). Not
+    /// Whether a catchable task-local fault (`Fault::catchable`) raised now in the current task
+    /// would be caught by a `catch-fault` (for a debugger: a fault in the entry is then not the
+    /// run's end). Not
     /// while the task is cancelled (`catch_at`). During a drop the fault ends it and goes on
     /// from where it began, so only the frames below the outermost drop count.
     pub(crate) fn fault_would_be_caught(&self) -> bool {
@@ -610,13 +611,14 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Unwinding past a `catch-fault` thunk's frame: a task-local fault stops here and becomes
-    /// `(Err (Pair code message))` in the caller's `d`. Not while the task is cancelled: a
+    /// `(Err (Pair code message))` in the caller's `d`, unless it is a stack overflow
+    /// (`Fault::catchable`: natively one ends the run). Not while the task is cancelled: a
     /// cancellation stays atomic, so a fault raised meanwhile (a scope's, or a drop's) unwinds
     /// the task as the cancellation would have, and ends it faulted.
     fn catch_at(&mut self, d: Var) -> Result<Step, Fault> {
         let t = self.task_mut();
         let f = match t.unwinding.take() {
-            Some(Unwind::Fault(f)) if t.drops.is_empty() && !t.cancel && !f.ends_run() => f,
+            Some(Unwind::Fault(f)) if t.drops.is_empty() && !t.cancel && f.catchable() => f,
             other => {
                 t.unwinding = other;
                 return Ok(Step::Go);

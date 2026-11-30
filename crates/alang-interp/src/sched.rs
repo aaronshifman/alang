@@ -198,7 +198,9 @@ impl Machine<'_, '_, '_> {
 
     /// Expires the `within`s whose deadlines are due (N7a): only one if `one`. Late timers, as
     /// `timeout`'s (`fire_deadlines`): the earliest deadline goes first, and among equal ones
-    /// the newest `within`, so an inner one expires before the one around it.
+    /// the newest `within`, so an inner one expires before the one around it: nested withins
+    /// with equal deadlines give `(Some (None))`. Natively they give `(None)`: both have expired
+    /// by the task's next yield point, which unwinds to the outermost (runtime.c, rt_p_within).
     fn fire_withins(&mut self, one: bool) {
         let now = self.clock.now();
         while let Some(&(first, _)) = self.within_deadlines.first() {

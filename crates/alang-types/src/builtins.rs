@@ -243,10 +243,16 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "(forall (a b e) (-> (-> a (! e (Pair a b))) (Mutex a) (! [exn async | e] b)))",
     ),
     // Same-task catch points (N7a). catch-fault: a fault in f is (Err (Pair code message)),
-    // and exn leaves the row; within: None once ms run out (f is unwound at its next yield
-    // point). Neither catches the enclosing task's cancellation, a run-wide fault
-    // (internal, deadlock, budgets), or exit. The message of a fault several tasks raised ends in
-    // " (and N more fault(s) in other tasks)".
+    // and exn leaves the row. It never catches the enclosing task's cancellation, a stack
+    // overflow (eval.stack_overflow: natively it ends the run), deadlock, internal, the budgets
+    // (eval.budget_exceeded, eval.timeout, out of memory, too many tasks), or exit. The message
+    // of a fault several tasks raised ends in " (and N more fault(s) in other tasks)".
+    // within: None once ms run out (f is unwound at its next yield point, and gives (Some v) if
+    // it finishes first). ms <= 0 has expired at once: f unwinds at its first yield point, unlike
+    // timeout 0, whose deadline is a timer that a completion at that instant still beats. Nested
+    // withins with equal deadlines: the interpreter expires the inner one first, giving
+    // (Some (None)); natively both have expired by the next yield point, which unwinds to the
+    // outer one, giving (None).
     (
         "catch-fault",
         "(forall (a e) (-> (-> Unit (! [exn | e] a)) (! e (Result a (Pair String String)))))",

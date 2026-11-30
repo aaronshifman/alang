@@ -348,18 +348,26 @@ fn catch_fault_does_not_catch_exit() {
 }
 
 #[test]
-fn catch_fault_catches_a_stack_overflow() {
+fn catch_fault_never_catches_a_stack_overflow() {
     let c = Config {
         max_depth: 1000,
         ..cfg(0)
     };
-    let r = run_with(
+    let d = run_with(
         "(def deep (fn (n) (+ 1 (deep n))))",
         "(match (catch-fault (fn () (deep 0))) ((Ok n) \"ok\") ((Err (Pair c m)) c))",
         &c,
     )
-    .unwrap();
-    assert_eq!(r, "\"eval.stack_overflow\"");
+    .unwrap_err();
+    assert_eq!(d.code, "eval.stack_overflow");
+    // Nor one raised again by `await` from a spawned task.
+    let d = run_with(
+        "(def deep (fn (n) (+ 1 (deep n))))",
+        "(catch-fault (fn () (scope (fn (s) (await (spawn (fn () (deep 0)) s))))))",
+        &c,
+    )
+    .unwrap_err();
+    assert_eq!(d.code, "eval.stack_overflow");
 }
 
 /// A task cancelled while its own fault is unwinding is not caught: cancellation stays

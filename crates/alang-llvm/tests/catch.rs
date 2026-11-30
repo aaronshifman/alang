@@ -379,6 +379,9 @@ fn outer_within_passes_inner_catch() {
     check("inner_within_first");
 }
 
+// The interpreter's `same_instant_timeout` row has no native version: it is timeout's own
+// behaviour from before N7a, and two deadlines at one instant are a race on the real clock.
+
 /// Two `within`s with the same deadline. The interpreter's late timers expire one per idle
 /// moment, the newest first, so its inner one unwinds and the outer one returns `(Some (None))`.
 /// The native timer thread expires both by the time the task runs (or the outer one first: it was
@@ -527,4 +530,20 @@ fn a_faulted_scope_in_a_suspended_continuation_leaves_its_owner_running() {
           (println (show (catch-fault (fn () (match g ((Kw f) (match (f 7) ((Fin x) x) ((Kw h) -1))) \
           ((Fin x) x)))))))))";
     same_output(src, "alive\n(Err (Pair \"eval.panic\" \"c\"))");
+}
+
+/// A stack overflow is never caught: natively it ends the run (a guard-page signal), and the
+/// interpreter's catch-fault passes it, so the run ends with it in both backends.
+#[test]
+fn a_stack_overflow_under_catch_fault_ends_the_run_in_both_backends() {
+    if !have_clang() {
+        return;
+    }
+    let m = faults_alike(
+        "(def deep (fn (n) (+ 1 (deep n))))\n\
+         (def main (fn () (println (show (match (catch-fault (fn () (deep 0))) \
+           ((Ok n) \"ok\") ((Err (Pair c m)) c))))))",
+        "eval.stack_overflow",
+    );
+    assert!(m.contains("the call stack overflowed"), "{m}");
 }

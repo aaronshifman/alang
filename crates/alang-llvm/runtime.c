@@ -3762,6 +3762,8 @@ static void *timer_main(void *arg) {
             leave_channel(expired[i]);
             wake(expired[i]);
             pending_done();
+            /* This may free the Task here, on the timer thread, after retire() has signalled
+             * done_cv: harmless, the task is off the live list by then and nothing reads it. */
             task_unref(expired[i]);
         }
         if (nexp == EXPIRE_BATCH) continue; /* more may be due */
@@ -5059,7 +5061,9 @@ static W group_run(int32_t fid, int kind, int64_t deadline, const W *thunks, int
 /* `(catch-fault f)`: `(Ok v)`, or `(Err (Pair code message))` for a task-local fault of the thunk.
  * Not a yield point, but a drop point (the thunk may be a continuation). Faults that end the run
  * never unwind (rt_fault), and none is caught while the task is cancelled: a cancellation stays
- * atomic, and a fault met while it unwinds (a scope's or a drop's) ends the task faulted. */
+ * atomic, and a fault met while it unwinds (a scope's or a drop's) ends the task faulted. A stack
+ * overflow is never caught: a native one ends the run (on_overflow), and canonical calls nested
+ * too deep (call_canon), which unwind, pass too, as in the interpreter (Fault::catchable). */
 W rt_p_catch_fault(int32_t fid, W f) {
     Task *t = cur_task();
     if (run_drops(t)) raise_unwind(cur_task());
@@ -5074,7 +5078,8 @@ W rt_p_catch_fault(int32_t fid, W f) {
         handler_free(h);
         return mk_ctor1(fid, P_OK, v);
     }
-    if (h->status == H_UNWOUND && t->unw == UNW_FAULT && !atomic_load(&t->cancel) && !run_ending(t->fault->code)) {
+    if (h->status == H_UNWOUND && t->unw == UNW_FAULT && !atomic_load(&t->cancel) && !run_ending(t->fault->code)
+        && strcmp(t->fault->code, "eval.stack_overflow")) {
         Fault *e = t->fault;
         t->fault = NULL;
         t->unw = UNW_NONE;
@@ -5090,7 +5095,10 @@ W rt_p_catch_fault(int32_t fid, W f) {
 /* `(within ms f)`: `(Some v)`, or `(None)` once its deadline has passed and the thunk has reached a
  * yield point. The deadline is a timer (arm_within_locked); with ms <= 0 the within has expired at
  * once, so its thunk unwinds at its first yield point and gives `(Some v)` only if it reaches none.
- * A yield point unwinds to the outermost attached within that has expired (raise_interrupt). */
+ * A yield point unwinds to the outermost attached within that has expired (raise_interrupt). So
+ * nested withins with equal deadlines give (None): both have expired by then (the outer one's
+ * timer fires first), where the interpreter's late timers expire the inner one alone first and
+ * give (Some (None)). */
 W rt_p_within(int32_t fid, W ms, W f) {
     yield_point(fid);
     int64_t n = want_int(fid, ms);

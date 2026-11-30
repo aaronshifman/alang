@@ -561,8 +561,9 @@ impl Hook for DebugHook {
     }
 
     fn fault(&mut self, m: &mut Machine, f: &Fault) -> Result<(), Fault> {
-        // A fault in the entry ends the run, unless a catch-fault will catch it (N7a).
-        let last = f.ends_run() || (m.cur == 0 && !m.fault_would_be_caught());
+        // A fault in the entry ends the run, unless a catch-fault will catch it (N7a); a stack
+        // overflow it never catches.
+        let last = f.ends_run() || (m.cur == 0 && !(f.catchable() && m.fault_would_be_caught()));
         self.pending_return = false;
         // Usually inside the faulting statement; a deadlock or a full heap found after a step
         // can find the task parked on a `Retry`, between statements.

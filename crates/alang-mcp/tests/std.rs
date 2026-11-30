@@ -137,7 +137,7 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "http.internal.parse-absolute",
-        "lib.std.http.internal.parse-absolute/body/fn-body/arm[1]/rhs/then/let-body/then/then/let-body/let-body/scrutinee/arg[0]/then/arg[2]",
+        "lib.std.http.internal.parse-absolute/body/fn-body/arm[1]/rhs/let-body/then/let-body/arm[1]/rhs/let-body/let-body/scrutinee/arg[0]/then/arg[2]",
         "- a\n+ rest",
         "equivalent: a is a prefix of rest (the bytes before the first / or ?), so the substring \
          of rest that drops a's final ':' is the same as a's",
@@ -288,6 +288,8 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.url-examples", "http.internal.parse-absolute"),
     ("http.internal.url-examples", "http.internal.parts"),
     ("http.internal.url-examples", "http.internal.resolve-from"),
+    ("http.internal.url-examples", "http.internal.scheme-name"),
+    ("http.internal.url-examples", "http.internal.scheme-text?"),
     ("http.internal.url-examples", "http.internal.target"),
     ("http.internal.url-examples", "http.internal.url-of"),
     ("http.internal.urls-agree", "http.internal.authority"),
@@ -1666,8 +1668,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // The counts as a real run reports them (std 0.3.0 adds std.net and std.http; 0.5.0
         // adds std.map's internal walks to-list, keys and values, and the walks-agree law; N6
         // adds std.net's Stream, stream-read, stream-write, stream-close and tls-connect-within,
-        // and std.http's internal scheme (with its spec), parts, url-of, default-port, origin
-        // (with its spec), rfc-3986 and dial, less internal.key).
+        // and std.http's internal scheme (with its spec), the Scheme type, scheme-name,
+        // scheme-text?, parts, url-of, default-port, origin (with its spec), rfc-3986 and dial,
+        // less internal.key).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1676,7 +1679,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 885, 0, 1, 0),
+            (1, 888, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.6.0");

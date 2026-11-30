@@ -674,7 +674,10 @@ fn https_keep_alive_reuses_a_tls_connection() {
 }
 
 /// The pool is keyed by origin: an http and an https server on 127.0.0.1 (two ports, one
-/// plain and one TLS) each keep their own connection across interleaved requests.
+/// plain and one TLS) each keep their own connection across interleaved requests. The ports
+/// differ, so this checks the host:port part of the key end to end; the scheme part (an http
+/// and an https url on the same host and port get different keys) is pinned by
+/// internal.origin's spec examples.
 #[test]
 fn the_pool_is_keyed_by_scheme_host_and_port() {
     let ca = Ca::new("alang test CA");
@@ -782,11 +785,11 @@ fn https_verification_failures_are_tls_errors() {
 }
 
 /// The stale-connection retry applies to https: the server closes the pooled TLS connection
-/// (with close_notify) after the first response; the second get is sent again on a new one.
-#[test]
-fn a_stale_pooled_tls_connection_is_retried_for_get() {
+/// after the first response, with close_notify (the next read is EOF) or without it (a bare
+/// FIN, which reads as (Err (Reset))); either way the second get is sent again on a new one.
+fn stale_tls_retry(close_notify: bool) {
     let ca = Ca::new("alang test CA");
-    let srv = serve_with(&good_leaf(&ca), |i, s| {
+    let srv = serve_with(&good_leaf(&ca), move |i, s| {
         if read_request(s).is_none() {
             return;
         }
@@ -795,8 +798,10 @@ fn a_stale_pooled_tls_connection_is_retried_for_get() {
             return;
         }
         if i == 0 {
-            s.conn.send_close_notify();
-            let _ = s.flush();
+            if close_notify {
+                s.conn.send_close_notify();
+                let _ = s.flush();
+            }
             let _ = s.sock.shutdown(std::net::Shutdown::Write);
             let _ = how_it_ended(s);
         } else {
@@ -812,7 +817,18 @@ fn a_stale_pooled_tls_connection_is_retried_for_get() {
     );
     assert_eq!(
         value(&c, &src, 0),
-        "(Pair (Ok (Pair 200 \"one\")) (Ok (Pair 200 \"two\")))"
+        "(Pair (Ok (Pair 200 \"one\")) (Ok (Pair 200 \"two\")))",
+        "close_notify {close_notify}"
     );
-    assert_eq!(conns(&srv), 2);
+    assert_eq!(conns(&srv), 2, "close_notify {close_notify}");
+}
+
+#[test]
+fn a_stale_pooled_tls_connection_is_retried_for_get() {
+    stale_tls_retry(true);
+}
+
+#[test]
+fn a_stale_pooled_tls_connection_closed_without_close_notify_is_retried() {
+    stale_tls_retry(false);
 }

@@ -628,7 +628,7 @@ fn a_bad_url_is_refused_before_sending() {
     let c = image();
     for (url, err) in [
         ("ftp://127.0.0.1/", "(UnsupportedScheme)"),
-        ("mailto:a@127.0.0.1", "(UnsupportedScheme)"),
+        ("mailto:a@127.0.0.1", "(BadUrl)"),
         ("https:/127.0.0.1/", "(BadUrl)"),
         ("127.0.0.1/", "(BadUrl)"),
         ("http://127.0.0.1/a b", "(BadUrl)"),

@@ -96,16 +96,25 @@
 ; u's scheme: "http" or "https".
 (def internal.scheme : (-> Url (! [] String)) (fn (u) (match u ((HttpUrl _ _ _ _) "http") ((HttpsUrl _ _ _ _) "https"))))
 
-; (k scheme host port path query) on u's fields, scheme as internal.scheme gives it.
+; The two schemes a Url may have, so code that rebuilds a Url from its fields cannot get a
+; third one.
+(data internal.Scheme (internal.Http) (internal.Https))
+
+; A scheme's name, as URLs write it.
+(def internal.scheme-name (fn (s) (match s ((internal.Http) "http") ((internal.Https) "https"))))
+
+; (k scheme host port path query) on u's fields.
 (def internal.parts (fn (u k) (match u
-  ((HttpUrl h p path q) (k "http" h p path q))
-  ((HttpsUrl h p path q) (k "https" h p path q)))))
+  ((HttpUrl h p path q) (k (internal.Http) h p path q))
+  ((HttpsUrl h p path q) (k (internal.Https) h p path q)))))
 
-; The Url with scheme s ("https", else http) and these fields.
-(def internal.url-of (fn (s h p path q) (if (eq s "https") (HttpsUrl h p path q) (HttpUrl h p path q))))
+; The Url with scheme s and these fields.
+(def internal.url-of (fn (s h p path q) (match s
+  ((internal.Http) (HttpUrl h p path q))
+  ((internal.Https) (HttpsUrl h p path q)))))
 
-; Scheme s's port when a URL gives none: 443 for "https", else 80.
-(def internal.default-port (fn (s) (if (eq s "https") 443 80)))
+; Scheme s's port when a URL gives none: 80 for http, 443 for https.
+(def internal.default-port (fn (s) (match s ((internal.Http) 80) ((internal.Https) 443))))
 
 (spec internal.origin : (-> Url (! [exn] String))
   (prop examples (fn () (all (fn (p) (match p ((Pair u s) (eq (internal.origin u) s))))
@@ -115,7 +124,7 @@
 ; "scheme://host:port", the port always written and the host as addr-show writes it (in
 ; brackets when it has a ':'): the pool's key, and what a redirect compares to decide whether
 ; credentials go along (A27).
-(def internal.origin (fn (u) (internal.parts u (fn (s h p _ _) (string-append s (string-append "://" (addr-show (NetAddr h p))))))))
+(def internal.origin (fn (u) (internal.parts u (fn (s h p _ _) (string-append (internal.scheme-name s) (string-append "://" (addr-show (NetAddr h p))))))))
 
 ; The Host header's value: the host (in brackets when it has a ':', an IPv6 literal), then
 ; :port unless the port is d, the scheme's default.
@@ -159,39 +168,42 @@
                       (Cons (eq (url-parse (string-append "HtTp" (substring 4 (string-length s) s))) (Ok u)) (Nil)))))))))
   (prop examples (fn () (internal.url-parse-examples url-parse))))
 (def url-parse : (-> String (! [exn] (Result Url HttpError))) (fn (s) (internal.parse-absolute (internal.before s "#"))))
-; t, an absolute URL without its fragment, as url-parse reads it: a scheme (RFC 3986's syntax,
-; else BadUrl) that is http or https in any case (else UnsupportedScheme), then "//" and the
-; authority, path and query.
+; t, an absolute URL without its fragment, as url-parse reads it: a scheme (RFC 3986's syntax)
+; then "//" (else BadUrl), the scheme http or https in any case (else UnsupportedScheme), then
+; the authority, path and query.
 (def internal.parse-absolute (fn (t) (match (string-find ":" t)
   ((None) (Err (BadUrl)))
-  ((Some i) (if (internal.has-scheme t)
-    (let ((scheme (internal.lower (substring 0 i t))) (after (substring (+ i 1) (string-length t) t)))
-      (if (if (eq scheme "http") true (eq scheme "https"))
-        (if (starts-with "//" after)
-          (let ((rest (substring 2 (string-length after) after)))
-            (let ((a (internal.before (internal.before rest "/") "?")))
-              (match (internal.authority (if (ends-with ":" a) (substring 0 (- (string-length a) 1) a) a) (internal.default-port scheme))
-                ((None) (Err (BadUrl)))
-                ((Some (Pair h p)) (match (internal.split-target (substring (string-length a) (string-length rest) rest))
-                  ((Pair path q) (internal.make-url scheme h p (if (eq path "") "/" path) q)))))))
-          (Err (BadUrl)))
-        (Err (UnsupportedScheme))))
-    (Err (BadUrl)))))))
+  ((Some i) (let ((name (substring 0 i t)) (after (substring (+ i 1) (string-length t) t)))
+    (if (if (internal.scheme-text? name) (starts-with "//" after) false)
+      (let ((lname (internal.lower name)))
+        (match (if (eq lname "http") (Some (internal.Http)) (if (eq lname "https") (Some (internal.Https)) (None)))
+          ((None) (Err (UnsupportedScheme)))
+          ((Some scheme)
+            (let ((rest (substring 2 (string-length after) after)))
+              (let ((a (internal.before (internal.before rest "/") "?")))
+                (match (internal.authority (if (ends-with ":" a) (substring 0 (- (string-length a) 1) a) a) (internal.default-port scheme))
+                  ((None) (Err (BadUrl)))
+                  ((Some (Pair h p)) (match (internal.split-target (substring (string-length a) (string-length rest) rest))
+                    ((Pair path q) (internal.make-url scheme h p (if (eq path "") "/" path) q))))))))))
+      (Err (BadUrl))))))))
 
 (spec url-show : (-> Url (! [exn] String))
   (prop examples (fn () (internal.url-show-examples url-show))))
 (def url-show : (-> Url (! [exn] String)) (fn (u) (internal.parts u (fn (s h p path q)
-  (string-append s (string-append "://" (string-append (internal.host-port h p (internal.default-port s)) (internal.target path q))))))))
+  (string-append (internal.scheme-name s) (string-append "://" (string-append (internal.host-port h p (internal.default-port s)) (internal.target path q))))))))
 
-; Whether r starts with a scheme: a letter, then letters, digits, + - or ., then a ':'.
+; Whether s is a scheme's text: a letter, then letters, digits, + - or ..
+(def internal.scheme-text? (fn (s) (match (chars s)
+  ((Cons c cs) (if (is-alpha c)
+                   (all (fn (d) (if (is-alpha d) true (if (is-digit d) true (if (eq d #\+) true (if (eq d #\-) true (eq d #\.))))))
+                        cs)
+                   false))
+  ((Nil) false))))
+
+; Whether r starts with a scheme: scheme text, then a ':'.
 (def internal.has-scheme (fn (r) (match (string-find ":" r)
   ((None) false)
-  ((Some i) (match (chars (substring 0 i r))
-    ((Cons c cs) (if (is-alpha c)
-                     (all (fn (d) (if (is-alpha d) true (if (is-digit d) true (if (eq d #\+) true (if (eq d #\-) true (eq d #\.))))))
-                          cs)
-                     false))
-    ((Nil) false))))))
+  ((Some i) (internal.scheme-text? (substring 0 i r))))))
 
 ; RFC 3986 §5.2.4 on an absolute path: a "." segment goes, a ".." segment takes the one before
 ; it with it, and a path ending in "." or ".." ends in "/". The fold keeps the segments so far
@@ -221,7 +233,7 @@
 ; URL keeps its own scheme, every other reference takes base's.
 (def internal.resolve-from (fn (base r) (internal.parts base (fn (s h p bpath _)
   (if (internal.has-scheme r) (result-map internal.normalized (url-parse r))
-    (if (starts-with "//" r) (result-map internal.normalized (url-parse (string-append s (string-append ":" r))))
+    (if (starts-with "//" r) (result-map internal.normalized (url-parse (string-append (internal.scheme-name s) (string-append ":" r))))
       (if (eq r "") (Ok base)
         (if (starts-with "?" r) (internal.make-url s h p bpath (substring 1 (string-length r) r))
           (let ((abs (starts-with "/" r)))
@@ -242,7 +254,7 @@
   (if (eq t "") "x" t))))
 (def internal.as-path (fn (ps) (string-append "/" (join "/" (map internal.as-seg ps)))))
 ; An https url when sec, else an http one.
-(def internal.as-url (fn (sec m n ps q) (internal.url-of (if sec "https" "http") (internal.as-host m) (internal.below n 65536) (internal.as-path ps)
+(def internal.as-url (fn (sec m n ps q) (internal.url-of (if sec (internal.Https) (internal.Http)) (internal.as-host m) (internal.below n 65536) (internal.as-path ps)
                                                          (if (eq q "") "" (internal.as-seg q)))))
 ; The directory of the path made from ps: up to and including its last /.
 (def internal.dir-of (fn (ps) (string-append "/" (join "" (map (fn (s) (string-append (internal.as-seg s) "/")) (take (- (length ps) 1) ps))))))
@@ -272,10 +284,11 @@
       (Cons "http://h/a b" (Cons "http://h/a\tb" (Cons "http://h?a b" (Cons (string-append "http://h/a" (char->string (int->char 127))) (Cons "http://[::1/"
       (Cons "http://::1/" (Cons "http://h:80:80/" (Cons "://h" (Cons "http://#x" (Cons "1h://x" (Cons "h_x://y"
       (Cons "http://h/\r\nX: 1" (Cons "https" (Cons "https:/h" (Cons "hTTps://" (Cons "https://u@h/" (Cons "https://h:65536/"
-      (Cons "https://h/a b" (Cons "https:h" (Nil))))))))))))))))))))))))))))))))
+      (Cons "https://h/a b" (Cons "https:h" (Cons "mailto:a" (Cons "a+b-c.d:x" (Cons "localhost:8080" (Cons "ftp:/h/"
+      (Cons "h:x//y" (Nil)))))))))))))))))))))))))))))))))))))
     (Cons (all (fn (s) (eq (parse s) (Err (UnsupportedScheme))))
       (Cons "ftp://h" (Cons "FTP://x/y" (Cons "h://x" (Cons "httpx://h" (Cons "xhttp://h" (Cons "httpss://h"
-      (Cons "mailto:a" (Cons "a+b-c.d:x" (Cons "localhost:8080" (Nil)))))))))))
+      (Cons "a+b-c.d://x" (Nil)))))))))
     (Cons (all (fn (p) (match p ((Pair s u) (eq (parse s) (Ok u)))))
       (Cons (Pair "http://h" (HttpUrl "h" 80 "/" "")) (Cons (Pair "HTTP://H:8080" (HttpUrl "H" 8080 "/" ""))
       (Cons (Pair "http://h?q" (HttpUrl "h" 80 "/" "q")) (Cons (Pair "http://h/a?b?c" (HttpUrl "h" 80 "/a" "b?c"))
@@ -331,8 +344,8 @@
       (Cons (Pair "https://x/y/./z" "https://x/y/z") (Cons (Pair "HTTPS://x:443" "https://x/") (Cons (Pair "https://x:80/" "https://x:80/")
       (Nil))))))))
     (Cons (all (fn (p) (match p ((Pair r e) (eq (resolve b r) (Err e)))))
-      (Cons (Pair "ftp://x" (UnsupportedScheme)) (Cons (Pair "g:h" (UnsupportedScheme)) (Cons (Pair "mailto:a" (UnsupportedScheme))
-      (Cons (Pair "a+b-c.d:x" (UnsupportedScheme)) (Cons (Pair "Z9:x" (UnsupportedScheme)) (Cons (Pair "a b" (BadUrl)) (Cons (Pair "?a b" (BadUrl))
+      (Cons (Pair "ftp://x" (UnsupportedScheme)) (Cons (Pair "g:h" (BadUrl)) (Cons (Pair "mailto:a" (BadUrl))
+      (Cons (Pair "a+b-c.d:x" (BadUrl)) (Cons (Pair "Z9://x" (UnsupportedScheme)) (Cons (Pair "a b" (BadUrl)) (Cons (Pair "?a b" (BadUrl))
       (Cons (Pair "/a\tb" (BadUrl)) (Cons (Pair "//" (BadUrl)) (Cons (Pair "//u@h/" (BadUrl)) (Cons (Pair "https:x" (BadUrl)) (Cons (Pair "https://u@h/" (BadUrl))
       (Nil))))))))))))))
     (Nil))))))
@@ -523,7 +536,7 @@
     (from-chars (append (take i cs) (Cons c (drop i cs))))))))
 
 (spec internal.check-request : (-> Request (! [exn] (Option String)))
-  (prop prints-clean (fn (sec m h n ps q path hs b raw) (let ((u (if raw (internal.url-of (if sec "https" "http") h n path q) (internal.as-url sec (string-append "h" m) n ps q))))
+  (prop prints-clean (fn (sec m h n ps q path hs b raw) (let ((u (if raw (internal.url-of (if sec (internal.Https) (internal.Http)) h n path q) (internal.as-url sec (string-append "h" m) n ps q))))
     (let ((r (if raw (HttpRequest m u hs b)
                (HttpRequest (internal.as-token m) u (map (fn (p) (match p ((Pair k v) (Pair (internal.as-token k) (internal.as-value v))))) hs) b))))
       (match (internal.check-request r)
@@ -1397,8 +1410,8 @@
   (prop examples (fn () (internal.redirect-examples internal.redirect))))
 ; The request a redirect response asks for: None when code is not 301, 302, 303, 307 or 308,
 ; or there is no Location; (Some (Err e)) when the Location does not resolve against the
-; request's url (url-resolve's error: UnsupportedScheme for a scheme other than http and
-; https, else BadUrl), or (Some (Err (InsecureRedirect))) when it leads from https to http;
+; request's url (url-resolve's error: UnsupportedScheme for "scheme://" with a scheme other
+; than http and https, else BadUrl), or (Some (Err (InsecureRedirect))) when it leads from https to http;
 ; else (Some (Ok next)). As Fetch and curl do (plan A28): a 303 turns every method but HEAD
 ; into a GET, and a 301 or 302 turns a POST into a GET; such a GET has no body and none of the
 ; Content-Length, Content-Type and Transfer-Encoding headers. Every other method, and every
@@ -1459,7 +1472,7 @@
         (Cons (eq (got 302 (HttpRequest "GET" u auth #x"") "//o/x") (Some (Ok (HttpRequest "GET" (HttpUrl "o" 80 "/x" "") (Cons (Pair "X" "1") (Nil)) #x""))))
         (Cons (eq (got 303 (HttpRequest "POST" u (append auth hs) #x"6869") "http://o/x") (Some (Ok (HttpRequest "GET" (HttpUrl "o" 80 "/x" "") (Cons (Pair "X" "1") (Cons (Pair "X" "1") (Nil))) #x""))))
         (Cons (eq (got 302 post "ftp://h/") (Some (Err (UnsupportedScheme))))
-        (Cons (eq (got 307 post "ftp:/h/") (Some (Err (UnsupportedScheme))))
+        (Cons (eq (got 307 post "ftp:/h/") (Some (Err (BadUrl))))
         (Cons (eq (got 307 post "http:h") (Some (Err (BadUrl))))
         ; schemes: http to https is followed (another origin, even on the same host and port, so
         ; credentials go); https to https keeps them on the same origin; https to http is refused
@@ -1526,12 +1539,12 @@
 (def internal.dial (fn (cl u) (match cl ((HttpClient ca _ _ _ _) (internal.parts u (fn (s h p _ _)
   (match (tcp-connect h p)
     ((Err e) (Err (Net e)))
-    ((Ok c) (if (eq s "https")
-      (match (tls-connect h ca c)
+    ((Ok c) (match s
+      ((internal.Https) (match (tls-connect h ca c)
         ((Ok t) (Ok (NetTls t)))
         ((Err (TlsNet e)) (Err (Net e)))
-        ((Err e) (Err (Tls e))))
-      (Ok (NetPlain c)))))))))))
+        ((Err e) (Err (Tls e)))))
+      ((internal.Http) (Ok (NetPlain c))))))))))))
 
 ; The exchange on a new connection.
 (def internal.fresh (fn (cl k req) (match req ((HttpRequest _ u _ _)

@@ -1,9 +1,10 @@
 ; std.heap: priority queues as leftist heaps. A heap holds its own order: heap-empty and
 ; heap-from-list order by compare, heap-empty-by and heap-from-list-by by a given comparison, and
-; every other operation uses the heap's stored order (heap-merge the first heap's). Insert and
-; pop are O(log n), and merge too when both heaps order by compare (else it is linear in the
-; second heap); peek and size are O(1) worst case. Subject last (S1): the element first, the heap
-; last; heap-merge is a symmetric combiner and keeps its natural order.
+; every other operation uses the heap's stored order (heap-merge the first heap's, except that
+; merging into an empty heap gives the other heap's order). Insert and pop are O(log n), and
+; merge too when both heaps order by compare (else it is linear in the second heap); peek and
+; size are O(1) worst case. Subject last (S1): the element first, the heap last; heap-merge takes
+; two heaps of the same type and keeps its natural order.
 (namespace std.heap)
 (use std.list)
 (use std.option)

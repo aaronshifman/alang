@@ -199,8 +199,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified (merge is symmetric but for which tree wins a tie at the roots)",
+         those are eq; for a heap-empty-by/heap-from-list-by order they pop in an order \
+         that depends on how the heap was built (heap.Heap caveat (4)) (merge is symmetric but for which tree wins a tie at the roots)",
     ),
     (
         "heap.heap-merge",
@@ -216,8 +216,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified (merge is symmetric but for which tree wins a tie at the roots)",
+         those are eq; for a heap-empty-by/heap-from-list-by order they pop in an order \
+         that depends on how the heap was built (heap.Heap caveat (4)) (merge is symmetric but for which tree wins a tie at the roots)",
     ),
     (
         "heap.heap-to-sorted",
@@ -233,8 +233,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified (on a tie the other root goes on top)",
+         those are eq; for a heap-empty-by/heap-from-list-by order they pop in an order \
+         that depends on how the heap was built (heap.Heap caveat (4)) (on a tie the other root goes on top)",
     ),
     (
         "heap.internal.merge",
@@ -243,8 +243,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified ((<= c -1) is (< c 0) on Ints: on a tie the other root goes on top)",
+         those are eq; for a heap-empty-by/heap-from-list-by order they pop in an order \
+         that depends on how the heap was built (heap.Heap caveat (4)) ((<= c -1) is (< c 0) on Ints: on a tie the other root goes on top)",
     ),
     (
         "heap.internal.merge",
@@ -253,8 +253,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified (node puts the higher-ranked child on the left, so the swap \
+         those are eq; for a heap-empty-by/heap-from-list-by order they pop in an order \
+         that depends on how the heap was built (heap.Heap caveat (4)) (node puts the higher-ranked child on the left, so the swap \
          differs only when the two ranks are equal, and then only in which child is left)",
     ),
     (
@@ -264,8 +264,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified (merge is symmetric but for which tree wins a tie at the roots)",
+         those are eq; for a heap-empty-by/heap-from-list-by order they pop in an order \
+         that depends on how the heap was built (heap.Heap caveat (4)) (merge is symmetric but for which tree wins a tie at the roots)",
     ),
     (
         "heap.internal.merge",
@@ -274,8 +274,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified (node puts the higher-ranked child on the left, so the swap \
+         those are eq; for a heap-empty-by/heap-from-list-by order they pop in an order \
+         that depends on how the heap was built (heap.Heap caveat (4)) (node puts the higher-ranked child on the left, so the swap \
          differs only when the two ranks are equal, and then only in which child is left)",
     ),
     (
@@ -285,8 +285,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified (merge is symmetric but for which tree wins a tie at the roots)",
+         those are eq; for a heap-empty-by/heap-from-list-by order they pop in an order \
+         that depends on how the heap was built (heap.Heap caveat (4)) (merge is symmetric but for which tree wins a tie at the roots)",
     ),
     (
         "heap.internal.pairs",
@@ -295,8 +295,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) at the same cost; it changes \
          only which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified (merge is symmetric but for which tree wins a tie at the roots)",
+         those are eq; for a heap-empty-by/heap-from-list-by order they pop in an order \
+         that depends on how the heap was built (heap.Heap caveat (4)) (merge is symmetric but for which tree wins a tie at the roots)",
     ),
     (
         "http.internal.number",
@@ -828,7 +828,10 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "heap.internal.rebuild",
         "(merge-all cmp (map single (elements t (Nil)))): no literal, condition or operator, \
          and every variable or argument swap changes its type; merge-all is mutated through \
-         ops-stay-valid (LAW_TARGETS)",
+         ops-stay-valid (LAW_TARGETS). elements and single have no spec of their own: \
+         elements' mutants (swapping l and r, or the two recursive calls) only reorder the \
+         list, which changes only the tie order of the rebuilt heap (heap.Heap caveat (4)), \
+         and single is one constructor call whose only mutant is its rank literal",
     ),
     (
         "heap.heap-size",
@@ -1524,7 +1527,8 @@ fn the_heap_s7_examples_are_equal() {
 /// them: (1) a `-by` heap shows as `(heap-from-list …)` of its pop sequence, and pasting that
 /// back gives a compare-ordered heap; (2) a max-heap and a min-heap of the same elements are not
 /// `eq` unless the pop sequence is a palindrome; (3) empty heaps are `eq` whatever their order;
-/// (4) elements that tie under the order pop in build order, so equal multisets can differ.
+/// (4) elements that tie under the order pop in an order that depends on how the heap was
+/// built, so equal multisets can differ.
 #[test]
 fn a_heap_with_its_own_order_shows_and_compares_by_its_pop_sequence() {
     let c = image();
@@ -1577,8 +1581,9 @@ fn a_heap_with_its_own_order_shows_and_compares_by_its_pop_sequence() {
             assert_eq!(same_hash, "true", "{ys}");
         }
     }
-    // (4) Ordered by a key (x mod 8), 10 and 2 compare 0, so they pop in build order: the two
-    // heaps hold the same elements but are not equal, hash apart and show apart.
+    // (4) Ordered by a key (x mod 8), 10 and 2 compare 0, so their order depends on how each
+    // heap was built: the two heaps hold the same elements but are not equal, hash apart and
+    // show apart. Which of the two pops first is unspecified, so only the difference is pinned.
     let key = "(fn (a b) (compare (bit-and a 7) (bit-and b 7)))";
     let (k1, k2) = (
         format!("(heap-from-list-by {key} (Cons 10 (Cons 2 (Nil))))"),
@@ -1586,14 +1591,7 @@ fn a_heap_with_its_own_order_shows_and_compares_by_its_pop_sequence() {
     );
     assert_eq!(run(&format!("(eq {k1} {k2})")), "false");
     assert_eq!(run(&format!("(eq (hash {k1}) (hash {k2}))")), "false");
-    assert_eq!(
-        run(&format!("(show {k1})")),
-        format!("{:?}", "(heap-from-list (Cons 2 (Cons 10 (Nil))))")
-    );
-    assert_eq!(
-        run(&format!("(show {k2})")),
-        format!("{:?}", "(heap-from-list (Cons 10 (Cons 2 (Nil))))")
-    );
+    assert_ne!(run(&format!("(show {k1})")), run(&format!("(show {k2})")));
     // (3) Empty heaps are equal whatever their order.
     assert_eq!(
         run(&format!("(eq heap-empty (heap-empty-by {max}))")),

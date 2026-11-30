@@ -14,6 +14,8 @@ pub const EDGE_INTS: [i64; 5] = [0, 1, -1, INT_MIN, INT_MAX];
 /// half of those one of [`SPECIAL_FLOATS`], half one of [`EDGE_MAGNITUDES`].
 pub const SPECIAL_FLOATS: [f64; 5] = [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
 /// Subnormals, the smallest normals, the largest finite values, and huge and tiny magnitudes.
+/// Deliberately asymmetric, as N5a A1 lists it: the largest subnormal, 1e-300 and EPSILON
+/// appear only positive, and their negatives are not drawn.
 pub const EDGE_MAGNITUDES: [f64; 11] = [
     f64::from_bits(1), // smallest subnormal, 4.9e-324
     -f64::from_bits(1),

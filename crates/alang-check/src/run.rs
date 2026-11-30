@@ -324,7 +324,7 @@ pub(crate) fn runnable(
 
 /// The cached result of running `p` against `implementation`. A record of a verdict that
 /// needs no run (written by an older version) is ignored: it may be stale. So is a sampled
-/// verdict drawn by an older sampler (N5a A2): its inputs missed what the sampler draws now.
+/// pass by an older generator (see [`stale_sampled_pass`]).
 fn cached_run(
     cb: &Codebase,
     p: &PropInfo,
@@ -334,8 +334,18 @@ fn cached_run(
         r.status != "unimplemented"
             && r.status != "type_mismatch"
             && r.status != "effectful"
-            && !(r.evidence == "sampled" && r.generator < GENERATOR_VERSION)
+            && !stale_sampled_pass(r)
     }))
+}
+
+/// Whether `r` is a sampled pass drawn by an older generator than [`GENERATOR_VERSION`] (N5a
+/// A2): its inputs may have missed what the generator draws now, so it runs again. A sampled
+/// failure is kept, since its counterexample fails whatever drew it; so are example,
+/// exhaustive and proved records, whose inputs don't come from the generator.
+pub(crate) fn stale_sampled_pass(r: &CheckRecord) -> bool {
+    r.status == "passed"
+        && record_evidence(r) == Evidence::Sampled
+        && r.generator < GENERATOR_VERSION
 }
 
 /// Whether `p`'s owner (a spec's target, or the law) or `p` itself has a stored todo entry, so
@@ -681,7 +691,8 @@ pub(crate) fn verdict(t: Trial) -> (Status, Option<String>) {
 
 /// Checks the properties in `scope`, running those whose cached result is missing, or passed
 /// with fewer trials, or (under `exhaustive`) passed short of an example or a complete
-/// enumeration, or when a seed is given; and records what ran. A pass weaker than the cached
+/// enumeration, or a sampled pass by an older generator (see `cached_run`), or when a seed is
+/// given; and records what ran. A pass weaker than the cached
 /// pass is not recorded: the cached one is kept and reported.
 ///
 /// A requested `cfg.trial.halt` ends the call early, as if its time ran out: the properties

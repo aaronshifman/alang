@@ -146,7 +146,7 @@ fn float_properties_hold() {
 fn a_nan_counterexample_pastes_back() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define("(law reflexive (fn (x) (<=. x x)))").unwrap();
-    // NaN is 1 in 100 sampled Floats (N5a A1), so 100 trials can miss it: run 1000.
+    // NaN is 1 in 100 sampled Floats (N5a A1, S5-5), so 100 trials can miss it: run 1000.
     let cfg = CheckConfig {
         trials: 1000,
         ..generous()

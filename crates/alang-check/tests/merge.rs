@@ -78,6 +78,25 @@ fn the_stronger_pass_wins_whichever_side_it_is_on() {
     }
 }
 
+/// A sampled pass by an older generator loses to any current pass, even a weaker one, and a
+/// current sampled pass replaces it whichever has more trials (N5a A2).
+#[test]
+fn a_current_pass_beats_a_stale_sampled_pass() {
+    let stale = CheckRecord {
+        generator: 0,
+        ..pass(Evidence::Sampled, 1000)
+    };
+    for fresh in [
+        pass(Evidence::Example, 1),
+        pass(Evidence::Sampled, 50),
+        pass(EX4, 30),
+        pass(Evidence::Proved, 0),
+    ] {
+        assert!(prefer_incoming(&stale, &fresh), "{fresh:?} replaces it");
+        assert!(!prefer_incoming(&fresh, &stale), "{fresh:?} is kept");
+    }
+}
+
 fn status(s: &str) -> CheckRecord {
     CheckRecord {
         status: s.into(),

@@ -1182,7 +1182,8 @@ mod tests {
     fn an_image_without_the_generator_column_gets_it() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "CREATE TABLE checks (
+            "CREATE TABLE groups (hash BLOB PRIMARY KEY, kind TEXT NOT NULL, bytes BLOB NOT NULL);
+             CREATE TABLE checks (
                prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
                status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL, counterexample TEXT, fault TEXT, discarded INTEGER,
                evidence TEXT NOT NULL DEFAULT 'sampled', bound INTEGER, complete INTEGER NOT NULL DEFAULT 0,
@@ -1194,8 +1195,13 @@ mod tests {
             params![&m(1, 0).hash.0[..]],
         )
         .unwrap();
+        // An image of the current format (6 on main 3750549): the column comes without a
+        // format bump or migration.
+        c.execute_batch(&format!("PRAGMA user_version = {IMAGE_VERSION}"))
+            .unwrap();
         assert!(!has_column(&c, "checks", "generator").unwrap());
         init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), IMAGE_VERSION);
         assert!(has_column(&c, "checks", "generator").unwrap());
         let r = get_check(&c, m(1, 0), None).unwrap().unwrap();
         assert_eq!(

@@ -9,10 +9,13 @@ use alang_syntax::Diagnostic;
 
 use crate::evidence::Evidence;
 use crate::prove::combine::false_failure;
-use crate::run::{Status, runnable};
+use crate::run::{Status, runnable, stale_sampled_pass};
 
-fn rank(r: &CheckRecord) -> ((u8, u32), u32) {
+/// A pass's rank: any pass beats a sampled pass by an older generator (N5a A2), then the
+/// stronger evidence, then more trials.
+fn rank(r: &CheckRecord) -> (bool, (u8, u32), u32) {
     (
+        !stale_sampled_pass(r),
         Evidence::from_parts(&r.evidence, r.bound, r.complete).strength(),
         r.trials,
     )
@@ -36,8 +39,9 @@ fn contradicts(a: &CheckRecord, b: &CheckRecord) -> bool {
 
 /// Whether `incoming` replaces `current`, a row for the same key that another check wrote
 /// meanwhile. A failure with a counterexample beats a pass, whichever side it is on. Of two
-/// passes, the stronger evidence (then more trials) wins: proved, then exhaustive (complete,
-/// then the larger bound), sampled, example. A tie, or any other pair, goes to the newer row,
+/// passes, a sampled pass by an older generator loses to any other; then the stronger evidence
+/// (then more trials) wins: proved, then exhaustive (complete, then the larger bound), sampled,
+/// example. A tie, or any other pair, goes to the newer row,
 /// `incoming`.
 pub fn prefer_incoming(current: &CheckRecord, incoming: &CheckRecord) -> bool {
     if contradicts(current, incoming) {

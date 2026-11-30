@@ -3673,6 +3673,9 @@ static struct timespec abs_deadline(int64_t at) {
     /* no pthread_condattr_setclock here: express the monotonic deadline on the realtime clock */
     int64_t d = at - mono_ms();
     if (d < 0) d = 0;
+    /* At most a day: macOS's pthread_cond_timedwait may overflow on a far deadline (a saturated
+     * INT_MAX63 one) and spin the timer thread. The timer loop re-checks the heap when it wakes. */
+    if (d > 86400000) d = 86400000;
     clock_gettime(CLOCK_REALTIME, &ts);
     int64_t ns = (int64_t)ts.tv_nsec + (d % 1000) * 1000000;
     ts.tv_sec += (time_t)(d / 1000 + ns / 1000000000);
@@ -3803,14 +3806,15 @@ static void timer_start(void) {
     }
     pthread_detach(th);
 }
-/* Arms a timer waking `t` at `at` (monotonic ms). Under tlock; `t` has no armed timer, and the
- * timer thread was started (pthread_once, never under the tlock spinlock). */
+/* Tells the timer thread the heap changed, so it recomputes its wait. */
 static void timer_kick(void) {
     pthread_mutex_lock(&tmx);
     tkick = 1;
     pthread_cond_signal(&tcv);
     pthread_mutex_unlock(&tmx);
 }
+/* Arms a timer waking `t` at `at` (monotonic ms). Under tlock; `t` has no armed timer, and the
+ * timer thread was started (pthread_once, never under the tlock spinlock). */
 static void arm_locked(Task *t, int64_t at) {
     atomic_fetch_add(&pending, 1);
     theap_push((Timer){ at, tseq++, t, NULL });

@@ -590,9 +590,8 @@ impl Machine<'_, '_, '_> {
 
     /// Whether a catchable task-local fault (`Fault::catchable`) raised now in the current task
     /// would be caught by a `catch-fault` (for a debugger: a fault in the entry is then not the
-    /// run's end). Not
-    /// while the task is cancelled (`catch_at`). During a drop the fault ends it and goes on
-    /// from where it began, so only the frames below the outermost drop count.
+    /// run's end). Not while the task is cancelled (`catch_at`). During a drop the fault ends it
+    /// and goes on from where it began, so only the frames below the outermost drop count.
     pub(crate) fn fault_would_be_caught(&self) -> bool {
         let t = self.task();
         if t.cancel {

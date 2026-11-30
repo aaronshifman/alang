@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @fc9de9ca0b44c22547c9e2fdbcd532007fdd0d5285ab08565e349f2d2f08906d.0
+## #1 2026-11-25T00:00:00Z @f3deda5582e39a8c57b6d572aa27c8d6edea3993ad7367dc68353b1609d8404e.0
 (internal.encode-head status headers) is "HTTP/1.1 STATUS REASON\r\n", each header as "name: value\r\n" in order, then "\r\n": a response head, with the reason from internal.reason ("" for a status not in its table: "HTTP/1.1 299 \r\n"). It writes the headers it is given: the caller removes the user's Content-Length, Transfer-Encoding and Connection headers, adds the framing ones, and checks every name with internal.token? and every value with internal.clean-value? first (A12). parse-response reads its output back to the same status, reason and headers.

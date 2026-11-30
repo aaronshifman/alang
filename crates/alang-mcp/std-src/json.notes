@@ -2,7 +2,22 @@
 A JSON value (RFC 8259). Integer literals that fit in 63 bits are JInt and every other number is JFloat (S5-2); a JFloat prints as `show` does, always with a fraction or an exponent (`1.0`, `-0.0`, `1.0e300`), so it reads back as a float. An object is its ordered list of key/value pairs: input order and duplicate keys are kept (S5-3), json-get reads the last value for a key and json-to-map converts. The type is transparent: build values with the constructors, such as `(JObj (Cons (Pair "a" (JInt 1)) (Nil)))`. Every value is valid JSON except a JFloat that is NaN or infinite, which json-print refuses.
 
 == json.JsonError
-`(JsonError offset reason)`: the byte offset into the parsed text where the problem was found, or -1 for a print error, and the reason.
+`(JsonError offset reason)`: the byte offset into the parsed text where the problem was found, or -1 for a print error, and the reason. A user type of the same shape, `(X Int String)`, is the same type (N3 A20) and displays under the user's name.
+
+== json.json-str
+A JStr's string, or (None) for anything else.
+
+== json.json-int
+A JInt's value, or (None) for anything else, a JFloat included (use json-float to read both).
+
+== json.json-bool
+A JBool's value, or (None) for anything else.
+
+== json.json-arr
+A JArr's elements, or (None) for anything else.
+
+== json.json-obj
+A JObj's key/value pairs, in order with duplicates kept, or (None) for anything else; json-to-map gives a Map.
 
 == json.json-get
 `(json-get key j)`: the value of the last pair with that key in an object, or (None) when there is none or j is not an object. O(n) in the object's pairs; for many lookups, convert once with json-to-map.
@@ -30,7 +45,7 @@ Limits: at most 512 arrays and objects may be open at once; the 513th `[` or `{`
 Reasons: unexpected end of input (also for a text that stops inside true, false or null), unexpected character, trailing characters, bad number, number out of range, unterminated string, control character in string, bad escape, bad \u escape, lone surrogate, expected ',' or ']', expected ',' or '}', expected ':', expected a string key, nesting deeper than 512.
 
 == json.json-print
-Compact JSON text: no spaces, `"key":value`, `[]` and `{}` for empty containers. Strings escape `"`, `\` and the control chars below 0x20 (as \b \t \n \f \r, or \u00XX); every other char is written as it is (UTF-8), DEL (0x7f) and U+2028/U+2029 included. That is valid JSON, but escape those yourself before embedding the text in a JavaScript `<script>`. A NaN or infinite JFloat is `(Err (JsonError -1 "cannot print NaN or infinity at PATH"))`, PATH naming the first one in document order from `$`: `[i]` for an array element, `.key` for a member whose key matches [A-Za-z_$][A-Za-z0-9_$]*, and `["key"]` (the key escaped as a JSON string) for any other key, as in `$.items[2]["a.b"]`. Linear in the output: 14,000 values (219 kB) print in about 5.6M eval steps, so about 400 kB of output fits one call within the default budget.
+Compact JSON text: no spaces, `"key":value`, `[]` and `{}` for empty containers. Strings escape `"`, `\` and the control chars below 0x20 (as \b \t \n \f \r, or \u00XX); every other char is written as it is (UTF-8), DEL (0x7f) and U+2028/U+2029 included. That is valid JSON, but escape those yourself before embedding the text in a JavaScript `<script>`. A NaN or infinite JFloat is `(Err (JsonError -1 "cannot print NaN or infinity at PATH"))`, PATH naming the first one in document order from `$`: `[i]` for an array element, `.key` for a member whose key matches [A-Za-z_$][A-Za-z0-9_$]*, and `["key"]` (the key escaped as a JSON string) for any other key, as in `$.items[2]["a.b"]`. Linear in the output: 14,000 values (219 kB) print in about 5.6M eval steps, so about 350 kB of output (less for json-pretty) fits one call within the default budget.
 
 == json.json-pretty
 `(json-pretty indent j)`: JSON.stringify's layout with indent spaces a level: one element or `"key": value` pair a line, `[]` and `{}` for empty containers, and no trailing newline. As in JSON.stringify, an indent above 10 is 10, and an indent of 0 or less is json-print. Errors as json-print's.

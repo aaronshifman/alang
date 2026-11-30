@@ -26,16 +26,16 @@ Accepts exactly: an optional -, then one or more ASCII digits 0-9 (leading zeros
 Width is counted in chars, not bytes: (pad-left 3 #\0 "é") is "00é". A string already at least width chars long is returned unchanged.
 
 == string.contains
-(contains needle s): whether needle occurs in s; "" occurs in every string. (string-find needle s) gives where. Its row has exn only because it uses chars; it never fails.
+(contains needle s): whether needle occurs in s; "" occurs in every string. (string-find needle s) gives where. Its row has exn only because it uses chars; it never fails. A non-matching search over roughly 107k chars fits one call's default step budget.
 
 == string.pad-right
 Width is counted in chars, not bytes: (pad-right 3 #\. "é") is "é..". A string already at least width chars long is returned unchanged.
 
 == string.words
-The non-empty runs of non-is-space chars, in order: (words "  a\tb\n") is ("a" "b"), (words "") is Nil. is-space chars: space \t \n \r VT FF; other Unicode spaces, such as U+00A0 (no-break space), are not separators.
+The non-empty runs of non-is-space chars, in order: (words "  a\tb\n") is ("a" "b"), (words "") is Nil. is-space chars: space \t \n \r VT FF; other Unicode spaces, such as U+00A0 (no-break space), are not separators. Roughly 76k chars fit one call's default step budget.
 
 == string.trim-start
-s without its leading is-space chars (space \t \n \r VT FF); trim drops both ends.
+s without its leading is-space chars (space \t \n \r VT FF); trim drops both ends. Roughly 146k chars fit one call's default step budget.
 
 == string.trim-end
-s without its trailing is-space chars (space \t \n \r VT FF); trim drops both ends.
+s without its trailing is-space chars (space \t \n \r VT FF); trim drops both ends. Roughly 99k chars fit one call's default step budget.

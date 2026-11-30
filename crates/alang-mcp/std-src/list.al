@@ -194,6 +194,127 @@
   ((Cons x r) (let ((keep (p x))) (match (partition p r) ((Pair ys ns)
     (if keep (Pair (Cons x ys) ns) (Pair ys (Cons x ns))))))))))
 
+; ---------------------------------------------------------------- extras
+
+(spec last : (forall (a) (-> (List a) (! [] (Option a))))
+  (prop nil (fn () (eq (last (the (List Int) (Nil))) (None))))
+  (prop snoc (fn (xs x) (eq (last (append xs (Cons x (Nil)))) (Some x))))
+  (prop example (fn () (eq (last (Cons 1 (Cons 2 (Cons 3 (Nil))))) (Some 3)))))
+(def last : (forall (a) (-> (List a) (! [] (Option a)))) (fn (xs) (match xs ((Nil) (None)) ((Cons x r) (match r ((Nil) (Some x)) ((Cons _ _) (last r)))))))
+
+(spec zip-with : (forall (a b c e) (-> (-> a b (! e c)) (List a) (List b) (! e (List c))))
+  (prop order (fn (xs ys) (eq (zip-with (fn (x y) (- x y)) xs ys)
+                              (map (fn (p) (match p ((Pair x y) (- x y)))) (zip xs ys)))))
+  (prop example (fn () (eq (zip-with (fn (x y) (- x y)) (Cons 5 (Cons 7 (Nil))) (Cons 1 (Cons 2 (Cons 3 (Nil)))))
+                           (Cons 4 (Cons 5 (Nil)))))))
+(def zip-with : (forall (a b c e) (-> (-> a b (! e c)) (List a) (List b) (! e (List c)))) (fn (f xs ys) (match xs ((Nil) (Nil))
+  ((Cons x r) (match ys ((Nil) (Nil)) ((Cons y s) (let ((z (f x y))) (Cons z (zip-with f r s)))))))))
+(law zip-with-pair-is-zip (fn (xs ys) (eq (zip-with (fn (x y) (Pair x y)) xs ys) (zip xs ys))))
+
+(spec enumerate : (forall (a) (-> (List a) (! [] (List (Pair Int a)))))
+  (prop is-zip-range (fn (xs) (eq (enumerate xs) (zip (range 0 (length xs)) xs))))
+  (prop example (fn () (eq (enumerate (Cons 7 (Cons 8 (Nil)))) (Cons (Pair 0 7) (Cons (Pair 1 8) (Nil)))))))
+(def internal.enumerate-from : (forall (a) (-> Int (List a) (! [] (List (Pair Int a))))) (fn (i xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons (Pair i x) (internal.enumerate-from (+ i 1) r))))))
+(def enumerate : (forall (a) (-> (List a) (! [] (List (Pair Int a))))) (fn (xs) (internal.enumerate-from 0 xs)))
+
+(spec group-by : (forall (a k e) (-> (-> a (! e k)) (List a) (! e (List (Pair k (List a))))))
+  (prop concat-is-input (fn (xs) (eq (concat (map (fn (g) (match g ((Pair _ ys) ys))) (group-by (fn (x) (compare x 0)) xs))) xs)))
+  (prop keys-match (fn (xs) (all (fn (g) (match g ((Pair k ys) (match ys ((Nil) false)
+                                    ((Cons _ _) (all (fn (y) (eq (compare y 0) k)) ys))))))
+                                 (group-by (fn (x) (compare x 0)) xs))))
+  (prop adjacent-keys-differ (fn (xs) (internal.no-adjacent-equal (map (fn (g) (match g ((Pair k _) k))) (group-by (fn (x) (compare x 0)) xs)))))
+  (prop example (fn () (eq (group-by (fn (x) (compare x 2)) (Cons 1 (Cons 0 (Cons 3 (Cons 5 (Cons -4 (Nil)))))))
+                           (Cons (Pair -1 (Cons 1 (Cons 0 (Nil)))) (Cons (Pair 1 (Cons 3 (Cons 5 (Nil)))) (Cons (Pair -1 (Cons -4 (Nil))) (Nil))))))))
+; cur: the current run, reversed; done: finished groups, reversed.
+(def internal.group-go : (forall (a k e) (-> (-> a (! e k)) k (List a) (List (Pair k (List a))) (List a) (! e (List (Pair k (List a)))))) (fn (key k cur done xs) (match xs
+  ((Nil) (reverse (Cons (Pair k (reverse cur)) done)))
+  ((Cons y r) (let ((ky (key y)))
+    (if (eq ky k) (internal.group-go key k (Cons y cur) done r)
+        (internal.group-go key ky (Cons y (Nil)) (Cons (Pair k (reverse cur)) done) r)))))))
+(def group-by : (forall (a k e) (-> (-> a (! e k)) (List a) (! e (List (Pair k (List a)))))) (fn (key xs) (match xs ((Nil) (Nil))
+  ((Cons x r) (let ((k (key x))) (internal.group-go key k (Cons x (Nil)) (Nil) r))))))
+
+(spec dedup : (forall (a) (-> (List a) (! [] (List a))))
+  (prop is-group-keys (fn (xs) (let ((ys (map (fn (x) (% x 2)) xs)))
+    (eq (dedup ys) (map (fn (g) (match g ((Pair k _) k))) (group-by (fn (y) y) ys))))))
+  (prop no-adjacent-equal (fn (xs) (internal.no-adjacent-equal (dedup (map (fn (x) (% x 2)) xs)))))
+  (prop idempotent (fn (xs) (eq (dedup (dedup xs)) (dedup xs))))
+  (prop example (fn () (eq (dedup (Cons 1 (Cons 1 (Cons 2 (Cons 1 (Nil)))))) (Cons 1 (Cons 2 (Cons 1 (Nil))))))))
+(def dedup : (forall (a) (-> (List a) (! [] (List a)))) (fn (xs) (map (fn (g) (match g ((Pair k _) k))) (group-by (fn (x) x) xs))))
+
+(spec intersperse : (forall (a) (-> a (List a) (! [] (List a))))
+  (prop nil (fn (s) (eq (intersperse s (the (List Int) (Nil))) (Nil))))
+  (prop single (fn (x s) (eq (intersperse s (Cons x (Nil))) (Cons x (Nil)))))
+  (prop cons2 (fn (x y r s) (eq (intersperse s (Cons x (Cons y r))) (Cons x (Cons s (intersperse s (Cons y r)))))))
+  (prop length (fn (xs s) (eq (length (intersperse s xs)) (match xs ((Nil) 0) ((Cons _ _) (- (* 2 (length xs)) 1)))))))
+(def intersperse : (forall (a) (-> a (List a) (! [] (List a)))) (fn (sep xs) (match xs ((Nil) (Nil))
+  ((Cons x r) (match r ((Nil) xs) ((Cons _ _) (Cons x (Cons sep (intersperse sep r)))))))))
+
+(spec chunks : (forall (a) (-> Int (List a) (! [] (List (List a)))))
+  (prop concat (fn (xs n) (eq (concat (chunks n xs)) xs)))
+  (prop sizes (fn (xs n) (internal.chunk-sizes-ok (if (< n 1) 1 n) (chunks n xs))))
+  (prop nonpositive (fn (xs n) (if (< n 1) (eq (chunks n xs) (chunks 1 xs)) true)))
+  (prop example (fn () (eq (chunks 2 (Cons 1 (Cons 2 (Cons 3 (Nil)))))
+                           (Cons (Cons 1 (Cons 2 (Nil))) (Cons (Cons 3 (Nil)) (Nil)))))))
+(def internal.chunks-go : (forall (a) (-> Int Int (List a) (List (List a)) (List a) (! [] (List (List a))))) (fn (w k cur done xs) (match xs
+  ((Nil) (reverse (match cur ((Nil) done) ((Cons _ _) (Cons (reverse cur) done)))))
+  ((Cons x r) (if (eq (+ k 1) w)
+                  (internal.chunks-go w 0 (Nil) (Cons (reverse (Cons x cur)) done) r)
+                  (internal.chunks-go w (+ k 1) (Cons x cur) done r))))))
+(def chunks : (forall (a) (-> Int (List a) (! [] (List (List a))))) (fn (n xs) (internal.chunks-go (if (< n 1) 1 n) 0 (Nil) (Nil) xs)))
+
+; (range lo hi) with hi < lo is (Nil), so the model covers n > length.
+(spec windows : (forall (a) (-> Int (List a) (! [] (List (List a)))))
+  (prop model (fn (xs k) (let ((n (% k 6)))
+    (eq (windows n xs) (if (< n 1) (Nil)
+      (map (fn (i) (take n (drop i xs))) (range 0 (+ (- (length xs) n) 1))))))))
+  (prop example (fn () (eq (windows 2 (Cons 1 (Cons 2 (Cons 3 (Nil)))))
+                           (Cons (Cons 1 (Cons 2 (Nil))) (Cons (Cons 2 (Cons 3 (Nil))) (Nil)))))))
+(def internal.windows-go : (forall (a) (-> Int Int (List a) (! [] (List (List a))))) (fn (n len xs) (if (< len n) (Nil)
+  (match xs ((Nil) (Nil)) ((Cons _ r) (Cons (take n xs) (internal.windows-go n (- len 1) r)))))))
+(def windows : (forall (a) (-> Int (List a) (! [] (List (List a))))) (fn (n xs) (if (< n 1) (Nil) (internal.windows-go n (length xs) xs))))
+
+(spec scan : (forall (a b e) (-> (-> b a (! e b)) b (List a) (! e (List b))))
+  (prop nil (fn (z) (eq (scan (fn (acc x) (- acc x)) z (Nil)) (Cons z (Nil)))))
+  (prop cons (fn (z x xs) (eq (scan (fn (acc y) (- acc y)) z (Cons x xs))
+                              (Cons z (scan (fn (acc y) (- acc y)) (- z x) xs)))))
+  (prop last-is-fold (fn (z xs) (eq (last (scan (fn (acc y) (- acc y)) z xs))
+                                    (Some (fold (fn (acc y) (- acc y)) z xs))))))
+(def scan : (forall (a b e) (-> (-> b a (! e b)) b (List a) (! e (List b)))) (fn (f acc xs) (Cons acc (match xs ((Nil) (Nil)) ((Cons x r) (let ((b (f acc x))) (scan f b r)))))))
+
+; Models.
+(def internal.no-adjacent-equal (fn (xs) (match xs ((Nil) true)
+  ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (eq x y) false (internal.no-adjacent-equal r))))))))
+(def internal.chunk-sizes-ok (fn (w cs) (match cs ((Nil) true)
+  ((Cons c r) (match r ((Nil) (let ((n (length c))) (if (<= 1 n) (<= n w) false)))
+                       ((Cons _ _) (if (eq (length c) w) (internal.chunk-sizes-ok w r) false)))))))
+
+; The walks behind the extras, mutated through these laws (LAW_TARGETS): each restates its
+; public function's spec in one law. The group-by laws start internal.group-go themselves, as
+; group-by does: a mutant that drops the walk's `eq` loosens the first-order requirement on
+; group-by's key type, so group-by would go to todo and a law through it would never run it.
+(law enumerate-is-zip-range (fn (xs) (eq (enumerate xs) (zip (range 0 (length xs)) xs))))
+(law group-by-is-runs (fn (xs) (let ((gs (match xs ((Nil) (Nil))
+  ((Cons x r) (internal.group-go (fn (y) (compare y 0)) (compare x 0) (Cons x (Nil)) (Nil) r)))))
+  (if (eq (concat (map (fn (g) (match g ((Pair _ ys) ys))) gs)) xs)
+      (if (all (fn (g) (match g ((Pair k ys) (match ys ((Nil) false)
+                 ((Cons _ _) (all (fn (y) (eq (compare y 0) k)) ys)))))) gs)
+          (internal.no-adjacent-equal (map (fn (g) (match g ((Pair k _) k))) gs))
+          false)
+      false))))
+; n in -4..4, so chunks both split and don't.
+(law chunks-are-sized (fn (xs k) (let ((n (% k 5)) (cs (chunks (% k 5) xs)))
+  (if (eq (concat cs) xs) (internal.chunk-sizes-ok (if (< n 1) 1 n) cs) false))))
+; A run's key is its first element's: keys equal under eq can still differ (Refs compare by
+; contents).
+(law group-by-keeps-first-key (fn () (let ((a (ref 0)) (b (ref 0)))
+  (match (internal.group-go (fn (r) r) a (Cons a (Nil)) (Nil) (Cons b (Nil)))
+    ((Nil) false)
+    ((Cons g _)(match g ((Pair k _) (let ((u (ref-set! 1 a))) (eq (ref-get k) 1)))))))))
+(law windows-is-model (fn (xs k) (let ((n (% k 6)))
+  (eq (windows n xs) (if (< n 1) (Nil)
+    (map (fn (i) (take n (drop i xs))) (range 0 (+ (- (length xs) n) 1))))))))
+
 ; ---------------------------------------------------------------- sorting
 
 ; Models (structural, so obviously right): insertion sort by `compare`, and a stable

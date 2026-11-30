@@ -180,6 +180,18 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: min is commutative (it returns one argument, at most both; its spec)",
     ),
     (
+        "list.chunks",
+        "lib.std.list.chunks/body/fn-body/arg[0]/cond",
+        "- (< n 1)\n+ (<= n 1)",
+        "equivalent: the conditions differ only at n = 1, where the then-arm's 1 is n",
+    ),
+    (
+        "list.chunks",
+        "lib.std.list.chunks/body/fn-body/arg[0]/cond/arg[1]",
+        "- 1\n+ 2",
+        "equivalent: (< n 2) differs from (< n 1) only at n = 1, where the then-arm's 1 is n",
+    ),
+    (
         "net.internal.room",
         "lib.std.net.internal.room/body/fn-body/else",
         "- (lib.std.int.max 1 (lib.std.int.min (- (+ m extra) (bytes-length b)) 65536))\n+ (lib.std.int.max (lib.std.int.min (- (+ m extra) (bytes-length b)) 65536) 1)",
@@ -304,6 +316,14 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.urls-agree", "http.internal.split-target"),
     ("http.internal.urls-agree", "http.internal.target"),
     ("int.pow-is-repeated-multiplication", "int.internal.pow-up"),
+    ("list.chunks-are-sized", "list.internal.chunks-go"),
+    (
+        "list.enumerate-is-zip-range",
+        "list.internal.enumerate-from",
+    ),
+    ("list.group-by-is-runs", "list.internal.group-go"),
+    ("list.group-by-keeps-first-key", "list.internal.group-go"),
+    ("list.windows-is-model", "list.internal.windows-go"),
     ("map.internal.ops-stay-valid", "map.internal.balance"),
     ("map.internal.ops-stay-valid", "map.internal.glue"),
     ("map.internal.ops-stay-valid", "map.internal.heavy"),
@@ -341,6 +361,12 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "array.array-map",
         "array-from-list of a map over array-to-list: no literal, condition or operator, and \
          every variable or argument swap changes its type; all three have specs",
+    ),
+    (
+        "list.dedup",
+        "the keys of (group-by (fn (x) x) xs): no literal, condition or operator, and every \
+         variable or argument swap changes its type; the algorithm is internal.group-go, \
+         mutated through group-by-is-runs and group-by-keeps-first-key (LAW_TARGETS)",
     ),
     (
         "list.sort-by",
@@ -1493,6 +1519,12 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("list.concat-map", "already compliant", "f xs"),
     ("list.partition", "already compliant", "p xs"),
     ("list.sort-by", "already compliant", "key xs"),
+    ("list.zip-with", "exempt", "f xs ys"),
+    ("list.group-by", "already compliant", "key xs"),
+    ("list.intersperse", "subject-last", "sep xs"),
+    ("list.chunks", "subject-last", "n xs"),
+    ("list.windows", "subject-last", "n xs"),
+    ("list.scan", "already compliant", "f acc xs"),
     ("map.map-get", "subject-last", "k m"),
     ("map.map-has", "subject-last", "k m"),
     ("map.map-update", "subject-last", "f k m"),
@@ -1770,7 +1802,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // adds std.net's Stream, stream-read, stream-write, stream-close and tls-connect-within,
         // and std.http's internal scheme (with its spec), the Scheme type, scheme-name,
         // scheme-text?, parts, url-of, default-port, origin (with its spec), rfc-3986 and dial,
-        // less internal.key).
+        // less internal.key;
+        // N5a adds the list extras).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1779,7 +1812,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 888, 0, 1, 0),
+            (1, 937, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");

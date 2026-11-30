@@ -1,0 +1,2 @@
+(namespace list)
+(spec dedup : (forall (a) (-> (List a) (! [] (List a)))) (prop example (fn () (eq (dedup (Cons 1 (Cons 1 (Cons 2 (Cons 1 (Nil)))))) (Cons 1 (Cons 2 (Cons 1 (Nil))))))) (prop idempotent (fn (xs) (eq (dedup (dedup xs)) (dedup xs)))) (prop is-group-keys (fn (xs) (let ((ys (map (fn (x) (% x 2)) xs))) (eq (dedup ys) (map (fn (g) (match g ((Pair k _) k))) (group-by (fn (y) y) ys)))))) (prop no-adjacent-equal (fn (xs) (no-adjacent-equal (dedup (map (fn (x) (% x 2)) xs))))))

@@ -104,7 +104,13 @@ fn clang_failures_and_overrides() {
     let built = build(&cb, "main", &hello).unwrap_or_else(|ds| panic!("{ds:#?}"));
     assert!(built.ll.contains("declare i64 @rt_p_tls_connect("));
     let size = std::fs::metadata(&hello).unwrap().len();
-    assert!(size < 1_000_000, "hello world is {size} bytes");
+    // Linux links statically (glibc): about 1.2 MB.
+    let small = if cfg!(target_os = "linux") {
+        1_600_000
+    } else {
+        1_000_000
+    };
+    assert!(size < small, "hello world is {size} bytes");
 
     unsafe { std::env::remove_var("XDG_CACHE_HOME") };
     let _ = std::fs::remove_dir_all(&dir);

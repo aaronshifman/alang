@@ -132,18 +132,18 @@ typedef struct {
     WaitQ senders, recvs;
 } ChanO;
 typedef struct { Hdr h; Lock lock; int held; WaitQ waiters; W v; } MutexO;
-/* A socket (N4): a Conn or a Listener, or (N6) a TlsConn (T_TLS). Born shared (atomic RC), like
- * a Mutex: it may cross tasks. Every syscall on `fd` happens under `lock`, so tcp-close never
- * races a read on a reused descriptor (plan A15). `rwait` (a reader or accepter) and `wwait` (a writer, or the connecter
- * of a half-made conn) are set only while that task is parked (plan A14); whoever wakes it
- * clears them. `writer` is the task whose tcp-write holds the write slot, from the write's start
- * until it returns, by any exit, a cancellation's unwind included (A14, refined at Task 13): a
- * second writer is Busy even while the first is woken but not yet run. A read or an accept is
- * Busy only while another is parked (`rwait`). `slot` is its index in the poller's table (plan
- * A5). The addresses are cached when it is made, so a closed socket still reports them (plan
- * A2). A TlsConn's `tls` is its AlangTls (owned; every call on it is under `lock`) and `sni` the
- * server name it was made for (malloc'd, NUL-terminated); both NULL for a Conn or a Listener.
- * They are fields in every build, so the object code is the same with or without ALANG_TLS. */
+/* A socket (N4): a Conn or a Listener, or (N6) a TlsConn (T_TLS). Born shared (atomic RC), like a
+ * Mutex: it may cross tasks. Every syscall on `fd` happens under `lock`, so tcp-close never races a
+ * read on a reused descriptor (plan A15). `rwait` (a reader or accepter) and `wwait` (a writer, or
+ * the connecter of a half-made conn) are set only while that task is parked (plan A14); whoever
+ * wakes it clears them. `writer` is the task whose tcp-write holds the write slot, from the write's
+ * start until it returns, by any exit, a cancellation's unwind included (A14, refined at Task 13):
+ * a second writer is Busy even while the first is woken but not yet run. A read or an accept is
+ * Busy only while another is parked (`rwait`). `slot` is its index in the poller's table (plan A5).
+ * The addresses are cached when it is made, so a closed socket still reports them (plan A2). A
+ * TlsConn's `tls` is its AlangTls (owned; every call on it is under `lock`) and `sni` the server
+ * name it was made for (malloc'd, NUL-terminated); both NULL for a Conn or a Listener. They are
+ * fields in every build, so the object code is the same with or without ALANG_TLS. */
 typedef struct {
     Hdr h; Lock lock; int fd; int closed;
     Task *rwait, *wwait;
@@ -4790,7 +4790,7 @@ W rt_p_tls_info(int32_t fid, W t) {
     const uint8_t *v = NULL, *a = NULL;
     size_t vl = 0, al = 0;
     /* Copied under the lock (the handle lends them), built after it: a version is a few bytes
-     * and an ALPN protocol name at most 255. */
+     * and an ALPN protocol name at most 255, so the clamps below are defensive. */
     char vb[32], ab[256];
     lock(&s->lock);
     alang_tls_info(TLS(s), &v, &vl, &a, &al);

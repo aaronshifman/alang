@@ -68,6 +68,7 @@ dependencies = [
  "alang-lower",
  "alang-store",
  "alang-syntax",
+ "alang-tls-testkit",
  "alang-types",
  "blake3",
 ]

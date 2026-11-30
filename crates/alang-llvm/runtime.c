@@ -89,8 +89,8 @@ static void unlock(Lock *l) { atomic_store_explicit(&l->v, 0, memory_order_relea
 /* ---- objects -------------------------------------------------------------------------- */
 typedef struct { uint32_t rc; uint16_t tag : 14, mut : 1, shared : 1; uint16_t arity; } Hdr;
 /* Runtime object tags, from emit.rs's FIRST_RESERVED_TAG up; constructor tags are below. `tag` has
- * 14 bits, so 3 more fit after T_LISTENER (0x3FFC). */
-enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX, T_CONT, T_BYTES, T_CONN, T_LISTENER };
+ * 14 bits, so 2 more fit after T_TLS (0x3FFD). */
+enum { T_STR = 0x3FF0, T_FLOAT, T_ARRAY, T_REF, T_CLOSURE, T_TASK, T_SCOPE, T_CHAN, T_MUTEX, T_CONT, T_BYTES, T_CONN, T_LISTENER, T_TLS };
 /* A continuation (V7, H34): defined with the handlers, below. */
 typedef struct ContO ContO;
 typedef struct { Hdr h; W f[]; } Ctor;
@@ -132,8 +132,8 @@ typedef struct {
     WaitQ senders, recvs;
 } ChanO;
 typedef struct { Hdr h; Lock lock; int held; WaitQ waiters; W v; } MutexO;
-/* A socket (N4): a Conn or a Listener. Born shared (atomic RC), like a Mutex: it may cross tasks.
- * Every syscall on `fd` happens under `lock`, so tcp-close never races a read on a reused
+/* A socket (N4): a Conn or a Listener, or (N6) a TlsConn (T_TLS). Born shared (atomic RC), like
+ * a Mutex: it may cross tasks. Every syscall on `fd` happens under `lock`, so tcp-close never races a read on a reused
  * descriptor (plan A15). `rwait` (a reader or accepter) and `wwait` (a writer, or the connecter
  * of a half-made conn) are set only while that task is parked (plan A14); whoever wakes it
  * clears them. `writer` is the task whose tcp-write holds the write slot, from the write's start
@@ -141,7 +141,9 @@ typedef struct { Hdr h; Lock lock; int held; WaitQ waiters; W v; } MutexO;
  * second writer is Busy even while the first is woken but not yet run. A read or an accept is
  * Busy only while another is parked (`rwait`). `slot` is its index in the poller's table (plan
  * A5). The addresses are cached when it is made, so a closed socket still reports them (plan
- * A2). */
+ * A2). A TlsConn's `tls` is its AlangTls (owned; every call on it is under `lock`) and `sni` the
+ * server name it was made for (malloc'd, NUL-terminated); both NULL for a Conn or a Listener.
+ * They are fields in every build, so the object code is the same with or without ALANG_TLS. */
 typedef struct {
     Hdr h; Lock lock; int fd; int closed;
     Task *rwait, *wwait;
@@ -149,6 +151,8 @@ typedef struct {
     int registered;           /* epoll: added once, then re-armed with MOD */
     uint32_t slot, gen;       /* its poller slot, and that slot's generation */
     struct sockaddr_storage local, peer;
+    void *tls;                /* AlangTls *, under lock */
+    char *sni;
 } SockO;
 static _Atomic int64_t socks_open; /* open descriptors, for ALANG_CHECK_LEAKS (plan A21) */
 static void sock_destroy(SockO *s);
@@ -489,7 +493,8 @@ void rt_dec(W w) {
         }
         case T_MUTEX: dpush(t, ((MutexO *)h)->v); break;
         case T_CONN:
-        case T_LISTENER: sock_destroy((SockO *)h); break;
+        case T_LISTENER:
+        case T_TLS: sock_destroy((SockO *)h); break;
         case T_CONT:
             if (cont_zero((ContO *)h)) goto next; /* kept until its drop has run */
             break;
@@ -537,6 +542,7 @@ static void mark_shared(W w) {
         case T_MUTEX:
         case T_CONN:
         case T_LISTENER:
+        case T_TLS:
         case T_CONT: break; /* never reached: a continuation is never shared */
         case T_ARRAY: {
             Arr *a = (Arr *)h;
@@ -3953,28 +3959,42 @@ static void sock_wait(SockO *s, int write, const char *what, int32_t fid) {
         raise_cancel(me);
     }
 }
-/* rt_dec of the last reference (never parks). See the protocol above. */
+#ifdef ALANG_TLS
+static void tls_shut(SockO *s);
+static void tls_release(SockO *s);
+#endif
+/* Closes `s` once and wakes both waiters, which see `closed`. A TlsConn first queues close_notify
+ * and makes one non-blocking attempt to send it (N6 plan A7). Under s->lock. */
+static void sock_close_locked(SockO *s) {
+    if (s->closed) return;
+#ifdef ALANG_TLS
+    if (s->tls) tls_shut(s);
+#endif
+    s->closed = 1;
+    fd_close(s->fd);
+    sock_wake(&s->rwait);
+    sock_wake(&s->wwait);
+}
+/* rt_dec of the last reference (never parks). See the protocol above. A TlsConn closes as
+ * tls-close does (N6 plan A7), then frees its AlangTls, which never calls back into the runtime,
+ * so this is safe under the lock. */
 static void sock_destroy(SockO *s) {
     lock(&plock);
     pslot_release(s->slot);
     unlock(&plock);
     lock(&s->lock); /* waits out a poller event that found `s` before the release */
     if (s->rwait || s->wwait || s->writer) INTERNAL(-1, "a socket was freed with a waiter");
-    if (!s->closed) {
-        s->closed = 1;
-        fd_close(s->fd);
-    }
+    sock_close_locked(s);
+#ifdef ALANG_TLS
+    tls_release(s);
+#endif
     unlock(&s->lock);
+    free(s->sni);
 }
-/* tcp-close, listener-close (plan A15): closes once and wakes both waiters, which see `closed`. */
+/* tcp-close, listener-close (plan A15), tls-close (N6 plan A21). */
 static void sock_close(SockO *s) {
     lock(&s->lock);
-    if (!s->closed) {
-        s->closed = 1;
-        fd_close(s->fd);
-        sock_wake(&s->rwait);
-        sock_wake(&s->wwait);
-    }
+    sock_close_locked(s);
     unlock(&s->lock);
 }
 
@@ -4068,9 +4088,9 @@ static W addr_pair(int32_t fid, const struct sockaddr_storage *a) {
 
 static W net_ok(int32_t fid, W v) { return mk_ctor1(fid, P_OK, v); }
 static W net_errc(int32_t fid, int p) { return mk_ctor1(fid, P_ERR, mk_ctor0(p)); }
-/* (Err e) for an errno by plan A10's table (as alang-interp's NetErr::from), or -2 for
+/* The NetError for an errno by plan A10's table (as alang-interp's NetErr::from), or -2 for
  * HostNotFound. Any other errno is (NetOther "<strerror> (os error N)"), Rust's io::Error text. */
-static W net_err(int32_t fid, int e) {
+static W net_error(int32_t fid, int e) {
     int p;
     switch (e) {
     case -2: p = P_HOST_NOT_FOUND; break;
@@ -4086,11 +4106,13 @@ static W net_err(int32_t fid, int e) {
     default: {
         char m[256];
         os_text(e, m, sizeof m);
-        return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_NET_OTHER, mk_str(fid, m, (int64_t)strlen(m))));
+        return mk_ctor1(fid, P_NET_OTHER, mk_str(fid, m, (int64_t)strlen(m)));
     }
     }
-    return net_errc(fid, p);
+    return mk_ctor0(p);
 }
+/* (Err e) for an errno, as net_error. */
+static W net_err(int32_t fid, int e) { return mk_ctor1(fid, P_ERR, net_error(fid, e)); }
 /* A port argument: net.bad_port outside 0..=65535 (plan A11). */
 static int want_port(int32_t fid, W w) {
     int64_t p = want_int(fid, w);
@@ -4104,7 +4126,8 @@ static int64_t want_size(int32_t fid, W w) {
     return n;
 }
 static SockO *want_sock(int32_t fid, W w, int tag) {
-    if (!IS_PTR(w) || HDR(w)->tag != tag) INTERNAL(fid, tag == T_CONN ? "expected a Conn" : "expected a Listener");
+    if (!IS_PTR(w) || HDR(w)->tag != tag)
+        INTERNAL(fid, tag == T_CONN ? "expected a Conn" : tag == T_TLS ? "expected a TlsConn" : "expected a Listener");
     return AS(SockO, w);
 }
 /* Plan A7: a host the resolver is never asked about. */
@@ -4415,12 +4438,338 @@ W rt_p_conn_addrs(int32_t fid, W c) {
     return p;
 }
 W rt_p_listener_addr(int32_t fid, W l) { return addr_pair(fid, &want_sock(fid, l, T_LISTENER)->local); }
-/* N6 Task 2 stubs: replaced by the TLS runtime in Task 5. */
-W rt_p_tls_connect(int32_t fid, W n, W ca, W c) { yield_point(fid); (void)n; (void)ca; (void)c; INTERNAL(fid, "tls-connect is not implemented natively yet"); }
-W rt_p_tls_read(int32_t fid, W n, W t) { yield_point(fid); (void)n; (void)t; INTERNAL(fid, "tls-read is not implemented natively yet"); }
-W rt_p_tls_write(int32_t fid, W b, W t) { yield_point(fid); (void)b; (void)t; INTERNAL(fid, "tls-write is not implemented natively yet"); }
-W rt_p_tls_close(int32_t fid, W t) { (void)t; INTERNAL(fid, "tls-close is not implemented natively yet"); }
-W rt_p_tls_info(int32_t fid, W t) { (void)t; INTERNAL(fid, "tls-info is not implemented natively yet"); }
+/* ---- TLS (N6) ------------------------------------------------------------------------------ */
+/* Five builtins over alang-tls's C ABI (libalang_tls.a, N6 plan A2), mirroring
+ * alang-interp/src/tls.rs. The AlangTls never does IO: these move ciphertext between it and the
+ * socket, parking on the poller as the N4 builtins do, so cancellation, the one-reader-one-writer
+ * rule (plan A21) and socks_open stay N4's. Every call on an AlangTls is made under its socket's
+ * lock. Compiled only with -DALANG_TLS, which driver.rs passes when the program calls one of them
+ * (plan A10); otherwise the .ll only declares them. */
+#ifdef ALANG_TLS
+typedef struct AlangTls AlangTls;
+AlangTls *alang_tls_new(const uint8_t *name, size_t name_len, const uint8_t *pem, size_t pem_len,
+                        int has_pem, const uint8_t *alpn, size_t alpn_len);
+int alang_tls_feed(AlangTls *, const uint8_t *p, size_t n);
+size_t alang_tls_take(AlangTls *, const uint8_t **p);
+void alang_tls_sent(AlangTls *, size_t n);
+int64_t alang_tls_read(AlangTls *, uint8_t *p, size_t cap);
+size_t alang_tls_write(AlangTls *, const uint8_t *p, size_t n);
+void alang_tls_close(AlangTls *);
+int alang_tls_wants(const AlangTls *);
+int alang_tls_error(const AlangTls *, const uint8_t **msg, size_t *len);
+void alang_tls_info(const AlangTls *, const uint8_t **ver, size_t *vl, const uint8_t **alpn, size_t *al);
+void alang_tls_free(AlangTls *);
+enum { TLS_AGAIN = 0, TLS_CLOSE_NOTIFY = -1, TLS_TRUNCATED = -2, TLS_FAILED = -3 };
+enum { TLS_WANTS_OUTPUT = 2, TLS_WANTS_HANDSHAKE = 4, TLS_AFTER_HANDSHAKE = 6 };
+/* The most ciphertext one recv takes (the largest TLS record body, 16384 + 2048), and the most
+ * plaintext one tls-read returns, whatever its n (the interpreter's SCRATCH: they must agree). */
+#define TLS_RECORD 18432
+#define TLS_SCRATCH 16384
+
+#define TLS(s) ((AlangTls *)(s)->tls)
+
+/* Sends what alang-tls has for the wire. 0: all sent; EAGAIN: the socket is full; or an errno. */
+static int tls_flush(SockO *s) {
+    for (;;) {
+        const uint8_t *p;
+        size_t n = alang_tls_take(TLS(s), &p);
+        if (!n) return 0;
+        ssize_t r = send(s->fd, p, n, SEND_FLAGS);
+        if (r > 0) {
+            alang_tls_sent(TLS(s), (size_t)r);
+            continue;
+        }
+        int e = r == 0 ? EAGAIN : errno;
+        if (e == EINTR) continue;
+        return e == EWOULDBLOCK ? EAGAIN : e;
+    }
+}
+/* One recv into alang-tls (`*eof` says it was the transport's EOF). 0: fed; EAGAIN or another
+ * errno; or -k when the feed reports alang-tls's error kind k. */
+static int tls_pump(SockO *s, unsigned char *buf, size_t cap, int *eof) {
+    for (;;) {
+        ssize_t r = recv(s->fd, buf, cap, 0);
+        if (r >= 0) {
+            *eof = r == 0;
+            int k = alang_tls_feed(TLS(s), buf, (size_t)r);
+            return k ? -k : 0;
+        }
+        int e = errno;
+        if (e == EINTR) continue;
+        return e == EWOULDBLOCK ? EAGAIN : e;
+    }
+}
+/* The handshake completed at some point, even if the connection failed afterwards (the
+ * interpreter's Client::handshook): error kind 6, or no error and no handshake in progress. */
+static int tls_handshook(SockO *s) {
+    int k = alang_tls_error(TLS(s), NULL, NULL);
+    return k ? k == TLS_AFTER_HANDSHAKE : !(alang_tls_wants(TLS(s)) & TLS_WANTS_HANDSHAKE);
+}
+/* Plan A7, for sock_close_locked: queue close_notify and make one non-blocking attempt to send
+ * it, only once the handshake has finished on a connection that hasn't failed. */
+static void tls_shut(SockO *s) {
+    if (alang_tls_error(TLS(s), NULL, NULL) || (alang_tls_wants(TLS(s)) & TLS_WANTS_HANDSHAKE)) return;
+    alang_tls_close(TLS(s));
+    (void)tls_flush(s);
+}
+/* sock_destroy's: frees the AlangTls. */
+static void tls_release(SockO *s) {
+    if (s->tls) alang_tls_free(TLS(s));
+    s->tls = NULL;
+}
+/* (Err tls-error) for alang-tls's error kind `k` on handle `h` (plan A3, A5). */
+static W tls_fail(int32_t fid, AlangTls *h, int k) {
+    const uint8_t *m = NULL;
+    size_t ml = 0;
+    alang_tls_error(h, &m, &ml);
+    W e;
+    switch (k) {
+    case 1: e = mk_ctor1(fid, P_BAD_CERT, mk_str(fid, (const char *)m, (int64_t)ml)); break;
+    case 2: e = mk_ctor1(fid, P_NAME_MISMATCH, mk_str(fid, (const char *)m, (int64_t)ml)); break;
+    case 3: e = mk_ctor0(P_EXPIRED); break;
+    case 4: e = mk_ctor0(P_UNTRUSTED_ROOT); break;
+    default: e = mk_ctor1(fid, P_HANDSHAKE, mk_str(fid, (const char *)m, (int64_t)ml));
+    }
+    return mk_ctor1(fid, P_ERR, e);
+}
+/* (Err (TlsNet e)) for an errno. */
+static W tls_net(int32_t fid, int e) { return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_TLS_NET, net_error(fid, e))); }
+static W tls_errc(int32_t fid, int p) { return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_TLS_NET, mk_ctor0(p))); }
+/* A failure after the handshake (plan A6): (Err (NetOther "tls: TEXT")), every time. Under
+ * s->lock: the text is borrowed from the handle. */
+static W tls_late(int32_t fid, SockO *s) {
+    const uint8_t *m = NULL;
+    size_t ml = 0;
+    alang_tls_error(TLS(s), &m, &ml);
+    static const char fallback[] = "the connection failed";
+    if (!ml) {
+        m = (const uint8_t *)fallback;
+        ml = sizeof fallback - 1;
+    }
+    char *t = malloc(ml + 5);
+    if (!t) OOM(fid);
+    memcpy(t, "tls: ", 5);
+    memcpy(t + 5, m, ml);
+    W str = mk_str(fid, t, (int64_t)ml + 5);
+    free(t);
+    return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_NET_OTHER, str));
+}
+static void free_tls(AlangTls **h) { if (*h) alang_tls_free(*h); } /* a cleanup */
+
+/* Plan A4: takes the Conn's descriptor into a new TlsConn, unless the Conn is closed or busy
+ * (then it is left as it was). From the move on, every failure closes the socket: the half-made
+ * TlsConn `o` is a cleanup, so a failure, or a cancellation's unwind in sock_wait, drops it,
+ * and sock_destroy closes the descriptor and frees the AlangTls. A failure in the same read that
+ * completes the handshake gives (Ok t); its first use reports it (A6), as in the interpreter. */
+W rt_p_tls_connect(int32_t fid, W n, W ca, W c) {
+    yield_point(fid);
+    Str *name = want_str(fid, n);
+    Byt *pem = NULL;
+    if (IS_PTR(ca)) {
+        if (HDR(ca)->tag >= T_STR || HDR(ca)->arity != 1) INTERNAL(fid, "expected an Option");
+        pem = want_bytes(fid, AS(Ctor, ca)->f[0]);
+    }
+    SockO *old = want_sock(fid, c, T_CONN);
+    pthread_once(&ponce, poller_start);
+    lock(&old->lock);
+    int busy = old->rwait || old->wwait || old->writer, closed = old->closed;
+    unlock(&old->lock);
+    if (closed) return tls_errc(fid, P_CLOSED);
+    if (busy) return tls_errc(fid, P_BUSY);
+    /* Outside every lock: it may read the system trust store. */
+    AlangTls *h __attribute__((cleanup(free_tls))) =
+        alang_tls_new((const uint8_t *)name->b, (size_t)name->len, pem ? pem->b : NULL,
+                      pem ? (size_t)pem->len : 0, pem != NULL, NULL, 0);
+    int k = alang_tls_error(h, NULL, NULL);
+    if (k) {
+        sock_close(old); /* plan A5: a setup failure closes the Conn too */
+        return tls_fail(fid, h, k);
+    }
+    W o __attribute__((cleanup(drop_word))) = new_shared(fid, T_TLS, sizeof(SockO));
+    SockO *s = AS(SockO, o);
+    s->fd = -1;
+    s->closed = 1; /* until the descriptor moves in */
+    s->tls = h;
+    h = NULL;
+    s->sni = malloc((size_t)name->len + 1);
+    if (!s->sni) OOM(fid);
+    memcpy(s->sni, name->b, (size_t)name->len + 1);
+    lock(&plock);
+    pslot_take(s);
+    unlock(&plock);
+    /* The move (plan A11), checking the Conn again: it may have changed since. The descriptor
+     * keeps its registration, so epoll re-arms it with MOD (kqueue's EV_ADD replaces the udata);
+     * the old slot's stale events find a closed Conn with no waiter. socks_open is unchanged. */
+    lock(&old->lock);
+    if (old->closed || old->rwait || old->wwait || old->writer) {
+        int p = old->closed ? P_CLOSED : P_BUSY;
+        unlock(&old->lock);
+        return tls_errc(fid, p);
+    }
+    s->fd = old->fd;
+    s->registered = old->registered;
+    s->local = old->local;
+    s->peer = old->peer;
+    s->closed = 0;
+    old->fd = -1;
+    old->closed = 1;
+    unlock(&old->lock);
+    unsigned char *buf __attribute__((cleanup(free_buf))) = malloc(TLS_RECORD);
+    if (!buf) OOM(fid);
+    lock(&s->lock);
+    for (;;) {
+        int e = tls_flush(s);
+        if (e == EAGAIN) {
+            sock_wait(s, 1, "tls-connect", fid);
+            continue;
+        }
+        if (e) {
+            unlock(&s->lock);
+            return tls_net(fid, e);
+        }
+        if (tls_handshook(s)) break;
+        int eof = 0;
+        e = tls_pump(s, buf, TLS_RECORD, &eof);
+        if (e == EAGAIN) {
+            sock_wait(s, 0, "tls-connect", fid);
+            continue;
+        }
+        if (e > 0) {
+            unlock(&s->lock);
+            return tls_net(fid, e);
+        }
+        if (e < 0) {
+            (void)tls_flush(s); /* the alert, if the socket takes it now */
+            if (tls_handshook(s)) break;
+            W r = tls_fail(fid, TLS(s), -e);
+            unlock(&s->lock);
+            return r;
+        }
+        /* A guard against spinning on EOF: should a feed ever accept one mid-handshake, every
+         * later recv would be empty too. */
+        if (eof && !tls_handshook(s)) {
+            unlock(&s->lock);
+            static const char m[] = "connection closed during the handshake";
+            return mk_ctor1(fid, P_ERR, mk_ctor1(fid, P_HANDSHAKE, mk_str(fid, m, sizeof m - 1)));
+        }
+    }
+    unlock(&s->lock);
+    W r = o;
+    o = 0;
+    return net_ok(fid, r);
+}
+/* At most n bytes, and at most TLS_SCRATCH (as the interpreter); #x"" at close_notify, (Reset)
+ * at an EOF without it (plan A6). Ciphertext alang-tls wants to send goes out as far as the
+ * socket takes it, never parking (A21). The buffers are freed before a park, as tcp-read's. */
+W rt_p_tls_read(int32_t fid, W n, W t) {
+    yield_point(fid);
+    int64_t k = want_size(fid, n);
+    SockO *s = want_sock(fid, t, T_TLS);
+    pthread_once(&ponce, poller_start);
+    size_t cap = k < TLS_SCRATCH ? (size_t)k : TLS_SCRATCH;
+    unsigned char *buf __attribute__((cleanup(free_buf))) = NULL;
+    for (;;) {
+        if (!buf && !(buf = malloc(cap + TLS_RECORD))) OOM(fid);
+        lock(&s->lock);
+        if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
+        if (s->rwait) { unlock(&s->lock); return net_errc(fid, P_BUSY); }
+        int eof = 0; /* the transport's EOF was fed in this attempt */
+        for (;;) {
+            int64_t r = alang_tls_read(TLS(s), buf, cap);
+            if (r > 0) {
+                (void)tls_flush(s);
+                unlock(&s->lock);
+                return net_ok(fid, mk_bytes(fid, buf, r));
+            }
+            if (r == TLS_CLOSE_NOTIFY) { unlock(&s->lock); return net_ok(fid, mk_bytes(fid, buf, 0)); }
+            if (r == TLS_TRUNCATED) { unlock(&s->lock); return net_errc(fid, P_RESET); }
+            if (r != TLS_AGAIN) {
+                (void)tls_flush(s); /* the alert, if the socket takes it now */
+                W v = tls_late(fid, s);
+                unlock(&s->lock);
+                return v;
+            }
+            /* A guard against spinning: after the EOF alang-tls must have an answer. */
+            if (eof) { unlock(&s->lock); return net_errc(fid, P_RESET); }
+            (void)tls_flush(s);
+            int e = tls_pump(s, buf + cap, TLS_RECORD, &eof);
+            if (e == EAGAIN) break;
+            if (e > 0) {
+                unlock(&s->lock);
+                return net_err(fid, e);
+            }
+            /* Fed: a failure shows on the next read. */
+        }
+        free(buf);
+        buf = NULL;
+        sock_wait(s, 0, "tls-read", fid);
+        unlock(&s->lock);
+    }
+}
+/* Hands all of `b` to alang-tls and sends its ciphertext, parking while the socket is full. The
+ * progress is this frame's `off`: plaintext a cancelled write already handed over is still sent
+ * (plan A22). It holds the write slot from here until it returns, as tcp-write. */
+W rt_p_tls_write(int32_t fid, W b, W t) {
+    yield_point(fid);
+    SockO *s = want_sock(fid, t, T_TLS);
+    Byt *x = want_bytes(fid, b);
+    pthread_once(&ponce, poller_start);
+    int64_t off = 0;
+    WriterGuard wg __attribute__((cleanup(writer_release))) = { s, NULL };
+    lock(&s->lock);
+    if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
+    if (s->writer) { unlock(&s->lock); return net_errc(fid, P_BUSY); }
+    s->writer = wg.me = cur_task();
+    for (;;) {
+        if (s->closed) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
+        if (off < x->len) {
+            size_t w = alang_tls_write(TLS(s), x->b + off, (size_t)(x->len - off));
+            if (!w) {
+                const uint8_t *p;
+                if (alang_tls_error(TLS(s), NULL, NULL)) {
+                    W v = tls_late(fid, s);
+                    unlock(&s->lock);
+                    return v;
+                }
+                /* Defensive: nothing pending and nothing taken is a write after close, which
+                 * tls-close's `closed` already reports. */
+                if (!alang_tls_take(TLS(s), &p)) { unlock(&s->lock); return net_errc(fid, P_CLOSED); }
+            }
+            off += (int64_t)w;
+        }
+        int e = tls_flush(s);
+        if (e == EAGAIN) {
+            sock_wait(s, 1, "tls-write", fid);
+            continue;
+        }
+        if (e) {
+            unlock(&s->lock);
+            return net_err(fid, e);
+        }
+        if (off >= x->len) { unlock(&s->lock); return net_ok(fid, UNIT); }
+    }
+}
+/* Plan A21: takes no slot; a parked read or write wakes and finds it closed. */
+W rt_p_tls_close(int32_t fid, W t) {
+    sock_close(want_sock(fid, t, T_TLS));
+    return UNIT;
+}
+/* (Pair VERSION ALPN), cached at the handshake's end, so also after a close (plan A20). */
+W rt_p_tls_info(int32_t fid, W t) {
+    SockO *s = want_sock(fid, t, T_TLS);
+    const uint8_t *v = NULL, *a = NULL;
+    size_t vl = 0, al = 0;
+    lock(&s->lock);
+    alang_tls_info(TLS(s), &v, &vl, &a, &al);
+    W vs = mk_str(fid, (const char *)v, (int64_t)vl), as = mk_str(fid, (const char *)a, (int64_t)al);
+    unlock(&s->lock);
+    W p = rt_alloc_ctor(fid, alang_prelude_ctors[P_PAIR], 2);
+    rt_init_field(p, 0, vs);
+    rt_init_field(p, 1, as);
+    return p;
+}
+#undef TLS
+#endif /* ALANG_TLS */
 W rt_p_args(int32_t fid, W u) {
     yield_point(fid);
     (void)u;
@@ -4729,6 +5078,7 @@ W rt_p_hash(int32_t fid, W w0) {
         case T_MUTEX:
         case T_CONN:
         case T_LISTENER:
+        case T_TLS:
         case T_CONT: INTERNAL(fid, "hash reached a value it cannot hash");
         default: fnv_word(&fnv, 5); fnv_word(&fnv, h->tag); fnv_word(&fnv, h->arity); for (int i = h->arity - 1; i >= 0; i--) HPUSH(AS(Ctor, w)->f[i]);
         }
@@ -5023,6 +5373,18 @@ W rt_p_show(int32_t fid, W w0) {
                 puts_(&out, addr_text(&s->peer, a));
             }
             puts_(&out, ">");
+            continue;
+        }
+        case T_TLS: { /* likewise; the interpreter's `<tls L -> P (SNI)>` */
+            SockO *s = AS(SockO, w);
+            char a[64];
+            puts_(&out, "<tls ");
+            puts_(&out, addr_text(&s->local, a));
+            puts_(&out, " -> ");
+            puts_(&out, addr_text(&s->peer, a));
+            puts_(&out, " (");
+            puts_(&out, s->sni ? s->sni : "");
+            puts_(&out, ")>");
             continue;
         }
         case T_CONT: puts_(&out, "<function>"); continue;

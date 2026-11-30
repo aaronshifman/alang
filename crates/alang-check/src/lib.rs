@@ -26,6 +26,7 @@ pub mod vacuity;
 pub mod val;
 
 pub use evidence::Evidence;
+pub use generate::GENERATOR_VERSION;
 pub use merge::{absorb, prefer_incoming};
 pub use prove::{Proof, ProofStatus, ProveConfig};
 pub use replay::{Replay, replay};

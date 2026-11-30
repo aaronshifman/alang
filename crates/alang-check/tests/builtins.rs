@@ -146,7 +146,12 @@ fn float_properties_hold() {
 fn a_nan_counterexample_pastes_back() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define("(law reflexive (fn (x) (<=. x x)))").unwrap();
-    let r = run(&mut c, Scope::All);
+    // NaN is 1 in 100 sampled Floats (N5a A1), so 100 trials can miss it: run 1000.
+    let cfg = CheckConfig {
+        trials: 1000,
+        ..generous()
+    };
+    let r = check(&mut c, &Scope::All, &cfg).unwrap();
     assert_eq!(r[0].status, Status::Failed, "{r:#?}");
     let ce = &r[0].counterexample.as_ref().unwrap()[0];
     assert_eq!(ce, "#nan");

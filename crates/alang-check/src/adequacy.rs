@@ -263,8 +263,9 @@ fn baseline(
 /// survivor whose properties reach a definition it broke is dropped. 4: results list the killed
 /// mutants (`killed_mutants`); a law's mutant that no longer conforms to its target's own spec is
 /// dropped. 5: results count the `unapplied` and `stuck_in_todo` mutants. 6: every assumption
-/// in force that a mutant makes stale is re-affirmed, not only the subject's.
-const SCORING_VERSION: u32 = 6;
+/// in force that a mutant makes stale is re-affirmed, not only the subject's. 7: the
+/// Float generator samples edge magnitudes (N5a S5-5).
+const SCORING_VERSION: u32 = 7;
 
 fn spec_key(props: &[PropInfo]) -> Hash {
     let ms: Vec<MemberRef> = props.iter().map(|p| p.member).collect();

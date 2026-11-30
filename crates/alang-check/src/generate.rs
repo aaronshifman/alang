@@ -10,7 +10,26 @@ use crate::rng::Rng;
 use crate::val::Val;
 
 pub const EDGE_INTS: [i64; 5] = [0, 1, -1, INT_MIN, INT_MAX];
-const EDGE_FLOATS: [f64; 5] = [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+/// The floats every float law should meet (S5-5). About 1 in 10 sampled Floats is an edge value:
+/// half of those one of [`SPECIAL_FLOATS`], half one of [`EDGE_MAGNITUDES`].
+pub const SPECIAL_FLOATS: [f64; 5] = [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+/// Subnormals, the smallest normals, the largest finite values, and huge and tiny magnitudes.
+pub const EDGE_MAGNITUDES: [f64; 11] = [
+    f64::from_bits(1), // smallest subnormal, 4.9e-324
+    -f64::from_bits(1),
+    f64::from_bits(0x000f_ffff_ffff_ffff), // largest subnormal
+    f64::MIN_POSITIVE,
+    -f64::MIN_POSITIVE,
+    f64::MAX,
+    f64::MIN,
+    1.0e300,
+    -1.0e300,
+    1.0e-300,
+    f64::EPSILON,
+];
+/// The sampler's version: bump it when what [`Gen::value`] draws changes, so cached sampled
+/// verdicts re-run (N5a A2). 1: edge magnitudes, 1/10 edge floats.
+pub const GENERATOR_VERSION: u32 = 1;
 /// The bytes generated more often than chance, and the ones byte strings are enumerated over.
 pub const EDGE_BYTES: [u8; 5] = [0x00, 0x01, 0x7f, 0x80, 0xff];
 /// Non-ASCII characters, so byte-offset string handling gets exercised.
@@ -88,8 +107,12 @@ impl<'a> Gen<'a> {
                 } else {
                     rng.range(-s * s, s * s)
                 })),
-                "Float" => Ok(Val::Float(if rng.chance(1, 8) {
-                    EDGE_FLOATS[rng.below(5) as usize]
+                "Float" => Ok(Val::Float(if rng.chance(1, 10) {
+                    if rng.chance(1, 2) {
+                        SPECIAL_FLOATS[rng.below(5) as usize]
+                    } else {
+                        EDGE_MAGNITUDES[rng.below(11) as usize]
+                    }
                 } else {
                     rng.range(-s * s * 8, s * s * 8) as f64 / 8.0
                 })),
@@ -566,5 +589,33 @@ mod tests {
                 args.iter().map(Val::source).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn floats_include_every_edge_about_a_tenth_of_the_time() {
+        let e = Env::new();
+        let g = Gen::new(&e, &AnyData, &roots());
+        let mut rng = Rng::new(11);
+        let edges: Vec<u64> = SPECIAL_FLOATS
+            .iter()
+            .chain(&EDGE_MAGNITUDES)
+            .map(|x| x.to_bits())
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut n_edge = 0;
+        for _ in 0..10_000 {
+            let Val::Float(x) = g.value(&mut rng, &Ty::float(), 30).unwrap() else {
+                panic!()
+            };
+            if edges.contains(&x.to_bits()) {
+                n_edge += 1;
+                seen.insert(x.to_bits());
+            } else {
+                assert!(x.is_finite() && x.abs() <= 900.0, "{x}");
+            }
+        }
+        // 1/10 edges, plus the rare ordinary 0.0.
+        assert!((850..=1150).contains(&n_edge), "{n_edge}");
+        assert_eq!(seen.len(), edges.len(), "every edge value appears");
     }
 }

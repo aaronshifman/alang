@@ -5,15 +5,24 @@
 use alang_lower::{PreludeCtor, Prim};
 use alang_tls::{Client, Got, TlsFail};
 
+use super::{Machine, PrimResult, again, eintr, freed_socket, park, recv, send};
 use crate::budget::Fault;
 use crate::heap::{Obj, Sock};
-use crate::machine::{Machine, PrimResult, again, eintr, freed_socket, park, recv, send};
 use crate::net::NetErr;
 use crate::tasks::{Dir, Key};
 use crate::value::Word;
 
-/// The most ciphertext one `recv` takes: a full TLS record and its header.
+/// The most ciphertext one `recv` takes: the largest TLS ciphertext record body,
+/// 16384 + 2048 bytes.
 const RECORD: usize = 18432;
+
+/// The most plaintext one `tls-read` returns, whatever its n: one record's worth. It reads
+/// into a scratch buffer this size and copies out what arrived, rather than zeroing n bytes
+/// (up to 1 MiB) on every attempt. Returning less than n is allowed, as for `tcp-read`.
+const SCRATCH: usize = 16384;
+
+/// The text of the handshake failure at the transport's EOF (as `alang_tls` reports it).
+const CLOSED_IN_HANDSHAKE: &str = "connection closed during the handshake";
 
 /// Why a `tls-connect` failed: the prelude's TlsError.
 enum ConnectErr {
@@ -108,6 +117,13 @@ fn handshake(e: &mut Sock) -> Handshake {
                     }
                     return Handshake::Failed(ConnectErr::Tls(f));
                 }
+                // A guard against spinning on EOF: should `feed` ever accept one mid-handshake,
+                // every later `recv` would be empty too.
+                if b.is_empty() && !c.handshook() {
+                    return Handshake::Failed(ConnectErr::Tls(TlsFail::Handshake(
+                        CLOSED_IN_HANDSHAKE.into(),
+                    )));
+                }
             }
         }
     }
@@ -119,18 +135,25 @@ fn read(e: &mut Sock, n: usize) -> Option<Result<Vec<u8>, NetErr>> {
     let Some((s, c)) = e.halves() else {
         return Some(Err(NetErr::Closed));
     };
-    let mut buf = vec![0u8; n];
+    let mut buf = [0u8; SCRATCH];
+    let buf = &mut buf[..n.min(SCRATCH)];
+    // The transport's EOF was fed in this call.
+    let mut eof = false;
     loop {
-        match c.read(&mut buf) {
+        match c.read(buf) {
             Got::Data(k) => {
                 let _ = flush(s, c);
-                buf.truncate(k);
-                buf.shrink_to_fit();
-                return Some(Ok(buf));
+                return Some(Ok(buf[..k].to_vec()));
             }
             Got::CloseNotify => return Some(Ok(Vec::new())),
             Got::Truncated => return Some(Err(NetErr::Reset)),
-            Got::Failed => return Some(Err(after_handshake(c))),
+            Got::Failed => {
+                // The alert, if the socket takes it now.
+                let _ = flush(s, c);
+                return Some(Err(after_handshake(c)));
+            }
+            // A guard against spinning: after the EOF the client must have an answer.
+            Got::Again if eof => return Some(Err(NetErr::Reset)),
             Got::Again => {
                 let _ = flush(s, c);
                 match eintr(|| recv(s, RECORD)) {
@@ -138,6 +161,7 @@ fn read(e: &mut Sock, n: usize) -> Option<Result<Vec<u8>, NetErr>> {
                     Err(e) => return Some(Err(e.into())),
                     // A failure shows on the next `read`; an empty `b` is the transport's EOF.
                     Ok(b) => {
+                        eof = b.is_empty();
                         let _ = c.feed(&b);
                     }
                 }
@@ -156,7 +180,9 @@ fn write(e: &mut Sock, b: &[u8], off: &mut usize) -> Option<Result<(), NetErr>> 
         if *off < b.len() {
             match c.write(&b[*off..]) {
                 Ok(k) => *off += k,
-                // A write after `close` is a closed TlsConn, never a TLS failure.
+                // Defensive: `tls-close` closes the socket with the client, so `halves` has
+                // already said Closed. A write after `close` is a closed TlsConn, never a TLS
+                // failure.
                 Err(_) if c.failure().is_none() => return Some(Err(NetErr::Closed)),
                 Err(_) => return Some(Err(after_handshake(c))),
             }
@@ -199,6 +225,8 @@ impl Machine<'_, '_, '_> {
                 if self.usable_sock(id, Some(Dir::Write))?.is_ok() {
                     self.hold_write(id);
                 }
+                // Checked again for the result: Closed, or Busy when another task's write holds
+                // the slot (the first check held it only if it was free).
                 let r = match self.usable_sock(id, Some(Dir::Write))? {
                     Err(e) => Some(Err(e)),
                     Ok(_) => match self.heap.get_with_sock(a[0], id) {

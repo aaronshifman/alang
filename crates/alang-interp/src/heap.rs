@@ -118,7 +118,8 @@ impl Sock {
 }
 
 /// A TLS entry dropped with the heap (the eval's end) still sends its close_notify (N6 plan
-/// A7); `Heap::close_sock` has already done so for one closed before.
+/// A7; `Sock::shut_tls`, in tls.rs); `Heap::close_sock` has already done so for one closed
+/// before.
 impl Drop for Sock {
     fn drop(&mut self) {
         self.shut_tls();
@@ -287,7 +288,7 @@ impl Heap {
 
     /// Object `w` and socket entry `id` at once (`tls-write` sends from a Bytes object
     /// without copying it).
-    pub fn get_with_sock(&mut self, w: Word, id: u32) -> (Option<&Obj>, Option<&mut Sock>) {
+    pub(crate) fn get_with_sock(&mut self, w: Word, id: u32) -> (Option<&Obj>, Option<&mut Sock>) {
         let o = match w.decode() {
             Decoded::Ptr(i) => self.objs.get(i).and_then(|s| s.as_ref()).map(|s| &s.obj),
             _ => None,
@@ -423,7 +424,8 @@ impl Heap {
     }
 
     /// Closes the socket (its descriptor), keeping the entry and its cached addresses. A second
-    /// close does nothing. A TlsConn's close_notify goes first, as best it can (N6 plan A7).
+    /// close does nothing. A TlsConn's close_notify goes first, as best it can (N6 plan A7;
+    /// `Sock::shut_tls`, in tls.rs).
     pub fn close_sock(&mut self, id: u32) {
         if let Some(s) = self.sock_mut(id) {
             s.shut_tls();
@@ -435,7 +437,7 @@ impl Heap {
 
     /// Moves the descriptor out of entry `id` (`tls-connect`, N6 plan A12), leaving the entry
     /// closed with its addresses; `add_sock` takes it back in as a TLS entry.
-    pub fn take_socket(&mut self, id: u32) -> Option<socket2::Socket> {
+    pub(crate) fn take_socket(&mut self, id: u32) -> Option<socket2::Socket> {
         let s = self.sock_mut(id)?.socket.take();
         if s.is_some() {
             self.open -= 1;

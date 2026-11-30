@@ -473,3 +473,133 @@ fn a_public_host_verifies_against_the_os_store() {
     };
     assert!(v == "\"TLSv1.3\"" || v == "\"TLSv1.2\"", "{v}");
 }
+
+/// Finishes a server's side of the handshake (and sends what it queued after it).
+fn finish_handshake(s: &mut alang_tls_testkit::TlsStream) -> bool {
+    while s.conn.is_handshaking() {
+        if s.conn.complete_io(&mut s.sock).is_err() {
+            return false;
+        }
+    }
+    // Not `complete_io` again: with nothing left to write it would wait to read.
+    while s.conn.wants_write() {
+        if s.conn.write_tls(&mut s.sock).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// An application-data record no key decrypts.
+const GARBAGE: &[u8] = b"\x17\x03\x03\x00\x20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// A6: a TLS failure after the handshake is `(NetOther "tls: …")`, the same on every later
+/// read and write.
+#[test]
+fn a_failure_after_the_handshake_is_a_sticky_net_other() {
+    let ca = Ca::new("alang test CA");
+    let leaf = good_leaf(&ca);
+    let src = "(let ((t (ok (dial \"localhost\"))) (r (tls-read 10 t)) (w (tls-write #x\"01\" t)) (r2 (tls-read 10 t))) (Pair r (Pair (eq (err-of r) (err-of w)) (eq (err-of r) (err-of r2)))))";
+    let check = |port: u16, what: &str| {
+        let d = defs(port, &ca)
+            + "(def err-of (fn (r) (match r ((Ok x) \"ok\") ((Err e) (show e)))))\n";
+        for seed in 0..5 {
+            let v = value_with(&d, src, seed);
+            assert!(
+                v.starts_with("(Pair (Err (NetOther \"tls: ") && v.ends_with(" (Pair true true))"),
+                "{what}, seed {seed}: {v}"
+            );
+        }
+    };
+    // Garbage on the raw stream once the handshake is done.
+    let after = serve_with(&leaf, |_, s| {
+        if finish_handshake(s) && s.sock.write_all(GARBAGE).is_ok() {
+            let _ = how_it_ended(s);
+        }
+    });
+    check(after.port, "after the handshake");
+    // Garbage right behind the server's first flight, in the same write, so the client most
+    // likely reads its Finished and the bad record at once: tls-connect still succeeds.
+    let behind = serve_with(&leaf, |_, s| {
+        let mut flight = Vec::new();
+        while !s.conn.wants_write() {
+            if s.conn.read_tls(&mut s.sock).is_err() || s.conn.process_new_packets().is_err() {
+                return;
+            }
+        }
+        while s.conn.wants_write() {
+            if s.conn.write_tls(&mut flight).is_err() {
+                return;
+            }
+        }
+        flight.extend_from_slice(GARBAGE);
+        if s.sock.write_all(&flight).is_ok() {
+            let mut b = [0u8; 4096];
+            while matches!(s.sock.read(&mut b), Ok(n) if n > 0) {}
+        }
+    });
+    check(behind.port, "behind the first flight");
+}
+
+/// A server that finishes the handshake, reads nothing for 500 ms, then reads to the end and
+/// reports how many bytes came and whether they were `a`s then a 2.
+fn stalling(leaf: &Leaf) -> (u16, mpsc::Receiver<String>) {
+    let (tx, rx) = report();
+    let srv = serve_quiet(leaf, move |_, s| {
+        if !finish_handshake(s) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let (mut n, mut shape) = (0usize, true);
+        let mut b = vec![0u8; 65536];
+        let mut last = 0u8;
+        let end = loop {
+            match s.read(&mut b) {
+                Ok(0) => break "close_notify".to_string(),
+                Ok(k) => {
+                    if last != 0 && last != b'a' {
+                        shape = false;
+                    }
+                    shape &= b[..k - 1].iter().all(|&x| x == b'a');
+                    last = b[k - 1];
+                    n += k;
+                }
+                Err(e) => break format!("{:?}", e.kind()),
+            }
+        };
+        let _ = tx
+            .lock()
+            .unwrap()
+            .send(format!("{end} {n} {}", shape && last == 2));
+    });
+    (srv.port, rx)
+}
+
+/// One writer (A21), and cancellation (A22): a second tls-write is Busy while a parked one holds
+/// the slot (32 MiB, as N4's tests write: macOS's loopback buffers can take a few MiB unread);
+/// a cancelled one leaves the TlsConn usable, and its handed-off plaintext still goes
+/// out ahead of the next write's.
+#[test]
+fn a_parked_write_holds_its_slot_and_a_cancelled_one_still_sends() {
+    let ca = Ca::new("alang test CA");
+    let leaf = good_leaf(&ca);
+    let src = "(scope (fn (s) (let ((t (ok (dial \"localhost\"))) (big (dbl #x\"61\" 25)) (a (spawn (fn () (timeout 200 (fn () (tls-write big t)))) s)) (u (sleep 50)) (b (tls-write #x\"02\" t)) (ra (await a)) (c (tls-write #x\"02\" t)) (x (tls-close t))) (Pair b (Pair ra c)))))";
+    for seed in 0..5 {
+        let (port, rx) = stalling(&leaf);
+        assert_eq!(
+            value_with(&defs(port, &ca), src, seed),
+            "(Pair (Err (Busy)) (Pair (None) (Ok unit)))",
+            "seed {seed}"
+        );
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("a report");
+        let parts: Vec<&str> = got.split(' ').collect();
+        let n: usize = parts[1].parse().unwrap();
+        assert_eq!(
+            (parts[0], parts[2]),
+            ("close_notify", "true"),
+            "seed {seed}: {got}"
+        );
+        // Some of the cancelled write went out, but not all of it (it parked).
+        assert!(n > 1 && n <= (1 << 25), "seed {seed}: {got}");
+    }
+}

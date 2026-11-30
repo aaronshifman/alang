@@ -289,3 +289,56 @@ fn null_handles_are_harmless() {
         assert_eq!(alang_tls_write(n, ptr::null(), 0), 0);
     }
 }
+
+#[test]
+fn eof_mid_handshake_is_kind_5() {
+    let t = new("localhost", None, &[]);
+    if error(&t).0 != 0 {
+        // No system CA certificates on this box (A5): nothing to handshake.
+        return;
+    }
+    // The ClientHello is pending; the transport ends before any answer.
+    let mut p: *const u8 = ptr::null();
+    assert!(unsafe { alang_tls_take(t.0, &mut p) } > 0);
+    assert_eq!(
+        unsafe { alang_tls_feed(t.0, ptr::null(), 0) },
+        ALANG_TLS_HANDSHAKE
+    );
+    assert_eq!(
+        error(&t),
+        (
+            ALANG_TLS_HANDSHAKE,
+            "connection closed during the handshake".to_string()
+        )
+    );
+    assert_eq!(read(&t, &mut [0u8; 8]), ALANG_TLS_FAILED);
+}
+
+#[test]
+fn has_pem_with_no_pem_is_bad_cert() {
+    let name = "localhost";
+    let empty = [0u8; 0];
+    for pem in [ptr::null(), empty.as_ptr()] {
+        let t = H(unsafe { alang_tls_new(name.as_ptr(), name.len(), pem, 0, 1, ptr::null(), 0) });
+        let (k, m) = error(&t);
+        assert_eq!(k, ALANG_TLS_BAD_CERT);
+        assert!(m.starts_with("extra-ca:"), "{m}");
+    }
+}
+
+#[test]
+fn take_with_a_null_out_pointer_still_reports_the_length() {
+    let t = new("localhost", None, &[]);
+    if error(&t).0 != 0 {
+        return;
+    }
+    let n = unsafe { alang_tls_take(t.0, ptr::null_mut()) };
+    assert!(n > 0);
+    // The same bytes are still there, until sent.
+    let mut p: *const u8 = ptr::null();
+    assert_eq!(unsafe { alang_tls_take(t.0, &mut p) }, n);
+    assert!(!p.is_null());
+    unsafe { alang_tls_sent(t.0, n) };
+    assert_eq!(unsafe { alang_tls_take(t.0, &mut p) }, 0);
+    assert!(p.is_null());
+}

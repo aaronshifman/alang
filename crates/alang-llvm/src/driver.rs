@@ -1,5 +1,6 @@
 //! Finding clang and compiling a module with the runtime.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -96,11 +97,11 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
         })
     };
     // The archive and its link flags (A10). Dead stripping keeps only the parts used.
-    let mut link: Vec<String> = Vec::new();
+    let mut link: Vec<OsString> = Vec::new();
     if tls {
         let lib = dir.0.join("libalang_tls.a");
         std::fs::write(&lib, TLS_LIB).map_err(io)?;
-        link.push(lib.display().to_string());
+        link.push(lib.into_os_string());
         if cfg!(target_os = "macos") {
             link.extend(
                 [
@@ -110,10 +111,10 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
                     "CoreFoundation",
                     "-Wl,-dead_strip",
                 ]
-                .map(String::from),
+                .map(OsString::from),
             );
         } else {
-            link.extend(["-Wl,--gc-sections", "-lpthread", "-lm", "-ldl"].map(String::from));
+            link.extend(["-Wl,--gc-sections", "-lpthread", "-lm", "-ldl"].map(OsString::from));
         }
     }
     let runtime = match cached_runtime(&clang, &flags, &invoke)? {

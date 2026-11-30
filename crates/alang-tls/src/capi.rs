@@ -34,9 +34,15 @@
 //! - Strings are UTF-8 with a length, never NUL-terminated. Every pointer handed out is
 //!   borrowed from the handle until the next call on it.
 //! - A NULL handle is accepted everywhere and does nothing.
+//! - One call at a time per handle: a handle isn't thread-safe, so the caller serialises calls
+//!   on it (the runtime holds the socket's lock). Different handles are independent.
+//! - After a failure, `alang_tls_wants` may still report bits 2 (output: the alert) and 4 (a
+//!   handshake that never finished). Don't loop on bit 4: check `alang_tls_feed`'s result, or
+//!   `alang_tls_error`, after every feed.
 //! - Every body runs under `catch_unwind`. The staticlib is built with `panic=abort`, so there a
-//!   panic aborts rather than unwinding into C; under unwinding (these tests) the call returns
-//!   its "nothing" value.
+//!   panic aborts the program and never unwinds into C. Built with unwinding (the Rust tests),
+//!   a caught panic should make the call return its "nothing" value, but that's a backstop,
+//!   not a contract.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;

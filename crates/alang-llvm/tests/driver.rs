@@ -1,6 +1,6 @@
 #![allow(clippy::result_large_err)]
-//! The clang driver. `clang_failures_and_overrides` is the one test that builds, because it
-//! sets `ALANG_CLANG` for the whole process; the archive tests don't run clang.
+//! The clang driver. One test, because it sets `ALANG_CLANG` for the whole process (the TLS
+//! archive's tests are in tls_archive.rs).
 
 use alang_llvm::*;
 
@@ -94,54 +94,18 @@ fn clang_failures_and_overrides() {
     );
 
     unsafe { std::env::remove_var("ALANG_CLANG") };
-    unsafe { std::env::remove_var("XDG_CACHE_HOME") };
     assert_eq!(find_clang(), Some(clang));
 
-    // A program without TLS links no archive (N6 plan A10): it stays small.
+    // A program without TLS links no archive (N6 plan A10): it stays small. Built while the
+    // cache is still the test's own.
     let mut cb = alang_store::Codebase::open_in_memory().unwrap();
     cb.define("(def main (fn () (println \"hello\")))").unwrap();
     let hello = dir.join("hello");
     let built = build(&cb, "main", &hello).unwrap_or_else(|ds| panic!("{ds:#?}"));
-    assert!(built.ll.contains("declare") && built.ll.contains("@rt_p_tls_"));
+    assert!(built.ll.contains("declare i64 @rt_p_tls_connect("));
     let size = std::fs::metadata(&hello).unwrap().len();
     assert!(size < 1_000_000, "hello world is {size} bytes");
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
-#[test]
-fn the_tls_archive_is_embedded() {
-    assert!(TLS_LIB.len() > 1_000_000, "{} bytes", TLS_LIB.len());
-    assert!(TLS_LIB.starts_with(b"!<arch>\n"));
-}
-
-#[test]
-fn the_tls_archive_exports_the_abi() {
-    let dir = std::env::temp_dir().join(format!("alang-tlslib-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let lib = dir.join("libalang_tls.a");
-    std::fs::write(&lib, TLS_LIB).unwrap();
-    let out = std::process::Command::new("nm")
-        .arg("-g")
-        .arg(&lib)
-        .output();
+    unsafe { std::env::remove_var("XDG_CACHE_HOME") };
     let _ = std::fs::remove_dir_all(&dir);
-    let Ok(out) = out else {
-        eprintln!("warning: nm not found; skipping");
-        return;
-    };
-    // Apple's nm exits non-zero on compiler_builtins' members (it can't parse their embedded
-    // `__bitcode` section, which is newer LLVM than its own) but still lists every symbol.
-    let syms = String::from_utf8_lossy(&out.stdout);
-    let err = String::from_utf8_lossy(&out.stderr);
-    let prefix = if cfg!(target_os = "macos") { "_" } else { "" };
-    for f in [
-        "new", "feed", "take", "sent", "read", "write", "close", "wants", "error", "info", "free",
-    ] {
-        let want = format!(" T {prefix}alang_tls_{f}");
-        assert!(
-            syms.lines()
-                .any(|l| l.contains(&want) && l.ends_with(&want[3..])),
-            "{want} is missing from libalang_tls.a (nm: {err})"
-        );
-    }
 }

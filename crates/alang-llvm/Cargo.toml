@@ -2,6 +2,7 @@
 name = "alang-llvm"
 version.workspace = true
 edition.workspace = true
+publish = false
 
 [dependencies]
 alang-interp = { path = "../alang-interp" }

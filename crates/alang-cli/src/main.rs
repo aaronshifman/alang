@@ -637,19 +637,14 @@ fn adequacy(
                 a.name, a.killed, a.run, a.unrun, a.capped, a.dropped
             )]
         };
-        if let Some(w) = &a.warning
+        use alang_check::adequacy::{NO_MUTANTS_RAN, STUCK_IN_TODO_HINT, no_mutants_ran};
+        if let Some(w) = no_mutants_ran(&a)
             && total > 0
         {
-            lines.push(format!("warning check.no_mutants: {w}"));
+            lines.push(format!("warning {NO_MUTANTS_RAN}: {w}"));
         }
-        // Coded like the MCP reply's `unapplied` and `stuck_in_todo` fields.
-        use alang_check::adequacy::{STUCK_IN_TODO_HINT, UNAPPLIED_HINT};
-        if a.unapplied > 0 {
-            lines.push(format!(
-                "note check.unapplied: {} of the dropped mutants did not apply; hint: {UNAPPLIED_HINT}",
-                a.unapplied
-            ));
-        }
+        // Coded like the MCP reply's `stuck_in_todo` field. Mutants that did not apply are
+        // the normal case (they do not type-check) and are only counted in `dropped`.
         if a.stuck_in_todo > 0 {
             lines.push(format!(
                 "note check.stuck_in_todo: {} of the dropped mutants stayed in todo; hint: {STUCK_IN_TODO_HINT}",

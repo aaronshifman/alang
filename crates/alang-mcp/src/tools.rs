@@ -977,19 +977,20 @@ impl CheckJob {
                     "survived": a.survived, "unrun": a.unrun,
                     "dropped": a.dropped, "capped": a.capped,
                 });
-                // Only when some were dropped so, each with its count and hint, as the CLI's
-                // `note check.unapplied:` and `note check.stuck_in_todo:` lines.
-                use alang_check::adequacy::{STUCK_IN_TODO_HINT, UNAPPLIED_HINT};
+                // Only when some were dropped so. Mutants that did not apply are the normal
+                // case (they do not type-check), so that count has no hint; stuck_in_todo's is
+                // the CLI's `note check.stuck_in_todo:` line.
+                use alang_check::adequacy::{NO_MUTANTS_RAN, STUCK_IN_TODO_HINT, no_mutants_ran};
                 if a.unapplied > 0 {
-                    out["unapplied"] = json!({ "count": a.unapplied, "hint": UNAPPLIED_HINT });
+                    out["unapplied"] = json!(a.unapplied);
                 }
                 if a.stuck_in_todo > 0 {
                     out["stuck_in_todo"] =
                         json!({ "count": a.stuck_in_todo, "hint": STUCK_IN_TODO_HINT });
                 }
-                // Coded like the CLI's `warning check.no_mutants:` line.
-                if let Some(w) = a.warning {
-                    out["warning"] = json!({ "code": "check.no_mutants", "message": w });
+                // Coded like the CLI's `warning adequacy.no_mutants_ran:` line.
+                if let Some(w) = no_mutants_ran(&a) {
+                    out["warning"] = json!({ "code": NO_MUTANTS_RAN, "message": w });
                 }
                 (Ok(json!({ "adequacy": out })), cut)
             }

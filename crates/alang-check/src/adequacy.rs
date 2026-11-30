@@ -77,8 +77,8 @@ pub struct Adequacy {
     /// equivalent to the subject or to an earlier mutant. `run + dropped + unrun + capped` is
     /// the number of mutants generated.
     pub dropped: u32,
-    /// Of the `dropped` mutants, those `update` refused (with the subject's assumption
-    /// re-affirmed, when it has one). See [`UNAPPLIED_HINT`].
+    /// Of the `dropped` mutants, those `update` refused (or refused to re-affirm a claim they
+    /// made stale): mostly mutants that do not type-check, which is normal.
     #[serde(default)]
     pub unapplied: u32,
     /// Of the `dropped` mutants, those that applied but left a definition the properties reach
@@ -89,12 +89,25 @@ pub struct Adequacy {
     pub warning: Option<String>,
 }
 
-/// What to do about [`Adequacy::unapplied`] mutants.
-pub const UNAPPLIED_HINT: &str =
-    "mutants that do not type-check (or fit the subject's annotation) are dropped, which is normal";
-
 /// What to do about [`Adequacy::stuck_in_todo`] mutants.
 pub const STUCK_IN_TODO_HINT: &str = "a definition between the subject and the properties went to todo with each of these mutants, so they were never checked; apply one with update and read todo for the reason";
+
+/// The code of the warning for a run in which no mutant ran ([`no_mutants_ran`]).
+pub const NO_MUTANTS_RAN: &str = "adequacy.no_mutants_ran";
+
+/// The message of the `adequacy.no_mutants_ran` warning, when no mutant ran: why
+/// ([`Adequacy::warning`]), then where the generated mutants went.
+pub fn no_mutants_ran(a: &Adequacy) -> Option<String> {
+    let w = a.warning.as_ref()?;
+    let generated = a.run + a.dropped + a.unrun + a.capped;
+    if generated == 0 {
+        return Some(w.clone());
+    }
+    Some(format!(
+        "{w} ({generated} generated: {} dropped, of which {} did not apply and {} stayed in todo; {} not run; {} capped)",
+        a.dropped, a.unapplied, a.stuck_in_todo, a.unrun, a.capped
+    ))
+}
 
 fn no_target(msg: String, hint: &str) -> Diagnostic {
     Diagnostic::new("check.no_target", msg).hint(hint)

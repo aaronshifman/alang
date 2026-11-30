@@ -1020,14 +1020,8 @@ fn lock_unlock_and_adequacy() {
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.starts_with("sort: 1/2 mutants killed"), "{out}");
-    // The mutants update refused are noted with the MCP reply's hint.
-    assert!(
-        out.contains(&format!(
-            "\nnote check.unapplied: 5 of the dropped mutants did not apply; hint: {}\n",
-            alang_check::adequacy::UNAPPLIED_HINT
-        )),
-        "{out}"
-    );
+    // Mutants that do not type-check are normal: counted in `dropped`, with no note.
+    assert!(!out.contains("note "), "{out}");
     assert!(
         out.contains("survived arm.body at sort/body/fn-body"),
         "{out}"
@@ -1123,7 +1117,11 @@ fn adequacy_out_of_time_fails_the_gate() {
         .unwrap();
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     let out = stdout(&o);
-    assert!(out.contains("warning check.no_mutants"), "{out}");
+    assert!(out.contains("\nwarning adequacy.no_mutants_ran: time ran out before any mutant ran; raise the time budget ("), "{out}");
+    assert!(
+        out.contains(" generated: 0 dropped, of which 0 did not apply and 0 stayed in todo; "),
+        "{out}"
+    );
     assert!(out.contains("not run"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }

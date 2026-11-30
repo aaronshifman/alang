@@ -631,3 +631,48 @@ fn a_stale_assumption_is_not_reaffirmed_for_a_mutant() {
         .unwrap();
     assert!(twice.type_text.contains("div"), "{}", twice.type_text);
 }
+
+/// The `adequacy.no_mutants_ran` warning says why no mutant ran and where they went.
+#[test]
+fn the_no_mutants_ran_warning_gives_the_counts() {
+    use alang_check::adequacy::no_mutants_ran;
+    let a = Adequacy {
+        name: "l".into(),
+        subject: "f".into(),
+        killed: 0,
+        killed_mutants: Vec::new(),
+        run: 0,
+        survived: Vec::new(),
+        unrun: 1,
+        capped: 2,
+        dropped: 7,
+        unapplied: 4,
+        stuck_in_todo: 3,
+        warning: Some("no mutant of `f` fit, so the score says nothing about the spec".into()),
+    };
+    assert_eq!(
+        no_mutants_ran(&a).unwrap(),
+        "no mutant of `f` fit, so the score says nothing about the spec (10 generated: 7 dropped, \
+         of which 4 did not apply and 3 stayed in todo; 1 not run; 2 capped)"
+    );
+    let none = Adequacy {
+        run: 0,
+        dropped: 0,
+        unrun: 0,
+        capped: 0,
+        unapplied: 0,
+        stuck_in_todo: 0,
+        warning: Some("`f` has nothing to mutate, so the score says nothing".into()),
+        ..a.clone()
+    };
+    assert_eq!(
+        no_mutants_ran(&none).unwrap(),
+        "`f` has nothing to mutate, so the score says nothing"
+    );
+    let ran = Adequacy {
+        run: 1,
+        warning: None,
+        ..a
+    };
+    assert_eq!(no_mutants_ran(&ran), None);
+}

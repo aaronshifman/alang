@@ -902,7 +902,8 @@ fn check_reports_adequacy() {
     assert_eq!(a["score"], json!({ "killed": 1, "run": 2 }), "{r}");
     assert_eq!(a["survived"][0]["operator"], "arm.body");
     assert!(a.get("warning").is_none(), "{r}");
-    // No mutant ran: the warning is coded, like the CLI's `warning check.no_mutants:` line.
+    // No mutant ran: the warning is coded, like the CLI's `warning adequacy.no_mutants_ran:`
+    // line.
     f.call(
         "define",
         json!({ "source": "(def same (fn (x) x))\n(spec same : (-> Int Int) (prop p (fn (x) (eq (same x) x))))" }),
@@ -912,7 +913,7 @@ fn check_reports_adequacy() {
         .call("check", json!({ "name": "same", "adequacy": true }))
         .unwrap();
     let w = &r["adequacy"]["warning"];
-    assert_eq!(w["code"], "check.no_mutants", "{r}");
+    assert_eq!(w["code"], "adequacy.no_mutants_ran", "{r}");
     assert!(
         w["message"].as_str().unwrap().contains("nothing to mutate"),
         "{r}"
@@ -921,7 +922,7 @@ fn check_reports_adequacy() {
     assert_eq!(ds[0].code, "mcp.bad_params");
     // Mutants update refused, and ones that left the law's path in todo, are counted with a
     // hint; neither field is there when its count is 0.
-    assert_eq!(a["unapplied"]["count"], 5, "{a}");
+    assert_eq!(a["unapplied"], 5, "{a}");
     assert_eq!(a["dropped"], 5, "{a}");
     assert!(a.get("stuck_in_todo").is_none(), "{a}");
     assert!(r["adequacy"].get("unapplied").is_none(), "{r}");
@@ -941,9 +942,7 @@ fn check_reports_adequacy() {
             json!({ "name": "bump-adds", "target": "tag", "adequacy": true }),
         )
         .unwrap();
-    let u = &r["adequacy"]["unapplied"];
-    assert!(u["count"].as_u64().unwrap() >= 1, "{r}");
-    assert_eq!(u["hint"], alang_check::adequacy::UNAPPLIED_HINT, "{r}");
+    assert!(r["adequacy"]["unapplied"].as_u64().unwrap() >= 1, "{r}");
     assert!(r["adequacy"].get("stuck_in_todo").is_none(), "{r}");
     let r = f
         .call(

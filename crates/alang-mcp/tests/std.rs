@@ -112,8 +112,9 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "float.approx-eq",
         "lib.std.float.approx-eq/body/fn-body/else/then/bind[0]/arg[0]",
         "- (-. x y)\n+ (-. y x)",
-        "equivalent: IEEE subtraction is exactly antisymmetric (y - x is -(x - y), the rounding \
-         is symmetric), and internal.fabs drops the sign",
+        "equivalent: only finite, distinct x and y reach it, and for them IEEE subtraction is \
+         exactly antisymmetric (y - x is -(x - y), the rounding is symmetric); internal.fabs \
+         drops the sign",
     ),
     (
         "float.approx-eq",
@@ -150,11 +151,12 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     (
         "float.round-to",
         "lib.std.float.round-to/body/fn-body/then/else/let-body/else/let-body/cond",
-        "- (<. (lib.std.float.internal.fabs y) 4503599627370496.0)\n+ (<=. (lib.std.float.internal.fabs y) 4503599627370496.0)",
+        "- (<. (lib.std.float.internal.fabs y) lib.std.float.internal.whole-from)\n+ (<=. (lib.std.float.internal.fabs y) lib.std.float.internal.whole-from)",
         "equivalent: the arms differ only when x / 10^m rounds to exactly ±2^52 (m = -digits), \
-         where the mutant gives (round y) * 10^m = 2^52 * 10^m. Checked for every m from 1 to \
-         292 over all doubles x with that quotient (a 1-2 ulp window): 2^52 * 10^m rounds back \
-         to x every time; for larger m, 2^52 * 10^m overflows and no finite x has the quotient",
+         where the mutant gives (round y) * 10^m = 2^52 * 10^m instead of x. For each m at most \
+         one double x has that quotient, and 2^52 * 10^m rounds back to it; from m = 293, \
+         2^52 * 10^m overflows and no finite x has it (test \
+         the_round_to_boundary_survivor_is_equivalent checks every m)",
     ),
     (
         "http.internal.number",
@@ -1281,11 +1283,68 @@ fn assumptions_and_div_are_inventoried() {
     );
 }
 
+/// Whether a property's type, `(-> A B … Bool)` or `(-> A B … (! [ROW] Bool))`, takes Floats
+/// only (at least one).
+fn floats_only(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("(-> ") else {
+        return false;
+    };
+    let args = match rest.split_once(" (! ") {
+        Some((args, _)) => Some(args),
+        None => rest.rsplit_once(' ').map(|(args, _)| args),
+    };
+    args.is_some_and(|args| !args.contains('(') && args.split(' ').all(|a| a == "Float"))
+}
+
+/// The SURVIVORS entry for round-to's `(<. |y| 2^52)` → `(<=. …)` in the negative-digits arm:
+/// for every m >= 1, each double x with x / 10^m = ±2^52 (as `/.` and `powf` round) gets back
+/// x from the mutant's (round y) * 10^m, and there is at most one such x per sign.
+#[test]
+fn the_round_to_boundary_survivor_is_equivalent() {
+    let whole = 4503599627370496.0_f64; // 2^52, std.float's internal.whole-from
+    let mut checked = 0;
+    for m in 1..=400 {
+        let k = 10.0_f64.powf(f64::from(m));
+        let x0 = whole * k;
+        if !x0.is_finite() {
+            // From here on no finite x has the quotient: x / k <= MAX / k < 2^52.
+            assert!(m >= 293, "m = {m}");
+            assert!(f64::MAX / k < whole, "m = {m}");
+            continue;
+        }
+        for sign in [1.0, -1.0] {
+            let mut x = sign * x0;
+            for _ in 0..40 {
+                x = x.next_down();
+            }
+            let mut hits = 0;
+            for _ in 0..80 {
+                let y = x / k;
+                if y.abs() == whole {
+                    hits += 1;
+                    assert_eq!(y.round() * k, x, "m = {m}, x = {x:e}");
+                }
+                x = x.next_up();
+            }
+            assert!(hits <= 1, "m = {m}: {hits} doubles");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2 * 292);
+}
+
 #[test]
 fn small_domains_are_exhaustive() {
     big_stack(|| {
         let mut c = image();
         let mut targets: BTreeSet<String> = BTreeSet::new();
+        // Each property's type, to tell the ones over Floats alone.
+        let types: std::collections::BTreeMap<String, String> = c
+            .ls("lib.std.")
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.name, i.type_text))
+            .collect();
         for m in ["char", "int", "float"] {
             let prefix = format!("lib.std.{m}.");
             let of: Vec<String> = spec_targets(&c)
@@ -1315,7 +1374,9 @@ fn small_domains_are_exhaustive() {
                     // all size 0: a property over Floats alone has every combination of them at
                     // bound 0, its whole scope. One with an Int as well goes on growing.
                     Some(Evidence::Exhaustive { bound, complete }) => assert!(
-                        complete || bound >= 2 || r.property.starts_with("lib.std.float."),
+                        complete
+                            || bound >= 2
+                            || types.get(&r.property).is_some_and(|t| floats_only(t)),
                         "{}: bound {bound}",
                         r.property
                     ),
@@ -1921,8 +1982,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // scheme-text?, parts, url-of, default-port, origin (with its spec), rfc-3986 and dial,
         // less internal.key;
         // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string extras and
-        // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 68: 14
-        // terms and 54 spec props).
+        // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 73: 15
+        // terms and 58 spec props).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1931,7 +1992,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1044, 0, 1, 0),
+            (1, 1049, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");

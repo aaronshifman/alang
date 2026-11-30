@@ -20,7 +20,7 @@ Returns a byte offset (like string-length, string-char-at and substring), not a 
 Splits on \n and drops one trailing \r from each line (so \r\n files work). A final \n adds no empty line: (lines "a\n") is ("a"), (lines "") is Nil, (lines "\n") is (""). (lines (unlines xs)) is xs when no element contains \n or ends with \r.
 
 == string.to-int
-Accepts exactly: an optional -, then one or more ASCII digits 0-9 (leading zeros allowed). No +, no spaces (trim first), no other digits. A value outside the 63-bit range, -4611686018427387904 to 4611686018427387903, is (None) rather than wrapping.
+Accepts exactly: an optional -, then one or more ASCII digits 0-9 (leading zeros allowed). No +, no spaces (trim first), no other digits. std.float's float-parse is more lenient: it trims and takes one leading +. A value outside the 63-bit range, -4611686018427387904 to 4611686018427387903, is (None) rather than wrapping.
 
 == string.pad-left
 Width is counted in chars, not bytes: (pad-left 3 #\0 "é") is "00é". A string already at least width chars long is returned unchanged.

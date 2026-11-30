@@ -838,7 +838,7 @@ fn the_version_is_the_manifests() {
 
 /// L1 makes Map and Set opaque, which changes std's API (A11).
 #[test]
-fn the_version_is_0_5_0() {
+fn the_version_is_the_manifest_version() {
     assert_eq!(std_bundle().manifest.version, "0.7.0");
 }
 
@@ -1643,10 +1643,12 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
 
 /// An image made with std 0.6.0 upgrades to the embedded std (N6 plan Task 10). The fixture
 /// stands in for 0.6.0: its version, the http-only `std.http.Url`, a one-error `HttpError`, a
-/// `url-parse` with 0.6.0's type, and `std.http.internal.key`, which N6 replaced with
-/// `internal.origin` (repack it as the 0.4.0 one says if hashing changes). The upgrade binds
-/// `url-parse` to the new member, adds std.net's stream functions, and counts the internal name
-/// it drops as removed; nothing that used `url-parse` needs work.
+/// `url-parse` with 0.6.0's type, `std.http.internal.key`, which N6 replaced with
+/// `internal.origin`, and 0.6.0's `std.net.write-string`, which took a Conn (repack it as the
+/// 0.4.0 one says if hashing changes, after `lib remove lib.std --force` on the fresh image). The
+/// upgrade binds `url-parse` to the new member, adds std.net's stream functions, and counts the
+/// internal name it drops as removed; what used `url-parse` moves, and what passed a Conn to
+/// `write-string`, which takes a Stream since 0.7.0, goes to todo.
 #[test]
 fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
     let tmp = TempDir(std::env::temp_dir().join(format!(
@@ -1663,13 +1665,19 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
         c.install(&old, None, BUILTIN).unwrap();
         c.define("(def parse-it (fn (s) (lib.std.http.url-parse s)))")
             .unwrap();
+        c.define("(def greet (fn (c) (lib.std.net.write-string \"hi\" (the Conn c))))")
+            .unwrap();
         let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
         assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
         let changed: BTreeSet<&str> = u.changed.iter().map(|ch| ch.name.as_str()).collect();
-        for name in ["lib.std.http.url-parse", "lib.std.http.Url"] {
+        for name in [
+            "lib.std.http.url-parse",
+            "lib.std.http.Url",
+            "lib.std.net.write-string",
+        ] {
             assert!(changed.contains(name), "{name}: {:?}", u.changed);
         }
         for name in [
@@ -1690,7 +1698,8 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
             "{:?}",
             u.moved
         );
-        assert!(u.todo.is_empty(), "{:?}", u.todo);
+        let todo: Vec<&str> = u.todo.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(todo, ["greet"], "{:?}", u.todo);
     });
 }
 

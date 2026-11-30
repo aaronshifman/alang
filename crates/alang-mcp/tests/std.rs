@@ -988,13 +988,21 @@ fn every_property_passes() {
                     .filter(|w| w.code == "check.vacuous")
                     .map(move |w| format!("{}: {}", r.property, w.message))
             })
-            .filter(|m| {
-                !VACUOUS_OK
-                    .iter()
-                    .any(|(p, _)| m.starts_with(&format!("lib.std.{p}:")))
-            })
             .collect();
-        assert!(vacuous.is_empty(), "{vacuous:#?}");
+        let listed = |p: &str, m: &str| m.starts_with(&format!("lib.std.{p}:"));
+        let mut failures: Vec<String> = vacuous
+            .iter()
+            .filter(|m| !VACUOUS_OK.iter().any(|(p, _)| listed(p, m)))
+            .cloned()
+            .collect();
+        for (p, _) in VACUOUS_OK {
+            if !vacuous.iter().any(|m| listed(p, m)) {
+                failures.push(format!(
+                    "stale VACUOUS_OK entry: {p} (no check.vacuous warning, or no such property)"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
         let ran: BTreeSet<&str> = rs.iter().map(|r| r.property.as_str()).collect();
         for p in &props {
             assert!(ran.contains(p.as_str()), "`{p}` was not checked");

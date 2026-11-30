@@ -118,13 +118,15 @@ fn handshake_then_echo_by_name_and_by_ip() {
     for name in ["localhost", "127.0.0.1"] {
         let (mut c, mut s) = connect(srv.port, name, Some(&ca.pem)).unwrap();
         assert!(!c.handshaking());
-        assert_eq!(c.info(), ("TLSv1.3".to_string(), String::new()));
-        assert_eq!(c.write(b"hello"), 5);
+        assert_eq!(c.info(), ("TLSv1.3", ""));
+        assert_eq!(c.write(b"hello"), Ok(5));
         flush(&mut c, &mut s);
         assert_eq!(read_n(&mut c, &mut s, 5), b"hello");
         c.close();
         flush(&mut c, &mut s);
+        assert!(matches!(c.write(b"x"), Err(TlsFail::Handshake(_))));
         assert!(matches!(read_end(&mut c, &mut s), Got::CloseNotify));
+        // A write after close isn't a failure of the connection.
         assert!(c.failure().is_none());
     }
 }
@@ -225,7 +227,7 @@ fn truncation_reads_as_truncated() {
     let ca = Ca::new("alang test CA");
     let srv = serve(&ca.leaf(SANS, Validity::Good), Mode::Truncate);
     let (mut c, mut s) = connect(srv.port, "localhost", Some(&ca.pem)).unwrap();
-    assert_eq!(c.write(b"hello"), 5);
+    assert_eq!(c.write(b"hello"), Ok(5));
     flush(&mut c, &mut s);
     assert_eq!(read_n(&mut c, &mut s, 5), b"hello");
     assert!(matches!(read_end(&mut c, &mut s), Got::Truncated));
@@ -248,7 +250,7 @@ fn errors_are_sticky() {
     assert_eq!(c.failure(), Some(&TlsFail::Expired));
     assert_eq!(c.feed(b"more"), Err(TlsFail::Expired));
     assert!(matches!(c.read(&mut [0u8; 10]), Got::Failed));
-    assert_eq!(c.write(b"x"), 0);
+    assert_eq!(c.write(b"x"), Err(TlsFail::Expired));
     assert!(!c.wants_input());
 }
 
@@ -325,7 +327,7 @@ fn a_failure_after_the_handshake_keeps_the_handshake() {
             f => panic!("coalesced={coalesced}: {f:?}"),
         }
         assert!(matches!(c.read(&mut b), Got::Failed));
-        assert_eq!(c.info(), ("TLSv1.3".to_string(), String::new()));
+        assert_eq!(c.info(), ("TLSv1.3", ""));
     }
 }
 
@@ -388,6 +390,9 @@ fn validity_reads_rcgen_certificates() {
 
 #[test]
 fn configs_are_cached() {
+    // The extra-CA cache is a 16-entry FIFO shared with the tests running in parallel, each of
+    // which adds at most two entries. The pairs below are looked up back to back, so another
+    // test would have to add 16 entries in between to evict one.
     if let Ok(a) = alang_tls::config(None, &[]) {
         let b = alang_tls::config(None, &[]).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
@@ -399,6 +404,121 @@ fn configs_are_cached() {
     let other = Ca::new("other CA");
     let c = alang_tls::config(Some(other.pem.as_bytes()), &[]).unwrap();
     assert!(!Arc::ptr_eq(&a, &c));
+}
+
+#[test]
+fn eof_is_kept_while_the_plaintext_buffer_is_full() {
+    // rustls's received-plaintext buffer is full past 16 KiB. Just over that, every byte of
+    // ciphertext has been taken when the EOF comes, and rustls refuses the EOF itself; at 40 KiB
+    // some ciphertext is still held back in the client.
+    for n in [16 * 1024 + 1000, 20 * 1024, 40 * 1024] {
+        let ca = Ca::new("alang test CA");
+        let srv = serve_with(&ca.leaf(SANS, Validity::Good), move |_, s| {
+            if s.conn.complete_io(&mut s.sock).is_err() {
+                return;
+            }
+            let _ = s.write_all(&vec![7u8; n]).and_then(|_| s.flush());
+            // TCP close without close_notify.
+            let _ = s.sock.shutdown(Shutdown::Both);
+        });
+        let (mut c, mut s) = connect(srv.port, "localhost", Some(&ca.pem)).unwrap();
+        // Feed everything up to the EOF without reading any plaintext, ignoring wants_input.
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let k = s.read(&mut buf).unwrap_or(0);
+            c.feed(&buf[..k]).unwrap();
+            if k == 0 {
+                break;
+            }
+        }
+        let mut got = 0;
+        let mut b = [0u8; 1000];
+        let mut ended = false;
+        for _ in 0..1000 {
+            match c.read(&mut b) {
+                Got::Data(k) => got += k,
+                Got::Truncated => {
+                    ended = true;
+                    break;
+                }
+                g => panic!("{n}: after {got} bytes: {}", describe(&g)),
+            }
+        }
+        assert!(ended, "{n}: never ended, after {got} bytes");
+        assert_eq!(got, n);
+    }
+}
+
+#[test]
+fn a_mebibyte_echoes_under_back_pressure() {
+    const N: usize = 1 << 20;
+    let ca = Ca::new("alang test CA");
+    let srv = serve(&ca.leaf(SANS, Validity::Good), Mode::Echo);
+    let (mut c, mut s) = connect(srv.port, "localhost", Some(&ca.pem)).unwrap();
+    s.set_nonblocking(true).unwrap();
+    let data: Vec<u8> = (0..N).map(|i| (i % 251) as u8).collect();
+    let (mut put, mut got) = (0, Vec::with_capacity(N));
+    let (mut partial, mut full) = (false, false);
+    let mut buf = vec![0u8; 16384];
+    let mut plain = [0u8; 4096];
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while got.len() < N {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stuck at {put} sent, {} back",
+            got.len()
+        );
+        let mut progress = false;
+        if put < N {
+            let chunk = &data[put..(put + 256 * 1024).min(N)];
+            let n = c.write(chunk).unwrap();
+            partial |= n > 0 && n < chunk.len();
+            full |= n == 0;
+            put += n;
+            progress |= n > 0;
+        }
+        while c.has_output() {
+            let o = c.outgoing();
+            if o.is_empty() {
+                break;
+            }
+            match s.write(o) {
+                Ok(n) => {
+                    c.sent(n);
+                    progress = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        if c.wants_input() {
+            match s.read(&mut buf) {
+                Ok(0) => panic!("the server closed"),
+                Ok(n) => {
+                    c.feed(&buf[..n]).unwrap();
+                    progress = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        loop {
+            match c.read(&mut plain) {
+                Got::Data(k) => {
+                    got.extend_from_slice(&plain[..k]);
+                    progress = true;
+                }
+                Got::Again => break,
+                g => panic!("{}", describe(&g)),
+            }
+        }
+        if !progress {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(got == data, "the echo differs");
+    assert!(partial, "write never took less than it was given");
+    assert!(full, "write never reported a full buffer");
 }
 
 /// The only internet test: `cargo test -p alang-tls -- --ignored public_host`.

@@ -158,8 +158,7 @@ pub fn serve_with(
         .with_single_cert(leaf.chain.clone(), leaf.key())
         .expect("server cert");
     let cfg = Arc::new(cfg);
-    serve_raw(move |i, tcp| {
-        let Ok(tcp) = tcp.try_clone() else { return };
+    listen(move |i, tcp| {
         let Ok(conn) = rustls::ServerConnection::new(cfg.clone()) else {
             return;
         };
@@ -170,6 +169,11 @@ pub fn serve_with(
 
 /// Serves raw TCP (no TLS) with `script(index, tcp)`. The connection closes when it returns.
 pub fn serve_raw(script: impl Fn(usize, &mut TcpStream) + Send + Sync + 'static) -> Server {
+    listen(move |i, mut tcp| script(i, &mut tcp))
+}
+
+/// Accepts on 127.0.0.1:0, handing each connection to `script` in its own thread.
+fn listen(script: impl Fn(usize, TcpStream) + Send + Sync + 'static) -> Server {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = l.local_addr().expect("local addr").port();
     let conns = Arc::new(AtomicUsize::new(0));
@@ -177,10 +181,10 @@ pub fn serve_raw(script: impl Fn(usize, &mut TcpStream) + Send + Sync + 'static)
     let script = Arc::new(script);
     std::thread::spawn(move || {
         for tcp in l.incoming() {
-            let Ok(mut tcp) = tcp else { continue };
+            let Ok(tcp) = tcp else { continue };
             let i = count.fetch_add(1, Ordering::SeqCst);
             let script = script.clone();
-            std::thread::spawn(move || script(i, &mut tcp));
+            std::thread::spawn(move || script(i, tcp));
         }
     });
     Server { port, conns }

@@ -69,8 +69,10 @@ pub enum Got {
     Failed,
 }
 
-/// Incoming ciphertext held beyond this stops `wants_input`, and plaintext rustls will buffer
-/// for sending is capped at it.
+/// Two caps. Unprocessed incoming ciphertext held in `Client` beyond this stops `wants_input`.
+/// And it's rustls's `set_buffer_limit`: before the handshake ends that caps the plaintext
+/// queued for sending (`sendable_plaintext`), and after it the encrypted output not yet taken
+/// by `outgoing` (`sendable_tls`), so `write` accepts less, or 0, once it's reached.
 const LIMIT: usize = 64 * 1024;
 
 /// A TLS client connection, without IO.
@@ -79,8 +81,9 @@ pub struct Client {
     /// Ciphertext to send; `out[out_off..]` is still unsent.
     out: Vec<u8>,
     out_off: usize,
-    /// Ciphertext fed in that rustls hasn't taken yet.
+    /// Ciphertext fed in; `inbuf[in_off..]` is what rustls hasn't taken yet.
     inbuf: Vec<u8>,
+    in_off: usize,
     /// The transport reported EOF; `eof_given` once rustls has been told.
     eof: bool,
     eof_given: bool,
@@ -106,6 +109,7 @@ impl Client {
             out: Vec::new(),
             out_off: 0,
             inbuf: Vec::new(),
+            in_off: 0,
             eof: false,
             eof_given: false,
             failed: None,
@@ -124,6 +128,10 @@ impl Client {
         if b.is_empty() {
             self.eof = true;
         } else if !self.eof {
+            if self.in_off > 0 && self.in_off * 2 >= self.inbuf.len() {
+                self.inbuf.drain(..self.in_off);
+                self.in_off = 0;
+            }
             self.inbuf.extend_from_slice(b);
         }
         self.pump()
@@ -134,20 +142,28 @@ impl Client {
         if let Some(f) = &self.failed {
             return Err(f.clone());
         }
-        while !self.inbuf.is_empty() {
-            let mut rd = &self.inbuf[..];
+        while self.pending() > 0 {
+            let mut rd = &self.inbuf[self.in_off..];
             match self.conn.read_tls(&mut rd) {
                 Ok(n) if n > 0 => {
-                    self.inbuf.drain(..n);
+                    self.in_off += n;
+                    if self.in_off == self.inbuf.len() {
+                        self.inbuf.clear();
+                        self.in_off = 0;
+                    }
                 }
                 // Full: rustls takes more once the plaintext it holds is read.
                 _ => break,
             }
             self.process()?;
         }
-        if self.eof && !self.eof_given && self.inbuf.is_empty() {
+        if self.eof && !self.eof_given && self.pending() == 0 {
+            // rustls refuses even the EOF while its received plaintext is full, without
+            // recording it; then `read` retries once the plaintext has been drained.
+            if self.conn.read_tls(&mut io::empty()).is_err() {
+                return Ok(());
+            }
             self.eof_given = true;
-            let _ = self.conn.read_tls(&mut io::empty());
             self.process()?;
             if self.conn.is_handshaking() {
                 return self.fail(TlsFail::Handshake(
@@ -156,6 +172,11 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Bytes of `inbuf` rustls hasn't taken.
+    fn pending(&self) -> usize {
+        self.inbuf.len() - self.in_off
     }
 
     fn process(&mut self) -> Result<(), TlsFail> {
@@ -199,7 +220,7 @@ impl Client {
 
     /// rustls wants more ciphertext, and there's room for it.
     pub fn wants_input(&self) -> bool {
-        self.conn.wants_read() && self.inbuf.len() < LIMIT && self.failed.is_none() && !self.eof
+        self.conn.wants_read() && self.pending() < LIMIT && self.failed.is_none() && !self.eof
     }
 
     /// There's ciphertext to send.
@@ -232,11 +253,11 @@ impl Client {
                 Ok(n) => return Got::Data(n),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     // rustls may have refused some of `inbuf` while its plaintext was full.
-                    let before = (self.inbuf.len(), self.eof_given);
+                    let before = (self.pending(), self.eof_given);
                     if self.pump().is_err() {
                         return Got::Failed;
                     }
-                    if (self.inbuf.len(), self.eof_given) == before {
+                    if (self.pending(), self.eof_given) == before {
                         return Got::Again;
                     }
                 }
@@ -249,13 +270,17 @@ impl Client {
         }
     }
 
-    /// Plaintext in; returns how much rustls accepted (0 when its buffer is full, or the
-    /// connection has failed or been closed).
-    pub fn write(&mut self, b: &[u8]) -> usize {
-        if self.failed.is_some() || self.closed {
-            return 0;
+    /// Plaintext in; returns how much rustls accepted: `Ok(0)` only when its buffer is full
+    /// (send `outgoing()` and retry). The connection's failure is `Err`, and so is a write
+    /// after `close` (`Handshake("write after close")`, which doesn't fail the connection).
+    pub fn write(&mut self, b: &[u8]) -> Result<usize, TlsFail> {
+        if let Some(f) = &self.failed {
+            return Err(f.clone());
         }
-        self.conn.writer().write(b).unwrap_or(0)
+        if self.closed {
+            return Err(TlsFail::Handshake("write after close".into()));
+        }
+        Ok(self.conn.writer().write(b).unwrap_or(0))
     }
 
     /// Queues close_notify (once).
@@ -268,8 +293,8 @@ impl Client {
 
     /// (version, ALPN) from the handshake: `"TLSv1.3"` or `"TLSv1.2"`, and the negotiated
     /// protocol or `""` (A20). Both are `""` before the handshake ends.
-    pub fn info(&self) -> (String, String) {
-        self.info.clone()
+    pub fn info(&self) -> (&str, &str) {
+        (&self.info.0, &self.info.1)
     }
 
     fn read_info(&self) -> (String, String) {
@@ -304,7 +329,8 @@ type Alpn = Vec<Vec<u8>>;
 type ExtraEntry = (Vec<u8>, Alpn, Arc<ClientConfig>);
 
 /// Configs without an extra CA, by ALPN list. Only successes are kept, so a failure (no system
-/// CA certificates) is retried next time.
+/// CA certificates) is retried next time. The build, and so the retry, runs under the lock: one
+/// caller parses the system CA files while the others wait for its result.
 static PLAIN: Mutex<Vec<(Alpn, Arc<ClientConfig>)>> = Mutex::new(Vec::new());
 /// Configs with an extra CA, by exact PEM bytes and ALPN list; the oldest is evicted.
 static EXTRA: Mutex<VecDeque<ExtraEntry>> = Mutex::new(VecDeque::new());
@@ -325,6 +351,7 @@ pub fn config(extra_ca: Option<&[u8]>, alpn: &[&[u8]]) -> Result<Arc<ClientConfi
             Ok(c)
         }
         Some(pem) => {
+            // Built under the lock too, like PLAIN.
             let mut m = EXTRA.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, _, c)) = m.iter().find(|(p, a, _)| p == pem && *a == key) {
                 return Ok(c.clone());

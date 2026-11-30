@@ -182,10 +182,16 @@ CREATE TABLE IF NOT EXISTS libs (
 
 /// The image format: 1 = effect rows (V3), 2 = user effects (V7), 3 = Bytes literals (B1),
 /// 4 = N4's prelude names (NetError, Conn, Listener) and net builtins, 5 = S1's argument order
-/// (builtins and std take their subject last), 6 = data options (L1). Images below
-/// `REWRITE_BELOW` (0 to 4) are `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one
-/// before the current format (5) are `store.needs_migration`, and `alang migrate` copies them by
-/// export and import, so every source is resolved and inferred again by this alang.
+/// (builtins and std take their subject last), 6 = data options (L1), 7 = N6's prelude names
+/// (TlsError, TlsConn) and TLS builtins. Images below `REWRITE_BELOW` (0 to 4) are
+/// `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one before the current format
+/// (5 and 6) are `store.needs_migration`, and `alang migrate` copies them by export and import,
+/// so every source is resolved and inferred again by this alang.
+///
+/// Format 7 adds no table or column either: it marks the images that hold the tls prelude group
+/// (TlsError, a third group, so no existing hash moved), so a format-6 image is refused before
+/// anything is written (read-only ones included) rather than having the group installed on
+/// open, and `alang migrate` refuses one whose names clash with N6's (`refuse_late_builtins`).
 ///
 /// Format 6 adds no table or column. Its `HData` may hold options (`opaque`, `generate-via`,
 /// `canonical-via`), which older alangs can't decode, and `eq`, `compare`, `hash` and `show`
@@ -208,7 +214,7 @@ CREATE TABLE IF NOT EXISTS libs (
 /// counterexample or adequacy records, so no record made before B1 (or L1) reaches a newer
 /// image. No cache key covers builtin semantics at all, so any future change to what a builtin
 /// does must ship with an image bump or a new cache key component.
-pub const IMAGE_VERSION: i64 = 6;
+pub const IMAGE_VERSION: i64 = 7;
 
 /// Images below this format were written before S1 reordered builtin and std arguments: their
 /// stored sources call them in the old order, and no automatic migration rewrites them (S1 spec

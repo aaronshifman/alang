@@ -2,9 +2,9 @@
 //! Images of format 4 or older (before S1's argument order) are refused with
 //! `store.needs_rewrite`, by migrate too, before anything is written: their stored sources call
 //! builtins and std in the old order, and no migration rewrites them (S1 spec O-4). So most copy
-//! tests run on a current image; the pre-L1 ones on an image of the format before it
-//! (`IMAGE_VERSION - 1`). The late-builtin refusals (`refuse_late_builtins`) run on every
-//! migrate, and their images are current ones with names renamed in SQL.
+//! tests run on a current image; the pre-L1 ones on a format-5 image and the pre-N6 ones on a
+//! format-6 image (`IMAGE_VERSION - 1`). The late-builtin refusals (`refuse_late_builtins`) run
+//! on every migrate, and their images are current ones with names renamed in SQL.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -972,10 +972,11 @@ fn migrate_refuses_an_image_from_a_newer_alang() {
 
 /// An image at `dir/old.alang` stamped with format `format`: a current image with a data type, a
 /// term using it, a namespaced term, a spec and a law, besides std, and `extra` defined too; `sql`
-/// runs on it afterwards. At `IMAGE_VERSION` the stamp is a no-op. At format 3 (before N4),
-/// std and the net prelude group (NetError) are removed: the embedded std is this alang's, which
-/// may use NetError (std.net) where a format-3 image's std could not, so stripping the group
-/// under it would leave a dangling reference.
+/// runs on it afterwards. At `IMAGE_VERSION` the stamp is a no-op. Below it (before N6), std and
+/// the tls prelude group (TlsError) are removed, and at format 3 (before N4) the net prelude group
+/// (NetError) too, tls first since TlsError's `TlsNet` refers to NetError. std goes because the
+/// embedded std is this alang's, which may use TlsError or NetError (std.net) where an older
+/// image's std could not, so stripping a group under it would leave a dangling reference.
 fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
     let p = dir.join("old.alang");
     let src = dir.join("v2.al");
@@ -1004,7 +1005,7 @@ fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
         String::from_utf8_lossy(&out.stderr)
     );
     std::fs::remove_file(&src).unwrap();
-    if format == 3 {
+    if format < IMAGE_VERSION {
         let out = alang(&[
             "lib",
             "remove",
@@ -1021,28 +1022,37 @@ fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
     let c = rusqlite::Connection::open(&p).unwrap();
     c.execute_batch(&format!("PRAGMA user_version = {format};"))
         .unwrap();
+    if format < IMAGE_VERSION {
+        strip_prelude_group(&c, alang_store::tls_prelude_hash(), "TlsError");
+    }
     if format == 3 {
-        let net = alang_store::net_prelude_hash().0.to_vec();
-        // A format-3 image has nothing that refers to NetError: if a current name did, deleting
-        // the group would make an image no alang wrote (migrate fails on the missing group).
-        let users: Vec<String> = c
-            .prepare(
-                "SELECT n.name FROM deps d JOIN names n ON n.hash = d.from_hash \
-                 AND n.idx = d.from_idx WHERE d.to_hash = ?1",
-            )
-            .unwrap()
-            .query_map([&net], |r| r.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert!(users.is_empty(), "these names use NetError: {users:?}");
-        for t in ["members", "groups"] {
-            c.execute(&format!("DELETE FROM {t} WHERE hash = ?1"), [&net])
-                .unwrap();
-        }
+        strip_prelude_group(&c, alang_store::net_prelude_hash(), "NetError");
     }
     c.execute_batch(sql).unwrap();
     p
+}
+
+/// Deletes the prelude group `hash` (holding `ty`) from the image open as `c`, as an image
+/// written before that group existed lacks it. Such an image has nothing that refers to it: if a
+/// current name did, deleting the group would make an image no alang wrote (migrate fails on the
+/// missing group).
+fn strip_prelude_group(c: &rusqlite::Connection, hash: alang_store::Hash, ty: &str) {
+    let g = hash.0.to_vec();
+    let users: Vec<String> = c
+        .prepare(
+            "SELECT n.name FROM deps d JOIN names n ON n.hash = d.from_hash \
+             AND n.idx = d.from_idx WHERE d.to_hash = ?1",
+        )
+        .unwrap()
+        .query_map([&g], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(users.is_empty(), "these names use {ty}: {users:?}");
+    for t in ["members", "groups"] {
+        c.execute(&format!("DELETE FROM {t} WHERE hash = ?1"), [&g])
+            .unwrap();
+    }
 }
 
 #[test]
@@ -1112,6 +1122,145 @@ fn migrate_names_a_single_prelude_constructor_clash_as_a_prelude_name() {
         msg.contains("define constructor `Closed` of `Door`, which is now a prelude name"),
         "{msg}"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// How many `members` and `groups` rows of the tls prelude group the image at `p` holds.
+fn tls_group_rows(p: &Path) -> i64 {
+    let tls = alang_store::tls_prelude_hash().0.to_vec();
+    let c = rusqlite::Connection::open(p).unwrap();
+    ["members", "groups"]
+        .iter()
+        .map(|t| {
+            c.query_row(
+                &format!("SELECT COUNT(*) FROM {t} WHERE hash = ?1"),
+                [&tls],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        })
+        .sum()
+}
+
+#[test]
+fn a_format_6_image_migrates_with_every_hash_unchanged() {
+    // N6 adds the tls prelude group (TlsError) in its own group, so no existing hash moves: a
+    // format-6 image (before N6) migrates with every user name at its old member.
+    let d = temp("v6");
+    let old = old_image_with(&d, 6, "", "");
+    assert_eq!(tls_group_rows(&old), 0);
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let o = Codebase::open_legacy(&old).unwrap();
+    let n = Codebase::open(&new).unwrap();
+    // The fixture drops std (see `old_image_with`); NEW gains this alang's.
+    let user = |c: &Codebase, kind| -> Vec<(String, String, u32)> {
+        names_of(c, kind)
+            .into_iter()
+            .filter(|(name, _, _)| !name.starts_with("lib."))
+            .collect()
+    };
+    for kind in Kind::ALL {
+        assert_eq!(
+            user(&o, kind),
+            user(&n, kind),
+            "{kind:?} names and hashes survive"
+        );
+    }
+    for name in ["area", "geo.grow"] {
+        assert!(names_of(&n, Kind::Term).iter().any(|(n, _, _)| n == name));
+    }
+    assert!(
+        names_of(&n, Kind::Term)
+            .iter()
+            .any(|(n, _, _)| n.starts_with("lib.std.")),
+        "NEW has std"
+    );
+    // NEW has the tls prelude group; OLD is untouched.
+    let g = n.data_group(&alang_store::tls_prelude_hash()).unwrap();
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0].ctors.len(), 6);
+    assert_eq!(tls_group_rows(&old), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_names_that_are_now_tls_builtins() {
+    // N6: `tls-read` is now a built-in, `TlsConn` a built-in type, and TlsError's constructors
+    // `Expired` and `Handshake` prelude names. So a top-level term or type with one of these
+    // names, or a constructor named like one, clashes, and a namespaced name ending in one
+    // (`geo.Handshake`) is reserved. This alang refuses them all, so they are defined under other
+    // names and renamed or patched in SQL.
+    let d = temp("tls-builtins");
+    let rename = |kind: &str, from: &str, to: &str, src: &str| {
+        format!(
+            "UPDATE names SET name = '{to}', source = '{src}' WHERE kind = '{kind}' AND name = '{from}';\n\
+             UPDATE members SET display_name = '{to}', source = '{src}' WHERE display_name = '{from}';\n"
+        )
+    };
+    let sql = [
+        rename("term", "side", "tls-read", "(def tls-read 2)"),
+        rename("data", "TlsConx", "TlsConn", "(data TlsConn (Tc Int))"),
+    ]
+    .concat();
+    let old = old_image_with(
+        &d,
+        IMAGE_VERSION,
+        "(data TlsConx (Tc Int))\n(data Card (Expirex))\n(data geo.Grip (Handshakx String))",
+        &sql,
+    );
+    let c = rusqlite::Connection::open(&old).unwrap();
+    patch_group(&c, "data", "Card", b"Expirex", b"Expired");
+    patch_group(&c, "data", "geo.Grip", b"Handshakx", b"Handshake");
+    drop(c);
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains(
+            "define constructor `Expired` of `Card`, type `TlsConn`, \
+             constructor `geo.Handshake` of `geo.Grip` (ends in `Handshake`), term `tls-read`, \
+             which are now built-in or prelude names, or end in one"
+        ),
+        "{msg}"
+    );
+    assert!(!d.join("new.alang").exists(), "NEW doesn't exist");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn opening_a_format_6_image_needs_migration() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = temp("v6-open");
+    let old = old_image_with(&d, 6, "", "");
+    let before = std::fs::read(&old).unwrap();
+    let e = Codebase::open(&old)
+        .err()
+        .expect("a format-6 image is refused");
+    assert_eq!(e.code, "store.needs_migration");
+    assert!(
+        e.message
+            .contains(&format!("format 6, now {IMAGE_VERSION}")),
+        "{}",
+        e.message
+    );
+    assert_eq!(
+        std::fs::read(&old).unwrap(),
+        before,
+        "refusing writes nothing (the tls group is not installed)"
+    );
+    assert_eq!(tls_group_rows(&old), 0);
+    // Read-only, it is refused the same way before anything is written, not with an internal
+    // SQLite error from installing the tls prelude group.
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let writable = std::fs::OpenOptions::new().write(true).open(&old).is_ok();
+    if writable {
+        eprintln!("note: running as root, so the read-only open is not tested");
+    } else {
+        let e = Codebase::open(&old)
+            .err()
+            .expect("a format-6 image is refused");
+        assert_eq!(e.code, "store.needs_migration", "{e:?}");
+    }
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1495,7 +1644,7 @@ fn migrate_refuses_a_library_name_that_ends_in_a_builtin() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A stand-in for std 0.4.0, the std of the format before L1's (`IMAGE_VERSION - 1`): its
+/// A stand-in for std 0.4.0, the std of the format before L1's (format 5): its
 /// version and a transparent `std.map.Map` with the constructors 0.5.0's opaque one keeps. It is
 /// a packed bundle whose `lib.toml` records its state: if hashing changes, repack it (define its
 /// sources in namespace `std` of a fresh image, then `alang lib pack --codebase IMG std DIR
@@ -1509,8 +1658,8 @@ const STD_0_4_0: &str = concat!(
 /// `blank` builds `MapLeaf` outside `std.map`; `count` uses only std.map's functions.
 const MAP_USERS: &str = include_str!("../../alang-mcp/tests/fixtures/std-0.4.0-users.al");
 
-/// An image at `dir/old.alang` as the previous alang (format `IMAGE_VERSION - 1`) left it:
-/// std 0.4.0 (`STD_0_4_0`), installed as the builtin, and `MAP_USERS`.
+/// An image at `dir/old.alang` as the alang before L1 (format 5) left it: std 0.4.0
+/// (`STD_0_4_0`), installed as the builtin, and `MAP_USERS`, without the tls prelude group (N6).
 fn pre_l1_image(dir: &Path) -> PathBuf {
     let p = dir.join("old.alang");
     let b = alang_mcp::tree::read_bundle(Path::new(STD_0_4_0)).unwrap();
@@ -1519,7 +1668,9 @@ fn pre_l1_image(dir: &Path) -> PathBuf {
     c.install(&b, None, "builtin").unwrap();
     c.define(MAP_USERS).unwrap();
     drop(c);
-    edit(&p, &format!("PRAGMA user_version = {};", IMAGE_VERSION - 1));
+    let c = rusqlite::Connection::open(&p).unwrap();
+    c.execute_batch("PRAGMA user_version = 5;").unwrap();
+    strip_prelude_group(&c, alang_store::tls_prelude_hash(), "TlsError");
     p
 }
 
@@ -1544,7 +1695,7 @@ fn a_pre_l1_image_migrates_and_its_std_upgrade_applies_the_opaque_rule() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("store.needs_migration"), "{err}");
-    let want = format!("format {}, now {IMAGE_VERSION}", IMAGE_VERSION - 1);
+    let want = format!("format 5, now {IMAGE_VERSION}");
     assert!(err.contains(&want), "{err}");
     assert!(err.contains("alang migrate OLD NEW"), "{err}");
 
@@ -1642,10 +1793,20 @@ fn hash_in(p: &Path, kind: &str, name: &str) -> Vec<u8> {
 #[test]
 fn migrate_repoints_fresh_locks_and_notes_whose_hashes_change() {
     // L1 (Task 12b): a heap read at a type variable has `div`, since the variable may become a
-    // canonical-via type that holds a function. The previous format stored `get`'s scheme
-    // without it, so its hash changes when migrate re-infers it, and so does the hash of the
-    // law that mentions it. The old image is made by patching `div` out of the stored scheme.
-    let d = temp("rehash");
+    // canonical-via type that holds a function. Format 5 stored `get`'s scheme without it, so
+    // its hash changes when migrate re-infers it, and so does the hash of the law that mentions
+    // it. The old image is made by patching `div` out of the stored scheme. Format 6 (before N6)
+    // runs the same case: N6 changed no inference, but its format bump must re-point a fresh lock
+    // and note just the same when a hash does change (any future inference change would).
+    for format in [5, 6] {
+        repoints_fresh_locks_and_notes_from(format);
+    }
+}
+
+/// `migrate_repoints_fresh_locks_and_notes_whose_hashes_change` for an image of `format`,
+/// without std (re-added by migrate) or the tls prelude group, as an image before N6 has.
+fn repoints_fresh_locks_and_notes_from(format: i64) {
+    let d = temp(&format!("rehash-v{format}"));
     let old = d.join("old.alang");
     let db = old.to_str().unwrap();
     let src = d.join("get.al");
@@ -1659,6 +1820,7 @@ fn migrate_repoints_fresh_locks_and_notes_whose_hashes_change() {
     std::fs::write(&note, "Reads the cell.\n").unwrap();
     for args in [
         ["define", "--codebase", db, src.to_str().unwrap()].as_slice(),
+        &["lib", "remove", "--codebase", db, "lib.std"],
         &["lock", "--codebase", db, "get-there"],
         &[
             "note",
@@ -1692,8 +1854,9 @@ fn migrate_repoints_fresh_locks_and_notes_whose_hashes_change() {
         let get_old = hash_in(&old, "term", "get");
         // The law's bytes name get by hash.
         patch_group(&c, "law", "get-there", &get_now, &get_old);
-        c.execute_batch(&format!("PRAGMA user_version = {};", IMAGE_VERSION - 1))
+        c.execute_batch(&format!("PRAGMA user_version = {format};"))
             .unwrap();
+        strip_prelude_group(&c, alang_store::tls_prelude_hash(), "TlsError");
     }
     let o = Codebase::open_legacy(&old).unwrap();
     let ty = |c: &Codebase| {

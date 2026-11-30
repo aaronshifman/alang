@@ -171,8 +171,9 @@ fn installed(conn: &Connection) -> DbResult<bool> {
 /// Makes sure the prelude (every group) is stored. An image that already has it is not written
 /// to (so read-only and concurrently locked images open). Otherwise current names are checked
 /// for clashes first, so a refused open leaves the image untouched, and then every row is
-/// written in one transaction. An image made before N4 lacks the net group, but `init` refuses it
-/// (format 4 or older, `store.needs_rewrite`) before this runs.
+/// written in one transaction. An image made before N4 lacks the net group, and one made before
+/// N6 the tls group, but `init` refuses both (format 4 or older, `store.needs_rewrite`; format 5
+/// or 6, `store.needs_migration`) before this runs.
 pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
     check_builtin_type_conflicts(conn)?;
     if installed(conn)? {
@@ -184,15 +185,18 @@ pub(crate) fn ensure(conn: &Connection) -> DbResult<()> {
     tx.commit().map_err(internal)
 }
 
-/// Built-in types added after images may have been written (C2, B1, N4), and N4's prelude type
-/// `NetError`. A current data type with one of these names would clash with it.
+/// Built-in types added after images may have been written (C2, B1, N4, N6), and the prelude
+/// types N4 and N6 added (`NetError`, `TlsError`). A current data type with one of these names
+/// would clash with it.
 const LATE_BUILTIN_TYPES: &[&str] = &[
-    "Task", "Scope", "Chan", "Mutex", "Bytes", "Conn", "Listener", "NetError",
+    "Task", "Scope", "Chan", "Mutex", "Bytes", "Conn", "Listener", "NetError", "TlsConn",
+    "TlsError",
 ];
 
-/// The constructors of N4's prelude type NetError (`PRELUDE_NET`). Constructor names are global,
-/// so a current top-level constructor with one of these names clashes, and a namespaced name
-/// ending in one is reserved (`resolve::reserved` reserves prelude constructor names).
+/// The constructors of N4's prelude type NetError (`PRELUDE_NET`) and N6's TlsError
+/// (`PRELUDE_TLS`). Constructor names are global, so a current top-level constructor with one of
+/// these names clashes, and a namespaced name ending in one is reserved (`resolve::reserved`
+/// reserves prelude constructor names).
 const LATE_PRELUDE_CTORS: &[&str] = &[
     "Refused",
     "Reset",
@@ -203,6 +207,12 @@ const LATE_PRELUDE_CTORS: &[&str] = &[
     "Closed",
     "Busy",
     "NetOther",
+    "TlsNet",
+    "BadCert",
+    "NameMismatch",
+    "Expired",
+    "UntrustedRoot",
+    "Handshake",
 ];
 
 /// Built-in terms added by B1, N4 and N6, after images may have been written. A current
@@ -262,8 +272,6 @@ const LATE_BUILTIN_TERMS: &[&str] = &[
     "listener-close",
     "conn-addrs",
     "listener-addr",
-    // N6's TLS builtins use N4's types (`late_builtin_names_are_builtins`); the rest of N6's
-    // late names come with its image format.
     "tls-connect",
     "tls-read",
     "tls-write",
@@ -315,10 +323,10 @@ fn late_builtin_ending(full: &str) -> Option<&str> {
     .then_some(last)
 }
 
-/// Whether the late name `n` is one of N4's prelude names (a `PRELUDE_NET` type or one of its
-/// constructors) rather than a built-in.
+/// Whether the late name `n` is one of N4's or N6's prelude names (a `PRELUDE_NET` or
+/// `PRELUDE_TLS` type, or one of their constructors) rather than a built-in.
 fn is_late_prelude_name(n: &str) -> bool {
-    LATE_PRELUDE_CTORS.contains(&n) || PRELUDE_NET.iter().any(|(t, _)| *t == n)
+    LATE_PRELUDE_CTORS.contains(&n) || PRELUDE_NET.iter().chain(PRELUDE_TLS).any(|(t, _)| *t == n)
 }
 
 /// A current name that clashes with a late built-in.
@@ -327,8 +335,8 @@ struct Clash {
     what: String,
     /// It is namespaced, so it ends in a built-in name rather than being one.
     namespaced: bool,
-    /// The name it is or ends in is a prelude name (NetError or one of its constructors), not a
-    /// built-in.
+    /// The name it is or ends in is a prelude name (NetError, TlsError or one of their
+    /// constructors), not a built-in.
     prelude: bool,
     /// The mount of the library it is in, if any.
     library: Option<String>,
@@ -446,7 +454,8 @@ pub(crate) fn refuse_late_builtins(conn: &Connection) -> DbResult<()> {
         return Ok(());
     }
     let one = found.len() == 1;
-    // What the clashing names now are: built-ins, prelude names (NetError's), or both.
+    // What the clashing names now are: built-ins, prelude names (NetError's, TlsError's), or
+    // both.
     let (a, many, name) = match (
         found.iter().any(|c| !c.prelude),
         found.iter().any(|c| c.prelude),
@@ -542,8 +551,9 @@ fn install(conn: &Connection) -> DbResult<()> {
 
 /// `Err` when a current name is a prelude type, or a current type has a prelude constructor's
 /// name (an image written before the prelude existed). Only run when the prelude is first
-/// installed, so its cost is paid once per image. An image made before N4 never gets here: it
-/// needs a rewrite (`init`), and migrate's `refuse_late_builtins` covers NetError's names.
+/// installed, so its cost is paid once per image. An image made before N4 or N6 never gets here:
+/// it needs a rewrite or a migration (`init`), and migrate's `refuse_late_builtins` covers
+/// NetError's and TlsError's names.
 ///
 /// It compares stored `HCtor.name`s, which are relative to their type's namespace for types
 /// hashed after namespaces existed: a constructor `geo.Nil` of `geo.T` is stored as `Nil`.
@@ -596,8 +606,9 @@ mod tests {
     use super::*;
 
     /// The late lists name real built-ins: every late term is in `BUILTINS`, every late type in
-    /// `BUILTIN_TYPES` (or is NetError, of `PRELUDE_NET`), and every late prelude constructor is
-    /// one of NetError's, so the migrate refusal never names something that isn't one.
+    /// `BUILTIN_TYPES` (or is NetError or TlsError, of `PRELUDE_NET` or `PRELUDE_TLS`), and the
+    /// late prelude constructors are exactly NetError's and TlsError's, so the migrate refusal
+    /// never names something that isn't one.
     #[test]
     fn late_builtin_names_are_builtins() {
         for n in LATE_BUILTIN_TERMS {
@@ -606,21 +617,32 @@ mod tests {
                 "`{n}` is in LATE_BUILTIN_TERMS but not a built-in"
             );
         }
-        // And the other way for N4: a built-in whose signature mentions an N4 type is listed.
+        // And the other way for N4 and N6: a built-in whose signature mentions an N4 or N6 type
+        // is listed.
         for (b, sig) in alang_types::BUILTINS {
-            let n4 = sig
+            let late = sig
                 .split(|c: char| !(c.is_alphanumeric() || c == '-'))
-                .any(|w| matches!(w, "Conn" | "Listener" | "NetError"));
+                .any(|w| matches!(w, "Conn" | "Listener" | "NetError" | "TlsConn" | "TlsError"));
             assert!(
-                !n4 || LATE_BUILTIN_TERMS.contains(b),
-                "`{b}` uses an N4 type but is not in LATE_BUILTIN_TERMS"
+                !late || LATE_BUILTIN_TERMS.contains(b),
+                "`{b}` uses an N4 or N6 type but is not in LATE_BUILTIN_TERMS"
             );
         }
-        let net_types: Vec<&str> = PRELUDE_NET.iter().map(|(n, _)| *n).collect();
+        let late_prelude: Vec<&str> = PRELUDE_NET
+            .iter()
+            .chain(PRELUDE_TLS)
+            .map(|(n, _)| *n)
+            .collect();
         for n in LATE_BUILTIN_TYPES {
             assert!(
-                alang_types::BUILTIN_TYPES.iter().any(|(b, _)| b == n) || net_types.contains(n),
+                alang_types::BUILTIN_TYPES.iter().any(|(b, _)| b == n) || late_prelude.contains(n),
                 "`{n}` is in LATE_BUILTIN_TYPES but not a built-in type"
+            );
+        }
+        for n in &late_prelude {
+            assert!(
+                LATE_BUILTIN_TYPES.contains(n),
+                "`{n}` is a late prelude type but not in LATE_BUILTIN_TYPES"
             );
         }
         let env = Env::new();
@@ -628,16 +650,14 @@ mod tests {
             let c = env
                 .ctor(n)
                 .unwrap_or_else(|| panic!("`{n}` is in LATE_PRELUDE_CTORS but not a constructor"));
-            assert_eq!(
-                c.type_name, "NetError",
-                "`{n}` is not a constructor of NetError"
+            assert!(
+                late_prelude.contains(&c.type_name.as_str()),
+                "`{n}` is not a constructor of {late_prelude:?}"
             );
         }
-        let mut all: Vec<&str> = env
-            .data("NetError")
-            .unwrap()
-            .ctors
+        let mut all: Vec<&str> = late_prelude
             .iter()
+            .flat_map(|t| env.data(t).unwrap().ctors.iter())
             .map(|c| c.name.as_str())
             .collect();
         all.sort();
@@ -645,7 +665,7 @@ mod tests {
         late.sort();
         assert_eq!(
             late, all,
-            "LATE_PRELUDE_CTORS lists every NetError constructor"
+            "LATE_PRELUDE_CTORS lists every NetError and TlsError constructor"
         );
     }
 

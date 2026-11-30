@@ -35,6 +35,8 @@ const ASSUMPTIONS: &[&str] = &[
     "heap.internal.merge",
     "heap.internal.merge-all",
     "http.internal.index-from",
+    "http.internal.ows-end",
+    "http.internal.ows-start",
     "http.internal.run",
     "int.gcd",
     "int.internal.pow-up",
@@ -320,11 +322,11 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          sets it), and then the stack is empty, which adds no trailing / either way",
     ),
     (
-        "http.internal.step",
-        "lib.std.http.internal.step/body/fn-body/arm[0]/rhs/let-body/arm[1]/rhs/let-body/arm[0]/rhs/else/else/cond",
+        "http.internal.body-step",
+        "lib.std.http.internal.body-step/body/fn-body/let-body/arm[0]/rhs/else/else/cond",
         "- (< n r)\n+ (<= n r)",
         "equivalent: when the buffer holds exactly the r bytes left, the mutant takes them all and \
-         goes on with (Sized 0), whose next step is the same HttpDone (the same body, an empty \
+         goes on with (Sized 0), whose next step is the same BodyEnd (the same body, an empty \
          rest) that the original gives at once",
     ),
     (
@@ -335,11 +337,32 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          of rest that drops a's final ':' is the same as a's",
     ),
     (
-        "http.internal.step",
-        "lib.std.http.internal.step/body/fn-body/arm[0]/rhs/let-body/arm[1]/rhs/let-body/arm[5]/rhs/arm[2]/rhs/else/cond/cond/cond/arg[0]",
+        "http.internal.body-step",
+        "lib.std.http.internal.body-step/body/fn-body/let-body/arm[5]/rhs/arm[2]/rhs/else/cond/cond/cond/arg[0]",
         "- l\n+ buf",
         "equivalent: buf starts with the trailer line l, which is not empty here (an empty line \
          ended the trailers before), so both start with the same byte: folded? agrees",
+    ),
+    (
+        "http.internal.fields",
+        "lib.std.http.internal.fields/body/fn-body/arg[0]/fn-body/arm[0]/rhs/cond",
+        "- (if (eq (string-length k) (string-length n)) (eq (lib.std.http.internal.lower k) n) false)\n+ (if true (eq (lib.std.http.internal.lower k) n) false)",
+        "equivalent: the length test only skips lowering names that cannot match (lowering keeps \
+         a string's length), so without it the comparison decides the same",
+    ),
+    (
+        "http.internal.fields",
+        "lib.std.http.internal.fields/body/fn-body/arg[0]/fn-body/arm[0]/rhs/cond/cond/arg[0]/arg[0]",
+        "- k\n+ n",
+        "equivalent: the length test becomes (eq (string-length n) (string-length n)), true, \
+         which drops the shortcut as the if.const survivor above does",
+    ),
+    (
+        "http.internal.fields",
+        "lib.std.http.internal.fields/body/fn-body/arg[0]/fn-body/arm[0]/rhs/cond/cond/arg[1]/arg[0]",
+        "- n\n+ k",
+        "equivalent: the length test becomes (eq (string-length k) (string-length k)), true, \
+         which drops the shortcut as the if.const survivor above does",
     ),
     (
         "http.response-parser",
@@ -619,6 +642,15 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.parse-head",
     ),
     ("http.internal.parser-examples-hold", "http.internal.step"),
+    (
+        "http.internal.parser-examples-hold",
+        "http.internal.body-step",
+    ),
+    (
+        "http.internal.parser-examples-hold",
+        "http.internal.te-framing",
+    ),
+    ("http.internal.parser-agrees", "http.internal.body-step"),
     ("http.internal.parser-agrees", "http.internal.chunk-size"),
     ("http.internal.parser-agrees", "http.internal.drop-cr"),
     ("http.internal.parser-agrees", "http.internal.eof"),
@@ -630,6 +662,7 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.parser-agrees", "http.internal.run"),
     ("http.internal.parser-agrees", "http.internal.sized"),
     ("http.internal.parser-agrees", "http.internal.step"),
+    ("http.internal.parser-agrees", "http.internal.te-framing"),
     ("http.internal.url-examples", "http.internal.authority"),
     ("http.internal.url-examples", "http.internal.default-port"),
     ("http.internal.url-examples", "http.internal.has-scheme"),
@@ -836,6 +869,12 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     (
         "heap.heap-size",
         "reads the stored size: no literal, condition or operator, nothing to swap",
+    ),
+    (
+        "http.internal.finish",
+        "(HttpResponse s r hs body) from meta's fields: no literal, condition or operator, and \
+         every variable swap changes its type; it is a law target so that one added later is \
+         mutated",
     ),
     (
         "http.internal.lower",
@@ -2569,7 +2608,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // std.queue 74: 2 types, 23 terms, 46 spec props and 3 laws; std.heap 85: 3 types, 31
         // terms, 48 spec props, 1 law and 2 assumptions; std.json's types, accessors and printing
         // 116: 2 types, 45 terms, 64 spec props, 4 laws and 1 assumption; its parsing 70: 35 terms,
-        // 24 spec props, 4 laws and 7 assumptions).
+        // 24 spec props, 4 laws and 7 assumptions. N7a adds std.http's BodyStep type, body-step,
+        // te-framing, ows-at and trim-bytes (with their specs), a spec for fields, ows-start and
+        // ows-end (with their assumptions) and ows-sample).
         assert_eq!(
             (
                 u.changed.len(),
@@ -2578,7 +2619,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1550, 0, 1, 0),
+            (1, 1564, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

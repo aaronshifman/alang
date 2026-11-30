@@ -751,12 +751,42 @@
     (Cons (Pair " X: 1" (None)) (Cons (Pair "NoColon" (None)) (Cons (Pair "X: a\rb" (None)) (Cons (Pair "X: a\nb" (None)) (Cons (Pair "X:\r" (None)) (Cons (Pair "::v" (None)) (Cons (Pair "X: a:b" (Some (Pair "X" "a:b"))) (Cons (Pair "" (None))
     (Cons (Pair "Ab: é" (Some (Pair "Ab" "é"))) (Cons (Pair (string-append (char->string (int->char 31)) ": 1") (None)) (Cons (Pair (string-append "a" (string-append (char->string (int->char 31)) ": 1")) (None)) (Nil)))))))))))))))))))))))))
   (prop latin1 (fn () (eq (internal.header #x"583a20ff") (Some (Pair "X" "ÿ"))))))
+(spec internal.ows-at : (-> Int Bytes (! [exn] Bool))
+  (prop examples (fn () (all (fn (p) (match p ((Pair j r) (eq (internal.ows-at j #x"6120091f21080a0d00") r))))
+    (Cons (Pair 0 false) (Cons (Pair 1 true) (Cons (Pair 2 true) (Cons (Pair 3 false) (Cons (Pair 4 false)
+    (Cons (Pair 5 false) (Cons (Pair 6 false) (Cons (Pair 7 false) (Cons (Pair 8 false) (Nil))))))))))))))
+; Whether byte j of b is a space or a tab.
+(def internal.ows-at (fn (j b) (let ((k (bytes-get j b))) (if (eq k 32) true (eq k 9)))))
+
+; The first offset of i .. e - 1 that is not a space or tab, or e.
+(def internal.ows-start (fn (i e b) (if (>= i e) i (if (internal.ows-at i b) (internal.ows-start (+ i 1) e b) i))))
+(assume-total internal.ows-start)
+
+; e less the spaces and tabs just before it, down to i.
+(def internal.ows-end (fn (i e b) (if (<= e i) e (if (internal.ows-at (- e 1) b) (internal.ows-end i (- e 1) b) e))))
+(assume-total internal.ows-end)
+
+; Bytes from generated Ints over space, tab and a.
+(def internal.ows-sample (fn (ns) (fold (fn (b n) (bytes-append b (let ((k (internal.below n 3)))
+  (if (eq k 0) #x"20" (if (eq k 1) #x"09" #x"61"))))) #x"" ns)))
+
+(spec internal.trim-bytes : (-> Int Int Bytes (! [exn] Bytes))
+  (prop model (fn (ns k m) (let ((b (internal.ows-sample ns)))
+    (let ((i (internal.below k (+ 1 (bytes-length b)))))
+      (let ((e (+ i (internal.below m (+ 1 (- (bytes-length b) i))))))
+        (eq (internal.trim-bytes i e b) (string->bytes (internal.trim-ows (internal.decode (bytes-slice i e b))))))))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair s r) (let ((b (string->bytes s))) (eq (internal.trim-bytes 0 (bytes-length b) b) (string->bytes r))))))
+    (Cons (Pair "" "") (Cons (Pair " \t a b \t " "a b") (Cons (Pair "\t" "") (Nil))))))))
+; Bytes i .. e - 1 of b without the spaces and tabs at either end (0 <= i <= e <= |b|).
+(def internal.trim-bytes (fn (i e b) (let ((s (internal.ows-start i e b))) (bytes-slice s (internal.ows-end s e b) b))))
+
 ; The text of a header value's bytes, without spaces and tabs at its ends, or None when they
-; hold a CR, LF or NUL.
+; hold a CR, LF or NUL. It trims the bytes before decoding them: spaces and tabs are single
+; bytes in UTF-8 and in ISO 8859-1, so this is the decoded text trimmed.
 (def internal.value-text (fn (b)
   (if (any (fn (j) (let ((k (bytes-get j b))) (if (eq k 13) true (if (eq k 10) true (eq k 0))))) (range 0 (bytes-length b)))
       (None)
-      (Some (internal.trim-ows (internal.decode b))))))
+      (Some (internal.decode (internal.trim-bytes 0 (bytes-length b) b))))))
 
 ; A header line as (Pair name value): the name is the bytes before the first ':', non-empty and
 ; visible ASCII; the value is the rest (see value-text).
@@ -823,10 +853,16 @@
       ((None) (Err "bad header"))
       ((Some h) (Ok (Pair (eq (bytes-get 7 l) 48) (HttpResponse code reason h #x"")))))))))))
 
+(spec internal.fields : (-> (List (Pair String String)) String (! [exn] (List String)))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair hs n) r) (eq (internal.fields hs n) r))))
+    (Cons (Pair (Pair (Nil) "te") (Nil))
+    (Cons (Pair (Pair (Cons (Pair "TE" " a , b") (Cons (Pair "tx" "c") (Cons (Pair "t" "d") (Cons (Pair "te" "") (Nil))))) "te") (Cons "a" (Cons "b" (Cons "" (Nil)))))
+    (Cons (Pair (Pair (Cons (Pair "Content-Lengtx" "1") (Cons (Pair "content-length" "2") (Nil))) "content-length") (Cons "2" (Nil)))
+    (Nil))))))))
 ; Every comma-separated field of the headers named n (in lower case; the names match in any
 ; case), trimmed.
 (def internal.fields (fn (hs n)
-  (concat-map (fn (p) (match p ((Pair k v) (if (eq (internal.lower k) n) (map internal.trim-ows (split "," v)) (Nil))))) hs)))
+  (concat-map (fn (p) (match p ((Pair k v) (if (if (eq (string-length k) (string-length n)) (eq (internal.lower k) n) false) (map internal.trim-ows (split "," v)) (Nil))))) hs)))
 
 ; The framing of a body under these Content-Length fields: none is until close; each must be
 ; a decimal, all the same number, at most mx.
@@ -837,6 +873,12 @@
       ((Some (Some k)) (if (> k mx) (Err (HttpTooLarge)) (Ok (internal.Sized k))))
       (_ (Err (HttpTooLarge)))))))))
 
+; The framing Transfer-Encoding gives: (Some (Ok chunked-frame)) when the last coding is chunked,
+; (Some (Err unit)) for any other last coding, None without the header.
+(def internal.te-framing (fn (hs) (match (reverse (filter (fn (s) (not (eq s ""))) (internal.fields hs "transfer-encoding")))
+  ((Cons c _) (Some (if (eq (internal.lower c) "chunked") (Ok (internal.ChunkLine 0)) (Err unit))))
+  ((Nil) (None)))))
+
 ; The framing of the body after this head (RFC 9112 §6.3): none for HEAD, 101 (step skips the
 ; other 1xx before framing), 204 and 304;
 ; chunked when that is the last transfer coding; until close under any other transfer coding
@@ -845,10 +887,10 @@
 (def internal.framing (fn (hd old mx code hs)
   (if (if hd true (if (eq code 101) true (if (eq code 204) true (eq code 304))))
     (Ok (internal.Sized 0))
-    (match (reverse (filter (fn (s) (not (eq s ""))) (internal.fields hs "transfer-encoding")))
-      ((Cons c _) (if old (Err (HttpBad "bad transfer-encoding"))
-                    (if (eq (internal.lower c) "chunked") (Ok (internal.ChunkLine 0)) (Ok (internal.UntilClose)))))
-      ((Nil) (internal.sized mx (internal.fields hs "content-length")))))))
+    (match (internal.te-framing hs)
+      ((Some te) (if old (Err (HttpBad "bad transfer-encoding"))
+                   (match te ((Ok fr) (Ok fr)) ((Err _) (Ok (internal.UntilClose))))))
+      ((None) (internal.sized mx (internal.fields hs "content-length")))))))
 
 ; A chunk-size line's size: hex digits, then optional ;extensions (ignored), spaces and tabs
 ; allowed around the digits. As internal.number in base 16.
@@ -882,8 +924,56 @@
 ; The bytes of a stack, oldest first.
 (def internal.stack-bytes : (-> (List (Pair Int Bytes)) (! [] Bytes)) (fn (st) (fold (fn (acc p) (match p ((Pair _ y) (bytes-append y acc)))) #x"" st)))
 
-; The response with its body: the stack's bytes, then last.
-(def internal.finish (fn (meta st last) (match meta ((HttpResponse s r hs _) (HttpResponse s r hs (bytes-append (internal.stack-bytes st) last))))))
+; The response with this body.
+(def internal.finish (fn (meta body) (match meta ((HttpResponse s r hs _) (HttpResponse s r hs body)))))
+
+; What the body machine does with the bytes it holds: goes on (bytes left, frame, pieces,
+; total), waits for more, ends (body, rest), or refuses.
+(data internal.BodyStep
+  (internal.BodyGo Bytes internal.Frame (List (Pair Int Bytes)) Int)
+  (internal.BodyWait internal.Frame)
+  (internal.BodyEnd Bytes Bytes)
+  (internal.BodyBad String)
+  (internal.BodyTooLarge))
+
+; One step of a body framed by fr, with max-body mx, the line limit lim, the pieces so far st
+; and their length total (kept by until-close and chunked bodies), on the bytes buf: BodyGo
+; only after taking at least one byte off buf. Shared by the response and request parsers.
+(def internal.body-step (fn (mx lim fr st total buf)
+  (let ((n (bytes-length buf)))
+    (match fr
+      ((internal.Sized r) (if (eq r 0) (internal.BodyEnd (internal.stack-bytes st) buf)
+        (if (eq n 0) (internal.BodyWait fr)
+          (if (< n r) (internal.BodyGo #x"" (internal.Sized (- r n)) (internal.push-piece 0 buf st) total)
+            (internal.BodyEnd (bytes-append (internal.stack-bytes st) (bytes-slice 0 r buf)) (bytes-slice r n buf))))))
+      ((internal.UntilClose) (if (eq n 0) (internal.BodyWait fr)
+        (if (> n (- mx total)) (internal.BodyTooLarge)
+          (internal.BodyGo #x"" fr (internal.push-piece 0 buf st) (+ total n)))))
+      ((internal.ChunkLine scan) (match (internal.cut-line buf scan lim)
+        ((None) (internal.BodyWait (internal.ChunkLine n)))
+        ((Some (Err _)) (internal.BodyBad "bad chunk size"))
+        ((Some (Ok (Pair l rest))) (match (internal.chunk-size l (- mx total))
+          ((None) (internal.BodyBad "bad chunk size"))
+          ((Some (None)) (internal.BodyTooLarge))
+          ((Some (Some k)) (internal.BodyGo rest (if (eq k 0) (internal.Trailer 0 0) (internal.ChunkData k)) st total))))))
+      ((internal.ChunkData r) (if (eq n 0) (internal.BodyWait fr)
+        (if (< n r) (internal.BodyGo #x"" (internal.ChunkData (- r n)) (internal.push-piece 0 buf st) (+ total n))
+          (internal.BodyGo (bytes-slice r n buf) (internal.ChunkEnd) (internal.push-piece 0 (bytes-slice 0 r buf) st) (+ total r)))))
+      ((internal.ChunkEnd) (if (eq n 0) (internal.BodyWait fr)
+        (let ((c (bytes-get 0 buf)))
+          (if (eq c 10) (internal.BodyGo (bytes-slice 1 n buf) (internal.ChunkLine 0) st total)
+            (if (eq c 13) (if (eq n 1) (internal.BodyWait fr)
+                            (if (eq (bytes-get 1 buf) 10) (internal.BodyGo (bytes-slice 2 n buf) (internal.ChunkLine 0) st total)
+                              (internal.BodyBad "bad chunk")))
+              (internal.BodyBad "bad chunk"))))))
+      ((internal.Trailer scan used) (match (internal.cut-line buf scan (- lim used))
+        ((None) (internal.BodyWait (internal.Trailer n used)))
+        ((Some (Err _)) (internal.BodyBad "trailers too large"))
+        ((Some (Ok (Pair l rest)))
+          (if (eq (bytes-length l) 0) (internal.BodyEnd (internal.stack-bytes st) rest)
+            (if (if (if (internal.folded? l) (not (eq used 0)) false) (is-some (internal.value-text l)) (is-some (internal.header l)))
+              (internal.BodyGo rest (internal.Trailer 0 (+ used (- n (bytes-length rest)))) st total)
+              (internal.BodyBad "bad header"))))))))))
 
 ; One step of the parser: (Left p), it took at least one byte and goes on from p; (Right s), it
 ; stops with s (HttpNeedMore when the bytes it holds decide nothing more).
@@ -904,41 +994,12 @@
                   (match (internal.framing hd old mx code hs)
                     ((Err s) (Right s))
                     ((Ok fr) (Left (HttpParser hd mx lim rest (internal.Body meta fr (Nil) 0)))))))))))))))
-      ((internal.Body meta fr st total)
-        (let ((go (fn (b fr2 st2 t2) (Left (HttpParser hd mx lim b (internal.Body meta fr2 st2 t2))))))
-          (match fr
-            ((internal.Sized r) (if (eq r 0) (Right (HttpDone (internal.finish meta st #x"") buf))
-              (if (eq n 0) (wait ph)
-                (if (< n r) (go #x"" (internal.Sized (- r n)) (internal.push-piece 0 buf st) total)
-                  (Right (HttpDone (internal.finish meta st (bytes-slice 0 r buf)) (bytes-slice r n buf)))))))
-            ((internal.UntilClose) (if (eq n 0) (wait ph)
-              (if (> n (- mx total)) (Right (HttpTooLarge))
-                (go #x"" fr (internal.push-piece 0 buf st) (+ total n)))))
-            ((internal.ChunkLine scan) (match (internal.cut-line buf scan lim)
-              ((None) (wait (internal.Body meta (internal.ChunkLine n) st total)))
-              ((Some (Err _)) (Right (HttpBad "bad chunk size")))
-              ((Some (Ok (Pair l rest))) (match (internal.chunk-size l (- mx total))
-                ((None) (Right (HttpBad "bad chunk size")))
-                ((Some (None)) (Right (HttpTooLarge)))
-                ((Some (Some k)) (go rest (if (eq k 0) (internal.Trailer 0 0) (internal.ChunkData k)) st total))))))
-            ((internal.ChunkData r) (if (eq n 0) (wait ph)
-              (if (< n r) (go #x"" (internal.ChunkData (- r n)) (internal.push-piece 0 buf st) (+ total n))
-                (go (bytes-slice r n buf) (internal.ChunkEnd) (internal.push-piece 0 (bytes-slice 0 r buf) st) (+ total r)))))
-            ((internal.ChunkEnd) (if (eq n 0) (wait ph)
-              (let ((c (bytes-get 0 buf)))
-                (if (eq c 10) (go (bytes-slice 1 n buf) (internal.ChunkLine 0) st total)
-                  (if (eq c 13) (if (eq n 1) (wait ph)
-                                  (if (eq (bytes-get 1 buf) 10) (go (bytes-slice 2 n buf) (internal.ChunkLine 0) st total)
-                                    (Right (HttpBad "bad chunk"))))
-                    (Right (HttpBad "bad chunk")))))))
-            ((internal.Trailer scan used) (match (internal.cut-line buf scan (- lim used))
-              ((None) (wait (internal.Body meta (internal.Trailer n used) st total)))
-              ((Some (Err _)) (Right (HttpBad "trailers too large")))
-              ((Some (Ok (Pair l rest)))
-                (if (eq (bytes-length l) 0) (Right (HttpDone (internal.finish meta st #x"") rest))
-                  (if (if (if (internal.folded? l) (not (eq used 0)) false) (is-some (internal.value-text l)) (is-some (internal.header l)))
-                    (go rest (internal.Trailer 0 (+ used (- n (bytes-length rest)))) st total)
-                    (Right (HttpBad "bad header"))))))))))))))))
+      ((internal.Body meta fr st total) (match (internal.body-step mx lim fr st total buf)
+        ((internal.BodyGo b fr2 st2 t2) (Left (HttpParser hd mx lim b (internal.Body meta fr2 st2 t2))))
+        ((internal.BodyWait fr2) (wait (internal.Body meta fr2 st total)))
+        ((internal.BodyEnd body rest) (Right (HttpDone (internal.finish meta body) rest)))
+        ((internal.BodyBad m) (Right (HttpBad m)))
+        ((internal.BodyTooLarge) (Right (HttpTooLarge)))))))))))
 
 ; Steps until the parser stops.
 (def internal.run (fn (p) (match (internal.step p) ((Left q) (internal.run q)) ((Right s) s))))
@@ -946,7 +1007,7 @@
 
 ; What EOF makes of p: the end of a body framed by closing, else too early.
 (def internal.eof (fn (p) (match p ((HttpParser _ _ _ buf ph) (match ph
-  ((internal.Body meta (internal.UntilClose) st _) (HttpDone (internal.finish meta st #x"") buf))
+  ((internal.Body meta (internal.UntilClose) st _) (HttpDone (internal.finish meta (internal.stack-bytes st)) buf))
   (_ (HttpBad "connection closed early")))))))
 
 (spec response-parser : (-> String Int (! [] HttpParser))

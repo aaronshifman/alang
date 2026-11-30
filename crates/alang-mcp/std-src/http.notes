@@ -40,6 +40,12 @@ What parse-response gives: (HttpNeedMore p), feed p the next chunk; (HttpDone re
 == http.internal.index-from
 total: each call returns, or recurses with i + 1; it returns None once i >= (bytes-length b), so it makes at most (bytes-length b) - i + 1 calls. The div comes only from recursing on an Int, which the checker cannot see is bounded.
 
+== http.internal.ows-start
+total: each call returns, or recurses with i + 1; it returns i once i >= e, so it makes at most e - i + 1 calls. The div comes only from recursing on an Int, which the checker cannot see is bounded.
+
+== http.internal.ows-end
+total: each call returns, or recurses with e - 1; it returns e once e <= i, so it makes at most e - i + 1 calls. The div comes only from recursing on an Int, which the checker cannot see is bounded.
+
 == http.internal.run
 total: run recurses only on (Left q), and step gives (Left q) only after taking at least one byte off the buffer it holds (a line with its \n, a head, body bytes, a chunk's \r\n), so q's buffer is shorter than p's; every other case is (Right s). So run makes at most (bytes-length buf) + 1 calls. The div comes only from recursing on the parser state, which the checker cannot see shrinks.
 

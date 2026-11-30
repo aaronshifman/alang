@@ -1,2 +1,2 @@
 (namespace heap)
-(spec heap-to-sorted : (forall (a) (-> (Heap a) (! [] (List a)))) (prop built (fn (xs ys k) (eq (heap-to-sorted (built xs ys k)) (drop (bit-and k 7) (sort (append xs ys)))))) (prop by-descending (fn (xs) (eq (heap-to-sorted (heap-from-list-by (fn (a b) (compare b a)) xs)) (reverse (sort xs))))) (prop empty (fn () (eq (heap-to-sorted (the (Heap Int) heap-empty)) (Nil)))) (prop is-sort (fn (xs) (eq (heap-to-sorted (heap-from-list xs)) (sort xs)))))
+(spec heap-to-sorted : (forall (a) (-> (Heap a) (! [] (List a)))) (prop built (fn (xs ys k) (eq (heap-to-sorted (built xs ys k)) (drop (bit-and k 7) (sort (append xs ys)))))) (prop empty (fn () (eq (heap-to-sorted (the (Heap Int) heap-empty)) (Nil)))))

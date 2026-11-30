@@ -1,8 +1,14 @@
 == heap.Heap
-A priority queue (a leftist heap) that holds its own order: heap-empty and heap-from-list order by `compare`, heap-empty-by and heap-from-list-by by the comparison you give ((cmp x y) <= 0: x may pop first), and every other operation keeps the heap's order. heap-insert, heap-pop-min and heap-merge are O(log n); heap-peek-min and heap-size are O(1) worst case. Elements that compare 0 under the order pop in an unspecified order among themselves (under `compare` they are equal). Opaque: build one with heap-empty, heap-empty-by, heap-from-list, heap-from-list-by and heap-insert. `eq`, `compare`, `hash` and `show` go through heap-to-sorted, the elements in the heap's own pop order, so they are O(n log n). Heaps of the same order with the same elements are equal however they were built, and a heap shows as `(heap-from-list …)` of its pop sequence. Three things follow for a heap with its own order (from heap-empty-by or heap-from-list-by): (1) it shows as `(heap-from-list …)` of its pop sequence, and pasting that back gives a heap ordered by `compare`, with the same elements but not the same order; (2) a max-heap and a min-heap of the same elements are not `eq` unless their pop sequence reads the same both ways (a palindrome, such as (1 1)); (3) empty heaps are always `eq`, whatever their order. Subject last: `(heap-insert x h)`; to fold inserts over a list, `(fold (fn (h x) (heap-insert x h)) h xs)`.
+A priority queue (a leftist heap) that holds its own order: heap-empty and heap-from-list order by `compare`, heap-empty-by and heap-from-list-by by a comparison you give, where (cmp x y) < 0 means x pops before y. cmp must be a consistent total preorder (transitive, with (cmp x y) and (cmp y x) of opposite signs or both 0); otherwise pops come out in no particular order. Likewise, a heap whose elements hold Refs that change after insertion can break its order. Every operation keeps the heap's order. heap-insert and heap-pop-min are O(log n); heap-merge is O(log n) for two compare-ordered heaps and otherwise linear in the second heap; heap-peek-min and heap-size are O(1) worst case. Opaque: build one with heap-empty, heap-empty-by, heap-from-list, heap-from-list-by, heap-insert and heap-merge. `eq`, `compare`, `hash` and `show` go through heap-to-sorted, the elements in the heap's own pop order, so they are O(n log n), and a heap shows as `(heap-from-list …)` of that sequence. Compare-ordered heaps with the same elements are equal however they were built. For a heap with its own order (from heap-empty-by or heap-from-list-by): (1) pasting its shown source back gives a heap ordered by `compare`, with the same elements but not the same order; (2) a max-heap and a min-heap of the same elements are not `eq` unless their pop sequence reads the same both ways (a palindrome, such as (1 1)); (3) empty heaps are always `eq`, whatever their order; (4) when distinct elements compare 0 under its order (ordering by a key, say), they pop in an order that depends on how the heap was built, so two such heaps with the same elements can differ under `eq`, `hash` and `show`. Subject last: `(heap-insert x h)`; to fold inserts over a list, `(fold (fn (h x) (heap-insert x h)) h xs)`.
 
 == heap.heap-merge
-The elements of both heaps, in the first heap's order. Both heaps should have the same order: the second heap's tree is merged as it is, so with a different order its elements can pop out of order. O(log n).
+The elements of both heaps, in the first heap's order (or the second heap, unchanged, when the first is empty). Two compare-ordered heaps merge in O(log n). Otherwise (closures cannot be compared, so two heaps from heap-empty-by or heap-from-list-by count as different orders) the second heap's elements are rebuilt under the first heap's order in O(m) first, m being the second heap's size.
+
+== heap.heap-insert
+O(log n).
+
+== heap.heap-from-list
+Ordered by `compare`. O(n log n).
 
 == heap.heap-pop-min
 (Some (Pair x rest)): x comes first in the heap's order and rest is the heap without it; (None) for an empty heap. O(log n).
@@ -17,7 +23,10 @@ The number of elements. O(1) worst case: the heap stores it.
 The elements in the heap's pop order (ascending for a heap ordered by `compare`). O(n log n). It is the canonical view, so `eq`, `compare`, `hash` and `show` on heaps cost as much.
 
 == heap.heap-empty-by
-An empty heap ordered by cmp: (cmp x y) < 0 means x pops first, so `(heap-empty-by (fn (a b) (compare b a)))` is a max-heap.
+An empty heap ordered by cmp, where (cmp x y) < 0 means x pops before y: `(heap-empty-by (fn (a b) (compare b a)))` is a max-heap.
 
 == heap.internal.merge
 total: each call drops the root of one of the two trees, so the sum of their sizes shrinks.
+
+== heap.internal.merge-all
+total: pairs maps a list of two or more to one of ceil(n/2) < n.

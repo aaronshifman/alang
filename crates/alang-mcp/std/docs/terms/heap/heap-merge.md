@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @4ec5e289544c2001a0f75b17c31500e62886fff9e768e32ccbf81582742a4667.0
-The elements of both heaps, in the first heap's order. Both heaps should have the same order: the second heap's tree is merged as it is, so with a different order its elements can pop out of order. O(log n).
+## #1 2026-11-25T00:00:00Z @f5882b88efcbe411dbcb111a4ecc7eefb732b91badf12e72b8856fbae0e103f6.0
+The elements of both heaps, in the first heap's order (or the second heap, unchanged, when the first is empty). Two compare-ordered heaps merge in O(log n). Otherwise (closures cannot be compared, so two heaps from heap-empty-by or heap-from-list-by count as different orders) the second heap's elements are rebuilt under the first heap's order in O(m) first, m being the second heap's size.

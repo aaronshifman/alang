@@ -33,6 +33,7 @@ const ASSUMPTIONS: &[&str] = &[
     "bytes.internal.index-from",
     "bytes.internal.map-strided",
     "heap.internal.merge",
+    "heap.internal.merge-all",
     "http.internal.index-from",
     "http.internal.run",
     "int.gcd",
@@ -194,7 +195,7 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     (
         "heap.heap-insert",
         "lib.std.heap.heap-insert/body/fn-body/arm[0]/rhs/arg[2]",
-        "- (lib.std.heap.internal.merge c (lib.std.heap.HeapNode 1 x (lib.std.heap.HeapLeaf) (lib.std.heap.HeapLeaf)) t)\n+ (lib.std.heap.internal.merge c t (lib.std.heap.HeapNode 1 x (lib.std.heap.HeapLeaf) (lib.std.heap.HeapLeaf)))",
+        "- (lib.std.heap.internal.merge (lib.std.heap.internal.cmp-of o) (lib.std.heap.HeapNode 1 x (lib.std.heap.HeapLeaf) (lib.std.heap.HeapLeaf)) t)\n+ (lib.std.heap.internal.merge (lib.std.heap.internal.cmp-of o) t (lib.std.heap.HeapNode 1 x (lib.std.heap.HeapLeaf) (lib.std.heap.HeapLeaf)))",
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
@@ -203,18 +204,15 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "heap.heap-merge",
-        "lib.std.heap.heap-merge/body/fn-body/arm[0]/rhs/arm[0]/rhs/arg[2]",
-        "- (lib.std.heap.internal.merge c t u)\n+ (lib.std.heap.internal.merge c u t)",
-        "equivalent up to tie order: under a strict order every valid heap pops the same \
-         sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
-         which of two elements that compare 0 under the heap's order pops first. Under compare \
-         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
-         their order unspecified (merge is symmetric but for which tree wins a tie at the roots)",
+        "lib.std.heap.heap-merge/body/fn-body/arm[0]/rhs/arm[0]/rhs/arm[1]/rhs/let-body/arg[2]/arg[2]/cond",
+        "- (lib.std.heap.internal.same-order o p)\n+ (lib.std.heap.internal.same-order p o)",
+        "equivalent: same-order is symmetric (true only when both orders are ByCompare; its \
+         examples prop checks all four cases)",
     ),
     (
         "heap.heap-pop-min",
         "lib.std.heap.heap-pop-min/body/fn-body/arm[0]/rhs/arm[1]/rhs/arg[0]/arg[1]/arg[2]",
-        "- (lib.std.heap.internal.merge c l r)\n+ (lib.std.heap.internal.merge c r l)",
+        "- (lib.std.heap.internal.merge (lib.std.heap.internal.cmp-of c) l r)\n+ (lib.std.heap.internal.merge (lib.std.heap.internal.cmp-of c) r l)",
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
@@ -287,6 +285,16 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent up to tie order: under a strict order every valid heap pops the same \
          sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) and O(log n); it changes only \
          which of two elements that compare 0 under the heap's order pops first. Under compare \
+         those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
+         their order unspecified (merge is symmetric but for which tree wins a tie at the roots)",
+    ),
+    (
+        "heap.internal.pairs",
+        "lib.std.heap.internal.pairs/body/fn-body/arm[1]/rhs/arm[1]/rhs/arg[0]",
+        "- (lib.std.heap.internal.merge cmp a b)\n+ (lib.std.heap.internal.merge cmp b a)",
+        "equivalent up to tie order: under a strict order every valid heap pops the same \
+         sequence, and the mutant keeps the heap valid (leftist, ranked, heap-ordered) at the same cost; it changes \
+         only which of two elements that compare 0 under the heap's order pops first. Under compare \
          those are eq; for a heap-empty-by/heap-from-list-by order the heap.Heap note leaves \
          their order unspecified (merge is symmetric but for which tree wins a tie at the roots)",
     ),
@@ -590,6 +598,7 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("bytes.concat-is-fold", "bytes.internal.concat"),
     ("bytes.concat-is-fold", "bytes.internal.pairs"),
     ("heap.ops-stay-valid", "heap.internal.merge"),
+    ("heap.ops-stay-valid", "heap.internal.merge-all"),
     ("heap.ops-stay-valid", "heap.internal.node"),
     (
         "http.internal.parser-examples-hold",
@@ -815,6 +824,12 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "a fold of internal.inserted from (heap-empty-by cmp): no literal, condition or \
          operator, and every variable or argument swap changes its type; heap-insert and \
          heap-empty-by have specs",
+    ),
+    (
+        "heap.internal.rebuild",
+        "(merge-all cmp (map single (elements t (Nil)))): no literal, condition or operator, \
+         and every variable or argument swap changes its type; merge-all is mutated through \
+         ops-stay-valid (LAW_TARGETS)",
     ),
     (
         "heap.heap-size",
@@ -1394,6 +1409,13 @@ fn std_opaque_types_are_opaque() {
             "{t}"
         );
     }
+    // std.heap's tree and order are opaque with no via options: no property takes one.
+    for t in ["lib.std.heap.HeapTree", "lib.std.heap.HeapOrder"] {
+        let d = env.data(t).unwrap_or_else(|| panic!("no {t}"));
+        assert!(d.opaque, "{t}");
+        assert_eq!(ViaRole::Generate.function_for(d, t), None, "{t}");
+        assert_eq!(ViaRole::Canonical.function_for(d, t), None, "{t}");
+    }
 }
 
 /// Review finding S7: maps (and sets) with the same bindings built in different orders are
@@ -1499,10 +1521,11 @@ fn the_heap_s7_examples_are_equal() {
     }
 }
 
-/// The three caveats of a heap with its own order (N5a A28), as the `heap.Heap` note states
+/// The four caveats of a heap with its own order (N5a A28, A29), as the `heap.Heap` note states
 /// them: (1) a `-by` heap shows as `(heap-from-list …)` of its pop sequence, and pasting that
 /// back gives a compare-ordered heap; (2) a max-heap and a min-heap of the same elements are not
-/// `eq` unless the pop sequence is a palindrome; (3) empty heaps are `eq` whatever their order.
+/// `eq` unless the pop sequence is a palindrome; (3) empty heaps are `eq` whatever their order;
+/// (4) elements that tie under the order pop in build order, so equal multisets can differ.
 #[test]
 fn a_heap_with_its_own_order_shows_and_compares_by_its_pop_sequence() {
     let c = image();
@@ -1555,6 +1578,23 @@ fn a_heap_with_its_own_order_shows_and_compares_by_its_pop_sequence() {
             assert_eq!(same_hash, "true", "{ys}");
         }
     }
+    // (4) Ordered by a key (x mod 8), 10 and 2 compare 0, so they pop in build order: the two
+    // heaps hold the same elements but are not equal, hash apart and show apart.
+    let key = "(fn (a b) (compare (bit-and a 7) (bit-and b 7)))";
+    let (k1, k2) = (
+        format!("(heap-from-list-by {key} (Cons 10 (Cons 2 (Nil))))"),
+        format!("(heap-from-list-by {key} (Cons 2 (Cons 10 (Nil))))"),
+    );
+    assert_eq!(run(&format!("(eq {k1} {k2})")), "false");
+    assert_eq!(run(&format!("(eq (hash {k1}) (hash {k2}))")), "false");
+    assert_eq!(
+        run(&format!("(show {k1})")),
+        format!("{:?}", "(heap-from-list (Cons 2 (Cons 10 (Nil))))")
+    );
+    assert_eq!(
+        run(&format!("(show {k2})")),
+        format!("{:?}", "(heap-from-list (Cons 10 (Cons 2 (Nil))))")
+    );
     // (3) Empty heaps are equal whatever their order.
     assert_eq!(
         run(&format!("(eq heap-empty (heap-empty-by {max}))")),
@@ -2503,8 +2543,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 73: 15
         // terms and 58 spec props; std.bytes 85: 29 terms, 52 spec props, 1 law and 3
         // assumptions; std.random 71: 2 types, 21 terms, 44 spec props, 2 laws and 2
-        // assumptions; std.queue 74: 2 types, 23 terms, 46 spec props and 3 laws; std.heap 68: 2
-        // types, 23 terms, 41 spec props, 1 law and 1 assumption; std.json's types, accessors and
+        // assumptions; std.queue 74: 2 types, 23 terms, 46 spec props and 3 laws; std.heap 85: 3
+        // types, 31 terms, 48 spec props, 1 law and 2 assumptions; std.json's types, accessors and
         // printing 116: 2 types, 45 terms, 64 spec props, 4 laws and 1 assumption; its parsing 61:
         // 30 terms, 20 spec props, 4 laws and 7 assumptions).
         assert_eq!(
@@ -2515,7 +2555,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1524, 0, 1, 0),
+            (1, 1541, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -2715,7 +2755,7 @@ fn queue_operations_are_amortised_constant() {
 /// The workloads of `heap_operations_are_logarithmic`, and what each evaluates to. The inserted
 /// elements are a permutation of 0..n (x * 7919 mod n), so the pops must come out as 0, 1, 2, …;
 /// the second counts the peeks that see 0 and sums the sizes; the third sums the merged sizes.
-const HEAP_WORKLOADS: [(&str, &str, &str); 3] = [
+const HEAP_WORKLOADS: [(&str, &str, &str); 4] = [
     (
         "4,000 inserts then 4,000 pops",
         "(use std.list) (use std.heap) \
@@ -2742,6 +2782,15 @@ const HEAP_WORKLOADS: [(&str, &str, &str); 3] = [
            (fold (fn (k _) (+ k (heap-size (heap-merge h g)))) 0 (range 0 1000)))",
         "4000000",
     ),
+    (
+        "3 merges of an 8,000-element heap into one-element heaps of another order",
+        "(use std.list) (use std.heap) \
+         (let ((g (heap-from-list (map (fn (x) (- 8000 x)) (range 0 8000))))) \
+           (fold (fn (k i) (match (heap-pop-min (heap-merge (heap-from-list-by (fn (a b) (compare a b)) (Cons i (Nil))) g)) \
+                             ((Some (Pair x h)) (+ k (+ x (heap-size h)))) ((None) k))) \
+                 0 (range 0 3)))",
+        "24002",
+    ),
 ];
 
 /// std.heap's operations are O(log n), and its peek and size O(1) (N5a Task 8), each workload
@@ -2754,9 +2803,14 @@ const HEAP_WORKLOADS: [(&str, &str, &str); 3] = [
 ///   heap-pop-min (about 760 steps a pop here) takes about 17.5M and runs out of the budget.
 /// - 1,000 merges of two 2,000-element heaps: about 3.3M, of which building the heaps is about
 ///   2.1M, so about 1,160 steps a merge.
+/// - 3 merges of an 8,000-element compare-ordered heap into one-element heaps ordered by a
+///   given comparison (N5a A29), each rebuilding the 8,000 elements: about 5.1M, of which
+///   building the heap (descending inserts, a cheap left chain) is about 1.2M, so about 1.3M
+///   (about 164 steps an element) a merge. Inserting the elements one at a time instead (each
+///   goes down the right spine, as the heap's pre-order is ascending) takes about 8.4M a merge.
 ///
-/// A merge down the left spines (unbounded in a leftist heap), a peek or size through pops, or a
-/// merge that re-inserts one heap's elements runs out of the budget.
+/// A merge down the left spines (unbounded in a leftist heap), a peek or size through pops, a
+/// merge that re-inserts one heap's elements, or a rebuild by inserts runs out of the budget.
 #[test]
 fn heap_operations_are_logarithmic() {
     for (what, expr, want) in HEAP_WORKLOADS {

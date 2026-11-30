@@ -1,2 +1,2 @@
 (namespace heap)
-(law ops-stay-valid (fn (xs ys k) (if (valid-all (fn (a b) (compare a b)) xs ys (bit-and k 7)) (valid-all (fn (a b) (compare b a)) xs ys (bit-and k 7)) false)))
+(law ops-stay-valid (fn (xs ys k) (let ((j (bit-and k 7)) (up (sort (append xs ys))) (down (reverse (sort (append xs ys)))) (asc (the (Heap Int) heap-empty)) (desc (heap-empty-by (fn (a b) (compare b a))))) (if (valid-all asc asc xs ys j (drop j up)) (if (valid-all desc desc xs ys j (drop j down)) (if (valid-all desc asc xs ys j (drop j (if (eq xs (Nil)) up down))) (valid-all asc desc xs ys j (drop j (if (eq xs (Nil)) down up))) false) false) false))))

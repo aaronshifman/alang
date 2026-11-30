@@ -191,6 +191,22 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "(-> Conn (! [io] (Pair (Pair String Int) (Pair String Int))))",
     ),
     ("listener-addr", "(-> Listener (! [io] (Pair String Int)))"),
+    // TLS (N6). A TlsConn closes when its last reference is dropped (sending close_notify as
+    // best it can); tls-close closes early. tls-connect takes its Conn. Read sizes as tcp-read.
+    (
+        "tls-connect",
+        "(-> String (Option Bytes) Conn (! [io exn] (Result TlsConn TlsError)))",
+    ),
+    (
+        "tls-read",
+        "(-> Int TlsConn (! [io exn] (Result Bytes NetError)))",
+    ),
+    (
+        "tls-write",
+        "(-> Bytes TlsConn (! [io exn] (Result Unit NetError)))",
+    ),
+    ("tls-close", "(-> TlsConn (! [io] Unit))"),
+    ("tls-info", "(-> TlsConn (! [io] (Pair String String)))"),
     ("exit", "(forall (a) (-> Int (! [io] a)))"),
     ("panic", "(forall (a) (-> String (! [exn] a)))"),
     // Concurrency (spec 3.3-3.4). Variables listed in SENDABLE must be sendable. A thunk's

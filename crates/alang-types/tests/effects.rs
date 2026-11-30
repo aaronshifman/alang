@@ -238,6 +238,11 @@ const BUILTIN_ROWS: &[(&str, &[&str])] = &[
     ("listener-close", &["io"]),
     ("conn-addrs", &["io"]),
     ("listener-addr", &["io"]),
+    ("tls-connect", &["io", "exn"]),
+    ("tls-read", &["io", "exn"]),
+    ("tls-write", &["io", "exn"]),
+    ("tls-close", &["io"]),
+    ("tls-info", &["io"]),
     ("exit", &["io"]),
     ("panic", &["exn"]),
     ("scope", &["exn", "async"]),
@@ -288,6 +293,18 @@ fn conn_and_listener_are_opaque_and_sendable() {
         assert_eq!(errs[0].0, "type.not_first_order", "{src}: {errs:?}");
     }
     types("(def f (fn (s c) (spawn (fn () (tcp-close c)) s)))");
+}
+
+#[test]
+fn tls_conn_is_opaque_and_sendable() {
+    for src in [
+        "(def f : (-> TlsConn Bool) (fn (c) (eq c c)))",
+        "(def g : (-> TlsConn String) (fn (t) (show t)))",
+    ] {
+        let errs = run(src).unwrap_err();
+        assert_eq!(errs[0].0, "type.not_first_order", "{src}: {errs:?}");
+    }
+    types("(def f (fn (s t) (spawn (fn () (tls-close t)) s)))");
 }
 
 #[test]

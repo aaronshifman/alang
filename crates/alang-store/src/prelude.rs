@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use alang_syntax::{Diagnostic, last_segment, namespace_of};
-use alang_types::{Env, PRELUDE, PRELUDE_NET};
+use alang_types::{Env, PRELUDE, PRELUDE_NET, PRELUDE_TLS};
 use rusqlite::Connection;
 
 use crate::batch::NoExternal;
@@ -21,7 +21,8 @@ use crate::hir::HData;
 use crate::view::{ctor_namer, load_data_group};
 
 struct Prelude {
-    /// The prelude's data groups: PRELUDE's, then PRELUDE_NET's (N4 plan A4).
+    /// The prelude's data groups: PRELUDE's, then PRELUDE_NET's (N4 plan A4), then PRELUDE_TLS's
+    /// (N6 plan A8).
     groups: Vec<HashedGroup<HData>>,
     /// Type name → its member, with its source and first-order flag, over every group.
     members: Vec<(&'static str, MemberRef, &'static str, bool)>,
@@ -33,16 +34,19 @@ fn prelude() -> &'static Prelude {
         let env = Env::new();
         let mut groups = Vec::new();
         let mut members = Vec::new();
-        for table in [PRELUDE, PRELUDE_NET] {
+        // The members built so far, by name: a later group may mention an earlier one's types
+        // (PRELUDE_TLS mentions NetError).
+        let mut built: HashMap<String, (Hash, u32)> = HashMap::new();
+        for table in [PRELUDE, PRELUDE_NET, PRELUDE_TLS] {
             let local: Vec<String> = table.iter().map(|(n, _)| n.to_string()).collect();
             let none = HashMap::new();
             // `ty_ref` never asks `prelude()` for a member while it is being built: every name
-            // a table's types mention is in its `data_local` (checked before `prelude_member`)
-            // or built in (PRELUDE_NET mentions only `String`).
+            // a table's types mention is built in, in its `data_local` or in `built` (all three
+            // checked before `prelude_member`).
             let ctx = Ctx {
                 data_local: &local,
                 term_local: &[],
-                data: &none,
+                data: &built,
                 terms: &none,
                 effects: &HashMap::new(),
                 mentioned: &Default::default(),
@@ -74,6 +78,9 @@ fn prelude() -> &'static Prelude {
                         )
                     }),
             );
+            for (name, m, ..) in &members {
+                built.insert(name.to_string(), (m.hash, m.idx));
+            }
             groups.push(group);
         }
         Prelude { groups, members }
@@ -90,6 +97,12 @@ pub fn prelude_hash() -> Hash {
 /// so that adding it moved no existing hash (N4 plan A4).
 pub fn net_prelude_hash() -> Hash {
     prelude().groups[1].hash
+}
+
+/// The hash of the prelude's tls group (PRELUDE_TLS: TlsError), hashed apart from the other
+/// groups so that adding it moved no existing hash (N6 plan A8).
+pub fn tls_prelude_hash() -> Hash {
+    prelude().groups[2].hash
 }
 
 /// The member a prelude type name refers to.
@@ -155,7 +168,7 @@ fn installed(conn: &Connection) -> DbResult<bool> {
     Ok(true)
 }
 
-/// Makes sure the prelude (both groups) is stored. An image that already has it is not written
+/// Makes sure the prelude (every group) is stored. An image that already has it is not written
 /// to (so read-only and concurrently locked images open). Otherwise current names are checked
 /// for clashes first, so a refused open leaves the image untouched, and then every row is
 /// written in one transaction. An image made before N4 lacks the net group, but `init` refuses it
@@ -249,6 +262,13 @@ const LATE_BUILTIN_TERMS: &[&str] = &[
     "listener-close",
     "conn-addrs",
     "listener-addr",
+    // N6's TLS builtins use N4's types (`late_builtin_names_are_builtins`); the rest of N6's
+    // late names come with its image format.
+    "tls-connect",
+    "tls-read",
+    "tls-write",
+    "tls-close",
+    "tls-info",
 ];
 
 /// The current names of `kind` that are in `list`, sorted. A name in `list` has one segment, so

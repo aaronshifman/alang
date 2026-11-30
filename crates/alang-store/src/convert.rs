@@ -48,6 +48,12 @@ impl Ctx<'_> {
         if let Some(i) = self.data_local.iter().position(|n| n == name) {
             return Ok(TyRef::Local(i as u32));
         }
+        // `data` before the prelude: the prelude builder resolves a later group's mentions of
+        // an earlier group's types through it, before `prelude()` exists. A user batch's
+        // `data` never holds a prelude name (they can't be defined).
+        if let Some(&(group, index)) = self.data.get(name) {
+            return Ok(TyRef::Data { group, index });
+        }
         if let Some(m) = crate::prelude::prelude_member(name) {
             return Ok(TyRef::Data {
                 group: m.hash,
@@ -55,10 +61,8 @@ impl Ctx<'_> {
             });
         }
         let (group, index) = self
-            .data
-            .get(name)
-            .copied()
-            .or_else(|| self.external.data(name))
+            .external
+            .data(name)
             .ok_or_else(|| HashError::Unresolved {
                 kind: "type",
                 name: name.to_string(),

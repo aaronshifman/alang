@@ -121,6 +121,21 @@ const ORDER: &[(&str, &str, &str)] = &[
         "(-> Bytes Conn (! [io exn] (Result Unit NetError)))",
     ),
     (
+        "tls-connect",
+        "subject-last",
+        "(-> String (Option Bytes) Conn (! [io exn] (Result TlsConn TlsError)))",
+    ),
+    (
+        "tls-read",
+        "subject-last",
+        "(-> Int TlsConn (! [io exn] (Result Bytes NetError)))",
+    ),
+    (
+        "tls-write",
+        "subject-last",
+        "(-> Bytes TlsConn (! [io exn] (Result Unit NetError)))",
+    ),
+    (
         "spawn",
         "subject-last",
         "(forall (a e) (-> (-> Unit (! e a)) Scope (! [exn async | e] (Task a))))",

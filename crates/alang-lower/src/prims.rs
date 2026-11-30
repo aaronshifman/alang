@@ -110,6 +110,11 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("listener-close", Prim::ListenerClose, 1),
     ("conn-addrs", Prim::ConnAddrs, 1),
     ("listener-addr", Prim::ListenerAddr, 1),
+    ("tls-connect", Prim::TlsConnect, 3),
+    ("tls-read", Prim::TlsRead, 2),
+    ("tls-write", Prim::TlsWrite, 2),
+    ("tls-close", Prim::TlsClose, 1),
+    ("tls-info", Prim::TlsInfo, 1),
     ("exit", Prim::Exit, 1),
     ("panic", Prim::Panic, 1),
     ("scope", Prim::Scope, 1),
@@ -187,6 +192,9 @@ impl Prim {
                 | TcpRead
                 | TcpWrite
                 | TcpShutdown
+                | TlsConnect
+                | TlsRead
+                | TlsWrite
         )
     }
 
@@ -225,6 +233,11 @@ impl Prim {
                 | ListenerClose
                 | ConnAddrs
                 | ListenerAddr
+                | TlsConnect
+                | TlsRead
+                | TlsWrite
+                | TlsClose
+                | TlsInfo
         )
     }
 
@@ -325,6 +338,8 @@ impl Prim {
                     | ListenerClose
                     | ConnAddrs
                     | ListenerAddr
+                    | TlsClose
+                    | TlsInfo
             )
     }
 }

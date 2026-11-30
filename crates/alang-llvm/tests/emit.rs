@@ -59,7 +59,7 @@ fn emits_functions_calls_joins_and_tables() {
         "load atomic i64, ptr @gs0 acquire, align 8",
         "call i64 @rt_global(i32 %fid, ptr @gs0, ptr @g0, ptr @ginit0, ptr @gn0)",
         "define internal i64 @ginit0()",
-        "@alang_ctor_names = constant [24 x ptr]",
+        "@alang_ctor_names = constant [30 x ptr]",
         "@alang_global_count = constant i64 1",
         "define i64 @alang_entry()",
         "define i64 @alang_apply(i64 %c, i64 %a)",
@@ -68,13 +68,13 @@ fn emits_functions_calls_joins_and_tables() {
         assert!(ll.contains(needle), "missing {needle:?} in\n{ll}");
     }
     // Prelude ids follow the 2 user constructors but, in hash order, not declaration order.
-    assert_eq!(p.prelude.len(), 22);
+    assert_eq!(p.prelude.len(), 28);
     for (i, name) in alang_lower::PRELUDE_CTORS.iter().enumerate() {
         assert_eq!(p.ctors[p.prelude[i] as usize].name, *name);
     }
     let ids: Vec<String> = p.prelude.iter().map(|i| format!("i32 {i}")).collect();
     let table = format!(
-        "@alang_prelude_ctors = constant [22 x i32] [{}]",
+        "@alang_prelude_ctors = constant [28 x i32] [{}]",
         ids.join(", ")
     );
     assert!(ll.contains(&table), "missing {table:?} in\n{ll}");

@@ -53,10 +53,12 @@ pub enum Obj {
     Conn(u32),
     /// A listener: its entry in `Heap.socks`.
     Listener(u32),
+    /// A TLS connection: its entry in `Heap.socks`, whose `tls` is set (N6 plan A12). Freeing the
+    /// object closes it.
+    TlsConn(u32),
 }
 
 /// An open (or closed) socket the heap owns (N4 plan A17). Dropping it closes the descriptor.
-#[derive(Debug)]
 pub struct Sock {
     /// `None` once closed (`tcp-close`, `listener-close`).
     pub socket: Option<socket2::Socket>,
@@ -67,6 +69,23 @@ pub struct Sock {
     /// The task whose `tcp-write` holds the write slot, from the write's start until it
     /// returns or is cancelled (plan A14, refined at Task 13): any other writer is Busy.
     pub writer: Option<u32>,
+    /// A TlsConn's TLS state (N6 plan A12); `None` for a Conn or a Listener.
+    pub tls: Option<Box<alang_tls::Client>>,
+    /// The server name a TlsConn was made for (`show` prints it); empty otherwise.
+    pub sni: String,
+}
+
+impl std::fmt::Debug for Sock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sock")
+            .field("socket", &self.socket)
+            .field("local", &self.local)
+            .field("peer", &self.peer)
+            .field("writer", &self.writer)
+            .field("tls", &self.tls.is_some())
+            .field("sni", &self.sni)
+            .finish()
+    }
 }
 
 impl Sock {
@@ -79,6 +98,8 @@ impl Sock {
             local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             peer: None,
             writer: None,
+            tls: None,
+            sni: String::new(),
         }
     }
 }
@@ -113,7 +134,7 @@ pub struct Heap {
     /// The ids of continuations freed since the machine last routed them to their owners
     /// (V7 H29): dropping one unwinds its segment later, at a drop point of its task.
     pub(crate) dropped: Vec<u32>,
-    /// The sockets the run owns, indexed by `Obj::Conn`/`Obj::Listener` (`None` is a free
+    /// The sockets the run owns, indexed by `Obj::Conn`/`Obj::Listener`/`Obj::TlsConn` (`None` is a free
     /// entry). Dropping the heap closes every one.
     socks: Vec<Option<Sock>>,
     /// Freed entries, reused like `free` (and set aside like it while `no_reuse` is on).
@@ -136,7 +157,7 @@ impl Obj {
             Obj::Float(_) | Obj::Ref(_) | Obj::Task { .. } | Obj::Mutex(_) => 1,
             Obj::Code(_) => 3,
             Obj::Scope(_) | Obj::Cont(_) => 0,
-            Obj::Conn(_) | Obj::Listener(_) => 1,
+            Obj::Conn(_) | Obj::Listener(_) | Obj::TlsConn(_) => 1,
             Obj::Chan(_) => 3,
         }
     }
@@ -157,7 +178,8 @@ impl Obj {
             | Obj::Scope(_)
             | Obj::Cont(_)
             | Obj::Conn(_)
-            | Obj::Listener(_) => {}
+            | Obj::Listener(_)
+            | Obj::TlsConn(_) => {}
         }
     }
 }
@@ -306,7 +328,7 @@ impl Heap {
                 self.words = self.words.saturating_sub(obj.words());
                 match obj {
                     Obj::Cont(id) => self.dropped.push(id),
-                    Obj::Conn(id) | Obj::Listener(id) => self.drop_sock(id),
+                    Obj::Conn(id) | Obj::Listener(id) | Obj::TlsConn(id) => self.drop_sock(id),
                     _ => {}
                 }
                 obj.children(&mut work);
@@ -343,7 +365,7 @@ impl Heap {
         self.live
     }
 
-    /// Takes an entry for `s`, which may be open. Its id indexes `Obj::Conn`/`Obj::Listener`.
+    /// Takes an entry for `s`, which may be open. Its id indexes `Obj::Conn`/`Obj::Listener`/`Obj::TlsConn`.
     pub fn add_sock(&mut self, s: Sock) -> u32 {
         if s.socket.is_some() {
             self.open += 1;
@@ -521,6 +543,8 @@ mod tests {
             local,
             peer: None,
             writer: None,
+            tls: None,
+            sni: String::new(),
         });
         assert_eq!(h.open_socks(), 1);
         let w = h.alloc(Obj::Listener(id));
@@ -542,6 +566,8 @@ mod tests {
             local,
             peer: None,
             writer: None,
+            tls: None,
+            sni: String::new(),
         });
         assert_eq!(id2, id, "the freed entry is reused");
         let w = h.alloc(Obj::Conn(id2));
@@ -560,6 +586,8 @@ mod tests {
             local,
             peer: None,
             writer: None,
+            tls: None,
+            sni: String::new(),
         });
         assert_ne!(a, b);
         assert!(n.sock(a).is_none());

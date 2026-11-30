@@ -498,6 +498,22 @@ fn show_walk<'p>(
                     Some(_) => return Err(Fault::internal("show reached a Conn without a peer")),
                     None => return Err(Fault::internal("show reached a freed socket")),
                 },
+                Some(Obj::TlsConn(id)) => match h.sock(*id) {
+                    Some(Sock {
+                        local,
+                        peer: Some(peer),
+                        sni,
+                        ..
+                    }) => out.push_str(&format!(
+                        "<tls {} -> {} ({sni})>",
+                        net::addr_text(*local),
+                        net::addr_text(*peer)
+                    )),
+                    Some(_) => {
+                        return Err(Fault::internal("show reached a TlsConn without a peer"));
+                    }
+                    None => return Err(Fault::internal("show reached a freed socket")),
+                },
                 Some(Obj::Listener(id)) => match h.sock(*id) {
                     Some(s) => out.push_str(&format!("<listener {}>", net::addr_text(s.local))),
                     None => return Err(Fault::internal("show reached a freed socket")),
@@ -640,12 +656,16 @@ mod tests {
                 local,
                 peer: Some(peer),
                 writer: None,
+                tls: None,
+                sni: String::new(),
             }),
             h.add_sock(crate::Sock {
                 socket: None,
                 local,
                 peer: None,
                 writer: None,
+                tls: None,
+                sni: String::new(),
             }),
         ];
         let c = h.alloc(Obj::Conn(ids[0]));
@@ -661,6 +681,8 @@ mod tests {
             local,
             peer: None,
             writer: None,
+            tls: None,
+            sni: String::new(),
         });
         let bad = h.alloc(Obj::Conn(lone));
         assert_eq!(
@@ -668,6 +690,23 @@ mod tests {
             "internal"
         );
         assert!(hash(&h, &prog(), c, &mut budget()).is_err());
+        // A TlsConn prints its addresses and server name, and is opaque like a Conn.
+        let tid = h.add_sock(crate::Sock {
+            socket: None,
+            local,
+            peer: Some(peer),
+            writer: None,
+            tls: None,
+            sni: "example.org".into(),
+        });
+        let t = h.alloc(Obj::TlsConn(tid));
+        assert_eq!(
+            show(&h, &prog(), t, &mut budget()).unwrap(),
+            "<tls 127.0.0.1:80 -> [::1]:9 (example.org)>"
+        );
+        assert!(eq(&h, &prog(), t, c, &mut budget()).is_err());
+        assert!(compare(&h, &prog(), c, t, &mut budget()).is_err());
+        assert!(hash(&h, &prog(), t, &mut budget()).is_err());
     }
 
     #[test]

@@ -2190,6 +2190,9 @@ impl<'p> Machine<'p, '_, '_> {
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
             NetResolve | TcpConnect | TcpListen | TcpAccept | TcpRead | TcpWrite | TcpShutdown
             | TcpClose | ListenerClose | ConnAddrs | ListenerAddr => return self.net_prim(p, a),
+            TlsConnect | TlsRead | TlsWrite | TlsClose | TlsInfo => {
+                return Err(Fault::internal(format!("{} lands in N6 Task 3", p.name())));
+            }
         };
         Ok(if p.yields() {
             PrimResult::Yield(v)
@@ -2332,6 +2335,8 @@ impl Machine<'_, '_, '_> {
                         local,
                         peer: None,
                         writer: None,
+                        tls: None,
+                        sni: String::new(),
                     });
                     Ok(self.heap.alloc(Obj::Listener(id)))
                 });
@@ -2559,6 +2564,8 @@ impl Machine<'_, '_, '_> {
                             local,
                             peer: Some(peer),
                             writer: None,
+                            tls: None,
+                            sni: String::new(),
                         });
                         let w = self.heap.alloc(Obj::Conn(id));
                         let w = self.net_result(Ok(w));
@@ -2852,6 +2859,8 @@ fn accepted((s, peer): (socket2::Socket, socket2::SockAddr)) -> Result<Sock, Net
         local,
         peer: Some(peer),
         writer: None,
+        tls: None,
+        sni: String::new(),
     })
 }
 

@@ -28,10 +28,17 @@ pub const PRELUDE_NET: &[(&str, &str)] = &[(
     "(data NetError (Refused) (Reset) (Unreachable) (HostNotFound) (AddrInUse) (NotAllowed) (Closed) (Busy) (NetOther String))",
 )];
 
-/// Adds the prelude's types to `env`: PRELUDE, then PRELUDE_NET, as two batches. Panics if a
-/// table is malformed: they are constants, and the tests check them.
+/// N6's prelude type, in a third hashed group so that adding it moved no existing hash (N6 plan
+/// A8). Checked after PRELUDE_NET; it mentions NetError.
+pub const PRELUDE_TLS: &[(&str, &str)] = &[(
+    "TlsError",
+    "(data TlsError (TlsNet NetError) (BadCert String) (NameMismatch String) (Expired) (UntrustedRoot) (Handshake String))",
+)];
+
+/// Adds the prelude's types to `env`: PRELUDE, then PRELUDE_NET, then PRELUDE_TLS, as three
+/// batches. Panics if a table is malformed: they are constants, and the tests check them.
 pub(crate) fn add_prelude(env: &mut Env) {
-    for table in [PRELUDE, PRELUDE_NET] {
+    for table in [PRELUDE, PRELUDE_NET, PRELUDE_TLS] {
         let decls: Vec<DataDecl> = table
             .iter()
             .map(|(name, src)| match parse_program(src).as_deref() {

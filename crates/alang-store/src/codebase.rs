@@ -2457,6 +2457,7 @@ impl Codebase {
                         && !alang_types::PRELUDE
                             .iter()
                             .chain(alang_types::PRELUDE_NET)
+                            .chain(alang_types::PRELUDE_TLS)
                             .any(|(n, _)| *n == new)
                 }
                 Kind::Spec | Kind::Law | Kind::Assumption => false,

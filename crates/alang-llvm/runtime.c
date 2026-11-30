@@ -166,7 +166,7 @@ static const char *const alang_ctor_names[1];
 static const CanonFn alang_ctor_canon[1];
 static const char *const alang_ctor_via[1];
 static const int64_t alang_canon_count = 0;
-static const int32_t alang_prelude_ctors[22];
+static const int32_t alang_prelude_ctors[28];
 static const int64_t alang_fun_count = 0;
 static const char *const alang_fun_defs[1];
 static const char *const alang_effect_names[1];
@@ -566,7 +566,8 @@ void rt_init_field(W o, int64_t i, W v) {
 enum {
     P_NONE, P_SOME, P_LEFT, P_RIGHT, P_PAIR, P_OK, P_ERR, P_NOT_FOUND, P_PERMISSION_DENIED,
     P_ALREADY_EXISTS, P_IS_DIRECTORY, P_OTHER, P_FILE_INFO, P_REFUSED, P_RESET, P_UNREACHABLE,
-    P_HOST_NOT_FOUND, P_ADDR_IN_USE, P_NOT_ALLOWED, P_CLOSED, P_BUSY, P_NET_OTHER
+    P_HOST_NOT_FOUND, P_ADDR_IN_USE, P_NOT_ALLOWED, P_CLOSED, P_BUSY, P_NET_OTHER, P_TLS_NET,
+    P_BAD_CERT, P_NAME_MISMATCH, P_EXPIRED, P_UNTRUSTED_ROOT, P_HANDSHAKE
 };
 static W mk_ctor0(int p) { return mk_imm(K_CTOR, (uint64_t)alang_prelude_ctors[p]); }
 /* Takes ownership of `a`. */
@@ -4414,6 +4415,12 @@ W rt_p_conn_addrs(int32_t fid, W c) {
     return p;
 }
 W rt_p_listener_addr(int32_t fid, W l) { return addr_pair(fid, &want_sock(fid, l, T_LISTENER)->local); }
+/* N6 Task 2 stubs: replaced by the TLS runtime in Task 5. */
+W rt_p_tls_connect(int32_t fid, W n, W ca, W c) { yield_point(fid); (void)n; (void)ca; (void)c; INTERNAL(fid, "tls-connect is not implemented natively yet"); }
+W rt_p_tls_read(int32_t fid, W n, W t) { yield_point(fid); (void)n; (void)t; INTERNAL(fid, "tls-read is not implemented natively yet"); }
+W rt_p_tls_write(int32_t fid, W b, W t) { yield_point(fid); (void)b; (void)t; INTERNAL(fid, "tls-write is not implemented natively yet"); }
+W rt_p_tls_close(int32_t fid, W t) { (void)t; INTERNAL(fid, "tls-close is not implemented natively yet"); }
+W rt_p_tls_info(int32_t fid, W t) { (void)t; INTERNAL(fid, "tls-info is not implemented natively yet"); }
 W rt_p_args(int32_t fid, W u) {
     yield_point(fid);
     (void)u;

@@ -201,6 +201,7 @@ pub fn collect(src: &dyn Source, entry: &HDef) -> Result<Collected, Diagnostic> 
     let mut c = Collected::default();
     c.add_data(src, alang_store::prelude_hash())?;
     c.add_data(src, alang_store::net_prelude_hash())?;
+    c.add_data(src, alang_store::tls_prelude_hash())?;
     let mut refs = Refs::default();
     refs.core(&entry.body);
     c.close(src, refs)?;

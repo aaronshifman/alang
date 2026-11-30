@@ -52,6 +52,7 @@ dependencies = [
  "alang-lower",
  "alang-store",
  "alang-syntax",
+ "alang-tls",
  "alang-types",
  "getrandom 0.4.3",
  "libc",

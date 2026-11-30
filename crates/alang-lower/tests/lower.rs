@@ -32,10 +32,11 @@ fn collects_what_the_entry_reaches() {
         "{names:?}"
     );
     assert!(!names.contains(&"unused"));
-    // The user's List, plus the prelude's two groups, which are always loaded.
-    assert_eq!(col.data.len(), 3);
+    // The user's List, plus the prelude's three groups, which are always loaded.
+    assert_eq!(col.data.len(), 4);
     assert!(col.data.contains_key(&alang_store::prelude_hash()));
     assert!(col.data.contains_key(&alang_store::net_prelude_hash()));
+    assert!(col.data.contains_key(&alang_store::tls_prelude_hash()));
     let ctors = Ctors::new(&col.data);
     let names: Vec<(&str, u32)> = ctors
         .infos
@@ -298,14 +299,19 @@ fn programs_carry_the_prelude_constructor_ids() {
     for (i, name) in alang_lower::PRELUDE_CTORS.iter().enumerate() {
         let c = &p.ctors[p.prelude[i] as usize];
         assert_eq!(c.name, *name);
-        // NetError's constructors are in the net group (N4 plan A4), after the main group's.
+        // NetError's constructors are in the net group (N4 plan A4), after the main group's,
+        // and TlsError's in the tls group (N6 plan A8), last.
         let group = if i < alang_lower::PreludeCtor::Refused as usize {
             alang_store::prelude_hash()
-        } else {
+        } else if i < alang_lower::PreludeCtor::TlsNet as usize {
             alang_store::net_prelude_hash()
+        } else {
+            alang_store::tls_prelude_hash()
         };
         assert_eq!(c.ty.0, group, "{name}");
     }
+    assert_eq!(alang_lower::PRELUDE_CTORS.len(), 28);
+    assert_eq!(alang_lower::PreludeCtor::Handshake as usize + 1, 28);
     // User constructors keep the ids they had before the prelude existed.
     assert_eq!(p.ctors[0].name, "Nil");
     assert_eq!(p.ctors[1].name, "Cons");

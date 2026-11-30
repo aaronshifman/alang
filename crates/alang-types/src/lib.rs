@@ -38,7 +38,7 @@ pub use effects::{
     Labels, RowLabels, holds_mutable, property_effects, strip_div, user_spine_labels,
 };
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, EffectInfo, Env, OPAQUE_TYPES, OpInfo, TypeInfo};
-pub use prelude::{PRELUDE, PRELUDE_NET};
+pub use prelude::{PRELUDE, PRELUDE_NET, PRELUDE_TLS};
 pub use print::{Namer, type_text};
 pub use program::{
     Checked, CheckedDef, ViaChecks, Watched, check_expr, check_expr_at, check_expr_watching,

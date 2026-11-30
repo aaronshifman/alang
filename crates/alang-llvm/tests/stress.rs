@@ -265,6 +265,7 @@ fn runs_clean_under(kind: &str) {
         "net_stress",
         "resolve_race",
         "tls_stress",
+        "catch_stress",
     ]
     .map(|name| {
         let p = here().join(format!("../alang-interp/tests/concurrent/{name}.alang"));

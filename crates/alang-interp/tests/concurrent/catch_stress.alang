@@ -1,0 +1,8 @@
+(data (List a) (Nil) (Cons a (List a)))
+(def caught (fn () (match (catch-fault (fn () (scope (fn (s) (await (spawn (fn () (panic "c")) s)))))) ((Err p) 1) ((Ok v) 0))))
+(def timed (fn (i) (match (within (% i 4) (fn () (let ((u (sleep 2))) i))) ((Some v) 0) ((None) 0))))
+(def one-round (fn (i) (let ((w (timed i))) (+ w (caught)))))
+(def rounds (fn (i n) (if (eq i 0) n (rounds (- i 1) (+ n (one-round i))))))
+(def spawn-n (fn (s k) (if (eq k 0) (Nil) (Cons (spawn (fn () (rounds 200 0)) s) (spawn-n s (- k 1))))))
+(def sum (fn (ts acc) (match ts ((Nil) acc) ((Cons t r) (sum r (+ acc (await t)))))))
+(def main (fn () (println (show (scope (fn (s) (sum (spawn-n s 64) 0)))))))

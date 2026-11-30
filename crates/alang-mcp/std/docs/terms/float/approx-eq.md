@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @1c9ae6906650121709b9ec41373d8d7cb06749e842d3bbbba56dc1fde4ef3a61.0
+(approx-eq rel abs x y): |x - y| <= max(abs, rel * max(|x|, |y|)). Numerically equal values (±inf, and 0.0 with -0.0, included) are approx-equal whatever the tolerances; NaN never is, and an infinity is never approx-equal to a finite value. Use (approx-eq 1.0e-9 0.0 x y) for a relative test, (approx-eq 0.0 1.0e-12 x y) for an absolute one. A NaN or negative tolerance adds nothing (only the other one counts).

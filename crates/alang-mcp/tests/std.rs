@@ -109,6 +109,54 @@ const DIVERGENT: &[(&str, &str)] = &[
 /// diff as adequacy prints it, reason).
 const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     (
+        "float.approx-eq",
+        "lib.std.float.approx-eq/body/fn-body/else/then/bind[0]/arg[0]",
+        "- (-. x y)\n+ (-. y x)",
+        "equivalent: IEEE subtraction is exactly antisymmetric (y - x is -(x - y), the rounding \
+         is symmetric), and internal.fabs drops the sign",
+    ),
+    (
+        "float.approx-eq",
+        "lib.std.float.approx-eq/body/fn-body/else/then/let-body/else/arg[1]/arg[1]",
+        "- (lib.std.float.float-max (lib.std.float.internal.fabs x) (lib.std.float.internal.fabs y))\n+ (lib.std.float.float-max (lib.std.float.internal.fabs y) (lib.std.float.internal.fabs x))",
+        "equivalent: float-max is commutative, NaNs and signed zeros included (its spec)",
+    ),
+    (
+        "float.float-clamp",
+        "lib.std.float.float-clamp/body/fn-body",
+        "- (lib.std.float.float-max lo (lib.std.float.float-min x hi))\n+ (lib.std.float.float-max (lib.std.float.float-min x hi) lo)",
+        "equivalent: float-max is commutative, NaNs and signed zeros included (its spec)",
+    ),
+    (
+        "float.float-clamp",
+        "lib.std.float.float-clamp/body/fn-body/arg[1]",
+        "- (lib.std.float.float-min x hi)\n+ (lib.std.float.float-min hi x)",
+        "equivalent: float-min is commutative, NaNs and signed zeros included (its spec)",
+    ),
+    (
+        "float.round-to",
+        "lib.std.float.round-to/body/fn-body/then/cond",
+        "- (>= digits 0)\n+ (> digits 0)",
+        "equivalent: the conditions differ only at digits = 0, where both arms scale by \
+         10^0 = 1.0 and give (round x) when |x| < 2^52 and x (already whole) otherwise",
+    ),
+    (
+        "float.round-to",
+        "lib.std.float.round-to/body/fn-body/then/cond/arg[1]",
+        "- 0\n+ 1",
+        "equivalent: (>= digits 1) differs from (>= digits 0) only at digits = 0, where both \
+         arms scale by 10^0 = 1.0 and give (round x) when |x| < 2^52 and x otherwise",
+    ),
+    (
+        "float.round-to",
+        "lib.std.float.round-to/body/fn-body/then/else/let-body/else/let-body/cond",
+        "- (<. (lib.std.float.internal.fabs y) 4503599627370496.0)\n+ (<=. (lib.std.float.internal.fabs y) 4503599627370496.0)",
+        "equivalent: the arms differ only when x / 10^m rounds to exactly ±2^52 (m = -digits), \
+         where the mutant gives (round y) * 10^m = 2^52 * 10^m. Checked for every m from 1 to \
+         292 over all doubles x with that quotient (a 1-2 ulp window): 2^52 * 10^m rounds back \
+         to x every time; for larger m, 2^52 * 10^m overflows and no finite x has the quotient",
+    ),
+    (
         "http.internal.number",
         "lib.std.http.internal.number/body/fn-body/else/arg[1]/arg[0]/arg[0]",
         "- 0\n+ -4611686018427387904",
@@ -411,6 +459,18 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "(internal.values (Nil) m): no literal, condition or operator, and every argument \
          swap changes its type; the walk is internal.values, mutated through walks-agree \
          (LAW_TARGETS)",
+    ),
+    (
+        "float.float-e",
+        "a Float literal: adequacy has no mutants for one; its value prop pins it",
+    ),
+    (
+        "float.float-epsilon",
+        "a Float literal: adequacy has no mutants for one; its value prop pins it",
+    ),
+    (
+        "float.float-pi",
+        "a Float literal: adequacy has no mutants for one; its value prop pins it",
     ),
     (
         "http.internal.lower",
@@ -1226,7 +1286,7 @@ fn small_domains_are_exhaustive() {
     big_stack(|| {
         let mut c = image();
         let mut targets: BTreeSet<String> = BTreeSet::new();
-        for m in ["char", "int"] {
+        for m in ["char", "int", "float"] {
             let prefix = format!("lib.std.{m}.");
             let of: Vec<String> = spec_targets(&c)
                 .into_iter()
@@ -1251,9 +1311,14 @@ fn small_domains_are_exhaustive() {
                 assert_eq!(r.status, Status::Passed, "{}", r.property);
                 match r.evidence {
                     Some(Evidence::Example) => {}
-                    Some(Evidence::Exhaustive { bound, complete }) => {
-                        assert!(complete || bound >= 2, "{}: bound {bound}", r.property)
-                    }
+                    // Float is never complete (only enumerate.rs' 7 edge floats), and they are
+                    // all size 0: a property over Floats alone has every combination of them at
+                    // bound 0, its whole scope. One with an Int as well goes on growing.
+                    Some(Evidence::Exhaustive { bound, complete }) => assert!(
+                        complete || bound >= 2 || r.property.starts_with("lib.std.float."),
+                        "{}: bound {bound}",
+                        r.property
+                    ),
                     e => panic!("{}: evidence {e:?}", r.property),
                 }
             }
@@ -1527,6 +1592,12 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("array.array-map", "already compliant", "f a"),
     ("array.array-fold", "already compliant", "f init a"),
     ("array.array-fill", "subject-last", "x a"),
+    ("float.approx-eq", "already compliant", "rel abs x y"),
+    ("float.float-clamp", "subject-last", "lo hi x"),
+    ("float.lerp", "already compliant", "a b t"),
+    ("float.float-min", "exempt", "x y"),
+    ("float.float-max", "exempt", "x y"),
+    ("float.round-to", "already compliant", "digits x"),
     ("fs.io-error-message", "already compliant", "p e"),
     ("fs.write-lines", "subject-last", "xs p"),
     ("fs.append-lines", "subject-last", "xs p"),
@@ -1850,7 +1921,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // scheme-text?, parts, url-of, default-port, origin (with its spec), rfc-3986 and dial,
         // less internal.key;
         // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string extras and
-        // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption).
+        // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 68: 14
+        // terms and 54 spec props).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1859,7 +1931,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 976, 0, 1, 0),
+            (1, 1044, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");

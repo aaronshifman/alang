@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @c85f7a253d910e68b6abc1371db0f8831afb5974e6a586d94b507f8859d1c3f8.0
+Trims is-space chars, then reads string->float's grammar (-?D+(.D+)?([eE][+-]?D+)?, nan, inf, -inf), show's #nan, #inf and #-inf, and one leading + before a digit. So (float-parse (show x)) is (Some x) for every Float, NaN and ±inf included. Anything else is (None). Its row has exn only because it uses trim; it never fails.

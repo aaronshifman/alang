@@ -1,0 +1,32 @@
+== float.float-min
+NaN if either argument is NaN; otherwise the smaller, with -0.0 < 0.0 (IEEE-754-2019 minimum): (float-min 0.0 -0.0) is -0.0. Commutative, NaNs and zeros included.
+
+== float.float-max
+NaN if either argument is NaN; otherwise the larger, with -0.0 < 0.0 (IEEE-754-2019 maximum): (float-max -0.0 0.0) is 0.0. Commutative, NaNs and zeros included.
+
+== float.float-clamp
+(float-clamp lo hi x) is (float-max lo (float-min x hi)): x limited to [lo, hi]. A NaN argument gives NaN; crossed bounds (hi < lo) give lo.
+
+== float.float-sign
+1.0 for a positive x, -1.0 for a negative one, and x itself for 0.0, -0.0 and NaN.
+
+== float.approx-eq
+(approx-eq rel abs x y): |x - y| <= max(abs, rel * max(|x|, |y|)). Numerically equal values (±inf, and 0.0 with -0.0, included) are approx-equal whatever the tolerances; NaN never is, and an infinity is never approx-equal to a finite value. Use (approx-eq 1.0e-9 0.0 x y) for a relative test, (approx-eq 0.0 1.0e-12 x y) for an absolute one. A NaN or negative tolerance adds nothing (only the other one counts).
+
+== float.lerp
+(lerp a b t) is a + t (b - a), with exact endpoints: a when t is 0.0 or -0.0, b when t is 1.0 (even for infinite a or b). t outside [0, 1] extrapolates.
+
+== float.round-to
+(round-to digits x) rounds x to digits decimal places, half away from zero (like round): (round-to 2 3.14159) is 3.14, (round-to 1 2.25) is 2.3. A negative digits rounds to tens, hundreds…: (round-to -2 1250.0) is 1300.0. Floats are binary: the result is x scaled by 10^digits, rounded and scaled back, a double near the rounded decimal rather than that decimal itself. NaN and ±inf come back unchanged, and so does any x that already has no digits past the scale (|x| * 10^digits >= 2^52), or whose rounded value would overflow. A digits so negative that 10^-digits overflows gives 0.0 or -0.0 (the sign of x).
+
+== float.float-parse
+Trims is-space chars, then reads string->float's grammar (-?D+(.D+)?([eE][+-]?D+)?, nan, inf, -inf), show's #nan, #inf and #-inf, and one leading + before a digit. So (float-parse (show x)) is (Some x) for every Float, NaN and ±inf included. Anything else is (None). Its row has exn only because it uses trim; it never fails.
+
+== float.float-pi
+The double nearest π, 3.141592653589793.
+
+== float.float-e
+The double nearest e, 2.718281828459045; (log float-e) is exactly 1.0.
+
+== float.float-epsilon
+2^-52, the gap between 1.0 and the next double, 2.220446049250313e-16.

@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @177dd689ac914da492e24fdfdbf7e5f1e41064b08e3ca06b1f565f563f7c79b3.0
+2^-52, the gap between 1.0 and the next double, 2.220446049250313e-16.

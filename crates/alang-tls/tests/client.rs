@@ -472,8 +472,12 @@ fn a_mebibyte_echoes_under_back_pressure() {
         if put < N {
             let chunk = &data[put..(put + 256 * 1024).min(N)];
             let n = c.write(chunk).unwrap();
+            if n < chunk.len() && !full {
+                // rustls's buffer is full: before anything is flushed, it takes nothing more.
+                assert_eq!(c.write(&chunk[n..]), Ok(0));
+                full = true;
+            }
             partial |= n > 0 && n < chunk.len();
-            full |= n == 0;
             put += n;
             progress |= n > 0;
         }

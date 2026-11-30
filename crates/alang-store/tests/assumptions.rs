@@ -491,3 +491,103 @@ fn define_reports_every_item_with_the_batch_assumption_applied() {
         assert!(!i.type_text.contains("div"), "{i:?}");
     }
 }
+
+/// An assumed helper and a caller annotated without `div` (the shape of std's `int.pow` and
+/// `int.internal.pow-up`), plus `outer`, which calls the caller.
+const PINNED: &str = "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n\
+                      (assume-total down)\n\
+                      (def pinned : (-> Int (! [] Int)) (fn (n) (+ 1 (down n))))\n\
+                      (def outer : (-> Int (! [] Int)) (fn (n) (pinned n)))";
+
+const MUTANT: &str = "(def down (fn (n) (if (<= n 1) 0 (down (- n 1)))))";
+
+fn todo_reason(c: &Codebase, name: &str) -> Option<String> {
+    c.todo()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.kind == Kind::Term && t.name == name)
+        .map(|t| t.reason)
+}
+
+fn member(c: &Codebase, name: &str) -> MemberRef {
+    c.current_member(Kind::Term, name).unwrap().unwrap()
+}
+
+/// `PINNED` after a change to `down`: its assumption is stale, so `pinned` gains div and goes
+/// to todo, still bound to the version that uses `down`'s old one.
+fn pinned_in_todo() -> Codebase {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(PINNED).unwrap();
+    c.update("down", MUTANT).unwrap();
+    let reason = todo_reason(&c, "pinned").expect("the caller goes to todo");
+    assert!(reason.starts_with("type.effect_mismatch"), "{reason}");
+    c
+}
+
+#[test]
+fn reaffirming_clears_the_callers_its_staleness_left_in_todo() {
+    for by_update in [true, false] {
+        let mut c = pinned_in_todo();
+        let (pinned, outer) = (member(&c, "pinned"), member(&c, "outer"));
+        if by_update {
+            let up = c.update("down", "(assume-total down)").unwrap();
+            assert!(up.todo.is_empty(), "{up:?}");
+            assert!(up.moved.iter().any(|m| m.name == "pinned"), "{up:?}");
+        } else {
+            c.define("(assume-total down)").unwrap();
+        }
+        assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo());
+        assert_eq!(ty(&c, "pinned"), "(-> Int Int)");
+        // Both moved onto versions that use the changed `down`.
+        assert_ne!(member(&c, "pinned"), pinned);
+        assert_ne!(member(&c, "outer"), outer);
+    }
+}
+
+#[test]
+fn reaffirming_reaches_callers_stuck_behind_a_caller_that_moved() {
+    // `mid` has no annotation, so it moves to a version with div; `top`, annotated, goes to
+    // todo still bound to a version that uses `mid`'s old one, which uses `down`'s old one.
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n\
+         (assume-total down)\n\
+         (def mid (fn (n) (+ 1 (down n))))\n\
+         (def top : (-> Int (! [] Int)) (fn (n) (mid n)))",
+    )
+    .unwrap();
+    c.update("down", MUTANT).unwrap();
+    assert_eq!(ty(&c, "mid"), "(-> Int (! [div] Int))");
+    assert!(todo_reason(&c, "top").is_some());
+    let top = member(&c, "top");
+    c.update("down", "(assume-total down)").unwrap();
+    assert_eq!(ty(&c, "mid"), "(-> Int Int)");
+    assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo());
+    assert_ne!(member(&c, "top"), top);
+}
+
+#[test]
+fn a_caller_that_still_fails_after_reaffirming_stays_with_a_fresh_reason() {
+    let mut c = pinned_in_todo();
+    let pinned = member(&c, "pinned");
+    // `down` changes again, now to a Bool: `pinned`, stuck in todo, is not re-checked by that.
+    c.update(
+        "down",
+        "(def down (fn (n) (if (<= n 0) false (down (- n 1)))))",
+    )
+    .unwrap();
+    let stale = todo_reason(&c, "pinned").unwrap();
+    assert!(stale.starts_with("type.effect_mismatch"), "{stale}");
+    let up = c.update("down", "(assume-total down)").unwrap();
+    let fresh = todo_reason(&c, "pinned").expect("it still fails");
+    assert_ne!(fresh, stale);
+    assert!(!fresh.contains("div"), "{fresh}");
+    assert!(
+        up.todo
+            .iter()
+            .any(|t| t.name == "pinned" && t.reason == fresh),
+        "{up:?}"
+    );
+    assert_eq!(member(&c, "pinned"), pinned);
+    assert!(c.assumptions().unwrap().iter().all(|a| !a.stale));
+}

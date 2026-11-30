@@ -5,10 +5,15 @@ use rusqlite::Connection;
 
 use alang_syntax::{AssumeDecl, AstPath, Diagnostic};
 
-use crate::codebase::{Codebase, Moved, TodoItem, Updated, merge_moves, recheck_dependents};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::codebase::{
+    Codebase, Moved, TodoItem, Updated, merge_moves, recheck_dependents, recheck_groups,
+};
 use crate::db::{
-    DbResult, Kind, MemberRef, MemberRow, clear_todo, get_name, in_todo, insert_dep, insert_group,
-    insert_member, internal, names, set_name,
+    DbResult, Kind, MemberRef, MemberRow, clear_todo, dependencies, get_name, in_todo, insert_dep,
+    insert_group, insert_member, internal, members_named, names, names_pointing_to, set_name,
+    todos,
 };
 use crate::hash::Hash;
 use crate::libs::refuse_read_only;
@@ -95,7 +100,96 @@ pub(crate) fn define_assumption(
 ) -> DbResult<MemberRef> {
     let (m, term) = store_assumption(tx, name)?;
     recheck_dependents(tx, &[term], moved, todo)?;
+    recheck_stuck(tx, name, moved, todo)?;
     Ok(m)
+}
+
+/// Re-checks the names in todo whose stored version reaches a version of the term `name`,
+/// directly or through other old versions, once an assumption about `name` is stored. While the
+/// assumption was stale, a change to `name` may have sent such a name to todo (its row gained
+/// the `div` the claim had removed); it stayed bound to its old version, which uses `name`'s
+/// old version, so re-checking `name`'s current dependents does not reach it. Each one that
+/// checks now, with its type unchanged, leaves todo and its own dependents are re-checked as an
+/// update's are; one that still fails stays in todo with the reason of this re-check.
+///
+/// Callees are re-checked before their callers, after `name`'s current dependents, so a caller
+/// stuck on a callee that has just been re-checked sees the callee's new version. Names under a
+/// mount are left alone, as propagation leaves them.
+pub(crate) fn recheck_stuck(
+    tx: &Connection,
+    name: &str,
+    moved: &mut Vec<Moved>,
+    todo: &mut Vec<TodoItem>,
+) -> DbResult<()> {
+    let versions: HashSet<MemberRef> = members_named(tx, name)?
+        .into_iter()
+        .filter(|(k, _)| *k == Kind::Term)
+        .map(|(_, m)| m)
+        .collect();
+    let mut stuck: HashMap<MemberRef, (Kind, String)> = HashMap::new();
+    for (kind, n, _) in todos(tx)? {
+        if kind == Kind::Assumption {
+            continue;
+        }
+        if let Some(m) = get_name(tx, kind, &n)? {
+            stuck.entry(m).or_insert((kind, n));
+        }
+    }
+    if stuck.is_empty() {
+        return Ok(());
+    }
+    // One walk of the dependency graph: whether each member reaches a version of `name`, and
+    // the stuck members that do, each after the stuck members it reaches.
+    let mut reach: HashMap<MemberRef, bool> = HashMap::new();
+    let mut order = Vec::new();
+    for m in stuck.keys().copied().collect::<BTreeSet<_>>() {
+        visit(tx, m, &versions, &stuck, &mut reach, &mut order)?;
+    }
+    let mut done: HashSet<Hash> = HashSet::new();
+    for m in order {
+        let (kind, n) = &stuck[&m];
+        // An earlier re-check may have moved it already.
+        if !in_todo(tx, *kind, n)? {
+            continue;
+        }
+        let Some(now) = get_name(tx, *kind, n)? else {
+            continue;
+        };
+        if !done.insert(now.hash) {
+            continue;
+        }
+        let group = names_pointing_to(tx, *kind, &now.hash)?;
+        recheck_groups(tx, vec![(*kind, group)], moved, todo)?;
+    }
+    Ok(())
+}
+
+/// Whether `m` reaches a member of `versions` through its dependencies (not counting itself),
+/// memoized in `reach`; pushes each member of `stuck` that does onto `order`, after those it
+/// reaches.
+fn visit(
+    tx: &Connection,
+    m: MemberRef,
+    versions: &HashSet<MemberRef>,
+    stuck: &HashMap<MemberRef, (Kind, String)>,
+    reach: &mut HashMap<MemberRef, bool>,
+    order: &mut Vec<MemberRef>,
+) -> DbResult<bool> {
+    if let Some(&r) = reach.get(&m) {
+        return Ok(r);
+    }
+    // Groups can be recursive: a member on the current path counts as not reaching, for now.
+    reach.insert(m, false);
+    let mut hit = false;
+    for d in dependencies(tx, m)? {
+        let r = visit(tx, d, versions, stuck, reach, order)?;
+        hit |= r || versions.contains(&d);
+    }
+    reach.insert(m, hit);
+    if hit && stuck.contains_key(&m) {
+        order.push(m);
+    }
+    Ok(hit)
 }
 
 /// `define_assumption` without the re-check: returns the assumption's member and the term's. A

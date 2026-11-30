@@ -248,11 +248,12 @@ pub const BUILTINS: &[(&str, &str)] = &[
     // (eval.budget_exceeded, eval.timeout, out of memory, too many tasks), or exit. The message
     // of a fault several tasks raised ends in " (and N more fault(s) in other tasks)".
     // within: None once ms run out (f is unwound at its next yield point, and gives (Some v) if
-    // it finishes first). ms <= 0 has expired at once: f unwinds at its first yield point, unlike
-    // timeout 0, whose deadline is a timer that a completion at that instant still beats. Nested
-    // withins with equal deadlines: the interpreter expires the inner one first, giving
-    // (Some (None)); natively both have expired by the next yield point, which unwinds to the
-    // outer one, giving (None).
+    // it finishes first). An expiry unwinds a parked tcp-write or tls-write like a cancellation:
+    // a prefix of the bytes may have been sent, and the Conn stays usable. ms <= 0 has expired
+    // at once: f unwinds at its first yield point, unlike timeout 0, whose deadline is a timer
+    // that a completion at that instant still beats. Nested withins with equal deadlines: the
+    // interpreter expires the inner one first, giving (Some (None)); natively both have expired
+    // by the next yield point, which unwinds to the outer one, giving (None).
     (
         "catch-fault",
         "(forall (a e) (-> (-> Unit (! [exn | e] a)) (! e (Result a (Pair String String)))))",

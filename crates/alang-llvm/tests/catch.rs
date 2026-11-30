@@ -113,6 +113,12 @@ const ROWS: &[(&str, &str, &str, &str)] = &[
     ),
     ("within_zero", "", "(within 0 (fn () 3))", "(Some 3)"),
     (
+        "within_huge",
+        "",
+        "(within 4611686018427387903 (fn () (let ((u (yield unit))) 1)))",
+        "(Some 1)",
+    ),
+    (
         "within_zero_yield",
         "",
         "(within 0 (fn () (let ((u (yield unit))) 3)))",
@@ -436,7 +442,7 @@ fn a_within_in_a_spawned_task_expires_while_parked() {
 /// A cancelled task's fault is not caught: `t`'s inner timeout task faults at 10, when `k`
 /// cancels `t`. Natively the order is a race, so any of the interpreter's three outcomes may come.
 #[test]
-fn catch_fault_does_not_catch_while_the_task_is_cancelled() {
+fn catch_fault_under_cancel_ends_in_an_allowed_outcome() {
     if !have_clang() {
         return;
     }
@@ -546,4 +552,11 @@ fn a_stack_overflow_under_catch_fault_ends_the_run_in_both_backends() {
         "eval.stack_overflow",
     );
     assert!(m.contains("the call stack overflowed"), "{m}");
+}
+
+/// A deadline as far off as an Int goes (2^62 - 1: Ints are 63-bit) saturates instead of
+/// overflowing the clock.
+#[test]
+fn a_within_with_the_largest_deadline_completes() {
+    check("within_huge");
 }

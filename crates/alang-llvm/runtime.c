@@ -1506,8 +1506,9 @@ __attribute__((noreturn)) static void raise_interrupt(Task *t) {
     if (atomic_load(&t->cancel) || scope_interrupt(t)) raise_cancel(t);
     Handler *w = expired_within(t);
     if (!w) die(-1, "internal", "an interrupt with nothing to unwind to");
-    /* Only `w` stops the unwind: an expired within inside it that a caught fault left behind
-     * (marked by an earlier expiry turned into that fault) passes it. */
+    /* Only `w` stops the unwind, so wtarget is reset on every attached record: an inner within may
+     * still hold wtarget = 1 from an earlier expiry unwind that a scope or a drop turned into a
+     * fault, which a catch-fault inside it then caught. */
     for (Handler *h = t->handlers; h; h = h->parent) h->wtarget = h == w;
     t->unw = UNW_EXPIRE;
     raise_unwind(t);
@@ -1741,13 +1742,18 @@ static void set_receiving(Task *t, W c) {
     unlock(&t->rlock);
 }
 static void leave_channel(Task *t);
-/* Asks `t` to unwind at its next yield point (spec 6.1), waking it if it waits. A registered
- * receiver leaves its channel at once, since it will never take a value (interpreter:
+/* `t` has an interrupt to act on at its next yield point (a cancellation, a faulted scope's or an
+ * expired within): a registered receiver leaves its channel at once, since it will never take a
+ * value (interpreter: leave_channel), and a parked `t` is woken. The caller keeps `t` alive. */
+static void interrupt_wake(Task *t) {
+    leave_channel(t);
+    wake(t);
+}
+/* Asks `t` to unwind at its next yield point (spec 6.1), waking it if it waits (interpreter:
  * request_cancel). The caller holds a lock that keeps `t` alive (plan B6). */
 static void request_cancel(Task *t) {
     atomic_store(&t->cancel, 1);
-    leave_channel(t);
-    wake(t);
+    interrupt_wake(t);
 }
 
 static W new_shared(int32_t fid, uint16_t tag, size_t bytes) {
@@ -2031,10 +2037,10 @@ static void run_spawned(Task *t) {
  * tasks and, in a scope, tells the owner to unwind to the scope (R9), waking it: the scope's first
  * fault counts on the fiber the scope was opened on (Fiber.sfaults) and in the owner's
  * Task.interrupts until the owner takes it out (scope_fault_taken_locked). That is not a
- * cancellation of the owner, so a catch-fault below the scope catches the fault the scope raises
- * (N7a; interpreter: request_scope_unwind). The first task to end wins a race. Only then is the outcome published and the awaiters woken, so a
- * sibling woken from `await` already sees its cancel request. Last, the task leaves the group,
- * waking a waiting owner. */
+ * cancellation of the owner, so a catch-fault around (outside) the scope catches the fault the
+ * scope raises (N7a; interpreter: request_scope_unwind). The first task to end wins a race. Only
+ * then is the outcome published and the awaiters woken, so a sibling woken from `await` already
+ * sees its cancel request. Last, the task leaves the group, waking a waiting owner. */
 static void task_finish(Task *t) {
     ScopeO *g = AS(ScopeO, t->scope);
     lock(&g->lock);
@@ -2052,8 +2058,7 @@ static void task_finish(Task *t) {
                 atomic_fetch_add(&g->host->sfaults, 1);
                 atomic_fetch_add(&g->owner->interrupts, 1);
             }
-            leave_channel(g->owner);
-            wake(g->owner);
+            interrupt_wake(g->owner);
         }
     } else if (g->kind == G_RACE) {
         cancel_children_locked(g);
@@ -2211,7 +2216,9 @@ W rt_p_recv(int32_t fid, W c) {
 /* A cancelled receiver leaves its channel at once (interpreter: leave_channel), so a later send
  * doesn't count on it. `t` is kept alive by the caller (plan B6). While `t` is registered it is
  * inside rt_p_recv and holds a reference to the channel, so under `rlock` the channel can be
- * pinned; `receiving` is then re-checked under the channel's lock. */
+ * pinned; `receiving` is then re-checked under the channel's lock. The final rt_dec never frees
+ * the channel: the reference it drops was taken while `t`, registered, still held its own, which
+ * it keeps until it leaves rt_p_recv. */
 static void leave_channel(Task *t) {
     lock(&t->rlock);
     W c = t->receiving;
@@ -2423,7 +2430,8 @@ W rt_global(int32_t fid, _Atomic int64_t *state, W *val, W (*init)(void), const 
 
 /* Whether a root-size body stack is out (at most one at a time). */
 static _Atomic int root_body_out;
-/* A body's stack. In the root task it is root-size while no other root-size body is alive, so
+/* A body's stack. In the root task it is root-size while no other root-size body is alive (so a
+ * top-level catch-fault or within in main takes it, N7a, as a `handle` there does), so
  * recursion in a body (typically the one handle main runs under) goes as deep as in main, and
  * many suspended bodies (generators) don't run out of address space (H34, Task 16 review).
  * Otherwise it is task-size (A1), from the worker's cache first, so a `handle` in a loop takes no
@@ -3732,8 +3740,8 @@ static Timer theap_remove(size_t i) {
  * it is freed (within_end), so the record is alive then, and so is its task (the record is in the
  * task's frames, or in a continuation, which holds a reference to the task). Its task, pinned by a
  * reference, is then told to unwind as for a cancellation: it leaves its channel and is woken
- * (interpreter: expire_within). That is done after tlock is released: leave_channel takes a
- * channel's lock and drops a reference (never rt_dec under a lock). */
+ * (interpreter: expire_within, interrupt_wake). That is done after tlock is released, so tlock
+ * stays a short spinlock and no tlock -> rlock or channel-lock order is added. */
 #define EXPIRE_BATCH 16
 static void *timer_main(void *arg) {
     (void)arg;
@@ -3759,8 +3767,7 @@ static void *timer_main(void *arg) {
         if (tn > 0) next = theap[0].at;
         unlock(&tlock);
         for (int i = 0; i < nexp; i++) {
-            leave_channel(expired[i]);
-            wake(expired[i]);
+            interrupt_wake(expired[i]);
             pending_done();
             /* This may free the Task here, on the timer thread, after retire() has signalled
              * done_cv: harmless, the task is off the live list by then and nothing reads it. */
@@ -3798,23 +3805,23 @@ static void timer_start(void) {
 }
 /* Arms a timer waking `t` at `at` (monotonic ms). Under tlock; `t` has no armed timer, and the
  * timer thread was started (pthread_once, never under the tlock spinlock). */
-static void arm_locked(Task *t, int64_t at) {
-    atomic_fetch_add(&pending, 1);
-    theap_push((Timer){ at, tseq++, t, NULL });
+static void timer_kick(void) {
     pthread_mutex_lock(&tmx);
     tkick = 1;
     pthread_cond_signal(&tcv);
     pthread_mutex_unlock(&tmx);
+}
+static void arm_locked(Task *t, int64_t at) {
+    atomic_fetch_add(&pending, 1);
+    theap_push((Timer){ at, tseq++, t, NULL });
+    timer_kick();
 }
 /* Arms the deadline of the within whose record is `h` at `at` (N7a). Under tlock, as arm_locked. */
 static void arm_within_locked(Handler *h, int64_t at) {
     h->armed = 1;
     atomic_fetch_add(&pending, 1);
     theap_push((Timer){ at, tseq++, NULL, h });
-    pthread_mutex_lock(&tmx);
-    tkick = 1;
-    pthread_cond_signal(&tcv);
-    pthread_mutex_unlock(&tmx);
+    timer_kick();
 }
 /* A within's record is being freed (handler_free): its deadline is disarmed if it has not fired,
  * and once it has (or the within had expired at once), it no longer counts in its task's
@@ -3838,11 +3845,13 @@ static int disarm_locked(Task *t) {
     return 1;
 }
 /* The monotonic ms `n` ms from now, rounded up: the truncated clock the timer thread reads must
- * not fire a whole ms early. */
+ * not fire a whole ms early. At most INT_MAX63, as in the interpreter (deadline_after), so a huge
+ * `n` can't overflow. */
 static int64_t deadline_after(int64_t n) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000 + (now.tv_nsec + 999999) / 1000000 + n;
+    int64_t t = (int64_t)now.tv_sec * 1000 + (now.tv_nsec + 999999) / 1000000;
+    return n > INT_MAX63 - t ? INT_MAX63 : t + n;
 }
 /* `(sleep ms)`. Cancellable: after every wake, a cancellation is checked before the deadline, as
  * in the interpreter; a spurious wake re-arms the same deadline. */
@@ -5072,14 +5081,10 @@ W rt_p_catch_fault(int32_t fid, W f) {
     Handler *h = body_new(t, fid, EFF_CATCH, f);
     body_enter(t, h);
     t = cur_task(); /* the body may have parked and moved (A14) */
-    if (h->status == H_RETURN) {
-        W v = h->value;
-        h->value = 0;
-        handler_free(h);
-        return mk_ctor1(fid, P_OK, v);
-    }
-    if (h->status == H_UNWOUND && t->unw == UNW_FAULT && !atomic_load(&t->cancel) && !run_ending(t->fault->code)
-        && strcmp(t->fault->code, "eval.stack_overflow")) {
+    if (h->status == H_RETURN) return mk_ctor1(fid, P_OK, rt_take_return(h));
+    /* run_ending is defensive: rt_fault ends the run at once for those codes, never unwinding. */
+    if (h->status == H_UNWOUND && t->unw == UNW_FAULT && !atomic_load(&t->cancel)
+        && !run_ending(t->fault->code) && strcmp(t->fault->code, "eval.stack_overflow")) {
         Fault *e = t->fault;
         t->fault = NULL;
         t->unw = UNW_NONE;
@@ -5117,12 +5122,7 @@ W rt_p_within(int32_t fid, W ms, W f) {
     }
     body_enter(t, h);
     t = cur_task();
-    if (h->status == H_RETURN) {
-        W v = h->value;
-        h->value = 0;
-        handler_free(h);
-        return mk_ctor1(fid, P_SOME, v);
-    }
+    if (h->status == H_RETURN) return mk_ctor1(fid, P_SOME, rt_take_return(h));
     if (h->status == H_UNWOUND && t->unw == UNW_EXPIRE && h->wtarget) {
         t->unw = UNW_NONE;
         handler_free(h);

@@ -2,7 +2,7 @@
 ; constant-time comparison. Offsets are byte offsets, as in the builtins (bytes-length,
 ; bytes-get, bytes-slice). The decoders read their text through string->bytes and look each
 ; byte up in a 256-entry table, so a non-ASCII char is just bytes outside the alphabet: no
-; offset inside a char is ever read.
+; string operation is given an offset inside a char.
 (namespace std.bytes)
 (use std.list)
 (use std.string)
@@ -43,7 +43,8 @@
   (prop examples (fn () (if (eq (internal.map-strided (fn (x) x) 5 3 2) (Cons 5 (Cons 7 (Cons 9 (Nil)))))
     (if (eq (internal.map-strided (fn (x) x) 5 0 2) (Nil)) (eq (internal.map-strided (fn (x) x) 5 -1 2) (Nil)) false) false))))
 ; total: count falls by one on every call and the recursion stops once count <= 0, so there are
-; max(0, count) calls, whatever i and step are.
+; max(0, count) calls, whatever i and step are (i + step may wrap, but it never decides when to
+; stop).
 (def internal.map-strided : (forall (a e) (-> (-> Int (! e a)) Int Int Int (! [div | e] (List a)))) (fn (f i count step)
   (if (< 0 count) (let ((x (f i))) (Cons x (internal.map-strided f (+ i step) (- count 1) step))) (Nil))))
 (assume-total internal.map-strided)
@@ -56,20 +57,28 @@
 
 ; For each byte, its value as a hex digit (either case), or 16.
 (def internal.hex-values : Bytes #x"10101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101000010203040506070809101010101010100a0b0c0d0e0f10101010101010101010101010101010101010101010101010100a0b0c0d0e0f101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010")
+; The model: c's index in the lowercase digits; failing that, its index in the uppercase ones;
+; failing that, 16 (the inner position is the outer one's value when c is not found).
 (spec internal.hex-values : Bytes
   (prop model (fn () (let ((lower (internal.codes "0123456789abcdef")) (upper (internal.codes "0123456789ABCDEF")))
     (eq (map (fn (c) (bytes-get c internal.hex-values)) (range 0 256))
         (map (fn (c) (internal.position (internal.position 16 c upper) c lower)) (range 0 256)))))))
 ; Each byte's two lowercase hex digits, in order: the hex text of byte v is at 2v.
+(spec internal.hex-pairs : String
+  (prop model (fn () (let ((d "0123456789abcdef"))
+    (eq internal.hex-pairs (join "" (map (fn (v) (let ((hi (/ v 16)) (lo (% v 16)))
+      (string-append (substring hi (+ hi 1) d) (substring lo (+ lo 1) d)))) (range 0 256))))))))
 (def internal.hex-pairs : String "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
 
 ; RFC 4648 §4's alphabet: the char for each 6-bit value.
 (def internal.alphabet : String "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
-; For each byte, its 6-bit value as a base64 char, or 64 (= included).
+; For each byte, its 6-bit value as a base64 char, or 64 for any other byte ('=' included).
 (def internal.b64-values : Bytes #x"404040404040404040404040404040404040404040404040404040404040404040404040404040404040403e4040403f3435363738393a3b3c3d40404040404040000102030405060708090a0b0c0d0e0f101112131415161718194040404040401a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031323340404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040")
 (spec internal.b64-values : Bytes
   (prop model (fn () (let ((xs (internal.codes internal.alphabet)))
     (eq (map (fn (c) (bytes-get c internal.b64-values)) (range 0 256)) (map (fn (c) (internal.position 64 c xs)) (range 0 256)))))))
+; The 48 bytes whose base64 is internal.alphabet: every char once, in order.
+(def internal.alphabet-bytes : Bytes #x"00108310518720928b30d38f41149351559761969b71d79f8218a39259a7a29aabb2dbafc31cb3d35db7e39ebbf3dfbf")
 ; The base64 char for the 6-bit value k.
 (def internal.b64char : (-> Int (! [exn] String)) (fn (k) (substring k (+ k 1) internal.alphabet)))
 
@@ -82,6 +91,10 @@
 ; Every byte value at each of the three offsets of a base64 group.
 (def internal.every-offset : (-> Unit (! [] (List Bytes))) (fn ()
   (Cons internal.table (Cons (bytes-append #x"00" internal.table) (Cons (bytes-append #x"0000" internal.table) (Nil))))))
+; The first offset of n in h at or after i, or None (also when i is past the end).
+(def internal.index-model-from : (-> Bytes Bytes Int (! [exn] (Option Int))) (fn (n h i)
+  (if (< (bytes-length h) i) (None)
+    (match (internal.index-model n (bytes-slice i (bytes-length h) h)) ((Some j) (Some (+ i j))) ((None) (None))))))
 ; The first offset of n in h, or None: the model of bytes-index-of.
 (def internal.index-model : (-> Bytes Bytes (! [exn] (Option Int))) (fn (n h)
   (find (fn (i) (bytes-starts-with n (bytes-slice i (bytes-length h) h))) (range 0 (+ (bytes-length h) 1)))))
@@ -121,7 +134,7 @@
 (spec to-base64 : (-> Bytes (! [exn] String))
   (prop rfc4648 (fn () (eq (map to-base64 (Cons #x"" (Cons #x"66" (Cons #x"666f" (Cons #x"666f6f" (Cons #x"666f6f62" (Cons #x"666f6f6261" (Cons #x"666f6f626172" (Cons #x"00ff10" (Nil))))))))))
     (Cons "" (Cons "Zg==" (Cons "Zm8=" (Cons "Zm9v" (Cons "Zm9vYg==" (Cons "Zm9vYmE=" (Cons "Zm9vYmFy" (Cons "AP8Q" (Nil))))))))))))
-  (prop every-char (fn () (eq (to-base64 #x"00108310518720928b30d38f41149351559761969b71d79f8218a39259a7a29aabb2dbafc31cb3d35db7e39ebbf3dfbf")
+  (prop every-char (fn () (eq (to-base64 internal.alphabet-bytes)
     internal.alphabet)))
   (prop every-byte (fn () (all (fn (b) (eq (from-base64 (to-base64 b)) (Some b))) (internal.every-offset))))
   (prop tails (fn () (eq (map to-base64 (Cons #x"ff" (Cons #x"ffff" (Cons #x"ffffff" (Cons #x"fbff" (Nil))))))
@@ -153,10 +166,10 @@
       (Cons (Some #x"666f6f626172") (Cons (Some #x"fbff") (Nil))))))))))))
   (prop every-byte (fn () (all (fn (b) (eq (from-base64 (to-base64 b)) (Some b))) (internal.every-offset))))
   (prop every-char (fn () (eq (from-base64 internal.alphabet)
-    (Some #x"00108310518720928b30d38f41149351559761969b71d79f8218a39259a7a29aabb2dbafc31cb3d35db7e39ebbf3dfbf"))))
+    (Some internal.alphabet-bytes))))
   (prop rejects (fn () (all (fn (s) (eq (from-base64 s) (None)))
     (Cons "Zg" (Cons "Zg=" (Cons "Z===" (Cons "Zh==" (Cons "Zm9=" (Cons "Zm9v\n" (Cons "Zm 9v" (Cons "Zg==Zg==" (Cons "=Zm9"
-    (Cons "Zm-v" (Cons "Zm9vé===" (Cons "Zm9vé==" (Cons "Zm=v" (Cons "Zm9vZm=v" (Cons "Zm8=Zm9v" (Nil))))))))))))))))))))
+    (Cons "Zm-v" (Cons "Zm9vé===" (Cons "Zm9vé==" (Cons "Zm=v" (Cons "Zm9vZm=v" (Cons "Zm8=Zm9v" (Cons "Zm 9" (Cons "Zm9\n" (Nil))))))))))))))))))))))
 ; A group of 4 chars holds k bytes: 3, or in the last group 2 (xxx=) or 1 (xx==); its = chars
 ; are read as A (code 65), which is 0. The bits past those k bytes (the low bits of the last char
 ; before the =) must be zero, so each Bytes has exactly one encoding. A group that is not valid
@@ -186,6 +199,8 @@
 
 ; ---------------------------------------------------------------- concat, search, split, compare
 
+; is-fold says what concat-is-fold says: a public term needs a spec prop, and only the law's run
+; mutates internal.concat and internal.pairs (LAW_TARGETS).
 (spec bytes-concat : (-> (List Bytes) (! [] Bytes))
   (prop is-fold (fn (bs) (eq (bytes-concat bs) (internal.concat-model bs))))
   (prop example (fn () (eq (bytes-concat (Cons #x"01" (Cons #x"" (Cons #x"0203" (Nil))))) #x"010203"))))
@@ -218,6 +233,28 @@
 (def bytes-starts-with : (-> Bytes Bytes (! [exn] Bool)) (fn (prefix b)
   (match (bytes-split-at (bytes-length prefix) b) ((Pair x _) (eq x prefix)))))
 
+; The first offset >= i at which needle occurs in b, or None; it stops at the first match.
+(spec internal.index-from : (-> Bytes Bytes Int (! [exn] (Option Int)))
+  (prop model (fn (h n k) (let ((i (bit-and k 7)))
+    (eq (internal.index-from n h i) (internal.index-model-from n h i)))))
+  (prop planted (fn (a n b k) (let ((i (bit-and k 7)) (h (bytes-append a (bytes-append n b))))
+    (eq (internal.index-from n h i) (internal.index-model-from n h i)))))
+  (prop examples (fn () (all (fn (p) (match p ((Pair (Pair n (Pair h i)) r) (eq (internal.index-from n h i) r))))
+    (Cons (Pair (Pair #x"" (Pair #x"" 0)) (Some 0)) (Cons (Pair (Pair #x"0a" (Pair #x"" 0)) (None))
+    (Cons (Pair (Pair #x"0a" (Pair #x"610a620a" 0)) (Some 1)) (Cons (Pair (Pair #x"0a" (Pair #x"610a620a" 2)) (Some 3))
+    (Cons (Pair (Pair #x"0a" (Pair #x"610a620a" 4)) (None)) (Cons (Pair (Pair #x"6161" (Pair #x"616161" 0)) (Some 0))
+    (Cons (Pair (Pair #x"0d0a" (Pair #x"0d0d0a" 0)) (Some 1)) (Cons (Pair (Pair #x"0d0a" (Pair #x"0d" 0)) (None))
+    (Cons (Pair (Pair #x"ab" (Pair #x"ab" 1)) (None)) (Cons (Pair (Pair #x"" (Pair #x"ab" 1)) (Some 1))
+    (Cons (Pair (Pair #x"" (Pair #x"ab" 2)) (None)) (Nil))))))))))))))))
+; total: each call returns, or recurses with i + 1; it returns None once i + (bytes-length needle)
+; > (bytes-length b), so it makes at most (bytes-length b) - (bytes-length needle) - i + 2 calls
+; (one when i is already past the end).
+(def internal.index-from : (-> Bytes Bytes Int (! [exn div] (Option Int))) (fn (needle b i)
+  (let ((j (+ i (bytes-length needle))))
+    (if (< (bytes-length b) j) (None)
+      (if (eq (bytes-slice i j b) needle) (Some i) (internal.index-from needle b (+ i 1)))))))
+(assume-total internal.index-from)
+
 (spec bytes-index-of : (-> Bytes Bytes (! [exn] (Option Int)))
   (prop model (fn (h n) (eq (bytes-index-of n h) (internal.index-model n h))))
   (prop inside (fn (a n b) (match (bytes-index-of n (bytes-append a (bytes-append n b)))
@@ -226,9 +263,7 @@
     (Cons (Pair #x"0203" #x"0102030203") (Cons (Pair #x"03" #x"010203") (Cons (Pair #x"0102" #x"0102")
     (Cons (Pair #x"" #x"") (Cons (Pair #x"0103" #x"010203") (Cons (Pair #x"010203" #x"0102") (Nil))))))))
     (Cons (Some 1) (Cons (Some 2) (Cons (Some 0) (Cons (Some 0) (Cons (None) (Cons (None) (Nil)))))))))))
-(def bytes-index-of : (-> Bytes Bytes (! [exn] (Option Int))) (fn (needle b)
-  (let ((n (bytes-length needle)))
-    (find (fn (i) (eq (bytes-slice i (+ i n) b) needle)) (range 0 (+ (- (bytes-length b) n) 1))))))
+(def bytes-index-of : (-> Bytes Bytes (! [exn] (Option Int))) (fn (needle b) (internal.index-from needle b 0)))
 
 (spec bytes-eq-ct : (-> Bytes Bytes (! [exn] Bool))
   (prop is-eq (fn (a b) (eq (bytes-eq-ct a b) (eq a b))))

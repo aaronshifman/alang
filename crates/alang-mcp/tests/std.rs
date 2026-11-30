@@ -30,6 +30,7 @@ const CREATED: &str = "2026-11-25T00:00:00Z";
 const ASSUMPTIONS: &[&str] = &[
     "array.array-to-list",
     "bytes.internal.concat",
+    "bytes.internal.index-from",
     "bytes.internal.map-strided",
     "http.internal.index-from",
     "http.internal.run",
@@ -2015,7 +2016,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // less internal.key;
         // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string extras and
         // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 73: 15
-        // terms and 58 spec props; std.bytes 77: 26 terms, 48 spec props, 1 law and 2
+        // terms and 58 spec props; std.bytes 85: 29 terms, 52 spec props, 1 law and 3
         // assumptions).
         assert_eq!(
             (
@@ -2025,7 +2026,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1126, 0, 1, 0),
+            (1, 1134, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");

@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @ec20f326bbd3c977043e3faaea6791aa14b64dccda8caf4f2dffdcdba199afa5.0
+## #1 2026-11-25T00:00:00Z @e3e7bd91973466ddf5937d1550df088f6026d6a39f3ebbfcab48082d5799a79a.0
 Textual (no file system access, symlinks are not followed): drops "" and "." components; ".." removes the component before it unless that is also "..", stays at the front of a relative path ("../a"), and is dropped at the root ("/.." is "/"). An absolute path keeps its single leading /; an empty relative result is ".". Never ends in / except for "/". Linear in the number of components: about 30000 fit in eval's default budget of 10000000 steps ("a/" repeated 50000 times, 100 kB, does not); pass a larger max_steps for more.

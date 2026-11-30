@@ -8,7 +8,7 @@ The Unicode scalar values of s, in order: (length (chars s)) is the char count, 
 total: pairs maps a list of two or more strings to one of ceil(n/2) < n.
 
 == string.join
-(join sep parts) puts sep between the parts: (join ", " ("a" "b")) is "a, b", (join sep Nil) is "". It concatenates pairwise, so it costs O(total length × log parts), not a copy of the tail per part.
+(join sep parts) puts sep between the parts: (join ", " ("a" "b")) is "a, b", (join sep Nil) is "". It concatenates pairwise, so it costs O(total length × log parts), not a copy of the tail per part. About 240,000 one-char parts (built with map over range) fit the default eval budget.
 
 == string.split
 (split sep s) cuts at every non-overlapping occurrence of sep, left to right, and keeps empty fields: (split "," "a,,b") is ("a" "" "b"), (split "," "") is (""), (split "aa" "aaa") is ("" "a"). sep "" gives (Cons s (Nil)). (join sep (split sep s)) is s for every s and sep. Its row has exn only because it uses chars; it never fails.
@@ -32,7 +32,7 @@ Width is counted in chars, not bytes: (pad-left 3 #\0 "é") is "00é". A string 
 Width is counted in chars, not bytes: (pad-right 3 #\. "é") is "é..". A string already at least width chars long is returned unchanged.
 
 == string.words
-The non-empty runs of non-is-space chars, in order: (words "  a\tb\n") is ("a" "b"). is-space chars: space \t \n \r VT FF.
+The non-empty runs of non-is-space chars, in order: (words "  a\tb\n") is ("a" "b"), (words "") is Nil. is-space chars: space \t \n \r VT FF; other Unicode spaces, such as U+00A0 (no-break space), are not separators.
 
 == string.trim-start
 s without its leading is-space chars (space \t \n \r VT FF); trim drops both ends.

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use alang_check::adequacy::{AdequacyConfig, adequacy};
 use alang_check::{CheckConfig, Evidence, Scope, Status, check};
+use alang_interp::{Config, EvalOutcome};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_mcp::{Worker, tools};
 use alang_store::{Bundle, Codebase, Item, Kind, Manifest};
@@ -478,9 +479,9 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     ),
     (
         "string.join",
-        "(internal.concat (intersperse sep parts)): no literal, condition or operator, and every \
-         variable or argument swap changes its type; the work is internal.concat and \
-         internal.pairs, mutated through join-is-model (LAW_TARGETS)",
+        "(internal.concat sep parts): no literal, condition or operator, and every variable or \
+         argument swap changes its type; the work is internal.concat and internal.pairs, \
+         mutated through join-is-model (LAW_TARGETS); pairs has its own spec too",
     ),
     (
         "string.trim-end",
@@ -609,23 +610,29 @@ fn image() -> Codebase {
     c
 }
 
-/// Evaluates `expr` under the default eval budget in a fresh std image with `defs` defined
-/// (none if empty), on the worker's stack, and returns the value's text (the shape of
-/// `std_net.rs`'s `image`/`value`; N5a A26). Panics unless the outcome is a value.
+/// Evaluates `expr` in `c` under `cfg` and returns the value's text (the shape of
+/// `std_net.rs`'s `value`; N5a A26). Panics unless the outcome is a value.
+fn eval_in(c: &Codebase, expr: &str, cfg: &Config) -> String {
+    match alang_interp::eval(c, expr, cfg)
+        .unwrap_or_else(|ds| panic!("{expr}: {ds:#?}"))
+        .outcome
+    {
+        EvalOutcome::Value(v) => v,
+        o => panic!("{expr}: {o:?}"),
+    }
+}
+
+/// `eval_in` under the default eval budget, in a fresh std image with `defs` defined (none if
+/// empty), on the worker's stack (N5a A26).
 fn eval_std(defs: &str, expr: &str) -> String {
     let (defs, expr) = (defs.to_string(), expr.to_string());
     big_stack(move || {
         let mut c = image();
         if !defs.is_empty() {
-            c.define(&defs).unwrap_or_else(|ds| panic!("{ds:#?}"));
+            c.define(&defs)
+                .unwrap_or_else(|ds| panic!("{defs}: {ds:#?}"));
         }
-        match alang_interp::eval(&c, &expr, &alang_interp::Config::default())
-            .unwrap_or_else(|ds| panic!("{expr}: {ds:#?}"))
-            .outcome
-        {
-            alang_interp::EvalOutcome::Value(v) => v,
-            o => panic!("{expr}: {o:?}"),
-        }
+        eval_in(&c, &expr, &Config::default())
     })
 }
 
@@ -965,15 +972,7 @@ fn std_maps_and_sets_are_opaque() {
 #[test]
 fn the_s7_examples_are_equal() {
     let c = image();
-    let run = |e: &str| -> String {
-        match alang_interp::eval(&c, e, &alang_interp::Config::default())
-            .unwrap_or_else(|d| panic!("{e}: {d:?}"))
-            .outcome
-        {
-            alang_interp::EvalOutcome::Value(v) => v,
-            o => panic!("{e}: {o:?}"),
-        }
-    };
+    let run = |e: &str| eval_in(&c, e, &Config::default());
     let l = |xs: &[&str]| {
         xs.iter()
             .rev()
@@ -1851,7 +1850,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // scheme-text?, parts, url-of, default-port, origin (with its spec), rfc-3986 and dial,
         // less internal.key;
         // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string extras and
-        // balanced join 34: 10 terms, 21 spec props, 2 laws and 1 assumption).
+        // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1860,7 +1859,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 973, 0, 1, 0),
+            (1, 976, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -1923,16 +1922,23 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
     drop(w);
 }
 
-/// `join` concatenates pairwise (N5a A7), so joining 10,000 one-char strings fits the default
-/// eval budget; the old right fold copied the growing tail at every step.
+/// `join` concatenates pairwise (N5a A7): joining 3,000 parts of 10,000 chars copies each byte
+/// about log2(3000) times, where the old right fold copied the growing tail once per part (about
+/// 45 GB here, past the default 5 s timeout). And it stays within the default step budget for
+/// 150,000 one-char parts, as the old fold did.
 #[test]
 fn join_is_not_quadratic() {
-    let start = std::time::Instant::now();
-    let v = eval_std(
-        "",
-        "(use std.list) (use std.string) \
-         (string-length (join \"\" (map (fn (_) \"a\") (range 0 10000))))",
-    );
-    eprintln!("join of 10,000 one-char strings: {:?}", start.elapsed());
-    assert_eq!(v, "10000");
+    let long = "(use std.list) (use std.string) \
+        (let ((s (repeat 10000 \"a\"))) (string-length (join \",\" (map (fn (_) s) (range 0 3000)))))";
+    let many = "(use std.list) (use std.string) \
+        (string-length (join \"\" (map (fn (_) \"a\") (range 0 150000))))";
+    let t_long = big_stack(move || {
+        let c = image();
+        let start = std::time::Instant::now();
+        assert_eq!(eval_in(&c, long, &Config::default()), "30002999");
+        start.elapsed()
+    });
+    eprintln!("join: 3,000 parts of 10,000 chars in {t_long:?} (eval only)");
+    // The step budget, not the time, is what binds here.
+    assert_eq!(eval_std("", many), "150000");
 }

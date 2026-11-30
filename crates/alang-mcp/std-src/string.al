@@ -103,15 +103,22 @@
 ; Model: the right fold join used to be.
 (def internal.join-model (fn (sep parts) (match parts ((Nil) "")
   ((Cons p r) (match r ((Nil) p) ((Cons _ _) (string-append p (string-append sep (internal.join-model sep r)))))))))
-; (a b c d e) -> (ab cd e): one level of a balanced concatenation.
-(def internal.pairs : (-> (List String) (! [] (List String))) (fn (xs) (match xs ((Nil) (Nil))
-  ((Cons a r) (match r ((Nil) xs) ((Cons b rest) (Cons (string-append a b) (internal.pairs rest))))))))
+; One level of a balanced join: (a b c d e) -> (a+sep+b c+sep+d e). Joined with sep, the
+; result is what xs joined with sep is.
+(spec internal.pairs : (-> String (List String) (! [] (List String)))
+  (prop half (fn (sep xs) (let ((n (length xs)) (m (length (internal.pairs sep xs))))
+    (if (eq (* 2 m) n) true (eq (- (* 2 m) 1) n)))))
+  (prop joins-alike (fn (sep xs) (eq (internal.join-model sep (internal.pairs sep xs)) (internal.join-model sep xs))))
+  (prop example (fn () (eq (internal.pairs "," (Cons "a" (Cons "b" (Cons "c" (Nil))))) (Cons "a,b" (Cons "c" (Nil)))))))
+(def internal.pairs : (-> String (List String) (! [] (List String))) (fn (sep xs) (match xs ((Nil) (Nil))
+  ((Cons a r) (match r ((Nil) xs) ((Cons b rest) (Cons (string-append a (string-append sep b)) (internal.pairs sep rest))))))))
 ; total: pairs maps a list of two or more strings to one of ceil(n/2) < n.
-(def internal.concat : (-> (List String) (! [div] String)) (fn (xs) (match xs ((Nil) "")
-  ((Cons a r) (match r ((Nil) a) ((Cons _ _) (internal.concat (internal.pairs xs))))))))
+(def internal.concat : (-> String (List String) (! [div] String)) (fn (sep xs) (match xs ((Nil) "")
+  ((Cons a r) (match r ((Nil) a) ((Cons _ _) (internal.concat sep (internal.pairs sep xs))))))))
 (assume-total internal.concat)
-; Pairwise, so each byte is copied about log2 (length parts) times, not once per later part.
-(def join : (-> String (List String) (! [] String)) (fn (sep parts) (internal.concat (intersperse sep parts))))
+; Pairwise, so each byte is copied about log2 (length parts) times, not once per later part;
+; each boundary between parts gets its sep once, at one level.
+(def join : (-> String (List String) (! [] String)) (fn (sep parts) (internal.concat sep parts)))
 ; join's work is in internal.concat and internal.pairs; the gate also mutates them under this
 ; law (LAW_TARGETS).
 (law join-is-model (fn (sep parts) (eq (join sep parts) (internal.join-model sep parts))))
@@ -374,7 +381,7 @@
 
 (spec contains : (-> String String (! [exn] Bool))
   (prop inside (fn (a n b) (contains n (string-append a (string-append n b)))))
-  (prop is-find (fn (s n) (eq (contains n s) (match (string-find n s) ((Some _) true) ((None) false)))))
+  (prop longer (fn (s c) (not (contains (string-append s (char->string c)) s))))
   (prop examples (fn () (if (contains "ll" "héllo") (if (contains "" "abc") (not (contains "abd" "abc")) false) false))))
 (def contains : (-> String String (! [exn] Bool)) (fn (needle s) (match (string-find needle s) ((Some _) true) ((None) false))))
 
@@ -384,7 +391,10 @@
   (prop prefix (fn (s xs c) (starts-with s (pad-right (length xs) c s))))
   (prop fill (fn (s xs c) (all (fn (d) (eq d c)) (drop (length (chars s)) (chars (pad-right (length xs) c s))))))
   (prop wide-enough (fn (s n c) (if (<= n (length (chars s))) (eq (pad-right n c s) s) true)))
-  (prop example (fn () (eq (pad-right 4 #\. "ab") "ab.."))))
+  (prop examples (fn () (if (eq (pad-right 4 #\. "ab") "ab..")
+                        (if (eq (pad-right 3 #\. "é") "é..")
+                            (eq (pad-right 2 #\. "abc") "abc")
+                            false) false))))
 ; (range n width) has width - n elements when n < width, none otherwise, and cannot overflow.
 (def pad-right : (-> Int Char String (! [exn] String)) (fn (width c s)
   (string-append s (from-chars (map (fn (_) c) (range (length (chars s)) width))))))
@@ -428,11 +438,12 @@
   (prop example (fn () (eq (trim-end " a b \n") " a b"))))
 (def trim-end : (-> String (! [exn] String)) (fn (s) (from-chars (reverse (internal.drop-spaces (reverse (chars s)))))))
 ; trim-start's and trim-end's walk is internal.drop-spaces; the gate also mutates it under this
-; law (LAW_TARGETS). t starts and ends with a char trim keeps.
+; law (LAW_TARGETS), as trim-start and trim-end themselves have nothing to mutate (NO_MUTANTS).
+; t starts and ends with a char trim keeps.
 (law trims-drop-only-spaces (fn (a s b) (let ((t (string-append (char->string (internal.solid a))
                                                  (string-append s (char->string (internal.solid b))))))
-  (if (eq (trim-start (string-append (internal.spaces) (string-append " " t))) t)
-      (if (eq (trim-end (string-append t (string-append " " (internal.spaces)))) t)
+  (if (eq (trim-start (string-append (internal.spaces) t)) t)
+      (if (eq (trim-end (string-append t (internal.spaces))) t)
           (if (eq (trim-start t) t) (eq (trim-end t) t) false)
           false)
       false))))

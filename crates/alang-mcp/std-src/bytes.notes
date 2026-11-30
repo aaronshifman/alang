@@ -1,0 +1,32 @@
+== bytes.internal.concat
+total: pairs maps a list of two or more to one of ceil(n/2) < n.
+
+== bytes.internal.map-strided
+total: count falls by one on every call and the recursion stops once count <= 0, so there are max(0, count) calls, whatever i and step are (i + step may wrap, but it never decides when to stop).
+
+== bytes.to-hex
+Lowercase hex, two digits per byte: (to-hex #x"00ff10") is "00ff10". To hex and back with from-hex costs about 130 eval steps a byte: 64 KiB takes about 8.6M of the default 10M.
+
+== bytes.from-hex
+The Bytes a hex string spells, upper or lower case: (from-hex "00FFab") is (Some #x"00ffab"). (None) for an odd length, whitespace or any char that is not a hex digit (non-ASCII chars included). (to-hex b) of the result is the input lowercased.
+
+== bytes.to-base64
+RFC 4648 §4 base64 (standard alphabet A-Z a-z 0-9 + /), padded with = to a multiple of 4 chars: (to-base64 #x"666f") is "Zm8=". To base64 and back with from-base64 costs about 120 eval steps a byte: 64 KiB takes about 7.8M of the default 10M.
+
+== bytes.from-base64
+Strict and canonical RFC 4648 §4 base64: the length must be a multiple of 4, every char in the standard alphabet, = only as the last one or two chars, and the bits after the last byte zero. So (to-base64 b) of the result is exactly the input, and each Bytes has one accepted text. No whitespace, line breaks, missing padding or URL-safe alphabet (- _); anything else is (None).
+
+== bytes.bytes-concat
+The parts appended in order. It concatenates pairwise, so it costs O(total length × log parts), not a copy of the result so far per part.
+
+== bytes.bytes-index-of
+(bytes-index-of needle b): the first offset at which needle occurs in b, or (None). An empty needle is at (Some 0). O(length b × length needle).
+
+== bytes.bytes-starts-with
+(bytes-starts-with prefix b): whether b begins with prefix. The empty prefix starts everything.
+
+== bytes.bytes-split-at
+(bytes-split-at i b) is (Pair (first i bytes) (the rest)), with i clamped to 0..=(bytes-length b): a negative i gives (Pair #x"" b) and one past the end (Pair b #x"").
+
+== bytes.bytes-eq-ct
+Whether a and b are equal, without exiting early: when the lengths agree it reads every byte of both and or-s together their differences (bit-xor), so the work does not depend on where they differ. Different lengths give false at once (the length is not hidden). Constant time is algorithmic only: the interpreter's and native code's timing are not audited. Use it to compare secrets such as MACs and tokens.

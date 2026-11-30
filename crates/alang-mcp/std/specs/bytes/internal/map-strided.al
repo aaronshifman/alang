@@ -1,0 +1,2 @@
+(namespace bytes.internal)
+(spec map-strided : (forall (a e) (-> (-> Int (! e a)) Int Int Int (! e (List a)))) (prop examples (fn () (if (eq (map-strided (fn (x) x) 5 3 2) (Cons 5 (Cons 7 (Cons 9 (Nil))))) (if (eq (map-strided (fn (x) x) 5 0 2) (Nil)) (eq (map-strided (fn (x) x) 5 -1 2) (Nil)) false) false))) (prop model (fn (i k s) (let ((count (- (bit-and k 15) 2)) (step (- (bit-and s 7) 3)) (f (fn (x) (+ (* 3 x) 1)))) (eq (map-strided f i count step) (map (fn (j) (f (+ i (* step j)))) (range 0 count)))))))

@@ -1,0 +1,2 @@
+(namespace bytes)
+(spec bytes-eq-ct : (-> Bytes Bytes (! [exn] Bool)) (prop examples (fn () (if (not (bytes-eq-ct #x"000001" #x"000000")) (if (not (bytes-eq-ct #x"0101" #x"0000")) (if (not (bytes-eq-ct #x"01" #x"0101")) (bytes-eq-ct #x"" #x"") false) false) false))) (prop is-eq (fn (a b) (eq (bytes-eq-ct a b) (eq a b)))) (prop one-byte-differs (fn (a b x) (let ((k (bit-and x 255)) (c (bytes-append a (bytes-append (byte 0) b)))) (eq (bytes-eq-ct c (bytes-append a (bytes-append (byte k) b))) (eq k 0))))) (prop reflexive (fn (a) (bytes-eq-ct a a))))

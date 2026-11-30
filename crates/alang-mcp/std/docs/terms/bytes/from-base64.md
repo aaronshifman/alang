@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @dce5f977f998c941839be40c1c32653acda067ada2d48758be9f9c8c134946d5.0
+Strict and canonical RFC 4648 §4 base64: the length must be a multiple of 4, every char in the standard alphabet, = only as the last one or two chars, and the bits after the last byte zero. So (to-base64 b) of the result is exactly the input, and each Bytes has one accepted text. No whitespace, line breaks, missing padding or URL-safe alphabet (- _); anything else is (None).

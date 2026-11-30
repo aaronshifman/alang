@@ -29,6 +29,8 @@ const CREATED: &str = "2026-11-25T00:00:00Z";
 /// note saying why the function terminates.
 const ASSUMPTIONS: &[&str] = &[
     "array.array-to-list",
+    "bytes.internal.concat",
+    "bytes.internal.map-strided",
     "http.internal.index-from",
     "http.internal.run",
     "int.gcd",
@@ -108,6 +110,25 @@ const DIVERGENT: &[(&str, &str)] = &[
 /// Mutants allowed to survive (plan A14): (subject relative to `lib.std.`, mutant path,
 /// diff as adequacy prints it, reason).
 const SURVIVORS: &[(&str, &str, &str, &str)] = &[
+    (
+        "bytes.bytes-eq-ct",
+        "lib.std.bytes.bytes-eq-ct/body/fn-body/let-body/then/arg[0]/arg[0]/fn-body",
+        "- (bit-or d (bit-xor (bytes-get i a) (bytes-get i b)))\n+ (bit-or (bit-xor (bytes-get i a) (bytes-get i b)) d)",
+        "equivalent: bit-or is commutative",
+    ),
+    (
+        "bytes.bytes-eq-ct",
+        "lib.std.bytes.bytes-eq-ct/body/fn-body/let-body/then/arg[0]/arg[0]/fn-body/arg[1]",
+        "- (bit-xor (bytes-get i a) (bytes-get i b))\n+ (bit-xor (bytes-get i b) (bytes-get i a))",
+        "equivalent: bit-xor is commutative",
+    ),
+    (
+        "bytes.bytes-split-at",
+        "lib.std.bytes.bytes-split-at/body/fn-body/let-body/bind[0]",
+        "- (lib.std.int.clamp 0 n i)\n+ (lib.std.int.clamp 0 i n)",
+        "equivalent: clamp lo hi x is (max lo (min x hi)) and min is commutative, so both are \
+         (max 0 (min i n))",
+    ),
     (
         "float.approx-eq",
         "lib.std.float.approx-eq/body/fn-body/else/then/bind[0]/arg[0]",
@@ -311,6 +332,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
 /// behaviour, say) is mutated under both, and a mutant survives when some run left it alive and
 /// no run killed it.
 const LAW_TARGETS: &[(&str, &str)] = &[
+    ("bytes.concat-is-fold", "bytes.internal.concat"),
+    ("bytes.concat-is-fold", "bytes.internal.pairs"),
     (
         "http.internal.parser-examples-hold",
         "http.internal.chunk-size",
@@ -419,6 +442,11 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "array.array-map",
         "array-from-list of a map over array-to-list: no literal, condition or operator, and \
          every variable or argument swap changes its type; all three have specs",
+    ),
+    (
+        "bytes.bytes-concat",
+        "(internal.concat bs): nothing to mutate; the algorithm is internal.concat and \
+         internal.pairs, mutated through concat-is-fold (LAW_TARGETS)",
     ),
     (
         "list.dedup",
@@ -1345,7 +1373,7 @@ fn small_domains_are_exhaustive() {
             .into_iter()
             .map(|i| (i.name, i.type_text))
             .collect();
-        for m in ["char", "int", "float"] {
+        for m in ["char", "int", "float", "bytes"] {
             let prefix = format!("lib.std.{m}.");
             let of: Vec<String> = spec_targets(&c)
                 .into_iter()
@@ -1653,6 +1681,10 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("array.array-map", "already compliant", "f a"),
     ("array.array-fold", "already compliant", "f init a"),
     ("array.array-fill", "subject-last", "x a"),
+    ("bytes.bytes-index-of", "subject-last", "needle b"),
+    ("bytes.bytes-starts-with", "subject-last", "prefix b"),
+    ("bytes.bytes-split-at", "subject-last", "i b"),
+    ("bytes.bytes-eq-ct", "exempt", "a b"),
     ("float.approx-eq", "already compliant", "rel abs x y"),
     ("float.float-clamp", "subject-last", "lo hi x"),
     ("float.lerp", "already compliant", "a b t"),
@@ -1983,7 +2015,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // less internal.key;
         // N5a's list extras add 51: 17 terms, 28 spec props and 6 laws; its string extras and
         // balanced join 37: 10 terms, 24 spec props, 2 laws and 1 assumption; std.float 73: 15
-        // terms and 58 spec props).
+        // terms and 58 spec props; std.bytes 77: 26 terms, 48 spec props, 1 law and 2
+        // assumptions).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1992,7 +2025,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1049, 0, 1, 0),
+            (1, 1126, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -2074,4 +2107,29 @@ fn join_is_not_quadratic() {
     eprintln!("join: 3,000 parts of 10,000 chars in {t_long:?} (eval only)");
     // The step budget, not the time, is what binds here.
     assert_eq!(eval_std("", many), "150000");
+}
+
+/// std.bytes' encoders are not step-heavy (N5a Task 5): 64 KiB goes through to-hex then
+/// from-hex, and through to-base64 then from-base64, each round trip in one eval under the
+/// default eval budget (about 8.6M and 7.8M steps). The plan's first shape (map and fold over
+/// range, an Option accumulator, hex digits decoded by comparison chains) took about 14.7M steps
+/// for hex and 10.9M for base64. Output built by prepending (a fold-right of string-append or
+/// bytes-append) is not caught here: the interpreter's appends are cheap enough at this size.
+#[test]
+fn bytes_encodings_handle_64_kib() {
+    let table: String = (0..=255u8).map(|b| format!("{b:02x}")).collect();
+    for (enc, dec) in [("to-hex", "from-hex"), ("to-base64", "from-base64")] {
+        let expr = format!(
+            "(use std.list) (use std.bytes) \
+             (let ((b (bytes-concat (map (fn (_) #x\"{table}\") (range 0 256))))) \
+               (if (eq (bytes-length b) 65536) (eq ({dec} ({enc} b)) (Some b)) false))"
+        );
+        let t = big_stack(move || {
+            let c = image();
+            let start = std::time::Instant::now();
+            assert_eq!(eval_in(&c, &expr, &Config::default()), "true", "{expr}");
+            start.elapsed()
+        });
+        eprintln!("bytes: 64 KiB through {enc} then {dec} in {t:?} (eval only)");
+    }
 }

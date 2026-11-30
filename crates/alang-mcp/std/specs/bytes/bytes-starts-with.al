@@ -1,0 +1,2 @@
+(namespace bytes)
+(spec bytes-starts-with : (-> Bytes Bytes (! [exn] Bool)) (prop examples (fn () (if (bytes-starts-with #x"" #x"01") (if (not (bytes-starts-with #x"0102" #x"01")) (not (bytes-starts-with #x"02" #x"0102")) false) false))) (prop model (fn (b p) (eq (bytes-starts-with p b) (if (<= (bytes-length p) (bytes-length b)) (eq (bytes-slice 0 (bytes-length p) b) p) false)))) (prop prefix (fn (p b) (bytes-starts-with p (bytes-append p b)))))

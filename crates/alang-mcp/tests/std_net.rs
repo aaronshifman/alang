@@ -529,3 +529,290 @@ fn plain_and_tls_streams_agree() {
         assert_eq!(p, want, "seed {seed}");
     }
 }
+
+// ---------------------------------------------------------------- std.http over https (Task 9)
+
+/// One HTTP request read off `s` (TLS or plain): its head without the empty line, and its body
+/// by Content-Length. None at EOF or an error before a whole request.
+fn read_request(s: &mut impl Read) -> Option<(String, Vec<u8>)> {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match s.read(&mut b) {
+            Ok(1) => head.push(b[0]),
+            _ => return None,
+        }
+    }
+    let head = String::from_utf8(head[..head.len() - 4].to_vec()).unwrap();
+    let n = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let mut body = vec![0; n];
+    s.read_exact(&mut body).ok()?;
+    Some((head, body))
+}
+
+/// Answers every request on the connection with `answer(head)`, until EOF; each head goes to
+/// `seen`.
+fn answering<S: Read + Write>(
+    s: &mut S,
+    seen: &std::sync::Mutex<Vec<String>>,
+    answer: &(impl Fn(&str) -> Vec<u8> + ?Sized),
+) {
+    while let Some((head, _)) = read_request(s) {
+        seen.lock().unwrap().push(head.clone());
+        if s.write_all(&answer(&head)).and_then(|_| s.flush()).is_err() {
+            return;
+        }
+    }
+}
+
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// An HTTP-over-TLS server with `leaf`, answering each request with `answer(head)`.
+fn https_server(
+    leaf: &Leaf,
+    answer: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+) -> (alang_tls_testkit::Server, Seen) {
+    let seen: Seen = Default::default();
+    let s2 = seen.clone();
+    let srv = serve_with(leaf, move |_, s| answering(s, &s2, &answer));
+    (srv, seen)
+}
+
+/// A plain HTTP server, answering each request with `answer(head)`.
+fn http_server(
+    answer: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+) -> (alang_tls_testkit::Server, Seen) {
+    let seen: Seen = Default::default();
+    let s2 = seen.clone();
+    let srv = serve_raw(move |_, s| answering(s, &s2, &answer));
+    (srv, seen)
+}
+
+fn ok_text(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// `t.ca` (the test CA's PEM as extra-ca), `(t.cl)` (a client trusting it) and `(t.brief r)`:
+/// a request's result as (Ok (Pair status body-text)) or (Err e).
+fn https_defs(ca: &Ca) -> String {
+    format!(
+        "(namespace t) (use std.http)
+         (def ca (Some (string->bytes \"{}\")))
+         (def cl (fn () (client-with ca 5 1000000 4)))
+         (def brief (fn (r) (match r
+           ((Ok (HttpResponse code _ _ body)) (match (bytes->string body)
+             ((Some s) (Ok (Pair code s)))
+             ((None) (Ok (Pair code \"?\")))))
+           ((Err e) (Err e)))))",
+        ca.pem_literal()
+    )
+}
+
+fn conns(s: &alang_tls_testkit::Server) -> usize {
+    s.conns.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A chunked response with trailers, over https: dechunked as over http.
+#[test]
+fn https_get_dechunks_a_body_with_trailers() {
+    let ca = Ca::new("alang test CA");
+    let (srv, seen) = https_server(&good_leaf(&ca), |_| {
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\nT: 1\r\n\r\n"
+            .to_vec()
+    });
+    let c = image(&https_defs(&ca));
+    let src = format!(
+        "(use std.http) (t.brief (get \"https://localhost:{}/a?b\" (t.cl)))",
+        srv.port
+    );
+    assert_eq!(value(&c, &src, 0), "(Ok (Pair 200 \"abcde\"))");
+    let heads = seen.lock().unwrap().clone();
+    assert!(heads[0].starts_with("GET /a?b HTTP/1.1\r\n"), "{heads:?}");
+    // Not the default port, so the Host header carries it.
+    assert!(
+        heads[0].contains(&format!("\r\nHost: localhost:{}\r\n", srv.port)),
+        "{heads:?}"
+    );
+}
+
+/// Keep-alive over https: two gets share one TLS connection; with Connection: close, two.
+#[test]
+fn https_keep_alive_reuses_a_tls_connection() {
+    let ca = Ca::new("alang test CA");
+    let c = image(&https_defs(&ca));
+    for (answer, want) in [
+        (&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"[..], 1),
+        (
+            &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"[..],
+            2,
+        ),
+    ] {
+        let (srv, _) = https_server(&good_leaf(&ca), move |_| answer.to_vec());
+        let src = format!(
+            "(use std.http)
+             (let ((cl (t.cl)) (u \"https://localhost:{}/\"))
+               (let ((a (t.brief (get u cl)))) (Pair a (t.brief (get u cl)))))",
+            srv.port
+        );
+        assert_eq!(
+            value(&c, &src, 0),
+            "(Pair (Ok (Pair 200 \"ok\")) (Ok (Pair 200 \"ok\")))"
+        );
+        assert_eq!(conns(&srv), want);
+    }
+}
+
+/// The pool is keyed by origin: an http and an https server on 127.0.0.1 (two ports, one
+/// plain and one TLS) each keep their own connection across interleaved requests.
+#[test]
+fn the_pool_is_keyed_by_scheme_host_and_port() {
+    let ca = Ca::new("alang test CA");
+    let (tls, _) = https_server(&good_leaf(&ca), |_| ok_text("s"));
+    let (plain, _) = http_server(|_| ok_text("p"));
+    let c = image(&https_defs(&ca));
+    let src = format!(
+        "(use std.http) (use std.list)
+         (let ((cl (t.cl)))
+           (map (fn (u) (t.brief (get u cl)))
+             (Cons \"http://127.0.0.1:{p}/\" (Cons \"https://127.0.0.1:{s}/\"
+             (Cons \"http://127.0.0.1:{p}/x\" (Cons \"https://127.0.0.1:{s}/y\" (Nil)))))))",
+        p = plain.port,
+        s = tls.port
+    );
+    assert_eq!(
+        value(&c, &src, 0),
+        "(Cons (Ok (Pair 200 \"p\")) (Cons (Ok (Pair 200 \"s\")) \
+         (Cons (Ok (Pair 200 \"p\")) (Cons (Ok (Pair 200 \"s\")) (Nil)))))"
+    );
+    assert_eq!((conns(&plain), conns(&tls)), (1, 1));
+}
+
+/// An https response redirecting to http is refused: the http server is never contacted.
+#[test]
+fn an_https_to_http_redirect_is_insecure() {
+    let ca = Ca::new("alang test CA");
+    let (plain, _) = http_server(|_| ok_text("p"));
+    let loc = format!("http://127.0.0.1:{}/", plain.port);
+    let (tls, _) = https_server(&good_leaf(&ca), move |_| {
+        format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+    });
+    let c = image(&https_defs(&ca));
+    let src = format!(
+        "(use std.http) (t.brief (get \"https://localhost:{}/\" (t.cl)))",
+        tls.port
+    );
+    assert_eq!(value(&c, &src, 0), "(Err (InsecureRedirect))");
+    assert_eq!((conns(&tls), conns(&plain)), (1, 0));
+}
+
+/// http to https is followed; the scheme change makes it another origin, so credentials are
+/// dropped even on the same host.
+#[test]
+fn an_http_to_https_redirect_is_followed_without_credentials() {
+    let ca = Ca::new("alang test CA");
+    let (tls, seen) = https_server(&good_leaf(&ca), |_| ok_text("secure"));
+    let loc = format!("https://localhost:{}/x", tls.port);
+    let (plain, plain_seen) = http_server(move |_| {
+        format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n")
+            .into_bytes()
+    });
+    let c = image(&https_defs(&ca));
+    let src = format!(
+        "(use std.http)
+         (t.brief (request (HttpRequest \"GET\" (HttpUrl \"localhost\" {} \"/\" \"\")
+                             (Cons (Pair \"Authorization\" \"Basic x\") (Cons (Pair \"X\" \"1\") (Nil))) #x\"\")
+                           (t.cl)))",
+        plain.port
+    );
+    assert_eq!(value(&c, &src, 0), "(Ok (Pair 200 \"secure\"))");
+    let first = plain_seen.lock().unwrap()[0].clone();
+    assert!(first.contains("\r\nAuthorization: Basic x"), "{first}");
+    let heads = seen.lock().unwrap().clone();
+    assert!(heads[0].starts_with("GET /x HTTP/1.1\r\n"), "{heads:?}");
+    assert!(heads[0].contains("\r\nX: 1"), "{heads:?}");
+    assert!(!heads[0].contains("Authorization"), "{heads:?}");
+}
+
+/// Verification failures are (Tls e): no extra-ca (client-new trusts the OS store only), a
+/// certificate for another name, and an https URL served by a plain HTTP server. A TCP failure
+/// is (Net e), as for http.
+#[test]
+fn https_verification_failures_are_tls_errors() {
+    let ca = Ca::new("alang test CA");
+    let (good, _) = https_server(&good_leaf(&ca), |_| ok_text("s"));
+    let (named, _) = https_server(&ca.leaf(&["localhost"], Validity::Good), |_| ok_text("s"));
+    let plain = alang_tls_testkit::plain();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = l.local_addr().unwrap().port();
+    drop(l);
+    let c = image(&https_defs(&ca));
+    let get = |url: String, client: &str| {
+        value(
+            &c,
+            &format!("(use std.http) (t.brief (get \"{url}\" {client}))"),
+            0,
+        )
+    };
+    assert_eq!(
+        get(
+            format!("https://localhost:{}/", good.port),
+            "(client-new unit)"
+        ),
+        "(Err (Tls (UntrustedRoot)))"
+    );
+    let v = get(format!("https://127.0.0.1:{}/", named.port), "(t.cl)");
+    assert!(v.starts_with("(Err (Tls (NameMismatch \""), "{v}");
+    let v = get(format!("https://localhost:{}/", plain.port), "(t.cl)");
+    assert!(v.starts_with("(Err (Tls (Handshake \""), "{v}");
+    assert_eq!(
+        get(format!("https://127.0.0.1:{closed}/"), "(t.cl)"),
+        "(Err (Net (Refused)))"
+    );
+}
+
+/// The stale-connection retry applies to https: the server closes the pooled TLS connection
+/// (with close_notify) after the first response; the second get is sent again on a new one.
+#[test]
+fn a_stale_pooled_tls_connection_is_retried_for_get() {
+    let ca = Ca::new("alang test CA");
+    let srv = serve_with(&good_leaf(&ca), |i, s| {
+        if read_request(s).is_none() {
+            return;
+        }
+        let body = if i == 0 { "one" } else { "two" };
+        if s.write_all(&ok_text(body)).and_then(|_| s.flush()).is_err() {
+            return;
+        }
+        if i == 0 {
+            s.conn.send_close_notify();
+            let _ = s.flush();
+            let _ = s.sock.shutdown(std::net::Shutdown::Write);
+            let _ = how_it_ended(s);
+        } else {
+            while read_request(s).is_some() {}
+        }
+    });
+    let c = image(&https_defs(&ca));
+    let src = format!(
+        "(use std.http)
+         (let ((cl (t.cl)) (u \"https://localhost:{}/\"))
+           (let ((a (t.brief (get u cl))) (w (sleep 200))) (Pair a (t.brief (get u cl)))))",
+        srv.port
+    );
+    assert_eq!(
+        value(&c, &src, 0),
+        "(Pair (Ok (Pair 200 \"one\")) (Ok (Pair 200 \"two\")))"
+    );
+    assert_eq!(conns(&srv), 2);
+}

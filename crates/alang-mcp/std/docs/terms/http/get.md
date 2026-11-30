@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @56c53d2d59b0d186ba354c6e487afa8f1bc816f0ed456b2fb4ed462ef56e9045.0
-io-shell: url-parse, then request with (HttpRequest "GET" url (Nil) #x""): tcp-connect, tcp-write, tcp-read and tcp-close as request uses them. A URL url-parse refuses is its error ((Err (BadUrl)), or (Err (UnsupportedScheme)) for https), before anything is sent. Everything else (pooling, the retry, redirects, errors, div) is request's.
+## #1 2026-11-25T00:00:00Z @4bf51df70d316815b619a7426a15887fa042c703d696eb2fa4f95dbf0aaec563.0
+io-shell: url-parse, then request with (HttpRequest "GET" url (Nil) #x""): tcp-connect, tls-connect, stream-write, stream-read and stream-close as request uses them. (get "https://…" client) fetches over TLS. A URL url-parse refuses is its error ((Err (BadUrl)), or (Err (UnsupportedScheme)) for a scheme other than http and https), before anything is sent. Everything else (pooling, the retry, redirects, errors, div) is request's.

@@ -1,2 +1,2 @@
 (namespace http)
-(def url-show : (-> Url (! [exn] String)) (fn (u) (match u ((HttpUrl h p path q) (string-append "http://" (string-append (host-port h p) (target path q)))))))
+(def url-show : (-> Url (! [exn] String)) (fn (u) (parts u (fn (s h p path q) (string-append s (string-append "://" (string-append (host-port h p (default-port s)) (target path q))))))))

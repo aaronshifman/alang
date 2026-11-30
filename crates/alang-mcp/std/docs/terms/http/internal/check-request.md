@@ -1,4 +1,4 @@
-## #1 2026-11-25T00:00:00Z @80d76bc84f0f8cbf54574f20285b071a39e30ce531260f477443d05f6eef0b50.0
+## #1 2026-11-25T00:00:00Z @dd82e9a240381e486ea5426187c98d292e9ce7313beaca70f5c131a80eb68374.0
 None when the request may be sent as print-request prints it, else (Some reason):
 - its method and every header name are RFC 9110 tokens (one or more of the ASCII letters and digits and !#$%&'*+-.^_`|~);
 - the url's host and port read back through addr-parse (host chars as std.net allows them, port 0..=65535), and its path and query hold no control byte, space or DEL;

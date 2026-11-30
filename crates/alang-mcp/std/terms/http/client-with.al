@@ -1,2 +1,2 @@
 (namespace http)
-(def client-with : (-> Int Int Int (! [async] Client)) (fn (redirects body per-host) (HttpClient redirects body per-host (mutex (Nil)))))
+(def client-with : (-> (Option Bytes) Int Int Int (! [async] Client)) (fn (extra-ca redirects body per-host) (HttpClient extra-ca redirects body per-host (mutex (Nil)))))

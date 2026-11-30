@@ -298,9 +298,9 @@ fn a_redirect_may_change_host() {
 }
 
 #[test]
-fn an_https_location_is_unsupported() {
+fn an_ftp_location_is_unsupported() {
     let c = image();
-    let (srv, seen) = redirector(301, "https://127.0.0.1/".into());
+    let (srv, seen) = redirector(301, "ftp://127.0.0.1/".into());
     let src = status_body(
         "(client-new unit)",
         &format!("(get \"{}\" cl)", srv.url("/start")),
@@ -333,7 +333,7 @@ fn a_redirect_loop_ends_after_max_redirects() {
     assert_eq!(srv.conns(), 1);
     // With max-redirects 0, the first redirect response is the error.
     let none = status_body(
-        "(client-with 0 100 4)",
+        "(client-with (None) 0 100 4)",
         &format!("(get \"{}\" cl)", srv.url("/a")),
     );
     assert_eq!(value(&c, &none), "(Left (TooManyRedirects))");
@@ -420,7 +420,7 @@ fn a_pool_of_zero_keeps_nothing() {
     assert_eq!(
         two_gets(
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
-            "(client-with 5 100 0)"
+            "(client-with (None) 5 100 0)"
         ),
         2
     );
@@ -489,12 +489,12 @@ fn a_body_over_max_body_is_too_large() {
     let c = image();
     let srv = server(each_request(|_, _| ok("01234567890123456789")));
     let src = status_body(
-        "(client-with 5 10 4)",
+        "(client-with (None) 5 10 4)",
         &format!("(get \"{}\" cl)", srv.url("/")),
     );
     assert_eq!(value(&c, &src), "(Left (TooLarge))");
     let fits = status_body(
-        "(client-with 5 20 4)",
+        "(client-with (None) 5 20 4)",
         &format!("(get \"{}\" cl)", srv.url("/")),
     );
     assert!(value(&c, &fits).starts_with("(Right (Pair 200 "));
@@ -627,8 +627,10 @@ fn injected_requests_are_refused_before_sending() {
 fn a_bad_url_is_refused_before_sending() {
     let c = image();
     for (url, err) in [
-        ("https://127.0.0.1/", "(UnsupportedScheme)"),
-        ("ftp://127.0.0.1/", "(BadUrl)"),
+        ("ftp://127.0.0.1/", "(UnsupportedScheme)"),
+        ("mailto:a@127.0.0.1", "(UnsupportedScheme)"),
+        ("https:/127.0.0.1/", "(BadUrl)"),
+        ("127.0.0.1/", "(BadUrl)"),
         ("http://127.0.0.1/a b", "(BadUrl)"),
     ] {
         let src = status_body("(client-new unit)", &format!("(get \"{url}\" cl)"));
@@ -653,7 +655,7 @@ fn tasks_can_share_a_client() {
          (let ((cl (client-new unit)))
            (let ((rs (par-map 3 (fn (i) (match (get \"{u}\" cl) ((Ok (HttpResponse s _ _ _)) s) ((Err _) 0)))
                               (Cons 1 (Cons 2 (Cons 3 (Nil)))))))
-             (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex (fn (xs) (Pair xs (length xs))) m))))))",
+             (match cl ((HttpClient _ _ _ _ m) (Pair rs (with-mutex (fn (xs) (Pair xs (length xs))) m))))))",
         u = srv.url("/")
     );
     let v = value(&c, &src);
@@ -740,11 +742,11 @@ fn tasks_share_a_warmed_pool() {
     }));
     let src = format!(
         "(use std.http) (use std.list) (use std.task)
-         (let ((cl (client-with 5 1000 2)))
+         (let ((cl (client-with (None) 5 1000 2)))
            (let ((a (get \"{u}\" cl)) (b (get \"{u}\" cl)))
              (let ((rs (par-map 4 (fn (i) (match (get \"{u}\" cl) ((Ok (HttpResponse s _ _ _)) (show s)) ((Err e) (show e))))
                                 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Nil))))))))
-               (match cl ((HttpClient _ _ _ m) (Pair rs (with-mutex (fn (xs) (Pair xs (length xs))) m)))))))",
+               (match cl ((HttpClient _ _ _ _ m) (Pair rs (with-mutex (fn (xs) (Pair xs (length xs))) m)))))))",
         u = srv.url("/")
     );
     let v = value(&c, &src);

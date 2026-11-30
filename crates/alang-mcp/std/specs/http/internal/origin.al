@@ -1,0 +1,2 @@
+(namespace http.internal)
+(spec origin : (-> Url (! [exn] String)) (prop examples (fn () (all (fn (p) (match p ((Pair u s) (eq (origin u) s)))) (Cons (Pair (HttpUrl "h" 80 "/a" "q") "http://h:80") (Cons (Pair (HttpsUrl "h" 443 "/" "") "https://h:443") (Cons (Pair (HttpsUrl "h" 80 "/" "") "https://h:80") (Cons (Pair (HttpUrl "::1" 443 "/" "") "http://[::1]:443") (Cons (Pair (HttpsUrl "H" 8443 "/" "") "https://H:8443") (Nil))))))))))

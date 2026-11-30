@@ -137,7 +137,7 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "http.internal.parse-absolute",
-        "lib.std.http.internal.parse-absolute/body/fn-body/arm[1]/rhs/let-body/else/then/let-body/scrutinee/arg[0]/then/arg[2]",
+        "lib.std.http.internal.parse-absolute/body/fn-body/arm[1]/rhs/then/let-body/then/then/let-body/let-body/scrutinee/arg[0]/then/arg[2]",
         "- a\n+ rest",
         "equivalent: a is a prefix of rest (the bytes before the first / or ?), so the substring \
          of rest that drops a's final ':' is the same as a's",
@@ -279,12 +279,17 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.parser-agrees", "http.internal.sized"),
     ("http.internal.parser-agrees", "http.internal.step"),
     ("http.internal.url-examples", "http.internal.authority"),
+    ("http.internal.url-examples", "http.internal.default-port"),
     ("http.internal.url-examples", "http.internal.has-scheme"),
     ("http.internal.url-examples", "http.internal.remove-dots"),
     ("http.internal.url-examples", "http.internal.host-port"),
     ("http.internal.url-examples", "http.internal.make-url"),
+    ("http.internal.url-examples", "http.internal.normalized"),
     ("http.internal.url-examples", "http.internal.parse-absolute"),
+    ("http.internal.url-examples", "http.internal.parts"),
+    ("http.internal.url-examples", "http.internal.resolve-from"),
     ("http.internal.url-examples", "http.internal.target"),
+    ("http.internal.url-examples", "http.internal.url-of"),
     ("http.internal.urls-agree", "http.internal.authority"),
     ("http.internal.urls-agree", "http.internal.has-scheme"),
     ("http.internal.urls-agree", "http.internal.host-port"),
@@ -378,7 +383,7 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     ),
     (
         "net.reader",
-        "(NetReader c (ref #x\"\")): an empty Bytes literal has no mutants and no variable or \
+        "(NetReader s (ref #x\"\")): an empty Bytes literal has no mutants and no variable or \
          argument swap type-checks",
     ),
     (
@@ -1415,7 +1420,11 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("fs.io-error-message", "already compliant", "p e"),
     ("fs.write-lines", "subject-last", "xs p"),
     ("fs.append-lines", "subject-last", "xs p"),
-    ("http.client-with", "no subject", "redirects body per-host"),
+    (
+        "http.client-with",
+        "no subject",
+        "extra-ca redirects body per-host",
+    ),
     ("http.get", "subject-last", "s cl"),
     ("http.header-get", "subject-last", "name hs"),
     ("http.parse-response", "subject-last", "chunk p"),
@@ -1656,7 +1665,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         assert_eq!(u, dry);
         // The counts as a real run reports them (std 0.3.0 adds std.net and std.http; 0.5.0
         // adds std.map's internal walks to-list, keys and values, and the walks-agree law; N6
-        // adds std.net's Stream, stream-read, stream-write, stream-close and tls-connect-within).
+        // adds std.net's Stream, stream-read, stream-write, stream-close and tls-connect-within,
+        // and std.http's internal scheme (with its spec), parts, url-of, default-port, origin
+        // (with its spec), rfc-3986 and dial, less internal.key).
         assert_eq!(
             (
                 u.changed.len(),
@@ -1665,7 +1676,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 877, 0, 1, 0),
+            (1, 885, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.6.0");

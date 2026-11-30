@@ -1,2 +1,2 @@
 (namespace http)
-(data Client (HttpClient Int Int Int (Mutex (List (Pair String Conn)))))
+(data Client (HttpClient (Option Bytes) Int Int Int (Mutex (List (Pair String Stream)))))

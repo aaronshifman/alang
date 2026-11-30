@@ -39,8 +39,63 @@ fn list(items: &[String]) -> String {
         .fold("(Nil)".to_string(), |acc, x| format!("(Cons {x} {acc})"))
 }
 
+/// A temporary directory, removed when dropped (also when an assert fails).
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        let d = std::env::temp_dir().join(format!(
+            "alang-std-native-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        TempDir(d)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// About `WINDOW` bytes of `out` on each side of byte `at`, lossily decoded.
+fn window(out: &[u8], at: usize) -> String {
+    const WINDOW: usize = 100;
+    let lo = at.saturating_sub(WINDOW);
+    let hi = (at + WINDOW).min(out.len());
+    String::from_utf8_lossy(&out[lo.min(hi)..hi]).into_owned()
+}
+
+/// Panics with where `native` and `interp` first differ (a byte offset, its line, and a window
+/// around it in each), when they differ at all.
+fn assert_same(name: &str, native: &[u8], interp: &[u8]) {
+    if native == interp {
+        return;
+    }
+    let at = native
+        .iter()
+        .zip(interp)
+        .position(|(a, b)| a != b)
+        .unwrap_or(native.len().min(interp.len()));
+    let line = interp[..at.min(interp.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1;
+    panic!(
+        "{name}: outputs differ at byte {at} (line {line}; native {} bytes, interpreter {}):\n  \
+         native: {:?}\n  interp: {:?}",
+        native.len(),
+        interp.len(),
+        window(native, at),
+        window(interp, at)
+    );
+}
+
 /// Runs `(t.main unit)` in both backends and asserts the same stdout, exit 0 and no stderr.
-/// Returns the output, or `None` when clang is missing.
+/// Returns the output, or `None` (with a warning) when clang is missing.
 fn same_output(name: &str, src: &str) -> Option<String> {
     if alang_llvm::find_clang().is_none() {
         eprintln!("warning: clang not found; skipping {name}");
@@ -59,18 +114,13 @@ fn same_output(name: &str, src: &str) -> Option<String> {
         };
         eval(&c, "(t.main unit)", &cfg).unwrap_or_else(|ds| panic!("{ds:#?}"))
     });
-    assert_eq!(interp.outcome, EvalOutcome::Value("unit".into()));
-    assert_eq!(interp.stderr, "");
+    assert_eq!(interp.outcome, EvalOutcome::Value("unit".into()), "{name}");
+    assert_eq!(interp.stderr, "", "{name}: interpreter stderr");
     let interp_time = started.elapsed();
 
     let started = Instant::now();
-    let dir = std::env::temp_dir().join(format!(
-        "alang-std-native-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let out = dir.join("prog");
+    let dir = TempDir::new();
+    let out = dir.0.join("prog");
     alang_llvm::build(&image(src), "t.main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
     let build_time = started.elapsed();
     let started = Instant::now();
@@ -79,30 +129,30 @@ fn same_output(name: &str, src: &str) -> Option<String> {
         .output()
         .unwrap();
     let run_time = started.elapsed();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
     eprintln!(
         "{name}: interpreter {interp_time:?}, native build {build_time:?}, native run {run_time:?}, {} bytes",
         o.stdout.len()
     );
-    assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{name}: stderr");
-    assert_eq!(o.status.code(), Some(0), "{name}: exit status");
-    let native = String::from_utf8(o.stdout).expect("native stdout is UTF-8");
-    if native != interp.stdout {
-        let (n, i): (Vec<_>, Vec<_>) = (native.lines().collect(), interp.stdout.lines().collect());
-        let at = n
+    let native = String::from_utf8_lossy(&o.stdout).into_owned();
+    // On a crash or a stray message: where native output stopped, against the interpreter's.
+    let lines: Vec<&str> = native.lines().collect();
+    let ctx = format!(
+        "{name}: native printed {} lines (interpreter {}), ending with:\n{}",
+        lines.len(),
+        interp.stdout.lines().count(),
+        lines[lines.len().saturating_sub(5)..]
             .iter()
-            .zip(&i)
-            .position(|(a, b)| a != b)
-            .unwrap_or(n.len().min(i.len()));
-        panic!(
-            "{name}: outputs differ at line {} (native {} lines, interpreter {}):\n  native: {:?}\n  interp: {:?}",
-            at + 1,
-            n.len(),
-            i.len(),
-            n.get(at),
-            i.get(at)
-        );
-    }
+            .map(|l| format!("  {:?}\n", l.chars().take(200).collect::<String>()))
+            .collect::<String>()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "",
+        "native stderr; {ctx}"
+    );
+    assert_eq!(o.status.code(), Some(0), "native exit status; {ctx}");
+    assert_same(name, &o.stdout, interp.stdout.as_bytes());
     Some(native)
 }
 
@@ -170,6 +220,17 @@ fn std_random_matches_natively() {
     };
     assert!(out.contains("\n-3770609173976601753\n"), "{out}");
     assert!(out.contains("(random-from-seed 42)"), "{out}");
+    // Queue and Heap show their canonical forms natively too (L1).
+    assert!(
+        out.contains(
+            "\n(queue-from-list (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Cons 9 (Nil))))))))\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n(heap-from-list (Cons 1 (Cons 1 (Cons 3 (Cons 5 (Nil))))))\n"),
+        "{out}"
+    );
 }
 
 /// Task 10's documents (json.al's `internal.corpus`, `number-cases`, `string-cases`,
@@ -343,10 +404,13 @@ const BUILT_DOCS: &[&str] = &[
 
 #[test]
 fn std_json_matches_natively() {
+    // Each document is paired with its index, which its report's first line names.
     let docs: Vec<String> = DOCS
         .iter()
         .map(|d| format!("\"{d}\""))
         .chain(BUILT_DOCS.iter().map(|d| d.to_string()))
+        .enumerate()
+        .map(|(i, d)| format!("(Pair {i} {d})"))
         .collect();
     let floats = [
         "0.1",
@@ -366,9 +430,10 @@ fn std_json_matches_natively() {
 {SAY}
 (def codes (fn (cs) (from-chars (map int->char cs))))
 (def nested (fn (d open mid close) (string-append (repeat d open) (string-append mid (repeat d close)))))
-(def report (fn (d) (let ((r (json-parse d))) (Cons (show r) (match r
-  ((Ok j) (Cons (show (json-print j)) (Cons (show (json-pretty 2 j)) (Nil))))
-  ((Err _) (Nil)))))))
+(def report (fn (p) (match p ((Pair i d) (let ((r (json-parse d)))
+  (Cons (string-append \"doc \" (string-append (show i) (string-append \": \" (show r)))) (match r
+    ((Ok j) (Cons (show (json-print j)) (Cons (show (json-pretty 2 j)) (Nil))))
+    ((Err _) (Nil)))))))))
 (def main (fn () (let (
   (u1 (say (concat-map report {docs})))
   (u2 (say (map (fn (x) (show (json-print (JFloat x)))) {floats})))
@@ -379,13 +444,18 @@ fn std_json_matches_natively() {
         docs = list(&docs),
         floats = list(&floats.map(String::from)),
     );
-    if let Some(out) = same_output("std_json_matches_natively", &src) {
-        // 513 arrays, 513 objects and the 600 alternating pairs are refused; the three
-        // 512-level documents parse (natively too: the native stack holds them).
-        assert_eq!(out.matches("nesting deeper than 512").count(), 3);
-        assert!(
-            out.contains("(Pair \"id\" (JInt 1999))"),
-            "the generated array parses"
-        );
-    }
+    let Some(out) = same_output("std_json_matches_natively", &src) else {
+        return;
+    };
+    // 513 arrays, 513 objects and the 600 alternating pairs are refused; the three 512-level
+    // documents parse (natively too: the native stack holds them).
+    assert_eq!(out.matches("nesting deeper than 512").count(), 3);
+    assert!(
+        out.contains("(Pair \"id\" (JInt 1999))"),
+        "the generated array parses"
+    );
+    assert!(
+        out.starts_with("doc 0: (Ok "),
+        "reports name their document"
+    );
 }

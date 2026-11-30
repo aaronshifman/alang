@@ -376,7 +376,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 
 `define`, `update`, `view`, `ls`, `typeof` and `find` share their logic with the MCP tools of the
 same names; `--json` prints the tool's result as one JSON line instead of text. `ls` and `find`
-hide installed libraries unless given `--namespace`, `--include-libs`, or a prefix or pattern
+hide installed libraries unless given `--include-libs`, a `--namespace` inside a library, or a prefix or pattern
 starting with `lib.`. `define` and `update` exit 0 once the change is committed, even when its
 checks fail; the failures are printed.
 

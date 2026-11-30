@@ -67,6 +67,43 @@ fn defining_an_existing_name_hints_at_alang_update() {
 }
 
 #[test]
+fn defining_a_second_spec_for_a_target_hints_at_alang_update() {
+    let dir = temp_dir("spec-exists");
+    let db = dir.join("code.db").to_string_lossy().into_owned();
+    std::fs::write(
+        dir.join("a.al"),
+        "(def double (fn (n) (+ n n)))\n(spec double : (-> Int Int) (prop even (fn (n) (eq (% (double n) 2) 0))))",
+    )
+    .unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        &db,
+        dir.join("a.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    std::fs::write(
+        dir.join("b.al"),
+        "(spec double : (-> Int Int) (prop other (fn (n) (eq (double n) (+ n n)))))",
+    )
+    .unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        &db,
+        dir.join("b.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let d: serde_json::Value = serde_json::from_str(stderr(&o).lines().next().unwrap()).unwrap();
+    assert_eq!(d["code"], "store.name_exists");
+    assert_eq!(
+        d["hint"],
+        "use update to replace it (on the command line: alang update NAME FILE)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn define_prints_each_item() {
     let dir = temp_dir("define");
     let db = dir.join("code.db").to_string_lossy().into_owned();

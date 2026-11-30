@@ -169,6 +169,9 @@ const USAGE_ERROR: u8 = 2;
 /// The exit status for a runtime fault (`eval.*` or `splice.io`).
 const FAULT: u8 = 101;
 
+/// The commands that take `--json`.
+const JSON_COMMANDS: &[&str] = &["define", "update", "view", "ls", "find", "typeof"];
+
 #[derive(Debug, Default)]
 struct Args {
     codebase: Option<PathBuf>,
@@ -1294,15 +1297,13 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     if a.allow_fs && cmd != "serve" {
         return Err(usage("only `serve` takes `--allow-fs`"));
     }
-    if a.json
-        && !matches!(
-            cmd.as_str(),
-            "define" | "update" | "view" | "ls" | "find" | "typeof"
-        )
-    {
-        return Err(usage(
-            "only `define`, `update`, `view`, `ls`, `find` and `typeof` take `--json`",
-        ));
+    if a.json && !JSON_COMMANDS.contains(&cmd.as_str()) {
+        let (last, rest) = JSON_COMMANDS.split_last().expect("non-empty");
+        let rest: Vec<String> = rest.iter().map(|c| format!("`{c}`")).collect();
+        return Err(usage(&format!(
+            "only {} and `{last}` take `--json`",
+            rest.join(", ")
+        )));
     }
     if (a.namespace.is_some() || a.include_libs) && !matches!(cmd.as_str(), "ls" | "find") {
         return Err(usage(

@@ -90,7 +90,8 @@ pub struct Adequacy {
 }
 
 /// What to do about [`Adequacy::unapplied`] mutants.
-pub const UNAPPLIED_HINT: &str = "update refused these mutants: most do not type-check, which is expected; if every mutant is refused, check that the subject's annotation and effects leave room to change it";
+pub const UNAPPLIED_HINT: &str =
+    "mutants that do not type-check (or fit the subject's annotation) are dropped, which is normal";
 
 /// What to do about [`Adequacy::stuck_in_todo`] mutants.
 pub const STUCK_IN_TODO_HINT: &str = "a definition between the subject and the properties went to todo with each of these mutants, so they were never checked; apply one with update and read todo for the reason";
@@ -245,8 +246,9 @@ fn baseline(
 /// when that changes. 2: mutants of an assumed-total subject carry the assumption. 3: a
 /// survivor whose properties reach a definition it broke is dropped. 4: results list the killed
 /// mutants (`killed_mutants`); a law's mutant that no longer conforms to its target's own spec is
-/// dropped. 5: results count the `unapplied` and `stuck_in_todo` mutants.
-const SCORING_VERSION: u32 = 5;
+/// dropped. 5: results count the `unapplied` and `stuck_in_todo` mutants. 6: every assumption
+/// in force that a mutant makes stale is re-affirmed, not only the subject's.
+const SCORING_VERSION: u32 = 6;
 
 fn spec_key(props: &[PropInfo]) -> Hash {
     let ms: Vec<MemberRef> = props.iter().map(|p| p.member).collect();
@@ -350,10 +352,17 @@ pub fn adequacy(
     // A mutant of a definition assumed total carries the claim (re-affirmed in scratch below):
     // without it, every mutant of a non-structural recursion gains `div`, no longer fits a pure
     // spec, and is dropped unscored. A mutant that really diverges is killed by the budget.
-    let assumed = cb
+    // The same holds for an assumption about a definition the mutant moves (a caller of the
+    // subject that is assumed total, say): every claim in force now is re-affirmed in each
+    // mutant's scratch once the mutant made it stale, and a mutant never brings back a claim
+    // that was already stale.
+    let fresh: BTreeSet<String> = cb
         .assumptions()?
-        .iter()
-        .any(|a| a.name == subject_name && !a.stale);
+        .into_iter()
+        .filter(|a| !a.stale)
+        .map(|a| a.name)
+        .collect();
+    let assumed = fresh.contains(&subject_name);
     let key = spec_key(&props);
     let config = fingerprint(cfg, assumed);
     if let Some(config) = &config
@@ -426,14 +435,27 @@ pub fn adequacy(
                 return Ok(Tried::Unapplied);
             };
             let mut todo = u.todo;
-            if assumed {
-                let Some(r) = fits(cb.update(&subject_name, &format!("(assume-total {subject_name})")))?
-                else {
-                    return Ok(Tried::Unapplied);
-                };
+            // Re-affirming one claim can move another assumed definition, so until none is
+            // left stale (each claim at most once per round; the store has at most that many).
+            for _ in 0..=fresh.len() {
+                let stale: Vec<String> = todo
+                    .iter()
+                    .filter(|t| t.kind == Kind::Assumption && fresh.contains(&t.name))
+                    .map(|t| t.name.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if stale.is_empty() {
+                    break;
+                }
+                for n in &stale {
+                    let Some(r) = fits(cb.update(n, &format!("(assume-total {n})")))? else {
+                        return Ok(Tried::Unapplied);
+                    };
+                    todo.extend(r.todo);
+                }
                 // Re-affirming re-checks the dependents, so what still needs work is what the
                 // store holds now.
-                todo.extend(r.todo);
                 todo.retain(|t| cb.in_stored_todo(t.kind, &t.name).unwrap_or(true));
             }
             // The mutant does not fit when the subject or a property being checked needs work.

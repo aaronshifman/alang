@@ -567,3 +567,67 @@ fn mutants_of_an_assumed_helper_reach_an_annotated_caller() {
     assert_eq!(a.stuck_in_todo, 0, "{a:#?}");
     assert!(a.run >= 1, "{a:#?}");
 }
+
+/// A helper of an assumed definition, behind a caller annotated without div (std's http
+/// parser: helpers of `step`, under the assumed `run`, under `parse-response`). A mutant of the
+/// helper moves the assumed definition and makes its claim stale; re-affirmed in the mutant's
+/// scratch, the caller keeps its pure type and the law runs the mutant.
+#[test]
+fn mutants_of_a_helper_under_an_assumed_definition_run() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def bump (fn (acc) (+ acc 2)))
+(def loop (fn (n acc) (if (<= n 0) acc (loop (- n 1) (bump acc)))))
+(assume-total loop)
+(def twice : (-> Int (! [] Int)) (fn (n) (loop n 0)))
+(law twice-doubles (fn (n) (if (< n 0) true (if (< n 50) (eq (twice n) (* 2 n)) true))))",
+    )
+    .unwrap();
+    let a = adequacy(
+        &mut c,
+        "twice-doubles",
+        Some("bump"),
+        &AdequacyConfig::default(),
+    )
+    .unwrap();
+    accounted(&c, &a);
+    assert_eq!(a.stuck_in_todo, 0, "{a:#?}");
+    assert!(a.run >= 1 && a.warning.is_none(), "{a:#?}");
+    // The claim stays as it was outside the scratch.
+    assert!(c.assumptions().unwrap().iter().all(|x| !x.stale));
+}
+
+/// A claim that was already stale is not brought back by a mutant.
+#[test]
+fn a_stale_assumption_is_not_reaffirmed_for_a_mutant() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def bump (fn (acc) (+ acc 2)))
+(def loop (fn (n acc) (if (<= n 0) acc (loop (- n 1) (bump acc)))))
+(assume-total loop)
+(def twice (fn (n) (loop n 0)))
+(law twice-doubles (fn (n) (if (< n 0) true (if (< n 50) (eq (twice n) (* 2 n)) true))))",
+    )
+    .unwrap();
+    c.update(
+        "loop",
+        "(def loop (fn (n acc) (if (< n 1) acc (loop (- n 1) (bump acc)))))",
+    )
+    .unwrap();
+    assert!(c.assumptions().unwrap()[0].stale);
+    adequacy(
+        &mut c,
+        "twice-doubles",
+        Some("bump"),
+        &AdequacyConfig::default(),
+    )
+    .unwrap();
+    assert!(c.assumptions().unwrap()[0].stale);
+    let twice = c
+        .ls("twice")
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == "twice")
+        .unwrap();
+    assert!(twice.type_text.contains("div"), "{}", twice.type_text);
+}

@@ -17,7 +17,17 @@ An object's pairs as a Map, later pairs winning for a repeated key (as json-get 
 A JFloat's value, or a JInt's converted with int->float; (None) for anything else. json-int reads only JInt.
 
 == json.json-parse
-`(json-parse s)`: the JSON value (RFC 8259) that s holds, or `(Err (JsonError offset reason))`, offset being the byte offset in s where the problem was found. Space, \t, \n and \r may surround any value or token; anything else after the value is "trailing characters". Numbers follow S5-2: an integer that fits in 63 bits is JInt (`-0` is `(JInt 0)`), and every other number is JFloat, correctly rounded (`-0.0` is -0.0, `1e2` is 100.0, `4611686018427387904` is a JFloat, `1e-400` is 0.0); a number too large for a Float is "number out of range". Strings decode every escape, a \u surrogate pair included; a lone surrogate, a bad escape and a raw control char below 0x20 are errors. Objects keep their key order and duplicate keys (json-get reads the last). At most 512 arrays and objects may be open at once: the 513th `[` or `{` is "nesting deeper than 512", at its offset. NaN, Infinity, comments, trailing commas, single quotes and a leading `+` or `.` are refused. The reasons: unexpected end of input, unexpected character, trailing characters, bad number, number out of range, unterminated string, control character in string, bad escape, bad \u escape, lone surrogate, expected ',' or ']', expected ',' or '}', expected ':', expected a string key, nesting deeper than 512. Linear in the text: 1,800 objects of 9 values (112 kB) parse in about 5.1M eval steps, so about 3,400 such objects (214 kB) fit one call within the default budget; long plain strings cost about 16 steps a byte (300 kB in about 4.8M).
+`(json-parse s)`: the JSON value (RFC 8259) that s holds, or `(Err (JsonError offset reason))`, offset being the byte offset in s where the problem was found. Space, \t, \n and \r may surround any value or token; anything else after the value is "trailing characters". Objects keep their key order and duplicate keys (json-get reads the last). json-parse is total: every text gives Ok or Err.
+
+Numbers (S5-2): an integer that fits in 63 bits is JInt; every other number is JFloat, correctly rounded. So `1.0`, `5.0` and `1e2` are JFloats, and json-int gives (None) for them: read numbers with json-float, which takes both. An integer outside 63 bits, such as a large u64 ID, becomes a rounded JFloat (`4611686018427387904` is 4.611686018427388e18). `-0` is `(JInt 0)`; write `-0.0` for negative zero. An underflow reads as 0.0 (`1e-400`); a number too large for a Float (`1e400`) is "number out of range".
+
+Strings: every escape is decoded, a \u surrogate pair included; a lone surrogate, a bad escape and a raw control char below 0x20 are errors.
+
+Refused: NaN, Infinity, comments, trailing commas, single quotes, a leading `+` or `.`, and a leading byte order mark (U+FEFF).
+
+Limits: at most 512 arrays and objects may be open at once; the 513th `[` or `{` is "nesting deeper than 512", at its offset. Steps are linear in the text: 1,800 objects of 9 values (112 kB) parse in about 5.1M eval steps, so about 3,400 such objects (214 kB) fit one call within the default budget; long plain strings cost about 16 steps a byte (300 kB in about 4.8M); an escape such as \n about 75 (about 125 after a plain char), and a \u escape about 300.
+
+Reasons: unexpected end of input (also for a text that stops inside true, false or null), unexpected character, trailing characters, bad number, number out of range, unterminated string, control character in string, bad escape, bad \u escape, lone surrogate, expected ',' or ']', expected ',' or '}', expected ':', expected a string key, nesting deeper than 512.
 
 == json.json-print
 Compact JSON text: no spaces, `"key":value`, `[]` and `{}` for empty containers. Strings escape `"`, `\` and the control chars below 0x20 (as \b \t \n \f \r, or \u00XX); every other char is written as it is (UTF-8), DEL (0x7f) and U+2028/U+2029 included. That is valid JSON, but escape those yourself before embedding the text in a JavaScript `<script>`. A NaN or infinite JFloat is `(Err (JsonError -1 "cannot print NaN or infinity at PATH"))`, PATH naming the first one in document order from `$`: `[i]` for an array element, `.key` for a member whose key matches [A-Za-z_$][A-Za-z0-9_$]*, and `["key"]` (the key escaped as a JSON string) for any other key, as in `$.items[2]["a.b"]`. Linear in the output: 14,000 values (219 kB) print in about 5.6M eval steps, so about 400 kB of output fits one call within the default budget.
@@ -35,16 +45,16 @@ total: each call returns, or recurses at i + 1 after a whitespace byte at i; the
 total: as internal.ws: each call returns, or recurses at i + 1 after a digit at i, and the sentinel 0 byte that ends b is not a digit.
 
 == json.internal.str-go
-total: each call returns, or recurses at a larger offset into the same finite b (i + 1 past a plain byte, or the offset after an escape, past i); the sentinel 0 byte that ends b is a control byte, where the call returns.
+total: each call returns, or recurses at a larger offset into the same finite b (i + 1 past a plain byte, i + 2 past a short escape, or the offset after a \u escape, past i); the sentinel 0 byte that ends b is a control byte, where the call returns.
 
 == json.internal.value
-total: value, elems and members call each other at offsets into the same finite b that never decrease, and every recursive call is reached only after consuming at least one byte (`[`, `{`, `,` or `:`), so every chain of calls moves forward and ends by the sentinel 0 byte that ends b.
+total: value, elems and members call each other at offsets into the same finite b that never decrease, and every cycle value -> elems/members -> value consumes a `[`, `{`, `,` or `:` byte, so every chain of calls moves forward and ends by the sentinel 0 byte that ends b.
 
 == json.internal.elems
-total: as internal.value (one mutually recursive group): every call to value, elems or members is reached only after consuming at least one byte (`[`, `{`, `,` or `:`) of the same finite b, and offsets never decrease.
+total: value, elems and members call each other at offsets into the same finite b that never decrease, and every cycle value -> elems/members -> value consumes a `[`, `{`, `,` or `:` byte, so every chain of calls moves forward and ends by the sentinel 0 byte that ends b.
 
 == json.internal.members
-total: as internal.value (one mutually recursive group): every call to value, elems or members is reached only after consuming at least one byte (`[`, `{`, `,` or `:`) of the same finite b, and offsets never decrease.
+total: value, elems and members call each other at offsets into the same finite b that never decrease, and every cycle value -> elems/members -> value consumes a `[`, `{`, `,` or `:` byte, so every chain of calls moves forward and ends by the sentinel 0 byte that ends b.
 
 == json.internal.negated
 total: i grows by 1 on every call and the recursion stops once i >= end.

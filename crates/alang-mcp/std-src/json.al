@@ -1,7 +1,8 @@
-; std.json: JSON values (RFC 8259), their accessors and printing. Json is transparent: every
-; constructor value is valid JSON, and the constructors are the API. Integer literals are JInt
-; (63-bit) and every other number JFloat (S5-2); an object is its ordered key list, duplicates
-; kept (S5-3). Subject last (S1): `(json-get key j)`, `(json-at i j)`, `(json-pretty indent j)`.
+; std.json: JSON values (RFC 8259), their accessors, printing and parsing. Json is transparent:
+; every constructor value is valid JSON, and the constructors are the API. Integer literals are
+; JInt (63-bit) and every other number JFloat (S5-2); an object is its ordered key list,
+; duplicates kept (S5-3). Subject last (S1): `(json-get key j)`, `(json-at i j)`,
+; `(json-pretty indent j)`.
 (namespace std.json)
 (use std.list)
 (use std.string)
@@ -361,6 +362,348 @@
       ((Some segs) (Err (internal.print-error segs)))
       ((None) (Ok (join "" (reverse (internal.pretty (repeat (min indent 10) " ") "\n" j (Nil))))))))))
 
+; ---------------------------------------------------------------- parsing
+
+; The parser walks byte offsets into the text s, reading b: s's bytes and then one 0 byte, a
+; sentinel at offset n (s's length) that ends every scan (it is not whitespace, a digit, a hex
+; digit or a string's plain byte), so no read needs a bounds check and none goes past it.
+; Structure, digits and escapes are ASCII, and a string's plain run is cut with substring only at
+; a quote or a backslash (ASCII bytes; every byte of a non-ASCII char is >= 128), so every cut is
+; at a char boundary. Each step returns the value and the offset after it, or the error at the
+; offset where the problem was found.
+
+(def internal.fail : (forall (a) (-> Int String (! [] (Result a JsonError)))) (fn (i why) (Err (JsonError i why))))
+; Whether offset i is the sentinel's, the end of the text.
+(def internal.end? : (-> Bytes Int (! [] Bool)) (fn (b i) (>= (+ i 1) (bytes-length b))))
+; The offset of the first byte from i that is not JSON whitespace (space, \t, \n, \r).
+; total: each call returns, or recurses at i + 1 after a whitespace byte at i; the sentinel at
+; the end of the finite b is not whitespace, so there are at most (bytes-length b) - i calls.
+(def internal.ws : (-> Bytes Int (! [exn div] Int)) (fn (b i)
+  (let ((c (bytes-get i b)))
+    (if (if (eq c 32) true (if (eq c 10) true (if (eq c 13) true (eq c 9)))) (internal.ws b (+ i 1)) i))))
+(assume-total internal.ws)
+; The offset of the first byte from i that is not an ASCII digit.
+; total: as internal.ws: each call returns, or recurses at i + 1 after a digit at i, and the
+; sentinel is not a digit.
+(def internal.digits : (-> Bytes Int (! [exn div] Int)) (fn (b i)
+  (let ((c (bytes-get i b))) (if (if (<= 48 c) (<= c 57) false) (internal.digits b (+ i 1)) i))))
+(assume-total internal.digits)
+; A hex digit's value (either case), or -1.
+(def internal.hexval : (-> Int (! [] Int)) (fn (c)
+  (if (if (<= 48 c) (<= c 57) false) (- c 48)
+  (if (if (<= 97 c) (<= c 102) false) (- c 87)
+  (if (if (<= 65 c) (<= c 70) false) (- c 55) -1)))))
+; The four hex digits at i as a number, or none. Each byte is read only after the one before it
+; was a hex digit, so no read passes the sentinel.
+(def internal.hex4 : (-> Bytes Int (! [exn] (Option Int))) (fn (b i)
+  (let ((h1 (internal.hexval (bytes-get i b))))
+    (if (< h1 0) (None) (let ((h2 (internal.hexval (bytes-get (+ i 1) b))))
+    (if (< h2 0) (None) (let ((h3 (internal.hexval (bytes-get (+ i 2) b))))
+    (if (< h3 0) (None) (let ((h4 (internal.hexval (bytes-get (+ i 3) b))))
+    (if (< h4 0) (None) (Some (+ (* 4096 h1) (+ (* 256 h2) (+ (* 16 h3) h4))))))))))))))
+; The escape after a backslash at i - 1: the text it stands for and the offset after it. A \u
+; high surrogate must be followed by a \u low surrogate, and the pair is one char. Errors are at
+; the backslash.
+(def internal.escape : (-> Bytes Int (! [exn] (Result (Pair String Int) JsonError))) (fn (b i)
+  (match (bytes-get i b)
+    (34 (Ok (Pair "\"" (+ i 1))))
+    (92 (Ok (Pair "\\" (+ i 1))))
+    (47 (Ok (Pair "/" (+ i 1))))
+    (98 (Ok (Pair (char->string (int->char 8)) (+ i 1))))
+    (102 (Ok (Pair (char->string (int->char 12)) (+ i 1))))
+    (110 (Ok (Pair "\n" (+ i 1))))
+    (114 (Ok (Pair "\r" (+ i 1))))
+    (116 (Ok (Pair "\t" (+ i 1))))
+    (117 (match (internal.hex4 b (+ i 1))
+      ((None) (internal.fail (- i 1) "bad \\u escape"))
+      ((Some u)
+        (if (if (<= 55296 u) (<= u 56319) false)
+          (match (if (if (eq (bytes-get (+ i 5) b) 92) (eq (bytes-get (+ i 6) b) 117) false) (internal.hex4 b (+ i 7)) (None))
+            ((Some l) (if (if (<= 56320 l) (<= l 57343) false)
+              (Ok (Pair (char->string (int->char (+ 65536 (+ (* 1024 (- u 55296)) (- l 56320))))) (+ i 11)))
+              (internal.fail (- i 1) "lone surrogate")))
+            ((None) (internal.fail (- i 1) "lone surrogate")))
+          (if (if (<= 56320 u) (<= u 57343) false) (internal.fail (- i 1) "lone surrogate")
+            (Ok (Pair (char->string (int->char u)) (+ i 5))))))))
+    (_ (internal.fail (- i 1) "bad escape")))))
+; A string's body from i to its closing quote: start begins the current plain run, and pieces
+; holds the earlier runs and escapes, reversed. A plain run is cut with one substring, at an
+; escape or the closing quote.
+; total: each call returns, or recurses at a larger offset (i + 1 past a plain byte, or the
+; offset after an escape, which is past i) into the same finite b; the sentinel is a control
+; byte, where the call returns.
+(def internal.str-go : (-> String Bytes Int Int (List String) (! [exn div] (Result (Pair String Int) JsonError))) (fn (s b start i pieces)
+  (let ((c (bytes-get i b)))
+    (if (> c 92) (internal.str-go s b start (+ i 1) pieces)
+    (if (> c 34)
+      (if (eq c 92)
+        (match (internal.escape b (+ i 1))
+          ((Err e) (Err e))
+          ((Ok (Pair t k)) (internal.str-go s b k k (Cons t (Cons (substring start i s) pieces)))))
+        (internal.str-go s b start (+ i 1) pieces))
+    (if (eq c 34) (Ok (Pair (join "" (reverse (Cons (substring start i s) pieces))) (+ i 1)))
+    (if (< c 32) (internal.fail i (if (internal.end? b i) "unterminated string" "control character in string"))
+      (internal.str-go s b start (+ i 1) pieces))))))))
+(assume-total internal.str-go)
+; The number at i (RFC 8259's grammar): an integer that fits in 63 bits is JInt, and anything
+; else JFloat; a float too large for a Float is an error.
+(def internal.number : (-> String Bytes Int (! [exn] (Result (Pair Json Int) JsonError))) (fn (s b i)
+  (let ((neg (eq (bytes-get i b) 45)))
+    (let ((a (if neg (+ i 1) i)))
+      (let ((c0 (bytes-get a b)))
+        (if (if (<= 48 c0) (<= c0 57) false)
+          (internal.fraction s b i neg (if (eq c0 48) (+ a 1) (internal.digits b a)))
+          (internal.fail i "bad number")))))))
+; The number at i (negative when neg) whose integer part ends at w: a fraction or an exponent
+; may follow, or it is an integer.
+(def internal.fraction : (-> String Bytes Int Bool Int (! [exn] (Result (Pair Json Int) JsonError))) (fn (s b i neg w)
+  (let ((c (bytes-get w b)))
+    (if (eq c 46)
+      (let ((k (internal.digits b (+ w 1))))
+        (if (eq k (+ w 1)) (internal.fail k "bad number") (internal.exponent s b i k)))
+    (if (if (eq c 101) true (eq c 69)) (internal.exponent s b i w)
+      (match (internal.negated b w (if neg (+ i 1) i) 0)
+        ((Some v) (if neg (Ok (Pair (JInt v) w))
+          (if (eq v -4611686018427387904) (internal.float-at s i w) (Ok (Pair (JInt (- 0 v)) w)))))
+        ((None) (internal.float-at s i w))))))))
+; The number at i, read up to k: an exponent may follow.
+(def internal.exponent : (-> String Bytes Int Int (! [exn] (Result (Pair Json Int) JsonError))) (fn (s b i k)
+  (let ((c (bytes-get k b)))
+    (if (if (eq c 101) true (eq c 69))
+      (let ((sg (let ((c1 (bytes-get (+ k 1) b))) (if (if (eq c1 43) true (eq c1 45)) (+ k 2) (+ k 1)))))
+        (let ((d (bytes-get sg b)))
+          (if (if (<= 48 d) (<= d 57) false) (internal.float-at s i (internal.digits b sg)) (internal.fail sg "bad number"))))
+      (internal.float-at s i k)))))
+; The number from i to end as a Float (string->float reads every JSON number), or an error when
+; it is too large for one.
+(def internal.float-at : (-> String Int Int (! [exn] (Result (Pair Json Int) JsonError))) (fn (s i end)
+  (let ((x (match (string->float (substring i end s)) ((Some x) x) ((None) #inf))))
+    (if (is-finite x) (Ok (Pair (JFloat x) end)) (internal.fail i "number out of range")))))
+; The integer whose digits run from i to end, accumulated negated in acc (as std.string.to-int
+; does, so -2^62 fits), or none when it is below -2^62.
+; total: i grows by 1 on every call and the recursion stops once i >= end.
+(def internal.negated : (-> Bytes Int Int Int (! [exn div] (Option Int))) (fn (b end i acc)
+  (if (< i end)
+    (if (< acc -461168601842738790) (None)
+      (let ((t (* acc 10)) (d (- (bytes-get i b) 48)))
+        (if (< t (+ -4611686018427387904 d)) (None) (internal.negated b end (+ i 1) (- t d)))))
+    (Some acc))))
+(assume-total internal.negated)
+; The literal w (true, false or null) at i, standing for v.
+(def internal.word : (-> Bytes Int String Json (! [exn] (Result (Pair Json Int) JsonError))) (fn (b i w v)
+  (let ((k (+ i (string-length w))))
+    (if (if (< k (bytes-length b)) (eq (bytes-slice i k b) (string->bytes w)) false) (Ok (Pair v k)) (internal.fail i "unexpected character")))))
+; The value at i, d containers being open around it.
+; total: value, elems and members recurse into each other at offsets into the same finite b
+; that never decrease, and each recursive call is reached only after consuming at least one
+; byte: [, {, , or :. So every chain of calls moves forward and ends by the sentinel.
+(def internal.value : (-> String Bytes Int Int (! [exn div] (Result (Pair Json Int) JsonError))) (fn (s b d i)
+  (match (bytes-get i b)
+    (123 (if (>= d 512) (internal.fail i "nesting deeper than 512") (internal.members s b (+ d 1) (internal.ws b (+ i 1)) (Nil) true)))
+    (91 (if (>= d 512) (internal.fail i "nesting deeper than 512") (internal.elems s b (+ d 1) (internal.ws b (+ i 1)) (Nil) true)))
+    (34 (match (internal.str-go s b (+ i 1) (+ i 1) (Nil)) ((Err e) (Err e)) ((Ok (Pair t k)) (Ok (Pair (JStr t) k)))))
+    (116 (internal.word b i "true" (JBool true)))
+    (102 (internal.word b i "false" (JBool false)))
+    (110 (internal.word b i "null" (JNull)))
+    (45 (internal.number s b i))
+    (c (if (if (<= 48 c) (<= c 57) false) (internal.number s b i)
+         (internal.fail i (if (internal.end? b i) "unexpected end of input" "unexpected character")))))))
+; An array's elements from i, acc holding the earlier ones reversed; first while none is read.
+; total: as internal.value.
+(def internal.elems : (-> String Bytes Int Int (List Json) Bool (! [exn div] (Result (Pair Json Int) JsonError))) (fn (s b d i acc first)
+  (if (if first (eq (bytes-get i b) 93) false) (Ok (Pair (JArr (Nil)) (+ i 1)))
+    (match (internal.value s b d i)
+      ((Err e) (Err e))
+      ((Ok (Pair v k)) (let ((k2 (internal.ws b k)))
+        (match (bytes-get k2 b)
+          (44 (internal.elems s b d (internal.ws b (+ k2 1)) (Cons v acc) false))
+          (93 (Ok (Pair (JArr (reverse (Cons v acc))) (+ k2 1))))
+          (_ (internal.fail k2 "expected ',' or ']'")))))))))
+; An object's members from i, acc holding the earlier ones reversed; first while none is read.
+; total: as internal.value.
+(def internal.members : (-> String Bytes Int Int (List (Pair String Json)) Bool (! [exn div] (Result (Pair Json Int) JsonError))) (fn (s b d i acc first)
+  (let ((c (bytes-get i b)))
+    (if (if first (eq c 125) false) (Ok (Pair (JObj (Nil)) (+ i 1)))
+    (if (not (eq c 34)) (internal.fail i "expected a string key")
+      (match (internal.str-go s b (+ i 1) (+ i 1) (Nil))
+        ((Err e) (Err e))
+        ((Ok (Pair key k)) (let ((k2 (internal.ws b k)))
+          (if (not (eq (bytes-get k2 b) 58)) (internal.fail k2 "expected ':'")
+            (match (internal.value s b d (internal.ws b (+ k2 1)))
+              ((Err e) (Err e))
+              ((Ok (Pair v k3)) (let ((k4 (internal.ws b k3)))
+                (match (bytes-get k4 b)
+                  (44 (internal.members s b d (internal.ws b (+ k4 1)) (Cons (Pair key v) acc) false))
+                  (125 (Ok (Pair (JObj (reverse (Cons (Pair key v) acc))) (+ k4 1))))
+                  (_ (internal.fail k4 "expected ',' or '}'")))))))))))))))
+(assume-total internal.value)
+(assume-total internal.elems)
+(assume-total internal.members)
+
+(def json-parse : (-> String (! [exn] (Result Json JsonError))) (fn (s)
+  (let ((b (bytes-append (string->bytes s) #x"00")))
+    (match (internal.value s b 0 (internal.ws b 0))
+      ((Err e) (Err e))
+      ((Ok (Pair v k)) (let ((k2 (internal.ws b k))) (if (internal.end? b k2) (Ok v) (internal.fail k2 "trailing characters"))))))))
+
+; ---------------------------------------------------------------- parsing fixtures
+
+; For the properties: the string of these char codes.
+(def internal.from-codes : (-> (List Int) (! [exn] String)) (fn (cs) (from-chars (map int->char cs))))
+; For the properties (parse being json-parse): whether each document parses to its result.
+(def internal.parses-as : (-> (-> String (! [exn] (Result Json JsonError))) (List (Pair String (Result Json JsonError))) (! [exn] Bool)) (fn (parse cases)
+  (all (fn (p) (match p ((Pair d r) (eq (parse d) r)))) cases)))
+; For the properties: whether j reads back from its text, printed with indent w (compactly for
+; w <= 0); a j that doesn't print must be non-finite.
+(def internal.round-trips : (-> (-> String (! [exn] (Result Json JsonError))) Int Json (! [exn] Bool)) (fn (parse w j)
+  (match (json-pretty w j) ((Ok t) (eq (parse t) (Ok j))) ((Err _) (not (internal.finite? j))))))
+; For the properties: the parse of a document nested d deep: open is one level's opening text,
+; mid the innermost value and close one level's closing text.
+(def internal.nested : (-> (-> String (! [exn] (Result Json JsonError))) Int String String String (! [exn] (Result Json JsonError))) (fn (parse d open mid close)
+  (parse (string-append (repeat d open) (string-append mid (repeat d close))))))
+; For the properties: whether each nested document parses (want none) or is refused (want the
+; error).
+(def internal.nests : (-> (List (Pair (Result Json JsonError) (Option JsonError))) (! [] Bool)) (fn (cases)
+  (all (fn (p) (match p ((Pair r want) (eq (match r ((Ok _) (None)) ((Err e) (Some e))) want)))) cases)))
+; For the properties: 512 arrays may be open at once, and the 513th [ (or {) is refused at its
+; offset. Arrays and objects are split so that each fits one trial's steps.
+(def internal.array-depth-holds : (-> (-> String (! [exn] (Result Json JsonError))) (! [exn] Bool)) (fn (parse)
+  (internal.nests
+    (Cons (Pair (internal.nested parse 512 "[" "" "]") (None))
+    (Cons (Pair (internal.nested parse 513 "[" "" "]") (Some (JsonError 512 "nesting deeper than 512")))
+    (Cons (Pair (internal.nested parse 513 "[0," "1" "]") (Some (JsonError 1536 "nesting deeper than 512")))
+    (Cons (Pair (internal.nested parse 600 "[{\"k\": " "[]" "}]") (Some (JsonError 1792 "nesting deeper than 512")))
+    (Nil))))))))
+; For the properties: as internal.array-depth-holds, for objects.
+(def internal.object-depth-holds : (-> (-> String (! [exn] (Result Json JsonError))) (! [exn] Bool)) (fn (parse)
+  (internal.nests
+    (Cons (Pair (internal.nested parse 512 "{\"a\":" "1" "}") (None))
+    (Cons (Pair (internal.nested parse 513 "{\"a\":" "1" "}") (Some (JsonError 2560 "nesting deeper than 512")))
+    (Cons (Pair (internal.nested parse 513 "{\"a\":0,\"b\":" "1" "}") (Some (JsonError 5632 "nesting deeper than 512")))
+    (Nil)))))))
+
+(def internal.number-cases : (-> Unit (! [] (List (Pair String (Result Json JsonError))))) (fn ()
+  (Cons (Pair "0" (Ok (JInt 0))) (Cons (Pair "1" (Ok (JInt 1))) (Cons (Pair "-0" (Ok (JInt 0))) (Cons (Pair "10" (Ok (JInt 10)))
+  (Cons (Pair "999999999999999" (Ok (JInt 999999999999999))) (Cons (Pair "-999999999999999" (Ok (JInt -999999999999999)))
+  (Cons (Pair "1234567890123456" (Ok (JInt 1234567890123456))) (Cons (Pair "9007199254740993" (Ok (JInt 9007199254740993)))
+  (Cons (Pair "4611686018427387903" (Ok (JInt 4611686018427387903))) (Cons (Pair "-4611686018427387904" (Ok (JInt -4611686018427387904)))
+  (Cons (Pair "4611686018427387904" (Ok (JFloat 4.611686018427388e18))) (Cons (Pair "-4611686018427387905" (Ok (JFloat -4.611686018427388e18)))
+  (Cons (Pair "4611686018427387910" (Ok (JFloat 4.611686018427388e18))) (Cons (Pair "-4611686018427387910" (Ok (JFloat -4.611686018427388e18)))
+  (Cons (Pair "46116860184273879030" (Ok (JFloat 4.611686018427388e19))) (Cons (Pair "-12" (Ok (JInt -12)))
+  (Cons (Pair "123456789012345678901234567890" (Ok (JFloat 1.2345678901234568e29)))
+  (Cons (Pair "1.0" (Ok (JFloat 1.0))) (Cons (Pair "-0.0" (Ok (JFloat -0.0))) (Cons (Pair "0.5" (Ok (JFloat 0.5))) (Cons (Pair "1e2" (Ok (JFloat 100.0))) (Cons (Pair "1e9" (Ok (JFloat 1.0e9)))
+  (Cons (Pair "1E+2" (Ok (JFloat 100.0))) (Cons (Pair "1E-2" (Ok (JFloat 0.01))) (Cons (Pair "-1.5e-3" (Ok (JFloat -0.0015))) (Cons (Pair "2.5e+0" (Ok (JFloat 2.5)))
+  (Cons (Pair "5e-324" (Ok (JFloat 5.0e-324))) (Cons (Pair "1e-400" (Ok (JFloat 0.0))) (Cons (Pair "1.7976931348623157e308" (Ok (JFloat 1.7976931348623157e308)))
+  (Cons (Pair "[4611686018427387904,-4611686018427387905,46116860184273879030]"
+    (Ok (JArr (Cons (JFloat 4.611686018427388e18) (Cons (JFloat -4.611686018427388e18) (Cons (JFloat 4.611686018427388e19) (Nil)))))))
+  (Cons (Pair "[-1,20,3.25,-4e1]" (Ok (JArr (Cons (JInt -1) (Cons (JInt 20) (Cons (JFloat 3.25) (Cons (JFloat -40.0) (Nil))))))))
+  (Nil))))))))))))))))))))))))))))))))))
+
+(def internal.string-cases : (-> Unit (! [exn] (List (Pair String (Result Json JsonError))))) (fn ()
+  (Cons (Pair "\"\"" (Ok (JStr "")))
+  (Cons (Pair "\"x\\u00e9\\ud83d\\ude00\\n\"" (Ok (JStr "xé😀\n")))
+  (Cons (Pair "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"" (Ok (JStr (internal.from-codes (Cons 34 (Cons 92 (Cons 47 (Cons 8 (Cons 12 (Cons 10 (Cons 13 (Cons 9 (Nil)))))))))))))
+  (Cons (Pair "\"\\u0041\\u00E9\\u00e9\\u0100\\u2000\\uFFFF\\uabcd\\uABCD\""
+    (Ok (JStr (internal.from-codes (Cons 65 (Cons 233 (Cons 233 (Cons 256 (Cons 8192 (Cons 65535 (Cons 43981 (Cons 43981 (Nil)))))))))))))
+  (Cons (Pair "\"\\ud800\\udc00\\udbff\\udfff\\ud7ff\\ue000\"" (Ok (JStr (internal.from-codes (Cons 65536 (Cons 1114111 (Cons 55295 (Cons 57344 (Nil)))))))))
+  (Cons (Pair "\"a\\u0000b\\u001F\"" (Ok (JStr (internal.from-codes (Cons 97 (Cons 0 (Cons 98 (Cons 31 (Nil)))))))))
+  (Cons (Pair "\"\\\\u0041\"" (Ok (JStr "\\u0041")))
+  (Cons (Pair (string-append "\"é😀 ]#!" (string-append (internal.from-codes (Cons 127 (Cons 8232 (Nil)))) "\"")) (Ok (JStr (string-append "é😀 ]#!" (internal.from-codes (Cons 127 (Cons 8232 (Nil))))))))
+  (Cons (Pair "[\"a\\tb\",\"\",\"\\\"\"]" (Ok (JArr (Cons (JStr "a\tb") (Cons (JStr "") (Cons (JStr "\"") (Nil)))))))
+  (Nil))))))))))))
+
+(def internal.structure-cases : (-> Unit (! [] (List (Pair String (Result Json JsonError))))) (fn ()
+  (Cons (Pair " \t\n\r[ 1 ,\t2\n]\r\n" (Ok (JArr (Cons (JInt 1) (Cons (JInt 2) (Nil))))))
+  (Cons (Pair "{\"a\":1,\"b\":2,\"a\":3}" (Ok (JObj (Cons (Pair "a" (JInt 1)) (Cons (Pair "b" (JInt 2)) (Cons (Pair "a" (JInt 3)) (Nil)))))))
+  (Cons (Pair "{ \"a\" : [ true , false , null ] ,\n\"\":{}}" (Ok (JObj (Cons (Pair "a" (JArr (Cons (JBool true) (Cons (JBool false) (Cons (JNull) (Nil)))))) (Cons (Pair "" (JObj (Nil))) (Nil))))))
+  (Cons (Pair "[[],{},[[]],[{}]]" (Ok (JArr (Cons (JArr (Nil)) (Cons (JObj (Nil)) (Cons (JArr (Cons (JArr (Nil)) (Nil))) (Cons (JArr (Cons (JObj (Nil)) (Nil))) (Nil))))))))
+  (Cons (Pair "true" (Ok (JBool true))) (Cons (Pair "false" (Ok (JBool false))) (Cons (Pair " null " (Ok (JNull)))
+  (Cons (Pair "[ ]" (Ok (JArr (Nil)))) (Cons (Pair "{ }" (Ok (JObj (Nil))))
+  (Nil)))))))))))
+)
+; The errors: the offset where each problem was found and why.
+(def internal.error-cases : (-> Unit (! [exn] (List (Pair String (Result Json JsonError))))) (fn ()
+  (let ((nul (internal.from-codes (Cons 0 (Nil)))))
+    (map (fn (p) (match p ((Pair d (Pair i why)) (Pair d (Err (JsonError i why))))))
+      (Cons (Pair "" (Pair 0 "unexpected end of input")) (Cons (Pair " " (Pair 1 "unexpected end of input")) (Cons (Pair "[" (Pair 1 "unexpected end of input"))
+      (Cons (Pair "[1,]" (Pair 3 "unexpected character")) (Cons (Pair "{\"a\":}" (Pair 5 "unexpected character"))
+      (Cons (Pair "01" (Pair 1 "trailing characters")) (Cons (Pair "-01" (Pair 2 "trailing characters")) (Cons (Pair "[] x" (Pair 3 "trailing characters"))
+      (Cons (Pair "1." (Pair 2 "bad number")) (Cons (Pair "-" (Pair 0 "bad number")) (Cons (Pair "[-]" (Pair 1 "bad number")) (Cons (Pair "-a" (Pair 0 "bad number"))
+      (Cons (Pair "-/" (Pair 0 "bad number")) (Cons (Pair "-:" (Pair 0 "bad number"))
+      (Cons (Pair "1.e2" (Pair 2 "bad number")) (Cons (Pair "[1e]" (Pair 3 "bad number")) (Cons (Pair "1e+" (Pair 3 "bad number")) (Cons (Pair "1.5E-" (Pair 5 "bad number")) (Cons (Pair "1e/" (Pair 2 "bad number")) (Cons (Pair "1e:" (Pair 2 "bad number"))
+      (Cons (Pair "1e400" (Pair 0 "number out of range")) (Cons (Pair "[-1e400]" (Pair 1 "number out of range"))
+      (Cons (Pair (string-append "1" (repeat 400 "0")) (Pair 0 "number out of range"))
+      (Cons (Pair "\"\\ud83d\"" (Pair 1 "lone surrogate")) (Cons (Pair "\"\\ude00\"" (Pair 1 "lone surrogate")) (Cons (Pair "\"\\udfff\"" (Pair 1 "lone surrogate"))
+      (Cons (Pair "\"\\udc00\"" (Pair 1 "lone surrogate")) (Cons (Pair "\"\\udc00\\udc00\"" (Pair 1 "lone surrogate"))
+      (Cons (Pair "\"\\ud83dxudc00\"" (Pair 1 "lone surrogate")) (Cons (Pair "\"\\ud83d\\Udc00\"" (Pair 1 "lone surrogate"))
+      (Cons (Pair "\"\\ud83dx\"" (Pair 1 "lone surrogate")) (Cons (Pair "\"\\ud83d\\x\"" (Pair 1 "lone surrogate")) (Cons (Pair "\"\\ud83d\\u0041\"" (Pair 1 "lone surrogate"))
+      (Cons (Pair "\"\\ud800\\udbff\"" (Pair 1 "lone surrogate")) (Cons (Pair "\"\\ud800\\ue000\"" (Pair 1 "lone surrogate")) (Cons (Pair "\"ab\\ud800\\u12\"" (Pair 3 "lone surrogate"))
+      (Cons (Pair "[1 2]" (Pair 3 "expected ',' or ']'")) (Cons (Pair "[1" (Pair 2 "expected ',' or ']'"))
+      (Cons (Pair "{\"a\":1 \"b\":2}" (Pair 7 "expected ',' or '}'")) (Cons (Pair "{\"a\":1" (Pair 6 "expected ',' or '}'"))
+      (Cons (Pair "{\"a\" 1}" (Pair 5 "expected ':'")) (Cons (Pair "{\"a\"" (Pair 4 "expected ':'"))
+      (Cons (Pair "{1:2}" (Pair 1 "expected a string key")) (Cons (Pair "{\"a\":1,}" (Pair 7 "expected a string key")) (Cons (Pair "{" (Pair 1 "expected a string key"))
+      (Cons (Pair "\"\t\"" (Pair 1 "control character in string")) (Cons (Pair (string-append "\"a" (string-append nul "\"")) (Pair 2 "control character in string"))
+      (Cons (Pair (string-append "\"" (string-append (internal.from-codes (Cons 31 (Nil))) "\"")) (Pair 1 "control character in string"))
+      (Cons (Pair "\"abc" (Pair 4 "unterminated string")) (Cons (Pair "{\"a" (Pair 3 "unterminated string"))
+      (Cons (Pair "\"\\x\"" (Pair 1 "bad escape")) (Cons (Pair "\"\\" (Pair 1 "bad escape"))
+      (Cons (Pair "\"\\u12g4\"" (Pair 1 "bad \\u escape")) (Cons (Pair "\"\\ug234\"" (Pair 1 "bad \\u escape")) (Cons (Pair "\"\\u1g34\"" (Pair 1 "bad \\u escape"))
+      (Cons (Pair "\"\\u123g\"" (Pair 1 "bad \\u escape")) (Cons (Pair "\"\\u12" (Pair 1 "bad \\u escape"))
+      (Cons (Pair "tr" (Pair 0 "unexpected character")) (Cons (Pair "[f" (Pair 1 "unexpected character"))
+      (Cons (Pair "nul" (Pair 0 "unexpected character")) (Cons (Pair "trué" (Pair 0 "unexpected character")) (Cons (Pair "[tru]" (Pair 1 "unexpected character"))
+      (Cons (Pair "NaN" (Pair 0 "unexpected character")) (Cons (Pair "Infinity" (Pair 0 "unexpected character")) (Cons (Pair "+1" (Pair 0 "unexpected character"))
+      (Cons (Pair ".5" (Pair 0 "unexpected character")) (Cons (Pair "'a'" (Pair 0 "unexpected character")) (Cons (Pair "/" (Pair 0 "unexpected character"))
+      (Cons (Pair ":" (Pair 0 "unexpected character")) (Cons (Pair (string-append "[" (string-append nul "]")) (Pair 1 "unexpected character"))
+      (Nil))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+)))))))))))))
+; Documents that parse, for the reparse property.
+(def internal.corpus : (-> Unit (! [] (List String))) (fn ()
+  (Cons " {\"a\": [1, 2.5, -0, 1e2, true, null, \"x\\u00e9\\ud83d\\ude00\\n\"], \"a\": {}} "
+  (Cons "[]" (Cons "{}" (Cons "[[[]]]" (Cons "\"\"" (Cons "  0  " (Cons "{\"\":\"\"}" (Cons "[1e-7,-1.5E3]"
+  (Cons "{\"id\":7,\"name\":\"item 7 é\",\"tags\":[\"a\",\"b\\n\"],\"v\":7.5}"
+  (Nil))))))))))))
+
+(spec internal.ws : (-> Bytes Int (! [exn] Int))
+  ; the bytes it skips are exactly JSON's four whitespace bytes.
+  (prop skips (fn () (eq (filter (fn (c) (eq (internal.ws (string->bytes (internal.from-codes (Cons c (Cons 0 (Nil))))) 0) 1)) (range 0 128))
+    (Cons 9 (Cons 10 (Cons 13 (Cons 32 (Nil))))))))
+  (prop run (fn () (eq (internal.ws (string->bytes (internal.from-codes (Cons 120 (Cons 32 (Cons 9 (Cons 10 (Cons 13 (Cons 32 (Cons 120 (Cons 0 (Nil))))))))))) 1) 6))))
+(spec internal.digits : (-> Bytes Int (! [exn] Int))
+  (prop skips (fn () (eq (filter (fn (c) (eq (internal.digits (string->bytes (internal.from-codes (Cons c (Cons 0 (Nil))))) 0) 1)) (range 0 128))
+    (range 48 58))))
+  (prop run (fn () (eq (internal.digits (string->bytes (internal.from-codes (Cons 45 (Cons 48 (Cons 57 (Cons 53 (Cons 46 (Cons 0 (Nil))))))))) 1) 4))))
+(spec internal.hexval : (-> Int (! [] Int))
+  (prop hex-digits (fn () (eq (filter (fn (c) (>= (internal.hexval c) 0)) (range -1 256))
+    (append (range 48 58) (append (range 65 71) (range 97 103))))))
+  (prop values (fn () (eq (map internal.hexval (append (range 48 58) (append (range 65 71) (range 97 103))))
+    (append (range 0 16) (range 10 16)))))
+  (prop others (fn () (let ((hex (append (range 48 58) (append (range 65 71) (range 97 103)))))
+    (all (fn (c) (if (any (fn (h) (eq h c)) hex) true (eq (internal.hexval c) -1))) (range -1 256))))))
+
+(spec json-parse : (-> String (! [exn] (Result Json JsonError)))
+  ; guard: the Err arm, as non-finite j don't print.
+  (prop round-trip (fn (j) (internal.round-trips json-parse 0 j)))
+  (prop pretty-round-trip (fn (k j) (internal.round-trips json-parse (+ 1 (bit-and k 7)) j)))
+  (prop nested-round-trip (fn (a b c) (internal.round-trips json-parse 0 (internal.nest a b c))))
+  (prop strings (fn (s) (eq (json-parse (internal.ok-text (json-print (JStr s)))) (Ok (JStr s)))))
+  (prop control-strings (fn (cs) (let ((s (from-chars (map (fn (c) (int->char (bit-and (char->int c) 31))) cs))))
+    (eq (json-parse (internal.ok-text (json-print (JStr s)))) (Ok (JStr s))))))
+  ; a value's text inside whitespace, and followed by anything else, which is refused there.
+  (prop surrounded (fn (j) (match (json-print j) ((Ok t)
+      (if (eq (json-parse (string-append " \t\n\r" (string-append t "\r\n\t "))) (Ok j))
+        (eq (json-parse (string-append t " x")) (Err (JsonError (+ 1 (string-length t)) "trailing characters")))
+        false))
+    ((Err _) true))))
+  (prop reparse (fn () (all (fn (d) (match (json-parse d) ((Ok j) (eq (json-parse (internal.ok-text (json-print j))) (Ok j))) ((Err _) false)))
+    (internal.corpus))))
+  (prop numbers (fn () (internal.parses-as json-parse (internal.number-cases))))
+  (prop strings-escapes (fn () (internal.parses-as json-parse (internal.string-cases))))
+  ; S5-3: objects keep their keys' order and duplicates.
+  (prop structure (fn () (internal.parses-as json-parse (internal.structure-cases))))
+  (prop errors (fn () (internal.parses-as json-parse (internal.error-cases))))
+  ; 512 containers may be open at once; the 513th [ or { is refused at its offset.
+  (prop depth (fn () (internal.array-depth-holds json-parse)))
+  (prop deep-objects (fn () (internal.object-depth-holds json-parse))))
+
 ; ---------------------------------------------------------------- laws
 
 ; The printers agree with their models on every finite value (the internals they reach are
@@ -385,3 +728,15 @@
         false)
       false)
     false))))
+; The parser's internals, through the fixed cases and generated values read back from their
+; compact and indented text.
+(law parse-fixtures (fn () (if (internal.parses-as json-parse (append (internal.number-cases) (append (internal.string-cases)
+    (append (internal.structure-cases) (internal.error-cases)))))
+  (all (fn (d) (match (json-parse d) ((Ok j) (internal.round-trips json-parse 0 j)) ((Err _) false))) (internal.corpus))
+  false)))
+; The depth bound, through the parser's recursion.
+(law parse-array-depth (fn () (internal.array-depth-holds json-parse)))
+(law parse-object-depth (fn () (internal.object-depth-holds json-parse)))
+(law parse-round-trips (fn (k a b c s) (if (internal.round-trips json-parse (bit-and k 3) (internal.nest a b c))
+  (eq (json-parse (internal.ok-text (json-print (JStr s)))) (Ok (JStr s)))
+  false)))

@@ -37,7 +37,14 @@ const ASSUMPTIONS: &[&str] = &[
     "http.internal.run",
     "int.gcd",
     "int.internal.pow-up",
+    "json.internal.digits",
+    "json.internal.elems",
+    "json.internal.members",
+    "json.internal.negated",
     "json.internal.quote-go",
+    "json.internal.str-go",
+    "json.internal.value",
+    "json.internal.ws",
     "list.internal.merge",
     "list.internal.merge-sort",
     "list.range",
@@ -363,6 +370,68 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: min is commutative (it returns one argument, at most both; its spec)",
     ),
     (
+        "json.internal.escape",
+        "lib.std.json.internal.escape/body/fn-body/arm[8]/rhs/arm[1]/rhs/else/cond/cond/arg[0]",
+        "- 56320\n+ 56319",
+        "equivalent: u = 56319 (0xDBFF) is a high surrogate and takes the branch above (55296 <= \
+         u <= 56319) first, so the low-surrogate test never sees it; for every other u, 56319 <= \
+         u and 56320 <= u agree",
+    ),
+    (
+        "json.internal.hexval",
+        "lib.std.json.internal.hexval/body/fn-body/cond/cond/arg[0]",
+        "- 48\n+ 47",
+        "equivalent: the only c the lower bound 47 adds is 47 ('/'), and then (- c 48) is -1, the \
+         value for a non-hex byte anyway",
+    ),
+    (
+        "json.internal.str-go",
+        "lib.std.json.internal.str-go/body/fn-body/let-body",
+        "- (if (> c 92) (lib.std.json.internal.str-go s b start (+ i 1) pieces) (if (> c 34) (if (eq c 92) (match (lib.std.json.internal.escape b (+ i 1)) ((Err e) (Err e)) ((Ok (Pair t k)) (lib.std.json.internal.str-go s b k k (lib.std.list.Cons t (lib.std.list.Cons (substring start i s) pieces))))) (lib.std.json.internal.str-go s b start (+ i 1) pieces)) (if (eq c 34) (Ok (Pair (lib.std.string.join \"\" (lib.std.list.reverse (lib.std.list.Cons (substring start i s) pieces))) (+ i 1))) (if (< c 32) (lib.std.json.internal.fail i (if (lib.std.json.internal.end? b i) \"unterminated string\" \"control character in string\")) (lib.std.json.internal.str-go s b start (+ i 1) pieces)))))\n+ (if false (lib.std.json.internal.str-go s b start (+ i 1) pieces) (if (> c 34) (if (eq c 92) (match (lib.std.json.internal.escape b (+ i 1)) ((Err e) (Err e)) ((Ok (Pair t k)) (lib.std.json.internal.str-go s b k k (lib.std.list.Cons t (lib.std.list.Cons (substring start i s) pieces))))) (lib.std.json.internal.str-go s b start (+ i 1) pieces)) (if (eq c 34) (Ok (Pair (lib.std.string.join \"\" (lib.std.list.reverse (lib.std.list.Cons (substring start i s) pieces))) (+ i 1))) (if (< c 32) (lib.std.json.internal.fail i (if (lib.std.json.internal.end? b i) \"unterminated string\" \"control character in string\")) (lib.std.json.internal.str-go s b start (+ i 1) pieces)))))",
+        "equivalent: a fast path only. A byte above 92 is neither a quote, a backslash nor a \
+         control byte, so the branches below the fast path continue the run for it too (the > 34 \
+         branch, not 92, recurses at i + 1 with the same start and pieces)",
+    ),
+    (
+        "json.internal.str-go",
+        "lib.std.json.internal.str-go/body/fn-body/let-body/cond/arg[1]",
+        "- 92\n+ 4611686018427387903",
+        "equivalent: a fast path only. A byte above 92 is neither a quote, a backslash nor a \
+         control byte, so the branches below the fast path continue the run for it too (the > 34 \
+         branch, not 92, recurses at i + 1 with the same start and pieces)",
+    ),
+    (
+        "json.internal.str-go",
+        "lib.std.json.internal.str-go/body/fn-body/let-body/cond/arg[1]",
+        "- 92\n+ 93",
+        "equivalent: a fast path only. A byte above 92 is neither a quote, a backslash nor a \
+         control byte, so the branches below the fast path continue the run for it too (the > 34 \
+         branch, not 92, recurses at i + 1 with the same start and pieces)",
+    ),
+    (
+        "json.internal.str-go",
+        "lib.std.json.internal.str-go/body/fn-body/let-body/else/cond/arg[1]",
+        "- 34\n+ 35",
+        "equivalent: c = 35 skips the > 34 branch (it is not a backslash there) and is not a \
+         quote or a control byte, so the last branch continues the run as the > 34 branch does",
+    ),
+    (
+        "json.internal.word",
+        "lib.std.json.internal.word/body/fn-body/let-body/cond/cond",
+        "- (< k (bytes-length b))\n+ (<= k (bytes-length b))",
+        "equivalent: k = (bytes-length b) slices the text's tail plus the sentinel 0 byte, which \
+         never equals a letter of true, false or null, so the comparison is false as the guard's \
+         is",
+    ),
+    (
+        "json.json-parse",
+        "lib.std.json.json-parse/body/fn-body/bind[0]/arg[1]",
+        "- #x\"00\"\n+ #x\"01\"",
+        "equivalent: the sentinel only has to end every scan: 1 is, like 0, not whitespace, a \
+         digit, a hex digit or a plain string byte (it is a control byte), and end? finds the end \
+         by length, not by the byte",
+    ),
+    (
         "json.internal.quote-go",
         "lib.std.json.internal.quote-go/body/fn-body/else/let-body/cond/arg[1]",
         "- 92\n+ 93",
@@ -581,6 +650,38 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("int.pow-is-repeated-multiplication", "int.internal.pow-up"),
     ("json.bad-path-composes", "json.internal.bad-arr"),
     ("json.bad-path-composes", "json.internal.bad-obj"),
+    ("json.parse-array-depth", "json.internal.elems"),
+    ("json.parse-array-depth", "json.internal.members"),
+    ("json.parse-array-depth", "json.internal.value"),
+    ("json.parse-object-depth", "json.internal.elems"),
+    ("json.parse-object-depth", "json.internal.members"),
+    ("json.parse-object-depth", "json.internal.value"),
+    ("json.parse-fixtures", "json.internal.elems"),
+    ("json.parse-fixtures", "json.internal.end?"),
+    ("json.parse-fixtures", "json.internal.escape"),
+    ("json.parse-fixtures", "json.internal.exponent"),
+    ("json.parse-fixtures", "json.internal.float-at"),
+    ("json.parse-fixtures", "json.internal.fraction"),
+    ("json.parse-fixtures", "json.internal.hex4"),
+    ("json.parse-fixtures", "json.internal.members"),
+    ("json.parse-fixtures", "json.internal.negated"),
+    ("json.parse-fixtures", "json.internal.number"),
+    ("json.parse-fixtures", "json.internal.str-go"),
+    ("json.parse-fixtures", "json.internal.value"),
+    ("json.parse-fixtures", "json.internal.word"),
+    ("json.parse-round-trips", "json.internal.elems"),
+    ("json.parse-round-trips", "json.internal.end?"),
+    ("json.parse-round-trips", "json.internal.escape"),
+    ("json.parse-round-trips", "json.internal.exponent"),
+    ("json.parse-round-trips", "json.internal.float-at"),
+    ("json.parse-round-trips", "json.internal.fraction"),
+    ("json.parse-round-trips", "json.internal.hex4"),
+    ("json.parse-round-trips", "json.internal.members"),
+    ("json.parse-round-trips", "json.internal.negated"),
+    ("json.parse-round-trips", "json.internal.number"),
+    ("json.parse-round-trips", "json.internal.str-go"),
+    ("json.parse-round-trips", "json.internal.value"),
+    ("json.parse-round-trips", "json.internal.word"),
     ("json.pretty-is-model", "json.internal.pretty"),
     ("json.pretty-is-model", "json.internal.pretty-arr"),
     ("json.pretty-is-model", "json.internal.pretty-kv"),
@@ -2404,7 +2505,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // assumptions; std.random 71: 2 types, 21 terms, 44 spec props, 2 laws and 2
         // assumptions; std.queue 74: 2 types, 23 terms, 46 spec props and 3 laws; std.heap 68: 2
         // types, 23 terms, 41 spec props, 1 law and 1 assumption; std.json's types, accessors and
-        // printing 116: 2 types, 45 terms, 64 spec props, 4 laws and 1 assumption).
+        // printing 116: 2 types, 45 terms, 64 spec props, 4 laws and 1 assumption; its parsing 61:
+        // 30 terms, 20 spec props, 4 laws and 7 assumptions).
         assert_eq!(
             (
                 u.changed.len(),
@@ -2413,7 +2515,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1463, 0, 1, 0),
+            (1, 1524, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.7.0");
@@ -2730,6 +2832,78 @@ fn json_printing_is_linear() {
             let c = image();
             let start = std::time::Instant::now();
             assert_eq!(eval_in(&c, &expr, &cfg), want, "{what}");
+            start.elapsed()
+        });
+        eprintln!("json: {what} in {t:?} (eval only)");
+    }
+}
+
+/// `n` objects of the shape `json_handles_100_kb_documents` parses, as JSON text.
+fn json_objects(n: usize) -> String {
+    let items: Vec<String> = (0..n)
+        .map(|i| format!(r#"{{"id":{i},"name":"item {i} é","tags":["a","b\n"],"v":{i}.5}}"#))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// `text` as an alang string literal.
+fn alang_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// std.json parses in steps linear in the text (N5a Task 10), under the default eval budget (10M
+/// steps):
+/// - 1,800 objects (112 kB, 9 values each) parse in about 5.1M steps, about 2,850 an object, so
+///   about 3,400 of them (214 kB) fit the budget; 900 of them (55 kB) parse and print back in
+///   about 4.1M.
+/// - 300 strings of 1,000 plain chars (300 kB) parse in about 4.8M steps, about 16 a byte. The
+///   parser reads the text's bytes (`string->bytes`, then `bytes-get`) and cuts one substring per
+///   plain run. Reading chars with `string-char-at` (the plan's prototype) took about 13.9M steps
+///   here, and cutting a substring per char about 14.8M: both run out of the budget.
+#[test]
+fn json_handles_100_kb_documents() {
+    let objects = json_objects(1800);
+    let half = json_objects(900);
+    assert_eq!((objects.len(), half.len()), (111_871, 54_571));
+    let para: String = "The quick brown fox jumps over the lazy dog, and then naps. "
+        .repeat(17)
+        .chars()
+        .take(1000)
+        .collect();
+    let strings = format!("[{}]", vec![format!("\"{para}\""); 300].join(","));
+    let count = |doc: &str| {
+        format!(
+            "(use std.list) (use std.json) \
+             (match (json-parse {}) ((Ok (JArr xs)) (length xs)) (_ -1))",
+            alang_string(doc)
+        )
+    };
+    let reprint = format!(
+        "(use std.json) (match (json-parse {}) \
+           ((Ok j) (match (json-print j) ((Ok t) (string-length t)) ((Err _) -2))) ((Err _) -1))",
+        alang_string(&half)
+    );
+    for (what, expr, want) in [
+        (
+            "1,800 objects (112 kB) through json-parse",
+            count(&objects),
+            "1800",
+        ),
+        (
+            "900 objects (55 kB) through json-parse and json-print",
+            reprint,
+            "54571",
+        ),
+        (
+            "300 strings of 1,000 chars (300 kB) through json-parse",
+            count(&strings),
+            "300",
+        ),
+    ] {
+        let t = big_stack(move || {
+            let c = image();
+            let start = std::time::Instant::now();
+            assert_eq!(eval_in(&c, &expr, &Config::default()), want, "{what}");
             start.elapsed()
         });
         eprintln!("json: {what} in {t:?} (eval only)");

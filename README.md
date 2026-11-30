@@ -33,7 +33,8 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 ### Upgrading
 
 The current image format is 6 (L1: data options, `(opaque)`, `(generate-via f)` and
-`(canonical-via g)`; std 0.5.0, whose Map and Set are opaque). Format 5 is S1's: every builtin and
+`(canonical-via g)`; std 0.5.0 made Map and Set opaque, and 0.6.0 gives every public std definition
+its type). Format 5 is S1's: every builtin and
 std function takes the value it works on last, except math and comparison operators and symmetric
 combiners; std 0.4.0. An image of format 4 or
 older is refused with `store.needs_rewrite`: its code calls builtins and std in the old argument
@@ -54,7 +55,7 @@ new file in the current format, leaving the old file untouched; an image without
 builtin std. Every source is resolved and inferred again (a heap read at a type variable now has
 `div`, so some hashes change; fresh locks and notes follow their definitions to the new ones).
 The copy keeps its std 0.4.0 until `alang lib upgrade --codebase NEW lib.std builtin` (try
-`--dry-run` first) brings std 0.5.0, whose Map and Set are opaque: code that takes one apart or
+`--dry-run` first) brings the current std, whose Map and Set are opaque (since 0.5.0): code that takes one apart or
 builds one outside `std.map` or `std.set` goes to `todo` with `resolve.opaque_ctor`; rewrite it
 with their functions. It still refuses an image with `store.prelude_conflict` when a current name
 is now a builtin or prelude name.

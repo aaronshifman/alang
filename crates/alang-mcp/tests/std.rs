@@ -832,7 +832,7 @@ fn the_version_is_the_manifests() {
 /// L1 makes Map and Set opaque, which changes std's API (A11).
 #[test]
 fn the_version_is_0_5_0() {
-    assert_eq!(std_bundle().manifest.version, "0.5.0");
+    assert_eq!(std_bundle().manifest.version, "0.6.0");
 }
 
 /// Map and Set are opaque, generated through their from-list and compared through their
@@ -1558,10 +1558,10 @@ fn std_argument_order_matches_s1() {
 }
 
 /// An image made with std 0.4.0 (S1's, the std of the image format before L1's) upgrades to the
-/// embedded 0.5.0, whose Map is opaque (L1 A12; plan Task 13). The fixture stands in for 0.4.0:
-/// its version and a transparent `std.map.Map` with the constructors 0.5.0 keeps (if hashing
-/// changes, repack it; `alang-cli`'s migrate tests say how). Propagation applies the opaque rule
-/// (Task 5): user code that takes a Map apart or builds one outside `std.map` goes to todo with
+/// embedded std, whose Map is opaque since 0.5.0 (L1 A12; plan Task 13). The fixture stands in
+/// for 0.4.0: its version and a transparent `std.map.Map` with the constructors 0.5.0 keeps (if
+/// hashing changes, repack it; `alang-cli`'s migrate tests say how). Propagation applies the
+/// opaque rule (Task 5): user code that takes a Map apart or builds one outside `std.map` goes to todo with
 /// `resolve.opaque_ctor`, and code that only calls std.map moves.
 #[test]
 fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
@@ -1586,7 +1586,7 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
         assert!(c.todo().unwrap().is_empty());
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.5.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.map.Map"),
             "{:?}",
@@ -1660,7 +1660,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
             (1, 872, 0, 1, 0),
             "{u:?}"
         );
-        assert_eq!(c.libs().unwrap()[0].version, "0.5.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
         assert!(u.removed.is_empty(), "{:?}", u.removed);
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.version"),
@@ -1697,7 +1697,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
-    assert_eq!(eval("banner")["value"], "\"v0.5.0\"");
+    assert_eq!(eval("banner")["value"], "\"v0.6.0\"");
     assert_eq!(eval("three")["value"], "3");
     // Exactly one library, the embedded std: same version and the same content state.
     let libs = w
@@ -1709,12 +1709,12 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         json!([{
             "mount": "lib.std",
             "name": "std",
-            "version": "0.5.0",
+            "version": "0.6.0",
             "state": b.manifest.state.to_string(),
             "source": BUILTIN,
         }]),
         "{libs:#}"
     );
-    assert_eq!(b.manifest.version, "0.5.0");
+    assert_eq!(b.manifest.version, "0.6.0");
     drop(w);
 }

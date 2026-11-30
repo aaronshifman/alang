@@ -1,1 +1,1 @@
-(def version : String "0.5.0")
+(def version : String "0.6.0")

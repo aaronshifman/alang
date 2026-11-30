@@ -1972,18 +1972,12 @@ fn small_domains_are_exhaustive() {
     });
 }
 
-/// The modules N5a added to or changed, held to `stuck_in_todo == 0` by
-/// `adequacy_has_no_unlisted_survivors`.
-const N5A_MODULES: &[&str] = &[
-    "lib.std.list.",
-    "lib.std.string.",
-    "lib.std.float.",
-    "lib.std.bytes.",
-    "lib.std.random.",
-    "lib.std.queue.",
-    "lib.std.heap.",
-    "lib.std.json.",
-];
+/// The modules exempt from `adequacy_has_no_unlisted_survivors`'s `stuck_in_todo == 0` bar,
+/// which holds every other module to it. These modules have pre-existing stuck mutants on main
+/// (map 192, path 1, task 3) that predate the bar. Fixing them (annotating the subjects' types so
+/// their mutants check) is a logged follow-up, tracked in the project TODO and out of N7a's scope;
+/// drop a module from this list once its stuck mutants are fixed.
+const STUCK_IN_TODO_EXEMPT: &[&str] = &["lib.std.map.", "lib.std.path.", "lib.std.task."];
 
 #[test]
 #[ignore = "slow: cargo test --release -p alang-mcp --test std -- --ignored"]
@@ -2035,16 +2029,27 @@ fn adequacy_has_no_unlisted_survivors() {
         for (name, target) in runs {
             let a = adequacy(&mut c, &name, target.as_deref(), &cfg)
                 .unwrap_or_else(|d| panic!("{name}: {d:?}"));
+            eprintln!(
+                "adequacy {name} -> {}: {}/{} killed, {} survived, {} stuck in todo",
+                rel(&a.subject),
+                a.killed,
+                a.run,
+                a.survived.len(),
+                a.stuck_in_todo
+            );
             if a.unrun > 0 || a.capped > 0 {
                 failures.push(format!("{name}: {} unrun, {} capped", a.unrun, a.capped));
             }
-            // N5a's bar (A23): no mutant of its modules may leave a definition the properties
-            // reach in todo. Older modules already have some (map, http, path, task).
-            let n5a = |n: &str| N5A_MODULES.iter().any(|m| n.starts_with(m));
-            if a.stuck_in_todo > 0
-                && (n5a(&name) || n5a(&a.subject) || target.as_deref().is_some_and(n5a))
+            // No mutant may leave a definition the properties reach in todo (A23, A35), except in
+            // the modules STUCK_IN_TODO_EXEMPT names.
+            let exempt = |n: &str| STUCK_IN_TODO_EXEMPT.iter().any(|m| n.starts_with(m));
+            if a.stuck_in_todo > 0 && !exempt(&a.subject) && !target.as_deref().is_some_and(exempt)
             {
-                failures.push(format!("{name}: {} stuck in todo", a.stuck_in_todo));
+                failures.push(format!(
+                    "{name}: {} mutants stuck in todo (adequacy.stuck_in_todo): annotate the \
+                     subject's type so its mutants check",
+                    a.stuck_in_todo
+                ));
             }
             if a.run == 0 {
                 if NO_MUTANTS.iter().any(|(s, _)| *s == rel(&a.subject)) {

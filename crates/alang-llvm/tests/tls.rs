@@ -416,7 +416,9 @@ fn tls_is_not_linked_without_tls() {
     assert!(size < 1_000_000, "hello is {size} bytes");
 }
 
-/// Three clients at once over one scope, each echoing a distinct 64 KiB payload.
+/// Three clients at once over one scope, each echoing a distinct 64 KiB payload. Each reads the
+/// echo in a task of its own while it writes, so the test never relies on the socket buffers
+/// holding a whole payload.
 #[test]
 fn differential_echo_of_three_clients() {
     if !have_clang() {
@@ -425,7 +427,7 @@ fn differential_echo_of_three_clients() {
     let ca = Ca::new("alang test CA");
     let srv = serve(&good_leaf(&ca), Mode::Echo);
     let d = format!(
-        "{}(def client (fn (k) (let ((t (ok (dial \"localhost\"))) (b (bytes-from-array (array-new 65536 k))) (w (ok (tls-write b t))) (r (ok (read-n t 65536 #x\"\")))) (if (eq r b) (bytes-length r) -1))))\n",
+        "{}(def client (fn (k) (scope (fn (s) (let ((t (ok (dial \"localhost\"))) (b (bytes-from-array (array-new 65536 k))) (r (spawn (fn () (read-n t 65536 #x\"\")) s)) (w (ok (tls-write b t))) (got (ok (await r)))) (if (eq got b) (bytes-length got) -1))))))\n",
         defs(srv.port, &ca)
     );
     let lines = vec![

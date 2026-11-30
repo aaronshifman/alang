@@ -979,8 +979,9 @@ const TLS_GROUP_FROM: i64 = 7;
 /// runs on it afterwards. At `IMAGE_VERSION` the stamp is a no-op. Below it, std is removed: the
 /// embedded std is this alang's, which an older image's std is not. It may use TlsError or
 /// NetError (std.net) where an image from before `TLS_GROUP_FROM` could not, so stripping a group
-/// under it would leave a dangling reference. Below `TLS_GROUP_FROM` (before N6) the tls prelude
-/// group (TlsError) is removed too, and at format 3 (before N4) the net prelude group (NetError)
+/// under it would leave a dangling reference, and it may call built-ins (such as `within`) that a
+/// format-8 or older image's names may clash with. Below `TLS_GROUP_FROM` (before N6) the tls
+/// prelude group (TlsError) is removed too, and at format 3 (before N4) the net prelude group (NetError)
 /// as well, tls first since TlsError's `TlsNet` refers to NetError.
 fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
     let p = dir.join("old.alang");
@@ -1300,7 +1301,7 @@ fn opening_an_image_from_before_y1_needs_migration() {
 fn migrate_refuses_names_that_are_now_catch_builtins() {
     // N7a: `catch-fault` and `within` are now built-ins. So a top-level term with one of these
     // names clashes, and a namespaced name ending in one (`geo.within`) is reserved. This alang
-    // refuses them both, so they are defined under other names and renamed in SQL.
+    // refuses them all, so they are defined under other names and renamed in SQL.
     let d = temp("catch-builtins");
     let rename = |from: &str, to: &str, src: &str| {
         format!(
@@ -1310,6 +1311,7 @@ fn migrate_refuses_names_that_are_now_catch_builtins() {
     };
     let sql = [
         rename("side", "catch-fault", "(def catch-fault 2)"),
+        rename("other", "within", "(def within 3)"),
         rename("geo.withix", "geo.within", "(def geo.within 4)"),
     ]
     .concat();
@@ -1318,7 +1320,7 @@ fn migrate_refuses_names_that_are_now_catch_builtins() {
     let msg = prelude_conflict(&d, &old);
     assert!(
         msg.contains(
-            "define term `catch-fault`, term `geo.within` (ends in `within`), \
+            "define term `catch-fault`, term `geo.within` (ends in `within`), term `within`, \
              which are now built-ins, or end in one"
         ),
         "{msg}"

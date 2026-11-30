@@ -412,13 +412,16 @@ fn instructions_name_every_builtin_and_prelude_type() {
 
 #[test]
 fn the_instructions_explain_catch_fault_and_within() {
-    // N7a: within ms f with ms <= 0 expires at once, which timeout 0 does not (orchestrator,
+    // N7a: within ms f with ms <= 0 has already expired, which timeout 0 has not (orchestrator,
     // 2026-11-30: the contrast must be stated).
     for s in [
         "catch-fault",
         "within ms f",
         "unlike timeout 0",
         "stack overflow",
+        "deadlock",
+        "eval.panic",
+        "within and catch-fault callbacks may",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }
@@ -509,7 +512,6 @@ fn builtin_types_shown_are_their_real_types() {
             "list-dir",
             "now-ms",
             "println",
-            "race",
             "random-seed",
             "read-file",
             "read-file-bytes",

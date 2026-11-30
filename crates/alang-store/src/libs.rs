@@ -1385,7 +1385,7 @@ impl Codebase {
                     b.manifest.name, b.manifest.version, b.manifest.state
                 ),
             )
-            .hint("the bundle was changed after packing; pack it again")));
+            .hint("the bundle was changed after packing, or it was packed by an older alang: re-pack it with this one")));
         }
         let row = Lib {
             mount: mount.to_string(),

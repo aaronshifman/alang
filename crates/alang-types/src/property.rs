@@ -355,19 +355,27 @@ pub fn no_generate_via_hint(env: &Env, reason: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // Outside the type's namespace its constructors are refused (A9): the value is built
+    // through what the namespace defines.
+    let ns = alang_syntax::namespace_of(n);
+    let api = if ns.is_empty() {
+        String::new()
+    } else {
+        format!(" with its API in `{ns}` (its constructors work only there)")
+    };
     let take = match d.ctors.as_slice() {
         [] => String::new(),
         [c] if c.fields.is_empty() => format!(
-            ", or build `({})` inside the property, since it has no fields",
+            ", or build `({})` inside the property{api}, since it has no fields",
             c.name
         ),
         [c] => format!(
-            ", or take {} (the fields of `{}`) and build the value inside the property",
+            ", or take {} (the fields of `{}`) and build the value inside the property{api}",
             quoted(fields(c)),
             c.name
         ),
         cs => format!(
-            ", or take the fields of one of its constructors ({}) and build the value inside the property",
+            ", or take the fields of one of its constructors ({}) and build the value inside the property{api}",
             cs.iter()
                 .map(|c| {
                     let mut parts = vec![c.name.clone()];

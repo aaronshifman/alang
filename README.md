@@ -47,6 +47,8 @@ hash, so the import refuses it with `lib.state_mismatch`, naming the hash its co
 set `state` in that bundle's `lib.toml` to it (for a bundle nested under another, also the `state`
 in the parent's `[deps.NAME]` entry, then the parent's own when it is refused in turn) and import
 again. An export tree from before S1 is refused likewise, with `import.needs_rewrite`.
+A bundle packed by an alang before L1 can also be refused with `lib.state_mismatch`, since L1
+changed some definitions' hashes: re-pack it from its source with this alang.
 A format-5 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
 new file in the current format, leaving the old file untouched; an image without std gains the
 builtin std. Every source is resolved and inferred again (a heap read at a type variable now has
@@ -93,7 +95,9 @@ instead (`map-from-list`, `map-put`, …). `(generate-via f)` makes a generated 
 the type `(f r)` for a generated `r`, here a `(List (Pair k v))`, so generated maps are valid; an
 opaque type without it can't be a property input (`check.ungeneratable`). `(canonical-via g)`
 makes `eq`, `compare`, `hash` and `show` see `(g v)` instead of the tree, so two maps with the
-same bindings are equal and print as `(map-from-list …)`. f and g are pure definitions in the
+same bindings are equal and print as `(map-from-list …)`. It also makes those four legal at a
+type that holds a function: they judge its values by their view, which may not hold one. f and g
+are pure definitions in the
 type's namespace (or an `internal` one below it). A type with both options gets a law,
 `T/round-trip` (`(eq (f (g v)) v)`), that `check T` runs. `prove` does not attempt properties
 whose inputs hold an opaque type, or that use `eq`, `compare`, `hash` or `show` at a type holding

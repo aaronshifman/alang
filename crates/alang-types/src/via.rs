@@ -544,7 +544,7 @@ fn canonical_problem(env: &Env, d: &DataInfo, g: &str, s: &Scheme) -> Option<(St
     if !structural(env, res) {
         return Some((
             format!(
-                "{actual}, whose result can hold a function or a value eq cannot compare (Ref, Array, Chan, ...)"
+                "{actual}, whose result can hold a function or a value eq cannot compare (Chan, Mutex, Task, Conn, ...)"
             ),
             format!(
                 "make `{g}` return a value without functions, such as a sorted list of `{t}`'s parts"

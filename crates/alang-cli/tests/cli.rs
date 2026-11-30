@@ -2515,7 +2515,7 @@ fn an_old_version_of_a_type_keeps_its_canonical_function_natively() {
 
 /// A canonical map (a search tree seen through its in-order bindings, L1 A6) built in two
 /// orders is one value to eq, compare and hash, natively as under eval, and shows as
-/// `(f c)` (A7). Self-contained, so it runs before std's Map is canonical (Task 12).
+/// `(f c)` (A7). Self-contained, so it does not depend on std's Map.
 #[test]
 fn canonical_maps_agree_natively() {
     let src = "(data (L a) (N) (C a (L a)))

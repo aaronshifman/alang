@@ -88,7 +88,7 @@ fn opaque_inputs_and_canonical_eq_are_not_attempted() {
 }
 
 /// The same through `check`: canonical uses are not attempted, and mentioning the types is
-/// proved. (Opaque inputs need the via harness to be sampled: Task 9, std's Map in Task 12.)
+/// proved. (Opaque inputs are sampled through the via harness.)
 #[test]
 fn check_does_not_prove_canonical_uses_and_proves_mentions() {
     if alang_smt::test_solver().is_none() {
@@ -112,8 +112,8 @@ fn check_does_not_prove_canonical_uses_and_proves_mentions() {
     }
 }
 
-// Task 9: generate-via inputs. std's Map is not opaque until Task 12, so these use `km.KMap`,
-// a self-contained opaque map from Int keys: an association list kept sorted by key, with no
+// Generate-via inputs. alang-check cannot depend on std (it comes with alang-mcp), so these
+// use `km.KMap`, a self-contained opaque map from Int keys: an association list kept sorted by key, with no
 // key twice. Generated straight from its constructor it would break that invariant; through
 // its generate-via it cannot. The std-Map versions are in alang-mcp's tests/std_opaque.rs.
 const KMAP: &str = "(namespace km)
@@ -215,7 +215,7 @@ fn an_opaque_input_without_generate_via_is_refused_with_a_hint() {
     assert!(d.message.contains("opaque"), "{}", d.message);
     assert_eq!(
         d.hint.as_deref().unwrap(),
-        "`s.Sealed` is opaque and declares no generate-via: add `(generate-via f)` to it, or take `Int` (the fields of `s.S`) and build the value inside the property"
+        "`s.Sealed` is opaque and declares no generate-via: add `(generate-via f)` to it, or take `Int` (the fields of `s.S`) and build the value inside the property with its API in `s` (its constructors work only there)"
     );
     // Several constructors, inside another type: each is named with its fields.
     c.define("(namespace s)\n(data (Two a) (opaque) (One) (More a Int))\n(def two-id : (forall (a) (-> (Pair (Two a) Int) (Pair (Two a) Int))) (fn (x) x))")
@@ -229,7 +229,7 @@ fn an_opaque_input_without_generate_via_is_refused_with_a_hint() {
         .unwrap_or_else(|| panic!("{ds:?}"));
     assert_eq!(
         d.hint.as_deref().unwrap(),
-        "`s.Two` is opaque and declares no generate-via: add `(generate-via f)` to it, or take the fields of one of its constructors (`(s.One)`, `(s.More a Int)`) and build the value inside the property",
+        "`s.Two` is opaque and declares no generate-via: add `(generate-via f)` to it, or take the fields of one of its constructors (`(s.One)`, `(s.More a Int)`) and build the value inside the property with its API in `s` (its constructors work only there)",
         "{}",
         d.message
     );

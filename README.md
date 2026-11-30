@@ -7,7 +7,8 @@ hashed definitions in one SQLite file, which you change through an MCP server or
 CLI. Definitions run in an interpreter (`eval`) or compile to native executables through LLVM
 (`build`). Specs, laws and `refines` state properties that are checked on generated inputs
 (sampled, exhaustively up to a size, or proved by an SMT solver), and a human can lock them so agents can't weaken them.
-There are namespaces, read-only libraries (every new image gets `lib.std`), and structured
+There are namespaces, read-only libraries (every new image gets `lib.std`: list option result
+string char int map set array path fs json random queue heap float bytes task net http), and structured
 concurrency (scopes, tasks, channels, mutexes), and effects you declare yourself, with
 handlers.
 
@@ -175,7 +176,8 @@ Besides Int, String, Char, array, ref, console and file operations, there are:
   is Int power and returns an `(Option Int)`), `is-nan is-infinite is-finite`, and
   `string->float : (-> String (Option Float))`. The literals `#nan`, `#inf` and `#-inf` are
   how `show` prints them; `eq`, `compare` and `hash` treat every NaN as one value, ordered after
-  `#inf`.
+  `#inf`. Sampled Floats include these edge values, `-0.0`, subnormals and huge magnitudes, so
+  guard float laws, e.g. with `is-finite`.
 - **Bitwise ops** on the 63-bit two's-complement Int: `bit-and bit-or bit-xor bit-not bit-count
   shift-left shift-right shift-right-logical`; `(shift-left k x)` shifts x by k. A shift amount
   outside 0..=62 faults with `int.bad_shift`.
@@ -187,7 +189,8 @@ Besides Int, String, Char, array, ref, console and file operations, there are:
   `eval.index_out_of_bounds`, and an array element outside 0..=255 given to `bytes-from-array`
   with `eval.bad_byte`.
 - **`random-seed : (-> Unit (! [io] Int))`**, 63 bits of OS entropy. Properties may not do io,
-  so a property that needs randomness takes its seed as a generated argument.
+  so a property that needs randomness takes its seed as a generated argument and passes it to
+  std.random's `random-from-seed` (or takes a std.random `Gen` as the argument).
 
 ## Networking
 

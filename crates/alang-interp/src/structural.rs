@@ -651,22 +651,8 @@ mod tests {
         let local = "127.0.0.1:80".parse().unwrap();
         let peer = "[::1]:9".parse().unwrap();
         let ids = [
-            h.add_sock(crate::Sock {
-                socket: None,
-                local,
-                peer: Some(peer),
-                writer: None,
-                tls: None,
-                sni: String::new(),
-            }),
-            h.add_sock(crate::Sock {
-                socket: None,
-                local,
-                peer: None,
-                writer: None,
-                tls: None,
-                sni: String::new(),
-            }),
+            h.add_sock(crate::Sock::plain(None, local, Some(peer))),
+            h.add_sock(crate::Sock::plain(None, local, None)),
         ];
         let c = h.alloc(Obj::Conn(ids[0]));
         let l = h.alloc(Obj::Listener(ids[1]));
@@ -676,14 +662,7 @@ mod tests {
         assert!(eq(&h, &prog(), c, l, &mut budget()).is_err());
         assert!(compare(&h, &prog(), l, c, &mut budget()).is_err());
         // A Conn always has a peer (ConnAddrs says the same).
-        let lone = h.add_sock(crate::Sock {
-            socket: None,
-            local,
-            peer: None,
-            writer: None,
-            tls: None,
-            sni: String::new(),
-        });
+        let lone = h.add_sock(crate::Sock::plain(None, local, None));
         let bad = h.alloc(Obj::Conn(lone));
         assert_eq!(
             show(&h, &prog(), bad, &mut budget()).unwrap_err().code,
@@ -692,21 +671,26 @@ mod tests {
         assert!(hash(&h, &prog(), c, &mut budget()).is_err());
         // A TlsConn prints its addresses and server name, and is opaque like a Conn.
         let tid = h.add_sock(crate::Sock {
-            socket: None,
-            local,
-            peer: Some(peer),
-            writer: None,
-            tls: None,
             sni: "example.org".into(),
+            ..crate::Sock::plain(None, local, Some(peer))
         });
         let t = h.alloc(Obj::TlsConn(tid));
         assert_eq!(
             show(&h, &prog(), t, &mut budget()).unwrap(),
             "<tls 127.0.0.1:80 -> [::1]:9 (example.org)>"
         );
-        assert!(eq(&h, &prog(), t, c, &mut budget()).is_err());
-        assert!(compare(&h, &prog(), c, t, &mut budget()).is_err());
-        assert!(hash(&h, &prog(), t, &mut budget()).is_err());
+        assert_eq!(
+            eq(&h, &prog(), t, c, &mut budget()).unwrap_err().code,
+            "internal"
+        );
+        assert_eq!(
+            compare(&h, &prog(), c, t, &mut budget()).unwrap_err().code,
+            "internal"
+        );
+        assert_eq!(
+            hash(&h, &prog(), t, &mut budget()).unwrap_err().code,
+            "internal"
+        );
     }
 
     #[test]

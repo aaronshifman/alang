@@ -225,9 +225,17 @@ fn every_codebase_stores_tls_error() {
     let g = c.data_group(&tls_prelude_hash()).unwrap();
     assert_eq!(g.len(), 1);
     let ctors: Vec<String> = g[0].ctors.iter().map(|k| k.name.clone()).collect();
-    assert_eq!(ctors.len(), 6);
-    assert!(ctors.contains(&"TlsNet".to_string()));
-    assert!(ctors.contains(&"Handshake".to_string()));
+    assert_eq!(
+        ctors,
+        [
+            "TlsNet",
+            "BadCert",
+            "NameMismatch",
+            "Expired",
+            "UntrustedRoot",
+            "Handshake"
+        ]
+    );
 }
 
 #[test]

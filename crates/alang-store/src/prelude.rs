@@ -205,11 +205,11 @@ const LATE_PRELUDE_CTORS: &[&str] = &[
     "NetOther",
 ];
 
-/// Built-in terms added by B1 and N4, after images may have been written. A current top-level
-/// term with one of these names would clash with it, and a namespaced name ending in one
-/// (`geo.round`) is reserved (`resolve::reserved`), so `alang migrate` refuses such an image up
-/// front (B1 spec §11). A fixed list rather than `alang_types::BUILTINS`, which gained these
-/// names over B1's and N4's tasks.
+/// Built-in terms added by B1, N4 and N6, after images may have been written. A current
+/// top-level term with one of these names would clash with it, and a namespaced name ending in
+/// one (`geo.round`) is reserved (`resolve::reserved`), so `alang migrate` refuses such an image
+/// up front (B1 spec §11). A fixed list rather than `alang_types::BUILTINS`, which gained these
+/// names over B1's, N4's and N6's tasks.
 const LATE_BUILTIN_TERMS: &[&str] = &[
     "sqrt",
     "floor",

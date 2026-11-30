@@ -2330,14 +2330,7 @@ impl Machine<'_, '_, '_> {
                 self.sock_room()?;
                 let r = net::listen(std::net::SocketAddr::new(ips[0], port)).and_then(|s| {
                     let local = net::local_addr(&s)?;
-                    let id = self.heap.add_sock(Sock {
-                        socket: Some(s),
-                        local,
-                        peer: None,
-                        writer: None,
-                        tls: None,
-                        sni: String::new(),
-                    });
+                    let id = self.heap.add_sock(Sock::plain(Some(s), local, None));
                     Ok(self.heap.alloc(Obj::Listener(id)))
                 });
                 self.net_result(r)
@@ -2559,14 +2552,7 @@ impl Machine<'_, '_, '_> {
             match net::start_connect(addr) {
                 Ok(net::Connect::Done(s)) => match conn_addrs(&s) {
                     Ok((local, peer)) => {
-                        let id = self.heap.add_sock(Sock {
-                            socket: Some(s),
-                            local,
-                            peer: Some(peer),
-                            writer: None,
-                            tls: None,
-                            sni: String::new(),
-                        });
+                        let id = self.heap.add_sock(Sock::plain(Some(s), local, Some(peer)));
                         let w = self.heap.alloc(Obj::Conn(id));
                         let w = self.net_result(Ok(w));
                         return Ok(PrimResult::Yield(w));
@@ -2854,14 +2840,7 @@ fn accepted((s, peer): (socket2::Socket, socket2::SockAddr)) -> Result<Sock, Net
     let peer = peer
         .as_socket()
         .ok_or_else(|| NetErr::Other("the peer has no IP address".into()))?;
-    Ok(Sock {
-        socket: Some(s),
-        local,
-        peer: Some(peer),
-        writer: None,
-        tls: None,
-        sni: String::new(),
-    })
+    Ok(Sock::plain(Some(s), local, Some(peer)))
 }
 
 /// Sends what the socket buffer takes. On Linux, `MSG_NOSIGNAL`: a write to a reset

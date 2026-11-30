@@ -93,10 +93,23 @@ impl Sock {
     /// addresses are never read. `local` is the placeholder `0.0.0.0:0` and `peer` is `None`
     /// until the connect succeeds and both are set, before its `Obj::Conn` is made.
     pub fn connecting(socket: socket2::Socket) -> Sock {
+        Sock::plain(
+            Some(socket),
+            std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            None,
+        )
+    }
+
+    /// A Conn's (`peer` set) or a Listener's (`peer` `None`) entry: no writer, no TLS state.
+    pub fn plain(
+        socket: Option<socket2::Socket>,
+        local: std::net::SocketAddr,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Sock {
         Sock {
-            socket: Some(socket),
-            local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-            peer: None,
+            socket,
+            local,
+            peer,
             writer: None,
             tls: None,
             sni: String::new(),
@@ -134,8 +147,8 @@ pub struct Heap {
     /// The ids of continuations freed since the machine last routed them to their owners
     /// (V7 H29): dropping one unwinds its segment later, at a drop point of its task.
     pub(crate) dropped: Vec<u32>,
-    /// The sockets the run owns, indexed by `Obj::Conn`/`Obj::Listener`/`Obj::TlsConn` (`None` is a free
-    /// entry). Dropping the heap closes every one.
+    /// The sockets the run owns, indexed by `Obj::Conn`/`Obj::Listener`/`Obj::TlsConn` (`None`
+    /// is a free entry). Dropping the heap closes every one.
     socks: Vec<Option<Sock>>,
     /// Freed entries, reused like `free` (and set aside like it while `no_reuse` is on).
     free_socks: Vec<u32>,
@@ -365,7 +378,8 @@ impl Heap {
         self.live
     }
 
-    /// Takes an entry for `s`, which may be open. Its id indexes `Obj::Conn`/`Obj::Listener`/`Obj::TlsConn`.
+    /// Takes an entry for `s`, which may be open. Its id indexes `Obj::Conn`, `Obj::Listener` or
+    /// `Obj::TlsConn`.
     pub fn add_sock(&mut self, s: Sock) -> u32 {
         if s.socket.is_some() {
             self.open += 1;
@@ -538,14 +552,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let local = l.local_addr().unwrap();
         let s = socket2::Socket::from(l);
-        let id = h.add_sock(Sock {
-            socket: Some(s),
-            local,
-            peer: None,
-            writer: None,
-            tls: None,
-            sni: String::new(),
-        });
+        let id = h.add_sock(Sock::plain(Some(s), local, None));
         assert_eq!(h.open_socks(), 1);
         let w = h.alloc(Obj::Listener(id));
         assert!(!h.mutable_reachable(w), "sockets are sendable");
@@ -561,14 +568,7 @@ mod tests {
         assert!(h.sock(id).is_none());
         // Dropping an open socket's object closes it.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let id2 = h.add_sock(Sock {
-            socket: Some(socket2::Socket::from(l)),
-            local,
-            peer: None,
-            writer: None,
-            tls: None,
-            sni: String::new(),
-        });
+        let id2 = h.add_sock(Sock::plain(Some(socket2::Socket::from(l)), local, None));
         assert_eq!(id2, id, "the freed entry is reused");
         let w = h.alloc(Obj::Conn(id2));
         assert_eq!(h.open_socks(), 1);
@@ -581,14 +581,7 @@ mod tests {
         )));
         n.drop_sock(a);
         assert_eq!(n.open_socks(), 0);
-        let b = n.add_sock(Sock {
-            socket: None,
-            local,
-            peer: None,
-            writer: None,
-            tls: None,
-            sni: String::new(),
-        });
+        let b = n.add_sock(Sock::plain(None, local, None));
         assert_ne!(a, b);
         assert!(n.sock(a).is_none());
     }

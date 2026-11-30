@@ -2465,14 +2465,15 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
     drop(w);
 }
 
-/// An image made with std 0.6.0 upgrades to the embedded std (N6 plan Task 10). The fixture
-/// stands in for 0.6.0: its version, the http-only `std.http.Url`, a one-error `HttpError`, a
-/// `url-parse` with 0.6.0's type, `std.http.internal.key`, which N6 replaced with
-/// `internal.origin`, and 0.6.0's `std.net.write-string`, which took a Conn (repack it as the
-/// 0.4.0 one says if hashing changes, after `lib remove lib.std --force` on the fresh image). The
-/// upgrade binds `url-parse` to the new member, adds std.net's stream functions, and counts the
-/// internal name it drops as removed; what used `url-parse` moves, and what passed a Conn to
-/// `write-string`, which takes a Stream since 0.7.0, goes to todo.
+/// An image made with std 0.6.0 upgrades to the embedded std (N6 plan Task 10). The fixture stands
+/// in for 0.6.0: its version, the http-only `std.http.Url`, a one-error `HttpError`, a `url-parse`
+/// with 0.6.0's type, `std.http.internal.key`, which N6 replaced with `internal.origin`, 0.6.0's
+/// `std.string.join` (with `std.list.List`), and 0.6.0's `std.net.write-string`, which took a Conn
+/// (repack it as the 0.4.0 one says if hashing changes, after `lib remove lib.std --force` on the
+/// fresh image). The upgrade binds `url-parse` to the new member, adds std.net's stream functions,
+/// and counts the internal name it drops as removed; what used `url-parse` or `string.join`
+/// (rewritten in N5a) moves, and what passed a Conn to `write-string`, which takes a Stream since
+/// 0.7.0, goes to todo.
 #[test]
 fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
     let tmp = TempDir(std::env::temp_dir().join(format!(
@@ -2490,6 +2491,8 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
         c.define("(def parse-it (fn (s) (lib.std.http.url-parse s)))")
             .unwrap();
         c.define("(def greet (fn (c) (lib.std.net.write-string \"hi\" (the Conn c))))")
+            .unwrap();
+        c.define("(def j (fn (xs) (lib.std.string.join \",\" xs)))")
             .unwrap();
         let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
         assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
@@ -2517,11 +2520,14 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
         }
         let removed: Vec<&str> = u.removed.iter().map(|(_, n)| n.as_str()).collect();
         assert_eq!(removed, ["lib.std.http.internal.key"], "{:?}", u.removed);
-        assert!(
-            u.moved.iter().any(|m| m.name == "parse-it"),
-            "{:?}",
-            u.moved
-        );
+        // N5a rewrote join (a balanced join); a caller moves to it.
+        for name in ["parse-it", "j"] {
+            assert!(
+                u.moved.iter().any(|m| m.name == name),
+                "{name}: {:?}",
+                u.moved
+            );
+        }
         let todo: Vec<&str> = u.todo.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(todo, ["greet"], "{:?}", u.todo);
     });

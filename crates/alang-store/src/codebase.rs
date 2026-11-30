@@ -1102,13 +1102,19 @@ pub(crate) fn propagate_reviving(
     revive: Vec<Group>,
     renames: &[(MemberRef, MemberRef)],
 ) -> DbResult<()> {
-    let mut map: HashMap<MemberRef, MemberRef> = moved
+    let pairs: Vec<(MemberRef, MemberRef)> = moved
         .iter()
         .filter_map(|m| m.old.filter(|o| *o != m.new).map(|o| (o, m.new)))
         .collect();
-    let work = map
+    let mut map: HashMap<MemberRef, MemberRef> = pairs.iter().copied().collect();
+    // The work list follows `moved`'s order, not the map's (which differs from one HashMap to
+    // the next), so the order of the moves it reports is the same on every run: a dry-run
+    // upgrade reports what the real one does.
+    let mut seen = HashSet::new();
+    let work = pairs
         .iter()
-        .flat_map(|(o, n)| [(*o, false), (*n, true)])
+        .filter(|(o, _)| seen.insert(*o))
+        .flat_map(|(o, _)| [(*o, false), (map[o], true)])
         .collect();
     for (o, n) in renames {
         map.entry(*o).or_insert(*n);

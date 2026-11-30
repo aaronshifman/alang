@@ -887,6 +887,47 @@ fn a_dry_run_changes_nothing() {
     assert_eq!(real, u);
 }
 
+/// The moves an upgrade reports come in the order of the library names it changed, so a dry
+/// run and the real one agree (they once followed a HashMap's order, which differs per map).
+#[test]
+fn an_upgrades_moves_come_in_a_stable_order() {
+    let lib = |k: &str| {
+        let mut d = cb();
+        // Distinct bodies, so each name is its own member with its own dependents.
+        let defs: String = ["a", "b", "c", "d", "e", "f"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("(def {n} (fn (x) (+ x {k}{i})))\n"))
+            .collect();
+        d.define(&format!("(namespace six)\n{defs}")).unwrap();
+        d.pack("six", None, Some(k)).unwrap()
+    };
+    let mut c = cb();
+    c.install(&lib("1"), None, "t").unwrap();
+    // Users named against the library's order, one per library name.
+    for (u, n) in [
+        ("u6", "a"),
+        ("u5", "b"),
+        ("u4", "c"),
+        ("u3", "d"),
+        ("u2", "e"),
+        ("u1", "f"),
+    ] {
+        c.define(&format!("(def {u} (fn (x) (lib.six.{n} x)))"))
+            .unwrap();
+    }
+    let dry = c.upgrade("lib.six", &lib("2"), "t", true).unwrap();
+    let real = c.upgrade("lib.six", &lib("2"), "t", false).unwrap();
+    assert_eq!(real, dry);
+    let names: Vec<&str> = real.moved.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["u6", "u5", "u4", "u3", "u2", "u1"],
+        "{:?}",
+        real.moved
+    );
+}
+
 #[test]
 fn upgrading_to_the_same_state_is_a_no_op() {
     let mut c = user();

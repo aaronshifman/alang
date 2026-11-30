@@ -30,7 +30,8 @@ pub const EDGE_MAGNITUDES: [f64; 11] = [
     f64::EPSILON,
 ];
 /// The sampler's version: bump it when what [`Gen::value`] draws changes, so cached sampled
-/// verdicts re-run (N5a A2). 1: edge magnitudes, 1/10 edge floats.
+/// verdicts re-run (N5a A2). 1: edge magnitudes, 1/10 edge floats. It is also part of the
+/// adequacy cache key, so a bump re-scores cached adequacy results too.
 pub const GENERATOR_VERSION: u32 = 1;
 /// The bytes generated more often than chance, and the ones byte strings are enumerated over.
 pub const EDGE_BYTES: [u8; 5] = [0x00, 0x01, 0x7f, 0x80, 0xff];

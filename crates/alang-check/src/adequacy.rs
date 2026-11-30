@@ -9,6 +9,7 @@ use alang_store::{Codebase, Hash, Implementation, Kind, MemberRef, PropInfo};
 use alang_syntax::{Diagnostic, TopLevel, parse_program};
 use serde::{Deserialize, Serialize};
 
+use crate::generate::GENERATOR_VERSION;
 use crate::mutate::{OPERATORS_VERSION, mutants};
 use crate::run::{CheckConfig, Scope, Seed, Status, check, halted, stopped};
 
@@ -273,8 +274,9 @@ fn spec_key(props: &[PropInfo]) -> Hash {
 }
 
 /// What a cached result depends on besides the properties, the subject and the trials: the
-/// mutant cap, the operator set, the seed, and whether the subject is assumed total (its
-/// mutants then carry the claim). `None` for a random seed, which is never cached.
+/// mutant cap, the operator set, the sampler ([`GENERATOR_VERSION`]), the seed, and whether
+/// the subject is assumed total (its mutants then carry the claim). `None` for a random seed,
+/// which is never cached.
 /// Like P0's check cache, it deliberately leaves out the per-trial interpreter limits
 /// (`cfg.check.trial`), and also `max_size`, `shrink_limit` and the time budget.
 ///
@@ -301,7 +303,7 @@ fn fingerprint(
         bytes.extend_from_slice(&m.idx.to_le_bytes());
     }
     Some(format!(
-        "ops={OPERATORS_VERSION};scoring={SCORING_VERSION};max={};seed={seed};assumed={assumed};claims={}",
+        "ops={OPERATORS_VERSION};scoring={SCORING_VERSION};gen={GENERATOR_VERSION};max={};seed={seed};assumed={assumed};claims={}",
         cfg.max_mutants,
         Hash::of(&bytes)
     ))

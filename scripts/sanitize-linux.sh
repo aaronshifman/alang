@@ -5,6 +5,11 @@
 # ALANG_CHECK_LEAKS and ASAN_OPTIONS are passed through to those runs. Exits non-zero if anything
 # fails or a sanitizer reports.
 #
+# A program whose name contains `tls` needs a TLS peer, and alang has no `tls-accept`: for it the
+# script first starts the test kit's echo server (alang-tls-testkit's `tls-echo`, a fresh test CA
+# and Mode::Echo), runs the program as `PROGRAM PORT CA-PEM-FILE`, and afterwards kills that
+# server by its PID.
+#
 #   scripts/sanitize-linux.sh [PROGRAM.alang ...]
 #
 # A sanitizer test that would skip fails instead (ALANG_REQUIRE_SANITIZERS=1). The image
@@ -35,6 +40,8 @@ exec docker run --rm -v "$root:/src:ro" -v "$volume:/target" "${mounts[@]+"${mou
     "$image" bash -c '
 set -u
 export CARGO_TARGET_DIR=/target
+# False races inside the uninstrumented TLS archive (see the file); stress.rs sets it too.
+export TSAN_OPTIONS=suppressions=/src/scripts/tsan.supp
 fail=0
 cd /src
 for t in "stress thread_sanitizer" "stress address_sanitizer" "stress sanitized_builds_link" \
@@ -47,21 +54,36 @@ for t in "stress thread_sanitizer" "stress address_sanitizer" "stress sanitized_
 done
 cargo build --locked -q -p alang-cli || { echo "alang-cli: build failed"; exit 1; }
 read -r -a names <<< "$NAMES"
+case " $NAMES " in *tls*)
+    cargo build --locked -q -p alang-tls-testkit --bin tls-echo \
+        || { echo "tls-echo: build failed"; exit 1; } ;;
+esac
 for i in "${!names[@]}"; do
-    n=${names[$i]} db=/tmp/$i.db
+    n=${names[$i]} db=/tmp/$i.db pargs=() echo_pid=
     /target/debug/alang define --codebase "$db" "/progs/$i.alang" >/dev/null \
         || { echo "$n: define failed"; fail=1; continue; }
+    case $n in *tls*)
+        /target/debug/tls-echo "/tmp/$i-ca.pem" >"/tmp/$i-port" 2>"/tmp/$i-echo.err" &
+        echo_pid=$!
+        for w in $(seq 1 100); do [ -s "/tmp/$i-port" ] && break; sleep 0.1; done
+        port=$(head -n 1 "/tmp/$i-port")
+        [ -n "$port" ] || { echo "$n: tls-echo did not start"; cat "/tmp/$i-echo.err"; fail=1
+                            kill "$echo_pid" 2>/dev/null; continue; }
+        echo "$n: tls-echo pid $echo_pid on port $port"
+        pargs=("$port" "/tmp/$i-ca.pem") ;;
+    esac
     for k in thread address; do
         ALANG_SANITIZE=$k /target/debug/alang build --codebase "$db" --main main -o "/tmp/$i-$k" \
             >/dev/null || { echo "$n $k: build failed"; fail=1; continue; }
         for r in $(seq 1 "$RUNS"); do
-            ALANG_THREADS=8 timeout 600 "/tmp/$i-$k" >/tmp/out 2>/tmp/err; c=$?
+            ALANG_THREADS=8 timeout 600 "/tmp/$i-$k" "${pargs[@]+"${pargs[@]}"}" >/tmp/out 2>/tmp/err; c=$?
             s=$(grep -c Sanitizer /tmp/err || true)
             echo "$n $k run $r: exit $c, sanitizer lines $s, stdout $(head -c 40 /tmp/out | tr "\n" " ")"
             grep -q "ASan is ignoring" /tmp/err && s=$((s + 1))
             if [ "$c" != 0 ] || [ "$s" != 0 ]; then fail=1; head -n 60 /tmp/err; fi
         done
     done
+    if [ -n "$echo_pid" ]; then kill "$echo_pid"; wait "$echo_pid" 2>/dev/null; fi
 done
 [ "$fail" = 0 ] && echo "== all clean" || echo "== FAILED"
 exit "$fail"

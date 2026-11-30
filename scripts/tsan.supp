@@ -1,0 +1,27 @@
+# ThreadSanitizer suppressions for native programs that use TLS (N6 plan A10, Task 12).
+#
+# libalang_tls.a (alang-tls, rustls, ring) is linked into sanitized builds uninstrumented. Its
+# state shared between connections is synchronised inside that Rust code, by std's Mutex (futex
+# atomics) and Arc's atomic reference counts, which TSan can't see; it does see the memcpy, bcmp,
+# malloc and free that code makes, through its interceptors. It then reports false races between
+# two connections' handshakes (tls_stress, 32 tasks, under 8 workers), on:
+#   - alang-tls's config cache (plan A17), keyed by the CA PEM: one task's lookup compares a key
+#     that another task's insert copied, both under the cache's Mutex (alang_tls_new);
+#   - rustls's client session cache, shared by every connection made with one ClientConfig: a
+#     ticket and certificate chain stored by one connection (ClientSessionCommon::new) are copied
+#     by the next one's handshake (emit_client_hello_for_retry; Vec<CertificateDer>::clone in
+#     tls-connect's feed), under the cache's Mutex, and freed by whichever drops the last Arc.
+# The runtime hands a connection's handle to alang_tls_* only under that socket's s->lock, which
+# TSan does see; the one exception, tls-connect's feed with the lock released (plan A18), reaches
+# a handle that only its connecting frame holds.
+#
+# These are `race:` entries, not `called_from_lib:` ones: the archive is linked into the program,
+# not loaded as a shared library, so there is no library name to match. A report is suppressed
+# when a frame of either access matches:
+#   - the C ABI's exported functions (their frames carry no object file name);
+race:alang_tls_
+#   - any other Rust frame, which the symbolizer names by its codegen unit's object file
+#     (alang_tls-….rcgu.o, rustls-….rcgu.o, …);
+race:*.rcgu.o
+#   - ring's C and assembly, also uninstrumented.
+race:ring_core_

@@ -529,7 +529,8 @@ fn globals_shared_between_tasks() {
 }
 
 /// Every interpreter concurrency corpus program prints its `.out` natively, under 1, 2 and 8
-/// workers and many runs, and leaks nothing.
+/// workers and many runs, and leaks nothing. Except `tls_stress`, which needs a TLS echo server
+/// (stress.rs's sanitizer rows run it).
 #[test]
 fn concurrent_corpus_matches_the_interpreter() {
     if !have_clang() {
@@ -540,6 +541,7 @@ fn concurrent_corpus_matches_the_interpreter() {
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "alang"))
+        .filter(|p| p.file_stem().is_some_and(|s| s != "tls_stress"))
         .collect();
     paths.sort();
     let mut ran = 0;

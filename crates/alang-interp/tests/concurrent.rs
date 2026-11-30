@@ -7,7 +7,9 @@ use alang_store::Codebase;
 
 /// Every `tests/concurrent/*.alang` program must print its `.out` file under 50 scheduler seeds,
 /// and leak nothing. C3 runs the same corpus natively with ALANG_THREADS=1 and 8. Each program
-/// runs on its own thread, so the corpus doesn't serialise behind one test.
+/// runs on its own thread, so the corpus doesn't serialise behind one test. `tls_stress` is
+/// native-only (it needs a TLS echo server's port and CA as arguments; N6 Task 12): alang-llvm's
+/// stress.rs and scripts/sanitize-linux.sh run it.
 #[test]
 fn concurrent_corpus() {
     let dir = std::path::Path::new("tests/concurrent");
@@ -15,6 +17,7 @@ fn concurrent_corpus() {
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "alang"))
+        .filter(|p| p.file_stem().is_some_and(|s| s != "tls_stress"))
         .collect();
     entries.sort();
     std::thread::scope(|s| {

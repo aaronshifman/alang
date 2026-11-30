@@ -98,7 +98,21 @@ pub fn run_with_timeout(bin: &Path, threads: usize, cwd: &Path, limit: Duration)
 
 /// Like `run_with_timeout`, with `ALANG_THREADS` set to the raw string `threads`.
 pub fn run_with_env(bin: &Path, threads: &str, cwd: &Path, limit: Duration) -> Run {
+    run_with_args(bin, threads, &[], &[], cwd, limit)
+}
+
+/// Like `run_with_env`, passing `args` to the program and setting `env`.
+pub fn run_with_args(
+    bin: &Path,
+    threads: &str,
+    args: &[String],
+    env: &[(&str, String)],
+    cwd: &Path,
+    limit: Duration,
+) -> Run {
     let mut child = Command::new(bin)
+        .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cwd)
         .env("ALANG_THREADS", threads)
         .env("ALANG_CHECK_LEAKS", "1")

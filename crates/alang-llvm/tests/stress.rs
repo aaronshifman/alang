@@ -233,6 +233,30 @@ fn runs_clean_under(kind: &str) {
         sanitizer_skip(&format!("-fsanitize={kind} does not run here"));
         return;
     }
+    // N6 Task 12: `tls_stress` talks to the test kit's TLS echo server, started here in-process
+    // (scripts/sanitize-linux.sh runs the `tls-echo` binary instead), and takes its port and a
+    // file holding its CA's PEM as arguments.
+    let ca = alang_tls_testkit::Ca::new("alang stress CA");
+    let echo = alang_tls_testkit::serve(
+        &ca.leaf(
+            &["localhost", "127.0.0.1"],
+            alang_tls_testkit::Validity::Good,
+        ),
+        alang_tls_testkit::Mode::Echo,
+    );
+    let pem_dir = std::env::temp_dir().join(format!("alang-san-tls-{kind}-{}", std::process::id()));
+    std::fs::create_dir_all(&pem_dir).unwrap();
+    let pem = pem_dir.join("ca.pem");
+    std::fs::write(&pem, &ca.pem).unwrap();
+    let tls_args = vec![echo.port.to_string(), pem.display().to_string()];
+    // False races inside the uninstrumented TLS archive (scripts/tsan.supp says which and why).
+    let tsan_env = [(
+        "TSAN_OPTIONS",
+        format!(
+            "suppressions={}",
+            here().join("../../scripts/tsan.supp").display()
+        ),
+    )];
     let corpus = [
         "pingpong",
         "counter",
@@ -240,14 +264,21 @@ fn runs_clean_under(kind: &str) {
         "caf",
         "net_stress",
         "resolve_race",
+        "tls_stress",
     ]
     .map(|name| {
         let p = here().join(format!("../alang-interp/tests/concurrent/{name}.alang"));
         let src = std::fs::read_to_string(&p).unwrap();
+        let args = if name == "tls_stress" {
+            tls_args.clone()
+        } else {
+            vec![]
+        };
         (
             name,
             src,
             std::fs::read_to_string(p.with_extension("out")).unwrap(),
+            args,
         )
     });
     // V7 (Task 17): handlers in many tasks, and parks inside a body and a clause.
@@ -256,12 +287,13 @@ fn runs_clean_under(kind: &str) {
             "handlers_in_many_tasks",
             many_handlers(),
             "328350000\n".to_string(),
+            vec![],
         ),
-        ("parks", PARKS.to_string(), "50\n".to_string()),
+        ("parks", PARKS.to_string(), "50\n".to_string(), vec![]),
     ];
-    for (name, src, out) in corpus.into_iter().chain(v7) {
+    for (name, src, out, args) in corpus.into_iter().chain(v7) {
         let b = build_sanitized(&codebase(&src), kind);
-        let r = run_with_timeout(&b.path, 8, &here(), LIMIT);
+        let r = run_with_args(&b.path, "8", &args, &tsan_env, &here(), LIMIT);
         assert_eq!(
             (r.stdout.as_str(), r.code),
             (out.as_str(), 0),
@@ -275,6 +307,7 @@ fn runs_clean_under(kind: &str) {
             r.stderr
         );
     }
+    let _ = std::fs::remove_dir_all(&pem_dir);
 }
 
 /// Cancellation storms: 20,000 parked tasks cancelled at once, and 2,000 timeouts expiring, all

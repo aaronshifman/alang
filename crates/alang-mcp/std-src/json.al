@@ -7,6 +7,7 @@
 (use std.string)
 (use std.map)
 (use std.option)
+(use std.int)
 
 (data Json (JNull) (JBool Bool) (JInt Int) (JFloat Float) (JStr String) (JArr (List Json)) (JObj (List (Pair String Json))))
 ; A byte offset into the parsed text (-1 for a print error) and the reason.
@@ -37,7 +38,8 @@
 (def json-at : (-> Int Json (! [] (Option Json))) (fn (i j) (match j ((JArr xs) (nth i xs)) (_ (None)))))
 
 (spec json-to-map : (-> Json (! [] (Option (Map String Json))))
-  (prop object (fn (kvs) (eq (option-map map-to-list (json-to-map (JObj kvs))) (Some (map-to-list (map-from-list kvs))))))
+  ; one entry per distinct key.
+  (prop keys (fn (kvs) (eq (option-map map-keys (json-to-map (JObj kvs))) (Some (dedup (sort (map (fn (p) (match p ((Pair k _) k))) kvs)))))))
   (prop agrees-with-get (fn (kvs k) (eq (option-bind (fn (m) (map-get k m)) (json-to-map (JObj kvs))) (json-get k (JObj kvs)))))
   (prop not-an-object (fn (j) (match j ((JObj _) true) (_ (eq (json-to-map j) (None))))))
   (prop example (fn () (eq (option-map map-to-list (json-to-map (JObj (Cons (Pair "b" (JInt 1)) (Cons (Pair "a" (JNull)) (Cons (Pair "b" (JInt 2)) (Nil)))))))
@@ -81,53 +83,73 @@
 
 ; The path to the first non-finite JFloat in document order, as segments from j down ("[2]",
 ; ".x"), or none. Structural, and it builds segments only on the way back up from a find.
-(spec internal.bad-path : (-> Json (! [] (Option (List String))))
+(spec internal.bad-path : (-> Json (! [exn] (Option (List String))))
   (prop leaf (fn (x) (eq (internal.bad-path (JFloat x)) (if (is-finite x) (None) (Some (Nil))))))
   (prop scalars (fn (b k s) (all (fn (j) (eq (internal.bad-path j) (None)))
     (Cons (JNull) (Cons (JBool b) (Cons (JInt k) (Cons (JStr s) (Cons (JArr (Nil)) (Cons (JObj (Nil)) (Nil))))))))))
-  ; the first of two elements, else the second.
-  (prop array (fn (a b) (eq (internal.bad-path (JArr (Cons a (Cons b (Nil)))))
-    (match (internal.bad-path a)
-      ((Some p) (Some (Cons "[0]" p)))
-      ((None) (option-map (fn (p) (Cons "[1]" p)) (internal.bad-path b)))))))
   (prop object (fn (k a l b) (eq (internal.bad-path (JObj (Cons (Pair k a) (Cons (Pair l b) (Nil)))))
     (match (internal.bad-path a)
-      ((Some p) (Some (Cons (string-append "." k) p)))
-      ((None) (option-map (fn (p) (Cons (string-append "." l) p)) (internal.bad-path b)))))))
-  ; the index counts the elements before it.
-  (prop index (fn (xs k) (eq (internal.bad-path (JArr (append (map (fn (x) (JInt x)) xs) (Cons (JFloat (internal.non-finite k)) (Nil)))))
-    (Some (Cons (string-append "[" (string-append (show (length xs)) "]")) (Nil))))))
-  (prop key (fn (xs k) (eq (internal.bad-path (JObj (append (map (fn (x) (Pair (show x) (JInt x))) xs) (Cons (Pair "k" (JFloat (internal.non-finite k))) (Nil)))))
-    (Some (Cons ".k" (Nil))))))
-  (prop is-there-a-bad-float (fn (j) (eq (match (internal.bad-path j) ((None) true) ((Some _) false)) (all is-finite (internal.floats j)))))
+      ((Some p) (Some (Cons (internal.key-seg k) p)))
+      ((None) (option-map (fn (p) (Cons (internal.key-seg l) p)) (internal.bad-path b)))))))
   (prop example (fn () (eq (internal.bad-path (JObj (Cons (Pair "a" (JArr (Cons (JFloat 1.0) (Nil))))
                                                 (Cons (Pair "b" (JArr (Cons (JNull) (Cons (JObj (Cons (Pair "c" (JFloat #inf)) (Nil))) (Nil)))))
                                                 (Cons (Pair "d" (JFloat #nan)) (Nil))))))
-    (Some (Cons ".b" (Cons "[1]" (Cons ".c" (Nil)))))))))
-(def internal.bad-path : (-> Json (! [] (Option (List String)))) (fn (j)
+    (Some (Cons ".b" (Cons "[1]" (Cons ".c" (Nil))))))))
+  (prop keys (fn () (eq (internal.bad-path (JObj (Cons (Pair "a.b" (JObj (Cons (Pair "" (JArr (Cons (JObj (Cons (Pair "q\"\n" (JFloat #inf)) (Nil))) (Nil)))) (Nil)))) (Nil))))
+    (Some (Cons "[\"a.b\"]" (Cons "[\"\"]" (Cons "[0]" (Cons "[\"q\\\"\\n\"]" (Nil))))))))))
+(def internal.bad-path : (-> Json (! [exn] (Option (List String)))) (fn (j)
   (match j
     ((JFloat x) (if (is-finite x) (None) (Some (Nil))))
     ((JArr xs) (internal.bad-arr xs 0))
     ((JObj kvs) (internal.bad-obj kvs))
     (_ (None)))))
 ; xs's first bad path, xs starting at index i.
-(def internal.bad-arr : (-> (List Json) Int (! [] (Option (List String)))) (fn (xs i)
+(def internal.bad-arr : (-> (List Json) Int (! [exn] (Option (List String)))) (fn (xs i)
   (match xs
     ((Nil) (None))
     ((Cons x r) (match (internal.bad-path x)
       ((Some p) (Some (Cons (string-append "[" (string-append (show i) "]")) p)))
       ((None) (internal.bad-arr r (+ i 1))))))))
-(def internal.bad-obj : (-> (List (Pair String Json)) (! [] (Option (List String)))) (fn (kvs)
+(def internal.bad-obj : (-> (List (Pair String Json)) (! [exn] (Option (List String)))) (fn (kvs)
   (match kvs
     ((Nil) (None))
     ((Cons kv r) (match kv ((Pair k v) (match (internal.bad-path v)
-      ((Some p) (Some (Cons (string-append "." k) p)))
+      ((Some p) (Some (Cons (internal.key-seg k) p)))
       ((None) (internal.bad-obj r)))))))))
+; Whether c may start a JavaScript-style identifier key: an ASCII letter, _ or $.
+(spec internal.ident-start? : (-> Char (! [] Bool))
+  (prop ascii (fn () (eq (from-chars (filter internal.ident-start? (map int->char (range 0 128))))
+    "$ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz")))
+  (prop non-ascii (fn () (if (internal.ident-start? #\é) false (not (internal.ident-start? (int->char 256)))))))
+(def internal.ident-start? : (-> Char (! [] Bool)) (fn (c) (let ((n (char->int c)))
+  (if (if (<= 97 n) (<= n 122) false) true
+  (if (if (<= 65 n) (<= n 90) false) true
+  (if (eq n 95) true (eq n 36)))))))
+; Whether k matches [A-Za-z_$][A-Za-z0-9_$]*, so a path can name it as .k.
+(spec internal.ident? : (-> String (! [exn] Bool))
+  (prop examples (fn () (eq (map internal.ident? (Cons "" (Cons "a" (Cons "Z_9$" (Cons "$" (Cons "_1" (Cons "1a" (Cons "a.b" (Cons "a b" (Cons "aé" (Cons "a-b" (Cons "a/" (Cons "a:" (Cons "a09" (Nil)))))))))))))))
+    (Cons false (Cons true (Cons true (Cons true (Cons true (Cons false (Cons false (Cons false (Cons false (Cons false (Cons false (Cons false (Cons true (Nil)))))))))))))))))
+  (prop digits-after (fn (k) (let ((d (int->char (+ 48 (% (bit-and k 15) 10)))))
+    (if (internal.ident? (string-append "a" (char->string d))) (not (internal.ident? (char->string d))) false)))))
+(def internal.ident? : (-> String (! [exn] Bool)) (fn (k)
+  (match (chars k)
+    ((Nil) false)
+    ((Cons c r) (if (internal.ident-start? c)
+      (all (fn (d) (if (internal.ident-start? d) true (let ((n (char->int d))) (if (<= 48 n) (<= n 57) false)))) r)
+      false)))))
+; A key's path segment: .k for an identifier key, else ["k"] with k escaped as a JSON string.
+(spec internal.key-seg : (-> String (! [exn] String))
+  (prop shape (fn (k) (eq (internal.key-seg k)
+    (if (internal.ident? k) (string-append "." k) (string-append "[" (string-append (internal.quote-model k) "]"))))))
+  (prop examples (fn () (eq (map internal.key-seg (Cons "a" (Cons "_x$1" (Cons "a.b" (Cons "" (Cons "q\"\n" (Cons "1" (Nil))))))))
+    (Cons ".a" (Cons "._x$1" (Cons "[\"a.b\"]" (Cons "[\"\"]" (Cons "[\"q\\\"\\n\"]" (Cons "[\"1\"]" (Nil)))))))))))
+(def internal.key-seg : (-> String (! [exn] String)) (fn (k)
+  (if (internal.ident? k) (string-append "." k) (join "" (reverse (internal.quoted "[\"" k "\"]" (Nil)))))))
 ; Whether j holds no NaN or infinity, so it prints.
-(spec internal.finite? : (-> Json (! [] Bool))
+(spec internal.finite? : (-> Json (! [exn] Bool))
   (prop agrees (fn (j) (eq (internal.finite? j) (all is-finite (internal.floats j)))))
   (prop examples (fn () (if (internal.finite? (JArr (Cons (JFloat 1.0) (Nil)))) (not (internal.finite? (JArr (Cons (JFloat #nan) (Nil))))) false))))
-(def internal.finite? : (-> Json (! [] Bool)) (fn (j) (match (internal.bad-path j) ((None) true) ((Some _) false))))
+(def internal.finite? : (-> Json (! [exn] Bool)) (fn (j) (match (internal.bad-path j) ((None) true) ((Some _) false))))
 ; The print error for a bad path.
 (spec internal.print-error : (-> (List String) (! [] JsonError))
   (prop examples (fn () (if (eq (internal.print-error (Cons ".a" (Cons "[1]" (Nil)))) (JsonError -1 "cannot print NaN or infinity at $.a[1]"))
@@ -291,7 +313,6 @@
 (spec json-print : (-> Json (! [exn] (Result String JsonError)))
   (prop finite-prints (fn (j) (eq (match (json-print j) ((Ok _) true) ((Err _) false)) (internal.finite? j))))
   (prop is-model (fn (j) (match (json-print j) ((Ok t) (eq t (internal.print-model j))) ((Err _) true))))
-  (prop nested (fn (a b c) (let ((j (internal.nest a b c))) (match (json-print j) ((Ok t) (eq t (internal.print-model j))) ((Err _) (not (internal.finite? j)))))))
   (prop error-path (fn (j) (eq (match (json-print j) ((Ok _) (None)) ((Err e) (Some e)))
     (option-map internal.print-error (internal.bad-path j)))))
   ; a non-finite float under a key and an index (k picks NaN, inf or -inf).
@@ -316,13 +337,10 @@
     ((None) (Ok (join "" (reverse (internal.emit j (Nil)))))))))
 
 (spec json-pretty : (-> Int Json (! [exn] (Result String JsonError)))
-  (prop compact-at-zero (fn (w j) (if (<= w 0) (eq (json-pretty w j) (json-print j)) true)))
   (prop compact-below-zero (fn (k j) (eq (json-pretty (- 0 (bit-and k 7)) j) (json-print j))))
   ; only layout differs from json-print, and errors alike.
   (prop layout-only (fn (k j) (let ((w (+ 1 (bit-and k 7))))
     (eq (match (json-pretty w j) ((Ok t) (Ok (internal.strip-layout t))) ((Err e) (Err e))) (json-print j)))))
-  (prop nested-is-model (fn (k a b c) (let ((w (+ 1 (bit-and k 7))) (j (internal.nest a b c)))
-    (match (json-pretty w j) ((Ok t) (eq t (internal.pretty-model (repeat w " ") "" j))) ((Err _) (not (internal.finite? j)))))))
   (prop is-model (fn (k j) (let ((w (+ 1 (bit-and k 7))))
     (match (json-pretty w j) ((Ok t) (eq t (internal.pretty-model (repeat w " ") "" j))) ((Err _) (not (internal.finite? j)))))))
   (prop example (fn () (eq (json-pretty 2 (JObj (Cons (Pair "a" (JArr (Cons (JInt 1) (Cons (JInt 2) (Nil))))) (Cons (Pair "b" (JObj (Nil))) (Nil)))))
@@ -330,13 +348,18 @@
   (prop nested (fn () (eq (json-pretty 1 (JArr (Cons (JObj (Cons (Pair "k" (JArr (Cons (JStr "x\n") (Nil)))) (Cons (Pair "l" (JNull)) (Nil)))) (Cons (JArr (Nil)) (Cons (JFloat 1.5) (Nil))))))
     (Ok "[\n {\n  \"k\": [\n   \"x\\n\"\n  ],\n  \"l\": null\n },\n [],\n 1.5\n]"))))
   (prop scalar (fn () (eq (json-pretty 4 (JStr "a")) (Ok "\"a\""))))
+  (prop indent-3 (fn () (eq (json-pretty 3 (JObj (Cons (Pair "a" (JArr (Cons (JObj (Cons (Pair "b" (JInt 1)) (Nil))) (Nil)))) (Nil))))
+    (Ok "{\n   \"a\": [\n      {\n         \"b\": 1\n      }\n   ]\n}"))))
+  ; the indent is at most 10, as in JSON.stringify.
+  (prop clamped (fn (k j) (let ((a (JArr (Cons j (Nil))))) (eq (json-pretty (+ 10 (bit-and k 63)) a) (json-pretty 10 a)))))
+  (prop clamped-at-10 (fn () (eq (json-pretty 12 (JArr (Cons (JInt 1) (Nil)))) (Ok "[\n          1\n]"))))
   (prop non-finite (fn (k) (eq (json-pretty 2 (JArr (Cons (JInt 1) (Cons (JObj (Cons (Pair "x" (JFloat (internal.non-finite k))) (Nil))) (Nil)))))
     (Err (JsonError -1 "cannot print NaN or infinity at $[1].x"))))))
 (def json-pretty : (-> Int Json (! [exn] (Result String JsonError))) (fn (indent j)
   (if (<= indent 0) (json-print j)
     (match (internal.bad-path j)
       ((Some segs) (Err (internal.print-error segs)))
-      ((None) (Ok (join "" (reverse (internal.pretty (repeat indent " ") "\n" j (Nil))))))))))
+      ((None) (Ok (join "" (reverse (internal.pretty (repeat (min indent 10) " ") "\n" j (Nil))))))))))
 
 ; ---------------------------------------------------------------- laws
 

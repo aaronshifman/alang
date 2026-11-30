@@ -1,0 +1,19 @@
+[package]
+name = "alang-tls"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "alang_tls"
+# Built as a staticlib only by alang-llvm's build.rs (`cargo rustc --crate-type staticlib`, N6 plan A9).
+
+[features]
+# The C ABI (src/capi.rs) for the native runtime.
+capi = []
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-platform-verifier = "0.7.1"
+
+[dev-dependencies]
+alang-tls-testkit = { path = "../alang-tls-testkit" }

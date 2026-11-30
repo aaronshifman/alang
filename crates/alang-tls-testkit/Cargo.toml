@@ -1,0 +1,10 @@
+[package]
+name = "alang-tls-testkit"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+time = "0.3"

@@ -270,10 +270,9 @@ fn typeof_checks_without_running() {
 #[test]
 fn do_and_cond_get_a_hint_until_they_exist() {
     let f = fx();
-    let ds = f
-        .call("eval", json!({ "expr": "(do (println \"a\") 1)" }))
-        .unwrap_err();
-    assert_eq!(ds[0].code, "parse.reserved_word");
+    // `do` parses now (Y1); Task 10 rewrites this test.
+    let v = f.ok("eval", json!({ "expr": "(do (println \"a\") 1)" }));
+    assert!(v.to_string().contains('1'), "{v}");
     let ds = f.call("eval", json!({ "expr": "(begin 1)" })).unwrap_err();
     assert_eq!(
         ds[0].hint.as_deref(),

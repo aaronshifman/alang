@@ -337,6 +337,7 @@ fn list_expr(items: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnost
         [] => Err(empty_list(path)),
         [Sexpr::Symbol(h), rest @ ..] if h == "fn" => fn_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "let" => let_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "do" => do_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "match" => match_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "if" => if_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "the" => the_from(rest, path, d),
@@ -539,6 +540,27 @@ fn fn_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic>
     }
     let depth = d + names.len().max(1);
     Ok(Expr::Fn(names, bx(expr_at(body, &path.fn_body(), depth)?)))
+}
+
+/// `(do e1 ... en)` (Y1): `en` when n = 1, else one `let` of n-1 `_` bindings, the shape
+/// `(let ((_ e1) ... (_ en-1)) en)` parses to, so paths are `bind[i]` and `let-body` and depth
+/// counts as that `let`'s.
+fn do_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    let Some((last, init)) = rest.split_last() else {
+        return Err(bad_form("do", "(do EXPR ... EXPR)", path)
+            .hint("`do` needs at least one expression; its value is the last one's"));
+    };
+    if init.is_empty() {
+        return expr_at(last, path, d);
+    }
+    let mut out = Vec::with_capacity(init.len());
+    for (i, e) in init.iter().enumerate() {
+        out.push(("_".to_string(), expr_at(e, &path.bind(i), d + 1 + i)?));
+    }
+    Ok(Expr::Let(
+        out,
+        bx(expr_at(last, &path.let_body(), d + init.len())?),
+    ))
 }
 
 /// `(let ((n1 e1) ... (nN eN)) body)` desugars to N nested lets: `ei` is i levels down and the

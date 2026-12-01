@@ -12,12 +12,10 @@ fn err(src: &str) -> (String, Option<String>) {
     (d.code, d.path)
 }
 
-#[allow(dead_code)] // used by later Y1 tasks
 fn v(n: &str) -> Expr {
     Expr::Var(n.into())
 }
 
-#[allow(dead_code)] // used by later Y1 tasks
 fn int(n: i64) -> Expr {
     Expr::Lit(Lit::Int(n))
 }
@@ -39,4 +37,59 @@ fn the_new_words_are_reserved_everywhere_a_name_is_bound() {
         // Not a value either.
         assert_eq!(err(&format!("(f {w})")).0, "parse.reserved_word", "{w}");
     }
+}
+
+#[test]
+fn do_is_one_let_with_discarding_binders() {
+    assert_eq!(ex("(do x)").unwrap(), v("x"));
+    assert_eq!(
+        ex("(do (p 1) (p 2) 3)").unwrap(),
+        Expr::Let(
+            vec![
+                ("_".into(), Expr::App(Box::new(v("p")), vec![int(1)])),
+                ("_".into(), Expr::App(Box::new(v("p")), vec![int(2)])),
+            ],
+            Box::new(int(3)),
+        )
+    );
+    // The same node as the let it stands for: same core, same hash.
+    assert_eq!(
+        ex("(do a b c)").unwrap(),
+        ex("(let ((_ a) (_ b)) c)").unwrap()
+    );
+}
+
+#[test]
+fn do_errors_have_the_expansions_paths() {
+    let (code, path) = err("(do)");
+    assert_eq!(
+        (code.as_str(), path.as_deref()),
+        ("parse.bad_form", Some("e"))
+    );
+    assert!(
+        ex("(do)")
+            .unwrap_err()
+            .hint
+            .unwrap()
+            .contains("at least one")
+    );
+    assert_eq!(
+        err("(do 1 Nil 2)"),
+        ("parse.bare_constructor".into(), Some("e/bind[1]".into()))
+    );
+    assert_eq!(
+        err("(do 1 2 Nil)"),
+        ("parse.bare_constructor".into(), Some("e/let-body".into()))
+    );
+    assert_eq!(
+        err("(do Nil)"),
+        ("parse.bare_constructor".into(), Some("e".into()))
+    );
+}
+
+#[test]
+fn do_counts_depth_like_its_let() {
+    // A `do` of n expressions nests n-1 levels, as `let` with n-1 bindings does.
+    let deep = format!("(do {} 1)", "0 ".repeat(MAX_DEPTH + 1));
+    assert_eq!(err(&deep).0, "parse.too_deep");
 }

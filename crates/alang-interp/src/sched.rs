@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::budget::Fault;
 use crate::machine::{DropAt, Machine, Step};
-use crate::tasks::{Dir, GroupId, Key, State, Task, TaskId, Wait, WithinId};
+use crate::tasks::{Dir, GroupId, Key, State, Task, TaskId, Wait};
 
 impl Machine<'_, '_, '_> {
     pub(crate) fn task(&self) -> &Task {
@@ -196,27 +196,22 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Expires the `within`s whose deadlines are due (N7a): only one if `one`. Late timers, as
-    /// `timeout`'s (`fire_deadlines`): the earliest deadline goes first, and among equal ones
-    /// the newest `within`, so an inner one expires before the one around it: nested withins
-    /// with equal deadlines give `(Some (None))`. Natively they give `(None)`: both have expired
-    /// by the task's next yield point, which unwinds to the outermost (runtime.c, rt_p_within).
+    /// Expires the `within`s whose deadlines are due (N7a): if `one`, only those due at the
+    /// earliest instant that expires one. Late timers, as `timeout`'s (`fire_deadlines`), but
+    /// every `within` due at that instant expires together, so among withins due at the same
+    /// instant the outermost wins: the task's next yield point unwinds to its outermost expired
+    /// one (`interrupt`), and nested withins with equal deadlines give `(None)`, as natively
+    /// (runtime.c, rt_p_within). Withins of several tasks due at one instant wake them together.
     fn fire_withins(&mut self, one: bool) {
         let now = self.clock.now();
-        while let Some(&(first, _)) = self.within_deadlines.first() {
-            if first > now {
+        let mut fired = None;
+        while let Some(&(at, id)) = self.within_deadlines.first() {
+            if at > now || fired.is_some_and(|f| at > f) {
                 break;
             }
-            let Some(&(at, id)) = self
-                .within_deadlines
-                .range(..=(first, WithinId::MAX))
-                .next_back()
-            else {
-                break;
-            };
-            self.within_deadlines.remove(&(at, id));
+            self.within_deadlines.pop_first();
             if self.expire_within(id) && one {
-                break;
+                fired = Some(at);
             }
         }
     }

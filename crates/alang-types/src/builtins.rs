@@ -251,9 +251,9 @@ pub const BUILTINS: &[(&str, &str)] = &[
     // it finishes first). An expiry unwinds a parked tcp-write or tls-write like a cancellation:
     // a prefix of the bytes may have been sent, and the Conn stays usable. ms <= 0 has expired
     // at once: f unwinds at its first yield point, unlike timeout 0, whose deadline is a timer
-    // that a completion at that instant still beats. Nested withins with equal deadlines: the
-    // interpreter expires the inner one first, giving (Some (None)); natively both have expired
-    // by the next yield point, which unwinds to the outer one, giving (None).
+    // that a completion at that instant still beats. Among withins due at the same instant the
+    // outermost wins: nested withins with equal deadlines give (None) in both backends, as the
+    // next yield point unwinds to the outermost expired one.
     (
         "catch-fault",
         "(forall (a e) (-> (-> Unit (! [exn | e] a)) (! e (Result a (Pair String String)))))",

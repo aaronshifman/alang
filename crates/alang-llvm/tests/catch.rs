@@ -4,9 +4,8 @@
 //! workers with the leak check (ALANG_CHECK_LEAKS=1).
 //!
 //! The interpreter runs on a virtual clock, the native runtime on a real one, so the rows that
-//! print times print whether enough time passed instead, and the rows whose outcome hangs on two
-//! deadlines at the same instant are checked natively for what the real clock gives (see
-//! `same_instant_withins`).
+//! print times print whether enough time passed instead. Among withins due at the same instant
+//! the outermost wins in both (`same_instant_withins`).
 
 mod support;
 use alang_interp::{EvalOutcome, eval};
@@ -159,6 +158,13 @@ const ROWS: &[(&str, &str, &str, &str)] = &[
         "",
         "(within 500 (fn () (within 50 (fn () (sleep 1000)))))",
         "(Some (None))",
+    ),
+    // Among withins due at the same instant the outermost wins.
+    (
+        "same_instant_within",
+        "",
+        "(within 50 (fn () (within 50 (fn () (sleep 1000)))))",
+        "(None)",
     ),
     (
         "within_fault_reaches_catch",
@@ -388,28 +394,12 @@ fn outer_within_passes_inner_catch() {
 // The interpreter's `same_instant_timeout` row has no native version: it is timeout's own
 // behaviour from before N7a, and two deadlines at one instant are a race on the real clock.
 
-/// Two `within`s with the same deadline. The interpreter's late timers expire one per idle
-/// moment, the newest first, so its inner one unwinds and the outer one returns `(Some (None))`.
-/// The native timer thread expires both by the time the task runs (or the outer one first: it was
-/// armed first, at a deadline no later), and a yield point unwinds to the outermost expired one,
-/// as the interpreter's own rule does once both have expired.
+/// Two `within`s with the same deadline: among withins due at the same instant the outermost
+/// wins, in the interpreter (which expires them together) and natively (the outer one was armed
+/// first, at a deadline no later, and a yield point unwinds to the outermost expired one).
 #[test]
 fn same_instant_withins() {
-    if !have_clang() {
-        return;
-    }
-    let src = program("", "(within 50 (fn () (within 50 (fn () (sleep 1000)))))");
-    let c = codebase(&src);
-    assert_eq!(interp(&c), Ok("(Some (None))\n".into()));
-    let b = build_main(&c);
-    for threads in [1, 8] {
-        let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
-        assert_eq!(
-            (r.stdout.as_str(), r.stderr.as_str(), r.code),
-            ("(None)\n", "", 0),
-            "{threads}"
-        );
-    }
+    check("same_instant_within");
 }
 
 #[test]

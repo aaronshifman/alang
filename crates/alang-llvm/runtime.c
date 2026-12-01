@@ -5104,10 +5104,10 @@ W rt_p_catch_fault(int32_t fid, W f) {
 /* `(within ms f)`: `(Some v)`, or `(None)` once its deadline has passed and the thunk has reached a
  * yield point. The deadline is a timer (arm_within_locked); with ms <= 0 the within has expired at
  * once, so its thunk unwinds at its first yield point and gives `(Some v)` only if it reaches none.
- * A yield point unwinds to the outermost attached within that has expired (raise_interrupt). So
- * nested withins with equal deadlines give (None): both have expired by then (the outer one's
- * timer fires first), where the interpreter's late timers expire the inner one alone first and
- * give (Some (None)). */
+ * A yield point unwinds to the outermost attached within that has expired (raise_interrupt). Among
+ * withins due at the same instant the outermost wins: nested withins with equal deadlines give
+ * (None), since both have expired by then (the outer one's timer fires first), as in the
+ * interpreter, whose late timers expire every within due at one instant together. */
 W rt_p_within(int32_t fid, W ms, W f) {
     yield_point(fid);
     int64_t n = want_int(fid, ms);

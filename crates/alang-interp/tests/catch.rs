@@ -199,12 +199,13 @@ const ROWS: &[(&str, &str, &str, &str)] = &[
         "(within 500 (fn () (within 50 (fn () (sleep 1000)))))",
         "(Some (None))",
     ),
-    // Equal deadlines: the newest expires first, as for `timeout`.
+    // Equal deadlines: among withins due at the same instant the outermost wins, as natively;
+    // among timeouts the newest expires first.
     (
         "same_instant_within",
         "",
         "(within 50 (fn () (within 50 (fn () (sleep 1000)))))",
-        "(Some (None))",
+        "(None)",
     ),
     (
         "same_instant_timeout",
@@ -460,7 +461,7 @@ fn outer_within_passes_inner_catch() {
 }
 
 #[test]
-fn same_instant_withins_expire_newest_first_as_timeouts_do() {
+fn same_instant_withins_outermost_wins_timeouts_newest_first() {
     check("same_instant_timeout");
     check("same_instant_within");
 }

@@ -63,7 +63,7 @@ with their functions. Since 0.7.0, `std.net`'s readers and `write-string` take a
 Conn as `(NetPlain c)`), `write-string` takes the text first, `client-with` takes `extra-ca` first
 and `Url` has an `HttpsUrl` case (see TLS). It still refuses an image with `store.prelude_conflict` when a current name
 is now a builtin or prelude name (from format 6: `TlsError`, `TlsConn`, `tls-connect` and the like;
-from format 8: `catch-fault`, `within`). A library's names are exempt: migrate keeps them (std 0.8.0, from before N7a, has
+from format 8: `catch-fault`, `within`, `real-path`). A library's names are exempt: migrate keeps them (std 0.8.0, from before N7a, has
 `queue.internal.within`), and `lib upgrade` replaces them (the builtin std calls it `balanced`).
 Upgrade such a library before you `lib unmount --keep` it or export the image: unmounting, and
 importing the export, refuse a name that would now hide a built-in (`resolve.reserved_name`).
@@ -379,13 +379,14 @@ isn't in the OS store.
 ## File access
 
 MCP `eval` and debug sessions confine the file builtins (`read-file`, `read-file-bytes`,
-`list-dir`, `file-info`, `write-file`, `append-file` and `write-file-bytes`) to the codebase
+`list-dir`, `file-info`, `real-path`, `write-file`, `append-file` and `write-file-bytes`) to the codebase
 file's directory tree, the root. The CLI's `eval`, `check` and native builds are not restricted;
 the CLI's `debug` uses any path but, like `--allow-fs`, never writes the codebase's own files.
 
 - **Paths.** A relative path resolves against the virtual cwd: the server's working directory
   when that is inside the root, otherwise the root. `cwd` returns it. Paths are canonicalised,
-  so symlinks and `..` are followed, and one that ends up outside the root is refused.
+  so symlinks and `..` are followed, and one that ends up outside the root is refused. `real-path`
+  (the canonical path) is refused likewise, so its answer never names a path outside the root.
 - **Protected writes.** Even inside the root, nothing may write the codebase file, its SQLite
   `-wal`, `-shm` and `-journal` files, its interaction log, a file named `.alang-export`, or
   anything in a directory holding one (exports and library bundles). Names match ignoring ASCII

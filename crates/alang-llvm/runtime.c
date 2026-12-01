@@ -3161,13 +3161,14 @@ W rt_p_bytes_to_array(int32_t fid, W a) {
 /* File and stdin IO runs on ALANG_IO_THREADS pool threads (1..=64, default 4), so a task waiting
  * on IO parks and its worker runs other tasks. A pool thread does only syscalls and malloc: it
  * never touches the alang heap and never faults. The task builds alang values once it resumes. */
-enum { REQ_READ_FILE, REQ_WRITE, REQ_APPEND, REQ_LIST_DIR, REQ_STAT, REQ_READ_LINE, REQ_RESOLVE };
+enum { REQ_READ_FILE, REQ_WRITE, REQ_APPEND, REQ_LIST_DIR, REQ_STAT, REQ_READ_LINE, REQ_RESOLVE, REQ_REALPATH };
 typedef struct Req {
     int kind;
     const char *path, *data; size_t dlen;      /* borrowed from the parked task's frame */
     int err;                                   /* errno, -1 for a short write, or 0 */
     int oom;                                   /* malloc failed: the task faults */
-    char *buf; size_t len;                     /* READ_FILE, READ_LINE (buf NULL: end of input) */
+    char *buf; size_t len;                     /* READ_FILE, READ_LINE (buf NULL: end of input),
+                                                * REALPATH (realpath's malloc'd result) */
     char **names; size_t n;                    /* LIST_DIR */
     struct stat st;                            /* STAT */
     struct sockaddr_storage *addrs; size_t naddrs; /* RESOLVE (err -2: HostNotFound) */
@@ -3333,6 +3334,10 @@ static void req_perform(Req *r) {
     case REQ_STAT: if (stat(r->path, &r->st) != 0) r->err = errno; break;
     case REQ_READ_LINE: req_read_line(r); break;
     case REQ_RESOLVE: req_resolve(r); break;
+    case REQ_REALPATH:
+        r->buf = realpath(r->path, NULL);
+        if (!r->buf) r->err = errno;
+        break;
     }
 }
 /* Frees an abandoned resolution (pool_resolve), which the pool thread owns, and ends its wait. */
@@ -3624,6 +3629,20 @@ W rt_p_file_info(int32_t fid, W p) {
     rt_init_field(info, 1, mk_bool(S_ISDIR(st.st_mode)));
     rt_init_field(info, 2, mk_int(mt));
     return mk_ctor1(fid, P_OK, info);
+}
+/* `(real-path p)` (N7a): realpath(3), as alang-interp's os::real_path (std::fs::canonicalize). */
+W rt_p_real_path(int32_t fid, W p) {
+    yield_point(fid);
+    Str *path = want_str(fid, p);
+    if (has_nul(path)) return io_other(fid, NUL_PATH);
+    Req q = { .kind = REQ_REALPATH, .path = path->b };
+    pool_run(&q, "real-path", fid);
+    if (q.err) return io_err(fid, q.err);
+    W r;
+    if (!valid_utf8((const unsigned char *)q.buf, strlen(q.buf))) r = io_other(fid, "invalid utf-8");
+    else r = mk_ctor1(fid, P_OK, mk_str(fid, q.buf, (int64_t)strlen(q.buf)));
+    free(q.buf);
+    return r;
 }
 W rt_p_env_var(int32_t fid, W n) {
     yield_point(fid);

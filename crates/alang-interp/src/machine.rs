@@ -2158,6 +2158,15 @@ impl<'p> Machine<'p, '_, '_> {
                 });
                 self.io_result(r)
             }
+            RealPath => {
+                let path = self.str(a[0])?.to_string();
+                let r = self
+                    .fs_path("real-path", &path, Access::Read)
+                    .and_then(|p| os::real_path(&p))
+                    .and_then(|c| self.fs_resolved("real-path", &path, c));
+                let r = r.map(|s| self.string(s));
+                self.io_result(r)
+            }
             Args => {
                 let ws: Vec<Word> = self
                     .io
@@ -2344,6 +2353,26 @@ impl Machine<'_, '_, '_> {
                     .get_or_insert_with(|| (prim, path.to_string(), v));
                 Err(IoErr::Other("not allowed".into()))
             }
+        }
+    }
+
+    /// `canonical`, the path the OS resolved `path` to (`real-path`), back when the sandbox lets
+    /// it be seen, else refused as `fs_path` refuses an outside path (with the same note), so a
+    /// result can't tell what lies outside the root. `fs_path` already refuses a path that
+    /// resolves outside; this also covers a symlink changed between the two.
+    fn fs_resolved(
+        &mut self,
+        prim: &'static str,
+        path: &str,
+        canonical: String,
+    ) -> Result<String, IoErr> {
+        match &self.fs {
+            FsPolicy::Confined(s) if !s.contains(std::path::Path::new(&canonical)) => {
+                self.fs_refused
+                    .get_or_insert_with(|| (prim, path.to_string(), Verdict::Outside));
+                Err(IoErr::Other("not allowed".into()))
+            }
+            _ => Ok(canonical),
         }
     }
 }

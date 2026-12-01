@@ -428,6 +428,17 @@ fn the_instructions_explain_catch_fault_and_within() {
 }
 
 #[test]
+fn the_instructions_say_real_path_obeys_the_file_sandbox() {
+    // N7a: real-path is policed on its input and its result, like the other file builtins.
+    for s in [
+        "real-path : (-> String (! [io exn] (Result String IoError)))",
+        "real-path too, on its input and its result",
+    ] {
+        assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+}
+
+#[test]
 fn the_instructions_explain_the_evidence_levels() {
     for s in [
         "example",
@@ -516,6 +527,7 @@ fn builtin_types_shown_are_their_real_types() {
             "read-file",
             "read-file-bytes",
             "read-line",
+            "real-path",
             "sleep",
             "spawn",
             "string->float",

@@ -92,6 +92,7 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("append-file", Prim::AppendFile, 2),
     ("list-dir", Prim::ListDir, 1),
     ("file-info", Prim::FileInfo, 1),
+    ("real-path", Prim::RealPath, 1),
     ("args", Prim::Args, 1),
     ("env-var", Prim::EnvVar, 1),
     ("cwd", Prim::Cwd, 1),
@@ -173,6 +174,7 @@ impl Prim {
                 | AppendFile
                 | ListDir
                 | FileInfo
+                | RealPath
                 | Args
                 | EnvVar
                 | Cwd
@@ -219,6 +221,7 @@ impl Prim {
                 | AppendFile
                 | ListDir
                 | FileInfo
+                | RealPath
                 | Args
                 | EnvVar
                 | Cwd

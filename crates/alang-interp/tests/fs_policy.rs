@@ -122,6 +122,7 @@ fn every_fs_builtin_is_policed() {
         "(read-file-bytes \"/etc\")".to_string(),
         "(list-dir \"/etc\")".to_string(),
         format!("(file-info {escape:?})"),
+        format!("(real-path {escape:?})"),
         format!("(write-file \"t\" {escape:?})"),
         "(append-file \"t\" \"/etc/alang-fsp\")".to_string(),
         format!("(write-file-bytes #x\"00\" {escape:?})"),
@@ -151,4 +152,80 @@ fn the_open_policy_is_unchanged() {
     let e = run("(read-file \"/etc/hosts\")", &Config::default());
     assert!(e_value(&e).starts_with("(Ok "), "{}", e_value(&e));
     assert!(e.notes.is_empty());
+}
+
+/// N7a: `real-path` goes through the same check as `file-info`, so neither its input nor the
+/// path it resolves to may lie outside the root: either is `(Err (Other "not allowed"))` with
+/// the `fs.not_allowed` note, so it can't probe what exists outside. Inside, it is the canonical
+/// path, and a missing file is NotFound.
+#[cfg(unix)]
+#[test]
+fn real_path_is_policed_on_its_input_and_its_result() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new("realpath");
+    let root = dir.join("proj");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("in.txt"), "in").unwrap();
+    std::fs::write(dir.join("secret.txt"), "s").unwrap();
+    symlink("in.txt", root.join("in-link")).unwrap();
+    // Inside the root, resolving outside it: to a file, a missing file, and a directory.
+    symlink(dir.join("secret.txt"), root.join("out")).unwrap();
+    symlink(dir.join("missing.txt"), root.join("out-missing")).unwrap();
+    symlink(&*dir, root.join("up")).unwrap();
+    let canon = root.canonicalize().unwrap();
+    let cfg = confined(&root);
+    let inside = format!("{:?}", canon.join("in.txt").to_str().unwrap());
+    for p in ["in.txt", "in-link", "sub/../in-link", "./sub/../in.txt"] {
+        let e = run(&format!("(real-path {p:?})"), &cfg);
+        assert_eq!(e_value(&e), format!("(Ok {inside})"), "{p}");
+        assert!(e.notes.is_empty(), "{p}");
+    }
+    let e = run("(real-path \"sub\")", &cfg);
+    assert_eq!(
+        e_value(&e),
+        format!("(Ok {:?})", canon.join("sub").to_str().unwrap())
+    );
+    let e = run("(real-path \"nope.txt\")", &cfg);
+    assert_eq!(e_value(&e), "(Err (NotFound))");
+    assert!(e.notes.is_empty());
+    let secret = dir.join("secret.txt");
+    let secret = secret.to_str().unwrap();
+    for p in [
+        "/etc/hosts",
+        "../secret.txt",
+        "../nope.txt",
+        secret,
+        "out",
+        "out-missing",
+        "up/secret.txt",
+    ] {
+        let e = run(&format!("(real-path {p:?})"), &cfg);
+        assert_eq!(e_value(&e), "(Err (Other \"not allowed\"))", "{p}");
+        assert_eq!(e.notes.len(), 1, "{p}");
+        assert_eq!(e.notes[0].code, "fs.not_allowed", "{p}");
+        assert_eq!(
+            e.notes[0].message,
+            outside_note("real-path", p, &root),
+            "{p}"
+        );
+    }
+    // `alang serve --allow-fs`: any path, canonical as without a sandbox.
+    let open = Config {
+        fs: FsPolicy::Confined(Arc::new(Sandbox::protect_only(&root, &[]))),
+        ..Config::default()
+    };
+    let want = format!(
+        "(Ok {:?})",
+        dir.canonicalize()
+            .unwrap()
+            .join("secret.txt")
+            .to_str()
+            .unwrap()
+    );
+    let out = root.join("out");
+    for p in [secret, out.to_str().unwrap()] {
+        let e = run(&format!("(real-path {p:?})"), &open);
+        assert_eq!(e_value(&e), want, "{p}");
+        assert!(e.notes.is_empty(), "{p}");
+    }
 }

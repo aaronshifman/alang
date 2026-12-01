@@ -279,6 +279,7 @@ const LATE_BUILTIN_TERMS: &[&str] = &[
     "tls-info",
     "catch-fault",
     "within",
+    "real-path",
 ];
 
 /// The current names of `kind` that are in `list`, sorted. A name in `list` has one segment, so

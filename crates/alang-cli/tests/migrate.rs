@@ -1330,6 +1330,36 @@ fn migrate_refuses_names_that_are_now_catch_builtins() {
 }
 
 #[test]
+fn migrate_refuses_names_that_are_now_real_path() {
+    // N7a (its format still): `real-path` is now a built-in too, so a user `real-path` clashes
+    // and `geo.real-path` is reserved, as for catch-fault and within.
+    let d = temp("real-path-builtin");
+    let rename = |from: &str, to: &str, src: &str| {
+        format!(
+            "UPDATE names SET name = '{to}', source = '{src}' WHERE kind = 'term' AND name = '{from}';\n\
+             UPDATE members SET display_name = '{to}', source = '{src}' WHERE display_name = '{from}';\n"
+        )
+    };
+    let sql = [
+        rename("side", "real-path", "(def real-path 2)"),
+        rename("geo.realx", "geo.real-path", "(def geo.real-path 4)"),
+    ]
+    .concat();
+    // The format before N7a.
+    let old = old_image_with(&d, IMAGE_VERSION - 1, "(def geo.realx 4)", &sql);
+    let msg = prelude_conflict(&d, &old);
+    assert!(
+        msg.contains(
+            "define term `geo.real-path` (ends in `real-path`), term `real-path`, \
+             which are now built-ins, or end in one"
+        ),
+        "{msg}"
+    );
+    assert!(!d.join("new.alang").exists(), "NEW doesn't exist");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn opening_an_image_from_before_n7a_needs_migration() {
     let format = IMAGE_VERSION - 1;
     let d = temp("pre-n7a-open");

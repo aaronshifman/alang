@@ -145,6 +145,16 @@ impl Sandbox {
         Ok(target)
     }
 
+    /// Whether a canonical path the OS gave back (`real-path`'s result, N7a) may be shown: under
+    /// the root when confining, anything under `protect_only`, nothing under `refuse_all`.
+    pub fn contains(&self, canonical: &Path) -> bool {
+        match self.mode {
+            Mode::Confine => canonical.starts_with(&self.root),
+            Mode::ProtectOnly => true,
+            Mode::RefuseAll => false,
+        }
+    }
+
     /// `resolve` under `protect_only`: `path` as given, unless it is a protected write. A path
     /// whose canonical form can't be worked out (a missing directory on the way, a loop, no
     /// process cwd) is handed to the OS, which fails it as it would without the sandbox. The
@@ -441,6 +451,19 @@ mod tests {
         assert!(std::fs::read_dir(&p).is_ok());
         let p = s.resolve("sub/.", Access::Read).unwrap();
         assert!(std::fs::read_dir(&p).is_ok());
+    }
+
+    #[test]
+    fn contains_is_the_root_on_a_segment_boundary() {
+        let (b, root) = tree("contains");
+        let s = sbx(&root);
+        let canon = root.canonicalize().unwrap();
+        assert!(s.contains(&canon));
+        assert!(s.contains(&canon.join("sub/a.txt")));
+        assert!(!s.contains(&b.canonicalize().unwrap().join("secret.txt")));
+        assert!(!s.contains(Path::new(&format!("{}x", canon.display()))));
+        assert!(Sandbox::protect_only(&root, &[]).contains(Path::new("/etc/hosts")));
+        assert!(!Sandbox::refuse_all(&root).contains(&canon));
     }
 
     #[test]

@@ -92,6 +92,16 @@ pub fn file_info(path: &Path) -> Result<FileStat, IoErr> {
     })
 }
 
+/// The canonical absolute path (realpath(3), as runtime.c): symlinks resolved, `.` and `..`
+/// removed; the file must exist. A result that is not UTF-8 is `(Other "invalid utf-8")`.
+pub fn real_path(path: &Path) -> Result<String, IoErr> {
+    utf8(
+        std::fs::canonicalize(path)?
+            .into_os_string()
+            .into_encoded_bytes(),
+    )
+}
+
 /// Milliseconds since the Unix epoch.
 pub fn wall_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {

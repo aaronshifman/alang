@@ -181,6 +181,7 @@ pub enum Prim {
     AppendFile,
     ListDir,
     FileInfo,
+    RealPath,
     Args,
     EnvVar,
     Cwd,

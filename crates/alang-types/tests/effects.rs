@@ -220,6 +220,7 @@ const BUILTIN_ROWS: &[(&str, &[&str])] = &[
     ("append-file", &["io", "exn"]),
     ("list-dir", &["io", "exn"]),
     ("file-info", &["io", "exn"]),
+    ("real-path", &["io", "exn"]),
     ("args", &["io"]),
     ("env-var", &["io", "exn"]),
     ("cwd", &["io", "exn"]),

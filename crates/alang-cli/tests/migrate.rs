@@ -970,13 +970,17 @@ fn migrate_refuses_an_image_from_a_newer_alang() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The first image format whose images hold the tls prelude group (TlsError, N6).
+const TLS_GROUP_FROM: i64 = 7;
+
 /// An image at `dir/old.alang` stamped with format `format`: a current image with a data type, a
 /// term using it, a namespaced term, a spec and a law, besides std, and `extra` defined too; `sql`
-/// runs on it afterwards. At `IMAGE_VERSION` the stamp is a no-op. Below it (before N6), std and
-/// the tls prelude group (TlsError) are removed, and at format 3 (before N4) the net prelude group
-/// (NetError) too, tls first since TlsError's `TlsNet` refers to NetError. std goes because the
-/// embedded std is this alang's, which may use TlsError or NetError (std.net) where an older
-/// image's std could not, so stripping a group under it would leave a dangling reference.
+/// runs on it afterwards. At `IMAGE_VERSION` the stamp is a no-op. Below it, std is removed: the
+/// embedded std is this alang's, which an older image's std is not. It may use TlsError or
+/// NetError (std.net) where an image from before `TLS_GROUP_FROM` could not, so stripping a group
+/// under it would leave a dangling reference. Below `TLS_GROUP_FROM` (before N6) the tls prelude
+/// group (TlsError) is removed too, and at format 3 (before N4) the net prelude group (NetError)
+/// as well, tls first since TlsError's `TlsNet` refers to NetError.
 fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
     let p = dir.join("old.alang");
     let src = dir.join("v2.al");
@@ -1005,8 +1009,8 @@ fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
         String::from_utf8_lossy(&out.stderr)
     );
     std::fs::remove_file(&src).unwrap();
-    // The embedded std may use TlsError (std.net and std.http, after N6's Tasks 8-10), which an
-    // older image's std could not, so it goes before the tls group is stripped below.
+    // The embedded std is this alang's, not an older image's: it may use TlsError (std.net and
+    // std.http, after N6's Tasks 8-10), so it goes before the tls group is stripped below.
     if format < IMAGE_VERSION {
         let out = alang(&[
             "lib",
@@ -1024,7 +1028,7 @@ fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
     let c = rusqlite::Connection::open(&p).unwrap();
     c.execute_batch(&format!("PRAGMA user_version = {format};"))
         .unwrap();
-    if format < IMAGE_VERSION {
+    if format < TLS_GROUP_FROM {
         strip_prelude_group(&c, alang_store::tls_prelude_hash(), "TlsError");
     }
     if format == 3 {
@@ -1562,6 +1566,68 @@ fn migrate_refuses_an_effect_named_like_a_builtin_type() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A current image with a third-party library `geo` installed at `mount` whose `rnd` is renamed
+/// in SQL to `to` (a name ending in a built-in's, as an older alang would have installed from a
+/// bundle with `(def round ...)`: a term group's bytes don't contain its name). Its `twice`
+/// calls it, so the library's own code reaches it. Only `old.alang` is left in `d`.
+fn geo_lib_image(d: &Path, mount: &str, to: &str) -> PathBuf {
+    let dev = d.join("dev.alang");
+    let src = d.join("geo.al");
+    std::fs::write(
+        &src,
+        "(namespace geo)\n(def rnd (fn (x) (+ x 1)))\n(def twice (fn (x) (rnd (rnd x))))\n",
+    )
+    .unwrap();
+    let ok = |out: Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    ok(alang(&[
+        "define",
+        "--codebase",
+        dev.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]));
+    let bundle = d.join("bundle");
+    ok(alang(&[
+        "lib",
+        "pack",
+        "--codebase",
+        dev.to_str().unwrap(),
+        "geo",
+        bundle.to_str().unwrap(),
+        "--version",
+        "1.0.0",
+    ]));
+    let old = old_image_with(d, IMAGE_VERSION, "", "");
+    ok(alang(&[
+        "lib",
+        "install",
+        "--codebase",
+        old.to_str().unwrap(),
+        bundle.to_str().unwrap(),
+        "--as",
+        mount,
+    ]));
+    edit(
+        &old,
+        &format!(
+            "UPDATE names SET name = '{mount}.{to}' WHERE kind = 'term' AND name = '{mount}.rnd';
+             UPDATE names SET source = replace(source, 'rnd', '{to}') WHERE name LIKE '{mount}.%';
+             UPDATE members SET display_name = replace(display_name, 'rnd', '{to}'), \
+               source = replace(source, 'rnd', '{to}') WHERE display_name LIKE '{mount}.%';"
+        ),
+    );
+    for f in [&dev, &src] {
+        std::fs::remove_file(f).unwrap();
+    }
+    std::fs::remove_dir_all(&bundle).unwrap();
+    old
+}
+
 #[test]
 fn migrate_refuses_a_library_name_that_ends_in_a_builtin() {
     // Migrate re-installs each library from the image's own bundle, and installing refuses a
@@ -1902,5 +1968,163 @@ fn repoints_fresh_locks_and_notes_from(format: i64) {
     assert!(!nn[0].stale, "{nn:?}");
     assert_eq!((nn[0].id, &nn[0].text), (on[0].id, &on[0].text));
     assert!(n.todo().unwrap().is_empty(), "{:?}", n.todo().unwrap());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// Y1: `do`, `cond`, `else` and `->>` are keywords since `KEYWORDS_SINCE`. An older image's
+// sources may use them as names; migrate scans those (libraries' included) and refuses them up
+// front. Group bytes don't hold binder names or a term's name, so renaming in SQL gives the image
+// an older alang would have made for such sources.
+
+#[test]
+fn migrate_lists_every_source_that_uses_a_new_keyword() {
+    let d = temp("y1-keywords");
+    let set_source = |name: &str, src: &str| {
+        format!(
+            "UPDATE names SET source = '{src}' WHERE kind = 'term' AND name = '{name}';\n\
+             UPDATE members SET source = '{src}' WHERE display_name = '{name}';\n"
+        )
+    };
+    let sql = [
+        "UPDATE names SET name = 'cond', source = '(def cond 1)' WHERE kind = 'term' AND name = 'lonely';
+         UPDATE members SET display_name = 'cond', source = '(def cond 1)' WHERE display_name = 'lonely';\n"
+            .to_string(),
+        set_source("walk", "(def walk (fn (do) do))"),
+        set_source("pick", "(def pick (fn (else ->>) (->> else)))"),
+    ]
+    .concat();
+    let old = old_image_with(
+        &d,
+        alang_store::KEYWORDS_SINCE - 1,
+        "(def lonely 1)\n(def walk (fn (x) x))\n(def pick (fn (x y) (x y)))",
+        &sql,
+    );
+    let before = std::fs::read(&old).unwrap();
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let ds: Vec<serde_json::Value> = err
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {err}")))
+        .collect();
+    assert_eq!(ds.len(), 1, "{err}");
+    assert_eq!(ds[0]["code"], "parse.reserved_word", "{err}");
+    let msg = ds[0]["message"].as_str().unwrap();
+    assert!(
+        msg.contains(
+            "this codebase's sources use words that are now keywords: term `cond` (uses `cond`), \
+             term `pick` (uses `else`, `->>`), term `walk` (uses `do`)"
+        ),
+        "{msg}"
+    );
+    let hint = ds[0]["hint"].as_str().unwrap();
+    assert_eq!(
+        hint,
+        alang_store::OLDER_ALANG_HINT,
+        "only user names: {hint}"
+    );
+    assert!(hint.contains("older alang"), "{hint}");
+    assert!(!new.exists(), "a refused migrate writes nothing");
+    assert_eq!(files(&d), ["old.alang"], "no temporaries are left");
+    assert_eq!(std::fs::read(&old).unwrap(), before, "OLD is untouched");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_keeps_hashes_and_prints_discarding_lets_as_do() {
+    // A pre-Y1 alang stored a discarding let as written; this one prints it as `(do …)`, with the
+    // same core and so the same hash.
+    let d = temp("y1-clean");
+    let let_src = "(def w (fn () (let ((_ (println \"a\"))) 1)))";
+    let old = old_image_with(
+        &d,
+        alang_store::KEYWORDS_SINCE - 1,
+        let_src,
+        &format!(
+            "UPDATE names SET source = '{let_src}' WHERE kind = 'term' AND name = 'w';
+             UPDATE members SET source = '{let_src}' WHERE display_name = 'w';"
+        ),
+    );
+    let before = {
+        let c = Codebase::open_legacy(&old).unwrap();
+        c.view("w").unwrap().item.hash
+    };
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let c = Codebase::open(&new).unwrap();
+    let v = c.view("w").unwrap();
+    assert_eq!(v.item.hash, before);
+    assert_eq!(v.source, "(def w (fn () (do (println \"a\") 1)))");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_image_in_the_y1_format_is_not_scanned() {
+    // Its printed sources use `do` legitimately; migrating a current image must not refuse it.
+    let d = temp("y1-current");
+    let old = old_image_with(
+        &d,
+        IMAGE_VERSION,
+        "(def w (fn () (do (println \"a\") 1)))",
+        "",
+    );
+    let stored: String = rusqlite::Connection::open(&old)
+        .unwrap()
+        .query_row(
+            "SELECT source FROM names WHERE kind = 'term' AND name = 'w'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(stored.contains("(do "), "{stored}");
+    migrate_ok(&old, &d.join("new.alang"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_a_library_source_that_uses_a_new_keyword() {
+    // A library's sources are scanned too: re-installing a bundle that binds `do` would fail at
+    // import, and one that calls its own `(do x)` would re-parse as sequencing. Its user can't
+    // rename it, only upgrade or remove the library.
+    let d = temp("y1-lib");
+    let old = geo_lib_image(&d, "lib.geo", "do");
+    // The library's `do` names its parameter `do` too (`(fn (do) (+ do 1))`; its source has no
+    // other `x`), as an older alang could have installed; `lib.geo.do` itself is a full name,
+    // which stays usable.
+    edit(
+        &old,
+        &format!(
+            "UPDATE names SET source = replace(source, 'x', 'do') WHERE name = 'lib.geo.do';
+             UPDATE members SET source = replace(source, 'x', 'do') WHERE display_name = 'lib.geo.do';
+             PRAGMA user_version = {};",
+            alang_store::KEYWORDS_SINCE - 1
+        ),
+    );
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let ds: Vec<serde_json::Value> = err
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {err}")))
+        .collect();
+    assert_eq!(ds.len(), 1, "{err}");
+    assert_eq!(ds[0]["code"], "parse.reserved_word", "{err}");
+    let msg = ds[0]["message"].as_str().unwrap();
+    assert!(
+        msg.ends_with("now keywords: term `lib.geo.do` (uses `do`) in library `lib.geo`"),
+        "{msg}"
+    );
+    // std is installed in this image too, and none of its sources use the words.
+    assert!(!msg.contains("lib.std"), "{msg}");
+    let hint = ds[0]["hint"].as_str().unwrap();
+    assert!(hint.starts_with(alang_store::OLDER_ALANG_HINT), "{hint}");
+    assert!(
+        hint.contains("upgrade or remove library `lib.geo` with the alang that wrote this image"),
+        "{hint}"
+    );
+    assert!(!new.exists(), "a refused migrate writes nothing");
+    assert_eq!(files(&d), ["old.alang"], "no temporaries are left");
     let _ = std::fs::remove_dir_all(&d);
 }

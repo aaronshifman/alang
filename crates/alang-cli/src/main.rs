@@ -999,6 +999,7 @@ fn migrate(old: PathBuf, new: PathBuf) -> Result<ExitCode, ExitCode> {
     let cb = alang_store::Codebase::open_legacy(&old).map_err(|d| fail(&[d]))?;
     // Before anything is written: the import would refuse these names, and nothing renames them.
     cb.refuse_late_builtins().map_err(|d| fail(&[d]))?;
+    cb.refuse_late_keywords().map_err(|d| fail(&[d]))?;
     let snap = snapshot(&cb)?;
     drop(cb);
     let mut m = tree::Migration::default();

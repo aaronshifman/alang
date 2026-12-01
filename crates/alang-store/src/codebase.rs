@@ -1913,6 +1913,13 @@ impl Codebase {
         crate::prelude::refuse_late_builtins(&self.conn)
     }
 
+    /// `parse.reserved_word` when an image older than Y1's format (`KEYWORDS_SINCE`) has current
+    /// sources, libraries' included, that use `do`, `cond`, `else` or `->>` as names: `alang
+    /// migrate` refuses it up front, with every use listed. Reads only.
+    pub fn refuse_late_keywords(&self) -> Result<(), Diagnostic> {
+        crate::keywords::refuse_late_keywords(&self.conn)
+    }
+
     /// Every current name, libraries' included, that clashes with anything built in since
     /// images may have been written (B1's, N4's and N6's built-ins, and N4's and N6's prelude
     /// names), described (``term `geo.round` (ends in `round`)``, `` … in library `lib.geo` ``):

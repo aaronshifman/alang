@@ -348,12 +348,17 @@ struct Clash {
 /// prelude constructor. In a namespace, any type, constructor, term, effect, operation or law
 /// whose last segment is a late built-in's name, as `resolve::reserved` sees it.
 ///
-/// Names under `lib.` are exempt: a library's names are its author's, and the image's owner can
+/// Names under a library's mount are exempt: they are its author's, and the image's owner can
 /// only upgrade or remove it, not rename them. Migrate re-installs the image's own bundle without
 /// `resolve::reserved` (`install_trusted`), so the library keeps its name (std 0.8.0's
 /// `queue.internal.within`, from before `within` was built in), and code in its namespace keeps
-/// reaching its own definition, as it did when written.
+/// reaching its own definition, as it did when written. A name under `lib.` that no mount holds
+/// (one `lib unmount --keep` left, say) is the user's, and is checked.
 fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
+    let mounts: Vec<String> = crate::libs::all_libs(conn)?
+        .into_iter()
+        .map(|l| l.mount)
+        .collect();
     let mut found = Vec::new();
     // Every kind that binds a new name (as `resolve::reserved` sees it): a new named kind must be
     // added here, or migrate lets its clashes through to fail late in the import.
@@ -364,7 +369,7 @@ fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
         (Kind::Law, "law"),
     ] {
         for (name, m) in names(conn, kind)? {
-            if crate::libs::under("lib", &name) {
+            if mounts.iter().any(|mount| crate::libs::under(mount, &name)) {
                 continue;
             }
             // `hit`: the late name it is or ends in.
@@ -388,23 +393,8 @@ fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
             } else if let Some(last) = late_builtin_ending(&name) {
                 push(format!("{what} `{name}` (ends in `{last}`)"), true, last);
             }
-            let (part, parts): (&str, Vec<String>) = match kind {
-                Kind::Data => (
-                    "constructor",
-                    load_data_group(conn, m.hash)?
-                        .get(m.idx as usize)
-                        .map(|d| d.ctors.iter().map(|c| c.name.clone()).collect())
-                        .unwrap_or_default(),
-                ),
-                Kind::Effect => (
-                    "operation",
-                    load_effect(conn, m.hash)?
-                        .ops
-                        .into_iter()
-                        .map(|o| o.name)
-                        .collect(),
-                ),
-                _ => continue,
+            let Some((part, parts)) = parts_of(conn, kind, m)? else {
+                continue;
             };
             // Constructors and operations are named in their type's or effect's namespace.
             let full_name = ctor_namer(&name);
@@ -431,12 +421,74 @@ fn clashes(conn: &Connection) -> DbResult<Vec<Clash>> {
     Ok(found)
 }
 
-/// Every current name outside `lib.` that clashes with a late built-in (`clashes`), described.
+/// The constructors of the data type, or the operations of the effect, `m` (unqualified), with
+/// what to call one; `None` for another kind.
+fn parts_of(
+    conn: &Connection,
+    kind: Kind,
+    m: MemberRef,
+) -> DbResult<Option<(&'static str, Vec<String>)>> {
+    Ok(match kind {
+        Kind::Data => Some((
+            "constructor",
+            load_data_group(conn, m.hash)?
+                .get(m.idx as usize)
+                .map(|d| d.ctors.iter().map(|c| c.name.clone()).collect())
+                .unwrap_or_default(),
+        )),
+        Kind::Effect => Some((
+            "operation",
+            load_effect(conn, m.hash)?
+                .ops
+                .into_iter()
+                .map(|o| o.name)
+                .collect(),
+        )),
+        _ => None,
+    })
+}
+
+/// The current names under `mount` that `resolve::reserved` refuses (types, constructors, terms,
+/// effects, operations and laws ending in a built-in's name), described (``term `x.within` ``).
+/// A library migrate kept may hold some (`install_trusted`); `lib unmount --keep` refuses to make
+/// them the user's.
+pub(crate) fn reserved_under(conn: &Connection, mount: &str) -> DbResult<Vec<String>> {
+    let mut found = Vec::new();
+    for (kind, what) in [
+        (Kind::Data, "type"),
+        (Kind::Term, "term"),
+        (Kind::Effect, "effect"),
+        (Kind::Law, "law"),
+    ] {
+        for (name, m) in names(conn, kind)? {
+            if !crate::libs::under(mount, &name) {
+                continue;
+            }
+            if crate::resolve::reserved(&name, what).is_err() {
+                found.push(format!("{what} `{name}`"));
+            }
+            let Some((part, parts)) = parts_of(conn, kind, m)? else {
+                continue;
+            };
+            let full_name = ctor_namer(&name);
+            for p in parts {
+                let full = full_name(&p);
+                if crate::resolve::reserved(&full, part).is_err() {
+                    found.push(format!("{part} `{full}` of `{name}`"));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Every current name outside a library's mount that clashes with a late built-in (`clashes`),
+/// described.
 pub(crate) fn late_builtin_clashes(conn: &Connection) -> DbResult<Vec<String>> {
     Ok(clashes(conn)?.into_iter().map(|c| c.what).collect())
 }
 
-/// `Err` when the image's current names outside `lib.` clash with anything built in since it may
+/// `Err` when the image's current names outside a library's mount clash with anything built in since it may
 /// have been written (`clashes`). The import would refuse them, so `alang migrate` refuses such
 /// an image before writing anything (B1 spec §11). Reads only.
 pub(crate) fn refuse_late_builtins(conn: &Connection) -> DbResult<()> {

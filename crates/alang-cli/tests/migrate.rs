@@ -981,8 +981,8 @@ const TLS_GROUP_FROM: i64 = 7;
 /// NetError (std.net) where an image from before `TLS_GROUP_FROM` could not, so stripping a group
 /// under it would leave a dangling reference, and it may call built-ins (such as `within`) that a
 /// format-8 or older image's names may clash with. Below `TLS_GROUP_FROM` (before N6) the tls
-/// prelude group (TlsError) is removed too, and at format 3 (before N4) the net prelude group (NetError)
-/// as well, tls first since TlsError's `TlsNet` refers to NetError.
+/// prelude group (TlsError) is removed too, and at format 3 (before N4) the net prelude group
+/// (NetError) as well, tls first since TlsError's `TlsNet` refers to NetError.
 fn old_image_with(dir: &Path, format: i64, extra: &str, sql: &str) -> PathBuf {
     let p = dir.join("old.alang");
     let src = dir.join("v2.al");
@@ -1716,75 +1716,55 @@ fn geo_lib_image(d: &Path, mount: &str, to: &str) -> PathBuf {
 
 #[test]
 fn migrate_keeps_a_library_name_that_ends_in_a_builtin() {
-    // A third-party `lib.geo.round`, from before `round` was built in. Its user can't rename it,
-    // only upgrade or remove the library, so migrate keeps it: names under `lib.` are exempt from
-    // the late-builtin check, and re-installing the image's own bundle skips `resolve::reserved`.
-    let d = temp("builtin-lib");
-    let dev = d.join("dev.alang");
-    let src = d.join("geo.al");
-    std::fs::write(&src, "(namespace geo)\n(def rnd (fn (x) (+ x 1)))\n").unwrap();
-    let ok = |out: Output| {
+    // A third-party library's `round`, from before `round` was built in. Its user can't rename
+    // it, only upgrade or remove the library, so migrate keeps it, at `lib.geo` or any other
+    // mount: names under a mount are exempt from the late-builtin check, and re-installing the
+    // image's own bundle skips `resolve::reserved`. The library's `twice` still calls its own
+    // `round`, not the built-in.
+    for mount in ["lib.geo", "vendor.geo"] {
+        let d = temp(&format!("builtin-lib-{mount}"));
+        let old = geo_lib_image(&d, mount, "round");
+        let new = d.join("new.alang");
+        migrate_ok(&old, &new);
+        let n = Codebase::open(&new).unwrap();
         assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-    };
-    ok(alang(&[
-        "define",
-        "--codebase",
-        dev.to_str().unwrap(),
-        src.to_str().unwrap(),
-    ]));
-    let bundle = d.join("bundle");
-    ok(alang(&[
-        "lib",
-        "pack",
-        "--codebase",
-        dev.to_str().unwrap(),
-        "geo",
-        bundle.to_str().unwrap(),
-        "--version",
-        "1.0.0",
-    ]));
-    let old = old_image_with(&d, IMAGE_VERSION, "", "");
-    ok(alang(&[
-        "lib",
-        "install",
-        "--codebase",
-        old.to_str().unwrap(),
-        bundle.to_str().unwrap(),
-    ]));
-    // A term group's bytes don't contain its name: renaming in SQL is what an older alang would
-    // have installed from a bundle with `(def round ...)`.
-    edit(
-        &old,
-        "UPDATE names SET name = 'lib.geo.round', source = '(def lib.geo.round (fn (x) (+ x 1)))' \
-           WHERE kind = 'term' AND name = 'lib.geo.rnd';
-         UPDATE members SET display_name = 'lib.geo.round', \
-           source = '(def lib.geo.round (fn (x) (+ x 1)))' WHERE display_name = 'lib.geo.rnd';",
-    );
-    for f in [&dev, &src] {
-        std::fs::remove_file(f).unwrap();
+            n.current_member(Kind::Term, &format!("{mount}.round"))
+                .unwrap()
+                .is_some(),
+            "{mount}.round is kept"
+        );
+        drop(n);
+        let nb = new.to_str().unwrap();
+        for (expr, want) in [
+            (format!("({mount}.round 1)"), "2 : Int"),
+            (format!("({mount}.twice 1)"), "3 : Int"),
+        ] {
+            let out = alang(&["eval", "--codebase", nb, &expr]);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                want,
+                "{expr}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
-    std::fs::remove_dir_all(&bundle).unwrap();
-    let new = d.join("new.alang");
-    migrate_ok(&old, &new);
-    let n = Codebase::open(&new).unwrap();
+}
+
+#[test]
+fn migrate_refuses_an_unmounted_name_under_lib_that_ends_in_a_builtin() {
+    // A name under `lib.` that no mount holds (as an older alang's `lib unmount --keep` left it)
+    // is the user's: migrate refuses it up front, like any other user name.
+    let d = temp("builtin-unmounted");
+    let old = geo_lib_image(&d, "lib.geo", "within");
+    edit(&old, "DELETE FROM libs WHERE mount = 'lib.geo';");
+    let msg = prelude_conflict(&d, &old);
     assert!(
-        n.current_member(Kind::Term, "lib.geo.round")
-            .unwrap()
-            .is_some(),
-        "lib.geo.round is kept"
+        msg.contains(
+            "define term `lib.geo.within` (ends in `within`), which ends in a built-in name"
+        ),
+        "{msg}"
     );
-    drop(n);
-    let out = alang(&[
-        "eval",
-        "--codebase",
-        new.to_str().unwrap(),
-        "(lib.geo.round 1)",
-    ]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2 : Int");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1794,9 +1774,10 @@ const EMBEDDED_STD_VERSION: &str = "0.8.0";
 #[test]
 fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
     // Std 0.8.0 (N5a) has `std.queue.internal.within`, and N7a made `within` a built-in. A
-    // library's names are its author's, not the image owner's, so migrate keeps them (`lib.` is
-    // exempt from the late-builtin check, and re-installing the image's own bundle skips
-    // `resolve::reserved`); upgrading std then reaches the embedded one, which calls it `balanced`.
+    // library's names are its author's, not the image owner's, so migrate keeps them (names under
+    // a mount are exempt from the late-builtin check, and re-installing the image's own bundle
+    // skips `resolve::reserved`); upgrading std then reaches the embedded one, which calls it
+    // `balanced`.
     let d = temp("std-within");
     let old = old_image_with(&d, IMAGE_VERSION, "", "");
     // A term group's bytes don't contain its name: renaming in SQL (and in the sources that
@@ -1828,6 +1809,52 @@ fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
     assert_eq!(queue_names(&new), ["lib.std.queue.internal.within"]);
     assert!(todo_of(&new).is_empty(), "{:?}", todo_of(&new));
     let nb = new.to_str().unwrap();
+    // push-back rebalances through queue's own internal.within, not the built-in.
+    let size = "(lib.std.queue.queue-size (lib.std.queue.push-back 1 lib.std.queue.queue-empty))";
+    let eval_size = || {
+        let out = alang(&["eval", "--codebase", nb, size]);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "1 : Int",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    eval_size();
+    // Unmounting would make the kept name the user's, hiding the built-in: refused.
+    let out = alang(&["lib", "unmount", "--codebase", nb, "lib.std", "--keep"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("resolve.reserved_name"), "{err}");
+    assert!(err.contains("lib.std.queue.internal.within"), "{err}");
+    assert!(
+        err.contains("alang lib upgrade --codebase <file> lib.std builtin"),
+        "{err}"
+    );
+    // An export of this image doesn't import into a fresh one (installing std's bundle reserves
+    // the name), and the refusal says to upgrade the library first.
+    let exported = d.join("exported");
+    let out = alang(&["export", "--codebase", nb, exported.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fresh = d.join("fresh.alang");
+    let out = alang(&[
+        "import",
+        "--codebase",
+        fresh.to_str().unwrap(),
+        exported.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("resolve.reserved_name"), "{err}");
+    assert!(
+        err.contains("upgrade the library in the image it comes from")
+            && err.contains("then export or pack it again"),
+        "{err}"
+    );
     let out = alang(&["lib", "upgrade", "--codebase", nb, "lib.std", "builtin"]);
     assert!(
         out.status.success(),
@@ -1839,13 +1866,7 @@ fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
     assert_eq!(n.libs().unwrap()[0].version, EMBEDDED_STD_VERSION);
     drop(n);
     assert!(todo_of(&new).is_empty(), "{:?}", todo_of(&new));
-    let out = alang(&[
-        "eval",
-        "--codebase",
-        nb,
-        "(lib.std.queue.queue-size (lib.std.queue.push-back 1 lib.std.queue.queue-empty))",
-    ]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1 : Int");
+    eval_size();
     // User code still may not end a name in a built-in's: define refuses `geo.within` (and
     // migrate refuses it, `migrate_refuses_names_that_are_now_catch_builtins`).
     let src = d.join("geo.al");
@@ -2328,7 +2349,6 @@ fn migrate_refuses_a_library_source_that_uses_a_new_keyword() {
     // only upgrade or remove the library. Here `lib.geo.rnd`'s parameter is `do` (its source has
     // no other `x`), as an older alang could have installed.
     let d = temp("y1-lib");
-    // N7a's `geo_lib_image`, used here for a library fixture.
     let old = geo_lib_image(&d, "lib.geo", "rnd");
     edit(
         &old,
@@ -2360,7 +2380,6 @@ fn migrate_refuses_a_library_name_that_is_a_new_keyword_in_its_bundle() {
     // A bundle's names are relative to its mount: `lib.geo.do` is `(def do …)` there, and its
     // `twice` calls `(do (do x))`, which can't be written back. So both are refused.
     let d = temp("y1-lib-name");
-    // N7a's `geo_lib_image`, used here for a library fixture.
     let old = geo_lib_image(&d, "lib.geo", "do");
     // A user name calling it is listed too: upgrading or removing the library breaks it.
     edit(
@@ -2395,7 +2414,6 @@ fn a_library_name_that_ends_in_a_new_keyword_migrates() {
     // `lib.geo.sub.do` is `sub.do` in its bundle, which is written in full, so the library
     // migrates and its `twice` still calls its own `sub.do`.
     let d = temp("y1-lib-tail");
-    // N7a's `geo_lib_image`, used here for a library fixture.
     let old = geo_lib_image(&d, "lib.geo", "sub.do");
     edit(
         &old,

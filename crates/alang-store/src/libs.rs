@@ -350,6 +350,22 @@ impl Codebase {
     /// their names stay, as ordinary editable names (namespaces spec §5.4).
     pub fn unmount(&mut self, mount: &str) -> Result<(), Diagnostic> {
         top_level(&self.conn, mount)?;
+        // A library migrate kept may end names in a later built-in's (`install_trusted`): as the
+        // user's they would hide it, which `define` refuses (`resolve::reserved`).
+        let reserved = crate::prelude::reserved_under(&self.conn, mount)?;
+        if !reserved.is_empty() {
+            return Err(Diagnostic::new(
+                "resolve.reserved_name",
+                format!(
+                    "`{mount}` defines {}, which would hide a built-in as your code",
+                    reserved.join(", ")
+                ),
+            )
+            .hint(format!(
+                "upgrade it first (`alang lib upgrade --codebase <file> {mount} builtin`, or a \
+                 bundle of a newer version), then unmount it"
+            )));
+        }
         // Its names now rank as a user's, which can move a type's canonical name (A1.5).
         self.atomically(|cb| {
             cb.watching_libs(|cb| delete_libs(&cb.conn, mount).map_err(|d| vec![d]))
@@ -917,15 +933,20 @@ fn check_bundle(b: &Bundle) -> Result<(), Diagnostic> {
 
 /// Whether the printed `source` reads back to `want` against `scope` (the relative scope
 /// install rebuilds), or why not: `code: message` of the first error, or the form it reads
-/// back to.
-pub(crate) fn reads_back(scope: &Scope, source: &str, want: &Form) -> Result<(), String> {
+/// back to. `reserve` as in `read_back`.
+pub(crate) fn reads_back(
+    scope: &Scope,
+    source: &str,
+    want: &Form,
+    reserve: bool,
+) -> Result<(), String> {
     let first = |ds: Vec<Diagnostic>| {
         ds.first().map_or_else(
             || "no reason given".to_string(),
             |d| format!("{}: {}", d.code, d.message),
         )
     };
-    let back = read_back(scope, source).map_err(first)?;
+    let back = read_back(scope, source, reserve).map_err(first)?;
     match back.as_slice() {
         [f] if f.to_sexpr().to_string() == want.to_sexpr().to_string() => Ok(()),
         [f] => Err(format!("it reads back as `{}`", f.to_sexpr())),
@@ -1070,7 +1091,7 @@ impl Codebase {
                 Ok(rel) => {
                     let rel_name = relative(ns, shown).expect("under ns").to_string();
                     let source = display_source(&rel_scope, &rel_name, &rel);
-                    if let Err(why) = reads_back(&rel_scope, &source, &rel) {
+                    if let Err(why) = reads_back(&rel_scope, &source, &rel, row.is_none()) {
                         errs.push(
                             Diagnostic::new(
                                 "lib.unprintable",
@@ -1208,6 +1229,31 @@ fn check_mount(conn: &Connection, mount: &str) -> Result<(), Diagnostic> {
 /// skipped): for migrate's re-install of an image's own library (`install_trusted`), whose names
 /// were legal when it was written. A library's own code then reaches its definition, as before.
 fn isolated_forms(
+    conn: &Connection,
+    mount: &str,
+    b: &Bundle,
+    reserve: bool,
+) -> Result<Vec<Form>, Vec<Diagnostic>> {
+    isolated_forms_reserving(conn, mount, b, reserve).map_err(|ds| {
+        ds.into_iter()
+            .map(|d| {
+                if d.code != "resolve.reserved_name" {
+                    return d;
+                }
+                // Such a bundle most likely comes from an image `alang migrate` kept the library
+                // in (`install_trusted`), exported or packed there.
+                d.hint(format!(
+                    "a built-in took this name after the library was written: upgrade the \
+                     library in the image it comes from, with the alang that kept it (`alang lib \
+                     upgrade --codebase <file> {mount} builtin` for std, or a newer bundle), then \
+                     export or pack it again"
+                ))
+            })
+            .collect()
+    })
+}
+
+fn isolated_forms_reserving(
     conn: &Connection,
     mount: &str,
     b: &Bundle,
@@ -1560,7 +1606,12 @@ mod tests {
                 Kind::Spec => Form::Spec(spec_form(&c.conn, &full_name).unwrap().unwrap()),
             };
             let want = relativize(&full, "mylib", &stored).unwrap();
-            assert_eq!(reads_back(&rel, &s.source, &want), Ok(()), "{}", s.source);
+            assert_eq!(
+                reads_back(&rel, &s.source, &want, true),
+                Ok(()),
+                "{}",
+                s.source
+            );
             assert!(!s.source.contains("mylib"), "{}", s.source);
         }
         // The dependency: a manifest entry and a nested bundle of its own.

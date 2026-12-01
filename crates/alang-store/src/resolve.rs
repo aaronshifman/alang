@@ -918,13 +918,17 @@ pub(crate) fn relativize(scope: &Scope, ns: &str, form: &Form) -> Result<Form, V
 }
 
 /// `source` read as a batch against `scope`: parsed, its binders put in its namespace and
-/// added to the scope, and the names it mentions resolved. It checks the spelling, not whether
-/// the names may be defined now: a library migrate kept may end a name in a later built-in's
-/// (`install_trusted`), so `reserved` is skipped.
-pub(crate) fn read_back(scope: &Scope, source: &str) -> Result<Vec<Form>, Vec<Diagnostic>> {
+/// added to the scope, and the names it mentions resolved. Unless `reserve`, a name ending in a
+/// built-in's is read back (`reserved` is skipped): for packing a mount, whose library migrate
+/// may have kept with such a name (`install_trusted`).
+pub(crate) fn read_back(
+    scope: &Scope,
+    source: &str,
+    reserve: bool,
+) -> Result<Vec<Form>, Vec<Diagnostic>> {
     let batch = alang_syntax::parse_batch(source)?;
     let ns = batch.directives.namespace.clone().unwrap_or_default();
-    let forms = qualify_binders_reserving(&ns, batch.forms, false)?;
+    let forms = qualify_binders_reserving(&ns, batch.forms, reserve)?;
     let own = binder_names(&forms);
     let owned;
     let scope = if own.iter().all(|(k, n)| scope.names(*k).contains(n)) {

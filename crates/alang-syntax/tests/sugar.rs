@@ -237,3 +237,65 @@ fn cond_nested_in_body_position_counts_like_if_and_never_overflows() {
     // Far past the limit: the error comes back without the debug stack overflowing.
     assert_eq!(nest(4000, true).unwrap_err().code, "parse.too_deep");
 }
+
+#[test]
+fn thread_last_appends_the_value_to_each_step() {
+    assert_eq!(ex("(->> x)").unwrap(), v("x"));
+    assert_eq!(
+        ex("(->> xs (filter even?) (map inc) (take 3))").unwrap(),
+        ex("(take 3 (map inc (filter even? xs)))").unwrap()
+    );
+    // A bare step is called with the value; a constructor is applied to it.
+    assert_eq!(ex("(->> x f)").unwrap(), ex("(f x)").unwrap());
+    assert_eq!(
+        ex("(->> 5 show println)").unwrap(),
+        ex("(println (show 5))").unwrap()
+    );
+    assert_eq!(ex("(->> 5 Some)").unwrap(), ex("(Some 5)").unwrap());
+    assert_eq!(ex("(->> 5 (Pair 1))").unwrap(), ex("(Pair 1 5)").unwrap());
+    // `(f)` as a step is `(f x)`, not `(f unit)`.
+    assert_eq!(ex("(->> x (f))").unwrap(), ex("(f x)").unwrap());
+}
+
+#[test]
+fn thread_last_paths_are_the_expansions() {
+    // (g (f Nil)): f's call is g's arg[0]; Nil is f's arg[0].
+    assert_eq!(err("(->> Nil f g)").1.as_deref(), Some("e/arg[0]/arg[0]"));
+    // (g 1 (f 2 x)): the first step's argument.
+    assert_eq!(
+        err("(->> x (f Nil) (g 1))").1.as_deref(),
+        Some("e/arg[1]/arg[0]")
+    );
+}
+
+#[test]
+fn thread_last_refuses_special_form_steps() {
+    for (src, says) in [
+        ("(->>)", "(->> EXPR STEP ...)"),
+        ("(->> x ())", "step 1"),
+        ("(->> x (fn (y) y))", "((fn (y) …))"),
+        ("(->> x f (let ((a 1)) a))", "step 2"),
+        ("(->> x (let ((a 1)) a))", "`let`"),
+        ("(->> x (if a b))", "`if`"),
+        ("(->> x (->> f))", "`->>`"),
+    ] {
+        let d = ex(src).unwrap_err();
+        assert_eq!(d.code, "parse.bad_form", "{src}");
+        assert_eq!(d.path.as_deref(), Some("e"), "{src}");
+        let text = format!("{} {:?} {:?}", d.message, d.expected, d.hint);
+        assert!(text.contains(says), "{src}: {text}");
+    }
+}
+
+#[test]
+fn thread_last_refuses_a_step_list_wider_than_the_limit() {
+    let sym = |n: &str| Sexpr::Symbol(n.into());
+    let pipe = |steps: usize| {
+        let mut items = vec![sym("->>"), sym("x")];
+        items.extend((0..steps).map(|_| sym("f")));
+        Sexpr::List(items)
+    };
+    let d = expr_from(&pipe(1025), &AstPath::root("e")).unwrap_err();
+    assert_eq!(d.code, "parse.too_large");
+    assert_eq!(d.path.as_deref(), Some("e"));
+}

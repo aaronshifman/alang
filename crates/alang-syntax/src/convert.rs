@@ -339,6 +339,7 @@ fn list_expr(items: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnost
         [Sexpr::Symbol(h), rest @ ..] if h == "let" => let_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "do" => do_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "cond" => cond_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "->>" => thread_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "match" => match_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "if" => if_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "the" => the_from(rest, path, d),
@@ -1408,4 +1409,59 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
         options,
         ctors: out,
     }))
+}
+
+/// `(->> x s1 ... sn)` (Y1): thread `x` through as each step's last argument. A list step
+/// `(h a ...)` becomes `(h a ... acc)`, any other step `f` becomes `(f acc)`. The expansion
+/// is converted once, as written, so its paths, depth and errors are the calls'.
+fn thread_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    let Some((x, steps)) = rest.split_first() else {
+        return Err(bad_form("->>", "(->> EXPR STEP ...)", path));
+    };
+    if steps.len() > MAX_WIDTH {
+        return Err(too_large(
+            format!("this `->>` has {} steps", steps.len()),
+            path,
+        ));
+    }
+    let mut acc = x.clone();
+    for (i, s) in steps.iter().enumerate() {
+        if let Some(what) = step_problem(s) {
+            return Err(bad_step(i, &what, path));
+        }
+        acc = match s {
+            Sexpr::List(items) => {
+                let mut call = items.clone();
+                call.push(acc);
+                Sexpr::List(call)
+            }
+            f => Sexpr::List(vec![f.clone(), acc]),
+        };
+    }
+    expr_at(&acc, path, d)
+}
+
+/// Why `s` cannot be a `->>` step, if it cannot.
+#[inline(never)]
+fn step_problem(s: &Sexpr) -> Option<String> {
+    let Sexpr::List(items) = s else { return None };
+    match items.first() {
+        None => Some("is ()".to_string()),
+        Some(Sexpr::Symbol(h)) if is_keyword(h) || h == "_" => Some(format!("is a `{h}` form")),
+        Some(_) => None,
+    }
+}
+
+#[inline(never)]
+fn bad_step(i: usize, what: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.bad_form",
+        format!("malformed `->>`: step {} {what}", i + 1),
+    )
+    .at_path(path)
+    .expected("(->> EXPR STEP ...)")
+    .hint(
+        "a step is a function or a call missing its last argument; to use a lambda, call \
+             it: ((fn (y) …))",
+    )
 }
